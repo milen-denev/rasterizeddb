@@ -39,6 +39,9 @@ pub struct CheckConstraint {
     /// column when the statement did not give one, as PostgreSQL derives it.
     pub name: String,
     pub expression: String,
+    /// The client's own text, where a call of a `CREATE FUNCTION` function was
+    /// put in to make `expression` (`stored_calls`).
+    pub written: Option<String>,
     pub is_deleted: bool,
 }
 
@@ -57,9 +60,7 @@ impl CheckConstraint {
         }
         out[..name_len].copy_from_slice(&name[..name_len]);
 
-        let expression = self.expression.as_bytes();
-        let expression_len = expression.len().min(MAX_EXPRESSION_LEN);
-        out[129..129 + expression_len].copy_from_slice(&expression[..expression_len]);
+        out[129..129 + 513].copy_from_slice(&super::stored_calls::encode(&self.expression, self.written.as_deref(), 513));
 
         out[129 + 513] = u8::from(self.is_deleted);
         out
@@ -84,11 +85,28 @@ impl CheckConstraint {
                 .map_err(|e| format!("invalid UTF-8 in check-constraint record: {}", e))
         };
 
+        let (expression, written) = super::stored_calls::decode(&raw[129..129 + 513])
+            .map_err(|e| format!("invalid UTF-8 in check-constraint record: {}", e))?;
         Ok(CheckConstraint {
             name: read(0, 129)?,
-            expression: read(129, 513)?,
+            expression,
+            written,
             is_deleted: raw[129 + 513] != 0,
         })
+    }
+}
+
+impl CheckConstraint {
+    /// The expression as its client wrote it, for a catalogue or a message.
+    pub fn shown(&self) -> std::borrow::Cow<'_, str> {
+        super::stored_calls::shown(&self.expression, self.written.as_deref())
+    }
+
+    /// The expression a row is judged or computed by now: its functions are
+    /// the ones that exist (`stored_calls::current`). `database` when the
+    /// caller has it.
+    pub(crate) fn current(&self, database: Option<u64>) -> Result<std::borrow::Cow<'_, str>, String> {
+        super::stored_calls::current(database, &self.expression, self.written.as_deref())
     }
 }
 
@@ -150,7 +168,7 @@ pub fn stage<S: StorageIO>(
     writes: &mut crate::core::torn_tail::SidecarWrites,
     entry: &CheckConstraint,
 ) -> io::Result<()> {
-    if entry.expression.len() > MAX_EXPRESSION_LEN {
+    if super::stored_calls::stored_len(&entry.expression, entry.written.as_deref()) > MAX_EXPRESSION_LEN {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -1221,6 +1239,7 @@ mod tests {
         let entry = CheckConstraint {
             name: "orders_status_check".to_string(),
             expression: "order_status BETWEEN 1 AND 10".to_string(),
+            written: None,
             is_deleted: false,
         };
         assert_eq!(CheckConstraint::from_vec(&entry.into_vec()).unwrap(), entry);

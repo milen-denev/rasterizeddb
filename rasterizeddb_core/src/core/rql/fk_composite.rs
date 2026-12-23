@@ -576,6 +576,34 @@ async fn on_delete_fut(
         }
         return Ok(());
     }
+    // Left to the listener when the child has triggers for it, as the
+    // one-column path leaves it (`triggers::holding`).
+    let event = match fk.on_delete {
+        ReferentialAction::Cascade => crate::core::rql::triggers::Event::Delete,
+        _ => crate::core::rql::triggers::Event::Update,
+    };
+    if crate::core::rql::triggers::is_holding()
+        && Box::pin(crate::core::rql::triggers::holds(database, child_table, event, tx)).await?
+    {
+        let (child, columns) = held_names(child_table, &fk.columns);
+        let (_, written) = held_names(child_table, fk.on_delete_set_columns());
+        let value = if fk.on_delete == ReferentialAction::SetNull { "NULL" } else { "DEFAULT" };
+        let set = written.iter().map(|c| format!("{c} = {value}")).collect::<Vec<_>>().join(", ");
+        for chunk in child_tuples.chunks(chunk_for(fk.columns.len())) {
+            let predicate = tuple_predicate(&columns, chunk);
+            crate::core::rql::triggers::hold(crate::core::rql::triggers::HeldAction {
+                statement: match fk.on_delete {
+                    ReferentialAction::Cascade => format!("DELETE FROM {child} WHERE {predicate}"),
+                    _ => format!("UPDATE {child} SET {set} WHERE {predicate}"),
+                },
+                parent: parent_table.to_string(),
+                child: child_table.to_string(),
+                fk: fk.clone(),
+                keys: chunk.to_vec(),
+            });
+        }
+        return Ok(());
+    }
     let set = |columns: &[String], value: &dyn Fn(&str) -> String| {
         columns
             .iter()
@@ -704,6 +732,54 @@ async fn on_update_fut(
         return Ok(());
     }
     let child_old: Vec<Vec<String>> = moved.iter().map(|(_, t)| t.clone()).collect();
+    if !fk.on_update.blocks()
+        && crate::core::rql::triggers::is_holding()
+        && Box::pin(crate::core::rql::triggers::holds(
+            database,
+            child_table,
+            crate::core::rql::triggers::Event::Update,
+            tx,
+        ))
+        .await?
+    {
+        if fk.on_update == ReferentialAction::Cascade
+            && let Some(refusal) = held_cascade_refusal(fk, child_table)
+        {
+            return Err(refusal);
+        }
+        let (child, columns) = held_names(child_table, &fk.columns);
+        for chunk in moved.chunks(chunk_for(fk.columns.len())) {
+            let tuples: Vec<Vec<String>> = chunk.iter().map(|(_, t)| t.clone()).collect();
+            let value = |at: usize| match fk.on_update {
+                ReferentialAction::Cascade => {
+                    let new_of = |i: usize| change.new_tuples[i][at].clone().unwrap_or_else(|| "NULL".to_string());
+                    match chunk {
+                        [(i, _)] => new_of(*i),
+                        _ => {
+                            let whens: String = chunk
+                                .iter()
+                                .map(|(i, tuple)| {
+                                    format!(" WHEN {} THEN {}", tuple_predicate(&columns, std::slice::from_ref(tuple)), new_of(*i))
+                                })
+                                .collect();
+                            format!("CASE{whens} ELSE {} END", columns[at])
+                        }
+                    }
+                }
+                ReferentialAction::SetNull => "NULL".to_string(),
+                _ => "DEFAULT".to_string(),
+            };
+            let set = columns.iter().enumerate().map(|(at, c)| format!("{c} = {}", value(at))).collect::<Vec<_>>().join(", ");
+            crate::core::rql::triggers::hold(crate::core::rql::triggers::HeldAction {
+                statement: format!("UPDATE {child} SET {set} WHERE {}", tuple_predicate(&columns, &tuples)),
+                parent: parent_table.to_string(),
+                child: child_table.to_string(),
+                fk: fk.clone(),
+                keys: tuples,
+            });
+        }
+        return Ok(());
+    }
     if !fk.on_update.blocks() {
         for chunk in moved.chunks(chunk_for(fk.columns.len())) {
             let tuples: Vec<Vec<String>> = chunk.iter().map(|(_, t)| t.clone()).collect();

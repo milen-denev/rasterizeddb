@@ -1777,6 +1777,50 @@ pub(crate) fn insert_row_text(
     }
 }
 
+/// What `field`'s default gives the row being built, `None` for NULL and for
+/// a column without one: evaluated on the first ask and remembered in
+/// `given`, since the column and its nullability companion both read it and a
+/// sequence, or a volatile function, must not be asked twice.
+///
+/// `None` as a whole refuses the row, the reason in [`REFUSAL`]: a default
+/// that fails fails the statement, as in PostgreSQL. It used to be taken for
+/// "no value", and the column held its type's zero.
+fn default_of(
+    field: &SchemaField,
+    schema: &[SchemaField],
+    defaults: &[crate::core::rql::column_default::ColumnDefault],
+    database: u64,
+    given: &mut SmallVec<[(u64, Option<String>); 4]>,
+) -> Option<Option<String>> {
+    use crate::core::rql::column_default;
+    if let Some((_, value)) = given.iter().find(|(write_order, _)| *write_order == field.write_order) {
+        return Some(value.clone());
+    }
+    let refuse = |reason: String| REFUSAL.with(|r| *r.borrow_mut() = Some(reason));
+    let mut value = None;
+    if let Some(default) = column_default::declared_for(&field.name, defaults) {
+        match column_default::value_for_row(default, &field.db_type, database) {
+            Ok(literal) if literal != "NULL" => value = Some(literal),
+            // NULL for a column that cannot hold it (it has no companion);
+            // `DEFAULT NULL` as written is the statement's own check.
+            Ok(_) => {
+                if crate::core::rql::nullable::flag_field(&field.name, schema).is_none()
+                    && !default.expression.trim().eq_ignore_ascii_case("NULL")
+                {
+                    refuse(format!("null value in column \"{}\" violates not-null constraint", field.name));
+                    return None;
+                }
+            }
+            Err(e) => {
+                refuse(e);
+                return None;
+            }
+        }
+    }
+    given.push((field.write_order, value.clone()));
+    Some(value)
+}
+
 /// The row a one-row `INSERT` writes, from its column names (unquoted, as
 /// [`insert_row_text`] reads them off the column list) and its values (as
 /// [`parse_csv_values`] splits the tuple). Every column of the schema is
@@ -1799,6 +1843,8 @@ pub(crate) fn insert_row_parts(
 ) -> Option<RowWrite> {
     REFUSAL.with(|r| *r.borrow_mut() = None);
     let mut columns_writing_data = SmallVec::<[ColumnWritePayload; 32]>::new();
+    // What the row's defaults came to, each evaluated once.
+    let mut given = SmallVec::<[(u64, Option<String>); 4]>::new();
 
     for (index, (col_name, value)) in columns.iter().zip(values.iter()).enumerate() {
         // Find schema field
@@ -1847,17 +1893,8 @@ pub(crate) fn insert_row_parts(
         }
         let default_owned;
         let value: &str = if value.trim().eq_ignore_ascii_case("DEFAULT") {
-            let evaluated = match crate::core::rql::column_default::expression_for(col_name, defaults) {
-                Some(e) => crate::core::rql::column_default::evaluate_for_row(e, &schema_field.db_type, database),
-                None => Ok(None),
-            };
-            default_owned = match evaluated {
-                Ok(literal) => literal.unwrap_or_else(|| "NULL".to_string()),
-                Err(e) => {
-                    REFUSAL.with(|r| *r.borrow_mut() = Some(e));
-                    return None;
-                }
-            };
+            default_owned = default_of(schema_field, schema, defaults, database, &mut given)?
+                .unwrap_or_else(|| "NULL".to_string());
             &default_owned
         } else {
             value
@@ -1909,20 +1946,24 @@ pub(crate) fn insert_row_parts(
             }
         } else if nullable::is_flag(&field.name) {
             // Set when the column it tracks was not supplied and has no
-            // default, or was supplied as NULL.
+            // default, or was supplied as NULL. A default is NULL when its
+            // value is (`DEFAULT NULLIF(1, 1)`, a function that returned
+            // none), not only when it is written so: such a column held its
+            // type's zero, said to be a value.
             let tracked = &field.name[nullable::NULL_FLAG_PREFIX.len()..];
-            let defaulted_to_null = || {
-                crate::core::rql::column_default::expression_for(tracked, defaults)
-                    .map(|e| e.trim().eq_ignore_ascii_case("NULL"))
-                    .unwrap_or(true)
+            let mut defaulted_to_null = || {
+                match schema.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(tracked)) {
+                    Some(tracked) => default_of(tracked, schema, defaults, database, &mut given).map(|value| value.is_none()),
+                    None => Some(true),
+                }
             };
             let is_null = match columns.iter().position(|c| c.eq_ignore_ascii_case(tracked)) {
-                None => defaulted_to_null(),
+                None => defaulted_to_null()?,
                 // `DEFAULT` is what leaving the column out is: NULL when
                 // the column has no default. Read as a value, the flag
                 // said not-NULL and the slot held its empty or zero
                 // filler: `''`, `0`, the epoch, reported as stored.
-                Some(i) if values[i].trim().eq_ignore_ascii_case("DEFAULT") => defaulted_to_null(),
+                Some(i) if values[i].trim().eq_ignore_ascii_case("DEFAULT") => defaulted_to_null()?,
                 Some(i) => written_null(&values[i]),
             };
             let bytes = nullable::flag_bytes(is_null);
@@ -1930,18 +1971,7 @@ pub(crate) fn insert_row_parts(
             mb.into_slice_mut().copy_from_slice(&bytes);
             mb
         } else if let Some(data) =
-            match match crate::core::rql::column_default::expression_for(&field.name, defaults) {
-                Some(e) => match crate::core::rql::column_default::evaluate_for_row(e, &field.db_type, database) {
-                    Ok(literal) => literal,
-                    Err(e) => {
-                        REFUSAL.with(|r| *r.borrow_mut() = Some(e));
-                        return None;
-                    }
-                },
-                None => None,
-            }
-            .filter(|literal| literal != "NULL")
-            {
+            match default_of(field, schema, defaults, database, &mut given)? {
                 None => None,
                 // A default the column cannot hold refuses the row, as the
                 // same value written in VALUES does. It fell through to the

@@ -1,0 +1,472 @@
+//! What one statement writes besides the table it is fired for: a
+//! `TRUNCATE` of several tables, the writes in a `WITH` and after it, and
+//! the actions of the foreign keys that reference a written row. Each table
+//! has its own triggers, and `trigger_exec` fires them for one at a time.
+
+use super::*;
+use crate::core::rql::cte::CteDef;
+use crate::core::rql::triggers::HeldAction;
+
+tokio::task_local! {
+    /// How many foreign key actions the statement running is inside.
+    static ACTION_DEPTH: usize;
+}
+
+/// The deepest actions go, as in the engine (`executor::MAX_CASCADE_DEPTH`):
+/// a cycle would go on without end.
+const MAX_ACTION_DEPTH: usize = 16;
+
+/// Runs `sql`, the engine's own text by now, whose tables go by their own
+/// names: everything it answers, or its error with the code it was raised
+/// with.
+pub(super) async fn run_whole(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    sql: &str,
+    result_formats: &[i16],
+    omit_description: bool,
+) -> io::Result<Result<Vec<u8>, Failure>> {
+    let mut sink = std::io::Cursor::new(Vec::<u8>::new());
+    let was_internal = std::mem::replace(&mut state.view_internal, true);
+    let was_client = std::mem::replace(&mut state.client_text, false);
+    // Its rows to this buffer, never a native session's answer.
+    let was_capturing = std::mem::replace(&mut state.native_capture, false);
+    let kept_result = state.native_result.take();
+    state.names_resolved = true;
+    let ran =
+        internal_run(Box::pin(execute_single_statement(database, state, &mut sink, sql, result_formats, omit_description))).await;
+    state.names_resolved = false;
+    state.native_capture = was_capturing;
+    state.native_result = kept_result;
+    state.view_internal = was_internal;
+    state.client_text = was_client;
+    ran?;
+    let reply = sink.into_inner();
+    if let Some(error) = super::view_statements::error_in(&reply) {
+        return Ok(Err(error));
+    }
+    if state.statement_failed {
+        return Ok(Err(failure(state.statement_error.clone().unwrap_or_else(|| "statement failed".to_string()))));
+    }
+    Ok(Ok(reply))
+}
+
+// ------------------------------------------------------- foreign key actions
+
+/// Whether `stmt`, an `UPDATE` or `DELETE` of `table`, may fire a trigger of
+/// another table through a foreign key's action.
+pub(super) async fn acts_on_triggers(database: &Arc<Database>, table: &str, event: Event, stmt: &str) -> bool {
+    match event {
+        Event::Delete => triggers::actions_may_fire(database, table, event, None).await,
+        Event::Update => triggers::actions_may_fire(database, table, event, set_columns(stmt).as_deref()).await,
+        Event::Insert | Event::Truncate => false,
+    }
+}
+
+/// The columns an `UPDATE` sets; `None` when its list cannot be read.
+fn set_columns(stmt: &str) -> Option<Vec<String>> {
+    let head = crate::core::rql::lexer_ir::returning_split(stmt).map_or(stmt, |(head, _)| head);
+    let target = crate::core::rql::policies::write_target(head)?;
+    let assignments = crate::core::rql::lexer_ur::assignments_of_update(&format!("UPDATE t SET {}", target.set))?;
+    Some(assignments.into_iter().map(|(column, _)| column).collect())
+}
+
+/// Runs the foreign key actions a write put off (`triggers::holding`), each
+/// as a statement on its child table, whose triggers it fires; its own
+/// foreign keys' actions follow from it in turn.
+pub(super) async fn act(database: &Arc<Database>, state: &mut SessionState, held: Vec<HeldAction>) -> io::Result<Result<(), Failure>> {
+    let depth = ACTION_DEPTH.try_with(|d| *d).unwrap_or(0);
+    for action in held {
+        if depth >= MAX_ACTION_DEPTH {
+            return Ok(Err((
+                "54001".into(),
+                format!(
+                    "foreign key actions from \"{}\" nested more than {MAX_ACTION_DEPTH} levels deep, which suggests a cycle",
+                    action.parent
+                ),
+            )));
+        }
+        let ran = ACTION_DEPTH.scope(depth + 1, fresh(Box::pin(run_whole(database, state, &action.statement, &[], true)))).await?;
+        if let Err(e) = ran {
+            return Ok(Err(e));
+        }
+        let Some(tx) = state.current_tx() else {
+            return Ok(Err(("XX000".into(), "a foreign key's action was run outside its statement's transaction".into())));
+        };
+        if let Err(e) = Box::pin(crate::core::rql::executor::held_action_left(database, &action, tx)).await {
+            return Ok(Err(failure(e)));
+        }
+    }
+    Ok(Ok(()))
+}
+
+// ----------------------------------------------------------------- TRUNCATE
+
+/// Every table the `TRUNCATE` `stmt` empties, with its `TRUNCATE` triggers.
+pub(super) async fn truncate_triggers(
+    database: &Arc<Database>,
+    state: &SessionState,
+    stmt: &str,
+) -> Result<Vec<(String, Triggers)>, Failure> {
+    let Some(Ok(truncate)) = crate::core::rql::truncate::parse(stmt) else {
+        return Ok(Vec::new());
+    };
+    let mut all = Vec::new();
+    for table in crate::core::rql::truncate::emptied(database, &truncate) {
+        let triggers = triggers_for(database, state.current_tx(), &table, Event::Truncate).await?;
+        all.push((table, triggers));
+    }
+    Ok(all)
+}
+
+/// Runs the `TRUNCATE` `stmt` of the tables `all`: their `BEFORE` triggers,
+/// the statement, and their `AFTER` triggers, in one transaction.
+pub(super) async fn run_truncate<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+    all: Vec<(String, Triggers)>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let own_block = state.transaction.is_none();
+    if own_block {
+        if let Err(e) = super::view_statements::run_internal(database, state, "BEGIN").await? {
+            return send_error_response(stream, sqlstate_for(&e), &e).await;
+        }
+    }
+    let ran = Box::pin(truncate_all(database, state, stmt, &all)).await?;
+    answer(database, state, stream, own_block, &[], ran.map(|()| Some("TRUNCATE TABLE".to_string()))).await
+}
+
+async fn truncate_all(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stmt: &str,
+    all: &[(String, Triggers)],
+) -> io::Result<Result<(), Failure>> {
+    if let Err(e) = Box::pin(fire_truncate(database, state, all, Timing::Before)).await? {
+        return Ok(Err(e));
+    }
+    let running = state.triggers_suppressed.len();
+    state.triggers_suppressed.extend(all.iter().map(|(table, _)| table.clone()));
+    let ran = fresh(Box::pin(run_whole(database, state, stmt, &[], true))).await;
+    state.triggers_suppressed.truncate(running);
+    if let Err(e) = ran? {
+        return Ok(Err(e));
+    }
+    Box::pin(fire_truncate(database, state, all, Timing::After)).await
+}
+
+/// The tables' `TRUNCATE` triggers of one timing, table by table.
+async fn fire_truncate(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    all: &[(String, Triggers)],
+    timing: Timing,
+) -> io::Result<Result<(), Failure>> {
+    for (table, triggers) in all {
+        let fields = database.schema_view(table).map(|view| visible_fields(view.schema())).unwrap_or_default();
+        for (trigger, block) in triggers.iter().filter(|(t, _)| t.timing == timing) {
+            if let Err(e) = fresh(Box::pin(fire_one(database, state, trigger, block, Event::Truncate, &fields, None, None))).await? {
+                return Ok(Err(e));
+            }
+        }
+    }
+    Ok(Ok(()))
+}
+
+// --------------------------------------------------------------------- WITH
+
+/// The definitions of a `WITH` statement that may write, and the statement
+/// after them; `None` for any other statement, and for one that cannot be
+/// read, which who runs it refuses.
+pub(super) fn written_with(stmt: &str) -> Option<(Vec<CteDef>, String)> {
+    use crate::core::sql_scan::contains_ignore_ascii_case as contains;
+    if !crate::core::rql::cte::has_with_clause(stmt) || ![&b"insert"[..], b"update", b"delete"].iter().any(|w| contains(stmt, w)) {
+        return None;
+    }
+    crate::core::rql::cte::split_with(stmt).ok().flatten()
+}
+
+/// Runs a `WITH` some of whose writes fire triggers, in one transaction.
+///
+/// The engine runs a definition's write by itself, below the triggers. So
+/// each definition is run here, once and in order, a write that fires as any
+/// other such write; what it returns stands in its place as the constants
+/// they are for all that is run after it.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_with_clause<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    defs: &[CteDef],
+    rest: &str,
+    result_formats: &[i16],
+    omit_description: bool,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let own_block = state.transaction.is_none();
+    if own_block {
+        if let Err(e) = super::view_statements::run_internal(database, state, "BEGIN").await? {
+            return send_error_response(stream, sqlstate_for(&e), &e).await;
+        }
+    }
+    let mut out = Vec::new();
+    // Its privileges were asked as it was written (`fire_in_block`).
+    let was_internal = std::mem::replace(&mut state.partition_internal, true);
+    let ran = Box::pin(with_parts(database, state, &mut out, defs, rest, result_formats, omit_description)).await;
+    state.partition_internal = was_internal;
+    answer(database, state, stream, own_block, &out, ran?).await
+}
+
+/// The parts of [`run_with_clause`]: the command tag, or `None` when the
+/// statement's whole reply is in `out`.
+async fn with_parts(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    out: &mut Vec<u8>,
+    defs: &[CteDef],
+    rest: &str,
+    result_formats: &[i16],
+    omit_description: bool,
+) -> io::Result<Result<Option<String>, Failure>> {
+    use crate::core::rql::lexer_ir::returning_split;
+    // Each definition that has run, by name, as it is written from then on.
+    let mut known: Vec<(String, String)> = Vec::new();
+    for def in defs {
+        let body = def.body.trim();
+        let writes = ["INSERT", "UPDATE", "DELETE", "MERGE"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(body, w));
+        let returns = returning_split(body).is_some();
+        let rows = match firing_alone(database, state, body).await {
+            Some(Firing::Table { event, table, triggers }) => {
+                let all = match triggers {
+                    Ok(all) => all,
+                    Err(e) => return Ok(Err(e)),
+                };
+                let with = clause(&known, body);
+                let mut returned = Vec::new();
+                let ran = fresh(Box::pin(fire_in_block(
+                    database, state, &mut returned, body, event, &table, &all, &[], false, None, &with,
+                )));
+                if let Err(e) = ran.await? {
+                    return Ok(Err(e));
+                }
+                returned
+            }
+            _ if writes && !returns => {
+                let text = format!("{}{body}", clause(&known, body));
+                match fresh(Box::pin(run_whole(database, state, &text, &[], true))).await? {
+                    Ok(reply) => reply,
+                    Err(e) => return Ok(Err(e)),
+                }
+            }
+            _ => match fresh(Box::pin(run_whole(database, state, &alone(&known, def), &[], false))).await? {
+                Ok(reply) => reply,
+                Err(e) => return Ok(Err(e)),
+            },
+        };
+        // One that returns nothing has nothing to be read by its name.
+        if writes && !returns {
+            continue;
+        }
+        match constant(def, &decode(&rows)) {
+            Ok(text) => known.push((def.name.clone(), text)),
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+    let rest = rest.trim();
+    let with = clause(&known, rest);
+    if let Some(Firing::Table { event, table, triggers }) = firing_alone(database, state, rest).await {
+        let all = match triggers {
+            Ok(all) => all,
+            Err(e) => return Ok(Err(e)),
+        };
+        let ran = fresh(Box::pin(fire_in_block(
+            database,
+            state,
+            out,
+            rest,
+            event,
+            &table,
+            &all,
+            result_formats,
+            omit_description,
+            None,
+            &with,
+        )));
+        return Ok(ran.await?.map(Some));
+    }
+    let text = format!("{with}{rest}");
+    Ok(fresh(Box::pin(run_whole(database, state, &text, result_formats, omit_description))).await?.map(|reply| {
+        out.extend_from_slice(&reply);
+        None
+    }))
+}
+
+/// The definitions `text` names, by a word it holds.
+fn named_in<'a>(known: &'a [(String, String)], text: &str) -> Vec<&'a str> {
+    known
+        .iter()
+        .filter(|(name, _)| crate::core::sql_scan::contains_ignore_ascii_case(text, name.to_ascii_lowercase().as_bytes()))
+        .map(|(_, definition)| definition.as_str())
+        .collect()
+}
+
+/// The `WITH` clause `text` reads those definitions by, a space after it;
+/// "" when it names none.
+fn clause(known: &[(String, String)], text: &str) -> String {
+    match named_in(known, text) {
+        named if named.is_empty() => String::new(),
+        named => format!("WITH {} ", named.join(", ")),
+    }
+}
+
+/// `def` run for its rows, by its own name, which its body may read.
+fn alone(known: &[(String, String)], def: &CteDef) -> String {
+    use crate::core::rql::ctas::quote_ident;
+    let name = quote_ident(&def.name);
+    let columns = match &def.columns {
+        Some(columns) => format!(" ({})", columns.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ")),
+        None => String::new(),
+    };
+    let own = format!("{name}{columns} AS ({})", def.body);
+    let mut all = named_in(known, &def.body);
+    all.push(&own);
+    format!("WITH {}{} SELECT * FROM {name}", if def.recursive { "RECURSIVE " } else { "" }, all.join(", "))
+}
+
+/// `def` with the rows its body gave in the body's place, each value cast to
+/// its column's type.
+///
+/// A column of NULLs alone, and one of no row, is read as text whatever its
+/// cast says; so a row of values stands beside them, which the definition
+/// leaves out again.
+fn constant(def: &CteDef, rows: &Rows) -> Result<String, Failure> {
+    use crate::core::rql::ctas::quote_ident;
+    let mut names = rows.names.clone();
+    if let Some(columns) = &def.columns {
+        if columns.len() > names.len() {
+            return Err((
+                "42P10".into(),
+                format!(
+                    "WITH query \"{}\" has {} columns available but {} columns specified",
+                    def.name,
+                    names.len(),
+                    columns.len()
+                ),
+            ));
+        }
+        for (name, given) in names.iter_mut().zip(columns) {
+            *name = given.clone();
+        }
+    }
+    let casts: Vec<String> = rows
+        .types
+        .iter()
+        .map(|oid| {
+            cast_of_oid(*oid)
+                .map(str::to_string)
+                .or_else(|| crate::core::rql::catalog_model::format_type(i64::from(*oid), None))
+                .unwrap_or_else(|| "text".to_string())
+        })
+        .collect();
+    let name = quote_ident(&def.name);
+    let list = names.iter().map(|n| quote_ident(n)).collect::<Vec<_>>().join(", ");
+    let tuple = |row: &[Option<String>]| row.iter().zip(&casts).map(|(v, cast)| literal(v, Some(cast))).collect::<Vec<_>>().join(", ");
+    let beside: Vec<Option<String>> = casts.iter().map(|cast| stand_in(cast).map(str::to_string)).collect();
+    if rows.rows.is_empty() {
+        return Ok(format!("{name} AS (SELECT * FROM (VALUES ({})) AS rdb_rows({list}) WHERE false)", tuple(&beside)));
+    }
+    let untyped = casts.iter().enumerate().any(|(i, cast)| cast != "text" && rows.rows.iter().all(|r| r.get(i).is_none_or(Option::is_none)));
+    if untyped {
+        let mut tuples = vec![format!("(0, {})", tuple(&beside))];
+        tuples.extend(rows.rows.iter().enumerate().map(|(n, row)| format!("({}, {})", n + 1, tuple(row))));
+        return Ok(format!(
+            "{name} AS (SELECT {list} FROM (VALUES {}) AS rdb_rows(rdb_row, {list}) WHERE rdb_row > 0)",
+            tuples.join(", ")
+        ));
+    }
+    let tuples: Vec<String> = rows.rows.iter().map(|row| format!("({})", tuple(row))).collect();
+    Ok(format!("{name} AS (SELECT * FROM (VALUES {}) AS rdb_rows({list}))", tuples.join(", ")))
+}
+
+/// A value of type `cast`, never shown; `None` for a type this knows none of.
+fn stand_in(cast: &str) -> Option<&'static str> {
+    Some(match cast {
+        "smallint" | "integer" | "bigint" | "numeric" | "real" | "double precision" => "0",
+        "text" | "bpchar" | "bytea" => "",
+        "boolean" => "f",
+        "date" => "2000-01-01",
+        "timestamp" => "2000-01-01 00:00:00",
+        "timestamptz" => "2000-01-01 00:00:00+00",
+        "time" => "00:00:00",
+        "uuid" => "00000000-0000-0000-0000-000000000000",
+        "json" | "jsonb" => "{}",
+        "interval" => "00:00:00",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn def(name: &str, columns: Option<&[&str]>) -> CteDef {
+        CteDef {
+            name: name.to_string(),
+            body: "SELECT 1".to_string(),
+            columns: columns.map(|c| c.iter().map(|c| c.to_string()).collect()),
+            recursive: false,
+        }
+    }
+
+    fn rows(columns: &[(&str, u32)], rows: Vec<Vec<Option<&str>>>) -> Rows {
+        Rows {
+            names: columns.iter().map(|(n, _)| n.to_string()).collect(),
+            types: columns.iter().map(|(_, t)| *t).collect(),
+            rows: rows.into_iter().map(|r| r.into_iter().map(|v| v.map(str::to_string)).collect()).collect(),
+            description: None,
+            data: Vec::new(),
+        }
+    }
+
+    /// The rows a definition gave are written as constants of their types.
+    #[test]
+    fn a_definition_that_ran_is_its_rows() {
+        let two = rows(&[("id", 23), ("n", 25)], vec![vec![Some("1"), Some("it's")], vec![Some("2"), None]]);
+        assert_eq!(
+            constant(&def("moved", None), &two).unwrap(),
+            "moved AS (SELECT * FROM (VALUES (CAST('1' AS integer), CAST('it''s' AS text)), \
+             (CAST('2' AS integer), CAST(NULL AS text))) AS rdb_rows(id, n))"
+        );
+        assert_eq!(
+            constant(&def("m", Some(&["a"])), &rows(&[("id", 23)], Vec::new())).unwrap(),
+            "m AS (SELECT * FROM (VALUES (CAST('0' AS integer))) AS rdb_rows(a) WHERE false)"
+        );
+        assert_eq!(
+            constant(&def("m", None), &rows(&[("id", 23)], vec![vec![None]])).unwrap(),
+            "m AS (SELECT id FROM (VALUES (0, CAST('0' AS integer)), (1, CAST(NULL AS integer))) AS rdb_rows(rdb_row, id) WHERE rdb_row > 0)"
+        );
+        assert_eq!(constant(&def("m", Some(&["a", "b"])), &rows(&[("id", 23)], Vec::new())).unwrap_err().0, "42P10");
+    }
+
+    #[test]
+    fn a_part_reads_the_definitions_it_names() {
+        let known = vec![("a".to_string(), "a AS (x)".to_string()), ("moved".to_string(), "moved AS (y)".to_string())];
+        assert_eq!(clause(&known, "INSERT INTO t SELECT 1 FROM Moved"), "WITH moved AS (y) ");
+        assert_eq!(clause(&known, "DELETE"), "");
+        let (defs, rest) = written_with("WITH s AS (SELECT 1 id) INSERT INTO w SELECT id FROM s").unwrap();
+        assert_eq!((defs[0].name.as_str(), rest.as_str()), ("s", "INSERT INTO w SELECT id FROM s"));
+        assert!(written_with("WITH s AS (SELECT 1) SELECT * FROM s").is_none());
+    }
+
+    #[test]
+    fn the_columns_an_update_sets() {
+        assert_eq!(set_columns("UPDATE p SET id = id + 1, v = 'x' WHERE id = 3 RETURNING *"), Some(vec!["id".to_string(), "v".to_string()]));
+    }
+}

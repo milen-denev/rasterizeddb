@@ -50,6 +50,9 @@ pub const MAX_EXPRESSION_LEN: usize = 512;
 pub struct GeneratedColumn {
     pub column: String,
     pub expression: String,
+    /// The client's own text, where a call of a `CREATE FUNCTION` function was
+    /// put in to make `expression` (`stored_calls`).
+    pub written: Option<String>,
     pub is_deleted: bool,
 }
 
@@ -69,9 +72,7 @@ impl GeneratedColumn {
         }
         out[..name_len].copy_from_slice(&name[..name_len]);
 
-        let expression = self.expression.as_bytes();
-        let expression_len = expression.len().min(MAX_EXPRESSION_LEN);
-        out[129..129 + expression_len].copy_from_slice(&expression[..expression_len]);
+        out[129..129 + 513].copy_from_slice(&super::stored_calls::encode(&self.expression, self.written.as_deref(), 513));
 
         out[129 + 513] = u8::from(self.is_deleted);
         out
@@ -96,11 +97,28 @@ impl GeneratedColumn {
                 .map_err(|e| format!("invalid UTF-8 in generated-column record: {}", e))
         };
 
+        let (expression, written) = super::stored_calls::decode(&raw[129..129 + 513])
+            .map_err(|e| format!("invalid UTF-8 in generated-column record: {}", e))?;
         Ok(GeneratedColumn {
             column: read(0, 129)?,
-            expression: read(129, 513)?,
+            expression,
+            written,
             is_deleted: raw[129 + 513] != 0,
         })
+    }
+}
+
+impl GeneratedColumn {
+    /// The expression as its client wrote it, for a catalogue or a message.
+    pub fn shown(&self) -> std::borrow::Cow<'_, str> {
+        super::stored_calls::shown(&self.expression, self.written.as_deref())
+    }
+
+    /// The expression a row is judged or computed by now: its functions are
+    /// the ones that exist (`stored_calls::current`). `database` when the
+    /// caller has it.
+    pub(crate) fn current(&self, database: Option<u64>) -> Result<std::borrow::Cow<'_, str>, String> {
+        super::stored_calls::current(database, &self.expression, self.written.as_deref())
     }
 }
 
@@ -164,7 +182,7 @@ pub fn stage<S: StorageIO>(
     writes: &mut crate::core::torn_tail::SidecarWrites,
     entry: &GeneratedColumn,
 ) -> io::Result<()> {
-    if entry.expression.len() > MAX_EXPRESSION_LEN {
+    if super::stored_calls::stored_len(&entry.expression, entry.written.as_deref()) > MAX_EXPRESSION_LEN {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -176,6 +194,11 @@ pub fn stage<S: StorageIO>(
 
     writes.add(crate::core::torn_tail::sidecar_name(schema_io, "GEN.db"), &entry.into_vec());
     Ok(())
+}
+
+/// The generation expression of `column` as its client wrote it.
+pub fn shown_for<'a>(column: &str, generated: &'a [GeneratedColumn]) -> Option<std::borrow::Cow<'a, str>> {
+    generated.iter().find(|g| g.column.eq_ignore_ascii_case(column) && !g.is_deleted).map(GeneratedColumn::shown)
 }
 
 /// The generation expression declared for `column`, if any.
@@ -833,6 +856,7 @@ mod tests {
         let entry = GeneratedColumn {
             column: "total_amount".to_string(),
             expression: "subtotal + tax_amount + shipping_fee - discount_amount".to_string(),
+            written: None,
             is_deleted: false,
         };
         assert_eq!(GeneratedColumn::from_vec(&entry.into_vec()).unwrap(), entry);
@@ -958,6 +982,7 @@ mod tests {
         GeneratedColumn {
             column: column.to_string(),
             expression: expression.to_string(),
+            written: None,
             is_deleted: false,
         }
     }

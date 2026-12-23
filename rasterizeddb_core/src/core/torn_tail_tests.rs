@@ -315,6 +315,7 @@ impl Kind {
                 &crate::core::rql::generated::GeneratedColumn {
                     column: "b".into(),
                     expression: "a * 2".into(),
+                    written: None,
                     is_deleted: false,
                 },
             )
@@ -325,6 +326,7 @@ impl Kind {
                 &crate::core::rql::check::CheckConstraint {
                     name: "ck2".into(),
                     expression: "b > 0".into(),
+                    written: None,
                     is_deleted: false,
                 },
             )
@@ -1029,7 +1031,7 @@ impl Sidecar {
                 foreign_key::append(io, &fk).await
             }
             Sidecar::Chk => {
-                check::append(io, &check::CheckConstraint { name, expression: format!("v > {i}"), is_deleted: false }).await
+                check::append(io, &check::CheckConstraint { name, expression: format!("v > {i}"), written: None, is_deleted: false }).await
             }
             Sidecar::Uk => {
                 let key = unique_key::UniqueKey {
@@ -1044,7 +1046,7 @@ impl Sidecar {
                 unique_key::append(io, &key).await
             }
             Sidecar::Def => {
-                column_default::append(io, &column_default::ColumnDefault { column: name, expression: format!("{i}"), is_deleted: false, identity: None })
+                column_default::append(io, &column_default::ColumnDefault { column: name, expression: format!("{i}"), written: None, is_deleted: false, identity: None })
                     .await
             }
             Sidecar::Idx => {
@@ -1062,7 +1064,7 @@ impl Sidecar {
                     .await
             }
             Sidecar::Gen => {
-                generated::append(io, &generated::GeneratedColumn { column: name, expression: format!("v + {i}"), is_deleted: false })
+                generated::append(io, &generated::GeneratedColumn { column: name, expression: format!("v + {i}"), written: None, is_deleted: false })
                     .await
             }
             Sidecar::Json => {
@@ -1102,7 +1104,7 @@ impl Sidecar {
                 },
             ),
             Sidecar::Chk => {
-                check::stage(io, writes, &check::CheckConstraint { name, expression: format!("v > {i}"), is_deleted: false })
+                check::stage(io, writes, &check::CheckConstraint { name, expression: format!("v > {i}"), written: None, is_deleted: false })
             }
             Sidecar::Uk => unique_key::stage(
                 io,
@@ -1120,7 +1122,7 @@ impl Sidecar {
             Sidecar::Def => column_default::stage(
                 io,
                 writes,
-                &column_default::ColumnDefault { column: name, expression: format!("{i}"), is_deleted: false, identity: None },
+                &column_default::ColumnDefault { column: name, expression: format!("{i}"), written: None, is_deleted: false, identity: None },
             ),
             Sidecar::Idx => crate::core::index::decl::stage(
                 io,
@@ -1141,7 +1143,7 @@ impl Sidecar {
             Sidecar::Gen => generated::stage(
                 io,
                 writes,
-                &generated::GeneratedColumn { column: name, expression: format!("v + {i}"), is_deleted: false },
+                &generated::GeneratedColumn { column: name, expression: format!("v + {i}"), written: None, is_deleted: false },
             ),
             Sidecar::Json => json_map::stage(
                 io,

@@ -174,8 +174,10 @@ pub(crate) async fn try_load(database: &Arc<Database>, tx: Option<TxId>) -> Resu
             database.has_table(&table).then(|| Declared {
                 name: text(0).unwrap_or_default(),
                 table,
-                items: text(2).unwrap_or_default(),
-                predicate: text(3),
+                // Kept to be shown again, so a call of a JavaScript function
+                // is shown as the client wrote it.
+                items: text(2).map(|t| super::stored_calls::as_written(&t).into_owned()).unwrap_or_default(),
+                predicate: text(3).map(|t| super::stored_calls::as_written(&t).into_owned()),
                 if_not_exists: false,
             })
         })

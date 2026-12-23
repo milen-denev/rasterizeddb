@@ -283,6 +283,7 @@ pub fn apply_to_create(sql: &str, ct: &mut crate::core::rql::lexer_ct::CreateTab
             ct.generated.push(GeneratedColumn {
                 column: companion,
                 expression: super::companion_expression(&name, kind),
+                written: None,
                 is_deleted: false,
             });
             Ok(())

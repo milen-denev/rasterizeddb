@@ -1223,13 +1223,13 @@ fn table_columns(schema: &TableSchema) -> Vec<Column> {
                 None => "",
             };
             let generated =
-                crate::core::rql::generated::expression_for(&field.name, &schema.generated);
+                crate::core::rql::generated::shown_for(&field.name, &schema.generated);
             let default = if !identity.is_empty() {
                 None
             } else {
-                generated.map(str::to_string).or_else(|| {
-                    crate::core::rql::column_default::expression_for(&field.name, &schema.defaults)
-                        .map(str::to_string)
+                generated.as_deref().map(str::to_string).or_else(|| {
+                    crate::core::rql::column_default::shown_for(&field.name, &schema.defaults)
+                        .map(|d| d.into_owned())
                 })
             };
             Column {
@@ -1675,20 +1675,22 @@ fn table_indexes(
         });
     }
     for check in schema.checks.iter().filter(|c| !c.is_deleted) {
+        // As its client wrote it, a call of a function a call of it.
+        let written = check.shown();
         constraints.push(Constraint {
             oid: constraint_oid(name, &check.name),
             name: check.name.clone(),
             contype: "c",
             index: 0,
-            keys: columns_read(&check.expression, columns),
+            keys: columns_read(&written, columns),
             foreign_table: 0,
             foreign_keys: Vec::new(),
             on_update: "a",
             on_delete: "a",
             match_type: " ",
             foreign_columns: Vec::new(),
-            definition: format!("CHECK (({}))", check.expression.trim()),
-            expression: Some(format!("({})", check.expression.trim())),
+            definition: format!("CHECK (({}))", written.trim()),
+            expression: Some(format!("({})", written.trim())),
             delete_columns: Vec::new(),
             deferral: Default::default(),
         });

@@ -55,7 +55,7 @@ use rclite::Arc;
 use crate::core::database::Database;
 use crate::core::row::schema::{SchemaField, TableSchema};
 use crate::core::rql::{
-    check, column_default, foreign_key, generated, json_map, nullable, path_index, type_modifier,
+    check, column_default, foreign_key, generated, json_map, nullable, path_index, stored_calls, type_modifier,
     unique_key,
 };
 use crate::core::storage_providers::backend::DbStorageProvider;
@@ -997,10 +997,13 @@ pub(crate) async fn rename_column(
     }
     for c in decl.checks.live_all() {
         let expression = rewrite(&c.expression);
-        if expression == c.expression {
+        // The client's text follows as well: a call of a function in it is
+        // resolved from there (`stored_calls`).
+        let written = c.written.as_deref().map(&rewrite);
+        if expression == c.expression && written == c.written {
             continue;
         }
-        if expression.len() > check::MAX_EXPRESSION_LEN {
+        if stored_calls::stored_len(&expression, written.as_deref()) > check::MAX_EXPRESSION_LEN {
             return Err(format!(
                 "cannot rename column {from} to {to}: check constraint {} would exceed {} characters",
                 c.name,
@@ -1019,6 +1022,7 @@ pub(crate) async fn rename_column(
             &name,
             check::CheckConstraint {
                 expression,
+                written,
                 ..c
             },
         );
@@ -1038,10 +1042,13 @@ pub(crate) async fn rename_column(
             continue;
         }
         let expression = rewrite(&g.expression);
-        if expression == g.expression {
+        // The client's text follows as well: a call of a function in it is
+        // resolved from there (`stored_calls`).
+        let written = g.written.as_deref().map(&rewrite);
+        if expression == g.expression && written == g.written {
             continue;
         }
-        if expression.len() > generated::MAX_EXPRESSION_LEN {
+        if stored_calls::stored_len(&expression, written.as_deref()) > generated::MAX_EXPRESSION_LEN {
             return Err(format!(
                 "cannot rename column {from} to {to}: the expression of generated column {} would \
                  exceed {} characters",
@@ -1061,6 +1068,7 @@ pub(crate) async fn rename_column(
             &column,
             generated::GeneratedColumn {
                 expression,
+                written,
                 ..g
             },
         );

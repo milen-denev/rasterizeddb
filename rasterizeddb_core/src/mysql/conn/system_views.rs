@@ -517,7 +517,7 @@ impl Session {
                 for table in self.listed(false).await.map_err(engine_error)? {
                     let Some(view) = database.schema_view(&table.name) else { continue };
                     for check in view.schema().checks.iter().filter(|c| !c.is_deleted && !declared::is_type_check(&c.name)) {
-                        let clause = declared::mysql_expression(&check.expression).unwrap_or_else(|| check.expression.clone());
+                        let clause = declared::mysql_expression(&check.shown()).unwrap_or_else(|| check.shown().into_owned());
                         out.push(vec![def(), some(db.as_str()), some(check.name.as_str()), Some(format!("({clause})"))]);
                     }
                 }

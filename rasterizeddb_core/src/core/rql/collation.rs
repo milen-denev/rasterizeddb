@@ -706,6 +706,7 @@ fn add_companion(ct: &mut crate::core::rql::lexer_ct::CreateTable, column: &str,
     ct.generated.push(GeneratedColumn {
         column: companion.clone(),
         expression: companion_expression(column, strength).expect("nondeterministic"),
+        written: None,
         is_deleted: false,
     });
     Ok(companion)

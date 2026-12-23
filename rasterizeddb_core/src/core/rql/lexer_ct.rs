@@ -308,6 +308,7 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                         // An unnamed one is named once every check is read.
                         name: constraint_name(col_def).unwrap_or_default(),
                         expression,
+                        written: None,
                         is_deleted: false,
                     });
                     continue;
@@ -590,12 +591,13 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                 defaults.push(crate::core::rql::column_default::ColumnDefault {
                     column: name.clone(),
                     expression,
+                    written: None,
                     is_deleted: false,
                     identity,
                 });
             } else if let Some(expression) = default_expression {
                 if let Err(reason) =
-                    crate::core::rql::column_default::validate(
+                    crate::core::rql::column_default::validate_as_read(
                         &expression,
                         &data_type,
                         data_type == DbType::DECIMAL
@@ -610,6 +612,7 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                 defaults.push(crate::core::rql::column_default::ColumnDefault {
                     column: name.clone(),
                     expression,
+                    written: None,
                     is_deleted: false,
                     identity: None,
                 });
@@ -623,6 +626,7 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                         "nextval('{}')",
                         crate::core::rql::sequence::sequence_name(&table_name, &name)
                     ),
+                    written: None,
                     is_deleted: false,
                     identity: None,
                 });
@@ -659,6 +663,7 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                 generated.push(crate::core::rql::generated::GeneratedColumn {
                     column: name.clone(),
                     expression,
+                    written: None,
                     is_deleted: false,
                 });
             }

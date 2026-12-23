@@ -578,6 +578,7 @@ async fn family_registers(family: Family) {
                         let entry = crate::core::rql::check::CheckConstraint {
                             name: "fam_ck".into(),
                             expression: "v >= 0".into(),
+                            written: None,
                             is_deleted: false,
                         };
                         let _ = crate::core::rql::check::append(io_schema, &entry).await;
@@ -735,6 +736,7 @@ async fn a_reload_outside_every_statement_takes_its_own_ticket() {
             let entry = crate::core::rql::check::CheckConstraint {
                 name: "rb_ck".into(),
                 expression: "v >= 0".into(),
+                written: None,
                 is_deleted: false,
             };
             crate::core::rql::check::append(old.io_schema.clone(), &entry)

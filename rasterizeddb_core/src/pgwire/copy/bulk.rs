@@ -75,6 +75,8 @@ enum From {
 /// What every thread reads to turn a line into a row.
 struct Shape {
     schema: TableSchema,
+    /// `Database::id`: whose functions the checks call.
+    database: u64,
     modifiers: Vec<TypeModifier>,
     /// The row's fields in the order they are stored.
     fields: Vec<(SchemaField, From)>,
@@ -135,7 +137,7 @@ pub(super) fn enabled() -> bool {
 const KNOWN: [i64; 22] = [16, 17, 20, 21, 23, 25, 114, 650, 700, 701, 829, 869, 1042, 1043, 1082, 1083, 1114, 1184, 1186, 1700, 2950, 3802];
 
 impl Shape {
-    fn of(schema: &TableSchema, columns: &[(String, i64)], copy: &Copy) -> Option<Shape> {
+    fn of(database: u64, schema: &TableSchema, columns: &[(String, i64)], copy: &Copy) -> Option<Shape> {
         let modifiers = schema.type_modifiers.to_vec();
         let live = |f: &&SchemaField| !f.is_deleted;
         let mut taken = Vec::with_capacity(columns.len());
@@ -193,6 +195,7 @@ impl Shape {
         fields.sort_by_key(|(f, _)| f.write_order);
         Some(Shape {
             schema: schema.clone(),
+            database,
             modifiers,
             fields,
             columns: taken,
@@ -293,7 +296,7 @@ impl Shape {
                 size: field.size,
             });
         }
-        executor::check_constraints_hold(&self.schema.name, &self.schema, &row.columns_writing_data).ok()?;
+        executor::check_constraints_hold(&self.schema.name, &self.schema, &row.columns_writing_data, self.database).ok()?;
         Some(row)
     }
 }
@@ -808,7 +811,7 @@ impl Lane {
         if sent_on && !schema.special.is_column_only() {
             return None;
         }
-        let shape = Shape::of(schema, columns, copy)?;
+        let shape = Shape::of(database.id, schema, columns, copy)?;
         let routes = if database.declared_partitions.contains(table) {
             let routes = Routes::load(database, state, table).await?;
             let places = routes
@@ -1040,7 +1043,7 @@ fn same_shape(a: &TableSchema, b: &TableSchema) -> bool {
                 && a.is_deleted == b.is_deleted
         })
         && a.checks.len() == b.checks.len()
-        && a.checks.iter().zip(&b.checks).all(|(a, b)| a.expression == b.expression && a.is_deleted == b.is_deleted)
+        && a.checks.iter().zip(&b.checks).all(|(a, b)| a.shown() == b.shown() && a.is_deleted == b.is_deleted)
         && b.foreign_keys.is_empty() == a.foreign_keys.is_empty()
 }
 

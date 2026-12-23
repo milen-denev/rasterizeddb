@@ -288,8 +288,9 @@ impl UniqueKey {
     /// The predicate as `pg_indexes` prints it: in parentheses, unless it is a
     /// bare column.
     pub fn predicate_display(&self) -> Option<String> {
-        let text = self.predicate.as_deref()?.trim();
-        let inner = strip_outer_parens(text);
+        // A call of a JavaScript function as the client wrote it.
+        let text = super::stored_calls::as_written(self.predicate.as_deref()?.trim());
+        let inner = strip_outer_parens(&text);
         let bare = !inner.is_empty()
             && inner.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '"');
         Some(if bare {

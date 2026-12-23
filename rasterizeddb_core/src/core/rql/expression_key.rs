@@ -40,9 +40,9 @@ pub fn is_column(name: &str) -> bool {
 /// expression-key column whose declaration is known; the name otherwise.
 pub fn shown(name: &str, generated: &[GeneratedColumn]) -> String {
     if is_column(name)
-        && let Some(expression) = crate::core::rql::generated::expression_for(name, generated)
+        && let Some(expression) = crate::core::rql::generated::shown_for(name, generated)
     {
-        return expression.to_string();
+        return expression.into_owned();
     }
     name.to_string()
 }
@@ -52,7 +52,7 @@ pub fn shown(name: &str, generated: &[GeneratedColumn]) -> String {
 pub fn shown_in(message: &str, generated: &[GeneratedColumn]) -> String {
     let mut out = message.to_string();
     for g in generated.iter().filter(|g| !g.is_deleted && is_column(&g.column)) {
-        out = out.replace(&g.column, &g.expression);
+        out = out.replace(&g.column, &g.shown());
     }
     out
 }
@@ -266,10 +266,17 @@ pub fn plan(database: &Database, sql: &str) -> Result<Option<Plan>, String> {
             continue;
         }
         let expression = unwrapped(without_modifiers(item));
-        if crate::core::rql::generated::is_volatile(expression) || crate::core::rql::generated::moves_a_sequence(expression) {
+        // Read with the functions it calls put in; the column keeps the
+        // client's text beside that (`stored_calls`), and is named after it.
+        let resolved = crate::core::rql::stored_calls::current(Some(database.id), expression, Some(expression))
+            .map_err(|e| format!("cannot read the index expression {expression}: {e}"))?;
+        let volatile = |text: &str| {
+            crate::core::rql::generated::is_volatile(text) || crate::core::rql::generated::moves_a_sequence(text)
+        };
+        if volatile(expression) || volatile(&resolved) {
             return Err(format!("functions in index expression must be marked IMMUTABLE: {expression}"));
         }
-        let parsed = crate::core::rql::generated::parse_expression(expression, &fields)
+        let parsed = crate::core::rql::generated::parse_expression(&resolved, &fields)
             .map_err(|e| format!("cannot read the index expression {expression}: {e}"))?;
         let column = column_name(expression);
         if !items.iter().any(|i| i == &column) {
@@ -332,8 +339,21 @@ mod tests {
     #[test]
     fn a_hidden_column_is_shown_as_its_expression() {
         let column = column_name("lower(name)");
-        let generated = vec![GeneratedColumn { column: column.clone(), expression: "lower(name)".to_string(), is_deleted: false }];
+        let generated = vec![GeneratedColumn { column: column.clone(), expression: "lower(name)".to_string(), written: None, is_deleted: false }];
         assert_eq!(shown(&column, &generated), "lower(name)");
+        // One that calls a function, as its client wrote it.
+        let calling = column_name("f(name)");
+        let generated = vec![
+            generated[0].clone(),
+            GeneratedColumn {
+                column: calling.clone(),
+                expression: "CAST((name || '!') AS text)".to_string(),
+                written: Some("f(name)".to_string()),
+                is_deleted: false,
+            },
+        ];
+        assert_eq!(shown(&calling, &generated), "f(name)");
+        assert_eq!(shown_in(&format!("key ({calling})"), &generated), "key (f(name))");
         assert_eq!(shown("org", &generated), "org");
         assert_eq!(shown(&column, &[]), column);
     }

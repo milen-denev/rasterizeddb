@@ -934,7 +934,10 @@ impl TableSchema {
         // A check this binary keeps unenforced, or cannot compile (stored by
         // an older one), is said in the log when the table opens: it was said
         // only to the session that declared it.
-        for check in table_schema.checks.iter().filter(|c| !c.is_deleted) {
+        // One that calls a function is judged by the write, which refuses the
+        // row it cannot be asked for: its text may stand here without the
+        // function (`stored_calls::encode`).
+        for check in table_schema.checks.iter().filter(|c| !c.is_deleted && c.written.is_none()) {
             match crate::core::rql::executor::check_status(&check.expression, &table_schema.fields) {
                 Ok(None) => {}
                 Ok(Some(why)) => crate::core::rql::executor::report_unenforced_once(&table_schema.name, &check.name, &why, true),

@@ -572,9 +572,9 @@ impl Session {
                 lines.push(line);
             }
             for check in view.schema().checks.iter().filter(|c| !c.is_deleted && !declared::is_type_check(&c.name)) {
-                match declared::mysql_expression(&check.expression) {
+                match declared::mysql_expression(&check.shown()) {
                     Some(words) => lines.push(format!("  CONSTRAINT {} CHECK ({words})", quoted(&check.name))),
-                    None => left_out.push(format!("CONSTRAINT {} CHECK ({})", quoted(&check.name), check.expression)),
+                    None => left_out.push(format!("CONSTRAINT {} CHECK ({})", quoted(&check.name), check.shown())),
                 }
             }
         }

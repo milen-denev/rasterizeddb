@@ -2092,11 +2092,11 @@ async fn build(
                         crate::core::rql::column_default::IdentityKind::Always => "ALWAYS",
                         _ => "BY DEFAULT",
                     });
-                    let generated = crate::core::rql::generated::expression_for(&field.name, &schema.generated);
-                    let default = match (identity, generated, user_type) {
+                    let generated = crate::core::rql::generated::shown_for(&field.name, &schema.generated);
+                    let default = match (identity, &generated, user_type) {
                         (None, None, Some(c)) => c.default.clone(),
                         (None, None, None) => {
-                            crate::core::rql::column_default::expression_for(&field.name, &schema.defaults).map(|d| d.to_string())
+                            crate::core::rql::column_default::shown_for(&field.name, &schema.defaults).map(|d| d.into_owned())
                         }
                         _ => None,
                     };

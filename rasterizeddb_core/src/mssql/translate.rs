@@ -1609,7 +1609,7 @@ fn check_objects(env: &dyn Env) -> Vec<(i64, String, String, String, Option<Stri
         for c in view.schema().checks.iter().filter(|c| !c.is_deleted) {
             let name = env.shown_object(&name_key(&c.name)).unwrap_or_else(|| plain_name(&c.name));
             let definition = x.defines(&t).then(|| {
-                let e = plain_name(c.expression.trim());
+                let e = plain_name(c.shown().trim());
                 if e.starts_with('(') && e.ends_with(')') { e } else { format!("({e})") }
             });
             out.push((object_id(&format!("{t}.{}", c.name)), name, t.clone(), c.name.clone(), definition));
@@ -1630,7 +1630,7 @@ fn default_objects(env: &dyn Env) -> Vec<(i64, String, String, String)> {
         let Some(view) = database.schema_view(&t) else { continue };
         let schema = view.schema();
         for f in schema.fields.iter().filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name)) {
-            let Some(default) = schema.defaults.iter().filter(|d| !d.is_deleted && d.column == f.name).map(|d| d.expression.clone()).next_back()
+            let Some(default) = schema.defaults.iter().filter(|d| !d.is_deleted && d.column == f.name).map(|d| d.shown().into_owned()).next_back()
             else {
                 continue;
             };
@@ -4727,7 +4727,7 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                         "({id}, {}, {}, {}, {}, 'C', 'CHECK_CONSTRAINT', false, 1, false, false, true, {})",
                         sql_str(&name),
                         object_id(&t),
-                        check_column(schema, &check.expression),
+                        check_column(schema, &check.shown()),
                         definition.as_deref().map(sql_str).unwrap_or_else(|| "CAST(NULL AS text)".into()),
                         cx.env.shown_object(&name_key(&engine)).is_none()
                     ))

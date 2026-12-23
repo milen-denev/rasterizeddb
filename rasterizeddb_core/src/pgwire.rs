@@ -1826,6 +1826,44 @@ fn catalogue_guard(state: &SessionState, stmt: &str) -> Option<(&'static str, St
     crate::core::rql::privileges::catalog_refusal(stmt)
 }
 
+/// `text`, a statement whose views are written out, with the calls their
+/// queries make put in; `None` when there are none. `reader`, a role that
+/// does not administer, must hold EXECUTE on each; `None` asks nothing.
+async fn put_in_view_calls(
+    database: &Arc<Database>,
+    state: &SessionState,
+    text: &str,
+    reader: Option<&str>,
+) -> Result<Option<String>, (&'static str, String)> {
+    use crate::core::rql::functions::inline_calls;
+    let tx = state.current_tx();
+    if reader.is_none() {
+        return inline_calls(database, text, tx, None, false).await;
+    }
+    // As for the statement's own calls: the invoker's functions first, then
+    // the SECURITY DEFINER ones, whose bodies are their owners'.
+    let invokers = inline_calls(database, text, tx, reader, true).await?;
+    let left = invokers.as_deref().unwrap_or(text);
+    if let Some(refusal) = privilege_statements::definer_refusal(database, state, left).await {
+        return Err(refusal);
+    }
+    Ok(inline_calls(database, left, tx, None, false).await?.or(invokers))
+}
+
+/// The refusal of `stmt` for a function that a view it reads calls and
+/// `reader` may not.
+async fn view_calls_refusal(
+    database: &Arc<Database>,
+    state: &SessionState,
+    stmt: &str,
+    reader: Option<&str>,
+) -> Option<(&'static str, String)> {
+    reader?;
+    // A failure of the expansion is reported where it is done.
+    let expanded = crate::core::rql::views::expand(database, stmt, state.current_tx(), Default::default()).await.ok()??;
+    put_in_view_calls(database, state, &expanded, reader).await.err()
+}
+
 /// Runs `fut`, a statement run for another, outside the reply hold.
 pub(super) async fn internal_run<F: std::future::Future>(fut: F) -> F::Output {
     INTERNAL_RUN.scope((), fut).await
@@ -9481,6 +9519,23 @@ where
     state.statement_sqlstate = None;
     // What an error's position counts in (`error_position`).
     state.error_text.clear();
+    // The internal call of a JavaScript function, before any pass that
+    // writes one: in a client's own text it is refused, and read as the
+    // function's name in a dump (`stored_calls::client_text`). A statement
+    // the engine runs for another holds what the rewrite put there.
+    let by_name;
+    let stmt = if state.view_internal || state.partition_internal || state.system_catalog || state.system_statement {
+        stmt
+    } else {
+        match crate::core::rql::stored_calls::client_text(stmt) {
+            Ok(std::borrow::Cow::Borrowed(_)) => stmt,
+            Ok(std::borrow::Cow::Owned(text)) => {
+                by_name = text;
+                by_name.as_str()
+            }
+            Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+        }
+    };
     // `CREATE ANALYTICS TABLE` is the CREATE TABLE it stands for from here
     // on (`rql::analytics`).
     let expanded;
@@ -12281,7 +12336,10 @@ where
     // `DO $$ … $$`: a PL/pgSQL block run once (`trigger_exec::run_do`).
     if let Some(parsed) = trigger_exec::parse_do(stmt) {
         let outcome = match parsed {
-            Ok(body) => trigger_exec::run_do(database, state, &body).await?,
+            Ok(body) => match crate::core::rql::stored_calls::body_refusal(&body) {
+                Some((code, message)) => Err((code.to_string(), message)),
+                None => trigger_exec::run_do(database, state, &body).await?,
+            },
             Err(e) => Err(e),
         };
         return match outcome {
@@ -12702,8 +12760,12 @@ where
     }
     // A PL/pgSQL function with more to its body than a RETURN, called with
     // constant arguments: run first, its value in the call's place.
+    // Not one in a declaration, which every row evaluates again: run here,
+    // its one value was the DEFAULT of every row.
+    let declares = crate::core::rql::stored_calls::is_declaration(stmt);
     let plpgsql_ran;
-    let stmt = match trigger_exec::run_plpgsql_calls(database, state, stmt).await? {
+    let ran = if declares { Ok(trigger_exec::RanCalls::None) } else { trigger_exec::run_plpgsql_calls(database, state, stmt).await? };
+    let stmt = match ran {
         Ok(trigger_exec::RanCalls::None) => stmt,
         Ok(trigger_exec::RanCalls::Wrote) => {
             state.names_resolved = resolved;
@@ -12749,9 +12811,19 @@ where
     }
     // A call of a `CREATE FUNCTION` function, as its body
     // (`rql::functions`), before views are expanded: a body may read one.
+    // A declaration keeps its calls as they are written: the table stores
+    // them so, and puts the functions in when a row needs them
+    // (`rql::stored_calls`). Put in here all the same, for the role's
+    // EXECUTE and the errors of a call that cannot be made.
     let inlined_calls;
     let stmt = match crate::core::rql::functions::inline_calls(database, stmt, state.current_tx(), sequence_role, sequence_role.is_some()).await {
         Ok(None) => stmt,
+        Ok(Some(_)) if declares => stmt,
+        Err(("0A000", message)) if declares && message.starts_with("PL/pgSQL function ") => {
+            let message = format!("a DEFAULT, a CHECK, a generated column or an index is evaluated for each row: {message}");
+            fail_statement(state, stream, "0A000", &message).await?;
+            return Ok(());
+        }
         Ok(Some(text)) => {
             crate::core::rql::prepared::note_rewritten();
             // A body may read a temporary table: its names are resolved as
@@ -12786,8 +12858,9 @@ where
         fail_statement(state, stream, code, &message).await?;
         return Ok(());
     }
-    // Only whether there is one from here on: what is below takes the
-    // session whole.
+    // Only whether there is one from here on, and its name apart: what is
+    // below takes the session whole.
+    let reader = sequence_role.filter(|_| database.has_table(crate::core::rql::views::VIEW_TABLE)).map(str::to_string);
     let sequence_role = sequence_role.map(|_| ());
     // The rows of a query into a columnar table, written as a COPY's are.
     #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
@@ -12800,6 +12873,7 @@ where
     // SECURITY DEFINER functions, left as calls above: checked as their
     // owners, then put in (R2).
     let inlined_definers;
+    let mut views_checked = false;
     let stmt = if sequence_role.is_some() {
         if let Some((code, message)) = privilege_statements::definer_refusal(database, state, stmt).await {
             fail_statement(state, stream, code, &message).await?;
@@ -12807,8 +12881,17 @@ where
         }
         match crate::core::rql::functions::inline_calls(database, stmt, state.current_tx(), None, false).await {
             Ok(None) => stmt,
+            Ok(Some(_)) if declares => stmt,
             Ok(Some(text)) => match rewrite_statement_text(database, &text) {
                 Ok(again) => {
+                    // The views the statement itself reads are asked for
+                    // their functions here: those a SECURITY DEFINER body
+                    // reads are read as its owner.
+                    if let Some((code, message)) = view_calls_refusal(database, state, stmt, reader.as_deref()).await {
+                        fail_statement(state, stream, code, &message).await?;
+                        return Ok(());
+                    }
+                    views_checked = true;
                     inlined_definers = again.into_owned();
                     inlined_definers.as_str()
                 }
@@ -12854,9 +12937,10 @@ where
                 crate::core::rql::prepared::note_rewritten();
                 // A function a view's query calls is put in here: the view's
                 // text is new to this statement, and its calls were not there
-                // when the statement's own were put in. As the view's, not
-                // the reader's: EXECUTE is not asked of who reads the view.
-                let text = match crate::core::rql::functions::inline_calls(database, &text, state.current_tx(), None, false).await {
+                // when the statement's own were put in. EXECUTE is asked of
+                // the role that reads the view, as in PostgreSQL, which asks
+                // the view's owner for the tables only.
+                let text = match put_in_view_calls(database, state, &text, reader.as_deref().filter(|_| !views_checked)).await {
                     Ok(Some(inlined)) if stores(&inlined) > stores(&text) => {
                         let named = format!("permission denied: \"{}…\" is a system catalog", crate::core::rql::rollups::STORE);
                         return fail_statement(state, stream, "42501", &named).await;
@@ -13090,6 +13174,14 @@ where
     let named_index = crate::core::rql::expression_key::named(stmt);
     let stmt = named_index.as_deref().unwrap_or(stmt);
     let expression_keyed;
+    // An expression that calls a function is read with the functions this
+    // transaction sees.
+    if crate::core::rql::expression_key::is_statement(stmt)
+        && let Some(wait) =
+            crate::core::rql::functions::ready(database, state.current_tx().unwrap_or(crate::core::mvcc::transaction::FROZEN_TX))
+    {
+        wait.await;
+    }
     let stmt = match crate::core::rql::expression_key::plan(database, stmt) {
         Ok(None) => stmt,
         Ok(Some(plan)) => {

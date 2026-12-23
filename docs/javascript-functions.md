@@ -142,10 +142,16 @@ numeric of more than 15 digits are strings), booleans are booleans,
 ## Only through CREATE FUNCTION
 
 JavaScript runs only as the body of a function in the catalogue. The
-server rewrites a call to an internal function, `__rdb_js`; that function
-written by hand in a statement is refused unless the source it carries is
-exactly a catalogue function's, so no client runs JavaScript that
-`CREATE FUNCTION` did not check.
+server rewrites a call to an internal function, `__rdb_js`; a statement
+that runs with that function written by hand is refused with `42883`, so
+no client runs JavaScript that `CREATE FUNCTION` did not check. In a
+`CREATE` or `ALTER` statement, as a dump of an earlier release holds, it is
+read as a call of the function it names.
+
+A `DEFAULT`, a `CHECK`, a generated column and an expression index keep the
+call as it was written and use the function as it is now, so
+`CREATE OR REPLACE FUNCTION` reaches them. Values already stored, in a
+generated column or an index, are not computed again.
 
 ## Errors
 

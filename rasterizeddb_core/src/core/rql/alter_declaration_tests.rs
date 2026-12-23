@@ -263,6 +263,7 @@ async fn leftover_constraints_naming_a_free_name_are_retired_when_it_is_taken() 
             &check::CheckConstraint {
                 name: format!("{table}_g_check"),
                 expression: "g > 0".into(),
+                written: None,
                 is_deleted: false,
             },
         )
@@ -627,6 +628,7 @@ async fn a_stale_generated_record_under_the_target_does_not_capture_the_renamed_
         &GeneratedColumn {
             column: "b".into(),
             expression: "a * 2".into(),
+            written: None,
             is_deleted: false,
         },
     )

@@ -108,6 +108,31 @@ pub fn parse(sql: &str) -> Option<Result<Truncate, String>> {
     }))
 }
 
+/// The tables `statement` empties, by the names they are kept under: those
+/// it names (one that is no table as written), then with `CASCADE` every one
+/// whose foreign key references them, as `executor::execute_truncate` finds
+/// them.
+pub(crate) fn emptied(database: &crate::core::database::Database, statement: &Truncate) -> Vec<String> {
+    let mut tables: Vec<String> = Vec::new();
+    for name in &statement.tables {
+        let table = database.resolve_key(name).unwrap_or_else(|| name.clone());
+        if !tables.contains(&table) {
+            tables.push(table);
+        }
+    }
+    let mut at = 0;
+    while statement.cascade && at < tables.len() {
+        for (child, fk) in database.referencing_keys(&tables[at]) {
+            let child = database.resolve_key(&child).unwrap_or(child);
+            if !fk.is_deleted && !tables.contains(&child) {
+                tables.push(child);
+            }
+        }
+        at += 1;
+    }
+    tables
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

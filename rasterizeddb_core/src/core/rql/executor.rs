@@ -4895,9 +4895,7 @@ fn default_literal_for(database: &Arc<Database>, table: &str, column: &str) -> S
         return "NULL".to_string();
     };
     let schema = view.schema();
-    let Some(expression) =
-        crate::core::rql::column_default::expression_for(column, &schema.defaults)
-    else {
+    let Some(default) = crate::core::rql::column_default::declared_for(column, &schema.defaults) else {
         return "NULL".to_string();
     };
     let db_type = schema
@@ -4906,8 +4904,11 @@ fn default_literal_for(database: &Arc<Database>, table: &str, column: &str) -> S
         .find(|f| f.name.eq_ignore_ascii_case(column))
         .map(|f| f.db_type.clone())
         .unwrap_or(crate::core::db_type::DbType::STRING);
-    crate::core::rql::column_default::evaluate(expression, &db_type, database.id)
-        .unwrap_or_else(|_| "NULL".to_string())
+    // One that cannot be evaluated is written as its expression, so the
+    // UPDATE of a row fails with its reason: as NULL, the child silently lost
+    // its key where PostgreSQL fails the statement.
+    crate::core::rql::column_default::value_for_row(default, &db_type, database.id)
+        .unwrap_or_else(|_| format!("({})", default.expression.trim()))
 }
 
 /// The values a `DELETE` is about to remove from one referenced column, or
@@ -4987,6 +4988,56 @@ async fn check_self_references(
                 table, check.fk_name, table
             ));
         }
+    }
+    Ok(())
+}
+
+/// The names a put-off action (`triggers::HeldAction`) is written with: the
+/// child, and each of its key's columns, a companion's as the column it
+/// stands for, which is the one a statement may name.
+fn held_names(child_table: &str, columns: &[String]) -> (String, Vec<String>) {
+    use crate::core::rql::{collation::base_of_key, views::quote_ident};
+    (quote_ident(child_table), columns.iter().map(|c| quote_ident(base_of_key(c).trim_matches('"'))).collect())
+}
+
+/// `ON UPDATE CASCADE` into a column with a case-insensitive collation is
+/// known here by the companion's folded value alone, which is not what the
+/// child is to store.
+fn held_cascade_refusal(fk: &crate::core::rql::foreign_key::ForeignKey, child_table: &str) -> Option<String> {
+    fk.columns
+        .iter()
+        .any(|c| crate::core::rql::collation::companion_of(c.trim_matches('"')).is_some())
+        .then(|| {
+            format!(
+                "ON UPDATE CASCADE of foreign key \"{}\" is not supported: its column has a nondeterministic collation \
+                 and table \"{}\" has UPDATE triggers",
+                fk.name, child_table
+            )
+        })
+}
+
+/// After a put-off action ran as a statement of its own: a child row that
+/// still holds a key that is gone fails the parent's write. One of the
+/// child's triggers kept it (`RETURN NULL`), or its default is such a key.
+/// PostgreSQL leaves a row a trigger kept as it is, referencing nothing;
+/// here the key holds.
+pub(crate) async fn held_action_left(
+    database: &Arc<Database>,
+    action: &crate::core::rql::triggers::HeldAction,
+    tx: TxId,
+) -> Result<(), String> {
+    let left = match action.fk.single() {
+        None => fk_composite::referenced_by_child(database, &action.child, &action.fk, &action.keys, tx).await?,
+        Some((column, _)) => {
+            let literals: Vec<String> = action.keys.iter().flatten().cloned().collect();
+            !referenced_values_now(database, &action.child, column, &literals, tx, Some(1), KeySide::Child)
+                .await
+                .map_err(|e| format!("foreign key \"{}\" could not be checked: {}", action.fk.name, e))?
+                .is_empty()
+        }
+    };
+    if left {
+        return Err(fk_composite::parent_violation(&action.parent, &action.fk, &action.child));
     }
     Ok(())
 }
@@ -5122,6 +5173,31 @@ async fn apply_on_delete(
             if !referencing.is_empty() {
                 return Err(violation());
             }
+            continue;
+        }
+
+        // A child with triggers for the action: left to the listener, which
+        // fires them (`triggers::holding`).
+        let event = match fk.on_delete {
+            ReferentialAction::Cascade => crate::core::rql::triggers::Event::Delete,
+            _ => crate::core::rql::triggers::Event::Update,
+        };
+        if crate::core::rql::triggers::is_holding()
+            && Box::pin(crate::core::rql::triggers::holds(database, &child_table, event, tx)).await?
+        {
+            let (child, columns) = held_names(&child_table, &fk.columns);
+            let column = &columns[0];
+            crate::core::rql::triggers::hold(crate::core::rql::triggers::HeldAction {
+                statement: match fk.on_delete {
+                    ReferentialAction::Cascade => format!("DELETE FROM {child} WHERE {column} IN ({list})"),
+                    ReferentialAction::SetNull => format!("UPDATE {child} SET {column} = NULL WHERE {column} IN ({list})"),
+                    _ => format!("UPDATE {child} SET {column} = DEFAULT WHERE {column} IN ({list})"),
+                },
+                parent: parent_table.to_string(),
+                child: child_table.clone(),
+                keys: child_literals.into_iter().map(|l| vec![l]).collect(),
+                fk,
+            });
             continue;
         }
 
@@ -6083,6 +6159,53 @@ async fn apply_on_update(
         let vanished_literals: Vec<String> =
             vanished.iter().filter_map(|i| old_for_child[*i].clone()).collect();
 
+        // Left to the listener when the child has UPDATE triggers, as
+        // `apply_on_delete` leaves its actions.
+        if !fk.on_update.blocks()
+            && crate::core::rql::triggers::is_holding()
+            && Box::pin(crate::core::rql::triggers::holds(
+                database,
+                &child_table,
+                crate::core::rql::triggers::Event::Update,
+                tx,
+            ))
+            .await?
+        {
+            let (child, columns) = held_names(&child_table, &fk.columns);
+            let column = &columns[0];
+            let value = match fk.on_update {
+                ReferentialAction::Cascade => {
+                    if let Some(refusal) = held_cascade_refusal(&fk, &child_table) {
+                        return Err(refusal);
+                    }
+                    let new_of = |i: usize| change.new_literals[i].clone().unwrap_or_else(|| "NULL".to_string());
+                    match vanished.as_slice() {
+                        [one] => new_of(*one),
+                        many => {
+                            let whens: String = many
+                                .iter()
+                                .map(|i| {
+                                    let was = old_for_child[*i].as_deref().unwrap_or("NULL");
+                                    format!(" WHEN {column} = {was} THEN {}", new_of(*i))
+                                })
+                                .collect();
+                            format!("CASE{whens} ELSE {column} END")
+                        }
+                    }
+                }
+                ReferentialAction::SetNull => "NULL".to_string(),
+                _ => "DEFAULT".to_string(),
+            };
+            crate::core::rql::triggers::hold(crate::core::rql::triggers::HeldAction {
+                statement: format!("UPDATE {child} SET {column} = {value} WHERE {column} IN ({})", vanished_literals.join(", ")),
+                parent: parent_table.to_string(),
+                child: child_table.clone(),
+                keys: vanished_literals.into_iter().map(|l| vec![l]).collect(),
+                fk,
+            });
+            continue;
+        }
+
         let statement = match fk.on_update {
             // Restrict refused before the write, but onto the table itself.
             ReferentialAction::NoAction | ReferentialAction::Restrict => None,
@@ -6493,6 +6616,7 @@ where
         carried_indexes: Vec<(crate::core::index::IndexDecl, Vec<Option<String>>)>,
         carried_path_indexes: Vec<crate::core::rql::path_index::PathIndex>,
         defaults: Vec<crate::core::rql::column_default::ColumnDefault>,
+        added: AddedGenerated,
     }
 
     let family = database.transactions.top_level(reader);
@@ -6522,7 +6646,8 @@ where
                     let (mut definition, carried_indexes, carried_path_indexes) = rewrite_definition(&shell.schema, &ordered);
                     let versions = reshape(&mut definition, versions)?;
                     let defaults = definition.defaults.clone();
-                    Ok((definition, Plan { versions, carried_indexes, carried_path_indexes, defaults }))
+                    let added = AddedGenerated::of(&definition, &ordered);
+                    Ok((definition, Plan { versions, carried_indexes, carried_path_indexes, defaults, added }))
                 },
                 |plan, io_schema, fields| {
                     carry_rewrite_indexes(io_schema, fields, plan.carried_indexes.clone(), plan.carried_path_indexes.clone())
@@ -6532,9 +6657,11 @@ where
                     async move {
                         let table_name = table.name().to_string();
                         let schema = table.shell().schema.fields.clone();
+                        let computed = plan.added.compile(&schema)?;
                         let mut family_versions = 0u64;
                         for version in plan.versions {
-                            let row = rewrite_payload(&table_name, &schema, &plan.defaults, &version.values, database_id)?;
+                            let mut row = rewrite_payload(&table_name, &schema, &plan.defaults, &version.values, database_id)?;
+                            plan.added.fill(&computed, &table_name, &schema, &mut row, version.xmax)?;
                             for id in [version.xmin, version.xmax] {
                                 if id != crate::core::mvcc::transaction::NO_TX
                                     && id != crate::core::mvcc::transaction::FROZEN_TX
@@ -6578,6 +6705,7 @@ where
                 let (mut definition, carried_indexes, carried_path_indexes) = rewrite_definition(&old.schema, &ordered);
                 let versions = reshape(&mut definition, versions)?;
                 let defaults = definition.defaults.clone();
+                let added = AddedGenerated::of(&definition, &ordered);
                 Ok((
                     definition,
                     Plan {
@@ -6585,6 +6713,7 @@ where
                         carried_indexes,
                         carried_path_indexes,
                         defaults,
+                        added,
                     },
                 ))
             },
@@ -6600,9 +6729,11 @@ where
                 async move {
                     let table_name = table.schema.name.clone();
                     let schema = table.schema.fields.clone();
+                    let computed = plan.added.compile(&schema)?;
                     let mut family_versions = 0u64;
                     for (n, version) in plan.versions.into_iter().enumerate() {
-                        let row = rewrite_payload(&table_name, &schema, &plan.defaults, &version.values, database_id)?;
+                        let mut row = rewrite_payload(&table_name, &schema, &plan.defaults, &version.values, database_id)?;
+                        plan.added.fill(&computed, &table_name, &schema, &mut row, version.xmax)?;
                         for id in [version.xmin, version.xmax] {
                             if id != crate::core::mvcc::transaction::NO_TX
                                 && id != crate::core::mvcc::transaction::FROZEN_TX
@@ -6656,9 +6787,141 @@ where
     Ok(())
 }
 
+/// The generated columns a rewrite adds, computed as each row is written
+/// under the new layout.
+///
+/// They were computed afterwards, by an `UPDATE` of the finished table: a row
+/// whose expression failed then failed the statement, and the column stayed,
+/// NULL in every row there was. Computed here, the failure is the rewrite's,
+/// which leaves the old table (as a crash does).
+struct AddedGenerated {
+    columns: Vec<crate::core::rql::generated::GeneratedColumn>,
+    modifiers: Vec<crate::core::rql::type_modifier::TypeModifier>,
+}
+
+impl AddedGenerated {
+    /// Whether a new column's rows are computed by the rewrite: every one
+    /// but a collation's and a `search_text` column's companions, whose
+    /// values are made by code of their own (`compute_generated_column`).
+    fn computes(column: &str) -> bool {
+        crate::core::rql::collation::companion_of(column).is_none() && crate::core::search::companion_of(column).is_none()
+    }
+
+    /// Those of `definition` that the table of columns `old` does not have.
+    fn of(definition: &crate::core::rql::lexer_ct::CreateTable, old: &[crate::core::row::schema::SchemaField]) -> Self {
+        let columns: Vec<_> = definition
+            .generated
+            .iter()
+            .filter(|g| !g.is_deleted && Self::computes(&g.column))
+            .filter(|g| !old.iter().any(|f| f.name.eq_ignore_ascii_case(&g.column)))
+            .cloned()
+            .collect();
+        let modifiers = if columns.is_empty() { Vec::new() } else { definition.type_modifiers.clone() };
+        AddedGenerated { columns, modifiers }
+    }
+
+    /// Each with the field it fills, as an `UPDATE` compiles it
+    /// (`recompute_generated_in_update`).
+    fn compile(
+        &self,
+        schema: &[crate::core::row::schema::SchemaField],
+    ) -> Result<Vec<(crate::core::row::schema::SchemaField, crate::core::rql::expr::Expr)>, String> {
+        let mut out = Vec::with_capacity(self.columns.len());
+        for g in &self.columns {
+            let Some(field) = schema.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&g.column)) else { continue };
+            let expression = crate::core::rql::generated::parse_expression(&g.expression, schema)
+                .map_err(|e| format!("could not compute the generated column \"{}\": {e}", g.column))?;
+            let expression = if crate::core::rql::expr::static_type(&expression) == field.db_type {
+                expression
+            } else {
+                crate::core::rql::expr::Expr::Cast(Box::new(expression), field.db_type.clone())
+            };
+            out.push((field.clone(), expression));
+        }
+        Ok(out)
+    }
+
+    /// Writes the value of each into `row`, a version whose deleter is `xmax`.
+    fn fill(
+        &self,
+        computed: &[(crate::core::row::schema::SchemaField, crate::core::rql::expr::Expr)],
+        table_name: &str,
+        schema: &[crate::core::row::schema::SchemaField],
+        row: &mut crate::core::row::row::RowWrite,
+        xmax: TxId,
+    ) -> Result<(), String> {
+        use crate::core::rql::expr::Value;
+        if computed.is_empty() {
+            return Ok(());
+        }
+        // The row as it will be stored, as `check_constraints_hold` reads it.
+        let mut read = crate::core::row::row::Row::default();
+        for payload in &row.columns_writing_data {
+            read.columns.push(crate::core::row::row::Column {
+                schema_id: crate::core::row::row::schema_id_of(payload.write_order as u64),
+                data: payload.data.clone(),
+                column_type: payload.column_type.clone(),
+            });
+        }
+        for (field, expression) in computed {
+            // Held to the column as an assigned value is
+            // (`Table::update_rows`'s expressions).
+            let value = crate::core::rql::expr::eval_into(expression, &read, schema, field).and_then(|value| {
+                crate::core::rql::expr::check_declared_precision(&value, field, &self.modifiers)?;
+                crate::core::rql::expr::held_to_text_length(value, field)
+            });
+            let value = match value {
+                Ok(value) => value,
+                // A deleted version, kept for a snapshot that may still read
+                // it: the statement is not of it, and PostgreSQL does not
+                // compute it either.
+                Err(_) if xmax != crate::core::mvcc::transaction::NO_TX => Value::Null,
+                Err(e) => return Err(format!("could not compute the generated column \"{}\": {e}", field.name)),
+            };
+            let flag = crate::core::rql::nullable::flag_column_name(&field.name);
+            let flag = schema.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&flag));
+            let is_null = matches!(value, Value::Null);
+            if is_null
+                && flag.is_none()
+                && xmax == crate::core::mvcc::transaction::NO_TX
+                && !crate::core::rql::nullable::is_hidden(&field.name)
+            {
+                return Err(format!("column \"{}\" of relation \"{table_name}\" contains null values", field.name));
+            }
+            let bytes = match value {
+                Value::Null => Vec::new(),
+                Value::Data { bytes, .. } => bytes,
+            };
+            let mut put = |write_order: u64, bytes: &[u8]| {
+                let Some(slot) = row.columns_writing_data.iter_mut().find(|c| c.write_order as u64 == write_order) else {
+                    return;
+                };
+                // A value narrower than a fixed slot is padded to it, as an
+                // update's is.
+                let whole = slot.column_type.is_variable_width()
+                    || (slot.column_type == crate::core::db_type::DbType::DECIMAL
+                        && crate::core::value_codec::fits_slot(&slot.column_type, slot.size, bytes));
+                let width = if whole { bytes.len() } else { slot.size as usize };
+                let mut data = crate::memory_pool::MEMORY_POOL.acquire(width);
+                let cell = data.into_slice_mut();
+                cell.fill(0);
+                let n = bytes.len().min(cell.len());
+                cell[..n].copy_from_slice(&bytes[..n]);
+                slot.data = data;
+            };
+            put(field.write_order, &bytes);
+            if let Some(flag) = flag {
+                put(flag.write_order, &crate::core::rql::nullable::flag_bytes(is_null));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One version's row under the rewritten schema: its values by name, and for
 /// a column the row predates, the column's DEFAULT, else NULL (its companion
-/// says so), else zeros.
+/// says so), else zeros. A default that fails, or that gives a value the
+/// column cannot hold, fails the rewrite.
 fn rewrite_payload(
     table_name: &str,
     schema: &[crate::core::row::schema::SchemaField],
@@ -6667,6 +6930,9 @@ fn rewrite_payload(
     database_id: u64,
 ) -> Result<crate::core::row::row::RowWrite, String> {
     let mut payloads: smallvec::SmallVec<[crate::core::row::row::ColumnWritePayload; 32]> = smallvec::SmallVec::new();
+    // The columns given their default in this row, and whether it was NULL:
+    // what each one's companion records.
+    let mut defaulted: Vec<(&str, bool)> = Vec::new();
     for field in schema.iter().filter(|f| !f.is_deleted) {
         let stored = values
             .iter()
@@ -6698,16 +6964,27 @@ fn rewrite_payload(
                 // A default gives the existing rows a value; without one
                 // they take NULL, which is what makes `NOT NULL` without a
                 // `DEFAULT` impossible here.
-                let from_default = crate::core::rql::column_default::expression_for(
-                    &field.name,
-                    defaults,
-                )
-                .and_then(|e| {
-                    crate::core::rql::column_default::evaluate(e, &field.db_type, database_id)
-                        .ok()
-                })
-                .filter(|literal| literal != "NULL")
-                .and_then(|literal| {
+                let given = match crate::core::rql::column_default::declared_for(&field.name, defaults) {
+                    Some(default) => {
+                        let literal = crate::core::rql::column_default::value_for_row(default, &field.db_type, database_id)?;
+                        defaulted.push((field.name.as_str(), literal.eq_ignore_ascii_case("NULL")));
+                        Some(literal).filter(|literal| !literal.eq_ignore_ascii_case("NULL"))
+                    }
+                    None => None,
+                };
+                // NULL into a column with no companion to record it is
+                // PostgreSQL's 23502; it was stored as the type's zero.
+                if given.is_none()
+                    && defaulted.last().is_some_and(|(name, null)| *null && *name == field.name.as_str())
+                    && !crate::core::rql::nullable::is_hidden(&field.name)
+                    && crate::core::rql::nullable::flag_field(&field.name, schema).is_none()
+                {
+                    return Err(format!(
+                        "column \"{}\" of relation \"{}\" contains null values",
+                        field.name, table_name
+                    ));
+                }
+                let from_default = given.as_deref().and_then(|literal| {
                     // An unconstrained NUMERIC in the seventeen-byte slot
                     // keeps the default at the scale it is written with:
                     // `ADD COLUMN v NUMERIC DEFAULT 1.5` on a table with rows
@@ -6741,6 +7018,12 @@ fn rewrite_payload(
                     })
                 });
 
+                if let (Some(literal), None) = (&given, &from_default) {
+                    return Err(format!(
+                        "the default value {literal} of column \"{}\" of relation \"{}\" cannot be stored in its type",
+                        field.name, table_name
+                    ));
+                }
                 if let Some(bytes) = from_default {
                     let mut mb = crate::memory_pool::MEMORY_POOL.acquire(bytes.len());
                     mb.into_slice_mut().copy_from_slice(&bytes);
@@ -6777,13 +7060,13 @@ fn rewrite_payload(
                                 .any(|(name, _, _)| name.eq_ignore_ascii_case(&f.name))
                         });
 
+                    // By the value the row was given, not by the text of the
+                    // default: one that calls a function may give NULL.
                     let is_null = !tracked_present
-                        && crate::core::rql::column_default::expression_for(
-                            tracked,
-                            defaults,
-                        )
-                        .map(|e| e.trim().eq_ignore_ascii_case("NULL"))
-                        .unwrap_or(true);
+                        && defaulted
+                            .iter()
+                            .find(|(name, _)| name.eq_ignore_ascii_case(tracked))
+                            .is_none_or(|(_, null)| *null);
                     let bytes = crate::core::rql::nullable::flag_bytes(is_null);
                     let mut mb = crate::memory_pool::MEMORY_POOL.acquire(bytes.len());
                     mb.into_slice_mut().copy_from_slice(&bytes);
@@ -8610,7 +8893,7 @@ fn checks_stay_enforced(
             retyped.name,
             declared.trim(),
             check.name,
-            check.expression
+            check.shown()
         ));
     }
     Ok(())
@@ -12442,13 +12725,14 @@ async fn apply_conflict_update(
             let value = if crate::core::rql::generated::expression_for(&field.name, &schema.generated).is_some() {
                 None
             } else {
-                match crate::core::rql::column_default::expression_for(&field.name, &schema.defaults) {
+                match crate::core::rql::column_default::declared_for(&field.name, &schema.defaults) {
                     None => Some("NULL".to_string()),
                     // A constant — a literal, possibly cast (`'(none)'`,
                     // `0`, `'x'::text`) — is the value the row took. Anything
                     // the default computes (`nextval(…)`, `CURRENT_TIMESTAMP`)
                     // would be another value computed again here.
-                    Some(expression) if default_is_constant(expression) => Some(format!("({})", expression.trim())),
+                    // (A function's, too: it may have been replaced since.)
+                    Some(d) if constant_default(d) => Some(format!("({})", d.expression.trim())),
                     Some(_) => None,
                 }
             };
@@ -12466,10 +12750,10 @@ async fn apply_conflict_update(
                 continue;
             }
             let generated = crate::core::rql::generated::expression_for(name, &schema.generated).is_some();
-            *value = match crate::core::rql::column_default::expression_for(name, &schema.defaults) {
+            *value = match crate::core::rql::column_default::declared_for(name, &schema.defaults) {
                 _ if generated => format!("{}{}", EXCLUDED_UNAVAILABLE, name),
                 None => "NULL".to_string(),
-                Some(expression) if default_is_constant(expression) => format!("({})", expression.trim()),
+                Some(d) if constant_default(d) => format!("({})", d.expression.trim()),
                 Some(_) => format!("{}{}", EXCLUDED_UNAVAILABLE, name),
             };
         }
@@ -15049,8 +15333,8 @@ fn batch_key_part(
             if crate::core::rql::generated::expression_for(&field.name, generated).is_some() {
                 return None;
             }
-            match crate::core::rql::column_default::expression_for(&field.name, defaults) {
-                Some(expression) if default_is_constant(expression) => expression.trim().to_string(),
+            match crate::core::rql::column_default::declared_for(&field.name, defaults) {
+                Some(d) if constant_default(d) => d.expression.trim().to_string(),
                 _ => return None,
             }
         }
@@ -15381,6 +15665,13 @@ fn insert_alias(insert_sql: &str) -> Option<String> {
     // (folded) is not.
     let alias = words.next()?.split('(').next()?;
     (!alias.trim_matches('"').is_empty()).then(|| alias.to_string())
+}
+
+/// [`default_is_constant`] for a column's declared default: one that calls a
+/// `CREATE FUNCTION` function is what the function gives now, which its kept
+/// text does not say (`stored_calls`).
+fn constant_default(default: &crate::core::rql::column_default::ColumnDefault) -> bool {
+    default.written.is_none() && default_is_constant(&default.expression)
 }
 
 /// Whether a column default is a constant: a literal, or one under a cast.
@@ -15973,13 +16264,17 @@ fn supply_generated_values(
         {
             continue;
         }
-        let literal = read
+        let default = read
             .iter()
             .any(|name| name.eq_ignore_ascii_case(&field.name))
-            .then(|| crate::core::rql::column_default::expression_for(&field.name, &defaults))
-            .flatten()
-            .and_then(|e| crate::core::rql::column_default::evaluate(e, &field.db_type, database.id).ok())
-            .unwrap_or_else(|| "NULL".to_string());
+            .then(|| crate::core::rql::column_default::declared_for(&field.name, &defaults))
+            .flatten();
+        // One that fails fails the row, as it does for a column nothing reads.
+        let literal = match default.map(|d| crate::core::rql::column_default::value_for_row(d, &field.db_type, database.id)) {
+            None => "NULL".to_string(),
+            Some(Ok(literal)) => literal,
+            Some(Err(reason)) => return Some(Err(reason)),
+        };
         if !literal.eq_ignore_ascii_case("NULL") {
             supplied_defaults.push((field.name.clone(), literal.clone()));
         }
@@ -16016,7 +16311,8 @@ fn supply_generated_values(
             }
             None => {}
         }
-        let substituted = match substitute_columns(&g.expression, &values) {
+        // Its functions as they are now (`stored_calls`).
+        let substituted = match g.current(Some(database.id)).and_then(|expression| substitute_columns(&expression, &values)) {
             Ok(text) => text,
             Err(reason) => return Some(Err(reason)),
         };
@@ -16170,6 +16466,34 @@ fn validate_column_names(create_table: &crate::core::rql::lexer_ct::CreateTable)
     Ok(())
 }
 
+/// Puts the calls of functions in a `CREATE TABLE`'s declarations
+/// (`stored_calls::declare_table`), and judges each `DEFAULT` that is then
+/// evaluated: the statement was read with no database to ask
+/// (`column_default::validate_as_read`).
+async fn declare_calls(
+    database: &Arc<Database>,
+    create_table: &mut crate::core::rql::lexer_ct::CreateTable,
+    tx: TxId,
+) -> Result<(), String> {
+    crate::core::rql::stored_calls::declare_table(database, create_table, tx).await?;
+    for default in create_table.defaults.iter().filter(|d| d.identity.is_none()) {
+        // One that calls no function was judged as the statement was read.
+        if default.written.is_none() && !crate::core::rql::functions::calls_an_unknown_function(&default.expression) {
+            continue;
+        }
+        let Some(column) = create_table.columns.iter().find(|c| c.name.eq_ignore_ascii_case(&default.column)) else {
+            continue;
+        };
+        let own_scale = column.data_type == crate::core::db_type::DbType::DECIMAL
+            && !create_table
+                .type_modifiers
+                .iter()
+                .any(|m| !m.is_deleted && m.column.eq_ignore_ascii_case(&default.column));
+        crate::core::rql::column_default::validate(&default.expression, &column.data_type, own_scale)?;
+    }
+    Ok(())
+}
+
 /// PostgreSQL's refusals of a `CREATE TABLE`'s generation expressions; see
 /// `generated::validate`. Its own function so its locals stay out of
 /// `execute_with_context`'s frame.
@@ -16292,9 +16616,11 @@ fn default_update_statement(
             let column = written.trim_matches('"');
             let value = parts.next().unwrap_or("").trim();
             if defaulted(column, value) {
-                let expression = crate::core::rql::column_default::expression_for(column, &schema.defaults)
-                    .map(str::trim)
-                    .filter(|e| !e.is_empty());
+                // Its functions as they are now; where they cannot be called,
+                // the expression as declared, which fails with its reason.
+                let expression = crate::core::rql::column_default::declared_for(column, &schema.defaults)
+                    .map(|d| d.current(database).unwrap_or(std::borrow::Cow::Borrowed(d.expression.as_str())));
+                let expression = expression.as_deref().map(str::trim).filter(|e| !e.is_empty());
                 // The value an INSERT leaving the column out takes: the
                 // default evaluated as `column_default` evaluates it (a
                 // fraction rounded into an integer column, `now()` the
@@ -16463,6 +16789,7 @@ fn recompute_generated_in_update(
     plan: &mut crate::core::rql::lexer_ur::UpdateRow,
     sql: &str,
     schema: &crate::core::row::schema::TableSchema,
+    database: u64,
 ) -> Result<(), String> {
     if schema.generated.is_empty() {
         return Ok(());
@@ -16530,7 +16857,8 @@ fn recompute_generated_in_update(
             continue;
         }
 
-        let substituted = substitute_columns(&g.expression, &inputs)?;
+        // Its functions as they are now (`stored_calls`).
+        let substituted = substitute_columns(&*g.current(Some(database))?, &inputs)?;
         let expression = crate::core::rql::generated::parse_expression(&substituted, &fields)
             .map_err(|reason| {
                 format!(
@@ -19237,6 +19565,8 @@ pub(crate) fn check_constraints_hold(
     table_name: &str,
     schema: &crate::core::row::schema::TableSchema,
     payloads: &[crate::core::row::row::ColumnWritePayload],
+    // `Database::id`: whose functions the checks call.
+    database: u64,
 ) -> Result<(), String> {
     if schema.checks.is_empty() {
         return Ok(());
@@ -19260,8 +19590,15 @@ pub(crate) fn check_constraints_hold(
         // A check that cannot be compiled is refused when it is declared
         // (`compile_check`); one stored before that rule is logged and
         // skipped rather than failing every insert into the table.
-        let compiled = match compile_check_cached(&constraint.expression, &schema.fields) {
+        // One whose function can no longer be called refuses the row: left
+        // unjudged, it would let anything in.
+        let expression =
+            constraint.current(Some(database)).map_err(|reason| check_evaluation_failed(&constraint.name, table_name, &reason))?;
+        let compiled = match compile_check_cached(&expression, &schema.fields) {
             Ok(compiled) => compiled,
+            Err(reason) if constraint.written.is_some() => {
+                return Err(check_evaluation_failed(&constraint.name, table_name, &reason));
+            }
             Err(reason) => {
                 report_unenforced_once(table_name, &constraint.name, &reason, false);
                 continue;
@@ -19281,7 +19618,7 @@ pub(crate) fn check_constraints_hold(
                 let mut reported = constraint.name.as_str();
                 for later in schema.checks[at + 1..].iter().filter(|c| !c.is_deleted) {
                     if check_reported_before(&later.name, reported)
-                        && compile_check_cached(&later.expression, &schema.fields).is_ok_and(|compiled| {
+                        && later.current(Some(database)).and_then(|e| compile_check_cached(&e, &schema.fields)).is_ok_and(|compiled| {
                             !matches!(compiled.as_ref(), CompiledCheck::Unenforced(_))
                                 && matches!(compiled.violated(row, &schema.fields, table_name, &later.name), Ok(true))
                         })
@@ -19986,6 +20323,8 @@ pub(crate) struct UpdateRowChecks {
     /// Each check's name, compiled, and whether every column it reads is
     /// assigned a constant.
     checks: Vec<(String, CompiledCheck, bool)>,
+    /// The refusal of a row, for a check whose function cannot be called.
+    uncallable: Option<String>,
     /// Set once a row has passed every check: the constant ones need no
     /// second look.
     constants_hold: std::sync::atomic::AtomicBool,
@@ -19999,14 +20338,25 @@ impl UpdateRowChecks {
         updates: &[crate::core::row::row::ColumnWritePayload],
         expressions: &[(u32, crate::core::rql::expr::Expr)],
     ) -> Self {
-        let mut out = UpdateRowChecks { checks: Vec::new(), constants_hold: std::sync::atomic::AtomicBool::new(false) };
+        let mut out = UpdateRowChecks {
+            checks: Vec::new(),
+            uncallable: None,
+            constants_hold: std::sync::atomic::AtomicBool::new(false),
+        };
         if schema.checks.is_empty() {
             return out;
         }
 
         for constraint in schema.checks.iter().filter(|c| !c.is_deleted) {
-            let Ok(compiled) = compile_check(&constraint.expression, &schema.fields) else {
-                continue;
+            let compiled = match constraint.current(None).and_then(|e| compile_check(&e, &schema.fields)) {
+                Ok(compiled) => compiled,
+                // Its function cannot be called: every row written fails, as
+                // an INSERT's does (`check_constraints_hold`).
+                Err(reason) if constraint.written.is_some() => {
+                    out.uncallable = Some(check_evaluation_failed(&constraint.name, &schema.name, &reason));
+                    continue;
+                }
+                Err(_) => continue,
             };
             let columns = compiled.columns(&schema.fields);
             let assigned = |wo: u64| updates.iter().any(|u| u.write_order as u64 == wo);
@@ -20025,7 +20375,7 @@ impl UpdateRowChecks {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.checks.is_empty()
+        self.checks.is_empty() && self.uncallable.is_none()
     }
 
     /// Refuses a row, given as the payloads about to be written, that one of
@@ -20037,6 +20387,9 @@ impl UpdateRowChecks {
         fields: &smallvec::SmallVec<[crate::core::row::schema::SchemaField; 20]>,
         payloads: &[crate::core::row::row::ColumnWritePayload],
     ) -> Result<(), String> {
+        if let Some(refusal) = &self.uncallable {
+            return Err(refusal.clone());
+        }
         if self.checks.is_empty() {
             return Ok(());
         }
@@ -22097,11 +22450,16 @@ async fn add_check_constraint(
     // checks, and kept unenforced. A column with a recorded length
     // (`type_modifier::TextTypmod`) needs none of this.
     let bpchar = crate::core::rql::type_modifier::legacy_bpchar_columns(&schema.type_modifiers);
-    let expression = if bpchar.is_empty() {
+    let mut expression = if bpchar.is_empty() {
         expression
     } else {
         crate::core::rql::check::cast_columns_to_bpchar(&expression, &bpchar)
     };
+    // The calls of functions put in, and the client's text beside them.
+    let mut written = None;
+    if let Err(e) = Box::pin(crate::core::rql::stored_calls::declare(database, &mut expression, &mut written, tx)).await {
+        return ddl_error(&e);
+    }
 
     // It must compile, or it would be stored and then skipped on every write.
     let unenforced = match compile_check(&expression, &schema.fields) {
@@ -22178,6 +22536,7 @@ async fn add_check_constraint(
     let entry = crate::core::rql::check::CheckConstraint {
         name,
         expression,
+        written,
         is_deleted: false,
     };
     // §7 step 3: the reload's work, after the rows were checked under the
@@ -22701,6 +23060,27 @@ async fn execute_alter_table_action(
             compression,
             text_typmod,
         } => {
+            // The calls of functions put in, and the client's text beside
+            // them (`stored_calls`).
+            let (mut default, mut default_written) = (default, None);
+            if let Some(expression) = default.as_mut() {
+                if let Err(e) =
+                    Box::pin(crate::core::rql::stored_calls::declare(database, expression, &mut default_written, tx)).await
+                {
+                    return ddl_error(&e);
+                }
+            }
+            let (mut generated, mut generated_written) = (generated, None);
+            // An expression index's key column is named after the text its
+            // client wrote.
+            let written_generated = generated.clone();
+            if let Some(expression) = generated.as_mut() {
+                if let Err(e) =
+                    Box::pin(crate::core::rql::stored_calls::declare(database, expression, &mut generated_written, tx)).await
+                {
+                    return ddl_error(&e);
+                }
+            }
             // A case-insensitive column's key companion, as
             // `collation::add_column_statements` adds it: its expression is
             // the key of its column, and nothing else may take the name.
@@ -22716,7 +23096,7 @@ async fn execute_alter_table_action(
             // The column an expression's unique index keeps its key in, as
             // `expression_key::plan` adds it: named after the expression it holds.
             let companion = companion
-                || generated.as_deref().is_some_and(|g| crate::core::rql::expression_key::column_name(g) == name);
+                || written_generated.as_deref().is_some_and(|g| crate::core::rql::expression_key::column_name(g) == name);
             if nullable::is_hidden(&name)
                 && !companion
                 && !nullable::is_tick_digit(&name)
@@ -22780,7 +23160,9 @@ async fn execute_alter_table_action(
                     u64::MAX,
                     false,
                 ));
-                if expression_columns(expression, &fields)
+                // As written: the body of a function it calls may use the name
+                // for something else.
+                if expression_columns(written_generated.as_deref().unwrap_or(expression), &fields)
                     .iter()
                     .any(|c| c.eq_ignore_ascii_case(&name))
                 {
@@ -22802,6 +23184,7 @@ async fn execute_alter_table_action(
             let new_generated = generated.clone().map(|expression| crate::core::rql::generated::GeneratedColumn {
                 column: name.clone(),
                 expression,
+                written: generated_written.clone(),
                 is_deleted: false,
             });
 
@@ -22898,6 +23281,7 @@ async fn execute_alter_table_action(
                         vec![crate::core::rql::column_default::ColumnDefault {
                             column: name.clone(),
                             expression,
+                            written: default_written.filter(|_| !json),
                             is_deleted: false,
                             identity: None,
                         }]
@@ -22945,16 +23329,18 @@ async fn execute_alter_table_action(
                     error!("{}", e);
                     return ddl_error(&e);
                 }
-                // The rows already there get the column's value the way an
-                // UPDATE gives one: computed from each row.
-                return match generated {
+                // The rows already there have the column's value: the rewrite
+                // computed it (`AddedGenerated`), so a row it fails for left
+                // the table as it was. A companion gets it the way an UPDATE
+                // gives one.
+                return match generated.filter(|_| !AddedGenerated::computes(&name)) {
                     Some(expression) => {
                         let filled =
                             compute_generated_column(&database, &plan.table_name, &name, &expression, &schema.fields, tx).await;
-                        // An index's key column that could not be filled is
-                        // taken back: left in place, empty, the next attempt
-                        // would have built the index over nothing.
-                        if filled.first() != Some(&0) && crate::core::rql::expression_key::is_column(&name) {
+                        // One that could not be filled is taken back: left in
+                        // place, empty, it answered for the column it belongs
+                        // to.
+                        if filled.first() != Some(&0) {
                             let drop = format!(
                                 "ALTER TABLE \"{}\" DROP COLUMN \"{}\"",
                                 plan.table_name.replace('"', "\"\""),
@@ -23031,6 +23417,7 @@ async fn execute_alter_table_action(
                         let entry = crate::core::rql::column_default::ColumnDefault {
                             column: name.clone(),
                             expression,
+                            written: default_written.filter(|_| !json),
                             is_deleted: false,
                             identity: None,
                         };
@@ -23752,11 +24139,19 @@ async fn execute_alter_table_action(
                     name, plan.table_name
                 ));
             }
+            let mut written = None;
+            let mut stored = expression.clone().unwrap_or_default();
+            if expression.is_some()
+                && let Err(e) = Box::pin(crate::core::rql::stored_calls::declare(database, &mut stored, &mut written, tx)).await
+            {
+                return ddl_error(&e);
+            }
             let entry = crate::core::rql::column_default::ColumnDefault {
                 column: name,
                 // Dropping a default is recorded as a tombstone, so the newest
                 // record still decides and the file keeps its stride.
-                expression: expression.clone().unwrap_or_default(),
+                expression: stored,
+                written,
                 is_deleted: expression.is_none(),
                 identity: None,
             };
@@ -24101,6 +24496,7 @@ async fn execute_alter_table_action(
                 let entry = crate::core::rql::column_default::ColumnDefault {
                     column: name,
                     expression: String::new(),
+                    written: None,
                     is_deleted: true,
                     identity: None,
                 };
@@ -24317,7 +24713,7 @@ fn set_generated(
     if expression.len() > column_default::MAX_IDENTITY_EXPRESSION_LEN {
         return Err(format!("the identity column \"{}\" of table \"{table}\" has a name too long for its sequence", field.name));
     }
-    Ok(column_default::ColumnDefault { column: field.name.clone(), expression, is_deleted: false, identity: Some(kind) })
+    Ok(column_default::ColumnDefault { column: field.name.clone(), expression, written: None, is_deleted: false, identity: Some(kind) })
 }
 
 /// The default record `ALTER COLUMN c ADD GENERATED … AS IDENTITY [ ( … ) ]`
@@ -24391,6 +24787,7 @@ fn add_identity(
     Ok(column_default::ColumnDefault {
         column: field.name.clone(),
         expression,
+        written: None,
         is_deleted: false,
         identity: Some(kind),
     })
@@ -27199,7 +27596,7 @@ pub(crate) async fn insert_loaded_row(
         &schema.type_modifiers,
         database.id,
     )?;
-    check_constraints_hold(table_name, schema, &insert_row.columns_writing_data).ok()?;
+    check_constraints_hold(table_name, schema, &insert_row.columns_writing_data, database.id).ok()?;
     table.insert_row_in_txn(insert_row, tx).await.ok()?;
     note_write(database, tx, 0, sql, Some(table_name));
     Some(())
@@ -27305,7 +27702,7 @@ pub(crate) async fn fill_row_directly(
     let Some(row) = row else {
         return run_statement(&format!("{head}({})", parts.join(", ")), database, tx).await;
     };
-    check_constraints_hold(&schema.name, schema, &row.columns_writing_data)?;
+    check_constraints_hold(&schema.name, schema, &row.columns_writing_data, database.id)?;
     table.insert_row_in_txn(row, tx).await.map_err(|e| e.to_string())?;
     DIRECT_FILLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(())
@@ -27384,7 +27781,7 @@ pub(crate) async fn fill_cells_directly(
         let parts = all_parts(&literal)?;
         return run_statement(&format!("{head}({})", parts.join(", ")), database, tx).await;
     };
-    check_constraints_hold(&schema.name, schema, &row.columns_writing_data)?;
+    check_constraints_hold(&schema.name, schema, &row.columns_writing_data, database.id)?;
     table.insert_row_in_txn(row, tx).await.map_err(|e| e.to_string())?;
     DIRECT_FILLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(())
@@ -27643,7 +28040,10 @@ async fn execute_in_txn_body(query: QueryPurpose, database: Arc<Database>, tx: T
         && tx != crate::core::mvcc::transaction::FROZEN_TX
         && !writes_at_most_one_row(&database, &retry_sql);
     let block = tx;
+    // The foreign key actions an undone attempt put off are not the next's.
+    let held_mark = crate::core::rql::triggers::held_mark();
     loop {
+        crate::core::rql::triggers::forget_held(held_mark);
         let tx = if in_savepoint {
             let own = database.transactions.begin_savepoint(block);
             applies_for(&database, block, own);
@@ -28125,6 +28525,7 @@ async fn insert_row_resolved(
             table_name,
             &table.schema,
             &insert_row.columns_writing_data,
+            database.id,
         ) {
             error!("{}", e);
             return ddl_error(&e);
@@ -28524,6 +28925,22 @@ async fn execute_with_need_inner(
         }
         other => other,
     };
+    // What a write evaluates of its table calls the functions as this
+    // statement's transaction sees them (`functions::ready`, one lookup in a
+    // database that has none).
+    if matches!(
+        query,
+        QueryPurpose::InsertRow(_)
+            | QueryPurpose::UpdateRow(_)
+            | QueryPurpose::DeleteRow(_)
+            | QueryPurpose::AddColumn(_)
+            | QueryPurpose::DropColumn(_)
+            | QueryPurpose::RenameColumn(_)
+            | QueryPurpose::CreateIndex(_)
+    ) && let Some(wait) = crate::core::rql::functions::ready(&database, tx)
+    {
+        wait.await;
+    }
     if let Some(refusal) = system_catalog_refusal(&query) {
         return ddl_error(&refusal);
     }
@@ -28780,6 +29197,14 @@ async fn execute_with_need_inner(
                 replicated = Some(written);
             }
             if let Some(reason) = rejection {
+                error!("Cannot create table: {}", reason);
+                return ddl_error(&reason);
+            }
+            // The calls of functions in what the table will keep are put in,
+            // beside the text the client wrote (`stored_calls`).
+            if let Some(ct) = parsed.as_mut()
+                && let Err(reason) = Box::pin(declare_calls(&database, ct, tx)).await
+            {
                 error!("Cannot create table: {}", reason);
                 return ddl_error(&reason);
             }
@@ -29426,7 +29851,7 @@ async fn execute_with_need_inner(
             // Before anything reads the plan, so the checks, RETURNING and the
             // write all see the recomputed columns.
             if let Err(e) =
-                recompute_generated_in_update(&mut update_plan, &query_sql(&query), &table.schema)
+                recompute_generated_in_update(&mut update_plan, &query_sql(&query), &table.schema, database.id)
             {
                 error!("{}", e);
                 return ddl_error(&e);

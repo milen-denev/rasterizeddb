@@ -509,6 +509,7 @@ pub fn follow_rename(
             let rewritten = crate::core::rql::column_default::ColumnDefault {
                 column: d.column.clone(),
                 expression: format!("nextval('{}')", to),
+                written: None,
                 is_deleted: false,
                 // An identity column stays one under its table's new name.
                 identity: d.identity,
@@ -1392,6 +1393,7 @@ mod tests {
         crate::core::rql::column_default::ColumnDefault {
             column: column.to_string(),
             expression: expression.to_string(),
+            written: None,
             is_deleted: false,
             identity: None,
         }

@@ -1,0 +1,646 @@
+//! The calls of `CREATE FUNCTION` functions in what a table stores: a
+//! `DEFAULT`, a `CHECK`, a `GENERATED` expression, an expression index's key.
+//!
+//! A statement's calls are put in as the functions' bodies before it is
+//! planned (`rql::functions`). A declaration went the same way, so the table
+//! kept the body the function had that day: `CREATE OR REPLACE FUNCTION`
+//! changed nothing for it, a dump printed `__rdb_js('…', '<hex>')`, and after
+//! a restart a JavaScript body that had been replaced was refused, and the
+//! table took no more writes.
+//!
+//! # What is kept
+//!
+//! Both texts. `written` is the client's own (`f(a)`): it is what a client is
+//! shown, and what is resolved with the functions as they are when a row is
+//! written ([`current`]). `expression` is the text with the calls put in, as
+//! before: what is evaluated where the database's functions are not known.
+//!
+//! # On disk
+//!
+//! In the record's one expression field ([`encode`]):
+//!
+//! ```text
+//! <text with the calls put in> NUL 'W' <the client's text> NUL
+//! ```
+//!
+//! Releases to 1.2.9 read the field to its first NUL and ignore the rest, so
+//! they open the table and evaluate it as they always did. When both do not
+//! fit, the client's text stands alone, followed by `NUL 'U'`: such a release
+//! opens the table, and finds a function it does not know in the expression.
+//! A record of theirs holds the first text only; the client's is worked out
+//! from it for a JavaScript call ([`as_written`]), whose text carries the
+//! function's name.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::{Arc as StdArc, LazyLock, Mutex, Weak};
+
+use dashmap::DashMap;
+use rclite::Arc;
+
+use super::functions::{self, FromCall, Routine, RoutineKind};
+use crate::core::database::Database;
+use crate::core::js::CALL_FUNCTION;
+use crate::core::mvcc::{TransactionManager, TxId};
+
+/// How deep calls are put into one another, as `functions::inline_calls`.
+const MAX_DEPTH: usize = 32;
+
+/// How many resolved texts one load of the functions keeps.
+const KEPT_TEXTS: usize = 4096;
+
+// ---------------------------------------------------------------------------
+// The functions, as a write finds them
+// ---------------------------------------------------------------------------
+
+/// A database's functions by name, and what the declarations resolved with
+/// them so far read.
+struct Known {
+    routines: HashMap<String, Vec<Routine>>,
+    /// The same functions as they were loaded, to tell a reload that changed
+    /// nothing.
+    loaded: Vec<Routine>,
+    resolved: Mutex<HashMap<String, StdArc<str>>>,
+}
+
+/// The committed functions of each database, by `Database::id`.
+static KNOWN: LazyLock<DashMap<u64, StdArc<Known>>> = LazyLock::new(DashMap::new);
+
+/// What a transaction that may have written functions sees, by database and
+/// by the transaction's root: a function replaced in a block is the one its
+/// next `INSERT` calls.
+static OWN: LazyLock<DashMap<(u64, TxId), StdArc<Known>>> = LazyLock::new(DashMap::new);
+
+/// Which database a statement's transactions are of, for a write that is
+/// handed only the table.
+static TRANSACTIONS: LazyLock<DashMap<u64, Weak<TransactionManager>>> = LazyLock::new(DashMap::new);
+
+impl Known {
+    /// The functions with their bodies in the engine's spelling, as a
+    /// statement's are once put in (`rewrite_statement_text`): a declaration
+    /// is resolved where no database is at hand to do it.
+    fn of(database: &Database, loaded: Vec<Routine>) -> Known {
+        let mut routines: HashMap<String, Vec<Routine>> = HashMap::new();
+        for routine in loaded.iter().filter(|r| r.kind == RoutineKind::Function) {
+            routines.entry(routine.name.clone()).or_default().push(functions::spelled_for_the_engine(database, routine));
+        }
+        Known { routines, loaded, resolved: Mutex::new(HashMap::new()) }
+    }
+
+    /// `text` with every call of these functions put in; `None` when it
+    /// calls none of them.
+    fn resolve(&self, text: &str) -> Result<Option<StdArc<str>>, String> {
+        if let Some(hit) = self.resolved.lock().unwrap_or_else(|e| e.into_inner()).get(text) {
+            return Ok(Some(hit.clone()));
+        }
+        let Some(resolved) = put_in(&self.routines, text)? else { return Ok(None) };
+        let resolved: StdArc<str> = StdArc::from(resolved);
+        let mut kept = self.resolved.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.len() >= KEPT_TEXTS {
+            kept.clear();
+        }
+        kept.insert(text.to_string(), resolved.clone());
+        Ok(Some(resolved))
+    }
+}
+
+/// `text` with every call of `routines` put in, as deep as they call each
+/// other; `None` when it calls none.
+fn put_in(routines: &HashMap<String, Vec<Routine>>, text: &str) -> Result<Option<String>, String> {
+    let mut text = text.to_string();
+    let mut changed = false;
+    for _ in 0..MAX_DEPTH {
+        let calls = functions::outermost_calls(&text, &|name: &str| routines.contains_key(name));
+        if calls.is_empty() {
+            return Ok(changed.then_some(text));
+        }
+        for call in calls.iter().rev() {
+            let named = &routines[&call.name];
+            let routine = named.iter().find(|r| r.arg_types.len() == call.args.len()).or_else(|| named.first());
+            let Some(routine) = routine else { continue };
+            let value = functions::call_text(routine, &call.args, false, "", &FromCall::default()).map_err(|(_, e)| e)?;
+            text.replace_range(call.span.clone(), &value);
+        }
+        changed = true;
+    }
+    Err("stack depth limit exceeded: a function calls itself".to_string())
+}
+
+/// Takes the committed functions of `database`, just read.
+pub(super) fn install(database: &Database, loaded: Vec<Routine>) {
+    TRANSACTIONS.entry(database.id).or_insert_with(|| StdArc::downgrade(&database.transactions));
+    // Read again every other second: what was resolved stays when nothing
+    // was replaced.
+    if KNOWN.get(&database.id).is_some_and(|known| known.loaded == loaded) {
+        return;
+    }
+    KNOWN.insert(database.id, StdArc::new(Known::of(database, loaded)));
+}
+
+/// Takes the functions as the transaction of root `root` sees them.
+pub(super) fn install_own(database: &Database, root: TxId, loaded: Vec<Routine>) {
+    TRANSACTIONS.entry(database.id).or_insert_with(|| StdArc::downgrade(&database.transactions));
+    OWN.insert((database.id, root), StdArc::new(Known::of(database, loaded)));
+}
+
+/// Forgets what transactions of `database` saw, once none that wrote a
+/// function is left.
+pub(super) fn forget_own(database: u64) {
+    OWN.retain(|(db, _), _| *db != database);
+}
+
+/// The functions a write of this task sees: `database`'s, or, when it is not
+/// said, those of the database the running statement's transaction is of.
+fn known(database: Option<u64>) -> Option<StdArc<Known>> {
+    let root = |id: u64| {
+        let transactions = TRANSACTIONS.get(&id).and_then(|t| t.upgrade())?;
+        crate::core::mvcc::owner::family_for(&transactions)
+    };
+    let (id, root) = match database {
+        Some(id) => (id, if OWN.is_empty() { None } else { root(id) }),
+        None => {
+            let ids: Vec<u64> = TRANSACTIONS.iter().map(|e| *e.key()).collect();
+            let (id, root) = ids.into_iter().find_map(|id| root(id).map(|r| (id, r)))?;
+            (id, Some(root))
+        }
+    };
+    if let Some(own) = root.and_then(|root| OWN.get(&(id, root)).map(|k| k.clone())) {
+        return Some(own);
+    }
+    KNOWN.get(&id).map(|k| k.clone())
+}
+
+/// The expression to evaluate for a declaration: its `written` text with the
+/// functions as they are now put in, or `expression` for one that calls none,
+/// and where the functions are not known.
+///
+/// The error is of a call that cannot be made (JavaScript is off here, a
+/// function has other arguments now): the row is refused with it.
+pub(crate) fn current<'a>(database: Option<u64>, expression: &'a str, written: Option<&str>) -> Result<Cow<'a, str>, String> {
+    let Some(written) = written else { return Ok(Cow::Borrowed(expression)) };
+    let Some(known) = known(database) else { return Ok(Cow::Borrowed(expression)) };
+    Ok(match known.resolve(written)? {
+        Some(resolved) => Cow::Owned(resolved.to_string()),
+        None => Cow::Borrowed(expression),
+    })
+}
+
+/// `text`, a client's expression in a declaration, with its calls put in;
+/// `None` when it calls no function of `database`. The functions are read as
+/// `tx` sees them, not taken from what is kept: a peer that runs the
+/// statement may have been sent the function a moment ago.
+pub(crate) async fn declared(database: &Arc<Database>, text: &str, tx: TxId) -> Result<Option<String>, String> {
+    if !database.has_table(functions::FUNCTION_TABLE) || !text.contains('(') {
+        return Ok(None);
+    }
+    let tx = Some(tx).filter(|t| *t > crate::core::mvcc::transaction::FROZEN_TX);
+    let loaded = Box::pin(crate::core::rql::statement_snapshot::apart(functions::load(database, None, tx))).await?;
+    // What the write of the next row will ask.
+    if loaded.iter().any(|r| crate::core::sql_scan::contains_ignore_ascii_case(text, r.name.as_bytes())) {
+        put_in(&Known::of(database, loaded).routines, text)
+    } else {
+        Ok(None)
+    }
+}
+
+/// [`declared`], as the two fields of a record: the expression to evaluate,
+/// and the client's text when that is another.
+pub(crate) async fn declare(database: &Arc<Database>, expression: &mut String, written: &mut Option<String>, tx: TxId) -> Result<(), String> {
+    let text = written.clone().unwrap_or_else(|| expression.clone());
+    if let Some(resolved) = declared(database, &text, tx).await? {
+        *written = Some(text);
+        *expression = resolved;
+    }
+    Ok(())
+}
+
+/// [`declare`] for every declaration of a `CREATE TABLE`.
+pub(crate) async fn declare_table(database: &Arc<Database>, table: &mut crate::core::rql::lexer_ct::CreateTable, tx: TxId) -> Result<(), String> {
+    for d in table.defaults.iter_mut().filter(|d| d.identity.is_none()) {
+        declare(database, &mut d.expression, &mut d.written, tx).await?;
+    }
+    for g in table.generated.iter_mut() {
+        declare(database, &mut g.expression, &mut g.written, tx).await?;
+    }
+    for c in table.checks.iter_mut() {
+        declare(database, &mut c.expression, &mut c.written, tx).await?;
+    }
+    Ok(())
+}
+
+/// What a client is shown of a declaration.
+pub(crate) fn shown<'a>(expression: &'a str, written: Option<&'a str>) -> Cow<'a, str> {
+    match written {
+        Some(written) => Cow::Borrowed(written),
+        None => as_written(expression),
+    }
+}
+
+/// The first declaration of a table of `database` that calls the function
+/// `name`, as PostgreSQL names such a dependant; `None` when none does.
+/// `going` are the tables the running block has dropped.
+pub(crate) fn user_of(database: &Database, name: &str, going: &[String]) -> Option<String> {
+    let mut found: Option<String> = None;
+    database.each_schema(|table, schema| {
+        if found.is_some() || going.iter().any(|t| t.eq_ignore_ascii_case(table)) {
+            return;
+        }
+        let calls = |expression: &str, written: &Option<String>| {
+            let text = shown(expression, written.as_deref());
+            crate::core::sql_scan::contains_ignore_ascii_case(&text, name.as_bytes())
+                && !functions::outermost_or_nested_calls(&text, &|n: &str| n == name).is_empty()
+        };
+        if let Some(d) = schema.defaults.iter().find(|d| !d.is_deleted && calls(&d.expression, &d.written)) {
+            found = Some(format!("default value for column {} of table {table}", d.column));
+        } else if let Some(g) = schema.generated.iter().find(|g| !g.is_deleted && calls(&g.expression, &g.written)) {
+            found = Some(if crate::core::rql::expression_key::is_column(&g.column) {
+                format!("an index on table {table}")
+            } else {
+                format!("column {} of table {table}", g.column)
+            });
+        } else if let Some(c) = schema.checks.iter().find(|c| !c.is_deleted && calls(&c.expression, &c.written)) {
+            found = Some(format!("constraint {} on table {table}", c.name));
+        }
+    });
+    found
+}
+
+// ---------------------------------------------------------------------------
+// The record
+// ---------------------------------------------------------------------------
+
+/// Before the client's text, one past the NUL of the text with the calls put
+/// in. Not a byte an identity column's kind is kept as in the same place
+/// (`column_default::IdentityKind`), whose expression calls no function.
+const WRITTEN: u8 = b'W';
+/// One past the NUL of the client's text, standing alone.
+const ALONE: u8 = b'U';
+
+/// The bytes an expression's field of `width` bytes holds.
+pub(super) fn encode(expression: &str, written: Option<&str>, width: usize) -> Vec<u8> {
+    let mut out = vec![0u8; width];
+    let mut put = |at: usize, text: &str| {
+        // As before, cut rather than overrun; what stages a record has
+        // refused a longer text by then ([`stored_len`]).
+        let n = text.len().min((width - 1).saturating_sub(at));
+        out[at..at + n].copy_from_slice(&text.as_bytes()[..n]);
+        at + n
+    };
+    match written {
+        Some(written) if expression != written && expression.len() + 2 + written.len() < width => {
+            let end = put(0, expression);
+            put(end + 2, written);
+            out[end + 1] = WRITTEN;
+        }
+        Some(written) => {
+            let end = put(0, written);
+            if end + 1 < width {
+                out[end + 1] = ALONE;
+            }
+        }
+        None => {
+            put(0, expression);
+        }
+    }
+    out
+}
+
+/// How many bytes the shorter form of [`encode`] needs: what a declaration's
+/// length is judged by.
+pub(super) fn stored_len(expression: &str, written: Option<&str>) -> usize {
+    written.unwrap_or(expression).len()
+}
+
+/// The expression and the client's text of a field written by [`encode`], or
+/// by a release from before it.
+pub(super) fn decode(field: &[u8]) -> Result<(String, Option<String>), std::str::Utf8Error> {
+    let end = |from: usize| field[from..].iter().position(|&b| b == 0).map_or((field.len() - 1).max(from), |n| from + n);
+    let first = end(0);
+    let expression = std::str::from_utf8(&field[..first])?.to_string();
+    let written = match field.get(first + 1) {
+        Some(&WRITTEN) => Some(std::str::from_utf8(&field[first + 2..end(first + 2)])?.to_string()),
+        Some(&ALONE) => Some(expression.clone()),
+        _ => match as_written(&expression) {
+            Cow::Owned(written) => Some(written),
+            Cow::Borrowed(_) => None,
+        },
+    };
+    // Only a declaration wrote what is stored: its functions run as they
+    // are in it where the present ones are not known, also after a restart.
+    register(&expression);
+    Ok((expression, written))
+}
+
+/// Lets the JavaScript in a stored expression run (`core::js::register`).
+fn register(expression: &str) {
+    if !expression.contains(CALL_FUNCTION) {
+        return;
+    }
+    for call in functions::outermost_or_nested_calls(expression, &|n: &str| n == CALL_FUNCTION) {
+        if let Some(source) = call.args.get(1).and_then(|a| quoted(a)) {
+            crate::core::js::register(source);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The internal call, read back
+// ---------------------------------------------------------------------------
+
+/// `text` with each internal call of a JavaScript function
+/// (`functions::js_call_text`) as the call it was made of: `f(a)` for
+/// `CAST((__rdb_js('…', '<hex>', CAST((a) AS int))) AS int)`. One that does
+/// not read is left as it stands.
+pub(crate) fn as_written(text: &str) -> Cow<'_, str> {
+    if !text.contains(CALL_FUNCTION) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = text.to_string();
+    let mut changed = false;
+    for call in functions::outermost_calls(text, &|n: &str| n == CALL_FUNCTION).iter().rev() {
+        let Some(name) = call.args.get(1).and_then(|a| quoted(a)).and_then(function_name) else { continue };
+        let args: Vec<String> = call.args[2..].iter().map(|a| as_written(without_cast(a)).into_owned()).collect();
+        let span = whole_call(text, &call.span);
+        out.replace_range(span, &format!("{}({})", identifier(&name), args.join(", ")));
+        changed = true;
+    }
+    if changed { Cow::Owned(out) } else { Cow::Borrowed(text) }
+}
+
+/// The text of a plain quoted literal.
+fn quoted(argument: &str) -> Option<&str> {
+    let inner = argument.trim().strip_prefix('\'')?.strip_suffix('\'')?;
+    (!inner.contains('\'')).then_some(inner)
+}
+
+/// The function's name in the source an internal call carries
+/// (`core::js::encode_source`): hex of `name`, a line end, and the rest.
+fn function_name(source: &str) -> Option<String> {
+    let mut name = Vec::new();
+    for pair in source.as_bytes().chunks(2) {
+        let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+        let byte = digit(*pair.first()?)? * 16 + digit(*pair.get(1)?)?;
+        if byte == b'\n' {
+            return String::from_utf8(name).ok().filter(|n| !n.is_empty());
+        }
+        name.push(byte);
+    }
+    None
+}
+
+/// `name` as a statement writes it: quoted only when it has to be.
+fn identifier(name: &str) -> String {
+    let plain = name.bytes().enumerate().all(|(i, b)| b.is_ascii_lowercase() || b == b'_' || (i > 0 && b.is_ascii_digit()));
+    if plain { name.to_string() } else { crate::core::rql::views::quote_ident(name) }
+}
+
+/// The argument in `CAST((<argument>) AS <type>)`, as it was written.
+fn without_cast(argument: &str) -> &str {
+    let text = argument.trim();
+    let inner = || {
+        let rest = text.get(..4).filter(|w| w.eq_ignore_ascii_case("CAST")).map(|_| &text[4..])?;
+        let open = text.len() - rest.trim_start().len();
+        if text.as_bytes().get(open) != Some(&b'(') || crate::core::sql_scan::matching_close(text, open)? != text.len() - 1 {
+            return None;
+        }
+        let from = open + 1 + (text[open + 1..].len() - text[open + 1..].trim_start().len());
+        if text.as_bytes().get(from) != Some(&b'(') {
+            return None;
+        }
+        let close = crate::core::sql_scan::matching_close(text, from)?;
+        crate::core::sql_scan::starts_with_keyword(text[close + 1..].trim_start(), "AS").then(|| text[from + 1..close].trim())
+    };
+    inner().unwrap_or(text)
+}
+
+/// The span of an internal call at `span` with what is written around it:
+/// the cast to the function's type, or a `void` function's NULL.
+fn whole_call(text: &str, span: &std::ops::Range<usize>) -> std::ops::Range<usize> {
+    let bytes = text.as_bytes();
+    // The `(` before `at`, blanks skipped.
+    let open_before = |at: usize| {
+        let head = text[..at].trim_end();
+        head.ends_with('(').then(|| head.len() - 1)
+    };
+    let after = |at: usize| at + (text[at..].len() - text[at..].trim_start().len());
+    let around = || {
+        let inner = open_before(span.start)?;
+        let outer = open_before(inner)?;
+        let inner_close = after(span.end);
+        if bytes.get(inner_close) != Some(&b')') {
+            return None;
+        }
+        let outer_close = crate::core::sql_scan::matching_close(text, outer)?;
+        let between = text.get(inner_close + 1..outer_close)?.trim();
+        if between.eq_ignore_ascii_case("IS NULL AND NULL") {
+            return Some(outer..outer_close + 1);
+        }
+        let head = text[..outer].trim_end();
+        let cast = head.len().checked_sub(4).filter(|at| head.get(*at..).is_some_and(|w| w.eq_ignore_ascii_case("CAST")))?;
+        let whole_word = cast == 0 || !crate::core::sql_scan::is_identifier_byte(bytes[cast - 1]);
+        (whole_word && crate::core::sql_scan::starts_with_keyword(between, "AS")).then_some(cast..outer_close + 1)
+    };
+    around().unwrap_or_else(|| span.clone())
+}
+
+/// A statement as its client sent it, before its calls are put in.
+///
+/// The internal call of a JavaScript function is written by the rewrite
+/// only. Written by hand it named its function by the source, so no EXECUTE
+/// was asked, a dropped function still ran, and so did another database's:
+/// it is refused (42883). A declaration that holds one is a dump of a
+/// release that kept it in the table; it is read as the call it was made of,
+/// by the function's name, and goes on as if that had been written.
+///
+/// The other `__rdb_` functions compute a value of their arguments, and the
+/// front ends and dumps write them: they run no code of anyone's, and stay.
+pub(crate) fn client_text(sql: &str) -> Result<Cow<'_, str>, functions::Refusal> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, CALL_FUNCTION.as_bytes()) {
+        return Ok(Cow::Borrowed(sql));
+    }
+    let head = crate::core::sql_scan::after_leading_comments(sql).trim_start();
+    let declares = ["CREATE", "ALTER"].iter().any(|verb| crate::core::sql_scan::starts_with_keyword(head, verb));
+    let text = if declares { as_written(sql) } else { Cow::Borrowed(sql) };
+    match body_refusal(&text) {
+        Some(refusal) => Err(refusal),
+        None => Ok(text),
+    }
+}
+
+/// The refusal of a client's text that names the internal call: a statement,
+/// or the body of a function or `DO` block that is run as SQL.
+pub(crate) fn body_refusal(text: &str) -> Option<functions::Refusal> {
+    let named = crate::core::sql_scan::contains_ignore_ascii_case(text, CALL_FUNCTION.as_bytes())
+        && crate::core::rql::lock_set::named_words(text)
+            .iter()
+            .any(|w| !w.qualifier && w.name.eq_ignore_ascii_case(CALL_FUNCTION));
+    named.then(|| ("42883", format!("{CALL_FUNCTION} is internal: call a JavaScript function by its name")))
+}
+
+/// Whether `sql` declares what a table keeps and holds no query of its own
+/// to run: its calls are left as written, for the table to store. A
+/// `CREATE TABLE … AS` and an `ALTER … USING` run what they call.
+pub(crate) fn is_declaration(sql: &str) -> bool {
+    use crate::core::sql_scan::starts_with_keyword;
+    let sql = crate::core::sql_scan::after_leading_comments(sql).trim_start();
+    // Asked of every statement: most are read no further.
+    if !starts_with_keyword(sql, "CREATE") && !starts_with_keyword(sql, "ALTER") {
+        return false;
+    }
+    let words: Vec<String> = sql.split_whitespace().take(6).map(str::to_ascii_uppercase).collect();
+    let word = |i: usize| words.get(i).map(String::as_str).unwrap_or_default();
+    if starts_with_keyword(sql, "ALTER") {
+        return word(1) == "TABLE" && crate::core::rql::join::find_keyword(sql, "USING", 0).is_none();
+    }
+    let index = word(1) == "INDEX" || (word(1) == "UNIQUE" && word(2) == "INDEX");
+    if index {
+        // The predicate of an index the engine builds is kept as it is
+        // evaluated (`unique_key`).
+        return crate::core::rql::join::find_keyword(sql, "WHERE", 0).is_none();
+    }
+    let table = words.iter().skip(1).take(5).find(|w| {
+        !matches!(w.as_str(), "TEMP" | "TEMPORARY" | "GLOBAL" | "LOCAL" | "UNLOGGED" | "ANALYTICS" | "LEDGER")
+    });
+    table.is_some_and(|w| w.as_str() == "TABLE") && crate::core::rql::ctas::parse(sql).is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(source: &str) -> String {
+        source.bytes().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn sql_function(name: &str, arg: &str, body: &str) -> Routine {
+        Routine {
+            name: name.to_string(),
+            kind: RoutineKind::Function,
+            arg_names: vec![arg.to_string()],
+            arg_types: vec!["int".to_string()],
+            return_type: "int".to_string(),
+            returns_set: false,
+            language: "sql".to_string(),
+            body: body.to_string(),
+            strict: false,
+            volatility: 'v',
+        }
+    }
+
+    #[test]
+    fn an_internal_call_reads_back_as_the_call_it_was() {
+        let f = hex("j_dbl\nx\nreturn x * 2");
+        let g = hex("Odd Name\na,b\nreturn a");
+        let one = format!("CAST((__rdb_js('ii:-', '{f}', CAST((b) AS int))) AS int)");
+        assert_eq!(as_written(&one), "j_dbl(b)");
+        assert_eq!(as_written(&format!("({one}) > 0 AND b < 9")), "(j_dbl(b)) > 0 AND b < 9");
+        // One inside another's arguments, and a name that needs quotes.
+        let nested = format!("CAST((__rdb_js('tit:-', '{g}', CAST(({one}) AS int), CAST(('x, )') AS text))) AS text)");
+        assert_eq!(as_written(&nested), "\"Odd Name\"(j_dbl(b), 'x, )')");
+        // A void function, no arguments, and the client's own cast around it.
+        assert_eq!(as_written(&format!("((__rdb_js('v:-', '{f}')) IS NULL AND NULL)")), "j_dbl()");
+        assert_eq!(as_written(&format!("CAST({one} AS numeric)")), "CAST(j_dbl(b) AS numeric)");
+        // Nothing else is touched, a literal that names it included.
+        assert!(matches!(as_written("lower(name)"), Cow::Borrowed(_)));
+        assert_eq!(as_written("a <> '__rdb_js(1, 2)'"), "a <> '__rdb_js(1, 2)'");
+        assert_eq!(as_written("__rdb_js('i:', 'zz')"), "__rdb_js('i:', 'zz')");
+    }
+
+    #[test]
+    fn a_field_keeps_both_texts_and_an_older_release_reads_the_first() {
+        let up_to_nul = |field: &[u8]| {
+            String::from_utf8(field[..field.iter().position(|b| *b == 0).unwrap()].to_vec()).unwrap()
+        };
+        let field = encode("CAST((b * 2) AS int)", Some("twice(b)"), 513);
+        assert_eq!(field.len(), 513);
+        assert_eq!(up_to_nul(&field), "CAST((b * 2) AS int)", "what 1.2.9 reads");
+        assert_eq!(decode(&field).unwrap(), ("CAST((b * 2) AS int)".to_string(), Some("twice(b)".to_string())));
+        // Too long together: the client's text alone.
+        let long = "x".repeat(510);
+        let field = encode(&long, Some("twice(b)"), 513);
+        assert_eq!(up_to_nul(&field), "twice(b)");
+        assert_eq!(decode(&field).unwrap(), ("twice(b)".to_string(), Some("twice(b)".to_string())));
+        // One that calls nothing is stored byte for byte as it was.
+        let mut before = vec![0u8; 513];
+        before[..5].copy_from_slice(b"b > 0");
+        assert_eq!(encode("b > 0", None, 513), before);
+        assert_eq!(decode(&before).unwrap(), ("b > 0".to_string(), None));
+        // Exactly full, and a field an older release filled.
+        assert_eq!(decode(&encode(&"y".repeat(512), None, 513)).unwrap().0, "y".repeat(512));
+        let both = 513 - 3 - "twice(b)".len();
+        assert_eq!(decode(&encode(&"z".repeat(both), Some("twice(b)"), 513)).unwrap().1.as_deref(), Some("twice(b)"));
+    }
+
+    #[test]
+    fn a_record_of_an_older_release_reads_back_the_call() {
+        let stored = format!("CAST((__rdb_js('ii:-', '{}', CAST((b) AS int))) AS int)", hex("j_tax\nb\nreturn b"));
+        let mut field = vec![0u8; 513];
+        field[..stored.len()].copy_from_slice(stored.as_bytes());
+        assert_eq!(decode(&field).unwrap(), (stored, Some("j_tax(b)".to_string())));
+    }
+
+    #[test]
+    fn a_call_is_resolved_with_the_function_as_it_is() {
+        let known = |body: &str| {
+            let mut routines = HashMap::new();
+            routines.insert("twice".to_string(), vec![sql_function("twice", "n", body)]);
+            routines.insert("four".to_string(), vec![sql_function("four", "n", "SELECT twice(twice(n))")]);
+            routines
+        };
+        let resolved = put_in(&known("SELECT n * 2"), "twice(b) > 0").unwrap().unwrap();
+        assert!(resolved.contains("* 2") && !resolved.contains("twice"), "{resolved}");
+        let resolved = put_in(&known("SELECT n * 3"), "twice(b) > 0").unwrap().unwrap();
+        assert!(resolved.contains("* 3"), "{resolved}");
+        let resolved = put_in(&known("SELECT n * 2"), "four(1) + twice(2)").unwrap().unwrap();
+        assert!(!resolved.contains("four") && !resolved.contains("twice"), "{resolved}");
+        assert_eq!(put_in(&known("SELECT n"), "b > 0").unwrap(), None);
+        assert!(put_in(&known("SELECT n"), "twice(1, 2)").unwrap_err().contains("does not exist"));
+        assert!(put_in(&known("SELECT twice(n)"), "twice(1)").unwrap_err().contains("calls itself"));
+    }
+
+    #[test]
+    fn the_internal_call_is_refused_in_a_clients_text() {
+        let call = format!("CAST((__rdb_js('ii:-', '{}', CAST((b) AS int))) AS int)", hex("j_tax\nb\nreturn b"));
+        for sql in [
+            format!("SELECT {call}"),
+            "select __RDB_JS('i:', '00')".to_string(),
+            "INSERT INTO t VALUES (\"__rdb_js\"('i:', '00'))".to_string(),
+            "BEGIN PERFORM __rdb_js('i:', '00'); END".to_string(),
+        ] {
+            assert_eq!(client_text(&sql).unwrap_err().0, "42883", "{sql}");
+        }
+        // A dump of an older release's table: by the function's name.
+        assert_eq!(
+            client_text(&format!("ALTER TABLE t ADD CONSTRAINT c CHECK (({call} > 0))")).unwrap(),
+            "ALTER TABLE t ADD CONSTRAINT c CHECK ((j_tax(b) > 0))"
+        );
+        // One that does not read as a call made by the rewrite.
+        assert!(client_text("ALTER TABLE t ADD CHECK (__rdb_js('i:', 'zz') > 0)").is_err());
+        // Named in a literal, it is only text.
+        assert!(matches!(client_text("SELECT '__rdb_js(1)'"), Ok(Cow::Borrowed(_))));
+        assert!(client_text("SELECT __rdb_ci_key(a) FROM t").is_ok());
+    }
+
+    #[test]
+    fn a_declaration_is_told_from_a_statement_that_runs() {
+        for sql in [
+            "CREATE TABLE t (a INT DEFAULT f(1))",
+            "create temp table if not exists t (a int check (f(a) > 0))",
+            "ALTER TABLE t ADD COLUMN g INT GENERATED ALWAYS AS (f(a)) STORED",
+            "CREATE UNIQUE INDEX i ON t (f(a))",
+            "CREATE INDEX ON t (f(a))",
+        ] {
+            assert!(is_declaration(sql), "{sql}");
+        }
+        for sql in [
+            "CREATE TABLE t AS SELECT f(1)",
+            "ALTER TABLE t ALTER COLUMN a TYPE int USING f(a)",
+            "CREATE UNIQUE INDEX i ON t (a) WHERE f(a) > 0",
+            "INSERT INTO t VALUES (f(1))",
+            "SELECT f(1)",
+            "CREATE VIEW v AS SELECT f(1)",
+        ] {
+            assert!(!is_declaration(sql), "{sql}");
+        }
+    }
+}

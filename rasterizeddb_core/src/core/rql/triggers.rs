@@ -440,6 +440,122 @@ pub async fn may_have_triggers(database: &Arc<Database>, table: &str) -> bool {
     registry.tables.contains_key(table)
 }
 
+/// Whether a write of `table` may fire a trigger: one of its own, or one of
+/// a table its `UPDATE` or `DELETE` reaches through a foreign key's action.
+/// What a front end asks before it runs a write past the path that fires.
+pub async fn write_may_fire(database: &Arc<Database>, table: &str) -> bool {
+    may_have_triggers(database, table).await
+        || actions_may_fire(database, table, Event::Delete, None).await
+        || actions_may_fire(database, table, Event::Update, None).await
+}
+
+/// Whether an `UPDATE` (of `columns`, or of any when `None`) or a `DELETE`
+/// of `table` reaches, through `CASCADE`, `SET NULL` and `SET DEFAULT`
+/// actions, a table that may have triggers.
+pub(crate) async fn actions_may_fire(database: &Arc<Database>, table: &str, event: Event, columns: Option<&[String]>) -> bool {
+    if !database.has_table(TRIGGER_TABLE) {
+        return false;
+    }
+    let mut seen: Vec<(String, Event, Option<Vec<String>>)> = vec![(table.to_string(), event, columns.map(<[String]>::to_vec))];
+    let mut at = 0;
+    while let Some((parent, event, columns)) = seen.get(at).cloned() {
+        at += 1;
+        for (child, fk) in database.referencing_keys(&parent) {
+            if fk.is_deleted {
+                continue;
+            }
+            let action = if event == Event::Delete { fk.on_delete } else { fk.on_update };
+            // An UPDATE acts only when it moves a referenced column, which a
+            // key over case-insensitive columns names by its companion.
+            let moved = event == Event::Delete
+                || columns.as_ref().is_none_or(|columns| {
+                    fk.parent_columns.iter().any(|p| {
+                        let p = crate::core::rql::collation::base_of_key(p);
+                        columns.iter().any(|c| c.eq_ignore_ascii_case(&p))
+                    })
+                });
+            if action.blocks() || !moved {
+                continue;
+            }
+            if may_have_triggers(database, &child).await {
+                return true;
+            }
+            let next = if event == Event::Delete && action == crate::core::rql::foreign_key::ReferentialAction::Cascade {
+                (child, Event::Delete, None)
+            } else {
+                let written: Vec<String> = fk.columns.iter().map(|c| crate::core::rql::collation::base_of_key(c)).collect();
+                (child, Event::Update, Some(written))
+            };
+            if !seen.contains(&next) {
+                seen.push(next);
+            }
+        }
+    }
+    false
+}
+
+/// A foreign key's action (`ON DELETE CASCADE`, `ON UPDATE SET NULL`, …) on
+/// a table with triggers for it, put off by the engine, which fires none:
+/// the listener runs `statement` once the parent's write is done, as
+/// PostgreSQL's referential triggers do, and the child's triggers fire.
+#[derive(Debug, Clone)]
+pub(crate) struct HeldAction {
+    /// The action as a statement on the child, its names quoted.
+    pub statement: String,
+    pub parent: String,
+    pub child: String,
+    pub fk: crate::core::rql::foreign_key::ForeignKey,
+    /// The parent keys that are gone, a literal per key column at the
+    /// child's types: what no child row may hold afterwards.
+    pub keys: Vec<Vec<String>>,
+}
+
+tokio::task_local! {
+    /// The actions the statement running has put off, under [`holding`]
+    /// only: any other statement's run in the engine, as they always did.
+    static HELD: parking_lot::Mutex<Vec<HeldAction>>;
+}
+
+/// Runs `write`, putting off the foreign key actions on tables with triggers
+/// for them, and gives those back with its answer.
+pub(crate) async fn holding<F: std::future::Future>(write: F) -> (F::Output, Vec<HeldAction>) {
+    HELD.scope(parking_lot::Mutex::new(Vec::new()), async move {
+        let out = write.await;
+        let held = HELD.with(|held| std::mem::take(&mut *held.lock()));
+        (out, held)
+    })
+    .await
+}
+
+/// Whether the statement running is inside [`holding`].
+pub(crate) fn is_holding() -> bool {
+    HELD.try_with(|_| ()).is_ok()
+}
+
+/// Whether the action of `event` on `child` is to be put off: something is
+/// there to run it later, and the child has a trigger for it.
+pub(crate) async fn holds(database: &Arc<Database>, child: &str, event: Event, tx: TxId) -> Result<bool, String> {
+    if !is_holding() || !may_have_triggers(database, child).await {
+        return Ok(false);
+    }
+    Ok(load(database, Some(child), Some(tx)).await?.iter().any(|t| t.events.contains(&event)))
+}
+
+pub(crate) fn hold(action: HeldAction) {
+    let _ = HELD.try_with(|held| held.lock().push(action));
+}
+
+/// How many actions are put off so far, for [`forget_held`].
+pub(crate) fn held_mark() -> usize {
+    HELD.try_with(|held| held.lock().len()).unwrap_or(0)
+}
+
+/// Drops the actions put off since `mark`: the attempt that asked for them
+/// was undone, and the next may find other rows.
+pub(crate) fn forget_held(mark: usize) {
+    let _ = HELD.try_with(|held| held.lock().truncate(mark));
+}
+
 // ---------------------------------------------------------------------------
 // PL/pgSQL
 // ---------------------------------------------------------------------------

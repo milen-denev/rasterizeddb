@@ -130,9 +130,59 @@ pub enum RoutineStatement {
 pub struct FunctionRegistry {
     names: dashmap::DashMap<String, ()>,
     loaded_at: AtomicU64,
+    /// Counts the writes of the catalogue, so a load that raced one is not
+    /// kept for what the write made of it.
+    generation: AtomicU64,
+    /// The transactions that wrote it and may still be running: what is
+    /// committed changes when one ends.
+    pending: std::sync::Mutex<Vec<TxId>>,
 }
 
 impl FunctionRegistry {
+    /// Notes a write of the catalogue by `tx`, or by a transaction of its
+    /// own that has committed.
+    fn wrote(&self, tx: Option<TxId>) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        match tx {
+            Some(tx) => {
+                let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                if !pending.contains(&tx) {
+                    pending.push(tx);
+                }
+            }
+            None => self.loaded_at.store(0, Ordering::Release),
+        }
+    }
+
+    /// Takes the writers that have ended off the list, their functions to be
+    /// read; answers whether one still running is of `tx`'s transaction.
+    fn settle(&self, database: &Database, tx: Option<TxId>) -> bool {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.is_empty() {
+            return false;
+        }
+        let before = pending.len();
+        pending.retain(|tx| database.transactions.outcome(*tx) == crate::core::mvcc::TxOutcome::InProgress);
+        if pending.len() != before {
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            self.loaded_at.store(0, Ordering::Release);
+        }
+        if pending.is_empty() {
+            super::stored_calls::forget_own(database.id);
+        }
+        let transactions = &database.transactions;
+        tx.is_some_and(|tx| {
+            let root = transactions.top_level(tx);
+            pending.iter().any(|p| transactions.top_level(*p) == root)
+        })
+    }
+
+    /// Whether the functions are due to be read again.
+    fn due(&self) -> bool {
+        let loaded_at = self.loaded_at.load(Ordering::Acquire);
+        loaded_at == 0 || now_ms().saturating_sub(loaded_at) >= RELOAD_AFTER_MS
+    }
+
     /// Whether a routine may be named `name` (lowercased as [`ident`]
     /// reads an unquoted name): a superset, as the registry is.
     pub(crate) fn may_hold(&self, name: &str) -> bool {
@@ -535,12 +585,18 @@ pub async fn load(database: &Arc<Database>, name: Option<&str>, tx: Option<TxId>
         .collect())
 }
 
-/// Writes `routine`, replacing one of its name and argument count.
-pub async fn store(database: &Arc<Database>, routine: &Routine, replace: bool, tx: Option<TxId>) -> Result<(), String> {
-    use crate::auth::quote;
+/// Makes the table the routines are kept in, when there is none yet.
+pub(crate) async fn ensure_catalogue(database: &Arc<Database>) -> Result<(), String> {
     if !database.has_table(FUNCTION_TABLE) {
         run(database, FUNCTION_TABLE_DDL, None).await?;
     }
+    Ok(())
+}
+
+/// Writes `routine`, replacing one of its name and argument count.
+pub async fn store(database: &Arc<Database>, routine: &Routine, replace: bool, tx: Option<TxId>) -> Result<(), String> {
+    use crate::auth::quote;
+    ensure_catalogue(database).await?;
     if replace {
         run(database, &format!("DELETE FROM {FUNCTION_TABLE} WHERE id = {}", quote(&routine.id())), tx).await?;
     }
@@ -559,13 +615,23 @@ pub async fn store(database: &Arc<Database>, routine: &Routine, replace: bool, t
     );
     run(database, &sql, tx).await?;
     database.functions.names.insert(routine.name.clone(), ());
+    database.functions.wrote(tx);
     Ok(())
+}
+
+/// Reads the functions again where a write of them has just committed, so
+/// the next row of any session is written with them.
+pub async fn committed(database: &Arc<Database>) {
+    database.functions.wrote(None);
+    refresh(database).await;
 }
 
 /// Deletes `routine`'s row.
 pub async fn remove(database: &Arc<Database>, routine: &Routine, tx: Option<TxId>) -> Result<(), String> {
     let sql = format!("DELETE FROM {FUNCTION_TABLE} WHERE id = {}", crate::auth::quote(&routine.id()));
-    run(database, &sql, tx).await.map(|_| ())
+    run(database, &sql, tx).await?;
+    database.functions.wrote(tx);
+    Ok(())
 }
 
 /// [`may_call_a_routine`] for a caller that cannot read the catalogue or
@@ -590,32 +656,98 @@ pub async fn may_call_a_routine(database: &Arc<Database>, sql: &str) -> bool {
     if !database.has_table(FUNCTION_TABLE) {
         return false;
     }
-    let registry = &database.functions;
-    let loaded_at = registry.loaded_at.load(Ordering::Acquire);
-    let now = now_ms();
-    let first = loaded_at == 0;
-    if first
-        || now.saturating_sub(loaded_at) >= RELOAD_AFTER_MS
-            && registry.loaded_at.compare_exchange(loaded_at, now, Ordering::AcqRel, Ordering::Acquire).is_ok()
-    {
-        if let Ok(all) = load(database, None, None).await {
-            for routine in all {
-                // A call stored as it was rewritten (a view's text) runs
-                // after a restart while its function is still this one.
-                if routine.language == crate::core::js::LANGUAGE {
-                    crate::core::js::register(&crate::core::js::encode_source(&routine.name, &routine.arg_names, &routine.body));
-                }
-                registry.names.insert(routine.name, ());
-            }
-            if first {
-                registry.loaded_at.store(now, Ordering::Release);
-            }
-        }
-    }
-    registry
+    refresh(database).await;
+    database
+        .functions
         .names
         .iter()
         .any(|e| crate::core::sql_scan::contains_ignore_ascii_case(sql, e.key().as_bytes()))
+}
+
+/// Reads the functions of `database` again when they are due: their names,
+/// and what the calls stored in its tables are resolved with
+/// (`stored_calls`).
+async fn refresh(database: &Arc<Database>) {
+    let registry = &database.functions;
+    registry.settle(database, None);
+    let loaded_at = registry.loaded_at.load(Ordering::Acquire);
+    let now = now_ms();
+    let first = loaded_at == 0;
+    let ours = first
+        || now.saturating_sub(loaded_at) >= RELOAD_AFTER_MS
+            && registry.loaded_at.compare_exchange(loaded_at, now, Ordering::AcqRel, Ordering::Acquire).is_ok();
+    if !ours {
+        return;
+    }
+    let generation = registry.generation.load(Ordering::Acquire);
+    let Ok(all) = load(database, None, None).await else { return };
+    for routine in &all {
+        // A call stored as it was rewritten (a view's text) runs
+        // after a restart while its function is still this one.
+        if routine.language == crate::core::js::LANGUAGE {
+            crate::core::js::register(&crate::core::js::encode_source(&routine.name, &routine.arg_names, &routine.body));
+        }
+        registry.names.insert(routine.name.clone(), ());
+    }
+    // Read across a write: whoever wrote reads again, or the next statement.
+    if registry.generation.load(Ordering::Acquire) != generation {
+        registry.loaded_at.store(0, Ordering::Release);
+        return;
+    }
+    super::stored_calls::install(database, all);
+    if first {
+        registry.loaded_at.store(now, Ordering::Release);
+    }
+}
+
+/// What a write waits for before it evaluates what its table stores: the
+/// functions read again when they are due, and as `tx` sees them while a
+/// transaction that wrote one is running. `None` when there is nothing to
+/// wait for, which is every database without functions.
+pub(crate) fn ready<'a>(
+    database: &'a Arc<Database>,
+    tx: TxId,
+) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>> {
+    if !database.has_table(FUNCTION_TABLE) {
+        return None;
+    }
+    let writing = database.functions.settle(database, Some(tx).filter(|t| *t > crate::core::mvcc::transaction::FROZEN_TX));
+    if !writing && !database.functions.due() {
+        return None;
+    }
+    Some(Box::pin(async move {
+        refresh(database).await;
+        if !writing {
+            return;
+        }
+        let read = crate::core::rql::statement_snapshot::apart(load(database, None, Some(tx)));
+        if let Ok(all) = Box::pin(read).await {
+            let root = crate::core::mvcc::owner::family_for(&database.transactions)
+                .unwrap_or_else(|| database.transactions.top_level(tx));
+            super::stored_calls::install_own(database, root, all);
+        }
+    }))
+}
+
+/// `routine` as `stored_calls` keeps it: an SQL or PL/pgSQL body that is put
+/// in where it is called, spelled as `rewrite_statement_text` leaves a
+/// statement. Any other is kept as it is.
+pub(super) fn spelled_for_the_engine(database: &Database, routine: &Routine) -> Routine {
+    let body = match routine.language.as_str() {
+        "sql" => Some(routine.body.clone()),
+        "plpgsql" => plpgsql_return_expression(&routine.body)
+            .or_else(|| crate::core::rql::plpgsql_inline::as_expression(&routine.body, &routine.return_type))
+            .map(|expression| format!("SELECT {expression}")),
+        _ => None,
+    };
+    let mut spelled = routine.clone();
+    if let Some(body) = body
+        && let Ok(text) = crate::pgwire::rewrite_statement_text(database, &body)
+    {
+        spelled.body = text.into_owned();
+        spelled.language = "sql".to_string();
+    }
+    spelled
 }
 
 // ---------------------------------------------------------------------------
@@ -624,10 +756,35 @@ pub async fn may_call_a_routine(database: &Arc<Database>, sql: &str) -> bool {
 
 /// A call of a known name in `sql`: where it is written (name to `)`), its
 /// name and its argument texts.
-struct Call {
-    span: std::ops::Range<usize>,
-    name: String,
-    args: Vec<String>,
+#[derive(Clone)]
+pub(super) struct Call {
+    pub(super) span: std::ops::Range<usize>,
+    pub(super) name: String,
+    pub(super) args: Vec<String>,
+}
+
+/// The calls of `names` in `sql` that stand in no other's arguments, in the
+/// order they are written.
+pub(super) fn outermost_calls(sql: &str, names: &dyn Fn(&str) -> bool) -> Vec<Call> {
+    let mut out: Vec<Call> = Vec::new();
+    for call in calls_in(sql, names) {
+        // In order of their starts: one inside another follows it.
+        if !out.last().is_some_and(|last| call.span.end <= last.span.end) {
+            out.push(call);
+        }
+    }
+    out
+}
+
+/// Whether `text` calls a function the evaluator does not have: a `CREATE
+/// FUNCTION` one, if anything.
+pub(super) fn calls_an_unknown_function(text: &str) -> bool {
+    !calls_in(text, &|name: &str| !crate::core::rql::expr::is_function(name)).is_empty()
+}
+
+/// Every call of `names` in `sql`, those in another's arguments included.
+pub(super) fn outermost_or_nested_calls(sql: &str, names: &dyn Fn(&str) -> bool) -> Vec<Call> {
+    calls_in(sql, names)
 }
 
 /// Every `name(…)` in `sql` outside literals, quoted identifiers and
@@ -1137,7 +1294,7 @@ fn qualify_bare(arg: &str, columns: &[String], q: &str) -> String {
 }
 
 /// What a call of `routine` with `args` is written as in a statement.
-fn call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str, from: &FromCall) -> Result<String, Refusal> {
+pub(super) fn call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str, from: &FromCall) -> Result<String, Refusal> {
     if args.len() != routine.arg_types.len() {
         return Err((
             "42883",
@@ -1218,7 +1375,7 @@ fn call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str, fro
 /// columns of the table a `RETURNS SETOF <table>` function answers rows of.
 /// Only a JavaScript function reads it: an SQL body names its own columns.
 #[derive(Default)]
-struct FromCall {
+pub(super) struct FromCall {
     name: String,
     table_columns: Option<Vec<(String, String)>>,
 }

@@ -357,6 +357,7 @@ async fn a_rename_onto_a_name_with_a_leftover_default_does_not_inherit_it() {
         &crate::core::rql::column_default::ColumnDefault {
             column: "c".to_string(),
             expression: "5".to_string(),
+            written: None,
             is_deleted: false,
             identity: None,
         },
@@ -600,6 +601,7 @@ async fn seed_leftover_default(db: &Arc<Database>, table: &str, column: &str, ex
         &crate::core::rql::column_default::ColumnDefault {
             column: column.to_string(),
             expression: expression.to_string(),
+            written: None,
             is_deleted: false,
             identity: None,
         },

@@ -436,3 +436,29 @@ async fn constraints_and_indexes_are_renamed() {
     );
     assert_eq!(refused(&pool, "INSERT INTO b1 VALUES (1, 99, 1)").await.0, "23505");
 }
+
+/// The variable of an integer `FOR` is the loop's own, also when the block
+/// declares one of its name: that one keeps its value, as in PostgreSQL.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loop_variable_hides_a_declared_one() {
+    let server = TestServer::start().await.expect("server");
+    let pool = server.connect_sqlx().await.expect("connect");
+    run(&pool, "CREATE TABLE seen (at INT GENERATED ALWAYS AS IDENTITY, what TEXT)").await;
+    run(
+        &pool,
+        "DO $$ DECLARE i int := 7; total int := 0; BEGIN \
+           FOR i IN 1..3 LOOP \
+             total := total + i; \
+             FOR i IN 10..11 LOOP INSERT INTO seen (what) VALUES ('inner ' || i); END LOOP; \
+             INSERT INTO seen (what) VALUES ('outer ' || i); \
+             EXIT WHEN i = 2; \
+           END LOOP; \
+           INSERT INTO seen (what) VALUES ('after ' || i || ' ' || total); \
+         END $$",
+    )
+    .await;
+    assert_eq!(
+        rows(&pool, "SELECT what FROM seen ORDER BY at").await,
+        ["inner 10", "inner 11", "outer 1", "inner 10", "inner 11", "outer 2", "after 7 3"]
+    );
+}

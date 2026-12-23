@@ -6367,7 +6367,7 @@ impl Session {
                     let schema = v.schema();
                     let c = schema.checks.iter().find(|c| !c.is_deleted && c.name == check)?;
                     let mut used: Vec<&str> = Vec::new();
-                    for word in c.expression.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')) {
+                    for word in c.shown().split(|ch: char| !(ch.is_alphanumeric() || ch == '_')) {
                         let column = schema.fields.iter().find(|f| !f.name.starts_with("__") && f.name.eq_ignore_ascii_case(word));
                         if let Some(f) = column
                             && !used.contains(&f.name.as_str())

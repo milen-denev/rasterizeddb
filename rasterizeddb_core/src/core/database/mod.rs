@@ -8066,6 +8066,21 @@ async fn process_native_request_plain(
     // This path does neither, so it never runs one: any role read every
     // verifier here and could write itself superuser.
     if crate::core::rql::privileges::may_name_catalog(&query) {
+        // The internal call of a JavaScript function, as on pgwire: refused,
+        // or, in a dump's declaration, run there as the call it stands for.
+        match crate::core::rql::stored_calls::client_text(&query) {
+            Ok(std::borrow::Cow::Borrowed(_)) => {}
+            Ok(std::borrow::Cow::Owned(text)) => {
+                return match session {
+                    Some(session) => {
+                        let run = Box::pin(session.run_alone(&text));
+                        if notices { crate::pgwire::native_with_notices(run).await } else { run.await }
+                    }
+                    None => error_response("a function call in a declaration needs a connection session, which this caller does not have"),
+                };
+            }
+            Err((_, message)) => return error_response(&message),
+        }
         if let Some((_, message)) = crate::core::rql::privileges::catalog_refusal(&query) {
             return error_response(&message);
         }

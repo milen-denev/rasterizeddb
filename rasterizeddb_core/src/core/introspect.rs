@@ -1998,14 +1998,14 @@ async fn table_stats(database: &Arc<Database>, name: &str) -> Result<Vec<Row>, S
     for check in schema.checks.iter().filter(|c| !c.is_deleted) {
         push(
             "check_constraint",
-            format!("{} : {}", check.name, check.expression),
+            format!("{} : {}", check.name, check.shown()),
             "",
         );
     }
     for generated in schema.generated.iter().filter(|g| !g.is_deleted) {
         push(
             "generated_column",
-            format!("{} = {}", generated.column, generated.expression),
+            format!("{} = {}", generated.column, generated.shown()),
             "",
         );
     }
@@ -2335,7 +2335,7 @@ async fn columns(database: &Arc<Database>, name: &str) -> Result<Vec<Row>, Strin
             .defaults
             .iter()
             .find(|d| !d.is_deleted && d.column.eq_ignore_ascii_case(&field.name))
-            .map(|d| d.expression.clone())
+            .map(|d| d.shown().into_owned())
             .unwrap_or_default();
         let json_table = schema
             .json_columns
@@ -2443,13 +2443,16 @@ fn checks(database: &Arc<Database>) -> Vec<Row> {
         let Some(table) = database.schema_view(&name) else { continue };
         let schema = table.schema();
         for check in schema.checks.iter().filter(|c| !c.is_deleted) {
-            let (status, reason) = crate::core::rql::executor::check_listing(&check.expression, &schema.fields);
+            let (status, reason) = crate::core::rql::executor::check_listing(
+                &check.current(Some(database.id)).unwrap_or_else(|_| check.shown()),
+                &schema.fields,
+            );
             out.push(row(&[
                 Cell::Text(shown(&schema.name)),
                 Cell::Text(shown(&check.name)),
                 Cell::Text(status.to_string()),
                 Cell::Text(reason),
-                Cell::Text(shown(&check.expression)),
+                Cell::Text(shown(&check.shown())),
             ]));
         }
         // A key over a legacy `CHAR` column holding two rows of one value, as

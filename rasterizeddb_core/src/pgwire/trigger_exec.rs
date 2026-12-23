@@ -19,9 +19,15 @@
 //! runs right after its row, not at the end of the statement as
 //! PostgreSQL's queue does; the order differs only for a trigger that reads
 //! the table it was fired by.
+//!
+//! What a statement does to more tables than one (a `TRUNCATE` of several,
+//! the writes in a `WITH`, a foreign key's actions) is in `trigger_whole`.
 
 use super::*;
 use crate::core::rql::triggers::{self, Event, PlBlock, PlStmt, Timing, TriggerDef, TriggerStatement};
+
+#[path = "trigger_whole.rs"]
+mod trigger_whole;
 
 pub(super) type Values = Vec<(String, Option<String>)>;
 
@@ -288,7 +294,10 @@ pub(super) fn literal(value: &Option<String>, cast: Option<&str>) -> String {
         Some(v) => {
             let quoted = format!("'{}'", v.replace('\'', "''"));
             match cast {
-                Some("boolean") => if v == "t" || v.eq_ignore_ascii_case("true") { "TRUE".into() } else { "FALSE".into() },
+                Some("boolean") if v == "t" || v.eq_ignore_ascii_case("true") => "TRUE".into(),
+                Some("boolean") if v == "f" || v.eq_ignore_ascii_case("false") => "FALSE".into(),
+                // Any other text is read by the cast, `yes` as true, and one
+                // that is no boolean is refused: each was stored as FALSE.
                 Some(cast) => format!("CAST({quoted} AS {cast})"),
                 None => quoted,
             }
@@ -365,7 +374,7 @@ fn substitute(
             while j < bytes.len() && bytes[j].is_ascii_digit() {
                 j += 1;
             }
-            if let Some((_, ty, value)) = vars.iter().find(|(name, _, _)| *name == text[i..j]) {
+            if let Some((_, ty, value)) = vars.iter().rev().find(|(name, _, _)| *name == text[i..j]) {
                 out.push_str(&variable_literal(ty, value));
                 i = j;
                 continue;
@@ -421,7 +430,9 @@ fn substitute(
                     i = close + 1;
                     continue;
                 }
-                if let Some((_, ty, value)) = vars.iter().find(|(name, _, _)| *name == word) {
+                // The innermost of the name, from the end: a loop's variable and
+                // a handler's SQLERRM stand after the declared one they hide.
+                if let Some((_, ty, value)) = vars.iter().rev().find(|(name, _, _)| *name == word) {
                     if bytes.get(j) != Some(&b'.') {
                         if ty == RECORD {
                             return Err(("0A000".into(), format!("record \"{word}\" as a whole value is not supported yet")));
@@ -447,7 +458,7 @@ fn substitute(
                         };
                         let prefix = format!("{word}.");
                         let field = format!("{prefix}{column}");
-                        match vars.iter().find(|(name, _, _)| *name == field) {
+                        match vars.iter().rev().find(|(name, _, _)| *name == field) {
                             Some((_, ty, value)) => out.push_str(&variable_literal(ty, value)),
                             None if vars.iter().any(|(name, _, _)| name.starts_with(&prefix)) => {
                                 return Err(("42703".into(), format!("record \"{word}\" has no field \"{column}\"")));
@@ -514,7 +525,7 @@ fn assign_row(
     types: &[u32],
     row: Option<Vec<Option<String>>>,
 ) -> Result<(), Failure> {
-    let declared = |vars: &[(String, String, Option<String>)], name: &str| vars.iter().position(|(n, _, _)| n == name);
+    let declared = |vars: &[(String, String, Option<String>)], name: &str| vars.iter().rposition(|(n, _, _)| n == name);
     if let [target] = targets
         && declared(vars, target).is_some_and(|at| vars[at].1 == RECORD)
     {
@@ -682,7 +693,7 @@ async fn run_statements(
                 } else if target.starts_with("old.") {
                     return Ok(Err(("0A000".into(), "assigning to OLD is not supported".into())));
                 } else {
-                    match vars.iter_mut().find(|(name, _, _)| name == target) {
+                    match vars.iter_mut().rev().find(|(name, _, _)| name == target) {
                         Some(var) => var.2 = value,
                         None => return Ok(Err(("42601".into(), format!("\"{target}\" is not a known variable")))),
                     }
@@ -797,7 +808,12 @@ async fn run_statements(
                 };
                 let sql = if *dynamic {
                     match Box::pin(value_of(database, state, &text)).await? {
-                        Ok(Some(sql)) => sql,
+                        Ok(Some(sql)) => {
+                            if let Some(refusal) = dynamic_refusal(&sql) {
+                                return Ok(Err(refusal));
+                            }
+                            sql
+                        }
                         Ok(None) => return Ok(Err(("22004".into(), "query string argument of EXECUTE is null".into()))),
                         Err(e) => return Ok(Err(e)),
                     }
@@ -845,13 +861,18 @@ async fn run_statements(
                 if step <= 0 {
                     return Ok(Err(("22023".into(), "BY value of FOR loop must be greater than zero".into())));
                 }
-                // The loop variable is the loop's own.
+                // The loop variable is the loop's own: one declared with its
+                // name is hidden for the loop and keeps its value. Found again
+                // from the end each time, because a row put into a record in
+                // the body moves what stands after the record's old fields.
                 vars.push((var.clone(), "integer".to_string(), None));
-                let slot = vars.len() - 1;
+                let own = |vars: &[(String, String, Option<String>)]| vars.iter().rposition(|(name, _, _)| name == var);
                 let mut i = from;
                 let mut outcome = None;
                 while if *reverse { i >= to } else { i <= to } {
-                    vars[slot].2 = Some(i.to_string());
+                    if let Some(at) = own(vars) {
+                        vars[at].2 = Some(i.to_string());
+                    }
                     match Box::pin(run_statements(database, state, ctx, body, new, old, vars)).await? {
                         Ok(None) | Ok(Some(Returned::Leave { exit: false })) => {}
                         Ok(Some(Returned::Leave { exit: true })) => break,
@@ -865,7 +886,9 @@ async fn run_statements(
                         None => break,
                     };
                 }
-                vars.remove(slot);
+                if let Some(at) = own(vars) {
+                    vars.remove(at);
+                }
                 if let Some(other) = outcome {
                     return Ok(other);
                 }
@@ -947,6 +970,9 @@ async fn run_statements(
                     Ok(None) => return Ok(Err(("22004".into(), "query string argument of EXECUTE is null".into()))),
                     Err(e) => return Ok(Err(e)),
                 };
+                if let Some(refusal) = dynamic_refusal(&dynamic) {
+                    return Ok(Err(refusal));
+                }
                 let found = match Box::pin(query_as_caller(database, state, &dynamic, &[])).await? {
                     Ok(found) => found,
                     Err(e) => return Ok(Err(failure(e))),
@@ -969,7 +995,12 @@ async fn run_statements(
                         return Ok(Err(("0A000".into(), "EXECUTE … USING is not supported yet".into())));
                     }
                     match Box::pin(value_of(database, state, expr)).await? {
-                        Ok(Some(sql)) => text = sql,
+                        Ok(Some(sql)) => {
+                            if let Some(refusal) = dynamic_refusal(&sql) {
+                                return Ok(Err(refusal));
+                            }
+                            text = sql;
+                        }
                         Ok(None) => return Ok(Err(("22004".into(), "query string argument of EXECUTE is null".into()))),
                         Err(e) => return Ok(Err(e)),
                     }
@@ -1152,6 +1183,13 @@ fn fits_a_block(stmts: &[PlStmt]) -> bool {
         PlStmt::ForQuery { body, .. } | PlStmt::ForRange { body, .. } | PlStmt::While { body, .. } => fits_a_block(body),
         _ => true,
     })
+}
+
+/// The refusal of a text `EXECUTE` is given that writes the internal call of
+/// a JavaScript function: the body's own text was read for one when the
+/// function was created, and this one is made as it runs.
+fn dynamic_refusal(sql: &str) -> Option<Failure> {
+    crate::core::rql::stored_calls::body_refusal(sql).map(|(code, message)| (code.to_string(), message))
 }
 
 /// The expression of PL/pgSQL's `EXECUTE expr`, `None` for any other
@@ -1592,7 +1630,7 @@ async fn fire_body(
 /// A row as the JSON object a JavaScript trigger function sees: a column
 /// a member, its value a boolean, a number (one a double holds exactly; a
 /// longer one stays a string), a document, or the value's text.
-fn javascript_row(row: &Values, fields: &[crate::core::row::schema::SchemaField]) -> String {
+fn javascript_row(row: &Values, fields: &[crate::core::row::schema::SchemaField]) -> serde_json::Value {
     use crate::core::db_type::DbType;
     use serde_json::Value as J;
     let mut object = serde_json::Map::with_capacity(row.len());
@@ -1622,13 +1660,69 @@ fn javascript_row(row: &Values, fields: &[crate::core::row::schema::SchemaField]
         };
         object.insert(member, json);
     }
-    J::Object(object).to_string()
+    J::Object(object)
+}
+
+/// Whether a member a body returned is the one it was given. Both numbers as
+/// a double, which is what the body read: 9007199254740993 inside a document
+/// comes back as ...992, 1.500 as 1.5. The JSON reader may be one step off
+/// the double a text names, so a neighbour counts as the same.
+fn same_member(given: &serde_json::Value, returned: &serde_json::Value) -> bool {
+    use serde_json::Value as J;
+    match (given, returned) {
+        (J::Number(a), J::Number(b)) => match (a.as_f64(), b.as_f64()) {
+            (Some(a), Some(b)) => {
+                a == b || a.is_sign_negative() == b.is_sign_negative() && a.to_bits().abs_diff(b.to_bits()) <= 1
+            }
+            _ => a == b,
+        },
+        (J::Array(a), J::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_member(a, b)),
+        (J::Object(a), J::Object(b)) => {
+            a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| same_member(v, w)))
+        }
+        _ => given == returned,
+    }
+}
+
+/// The value a member a JavaScript body set gives column `f`: a document's
+/// is the JSON itself, a string's quotes included; anywhere else a string is
+/// the value's text. A number is no boolean, as a function that returns one
+/// refuses it.
+fn javascript_value(
+    function: &str,
+    name: &str,
+    f: Option<&crate::core::row::schema::SchemaField>,
+    member: &serde_json::Value,
+) -> Result<Option<String>, Failure> {
+    use crate::core::db_type::DbType;
+    use serde_json::Value as J;
+    let document = f.is_some_and(|f| f.db_type == DbType::JSONB || f.json_text);
+    Ok(match member {
+        J::Null => None,
+        _ if document => Some(member.to_string()),
+        J::String(s) => Some(s.clone()),
+        J::Bool(b) => Some(if *b { "t" } else { "f" }.to_string()),
+        J::Number(n) if f.is_some_and(|f| f.db_type == DbType::BOOL) => {
+            return Err((
+                "42804".to_string(),
+                format!(
+                    "column \"{}\" is of type boolean but javascript trigger function {function}() gave it the number {n}",
+                    crate::core::sql_scan::shown_spaces(name)
+                ),
+            ));
+        }
+        other => Some(other.to_string()),
+    })
 }
 
 /// Runs a `LANGUAGE javascript` trigger function over the row, as
 /// [`fire_one`] runs a PL/pgSQL one. What it returns is the row: a member
 /// for a column gives the column's value, a column it does not name keeps
 /// the one it had. `null` skips the row of a `BEFORE … FOR EACH ROW` trigger.
+///
+/// Only a member that is not as it was given is read: a column the body left
+/// alone keeps its value to the letter, which a trip through JSON did not
+/// (`1.500`, a long number or the JSON `null` in a document).
 fn fire_javascript(
     trigger: &TriggerDef,
     function: &str,
@@ -1638,11 +1732,12 @@ fn fire_javascript(
     new: Option<Values>,
     old: Option<Values>,
 ) -> Result<Option<Values>, Failure> {
+    let given = [&new, &old].map(|row| row.as_ref().map(|row| javascript_row(row, fields)));
     let call = crate::core::js::TriggerCall {
         function,
         body,
-        new: new.as_ref().map(|row| javascript_row(row, fields)),
-        old: old.as_ref().map(|row| javascript_row(row, fields)),
+        new: given[0].as_ref().map(|row| row.to_string()),
+        old: given[1].as_ref().map(|row| row.to_string()),
         op: event.word(),
         name: &trigger.name,
         table: &trigger.table,
@@ -1651,14 +1746,14 @@ fn fire_javascript(
         args: &trigger.args,
     };
     let returned = crate::core::js::call_trigger(&call).map_err(|message| ("38000".to_string(), message))?;
-    let base = new.or(old);
     if !(trigger.timing == Timing::Before && trigger.row_level) {
-        return Ok(base);
+        return Ok(new.or(old));
     }
     let Some(text) = returned else {
         return Ok(None);
     };
-    let Some(mut row) = base else {
+    let rows = [new.clone(), old.clone()];
+    let Some(mut row) = new.or(old) else {
         return Ok(None);
     };
     let serde_json::Value::Object(object) = serde_json::from_str::<serde_json::Value>(&text).map_err(|e| failure(e.to_string()))? else {
@@ -1668,14 +1763,19 @@ fn fire_javascript(
         ));
     };
     for (name, value) in &mut row {
-        let Some(member) = object.get(crate::core::sql_scan::shown_spaces(name).as_ref()) else {
+        let shown = crate::core::sql_scan::shown_spaces(name).into_owned();
+        let Some(member) = object.get(&shown) else {
             continue;
         };
-        *value = match member {
-            serde_json::Value::Null => None,
-            serde_json::Value::String(s) => Some(s.clone()),
-            serde_json::Value::Bool(b) => Some(if *b { "t" } else { "f" }.to_string()),
-            other => Some(other.to_string()),
+        // NEW's as it was given, else OLD's (`return OLD`, `NEW.a = OLD.a`):
+        // that row's own value.
+        let kept = given.iter().zip(&rows).find_map(|(given, row)| {
+            given.as_ref()?.get(&shown).filter(|given| same_member(given, member))?;
+            row.as_ref()?.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone())
+        });
+        *value = match kept {
+            Some(kept) => kept,
+            None => javascript_value(function, name, field(fields, name), member)?,
         };
     }
     Ok(Some(row))
@@ -1767,13 +1867,36 @@ pub(super) fn quote_ident(name: &str) -> String {
     crate::core::rql::views::quote_ident(name)
 }
 
-/// The statement's target table when it is an `INSERT`, `UPDATE` or
-/// `DELETE` of a table that has triggers this session is not already
-/// running for it.
+/// What `stmt` writes when that may fire a trigger this session is not
+/// already running for it: the table's own, one of a table a foreign key's
+/// action writes, or that of a write in its `WITH`.
 pub(super) async fn triggered_write(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(Event, String)> {
     if !database.has_table(triggers::TRIGGER_TABLE) {
         return None;
     }
+    let stmt = crate::core::sql_scan::after_leading_comments(stmt).trim_start();
+    if !may_write(stmt) {
+        return None;
+    }
+    if let Some((defs, rest)) = trigger_whole::written_with(stmt) {
+        for part in defs.iter().map(|d| d.body.as_str()).chain(std::iter::once(rest.as_str())) {
+            if let Some(found) = Box::pin(written_table(database, state, part)).await {
+                return Some(found);
+            }
+        }
+        return None;
+    }
+    Box::pin(written_table(database, state, stmt)).await
+}
+
+/// Whether `stmt` may write at all: nothing more is asked of any other
+/// statement, and no future made for it.
+fn may_write(stmt: &str) -> bool {
+    ["INSERT", "UPDATE", "DELETE", "TRUNCATE", "WITH"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(stmt, w))
+}
+
+/// [`triggered_write`] of a statement with no `WITH`.
+async fn written_table(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(Event, String)> {
     let first = stmt.trim_start().split(|c: char| c.is_whitespace()).next()?.to_ascii_uppercase();
     let event = match first.as_str() {
         "INSERT" => Event::Insert,
@@ -1782,29 +1905,43 @@ pub(super) async fn triggered_write(database: &Arc<Database>, state: &SessionSta
         "TRUNCATE" => Event::Truncate,
         _ => return None,
     };
-    let table = if event == Event::Truncate {
-        stmt.split_whitespace().nth(1).filter(|w| !w.eq_ignore_ascii_case("TABLE")).or_else(|| stmt.split_whitespace().nth(2))?
-            .trim_end_matches(';')
-            .to_string()
-    } else {
-        crate::core::rql::lock_set::relation_references(stmt)
-            .into_iter()
-            .find(|r| r.mode != crate::core::mvcc::table_locks::TableMode::AccessShare)?
-            .name
-    };
-    let table = crate::core::sql_scan::last_name_segment(&table).trim_matches('"').to_string();
-    if state.triggers_suppressed.iter().any(|t| t == &table) {
+    let running = |table: &str| state.triggers_suppressed.iter().any(|t| t == table);
+    if event == Event::Truncate {
+        // Any of the tables it empties, `CASCADE`'s with them.
+        let Some(Ok(truncate)) = crate::core::rql::truncate::parse(stmt) else {
+            return None;
+        };
+        for table in crate::core::rql::truncate::emptied(database, &truncate) {
+            if !running(&table) && triggers::may_have_triggers(database, &table).await {
+                return Some((event, table));
+            }
+        }
         return None;
     }
-    triggers::may_have_triggers(database, &table).await.then_some((event, table))
+    let table = crate::core::rql::lock_set::relation_references(stmt)
+        .into_iter()
+        .find(|r| r.mode != crate::core::mvcc::table_locks::TableMode::AccessShare)?
+        .name;
+    let table = crate::core::sql_scan::last_name_segment(&table).trim_matches('"').to_string();
+    if running(&table) {
+        return None;
+    }
+    (triggers::may_have_triggers(database, &table).await || trigger_whole::acts_on_triggers(database, &table, event, stmt).await)
+        .then_some((event, table))
 }
 
-/// A write and the triggers it fires.
-pub(super) struct Firing {
-    event: Event,
-    table: String,
-    /// What reading them failed with is what the write fails with.
-    triggers: Result<Vec<(TriggerDef, PlBlock)>, Failure>,
+type Triggers = Vec<(TriggerDef, PlBlock)>;
+
+/// What a statement fires. What reading the triggers failed with is what the
+/// statement fails with.
+pub(super) enum Firing {
+    /// A write of one table and its triggers for it: none when only a
+    /// foreign key's action reaches a table that has some.
+    Table { event: Event, table: String, triggers: Result<Triggers, Failure> },
+    /// Every table a `TRUNCATE` empties, with its `TRUNCATE` triggers.
+    Truncate(Result<Vec<(String, Triggers)>, Failure>),
+    /// A `WITH` with a write that fires, in it or after it.
+    With { defs: Vec<crate::core::rql::cte::CteDef>, rest: String },
 }
 
 /// [`triggered_write`], when the table has a trigger for what `stmt` does.
@@ -1812,12 +1949,36 @@ pub(super) struct Firing {
 /// run again as a statement of its own, its text, which holds the role's
 /// policies by then, was held to them a second time.
 pub(super) async fn firing(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<Firing> {
-    let (event, table) = triggered_write(database, state, stmt).await?;
-    let triggers = triggers_for(database, state.current_tx(), &table, event).await;
-    if triggers.as_ref().is_ok_and(Vec::is_empty) {
+    if !database.has_table(triggers::TRIGGER_TABLE) {
         return None;
     }
-    Some(Firing { event, table, triggers })
+    let stmt = crate::core::sql_scan::after_leading_comments(stmt).trim_start();
+    if !may_write(stmt) {
+        return None;
+    }
+    if let Some((defs, rest)) = trigger_whole::written_with(stmt) {
+        let mut fires = false;
+        for part in defs.iter().map(|d| d.body.as_str()).chain(std::iter::once(rest.as_str())) {
+            fires = fires || Box::pin(firing_alone(database, state, part)).await.is_some();
+        }
+        return fires.then_some(Firing::With { defs, rest });
+    }
+    Box::pin(firing_alone(database, state, stmt)).await
+}
+
+/// [`firing`] of a statement with no `WITH`.
+async fn firing_alone(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<Firing> {
+    let (event, table) = written_table(database, state, stmt).await?;
+    if event == Event::Truncate {
+        let all = trigger_whole::truncate_triggers(database, state, stmt).await;
+        let none = all.as_ref().is_ok_and(|all| all.iter().all(|(_, triggers)| triggers.is_empty()));
+        return (!none).then_some(Firing::Truncate(all));
+    }
+    let triggers = triggers_for(database, state.current_tx(), &table, event).await;
+    if triggers.as_ref().is_ok_and(Vec::is_empty) && !trigger_whole::acts_on_triggers(database, &table, event, stmt).await {
+        return None;
+    }
+    Some(Firing::Table { event, table, triggers })
 }
 
 /// Runs the write `stmt` with the triggers it fires (see the module
@@ -1834,10 +1995,18 @@ pub(super) async fn run_triggered_write<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let Firing { event, table, triggers } = firing;
-    match triggers {
-        Ok(all) => run_with(database, state, stream, stmt, event, &table, all, result_formats, omit_description, None).await,
-        Err((code, message)) => fail_statement(state, stream, &code, &message).await,
+    let stmt = crate::core::sql_scan::after_leading_comments(stmt).trim_start();
+    match firing {
+        Firing::Table { event, table, triggers: Ok(all) } => {
+            run_with(database, state, stream, stmt, event, &table, all, result_formats, omit_description, None).await
+        }
+        Firing::Truncate(Ok(all)) => Box::pin(trigger_whole::run_truncate(database, state, stream, stmt, all)).await,
+        Firing::With { defs, rest } => {
+            Box::pin(trigger_whole::run_with_clause(database, state, stream, &defs, &rest, result_formats, omit_description)).await
+        }
+        Firing::Table { triggers: Err((code, message)), .. } | Firing::Truncate(Err((code, message))) => {
+            fail_statement(state, stream, &code, &message).await
+        }
     }
 }
 
@@ -1889,13 +2058,6 @@ async fn run_with<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let Some(view) = database.schema_view(table) else {
-        return fail_statement(state, stream, "42P01", &format!("relation \"{table}\" does not exist")).await;
-    };
-    let schema = view.schema().clone();
-    drop(view);
-    let fields = visible_fields(&schema);
-
     // One transaction for all of it.
     let own_block = state.transaction.is_none();
     if own_block {
@@ -1904,9 +2066,37 @@ where
         }
     }
     let mut out = Vec::<u8>::new();
-    let result =
-        Box::pin(fire_write(database, state, &mut out, stmt, event, table, &schema, &fields, &all, result_formats, omit_description, check.as_deref()))
-            .await?;
+    let result = Box::pin(fire_in_block(
+        database,
+        state,
+        &mut out,
+        stmt,
+        event,
+        table,
+        &all,
+        result_formats,
+        omit_description,
+        check.as_deref(),
+        "",
+    ))
+    .await?;
+    answer(database, state, stream, own_block, &out, result.map(Some)).await
+}
+
+/// Ends a statement run as several: its own transaction, when it has one
+/// (`own_block`), then its reply, `out` and the command tag, which `out` ends
+/// with already when there is none.
+async fn answer<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    own_block: bool,
+    out: &[u8],
+    result: Result<Option<String>, Failure>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     if own_block {
         let ended = Box::pin(super::end_own_block(database, state, result.is_ok())).await;
         if result.is_ok() && let Err((code, message)) = ended {
@@ -1915,8 +2105,11 @@ where
     }
     match result {
         Ok(tag) => {
-            stream.write_all(&out).await?;
-            send_command_complete(stream, &tag).await
+            stream.write_all(out).await?;
+            match tag {
+                Some(tag) => send_command_complete(stream, &tag).await,
+                None => Ok(()),
+            }
         }
         Err((code, message)) => {
             if state.transaction.is_some() {
@@ -1926,6 +2119,53 @@ where
             }
         }
     }
+}
+
+/// [`fire_write`] in the transaction open. The statement's privileges were
+/// asked before it came here, so none are asked of what it is run as: a role
+/// with UPDATE on one column was refused the whole row the triggers read. A
+/// trigger function's body is asked for its own (`policy_paths::enter_body`).
+///
+/// `with` is the `WITH` clause the statement's own queries read, or "".
+#[allow(clippy::too_many_arguments)]
+async fn fire_in_block(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    out: &mut Vec<u8>,
+    stmt: &str,
+    event: Event,
+    table: &str,
+    all: &[(TriggerDef, PlBlock)],
+    result_formats: &[i16],
+    omit_description: bool,
+    check: Option<&str>,
+    with: &str,
+) -> io::Result<Result<String, Failure>> {
+    let Some(view) = database.schema_view(table) else {
+        return Ok(Err(("42P01".into(), format!("relation \"{table}\" does not exist"))));
+    };
+    let schema = view.schema().clone();
+    drop(view);
+    let fields = visible_fields(&schema);
+    let was_internal = std::mem::replace(&mut state.partition_internal, true);
+    let ran = Box::pin(fire_write(
+        database,
+        state,
+        out,
+        stmt,
+        event,
+        table,
+        &schema,
+        &fields,
+        all,
+        result_formats,
+        omit_description,
+        check,
+        with,
+    ))
+    .await;
+    state.partition_internal = was_internal;
+    ran
 }
 
 /// One row of a write, on its way through the triggers to its store.
@@ -1959,6 +2199,7 @@ async fn fire_write(
     result_formats: &[i16],
     omit_description: bool,
     rls_check: Option<&str>,
+    with: &str,
 ) -> io::Result<Result<String, Failure>> {
     let statement_triggers = |timing: Timing| -> Vec<&(TriggerDef, PlBlock)> {
         all.iter().filter(|(t, _)| !t.row_level && t.timing == timing).collect()
@@ -1984,48 +2225,49 @@ async fn fire_write(
     // Columns the per-row UPDATE sets to DEFAULT by the word.
     let mut by_word: Vec<String> = Vec::new();
     match event {
-        Event::Truncate => {
-            state.triggers_suppressed.push(table.to_string());
-            let ran = super::view_statements::run_resolved(database, state, stmt).await?;
-            state.triggers_suppressed.pop();
-            if let Err(e) = ran {
-                return Ok(Err(failure(e)));
-            }
-            for (trigger, block) in statement_triggers(Timing::After) {
-                if let Err(e) = fresh(Box::pin(fire_one(database, state, trigger, block, event, fields, None, None))).await? {
-                    return Ok(Err(e));
-                }
-            }
-            return Ok(Ok("TRUNCATE TABLE".to_string()));
-        }
+        // `trigger_whole::run_truncate`'s: it has several tables.
+        Event::Truncate => return Ok(Err(("XX000".into(), "a TRUNCATE is not written row by row".into()))),
         // A table with no way to name one row (a column-only one) is written
         // by the statement as it stands when nothing asks for its rows one
         // by one: an audit trigger FOR EACH STATEMENT refused every DELETE.
+        // So is one with no trigger of its own, come here for the triggers
+        // its foreign keys' actions fire.
         Event::Update | Event::Delete
-            if rls_check.is_none() && all.iter().all(|(t, _)| !t.row_level) && !triggers::names_rows(schema) =>
+            if rls_check.is_none()
+                && all.iter().all(|(t, _)| !t.row_level)
+                && (all.is_empty() || !triggers::names_rows(schema)) =>
         {
             state.triggers_suppressed.push(table.to_string());
-            let ran = if returning_list.is_some() {
-                query_resolved_in(database, state, stmt, result_formats).await.map(|ran| {
-                    ran.map(|rows| {
-                        if let Some(description) = rows.description.as_ref().filter(|_| !omit_description) {
-                            out.extend_from_slice(description);
-                        }
-                        for message in &rows.data {
-                            out.extend_from_slice(message);
-                        }
-                        let verb = if event == Event::Update { "UPDATE" } else { "DELETE" };
-                        format!("{verb} {}", rows.data.len())
-                    })
-                })
-            } else {
-                super::view_statements::run_resolved(database, state, stmt).await
-            };
+            let text = format!("{with}{stmt}");
+            let (ran, held) = triggers::holding(Box::pin(trigger_whole::run_whole(
+                database,
+                state,
+                &text,
+                result_formats,
+                omit_description,
+            )))
+            .await;
             state.triggers_suppressed.pop();
             let tag = match ran? {
-                Ok(tag) => tag,
-                Err(e) => return Ok(Err(failure(e))),
+                Ok(reply) => {
+                    // Its rows, and the tag, which is sent at the end.
+                    let mut tag = String::new();
+                    for (kind, message) in messages(&reply) {
+                        match kind {
+                            b'T' | b'D' => out.extend_from_slice(message),
+                            b'C' => {
+                                tag = String::from_utf8_lossy(message.get(5..).unwrap_or_default()).trim_end_matches('\0').to_string();
+                            }
+                            _ => {}
+                        }
+                    }
+                    tag
+                }
+                Err(e) => return Ok(Err(e)),
             };
+            if let Err(e) = Box::pin(trigger_whole::act(database, state, held)).await? {
+                return Ok(Err(e));
+            }
             for (trigger, block) in statement_triggers(Timing::After) {
                 if let Err(e) = fresh(Box::pin(fire_one(database, state, trigger, block, event, fields, None, None))).await? {
                     return Ok(Err(e));
@@ -2037,18 +2279,27 @@ async fn fire_write(
             if crate::core::rql::join::find_keyword(head, "CONFLICT", 0).is_some() {
                 return Ok(Err(("0A000".into(), "INSERT … ON CONFLICT on a table with triggers is not supported yet".into())));
             }
-            let tuples: Vec<Values> = match Box::pin(insert_rows(database, state, head, fields)).await? {
+            let tuples: Vec<Values> = match Box::pin(insert_rows(database, state, head, schema, fields, with)).await? {
                 Ok(tuples) => tuples,
                 Err(e) => return Ok(Err(e)),
             };
+            let seen_before = !row_triggers(Timing::Before).is_empty();
+            let mut constants = std::collections::HashMap::new();
             for tuple in tuples {
-                let assigned = tuple.iter().map(|(c, _)| c.clone()).collect();
-                // Every column, the ones written given, the rest NULL until
-                // the engine fills them (a default, a serial).
-                let new: Values = fields
+                let mut assigned = tuple.iter().map(|(c, _)| c.clone()).collect();
+                // Every column, the ones written given, the rest NULL: filled
+                // below for a BEFORE trigger, else by the engine as it stores
+                // the row (a default, a serial).
+                let mut new: Values = fields
                     .iter()
                     .map(|f| (f.name.clone(), tuple.iter().find(|(c, _)| c.eq_ignore_ascii_case(&f.name)).and_then(|(_, v)| v.clone())))
                     .collect();
+                if seen_before
+                    && let Err(e) =
+                        Box::pin(fill_defaults(database, state, schema, fields, &mut new, &mut assigned, &mut constants)).await?
+                {
+                    return Ok(Err(e));
+                }
                 work.push_back(RowWrite { old: None, new: Some(new), assigned, copies: None, fired: false });
             }
         }
@@ -2094,19 +2345,26 @@ async fn fire_write(
                 let Some(f) = field(fields, &column) else {
                     return Ok(Err(("42703".into(), format!("column \"{column}\" of relation \"{table}\" does not exist"))));
                 };
+                let generated = is_generated(schema, &f.name);
+                let always = is_always_identity(schema, &f.name);
                 if !expr.trim().eq_ignore_ascii_case("DEFAULT") {
+                    // Refused here: what is written below leaves a generated
+                    // column out, whoever gave it a value.
+                    if generated || always {
+                        let why =
+                            if generated { "it is a generated column" } else { "it is an identity column defined as GENERATED ALWAYS" };
+                        return Ok(Err(("428C9".into(), format!("column \"{}\" can only be updated to DEFAULT: {why}", f.name))));
+                    }
                     set.push((f.name.clone(), expr));
-                } else if crate::core::rql::generated::expression_for(&f.name, &schema.generated).is_some()
-                    || crate::core::rql::column_default::identity_of(&f.name, &schema.defaults)
-                        == Some(crate::core::rql::column_default::IdentityKind::Always)
-                {
+                } else if generated || always {
                     by_word.push(f.name.clone());
                 } else {
                     defaulted.push(f);
                 }
             }
             let where_clause = crate::core::rql::join::find_keyword(head, "WHERE", 0).map(|at| head[at..].to_string()).unwrap_or_default();
-            let mut select = String::from("SELECT ");
+            let mut select = format!("{with}SELECT ");
+            let list_at = select.len();
             select.push_str(&fields.iter().map(|f| format!("{}.{}", target.qualifier, quote_ident(&f.name))).collect::<Vec<_>>().join(", "));
             for (i, (_, expr)) in set.iter().enumerate() {
                 select.push_str(&format!(", ({}) AS __new_{i}", expr));
@@ -2116,7 +2374,8 @@ async fn fire_write(
                 None => target.text.clone(),
             };
             let nested = target.joined.is_some()
-                || crate::core::sql_scan::contains_ignore_ascii_case(&select[6..], b"select")
+                || !with.is_empty()
+                || crate::core::sql_scan::contains_ignore_ascii_case(&select[list_at..], b"select")
                 || crate::core::sql_scan::contains_ignore_ascii_case(&where_clause, b"select");
             select.push_str(&format!(" FROM {from}"));
             // Locked: the values computed here are written below by key. Read
@@ -2184,7 +2443,11 @@ async fn fire_write(
                 });
                 for f in &defaulted {
                     // Asked per row: a sequence's next number is each row's own.
-                    let value = match Box::pin(value_of(database, state, &default_value(database, schema, f))).await? {
+                    let default = match default_value(database, state.current_tx(), schema, f).await {
+                        Ok(default) => default,
+                        Err(e) => return Ok(Err(failure(e))),
+                    };
+                    let value = match Box::pin(value_of(database, state, &default)).await? {
                         Ok(value) => value,
                         Err(e) => return Ok(Err(e)),
                     };
@@ -2209,6 +2472,10 @@ async fn fire_write(
         work.iter().filter_map(|w| w.old.as_ref()).map(held).collect()
     };
     let mut put_off = 0usize;
+    // The actions a key of the table onto itself asks for, run once the
+    // statement's own rows are written: before that they took rows yet to
+    // come, whose triggers then fired a second time.
+    let mut onto_itself: Vec<triggers::HeldAction> = Vec::new();
     while let Some(RowWrite { old, mut new, assigned, copies, fired }) = work.pop_front() {
         // BEFORE row triggers, in name order, each over the last one's NEW;
         // for each of several equal rows.
@@ -2263,17 +2530,24 @@ async fn fire_write(
         // The write, with this table's triggers held off.
         let write = match (event, &old, &new) {
             (Event::Insert, _, Some(new)) => {
-                // The columns the statement gave, or a trigger set; the rest
-                // are the engine's to fill.
+                // The columns the statement or a default gave, or a trigger
+                // set; the rest are the engine's to fill, a generated one
+                // whatever a trigger made of it, as in PostgreSQL.
                 let given: Vec<&(String, Option<String>)> = new
                     .iter()
-                    .filter(|(c, v)| assigned.iter().any(|a| a.eq_ignore_ascii_case(c)) || v.is_some())
+                    .filter(|(c, v)| {
+                        !is_generated(schema, c) && (assigned.iter().any(|a| a.eq_ignore_ascii_case(c)) || v.is_some())
+                    })
                     .collect();
+                // An identity's value is the sequence's own by now, or was
+                // let through by the client's OVERRIDING (`insert_rows`).
+                let overriding =
+                    if given.iter().any(|(c, _)| is_always_identity(schema, c)) { " OVERRIDING SYSTEM VALUE" } else { "" };
                 if given.is_empty() {
                     format!("INSERT INTO {quoted} DEFAULT VALUES RETURNING *")
                 } else {
                     format!(
-                        "INSERT INTO {quoted} ({}) VALUES ({}) RETURNING *",
+                        "INSERT INTO {quoted} ({}){overriding} VALUES ({}) RETURNING *",
                         given.iter().map(|(c, _)| quote_ident(c)).collect::<Vec<_>>().join(", "),
                         given.iter().map(|(c, v)| literal(v, field(fields, c).and_then(cast_of))).collect::<Vec<_>>().join(", ")
                     )
@@ -2283,9 +2557,17 @@ async fn fire_write(
                 let changed: Vec<String> = new
                     .iter()
                     .zip(old.iter())
-                    .filter(|((c, n), (_, o))| n != o || assigned.iter().any(|a| a.eq_ignore_ascii_case(c)))
+                    // A generated column is the engine's to compute: what a
+                    // trigger assigned to it counts for nothing.
+                    .filter(|((c, n), (_, o))| {
+                        if is_generated(schema, c) {
+                            by_word.iter().any(|w| w == c)
+                        } else {
+                            n != o || assigned.iter().any(|a| a.eq_ignore_ascii_case(c))
+                        }
+                    })
                     .map(|((c, v), (_, o))| {
-                        if v == o && by_word.iter().any(|w| w == c) {
+                        if (v == o || is_generated(schema, c)) && by_word.iter().any(|w| w == c) {
                             format!("{} = DEFAULT", quote_ident(c))
                         } else {
                             format!("{} = {}", quote_ident(c), literal(v, field(fields, c).and_then(cast_of)))
@@ -2302,9 +2584,9 @@ async fn fire_write(
             _ => continue,
         };
         state.triggers_suppressed.push(table.to_string());
-        let written = fresh(Box::pin(query_resolved(database, state, &write))).await?;
+        let (written, held) = triggers::holding(fresh(Box::pin(query_resolved(database, state, &write)))).await;
         state.triggers_suppressed.pop();
-        let stored = match written {
+        let stored = match written? {
             Ok(rows) => rows,
             Err(e) => return Ok(Err(failure(e))),
         };
@@ -2312,6 +2594,13 @@ async fn fire_write(
         // another have come to hold the same values.
         if !lockable && copies.map_or(stored.rows.is_empty(), |copies| stored.rows.len() != copies) {
             return Ok(Err(("40001".into(), "could not serialize access due to concurrent update".into())));
+        }
+        // The foreign keys' actions on tables with triggers for them, before
+        // this row's AFTER triggers, as PostgreSQL's come first by name.
+        let (mine, others): (Vec<_>, Vec<_>) = held.into_iter().partition(|a| a.child.eq_ignore_ascii_case(table));
+        onto_itself.extend(mine);
+        if !others.is_empty() && let Err(e) = Box::pin(trigger_whole::act(database, state, others)).await? {
+            return Ok(Err(e));
         }
         for row in stored.rows {
             count += 1;
@@ -2362,7 +2651,7 @@ async fn fire_write(
                     Ok(text) => text,
                     Err(e) => return Ok(Err(e)),
                 };
-                let rows = match query_resolved_in(database, state, &format!("SELECT {projected}"), result_formats).await? {
+                let rows = match query_resolved_in(database, state, &format!("{with}SELECT {projected}"), result_formats).await? {
                     Ok(rows) => rows,
                     Err(e) => return Ok(Err(failure(e))),
                 };
@@ -2378,6 +2667,9 @@ async fn fire_write(
             }
         }
     }
+    if !onto_itself.is_empty() && let Err(e) = Box::pin(trigger_whole::act(database, state, onto_itself)).await? {
+        return Ok(Err(e));
+    }
     if let Some(list) = &returning_list
         && !described
     {
@@ -2388,7 +2680,7 @@ async fn fire_write(
             Err(e) => return Ok(Err(e)),
         };
         if !omit_description {
-            if let Ok(rows) = query_resolved_in(database, state, &format!("SELECT {projected} WHERE FALSE"), result_formats).await? {
+            if let Ok(rows) = query_resolved_in(database, state, &format!("{with}SELECT {projected} WHERE FALSE"), result_formats).await? {
                 if let Some(description) = rows.description {
                     out.extend_from_slice(&description);
                 }
@@ -2465,24 +2757,116 @@ async fn fire_before(
     Ok(Ok(Some(new)))
 }
 
-/// The expression whose value `SET f = DEFAULT` stores: what an INSERT that
-/// leaves the column out takes (`column_default::evaluate`), else NULL.
-fn default_value(
+/// Whether `column` is `GENERATED ALWAYS AS (…) STORED`.
+fn is_generated(schema: &crate::core::row::schema::TableSchema, column: &str) -> bool {
+    crate::core::rql::generated::expression_for(column, &schema.generated).is_some()
+}
+
+/// Whether `column` is `GENERATED ALWAYS AS IDENTITY`.
+fn is_always_identity(schema: &crate::core::row::schema::TableSchema, column: &str) -> bool {
+    use crate::core::rql::column_default::{IdentityKind, identity_of};
+    identity_of(column, &schema.defaults) == Some(IdentityKind::Always)
+}
+
+/// The expression whose value column `f` takes by default: what an INSERT
+/// that leaves it out stores (`column_default::value_for_row`, which takes
+/// the sequence's next number), else NULL. A default that fails is the
+/// statement's error.
+async fn default_value(
     database: &Arc<Database>,
+    tx: Option<crate::core::mvcc::transaction::TxId>,
     schema: &crate::core::row::schema::TableSchema,
     f: &crate::core::row::schema::SchemaField,
-) -> String {
-    use crate::core::rql::column_default::{evaluate, expression_for};
-    let text = match expression_for(&f.name, &schema.defaults).map(str::trim).filter(|e| !e.is_empty()) {
+) -> Result<String, String> {
+    use crate::core::db_type::DbType;
+    let declared = schema
+        .defaults
+        .iter()
+        .find(|d| !d.is_deleted && d.column.eq_ignore_ascii_case(&f.name) && !d.expression.trim().is_empty());
+    let text = match declared {
         None => "NULL".to_string(),
-        // Evaluated, a boolean is the 1 or 0 only an INSERT's encoder reads.
-        Some(e) if f.db_type == crate::core::db_type::DbType::BOOL => e.to_string(),
-        Some(e) => evaluate(e, &f.db_type, database.id).unwrap_or_else(|_| e.to_string()),
+        Some(d) => {
+            // The counter of a `SERIAL` is in memory: after a restart it is
+            // raised above the rows there first, as the engine's own insert
+            // does, or it hands out their ids again.
+            if let Some(name) = crate::core::rql::sequence::parse_nextval(&d.expression) {
+                crate::core::rql::sequence_catalog::ensure_loaded(database).await?;
+                Box::pin(crate::core::rql::executor::ready_sequence(database, &name, tx)).await?;
+            }
+            let value = crate::core::rql::column_default::value_for_row(d, &f.db_type, database.id)?;
+            let bare = value.trim().trim_matches('\'').to_ascii_lowercase();
+            match f.db_type {
+                // The 1 or 0 only an INSERT's encoder reads as a boolean.
+                DbType::BOOL if matches!(bare.as_str(), "1" | "t" | "true") => "TRUE".to_string(),
+                DbType::BOOL if matches!(bare.as_str(), "0" | "f" | "false") => "FALSE".to_string(),
+                // A computed time (`now()`) is written in UTC and says no
+                // zone; a cast would read it in the session's. A literal is
+                // the client's own.
+                DbType::DATETIME if !f.without_time_zone && value.ends_with('\'') && !d.expression.contains(&value) && !names_a_zone(&bare) => {
+                    format!("{}+00'", &value[..value.len() - 1])
+                }
+                _ => value,
+            }
+        }
     };
-    match cast_of(f) {
+    Ok(match cast_of(f) {
         Some(cast) => format!("CAST(({text}) AS {cast})"),
         None => text,
+    })
+}
+
+/// Whether a timestamp's text ends in an offset (`+02`, `-05:30`, `z`).
+fn names_a_zone(text: &str) -> bool {
+    text.ends_with('z') || text.split_once([' ', 't']).is_some_and(|(_, time)| time.contains(['+', '-']))
+}
+
+/// Gives the columns an `INSERT` left out their defaults, serial and identity
+/// values among them, before a `BEFORE` trigger sees the row, as PostgreSQL
+/// does; and counts them as written, so that no sequence is asked twice. A
+/// generated column stays NULL until the row is stored. `constants` keeps
+/// what an expression came to, for the next row's.
+async fn fill_defaults(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    schema: &crate::core::row::schema::TableSchema,
+    fields: &[crate::core::row::schema::SchemaField],
+    new: &mut Values,
+    assigned: &mut Vec<String>,
+    constants: &mut std::collections::HashMap<String, Option<String>>,
+) -> io::Result<Result<(), Failure>> {
+    for f in fields {
+        let declared = schema.defaults.iter().any(|d| !d.is_deleted && d.column.eq_ignore_ascii_case(&f.name));
+        if !declared || is_generated(schema, &f.name) || assigned.iter().any(|a| a.eq_ignore_ascii_case(&f.name)) {
+            continue;
+        }
+        let text = match default_value(database, state.current_tx(), schema, f).await {
+            Ok(text) => text,
+            Err(e) => return Ok(Err(failure(e))),
+        };
+        // A sequence's number is its own text.
+        let number = text.strip_prefix("CAST((").and_then(|t| t.split_once(')')).map(|(n, _)| n).filter(|n| n.parse::<i64>().is_ok());
+        let whole = matches!(cast_of(f), Some("smallint" | "integer" | "bigint"));
+        let value = match (number.filter(|_| whole), constants.get(&text)) {
+            (Some(number), _) => Some(number.to_string()),
+            (None, Some(value)) => value.clone(),
+            (None, None) => {
+                let value = match Box::pin(value_of(database, state, &text)).await? {
+                    Ok(value) => value,
+                    Err(e) => return Ok(Err(e)),
+                };
+                // Few enough to keep: a generated UUID is new every row.
+                if constants.len() < 64 {
+                    constants.insert(text, value.clone());
+                }
+                value
+            }
+        };
+        if let Some(cell) = new.iter_mut().find(|(n, _)| *n == f.name) {
+            cell.1 = value;
+        }
+        assigned.push(f.name.clone());
     }
+    Ok(Ok(()))
 }
 
 /// Whether `condition` holds `column = value` for every column of `key`, so
@@ -2952,12 +3336,55 @@ fn project(list: &str, row: &ReturningRow<'_>, fields: &[crate::core::row::schem
 }
 
 /// An `INSERT`'s rows as `(column, value)` lists, the values computed (each
-/// expression once): from `VALUES` tuples or from its query.
+/// expression once): from `VALUES` tuples or from its query, either under
+/// the statement's `with` clause. A value for a column the table fills by
+/// itself is refused or dropped here, as `OVERRIDING` says: the row is
+/// written with that column's own value, which nothing could tell apart.
 async fn insert_rows(
     database: &Arc<Database>,
     state: &mut SessionState,
     head: &str,
+    schema: &crate::core::row::schema::TableSchema,
     fields: &[crate::core::row::schema::SchemaField],
+    with: &str,
+) -> io::Result<Result<Vec<Values>, Failure>> {
+    use crate::core::rql::column_default::identity_of;
+    use crate::core::rql::lexer_ir::Overriding;
+    let (head, overriding) = match crate::core::rql::lexer_ir::split_overriding(head) {
+        Ok(split) => split,
+        Err(e) => return Ok(Err(("42601".into(), e))),
+    };
+    let mut rows = match tuples_of_insert(database, state, &head, fields, with).await? {
+        Ok(rows) => rows,
+        Err(e) => return Ok(Err(e)),
+    };
+    for row in &mut rows {
+        if overriding == Some(Overriding::User) {
+            row.retain(|(c, _)| identity_of(c, &schema.defaults).is_none());
+        }
+        let refused = row.iter().find_map(|(c, _)| {
+            if is_generated(schema, c) {
+                Some((c, "it is a generated column"))
+            } else if overriding.is_none() && is_always_identity(schema, c) {
+                Some((c, "it is an identity column defined as GENERATED ALWAYS (use OVERRIDING SYSTEM VALUE to override)"))
+            } else {
+                None
+            }
+        });
+        if let Some((column, why)) = refused {
+            return Ok(Err(("428C9".into(), format!("cannot insert a non-DEFAULT value into column \"{column}\": {why}"))));
+        }
+    }
+    Ok(Ok(rows))
+}
+
+/// [`insert_rows`] as the statement wrote them.
+async fn tuples_of_insert(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    head: &str,
+    fields: &[crate::core::row::schema::SchemaField],
+    with: &str,
 ) -> io::Result<Result<Vec<Values>, Failure>> {
     let all_columns: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
     // The column list, if any, and what follows it.
@@ -3017,7 +3444,7 @@ async fn insert_rows(
                     }
                 })
                 .collect();
-            selects.push(format!("SELECT {}", items.join(", ")));
+            selects.push(format!("{with}SELECT {}", items.join(", ")));
         }
         let mut out = Vec::new();
         for (select, defaulted) in selects.iter().zip(defaults) {
@@ -3038,7 +3465,7 @@ async fn insert_rows(
         }
         return Ok(Ok(out));
     } else {
-        source.to_string()
+        format!("{with}{source}")
     };
     let rows = match query_resolved(database, state, &query_text).await? {
         Ok(rows) => rows,
@@ -3090,6 +3517,20 @@ where
                     &format!("function {} must return type trigger", trigger.function),
                 )
                 .await;
+            }
+            // The function runs for whoever writes the table, so who attaches
+            // it must be one who may run it.
+            if !state.principal.may_administer() && state.role_rights() {
+                let rows = match crate::core::rql::privileges::load_shared(database, tx).await {
+                    Ok(rows) => rows,
+                    Err(e) => {
+                        let (code, message) = crate::core::rql::privileges::unreadable("privilege", &e);
+                        return fail_statement(state, stream, code, &message).await;
+                    }
+                };
+                if !crate::core::rql::privileges::may_execute(&rows, &state.principal.name, &format!("@function:{}", routine.name)) {
+                    return fail_statement(state, stream, "42501", &format!("permission denied for function {}", routine.name)).await;
+                }
             }
             // Read now, so a body this cannot run is refused here rather than
             // at the first write.
@@ -3210,9 +3651,50 @@ pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, 
 
 #[cfg(test)]
 mod tests {
-    use super::keyed;
+    use super::{javascript_value, keyed, literal, names_a_zone, same_member};
     use crate::core::db_type::DbType;
     use crate::core::row::schema::SchemaField;
+
+    /// A boolean's text is read, not taken for FALSE when it is not `t`.
+    #[test]
+    fn a_boolean_is_written_by_its_text() {
+        let written = |v: &str| literal(&Some(v.to_string()), Some("boolean"));
+        assert_eq!((written("t"), written("TRUE"), written("f"), written("false")), ("TRUE".into(), "TRUE".into(), "FALSE".into(), "FALSE".into()));
+        assert_eq!(written("yes"), "CAST('yes' AS boolean)");
+        assert_eq!(written("maybe"), "CAST('maybe' AS boolean)");
+    }
+
+    /// A member a JavaScript body did not change is told from one it did
+    /// through the doubles it reads numbers as.
+    #[test]
+    fn a_member_a_body_left_alone_is_the_same() {
+        let read = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+        for (given, returned) in [
+            (r#"{"id":12345678901234567890}"#, r#"{"id":12345678901234567000}"#),
+            (r#"{"b":1,"a":1.10}"#, r#"{"a":1.1,"b":1}"#),
+            ("9007199254740993", "9007199254740992"),
+            ("-0.0", "0"),
+            ("3.0", "3"),
+            ("null", "null"),
+        ] {
+            assert!(same_member(&read(given), &read(returned)), "{given} {returned}");
+        }
+        for (given, returned) in [("1.5", "1.6"), ("\"5\"", "5"), ("[1,2]", "[1]"), (r#"{"a":1}"#, r#"{"b":1}"#), ("null", "0")] {
+            assert!(!same_member(&read(given), &read(returned)), "{given} {returned}");
+        }
+        let column = |kind: DbType| SchemaField::new("c".into(), kind, 0, 0, 0, true);
+        let value = |kind: DbType, text: &str| javascript_value("f", "c", Some(&column(kind)), &read(text));
+        assert_eq!(value(DbType::JSONB, "\"abc\"").unwrap().as_deref(), Some("\"abc\""));
+        assert_eq!(value(DbType::STRING, "\"abc\"").unwrap().as_deref(), Some("abc"));
+        assert_eq!(value(DbType::BOOL, "true").unwrap().as_deref(), Some("t"));
+        assert_eq!(value(DbType::BOOL, "5").unwrap_err().0, "42804");
+    }
+
+    #[test]
+    fn a_zone_is_told_from_a_dates_hyphens() {
+        assert!(!names_a_zone("2026-12-23 00:11:22.5"));
+        assert!(names_a_zone("2026-12-23 00:11:22+00") && names_a_zone("2026-12-23 00:11:22-05:30"));
+    }
 
     /// The keys of a locking read are written as the scan looks them up in
     /// the key's index: no `CAST(… AS …)` in the list.

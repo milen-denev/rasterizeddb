@@ -178,3 +178,40 @@ async fn a_revoke_reaches_a_learned_statement() {
     assert_eq!(e.code().map(|c| c.code()), Some("42501"), "{e}");
     assert_eq!(code(&app, "SELECT v FROM lt WHERE id = 5").await, "42501");
 }
+
+/// A function a view calls is called by who reads the view: PostgreSQL asks
+/// the view's owner for the tables and the reader for the functions. A role
+/// that may not execute one read its answer through a view it made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_does_not_give_its_reader_the_functions_it_calls() {
+    let server = TestServer::start_with(TlsMode::Disable, AuthMethod::ScramSha256, Some("boot")).await.expect("server");
+    let admin = as_user(&server, "rasterized", "boot").await;
+    admin
+        .batch_execute(
+            "CREATE USER vo PASSWORD 'o'; CREATE USER vr PASSWORD 'r'; GRANT CREATE ON SCHEMA public TO vr; \
+             CREATE TABLE nums (n INT); INSERT INTO nums VALUES (1), (2); \
+             CREATE FUNCTION held(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 100'; \
+             CREATE FUNCTION anyones(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1'; \
+             CREATE FUNCTION through() RETURNS bigint LANGUAGE sql SECURITY DEFINER AS 'SELECT count(*) FROM held_view'; \
+             REVOKE ALL ON FUNCTION held(int) FROM PUBLIC; \
+             CREATE VIEW held_view AS SELECT held(n) AS v FROM nums; \
+             CREATE VIEW open_view AS SELECT anyones(n) AS v FROM nums; \
+             GRANT SELECT ON held_view, open_view TO vr",
+        )
+        .await
+        .expect("setup");
+    let reader = as_user(&server, "vr", "r").await;
+    assert_eq!(code(&reader, "SELECT held(1)").await, "42501");
+    assert_eq!(code(&reader, "SELECT v FROM held_view").await, "42501");
+    assert_eq!(rows(&reader, "SELECT v FROM open_view ORDER BY v").await, ["2", "3"]);
+    // One of its own making is accepted, as in PostgreSQL, and not read.
+    reader.batch_execute("CREATE VIEW mine AS SELECT held(1) AS v").await.expect("a view is not asked");
+    assert_eq!(code(&reader, "SELECT v FROM mine").await, "42501");
+    // A SECURITY DEFINER function reads the view as its owner; beside it, the
+    // statement's own view is still the reader's.
+    assert_eq!(rows(&reader, "SELECT through()").await, ["2"]);
+    assert_eq!(code(&reader, "SELECT through(), v FROM held_view").await, "42501");
+    admin.batch_execute("GRANT EXECUTE ON FUNCTION held(int) TO vr").await.expect("grant");
+    assert_eq!(rows(&reader, "SELECT v FROM held_view ORDER BY v").await, ["101", "102"]);
+    assert_eq!(rows(&reader, "SELECT v FROM mine").await, ["101"]);
+}

@@ -1042,11 +1042,14 @@ async fn check_reading(
         _ => "SELECT",
     };
     if head == "TRUNCATE" {
-        for name in stmt.split_whitespace().skip(1).filter(|w| !w.eq_ignore_ascii_case("TABLE")) {
-            let name = crate::core::sql_scan::last_name_segment(name.trim_end_matches([',', ';'])).trim_matches('"').to_string();
-            if matches!(name.to_ascii_uppercase().as_str(), "ONLY" | "RESTART" | "CONTINUE" | "IDENTITY" | "CASCADE" | "RESTRICT") {
-                continue;
-            }
+        // Every table it empties, those CASCADE reaches too, as PostgreSQL
+        // asks: read as words, `TRUNCATE a,b` named one table of no such
+        // name, and was let through. One that does not parse is refused by
+        // who runs it.
+        let Some(Ok(truncate)) = crate::core::rql::truncate::parse(stmt) else {
+            return None;
+        };
+        for name in crate::core::rql::truncate::emptied(database, &truncate) {
             if relation_exists(database, &name, tx).await && !privileges::allows(&rows, me, &name, "TRUNCATE") {
                 return Some(("42501", format!("permission denied for table {name}")));
             }
@@ -1069,8 +1072,13 @@ async fn check_reading(
         if privilege == "SELECT" && asked.contains(&r.name) {
             continue;
         }
-        // A locking read needs UPDATE besides SELECT, as in PostgreSQL.
-        if privilege == "SELECT" && locking && !privileges::allows(&rows, me, &r.name, "UPDATE") {
+        // A locking read needs UPDATE besides SELECT, as in PostgreSQL: on
+        // one column is enough.
+        if privilege == "SELECT"
+            && locking
+            && !privileges::allows(&rows, me, &r.name, "UPDATE")
+            && privileges::granted_columns(&rows, me, &r.name, "UPDATE").is_empty()
+        {
             return Some(("42501", format!("permission denied for table {}", r.name)));
         }
         let view = match crate::core::rql::views::lookup(database, &r.name, tx).await {

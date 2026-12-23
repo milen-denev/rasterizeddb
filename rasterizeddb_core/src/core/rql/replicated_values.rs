@@ -448,7 +448,9 @@ fn varying_defaults(
         .iter()
         .filter_map(|c| {
             let d = schema.defaults.iter().find(|d| !d.is_deleted && d.column.eq_ignore_ascii_case(c))?;
-            (d.identity.is_none() && varies(&d.expression)).then(|| (c.clone(), d.expression.clone()))
+            // With the functions it calls as they are now, as a row's own.
+            let expression = d.current(database.id).unwrap_or_else(|_| d.expression.as_str().into());
+            (d.identity.is_none() && varies(&expression)).then(|| (c.clone(), expression.into_owned()))
         })
         .collect();
     Some((columns, defaults))

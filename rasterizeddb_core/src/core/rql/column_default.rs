@@ -24,6 +24,9 @@ pub const MAX_EXPRESSION_LEN: usize = 256;
 pub struct ColumnDefault {
     pub column: String,
     pub expression: String,
+    /// The client's own text, where a call of a `CREATE FUNCTION` function was
+    /// put in to make `expression` (`stored_calls`).
+    pub written: Option<String>,
     pub is_deleted: bool,
     /// `GENERATED … AS IDENTITY`: the expression is the `nextval` of the
     /// column's sequence, as a `SERIAL`'s is, and this says which kind.
@@ -86,9 +89,8 @@ impl ColumnDefault {
         }
         out[..name_len].copy_from_slice(&name[..name_len]);
 
-        let expression = self.expression.as_bytes();
-        let expression_len = expression.len().min(MAX_EXPRESSION_LEN);
-        out[129..129 + expression_len].copy_from_slice(&expression[..expression_len]);
+        out[129..386].copy_from_slice(&super::stored_calls::encode(&self.expression, self.written.as_deref(), 257));
+        let expression_len = self.expression.len().min(MAX_EXPRESSION_LEN);
         if let Some(kind) = self.identity {
             // `CREATE TABLE` refuses an identity column whose expression is
             // too long to carry it (`lexer_ct`), so this always fits.
@@ -120,7 +122,8 @@ impl ColumnDefault {
                 .map_err(|e| format!("invalid UTF-8 in default record: {}", e))
         };
 
-        let expression = read(129, 257)?;
+        let (expression, written) =
+            super::stored_calls::decode(&raw[129..386]).map_err(|e| format!("invalid UTF-8 in default record: {}", e))?;
         // One past the expression's NUL; see `IdentityKind`.
         let identity = raw
             .get(129 + expression.len() + 1)
@@ -129,6 +132,7 @@ impl ColumnDefault {
         Ok(ColumnDefault {
             column: read(0, 129)?,
             expression,
+            written,
             is_deleted: raw[386] != 0,
             identity,
         })
@@ -195,7 +199,7 @@ pub fn stage<S: StorageIO>(
     writes: &mut crate::core::torn_tail::SidecarWrites,
     entry: &ColumnDefault,
 ) -> io::Result<()> {
-    if entry.expression.len() > MAX_EXPRESSION_LEN {
+    if super::stored_calls::stored_len(&entry.expression, entry.written.as_deref()) > MAX_EXPRESSION_LEN {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -209,7 +213,6 @@ pub fn stage<S: StorageIO>(
     Ok(())
 }
 
-/// The default expression declared for `column`, if any.
 /// The identity kind of `column`, when it was declared `GENERATED … AS
 /// IDENTITY`.
 pub fn identity_of(column: &str, defaults: &[ColumnDefault]) -> Option<IdentityKind> {
@@ -219,11 +222,34 @@ pub fn identity_of(column: &str, defaults: &[ColumnDefault]) -> Option<IdentityK
         .and_then(|d| d.identity)
 }
 
+/// The default declared for `column`, if any.
+pub fn declared_for<'a>(column: &str, defaults: &'a [ColumnDefault]) -> Option<&'a ColumnDefault> {
+    defaults.iter().find(|d| d.column.eq_ignore_ascii_case(column))
+}
+
+/// The default expression declared for `column`, if any, with the calls of
+/// functions put in as they were when it was declared: what a row is given
+/// is [`value_for_row`]'s.
 pub fn expression_for<'a>(column: &str, defaults: &'a [ColumnDefault]) -> Option<&'a str> {
-    defaults
-        .iter()
-        .find(|d| d.column.eq_ignore_ascii_case(column))
-        .map(|d| d.expression.as_str())
+    declared_for(column, defaults).map(|d| d.expression.as_str())
+}
+
+/// The default expression of `column` as its client wrote it.
+pub fn shown_for<'a>(column: &str, defaults: &'a [ColumnDefault]) -> Option<std::borrow::Cow<'a, str>> {
+    declared_for(column, defaults).map(ColumnDefault::shown)
+}
+
+impl ColumnDefault {
+    /// The expression as its client wrote it, for a catalogue or a message.
+    pub fn shown(&self) -> std::borrow::Cow<'_, str> {
+        super::stored_calls::shown(&self.expression, self.written.as_deref())
+    }
+
+    /// The expression a row of `database` is given its value from now: its
+    /// functions are the ones that exist (`stored_calls::current`).
+    pub(crate) fn current(&self, database: u64) -> Result<std::borrow::Cow<'_, str>, String> {
+        super::stored_calls::current(Some(database), &self.expression, self.written.as_deref())
+    }
 }
 
 /// Evaluates a default expression to the SQL literal an insert would write.
@@ -396,22 +422,15 @@ fn typed_text_literal(text: &str) -> Option<&str> {
 /// database: this is the point at which a row consumes from it. Anything that
 /// only wants to know whether an expression is acceptable calls [`validate`],
 /// which consumes nothing.
-/// [`evaluate`] for a row being written: `Ok(None)` for a default that
-/// cannot be evaluated here (the caller's NULL), but the error of a
-/// `SERIAL`'s or identity's (`nextval`), which must refuse the row. Read as
-/// NULL, a counter that could not give a value (an `INTEGER` serial on a
-/// shard, a counter past its bound) wrote the column's zero filler into a
-/// `NOT NULL` key: every row's id was 0.
-pub fn evaluate_for_row(expression: &str, db_type: &DbType, database: u64) -> Result<Option<String>, String> {
-    match evaluate(expression, db_type, database) {
-        Ok(literal) => Ok(Some(literal)),
-        Err(e) if crate::core::rql::sequence::parse_nextval(expression.trim()).is_some() => Err(e),
-        Err(_) => Ok(None),
-    }
-}
-
 pub fn evaluate(expression: &str, db_type: &DbType, database: u64) -> Result<String, String> {
     evaluate_in(expression, db_type, Some(database))
+}
+
+/// The literal `default` gives a row being written. Its error refuses the
+/// row, as PostgreSQL's does: read as "no value", a default whose function
+/// threw, or `1 / 0`, was stored as the type's zero with nothing said.
+pub(crate) fn value_for_row(default: &ColumnDefault, db_type: &DbType, database: u64) -> Result<String, String> {
+    evaluate(&default.current(database)?, db_type, database)
 }
 
 /// The integer column types, whose default a fraction is rounded into.
@@ -485,6 +504,17 @@ pub fn validate(expression: &str, db_type: &DbType, own_scale: bool) -> Result<(
         }
     }
     Ok(())
+}
+
+/// [`validate`] where a statement is only read, with no database whose
+/// functions could be asked: one that calls a function the evaluator does
+/// not have is left for the executor, which puts the function in and
+/// validates what it became.
+pub fn validate_as_read(expression: &str, db_type: &DbType, own_scale: bool) -> Result<(), String> {
+    match validate(expression, db_type, own_scale) {
+        Err(_) if super::functions::calls_an_unknown_function(expression) => Ok(()),
+        other => other,
+    }
 }
 
 /// `KEYWORD(p)` for the clock keywords that take a precision, upper-cased:
@@ -891,6 +921,7 @@ mod tests {
         let entry = ColumnDefault {
             column: "status".to_string(),
             expression: "'pending'".to_string(),
+            written: None,
             is_deleted: false,
             identity: None,
         };
@@ -910,12 +941,13 @@ mod tests {
             let entry = ColumnDefault {
                 column: name.to_string(),
                 expression: "7".to_string(),
+                written: None,
                 is_deleted: false,
                 identity: None,
             };
             assert_eq!(ColumnDefault::from_vec(&entry.into_vec()).unwrap().column, name);
         }
-        let long = ColumnDefault { column: "é".repeat(100), expression: "7".to_string(), is_deleted: false, identity: None };
+        let long = ColumnDefault { column: "é".repeat(100), expression: "7".to_string(), written: None, is_deleted: false, identity: None };
         assert_eq!(ColumnDefault::from_vec(&long.into_vec()).unwrap().column, "é".repeat(64), "cut inside a character");
     }
 
@@ -1038,6 +1070,7 @@ mod tests {
         let entry = ColumnDefault {
             column: "c".to_string(),
             expression: long,
+            written: None,
             is_deleted: false,
             identity: None,
         };

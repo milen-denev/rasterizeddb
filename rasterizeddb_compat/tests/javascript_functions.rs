@@ -582,3 +582,44 @@ async fn the_article_examples_answer_as_printed() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
+
+/// A JavaScript trigger writes back what its body changed and nothing else,
+/// and sees what a column defaults to.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_javascript_trigger_changes_what_it_names() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let server = TestServer::start().await.expect("server");
+    let c = client(&server).await;
+    c.batch_execute("SET CONFIG js.enabled = on").await.expect("enable");
+    c.batch_execute(
+        "CREATE TABLE k (id INT PRIMARY KEY, name TEXT, j JSON, b JSONB, m NUMERIC, f FLOAT8, \
+                         total NUMERIC(12,2) GENERATED ALWAYS AS (id * 1.50) STORED); \
+         CREATE FUNCTION upper_name() RETURNS trigger LANGUAGE javascript AS 'NEW.name = NEW.name.toUpperCase()'; \
+         CREATE TRIGGER t BEFORE INSERT OR UPDATE ON k FOR EACH ROW EXECUTE FUNCTION upper_name()",
+    )
+    .await
+    .expect("trigger");
+    for (id, document) in [(1, "null"), (2, "\"5\""), (3, "\"{}\""), (4, "{\"id\": 12345678901234567890}"), (5, "true"), (6, "\"abc\"")] {
+        c.batch_execute(&format!("INSERT INTO k VALUES ({id}, 'a', '{{\"b\":1, \"a\":1.10}}', '{document}', 1.500, 0.1)")).await.expect(document);
+        c.batch_execute(&format!("UPDATE k SET name = 'b' WHERE id = {id}")).await.expect(document);
+        assert_eq!(
+            rows(&c, &format!("SELECT name, j::text, b::text, m, total = id * 1.5 FROM k WHERE id = {id}")).await,
+            [format!("B|{{\"b\":1, \"a\":1.10}}|{document}|1.500|t")]
+        );
+    }
+    // A document the body sets is the JSON it set; a boolean is no number.
+    c.batch_execute(
+        "CREATE TABLE d (id SERIAL PRIMARY KEY, qty INT DEFAULT 5, doc JSONB, bo BOOLEAN, say TEXT); \
+         CREATE FUNCTION fill() RETURNS trigger LANGUAGE javascript AS \
+           $$ NEW.qty += 1; NEW.doc = 'n' + NEW.id; if (NEW.say) NEW.bo = NEW.say === 'one' ? 1 : NEW.say; $$; \
+         CREATE TRIGGER t BEFORE INSERT ON d FOR EACH ROW EXECUTE FUNCTION fill()",
+    )
+    .await
+    .expect("defaults");
+    assert_eq!(rows(&c, "INSERT INTO d DEFAULT VALUES RETURNING id, qty, doc").await, ["1|6|\"n1\""]);
+    assert_eq!(rows(&c, "INSERT INTO d (say) VALUES ('yes') RETURNING id, bo").await, ["2|t"]);
+    let (code, message) = error(&c, "INSERT INTO d (say) VALUES ('one')").await;
+    assert_eq!(code, "42804", "{message}");
+    let (code, message) = error(&c, "INSERT INTO d (say) VALUES ('maybe')").await;
+    assert_eq!(code, "22P02", "{message}");
+}

@@ -678,6 +678,7 @@ async fn partitioned_names_are_guarded() {
     generated.generated.push(crate::core::rql::generated::GeneratedColumn {
         column: "tenant_id".into(),
         expression: "n + 1".into(),
+        written: None,
         is_deleted: false,
     });
     let e = db.create_partitioned_table(generated, &["tenant_id"], 4).await.unwrap_err();

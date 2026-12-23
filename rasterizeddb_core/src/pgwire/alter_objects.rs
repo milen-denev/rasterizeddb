@@ -292,6 +292,11 @@ async fn alter_routine(
             format!("cannot rename function {name}: policy {} on table {} calls it by name", policy.name, policy.table),
         ));
     }
+    // And a table its declarations (`stored_calls`).
+    let going = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
+    if let Some(user) = crate::core::rql::stored_calls::user_of(database, name, &going) {
+        return Err(("0A000", format!("cannot rename function {name}: {user} calls it by name")));
+    }
     functions::remove(database, &routine, tx).await.map_err(internal)?;
     let renamed = functions::Routine { name: to.clone(), ..routine.clone() };
     functions::store(database, &renamed, false, tx).await.map_err(internal)?;

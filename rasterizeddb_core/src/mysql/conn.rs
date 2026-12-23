@@ -3516,7 +3516,7 @@ fn described_from(
                 .defaults
                 .iter()
                 .filter(|d| !d.is_deleted && d.column == column)
-                .map(|d| d.expression.clone())
+                .map(|d| d.shown().into_owned())
                 .next_back();
             let auto = default_expr
                 .as_deref()

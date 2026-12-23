@@ -599,7 +599,7 @@ async fn alter_domain(
             };
             for (table, column) in &columns {
                 let current = database.schema_view(table).and_then(|v| {
-                    crate::core::rql::column_default::expression_for(column, &v.schema().defaults).map(|d| d.trim().to_string())
+                    crate::core::rql::column_default::shown_for(column, &v.schema().defaults).map(|d| d.trim().to_string())
                 });
                 // The column's own default stays.
                 let follows = match (&current, &domain.default) {
@@ -630,7 +630,7 @@ async fn alter_domain(
                     .checks
                     .iter()
                     .filter(|c| !c.is_deleted && (c.name == prefix || c.name.starts_with(&format!("{prefix}__"))))
-                    .map(|c| (c.name.clone(), c.expression.clone()))
+                    .map(|c| (c.name.clone(), c.shown().into_owned()))
                     .collect();
                 for (constraint, expression) in owned {
                     let renamed = format!("{CONSTRAINT_PREFIX}{to}__{column}{}", &constraint[prefix.len()..]);

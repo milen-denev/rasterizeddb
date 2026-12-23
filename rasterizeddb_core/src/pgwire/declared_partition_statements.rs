@@ -501,7 +501,7 @@ async fn share_counters(
                     quote_ident(&name)
                 ),
                 None if own && !numbered && serials.iter().any(|c| c.eq_ignore_ascii_case(&default.column)) => {
-                    format!("SET DEFAULT {}", default.expression)
+                    format!("SET DEFAULT {}", default.shown())
                 }
                 None => continue,
             };
