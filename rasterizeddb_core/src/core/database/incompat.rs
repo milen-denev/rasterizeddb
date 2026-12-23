@@ -172,6 +172,10 @@ const FIRST_VERSION: &[(&str, [u16; 3])] = &[
 /// flags at all.
 const FIRST_WITH_FLAGS: [u16; 3] = [1, 0, 0];
 
+/// Where the bases of branches are kept (`branch::BASES_DIR`, a module that a
+/// build without branches does not have).
+const BRANCH_BASES_DIR: &str = ".rdb_branch_bases";
+
 /// The oldest version that opens everything under the data directory `root`,
 /// as `major.minor.patch`: what `--data-dir-oldest DIR` prints, asked before a
 /// program is replaced by an older one. Reads the flags of the default
@@ -214,7 +218,7 @@ pub fn oldest_version(root: &Path) -> Result<String, String> {
     let mut databases = vec![root.to_path_buf()];
     for dir in below(root)? {
         let name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        if name == super::branch::BASES_DIR {
+        if name == BRANCH_BASES_DIR {
             databases.extend(below(&dir)?);
         } else if holds(&dir)? {
             databases.push(dir);
@@ -656,7 +660,7 @@ mod tests {
         assert_eq!(oldest_version(root.path()), Ok("1.2.10".to_string()));
 
         write(&customer, &format!("{HEADER}\n"));
-        let base = database(&format!("{}/b.0", crate::core::database::branch::BASES_DIR));
+        let base = database(&format!("{}/b.0", super::BRANCH_BASES_DIR));
         write(&base, &format!("{HEADER}\n{CUSTOMER_KEYS_V1}\n"));
         assert_eq!(oldest_version(root.path()), Ok("1.2.0".to_string()));
     }
