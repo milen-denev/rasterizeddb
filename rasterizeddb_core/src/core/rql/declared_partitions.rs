@@ -1743,6 +1743,11 @@ pub(crate) struct RowBound {
 }
 
 impl RowBound {
+    /// Whether it is a default partition's, which a new partition narrows.
+    pub(crate) fn is_default(&self) -> bool {
+        self.rule.default
+    }
+
     /// `row`, as it is about to be written, is one the partition takes; else
     /// PostgreSQL's refusal (23514). Read off the stored values, so a
     /// default, a trigger's change and a rounded time count as they are kept.
