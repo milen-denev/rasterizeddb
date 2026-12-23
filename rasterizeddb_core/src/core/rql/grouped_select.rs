@@ -97,9 +97,11 @@ fn over_derived(sql: &str, keys_only: bool) -> Option<String> {
         None => body.to_string(),
     };
     let keys = grouping_keys(&body);
-    let keyed = !keys.is_empty() && {
-        let read = |text: &str| reads_a_key(text, &keys);
-        (sets || !keys.iter().all(|key| made_of_keys(key, &body)))
+    let keyed = {
+        // An expression over a key the fold reads is one it computes too.
+        let computed: Vec<String> = keys.iter().filter(|key| sets || !made_of_keys(key, &body)).cloned().collect();
+        let read = |text: &str| reads_a_key(text, &computed);
+        !computed.is_empty()
             && (items.iter().any(|i| read(&i.expr)) || split_definitions(order_text).iter().any(|term| sort_term(term).is_some_and(|(expr, _)| read(expr))))
     };
     if keys_only && !keyed {
@@ -510,7 +512,11 @@ fn over_groups(expr: &str, keys: &[String], refs: &mut Vec<String>) -> Option<St
 /// Whether `name` is a function of the group's rows, or of its keys as they
 /// are written (`GROUPING`), whose arguments stay with it.
 fn of_the_group(name: &str) -> bool {
-    name.eq_ignore_ascii_case("grouping") || AGGREGATES.iter().any(|a| name.eq_ignore_ascii_case(a))
+    let starts = |with: &str| name.get(..with.len()).is_some_and(|n| n.eq_ignore_ascii_case(with));
+    name.eq_ignore_ascii_case("grouping")
+        || AGGREGATES.iter().any(|a| name.eq_ignore_ascii_case(a))
+        || name.eq_ignore_ascii_case("corr")
+        || ["covar_", "regr_", "json_arrayagg", "json_objectagg"].iter().any(|w| starts(w))
 }
 
 /// Whether `expr` has one of `keys` in it as an operand, outside aggregates
@@ -948,6 +954,8 @@ mod tests {
             "SELECT k * 2 FROM a GROUP BY k",
             // Its column is a key too.
             "SELECT (k + 1) * 2 FROM a GROUP BY k, k + 1",
+            // The computed key stands alone, the other is a column.
+            "SELECT upper(t), k * 2 FROM a GROUP BY upper(t), k",
             // Not the key: `k` and `1 * 2`, `2 * k` and `1`.
             "SELECT k + 1 * 2 FROM a GROUP BY k + 1",
             "SELECT 2 * k + 1 FROM a GROUP BY k + 1",
