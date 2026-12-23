@@ -379,6 +379,9 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
                 Ok(made.into_iter().flatten().collect())
             }
         },
+        Plan::Window { .. } if !RAW.load(Ordering::Relaxed) && streams(plan) => {
+            collect(&stream(plan, ctx, Vec::new())?, &plan.shape())
+        }
         Plan::Window { input, parts, order, funcs } => {
             let shape = input.shape();
             let all = Batch::concat(run(input, ctx)?, &shape);
@@ -1096,6 +1099,7 @@ fn streams(plan: &Plan) -> bool {
         Plan::Filter { input, .. } | Plan::Project { input, .. } => streams(input),
         Plan::Join { kind: JoinKind::Full | JoinKind::Cross, .. } => true,
         Plan::Union { inputs, .. } => inputs.iter().any(streams),
+        Plan::Window { parts, order, funcs, .. } => super::window::looks_back(parts, order, funcs),
         Plan::Join { left, right, kind, rkeys, .. } => {
             keyed_agg(right, rkeys).is_none()
                 && match kind {
@@ -1375,6 +1379,39 @@ fn stream_of<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>, emit: Em
                     Ok(())
                 })),
             }
+        }
+        // Functions that look back, over all rows as one partition: where
+        // there is not room for these, one after another from the files they
+        // were put in order in.
+        Plan::Window { input, parts, order, funcs } if super::window::looks_back(parts, order, funcs) => {
+            let s = match to_sort(input, order, ctx)? {
+                ToSort::Held(batches) => {
+                    let all = Batch::concat(batches, &input.shape());
+                    let made = super::window::window(&all, parts, order, funcs)?;
+                    drop(all);
+                    room::take(made.bytes() as i64);
+                    const PIECE: usize = 1 << 16;
+                    if made.rows <= PIECE {
+                        pieces_of(vec![made])
+                    } else {
+                        Stream::new(made.rows.div_ceil(PIECE), move |i, sink| {
+                            let from = i * PIECE;
+                            sink(made.slice(from, PIECE.min(made.rows - from)))
+                        })
+                    }
+                }
+                ToSort::Runs(runs) => {
+                    log::debug!("columnar: a running window over rows put in order in files");
+                    let runs = Mutex::new(Some(runs));
+                    Stream::new(1, move |_, sink| {
+                        let runs = runs.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or("rows taken twice")?;
+                        let mut over = super::window::Running::new(order, funcs);
+                        runs.finish(&mut |b| over.take(b, sink))?;
+                        over.finish(sink)
+                    })
+                }
+            };
+            s.then(move |b| Ok(emitted(b, &emit)))
         }
         _ => return Err("a plan that does not come in pieces".into()),
     })
@@ -1708,6 +1745,7 @@ pub(super) fn stream_rows(plan: &Plan) -> usize {
         Plan::Join { left, right, kind: JoinKind::Cross, .. } => stream_rows(left).max(1).saturating_mul(stream_rows(right).max(1)),
         Plan::Join { left, right, .. } => stream_rows(left).max(stream_rows(right)),
         Plan::Union { inputs, .. } => inputs.iter().map(stream_rows).sum(),
+        Plan::Window { input, .. } if streams(plan) => stream_rows(input),
         _ => 0,
     }
 }
@@ -1753,6 +1791,7 @@ fn likely_rows(plan: &Plan) -> f64 {
             .max(1.0)
         }
         Plan::Union { inputs, .. } => inputs.iter().map(likely_rows).sum(),
+        Plan::Window { input, .. } if streams(plan) => likely_rows(input),
         _ => 1.0,
     }
 }

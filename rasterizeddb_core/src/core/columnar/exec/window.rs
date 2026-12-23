@@ -57,6 +57,226 @@ pub fn window(all: &Batch, parts: &[BE], order: &[SortKey], funcs: &[WinSpec]) -
     Ok(sorted)
 }
 
+/// Whether every one of `funcs`, over rows in an order and all in one
+/// partition, is known when a row has been met and those equal to it: what
+/// they need of the rows before it is little ([`Running`]).
+pub fn looks_back(parts: &[BE], order: &[SortKey], funcs: &[WinSpec]) -> bool {
+    let to_here = |f: &WinSpec| {
+        matches!(f.frame.start, Bound::All)
+            && match f.frame.end {
+                Bound::All => false,
+                Bound::Rows(by) => !f.frame.rows || by == 0,
+            }
+    };
+    parts.is_empty()
+        && !order.is_empty()
+        && funcs.iter().all(|f| match f.f {
+            WinF::RowNumber | WinF::Rank | WinF::DenseRank => true,
+            WinF::Offset(by) => (-1024..=0).contains(&by) && f.arg.is_some(),
+            WinF::First => to_here(f) && f.arg.is_some(),
+            WinF::Agg(_) => to_here(f),
+            _ => false,
+        })
+}
+
+/// What a function that [`looks_back`] keeps of the rows gone by.
+enum Kept {
+    Nothing,
+    /// The last values of its argument, as many as it looks back.
+    Values(Option<Col>),
+    /// The first row's.
+    First(Option<Scalar>),
+    /// The least or the greatest value yet.
+    Best(Scalar),
+    Fold(Fold),
+}
+
+/// Functions that [`looks_back`] over rows that come in order, a batch at a
+/// time: they hold one group of equal rows at most, however many rows there
+/// are.
+pub struct Running<'a> {
+    funcs: &'a [WinSpec],
+    by: Vec<BE>,
+    kept: Vec<Kept>,
+    /// Whether a function's value is that of a whole group of equal rows.
+    groups: bool,
+    /// The rows gone by, and the rank of the last.
+    rows: i64,
+    rank: i64,
+    dense: i64,
+    /// The last row met.
+    last: Option<Batch>,
+    /// Rows of a group that may go on, with where groups begin.
+    waiting: Vec<Batch>,
+    starts: Vec<bool>,
+    held: i64,
+}
+
+impl<'a> Running<'a> {
+    pub fn new(order: &[SortKey], funcs: &'a [WinSpec]) -> Running<'a> {
+        let kept = |f: &WinSpec| match f.f {
+            WinF::Offset(_) => Kept::Values(None),
+            WinF::First => Kept::First(None),
+            WinF::Agg(WinAgg::Min | WinAgg::Max) => Kept::Best(Scalar::Null),
+            WinF::Agg(_) => Kept::Fold(Fold::new(f)),
+            _ => Kept::Nothing,
+        };
+        Running {
+            funcs,
+            by: order.iter().map(|k| k.e.clone()).collect(),
+            kept: funcs.iter().map(kept).collect(),
+            groups: funcs.iter().any(|f| matches!(f.f, WinF::Agg(_)) && !f.frame.rows),
+            rows: 0,
+            rank: 0,
+            dense: 0,
+            last: None,
+            waiting: Vec::new(),
+            starts: Vec::new(),
+            held: 0,
+        }
+    }
+
+    /// The next rows, to `sink` with the functions' values when these are
+    /// known.
+    pub fn take(&mut self, b: Batch, sink: &mut dyn FnMut(Batch) -> Result<(), String>) -> Result<(), String> {
+        if b.rows == 0 {
+            return Ok(());
+        }
+        let mut starts = changes(&eval_cols(&b, &self.by)?, b.rows, None);
+        if let Some(last) = &self.last {
+            let mut alike = [true];
+            for (was, now) in eval_cols(last, &self.by)?.iter().zip(&eval_cols(&b, &self.by)?) {
+                super::keys::same(was, &[0], now, Some(&[0]), &mut alike);
+            }
+            starts[0] = !alike[0];
+        }
+        self.last = Some(super::spill::own(b.gather(&[b.rows as u32 - 1])));
+        if !self.groups {
+            return self.made(b, &starts, sink);
+        }
+        let end = starts.iter().rposition(|s| *s).unwrap_or(0);
+        if starts[end] && (end > 0 || !self.waiting.is_empty()) {
+            if end > 0 {
+                self.wait(b.slice(0, end), &starts[..end])?;
+            }
+            self.hand_on(sink)?;
+        }
+        if end == 0 { self.wait(b, &starts) } else { self.wait(b.slice(end, b.rows - end), &starts[end..]) }
+    }
+
+    /// Every row was taken.
+    pub fn finish(mut self, sink: &mut dyn FnMut(Batch) -> Result<(), String>) -> Result<(), String> {
+        self.hand_on(sink)
+    }
+
+    fn wait(&mut self, b: Batch, starts: &[bool]) -> Result<(), String> {
+        let bytes = b.bytes();
+        self.held += bytes as i64;
+        self.waiting.push(b);
+        self.starts.extend_from_slice(starts);
+        room::grown(bytes)
+    }
+
+    fn hand_on(&mut self, sink: &mut dyn FnMut(Batch) -> Result<(), String>) -> Result<(), String> {
+        if self.waiting.is_empty() {
+            return Ok(());
+        }
+        let all = Batch::concat(std::mem::take(&mut self.waiting), &[]);
+        let starts = std::mem::take(&mut self.starts);
+        let held = std::mem::take(&mut self.held);
+        self.made(all, &starts, sink)?;
+        room::take(-held);
+        Ok(())
+    }
+
+    /// The values of the rows `b`, which begin where the last ended; whole
+    /// groups of equal rows, where that matters.
+    fn made(&mut self, mut b: Batch, starts: &[bool], sink: &mut dyn FnMut(Batch) -> Result<(), String>) -> Result<(), String> {
+        room::check()?;
+        let n = b.rows;
+        let mut cols = Vec::with_capacity(self.funcs.len());
+        for (f, kept) in self.funcs.iter().zip(&mut self.kept) {
+            let arg = f.arg.as_ref().map(|a| eval_col(a, &b)).transpose()?;
+            let arg = arg.as_deref();
+            let mut out = ColBuilder::new(f.ty, f.db.clone(), n);
+            match kept {
+                Kept::Nothing => {
+                    let (mut rank, mut dense) = (self.rank, self.dense);
+                    for (i, start) in starts.iter().enumerate() {
+                        let row = self.rows + i as i64 + 1;
+                        if *start {
+                            (rank, dense) = (row, dense + 1);
+                        }
+                        out.push(&Scalar::Int(match f.f {
+                            WinF::Rank => rank,
+                            WinF::DenseRank => dense,
+                            _ => row,
+                        }));
+                    }
+                }
+                Kept::Values(before) => {
+                    let (WinF::Offset(by), Some(arg)) = (f.f, arg) else { return Err("LAG()".into()) };
+                    let back = by.unsigned_abs() as usize;
+                    let had = before.as_ref().map_or(0, Col::len);
+                    for i in 0..n {
+                        match (i.checked_sub(back), (had + i).checked_sub(back), &*before) {
+                            (Some(j), ..) => out.push_from(arg, j),
+                            (None, Some(j), Some(before)) => out.push_from(before, j),
+                            _ => out.push(&f.otherwise),
+                        }
+                    }
+                    let mut next = ColBuilder::new(arg.ty, arg.db.clone(), back);
+                    if let Some(before) = &*before {
+                        ((had + n).saturating_sub(back).min(had)..had).for_each(|j| next.push_from(before, j));
+                    }
+                    (n.saturating_sub(back)..n).for_each(|j| next.push_from(arg, j));
+                    *before = Some(next.finish());
+                }
+                Kept::First(first) => {
+                    let arg = arg.ok_or("FIRST_VALUE()")?;
+                    let first = first.get_or_insert_with(|| arg.scalar(0));
+                    (0..n).for_each(|_| out.push(first));
+                }
+                Kept::Best(best) => {
+                    let arg = arg.ok_or("a minimum of nothing")?;
+                    let better =
+                        if f.f == WinF::Agg(WinAgg::Max) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
+                    let pad = padded(&arg.db);
+                    for rows in frames(starts, f.frame.rows) {
+                        for i in rows.clone() {
+                            let x = arg.scalar(i);
+                            if !x.is_null() && (best.is_null() || ends_cmp(&x, best, pad) == Some(better)) {
+                                *best = x;
+                            }
+                        }
+                        rows.for_each(|_| out.push(best));
+                    }
+                }
+                Kept::Fold(fold) => {
+                    for rows in frames(starts, f.frame.rows) {
+                        rows.clone().try_for_each(|i| fold.add(arg, i))?;
+                        let value = fold.value(f, arg)?;
+                        rows.for_each(|_| out.push(&value));
+                    }
+                }
+            }
+            cols.push(out.finish());
+        }
+        for (i, _) in starts.iter().enumerate().filter(|(_, s)| **s) {
+            (self.rank, self.dense) = (self.rows + i as i64 + 1, self.dense + 1);
+        }
+        self.rows += n as i64;
+        b.cols.extend(cols);
+        sink(b)
+    }
+}
+
+/// The rows whose values are one: each row alone (`alone`), or a group of
+/// equal ones.
+fn frames(starts: &[bool], alone: bool) -> Vec<Range<usize>> {
+    if alone { (0..starts.len()).map(|i| i..i + 1).collect() } else { ranges(starts) }
+}
+
 /// Whether each row differs from the one before it in any of `cols`, or is
 /// where `more` already says so; the first row does.
 fn changes<C: AsRef<Col>>(cols: &[C], n: usize, more: Option<&[bool]>) -> Vec<bool> {
