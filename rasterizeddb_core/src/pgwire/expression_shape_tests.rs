@@ -1,0 +1,98 @@
+//! Expressions and query shapes in every place a statement takes one: over
+//! no table, over each kind of table and over a join. Every answer and every
+//! refusal here is PostgreSQL 18's.
+
+use super::correlated_subquery_tests::pg_rows;
+use super::owner_tests::{Session, ok, send, session};
+use super::*;
+
+/// The statement, and its rows: cells joined by `|`, rows by ` / `.
+type Answer = (&'static str, &'static str);
+/// The statement, its SQLSTATE and a part of its message.
+type Refusal = (&'static str, &'static str, &'static str);
+
+const T: &str = "CREATE TABLE t (id int, a int, b text, n numeric(10,2), js jsonb, d date, ok boolean, arr int[], ip inet)";
+const ROWS: [&str; 4] = [
+    r#"INSERT INTO t VALUES (1, 10, 'x', 1.50, '{"k":1,"a":[1,2]}', '2026-01-02', true, '{1,2,3}', '10.0.0.1/8'), (2, 20, 'y, "q"', 2.25, '{"k":2}', '2026-02-03', false, '{4}', '192.168.1.0/24'), (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL), (4, 10, '', 0, '[]', '2026-03-04', true, '{}', '::1')"#,
+    "CREATE TABLE u (id int PRIMARY KEY, tid int, v int, w text)",
+    "INSERT INTO u VALUES (1, 1, 5, 'p'), (2, 1, 6, 'q'), (3, 2, 7, 'r'), (4, 9, 8, 's')",
+    "CREATE TABLE one (n int, t text)",
+];
+
+async fn fill(db: &Arc<Database>, s: &mut Session, table: &str, parts: &[&str]) {
+    ok(db, s, &format!("{T}{table}")).await;
+    for sql in parts.iter().chain(&ROWS) {
+        ok(db, s, sql).await;
+    }
+    ok(db, s, "INSERT INTO one VALUES (1, 'one'), (2, 'two'), (3, 'three')").await;
+}
+
+async fn answers(db: &Arc<Database>, s: &mut Session, cases: &[Answer]) {
+    for (sql, want) in cases {
+        let rows = pg_rows(db, s, sql).await;
+        let got: Vec<String> = rows
+            .iter()
+            .map(|r| r.iter().map(|c| c.as_deref().unwrap_or("NULL")).collect::<Vec<_>>().join("|"))
+            .collect();
+        assert_eq!(got.join(" / "), *want, "{sql}");
+    }
+}
+
+async fn refusals(db: &Arc<Database>, s: &mut Session, cases: &[Refusal]) {
+    for (sql, code, message) in cases {
+        let error = send(db, s, sql).await.expect_err(sql);
+        assert!(error.contains(message), "{sql}: {error}");
+        assert!(error.contains(&format!("\0C{code}\0")), "{sql}: {error}");
+    }
+}
+
+/// The statements over a table of each kind.
+async fn everywhere(name: &str, cases: &[Answer], refused: &[Refusal]) {
+    let mut kinds = vec![""];
+    if cfg!(all(feature = "columnar", not(feature = "enable_long_row"))) {
+        kinds.extend([" USING columnar", " USING column_only"]);
+    }
+    for kind in kinds {
+        let db = crate::replication::test_support::in_memory_database().await;
+        let mut s = session(&db);
+        fill(&db, &mut s, kind, &[]).await;
+        answers(&db, &mut s, cases).await;
+        refusals(&db, &mut s, refused).await;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::new_named(&dir.path().to_string_lossy(), false, name).await);
+    let mut s = session(&db);
+    let parts = [
+        "CREATE TABLE t1 PARTITION OF t FOR VALUES FROM (0) TO (2)",
+        "CREATE TABLE t2 PARTITION OF t FOR VALUES FROM (2) TO (10)",
+    ];
+    fill(&db, &mut s, " PARTITION BY RANGE (id)", &parts).await;
+    answers(&db, &mut s, cases).await;
+    refusals(&db, &mut s, refused).await;
+}
+
+const BRACKETED: &[Answer] = &[
+    ("SELECT n FROM one WHERE n = 1 UNION ALL SELECT ('5')", "1 / 5"),
+    ("SELECT ('5') UNION ALL SELECT 1", "5 / 1"),
+    ("SELECT (('5')) AS v UNION ALL SELECT 1 ORDER BY v", "1 / 5"),
+    ("SELECT (NULL) UNION ALL SELECT 2", "NULL / 2"),
+    ("SELECT n FROM one WHERE n = 2 UNION ALL SELECT (NULL)", "2 / NULL"),
+    ("SELECT ((NULL)), 'a' UNION ALL SELECT 2, ('b')", "NULL|a / 2|b"),
+    ("SELECT ('2024-01-01') UNION ALL SELECT DATE '2024-01-02'", "2024-01-01 / 2024-01-02"),
+    ("SELECT ('5'), ('a') UNION ALL SELECT n, t FROM one WHERE n = 1", "5|a / 1|one"),
+    ("SELECT count(*) FROM (SELECT ('1') AS n UNION SELECT n FROM one) q", "3"),
+    ("SELECT ('x') UNION ALL SELECT ('y')", "x / y"),
+    ("SELECT ('a)b') UNION ALL SELECT t FROM one WHERE n = 1", "a)b / one"),
+    ("WITH c AS (SELECT ('7') AS n UNION ALL SELECT n FROM one) SELECT sum(n) FROM c", "13"),
+    ("SELECT ('5' || '6') UNION ALL SELECT t FROM one WHERE n = 1", "56 / one"),
+    ("SELECT a FROM t WHERE id = 1 UNION ALL SELECT ('5')", "10 / 5"),
+];
+const BRACKETED_REFUSED: &[Refusal] = &[
+    ("SELECT ('x') UNION ALL SELECT 1", "22P02", "invalid input syntax for type integer: \"x\""),
+    ("SELECT 1 UNION ALL SELECT '5'::text", "42804", "UNION types integer and text cannot be matched"),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn constants_in_parentheses_take_the_type_of_the_other_branches() {
+    everywhere("expression_shape_brackets", BRACKETED, BRACKETED_REFUSED).await;
+}

@@ -205,6 +205,8 @@ mod set_branch_tests;
 mod shape_repair_tests;
 #[cfg(test)]
 mod condition_round_tests;
+#[cfg(test)]
+mod expression_shape_tests;
 mod fixed_rows;
 mod native_session;
 #[cfg(test)]

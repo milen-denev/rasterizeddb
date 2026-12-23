@@ -4173,7 +4173,13 @@ fn union_pieces(sql: &str) -> Option<(Vec<String>, usize, String, Vec<SetOp>)> {
         None => (last.trim(), ""),
     };
     branches.push(body.to_string());
-    let branches = branches.iter().map(|b| unwrap_parentheses(b).to_string()).collect();
+    let branches = branches
+        .iter()
+        .map(|b| {
+            let branch = unwrap_parentheses(b);
+            crate::core::rql::set_ops::bare_constants(branch).unwrap_or_else(|| branch.to_string())
+        })
+        .collect();
     Some((branches, last_distinct.map_or(0, |at| at + 1), tail.to_string(), ops))
 }
 
