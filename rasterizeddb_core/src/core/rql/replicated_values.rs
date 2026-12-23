@@ -186,7 +186,7 @@ fn write_kind(sql: &str) -> Option<&'static str> {
             let rest = sql.trim_start()[first.len()..].to_ascii_uppercase();
             rest.contains(" AS ").then_some("CREATE TABLE AS")
         }
-        "WITH" => ["INSERT", "UPDATE", "DELETE"]
+        "WITH" => ["INSERT", "UPDATE", "DELETE", "MERGE"]
             .iter()
             .find(|kw| top_level_keyword(sql, kw).is_some())
             .copied(),

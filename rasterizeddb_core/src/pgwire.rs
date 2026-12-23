@@ -7901,6 +7901,12 @@ async fn describe_query_text(
             None => Ok(None),
         };
     }
+    if let Some(statement) = crate::core::rql::merge::split_with_merge(stmt) {
+        return match merge_exec::describe_with(database, &statement) {
+            Some(text) => Box::pin(describe_query(database, &text)).await,
+            None => Ok(None),
+        };
+    }
     let inlined_calls;
     let stmt = match crate::core::rql::functions::inline_calls(database, stmt, None, None, false).await {
         Ok(Some(text)) => {
@@ -13983,9 +13989,12 @@ where
     }
     if let Some(parsed) = crate::core::rql::merge::parse_merge(stmt) {
         return match parsed {
-            Ok(merge) => merge_exec::run_merge(database, state, stream, merge, result_formats, omit_description).await,
+            Ok(merge) => merge_exec::run_merge(database, state, stream, merge, Vec::new(), result_formats, omit_description).await,
             Err((code, message)) => fail_statement(state, stream, code, &message).await,
         };
+    }
+    if let Some(statement) = crate::core::rql::merge::split_with_merge(stmt) {
+        return Box::pin(merge_exec::run_with_merge(database, state, stream, statement, result_formats, omit_description)).await;
     }
     // `EXPLAIN [ANALYZE] …` (`explain`).
     if let Some(parsed) = explain::parse_explain(stmt) {
@@ -23787,6 +23796,11 @@ where
     if let Some(detail) = &overflow_detail {
         payload.push(b'D');
         payload.extend_from_slice(detail.as_bytes());
+        payload.push(0);
+    }
+    if sqlstate == "21000" && message == merge_exec::MERGE_ROW_TWICE {
+        payload.push(b'H');
+        payload.extend_from_slice(b"Ensure that not more than one source row matches any one target row.");
         payload.push(0);
     }
     if let Some(f) = &fk {

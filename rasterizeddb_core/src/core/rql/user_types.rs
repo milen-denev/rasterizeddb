@@ -754,9 +754,7 @@ impl Relations {
 async fn relations_of(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Relations, Refusal> {
     let mut names: Vec<String> = crate::core::rql::lock_set::relation_references(sql).into_iter().map(|r| r.name).collect();
     // The references read by clause leave out what a MERGE writes.
-    if let Some(Ok(merge)) = crate::core::rql::merge::parse_merge(sql) {
-        names.push(merge.target);
-    }
+    names.extend(crate::core::rql::merge::targets(sql));
     names.sort();
     names.dedup();
     let mut out = Relations::default();

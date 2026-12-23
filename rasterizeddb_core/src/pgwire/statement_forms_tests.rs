@@ -261,3 +261,133 @@ async fn a_with_inside_a_subquery_over_the_outer_row() {
     let (_, columns) = described(&db, &mut s, "SELECT id, v IN (SELECT i.v FROM i WHERE i.id = o0.id) FROM o0").await.unwrap();
     assert_eq!(columns.unwrap()[1].0, "?column?");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_after_a_with_and_into_a_table_without_a_key() {
+    use super::untyped_param_tests::bound;
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE parted (id int, v int, g text) PARTITION BY RANGE (id)").await;
+    ok(&db, &mut s, "CREATE TABLE parted1 PARTITION OF parted FOR VALUES FROM (0) TO (2)").await;
+    ok(&db, &mut s, "CREATE TABLE parted2 PARTITION OF parted FOR VALUES FROM (2) TO (100)").await;
+    ok(&db, &mut s, "CREATE TEMP TABLE passing (id int, v int, g text)").await;
+    ok(&db, &mut s, "CREATE TABLE s (id int, v int)").await;
+    ok(&db, &mut s, "INSERT INTO s VALUES (2, 200), (3, 300)").await;
+    let mut tables = vec!["parted".to_string(), "passing".to_string()];
+    for (n, stored) in STORED.iter().enumerate() {
+        ok(&db, &mut s, &format!("CREATE TABLE m{n} (id int, v int, g text){stored}")).await;
+        tables.push(format!("m{n}"));
+    }
+    // Each statement, its rows, and the table after it. Two rows of the
+    // target are equal in every value.
+    let cases = [
+        (
+            "WITH q AS (SELECT id, v + 1 AS v FROM s) MERGE INTO {t} t USING q ON t.id = q.id WHEN MATCHED THEN UPDATE SET v = q.v \
+             WHEN NOT MATCHED THEN INSERT VALUES (q.id, q.v, 'n') RETURNING merge_action(), t.id, t.v, q.v AS w",
+            "UPDATE|2|201|201;UPDATE|2|201|201;INSERT|3|301|301",
+            "1|10|a;2|201|b;2|201|b;3|301|n;4|40|NULL",
+        ),
+        (
+            "WITH q AS (SELECT id, v FROM s), m AS (SELECT max(v) AS top FROM s) MERGE INTO {t} t USING q ON t.id = q.id \
+             WHEN MATCHED AND EXISTS (SELECT 1 FROM m WHERE m.top = 300) THEN UPDATE SET v = (SELECT top FROM m) \
+             WHEN NOT MATCHED THEN INSERT (id, v) VALUES (q.id, (SELECT top FROM m))",
+            "",
+            "1|10|a;2|300|b;2|300|b;3|300|NULL;4|40|NULL",
+        ),
+        (
+            "WITH d AS (DELETE FROM s WHERE id = 3 RETURNING *) MERGE INTO {t} t USING d ON t.id = d.id \
+             WHEN NOT MATCHED THEN INSERT VALUES (d.id, d.v, 'moved') RETURNING *",
+            "3|300|3|300|moved",
+            "1|10|a;2|20|b;2|20|b;3|300|moved;4|40|NULL",
+        ),
+        (
+            "WITH m AS (MERGE INTO {t} t USING s ON t.id = s.id WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (s.id, 1, 'm') \
+             RETURNING merge_action() AS a, t.id) SELECT a, count(*), sum(id) FROM m GROUP BY a ORDER BY a",
+            "DELETE|2|4;INSERT|1|3",
+            "1|10|a;3|1|m;4|40|NULL",
+        ),
+        (
+            "MERGE INTO {t} t USING (VALUES (2), (2)) AS x(id) ON t.id = x.id WHEN MATCHED THEN UPDATE SET v = 1",
+            "21000 MERGE command cannot affect row a second time",
+            "1|10|a;2|20|b;2|20|b;4|40|NULL",
+        ),
+        (
+            "MERGE INTO {t} t USING s ON t.id < s.id WHEN MATCHED THEN DELETE",
+            "21000 MERGE command cannot affect row a second time",
+            "1|10|a;2|20|b;2|20|b;4|40|NULL",
+        ),
+        ("MERGE INTO {t} t USING s ON t.id < s.id WHEN MATCHED AND s.id = 3 THEN DELETE RETURNING t.id", "1;2;2", "4|40|NULL"),
+        (
+            // Rows that take each other's values.
+            "WITH m AS (MERGE INTO {t} t USING s ON t.v < s.v AND s.id = 2 WHEN MATCHED THEN UPDATE SET \
+             id = CASE t.id WHEN 1 THEN 2 WHEN 2 THEN 1 ELSE t.id END, v = 30 - t.v, g = CASE t.g WHEN 'a' THEN 'b' ELSE 'a' END \
+             RETURNING old.id AS a, new.id AS b, t.v, t.g) SELECT * FROM m ORDER BY 1, 2",
+            "1|2|20|b;2|1|10|a;2|1|10|a;4|4|-10|a",
+            "1|10|a;1|10|a;2|20|b;4|-10|a",
+        ),
+        (
+            "MERGE INTO {t} t USING s ON t.id = s.id WHEN NOT MATCHED BY SOURCE AND t.id = 1 THEN DELETE \
+             WHEN NOT MATCHED BY SOURCE THEN UPDATE SET id = 2, v = 20, g = 'b' WHEN MATCHED THEN UPDATE SET v = t.v + 1 \
+             WHEN NOT MATCHED THEN INSERT VALUES (1, 10, 'a')",
+            "",
+            "1|10|a;2|20|b;2|21|b;2|21|b",
+        ),
+        (
+            "MERGE INTO {t} t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET (v, g) = (s.v, DEFAULT) RETURNING *",
+            "2|200|2|200|NULL;2|200|2|200|NULL",
+            "1|10|a;2|200|NULL;2|200|NULL;4|40|NULL",
+        ),
+    ];
+    for table in &tables {
+        let mut fill = Vec::new();
+        for part in ["DELETE FROM {t}", "INSERT INTO {t} VALUES (1, 10, 'a'), (2, 20, 'b'), (2, 20, 'b'), (4, 40, NULL)"] {
+            fill.push(part.replace("{t}", table));
+        }
+        let left = format!("SELECT id, v, g FROM {table} ORDER BY id, v");
+        for (sql, answer, after) in &cases {
+            for part in &fill {
+                ok(&db, &mut s, part).await;
+            }
+            let sql = sql.replace("{t}", table);
+            assert_eq!(said(&db, &mut s, &sql).await, *answer, "{sql}");
+            assert_eq!(said(&db, &mut s, &left).await, *after, "{sql}");
+            if sql.contains("DELETE FROM s ") {
+                assert_eq!(said(&db, &mut s, "SELECT id FROM s").await, "2");
+                ok(&db, &mut s, "INSERT INTO s VALUES (3, 300)").await;
+            }
+        }
+        for part in &fill {
+            ok(&db, &mut s, part).await;
+        }
+        let sql = format!(
+            "WITH q AS (SELECT * FROM s WHERE id > $1) MERGE INTO {table} t USING q ON t.id = q.id WHEN MATCHED THEN UPDATE SET v = q.v + $2 \
+             RETURNING t.v, merge_action()"
+        );
+        let (_, columns) = described(&db, &mut s, &sql).await.unwrap();
+        let names: Vec<String> = columns.unwrap().into_iter().map(|c| c.0).collect();
+        assert_eq!(names, ["v", "merge_action"], "{sql}");
+        assert_eq!(text_of(&bound(&db, &mut s, &sql, &["1", "5"]).await.unwrap()), "205|UPDATE;205|UPDATE", "{sql}");
+    }
+    for (sql, answer) in [
+        ("WITH t2 AS (SELECT 1 AS id) MERGE INTO t2 USING s ON t2.id = s.id WHEN MATCHED THEN DELETE", "42P01 relation \"t2\" does not exist"),
+        ("MERGE INTO m0 USING m0 ON m0.id = m0.id WHEN MATCHED THEN DELETE", "42712 name \"m0\" specified more than once"),
+    ] {
+        assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}");
+    }
+}
+
+/// A table that takes no UPDATE yet still takes the other actions.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_into_a_column_only_table_deletes_and_inserts() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE s (id int, v int)").await;
+    ok(&db, &mut s, "INSERT INTO s VALUES (2, 200), (3, 300)").await;
+    ok(&db, &mut s, "CREATE TABLE t (id int, v int, g text) USING column_only").await;
+    ok(&db, &mut s, "INSERT INTO t VALUES (1, 10, 'a'), (2, 20, 'b'), (2, 20, 'b'), (4, 40, NULL)").await;
+    let sql = "WITH q AS (SELECT * FROM s) MERGE INTO t USING q ON t.id = q.id WHEN MATCHED THEN DELETE \
+               WHEN NOT MATCHED THEN INSERT VALUES (q.id, q.v, 'n') RETURNING merge_action(), t.id";
+    assert_eq!(said(&db, &mut s, sql).await, "DELETE|2;DELETE|2;INSERT|3");
+    assert_eq!(said(&db, &mut s, "SELECT id, v, g FROM t ORDER BY id").await, "1|10|a;3|300|n;4|40|NULL");
+}

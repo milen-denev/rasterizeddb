@@ -32,6 +32,7 @@ use crate::core::rql::triggers::{self, Event, PlBlock, PlStmt, Timing, TriggerDe
 
 #[path = "trigger_whole.rs"]
 mod trigger_whole;
+pub(super) use trigger_whole::{alone as with_alone, clause as with_clause, constant as with_constant, definition as with_definition, with_before};
 #[path = "trigger_upsert.rs"]
 mod trigger_upsert;
 

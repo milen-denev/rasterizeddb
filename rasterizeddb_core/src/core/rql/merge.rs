@@ -123,20 +123,53 @@ fn source_alias(source: &str) -> Option<String> {
     Some(ident(crate::core::sql_scan::last_name_segment(last)))
 }
 
+/// A `WITH` statement that has a `MERGE`, after its definitions or as one of
+/// them (`x AS (MERGE … RETURNING …)`).
+#[derive(Debug)]
+pub struct WithMerge {
+    pub defs: Vec<crate::core::rql::cte::CteDef>,
+    /// The statement after the definitions.
+    pub rest: String,
+}
+
+/// Reads a [`WithMerge`]; `None` for any other statement.
+pub fn split_with_merge(sql: &str) -> Option<WithMerge> {
+    use crate::core::sql_scan::after_leading_comments;
+    if !crate::core::rql::cte::has_with_clause(sql) || !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"merge") {
+        return None;
+    }
+    let (defs, rest) = crate::core::rql::cte::split_with(sql).ok()??;
+    let rest = after_leading_comments(rest.trim()).trim_end().trim_end_matches(';').trim_end().to_string();
+    let merges = is_merge(&rest) || defs.iter().any(|d| is_merge(after_leading_comments(d.body.trim())));
+    merges.then_some(WithMerge { defs, rest })
+}
+
+/// The tables the `MERGE`s of `sql` write: of a `MERGE`, and of a `WITH`
+/// that has one.
+pub fn targets(sql: &str) -> Vec<String> {
+    let target = |text: &str| parse_merge(text).and_then(Result::ok).map(|merge| merge.target);
+    if let Some(target) = target(sql) {
+        return vec![target];
+    }
+    let Some(with) = split_with_merge(sql) else { return Vec::new() };
+    let bodies = with.defs.iter().map(|d| crate::core::sql_scan::after_leading_comments(d.body.trim()));
+    bodies.chain(std::iter::once(with.rest.as_str())).filter_map(target).collect()
+}
+
+/// Whether `text` begins as a `MERGE INTO`.
+fn is_merge(text: &str) -> bool {
+    let word = |text: &str, word: &str| {
+        text.get(..word.len()).is_some_and(|w| w.eq_ignore_ascii_case(word)) && text[word.len()..].starts_with(char::is_whitespace)
+    };
+    word(text, "MERGE") && word(text[5..].trim_start(), "INTO")
+}
+
 /// Parses a `MERGE`; `None` for any other statement.
 pub fn parse_merge(sql: &str) -> Option<Result<Merge, Refusal>> {
     let text = sql.trim().trim_end_matches(';').trim_end();
-    let upper_head: String = text.chars().take(5).collect::<String>().to_ascii_uppercase();
-    if upper_head != "MERGE" || !text[5..].starts_with(char::is_whitespace) {
-        return None;
-    }
     // PostgreSQL's MERGE is `MERGE INTO`; any other word after MERGE is
     // another statement's (`MERGE BRANCH dev`), which its own handler reads.
-    let next = text[5..].trim_start();
-    if !(next.len() > 4 && next.as_bytes()[..4].eq_ignore_ascii_case(b"INTO") && next.as_bytes()[4].is_ascii_whitespace()) {
-        return None;
-    }
-    Some(parse(text))
+    is_merge(text).then(|| parse(text))
 }
 
 fn parse(text: &str) -> Result<Merge, Refusal> {
@@ -177,6 +210,26 @@ fn parse(text: &str) -> Result<Merge, Refusal> {
         return Err(syntax("expected WHEN [NOT] MATCHED"));
     }
     Ok(Merge { target, target_alias, source, source_alias, on: on_cond, clauses, returning })
+}
+
+/// `(a, b) = (x, y)` or `= ROW(x, y)`: each column with its value.
+fn row_assignment(columns: &str, row: &str) -> Result<Vec<(String, String)>, Refusal> {
+    use crate::core::sql_scan::{matching_close, split_top_level};
+    let list = |text: &str| -> Option<Vec<String>> {
+        let whole = text.starts_with('(') && matching_close(text, 0) == Some(text.len() - 1);
+        whole.then(|| split_top_level(&text[1..text.len() - 1], b',').into_iter().map(|p| p.trim().to_string()).collect())
+    };
+    let called = row.get(..3).is_some_and(|w| w.eq_ignore_ascii_case("ROW")) && row[3..].trim_start().starts_with('(');
+    let row = if called { row[3..].trim_start() } else { row };
+    let refused = || ("0A000", "MERGE UPDATE SET (a, b) = … takes a row of values here, not a query".to_string());
+    let (Some(columns), Some(values)) = (list(columns), list(row)) else { return Err(refused()) };
+    if values.iter().any(|v| ["SELECT", "WITH", "VALUES"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(v, w))) {
+        return Err(refused());
+    }
+    if columns.len() != values.len() {
+        return Err(("42601", "number of columns does not match number of values".to_string()));
+    }
+    Ok(columns.iter().map(|c| ident(crate::core::sql_scan::last_name_segment(c))).zip(values).collect())
 }
 
 fn clause(text: &str) -> Result<WhenClause, Refusal> {
@@ -224,7 +277,8 @@ fn clause(text: &str) -> Result<WhenClause, Refusal> {
             let (column, expr) = piece.split_once('=').ok_or_else(|| syntax("SET needs column = expression"))?;
             let column = column.trim();
             if column.starts_with('(') {
-                return Err(("0A000", "MERGE UPDATE SET (a, b) = … is not supported yet".to_string()));
+                assignments.extend(row_assignment(column, expr.trim())?);
+                continue;
             }
             assignments.push((ident(crate::core::sql_scan::last_name_segment(column)), expr.trim().to_string()));
         }
@@ -299,6 +353,17 @@ mod tests {
         assert_eq!((m.target_alias.as_str(), m.source_alias.as_str()), ("t", "s"));
         assert!(parse_merge("MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED THEN DELETE").unwrap().is_err());
         assert!(parse_merge("SELECT 1").is_none());
+        let m = parse_merge("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET (a, b) = ROW(s.a, f(1, 2)), c = 3").unwrap().unwrap();
+        let set = [("a", "s.a"), ("b", "f(1, 2)"), ("c", "3")].map(|(c, v)| (c.to_string(), v.to_string()));
+        assert_eq!(m.clauses[0].action, Action::Update(set.to_vec()));
+        assert!(parse_merge("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET (a, b) = (SELECT 1, 2)").unwrap().is_err());
+        // One after a WITH, and one in it.
+        let merge = "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE";
+        let with = split_with_merge(&format!("WITH s AS (SELECT 1 AS id) {merge};")).unwrap();
+        assert_eq!((with.defs.len(), with.rest.as_str()), (1, merge));
+        assert_eq!(targets(&format!("WITH s AS (SELECT 1 AS id) {merge}")), ["t"]);
+        assert_eq!(targets(&format!("WITH m AS ({merge} RETURNING t.id) SELECT * FROM m")), ["t"]);
+        assert!(split_with_merge("WITH merge AS (SELECT 1) SELECT * FROM merge").is_none());
         assert!(parse_merge("MERGE BRANCH dev").is_none());
         assert!(parse_merge("merge branch dev INTO main").is_none());
         // A word of several-byte characters after MERGE is no INTO, and no panic.

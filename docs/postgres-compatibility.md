@@ -1897,6 +1897,13 @@ source) all run now and are no longer gaps. What is still missing:
   the `SEARCH`/`CYCLE` clauses of a recursive CTE, `FOR UPDATE`
   on a table with no unique column, and a `WINDOW` clause inside a subquery
   (the outermost one works).
+- **`MERGE`** may stand after a `WITH` or be an item of one, and its target
+  needs no key. Rows without a key are named by all their values and cannot be
+  locked: when another session writes one while the `MERGE` runs, the `MERGE`
+  fails with `40001`, to be run again, where PostgreSQL would wait and go on.
+  Refused: a view as the target, `SET (a, b) = (SELECT …)`, and a `WITH` item
+  named as the target that a condition or a value reads. `MERGE` after `WITH
+  RECURSIVE` runs, where PostgreSQL refuses it.
 - **Functions**: `pg_get_viewdef` answers the view's query as it was
   written (what `pg_views.definition` shows), where PostgreSQL prints its own
   layout of it, one select item to a line; the pretty flag and the wrap

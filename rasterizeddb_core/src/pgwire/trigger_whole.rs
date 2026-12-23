@@ -614,7 +614,7 @@ fn named_in<'a>(known: &'a [(String, String)], text: &str) -> Vec<&'a str> {
 
 /// The `WITH` clause `text` reads those definitions by, a space after it;
 /// "" when it names none.
-fn clause(known: &[(String, String)], text: &str) -> String {
+pub(in crate::pgwire) fn clause(known: &[(String, String)], text: &str) -> String {
     match named_in(known, text) {
         named if named.is_empty() => String::new(),
         named => format!("WITH {} ", named.join(", ")),
@@ -627,7 +627,7 @@ fn clause(known: &[(String, String)], text: &str) -> String {
 ///
 /// A name in both is the query's own from there on. What its definitions up
 /// to that one read by it is still the outer one, which gets another name.
-pub(super) fn with_before(with: &str, text: &str) -> String {
+pub(in crate::pgwire) fn with_before(with: &str, text: &str) -> String {
     use crate::core::rql::cte::{has_with_clause, replace_relation_references, split_with};
     let plain = || format!("{with}{text}");
     if with.is_empty() {
@@ -667,12 +667,12 @@ pub(super) fn with_before(with: &str, text: &str) -> String {
 }
 
 /// `def` as a `WITH` clause has it.
-fn definition(def: &CteDef) -> String {
+pub(in crate::pgwire) fn definition(def: &CteDef) -> String {
     format!("{} AS ({})", def.head(), def.body)
 }
 
 /// `def` run for its rows, by its own name, which its body may read.
-fn alone(known: &[(String, String)], def: &CteDef) -> String {
+pub(in crate::pgwire) fn alone(known: &[(String, String)], def: &CteDef) -> String {
     let name = crate::core::rql::cte::written_name(&def.name);
     let own = definition(def);
     let mut all = named_in(known, &def.body);
@@ -686,7 +686,7 @@ fn alone(known: &[(String, String)], def: &CteDef) -> String {
 /// A column of NULLs alone, and one of no row, is read as text whatever its
 /// cast says; so a row of values stands beside them, which the definition
 /// leaves out again.
-fn constant(def: &CteDef, rows: &Rows) -> Result<String, Failure> {
+pub(in crate::pgwire) fn constant(def: &CteDef, rows: &Rows) -> Result<String, Failure> {
     // A name with a capital keeps its quotes: this text is folded once more.
     use crate::core::rql::cte::written_name;
     let mut names = rows.names.clone();

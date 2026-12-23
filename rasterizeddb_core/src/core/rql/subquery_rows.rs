@@ -113,7 +113,7 @@ fn select_list(first: &str) -> Option<(usize, usize)> {
 
 /// A select item without its alias, and the name PostgreSQL gives its
 /// column, `None` for `?column?` and for a name a cast decides.
-fn named(item: &str) -> (&str, Option<String>) {
+pub(crate) fn named(item: &str) -> (&str, Option<String>) {
     let (expression, alias) = split_alias(item);
     if let Some(alias) = alias {
         // An alias comes without its quotes, which said to keep its case.
