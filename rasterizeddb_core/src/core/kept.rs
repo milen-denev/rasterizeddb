@@ -8,7 +8,8 @@
 //! owner counts nothing: [`Account::keep`] is one look at a flag there.
 //!
 //! A session counts under its own lock and takes its share of the database's
-//! total a megabyte at a time, so small statements never meet at the total.
+//! total a quarter of a megabyte at a time, so small statements never meet at
+//! the total.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -16,7 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 /// The most one session's prepared statements may take together.
 const MOST: u64 = 64 << 20;
 /// What a session takes of its database's total at once.
-const STEP: u64 = 1 << 20;
+const STEP: u64 = 256 << 10;
 /// What a statement takes besides its text and its plan.
 const STATEMENT_ITSELF: u64 = 1 << 10;
 
@@ -53,8 +54,15 @@ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// What each database's sessions keep, to the megabyte; a session that keeps
-/// less than one is not in it.
+/// What one database's sessions may keep together: a quarter of what the
+/// server may use. A pool of 200 sessions with 100 statements of 4 KB each
+/// counts 350 MB, though equal texts are in memory once.
+fn database_total() -> u64 {
+    crate::core::large_memory::limit().map_or(512 << 20, |l| (l / 4).max(512 << 20))
+}
+
+/// What each database's sessions keep, in steps of [`STEP`]; a session that
+/// keeps less than one is not in it.
 pub(crate) fn by_database() -> HashMap<String, u64> {
     lock(&DATABASES).clone().unwrap_or_default()
 }
@@ -63,7 +71,7 @@ fn claim(database: &str, more: u64) -> Result<(), Full> {
     let mut all = lock(&DATABASES);
     let all = all.get_or_insert_with(HashMap::new);
     let held = all.get(database).copied().unwrap_or(0);
-    if held.saturating_add(more) > crate::core::receive::database_total() {
+    if held.saturating_add(more) > database_total() {
         return Err(Full::Database);
     }
     all.insert(database.to_string(), held + more);
@@ -233,7 +241,7 @@ mod tests {
 
     #[test]
     fn a_databases_sessions_have_a_total() {
-        let total = crate::core::receive::database_total();
+        let total = database_total();
         let mut one = Account { most: Some(u64::MAX), ..Default::default() };
         let mut two = Account { most: Some(u64::MAX), ..Default::default() };
         let held = one.keep("kept_total", total - (1 << 20), true).unwrap();
@@ -244,6 +252,20 @@ mod tests {
         drop((held, one));
         assert!(two.keep("kept_total", 3 << 20, true).is_ok());
         assert_eq!(of("kept_total"), 0);
+    }
+
+    /// What an ORM's pool keeps: 200 sessions, 100 statements of 4 KB each.
+    #[test]
+    fn a_large_pool_of_prepared_statements_is_kept() {
+        let mut pool = Vec::new();
+        for _ in 0..200 {
+            let mut account = Account { most: Some(MOST), ..Default::default() };
+            let kept: Vec<_> = (0..100).map(|_| account.keep("kept_pool", statement_bytes(4096, 5), true).unwrap()).collect();
+            pool.push((account, kept));
+        }
+        assert!(of("kept_pool") < 400 << 20, "{}", of("kept_pool"));
+        drop(pool);
+        assert_eq!(of("kept_pool"), 0);
     }
 
     #[test]
