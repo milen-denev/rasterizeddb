@@ -256,6 +256,7 @@ The guides are [docs/columnar-tables.md](docs/columnar-tables.md), [docs/settlin
 - **Backups can be sealed before upload**: `--s3-encryption-key` encrypts every object and the catalogue, and `BACKUP ROTATE KEY` changes the key. **Without the key a sealed backup cannot be restored**: keep it somewhere other than the server.
 - **A verified second copy in another bucket or region**: `--s3-copy-bucket`, `BACKUP COPY`, and `--restore-from-copy` to restore from it.
 - **A full snapshot now and then among incremental ones**: `--s3-full-every N`, `--s3-full-max-age-hours H`, `BACKUP DATABASE FULL` ([docs/s3-backup.md](docs/s3-backup.md)).
+- **Backup snapshots taken for a change are kept beside the scheduled ones**: moving a table, restoring or branching a database no longer uses up `--s3-retain-snapshots`; `--s3-retain-change-snapshots` says how many are kept (half as many by default), and the snapshot a restore reads stays until it is done ([docs/s3-backup.md](docs/s3-backup.md)).
 - **A store of tables on S3 can be held to one writer.** With `LEASE_SECS` a second server is refused while the first renews, and a server that was paused and replaced cannot acknowledge a write. It cannot be turned off while tables are on the store, and older versions refuse the store.
 - **A cache on local disk for tables on S3**: `DISK_CACHE_BYTES`. It survives restarts, is checked at every read and needs the lease ([docs/kv-storage.md](docs/kv-storage.md)).
 

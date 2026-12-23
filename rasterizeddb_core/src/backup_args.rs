@@ -136,6 +136,12 @@ pub struct BackupArgs {
     #[arg(long = "s3-retain-snapshots", value_name = "N", default_value_t = 7)]
     pub retain_snapshots: usize,
 
+    /// Snapshots kept beside `--s3-retain-snapshots` that were taken because
+    /// a change needed one: a table moved, a database restored or branched
+    /// (default: half of `--s3-retain-snapshots`, at least 1).
+    #[arg(long = "s3-retain-change-snapshots", value_name = "N")]
+    pub retain_change_snapshots: Option<usize>,
+
     /// Hours between backup rollovers, or 0 to never roll over (default: 0).
     ///
     /// A rollover takes a fresh full snapshot and, once it has landed,
@@ -490,6 +496,7 @@ impl BackupArgs {
             encryption_key: self.s3_encryption_key.clone(),
             encryption_old_keys: self.s3_encryption_old_key.clone(),
             copy,
+            retain_change_snapshots: self.retain_change_snapshots,
         })
     }
 
