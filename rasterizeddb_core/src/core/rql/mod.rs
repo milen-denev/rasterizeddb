@@ -74,6 +74,7 @@ pub(crate) mod reg_casts;
 pub(crate) mod domains;
 pub mod user_types;
 pub mod truncate;
+pub mod literal_spellings;
 pub mod more_syntax;
 pub mod named_arguments;
 pub mod pg_functions;

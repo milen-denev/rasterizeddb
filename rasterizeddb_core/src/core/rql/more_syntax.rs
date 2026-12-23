@@ -465,6 +465,10 @@ fn may_have_one(sql: &str) -> bool {
             }
             continue;
         }
+        // `@ a`, `|/ a`, `||/ a` ([`prefix_operator`]).
+        if (c == b'|' && b.get(i + 1) == Some(&b'/')) || (c == b'@' && !matches!(b.get(i + 1), Some(b'>' | b'@' | b'?')) && (i == 0 || b[i - 1] != b'<')) {
+            return true;
+        }
         if matches!(c, b'#' | b'@') && matches!((c, b.get(i + 1)), (b'#', Some(b'-')) | (b'@', Some(b'?' | b'@'))) {
             return true;
         }
@@ -706,6 +710,7 @@ fn operator(t: &Text, at: usize) -> Option<Edit> {
         "#-" => "jsonb_delete_path",
         "@?" => "__rdb_path_exists",
         "@@" if is_path(t, at + 1) => "__rdb_path_match",
+        "@" | "|/" | "||/" => return prefix_operator(t, at),
         _ => return None,
     };
     let first = t.left_operand(at.checked_sub(1)?)?;
@@ -715,6 +720,33 @@ fn operator(t: &Text, at: usize) -> Option<Edit> {
         t.tokens[end - 1].end,
         format!("{name}({}, {})", t.between(first, at), t.between(at + 1, end)),
     ))
+}
+
+/// `@ a`, `|/ a` and `||/ a`: the absolute value, the square root and the
+/// cube root, which take the arithmetic after them (`|/ 16 + 9` is 5).
+fn prefix_operator(t: &Text, at: usize) -> Option<Edit> {
+    // With an operand before it, it is no operator PostgreSQL has.
+    let starts = match at.checked_sub(1) {
+        None => true,
+        Some(before) => match t.kind(before)? {
+            Kind::Operator | Kind::Open | Kind::Comma => true,
+            Kind::Word => t.ends_operand(before) || t.is(before, "CASE"),
+            _ => false,
+        },
+    };
+    if !starts {
+        return None;
+    }
+    let end = t.right_operand(at + 1, false)?;
+    let operand = t.between(at + 1, end);
+    let call = match t.text(at) {
+        "@" => format!("abs({operand})"),
+        "|/" => format!("sqrt(({operand})::float8)"),
+        _ => format!("cbrt(({operand})::float8)"),
+    };
+    // PostgreSQL names no operator's column.
+    let name = if names_itself(t, at, end) { " AS \"?column?\"" } else { "" };
+    Some((t.tokens[at].start, t.tokens[end - 1].end, format!("{call}{name}")))
 }
 
 /// A literal that can only be a jsonpath beside `@@`: cast to one, or
@@ -1607,6 +1639,7 @@ mod tests {
 
     #[test]
     fn predicates_and_operators_take_their_operands() {
+        assert_eq!(r("SELECT @ a, |/ 16 + 9 FROM t WHERE a = @ -10"), "SELECT abs(a) AS \"?column?\", sqrt((16 + 9)::float8) AS \"?column?\" FROM t WHERE a = abs(-10)");
         assert_eq!(
             r("SELECT * FROM t WHERE a + 1 BETWEEN SYMMETRIC 5 AND 2 AND b = 1"),
             "SELECT * FROM t WHERE (a + 1 BETWEEN 5 AND 2 OR a + 1 BETWEEN 2 AND 5) AND b = 1"

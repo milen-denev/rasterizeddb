@@ -1877,10 +1877,7 @@ source) all run now and are no longer gaps. What is still missing:
   sub-partitioning): `docs/declarative-partitioning.md`.
 - **Queries**: a set operation of a `date` column and a `timestamp` column
   is refused (0A000; cast the date, `d::timestamp`), where PostgreSQL makes
-  the date a timestamp; a string constant in the *first* branch beside a
-  typed column of a later one (`SELECT '5' UNION ALL SELECT i FROM t`) is
-  refused (0A000; write `'5'::integer`), where PostgreSQL reads it as that
-  type (in a later branch it is read so here too); values of different type
+  the date a timestamp; values of different type
   families are refused as in PostgreSQL (42804), two columns before any row
   is read, a `*`'s, a join's or an expression's when the rows meet (over
   empty input such a statement answers); of two equal `NUMERIC` values
@@ -1911,7 +1908,7 @@ source) all run now and are no longer gaps. What is still missing:
   `ts_stat`. Not PostgreSQL's, and answered here: `median`, `max_by`,
   `min_by`, `arg_max`, `arg_min`, `time_bucket`, `date_diff`, `try_cast`,
   `approx_count_distinct` (exact), `log2` and `ends_with`.
-- **Operators**: the prefix `|/` and `@`. In a `WHERE`, a
+- **Operators**: in a `WHERE`, a
   `jsonb` operator over a function's result (`jsonb_set(doc, '{d}', '1') ? 'd'`)
   is refused (0A000); over a column, and in a select list, it works.
 - **Table functions**: a `jsonb_array_elements` item's alias names the item,

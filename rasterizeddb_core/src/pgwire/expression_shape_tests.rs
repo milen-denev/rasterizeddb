@@ -184,3 +184,54 @@ const NETWORKS_REFUSED: &[Refusal] = &[
 async fn operators_of_networks_answer_in_every_place() {
     everywhere("expression_shape_networks", NETWORKS, NETWORKS_REFUSED, &[]).await;
 }
+
+const SPELLINGS: &[Answer] = &[
+    ("SELECT - a FROM t WHERE id=1", "-10"),
+    ("SELECT - a AS x FROM t WHERE id=1", "-10"),
+    ("SELECT - a, b FROM t WHERE id=1", "-10|x"),
+    ("SELECT ~ a FROM t WHERE id=1", "-11"),
+    ("SELECT 1 + - a FROM t WHERE id=1", "-9"),
+    ("SELECT - (a) FROM t WHERE id=1", "-10"),
+    ("SELECT + a FROM t WHERE id=1", "10"),
+    ("SELECT @ a FROM t WHERE id=1", "10"),
+    ("SELECT @a FROM t WHERE id=1", "10"),
+    ("SELECT abs(- a) FROM t WHERE id=1", "10"),
+    ("SELECT - 5 FROM t WHERE id=1", "-5"),
+    ("SELECT - 5", "-5"),
+    ("SELECT id FROM t WHERE - a = -10 ORDER BY 1", "1 / 4"),
+    ("SELECT id FROM t WHERE @a = 10 ORDER BY 1", "1 / 4"),
+    ("SELECT id FROM t WHERE a = @ -10 ORDER BY 1", "1 / 4"),
+    ("SELECT id FROM t WHERE a > |/ 4 ORDER BY 1", "1 / 2 / 4"),
+    ("SELECT |/ a FROM t WHERE id=1", "3.1622776601683795"),
+    ("SELECT |/16.0", "4"),
+    ("SELECT |/ 16 + 9", "5"),
+    ("SELECT @ -5, @ -5.5, @(-3)", "5|5.5|3"),
+    ("SELECT 2 + |/ 16", "6"),
+    ("SELECT |/ 16 * 2", "5.656854249492381"),
+    ("SELECT +(a) FROM t WHERE id=1", "10"),
+    ("SELECT + a + 1 FROM t WHERE id=1", "11"),
+    ("SELECT +a FROM t WHERE id=1", "10"),
+    ("SELECT (- 5) FROM t WHERE id=1", "-5"),
+    ("SELECT - 5 AS x FROM t WHERE id=1", "-5"),
+    ("SELECT + 5 AS x FROM t WHERE id=1", "5"),
+    ("SELECT - 5 + a FROM t WHERE id=1", "5"),
+    ("SELECT string_agg(b,','ORDER BY id) FROM t", r#"x,y, "q","#),
+    ("SELECT string_agg(b, ',' ORDER BY id) FROM t", r#"x,y, "q","#),
+    ("SELECT count(*), - a FROM t GROUP BY a ORDER BY 2", "1|-20 / 2|-10 / 1|NULL"),
+    ("SELECT ~ a x FROM t WHERE id=1", "-11"),
+    ("SELECT - a x FROM t WHERE id=1", "-10"),
+    (r#"SELECT U&'\0041b', U&'!0041' UESCAPE '!'"#, "Ab|A"),
+    ("SELECT 1e3, .5, 1_000, 0x1F, 0b101, 0o17", "1000|0.5|1000|31|5|15"),
+    ("SELECT id FROM t WHERE a = 0x14 OR a = 1_0 ORDER BY id", "1 / 2 / 4"),
+    ("SELECT @ -5, |/16, ||/ 8, 2 + |/ 16", "5|4|2|6"),
+    ("SELECT 'a'FROM one WHERE t = 'one'AND n = 1", "a"),
+];
+const SPELLINGS_REFUSED: &[Refusal] = &[
+    ("SELECT |/ -4", "2201F", "cannot take square root of a negative number"),
+    (r#"SELECT U&'\00'"#, "42601", "invalid Unicode escape"),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signs_prefix_operators_and_spellings_of_constants_are_read() {
+    everywhere("expression_shape_spellings", SPELLINGS, SPELLINGS_REFUSED, &[]).await;
+}
