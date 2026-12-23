@@ -91,6 +91,8 @@ pub(super) struct Relation {
 
 pub(super) struct With {
     name: String,
+    /// Of a `WITH RECURSIVE`, whose queries may name themselves.
+    recursive: bool,
     names: Option<Vec<String>>,
     lo: usize,
     hi: usize,
@@ -309,7 +311,8 @@ impl<'a> Text<'a> {
         let mut with = Vec::new();
         if self.is(i, "WITH") {
             i += 1;
-            if self.is(i, "RECURSIVE") {
+            let recursive = self.is(i, "RECURSIVE");
+            if recursive {
                 i += 1;
             }
             loop {
@@ -326,7 +329,7 @@ impl<'a> Text<'a> {
                 if !self.paren(i) {
                     return None;
                 }
-                with.push(With { name, names, lo: i + 1, hi: self.t[i].mate });
+                with.push(With { name, recursive, names, lo: i + 1, hi: self.t[i].mate });
                 i = self.t[i].mate + 1;
                 // (`SEARCH …` and `CYCLE …` too.)
                 while i < hi && self.kind(i) != Some(Kind::Comma) && !self.opens_query(i) {
@@ -340,6 +343,27 @@ impl<'a> Text<'a> {
         }
         (i < hi).then_some((with, i))
     }
+
+    /// The `CONFLICT` of the `ON CONFLICT … DO` of the INSERT at `main`, and
+    /// not another name spelled so.
+    pub(super) fn conflict(&self, main: usize, hi: usize) -> Option<usize> {
+        let mut action = main;
+        loop {
+            action = self.find(action + 1, hi, &["DO"])?;
+            if self.is_any(action + 1, &["NOTHING", "UPDATE"]) {
+                break;
+            }
+        }
+        let mut found = None;
+        let mut i = main;
+        while let Some(at) = self.find(i, action, &["CONFLICT"]) {
+            if self.is(at - 1, "ON") {
+                found = Some(at);
+            }
+            i = at + 1;
+        }
+        found
+    }
 }
 
 /// A statement being read, and what tells a table's columns.
@@ -348,6 +372,11 @@ pub(super) struct Reader<'a> {
     columns_of: ColumnsOf<'a>,
     /// The tokens met so far that name a relation or its alias.
     pub(super) names: std::cell::RefCell<std::collections::HashSet<usize>>,
+    /// Those of them that name a stored table or view, and no `WITH` query.
+    pub(super) stored: std::cell::RefCell<std::collections::HashSet<usize>>,
+    /// The item read next is what an UPDATE or a DELETE writes, which is
+    /// never a `WITH` query.
+    target: std::cell::Cell<bool>,
     /// How deep the query being named is.
     depth: std::cell::Cell<u32>,
     /// The queries named so far, by their bounds: each is asked for wherever
@@ -364,7 +393,15 @@ impl<'a> std::ops::Deref for Reader<'a> {
 
 impl<'a> Reader<'a> {
     pub(super) fn new(text: Text<'a>, columns_of: ColumnsOf<'a>) -> Self {
-        Reader { text, columns_of, names: Default::default(), depth: Default::default(), known: Default::default() }
+        Reader {
+            text,
+            columns_of,
+            names: Default::default(),
+            stored: Default::default(),
+            target: Default::default(),
+            depth: Default::default(),
+            known: Default::default(),
+        }
     }
 
     /// The columns of the table `name`, as the catalogue has them.
@@ -372,20 +409,36 @@ impl<'a> Reader<'a> {
         (self.columns_of)(name)
     }
 
+    /// The `WITH` queries of the query in `lo..hi`, and where its main
+    /// statement starts.
+    fn with_queries(&self, lo: usize, hi: usize) -> Option<(Vec<With>, usize)> {
+        let (mut with, main) = self.main(lo, hi)?;
+        // `INSERT INTO t WITH … SELECT`.
+        if self.is(main, "INSERT")
+            && let Some(inner) = self.find(main, hi, &["WITH"])
+            && let Some((more, _)) = self.main(inner, hi)
+        {
+            with.extend(more);
+        }
+        Some((with, main))
+    }
+
+    /// Whether token `at` stands in a `WITH` query called `name`.
+    pub(super) fn in_query_named(&self, name: &str, at: usize) -> bool {
+        self.levels(at).into_iter().any(|(lo, hi, here)| {
+            self.with_queries(lo, hi).is_some_and(|(with, _)| with.iter().any(|w| w.name == name && w.lo == here + 1))
+        })
+    }
+
     /// The columns of the `WITH` query `name` means at token `at`; the outer
     /// `None` when there is none.
     fn with_query(&self, name: &str, at: usize) -> Option<Option<Vec<Column>>> {
         for (lo, hi, here) in self.levels(at) {
-            let Some((mut with, main)) = self.main(lo, hi) else { continue };
-            // `INSERT INTO t WITH … SELECT`.
-            if self.is(main, "INSERT")
-                && let Some(inner) = self.find(main, hi, &["WITH"])
-                && let Some((more, _)) = self.main(inner, hi)
-            {
-                with.extend(more);
-            }
-            // One written later is not seen by an earlier one.
-            let Some(found) = with.iter().rev().find(|w| w.name == name && (w.lo <= here + 1 || here >= main)) else { continue };
+            let Some((with, main)) = self.with_queries(lo, hi) else { continue };
+            // One written later is not seen by an earlier one, nor one by
+            // itself: `WITH t AS (SELECT * FROM t)` reads the table.
+            let seen = |w: &With| w.lo <= here || (w.recursive && w.lo == here + 1) || here >= main;
+            let Some(found) = with.iter().rev().find(|w| w.name == name && seen(*w)) else { continue };
             let mut columns = self.query_columns(found.lo, found.hi);
             if let Some(names) = &found.names {
                 columns = renamed(columns, names);
@@ -564,7 +617,7 @@ impl<'a> Reader<'a> {
             return Some(Vec::new());
         }
         if self.is(main, "INSERT") {
-            let conflict = self.find(main, hi, &["CONFLICT"]);
+            let conflict = self.conflict(main, hi);
             let returning = self.find(main, hi, &["RETURNING"]);
             if conflict.is_some_and(|c| at > c) || returning.is_some_and(|r| at > r) {
                 return self.insert_target(main + 2).map(|r| vec![r]);
@@ -577,7 +630,10 @@ impl<'a> Reader<'a> {
         if self.is_any(main, &["UPDATE", "DELETE"]) {
             let mut out = Vec::new();
             let update = self.is(main, "UPDATE");
-            let next = self.item(main + if update { 1 } else { 2 }, &mut out, false)?;
+            self.target.set(true);
+            let next = self.item(main + if update { 1 } else { 2 }, &mut out, false);
+            self.target.set(false);
+            let next = next?;
             let from = if update { self.find(next, hi, &["FROM"]) } else { Some(next).filter(|&n| self.is(n, "USING")) };
             if let Some(from) = from {
                 let end = self.find(from + 1, hi, &["WHERE", "RETURNING"]).unwrap_or(hi);
@@ -626,7 +682,9 @@ impl<'a> Reader<'a> {
             all.retain(|r| r.start < own.start);
             return all;
         }
-        all.retain(|r| r.start < at);
+        // In the parentheses of a join, those in them: `(a JOIN b ON …)`.
+        let to = if self.kind(at) == Some(Kind::Open) { self.t[at].mate } else { at };
+        all.retain(|r| r.start < to);
         all
     }
 
@@ -642,6 +700,7 @@ impl<'a> Reader<'a> {
         let columns = (self.columns_of)(&alias);
         let table = Some(alias.clone());
         self.names.borrow_mut().extend(start..=i);
+        self.stored.borrow_mut().extend(start..=i);
         if self.is(i + 1, "AS") {
             alias = self.name(i + 2)?;
             self.names.borrow_mut().insert(i + 2);
@@ -729,7 +788,8 @@ impl<'a> Reader<'a> {
                 name = self.name(i)?;
             }
             i += 1;
-            self.names.borrow_mut().extend(first..i);
+            let name_end = i;
+            self.names.borrow_mut().extend(first..name_end);
             if self.paren(i) {
                 r.function = true;
                 let arrays = if name == "unnest" { self.split(i + 1, self.t[i].mate).len() } else { 1 };
@@ -750,12 +810,13 @@ impl<'a> Reader<'a> {
                 if self.kind(i) == Some(Kind::Star) {
                     i += 1;
                 }
-                let with = if schema.is_none() { self.with_query(&name, start) } else { None };
+                let with = if schema.is_none() && !self.target.take() { self.with_query(&name, start) } else { None };
                 r.columns = match (schema.as_deref(), with) {
                     (Some("information_schema" | "pg_catalog"), _) => None,
                     (_, Some(columns)) => columns,
                     (_, None) => {
                         r.table = Some(name.clone());
+                        self.stored.borrow_mut().extend(first..name_end);
                         (self.columns_of)(&name)
                     }
                 };
@@ -1377,7 +1438,22 @@ fn may_have_one(sql: &str) -> bool {
 /// Whether `count(x)`, `x IS NULL` or `x IS NOT NULL` may be of a relation's
 /// row: `x` stands elsewhere in the text as a relation's name does.
 fn tests_a_row(b: &[u8]) -> bool {
+    /// Of a text that tests more names than this each is read for itself.
+    const MOST: usize = 64;
     let blank = |i: usize| b.get(i).is_some_and(u8::is_ascii_whitespace);
+    // The names looked for already: each is looked for in the whole text.
+    let mut met: Vec<&[u8]> = Vec::new();
+    let mut may_be = |at: usize, end: usize| -> bool {
+        let name = &b[at..end];
+        if met.contains(&name) {
+            return false;
+        }
+        if met.len() == MOST {
+            return true;
+        }
+        met.push(name);
+        names_a_relation(b, at, end)
+    };
     for open in memchr::memchr_iter(b'(', b) {
         if open < 5 || !b[open - 5..open].eq_ignore_ascii_case(b"count") {
             continue;
@@ -1401,7 +1477,7 @@ fn tests_a_row(b: &[u8]) -> bool {
             end = name_end(b, at);
         }
         if b.get(end) == Some(&b'.') || b.get(end) == Some(&b')') || blank(end) {
-            if end > at && names_a_relation(b, at, end) {
+            if end > at && may_be(at, end) {
                 return true;
             }
         }
@@ -1418,7 +1494,7 @@ fn tests_a_row(b: &[u8]) -> bool {
             end -= 2;
         }
         let at = name_start(b, end);
-        if at < end && names_a_relation(b, at, end) {
+        if at < end && may_be(at, end) {
             return true;
         }
     }
@@ -1763,6 +1839,11 @@ mod tests {
         check(
             "SELECT to_json(g) FROM generate_series(1, 2) WITH ORDINALITY AS g(n, o)",
             "SELECT __rdb_record_json('n', g.n, 'o', g.o) AS to_json FROM generate_series(1, 2) WITH ORDINALITY AS g(n, o)",
+        );
+        // The table, in a query of its name.
+        check(
+            "WITH b AS (SELECT * FROM b) SELECT count(b), json_agg(b) FROM b",
+            &format!("WITH b AS (SELECT * FROM b) SELECT count(*), json_agg(__rdb_row_json(1, {B})) FROM b"),
         );
         // One column's row is its value.
         check("SELECT to_json(g) FROM generate_series(1, 2) AS g(n)", "(as written)");
