@@ -106,7 +106,7 @@ pub async fn handle(core: Rc<Core>, stream: TcpStream, shutdown: tokio::sync::wa
     };
     // `max_sessions` counts who is logged in: connections that are not have
     // a limit of their own, and cannot take the customers' places.
-    if shared.sessions.fetch_add(1, Ordering::AcqRel) >= shared.cfg.max_sessions.saturating_add(shared.logins.count().saturating_sub(1)) {
+    if shared.sessions.fetch_add(1, Ordering::AcqRel) >= shared.cfg.max_sessions.saturating_add(shared.logins.among_sessions().saturating_sub(1)) {
         shared.sessions.fetch_sub(1, Ordering::AcqRel);
         return too_many(stream).await;
     }
@@ -278,7 +278,7 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
     // Logged in: a session from here on, if there is still a place for one.
     let probe = gate.probe.take();
     drop(gate);
-    if shared.sessions.load(Ordering::Acquire) > shared.cfg.max_sessions.saturating_add(shared.logins.count()) {
+    if shared.sessions.load(Ordering::Acquire) > shared.cfg.max_sessions.saturating_add(shared.logins.among_sessions()) {
         pg::error(&mut out, "FATAL", "53300", "sorry, too many clients already");
         return pg::write_all(s, &out).await;
     }

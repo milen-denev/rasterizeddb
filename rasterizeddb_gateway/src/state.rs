@@ -418,6 +418,8 @@ impl Proven {
 #[derive(Default)]
 pub struct Logins {
     all: AtomicUsize,
+    /// Those of them at the native port, which are not in `Shared::sessions`.
+    pub(crate) native: AtomicUsize,
     unfinished: Mutex<Unfinished>,
 }
 
@@ -466,6 +468,12 @@ pub struct LoggingIn {
 impl Logins {
     pub fn count(&self) -> usize {
         self.all.load(Ordering::Acquire)
+    }
+
+    /// Those that `Shared::sessions` counts too: what `max_sessions`, which is
+    /// for who is logged in, is raised by.
+    pub fn among_sessions(&self) -> usize {
+        self.count().saturating_sub(self.native.load(Ordering::Acquire))
     }
 
     /// An address as it is counted: an IPv6 client owns a /64 of them.

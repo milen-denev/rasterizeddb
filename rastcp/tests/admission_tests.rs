@@ -76,9 +76,12 @@ async fn a_place_is_held_until_the_login_and_can_be_taken_back() {
     // Who is logged in holds none, and stays.
     let mut clients = Vec::new();
     for _ in 0..3 {
-        while one.held.load(Ordering::SeqCst) > 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        let given_back = async {
+            while one.held.load(Ordering::SeqCst) > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(long, given_back).await.expect("the place is given back");
         let client = TcpClientBuilder::new(&addr).trust(Trust::AcceptAny).build_multiplexed().await.unwrap();
         assert_eq!(client.send(b"hello").await.unwrap(), b"hello");
         clients.push(client);

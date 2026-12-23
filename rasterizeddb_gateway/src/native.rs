@@ -409,11 +409,20 @@ impl ServerAuthenticator for NativeScram {
 /// A connection that has not logged in yet, among those of the PostgreSQL
 /// port (`state::Logins`): so many in all and from one address, and the
 /// oldest ends when its place is needed.
-struct Entering(crate::state::LoggingIn);
+struct Entering {
+    place: crate::state::LoggingIn,
+    shared: Arc<Shared>,
+}
+
+impl Drop for Entering {
+    fn drop(&mut self) {
+        self.shared.logins.native.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 impl rastcp::server::Admitted for Entering {
     fn ended(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
-        Box::pin(self.0.ended())
+        Box::pin(self.place.ended())
     }
 }
 
@@ -423,7 +432,8 @@ impl rastcp::server::Admission for Entrance {
     fn admit(&self, peer: rastcp::net::Peer) -> Option<Box<dyn rastcp::server::Admitted>> {
         let place = crate::state::Logins::enter(&self.0, peer.socket_addr().map(|a| a.ip()))?;
         place.set_silent(true);
-        Some(Box::new(Entering(place)))
+        self.0.logins.native.fetch_add(1, Ordering::AcqRel);
+        Some(Box::new(Entering { place, shared: self.0.clone() }))
     }
 }
 
@@ -1182,7 +1192,8 @@ mod tests {
     fn who_does_not_log_in_has_a_number_for_each_address() {
         use tokio::io::AsyncReadExt;
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        tokio::task::LocalSet::new().block_on(&rt, async {
+        let bounded = |test| async move { tokio::time::timeout(Duration::from_secs(30), test).await.expect("in time") };
+        tokio::task::LocalSet::new().block_on(&rt, bounded(async {
             let mut cfg = crate::config::Config::default();
             cfg.auth = AuthMode::Scram;
             cfg.max_logins_per_address = 2;
@@ -1203,6 +1214,7 @@ mod tests {
             let ended = tokio::time::timeout(Duration::from_secs(5), third.read(&mut [0; 1])).await.expect("closed at once");
             assert!(matches!(ended, Ok(0) | Err(_)));
             assert_eq!(shared.logins.count(), 2);
+            assert_eq!(shared.logins.among_sessions(), 0, "max_sessions of the PostgreSQL port is not raised by them");
             drop(open);
             tokio::time::timeout(Duration::from_secs(5), async {
                 while shared.logins.count() > 0 {
@@ -1211,7 +1223,8 @@ mod tests {
             })
             .await
             .expect("their places are free again");
-        });
+            assert_eq!(shared.logins.native.load(Ordering::Acquire), 0);
+        }));
     }
 
     #[test]
