@@ -782,6 +782,45 @@ pub(super) async fn imported_files(
     Ok(Some(files.into_iter().map(|row| at.iter().map(|i| row.get(*i).cloned()).collect()).collect()))
 }
 
+/// The `SELECT` of the same list, by which a dump with `--inserts` reads it
+/// (the query of its cursor), over its rows; `None` for any other statement.
+#[cfg(feature = "columnar")]
+pub(super) async fn select_imported_files(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Result<Option<String>, String> {
+    use super::declared_partition_statements::crdb;
+    let Some(columns) = listed_columns(stmt, crdb::RESTORED_TABLE) else { return Ok(None) };
+    let Some(rows) = imported_files(database, state, crdb::RESTORED_TABLE, &columns).await? else { return Ok(None) };
+    Ok(Some(rows_as_query(crdb::RESTORED_TABLE, &columns, &rows)))
+}
+
+/// `SELECT a, b FROM ONLY public.name`: its columns.
+#[cfg(feature = "columnar")]
+fn listed_columns(stmt: &str, name: &str) -> Option<Vec<String>> {
+    let list = stmt.trim_end().trim_end_matches(';').trim_end().strip_suffix(name)?.strip_suffix("FROM ONLY public.")?;
+    let list = list.trim_start().strip_prefix("SELECT ")?;
+    Some(list.split(',').map(|c| c.trim().trim_matches('"').to_string()).collect())
+}
+
+/// A query that gives `rows`, columns of the list of files, in its types.
+#[cfg(feature = "columnar")]
+fn rows_as_query(name: &str, columns: &[String], rows: &[Vec<Option<String>>]) -> String {
+    use super::declared_partition_statements::crdb;
+    let ty = |i: usize| crdb::FILES_COLUMNS.iter().find(|(c, _)| columns.get(i).is_some_and(|n| n == c)).map_or("TEXT", |(_, ty)| *ty);
+    let cell = |i: usize, value: Option<&str>| match value {
+        Some(value) => format!("CAST({} AS {})", crate::auth::quote(value), ty(i)),
+        None => format!("CAST(NULL AS {})", ty(i)),
+    };
+    let listed = columns.join(", ");
+    if rows.is_empty() {
+        let nulls: Vec<String> = columns.iter().enumerate().map(|(i, c)| format!("{} AS {c}", cell(i, None))).collect();
+        return format!("SELECT {} WHERE FALSE", nulls.join(", "));
+    }
+    let rows: Vec<String> = rows
+        .iter()
+        .map(|row| format!("({})", row.iter().enumerate().map(|(i, v)| cell(i, v.as_deref())).collect::<Vec<_>>().join(", ")))
+        .collect();
+    format!("SELECT {listed} FROM (VALUES {}) AS {name}({listed})", rows.join(", "))
+}
+
 /// The `LOCK TABLE` of a dump without the table [`list_imported_files`]
 /// lists, which is none to lock; empty when it names no other. `None` for
 /// any other statement.
@@ -2057,6 +2096,23 @@ mod tests {
         assert_eq!(q(&format!("LOCK TABLE public.a, {name} {mode}")).unwrap(), format!("LOCK TABLE public.a {mode}"));
         assert_eq!(q(&format!("LOCK TABLE {name} {mode}")).unwrap(), "");
         assert_eq!(q(&format!("LOCK TABLE {name}_2, public.b {mode}")), None);
+    }
+
+    /// The list of imported files, as a dump with `--inserts` reads it.
+    #[cfg(feature = "columnar")]
+    #[test]
+    fn a_dumps_select_of_the_imported_files_is_their_rows() {
+        let name = "rdb_imported_files";
+        assert_eq!(listed_columns("SELECT id, row_count FROM ONLY public.rdb_imported_files", name).unwrap(), ["id", "row_count"]);
+        assert_eq!(listed_columns("SELECT id FROM ONLY public.my_rdb_imported_files", name), None);
+        assert_eq!(listed_columns("SELECT id FROM rdb_imported_files", name), None);
+        let columns = ["id".to_string(), "row_count".to_string()];
+        let rows = [vec![Some("a'b".to_string()), Some("3".to_string())], vec![Some("c".to_string()), None]];
+        assert_eq!(
+            rows_as_query(name, &columns, &rows),
+            "SELECT id, row_count FROM (VALUES (CAST('a''b' AS TEXT), CAST('3' AS BIGINT)), (CAST('c' AS TEXT), CAST(NULL AS BIGINT))) AS \
+             rdb_imported_files(id, row_count)"
+        );
     }
 
     #[test]

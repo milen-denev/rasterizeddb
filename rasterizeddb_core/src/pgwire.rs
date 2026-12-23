@@ -12585,6 +12585,16 @@ where
         Some(rest) => rest,
         None => stmt,
     };
+    #[cfg(feature = "columnar")]
+    let listed_files = match pg_dump::is_dump_session(state) {
+        true => match Box::pin(pg_dump::select_imported_files(database, state, stmt)).await {
+            Ok(text) => text,
+            Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await,
+        },
+        false => None,
+    };
+    #[cfg(feature = "columnar")]
+    let stmt = listed_files.as_deref().unwrap_or(stmt);
     // `PREPARE`, `EXECUTE`, `DEALLOCATE` (`sql_prepare`): before any
     // rewrite, which would act on a `PREPARE`'s statement as if it ran now.
     if let Some(parsed) = sql_prepare::parse(stmt) {
