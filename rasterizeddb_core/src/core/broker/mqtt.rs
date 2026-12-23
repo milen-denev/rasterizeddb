@@ -50,8 +50,10 @@ use crate::core::listen::{self, Listeners, Sock, SocketSpec};
 const EXCHANGE: &str = "amq.mqtt";
 /// Topic aliases a client may set (CONNACK's Topic Alias Maximum).
 const TOPIC_ALIAS_MAX: u16 = 64;
-/// The largest packet before CONNECT has been accepted.
-const PRE_CONNECT_PACKET: usize = 1 << 20;
+/// The largest packet before CONNECT has been accepted: a will's payload of
+/// the most the protocol takes (64 KB), and as much again for the names, the
+/// password and the properties. Nobody has logged in yet, so no more is kept.
+const PRE_CONNECT_PACKET: usize = 128 << 10;
 const RETAINED: &str = "$mqtt.retained";
 const HDR_QOS: &[u8] = b"mqtt-q";
 const HDR_PROPS: &[u8] = b"mqtt-p";
