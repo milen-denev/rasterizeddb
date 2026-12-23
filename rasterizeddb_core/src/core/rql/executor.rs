@@ -1737,7 +1737,7 @@ async fn answer_of(sql: &str, database: &Arc<Database>, tx: TxId) -> Result<Vec<
     // writes a *different* transaction from the statement they belong to, which
     // then collided with it — "could not serialize access due to concurrent
     // update", from a statement racing only itself.
-    Ok(Box::pin(execute_with_context(purpose, database.clone(), 0, tx)).await)
+    Ok(execute_with_context_boxed(purpose, database.clone(), 0, tx).await)
 }
 
 /// The relation names and aliases the outer `FROM` clause introduces, used to
@@ -5846,12 +5846,12 @@ async fn apply_on_delete(
 
         // Recursion is what makes a cascade that triggers another cascade work,
         // rather than a second mechanism.
-        let response = Box::pin(execute_with_context(
+        let response = execute_with_context_boxed(
             purpose,
             database.clone(),
             depth + 1,
             tx,
-        ))
+        )
         .await;
         if response.first() == Some(&3) {
             let message = String::from_utf8_lossy(&response[1..]).to_string();
@@ -6894,7 +6894,7 @@ async fn apply_on_update(
                 return Err(format!("could not build the action for \"{}\"", fk.name));
             };
             let response =
-                Box::pin(execute_with_context(purpose, database.clone(), depth + 1, tx)).await;
+                execute_with_context_boxed(purpose, database.clone(), depth + 1, tx).await;
             if response.first() == Some(&3) {
                 let message = String::from_utf8_lossy(&response[1..]).to_string();
                 return Err(format!(
@@ -9889,7 +9889,7 @@ async fn constant_select_insert(
     let mut purpose = recognize_query_purpose(&rewritten)
         .ok_or_else(|| "could not parse the rewritten constant INSERT".to_string())?;
     conflict.restore(&mut purpose);
-    Ok(Box::pin(execute_with_context(purpose, database.clone(), depth, tx)).await)
+    Ok(execute_with_context_boxed(purpose, database.clone(), depth, tx).await)
 }
 
 /// The `ON CONFLICT` clause of an `INSERT`, as parsed.
@@ -13244,7 +13244,7 @@ async fn execute_flattened(sql: &str, verb: &str, database: Arc<Database>, depth
     let Some(purpose) = recognize_query_purpose(&flattened) else {
         return Some(ddl_error(&format!("could not parse the {} after subquery substitution", verb)));
     };
-    Some(Box::pin(execute_with_context(purpose, database, depth, tx)).await)
+    Some(execute_with_context_boxed(purpose, database, depth, tx).await)
 }
 
 /// Whether an `UPDATE` or a `DELETE` reads before it writes, so its attempt
@@ -13396,7 +13396,7 @@ async fn run_per_row_write(
     // the join read it; a row changed since is a conflict, and the statement
     // runs again.
     let run = |purpose: QueryPurpose| {
-        let write = Box::pin(execute_with_context(purpose, database.clone(), depth, tx));
+        let write = execute_with_context_boxed(purpose, database.clone(), depth, tx);
         if as_joined {
             futures::future::Either::Left(write)
         } else {
@@ -14074,7 +14074,7 @@ async fn apply_conflict_update(
     // (`execute_partitioned_update`), as PostgreSQL refuses it; statements
     // its foreign-key actions run, one level down, are not marked.
     CONFLICT_UPDATE_DEPTH
-        .scope(depth, Box::pin(execute_with_context(purpose, database.clone(), depth, tx)))
+        .scope(depth, execute_with_context_boxed(purpose, database.clone(), depth, tx))
         .await
 }
 
@@ -14857,12 +14857,12 @@ async fn execute_ledger_statement(sql: &str, database: &Arc<Database>, depth: us
     for insert in &reply.inserts {
         let purpose = crate::core::rql::lexer_s1::recognize_query_purpose(insert)
             .ok_or_else(|| "XX000: a vault write could not be read back as an INSERT".to_string())?;
-        let result = crate::core::ledger_hooks::as_vault_write(Box::pin(execute_with_context(
+        let result = crate::core::ledger_hooks::as_vault_write(execute_with_context_boxed(
             purpose,
             database.clone(),
             depth + 1,
             tx,
-        )))
+        ))
         .await;
         if result.first() == Some(&3) {
             return Err(String::from_utf8_lossy(&result[1..]).into_owned());
@@ -15038,7 +15038,7 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
         let Some(purpose) = recognize_query_purpose(&delete) else {
             return ddl_error(&format!("could not empty \"{table}\""));
         };
-        let emptied = Box::pin(execute_with_context(purpose, database.clone(), depth + 1, tx));
+        let emptied = execute_with_context_boxed(purpose, database.clone(), depth + 1, tx);
         // In a shard's Raft group a column-only table's rows are not sent
         // one by one: the statement is, noted below.
         #[cfg(feature = "sharding_raft")]
@@ -17613,7 +17613,7 @@ async fn insert_from_select(
         ));
     };
     conflict.restore(&mut purpose);
-    Some(Box::pin(execute_with_context(purpose, database.clone(), depth, tx)).await)
+    Some(execute_with_context_boxed(purpose, database.clone(), depth, tx).await)
 }
 
 /// PostgreSQL's 42601 for an `INSERT … VALUES` into a table with `schema`
@@ -29722,12 +29722,12 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
                     crate::core::rql::conflict_wait::Met::default(),
                 ),
                 purpose if !retryable => (
-                    std::panic::AssertUnwindSafe(Box::pin(execute_with_context(
+                    std::panic::AssertUnwindSafe(execute_with_context_boxed(
                         purpose,
                         database.clone(),
                         0,
                         tx,
-                    )))
+                    ))
                     .catch_unwind()
                     .await,
                     crate::core::rql::conflict_wait::Met::default(),
@@ -30679,6 +30679,19 @@ pub async fn execute_with_context(
     execute_with_need(query, database, depth, tx, SubqueryNeed::All).await
 }
 
+/// [`execute_with_context`] for a statement run inside another. Boxed, so the
+/// dispatch's future does not hold itself, and of an erased type, so a caller's
+/// proof that its future is `Send` ends here and not at the compiler's
+/// recursion limit.
+pub(crate) fn execute_with_context_boxed(
+    query: QueryPurpose,
+    database: Arc<Database>,
+    depth: usize,
+    tx: TxId,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send>> {
+    Box::pin(execute_with_context(query, database, depth, tx))
+}
+
 /// How much of a `SELECT`'s result its caller will look at.
 ///
 /// A subquery is often asked a narrower question than "every row": `EXISTS`
@@ -31025,7 +31038,7 @@ async fn insert_row_resolved(
         let Some(rewritten) = recognize_query_purpose(&sql) else {
             return ddl_error("could not parse the statement after JSON mapping");
         };
-        return Box::pin(execute_with_context(rewritten, database.clone(), depth, tx))
+        return execute_with_context_boxed(rewritten, database.clone(), depth, tx)
             .await;
     }
 
@@ -32074,7 +32087,7 @@ async fn execute_with_need_inner(
             // supplied below.
             match canonical_insert_column_list(row_data, target.as_ref().map(|t| t.schema())) {
                 Some(Ok(purpose)) => {
-                    return Box::pin(execute_with_context(purpose, database.clone(), depth, tx)).await;
+                    return execute_with_context_boxed(purpose, database.clone(), depth, tx).await;
                 }
                 Some(Err(e)) => return ddl_error(&e),
                 None => {}
@@ -32126,7 +32139,7 @@ async fn execute_with_need_inner(
             // never in this frame's future.
             match supply_insert_column_list(row_data, target.as_ref().map(|t| t.schema())) {
                 Some(Ok(purpose)) => {
-                    return Box::pin(execute_with_context(purpose, database.clone(), depth, tx))
+                    return execute_with_context_boxed(purpose, database.clone(), depth, tx)
                         .await;
                 }
                 Some(Err(e)) => return ddl_error(&e),
@@ -32200,7 +32213,7 @@ async fn execute_with_need_inner(
                     }
                     Some(Ok(WriteWhere::Plain(rewritten))) => {
                         return match recognize_query_purpose(&rewritten) {
-                            Some(purpose) => Box::pin(execute_with_context(purpose, database.clone(), depth, tx)).await,
+                            Some(purpose) => execute_with_context_boxed(purpose, database.clone(), depth, tx).await,
                             None => ddl_error("a correlated IN in UPDATE could not be read"),
                         };
                     }
@@ -32445,12 +32458,12 @@ async fn execute_with_need_inner(
                         let Some(rewritten) = recognize_query_purpose(&rewritten_sql) else {
                             return ddl_error("could not parse the statement after JSON mapping");
                         };
-                        return Box::pin(execute_with_context(
+                        return execute_with_context_boxed(
                             rewritten,
                             database.clone(),
                             depth,
                             tx,
-                        ))
+                        )
                         .await;
                     }
                     Ok(None) => {}
@@ -32920,7 +32933,7 @@ async fn execute_with_need_inner(
                     }
                     Some(Ok(WriteWhere::Plain(rewritten))) => {
                         return match recognize_query_purpose(&rewritten) {
-                            Some(purpose) => Box::pin(execute_with_context(purpose, database.clone(), depth, tx)).await,
+                            Some(purpose) => execute_with_context_boxed(purpose, database.clone(), depth, tx).await,
                             None => ddl_error("a correlated IN in DELETE could not be read"),
                         };
                     }
@@ -36001,7 +36014,7 @@ mod future_size_tests {
             let parse = t.elapsed() / n;
             let t = std::time::Instant::now();
             for _ in 0..n {
-                let f = Box::pin(execute_with_context(parsed(), database.clone(), 0, tx));
+                let f = execute_with_context_boxed(parsed(), database.clone(), 0, tx);
                 std::hint::black_box(&f);
                 drop(f);
             }

@@ -303,6 +303,13 @@ async fn a_statement_ended_while_it_reads_its_text_leaves_no_half() {
         let work = crate::core::stack_limit::caught(Box::pin(exec(&db, sql)));
         ending_at(at, STATEMENT_CANCEL.scope(signal, work)).await
     };
+    // A column added and taken back stays in the header as a dropped one.
+    let live = |db: &Database| {
+        let all = fingerprint(db, "wide");
+        let (fields, rest) = all.split_once("]\n").expect("the fields come first");
+        let fields: Vec<String> = fields.split(", ").filter(|f| !f.ends_with(":dead\"")).map(str::to_string).collect();
+        (fields, rest.to_string())
+    };
     let mut ended = [0, 0];
     for (kind, ended) in ended.iter_mut().enumerate() {
         for step in 0.. {
@@ -316,21 +323,21 @@ async fn a_statement_ended_while_it_reads_its_text_leaves_no_half() {
                 }
                 _ => format!("CREATE TABLE twin AS SELECT id, t FROM wide WHERE t = '{long}'"),
             };
-            let was = fingerprint(&db, "wide");
+            let was = live(&db);
             let (out, reached) = stopped(1 << step, &sql).await;
             assert_eq!(rows("wide").await, 3, "read {}: {out:?}", 1 << step);
             match out {
                 Err(e) => {
                     assert!(reached, "{e}");
                     *ended += 1;
-                    assert_eq!(fingerprint(&db, "wide"), was, "read {}: {e}", 1 << step);
+                    assert_eq!(live(&db), was, "read {}: {e}", 1 << step);
                     assert!(!db.has_table("twin"), "read {}: a table was left: {e}", 1 << step);
                 }
                 Ok(_) if kind == 1 => {
                     assert_eq!(rows("twin").await, 3);
                     exec(&db, "DROP TABLE twin").await.unwrap();
                 }
-                Ok(_) => assert_ne!(fingerprint(&db, "wide"), was),
+                Ok(_) => assert_ne!(live(&db), was),
             }
             if !reached {
                 break;

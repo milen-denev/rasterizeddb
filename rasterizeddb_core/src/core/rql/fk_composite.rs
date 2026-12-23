@@ -708,7 +708,7 @@ async fn run_action(
     let Some(purpose) = recognize_query_purpose(statement) else {
         return Err(format!("could not build the action for \"{}\"", fk.name));
     };
-    let response = Box::pin(execute_with_context(purpose, database.clone(), depth + 1, tx)).await;
+    let response = execute_with_context_boxed(purpose, database.clone(), depth + 1, tx).await;
     if response.first() == Some(&3) {
         let message = String::from_utf8_lossy(&response[1..]).to_string();
         return Err(format!("foreign key \"{}\" action on \"{}\" failed: {}", fk.name, child_table, message));
