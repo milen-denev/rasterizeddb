@@ -4569,7 +4569,7 @@ async fn materialize_derived_inner(
     }
     // A grouped query sorted by what it does not select, as at the top level
     // (`distinct_on::rewrite_grouped_order`).
-    if let Some(rewritten) = crate::core::rql::distinct_on::rewrite_grouped_order(&current) {
+    if let Some(rewritten) = crate::core::rql::distinct_on::rewrite_grouped_order_in(&current, database) {
         current = rewritten;
         found_any = true;
     }

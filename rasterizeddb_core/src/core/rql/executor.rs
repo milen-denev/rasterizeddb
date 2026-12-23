@@ -1144,7 +1144,7 @@ async fn run_subquery_scaled(
     // A grouped query sorted by what it does not select is one over a derived
     // table first, as at the top level: `(SELECT k FROM t GROUP BY k ORDER BY
     // sum(n) DESC LIMIT 1)`.
-    let ordered = crate::core::rql::distinct_on::rewrite_grouped_order(sql);
+    let ordered = crate::core::rql::distinct_on::rewrite_grouped_order_in(sql, database);
     let sql = ordered.as_deref().unwrap_or(sql);
     if crate::core::rql::cte::next_derived_table(sql).is_some()
         || crate::core::rql::table_functions::next_item(sql).is_some()

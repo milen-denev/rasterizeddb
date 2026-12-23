@@ -7454,7 +7454,7 @@ pub(crate) async fn describe_query(
     let stmt = join_on.as_deref().unwrap_or(stmt);
     let distinct_on = crate::core::rql::distinct_on::rewrite_statement(stmt);
     let stmt = distinct_on.as_deref().unwrap_or(stmt);
-    let grouped_order = crate::core::rql::distinct_on::rewrite_grouped_order(stmt);
+    let grouped_order = crate::core::rql::distinct_on::rewrite_grouped_order_in(stmt, database);
     let stmt = grouped_order.as_deref().unwrap_or(stmt);
     // A `WITH` prefix is stripped and the statement it introduces is described
     // instead — but the outer query usually reads a CTE *as its source
@@ -12238,7 +12238,7 @@ fn relational_rewrites(sql: &str, database: &Database) -> Result<Option<String>,
     take(&mut stmt, distinct_on);
     // A grouped query sorted by an aggregate or a key that is no select
     // item, over a derived table that computes it (same module).
-    let grouped_order = crate::core::rql::distinct_on::rewrite_grouped_order(&stmt);
+    let grouped_order = crate::core::rql::distinct_on::rewrite_grouped_order_in(&stmt, database);
     take(&mut stmt, grouped_order);
     Ok(match stmt {
         Cow::Owned(text) => Some(text),
@@ -16207,7 +16207,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     {
         return "42P20";
     }
-    if has("filter is not implemented for non-aggregate window functions") {
+    if has("is not implemented for non-aggregate window functions") || has("distinct is not implemented for window functions") {
         return "0A000";
     }
     // `array_subscript_error`: inner arrays of different shapes.

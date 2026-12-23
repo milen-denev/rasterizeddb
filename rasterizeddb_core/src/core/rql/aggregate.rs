@@ -1198,7 +1198,7 @@ pub fn resolve_order_label(token: &str, items: &[SelectItem], position_of: &dyn 
                         if *f == func
                             && *d == distinct
                             && same_arg(arg)
-                            && casts_keep_order(expr, func, &func.result_type(arg.as_ref().map(|a| &a.db_type))) =>
+                            && casts_keep_order(expr, func, arg.as_ref()) =>
                     {
                         call
                     }
@@ -1262,23 +1262,37 @@ fn same_order(written: Option<&str>, keys: &[AggOrderKey]) -> bool {
         })
 }
 
-/// Whether `expr` is casts around the one aggregate it reads, of a value of
-/// type `value`, that sort as the value does. A number's text does not (`10`
-/// is before `9`), and an average as an integer makes groups equal.
-fn casts_keep_order(expr: &crate::core::rql::expr::Expr, func: AggFunc, value: &DbType) -> bool {
+/// Whether `expr` is casts around the one aggregate it reads, `func` of
+/// `arg`, that sort as the aggregate does. A number's text does not (`10` is
+/// before `9`), and a cast that rounds makes groups equal: of whole numbers
+/// `bigint` and `numeric(p, s)` keep the order, of a numeric with a fraction
+/// only a `numeric(p, s)` with the column's places.
+fn casts_keep_order(expr: &crate::core::rql::expr::Expr, func: AggFunc, arg: Option<&SchemaField>) -> bool {
     use crate::core::rql::expr::Expr;
+    let value = func.result_type(arg.map(|a| &a.db_type));
     let number = |ty: &DbType| {
         matches!(ty, DbType::I16 | DbType::I32 | DbType::I64 | DbType::F32 | DbType::F64 | DbType::DECIMAL)
     };
-    let exact = matches!(func, AggFunc::Sum | AggFunc::Count | AggFunc::Min | AggFunc::Max);
+    // The places the value has; `None` when they are not known.
+    let places = match (func, arg) {
+        (AggFunc::Count, _) => Some(0),
+        (AggFunc::Sum | AggFunc::Min | AggFunc::Max, Some(field)) => match field.db_type {
+            DbType::I16 | DbType::I32 | DbType::I64 => Some(0),
+            DbType::DECIMAL => field.scale,
+            _ => None,
+        },
+        _ => None,
+    };
     let mut at = expr;
     loop {
         at = match at {
             Expr::Column(_) => return true,
-            Expr::NumericCast { value: inner, .. } if number(value) && exact => &**inner,
+            Expr::NumericCast { value: inner, scale, .. } if places.is_some_and(|p| p <= *scale) => &**inner,
             Expr::Cast(inner, ty)
-                if number(value) && (matches!(ty, DbType::DECIMAL | DbType::F64) || exact && number(ty))
-                    || *ty == *value
+                if number(&value)
+                    && (matches!(ty, DbType::DECIMAL | DbType::F64)
+                        || places == Some(0) && matches!(ty, DbType::I16 | DbType::I32 | DbType::I64))
+                    || *ty == value
                     || *ty == DbType::STRING && matches!(value, DbType::DATETIME | DbType::DATE) =>
             {
                 &**inner
@@ -5930,6 +5944,9 @@ fn aggregate_output(
     // see `value_codec::decimal_cell_with_scale`. A column has one scale and
     // could only ever print one of them.
     if func == AggFunc::Avg && ty == DbType::DECIMAL {
+        // `avg(DISTINCT v)`: of the values it kept.
+        let distinct = acc.resolve();
+        let acc = distinct.as_ref().unwrap_or(acc);
         if let Acc::ExactSum { .. } = acc {
             return Ok(match acc.pg_avg()? {
                 Some((v, scale)) => (
