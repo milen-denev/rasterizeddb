@@ -345,6 +345,10 @@ pub(super) async fn assign(
     old: Option<&Values>,
     vars: &mut Vars,
 ) -> io::Result<Result<(), Failure>> {
+    if let Some(at) = triggers::subscripts_at(target) {
+        let (name, subscripts) = (&target[..at], &target[at..]);
+        return assign_element(database, state, ctx, (name, subscripts), expr, new, old, vars).await;
+    }
     if is_row(vars, target) {
         return assign_whole(database, state, ctx, target, expr, new.as_ref(), old, vars).await;
     }
@@ -383,6 +387,69 @@ pub(super) async fn assign(
             Ok(())
         }
         Err(e) => Err(e),
+    })
+}
+
+/// `a[1] := expr`, `js['k'] := expr`: an element of a variable, of a row's
+/// field or of a `jsonb` column of `NEW`.
+#[allow(clippy::too_many_arguments)]
+async fn assign_element(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    ctx: &Context<'_>,
+    (name, subscripts): (&str, &str),
+    expr: &str,
+    new: &mut Option<Values>,
+    old: Option<&Values>,
+    vars: &mut Vars,
+) -> io::Result<Result<(), Failure>> {
+    use crate::core::rql::subscript_assignments as elements;
+    let refused = |(code, message): (&'static str, String)| Ok(Err((code.to_string(), message)));
+    let of_a_row = name.split_once('.').is_some_and(|(row, _)| is_row(vars, row));
+    let column = name.strip_prefix("new.").filter(|_| !of_a_row && !ctx.function);
+    let (place, ty, held) = match column {
+        Some(column) => {
+            let column = column.trim_matches('"');
+            let held = new.as_ref().and_then(|row| row.iter().find(|(name, _)| same_column(name, column)));
+            let ty = field(ctx.fields, column).and_then(cast_of);
+            let (Some((_, held)), Some(ty)) = (held, ty) else {
+                return Ok(Err(("0A000".into(), format!("assigning an element of {name} is not supported"))));
+            };
+            (None, ty.to_string(), held.clone())
+        }
+        None => match place_of(vars, name) {
+            Ok(at) => (Some(at), vars[at].1.clone(), vars[at].2.clone()),
+            Err(e) => return Ok(Err(e)),
+        },
+    };
+    let element = match elements::element_type(&ty) {
+        Ok(element) if elements::is_slice(subscripts) && ty != "jsonb" => format!("{element}[]"),
+        Ok(element) => element.to_string(),
+        Err(e) => return refused(e),
+    };
+    let value = match value_as(database, state, ctx, expr, &element, new.as_ref(), old, vars).await? {
+        Ok(value) => value,
+        Err(e) => return Ok(Err(e)),
+    };
+    let subscripts = match substitute(subscripts, ctx, new.as_ref(), old, vars) {
+        Ok(text) => text,
+        Err(e) => return Ok(Err(e)),
+    };
+    let call = match elements::of_variable(&ty, &subscripts, &literal(&value, None)) {
+        Ok(call) => call.replacen(elements::OLD_VALUE, &literal(&held, Some(&ty)), 1),
+        Err(e) => return refused(e),
+    };
+    let made = match Box::pin(value_of(database, state, &call)).await? {
+        Ok(made) => made,
+        Err(e) => return Ok(Err(e)),
+    };
+    Ok(match (place, column) {
+        (None, Some(column)) => set_new(ctx, new, column, made),
+        (Some(at), _) => {
+            set(vars, at, made);
+            Ok(())
+        }
+        (None, None) => Ok(()),
     })
 }
 

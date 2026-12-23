@@ -807,6 +807,31 @@ async fn a_plpgsql_variable_holds_a_row() {
     everywhere("expression_shape_plpgsql_rows", PLPGSQL_ROWS, PLPGSQL_ROWS_REFUSED, &[]).await;
 }
 
+const ELEMENTS: &[Answer] = &[
+    ("CREATE FUNCTION e1() RETURNS text LANGUAGE plpgsql AS $$ DECLARE a int[]; i int := 2; o text; BEGIN a[1] := 5; a[i + 1] := 7.6; o := a::text; a[1:2] := ARRAY[8, 9]; o := o || a::text; a[i] := NULL; RETURN o || a::text || a[1]; END $$", ""),
+    ("SELECT e1()", "{5,NULL,8}{8,9,8}{8,NULL,8}8"),
+    (r#"CREATE FUNCTION e2() RETURNS jsonb LANGUAGE plpgsql AS $$ DECLARE j jsonb := '{"k":1}'; BEGIN j['k'] := '"z"'; j['Big']['x'] := to_jsonb(3); j['n'] := 5; RETURN j; END $$"#, ""),
+    ("SELECT e2()", r#"{"k": "z", "n": 5, "Big": {"x": 3}}"#),
+    ("CREATE FUNCTION e3(n int) RETURNS text LANGUAGE plpgsql AS $$ DECLARE t text[] := '{}'; r t%ROWTYPE; BEGIN FOR i IN 1..n LOOP t[i] := 'v' || i || ''''; END LOOP; r.arr[1] := 4; r.js['a'] := 'true'; RETURN array_to_string(t, ',') || r.arr::text || r.js::text; END $$", ""),
+    ("SELECT e3(3)", r#"v1',v2',v3'{4}{"a": true}"#),
+    ("CREATE TABLE je (id int, js jsonb)", ""),
+    ("CREATE FUNCTION et() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.js['by'] := to_jsonb('me'::text); RETURN NEW; END $$", ""),
+    ("CREATE TRIGGER et BEFORE INSERT ON je FOR EACH ROW EXECUTE FUNCTION et()", ""),
+    ("INSERT INTO je VALUES (1, '{}'), (2, NULL)", ""),
+    ("SELECT * FROM je ORDER BY id", r#"1|{"by": "me"} / 2|{"by": "me"}"#),
+];
+const ELEMENTS_REFUSED: &[Refusal] = &[
+    ("DO $$ DECLARE a int[]; BEGIN a[1] := 'x'; END $$", "22P02", "invalid input syntax for type integer"),
+    ("DO $$ DECLARE a int; BEGIN a[1] := 5; END $$", "42804", "cannot subscript type integer because it does not support subscripting"),
+    ("DO $$ DECLARE a int[]; BEGIN a[NULL] := 5; END $$", "22004", "array subscript in assignment must not be null"),
+    ("DO $$ BEGIN b[3] := 5; END $$", "42601", r#""b" is not a known variable"#),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plpgsql_assignment_sets_an_element() {
+    everywhere("expression_shape_plpgsql_elements", ELEMENTS, ELEMENTS_REFUSED, &[]).await;
+}
+
 const RETURNED: &[Answer] = &[
     ("CREATE FUNCTION q1(k int) RETURNS TABLE(tid int, label text) LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT t.id, t.b FROM t WHERE t.id <= k ORDER BY t.id; RETURN QUERY EXECUTE 'SELECT id, w FROM u WHERE id = $1' USING k; END $$", ""),
     ("SELECT * FROM q1(2)", r#"1|x / 2|y, "q" / 2|q"#),

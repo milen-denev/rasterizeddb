@@ -62,6 +62,60 @@ pub(crate) fn rewrite_in(database: &Database, sql: &str) -> Result<Option<String
     })
 }
 
+/// Stands for the old value in what [`of_variable`] answers, once.
+pub(crate) const OLD_VALUE: &str = "__rdb_held";
+
+/// The type an element of a variable of type `ty` is assigned as; an error
+/// for a type that has none.
+pub(crate) fn element_type(ty: &str) -> Result<&str, Refusal> {
+    match ty.strip_suffix("[]") {
+        _ if ty == "jsonb" => Ok("jsonb"),
+        // One with a length is kept as text: a cast would cut it short.
+        Some(element) if element.starts_with("character") || element.starts_with("varchar") => Ok("text"),
+        Some(element) if crate::core::rql::expr::cast_target(element).is_some() => Ok(element),
+        Some(_) => Ok("text"),
+        None => {
+            let name = crate::core::rql::expr::cast_target(ty).map_or(ty, |t| crate::core::value_codec::pg_input_type_name(&t));
+            Err(("42804", format!("cannot subscript type {name} because it does not support subscripting")))
+        }
+    }
+}
+
+/// The new value of a PL/pgSQL variable of type `ty` whose element at
+/// `subscripts` (`[1]`, `['a']['b']`) is assigned `value`, a constant as
+/// written: an expression over [`OLD_VALUE`].
+pub(crate) fn of_variable(ty: &str, subscripts: &str, value: &str) -> Result<String, Refusal> {
+    let element = element_type(ty)?;
+    let target = if ty == "jsonb" { Target::Document } else { Target::Array(element.to_string()) };
+    let written = format!("UPDATE v SET {OLD_VALUE}{subscripts} = {value}");
+    let syntax = || ("42601", format!("syntax error in the subscript {subscripts}"));
+    let call = rewrite(&written, &|_: &str, _: &str| Some(Ok(target.clone())))?.ok_or_else(syntax)?;
+    let prefix = format!("UPDATE v SET {OLD_VALUE} = ");
+    call.strip_prefix(prefix.as_str()).map(str::to_string).ok_or_else(syntax)
+}
+
+/// Whether `subscripts` has a slice in it, `[1:2]`: it is assigned an array.
+pub(crate) fn is_slice(subscripts: &str) -> bool {
+    let bytes = subscripts.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'[' | b'(' => depth += 1,
+            b']' | b')' => depth = depth.saturating_sub(1),
+            b':' if bytes.get(i + 1) == Some(&b':') => i += 1,
+            b':' if depth == 1 => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 /// One `SET` list's assignments to elements of one column.
 struct Assigned {
     column: String,
@@ -297,6 +351,17 @@ mod tests {
             "INSERT INTO t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET js['k'] = '1'",
             "INSERT INTO t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET js = __rdb_jsonb_assign(t.js, 'js', '1'::jsonb, 'k')",
         );
+    }
+
+    #[test]
+    fn an_element_of_a_variable_is_assigned() {
+        let made = |ty: &str, subscripts: &str, value: &str| super::of_variable(ty, subscripts, value).unwrap();
+        assert_eq!(made("integer[]", "[i + 1]", "'5'"), "__rdb_array_assign(__rdb_held, ('5')::integer, i + 1)");
+        assert_eq!(made("jsonb", "['Big']['x']", "'2'"), "__rdb_jsonb_assign(__rdb_held, '__rdb_held', '2'::jsonb, 'Big', 'x')");
+        assert_eq!(made("text[]", "[1:2]", "'{a,b}'"), "__rdb_array_assign_slice(__rdb_held, ('{a,b}')::text[], true, 1, true, 2)");
+        assert_eq!(super::of_variable("integer", "[1]", "'5'").unwrap_err().0, "42804");
+        assert!(super::is_slice("[1:2]") && super::is_slice("[:]"));
+        assert!(!super::is_slice("['a:b'][x::int]"));
     }
 
     #[test]

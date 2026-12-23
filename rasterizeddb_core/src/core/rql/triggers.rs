@@ -1265,12 +1265,30 @@ fn assignment(item: &str) -> Result<PlStmt, Refusal> {
         Some(at) => (at, 2),
         None => (item.find('=').ok_or_else(|| ("42601", format!("syntax error in PL/pgSQL: {item}")))?, 1),
     };
-    let target = item[..at].trim().to_ascii_lowercase();
+    // (`js['Key'] := 1`: what a subscript holds is an expression.)
+    let written = item[..at].trim();
+    let name = subscripts_at(written).unwrap_or(written.len());
+    let subscripts = &written[name..];
+    let target = written[..name].trim_end().to_ascii_lowercase();
     // (A quoted column's name may hold a space: `NEW."a b" := 1`.)
     if target.is_empty() || target.split('"').step_by(2).any(|part| part.contains(' ')) {
         return Err(("42601", format!("syntax error in PL/pgSQL: {item}")));
     }
-    Ok(PlStmt::Assign { target, expr: item[at + len..].trim().to_string() })
+    Ok(PlStmt::Assign { target: format!("{target}{subscripts}"), expr: item[at + len..].trim().to_string() })
+}
+
+/// Where the subscripts of an assignment's target start: `[1]` in `a[1]`.
+pub(crate) fn subscripts_at(target: &str) -> Option<usize> {
+    let bytes = target.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => return Some(i),
+            b'"' => i = crate::core::sql_scan::quoted_end(bytes, i, b'"').max(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 fn raise(item: &str) -> Result<PlStmt, Refusal> {
