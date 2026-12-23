@@ -134,14 +134,38 @@ pub(super) async fn slots(database: &Database, name: &str) -> u64 {
     }
 }
 
+/// The partitions of `parent` with the rows an automatic interval follows:
+/// none are counted for a table whose interval was given.
 async fn held(database: &Database, parent: &Parent) -> Vec<Held> {
+    let automatic = parent.analytics.as_ref().is_some_and(|o| o.partition_interval.is_none());
     let mut out = Vec::with_capacity(parent.partitions.len());
     for p in &parent.partitions {
         if let Some((from, to)) = stretch(&p.bound) {
-            out.push(Held { from, to, rows: slots(database, &p.name).await });
+            let rows = if automatic { rows_in(database, &p.name).await } else { 0 };
+            out.push(Held { from, to, rows });
         }
     }
     out
+}
+
+/// The rows a partition has written. A column-only one has its rows in row
+/// groups alone: by its row files it was as good as empty, and its table's
+/// partitions grew longer however many rows they held.
+pub(crate) async fn rows_in(database: &Database, name: &str) -> u64 {
+    let in_files = slots(database, name).await;
+    #[cfg(feature = "columnar")]
+    if let Some(crate::core::database::relation::Relation::Plain(table)) = database.relation(name)
+        && table.schema.special.is_column_only()
+    {
+        return match Box::pin(crate::core::columnar::store::figures(&table)).await {
+            Ok(figures) => in_files + figures.rows,
+            Err(e) => {
+                log::warn!("analytics: the rows of {name} were not counted: {e}");
+                in_files
+            }
+        };
+    }
+    in_files
 }
 
 /// The partitions a transaction's statements made beside it, which its
@@ -773,6 +797,12 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, crate::c
             ("rows_outside", I64),
             ("columnar_bytes", I64),
             ("total_bytes", I64),
+            ("column_only_after", STRING),
+            ("partition_by", STRING),
+            ("buckets", I64),
+            ("row_group_size", I64),
+            ("store", STRING),
+            ("store_after", STRING),
         ],
         "pg_rdb_analytics_jobs" => &[
             ("table_name", STRING),
@@ -920,6 +950,12 @@ pub(crate) async fn rows_of(
                     n(outside),
                     n(columnar),
                     n(total),
+                    options.column_only_after.as_deref().map_or(V::N, t),
+                    parent.buckets().and_then(|_| parent.keys.first()).map_or(V::N, |k| t(k)),
+                    parent.buckets().map_or(V::N, |b| n(b as u64)),
+                    options.row_group_size.map_or(V::N, |r| n(r as u64)),
+                    options.store.as_deref().map_or(V::N, t),
+                    options.store_after.as_deref().map_or(V::N, t),
                 ]);
             }
         }

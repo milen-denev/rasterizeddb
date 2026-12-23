@@ -533,3 +533,37 @@ async fn a_continuous_view_is_ready_soon_after_a_start() {
     drop(writer);
     close(db, s, &path);
 }
+
+/// A column-only partition's rows are in its row groups, not in its row
+/// files: the figures and the automatic interval go by them.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_analytics_table_shows_its_settings_and_all_its_rows() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(
+        &db,
+        &mut s,
+        "CREATE ANALYTICS TABLE ax (ts TIMESTAMPTZ NOT NULL, tenant INT, v INT) \
+         WITH (column_only_after = '0', partition_by = 'tenant', partitions = 2, row_group_size = 2048)",
+    )
+    .await;
+    // One value of the key: all in one bucket.
+    ok(&db, &mut s, "INSERT INTO ax SELECT '2026-01-05 00:00+00'::timestamptz + g * interval '1 second', 1, g FROM generate_series(1, 5000) g").await;
+    let names = lines(&db, &mut s, "SELECT partition_name FROM pg_rdb_columnar_partitions WHERE table_name = 'ax'").await;
+    assert!(!names.contains(' '), "{names}");
+    group(&db, &names).await;
+    ok(&db, &mut s, "INSERT INTO ax VALUES ('2026-01-05 12:00+00', 1, 1), ('2026-01-05 12:00+00', 1, 2)").await;
+    assert_eq!(
+        lines(&db, &mut s, "SELECT rows_in_columns + rows_outside, partitions FROM pg_rdb_analytics_tables").await,
+        "5002|1"
+    );
+    assert_eq!(
+        lines(&db, &mut s, "SELECT column_only_after, partition_by, buckets, row_group_size, store, store_after FROM pg_rdb_analytics_tables").await,
+        "0|tenant|2|2048||"
+    );
+    assert!(super::declared_partition_statements::analytics::rows_in(&db, &names).await >= 5002);
+    // A table by time alone has no buckets.
+    ok(&db, &mut s, "CREATE ANALYTICS TABLE ay (d DATE NOT NULL, v INT)").await;
+    let sql = "SELECT partition_by, buckets, row_group_size FROM pg_rdb_analytics_tables WHERE table_name = 'ay'";
+    assert_eq!(lines(&db, &mut s, sql).await, "||");
+}
