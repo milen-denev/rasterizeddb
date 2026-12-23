@@ -1000,6 +1000,10 @@ fn operand_before(text: &str, at: usize) -> Option<usize> {
             while i > 0 && word(bytes[i - 1]) {
                 i -= 1;
             }
+            // A type's length: the operand is what is cast.
+            if text[..i].ends_with("::") {
+                return operand_before(text, i - 2);
+            }
             Some(with_concat_before(text, i))
         }
         b'\'' => {
@@ -1029,6 +1033,10 @@ fn operand_before(text: &str, at: usize) -> Option<usize> {
             while i > 0 && (word(bytes[i - 1]) || bytes[i - 1] == b':') {
                 i -= 1;
             }
+            // `tags[1]::text`, `(CASE … END)::text`: what is cast is no name.
+            if text[i..].starts_with("::") {
+                return operand_before(text, i);
+            }
             Some(with_concat_before(text, i))
         }
         _ => None,
@@ -1052,7 +1060,7 @@ fn operand_after(text: &str, at: usize) -> Option<usize> {
     while i < bytes.len() && bytes[i].is_ascii_whitespace() {
         i += 1;
     }
-    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'"';
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'"' || b >= 0x80;
     match bytes.get(i)? {
         b'\'' => i = crate::core::sql_scan::quoted_end(bytes, i, b'\''),
         b'(' => i = crate::core::sql_scan::matching_close(text, i)? + 1,
