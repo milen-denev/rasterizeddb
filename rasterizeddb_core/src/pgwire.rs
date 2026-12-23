@@ -17014,6 +17014,9 @@ pub(super) async fn end_own_block(
     state: &mut SessionState,
     commit: bool,
 ) -> Result<(), (&'static str, String)> {
+    // The locks its DDL kept go with the block. Left set, the next block's
+    // first DDL was taken for one that keeps its own.
+    state.kept_ddl_locks = false;
     let Some(t) = state.transaction.take() else {
         return Ok(());
     };

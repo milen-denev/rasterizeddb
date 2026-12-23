@@ -899,19 +899,21 @@ impl RowLocks {
             .next()
     }
 
-    /// The transaction in progress that acts for `owner`: itself, or the
-    /// attempt aliased to it. `None` between an autocommit statement's
-    /// attempts. Walks the aliases, so only for a wait or a replay.
+    /// The transaction in progress that acts for `owner`: the one aliased to
+    /// it, or else itself. The alias first: the owner of a statement that
+    /// runs in blocks of its own (a `DO` that commits) is in progress until
+    /// the statement ends, and what it wrote is free at the block's end.
+    /// `None` between an autocommit statement's attempts. Walks the aliases,
+    /// so only for a wait or a replay.
     pub fn acting_for(&self, owner: TxId, is_live: &dyn Fn(TxId) -> bool) -> Option<TxId> {
-        if is_live(owner) {
-            return Some(owner);
+        if self.alias_count.load(Ordering::Acquire) > 0 {
+            let attempts: SmallVec<[TxId; 2]> =
+                self.aliases.iter().filter(|entry| *entry.value() == owner).map(|entry| *entry.key()).collect();
+            if let Some(tx) = attempts.into_iter().find(|tx| is_live(*tx)) {
+                return Some(tx);
+            }
         }
-        if self.alias_count.load(Ordering::Acquire) == 0 {
-            return None;
-        }
-        let attempts: SmallVec<[TxId; 2]> =
-            self.aliases.iter().filter(|entry| *entry.value() == owner).map(|entry| *entry.key()).collect();
-        attempts.into_iter().find(|tx| is_live(*tx))
+        is_live(owner).then_some(owner)
     }
 
     /// Drops `owner`'s marks once nothing acts for it: its attempt was
@@ -1428,6 +1430,20 @@ mod tests {
         assert_eq!(locks.row_writer_on("t", &[1], locker, LIVE), Some(owner));
         locks.forget_ended_marks(owner, DEAD);
         assert_eq!(locks.row_writer_on("t", &[1], locker, LIVE), None);
+    }
+
+    /// Mutation: the owner answered before its alias: a wait for a row a `DO`
+    /// block wrote went on past the block's `COMMIT`, to the statement's end.
+    #[test]
+    fn the_block_acts_for_a_statement_still_in_progress() {
+        let locks = RowLocks::default();
+        let (owner, block) = (10, 11);
+        assert_eq!(locks.acting_for(owner, LIVE), Some(owner), "no block of its own");
+        let _alias = locks.owner_alias(block, LockOwner::block(owner).unwrap());
+        assert_eq!(locks.acting_for(owner, LIVE), Some(block));
+        // The block has committed, and the statement goes on.
+        assert_eq!(locks.acting_for(owner, &|tx| tx == owner), Some(owner));
+        assert_eq!(locks.acting_for(owner, DEAD), None);
     }
 
     const LIVE: &dyn Fn(TxId) -> bool = &|_| true;
