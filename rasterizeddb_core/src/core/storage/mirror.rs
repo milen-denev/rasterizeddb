@@ -462,6 +462,21 @@ impl StorageIO for MirrorStorageProvider {
         }
     }
 
+    /// [`Self::create_new`], with a file that cannot be opened as an error.
+    async fn try_create_new(&self, name: String) -> std::io::Result<Self> {
+        let primary = self.primary.try_create_new(name.clone()).await?;
+        let mut backups = Vec::with_capacity(self.backups.len());
+        for backup in self.backups.iter() {
+            let copy = backup.try_create_new(name.clone()).await?;
+            resync(&primary, &copy, &name).await;
+            backups.push(copy);
+        }
+        Ok(Self {
+            primary: std::sync::Arc::new(primary),
+            backups: Arc::new(backups),
+        })
+    }
+
     #[allow(refining_impl_trait)]
     async fn create_new_at(&self, location: &str, name: String) -> Self {
         // The primary moves; the backup set does not. A backup location is a

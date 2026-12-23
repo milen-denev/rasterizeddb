@@ -856,6 +856,8 @@ pub(crate) struct Model {
     pub database: String,
     pub rels: Vec<Rel>,
     pub roles: Vec<RoleRow>,
+    /// `ALTER DATABASE … SET` values, `param=value`.
+    pub database_config: Vec<String>,
     /// Role memberships, as `pg_auth_members` lists them.
     pub memberships: Vec<MemberRow>,
     /// Every privilege held on a table, view, sequence or routine, the
@@ -1793,6 +1795,11 @@ pub(crate) async fn build_model(
         Vec::new()
     };
     let roles = roles(database, &acl).await;
+    let database_config = acl
+        .iter()
+        .filter(|a| a.relation == crate::auth::ROLE_ATTR_RELATION && a.grantee == crate::auth::DATABASE_SETTINGS)
+        .filter_map(|a| a.privilege.strip_prefix("SET:").map(|p| format!("{}={}", crate::auth::setting_shown(p), a.grantor)))
+        .collect();
     let owner = |relation: &str| {
         crate::core::rql::privileges::owner_of(&acl, relation)
             .and_then(|o| roles.iter().find(|r| r.name == o).map(|r| r.oid))
@@ -2114,6 +2121,7 @@ pub(crate) async fn build_model(
         database: database.name.clone(),
         rels,
         roles,
+        database_config,
         memberships,
         grants,
         column_grants,
@@ -2298,7 +2306,7 @@ async fn roles(database: &Arc<Database>, acl: &[crate::core::rql::privileges::Ac
             "VALID UNTIL" => r.valid_until_us = a.grantor.parse().ok(),
             p => {
                 if let Some(param) = p.strip_prefix("SET:") {
-                    r.config.push(format!("{param}={}", a.grantor));
+                    r.config.push(format!("{}={}", crate::auth::setting_shown(param), a.grantor));
                 }
             }
         }

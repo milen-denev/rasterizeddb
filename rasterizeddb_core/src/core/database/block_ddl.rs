@@ -650,7 +650,6 @@ impl Database {
     /// Whether a block holds every file of plain table `table` aside, its
     /// rows as well as its schema: what a statement does to both is then
     /// undone together. (Its ACCESS EXCLUSIVE makes that block the caller's.)
-    #[cfg(feature = "columnar")]
     pub(crate) fn block_holds_rows(&self, table: &str) -> bool {
         self.block_ddl.iter().any(|entry| {
             entry.value().iter().any(|s| {

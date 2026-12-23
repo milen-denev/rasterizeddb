@@ -2340,14 +2340,26 @@ async fn rebalance_forever(args: &Args, options: &Options) -> std::result::Resul
 /// says commit, rolled back when it says abort, and, with no decision and
 /// older than `--grace` seconds (300), decided abort on the anchor first
 /// (presumed abort), so a late gateway cannot commit it, then rolled back.
-/// `SHOW BACKUPS`' rows.
-type BackupRow = (String, String, String, i64, i64, i64, i64, String);
+/// What is read of a row of `SHOW BACKUPS`: its kind, when it was taken and
+/// its last LSN.
+type BackupRow = (String, String, i64);
+
+/// The rows of `SHOW BACKUPS` on shard `id`. Read by place, not as a tuple of
+/// the whole row: a newer server's rows have columns after these.
+async fn backup_rows(c: &Client, id: ShardId) -> std::result::Result<Vec<BackupRow>, String> {
+    let failed = |e: &dyn std::fmt::Display| format!("shard {id}: SHOW BACKUPS: {e}");
+    let rows = c.run("SHOW BACKUPS").await.map_err(|e| failed(&e))?;
+    let mut out = Vec::new();
+    for r in rows.iter() {
+        out.push((r.get(0).map_err(|e| failed(&e))?, r.get(2).map_err(|e| failed(&e))?, r.get(4).map_err(|e| failed(&e))?));
+    }
+    Ok(out)
+}
 
 /// The newest log flush a shard's archive holds: (its time, RFC 3339, as the
 /// shard's clock wrote it; its last LSN).
 async fn newest_flush(c: &Client, id: ShardId) -> std::result::Result<Option<(String, i64)>, String> {
-    let rows: Vec<BackupRow> = c.fetch_all("SHOW BACKUPS", &[]).await.map_err(|e| format!("shard {id}: SHOW BACKUPS: {e}"))?;
-    Ok(rows.into_iter().find(|r| r.0 == "wal").map(|r| (r.2, r.4)))
+    Ok(backup_rows(c, id).await?.into_iter().find(|r| r.0 == "wal").map(|r| (r.1, r.2)))
 }
 
 async fn cluster_backup(args: &Args, options: &Options) -> std::result::Result<(), String> {
@@ -2739,9 +2751,9 @@ async fn cluster_restore(args: &Args, options: &Options) -> std::result::Result<
     let mut missing = Vec::new();
     for (id, at) in &points {
         let c = connect(&map, *id, options).await?;
-        let rows: Vec<BackupRow> = c.fetch_all("SHOW BACKUPS", &[]).await.map_err(|e| format!("shard {id}: SHOW BACKUPS: {e}"))?;
-        let flushed = rows.iter().any(|r| r.0 == "wal" && r.2 == *at);
-        let snapshot_before = rows.iter().any(|r| r.0 == "snapshot" && r.2.as_str() <= at.as_str());
+        let rows = backup_rows(&c, *id).await?;
+        let flushed = rows.iter().any(|r| r.0 == "wal" && r.1 == *at);
+        let snapshot_before = rows.iter().any(|r| r.0 == "snapshot" && r.1.as_str() <= at.as_str());
         if !flushed || !snapshot_before {
             missing.push(format!(
                 "shard {id}: {}",

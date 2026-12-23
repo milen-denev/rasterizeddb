@@ -1298,6 +1298,10 @@ hash is over the qualified name. The prefix keeps it out of the way of user
 tables, and the hash keeps two columns from colliding when their names truncate
 to the same thing.
 
+**Going back.** `ALTER TABLE t SET (json_storage = inline)` stores every such column of `t` in its rows
+again, as `JSONB`, and drops the shadow tables. The documents are what a query shows before it: what
+was widened to text stays text. It rewrites the table once.
+
 **Where documents may be assigned.** `INSERT`, `UPDATE` and `ALTER TABLE …
 ADD COLUMN … JSONB` all map documents the same way. The `UPDATE` path was added
 after it was found writing the document into the `UUID` column as raw text: the
@@ -1574,10 +1578,23 @@ the native protocol, and the MySQL and SQL Server front ends.
   - `CREATE/ALTER/DROP ROLE|USER` with `LOGIN`, `SUPERUSER`, `CREATEDB`,
     `CREATEROLE`, `BYPASSRLS`, `CONNECTION LIMIT` and `VALID UNTIL`;
     `ALTER ROLE … RENAME TO`.
-  - `ALTER ROLE … SET|RESET` for `statement_timeout`, `lock_timeout`,
-    `statement_memory` and `rdb.shape_change`, the settings a session reads
-    at its start. Other
-    parameters are refused.
+  - `ALTER ROLE … SET|RESET` and `ALTER DATABASE … SET|RESET` for the
+    settings a session applies at its start: `timezone` (`SET TIME ZONE`
+    too), `application_name`, `statement_timeout`, `lock_timeout`,
+    `idle_in_transaction_session_timeout`, `idle_session_timeout`,
+    `default_transaction_isolation`, `default_transaction_read_only`,
+    `synchronous_commit`, `statement_memory` and `rdb.shape_change`. What the
+    client sends wins over the role's value, and the role's over the
+    database's. `RESET` in a session returns to them, and the zone and the
+    application name are reported to the client at login. Other parameters
+    are refused.
+  - `ALTER DATABASE … SET` works in the database it names, for a superuser or
+    a `CREATEROLE` role. A role belongs to one database, so `ALTER ROLE ALL
+    SET` says the same, and `ALTER ROLE … IN DATABASE` is refused.
+    `pg_db_role_setting` lists both. `pg_dump` leaves the database's settings
+    out of a dump.
+  - A client of the native protocol names itself; `application_name` of a
+    role is for the other protocols.
   - A role may change its own password. A `CREATEROLE` role manages roles that
     are not superusers. Only a superuser gives `SUPERUSER` or `BYPASSRLS`.
   - A password given in verifier form (`SCRAM-SHA-256$…`, `md5…`) is stored
@@ -2021,6 +2038,9 @@ Refused by name rather than run in part:
   as PostgreSQL's planner would name it, there are no costs, and `Plan Rows`
   is the table's row count, on scans only and only for a role that may read the
   table. JSON is of type `json`, XML of type `text`; `YAML` is refused (0A000).
+- **Rights to `EXPLAIN`**: a role needs the rights the statement itself needs
+  (42501 otherwise), on tables, columns, views and functions, also without
+  `ANALYZE`, for `EXPLAIN EXECUTE` and `EXPLAIN MERGE` too.
 - **Rename and owner**: `ALTER FUNCTION | PROCEDURE | ROUTINE … RENAME TO |
   OWNER TO | SET SCHEMA public` and `ALTER TRIGGER … RENAME TO`, in a block
   too. An owner may be `CURRENT_USER`, `CURRENT_ROLE` or `SESSION_USER`. The

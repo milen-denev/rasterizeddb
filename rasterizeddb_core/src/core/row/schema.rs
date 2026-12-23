@@ -1145,12 +1145,12 @@ impl TableSchema {
         is_unique: bool,
     ) -> io::Result<()> {
         let mut field_io = schema_io
-            .create_new(format!(
+            .try_create_new(format!(
                 "{}_{}",
                 schema_io.get_name().replace(".db", ""),
                 "FIELDS.db"
             ))
-            .await;
+            .await?;
 
         // `self.fields` is the authority for what this schema already holds:
         // `load` populates it from storage, and each `add_field` appends to it.

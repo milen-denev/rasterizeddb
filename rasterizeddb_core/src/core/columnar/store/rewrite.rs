@@ -618,7 +618,7 @@ pub(super) async fn shorten<S: StorageIO>(table: &Table<S>, can_cut: bool, alway
     let files = files.clone();
     let work = tokio::spawn(async move {
         let _turn = turn;
-        let man = files.create_new(man_name).await;
+        let man = files.try_create_new(man_name).await?;
         if man.get_len().await as usize != len {
             man.truncate(len as u64).await?;
         }

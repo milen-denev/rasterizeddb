@@ -566,6 +566,10 @@ pub(super) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             .iter()
             .filter(|r| !r.config.is_empty())
             .map(|r| vec![V::I(0), V::I(r.oid), V::TA(r.config.clone())])
+            .chain(
+                (!model.database_config.is_empty())
+                    .then(|| vec![V::I(oid_of(&model.database)), V::I(0), V::TA(model.database_config.clone())]),
+            )
             .collect(),
         "pg_shdescription" => {
             model.shared_descriptions.iter().map(|(oid, class, text)| vec![V::I(*oid), V::I(*class), t(text)]).collect()

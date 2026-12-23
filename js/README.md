@@ -261,6 +261,7 @@ const db = connect({
 | `replicas` | read replicas: URLs or configs that inherit this one |
 | `user`, `password` | log in with SCRAM-SHA-256, bound to the TLS session (`tls-exporter`) |
 | `database`, `role` | the database, and the role a trust connection runs as |
+| `applicationName` | what `pg_stat_activity` lists the connections as (in a URL too); `rastcp` by default, and always on servers before 1.2.10 |
 | `tls` | `{ trust: 'system' \| 'ca' \| 'pinned' \| 'any', ca, fingerprints, cert, key, servername }`; TLS 1.3 only |
 | `pool` | `{ max, multiplex, multiplexConnections, multiplexDepth, idleTimeout }` |
 | `bigint` | `'bigint'` (default), `'number'` or `'string'` |

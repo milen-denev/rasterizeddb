@@ -376,6 +376,84 @@ async fn a_copy_refuses_its_own_backup_and_another_databases() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mark_is_restored_from_the_copy() {
+    let mut site = Site::new(|_, _| {}).await;
+    let target = copy_target(&site.s3, "dr");
+    let copied = target.config(site.service.config());
+    site.reconnect(move |c| c.options.copy = Some(target)).await.unwrap();
+    site.service.snapshot_now().await.unwrap();
+    site.note(2).await;
+    site.service.take_mark("before", None).await.expect("mark");
+    site.note(3).await;
+    site.service.archive_wal_barrier().await.expect("archive");
+    site.service.copy_now().await.unwrap();
+
+    // The first bucket is not asked.
+    let first: Vec<(String, Vec<u8>)> = {
+        let mut store = site.s3.store.lock();
+        let gone: Vec<String> = store.objects.keys().filter(|k| !k.starts_with("second/")).cloned().collect();
+        gone.into_iter().map(|k| { let body = store.objects.remove(&k).unwrap(); (k, body) }).collect()
+    };
+    let mark = || RecoveryTarget::Mark("before".to_string());
+    assert_eq!(site.restored(&copied, mark()).await.unwrap(), (400, 2));
+    assert_eq!(site.restored(&copied, RecoveryTarget::Latest).await.unwrap(), (400, 3));
+    site.s3.store.lock().objects.extend(first);
+
+    // Dropping a mark removes no object here, and the copy still follows.
+    assert!(!site.service.copy_is_behind().await);
+    assert!(site.service.drop_mark("before").await.unwrap());
+    assert!(site.service.copy_is_behind().await);
+    site.service.copy_now().await.unwrap();
+    let error = site.restored(&copied, mark()).await.unwrap_err().to_string();
+    assert!(error.contains("no backup mark named"), "{error}");
+    site.end();
+}
+
+/// The columns of `SHOW BACKUPS` that say what a backup is: (`backup_type`,
+/// `stored_bytes`, `restored_bytes`, `sealed`, `in_second_copy`).
+async fn listed(service: &std::sync::Arc<BackupService>) -> Vec<(String, u64, u64, bool, Option<bool>)> {
+    let rows = crate::core::rql::backup_exec::show_rows(service).await;
+    rows.iter()
+        .map(|r| {
+            let bytes = |i: usize| r.columns[i].data.into_slice().to_vec();
+            let number = |i: usize| u64::from_le_bytes(bytes(i).try_into().unwrap());
+            assert_eq!(r.columns.len(), 13);
+            (String::from_utf8(bytes(8)).unwrap(), number(9), number(10), bytes(11)[0] != 0, bytes(12).first().map(|b| *b != 0))
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn show_backups_says_what_each_backup_is_and_whether_the_copy_has_it() {
+    let mut site = Site::new(|_, _| {}).await;
+    site.service.snapshot_now().await.unwrap();
+    assert!(listed(&site.service).await.iter().all(|r| !r.3 && r.4.is_none()), "no second copy is configured");
+    let target = copy_target(&site.s3, "dr");
+    site.reconnect(move |c| c.options.copy = Some(target)).await.unwrap();
+    assert!(listed(&site.service).await.iter().all(|r| r.4 == Some(false)), "the copy is empty");
+    site.service.copy_now().await.unwrap();
+    assert!(listed(&site.service).await.iter().all(|r| r.4 == Some(true)));
+
+    site.note(2).await;
+    site.service.snapshot_now().await.unwrap();
+    let now = listed(&site.service).await;
+    let snapshots: Vec<_> = now.iter().filter(|r| r.0 != "log").collect();
+    assert_eq!(snapshots.len(), 2, "{now:?}");
+    // The newest is first: it stored less than it restores.
+    assert_eq!((snapshots[0].0.as_str(), snapshots[0].4), ("incremental", Some(false)));
+    assert_eq!((snapshots[1].0.as_str(), snapshots[1].4), ("full", Some(true)));
+    assert!(snapshots[0].1 < snapshots[1].1 && snapshots[0].1 < snapshots[0].2, "{now:?}");
+    assert!(now.iter().any(|r| r.0 == "log"));
+
+    // After a restart the copy's own catalogue is asked.
+    site.service.copy_now().await.unwrap();
+    site.reconnect(|_| {}).await.unwrap();
+    assert!(site.service.copy_status().is_none());
+    assert!(listed(&site.service).await.iter().all(|r| r.4 == Some(true)));
+    site.end();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_automatic_copy_follows_each_change() {
     let mut site = Site::new(|_, _| {}).await;
     let mut target = copy_target(&site.s3, "dr");
@@ -576,6 +654,7 @@ mod sealed {
         site.s3.store.lock().writes_left = None;
         let report = site.service.copy_to(&target).await.unwrap();
         assert!(report.verified <= 1 && report.copied > 0, "{report:?}");
+        assert!(listed(&site.service).await.iter().all(|r| r.3), "every backup is sealed");
         assert_sealed(&site, &uri);
         let copied = target.config(site.service.config());
         site.s3.store.lock().objects.retain(|k, _| k.starts_with("second/"));

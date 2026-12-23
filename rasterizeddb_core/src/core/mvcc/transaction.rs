@@ -2345,6 +2345,14 @@ impl TransactionManager {
         self.inner.read().running.is_empty()
     }
 
+    /// How many transactions are running. A savepoint is part of the
+    /// transaction it is in, and a statement's lock owner of the statement,
+    /// so neither is counted.
+    pub fn open_count(&self) -> usize {
+        let inner = self.inner.read();
+        inner.running.iter().filter(|tx| !inner.parent.contains_key(tx) && !inner.owner_only.contains(tx)).count()
+    }
+
     /// The log the status log stages outcomes in: the database root's.
     pub fn status_wal(&self) -> Option<std::sync::Arc<crate::core::wal::Wal>> {
         self.status.wal()

@@ -109,6 +109,30 @@ pub(crate) const ROLE_PREFIX: &[u8] = b"\x01ROLE;";
 /// marked requests (0A000), two statements on one before them.
 pub(crate) const NOTICES_PREFIX: &[u8] = b"\x01NOTICES;";
 
+/// Names the client's application: `\x01APPLICATION;<name>` is what
+/// `pg_stat_activity` and `SHOW application_name` say of the connection until
+/// it sets another. Sent by a client that was given a name, as a setup
+/// request of every connection it opens, after any database selection, and
+/// answered in the simple-query form (`SET`).
+///
+/// A connection that never sent it is listed as [`APPLICATION_NAME`]. A
+/// server without it refuses it without running anything, as with
+/// [`NOTICES_PREFIX`], and the client goes on under that name.
+pub(crate) const APPLICATION_PREFIX: &[u8] = b"\x01APPLICATION;";
+
+/// The longest application name kept, in bytes, as PostgreSQL's.
+const APPLICATION_NAME_LENGTH: usize = 63;
+
+/// An application's name as it is listed: cut to PostgreSQL's length, with
+/// `?` for a control character, which would break a line of a log.
+pub(crate) fn application_shown(name: &str) -> String {
+    let mut end = name.len().min(APPLICATION_NAME_LENGTH);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name[..end].chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+}
+
 /// Asks for a statement's result columns without running it:
 /// `\x01DESCRIBE;<statement>`, the statement with its `$n` placeholders as
 /// written (no values are needed to name columns). Answered in the
@@ -523,9 +547,9 @@ const NEEDS_ITS_OWN: &str = "what this statement sets must outlast it, which nee
      (rastcp/2) connection is shared by many callers. Send it over a rastcp/1 connection, or in one \
      request with the statements it is for";
 
-/// What a native connection is listed under in `pg_stat_activity` until it
-/// sets an `application_name` (`core::database::NativeConnection::activity`).
-const APPLICATION_NAME: &str = "rastcp";
+/// What a native connection is listed under in `pg_stat_activity` when it
+/// gave no name of its own ([`APPLICATION_PREFIX`]), until it sets an `application_name` (`core::database::NativeConnection::activity`).
+pub(crate) const APPLICATION_NAME: &str = "rastcp";
 
 /// What of a session's state outlives the request that made it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -608,6 +632,8 @@ pub(crate) struct NativeSession {
     /// listener, which closes connections outside a block first when it
     /// stops ([`Self::with_mode`]).
     mode: StdArc<AtomicU8>,
+    /// What the client calls itself ([`Self::with_application`]).
+    application: StdArc<std::sync::OnceLock<String>>,
     /// The session's state, made by the first statement that needs one and
     /// let go once nothing of it lasts. A request takes it with `try_lock`.
     state: StdArc<tokio::sync::Mutex<Option<SessionState>>>,
@@ -708,6 +734,7 @@ impl NativeSession {
             fast_path_taken: std::sync::atomic::AtomicU64::new(0),
             multiplexed,
             mode: StdArc::new(AtomicU8::new(0)),
+            application: StdArc::default(),
             state: StdArc::default(),
             catalog: std::sync::OnceLock::new(),
             attached: None,
@@ -734,6 +761,18 @@ impl NativeSession {
     pub(crate) fn with_mode(mut self, mode: StdArc<AtomicU8>) -> Self {
         self.mode = mode;
         self
+    }
+
+    /// Reads the client's name for itself from `application`, which its
+    /// connection fills when the client gives one.
+    pub(crate) fn with_application(mut self, application: StdArc<std::sync::OnceLock<String>>) -> Self {
+        self.application = application;
+        self
+    }
+
+    /// The connection's `application_name` until a `SET` of another.
+    fn application_name(&self) -> &str {
+        self.application.get().map_or(APPLICATION_NAME, String::as_str)
     }
 
     /// Whether a transaction block is open on the connection.
@@ -924,6 +963,9 @@ impl NativeSession {
     /// temporary table of this session under a name it reads, a view or a
     /// routine it may name, and a role that is checked for privileges.
     pub(crate) async fn learned_needs_session_path(&self, query: &str) -> bool {
+        if self.login_needs_session() {
+            return true;
+        }
         let database = &self.database;
         let stmt = query.trim();
         #[cfg(feature = "columnar")]
@@ -1095,6 +1137,9 @@ impl NativeSession {
     /// table, or a correlated subquery. Such a statement runs through
     /// [`Self::run_alone`].
     pub(crate) async fn needs_session_path(&self, query: &str) -> bool {
+        if self.login_needs_session() {
+            return true;
+        }
         let database = &self.database;
         // From its first word: the checks below read the leading words, and a
         // note before a CREATE hid it (its creator was not made the owner).
@@ -1334,16 +1379,16 @@ impl NativeSession {
     /// What of `state` outlives the request it just ran.
     fn lasts(&self, state: &SessionState) -> Lasts {
         // What a session of this connection starts with (`new_state`).
-        let (timeout, lock_timeout, shape_change, memory, _) = state.startup_settings;
+        let (timeout, lock_timeout, shape_change, memory, _, login) = state.startup_settings;
         let has = |key: &str| state.settings.contains_key(key);
         let held = state.session_user.is_some()
             || state.principal.name != self.user
             || state.statement_timeout_ms != timeout
             || state.lock_timeout_ms != lock_timeout
             || state.statement_memory != memory
-            || state.synchronous_commit.is_some()
-            || state.default_isolation != IsolationLevel::default()
-            || state.default_read_only
+            || state.synchronous_commit != login.synchronous_commit
+            || state.default_isolation != login.isolation.unwrap_or_default()
+            || state.default_read_only != login.read_only.unwrap_or(false)
             || state.partition_trace
             || has("default_table_access_method")
             || has("hnsw.ef_search")
@@ -1360,8 +1405,9 @@ impl NativeSession {
             || !state.cursors.is_empty()
             || state.advisory.holds_session_lock()
             || state.shape_change != shape_change.unwrap_or_default()
-            || state.idle_session_timeout != state.limits.idle_session_timeout
-            || state.idle_in_transaction_timeout != state.limits.idle_in_transaction_session_timeout;
+            || state.idle_session_timeout != login.idle_session.unwrap_or(state.limits.idle_session_timeout)
+            || state.idle_in_transaction_timeout
+                != login.idle_in_transaction.unwrap_or(state.limits.idle_in_transaction_session_timeout);
         if kept { Lasts::Kept } else { Lasts::Nothing }
     }
 
@@ -1397,7 +1443,7 @@ impl NativeSession {
         if state.settings.contains_key("application_name")
             && let Some(connection) = super::current_session_cancel()
         {
-            connection.set_application_name(APPLICATION_NAME);
+            connection.set_application_name(self.application_name());
         }
     }
 
@@ -1760,6 +1806,20 @@ impl NativeSession {
             .await
     }
 
+    /// Whether the role's or the database's settings ([`Self::role_settings`])
+    /// hold one that the native path does not read: a zone, a read-only or a
+    /// stricter transaction, a commit's durability. Every statement of such a
+    /// connection runs in a session, which starts with them. A role kept to
+    /// `default_transaction_read_only` wrote here otherwise.
+    fn login_needs_session(&self) -> bool {
+        self.role_settings.get().is_some_and(|(_, _, _, _, zone, login)| {
+            zone.is_some_and(|zone| !zone.is_utc())
+                || login.read_only == Some(true)
+                || login.synchronous_commit.is_some()
+                || login.isolation.is_some_and(|level| level != IsolationLevel::default())
+        })
+    }
+
     /// Has `pg_terminate_backend` end this session. Called once, by the
     /// connection's first request, which runs in its `SESSION_CANCEL`.
     fn watch_for_the_end(&self) {
@@ -1791,7 +1851,7 @@ impl NativeSession {
         &self,
         listener: Option<std::time::Duration>,
     ) -> crate::core::cancel::StatementCancel {
-        let (timeout, lock_timeout, _, memory, _) = self.role_settings.get().copied().unwrap_or_default();
+        let (timeout, lock_timeout, _, memory, _, _) = self.role_settings.get().copied().unwrap_or_default();
         let timeout = match timeout {
             Some(0) => None,
             Some(ms) => Some(std::time::Duration::from_millis(ms)),
@@ -1840,7 +1900,7 @@ impl NativeSession {
         // The role's own settings over the listener's, as a PostgreSQL
         // session starts with them; `RESET ALL` comes back to them.
         if let Some(settings) = self.role_settings.get().copied() {
-            let (timeout, lock_timeout, shape_change, memory, zone) = settings;
+            let (timeout, lock_timeout, shape_change, memory, zone, login) = settings;
             if timeout.is_some() {
                 state.statement_timeout_ms = timeout;
             }
@@ -1853,6 +1913,8 @@ impl NativeSession {
             state.startup_settings.2 = shape_change;
             state.startup_settings.3 = memory;
             state.startup_settings.4 = zone;
+            state.startup_settings.5 = login;
+            state.start_login_settings();
             state.read_zone();
         }
         state.startup_settings.0 = state.statement_timeout_ms;
@@ -1863,7 +1925,7 @@ impl NativeSession {
             state.backend_pid = connection.pid();
             state.advisory.set_pid(connection.pid());
         }
-        state.login_application_name = APPLICATION_NAME.to_string();
+        state.login_application_name = self.application_name().to_string();
         // The connection's, not the statement's.
         state.sequence_values = self.sequence_values.clone();
         state.temp_tables = self

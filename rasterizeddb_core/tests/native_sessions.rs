@@ -255,6 +255,47 @@ async fn a_multiplexed_connection_refuses_what_must_outlast_the_request() {
     .await
 }
 
+/// Catches a role's or a database's settings read by the sessions of the
+/// other protocols alone: a plain statement wrote under
+/// `default_transaction_read_only` and showed its times in UTC, and an
+/// `idle_session_timeout` made a shared connection refuse what ran in a
+/// session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_plain_statement_runs_under_the_settings_of_its_login() {
+    bounded(async {
+        let h = Harness::start().await;
+        let mut c = h.raw().await;
+        ok(&mut c, "CREATE TABLE ls (id INT PRIMARY KEY, ts TIMESTAMPTZ)").await;
+        ok(&mut c, "INSERT INTO ls VALUES (1, '2026-01-01 12:00:00+00')").await;
+
+        ok(&mut c, "ALTER ROLE ALL SET idle_session_timeout = '1h'").await;
+        ok(&mut c, "ALTER ROLE ALL SET idle_in_transaction_session_timeout = '1h'").await;
+        let mux = h.multiplexed().await;
+        for sql in ["SELECT current_user", "WITH w AS (SELECT id FROM ls) SELECT id FROM w"] {
+            let answer = mux.send(sql.as_bytes()).await.unwrap();
+            assert_eq!(answer.first(), Some(&2), "{sql}: {}", String::from_utf8_lossy(&answer));
+        }
+
+        ok(&mut c, "ALTER ROLE ALL SET timezone = 'Asia/Tokyo'").await;
+        ok(&mut c, "ALTER ROLE ALL SET default_transaction_read_only = on").await;
+        let mut later = h.raw().await;
+        assert_eq!(text(&mut later, "SELECT ts::text FROM ls WHERE id = 1").await, "2026-01-01 21:00:00+09");
+        let writes = ["INSERT INTO ls VALUES (2, NULL)", "UPDATE ls SET ts = NULL WHERE id = 1", "DELETE FROM ls WHERE id = 1"];
+        for sql in writes {
+            fails(&mut later, sql, "25006").await;
+        }
+        let mux = h.multiplexed().await;
+        for sql in writes {
+            refused(&mux.send(sql.as_bytes()).await.unwrap(), sql, "25006");
+        }
+        // The session may turn it off for itself, as in PostgreSQL.
+        ok(&mut later, "SET default_transaction_read_only = off").await;
+        ok(&mut later, writes[0]).await;
+        assert_eq!(cell(&mut c, "SELECT count(*) FROM ls").await.first(), Some(&2));
+    })
+    .await
+}
+
 /// Catches a statement the protocol cannot serve that is accepted (`LISTEN`)
 /// or that loses the connection (`COPY … FROM STDIN` waited for rows no
 /// request can carry), in either form of request.

@@ -525,6 +525,7 @@ async fn handle(conn: &Conn, data: Vec<u8>) -> Response {
         }
         Request::MapFetch => Response::MapBytes { signature: served.signature.clone(), map: served.map.to_binary() },
         Request::AuthFetch { database, role } => auth_fetch(conn, &database, &role).await,
+        Request::LoginSettings { database, role } => Response::Settings(login_settings(conn, &database, &role).await),
         Request::Classify { database, source, text, .. } => {
             let Some(guard) = conn.catalog.connect(&database) else {
                 return refuse(*b"3D000", true, format!("database \"{database}\" does not exist"));
@@ -989,6 +990,18 @@ async fn auth_fetch(conn: &Conn, database: &str, role: &str) -> Response {
         stored_key: stored,
         server_key: server,
     })
+}
+
+/// What a session of `role` starts with (`LoginSettings`). None for an
+/// unknown database or role: the answer does not say which it was.
+async fn login_settings(conn: &Conn, database: &str, role: &str) -> Vec<(String, String)> {
+    let Some(guard) = conn.catalog.connect(database) else {
+        return Vec::new();
+    };
+    if crate::auth::lookup_role(guard.database(), role).await.is_none() {
+        return Vec::new();
+    }
+    crate::auth::role_settings(guard.database(), role).await
 }
 
 /// Opens a gateway client's native session (`NativeOpen`): the role must

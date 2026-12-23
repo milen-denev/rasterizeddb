@@ -32,6 +32,64 @@ pub(super) async fn tag(db: &Arc<Database>, s: &mut Session, sql: &str) -> Strin
     }
 }
 
+/// The notices `sql` is answered with, before its tag.
+async fn said(db: &Arc<Database>, s: &mut Session, sql: &str) -> Vec<String> {
+    use tokio::io::AsyncReadExt;
+    Box::pin(execute_recorded(db, &mut s.state, &mut s.server, sql, &[], false, None)).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let mut said = Vec::new();
+    loop {
+        let kind = s.client.read_u8().await.unwrap();
+        let len = s.client.read_i32().await.unwrap() as usize;
+        let mut body = vec![0u8; len - 4];
+        s.client.read_exact(&mut body).await.unwrap();
+        match kind {
+            b'C' => return said,
+            b'E' => panic!("{sql}: {}", String::from_utf8_lossy(&body)),
+            b'N' => said.push(String::from_utf8_lossy(&body).to_string()),
+            _ => {}
+        }
+    }
+}
+
+/// A statement in a block of its own ran its COMMIT before it was answered,
+/// and that took what it had to say: a client heard it inside BEGIN only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_outside_a_block_says_what_it_has_to() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for block in [false, true] {
+        for sql in ["DROP TABLE IF EXISTS pieces", "DROP TABLE IF EXISTS taken", "DROP TABLE IF EXISTS src", "DROP SETTLING TABLE IF EXISTS st"] {
+            ok(&db, &mut s, sql).await;
+        }
+        for sql in [
+            "CREATE TABLE src (id INT PRIMARY KEY)",
+            "INSERT INTO src VALUES (1), (2)",
+            "CREATE TABLE taken (id INT)",
+            "EXPORT CRDB FROM src INTO pieces",
+            "IMPORT CRDB INTO taken FROM pieces ONCE",
+            "CREATE SETTLING TABLE st (id INT PRIMARY KEY, done BOOLEAN NOT NULL) SETTLE WHEN (done)",
+            "INSERT INTO st VALUES (1, true)",
+            "SETTLE TABLE st",
+        ] {
+            ok(&db, &mut s, sql).await;
+        }
+        for (sql, words) in [
+            ("IMPORT CRDB INTO taken FROM pieces ONCE", "was imported into \"taken\" before"),
+            ("UNSETTLE TABLE st WHERE (id = 1)", "1 rows of \"st\" meet its rule"),
+            ("DROP SETTLING TABLE IF EXISTS never_was", "does not exist, skipping"),
+        ] {
+            if block {
+                ok(&db, &mut s, "BEGIN").await;
+            }
+            let heard = said(&db, &mut s, sql).await;
+            if block {
+                ok(&db, &mut s, "COMMIT").await;
+            }
+            assert!(heard.len() == 1 && heard[0].contains(words), "{sql}, in a block: {block}: {heard:?}");
+        }
+    }
+}
+
 /// The first column of `sql`'s rows.
 pub(super) async fn column(db: &Arc<Database>, s: &mut Session, sql: &str) -> Vec<String> {
     pg_rows(db, s, sql).await.into_iter().map(|mut row| row.remove(0).unwrap_or_default()).collect()

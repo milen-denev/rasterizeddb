@@ -687,7 +687,7 @@ pub(super) async fn restore_from_backup(
     // they stay. What the undone transaction added to them or dropped from
     // them carries its id, and is undone with it.
     let column_only = match crate::core::row::schema::TableSchema::load(Arc::new(
-        backup_seed.create_new(format!("{backup}_schema.db")).await,
+        backup_seed.try_create_new(format!("{backup}_schema.db")).await?,
     ))
     .await
     {

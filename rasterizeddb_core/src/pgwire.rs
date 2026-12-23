@@ -247,6 +247,8 @@ pub(crate) use native_session::{
     split_cancelable as native_split_cancelable,
     statement_shown as native_statement_shown,
     DATABASE_PREFIX as NATIVE_DATABASE_PREFIX, MARK as NATIVE_MARK, ROLE_PREFIX as NATIVE_ROLE_PREFIX,
+    APPLICATION_NAME as NATIVE_APPLICATION_NAME, APPLICATION_PREFIX as NATIVE_APPLICATION_PREFIX,
+    application_shown as native_application_shown,
     NOTICES_PREFIX as NATIVE_NOTICES_PREFIX, NOTICES_ANSWER as NATIVE_NOTICES_ANSWER,
     answer_marked as native_answer_marked,
     simple_complete as native_simple_complete, simple_error as native_simple_error,
@@ -2714,6 +2716,7 @@ where
         startup_shape_change(parameters),
         startup_statement_memory(parameters),
         zone,
+        startup_login_settings(parameters),
     );
     let viewer = crate::core::cancel::Viewer { user: principal.name.clone(), superuser: principal.superuser };
     crate::core::cancel::VIEWER.scope(viewer, SESSION_CANCEL
@@ -2919,7 +2922,19 @@ fn startup_statement_memory(parameters: &HashMap<String, String>) -> Option<u64>
 /// The settings `ALTER ROLE … SET` takes (R2): the ones a session reads at
 /// its start, where the role's value stands in for one the client did not
 /// send. Any other parameter is refused rather than kept and ignored.
-pub(crate) const ROLE_SETTINGS: &[&str] = &["statement_timeout", "lock_timeout", "statement_memory", ShapeChangeMode::SETTING];
+pub(crate) const ROLE_SETTINGS: &[&str] = &[
+    "statement_timeout",
+    "lock_timeout",
+    "statement_memory",
+    ShapeChangeMode::SETTING,
+    "timezone",
+    "application_name",
+    "default_transaction_isolation",
+    "default_transaction_read_only",
+    "synchronous_commit",
+    "idle_in_transaction_session_timeout",
+    "idle_session_timeout",
+];
 
 /// Whether `value` is one `param` (of [`ROLE_SETTINGS`]) takes.
 pub(crate) fn role_setting_valid(param: &str, value: &str) -> bool {
@@ -2927,6 +2942,12 @@ pub(crate) fn role_setting_valid(param: &str, value: &str) -> bool {
         "statement_timeout" | "lock_timeout" => parse_statement_timeout(value).is_some(),
         "statement_memory" => parse_memory_setting(value).is_some(),
         p if p == ShapeChangeMode::SETTING => ShapeChangeMode::parse(value).is_some(),
+        "timezone" => crate::core::session_zone::parse(value).is_ok(),
+        "application_name" => true,
+        "default_transaction_isolation" => parse_isolation_setting(value).is_some(),
+        "default_transaction_read_only" => parse_bool_setting(value).is_some(),
+        "synchronous_commit" => crate::parse_synchronous_commit(value).is_some(),
+        "idle_in_transaction_session_timeout" | "idle_session_timeout" => parse_time_setting(value, 1).is_ok(),
         _ => false,
     }
 }
@@ -2946,8 +2967,9 @@ async fn with_role_settings<'a>(
     }
     let mut merged = parameters.clone();
     for (param, value) in settings {
-        let in_options = parameters.get("options").is_some_and(|o| o.contains(param.as_str()));
-        if !merged.contains_key(&param) && !in_options {
+        // In any case, as drivers spell them (`TimeZone`).
+        let in_options = parameters.get("options").is_some_and(|o| o.to_ascii_lowercase().contains(param.as_str()));
+        if !parameters.keys().any(|k| k.eq_ignore_ascii_case(&param)) && !in_options {
             merged.insert(param, value);
         }
     }
@@ -2958,8 +2980,36 @@ async fn with_role_settings<'a>(
 /// (`statement_timeout`, `lock_timeout`, `rdb.shape_change`,
 /// `statement_memory`), read as a StartupMessage carrying them is read: for
 /// a native connection, which has no StartupMessage to merge them into.
-pub(crate) type StartupSettings =
-    (Option<u64>, Option<u64>, Option<ShapeChangeMode>, Option<u64>, Option<crate::core::session_zone::SessionZone>);
+pub(crate) type StartupSettings = (
+    Option<u64>,
+    Option<u64>,
+    Option<ShapeChangeMode>,
+    Option<u64>,
+    Option<crate::core::session_zone::SessionZone>,
+    LoginSettings,
+);
+
+/// The other settings a session may start with, from its StartupMessage, its
+/// role or its database. `None` is the server's own default.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LoginSettings {
+    isolation: Option<IsolationLevel>,
+    read_only: Option<bool>,
+    synchronous_commit: Option<bool>,
+    idle_in_transaction: Option<Duration>,
+    idle_session: Option<Duration>,
+}
+
+fn startup_login_settings(parameters: &HashMap<String, String>) -> LoginSettings {
+    let idle = |name: &str| startup_setting(parameters, name, |v| parse_time_setting(v, 1).ok());
+    LoginSettings {
+        isolation: startup_setting(parameters, "default_transaction_isolation", parse_isolation_setting),
+        read_only: startup_setting(parameters, "default_transaction_read_only", parse_bool_setting),
+        synchronous_commit: startup_setting(parameters, "synchronous_commit", crate::parse_synchronous_commit),
+        idle_in_transaction: idle("idle_in_transaction_session_timeout"),
+        idle_session: idle("idle_session_timeout"),
+    }
+}
 
 pub(crate) fn role_startup_settings(settings: &[(String, String)]) -> StartupSettings {
     let parameters: HashMap<String, String> = settings.iter().cloned().collect();
@@ -2969,6 +3019,7 @@ pub(crate) fn role_startup_settings(settings: &[(String, String)]) -> StartupSet
         startup_shape_change(&parameters),
         startup_statement_memory(&parameters),
         startup_zone(&parameters).ok().flatten(),
+        startup_login_settings(&parameters),
     )
 }
 
@@ -3179,6 +3230,9 @@ fn privileged_words(stmt: &str) -> Option<&'static str> {
         ("CREATE", "ROLE") | ("CREATE", "USER") => Some("CREATE ROLE"),
         ("ALTER", "ROLE") | ("ALTER", "USER") => Some("ALTER ROLE"),
         ("DROP", "ROLE") | ("DROP", "USER") => Some("DROP ROLE"),
+        // The settings a database's sessions start with; its other
+        // `ALTER DATABASE` forms have a gate of their own.
+        ("ALTER", "DATABASE") if crate::auth::parse_role_statement(trimmed).is_some() => Some("ALTER DATABASE"),
         ("CREATE", "DATABASE") => Some("CREATE DATABASE"),
         ("DROP", "DATABASE") => Some("DROP DATABASE"),
         // Branches are databases: making, replacing, swapping and merging
@@ -3363,6 +3417,7 @@ where
     }
     state.statement_memory = startup_timeouts.3;
     state.startup_settings = startup_timeouts;
+    state.start_login_settings();
     state.read_zone();
     // A connection that drops mid-transaction must not leave it running: it
     // would hold back reclamation forever and its versions would never resolve.
@@ -3386,6 +3441,13 @@ where
             Err(payload) if crate::core::stack_limit::said(&*payload).is_some() => {
                 let message = crate::core::stack_limit::said(&*payload).unwrap_or_default().to_string();
                 send_fatal_error_response(stream, sqlstate_for(&message), &message).await
+            }
+            // A file that could not be opened, met outside the executor: the
+            // client is told, since it may well try again.
+            Err(payload) if crate::core::rql::executor::panic_answer(&*payload).contains(" open") => {
+                let message = crate::core::rql::executor::panic_answer(&*payload);
+                log::error!("a statement could not open a file; closing the connection: {:?}", payload.downcast_ref::<String>());
+                send_fatal_error_response(stream, sqlstate_for(message), message).await
             }
             Err(payload) => {
                 // The panic's own message, so the next occurrence names its
@@ -4688,7 +4750,7 @@ impl SessionState {
             stale_plan: false,
             learned_write: None,
             write_capture: None,
-            startup_settings: (None, None, None, None, None),
+            startup_settings: (None, None, None, None, None, LoginSettings::default()),
             native_capture: false,
             native_result: None,
         }
@@ -4718,18 +4780,25 @@ impl SessionState {
     /// made earlier in the block no longer puts its old value back at the
     /// block's end, as in PostgreSQL.
     fn reset_all(&mut self) {
-        let (statement_timeout, lock_timeout, shape_change, statement_memory, _) = self.startup_settings;
+        let (statement_timeout, lock_timeout, shape_change, statement_memory, _, _) = self.startup_settings;
         self.statement_memory = statement_memory;
-        self.default_isolation = IsolationLevel::default();
-        self.default_read_only = false;
+        self.start_login_settings();
         self.statement_timeout_ms = statement_timeout;
         self.lock_timeout_ms = lock_timeout;
         self.partition_trace = false;
-        self.synchronous_commit = None;
-        self.idle_in_transaction_timeout = self.limits.idle_in_transaction_session_timeout;
-        self.idle_session_timeout = self.limits.idle_session_timeout;
         self.shape_change = shape_change.unwrap_or_default();
         self.settings.clear();
+    }
+
+    /// [`LoginSettings`] as the session started with them.
+    fn start_login_settings(&mut self) {
+        let login = self.startup_settings.5;
+        self.default_isolation = login.isolation.unwrap_or_default();
+        self.default_read_only = login.read_only.unwrap_or(false);
+        self.synchronous_commit = login.synchronous_commit;
+        self.idle_in_transaction_timeout =
+            login.idle_in_transaction.unwrap_or(self.limits.idle_in_transaction_session_timeout);
+        self.idle_session_timeout = login.idle_session.unwrap_or(self.limits.idle_session_timeout);
     }
 
     /// A setting or the role changed, or went back: `pg_stat_activity`
@@ -15175,7 +15244,7 @@ where
         // the roles that are not superusers (R2): let through to the role
         // handler, which runs them as anyone's.
         let delegated = !state.principal.may_administer()
-            && matches!(verb, "CREATE ROLE" | "ALTER ROLE" | "DROP ROLE")
+            && matches!(verb, "CREATE ROLE" | "ALTER ROLE" | "DROP ROLE" | "ALTER DATABASE")
             && match crate::auth::parse_role_statement(stmt) {
                 Some(Ok(statement)) => {
                     match crate::auth::role_statement_permitted(database, &state.principal.name, &statement, state.current_tx()).await {
@@ -15345,6 +15414,7 @@ where
                 "CREATE ROLE"
                     | "ALTER ROLE"
                     | "DROP ROLE"
+                    | "ALTER DATABASE"
                     | "CREATE DATABASE"
                     | "DROP DATABASE"
                     | "IMPORT DATABASE"
@@ -15366,6 +15436,7 @@ where
     // than storing the password as written.
     if let Some(parsed) = crate::auth::parse_role_statement(stmt) {
         match parsed {
+            Err(e) if e.starts_with("invalid value for parameter ") => fail_statement(state, stream, "22023", &e).await?,
             Err(e) => fail_statement(state, stream, "42601", &e).await?,
             Ok(statement) => {
                 let tag = statement.tag();
@@ -17072,6 +17143,22 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // PostgreSQL reports running out of them. Early, for the reason above.
     if has("insufficient resources: ") {
         return "53000";
+    }
+    // The system's own error, inside whatever the statement that met it
+    // said: no file handle left (EMFILE, ENFILE), and a disk that fails or
+    // was mounted read-only (EIO, EROFS). `executor::panic_answer` says the
+    // last for a file that could not be opened where no error could be
+    // returned.
+    if has("(os error ") {
+        if cfg!(unix) && (has("(os error 24)") || has("(os error 23)")) {
+            return "53000";
+        }
+        if cfg!(unix) && (has("(os error 5)") || has("(os error 30)")) {
+            return "58030";
+        }
+    }
+    if has("could not open a file of the database") {
+        return "58030";
     }
     // A collecting aggregate past PostgreSQL's size limit
     // (`aggregate::collect_value`), and a jsonb document past its own:
@@ -20264,7 +20351,10 @@ where
     let isolation = key == "default_transaction_isolation";
     // Parsed first: a refused value changes nothing, `SET LOCAL` included.
     let (level, read_only) = match &value {
-        None => (Some(IsolationLevel::default()), Some(false)),
+        None => {
+            let login = state.startup_settings.5;
+            (Some(login.isolation.unwrap_or_default()), Some(login.read_only.unwrap_or(false)))
+        }
         Some(v) if isolation => match parse_isolation_setting(v) {
             Some(level) => (Some(level), None),
             None => return fail_statement(state, stream, "22023", &invalid_isolation_value(key, v)).await,
@@ -20410,8 +20500,10 @@ where
 {
     let new = match value {
         None => match kind {
-            IdleKind::InTransaction => state.limits.idle_in_transaction_session_timeout,
-            IdleKind::Session => state.limits.idle_session_timeout,
+            IdleKind::InTransaction => {
+                state.startup_settings.5.idle_in_transaction.unwrap_or(state.limits.idle_in_transaction_session_timeout)
+            }
+            IdleKind::Session => state.startup_settings.5.idle_session.unwrap_or(state.limits.idle_session_timeout),
         },
         Some(value) => match parse_time_setting(&value, 1) {
             Ok(d) => d,
@@ -20710,7 +20802,7 @@ where
         match rest {
             // `RESET`, or `SET ... = DEFAULT`: back to following the server.
             None => {
-                state.synchronous_commit = None;
+                state.synchronous_commit = state.startup_settings.5.synchronous_commit;
                 send_command_complete(stream, "SET").await?;
             }
             Some(value) => match crate::parse_synchronous_commit(&value) {
@@ -20744,10 +20836,10 @@ where
     // when they had just been bounded.
     if let Some(rest) = strip_setting(&s_lower, "statement_timeout") {
         match rest {
-            // `RESET`, or `SET … = DEFAULT`: back to the server's default,
-            // which is no limit.
+            // `RESET`, or `SET … = DEFAULT`: back to what the session
+            // started with, its role's `ALTER ROLE … SET` included.
             None => {
-                state.statement_timeout_ms = None;
+                state.statement_timeout_ms = state.startup_settings.0;
                 send_command_complete(stream, "SET").await?;
             }
             Some(value) => match parse_statement_timeout(&value) {
@@ -20805,7 +20897,7 @@ where
     if let Some(rest) = strip_setting(&s_lower, "statement_memory") {
         match rest {
             None => {
-                state.statement_memory = None;
+                state.statement_memory = state.startup_settings.3;
                 send_command_complete(stream, "SET").await?;
             }
             Some(value) => match parse_memory_setting(&value) {
@@ -20836,7 +20928,7 @@ where
     if let Some(rest) = strip_setting(&s_lower, "lock_timeout") {
         match rest {
             None => {
-                state.lock_timeout_ms = None;
+                state.lock_timeout_ms = state.startup_settings.1;
                 send_command_complete(stream, "SET").await?;
             }
             Some(value) => match parse_statement_timeout(&value) {
@@ -20864,7 +20956,7 @@ where
     if let Some(rest) = strip_setting(&s_lower, ShapeChangeMode::SETTING) {
         match rest {
             None => {
-                state.shape_change = ShapeChangeMode::default();
+                state.shape_change = state.startup_settings.2.unwrap_or_default();
                 send_command_complete(stream, "SET").await?;
             }
             Some(value) => match ShapeChangeMode::parse(&value) {
@@ -25349,6 +25441,11 @@ mod describe_rowless_family_tests {
                 "uncompressed_bytes",
                 "compressed_bytes",
                 "detail",
+                "backup_type",
+                "stored_bytes",
+                "restored_bytes",
+                "sealed",
+                "in_second_copy",
             ],
             "the described columns must be the ones the executor emits"
         );

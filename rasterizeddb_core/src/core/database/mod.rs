@@ -3121,6 +3121,16 @@ impl Database {
         self.drop_table_to_depth(table_name, 0, true).await
     }
 
+    /// Whether a JSON column of a table there is keeps its documents in
+    /// `shadow`.
+    pub(crate) fn json_shadow_in_use(&self, shadow: &str) -> bool {
+        self.table_names().iter().any(|name| {
+            self.schema_view(name).is_some_and(|view| {
+                view.schema().json_columns.iter().any(|c| !c.is_deleted && c.shadow_table.eq_ignore_ascii_case(shadow))
+            })
+        })
+    }
+
     /// `drop_table`, tracking how far into a chain of JSON shadow tables it has
     /// recursed.
     ///
@@ -3320,16 +3330,33 @@ impl Database {
                 if json.is_deleted {
                     continue;
                 }
-                // A shadow can itself hold JSON columns, so this walks the chain.
-                if let Err(e) =
-                    Box::pin(self.drop_table_to_depth(&json.shadow_table, depth + 1, false)).await
-                {
-                    // The parent is already gone; failing here would report a
-                    // drop that did happen as one that did not.
-                    error!(
-                        "Dropped {} but could not drop its JSON shadow table {}: {}",
-                        table_name, json.shadow_table, e
-                    );
+                // A table renamed keeps its shadows' names, and one made
+                // under its old name since writes to the same ones.
+                if self.json_shadow_in_use(&json.shadow_table) {
+                    info!("Kept JSON shadow table {}: another table's documents are in it", json.shadow_table);
+                    continue;
+                }
+                // A shadow's own objects and arrays are in shadows of theirs,
+                // which its schema does not list as JSON columns: they are
+                // found by name, while the shadow is still there to read.
+                let mut shadows = Vec::new();
+                crate::core::rql::executor::shadow_tables_under(self, &json.shadow_table, depth + 1, &mut shadows);
+                if shadows.is_empty() {
+                    shadows.push(json.shadow_table.clone());
+                }
+                for (i, shadow) in shadows.iter().enumerate() {
+                    // One dropped with the shadow that holds it is gone.
+                    if i > 0 && !self.has_table(shadow) {
+                        continue;
+                    }
+                    if let Err(e) = Box::pin(self.drop_table_to_depth(shadow, depth + 1, false)).await {
+                        // The parent is already gone; failing here would report a
+                        // drop that did happen as one that did not.
+                        error!(
+                            "Dropped {} but could not drop its JSON shadow table {}: {}",
+                            table_name, shadow, e
+                        );
+                    }
                 }
             }
         } else {
@@ -4624,8 +4651,8 @@ impl Database {
                 new_name,
             )
             .await
-            .create_new(format!("{}_schema.db", new_name))
-            .await,
+            .try_create_new(format!("{}_schema.db", new_name))
+            .await?,
         );
 
         let mut schema = TableSchema::load(schema_io.clone())
@@ -6416,7 +6443,7 @@ async fn copy_between(
 
     for suffix in RENAMED_SUFFIXES {
         let file = format!("{}{}", name, suffix);
-        let source = from.create_new(file.clone()).await;
+        let source = from.try_create_new(file.clone()).await?;
         let len = source.get_len().await;
         if len == 0 {
             // Sidecars are created lazily, so a table with no foreign keys has
@@ -6424,7 +6451,7 @@ async fn copy_between(
             continue;
         }
 
-        let destination = to.create_new(file.clone()).await;
+        let destination = to.try_create_new(file.clone()).await?;
         // A destination that already holds bytes is a leftover from a move that
         // did not finish. Appending to it would interleave two copies of the
         // table; emptying it first is the only safe reading.
@@ -6879,13 +6906,13 @@ async fn copy_files(
                 continue;
             }
         }
-        let source = from.create_new(format!("{}{}", old_name, suffix)).await;
+        let source = from.try_create_new(format!("{}{}", old_name, suffix)).await?;
         let len = source.get_len().await;
         if len == 0 {
             continue;
         }
 
-        let destination = to.create_new(format!("{}{}", new_name, suffix)).await;
+        let destination = to.try_create_new(format!("{}{}", new_name, suffix)).await?;
 
         // Chunked rather than one allocation: a table is not bounded by
         // memory and a rename of a large one should not be.
@@ -7266,6 +7293,9 @@ pub(crate) struct NativeConnection {
     /// The connection asked for notices
     /// ([`crate::pgwire::NATIVE_NOTICES_PREFIX`]): its answers carry them.
     notices: std::sync::atomic::AtomicBool,
+    /// What the client calls itself ([`crate::pgwire::NATIVE_APPLICATION_PREFIX`]),
+    /// shared with the session: its `application_name` until a `SET`.
+    application: StdArc<std::sync::OnceLock<String>>,
     /// Its admission, decided at its first statement in its database and
     /// held for the connection's life: the role's place under its
     /// CONNECTION LIMIT and VALID UNTIL (R2), and the tenancy policy's
@@ -7297,7 +7327,11 @@ impl NativeConnection {
                 let mut a = registration.session.activity.lock().unwrap_or_else(|e| e.into_inner());
                 a.user = self.principal().user.clone();
                 a.database = session.database().name.clone();
-                a.application_name = "rastcp".to_string();
+                a.application_name = self
+                    .application
+                    .get()
+                    .cloned()
+                    .unwrap_or_else(|| crate::pgwire::NATIVE_APPLICATION_NAME.to_string());
                 a.protocol = "native";
                 a.client_addr = self.peer.map(|p| p.ip());
                 a.client_port = self.peer.map(|p| p.port());
@@ -7365,6 +7399,25 @@ impl NativeConnection {
         }
     }
 
+    /// Answers a [`crate::pgwire::NATIVE_APPLICATION_PREFIX`] request: what
+    /// the client calls itself. It grants nothing, so any connection may, but
+    /// only once and before its first statement, which lists it.
+    fn name_application(&self, name: &[u8]) -> Vec<u8> {
+        use crate::pgwire::{native_simple_complete as complete, native_simple_error as refuse};
+
+        let Ok(name) = std::str::from_utf8(name) else {
+            return refuse("22021", "the application's name is not valid UTF-8", b'I');
+        };
+        if self.activity.get().is_some() || self.application.set(crate::pgwire::native_application_shown(name)).is_err() {
+            return refuse(
+                "08P01",
+                "a connection names its application once, before its first statement; use SET application_name later",
+                b'I',
+            );
+        }
+        complete("SET")
+    }
+
     /// The database the login named, or the listener's.
     fn login_database(&self) -> &str {
         self.principal
@@ -7388,7 +7441,9 @@ impl NativeConnection {
         }
         let database =
             resolve_native_database(self.context.catalog.as_deref(), &self.context.database, name)?;
-        let made = native_session_in(&self.context, database, self.principal(), self.multiplexed).with_mode(self.mode.clone());
+        let made = native_session_in(&self.context, database, self.principal(), self.multiplexed)
+            .with_mode(self.mode.clone())
+            .with_application(self.application.clone());
         let _ = self.session.set(made);
         Ok(self.session.get().expect("set just above"))
     }
@@ -7497,6 +7552,7 @@ pub(crate) fn gateway_native_connection(
         multiplexed,
         session: std::sync::OnceLock::new(),
         notices: std::sync::atomic::AtomicBool::new(false),
+        application: StdArc::default(),
         admission: tokio::sync::OnceCell::new(),
         activity: std::sync::OnceLock::new(),
         peer: None,
@@ -7549,6 +7605,7 @@ impl DirectEndpoint {
             multiplexed: false,
             session: std::sync::OnceLock::new(),
             notices: std::sync::atomic::AtomicBool::new(false),
+            application: StdArc::default(),
             admission: tokio::sync::OnceCell::new(),
             activity: std::sync::OnceLock::new(),
             peer: None,
@@ -7637,6 +7694,7 @@ fn open_native_session(
         multiplexed: connection.multiplexed,
         session: std::sync::OnceLock::new(),
         notices: std::sync::atomic::AtomicBool::new(false),
+        application: StdArc::default(),
         admission: tokio::sync::OnceCell::new(),
         activity: std::sync::OnceLock::new(),
         peer: connection.peer.socket_addr(),
@@ -7817,6 +7875,9 @@ async fn serve_native_request(
             .notices
             .store(true, std::sync::atomic::Ordering::Relaxed);
         return crate::pgwire::native_simple_complete("SET");
+    }
+    if let Some(name) = request_vec.strip_prefix(crate::pgwire::NATIVE_APPLICATION_PREFIX) {
+        return connection.name_application(name);
     }
     let session = match connection.session_in(connection.login_database()) {
         Ok(session) => session,
@@ -8192,6 +8253,15 @@ async fn process_native_request_plain(
                 let verb = statement.tag();
                 info!("Received {} from {}", verb, principal);
 
+                // A write as any other: a follower of a Raft group refuses it.
+                // Run here, it changed this replica's roles alone.
+                #[cfg(feature = "sharding_raft")]
+                if crate::core::shard::raft_apply::replicated()
+                    && let Err(e) = Box::pin(crate::core::shard::raft_apply::statement_barrier(&query)).await
+                {
+                    return error_response(&e);
+                }
+
                 if !native_admin(&context, &principal, session).await {
                     // Its own password, or a CREATEROLE role's (R2).
                     if let Err(e) =
@@ -8363,6 +8433,16 @@ async fn process_native_request_plain(
         let run = Box::pin(session.run_alone(&query));
         return if notices { crate::pgwire::native_with_notices(run).await } else { run.await };
     }
+    }
+
+    // On a replica of a Raft group, as on pgwire: a follower refuses a
+    // write, and a read waits until this replica may serve it. Read here
+    // unasked, a follower answered from what it had applied so far.
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::raft_apply::replicated()
+        && let Err(e) = Box::pin(crate::core::shard::raft_apply::statement_barrier(&query)).await
+    {
+        return error_response(&e);
     }
 
     let statement_timeout = context.statement_timeout;

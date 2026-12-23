@@ -751,7 +751,7 @@ impl PinBoard {
 
     async fn write_generation(&self, clone: &MapState, generation: u64) -> io::Result<MapLogFile> {
         files::create_map_generation(&self.root, self.uid, generation)?;
-        let io = StdArc::new(self.seed.create_new(files::map_file(self.uid, generation)).await);
+        let io = StdArc::new(self.seed.try_create_new(files::map_file(self.uid, generation)).await?);
         let log = MapLogFile::create(io).await?;
         // One transaction, one sync: nothing chooses the generation until
         // its `SEALED`, so these need no order of their own.

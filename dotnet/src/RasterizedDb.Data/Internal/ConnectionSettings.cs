@@ -37,6 +37,9 @@ internal sealed class ConnectionSettings
     /// <summary>The setup request that names the database or role of a connection that runs no exchange, if any.</summary>
     public readonly byte[]? SelectionRequest;
 
+    /// <summary>The setup request that names the application, if the connection string does.</summary>
+    public readonly byte[]? ApplicationRequest;
+
     public bool IsUnix => SocketPath is not null;
 
     public string DataSourceName => SocketPath ?? $"{Host}:{Port}";
@@ -101,6 +104,10 @@ internal sealed class ConnectionSettings
         IdleReconnectMs = Math.Max(0, b.IdleReconnect) * 1000L;
         MaxMessageSize = Math.Max(1024, b.MaxMessageSize);
         Notices = b.Notices;
+        if (b.ApplicationName?.Trim() is { Length: > 0 } application)
+        {
+            ApplicationRequest = [.. "\u0001APPLICATION;"u8, .. Encoding.UTF8.GetBytes(application)];
+        }
 
         Login = b.Login;
         if (Login == RasterizedDbLogin.Auto)

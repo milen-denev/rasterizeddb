@@ -874,8 +874,11 @@ such as a virtual machine that is paused or moved with its clock stopped. Use
 `quorum` there. A member of an older version makes no promises; while they are
 too few, the leader answers by ReadIndex. Follower reads
 (`rdb.read_from = any`) ask the leader for its read index as before, and the
-leader's answer may rest on its lease. The native protocol's own statement
-path is not gated; the gateway does not use it.
+leader's answer may rest on its lease. Every protocol asks alike, the native
+one too: on a follower a read waits for the read point, and a write or a
+locking read is refused (`25006`) with the leader's number. An `UPDATE` or
+`DELETE` is confirmed when it commits; one that found no row commits nothing,
+and is not confirmed while the leader has no lease.
 
 `/metrics` reports `rdb_raft_lease_ms` (what is left of the lease),
 `rdb_raft_lease_reads_total` and `rdb_raft_quorum_reads_total`.

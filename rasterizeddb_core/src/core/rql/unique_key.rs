@@ -753,7 +753,7 @@ pub async fn remove_matching<S: StorageIO>(
     name: &str,
     which: impl Fn(&UniqueKey) -> bool,
 ) -> io::Result<bool> {
-    let io = schema_io.create_new(sidecar_name(&schema_io)).await;
+    let io = schema_io.try_create_new(sidecar_name(&schema_io)).await?;
     let len = io.get_len().await;
     if len < UNIQUE_KEY_SIZE {
         return Ok(false);

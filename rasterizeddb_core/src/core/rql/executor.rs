@@ -8604,7 +8604,15 @@ async fn retype_column(
             let Some(at) = version.values.iter().position(|(name, _, _)| name.eq_ignore_ascii_case(column)) else {
                 continue;
             };
-            let converted = json_value_of(&old_type, version.values[at].1.into_slice())
+            let stored = version.values[at].1.into_slice();
+            // An object kept in a table of its own stays there: its reference,
+            // as text, still finds it (`load_json_document`).
+            let value = if old_type == crate::core::db_type::DbType::UUID {
+                Some(serde_json::Value::String(crate::core::value_codec::format_uuid(stored)))
+            } else {
+                json_value_of(&old_type, stored)
+            };
+            let converted = value
                 .and_then(|value| literal_of_json(&value, &new_type))
                 .and_then(|literal| {
                     let text = literal
@@ -18559,6 +18567,8 @@ pub(crate) fn panic_answer(payload: &(dyn std::any::Any + Send)) -> &'static str
     let text = payload.downcast_ref::<String>().map(String::as_str).or_else(|| payload.downcast_ref::<&str>().copied()).unwrap_or("");
     if text.contains("Too many open files") {
         "insufficient resources: too many open files"
+    } else if text.starts_with("could not open ") && text.contains("(os error ") {
+        "could not open a file of the database (os error; the server log says which)"
     } else {
         "internal error: the statement panicked and was rolled back"
     }
@@ -20812,7 +20822,11 @@ async fn load_json_document(
         JSON_KEY_COLUMN,
         reference
     );
-    let rows = run_subquery(&sql, database, tx).await.ok()?;
+    let rows = if EVERY_DOCUMENT.try_with(|_| ()).is_ok() {
+        Box::pin(shadow_rows_read_once(database, shadow_table, &names, reference, tx)).await
+    } else {
+        run_subquery(&sql, database, tx).await.ok()?
+    };
     if rows.is_empty() {
         return None;
     }
@@ -20874,6 +20888,18 @@ async fn load_json_document(
                         crate::core::value_codec::format_uuid(&bytes)
                     ))
                 }
+                // A key that held an object in one document and a string in
+                // another is a text column, where the object's reference is
+                // text too. It is told from a string that looks like one by
+                // whether it finds a document.
+                DbType::STRING
+                    if bytes.len() == 36
+                        && std::str::from_utf8(&bytes)
+                            .is_ok_and(|text| crate::core::value_codec::parse_uuid(text).is_some())
+                        && database.has_table(&json_map::shadow_table_name(shadow_table, &field.name)) =>
+                {
+                    serde_json::Value::String(format!("{}{}", MAYBE_NESTED_MARKER, String::from_utf8_lossy(&bytes)))
+                }
                 _ => match json_value_of(&field.db_type, &bytes) {
                     Some(v) => v,
                     None => continue,
@@ -20921,7 +20947,10 @@ async fn load_json_document(
                     tx,
                 ))
                 .await
-                .unwrap_or(serde_json::Value::Null)
+                .unwrap_or_else(|| {
+                    note_part_missing();
+                    serde_json::Value::Null
+                })
             } else {
                 // Otherwise a scalar when one of the value slots holds
                 // something, and an object when none does.
@@ -20957,6 +20986,69 @@ async fn load_json_document(
 /// object builder can stay synchronous and the resolution happen afterwards.
 const NESTED_MARKER: &str = "\u{0}__json_ref:";
 
+/// [`NESTED_MARKER`] for a text that is a reference only if it finds a
+/// document, and the document's own string if not.
+const MAYBE_NESTED_MARKER: &str = "\u{0}__json_ref?:";
+
+/// Every row of the shadow tables read so far, by document, for a statement
+/// that reads every document of a column: one query for each would read the
+/// whole shadow table each time.
+#[derive(Default)]
+struct ShadowRows {
+    tables: std::collections::HashMap<String, std::collections::HashMap<String, Vec<crate::core::row::row::Row>>>,
+    /// Whether a part of a document was not found. A query shows what there
+    /// is; a statement that stores what it read must not.
+    part_missing: bool,
+}
+
+tokio::task_local! {
+    /// Set while [`store_json_inline`] reads the documents.
+    static EVERY_DOCUMENT: std::sync::Mutex<ShadowRows>;
+}
+
+/// Notes for [`store_json_inline`] that a document has a part that was not
+/// found.
+fn note_part_missing() {
+    let _ = EVERY_DOCUMENT.try_with(|d| d.lock().unwrap().part_missing = true);
+}
+
+/// The rows of document `reference` in `shadow_table`, `names`' columns of
+/// each, from the one read of the table that [`EVERY_DOCUMENT`] keeps. Handed
+/// out once: each document is read once. None when they could not be read.
+async fn shadow_rows_read_once(
+    database: &Arc<Database>,
+    shadow_table: &str,
+    names: &[String],
+    reference: &str,
+    tx: TxId,
+) -> Vec<crate::core::row::row::Row> {
+    use crate::core::rql::views::quote_ident;
+    if !EVERY_DOCUMENT.with(|d| d.lock().unwrap().tables.contains_key(shadow_table)) {
+        let columns: Vec<String> =
+            std::iter::once(JSON_KEY_COLUMN).chain(names.iter().map(String::as_str)).map(quote_ident).collect();
+        let sql = format!("SELECT {} FROM {}", columns.join(", "), shadow_table);
+        let rows = match run_subquery(&sql, database, tx).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                error!("Could not read the documents of {}: {}", shadow_table, e);
+                return Vec::new();
+            }
+        };
+        let mut documents: std::collections::HashMap<String, Vec<crate::core::row::row::Row>> = Default::default();
+        for mut row in rows {
+            if row.columns.is_empty() {
+                continue;
+            }
+            let key = row.columns.remove(0);
+            documents.entry(crate::core::value_codec::format_uuid(key.data.into_slice())).or_default().push(row);
+        }
+        EVERY_DOCUMENT.with(|d| d.lock().unwrap().tables.insert(shadow_table.to_string(), documents));
+    }
+    EVERY_DOCUMENT
+        .with(|d| d.lock().unwrap().tables.get_mut(shadow_table).and_then(|t| t.remove(reference)))
+        .unwrap_or_default()
+}
+
 /// Replaces every marked reference in `value` with the document it points at.
 async fn resolve_nested_references(
     database: &Arc<Database>,
@@ -20969,7 +21061,9 @@ async fn resolve_nested_references(
         serde_json::Value::Object(map) => {
             for (key, entry) in map.iter_mut() {
                 if let serde_json::Value::String(text) = entry {
-                    if let Some(reference) = text.strip_prefix(NESTED_MARKER) {
+                    let maybe = text.strip_prefix(MAYBE_NESTED_MARKER);
+                    if let Some(reference) = text.strip_prefix(NESTED_MARKER).or(maybe) {
+                        let certain = maybe.is_none();
                         let reference = reference.to_string();
                         let nested_table =
                             crate::core::rql::json_map::shadow_table_name(shadow_table, key);
@@ -20983,7 +21077,12 @@ async fn resolve_nested_references(
                         .await
                         {
                             Some(nested) => nested,
-                            None => serde_json::Value::String(reference),
+                            None => {
+                                if certain {
+                                    note_part_missing();
+                                }
+                                serde_json::Value::String(reference)
+                            }
                         };
                         continue;
                     }
@@ -24866,6 +24965,199 @@ async fn recompress(database: &Arc<Database>, table_name: &str, schema: &crate::
     .await
 }
 
+/// The document a row's shredded JSON column refers to; `None` when the
+/// column is NULL, or not among `values`.
+fn json_reference_in(values: &[(String, crate::memory_pool::MemoryBlock, DbTypeRef)], column: &str) -> Option<String> {
+    use crate::core::rql::nullable;
+    if values.iter().any(|(name, block, _)| nullable::is_flag_name_of(name, column) && nullable::flag_is_set(block.into_slice())) {
+        return None;
+    }
+    let (_, block, _) = values.iter().find(|(name, _, _)| name.eq_ignore_ascii_case(column))?;
+    Some(crate::core::value_codec::format_uuid(block.into_slice()))
+}
+
+/// The document a shredded JSON column's default refers to
+/// (`json_default_reference`); `None` for a default that is no reference.
+fn json_reference_of_default(expression: &str) -> Option<String> {
+    let text = crate::core::rql::column_default::strip_redundant_cast(expression.trim());
+    crate::core::value_codec::parse_uuid(text.trim_matches('\'')).map(|raw| crate::core::value_codec::format_uuid(&raw))
+}
+
+/// `ALTER TABLE … SET (json_storage = inline)`: every JSON column that
+/// `--json-shadow-tables` took apart is stored in its table's own rows again,
+/// as `JSONB`, and the shadow tables go. A table with no such column is left
+/// as it is.
+///
+/// The documents are read before the rewrite, whose own step cannot wait for
+/// a query, and under the ACCESS EXCLUSIVE it runs under. One that cannot be
+/// read back whole refuses the statement: written as a query shows it, what
+/// is left of it would be lost with its shadow table.
+async fn store_json_inline(
+    database: &Arc<Database>,
+    table_name: &str,
+    schema: &crate::core::row::schema::TableSchema,
+    tx: TxId,
+) -> Result<(), String> {
+    use crate::core::rql::nullable;
+
+    let apart: Vec<crate::core::rql::json_map::JsonColumn> = schema
+        .json_columns
+        .iter()
+        .filter(|c| !c.is_deleted && schema.fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&c.column)))
+        .cloned()
+        .collect();
+    if apart.is_empty() {
+        return Ok(());
+    }
+    let unreadable = |column: &str, reference: &str| {
+        format!(
+            "55000: a document of column \"{column}\" of \"{table_name}\" could not be read back whole (reference {reference}), \
+             and nothing was changed; write that row's document again and repeat the statement"
+        )
+    };
+
+    let mut references: std::collections::BTreeSet<(usize, String)> = Default::default();
+    {
+        let Some(table) = database.table_for(table_name, owner(), TableMode::AccessExclusive).await? else {
+            return Err(format!("relation '{table_name}' does not exist"));
+        };
+        let mut read: Vec<crate::core::row::schema::SchemaField> = schema
+            .fields
+            .iter()
+            .filter(|f| {
+                !f.is_deleted
+                    && apart.iter().any(|c| {
+                        f.name.eq_ignore_ascii_case(&c.column) || nullable::is_flag_name_of(&f.name, &c.column)
+                    })
+            })
+            .cloned()
+            .collect();
+        read.sort_by_key(|f| f.write_order);
+        let fetch = crate::core::rql::join::fetch_for(&read, &schema.fields);
+        let name_of: std::collections::HashMap<u64, String> =
+            schema.fields.iter().map(|f| (f.write_order, f.name.clone())).collect();
+        for version in read_rewrite_versions(&table, &fetch, &name_of, database).await? {
+            for (at, column) in apart.iter().enumerate() {
+                if let Some(reference) = json_reference_in(&version.values, &column.column) {
+                    references.insert((at, reference));
+                }
+            }
+        }
+    }
+    for (at, column) in apart.iter().enumerate() {
+        for default in schema.defaults.iter().filter(|d| !d.is_deleted && d.column.eq_ignore_ascii_case(&column.column)) {
+            if let Some(reference) = json_reference_of_default(&default.expression) {
+                references.insert((at, reference));
+            }
+        }
+    }
+
+    let documents = EVERY_DOCUMENT
+        .scope(Default::default(), async {
+            let mut documents: std::collections::HashMap<(usize, String), String> = Default::default();
+            for (n, (at, reference)) in references.into_iter().enumerate() {
+                fill_goes_on(n)?;
+                let column = &apart[at];
+                let document = Box::pin(load_json_document(database, &column.shadow_table, &reference, 0, tx)).await;
+                let whole = EVERY_DOCUMENT.with(|d| !d.lock().unwrap().part_missing);
+                let Some(document) = document.filter(|_| whole) else {
+                    return Err(unreadable(&column.column, &reference));
+                };
+                documents.insert((at, reference), document.to_string());
+            }
+            Ok::<_, String>(documents)
+        })
+        .await?;
+
+    let columns: Vec<String> = apart.iter().map(|c| c.column.clone()).collect();
+    let table = table_name.to_string();
+    rewrite_rows(database, table_name, tx, move |definition, mut versions| {
+        let document = |at: usize, reference: String| {
+            let key = (at, reference);
+            documents.get(&key).ok_or_else(|| {
+                format!("could not serialize access: \"{table}\" was changed while its documents were read; run the statement again")
+            })
+        };
+        definition.json_columns.retain(|c| !columns.iter().any(|name| name.eq_ignore_ascii_case(&c.column)));
+        for (at, column) in columns.iter().enumerate() {
+            let Some(declared) = definition.columns.iter_mut().find(|c| c.name.eq_ignore_ascii_case(column)) else {
+                return Err(format!("column \"{column}\" of relation \"{table}\" does not exist"));
+            };
+            declared.data_type = crate::core::db_type::DbType::JSONB;
+            for default in definition.defaults.iter_mut().filter(|d| !d.is_deleted && d.column.eq_ignore_ascii_case(column)) {
+                if let Some(reference) = json_reference_of_default(&default.expression) {
+                    default.expression = crate::core::value_codec::quote_sql(document(at, reference)?);
+                    default.written = None;
+                }
+            }
+            for version in &mut versions {
+                let Some(slot) = version.values.iter().position(|(name, _, _)| name.eq_ignore_ascii_case(column)) else {
+                    continue;
+                };
+                // A NULL has no bytes: its companion says that it is one.
+                let bytes = match json_reference_in(&version.values, column) {
+                    Some(reference) => crate::core::jsonb::encode_text(document(at, reference)?)?,
+                    None => Vec::new(),
+                };
+                let mut block = crate::memory_pool::MEMORY_POOL.acquire(bytes.len());
+                block.into_slice_mut().copy_from_slice(&bytes);
+                let name = version.values[slot].0.clone();
+                version.values[slot] = (name, block, crate::core::db_type::DbType::JSONB);
+            }
+        }
+        Ok(versions)
+    })
+    .await?;
+
+    // The shadow tables, which nothing names now. In a block that can still
+    // put the table back they go at its COMMIT.
+    let mut unused: Vec<String> = Vec::new();
+    for column in &apart {
+        if !database.json_shadow_in_use(&column.shadow_table) {
+            shadow_tables_under(database, &column.shadow_table, 0, &mut unused);
+        }
+    }
+    if database.block_holds_rows(table_name) {
+        let drops = unused
+            .into_iter()
+            .map(|shadow| {
+                let sql = format!("DROP TABLE IF EXISTS {}", crate::core::rql::views::quote_ident(&shadow));
+                (shadow, sql)
+            })
+            .collect();
+        database.block_drop_defer(database.transactions.top_level(tx), drops).await?;
+    } else {
+        for shadow in unused {
+            // The documents are in the rows: what is left takes room only.
+            if let Err(e) = database.drop_table(&shadow).await {
+                error!("{}'s documents are in its rows again, but {} could not be dropped: {}", table_name, shadow, e);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `shadow`, and every shadow table that holds a part of its documents.
+pub(crate) fn shadow_tables_under(database: &Database, shadow: &str, depth: usize, found: &mut Vec<String>) {
+    use crate::core::rql::json_map;
+    if depth > json_map::MAX_NESTING_DEPTH || found.iter().any(|t| t == shadow) {
+        return;
+    }
+    let Some(view) = database.schema_view(shadow) else { return };
+    let nested: Vec<String> = view
+        .schema()
+        .fields
+        .iter()
+        .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_flag(&f.name))
+        .map(|f| json_map::shadow_table_name(shadow, &f.name))
+        .collect();
+    drop(view);
+    found.push(shadow.to_string());
+    for table in nested {
+        shadow_tables_under(database, &table, depth + 1, found);
+    }
+}
+
 /// What a table has that a column-only table cannot keep: all that reads a
 /// row by its place.
 pub(crate) fn column_only_obstacle(schema: &crate::core::row::schema::TableSchema) -> Option<&'static str> {
@@ -24874,7 +25166,7 @@ pub(crate) fn column_only_obstacle(schema: &crate::core::row::schema::TableSchem
     } else if schema.foreign_keys.iter().any(|k| !k.is_deleted) {
         Some("a FOREIGN KEY")
     } else if schema.json_columns.iter().any(|c| !c.is_deleted) {
-        Some("a JSON column")
+        Some("a JSON column kept in a table of its own (ALTER TABLE … SET (json_storage = inline) brings it back)")
     } else if schema.secondary_indexes.iter().any(|i| !i.is_deleted) || schema.path_indexes.iter().any(|i| !i.is_deleted) {
         Some("an index")
     } else {
@@ -25192,6 +25484,12 @@ async fn execute_alter_table_action(
             // Boxed: the rewrite's state would otherwise sit in this
             // statement's future, which is near its stack limit.
             return match Box::pin(recompress(database, &plan.table_name, &schema, tx)).await {
+                Ok(()) => ddl_ok(0),
+                Err(e) => ddl_error(&e),
+            };
+        }
+        AlterAction::InlineJson => {
+            return match Box::pin(store_json_inline(database, &plan.table_name, &schema, tx)).await {
                 Ok(()) => ddl_ok(0),
                 Err(e) => ddl_error(&e),
             };
@@ -36139,7 +36437,16 @@ mod panic_answer_tests {
             assert_eq!(answer, "insufficient resources: too many open files");
             assert_eq!(crate::pgwire::sqlstate_for(answer), "53000");
         }
+        let caught = std::panic::catch_unwind(|| panic!("could not open t.db: {}", std::io::Error::from_raw_os_error(13))).unwrap_err();
+        assert_eq!(crate::pgwire::sqlstate_for(super::panic_answer(&*caught)), "58030");
         assert!(super::panic_answer(&"index out of bounds").starts_with("internal error"));
+        // And where the error was returned, whoever put words around it.
+        if cfg!(unix) {
+            for (errno, code) in [(24, "53000"), (23, "53000"), (5, "58030"), (30, "58030")] {
+                let said = format!("could not record the key: {}", std::io::Error::from_raw_os_error(errno));
+                assert_eq!(crate::pgwire::sqlstate_for(&said), code, "{said}");
+            }
+        }
     }
 }
 

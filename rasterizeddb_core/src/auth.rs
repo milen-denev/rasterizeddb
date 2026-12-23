@@ -1357,6 +1357,15 @@ pub enum RoleStatement {
         param: String,
         value: Option<String>,
     },
+    /// `ALTER DATABASE d SET p = v`, `RESET p`, `RESET ALL`, as
+    /// `SetConfig`: what every role's sessions in the database start with.
+    /// `ALTER ROLE ALL SET …` (`name` None) says the same, since a role
+    /// belongs to one database here.
+    DatabaseConfig {
+        name: Option<String>,
+        param: String,
+        value: Option<String>,
+    },
     Drop {
         name: String,
         if_exists: bool,
@@ -1385,7 +1394,9 @@ impl RoleStatement {
             RoleStatement::AlterPassword { .. }
             | RoleStatement::Alter { .. }
             | RoleStatement::Rename { .. }
-            | RoleStatement::SetConfig { .. } => "ALTER ROLE",
+            | RoleStatement::SetConfig { .. }
+            | RoleStatement::DatabaseConfig { name: None, .. } => "ALTER ROLE",
+            RoleStatement::DatabaseConfig { .. } => "ALTER DATABASE",
             RoleStatement::Drop { .. } => "DROP ROLE",
         }
     }
@@ -1396,6 +1407,10 @@ impl RoleStatement {
 /// Kept out of `rdb_roles`, whose four columns every catalogue already has,
 /// so no catalogue is migrated; `DROP ROLE` clears them with its grants.
 pub const ROLE_ATTR_RELATION: &str = "@attr";
+
+/// Who holds the `ALTER DATABASE … SET` rows of [`ROLE_ATTR_RELATION`], in
+/// the place of a role.
+pub const DATABASE_SETTINGS: &str = "@database";
 
 /// One token of a role statement: a keyword or bare name (`Word`, as
 /// written), a quoted name, a string literal's value, a number, or
@@ -1633,7 +1648,13 @@ pub fn parse_role_statement(sql: &str) -> Option<Result<RoleStatement, String>> 
     let mut words = trimmed.split_whitespace();
     let verb = words.next()?.to_ascii_uppercase();
     let noun = words.next()?.to_ascii_uppercase();
-    if !matches!(verb.as_str(), "CREATE" | "ALTER" | "DROP") || !(noun == "ROLE" || noun == "USER") {
+    if !matches!(verb.as_str(), "CREATE" | "ALTER" | "DROP") {
+        return None;
+    }
+    if verb == "ALTER" && noun == "DATABASE" {
+        return parse_database_settings(trimmed);
+    }
+    if !(noun == "ROLE" || noun == "USER") {
         return None;
     }
     let tokens = match role_tokens(trimmed) {
@@ -1678,7 +1699,11 @@ pub fn parse_role_statement(sql: &str) -> Option<Result<RoleStatement, String>> 
                 ));
             }
             if is_word(rest.get(1), "SET") || is_word(rest.get(1), "RESET") {
-                return Some(role_set_config(name, &rest[1..]));
+                let set = role_set_config(name, &rest[1..]);
+                if is_word(rest.first(), "ALL") {
+                    return Some(set.map(|s| for_the_database(s, None)));
+                }
+                return Some(set);
             }
             let options = match role_options(&rest[1..]) {
                 Ok(options) => options,
@@ -1766,6 +1791,34 @@ pub async fn role_attrs(
     out
 }
 
+/// `ALTER DATABASE d SET|RESET …` of a setting. `None` for every other
+/// `ALTER DATABASE` (`SET TABLESPACE` among them), which is not ours.
+fn parse_database_settings(sql: &str) -> Option<Result<RoleStatement, String>> {
+    // One that names no such word is not read any further.
+    if !sql.split_whitespace().any(|w| w.eq_ignore_ascii_case("SET") || w.eq_ignore_ascii_case("RESET")) {
+        return None;
+    }
+    let tokens = role_tokens(sql).ok()?;
+    let rest = tokens.get(2..)?;
+    if !(is_word(rest.get(1), "SET") || is_word(rest.get(1), "RESET")) || is_word(rest.get(2), "TABLESPACE") {
+        return None;
+    }
+    let name = match rest.first()? {
+        RoleTok::Word(w) => w.to_ascii_lowercase(),
+        RoleTok::Quoted(w) => w.clone(),
+        _ => return None,
+    };
+    Some(role_set_config(name.clone(), &rest[1..]).map(|s| for_the_database(s, Some(name))))
+}
+
+/// A setting read as a role's, as the database's.
+fn for_the_database(statement: RoleStatement, name: Option<String>) -> RoleStatement {
+    match statement {
+        RoleStatement::SetConfig { param, value, .. } => RoleStatement::DatabaseConfig { name, param, value },
+        other => other,
+    }
+}
+
 /// Whether `actor`, no superuser, may run `statement` (roles plan R2): a
 /// role changes its own password; a CREATEROLE role creates, alters and
 /// drops roles that are not superusers, and gives none SUPERUSER.
@@ -1808,6 +1861,8 @@ pub async fn role_statement_permitted(
         | RoleStatement::Rename { name, .. }
         | RoleStatement::SetConfig { name, .. }
         | RoleStatement::Drop { name, .. } => name,
+        // Its owner's, who is CREATEROLE.
+        RoleStatement::DatabaseConfig { .. } => return Ok(()),
     };
     if lookup_role_in(database, target, tx).await.is_some_and(|r| r.is_superuser) {
         return Err(format!("permission denied: only a superuser can alter or drop the superuser \"{target}\""));
@@ -1890,7 +1945,13 @@ fn role_set_config(name: String, tokens: &[RoleTok]) -> Result<RoleStatement, St
     let set = is_word(tokens.first(), "SET");
     let mut at = 1;
     let mut param = String::new();
-    while let Some(tok) = tokens.get(at) {
+    // `SET TIME ZONE v`, which has no `TO`.
+    let time_zone = set && is_word(tokens.get(1), "TIME") && is_word(tokens.get(2), "ZONE");
+    if time_zone {
+        param.push_str("timezone");
+        at = 2;
+    }
+    while let Some(tok) = tokens.get(at).filter(|_| !time_zone) {
         match tok {
             RoleTok::Word(w) if set && (w.eq_ignore_ascii_case("TO")) => break,
             RoleTok::Punct('=') => break,
@@ -1926,17 +1987,24 @@ fn role_set_config(name: String, tokens: &[RoleTok]) -> Result<RoleStatement, St
     };
     if !crate::pgwire::ROLE_SETTINGS.contains(&param.as_str()) {
         return Err(format!(
-            "ALTER ROLE … SET {param} is not supported: a role keeps only {}, which a session applies at its start",
+            "SET {param} is not supported here: a role or a database keeps only {}, which a session applies at its start",
             crate::pgwire::ROLE_SETTINGS.join(", ")
         ));
     }
     if !crate::pgwire::role_setting_valid(&param, &value) {
-        return Err(format!("invalid value for parameter \"{param}\": \"{value}\""));
+        return Err(format!("invalid value for parameter \"{}\": \"{value}\"", setting_shown(&param)));
     }
     Ok(RoleStatement::SetConfig { name, param, value: Some(value) })
 }
 
-/// The `ALTER ROLE … SET` values `role` keeps, as (parameter, value).
+/// A setting's name as PostgreSQL shows it.
+pub(crate) fn setting_shown(param: &str) -> &str {
+    if param == "timezone" { "TimeZone" } else { param }
+}
+
+/// The settings a session of `role` starts with, as (parameter, value): the
+/// role's own (`ALTER ROLE … SET`), and the database's (`ALTER DATABASE …
+/// SET`) for each parameter the role has none of.
 pub async fn role_settings(database: &rclite::Arc<crate::core::database::Database>, role: &str) -> Vec<(String, String)> {
     if !database.has_table(crate::core::rql::privileges::ACL_TABLE) {
         return Vec::new();
@@ -1944,10 +2012,19 @@ pub async fn role_settings(database: &rclite::Arc<crate::core::database::Databas
     let Ok(rows) = crate::core::rql::privileges::load_shared(database, None).await else {
         return Vec::new();
     };
-    rows.iter()
-        .filter(|r| r.relation == ROLE_ATTR_RELATION && r.grantee == role)
-        .filter_map(|r| r.privilege.strip_prefix("SET:").map(|p| (p.to_string(), r.grantor.clone())))
-        .collect()
+    let kept = |holder: &str| -> Vec<(String, String)> {
+        rows.iter()
+            .filter(|r| r.relation == ROLE_ATTR_RELATION && r.grantee == holder)
+            .filter_map(|r| r.privilege.strip_prefix("SET:").map(|p| (p.to_string(), r.grantor.clone())))
+            .collect()
+    };
+    let mut settings = kept(role);
+    for (param, value) in kept(DATABASE_SETTINGS) {
+        if !settings.iter().any(|(p, _)| *p == param) {
+            settings.push((param, value));
+        }
+    }
+    settings
 }
 
 /// Removes `name`'s rows from the ACL (`privileges::ACL_TABLE`): its grants,
@@ -2019,7 +2096,9 @@ async fn drop_role_privileges(
 /// for a verifier that asks for too much work, 42710 otherwise (one that
 /// exists already).
 pub fn role_statement_sqlstate(message: &str) -> &'static str {
-    if message.contains("does not exist") {
+    if message.starts_with("ALTER DATABASE … SET ") {
+        "0A000"
+    } else if message.contains("does not exist") {
         "42704"
     } else if message.contains("cannot be dropped because some objects depend on it") {
         "2BP01"
@@ -2171,6 +2250,18 @@ pub async fn execute_role_statement_in(
             let params: Vec<&str> = if param == "all" { crate::pgwire::ROLE_SETTINGS.to_vec() } else { vec![param.as_str()] };
             for p in params {
                 crate::core::rql::privileges::set_role_attr(database, &name, &format!("SET:{p}"), value.clone(), tx).await?;
+            }
+            Ok(())
+        }
+        RoleStatement::DatabaseConfig { name, param, value } => {
+            if let Some(name) = name.filter(|n| *n != database.name) {
+                return Err(format!(
+                    "ALTER DATABASE … SET changes the database the session is in: connect to \"{name}\" and run it there"
+                ));
+            }
+            let params: Vec<&str> = if param == "all" { crate::pgwire::ROLE_SETTINGS.to_vec() } else { vec![param.as_str()] };
+            for p in params {
+                crate::core::rql::privileges::set_role_attr(database, DATABASE_SETTINGS, &format!("SET:{p}"), value.clone(), tx).await?;
             }
             Ok(())
         }
@@ -2438,6 +2529,28 @@ mod tests {
             RoleStatement::SetConfig { name: "w".into(), param: "rdb.shape_change".into(), value: None }
         );
         assert!(parse_role_statement("ALTER ROLE w SET search_path = x").unwrap().is_err(), "only the applied settings");
+        let zone = |sql: &str| parse_role_statement(sql).unwrap();
+        let athens = Some("Europe/Athens".to_string());
+        assert_eq!(
+            zone("ALTER ROLE w SET TIME ZONE 'Europe/Athens'"),
+            Ok(RoleStatement::SetConfig { name: "w".into(), param: "timezone".into(), value: athens.clone() })
+        );
+        assert_eq!(zone("ALTER ROLE w SET TimeZone TO 'Nowhere/X'"), Err("invalid value for parameter \"TimeZone\": \"Nowhere/X\"".into()));
+        assert_eq!(
+            zone("ALTER DATABASE Shop SET timezone = 'Europe/Athens'"),
+            Ok(RoleStatement::DatabaseConfig { name: Some("shop".into()), param: "timezone".into(), value: athens.clone() })
+        );
+        assert_eq!(
+            zone("ALTER ROLE ALL SET timezone TO 'Europe/Athens'"),
+            Ok(RoleStatement::DatabaseConfig { name: None, param: "timezone".into(), value: athens })
+        );
+        assert_eq!(
+            zone("ALTER DATABASE shop RESET ALL"),
+            Ok(RoleStatement::DatabaseConfig { name: Some("shop".into()), param: "all".into(), value: None })
+        );
+        for other in ["ALTER DATABASE shop SET TABLESPACE fast", "ALTER DATABASE shop ENCRYPTION KEY 'file:/set'", "ALTER DATABASE set OWNER TO x"] {
+            assert!(parse_role_statement(other).is_none(), "{other}");
+        }
         assert!(parse_role_statement("ALTER ROLE w SET statement_timeout = 'soon'").unwrap().is_err());
         assert_eq!(
             parse_role_statement("ALTER USER a RENAME TO b").unwrap().unwrap(),

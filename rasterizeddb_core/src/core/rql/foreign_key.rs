@@ -708,7 +708,7 @@ pub fn stage<S: StorageIO>(
 /// Returns whether one was found. The records keep their slots so the file
 /// stays a fixed-stride array.
 pub async fn remove<S: StorageIO>(schema_io: Arc<S>, name: &str) -> io::Result<bool> {
-    let io = schema_io.create_new(sidecar_name(&schema_io)).await;
+    let io = schema_io.try_create_new(sidecar_name(&schema_io)).await?;
     let len = io.get_len().await;
     let stored = crate::core::rql::unique_key::stored_name(name);
     let count = len / FOREIGN_KEY_SIZE;
@@ -753,7 +753,7 @@ pub async fn remove<S: StorageIO>(schema_io: Arc<S>, name: &str) -> io::Result<b
 /// hold them, as PostgreSQL does. Every pair of a composite key names the
 /// parent, so all of them are marked. Returns how many keys it marked.
 pub async fn remove_referencing<S: StorageIO>(schema_io: Arc<S>, parent: &str) -> io::Result<usize> {
-    let io = schema_io.create_new(sidecar_name(&schema_io)).await;
+    let io = schema_io.try_create_new(sidecar_name(&schema_io)).await?;
     let len = io.get_len().await;
     let mut marked = 0;
     let count = len / FOREIGN_KEY_SIZE;

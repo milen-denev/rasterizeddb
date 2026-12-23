@@ -270,6 +270,7 @@ where
         startup_shape_change(&parameters),
         startup_statement_memory(&parameters),
         startup_zone(&parameters).ok().flatten(),
+        startup_login_settings(&parameters),
     );
     // Before the front end hears that the session is open.
     let _ = told.set(SessionTold { cancel: registration.session.clone(), limit_ms: startup.0 });

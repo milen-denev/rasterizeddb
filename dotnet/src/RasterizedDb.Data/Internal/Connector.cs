@@ -367,7 +367,7 @@ internal sealed class Connector : IDisposable
 
     /// <summary>
     /// The requests a connection sends before any statement: the database or role of a connection that
-    /// ran no exchange, then the request for notices.
+    /// ran no exchange, the application's name, then the request for notices.
     /// </summary>
     private async ValueTask SetUp(bool async, CancellationToken token)
     {
@@ -398,6 +398,16 @@ internal sealed class Connector : IDisposable
             {
                 answer.Return();
             }
+        }
+
+        if (Settings.ApplicationRequest is { } application)
+        {
+            BeginRequest();
+            Writer.Write(application);
+            await Send(async, token).ConfigureAwait(false);
+            // A server that does not know the request runs nothing of it, and lists the connection as before.
+            var answer = await ReadFrame(async, Settings.MaxMessageSize, token).ConfigureAwait(false);
+            answer.Return();
         }
 
         if (Settings.Notices)

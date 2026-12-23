@@ -532,6 +532,8 @@ impl StorageIO for DbStorageProvider {
     async fn try_create_new(&self, name: String) -> std::io::Result<Self> {
         match self {
             Self::File(p) => Ok(Self::File(p.try_create_new(name).await?)),
+            #[cfg(feature = "storage_pools")]
+            Self::Mirror(p) => Ok(Self::Mirror(p.try_create_new(name).await?)),
             other => Ok(other.create_new(name).await),
         }
     }
