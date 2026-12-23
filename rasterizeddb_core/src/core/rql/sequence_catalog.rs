@@ -813,9 +813,15 @@ pub fn owned_sequences(database: &Database) -> Vec<(String, String, String)> {
 /// ([`implicit_sequences`]) is: the one it is named by, not one that reads it
 /// too (`CREATE TABLE … (LIKE …)`), which may be another role's.
 pub fn table_of<'a>(all: &'a [(String, String, String)], name: &str) -> Option<&'a str> {
-    let mut readers = all.iter().filter(|(s, _, _)| s == name);
-    let own = |(s, table, column): &&(String, String, String)| *s == sequence::sequence_name(table, column);
-    readers.clone().find(own).or_else(|| readers.next()).map(|(_, table, _)| table.as_str())
+    named_for(all, name).or_else(|| all.iter().find(|(s, _, _)| s == name).map(|(_, table, _)| table.as_str()))
+}
+
+/// The table whose column reads the sequence `name` and that it is named by
+/// (`<table>_<column>_seq`), whether it has a row of its own or not.
+pub fn named_for<'a>(all: &'a [(String, String, String)], name: &str) -> Option<&'a str> {
+    all.iter()
+        .find(|(s, table, column)| s == name && *s == sequence::sequence_name(table, column))
+        .map(|(_, table, _)| table.as_str())
 }
 
 /// The implicit sequences that are columns' of `table`: they have no rows of
@@ -837,7 +843,9 @@ pub fn of_table(database: &Database, table: &str) -> Vec<String> {
 ///
 /// An implicit one (of `all`, [`implicit_sequences`]) has no owner of its own
 /// here: it is its table's owner's, whoever a write to the table lets advance
-/// it and a read lets read it may do so, and so may who was granted it.
+/// it and a read lets read it may do so, and so may who was granted it. One
+/// `ADD COLUMN … SERIAL` made has a row, and through 1.2.9 no owner: it is
+/// its table's too, until it is given one (`privileges::assign_owners`).
 pub fn allowed(
     database: &Database,
     rows: &[crate::core::rql::privileges::AclRow],
@@ -853,9 +861,12 @@ pub fn allowed(
         "select" => (&["SELECT"], &["SELECT"]),
         _ => (&["UPDATE"], &["INSERT", "UPDATE"]),
     };
-    if sequence::explicit(database.id, name).is_none()
-        && let Some(table) = table_of(all, name)
-    {
+    let of = match sequence::explicit(database.id, name) {
+        None => table_of(all, name),
+        Some(_) if privileges::owner_of(rows, name).is_none() => named_for(all, name),
+        Some(_) => None,
+    };
+    if let Some(table) = of {
         return of_table.iter().any(|p| privileges::allows(rows, role, table, p))
             || needs.iter().any(|p| privileges::granted(rows, role, name, p));
     }

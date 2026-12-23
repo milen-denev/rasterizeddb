@@ -1510,10 +1510,16 @@ pub async fn assign_owners(database: &Arc<Database>, owner: &str) -> Result<usiz
     let rows = load(database, None).await?;
     let legacy = !rows.iter().any(|r| r.relation == UPGRADE_MARKER);
     let mut assigned = 0usize;
+    let of_columns = crate::core::rql::sequence_catalog::implicit_sequences(database);
     for name in owned_relation_names(database).await {
         if owner_of(&rows, &name).is_some() {
             continue;
         }
+        // A sequence `ADD COLUMN … SERIAL` made is its table's owner's: the
+        // database's, whoever else has the table could not call it.
+        let owner = crate::core::rql::sequence_catalog::named_for(&of_columns, &name)
+            .and_then(|table| owner_of(&rows, table))
+            .unwrap_or(owner);
         let row = AclRow {
             relation: name.clone(),
             grantee: owner.to_string(),

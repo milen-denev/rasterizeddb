@@ -1646,7 +1646,9 @@ pub(super) async fn own_with_table(database: &Arc<Database>, state: &SessionStat
     let tx = state.current_tx();
     let rows = privileges::load_shared(database, tx).await.unwrap_or_default();
     let me = state.principal.name.clone();
-    let owner = privileges::owner_of(&rows, table).unwrap_or(&me).to_string();
+    // (A session's temporary table hides another's of its name.)
+    let temporary = state.temp_tables.iter().any(|t| t.name == table || t.real == table);
+    let owner = privileges::owner_of(&rows, table).filter(|_| !temporary).unwrap_or(&me).to_string();
     let row = AclRow { relation: sequence.to_string(), grantee: owner, privilege: "OWNER".into(), grantor: me, grantable: false };
     if let Err(e) = privileges::put(database, &row, tx).await {
         log::warn!("the owner of \"{sequence}\" could not be recorded: {e}");

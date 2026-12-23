@@ -1028,3 +1028,24 @@ async fn a_table_made_after_anothers_needs_its_rights() {
     refused(&db, &mut s, "CREATE TABLE IF NOT EXISTS alike_too (LIKE kk)").await;
     refused(&db, &mut s, "CREATE TEMP TABLE IF NOT EXISTS alike (LIKE kk)").await;
 }
+
+/// The sequence an `ADD COLUMN … SERIAL` made through 1.2.9 has no owner: it
+/// is its table's owner's to call, and is given that one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_added_columns_sequence_without_an_owner_is_its_tables() {
+    use crate::core::rql::privileges;
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice, bob").await;
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "CREATE TABLE kk (id INT)").await;
+    ok(&db, &mut s, "ALTER TABLE kk ADD COLUMN c BIGSERIAL").await;
+    privileges::delete_where(&db, "relation = 'kk_c_seq'", None).await.unwrap();
+    assert_eq!(privileges::owner_of(&privileges::load(&db, None).await.unwrap(), "kk_c_seq"), None);
+    ok(&db, &mut s, "SELECT nextval('kk_c_seq')").await;
+    act_as(&mut s, Some("bob"));
+    refused(&db, &mut s, "SELECT nextval('kk_c_seq')").await;
+    privileges::assign_owners(&db, "rasterized").await.unwrap();
+    assert_eq!(privileges::owner_of(&privileges::load(&db, None).await.unwrap(), "kk_c_seq"), Some("alice"));
+}
