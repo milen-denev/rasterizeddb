@@ -8872,6 +8872,9 @@ pub(crate) fn refine_syntax_sqlstate<'a>(sqlstate: &'a str, message: &str) -> &'
         // `GROUP BY 3` or `ORDER BY 3` past the select list:
         // invalid_column_reference, as `sqlstate_for` maps it.
         "42P10"
+    } else if message.starts_with("could not identify an ") && message.ends_with(" operator for type json") {
+        // `json` compared or sorted: undefined_function, as PostgreSQL.
+        "42883"
     } else if message.contains(" types ") && message.ends_with(" cannot be matched") {
         // `CASE types integer and text cannot be matched` — PostgreSQL's
         // datatype_mismatch.
@@ -16419,6 +16422,14 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // derived table it failed in.
     if has(" types ") && has(" cannot be matched") {
         return "42804";
+    }
+    // "UNION could not convert type text[] to integer[]": cannot_coerce.
+    if has(" could not convert type ") {
+        return "42846";
+    }
+    // `json` compared or sorted.
+    if has("could not identify an equality operator") || has("could not identify an ordering operator") {
+        return "42883";
     }
     // `dependent_objects_still_exist`: DROP TABLE of a table other tables'
     // foreign keys reference, without CASCADE; DROP COLUMN of a referenced

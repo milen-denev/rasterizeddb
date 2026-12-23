@@ -234,6 +234,17 @@ impl SchemaField {
         }
     }
 
+    /// [`Self::literal_type`], and an array column with its element type.
+    pub fn declared_type(&self) -> DbType {
+        use crate::core::rql::type_modifier::{described_element, TextTypmod};
+        match (&self.db_type, self.text_typmod()) {
+            (DbType::ARRAY, Some(TextTypmod::Element(code))) => {
+                described_element(code).map_or(DbType::ARRAY, DbType::ARRAYOF)
+            }
+            _ => self.literal_type(),
+        }
+    }
+
     pub fn set_unique(&mut self) {
         self.is_unique = true;
     }

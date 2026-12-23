@@ -1472,7 +1472,7 @@ pub(crate) fn query_output_types(
     let view = database.schema_view(&qr.table_name)?;
     let parsed = crate::core::rql::lexer_query::row_fetch_from_select_query(purpose, &view.schema().fields).ok()?;
     if let Some(plan) = &parsed.aggregate {
-        return Some(plan.items.iter().map(|i| i.result_type()).collect());
+        return Some(plan.items.iter().map(|i| i.declared_type()).collect());
     }
     if !parsed.select_items.is_empty() {
         // A `NULL` constant is reported as NULL, not as the text it is
@@ -1493,12 +1493,26 @@ pub(crate) fn query_output_types(
                         db_type: crate::core::db_type::DbType::F64,
                         ..
                     } if constants_as_numeric => crate::core::db_type::DbType::DECIMAL,
-                    other => other.result_type(),
+                    other => other.declared_type(),
                 })
                 .collect(),
         );
     }
-    None
+    // Columns alone, or a `*`.
+    let fields = &view.schema().fields;
+    parsed
+        .requested_row_fetch
+        .columns_fetching_data
+        .iter()
+        .take(parsed.visible_columns)
+        .map(|c| {
+            fields
+                .iter()
+                .find(|f| f.write_order == c.schema_id)
+                .or_else(|| fields.get(c.schema_id as usize))
+                .map(|f| f.declared_type())
+        })
+        .collect()
 }
 
 /// Makes every `DECIMAL` cell of a subquery's rows say its own scale, from
@@ -9768,6 +9782,14 @@ pub(crate) fn set_op_branch_spans(sql: &str) -> Vec<(usize, usize)> {
         .collect()
 }
 
+/// Whether describing `sql` would answer a subquery of it, which may draw
+/// from a sequence.
+fn holds_a_subquery(sql: &str) -> bool {
+    crate::core::rql::subquery::find_scalar_subquery(sql).is_some()
+        || crate::core::rql::subquery::find_in_subquery(sql).is_some()
+        || crate::core::rql::subquery::find_exists(sql).is_some()
+}
+
 /// The name and type of each column `sql` answers, as a client is told them,
 /// a `timestamp` told from a `timestamptz`; empty when they cannot be said.
 fn described_columns<'a>(
@@ -9869,8 +9891,25 @@ async fn execute_union_inner(sql: &str, database: &Arc<Database>, tx: TxId) -> V
     };
     // A string constant beside a typed column, as that type
     // (`set_ops::type_string_constants`).
-    crate::core::rql::set_ops::type_string_constants(&mut parts, database);
+    let open = match crate::core::rql::set_ops::type_string_constants(&mut parts, database) {
+        Ok(open) => open,
+        Err(e) => return ddl_error(&e),
+    };
     let parts = parts;
+    // One beside a branch whose text does not tell its type: refused where
+    // its description says it is not text.
+    if !open.is_empty() {
+        for branch in &parts.branches {
+            let branch = crate::core::sql_scan::without_outer_parentheses(branch);
+            if crate::core::rql::join::find_keyword(branch, "FROM", 0).is_none() || holds_a_subquery(branch) {
+                continue;
+            }
+            let columns = described_columns(branch, database).await;
+            if let Some(e) = crate::core::rql::set_ops::refuse_open_constants(&open, &columns) {
+                return ddl_error(&e);
+            }
+        }
+    }
     let kinds = branch_columns(&parts, database).await;
     // Columns of two families at one position: PostgreSQL's 42804
     // (`set_ops::refuse_mismatched_columns`).
@@ -9958,10 +9997,7 @@ async fn execute_union_inner(sql: &str, database: &Arc<Database>, tx: TxId) -> V
             // twice. With one left, the column stays of no known type.
             let unfiltered = if crate::core::rql::join::split_union(branch).is_some() { None } else { crate::pgwire::without_where(branch) };
             let text = unfiltered.as_deref().unwrap_or(branch);
-            if crate::core::rql::subquery::find_scalar_subquery(text).is_some()
-                || crate::core::rql::subquery::find_in_subquery(text).is_some()
-                || crate::core::rql::subquery::find_exists(text).is_some()
-            {
+            if holds_a_subquery(text) {
                 continue;
             }
             let columns = described_columns(text, database).await;
@@ -9974,6 +10010,12 @@ async fn execute_union_inner(sql: &str, database: &Arc<Database>, tx: TxId) -> V
                 }
             }
             whole = !columns.is_empty() && types.iter().all(Option::is_some);
+        }
+        if compares && types.contains(&Some(crate::core::db_type::DbType::JSONTEXT)) {
+            return ddl_error(crate::core::rql::set_ops::NO_JSON_EQUALITY);
+        }
+        if combined.sorts_json(&types) {
+            return ddl_error(crate::core::rql::set_ops::NO_JSON_ORDER);
         }
         combined.set_types(&types);
     }

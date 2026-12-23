@@ -3715,6 +3715,16 @@ pub(crate) fn declared_item_types_among(
     database: &Arc<Database>,
     relations: &[(String, ScratchFields)],
 ) -> Vec<Option<DbType>> {
+    declared_item_fields_among(query, database, relations).into_iter().map(|f| f.map(|f| f.literal_type())).collect()
+}
+
+/// The column behind each output column of `query`, as
+/// [`declared_item_types_among`] finds it.
+pub(crate) fn declared_item_fields_among(
+    query: &str,
+    database: &Arc<Database>,
+    relations: &[(String, ScratchFields)],
+) -> Vec<Option<SchemaField>> {
     let Some(list) = select_list_of(query) else {
         return Vec::new();
     };
@@ -3740,7 +3750,7 @@ pub(crate) fn declared_item_types_among(
             bare_column(min_max_argument(text).unwrap_or(text)).unwrap_or_default()
         })
         .collect();
-    declared_types_among(query, &labels, database, relations)
+    declared_fields_among(query, &labels, database, relations)
 }
 
 /// The output name of each item in a `SELECT`'s list: its alias, or the
