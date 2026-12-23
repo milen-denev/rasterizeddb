@@ -458,13 +458,21 @@ mod unix {
             Err(Kept::Now(why))
         };
         tell!(PROGRESS, "process {id} is ready");
+        // The place for work done ahead of the close while this server still
+        // serves (writing out what the new process then need not rebuild):
+        // before the wait for the transactions, not after it, or those begun
+        // while it ran would have the drain alone. The update can still be
+        // called off after it, by the lines below or by a stop, so such work
+        // must be of a kind that can be left as it is; what stands for it is
+        // to be dropped after `off` has ended the new process.
         if let Err(why) = transactions_end(options, asked).await {
             return off(why);
         }
-        // The place for work done ahead of the close while this server still
-        // serves (writing out what the new process then need not rebuild).
-        // The update can still be called off after it, by the lines below or
-        // by a stop, so such work must be of a kind that can be left as it is.
+        // With `--stop-delay-secs` a stop is under way long before
+        // `shutdown::begin` says so.
+        if crate::shutdown::leaving() {
+            return off(LEAVING.into());
+        }
         if new_process_ended() {
             return off("the new process ended while it waited; its own message is above".into());
         }
@@ -615,6 +623,18 @@ mod unix {
         }
     }
 
+    /// This process ends for good: a new one still waiting to take over goes
+    /// first, or it would find this one gone and serve on after a stop.
+    pub fn end_started() {
+        let started = STARTED.swap(0, Ordering::SeqCst);
+        if started != 0 {
+            tell!(UNKNOWN, "given up, the server was told to stop");
+            // SAFETY: a child of this process; whoever ends it clears the
+            // number before it is reaped.
+            unsafe { libc::kill(started, libc::SIGKILL) };
+        }
+    }
+
     /// Last thing in `main`, the databases closed: if this was a handover,
     /// becomes its watcher. Returns when it was not (the process ends), a new
     /// process that was still to take over ended first: left alone, it would
@@ -622,13 +642,7 @@ mod unix {
     pub fn finish() {
         let offer = offered().take();
         let Some(offer) = offer.filter(|_| handing_over()) else {
-            let started = STARTED.swap(0, Ordering::SeqCst);
-            if started != 0 {
-                tell!(UNKNOWN, "given up, the server was told to stop");
-                // SAFETY: a child of this process; whoever ends it clears the
-                // number before it is reaped.
-                unsafe { libc::kill(started, libc::SIGKILL) };
-            }
+            end_started();
             return;
         };
         let Offer { link, child, sockets: listening, open } = offer;
@@ -844,6 +858,7 @@ mod none {
     pub fn listener_ready() {}
     pub fn watch_signal(_options: Options) {}
     pub fn cancel() {}
+    pub fn end_started() {}
     pub fn finish() {}
 }
 #[cfg(not(unix))]

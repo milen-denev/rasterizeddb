@@ -195,9 +195,13 @@ where
         if crate::handover::handing_over() {
             // The first signal of a handover ends the process that was to
             // take over: this one goes on closing, and nothing follows it.
-            tokio::select! {
-                _ = termination_signal() => {}
-                _ = &mut report => {}
+            // One that came just before the handover began, or within the
+            // stop delay, was that signal.
+            if !LEAVING.load(std::sync::atomic::Ordering::Acquire) {
+                tokio::select! {
+                    _ = termination_signal() => {}
+                    _ = &mut report => {}
+                }
             }
             let _ = tokio::task::spawn_blocking(crate::handover::cancel).await;
         }
@@ -206,6 +210,7 @@ where
             _ = &mut report => {}
         }
         warn!("Second termination signal received, exiting immediately");
+        crate::handover::end_started();
         std::process::exit(130);
     });
 }
