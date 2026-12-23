@@ -1680,6 +1680,19 @@ async fn object_ddl_refusal(
     if first == "DROP" && up.get(at).is_some_and(|w| w == "IF") && up.get(at + 1).is_some_and(|w| w == "EXISTS") {
         at += 2;
     }
+    if first == "DROP" {
+        // Every name of the list: each is dropped.
+        let list = &stmt[words.get(at)?.as_ptr() as usize - stmt.as_ptr() as usize..];
+        return crate::core::sql_scan::split_top_level(list, b',').into_iter().find_map(|item| {
+            let item = crate::core::sql_scan::after_leading_comments(item);
+            let name = object_name(item.split_whitespace().next().unwrap_or(""));
+            match privileges::owner_of(rows, &format!("@{kind}:{name}")) {
+                Some(owner) if owner == me => None,
+                Some(owner) => Some(("42501", format!("must be owner of {kind} {name} (owned by {owner})"))),
+                None => Some(("42501", format!("must be owner of {kind} {name}"))),
+            }
+        });
+    }
     let name = object_name(words.get(at)?);
     let key = format!("@{kind}:{name}");
     match privileges::owner_of(rows, &key) {

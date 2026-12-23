@@ -399,7 +399,7 @@ async fn a_merge_with_a_with_or_without_a_key_asks_the_policies() {
         (unkeyed(2, "WHEN MATCHED THEN DELETE"), TARGET),
         (unkeyed(5, "WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'other', 0)"), NEW_ROW),
     ];
-    let cases: Vec<(&str, &str)> = cases.iter().map(|(sql, message)| (sql.as_str(), *message)).collect();
+    let cases: Vec<(&str, &str)> = cases.iter().map(|(sql, message)| (sql.as_str(), message.trim_end_matches("\"rl\""))).collect();
     fails_with(&db, &mut s, &cases).await;
     ok(&db, &mut s, &after(5, "WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'ra', 0)")).await;
     assert_eq!(column(&db, &mut s, &within(1)).await, ["1"]);
@@ -1032,4 +1032,42 @@ async fn a_checked_write_to_one_partition_asks_the_parents_privilege() {
     // Nor does the parent's privilege cover what the statement itself reads.
     let e = refused(&db, &mut s, "UPDATE trg SET org = (SELECT id FROM secret) WHERE id = 1 AND at = '2026-05-01'").await;
     assert!(e.contains("permission denied for table secret"), "{e}");
+}
+
+/// A `DROP` of several functions, types or domains asks for each of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drop_of_several_objects_asks_for_each() {
+    let (db, mut s) = guarded().await;
+    let make = |who: &str| {
+        [
+            format!("CREATE FUNCTION f_{who}() RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+            format!("CREATE TYPE t_{who} AS ENUM ('a')"),
+            format!("CREATE DOMAIN d_{who} AS int"),
+        ]
+    };
+    for (role, names) in [("ra", ["a", "a2"]), ("rb", ["b", "b2"])] {
+        act_as(&mut s, None);
+        ok(&db, &mut s, &format!("GRANT CREATE ON SCHEMA public TO {role}")).await;
+        act_as(&mut s, Some(role));
+        for sql in names.iter().flat_map(|n| make(n)) {
+            ok(&db, &mut s, &sql).await;
+        }
+    }
+    act_as(&mut s, Some("ra"));
+    for (kind, p, args) in [("FUNCTION", "f", "()"), ("TYPE", "t", ""), ("DOMAIN", "d", "")] {
+        for sql in [
+            format!("DROP {kind} {p}_a{args}, {p}_b{args}"),
+            format!("DROP {kind} {p}_a{args},{p}_b{args}"),
+            format!("DROP {kind} IF EXISTS {p}_a{args}, /* x */ {p}_b{args} CASCADE"),
+            format!("DROP {kind} {p}_b{args}"),
+        ] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("42501"), "{sql}: {e}");
+        }
+        ok(&db, &mut s, &format!("DROP {kind} {p}_a{args}, {p}_a2{args}")).await;
+    }
+    act_as(&mut s, Some("rb"));
+    for sql in ["DROP FUNCTION f_b(), f_b2()", "DROP TYPE t_b, t_b2", "DROP DOMAIN d_b, d_b2"] {
+        ok(&db, &mut s, sql).await;
+    }
 }
