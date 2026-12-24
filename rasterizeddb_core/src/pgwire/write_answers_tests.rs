@@ -934,3 +934,41 @@ async fn an_action_on_another_partition_waits_for_its_rows() {
         ok(&db, &mut s, "TRUNCATE told").await;
     }
 }
+
+/// `RETURNING *` of a write joined to two relations by `USING` or `NATURAL`,
+/// on a table with triggers: a merged column comes once, and first. Every
+/// answer is PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merged_column_is_returned_once() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; RETURN NEW; END $$",
+        "CREATE TABLE t (id int PRIMARY KEY, v int)",
+        "CREATE TABLE a (n text, x int, y int)",
+        "CREATE TABLE b (y int, x int, m text)",
+        "CREATE TABLE d (x bigint, w int)",
+        "CREATE TRIGGER g BEFORE UPDATE OR DELETE ON t FOR EACH ROW EXECUTE FUNCTION tf()",
+        "INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)",
+        "INSERT INTO a VALUES ('a1', 1, 7), ('a2', 2, 8), ('a3', 3, NULL)",
+        "INSERT INTO b VALUES (7, 1, 'b1'), (9, 2, 'b2')",
+        "INSERT INTO d VALUES (1, 5)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, answer) in [
+        ("UPDATE t SET v = v + 10 FROM a JOIN b USING (x) WHERE t.id = a.x AND t.id = 1 RETURNING *", "1,11,1,a1,7,7,b1"),
+        ("UPDATE t SET v = v + 10 FROM a LEFT JOIN b USING (x) WHERE t.id = a.x AND t.id = 3 RETURNING t.v, *", "13,3,13,3,a3,NULL,NULL,NULL"),
+        ("UPDATE t SET v = v + 10 FROM a NATURAL JOIN b WHERE t.id = a.x RETURNING *", "1,21,1,7,a1,b1"),
+        ("UPDATE t SET v = v + 10 FROM a JOIN b USING (y, x) WHERE t.id = a.x RETURNING *", "1,31,7,1,a1,b1"),
+        ("DELETE FROM t USING a JOIN b USING (x) WHERE t.id = a.x AND t.id = 2 RETURNING *", "2,2,2,a2,8,9,b2"),
+    ] {
+        assert_eq!(cells(&db, &mut s, sql).await, [answer], "{sql}");
+    }
+    // Refused here: a merged column of two types, and what a longer join merges.
+    for from in ["a JOIN d USING (x)", "a FULL JOIN b USING (x)", "a JOIN b USING (x) JOIN d USING (x)"] {
+        let sql = format!("UPDATE t SET v = 0 FROM {from} WHERE t.id = a.x RETURNING *");
+        assert_eq!(refused(&db, &mut s, &sql).await.0, "0A000", "{sql}");
+    }
+    assert_eq!(cells(&db, &mut s, "SELECT * FROM t ORDER BY id").await, ["1,31", "3,13"]);
+}

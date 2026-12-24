@@ -4080,6 +4080,73 @@ fn joined_labels(joined: &str) -> Option<Vec<String>> {
     }
 }
 
+/// The columns a join gives once.
+#[derive(Debug, PartialEq)]
+enum Merged {
+    None,
+    /// `USING (…)`.
+    Listed(Vec<String>),
+    /// `NATURAL`: those of one name.
+    Alike,
+    /// In a list that is more than one inner or left join of two relations.
+    Unread,
+}
+
+fn merged_by(joined: &str) -> Merged {
+    use crate::core::rql::lock_set::{Tok, column_key, depth_at, is_kw, tokens_spanned};
+    let toks = tokens_spanned(joined).0;
+    let mut depth = 0usize;
+    let mut merged = Merged::None;
+    let (mut joins, mut other) = (0, false);
+    for (i, t) in toks.iter().enumerate() {
+        match t {
+            Tok::Punct('(') => depth += 1,
+            Tok::Punct(')') => depth = depth.saturating_sub(1),
+            _ if depth > 0 => {}
+            Tok::Punct(',') => other = true,
+            t if is_kw(t, "JOIN") => joins += 1,
+            t if ["RIGHT", "FULL"].iter().any(|w| is_kw(t, w)) => other = true,
+            t if is_kw(t, "NATURAL") => merged = Merged::Alike,
+            t if is_kw(t, "USING") => {
+                let names = toks[i + 1..].iter().take_while(|t| **t != Tok::Punct(')')).filter_map(|t| match t {
+                    Tok::Word { text, quoted } => Some(column_key(text, *quoted)),
+                    _ => None,
+                });
+                merged = Merged::Listed(names.collect());
+                // `USING (x) AS j`.
+                other |= toks.last() != Some(&Tok::Punct(')')) || (i + 2..toks.len()).any(|k| depth_at(&toks, k) == 0);
+            }
+            _ => {}
+        }
+    }
+    if merged != Merged::None && (other || joins != 1) { Merged::Unread } else { merged }
+}
+
+/// `beside`, the two relations of a join, with the columns it merges first
+/// and once, as `*` has them: they are the left one's, for an inner and a
+/// left join. `None` where the two sides' are not of one type.
+fn merged_once(mut beside: Vec<Beside>, merged: Merged) -> Option<Vec<Beside>> {
+    let [left, right] = beside.as_mut_slice() else { return None };
+    let names = match merged {
+        Merged::Listed(names) => names,
+        _ => left.columns.iter().map(|(c, _)| c.clone()).filter(|c| right.columns.iter().any(|(r, _)| r == c)).collect(),
+    };
+    let mut first = Vec::with_capacity(left.columns.len());
+    for name in names {
+        let ours = left.columns.iter().position(|(c, _)| *c == name)?;
+        let theirs = right.columns.iter().position(|(c, _)| *c == name)?;
+        let (ours, theirs) = (left.columns.remove(ours), right.columns.remove(theirs));
+        if ours.1.is_none() || ours.1 != theirs.1 {
+            return None;
+        }
+        first.push(ours);
+    }
+    first.append(&mut left.columns);
+    left.columns = first;
+    beside.retain(|b| !b.columns.is_empty());
+    Some(beside)
+}
+
 /// The relations of `joined`, the list the write reads beside its target,
 /// that the `RETURNING` `list` names, with the columns it may read of each.
 /// `None` when they cannot be told apart. `from` is the whole `FROM` list,
@@ -4095,7 +4162,7 @@ async fn returned_beside(
     target: &str,
     fields: &[crate::core::row::schema::SchemaField],
 ) -> io::Result<Result<Option<Vec<Beside>>, Failure>> {
-    use crate::core::rql::lock_set::{Tok, column_key, is_kw, tokens_spanned};
+    use crate::core::rql::lock_set::{Tok, column_key, tokens_spanned};
     let toks = tokens_spanned(list).0;
     let word = |i: usize| match toks.get(i) {
         Some(Tok::Word { text, quoted }) => Some(column_key(text, *quoted)),
@@ -4117,17 +4184,11 @@ async fn returned_beside(
     if labels.iter().any(|l| l.eq_ignore_ascii_case(target) || l == "old" || l == "new") {
         return Ok(Ok(None));
     }
-    if every {
-        // `*` has a merged column once.
-        let mut depth = 0usize;
-        for t in &tokens_spanned(joined).0 {
-            match t {
-                Tok::Punct('(') => depth += 1,
-                Tok::Punct(')') => depth = depth.saturating_sub(1),
-                t if depth == 0 && (is_kw(t, "USING") || is_kw(t, "NATURAL")) => return Ok(Ok(None)),
-                _ => {}
-            }
-        }
+    // `*` has a merged column once.
+    let merged = if every { merged_by(joined) } else { Merged::None };
+    let named = |label: &String| (0..toks.len()).any(|i| qualifies(label, i));
+    if merged == Merged::Unread || (merged != Merged::None && (!alone.is_empty() || labels.iter().any(named))) {
+        return Ok(Ok(None));
     }
     let mut out: Vec<Beside> = Vec::new();
     for label in labels {
@@ -4164,6 +4225,9 @@ async fn returned_beside(
             }
             return Ok(Err(("42703".into(), format!("column {label}.{name} does not exist"))));
         }
+    }
+    if merged != Merged::None {
+        return Ok(Ok(merged_once(out, merged)));
     }
     Ok(Ok(Some(out)))
 }
