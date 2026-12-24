@@ -29426,6 +29426,16 @@ async fn execute_with_need_inner(
                                     untruncated.push((name.clone(), why));
                                 }
                             }
+                            // One table that cannot be compacted does not
+                            // keep a bare VACUUM FULL from the others.
+                            Err(e) if request.table_name.is_none() => {
+                                error!("VACUUM FULL failed for {}: {}", name, e);
+                                crate::core::notice::push(
+                                    "WARNING",
+                                    "01000",
+                                    format!("VACUUM FULL skipped table \"{name}\": {e}"),
+                                );
+                            }
                             Err(e) => {
                                 error!("VACUUM FULL failed for {}: {}", name, e);
                                 let mut result = vec![3u8];
