@@ -680,11 +680,8 @@ async fn run_over(database: &Arc<Database>, state: &mut SessionState, stmt: &str
     }
     let mark = |n: usize| format!("'\u{1}set_config {n}'::text");
     let marked = over.with(stmt, mark);
-    let acl = match session_values::names_privilege_function(&marked) {
-        true => crate::core::rql::privileges::load_shared(database, state.current_tx()).await.ok(),
-        false => None,
-    };
-    let mut text = match session_rewrite(state, &marked, acl.as_deref().map(Vec::as_slice), database) {
+    let rights = super::rights_asked(database, state, &marked).await;
+    let mut text = match session_rewrite(state, &marked, rights.as_ref(), database) {
         Ok(Some(text)) => text,
         Ok(None) => marked,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
@@ -750,11 +747,8 @@ async fn settled(database: &Arc<Database>, state: &SessionState, item: String) -
     if crate::core::rql::functions::may_call_a_routine(database, &text).await {
         return Err(refusal("after an item that calls a function of this database"));
     }
-    let acl = match session_values::names_privilege_function(&text) {
-        true => crate::core::rql::privileges::load_shared(database, state.current_tx()).await.ok(),
-        false => None,
-    };
-    match session_rewrite(state, &text, acl.as_deref().map(Vec::as_slice), database) {
+    let rights = super::rights_asked(database, state, &text).await;
+    match session_rewrite(state, &text, rights.as_ref(), database) {
         Ok(Some(text)) => Ok(text["SELECT ".len()..].to_string()),
         Ok(None) => Ok(item),
         Err((code, message)) => Err((code.to_string(), message)),

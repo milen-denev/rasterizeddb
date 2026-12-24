@@ -237,7 +237,7 @@ pub(super) async fn row_condition(
     let actor = policies::Actor { role: &state.principal.name, superuser: false };
     let read = format!("SELECT 1 FROM {}", views::quote_ident(table));
     let Some(context) = policies::context(database, &read, &actor, state.current_tx()).await? else { return Ok(None) };
-    policies::row_condition(&context, table, &actor, &|pred: &str| with_session_values(database, state, context.acl(), pred), command)
+    policies::row_condition(&context, table, &actor, &|pred: &str| with_session_values(database, state, context.rights(), pred), command)
 }
 
 /// The session as the rows of a table are read for its policies, put back
