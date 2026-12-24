@@ -392,14 +392,16 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
     if let Some(shard) = pinned
         && let Some((code, message)) = Box::pin(session.open_at_login(shard)).await
     {
-        if code == "28000" {
+        if login_keys::ends_keys(&code) {
             shared.auth.forget(&session.login.database, &session.login.role);
         }
-        Box::pin(session.close_all()).await;
         shared.cancels.remove((pid, secret));
         out.clear();
         pg::error(&mut out, "FATAL", &code, &message);
-        return pg::write_all(s, &out).await;
+        // Told first: a shard that does not answer holds up its close too.
+        let told = pg::write_all(s, &out).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), Box::pin(session.close_all())).await;
+        return told;
     }
     if let Err(e) = pg::write_all(s, &out).await {
         Box::pin(session.close_all()).await;
@@ -938,6 +940,83 @@ mod firewall_tests {
             assert_eq!(code, "28000", "{msg}");
             assert!(msg.contains("no access to database \"fw_pg_live\""), "{msg}");
             assert!(message(&mut c).await.is_none(), "and the connection closes");
+        });
+    }
+
+    /// Logs in as `alice` to `database`: the code and text it is refused
+    /// with, or the connection.
+    async fn enter(addr: std::net::SocketAddr, database: &str) -> Result<tokio::net::TcpStream, (String, String)> {
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        c.write_all(&startup("alice", database)).await.unwrap();
+        loop {
+            match message(&mut c).await.expect("an answer") {
+                (b'E', b) => return Err(fields(&b)),
+                (b'Z', _) => return Ok(c),
+                _ => {}
+            }
+        }
+    }
+
+    fn routed() -> crate::state::Shared {
+        let mut cfg = Config::default();
+        cfg.auth = AuthMode::Trust;
+        cfg.user_routing = crate::config::UserRoutingMode::Require;
+        cfg.max_in_flight = 8;
+        let mut shared = crate::probe_shared(cfg);
+        shared.hooks.user_routing = Arc::new(PinnedToZero);
+        shared
+    }
+
+    #[test]
+    fn a_login_its_shard_refuses_or_does_not_answer_ends() {
+        use std::sync::atomic::Ordering;
+        with_gateway_on(routed(), |addr, shared| async move {
+            let shard = crate::test_shard::TestShard::serve(&shared);
+            for code in [b"42501", b"28P01", b"28000", b"53300"] {
+                shard.refuse(Some(code));
+                let (told, text) = enter(addr, "acme").await.expect_err("refused");
+                assert_eq!((told.as_bytes(), text.as_str()), (&code[..], "refused by the shard"));
+            }
+            // One that is no refusal of this client is not the login's.
+            shard.refuse(Some(b"RDB01"));
+            enter(addr, "acme").await.expect("it is logged in");
+            shard.refuse(None);
+            shard.mute.store(true, Ordering::SeqCst);
+            let began = std::time::Instant::now();
+            let (told, text) = enter(addr, "acme").await.expect_err("nobody answers");
+            assert_eq!(told, "08006", "{text}");
+            assert!(began.elapsed() < crate::login_keys::ANSWERED_IN + Duration::from_secs(2));
+            shard.mute.store(false, Ordering::SeqCst);
+            enter(addr, "acme").await.expect("it answers again");
+        });
+    }
+
+    /// One customer's statements fill its part of the link to a shard, and
+    /// the other's go on.
+    #[test]
+    fn a_customers_statements_leave_the_link_to_the_others() {
+        use std::sync::atomic::Ordering;
+        with_gateway_on(routed(), |addr, shared| async move {
+            let shard = crate::test_shard::TestShard::serve(&shared);
+            shard.busy.store(true, Ordering::SeqCst);
+            let mut mine = Vec::new();
+            for _ in 0..10 {
+                let mut c = enter(addr, "acme").await.unwrap();
+                c.write_all(&put(b'Q', b"SELECT 1\0")).await.unwrap();
+                mine.push(c);
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(shard.waiting.load(Ordering::SeqCst), 2, "a quarter of the link's eight");
+            shard.busy.store(false, Ordering::SeqCst);
+            let mut other = enter(addr, "globex").await.unwrap();
+            other.write_all(&put(b'Q', b"SELECT 1\0")).await.unwrap();
+            let (t, _) = tokio::time::timeout(Duration::from_secs(5), message(&mut other)).await.expect("not behind them").unwrap();
+            assert_eq!(t, b'C');
+            // And the ones that waited have their turn.
+            shard.go.notify_waiters();
+            for c in &mut mine {
+                assert_eq!(message(c).await.unwrap().0, b'C');
+            }
         });
     }
 }

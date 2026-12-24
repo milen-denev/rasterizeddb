@@ -30,6 +30,26 @@ pub const LEAST: Duration = Duration::from_millis(1);
 /// on with those: a shard that restarts does not hold it up for longer.
 pub const PATIENCE: Duration = Duration::from_secs(1);
 
+/// How long a login waits for an answer of a shard that took its request (the
+/// keys, the session it opens), besides `shard_down_wait_secs` for one that
+/// is away: a shard that never answers holds no login for longer.
+pub const ANSWERED_IN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+
+/// A login's refusal by its shard that is the client's to hear, with the
+/// shard's code: its database's or role's number of connections, a role that
+/// is gone, may not connect or whose password is over, a database that is
+/// gone, a parameter that is refused. After any other the login goes on, and
+/// its first statement opens the session.
+pub fn is_refusal(sqlstate: &str) -> bool {
+    matches!(sqlstate, "53300" | "28000" | "28P01" | "42501" | "3D000" | "22023")
+}
+
+/// Whether a refusal says that the keys the login was proven against are no
+/// longer the role's: none are kept for the next one.
+pub fn ends_keys(sqlstate: &str) -> bool {
+    matches!(sqlstate, "28000" | "28P01")
+}
+
 /// Where one login's keys are asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeysFrom {
@@ -106,13 +126,10 @@ impl KeysFrom {
     {
         let least = tokio::time::Instant::now() + LEAST;
         let kept = shared.auth.get(&self.database, &self.role);
-        let answers = if kept.is_some() {
-            match tokio::time::timeout(PATIENCE, asking).await {
-                Ok(a) => a,
-                Err(_) => vec![Err("the shard does not answer".to_string())],
-            }
-        } else {
-            asking.await
+        let patience = if kept.is_some() { PATIENCE } else { ANSWERED_IN + shared.cfg.shard_down_wait };
+        let answers = match tokio::time::timeout(patience, asking).await {
+            Ok(a) => a,
+            Err(_) => vec![Err("the shard does not answer".to_string())],
         };
         let keys = match self.pick(answers) {
             Ok(k) => {
@@ -301,5 +318,16 @@ mod tests {
         let began = Instant::now();
         assert_eq!(all(calls).await, [0, 1, 2]);
         assert!(began.elapsed() < Duration::from_millis(590), "not one after the other");
+    }
+
+    /// A shard that takes the request and never answers holds nobody for ever.
+    #[tokio::test]
+    async fn a_shard_that_does_not_answer_is_given_up() {
+        let (s, m) = (shared(UserRoutingMode::Require), map());
+        let from = KeysFrom::of(&s, &m, "shop", "ana");
+        let began = Instant::now();
+        let got = from.read(&s, std::future::pending()).await;
+        assert_eq!(got, Err("the shard does not answer".to_string()));
+        assert!(began.elapsed() >= ANSWERED_IN);
     }
 }

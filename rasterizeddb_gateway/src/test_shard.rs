@@ -1,0 +1,100 @@
+//! A shard for the tests: it opens sessions, or refuses them, or does not
+//! answer, as it is told.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use rasterizeddb_router::rshard::{AuthKeys, Refusal, Request, Response};
+
+use crate::state::Shared;
+
+#[derive(Default)]
+pub(crate) struct TestShard {
+    /// The code every session is refused with.
+    pub refuses: Mutex<Option<[u8; 5]>>,
+    /// Sessions are asked for and never answered.
+    pub mute: AtomicBool,
+    /// Sessions open now.
+    pub open: AtomicUsize,
+    /// What it says of every role.
+    pub keys: Mutex<Option<AuthKeys>>,
+    /// Statements wait for [`Self::go`] while this is set.
+    pub busy: AtomicBool,
+    pub go: tokio::sync::Notify,
+    /// Statements that wait.
+    pub waiting: AtomicUsize,
+}
+
+impl TestShard {
+    /// Shard 0 of `shared`'s map, serving from now on.
+    pub fn serve(shared: &Shared) -> Arc<TestShard> {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let info = rasterizeddb_router::ShardInfo { id: 0, addr: socket.local_addr().unwrap().to_string(), standbys: vec![] };
+        shared.map.install(shared.map.get().with_shard_info(info).unwrap()).unwrap();
+        let cluster_id = shared.map.get().cluster_id();
+        let server = rastcp::server::TcpServerBuilder::from_listener(socket).unwrap().handler_timeout(None).max_in_flight(1 << 16).build_sync().unwrap();
+        let shard: Arc<TestShard> = Arc::default();
+        let me = shard.clone();
+        tokio::spawn(async move {
+            let answer = move |req: Vec<u8>| {
+                let me = me.clone();
+                async move { me.answer(cluster_id, req).await.encode() }
+            };
+            let _ = server.run(answer).await;
+        });
+        shard
+    }
+
+    /// From now on sessions are refused with `code`, or opened again.
+    pub fn refuse(&self, code: Option<&[u8; 5]>) {
+        *self.refuses.lock().unwrap() = code.copied();
+    }
+
+    async fn answer(&self, cluster_id: u128, req: Vec<u8>) -> Response {
+        let refuses = *self.refuses.lock().unwrap();
+        let refused = |sqlstate: [u8; 5]| {
+            Response::Refused(Refusal { sqlstate, before_effect: true, map_epoch: 0, message: "refused by the shard".to_string() })
+        };
+        match Request::decode(&req).unwrap() {
+            Request::Hello { map_epoch, map_digest, .. } => Response::HelloOk { cluster_id, shard_id: 0, map_epoch, map_digest, schema_epoch: 1 },
+            Request::AuthFetch { .. } => Response::AuthKeys(self.keys.lock().unwrap().clone().expect("a test with keys")),
+            Request::OpenSession { .. } | Request::NativeOpen { .. } if self.mute.load(Ordering::SeqCst) => std::future::pending().await,
+            Request::OpenSession { .. } | Request::NativeOpen { .. } | Request::Reserve { bytes: 0, .. } if refuses.is_some() => refused(refuses.unwrap()),
+            Request::OpenSession { session, .. } => {
+                self.open.fetch_add(1, Ordering::SeqCst);
+                Response::SessionOpened { session, backend_key: 7, map_epoch: 0, bytes: Vec::new() }
+            }
+            Request::NativeOpen { .. } => {
+                self.open.fetch_add(1, Ordering::SeqCst);
+                Response::Done
+            }
+            Request::CloseSession { session } => {
+                self.open.fetch_sub(1, Ordering::SeqCst);
+                Response::Closed { session }
+            }
+            Request::Pg { session, .. } => {
+                self.held().await;
+                let mut bytes = Vec::new();
+                crate::pg::command_complete(&mut bytes, "SELECT 0");
+                crate::pg::ready(&mut bytes, b'I');
+                Response::PgReply { session, map_epoch: 0, more: false, status: b'I', bytes }
+            }
+            Request::Native { .. } => {
+                self.held().await;
+                let mut bytes = vec![4u8];
+                crate::pg::command_complete(&mut bytes, "SELECT 0");
+                crate::pg::ready(&mut bytes, b'I');
+                Response::NativeReply { map_epoch: 0, in_block: false, bytes }
+            }
+            _ => Response::Done,
+        }
+    }
+
+    async fn held(&self) {
+        if self.busy.load(Ordering::SeqCst) {
+            self.waiting.fetch_add(1, Ordering::SeqCst);
+            self.go.notified().await;
+            self.waiting.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
