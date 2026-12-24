@@ -3690,7 +3690,8 @@ fn only_conditions_in_parentheses(list: &str) -> bool {
 
 /// Whether `term`, which reads only columns, literals and operators, is not
 /// true of a row of NULLs: every operator gives NULL for one, but for the
-/// words that are asked about it, and a list with a value that is not.
+/// words that are asked about it, `||` over arrays, and rows and lists, which
+/// other values may decide.
 fn refuses_nulls(term: &str) -> bool {
     use super::whole_rows::{Kind, Text};
     const TESTS: &[&str] = &["IS", "OR", "NOT", "DISTINCT", "ISNULL", "NOTNULL", "CASE", "SELECT", "EXISTS"];
@@ -3699,6 +3700,8 @@ fn refuses_nulls(term: &str) -> bool {
     (1..t.t.len()).any(column)
         && (0..t.t.len()).all(|i| {
             !t.is_any(i, TESTS)
+                && !(t.kind(i) == Some(Kind::Other) && t.text(i).starts_with('|'))
+                && !(t.kind(i) == Some(Kind::Comma) && !t.t.get(t.t[i].up).is_some_and(|_| t.is(t.t[i].up.wrapping_sub(1), "IN")))
                 && (t.kind(i) != Some(Kind::Open)
                     || i == 0
                     || t.kind(i - 1) != Some(Kind::Word)
@@ -4358,7 +4361,7 @@ mod tests {
         for term in ["a.x = 1", "(a.x = 1 AND a.y > 2)", "a.x IN (1, 2)", "a.x BETWEEN 1 AND 2", "a.d::date >= '2026-01-01'", "1.5 < a.x"] {
             assert!(refuses_nulls(term), "{term}");
         }
-        for term in ["a.x IS NULL", "a.x = 1 OR a.y = 2", "NOT a.x", "4 IN (4, a.x)", "coalesce(a.x, 1) = 1", "1.5 < 2", "TRUE"] {
+        for term in ["a.x IS NULL", "a.x = 1 OR a.y = 2", "NOT a.x", "4 IN (4, a.x)", "(1, a.x) < (2, 5)", "a.l || '{1}' = '{1}'", "coalesce(a.x, 1) = 1", "1.5 < 2", "TRUE"] {
             assert!(!refuses_nulls(term), "{term}");
         }
     }
