@@ -58,6 +58,12 @@ async fn a_privilege_function_knows_its_names() {
             ("SELECT has_column_privilege('ra', 't1', 'nx', 'select')", "42703 column \"nx\" of relation \"t1\" does not exist"),
             ("SELECT has_column_privilege('ra', 't1', 'n', 'delete')", "22023 unrecognized privilege type: \"delete\""),
             ("SELECT has_schema_privilege('ra', 'public', 'select')", "22023 unrecognized privilege type: \"select\""),
+            ("SELECT has_table_privilege('ra', 'pg_class', 'select'), has_table_privilege('ra', 'pg_authid', 'select')", "t|f; SELECT 1"),
+            ("SELECT has_table_privilege('ra', 'pg_nosuch', 'select')", "42P01 relation \"pg_nosuch\" does not exist"),
+            // The index of a key is a relation, and the roles PostgreSQL has
+            // from the start are roles.
+            ("SELECT has_table_privilege('ra', 't1_pkey', 'select')", "f; SELECT 1"),
+            ("SELECT pg_has_role('ra', 'pg_monitor', 'member')", "f; SELECT 1"),
             ("SELECT has_schema_privilege('nobodyx', 'public', 'usage')", "42704 role \"nobodyx\" does not exist"),
         ],
     )
@@ -205,6 +211,54 @@ async fn a_with_writes_a_partitioned_table_under_policies() {
     .await;
     act_as(&mut s, None);
     answered(&db, &mut s, &[("SELECT * FROM pt ORDER BY id", "2|1|ro; 12|2|ro; 13|99|ra; 14|2|ra; SELECT 4")]).await;
+}
+
+/// A part reads what was there when the statement began, also where nothing in
+/// the database has a trigger.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_does_not_read_what_another_wrote() {
+    let (db, mut s) = with_roles().await;
+    a_partitioned_table(&db, &mut s).await;
+    all(
+        &db,
+        &mut s,
+        &[
+            "CREATE TABLE cnt (id INT PRIMARY KEY, n INT)",
+            "INSERT INTO cnt VALUES (1, 0), (2, 0)",
+            "ALTER TABLE pt ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY pp ON pt USING (own = current_user)",
+            "CREATE TABLE \"Mix\" (id INT PRIMARY KEY)",
+            "CREATE VIEW \"MixV\" AS SELECT id FROM \"Mix\"",
+            "GRANT ALL ON pt, cnt, \"Mix\", \"MixV\" TO ra",
+        ],
+    )
+    .await;
+    act_as(&mut s, Some("ra"));
+    answered(
+        &db,
+        &mut s,
+        &[
+            (
+                "WITH w AS (INSERT INTO pt VALUES (5, 1, 'ra') RETURNING id) UPDATE cnt SET n = (SELECT count(*) FROM pt) FROM w WHERE cnt.id = 1 RETURNING cnt.id, n",
+                "1|2; UPDATE 1",
+            ),
+            (
+                "WITH w AS (INSERT INTO pt VALUES (6, 1, 'ra') RETURNING id) INSERT INTO cnt SELECT pt.id + 20, w.id FROM pt, w RETURNING *",
+                "21|6; 25|6; 31|6; INSERT 0 3",
+            ),
+            (
+                "WITH w AS (DELETE FROM pt WHERE id = 6 RETURNING id) DELETE FROM cnt USING w WHERE cnt.id IN (SELECT id + 20 FROM pt) RETURNING cnt.id",
+                "21; 25; 31; DELETE 3",
+            ),
+            // (PostgreSQL runs it: here the part would count the new row.)
+            (
+                "WITH w AS (INSERT INTO \"Mix\" VALUES (7) RETURNING id) INSERT INTO pt SELECT 15, count(*), 'ra' FROM \"MixV\" RETURNING *",
+                "0A000…",
+            ),
+            ("SELECT * FROM cnt ORDER BY id", "1|2; 2|0; SELECT 2"),
+        ],
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

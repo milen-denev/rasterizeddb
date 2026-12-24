@@ -151,7 +151,8 @@ async fn meets_written(
     }
     let refusal = |(code, message): (&'static str, String)| (code.to_string(), message);
     let tx = state.current_tx();
-    let plain = |name: &str| crate::core::sql_scan::last_name_segment(name).trim_matches('"').to_ascii_lowercase();
+    // (As `shapes_of` names them.)
+    let plain = |name: &str| crate::core::sql_scan::last_name_segment(name).trim_matches('"').to_string();
     let mut reads: Vec<String> = shape.reads.clone();
     // The views it reads and writes through, and those under them.
     let mut views: Vec<String> = lock_set::relation_references(text).iter().map(|r| plain(&r.name)).filter(|n| database.views.contains(n)).collect();

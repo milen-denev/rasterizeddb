@@ -2860,11 +2860,13 @@ pub(super) enum Firing {
 pub(super) async fn firing(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<Firing> {
     let triggered = database.has_table(triggers::TRIGGER_TABLE);
     let stmt = crate::core::sql_scan::after_leading_comments(stmt).trim_start();
-    if !triggered && !crate::core::rql::cte::has_with_clause(stmt) || !may_write(stmt) {
+    // (A part of a `WITH` is written a row at a time whatever has triggers: by
+    // the statement as it stands it read what the parts before it wrote.)
+    if !triggered && !crate::core::rql::cte::has_with_clause(stmt) && !trigger_whole::is_a_part() || !may_write(stmt) {
         return None;
     }
     let writes_inside = crate::core::rql::cte::has_with_clause(stmt) && trigger_whole::writes_inside(stmt);
-    if !triggered && !writes_inside {
+    if !triggered && !writes_inside && !trigger_whole::is_a_part() {
         return None;
     }
     if let Some((defs, rest)) = trigger_whole::written_with(stmt) {
