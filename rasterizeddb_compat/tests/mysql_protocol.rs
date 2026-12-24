@@ -2615,6 +2615,7 @@ async fn mysql_select_into_sets_user_variables() {
         ("SELECT x INTO v FROM si WHERE id = 1", 1327),
         ("SELECT x INTO @v, FROM si WHERE id = 1", 1064),
         ("SELECT x INTO @v FROM si UNION SELECT 3", 3954),
+        ("SELECT x INTO @v FROM si WHERE id = 1 UNION SELECT 10", 3954),
         ("SELECT (SELECT x INTO @v FROM si WHERE id = 1)", 3954),
     ] {
         let e = c.execute(sql).await.unwrap_err();
