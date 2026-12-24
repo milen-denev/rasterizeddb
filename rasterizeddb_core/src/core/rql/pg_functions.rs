@@ -238,8 +238,10 @@ pub enum PgFunc {
     /// `pg_relation_is_publishable(oid)`: whether the oid names a table a
     /// publication can carry (an ordinary or partitioned table).
     RelationIsPublishable,
-    /// `pg_column_is_updatable`: a table's column is, a view's is not (views
-    /// here are read-only); answered for the relation the oid names.
+    /// `pg_relation_is_updatable(oid, triggers)` and
+    /// `pg_column_is_updatable(oid, attnum, triggers)`: what can be written
+    /// through the relation the oid names.
+    RelationIsUpdatable,
     ColumnIsUpdatable,
     /// `oid::regclass` read as text: the relation's name.
     RegclassName,
@@ -443,7 +445,7 @@ pub const NAMES: &[&str] = &[
     "LASTVAL", "PG_GET_USERBYID", "FORMAT_TYPE", "PG_GET_INDEXDEF", "PG_GET_CONSTRAINTDEF", "PG_GET_PARTKEYDEF",
     "PG_GET_FUNCTION_RESULT", "PG_GET_FUNCTION_ARGUMENTS", "PG_GET_FUNCTION_IDENTITY_ARGUMENTS", "PG_GET_EXPR",
     "PG_ENCODING_TO_CHAR", "OBJ_DESCRIPTION", "COL_DESCRIPTION", "SHOBJ_DESCRIPTION", "PG_RELATION_IS_PUBLISHABLE",
-    "PG_COLUMN_IS_UPDATABLE", "__REGCLASS_NAME", "__REGTYPE_NAME", "PG_GET_STATISTICSOBJDEF_COLUMNS",
+    "PG_RELATION_IS_UPDATABLE", "PG_COLUMN_IS_UPDATABLE", "__REGCLASS_NAME", "__REGTYPE_NAME", "PG_GET_STATISTICSOBJDEF_COLUMNS",
     "PG_GET_RULEDEF", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512", "CONVERT_TO", "CONVERT_FROM",
     "SIN", "COS", "TAN", "COT", "ASIN", "ACOS", "ATAN", "ATAN2", "POINT", "SINH", "COSH", "TANH", "ASINH", "ACOSH", "ATANH",
     "ISFINITE", "GET_BYTE", "REGEXP_COUNT", "REGEXP_SUBSTR", "REGEXP_SPLIT_TO_ARRAY", "ARRAY_POSITION",
@@ -668,6 +670,7 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "CONVERT_TO" => (ConvertTo, &[2]),
         "CONVERT_FROM" => (ConvertFrom, &[2]),
         "PG_RELATION_IS_PUBLISHABLE" => (RelationIsPublishable, &[1]),
+        "PG_RELATION_IS_UPDATABLE" => (RelationIsUpdatable, &[2]),
         "PG_COLUMN_IS_UPDATABLE" => (ColumnIsUpdatable, &[3]),
         "__REGCLASS_NAME" => (RegclassName, &[1]),
         "__REGTYPE_NAME" => (RegtypeName, &[1]),
@@ -814,7 +817,7 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
         IsFinite => DbType::BOOL,
         GetByte | RegexpCount | ArrayPosition | ArrayUpper | ArrayLower => DbType::I32,
         RegexpSplitToArray | ArrayRemove | ArrayReplace | TrimArray | ArrayFill => DbType::ARRAY,
-        Scale | MinScale => DbType::I32,
+        Scale | MinScale | RelationIsUpdatable => DbType::I32,
         TrimScale => DbType::DECIMAL,
         NextVal | CurrVal | SetVal | LastVal => DbType::I64,
         PgGetUserById | FormatType | PgGetIndexDef | PgGetConstraintDef | PgGetPartKeyDef | PgGetFunctionResult
@@ -3332,7 +3335,16 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         PgEncodingToChar => text_value(if int_of(&args[0], "the encoding")? == 6 { "UTF8" } else { "" }.to_string()),
         Description => Value::Null,
         RelationIsPublishable => data(vec![crate::core::rql::catalog_model::relation_is_publishable(int_of(&args[0], "the relation's oid")?) as u8], DbType::BOOL),
-        ColumnIsUpdatable => data(vec![1], DbType::BOOL),
+        RelationIsUpdatable => {
+            let oid = int_of(&args[0], "the relation's oid")?;
+            let events = crate::core::rql::catalog_model::relation_is_updatable(oid, bool_argument(&args[1])?);
+            data(events.to_le_bytes().to_vec(), DbType::I32)
+        }
+        ColumnIsUpdatable => {
+            let (oid, column) = (int_of(&args[0], "the relation's oid")?, int_of(&args[1], "the column's number")?);
+            let answer = crate::core::rql::catalog_model::column_is_updatable(oid, column, bool_argument(&args[2])?);
+            data(vec![u8::from(answer)], DbType::BOOL)
+        }
         Sha1 => {
             let sha1 = &aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY;
             data(crate::core::fips::digest(sha1, &bytea_argument(&args[0])), DbType::BYTEA)

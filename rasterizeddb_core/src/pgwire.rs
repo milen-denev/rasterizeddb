@@ -47,6 +47,7 @@ mod routine_statements;
 mod trigger_exec;
 mod merge_exec;
 mod view_locks;
+pub(crate) mod view_catalogue;
 mod view_writes;
 mod byte_collations;
 pub(crate) mod declared_partition_statements;

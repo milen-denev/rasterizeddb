@@ -1276,7 +1276,7 @@ fn attrdef_oid(rel: &Rel, column: &str) -> i64 {
 
 /// The defaults `pg_attrdef` holds for `rel`: (attnum, column name, text).
 fn defaults_of(rel: &Rel) -> Vec<(i64, &str, String)> {
-    if !matches!(rel.kind, "r" | "p") {
+    if !matches!(rel.kind, "r" | "p" | "v") {
         return Vec::new();
     }
     rel.columns
@@ -1360,8 +1360,11 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                     Some((_, settings)) => Some(settings),
                     None => matches!(rel.kind, "m" | "v").then_some(&rel.options).or_else(|| dm.settling.get(&rel.oid)),
                 };
-                let options = options.filter(|o| !o.is_empty()).map(|o| {
-                    let quoted: Vec<String> = o.iter().map(|o| format!("\"{}\"", o.replace('\\', "\\\\").replace('"', "\\\""))).collect();
+                // `pg_dump` asks for a view's check option apart from the rest.
+                let checked = |o: &&String| rel.kind == "v" && o.starts_with("check_option=");
+                let checkoption = options.and_then(|o| o.iter().find(checked)).map(|o| o["check_option=".len()..].to_ascii_uppercase());
+                let options = options.filter(|o| !o.iter().all(|o| checked(&o))).map(|o| {
+                    let quoted: Vec<String> = o.iter().filter(|o| !checked(o)).map(|o| format!("\"{}\"", o.replace('\\', "\\\\").replace('"', "\\\""))).collect();
                     format!("{{{}}}", quoted.join(","))
                 });
                 rows.push(vec![
@@ -1401,7 +1404,7 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                     ("relminmxid", s(0)),
                     ("tminmxid", s(0)),
                     ("reloptions", options),
-                    ("checkoption", None),
+                    ("checkoption", checkoption),
                     // A partitioned table's only when it has one of its own:
                     // `pg_dump` 17 writes it as `SET ACCESS METHOD`.
                     (
@@ -1633,7 +1636,7 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                         ("attstattarget", s(-1)),
                         ("attstorage", s(storage)),
                         ("typstorage", s(storage)),
-                        ("atthasdef", flag(c.identity.is_empty() && c.default.is_some() && matches!(rel.kind, "r" | "p"))),
+                        ("atthasdef", flag(c.identity.is_empty() && c.default.is_some() && matches!(rel.kind, "r" | "p" | "v"))),
                         ("attisdropped", flag(false)),
                         ("attlen", s(c.len)),
                         ("attalign", s("i")),
