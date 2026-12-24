@@ -442,7 +442,7 @@ struct ParamCtx {
 /// A prepared handle's statement.
 #[derive(Clone)]
 struct Prepared {
-    sql: String,
+    sql: StdArc<str>,
     decls: Vec<Decl>,
     /// Its place among what the session keeps, where that is counted.
     _kept: Option<StdArc<crate::core::kept::Kept>>,
@@ -4357,20 +4357,26 @@ impl Session {
 
     fn prepare_text(&mut self, sql: String, declarations: &str) -> Result<i64, TsqlError> {
         let decls = parse_declarations(declarations)?;
-        let kept = self.kept_statement(sql.len() + declarations.len(), decls.len())?;
+        let (sql, kept) = self.kept_statement(&sql, declarations.len(), decls.len())?;
         let handle = self.next_handle;
         self.next_handle += 1;
         self.prepared.insert(handle, Prepared { sql, decls, _kept: kept });
         Ok(i64::from(handle))
     }
 
-    /// The place of a prepared statement of `text` bytes among what the
-    /// session keeps, where that is counted.
-    fn kept_statement(&mut self, text: usize, params: usize) -> Result<Option<StdArc<crate::core::kept::Kept>>, TsqlError> {
+    /// A statement to prepare, as the sessions that prepared the same share
+    /// it, and its place among what the session keeps, where that is counted.
+    fn kept_statement(
+        &mut self,
+        sql: &str,
+        declarations: usize,
+        params: usize,
+    ) -> Result<(StdArc<str>, Option<StdArc<crate::core::kept::Kept>>), TsqlError> {
         let database = self.bridge().database_name.clone();
-        let bytes = crate::core::kept::statement_bytes(text, params);
-        match self.kept.keep_statement(&database, bytes, true, None) {
-            Ok(kept) => Ok(kept.map(StdArc::new)),
+        let bytes = crate::core::kept::statement_bytes(sql.len() + declarations, params);
+        let sql = self.kept.text(&database, sql);
+        match self.kept.keep_statement(&database, bytes, true, Some(&sql)) {
+            Ok(kept) => Ok((sql, kept.map(StdArc::new))),
             Err(full) => Err(TsqlError::new(701, full.message())),
         }
     }
@@ -5025,17 +5031,17 @@ impl Session {
                     self.prepared.remove(&old);
                 }
                 let read = parse_declarations(&decl).and_then(|decls| {
-                    let kept = self.kept_statement(sql.len() + decl.len(), decls.len())?;
-                    Ok((decls, kept))
+                    let (shared, kept) = self.kept_statement(&sql, decl.len(), decls.len())?;
+                    Ok((decls, shared, kept))
                 });
                 match read {
-                    Ok((decls, kept)) => {
+                    Ok((decls, shared, kept)) => {
                         let handle = self.next_handle;
                         self.next_handle += 1;
                         self.prepared.insert(
                             handle,
                             Prepared {
-                                sql: sql.clone(),
+                                sql: shared,
                                 decls: decls.clone(),
                                 _kept: kept,
                             },

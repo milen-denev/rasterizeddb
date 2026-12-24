@@ -251,7 +251,7 @@ mod tests {
         };
         for sql in ["PREPARE q AS SELECT 1", "prepare \"Q x\" (int, varchar(3)) as SELECT $1, ';', $2 -- end"] {
             let (name, types, body) = made(sql);
-            let text = text_of(&name, &sql_prepare::Prepared { types: types.clone(), body: body.clone(), _kept: None });
+            let text = text_of(&name, &sql_prepare::Prepared { types: types.clone(), body: body.as_str().into(), _kept: None });
             assert_eq!(made(&text), (name, types, body), "{text}");
         }
     }

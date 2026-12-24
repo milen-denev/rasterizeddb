@@ -166,7 +166,7 @@ struct Prepared {
     engine_name: Option<String>,
     kind: Kind,
     /// The original text, for statements run as text.
-    sql: Vec<u8>,
+    sql: StdArc<[u8]>,
     params: usize,
     /// The `?`s of an INSERT's AUTO_INCREMENT column
     /// (`translate::auto_increment_parameters`).
@@ -176,7 +176,7 @@ struct Prepared {
     param_oids: Vec<u32>,
     /// The engine statement's text, to prepare it again with the types the
     /// client's values carry (`retype_for_numbers`).
-    engine_sql: Option<String>,
+    engine_sql: Option<StdArc<str>>,
     /// How many times it was prepared again, for a fresh engine name.
     retyped: u32,
     /// The parameter types the client last bound.
@@ -231,7 +231,7 @@ pub(crate) struct Session {
     user_vars: HashMap<String, Value>,
     /// `PREPARE name FROM '…'`: the session's SQL-level prepared statements,
     /// by lowercased name, as their text.
-    sql_prepared: HashMap<String, (String, Option<crate::core::kept::Kept>)>,
+    sql_prepared: HashMap<String, (StdArc<str>, Option<crate::core::kept::Kept>)>,
     /// What its prepared statements and variables take, where that has a
     /// limit; and the variables' place in it.
     kept: crate::core::kept::Account,
@@ -4130,7 +4130,10 @@ impl Session {
             .filter(|t| matches!(t.tok, Tok::Param(_)))
             .count();
         let database = self.database_name().to_string();
-        let kept = match self.kept.keep_statement(&database, crate::core::kept::statement_bytes(sql.len(), params), true, None) {
+        // Shared with the other sessions that prepared the same.
+        let shared = std::str::from_utf8(sql).ok().map(|text| self.kept.text(&database, text));
+        let bytes = crate::core::kept::statement_bytes(sql.len(), params);
+        let kept = match self.kept.keep_statement(&database, bytes, true, shared.as_ref()) {
             Ok(kept) => kept,
             Err(full) => {
                 self.err(&MyError::new(1461, "42000", full.message()));
@@ -4143,7 +4146,7 @@ impl Session {
         let mut prepared = Prepared {
             engine_name: None,
             kind: Kind::Other,
-            sql: sql.to_vec(),
+            sql: shared.map_or_else(|| StdArc::from(sql), StdArc::from),
             params,
             id_params: Vec::new(),
             labels: Default::default(),
@@ -4255,7 +4258,7 @@ impl Session {
                     }
                     None => {
                         prepared.engine_name = Some(name);
-                        prepared.engine_sql = Some(forward.statements[0].clone());
+                        prepared.engine_sql = Some(self.kept.text(&database, &forward.statements[0]));
                         prepared.param_oids = oids;
                         if forward.kind == Kind::Query {
                             columns = self.describe_fields(&fields);
@@ -5192,7 +5195,8 @@ impl Session {
             // The one it replaces is given back first.
             self.sql_prepared.remove(&name);
             let database = self.database_name().to_string();
-            match self.kept.keep_statement(&database, crate::core::kept::statement_bytes(text.len(), 0), true, None) {
+            let text = self.kept.text(&database, &text);
+            match self.kept.keep_statement(&database, crate::core::kept::statement_bytes(text.len(), 0), true, Some(&text)) {
                 Ok(kept) => self.sql_prepared.insert(name, (text, kept)),
                 Err(full) => {
                     self.err(&MyError::new(1461, "42000", full.message()));
