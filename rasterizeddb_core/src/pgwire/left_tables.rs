@@ -12,9 +12,9 @@ use rclite::Arc;
 
 use super::ConnectionLimits;
 use super::proxied::{BridgeOptions, ENDING, OpenRefused, PgBridge, ProxiedLogin, upstream};
-use crate::core::cancel::with_lock_timeout;
+use crate::core::cancel::{STATEMENT_CANCEL, StatementCancel};
+use crate::core::database::Database;
 use crate::core::database::catalog::DatabaseCatalog;
-use crate::core::mvcc::transaction::FROZEN_TX;
 use crate::sqlcompat::{fit_name, ident_sql};
 
 /// How long one try waits for the table's lock, in milliseconds.
@@ -187,14 +187,31 @@ async fn drop_directly(catalog: &Arc<DatabaseCatalog>, made: MadeTables) -> Made
     let mut left = MadeTables::default();
     for (name, table) in made.0 {
         let Some(guard) = catalog.connect(&name) else { continue };
-        let sql = format!("DROP TABLE IF EXISTS {}", ident_sql(&table));
-        let dropped = crate::core::rql::executor::run_statement(&sql, guard.database(), FROZEN_TX);
-        if let Err(e) = Box::pin(with_lock_timeout(LOCK_WAIT_MS, dropped)).await {
-            log::debug!("temporary table {table} of {name} is not dropped yet: {e}");
-            left.0.push((name, table));
+        if let Err(e) = drop_one(guard.database(), &table).await {
+            log::debug!("temporary table {table} of {name}: {e}");
+            // One that is gone although its peers did not answer in time is
+            // not dropped again.
+            if guard.database().has_table(&fit_name(table.to_lowercase())) {
+                left.0.push((name, table));
+            }
         }
     }
     left
+}
+
+/// Drops `table` as a statement of its own, as a client's autocommit one: it
+/// takes the table's lock, waiting [`LOCK_WAIT_MS`] at most, and goes to the
+/// database's peers when it commits.
+async fn drop_one(database: &Arc<Database>, table: &str) -> Result<(), String> {
+    let sql = format!("DROP TABLE IF EXISTS {}", ident_sql(table));
+    let purpose = crate::core::rql::lexer_s1::recognize_query_purpose(&sql).ok_or_else(|| format!("could not read {sql}"))?;
+    let cancel = std::sync::Arc::new(StatementCancel::new(None).with_lock_timeout(LOCK_WAIT_MS));
+    let run = Box::pin(crate::core::rql::executor::execute(purpose, database.clone()));
+    let response = STATEMENT_CANCEL.scope(cancel, run).await;
+    match response.first() {
+        Some(3) => Err(String::from_utf8_lossy(&response[1..]).to_string()),
+        _ => Ok(()),
+    }
 }
 
 /// Ends a connection's session, and drops the tables `made` for it wherever
@@ -357,6 +374,29 @@ mod tests {
             gone(&catalog, "app").await;
             other.terminate().await;
         }
+    }
+
+    /// The drop for a connection that was cut off is a transaction of its
+    /// own: the database's peers are sent it, and nothing stays captured.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cut_off_connections_drop_is_replicated() {
+        let catalog = DatabaseCatalog::open(None, "app").await.unwrap();
+        let database = catalog.get("app").unwrap();
+        let config = crate::replication::config::ReplicationConfig { node_id: 1, ..Default::default() };
+        database.replication.set_config(config).unwrap();
+        database.replication.open_storage(None).unwrap();
+        database.replication.set_active(true);
+        let (stopping, _) = tokio::sync::watch::channel(0u8);
+        let mut bridge = open(&catalog, "app").await;
+        let mut made = MadeTables::default();
+        make(&mut bridge, &mut made).await;
+        let before = database.replication.local_seq();
+        end_session(Some(bridge), made, false, later(&catalog, &stopping)).await;
+        assert!(!database.has_table(TABLE));
+        let (records, _) = database.replication.log().unwrap().read_after(1, before, 10, 1 << 20).unwrap();
+        let sent: Vec<&String> = records.iter().flat_map(|r| r.statements.iter()).collect();
+        assert!(sent.iter().any(|s| s.contains("DROP TABLE") && s.contains(TABLE)), "{sent:?}");
+        assert_eq!(database.replication.open_captures(), 0);
     }
 
     /// A connection cut off while it visits another database leaves none in
