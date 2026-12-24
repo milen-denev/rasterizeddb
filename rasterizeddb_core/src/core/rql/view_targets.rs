@@ -91,6 +91,28 @@ impl Template {
         })
     }
 
+    /// The expression, over the columns of a view, as one over those of what
+    /// the view reads; `None` where one of them has no such value.
+    pub(crate) fn over(&self, view: &Target) -> Option<Template> {
+        let mut out = Template { pieces: Vec::new(), labels: self.labels.clone(), queries: self.queries };
+        for piece in &self.pieces {
+            let Piece::Column(name) = piece else {
+                out.pieces.push(piece.clone());
+                continue;
+            };
+            let at = position(view.outputs.iter().map(|o| o.name.as_str()), name)?;
+            let output = &view.outputs[at];
+            let value = output.value.as_ref()?;
+            let computed = output.of == Of::Computed;
+            out.pieces.extend(computed.then(|| Piece::Text("(".to_string())));
+            out.pieces.extend(value.pieces.iter().cloned());
+            out.pieces.extend(computed.then(|| Piece::Text(")".to_string())));
+            out.labels.extend(value.labels.iter().cloned());
+            out.queries |= value.queries;
+        }
+        Some(out)
+    }
+
     /// A name that none of its queries gives to what it reads.
     pub(crate) fn free_label(&self) -> String {
         free("view_row", &self.labels.iter().cloned().collect())
@@ -296,6 +318,10 @@ impl Names<'_> {
     fn is_a_word(&self, at: usize) -> bool {
         let r = &self.statement.reader;
         if self.statement.names_no_value(at) || at == 0 {
+            return true;
+        }
+        // A collation, by its name or its schema's.
+        if r.is(at - 1, "COLLATE") {
             return true;
         }
         if r.is(at, "TIME") && r.is(at - 1, "AT") || r.is(at, "ZONE") && r.is(at - 1, "TIME") {
@@ -1237,6 +1263,39 @@ mod tests {
         assert_eq!(condition.written(Some("x")), before.replace("FROM s", "FROM (SELECT * FROM s) AS s"));
         assert!(!condition.read_back("VALUES (1)"));
         assert!(read("SELECT id FROM t WHERE a > 1", &["id"]).unwrap().condition.unwrap().probe().is_none());
+    }
+
+    #[test]
+    fn a_condition_is_one_over_what_the_view_under_it_reads() {
+        // The names of two columns changed about, and one computed.
+        let low = read("SELECT a AS b, b AS a, a + 1 AS id FROM t", &["b", "a", "id"]).unwrap();
+        let over = |query: &str| {
+            let high = read(query, &["a"]).unwrap().condition.unwrap();
+            high.over(&low).map(|c| c.written(Some("x")))
+        };
+        assert_eq!(over("SELECT a FROM t WHERE a > 1 AND b < 5").as_deref(), Some("x.\"b\" > 1 AND x.\"a\" < 5"));
+        assert_eq!(over("SELECT a FROM t WHERE id * 2 > 1").as_deref(), Some("(x.\"a\" + 1) * 2 > 1"));
+        assert_eq!(
+            over("SELECT a FROM t WHERE a IN (SELECT q FROM s WHERE s.id = t.id)").as_deref(),
+            Some("x.\"b\" IN (SELECT q FROM s WHERE s.id = (x.\"a\" + 1))")
+        );
+        // One the view has not.
+        assert_eq!(over("SELECT a FROM t WHERE hid > 1"), None);
+        // A query of the column's own keeps its labels.
+        let low = read("SELECT id, (SELECT max(q) FROM s AS view_row) AS a FROM t", &["id", "a"]).unwrap();
+        let held = read("SELECT id FROM t WHERE a > 1", &["id"]).unwrap().condition.unwrap().over(&low).unwrap();
+        assert!(held.queries);
+        assert_eq!(held.free_label(), "view_row_1");
+    }
+
+    #[test]
+    fn a_collation_is_no_column() {
+        let target = read("SELECT a AS c, b FROM t", &["c", "b"]).unwrap();
+        let of = |sql: &str| rewrite(sql, "v", &target, &names(&["id", "a", "b", "hid"]), &[], None, &columns).map(|w| w.text);
+        assert_eq!(
+            of("UPDATE v SET c = 1 WHERE b COLLATE \"C\" < 'x' AND c = 2").unwrap(),
+            "UPDATE \"t\" SET \"a\" = 1 WHERE \"b\" COLLATE \"C\" < 'x' AND \"a\" = 2"
+        );
     }
 
     #[test]

@@ -622,6 +622,48 @@ async fn a_merge_into_a_view() {
     .await;
 }
 
+/// The views under the one written show the columns under other names, two of
+/// them each under the other's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_check_option_reads_the_columns_of_its_own_view() {
+    check(
+        &[
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT)",
+            "INSERT INTO t VALUES (1, 10, 100)",
+            "CREATE VIEW low AS SELECT id AS k, a AS b, b AS a, a + b AS total FROM t WHERE a > 0",
+            "CREATE VIEW top AS SELECT k AS n, a AS p, b AS q FROM low WHERE a > 50 AND b < 50 WITH CHECK OPTION",
+            "CREATE VIEW sums AS SELECT k, a, b FROM low WHERE total < 200 WITH LOCAL CHECK OPTION",
+            "CREATE VIEW plain AS SELECT k, a, b FROM low WHERE a > 50",
+            "CREATE TABLE base (id INT, a INT)",
+            "CREATE VIEW byt AS SELECT id AS k, a AS id FROM base",
+            "CREATE FUNCTION put() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO base VALUES (NEW.k, NEW.id); RETURN NEW; END'",
+            "CREATE TRIGGER put INSTEAD OF INSERT ON byt FOR EACH ROW EXECUTE FUNCTION put()",
+            "CREATE VIEW over_it AS SELECT k AS one, id AS two FROM byt WHERE k < id WITH CHECK OPTION",
+        ],
+        &[
+            ("", "INSERT INTO top VALUES (2, 60, 20) RETURNING *", "2|60|20; INSERT 0 1"),
+            ("", "INSERT INTO top VALUES (3, 20, 60)", "44000 new row violates check option for view \"top\""),
+            ("", "INSERT INTO top VALUES (3, 60, -1)", "44000 new row violates check option for view \"low\""),
+            ("", "UPDATE top SET q = 60 WHERE n = 1", "44000 new row violates check option for view \"top\""),
+            ("", "UPDATE top SET p = 51, q = 49 WHERE n = 1 RETURNING *", "1|51|49; UPDATE 1"),
+            ("", "INSERT INTO sums VALUES (4, 150, 60)", "44000 new row violates check option for view \"sums\""),
+            ("", "INSERT INTO sums VALUES (4, 150, 40)", "INSERT 0 1"),
+            ("", "INSERT INTO plain VALUES (5, 10, 90)", "INSERT 0 1"),
+            (
+                "",
+                "INSERT INTO plain VALUES (5, 11, 91) ON CONFLICT (k) DO UPDATE SET a = 1",
+                "55000 conflicting row is not visible through view \"plain\"",
+            ),
+            ("", "INSERT INTO plain VALUES (4, 0, 0) ON CONFLICT (k) DO UPDATE SET a = plain.a + 1 RETURNING *", "4|151|40; INSERT 0 1"),
+            ("", "SELECT * FROM t ORDER BY id", "1|49|51; 2|20|60; 4|40|151; 5|90|10; SELECT 4"),
+            ("", "INSERT INTO over_it VALUES (1, 2)", "INSERT 0 1"),
+            ("", "INSERT INTO over_it VALUES (2, 1)", "44000 new row violates check option for view \"over_it\""),
+            ("", "SELECT * FROM base", "1|2; SELECT 1"),
+        ],
+    )
+    .await;
+}
+
 /// The rows a trigger returned none for are not counted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn instead_of_triggers_write_a_view() {
@@ -975,6 +1017,11 @@ async fn writes_that_cannot_be_held_to_their_view_are_refused() {
         "CREATE VIEW g AS SELECT a, count(*) AS n FROM t GROUP BY a",
         "CREATE FUNCTION itf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN old; END'",
         "CREATE TRIGGER x INSTEAD OF DELETE ON g FOR EACH ROW EXECUTE FUNCTION itf()",
+        "CREATE TABLE r (id INT PRIMARY KEY, a INT)",
+        "INSERT INTO r VALUES (1, 1), (2, 2)",
+        "ALTER TABLE r ENABLE ROW LEVEL SECURITY",
+        "CREATE VIEW ro AS SELECT id, a FROM r",
+        "CREATE VIEW ri WITH (security_invoker = true) AS SELECT id, a FROM r",
     ] {
         ok(&db, &mut s, sql).await;
     }
@@ -982,11 +1029,15 @@ async fn writes_that_cannot_be_held_to_their_view_are_refused() {
         "WITH w AS (INSERT INTO c VALUES (3, 1) RETURNING id) SELECT * FROM w",
         "WITH w AS (DELETE FROM g RETURNING a) SELECT * FROM w",
         "UPDATE b SET a = 1 WHERE 10 / (SELECT u.a FROM t u WHERE u.id = b.id) > 0",
+        // Two writers in one statement, in either order.
+        "WITH w AS (UPDATE ro SET a = 7 WHERE id = 1 RETURNING id) UPDATE ri SET a = 8 WHERE id = 2",
+        "WITH w AS (UPDATE ri SET a = 7 WHERE id = 1 RETURNING id) UPDATE ro SET a = 8 WHERE id = 2",
     ] {
         let got = said(&db, &mut s, sql).await;
         assert!(got.starts_with("0A000 "), "{sql}: {got}");
     }
     assert_eq!(said(&db, &mut s, "SELECT id, a FROM t ORDER BY id").await, "1|10; 2|0; SELECT 2");
+    assert_eq!(said(&db, &mut s, "SELECT id, a FROM r ORDER BY id").await, "1|1; 2|2; SELECT 2");
 }
 
 /// A view made, written and dropped in a block that is rolled back.

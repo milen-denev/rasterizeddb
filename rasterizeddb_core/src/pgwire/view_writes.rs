@@ -14,7 +14,7 @@ use crate::core::rql::lock_set::relation_references;
 use crate::core::rql::policies::{self, RowChecks};
 use crate::core::rql::view_marks::{Marks, Who};
 use crate::core::rql::view_settings::CheckOption;
-use crate::core::rql::view_targets::{self, Target, Verb, ViewCheck};
+use crate::core::rql::view_targets::{self, Target, Template, Verb, ViewCheck};
 use crate::core::rql::views::{self, ViewDef, ViewKind, quote_ident};
 use crate::core::rql::triggers::{self, Event, Timing};
 use crate::core::rql::whole_rows::Column;
@@ -22,6 +22,16 @@ use crate::core::rql::{call_scope, privileges};
 use std::collections::HashMap;
 
 type Refusal = (&'static str, String);
+
+/// The condition of a view that is written, until its table is known.
+struct Pending {
+    view: String,
+    /// Over what the last view of the chain reads.
+    condition: Template,
+    /// New rows must pass it, or the row an `ON CONFLICT DO UPDATE` changes.
+    checked: bool,
+    shown: bool,
+}
 
 /// Views over views are followed no further than reads of them are.
 const DEEPEST: usize = 64;
@@ -270,6 +280,9 @@ pub(super) async fn rewrite(
     let mut text = stmt.to_string();
     let (mut through, mut cascades) = (Through { writer: None, checks: Vec::new(), shown: Vec::new() }, false);
     let mut tables: Vec<String> = Vec::new();
+    let mut pending: Vec<Pending> = Vec::new();
+    // A view was written whose owner's policies hold what it reads.
+    let mut as_owner = false;
     let (mut inside, mut depth, mut reads) = (false, 0, None);
     let mut instead = None;
     while let Some(found) = layer(database, &text, tx).await? {
@@ -293,7 +306,8 @@ pub(super) async fn rewrite(
         }
         // Another write of the statement: its table has nothing of the last
         // one's.
-        if tables.last().is_some_and(|table| *table != layer.view.name) {
+        let under = tables.last().is_some_and(|table| *table == layer.view.name);
+        if !under {
             cascades = false;
         }
         inside |= view_targets::written_at(&text, &layer.view.name).is_some_and(|(_, inside)| inside);
@@ -307,8 +321,18 @@ pub(super) async fn rewrite(
                 return Err(("0A000", format!("what view \"{}\" reads cannot be held to row-level security policies in a write", layer.view.name)));
             }
         }
+        // The rows are asked as the table has them, not as this view shows
+        // them.
+        if under {
+            for held in &mut pending {
+                held.condition = held.condition.over(&layer.target).ok_or_else(|| {
+                    let message = format!("the condition of view \"{}\" cannot be asked of a row of what view \"{}\" reads", held.view, layer.view.name);
+                    ("0A000", message)
+                })?;
+            }
+        }
         // (A view under the last one.)
-        let over = reads.filter(|_| tables.last().is_some_and(|table| *table == layer.view.name));
+        let over = reads.filter(|_| under);
         let written = target_text(database, &text, &layer, over, tx).await?;
         reads = Some(written.reads);
         if asks
@@ -328,30 +352,25 @@ pub(super) async fn rewrite(
         if checked || written.upserts {
             cascades |= option == Some(CheckOption::Cascaded);
             if let Some(condition) = &layer.target.condition {
-                let label = condition.free_label();
-                let mut held = condition.written(Some(&quote_ident(&label)));
                 if asks
                     && !who.superuser
                     && condition.queries
-                    && let Some(refusal) = Box::pin(privilege_statements::check_role(database, &who.role, tx, &format!("SELECT 1 WHERE {held}"))).await
+                    && let Some(refusal) = Box::pin(privilege_statements::check_role(
+                        database,
+                        &who.role,
+                        tx,
+                        &format!("SELECT 1 WHERE {}", condition.written(Some(&quote_ident(&condition.free_label())))),
+                    ))
+                    .await
                 {
                     return Err(refusal);
                 }
-                if let Some(inlined) = put_in_view_calls(database, state, &format!("SELECT {held}"), reader, marks).await? {
-                    held = inlined
-                        .strip_prefix("SELECT ")
-                        .map(str::to_string)
-                        .ok_or_else(|| ("0A000", format!("the condition of view \"{}\" calls what cannot be asked of one row", layer.view.name)))?;
-                }
-                let check = ViewCheck { view: layer.view.name.clone(), label, condition: held };
-                if written.upserts {
-                    through.shown.insert(0, check.clone());
-                }
-                if checked {
-                    through.checks.insert(0, check);
-                }
+                // The innermost view's first.
+                let held = Pending { view: layer.view.name.clone(), condition: condition.clone(), checked, shown: written.upserts };
+                pending.insert(0, held);
             }
         }
+        as_owner |= !layer.view.invoker;
         through.writer = (!layer.view.invoker).then_some(policies::Writer { who, reads: written.reads });
         text = written.text;
         tables.push(layer.target.relation);
@@ -384,10 +403,30 @@ pub(super) async fn rewrite(
     for table in &tables {
         governed = governed || policies::governed(database, &rows, table, tx).await;
     }
+    for held in pending {
+        let label = held.condition.free_label();
+        let mut condition = held.condition.written(Some(&quote_ident(&label)));
+        if let Some(inlined) = put_in_view_calls(database, state, &format!("SELECT {condition}"), reader, marks).await? {
+            condition = inlined
+                .strip_prefix("SELECT ")
+                .map(str::to_string)
+                .ok_or_else(|| ("0A000", format!("the condition of view \"{}\" calls what cannot be asked of one row", held.view)))?;
+        }
+        let check = ViewCheck { view: held.view, label, condition };
+        if held.shown {
+            through.shown.push(check.clone());
+        }
+        if held.checked {
+            through.checks.push(check);
+        }
+    }
+    // Each write has the policies of its own view's owner, and there is one
+    // writer to a statement.
+    let apart = governed && as_owner && (several || inside);
     if !governed || instead.is_some() {
         through.writer = None;
     }
-    if through.holds_nothing() {
+    if through.holds_nothing() && !apart {
         return Ok(Some(Rewritten { text, through: None, instead }));
     }
     if several || inside {
