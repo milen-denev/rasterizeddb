@@ -2780,7 +2780,13 @@ async fn inline_calls_of(
                                 let body = placed.body.clone().or_else(|| body_of(routine).ok()).unwrap_or_default();
                                 if body.contains('*') || !crate::core::sql_scan::starts_with_keyword(&body, "SELECT") {
                                     read_view_columns(database, call_scope::Text::new(&body).relations(), tx, &mut views).await;
-                                    written.own = call_scope::output_columns(&body, &|n: &str| columns_of(database, &views, n));
+                                    // (A `*` gives none of the engine's own columns.)
+                                    let shown = |n: &str| {
+                                        let mut names = columns_of(database, &views, n)?;
+                                        names.retain(|name| !crate::core::rql::nullable::is_hidden(name));
+                                        Some(names)
+                                    };
+                                    written.own = call_scope::output_columns(&body, &shown);
                                 }
                             }
                             RowsShape::Rows | RowsShape::Row => {
