@@ -8828,7 +8828,7 @@ mod statement_shorthand_tests {
             ("SELECT 1 INTO temp FROM t", "CREATE TABLE temp AS SELECT 1 FROM t"),
             ("SELECT arr[1], f(x) INTO LOCAL TEMPORARY TABLE y", "CREATE TEMP TABLE y AS SELECT arr[1], f(x)"),
         ] {
-            assert_eq!(select_into(sql).as_deref(), Some(expected), "{sql}");
+            assert_eq!(super::select_into(sql).as_deref(), Some(expected), "{sql}");
         }
         for sql in [
             "INSERT INTO t SELECT 1",
@@ -8840,7 +8840,7 @@ mod statement_shorthand_tests {
             "SELECT \"into\" FROM t",
             "SELECT a INTO b, c FROM t",
         ] {
-            assert_eq!(select_into(sql), None, "{sql}");
+            assert_eq!(super::select_into(sql), None, "{sql}");
         }
         assert_eq!(statement_shorthands("SELECT ROW(1,2) < ROW(1,3), row(4)"), "SELECT (1,2) < (1,3), row(4)");
         assert_eq!(statement_shorthands("SELECT t.row FROM t"), "SELECT t.row FROM t");

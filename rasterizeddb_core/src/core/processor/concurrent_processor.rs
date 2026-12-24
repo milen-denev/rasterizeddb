@@ -4456,13 +4456,13 @@ mod small_scan_rule_tests {
     #[test]
     fn a_sort_of_rows_ends_with_its_statement() {
         let past = StdArc::new(crate::core::cancel::StatementCancel::new(Some(std::time::Instant::now())));
-        let ended = std::panic::catch_unwind(|| {
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             crate::core::cancel::on_thread(Some(past), || {
                 let scrambled = |n: u64| n.wrapping_mul(6364136223846793005) >> 20;
                 let mut rows: Vec<Row> = (0..20_000).map(|n| Row { position: scrambled(n), ..Default::default() }).collect();
                 sort_rows_indirect(&mut rows, |a, b| a.position.cmp(&b.position));
             })
-        });
+        }));
         assert!(ended.is_err_and(|e| crate::core::stack_limit::said(&*e).is_some()));
     }
 

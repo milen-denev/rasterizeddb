@@ -592,6 +592,7 @@ async fn on_disk(name: &str) -> (tempfile::TempDir, Arc<Database>) {
     (dir, db)
 }
 
+#[cfg(feature = "s3_backup")]
 #[tokio::test(flavor = "multi_thread")]
 async fn column_only_tables_and_partitions_live_on_an_s3_store() {
     let s3 = crate::core::backup::fake_s3::start();
