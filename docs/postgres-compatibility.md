@@ -1804,6 +1804,12 @@ file too. The same goes for a view with an `INSTEAD OF` trigger and for the
 triggers of a partitioned table's partitions, whose rows are written 500 at a
 time as they come.
 
+An error in the data of a `COPY … FROM STDIN` tells where it is in a CONTEXT
+line, as in PostgreSQL: `COPY t, line 2, column a: "x"`. The line is left out
+where it is not known: for a constraint that a partition's row breaks, and for
+what a trigger raises. Through the gateway, a `COPY` into a sharded table counts
+the lines each shard got. `HEADER MATCH` checks the names in the first line.
+
 `CREATE TRIGGER` waits for the transactions that have written the table, and
 writes that come meanwhile wait for it, as in PostgreSQL. Reads do not.
 

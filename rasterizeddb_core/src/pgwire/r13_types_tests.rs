@@ -364,3 +364,125 @@ async fn a_constant_that_is_no_pattern_fails_the_statement() {
     ])
     .await;
 }
+
+
+/// `sql`, a COPY of `data`: its tag, or the code, the message and the CONTEXT
+/// of its error.
+async fn loaded(db: &rclite::Arc<crate::core::database::Database>, s: &mut super::owner_tests::Session, sql: &str, data: &[u8]) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for piece in data.chunks(4000) {
+        s.client.write_u8(b'd').await.unwrap();
+        s.client.write_i32(piece.len() as i32 + 4).await.unwrap();
+        s.client.write_all(piece).await.unwrap();
+    }
+    s.client.write_u8(b'c').await.unwrap();
+    s.client.write_i32(4).await.unwrap();
+    Box::pin(super::execute_recorded(db, &mut s.state, &mut s.server, sql, &[], false, None)).await.unwrap();
+    loop {
+        let kind = s.client.read_u8().await.unwrap();
+        let len = s.client.read_i32().await.unwrap() as usize;
+        let mut body = vec![0u8; len - 4];
+        s.client.read_exact(&mut body).await.unwrap();
+        match kind {
+            b'C' => return String::from_utf8_lossy(&body).trim_end_matches('\0').to_string(),
+            b'E' => {
+                let text = String::from_utf8_lossy(&body).into_owned();
+                let field = |f: char| text.split('\0').find_map(|part| part.strip_prefix(f)).unwrap_or("-").to_string();
+                return format!("{} {} @ {}", field('C'), field('M'), field('W'));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The error of a COPY tells the line of the data, and the column whose value
+/// was refused, as PostgreSQL's CONTEXT does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_s_error_tells_the_line() {
+    for using in storages() {
+        let db = db().await;
+        let mut s = session(&db);
+        for sql in [
+            "create table cc (a int primary key, b text, d date, n numeric(4,1), bo boolean){u}",
+            "create table ck (a int check (a > 0), v varchar(3), nn int not null){u}",
+        ] {
+            q(&db, &mut s, &sql.replace("{u}", using)).await.unwrap_or_else(|e| panic!("[{using}] {sql}: {e}"));
+        }
+        let many: String = (1..=1200).map(|a| format!("{a}\tx\t2024-01-01\t1.5\t{}\n", if a == 1100 { "maybe" } else { "t" })).collect();
+        let long = format!("{}\tx\t2024-01-01\t1.5\tt\n", "a".repeat(133));
+        let cut = format!("22P02 invalid input syntax for type integer: \"{}\" @ COPY cc, line 1, column a: \"{}...\"", "a".repeat(133), "a".repeat(100));
+        let cases: Vec<(&str, &[u8], &str)> = vec![
+            ("copy cc from stdin", b"1\tx\t2024-01-01\t1.5\tt\nx\ty\t2024-01-01\t1.5\tt\n", "22P02 invalid input syntax for type integer: \"x\" @ COPY cc, line 2, column a: \"x\""),
+            ("copy cc from stdin", b"1\tx\n", "22P04 missing data for column \"d\" @ COPY cc, line 1: \"1\tx\""),
+            ("copy cc from stdin", b"1\tx\t2024-01-01\t1.5\tt\textra\n", "22P04 extra data after last expected column @ COPY cc, line 1: \"1\tx\t2024-01-01\t1.5\tt\textra\""),
+            ("copy cc from stdin", b"1\tx\t2024-13-01\t1.5\tt\n", "22008 date/time field value out of range: \"2024-13-01\" @ COPY cc, line 1, column d: \"2024-13-01\""),
+            ("copy cc from stdin", b"1\tx\t2024-01-01\t12345.5\tt\n", "22003 numeric field overflow @ COPY cc, line 1, column n: \"12345.5\""),
+            ("copy cc from stdin", b"99999999999\tx\t2024-01-01\t1.5\tt\n", "22003 value \"99999999999\" is out of range for type integer @ COPY cc, line 1, column a: \"99999999999\""),
+            ("copy cc from stdin", long.as_bytes(), cut.as_str()),
+            ("copy cc from stdin", many.as_bytes(), "22P02 invalid input syntax for type boolean: \"maybe\" @ COPY cc, line 1100, column bo: \"maybe\""),
+            ("copy cc (a, d) from stdin", b"7\t2024-02-30\n", "22008 date/time field value out of range: \"2024-02-30\" @ COPY cc, line 1, column d: \"2024-02-30\""),
+            ("copy cc from stdin (format csv)", b"1,\"x\ny\",2024-01-01,1.5,t\nq,\"x\",2024-01-01,1.5,t\n", "22P02 invalid input syntax for type integer: \"q\" @ COPY cc, line 2, column a: \"q\""),
+            ("copy cc from stdin (format csv)", b"1,\"x\n", "22P04 unterminated CSV quoted field @ COPY cc, line 1: \"1,\"x\n\""),
+            ("copy cc from stdin (format csv, header)", b"a,b,d,n,bo\n1,x,2024-01-01,abc,t\n", "22P02 invalid input syntax for type numeric: \"abc\" @ COPY cc, line 2, column n: \"abc\""),
+            ("copy cc from stdin (format csv, header match)", b"a,bb,d,n,bo\n1,x,2024-01-01,1,t\n", "22P04 column name mismatch in header line field 2: got \"bb\", expected \"b\" @ COPY cc, line 1: \"a,bb,d,n,bo\""),
+            ("copy cc (b, a) from stdin (header match)", b"b\ta\nx\t7\n", "COPY 1"),
+            ("copy ck from stdin", b"1\tabcd\t1\n", "22001 value too long for type character varying(3) @ COPY ck, line 1, column v: \"abcd\""),
+            ("copy ck from stdin", b"1\tab\t1\n-1\tab\t1\n", "23514 new row for relation \"ck\" violates check constraint \"ck_a_check\" @ COPY ck, line 2: \"-1\tab\t1\""),
+            ("copy ck from stdin", b"1\tab\t1\n1\tabc\t\\N\n", "23502 null value in column \"nn\" of relation \"ck\" violates not-null constraint @ COPY ck, line 2: \"1\tabc\t\\N\""),
+            ("copy cc from stdin", b"5\tx\t2024-01-01\t1.5\tt\n6\tx\t2024-01-01\t1.5\tt\n5\tx\t2024-01-01\t1.5\tt\n", "23505 duplicate key value violates unique constraint \"cc_pkey\" @ COPY cc, line 3"),
+            // Nothing of it stays with the next error.
+            ("copy cc (nosuch) from stdin", b"", "42703 column \"nosuch\" of relation \"cc\" does not exist @ -"),
+        ];
+        let mut wrong = Vec::new();
+        for (sql, data, expected) in cases {
+            // (A COPY refused before its data leaves them to be read.)
+            if sql.contains("nosuch") {
+                let got = q(&db, &mut s, sql).await.unwrap_err();
+                if !got.contains("42703") || got.contains("line") {
+                    wrong.push(format!("[{using}] {sql}: {got}"));
+                }
+                continue;
+            }
+            let got = loaded(&db, &mut s, sql, data).await;
+            if got != expected {
+                wrong.push(format!("[{using}] {sql}\n  expected {expected}\n  got      {got}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        assert_eq!(said(q(&db, &mut s, "select a, b from cc").await), "7|x", "[{using}]");
+    }
+}
+
+/// A row that no partition takes is told by its line, and a temporary table by
+/// the name the session gave it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_s_error_names_the_client_s_table() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in ["create table pt (k int, v text) partition by list (k)", "create table pt1 partition of pt for values in (1)", "create temp table tt (a int, b text)"] {
+        q(&db, &mut s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let got = loaded(&db, &mut s, "copy pt from stdin", b"1\ta\n2\tb\n").await;
+    assert!(got.starts_with("23514 ") && got.ends_with(" @ COPY pt, line 2: \"2\tb\""), "{got}");
+    let got = loaded(&db, &mut s, "copy tt from stdin", b"1\ta\nz\tb\n").await;
+    assert_eq!(got, "22P02 invalid input syntax for type integer: \"z\" @ COPY tt, line 2, column a: \"z\"");
+    let got = loaded(&db, &mut s, "copy tt from stdin", b"1\ta\n2\tb\\000c\n").await;
+    assert_eq!(got, "22021 invalid byte sequence for encoding \"UTF8\": 0x00 @ COPY tt, line 2: \"2\tb\\000c\"");
+    assert_eq!(said(q(&db, &mut s, "select count(*) from tt").await), "0");
+}
+
+/// The code of a COPY's query is that of the query.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_of_a_query_fails_as_the_query() {
+    let db = db().await;
+    let mut s = session(&db);
+    q(&db, &mut s, "create table t (a int)").await.unwrap();
+    for (sql, code) in [
+        ("copy (select nosuch(a) from t) to stdout", "42883"),
+        ("copy (select nosuch from t) to stdout", "42703"),
+        ("copy (select 1 from nosuch) to stdout", "42P01"),
+    ] {
+        let e = q(&db, &mut s, sql).await.unwrap_err();
+        assert!(e.contains(code), "{sql}: {e}");
+    }
+}

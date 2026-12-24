@@ -4415,6 +4415,9 @@ struct SessionState {
     error_base: Option<usize>,
     /// What the last integrity error is about (`rql::failing_row`).
     failing_row: Option<Box<crate::core::rql::failing_row::FailingRow>>,
+    /// Where in its data the error of a COPY is (`copy::place`), until the
+    /// client is told.
+    copy_place: Option<String>,
     /// An error of a `COMMIT`, worded for the session's role already: while
     /// the block's own tables and grants were still there to ask.
     key_settled: Option<String>,
@@ -4979,6 +4982,7 @@ impl SessionState {
             native: false,
             error_text: String::new(),
             failing_row: None,
+            copy_place: None,
             key_settled: None,
             body_text: None,
             error_base: Some(0),
@@ -10356,7 +10360,9 @@ where
         Some(database) if sqlstate == "23505" && INTERNAL_RUN.try_with(|_| ()).is_err() => told_keys::table_of(&database, state, message),
         _ => None,
     };
-    send_error_response_at(stream, sqlstate, message, position, called, table.as_deref()).await
+    // (Not with an error of a statement run for the COPY.)
+    let place = if INTERNAL_RUN.try_with(|_| ()).is_err() { state.copy_place.take() } else { None };
+    send_error_response_at(stream, sqlstate, message, position, called, table.as_deref(), place.as_deref()).await
 }
 
 /// [`fail_statement`] for the block a batch shares, which did not commit at
@@ -25936,7 +25942,7 @@ async fn send_error_response<S>(stream: &mut S, sqlstate: &str, message: &str) -
 where
     S: AsyncWrite + Unpin,
 {
-    send_error_response_at(stream, sqlstate, message, None, true, None).await
+    send_error_response_at(stream, sqlstate, message, None, true, None, None).await
 }
 
 /// [`send_error_response`] with the statement position the error points at
@@ -25949,6 +25955,7 @@ async fn send_error_response_at<S>(
     position: Option<usize>,
     called: bool,
     table: Option<&str>,
+    context: Option<&str>,
 ) -> io::Result<()>
 where
     S: AsyncWrite + Unpin,
@@ -26055,6 +26062,12 @@ where
     if let Some(position) = position {
         payload.push(b'P');
         payload.extend_from_slice(position.to_string().as_bytes());
+        payload.push(0);
+    }
+
+    if let Some(context) = context {
+        payload.push(b'W');
+        payload.extend_from_slice(field_text(context).as_bytes());
         payload.push(0);
     }
 

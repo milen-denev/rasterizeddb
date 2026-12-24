@@ -21718,13 +21718,18 @@ async fn insert_values_tuples(
     let mut returned_a_row = false;
     let mut held = if several { HeldUpserts::of(row_data, target.as_ref()) } else { None };
     let mut statements = statements.into_iter();
+    // How many were begun: the place of the one that fails is told.
+    let mut begun = 0usize;
     // Rows to be written once more, each alone (`HeldUpserts::vanished`).
     let mut again: Vec<String> = Vec::new();
     loop {
         let (stmt, alone) = match again.pop() {
             Some(stmt) => (stmt, true),
             None => match statements.next() {
-                Some(stmt) => (stmt, false),
+                Some(stmt) => {
+                    begun += 1;
+                    (stmt, false)
+                }
                 None => {
                     let Some(last) = held.as_mut().filter(|h| !h.writes.is_empty() || !h.vanished.is_empty()) else { break };
                     if let Some(failed) = Box::pin(last.write(database, depth, tx)).await {
@@ -21814,6 +21819,9 @@ async fn insert_values_tuples(
             // has landed it is not safe, and the conflict surfaces as itself
             // rather than inviting a replay that would re-insert those rows.
             Some(3) => {
+                if !alone {
+                    crate::core::rql::failing_row::at_tuple(&row_data.table_name, begun - 1);
+                }
                 return Some(if inserted > 0 || returned_a_row || held.as_ref().is_some_and(|h| h.written > 0) {
                     strip_conflict_marker(response)
                 } else {

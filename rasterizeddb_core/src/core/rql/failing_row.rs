@@ -115,6 +115,29 @@ pub(crate) fn note_with_nulls(
     statement.keep_failing_row(FailingRow { message: message.to_string(), table: table.to_string(), columns, written: Vec::new() });
 }
 
+tokio::task_local! {
+    /// The table and the place of the row that failed among the `VALUES` of
+    /// its statement, where somebody asks ([`telling_tuples`]).
+    static TUPLE: std::cell::RefCell<Option<(String, usize)>>;
+}
+
+/// Runs `run`, and which row of its statement failed last: a COPY's error
+/// tells the line of the data (`pgwire::copy::place`).
+pub(crate) async fn telling_tuples<T>(run: impl Future<Output = T>) -> (T, Option<(String, usize)>) {
+    TUPLE
+        .scope(std::cell::RefCell::new(None), async move {
+            let ran = run.await;
+            (ran, TUPLE.with(|tuple| tuple.borrow_mut().take()))
+        })
+        .await
+}
+
+/// The row at the place `at` of an `INSERT … VALUES` into `table` failed.
+#[cold]
+pub(crate) fn at_tuple(table: &str, at: usize) {
+    let _ = TUPLE.try_with(|tuple| *tuple.borrow_mut() = Some((table.to_string(), at)));
+}
+
 /// Keeps a row whose values are texts already.
 pub(crate) fn note_texts(message: &str, table: &str, columns: Vec<(String, Option<String>)>) {
     if let Some(statement) = crate::core::cancel::working_for() {

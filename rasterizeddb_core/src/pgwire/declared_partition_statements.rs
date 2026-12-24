@@ -3811,6 +3811,7 @@ async fn route_insert(
             .collect();
         for (i, mut row) in rows.drain(..).enumerate() {
             let Some(partition) = parent.route(&keys[i]) else {
+                crate::core::rql::failing_row::at_tuple(&parent.name, i);
                 return Ok(Err(no_partition(parent, &texts[i])));
             };
             let at = match groups.iter().position(|g| g.name == partition.name) {

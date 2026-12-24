@@ -30,6 +30,7 @@ use crate::core::database::Database;
 
 #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
 mod bulk;
+mod place;
 mod sent;
 
 /// A COPY's data format.
@@ -52,6 +53,8 @@ pub(crate) struct Copy {
     pub delimiter: u8,
     pub null: String,
     pub header: bool,
+    /// `HEADER MATCH`: the first line names the columns, in their order.
+    pub header_match: bool,
     pub quote: u8,
     pub escape: u8,
     /// Columns `FORCE_QUOTE` names (`*` is every column).
@@ -211,6 +214,7 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
         delimiter: b'\t',
         null: "\\N".to_string(),
         header: false,
+        header_match: false,
         quote: b'"',
         escape: b'"',
         force_quote: Vec::new(),
@@ -336,17 +340,18 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
                     };
                 }
                 "HEADER" => {
-                    copy.header = match first.map(|v| v.trim_matches('\'').to_ascii_lowercase()) {
+                    let asked = first.map(|v| v.trim_matches('\'').to_ascii_lowercase());
+                    copy.header_match = asked.as_deref() == Some("match");
+                    if copy.header_match && !copy.from {
+                        return Err(refuse("0A000", "cannot use \"match\" with HEADER in COPY TO"));
+                    }
+                    copy.header = copy.header_match || match first.map(|v| v.trim_matches('\'').to_ascii_lowercase()) {
                         None => true,
                         Some(v) => match v.as_str() {
                             "true" | "on" | "1" => true,
                             "false" | "off" | "0" => false,
-                            _ => {
-                                return Err(refuse(
-                                    "0A000",
-                                    "COPY HEADER MATCH is not supported here",
-                                ));
-                            }
+                            "match" => true,
+                            _ => return Err(refuse("42601", "header requires a Boolean value or \"match\"")),
                         },
                     };
                 }
@@ -580,11 +585,13 @@ fn literal(field: Option<&str>) -> String {
 }
 
 /// The complete text-format rows at the start of `buf` (each its fields,
-/// NULL as `None`), and the bytes they took; `\.` ends the data.
+/// NULL as `None`), and the bytes they took; `\.` ends the data. `ends` is
+/// given where each row ends in `buf`.
 fn text_rows(
     buf: &[u8],
     copy: &Copy,
     at_end: bool,
+    ends: &mut Vec<usize>,
 ) -> Result<(Vec<Vec<Option<String>>>, usize, bool), Refusal> {
     let mut rows = Vec::new();
     let mut at = 0usize;
@@ -669,6 +676,7 @@ fn text_rows(
         }
         rows.push(fields);
         at = next;
+        ends.push(at);
         if at >= buf.len() {
             break;
         }
@@ -676,11 +684,13 @@ fn text_rows(
     Ok((rows, at, false))
 }
 
-/// The complete CSV records at the start of `buf`, and the bytes they took.
+/// The complete CSV records at the start of `buf`, and the bytes they took,
+/// as [`text_rows`].
 fn csv_rows(
     buf: &[u8],
     copy: &Copy,
     at_end: bool,
+    ends: &mut Vec<usize>,
 ) -> Result<(Vec<Vec<Option<String>>>, usize, bool), Refusal> {
     let mut rows = Vec::new();
     let mut at = 0usize;
@@ -701,6 +711,7 @@ fn csv_rows(
                 fields.push(csv_field(field, quoted, copy)?);
                 rows.push(fields);
                 at = buf.len();
+                ends.push(at);
                 break 'records;
             }
             let b = buf[i];
@@ -755,6 +766,7 @@ fn csv_rows(
                 }
                 rows.push(fields);
                 at = next;
+                ends.push(at);
                 continue 'records;
             }
             field.push(b);
@@ -1237,6 +1249,10 @@ async fn select_into(
         noting: None,
         copied: None,
         unheld,
+        told: None,
+        lines: place::Lines::default(),
+        kept: place::Kept::default(),
+        place: None,
     };
     let mut lane: Option<bulk::Lane> = None;
     let mut asked = false;
@@ -1303,7 +1319,7 @@ async fn copy_rows<S>(
     copy: &Copy,
     columns: &[(String, i64)],
     insert_head: &str,
-    #[cfg_attr(not(feature = "columnar"), allow(unused_variables))] table: &str,
+    table: &str,
     copied: Option<super::trigger_exec::Copied>,
     unheld: Option<&Unheld>,
     mut failure: Option<Refusal>,
@@ -1312,6 +1328,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut buf: Vec<u8> = Vec::new();
+    // As the client wrote it.
+    let shown = state.temp_tables.iter().find(|t| t.real == table).map_or_else(|| table.to_string(), |t| t.name.clone());
     let mut writer = Writer {
         copy,
         columns,
@@ -1324,6 +1342,10 @@ where
         noting: None,
         copied,
         unheld,
+        told: Some((table, shown.as_str())),
+        lines: place::Lines::default(),
+        kept: place::Kept::default(),
+        place: None,
     };
     // The lane of a large load into a columnar table, asked for once, when
     // the first rows are in.
@@ -1434,6 +1456,9 @@ where
             Err((code, message)) => failure = Some((known_code(&code), message)),
         }
     }
+    if failure.is_some() {
+        state.copy_place = writer.place.take();
+    }
     Ok((writer.written, failure))
 }
 
@@ -1475,6 +1500,9 @@ async fn lane_blocks(
         match block {
             bulk::Loaded::Rows(n, span) => {
                 writer.written += n;
+                if lane.sent_on().is_none() {
+                    writer.lines.skip(&buf[span.clone()], n, writer.copy.format);
+                }
                 // To the peers of a replicating node as statements: read
                 // again as tuples, and kept for them instead of run.
                 if let Some(table) = lane.sent_on() {
@@ -1532,6 +1560,14 @@ struct Writer<'a> {
     copied: Option<super::trigger_exec::Copied>,
     /// Asked as the rows are written, whose client may be slow.
     unheld: Option<&'a Unheld>,
+    /// The table and its name to the client, whom an error is told by the
+    /// data's line (`place`); `None` for rows no client sent.
+    told: Option<(&'a str, &'a str)>,
+    lines: place::Lines,
+    /// Of the pending tuples.
+    kept: place::Kept,
+    /// Where the error is that the rows ended with.
+    place: Option<String>,
 }
 
 impl Writer<'_> {
@@ -1543,22 +1579,36 @@ impl Writer<'_> {
         let bytes = |rows: Vec<Vec<Option<String>>>| -> Vec<Vec<Option<Vec<u8>>>> {
             rows.into_iter().map(|row| row.into_iter().map(|f| f.map(String::into_bytes)).collect()).collect()
         };
+        let mut ends = Vec::new();
         let parsed = match copy.format {
-            Format::Text => text_rows(buf, copy, done).map(|(r, n, e)| (bytes(r), n, e)),
-            Format::Csv => csv_rows(buf, copy, done).map(|(r, n, e)| (bytes(r), n, e)),
+            Format::Text => text_rows(buf, copy, done, &mut ends).map(|(r, n, e)| (bytes(r), n, e)),
+            Format::Csv => csv_rows(buf, copy, done, &mut ends).map(|(r, n, e)| (bytes(r), n, e)),
             Format::Binary => binary_rows(buf, &mut self.binary_header),
         };
         let (rows, consumed, end) = match parsed {
             Ok(parsed) => parsed,
-            Err(e) => return Ok(Err(e)),
+            Err(e) => {
+                self.place = self.told.map(|(_, shown)| place::of_unread(shown, &mut self.lines, buf, &ends, copy, e.0));
+                return Ok(Err(e));
+            }
         };
         self.ended |= end;
-        for row in rows {
+        let mut from = 0;
+        for (n, row) in rows.into_iter().enumerate() {
+            let record = ends.get(n).map(|to| &buf[std::mem::replace(&mut from, *to)..*to]);
+            let line = self.lines.next(record, copy.format);
             if !self.header_skipped {
                 self.header_skipped = true;
+                if copy.header_match
+                    && let Some(message) = header_mismatch(&row, columns, &copy.null)
+                {
+                    self.place = self.told.map(|(_, shown)| place::of_record(shown, line, record));
+                    return Ok(Err(("22P04", message)));
+                }
                 continue;
             }
             if row.len() != columns.len() {
+                self.place = self.told.map(|(_, shown)| place::of_record(shown, line, record));
                 return Ok(Err((
                     "22P04",
                     if row.len() < columns.len() {
@@ -1578,18 +1628,25 @@ impl Writer<'_> {
                     };
                     match crate::pg_params::param_to_literal(&param) {
                         Ok(v) => v,
-                        Err(e) => return Ok(Err(("22P03", e))),
+                        Err(e) => {
+                            self.place = self.told.map(|(_, shown)| place::of_line(shown, line, None));
+                            return Ok(Err(("22P03", e)));
+                        }
                     }
                 } else {
                     // `\000` in the text format, or the byte itself: no text
                     // holds it.
                     if field.as_ref().is_some_and(|b| memchr::memchr(0, b).is_some()) {
+                        self.place = self.told.map(|(_, shown)| place::of_record(shown, line, record));
                         return Ok(Err(refuse("22021", "invalid byte sequence for encoding \"UTF8\": 0x00")));
                     }
                     literal(field.as_deref().map(|b| std::str::from_utf8(b).unwrap_or_default()))
                 });
             }
             self.pending.push(format!("({})", values.join(", ")));
+            if self.told.is_some() {
+                self.kept.push(line, record);
+            }
             if self.pending.len() >= BATCH
                 && let Err(e) = self.flush(database, state).await?
             {
@@ -1607,6 +1664,7 @@ impl Writer<'_> {
         if let Some(table) = &self.noting {
             let sql = format!("{}{}", self.head, self.pending.join(", "));
             self.pending.clear();
+            self.kept.clear();
             if let Some(tx) = state.current_tx() {
                 crate::core::rql::executor::note_fill(database, tx, &sql, table);
             }
@@ -1620,33 +1678,79 @@ impl Writer<'_> {
         if let Some(copied) = &mut self.copied {
             let sql = format!("{}{}", self.head, self.pending.join(", "));
             self.pending.clear();
-            let kept = Box::pin(copied.keep(database, state, &sql)).await?;
-            return Ok(kept.map_err(|(code, message)| (known_code(&code), message)));
+            let (kept, at) = place::hearing(Box::pin(copied.keep(database, state, &sql))).await;
+            return Ok(match kept? {
+                Ok(kept) => {
+                    self.kept.clear();
+                    Ok(kept)
+                }
+                Err((code, message)) => Err(self.placed(database, (known_code(&code), message), &sql, at)),
+            });
         }
-        Ok(match insert(database, state, self.head, &mut self.pending).await? {
+        let (ran, sql, at) = insert(database, state, self.head, &mut self.pending).await?;
+        Ok(match ran {
             Ok(n) => {
                 self.written += n;
+                self.kept.clear();
                 Ok(())
             }
-            Err(e) => Err(e),
+            Err(e) => Err(self.placed(database, e, &sql, at)),
         })
+    }
+
+    /// `refusal` of `sql`, the pending tuples' statement, whose place in the
+    /// data is kept.
+    #[cold]
+    fn placed(&mut self, database: &Arc<Database>, mut refusal: Refusal, sql: &str, failed: Option<(String, usize)>) -> Refusal {
+        if let Some((table, shown)) = self.told {
+            let failed = place::Failed {
+                kept: &self.kept,
+                tuples: sql.get(self.head.len()..).unwrap_or_default(),
+                at: place::told(failed, table),
+                columns: self.columns,
+                format: self.copy.format,
+            };
+            self.place = failed.place(database, table, shown, &mut refusal);
+        }
+        self.kept.clear();
+        refusal
     }
 }
 
+/// Why `row`, the first line of a `HEADER MATCH`, does not name `columns`.
+fn header_mismatch(row: &[Option<Vec<u8>>], columns: &[(String, i64)], null: &str) -> Option<String> {
+    if row.len() != columns.len() {
+        return Some(format!("wrong number of fields in header line: got {}, expected {}", row.len(), columns.len()));
+    }
+    row.iter().zip(columns).enumerate().find_map(|(at, (found, (expected, _)))| {
+        let got = match found {
+            Some(found) if found == expected.as_bytes() => return None,
+            Some(found) => format!("\"{}\"", String::from_utf8_lossy(found)),
+            None => format!("null value (\"{null}\")"),
+        };
+        Some(format!("column name mismatch in header line field {}: got {got}, expected \"{expected}\"", at + 1))
+    })
+}
+
+/// Runs the statement of `pending`: how many rows it wrote, its text and,
+/// where it failed, which row did.
+#[allow(clippy::type_complexity)]
 async fn insert(
     database: &Arc<Database>,
     state: &mut SessionState,
     head: &str,
     pending: &mut Vec<String>,
-) -> io::Result<Result<u64, Refusal>> {
+) -> io::Result<(Result<u64, Refusal>, String, Option<(String, usize)>)> {
     let sql = format!("{head}{}", pending.join(", "));
     let count = pending.len() as u64;
     pending.clear();
-    Ok(match run_internal(database, state, &sql).await? {
+    let (ran, at) = place::hearing(run_internal(database, state, &sql)).await;
+    let ran = match ran? {
         // (A row a trigger left out is not counted.)
         Ok(tag) => Ok(tag.strip_prefix("INSERT 0 ").and_then(|n| n.trim().parse().ok()).unwrap_or(count)),
         Err(e) => Err((failed_with(state, &e), e)),
-    })
+    };
+    Ok((ran, sql, at))
 }
 
 /// The code the statement that failed with `message` was refused with; that
@@ -1990,6 +2094,7 @@ pub(super) async fn run_copy<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    state.copy_place = None;
     if copy.from {
         let read_only = state
             .transaction
@@ -2135,7 +2240,8 @@ mod tests {
     #[test]
     fn text_rows_read_escapes_and_nulls() {
         let c = p("COPY t FROM STDIN");
-        let (rows, used, end) = text_rows(b"1\ta\\tb\n2\t\\N\n3\tpartial", &c, false).unwrap();
+        let mut ends = Vec::new();
+        let (rows, used, end) = text_rows(b"1\ta\\tb\n2\t\\N\n3\tpartial", &c, false, &mut ends).unwrap();
         assert_eq!(
             rows,
             vec![
@@ -2143,16 +2249,33 @@ mod tests {
                 vec![Some("2".into()), None]
             ]
         );
-        assert_eq!((used, end), (12, false));
-        let (rows, _, end) = text_rows(b"4\tx\\\\y\n\\.\n", &c, true).unwrap();
+        assert_eq!((used, end, ends), (12, false, vec![7, 12]));
+        let (rows, _, end) = text_rows(b"4\tx\\\\y\n\\.\n", &c, true, &mut Vec::new()).unwrap();
         assert_eq!(rows, vec![vec![Some("4".into()), Some("x\\y".into())]]);
         assert!(end);
     }
 
     #[test]
+    fn a_header_is_matched_by_name_and_place() {
+        assert!(p("COPY t FROM STDIN (HEADER MATCH)").header_match);
+        assert!(!p("COPY t FROM STDIN (HEADER)").header_match);
+        for (sql, code) in [("COPY t TO STDOUT (HEADER match)", "0A000"), ("COPY t FROM STDIN (HEADER 3)", "42601")] {
+            assert_eq!(parse_copy(sql).unwrap().unwrap_err().0, code, "{sql}");
+        }
+        let columns = [("a".to_string(), 23), ("b".to_string(), 25)];
+        let of = |row: &[Option<&str>]| {
+            header_mismatch(&row.iter().map(|f| f.map(|f| f.as_bytes().to_vec())).collect::<Vec<_>>(), &columns, "\\N")
+        };
+        assert_eq!(of(&[Some("a"), Some("b")]), None);
+        assert_eq!(of(&[Some("a")]).as_deref(), Some("wrong number of fields in header line: got 1, expected 2"));
+        assert_eq!(of(&[Some("a"), Some("B")]).as_deref(), Some("column name mismatch in header line field 2: got \"B\", expected \"b\""));
+        assert_eq!(of(&[None, Some("b")]).as_deref(), Some("column name mismatch in header line field 1: got null value (\"\\N\"), expected \"a\""));
+    }
+
+    #[test]
     fn csv_rows_keep_quoted_delimiters_and_lines() {
         let c = p("COPY t FROM STDIN (FORMAT csv)");
-        let (rows, _, _) = csv_rows(b"1,\"a,b\",\n2,\"x\"\"y\nz\",\"\"\n", &c, true).unwrap();
+        let (rows, _, _) = csv_rows(b"1,\"a,b\",\n2,\"x\"\"y\nz\",\"\"\n", &c, true, &mut Vec::new()).unwrap();
         assert_eq!(
             rows,
             vec![
@@ -2165,7 +2288,7 @@ mod tests {
             ]
         );
         // An incomplete quoted record waits for more data.
-        let (rows, used, _) = csv_rows(b"1,\"open\n", &c, false).unwrap();
+        let (rows, used, _) = csv_rows(b"1,\"open\n", &c, false, &mut Vec::new()).unwrap();
         assert!(rows.is_empty());
         assert_eq!(used, 0);
     }
