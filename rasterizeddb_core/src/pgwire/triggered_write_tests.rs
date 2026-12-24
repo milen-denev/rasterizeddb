@@ -1200,7 +1200,7 @@ async fn the_parts_of_a_with_read_what_was_there_when_it_began() {
             ("WITH d AS (DELETE FROM t RETURNING id) SELECT (SELECT count(*) FROM t), (SELECT count(*) FROM d)", Ok(&["5|5"])),
             (rest, Ok(&[])),
         ] {
-            let sql = sql.replace(" t ", &format!(" {table} ")).replace(" t.", &format!(" {table}."));
+            let sql = sql.replace(" t ", &format!(" {table} ")).replace(" t.", &format!(" {table}.")).replace(" t)", &format!(" {table})"));
             match expected {
                 Ok(rows) => assert_eq!(cells(&db, &mut s, &sql).await, rows, "{sql}"),
                 Err(code) => {
