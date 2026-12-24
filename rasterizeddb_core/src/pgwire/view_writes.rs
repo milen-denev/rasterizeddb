@@ -613,6 +613,39 @@ pub(super) async fn merges(database: &Arc<Database>, view: &ViewDef, verbs: &[Ve
     }
 }
 
+/// Whether a trigger of the table under the view `name` left a row as it is
+/// that a `MERGE` was to write: the row is not counted then. A policy of the
+/// table that does not let it be written makes an error of it.
+pub(super) async fn left_there(database: &Arc<Database>, state: &SessionState, name: &str) -> Result<(), Refusal> {
+    let tx = state.current_tx();
+    let session = Who { role: state.principal.name.clone(), superuser: !policy_paths::held_role(state) };
+    let (mut under, mut who) = (name.to_string(), session.clone());
+    for _ in 0..DEEPEST {
+        let Some(view) = views::lookup(database, &under, tx).await.map_err(|e| ("XX000", e))? else { break };
+        who = reads_as(database, &view, &session, tx).await?;
+        match target(database, &view, None, tx).await? {
+            Ok((target, _)) => under = target.relation,
+            Err(why) => return Err(view_targets::not_updatable(Verb::Update, &view.name, why, true)),
+        }
+    }
+    let actor = policies::Actor { role: &who.role, superuser: who.superuser };
+    let held = policies::context(database, &format!("SELECT 1 FROM {}", quote_ident(&under)), &actor, tx).await?.is_some();
+    // (A partition may have triggers of its own.)
+    let fires = triggers::may_have_triggers(database, &under).await || database.declared_partitions.contains(&under);
+    match (fires, held) {
+        (true, false) => Ok(()),
+        (false, true) => Err(("42501", format!("target row violates row-level security policy (USING expression) for table \"{under}\""))),
+        (true, true) => {
+            let message = format!(
+                "a row MERGE is to write through view \"{name}\" was left as it is by a trigger or a row-level security policy of table \
+                 \"{under}\", which has both: use MERGE on the table, or an UPDATE or DELETE of the view"
+            );
+            Err(("0A000", message))
+        }
+        (false, false) => Err(("40001", "could not serialize access due to concurrent update".to_string())),
+    }
+}
+
 /// The checks of `through` beside those of the policies, `checks`, for the
 /// writes of `stmt`.
 pub(super) fn with_checks(database: &Database, through: &Through, stmt: &str, checks: &mut Vec<RowChecks>) -> Result<(), Refusal> {

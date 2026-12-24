@@ -818,8 +818,8 @@ of the same statement, a write that a view's triggers do, and one through a view
 with a check option or to a table with row-level security when the statement
 writes a partitioned table; `WHERE CURRENT OF` on a view;
 `RETURNING WITH (OLD AS …)`; the view's row named whole (`RETURNING v`); and a
-`MERGE` into a view when a trigger or a policy of the table leaves a row
-unwritten. A violated check option is told without the row's values. In an
+`MERGE` into a view when the table has both triggers and policies for the
+view's owner, and one of them leaves a row unwritten. A violated check option is told without the row's values. In an
 `INSTEAD OF` trigger `NEW` has the values as they were written, not yet rounded
 or cut to a length the view's column declares. Version 1.2.9 opens a database
 with such views, reads them as before, refuses writes of them and does not fire

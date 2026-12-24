@@ -1256,6 +1256,75 @@ async fn writes_of_a_with_are_held_to_their_views() {
     .await;
 }
 
+/// A trigger of the table leaves a row, a policy refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_into_a_view_leaves_a_row_as_a_merge_into_its_table_does() {
+    check(
+        &[
+            "CREATE ROLE own LOGIN PASSWORD 'pw'",
+            "CREATE ROLE wr LOGIN PASSWORD 'pw'",
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT)",
+            "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+            "CREATE FUNCTION skip() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF old.id = 2 THEN RETURN NULL; END IF; IF tg_op = 'DELETE' THEN RETURN old; END IF; RETURN new; END $$",
+            "CREATE TRIGGER s BEFORE UPDATE OR DELETE ON t FOR EACH ROW EXECUTE FUNCTION skip()",
+            "CREATE VIEW v AS SELECT id AS k, a AS x FROM t",
+            "CREATE VIEW vv AS SELECT k, x FROM v WHERE k < 9",
+            "CREATE TABLE r (id INT PRIMARY KEY, a INT)",
+            "INSERT INTO r VALUES (1, 10), (2, 20), (3, 30)",
+            "ALTER TABLE r OWNER TO own",
+            "ALTER TABLE r ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE r FORCE ROW LEVEL SECURITY",
+            "CREATE POLICY s ON r FOR SELECT USING (true)",
+            "CREATE POLICY u ON r FOR UPDATE USING (id <> 2)",
+            "CREATE POLICY d ON r FOR DELETE USING (id <> 3)",
+            "CREATE VIEW rv AS SELECT id AS k, a AS x FROM r",
+            "ALTER VIEW rv OWNER TO own",
+            "CREATE TABLE s (n INT PRIMARY KEY, y INT)",
+            "INSERT INTO s VALUES (1, 1), (2, 2), (3, 3)",
+            "GRANT ALL ON v, vv, rv, s TO wr",
+        ],
+        &[
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "MERGE INTO v USING s ON n = k WHEN MATCHED THEN UPDATE SET x = y", "MERGE 2"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "MERGE INTO v USING s ON n = k WHEN MATCHED THEN UPDATE SET x = y RETURNING k, x", "1|1; 3|3; MERGE 2"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "MERGE INTO vv USING s ON n = k WHEN MATCHED AND n = 2 THEN DELETE WHEN MATCHED THEN UPDATE SET x = y RETURNING k, x",
+                "1|1; 3|3; MERGE 2",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "MERGE INTO v USING s ON n = k AND n < 2 WHEN NOT MATCHED BY SOURCE THEN DELETE", "MERGE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "MERGE INTO rv USING s ON n = k WHEN MATCHED THEN UPDATE SET x = y",
+                "42501 target row violates row-level security policy (USING expression) for table \"r\"",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "MERGE INTO rv USING s ON n = k AND n <> 2 WHEN MATCHED THEN UPDATE SET x = y", "MERGE 2"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "MERGE INTO rv USING s ON n = k WHEN MATCHED THEN DELETE",
+                "42501 target row violates row-level security policy (USING expression) for table \"r\"",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "MERGE INTO rv USING s ON n = k AND n < 3 WHEN MATCHED THEN DELETE RETURNING k", "1; 2; MERGE 2"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+        ],
+    )
+    .await;
+}
+
 /// What PostgreSQL does and this engine refuses, each leaving its rows as
 /// they were.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1164,8 +1164,10 @@ impl Run<'_> {
             if stored.len() + left != chosen.copies {
                 return Ok(Err(changed_since()));
             }
-            if self.into == MergeInto::View {
-                return Ok(Err(left_there(self.merge)));
+            if self.into == MergeInto::View
+                && let Err((code, message)) = Box::pin(view_writes::left_there(self.database, state, &self.merge.target)).await
+            {
+                return Ok(Err((code.into(), message)));
             }
         }
         for row in stored {
@@ -1335,8 +1337,10 @@ impl Run<'_> {
             if stored.len() + still.saturating_sub(given) != asked {
                 return Ok(Err(changed_since()));
             }
-            if self.into == MergeInto::View {
-                return Ok(Err(left_there(self.merge)));
+            if self.into == MergeInto::View
+                && let Err((code, message)) = Box::pin(view_writes::left_there(self.database, state, &self.merge.target)).await
+            {
+                return Ok(Err((code.into(), message)));
             }
         }
         // Which row became which, by the values each was given.
@@ -1358,18 +1362,6 @@ impl Run<'_> {
 
 fn needs_a_key(merge: &Merge) -> Failure {
     ("0A000".into(), format!("MERGE needs a primary key on \"{}\" to tell its rows apart here", merge.target))
-}
-
-/// A row a view shows was not written: a policy of its table does not let it
-/// be, which PostgreSQL makes an error of, or a trigger left it as it is, which
-/// it does not. The two are not told apart here.
-fn left_there(merge: &Merge) -> Failure {
-    let message = format!(
-        "a row MERGE is to write through view \"{}\" was left as it is by a trigger or a row-level security policy of its table, \
-         which is not supported: use MERGE on the table, or an UPDATE or DELETE of the view",
-        merge.target
-    );
-    ("0A000".into(), message)
 }
 
 fn changed_since() -> Failure {
