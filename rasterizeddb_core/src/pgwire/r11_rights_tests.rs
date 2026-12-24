@@ -251,3 +251,56 @@ async fn the_row_of_a_null_is_told_with_its_computed_values() {
     let detail = told(&db, &mut s, "UPDATE n1 SET a = NULL, b = 'k' WHERE id = 1", "CD").await;
     assert_eq!(detail, "23502|Failing row contains (id, a, b) = (1, null, k).");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_before_trigger_raises_is_sent() {
+    let (db, mut s) = with_roles().await;
+    all(
+        &db,
+        &mut s,
+        &[
+            "CREATE FUNCTION lgq() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE '% % %', tg_name, tg_when, tg_op; \
+             IF tg_op = 'DELETE' THEN RETURN old; END IF; RETURN new; END $$",
+            "CREATE TABLE qa (id INT PRIMARY KEY, v INT)",
+            "CREATE TABLE qb (id INT, v INT)",
+            "CREATE TRIGGER b1 BEFORE INSERT OR UPDATE OR DELETE ON qa FOR EACH ROW EXECUTE FUNCTION lgq()",
+            "CREATE TRIGGER s1 BEFORE INSERT OR TRUNCATE ON qb FOR EACH STATEMENT EXECUTE FUNCTION lgq()",
+            "CREATE TRIGGER s2 AFTER INSERT OR TRUNCATE ON qb FOR EACH STATEMENT EXECUTE FUNCTION lgq()",
+        ],
+    )
+    .await;
+    for (sql, raised) in [
+        ("INSERT INTO qa VALUES (1, 1), (2, 2)", vec!["b1 BEFORE INSERT", "b1 BEFORE INSERT"]),
+        ("UPDATE qa SET v = 5 WHERE id = 1", vec!["b1 BEFORE UPDATE"]),
+        ("DELETE FROM qa WHERE id = 1", vec!["b1 BEFORE DELETE"]),
+        ("INSERT INTO qb VALUES (1, 1)", vec!["s1 BEFORE INSERT", "s2 AFTER INSERT"]),
+        ("TRUNCATE qb", vec!["s1 BEFORE TRUNCATE", "s2 AFTER TRUNCATE"]),
+        ("WITH x AS (INSERT INTO qa VALUES (5, 5) RETURNING id) SELECT id FROM x", vec!["b1 BEFORE INSERT"]),
+        (
+            "MERGE INTO qa USING (VALUES (5), (6)) s(id) ON s.id = qa.id WHEN MATCHED THEN UPDATE SET v = 0 WHEN NOT MATCHED THEN INSERT VALUES (s.id, 1)",
+            vec!["b1 BEFORE UPDATE", "b1 BEFORE INSERT"],
+        ),
+    ] {
+        assert_eq!(notices(&db, &mut s, sql).await, raised, "{sql}");
+    }
+}
+
+/// The messages of the notices sent before the end of `sql`.
+async fn notices(db: &Arc<Database>, s: &mut Session, sql: &str) -> Vec<String> {
+    use tokio::io::AsyncReadExt;
+    let ran = Box::pin(execute_recorded(db, &mut s.state, &mut s.server, sql, &[], false, None));
+    crate::core::notice::collect(ran).await.unwrap();
+    let mut out = Vec::new();
+    loop {
+        let kind = s.client.read_u8().await.unwrap();
+        let len = s.client.read_i32().await.unwrap() as usize;
+        let mut body = vec![0u8; len - 4];
+        s.client.read_exact(&mut body).await.unwrap();
+        match kind {
+            b'N' => out.extend(body.split(|b| *b == 0).filter(|f| f.first() == Some(&b'M')).map(|f| String::from_utf8_lossy(&f[1..]).to_string())),
+            b'C' => return out,
+            b'E' => panic!("{sql}: {}", String::from_utf8_lossy(&body)),
+            _ => {}
+        }
+    }
+}

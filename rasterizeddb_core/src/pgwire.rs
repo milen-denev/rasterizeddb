@@ -25624,15 +25624,24 @@ where
     stream.flush().await
 }
 
+/// Sends what was raised for the statement so far.
+async fn send_notices<S>(stream: &mut S) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    for notice in crate::core::notice::drain() {
+        send_engine_notice(stream, &notice).await?;
+    }
+    Ok(())
+}
+
 async fn send_command_complete<S>(stream: &mut S, tag: &str) -> io::Result<()>
 where
     S: AsyncWrite + Unpin,
 {
     // Whatever the engine raised for this statement goes first, as
     // PostgreSQL orders it: notices, then the completion they belong to.
-    for notice in crate::core::notice::drain() {
-        send_engine_notice(stream, &notice).await?;
-    }
+    send_notices(stream).await?;
     let mut payload = Vec::with_capacity(tag.len() + 1);
     payload.extend_from_slice(tag.as_bytes());
     payload.push(0);

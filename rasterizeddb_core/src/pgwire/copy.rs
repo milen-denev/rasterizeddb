@@ -951,6 +951,8 @@ where
             .join(", "),
         if always_identity { "OVERRIDING SYSTEM VALUE " } else { "" }
     );
+    // What its triggers raise is said with the COPY's answer (`notice::hold`).
+    let _notices = crate::core::notice::hold();
     let own_block = state.transaction.is_none();
     let mut failure: Option<Refusal> = None;
     if own_block && let Err(e) = super::view_statements::open_own_block(database, state).await? {

@@ -721,6 +721,9 @@ where
             return fail_statement(state, stream, sqlstate_for(&e), &e).await;
         }
     }
+    // What its triggers raise is sent with the reply, and not lost with a
+    // statement run in between (`notice::hold`).
+    let notices = crate::core::notice::hold();
     let result = match Box::pin(run_definitions(database, state, &defs, &rest)).await? {
         Ok((known, _)) => {
             let text = with_before(&with_clause(&known, &rest), &rest);
@@ -734,12 +737,14 @@ where
                     Box::pin(super::view_statements::run_as_caller(database, state, &made)).await?
                 };
                 let result = ran.map(|tag| (Vec::new(), Some(tag))).map_err(failure);
+                drop(notices);
                 return answer(database, state, stream, own_block, result).await;
             }
             Box::pin(run_as_caller(database, state, &text, result_formats, omit_description)).await?.map(|reply| (reply, None))
         }
         Err(e) => Err(e),
     };
+    drop(notices);
     answer(database, state, stream, own_block, result).await
 }
 
@@ -835,12 +840,16 @@ where
             return fail_statement(state, stream, sqlstate_for(&e), &e).await;
         }
     }
+    // What its triggers raise is sent with the reply, and not lost with a
+    // statement run in between (`notice::hold`).
+    let notices = crate::core::notice::hold();
     let mut out = Vec::<u8>::new();
     let result = match Box::pin(with_of(database, state, &merge, &defs)).await? {
         Ok(with) => Box::pin(merge_with_triggers(database, state, &mut out, &merge, &with, &schema, into, result_formats, omit_description)).await?,
         Err(e) => Err(e),
     };
     let result = result.map(|count| (out, Some(format!("MERGE {count}"))));
+    drop(notices);
     answer(database, state, stream, own_block, result).await
 }
 
@@ -857,13 +866,18 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     if own_block {
+        let notices = crate::core::notice::hold();
         let ended = Box::pin(super::end_own_block(database, state, result.is_ok())).await;
+        drop(notices);
         if result.is_ok() && let Err((code, message)) = ended {
             return fail_statement(state, stream, code, &message).await;
         }
     }
     match result {
         Ok((reply, tag)) => {
+            if tag.is_none() {
+                super::send_notices(stream).await?;
+            }
             stream.write_all(&reply).await?;
             match tag {
                 Some(tag) => send_command_complete(stream, &tag).await,

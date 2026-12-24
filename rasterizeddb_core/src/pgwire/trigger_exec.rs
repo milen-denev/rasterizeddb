@@ -2961,6 +2961,9 @@ where
     }
     let mut out = HeldWire::new(database);
     let fired = trigger_whole::StatementTriggers::of_statement();
+    // What its triggers raise is sent with the reply, and not lost with a
+    // statement run in between (`notice::hold`).
+    let notices = crate::core::notice::hold();
     let mut result = Box::pin(fire_in_block(
         database,
         state,
@@ -2982,6 +2985,7 @@ where
     {
         result = Err(e);
     }
+    drop(notices);
     answer_held(database, state, stream, own_block, out, result).await
 }
 
@@ -2998,7 +3002,9 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     if own_block {
+        let notices = crate::core::notice::hold();
         let ended = Box::pin(super::end_own_block(database, state, result.is_ok())).await;
+        drop(notices);
         if result.is_ok() && let Err((code, message)) = ended {
             return fail_statement(state, stream, code, &message).await;
         }
@@ -3031,13 +3037,18 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     if own_block {
+        let notices = crate::core::notice::hold();
         let ended = Box::pin(super::end_own_block(database, state, result.is_ok())).await;
+        drop(notices);
         if result.is_ok() && let Err((code, message)) = ended {
             return fail_statement(state, stream, code, &message).await;
         }
     }
     match result {
         Ok(tag) => {
+            if tag.is_none() {
+                super::send_notices(stream).await?;
+            }
             stream.write_all(out).await?;
             match tag {
                 Some(tag) => send_command_complete(stream, &tag).await,
