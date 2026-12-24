@@ -314,6 +314,37 @@ async fn a_view_before_a_comma_is_joined_with_what_follows() {
     .await;
 }
 
+/// Rows counted behind an alias that names columns, however it is spaced: the
+/// list was taken for a part of the alias, or was a syntax error.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_count_passes_the_column_list_of_an_alias() {
+    let setup = format!("{SETUP}; CREATE VIEW va AS SELECT id, p FROM ua");
+    check(
+        &setup,
+        &[
+            ("SELECT count(*) FROM (SELECT * FROM ua) x(a)", &["2"]),
+            ("SELECT count(*) FROM (SELECT * FROM ua) x (a)", &["2"]),
+            ("SELECT count(*) FROM (SELECT * FROM ua) AS x(a, b)", &["2"]),
+            ("SELECT count(*) FROM (SELECT * FROM ua WHERE id > 1) AS \"x\"(a)", &["1"]),
+            ("SELECT count(*) FROM (SELECT * FROM ua) \"my x\"(\"a b\")", &["2"]),
+            ("SELECT count(*) FROM (SELECT * FROM ua LIMIT 1) x(a)", &["1"]),
+            ("SELECT count(*) FROM (SELECT * FROM generate_series(1,3)) x(a)", &["3"]),
+            ("SELECT count(*) FROM (SELECT ua.* FROM ua JOIN ub ON true) x(a)", &["4"]),
+            ("SELECT count(*) FROM (SELECT * FROM va) x(a)", &["2"]),
+            ("SELECT count(*) FROM (SELECT * FROM ua) x(a), ub", &["4"]),
+        ],
+    )
+    .await;
+    let (_server, client) = connected().await;
+    client.batch_execute(SETUP).await.expect("setup");
+    for sql in ["SELECT count(*) FROM (SELECT * FROM ua) x(a, b, c)", "SELECT count(*) FROM (SELECT * FROM ua WHERE id > 9) x (a, b, c)"] {
+        let refused = client.simple_query(sql).await.expect_err(sql);
+        let refused = refused.as_db_error().expect("a database error");
+        assert_eq!(refused.code().code(), "42P10", "{sql}: {refused:?}");
+        assert_eq!(refused.message(), "table \"x\" has 2 columns available but 3 columns specified", "{sql}");
+    }
+}
+
 /// A comma binds looser than a join, so nothing left of it is in an ON's reach.
 #[tokio::test(flavor = "multi_thread")]
 async fn on_reads_its_own_join_alone() {

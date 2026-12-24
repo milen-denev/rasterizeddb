@@ -3921,9 +3921,11 @@ async fn materialize_query_inner(
 
 /// A relation holding how many rows `query` gives, and `statement` (which
 /// counts them, `count_over_derived::counts_all_of`) reading it from there.
+/// `names` is how many columns the list after `alias` names, 0 without one.
 async fn count_rows_of(
     query: &str,
     alias: &str,
+    names: usize,
     statement: &str,
     start: usize,
     database: &Arc<Database>,
@@ -3932,8 +3934,19 @@ async fn count_rows_of(
     let nested = Box::pin(materialize_derived(query, database, tx)).await?;
     let body = nested.as_ref().map_or(query, |inner| inner.rewritten.as_str());
     let counted = crate::core::rql::executor::run_query_rows_scaled(body, database, tx).await;
+    // `x(a, b)`: the list is passed by, but not one longer than the columns.
+    let labels = if names > 0 && counted.is_ok() { select_labels(body, database).await } else { None };
     if let Some(inner) = &nested {
         drop_temps(database, &inner.temps, tx).await;
+    }
+    if let Some(labels) = labels {
+        let columns = labels.iter().filter(|label| !crate::core::rql::nullable::is_hidden(label)).count();
+        if names > columns {
+            return Err(format!(
+                "table \"{}\" has {columns} columns available but {names} columns specified",
+                crate::core::sql_scan::bare_name(alias)
+            ));
+        }
     }
     let (rows, _) = counted.map_err(|e| {
         let inner = e.trim_start_matches("subquery failed: ");
@@ -4834,7 +4847,8 @@ async fn materialize_derived_inner(
         let inner = whole_rows_with_hidden(&inner, database).unwrap_or(inner);
         // `SELECT count(*) FROM (…) q`: its rows are counted, not kept.
         if crate::core::rql::count_over_derived::counts_all_of(&current, start, end) {
-            let (temp, rewritten) = count_rows_of(&inner, &alias, &current, start, database, tx)
+            let (names, _) = crate::core::rql::count_over_derived::past_column_list(&current[end..]);
+            let (temp, rewritten) = count_rows_of(&inner, &alias, names, &current, start, database, tx)
                 .await
                 .map_err(|e| crate::core::rql::count_over_derived::unknown_column_error(e, unknown_column.as_deref()))?;
             temps.push(temp);
@@ -5076,6 +5090,10 @@ mod derived_tests {
             ("(SELECT 1 AS a) \"1st\";", "d \"1st\";"),
             ("(SELECT 1 AS a) \"é\", t s", "d é, t s"),
             ("(SELECT 1 AS a) x$1;", "d x$1;"),
+            // A column list is no part of the name.
+            ("(SELECT 1 AS a) x(b), t s", "d x(b), t s"),
+            ("(SELECT 1 AS a) AS \"x\"(b)", "d x(b)"),
+            ("(SELECT 1 AS a) \"my x\" (b)", "d \"my x\" (b)"),
         ] {
             let sql = format!("SELECT * FROM {written}");
             let (start, end, _, alias) = next_derived_table(&sql).expect(written);
