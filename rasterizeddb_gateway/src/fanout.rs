@@ -1768,6 +1768,10 @@ impl Session {
         for (s, rows) in routed {
             split.buffers.entry(s).or_default().extend_from_slice(&rows);
         }
+        // A header with no row after it is compared all the same.
+        if end && copy.header_match && split.header_line.is_some() && split.opened.is_empty() && split.buffers.is_empty() {
+            split.buffers.extend(every.first().map(|s| (*s, Vec::new())));
+        }
         let full: Vec<u32> = split.buffers.iter().filter(|(_, b)| end || b.len() >= crate::copysplit::FLUSH_BYTES).map(|(s, _)| *s).collect();
         for s in full {
             if let Err(e) = self.copy_split_flush(s).await {

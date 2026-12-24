@@ -15,8 +15,8 @@
 //! shards that loaded.
 //!
 //! Text and CSV formats (`DELIMITER`, `NULL`, `HEADER`, `QUOTE`, `ESCAPE`);
-//! not binary. A CSV header line goes to every shard as its first line, so
-//! each skips it as the client asked.
+//! not binary. A header line goes to every shard as its first line, so each
+//! skips it, or compares it (`HEADER MATCH`), as the client asked.
 
 use std::collections::BTreeMap;
 
@@ -41,6 +41,8 @@ pub struct CopyIn {
     pub quote: u8,
     pub escape: u8,
     pub header: bool,
+    /// `HEADER MATCH`: a shard compares the first line with the columns.
+    pub header_match: bool,
     pub null: Vec<u8>,
 }
 
@@ -129,7 +131,7 @@ pub fn parse(sql: &str) -> Option<Result<CopyIn, String>> {
     if !after.get(..5)?.eq_ignore_ascii_case("stdin") {
         return None;
     }
-    let mut c = CopyIn { table, columns, csv: false, delimiter: b'\t', quote: b'"', escape: b'"', header: false, null: b"\\N".to_vec() };
+    let mut c = CopyIn { table, columns, csv: false, delimiter: b'\t', quote: b'"', escape: b'"', header: false, header_match: false, null: b"\\N".to_vec() };
     let mut opts = after[5..].trim();
     if opts.len() > MAX_OPTIONS {
         return Some(Err(format!("54000: the options of a COPY are longer than {MAX_OPTIONS} bytes")));
@@ -154,7 +156,11 @@ pub fn parse(sql: &str) -> Option<Result<CopyIn, String>> {
                 },
                 "DELIMITER" => explicit_delim = Some(match single_char(value, "DELIMITER") { Ok(v) => v, Err(e) => return Some(Err(e)) }),
                 "NULL" => explicit_null = Some(match quoted_text(value, "NULL") { Ok(v) => v, Err(e) => return Some(Err(e)) }),
-                "HEADER" => c.header = !matches!(value.trim_matches('\'').to_ascii_lowercase().as_str(), "false" | "off" | "0"),
+                "HEADER" => {
+                    let asked = value.trim_matches('\'').to_ascii_lowercase();
+                    c.header = !matches!(asked.as_str(), "false" | "off" | "0");
+                    c.header_match = asked == "match";
+                }
                 "QUOTE" => c.quote = match single_char(value, "QUOTE") { Ok(v) => v, Err(e) => return Some(Err(e)) },
                 "ESCAPE" => explicit_escape = Some(match single_char(value, "ESCAPE") { Ok(v) => v, Err(e) => return Some(Err(e)) }),
                 "ENCODING" if value.trim_matches('\'').eq_ignore_ascii_case("utf8") || value.trim_matches('\'').eq_ignore_ascii_case("utf-8") => {}
@@ -196,13 +202,26 @@ pub fn parse(sql: &str) -> Option<Result<CopyIn, String>> {
         c.null = explicit_null.unwrap_or_default();
         c.escape = explicit_escape.unwrap_or(c.quote);
     } else {
-        if c.header {
-            return Some(Err("0A000: COPY HEADER is available only in CSV mode".into()));
-        }
         c.delimiter = explicit_delim.unwrap_or(b'\t');
         c.null = explicit_null.unwrap_or_else(|| b"\\N".to_vec());
     }
     Some(Ok(c))
+}
+
+/// Whether the byte at `at` stands behind a backslash that is not itself
+/// escaped.
+fn escaped(line: &[u8], at: usize) -> bool {
+    line[..at].iter().rev().take_while(|b| **b == b'\\').count() % 2 == 1
+}
+
+/// `line` without its line end. In the text format a carriage return behind
+/// a backslash is one of the value.
+fn without_end<'a>(c: &CopyIn, line: &'a [u8]) -> &'a [u8] {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    match line.strip_suffix(b"\r") {
+        Some(cut) if c.csv || !escaped(line, cut.len()) => cut,
+        _ => line,
+    }
 }
 
 /// One row cut out of the stream: its bytes (with its line end) and its
@@ -232,6 +251,8 @@ impl Rows {
 
     /// Feeds `data`; calls `row` with each complete row (its line end
     /// included). A row split across CopyData messages waits for the rest.
+    /// The lines are the ones a shard reads (`pgwire::copy` in the core):
+    /// one that ends elsewhere here would go to another row's shard.
     pub fn feed(&mut self, c: &CopyIn, data: &[u8], mut row: impl FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
         if self.ended {
             return Ok(());
@@ -268,16 +289,40 @@ impl Rows {
                 i += 2;
                 continue;
             }
-            if ch == b'\n' {
+            // A carriage return alone ends a line of CSV.
+            if c.csv && ch == b'\r' {
+                match b.get(i + 1) {
+                    // Whether its line feed follows is not known yet.
+                    None => break,
+                    Some(b'\n') => {
+                        i += 1;
+                        continue;
+                    }
+                    Some(_) => {}
+                }
+            }
+            if ch == b'\n' || c.csv && ch == b'\r' {
                 let line = &b[start..=i];
-                let content = line.strip_suffix(b"\n").unwrap_or(line);
-                let content = content.strip_suffix(b"\r").unwrap_or(content);
-                if content == b"\\." {
+                if without_end(c, line) != b"\\." {
+                    match line.strip_suffix(b"\r") {
+                        // With an empty line sent after it, its carriage
+                        // return would begin that one's end.
+                        Some(cut) => row(&[cut, b"\n"].concat())?,
+                        None => row(line)?,
+                    }
+                } else if !c.csv {
                     self.ended = true;
                     self.held = None;
                     return Ok(());
+                } else if i + 1 == b.len() {
+                    // The end of the data when nothing follows, else a value.
+                    i = start;
+                    break;
+                } else {
+                    // In quotes: the shard it goes to may be sent no other
+                    // row after it, and would take it for the end.
+                    row(&[c.quote, b'\\', b'.', c.quote, b'\n'])?;
                 }
-                row(line)?;
                 start = i + 1;
             }
             i += 1;
@@ -305,10 +350,14 @@ impl Rows {
             return Ok(());
         }
         let mut last = std::mem::take(&mut self.pending);
-        if last.as_slice() == b"\\." || last.as_slice() == b"\\.\r" {
+        if without_end(c, &last) == b"\\." {
             return Ok(());
         }
-        let _ = c;
+        // Data that ends within an escape: the backslash is no character,
+        // and must not make the line end one.
+        if !c.csv && last.ends_with(b"\\") && !escaped(&last, last.len() - 1) {
+            last.pop();
+        }
         last.push(b'\n');
         row(&last)
     }
@@ -322,8 +371,7 @@ impl Default for Rows {
 
 /// Field `k` of `line` as text (`None`: NULL).
 pub fn field(c: &CopyIn, line: &[u8], k: usize) -> Result<Option<Vec<u8>>, String> {
-    let line = line.strip_suffix(b"\n").unwrap_or(line);
-    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let line = without_end(c, line);
     let mut idx = 0;
     let mut i = 0;
     loop {
@@ -411,7 +459,7 @@ fn unescape_text(raw: &[u8]) -> Vec<u8> {
                 }
                 out.push(v as u8);
             }
-            b'x' => {
+            b'x' if raw.get(i).is_some_and(u8::is_ascii_hexdigit) => {
                 let mut v = 0u32;
                 let mut k = 0;
                 while k < 2 && i < raw.len() && raw[i].is_ascii_hexdigit() {
@@ -472,7 +520,7 @@ mod tests {
         assert!(parse("COPY t TO STDOUT").is_none());
         assert!(parse("COPY t FROM '/etc/passwd'").is_none());
         assert!(parse("COPY t FROM STDIN (FORMAT binary)").unwrap().is_err());
-        assert!(parse("COPY t FROM STDIN (HEADER)").unwrap().is_err());
+        assert!(parse("COPY t FROM STDIN (HEADER)").unwrap().unwrap().header, "in the text format too, as a shard takes it");
     }
 
     #[test]
@@ -519,6 +567,7 @@ mod tests {
             ("COPY t FROM STDIN (FORMAT csv, ESCAPE '\\')", &b"1,\"a\\\"\nb\",x\n2,\"c\\\\\"\n3,\"\"\n"[..]),
             ("COPY t FROM STDIN (FORMAT csv)", &b"1,\"a\"\"\nb\",x\n2,\"\"\n"[..]),
             ("COPY t FROM STDIN", &b"a\\\nb\tc\nd\\\\\ne\\\\\\\nf\n"[..]),
+            ("COPY t FROM STDIN (FORMAT csv)", &b"1\r2\r\n\"3\r\"\n\\.\n4\n"[..]),
         ] {
             let c = parse(sql).unwrap().unwrap();
             let cut = |at: usize| {
@@ -539,6 +588,57 @@ mod tests {
                 assert_eq!(cut(at), whole, "{sql} in parts of {at}");
             }
         }
+    }
+
+    /// The rows of `data`, each as `field 0|field 1`, sent in one message.
+    fn read(sql: &str, data: &[u8]) -> Vec<String> {
+        let c = parse(sql).unwrap().unwrap();
+        let (mut rows, mut got) = (Rows::new(), Vec::new());
+        let mut row = |r: &[u8]| {
+            let text = |k| field(&c, r, k).ok().map(|f| f.map_or("NULL".to_string(), |f| String::from_utf8(f).unwrap()));
+            got.push([text(0), text(1)].into_iter().flatten().collect::<Vec<_>>().join("|"));
+            Ok(())
+        };
+        rows.feed(&c, data, &mut row).unwrap();
+        rows.finish(&c, &mut row).unwrap();
+        got
+    }
+
+    /// The answers of PostgreSQL 18, as `pgwire::copy`'s tests have them.
+    #[test]
+    fn lines_end_where_a_shard_ends_them() {
+        let text = |data| read("COPY t FROM STDIN", data);
+        assert_eq!(text(b"1\ta\\\nb\n2\tc\n"), ["1|a\nb", "2|c"]);
+        assert_eq!(text(b"a\\\r\n"), ["a\r"]);
+        assert_eq!(text(b"a\\\\\r\n"), ["a\\"]);
+        assert_eq!(text(b"a\\"), ["a"]);
+        assert_eq!(text(b"a\\\\"), ["a\\"]);
+        assert_eq!(text(b"\\xg\n"), ["xg"]);
+        assert_eq!(text(b"a\n\\.\nb\n"), ["a"]);
+        let csv = |data| read("COPY t FROM STDIN (FORMAT csv)", data);
+        assert_eq!(csv(b"a\r\nb\rc,d\r"), ["a", "b", "c|d"]);
+        assert_eq!(csv(b"a\n\\.\nb\n"), ["a", "\\.", "b"]);
+        for end in [&b"a\n\\."[..], b"a\n\\.\n", b"a\n\\.\r", b"a\n\\.\r\n"] {
+            assert_eq!(csv(end), ["a"], "{end:?}");
+        }
+        // What a shard is sent for the value is not the end of its data.
+        let c = parse("COPY t FROM STDIN (FORMAT csv, QUOTE '~')").unwrap().unwrap();
+        let mut sent = Vec::new();
+        Rows::new()
+            .feed(&c, b"\\.\nb\n", |r| {
+                sent.extend_from_slice(r);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(sent, b"~\\.~\nb\n");
+    }
+
+    #[test]
+    fn a_header_may_be_matched_in_either_format() {
+        let of = |sql: &str| parse(sql).unwrap().map(|c| (c.header, c.header_match)).unwrap();
+        assert_eq!(of("COPY t FROM STDIN (HEADER MATCH)"), (true, true));
+        assert_eq!(of("COPY t FROM STDIN (FORMAT csv, HEADER)"), (true, false));
+        assert_eq!(of("COPY t FROM STDIN (HEADER off)"), (false, false));
     }
 
     #[test]
