@@ -12,6 +12,7 @@ import sys
 import tempfile
 import zlib
 
+sys.dont_write_bytecode = True  # leave no __pycache__ in the source tree
 import datacheck as dc
 
 INT, TEXT, BOOL = 3, 14, 16
