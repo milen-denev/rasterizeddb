@@ -189,7 +189,7 @@ impl RowStream {
     /// answer.
     pub(crate) fn settle(&self, answer: Vec<u8>) -> Vec<u8> {
         match self.failed.get() {
-            Some(error) if answer.first() == Some(&2) && !super::late_error::met() => [&[3u8], error.as_bytes()].concat(),
+            Some(error) if answer.first() == Some(&2) && !super::late_error::met() => [&[3u8][..], error.as_bytes()].concat(),
             _ => answer,
         }
     }
@@ -446,7 +446,7 @@ mod tests {
             assert_eq!(*taken.lock().unwrap(), [[1]]);
             assert_eq!(s.has_failed(), fails);
             let settled = s.settle(vec![2, 9]);
-            assert_eq!(settled, if fails { [&[3u8], &b"division by zero"[..]].concat() } else { vec![2, 9] });
+            assert_eq!(settled, if fails { [&[3u8][..], b"division by zero"].concat() } else { vec![2, 9] });
             let (settled, _) = super::super::late_error::watching(async {
                 super::super::late_error::keep("division by zero");
                 s.settle(vec![2, 9])

@@ -371,7 +371,7 @@ async fn a_late_error_comes_after_the_rows_in_the_file() {
         for n in 1..=3 {
             assert!(matches!(scan.offer(row(n)).await, Offered::Sent));
         }
-        [&[3u8], &b"division by zero"[..]].concat()
+        [&[3u8][..], b"division by zero"].concat()
     };
     let under = result_stream::Description { fields: None, scales: None, of: None };
     let mut client = std::io::Cursor::new(Vec::new());
