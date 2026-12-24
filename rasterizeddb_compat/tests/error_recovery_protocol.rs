@@ -251,7 +251,7 @@ async fn a_refused_statement_drops_the_rest_of_its_batch() {
         ("", &["INSERT INTO refused_batch VALUES (1)", "SET TRANSACTION ISOLATION LEVEL FOO", "INSERT INTO refused_batch VALUES (2)"], "12C12E(42601)ZI"),
         ("BEGIN", &["INSERT INTO refused_batch VALUES (1)", "SET TRANSACTION ISOLATION LEVEL FOO", "INSERT INTO refused_batch VALUES (2)"], "12C12E(42601)ZE"),
         // An error inside a body that handles it is not the statement's.
-        ("", &["DO $$ BEGIN BEGIN PERFORM 1/0; EXCEPTION WHEN OTHERS THEN NULL; END; END $$", "SELECT 'x'"], "12C12DCZI"),
+        ("BEGIN", &["DO $$ BEGIN BEGIN PERFORM 1/0; EXCEPTION WHEN OTHERS THEN NULL; END; END $$", "SELECT 'x'"], "12C12DCZT"),
     ] {
         if !block.is_empty() {
             stream.write_all(&msg(b'Q', &cstr(block))).await.unwrap();
