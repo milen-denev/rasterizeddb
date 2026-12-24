@@ -31,7 +31,7 @@ Partitions have a budget of their own, counted in partitions (`partition.open_bu
 
 ## When no file can be opened
 
-If the process or the machine has no handle left, the server first closes a quarter of its table files and tries again. If that is not enough, the statement that needed the file fails with SQLSTATE `53000` (`insufficient resources`) and is rolled back; the server and its other sessions go on. Try the statement again once handles are free. A file that cannot be opened for another reason, such as its permissions or a failing disk, fails the statement with `58030`, and the server log names the file.
+If the process or the machine has no handle left, the server first closes a quarter of its table files and tries again. If that is not enough, the statement that needed the file fails with SQLSTATE `53000` (`insufficient resources`) and is rolled back; the server and its other sessions go on. Try the statement again once handles are free. A file that cannot be opened for another reason, such as its permissions or a failing disk, fails the statement with `58030`, and the server log names the file. A server that has no handle left for a table's files while it starts refuses to start and says so, rather than going on without the table.
 
 ## Windows
 

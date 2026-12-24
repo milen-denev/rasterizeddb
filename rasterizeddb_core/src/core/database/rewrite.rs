@@ -469,7 +469,9 @@ impl Database {
             let policy = if old.schema.special.is_special() {
                 match crate::core::ledger_hooks::policy_sidecar::load(&old.io_schema).await {
                     Ok(bytes) if !bytes.is_empty() => bytes,
-                    _ => old.schema.ledger_policy.clone(),
+                    Ok(_) => old.schema.ledger_policy.clone(),
+                    // Not known to be the opened one: a hold may stand in it.
+                    Err(e) => return Err(e.to_string()),
                 }
             } else {
                 Vec::new()
@@ -692,7 +694,9 @@ pub(super) async fn restore_from_backup(
     .await
     {
         Ok(schema) => schema.special.is_column_only(),
-        Err(_) => false,
+        Err(e) if crate::core::torn_tail::says_no_schema(&e) => false,
+        // Taken for another kind of table, its row groups would go.
+        Err(e) => return Err(e),
     };
     let groups: &[&str] = if column_only { &[] } else { ROW_GROUPS };
     let changed: Vec<&str> = suffixes.iter().chain(groups).copied().collect();

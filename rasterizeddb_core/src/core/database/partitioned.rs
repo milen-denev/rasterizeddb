@@ -1178,7 +1178,12 @@ impl Database {
             return Err("partitioned tables in a storage pool with backup mirrors are not supported yet".to_string());
         }
         files::require_existing(&root, std::slice::from_ref(&schema_file)).map_err(|e| e.to_string())?;
-        let io_schema = Arc::new(self.db_io_pointers.create_new(schema_file.clone()).await);
+        let io_schema = Arc::new(
+            self.db_io_pointers
+                .try_create_new(schema_file.clone())
+                .await
+                .map_err(|e| format!("its schema {schema_file} could not be opened: {e}"))?,
+        );
         let mut schema = TableSchema::load(io_schema.clone())
             .await
             .map_err(|e| format!("its schema {schema_file} could not be read: {e}"))?;

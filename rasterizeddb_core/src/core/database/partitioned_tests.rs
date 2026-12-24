@@ -302,6 +302,35 @@ async fn an_older_binary_finds_no_schema_under_the_logical_name() {
     close(db, root);
 }
 
+/// With no file handle left, the catalogue's schema is not written anew over
+/// the one that is there, and a partitioned table's reopen says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_handle_left_is_an_error_of_what_opens_a_table() {
+    use crate::core::storage_providers::file_sync::open_test_hooks;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let db = open(root).await;
+    create(&db, "acct", 4).await;
+    let old = partitioned(&db, "acct");
+
+    open_test_hooks::fail_after(&path_str(root), 0);
+    let catalogue_schema = load_db_data_schema(db.db_io_schema.clone()).await;
+    let (shell, table) = db.reopen_partitioned("acct", &old).await;
+    open_test_hooks::clear(&path_str(root));
+    let e = catalogue_schema.err().expect("the catalogue's schema was read without its files").to_string();
+    assert!(e.contains("(os error 24)"), "{e}");
+    let why = table.check().err().expect("the table opened without its files").to_string();
+    assert!(shell.is_none() && why.contains("(os error 24)"), "{why}");
+    drop((shell, table));
+
+    assert_eq!(catalogue(&db).await.len(), 1);
+    let (shell, table) = db.reopen_partitioned("acct", &old).await;
+    assert!(shell.is_some());
+    table.check().unwrap();
+    drop((shell, table, old));
+    close(db, root);
+}
+
 /// Two live rows sharing a name refuse the start when either is a
 /// partitioned table's, naming both; so do two rows sharing a uid. Two plain
 /// rows under one name are only logged (user decision): they share files and

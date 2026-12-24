@@ -1927,7 +1927,7 @@ impl Database {
                 if installed_root_log {
                     let _ = crate::core::wal::remove_for(location);
                 }
-                return Err(format!("refusing to open the database at {location}: its catalogue's schema could not be written: {e}"));
+                return Err(format!("refusing to open the database at {location}: its catalogue's schema could not be read or written: {e}"));
             }
         };
 
@@ -2184,9 +2184,18 @@ impl Database {
             // query then says the table does not exist, where opening it would
             // answer `SELECT *` with rows carrying no fields.
             if table.schema_unreadable {
+                let why = table.schema_unread_why.take().unwrap_or_default();
+                // The next start opens it: a server that goes on without the
+                // table says it does not exist.
+                if crate::core::storage_providers::handles::says_none_left(&why) {
+                    if installed_root_log {
+                        let _ = crate::core::wal::remove_for(location);
+                    }
+                    return Err(format!("refusing to open the database at {location}: table \"{table_name}\" could not be opened: {why}"));
+                }
                 error!(
-                    "table '{}' is left unopened: its schema could not be read",
-                    table_name
+                    "table '{}' is left unopened: its schema could not be read: {}",
+                    table_name, why
                 );
                 continue;
             }
@@ -5085,9 +5094,11 @@ impl Database {
         // Its schema or a field record could not be written: nothing is
         // catalogued, and the files go.
         if table.schema_unreadable {
+            let why = table.schema_unread_why.take();
             self.abandon_create(table_name, Some(table), intent, pinned).await;
+            let why = why.map(|why| format!(": {why}")).unwrap_or_default();
             return Err(io::Error::other(format!(
-                "table {table_name}: its schema could not be written; not created"
+                "table {table_name}: its schema could not be written; not created{why}"
             )));
         }
         table.scope_cache_to_database(self.id);
@@ -6008,12 +6019,18 @@ async fn write_schema_sidecars(
 }
 
 /// The catalogue's schema, written first when there is none. An error when
-/// that write fails (a full disk at the first open): `add_field` used to drop
+/// that write fails (a full disk at the first open), or when it is there and
+/// cannot be read (no file handle left): `add_field` used to drop
 /// a field whose write failed and `save` then panicked on the rest.
 async fn load_db_data_schema<S: StorageIO>(schema_io: Arc<S>) -> io::Result<TableSchema> {
-    if let Ok(schema) = TableSchema::load(schema_io.clone()).await {
-        info!("Loaded schema: {:?}", schema);
-        return Ok(schema);
+    match TableSchema::load(schema_io.clone()).await {
+        Ok(schema) => {
+            info!("Loaded schema: {:?}", schema);
+            return Ok(schema);
+        }
+        Err(e) if crate::core::torn_tail::says_no_schema(&e) => {}
+        // One that is there and could not be read is not written over.
+        Err(e) => return Err(e),
     }
     info!("Schema not found, creating new schema");
     let mut table = TableSchema::new("db_data".to_string(), false);

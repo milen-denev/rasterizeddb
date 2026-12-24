@@ -1165,23 +1165,25 @@ impl Sidecar {
         match self {
             Sidecar::Fk => foreign_key::load(io)
                 .await
+                .unwrap()
                 .into_iter()
                 .map(|f| (f.name.clone(), format!("{} {} {} {:?} {:?}", f.column_list(), f.parent_table, f.parent_column_list(), f.on_delete, f.on_update)))
                 .collect(),
-            Sidecar::Chk => check::load(io).await.into_iter().map(|c| (c.name, c.expression)).collect(),
-            Sidecar::Uk => unique_key::load(io).await.into_iter().map(|k| (k.name, k.columns.join(","))).collect(),
-            Sidecar::Def => column_default::load(io).await.into_iter().map(|d| (d.column, d.expression)).collect(),
+            Sidecar::Chk => check::load(io).await.unwrap().into_iter().map(|c| (c.name, c.expression)).collect(),
+            Sidecar::Uk => unique_key::load(io).await.unwrap().into_iter().map(|k| (k.name, k.columns.join(","))).collect(),
+            Sidecar::Def => column_default::load(io).await.unwrap().into_iter().map(|d| (d.column, d.expression)).collect(),
             Sidecar::Idx => crate::core::index::decl::load(io)
                 .await
+                .unwrap()
                 .into_iter()
                 .map(|d| (d.name, format!("{:?} {:?}", d.method, d.columns)))
                 .collect(),
             Sidecar::Typ => {
-                type_modifier::load(io).await.into_iter().map(|t| (t.column, format!("{} {}", t.precision, t.scale))).collect()
+                type_modifier::load(io).await.unwrap().into_iter().map(|t| (t.column, format!("{} {}", t.precision, t.scale))).collect()
             }
-            Sidecar::Gen => generated::load(io).await.into_iter().map(|g| (g.column, g.expression)).collect(),
-            Sidecar::Json => json_map::load(io).await.into_iter().map(|j| (j.column, j.shadow_table)).collect(),
-            Sidecar::Pix => path_index::load(io).await.into_iter().map(|p| (p.name, p.path)).collect(),
+            Sidecar::Gen => generated::load(io).await.unwrap().into_iter().map(|g| (g.column, g.expression)).collect(),
+            Sidecar::Json => json_map::load(io).await.unwrap().into_iter().map(|j| (j.column, j.shadow_table)).collect(),
+            Sidecar::Pix => path_index::load(io).await.unwrap().into_iter().map(|p| (p.name, p.path)).collect(),
         }
     }
 
@@ -1463,6 +1465,33 @@ async fn a_field_record_of_zeros_reads_as_no_column() {
     let loaded = TableSchema::load(io.clone()).await.expect("a schema with a record of zeros must load");
     let names: Vec<&str> = loaded.fields.iter().map(|f| f.name.as_str()).collect();
     assert_eq!(names, ["a", "b"], "a record of zeros read as a column");
+}
+
+/// Whichever of a table's side files there is no file handle left for, its
+/// schema does not load, and the error says so: without the file, the table
+/// would have no key, no check or a column less.
+///
+/// Mutation: `open_sidecar` replaced by `create_new`, which panics.
+#[tokio::test]
+async fn a_schema_whose_side_file_cannot_be_opened_is_an_error() {
+    use crate::core::row::schema::TableSchema;
+    use crate::core::storage_providers::file_sync::{LocalStorageProvider, open_test_hooks};
+    let dir = tempfile::tempdir().unwrap();
+    let at = path_str(dir.path());
+    let io = Arc::new(LocalStorageProvider::new(at.as_str(), Some("h_schema.db")).await);
+    let mut schema = TableSchema::new("h".into(), false);
+    schema.save(io.clone()).await.unwrap();
+    schema.add_field(io.clone(), "a".into(), crate::core::db_type::DbType::I64, false).await;
+    // FIELDS, FK, DEF, JSON, PIX, IDX, UK, TYP, GEN and CHK.
+    for opened in 0..10 {
+        open_test_hooks::fail_after(&at, opened);
+        let loaded = TableSchema::load(io.clone()).await;
+        open_test_hooks::clear(&at);
+        let e = loaded.err().unwrap_or_else(|| panic!("the schema loaded after {opened} files"));
+        assert!(e.to_string().contains("(os error 24)"), "{e}");
+        assert!(!super::says_no_schema(&e), "{e} reads as a table that has no schema, to be written over");
+    }
+    assert_eq!(TableSchema::load(io.clone()).await.unwrap().fields.len(), 1);
 }
 
 /// A batch one of whose writes failed is refused at its commit, and the

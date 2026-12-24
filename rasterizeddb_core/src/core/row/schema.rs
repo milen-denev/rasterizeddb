@@ -820,7 +820,8 @@ impl TableSchema {
         let mut buffer = MEMORY_POOL.acquire(TABLE_SIZE);
         schema_io
             .read_data_into_buffer(&mut 0, &mut buffer.into_slice_mut())
-            .await?;
+            .await
+            .map_err(|e| crate::core::torn_tail::unread(&schema_io.get_name(), &e))?;
 
         let mut table_schema = match TableSchema::from_vec(&buffer.into_slice()) {
             Ok(s) => s,
@@ -839,22 +840,22 @@ impl TableSchema {
                 table_schema.incarnation = parse_incarnation(&record).unwrap_or(0);
             }
         }
-        let mut field_io = schema_io
-            .create_new(format!(
-                "{}_{}",
-                schema_io.get_name().replace(".db", ""),
-                "FIELDS.db"
-            ))
-            .await;
-        let mut field_iterator = SchemaFieldIterator::new(&mut field_io).await?;
+        let fields_file = format!("{}_{}", schema_io.get_name().replace(".db", ""), "FIELDS.db");
+        let mut field_io = crate::core::torn_tail::open_sidecar(&*schema_io, fields_file.clone()).await?;
+        let mut field_iterator =
+            SchemaFieldIterator::new(&mut field_io).await.map_err(|e| crate::core::torn_tail::unread(&fields_file, &e))?;
 
         let mut all_fields: SmallVec<[SchemaField; 20]> = SmallVec::new();
 
-        while let Ok(mut fields) = field_iterator.next_schema_fields().await {
-            if fields.is_empty() {
-                break;
+        loop {
+            match field_iterator.next_schema_fields().await {
+                Ok(mut fields) if !fields.is_empty() => all_fields.append(&mut fields),
+                Ok(_) => break,
+                // A record that is no field ends them.
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => break,
+                // One that did not read is not a column the table lacks.
+                Err(e) => return Err(crate::core::torn_tail::unread(&fields_file, &e)),
             }
-            all_fields.append(&mut fields);
         }
 
         // Deduplicate by field name. The tie-break is load-bearing, and it used
@@ -900,15 +901,15 @@ impl TableSchema {
         deduped.sort_by_key(|f| f.write_order);
 
         table_schema.fields = deduped;
-        table_schema.foreign_keys = crate::core::rql::foreign_key::load(schema_io.clone()).await;
-        table_schema.defaults = crate::core::rql::column_default::load(schema_io.clone()).await;
-        table_schema.json_columns = crate::core::rql::json_map::load(schema_io.clone()).await;
-        table_schema.path_indexes = crate::core::rql::path_index::load(schema_io.clone()).await;
-        table_schema.secondary_indexes = crate::core::index::decl::load(schema_io.clone()).await;
-        table_schema.unique_keys = crate::core::rql::unique_key::load(schema_io.clone()).await;
+        table_schema.foreign_keys = crate::core::rql::foreign_key::load(schema_io.clone()).await?;
+        table_schema.defaults = crate::core::rql::column_default::load(schema_io.clone()).await?;
+        table_schema.json_columns = crate::core::rql::json_map::load(schema_io.clone()).await?;
+        table_schema.path_indexes = crate::core::rql::path_index::load(schema_io.clone()).await?;
+        table_schema.secondary_indexes = crate::core::index::decl::load(schema_io.clone()).await?;
+        table_schema.unique_keys = crate::core::rql::unique_key::load(schema_io.clone()).await?;
         table_schema.refresh_key_marks();
         table_schema.type_modifiers =
-            crate::core::rql::type_modifier::load(schema_io.clone()).await;
+            crate::core::rql::type_modifier::load(schema_io.clone()).await?;
         // Copied onto the fields, because the planner is handed the schema and
         // never sees the sidecar. See `SchemaField::scale`.
         for field in table_schema.fields.iter_mut() {
@@ -931,11 +932,11 @@ impl TableSchema {
             .iter()
             .any(|m| !m.is_deleted && m.column.starts_with(crate::core::rql::type_modifier::DICTIONARY_MARKER))
         {
-            crate::core::compression::sidecar::load(&schema_io).await;
+            crate::core::compression::sidecar::load(&schema_io).await?;
         }
         table_schema.refresh_compression();
-        table_schema.generated = crate::core::rql::generated::load(schema_io.clone()).await;
-        table_schema.checks = crate::core::rql::check::load(schema_io.clone()).await;
+        table_schema.generated = crate::core::rql::generated::load(schema_io.clone()).await?;
+        table_schema.checks = crate::core::rql::check::load(schema_io.clone()).await?;
         // A ledger table's or vault's policy records. A read that fails is
         // the table's open failing: run with no policy, it would be run
         // unguarded or refused for the wrong reason.
@@ -1207,12 +1208,13 @@ impl TableSchema {
         }
 
         let mut field_io = schema_io
-            .create_new(format!(
+            .try_create_new(format!(
                 "{}_{}",
                 schema_io.get_name().replace(".db", ""),
                 "FIELDS.db"
             ))
-            .await;
+            .await
+            .map_err(|e| e.to_string())?;
 
         let mut position = 0u64;
         let mut found = false;

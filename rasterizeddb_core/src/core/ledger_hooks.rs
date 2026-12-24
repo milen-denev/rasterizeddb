@@ -599,13 +599,12 @@ pub mod policy_sidecar {
 
     /// Every byte of the table's policy sidecar; empty when it has none.
     pub async fn load<S: StorageIO>(schema_io: &Arc<S>) -> std::io::Result<Vec<u8>> {
-        let io = schema_io
-            .create_new(crate::core::torn_tail::sidecar_name(&**schema_io, SUFFIX))
-            .await;
+        let file = crate::core::torn_tail::sidecar_name(&**schema_io, SUFFIX);
+        let io = crate::core::torn_tail::open_sidecar(&**schema_io, file.clone()).await?;
         let len = io.get_len().await;
         let mut bytes = vec![0u8; len as usize];
         if len > 0 {
-            io.read_data_into_buffer(&mut 0, &mut bytes).await?;
+            io.read_data_into_buffer(&mut 0, &mut bytes).await.map_err(|e| crate::core::torn_tail::unread(&file, &e))?;
         }
         Ok(bytes)
     }

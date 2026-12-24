@@ -134,23 +134,19 @@ fn sidecar_name<S: StorageIO>(schema_io: &Arc<S>) -> String {
 }
 
 /// Reads a table's generated columns.
-pub async fn load<S: StorageIO>(schema_io: Arc<S>) -> Vec<GeneratedColumn> {
-    let io = schema_io.create_new(sidecar_name(&schema_io)).await;
+pub async fn load<S: StorageIO>(schema_io: Arc<S>) -> std::io::Result<Vec<GeneratedColumn>> {
+    let io = crate::core::torn_tail::open_sidecar(&*schema_io, sidecar_name(&schema_io)).await?;
     let len = io.get_len().await;
 
     let mut out: Vec<GeneratedColumn> = Vec::new();
     if len < GENERATED_SIZE {
-        return out;
+        return Ok(out);
     }
 
     let mut buffer = vec![0u8; GENERATED_SIZE as usize];
     for i in 0..(len / GENERATED_SIZE) {
         let mut position = i * GENERATED_SIZE;
-        if io
-            .read_data_into_buffer(&mut position, &mut buffer)
-            .await
-            .is_err()
-        {
+        if !crate::core::torn_tail::read_record(&io, &mut position, &mut buffer).await? {
             break;
         }
         // A record of zeros is an append a power cut kept the length of and
@@ -171,7 +167,7 @@ pub async fn load<S: StorageIO>(schema_io: Arc<S>) -> Vec<GeneratedColumn> {
         }
     }
 
-    out
+    Ok(out)
 }
 
 /// Appends a record, superseding any earlier one for the same column.
