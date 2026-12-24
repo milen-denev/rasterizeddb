@@ -611,6 +611,13 @@ async fn what_has_no_operator_is_refused() {
         ("SELECT count(*) FROM (SELECT ja FROM cm UNION ALL SELECT ja FROM cm) q", "2"),
         ("SELECT b = (SELECT b FROM cm), b AND 1 = 1, NOT b = false FROM cm", "t|t|t"),
         ("SELECT CASE WHEN b THEN 1 ELSE 0 END = 1, CASE id WHEN 1 THEN true END = true FROM cm", "t|t"),
+        // `IN`, `BETWEEN` and `LIKE` bind closer than `=`.
+        ("SELECT id IN (1) = true, id NOT IN (1, 2) = false, id BETWEEN 1 AND 3 = true, id BETWEEN 1 AND 2 + 1 = b FROM cm", "t|t|t|t"),
+        ("SELECT id BETWEEN SYMMETRIC 3 AND 1 = true, js::text LIKE '%a%' = true, js::text NOT LIKE 'q!%' ESCAPE '!' = b FROM cm", "t|t|t"),
+        ("SELECT b = id IN (1, 2), b = id BETWEEN 1 AND 2, b = js::text LIKE '{%', b = id NOT IN (2) FROM cm", "t|t|t|t"),
+        ("SELECT id FROM cm WHERE id IS DISTINCT FROM 2 AND b = id IN (1, 2) AND 1 = id", "1"),
+        ("SELECT id FROM cm WHERE id IN (1) = 1", "!42883 operator does not exist: boolean = integer"),
+        ("SELECT id FROM cm WHERE id = 1 AND id = true", "!42883 operator does not exist: integer = boolean"),
     ])
     .await;
 }

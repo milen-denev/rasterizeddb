@@ -2223,6 +2223,18 @@ impl<'a> Pass<'a> {
                 continue;
             }
             for second in right {
+            // Nor one of a word that binds closer: `x IN (1) = true`,
+            // `b = x BETWEEN 1 AND 3`.
+            let any_word = |at: usize, of: &[&str]| matches!(items.get(at), Some(Item::Word(word)) if of.contains(&word.as_str()));
+            const BEFORE: &[&str] = &["in", "between", "symmetric", "asymmetric", "like", "ilike", "to", "escape", "collate"];
+            const AFTER: &[&str] = &["in", "between", "like", "ilike", "similar", "not", "collate"];
+            let ends_a_range = left > 0 && word(left - 1, "and") && {
+                let low = (0..left - 1).rev().find(|&at| !bound(at));
+                low.is_some_and(|at| any_word(at, &["between", "symmetric", "asymmetric"]))
+            };
+            if (left > 0 && any_word(left - 1, BEFORE)) || ends_a_range || any_word(k + 2, AFTER) {
+                continue;
+            }
                 refused(wire_types::no_operator(first.ty, op, second.ty))?;
             }
         }
