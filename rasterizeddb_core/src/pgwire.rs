@@ -16982,15 +16982,19 @@ fn engine_integrity_phrase(message: &str, statement: &str) -> Option<&'static st
     })
 }
 
-/// The code a failed CTE body or derived table is reported under
-/// ([`materialize_class`]), with [`sqlstate_in`]'s blanking.
+/// The code a failed CTE body or derived table is reported under, with
+/// [`sqlstate_in`]'s blanking: the code of its own failure, as outside it. One
+/// no reader gave a code to is a shape this lacks (0A000).
 pub(crate) fn materialize_sqlstate_in(message: &str, statement: &str) -> &'static str {
     // A body with a syntax error is one (`WITH c AS (SELECT … FROM t WHER
     // id = 1)`), not a feature this lacks.
     if message.contains("syntax error at or near") {
         return "42601";
     }
-    materialize_class(sqlstate_in(message, statement))
+    let code = sqlstate_in(message, statement);
+    let own = message.trim_start_matches("subquery failed: ");
+    let led = own.get(..code.len()).is_some_and(|head| head.eq_ignore_ascii_case(code)) && own[code.len()..].starts_with(':');
+    if !led && matches!(code, "XX000" | "42601") { "0A000" } else { code }
 }
 
 /// `message` lowercased, with each string literal and quoted identifier of
@@ -17069,28 +17073,6 @@ fn quoted_client_texts(statement: &str) -> Vec<(String, String)> {
         i = j + 1;
     }
     found
-}
-
-/// The code a failed CTE body or derived table is reported under, given the
-/// code of its own failure.
-fn materialize_class(code: &'static str) -> &'static str {
-    // A body naming a relation or column that is not there, or a column two
-    // relations have, is the client's mistake, as it is outside a CTE
-    // (42P01, 42703, 42702), not a missing feature.
-    // `21`: a scalar subquery inside it that gave more than one row (a
-    // correlated one runs as a derived relation), the data's, not a feature.
-    // 42803: a grouped query reading an ungrouped column, in a subquery too.
-    // 42804: a set operation in it over two type families.
-    // 25006: a write or a `nextval` in it in a read-only transaction; 42501:
-    // a sequence the role may not use, its name computed there.
-    if ["21", "23", "22", "25006", "42501", "40", "57", "55", "53", "54", "58", "42P01", "42703", "42702", "42803", "42804", "42P10"]
-        .iter()
-        .any(|class| code.starts_with(class))
-    {
-        code
-    } else {
-        "0A000"
-    }
 }
 
 /// The SQLSTATE of a `RETURNING` list that does not resolve: a column it
@@ -17255,7 +17237,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         "42710", "22023", "22021", "42809", "42602", "58030", "22007", "22001", "25001", "08007", "25006",
         "53100", "3D000", "08P01", "21000", "22008", "22012", "22014", "22P02", "23502", "23503", "23505", "23514",
         "25P01", "28000", "2BP01", "40001", "42702", "42703", "42803", "42804", "42883", "42939", "42P10", "42P17",
-        "42P20", "53200", "53400", "54000", "54001", "55006", "57014",
+        "42P20", "53000", "53200", "53400", "54000", "54001", "55006", "57014", "22011",
     ] {
         // (Said first by the statement a subquery runs as.)
         let message = message.trim_start_matches("subquery failed: ");
