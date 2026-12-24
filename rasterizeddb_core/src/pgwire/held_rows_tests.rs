@@ -155,7 +155,7 @@ const ASKED: &[(&str, &str, May)] = &[
     ("SELECT id FROM {t} WHERE v > 0 OR 10 / v > 0 ORDER BY id", "1; 2; 5; SELECT 3", Never),
     ("SELECT string_agg((10 / v)::text, ',' ORDER BY 10 / v) FROM {t}", "2,5,10; SELECT 1", Never),
     ("SELECT id FROM {t} WHERE note::int BETWEEN 1 AND 100 ORDER BY id", "1; 2; 5; SELECT 3", Never),
-    ("SELECT id FROM {t} WHERE ('{{\"a\":' || note || '}}')::jsonb ->> 'a' = '10'", "1; SELECT 1", Never),
+    ("SELECT id FROM {t} WHERE ('{\"a\":' || note || '}')::jsonb ->> 'a' = '10'", "1; SELECT 1", Never),
     ("SELECT id FROM {t} WHERE (note || '-01-01')::date IS NOT NULL AND false", "SELECT 0", Never),
     (
         "UPDATE {t} SET note = 'x' FROM aux WHERE k = id AND (SELECT a.w / {t}.v FROM aux a WHERE a.k = {t}.id) > 0",
