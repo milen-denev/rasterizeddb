@@ -2105,6 +2105,8 @@ pub(super) struct NativeSink {
     scan: usize,
     /// The current result's rows kept so far.
     kept: u64,
+    /// Who takes the messages as they are written, instead of `out`.
+    onward: Option<tokio::io::DuplexStream>,
 }
 
 /// What a simple query was sent with, past its header.
@@ -2124,7 +2126,14 @@ impl NativeSink {
             cap,
             scan: 1,
             kept: 0,
+            onward: None,
         }
+    }
+
+    /// A sink that keeps nothing: what is written goes to `to`, whose reader
+    /// holds up the writer when it is slow.
+    pub(super) fn onward(to: tokio::io::DuplexStream) -> Self {
+        NativeSink { onward: Some(to), ..Default::default() }
     }
 
     /// Walks the complete messages written since the last call, dropping the
@@ -2171,9 +2180,12 @@ impl AsyncRead for NativeSink {
 impl AsyncWrite for NativeSink {
     fn poll_write(
         mut self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
+        cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<io::Result<usize>> {
+        if let Some(to) = &mut self.onward {
+            return std::pin::Pin::new(to).poll_write(cx, buf);
+        }
         self.out.extend_from_slice(buf);
         self.trim();
         std::task::Poll::Ready(Ok(buf.len()))

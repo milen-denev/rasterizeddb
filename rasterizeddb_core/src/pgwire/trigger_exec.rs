@@ -288,6 +288,42 @@ async fn wire_held(
     Ok(Ok(sink.into_inner()))
 }
 
+/// [`wire_resolved_as_caller`] whose messages go to `to` as they are written,
+/// the statement waiting for its reader. `to` ends with the statement.
+pub(super) async fn wire_onward_as_caller(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    sql: &str,
+    result_formats: &[i16],
+    to: tokio::io::DuplexStream,
+) -> io::Result<Result<(), String>> {
+    if let Some((_, message)) = Box::pin(policy_paths::ddl_refusal(database, state, sql)).await {
+        return Ok(Err(message));
+    }
+    let client_text = state.role_rights();
+    let mut sink = super::native_session::NativeSink::onward(to);
+    let names_resolved = std::mem::replace(&mut state.names_resolved, true);
+    let was_internal = std::mem::replace(&mut state.view_internal, true);
+    let was_client = std::mem::replace(&mut state.client_text, client_text);
+    let was_capturing = std::mem::replace(&mut state.native_capture, false);
+    let kept_result = state.native_result.take();
+    // Nobody keeps the reply: what is read of it is charged to no one.
+    let was_held = state.reply_held.take();
+    let ran =
+        internal_run(Box::pin(execute_inner_statement(database, state, &mut sink, sql, result_formats, false))).await;
+    state.reply_held = was_held;
+    state.native_capture = was_capturing;
+    state.native_result = kept_result;
+    state.view_internal = was_internal;
+    state.client_text = was_client;
+    state.names_resolved = names_resolved;
+    ran?;
+    if state.statement_failed {
+        return Ok(Err(state.statement_error.clone().unwrap_or_else(|| "statement failed".to_string())));
+    }
+    Ok(Ok(()))
+}
+
 /// A statement is run whose reply is read whole into memory; what stood
 /// before, for [`reply_came`].
 pub(super) fn reply_begins(state: &mut SessionState) -> Option<(u64, u64)> {

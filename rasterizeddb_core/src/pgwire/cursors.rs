@@ -871,7 +871,7 @@ fn text_row(body: &[u8], out: &mut Vec<u8>) -> Option<()> {
 
 /// Where the files of a database kept at `dir` lie: with it, so what
 /// encrypts its files at rest encrypts them; `RDB_SPILL_DIR` says otherwise.
-fn files_in(dir: Option<&Path>) -> PathBuf {
+pub(super) fn files_in(dir: Option<&Path>) -> PathBuf {
     match (std::env::var_os("RDB_SPILL_DIR"), dir) {
         (Some(given), _) => given.into(),
         (None, Some(dir)) => dir.to_path_buf(),
@@ -881,7 +881,7 @@ fn files_in(dir: Option<&Path>) -> PathBuf {
 
 /// The most bytes a cursor writes, as the columnar engine's statements:
 /// `RDB_COLUMNAR_TEMP_BYTES` (0: no limit), or half of what is free.
-fn files_most(dir: &Path) -> u64 {
+pub(super) fn files_most(dir: &Path) -> u64 {
     use crate::core::write_floor::{available_bytes, parse_size};
     match std::env::var("RDB_COLUMNAR_TEMP_BYTES").ok().and_then(|v| parse_size(&v)) {
         Some(0) => u64::MAX,
@@ -891,7 +891,7 @@ fn files_most(dir: &Path) -> u64 {
 }
 
 /// A file with no name in `dir`: gone with the cursor, however that ends.
-fn nameless(dir: &Path) -> io::Result<File> {
+pub(super) fn nameless(dir: &Path) -> io::Result<File> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -917,17 +917,17 @@ fn nameless(dir: &Path) -> io::Result<File> {
 }
 
 #[cfg(unix)]
-fn write_at(f: &File, b: &[u8], at: u64) -> io::Result<()> {
+pub(super) fn write_at(f: &File, b: &[u8], at: u64) -> io::Result<()> {
     std::os::unix::fs::FileExt::write_all_at(f, b, at)
 }
 
 #[cfg(unix)]
-fn read_at(f: &File, b: &mut [u8], at: u64) -> io::Result<()> {
+pub(super) fn read_at(f: &File, b: &mut [u8], at: u64) -> io::Result<()> {
     std::os::unix::fs::FileExt::read_exact_at(f, b, at)
 }
 
 #[cfg(windows)]
-fn write_at(f: &File, mut b: &[u8], mut at: u64) -> io::Result<()> {
+pub(super) fn write_at(f: &File, mut b: &[u8], mut at: u64) -> io::Result<()> {
     while !b.is_empty() {
         let n = std::os::windows::fs::FileExt::seek_write(f, b, at)?;
         b = &b[n..];
@@ -937,7 +937,7 @@ fn write_at(f: &File, mut b: &[u8], mut at: u64) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn read_at(f: &File, mut b: &mut [u8], mut at: u64) -> io::Result<()> {
+pub(super) fn read_at(f: &File, mut b: &mut [u8], mut at: u64) -> io::Result<()> {
     while !b.is_empty() {
         let n = std::os::windows::fs::FileExt::seek_read(f, b, at)?;
         if n == 0 {

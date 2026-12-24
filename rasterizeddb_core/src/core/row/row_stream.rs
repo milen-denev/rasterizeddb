@@ -23,7 +23,8 @@
 //! the gate holds up every reader behind it, so a client reading slowly must
 //! not keep a scan under way. A chunk the client has not made room for in
 //! [`STALL`], or that a compaction is waiting behind, ends the streaming:
-//! the rest is gathered in memory, as all of it was before.
+//! the rest goes to a file, sent when the scan is over ([`Rest`]), or is
+//! gathered in memory, as all of it was before, where there is none.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -79,6 +80,9 @@ pub(crate) enum Offered {
 /// columns only the scan read out.
 pub(crate) type Finish = Box<dyn Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync>;
 
+/// Takes a chunk the client is not waited for with; `false`, not this one.
+pub(crate) type Rest = Box<dyn Fn(&[u8]) -> bool + Send + Sync>;
+
 /// See the module docs.
 pub struct RowStream {
     statement: Statement,
@@ -94,8 +98,10 @@ pub struct RowStream {
     finish: OnceLock<Finish>,
     /// Bytes of rows the scan's workers have made.
     gathered: AtomicU64,
-    /// The rest is gathered in memory.
+    /// The client is waited for no more.
     gathering: AtomicBool,
+    /// Where its chunks go then; to memory where this is not set.
+    rest: OnceLock<Rest>,
     out: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
 }
 
@@ -113,6 +119,7 @@ impl RowStream {
             finish: OnceLock::new(),
             gathered: AtomicU64::new(0),
             gathering: AtomicBool::new(false),
+            rest: OnceLock::new(),
             out: Mutex::new(Some(tx)),
         };
         (Arc::new(stream), rx)
@@ -134,6 +141,25 @@ impl RowStream {
     /// Before [`Self::arm`]: what each chunk goes through on its way out.
     pub(crate) fn finish_with(&self, finish: Finish) {
         let _ = self.finish.set(finish);
+    }
+
+    /// Before the read: where the chunks go that the client is too slow for.
+    pub(crate) fn rest_to(&self, rest: Rest) {
+        let _ = self.rest.set(rest);
+    }
+
+    /// `chunk`, which is not to wait for the client.
+    fn put_by(&self, chunk: Vec<u8>) -> Offered {
+        let Some(rest) = self.rest.get() else {
+            return Offered::Kept(chunk);
+        };
+        let taken = match self.finish.get().map(|finish| finish(&chunk)) {
+            None => rest(&chunk),
+            Some(Ok(finished)) => rest(&finished),
+            // (The executor meets the error in the rows it is given back.)
+            Some(Err(_)) => false,
+        };
+        if taken { Offered::Sent } else { Offered::Kept(chunk) }
     }
 
     pub(crate) fn disarm(&self) {
@@ -160,7 +186,7 @@ impl RowStream {
     /// Hands `chunk` to the client, waiting for room as the module docs say.
     pub(crate) async fn offer(&self, chunk: Vec<u8>) -> Offered {
         if self.gathering.load(Ordering::Relaxed) {
-            return Offered::Kept(chunk);
+            return self.put_by(chunk);
         }
         let Some(out) = self.out.lock().unwrap().clone() else {
             return Offered::Kept(chunk);
@@ -188,7 +214,7 @@ impl RowStream {
             }
         }
         self.gathering.store(true, Ordering::Relaxed);
-        Offered::Kept(chunk)
+        self.put_by(chunk)
     }
 }
 
@@ -272,6 +298,27 @@ mod tests {
         let started = std::time::Instant::now();
         assert!(kept(s.offer(vec![3]).await));
         assert!(started.elapsed() < STALL);
+    }
+
+    /// What such a client was too slow for goes, finished, where it was said
+    /// to; what is not taken there stays with the scan, as it was scanned.
+    #[tokio::test]
+    async fn the_rest_goes_where_there_is_a_place_for_it() {
+        let (s, _rx) = RowStream::new(Statement::Learned);
+        let taken = Arc::new(Mutex::new(Vec::new()));
+        s.finish_with(Box::new(|chunk: &[u8]| Ok(vec![chunk[0] + 100])));
+        s.rest_to(Box::new({
+            let taken = taken.clone();
+            move |chunk: &[u8]| {
+                let mut taken = taken.lock().unwrap();
+                taken.push(chunk.to_vec());
+                taken.len() < 2
+            }
+        }));
+        s.gathering.store(true, Ordering::Relaxed);
+        assert!(matches!(s.offer(vec![1]).await, Offered::Sent));
+        assert!(matches!(s.offer(vec![2]).await, Offered::Kept(chunk) if chunk == [2]));
+        assert_eq!(*taken.lock().unwrap(), [[101], [102]]);
     }
 
     #[tokio::test]

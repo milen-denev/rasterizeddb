@@ -19,7 +19,7 @@ use rclite::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 // (A COPY names its tables by their own names by now: `temp_tables::rewrite`.)
-use super::trigger_exec::{Rows, decode, each_message, wire_resolved_as_caller};
+use super::trigger_exec::wire_onward_as_caller;
 use super::view_statements::run_resolved as run_internal;
 use super::{
     SessionState, fail_statement, read_frame_body, send_command_complete, send_error_response,
@@ -29,6 +29,7 @@ use crate::core::database::Database;
 
 #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
 mod bulk;
+mod sent;
 
 /// A COPY's data format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1717,130 +1718,37 @@ where
     };
     #[cfg(not(feature = "columnar"))]
     let listed: Option<Vec<Vec<Option<String>>>> = None;
-    // The query's rows stay the messages they came as, and each is written out
-    // from there: taken apart, a million of them were several hundred MB more.
-    let mut wire: Vec<u8> = Vec::new();
-    let before = super::trigger_exec::charged();
-    let asked = match listed {
-        Some(rows) => {
-            let names = if copy.columns.is_empty() { vec![String::new(); rows.first().map_or(0, Vec::len)] } else { copy.columns.clone() };
-            Ok(Rows { types: vec![25; names.len()], names, rows, description: Some(Vec::new()), data: Vec::new() })
+    let mut out = sent::Sent::new(copy);
+    if let Some(rows) = listed {
+        let names = if copy.columns.is_empty() { vec![String::new(); rows.first().map_or(0, Vec::len)] } else { copy.columns.clone() };
+        out.describe(names);
+        for row in &rows {
+            out.texts(stream, row).await?;
         }
-        None => wire_resolved_as_caller(database, state, &sql, if binary { &[1] } else { &[] }).await?.map(|came| {
-            wire = came;
-            let head = each_message(&wire).take_while(|(kind, _)| *kind != b'D').map(|(_, message)| message.len()).sum::<usize>();
-            decode(&wire[..head])
-        }),
-    };
-    let rows: Rows = match asked {
-        Ok(rows) => rows,
-        Err(e) => return Ok(Err((sqlstate_for(&e), e))),
-    };
-    // Held until the last is sent, however slowly the client reads.
-    let mut room = crate::core::large_memory::Growth::default();
-    if let Err(e) = super::trigger_exec::charge_reply(before, wire.len()).and_then(|()| room.reach(wire.len() as u64)) {
-        return Ok(Err((sqlstate_for(&e), e)));
+    } else {
+        // The query and its rows' way to the client, by turns.
+        let (to, from) = tokio::io::duplex(sent::PIPE);
+        let formats: &[i16] = if binary { &[1] } else { &[] };
+        let ran = Box::pin(wire_onward_as_caller(database, state, &sql, formats, to));
+        let reads = crate::core::rql::statement_snapshot::is_read_only(&sql);
+        let (ran, went) = tokio::join!(ran, out.forward(stream, from, reads));
+        // (A client that is gone fails the query too.)
+        let stopped = went?;
+        if let Err(e) = ran? {
+            return Ok(Err((sqlstate_for(&e), e)));
+        }
+        if let Some(why) = stopped {
+            return Ok(Err(why));
+        }
     }
-    if rows.description.is_none() {
+    if !out.described() {
         return Ok(Err(refuse(
             "0A000",
             "COPY query must have a RETURNING clause or return rows",
         )));
     }
-    let width = rows.names.len();
-    let mut response = vec![u8::from(binary)];
-    response.extend_from_slice(&(width as i16).to_be_bytes());
-    for _ in 0..width {
-        response.extend_from_slice(&i16::from(binary).to_be_bytes());
-    }
-    send_message(stream, b'H', &response).await?;
-    let mut out: Vec<u8> = Vec::new();
-    let mut sent = 0u64;
-    if binary {
-        out.extend_from_slice(BINARY_SIGNATURE);
-        out.extend_from_slice(&0i32.to_be_bytes());
-        out.extend_from_slice(&0i32.to_be_bytes());
-        // The header goes out with the first tuple, or with the trailer when
-        // there is none, as PostgreSQL sends it: psycopg reads a first piece
-        // that is the header alone as a file with no rows.
-        for (kind, message) in each_message(&wire) {
-            if kind != b'D' {
-                continue;
-            }
-            sent += 1;
-            let fields = data_row_fields(message);
-            out.extend_from_slice(&(fields.len() as i16).to_be_bytes());
-            for field in fields {
-                match field {
-                    None => out.extend_from_slice(&(-1i32).to_be_bytes()),
-                    Some(bytes) => {
-                        out.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
-                        out.extend_from_slice(bytes);
-                    }
-                }
-            }
-            send_message(stream, b'd', &out).await?;
-            out.clear();
-        }
-        out.extend_from_slice(&(-1i16).to_be_bytes());
-        send_message(stream, b'd', &out).await?;
-    } else {
-        let forced: Vec<bool> = rows
-            .names
-            .iter()
-            .map(|n| {
-                copy.force_quote_all || copy.force_quote.iter().any(|f| f.eq_ignore_ascii_case(n))
-            })
-            .collect();
-        if copy.header {
-            out.clear();
-            for (i, name) in rows.names.iter().enumerate() {
-                if i > 0 {
-                    out.push(copy.delimiter);
-                }
-                if copy.format == Format::Csv {
-                    csv_value(Some(name), false, copy, &mut out);
-                } else {
-                    text_field(Some(name), copy, &mut out);
-                }
-            }
-            out.push(b'\n');
-            send_message(stream, b'd', &out).await?;
-        }
-        let write = |i: usize, value: Option<&str>, out: &mut Vec<u8>| {
-            if i > 0 {
-                out.push(copy.delimiter);
-            }
-            if copy.format == Format::Csv {
-                csv_value(value, forced.get(i).copied().unwrap_or(false), copy, out);
-            } else {
-                text_field(value, copy, out);
-            }
-        };
-        for row in &rows.rows {
-            sent += 1;
-            out.clear();
-            for (i, value) in row.iter().enumerate() {
-                write(i, value.as_deref(), &mut out);
-            }
-            out.push(b'\n');
-            send_message(stream, b'd', &out).await?;
-        }
-        for (kind, message) in each_message(&wire) {
-            if kind != b'D' {
-                continue;
-            }
-            sent += 1;
-            out.clear();
-            for (i, value) in data_row_fields(message).into_iter().enumerate() {
-                write(i, value.map(String::from_utf8_lossy).as_deref(), &mut out);
-            }
-            out.push(b'\n');
-            send_message(stream, b'd', &out).await?;
-        }
-    }
-    send_message(stream, b'c', &[]).await?;
-    Ok(Ok(sent))
+    out.end(stream).await?;
+    Ok(Ok(out.rows))
 }
 
 /// A refusal's SQLSTATE as this file carries one. (They are few: each is
