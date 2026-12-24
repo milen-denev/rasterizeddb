@@ -684,7 +684,7 @@ pub(super) fn written_with(stmt: &str) -> Option<(Vec<CteDef>, String)> {
 ///
 /// `checks` are what the policies hold the rows of each part to.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn run_with_clause<S>(
+pub(in crate::pgwire) async fn run_with_clause<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
     stream: &mut S,
@@ -709,7 +709,10 @@ where
     if let Some(capture) = state.write_capture.as_mut() {
         *capture = learned_write::Capture::Spoiled;
     }
-    let shapes = shapes_of(defs, rest);
+    let mut shapes = shapes_of(defs, rest);
+    if let Err(e) = with_partitions(database, state.current_tx(), &mut shapes).await {
+        return answer(database, state, stream, own_block, &[], Err(failure(e))).await;
+    }
     let Some((mark, began)) = open_mark(database, state, source.as_ref()) else {
         let e = ("XX000".to_string(), "the parts of a WITH were run outside a transaction".to_string());
         return answer(database, state, stream, own_block, &[], Err(e)).await;
@@ -793,6 +796,45 @@ struct Shape {
     locks: bool,
     /// The definitions it reads, by their places, in the order it names them.
     sources: Vec<usize>,
+    /// The partitions of the table it writes, when that has some.
+    partitions: Vec<String>,
+}
+
+/// A partitioned table among `shapes` stands for its partitions as well: a
+/// part may name one of those by itself.
+async fn with_partitions(database: &Arc<Database>, tx: Option<TxId>, shapes: &mut [Shape]) -> Result<(), String> {
+    use crate::core::rql::declared_partitions as dp;
+    if !database.has_table(dp::PART_TABLE) {
+        return Ok(());
+    }
+    for shape in shapes {
+        if let Some((table, _)) = &shape.target
+            && database.declared_partitions.contains(table)
+        {
+            shape.partitions = dp::partition_names(database, table, tx).await?;
+        }
+        for at in 0..shape.reads.len() {
+            if database.declared_partitions.contains(&shape.reads[at]) {
+                let partitions = dp::partition_names(database, &shape.reads[at], tx).await?;
+                shape.reads.extend(partitions);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The definitions of the `WITH` `stmt`, and the statement after them, when
+/// they write a partitioned table and a definition writes: what is written
+/// for each partition alone would write the definition's rows as often. They
+/// are run by [`run_with_clause`].
+pub(in crate::pgwire) fn parts_write_a_parent(database: &Arc<Database>, stmt: &str) -> Option<(Vec<CteDef>, String)> {
+    if !crate::core::rql::cte::has_with_clause(stmt) || !writes_inside(stmt) {
+        return None;
+    }
+    let (defs, rest) = written_with(crate::core::sql_scan::after_leading_comments(stmt).trim_start())?;
+    let shapes = shapes_of(&defs, &rest);
+    let a_parent = |shape: &Shape| shape.target.as_ref().is_some_and(|(table, _)| database.declared_partitions.contains(table));
+    (shapes[..defs.len()].iter().any(|shape| shape.target.is_some()) && shapes.iter().any(a_parent)).then_some((defs, rest))
 }
 
 /// The definitions and, last, the statement after them.
@@ -834,6 +876,7 @@ fn shapes_of(defs: &[CteDef], rest: &str) -> Vec<Shape> {
                 reads,
                 locks: refs.iter().any(|r| r.locking),
                 sources: sources.into_iter().map(|(_, i)| i).collect(),
+                partitions: Vec::new(),
             }
         })
         .collect()
@@ -862,13 +905,16 @@ fn meet(database: &Arc<Database>, shapes: &[Shape]) -> bool {
     let references = |child: &str, parent: &str| database.referencing_keys(parent).iter().any(|(c, fk)| !fk.is_deleted && c == child);
     shapes.iter().enumerate().any(|(at, first)| {
         let Some((written, changes)) = &first.target else { return false };
-        let reach = if *changes { reached(database, written) } else { vec![written.clone()] };
+        let mut reach = if *changes { reached(database, written) } else { vec![written.clone()] };
+        for partition in &first.partitions {
+            reach.extend(if *changes { reached(database, partition) } else { vec![partition.clone()] });
+        }
         shapes[at + 1..].iter().any(|then| {
             then.reads.iter().any(|t| reach.contains(t))
                 || then.target.as_ref().is_some_and(|(t, _)| {
                     // A child's row before its parent's, or a parent's key
                     // that goes before the child's row does.
-                    reach.contains(t) || references(written, t) || (*changes && references(t, written))
+                    reach.contains(t) || then.partitions.iter().any(|t| reach.contains(t)) || references(written, t) || (*changes && references(t, written))
                 })
         })
     })
@@ -1007,7 +1053,11 @@ async fn with_parts(
     // From its first word, which says what it is.
     let text_of = |part: usize| crate::core::sql_scan::after_leading_comments(defs.get(part).map_or(rest, |d| d.body.as_str()).trim());
     for step in steps(shapes) {
+        // The partitions fire their own triggers, as they are written.
+        let a_parent =
+            |part: usize| shapes[part].target.as_ref().is_some_and(|(table, _)| database.declared_partitions.contains(table));
         let part = match step {
+            Step::Begin(part) if a_parent(part) => continue,
             Step::Begin(part) => {
                 let (event, table, all) = match firing_alone(database, state, text_of(part)).await {
                     Some(Firing::Table { event, table, triggers: Ok(all) }) => (event, table, all),
@@ -1036,13 +1086,17 @@ async fn with_parts(
             done.any_table
                 || shape.reads.iter().any(|t| done.tables.contains(t))
                 // (A new row meets another only by its key, as it is now.)
-                || shape.target.as_ref().is_some_and(|(t, changes)| *changes && done.tables.contains(t))
+                || shape.target.as_ref().is_some_and(|(t, changes)| *changes && (done.tables.contains(t) || shape.partitions.iter().any(|t| done.tables.contains(t))))
         };
         let writes = shape.target.is_some();
         let returns = !writes || returning_split(body).is_some();
         let check = checks.iter().find(|check| check.part.unwrap_or(defs.len()) == part);
         // A write that meets another part's in its table is made a row at a
         // time, with no triggers too, as is one whose rows policies check.
+        if a_parent(part) && (meets || check.is_some() || shape.target.as_ref().is_some_and(|(t, changes)| *changes && fired.shares(t))) {
+            let message = "a WITH in which one part writes a partitioned table, and reads or changes what another part writes, is not supported";
+            return Ok(Err(("0A000".into(), message.into())));
+        }
         let by_row = match (firing[part].take(), &shape.target, shape.verb) {
             (Some(firing), _, _) => Some(firing),
             (None, Some((table, changes)), Some(event)) if meets || check.is_some() || (*changes && fired.shares(table)) => {
@@ -1103,7 +1157,10 @@ async fn with_parts(
             }
         }
         if let Some((table, changes)) = &shape.target {
-            let reach = if *changes && !parts.meet { reached(database, table) } else { vec![table.clone()] };
+            let mut reach = if *changes && !parts.meet { reached(database, table) } else { vec![table.clone()] };
+            for partition in &shape.partitions {
+                reach.extend(if *changes && !parts.meet { reached(database, partition) } else { vec![partition.clone()] });
+            }
             let mut done = parts.done.lock();
             done.tables.extend(reach);
             done.any_table |= fires_before;

@@ -444,7 +444,7 @@ async fn run_definitions(database: &Arc<Database>, state: &mut SessionState, def
 }
 
 /// Everything `sql`, a statement a client wrote, answers, or its error.
-async fn run_as_caller(
+pub(super) async fn run_as_caller(
     database: &Arc<Database>,
     state: &mut SessionState,
     sql: &str,

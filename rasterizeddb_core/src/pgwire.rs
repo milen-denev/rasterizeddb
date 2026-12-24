@@ -6929,8 +6929,13 @@ async fn describe_for_wire(
     // A join's row lock, as the statement runs it: the join without the
     // clause (`join_lock_split`).
     if view_locks::may_lock(query)
-        && Box::pin(view_locks::concerns(database, query)).await
+        && Box::pin(view_locks::concerns(database, query, None)).await
         && let Some(plain) = view_locks::unlocked(query)
+    {
+        return Box::pin(describe_for_wire(database, &plain)).await;
+    }
+    if view_locks::may_lock(query)
+        && let Some(plain) = Box::pin(view_locks::unlocked_inside(database, query)).await
     {
         return Box::pin(describe_for_wire(database, &plain)).await;
     }
@@ -12536,6 +12541,13 @@ async fn run_statement_plain<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // Before the statement has a snapshot: what it locks it may wait for.
+    if prepared.is_none()
+        && view_locks::may_lock(stmt)
+        && let Some((text, queries)) = Box::pin(view_locks::inside(database, stmt, state.current_tx())).await
+    {
+        return Box::pin(view_locks::run_inside(database, state, stream, text, queries, result_formats, omit_description)).await;
+    }
     match prepared {
         // A learned parse reads under the statement's one snapshot, as the
         // text path below reads a read-only statement: a partitioned table's
@@ -12656,6 +12668,11 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     use crate::core::rql::statement_snapshot;
+    if view_locks::may_lock(stmt)
+        && let Some((text, queries)) = Box::pin(view_locks::inside(database, stmt, state.current_tx())).await
+    {
+        return Box::pin(view_locks::run_inside(database, state, stream, text, queries, result_formats, omit_description)).await;
+    }
     let run = Box::pin(execute_single_statement(database, state, stream, stmt, result_formats, omit_description));
     if database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
         && !statement_snapshot::in_scope()
@@ -13963,7 +13980,7 @@ where
     if let Some((code, message)) = view_locks::named(stmt) {
         return fail_statement(state, stream, &code, &message).await;
     }
-    let locks_a_view = view_locks::may_lock(stmt) && Box::pin(view_locks::concerns(database, stmt)).await;
+    let locks_a_view = view_locks::may_lock(stmt) && Box::pin(view_locks::concerns(database, stmt, state.current_tx())).await;
     // A role held to policies has them held by the split, where no view is read.
     let split = !locks_a_view || policy_paths::held_role(state) && !crate::core::rql::views::names_a_known_view(database, stmt);
     let mut join_locked = if split { join_lock_split(database, stmt) } else { None };
@@ -14688,6 +14705,20 @@ where
         // statement's snapshot in a block. It is taken anew once the parents
         // are locked: what committed while they were waited for is read.
         crate::core::rql::statement_snapshot::rewind(snapshots_before);
+    }
+    // A WITH that writes one, and writes in a definition: a part at a time.
+    if names_a_parent
+        && let Some((defs, rest)) = trigger_exec::parts_write_a_parent(database, stmt)
+        && (!role_scoped || {
+            let role = state.principal.name.clone();
+            let actor = crate::core::rql::policies::Actor { role: &role, superuser: false };
+            matches!(crate::core::rql::policies::context(database, stmt, &actor, state.current_tx()).await, Ok(None))
+        })
+    {
+        return Box::pin(trigger_exec::run_with_clause(
+            database, state, stream, &defs, &rest, result_formats, omit_description, &[], source,
+        ))
+        .await;
     }
     let partition_text;
     let mut to_partition = false;

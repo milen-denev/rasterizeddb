@@ -1041,6 +1041,9 @@ those before it wrote.) What differs:
   run, and a `RETURNING` that names a joined table's columns. A row of it that
   another transaction changes meanwhile, where the part has a subquery or a
   join, fails the statement with 40001.
+- An `UPDATE` or `DELETE` of a table made with `PARTITION BY`, or an `INSERT`
+  into one, may be any part, unless it reads or changes what another part of
+  the same `WITH` writes, or is held to row-level security policies (0A000).
 - Over the library's own statement interface, without a server's session, the
   parts still run in the order they are written.
 
@@ -1833,11 +1836,13 @@ key; and `*` beside it over a partitioned table joined by `USING` or `NATURAL`.
 
 ### Row locks (`FOR UPDATE`, `FOR SHARE`, `SKIP LOCKED`, `NOWAIT`)
 
-Over a view or a derived table the rows of the tables it reads are locked, at
-every depth, by their primary keys. Refused (0A000): a view that is a `UNION`
-leaving out equal rows, one over a table without a key or with row-level
-security, a view joined by `USING` or `NATURAL` and read as `*`, and more than
-50,000 rows.
+Over a view, a derived table or a partitioned table the rows of the tables it
+reads are locked, at every depth, by their primary keys; inside another
+statement (`id IN (SELECT … FOR UPDATE SKIP LOCKED)`, a `WITH` query) that is
+done first. As in PostgreSQL a view that is a `UNION` leaving out equal rows
+gives its rows and locks none; one that is a `UNION ALL` locks the rows of its
+tables here, and none in PostgreSQL. Refused (0A000): a view or a partitioned
+table over a table without a key, or one with row-level security.
 
 A locking read takes each row's lock and waits (bounded) for a holder. A
 writer honours them, but how it meets one depends on timing:

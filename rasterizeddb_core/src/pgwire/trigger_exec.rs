@@ -31,7 +31,9 @@ use crate::core::rql::triggers::{self, Event, PlBlock, PlStmt, Timing, TriggerDe
 
 #[path = "trigger_whole.rs"]
 mod trigger_whole;
-pub(super) use trigger_whole::{alone as with_alone, clause as with_clause, constant as with_constant, definition as with_definition, with_before};
+pub(super) use trigger_whole::{
+    alone as with_alone, clause as with_clause, constant as with_constant, definition as with_definition, parts_write_a_parent, run_with_clause, with_before,
+};
 #[path = "trigger_upsert.rs"]
 mod trigger_upsert;
 #[path = "trigger_records.rs"]
@@ -190,6 +192,20 @@ pub(super) async fn query_resolved_in(
 ) -> io::Result<Result<Rows, String>> {
     state.names_resolved = true;
     let ran = query_in(database, state, sql, result_formats).await;
+    state.names_resolved = false;
+    ran
+}
+
+/// [`query_resolved_in`] for a query that may give many rows: the messages
+/// as they came, for [`each_message`].
+pub(super) async fn wire_resolved(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    sql: &str,
+    result_formats: &[i16],
+) -> io::Result<Result<Vec<u8>, String>> {
+    state.names_resolved = true;
+    let ran = wire_held(database, state, sql, result_formats, false).await;
     state.names_resolved = false;
     ran
 }

@@ -111,6 +111,15 @@ impl Loaded {
 }
 
 async fn load(database: &Arc<Database>, state: &SessionState, name: &str) -> Result<Option<Loaded>, Failure> {
+    let mut loaded = load_in(database, name, state.current_tx()).await?;
+    if let Some(loaded) = &mut loaded {
+        analytics::with_made(database, state, &mut loaded.parent);
+    }
+    Ok(loaded)
+}
+
+/// [`load`] as the transaction `tx` sees it.
+async fn load_in(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<Option<Loaded>, Failure> {
     if !database.has_table(dp::PART_TABLE) {
         return Ok(None);
     }
@@ -120,11 +129,8 @@ async fn load(database: &Arc<Database>, state: &SessionState, name: &str) -> Res
     let schema = view.schema().clone();
     drop(view);
     let fields = visible_fields(&schema);
-    let parent = dp::load(database, name, |key| field(&fields, key).and_then(Kind::of), state.current_tx())
-        .await
-        .map_err(engine)?;
-    Ok(parent.and_then(|mut parent| {
-        analytics::with_made(database, state, &mut parent);
+    let parent = dp::load(database, name, |key| field(&fields, key).and_then(Kind::of), tx).await.map_err(engine)?;
+    Ok(parent.and_then(|parent| {
         let mut kinds = Vec::with_capacity(parent.keys.len());
         let mut casts = Vec::with_capacity(parent.keys.len());
         for key in &parent.keys {
@@ -135,6 +141,17 @@ async fn load(database: &Arc<Database>, state: &SessionState, name: &str) -> Res
         }
         Some(Loaded { parent, kinds, casts, schema, fields })
     }))
+}
+
+/// Whether the query `stmt` reads more than one partition of the table
+/// `name`, by what its `WHERE` says when that table is all it reads.
+pub(super) async fn reads_several(database: &Arc<Database>, stmt: &str, name: &str, tx: Option<TxId>) -> bool {
+    let Ok(Some(loaded)) = load_in(database, name, tx).await else { return false };
+    let reached = match lock_set::single_relation(stmt).filter(|s| s.name.eq_ignore_ascii_case(name)) {
+        Some(s) => loaded.parent.reachable(&constraints(&loaded, &s.conjuncts)).len(),
+        None => loaded.parent.partitions.len(),
+    };
+    reached > 1
 }
 
 /// What is committed now, with the session's own: the catalogue under a lock
@@ -190,16 +207,24 @@ async fn begin_own(database: &Arc<Database>, state: &mut SessionState) -> io::Re
 
 /// Whether `stmt` is an `UPDATE` or `DELETE` of a partitioned table that
 /// reads a relation besides the rows it writes (a subquery's, a `FROM` or
-/// `USING` table, the parent again): run a partition at a time, all of it
+/// `USING` table, the parent again), or a `WITH` with such a write beside
+/// its others: run a partition at a time, all of it
 /// has to read as of one moment, before any partition was written.
 pub(super) async fn writes_a_parent_and_reads(database: &Arc<Database>, stmt: &str) -> bool {
     let written = &stmt[after_with(stmt)..];
     let starts = |word: &str| crate::core::sql_scan::starts_with_keyword(written.trim_start(), word);
-    if !database.has_table(dp::PART_TABLE) || !(starts("UPDATE") || starts("DELETE")) || !dp::may_name_a_parent(database, stmt).await {
+    let with = crate::core::rql::cte::has_with_clause(stmt);
+    if !database.has_table(dp::PART_TABLE)
+        || !(with || starts("UPDATE") || starts("DELETE"))
+        || !dp::may_name_a_parent(database, stmt).await
+    {
         return false;
     }
+    if with && super::trigger_exec::parts_write_a_parent(database, stmt).is_some() {
+        return true;
+    }
     let refs = lock_set::relation_references(stmt);
-    refs.len() > 1 && refs.iter().any(|r| r.mode != TableMode::AccessShare && database.declared_partitions.contains(&r.name))
+    (starts("UPDATE") || starts("DELETE")) && refs.len() > 1 && refs.iter().any(|r| r.is_written() && database.declared_partitions.contains(&r.name))
 }
 
 /// Takes `mode` on `name`, a parent, for the statement, as every statement
@@ -2395,12 +2420,12 @@ async fn rewrite_once(
             return Ok(Ok(Rewrite::Unchanged));
         }
         let Some(planned) = tri!(plan(state, stmt, &refs, &parents)) else {
-            let target = refs.iter().find(|r| r.mode != TableMode::AccessShare).expect("an INSERT has a target");
+            let target = refs.iter().find(|r| r.is_written()).expect("an INSERT has a target");
             let loaded = parents.iter().find(|l| l.parent.name.eq_ignore_ascii_case(&target.name)).expect("a target is loaded");
             if after_with(stmt) > 0 {
                 let moved = with_in_source(stmt);
                 let target = moved.as_deref().and_then(|text| {
-                    lock_set::relation_references(text).into_iter().find(|r| r.mode != TableMode::AccessShare && r.name == target.name)
+                    lock_set::relation_references(text).into_iter().find(|r| r.is_written() && r.name == target.name)
                 });
                 let (Some(text), Some(target)) = (moved, target) else {
                     return Ok(Err(refuse("0A000", WRITES_FROM_INSIDE)));
@@ -2525,7 +2550,7 @@ fn plan_into(
     };
     let reads_only = matches!(first.as_str(), "SELECT" | "VALUES" | "TABLE");
     let written: Vec<&lock_set::RelationRef> =
-        refs.iter().filter(|r| !reads_only && r.mode != TableMode::AccessShare && of(&r.name).is_some()).collect();
+        refs.iter().filter(|r| !reads_only && r.is_written() && of(&r.name).is_some()).collect();
     let target = match (written.as_slice(), verb) {
         ([], _) => None,
         ([one], Some(_)) if one.span.start >= start && !stmt[start..one.span.start].contains('(') => Some(*one),
@@ -2705,23 +2730,9 @@ fn plan_into(
             with_target(apply(&all), &p.name)
         })
         .collect();
-    // Each partition's statement works the items out again, over the same
-    // rows: the same answer, unless an item asks for another each time.
-    if statements.len() > 1
-        && items.iter().any(|(_, body, _)| {
-            let body = &stmt[body.clone()];
-            crate::core::rql::replicated_values::calls_volatile(body) || crate::core::rql::generated::moves_a_sequence(body)
-        })
-    {
-        return Err(refuse(
-            "0A000",
-            format!(
-                "a WITH query that calls a volatile function (random(), nextval()) cannot feed an {verb} of the \
-                 partitioned table \"{}\": keep its rows in a temporary table first",
-                loaded.parent.name
-            ),
-        ));
-    }
+    // (Each partition's statement works the items out again, over the same
+    // rows: the same answer. One that asks for another each time is worked
+    // out once before them, `work_out_once`.)
     // An `UPDATE` of the key: a row it leaves outside its partition's
     // bound moves, as PostgreSQL moves it. After every partition's update,
     // each partition's strays go through the parent (routed as an INSERT
@@ -2786,7 +2797,7 @@ fn in_key_order<'a>(loaded: &'a Loaded, partitions: &mut [&Partition]) -> Option
 /// The bytes of the query an `INSERT … SELECT` reads its rows from: from its
 /// `SELECT` to `ON CONFLICT`, `RETURNING` or the end. `None` for any other
 /// `INSERT` (`VALUES`, a `WITH` query, a parenthesised one).
-fn insert_query(stmt: &str) -> Option<std::ops::Range<usize>> {
+pub(super) fn insert_query(stmt: &str) -> Option<std::ops::Range<usize>> {
     let (toks, spans) = lock_set::tokens_spanned(stmt);
     let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
     if !kw(0, "INSERT") {
@@ -3386,7 +3397,7 @@ fn whole_number(v: &str) -> bool {
 
 /// The parenthesised queries of `text`, each between its parentheses, in the
 /// order they open; one inside another comes after it.
-fn queries_within(text: &str) -> Vec<std::ops::Range<usize>> {
+pub(super) fn queries_within(text: &str) -> Vec<std::ops::Range<usize>> {
     use crate::core::sql_scan::{skip_comment, skip_quoted, starts_with_keyword};
     let bytes = text.as_bytes();
     let mut found: Vec<std::ops::Range<usize>> = Vec::new();
@@ -3433,8 +3444,8 @@ fn answers_anew(database: &Database, query: &str) -> bool {
 }
 
 /// The most rows a query worked out once is written back into its statement
-/// as.
-const ROWS_KEPT: usize = 10_000;
+/// as. More are kept in a relation made for the statement.
+const ROWS_KEPT: usize = if cfg!(test) { 500 } else { 10_000 };
 
 /// `rows` as a query that gives them, with their names and types.
 fn as_constant_query(rows: &super::trigger_exec::Rows) -> String {
@@ -3465,21 +3476,94 @@ fn as_constant_query(rows: &super::trigger_exec::Rows) -> String {
     }
 }
 
+/// `rows`, which the statement of the open block goes on with, as a query that
+/// gives them. Many are kept in a relation, which `temps` then names: who
+/// calls this drops it when the statement is done.
+pub(super) async fn kept_query(
+    database: &Arc<Database>,
+    tx: Option<TxId>,
+    rows: &super::trigger_exec::Rows,
+    temps: &mut Vec<String>,
+) -> Result<String, Failure> {
+    use crate::core::rql::cte;
+    if rows.rows.len() <= ROWS_KEPT || rows.names.is_empty() {
+        return Ok(as_constant_query(rows));
+    }
+    let Some(tx) = tx else {
+        return Err(engine("the rows of a subquery were kept outside a transaction".to_string()));
+    };
+    // The values, and the messages they came in.
+    let bytes = rows.rows.iter().flatten().map(|v| 32 + 2 * v.as_ref().map_or(0, String::len) as u64).sum::<u64>();
+    let mut room = crate::core::large_memory::Growth::default();
+    room.reach(bytes).map_err(engine)?;
+    let types: Vec<String> = rows
+        .types
+        .iter()
+        .map(|oid| match super::trigger_exec::cast_of_oid(*oid) {
+            Some("bpchar") => "text".to_string(),
+            Some(cast) => cast.to_string(),
+            None => crate::pg_params::array_element_oid(*oid as i32)
+                .and_then(|element| super::trigger_exec::cast_of_oid(element as u32))
+                .map_or_else(|| "text".to_string(), |cast| format!("{cast}[]")),
+        })
+        .collect();
+    let places: Vec<String> = (1..=rows.names.len()).map(|n| format!("__c{n}")).collect();
+    let columns: Vec<String> = places.iter().zip(&types).map(|(place, of)| format!("{place} {of}")).collect();
+    let temp = cte::temp_name_for("kept", &rows.names.join(","), temps.len());
+    cte::create_temporary(&format!("CREATE TABLE {temp} ({})", columns.join(", ")), database, tx).await.map_err(engine)?;
+    temps.push(temp.clone());
+    let places = places.join(", ");
+    for some in rows.rows.chunks(1_000) {
+        crate::core::cancel::go_on().map_err(engine)?;
+        let tuples: Vec<String> = some
+            .iter()
+            .map(|row| format!("({})", row.iter().zip(&types).map(|(v, of)| literal(v, Some(of.as_str()))).collect::<Vec<_>>().join(", ")))
+            .collect();
+        let insert = format!("INSERT INTO {temp} ({places}) VALUES {}", tuples.join(", "));
+        crate::core::rql::executor::run_statement(&insert, database, tx).await.map_err(engine)?;
+    }
+    let named: Vec<String> = rows.names.iter().enumerate().map(|(n, name)| format!("__c{} AS {}", n + 1, quote_ident(name))).collect();
+    Ok(format!("SELECT {} FROM {temp}", named.join(", ")))
+}
+
 /// Works out once each query inside a fanned-out write that reads nothing of
 /// the row and answers anew each time it is run (`SET r = (SELECT
 /// random())`), and writes its rows in its place in every partition's
 /// statement: run by each, `r` had as many values as there are partitions.
 ///
 /// The statements differ in their target's name alone, which stands before
-/// all of them: a place is told from the end.
-async fn work_out_once(database: &Arc<Database>, state: &mut SessionState, statements: &mut [String]) -> io::Result<Result<(), Failure>> {
+/// all of them: a place is told from the end. The items of a `WITH`, which
+/// stand before it and are the same in all, are worked out first.
+async fn work_out_once(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    statements: &mut [String],
+    temps: &mut Vec<String>,
+) -> io::Result<Result<(), Failure>> {
     let Some(first) = statements.first() else { return Ok(Ok(())) };
-    if statements.len() < 2 || !crate::core::sql_scan::contains_ignore_ascii_case(first, b"select") || !answers_anew(database, first) {
+    let start = if statements.len() < 2 { 0 } else { after_with(first) };
+    if statements.len() < 2
+        || !(start > 0 || crate::core::sql_scan::contains_ignore_ascii_case(first, b"select"))
+        || !answers_anew(database, first)
+    {
         return Ok(Ok(()));
     }
     let first = first.clone();
-    let start = after_with(&first);
-    let (with, write) = first.split_at(start);
+    let (written_with, write) = first.split_at(start);
+    let with = match Box::pin(items_once(database, state, written_with, &first, temps)).await? {
+        Ok(None) => written_with.to_string(),
+        Ok(Some(with)) => {
+            for statement in statements.iter_mut() {
+                let Some(rest) = statement.strip_prefix(written_with) else {
+                    return Ok(Err(refuse("0A000", "a WITH query of this write of a partitioned table cannot be worked out once")));
+                };
+                *statement = format!("{with}{rest}");
+            }
+            with
+        }
+        Err(e) => return Ok(Err(e)),
+    };
+    let with = with.as_str();
     let queries = queries_within(write);
     // With the row's columns that a query names bare told from its own.
     let qualified = crate::core::rql::outer_columns::qualify_in(database, write);
@@ -3498,29 +3582,10 @@ async fn work_out_once(database: &Arc<Database>, state: &mut SessionState, state
             continue;
         }
         let sql = if with.is_empty() { body.trim().to_string() } else { format!("{with} SELECT * FROM ({body}) AS __q") };
-        let was = std::mem::replace(&mut state.partition_internal, true);
-        let ran = query_as_caller(database, state, &sql, &[]).await;
-        state.partition_internal = was;
-        let rows = match ran? {
-            Ok(rows) => rows,
-            Err(message) => {
-                let failure = match state.statement_sqlstate.clone() {
-                    Some(code) if code != "XX000" && state.statement_failed => (code, message),
-                    _ => engine(message),
-                };
-                return Ok(Err(failure));
-            }
-        };
-        if rows.rows.len() > ROWS_KEPT {
-            return Ok(Err(refuse(
-                "0A000",
-                format!(
-                    "a subquery that calls a volatile function (random(), nextval()) gives more than {ROWS_KEPT} rows to a write of a \
-                     partitioned table: keep its rows in a temporary table first"
-                ),
-            )));
+        match Box::pin(rows_once(database, state, &sql, temps)).await? {
+            Ok(kept) => edits.push((query.clone(), kept)),
+            Err(e) => return Ok(Err(e)),
         }
-        edits.push((query.clone(), as_constant_query(&rows)));
     }
     if edits.is_empty() {
         return Ok(Ok(()));
@@ -3541,6 +3606,67 @@ async fn work_out_once(database: &Arc<Database>, state: &mut SessionState, state
         *statement = text;
     }
     Ok(Ok(()))
+}
+
+/// The rows of `sql`, a part of a fanned-out write, as [`kept_query`] has them.
+async fn rows_once(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    sql: &str,
+    temps: &mut Vec<String>,
+) -> io::Result<Result<String, Failure>> {
+    let was = std::mem::replace(&mut state.partition_internal, true);
+    let ran = query_as_caller(database, state, sql, &[]).await;
+    state.partition_internal = was;
+    Ok(match ran? {
+        Ok(rows) => kept_query(database, state.current_tx(), &rows, temps).await,
+        Err(message) => Err(match state.statement_sqlstate.clone() {
+            Some(code) if code != "XX000" && state.statement_failed => (code, message),
+            _ => engine(message),
+        }),
+    })
+}
+
+/// `with`, the `WITH` that `first` begins with, whose items that answer anew
+/// each time they are run have been run and stand as their rows; `None` when
+/// it has none. Run by each partition's statement, `random()` gave each its
+/// own rows, and a `FOR UPDATE SKIP LOCKED` took others for the second one
+/// where the first had changed what it asks for.
+async fn items_once(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    with: &str,
+    first: &str,
+    temps: &mut Vec<String>,
+) -> io::Result<Result<Option<String>, Failure>> {
+    if with.is_empty() || !answers_anew(database, with) {
+        return Ok(Ok(None));
+    }
+    let Ok(Some((defs, _))) = crate::core::rql::cte::split_with(first) else { return Ok(Ok(None)) };
+    let items = with_items(first);
+    if items.len() != defs.len() {
+        return Ok(Err(refuse("0A000", "a WITH query of this write of a partitioned table cannot be worked out once")));
+    }
+    let mut out = String::with_capacity(with.len());
+    let mut copied = 0;
+    for ((_, body, _), def) in items.into_iter().zip(&defs) {
+        if !answers_anew(database, &with[body.clone()]) {
+            continue;
+        }
+        out.push_str(&with[copied..body.start]);
+        copied = body.end;
+        // With those before it, which it may read.
+        let sql = format!("{out}{}) SELECT * FROM {}", &with[body.clone()], crate::core::rql::cte::written_name(&def.name));
+        match Box::pin(rows_once(database, state, &sql, temps)).await? {
+            Ok(kept) => out.push_str(&kept),
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+    if copied == 0 {
+        return Ok(Ok(None));
+    }
+    out.push_str(&with[copied..]);
+    Ok(Ok(Some(out)))
 }
 
 /// Runs the statements of a [`Rewrite::Many`] in one block and answers as
@@ -3567,9 +3693,11 @@ where
     }
     // (An INSERT's rows are worked out before they are routed.)
     let mut statements = statements;
+    let mut temps: Vec<String> = Vec::new();
     if verb != "INSERT"
-        && let Err(failure) = Box::pin(work_out_once(database, state, &mut statements.texts[..counted])).await?
+        && let Err(failure) = Box::pin(work_out_once(database, state, &mut statements.texts[..counted], &mut temps)).await?
     {
+        drop_kept(database, state.current_tx(), &temps).await;
         return finish(database, state, stream, own_block, Err(failure), &[]).await;
     }
     let each = run_each(database, state, &statements, verb, counted, result_formats, omit_description);
@@ -3581,9 +3709,17 @@ where
     {
         ran.0.result = Err(engine(e));
     }
+    drop_kept(database, state.current_tx(), &temps).await;
     let Ran { out, total, result } = ran.0;
     let tag = if verb == "INSERT" { format!("INSERT 0 {total}") } else { format!("{verb} {total}") };
     finish(database, state, stream, own_block, result.map(|()| tag), &out).await
+}
+
+/// Drops the relations [`kept_query`] made.
+pub(super) async fn drop_kept(database: &Arc<Database>, tx: Option<TxId>, temps: &[String]) {
+    if let Some(tx) = tx.filter(|_| !temps.is_empty()) {
+        Box::pin(crate::core::rql::cte::drop_temps(database, temps, tx)).await;
+    }
 }
 
 /// What the statements of a [`Rewrite::Many`] gave: the messages for the

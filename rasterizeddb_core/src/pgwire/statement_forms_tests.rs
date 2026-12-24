@@ -526,6 +526,152 @@ async fn a_row_lock_over_a_view_is_on_the_rows_of_its_tables() {
     assert_eq!(took, "2|20");
 }
 
+/// Tables of the two tests below: `qp` in two partitions, and `qk`.
+async fn partitioned(db: &Arc<Database>, s: &mut Session) {
+    for sql in [
+        "CREATE TABLE qp (id int PRIMARY KEY, v int) PARTITION BY RANGE (id)",
+        "CREATE TABLE qp1 PARTITION OF qp FOR VALUES FROM (0) TO (3)",
+        "CREATE TABLE qp2 PARTITION OF qp FOR VALUES FROM (3) TO (10000)",
+        "INSERT INTO qp VALUES (1, 10), (2, 20), (3, 30), (4, 40)",
+        "CREATE TABLE qk (id int PRIMARY KEY, n text)",
+        "INSERT INTO qk VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+    ] {
+        ok(db, s, sql).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_lock_on_a_partitioned_table_is_on_all_its_partitions() {
+    let db = db().await;
+    let mut s = session(&db);
+    partitioned(&db, &mut s).await;
+    for sql in [
+        "CREATE VIEW qu AS SELECT id FROM qk UNION SELECT id FROM qp",
+        "CREATE VIEW qus AS SELECT * FROM qk JOIN qp USING (id)",
+        "CREATE VIEW qna AS SELECT * FROM qk NATURAL JOIN qp",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, answer) in [
+        ("SELECT * FROM qp ORDER BY id FOR UPDATE", "1|10;2|20;3|30;4|40"),
+        ("SELECT id FROM qp WHERE v > 10 ORDER BY v DESC LIMIT 2 FOR UPDATE", "4;3"),
+        ("SELECT id FROM qp ORDER BY id LIMIT 2 OFFSET 1 FOR SHARE", "2;3"),
+        ("SELECT v FROM qp ORDER BY id FOR UPDATE NOWAIT", "10;20;30;40"),
+        ("SELECT q.v FROM qp q ORDER BY q.id FOR UPDATE OF q SKIP LOCKED", "10;20;30;40"),
+        ("SELECT id, n, v FROM qk JOIN qp USING (id) ORDER BY 1 FOR UPDATE", "1|a|10;2|b|20;3|c|30"),
+        ("SELECT id, n, v FROM qk JOIN qp USING (id) ORDER BY 1 FOR UPDATE OF qp", "1|a|10;2|b|20;3|c|30"),
+        ("SELECT * FROM qus ORDER BY id FOR UPDATE", "1|a|10;2|b|20;3|c|30"),
+        ("SELECT * FROM qna ORDER BY id DESC FOR UPDATE", "3|c|30;2|b|20;1|a|10"),
+        ("SELECT * FROM qu ORDER BY id FOR UPDATE", "1;2;3;4"),
+        ("SELECT count(*) FROM qp FOR UPDATE", "0A000 FOR UPDATE is not allowed with aggregate functions"),
+        (
+            "SELECT * FROM (SELECT id FROM qk UNION SELECT id FROM qp) d FOR UPDATE",
+            "0A000 FOR UPDATE is not allowed with UNION/INTERSECT/EXCEPT",
+        ),
+        // Inside another statement.
+        ("SELECT id FROM qk WHERE id IN (SELECT id FROM qp WHERE v > 10 FOR UPDATE) ORDER BY id", "2;3"),
+        ("WITH q AS (SELECT id FROM qp ORDER BY id DESC LIMIT 1 FOR UPDATE SKIP LOCKED) SELECT * FROM q", "4"),
+        (
+            "UPDATE qp SET v = v + 1 WHERE id = (SELECT id FROM qp WHERE v > 10 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) \
+             RETURNING id, v",
+            "2|21",
+        ),
+        ("UPDATE qp SET v = v + 1 WHERE id IN (SELECT id FROM qk WHERE n > 'a' ORDER BY id FOR UPDATE) RETURNING id, v", "2|22;3|31"),
+        (
+            "WITH q AS (SELECT id FROM qp WHERE v > 30 ORDER BY id LIMIT 1 FOR UPDATE) \
+             UPDATE qp SET v = 0 FROM q WHERE qp.id = q.id RETURNING qp.id, qp.v",
+            "3|0",
+        ),
+        ("SELECT * FROM qp ORDER BY id", "1|10;2|22;3|0;4|40"),
+    ] {
+        assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}");
+    }
+    let sql = "UPDATE qp SET v = $1 WHERE id = (SELECT id FROM qp ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id, v";
+    let (_, columns) = described(&db, &mut s, sql).await.unwrap();
+    assert_eq!(columns.unwrap().into_iter().map(|c| c.0).collect::<Vec<_>>(), ["id", "v"]);
+
+    // What another session meets, in either partition.
+    let mut other = session(&db);
+    ok(&db, &mut s, "BEGIN").await;
+    assert_eq!(said(&db, &mut s, "SELECT id FROM qp WHERE id IN (2, 3) ORDER BY id FOR UPDATE").await, "2;3");
+    for (sql, answer) in [
+        ("SELECT id FROM qp ORDER BY id FOR UPDATE SKIP LOCKED", "1;4"),
+        ("SELECT id FROM qp ORDER BY id DESC LIMIT 2 FOR UPDATE SKIP LOCKED", "4;1"),
+        ("SELECT id FROM qp WHERE id > 1 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED", "4"),
+        ("DELETE FROM qp WHERE id IN (SELECT id FROM qp WHERE id > 1 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id", "4"),
+    ] {
+        assert_eq!(said(&db, &mut other, sql).await, answer, "{sql}");
+    }
+    for sql in ["SELECT id FROM qp ORDER BY id FOR UPDATE NOWAIT", "SELECT id FROM qp2 WHERE id = 3 FOR UPDATE NOWAIT"] {
+        assert!(said(&db, &mut other, sql).await.starts_with("55P03 "), "{sql}");
+    }
+    ok(&db, &mut s, "COMMIT").await;
+
+    // More rows than are named one by one in the text that reads them again.
+    ok(&db, &mut s, "INSERT INTO qp SELECT g, g FROM generate_series(11, 1210) g").await;
+    let all = q(&db, &mut s, "SELECT id FROM qp WHERE id > 10 ORDER BY id FOR UPDATE").await.unwrap();
+    assert_eq!((all.len(), all[0][0].as_deref(), all[1199][0].as_deref()), (1200, Some("11"), Some("1210")));
+    let some = q(&db, &mut s, "SELECT v, id FROM qp WHERE id > 10 ORDER BY id LIMIT 1100 OFFSET 50 FOR UPDATE").await.unwrap();
+    assert_eq!((some.len(), some[0].len(), some[0][1].as_deref(), some[1099][0].as_deref()), (1100, 2, Some("61"), Some("1160")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_with_writes_a_partitioned_table_in_any_of_its_parts() {
+    let db = db().await;
+    let mut s = session(&db);
+    partitioned(&db, &mut s).await;
+    ok(&db, &mut s, "UPDATE qp SET v = 0 WHERE id = 3").await;
+    ok(&db, &mut s, "UPDATE qp SET v = 22 WHERE id = 2").await;
+    for (sql, answer) in [
+        ("WITH u AS (UPDATE qp SET v = v + 1 WHERE id > 1 RETURNING id, v) SELECT * FROM u ORDER BY id", "2|23;3|1;4|41"),
+        // The rows as they were, beside what was written.
+        (
+            "WITH u AS (UPDATE qp SET v = v + 1 RETURNING id, v) SELECT q.id, q.v, u.v FROM qp q JOIN u ON u.id = q.id ORDER BY 1",
+            "1|10|11;2|23|24;3|1|2;4|41|42",
+        ),
+        (
+            "WITH d AS (DELETE FROM qk WHERE id = 1 RETURNING id) UPDATE qp SET v = 100 FROM d WHERE qp.id = d.id RETURNING qp.*",
+            "1|100",
+        ),
+        (
+            "WITH u AS (UPDATE qp SET v = 7 WHERE id = 4 RETURNING id) INSERT INTO qp SELECT 4, 1 WHERE NOT EXISTS (SELECT 1 FROM u)",
+            "",
+        ),
+        (
+            "WITH u AS (UPDATE qp SET v = 7 WHERE id = 5 RETURNING id) INSERT INTO qp SELECT 5, 1 WHERE NOT EXISTS (SELECT 1 FROM u)",
+            "",
+        ),
+        ("WITH d AS (DELETE FROM qp WHERE id < 3 RETURNING *) INSERT INTO qp SELECT id + 100, v FROM d", ""),
+        (
+            "WITH i AS (INSERT INTO qk VALUES (8, 'h') RETURNING id) DELETE FROM qp USING i WHERE qp.id = 5 RETURNING qp.id, i.id",
+            "5|8",
+        ),
+        ("SELECT * FROM qp ORDER BY id", "3|2;4|7;101|100;102|24"),
+        ("WITH m AS (UPDATE qp SET id = id + 200 WHERE id = 3 RETURNING id, v) SELECT * FROM m", "203|2"),
+    ] {
+        assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}");
+    }
+    // A row two parts would change.
+    let twice = "WITH u AS (UPDATE qp SET v = 1 RETURNING id) UPDATE qp SET v = 2";
+    assert!(said(&db, &mut s, twice).await.starts_with("0A000 "));
+    assert_eq!(said(&db, &mut s, "SELECT min(v), max(v) FROM qp").await, "2|100");
+
+    // What answers anew each time it is asked is asked once for both.
+    ok(&db, &mut s, "CREATE SEQUENCE qs").await;
+    ok(&db, &mut s, "INSERT INTO qp SELECT g, g FROM generate_series(1001, 1600) g").await;
+    ok(&db, &mut s, "INSERT INTO qp VALUES (1, 1), (2, 2)").await;
+    let numbered = "WITH r AS (SELECT id, nextval('qs') AS n FROM qp) UPDATE qp SET v = 0 FROM r WHERE r.id = qp.id";
+    ok(&db, &mut s, numbered).await;
+    assert_eq!(said(&db, &mut s, "SELECT sum(v), count(*) FROM qp").await, "0|606");
+    assert_eq!(said(&db, &mut s, "SELECT nextval('qs')").await, "607");
+    let one = "WITH r AS (SELECT id FROM qp ORDER BY random() LIMIT 1) DELETE FROM qp WHERE id IN (SELECT id FROM r)";
+    ok(&db, &mut s, one).await;
+    assert_eq!(said(&db, &mut s, "SELECT count(*) FROM qp").await, "605");
+    let many = "DELETE FROM qp WHERE id IN (SELECT id FROM qp WHERE random() < 2)";
+    ok(&db, &mut s, many).await;
+    assert_eq!(said(&db, &mut s, "SELECT count(*) FROM qp").await, "0");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rows_tableoid_is_its_tables_oid() {
     let db = db().await;
