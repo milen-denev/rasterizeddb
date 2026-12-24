@@ -347,6 +347,7 @@ pub static MORE: &[More] = &[
     }),
     // One text for every row value `=` calls equal (`count(DISTINCT (a, b))`).
     nullable("__RDB_ROW_KEY", (0, ANY), text_, row_key),
+    nullable("__RDB_WITH_DELIMITER", (3, 3), as_first, with_delimiter),
     // The first argument, evaluated in the zone the second names
     // (`expr::in_its_own_zone`).
     nullable("__RDB_IN_ZONE", (2, 2), as_first, |a| Ok(a[0].clone())),
@@ -1186,6 +1187,36 @@ fn regexp_replace_from(a: &[Value]) -> Result<Value, String> {
     }
     out.push_str(&text[last..]);
     Ok(text_value(out))
+}
+
+/// `__rdb_with_delimiter(value, delimiter, distinct)`: what `string_agg`
+/// collects where each value has a delimiter of its own.
+fn with_delimiter(a: &[Value]) -> Result<Value, String> {
+    use crate::core::rql::aggregate;
+    let Value::Data { bytes, db_type } = &a[0] else { return Ok(Value::Null) };
+    let of_kind = |v: &Value| match v {
+        Value::Null => true,
+        Value::Data { db_type: t, .. } => (*db_type == DbType::BYTEA) == (*t == DbType::BYTEA) && matches!(t, DbType::STRING | DbType::CHAR | DbType::BYTEA),
+    };
+    if !of_kind(&a[0]) || !of_kind(&a[1]) {
+        let named = |v: &Value| match v {
+            Value::Data { db_type, .. } => codec::pg_input_type_name(db_type),
+            Value::Null => "unknown",
+        };
+        return Err(format!("function string_agg({}, {}) does not exist", named(&a[0]), named(&a[1])));
+    }
+    if *db_type == DbType::BYTEA {
+        if matches!(&a[2], Value::Data { bytes, .. } if bytes.first().is_some_and(|b| *b != 0)) {
+            return Err("0A000: string_agg(DISTINCT …) of bytea with a delimiter that is not a constant is not supported".to_string());
+        }
+        let own = match &a[1] {
+            Value::Data { bytes, .. } => bytes.as_slice(),
+            Value::Null => &[],
+        };
+        return Ok(data(aggregate::bytes_with_delimiter(bytes, own), DbType::BYTEA));
+    }
+    let own = (!a[1].is_null()).then(|| text_of(&a[1]));
+    Ok(text_value(aggregate::with_delimiter(&text_of(&a[0]), own.as_deref())))
 }
 
 // ---------------------------------------------------------------------------

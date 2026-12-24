@@ -1055,3 +1055,35 @@ async fn an_infinite_date_goes_to_its_partition() {
         assert_eq!(said(bound(&db, &mut s, sql, values).await), expected, "{sql}");
     }
 }
+
+const DELIMITED: &[&str] = &[
+    "CREATE TABLE sa (id int, g int, s text, d text){u}",
+    "INSERT INTO sa VALUES (1, 1, 'a', '-'), (2, 1, 'b', '+'), (3, 1, 'c', NULL), (4, 1, NULL, '*'), (5, 2, 'e', '/')",
+];
+
+/// `string_agg` with a delimiter each row computes: a value is written after
+/// its own, the first without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delimiter_may_be_the_rows_own() {
+    answers(DELIMITED, &[
+        ("SELECT string_agg(s, d ORDER BY id) FROM sa", "a+bc/e"),
+        ("SELECT string_agg(s, d) FROM sa WHERE id = 99", "NULL"),
+        ("SELECT g, string_agg(s, d ORDER BY id DESC) FROM sa GROUP BY g ORDER BY g", "1|c+b-a / 2|e"),
+        ("SELECT string_agg(s, d || ' ' ORDER BY id) FILTER (WHERE id > 1) FROM sa", "bc/ e"),
+        ("SELECT string_agg(s, d ORDER BY id) || '!' FROM sa", "a+bc/e!"),
+        ("SELECT id, string_agg(s, d) OVER (ORDER BY id) FROM sa ORDER BY id", "1|a / 2|a+b / 3|a+bc / 4|a+bc / 5|a+bc/e"),
+        ("SELECT id, string_agg(s, d) OVER (PARTITION BY g ORDER BY id ROWS 1 PRECEDING) FROM sa ORDER BY id", "1|a / 2|a+b / 3|bc / 4|c / 5|e"),
+        ("SELECT string_agg(DISTINCT s, d) FROM sa", "a+bc/e"),
+        ("SELECT string_agg(DISTINCT s, d ORDER BY s, d) FROM sa", "a+bc/e"),
+        ("SELECT string_agg(s, CASE WHEN id > 2 THEN ', ' ELSE '; ' END ORDER BY id) FROM sa", "a; b, c, e"),
+        ("SELECT string_agg(s, ',' || ' ' ORDER BY id) FROM sa", "a, b, c, e"),
+        ("SELECT string_agg(s, chr(44) ORDER BY id) AS x FROM sa", "a,b,c,e"),
+        ("SELECT string_agg(s, ',' ORDER BY id), string_agg(s, NULL ORDER BY id) FROM sa", "a,b,c,e|abce"),
+        ("SELECT string_agg(s::bytea, d::bytea ORDER BY id) FROM sa", "\\x612b62632f65"),
+        ("SELECT string_agg(a.s, b.d ORDER BY a.id) FROM sa a JOIN sa b ON a.id = b.id", "a+bc/e"),
+        ("SELECT id, count(DISTINCT s) OVER () FROM sa", "!0A000 DISTINCT is not implemented for window functions"),
+        ("SELECT id, string_agg(DISTINCT s, ',') OVER () FROM sa", "!0A000 DISTINCT is not implemented for window functions"),
+        ("SELECT id, string_agg(DISTINCT s, d) OVER () FROM sa", "!0A000 DISTINCT is not implemented for window functions"),
+    ])
+    .await;
+}

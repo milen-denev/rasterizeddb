@@ -400,7 +400,7 @@ const CALLS: &[&str] = &[
     "jsonb_object_agg_unique", "json_object_agg_unique_strict", "jsonb_object_agg_unique_strict", "arg_max", "max_by",
     "arg_min", "min_by", "approx_count_distinct", "percentile_cont", "percentile_disc", "rank", "dense_rank", "percent_rank",
     "cume_dist", "try_cast", "row_to_json", "array", "extract", "range_intersect_agg", "json_object", "json_array", "json", "regexp_replace", "date_part",
-    "regexp_split_to_table", "string_to_table", "json_table", "ts_stat",
+    "regexp_split_to_table", "string_to_table", "json_table", "ts_stat", "string_agg",
 ];
 
 /// Whether `rest`, the text after a `count`, opens `((`, `(ROW(` or either
@@ -1110,6 +1110,8 @@ fn aggregate(t: &Text, at: usize, close: usize, name: &str, inside: &str) -> Opt
                 ),
             )
         }
+        // `string_agg(s, d)`, each value with a delimiter of its own.
+        "string_agg" => own_delimiters(inside).and_then(|call| done(end, format!("string_agg({call}){tail}"))),
         "range_intersect_agg" => done(end, format!("__rdb_range_intersect(any_value({inside}){tail}, array_agg({inside}){tail})")),
         _ if name.contains("_object_agg") => {
             let (body, order) = ordered(inside);
@@ -1125,6 +1127,54 @@ fn aggregate(t: &Text, at: usize, close: usize, name: &str, inside: &str) -> Opt
         _ if name.starts_with("regr_") => regression(name, &args, &tail).and_then(|with| done(end, with)),
         _ => None,
     }
+}
+
+/// The arguments of a `string_agg` whose delimiter is computed for each row:
+/// the value and its delimiter as one text (`__rdb_with_delimiter`), and as
+/// the delimiter what says that they are. `None` for a constant one, which is
+/// read as it is written.
+fn own_delimiters(inside: &str) -> Option<String> {
+    let distinct = starts_with_keyword(inside, "DISTINCT");
+    let (body, order) = ordered(if distinct { inside[8..].trim_start() } else { inside });
+    let args = split_top_level(body, b',');
+    let [value, delimiter] = args[..] else { return None };
+    let (value, delimiter) = (value.trim(), delimiter.trim());
+    let of = Text::of(delimiter);
+    let constant = match of.kind(0)? {
+        Kind::String | Kind::Parameter => of.tokens.len() == 1 || of.kind(1) == Some(Kind::Cast) && !of.tokens.iter().any(|t| t.kind == Kind::Operator),
+        Kind::Word => of.is(0, "NULL"),
+        // A query of no row's columns is a constant by the time it is read.
+        Kind::Open => of.is(1, "SELECT"),
+        _ => false,
+    };
+    if constant {
+        return None;
+    }
+    // Sorted as the pairs are: by the value and then by its delimiter. The
+    // other orders of a DISTINCT are left for the reader to refuse.
+    let order = if distinct && !order.is_empty() {
+        let same = |term: &str, of: &str| {
+            let words = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+            words(term) == words(of) || words(term) == format!("{} asc", words(of))
+        };
+        let keys = order.trim_start().get(5..)?.trim_start().get(2..)?;
+        let sorted = match split_top_level(keys, b',')[..] {
+            [first] => same(first, value),
+            [first, second] => same(first, value) && same(second, delimiter),
+            _ => false,
+        };
+        if !sorted {
+            return None;
+        }
+        ""
+    } else {
+        order
+    };
+    Some(format!(
+        "{}__rdb_with_delimiter({value}, {delimiter}, {distinct}), '{}'{order}",
+        if distinct { "DISTINCT " } else { "" },
+        crate::core::rql::aggregate::OWN_DELIMITERS
+    ))
 }
 
 /// The call that makes an object of two arrays; the first argument is what a
@@ -1711,6 +1761,21 @@ mod tests {
             r("SELECT arg_max(name, score) FROM t"),
             "SELECT (array_agg(name ORDER BY score DESC) FILTER (WHERE (name) IS NOT NULL AND (score) IS NOT NULL))[-9223372036854775807] AS arg_max FROM t"
         );
+        assert_eq!(
+            r("SELECT string_agg(s, d || ' ' ORDER BY id) FILTER (WHERE id > 1) FROM t"),
+            "SELECT string_agg(__rdb_with_delimiter(s, d || ' ', false), '__rdb\u{1}own' ORDER BY id) FILTER (WHERE id > 1) AS string_agg FROM t"
+        );
+        assert_eq!(
+            r("SELECT string_agg(DISTINCT s, d ORDER BY s) x FROM t"),
+            "SELECT string_agg(DISTINCT __rdb_with_delimiter(s, d, true), '__rdb\u{1}own') x FROM t"
+        );
+        for sql in [
+            "SELECT string_agg(s, ', ' ORDER BY id), string_agg(s, NULL), string_agg(s, ','::text), string_agg(s, $1) FROM t",
+            "SELECT string_agg(DISTINCT s, d ORDER BY d) FROM t",
+            "SELECT string_agg(s, (SELECT max(d) FROM t)) FROM t",
+        ] {
+            assert_eq!(r(sql), sql);
+        }
         // The window functions of the same names.
         let sql = "SELECT rank() OVER (ORDER BY v), percentile_cont(0.5) WITHIN GROUP (ORDER BY v) FROM t";
         assert_eq!(r(sql), sql);
