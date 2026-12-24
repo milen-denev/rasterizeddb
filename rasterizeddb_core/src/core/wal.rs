@@ -501,6 +501,21 @@ fn discarded_tail(total: u64, valid: u64) -> u64 {
     total.saturating_sub(valid)
 }
 
+/// A writer whose bytes go to the log first and to their file only once the
+/// log is durable. Every other file is written before its record, which is
+/// what lets a checkpoint sync the files and drop the records; for this one
+/// the checkpoint has the bytes written first
+/// ([`Wal::land_before_checkpoints`]).
+pub(crate) trait LateWrites: Send + Sync {
+    /// Writes everything logged so far into the file, once `wal` holds it
+    /// durably, and keeps more from being logged until the answer is dropped.
+    fn land<'a>(&'a self, wal: &Wal) -> io::Result<Box<dyn Held + 'a>>;
+}
+
+/// A lock held, whichever it is.
+pub(crate) trait Held {}
+impl<T: ?Sized> Held for parking_lot::MutexGuard<'_, T> {}
+
 /// Returned by [`Wal::hold_checkpoints`]; checkpoints resume when the last
 /// one is dropped.
 pub struct CheckpointHold {
@@ -556,6 +571,8 @@ pub struct Wal {
     prealloc_failed: AtomicBool,
     /// Highest `issued` value known to be on stable storage.
     durable: AtomicU64,
+    /// Writers with bytes that only this log may have yet.
+    late: Mutex<Vec<std::sync::Weak<dyn LateWrites>>>,
     /// Serializes the flush so waiters share one.
     gate: Mutex<()>,
     /// Flush handle. Separate from `writer` so a flush in progress does not
@@ -1183,6 +1200,7 @@ impl Wal {
             prealloc: AtomicU64::new(crate::wal_prealloc_bytes()),
             prealloc_failed: AtomicBool::new(false),
             durable: AtomicU64::new(0),
+            late: Mutex::new(Vec::new()),
             gate: Mutex::new(()),
             sync_handle: Mutex::new(Some(sync_handle)),
             next_txn: AtomicU64::new(resume_txn),
@@ -2703,6 +2721,12 @@ impl Wal {
         self.pending_bytes.load(Ordering::Relaxed)
     }
 
+    /// Every checkpoint from here on has `writer` write what it has logged
+    /// before the records of it are dropped, for as long as it lives.
+    pub(crate) fn land_before_checkpoints(&self, writer: std::sync::Weak<dyn LateWrites>) {
+        self.late.lock().push(writer);
+    }
+
     /// Discards the log after its contents are known to be in the data files.
     ///
     /// Only safe once every file the log refers to has been flushed; see
@@ -2998,6 +3022,21 @@ impl Wal {
             }
         });
 
+        // Bytes that only the log has yet go to their files first, or the sync
+        // pass would cover the files without them and their records be
+        // dropped. No more of them are logged until what this checkpoint
+        // covers is fixed: the locks are held to there. The sync before them
+        // leaves little for one under them.
+        let late: Vec<Arc<dyn LateWrites>> = {
+            let mut late = self.late.lock();
+            late.retain(|writer| writer.strong_count() > 0);
+            late.iter().filter_map(std::sync::Weak::upgrade).collect()
+        };
+        if !late.is_empty() {
+            self.sync_pending()?;
+        }
+        let landed = late.iter().map(|writer| writer.land(self)).collect::<io::Result<Vec<_>>>()?;
+
         // What the sync pass below will cover: every record issued by now had
         // its data written before it was logged. Read together, under the lock
         // that moves both.
@@ -3034,6 +3073,8 @@ impl Wal {
                 taken,
             )
         };
+        drop(landed);
+        drop(late);
         // Put back if this checkpoint does not drop the records they cover —
         // it declined, or a sync failed — so the next one still syncs them.
         struct Restore<'a> {
