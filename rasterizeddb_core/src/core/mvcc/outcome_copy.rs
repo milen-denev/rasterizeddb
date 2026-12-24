@@ -129,7 +129,7 @@ impl OutcomeCopy {
         }
         let file = LateFile::new(File::options().read(true).write(true).open(&path)?);
         if let Some(log) = &log {
-            log.land_before_checkpoints(&file);
+            log.land_file_before_checkpoints(&file);
         }
         let mut copy = OutcomeCopy { dir: dir.to_path_buf(), path, file_id, file, log, failed: false };
         copy.follow(source)?;
@@ -183,7 +183,7 @@ impl OutcomeCopy {
                 log.register_file(self.file_id, &self.path)?;
                 // The other log keeps the one it knows: sequences are a log's own.
                 self.file = LateFile::new(self.file.file().try_clone()?);
-                log.land_before_checkpoints(&self.file);
+                log.land_file_before_checkpoints(&self.file);
             }
             self.log = log;
         }

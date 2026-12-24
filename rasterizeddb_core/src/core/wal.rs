@@ -501,11 +501,22 @@ fn discarded_tail(total: u64, valid: u64) -> u64 {
     total.saturating_sub(valid)
 }
 
-/// A file whose bytes are logged first and written only once the log is
-/// durable. Every other data file is written before its record, which is what
-/// lets a checkpoint sync the files and drop the records; for this one a
-/// checkpoint writes the staged bytes itself
+/// A writer whose bytes go to the log first and to their file only once the
+/// log is durable. Every other file is written before its record, which is
+/// what lets a checkpoint sync the files and drop the records; for this one
+/// the checkpoint has the bytes written first
 /// ([`Wal::land_before_checkpoints`]).
+pub(crate) trait LateWrites: Send + Sync {
+    /// Writes everything logged so far into the file, once `wal` holds it
+    /// durably, and keeps more from being logged until the answer is dropped.
+    fn land<'a>(&'a self, wal: &Wal) -> io::Result<Box<dyn Held + 'a>>;
+}
+
+/// A lock held, whichever it is.
+pub(crate) trait Held {}
+impl<T: ?Sized> Held for parking_lot::MutexGuard<'_, T> {}
+
+/// A file written that way, with the bytes it waits for.
 pub(crate) struct LateFile {
     file: File,
     /// Held from logging bytes to staging them, so a checkpoint that holds it
@@ -558,6 +569,17 @@ impl LateFile {
 
     pub(crate) fn file(&self) -> &File {
         &self.file
+    }
+}
+
+impl LateWrites for LateFile {
+    fn land<'a>(&'a self, wal: &Wal) -> io::Result<Box<dyn Held + 'a>> {
+        let mut staged = self.staged.lock();
+        if let Some(last) = staged.back() {
+            wal.commit_through(last.seq)?;
+            self.write_through(&mut staged, u64::MAX)?;
+        }
+        Ok(Box::new(staged))
     }
 }
 
@@ -616,8 +638,10 @@ pub struct Wal {
     prealloc_failed: AtomicBool,
     /// Highest `issued` value known to be on stable storage.
     durable: AtomicU64,
-    /// Files with bytes that only this log has yet ([`LateFile`]).
-    late: Mutex<Vec<Arc<LateFile>>>,
+    /// Writers with bytes that only this log may have yet.
+    late: Mutex<Vec<std::sync::Weak<dyn LateWrites>>>,
+    /// Files with such bytes, kept past the end of whoever writes them.
+    late_files: Mutex<Vec<Arc<LateFile>>>,
     /// Serializes the flush so waiters share one.
     gate: Mutex<()>,
     /// Flush handle. Separate from `writer` so a flush in progress does not
@@ -1246,6 +1270,7 @@ impl Wal {
             prealloc_failed: AtomicBool::new(false),
             durable: AtomicU64::new(0),
             late: Mutex::new(Vec::new()),
+            late_files: Mutex::new(Vec::new()),
             gate: Mutex::new(()),
             sync_handle: Mutex::new(Some(sync_handle)),
             next_txn: AtomicU64::new(resume_txn),
@@ -1428,8 +1453,8 @@ impl Wal {
 
     /// Every checkpoint from here on writes what `file` has staged before it
     /// drops the records of it, until nothing else holds `file`.
-    pub(crate) fn land_before_checkpoints(&self, file: &Arc<LateFile>) {
-        self.late.lock().push(file.clone());
+    pub(crate) fn land_file_before_checkpoints(&self, file: &Arc<LateFile>) {
+        self.late_files.lock().push(file.clone());
     }
 
     /// How many callers have come to take a sync (`commit_through`'s slow
@@ -2772,6 +2797,12 @@ impl Wal {
         self.pending_bytes.load(Ordering::Relaxed)
     }
 
+    /// Every checkpoint from here on has `writer` write what it has logged
+    /// before the records of it are dropped, for as long as it lives.
+    pub(crate) fn land_before_checkpoints(&self, writer: std::sync::Weak<dyn LateWrites>) {
+        self.late.lock().push(writer);
+    }
+
     /// Discards the log after its contents are known to be in the data files.
     ///
     /// Only safe once every file the log refers to has been flushed; see
@@ -3080,24 +3111,24 @@ impl Wal {
             }
         });
 
-        // The bytes that only the log has yet go to their files first, or the
-        // sync pass would cover files without them and their records be
+        // Bytes that only the log has yet go to their files first, or the sync
+        // pass would cover the files without them and their records be
         // dropped. No more of them are logged until what this checkpoint
-        // covers is fixed: the locks are held to there. The first sync is
-        // outside them, so what is left for the one under them is little.
-        let late: Vec<Arc<LateFile>> = self.late.lock().clone();
+        // covers is fixed: the locks are held to there. The sync before them
+        // leaves little for one under them.
+        let late: Vec<Arc<dyn LateWrites>> = {
+            let mut late = self.late.lock();
+            late.retain(|writer| writer.strong_count() > 0);
+            let files = self.late_files.lock();
+            late.iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .chain(files.iter().map(|file| file.clone() as Arc<dyn LateWrites>))
+                .collect()
+        };
         if !late.is_empty() {
             self.sync_pending()?;
         }
-        let mut landed = Vec::with_capacity(late.len());
-        for file in &late {
-            let mut staged = file.staged.lock();
-            if let Some(last) = staged.back() {
-                self.commit_through(last.seq)?;
-                file.write_through(&mut staged, u64::MAX)?;
-            }
-            landed.push(staged);
-        }
+        let landed = late.iter().map(|writer| writer.land(self)).collect::<io::Result<Vec<_>>>()?;
 
         // What the sync pass below will cover: every record issued by now had
         // its data written before it was logged. Read together, under the lock
@@ -3138,7 +3169,7 @@ impl Wal {
         drop(landed);
         drop(late);
         // Their writers are gone, and nothing of theirs is left to write.
-        self.late.lock().retain(|file| Arc::strong_count(file) > 1 || !file.is_landed());
+        self.late_files.lock().retain(|file| Arc::strong_count(file) > 1 || !file.is_landed());
         // Put back if this checkpoint does not drop the records they cover —
         // it declined, or a sync failed — so the next one still syncs them.
         struct Restore<'a> {
