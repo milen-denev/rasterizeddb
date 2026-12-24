@@ -1811,7 +1811,7 @@ impl NativeSession {
             // The connection's temporary tables outlive the request, as
             // `run_alone` keeps them; without this one made by a simple
             // query was gone by the next ("Table not found").
-            self.keep_temp_tables(&state);
+            self.keep_temp_tables(&mut state);
             self.forget(&state);
             if roll_back(&self.database, &mut state).await {
                 answer.extend_from_slice(&simple_error(
@@ -2124,10 +2124,23 @@ impl NativeSession {
         }
     }
 
-    /// Takes back the temporary tables a statement's session made or dropped.
-    fn keep_temp_tables(&self, state: &SessionState) {
+    /// Takes back the temporary tables a statement's session made or dropped,
+    /// and its views, listed as the statement left them: the next one is read
+    /// by these names before it has a session of its own.
+    fn keep_temp_tables(&self, state: &mut SessionState) {
+        {
+            let mut kept = self.temp_views.lock().unwrap_or_else(|e| e.into_inner());
+            match &state.temp_views {
+                Some(hold) => *kept = Some(hold.clone()),
+                // (Another request of the connection may have made the first.)
+                None => {
+                    state.temp_views = kept.clone();
+                    state.temp_views_seen = None;
+                }
+            }
+        }
+        super::temp_views::sync(&self.database, state);
         *self.temp_tables.lock().unwrap_or_else(|e| e.into_inner()) = state.temp_tables.clone();
-        *self.temp_views.lock().unwrap_or_else(|e| e.into_inner()) = state.temp_views.clone();
     }
 }
 

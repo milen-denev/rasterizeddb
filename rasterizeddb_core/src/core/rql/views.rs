@@ -315,7 +315,9 @@ pub fn parse_view_statement(sql: &str) -> Option<Result<ViewStatement, Refusal>>
     let mut c = Cursor::new(sql);
     if c.eat("CREATE") {
         let or_replace = c.eat_all(&["OR", "REPLACE"]);
-        let temporary = c.eat("TEMP") || c.eat("TEMPORARY");
+        let scoped = |c: &mut Cursor<'_>, word: &str| c.eat_all(&["LOCAL", word]) || c.eat_all(&["GLOBAL", word]);
+        let temporary =
+            c.eat("TEMP") || c.eat("TEMPORARY") || scoped(&mut c, "TEMP") || scoped(&mut c, "TEMPORARY");
         let recursive = c.eat("RECURSIVE");
         let materialized = c.eat("MATERIALIZED");
         if !c.eat("VIEW") {

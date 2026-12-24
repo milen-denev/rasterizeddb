@@ -111,6 +111,9 @@ struct Session {
     views: BTreeMap<String, Slot>,
     /// Moved by each change of `views` ([`Hold::changed`]).
     changed: StdArc<AtomicU64>,
+    /// How many [`Hold`]s keep it: requests that share a connection may each
+    /// make its first view.
+    holders: usize,
 }
 
 /// The permission rows with those of the temporary views, for one reader.
@@ -179,6 +182,11 @@ impl Hold {
 impl Drop for Hold {
     fn drop(&mut self) {
         let mut sessions = self.of.sessions.write();
+        let Some(held) = sessions.get_mut(&self.session) else { return };
+        held.holders = held.holders.saturating_sub(1);
+        if held.holders > 0 {
+            return;
+        }
         if sessions.remove(&self.session).is_some_and(|session| !session.views.is_empty()) {
             self.of.counted(&sessions);
         }
@@ -202,7 +210,11 @@ impl TemporaryViews {
 
     /// Makes room for the views of `session`.
     pub(crate) fn open(self: &StdArc<Self>, session: u64) -> StdArc<Hold> {
-        let changed = self.sessions.write().entry(session).or_default().changed.clone();
+        let mut sessions = self.sessions.write();
+        let held = sessions.entry(session).or_default();
+        held.holders += 1;
+        let changed = held.changed.clone();
+        drop(sessions);
         StdArc::new(Hold { of: self.clone(), session, changed })
     }
 
@@ -599,9 +611,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_change_is_its_transactions_until_that_ends() {
-        let def = |text: &str| Held {
+    fn def(text: &str) -> Held {
+        Held {
             def: ViewDef {
                 name: "v".into(),
                 kind: crate::core::rql::views::ViewKind::View,
@@ -614,7 +625,25 @@ mod tests {
             },
             rights: Vec::new(),
             comments: Vec::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn a_sessions_views_go_with_the_last_that_keeps_them() {
+        let views = StdArc::new(TemporaryViews::default());
+        let (first, second) = (views.open(7), views.open(7));
+        let real = real_name(7, "v");
+        let slot = Slot { kept: Some(StdArc::new(def("1"))), ..Slot::default() };
+        views.sessions.write().get_mut(&7).unwrap().views.insert(real.clone(), slot);
+        views.counted(&views.sessions.read());
+        drop(first);
+        assert!(views.holds(&real));
+        drop(second);
+        assert!(!views.holds(&real) && !views.any() && views.sessions.read().is_empty());
+    }
+
+    #[test]
+    fn a_change_is_its_transactions_until_that_ends() {
         let read = |slot: &Slot, root: Option<TxId>| slot.seen(root).map(|held| held.def.definition.clone());
         let mut slot = Slot { kept: Some(StdArc::new(def("1"))), ..Slot::default() };
         slot.root = Some(10);
