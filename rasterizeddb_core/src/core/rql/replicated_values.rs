@@ -24,6 +24,8 @@
 //! read is never rewritten, and a node that is not replicating runs every
 //! statement as written.
 
+mod by_place;
+
 /// What [`fold`] made of a statement.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Fold {
@@ -88,7 +90,10 @@ pub fn calls_volatile(text: &str) -> bool {
 
 /// [`fold_defaults`], then [`fold`] on what it made: a replicating node's
 /// write, with every value a peer would compute anew written into it.
-pub async fn fold_write(sql: &str, database: &crate::core::database::Database) -> Fold {
+pub async fn fold_write(sql: &str, database: &rclite::Arc<crate::core::database::Database>) -> Fold {
+    if let Some(message) = by_place::refuse(sql, database).await {
+        return Fold::Refused(message);
+    }
     match fold_defaults(sql, database).await {
         Fold::Refused(message) => Fold::Refused(message),
         Fold::Unchanged => fold(sql),
