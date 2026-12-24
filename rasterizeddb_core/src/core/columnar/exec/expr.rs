@@ -2003,6 +2003,14 @@ fn binary(op: BinOp, l: BE, r: BE) -> Result<BE, String> {
 /// more of the two for `+`, `-` and `%`, their sum for `*`; a quotient's
 /// depend on its value.
 pub fn arith(op: Arith, l: BE, r: BE) -> Result<BE, String> {
+    // `v + NULL`: NULL, in the type of the other operand.
+    let untyped = |b: &BE| b.ty == Ty::Str && matches!(b.k, K::Lit(Scalar::Null));
+    let typed = |b: &BE| b.ty == Ty::Int || is_real(b);
+    let (left, right) = (untyped(&l) && typed(&r), untyped(&r) && typed(&l));
+    if left || right {
+        let of = if left { r } else { l };
+        return Ok(BE::null(of.ty, of.db));
+    }
     // (Of two reals: rounded to a real, and past its range an error.)
     if is_real(&l) && is_real(&r) {
         return Err("arithmetic on two reals".into());

@@ -755,6 +755,7 @@ const ROW_TYPES: &[Types] = &[
     ("SELECT array_agg(u), json_agg(DISTINCT u), max(u), count(u) FROM u", &[2287, 114, 2249, 20]),
     ("SELECT x.r FROM (SELECT ROW(a, b) AS r FROM t) x", &[2249]),
     ("SELECT ARRAY[ROW(1, 2)], (ROW(1, 2)).f1", &[2287, 23]),
+    ("SELECT v + NULL, NULL * v, v::smallint - NULL, v::real / NULL FROM u", &[23, 23, 21, 700]),
 ];
 
 #[tokio::test(flavor = "multi_thread")]

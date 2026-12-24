@@ -5193,6 +5193,13 @@ pub fn static_type(expr: &Expr) -> DbType {
                     static_type(e)
                 }
             };
+            // `v + NULL`: the constant has no type of its own, PostgreSQL gives
+            // it the other operand's. As text it made an `integer` a `bigint`.
+            match (&**lhs, &**rhs) {
+                (Expr::Null, _) if matches!(rt, DbType::I16 | DbType::I32 | DbType::F32) => return rt.clone(),
+                (_, Expr::Null) if matches!(lt, DbType::I16 | DbType::I32 | DbType::F32) => return lt.clone(),
+                _ => {}
+            }
             if crate::core::rql::pg_functions::is_range(&ty(lhs)) {
                 return ty(lhs);
             }
