@@ -8612,7 +8612,7 @@ async fn scalar_subqueries_as_typed_nulls(
                 && crate::core::rql::expr::matching_paren(item, 5) == Some(item.len() - 1)
         });
         let ty = if counts {
-            Some("BIGINT")
+            Some("BIGINT".to_string())
         } else {
             // Over a derived table too: a `WITH RECURSIVE` written inside the
             // subquery is read as one (`nested_with_queries`).
@@ -8621,7 +8621,7 @@ async fn scalar_subqueries_as_typed_nulls(
                 None => Box::pin(describe_over_derived(database, &found.inner_sql, relations)).await?,
             };
             match described {
-                Some((fields, true)) if fields.len() == 1 => crate::core::rql::cte::sql_type_name(&fields[0].1),
+                Some((fields, true)) if fields.len() == 1 => crate::core::rql::lateral::cast_type_name(&fields[0].1),
                 _ => None,
             }
         };

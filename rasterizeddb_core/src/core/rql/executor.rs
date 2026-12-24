@@ -4001,18 +4001,32 @@ pub async fn substitute_in_subqueries(
         // In a select list only (a lateral's `SELECT (…) AS __v` is one): in
         // a WHERE a typed JSONB NULL is a comparison the filter cannot make.
         // And so a column of a relation the statement makes, from a row that
-        // holds a NULL as from none.
+        // holds a NULL as from none; and a select item, whose description
+        // went by what the table held (asyncpg's `(SELECT array_agg(…) …)`
+        // was text until there was a row). Not in a MySQL or SQL Server
+        // session, whose functions take arguments of unlike types.
         let made = !listed && place == subquery::ValuePlace::Item;
-        let literal = if literal == "NULL" && (listed && rows.is_empty() || made) {
-            crate::core::rql::cte::declared_item_types(&found.inner_sql, database)
+        let own_types = listed && !crate::core::statement_clock::front_end();
+        let null = literal == "NULL";
+        let literal = if null && (listed && rows.is_empty() || own_types || made) {
+            let declared = crate::core::rql::cte::declared_item_types(&found.inner_sql, database)
                 .first()
                 .cloned()
                 .flatten()
                 // `ARRAY` alone names no type to cast to.
                 .filter(|t| *t != crate::core::db_type::DbType::ARRAY)
                 // A NULL of no type goes into any column, as it did.
-                .filter(|t| listed || *t != crate::core::db_type::DbType::STRING)
-                .and_then(|t| crate::core::rql::cte::sql_type_name(&t))
+                .filter(|t| listed && rows.is_empty() || *t != crate::core::db_type::DbType::STRING);
+            let ty = match declared {
+                None if own_types && !holds_a_subquery(&found.inner_sql) => described_columns(&found.inner_sql, database)
+                    .await
+                    .into_iter()
+                    .next()
+                    .map(|(_, ty)| ty)
+                    .filter(|t| !matches!(t, crate::core::db_type::DbType::ARRAY | crate::core::db_type::DbType::STRING)),
+                declared => declared,
+            };
+            ty.and_then(|t| crate::core::rql::lateral::cast_type_name(&t))
                 .map_or(literal, |name| format!("CAST(NULL AS {name})"))
         } else {
             literal
@@ -4045,7 +4059,7 @@ pub async fn substitute_in_subqueries(
         // Everywhere else a function or an operator reads the value, it is
         // written with its type too: `INSERT … SELECT substr((SELECT b …), 1,
         // 2)` cut the hex text of a `bytea`, and stored that.
-        let cell = rows.first().and_then(|r| r.columns.first()).filter(|_| literal != "NULL");
+        let cell = rows.first().and_then(|r| r.columns.first()).filter(|_| !null);
         let instant = cell.is_some_and(|c| c.column_type == crate::core::db_type::DbType::DATETIME);
         // An instant's literal has its offset, which the element made of a
         // typed one loses.
