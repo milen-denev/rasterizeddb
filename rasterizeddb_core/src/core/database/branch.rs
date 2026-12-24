@@ -608,7 +608,28 @@ pub(super) async fn copy_live(
 /// storage still naming `source` (the replica points it at its own
 /// directory with [`repoint_copy`]).
 pub(crate) async fn copy_for_snapshot(source: &Path, dest: &Path) -> io::Result<u64> {
-    copy_live(source, dest, source, 1).await.map(|(lsn, _)| lsn)
+    let (lsn, _) = copy_live(source, dest, source, 1).await?;
+    // Beside the rows, where the replica keeps it unless `RDB_LEDGER_DIR`
+    // names another place there.
+    copy_ledger_chain(&source.to_string_lossy(), dest, &dest.join(crate::core::ledger_hooks::SIDECAR_SUBDIR))?;
+    Ok(lsn)
+}
+
+/// The ledger chain of `source` into `into`, for the copy of its rows in
+/// `built`. After the rows, so that it has the entry of each: left behind, the
+/// copy's ledger tables read as written past the guard, every row of them. The
+/// vaults' keys stay with the source.
+fn copy_ledger_chain(source: &str, built: &Path, into: &Path) -> io::Result<()> {
+    // Outside the copy (`RDB_LEDGER_DIR`): what is there is of a database
+    // that had the name before, and is kept aside, not written over.
+    if !into.starts_with(built) && std::fs::read_dir(into).is_ok_and(|mut d| d.next().is_some()) {
+        let mut name = into.file_name().unwrap_or_default().to_os_string();
+        name.push(format!(".before-{}", now_unix()));
+        let aside = into.with_file_name(name);
+        std::fs::rename(into, &aside)?;
+        warn!("The ledger files that were in {} are kept in {}", into.display(), aside.display());
+    }
+    crate::core::ledger_hooks::copy_chain(source, into).map_err(|e| io::Error::other(format!("copying the ledger chain: {e}")))
 }
 
 /// Points the storage of the copy in `dir`, made of the database at
@@ -1335,6 +1356,16 @@ impl DatabaseCatalog {
                 (lsn, "restore".to_string(), dir_bytes(staging))
             }
         };
+        // Of a branch at a past point too: the parent's chain now has every
+        // entry it had then, and the later ones read as never committed.
+        if let Some(source) = self.get(source) {
+            let named = PathBuf::from(crate::core::ledger_hooks::sidecar_dir(&final_dir.to_string_lossy()));
+            let into = match named.strip_prefix(final_dir) {
+                Ok(inside) => staging.join(inside),
+                Err(_) => named,
+            };
+            copy_ledger_chain(&source.ledger_store(), staging, &into)?;
+        }
         let meta = BranchMeta {
             parent: source.to_string(),
             created_at: now_unix(),
@@ -2138,7 +2169,8 @@ struct PromoteIntent {
     parent: String,
     branch: String,
     /// Renames done: 1 the parent aside, 2 the branch into its name, 3 the
-    /// parent into the branch's.
+    /// parent into the branch's; 4 to 6, the same of their ledger
+    /// directories, where those are apart (`RDB_LEDGER_DIR`).
     step: u8,
     /// The parent's own lineage, which the promoted branch takes over.
     parent_meta: Option<BranchMeta>,
@@ -2198,6 +2230,10 @@ fn finish_promote(root: &Path, intent: &mut PromoteIntent) -> io::Result<()> {
         intent.step = 3;
         intent.store(root)?;
     }
+    swap_ledger_dirs(&parent_dir, &branch_dir, intent.step, |step| {
+        intent.step = step;
+        intent.store(root)
+    })?;
     // Each pool file names the directory it was written for; each now names
     // its own.
     repoint_to_itself(&parent_dir)?;
@@ -2217,6 +2253,34 @@ fn finish_promote(root: &Path, intent: &mut PromoteIntent) -> io::Result<()> {
     let _ = std::fs::remove_file(parent_dir.join(DDL_FILE));
     std::fs::remove_file(root.join(PROMOTE_INTENT))?;
     crate::core::wal::sync_parent_dir(&root.join(PROMOTE_INTENT))
+}
+
+/// Swaps the directories the ledger keeps apart for the databases at `parent`
+/// and `branch`, which have just been swapped: they are found by those paths,
+/// and a promoted branch had none of its chain, every row of its ledger
+/// tables written past the guard by it. Nothing for those inside, which
+/// moved along. `step` is the last one done, `done` records one.
+fn swap_ledger_dirs(parent: &Path, branch: &Path, step: u8, mut done: impl FnMut(u8) -> io::Result<()>) -> io::Result<()> {
+    let dir = |of: &Path| crate::core::ledger_hooks::sidecar_dir(&of.to_string_lossy());
+    let (parents, branchs) = (dir(parent), dir(branch));
+    if parents.starts_with(parent) || branchs.starts_with(branch) || parents == branchs {
+        return Ok(());
+    }
+    let mut name = parents.file_name().unwrap_or_default().to_os_string();
+    name.push(".promoting");
+    let aside = parents.with_file_name(name);
+    for (n, from, to) in [(4, &parents, &aside), (5, &branchs, &parents), (6, &aside, &branchs)] {
+        if step >= n {
+            continue;
+        }
+        // One there is none of, or whose rename was done and not recorded.
+        if from.exists() && !to.exists() {
+            crate::core::sync_path::rename_when_released(from, to)?;
+            crate::core::wal::sync_parent_dir(to)?;
+        }
+        done(n)?;
+    }
+    Ok(())
 }
 
 /// Rewrites the pool file in `dir` from the directory it was written for to

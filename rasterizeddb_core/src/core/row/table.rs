@@ -7668,19 +7668,28 @@ impl<S: StorageIO> Table<S> {
         Ok(out)
     }
 
-    /// Every row of this ledger table visible now: its stamp and its stored
-    /// cells by write order, for `VERIFY LEDGER` (`ledger_hooks`).
-    pub async fn ledger_rows(&self) -> Result<Vec<(i64, Vec<(u32, Vec<u8>)>)>> {
+    /// Every row of this ledger table `visibility` sees: its stamp and its
+    /// stored cells by write order, for `VERIFY LEDGER` (`ledger_hooks`),
+    /// which holds them against the chain as of the same moment
+    /// (`database::ledger_moment`). With them, for a table that keeps its
+    /// versions, `store`'s leaves of each one superseded or deleted by then.
+    #[allow(clippy::type_complexity)]
+    pub async fn ledger_rows(
+        &self,
+        store: &str,
+        visibility: &Visibility,
+    ) -> Result<(Vec<(i64, Vec<(u32, Vec<u8>)>)>, Vec<crate::core::ledger_hooks::RetiredVersion>)> {
+        let keeps_versions = crate::core::ledger_hooks::keeps_versions(&self.schema);
         let d = self.data()?;
         let _gate = self.compaction_gate.read().await;
         let ts_order = self.ledger_ts_field()?.write_order as u32;
-        let visibility = self.visibility_now_for(FROZEN_TX);
         let fetch = Self::build_full_row_fetch(&self.schema.fields);
         let mut iterator = RowPointerIterator::new(d.io_pointers.clone()).await?;
-        let mut out = Vec::new();
+        let (mut out, mut retired) = (Vec::new(), Vec::new());
         let mut row = Row::default();
         while let Some(pointer) = iterator.next_row_pointer().await? {
-            if !visibility.visible(pointer.deleted, pointer.xmin, pointer.xmax) {
+            let current = visibility.visible(pointer.deleted, pointer.xmin, pointer.xmax);
+            if !current && !(keeps_versions && visibility.visible(pointer.deleted, pointer.xmin, NO_TX)) {
                 continue;
             }
             pointer.fetch_row_reuse_async(&*d.io_rows, &fetch, &mut row).await?;
@@ -7692,9 +7701,14 @@ impl<S: StorageIO> Table<S> {
                 .and_then(|(_, b)| <[u8; 8]>::try_from(b.as_slice()).ok())
                 .map(i64::from_le_bytes)
                 .unwrap_or(0);
-            out.push((ts, cells));
+            if current {
+                out.push((ts, cells));
+            } else {
+                let cells: Vec<(u32, &[u8])> = cells.iter().map(|(o, b)| (*o, b.as_slice())).collect();
+                retired.push((ts, crate::core::ledger_hooks::version_leaves(store, &self.schema, ts, &cells)));
+            }
         }
-        Ok(out)
+        Ok((out, retired))
     }
 
     /// A fetch of just the columns named by write order, for the index build

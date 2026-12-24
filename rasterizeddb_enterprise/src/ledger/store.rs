@@ -20,12 +20,12 @@
 //! whole chain being recomputed.
 //!
 //! The file lives under `ledger_dir/<store>/chain.log`, where `ledger_dir`
-//! comes from `RDB_LEDGER_DIR` or the enterprise configuration. It should be
+//! comes from `RDB_LEDGER_DIR` or the enterprise configuration ([`chain_dir`]). It should be
 //! another disk. Without one it lives in the database's directory, and the
 //! start-up log says so. Appends are synced before the commit they belong
 //! to, so a commit never outlives its entry.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -197,7 +197,9 @@ pub fn read(bytes: &[u8]) -> ChainRead {
     while at < bytes.len() {
         let rest = &bytes[at..];
         if rest.len() < 8 || &rest[..4] != MAGIC {
-            if rest.len() < 8 || rest.iter().all(|b| *b == 0) {
+            // Nothing but the start of a frame, if that, and zeros after it.
+            let written = rest.len() - rest.iter().rev().take_while(|b| **b == 0).count();
+            if rest.len() < 8 || MAGIC.starts_with(&rest[..written]) {
                 out.torn_tail = true;
             } else {
                 out.broken = Some((expect_seq, format!("no entry frame at byte {at}")));
@@ -220,10 +222,13 @@ pub fn read(bytes: &[u8]) -> ChainRead {
         let (payload, stored) = frame.split_at(len);
         let hash = entry_hash(&prev, payload);
         if hash.as_slice() != stored {
-            if at + 8 + len + 32 == bytes.len() && !out.entries.is_empty() {
-                // A last append half on disk reads as a bad hash too; a
-                // broken last entry is reported, not dropped, unless it is
-                // also short of its declared length (handled above).
+            // A last append whose end a power cut left as zeros: the file
+            // had grown, and its last blocks were not written yet. A hash is
+            // never zeros, and dropping it shows no more than cutting the
+            // file does. Any other broken last entry is reported.
+            if rest.ends_with(&[0; 32]) && !rest[4..].windows(MAGIC.len()).any(|w| w == MAGIC) {
+                out.torn_tail = true;
+                break;
             }
             out.broken = Some((expect_seq, format!("entry {expect_seq}'s hash does not follow from the one before it")));
             break;
@@ -262,6 +267,11 @@ pub struct Chain {
     /// restore point), and one of those ids handed out again would make its
     /// stale entry read as committed (`LedgerHooks::highest_chained_tx`).
     pub max_txid: u64,
+    /// Ledger id → the widths its rows were chained with: more than one once
+    /// columns were added.
+    pub widths: HashMap<u128, BTreeSet<u32>>,
+    /// The rest of an append that did not end is past `len`.
+    untrimmed: bool,
 }
 
 impl Chain {
@@ -277,6 +287,8 @@ impl Chain {
                 memory: Vec::new(),
                 last_insert: HashMap::new(),
                 max_txid: 0,
+                widths: HashMap::new(),
+                untrimmed: false,
             });
         }
         let dir = chain_dir(store);
@@ -297,12 +309,6 @@ impl Chain {
                 path.display()
             ));
         }
-        if r.torn_tail {
-            // A crash during an append: its commit never happened (the append
-            // is synced before the commit), so the partial frame goes.
-            file.set_len(r.good_len).map_err(|e| format!("{}: {e}", path.display()))?;
-            file.sync_all().map_err(|e| format!("{}: {e}", path.display()))?;
-        }
         let mut c = Chain {
             file: Some(file),
             path: Some(path),
@@ -312,18 +318,34 @@ impl Chain {
             memory: Vec::new(),
             last_insert: HashMap::new(),
             max_txid: r.entries.iter().map(|e| e.txid).max().unwrap_or(0),
+            widths: HashMap::new(),
+            // A crash during an append: its commit never happened (the append
+            // is synced before the commit), so the partial frame goes. With
+            // the next entry, not here: rdb-ledger-verify may read the chain
+            // of a running server, whose append this is.
+            untrimmed: r.torn_tail,
         };
         for e in &r.entries {
             super::clock::raise_high_water(e.time);
             for i in &e.items {
                 super::clock::raise_high_water(i.row_ts);
-                if i.op == OP_INSERT {
-                    let t = c.last_insert.entry(i.ledger).or_insert(i.row_ts);
-                    *t = (*t).max(i.row_ts);
-                }
             }
+            c.note(&e.items);
         }
         Ok(c)
+    }
+
+    /// What is kept at hand of an entry's items.
+    fn note(&mut self, items: &[Item]) {
+        for i in items {
+            if i.op == OP_INSERT {
+                let t = self.last_insert.entry(i.ledger).or_insert(i.row_ts);
+                *t = (*t).max(i.row_ts);
+            }
+            if matches!(i.op, OP_INSERT | OP_UPDATE) {
+                self.widths.entry(i.ledger).or_default().insert(i.width);
+            }
+        }
     }
 
     /// Appends one entry and syncs it.
@@ -340,10 +362,15 @@ impl Chain {
         match self.file.as_mut() {
             None => self.memory.extend_from_slice(&frame),
             Some(file) => {
+                if self.untrimmed {
+                    // Written behind them, this entry would read as broken.
+                    file.set_len(self.len).map_err(|e| format!("the ledger chain has the rest of a failed write at its end: {e}"))?;
+                    self.untrimmed = false;
+                }
                 let written = file.write_all(&frame).and_then(|()| file.sync_data());
                 if let Err(e) = written {
                     // Taken back: the commit it was for will not happen.
-                    let _ = file.set_len(self.len);
+                    self.untrimmed = file.set_len(self.len).is_err();
                     return Err(format!("the ledger chain could not be written: {e}"));
                 }
             }
@@ -352,12 +379,7 @@ impl Chain {
         self.seq = seq;
         self.head = hash;
         self.max_txid = self.max_txid.max(txid);
-        for i in items {
-            if i.op == OP_INSERT {
-                let t = self.last_insert.entry(i.ledger).or_insert(i.row_ts);
-                *t = (*t).max(i.row_ts);
-            }
-        }
+        self.note(items);
         Ok(hash)
     }
 
@@ -367,6 +389,18 @@ impl Chain {
             None => Ok(read(&self.memory)),
             Some(p) => std::fs::read(p).map(|b| read(&b)).map_err(|e| format!("{}: {e}", p.display())),
         }
+    }
+
+    /// Why `read`, just now the whole file, is not what this server wrote:
+    /// cut back or replaced while it ran. A chain cut between two entries
+    /// holds in itself, and only the rows of the entries cut would tell, if
+    /// they have any.
+    pub fn not_as_written(&self, read: &ChainRead) -> Option<String> {
+        let there = read.entries.len() as u64;
+        if read.broken.is_some() || (there == self.seq && read.entries.last().map_or([0; 32], |e| e.hash) == self.head) {
+            return None;
+        }
+        Some(format!("the file ends at entry {there}, not as this server wrote it (entry {}): it was cut or replaced", self.seq))
     }
 }
 
@@ -384,19 +418,30 @@ fn ledger_dir() -> Option<&'static Path> {
         .as_deref()
 }
 
+/// Under a ledger directory: the store whose open chain is in each.
+static TAKEN: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
+
 /// The directory `store`'s chain lives in.
 pub fn chain_dir(store: &str) -> PathBuf {
     match ledger_dir() {
-        Some(root) => {
-            // One directory per database, named from its path.
-            let key: String = store
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-                .collect();
-            root.join(key.trim_matches('_'))
-        }
+        Some(root) => dir_under(root, store),
         None => Path::new(store).join("rdb_ledger"),
     }
+}
+
+/// One directory per database, named from its path. Two paths can give one
+/// name (`…/a` and `…/a_`): the one that comes second has a hash of its path
+/// after it, from then on. Sharing one, each took the other's entries for a
+/// broken chain.
+fn dir_under(root: &Path, store: &str) -> PathBuf {
+    let store = store.trim_end_matches('/');
+    let key: String = store
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let plain = root.join(key.trim_matches('_'));
+    let apart = root.join(format!("{}-{}", key.trim_matches('_'), &hex(&sha256(&[store.as_bytes()]))[..16]));
+    if apart.is_dir() || TAKEN.lock().get(&plain).is_some_and(|by| by != store) { apart } else { plain }
 }
 
 /// Whether `store`'s chain shares a device with its data: an attacker or a
@@ -426,6 +471,9 @@ pub fn chain(store: &str) -> Result<Arc<Mutex<Chain>>, String> {
         return Ok(c.clone());
     }
     let c = Chain::open(store)?;
+    if ledger_dir().is_some() && !store.starts_with("memory:") {
+        TAKEN.lock().insert(chain_dir(store), store.trim_end_matches('/').to_string());
+    }
     super::anchor::load_acks(store);
     if same_device(store) == Some(true) {
         log::warn!(
@@ -447,6 +495,46 @@ pub fn reopen(store: &str) -> Result<Arc<Mutex<Chain>>, String> {
         chains.lock().remove(store);
     }
     chain(store)
+}
+
+/// Forgets the chain of the database that was at `store`. Its file may be
+/// gone or moved, and appending to it still works: after a DROP DATABASE and
+/// a CREATE under the same name, every entry went to a deleted file.
+pub fn forget(store: &str) {
+    if let Some(chains) = CHAINS.get() {
+        chains.lock().remove(store);
+    }
+    TAKEN.lock().retain(|_, by| by != store.trim_end_matches('/'));
+}
+
+/// Copies `store`'s chain, as it is now, into the directory `into`
+/// (`LedgerHooks::copy_chain`). A broken one as it is: the copy is no better.
+pub fn copy_chain(store: &str, into: &Path) -> Result<(), String> {
+    if store.starts_with("memory:") {
+        return Ok(());
+    }
+    let from = chain_dir(store).join("chain.log");
+    let at = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    // Not in the middle of an append.
+    let open = CHAINS.get().and_then(|chains| chains.lock().get(store).cloned());
+    let held = open.as_ref().map(|c| c.lock());
+    let mut bytes = match std::fs::read(&from) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(at(&from, e)),
+    };
+    drop(held);
+    let r = read(&bytes);
+    if r.torn_tail {
+        bytes.truncate(r.good_len as usize);
+    }
+    std::fs::create_dir_all(into).map_err(|e| at(into, e))?;
+    let to = into.join("chain.log");
+    let written = File::create(&to).and_then(|mut f| f.write_all(&bytes).and_then(|()| f.sync_all()));
+    written.map_err(|e| at(&to, e))?;
+    #[cfg(unix)]
+    File::open(into).and_then(|d| d.sync_all()).map_err(|e| at(into, e))?;
+    Ok(())
 }
 
 /// The newest stamp inserted under `ledger` in any open chain.
@@ -497,6 +585,112 @@ mod tests {
         let cut = c.memory[..c.memory.len() - 10].to_vec();
         let r = read(&cut);
         assert!(r.broken.is_none() && r.torn_tail && r.entries.len() == 1);
+    }
+
+    #[test]
+    fn a_last_append_that_ends_in_zeros_is_a_torn_one() {
+        let mut c = Chain::open("memory:zeros").unwrap();
+        c.append(1, &[item(1)]).unwrap();
+        let first = c.memory.len();
+        c.append(2, &[item(2), item(3)]).unwrap();
+        // Its blocks written up to some point: from inside the frame's head
+        // to inside its hash.
+        for written in [first + 2, first + 6, first + 20, c.memory.len() - 40, c.memory.len() - 32] {
+            let mut bytes = c.memory.clone();
+            bytes[written..].fill(0);
+            let r = read(&bytes);
+            assert!(r.broken.is_none() && r.torn_tail && r.entries.len() == 1, "{written}: {r:?}");
+            assert_eq!(r.good_len as usize, first);
+        }
+        // Not the last one, and not one with its hash there.
+        let mut bytes = c.memory.clone();
+        bytes[first - 32..first].fill(0);
+        assert!(read(&bytes).broken.is_some());
+        let mut bytes = c.memory.clone();
+        bytes[first + 40] ^= 1;
+        assert!(read(&bytes).broken.is_some());
+    }
+
+    #[test]
+    fn a_torn_append_goes_with_the_next_one_and_not_by_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().to_str().unwrap();
+        let file = dir.path().join("rdb_ledger/chain.log");
+        Chain::open(store).unwrap().append(1, &[item(1)]).unwrap();
+        let torn = [&std::fs::read(&file).unwrap()[..], &MAGIC[..], &[9, 0, 0, 0, 1]].concat();
+        std::fs::write(&file, &torn).unwrap();
+        let mut c = Chain::open(store).unwrap();
+        assert_eq!(c.not_as_written(&c.reread().unwrap()), None);
+        assert_eq!(std::fs::read(&file).unwrap(), torn, "opened to be read alone");
+        c.append(2, &[item(2)]).unwrap();
+        let r = c.reread().unwrap();
+        assert!(r.broken.is_none() && !r.torn_tail && r.entries.len() == 2, "{r:?}");
+    }
+
+    #[test]
+    fn a_file_cut_or_replaced_under_a_running_server_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().to_str().unwrap();
+        let c = chain(store).unwrap();
+        c.lock().append(1, &[item(1)]).unwrap();
+        let one = std::fs::read(dir.path().join("rdb_ledger/chain.log")).unwrap();
+        c.lock().append(2, &[item(2)]).unwrap();
+        let said = || {
+            let c = c.lock();
+            c.not_as_written(&c.reread().unwrap())
+        };
+        assert_eq!(said(), None);
+        // Between two entries: what is left holds in itself.
+        std::fs::write(dir.path().join("rdb_ledger/chain.log"), &one).unwrap();
+        assert!(said().unwrap().contains("ends at entry 1"));
+        std::fs::write(dir.path().join("rdb_ledger/chain.log"), b"").unwrap();
+        assert!(said().is_some());
+    }
+
+    #[test]
+    fn a_database_made_again_under_a_name_has_a_chain_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("x");
+        let key = store.to_str().unwrap();
+        chain(key).unwrap().lock().append(1, &[item(1)]).unwrap();
+        std::fs::remove_dir_all(&store).unwrap();
+        forget(key);
+        chain(key).unwrap().lock().append(1, &[item(2)]).unwrap();
+        let r = chain(key).unwrap().lock().reread().unwrap();
+        assert_eq!((r.entries.len(), r.entries[0].items[0].row_ts), (1, 2));
+    }
+
+    #[test]
+    fn a_copy_has_every_whole_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("a"), dir.path().join("b/rdb_ledger"));
+        let key = from.to_str().unwrap();
+        copy_chain(key, &to).unwrap();
+        assert!(!to.exists(), "no chain, no copy");
+        let c = chain(key).unwrap();
+        c.lock().append(1, &[item(1)]).unwrap();
+        c.lock().append(2, &[item(2)]).unwrap();
+        let file = from.join("rdb_ledger/chain.log");
+        let whole = std::fs::read(&file).unwrap();
+        std::fs::write(&file, [&whole[..], &MAGIC[..]].concat()).unwrap();
+        copy_chain(key, &to).unwrap();
+        assert_eq!(std::fs::read(to.join("chain.log")).unwrap(), whole);
+    }
+
+    #[test]
+    fn two_paths_that_give_one_name_do_not_share_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (a, b) = (dir_under(root, "/d/a"), dir_under(root, "/d/a_"));
+        assert_eq!((&a, dir_under(root, "/d/a/")), (&b, a.clone()), "either has the plain name alone");
+        TAKEN.lock().insert(a.clone(), "/d/a".to_string());
+        let second = dir_under(root, "/d/a_");
+        assert_ne!(second, a);
+        assert_eq!(dir_under(root, "/d/a"), a);
+        // After a restart, whichever is opened first.
+        std::fs::create_dir_all(&second).unwrap();
+        TAKEN.lock().remove(&a);
+        assert_eq!((dir_under(root, "/d/a_"), dir_under(root, "/d/a")), (second, a));
     }
 
     #[test]

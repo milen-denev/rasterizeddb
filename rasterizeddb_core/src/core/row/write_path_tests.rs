@@ -5228,7 +5228,7 @@ async fn scans_without_a_table_lock_wait_for_a_compaction() {
     waits_for_the_gate("the search for a peer's rows", t.rows_with_checksums(&[(1, 1)], 1)).await;
     waits_for_the_gate("the filter backfill", t.backfill_filters()).await;
     waits_for_the_gate("the ledger's history", t.ledger_versions(1)).await;
-    waits_for_the_gate("the ledger's rows", t.ledger_rows()).await;
+    waits_for_the_gate("the ledger's rows", t.ledger_rows("", &t.visibility_now_for(crate::core::mvcc::transaction::FROZEN_TX))).await;
     drop(compacting);
 
     let report = t.scan_checksums(None, true).await;

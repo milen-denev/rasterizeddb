@@ -499,7 +499,7 @@ async fn a_shell_refuses_every_data_method() {
     expect("reserve_insert_id", unit(shell.reserve_insert_id().await));
     expect("neutralize_aborted_now", unit(shell.neutralize_aborted_now().await));
     expect("vacuum_now", unit(shell.vacuum_now().await));
-    expect("ledger_rows", unit(shell.ledger_rows().await));
+    expect("ledger_rows", unit(shell.ledger_rows("", &shell.visibility_now_for(FROZEN_TX)).await));
     expect("ledger_versions", unit(shell.ledger_versions(0).await));
     expect("compact", unit(shell.compact().await));
     expect("vacuum_stats", unit(shell.vacuum_stats()));

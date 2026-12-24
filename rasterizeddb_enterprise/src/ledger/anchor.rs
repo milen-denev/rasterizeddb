@@ -111,6 +111,12 @@ pub fn forget_process_state() {
     states().lock().clear();
 }
 
+/// Forgets what `store_key`'s sinks were found or made to hold: another
+/// database is opened there now ([`store::forget`]).
+pub fn forget(store_key: &str) {
+    states().lock().remove(store_key);
+}
+
 fn sinks_of(store_key: &str) -> Vec<String> {
     let mut all = global_sinks().lock().clone();
     if let Some(st) = states().lock().get(store_key) {
@@ -420,13 +426,22 @@ fn read_sink(sink: &str, store_key: &str) -> Result<Vec<(u64, String, i64)>, Str
     // An anchor whose signature does not verify is not an anchor this
     // database wrote: it is reported as such rather than read.
     let mut out = Vec::new();
-    for t in &texts {
+    for t in texts.iter().filter(|t| !is_of_another(store_key, t)) {
         if signature_holds(store_key, t) == Some(false) {
             return Err("an anchor's ML-DSA signature does not verify: it was not written by this database's key".to_string());
         }
         out.extend(parse(t));
     }
     Ok(out)
+}
+
+/// Whether an anchor names another store than `store_key`. Two may share a
+/// directory in the sink, whose name keeps letters and digits of the path
+/// alone (databases `a` and `a_`), and each read the other's anchors as
+/// entries gone from its own chain.
+fn is_of_another(store_key: &str, text: &str) -> bool {
+    let named = text.lines().find_map(|l| l.strip_prefix("store "));
+    named.is_some_and(|named| named.trim_matches('/') != store_key.trim_matches('/'))
 }
 
 fn parse(text: &str) -> Option<(u64, String, i64)> {
@@ -912,6 +927,20 @@ mod tests {
         // The whole one is found from now on.
         write(&sink, key, 1, &head, &text).unwrap();
         assert_eq!(files(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_stores_in_one_directory_of_a_sink_read_their_own_anchors() {
+        let dir = std::env::temp_dir().join(format!("rdb-anchor-two-test-{}", std::process::id()));
+        let sink = format!("dir:{}", dir.display());
+        assert_eq!(store_dir_name("/d/a"), store_dir_name("/d/a_"));
+        for (key, head) in [("/d/a", [1u8; 32]), ("/d/a_", [2u8; 32])] {
+            write(&sink, key, 1, &head, &anchor_text(key, 1, &head, 5)).unwrap();
+        }
+        for (key, head) in [("/d/a", [1u8; 32]), ("/d/a/", [1u8; 32]), ("/d/a_", [2u8; 32])] {
+            assert_eq!(read_sink(&sink, key).unwrap(), [(1, store::hex(&head), 5)], "{key}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

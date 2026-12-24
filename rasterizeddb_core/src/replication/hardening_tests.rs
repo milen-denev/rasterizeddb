@@ -760,7 +760,9 @@ async fn what_a_crash_left_is_settled_by_the_recorded_outcome() {
     let (records, _) = database.replication.log().unwrap().read_after(1, 0, 10, 1 << 20).unwrap();
     assert_eq!(records.iter().map(|r| (r.seq, r.is_void())).collect::<Vec<_>>(), [(1, false), (2, true)]);
     assert_eq!(database.replication.applied().high_water(2), 1);
-    assert_eq!((database.chained_tx_aborted(kept), database.chained_tx_aborted(lost)), (Ok(false), Ok(true)));
+    let at = database.ledger_moment();
+    use crate::core::ledger_hooks::Chained;
+    assert_eq!((at.chained(kept), at.chained(lost)), (Ok(Chained::Committed), Ok(Chained::NotCommitted)));
     drop(database);
     crate::core::wal::remove_for(&dir.path().to_string_lossy());
 }

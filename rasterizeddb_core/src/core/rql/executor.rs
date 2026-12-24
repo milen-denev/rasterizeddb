@@ -6864,7 +6864,8 @@ async fn rewrite_table_with_columns(
     .await
 }
 
-/// Every version of `old` a snapshot can still see, its values by column
+/// Every version of `old` a snapshot can still see (of a versioned ledger
+/// table every one there is, which is its history), its values by column
 /// name and its own stamps (`rewrite_rows`, R5): one table, or one partition
 /// of a partitioned table (phase 6 P8).
 async fn read_rewrite_versions(
@@ -6876,6 +6877,7 @@ async fn read_rewrite_versions(
     bytes: &mut u64,
 ) -> Result<Vec<RewrittenVersion>, String> {
     let horizon = old.version_horizon();
+    let keeps_versions = crate::core::ledger_hooks::keeps_versions(&old.schema);
     let io_pointers = old.io_pointers().map_err(|e| e.to_string())?.clone();
     let io_rows = old.io_rows().map_err(|e| e.to_string())?.clone();
     let mut pointers = crate::core::row::row_pointer::RowPointerIterator::new(io_pointers)
@@ -6888,7 +6890,12 @@ async fn read_rewrite_versions(
         .map_err(|e| format!("could not read '{}' for rewrite: {}", old.schema.name, e))?
     {
         // Aborted, or dead for every snapshot that exists or can.
-        if pointer.deleted || horizon.is_reclaimable(false, pointer.xmin, pointer.xmax) {
+        let over = if keeps_versions {
+            read_db.transactions.outcome(pointer.xmin) == crate::core::mvcc::TxOutcome::Aborted
+        } else {
+            horizon.is_reclaimable(false, pointer.xmin, pointer.xmax)
+        };
+        if pointer.deleted || over {
             continue;
         }
         // An aborted deleter's stamp never retired anything.
@@ -14760,7 +14767,7 @@ async fn execute_ledger_statement(sql: &str, database: &Arc<Database>, depth: us
         "VAULT" => crate::core::mvcc::table_locks::TableMode::RowExclusive,
         _ => crate::core::mvcc::table_locks::TableMode::AccessShare,
     };
-    let mut held = Vec::new();
+    let mut relations = Vec::new();
     for name in &names {
         let Some(relation) = database.relation_for(name, crate::core::mvcc::owner::ensure(), mode).await? else { continue };
         let kind = relation.schema().special;
@@ -14770,14 +14777,26 @@ async fn execute_ledger_statement(sql: &str, database: &Arc<Database>, depth: us
                 if verb == "VAULT" { "vault" } else { "ledger table or vault" }
             ));
         }
-        let rows = match (&relation, reads_rows) {
-            (_, false) => Vec::new(),
-            (Relation::Plain(table), true) => table.ledger_rows().await.map_err(|e| e.to_string())?,
-            (Relation::Partitioned(_), true) => {
-                return Err(format!("0A000: \"{name}\" is partitioned; ledger statements on partitioned tables are not supported yet"));
+        if reads_rows && matches!(relation, Relation::Partitioned(_)) {
+            return Err(format!("0A000: \"{name}\" is partitioned; ledger statements on partitioned tables are not supported yet"));
+        }
+        relations.push(relation);
+    }
+    // One moment for the rows of every table and for the chain, which the
+    // hooks read after them.
+    let moment = database.ledger_moment();
+    let store = database.ledger_store();
+    let mut held = Vec::new();
+    let mut retired = Vec::new();
+    for relation in relations {
+        let (rows, versions) = match &relation {
+            Relation::Plain(table) if reads_rows => {
+                table.ledger_rows(&store, &moment.visibility()).await.map_err(|e| e.to_string())?
             }
+            _ => (Vec::new(), Vec::new()),
         };
         held.push((relation, rows));
+        retired.push(versions);
     }
     // `SHOW LEDGER HISTORY <table> <stamp>`: every version of one row.
     let mut versions = Vec::new();
@@ -14796,17 +14815,21 @@ async fn execute_ledger_statement(sql: &str, database: &Arc<Database>, depth: us
         .filter_map(|n| database.schema_view(&n))
         .filter(|view| view.schema().special.is_special())
         .collect();
+    let chained = |t: TxId| moment.chained(t);
     let request = crate::core::ledger_hooks::LedgerRequest {
         sql,
         tables: held.iter().map(|(r, rows)| (r.schema(), rows.clone())).collect(),
         others: others.iter().map(|view| view.schema()).collect(),
+        retired,
         versions,
         role: &role,
         superuser,
         tx,
-        aborted: Some(&|t| database.chained_tx_aborted(t)),
+        chained: Some(&chained),
     };
-    let reply = crate::core::ledger_hooks::statement(&database.ledger_store(), request)?;
+    let reply = crate::core::ledger_hooks::statement(&store, request)?;
+    // It held vacuum back.
+    drop(moment);
     for insert in &reply.inserts {
         let purpose = crate::core::rql::lexer_s1::recognize_query_purpose(insert)
             .ok_or_else(|| "XX000: a vault write could not be read back as an INSERT".to_string())?;

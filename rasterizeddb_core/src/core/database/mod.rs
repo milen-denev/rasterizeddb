@@ -11,6 +11,7 @@ mod opening_tests;
 mod prepared;
 #[cfg(feature = "sharding_2pc")]
 mod prepared_held;
+pub mod ledger_moment;
 #[cfg(feature = "sharding_2pc")]
 pub(crate) use prepared::{prepared_gate, prepared_in, prepared_line};
 #[cfg(test)]
@@ -1853,6 +1854,7 @@ impl Database {
         OPENS_BEGUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut installed_root_log = false;
         if !in_memory {
+            crate::core::ledger_hooks::forget_store(location);
             use crate::core::storage_providers::handles;
             handles::require(handles::FOR_A_DATABASE).map_err(|e| e.to_string())?;
             let dir_exists = tokio::fs::metadata(location).await.is_ok();
@@ -2861,18 +2863,9 @@ impl Database {
         }
     }
 
-    /// Whether transaction `tx`, which this database's ledger chain names,
-    /// aborted. As recorded on disk: the chain keeps its entries for good,
-    /// and once vacuum had let the outcome be forgotten, which reads as
-    /// committed, VERIFY LEDGER reported the rows of a commit a crash had cut
-    /// off as missing.
-    pub fn chained_tx_aborted(&self, tx: crate::core::mvcc::TxId) -> Result<bool, String> {
-        let outcome = match self.location {
-            Some(_) => self.transactions.recorded_outcome(tx).map_err(|e| e.to_string())?,
-            // In memory nothing else has it, and no crash leaves such entries.
-            None => self.transactions.outcome(tx),
-        };
-        Ok(outcome == crate::core::mvcc::TxOutcome::Aborted)
+    /// Now, as a ledger statement reads its tables and judges the chain.
+    pub fn ledger_moment(&self) -> ledger_moment::LedgerMoment {
+        ledger_moment::LedgerMoment::now(&self.transactions, self.location.is_some())
     }
 
     /// Whether every ledger table and vault here admits `write`: what a

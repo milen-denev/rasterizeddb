@@ -132,6 +132,13 @@ pub trait LedgerHooks: Send + Sync + 'static {
     /// its retired versions are then never reclaimed.
     fn keeps_versions(&self, table: &TableSchema) -> bool;
 
+    /// The leaves the version `cells` of the row stamped `ts` may have in
+    /// `store`'s chain, each with the width it is over: one for each number
+    /// of columns the chain has rows of `table` with.
+    fn version_leaves(&self, _store: &str, _table: &TableSchema, _ts: i64, _cells: &[(u32, &[u8])]) -> Vec<(u32, [u8; 32])> {
+        Vec::new()
+    }
+
     /// The family `members` (each id with whether its writes survive) is
     /// about to commit in the database whose ledger lives under `store`.
     /// Its surviving rows' entries are chained and made durable here; an
@@ -170,6 +177,19 @@ pub trait LedgerHooks: Send + Sync + 'static {
     /// database's chain is read now, before the first stamp. Holds the
     /// start: what waits on a network is done after it returns.
     fn database_opened(&self, _store: &str, _table: &TableSchema) {}
+
+    /// A database is about to open at `store`: what is held in memory of
+    /// one that was there before (dropped, or moved away by a branch's
+    /// promotion) is not this one's.
+    fn forget_store(&self, _store: &str) {}
+
+    /// The rows of the database at `store` were just copied (a branch, a
+    /// Raft snapshot): its chain goes with them, into the directory `into`.
+    /// Nothing when it has none. Entries of transactions the copy does not
+    /// have read as never committed there, as after a restore to a point.
+    fn copy_chain(&self, _store: &str, _into: &std::path::Path) -> Result<(), String> {
+        Ok(())
+    }
 
     /// The highest transaction id `store`'s chain names, read by
     /// [`Self::database_opened`]. The database never hands that id or one
@@ -240,6 +260,9 @@ impl<T: LedgerHooks> LedgerHooks for &'static T {
     fn keeps_versions(&self, table: &TableSchema) -> bool {
         (**self).keeps_versions(table)
     }
+    fn version_leaves(&self, store: &str, table: &TableSchema, ts: i64, cells: &[(u32, &[u8])]) -> Vec<(u32, [u8; 32])> {
+        (**self).version_leaves(store, table, ts, cells)
+    }
     fn prepare_commit(&self, store: &str, members: &[(TxId, bool)]) -> Result<(), String> {
         (**self).prepare_commit(store, members)
     }
@@ -261,6 +284,12 @@ impl<T: LedgerHooks> LedgerHooks for &'static T {
     fn database_opened(&self, store: &str, table: &TableSchema) {
         (**self).database_opened(store, table)
     }
+    fn forget_store(&self, store: &str) {
+        (**self).forget_store(store)
+    }
+    fn copy_chain(&self, store: &str, into: &std::path::Path) -> Result<(), String> {
+        (**self).copy_chain(store, into)
+    }
     fn highest_chained_tx(&self, store: &str) -> Option<TxId> {
         (**self).highest_chained_tx(store)
     }
@@ -271,6 +300,10 @@ impl<T: LedgerHooks> LedgerHooks for &'static T {
         (**self).sidecar_dir(store)
     }
 }
+
+/// A row's stamp, and a version of it as [`LedgerHooks::version_leaves`]
+/// gave it: a table's history is not held in memory for its check.
+pub type RetiredVersion = (i64, Vec<(u32, [u8; 32])>);
 
 /// What a ledger statement hands the hooks: the statement, and the tables
 /// and rows core read for it.
@@ -284,6 +317,10 @@ pub struct LedgerRequest<'a> {
     /// database's, so the anchors they name are its anchors too, whichever
     /// table the statement is about.
     pub others: Vec<&'a TableSchema>,
+    /// For each of `tables`, the superseded and deleted versions that one
+    /// keeping its versions has: the row's stamp and the version's leaves
+    /// ([`LedgerHooks::version_leaves`]). Read for `VERIFY`.
+    pub retired: Vec<Vec<RetiredVersion>>,
     /// For `SHOW LEDGER HISTORY <table> <stamp>`: every version of that row
     /// still on disk, oldest first, `(xmin, xmax, stored cells)`.
     pub versions: Vec<(u64, u64, Vec<(u32, Vec<u8>)>)>,
@@ -294,13 +331,24 @@ pub struct LedgerRequest<'a> {
     /// verifier): what a vault's change is audited at the commit of, and
     /// forgotten at the abort of (`LedgerHooks::prepare_commit`, `discard`).
     pub tx: TxId,
-    /// Whether a transaction the chain names aborted
-    /// (`Database::chained_tx_aborted`), or why that cannot be read; `None`
-    /// where no outcome log is at hand. A chain entry is written before its
-    /// commit, which can still fail (the replication record, a crash before
-    /// the outcome is durable): VERIFY passes over such an entry rather than
-    /// report its rows "missing".
-    pub aborted: Option<&'a (dyn Fn(TxId) -> Result<bool, String> + Sync)>,
+    /// How a transaction the chain names stands at the moment `tables` were
+    /// read ([`Chained`], `Database::ledger_moment`), or why that cannot be
+    /// told; `None` where no outcome log is at hand.
+    pub chained: Option<&'a (dyn Fn(TxId) -> Result<Chained, String> + Sync)>,
+}
+
+/// How a transaction with a chain entry stands at the moment the rows were
+/// read. The entry is written before the commit, so it alone says nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Chained {
+    /// Committed by then: its rows are to be as the chain has them.
+    Committed,
+    /// It ended without a commit (the replication record failed, a crash
+    /// before its outcome was durable): it left no rows.
+    NotCommitted,
+    /// Not over at that moment, however it ended since: what it wrote is not
+    /// among the rows, and what it deleted still is.
+    Later,
 }
 
 /// What a ledger statement returns.
@@ -388,6 +436,11 @@ pub fn keeps_versions(table: &TableSchema) -> bool {
     table.special.is_special() && HOOKS.get().is_some_and(|h| h.keeps_versions(table))
 }
 
+/// [`LedgerHooks::version_leaves`]; none without installed hooks.
+pub fn version_leaves(store: &str, table: &TableSchema, ts: i64, cells: &[(u32, &[u8])]) -> Vec<(u32, [u8; 32])> {
+    HOOKS.get().map_or_else(Vec::new, |h| h.version_leaves(store, table, ts, cells))
+}
+
 /// [`LedgerHooks::prepare_commit`] when anything in `members` is pending;
 /// nothing at all without installed hooks.
 pub fn prepare_commit(store: &str, members: &[(TxId, bool)]) -> Result<(), String> {
@@ -404,6 +457,22 @@ pub fn prepare_commit(store: &str, members: &[(TxId, bool)]) -> Result<(), Strin
 pub fn database_opened(store: &str, table: &TableSchema) {
     if let Some(h) = HOOKS.get() {
         h.database_opened(store, table);
+    }
+}
+
+/// [`LedgerHooks::forget_store`]; a no-op without installed hooks.
+pub fn forget_store(store: &str) {
+    if let Some(h) = HOOKS.get() {
+        h.forget_store(store);
+    }
+}
+
+/// [`LedgerHooks::copy_chain`]; a no-op without installed hooks, which
+/// serve no ledger table.
+pub fn copy_chain(store: &str, into: &std::path::Path) -> Result<(), String> {
+    match HOOKS.get() {
+        Some(h) => h.copy_chain(store, into),
+        None => Ok(()),
     }
 }
 

@@ -14,9 +14,9 @@
 //! Core reads the tables (and, for `VERIFY`, every visible row) and checks
 //! who may run an `ALTER` or `ACKNOWLEDGE`; this decides what it means.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use rasterizeddb_core::core::ledger_hooks::{LedgerReply, LedgerRequest};
+use rasterizeddb_core::core::ledger_hooks::{Chained, LedgerReply, LedgerRequest};
 use rasterizeddb_core::core::row::schema::SpecialTable;
 
 use super::store::{self, Item, OP_DELETE, OP_EVENT, OP_INSERT, OP_POLICY, OP_UPDATE};
@@ -132,16 +132,26 @@ fn note_sinks(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Vec<
     left
 }
 
+/// The rows were read before this, all at one moment, and the chain is judged
+/// as of that moment: an entry of a transaction not over by then is passed
+/// over. One that was has its entry in the chain read here, since an entry is
+/// chained before its commit.
 fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<LedgerReply, String> {
     let chain = store::chain(store_key)?;
     // The anchors before the chain (`anchor::read_sinks`).
     let left = note_sinks(g, store_key, req);
     let sinks = anchor::read_sinks(store_key);
-    let read = chain.lock().reread()?;
+    let (read, changed) = {
+        let c = chain.lock();
+        let read = c.reread()?;
+        let changed = c.not_as_written(&read);
+        (read, changed)
+    };
     let mut lines = Vec::new();
-    match &read.broken {
-        Some((seq, why)) => lines.push(format!("TAMPERED  chain: {why} (first bad entry {seq})")),
-        None => lines.push(format!(
+    match (&read.broken, changed) {
+        (Some((seq, why)), _) => lines.push(format!("TAMPERED  chain: {why} (first bad entry {seq})")),
+        (None, Some(why)) => lines.push(format!("TAMPERED  chain: {why}")),
+        (None, None) => lines.push(format!(
             "OK        chain: {} entries, head {}",
             read.entries.len(),
             read.entries.last().map_or_else(|| "(empty)".to_string(), |e| store::hex(&e.hash))
@@ -149,7 +159,7 @@ fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<L
     }
     lines.extend(anchor::verify_lines(sinks, &read));
     lines.extend(left.iter().map(|why| format!("WARNING   {why}")));
-    for (table, rows) in &req.tables {
+    for (n, (table, rows)) in req.tables.iter().enumerate() {
         let policy = g.policy(table)?;
         if let Some(why) = unapproved(&policy) {
             lines.push(format!("WARNING   {}: {why}", table.name));
@@ -160,16 +170,22 @@ fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<L
         // right nor wrong, and said so.
         let mut undecided: HashSet<i64> = HashSet::new();
         let mut unread: Option<(u64, String)> = None;
+        // The transactions that did not commit, and of a versioned table
+        // every version that did.
+        let mut not_committed: BTreeSet<u64> = BTreeSet::new();
+        let mut versions: HashMap<i64, Vec<(u32, store::Hash)>> = HashMap::new();
         for e in &read.entries {
             let mut items = e.items.iter().filter(|i| i.ledger == policy.id).peekable();
             if items.peek().is_none() {
                 continue;
             }
-            // An entry whose transaction aborted after it was written: its
-            // rows never committed.
-            match req.aborted.map_or(Ok(false), |aborted| aborted(e.txid)) {
-                Ok(true) => continue,
-                Ok(false) => {}
+            match req.chained.map_or(Ok(Chained::Committed), |chained| chained(e.txid)) {
+                Ok(Chained::Committed) => {}
+                Ok(Chained::Later) => continue,
+                Ok(Chained::NotCommitted) => {
+                    not_committed.insert(e.txid);
+                    continue;
+                }
                 Err(why) => {
                     undecided.extend(items.map(|i| i.row_ts));
                     unread.get_or_insert((e.txid, why));
@@ -177,6 +193,9 @@ fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<L
                 }
             }
             for i in items {
+                if policy.versioned && matches!(i.op, OP_INSERT | OP_UPDATE) {
+                    versions.entry(i.row_ts).or_default().push((i.width, i.leaf));
+                }
                 match i.op {
                     OP_INSERT => {
                         chained.insert(i.row_ts, (i.width, i.leaf, false));
@@ -240,6 +259,50 @@ fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<L
             if !deleted && !seen.contains(ts) && !undecided.contains(ts) {
                 problems.push(format!("row stamped {ts} is missing, and the chain records no deletion of it"));
             }
+        }
+        // The versions the table keeps: each one there is as it was
+        // committed, and as many as were. The current ones are checked above.
+        if policy.versioned {
+            let mut on_disk: HashMap<i64, usize> = HashMap::new();
+            for (ts, _) in rows {
+                *on_disk.entry(*ts).or_default() += 1;
+            }
+            for (ts, leaves) in req.retired.get(n).into_iter().flatten() {
+                if undecided.contains(ts) {
+                    continue;
+                }
+                *on_disk.entry(*ts).or_default() += 1;
+                if !versions.get(ts).is_some_and(|chained| leaves.iter().any(|leaf| chained.contains(leaf))) {
+                    problems.push(format!("an earlier version of the row stamped {ts} is not one that was committed"));
+                }
+            }
+            let gone: usize = versions
+                .iter()
+                .filter(|(ts, _)| !undecided.contains(ts))
+                .map(|(ts, chained)| chained.len().saturating_sub(on_disk.get(ts).copied().unwrap_or(0).max(1)))
+                .sum();
+            if gone > 0 {
+                lines.push(format!(
+                    "WARNING   {}: {gone} earlier version(s) of rows in the chain are not on disk: removed, or dropped by an \
+                     ALTER TABLE … ADD COLUMN of a server before 1.2.10",
+                    table.name
+                ));
+            }
+        }
+        // What stands between such an entry and "missing" is this database's
+        // own record of how the transaction ended: said, so that it can be
+        // held against what is known of crashes and restores.
+        if !not_committed.is_empty() {
+            let some: Vec<String> = not_committed.iter().take(20).map(u64::to_string).collect();
+            lines.push(format!(
+                "WARNING   {}: {} transaction(s) in the chain did not commit, by this database's record of them, and their rows \
+                 were not looked for (a crash or a failed commit leaves such an entry, and so does a restore to a point before \
+                 it): {}{}",
+                table.name,
+                not_committed.len(),
+                some.join(", "),
+                if not_committed.len() > some.len() { ", …" } else { "" }
+            ));
         }
         if let Some((tx, why)) = unread {
             lines.push(format!(
