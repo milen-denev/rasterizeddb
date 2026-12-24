@@ -442,6 +442,9 @@ async fn a_null_of_a_subquery_is_described_by_its_type() {
     ok(&db, &mut s, "CREATE TABLE nn (a float8, b int)").await;
     let sql = "SELECT (SELECT a FROM nn) AS a, (SELECT sum(b) FROM nn) AS s, (SELECT max(b) FROM nn) AS m, \
                (SELECT array_agg(a) FROM nn) AS g, (SELECT b > 1 FROM nn) AS c";
+    // Within an expression of a derived table too, over a catalogue.
+    let derived = "WITH x AS (SELECT * FROM (SELECT CASE WHEN t.oid = 1 THEN (SELECT max(b) FROM nn) END AS m, \
+                   coalesce(NULL, (SELECT max(a) FROM nn)) AS a FROM pg_type t) q) SELECT * FROM x";
     for (row, types) in [("", [701, 20, 23, 1022, 16]), ("INSERT INTO nn VALUES (NULL, NULL)", [701, 20, 23, 1022, 16])] {
         if !row.is_empty() {
             ok(&db, &mut s, row).await;
@@ -449,6 +452,8 @@ async fn a_null_of_a_subquery_is_described_by_its_type() {
         let (_, columns) = described(&db, &mut s, sql).await.unwrap();
         assert_eq!(columns.unwrap().iter().map(|(_, oid)| *oid).collect::<Vec<_>>(), types, "{row}");
         ok(&db, &mut s, sql).await;
+        let (_, columns) = described(&db, &mut s, derived).await.unwrap();
+        assert_eq!(columns.unwrap().iter().map(|(_, oid)| *oid).collect::<Vec<_>>(), [23, 701], "{row}");
     }
 }
 

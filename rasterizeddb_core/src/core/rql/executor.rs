@@ -686,6 +686,37 @@ fn in_select_list(sql: &str, start: usize) -> bool {
         && crate::core::rql::join::find_keyword(sql, "FROM", 0).is_none_or(|from| from > start)
 }
 
+/// Whether the subquery at `start` of `sql` is read in the select list of a
+/// derived table (`FROM (SELECT CASE … THEN (SELECT …) END AS x …) q`), whose
+/// column then has its type.
+fn in_a_derived_list(sql: &str, start: usize) -> bool {
+    use crate::core::sql_scan::{skip_quoted, starts_with_keyword};
+    let bytes = sql.as_bytes();
+    let mut opened = Vec::new();
+    let mut i = 0usize;
+    while i < start {
+        if let Some(past) = skip_quoted(bytes, i) {
+            i = past.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => opened.push(i),
+            b')' => {
+                opened.pop();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let Some(open) = opened.into_iter().rev().find(|open| starts_with_keyword(sql[open + 1..].trim_start(), "SELECT")) else {
+        return false;
+    };
+    let before = sql[..open].trim_end();
+    let word = before.rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or("");
+    (before.ends_with(',') || ["FROM", "JOIN", "LATERAL"].iter().any(|w| word.eq_ignore_ascii_case(w)))
+        && crate::core::rql::join::find_keyword(sql, "FROM", open + 1).is_none_or(|from| from > start)
+}
+
 /// A scalar subquery's constant in a select list, typed as its value is,
 /// where a bare literal would not carry the type: a temporal value is quoted
 /// text, and a boolean was written `1`/`0`. Numbers and text stand as they
@@ -4072,8 +4103,11 @@ pub async fn substitute_in_subqueries(
         // was text until there was a row). Not in a MySQL or SQL Server
         // session, whose functions take arguments of unlike types.
         let made = !listed && place == subquery::ValuePlace::Item;
-        let own_types = listed && !crate::core::statement_clock::front_end();
+        // A derived table's list is one too: over a catalogue it is not made
+        // before its subqueries are read.
         let null = literal == "NULL";
+        let derived = null && !listed && in_a_derived_list(&current, found.start);
+        let own_types = (listed || derived) && !crate::core::statement_clock::front_end();
         let literal = if null && (listed && rows.is_empty() || own_types || made) {
             let declared = crate::core::rql::cte::declared_item_types(&found.inner_sql, database)
                 .first()
@@ -4226,6 +4260,7 @@ pub async fn substitute_in_subqueries(
         // column of a `CREATE TABLE … AS`.
         let literal = if literal == "NULL"
             && (listed
+                || derived && own_types
                 || crate::core::sql_scan::starts_with_keyword(current.trim_start(), "CREATE")
                     && crate::core::rql::join::find_keyword(&current, "SELECT", 0)
                         .is_some_and(|at| at < found.start && in_select_list(&current[at..], found.start - at)))
