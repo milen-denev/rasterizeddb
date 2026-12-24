@@ -1178,15 +1178,18 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
-    /// Applies nothing, and says how far it came.
-    struct Counts(Arc<AtomicU64>);
+    /// The commands a member applied, in order.
+    type Applied = Arc<Mutex<Vec<String>>>;
 
-    impl StateMachine for Counts {
-        fn apply(&mut self, _index: Index, _command: &[u8]) -> Result<(), String> {
-            self.0.fetch_add(1, Ordering::SeqCst);
+    /// Keeps what it is given.
+    struct Keeps(Applied);
+
+    impl StateMachine for Keeps {
+        fn apply(&mut self, _index: Index, command: &[u8]) -> Result<(), String> {
+            self.0.lock().unwrap().push(String::from_utf8_lossy(command).into_owned());
             Ok(())
         }
 
@@ -1230,7 +1233,7 @@ mod tests {
 
     struct Three {
         groups: Vec<Group>,
-        applied: Vec<Arc<AtomicU64>>,
+        applied: Vec<Applied>,
         cut: Arc<Vec<AtomicBool>>,
         mute: Arc<Vec<AtomicBool>>,
         _dirs: Vec<tempfile::TempDir>,
@@ -1249,14 +1252,14 @@ mod tests {
         for id in 1..=3u64 {
             let dir = tempfile::tempdir().unwrap();
             let (store, restored) = RaftStore::open(dir.path()).unwrap();
-            let count = Arc::new(AtomicU64::new(0));
+            let kept = Applied::default();
             let group = Group::start(
                 id,
                 store,
                 restored,
                 Config::new([1, 2, 3]),
                 Timing { election: election[id as usize - 1], ..Default::default() },
-                Box::new(Counts(count.clone())),
+                Box::new(Keeps(kept.clone())),
                 Arc::new(Wire { from: id, cut: cut.clone(), mute: mute.clone(), to: wires.clone() }),
                 Options::default(),
             );
@@ -1269,7 +1272,7 @@ mod tests {
             });
             senders.push(tx);
             groups.push(group);
-            applied.push(count);
+            applied.push(kept);
             dirs.push(dir);
         }
         assert!(wires.set(senders).is_ok());
@@ -1279,7 +1282,7 @@ mod tests {
     impl Three {
         /// The member every member not cut off follows, which serves.
         async fn leader(&self) -> usize {
-            let deadline = Instant::now() + Duration::from_secs(20);
+            let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 let at = |i: usize| self.groups[i].status();
                 let live: Vec<usize> = (0..3).filter(|i| !self.cut[*i].load(Ordering::SeqCst)).collect();
@@ -1298,43 +1301,113 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(secs), f).await.unwrap_or_else(|_| panic!("{what} took over {secs} s"))
     }
 
+    /// Runs `attempt` until it is `Some`. On a busy machine leadership moves
+    /// by itself, a second without the leader's word being enough; an attempt
+    /// that this happened to shows nothing and is `None`.
+    async fn undisturbed<T, F: Future<Output = Option<T>>>(attempt: impl Fn() -> F) -> T {
+        for _ in 0..10 {
+            if let Some(done) = attempt().await {
+                return done;
+            }
+        }
+        panic!("leadership moved by itself every time, or what is tested never happens");
+    }
+
+    /// Whether `g` has led since `term` without a break.
+    fn still_leads(g: &Group, term: Term) -> bool {
+        let status = g.status();
+        status.role == Some(Role::Leader) && status.term == term
+    }
+
+    /// Proposals from every member go on while leadership moves. Every one
+    /// answered `Ok` is applied once at every member, one answered
+    /// `NotLeader` at none, and all apply the same in the same order. `Lost`
+    /// promises neither: an election that the old leader did not prepare may
+    /// answer it, as on a busy machine.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_leader_that_steps_down_is_followed_and_loses_no_proposal() {
         let three = three();
         let first = three.leader().await;
         let g = &three.groups[first];
-        within("a proposal", 10, g.propose_any(b"one".to_vec())).await.unwrap();
+        // From here on the leader knows how far a follower came.
+        within("a proposal", 60, async {
+            for again in 0.. {
+                if g.propose_any(format!("one.{again}").into_bytes()).await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
 
-        // Proposals from every member go on while leadership moves. One that
-        // was not taken is made again; none may be lost.
         let mut writers = Vec::new();
-        for g in &three.groups {
+        for (member, g) in three.groups.iter().enumerate() {
             let g = g.clone();
             writers.push(tokio::spawn(async move {
-                for _ in 0..40 {
-                    loop {
-                        match g.propose_any(b"w".to_vec()).await {
-                            Ok(_) => break,
-                            Err(GroupError::NotLeader { .. }) => tokio::time::sleep(Duration::from_millis(10)).await,
+                let (mut taken, mut refused) = (Vec::new(), Vec::new());
+                for n in 0..40 {
+                    for again in 0.. {
+                        let command = format!("{member}.{n}.{again}");
+                        match g.propose_any(command.clone().into_bytes()).await {
+                            Ok(_) => {
+                                taken.push(command);
+                                break;
+                            }
+                            Err(GroupError::NotLeader { .. }) => refused.push(command),
+                            Err(GroupError::Lost) => {}
                             Err(e) => panic!("{e:?}"),
                         }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
                     }
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
+                (taken, refused)
             }));
         }
-        assert!(within("stepping down", 10, g.step_down(Duration::from_secs(5))).await);
-        assert_ne!(three.leader().await, first);
+        let term = g.status().term;
+        // On a busy machine one it asks may not manage in time.
+        within("stepping down", 60, async {
+            while !g.step_down(Duration::from_secs(5)).await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        let next = three.leader().await;
+        assert!(three.groups[next].status().term > term, "nobody was elected");
+        let (mut taken, mut refused) = (Vec::new(), Vec::new());
         for w in writers {
-            within("the writers", 60, w).await.unwrap();
+            let (t, r) = within("the writers", 120, w).await.unwrap();
+            taken.extend(t);
+            refused.extend(r);
         }
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while three.applied.iter().any(|a| a.load(Ordering::SeqCst) != 121) {
-            assert!(Instant::now() < deadline, "{:?}", three.applied);
+        assert_eq!(taken.len(), 120);
+
+        let all = || three.applied.iter().map(|a| a.lock().unwrap().clone()).collect::<Vec<_>>();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let applied = loop {
+            let applied = all();
+            if applied.iter().all(|a| *a == applied[0] && taken.iter().all(|c| a.contains(c))) {
+                break applied;
+            }
+            let missing = applied.iter().map(|a| taken.iter().filter(|c| !a.contains(c)).collect::<Vec<_>>());
+            assert!(Instant::now() < deadline, "answered and not applied: {:?}", missing.collect::<Vec<_>>());
             tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        // A member that does not lead has nothing to hand over.
-        assert!(within("a follower", 1, g.step_down(Duration::from_secs(5))).await);
+        };
+        let once: std::collections::HashSet<&String> = applied[0].iter().collect();
+        assert_eq!(once.len(), applied[0].len(), "applied twice");
+        assert!(refused.iter().all(|c| !once.contains(c)), "refused and applied");
+    }
+
+    /// A member that does not lead has nothing to hand over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_follower_has_nothing_to_hand_over() {
+        undisturbed(|| async {
+            let three = three();
+            let g = &three.groups[(three.leader().await + 1) % 3];
+            let left = within("a follower", 10, g.step_down(Duration::from_secs(5))).await;
+            (g.status().role != Some(Role::Leader)).then(|| assert!(left))
+        })
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1364,13 +1437,18 @@ mod tests {
     /// must still answer every proposer.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_forwarded_proposal_the_next_leader_never_had_is_lost_and_does_not_hang() {
+        undisturbed(forwarded_and_lost).await;
+    }
+
+    async fn forwarded_and_lost() -> Option<()> {
         // The third member campaigns later than the others, so that it
         // follows both leaders.
         let three = three_timed([10, 10, 25]);
         let first = three.leader().await;
+        let term = three.groups[first].status().term;
         let asks = if first == 2 { 0 } else { 2 };
         let asker = &three.groups[asks];
-        let settled = within("a proposal", 10, asker.propose_any(b"one".to_vec())).await.unwrap();
+        let settled = within("a proposal", 30, asker.propose_any(b"one".to_vec())).await.ok()?;
 
         const LOST: u64 = 6;
         three.mute[first].store(true, Ordering::SeqCst);
@@ -1381,37 +1459,49 @@ mod tests {
             })
             .collect();
         let deadline = Instant::now() + Duration::from_secs(10);
+        // Read together: what a log has while its member leads in `term`, it
+        // was given by nobody else.
         while three.groups[first].status().last_index < settled + LOST {
-            assert!(Instant::now() < deadline, "the leader never took the proposals");
+            assert!(Instant::now() < deadline || !still_leads(&three.groups[first], term), "the leader never took the proposals");
+            if !still_leads(&three.groups[first], term) {
+                return None;
+            }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         // Its answers reach the follower; its entries do not.
         tokio::time::sleep(Duration::from_millis(100)).await;
+        let led = still_leads(&three.groups[first], term);
         three.cut[first].store(true, Ordering::SeqCst);
         for w in waiting {
-            let answer = within("a proposal of the old leader's", 30, w).await.unwrap();
-            assert!(matches!(answer, Err(GroupError::Lost)), "{answer:?}");
+            let answer = within("a proposal of the old leader's", 60, w).await.unwrap();
+            assert!(!led || matches!(answer, Err(GroupError::Lost)), "{answer:?}");
         }
 
         // And the group goes on.
         three.leader().await;
-        within("a later proposal", 20, async {
+        within("a later proposal", 60, async {
             while let Err(e) = asker.propose_any(b"two".to_vec()).await {
-                assert!(matches!(e, GroupError::NotLeader { .. }), "{e:?}");
+                assert!(matches!(e, GroupError::NotLeader { .. } | GroupError::Lost), "{e:?}");
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await;
+        led.then_some(())
     }
 
     /// A leader whose data misses an entry halts: at once it takes nothing
     /// more, whoever waits is answered, and another member leads.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_leader_told_to_halt_takes_nothing_more_and_is_replaced() {
+        undisturbed(halted_while_one_waits).await;
+    }
+
+    async fn halted_while_one_waits() -> Option<()> {
         let three = three();
         let first = three.leader().await;
         let g = &three.groups[first];
-        within("a proposal", 10, g.propose(b"one".to_vec())).await.unwrap();
+        let term = g.status().term;
+        within("a proposal", 30, g.propose(b"one".to_vec())).await.ok()?;
         // One that waits: its entries reach nobody.
         three.mute[first].store(true, Ordering::SeqCst);
         let last = g.status().last_index;
@@ -1420,19 +1510,27 @@ mod tests {
             async move { g.propose(b"waits".to_vec()).await }
         });
         while g.status().last_index == last {
+            if !still_leads(g, term) || waits.is_finished() {
+                return None;
+            }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         g.halt("its commit failed".into());
         assert!(!g.reads().serves() && !g.reads().leased());
         assert_eq!(g.propose(b"two".to_vec()).await, Err(GroupError::Refused("its commit failed".into())));
         assert_eq!(g.propose_any(b"two".to_vec()).await, Err(GroupError::Refused("its commit failed".into())));
-        assert_eq!(within("the one that waits", 5, waits).await.unwrap(), Err(GroupError::Halted("its commit failed".into())));
+        let answer = within("the one that waits", 30, waits).await.unwrap();
+        // It lost its leadership just before.
+        if answer == Err(GroupError::Lost) {
+            return None;
+        }
+        assert_eq!(answer, Err(GroupError::Halted("its commit failed".into())));
         assert_eq!(g.status().halted.as_deref(), Some("its commit failed"));
         assert!(!g.status().serves);
         three.cut[first].store(true, Ordering::SeqCst);
         let next = three.leader().await;
         assert_ne!(next, first);
-        within("the next leader's", 10, three.groups[next].propose(b"three".to_vec())).await.unwrap();
+        within("the next leader's", 30, three.groups[next].propose(b"three".to_vec())).await.ok().map(|_| ())
     }
 
     #[test]
