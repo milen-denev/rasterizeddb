@@ -1298,6 +1298,10 @@ async fn current_condition(
     let name = place.cursor.as_str();
     state.cursors.sweep(state.transaction.as_ref().map(|t| t.id));
     let table = real_name(database, state, &place.table);
+    // PostgreSQL has it so too, whatever the cursor reads.
+    if database.views.contains(&table) {
+        return Ok(Err(("0A000", "WHERE CURRENT OF on a view is not implemented".to_string())));
+    }
     let above = crate::core::rql::declared_partitions::parent_of(database, &table, state.current_tx()).await.ok().flatten();
     let not_supported = |why: &str| Ok(Err(("0A000", format!("WHERE CURRENT OF is not supported for cursor \"{name}\": {why}"))));
     let portal = names_portal(state, name);

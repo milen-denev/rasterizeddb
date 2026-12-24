@@ -473,8 +473,10 @@ async fn a_view_of_a_partitioned_table_reads_under_its_owners_policies() {
         (None, "SELECT id FROM mv", "13"),
         (None, "CREATE TABLE ct AS SELECT id FROM vp", ""),
         (None, "SELECT count(*) FROM ct", "1"),
-        // Row locks do not go through it.
-        (None, "SELECT id FROM vp FOR UPDATE", "0A000"),
+        // A row lock through it needs UPDATE of its owner.
+        (None, "SELECT id FROM vp FOR UPDATE", "42501"),
+        (None, "GRANT UPDATE ON pd TO rb", ""),
+        (None, "SELECT id FROM vp FOR UPDATE", "13"),
     ])
     .await;
 }
@@ -1077,6 +1079,11 @@ async fn a_view_that_locks_its_rows_locks_them_in_the_table() {
         (MGR, "CREATE VIEW hlk AS SELECT id FROM f WHERE id < 3 FOR UPDATE", ""),
         (BOSS, "GRANT SELECT ON lk TO rd", ""),
         (MGR, "GRANT SELECT ON hlk TO rd", ""),
+        // One over a join says what to do instead.
+        (BOSS, "CREATE VIEW lkj AS SELECT f.id, n FROM f JOIN lines l ON l.f = f.id FOR UPDATE", ""),
+        (BOSS, "SELECT * FROM lkj", "0A000"),
+        (BOSS, "CREATE VIEW lks AS SELECT id, (SELECT max(n) FROM lines) AS n FROM f WHERE id = 1 FOR UPDATE", ""),
+        (BOSS, "SELECT * FROM lks", "1|40"),
     ])
     .await;
     // What each locks: all it gives, and no row that it hides.
@@ -1094,6 +1101,81 @@ async fn a_view_that_locks_its_rows_locks_them_in_the_table() {
         }
         ok(&db, &mut s, "ROLLBACK").await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_over_a_view_takes_the_rows_the_policies_show() {
+    let db = db().await;
+    let mut s = session(&db);
+    let mut other = session(&db);
+    held_table(&db, &mut s).await;
+    asked_as(&db, &mut s, &[
+        (BOSS, "CREATE TABLE lw (id int PRIMARY KEY, a int, w int)", ""),
+        (BOSS, "INSERT INTO lw VALUES (1, 1, 100), (2, 2, 200), (3, 3, 0)", ""),
+        (BOSS, "GRANT SELECT, UPDATE ON lw TO mgr", ""),
+        (MGR, "CREATE VIEW v1 AS SELECT id FROM f", ""),
+        (MGR, "CREATE VIEW vj AS SELECT f.id, lw.w FROM f JOIN lw ON lw.a = f.id", ""),
+        (MGR, "GRANT SELECT, UPDATE ON v1, vj TO boss, rd", ""),
+    ])
+    .await;
+    for reader in [RD, MGR, BOSS] {
+        asked_as(&db, &mut s, &[
+            (reader, "SELECT * FROM v1 ORDER BY id FOR UPDATE", "1;3"),
+            (reader, "SELECT * FROM vj ORDER BY id FOR UPDATE", "1|100;3|0"),
+            (reader, "SELECT * FROM vj WHERE id = 1 FOR SHARE", "1|100"),
+            (reader, "SELECT * FROM v1 JOIN vj USING (id) ORDER BY id FOR UPDATE OF v1", "1|100;3|0"),
+            (reader, "SELECT q.id FROM (SELECT id FROM v1 WHERE id > 1) q FOR UPDATE", "3"),
+            // The row a policy hides has the value this fails on.
+            (reader, "SELECT * FROM v1 WHERE 10 / (id - 2) < 100 ORDER BY id FOR UPDATE", "1;3"),
+        ])
+        .await;
+    }
+    // What a lock takes: no row that is hidden, and none of what is not named.
+    for (sql, locked, free) in [
+        ("SELECT * FROM v1 FOR UPDATE", &[1, 3][..], &[2][..]),
+        ("SELECT * FROM vj WHERE id = 1 FOR UPDATE", &[1][..], &[2, 3][..]),
+    ] {
+        asked_as(&db, &mut s, &[(RD, "BEGIN", "")]).await;
+        act_as(&mut s, RD);
+        ok(&db, &mut s, sql).await;
+        act_as(&mut other, None);
+        for (ids, taken) in [(locked, true), (free, false)] {
+            for id in ids {
+                let probe = format!("SELECT id FROM f WHERE id = {id} FOR UPDATE NOWAIT");
+                let answer = if taken { "55P03".to_string() } else { id.to_string() };
+                assert_eq!(code_or_rows(&db, &mut other, &probe).await, answer, "{sql}: {probe}");
+            }
+        }
+        ok(&db, &mut s, "ROLLBACK").await;
+    }
+    // Its reader needs no right to what the view reads, and one to the view.
+    asked_as(&db, &mut s, &[
+        (BOSS, "REVOKE ALL ON f FROM rd", ""),
+        (RD, "SELECT * FROM v1 ORDER BY id FOR UPDATE", "1;3"),
+        (RD, "SELECT * FROM vj ORDER BY id FOR UPDATE", "1|100;3|0"),
+        (RD, "SELECT id FROM f FOR UPDATE", "42501"),
+        (RD, "SELECT * FROM v1 WHERE id IN (SELECT id FROM f) FOR UPDATE", "42501"),
+        (NO, "SELECT * FROM v1 FOR UPDATE", "42501"),
+        (MGR, "GRANT SELECT ON v1 TO no", ""),
+        (NO, "SELECT * FROM v1 FOR UPDATE", "42501"),
+    ])
+    .await;
+    // The policies FOR UPDATE hold what is locked, and not what is read beside.
+    asked_as(&db, &mut s, &[
+        (BOSS, "DROP POLICY w ON f", ""),
+        (BOSS, "CREATE POLICY r ON f FOR SELECT USING (who = 'mgr')", ""),
+        (RD, "SELECT * FROM v1 ORDER BY id", "1;3"),
+        (RD, "SELECT * FROM v1 ORDER BY id FOR UPDATE", ""),
+        (BOSS, "CREATE POLICY u ON f FOR UPDATE USING (id < 3)", ""),
+        (RD, "SELECT * FROM v1 ORDER BY id FOR UPDATE", "1"),
+        (RD, "SELECT * FROM vj ORDER BY id FOR SHARE", "1|100"),
+        (RD, "SELECT * FROM vj WHERE id < (SELECT count(*) + 1 FROM v1) ORDER BY id FOR UPDATE", "1|100"),
+        (MGR, "SELECT q.id FROM (SELECT id FROM f) q ORDER BY 1 FOR UPDATE", "1"),
+        (MGR, "SELECT id FROM v1 ORDER BY id LIMIT 1 FOR UPDATE", "1"),
+        (BOSS, "SELECT * FROM v1 ORDER BY id FOR UPDATE", "1"),
+        (RD, "SELECT * FROM v1 ORDER BY id", "1;3"),
+    ])
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1158,10 +1240,9 @@ async fn a_security_definer_function_reads_as_its_owner_wherever_it_is_called() 
     .await;
 }
 
-/// PostgreSQL works the value out with the policies (1|2|2). Here the default
-/// is refused, and a value that ignores them never stored.
+/// The value is worked out with the policies, whoever writes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_default_that_reads_a_held_view_is_refused_for_a_superuser_too() {
+async fn a_default_that_reads_a_held_view_reads_it_as_its_owner() {
     let db = db().await;
     let mut s = session(&db);
     held_table(&db, &mut s).await;
@@ -1178,11 +1259,12 @@ async fn a_default_that_reads_a_held_view_is_refused_for_a_superuser_too() {
     ])
     .await;
     asked_as(&db, &mut s, &[
-        (None, "INSERT INTO took (id) VALUES (1)", "0A000"),
-        (None, "INSERT INTO took_d (id) VALUES (1)", "0A000"),
-        (RD, "INSERT INTO took_d (id) VALUES (1)", "0A000"),
+        (None, "INSERT INTO took (id) VALUES (1)", ""),
+        (None, "INSERT INTO took_d (id) VALUES (1)", ""),
+        (RD, "INSERT INTO took_d (id) VALUES (1)", ""),
         (None, "INSERT INTO took VALUES (1, 5)", ""),
-        (None, "SELECT * FROM took", "1|5"),
+        (None, "SELECT * FROM took ORDER BY n", "1|2;1|5"),
+        (None, "SELECT * FROM took_d", "1|2;1|2"),
         // No policy holds the owner of this one.
         (None, "INSERT INTO took_all (id) VALUES (1)", ""),
         (None, "SELECT * FROM took_all", "1|3"),
@@ -1282,8 +1364,7 @@ async fn each_function_called_from_a_view_or_a_function_is_asked_of_who_runs_it(
     .await;
 }
 
-/// PostgreSQL works out the values that are refused with 0A000 here too, by
-/// the policies: 2 each.
+/// PostgreSQL works out the values that are refused with 0A000 here too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_value_a_table_keeps_is_worked_out_with_the_rights_of_who_reads() {
     let db = db().await;
@@ -1305,6 +1386,15 @@ async fn a_value_a_table_keeps_is_worked_out_with_the_rights_of_who_reads() {
         ),
         (MGR, "CREATE FUNCTION mgr_f() RETURNS int LANGUAGE sql STABLE SECURITY DEFINER AS 'SELECT count(*)::int FROM f'", ""),
         (None, "CREATE FUNCTION calls_mgr() RETURNS int LANGUAGE sql STABLE SECURITY DEFINER AS 'SELECT mgr_f()'", ""),
+        (MGR, "CREATE TABLE notes (n int)", ""),
+        (MGR, "CREATE SEQUENCE drawn_from", ""),
+        (MGR, "CREATE FUNCTION noted(k int) RETURNS int LANGUAGE plpgsql AS 'BEGIN INSERT INTO notes VALUES (k); RETURN k; END'", ""),
+        (
+            MGR,
+            "CREATE FUNCTION drawn(k int) RETURNS int LANGUAGE plpgsql AS \
+             'DECLARE n int; BEGIN FOR i IN 1..k LOOP n := nextval(''drawn_from''); END LOOP; RETURN n; END'",
+            "",
+        ),
         (MGR, "CREATE TABLE mine (id int, j int)", ""),
         (MGR, "INSERT INTO mine VALUES (1, 1)", ""),
         (MGR, "CREATE TABLE parts (id int, j int) PARTITION BY RANGE (id)", ""),
@@ -1328,6 +1418,10 @@ async fn a_value_a_table_keeps_is_worked_out_with_the_rights_of_who_reads() {
             (MGR, format!("SELECT * FROM {table}").as_str(), "1|10"),
             (None, format!("ALTER TABLE {table} ALTER COLUMN j TYPE integer USING steps(3) + j").as_str(), ""),
             (MGR, format!("SELECT * FROM {table}").as_str(), "1|16"),
+            // Not a body that writes, or that another row finds changed.
+            (MGR, format!("ALTER TABLE {table} ALTER COLUMN j TYPE bigint USING noted(4)").as_str(), "0A000"),
+            (MGR, format!("ALTER TABLE {table} ALTER COLUMN j TYPE bigint USING drawn(4)").as_str(), "0A000"),
+            (MGR, "SELECT count(*) FROM notes", "0"),
             // Not worked out once: a DEFAULT is asked for each row.
             (
                 None,
@@ -1343,7 +1437,8 @@ async fn a_value_a_table_keeps_is_worked_out_with_the_rights_of_who_reads() {
         // No policy holds the owner of `f`.
         (BOSS, "ALTER TABLE bosses ALTER COLUMN j TYPE bigint USING count_f()", ""),
         (BOSS, "SELECT * FROM bosses", "1|3"),
-        (None, "INSERT INTO took (id) VALUES (1)", "0A000"),
+        (None, "INSERT INTO took (id) VALUES (1)", ""),
+        (None, "SELECT * FROM took", "1|2"),
         (MGR, "CREATE TABLE made AS SELECT peek() AS n", "42501"),
         (MGR, "CREATE MATERIALIZED VIEW made AS SELECT peek() AS n", "42501"),
         (MGR, "CREATE TABLE made AS SELECT count_f() AS n", ""),
@@ -1370,5 +1465,53 @@ async fn a_materialized_view_over_anothers_view_is_its_owners_to_refresh() {
         (RD, "SELECT count(*) FROM mm", "42501"),
         (RD, "REFRESH MATERIALIZED VIEW mm", "42501"),
     ])
+    .await;
+}
+
+/// PostgreSQL runs a volatile function for each row; here one with constant
+/// arguments runs once, so that a body for which it matters is refused there
+/// (0A000) and writes nothing. The other answers are PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_that_writes_is_not_run_once_for_many_rows() {
+    let by_row = |name: &str| {
+        format!(
+            "0A000 PL/pgSQL function {name}: a body that writes or gives another answer each time it is run is not supported \
+             where it is run for each row; SELECT it by itself, in parentheses, to run it once"
+        )
+    };
+    let (adds, tries, draws) = (by_row("adds"), by_row("tries"), by_row("draws"));
+    let (adds, tries, draws) = (adds.as_str(), tries.as_str(), draws.as_str());
+    super::view_write_tests::check(
+        &[
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT)",
+            "INSERT INTO t VALUES (1, 0), (2, 0), (3, 0)",
+            "CREATE TABLE told (n INT)",
+            "CREATE SEQUENCE sq",
+            "CREATE FUNCTION adds(k int) RETURNS int LANGUAGE plpgsql AS $$ DECLARE n int; BEGIN INSERT INTO told VALUES (k); SELECT count(*) INTO n FROM told; RETURN n; END $$",
+            "CREATE FUNCTION tries(k int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO told VALUES (k); RETURN 1; EXCEPTION WHEN others THEN RETURN 0; END $$",
+            "CREATE FUNCTION draws(k int) RETURNS int LANGUAGE plpgsql AS $$ DECLARE n int; BEGIN FOR i IN 1..k LOOP n := nextval('sq'); END LOOP; RETURN n; END $$",
+            "CREATE FUNCTION counts(k int) RETURNS int LANGUAGE plpgsql AS $$ DECLARE n int := k; BEGIN FOR i IN 1..3 LOOP n := n + 1; END LOOP; RETURN n; END $$",
+        ],
+        &[
+            ("", "SELECT adds(1)", "1; SELECT 1"),
+            ("", "SELECT id, (SELECT adds(1)) AS n FROM t ORDER BY id", "1|2; 2|2; 3|2; SELECT 3"),
+            ("", "UPDATE t SET a = adds(1) WHERE id = 2 RETURNING id, a", "2|3; UPDATE 1"),
+            ("", "SELECT id, adds(1) AS n FROM t WHERE id = 1", "1|4; SELECT 1"),
+            ("", "INSERT INTO t VALUES (4, adds(1)), (5, adds(1)) RETURNING id, a", "4|5; 5|6; INSERT 0 2"),
+            ("", "SELECT n, adds(1) AS m FROM (SELECT 7 AS n) q", "7|7; SELECT 1"),
+            ("", "SELECT id, counts(4) AS n FROM t WHERE counts(1) = 4 ORDER BY id LIMIT 2", "1|7; 2|7; SELECT 2"),
+            ("", "UPDATE t SET a = counts(0)", "UPDATE 5"),
+            ("", "SELECT id, adds(1) FROM t", adds),
+            ("", "SELECT id FROM t WHERE adds(1) > 0", adds),
+            ("", "UPDATE t SET a = adds(1) WHERE a = 3", adds),
+            ("", "DELETE FROM t WHERE tries(1) = 0", tries),
+            ("", "INSERT INTO t SELECT id + 10, draws(2) FROM t", draws),
+            ("", "INSERT INTO t VALUES (8, 1), (9, 1) RETURNING adds(1)", adds),
+            ("", "WITH q AS (SELECT adds(1) AS n FROM t) SELECT max(n) FROM q", adds),
+            ("", "SELECT count(*) FROM told", "7; SELECT 1"),
+            ("", "SELECT count(*), sum(a) FROM t", "5|15; SELECT 1"),
+            ("", "SELECT nextval('sq')", "1; SELECT 1"),
+        ],
+    )
     .await;
 }

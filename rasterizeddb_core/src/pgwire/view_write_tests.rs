@@ -6,7 +6,7 @@ use super::owner_tests::{Session, ok, session};
 use super::*;
 
 /// Acts as `role` (not a superuser) from now on; `None` is the superuser.
-fn act_as(s: &mut Session, role: Option<&str>) {
+pub(super) fn act_as(s: &mut Session, role: Option<&str>) {
     s.state.session_user = None;
     s.state.principal = match role {
         Some(name) => Principal { name: name.to_string(), superuser: false, authenticated: true },
@@ -23,7 +23,7 @@ fn field(body: &[u8], letter: u8) -> String {
 /// What `sql` is answered with: its rows, a column apart by `|`, and its
 /// tag, or an error's code and message. The
 /// rows of a write are sorted: it gives them in no order.
-async fn said(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
+pub(super) async fn said(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
     use tokio::io::AsyncReadExt;
     // A `COPY … FROM STDIN` that is not refused would wait for its rows.
     let ran = tokio::time::timeout(
@@ -73,7 +73,7 @@ async fn said(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
 
 /// Runs `made`, then each of `cases` as its role: what does not answer as it
 /// should is told together.
-async fn check(made: &[&str], cases: &[(&str, &str, &str)]) {
+pub(super) async fn check(made: &[&str], cases: &[(&str, &str, &str)]) {
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
     for sql in made {
@@ -854,6 +854,70 @@ async fn a_barrier_views_hidden_rows_are_not_asked() {
     .await;
 }
 
+/// The rows of a write stand behind the view whatever the write computes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_barrier_views_rows_are_read_before_a_query_is_asked_of_them() {
+    check(
+        &[
+            "CREATE ROLE own LOGIN PASSWORD 'pw'",
+            "CREATE ROLE wr LOGIN PASSWORD 'pw'",
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT DEFAULT 'tb')",
+            "INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z'), (4, 0, 'hidden')",
+            "CREATE TABLE u (k INT PRIMARY KEY, w INT)",
+            "INSERT INTO u VALUES (1, 100), (2, 200), (3, 300), (4, 400)",
+            "CREATE VIEW v WITH (security_barrier = true) AS SELECT id, a AS x FROM t WHERE b <> 'hidden'",
+            "CREATE VIEW vs WITH (security_barrier = true) AS SELECT id, a AS x FROM t WHERE (SELECT w FROM u WHERE k = id) < 400",
+            "CREATE VIEW vv AS SELECT id AS n, x FROM v WHERE id <> 3",
+            "CREATE VIEW vo WITH (security_barrier = true) AS SELECT id, a AS x FROM t WHERE b <> 'hidden' WITH CHECK OPTION",
+            "GRANT ALL ON v, vs, vv, vo, u TO wr",
+        ],
+        &[
+            ("wr", "SELECT id FROM v WHERE (SELECT w / v.x FROM u WHERE k = v.id) > 0 ORDER BY id", "1; 2; 3; SELECT 3"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE v SET x = x WHERE (SELECT w / v.x FROM u WHERE k = v.id) > 0", "UPDATE 3"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE v SET x = x WHERE EXISTS (SELECT 1 FROM u WHERE w / v.x > 9)", "UPDATE 3"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE v SET x = (SELECT w / v.x FROM u WHERE k = v.id) RETURNING id, x", "1|10; 2|10; 3|10; UPDATE 3"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE v SET x = (SELECT w / v.x FROM u WHERE k = v.id) WHERE id = 1 RETURNING id, x", "1|10; UPDATE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE vs SET x = x + 1 WHERE 10 / x >= 0", "UPDATE 3"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE vs SET x = (SELECT w / vs.x FROM u WHERE k = vs.id) RETURNING id, x", "1|10; 2|10; 3|10; UPDATE 3"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE vv SET x = 5 WHERE (SELECT w / vv.x FROM u WHERE k = vv.n) > 0 RETURNING n, x", "1|5; 2|5; UPDATE 2"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE vo SET x = 7 WHERE (SELECT w / vo.x FROM u WHERE k = vo.id) > 0 RETURNING id, x", "1|7; 2|7; 3|7; UPDATE 3"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "UPDATE v SET x = 5 FROM u WHERE k = id AND (SELECT o.w / v.x FROM u o WHERE o.k = v.id) > 0 RETURNING id, x",
+                "1|5; 2|5; 3|5; UPDATE 3",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "DELETE FROM v WHERE (SELECT w / v.x FROM u WHERE k = v.id) > 0 RETURNING id", "1; 2; 3; DELETE 3"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "DELETE FROM vs WHERE (SELECT w / vs.x FROM u WHERE k = vs.id) > 0 RETURNING id", "1; 2; 3; DELETE 3"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "DELETE FROM vv WHERE EXISTS (SELECT 1 FROM u WHERE w / vv.x > 9) RETURNING n", "1; 2; DELETE 2"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+        ],
+    )
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_catalogue_tells_what_can_be_written() {
     check(
@@ -1006,6 +1070,8 @@ async fn a_prepared_write_of_a_view_is_described() {
         ("INSERT INTO v (k, x) VALUES ($1, $2) RETURNING *", &[("k", DbType::I32), ("x", DbType::I64), ("loud", DbType::STRING)][..]),
         ("UPDATE v SET x = $1 WHERE k = $2 RETURNING x AS now, loud", &[("now", DbType::I64), ("loud", DbType::STRING)]),
         ("DELETE FROM v WHERE k = $1 RETURNING k", &[("k", DbType::I32)]),
+        ("UPDATE v SET x = $1 WHERE k = $2 RETURNING old.x AS was, new.k", &[("was", DbType::I64), ("k", DbType::I32)]),
+        ("DELETE FROM t WHERE id = $1 RETURNING WITH (OLD AS o, NEW AS n) o.a, n.b", &[("a", DbType::I64), ("b", DbType::STRING)]),
         ("INSERT INTO g (k) VALUES ($1) RETURNING n, k", &[("n", DbType::I64), ("k", DbType::I32)]),
     ] {
         let (fields, returns) = describe_query(&db, sql).await.unwrap().unwrap_or_else(|| panic!("{sql}: not described"));
@@ -1046,6 +1112,511 @@ async fn copy_into_a_view_needs_its_trigger() {
     assert_eq!(said(&db, &mut s, "SELECT count(*) FROM t").await, "0; SELECT 1");
 }
 
+/// Each write of a statement is held to its own view and its own owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writes_of_a_with_are_held_to_their_views() {
+    check(
+        &[
+            "CREATE ROLE own LOGIN PASSWORD 'pw'",
+            "CREATE ROLE wr LOGIN PASSWORD 'pw'",
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT)",
+            "INSERT INTO t VALUES (1, 10), (2, 0), (3, 30)",
+            "CREATE VIEW c AS SELECT id, a FROM t WHERE a < 50 WITH CHECK OPTION",
+            "CREATE VIEW b WITH (security_barrier = true) AS SELECT id, a FROM t WHERE id <> 2",
+            "CREATE VIEW f AS SELECT id, a FROM t WHERE a > 5",
+            "CREATE TABLE r (id INT PRIMARY KEY, a INT, who TEXT DEFAULT 'own')",
+            "INSERT INTO r VALUES (1, 1, 'own'), (2, 2, 'wr'), (3, 3, 'own')",
+            "CREATE TABLE log (id INT, what TEXT)",
+            "ALTER TABLE r OWNER TO own",
+            "ALTER TABLE r ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE r FORCE ROW LEVEL SECURITY",
+            "CREATE POLICY p ON r TO own USING (who = 'own')",
+            "CREATE POLICY q ON r TO wr USING (who = 'wr')",
+            "CREATE VIEW ro AS SELECT id, a FROM r",
+            "ALTER VIEW ro OWNER TO own",
+            "CREATE VIEW ri WITH (security_invoker = true) AS SELECT id, a, who FROM r",
+            "GRANT ALL ON t, r, log, c, b, f, ro, ri TO wr",
+        ],
+        &[
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "WITH w AS (INSERT INTO c VALUES (4, 1) RETURNING id, a) SELECT * FROM w", "4|1; SELECT 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "WITH w AS (INSERT INTO c VALUES (4, 70) RETURNING id) SELECT * FROM w",
+                "44000 new row violates check option for view \"c\"",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "WITH w AS (UPDATE c SET a = a + 1 WHERE id < 3 RETURNING id, a) SELECT * FROM w ORDER BY id", "1|11; 2|1; SELECT 2"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "WITH w AS (UPDATE c SET a = a + 45 RETURNING id) INSERT INTO log SELECT id, 'x' FROM w",
+                "44000 new row violates check option for view \"c\"",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "WITH w AS (UPDATE c SET a = 7 WHERE id = 1 RETURNING id, a) INSERT INTO log SELECT id, 'x' || a FROM w RETURNING *",
+                "1|x7; INSERT 0 1",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "WITH w AS (SELECT 5 AS k) INSERT INTO c SELECT k, k * 2 FROM w RETURNING id, a", "5|10; INSERT 0 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "WITH w AS (SELECT 5 AS k) INSERT INTO c SELECT k, k * 20 FROM w", "44000 new row violates check option for view \"c\""),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "WITH w AS (DELETE FROM log RETURNING id) UPDATE c SET a = 60 WHERE id = 1",
+                "44000 new row violates check option for view \"c\"",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "WITH w AS (INSERT INTO f VALUES (1, 6) ON CONFLICT (id) DO UPDATE SET a = excluded.a RETURNING id, a) SELECT * FROM w",
+                "1|6; SELECT 1",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "WITH w AS (INSERT INTO f VALUES (2, 6) ON CONFLICT (id) DO UPDATE SET a = excluded.a RETURNING id, a) SELECT * FROM w",
+                "55000 conflicting row is not visible through view \"f\"",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "WITH w AS (UPDATE b SET a = 100 / a RETURNING id, a) SELECT * FROM w ORDER BY id", "1|10; 3|3; SELECT 2"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "WITH w AS (UPDATE b SET a = 5 WHERE (SELECT 100 / b.a) > 3 RETURNING id, a) SELECT * FROM w ORDER BY id",
+                "1|5; SELECT 1",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "WITH w AS (DELETE FROM b WHERE 100 / a > 1 RETURNING id) SELECT * FROM w ORDER BY id", "1; 3; SELECT 2"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "WITH w AS (UPDATE ro SET a = 7 RETURNING id) UPDATE ri SET a = 8 RETURNING id, a", "2|8; UPDATE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "WITH w AS (UPDATE ri SET a = 7 RETURNING id) UPDATE ro SET a = 8 RETURNING id, a", "1|8; 3|8; UPDATE 2"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "WITH w AS (UPDATE ri SET a = 7 RETURNING id), x AS (UPDATE ro SET a = 8 RETURNING id) SELECT (SELECT count(*) FROM w), (SELECT count(*) FROM x)",
+                "1|2; SELECT 1",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "WITH w AS (UPDATE ri SET a = 7 RETURNING id), x AS (DELETE FROM ro RETURNING id) SELECT w.id, x.id FROM w, x ORDER BY 1, 2",
+                "2|1; 2|3; SELECT 2",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "WITH w AS (DELETE FROM ro RETURNING id) INSERT INTO ri SELECT id + 10, id, 'wr' FROM w RETURNING id, a, who",
+                "11|1|wr; 13|3|wr; INSERT 0 2",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "WITH w AS (DELETE FROM ro RETURNING id) INSERT INTO ri SELECT id + 10, id, 'own' FROM w",
+                "42501 new row violates row-level security policy for table \"r\"",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "WITH w AS (INSERT INTO ro VALUES (9, 9) RETURNING id) INSERT INTO log SELECT id, 'n' FROM w RETURNING *",
+                "9|n; INSERT 0 1",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "WITH w AS (UPDATE t SET a = 1 WHERE id = 1 RETURNING id) UPDATE c SET a = 2 WHERE id = 3 RETURNING id, a",
+                "3|2; UPDATE 1",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+        ],
+    )
+    .await;
+}
+
+/// A trigger of the table leaves a row, a policy refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_into_a_view_leaves_a_row_as_a_merge_into_its_table_does() {
+    check(
+        &[
+            "CREATE ROLE own LOGIN PASSWORD 'pw'",
+            "CREATE ROLE wr LOGIN PASSWORD 'pw'",
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT)",
+            "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+            "CREATE FUNCTION skip() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF old.id = 2 THEN RETURN NULL; END IF; IF tg_op = 'DELETE' THEN RETURN old; END IF; RETURN new; END $$",
+            "CREATE TRIGGER s BEFORE UPDATE OR DELETE ON t FOR EACH ROW EXECUTE FUNCTION skip()",
+            "CREATE VIEW v AS SELECT id AS k, a AS x FROM t",
+            "CREATE VIEW vv AS SELECT k, x FROM v WHERE k < 9",
+            "CREATE TABLE r (id INT PRIMARY KEY, a INT)",
+            "INSERT INTO r VALUES (1, 10), (2, 20), (3, 30)",
+            "ALTER TABLE r OWNER TO own",
+            "ALTER TABLE r ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE r FORCE ROW LEVEL SECURITY",
+            "CREATE POLICY s ON r FOR SELECT USING (true)",
+            "CREATE POLICY u ON r FOR UPDATE USING (id <> 2)",
+            "CREATE POLICY d ON r FOR DELETE USING (id <> 3)",
+            "CREATE VIEW rv AS SELECT id AS k, a AS x FROM r",
+            "ALTER VIEW rv OWNER TO own",
+            "CREATE TABLE s (n INT PRIMARY KEY, y INT)",
+            "INSERT INTO s VALUES (1, 1), (2, 2), (3, 3)",
+            "GRANT ALL ON v, vv, rv, s TO wr",
+        ],
+        &[
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "MERGE INTO v USING s ON n = k WHEN MATCHED THEN UPDATE SET x = y", "MERGE 2"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "MERGE INTO v USING s ON n = k WHEN MATCHED THEN UPDATE SET x = y RETURNING k, x", "1|1; 3|3; MERGE 2"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "MERGE INTO vv USING s ON n = k WHEN MATCHED AND n = 2 THEN DELETE WHEN MATCHED THEN UPDATE SET x = y RETURNING k, x",
+                "1|1; 3|3; MERGE 2",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "MERGE INTO v USING s ON n = k AND n < 2 WHEN NOT MATCHED BY SOURCE THEN DELETE", "MERGE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "MERGE INTO rv USING s ON n = k WHEN MATCHED THEN UPDATE SET x = y",
+                "42501 target row violates row-level security policy (USING expression) for table \"r\"",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "MERGE INTO rv USING s ON n = k AND n <> 2 WHEN MATCHED THEN UPDATE SET x = y", "MERGE 2"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "MERGE INTO rv USING s ON n = k WHEN MATCHED THEN DELETE",
+                "42501 target row violates row-level security policy (USING expression) for table \"r\"",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "MERGE INTO rv USING s ON n = k AND n < 3 WHEN MATCHED THEN DELETE RETURNING k", "1; 2; MERGE 2"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+        ],
+    )
+    .await;
+}
+
+/// `RETURNING WITH (OLD AS o, NEW AS n)`, of tables, views and a MERGE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_rows_a_write_returns_go_by_other_names() {
+    check(
+        &[
+            "CREATE ROLE wr LOGIN PASSWORD 'pw'",
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT)",
+            "INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')",
+            "CREATE VIEW v AS SELECT id AS k, a AS x FROM t",
+            "CREATE TABLE u (k INT PRIMARY KEY, w INT)",
+            "INSERT INTO u VALUES (1, 100), (4, 400)",
+            "CREATE TABLE old (id INT PRIMARY KEY, a INT)",
+            "INSERT INTO old VALUES (1, 5)",
+            "CREATE VIEW i AS SELECT id AS k, a AS x FROM t",
+            "CREATE FUNCTION itf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE t SET a = new.x WHERE id = old.k; RETURN new; END $$",
+            "CREATE TRIGGER i INSTEAD OF UPDATE ON i FOR EACH ROW EXECUTE FUNCTION itf()",
+            "GRANT ALL ON t, v, u, old, i TO wr",
+        ],
+        &[
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "UPDATE t SET a = a + 1 WHERE id < 3 RETURNING WITH (OLD AS o, NEW AS n) id, o.a, n.a, n.a - o.a AS more",
+                "1|10|11|1; 2|20|21|1; UPDATE 2",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE t SET a = a + 1 WHERE id = 1 RETURNING WITH (old AS o) o.a AS was, new.a AS now", "10|11; UPDATE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "UPDATE t SET a = a + 1 WHERE id = 1 RETURNING WITH (NEW AS n, OLD AS \"O x\") \"O x\".a AS was, n.a AS now, n.b || 'o.a' AS s",
+                "10|11|xo.a; UPDATE 1",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE t SET a = a + 1 WHERE id = 1 RETURNING WITH (OLD AS o) o.*", "1|10|x; UPDATE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "INSERT INTO t VALUES (7, 70, 'q') RETURNING WITH (OLD AS o, NEW AS n) o.id, n.id", "NULL|7; INSERT 0 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "INSERT INTO t VALUES (1, 70, 'q') ON CONFLICT (id) DO UPDATE SET a = excluded.a RETURNING WITH (OLD AS o, NEW AS n) o.a AS was, n.a AS now",
+                "10|70; INSERT 0 1",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "DELETE FROM t WHERE id = 2 RETURNING WITH (OLD AS o, NEW AS n) o.a, n.a", "20|NULL; DELETE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "UPDATE t SET a = w FROM u WHERE k = id RETURNING WITH (OLD AS o, NEW AS n) o.a AS was, n.a AS now, u.w",
+                "10|100|100; UPDATE 1",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "MERGE INTO t USING u ON k = id WHEN MATCHED THEN UPDATE SET a = w WHEN NOT MATCHED THEN INSERT VALUES (k, w, 'm') RETURNING WITH (OLD AS o, NEW AS n) merge_action(), o.a AS was, n.a AS now",
+                "INSERT|NULL|400; UPDATE|10|100; MERGE 2",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE v SET x = 5 WHERE k = 1 RETURNING WITH (OLD AS o, NEW AS n) k, o.x AS was, n.x AS now", "1|10|5; UPDATE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE v SET x = 5 WHERE k = 1 RETURNING old.x AS was, new.x AS now", "10|5; UPDATE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "DELETE FROM v WHERE k = 1 RETURNING WITH (OLD AS o) o.*", "1|10; DELETE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "WITH q AS (UPDATE t SET a = 1 WHERE id = 1 RETURNING WITH (OLD AS o) o.a AS was) SELECT * FROM q", "10; SELECT 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE t SET a = 5 WHERE id = 1 RETURNING WITH (OLD AS o) old.a", "42P01 missing FROM-clause entry for table \"old\""),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "UPDATE t SET a = 5 WHERE id = 1 RETURNING WITH (OLD AS o, OLD AS p) o.a",
+                "42601 OLD cannot be specified multiple times",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "UPDATE t SET a = 5 WHERE id = 1 RETURNING WITH (OLD AS o, NEW AS o) o.a",
+                "42712 table name \"o\" specified more than once",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE t SET a = 5 WHERE id = 1 RETURNING WITH (OLD AS t) t.a", "42712 table name \"t\" specified more than once"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE t SET a = 5 WHERE id = 1 RETURNING WITH (OLD o) o.a", "42601 syntax error at or near \"o\""),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE t SET a = 5 WHERE id = 1 RETURNING WITH (OLD AS o) o", "(1,10,x); UPDATE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "UPDATE old SET a = 6 RETURNING WITH (OLD AS o) o.a AS was, old.a AS now",
+                "0A000 the name \"o\" of a RETURNING list is not supported beside a relation called \"o\" or \"old\"",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE old SET a = 6 RETURNING old.a", "6; UPDATE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "UPDATE t SET a = a + 1 WHERE id = 1 RETURNING WITH (OLD AS o) (SELECT o.a + 1) AS s, (SELECT w FROM u WHERE k = o.id) AS w",
+                "11|100; UPDATE 1",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "UPDATE t SET a = a + 1 WHERE id = 1 RETURNING WITH (OLD AS o) (SELECT o.w FROM u o LIMIT 1) AS s",
+                "0A000 the name \"o\" of a RETURNING list is not supported beside a relation called \"o\" or \"old\"",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "DELETE FROM t WHERE id = 2 RETURNING WITH (OLD AS o, NEW AS n)", "42601 syntax error at or near \";\""),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE v SET x = 5 WHERE k = 1 RETURNING v", "(1,5); UPDATE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE v AS w SET x = 5 WHERE k = 1 RETURNING w, to_jsonb(w)", "(1,5)|{\"k\": 1, \"x\": 5}; UPDATE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "DELETE FROM v WHERE k = 1 RETURNING old, new", "(1,10)|NULL; DELETE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "INSERT INTO v VALUES (9, 90) RETURNING to_jsonb(v), old, new", "{\"k\": 9, \"x\": 90}|NULL|(9,90); INSERT 0 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE t SET a = 11 WHERE id = 1 RETURNING old, new, t", "(1,10,x)|(1,11,x)|(1,11,x); UPDATE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "INSERT INTO t VALUES (8, 80, 'r') RETURNING old IS NULL AS was, new", "t|(8,80,r); INSERT 0 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE i SET x = 7 WHERE k = 1 RETURNING i, old.x AS was", "(1,7)|10; UPDATE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "WITH q AS (UPDATE v SET x = 5 WHERE k = 1 RETURNING v AS r) SELECT r FROM q", "(1,5); SELECT 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+        ],
+    )
+    .await;
+}
+
+/// PostgreSQL has no `WHERE CURRENT OF` on a view, whatever the cursor reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_is_not_written_where_a_cursor_is() {
+    let refused = "0A000 WHERE CURRENT OF on a view is not implemented";
+    for (cursor, sql) in [
+        ("SELECT * FROM t", "UPDATE v SET x = 5 WHERE CURRENT OF c"),
+        ("SELECT * FROM v", "UPDATE v SET x = 5 WHERE CURRENT OF c RETURNING k"),
+        ("SELECT * FROM v", "DELETE FROM v WHERE CURRENT OF c"),
+        ("SELECT * FROM t", "UPDATE iv SET x = 7 WHERE CURRENT OF c"),
+    ] {
+        check(
+            &[
+                "CREATE TABLE t (id INT PRIMARY KEY, a INT)",
+                "INSERT INTO t VALUES (1, 10), (2, 20)",
+                "CREATE VIEW v AS SELECT id AS k, a AS x FROM t",
+                "CREATE VIEW iv AS SELECT id AS k, a AS x FROM t",
+                "CREATE FUNCTION itf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN new; END'",
+                "CREATE TRIGGER i INSTEAD OF UPDATE ON iv FOR EACH ROW EXECUTE FUNCTION itf()",
+            ],
+            &[
+                ("", "BEGIN", "BEGIN"),
+                ("", &format!("DECLARE c CURSOR FOR {cursor}"), "DECLARE CURSOR"),
+                ("", sql, refused),
+                ("", "ROLLBACK", "ROLLBACK"),
+                ("", "SELECT id, a FROM t ORDER BY id", "1|10; 2|20; SELECT 2"),
+            ],
+        )
+        .await;
+    }
+}
+
+/// The view has a default of its own for what the query does not give.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_with_two_columns_of_one_name_fills_a_view() {
+    check(
+        &[
+            "CREATE TABLE s (id INT, w INT)",
+            "INSERT INTO s VALUES (1, 10), (2, 20)",
+            "CREATE TABLE t (id INT, a INT, b TEXT, c TEXT DEFAULT 'tc')",
+            "CREATE VIEW v AS SELECT id AS k, a AS x, b, c FROM t",
+            "ALTER VIEW v ALTER b SET DEFAULT 'vb'",
+        ],
+        &[
+            ("", "INSERT INTO v (k, x) SELECT id, id FROM s RETURNING *", "1|1|vb|tc; 2|2|vb|tc; INSERT 0 2"),
+            ("", "INSERT INTO v SELECT count(*), count(*) FROM s", "INSERT 0 1"),
+            ("", "INSERT INTO v (k, x) SELECT w, w FROM s ORDER BY id DESC LIMIT 1", "INSERT 0 1"),
+            ("", "INSERT INTO v (x, k, c) SELECT i.id, j.id, 'z' FROM s i JOIN s j ON i.id < j.id", "INSERT 0 1"),
+            ("", "INSERT INTO v (k, x) SELECT id, id, id FROM s", "42601 INSERT has more expressions than target columns"),
+            ("", "INSERT INTO v (k) SELECT id, id FROM s", "42601 INSERT has more expressions than target columns"),
+            ("", "SELECT * FROM t ORDER BY id, a, b, c", "1|1|vb|tc; 2|1|vb|z; 2|2|vb|tc; 2|2|vb|tc; 20|20|vb|tc; SELECT 5"),
+        ],
+    )
+    .await;
+}
+
+/// A view's column has the length and the precision of the table's it shows, one
+/// that is computed has none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_triggers_new_row_fits_the_columns_of_the_view() {
+    check(
+        &[
+            "CREATE TABLE t (id INT PRIMARY KEY, n NUMERIC(5,2), v VARCHAR(3), c CHAR(4), ts TIMESTAMP(0), g NUMERIC, b BIT(4), z TIME(0) WITH TIME ZONE)",
+            "INSERT INTO t VALUES (1, 1.5, 'abc', 'ab', '2024-01-01 10:00:00', 1.234, B'1010')",
+            "CREATE VIEW low AS SELECT id, n, v, c, ts, g, b, z FROM t",
+            "CREATE VIEW v AS SELECT id, n AS m, v, c, ts, g, b, n + 1 AS n1, '' AS seen, z FROM low",
+            "CREATE FUNCTION itf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN new.seen := coalesce(new.m::text, '-') || ' ' || coalesce(new.v, '-') || ' ' || coalesce(new.g::text, '-'); RETURN new; END $$",
+            "CREATE TRIGGER tr INSTEAD OF INSERT OR UPDATE ON v FOR EACH ROW EXECUTE FUNCTION itf()",
+        ],
+        &[
+            (
+                "",
+                "INSERT INTO v (id, m, g, n1) VALUES (2, 1.23456, 1.23456, 1.23456) RETURNING m, g, n1, seen",
+                "1.23|1.23456|1.23456|1.23 - 1.23456; INSERT 0 1",
+            ),
+            ("", "INSERT INTO v (id, m) SELECT id, 2.345 FROM t RETURNING m, seen", "2.35|2.35 - -; INSERT 0 1"),
+            ("", "INSERT INTO v (id, v) VALUES (2, 'abc   ') RETURNING v, seen", "abc|- abc -; INSERT 0 1"),
+            ("", "INSERT INTO v (id, v) VALUES (2, 'abcd')", "22001 value too long for type character varying(3)"),
+            ("", "INSERT INTO v (id, c) VALUES (2, 'abcde')", "22001 value too long for type character(4)"),
+            ("", "INSERT INTO v (id, m) VALUES (2, 12345.6)", "22003 numeric field overflow"),
+            ("", "INSERT INTO v (id, ts) VALUES (2, '2024-01-01 10:00:00.7') RETURNING ts", "2024-01-01 10:00:01; INSERT 0 1"),
+            ("", "INSERT INTO v (id, z) VALUES (2, '10:00:00.7+02') RETURNING z", "10:00:01+02; INSERT 0 1"),
+            ("", "INSERT INTO v (id, b) VALUES (2, B'101')", "22026 bit string length 3 does not match type bit(4)"),
+            ("", "UPDATE v SET m = 9.999, n1 = 9.999 RETURNING m, n1, v, seen", "10.00|9.999|abc|10.00 abc 1.234; UPDATE 1"),
+            ("", "UPDATE v SET v = 'abcd'", "22001 value too long for type character varying(3)"),
+            ("", "UPDATE v SET m = 1000", "22003 numeric field overflow"),
+            ("", "ALTER VIEW v ALTER COLUMN m SET DEFAULT 7.777", "ALTER VIEW"),
+            ("", "INSERT INTO v (id) VALUES (9) RETURNING m, seen", "7.78|7.78 - -; INSERT 0 1"),
+        ],
+    )
+    .await;
+}
+
+/// A view is planned as what it reads, which stands under it here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explain_names_the_table_under_a_view() {
+    let index_use = "Index use: decided as the scan runs, from the filter and the indexes' state";
+    let of_view = format!("Subquery Scan on v;   Filter: (k = 5);   {index_use};   Scan on t;     Filter: (a > 2);     {index_use}");
+    let of_update = format!(
+        "Update on t;   Subquery Scan on v;     Filter: (k = 5);     {index_use};     Scan on t;       Filter: (a > 2);       {index_use}"
+    );
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT)",
+        "INSERT INTO t VALUES (5, 5)",
+        "CREATE VIEW v AS SELECT id AS k, a FROM t WHERE a > 2",
+        "CREATE VIEW vv AS SELECT k FROM v",
+    ] {
+        said(&db, &mut s, sql).await;
+    }
+    // (The rows of what is no SELECT are sorted by `said`: as a set here.)
+    let set = |text: &str| {
+        let mut lines: Vec<String> = text.split(";").map(|l| l.trim().to_string()).collect();
+        lines.sort();
+        lines
+    };
+    for (sql, lines) in [
+        ("EXPLAIN SELECT * FROM v WHERE k = 5", of_view.as_str()),
+        ("EXPLAIN UPDATE v SET a = 5 WHERE k = 5", of_update.as_str()),
+        ("EXPLAIN INSERT INTO vv VALUES (1)", "Insert on t; Values"),
+        ("EXPLAIN WITH v AS (SELECT 1 AS k) SELECT k FROM v", "Materialize each CTE first, in order, as a relation; Scan on v"),
+    ] {
+        assert_eq!(set(&said(&db, &mut s, sql).await), set(&format!("{lines}; EXPLAIN")), "{sql}");
+    }
+    let over = said(&db, &mut s, "EXPLAIN SELECT * FROM vv").await;
+    assert!(over.contains("Subquery Scan on vv") && over.contains("Subquery Scan on v;") && over.contains("Scan on t"), "{over}");
+    let json = said(&db, &mut s, "EXPLAIN (FORMAT JSON) SELECT * FROM v").await;
+    assert!(json.contains("\"Relation Name\": \"t\"") && json.contains("\"Alias\": \"v\""), "{json}");
+}
+
 /// What PostgreSQL does and this engine refuses, each leaving its rows as
 /// they were.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1069,12 +1640,7 @@ async fn writes_that_cannot_be_held_to_their_view_are_refused() {
         ok(&db, &mut s, sql).await;
     }
     for sql in [
-        "WITH w AS (INSERT INTO c VALUES (3, 1) RETURNING id) SELECT * FROM w",
         "WITH w AS (DELETE FROM g RETURNING a) SELECT * FROM w",
-        "UPDATE b SET a = 1 WHERE 10 / (SELECT u.a FROM t u WHERE u.id = b.id) > 0",
-        // Two writers in one statement, in either order.
-        "WITH w AS (UPDATE ro SET a = 7 WHERE id = 1 RETURNING id) UPDATE ri SET a = 8 WHERE id = 2",
-        "WITH w AS (UPDATE ri SET a = 7 WHERE id = 1 RETURNING id) UPDATE ro SET a = 8 WHERE id = 2",
     ] {
         let got = said(&db, &mut s, sql).await;
         assert!(got.starts_with("0A000 "), "{sql}: {got}");

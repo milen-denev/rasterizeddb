@@ -216,6 +216,8 @@ mod policy_rules_tests;
 mod policy_paths_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod view_write_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
+mod held_rows_tests;
 #[cfg(test)]
 mod plpgsql_foreach_tests;
 #[cfg(test)]
@@ -2021,6 +2023,11 @@ fn catalogue_guard(state: &SessionState, stmt: &str) -> Option<(&'static str, St
 /// [`session_values::with_user`], for `rql::read_as`.
 pub(crate) fn with_user(sql: &str, user: &str) -> Option<String> {
     session_values::with_user(sql, user)
+}
+
+/// [`session_values::names_any`], for `rql::table_defaults`.
+pub(crate) fn names_session_values(sql: &str) -> bool {
+    session_values::names_any(sql)
 }
 
 /// `query`, one a view or a function's body brings into a statement, with
@@ -5723,6 +5730,8 @@ where
             None => {
                 let signal = long_text_signal(state, info.sql.len());
                 let query = cursors::query_of(&info.sql);
+                let rows = returned_rows(database, query);
+                let query = rows.as_deref().unwrap_or(query);
                 let through_view = Box::pin(view_writes::described(database, query)).await;
                 let query = through_view.as_deref().unwrap_or(query);
                 match reading(signal, || param_infer::infer_where_placed(database, query, &[])) {
@@ -6008,6 +6017,10 @@ where
         let domain_free = match crate::core::rql::domains::rewrite(database, read, state.current_tx()).await {
             Ok(Some(text)) => std::borrow::Cow::Owned(text),
             _ => std::borrow::Cow::Borrowed(read),
+        };
+        let domain_free = match returned_rows(database, &domain_free) {
+            Some(text) => std::borrow::Cow::Owned(text),
+            None => domain_free,
         };
         // A write of a view, whose table has the columns' types.
         let through_view = Box::pin(view_writes::described(database, &domain_free)).await;
@@ -6472,7 +6485,7 @@ async fn hold_locks(
         let text = temp_tables::rewrite(&state.temp_tables, &text).unwrap_or(text);
         // A partitioned parent holds no rows to lock.
         let of_parent = lock_set::relation_references(&text).first().is_some_and(|r| database.declared_partitions.contains(&r.name));
-        let held = match Box::pin(held_to_policies(database, state, &text, &[], None, !of_parent, tx, source)).await? {
+        let held = match Box::pin(held_to_policies(database, state, &text, &[], &[], !of_parent, tx, source)).await? {
             Ok(applied) => applied.text,
             Err(e) => return Ok(Err(e)),
         };
@@ -6506,7 +6519,7 @@ async fn held_to_policies(
     state: &mut SessionState,
     stmt: &str,
     locked: &[(String, String)],
-    writer: Option<&crate::core::rql::policies::Writer>,
+    writers: &[crate::core::rql::policies::Writer],
     expand: bool,
     tx: &mut OwnedStatementTx<'_>,
     source: &mut Option<crate::core::mvcc::Visibility>,
@@ -6516,7 +6529,7 @@ async fn held_to_policies(
     // A superuser's statement comes here for the views it reads, which their
     // owners' policies hold.
     let actor = policies::Actor { role: &role, superuser: !policy_paths::held_role(state) };
-    let context = match policies::written_context(database, stmt, &actor, writer, state.current_tx()).await {
+    let context = match policies::written_context(database, stmt, &actor, writers, state.current_tx()).await {
         Ok(Some(mut context)) => {
             context.locks_read = state.locks_read;
             context
@@ -8131,6 +8144,7 @@ async fn describe_query_text(
     let flat = crate::core::rql::literal_spellings::rewrite(&flat).ok().flatten().unwrap_or(flat);
     // A quoted name's spaces, as `rewrite_statement_text` stores them.
     let flat = crate::core::sql_scan::spaced_identifiers(&flat).unwrap_or(flat);
+    let flat = crate::core::rql::returning_rows::renamed(&flat, &|table, column| has_column(database, table, column)).ok().flatten().unwrap_or(flat);
     let flat = crate::core::rql::case_marks::rewrite_in(database, &flat).ok().flatten().unwrap_or(flat);
     let flat = crate::core::rql::alias_marks::rewrite_in(database, &flat).unwrap_or(flat);
     let flat = crate::core::tokenizer::pagination::constant_page_counts(&flat).ok().flatten().unwrap_or(flat);
@@ -8311,6 +8325,9 @@ async fn describe_query_text(
     // A write of a view, as the one of its table that is run.
     let through_view = Box::pin(view_writes::described(database, stmt)).await;
     let stmt = through_view.as_deref().unwrap_or(stmt);
+    // One that returns the rows by `old` and `new`, as a query of its table.
+    let of_rows = crate::core::rql::returning_rows::described(stmt);
+    let stmt = of_rows.as_deref().unwrap_or(stmt);
     let mut expanded_views;
     let stmt = match crate::core::rql::views::expand(database, stmt, None, Default::default()).await {
         Ok(Some(text)) => {
@@ -13307,6 +13324,19 @@ where
     }
 }
 
+/// Whether the table `table` has a column of that name; `None` for what is no
+/// table here.
+fn has_column(database: &Database, table: &str, column: &str) -> Option<bool> {
+    let view = database.schema_view(table)?;
+    Some(view.schema().fields.iter().any(|f| !f.is_deleted && f.name == column))
+}
+
+/// `sql` with the names it gives the rows it returns put back to `old` and
+/// `new`, for one who asks only for types.
+fn returned_rows(database: &Database, sql: &str) -> Option<String> {
+    crate::core::rql::returning_rows::renamed(sql, &|table, column| has_column(database, table, column)).ok().flatten()
+}
+
 /// The rewrites every statement's text gets before anything parses it, in the
 /// order they have to run, or the code and message it is refused with.
 ///
@@ -13357,6 +13387,11 @@ pub(crate) fn rewrite_statement_text<'a>(
     // downstream takes whole (`sql_scan::spaced_identifiers`). Such a column
     // was refused at CREATE TABLE, because those readers cut it at the space.
     if let Some(text) = crate::core::sql_scan::spaced_identifiers(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `RETURNING WITH (OLD AS o) o.a` as `RETURNING old.a`
+    // (`rql::returning_rows`).
+    if let Some(text) = crate::core::rql::returning_rows::renamed(&stmt, &|table, column| has_column(database, table, column))? {
         stmt = Cow::Owned(text);
     }
     // `SELECT id AS "a", n AS "A"`: two names every reader below takes for
@@ -15237,6 +15272,11 @@ where
             Ok(None) => stmt,
             Ok(Some(text)) => {
                 crate::core::rql::prepared::note_rewritten();
+                if !view_locks::may_lock(stmt)
+                    && let Some(message) = view_locks::several_in_a_view(&text)
+                {
+                    return fail_statement(state, stream, "0A000", message).await;
+                }
                 // A function a view's query calls is put in here: the view's
                 // text is new to this statement, and its calls were not there
                 // when the statement's own were put in. EXECUTE is asked of
@@ -15328,7 +15368,7 @@ where
         })
         && !crate::core::rql::lock_set::relation_references(stmt).iter().any(|r| r.is_written())
     {
-        match Box::pin(held_to_policies(database, state, stmt, &locked, None, false, &mut owned_tx, &mut source)).await? {
+        match Box::pin(held_to_policies(database, state, stmt, &locked, &[], false, &mut owned_tx, &mut source)).await? {
             Ok(applied) => {
                 held_already = true;
                 match applied.text {
@@ -15441,7 +15481,7 @@ where
     let mut rls_checks: Vec<crate::core::rql::policies::RowChecks> = Vec::new();
     let mut policy_names = std::collections::HashSet::new();
     let mut policy_reads = std::collections::HashSet::new();
-    let writer = through.as_ref().and_then(|t| t.writer.as_ref());
+    let writers = through.as_ref().map(|t| t.writers()).unwrap_or_default();
     let mut of_no_partition = false;
     let stmt = if !held_already && (role_scoped || through.is_some() || crate::core::rql::view_marks::may_be_in(stmt)) {
         // A write still naming a partitioned parent reaches no partition: it
@@ -15452,7 +15492,7 @@ where
                 .iter()
                 .find(|r| r.is_written())
                 .is_some_and(|r| database.declared_partitions.contains(&r.name));
-        match Box::pin(held_to_policies(database, state, stmt, &locked, writer, !of_no_partition && !reads_later, &mut owned_tx, &mut source)).await? {
+        match Box::pin(held_to_policies(database, state, stmt, &locked, &writers, !of_no_partition && !reads_later, &mut owned_tx, &mut source)).await? {
             Ok(applied) => {
                 if !of_no_partition {
                     rls_checks = applied.checks;
@@ -15474,7 +15514,26 @@ where
         stmt
     };
     if let Some(through) = through.as_ref().filter(|_| !of_no_partition) {
-        view_writes::with_checks(through, stmt, &mut rls_checks);
+        if let Err((code, message)) = view_writes::with_checks(database, through, stmt, &mut rls_checks) {
+            return fail_statement(state, stream, code, &message).await;
+        }
+    }
+    // A `RETURNING` that names the row as it was: written a row at a time,
+    // with nothing asked of it.
+    if !of_no_partition {
+        for (part, table) in crate::core::rql::returning_rows::asked(stmt) {
+            if !rls_checks.iter().any(|check| check.part == part) {
+                rls_checks.push(crate::core::rql::policies::RowChecks {
+                    part,
+                    table,
+                    new: crate::core::rql::held_rows::UNHELD.to_string(),
+                    conflict: None,
+                    views: Vec::new(),
+                    shown: Vec::new(),
+                    rows: None,
+                });
+            }
+        }
     }
     if !rls_checks.is_empty() {
         let hidden = take_temporaries(state, &policy_names);

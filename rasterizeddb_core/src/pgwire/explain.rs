@@ -22,7 +22,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::policy_paths::run_client_statement;
 use super::trigger_exec::query_as_caller;
-use super::{SessionState, fail_statement, send_command_complete, send_message, sqlstate_for};
+use super::{SessionState, TxId, fail_statement, send_command_complete, send_message, sqlstate_for};
 use crate::core::database::Database;
 use crate::core::db_type::DbType;
 use crate::core::rql::join::find_keyword;
@@ -438,6 +438,80 @@ fn plan_lines_with(statement: &str, planned: Option<&crate::core::rql::join::Joi
     lines
 }
 
+/// What a line of a plan that reads a view begins with. Under it stands what
+/// the view reads.
+const VIEW_SCAN: &str = "Subquery Scan on ";
+
+/// How deep the views under a view are shown.
+const VIEWS_SHOWN: usize = 16;
+
+/// `lines`, the plan of `statement`, with the plan of each view's query under
+/// the scan of the view, and a write of a view as one of the table it goes to.
+/// `hidden` are names that are no view's here (a temporary table's).
+///
+/// Boxed: a view may read another.
+fn with_views<'a>(
+    database: &'a Arc<Database>,
+    statement: &'a str,
+    lines: Vec<String>,
+    hidden: &'a [String],
+    tx: Option<TxId>,
+    depth: usize,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<String>> + Send + 'a>> {
+    use crate::core::rql::views::{self, ViewKind};
+    Box::pin(async move {
+        let named = |line: &str, start: &str| line.trim_start().strip_prefix(start).map(|r| r.split(' ').next().unwrap_or(r).to_string());
+        if depth >= VIEWS_SHOWN || !lines.iter().any(|l| named(l, "Scan on ").is_some_and(|name| database.views.contains(&name))) {
+            return lines;
+        }
+        let items = views::cte_names(statement);
+        let mut out = Vec::with_capacity(lines.len());
+        let mut at = 0;
+        while at < lines.len() {
+            let line = &lines[at];
+            at += 1;
+            let view = match named(line, "Scan on ").filter(|name| !items.contains(name) && !hidden.contains(name)) {
+                Some(name) if database.views.contains(&name) => views::lookup(database, &name, tx).await.ok().flatten(),
+                _ => None,
+            };
+            let Some(view) = view.filter(|v| v.kind == ViewKind::View) else {
+                out.push(line.clone());
+                continue;
+            };
+            let indent = line.len() - line.trim_start().len();
+            out.push(format!("{}{VIEW_SCAN}{}", &line[..indent], &line[indent + "Scan on ".len()..]));
+            // What is said of the scan, before what it reads.
+            while at < lines.len() && lines[at].len() - lines[at].trim_start().len() > indent {
+                out.push(lines[at].clone());
+                at += 1;
+            }
+            let query = views::as_read(database, &view.definition, tx).await.unwrap_or_else(|_| view.definition.clone());
+            let under = with_views(database, &query, plan_lines_with(&query, None), &[], tx, depth + 1).await;
+            out.extend(under.into_iter().map(|line| format!("{}  {line}", " ".repeat(indent))));
+        }
+        out
+    })
+}
+
+/// The table a write of the view `name` goes to; `None` for no view, or for a
+/// write that triggers of a view do.
+async fn table_written(database: &Arc<Database>, name: &str, event: crate::core::rql::triggers::Event, tx: Option<TxId>) -> Option<String> {
+    use super::view_writes;
+    let mut name = name.to_string();
+    for _ in 0..VIEWS_SHOWN {
+        let view = match database.views.contains(&name) {
+            true => crate::core::rql::views::lookup(database, &name, tx).await.ok()?,
+            false => None,
+        };
+        let Some(view) = view else { return Some(name) };
+        if view_writes::done_instead(database, &name, tx).await.ok()?.contains(&event) {
+            return None;
+        }
+        name = Box::pin(view_writes::target(database, &view, None, tx)).await.ok()?.ok()?.0.relation;
+    }
+    None
+}
+
 /// A plan's step, for the formats a program reads.
 #[derive(Debug, Default, PartialEq)]
 struct Node {
@@ -509,6 +583,9 @@ fn read_line(line: &str) -> Line {
     }
     if let Some(count) = line.strip_prefix("Limit: ") {
         return Line::Node(Node::new("Limit").with("Limit", count));
+    }
+    if let Some(view) = line.strip_prefix(VIEW_SCAN) {
+        return Line::Node(Node::new("Subquery Scan").with("Alias", view.rsplit_once(' ').map_or(view, |(_, label)| label)));
     }
     if let Some(relation) = line.strip_prefix("Scan on ") {
         return Line::Node(Node::new("Scan").relation(relation));
@@ -582,8 +659,9 @@ fn settle(node: &mut Node) {
     node.inputs.iter_mut().for_each(settle);
 }
 
-/// Puts the rows of each scan's table on it.
-async fn count_rows(database: &Arc<Database>, root: &mut Node) {
+/// Puts the rows of each scan's table on it; of one that a view reads only
+/// with `views`.
+async fn count_rows(database: &Arc<Database>, root: &mut Node, views: bool) {
     let mut left = vec![root];
     while let Some(node) = left.pop() {
         let table = node.about.iter().find_map(|(name, value)| match value {
@@ -602,7 +680,9 @@ async fn count_rows(database: &Arc<Database>, root: &mut Node) {
             let grouped = crate::core::rql::catalog_views::grouped_rows(database, &table).await.max(0) as u64;
             node.about.push(("Plan Rows", Value::Number(rows.saturating_add(grouped))));
         }
-        left.extend(node.inputs.iter_mut());
+        if views || node.about.first().is_none_or(|(_, kind)| *kind != Value::Text("Subquery Scan".to_string())) {
+            left.extend(node.inputs.iter_mut());
+        }
     }
 }
 
@@ -829,6 +909,20 @@ where
         None
     };
     let mut lines = plan_lines_with(&explain.statement, planned.as_ref());
+    if database.has_table(crate::core::rql::views::VIEW_TABLE) {
+        use crate::core::rql::triggers::Event;
+        let hidden: Vec<String> = state.temp_tables.iter().map(|t| t.name.clone()).collect();
+        let tx = state.current_tx();
+        for (start, event) in [("Insert on ", Event::Insert), ("Update on ", Event::Update), ("Delete on ", Event::Delete)] {
+            if let Some(name) = lines.first().and_then(|l| l.strip_prefix(start)).filter(|name| !hidden.iter().any(|h| h == name))
+                && database.views.contains(name)
+                && let Some(table) = table_written(database, name, event, tx).await
+            {
+                lines[0] = format!("{start}{table}");
+            }
+        }
+        lines = with_views(database, &explain.statement, lines, &hidden, tx, 0).await;
+    }
     let mut plan = None;
     if explain.format != Format::Text {
         let mut root = plan_tree(&lines);
@@ -838,7 +932,7 @@ where
                 .await
                 .is_none()
         {
-            count_rows(database, &mut root).await;
+            count_rows(database, &mut root, state.principal.may_administer()).await;
         }
         plan = Some(root);
     }

@@ -30,7 +30,7 @@ use crate::core::row::schema::{SchemaField, TableSchema};
 mod objects;
 mod relations;
 
-pub(crate) use objects::{Described, ProcRow, UserTypes, trigger_definition, typed_columns, view_columns};
+pub(crate) use objects::{Described, ProcRow, UserTypes, trigger_definition, typed_columns, view_columns, view_columns_in};
 pub(crate) use relations::{information_schema_names, names as tool_relations};
 
 /// `pg_catalog`'s oid.

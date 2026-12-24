@@ -169,8 +169,8 @@ pub(crate) struct Kept {
     /// value.
     values: Vec<(String, String, String)>,
     /// The columns whose default the role was found to be allowed, and that
-    /// default.
-    allowed: Vec<(String, String)>,
+    /// default, with its queries where a policy holds one ([`Held::As`]).
+    allowed: Vec<(String, String, Option<String>)>,
 }
 
 impl Kept {
@@ -203,11 +203,15 @@ pub(crate) fn value<'a>(
         if let Some((_, _, literal)) = kept.values.iter().find(|(column, of, _)| *column == default.column && of == text) {
             return Ok(literal.clone());
         }
-        if !kept.allowed.iter().any(|(column, of)| *column == default.column && of == text) {
-            allowed(database, default, tx).await?;
-            kept.allowed.push((default.column.clone(), text.to_string()));
-        }
-        let (literal, same) = compute(database, target, &kept.tables, default, field, tx).await?;
+        let held = match kept.allowed.iter().find(|(column, of, _)| *column == default.column && of == text) {
+            Some((_, _, held)) => held.clone(),
+            None => {
+                let held = held_to_policies(database, default, tx).await?;
+                kept.allowed.push((default.column.clone(), text.to_string(), held.clone()));
+                held
+            }
+        };
+        let (literal, same) = compute(database, target, &kept.tables, default, held, field, tx).await?;
         if same {
             kept.values.push((default.column.clone(), text.to_string(), literal.clone()));
         }
@@ -216,20 +220,27 @@ pub(crate) fn value<'a>(
 }
 
 /// Runs the queries of `default`: its value, and whether it is the same for
-/// every row of the statement.
+/// every row of the statement. `held` are those queries where a policy holds
+/// one ([`held_to_policies`]).
 async fn compute(
     database: &Arc<Database>,
     target: &str,
     beside: &[String],
     default: &ColumnDefault,
+    held: Option<String>,
     field: &SchemaField,
     tx: TxId,
 ) -> Result<(String, bool), String> {
     // Its own snapshot, as each query of a function takes one: the rows this
     // statement has written so far are in it.
     super::statement_snapshot::apart(async move {
-        let expression = default.current(database.id)?;
-        let query = with_views(database, format!("SELECT ({})", expression.trim()), tx).await?;
+        let query = match held {
+            Some(held) => held,
+            None => {
+                let expression = default.current(database.id)?;
+                with_views(database, format!("SELECT ({})", expression.trim()), tx).await?
+            }
+        };
         answerable(database, query.strip_prefix("SELECT ").unwrap_or(&query))?;
         let same = same_for_every_row(database, target, beside, default, &query);
         let constant = super::executor::substitute_in_subqueries(&query, database, tx)
@@ -294,32 +305,57 @@ fn as_written(literal: String, db_type: &DbType) -> String {
 
 /// Holds the role that writes to what the function of `default` needs, as a
 /// query calling it is held: EXECUTE, and the privileges of what it reads, a
-/// `SECURITY DEFINER` one with its owner's.
+/// `SECURITY DEFINER` one with its owner's. For one who runs `default` as it
+/// is stored: refused where a policy holds what it reads.
 pub(crate) fn allowed<'a>(
     database: &'a Arc<Database>,
     default: &'a ColumnDefault,
     tx: TxId,
 ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+    Box::pin(async move {
+        match held_to_policies(database, default, tx).await? {
+            None => Ok(()),
+            Some(_) => Err(unheld(default)),
+        }
+    })
+}
+
+/// [`allowed`], and the queries of `default` with the policies of what they
+/// read in them; `None` where none holds the role.
+fn held_to_policies<'a>(
+    database: &'a Arc<Database>,
+    default: &'a ColumnDefault,
+    tx: TxId,
+) -> Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + 'a>> {
     // A read of the engine's own: not the statement's snapshot.
     Box::pin(super::statement_snapshot::apart(may_use(database, default, tx)))
 }
 
-async fn may_use(database: &Arc<Database>, default: &ColumnDefault, tx: TxId) -> Result<(), String> {
+/// Why the value of `default` cannot be worked out here.
+fn unheld(default: &ColumnDefault) -> String {
+    format!(
+        "0A000: the DEFAULT of column \"{}\" calls a function that reads a table with row security, which is not \
+         supported here: write the column's value",
+        default.column
+    )
+}
+
+async fn may_use(database: &Arc<Database>, default: &ColumnDefault, tx: TxId) -> Result<Option<String>, String> {
     use super::functions;
     use crate::pgwire::privilege_statements;
-    let Some((role, superuser)) = crate::core::ledger_hooks::session() else { return Ok(()) };
+    let Some((role, superuser)) = crate::core::ledger_hooks::session() else { return Ok(None) };
     let tx = in_block(tx);
     // A superuser may call and read anything. What a view reads, and a
     // `SECURITY DEFINER` function, is held to its owner's policies all the same.
     if superuser {
         let rows = super::privileges::load_shared(database, tx).await.map_err(|e| said(super::privileges::unreadable("privilege", &e)))?;
         if !rows.iter().any(|r| r.privilege == super::policies::RLS) {
-            return Ok(());
+            return Ok(None);
         }
     }
     let asked = (!superuser).then_some(role.as_str());
     let written = default.written.as_deref().unwrap_or(&default.expression);
-    let mut text = crate::core::sql_scan::fold_core_statement(&format!("SELECT {written}")).into_owned();
+    let mut text = crate::core::sql_scan::fold_core_statement(&format!("SELECT ({})", written.trim())).into_owned();
     if let Some(put_in) = functions::inline_calls(database, &text, tx, asked, true).await.map_err(said)? {
         text = put_in;
     }
@@ -332,23 +368,29 @@ async fn may_use(database: &Arc<Database>, default: &ColumnDefault, tx: TxId) ->
     if let Some(refusal) = privilege_statements::definer_refusal_of(database, asked, tx, &text).await {
         return Err(said(refusal));
     }
-    let held = is_held(database, Who { role: role.clone(), superuser }, &text, tx).await?;
-    if held {
-        return Err(format!(
-            "0A000: the DEFAULT of column \"{}\" calls a function that reads a table with row security for role \
-             \"{role}\", which is not supported: write the column's value",
-            default.column
-        ));
+    match held_text(database, Who { role: role.clone(), superuser }, &text, tx).await? {
+        Held::No => Ok(None),
+        Held::As(text) => Ok(Some(text)),
+        Held::Unknown => Err(unheld(default)),
     }
-    Ok(())
 }
 
-/// Whether a policy holds a role on a table that `text`, which runs as `who`,
-/// reads: `who` itself, or the owner of a view or a function in it. `who` is
-/// asked for the functions a view calls, which are the reader's to be allowed,
-/// and each owner for what a function of its own calls; for what `text` names
-/// itself they were asked before.
-async fn is_held(database: &Arc<Database>, who: Who, text: &str, tx: Option<TxId>) -> Result<bool, String> {
+/// What the policies make of the queries of a default.
+enum Held {
+    /// None holds the role on what they read.
+    No,
+    /// The queries with the policies in them.
+    As(String),
+    /// What they read, or what a policy asks, cannot be told here.
+    Unknown,
+}
+
+/// `text`, which runs as `who`, with the policies in it that hold a role on a
+/// table it reads: `who` itself, or the owner of a view or a function in it.
+/// `who` is asked for the functions a view calls, which are the reader's to be
+/// allowed, and each owner for what a function of its own calls; for what
+/// `text` names itself they were asked before.
+async fn held_text(database: &Arc<Database>, who: Who, text: &str, tx: Option<TxId>) -> Result<Held, String> {
     use super::{functions, policies, read_as, views};
     let marks = super::view_marks::Marks::new(database);
     let reader = read_as::Reader { who: who.clone(), apart: false };
@@ -360,7 +402,7 @@ async fn is_held(database: &Arc<Database>, who: Who, text: &str, tx: Option<TxId
         Ok(None) => {}
         Ok(Some(inlined)) => text = inlined,
         // What that function reads is not known here.
-        Err(("0A000", _)) => return Ok(true),
+        Err(("0A000", _)) => return Ok(Held::Unknown),
         Err(refusal) => return Err(said(refusal)),
     }
     let options = views::ExpandOptions { marks: Some(&marks), bare_for: Some(&who), ..Default::default() };
@@ -368,14 +410,27 @@ async fn is_held(database: &Arc<Database>, who: Who, text: &str, tx: Option<TxId
         let bodies = read_as::Bodies { callers: true, ask: read_as::Ask::Each, ..bodies };
         text = match functions::inline_calls_as(database, &expanded, tx, asked, &bodies).await {
             Ok(inlined) => inlined.unwrap_or(expanded),
-            Err(("0A000", _)) => return Ok(true),
+            Err(("0A000", _)) => return Ok(Held::Unknown),
             Err(refusal) => return Err(said(refusal)),
         };
     }
     // A body's `TABLE t` as the SELECT it is.
     let read = crate::core::sql_scan::statement_shorthands(&text);
     let actor = policies::Actor { role: &who.role, superuser: who.superuser };
-    Ok(policies::context(database, &read, &actor, tx).await.map_err(said)?.is_some())
+    let Some(context) = policies::context(database, &read, &actor, tx).await.map_err(said)? else { return Ok(Held::No) };
+    let as_user = |text: &str| crate::pgwire::with_user(text, &who.role);
+    let substitute = |pred: &str| {
+        let named = as_user(&format!("SELECT {pred}"));
+        named.and_then(|text| text.strip_prefix("SELECT ").map(str::to_string)).unwrap_or_else(|| pred.to_string())
+    };
+    let applied = policies::rewrite(&context, &read, &actor, &substitute).map_err(said)?;
+    let Some(held) = applied.text else { return Ok(Held::No) };
+    // New text: the rewrites every statement's text gets.
+    let held = crate::pgwire::rewrite_statement_text(database, &held).map_err(said)?.into_owned();
+    let held = policies::comma_joins(&held, &read).map_err(|e| format!("0A000: {e}"))?.unwrap_or(held);
+    let held = as_user(&held).unwrap_or(held);
+    // A policy may ask a setting of the session, which is not at hand here.
+    Ok(if crate::pgwire::names_session_values(&held) { Held::Unknown } else { Held::As(held) })
 }
 
 /// The transaction a catalogue is read in: none outside one.
@@ -505,8 +560,8 @@ pub(crate) fn for_update<'a>(
             if !taken {
                 continue;
             }
-            allowed(database, default, tx).await?;
-            let (literal, same) = compute(database, &schema.name, &[], default, field, tx).await?;
+            let held = held_to_policies(database, default, tx).await?;
+            let (literal, same) = compute(database, &schema.name, &[], default, held, field, tx).await?;
             if !same && !super::executor::writes_at_most_one_row(database, sql) {
                 return Err(format!(
                     "0A000: SET {} = DEFAULT over more than one row is not supported: its function may give each row \
@@ -541,10 +596,10 @@ pub(crate) fn for_existing_rows<'a>(
         if default.written.is_none() || !holds_a_query(&default.expression) {
             return Ok(None);
         }
-        allowed(database, default, tx).await?;
+        let held = held_to_policies(database, default, tx).await?;
         // The table is no target: no row of it is written before the last has
         // its value, so a function that reads it finds the same for each.
-        let (literal, same) = compute(database, "", &[], default, field, tx).await?;
+        let (literal, same) = compute(database, "", &[], default, held, field, tx).await?;
         if !same {
             return Err(format!(
                 "0A000: adding column \"{}\" to a table with rows is not supported: the function of its DEFAULT may give \

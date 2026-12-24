@@ -5054,6 +5054,7 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
             values(rows, &cols, empty(&cols))
         }
         ("information_schema", "views") => {
+            // (SQL Server says NO of every view here, one that can be written too.)
             let cols = ["table_catalog", "table_schema", "table_name", "view_definition", "check_option", "is_updatable"];
             let rows = views
                 .iter()

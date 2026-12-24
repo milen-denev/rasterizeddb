@@ -427,7 +427,11 @@ impl Session {
             }
             "views" => {
                 let rows = self
-                    .read_guarded("SELECT table_name, view_definition FROM information_schema.views WHERE table_schema = 'public' ORDER BY table_name", false)
+                    .read_guarded(
+                        "SELECT table_name, view_definition, check_option, is_updatable FROM information_schema.views \
+                         WHERE table_schema = 'public' ORDER BY table_name",
+                        false,
+                    )
                     .await
                     .map_err(engine_error)?;
                 let mut owners = self.view_owners().await;
@@ -450,8 +454,9 @@ impl Session {
                         some(db.as_str()),
                         Some(shown),
                         Some(definition),
-                        some("NONE"),
-                        some("NO"),
+                        row.get(2).cloned().flatten().or_else(|| some("NONE")),
+                        // As in MySQL: whether it takes an UPDATE and a DELETE.
+                        row.get(3).cloned().flatten().or_else(|| some("NO")),
                         Some(format!("{owner}@%")),
                         some("DEFINER"),
                         some("utf8mb4"),

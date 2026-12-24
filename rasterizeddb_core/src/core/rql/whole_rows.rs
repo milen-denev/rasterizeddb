@@ -930,7 +930,21 @@ impl<'a> Reader<'a> {
                 }
             }
         }
-        found
+        found.or_else(|| self.written_row(name, at))
+    }
+
+    /// `old` or `new` in the `RETURNING` of a write: the row of its table as
+    /// it was or as it is, which may not be there.
+    fn written_row(&self, name: &str, at: usize) -> Option<Relation> {
+        if name != "old" && name != "new" {
+            return None;
+        }
+        self.levels(at).into_iter().find_map(|(lo, hi, here)| {
+            let (_, main) = self.main(lo, hi)?;
+            let returning = self.is_any(main, &["INSERT", "UPDATE", "DELETE"]).then(|| self.find(main, hi, &["RETURNING"])).flatten()?;
+            let target = self.relations(lo, hi, here).filter(|_| here > returning)?.into_iter().next()?;
+            Some(Relation { alias: name.to_string(), missing: true, ..target })
+        })
     }
 
     fn row_of(&self, r: &Relation) -> Option<Row> {
@@ -1328,6 +1342,8 @@ impl<'a> Reader<'a> {
                 out.extend(self.name(at));
                 at += if self.is(at + 1, "AS") { 2 } else { 1 };
                 out.extend(self.name(at));
+            } else if self.is(i, "RETURNING") {
+                out.extend(["old".to_string(), "new".to_string()]);
             }
         }
         out
@@ -2040,7 +2056,21 @@ fn may_be_a_value(b: &[u8]) -> bool {
             return true;
         }
     }
-    has_a_lone_name(b, subquery)
+    has_a_lone_name(b, subquery) || returns_a_written_row(b)
+}
+
+/// Whether `old` or `new` stands after a `RETURNING` without a column.
+fn returns_a_written_row(b: &[u8]) -> bool {
+    let part = |c: Option<&u8>| c.is_some_and(|c| is_identifier_byte(*c) || *c >= 0x80);
+    let word = |k: usize, w: &[u8]| {
+        b.get(k..k + w.len()).is_some_and(|x| x.eq_ignore_ascii_case(w)) && !part(b.get(k + w.len())) && !(k > 0 && part(b.get(k - 1)))
+    };
+    let Some(from) = memchr::memchr2_iter(b'r', b'R', b).find(|k| word(*k, b"returning")) else { return false };
+    (from + 9..b.len()).any(|k| {
+        (word(k, b"old") || word(k, b"new"))
+            && !(k > 0 && b[k - 1] == b'.')
+            && (b.get(k + 3) != Some(&b'.') || b.get(k + 4) == Some(&b'*'))
+    })
 }
 
 /// Whether one of `words` is what follows `at`.

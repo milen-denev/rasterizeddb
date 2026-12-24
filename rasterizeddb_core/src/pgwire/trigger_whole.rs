@@ -1071,6 +1071,14 @@ async fn with_parts(
     let Some(parts) = fired.parts.clone() else {
         return Ok(Err(("XX000".into(), "the parts of a WITH were run as one statement".into())));
     };
+    // Each check has to find the write it is of.
+    let of_a_write = |check: &RowChecks| {
+        let shape = shapes.get(check.part.unwrap_or(defs.len()));
+        shape.and_then(|shape| shape.target.as_ref()).is_some_and(|(table, _)| *table == check.table)
+    };
+    if !checks.iter().all(of_a_write) {
+        return Ok(Err(("0A000".into(), "the writes of this WITH cannot be told apart; write them as statements of their own".into())));
+    }
     // Each definition that has run, by name, as it is written from then on.
     let mut known: Vec<(String, String)> = Vec::new();
     let mut firing: Vec<Option<(Event, String, Triggers)>> = shapes.iter().map(|_| None).collect();

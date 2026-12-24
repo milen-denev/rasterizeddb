@@ -2145,6 +2145,37 @@ pub(super) async fn run_plpgsql_calls(
         Some((of, values)) if of == stmt && values.len() == calls.len() => values,
         Some(_) => return Ok(Err(("XX000".into(), "the functions of a statement were run for another text of it".into()))),
         None => {
+            // In an `ALTER … USING` one value is stored for every row, and in
+            // a list, a condition or a SET one stands for every row read: a
+            // body that PostgreSQL would find another answer by for the next
+            // row, or that writes for each, is refused.
+            let stored = crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(stmt).trim_start(), "ALTER");
+            let by_row = |call: &functions::RunCall| -> Failure {
+                let place = match stored {
+                    true => "in ALTER TABLE ... USING",
+                    false => "where it is run for each row; SELECT it by itself, in parentheses, to run it once",
+                };
+                let message = format!(
+                    "PL/pgSQL function {}: a body that writes or gives another answer each time it is run is not supported {place}",
+                    call.routine.name
+                );
+                ("0A000".into(), message)
+            };
+            let for_each: Vec<bool> = calls
+                .iter()
+                .map(|call| {
+                    stored
+                        || call.rows.is_none()
+                            && call.routine.volatility == 'v'
+                            && crate::core::rql::run_once::for_each_row(database, stmt, call.span.start)
+                })
+                .collect();
+            for (call, _) in calls.iter().zip(&for_each).filter(|(_, each)| **each) {
+                let (body, tx) = (call.routine.body.as_str(), state.current_tx());
+                if functions::unsteady(database, body, tx).await || crate::core::rql::run_once::may_hide_a_write(database, body, tx).await {
+                    return Ok(Err(by_row(call)));
+                }
+            }
             let own_block = state.transaction.is_none()
                 && calls.iter().all(|c| triggers::parse_plpgsql(&c.routine.body).is_ok_and(|b| fits_a_block(&b.body)));
             if own_block && let Err(e) = Box::pin(super::view_statements::open_own_block(database, state)).await? {
@@ -2165,9 +2196,22 @@ pub(super) async fn run_plpgsql_calls(
                     values.push(value);
                     continue;
                 }
-                match Box::pin(run_function(database, state, &call.routine, &call.args, call.rows.as_ref())).await? {
+                // Outside a block nothing would hold it from writing.
+                if for_each[n] && state.transaction.is_none() {
+                    return Ok(Err(by_row(call)));
+                }
+                let was = match state.transaction.as_mut().filter(|_| for_each[n]) {
+                    Some(t) => Some(std::mem::replace(&mut t.read_only, true)),
+                    None => None,
+                };
+                let ran = Box::pin(run_function(database, state, &call.routine, &call.args, call.rows.as_ref())).await;
+                if let (Some(t), Some(was)) = (state.transaction.as_mut(), was) {
+                    t.read_only = was;
+                }
+                match ran? {
                     Ok(v) => values.push(v),
                     Err(e) => {
+                        let e = if e.0 == "25006" && was == Some(false) { by_row(call) } else { e };
                         if own_block {
                             let _ = Box::pin(super::end_own_block(database, state, false)).await;
                         }
@@ -2955,6 +2999,32 @@ struct RowWrite {
     beside: Vec<Option<String>>,
 }
 
+/// The `FROM` list and the `WHERE` a write finds its rows by, where they are
+/// read out of `held` first.
+fn read_held(
+    held: &crate::core::rql::held_rows::HeldRows,
+    table: &str,
+    fields: &[crate::core::row::schema::SchemaField],
+    target: &crate::core::rql::policies::WriteTarget<'_>,
+    where_clause: &str,
+) -> Result<(String, String), String> {
+    use crate::core::db_type::DbType as D;
+    use crate::core::rql::held_rows::Literal;
+    // Compared as they are stored, with no text of a row to read first.
+    let plain = |column: &str, value: Literal| {
+        field(fields, column).is_some_and(|f| match value {
+            Literal::Whole => matches!(f.db_type, D::I16 | D::I32 | D::I64),
+            Literal::Text => matches!(f.db_type, D::STRING | D::UUID),
+        })
+    };
+    let (rows, rest) = held.relation(table, &target.qualifier, where_clause, &plain);
+    let Some(joined) = target.joined else { return Ok((rows, rest)) };
+    // Beside a derived table a comma is a join.
+    let list = format!("SELECT 1 FROM {rows}, {joined}");
+    let list = crate::core::rql::policies::comma_joins(&list, "")?.unwrap_or(list);
+    Ok((list.strip_prefix("SELECT 1 FROM ").unwrap_or(&list).to_string(), rest))
+}
+
 /// A `SET` list: each column with its expression, those set to their default,
 /// which is no expression a SELECT can hold, and those whose default the
 /// engine computes, which its `UPDATE` is given by the word.
@@ -3231,11 +3301,20 @@ async fn fire_write(
             for (i, (label, column)) in named.enumerate() {
                 select.push_str(&format!(", {}.{} AS __beside_{i}", quote_ident(label), quote_ident(column)));
             }
-            let from = match target.joined {
+            let mut from = match target.joined {
                 Some(list) => format!("{}, {list}", target.text),
                 None => target.text.clone(),
             };
+            let held_rows = rls_check.and_then(|checks| checks.rows.as_ref());
+            let mut where_clause = where_clause;
+            if let Some(held) = held_rows {
+                (from, where_clause) = match read_held(held, table, fields, &target, &where_clause) {
+                    Ok(read) => read,
+                    Err(message) => return Ok(Err(("0A000".into(), message))),
+                };
+            }
             let nested = target.joined.is_some()
+                || held_rows.is_some()
                 || !with.is_empty()
                 || crate::core::sql_scan::contains_ignore_ascii_case(&select[list_at..], b"select")
                 || crate::core::sql_scan::contains_ignore_ascii_case(&where_clause, b"select");
@@ -3828,7 +3907,7 @@ pub(super) async fn act_on_held(
 
 /// The policies' condition ([`RowChecks::new`]) of a table that has none, whose
 /// rows only the views they are written through ask something of.
-pub(super) const UNHELD: &str = "TRUE";
+pub(super) const UNHELD: &str = crate::core::rql::held_rows::UNHELD;
 
 /// The refusal of a row the policies of `table` do not let be stored.
 fn violates(table: &str) -> Failure {

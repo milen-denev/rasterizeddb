@@ -800,9 +800,8 @@ or function that returns rows.
   own, which goes before the table's.
 - `WITH [LOCAL | CASCADED] CHECK OPTION`, also as the option `check_option`,
   refuses a new row that the view would not show (44000).
-- `WITH (security_barrier = true)` is kept and honoured. A write of such a view
-  whose condition, or the view's, has a query for a value (`a = (SELECT …)`)
-  is refused (0A000); write it with `IN` or `EXISTS`.
+- `WITH (security_barrier = true)` is kept and honoured, in reads and in writes
+  of the view.
 - The writer needs the privilege on the view, and the view's owner on the
   table; with `security_invoker` the writer needs both. The policies of the
   table are those of the same role.
@@ -810,18 +809,25 @@ or function that returns rows.
   write of any view, one that is not updatable by itself too. A row they
   return `NULL` for is not counted, and `RETURNING` gives the row they
   returned. `COPY v FROM` needs an `INSTEAD OF INSERT` trigger.
+- `RETURNING` may name the row as it was and as it is, `old.x` and `new.x`, or by
+  names given with `RETURNING WITH (OLD AS o, NEW AS n)`, and a row whole
+  (`RETURNING v`, `RETURNING old`), as for a table. A given name may not also be
+  the name of a relation in the list, nor may a relation be called `old` or
+  `new` beside it (0A000).
 - `information_schema.views`, `information_schema.columns`,
   `pg_relation_is_updatable` and `pg_column_is_updatable` tell what can be
   written.
 
 Refused (0A000) where PostgreSQL does it: in a `WITH`, or beside another write
-of the same statement, a write through a view with a check option, with
-triggers, or to a table with row-level security; `WHERE CURRENT OF` on a view;
-`RETURNING WITH (OLD AS …)`; the view's row named whole (`RETURNING v`); and a
-`MERGE` into a view when a trigger or a policy of the table leaves a row
-unwritten. A violated check option is told without the row's values. In an
-`INSTEAD OF` trigger `NEW` has the values as they were written, not yet rounded
-or cut to a length the view's column declares. Version 1.2.9 opens a database
+of the same statement, a write that a view's triggers do, and one through a view
+with a check option or to a table with row-level security when the statement
+writes a partitioned table; and a
+`MERGE` into a view when the table has both triggers and policies for the
+view's owner, and one of them leaves a row unwritten. (`WHERE CURRENT OF` on a
+view is refused by PostgreSQL as well.) A violated check option is told without the row's values. In an
+`INSTEAD OF` trigger `NEW` is fitted to the length and the precision that the
+view's column has from the table; one that only a cast in the view's query gives
+(`n::numeric(4,1)`), or that an array's elements have, is not applied. Version 1.2.9 opens a database
 with such views, reads them as before, refuses writes of them and does not fire
 their triggers.
 
@@ -1848,17 +1854,24 @@ the native protocol, and the MySQL and SQL Server front ends.
   - The tables a policy names are read as who it is held for, a view's owner
     among them. A function it calls runs as the reader, and a `SECURITY
     DEFINER` one as its owner, in a view and in a `FROM` list too, where
-    `current_user` is that owner. A policy held for a view's owner that reads
-    a view made `WITH (security_invoker = true)` is refused (0A000).
+    `current_user` is that owner. A view made `WITH (security_invoker =
+    true)` that a policy reads is read as the session's role there too.
   - A view's owner needs its privileges on what the view reads when a
     superuser reads it as well (42501). An owner that has no role, as on a
     `trust` server before its first `CREATE ROLE`, is not asked.
-  - A column `DEFAULT` whose function reads a table that a policy holds for
-    the writer, or for the owner of a view or a `SECURITY DEFINER` function it
-    goes through, is refused (0A000), for a superuser too. PostgreSQL computes
-    it. So is an index over `f()` when `f` reads such a table, and `ALTER TABLE
-    … ALTER COLUMN … TYPE … USING f(a)`; with constant arguments and a function
-    declared `STABLE` or `IMMUTABLE` the `ALTER` works.
+  - A column `DEFAULT` whose function reads a table is worked out with the
+    policies that hold the writer, or the owner of a view or a `SECURITY
+    DEFINER` function it goes through. One whose policy asks a setting of the
+    session (`current_setting`) is refused (0A000), and so is one that a
+    partitioned table's own statements work out. An index over `f()` when `f`
+    reads such a table is refused, and `ALTER TABLE … ALTER COLUMN … TYPE …
+    USING f(a)`; with constant arguments and a function declared `STABLE` or
+    `IMMUTABLE` the `ALTER` works. There a PL/pgSQL body of several statements
+    with constant arguments is run once for all rows, and refused (0A000) when
+    it writes or calls `random()`, `nextval()` or the like. So is a `VOLATILE`
+    one with such a body in the list, the condition or the `SET` of a query
+    over more than one row, which PostgreSQL runs for each: `(SELECT f(1))`
+    runs it once.
 - **Introspection:**
   - `pg_roles`, `pg_authid`, `pg_auth_members`, `pg_class.relacl` and
     `relrowsecurity`, `pg_policy` and `pg_default_acl`, so psql's `\du`,
@@ -1997,8 +2010,11 @@ statement (`id IN (SELECT … FOR UPDATE SKIP LOCKED)`, a `WITH` query) that is
 done first. As in PostgreSQL a view that is a `UNION` leaving out equal rows
 gives its rows and locks none; one that is a `UNION ALL` locks the rows of its
 tables here, and none in PostgreSQL. A `UNION ALL` written in the statement is
-refused as in PostgreSQL. Refused (0A000) here alone: a view or a partitioned
-table over a table with row-level security.
+refused as in PostgreSQL. Row-level security holds such a lock as it does in
+PostgreSQL: the rows that are given and locked are those that the policies FOR
+SELECT and FOR UPDATE both show, the view's owner's for what a view reads.
+Refused (0A000) here alone: reading a view whose own query has the clause over
+a join or a derived table. Put the clause in the query that reads the view.
 
 A table without a key has nothing to name one row by, so it is locked whole:
 in EXCLUSIVE mode, or in SHARE mode for `FOR SHARE` and `FOR KEY SHARE`. No row
@@ -2322,6 +2338,8 @@ Refused by name rather than run in part:
   aggregates of a grouped `SELECT`, and with a timeout where it is not known
   beforehand which rows they are made for. In a `WHERE` they reach only rows the other
   conditions take, whatever the order they are written in.
+- **`EXPLAIN` of a view** gives the plan of the view's query under a `Subquery
+  Scan` on the view, and names the table that a write of a view goes to.
 - **`EXPLAIN (FORMAT JSON)` and `(FORMAT XML)`**: the steps the text form
   prints, as a tree of `Plan` objects with `Node Type`, `Relation Name`,
   `Filter` and the like. A step is named by what this engine does (`Scan`), not

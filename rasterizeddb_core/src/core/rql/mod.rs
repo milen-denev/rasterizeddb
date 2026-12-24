@@ -41,6 +41,8 @@ pub mod agg_program;
 pub mod aggregate;
 /// `HAVING` parsing and evaluation, shared by the single-table and join planners.
 pub mod having;
+pub mod held_rows;
+pub(crate) mod run_once;
 pub mod column_default;
 pub(crate) mod table_defaults;
 /// Conflict retries waiting on the transaction they met (slice B6).
@@ -124,6 +126,7 @@ pub mod expression_key;
 pub mod generated;
 pub mod lexer_alter;
 pub mod nullable;
+pub mod returning_rows;
 pub mod row_lock;
 /// What a single-table `SELECT` reads: one table, or a partitioned table's
 /// partitions under one snapshot.

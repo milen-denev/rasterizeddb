@@ -84,6 +84,8 @@ fn steps(lines: &[String]) -> Vec<Step> {
     // Whether a `Filter:` read now is a HAVING's, and a join's own filter.
     let mut grouped = false;
     let mut joined: Option<String> = None;
+    // Within the scan of a view, before that of the first table it reads.
+    let mut viewed = false;
     for line in lines {
         let line = line.trim();
         for (verb, name) in [("Insert on ", "INSERT"), ("Update on ", "UPDATE"), ("Delete on ", "DELETE")] {
@@ -101,8 +103,10 @@ fn steps(lines: &[String]) -> Vec<Step> {
             grouped = true;
         } else if line == "Hash Join" {
             grouped = false;
+        } else if line.starts_with("Subquery Scan on ") {
+            (grouped, viewed) = (false, true);
         } else if let Some(scan) = line.strip_prefix("Scan on ") {
-            grouped = false;
+            (grouped, viewed) = (false, false);
             let (table, label) = scan.split_once(' ').unwrap_or((scan, scan));
             out.push(Step { kind, table: Some(table.to_string()), label: label.to_string(), ..Default::default() });
         } else if let Some(from) = line.strip_prefix("Scan: ") {
@@ -110,7 +114,7 @@ fn steps(lines: &[String]) -> Vec<Step> {
             out.push(Step { kind, table: None, label: from.to_string(), ..Default::default() });
         } else if let Some(condition) = line.strip_prefix("Filter: ").or_else(|| line.strip_prefix("Scan Filter: ")) {
             match out.last_mut().filter(|s| s.kind != "INSERT" || s.condition.is_none()) {
-                _ if grouped => {}
+                _ if grouped || viewed => {}
                 Some(step) => step.condition = Some(condition.to_string()),
                 None => joined = Some(condition.to_string()),
             }
@@ -635,6 +639,10 @@ mod tests {
         assert_eq!(two.len(), 2);
         assert_eq!((two[0].condition.as_deref(), two[1].condition.as_deref()), (Some("(x.id > 1)"), None));
         assert_eq!(plan(&["Result"]), [Step { kind: "SIMPLE", ..Default::default() }]);
+        // A view's table, without the filter over the view.
+        let view = plan(&["Subquery Scan on v", "  Filter: (k = 1)", "  Scan on c", "    Filter: (id > 2)"]);
+        assert_eq!(view.len(), 1);
+        assert_eq!((view[0].table.as_deref(), view[0].condition.as_deref()), (Some("c"), Some("(id > 2)")));
         let update = plan(&["Update on c", "  Scan on c", "    Filter: (id = 1)"]);
         assert_eq!((update.len(), update[0].kind), (1, "UPDATE"));
     }
