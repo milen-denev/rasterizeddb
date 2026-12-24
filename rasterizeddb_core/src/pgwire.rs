@@ -19914,10 +19914,8 @@ fn open_implicit_block(database: &Arc<Database>, state: &mut SessionState) {
 /// statement, as before.
 fn opens_an_implicit_block(sql: &str) -> bool {
     // Asked at every `Execute` outside a block, so it allocates nothing.
-    let mut words = crate::core::sql_scan::after_leading_comments(sql)
-        .trim_start_matches('(')
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .filter(|w| !w.is_empty());
+    let head = crate::core::sql_scan::after_leading_comments(sql).trim_start_matches('(');
+    let mut words = head.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|w| !w.is_empty());
     let first = words.next().unwrap_or("");
     let is = |word: &str, any: &[&str]| any.iter().any(|w| word.eq_ignore_ascii_case(w));
     let control = is(
@@ -19928,7 +19926,12 @@ fn opens_an_implicit_block(sql: &str) -> bool {
         // A vault's PURGE or ROTATE KEY, which a block refuses (25001): they
         // change keys at once, past any rollback.
         || (is(first, &["VAULT"]) && words.clone().any(|w| is(w, &["PURGE", "ROTATE"])))
-        || (is(first, &["CREATE", "DROP", "ALTER"]) && words.next().is_some_and(|w| w.eq_ignore_ascii_case("DATABASE")))
+        // (`CREATE /* c */ DATABASE` too.)
+        || (is(first, &["CREATE", "DROP", "ALTER"])
+            && crate::core::sql_scan::starts_with_keyword(
+                crate::core::sql_scan::after_leading_comments(head.trim_start().get(first.len()..).unwrap_or("")),
+                "DATABASE",
+            ))
         // A partition restructure, which a block refuses (25001): only
         // parsed when a word could make it one.
         || (is(first, &["CREATE", "ALTER"])

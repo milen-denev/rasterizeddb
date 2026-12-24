@@ -1817,6 +1817,13 @@ pub fn parse_database_statement(sql: &str) -> Option<Result<DatabaseStatement, S
     // Every form names `DATABASE[S]` as its second word. Asked of the text as
     // it is (uppercasing moves no whitespace), so the statements that are not
     // one, which is every other statement the server runs, skip the copy.
+    let commented = |text: &str| text.contains("/*") || text.contains("--");
+    let database = |word: &str| word.eq_ignore_ascii_case("DATABASE");
+    if (trimmed.split_whitespace().take(2).any(commented) || (trimmed.split_whitespace().nth(1).is_some_and(database) && commented(trimmed)))
+        && let Some(plain) = crate::core::sql_scan::plain_schema_change(trimmed)
+    {
+        return parse_database_statement(&plain);
+    }
     let noun = trimmed.split_whitespace().nth(1)?;
     if noun.eq_ignore_ascii_case("BRANCH") || noun.eq_ignore_ascii_case("BRANCHES") {
         let verb = trimmed.split_whitespace().next()?.to_ascii_uppercase();
@@ -2105,6 +2112,11 @@ mod tests {
             };
             assert_eq!(got, want, "{sql}");
         }
+        assert_eq!(
+            parse_database_statement("/* a */ CREATE/* b */DATABASE -- c\n IF NOT EXISTS staging /* d */"),
+            parse_database_statement("CREATE DATABASE IF NOT EXISTS staging")
+        );
+        assert!(parse_database_statement("CREATE /* DATABASE */ TABLE t (a int)").is_none());
         assert_eq!(
             parse_database_statement("CREATE DATABASE IF NOT EXISTS staging")
                 .unwrap()
