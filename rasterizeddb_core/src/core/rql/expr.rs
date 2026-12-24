@@ -2815,6 +2815,7 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                     if args.len() != 3 {
                         return Err("replace takes three arguments".to_string());
                     }
+                    let args = crate::core::rql::collated::searched(&upper_name, args, schema)?;
                     Ok(Expr::Call(TextFunc::Replace, args))
                 }
                 // Full-text search. The configuration argument is required
@@ -3045,6 +3046,7 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                     if !(2..=3).contains(&args.len()) {
                         return Err("regexp_like takes a text, a pattern and optionally flags".to_string());
                     }
+                    let args = crate::core::rql::collated::searched(&upper_name, args, schema)?;
                     let func = match upper_name.as_str() {
                         "REGEXP_LIKE" => TextFunc::RegexpLike,
                         "__CHECK_REGEXP_LIKE" => TextFunc::CheckRegexpLike,
@@ -3114,6 +3116,7 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                 }
                 _ => {
                     if let Some(found) = crate::core::rql::pg_functions::lookup(&upper_name, args.len()) {
+                        let args = crate::core::rql::collated::searched(&upper_name, args, schema)?;
                         return Ok(Expr::Call(TextFunc::Pg(found?), args));
                     }
                     if let Some((func, _)) = crate::core::rql::aggregate::ScalarFunc::parse(name) {

@@ -151,6 +151,7 @@ pub static MORE: &[More] = &[
         if a[0].is_null() { Ok(text_value("NULL".to_string())) } else { call(PgFunc::QuoteLiteral, a) }
     }),
     f("UNISTR", (1, 1), text_, |a| unistr(&text_of(&a[0])).map(text_value)),
+    nullable("__RDB_CI_SPELL", (3, 3), text_, spelled_as),
     f("CASEFOLD", (1, 1), text_, |a| Ok(text_value(pg_lower(&text_of(&a[0])).replace('ß', "ss").replace('ς', "σ")))),
     f("__RDB_SUBSTRING_REGEX", (2, 2), text_, |a| substring_regex(&text_of(&a[0]), &text_of(&a[1]))),
     nullable("__RDB_SUBSTRING_SIMILAR", (3, 3), text_, substring_similar),
@@ -2379,6 +2380,20 @@ fn point_of(v: &Value) -> Result<(f64, f64), String> {
         other => pg_types::parse_point(&text_of(other)).ok_or_else(|| format!("invalid input syntax for type point: \"{}\"", text_of(other)))?,
     };
     pg_types::geometry_points(&DbType::POINT, &raw).and_then(|p| p.first().copied()).ok_or("could not read the point".to_string())
+}
+
+/// `__rdb_ci_spell(text, part, accents)`: `text` with each place that is
+/// `part` under a case-insensitive collation written as `part` is, so that a
+/// search by the bytes finds it (`collated::searched`).
+fn spelled_as(a: &[Value]) -> Result<Value, String> {
+    if a[0].is_null() || a[1].is_null() {
+        return Ok(a[0].clone());
+    }
+    let strength = match text_of(&a[2]).as_str() {
+        "accents" => crate::core::rql::collation::Strength::CaseAccentInsensitive,
+        _ => crate::core::rql::collation::Strength::CaseInsensitive,
+    };
+    Ok(text_value(crate::core::rql::collation::spelled(&text_of(&a[0]), &text_of(&a[1]), strength)))
 }
 
 pub(super) fn point_distance(a: &[Value]) -> Result<Value, String> {

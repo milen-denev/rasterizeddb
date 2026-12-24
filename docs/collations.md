@@ -72,8 +72,15 @@ condition keeps the column's collation, as PostgreSQL carries it through:
 a concatenation (`name || '!' = 'BOB!'`) and `COALESCE`, `NULLIF`,
 `upper`, `lower`, `trim`/`ltrim`/`rtrim`/`btrim`, `substring`/`substr`,
 `left`, `right` and `replace` over it (`upper(name) = 'bob'`,
-`COALESCE(name, '') LIKE '%OB'`). Any other expression over one, and one
-in a select list (`DISTINCT upper(name)`), compares by its bytes.
+`COALESCE(name, '') LIKE '%OB'`). So do a comparison in a select list, a
+`CASE`, a `SET`, a `FILTER`, `NULLIF`, `GREATEST` and `LEAST`; an explicit
+`COLLATE "C"` compares by the bytes.
+
+`strpos`, `position`, `replace`, `split_part` and `string_to_array` find
+what they look for without case too (`replace(name, 'BOB', 'x')`), as
+PostgreSQL 18 does. `starts_with` and the `regexp_…` functions over such a
+column are refused, as there (`0A000`). In a MySQL or SQL Server session
+these functions compare by the bytes.
 
 ## How it works
 

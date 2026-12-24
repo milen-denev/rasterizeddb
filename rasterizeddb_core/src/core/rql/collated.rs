@@ -148,6 +148,40 @@ pub(crate) fn null_if(value: &Expr, other: &Expr, schema: &[SchemaField]) -> Res
     }))
 }
 
+/// The arguments of the function `name` (in capitals), which looks for one
+/// text in another: under a nondeterministic collation what it looks for is
+/// found without case, so the text it reads is given with those places
+/// spelled as the text looked for is. `Err` for the functions PostgreSQL has
+/// not under such a collation.
+///
+/// The MySQL and SQL Server front ends have rules of their own for these.
+pub(crate) fn searched(name: &str, mut args: Vec<Expr>, schema: &[SchemaField]) -> Result<Vec<Expr>, String> {
+    let searches = matches!(name, "REPLACE" | "STRPOS" | "SPLIT_PART" | "STRING_TO_ARRAY");
+    let refused = match name {
+        "STARTS_WITH" => "substring searches",
+        "REGEXP_LIKE" | "REGEXP_REPLACE" | "REGEXP_COUNT" | "REGEXP_INSTR" | "REGEXP_MATCH" | "REGEXP_SUBSTR"
+        | "REGEXP_SPLIT_TO_ARRAY" | "__RDB_REGEXP_REPLACE_FROM" | "__RDB_SUBSTRING_REGEX" => "regular expressions",
+        _ => "",
+    };
+    if !(searches || !refused.is_empty())
+        || args.len() < 2
+        || !collation::any(schema)
+        || crate::core::statement_clock::front_end()
+    {
+        return Ok(args);
+    }
+    let By::Key(strength) = of_all(args.iter().take(2), schema)? else { return Ok(args) };
+    if !searches {
+        return Err(format!("nondeterministic collations are not supported for {refused}"));
+    }
+    let accents: &[u8] = if strength == Strength::CaseAccentInsensitive { b"accents" } else { b"" };
+    let tag = Expr::Literal { bytes: accents.to_vec(), db_type: DbType::STRING };
+    let Some(Ok(spell)) = super::pg_functions::lookup("__RDB_CI_SPELL", 3) else { return Ok(args) };
+    let text = std::mem::replace(&mut args[0], Expr::Null);
+    args[0] = Expr::Call(TextFunc::Pg(spell), vec![text, args[1].clone(), tag]);
+    Ok(args)
+}
+
 /// The most values of a `GREATEST` or `LEAST` written out as a `CASE`: each
 /// is compared with every other.
 const MOST_COMPARED: usize = 16;
@@ -261,6 +295,40 @@ mod tests {
             assert_eq!(crate::core::rql::expr::eval_cond(&cond, &r, &s), Ok(answer), "{text}");
         }
         assert!(parse_cond("name = tag", &s).unwrap_err().contains("could not determine which collation"));
+    }
+
+    #[test]
+    fn a_text_is_found_in_another_by_it() {
+        use crate::core::rql::expr::{Value, eval};
+        let s = schema();
+        let r = row("Bob bOb", "Bob", "Été e\u{301}te");
+        let shown = |written: &str| {
+            let e = parse(written, &s).unwrap_or_else(|e| panic!("{written}: {e}"));
+            match eval(&e, &r, &s).unwrap_or_else(|e| panic!("{written}: {e}")) {
+                Value::Null => "NULL".to_string(),
+                Value::Data { bytes, db_type: DbType::STRING } => String::from_utf8(bytes).unwrap(),
+                Value::Data { bytes, .. } => i32::from_le_bytes(bytes[..4].try_into().unwrap()).to_string(),
+            }
+        };
+        for (written, answer) in [
+            ("strpos(name, 'OB B')", "2"),
+            ("strpos(name, 'zz')", "0"),
+            ("strpos(code, 'BOB')", "0"),
+            ("strpos(name, (CASE WHEN TRUE THEN 'BOB' END))", "0"),
+            ("replace(name, 'BOB', 'q')", "q q"),
+            ("replace(name, 'BOB', NULL)", "NULL"),
+            ("split_part(name, 'OB', 2)", " b"),
+            ("replace(tag, 'ete', 'x')", "x x"),
+        ] {
+            assert_eq!(shown(written), answer, "{written}");
+        }
+        for (written, of) in [("regexp_replace(name, 'BOB', 'q')", "regular expressions"), ("starts_with(name, 'bob')", "substring searches")] {
+            let refused = parse(written, &s).unwrap_err();
+            assert_eq!(refused, format!("nondeterministic collations are not supported for {of}"), "{written}");
+        }
+        // An `e` is not an `é`, however that is written.
+        assert_eq!(collation::spelled("e\u{301} E", "e", Strength::CaseInsensitive), "e\u{301} e");
+        assert_eq!(collation::spelled("x É", "e\u{301}", Strength::CaseInsensitive), "x e\u{301}");
     }
 
     #[test]

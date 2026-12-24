@@ -138,8 +138,9 @@ pub fn on_keys(e: &mut Expr, columns: &Folded) -> Result<(), String> {
         Expr::Case { operand: Some(operand), whens, .. } => {
             std::iter::once(&mut **operand).chain(whens.iter_mut().map(|(w, _)| w)).collect()
         }
-        Expr::InSubquery { expr, .. } if by(&**expr, columns)?.is_some_and(|b| b != By::Bytes) => {
-            return Err("IN of a query over a case-insensitive column".into());
+        // Its own query would compare by the bytes.
+        Expr::Exists { .. } | Expr::Subquery(_) | Expr::InSubquery { .. } => {
+            return Err("a subquery beside a case-insensitive column".into());
         }
         // (A `strpos` finds its text by the collation too.)
         Expr::Function { name, args, .. }

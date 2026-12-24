@@ -134,7 +134,10 @@ fn rewritten(sql: &str) -> Option<String> {
                 continue;
             }
             let Some(known) = WORDS.iter().find(|w| w.eq_ignore_ascii_case(word)) else {
-                if start == 0 || bytes[start - 1] != b'"' {
+                // After `"t".` it goes on; `character varying` is one type.
+                let goes_on = start > 0 && matches!(bytes[start - 1], b'"' | b'.');
+                let of_type = operand.is_some() && (word.eq_ignore_ascii_case("varying") || word.eq_ignore_ascii_case("precision"));
+                if !goes_on && !of_type {
                     operand = Some(start);
                 }
                 continue;
@@ -167,6 +170,8 @@ fn rewritten(sql: &str) -> Option<String> {
                 i += 2;
                 continue;
             }
+            // `"t".a`: the name goes on.
+            b'.' if operand.is_some() && bytes[i - 1] == b'"' => {}
             _ => operand = None,
         }
         type_next = false;
@@ -306,6 +311,14 @@ mod tests {
             (
                 "SELECT id, v = 'x' COLLATE rdb_cs, v > 'x' COLLATE rdb_cs FROM ci WHERE v = 'x' COLLATE rdb_binary",
                 Some("SELECT id, v = (CASE WHEN TRUE THEN 'x'  END), v > 'x' COLLATE rdb_cs FROM ci WHERE v = 'x' COLLATE rdb_binary"),
+            ),
+            (
+                r#"SELECT id FROM ci "T" WHERE "T".a COLLATE "C" = 'q' AND "T"."a" COLLATE "C" = 'r'"#,
+                Some(r#"SELECT id FROM ci "T" WHERE (CASE WHEN TRUE THEN "T".a  END) = 'q' AND (CASE WHEN TRUE THEN "T"."a"  END) = 'r'"#),
+            ),
+            (
+                r#"SELECT id FROM ci WHERE a::character varying COLLATE "C" = 'q'"#,
+                Some("SELECT id FROM ci WHERE (CASE WHEN TRUE THEN a::character varying  END) = 'q'"),
             ),
             (r#"INSERT INTO ci VALUES (1, 'x' COLLATE "C", 'y')"#, None),
             (r#"SELECT a COLLATE "C" AS x, b FROM ci"#, None),

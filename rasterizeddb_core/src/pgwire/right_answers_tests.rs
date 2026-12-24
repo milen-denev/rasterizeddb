@@ -59,6 +59,18 @@ async fn a_case_insensitive_column_compares_without_case_everywhere() {
                 "SELECT c.id, CASE WHEN o.a2 = 'Q' THEN 'yes' ELSE 'no' END FROM ci c JOIN other o ON c.a = o.a2 ORDER BY c.id",
                 "1|yes;2|yes;3|no",
             ),
+            // What is looked for in it is found without case too.
+            (
+                "SELECT id, strpos(a, 'q'), position('Q' IN b), replace(a, 'q', 'xY'), split_part(a || '-r', 'Q-', 2) FROM ci WHERE id < 4 ORDER BY id",
+                "1|1|0|xY|r;2|1|1|xY|r;3|0|0|z|",
+            ),
+            (r#"SELECT id, strpos(a COLLATE "C", 'q'), replace(a, 'q' COLLATE "C", 'x') FROM ci WHERE id < 3 ORDER BY id"#, "1|0|Q;2|1|x"),
+            ("SELECT id FROM ci WHERE replace(a, 'q', 'w') = 'W' ORDER BY id", "1;2"),
+            ("SELECT id FROM ci WHERE strpos(a, 'q') = 1 ORDER BY id", "1;2"),
+            (
+                "SELECT regexp_replace(a, 'q', 'x') FROM ci",
+                "0A000 nondeterministic collations are not supported for regular expressions",
+            ),
             // Shown, it is as it was written.
             ("SELECT id, a FROM ci WHERE id < 3 ORDER BY id", "1|Q;2|q"),
             // An explicit collation outranks the column's.
@@ -517,11 +529,6 @@ async fn a_subquery_runs_for_the_rows_the_statement_keeps() {
         ok(&db, &mut s, &format!("CREATE TABLE rw_big (id int PRIMARY KEY, v int){stored}")).await;
         ok(&db, &mut s, "INSERT INTO rw_big SELECT g, g * 2 FROM generate_series(1, 3000) g").await;
         for (sql, answer) in [
-            // SETUP create table rw_big (id int primary key, v int) -> 42P07 relation "rw_big" already exists,
-            // SETUP insert into rw_big select g, g * 2 from generate_series(1, 3000) g -> 23505 duplicate key value violates unique constraint "rw_big_pkey",
-            // SETUP create table rw_o (id int primary key, bid int) -> 42P07 relation "rw_o" already exists,
-            // SETUP insert into rw_o select g, g * 3 from generate_series(1, 500) g -> 23505 duplicate key value violates unique constraint "rw_o_pkey",
-            // SETUP insert into rw_o values (900, null), (901, 9000) -> 23505 duplicate key value violates unique constraint "rw_o_pkey",
             ("SELECT v, (SELECT z.v FROM rw_big z WHERE z.id = b.id) FROM rw_big b WHERE id = 7", "14|14"),
             ("SELECT v, (SELECT z.v FROM rw_big z WHERE z.id = b.id) AS w FROM rw_big b WHERE id < 4 AND v > 2 ORDER BY id", "4|4;6|6"),
             (r#"SELECT "v", (SELECT z.v FROM rw_big z WHERE z.id = "b"."id") AS w FROM rw_big "b" WHERE "id" = 7"#, "14|14"),
