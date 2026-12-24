@@ -3654,7 +3654,7 @@ impl Session {
             "EXEC" | "EXECUTE" => self.exec_statement(tokens, params).await,
             "WAITFOR" => Box::pin(self.wait_for(&next, tokens, params)).await,
             "GRANT" | "DENY" | "REVOKE" | "DBCC" | "BACKUP" | "RESTORE" | "GOTO" => {
-                Err(TsqlError::unsupported(head))
+                Err(TsqlError::unsupported(&head))
             }
             "KILL" => self.kill(tokens),
             "ALTER" if next == "DATABASE" => {
