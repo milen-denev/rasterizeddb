@@ -230,6 +230,7 @@ pub enum PgFunc {
     PgGetPartKeyDef,
     PgGetFunctionResult,
     PgGetFunctionArguments,
+    PgGetFunctionIdentityArguments,
     PgGetExpr,
     PgEncodingToChar,
     /// `obj_description`, `col_description`, `shobj_description`: no object
@@ -250,6 +251,21 @@ pub enum PgFunc {
     /// `x::regproc` and `x::regprocedure` over a column: the function's.
     RegprocName,
     RegprocedureName,
+    /// The oid behind a function's name, where a derived table has the name
+    /// alone (`catalog_model::with_oids`).
+    RegprocOid,
+    /// `x::regoper`, `x::regoperator`, `x::regcollation` and
+    /// `x::regdictionary` over a column.
+    RegoperName,
+    RegoperatorName,
+    RegcollationName,
+    RegdictionaryName,
+    /// A `regrole` or a `regnamespace` that is worked out (`named_types`).
+    RegroleName,
+    RegnamespaceName,
+    /// `x::regtype[]` over a column of oids: an `oidvector`'s, which is text
+    /// here, begins at 0.
+    RegtypeNames,
     /// `sha224`, `sha256`, `sha384`, `sha512` of a `bytea` (or text's bytes):
     /// the digest as `bytea`.
     Sha1,
@@ -448,7 +464,8 @@ pub const NAMES: &[&str] = &[
     "LASTVAL", "PG_GET_USERBYID", "FORMAT_TYPE", "PG_GET_INDEXDEF", "PG_GET_CONSTRAINTDEF", "PG_GET_PARTKEYDEF",
     "PG_GET_FUNCTION_RESULT", "PG_GET_FUNCTION_ARGUMENTS", "PG_GET_FUNCTION_IDENTITY_ARGUMENTS", "PG_GET_EXPR",
     "PG_ENCODING_TO_CHAR", "OBJ_DESCRIPTION", "COL_DESCRIPTION", "SHOBJ_DESCRIPTION", "PG_RELATION_IS_PUBLISHABLE",
-    "PG_RELATION_IS_UPDATABLE", "PG_COLUMN_IS_UPDATABLE", "__REGCLASS_NAME", "__REGTYPE_NAME", "__REGPROC_NAME", "__REGPROCEDURE_NAME", "PG_GET_STATISTICSOBJDEF_COLUMNS",
+    "PG_RELATION_IS_UPDATABLE", "PG_COLUMN_IS_UPDATABLE", "__REGCLASS_NAME", "__REGTYPE_NAME", "__REGPROC_NAME", "__REGPROCEDURE_NAME", "__REGPROC_OID", "__REGOPER_NAME",
+    "__REGOPERATOR_NAME", "__REGCOLLATION_NAME", "__REGDICTIONARY_NAME", "__REGROLE_NAME", "__REGNAMESPACE_NAME", "__REGTYPE_NAMES", "PG_GET_STATISTICSOBJDEF_COLUMNS",
     "PG_GET_RULEDEF", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512", "CONVERT_TO", "CONVERT_FROM",
     "SIN", "COS", "TAN", "COT", "ASIN", "ACOS", "ATAN", "ATAN2", "POINT", "SINH", "COSH", "TANH", "ASINH", "ACOSH", "ATANH",
     "ISFINITE", "GET_BYTE", "REGEXP_COUNT", "REGEXP_SUBSTR", "REGEXP_SPLIT_TO_ARRAY", "ARRAY_POSITION",
@@ -656,7 +673,8 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "PG_GET_CONSTRAINTDEF" => (PgGetConstraintDef, &[1, 2]),
         "PG_GET_PARTKEYDEF" => (PgGetPartKeyDef, &[1]),
         "PG_GET_FUNCTION_RESULT" => (PgGetFunctionResult, &[1]),
-        "PG_GET_FUNCTION_ARGUMENTS" | "PG_GET_FUNCTION_IDENTITY_ARGUMENTS" => (PgGetFunctionArguments, &[1]),
+        "PG_GET_FUNCTION_ARGUMENTS" => (PgGetFunctionArguments, &[1]),
+        "PG_GET_FUNCTION_IDENTITY_ARGUMENTS" => (PgGetFunctionIdentityArguments, &[1]),
         "PG_GET_EXPR" => (PgGetExpr, &[2, 3]),
         "PG_ENCODING_TO_CHAR" => (PgEncodingToChar, &[1]),
         "OBJ_DESCRIPTION" => (Description, &[1, 2]),
@@ -680,6 +698,14 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "__REGTYPE_NAME" => (RegtypeName, &[1]),
         "__REGPROC_NAME" => (RegprocName, &[1]),
         "__REGPROCEDURE_NAME" => (RegprocedureName, &[1]),
+        "__REGPROC_OID" => (RegprocOid, &[1]),
+        "__REGOPER_NAME" => (RegoperName, &[1]),
+        "__REGOPERATOR_NAME" => (RegoperatorName, &[1]),
+        "__REGCOLLATION_NAME" => (RegcollationName, &[1]),
+        "__REGDICTIONARY_NAME" => (RegdictionaryName, &[1]),
+        "__REGROLE_NAME" => (RegroleName, &[1]),
+        "__REGNAMESPACE_NAME" => (RegnamespaceName, &[1]),
+        "__REGTYPE_NAMES" => (RegtypeNames, &[1]),
         "ISEMPTY" => (RangeIsEmpty, &[1]),
         "LOWER_INC" => (RangeLowerInc, &[1]),
         "UPPER_INC" => (RangeUpperInc, &[1]),
@@ -827,8 +853,10 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
         TrimScale => DbType::DECIMAL,
         NextVal | CurrVal | SetVal | LastVal => DbType::I64,
         PgGetUserById | FormatType | PgGetIndexDef | PgGetConstraintDef | PgGetPartKeyDef | PgGetFunctionResult
-        | PgGetFunctionArguments | PgGetExpr | PgEncodingToChar | Description | RegclassName | RegtypeName | RegprocName
-        | RegprocedureName => DbType::STRING,
+        | PgGetFunctionArguments | PgGetFunctionIdentityArguments | PgGetExpr | PgEncodingToChar | Description | RegclassName | RegtypeName | RegprocName
+        | RegprocedureName | RegoperName | RegoperatorName | RegcollationName | RegdictionaryName | RegroleName | RegnamespaceName => DbType::STRING,
+        RegtypeNames => DbType::ARRAY,
+        RegprocOid => DbType::I64,
         RelationIsPublishable | ColumnIsUpdatable | SignalBackend => DbType::BOOL,
         Sha1 | Sha224 | Sha256 | Sha384 | Sha512 | ConvertTo => DbType::BYTEA,
         ConvertFrom | Host | Abbrev => DbType::STRING,
@@ -3339,8 +3367,12 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             Some(text) => text_value(text),
             None => Value::Null,
         },
-        PgGetFunctionResult | PgGetFunctionArguments => {
-            let what = if func == PgGetFunctionResult { "result" } else { "arguments" };
+        PgGetFunctionResult | PgGetFunctionArguments | PgGetFunctionIdentityArguments => {
+            let what = match func {
+                PgGetFunctionResult => "result",
+                PgGetFunctionIdentityArguments => "identity",
+                _ => "arguments",
+            };
             match crate::core::rql::catalog_model::function_text(int_of(&args[0], "the function's oid")?, what) {
                 Some(text) => text_value(text),
                 None => Value::Null,
@@ -3440,6 +3472,47 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         RegprocName | RegprocedureName => {
             let oid = int_of(&args[0], "the function's oid")?;
             text_value(crate::core::rql::catalog_model::routine_name(oid, func == RegprocedureName)?)
+        }
+        RegprocOid => {
+            let oid = match &args[0] {
+                Value::Data { db_type: DbType::STRING, .. } => crate::core::rql::catalog_model::function_named(&s(0)),
+                number => int_of(number, "the function's oid")?,
+            };
+            data(oid.to_le_bytes().to_vec(), DbType::I64)
+        }
+        RegoperName | RegoperatorName | RegcollationName | RegdictionaryName | RegroleName | RegnamespaceName
+            if matches!(&args[0], Value::Data { db_type: DbType::STRING, .. }) =>
+        {
+            text_value(s(0))
+        }
+        RegoperName | RegoperatorName => {
+            text_value(crate::core::rql::catalog_model::operator_name(int_of(&args[0], "the operator's oid")?, func == RegoperatorName))
+        }
+        RegcollationName => text_value(crate::core::rql::catalog_model::collation_name(int_of(&args[0], "the collation's oid")?)),
+        RegdictionaryName => text_value(crate::core::rql::catalog_model::dictionary_name(int_of(&args[0], "the dictionary's oid")?)),
+        RegroleName => text_value(crate::core::rql::catalog_model::role_shown(int_of(&args[0], "the role's oid")?)),
+        RegnamespaceName => text_value(crate::core::rql::catalog_model::namespace_shown(int_of(&args[0], "the schema's oid")?)),
+        RegtypeNames => {
+            use crate::core::value_codec::{format_array, parse_array_literal, with_array_lower};
+            let (list, vector) = match &args[0] {
+                Value::Data { db_type: DbType::STRING, .. } => (s(0), true),
+                Value::Data { bytes, .. } => (format_array(bytes).ok_or("an array of oids was expected")?, false),
+                Value::Null => return Ok(Value::Null),
+            };
+            let list = list.rsplit('=').next().unwrap_or_default().trim_matches(['{', '}']);
+            let mut names = Vec::new();
+            for oid in list.split([' ', ',']).filter(|oid| !oid.is_empty()) {
+                names.push(match oid.parse::<i64>() {
+                    Ok(oid) => {
+                        let name = crate::core::rql::catalog_model::format_type(oid, None).unwrap_or_else(|| oid.to_string());
+                        format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+                    }
+                    Err(_) if oid.eq_ignore_ascii_case("NULL") => "NULL".to_string(),
+                    Err(_) => return Err(format!("invalid input syntax for type oid: \"{oid}\"")),
+                });
+            }
+            let built = parse_array_literal(&format!("{{{}}}", names.join(","))).ok_or("the types could not be read")?;
+            data(if vector && !names.is_empty() { with_array_lower(built, &[0]) } else { built }, DbType::ARRAY)
         }
         NextVal | CurrVal | SetVal | LastVal => {
             use crate::core::rql::sequence;

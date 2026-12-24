@@ -124,3 +124,78 @@ async fn arrays_and_enums_of_two_kinds_are_not_one() {
     ])
     .await;
 }
+
+/// A `regtype` and its kin sorted in a grouped query, a `DISTINCT` one and a
+/// set operation, by the oid; and the casts to an operator, a collation and a
+/// text search dictionary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reg_values_are_sorted_by_their_oids_and_named() {
+    in_order(&[""], &[
+        ("create table rr(id int, o oid, s text);", ""),
+        ("insert into rr values (1,25,'a'),(2,23,'b'),(3,16,'c'),(4,25,'d'),(5,null,'e');", ""),
+        ("select o::regtype, count(*) from rr group by o::regtype order by 1;", "boolean|1 / integer|1 / text|2 / NULL|1"),
+        ("select o::regtype as n, count(*) from rr group by n order by n desc nulls last limit 2;", "text|2 / integer|1"),
+        ("select o::regtype, max(s) from rr group by 1 order by count(*) desc, o::regtype;", "text|d / boolean|c / integer|b / NULL|e"),
+        ("select distinct o::regtype from rr order by 1 desc;", "NULL / text / integer / boolean"),
+        ("select o::regtype from rr union select 'numeric'::regtype order by 1 limit 3;", "boolean / integer / text"),
+        ("select 'numeric'::regtype as a union select 'int4'::regtype order by a;", "integer / numeric"),
+        ("select c from (select o::regtype as c from rr) q order by c;", "boolean / integer / text / text / NULL"),
+        ("select c, count(*) from (select o::regtype as c from rr) q group by c order by c;", "boolean|1 / integer|1 / text|2 / NULL|1"),
+        ("select n from (select o::regtype as n from rr order by n limit 2) q;", "boolean / integer"),
+        ("select c from (select 'int4'::regtype as c union all select 'bool'::regtype) q order by c;", "boolean / integer"),
+        ("select 96::regoper, 96::regoperator, '||/'::regoper, '=(int4, int4)'::regoperator, 0::regoper, 0::regoperator, 0::regcollation, 0::regdictionary;", "pg_catalog.=|=(integer,integer)|||/|=(integer,integer)|0|0|-|-"),
+        ("select '=(int4,int4)'::regoperator::oid, 'simple'::regdictionary::oid, '\"C\"'::regcollation::oid;", "96|3765|950"),
+        ("select '='::regoper;", "!42725 more than one operator named ="),
+        ("select '!!='::regoper;", "!42883 operator does not exist: !!="),
+        ("select '=(int4,json)'::regoperator;", "!42883 operator does not exist: =(int4,json)"),
+        ("select '=(int4)'::regoperator;", "!42P02 missing argument"),
+        ("select '='::regoperator;", "!22P02 expected a left parenthesis"),
+        ("select 'nosuch'::regcollation;", "!42704 collation \"nosuch\" for encoding \"UTF8\" does not exist"),
+        ("select 'nosuch'::regdictionary;", "!42704 text search dictionary \"nosuch\" does not exist"),
+        ("select to_regoper('='), to_regoper('||/'), to_regoperator('=(int4,int4)'), to_regoperator('=(int4,json)'), to_regcollation('\"POSIX\"'), to_regcollation('nosuch');", "NULL|||/|=(integer,integer)|NULL|\"POSIX\"|NULL"),
+        ("select pg_typeof('=(int4,int4)'::regoperator), pg_typeof('\"C\"'::regcollation), pg_typeof('simple'::regdictionary);", "regoperator|regcollation|regdictionary"),
+        ("select collname from pg_collation where oid = '\"C\"'::regcollation;", "C"),
+        ("select 'public'::regnamespace union select 'pg_catalog'::regnamespace order by 1;", "pg_catalog / public"),
+        ("select c from (select 'public'::regnamespace as c) q;", "public"),
+        ("select c from (select '||/'::regoper as c, '\"C\"'::regcollation as d) q;", "||/"),
+        ("select proargtypes::regtype[], proargtypes::regtype[]::text from pg_proc where oid = 65;", "[0:1]={integer,integer}|[0:1]={integer,integer}"),
+        ("select array_to_string(proargtypes::regtype[], ', ') from pg_proc where oid = 65;", "integer, integer"),
+        ("select oid::regoperator, oprcode::regprocedure, oprcode from pg_operator where oid = 96;", "=(integer,integer)|int4eq(integer,integer)|int4eq"),
+        ("drop table rr;", ""),
+    ]).await;
+}
+
+/// PostgreSQL's own functions and operators are listed, and a type's or an
+/// operator's function is told by its oid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_built_in_functions_and_operators_are_listed() {
+    in_order(&[""], &[
+        ("select oid::regprocedure from pg_proc where proname = 'abs' order by oid;", "abs(real) / abs(double precision) / abs(bigint) / abs(integer) / abs(smallint) / abs(numeric)"),
+        ("select p.oid, p.proname from pg_type t join pg_proc p on p.oid = t.typinput where t.typname = 'int4';", "42|int4in"),
+        ("select t.typname from pg_type t join pg_proc p on p.oid = t.typreceive where p.proname = 'int4recv';", "int4"),
+        ("select typinput::oid, typoutput::regproc::oid, typreceive, typsend from pg_type where typname = '_int4';", "750|751|array_recv|array_send"),
+        ("select typname from pg_type where typinput = 42;", "int4"),
+        ("select typname from pg_type where typinput = 'int4in'::regproc;", "int4"),
+        ("select typname from pg_type where typinput::oid in (42, 38) order by oid;", "int2 / int4"),
+        ("select oprname, oprleft::regtype, oprright::regtype, oprresult::regtype from pg_operator where oprcode = 'int4eq'::regproc;", "=|integer|integer|boolean"),
+        ("select oid::regoperator from pg_operator where oprcode = 'int4eq(int4,int4)'::regprocedure;", "=(integer,integer)"),
+        ("select oid::regoperator from pg_operator where oprcode = 65;", "=(integer,integer)"),
+        ("select o.oid::regoperator, p.proname from pg_operator o join pg_proc p on p.oid = o.oprcode where o.oid in (96, 98) order by o.oid;", "=(integer,integer)|int4eq / =(text,text)|texteq"),
+        ("select count(*) from pg_proc where oid in (select typinput from pg_type where typname in ('int4', 'text'));", "2"),
+        ("select oprcom::regoperator, oprnegate::regoperator, oprcanhash, oprcanmerge, oprrest, oprjoin from pg_operator where oid = 97;", ">(integer,integer)|>=(integer,integer)|f|f|scalarltsel|scalarltjoinsel"),
+        ("select proname, pronargs, provolatile, proisstrict, prorettype::regtype, prosrc, prokind, proretset from pg_proc where oid = 1299;", "now|0|s|t|timestamp with time zone|now|f|f"),
+        ("select pg_get_function_arguments(oid), pg_get_function_result(oid), pg_get_function_identity_arguments(oid) from pg_proc where oid = 3078;", "sequence_oid oid, OUT start_value bigint, OUT minimum_value bigint, OUT maximum_value bigint, OUT increment bigint, OUT cycle_option boolean, OUT cache_size bigint, OUT data_type oid|record|sequence_oid oid, OUT start_value bigint, OUT minimum_value bigint, OUT maximum_value bigint, OUT increment bigint, OUT cycle_option boolean, OUT cache_size bigint, OUT data_type oid"),
+        ("select pg_get_function_arguments(oid), pg_get_function_result(oid) from pg_proc where oid in (1067, 3972, 1371) order by oid;", "integer, integer|SETOF integer / OUT locktype text, OUT database oid, OUT relation oid, OUT page integer, OUT tuple smallint, OUT virtualxid text, OUT transactionid xid, OUT classid oid, OUT objid oid, OUT objsubid smallint, OUT virtualtransaction text, OUT pid integer, OUT mode text, OUT granted boolean, OUT fastpath boolean, OUT waitstart timestamp with time zone|SETOF record / double precision ORDER BY anyelement|anyelement"),
+        ("select proargtypes, proargmodes, proargnames, proallargtypes::regtype[], pronargdefaults from pg_proc where oid = 3078;", "26|{i,o,o,o,o,o,o,o}|{sequence_oid,start_value,minimum_value,maximum_value,increment,cycle_option,cache_size,data_type}|{oid,bigint,bigint,bigint,bigint,boolean,bigint,oid}|0"),
+        ("select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'pg_catalog' and p.proname = 'now';", "1"),
+        ("select count(*) from pg_proc where proname = 'nosuch';", "0"),
+        ("select typinput::regprocedure from pg_type where typname = 'text';", "textin(cstring)"),
+        ("select count(*) > 3000 from pg_proc;", "t"),
+        ("select oprname, count(*) from pg_operator where oprname in ('||', '@>') group by 1 order by 1;", "@>|17 / |||11"),
+        ("select q.typname from (select typname, typinput from pg_type) q where q.typinput = 42;", "int4"),
+        ("create function own_add(a int, b int) returns int language sql as 'select a + b'", ""),
+        ("select proname, pg_get_function_arguments(oid) from pg_proc where proname = 'own_add'", "own_add|a integer, b integer"),
+        ("select count(*) from pg_proc p left join pg_namespace n on n.oid = p.pronamespace where n.nspname <> 'pg_catalog' and n.nspname <> 'information_schema'", "1"),
+    ])
+    .await;
+}

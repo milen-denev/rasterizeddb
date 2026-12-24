@@ -349,7 +349,7 @@ const CATALOGUE: &[(&str, &str)] = &[
     (
         "pg_type",
         "oid:o typname:n typnamespace:o typowner:o typtype:c typcategory:c typdelim:c typrelid:o typelem:o \
-         typarray:o typinput:p typoutput:p typmodin:p typmodout:p typanalyze:p typsubscript:p typalign:c \
+         typarray:o typinput:p typoutput:p typreceive:p typsend:p typmodin:p typmodout:p typanalyze:p typsubscript:p typalign:c \
          typstorage:c typbasetype:o typcollation:o",
     ),
     ("pg_user", "usename:n usesysid:o"),

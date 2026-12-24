@@ -417,7 +417,7 @@ pub(crate) fn may_name_a_view(sql: &str) -> bool {
         memchr::memchr2_iter(word[0], word[0].to_ascii_uppercase(), b)
             .any(|i| b.len() - i >= word.len() && b[i..i + word.len()].eq_ignore_ascii_case(word))
     };
-    at(b"pg_") || at(b"__regclass_name") || at(b"__regproc") || at(b"information_schema.") || at(b"information_schema\"")
+    at(b"pg_") || at(b"__regclass_name") || at(b"__regproc") || at(b"__regcollation_name") || at(b"__regrole_name") || at(b"information_schema.") || at(b"information_schema\"")
 }
 
 /// A schema equivalent to the one the materialised view will have, for
@@ -584,6 +584,9 @@ pub async fn materialize(
     // Left alone the whole statement failed instead, which reads as "the index
     // could not be checked" rather than "there is no such index".
     rewritten = rewrite_reg_casts(&rewritten);
+    if let Some(oids) = crate::core::rql::catalog_model::with_oids(&rewritten) {
+        rewritten = oids;
+    }
 
     // One model for every relation of the statement built from it, and for
     // the functions that read the catalogue by oid while it runs
@@ -598,6 +601,12 @@ pub async fn materialize(
             let views = crate::core::rql::views::load(database, None, view_tx).await?;
             model.writable = Box::pin(Writable::load(database, &views, view_tx)).await?;
         }
+        // The built-in functions and operators the statement can use.
+        for (view, rows) in [("pg_proc", &mut model.functions_needed), ("pg_operator", &mut model.operators_needed)] {
+            if wanted.iter().any(|v| v == view) {
+                *rows = crate::core::rql::catalog_model::needed(&rewritten, view);
+            }
+        }
         let model = std::sync::Arc::new(model);
         crate::core::rql::catalog_model::publish(database.id, model.clone());
         Some(model)
@@ -609,7 +618,8 @@ pub async fn materialize(
     let system = SystemColumns::named_in(&words);
     for view in &wanted {
         let at = std::time::Instant::now();
-        let result = build(view, database, tx, catalog, model.as_deref(), system).await;
+        let function_oids = function_columns(view, &rewritten);
+        let result = build(view, database, tx, catalog, model.as_deref(), system, &function_oids).await;
         built_us.push((view.as_str(), at.elapsed().as_micros()));
         match result {
             Ok(temp) => {
@@ -656,6 +666,9 @@ const READS_MODEL: &[&str] = &[
     // `oid::regproc` and `oid::regprocedure`.
     "__regproc_name",
     "__regprocedure_name",
+    // `oid::regcollation`.
+    "__regcollation_name",
+    "__regrole_name",
 ];
 
 /// The system columns a statement asks a catalogue relation for. PostgreSQL
@@ -1946,6 +1959,24 @@ fn text(value: &str) -> V {
     V::T(value.to_string())
 }
 
+/// The columns of `view` that hold a function's name and whose oid `sql`
+/// reads (`catalog_model::with_oids`), each with its place.
+fn function_columns(view: &str, sql: &str) -> Vec<(usize, &'static str)> {
+    use crate::core::rql::catalog_model::OID_BESIDE;
+    if !from_model(view) || memchr::memmem::find(sql.as_bytes(), OID_BESIDE.as_bytes()).is_none() {
+        return Vec::new();
+    }
+    let words = words_of(sql);
+    let asked = |name: &str| words.contains(&format!("{OID_BESIDE}{name}"));
+    columns_of(view)
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+        .filter(|(_, (name, _))| crate::core::rql::reg_casts::HOLD_A_FUNCTION.contains(name) && asked(name))
+        .map(|(at, (name, _))| (at, *name))
+        .collect()
+}
+
 /// Adds the system columns the statement names to a relation's texts:
 /// `tableoid`, the relation's own, and `xmin`, the same for every row and
 /// every statement, since the relation keeps no version of its rows. A tool
@@ -2073,6 +2104,8 @@ async fn build(
     catalog: Option<&Arc<crate::core::database::catalog::DatabaseCatalog>>,
     model: Option<&crate::core::rql::catalog_model::Model>,
     system: SystemColumns,
+    // The function columns whose oids the statement asks for.
+    function_oids: &[(usize, &'static str)],
 ) -> Result<String, String> {
     let temp = temp_name(view, database);
 
@@ -2129,8 +2162,21 @@ async fn build(
         v if from_model(v) => {
             let model = model.ok_or_else(|| format!("{v} was asked for without the catalogue's model"))?;
             let columns = crate::core::rql::catalog_model::columns_of(v).expect("a model relation has columns");
-            let rows = crate::core::rql::catalog_model::rows_of(v, model).expect("a model relation has rows");
-            crate::core::rql::catalog_model::table_sql(&temp, columns, &rows)
+            let mut rows = crate::core::rql::catalog_model::rows_of(v, model).expect("a model relation has rows");
+            if function_oids.is_empty() {
+                crate::core::rql::catalog_model::table_sql(&temp, columns, &rows)
+            } else {
+                use crate::core::rql::catalog_model::{OID_BESIDE, function_oid_of};
+                let names: Vec<String> = function_oids.iter().map(|(_, column)| format!("{OID_BESIDE}{column}")).collect();
+                let columns: Vec<(&str, DbType)> =
+                    columns.iter().cloned().chain(names.iter().map(|name| (name.as_str(), DbType::I64))).collect();
+                for row in &mut rows {
+                    let oid = if let Some(V::I(oid)) = row.first() { *oid } else { 0 };
+                    let beside: Vec<V> = function_oids.iter().map(|(at, column)| function_oid_of(v, column, oid, &row[*at])).collect();
+                    row.extend(beside);
+                }
+                crate::core::rql::catalog_model::table_sql(&temp, &columns, &rows)
+            }
         }
         v if let Some(columns) = crate::pgwire::declared_partition_statements::analytics::columns_of(v) => {
             let rows = crate::pgwire::declared_partition_statements::analytics::rows_of(v, database, &tables, view_tx).await?;

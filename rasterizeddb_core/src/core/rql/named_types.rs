@@ -5,7 +5,7 @@
 //!
 //! - `pg_typeof(n)` of a column a derived table or a `WITH` makes of such a
 //!   value is told its type, as `output_types` tells it an enum's.
-//! - A `regclass` or `regtype` that is worked out (a derived table's column,
+//! - A `regclass`, a `regtype` or one of their kin that is worked out (a derived table's column,
 //!   a `CASE`, a literal's under `DISTINCT` or in a `UNION`) is put out as
 //!   the name PostgreSQL shows; it was the number. A plain cast is
 //!   `reg_casts`'s.
@@ -21,7 +21,8 @@ use crate::core::sql_scan::contains_ignore_ascii_case;
 /// `sql` with those written into it; `None` where it has none.
 pub(crate) fn rewrite(database: &Database, sql: &str) -> Option<String> {
     let typeof_call = contains_ignore_ascii_case(sql, b"pg_typeof");
-    let casts = contains_ignore_ascii_case(sql, b"regclass") || contains_ignore_ascii_case(sql, b"regtype");
+    const SHOWN: [&[u8]; 7] = [b"regclass", b"regtype", b"regrole", b"regnamespace", b"regoper", b"regcollation", b"regdictionary"];
+    let casts = contains_ignore_ascii_case(sql, b"reg") && SHOWN.iter().any(|ty| contains_ignore_ascii_case(sql, ty));
     if !typeof_call && !casts {
         return None;
     }
@@ -57,7 +58,7 @@ fn shown(sql: &str, branches: &[enum_order::Branch], several: bool) -> Vec<(usiz
     let mut edits = Vec::new();
     for branch in branches {
         let call = |k: usize, item: &PutOut| {
-            let function = kind(k).filter(|_| !item.sorted_by)?;
+            let function = kind(k)?;
             let text = item.text.trim();
             let lower = text.to_ascii_lowercase();
             let cast = lower.rsplit_once("::").is_some_and(|(_, ty)| ty.trim_start().starts_with("reg") && !ty.contains([')', ' ']));
@@ -67,6 +68,14 @@ fn shown(sql: &str, branches: &[enum_order::Branch], several: bool) -> Vec<(usiz
             let alone = !(literal && (several || branch.distinct));
             if ((cast || lower.starts_with("cast")) && alone) || lower.starts_with("to_reg") || lower.starts_with("__reg") {
                 return None;
+            }
+            // One the query is sorted by is cast to its own type: `reg_casts`
+            // shows that and sorts by the oid.
+            // (A statement on the catalogue has a column's cast read alone.)
+            let plain = text.bytes().all(|b| crate::core::sql_scan::is_identifier_byte(b) || matches!(b, b'.' | b'"'));
+            if item.sorted_by && (plain || !super::catalog_views::may_name_a_view(sql)) {
+                let ty = function.trim_start_matches("__").trim_end_matches("_name");
+                return Some(if plain { format!("{text}::{ty}") } else { format!("({text})::{ty}") });
             }
             Some(format!("{function}({text})"))
         };
@@ -124,8 +133,11 @@ mod tests {
             ("SELECT DISTINCT 't'::regclass", Some("SELECT DISTINCT __regclass_name('t'::regclass) AS \"regclass\"")),
             ("SELECT c, c AS d FROM (SELECT 't'::regclass AS c) q", Some("SELECT __regclass_name(c) AS \"c\", __regclass_name(c) AS d FROM (SELECT 't'::regclass AS c) q")),
             ("SELECT * FROM (SELECT 't'::regclass AS c, 1 AS d) q", Some("SELECT __regclass_name(\"q\".\"c\") AS \"c\", \"q\".\"d\" FROM (SELECT 't'::regclass AS c, 1 AS d) q")),
-            // The order of a regtype is its oid's.
-            ("SELECT c FROM (SELECT 'int4'::regtype AS c) q ORDER BY c", None),
+            // The order of a regtype is its oid's, which its cast is sorted by.
+            (
+                "SELECT c FROM (SELECT 'int4'::regtype AS c) q ORDER BY c",
+                Some("SELECT c::regtype AS \"c\" FROM (SELECT 'int4'::regtype AS c) q ORDER BY c"),
+            ),
             ("SELECT o FROM (SELECT 't'::regclass::oid AS o) q", None),
             (
                 "SELECT 't'::regclass UNION SELECT 'u'::regclass",

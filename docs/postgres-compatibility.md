@@ -210,9 +210,8 @@ are `bigint` and `text`, so:
 - `xid`, `cid` and `xid8` are described so too, and `xmin` as an `xid`: a row's
   version here has more than 32 bits, of which a client reads, and compares
   with, the lower 32;
-- `regclass`, `regtype` and `regnamespace` are described so, four bytes in the
-  binary form. `regproc`, `regprocedure` and `regrole` are described as `text`,
-  and so are their arrays. An array of a `reg` type is names where it is shown
+- `regclass`, `regtype` and their kin are described so, four bytes in the
+  binary form. An array of a `reg` type is names where it is shown
   and oids where it is compared; given to a function it is refused (0A000)
   until it is cast on to `oid[]` or `text[]`;
 - a session's temporary tables are listed by the catalogues and by
@@ -2244,12 +2243,23 @@ source) all run now and are no longer gaps. What is still missing:
   "Enum types" above), multirange types (`int4multirange`),
   NUMERIC `NaN`. A `money` value prints as a plain number (`12.5`), where
   PostgreSQL prints `$12.50`. `::regtype` over a column (`atttypid::regtype`) is the type's
-  name, and sorts and compares by its oid as in PostgreSQL, except as an
-  `ORDER BY` key of a grouped or `DISTINCT` query or a set operation, which
-  is refused
-  (0A000) rather than sorted by the name. The same over an expression, a
+  name, and sorts and compares by its oid as in PostgreSQL, in a grouped or
+  `DISTINCT` query and in a set operation too. Under `DISTINCT ON`, and in a
+  list with a `*`, such an `ORDER BY` key is refused (0A000) rather than sorted
+  by the name. The same over an expression, a
   call or an earlier cast (`(a + 1)::regtype`, `f(a)::regtype`,
-  `a::int::regtype`).
+  `a::int::regtype`), and for `regoper`, `regoperator`, `regcollation` and
+  `regdictionary`. `proargtypes::regtype[]` is the names of the types;
+  compared, it is refused (0A000).
+- **Catalogue rows**: `pg_proc` and `pg_operator` list the functions and
+  operators that PostgreSQL 18 has built in, whether or not this server can run
+  each; `pg_get_functiondef` of one is NULL, and `information_schema.routines`
+  lists a database's own functions alone. `pg_type.typinput` and the other
+  `regproc` columns show the function's name and compare as its oid
+  (`p.oid = t.typinput`, `oprcode = 'int4eq'::regproc`, `typinput::oid`). A
+  query sorted by one is sorted by the name. A statement that names `pg_proc`
+  with no condition on its `oid`, `proname` or schema fills some 3400 rows,
+  which takes about a tenth of a second.
 - **DDL**:
   `PARTITION BY RANGE`/`LIST` is built with limits (key columns only, no
   sub-partitioning): `docs/declarative-partitioning.md`.

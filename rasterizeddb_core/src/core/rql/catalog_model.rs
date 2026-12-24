@@ -27,9 +27,11 @@ use crate::core::database::relation::Relation;
 use crate::core::db_type::DbType;
 use crate::core::row::schema::{SchemaField, TableSchema};
 
+mod built_in;
 mod objects;
 mod relations;
 
+pub(crate) use built_in::{Needed, OID_BESIDE, function_named, function_oid_of, needed, operator_name, operator_oid, with_oids};
 pub(crate) use objects::{Described, ProcRow, UserTypes, trigger_definition, typed_columns, view_columns, view_columns_in};
 pub(crate) use relations::{information_schema_names, names as tool_relations};
 
@@ -231,6 +233,33 @@ const BUILTIN_TYPES: &[BuiltinType] = &[
     BuiltinType(4089, "regnamespace", 4, 'b', 'N', 4090, 0),
     BuiltinType(4096, "regrole", 4, 'b', 'N', 4097, 0),
     BuiltinType(5069, "xid8", 8, 'b', 'U', 271, 0),
+    // What the built-in functions alone take and return.
+    BuiltinType(32, "pg_ddl_command", 8, 'p', 'P', 0, 0),
+    BuiltinType(194, "pg_node_tree", -1, 'b', 'Z', 0, 100),
+    BuiltinType(269, "table_am_handler", 4, 'p', 'P', 0, 0),
+    BuiltinType(325, "index_am_handler", 4, 'p', 'P', 0, 0),
+    BuiltinType(2280, "language_handler", 4, 'p', 'P', 0, 0),
+    BuiltinType(2281, "internal", 8, 'p', 'P', 0, 0),
+    BuiltinType(2776, "anynonarray", 4, 'p', 'P', 0, 0),
+    BuiltinType(2970, "txid_snapshot", -1, 'b', 'U', 2949, 0),
+    BuiltinType(3115, "fdw_handler", 4, 'p', 'P', 0, 0),
+    BuiltinType(3310, "tsm_handler", 4, 'p', 'P', 0, 0),
+    BuiltinType(3361, "pg_ndistinct", -1, 'b', 'Z', 0, 100),
+    BuiltinType(3402, "pg_dependencies", -1, 'b', 'Z', 0, 100),
+    BuiltinType(3500, "anyenum", 4, 'p', 'P', 0, 0),
+    BuiltinType(3642, "gtsvector", -1, 'b', 'U', 3644, 0),
+    BuiltinType(3831, "anyrange", -1, 'p', 'P', 0, 0),
+    BuiltinType(3838, "event_trigger", 4, 'p', 'P', 0, 0),
+    BuiltinType(4537, "anymultirange", -1, 'p', 'P', 0, 0),
+    BuiltinType(4538, "anycompatiblemultirange", -1, 'p', 'P', 0, 0),
+    BuiltinType(4600, "pg_brin_bloom_summary", -1, 'b', 'Z', 0, 100),
+    BuiltinType(4601, "pg_brin_minmax_multi_summary", -1, 'b', 'Z', 0, 100),
+    BuiltinType(5017, "pg_mcv_list", -1, 'b', 'Z', 0, 100),
+    BuiltinType(5038, "pg_snapshot", -1, 'b', 'U', 5039, 0),
+    BuiltinType(5077, "anycompatible", 4, 'p', 'P', 0, 0),
+    BuiltinType(5078, "anycompatiblearray", -1, 'p', 'P', 0, 0),
+    BuiltinType(5079, "anycompatiblenonarray", 4, 'p', 'P', 0, 0),
+    BuiltinType(5080, "anycompatiblerange", -1, 'p', 'P', 0, 0),
     // Ranges and multiranges: `pg_range` pairs them with their subtypes.
     BuiltinType(3904, "int4range", -1, 'r', 'R', 3905, 0),
     BuiltinType(3906, "numrange", -1, 'r', 'R', 3907, 0),
@@ -256,18 +285,6 @@ const RANGES: &[(i64, i64, i64)] = &[
     (3926, 20, 4536),
 ];
 
-/// The receive functions `pg_type.typreceive` names, as `pg_proc` lists
-/// them. A driver tells an array from a base type by its receive function
-/// being `array_recv` (Npgsql does).
-const RECEIVE_FUNCTIONS: &[(i64, &str)] = &[
-    (2400, "array_recv"),
-    (2402, "record_recv"),
-    (2598, "domain_recv"),
-    (3532, "enum_recv"),
-    (3836, "range_recv"),
-    (4231, "multirange_recv"),
-];
-
 struct TypeRow {
     oid: i64,
     name: String,
@@ -276,7 +293,6 @@ struct TypeRow {
     category: char,
     elem: i64,
     array: i64,
-    receive: i64,
     collation: i64,
     namespace: i64,
     /// A domain's base type, its modifier, `NOT NULL` and default.
@@ -298,7 +314,6 @@ impl Default for TypeRow {
             category: 'A',
             elem: 0,
             array: 0,
-            receive: 2400,
             collation: 0,
             namespace: NS_CATALOG,
             base: 0,
@@ -334,12 +349,6 @@ fn typmod_functions(name: &str) -> (String, String) {
 fn type_rows() -> Vec<TypeRow> {
     let mut out = Vec::new();
     for b in BUILTIN_TYPES {
-        let receive = match b.3 {
-            'r' => 3836,
-            'm' => 4231,
-            _ if b.0 == 2249 => 2402,
-            _ => 0,
-        };
         out.push(TypeRow {
             oid: b.0,
             name: b.1.to_string(),
@@ -348,7 +357,6 @@ fn type_rows() -> Vec<TypeRow> {
             category: b.4,
             elem: 0,
             array: b.5,
-            receive,
             collation: b.6,
             ..TypeRow::default()
         });
@@ -378,7 +386,6 @@ fn type_rows_with(types: &UserTypes) -> Vec<TypeRow> {
             typtype: 'e',
             category: 'E',
             array: oid + 1,
-            receive: 3532,
             namespace: NS_PUBLIC,
             ..TypeRow::default()
         });
@@ -399,7 +406,6 @@ fn type_rows_with(types: &UserTypes) -> Vec<TypeRow> {
             typtype: 'd',
             category,
             array: oid + 1,
-            receive: 2598,
             collation,
             namespace: NS_PUBLIC,
             base,
@@ -441,7 +447,6 @@ fn type_rows_of(model: &Model) -> Vec<TypeRow> {
             typtype: 'c',
             category: 'C',
             array: oid + 1,
-            receive: 2402,
             namespace: NS_PUBLIC,
             relation: rel.oid,
             ..TypeRow::default()
@@ -966,6 +971,10 @@ pub(crate) struct Model {
     /// What can be written through each view: for the two functions that
     /// tell it, and read only for a statement that calls one.
     pub writable: crate::pgwire::view_catalogue::Writable,
+    /// The rows of PostgreSQL's own functions and operators its statement is
+    /// given (`built_in`).
+    pub functions_needed: Needed,
+    pub operators_needed: Needed,
 }
 
 impl Model {
@@ -2329,6 +2338,8 @@ pub(crate) async fn build_model(
         public_schema,
         owned_sequences,
         writable: Default::default(),
+        functions_needed: Default::default(),
+        operators_needed: Default::default(),
     }
 }
 
@@ -2824,6 +2835,9 @@ pub fn function_definition(oid: i64) -> Option<String> {
 /// `pg_get_function_result(oid)`, `pg_get_function_arguments(oid)` and
 /// `pg_get_function_identity_arguments(oid)`.
 pub fn function_text(oid: i64, what: &str) -> Option<String> {
+    if let Some(text) = built_in::function_text(oid, what) {
+        return text;
+    }
     let model = lookup()?;
     let p = model.procs.iter().find(|p| p.oid == oid)?;
     Some(match what {
@@ -2894,6 +2908,52 @@ pub fn routine_name(oid: i64, with_arguments: bool) -> Result<String, String> {
         format!("{name}({})", p.arg_oids.iter().map(of).collect::<Vec<_>>().join(","))
     };
     Ok(model.procs.iter().find(|p| p.oid == oid).map_or_else(|| oid.to_string(), name))
+}
+
+/// `oid::regcollation` as text: a built-in collation's name or a client's,
+/// `-` for 0 and the number for an oid none has.
+pub fn collation_name(oid: i64) -> String {
+    if oid == 0 {
+        return "-".to_string();
+    }
+    if let Some((_, name)) = COLLATIONS.iter().find(|(known, _)| *known == oid) {
+        return crate::core::rql::reg_casts::regclass_text(name);
+    }
+    lookup()
+        .and_then(|model| model.types.collations.iter().find(|c| collation_oid(&c.name) == oid).map(|c| c.name.clone()))
+        .map_or_else(|| oid.to_string(), |name| crate::core::rql::reg_casts::regclass_text(&name))
+}
+
+/// `oid::regrole` as text, the number for an oid of no role.
+pub fn role_shown(oid: i64) -> String {
+    match lookup().and_then(|model| model.role_name(oid)) {
+        Some(name) => crate::core::rql::reg_casts::regclass_text(&name),
+        None if oid == 0 => "-".to_string(),
+        None => oid.to_string(),
+    }
+}
+
+/// `oid::regnamespace` as text.
+pub fn namespace_shown(oid: i64) -> String {
+    match oid {
+        0 => "-".to_string(),
+        NS_CATALOG => "pg_catalog".to_string(),
+        NS_PUBLIC => "public".to_string(),
+        NS_INFORMATION_SCHEMA => "information_schema".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// The collations every database lists.
+pub(crate) const COLLATIONS: &[(i64, &str)] = &[(100, "default"), (950, "C"), (951, "POSIX")];
+
+/// `oid::regdictionary` as text.
+pub fn dictionary_name(oid: i64) -> String {
+    match crate::core::text_search::dictionaries().into_iter().find(|(known, _)| *known == oid) {
+        Some((_, name)) => name,
+        None if oid == 0 => "-".to_string(),
+        None => oid.to_string(),
+    }
 }
 
 /// `pg_relation_is_updatable(oid, triggers)`: the writes it takes, counted
@@ -3010,8 +3070,8 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]
             ("typarray", I64),
             ("typinput", STRING),
             ("typoutput", STRING),
-            ("typreceive", I64),
-            ("typsend", I64),
+            ("typreceive", STRING),
+            ("typsend", STRING),
             ("typalign", STRING),
             ("typstorage", STRING),
             ("typnotnull", BOOL),
@@ -3530,7 +3590,23 @@ fn am_oid(method: &str) -> i64 {
 /// The rows of a relation this module builds, `None` for one it does not.
 pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
     Some(match view {
-        "pg_type" => type_rows_of(model)
+        "pg_type" => {
+            let rows = type_rows_of(model);
+            let names: HashMap<i64, (String, char)> =
+                rows.iter().filter(|r| r.namespace == NS_CATALOG).map(|r| (r.oid, (r.name.clone(), r.typtype))).collect();
+            // The function a type's values are read or written with.
+            let function = |r: &TypeRow, way: &str| match r.typtype {
+                _ if r.elem != 0 && r.name.starts_with('_') => format!("array_{way}"),
+                // A domain is read as one, and written as its base type.
+                'd' if matches!(way, "in" | "recv") => format!("domain_{way}"),
+                'd' => match names.get(&r.base) {
+                    Some((name, _)) if name.starts_with('_') => format!("array_{way}"),
+                    Some((name, kind)) => built_in::type_function(name, *kind, way),
+                    None => format!("enum_{way}"),
+                },
+                kind => built_in::type_function(&r.name, kind, way),
+            };
+            rows
             .into_iter()
             .map(|r| {
                 let array = r.elem != 0 && r.name.starts_with('_');
@@ -3553,26 +3629,10 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     // An array type's are `array_in` / `array_out`, as in
                     // PostgreSQL: pgjdbc's type cache tells arrays by
                     // `typinput = 'array_in'::regproc`.
-                    t(match r.typtype {
-                        _ if array => "array_in".to_string(),
-                        'e' => "enum_in".to_string(),
-                        'd' => "domain_in".to_string(),
-                        'c' => "record_in".to_string(),
-                        'r' => "range_in".to_string(),
-                        'm' => "multirange_in".to_string(),
-                        _ => crate::core::rql::routine_names::of_type(&r.name, "in"),
-                    }),
-                    t(match r.typtype {
-                        _ if array => "array_out".to_string(),
-                        'e' => "enum_out".to_string(),
-                        'd' => "domain_out".to_string(),
-                        'c' => "record_out".to_string(),
-                        'r' => "range_out".to_string(),
-                        'm' => "multirange_out".to_string(),
-                        _ => crate::core::rql::routine_names::of_type(&r.name, "out"),
-                    }),
-                    V::I(r.receive),
-                    V::I(0),
+                    t(function(&r, "in")),
+                    t(function(&r, "out")),
+                    t(function(&r, "recv")),
+                    t(function(&r, "send")),
                     t(alignment(r.len)),
                     t(if r.len == -1 { "x" } else { "p" }),
                     V::B(r.not_null),
@@ -3581,53 +3641,22 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     V::I(0),
                     V::I(r.collation),
                     r.default.as_ref().map_or(V::N, t),
-                    t(if array { "array_subscript_handler" } else { "-" }),
+                    t(match r.typtype {
+                        _ if array => "array_subscript_handler",
+                        'b' => built_in::subscript_function(&r.name),
+                        _ => "-",
+                    }),
                     t(modifier_in),
                     t(modifier_out),
-                    t(if array { "array_typanalyze" } else { "-" }),
+                    t(if array { "array_typanalyze" } else { built_in::analyze_function(&r.name, r.typtype) }),
                     r.default.as_ref().map_or(V::N, t),
                     V::N,
                 ]
             })
-            .collect(),
+            .collect()
+        }
         "pg_proc" => {
-            let mut rows: Vec<Vec<V>> = RECEIVE_FUNCTIONS
-                .iter()
-                .map(|(oid, name)| {
-                    vec![
-                        V::I(*oid),
-                        t(*name),
-                        V::I(NS_CATALOG),
-                        V::I(BOOTSTRAP_ROLE),
-                        V::I(12),
-                        t("f"),
-                        V::I(0),
-                        V::B(false),
-                        V::I(3),
-                        t("2281 26 23"),
-                        t("s"),
-                        t(*name),
-                        V::B(false),
-                        V::B(true),
-                        V::I(1),
-                        V::I(0),
-                        V::I(0),
-                        t("-"),
-                        V::B(false),
-                        t("s"),
-                        V::I(0),
-                        V::N,
-                        V::N,
-                        V::N,
-                        V::N,
-                        V::N,
-                        V::N,
-                        V::N,
-                        V::N,
-                        V::N,
-                    ]
-                })
-                .collect();
+            let mut rows: Vec<Vec<V>> = built_in::function_rows(model);
             for p in &model.procs {
                 // `proargnames` holds every parameter's name, or is NULL
                 // when none has one; `RETURNS TABLE` adds its columns, mode
@@ -4816,13 +4845,13 @@ mod tests {
         let rows = type_rows();
         let int4_array = rows.iter().find(|r| r.oid == 1007).unwrap();
         assert_eq!(
-            (
-                int4_array.name.as_str(),
-                int4_array.elem,
-                int4_array.receive
-            ),
-            ("_int4", 23, 2400)
+            (int4_array.name.as_str(), int4_array.elem),
+            ("_int4", 23)
         );
+        let model = full_model();
+        let listed = rows_of("pg_type", &model).unwrap();
+        let received = |oid: i64| listed.iter().find(|row| matches!(row[0], V::I(o) if o == oid)).map(|row| row[16].literal());
+        assert_eq!((received(1007).as_deref(), received(23).as_deref()), (Some("'array_recv'"), Some("'int4recv'")));
         assert_eq!(rows.iter().find(|r| r.oid == 23).unwrap().array, 1007);
         // Every oid is listed once.
         let mut oids: Vec<i64> = rows.iter().map(|r| r.oid).collect();

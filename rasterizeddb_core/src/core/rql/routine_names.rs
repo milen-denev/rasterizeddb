@@ -160,6 +160,9 @@ pub(crate) fn of_type(name: &str, way: &str) -> String {
     let name = match name {
         "money" => "cash",
         "refcursor" => "text",
+        "polygon" => "poly",
+        "pg_brin_bloom_summary" => "brin_bloom_summary",
+        "pg_brin_minmax_multi_summary" => "brin_minmax_multi_summary",
         _ => name,
     };
     let apart = format!("{name}_{way}");

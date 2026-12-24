@@ -440,6 +440,12 @@ pub(crate) fn shown_by(ty: usize) -> Option<&'static str> {
         _ if ty == UNKNOWN || ty & ARRAY != 0 => None,
         REGCLASS => Some("__regclass_name"),
         REGTYPE => Some("__regtype_name"),
+        REGROLE => Some("__regrole_name"),
+        REGNAMESPACE => Some("__regnamespace_name"),
+        REGOPER => Some("__regoper_name"),
+        REGOPERATOR => Some("__regoperator_name"),
+        REGCOLLATION => Some("__regcollation_name"),
+        REGDICTIONARY => Some("__regdictionary_name"),
         _ => None,
     }
 }
@@ -758,6 +764,9 @@ pub(crate) fn of_call(name: &str, types: &[Option<usize>]) -> Option<usize> {
         "to_regprocedure" => typed(REGPROCEDURE, -1),
         "to_regnamespace" => typed(REGNAMESPACE, -1),
         "to_regrole" => typed(REGROLE, -1),
+        "to_regoper" => typed(REGOPER, -1),
+        "to_regoperator" => typed(REGOPERATOR, -1),
+        "to_regcollation" => typed(REGCOLLATION, -1),
         _ => None,
     }
 }
