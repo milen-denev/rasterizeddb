@@ -1875,8 +1875,9 @@ fn view_owner_refusal<'a>(
         if depth >= VIEW_DEPTH {
             return Some(("42501", format!("permission denied for view {}: views nest too deeply to check", view.name)));
         }
-        // What is kept in a materialized view is read as it is.
-        if reader.is_none() && view.kind != crate::core::rql::views::ViewKind::View {
+        // What is kept in a materialized view is read as it is, and a REFRESH
+        // writes nothing but that: its query is asked as the query it is.
+        if view.kind != crate::core::rql::views::ViewKind::View && (reader.is_none() || matches!(privilege, "INSERT" | "DELETE")) {
             return None;
         }
         let Some(owner) = privileges::owner_of(rows, &view.name) else {
