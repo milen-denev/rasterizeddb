@@ -1969,6 +1969,7 @@ impl<'a> Pass<'a> {
                         ("max" | "min", [ty]) => refused(wire_types::no_extreme(&name, *ty))?,
                         ("nullif", [a, b]) => refused(wire_types::no_operator(*a, "=", *b))?,
                         (_, [ty]) if distinct => refused(wire_types::not_told_apart(*ty))?,
+                        ("any" | "all" | "some", [_]) => prim.array = single(&arguments[0]).cloned().map(Box::new),
                         _ => {}
                     }
                 }
