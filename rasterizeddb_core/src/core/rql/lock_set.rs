@@ -1472,6 +1472,17 @@ fn relation_list(toks: &[Tok<'_>], mut i: usize, mode: TableMode, out: &mut Vec<
     }
 }
 
+/// The tables an `ALTER TABLE`, `DROP TABLE`, `CREATE INDEX` or `TRUNCATE`
+/// changes; none for any other statement.
+#[cfg(feature = "sharding")]
+pub(crate) fn changed_tables(sql: &str) -> Vec<String> {
+    if let Some(truncate) = super::truncate::parse(sql) {
+        return truncate.map(|t| t.tables).unwrap_or_default();
+    }
+    let (toks, _) = tokens_spanned(sql);
+    ddl_targets(&toks).unwrap_or_default().into_iter().map(|(name, _)| name).collect()
+}
+
 /// The ACCESS EXCLUSIVE targets of a DDL statement, or `None` if `toks` is
 /// not one of the DDL forms this reads.
 fn ddl_targets(toks: &[Tok<'_>]) -> Option<Vec<(String, TableMode)>> {

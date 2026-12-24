@@ -1460,6 +1460,10 @@ fn body_refusal(
             return Some((code.to_string(), message.to_string()));
         }
     }
+    #[cfg(feature = "sharding")]
+    if let Some((code, message)) = super::one_shard::refusal(database, state, text) {
+        return Some((code.to_string(), message));
+    }
     // Most of a body is reads and writes, and a trigger's runs for each row.
     let first = first_word(text);
     if !triggers::is_utility(first)

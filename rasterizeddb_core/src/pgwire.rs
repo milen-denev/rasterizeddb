@@ -57,6 +57,8 @@ pub mod broker_outbox;
 mod explain;
 mod temp_tables;
 #[cfg(feature = "sharding")]
+pub(crate) mod one_shard;
+#[cfg(feature = "sharding")]
 pub(crate) mod gateway_report;
 mod session_values;
 mod set_config;
@@ -18351,6 +18353,12 @@ where
         };
         // One of several is in their implicit block, the first too.
         let refused = if several { trigger_exec::refused_in_a_block(&stmt) } else { None };
+        #[cfg(feature = "sharding")]
+        if several && let Some((code, message)) = one_shard::refusal(database, state, &stmt) {
+            state.statement_failed = false;
+            fail_statement(state, stream, code, &message).await?;
+            break;
+        }
         let ran = match refused {
             Some(tag) => fail_statement(state, stream, "25001", &format!("{tag} cannot run inside a transaction block")).await,
             None => execute_text_statement(database, state, stream, &stmt).await,

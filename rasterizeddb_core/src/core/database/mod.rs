@@ -7652,9 +7652,10 @@ pub(crate) struct NativeConnection {
     /// Taken as it logs in, not at its first statement: a connection that
     /// sends none holds one of the listener's all the same.
     seat: Option<Result<crate::core::tenant_limits::Place, NoSeat>>,
-    /// A gateway opened it, for a client of its own.
+    /// A gateway opened it, for a client of its own: whether that login is
+    /// kept to this shard.
     #[cfg(feature = "sharding")]
-    by_gateway: bool,
+    by_gateway: Option<bool>,
 }
 
 /// Why a native connection has no place at its port, and what ends it.
@@ -7717,8 +7718,8 @@ impl NativeConnection {
             crate::auth::fill_random(&mut key);
             let registration = crate::core::cancel::register_session(key);
             #[cfg(feature = "sharding")]
-            if self.by_gateway {
-                registration.session.opened_by_a_gateway();
+            if let Some(pinned) = self.by_gateway {
+                registration.session.opened_by_a_gateway(pinned);
             }
             {
                 let mut a = registration.session.activity.lock().unwrap_or_else(|e| e.into_inner());
@@ -7907,6 +7908,7 @@ pub(crate) fn gateway_native_connection(
     role: &str,
     superuser: bool,
     multiplexed: bool,
+    pinned: bool,
 ) -> (NativeContext, StdArc<NativeConnection>) {
     let context = NativeContext {
         database: database.clone(),
@@ -7929,7 +7931,7 @@ pub(crate) fn gateway_native_connection(
         listed: None,
         seat: None,
         #[cfg(feature = "sharding")]
-        by_gateway: true,
+        by_gateway: Some(pinned),
     });
     (context, connection)
 }
@@ -8006,7 +8008,7 @@ impl DirectEndpoint {
             listed: None,
             seat: None,
             #[cfg(feature = "sharding")]
-            by_gateway: false,
+            by_gateway: None,
         });
         NativeDirect { context, connection }
     }
@@ -8100,7 +8102,7 @@ fn open_native_session(
         listed: None,
         seat: None,
         #[cfg(feature = "sharding")]
-        by_gateway: false,
+        by_gateway: None,
     }
 }
 
@@ -8317,6 +8319,11 @@ async fn serve_native_request(
     let notices = connection.notices.load(std::sync::atomic::Ordering::Relaxed);
     let activity = connection.activity(session).session.clone();
     activity.statement_started(&crate::pgwire::native_statement_shown(&request_vec));
+    // A gateway's client names the shard with each request (`route=`).
+    #[cfg(feature = "sharding")]
+    if activity.roams() {
+        activity.shard_named(crate::pgwire::one_shard::names_its_shard(&request_vec));
+    }
     let viewer = crate::core::cancel::Viewer { user: principal.user.clone(), superuser: principal.superuser };
     // Its statements are published in the connection's slot: what
     // `pg_cancel_backend` and a gateway's `CloseSession` stop
