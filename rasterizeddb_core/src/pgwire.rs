@@ -5446,6 +5446,7 @@ where
     // standard strings they mean, so describing, inlining and executing it all
     // read one kind of literal; see `sql_scan`.
     let signal = long_text_signal(state, &query);
+    let began = std::time::Instant::now();
     let read = reading(signal, || {
         let (query, failed) = match crate::core::sql_scan::normalize_string_literals(&query) {
             Ok(std::borrow::Cow::Borrowed(_)) => (query, None),
@@ -5469,7 +5470,11 @@ where
     });
     let (query, failed) = match read {
         Ok(read) => read,
-        Err(message) => (String::new(), Some((sqlstate_for(&message), message))),
+        Err(message) => {
+            let (_, at) = read_cstring_owned(payload, 0)?;
+            let (query, _) = read_cstring_owned(payload, at)?;
+            return fail_unrun(state, stream, began, &query, &message).await;
+        }
     };
     if let Some((code, message)) = failed {
         return fail_statement(state, stream, code, &message).await;
@@ -5663,10 +5668,11 @@ where
         if let Some(info) = state.statements.get_mut(&stmt) {
             let known = matches!(&info.text_slots, Some((at, slots)) if *at == generation && slots.len() == params.len());
             if !known {
-                let read = reading(signal, || param_infer::literal_types(database, cursors::query_of(&info.sql), params.len()));
+                let (began, sql) = (std::time::Instant::now(), info.sql.clone());
+                let read = reading(signal, || param_infer::literal_types(database, cursors::query_of(&sql), params.len()));
                 let mut slots = match read {
                     Ok(slots) => slots,
-                    Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await,
+                    Err(e) => return fail_unrun(state, stream, began, &sql, &e).await,
                 };
                 // MySQL and SQL Server compare their numbers by rules of their
                 // own: only a text column's value is read as text for them.
@@ -5695,10 +5701,11 @@ where
         let placed: Vec<Option<i32>> = match &info.inferred_oids {
             Some(oids) => oids.iter().map(|o| (*o != 0).then_some(*o)).collect(),
             None => {
-                let signal = long_text_signal(state, &info.sql);
-                match reading(signal, || param_infer::infer_where_placed(database, cursors::query_of(&info.sql), &[])) {
+                let (began, sql) = (std::time::Instant::now(), info.sql.clone());
+                let signal = long_text_signal(state, &sql);
+                match reading(signal, || param_infer::infer_where_placed(database, cursors::query_of(&sql), &[])) {
                     Ok(placed) => placed,
-                    Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await,
+                    Err(e) => return fail_unrun(state, stream, began, &sql, &e).await,
                 }
             }
         };
@@ -5718,9 +5725,10 @@ where
     if large_values::any(&params)
         && let Some(info) = state.statements.get(&stmt)
     {
-        let signal = long_text_signal(state, &info.sql);
-        if let Err(e) = reading(signal, || large_values::read_text(database, &info.sql, &mut params)) {
-            return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+        let (began, sql) = (std::time::Instant::now(), info.sql.clone());
+        let signal = long_text_signal(state, &sql);
+        if let Err(e) = reading(signal, || large_values::read_text(database, &sql, &mut params)) {
+            return fail_unrun(state, stream, began, &sql, &e).await;
         }
     }
 
@@ -5730,13 +5738,17 @@ where
     // PostgreSQL's sequence (slice B8, the pgjdbc and npgsql replays).
     // Execute checks again, for a change landing between Bind and Execute.
     if state.told_shape_mode(&stmt) == Some(ShapeChangeMode::Error) {
+        let began = std::time::Instant::now();
         match stale_in_error_mode(database, state, &stmt, &params).await? {
             Ok(false) => {}
             Ok(true) => {
                 state.note_shape_refused(&stmt);
                 return fail_statement(state, stream, "0A000", CACHED_PLAN_CHANGED).await;
             }
-            Err(reason) => return fail_stopped(state, stream, reason).await,
+            Err(reason) => {
+                let sql = state.statements.get(&stmt).map(|info| info.sql.clone());
+                return fail_stopped(state, stream, began, sql.as_deref().unwrap_or_default(), reason).await;
+            }
         }
     }
 
@@ -5871,16 +5883,42 @@ async fn until_stopped<T>(
 }
 
 /// Answers with the error of a description that was asked to stop.
-async fn fail_stopped<S>(
+fn fail_stopped<S>(
     state: &mut SessionState,
     stream: &mut S,
+    began: std::time::Instant,
+    sql: &str,
     reason: crate::core::cancel::CancelReason,
-) -> io::Result<()>
+) -> OnTheHeap<impl std::future::Future<Output = io::Result<()>>>
 where
     S: AsyncWrite + Unpin,
 {
-    let message = reason.eval_error().as_str();
-    fail_statement(state, stream, sqlstate_for(message), message).await
+    fail_unrun(state, stream, began, sql, reason.eval_error().as_str())
+}
+
+/// Answers with the error that ended a statement before it ran, while its
+/// text was read or described since `began`. `SHOW QUERIES` lists it as it
+/// lists one that was ended as it ran.
+fn fail_unrun<S>(
+    state: &mut SessionState,
+    stream: &mut S,
+    began: std::time::Instant,
+    sql: &str,
+    message: &str,
+) -> OnTheHeap<impl std::future::Future<Output = io::Result<()>>>
+where
+    S: AsyncWrite + Unpin,
+{
+    note_unrun(state, began, sql, message);
+    fail_statement(state, stream, sqlstate_for(message), message)
+}
+
+/// [`fail_unrun`]'s record in the statement log.
+fn note_unrun(state: &SessionState, began: std::time::Instant, sql: &str, message: &str) {
+    #[cfg(feature = "query_stats")]
+    crate::core::query_stats::never_ran(began, sql, &state.database_name, &state.principal.name, message, sqlstate_for(message));
+    #[cfg(not(feature = "query_stats"))]
+    let _ = (state, began, sql, message);
 }
 
 /// One signal, so one time limit, for a whole Describe of a statement that
@@ -5911,6 +5949,7 @@ where
     S: AsyncWrite + Unpin,
 {
     // Describe payload: byte ('S'|'P'), cstring name
+    let began = std::time::Instant::now();
     if payload.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -6012,7 +6051,7 @@ where
         let scratch = if (param_oids.is_empty() || param_oids.contains(&0)) && has_placeholder(read) {
             match param_scratch_relations(database, state, read).await? {
                 Ok(found) => found,
-                Err(reason) => return fail_stopped(state, stream, reason).await,
+                Err(reason) => return fail_stopped(state, stream, began, &sql, reason).await,
             }
         } else {
             Vec::new()
@@ -6028,7 +6067,7 @@ where
         let reported = param_infer::infer(database, &domain_free, &param_oids, &scratch);
         // The domains' catalogue may have gone unread for it.
         if let Some(reason) = crate::core::cancel::tripped() {
-            return fail_stopped(state, stream, reason).await;
+            return fail_stopped(state, stream, began, &sql, reason).await;
         }
         send_parameter_description(stream, &reported).await?;
         if let Some(info) = state.statements.get_mut(&stmt_name) {
@@ -6046,7 +6085,7 @@ where
     // placeholder is described at its parameter's type.
     let description = match description_now(database, state, &stmt_name, kind, &sql, &bound, generation).await? {
         Ok(description) => description,
-        Err(reason) => return fail_stopped(state, stream, reason).await,
+        Err(reason) => return fail_stopped(state, stream, began, &sql, reason).await,
     };
 
     // Try to produce RowDescription for SELECT; otherwise NoData.
@@ -7177,13 +7216,14 @@ where
     // check after the build stays, for a change landing while the statement
     // waits for its locks.
     if matches!(told, Some((ShapeChangeMode::Error, _))) {
+        let began = std::time::Instant::now();
         match stale_in_error_mode(database, state, &stmt_name, &params).await? {
             Ok(false) => {}
             Ok(true) => {
                 state.note_shape_refused(&stmt_name);
                 return fail_statement(state, stream, "0A000", CACHED_PLAN_CHANGED).await;
             }
-            Err(reason) => return fail_stopped(state, stream, reason).await,
+            Err(reason) => return fail_stopped(state, stream, began, query, reason).await,
         }
         // Found still good at a later epoch, the told epoch moved: read it
         // again.
@@ -18170,6 +18210,7 @@ where
     // Escape and dollar-quoted strings become standard strings before the
     // splitter or anything after it reads the text; see `sql_scan`.
     type Split<'a> = (std::borrow::Cow<'a, str>, Vec<String>);
+    let began = std::time::Instant::now();
     let read = reading(long_text_signal(state, query), || -> Result<Split<'_>, (&'static str, String)> {
         let text = crate::core::sql_scan::normalize_string_literals(query).map_err(|e| ("22025", e))?;
         let refused = crate::core::stack_limit::refuse_nesting(text.as_bytes())
@@ -18187,7 +18228,11 @@ where
             }
         }
     });
-    let (normalized, statements) = match read.unwrap_or_else(|message| Err((sqlstate_for(&message), message))) {
+    let read = read.unwrap_or_else(|message| {
+        note_unrun(state, began, query, &message);
+        Err((sqlstate_for(&message), message))
+    });
+    let (normalized, statements) = match read {
         Ok(read) => read,
         Err((code, message)) => {
             fail_statement(state, stream, code, &message).await?;

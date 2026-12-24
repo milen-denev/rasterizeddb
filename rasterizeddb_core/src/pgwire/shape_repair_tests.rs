@@ -931,9 +931,12 @@ async fn the_prepared_hot_path_takes_one_id_and_registers_nothing() {
 
 /// A description its session's time runs out for is an error, each time it is
 /// asked for, however the long text is reached: never NoData, which rows
-/// would follow, and never "the columns changed".
+/// would follow, and never "the columns changed". `SHOW QUERIES` lists it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_description_that_is_stopped_is_an_error() {
+    // The statement log is the process's: no test that empties it runs now.
+    #[cfg(feature = "query_stats")]
+    let _log = crate::core::query_stats::TEST_SERIAL.lock();
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path(), "desc_stop").await;
     let mut b = Client::connect(&db);
@@ -964,6 +967,14 @@ async fn a_description_that_is_stopped_is_an_error() {
         for described in [a.prepare("s", text).await, a.describe("s").await] {
             assert_eq!(error(&described).map(|(code, _)| code).as_deref(), Some("57014"), "{}: {described:?}", &text[..9]);
             assert!(!described.iter().any(|m| matches!(m, Msg::N | Msg::T(_))), "{}: {described:?}", &text[..9]);
+        }
+        #[cfg(feature = "query_stats")]
+        {
+            let head = &text[..text.len().min(28)];
+            let listed = crate::core::query_stats::recent(usize::MAX).into_iter().any(|r| {
+                r.sql.starts_with(head) && r.error.as_deref() == Some("canceling statement due to statement timeout")
+            });
+            assert!(listed, "not in the statement log: {head}");
         }
     }
     // Bind describes afresh once the columns may have changed.
