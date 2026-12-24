@@ -1629,14 +1629,20 @@ async fn a_long_computation_ends_with_its_statements_time() {
     let mut s = session(&db);
     ok(&db, &mut s, "CREATE TABLE big (id int PRIMARY KEY, v int, t text)").await;
     ok(&db, &mut s, "INSERT INTO big SELECT g, g % 97, md5(g::text) FROM generate_series(1, 20000) g").await;
+    // Its pairs with itself are fewer than a join may hold: those of `big` are
+    // more, and refused before the first is made.
+    ok(&db, &mut s, "CREATE TABLE half (id int PRIMARY KEY, t text)").await;
+    ok(&db, &mut s, "INSERT INTO half SELECT g, md5(g::text) FROM generate_series(1, 8000) g").await;
     ok(&db, &mut s, "CREATE FUNCTION fib(n int) RETURNS int LANGUAGE sql AS 'SELECT CASE WHEN n < 2 THEN n ELSE fib(n - 1) + fib(n - 2) END'").await;
     ok(&db, &mut s, "SET statement_timeout = 300").await;
     let within = std::time::Duration::from_secs(30);
     for sql in [
-        "SELECT sum(s) FROM (SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN 10000 PRECEDING AND 10000 FOLLOWING) AS s FROM big) q",
-        "SELECT count(*) FROM (SELECT count(*) OVER (ORDER BY v RANGE BETWEEN 50 PRECEDING AND 50 FOLLOWING) AS s FROM big) q",
-        "SELECT count(*) FROM big a JOIN big b ON a.t < b.t",
-        "SELECT count(*) FROM (SELECT a.id + b.id FROM big a, big b UNION SELECT 1) q",
+        // Frames with rows taken out are read again for each row. Others
+        // slide, and all of these end within the time.
+        "SELECT sum(s) FROM (SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN 10000 PRECEDING AND 10000 FOLLOWING EXCLUDE CURRENT ROW) AS s FROM big) q",
+        "SELECT sum(s) FROM (SELECT count(*) OVER (ORDER BY v RANGE BETWEEN 50 PRECEDING AND 50 FOLLOWING EXCLUDE GROUP) AS s FROM big) q",
+        "SELECT count(*) FROM half a JOIN half b ON a.t < b.t",
+        "SELECT count(*) FROM (SELECT a.id + b.id FROM half a, half b UNION SELECT 1) q",
         "SELECT count(array_remove(a, g)) FROM (SELECT array_agg(g) AS a FROM generate_series(1, 20000) g) x, generate_series(1, 20000) g",
         "SELECT jsonb_path_exists((SELECT jsonb_agg(id) FROM big), '$[*] ? (exists($[*] ? (@ < -1)))')",
         "SELECT sum(repeat('9', 100000)::numeric) IS NULL FROM big",
@@ -1663,7 +1669,7 @@ async fn a_long_computation_ends_with_its_statements_time() {
     // In a block it fails the block, which is rolled back as any other.
     ok(&db, &mut s, "BEGIN").await;
     ok(&db, &mut s, "INSERT INTO big VALUES (-1, 0, 'x')").await;
-    let e = send(&db, &mut s, "SELECT count(*) FROM big a JOIN big b ON a.t < b.t").await.unwrap_err();
+    let e = send(&db, &mut s, "SELECT count(*) FROM half a JOIN half b ON a.t < b.t").await.unwrap_err();
     assert!(e.contains("57014"), "{e}");
     let e = send(&db, &mut s, "SELECT 1").await.unwrap_err();
     assert!(e.contains("25P02"), "{e}");

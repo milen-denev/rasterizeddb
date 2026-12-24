@@ -1202,7 +1202,21 @@ fn reads_as(from: i64, to: i64) -> bool {
 /// the query's rows are written as a COPY's are. `None` when the statement
 /// is not one, or says something a COPY cannot.
 #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
-pub(super) async fn insert_select<S>(
+pub(super) fn insert_select<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+) -> super::OnTheHeap<impl std::future::Future<Output = io::Result<Option<()>>>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    Box::pin(run_insert_select(database, state, stream, stmt))
+}
+
+/// [`insert_select`]'s work.
+#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+async fn run_insert_select<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
     stream: &mut S,

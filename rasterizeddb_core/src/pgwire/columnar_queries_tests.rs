@@ -811,10 +811,10 @@ async fn a_set_operations_stored_and_computed_values_meet() {
             ("SELECT count(*) FROM (SELECT na, id FROM so WHERE id = 1 UNION SELECT na, 1 FROM so WHERE id = 2) q", "1"),
             ("SELECT count(*) FROM (SELECT so.* FROM so WHERE id < 3 INTERSECT SELECT so.* FROM so JOIN sp ON sp.id = so.id WHERE sp.x < 3) q", "2"),
             ("SELECT count(*) FROM (SELECT so.ts FROM so JOIN sp ON sp.id = so.id UNION SELECT ts + interval '0' FROM so) q", "3"),
-            ("SELECT ia FROM so UNION SELECT ARRAY[3] ORDER BY 1", "{1,2} / {3} / {10}"),
+            ("SELECT ia FROM so UNION SELECT ARRAY[3] ORDER BY 1", "{1,2} / {3} / {10} / "),
             ("SELECT vb FROM so WHERE id < 3 UNION ALL SELECT '01'::varbit ORDER BY 1", "0001 / 01 / 1"),
             ("SELECT ts FROM so UNION SELECT '2026-01-01 12:00'::timestamp ORDER BY 1 DESC", " / 2026-01-02 10:00:00 / 2026-01-01 12:00:00 / 2026-01-01 10:00:00"),
-            ("SELECT ir FROM so UNION SELECT '(,2)'::int4range ORDER BY 1", "(,2) / [1,5) / [2,3)"),
+            ("SELECT ir FROM so UNION SELECT '(,2)'::int4range ORDER BY 1", "(,2) / [1,5) / [2,3) / "),
             // A constant is read as the column's type, and arrays of two
             // element types are one column.
             ("SELECT ir FROM so WHERE id < 3 UNION SELECT '[1,5)' ORDER BY 1", "[1,5) / [2,3)"),

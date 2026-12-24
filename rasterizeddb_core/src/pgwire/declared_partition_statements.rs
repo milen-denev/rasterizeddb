@@ -1168,7 +1168,25 @@ fn index_names_column(stmt: &str, key: &str) -> bool {
 /// What is asked of a parent other than its rows: DDL carried to its
 /// partitions, and what a parent does not take (a trigger, a policy, a
 /// `COPY … FROM`). `Ok(true)` when the statement was answered here.
-pub(super) async fn intercept<S>(database: &Arc<Database>, state: &mut SessionState, stream: &mut S, stmt: &str) -> io::Result<bool>
+pub(super) fn intercept<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+) -> super::OnTheHeap<impl std::future::Future<Output = io::Result<bool>>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    Box::pin(ask_parent(database, state, stream, stmt))
+}
+
+/// [`intercept`]'s work.
+async fn ask_parent<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+) -> io::Result<bool>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {

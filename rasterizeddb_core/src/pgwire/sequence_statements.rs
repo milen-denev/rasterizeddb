@@ -65,7 +65,20 @@ async fn link_refusal(
     (!same).then(|| ("55000", "sequence must have same owner as table it is linked to".to_string()))
 }
 
-pub(super) async fn handle_sequence_statement<S>(
+pub(super) fn handle_sequence_statement<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    parsed: Result<SequenceStatement, sequence_catalog::Refusal>,
+) -> super::OnTheHeap<impl std::future::Future<Output = io::Result<()>>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    Box::pin(run_sequence_statement(database, state, stream, parsed))
+}
+
+/// [`handle_sequence_statement`]'s work.
+async fn run_sequence_statement<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
     stream: &mut S,

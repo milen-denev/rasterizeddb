@@ -132,8 +132,26 @@ fn prune(database: &Database, state: &mut SessionState) {
     state.temp_tables.retain(|t| database.has_table(&t.real));
 }
 
+/// Whether `stmt` is a `CREATE TEMP TABLE` ([`handle_create`]).
+pub(super) fn is_create(stmt: &str) -> bool {
+    parse_create_temp(stmt).is_some()
+}
+
 /// Handles `CREATE TEMP TABLE`; `Ok(false)` for any other statement.
-pub(super) async fn handle_create<S>(
+pub(super) fn handle_create<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+) -> super::OnTheHeap<impl std::future::Future<Output = io::Result<bool>>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    Box::pin(run_create(database, state, stream, stmt))
+}
+
+/// [`handle_create`]'s work.
+async fn run_create<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
     stream: &mut S,

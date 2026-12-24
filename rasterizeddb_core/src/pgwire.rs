@@ -9623,7 +9623,20 @@ fn leaves_a_failed_block(stmt: &str) -> bool {
 /// point: a statement can fail at parse, at name resolution, or in the engine,
 /// and a path that reports without poisoning lets the block commit with a hole
 /// in it.
-async fn fail_statement<S>(
+fn fail_statement<S>(
+    state: &mut SessionState,
+    stream: &mut S,
+    sqlstate: &str,
+    message: &str,
+) -> OnTheHeap<impl std::future::Future<Output = io::Result<()>>>
+where
+    S: AsyncWrite + Unpin,
+{
+    Box::pin(report_failure(state, stream, sqlstate, message))
+}
+
+/// [`fail_statement`]'s work.
+async fn report_failure<S>(
     state: &mut SessionState,
     stream: &mut S,
     sqlstate: &str,
@@ -13201,7 +13214,25 @@ fn relational_rewrites(sql: &str, database: &Database) -> Result<Option<String>,
 /// Called on every path a table DDL statement takes: the statement path,
 /// and a block's, which defers a `DROP TABLE` to its commit before the
 /// statement path would see it.
-async fn catalog_guards<S>(database: &Arc<Database>, state: &mut SessionState, stream: &mut S, stmt: &str) -> io::Result<bool>
+fn catalog_guards<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+) -> OnTheHeap<impl std::future::Future<Output = io::Result<bool>>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    Box::pin(ask_catalog_guards(database, state, stream, stmt))
+}
+
+/// [`catalog_guards`]' work.
+async fn ask_catalog_guards<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+) -> io::Result<bool>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -13290,6 +13321,12 @@ where
 fn ships_its_text(database: &Database, stmt: &str) -> bool {
     database.replication.is_active() && !crate::core::rql::statement_snapshot::is_read_only(cursors::query_of(stmt))
 }
+
+/// The future of a function that makes it on the heap itself, and is no
+/// `async fn` for that: `Box::pin(f(…))` puts what `f` gives on the stack of
+/// whoever writes it first, and in a build without optimization every such
+/// place of a function keeps its own room there for as long as it runs.
+type OnTheHeap<F> = std::pin::Pin<Box<F>>;
 
 /// A statement's work, an unwind out of it (`stack_limit::said`) as `Err` of
 /// what it says. A real panic goes on.
@@ -13461,14 +13498,14 @@ where
             describing(
                 database,
                 stmt,
-                Unwinding(Box::pin(execute_single_statement_unscoped(
+                Unwinding(execute_single_statement_unscoped(
                     database,
                     state,
                     stream,
                     stmt,
                     result_formats,
                     omit_description,
-                ))),
+                )),
             ),
         ),
     )
@@ -13543,7 +13580,26 @@ fn stored_ddl(stmt: &str) -> Option<String> {
     crate::core::sql_scan::spaced_identifiers(stmt)
 }
 
-async fn execute_single_statement_unscoped<S>(
+/// A statement's work, in the session as it is.
+fn execute_single_statement_unscoped<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+    result_formats: &[i16],
+    omit_description: bool,
+) -> OnTheHeap<impl std::future::Future<Output = io::Result<()>>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    Box::pin(run_single_statement(database, state, stream, stmt, result_formats, omit_description))
+}
+
+/// [`execute_single_statement_unscoped`]'s work. Every statement of a
+/// trigger's body runs one of these inside another, and what one takes of
+/// the stack is how deep a cascade may go: a large future is made elsewhere
+/// ([`OnTheHeap`]).
+async fn run_single_statement<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
     stream: &mut S,
@@ -14119,7 +14175,7 @@ where
         }
         None => {}
     }
-    if temp_tables::handle_create(database, state, stream, stmt).await? {
+    if temp_tables::is_create(stmt) && temp_tables::handle_create(database, state, stream, stmt).await? {
         return Ok(());
     }
     if crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "DISCARD") {
@@ -14355,7 +14411,10 @@ where
     }
     // Table DDL checked against views, sequences and triggers
     // (`catalog_guards`), a routine body's as the client's own.
-    if (!state.view_internal || policy_paths::body_table_ddl(state, stmt)) && catalog_guards(database, state, stream, stmt).await? {
+    if (!state.view_internal || policy_paths::body_table_ddl(state, stmt))
+        && crate::core::rql::views::table_ddl(stmt).is_some()
+        && catalog_guards(database, state, stream, stmt).await?
+    {
         return Ok(());
     }
     let without_bodies = stmt;
@@ -15225,7 +15284,7 @@ where
         }
     }
 
-    let source_read = crate::core::rql::cte::materialize(stmt, database, effective_tx);
+    let source_read = Box::pin(crate::core::rql::cte::materialize(stmt, database, effective_tx));
     let materialized = match crate::core::rql::statement_snapshot::under(source.clone(), source_read).await {
         Ok(m) => m,
         Err(e) => {
@@ -15247,7 +15306,7 @@ where
     // the same way a CTE does, and for the same reason: the scan reads one
     // relation at a time. Run after the CTE rewrite so a derived table inside a
     // CTE body is handled too.
-    let source_read = crate::core::rql::cte::materialize_derived(after_cte, database, effective_tx);
+    let source_read = Box::pin(crate::core::rql::cte::materialize_derived(after_cte, database, effective_tx));
     let derived =
         match crate::core::rql::statement_snapshot::under(source.clone(), source_read).await {
             Ok(d) => d,

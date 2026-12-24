@@ -80,7 +80,20 @@ async fn without_partitions(
     Ok(out)
 }
 
-pub(super) async fn handle_type_statement<S>(
+pub(super) fn handle_type_statement<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    parsed: Result<TypeStatement, user_types::Refusal>,
+) -> super::OnTheHeap<impl std::future::Future<Output = io::Result<()>>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    Box::pin(run_type_statement(database, state, stream, parsed))
+}
+
+/// [`handle_type_statement`]'s work.
+async fn run_type_statement<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
     stream: &mut S,
@@ -296,7 +309,20 @@ async fn apply_change(
 }
 
 /// `CREATE DOMAIN`, `DROP DOMAIN`, `ALTER DOMAIN` (`core::rql::domains`).
-pub(super) async fn handle_domain_statement<S>(
+pub(super) fn handle_domain_statement<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    parsed: Result<crate::core::rql::domains::DomainStatement, user_types::Refusal>,
+) -> super::OnTheHeap<impl std::future::Future<Output = io::Result<()>>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    Box::pin(run_domain_statement(database, state, stream, parsed))
+}
+
+/// [`handle_domain_statement`]'s work.
+async fn run_domain_statement<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
     stream: &mut S,
