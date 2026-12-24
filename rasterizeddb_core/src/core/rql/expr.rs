@@ -921,6 +921,7 @@ fn no_such_cast(target: &str) -> String {
     // (`regconfig`, `anyelement`, `pg_snapshot`: PostgreSQL's, not in the
     // engine's list.)
     let known = ["any", "pg_", "reg"].iter().any(|head| folded.starts_with(head))
+        || matches!(folded.as_str(), "event_trigger" | "internal" | "language_handler" | "txid_snapshot")
         || crate::core::rql::catalog_model::type_oid_by_name(&folded) != 0
         || crate::core::rql::lexer_alter::parse_column_type(&[bare]).is_ok();
     if !one_name || known {
@@ -12737,7 +12738,9 @@ mod tests {
         for (target, name) in [("nosuchtype", "nosuchtype"), ("NoSuch(3)", "nosuch"), ("\"No Such\"", "No Such"), ("public.nosuch", "public.nosuch")] {
             assert_eq!(parse(&format!("v::{target}"), &s).unwrap_err(), format!("type \"{name}\" does not exist"));
         }
-        assert_eq!(parse("v::xid", &s).unwrap_err(), "cast to 'xid' is not supported yet");
+        for there in ["xid", "trigger", "internal"] {
+            assert_eq!(parse(&format!("v::{there}"), &s).unwrap_err(), format!("cast to '{there}' is not supported yet"));
+        }
     }
 
     /// A cast keeps its type modifier, as PostgreSQL 17's explicit cast

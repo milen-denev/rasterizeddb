@@ -9726,6 +9726,21 @@ where
         _ => None,
     };
     let message = null_message.as_deref().unwrap_or(message);
+    // `'(1,x)'::t`: a table's row type is one, though nothing casts to it
+    // yet; the cast's reader does not know the tables.
+    let row_type = message
+        .strip_prefix("type \"")
+        .and_then(|m| m.strip_suffix("\" does not exist"))
+        .filter(|_| {
+            state.error_text.contains("::") || crate::core::sql_scan::contains_ignore_ascii_case(&state.error_text, b"cast")
+        })
+        .map(|name| name.strip_prefix("public.").unwrap_or(name))
+        .filter(|name| state.catalog.get(&state.database_name).is_some_and(|d| d.schema_view(name).is_some()))
+        .map(|name| format!("cast to '{name}' is not supported yet"));
+    let (sqlstate, message) = match &row_type {
+        Some(message) => ("0A000", message.as_str()),
+        None => (sqlstate, message),
+    };
     // A name that is no column or function, which the engine's readers word
     // their own way: PostgreSQL's 42703 or 42883 (`undefined_names`).
     let diagnosed = undefined_names::subject(message).and_then(|function| {

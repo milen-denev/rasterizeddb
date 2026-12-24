@@ -482,6 +482,10 @@ async fn a_type_is_dropped_with_its_columns() {
         ("DROP DOMAIN pos, plain CASCADE", ""),
         ("SELECT * FROM tt ORDER BY m", "2|sad|NULL|sad|4 / 1|happy|{sad,ok}|ok|3"),
         ("SELECT 5::pos", "!42704 type \"pos\" does not exist"),
+        // A table's row type is one, if not one to cast to yet.
+        ("CREATE TABLE row_t (a int)", ""),
+        ("SELECT NULL::row_t", "!0A000 cast to 'row_t' is not supported yet"),
+        ("DROP TABLE row_t", ""),
         ("DROP TYPE mood CASCADE", ""),
         ("SELECT * FROM tt ORDER BY id", "1|ok|3 / 2|sad|4"),
         ("SELECT 1 FROM tv", "!42P01 relation \"tv\" does not exist"),
