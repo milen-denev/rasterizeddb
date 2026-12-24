@@ -853,10 +853,12 @@ fn may_order(sql: &str) -> bool {
 /// Whether `sql` may compare a column with a string, which an enum's has to
 /// be a label of.
 fn may_compare(sql: &str) -> bool {
+    // (`=` and `IN` compare in a select list too.)
     sql.contains('\'')
-        && ["where", "join", "case", "coalesce", "nullif", "having", "filter", "update", "distinct"]
-            .iter()
-            .any(|word| crate::core::sql_scan::contains_ignore_ascii_case(sql, word.as_bytes()))
+        && (sql.contains('=')
+            || ["where", "join", "case", "coalesce", "nullif", "having", "filter", "update", "distinct", " in (", " in("]
+                .iter()
+                .any(|word| crate::core::sql_scan::contains_ignore_ascii_case(sql, word.as_bytes())))
 }
 
 /// The tables and views a statement may name, with their columns.
