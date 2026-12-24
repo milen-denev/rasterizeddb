@@ -8,7 +8,7 @@
 //! (`quote_ident` is in the conditions because the engine does not compute it,
 //! as it does `md5`.)
 
-use super::columnar_marks_tests::{SWITCH, grouped, line, move_now};
+use super::columnar_marks_tests::{SWITCH, grouped, line, move_now, stored};
 use super::columnar_types_tests::shown;
 use super::correlated_subquery_tests::pg_rows;
 use super::owner_tests::{Session, ok, send, session};
@@ -21,8 +21,8 @@ fn scanned(name: &str) {
     fallback::scanned_for_tests().lock().unwrap().insert(name.to_string());
 }
 
-/// Both tables, `{p}h` a row table and `{p}c` column-only: three row groups
-/// and some rows in the row files, some deleted and some changed.
+/// Both tables, `{p}h` a row table and `{p}c` column-only: row groups of a
+/// thousand rows at most, whose ids are apart, and some rows in the row files, some deleted and some changed.
 async fn both(db: &Arc<Database>, s: &mut Session, p: &str) {
     let columns = "id INT NOT NULL, n INT, s TEXT, m NUMERIC(10,2), w NUMERIC, b BOOLEAN, d DATE, f FLOAT8";
     ok(db, s, &format!("CREATE TABLE {p}h ({columns})")).await;
@@ -82,21 +82,25 @@ async fn a_scanned_table_answers_as_a_row_table() {
 }
 
 /// A group is read only where its numbers may hold a row the condition is
-/// true for.
+/// true for: all of them (`None`) for one that rules none out. (A load's first
+/// rows are a group of their own, so a thousand rows may be in two.)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_scan_skips_the_groups_its_condition_rules_out() {
     let _on = SWITCH.read().await;
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
     both(&db, &mut s, "sg").await;
+    let all = crate::core::columnar::store::manifest(&stored(&db, "sgc").io_schema).await.unwrap().live().count();
+    assert!(all >= 3, "{all} groups");
     for (condition, groups, want) in [
-        ("quote_ident(s) <> '' AND id = 1502", 1, "1"),
-        ("quote_ident(s) <> '' AND id > 2100 AND id <= 2110", 1, "7"),
-        ("quote_ident(s) <> '' AND (id < 5 OR id > 2999)", 2, "12"),
-        ("quote_ident(s) <> '' AND id > 5000", 0, "0"),
-        ("quote_ident(s) <> '' AND n >= 0", 3, "1808"),
-        ("quote_ident(s) <> '' AND f < 1", 3, "5"),
+        ("quote_ident(s) <> '' AND id = 1502", Some(1), "1"),
+        ("quote_ident(s) <> '' AND id > 2100 AND id <= 2110", Some(1), "7"),
+        ("quote_ident(s) <> '' AND (id < 5 OR id > 2999)", Some(2), "12"),
+        ("quote_ident(s) <> '' AND id > 5000", Some(0), "0"),
+        ("quote_ident(s) <> '' AND n >= 0", None, "1808"),
+        ("quote_ident(s) <> '' AND f < 1", None, "5"),
     ] {
+        let groups = groups.unwrap_or(all);
         let _ = scans_of("sgc");
         for t in ["sgh", "sgc"] {
             assert_eq!(line(&db, &mut s, &format!("SELECT count(*) FROM {t} WHERE {condition}")).await, want, "{t}: {condition}");
