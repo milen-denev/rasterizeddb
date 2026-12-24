@@ -88,8 +88,14 @@ async fn an_sql_functions_body_reads_the_session_of_its_caller() {
     assert_eq!(column(&db, &mut s, "SELECT id FROM cu WHERE is_me(who)").await, ["1"]);
     assert_eq!(column(&db, &mut s, "SELECT id FROM cu WHERE may('cu') ORDER BY id").await, ["1", "2"]);
     assert_eq!(column(&db, &mut s, "SELECT may('nu')").await, ["f"]);
+    assert_eq!(column(&db, &mut s, "SELECT may('c' || 'u')").await, ["t"]);
     // A table's name out of a column.
-    for asked in ["may(relname)", "has_table_privilege(relname, 'SELECT')", "has_table_privilege(oid, 'SELECT')"] {
+    for asked in [
+        "may(relname)",
+        "has_table_privilege(relname, 'SELECT')",
+        "has_table_privilege('public.' || relname, 'SELECT')",
+        "has_table_privilege(oid, 'SELECT')",
+    ] {
         let sql = format!("SELECT relname FROM pg_class WHERE relname IN ('cu', 'nu') AND {asked} ORDER BY relname");
         assert_eq!(column(&db, &mut s, &sql).await, ["cu"], "{asked}");
     }

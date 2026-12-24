@@ -137,6 +137,10 @@ fn name_argument(argument: &str, session: &Session) -> Option<String> {
         }
         _ => {}
     }
+    // One constant, not `'a' || 'b'`.
+    if !a.starts_with('\'') || crate::core::sql_scan::string_literal_end(a.as_bytes(), 0, false) != a.len() {
+        return None;
+    }
     a.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')).map(|x| x.replace("''", "'"))
 }
 
@@ -146,7 +150,10 @@ fn uncast(argument: &str) -> &str {
     use crate::core::rql::column_default::peel_enclosing_parens;
     let mut a = peel_enclosing_parens(argument);
     loop {
-        let inner = text_cast(a).or_else(|| a.split("::").next()).map_or(a, peel_enclosing_parens);
+        // (Types alone follow a cast of the whole: not `'a'::text || b`.)
+        let of_type = |b: u8| is_identifier_byte(b) || b.is_ascii_whitespace() || b".:\"(),[]".contains(&b);
+        let cast = a.split_once("::").filter(|(_, ty)| ty.bytes().all(of_type)).map(|(x, _)| x);
+        let inner = text_cast(a).or(cast).map_or(a, peel_enclosing_parens);
         if inner.len() == a.len() {
             return a;
         }
@@ -173,12 +180,14 @@ fn is_text_type(ty: &str) -> bool {
 }
 
 /// Whether an expression gives a relation's name and not its oid: one cast to
-/// text, or a column called so (`relname`, `tablename`).
+/// text, one put together (`schemaname || '.' || tablename`), or a column
+/// called so (`relname`, `tablename`).
 fn gives_a_name(expression: &str) -> bool {
     let e = crate::core::rql::column_default::peel_enclosing_parens(expression);
     let last = e.rsplit('.').next().unwrap_or(e).trim_matches('"');
     text_cast(e).is_some()
         || e.rsplit_once("::").is_some_and(|(_, ty)| is_text_type(ty))
+        || crate::core::sql_scan::split_top_level(e, b'|').len() > 1
         || (last.bytes().all(is_identifier_byte) && last.to_ascii_lowercase().ends_with("name"))
 }
 
@@ -1719,7 +1728,8 @@ mod tests {
             assert_eq!(asked(&format!("{named}, 'SELECT'")).as_deref(), Some("TRUE"), "{named}");
             assert_eq!(asked(&format!("{named}, CAST(('INSERT') AS text)")).as_deref(), Some("FALSE"), "{named}");
         }
-        for name in ["CAST((x) AS text)", "x::text", "c.relname", "\"tablename\""] {
+        let put_together = ["'c' || 'u'", "CAST(('c' || 'u') AS text)", "'public.'::text || relname", "s.nspname || '.' || c.relname"];
+        for name in ["CAST((x) AS text)", "x::text", "c.relname", "\"tablename\""].into_iter().chain(put_together) {
             assert_eq!(asked(&format!("{name}, 'SELECT'")), Some(format!("(({name}) IN ('cu', 'public.cu'))")));
         }
         let oid = crate::core::rql::catalog_model::oid_of("cu");
