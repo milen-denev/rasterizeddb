@@ -3223,7 +3223,7 @@ async fn fire_write(
     };
     let quoted = quote_ident(table);
     let stmt = stmt.trim().trim_end_matches(';').trim_end();
-    let returning_list = crate::core::rql::lexer_ir::returning_split(stmt).map(|(_, tail)| tail.trim().to_string());
+    let mut returning_list = crate::core::rql::lexer_ir::returning_split(stmt).map(|(_, tail)| tail.trim().to_string());
     let head = crate::core::rql::lexer_ir::returning_split(stmt).map(|(h, _)| h).unwrap_or(stmt).trim();
     // The name RETURNING knows the target by.
     let known_as = known_as(head, table);
@@ -3323,6 +3323,16 @@ async fn fire_write(
             let Some(target) = crate::core::rql::policies::write_target(head) else {
                 return Ok(Err(("42601".into(), "this write's target could not be read".into())));
             };
+            if let (Some(list), Some(joined)) = (returning_list.as_mut(), target.joined)
+                && merged_by(joined) == Merged::Unread
+            {
+                let from = format!("{}, {joined}", target.text);
+                match Box::pin(star_written_out(database, state, with, &from, joined, list, &known_as)).await? {
+                    Ok(Some(written)) => *list = written,
+                    Ok(None) => {}
+                    Err(e) => return Ok(Err(e)),
+                }
+            }
             if let (Some(list), Some(joined)) = (returning_list.as_deref(), target.joined) {
                 let from = format!("{}, {joined}", target.text);
                 let read = Box::pin(returned_beside(database, state, with, &from, joined, list, &known_as, fields));
@@ -4530,6 +4540,52 @@ fn merged_once(mut beside: Vec<Beside>, merged: Merged) -> Option<Vec<Beside>> {
     Some(beside)
 }
 
+/// The `RETURNING` `list` with a `*` written as the columns it has where the
+/// joins of `joined` merge some: of a right or a full join, or of several.
+/// `None` when it has no `*`, or what they merge is not of one type or not
+/// read here. `from` is the whole `FROM` list, `target` the name of its first.
+async fn star_written_out(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    with: &str,
+    from: &str,
+    joined: &str,
+    list: &str,
+    target: &str,
+) -> io::Result<Result<Option<String>, Failure>> {
+    let list = crate::core::sql_scan::split_top_level(list, b',');
+    if !list.iter().any(|item| item.trim() == "*") {
+        return Ok(Ok(None));
+    }
+    let (toks, spans) = crate::core::rql::lock_set::tokens_spanned(joined);
+    let Some(items) = view_locks::items(&toks, &spans, 0..toks.len()) else { return Ok(Ok(None)) };
+    let mut columns: Vec<Vec<String>> = Vec::with_capacity(items.len());
+    // One name in two relations may be one column: of one type, then.
+    let mut types: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    let mut alike = true;
+    for item in &items {
+        let sql = format!("{with}SELECT {}.* FROM {from} WHERE FALSE", quote_ident(&item.label));
+        let told = match Box::pin(query_resolved(database, state, &sql)).await? {
+            Ok(rows) => rows,
+            Err(e) => return Ok(Err(failure(e))),
+        };
+        let names: Vec<String> = told.names.iter().map(|name| kept_name(name, joined)).collect();
+        for (name, oid) in names.iter().zip(told.types) {
+            alike &= *types.entry(name.clone()).or_insert(oid) == oid;
+        }
+        columns.push(names);
+    }
+    if !alike {
+        return Ok(Ok(None));
+    }
+    let Some((all, _)) = view_locks::merged_columns(&toks, &spans, 0..toks.len(), &items, &columns, false) else {
+        return Ok(Ok(None));
+    };
+    let every = format!("{}.*, {}", view_locks::bare(target), all.join(", "));
+    let written: Vec<&str> = list.iter().map(|item| if item.trim() == "*" { every.as_str() } else { item.trim() }).collect();
+    Ok(Ok(Some(written.join(", "))))
+}
+
 /// The relations of `joined`, the list the write reads beside its target,
 /// that the `RETURNING` `list` names, with the columns it may read of each.
 /// `None` when they cannot be told apart. `from` is the whole `FROM` list,
@@ -4568,6 +4624,7 @@ async fn returned_beside(
         return Ok(Ok(None));
     }
     // `*` has a merged column once.
+    // (What is left of `*` was not written out by [`star_written_out`].)
     let merged = if every { merged_by(joined) } else { Merged::None };
     let named = |label: &String| (0..toks.len()).any(|i| qualifies(label, i));
     if merged == Merged::Unread || (merged != Merged::None && (!alone.is_empty() || labels.iter().any(named))) {

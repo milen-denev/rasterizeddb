@@ -1041,10 +1041,19 @@ async fn a_merged_column_is_returned_once() {
     ] {
         assert_eq!(cells(&db, &mut s, sql).await, [answer], "{sql}");
     }
-    // Refused here: a merged column of two types, and what a longer join merges.
-    for from in ["a JOIN d USING (x)", "a FULL JOIN b USING (x)", "a JOIN b USING (x) JOIN d USING (x)"] {
+    // Refused here: a merged column of two types.
+    for from in ["a JOIN d USING (x)", "a FULL JOIN d USING (x)", "a JOIN b USING (x) JOIN d USING (x)"] {
         let sql = format!("UPDATE t SET v = 0 FROM {from} WHERE t.id = a.x RETURNING *");
         assert_eq!(refused(&db, &mut s, &sql).await.0, "0A000", "{sql}");
     }
     assert_eq!(cells(&db, &mut s, "SELECT * FROM t ORDER BY id").await, ["1,31", "3,13"]);
+    for (from, returning, answer) in [
+        ("a FULL JOIN b USING (x) WHERE t.id = a.x AND t.id = 3", "*", "3,14,3,a3,NULL,NULL,NULL"),
+        ("b RIGHT JOIN a USING (x) WHERE t.id = a.x AND t.id = 3", "*, a.n AS again", "3,15,3,NULL,NULL,a3,NULL,a3"),
+        ("a JOIN b USING (x) JOIN a e USING (x) WHERE t.id = a.x", "*", "1,32,1,a1,7,7,b1,a1,7"),
+        ("a NATURAL FULL JOIN b WHERE t.id = a.x AND t.id = 1", "v, *", "33,1,33,1,7,a1,b1"),
+    ] {
+        let sql = format!("UPDATE t SET v = v + 1 FROM {from} RETURNING {returning}");
+        assert_eq!(cells(&db, &mut s, &sql).await, [answer], "{sql}");
+    }
 }
