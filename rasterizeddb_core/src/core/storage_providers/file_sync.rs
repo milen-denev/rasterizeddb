@@ -603,6 +603,31 @@ impl LocalStorageProvider {
             }
         };
 
+        self.publish_in_place();
+
+        if wants_checkpoint && let Some(w) = crate::core::wal::wal_for(&self.location) {
+            // Off the caller's thread: a checkpoint fsyncs every data file, and
+            // making whichever writer happened to cross the threshold wait for
+            // all of that would show up as an unpredictable latency spike.
+            // `Wal::checkpoint` already ensures only one runs at a time.
+            tokio::task::spawn_blocking(move || {
+                if let Err(e) = w.checkpoint() {
+                    error!("WAL checkpoint failed: {}", e);
+                }
+            });
+        }
+        Ok(())
+    }
+
+    /// Raises the length and the map to what this provider's in-place writes
+    /// reached, once the transaction they were made under has committed.
+    ///
+    /// By that commit, for the provider it went through. A transaction's
+    /// writes to other files are committed by it too, and their providers do
+    /// not learn of it: whoever reads such a file through the provider that
+    /// wrote it asks for this first (`storage::mirror`), or a write past the
+    /// old end is "beyond file end" to it.
+    pub(crate) fn publish_in_place(&self) {
         // The apply inside `commit_txn` writes to the data file *by path*, with
         // its own handle — this provider is bypassed entirely, so its cached
         // `file_len` and its mmap never learn that their own file grew. Without
@@ -647,19 +672,6 @@ impl LocalStorageProvider {
             }
             self.file_len.fetch_max(need, Ordering::AcqRel);
         }
-
-        if wants_checkpoint && let Some(w) = crate::core::wal::wal_for(&self.location) {
-            // Off the caller's thread: a checkpoint fsyncs every data file, and
-            // making whichever writer happened to cross the threshold wait for
-            // all of that would show up as an unpredictable latency spike.
-            // `Wal::checkpoint` already ensures only one runs at a time.
-            tokio::task::spawn_blocking(move || {
-                if let Err(e) = w.checkpoint() {
-                    error!("WAL checkpoint failed: {}", e);
-                }
-            });
-        }
-        Ok(())
     }
 }
 

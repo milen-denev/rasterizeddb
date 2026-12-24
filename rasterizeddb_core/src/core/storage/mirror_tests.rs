@@ -1,0 +1,310 @@
+//! The mirror on its own files and logs, without a database above it. The
+//! same through one is in `placement_tests`.
+
+use super::*;
+use crate::core::storage_providers::file_sync::failed_appends::FAIL_APPEND_TO;
+
+struct Pair {
+    root: tempfile::TempDir,
+    backup: tempfile::TempDir,
+}
+
+impl Pair {
+    fn new() -> Pair {
+        Pair { root: tempfile::tempdir().unwrap(), backup: tempfile::tempdir().unwrap() }
+    }
+
+    fn with_logs() -> Pair {
+        let pair = Pair::new();
+        pair.open_logs();
+        pair
+    }
+
+    fn open_logs(&self) {
+        for dir in [&self.root, &self.backup] {
+            let dir = dir.path().to_string_lossy().into_owned();
+            let (wal, _) = crate::core::wal::open_and_recover(&dir).unwrap();
+            crate::core::wal::install_for(&dir, wal);
+        }
+    }
+
+    fn close_logs(&self) {
+        for dir in [&self.root, &self.backup] {
+            let dir = dir.path().to_string_lossy().into_owned();
+            if let Some(wal) = crate::core::wal::wal_for(&dir) {
+                wal.sync_pending().unwrap();
+            }
+            crate::core::wal::remove_for(&dir);
+        }
+    }
+
+    async fn attach(&self, name: &str) -> MirrorStorageProvider {
+        let backup = self.backup.path().to_string_lossy().into_owned();
+        MirrorStorageProvider::attach(&self.root.path().to_string_lossy(), &[backup], name).await
+    }
+
+    fn primary(&self, name: &str) -> Vec<u8> {
+        std::fs::read(self.root.path().join(name)).unwrap()
+    }
+
+    fn copy(&self, name: &str) -> Vec<u8> {
+        std::fs::read(self.backup.path().join(name)).unwrap()
+    }
+
+    fn assert_same(&self, name: &str, when: &str) {
+        let (primary, copy) = (self.primary(name), self.copy(name));
+        assert_eq!(primary.len(), copy.len(), "{when}: {name}: the lengths differ");
+        let first = primary.iter().zip(&copy).position(|(a, b)| a != b);
+        assert!(first.is_none(), "{when}: {name}: the copy differs at byte {first:?}");
+    }
+
+    /// What the mirror keeps about itself in the backup location.
+    fn notes(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self.backup.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.starts_with("__mirror_") && n != compared::FILE)
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+/// Appends at once to one file, of lengths that tell them apart: without the copy lock over the primary's append and the
+/// backup's, two landed A, B in the one and B, A in the other, and every
+/// offset recorded for them named another record in the copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn appends_at_once_land_alike_in_every_copy() {
+    let pair = Pair::with_logs();
+    let shared = pair.attach("ma.db").await;
+    let mut tasks = Vec::new();
+    for task in 0..16u8 {
+        let io = shared.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut landed = Vec::new();
+            for i in 0..100usize {
+                let record = vec![task + 1; 1 + (task as usize * 37 + i * 13) % 300];
+                let at = if i % 2 == 0 {
+                    io.append_data_returning_offset(&record, true).await
+                } else {
+                    let (at, token) = io.append_data_txn(io.begin_txn(), &record).await;
+                    io.commit_durable(token).await.unwrap();
+                    at
+                };
+                landed.push((at as usize, record));
+            }
+            landed
+        }));
+    }
+    let mut landed = Vec::new();
+    for task in tasks {
+        landed.extend(task.await.unwrap());
+    }
+    drop(shared);
+    pair.close_logs();
+    pair.assert_same("ma.db", "after the appends");
+    let copy = pair.copy("ma.db");
+    for (at, record) in landed {
+        assert!(copy[at..at + record.len()] == record[..], "the copy has another record at {at}");
+    }
+    assert!(pair.notes().is_empty(), "{:?}", pair.notes());
+}
+
+/// A copy a version before 1.2.10 left with the records in another order: the
+/// same length, and no mark. Compared and rebuilt at the first open, and not
+/// compared again at the second.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_copy_that_differs_is_rebuilt_once() {
+    let pair = Pair::new();
+    let mut old = vec![7u8; 3 * RESYNC_CHUNK];
+    std::fs::write(pair.root.path().join("mo.db"), &old).unwrap();
+    std::fs::write(pair.root.path().join("me.db"), &old).unwrap();
+    std::fs::write(pair.backup.path().join("me.db"), &old).unwrap();
+    old[2 * RESYNC_CHUNK + 5] = 8;
+    std::fs::write(pair.backup.path().join("mo.db"), &old).unwrap();
+
+    pair.open_logs();
+    drop(pair.attach("mo.db").await);
+    drop(pair.attach("me.db").await);
+    pair.assert_same("mo.db", "after the first open");
+    pair.assert_same("me.db", "after the first open");
+    assert!(pair.notes().is_empty(), "{:?}", pair.notes());
+    let noted = pair.copy(compared::FILE);
+    pair.close_logs();
+
+    // Nothing but a comparison sees this: were one made, it would be undone.
+    let mut changed = pair.copy("mo.db");
+    changed[5] = 9;
+    std::fs::write(pair.backup.path().join("mo.db"), &changed).unwrap();
+    pair.open_logs();
+    drop(pair.attach("mo.db").await);
+    assert_eq!(pair.copy("mo.db")[5], 9, "the copy was compared at a second open");
+    assert_eq!(pair.copy(compared::FILE), noted);
+
+    // Until the location starts over.
+    start_over(&pair.backup.path().to_string_lossy()).unwrap();
+    drop(pair.attach("mo.db").await);
+    pair.close_logs();
+    pair.assert_same("mo.db", "after the location started over");
+}
+
+/// A rebuild that cannot be finished leaves the old copy whole and says so;
+/// the next open makes it good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebuild_that_fails_keeps_the_old_copy() {
+    let pair = Pair::new();
+    std::fs::write(pair.root.path().join("mf.db"), vec![1u8; 5000]).unwrap();
+    std::fs::write(pair.backup.path().join("mf.db"), vec![2u8; 4000]).unwrap();
+    // Where the new copy is written there is a directory.
+    let taken = pair.backup.path().join("__mirror_new.mf.db");
+    std::fs::create_dir(&taken).unwrap();
+
+    pair.open_logs();
+    drop(pair.attach("mf.db").await);
+    assert_eq!(pair.copy("mf.db"), vec![2u8; 4000], "the old copy was changed");
+    let dir = pair.backup.path();
+    assert_eq!(pair.notes(), ["__mirror_behind.mf.db", "__mirror_incomplete", "__mirror_new.mf.db"]);
+    assert!(copy_check::refuse(dir).is_err(), "a copy left behind would open as a database");
+    pair.close_logs();
+
+    std::fs::remove_dir(&taken).unwrap();
+    pair.open_logs();
+    copy_check::begin(dir);
+    drop(pair.attach("mf.db").await);
+    assert!(BehindMark::left_in(dir).is_empty());
+    copy_check::complete(dir);
+    pair.close_logs();
+    pair.assert_same("mf.db", "after the next open");
+    assert!(pair.notes().is_empty(), "{:?}", pair.notes());
+}
+
+/// The backup's log still has the records of the file a rebuild replaced. A
+/// replay must not write them into the new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_leaves_a_rebuilt_copy_alone() {
+    let pair = Pair::with_logs();
+    let backup = pair.backup.path().to_string_lossy().into_owned();
+    {
+        let old = LocalStorageProvider::new(&backup, Some("ml.db")).await;
+        old.append_data(&[9u8; 600], true).await;
+    }
+    std::fs::write(pair.root.path().join("ml.db"), vec![3u8; 600]).unwrap();
+    let io = pair.attach("ml.db").await;
+    io.append_data(&[4u8; 50], true).await;
+    drop(io);
+    pair.close_logs();
+    pair.assert_same("ml.db", "after the rebuild");
+    pair.open_logs();
+    pair.close_logs();
+    pair.assert_same("ml.db", "after the replay");
+}
+
+/// A backup append that fails puts every later one at another offset: the
+/// mark stays, and the next open rebuilds the copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_backup_append_is_marked_and_made_good() {
+    let pair = Pair::with_logs();
+    let io = pair.attach("mg.db").await;
+    io.append_data(&[1u8; 100], true).await;
+    let dir = pair.backup.path().file_name().unwrap().to_string_lossy().into_owned();
+    FAIL_APPEND_TO.lock().push(format!("{dir}/mg.db"));
+    let (at, token) = io.append_data_txn(io.begin_txn(), &[2u8; 100]).await;
+    io.commit_durable(token).await.expect("a statement does not fail for its backup copy");
+    assert_eq!(at, 100);
+    assert_eq!(pair.notes(), ["__mirror_behind.mg.db", "__mirror_incomplete"]);
+    // Said, and kept, whatever follows.
+    io.append_data(&[3u8; 100], true).await;
+    assert_eq!(pair.notes(), ["__mirror_behind.mg.db", "__mirror_incomplete"]);
+    drop(io);
+    pair.close_logs();
+    assert_eq!(pair.primary("mg.db").len(), 300);
+
+    pair.open_logs();
+    copy_check::begin(pair.backup.path());
+    drop(pair.attach("mg.db").await);
+    copy_check::complete(pair.backup.path());
+    pair.close_logs();
+    pair.assert_same("mg.db", "after the next open");
+    assert!(pair.notes().is_empty(), "{:?}", pair.notes());
+}
+
+/// A copy another instance has open is rebuilt in the file that one has, not
+/// replaced under it: its appends go on into the copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_in_use_is_rebuilt_in_its_file() {
+    let pair = Pair::with_logs();
+    let first = pair.attach("mu.db").await;
+    first.append_data(&[1u8; 100], true).await;
+    BehindMark::make_at(pair.backup.path(), "mu.db").release(false);
+    {
+        use crate::core::pos_io::FileExt;
+        let file = std::fs::File::options().write(true).open(pair.backup.path().join("mu.db")).unwrap();
+        file.write_all_at(&[9u8; 10], 20).unwrap();
+    }
+    let second = pair.attach("mu.db").await;
+    pair.assert_same("mu.db", "after the rebuild");
+    let (at, token) = first.append_data_txn(first.begin_txn(), &[3u8; 40]).await;
+    first.commit_durable(token).await.unwrap();
+    assert_eq!((at, pair.copy("mu.db").len()), (100, 140), "the first instance writes to another file now");
+    assert!(!pair.notes().contains(&"__mirror_behind.mu.db".to_string()), "{:?}", pair.notes());
+    drop((first, second));
+    pair.close_logs();
+    pair.assert_same("mu.db", "after an append through the first");
+}
+
+/// A write past the end of one file, committed through another's provider: a
+/// compaction's rows, committed with their pointers. The rows file's provider
+/// did not know it had grown, refused the read for the copy, and the copy was
+/// behind until the next start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_past_the_end_committed_through_another_file_is_copied() {
+    let pair = Pair::with_logs();
+    let rows = pair.attach("mp.db").await;
+    let pointers = pair.attach("mp_pointers.db").await;
+    rows.append_data(&[1u8; 64], true).await;
+    pointers.append_data(&[1u8; 37], true).await;
+
+    let txn = pointers.begin_txn();
+    let token = rows.write_data_txn(txn, 64, &[2u8; 500]).await;
+    assert_ne!(token, 0, "the write was not logged, so nothing waits to be copied");
+    pointers.write_data_txn(txn, 0, &[3u8; 8]).await;
+    pointers.commit_durable(token).await.unwrap();
+    assert_eq!(pair.copy("mp.db").len(), 564, "the rows were not copied");
+    assert!(pair.notes().is_empty(), "{:?}", pair.notes());
+
+    // And the next append lands behind them in both.
+    assert_eq!(rows.append_data_returning_offset(&[4u8; 10], true).await, 564);
+    drop((rows, pointers));
+    pair.close_logs();
+    pair.assert_same("mp.db", "after the commit");
+    pair.assert_same("mp_pointers.db", "after the commit");
+}
+
+/// The original was written to by a version that keeps no outcomes in its
+/// copies, in place and at the same length: its next start compares again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_that_missed_commits_is_compared_again() {
+    let pair = Pair::with_logs();
+    let io = pair.attach("mv.db").await;
+    io.append_data(&[1u8; 100], true).await;
+    drop(io);
+    pair.close_logs();
+    let (root, backups) = (
+        pair.root.path().to_string_lossy().into_owned(),
+        [pair.backup.path().to_string_lossy().into_owned()],
+    );
+    for dir in [&pair.root, &pair.backup] {
+        std::fs::write(dir.path().join(copy_check::STATUS_FILE), [0b01u8]).unwrap();
+    }
+    let stamped = [vec![2u8; 8], vec![1u8; 92]].concat();
+    std::fs::write(pair.root.path().join("mv.db"), &stamped).unwrap();
+
+    // The same outcomes: nothing says so, and nothing is read.
+    begin(&root, &backups).unwrap();
+    drop(pair.attach("mv.db").await);
+    assert_ne!(pair.copy("mv.db"), stamped, "the copy was compared though nothing had happened");
+    std::fs::write(pair.root.path().join(copy_check::STATUS_FILE), [0b0101u8]).unwrap();
+    begin(&root, &backups).unwrap();
+    drop(pair.attach("mv.db").await);
+    pair.assert_same("mv.db", "after the commit the copy missed");
+}

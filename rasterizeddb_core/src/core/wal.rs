@@ -556,6 +556,9 @@ pub struct Wal {
     prealloc_failed: AtomicBool,
     /// Highest `issued` value known to be on stable storage.
     durable: AtomicU64,
+    /// Highest `issued` value a checkpoint has begun to drop the records of.
+    /// See [`Wal::checkpointed_through`].
+    checkpointed: AtomicU64,
     /// Serializes the flush so waiters share one.
     gate: Mutex<()>,
     /// Flush handle. Separate from `writer` so a flush in progress does not
@@ -1183,6 +1186,7 @@ impl Wal {
             prealloc: AtomicU64::new(crate::wal_prealloc_bytes()),
             prealloc_failed: AtomicBool::new(false),
             durable: AtomicU64::new(0),
+            checkpointed: AtomicU64::new(0),
             gate: Mutex::new(()),
             sync_handle: Mutex::new(Some(sync_handle)),
             next_txn: AtomicU64::new(resume_txn),
@@ -1361,6 +1365,17 @@ impl Wal {
     /// otherwise be able to reach the disk ahead of the log that justifies it.
     pub fn durable_through(&self) -> u64 {
         self.durable.load(Ordering::Acquire)
+    }
+
+    /// Highest record sequence a checkpoint may have dropped, or is about to.
+    ///
+    /// For a writer that puts bytes in a file after their record is durable
+    /// rather than before it: a checkpoint can sync the file ahead of them and
+    /// then drop the record. Read after the write, a sequence above this one
+    /// is safe, since any checkpoint of it syncs the file later still; one at
+    /// or below it needs a sync of the writer's own.
+    pub fn checkpointed_through(&self) -> u64 {
+        self.checkpointed.load(Ordering::SeqCst)
     }
 
     /// How many callers have come to take a sync (`commit_through`'s slow
@@ -2712,6 +2727,7 @@ impl Wal {
         // Before the mark below, which would otherwise record as dropped
         // records a refused truncation kept.
         self.refuse_if_poisoned()?;
+        self.checkpointed.fetch_max(self.issued.load(Ordering::Acquire), Ordering::SeqCst);
         // Not staged: whatever this drops is not in any archive.
         self.unstaged_through_lsn
             .fetch_max(self.commit_lsn.load(Ordering::Acquire), Ordering::AcqRel);
@@ -3038,6 +3054,7 @@ impl Wal {
             }
             let taken = std::mem::take(&mut *self.dirty.lock());
             self.last_dirty.store(u64::MAX, Ordering::Relaxed);
+            self.checkpointed.fetch_max(self.issued.load(Ordering::Acquire), Ordering::SeqCst);
             (
                 self.write_pos.load(Ordering::Relaxed),
                 self.issued.load(Ordering::Acquire),

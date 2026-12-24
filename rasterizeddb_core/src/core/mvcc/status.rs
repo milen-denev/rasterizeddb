@@ -22,6 +22,7 @@ use cacheguard::CacheGuard;
 
 use parking_lot::Mutex;
 
+use super::outcome_copy::OutcomeCopy;
 use super::transaction::{TxId, TxOutcome};
 use crate::core::wal::Wal;
 
@@ -283,6 +284,9 @@ pub struct StatusLog {
     /// database's tables compares against the sequence at its open
     /// ([`StatusLog::revoked_since`]).
     last_revocation: std::sync::atomic::AtomicU64,
+    /// Whether the outcomes are copied to backup locations
+    /// ([`StatusLog::copy_to`]), readable without the lock.
+    copied: std::sync::atomic::AtomicBool,
 }
 
 /// See [`outcome_revocations`].
@@ -417,6 +421,11 @@ struct Inner {
     persisted_forgotten: TxId,
     /// [`SIDECAR_PERSIST_STEP`], unless a test shrank it.
     persist_step: TxId,
+    /// The backup locations' copies of the file (`outcome_copy`).
+    copies: Vec<OutcomeCopy>,
+    /// Bytes changed in memory since they were last recorded in `copies`, as
+    /// `[low, high)`. Apart from `dirty`, which says what the file lacks.
+    uncopied: Option<(usize, usize)>,
 }
 
 /// A range of the bitmap that has been logged but not yet copied to the file.
@@ -500,9 +509,12 @@ impl StatusLog {
                 persisted_below: 0,
                 persisted_forgotten: 0,
                 persist_step: SIDECAR_PERSIST_STEP,
+                copies: Vec::new(),
+                uncopied: None,
             }),
             dirty_bytes: AtomicUsize::new(0).into(),
             last_revocation: std::sync::atomic::AtomicU64::new(0),
+            copied: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -541,9 +553,12 @@ impl StatusLog {
                 persisted_below: 0,
                 persisted_forgotten: 0,
                 persist_step: SIDECAR_PERSIST_STEP,
+                copies: Vec::new(),
+                uncopied: None,
             }),
             dirty_bytes: AtomicUsize::new(0).into(),
             last_revocation: std::sync::atomic::AtomicU64::new(0),
+            copied: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -610,8 +625,15 @@ impl StatusLog {
                 tx
             );
         }
-        view.bits
-            .store(index, (byte & !(0b11 << shift)) | (bits << shift));
+        let next = (byte & !(0b11 << shift)) | (bits << shift);
+        view.bits.store(index, next);
+        if next != byte {
+            Self::note_uncopied(&mut inner, index, index + 1);
+            // At once: the commit was copied, and nothing else is to follow.
+            if revokes_a_commit((byte >> shift) & 0b11, bits) {
+                Self::record_copies(&mut inner, &view);
+            }
+        }
 
         if tx > inner.highest {
             inner.highest = tx;
@@ -744,6 +766,7 @@ impl StatusLog {
     /// what stopped them from ever being concurrent. Eight clients doing
     /// read-only statements cost 126 syncs where 16 would have done.
     pub fn flush(&self) -> io::Result<()> {
+        self.copy_outcomes();
         let Some((wal, seq)) = self.stage()? else {
             return Ok(());
         };
@@ -762,6 +785,7 @@ impl StatusLog {
     ///
     /// The caller takes its sync and then calls [`StatusLog::apply_staged`].
     pub fn flush_deferred(&self) -> io::Result<()> {
+        self.copy_outcomes();
         self.stage()?;
         Ok(())
     }
@@ -775,6 +799,7 @@ impl StatusLog {
     /// For callers about to persist something that is only true if those
     /// outcomes are: vacuum's filter clears.
     pub fn flush_all(&self) -> io::Result<()> {
+        self.land_copies();
         self.stage()?;
         let wal = self.inner.lock().wal.as_ref().map(|(w, _)| w.clone());
         match wal {
@@ -797,7 +822,13 @@ impl StatusLog {
     ///
     /// Call after the sync that [`StatusLog::flush_deferred`] left owed.
     pub fn apply_staged(&self) -> io::Result<()> {
-        let wal = self.inner.lock().wal.as_ref().map(|(w, _)| w.clone());
+        let wal = {
+            let mut inner = self.inner.lock();
+            for copy in &mut inner.copies {
+                copy.apply();
+            }
+            inner.wal.as_ref().map(|(w, _)| w.clone())
+        };
         match wal {
             Some(wal) => self.apply_durable(&wal),
             None => Ok(()),
@@ -1032,6 +1063,82 @@ impl StatusLog {
 }
 
 impl StatusLog {
+    /// Keeps a copy of the outcomes in each of the backup locations `dirs`
+    /// from here on (`outcome_copy`): each is made the same as this file
+    /// first. Called while the database opens, before any transaction begins.
+    pub fn copy_to(&self, dirs: &[String]) {
+        use crate::core::database::copy_check;
+        let mut inner = self.inner.lock();
+        for dir in dirs {
+            let dir = Path::new(dir);
+            let opened = match &inner.path {
+                Some(path) => OutcomeCopy::open(dir, path),
+                None => Err(io::Error::other("this database keeps no record of them")),
+            };
+            match opened {
+                Ok(copy) => inner.copies.push(copy),
+                Err(e) => {
+                    log::error!("the outcomes of transactions cannot be copied to {}: {e}", dir.display());
+                    copy_check::failed(dir, "the outcomes of transactions could not be written to it");
+                }
+            }
+        }
+        self.copied.store(!inner.copies.is_empty(), Ordering::Release);
+    }
+
+    /// Whether [`StatusLog::copy_to`] has copies to keep.
+    #[inline]
+    pub fn is_copied(&self) -> bool {
+        self.copied.load(Ordering::Acquire)
+    }
+
+    /// Records in the backup locations' logs every outcome recorded in memory
+    /// and not yet there. No sync. Called by a transaction that wrote before
+    /// it leaves the running set, so nothing that takes it as over is written
+    /// ahead of it.
+    pub fn copy_outcomes(&self) {
+        if !self.is_copied() {
+            return;
+        }
+        let mut inner = self.inner.lock();
+        let view = self.view.load();
+        Self::record_copies(&mut inner, &view);
+    }
+
+    /// [`StatusLog::copy_outcomes`], durable and in the copies' files when it
+    /// returns. A failure is the copy's, and said there.
+    pub fn land_copies(&self) {
+        if !self.is_copied() {
+            return;
+        }
+        self.copy_outcomes();
+        let logs: Vec<Arc<Wal>> = self.inner.lock().copies.iter().filter_map(OutcomeCopy::log).collect();
+        for log in logs {
+            // A log that cannot sync is poisoned, and the copy's next write
+            // to it fails.
+            let _ = log.sync_pending();
+        }
+        for copy in &mut self.inner.lock().copies {
+            copy.apply();
+        }
+    }
+
+    fn note_uncopied(inner: &mut Inner, low: usize, high: usize) {
+        if !inner.copies.is_empty() {
+            inner.uncopied = Some(inner.uncopied.map_or((low, high), |(l, h)| (l.min(low), h.max(high))));
+        }
+    }
+
+    /// The outcomes as memory has them, not as `stage` writes them: one logged
+    /// ahead of its commit (`ahead`) may still have writes to copy.
+    fn record_copies(inner: &mut Inner, view: &Generation) {
+        let Some((low, high)) = inner.uncopied.take() else { return };
+        let bytes: Vec<u8> = (low..high).map(|i| view.bits.get(i).unwrap_or(0)).collect();
+        for copy in &mut inner.copies {
+            copy.record(low as u64, &bytes);
+        }
+    }
+
     /// Records every id in `[from, to)` that has no outcome yet as aborted.
     /// Returns how many it recorded.
     ///
@@ -1090,6 +1197,7 @@ impl StatusLog {
         };
         inner.dirty = Some(dirty);
         self.dirty_bytes.store(dirty.1 - dirty.0, Ordering::Relaxed);
+        Self::note_uncopied(&mut inner, first, last + 1);
         recorded
     }
 }
@@ -1181,6 +1289,9 @@ pub struct IdReservation {
     block: u64,
     /// The last raise failed; logged once until one succeeds.
     failing: bool,
+    /// The mark's file in each backup location, written with this one: a copy
+    /// opened as a database must not hand out an id its rows carry.
+    copies: Vec<PathBuf>,
 }
 
 impl std::fmt::Debug for IdReservation {
@@ -1203,9 +1314,11 @@ impl IdReservation {
                 reserved: TxId::MAX,
                 block: ID_RESERVATION_BLOCK,
                 failing: false,
+                copies: Vec::new(),
             };
         };
         let path = reservation_path(&status_path);
+        let copies = status.inner.lock().copies.iter().map(|copy| reservation_path(copy.path())).collect();
         let reserved = match std::fs::read(&path) {
             Ok(bytes) => decode_reservation(&bytes).unwrap_or_else(|| {
                 log::error!(
@@ -1227,6 +1340,7 @@ impl IdReservation {
             reserved,
             block: ID_RESERVATION_BLOCK,
             failing: false,
+            copies,
         }
     }
 
@@ -1316,6 +1430,20 @@ impl IdReservation {
     }
 
     fn write(&self, mark: TxId, log: Option<&std::sync::Arc<Wal>>) -> io::Result<()> {
+        // The copies first: no id below the new mark is out before this
+        // returns, and a copy's mark that is higher than need be is harmless.
+        for path in &self.copies {
+            if let Err(e) = Self::write_whole(path, &encode_reservation(mark)) {
+                log::error!("could not write {}: {e}. The backup copy there is incomplete until the next start", path.display());
+                if let Some(dir) = path.parent() {
+                    crate::core::database::copy_check::failed(dir, "the mark of its transaction ids could not be written");
+                }
+            }
+        }
+        self.write_own(mark, log)
+    }
+
+    fn write_own(&self, mark: TxId, log: Option<&std::sync::Arc<Wal>>) -> io::Result<()> {
         let Some(path) = self.path.as_deref() else {
             return Ok(());
         };
@@ -1358,12 +1486,16 @@ impl IdReservation {
             file.write_all_at(&bytes, 0)?;
             return wal.log_and_commit(file_id, 0, &bytes);
         }
+        Self::write_whole(path, &bytes)
+    }
+
+    fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let mut temp_name = path.file_name().unwrap_or_default().to_os_string();
         temp_name.push(".partial");
         let temp = path.with_file_name(temp_name);
         {
             let mut file = File::create(&temp)?;
-            file.write_all(&bytes)?;
+            file.write_all(bytes)?;
             let _synced = crate::core::sync_audit::note("mvcc.id_reservation", path);
             file.sync_all()?;
         }
@@ -2080,9 +2212,12 @@ impl StatusLog {
                 persisted_below: below,
                 persisted_forgotten: settled_forgotten,
                 persist_step: SIDECAR_PERSIST_STEP,
+                copies: Vec::new(),
+                uncopied: None,
             }),
             dirty_bytes: AtomicUsize::new(0).into(),
             last_revocation: std::sync::atomic::AtomicU64::new(0),
+            copied: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -2125,6 +2260,8 @@ impl StatusLog {
         }
         let old_base = (old_below / ENTRIES_PER_BYTE) as usize;
         let new_base = (below / ENTRIES_PER_BYTE) as usize;
+        // The bytes below the horizon leave the bitmap: copied while there.
+        Self::record_copies(&mut inner, &view);
 
         let mut settled = view.settled.clone().unwrap_or_else(Settled::empty);
         let mut raw = vec![0u8; BLOCK_BYTES];

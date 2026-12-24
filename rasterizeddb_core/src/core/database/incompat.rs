@@ -361,9 +361,53 @@ pub fn require(dir: &Path, flag: &str) -> io::Result<()> {
         return Ok(());
     }
     set.push(flag.to_string());
+    write(dir, &set)?;
+    copy_flags(dir, &set);
+    Ok(())
+}
+
+/// The backup locations of the databases open here, by the database's
+/// directory: what is in their tables' files needs the same flags.
+static COPIES: parking_lot::Mutex<Vec<(std::path::PathBuf, Vec<std::path::PathBuf>)>> = parking_lot::Mutex::new(Vec::new());
+
+/// Gives each backup location in `copies` the flags `dir` has, now and
+/// whenever [`require`] sets one. None: `dir` has no backup location any more.
+pub fn copy_to(dir: &Path, copies: &[String]) -> Result<(), String> {
+    let _write = WRITE.lock();
+    {
+        let mut all = COPIES.lock();
+        all.retain(|(of, _)| of != dir);
+        if copies.is_empty() {
+            return Ok(());
+        }
+        all.push((dir.to_path_buf(), copies.iter().map(std::path::PathBuf::from).collect()));
+    }
+    let set = flags(dir)?;
+    copy_flags(dir, &set);
+    Ok(())
+}
+
+/// Adds `set` to the flags of `dir`'s backup locations. One that cannot be
+/// written is no complete copy, and the database goes on.
+fn copy_flags(dir: &Path, set: &[String]) {
+    let copies = COPIES.lock().iter().find(|(of, _)| of == dir).map(|(_, copies)| copies.clone()).unwrap_or_default();
+    for copy in copies {
+        let written = flags(&copy).and_then(|mut own| {
+            let had = own.len();
+            own.extend(set.iter().filter(|f| !own.contains(f)).cloned().collect::<Vec<_>>());
+            if own.len() == had { Ok(()) } else { write(&copy, &own).map_err(|e| e.to_string()) }
+        });
+        if let Err(e) = written {
+            log::error!("the on-disk features of {} could not be recorded in its backup copy {}: {e}", dir.display(), copy.display());
+            super::copy_check::failed(&copy, "the on-disk features it uses could not be recorded in it");
+        }
+    }
+}
+
+fn write(dir: &Path, set: &[String]) -> io::Result<()> {
     let mut text = String::from(HEADER);
     text.push('\n');
-    for f in &set {
+    for f in set {
         text.push_str(f);
         text.push('\n');
     }

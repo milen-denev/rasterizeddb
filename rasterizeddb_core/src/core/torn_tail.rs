@@ -517,6 +517,12 @@ impl FileIdentity {
             .unwrap_or(0);
         FileIdentity { dev, ino, born }
     }
+
+    /// Who the file is on its device, as text. Without the device, whose
+    /// number some file systems hand out anew at each mount.
+    pub(crate) fn on_its_device(&self) -> String {
+        format!("{}:{}", self.ino, self.born)
+    }
 }
 
 const FLOORS_MAGIC: &str = "rdb-floors 1";

@@ -1,4 +1,5 @@
 pub mod catalog;
+pub(crate) mod copy_check;
 pub mod identity;
 pub mod generation;
 pub mod incompat;
@@ -1859,6 +1860,12 @@ impl Database {
             if let Err(e) = incompat::check(std::path::Path::new(location)) {
                 return Err(format!("refusing to open the database at {location}: {e}"));
             }
+            // A backup copy that is not whole, or has no record of which
+            // transactions committed, is refused here for the same reason: its
+            // rows would read as never committed, and a vacuum deletes those.
+            if let Err(e) = copy_check::refuse(std::path::Path::new(location)) {
+                return Err(format!("refusing to open the database at {location}: {e}"));
+            }
             // Rows here may point at NUMERICs in their tails: every read from
             // now on resolves them (`wide_numeric::STORED`).
             if incompat::flags(std::path::Path::new(location)).is_ok_and(|f| f.iter().any(|f| f == incompat::NUMERIC_WIDE_V1)) {
@@ -1915,6 +1922,13 @@ impl Database {
                     ));
                 }
             }
+            // Again: the rows may have been in the log alone.
+            if let Err(e) = copy_check::refuse_without_outcomes(std::path::Path::new(location)) {
+                if installed_root_log {
+                    let _ = crate::core::wal::remove_for(location);
+                }
+                return Err(format!("refusing to open the database at {location}: {e}"));
+            }
         }
 
         // Before any file is opened: the pool decides which directories exist
@@ -1934,6 +1948,13 @@ impl Database {
         let kv_stores = open_kv_stores(location, in_memory);
         let seeds: SeedCache = DashMap::default();
         let backups = pool_mirrors(&storage);
+        #[cfg(feature = "storage_pools")]
+        if !in_memory && let Err(e) = crate::core::storage::mirror::begin(location, &backups) {
+            if installed_root_log {
+                let _ = crate::core::wal::remove_for(location);
+            }
+            return Err(format!("refusing to open the database at {location}: {e}"));
+        }
 
         // The catalogue, the row store and the schema are mirrored along with
         // everything else. A backup directory that held every table but not the
@@ -2072,6 +2093,10 @@ impl Database {
             && let Err(e) = status.attach_wal(wal)
         {
             error!("The transaction status log is not covered by the WAL: {}", e);
+        }
+        // Before the first id is handed out, and before a vacuum starts below.
+        if !backups.is_empty() {
+            status.copy_to(&backups);
         }
         let transactions = StdArc::new(TransactionManager::new(status));
         // A block's DDL a crash interrupted (`block_ddl`): before any table
@@ -2432,6 +2457,9 @@ impl Database {
         // Durable replication slots, open again at their confirmed positions.
         #[cfg(feature = "logical_replication")]
         crate::core::cdc::recover(&database);
+        // Every table is open, so every copy of its files is up to date.
+        #[cfg(feature = "storage_pools")]
+        crate::core::storage::mirror::finish(&backups, &database.transactions);
         Ok(database)
     }
 

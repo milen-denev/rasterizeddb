@@ -151,7 +151,7 @@ impl Leaving {
                         }
                         LocationRole::Backup => {
                             let copied = super::mirror::copied_name(&file);
-                            names.contains(copied) || is_of_one(&tables, copied)
+                            names.contains(copied) || is_of_one(&tables, copied) || super::mirror::is_about_the_mirror(&file)
                         }
                     };
                 if is_its && !is_of_log(&file) && !file.chars().any(char::is_control) {
@@ -522,7 +522,7 @@ mod tests {
 
         // What a move leaves in the mirror alone, and the mark of a copy that
         // is behind.
-        for file in ["orders_schema_LEDGER.db", "orders_schema_ZD.db.tmp", "__mirror_behind.orders.db"] {
+        for file in ["orders_schema_LEDGER.db", "orders_schema_ZD.db.tmp", "__mirror_behind.orders.db", "__mirror_new.orders.db"] {
             std::fs::write(Path::new(&mirror).join(file), b"").unwrap();
         }
 

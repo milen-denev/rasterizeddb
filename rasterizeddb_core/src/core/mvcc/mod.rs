@@ -54,6 +54,7 @@
 //! [`transaction::Snapshot::sees_everything`].
 
 pub mod commit_ahead;
+mod outcome_copy;
 pub mod owner;
 
 /// The key a row or table lock on `name` is held under: the name with ASCII
@@ -78,6 +79,8 @@ pub mod table_locks;
 pub mod transaction;
 pub mod visibility;
 
+#[cfg(feature = "storage_pools")]
+pub(crate) use outcome_copy::decides_alike;
 pub use transaction::{Snapshot, TransactionManager, TxId, TxOutcome};
 pub use visibility::Visibility;
 

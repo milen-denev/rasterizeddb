@@ -963,6 +963,10 @@ impl StorageManager {
         // cannot be replayed is refused here, not at the next restart.
         recover_location(&path)?;
 
+        if role == LocationRole::Backup {
+            self.starts_a_mirror(&path)?;
+        }
+
         // First, so that no restart finds it in the pool file alone.
         if self.guarded {
             operator_locations::record(root, &path, true)?;
@@ -1008,6 +1012,9 @@ impl StorageManager {
         std::fs::create_dir_all(&path)
             .map_err(|e| format!("{path} cannot be used as a storage location: {e}"))?;
         recover_location(&path)?;
+        if location.role == LocationRole::Backup {
+            self.starts_a_mirror(&path)?;
+        }
         operator_locations::record(root, &path, true)?;
 
         let mut opens_later: Vec<String> = Vec::new();
@@ -1165,9 +1172,16 @@ impl StorageManager {
         }
     }
 
+    /// `path` is mirrored into from now on, and whatever it has was not
+    /// written to meanwhile.
+    fn starts_a_mirror(&self, path: &str) -> Result<(), String> {
+        mirror::start_over(path).map_err(|e| format!("{path} cannot be used as a backup location: {e}"))
+    }
+
     pub fn set_enabled(&self, path: &str, enabled: bool) -> Result<String, String> {
         if enabled && self.role_of(path) == Some(LocationRole::Backup) && self.is_enabled(path) == Some(false) {
             self.takes_a_mirror()?;
+            self.starts_a_mirror(&normalize(path))?;
         }
         self.alter(path, |location| location.enabled = enabled)
     }
@@ -1209,6 +1223,9 @@ impl StorageManager {
             {
                 return Err(why);
             }
+        }
+        if role == LocationRole::Backup && self.role_of(&normalized) == Some(LocationRole::Primary) {
+            self.starts_a_mirror(&normalized)?;
         }
         self.alter(path, |location| location.role = role)
     }

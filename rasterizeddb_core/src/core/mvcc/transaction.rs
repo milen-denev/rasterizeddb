@@ -1376,6 +1376,13 @@ impl TransactionManager {
         // building the family set, which allocated twice under this write
         // lock on every statement's commit.
         if inner.children.get(&tx).is_none_or(|kids| kids.is_empty()) && !inner.parent.contains_key(&tx) {
+            // Into the backup locations' logs while `tx` still counts as
+            // running (`outcome_copy`), and without this lock.
+            if self.status.is_copied() && inner.wrote.contains(&tx) {
+                drop(inner);
+                self.status.copy_outcomes();
+                inner = self.inner_write();
+            }
             Self::forget_retired(&mut inner, tx);
             self.publish_savepoints(&inner);
             return;
@@ -1400,6 +1407,9 @@ impl TransactionManager {
             };
             self.status.record(*id, resolved);
         }
+        // Once they are all recorded, as one record, and before any of them
+        // stops counting as running.
+        self.status.copy_outcomes();
 
         // Now the bookkeeping can go. Keeping it would make `parent` and
         // `rolled_back` grow for the life of the process, one entry per
