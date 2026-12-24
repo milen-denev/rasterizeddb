@@ -13168,6 +13168,9 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::rql::whole_rows::rewrite_in(database, &stmt) {
         stmt = Cow::Owned(text);
     }
+    if let Some(refusal) = crate::core::rql::whole_rows::take_refused() {
+        return Err(refusal);
+    }
     // `x IS JSON`, `corr(y, x)`, `ARRAY[[1, 2]]` and the rest of
     // `more_syntax`, before the ordered calls it may write.
     if let Some(text) = crate::core::rql::more_syntax::rewrite_in(database, &stmt) {
@@ -14184,7 +14187,11 @@ where
         Some(text) => {
             crate::core::rql::prepared::note_rewritten();
             // Its row as JSON, now that its columns are known.
-            temp_rewritten = match crate::core::rql::whole_rows::rewrite_in(database, &text) {
+            let rows = crate::core::rql::whole_rows::rewrite_in(database, &text);
+            if let Some((code, message)) = crate::core::rql::whole_rows::take_refused() {
+                return fail_statement(state, stream, code, &message).await;
+            }
+            temp_rewritten = match rows {
                 Some(rows) => match rewrite_statement_text(database, &rows) {
                     Ok(again) => again.into_owned(),
                     Err((code, message)) => return fail_statement(state, stream, code, &message).await,
@@ -17390,6 +17397,9 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     }
     if has("row expressions can have at most") {
         return "54011";
+    }
+    if has(crate::core::rql::whole_rows::UNEQUAL_ROWS) {
+        return "42601";
     }
     // Before anything the message may be wrapped in.
     if has(crate::core::stack_limit::MESSAGE) {

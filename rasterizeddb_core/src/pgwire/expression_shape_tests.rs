@@ -738,6 +738,10 @@ const ROWS_REFUSED: &[Refusal] = &[
     ("SELECT DISTINCT ROW(js::json) FROM t", "42883", "could not identify"),
     ("SELECT ROW(1, 2) = ROW(1, 2, 3)", "42601", "unequal number of entries in row expressions"),
     ("SELECT (u).nope FROM u", "42703", "column u.nope does not exist"),
+    ("SELECT (1, 2) IS DISTINCT FROM (1, 2, 3)", "42601", "unequal number of entries in row expressions"),
+    ("SELECT id FROM u WHERE (id, 2) = (1, 2, 3)", "42601", "unequal number of entries in row expressions"),
+    ("SELECT id FROM u WHERE (id, 2) IN ((1, 2, 3))", "42601", "unequal number of entries in row expressions"),
+    ("SELECT (ROW(1, 2)).f3", "42703", r#"could not identify column "f3" in record data type"#),
 ];
 const ROW_TYPES: &[Types] = &[
     ("SELECT ROW(1, 'a'), (a, b), t, t::text FROM t", &[2249, 2249, 2249, 25]),

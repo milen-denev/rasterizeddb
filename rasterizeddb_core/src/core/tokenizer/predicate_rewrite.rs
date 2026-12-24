@@ -2808,11 +2808,7 @@ fn row_in_list(
         }
         let right = split_row_items(&member[1..member.len() - 1]);
         if right.len() != left.len() {
-            return Err(format!(
-                "a row IN list needs rows of {} values, but one has {}",
-                left.len(),
-                right.len()
-            ));
+            return Err(crate::core::rql::whole_rows::UNEQUAL_ROWS.to_string());
         }
         let (each, join) = if negated { ("<>", " OR ") } else { ("=", " AND ") };
         let parts: Vec<String> = left
@@ -2949,13 +2945,7 @@ pub(crate) fn expand_row_value_comparisons(clause: &str) -> Result<String, Strin
                                             replacement =
                                                 Some((i, rclose + 1, format!("({expanded})")));
                                         } else {
-                                            return Err(format!(
-                                                "a row comparison needs the same number \
-                                                 of values on both sides, but the left \
-                                                 has {} and the right has {}",
-                                                left_items.len(),
-                                                right_items.len()
-                                            ));
+                                            return Err(crate::core::rql::whole_rows::UNEQUAL_ROWS.to_string());
                                         }
                                     }
                                 }
