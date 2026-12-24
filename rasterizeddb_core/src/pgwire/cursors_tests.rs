@@ -642,8 +642,13 @@ async fn a_condition_that_fails_at_a_late_row_gives_the_rows_before_it() {
             }
             refused(&db, &mut s, "FETCH 1 FROM c", "22012").await;
             ok(&db, &mut s, "ROLLBACK").await;
-            // Asked for whole, it fails whole.
-            assert_eq!(send_frames(&db, &mut s, read).await.as_deref(), Some("22012"), "{kind}: {read}");
+            // Asked for whole, it fails whole. Without an order any 14000
+            // rows are a LIMIT's: workers side by side may have them before
+            // one meets the row that fails, as PostgreSQL 18's may.
+            match super::owner_tests::send(&db, &mut s, read).await {
+                Ok(rows) => assert!(read.ends_with("LIMIT 14000") && rows == 14000, "{kind}: {read}: {rows} rows"),
+                Err(e) => assert_eq!(code(&e), "22012", "{kind}: {read}"),
+            }
         }
         // The limit is reached first: there is no error to come to.
         ok(&db, &mut s, "BEGIN").await;

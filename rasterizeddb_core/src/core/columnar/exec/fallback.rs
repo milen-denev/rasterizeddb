@@ -438,6 +438,12 @@ pub async fn rewritten(database: &Arc<Database>, sql: &str, why: &str) -> Option
         let mut planned = Vec::new();
         let conds = if why == PAST_38 || why == super::expr::INFINITE_TIME { Vec::new() } else { narrowing(database, sql, t, &labels).unwrap_or_default() };
         for cond in conds {
+            // Read in parts, the rows before one that fails are wanted, and
+            // the copy is another read, which would fail whole
+            // (`row::late_error`).
+            if crate::core::row::late_error::watched() && crate::core::rql::executor::may_fail(&cond) {
+                continue;
+            }
             if super::describe(database, &format!("{body} WHERE {cond}")).await.is_some() {
                 planned.push(cond);
             }

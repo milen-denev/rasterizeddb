@@ -950,6 +950,93 @@ pub(crate) fn lower_regex_operators(text: &str, function: &str) -> String {
     out
 }
 
+/// [`lower_regex_operators`] for a `WHERE`. A constant that is no pattern
+/// fails the statement whichever rows it has, as PostgreSQL's planner reads
+/// it: left to the rows, `s ~ '(' OR s ~ 'a'` was answered where another
+/// term decided each. (A `CASE` may keep a match from being read, and so may
+/// a term that is constant: the planner has decided `'*' = '*' OR s ~ '*'`
+/// before it comes to the pattern.)
+pub(crate) fn matches_of_a_where(text: &str) -> Result<String, String> {
+    let lowered = lower_regex_operators(text, REGEXP_OPERATOR);
+    if lowered == text || crate::core::sql_scan::contains_ignore_ascii_case(text, b"case") {
+        return Ok(lowered);
+    }
+    let mut from = 0;
+    while let Some(at) = lowered[from..].find(REGEXP_OPERATOR).map(|a| a + from) {
+        from = at + REGEXP_OPERATOR.len();
+        if lowered.as_bytes().get(from) != Some(&b'(') {
+            continue;
+        }
+        let Some(close) = crate::core::sql_scan::matching_close(&lowered, from) else { continue };
+        let args = crate::core::sql_scan::split_top_level(&lowered[from + 1..close], b',');
+        let constant = args.get(1).and_then(|pattern| crate::core::rql::expr::parse(pattern.trim(), &[]).ok());
+        let Some(constant) = constant else { continue };
+        let Ok(crate::core::rql::expr::Value::Data { bytes, .. }) =
+            crate::core::rql::expr::eval(&constant, &crate::core::row::row::Row::default(), &[])
+        else {
+            continue;
+        };
+        let Ok(pattern) = String::from_utf8(bytes) else { continue };
+        let flags = if args.len() > 2 { "i" } else { "" };
+        if let Err(e @ crate::core::rql::pg_regex::PgRegexError::Invalid(_)) =
+            crate::core::rql::pg_regex::compile_cached(&pattern, flags)
+        {
+            if has_a_constant_term(&lowered) {
+                break;
+            }
+            return Err(e.message());
+        }
+    }
+    Ok(lowered)
+}
+
+/// Whether a term of `text`'s `AND`s and `OR`s, at any depth, reads no column.
+fn has_a_constant_term(text: &str) -> bool {
+    let constant = |term: &str| {
+        matches!(term.to_ascii_uppercase().as_str(), "TRUE" | "FALSE" | "NULL")
+            || crate::core::rql::expr::parse_condition(term, &[]).is_ok_and(|condition| {
+                crate::core::rql::expr::eval_condition(&condition, &crate::core::row::row::Row::default(), &[]).is_ok()
+            })
+    };
+    let bytes = text.as_bytes();
+    let (mut start, mut i) = (0, 0);
+    while i <= bytes.len() {
+        if i < bytes.len() && matches!(bytes[i], b'\'' | b'"') {
+            i = crate::core::sql_scan::quoted_end(bytes, i, bytes[i]).max(i + 1);
+            continue;
+        }
+        let word_start = i == 0 || !crate::core::sql_scan::is_identifier_byte(bytes[i - 1]);
+        let connective = ["AND", "OR"]
+            .into_iter()
+            .find(|w| word_start && text.is_char_boundary(i) && crate::core::sql_scan::starts_with_keyword(&text[i..], w));
+        if i < bytes.len() && connective.is_none() {
+            i += 1;
+            continue;
+        }
+        // Without what opens around it or closes after it.
+        let mut term = text[start..i.min(text.len())].trim();
+        loop {
+            if let Some(rest) = crate::core::rql::lexer_query::leading_word(term, "NOT") {
+                term = rest;
+            } else if term.starts_with('(') && crate::core::sql_scan::matching_close(term, 0).is_none() {
+                term = term[1..].trim_start();
+            } else {
+                break;
+            }
+        }
+        while !term.is_empty() {
+            if constant(term) {
+                return true;
+            }
+            let Some(rest) = term.strip_suffix(')') else { break };
+            term = rest.trim_end();
+        }
+        i += connective.map_or(1, str::len);
+        start = i;
+    }
+    false
+}
+
 /// `a @@ b` (outside quotes) as the comparison `(ts_match_xx(a, b) =
 /// TRUE)` the evaluator answers, `xx` from what each operand is as written
 /// (`expr::text_match`'s reading): a `to_tsvector(…)` call a vector, a
@@ -1415,6 +1502,19 @@ fn find_keyword(upper: &str, keyword: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A constant that is no pattern is refused, but where the planner may
+    /// have decided the condition by another constant.
+    #[test]
+    fn a_wrong_pattern_beside_a_constant_term_is_left_to_the_rows() {
+        for refused in ["s ~ '('", "id < 0 AND s ~ '('", "s ~ 'a' OR (id = 1 AND NOT s !~* '(')", "t = ' OR 1=1 OR ' OR s ~ '('"] {
+            let e = matches_of_a_where(refused).expect_err(refused);
+            assert_eq!(e, "invalid regular expression: parentheses () not balanced", "{refused}");
+        }
+        for left in ["'(' = '(' OR s ~ '('", "id < 5 AND (1 = 0 AND s ~ '(')", "id < 5 AND (s ~ '(' OR NOT (lower('A') = 'b'))", "TRUE OR s ~ '('"] {
+            assert_eq!(matches_of_a_where(left).unwrap(), lower_regex_operators(left, REGEXP_OPERATOR), "{left}");
+        }
+    }
 
     /// An expression longer than a record's field stands in several records,
     /// and one whose first piece is gone is no constraint.

@@ -552,7 +552,10 @@ mod tests {
             r#"WITH c AS (SELECT 1 AS "a") SELECT q."A" FROM (SELECT *, 2 AS "A" FROM c) q"#,
             r#"WITH c AS (SELECT 1 AS "a") SELECT q."_0x41_" FROM (SELECT *, 2 AS "_0x41_" FROM c) q"#,
         );
-        assert!(super::rewrite(r#"SELECT s."ID" FROM (SELECT * FROM x, t) s"#, &columns).is_err());
+        check(
+            r#"SELECT s."ID" FROM (SELECT * FROM x, t) s"#,
+            r#"SELECT s."_0x49__0x44_" FROM (SELECT x."ID" AS "_0x49__0x44_", t.id, t.n FROM x, t) s"#,
+        );
     }
 
     #[test]

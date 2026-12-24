@@ -1060,6 +1060,18 @@ fn add_groups(
         if loading.is_empty() {
             return Ok(());
         }
+        // The load's first rows, which its statements wrote, wait in the
+        // table's row files, and a scan comes to those last: ahead of the
+        // groups here, a table's rows stay in the order they came in.
+        let mut before: Vec<Target> = Vec::new();
+        for (table, _) in &loading {
+            if !before.iter().any(|t| Arc::ptr_eq(t, table)) {
+                before.push(table.clone());
+            }
+        }
+        for table in before {
+            Box::pin(crate::core::columnar::store::gather(&*table, tx)).await.map_err(|e| e.to_string())?;
+        }
         let encoded = off_the_reactor(|| run::par_map(loading, |(table, rows)| rows.encode().map(|g| (table, g))));
         for group in encoded {
             let (table, group) = group.map_err(|e| e.to_string())?;

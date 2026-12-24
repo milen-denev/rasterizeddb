@@ -71,6 +71,22 @@ async fn answers_of(database: &Arc<Database>, state: &mut SessionState, sql: &st
         Ok(arguments) => arguments,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
+    // Text by its bytes, as the rows are found again: of a case-insensitive
+    // column's `x` and `X` only one was run for. (`rql::lateral::distinct_key`)
+    const NO_TEXT: [&str; 14] = [
+        "int", "bigint", "smallint", "numeric", "decimal", "real", "double", "float", "bool", "date", "time", "uuid", "json", "bytea",
+    ];
+    let arguments: Vec<String> = arguments
+        .into_iter()
+        .zip(&call.call.routine.arg_types)
+        .map(|(argument, arg_type)| {
+            let arg_type = arg_type.trim().to_ascii_lowercase();
+            match NO_TEXT.iter().any(|t| arg_type.starts_with(t)) {
+                true => argument,
+                false => format!("(CASE WHEN TRUE THEN {argument} END)"),
+            }
+        })
+        .collect();
     // (`ordinality` is one where the rows are numbered.)
     let columns: Vec<String> =
         rows.columns.iter().map(|(name, _)| name.clone()).chain(["ordinality".to_string()]).collect();

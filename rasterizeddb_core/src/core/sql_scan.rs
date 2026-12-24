@@ -1820,7 +1820,7 @@ fn order_by_places(items: &[&str], tail: &str) -> String {
             let alone = rest.is_empty() || ["ASC", "DESC", "NULLS"].iter().any(|w| starts_with_keyword(rest, w));
             let name = plain(&term[..name_end]);
             match names.iter().position(|n| n.as_ref() == Some(&name)) {
-                Some(at) if alone => format!("{} {rest}", at + 1),
+                Some(at) if alone => format!("{} {rest}", at + 1).trim_end().to_string(),
                 _ => term.to_string(),
             }
         })

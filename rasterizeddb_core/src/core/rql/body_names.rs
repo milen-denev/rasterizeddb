@@ -54,7 +54,7 @@ pub(super) fn in_place(body: &str, names: &[String]) -> Option<String> {
         return None;
     }
     let list = crate::core::rql::cte::without_set_quantifier(whole);
-    let quantifier = &whole[..whole.len() - list.len()];
+    let quantifier = whole[..whole.len() - list.len()].trim_end();
     if quantifier.contains('(') {
         return None;
     }

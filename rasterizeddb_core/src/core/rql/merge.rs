@@ -408,16 +408,22 @@ mod tests {
         let set = [("a", "s.a"), ("b", "f(1, 2)"), ("c", "3")].map(|(c, v)| (c.to_string(), v.to_string()));
         assert_eq!(m.clauses[0].action, Action::Update(set.to_vec()));
         let set = |query: &str| parse_merge(&format!("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET (a, \"B c\") = ({query}), d = 1")).unwrap();
-        let read = [("a", "(SELECT x FROM u WHERE u.id = s.id)"), ("B c", "(SELECT f(y, 1) FROM u WHERE u.id = s.id)"), ("d", "1")];
+        let read = [("a", "(SELECT x FROM u WHERE u.id = s.id)"), ("B c", "(SELECT round(y, 1) FROM u WHERE u.id = s.id)"), ("d", "1")];
         let read = read.map(|(c, v)| (c.to_string(), v.to_string()));
-        assert_eq!(set("SELECT x, f(y, 1) FROM u WHERE u.id = s.id").unwrap().clauses[0].action, Action::Update(read.to_vec()));
-        for (query, code) in [
-            ("SELECT x FROM u", "42601"),
-            ("SELECT random(), 1", "0A000"),
-            ("SELECT 1, 2 UNION SELECT 1, 2", "0A000"),
-            ("SELECT DISTINCT 1, 2", "0A000"),
-            ("VALUES (1, 2)", "0A000"),
+        assert_eq!(set("SELECT x, round(y, 1) FROM u WHERE u.id = s.id").unwrap().clauses[0].action, Action::Update(read.to_vec()));
+        // One that may answer otherwise a second time, or give another row,
+        // is the same whole query for each of its columns.
+        for (query, row) in [
+            ("SELECT x, f(y, 1) FROM u WHERE u.id = s.id", "SELECT x AS __row_value1, f(y, 1) AS __row_value2 FROM u WHERE u.id = s.id"),
+            ("SELECT random(), 1", "SELECT random() AS __row_value1, 1 AS __row_value2 "),
+            ("SELECT 1, 2 UNION SELECT 1, 2", "SELECT 1 AS __row_value1, 2 AS __row_value2 UNION SELECT 1, 2"),
+            ("SELECT DISTINCT 1, 2", "SELECT DISTINCT 1 AS __row_value1, 2 AS __row_value2 "),
         ] {
+            let of = |n: usize| format!("(SELECT __row_value{n} FROM ({row}) AS __row_values)");
+            let whole = [("a", of(1)), ("B c", of(2)), ("d", "1".to_string())].map(|(c, v)| (c.to_string(), v));
+            assert_eq!(set(query).unwrap().clauses[0].action, Action::Update(whole.to_vec()), "{query}");
+        }
+        for (query, code) in [("SELECT x FROM u", "42601"), ("VALUES (1, 2)", "0A000")] {
             assert_eq!(set(query).unwrap_err().0, code, "{query}");
         }
         // One after a WITH, and one in it.

@@ -1059,7 +1059,12 @@ impl RowKey {
         let named = |columns: &[String]| columns.iter().map(|c| format!("{alias}.{}", ident(c))).collect::<Vec<_>>();
         match self {
             RowKey::Columns(columns) => named(columns),
-            RowKey::Whole(columns) => vec![format!("CAST(ROW({}) AS text)", named(columns).join(", "))],
+            // (In the form the evaluator reads: a `ROW(…)` is the client's,
+            // written otherwise before a statement comes here.)
+            RowKey::Whole(columns) => {
+                let fields: Vec<String> = named(columns).into_iter().enumerate().map(|(n, c)| format!("'f{}', {c}", n + 1)).collect();
+                vec![format!("CAST(__rdb_record({}) AS text)", fields.join(", "))]
+            }
         }
     }
 

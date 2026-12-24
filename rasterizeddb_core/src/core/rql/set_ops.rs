@@ -1473,6 +1473,11 @@ impl Combined {
         self.sort.is_empty() && self.limit.is_none() && self.offset == 0
     }
 
+    /// Whether its rows are the first of the union's, in their order.
+    pub(crate) fn is_unsorted(&self) -> bool {
+        self.sort.is_empty()
+    }
+
     /// Whether the rows of branch `branch` are kept as they are given.
     pub(crate) fn leaves(&self, branch: usize) -> bool {
         !self.widen.iter().any(Option::is_some) && self.rescale.as_ref().and_then(|r| r.get(branch)).is_none()

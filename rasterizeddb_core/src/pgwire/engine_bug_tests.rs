@@ -852,12 +852,11 @@ async fn a_correlated_subquery_in_a_grouped_select_answers_as_postgresql_does() 
         let e = rows(&db, &mut s, sql).await.expect_err(sql);
         assert_eq!(sqlstate_of(&e), "42803", "{sql}: {e}");
     }
-    // Refused, not guessed: the value inside a select-list expression
-    // (PostgreSQL: 21, 6, NULL, NULL for k = 1, 2, 3, NULL).
-    let e = rows(&db, &mut s, "SELECT k, (SELECT max(v) FROM gu WHERE gu.k = gt.k) + 1 FROM gt GROUP BY k")
-        .await
-        .expect_err("refused");
-    assert_eq!(sqlstate_of(&e), "0A000", "{e}");
+    // The value inside a select-list expression.
+    assert_eq!(
+        one(&db, &mut s, "SELECT k, (SELECT max(v) FROM gu WHERE gu.k = gt.k) + 1 FROM gt GROUP BY k ORDER BY k").await,
+        vec![r(&[Some("1"), Some("21")]), r(&[Some("2"), Some("6")]), r(&[Some("3"), None]), r(&[None, None])]
+    );
     // Ordered by the value without selecting it: computed beside the key
     // over a derived table (`distinct_on::rewrite_grouped_order`), where a
     // grouped join alone refused it. PostgreSQL's answer.
@@ -865,16 +864,16 @@ async fn a_correlated_subquery_in_a_grouped_select_answers_as_postgresql_does() 
         one(&db, &mut s, "SELECT k FROM gt GROUP BY k ORDER BY (SELECT max(v) FROM gu WHERE gu.k = gt.k) NULLS FIRST, k").await,
         vec![r(&[Some("3")]), r(&[None]), r(&[Some("2")]), r(&[Some("1")])]
     );
-    // Refused, not guessed: an aggregate compared with the value in one
-    // HAVING term (PostgreSQL: (1,2),(2,1),(3,1),(NULL,1)).
-    let e = rows(
-        &db,
-        &mut s,
-        "SELECT k, count(*) FROM gt GROUP BY k HAVING count(*) >= (SELECT count(*) FROM gu WHERE gu.k = gt.k) ORDER BY k",
-    )
-    .await
-    .expect_err("refused");
-    assert_eq!(sqlstate_of(&e), "0A000", "{e}");
+    // An aggregate compared with the value in one HAVING term.
+    assert_eq!(
+        one(
+            &db,
+            &mut s,
+            "SELECT k, count(*) FROM gt GROUP BY k HAVING count(*) >= (SELECT count(*) FROM gu WHERE gu.k = gt.k) ORDER BY k",
+        )
+        .await,
+        vec![r(&[Some("1"), Some("2")]), r(&[Some("2"), Some("1")]), r(&[Some("3"), Some("1")]), r(&[None, Some("1")])]
+    );
 }
 
 /// A grouped query sorted by an aggregate its select list has under a cast

@@ -38,6 +38,11 @@ impl Onward {
         Onward { to, stays: false }
     }
 
+    /// All of them stay: some may be left out of the answer.
+    pub(crate) fn kept(to: Arc<RowStream>) -> Onward {
+        Onward { to, stays: true }
+    }
+
     /// Adds `rows` of branch `at`, and hands on what is there once enough
     /// were made.
     pub(crate) async fn put(&mut self, combined: &mut Combined, rows: &[u8], at: usize) -> Result<(), String> {
@@ -130,6 +135,18 @@ mod tests {
         onward.put(&mut all, &row(4), 1).await.unwrap();
         assert!(client.try_recv().is_err());
         assert_eq!(all.finish().unwrap(), [vec![2u8], row(3), row(4)].concat());
+
+        // Under a limit they are counted here.
+        let mut some = union_of("SELECT a FROM t UNION ALL SELECT a FROM u LIMIT 3");
+        assert!(some.is_unsorted());
+        let (to, mut client) = RowStream::new(Statement::Learned);
+        to.gathered(crate::core::row::row_stream::threshold());
+        let mut onward = Onward::kept(to);
+        onward.put(&mut some, &[row(1), row(2)].concat(), 0).await.unwrap();
+        assert!(!some.is_full());
+        onward.put(&mut some, &[row(3), row(4)].concat(), 1).await.unwrap();
+        assert!(some.is_full() && client.try_recv().is_err());
+        assert_eq!(some.finish().unwrap(), [vec![2u8], row(1), row(2), row(3)].concat());
     }
 
     /// A branch whose rows cannot be put to the others fails the union.

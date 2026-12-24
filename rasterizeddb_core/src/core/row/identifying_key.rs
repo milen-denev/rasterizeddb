@@ -27,6 +27,10 @@ pub(crate) struct IdentifyingKey {
     /// is a value it names (`IS NULL`), and every row equal in every column
     /// is named at once.
     pub(crate) whole_row: bool,
+    /// Of each field, whether equal values of it may be written otherwise
+    /// (`1.0` and `1.00`, `x` and `X` of a case-insensitive column), and the
+    /// row is to be named by how its own is written. Empty when none is.
+    pub(crate) spelled: Vec<bool>,
 }
 
 impl IdentifyingKey {
@@ -163,7 +167,7 @@ pub(crate) fn declared_key(schema: &crate::core::row::schema::TableSchema) -> Op
             .iter()
             .map(|f| u32::from(crate::core::rql::type_modifier::scale_of(&f.name, &schema.type_modifiers)))
             .collect();
-        IdentifyingKey { fields, scales, whole_row: false }
+        IdentifyingKey { fields, scales, whole_row: false, spelled: Vec::new() }
     };
     if let Some(field) = schema.primary_key.as_deref().and_then(live) {
         return Some(key(vec![field]));
@@ -224,9 +228,20 @@ fn own_fields(schema: &crate::core::row::schema::TableSchema) -> Vec<crate::core
 
 /// [`whole_row_key`] of any columns. A row's cell of one that does not
 /// compare as stored ([`compares_as_stored`]) is to be its text, `CAST(c AS
-/// text)`, by which [`IdentifyingKey::predicate`] then names it.
+/// text)`, by which [`IdentifyingKey::predicate`] then names it. Rows whose
+/// values are equal and written otherwise are told apart: given each other's,
+/// `SET b = length(n::text)` over 1.0 and 1.00 wrote 3 to both.
 pub(crate) fn whole_row_key_by_text(schema: &crate::core::row::schema::TableSchema) -> Option<IdentifyingKey> {
-    by_values(schema, own_fields(schema))
+    use crate::core::db_type::DbType;
+    let mut key = by_values(schema, own_fields(schema))?;
+    let spelled = |f: &crate::core::row::schema::SchemaField| match f.db_type {
+        // (A declared scale writes every number alike.)
+        DbType::DECIMAL => crate::core::rql::type_modifier::precision_of(&f.name, &schema.type_modifiers).is_none(),
+        DbType::STRING => !crate::core::rql::collation::of(&f.name, &schema.fields).is_binary(),
+        _ => false,
+    };
+    key.spelled = key.fields.iter().map(spelled).collect();
+    Some(key)
 }
 
 /// Whether `f`'s values compare exactly as stored: a float, a document, an
@@ -253,5 +268,5 @@ fn by_values(
         .iter()
         .map(|f| u32::from(crate::core::rql::type_modifier::scale_of(&f.name, &schema.type_modifiers)))
         .collect();
-    Some(IdentifyingKey { fields, scales, whole_row: true })
+    Some(IdentifyingKey { fields, scales, whole_row: true, spelled: Vec::new() })
 }

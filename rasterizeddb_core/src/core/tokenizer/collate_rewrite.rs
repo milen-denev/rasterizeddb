@@ -1236,6 +1236,11 @@ fn compared_with_bytes(right: &[Tok], op: &str) -> Result<bool, String> {
                 (all, _) => Ok(all),
             }
         }
+        // (The pattern alone: its `ESCAPE` is no part of the text.)
+        "like" | "ilike" | "similar" => {
+            let pattern = depth_split(right, &|t, _, _| t.is_keyword("escape")).first().map_or(right.len(), |p| p.1);
+            explicitly_bytes(&right[..pattern])
+        }
         _ => explicitly_bytes(right),
     }
 }
