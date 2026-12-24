@@ -269,7 +269,7 @@ pub(crate) fn in_this_session(database: &Database, what: &str, text: String, tx:
     } else {
         database.transactions.next_id()
     };
-    match crate::pgwire::with_session_values(&format!("SELECT ({text})"), xact) {
+    match crate::pgwire::session_values_put_in(&format!("SELECT ({text})"), xact) {
         Some(Ok(text)) => Ok(text.strip_prefix("SELECT ").map(str::to_string).unwrap_or(text)),
         Some(Err((code, message))) => Err(format!("{code}: {message}")),
         None => Err(format!("0A000: {what} asks the session, and this statement runs in none")),

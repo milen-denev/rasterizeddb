@@ -448,7 +448,7 @@ pub(super) async fn with_session(database: &Arc<Database>, default: &ColumnDefau
         Some(tx) => database.transactions.top_level(tx),
         None => database.transactions.next_id(),
     };
-    match crate::pgwire::with_session_values(&query, xact) {
+    match crate::pgwire::session_values_put_in(&query, xact) {
         Some(text) => text.map_err(said),
         None => Err(format!(
             "0A000: the DEFAULT of column \"{}\" asks the session, and this statement runs in none: write the column's value",
@@ -668,7 +668,7 @@ async fn held_text(database: &Arc<Database>, who: Who, text: &str, tx: Option<Tx
         return Ok(Held::As(held));
     }
     let xact = tx.map_or_else(|| database.transactions.next_id(), |tx| database.transactions.top_level(tx));
-    match crate::pgwire::with_session_values(&held, xact) {
+    match crate::pgwire::session_values_put_in(&held, xact) {
         Some(text) => text.map_err(said).map(|text| match crate::pgwire::names_session_values(&text) {
             true => Held::Unknown,
             false => Held::As(text),
