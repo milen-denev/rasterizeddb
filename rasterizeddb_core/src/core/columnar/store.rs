@@ -2240,6 +2240,8 @@ async fn leave_out<S: StorageIO>(
         return Ok(0);
     }
     let live = group_fields(&table.schema.fields);
+    // (As in `append`: a writer before a slot is asked for.)
+    table.note_columnar_write(tx);
     #[cfg(feature = "logical_replication")]
     let stream = table.stream_database().filter(|db| crate::core::cdc::streams(*db, &table.schema.name));
     let block = |bytes: &[u8]| {
@@ -2376,6 +2378,9 @@ pub async fn append<S: StorageIO>(table: &Table<S>, groups: Vec<Encoded>, tx: u6
     // These rows pass no write path of the row files, where a `SERIAL` value
     // is covered on disk before the row that took it.
     table.cover_serials().await?;
+    // A writer before a slot is asked for: one that is made now waits for
+    // `tx`, or is seen here.
+    table.note_columnar_write(tx);
     // A change stream is told of each row: the groups are in no log a slot
     // reads. Here and not in `add`, whose other callers write rows again that
     // only changed their place.
