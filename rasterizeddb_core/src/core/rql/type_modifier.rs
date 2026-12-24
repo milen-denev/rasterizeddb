@@ -586,7 +586,10 @@ impl PackedTypmod {
 
     pub fn pack(t: TextTypmod) -> Option<PackedTypmod> {
         let (kind, n) = match t {
-            TextTypmod::Bpchar(n) => (0u32, n),
+            TextTypmod::Bpchar(n) => {
+                PADDED_COLUMNS.store(true, std::sync::atomic::Ordering::Relaxed);
+                (0u32, n)
+            }
             TextTypmod::Varchar(n) => (1, n),
             TextTypmod::Precision(p) => {
                 if p & CATALOGUE_TYPE != 0 {
@@ -875,6 +878,14 @@ const CATALOGUE_TYPE: u32 = 1 << 28;
 /// Set once a column of such a type is met. Asked before a statement is read
 /// for one, as few databases have any.
 static CATALOGUE_COLUMNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The same for a column declared `character(n)`.
+static PADDED_COLUMNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether some table may have a column declared `character(n)`.
+pub(crate) fn has_padded_columns() -> bool {
+    PADDED_COLUMNS.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Whether some table may have a column declared `oid` or `name`.
 pub(crate) fn has_catalogue_columns() -> bool {

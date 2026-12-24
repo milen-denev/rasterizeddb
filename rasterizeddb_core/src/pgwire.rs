@@ -226,6 +226,8 @@ mod condition_round_tests;
 #[cfg(test)]
 mod type_round_tests;
 #[cfg(test)]
+mod type_round8_tests;
+#[cfg(test)]
 mod wire_type_tests;
 #[cfg(test)]
 mod expression_shape_tests;
@@ -8283,6 +8285,8 @@ async fn describe_query_text(
             // One made by an older release may have a set in its list.
             expanded_views = crate::core::rql::select_sets::rewritten(&expanded_views).unwrap_or(expanded_views);
             expanded_views = crate::core::rql::type_names::one_word(&expanded_views).unwrap_or(expanded_views);
+            // As it is run.
+            expanded_views = crate::core::rql::char_blanks::rewrite_in(database, &expanded_views, &|_| None).unwrap_or(expanded_views);
             expanded_views.as_str()
         }
         _ => stmt,
@@ -14986,7 +14990,13 @@ where
                 // Through the rewrites again: the derived tables are new text.
                 match rewrite_statement_text(database, &text) {
                     Ok(again) => {
-                        expanded_views = again.into_owned();
+                        // What a view keeps of a `character(n)`, now that its
+                        // query is here. (A temporary table has its own name.)
+                        let shown = match new_text {
+                            true => None,
+                            false => crate::core::rql::char_blanks::rewrite_in(database, &again, &|_| None),
+                        };
+                        expanded_views = shown.unwrap_or_else(|| again.into_owned());
                         expanded_views.as_str()
                     }
                     Err((code, message)) => {

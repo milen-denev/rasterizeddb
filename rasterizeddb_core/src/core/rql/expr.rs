@@ -450,6 +450,27 @@ pub fn bpchar_width(expr: &Expr) -> Option<u32> {
     }
 }
 
+/// What `pg_typeof` names the text `expr`: the type of a column or a cast that
+/// is declared as another than `text`.
+fn declared_text_name(expr: &Expr) -> &'static str {
+    use crate::core::rql::type_modifier::TextTypmod;
+    if bpchar_width(expr).is_some() {
+        return "character";
+    }
+    let typmod = match expr {
+        Expr::Column(f) => f.text_typmod(),
+        Expr::TypmodCast { typmod: CastTypmod::Text(typmod), .. } => Some(*typmod),
+        _ => None,
+    };
+    match typmod {
+        Some(TextTypmod::Varchar(_)) => "character varying",
+        _ => match expr {
+            Expr::Column(f) if crate::core::rql::type_modifier::catalogue_type_of(f) == Some(19) => "name",
+            _ => "text",
+        },
+    }
+}
+
 /// `expr`, which yields `character(n)`, as the value PostgreSQL has: each
 /// branch it may come from filled with the blanks of its own length. A value
 /// here is held without them, and only a length of the whole fills it.
@@ -3133,7 +3154,7 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                         // PostgreSQL's full names, as `format_type` gives them.
                         DbType::TIME => "time without time zone",
                         DbType::TIMETZ => "time with time zone",
-                        DbType::STRING => "text",
+                        DbType::STRING => declared_text_name(&args[0]),
                         DbType::ARRAY => {
                             let element = match typed_array_element(&args[0]).map(DbType::from_byte) {
                                 None => "text",

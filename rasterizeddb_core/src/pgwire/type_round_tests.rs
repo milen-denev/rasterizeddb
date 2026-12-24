@@ -25,7 +25,7 @@ fn said(answer: Result<Rows, String>) -> String {
 
 /// Every storage a table of these tests is made in, and what follows its
 /// columns there.
-fn storages() -> Vec<&'static str> {
+pub(super) fn storages() -> Vec<&'static str> {
     let mut out = kinds().to_vec();
     if out.len() > 1 {
         out.push(" USING column_only");
@@ -57,7 +57,7 @@ async fn answers_in(storages: &[&str], setup: &[&str], cases: &[(&str, &str)]) {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-async fn answers(setup: &[&str], cases: &[(&str, &str)]) {
+pub(super) async fn answers(setup: &[&str], cases: &[(&str, &str)]) {
     answers_in(&storages(), setup, cases).await;
 }
 
@@ -399,7 +399,7 @@ async fn an_array_of_documents_goes_by_their_values() {
 }
 
 /// Runs `setup` and then `steps` once, in order, in each of `storages`.
-async fn once_in(storages: &[&str], setup: &[&str], steps: &[(&str, &str)]) {
+pub(super) async fn once_in(storages: &[&str], setup: &[&str], steps: &[(&str, &str)]) {
     let mut wrong = Vec::new();
     for using in storages {
         let db = db().await;
