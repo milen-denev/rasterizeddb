@@ -7,8 +7,9 @@ use crate::core::rql::type_modifier::{precision_of, scale_of};
 use crate::core::rql::{expr, nullable, unique_key};
 
 /// Why the table `name` cannot be a partition of `loaded`, if it cannot: a
-/// column too many, missing or of another type, or a NOT NULL or CHECK of
-/// the parent it does not hold its rows to.
+/// column too many, missing or of another type, one generated in one of the
+/// two alone, or a NOT NULL or CHECK of the parent it does not hold its rows
+/// to.
 pub(super) fn refusal(loaded: &Loaded, theirs: &TableSchema, name: &str) -> Option<Failure> {
     let ours = &loaded.schema;
     let parent = &loaded.parent.name;
@@ -18,6 +19,10 @@ pub(super) fn refusal(loaded: &Loaded, theirs: &TableSchema, name: &str) -> Opti
     }
     let numeric = |column: &str, schema: &TableSchema| {
         precision_of(column, &schema.type_modifiers).map(|p| (p, scale_of(column, &schema.type_modifiers)))
+    };
+    // (Its expression may be another: a partition computes its own.)
+    let generated = |column: &str, schema: &TableSchema| {
+        schema.generated.iter().any(|g| !g.is_deleted && g.column.eq_ignore_ascii_case(column))
     };
     for our in &loaded.fields {
         let Some(their) = field(&columns, &our.name) else {
@@ -34,6 +39,11 @@ pub(super) fn refusal(loaded: &Loaded, theirs: &TableSchema, name: &str) -> Opti
         }
         if !nullable::is_nullable(&our.name, &ours.fields) && nullable::is_nullable(&their.name, &theirs.fields) {
             return Some(refuse("42804", format!("column \"{}\" in child table \"{name}\" must be marked NOT NULL", our.name)));
+        }
+        let (computed, theirs_computed) = (generated(&our.name, ours), generated(&their.name, theirs));
+        if computed != theirs_computed {
+            let must = if computed { "must" } else { "must not" };
+            return Some(refuse("42804", format!("column \"{}\" in child table {must} be a generated column", our.name)));
         }
     }
     // (Its files are taken over whole, column by column.)
@@ -145,8 +155,9 @@ pub(super) fn in_parents_order(database: &Database, loaded: &Loaded, name: &str)
 }
 
 /// The edits of `stmt` that write out each `*` of its `RETURNING` as the
-/// parent's columns, for a partition that has them in another order. The
-/// statement itself is at `start`, behind its `WITH`.
+/// parent's columns, for a partition that has them in another order; the
+/// refusal of a whole row, which would be the partition's. The statement
+/// itself is at `start`, behind its `WITH`.
 pub(super) fn returned_by_name(
     stmt: &str,
     start: usize,
@@ -165,16 +176,43 @@ pub(super) fn returned_by_name(
             _ => {}
         }
     }
-    let Some(&returning) = top.iter().rev().find(|&&i| kw(i, "RETURNING")) else { return Ok(Vec::new()) };
+    let returning = top.iter().copied().rev().find(|&i| kw(i, "RETURNING"));
     let after = top.iter().copied().find(|&i| spans[i].start >= target.span.end);
     // The target's name in the statement.
     let own = match after.filter(|_| target.aliased).map(|i| if kw(i, "AS") { i + 1 } else { i }).and_then(|i| toks.get(i)) {
         Some(Tok::Word { text, quoted }) => lock_set::word_text(text, *quoted),
         _ => target.name.clone(),
     };
+    // `WITH (OLD AS o, NEW AS n)` gives the two rows names, before the items.
+    let mut rows = vec![own.clone(), "old".to_string(), "new".to_string()];
+    let end = toks.len();
+    let mut first = returning.map_or(end, |at| at + 1);
+    if kw(first, "WITH") && toks.get(first + 1) == Some(&Tok::Punct('(')) {
+        while first < toks.len() && toks[first] != Tok::Punct(')') {
+            if kw(first, "AS")
+                && let Some(Tok::Word { text, quoted }) = toks.get(first + 1)
+            {
+                rows.push(lock_set::word_text(text, *quoted));
+            }
+            first += 1;
+        }
+        first += 1;
+    }
+    let returning = returning.unwrap_or(end);
+    // Before its `RETURNING` the statement has the target's own name alone.
+    let is_row = |i: usize, word: &str| {
+        let rows = if i < first { std::slice::from_ref(&own) } else { &rows[..] };
+        rows.iter().any(|n| word.eq_ignore_ascii_case(n)) && field(&loaded.fields, word).is_none()
+    };
+    let inserts = crate::core::sql_scan::starts_with_keyword(stmt[start..].trim_start(), "INSERT");
+    // What an `INSERT` writes is a query of its own, up to `ON CONFLICT`.
+    let from = match inserts {
+        true => top.iter().copied().find(|&i| kw(i, "CONFLICT")).unwrap_or(first),
+        false => after.unwrap_or(first),
+    };
     // Another relation's columns are in a `*` beside the target's.
     let joined = top.iter().any(|&i| i < returning && spans[i].start >= target.span.end && (kw(i, "FROM") || kw(i, "USING")))
-        && !crate::core::sql_scan::starts_with_keyword(stmt[start..].trim_start(), "INSERT");
+        && !inserts;
     let refused = |what: &str| {
         refuse(
             "0A000",
@@ -191,10 +229,27 @@ pub(super) fn returned_by_name(
         });
         columns.collect::<Vec<_>>().join(", ")
     };
-    let ends = |i: usize| matches!(toks.get(i), None | Some(Tok::Punct(',' | ';')));
+    // The row in a call, a cast or a comparison: `row_to_json(t)`, `t::text`,
+    // `(t).a`. (After any other word it is an alias, or a table of a query.)
+    let read_whole = |i: usize| match &toks[i - 1] {
+        Tok::Punct('.' | ')' | ']') | Tok::Other => false,
+        Tok::Punct(_) => true,
+        _ => ["RETURNING", "AND", "OR", "NOT", "CASE", "WHEN", "THEN", "ELSE", "DISTINCT", "SELECT", "WHERE", "IN", "LIKE"].iter().any(|w| kw(i - 1, w)),
+    };
+    let whole = (from.max(1)..end).filter(|i| *i < returning || *i >= first).any(|i| match &toks[i] {
+        Tok::Word { text, quoted } => {
+            !matches!(toks.get(i + 1), Some(Tok::Punct('.' | '(')))
+                && (i == first || read_whole(i))
+                && is_row(i, &lock_set::word_text(text, *quoted))
+        }
+        _ => false,
+    });
+    if whole {
+        return Err(refused("a whole row of the table"));
+    }
     let mut edits = Vec::new();
-    for &i in top.iter().filter(|&&i| i > returning) {
-        if i != returning + 1 && toks[i - 1] != Tok::Punct(',') {
+    for &i in top.iter().filter(|&&i| i >= first) {
+        if i != first && toks[i - 1] != Tok::Punct(',') {
             continue;
         }
         match &toks[i] {
@@ -202,11 +257,8 @@ pub(super) fn returned_by_name(
             Tok::Punct('*') => edits.push((spans[i].clone(), every(None))),
             Tok::Word { text, quoted } => {
                 let word = lock_set::word_text(text, *quoted);
-                let is_own = [own.as_str(), "old", "new"].iter().any(|n| word.eq_ignore_ascii_case(n));
-                if is_own && toks.get(i + 1) == Some(&Tok::Punct('.')) && toks.get(i + 2) == Some(&Tok::Punct('*')) {
+                if rows.iter().any(|n| word.eq_ignore_ascii_case(n)) && toks.get(i + 1) == Some(&Tok::Punct('.')) && toks.get(i + 2) == Some(&Tok::Punct('*')) {
                     edits.push((spans[i].start..spans[i + 2].end, every(stmt.get(spans[i].clone()))));
-                } else if is_own && (ends(i + 1) || kw(i + 1, "AS")) && field(&loaded.fields, &word).is_none() {
-                    return Err(refused("a whole row in RETURNING"));
                 }
             }
             _ => {}

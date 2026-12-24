@@ -3063,7 +3063,6 @@ fn plan_into(
     };
     uses.extend(reachable.iter().map(|p| (p.name.clone(), TableMode::RowExclusive)));
     let keep_name = !target.aliased && qualifies_with(stmt, &target.name, &target.span);
-    let returns = crate::core::rql::lexer_ir::returning_split(&stmt[start..]).is_some();
     let mut statements: Vec<String> = reachable
         .iter()
         .map(|p| {
@@ -3074,7 +3073,7 @@ fn plan_into(
                 quote_ident(&p.name)
             };
             all.push((target.span.clone(), name));
-            if returns && !attached::in_parents_order(database, loaded, &p.name) {
+            if !attached::in_parents_order(database, loaded, &p.name) {
                 all.extend(attached::returned_by_name(stmt, start, target, loaded)?);
             }
             Ok(with_target(apply(&all), &p.name))
@@ -3812,7 +3811,7 @@ async fn route_insert(
                     statements.tables.push(partition.name.clone());
                     let (mut left_out, mut given) = (Vec::new(), Vec::new());
                     let mut tail = tail.to_string();
-                    if returning && !attached::in_parents_order(database, loaded, &partition.name) {
+                    if !tail.trim().is_empty() && !attached::in_parents_order(database, loaded, &partition.name) {
                         let mut edits = match attached::returned_by_name(stmt, 0, target, loaded) {
                             Ok(edits) => edits,
                             Err(e) => return Ok(Err(e)),
