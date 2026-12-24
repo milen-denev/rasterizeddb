@@ -7423,7 +7423,7 @@ where
 
     // A row limit: the statement runs exactly as above, its reply kept, in a
     // file past its first bytes, and sent `max_rows` DataRows at a time.
-    let mut capture = portal_rest::Capture::new(database, &mut *stream);
+    let mut capture = portal_rest::Capture::new(database, &mut *stream, !crate::core::rql::statement_snapshot::is_read_only(&query));
     let (ran, late) = Box::pin(crate::core::row::late_error::watching(with_shape_check(
         check.clone(),
         crate::core::value_codec::with_untyped_params(

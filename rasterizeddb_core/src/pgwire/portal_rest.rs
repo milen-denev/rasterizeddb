@@ -142,14 +142,19 @@ pub(super) struct Capture<'a, S> {
     part: Vec<u8>,
     /// The last message, if it is a `CommandComplete`.
     complete: Option<Vec<u8>>,
-    /// Why the messages could not be kept. The statement goes on: it may
-    /// have written, and is to end as any other.
+    /// Why the messages could not be kept. The statement ends as any other.
     failed: Option<String>,
 }
 
 impl<'a, S> Capture<'a, S> {
-    pub(super) fn new(database: &Arc<Database>, inner: &'a mut S) -> Self {
-        Capture { inner, held: HeldWire::new(database), rows: 0, part: Vec::new(), complete: None, failed: None }
+    /// `writes`: the statement may write, and is not to be told as failed for
+    /// the size of its reply.
+    pub(super) fn new(database: &Arc<Database>, inner: &'a mut S, writes: bool) -> Self {
+        let mut held = HeldWire::new(database);
+        if writes {
+            held.keep_all();
+        }
+        Capture { inner, held, rows: 0, part: Vec::new(), complete: None, failed: None }
     }
 
     /// What was written, once the statement has ended; `late` is the error
@@ -253,7 +258,7 @@ mod tests {
         let all = [message(b'T', b"d"), row(1), row(2), message(b'N', b"n"), row(3), message(b'C', b"SELECT 3\0")].concat();
         for piece in [7001, 1 << 20, all.len()] {
             let mut nobody = std::io::Cursor::new(Vec::<u8>::new());
-            let mut capture = Capture::new(&db, &mut nobody);
+            let mut capture = Capture::new(&db, &mut nobody, false);
             for bytes in all.chunks(piece) {
                 capture.write_all(bytes).await.unwrap();
             }
@@ -274,7 +279,7 @@ mod tests {
     async fn a_late_error_waits_until_it_is_reached() {
         let db = crate::replication::test_support::in_memory_database().await;
         let mut nobody = std::io::Cursor::new(Vec::<u8>::new());
-        let mut capture = Capture::new(&db, &mut nobody);
+        let mut capture = Capture::new(&db, &mut nobody, false);
         let all = [message(b'D', b"1"), message(b'D', b"2"), message(b'C', b"SELECT 2\0")].concat();
         capture.write_all(&all).await.unwrap();
         let mut result = capture.finish(Some(("22012", "division by zero".to_string()))).unwrap();

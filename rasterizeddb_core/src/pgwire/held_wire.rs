@@ -47,6 +47,8 @@ pub(crate) struct HeldWire {
     /// Bytes of the blocks there was no file for.
     in_memory: u64,
     room: crate::core::large_memory::Growth,
+    /// See [`Self::keep_all`].
+    keeps_all: bool,
 }
 
 /// Where a write puts the messages of its reply, which waits until all of it
@@ -82,7 +84,14 @@ impl HeldWire {
             width: None,
             in_memory: 0,
             room: Default::default(),
+            keeps_all: false,
         }
+    }
+
+    /// Refuses no message for the memory it takes where there is no file: for
+    /// the reply of a write, which is done by the time it is told.
+    pub(super) fn keep_all(&mut self) {
+        self.keeps_all = true;
     }
 
     /// The rows of `sql`, whose tables are named by their own names.
@@ -151,6 +160,10 @@ impl HeldWire {
         let block = std::mem::take(&mut self.filling);
         if self.rest.put(&block) {
             self.blocks.push_back(Block::File(self.rest.len() - 1));
+            return Ok(());
+        }
+        if self.keeps_all {
+            self.blocks.push_back(Block::Memory(block));
             return Ok(());
         }
         crate::core::cancel::charge(block.len() as u64).map_err(|e| e.as_str().to_string())?;
