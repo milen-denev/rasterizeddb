@@ -50,7 +50,9 @@ async fn an_entry_goes_past_a_prepared_transaction() {
         ok(&db, &mut s, sql).await;
     }
     let tx = db.prepared().unwrap()["came-back"];
+    assert!(db.is_prepared(tx));
     assert!(db.commit_prepared_by_the_group(tx));
+    assert!(!db.is_prepared(tx));
     assert!(!db.commit_prepared_by_the_group(tx), "once");
     let e = send(&db, &mut s, "ROLLBACK PREPARED 'came-back'").await.expect_err("it is committed");
     assert!(e.contains("55000"), "{e}");

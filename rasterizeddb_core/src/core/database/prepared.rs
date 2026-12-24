@@ -432,6 +432,12 @@ impl Database {
         self.end_by_the_group(&gid, tx, true)
     }
 
+    /// Whether `tx` is prepared here and not ended.
+    #[cfg(feature = "sharding_raft")]
+    pub(crate) fn is_prepared(&self, tx: TxId) -> bool {
+        self.transactions.outcome(tx) == TxOutcome::InProgress && self.prepared().unwrap_or_default().values().any(|id| *id == tx)
+    }
+
     #[cfg(feature = "sharding_raft")]
     fn end_by_the_group(&self, gid: &str, tx: TxId, commit: bool) -> bool {
         let Ok(path) = self.prepared_path() else { return false };

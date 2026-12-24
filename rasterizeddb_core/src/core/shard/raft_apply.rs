@@ -717,6 +717,20 @@ fn waited_for(db: &Database, tx: TxId) -> std::collections::HashSet<TxId> {
     found
 }
 
+/// Whether a session of this node waits for its entry `index`, which it then
+/// commits itself. A certified entry's waits elsewhere (`certified::claim`).
+fn claimed_by_its_session(index: Index, c: &Command) -> bool {
+    if c.cert.is_none()
+        && let Some(mut slot) = ORIGINS.get_mut(&(c.origin_node, c.database.clone(), c.origin_tx))
+        && slot.is_none()
+    {
+        *slot = Some(index);
+        UNSETTLED.lock().unwrap().insert(index);
+        return true;
+    }
+    false
+}
+
 /// Rolls back the prepared transactions that hold what an entry could not
 /// write, by its error `message`: the one it names, or else those with a
 /// lock on a table of `ops`. Whether there was one.
@@ -928,13 +942,7 @@ impl ShardMachine {
             foreign_keys = Some(cert.keys.clone());
         }
         // The leader's own, still waiting: its transaction commits the rows.
-        if c.cert.is_none()
-            && c.origin_node == self.node
-            && let Some(mut slot) = ORIGINS.get_mut(&(c.origin_node, c.database.clone(), c.origin_tx))
-            && slot.is_none()
-        {
-            *slot = Some(index);
-            UNSETTLED.lock().unwrap().insert(index);
+        if c.origin_node == self.node && claimed_by_its_session(index, &c) {
             return Ok(());
         }
         let guard = self.catalog.connect(&c.database).ok_or_else(|| format!("database {} does not exist here", c.database))?;
@@ -980,13 +988,32 @@ impl ShardMachine {
         // Or prepared here still: its session asked for the commit and did not
         // see it applied, or the server stopped in between. The rows are
         // here, and written beside them they would be there twice.
+        // A session that is ending it just now (its proposal came back
+        // unknown) is waited for: it leaves it prepared, or has ended it.
         #[cfg(feature = "sharding_2pc")]
-        if c.origin_node == self.node
-            && horizon.is_none_or(|h| c.origin_tx >= h)
-            && db.commit_prepared_by_the_group(c.origin_tx)
-        {
-            log::debug!("raft apply: entry {index} commits this node's prepared transaction {}", c.origin_tx);
-            return Ok(());
+        if c.origin_node == self.node && horizon.is_none_or(|h| c.origin_tx >= h) {
+            let mut waited = 0u32;
+            loop {
+                if db.commit_prepared_by_the_group(c.origin_tx) || committed() {
+                    log::debug!("raft apply: entry {index} commits this node's prepared transaction {}", c.origin_tx);
+                    return Ok(());
+                }
+                if !db.is_prepared(c.origin_tx) {
+                    break;
+                }
+                // One that asks for the commit anew takes this entry for it.
+                if claimed_by_its_session(index, &c) {
+                    return Ok(());
+                }
+                if waited >= 6000 {
+                    return Err(format!(
+                        "entry {index} of {} is this node's prepared transaction {}, which could not be committed",
+                        c.database, c.origin_tx
+                    ));
+                }
+                waited += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
         }
         if let Some(i) = &self.installed
             && i.source == c.origin_node
