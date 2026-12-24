@@ -140,7 +140,8 @@ transaction's own. It differs from a row table, and from PostgreSQL, in this:
 - In a join, through a view and through a partitioned table, the query is read once to find the rows,
   they are locked by their values, and the query is read again. When more than 500 rows are locked and
   one column has a different value in each of them, that column alone names them.
-- `SKIP LOCKED` is refused (`0A000`) in a query of one table that names it twice. So is a lock in a join
+- `SKIP LOCKED` in a join, through a view or through a parent is refused (`0A000`) while another transaction
+  holds a row that is equal to one it would take. It is refused in a query of one table that names it twice. So is a lock in a join
   inside a subquery that reads the statement around it. Inside a subquery a lock needs a
   `BEGIN … COMMIT` block over the native protocol.
 

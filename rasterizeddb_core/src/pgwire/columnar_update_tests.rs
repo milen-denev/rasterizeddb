@@ -413,6 +413,40 @@ async fn rows_are_locked_in_a_join_a_view_and_a_parent() {
     assert_eq!(line(&db, &mut b, "SELECT count(*), sum(v), count(DISTINCT id) FROM jp").await, "200|598|200");
 }
 
+/// Rows equal in all that names them, in one partition or in several, are
+/// locked together. Where another transaction holds one of them, a `SKIP
+/// LOCKED` that cannot tell which is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn equal_rows_are_locked_together_or_refused() {
+    let _on = SWITCH.read().await;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let (mut a, mut b) = (session(&db), session(&db));
+    ok(&db, &mut a, "CREATE TABLE eq (id INT, w DOUBLE PRECISION) PARTITION BY RANGE (w)").await;
+    for (n, from, to) in [(1, 0, 10), (2, 10, 20)] {
+        ok(&db, &mut a, &format!("CREATE TABLE eq_{n} PARTITION OF eq FOR VALUES FROM ({from}) TO ({to})")).await;
+        ok(&db, &mut a, &format!("ALTER TABLE eq_{n} SET ACCESS METHOD column_only")).await;
+    }
+    ok(&db, &mut a, "INSERT INTO eq VALUES (1, 5), (1, 15), (2, 6), (2, 6)").await;
+    move_now(&db, "eq_1").await;
+    ok(&db, &mut a, "CREATE TABLE er (id INT PRIMARY KEY, t TEXT)").await;
+    ok(&db, &mut a, "INSERT INTO er VALUES (1, 'a'), (2, 'b')").await;
+    ok(&db, &mut a, "BEGIN").await;
+    assert_eq!(said(&db, &mut a, "SELECT id, w FROM eq WHERE id = 1 FOR UPDATE").await, "1,15;1,5 SELECT 2");
+    for (table, left) in [("eq_1", 2), ("eq_2", 0)] {
+        let held = format!("SELECT count(*) FROM (SELECT id FROM {table} FOR UPDATE SKIP LOCKED) z");
+        assert_eq!(said(&db, &mut b, &held).await, format!("{left} SELECT 1"), "{table}");
+    }
+    ok(&db, &mut a, "COMMIT").await;
+    let join = "SELECT q.id, r.t FROM eq q JOIN er r ON r.id = q.id";
+    ok(&db, &mut a, "BEGIN").await;
+    ok(&db, &mut a, "UPDATE eq_1 SET id = id WHERE w = 5").await;
+    let e = said(&db, &mut b, &format!("{join} WHERE q.id = 1 FOR UPDATE OF q SKIP LOCKED")).await;
+    assert!(e.starts_with("0A000"), "{e}");
+    assert_eq!(said(&db, &mut b, &format!("{join} WHERE q.id = 2 FOR UPDATE OF q SKIP LOCKED")).await, "2,b;2,b SELECT 2");
+    ok(&db, &mut a, "ROLLBACK").await;
+    assert_eq!(said(&db, &mut b, &format!("{join} FOR UPDATE OF q SKIP LOCKED")).await, "1,a;1,a;2,b;2,b SELECT 4");
+}
+
 /// More rows than one condition names are found by one look at the table, in
 /// its groups and waiting: a NULL, a NUMERIC and a padded text by their
 /// values, equal rows together, and each is given once.
