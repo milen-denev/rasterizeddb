@@ -421,7 +421,8 @@ async fn an_attached_table_has_the_generated_columns() {
 }
 
 /// `RETURNING WITH (OLD AS o)` over a partition with its columns in another
-/// order. A whole row of it is refused here, where PostgreSQL answers.
+/// order, and a whole row of it, which has the parent's order. One read in a
+/// subquery is refused here, where PostgreSQL answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rows_returned_from_another_order() {
     in_order(&[""], &[
@@ -435,27 +436,22 @@ async fn rows_returned_from_another_order() {
         ("select row_to_json(wp) from wp where a = 1", "{\"a\":1,\"b\":\"x\",\"c\":7}"),
     ])
     .await;
-    let db = db().await;
-    let mut s = session(&db);
-    for sql in [
-        "create table wp(a int, b text, c int) partition by range(a)",
-        "create table wp2(c int, a int, b text)",
-        "alter table wp attach partition wp2 for values from (0) to (10)",
-        "insert into wp values (1, 'x', 2)",
-    ] {
-        assert_eq!(said(q(&db, &mut s, sql).await), "", "{sql}");
-    }
-    for sql in [
-        "update wp set c = 3 returning row_to_json(wp)",
-        "update wp p set c = 3 returning a, p::text",
-        "update wp set b = wp::text",
-        "update wp set c = 3 returning with (old as o) to_json(o)",
-        "delete from wp returning (wp).c",
-        "insert into wp values (2, 'y', 3) returning to_json(wp)",
-    ] {
-        assert!(said(q(&db, &mut s, sql).await).starts_with("!0A000 a whole row"), "{sql}");
-    }
-    assert_eq!(said(q(&db, &mut s, "select * from wp").await), "1|x|2");
+    in_order(&[""], &[
+        ("create table wp(a int, b text, c int) partition by range(a)", ""),
+        ("create table wp2(c int, a int, b text)", ""),
+        ("alter table wp attach partition wp2 for values from (0) to (10)", ""),
+        ("insert into wp values (1, 'x', 2)", ""),
+        ("update wp set c = 3 returning row_to_json(wp)", "{\"a\":1,\"b\":\"x\",\"c\":3}"),
+        ("update wp p set c = 3 returning a, p::text", "1|(1,x,3)"),
+        ("update wp set b = wp::text", ""),
+        ("update wp set c = 4 returning with (old as o) to_json(o)", "{\"a\":1,\"b\":\"(1,x,3)\",\"c\":3}"),
+        ("insert into wp values (2, 'y', 5) returning to_json(wp)", "{\"a\":2,\"b\":\"y\",\"c\":5}"),
+        ("update wp set b = (select wp::text)", "!0A000 a whole row of the table is not supported here: a partition of \"wp\" has its columns in another order; name the columns"),
+        ("select * from wp order by a", "1|(1,x,3)|4 / 2|y|5"),
+        ("delete from wp where a = 2 returning (wp).c", "5"),
+        ("select * from wp", "1|(1,x,3)|4"),
+    ])
+    .await;
 }
 
 /// `COALESCE`, `GREATEST` and `CASE` of a `character varying` are one, and

@@ -1178,10 +1178,10 @@ async fn a_defaults_function_reads_under_the_policies_of_who_writes() {
 }
 
 
-/// A setting of the session that a policy asks is not known where a default
-/// is worked out.
+/// A default is worked out with the settings of the session that writes,
+/// which a policy of what it reads may ask.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_default_under_a_policy_of_a_setting_is_refused() {
+async fn a_default_under_a_policy_of_a_setting_asks_the_session() {
     let made = [
         "CREATE ROLE wr LOGIN PASSWORD 'pw'",
         "CREATE TABLE s (id INT PRIMARY KEY, who TEXT)",
@@ -1192,13 +1192,14 @@ async fn a_default_under_a_policy_of_a_setting_is_refused() {
         "CREATE TABLE t (id INT PRIMARY KEY, n BIGINT DEFAULT seen())",
         "GRANT ALL ON s, t TO wr",
     ];
-    let refused = "0A000 the DEFAULT of column \"n\" calls a function that reads a table with row security, which is not supported here: \
-                   write the column's value";
     let cases = [
-        ("wr", "INSERT INTO t (id) VALUES (1)", refused),
-        ("wr", "INSERT INTO t VALUES (1, 5)", "INSERT 0 1"),
+        ("wr", "INSERT INTO t (id) VALUES (1) RETURNING n", "0; INSERT 0 1"),
+        ("wr", "SET app.who = 'ot'", "SET"),
+        ("wr", "INSERT INTO t (id) VALUES (3) RETURNING n", "1; INSERT 0 1"),
+        ("wr", "INSERT INTO t (id) SELECT 4 RETURNING n", "1; INSERT 0 1"),
+        ("wr", "UPDATE t SET n = DEFAULT WHERE id = 1 RETURNING n", "1; UPDATE 1"),
         ("", "INSERT INTO t (id) VALUES (2) RETURNING n", "2; INSERT 0 1"),
-        ("", "SELECT id, n FROM t ORDER BY id", "1|5; 2|2; SELECT 2"),
+        ("", "SELECT id, n FROM t ORDER BY id", "1|1; 2|2; 3|1; 4|1; SELECT 4"),
     ];
     super::view_write_tests::check(&made, &cases).await;
 }
