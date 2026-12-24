@@ -618,7 +618,9 @@ What differs from PostgreSQL:
   expression that fails at a late row (a division by zero) fails the `FETCH`, or
   the `Execute` with a row limit, that reaches that row, as in PostgreSQL: in a
   read of one table, a join or a `UNION ALL`, unsorted or, of one table, in the
-  order of a key. An error at a row in a `WHERE`, a sort, `DISTINCT`, an aggregate or a window is
+  order of a key. So does one in a `WITH` item or a derived table, where the
+  query reads that alone and is not sorted, grouped, limited or made distinct.
+  An error at a row in a `WHERE`, a sort, `DISTINCT`, an aggregate or a window is
   the first `FETCH`'s that asks for a row (or the first `Execute`'s), where
   PostgreSQL gives the rows a `WHERE` passed before it. It is the `DECLARE`'s
   for a `WITH HOLD` cursor, which PostgreSQL fails at the `COMMIT`, and for a
@@ -629,7 +631,8 @@ What differs from PostgreSQL:
   (`RDB_SPILL_DIR` names another), which may take half of the free disk space
   (`RDB_COLUMNAR_TEMP_BYTES` sets the limit; past it the `DECLARE` fails with
   `53400`). A plain read of one table, or of its partitions, goes there while it
-  is scanned. A query
+  is scanned, and the rows of a join as they are made, sorted or not: the tables
+  joined are held in memory, and for a sort its rows. A query
   that is gathered whole before it is sent (see "Large results are sent while
   they are read") is gathered whole here too, and is held to
   `statement_memory`. Over the native protocol, and for an `Execute` with a row
@@ -1755,6 +1758,9 @@ A read is sent this way only when each of its rows can be finished by itself:
 - it has no `ORDER BY`, `LIMIT`, `DISTINCT`, aggregate, window function or row
   lock. Computed columns are fine.
 
+A join reads its tables first, and sends its rows as it makes them, also where
+they are sorted.
+
 A table with partitions is read this way too, all of it under one snapshot. One
 partitioned by `RANGE` or `LIST` is read a partition after the other when the
 select list calls no function and row-level security does not hold the role;
@@ -1972,7 +1978,8 @@ the native protocol, and the MySQL and SQL Server front ends.
     it writes or calls `random()`, `nextval()` or the like. So is a `VOLATILE`
     one with such a body in the list, the condition or the `SET` of a query
     over more than one row, which PostgreSQL runs for each: `(SELECT f(1))`
-    runs it once.
+    runs it once. A query or a branch of a `UNION` that gives no row, by its
+    condition or a `LIMIT 0`, does not run it.
 - **Introspection:**
   - `pg_roles`, `pg_authid`, `pg_auth_members`, `pg_class.relacl` and
     `relrowsecurity`, `pg_policy` and `pg_default_acl`, so psql's `\du`,

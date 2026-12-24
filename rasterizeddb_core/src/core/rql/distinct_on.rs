@@ -312,7 +312,7 @@ pub(super) fn has_word(text: &str, word: &str) -> bool {
     word_positions(text, word).next().is_some()
 }
 
-fn word_positions<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 'a {
+pub(super) fn word_positions<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 'a {
     let bytes = text.as_bytes();
     let mut quote: Option<u8> = None;
     let mut i = 0usize;

@@ -251,3 +251,115 @@ async fn a_function_is_not_run_for_no_row() {
     ])
     .await;
 }
+
+/// Declares a cursor over each query, reads `before` rows, and has the code
+/// of the error the next row gives, or none where the rows end there.
+async fn fetched(db: &Arc<Database>, s: &mut Session, cases: &[(&str, &[&str], &str)]) {
+    let mut wrong = Vec::new();
+    for (query, before, then) in cases {
+        ok(db, s, "BEGIN").await;
+        ok(db, s, &format!("DECLARE c CURSOR FOR {query}")).await;
+        let mut given = Vec::new();
+        while given.len() < before.len() {
+            let row = answer(db, s, "FETCH 1 FROM c").await;
+            let last = row.is_empty() || row[0].starts_with('!');
+            given.extend(row);
+            if last {
+                break;
+            }
+        }
+        let next = answer(db, s, "FETCH 1 FROM c").await.concat();
+        ok(db, s, "ROLLBACK").await;
+        if given != *before || next != *then {
+            wrong.push(format!("{query}\n  PostgreSQL {before:?} then {then:?}\n  here       {given:?} then {next:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A `WITH` item or a derived table that fails at a late row fails the
+/// statement at that row, where its rows are the statement's one by one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_with_item_that_fails_late_gives_the_rows_before() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE wt (id INT PRIMARY KEY, v INT NOT NULL, s TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO wt VALUES (1, 1, '1'), (2, 2, '2'), (3, 5, '3'), (4, 0, 'x'), (5, 3, '5')").await;
+    fetched(
+        &db,
+        &mut s,
+        &[
+            ("WITH l AS (SELECT id, 10 / v AS q FROM wt) SELECT * FROM l", &["1,10", "2,5", "3,2"], "!22012"),
+            ("WITH l AS MATERIALIZED (SELECT id, 10 / v AS q FROM wt) SELECT * FROM l", &["1,10", "2,5", "3,2"], "!22012"),
+            ("WITH l AS (SELECT id, 10 / v AS q FROM wt) SELECT id, q FROM l WHERE q > 2", &["1,10", "2,5"], "!22012"),
+            ("WITH l AS (SELECT id, 10 / v AS q FROM wt) SELECT id, q FROM l WHERE id <> 4", &["1,10", "2,5", "3,2", "5,3"], ""),
+            ("WITH l AS (SELECT id, s::int AS q FROM wt) SELECT * FROM l", &["1,1", "2,2", "3,3"], "!22P02"),
+            (
+                "WITH l AS (SELECT id, 10 / v AS q FROM wt), m AS (SELECT id, q + 1 AS r FROM l) SELECT * FROM m",
+                &["1,11", "2,6", "3,3"],
+                "!22012",
+            ),
+            ("SELECT * FROM (SELECT id, 10 / v AS q FROM wt) l", &["1,10", "2,5", "3,2"], "!22012"),
+            // The statement's own error comes first where its row does.
+            ("WITH l AS (SELECT id, 10 / v AS q FROM wt) SELECT 4 / (id - 2) FROM l", &["-4"], "!22012"),
+            // Not where all of its rows are needed for the first.
+            ("WITH l AS (SELECT id, 10 / v AS q FROM wt) SELECT sum(q) FROM l", &[], "!22012"),
+            ("WITH l AS (SELECT id, 10 / v AS q FROM wt) SELECT q FROM l ORDER BY q", &[], "!22012"),
+        ],
+    )
+    .await;
+    // Nor does another statement take them for all.
+    let whole = answer(&db, &mut s, "SELECT count(*) FROM (SELECT id, 10 / v AS q FROM wt WHERE 10 / v > 0) l").await;
+    assert_eq!(whole, ["!22012"]);
+}
+
+/// A cursor over a large join or a union of joins keeps the rows as they are
+/// made: all of them, in their order, without its block's later writes, and
+/// past the block when declared so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_joins_rows_go_on_as_they_are_made() {
+    use std::sync::atomic::Ordering;
+
+    use crate::core::row::row_stream;
+
+    let db = db().await;
+    let mut s = session(&db);
+    row_stream::set_threshold(1);
+    ok(&db, &mut s, "CREATE TABLE ja (id INT PRIMARY KEY, pad TEXT NOT NULL)").await;
+    ok(&db, &mut s, "CREATE TABLE jb (id INT PRIMARY KEY, w INT NOT NULL)").await;
+    ok(&db, &mut s, "INSERT INTO ja SELECT g, repeat('x', 100) FROM generate_series(1, 20000) g").await;
+    ok(&db, &mut s, "INSERT INTO jb SELECT g, 20001 - g FROM generate_series(1, 20000) g").await;
+    let before = row_stream::STREAMED.load(Ordering::Relaxed);
+    for (query, rows, ends) in [
+        ("SELECT ja.id, w, pad FROM ja JOIN jb ON ja.id = jb.id", 20_000, None),
+        ("SELECT ja.id, w, pad FROM ja JOIN jb ON ja.id = jb.id ORDER BY w", 20_000, Some("1,20000")),
+        ("SELECT ja.id, w, pad FROM ja JOIN jb ON ja.id = jb.id ORDER BY w OFFSET 5", 19_995, Some("1,20000")),
+        (
+            "SELECT ja.id, w, pad FROM ja JOIN jb ON ja.id = jb.id UNION ALL SELECT ja.id, 0, pad FROM ja JOIN jb ON ja.id = jb.id",
+            40_000,
+            None,
+        ),
+    ] {
+        for hold in ["", "WITH HOLD "] {
+            ok(&db, &mut s, "BEGIN").await;
+            ok(&db, &mut s, &format!("DECLARE c CURSOR {hold}FOR {query}")).await;
+            ok(&db, &mut s, "INSERT INTO ja VALUES (0, 'new')").await;
+            ok(&db, &mut s, "INSERT INTO jb VALUES (0, 0)").await;
+            ok(&db, &mut s, "DELETE FROM jb WHERE id > 10000").await;
+            if !hold.is_empty() {
+                ok(&db, &mut s, "DELETE FROM jb WHERE id = 0").await;
+                ok(&db, &mut s, "DELETE FROM ja WHERE id = 0").await;
+                ok(&db, &mut s, "INSERT INTO jb SELECT g, 20001 - g FROM generate_series(10001, 20000) g").await;
+                ok(&db, &mut s, "COMMIT").await;
+            }
+            ok(&db, &mut s, &format!("MOVE {} FROM c", rows - 1)).await;
+            let last = answer(&db, &mut s, "FETCH ALL FROM c").await;
+            assert_eq!(last.len(), 1, "{hold}{query}");
+            if let Some(ends) = ends {
+                assert_eq!(last[0], format!("{},{}", ends, "x".repeat(100)), "{hold}{query}");
+            }
+            ok(&db, &mut s, if hold.is_empty() { "ROLLBACK" } else { "CLOSE c" }).await;
+        }
+    }
+    assert!(row_stream::STREAMED.load(Ordering::Relaxed) >= before + 8, "the rows were not handed on");
+}

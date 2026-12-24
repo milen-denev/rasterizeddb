@@ -16550,6 +16550,7 @@ where
         }
     }
 
+    crate::core::row::late_error::own(stmt);
     let source_read = crate::core::rql::cte::materialize(stmt, database, effective_tx);
     let materialized = match crate::core::rql::statement_snapshot::under(source.clone(), source_read).await {
         Ok(m) => m,
@@ -16572,6 +16573,7 @@ where
     // the same way a CTE does, and for the same reason: the scan reads one
     // relation at a time. Run after the CTE rewrite so a derived table inside a
     // CTE body is handled too.
+    crate::core::row::late_error::own(after_cte);
     let source_read = crate::core::rql::cte::materialize_derived(after_cte, database, effective_tx);
     let derived =
         match crate::core::rql::statement_snapshot::under(source.clone(), source_read).await {
