@@ -29,6 +29,7 @@ pub mod run;
 mod sort;
 pub mod value;
 mod window;
+mod without_case;
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -175,6 +176,9 @@ pub fn wants(database: &Database, sql: &str) -> bool {
 /// columnar table is among them, or the query says something only this
 /// engine knows.
 fn takes(database: &Database, sql: &str, q: &Query, names: &HashSet<String>) -> bool {
+    if without_case::compares(database, q, names) {
+        return false;
+    }
     let mut columnar = false;
     let all = names.iter().all(|n| {
         database.schema_view(n).is_some_and(|v| {
@@ -1112,7 +1116,14 @@ async fn matching_rows_as(
         }
         format!("0A000: DELETE … WHERE on column-only table \"{of}\" is not supported for this condition: {why}")
     };
-    let q = super::sql::parse_answered(&sql).map_err(|e| refused(&e))?;
+    let mut q = super::sql::parse_answered(&sql).map_err(|e| refused(&e))?;
+    let folded = without_case::folded(&table.schema.fields);
+    if !folded.is_empty()
+        && let SetExpr::Select(s) = &mut q.body
+        && let Some(condition) = &mut s.selection
+    {
+        without_case::on_keys(condition, &folded).map_err(|e| refused(&e))?;
+    }
     let wanted = plan::wanted_columns(&q);
     let Some(meta) = load_meta(&name.clone(), table, wanted.as_ref(), visibility, raw).await? else {
         return Err(refused("it reads a type the columnar engine does not compute in, or too many rows wait outside the row groups"));

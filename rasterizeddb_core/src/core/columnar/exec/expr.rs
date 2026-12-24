@@ -204,7 +204,8 @@ fn row_function(name: &str, n: usize) -> Option<(crate::core::rql::expr::TextFun
     let ty = match name {
         "MD5" | "REVERSE" | "INITCAP" | "REPEAT" | "TRANSLATE" | "REGEXP_REPLACE" | "TO_HEX" | "CHR" | "QUOTE_LITERAL"
         | "CONCAT_WS" | "FORMAT" | "TO_CHAR" | "HOST" | "ABBREV" | "REGEXP_SUBSTR" | "OVERLAY" | "LPAD" | "RPAD"
-        | "SIMILAR_TO_ESCAPE" | "ENCODE" | "CONVERT_FROM" | "JSON_BUILD_OBJECT" | "JSON_BUILD_ARRAY" | "__RDB_ROW_KEY" => Ty::Str,
+        | "SIMILAR_TO_ESCAPE" | "ENCODE" | "CONVERT_FROM" | "JSON_BUILD_OBJECT" | "JSON_BUILD_ARRAY" | "__RDB_ROW_KEY"
+        | "__RDB_CI_KEY" | "__RDB_CI_AI_KEY" => Ty::Str,
         "SHA224" | "SHA256" | "SHA384" | "SHA512" | "DECODE" | "CONVERT_TO" => Ty::Raw(Raw::Bytea),
         "ASCII" | "REGEXP_COUNT" | "WIDTH_BUCKET" => Ty::Int,
         "POWER" | "POW" | "SQRT" | "CBRT" | "EXP" | "LN" | "SIN" | "COS" | "TAN" | "COT" | "ASIN" | "ACOS" | "ATAN" | "ATAN2"
@@ -219,7 +220,9 @@ fn row_function(name: &str, n: usize) -> Option<(crate::core::rql::expr::TextFun
         "LPAD" if (2..=3).contains(&n) => TextFunc::Lpad,
         "RPAD" if (2..=3).contains(&n) => TextFunc::Rpad,
         "SIMILAR_TO_ESCAPE" if (1..=2).contains(&n) => TextFunc::SimilarToEscape,
-        "REGEXP_LIKE" | "LPAD" | "RPAD" | "SIMILAR_TO_ESCAPE" => return None,
+        "__RDB_CI_KEY" if n == 1 => TextFunc::CiKey,
+        "__RDB_CI_AI_KEY" if n == 1 => TextFunc::CiAiKey,
+        "REGEXP_LIKE" | "LPAD" | "RPAD" | "SIMILAR_TO_ESCAPE" | "__RDB_CI_KEY" | "__RDB_CI_AI_KEY" => return None,
         _ => TextFunc::Pg(crate::core::rql::pg_functions::lookup(name, n)?.ok()?),
     };
     Some((f, ty))

@@ -79,6 +79,9 @@ fn by(expr: &Expr, schema: &[SchemaField]) -> Result<By, String> {
 
 /// The collation `expr` compares under, when it is a nondeterministic one.
 pub(crate) fn strength_of(expr: &Expr, schema: &[SchemaField]) -> Option<Strength> {
+    if !collation::any(schema) {
+        return None;
+    }
     match by(expr, schema) {
         Ok(By::Key(strength)) => Some(strength),
         _ => None,
@@ -88,6 +91,9 @@ pub(crate) fn strength_of(expr: &Expr, schema: &[SchemaField]) -> Option<Strengt
 /// The collation `left` and `right` are compared under, when it is a
 /// nondeterministic one and both are text. `Err` for two that differ.
 fn between(left: &Expr, right: &Expr, schema: &[SchemaField]) -> Result<Option<Strength>, String> {
+    if !collation::any(schema) {
+        return Ok(None);
+    }
     let strength = match (by(left, schema)?, by(right, schema)?) {
         (By::Bytes, _) | (_, By::Bytes) | (By::Either, By::Either) => return Ok(None),
         (By::Key(a), By::Key(b)) if a != b => return Err(undecided()),
@@ -150,7 +156,7 @@ const MOST_COMPARED: usize = 16;
 /// value no other goes past, a NULL left out. `None` under any other
 /// collation.
 pub(crate) fn extreme(args: &[Expr], greatest: bool, schema: &[SchemaField]) -> Result<Option<Expr>, String> {
-    if args.len() < 2 {
+    if args.len() < 2 || !collation::any(schema) {
         return Ok(None);
     }
     let By::Key(strength) = of_all(args.iter(), schema)? else { return Ok(None) };

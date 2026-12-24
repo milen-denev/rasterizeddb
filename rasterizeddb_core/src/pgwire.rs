@@ -47,6 +47,7 @@ mod routine_statements;
 mod trigger_exec;
 mod merge_exec;
 mod view_locks;
+mod byte_collations;
 pub(crate) mod declared_partition_statements;
 mod partition_aggregates;
 #[cfg(feature = "logical_replication")]
@@ -224,6 +225,8 @@ mod wire_type_tests;
 mod expression_shape_tests;
 #[cfg(test)]
 mod statement_forms_tests;
+#[cfg(test)]
+mod right_answers_tests;
 mod fixed_rows;
 mod native_session;
 #[cfg(test)]
@@ -7972,6 +7975,7 @@ async fn describe_query_text(
     // anyway.
     #[cfg(feature = "search")]
     let flat = crate::core::search::sql::rewrite_query(database, &flat).unwrap_or(flat);
+    let flat = byte_collations::written_out(database, &flat).unwrap_or(flat);
     let mut catalog = crate::core::sql_scan::catalog_syntax(&flat).into_owned();
     if let std::borrow::Cow::Owned(text) = crate::core::sql_scan::plain_branch_parentheses(&catalog) {
         catalog = text;
@@ -13035,6 +13039,11 @@ pub(crate) fn rewrite_statement_text<'a>(
         take(&mut stmt, vectors);
         let candidates = crate::core::rql::vector_sql::with_candidates(database, &stmt);
         take(&mut stmt, candidates);
+    }
+    // `a = 'q' COLLATE "C"` over a case-insensitive column
+    // (`byte_collations`), before the pass below drops the collation.
+    if let Some(text) = byte_collations::written_out(database, &stmt) {
+        stmt = Cow::Owned(text);
     }
     // `pg_catalog.` qualifiers, `OPERATOR(pg_catalog.~)`, a byte-order
     // `COLLATE` and the visibility tests, as `psql` and drivers write them

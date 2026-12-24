@@ -19,6 +19,19 @@ const WORDS: &[&str] = &[
     "JOIN", "UNION", "INTERSECT", "EXCEPT", "ANY", "SOME", "EXISTS", "OVER", "FILTER", "PARTITION",
 ];
 
+/// How a collation compares text here.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// `"C"`, `"POSIX"`, `ucs_basic`: by its bytes.
+    Bytes,
+    /// `rdb_binary`, which the SQL Server and MySQL front ends write: the
+    /// same, and conditions keep it for `collate_rewrite`.
+    FrontEnd,
+    /// `rdb_cs`: equal by its bytes, in an order nothing here has.
+    Dictionary,
+    Other,
+}
+
 /// Clauses, by the word that starts each.
 const CLAUSES: &[&str] = &["SELECT", "FROM", "WHERE", "GROUP", "ORDER", "HAVING", "ON", "SET", "RETURNING", "VALUES"];
 
@@ -42,9 +55,10 @@ pub(super) fn written_out(database: &Database, sql: &str) -> Option<String> {
     if starts("ALTER") || starts("CREATE") && !defines_by_a_query(head) {
         return None;
     }
-    let reads_one = crate::core::rql::row_version::relations_named(sql)
-        .iter()
-        .any(|name| database.schema_view(name).is_some_and(|v| collation::any(&v.schema().fields)));
+    // A view's query is not read here: it may have such a column.
+    let reads_one = crate::core::rql::row_version::relations_named(sql).iter().any(|name| {
+        database.schema_view(name).is_some_and(|v| collation::any(&v.schema().fields)) || database.views.contains(name)
+    });
     if !reads_one {
         return None;
     }
@@ -53,12 +67,22 @@ pub(super) fn written_out(database: &Database, sql: &str) -> Option<String> {
 
 /// `CREATE … VIEW` or `CREATE TABLE … AS`, which hold a query of their own.
 fn defines_by_a_query(head: &str) -> bool {
-    let mut words = head.split_whitespace().skip(1).take(4).map(|w| w.to_ascii_uppercase());
-    words.any(|w| w == "VIEW" || w == "TABLE")
+    let mut words = head.split_whitespace().skip(1).take(4);
+    if !words.any(|w| w.eq_ignore_ascii_case("VIEW") || w.eq_ignore_ascii_case("TABLE")) {
+        return false;
+    }
+    // A column's own collation in a table's list stays.
+    crate::core::rql::join::find_keyword(head, "AS", 0).is_some_and(|at| {
+        let query = head[at + 2..].trim_start().trim_start_matches(['(', ' ']);
+        ["SELECT", "WITH", "VALUES", "TABLE"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(query, w))
+    })
 }
 
 fn rewritten(sql: &str) -> Option<String> {
     let bytes = sql.as_bytes();
+    crate::core::cancel::text_read(sql.len());
+    // Rows that are told apart by their values: a shown one counts too.
+    let told_apart = ["GROUP", "UNION", "INTERSECT", "EXCEPT"].iter().any(|w| contains_ignore_ascii_case(sql, w.as_bytes()));
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     let mut levels = vec![Level { outer_operand: 0, clause: "", distinct: false }];
     let mut cases: Vec<usize> = Vec::new();
@@ -90,17 +114,13 @@ fn rewritten(sql: &str) -> Option<String> {
             }
             let word = &sql[start..i];
             if word.eq_ignore_ascii_case("COLLATE") {
-                let Some((end, by_bytes)) = collation_name(sql, i) else { return None };
-                if by_bytes && let Some(from) = operand {
-                    let level = levels.last().expect("the statement's own");
-                    match written_as(sql, from, end, level, levels.len() == 1) {
-                        Some(tail) => {
-                            edits.push((from..from, "(CASE WHEN TRUE THEN ".to_string()));
-                            edits.push((start..end, tail));
-                        }
-                        // The value alone: any collation shows it alike.
-                        None => {}
-                    }
+                let Some((end, kind)) = collation_name(sql, i) else { return None };
+                if kind != Kind::Other
+                    && let Some(from) = operand
+                    && let Some(tail) = written_as(sql, from, end, kind, &levels, told_apart)
+                {
+                    edits.push((from..from, "(CASE WHEN TRUE THEN ".to_string()));
+                    edits.push((start..end, tail));
                 }
                 i = end;
                 continue;
@@ -156,8 +176,8 @@ fn rewritten(sql: &str) -> Option<String> {
 }
 
 /// The collation named after a `COLLATE` that ends at `at`: where the name
-/// ends, and whether it is one of the bytes'.
-fn collation_name(sql: &str, at: usize) -> Option<(usize, bool)> {
+/// ends, and what it is.
+fn collation_name(sql: &str, at: usize) -> Option<(usize, Kind)> {
     let bytes = sql.as_bytes();
     let start = at + (sql[at..].len() - sql[at..].trim_start().len());
     let mut end = start;
@@ -175,29 +195,59 @@ fn collation_name(sql: &str, at: usize) -> Option<(usize, bool)> {
     }
     let name = sql[start..end].replace('"', "").to_ascii_lowercase();
     let name = name.strip_prefix("pg_catalog.").unwrap_or(&name);
-    Some((end, matches!(name, "c" | "posix" | "ucs_basic")))
+    let kind = match name {
+        "c" | "posix" | "ucs_basic" => Kind::Bytes,
+        collation::BINARY_NAME => Kind::FrontEnd,
+        collation::CASE_SENSITIVE_NAME => Kind::Dictionary,
+        _ => Kind::Other,
+    };
+    Some((end, kind))
 }
 
 /// What the `COLLATE` over the operand from `from`, which ends at `end`, is
-/// written as after `(CASE WHEN TRUE THEN x`; `None` where it stands on a
-/// whole select item that is only shown.
-fn written_as(sql: &str, from: usize, end: usize, level: &Level, outermost: bool) -> Option<String> {
+/// written as after `(CASE WHEN TRUE THEN x`; `None` where it stays as it is:
+/// it decides nothing there, or another pass reads it.
+fn written_as(sql: &str, from: usize, end: usize, kind: Kind, levels: &[Level], told_apart: bool) -> Option<String> {
     let last_word = |text: &str| -> String {
-        let text = text.trim_end();
         let start = text.bytes().rposition(|b| !is_identifier_byte(b)).map_or(0, |p| p + 1);
         text[start..].to_ascii_uppercase()
     };
     let before = sql[..from].trim_end();
-    let begins = before.ends_with(',') || matches!(last_word(before).as_str(), "SELECT" | "DISTINCT" | "RETURNING");
     let after = sql[end..].trim_start();
+    // A document's key or path, never compared.
+    if before.ends_with("->") || before.ends_with("->>") || before.ends_with("#>") || before.ends_with("#>>") {
+        return None;
+    }
+    // `ON CONFLICT (a COLLATE "C")` names a key's column.
+    if last_word(before.trim_end_matches(['(', ' '])) == "CONFLICT" {
+        return None;
+    }
+    let level = levels.last()?;
+    let clause = levels.iter().rev().map(|l| l.clause).find(|c| !c.is_empty()).unwrap_or("");
+    if kind != Kind::Bytes {
+        // `v = 'x' COLLATE rdb_binary` in a select list or a `SET`: there
+        // the other passes drop it.
+        let compared = |ops: &[&str]| ops.iter().any(|op| before.ends_with(op) || after.starts_with(op));
+        let decides = match kind {
+            Kind::Dictionary => compared(&["=", "<>", "!="]) && !compared(&["<=", ">="]),
+            _ => compared(&["=", "<", ">"]),
+        };
+        return (matches!(clause, "SELECT" | "SET" | "RETURNING") && decides).then(|| " END)".to_string());
+    }
+    let word_before = last_word(before);
+    let begins = before.ends_with(',') || matches!(word_before.as_str(), "SELECT" | "DISTINCT" | "RETURNING");
     let next = after.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("").to_ascii_uppercase();
     let ends = after.is_empty() || after.starts_with([',', ')', ';']) || next == "AS" || next == "FROM";
-    let whole_item = begins && ends && matches!(level.clause, "SELECT" | "RETURNING");
-    if !whole_item {
+    // A value that is written, not compared.
+    if clause == "VALUES" && ends && (begins || before.ends_with('(')) {
+        return None;
+    }
+    if !(begins && ends && matches!(level.clause, "SELECT" | "RETURNING")) {
         return Some(" END)".to_string());
     }
-    // A derived table's column is compared by what reads it.
-    if !level.distinct && outermost {
+    // A whole item that is only shown: any collation shows it alike. A
+    // derived table's column is compared by what reads it.
+    if !level.distinct && !told_apart && levels.len() == 1 {
         return None;
     }
     // Named as the column it stands on.
@@ -217,7 +267,14 @@ fn operand_text(sql: &str, from: usize, end: usize) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::rewritten;
+    use super::{defines_by_a_query, rewritten};
+
+    #[test]
+    fn a_tables_own_collations_stay() {
+        assert!(!defines_by_a_query(r#"CREATE TABLE n (a text COLLATE "C", r int REFERENCES ci)"#));
+        assert!(defines_by_a_query(r#"CREATE TABLE n AS (SELECT a FROM ci)"#));
+        assert!(defines_by_a_query("CREATE OR REPLACE VIEW v AS SELECT a FROM ci"));
+    }
 
     #[test]
     fn what_it_stands_on_compares_by_its_bytes() {
@@ -242,6 +299,15 @@ mod tests {
                 r#"SELECT (a || 'x')::text COLLATE "C" = 'qx' FROM ci"#,
                 Some("SELECT (CASE WHEN TRUE THEN (a || 'x')::text  END) = 'qx' FROM ci"),
             ),
+            (
+                r#"SELECT a COLLATE "C", count(*) FROM ci GROUP BY a COLLATE "C""#,
+                Some("SELECT (CASE WHEN TRUE THEN a  END) AS a, count(*) FROM ci GROUP BY (CASE WHEN TRUE THEN a  END)"),
+            ),
+            (
+                "SELECT id, v = 'x' COLLATE rdb_cs, v > 'x' COLLATE rdb_cs FROM ci WHERE v = 'x' COLLATE rdb_binary",
+                Some("SELECT id, v = (CASE WHEN TRUE THEN 'x'  END), v > 'x' COLLATE rdb_cs FROM ci WHERE v = 'x' COLLATE rdb_binary"),
+            ),
+            (r#"INSERT INTO ci VALUES (1, 'x' COLLATE "C", 'y')"#, None),
             (r#"SELECT a COLLATE "C" AS x, b FROM ci"#, None),
             (r#"SELECT a COLLATE "default" = 'q' FROM ci"#, None),
             (r#"SELECT 'COLLATE "C"' = a FROM ci"#, None),
