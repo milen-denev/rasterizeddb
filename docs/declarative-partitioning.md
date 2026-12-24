@@ -95,9 +95,14 @@ Above the engine, as views are (`rql::declared_partitions`,
   parent's `NOT NULL`s and `CHECK`s (`42804`; a `CHECK` is found by what it
   says, not by its name). The parent's primary key and unique keys are made in
   the table when it does not have them, and duplicate rows refuse the statement
-  (`23505`). `RETURNING *` of an `UPDATE … FROM` or `DELETE … USING` is refused
-  (`0A000`) when a partition it writes has another column order; name the
-  columns.
+  (`23505`). So are the parent's other indexes, except in a column-only table,
+  which has none. `RETURNING *` of an `UPDATE … FROM` with an outer join is
+  refused (`0A000`) when a partition it writes has another column order; name
+  the columns.
+- A table with an identity column cannot be attached (`55000`): the parent's
+  sequence numbers the rows of every partition. `ALTER TABLE t ALTER COLUMN c
+  DROP IDENTITY` first. A partition that `DETACH` left has none, and can be
+  attached again; one detached by a release before 1.2.10 may still have its.
 - `ATTACH PARTITION` takes `ACCESS EXCLUSIVE` on the table being attached
   while its rows are checked against the bound. Making or attaching a
   partition beside a `DEFAULT` partition takes the same lock on the `DEFAULT`

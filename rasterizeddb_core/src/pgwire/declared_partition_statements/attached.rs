@@ -8,14 +8,27 @@ use crate::core::rql::{expr, nullable, unique_key};
 
 /// Why the table `name` cannot be a partition of `loaded`, if it cannot: a
 /// column too many, missing or of another type, one generated in one of the
-/// two alone, or a NOT NULL or CHECK of the parent it does not hold its rows
-/// to.
+/// two alone, an identity of its own, or a NOT NULL or CHECK of the parent it
+/// does not hold its rows to.
 pub(super) fn refusal(loaded: &Loaded, theirs: &TableSchema, name: &str) -> Option<Failure> {
     let ours = &loaded.schema;
     let parent = &loaded.parent.name;
     let columns = visible_fields(theirs);
     if let Some(more) = columns.iter().find(|c| field(&loaded.fields, &c.name).is_none()) {
         return Some(refuse("42804", format!("table \"{name}\" contains column \"{}\" not found in parent \"{parent}\"", more.name)));
+    }
+    // (Its numbers come from the parent. A partition that was detached has
+    // none either: `DETACH` drops it.)
+    let identity = |c: &&SchemaField| crate::core::rql::column_default::identity_of(&c.name, &theirs.defaults).is_some();
+    if let Some(own) = columns.iter().find(identity) {
+        return Some(refuse(
+            "55000",
+            format!(
+                "table \"{name}\" being attached contains an identity column \"{}\" (DETAIL: The new partition may not contain an \
+                 identity column.)",
+                own.name
+            ),
+        ));
     }
     let numeric = |column: &str, schema: &TableSchema| {
         precision_of(column, &schema.type_modifiers).map(|p| (p, scale_of(column, &schema.type_modifiers)))
@@ -138,6 +151,65 @@ pub(super) fn keys_to_add(database: &Database, loaded: &Loaded, name: &str) -> V
     out
 }
 
+/// The statements that give the table `name`, attached to the parent, the
+/// plain indexes of it that it does not have, as a partition made by
+/// `PARTITION OF` gets them.
+pub(super) async fn indexes_to_add(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    loaded: &Loaded,
+    name: &str,
+) -> io::Result<Result<Vec<String>, Failure>> {
+    let is_plain = |sql: &&String| {
+        let (toks, _) = lock_set::tokens_spanned(sql);
+        toks.first().is_some_and(|t| lock_set::is_kw(t, "CREATE")) && toks.get(1).is_some_and(|t| lock_set::is_kw(t, "INDEX"))
+    };
+    let mut wanted: Vec<&String> = loaded.parent.recipe.iter().filter(is_plain).collect();
+    // (A column-only table takes none: its row groups are pruned.)
+    let takes_none = database.schema_view(name).is_none_or(|view| view.schema().special.is_column_only());
+    if wanted.is_empty() || takes_none {
+        return Ok(Ok(Vec::new()));
+    }
+    // Each index of the two, by its name and by what it is over.
+    let parent = loaded.parent.name.as_str();
+    let literal = crate::auth::quote;
+    let sql = format!(
+        "SELECT tablename, indexname, indexdef FROM pg_catalog.pg_indexes WHERE tablename IN ({}, {})",
+        literal(parent),
+        literal(name)
+    );
+    let rows = match query(database, state, &sql).await? {
+        Ok(rows) => rows.rows,
+        Err(e) => return Ok(Err(engine(e))),
+    };
+    let (mut above, mut own, mut names) = (Vec::new(), Vec::new(), Vec::new());
+    for row in rows {
+        let [Some(table), Some(index), Some(text)] = row.as_slice() else { continue };
+        let Some(over) = crate::core::rql::join::find_keyword(text, "USING", 0).map(|at| text[at..].to_string()) else { continue };
+        if table.eq_ignore_ascii_case(name) {
+            own.push(over);
+            names.push(index.to_lowercase());
+        } else {
+            above.push((index.to_lowercase(), over));
+        }
+    }
+    // One the client gave no name was given it by its columns: whichever it
+    // is, it is there when all of the parent's are.
+    let all = above.iter().all(|(_, over)| own.contains(over));
+    wanted.retain(|sql| match dp::created_index(sql) {
+        Some(index) => above.iter().find(|(n, _)| *n == index).is_none_or(|(_, over)| !own.contains(over)),
+        None => !all,
+    });
+    let made = |sql: &String| {
+        let text = dp::retarget(sql, parent, name);
+        // Another index of the table has the name already.
+        let taken = dp::created_index(&text).is_some_and(|index| names.contains(&index));
+        let over = dp::created_index(sql).filter(|_| taken).and_then(|index| above.iter().find(|(n, _)| *n == index));
+        over.map_or(text, |(_, over)| format!("CREATE INDEX ON {} {over}", quote_ident(name)))
+    };
+    Ok(Ok(wanted.into_iter().map(made).collect()))
+}
+
 /// Whether the partition `name` has its columns in the parent's order, so
 /// that what is by place in a statement is the same in both.
 pub(super) fn in_parents_order(database: &Database, loaded: &Loaded, name: &str) -> bool {
@@ -155,8 +227,9 @@ pub(super) fn in_parents_order(database: &Database, loaded: &Loaded, name: &str)
 }
 
 /// The edits of `stmt` that write out each `*` of its `RETURNING` as the
-/// parent's columns, for a partition that has them in another order; the
-/// refusal of a whole row, which would be the partition's. The statement
+/// parent's columns, for a partition that has them in another order. (A whole
+/// row was written out as the parent's columns before, `rql::whole_rows`; one
+/// that was not is refused, as it would be the partition's.) The statement
 /// itself is at `start`, behind its `WITH`.
 pub(super) fn returned_by_name(
     stmt: &str,
@@ -213,6 +286,24 @@ pub(super) fn returned_by_name(
     // Another relation's columns are in a `*` beside the target's.
     let joined = top.iter().any(|&i| i < returning && spans[i].start >= target.span.end && (kw(i, "FROM") || kw(i, "USING")))
         && !inserts;
+    // What the other relations of the statement are called, for a `*` that
+    // has their columns too; `None` where that is not told by the text.
+    let beside = || -> Option<Vec<String>> {
+        let at = top.iter().position(|&i| i < returning && spans[i].start >= target.span.end && (kw(i, "FROM") || kw(i, "USING")))?;
+        let until = |i: &usize| *i < returning && !kw(*i, "WHERE");
+        let mut names = Vec::new();
+        let mut last = None;
+        for i in top[at + 1..].iter().copied().take_while(until) {
+            match &toks[i] {
+                Tok::Punct(',') => names.push(last.take()?),
+                Tok::Word { .. } if ["JOIN", "ORDINALITY", "TABLESAMPLE"].iter().any(|w| kw(i, w)) => return None,
+                Tok::Word { .. } => last = stmt.get(spans[i].clone()).map(str::to_string),
+                _ => {}
+            }
+        }
+        names.push(last?);
+        Some(names)
+    };
     let refused = |what: &str| {
         refuse(
             "0A000",
@@ -253,7 +344,13 @@ pub(super) fn returned_by_name(
             continue;
         }
         match &toks[i] {
-            Tok::Punct('*') if joined => return Err(refused("RETURNING * of a statement that reads another table")),
+            Tok::Punct('*') if joined => {
+                let Some(others) = beside() else {
+                    return Err(refused("RETURNING * of a statement that joins other tables this way"));
+                };
+                let others: String = others.iter().map(|name| format!(", {name}.*")).collect();
+                edits.push((spans[i].clone(), format!("{}{others}", every(Some(&quote_ident(&own))))));
+            }
             Tok::Punct('*') => edits.push((spans[i].clone(), every(None))),
             Tok::Word { text, quoted } => {
                 let word = lock_set::word_text(text, *quoted);
