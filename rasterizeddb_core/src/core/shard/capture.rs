@@ -208,7 +208,7 @@ pub fn addressable(schema: &crate::core::row::schema::TableSchema) -> Result<(),
         }
         return super::members::all_know().map_err(|why| {
             format!(
-                "0A000: UPDATE and DELETE are not supported on column-only table \"{name}\" yet (a drain deletes too): {why}; \
+                "0A000: UPDATE, DELETE and row locks are not supported on column-only table \"{name}\" yet (a drain deletes too): {why}; \
                  TRUNCATE empties it, and a partition that is dropped takes its rows"
             )
         });
@@ -348,10 +348,11 @@ fn within(named: usize, bytes: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// The bytes `op` takes in an entry, or a few more.
+/// The bytes `op` takes in an entry, or a few more: with the keys a certified
+/// one names for it, of 9 bytes each.
 fn size(op: &Op) -> usize {
     let image = |img: &Image| 4 + img.iter().map(|(_, _, b)| 9 + b.len()).sum::<usize>();
-    16 + match op {
+    64 + match op {
         Op::Insert { table, row } => table.len() + image(row),
         Op::Delete { table, old } => table.len() + image(old),
         Op::Update { table, old, new } => table.len() + image(old) + image(new),
@@ -656,6 +657,28 @@ mod named_tests {
         assert!(within(ROWS_NAMED_MOST, 16 * ROWS_NAMED_MOST).is_ok());
         assert!(within(ROWS_NAMED_MOST + 1, 0).unwrap_err().starts_with("54000"));
         assert!(within(1, ENTRY_MOST + 1).unwrap_err().starts_with("54000"));
+    }
+
+    /// Breaks when many small writes are taken for less than they are sent
+    /// as, with the keys a certified entry names for them.
+    #[test]
+    fn small_writes_are_counted_with_their_keys() {
+        let row = || vec![(0, 1, vec![1u8; 4]), (1, 1, vec![0u8])];
+        let ops: Vec<Op> = (0..100)
+            .flat_map(|_| {
+                [
+                    Op::Insert { table: "t".into(), row: row() },
+                    Op::Delete { table: "t".into(), old: row() },
+                    Op::Update { table: "t".into(), old: row(), new: row() },
+                    gone("t", &[1], &[]),
+                ]
+            })
+            .collect();
+        let counted: usize = ops.iter().map(size).sum();
+        // One of a key's old value and one of its new.
+        let keys = 2 * 9 * ops.len();
+        let command = Command { origin_node: 1, origin_tx: 9, database: "d".into(), ops, cert: None, clock: 0 };
+        assert!(counted >= encode(&command).len() + keys);
     }
 }
 
