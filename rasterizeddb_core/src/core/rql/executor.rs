@@ -21148,7 +21148,8 @@ pub(crate) fn vacuum_mode(full: bool) -> TableMode {
 /// back when it moves on, so it never holds every table at once: in
 /// autocommit each table is taken under an owner of its own
 /// ([`VacuumOwner`]); in a block, under the block's owner, released unless
-/// the block held that mode before.
+/// the block held that mode before. `VACUUM FULL` can always give it back,
+/// which [`vacuum_full_lock`] needs.
 async fn vacuum_lock(
     database: &Arc<Database>,
     name: &str,
@@ -21181,7 +21182,7 @@ async fn vacuum_lock(
             .contains(mode)
     });
     let relation = database.relation_for(name, statement_owner, mode).await?;
-    let release = (per_table && !held_before).then(|| {
+    let release = ((per_table || full) && !held_before).then(|| {
         VacuumRelease::Mode(ModeRelease {
             database: database.clone(),
             owner: statement_owner.map(|o| o.owner),
@@ -21190,6 +21191,47 @@ async fn vacuum_lock(
         })
     });
     Ok((relation, release))
+}
+
+/// [`vacuum_lock`] for `VACUUM FULL`, with the leave to compact, in the order
+/// [`CompactionPermit`](crate::core::vacuum::CompactionPermit) asks for: a
+/// table is not stopped while a snapshot uploads. An automatic compaction
+/// does not wait for the copy; it comes back at its next pass.
+async fn vacuum_full_lock(
+    database: &Arc<Database>,
+    name: &str,
+    per_table: bool,
+) -> Result<
+    (Option<crate::core::database::Relation>, Option<VacuumRelease>, crate::core::vacuum::CompactionPermit),
+    String,
+> {
+    use crate::core::vacuum::{CompactionPermit, FILES_BEING_COPIED};
+    let automatic = crate::core::auto_compact::is_automatic();
+    loop {
+        if automatic {
+            if CompactionPermit::try_now().is_none() {
+                return Err(FILES_BEING_COPIED.to_string());
+            }
+        } else {
+            CompactionPermit::free().await.map_err(|e| e.to_string())?;
+        }
+        let (relation, release) = vacuum_lock(database, name, true, per_table).await?;
+        if let Some(permit) = CompactionPermit::try_now() {
+            return Ok((relation, release, permit));
+        }
+        if automatic {
+            return Err(FILES_BEING_COPIED.to_string());
+        }
+        // A copy began while this waited for the lock.
+        if release.is_none() {
+            // The block had the lock before, and it is not this statement's
+            // to give back.
+            let permit = CompactionPermit::wait().await.map_err(|e| e.to_string())?;
+            return Ok((relation, release, permit));
+        }
+        drop(relation);
+        drop(release);
+    }
 }
 
 /// The sequences a `DROP TABLE` takes with it, read from the table's schema
@@ -32906,27 +32948,30 @@ async fn execute_with_need_inner(
                 // VACUUM takes each table under an owner of its own and gives
                 // it back when it moves on, so it never holds every table at
                 // once.
-                let relation = match Box::pin(vacuum_lock(
-                    &database,
-                    &name,
-                    request.full,
-                    request.table_name.is_none(),
-                ))
-                .await
-                {
-                    Ok(relation) => relation,
+                let per_table = request.table_name.is_none();
+                let locked = if request.full {
+                    Box::pin(vacuum_full_lock(&database, &name, per_table))
+                        .await
+                        .map(|(relation, release, permit)| (relation, release, Some(permit)))
+                } else {
+                    Box::pin(vacuum_lock(&database, &name, false, per_table))
+                        .await
+                        .map(|(relation, release)| (relation, release, None))
+                };
+                // Dropped in this order's reverse: the permit before the lock.
+                let (relation, _released, permit) = match locked {
+                    Ok(locked) => locked,
                     Err(e) => {
                         let mut result = vec![3u8];
                         result.extend_from_slice(e.as_bytes());
                         return result;
                     }
                 };
-                let _released = relation.1;
                 // Resolved and cloned per table rather than held across the
                 // await: a DashMap reference kept over one would block anything
                 // else touching the map for as long as the vacuum runs.
                 let tables: Vec<_> =
-                    match relation.0 {
+                    match relation {
                         None => continue,
                         Some(crate::core::database::Relation::Plain(table)) => vec![table],
                         Some(crate::core::database::Relation::Partitioned(pt)) => {
@@ -32956,8 +33001,8 @@ async fn execute_with_need_inner(
                     };
 
                 for table in tables {
-                    if request.full {
-                        match table.compact().await {
+                    if let Some(permit) = &permit {
+                        match Box::pin(table.compact_permitted(permit)).await {
                             Ok(report) => {
                                 reclaimed = reclaimed
                                     .saturating_add(report.rows_bytes_freed)
@@ -32969,6 +33014,16 @@ async fn execute_with_need_inner(
                                 {
                                     untruncated.push((name.clone(), why));
                                 }
+                            }
+                            // The statement was asked to stop, which is
+                            // its answer whatever else it had left to do.
+                            Err(e)
+                                if e.kind() == std::io::ErrorKind::Interrupted
+                                    && crate::core::vacuum::asked_to_stop().is_some() =>
+                            {
+                                let mut result = vec![3u8];
+                                result.extend_from_slice(e.to_string().as_bytes());
+                                return result;
                             }
                             // One table that cannot be compacted does not
                             // keep a bare VACUUM FULL from the others.
@@ -33520,17 +33575,23 @@ pub(crate) async fn compact_partition(
             kind: OwnerKind::Statement,
         },
     };
+    // Never waited for: see `vacuum_full_lock`.
+    let permit = || {
+        crate::core::vacuum::CompactionPermit::try_now().ok_or_else(|| crate::core::vacuum::FILES_BEING_COPIED.to_string())
+    };
+    drop(permit()?);
     let relation = database
         .relation_for(name, Some(_owner.owner), TableMode::AccessExclusive)
         .await?;
     let Some(crate::core::database::Relation::Partitioned(pt)) = relation else {
         return Ok(None);
     };
+    let permit = permit()?;
     pt.check().map_err(|e| e.to_string())?;
     let Some((_, part)) = pt.open_partitions_now().into_iter().find(|(p, _)| *p == pid) else {
         return Ok(None);
     };
-    part.compact().await.map(Some).map_err(|e| e.to_string())
+    part.compact_permitted(&permit).await.map(Some).map_err(|e| e.to_string())
 }
 
 /// What the partitioned `UPDATE` and `DELETE` check before they write, in

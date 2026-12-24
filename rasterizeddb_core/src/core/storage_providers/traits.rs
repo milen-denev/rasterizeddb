@@ -342,6 +342,14 @@ pub trait StorageIO: Clone + Sync + Send + 'static {
 
     fn get_len(&self) -> impl Future<Output = u64> + Send + Sync;
 
+    /// Stretches of the file, as (start, length), that hold bytes nothing
+    /// accounts for: found past the counted end since the server started. No
+    /// row is written there and no compaction runs over them, so that they
+    /// can be looked at.
+    fn unaccounted(&self) -> Vec<(u64, u64)> {
+        Vec::new()
+    }
+
     fn exists(location: &str, table_name: &str) -> bool;
 
     fn create_temp(&self) -> impl Future<Output = Self> + Send + Sync;

@@ -25883,6 +25883,14 @@ mod describe_rowless_family_tests {
 
         assert!(is_select);
         assert_eq!(fields.first().map(|(name, _)| name.as_str()), Some("snapshot_id"));
+
+        // With a point too, which the passes before the parser took for a
+        // typed literal.
+        for point in ["TIME '2026-08-20 10:00:00'", "TIMESTAMP '2026-08-20T10:00:00Z'"] {
+            let sql = format!("RESTORE DATABASE FROM S3 TO '/tmp/describe-only' AT {point}");
+            let described = describe_query(&db, &sql).await.expect("describe failed").expect("no columns");
+            assert_eq!(described.0.first().map(|(name, _)| name.as_str()), Some("snapshot_id"), "{sql}");
+        }
     }
 
     /// A counted statement is *correctly* undescribable — it reports a count,

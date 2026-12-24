@@ -366,6 +366,8 @@ impl LocalStorageProvider {
             let file = self.files.main.get()?;
             self.inplace.shorten(len, || file.set_len(len))?;
             self.file_len.store(len, Ordering::Release);
+            // Before the file grows again: what was cut off is not kept.
+            _ = super::inplace_seq::unaccounted(&self.file_str);
 
             // `inplace_end` is a high-water claim about where in-place writes
             // have reached, and `commit_durable` raises `file_len` to it.
@@ -1242,6 +1244,15 @@ unsafe fn map_for_reads(file: &std::fs::File) -> io::Result<Mmap> {
 /// its bytes; a file still longer after this is longer for another reason.
 const SETTLE_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// Whether `path` is a table's (or a partition's) rows file: its pointer file
+/// is beside it, and it is not itself one, nor a sidecar.
+fn is_rows_file(path: &Path) -> bool {
+    path.to_str()
+        .and_then(|p| p.strip_suffix(".db"))
+        .is_some_and(|stem| Path::new(&format!("{stem}_pointers.db")).is_file())
+        && crate::core::torn_tail::classify_path(path).is_none()
+}
+
 /// What one try at an append came to (`LocalStorageProvider::append_now`).
 enum Appended {
     /// Written at this offset, as this one of the file's appends.
@@ -1870,19 +1881,61 @@ impl LocalStorageProvider {
     /// a moment: an in-place write past the end puts its bytes in the file
     /// before it raises `file_len` (`commit_attempted`), so the two may agree
     /// once it is through. If they never do, bytes nobody accounted for are
-    /// there, and the append is refused with nothing written.
+    /// there: a rows file takes them in ([`Self::take_in_tail`]) and the
+    /// append lands after them; in any other file, and where the file is
+    /// shorter, it is refused with nothing written.
     async fn append_once_settled(&self, buffer: &[u8]) -> Appended {
         let until = std::time::Instant::now() + SETTLE_WAIT;
         loop {
             yield_now().await;
             match self.append_now(buffer) {
                 Appended::Elsewhere { at, disk } if std::time::Instant::now() >= until => {
-                    return Appended::Failed(at, self.misplaced(at, disk));
+                    if !self.take_in_tail() {
+                        return Appended::Failed(at, self.misplaced(at, disk));
+                    }
                 }
                 Appended::Elsewhere { .. } => {}
                 done => return done,
             }
         }
+    }
+
+    /// Raises the length of a rows file to where the file really ends, so that
+    /// the bytes past it stay as they are and the next append is recorded
+    /// where it lands. They are noted (`StorageIO::unaccounted`): no room is
+    /// handed out there and the table is not compacted until a restart.
+    /// `false`, and nothing changed, for any other file: a
+    /// pointer file or a sidecar is read by the length of its records, and a
+    /// log by what follows what, so neither may have a stretch of unknown
+    /// bytes in it. Nor with bytes staged, which are read at the length as it
+    /// is, or where the file is not longer.
+    #[cold]
+    fn take_in_tail(&self) -> bool {
+        if !is_rows_file(Path::new(&self.file_str)) {
+            return false;
+        }
+        let _appending = self.append_file.write();
+        let at = self.file_len.load(Ordering::Acquire);
+        let disk = self.files.append.get().and_then(|file| self.inplace.settle(at, || Ok(file.metadata()?.len())));
+        let Ok(disk) = disk else { return false };
+        // Another append took them in, or the write they are from is through.
+        if disk == at {
+            return true;
+        }
+        if disk < at || self.temp_file_len.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        error!(
+            "{} is {disk} bytes long where {at} are accounted for. The {} bytes past that are kept until the server is \
+             restarted, rows are added after them, and the table is not compacted. Check the data directory before a \
+             restart (docs/checking-a-data-directory.md)",
+            self.file_str,
+            disk - at
+        );
+        // Before the length: no sweep may take them for free room.
+        super::inplace_seq::note_unaccounted(&self.file_str, at, disk - at);
+        self.file_len.fetch_max(disk, Ordering::AcqRel);
+        true
     }
 
     // Move any staged bytes from temp file into the main file atomically with respect to appends.
@@ -2942,6 +2995,10 @@ impl StorageIO for LocalStorageProvider {
         Some(unsafe { super::traits::BorrowedBytes::new(map, ptr, len) }.with_seq(self.inplace.clone()))
     }
 
+    fn unaccounted(&self) -> Vec<(u64, u64)> {
+        super::inplace_seq::unaccounted(&self.file_str)
+    }
+
     async fn get_len(&self) -> u64 {
         // Logical length = main persisted on disk + staged temp
         // Re-read filesystem metadata to avoid stale length on freshly opened handles.
@@ -3887,6 +3944,8 @@ mod test {
     /// reported `file_len` for bytes that went past the others. It is refused
     /// with nothing written, and what is there is left alone.
     ///
+    /// (A rows file is another matter: `a_rows_file_takes_in_what_was_not_accounted_for`.)
+    ///
     /// Mutation: `append_now` not looking at the end, or `InPlaceSeq::write`
     /// not raising it, hands out 4096 for bytes at 4196.
     #[tokio::test]
@@ -3917,6 +3976,49 @@ mod test {
         assert!(p.commit_durable(0).await.is_err(), "staged bytes were landed out of place");
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 4196);
         assert_eq!(p.get_len().await, 4106);
+    }
+
+    /// A rows file longer than its accounted length: the bytes there are kept,
+    /// and rows go on after them, each at the offset it is told. Its pointer
+    /// file, and a rows file that is shorter, refuse.
+    ///
+    /// Mutation: `take_in_tail` answering true without raising the length
+    /// never returns; `is_rows_file` answering true for every file adds a
+    /// record inside another.
+    #[tokio::test]
+    async fn a_rows_file_takes_in_what_was_not_accounted_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::write(at("t_schema.db"), b"schema").unwrap();
+        let open = async |name: &str| LocalStorageProvider::new(dir.path().to_str().unwrap(), Some(name)).await;
+        let (rows, pointers) = (open("t.db").await, open("t_pointers.db").await);
+        rows.append_data(&[1u8; 100], true).await;
+        pointers.append_data(&[1u8; 74], true).await;
+        // Behind both providers' backs.
+        for (p, extra) in [(&rows, [7u8; 20].as_slice()), (&pointers, [7u8; 37].as_slice())] {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new().append(true).open(&p.file_str).unwrap();
+            p.inplace.write(u64::MAX, || file.write_all(extra)).unwrap();
+        }
+        for (n, expected) in [(0u8, 120u64), (1, 123)] {
+            let (offset, token) = rows.append_data_txn(rows.begin_txn(), &[b'a' + n; 3]).await;
+            rows.commit_durable(token).await.unwrap();
+            assert_eq!(offset, expected);
+        }
+        let on_disk = std::fs::read(at("t.db")).unwrap();
+        assert_eq!((&on_disk[100..120], &on_disk[120..]), ([7u8; 20].as_slice(), b"aaabbb".as_slice()));
+        assert_eq!(rows.get_len().await, 126);
+        assert_eq!((rows.unaccounted(), pointers.unaccounted()), (vec![(100, 20)], vec![]));
+
+        let (_, token) = pointers.append_data_txn(pointers.begin_txn(), &[2u8; 37]).await;
+        assert!(pointers.commit_durable(token).await.is_err(), "a pointer record was added past unknown bytes");
+        assert_eq!(std::fs::metadata(at("t_pointers.db")).unwrap().len(), 111);
+
+        let file = std::fs::OpenOptions::new().write(true).open(at("t.db")).unwrap();
+        rows.inplace.write(u64::MAX, || file.set_len(90)).unwrap();
+        let (_, token) = rows.append_data_txn(rows.begin_txn(), b"row").await;
+        assert!(rows.commit_durable(token).await.is_err(), "a row was added to a file that lost its end");
+        assert_eq!(std::fs::metadata(at("t.db")).unwrap().len(), 90);
     }
 
     /// The first append of a handle asks where the file ends, so one that has

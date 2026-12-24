@@ -210,8 +210,11 @@ pub fn writes(sql: &str) -> bool {
     if is("COPY") {
         return crate::core::rql::join::find_keyword(sql, "FROM", 0).is_some();
     }
-    const READS: [&str; 13] = [
+    // `VACUUM` changes no row, and `FULL` stops the table for as long as it
+    // runs: not for a client that has gone.
+    const READS: [&str; 14] = [
         "VALUES", "TABLE", "SHOW", "EXPLAIN", "DO", "CALL", "DECLARE", "FETCH", "MOVE", "CLOSE", "DESCRIBE", "DESC", "SUMMARIZE",
+        "VACUUM",
     ];
     !sql.is_empty() && !READS.iter().any(|w| is(w))
 }
@@ -2200,6 +2203,7 @@ mod peer_ask_tests {
             "EXPLAIN ANALYZE SELECT 1",
             "DECLARE c CURSOR WITH HOLD FOR SELECT 1",
             "MOVE ALL FROM c",
+            "VACUUM FULL t",
             "COPY (SELECT 1) TO STDOUT",
             "",
         ] {
