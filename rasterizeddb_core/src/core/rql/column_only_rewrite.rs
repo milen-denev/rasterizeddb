@@ -79,14 +79,14 @@ tokio::task_local! {
 /// Whether the statement of `plans` is to run in a block of its own first:
 /// it needs the rows of a column-only table, and no block keeps the table's
 /// files aside (a statement a peer sent, or one of an embedded server).
-pub(super) fn takes_a_block<'a>(database: &Database, plans: impl Iterator<Item = &'a AlterTable>) -> bool {
+pub(super) fn takes_a_block<'a>(database: &Database, plans: impl Iterator<Item = &'a AlterTable>, tx: TxId) -> bool {
     let (mut leaves, mut table) = (false, None);
     for plan in plans.filter(|plan| needs_rows(plan) || plan.action.leaves_column_only()) {
         leaves |= plan.action.leaves_column_only();
         table = Some(&plan.table_name);
     }
     let Some(table) = table else { return false };
-    if !rows_go_to_groups()
+    if !rows_go_to_groups(database, tx)
         || IN_ITS_BLOCK.try_with(|_| ()).is_ok()
         || !database.schema_view(table).is_some_and(|v| v.schema().special.is_column_only())
     {
@@ -103,15 +103,16 @@ pub(super) fn takes_a_block<'a>(database: &Database, plans: impl Iterator<Item =
 /// block does not see those rows, and would leave them in the old layout.
 pub(super) fn after_own_changes(database: &Database, plans: &[(AlterTable, bool)], tx: TxId) -> Result<(), String> {
     if !plans.iter().any(|(plan, _)| needs_rows(plan) || plan.action.leaves_column_only())
-        || !rows_go_to_groups()
+        || !rows_go_to_groups(database, tx)
         || IN_ITS_BLOCK.try_with(|_| ()).is_ok()
         // (Refused where it was written.)
         || database.replication.is_applying(tx)
+        || applies_an_entry(database, tx)
     {
         return Ok(());
     }
     let by_a_peer = is_repeated(database) && !crate::replication::Replication::is_local_only();
-    if !by_a_peer && !takes_a_block(database, plans.iter().map(|(plan, _)| plan)) {
+    if !by_a_peer && !takes_a_block(database, plans.iter().map(|(plan, _)| plan), tx) {
         return Ok(());
     }
     let Some(owner) = owner() else { return Ok(()) };
@@ -154,20 +155,42 @@ pub(super) async fn write_back(database: &Arc<Database>, table_name: &str, tx: T
             "0A000: changing the access method of column-only table \"{table_name}\" is not supported here: nothing keeps its row groups aside"
         ));
     }
-    // The rows change place, not what they are: no change stream is told.
-    let work = store::leave::write_back(&*table, tx);
-    #[cfg(feature = "logical_replication")]
-    let work = crate::core::cdc::unstreamed(work);
-    work.await.map(|_| ()).map_err(|e| e.to_string())
+    // The rows change place, not what they are: no change stream and no
+    // member of a Raft group is told.
+    store::carried::carried(store::leave::write_back(&*table, tx)).await.map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Whether `tx` applies an entry of a Raft group's log.
+fn applies_an_entry(database: &Database, tx: TxId) -> bool {
+    #[cfg(feature = "sharding_raft")]
+    return crate::core::shard::raft_apply::is_applying(database.id, tx);
+    #[cfg(not(feature = "sharding_raft"))]
+    {
+        let _ = (database, tx);
+        false
+    }
 }
 
 /// Runs `sql` in a block of its own, which commits when it succeeds.
-pub(super) async fn in_a_block(database: &Arc<Database>, sql: &str) -> Vec<u8> {
+///
+/// `None` where `tx` applies an entry of a Raft group's log: it is the block
+/// then, and keeps the files aside itself, so that the change and the entry's
+/// applied index commit together. In a block of its own the change could
+/// outlive a crash that the index did not, and the entry, applied again,
+/// would find it there. The caller goes on.
+pub(super) async fn in_a_block(database: &Arc<Database>, sql: &str, tx: TxId) -> Option<Vec<u8>> {
+    if applies_an_entry(database, tx) {
+        let root = database.transactions.top_level(tx);
+        return match Box::pin(database.block_ddl_prepare(root, sql)).await {
+            Ok(_) => None,
+            Err(e) => Some(ddl_error(&e)),
+        };
+    }
     let run = crate::pgwire::declared_partition_statements::analytics::alter_in_own_block(database, sql);
-    match Box::pin(IN_ITS_BLOCK.scope((), run)).await {
+    Some(match Box::pin(IN_ITS_BLOCK.scope((), run)).await {
         Ok(()) => ddl_ok(0),
         Err((_, e)) => ddl_error(&e),
-    }
+    })
 }
 
 /// The rows `tx` sees in `table`'s row groups.
@@ -187,7 +210,7 @@ pub(super) async fn begin(database: &Arc<Database>, plan: &AlterTable, table: &A
     match &plan.action {
         AlterAction::AddColumn { name: column, nullable, default, generated, json, .. } => {
             // (`stores_json_whole` has it stored whole here.)
-            if *json && rows_go_to_groups() {
+            if *json && rows_go_to_groups(database, tx) {
                 return Err("0A000: a JSON column kept in a table of its own is not supported on a column-only table".to_string());
             }
             // A column that is there already changes nothing.
@@ -207,7 +230,7 @@ pub(super) async fn begin(database: &Arc<Database>, plan: &AlterTable, table: &A
                      an UPDATE, then ALTER COLUMN … SET DEFAULT"
                 ));
             }
-            if !rows_go_to_groups() {
+            if !rows_go_to_groups(database, tx) {
                 if there > 0 && !is_null {
                     return Err(not_in_a_group(name));
                 }
@@ -241,7 +264,8 @@ pub(super) async fn begin(database: &Arc<Database>, plan: &AlterTable, table: &A
 
 fn not_in_a_group(table: &str) -> String {
     format!(
-        "0A000: rewriting the rows of column-only table \"{table}\" is not supported in a shard's Raft group: they wait in its row files there"
+        "0A000: rewriting the rows of column-only table \"{table}\" is not supported yet: they wait in its row \
+         files until every member of the Raft group runs 1.2.10"
     )
 }
 
@@ -284,7 +308,7 @@ pub(super) async fn one_value(
 /// Notes what the rows of `table_name` have in `column`, which was added to
 /// its schema a moment ago: the value `given` gives, or NULL.
 pub(super) async fn note(database: &Arc<Database>, table_name: &str, column: &str, given: Option<ColumnDefault>, tx: TxId) -> Result<(), String> {
-    if !rows_go_to_groups() {
+    if !rows_go_to_groups(database, tx) {
         return Ok(());
     }
     let table = held_column_only(database, table_name).await?;
@@ -333,7 +357,7 @@ pub(super) async fn rewrite<F>(
 where
     F: FnMut(&mut CreateTable, RewrittenVersions) -> Result<RewrittenVersions, String>,
 {
-    if !rows_go_to_groups() {
+    if !rows_go_to_groups(database, tx) {
         return Err(not_in_a_group(table_name));
     }
     if !database.block_holds_rows(table_name) {
@@ -380,11 +404,9 @@ where
                 carry_rewrite_indexes(io_schema, fields, plan.carried_indexes.clone(), plan.carried_path_indexes.clone())
             },
             |plan, table| {
-                // The rows are what they were: no change stream is told.
-                let work = fill(database.clone(), plan, table, tx);
-                #[cfg(feature = "logical_replication")]
-                let work = crate::core::cdc::unstreamed(work);
-                work
+                // The rows are what they were: no change stream is told, and
+                // each member of a Raft group writes its own again.
+                store::carried::carried(fill(database.clone(), plan, table, tx))
             },
         )
         .await

@@ -54,6 +54,9 @@ pub(crate) mod anew;
 pub(crate) mod fills;
 pub(crate) mod keys;
 pub(crate) mod leave;
+pub(crate) mod carried;
+#[cfg(feature = "sharding_raft")]
+pub mod named;
 pub mod rewrite;
 pub(crate) mod scan;
 pub mod stored;
@@ -262,6 +265,9 @@ pub struct Changes {
     rows_most: std::sync::atomic::AtomicU32,
     /// What is known of the keys its row groups hold; empty without a key.
     keys: keys::Cache,
+    /// How this table's rows are named to a Raft group ([`named`]).
+    #[cfg(feature = "sharding_raft")]
+    digester: std::sync::OnceLock<super::digest::Digester>,
 }
 
 /// The row group size each table was given, by the name of its schema file:
@@ -1766,10 +1772,7 @@ impl Taken {
             }
             Ok::<u64, io::Error>(brought)
         };
-        #[cfg(feature = "logical_replication")]
-        return crate::core::cdc::unstreamed(work).await;
-        #[cfg(not(feature = "logical_replication"))]
-        work.await
+        carried::carried(work).await
     }
 }
 
@@ -1861,10 +1864,7 @@ pub async fn mark_out(
                 leave_out(&**table, &hits, &whole, tx).await
             }
         };
-        #[cfg(feature = "logical_replication")]
-        crate::core::cdc::unstreamed(work).await?;
-        #[cfg(not(feature = "logical_replication"))]
-        work.await?;
+        carried::carried(work).await?;
     }
     Ok(Taken { chosen, hits: hits.into_iter(), shape: RowShape::of(&table.schema.fields), _segment: segment })
 }
@@ -2311,11 +2311,13 @@ async fn leave_out<S: StorageIO>(
     // The old groups first: one another transaction is dropping is this
     // statement's serialization failure, before anything is written. Their
     // rows reach a change stream above, those that went.
-    #[cfg(feature = "logical_replication")]
-    crate::core::cdc::unstreamed(drop_these(table, visibility, tx, &addrs)).await?;
-    #[cfg(not(feature = "logical_replication"))]
-    drop_these(table, visibility, tx, &addrs).await?;
+    carried::carried(drop_these(table, visibility, tx, &addrs)).await?;
     add(table, made, tx, false).await?;
+    #[cfg(feature = "sharding_raft")]
+    named::tell_gone(table, tx, &hits.iter().map(|(g, _, _)| g).collect::<Vec<_>>(), |at, i| {
+        hits[at].1[i] && !hits[at].2.as_ref().is_some_and(|bits| marks::bit(bits, i))
+    })
+    .await?;
     Ok(gone)
 }
 
@@ -2686,6 +2688,8 @@ async fn mark_rows<S: StorageIO>(
             })?;
         }
     }
+    #[cfg(feature = "sharding_raft")]
+    named::tell_gone(table, tx, &hits.iter().map(|(g, _, _)| g).collect::<Vec<_>>(), |at, i| hits[at].1[i]).await?;
     Ok(deleted)
 }
 
@@ -2839,6 +2843,11 @@ async fn drop_groups<S: StorageIO>(
             })?;
         }
     }
+    #[cfg(feature = "sharding_raft")]
+    named::tell_gone(table, tx, &groups.iter().map(|(g, _)| g).collect::<Vec<_>>(), |at, i| {
+        !groups[at].1.as_ref().is_some_and(|bits| marks::bit(bits, i))
+    })
+    .await?;
     Ok(rows)
 }
 
@@ -3027,15 +3036,6 @@ pub async fn move_waiting<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result
     if !table.schema.special.is_column_only() {
         return Ok(0);
     }
-    // A shard's Raft group carries rows as images, and a follower holds the
-    // rows it was sent in its row files: a table whose leader had moved them
-    // into groups would give up all its rows on the leader alone. There the
-    // rows stay where every replica has them. (The table an export or an
-    // import makes for itself is this node's from start to end.)
-    #[cfg(feature = "sharding_raft")]
-    if crate::core::shard::capture::active() && !is_stage(&table.schema.name) {
-        return Ok(0);
-    }
     let _held = freeze_lock(&table.io_schema.get_name()).lock_owned().await;
     Ok(move_rows(table, tx, Moving::All).await?.0)
 }
@@ -3046,10 +3046,6 @@ pub async fn move_waiting<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result
 /// ([`rewrite::try_mover`]). With it, whether `tx` sees more rows that wait.
 pub async fn move_group<S: StorageIO>(table: &Table<S>, tx: u64, _mover: &tokio::sync::OwnedMutexGuard<()>) -> io::Result<(u64, bool)> {
     if !table.schema.special.is_column_only() {
-        return Ok((0, false));
-    }
-    #[cfg(feature = "sharding_raft")]
-    if crate::core::shard::capture::active() && !is_stage(&table.schema.name) {
         return Ok((0, false));
     }
     move_rows(table, tx, Moving::OneGroup).await
@@ -3161,10 +3157,7 @@ async fn move_rows<S: StorageIO>(table: &Table<S>, tx: u64, which: Moving) -> io
     let which: Option<&(dyn Fn(&RowPointer) -> bool + Send + Sync)> =
         if own || among.is_some() { Some(&among_them) } else { None };
     // No row a reader sees comes or goes: a change stream is told nothing.
-    #[cfg(feature = "logical_replication")]
-    let deleted = crate::core::cdc::unstreamed(table.delete_waiting_rows(tx, visibility, which)).await;
-    #[cfg(not(feature = "logical_replication"))]
-    let deleted = table.delete_waiting_rows(tx, visibility, which).await;
+    let deleted = carried::carried(table.delete_waiting_rows(tx, visibility, which)).await;
     let deleted = deleted.map_err(|e| io::Error::other(e.to_string()))?;
     if deleted != moved {
         // (The transaction is rolled back by the caller: nothing is moved.)

@@ -255,6 +255,12 @@ impl Database {
                 return Err(in_use());
             }
         }
+        // What a commit would refuse to propose is refused now: a prepared
+        // transaction must be able to commit.
+        #[cfg(feature = "sharding_raft")]
+        if crate::core::shard::capture::active() {
+            crate::core::shard::capture::fits(self.id, &self.family_and_outcome(tx))?;
+        }
         // The rows first, on every location, then the outcome.
         self.transactions.check_ids_reserved(tx).map_err(|e| e.to_string())?;
         self.sync_other_locations().map_err(|e| e.to_string())?;
@@ -356,15 +362,19 @@ impl Database {
         if !capture::active() {
             return None;
         }
-        let members: Vec<(TxId, bool)> = self
-            .transactions
+        let ops = capture::ops_of(self.id, &self.family_and_outcome(tx));
+        let command = capture::Command { origin_node: 0, origin_tx: tx, database: self.name.clone(), ops, cert: None, clock: 0 };
+        Some(base64::engine::general_purpose::STANDARD.encode(capture::encode(&command)))
+    }
+
+    /// `tx` and its savepoints, each with whether its writes stand.
+    #[cfg(feature = "sharding_raft")]
+    fn family_and_outcome(&self, tx: TxId) -> Vec<(TxId, bool)> {
+        self.transactions
             .family_of(tx)
             .into_iter()
             .map(|id| (id, self.transactions.outcome(id) != TxOutcome::Aborted))
-            .collect();
-        let ops = capture::ops_of(self.id, &members);
-        let command = capture::Command { origin_node: 0, origin_tx: tx, database: self.name.clone(), ops, cert: None, clock: 0 };
-        Some(base64::engine::general_purpose::STANDARD.encode(capture::encode(&command)))
+            .collect()
     }
 
     #[cfg(not(feature = "sharding_raft"))]

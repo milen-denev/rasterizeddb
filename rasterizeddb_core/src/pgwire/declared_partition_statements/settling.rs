@@ -1849,6 +1849,13 @@ pub(super) async fn pass(database: &Arc<Database>) {
             analytics::said(database.id, &name, "settle", started, 0, Some(said.to_string()));
             continue;
         }
+        // In a Raft group every member is sent the rows that one settles.
+        #[cfg(feature = "sharding_raft")]
+        if !crate::core::shard::members::does_upkeep() {
+            let said = "nothing is settled on this member: the leader of its Raft group settles";
+            analytics::said(database.id, &name, "settle", started, 0, Some(said.to_string()));
+            continue;
+        }
         match settle(database, &name).await {
             // (Dropped since the list was read.)
             Ok(None) => {}

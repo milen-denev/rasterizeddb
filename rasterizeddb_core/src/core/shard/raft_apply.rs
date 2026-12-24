@@ -745,7 +745,7 @@ fn overtake_for(db: &Database, ops: &[Op], message: &str) -> bool {
     let tables: Vec<String> = ops
         .iter()
         .filter_map(|op| match op {
-            Op::Insert { table, .. } | Op::Delete { table, .. } | Op::Update { table, .. } => {
+            Op::Insert { table, .. } | Op::Delete { table, .. } | Op::Update { table, .. } | Op::DeleteRows { table, .. } => {
                 Some(crate::core::mvcc::fold_lock_name(table).to_string())
             }
             Op::Ddl { .. } => None,
@@ -1041,7 +1041,10 @@ impl ShardMachine {
                 .ops
                 .iter()
                 .filter_map(|op| match op {
-                    Op::Insert { table, .. } | Op::Delete { table, .. } | Op::Update { table, .. } => Some(table.as_str()),
+                    Op::Insert { table, .. }
+                    | Op::Delete { table, .. }
+                    | Op::Update { table, .. }
+                    | Op::DeleteRows { table, .. } => Some(table.as_str()),
                     Op::Ddl { .. } => None,
                 })
                 .collect();
@@ -1068,9 +1071,15 @@ impl ShardMachine {
             let owner = crate::core::mvcc::owner::OwnerRelease::for_root(&db.row_locks, tx);
             APPLYING.insert((db.id, tx));
             let result = super::ownership::as_replica(past_prepared(&db, tx, async {
+                let mut by_value = super::column_rows::Rows::new(&db, tx);
+                super::column_rows::past_layouts(&db, &c.ops, tx).await;
                 for op in &c.ops {
                     match op {
-                        Op::Insert { table, row } => insert(&db, table, row, tx).await?,
+                        Op::Insert { table, row } => {
+                            by_value.hold(table).await?;
+                            insert(&db, table, row, tx).await?;
+                        }
+                        Op::DeleteRows { table, rows, bounds } => by_value.delete(table, rows, bounds),
                         Op::Delete { table, old } => delete(&db, table, old, tx).await?,
                         Op::Update { table, old, new } => {
                             delete(&db, table, old, tx).await?;
@@ -1080,10 +1089,12 @@ impl ShardMachine {
                             crate::core::introspect::replay_shard_statement(&db, sql).await?;
                         }
                         Op::Ddl { sql } => {
+                            by_value.flush().await?;
                             exec(&db, sql, Some(tx)).await?;
                         }
                     }
                 }
+                by_value.flush().await?;
                 exec(&db, &format!("INSERT INTO {APPLIED_TABLE} (idx) VALUES ({index})"), Some(tx)).await?;
                 // The names it wrote to the catalogues, before its commit
                 // shows them to this member's statements.
@@ -1092,7 +1103,7 @@ impl ShardMachine {
                     let table = match op {
                         Op::Insert { table, .. } | Op::Update { table, .. } => applied_names::catalogue(table),
                         Op::Ddl { sql } => applied_names::written_by(sql),
-                        Op::Delete { .. } => None,
+                        Op::Delete { .. } | Op::DeleteRows { .. } => None,
                     };
                     if let Some(table) = table.filter(|t| !written.contains(t)) {
                         written.push(table);
@@ -1119,12 +1130,17 @@ impl ShardMachine {
                 db.transactions.flush_deferred().map_err(|e| e.to_string())?;
                 if c.ops.iter().any(|op| matches!(op, Op::Ddl { .. })) {
                     db.sync_own_location().map_err(|e| e.to_string())?;
+                    // (What a schema change kept aside to be undone.)
+                    db.block_ddl_commit(tx).await;
                 }
+                by_value.committed().await;
                 Ok::<(), String>(())
             }))
             .await;
             APPLYING.remove(&(db.id, tx));
             let Err(e) = result else { break (tx, owner) };
+            // Its schema change first, under the locks it still holds.
+            db.block_ddl_abort(tx).await;
             db.abort_transaction(tx);
             owner.release();
             capture::discard(db.id, tx);
@@ -1161,7 +1177,10 @@ impl ShardMachine {
                     .ops
                     .iter()
                     .filter_map(|op| match op {
-                        Op::Insert { table, .. } | Op::Delete { table, .. } | Op::Update { table, .. } => Some(table.as_str()),
+                        Op::Insert { table, .. }
+                        | Op::Delete { table, .. }
+                        | Op::Update { table, .. }
+                        | Op::DeleteRows { table, .. } => Some(table.as_str()),
                         Op::Ddl { .. } => None,
                     })
                     .collect();

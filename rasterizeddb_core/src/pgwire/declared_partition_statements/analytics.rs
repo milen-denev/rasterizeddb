@@ -673,6 +673,12 @@ async fn pass(database: &Arc<Database>, frozen: &mut HashMap<(u64, String), (u64
     #[cfg(feature = "columnar")]
     settling::pass(database).await;
     let Ok(tables) = dp::analytics_tables(database).await else { return };
+    // What changes the table itself is one member's of a Raft group; what
+    // follows from where a member keeps its rows is each one's.
+    #[cfg(feature = "sharding_raft")]
+    let upkeep = crate::core::shard::members::does_upkeep();
+    #[cfg(not(feature = "sharding_raft"))]
+    let upkeep = true;
     for table in tables {
         let Some(view) = database.schema_view(&table) else { continue };
         let fields = visible_fields(view.schema());
@@ -685,7 +691,7 @@ async fn pass(database: &Arc<Database>, frozen: &mut HashMap<(u64, String), (u64
         }
         let now = analytics::now();
         let mut dropped: Vec<String> = Vec::new();
-        if let Some(cutoff) = options.retained_from(now) {
+        if let Some(cutoff) = options.retained_from(now).filter(|_| upkeep) {
             dropped = before(&parent, cutoff).iter().map(|p| p.name.clone()).collect();
             let started = std::time::Instant::now();
             let done = retire(database, &table, &dropped).await;
@@ -738,7 +744,7 @@ async fn pass(database: &Arc<Database>, frozen: &mut HashMap<(u64, String), (u64
                     }
                     // (With no age to wait for, the ones made before the
                     // setting was written too.)
-                    if !options.column_only_at_once() && !parent.stretch(p).is_some_and(|(_, to)| to <= cutoff) {
+                    if !upkeep || !options.column_only_at_once() && !parent.stretch(p).is_some_and(|(_, to)| to <= cutoff) {
                         continue;
                     }
                     drop(t);
@@ -758,7 +764,7 @@ async fn pass(database: &Arc<Database>, frozen: &mut HashMap<(u64, String), (u64
         }
         // The partitions old enough to live on the table's store.
         #[cfg(feature = "storage_pools")]
-        if let Some((store, cutoff)) = options.stored_before(now) {
+        if let Some((store, cutoff)) = options.stored_before(now).filter(|_| upkeep) {
             use crate::core::storage::TableBackend;
             let started = std::time::Instant::now();
             let mut count = 0;
@@ -1143,6 +1149,10 @@ pub(crate) fn alter_in_own_block<'a>(database: &'a Arc<Database>, sql: &'a str) 
 /// the compaction's to take away).
 #[cfg(feature = "columnar")]
 pub(crate) fn move_waiting_soon(database: Arc<Database>, table: String) {
+    #[cfg(feature = "sharding_raft")]
+    if !crate::core::shard::members::rows_may_move() {
+        return;
+    }
     static MOVING: LazyLock<std::sync::Mutex<HashMap<(u64, String), Option<std::time::Instant>>>> = LazyLock::new(Default::default);
     const REST: std::time::Duration = std::time::Duration::from_secs(5);
     let key = (database.id, table.clone());
@@ -1250,6 +1260,7 @@ async fn move_one_group(
         own.rollback().await;
         return Err(engine("no transaction to move rows in".to_string()));
     };
+    let _mover = crate::core::columnar::store::carried::Mover::new(database.id, tx);
     let mut held = false;
     let mut wait = std::time::Duration::from_millis(5);
     for _ in 0..8 {
@@ -1309,6 +1320,17 @@ async fn make_room(
 /// them moved.
 #[cfg(feature = "columnar")]
 pub(crate) async fn move_waiting(database: &Arc<Database>, table: &str) -> Result<u64, Failure> {
+    #[cfg(feature = "sharding_raft")]
+    if !crate::core::shard::members::rows_may_move() {
+        return Ok(0);
+    }
+    move_waiting_here(database, table).await
+}
+
+/// [`move_waiting`] whatever the other members of a Raft group run: for a
+/// schema change that every one of them makes, too.
+#[cfg(feature = "columnar")]
+pub(crate) async fn move_waiting_here(database: &Arc<Database>, table: &str) -> Result<u64, Failure> {
     for wait in [5, 20, 60] {
         match move_waiting_once(database, table).await {
             Err((code, _)) if code == "40001" => tokio::time::sleep(std::time::Duration::from_millis(wait)).await,
@@ -1327,6 +1349,7 @@ async fn move_waiting_once(database: &Arc<Database>, table: &str) -> Result<u64,
         own.rollback().await;
         return Err(engine("no transaction to move rows in".to_string()));
     };
+    let _mover = crate::core::columnar::store::carried::Mover::new(database.id, tx);
     let moved = owner::under(&database.transactions, tx, OwnerKind::Block, async {
         let found = Box::pin(database.relation_for(table, owner::current(), TableMode::RowExclusive)).await;
         let Ok(Some(crate::core::database::relation::Relation::Plain(target))) = found else { return Ok((0, None)) };

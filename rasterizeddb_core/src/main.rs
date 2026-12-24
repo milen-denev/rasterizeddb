@@ -3048,10 +3048,11 @@ fn main() -> std::io::Result<()> {
                     initial,
                     rasterizeddb_raft::Timing::default(),
                     machine,
-                    std::sync::Arc::new(raft_net::Sender(transport)),
+                    std::sync::Arc::new(raft_net::Sender(transport.clone())),
                     raft_group::Options { leadership, log_keep: args.shard.raft_log_keep, snapshots: Some(snapshots), lease, joining, refused },
                 );
                 raft_apply::install(group.clone(), id, catalog.clone());
+                rasterizeddb_core::core::shard::members::start(transport, &dir);
                 // Certified multi-primary: every member takes writes, and
                 // sequences interleave by this member's place among the
                 // voters (docs/certified-replication.md).

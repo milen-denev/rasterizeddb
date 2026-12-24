@@ -162,6 +162,8 @@ background job moves nothing on any node, also after an upgrade from 1.2.9. Run
 `SETTLE TABLE` on the same node only. A table without a key is not settled while the database
 replicates (`0A000`). Without replication the setting is not needed.
 
+In a Raft group the leader settles, and the setting is not needed there either.
+
 ## What to know
 
 - A settled row is final. `UPDATE` on `carts_settled` is refused, and an `UPDATE carts …` or

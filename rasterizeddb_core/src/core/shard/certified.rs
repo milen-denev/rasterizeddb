@@ -48,6 +48,12 @@ struct Origin {
     db: u64,
     keys: Vec<Key>,
     decided: Option<(u64, Verdict)>,
+    /// It was doomed as it waited: whether its entry is certain to fail.
+    doomed: Option<bool>,
+    /// Wakes its session then: what the session holds is let go of now, not
+    /// when its entry comes round, which may be behind the one that waits
+    /// for it.
+    wake: std::sync::Arc<tokio::sync::Notify>,
 }
 /// Indexes of this node's passed entries whose transactions have not
 /// committed yet.
@@ -179,9 +185,12 @@ pub fn doom_error() -> std::io::Error {
 /// The apply's claim on entry `index`, from this node: `true` when its
 /// transaction is still registered here (its commit path is waiting), and
 /// the verdict is left for it; `false` when nobody waits (a restart, or the
-/// commit path gave up), and the apply treats it as foreign.
+/// commit path gave up), or when it was doomed and passes all the same: what
+/// it wrote here is gone, and every other node has it. The apply then treats
+/// the entry as foreign.
 pub fn claim(database: &str, origin_tx: u64, index: u64, verdict: &Verdict) -> bool {
     match ORIGINS.get_mut(&(database.to_string(), origin_tx)) {
+        Some(slot) if slot.doomed.is_some() && *verdict == Verdict::Pass => false,
         Some(mut slot) if slot.decided.is_none() => {
             if *verdict == Verdict::Pass {
                 PENDING.lock().insert(index);
@@ -218,13 +227,10 @@ pub fn table_keys(db: &Database, table: &str) -> Result<TableKeys, String> {
 /// dooms every open writer of the database (each would fail certification
 /// against it, and its table locks would hold the change up).
 pub fn doom_conflicting(db: &Database, keys: &[Key], tables: Option<&[&str]>) {
-    let clashes = |theirs: &[Key]| {
-        theirs.iter().any(|k| {
-            keys.iter().any(|f| {
-                f.hash == k.hash && (certify::conflicts_with(k.kind).contains(&f.kind) || certify::conflicts_with(f.kind).contains(&k.kind))
-            })
-        })
-    };
+    // One way only: a schema change that waits does not fail for rows of
+    // other tables written before it. Given up for them, it was missing here
+    // alone.
+    let clashes = |theirs: &[Key]| certify::fails_after(theirs, keys);
     // Proposed and waiting for a verdict: later in the log than the entry
     // being applied, so an overlap means it fails.
     let waiting: Vec<TxId> = ORIGINS
@@ -239,11 +245,13 @@ pub fn doom_conflicting(db: &Database, keys: &[Key], tables: Option<&[&str]>) {
             if tables.is_none() {
                 return Some(tx);
             }
-            let theirs = certify::write_set(&db.name, &ops, |t| table_keys(db, t)).ok()?;
+            let theirs = keys_of(db, tx, &ops).ok()?;
             clashes(&theirs).then_some(tx)
         })
         .collect();
     victims.extend(waiting);
+    victims.sort_unstable();
+    victims.dedup();
     for tx in victims {
         // Its family's root: what the session will try to commit.
         let root = db.transactions.top_level(tx);
@@ -256,6 +264,7 @@ pub fn doom_conflicting(db: &Database, keys: &[Key], tables: Option<&[&str]>) {
         // the mark (it used to find neither, after the abort had cleared the
         // transaction's "wrote" mark, and reported success).
         DOOMED.insert((db.id, root));
+        wake(db, root, true);
         db.abort_transaction(root);
         // The abort cleared its "wrote" mark, and a COMMIT of a transaction
         // that wrote nothing takes the read-only path, which certifies
@@ -276,8 +285,50 @@ pub fn doom_transaction(db: &Database, tx: TxId) {
     DOOMS.fetch_add(1, Ordering::Relaxed);
     log::info!("certified replication: transaction {root} of {} holds a row a committed foreign write needs; aborted", db.name);
     DOOMED.insert((db.id, root));
+    wake(db, root, false);
     db.abort_transaction(root);
     db.transactions.mark_wrote(root);
+}
+
+/// Has the session of `root`, if it waits for its verdict, stop waiting.
+/// `certain`: its entry will fail.
+fn wake(db: &Database, root: TxId, certain: bool) {
+    if let Some(mut slot) = ORIGINS.get_mut(&(db.name.clone(), root)) {
+        slot.doomed = Some(certain || slot.doomed == Some(true));
+        slot.wake.notify_one();
+    }
+}
+
+/// Whether local transaction `root` of `db` is proposed and waits for its
+/// verdict.
+pub fn is_waiting(db: &Database, root: TxId) -> bool {
+    ORIGINS.get(&(db.name.clone(), root)).is_some_and(|o| o.decided.is_none())
+}
+
+/// Whether the open transaction `root` of `db` has changed the schema.
+pub fn changes_schema(db: &Database, root: TxId) -> bool {
+    if ORIGINS.get(&(db.name.clone(), root)).is_some_and(|o| o.keys.iter().any(|k| k.kind == certify::Kind::Ddl)) {
+        return true;
+    }
+    super::capture::schema_changers(db.id).into_iter().any(|tx| db.transactions.top_level(tx) == root)
+}
+
+/// The write set of `ops`, which local transaction `tx` of `db` has written:
+/// with a schema change among them, also the layout of every table it holds
+/// alone ([`certify::layout_key`]).
+fn keys_of(db: &Database, tx: TxId, ops: &[super::capture::Op]) -> Result<Vec<Key>, String> {
+    use crate::core::mvcc::owner::{self, LockOwner};
+    let mut keys = certify::write_set(&db.name, ops, |t| table_keys(db, t))?;
+    if ops.iter().any(|op| matches!(op, super::capture::Op::Ddl { .. })) {
+        let locks = db.row_locks.table_locks();
+        let holders = [LockOwner::block(db.transactions.top_level(tx)), owner::current().map(|o| o.owner)];
+        for holder in holders.into_iter().flatten() {
+            keys.extend(locks.exclusive_tables(holder).iter().map(|t| certify::layout_key(certify::Kind::Guard, &db.name, t)));
+        }
+        keys.sort_unstable();
+        keys.dedup();
+    }
+    Ok(keys)
 }
 
 fn run_block<F: std::future::Future>(f: F) -> F::Output {
@@ -302,16 +353,23 @@ pub fn propose_commit(
     if ops.is_empty() {
         return Ok(None);
     }
-    let keys = certify::write_set(&database.name, &ops, |t| table_keys(database, t)).map_err(std::io::Error::other)?;
+    let keys = keys_of(database, tx, &ops).map_err(std::io::Error::other)?;
     // No point noted at all (none is expected): 0, which fails any overlap
     // safely, never "now", which passed a write against entries its reads
     // had not seen.
     let cert = Cert { snapshot: snapshot.unwrap_or(0), keys };
     let command = super::capture::Command { origin_node: node, origin_tx: tx, database: database.name.clone(), ops, cert: Some(cert), clock: 0 };
     let key = (database.name.clone(), tx);
+    let wake = std::sync::Arc::new(tokio::sync::Notify::new());
     ORIGINS.insert(
         key.clone(),
-        Origin { db: database.id, keys: command.cert.as_ref().map(|c| c.keys.clone()).unwrap_or_default(), decided: None },
+        Origin {
+            db: database.id,
+            keys: command.cert.as_ref().map(|c| c.keys.clone()).unwrap_or_default(),
+            decided: None,
+            doomed: None,
+            wake: wake.clone(),
+        },
     );
     log::debug!(
         "certified: tx {tx} of {} proposes {:?}, {} key(s), snapshot {}",
@@ -323,16 +381,24 @@ pub fn propose_commit(
                 super::capture::Op::Insert { table, .. } => format!("insert {table}"),
                 super::capture::Op::Delete { table, .. } => format!("delete {table}"),
                 super::capture::Op::Update { table, .. } => format!("update {table}"),
+                super::capture::Op::DeleteRows { table, rows, .. } => format!("delete {} of {table}", rows.len()),
                 super::capture::Op::Ddl { sql } => format!("ddl {}", sql.chars().take(40).collect::<String>()),
             })
             .collect::<Vec<_>>(),
         command.cert.as_ref().map_or(0, |c| c.keys.len()),
         command.cert.as_ref().map_or(0, |c| c.snapshot)
     );
-    let proposed = run_block(group.propose_any(super::capture::encode(&command)));
+    let proposal = group.propose_any(super::capture::encode(&command));
+    let proposed = run_block(async {
+        tokio::select! {
+            biased;
+            done = proposal => done,
+            _ = wake.notified() => Err(super::raft_group::GroupError::Other("given up here".to_string())),
+        }
+    });
     // Removed whatever happened: decided, the decision is ours to honour;
     // undecided, the apply will find nobody and write the images itself.
-    let verdict = ORIGINS.remove(&key).and_then(|(_, o)| o.decided);
+    let (verdict, doomed) = ORIGINS.remove(&key).map_or((None, None), |(_, o)| (o.decided, o.doomed));
     log::debug!("certified: tx {tx} of {}: proposal {proposed:?}, verdict {verdict:?}", database.name);
     match (proposed, verdict) {
         // Passed: whatever the group said, every node applies it, so this
@@ -343,10 +409,25 @@ pub fn propose_commit(
         }
         (_, Some((_, Verdict::Fail { with }))) => {
             FAILED.fetch_add(1, Ordering::Relaxed);
+            // (It may have been doomed too.)
+            take_doom(database.id, database.transactions.top_level(tx));
             Err(std::io::Error::other(format!(
                 "40001: could not serialize access: a concurrent transaction committed on another node \
                  (replication entry {with}) wrote the same rows; retry"
             )))
+        }
+        // Doomed as it waited: its writes here are gone already.
+        (_, None) if doomed == Some(true) => {
+            FAILED.fetch_add(1, Ordering::Relaxed);
+            take_doom(database.id, database.transactions.top_level(tx));
+            Err(doom_error())
+        }
+        (_, None) if doomed == Some(false) => {
+            take_doom(database.id, database.transactions.top_level(tx));
+            Err(std::io::Error::other(
+                "08007: transaction resolution unknown: this transaction held what a write committed on another node needed; \
+                 it was rolled back here and may still apply on every node",
+            ))
         }
         (Ok(index), None) => {
             // Applied here without a verdict for us: the apply took it for a

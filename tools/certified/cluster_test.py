@@ -29,9 +29,12 @@ Leader mode (a shard's Raft group, only the leader serving):
   leader-replicates  writes on the leader reach every replica; followers
                  refuse writes and serve linearizable reads.
   leader-columnar  a column-only table's loads, .crdb export and import,
-                 TRUNCATE and its change to a row table reach every
-                 replica, and survive a failover and a full restart; a
-                 drain and a DELETE are refused.
+                 UPDATE, DELETE and TRUNCATE, a drain, an added column and
+                 its change to a row table reach every replica, and survive
+                 a failover and a full restart.
+  leader-columnar-crash  the followers are SIGKILLed in turn while the
+                 leader changes a column-only table: each comes back to
+                 the leader's rows.
   leader-failover  the leader is killed, another takes over; a full restart
                  applies nothing twice.
   leader-names   what the leader made last (a partitioned table, a view, a
@@ -46,6 +49,10 @@ Leader mode (a shard's Raft group, only the leader serving):
                  snapshot, installed by a restart of its own.
 
   certified-snapshot  the same, in certified mode.
+  certified-columnar  a column-only table written on every node: changes
+                 of different rows pass, of the same row one fails with
+                 40001, and so does an ALTER beside another node's rows;
+                 a node is killed in between; every node agrees.
 
 Needs psql, pg_isready and openssl.
 """
@@ -587,14 +594,14 @@ def leader_replicates(c):
 
 
 def leader_columnar(c):
-    """Leader mode: a column-only table's loads, an added column, a .crdb
-    export and import, a TRUNCATE and its change to a row table reach every
-    replica; a drain and a DELETE are refused, there alone; after the leader
-    is killed the next one has the same rows, and after a full restart every
-    node does."""
+    """Leader mode: a column-only table's loads, an added column, UPDATE,
+    DELETE and TRUNCATE, a .crdb export, import and drain and its change to a
+    row table reach every replica; after the leader is killed the next one has
+    the same rows, and after a full restart every node does."""
     lead = c.leader()
     assert lead, "no leader"
     check = "SELECT count(*), sum(n), min(v), max(v), count(z) FROM {};"
+    changes_columnar(lead)
     lead.sql("CREATE TABLE lc (id BIGINT NOT NULL, v TEXT, n INT) USING column_only;")
     lead.sql("INSERT INTO lc SELECT g, CASE WHEN g % 7 = 0 THEN NULL ELSE 'v' || g END, g % 1000 FROM generate_series(1, 20000) g;")
     lead.sql("ALTER TABLE lc ADD COLUMN z INT;")
@@ -606,21 +613,23 @@ def leader_columnar(c):
     lead.sql("IMPORT CRDB INTO lc3 FROM lcp SET (tenant = 4);")
     lead.sql("CREATE TABLE lc4 (id BIGINT NOT NULL, v TEXT, n INT, z INT) USING column_only;")
     lead.sql("INSERT INTO lc4 SELECT * FROM lc;")
-    refused = lead.sql("EXPORT CRDB FROM lc4 INTO lcq DRAIN;", check=False)
-    assert "0A000" in refused, f"a drain in a Raft group: {refused!r}"
+    lead.sql("EXPORT CRDB FROM lc4 INTO lcq DRAIN;")
     lead.sql("CREATE TABLE lc5 (id BIGINT NOT NULL, v TEXT, n INT, z INT) USING column_only;")
     lead.sql("INSERT INTO lc5 SELECT * FROM lc;")
-    refused = lead.sql("DELETE FROM lc5;", check=False)
-    assert "0A000" in refused, f"a DELETE of a column-only table in a Raft group: {refused!r}"
     lead.sql("TRUNCATE lc5;")
+    lead.sql("CREATE TABLE lc7 (id BIGINT NOT NULL, v TEXT, n INT, z INT) USING column_only;")
+    lead.sql("INSERT INTO lc7 SELECT * FROM lc;")
+    lead.sql("UPDATE lc7 SET n = n + 1, v = 'changed' WHERE id % 10 = 0;")
+    lead.sql("BEGIN; DELETE FROM lc7 WHERE id % 3 = 0; SAVEPOINT s; DELETE FROM lc7; ROLLBACK TO SAVEPOINT s; COMMIT;")
     lead.sql("CREATE TABLE lc6 (id BIGINT NOT NULL, v TEXT, n INT, z INT) USING column_only;")
     lead.sql("INSERT INTO lc6 SELECT * FROM lc;")
     lead.sql("ALTER TABLE lc6 SET ACCESS METHOD heap;")
     lead.sql("UPDATE lc6 SET n = n + 1 WHERE id = 5;")
-    want = {t: lead.sql(check.format(t)) for t in ("lc", "lc2", "lc3", "lc4", "lc5", "lc6")}
+    want = {t: lead.sql(check.format(t)) for t in ("lc", "lc2", "lc3", "lc4", "lc5", "lc6", "lc7")}
     assert want["lc"].startswith("21000|"), want
     assert want["lc2"] == want["lc"] and want["lc3"] == want["lc"], want
-    assert want["lc4"] == want["lc"] and want["lc5"].startswith("0|"), want
+    assert want["lc4"].startswith("0|") and want["lc5"].startswith("0|"), want
+    assert want["lc7"].startswith("14000|"), want
     assert want["lc6"].startswith("21000|") and want["lc6"] != want["lc"], want
     stage = "SELECT count(*) FROM pg_class WHERE relname LIKE 'crdb_stage_%';"
 
@@ -644,6 +653,9 @@ def leader_columnar(c):
     assert new, "no new leader took a write after the leader was killed"
     agree([new], "the new leader")
     new.sql("INSERT INTO lc SELECT g, 'more' || g, g % 1000, g FROM generate_series(21001, 22000) g;")
+    changes_columnar(new)
+    new.sql("DELETE FROM lc7 WHERE n < 100;")
+    want["lc7"] = new.sql(check.format("lc7"))
     want["lc"] = new.sql(check.format("lc"))
     assert want["lc"].startswith("22000|"), want
     lead.start()
@@ -653,6 +665,130 @@ def leader_columnar(c):
         n.start()
     assert wait_for(lambda: c.leader() is not None, 60), "no leader after a full restart"
     agree(c.nodes, "after a full restart")
+
+
+def changes_columnar(node):
+    """Waits until `node` takes an UPDATE of a column-only table: it asks the
+    other members first whether they can read it."""
+    node.sql("CREATE TABLE IF NOT EXISTS lc_may (a INT) USING column_only;")
+    assert wait_for(lambda: not node.sql("INSERT INTO lc_may VALUES (1); UPDATE lc_may SET a = 2;", check=False).startswith("ERROR"), 60), \
+        f"node {node.nid} refuses an UPDATE of a column-only table: {node.sql('UPDATE lc_may SET a = 3;', check=False)!r}"
+
+
+def leader_columnar_crash(c, rounds=8):
+    """The leader inserts, updates and deletes rows of a column-only table
+    without a pause while its followers are SIGKILLed in turn, one at a time:
+    whatever an entry had written when a follower died, it has the entry's
+    rows once."""
+    lead = c.leader()
+    assert lead, "no leader"
+    changes_columnar(lead)
+    lead.sql("CREATE TABLE cc (id BIGINT, k INT, v TEXT) USING column_only;")
+    lead.sql("INSERT INTO cc SELECT g, g % 50, 'x' FROM generate_series(1, 20000) g;")
+    stop, failed = threading.Event(), []
+
+    def write():
+        i = 0
+        while not stop.is_set():
+            i += 1
+            for sql in (f"INSERT INTO cc SELECT g, g % 50, 'n{i}' FROM generate_series(1, 3000) g;",
+                        f"UPDATE cc SET v = v || 'u' WHERE k = {i % 50};",
+                        f"DELETE FROM cc WHERE k = {(i * 7) % 50} AND id % 2 = 0;"):
+                got = lead.sql(sql, check=False)
+                if got.startswith("ERROR"):
+                    failed.append(got)
+
+    writer = threading.Thread(target=write)
+    writer.start()
+    try:
+        followers = [n for n in c.nodes if n is not lead]
+        for i in range(rounds):
+            f = followers[i % 2]
+            time.sleep(random.uniform(0.5, 2.0))
+            f.stop(signal.SIGKILL)
+            time.sleep(0.5)
+            f.start()
+    finally:
+        stop.set()
+        writer.join()
+    assert not failed, f"{len(failed)} writes failed on the leader, the first: {failed[0]}"
+    c.same("SELECT count(*), sum(id), sum(k), sum(length(v)), min(v), max(v) FROM cc;", timeout=180)
+    c.same("SELECT k, v, count(*) FROM cc GROUP BY k, v ORDER BY k, v;", timeout=60)
+
+
+def certified_columnar(c):
+    """A column-only table under certified replication, written on every node:
+    changes of different rows on two nodes pass, of the same row one of the
+    two fails with 40001; an ALTER beside another node's rows fails or the
+    rows do, and every node has the same columns; a node killed in between
+    comes back to the same rows."""
+    a, b, x = c.nodes
+    for n in c.nodes:
+        changes_columnar(n)
+    a.sql("CREATE TABLE cv (id INT, v INT) USING column_only;")
+    assert wait_for(lambda: all(not n.sql("SELECT 1 FROM cv;", check=False).startswith("ERROR") for n in c.nodes), 30), "cv is not everywhere"
+    for i, n in enumerate(c.nodes):
+        n.sql(f"INSERT INTO cv SELECT g, 0 FROM generate_series({i * 5000 + 1}, {i * 5000 + 5000}) g;")
+    assert wait_for(lambda: c.same("SELECT count(*), sum(v) FROM cv;").strip() == "15000|0", 60), "rows are missing"
+    # Different rows.
+    s, t = Session(a), Session(b)
+    try:
+        for sql in ("BEGIN", "UPDATE cv SET v = 1 WHERE id <= 100"):
+            assert s.run(sql)[1] is None
+        for sql in ("BEGIN", "DELETE FROM cv WHERE id BETWEEN 101 AND 200", "COMMIT"):
+            err = t.run(sql)[1]
+            assert err is None, f"{sql}: {err}"
+        err = s.run("COMMIT")[1]
+        assert err is None, f"changes of different rows clash: {err}"
+        # The same row.
+        for one in (s, t):
+            one.run("BEGIN")
+        assert s.run("UPDATE cv SET v = v + 1 WHERE id = 300")[1] is None
+        assert t.run("UPDATE cv SET v = v + 10 WHERE id = 300")[1] is None
+        errors = [t.run("COMMIT")[1], s.run("COMMIT")[1]]
+        assert sum(e is None for e in errors) == 1 and any(serialization_failure(e) for e in errors), errors
+        # A row that is locked here gives way to a write that is committed.
+        s.run("BEGIN")
+        assert s.run("SELECT * FROM cv WHERE id = 400 FOR UPDATE")[1] is None
+        b.sql("UPDATE cv SET v = 7 WHERE id = 400;")
+        assert wait_for(lambda: a.sql("SELECT v FROM cv WHERE id = 400;").strip() == "7", 30), "a row lock holds the group up"
+        s.run("UPDATE cv SET v = 8 WHERE id = 401")
+        assert s.run("COMMIT")[1] is not None, "a transaction that lost its row committed"
+    finally:
+        s.close()
+        t.close()
+    # A column added while the other nodes write.
+    stop = threading.Event()
+
+    def write(n):
+        i = 0
+        while not stop.is_set():
+            i += 1
+            n.sql(f"INSERT INTO cv (id, v) VALUES ({100000 * n.nid + i}, 1); DELETE FROM cv WHERE id = {100000 * n.nid + i - 3};", check=False)
+
+    writers = [threading.Thread(target=write, args=(n,)) for n in (b, x)]
+    for w in writers:
+        w.start()
+    try:
+        added = 0
+        for i in range(40):
+            got = a.sql(f"ALTER TABLE cv ADD COLUMN c{i} INT;", check=False)
+            assert not got.startswith("ERROR") or serialization_failure(got), got
+            added += not got.startswith("ERROR")
+    finally:
+        stop.set()
+        for w in writers:
+            w.join()
+    print(f"     {added} of 40 columns added beside two writers, the others failed with 40001")
+    columns = "SELECT string_agg(column_name, ',' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'cv';"
+    c.same(columns, timeout=60)
+    rows = "SELECT id, v, count(*) FROM cv GROUP BY id, v ORDER BY id, v;"
+    c.same(rows, timeout=60)
+    x.stop(signal.SIGKILL)
+    a.sql("UPDATE cv SET v = v + 1 WHERE id % 3 = 0;")
+    b.sql("DELETE FROM cv WHERE id % 5 = 0;")
+    x.start()
+    c.same(rows, timeout=90)
 
 
 def leader_failover(c):
@@ -824,7 +960,7 @@ def snapshot_catch_up(c):
             f"node {n.nid} after a full restart: {n.sql('SELECT count(*), sum(n) FROM sc;', check=False)!r} vs {want!r}"
 
 
-LEADER_SCENARIOS = {"leader-replicates", "leader-columnar", "leader-failover", "leader-names", "witness-failover", "leader-snapshot"}
+LEADER_SCENARIOS = {"leader-replicates", "leader-columnar", "leader-columnar-crash", "leader-failover", "leader-names", "witness-failover", "leader-snapshot"}
 CLUSTER_OPTIONS = {
     "witness-failover": {"witnesses": (3,), "preferred": 1},
     "leader-snapshot": {"extra": ("--raft-log-keep", "50")},
@@ -835,9 +971,11 @@ SCENARIOS = [("converge", converge), ("overlap", overlap), ("no-lost-update", no
              ("parent-child", parent_child), ("serial", serial), ("restart", restart),
              ("crash-under-load", crash_under_load),
              ("leader-replicates", leader_replicates), ("leader-columnar", leader_columnar),
+             ("leader-columnar-crash", leader_columnar_crash),
              ("leader-failover", leader_failover), ("leader-names", leader_names),
              ("witness-failover", witness_failover),
-             ("leader-snapshot", snapshot_catch_up), ("certified-snapshot", snapshot_catch_up)]
+             ("leader-snapshot", snapshot_catch_up), ("certified-snapshot", snapshot_catch_up),
+             ("certified-columnar", certified_columnar)]
 
 
 def main():

@@ -2609,6 +2609,7 @@ impl Database {
                 .into_iter()
                 .map(|id| (id, self.transactions.outcome(id) != TxOutcome::Aborted))
                 .collect();
+            crate::core::shard::capture::fits(self.id, &members).map_err(std::io::Error::other)?;
             crate::core::shard::raft_apply::propose_commit(self, &members, tx)?
         } else {
             None
@@ -2698,6 +2699,7 @@ impl Database {
         // commit in progress waited on that commit for ever. A restart tells
         // this node's own entries apart by their transaction's outcome
         // (`ShardMachine::apply_command`).
+        crate::core::shard::capture::fits(self.id, &members).map_err(std::io::Error::other)?;
         let index = certified::propose_commit(self, group, node, &members, tx)?;
         if let Some(index) = index {
             log::debug!("certified: tx {tx} passed as entry {index}; committing");

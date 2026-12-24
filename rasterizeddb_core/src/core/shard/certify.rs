@@ -255,9 +255,19 @@ pub struct TableKeys {
 
 impl TableKeys {
     /// From a schema; `Err` when the table has no key a row can be named by
-    /// on another node.
+    /// on another node. (A column-only table's rows are named by what they
+    /// hold.)
     pub fn of(schema: &crate::core::row::schema::TableSchema) -> Result<TableKeys, String> {
-        let id = crate::core::row::identifying_key::identifying_key(schema).ok_or_else(|| {
+        let id = crate::core::row::identifying_key::identifying_key(schema);
+        // One with a key is not named by it, so two nodes that write the same
+        // key would not be told of each other.
+        if schema.special.is_column_only() && super::capture::has_key(schema) {
+            return Err(format!("0A000: certified replication does not write column-only table \"{}\", which has a key", schema.name));
+        }
+        if id.is_none() && schema.special.is_column_only() {
+            return Ok(TableKeys { uniques: Vec::new(), parents: Vec::new() });
+        }
+        let id = id.ok_or_else(|| {
             format!(
                 "0A000: table \"{}\" has no primary key or unique column, so its rows cannot be named on \
                  another node; certified replication writes only tables with one",
@@ -317,6 +327,45 @@ fn database_key(kind: Kind, database: &str) -> Key {
     Key { kind, hash: hash(&[database.as_bytes(), b"#schema"]) }
 }
 
+/// The layout of `table` (its name folded, as a lock's): `Ref` for a
+/// transaction that wrote rows into it, `Guard` for one that changed it. A
+/// schema change passes over rows written before it, but not over rows its
+/// own node could not write beside it: those of the tables it holds alone.
+/// Every other node has them in the old layout and changes that; the node
+/// the change ran on would have to put them into the new one.
+pub fn layout_key(kind: Kind, database: &str, table: &str) -> Key {
+    Key { kind, hash: hash(&[database.as_bytes(), crate::core::mvcc::fold_lock_name(table).as_bytes(), b"#layout"]) }
+}
+
+/// The most rows of one table a transaction names in its write set one by
+/// one. Past them it clashes with every other that took a row from it.
+const NAMED_APART: usize = 4096;
+
+/// The rows of a column-only table that went: each by what it held, so two
+/// transactions that took different rows pass, and two that took one of the
+/// same do not (nor two that took one each of several equal rows: which one
+/// went is not known).
+fn gone_keys(database: &str, table: &str, rows: &[super::capture::RowDigest], out: &mut Vec<Key>) {
+    let of = |kind, what: &[u8]| Key { kind, hash: hash(&[database.as_bytes(), table.as_bytes(), what]) };
+    if rows.len() > NAMED_APART {
+        out.push(of(Kind::Excl, b"#many-gone"));
+        out.push(of(Kind::Guard, b"#some-gone"));
+    } else {
+        out.push(of(Kind::Ref, b"#some-gone"));
+        out.extend(rows.iter().map(|digest| {
+            Key { kind: Kind::Excl, hash: hash(&[database.as_bytes(), table.as_bytes(), b"#gone", digest]) }
+        }));
+    }
+}
+
+/// Whether a transaction with the write set `theirs`, whose snapshot is older
+/// than an entry that passed with the keys `entry`, fails because of it: what
+/// [`Certifier::certify`] will say of it, so that a node gives up nothing
+/// that every other node will apply.
+pub fn fails_after(theirs: &[Key], entry: &[Key]) -> bool {
+    theirs.iter().any(|k| entry.iter().any(|f| f.hash == k.hash && conflicts_with(k.kind).contains(&f.kind)))
+}
+
 /// The write set of `ops`, a transaction of `database`. `keys_of` gives each
 /// table's [`TableKeys`] (an `Err` refuses the whole transaction).
 pub fn write_set(
@@ -336,10 +385,18 @@ pub fn write_set(
                 out.push(database_key(Kind::Ddl, database));
                 continue;
             }
+            Op::DeleteRows { table, rows: gone, .. } => {
+                rows = true;
+                gone_keys(database, table, gone, &mut out);
+                out.push(table_key(Kind::Guard, database, table));
+                out.push(layout_key(Kind::Ref, database, table));
+                continue;
+            }
         };
         rows = true;
         if !cache.contains_key(table) {
             cache.insert(table.clone(), keys_of(table)?);
+            out.push(layout_key(Kind::Ref, database, table));
         }
         let tk = &cache[table];
         if let Some(img) = old {
@@ -470,9 +527,10 @@ mod tests {
         let tk = || TableKeys { uniques: vec![("id".into(), vec![0]), ("email".into(), vec![1])], parents: vec!["parent".into()] };
         let row = |id: u8, email: &[u8]| -> Image { vec![(0, 1, vec![id]), (1, 2, email.to_vec())] };
         let ins = write_set("d", &[Op::Insert { table: "t".into(), row: row(1, b"a@x") }], |_| Ok(tk())).unwrap();
-        // id, email (Excl), the parent (Ref), the schema (Ref).
+        // id, email (Excl), the parent (Ref), the table's layout (Ref), the
+        // schema (Ref).
         assert_eq!(ins.iter().filter(|k| k.kind == Kind::Excl).count(), 2);
-        assert_eq!(ins.iter().filter(|k| k.kind == Kind::Ref).count(), 2);
+        assert_eq!(ins.iter().filter(|k| k.kind == Kind::Ref).count(), 3);
         assert!(!ins.iter().any(|k| k.kind == Kind::Guard));
         // The same email in another row collides on the email key.
         let other = write_set("d", &[Op::Insert { table: "t".into(), row: row(2, b"a@x") }], |_| Ok(tk())).unwrap();
@@ -491,6 +549,18 @@ mod tests {
         assert!(key_change.iter().any(|k| k.kind == Kind::Guard));
         // A table with no key refuses.
         assert!(write_set("d", &[Op::Insert { table: "t".into(), row: row(1, b"a") }], |_| Err("0A000: no key".into())).is_err());
+        // Rows of a column-only table: two transactions that took the same
+        // row clash, two that took different ones do not, and one that took
+        // many clashes with every other.
+        let gone = |rows: Vec<[u8; 16]>| {
+            write_set("d", &[Op::DeleteRows { table: "t".into(), rows, bounds: vec![] }], |_| Err("not asked".into())).unwrap()
+        };
+        let many: Vec<[u8; 16]> = (0..=NAMED_APART as u128).map(|n| n.to_le_bytes()).collect();
+        let (one, same, other, many) = (gone(vec![[1; 16]]), gone(vec![[1; 16], [2; 16]]), gone(vec![[3; 16]]), gone(many));
+        assert!(fails_after(&one, &same) && fails_after(&same, &one));
+        assert!(!fails_after(&one, &other) && !fails_after(&other, &one));
+        assert!(fails_after(&one, &many) && fails_after(&many, &one) && fails_after(&many, &many));
+        assert!(!fails_after(&one, &ins) && !fails_after(&ins, &many), "a row written beside them");
         // DDL holds the schema.
         let ddl = write_set("d", &[Op::Ddl { sql: "CREATE TABLE z (id INT)".into() }], |_| Ok(tk())).unwrap();
         assert_eq!(ddl, vec![database_key(Kind::Ddl, "d")]);
