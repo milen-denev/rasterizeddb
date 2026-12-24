@@ -14426,6 +14426,12 @@ where
             crate::core::notice::push("WARNING", "01000", format!("the sequences of the columns did not follow them: {e}"));
         }
         trigger_exec::after_table_ddl(database, state.current_tx(), &ddl).await;
+        if crate::core::rql::type_modifier::has_reg_columns()
+            && let Err(e) =
+                Box::pin(crate::core::rql::reg_columns::index_renamed(database, temp_named.as_deref().unwrap_or(stmt), state.current_tx())).await
+        {
+            crate::core::notice::push("WARNING", "01000", format!("the columns that hold the index did not follow it: {e}"));
+        }
         declared_partition_statements::after_table_ddl(database, state.current_tx(), &ddl).await;
         Box::pin(declared_partition_statements::counters_follow_rename(database, state, &ddl)).await;
     }
@@ -14633,6 +14639,11 @@ where
                 if refusal.is_none() {
                     refusal = Box::pin(declared_indexes::rename(database, d, &to, state.current_tx())).await.err();
                 }
+                if refusal.is_none()
+                    && let Err(e) = Box::pin(crate::core::rql::reg_columns::index_renamed(database, &as_the_tables, state.current_tx())).await
+                {
+                    crate::core::notice::push("WARNING", "01000", format!("the columns that hold the index did not follow it: {e}"));
+                }
                 return match refusal {
                     Some((code, message)) => fail_statement(state, stream, code, &message).await,
                     None => send_command_complete(stream, "ALTER INDEX").await,
@@ -14648,7 +14659,12 @@ where
         };
         let rename = format!("ALTER TABLE {} RENAME INDEX {} TO {}", quote(&table), quote(&from), quote(&to));
         return match Box::pin(view_statements::run_internal_ddl(database, state, &rename)).await? {
-            Ok(_) => send_command_complete(stream, "ALTER INDEX").await,
+            Ok(_) => {
+                if let Err(e) = Box::pin(crate::core::rql::reg_columns::index_renamed(database, &rename, state.current_tx())).await {
+                    crate::core::notice::push("WARNING", "01000", format!("the columns that hold the index did not follow it: {e}"));
+                }
+                send_command_complete(stream, "ALTER INDEX").await
+            }
             Err(message) => {
                 let code = sqlstate_for(&message);
                 fail_statement(state, stream, code, &message).await

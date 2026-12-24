@@ -219,8 +219,8 @@ are `bigint` and `text`, so:
   the type. It holds the oid, by which it is compared and sorted, and shows the
   name. Limits:
   - an oid here is made of the object's name. The columns follow a rename of a
-    table, a view, a type, a function or a role; an object that is dropped and
-    made again under the same name is the same one to them;
+    table, a view, an index, a type, a function or a role; an object that is
+    dropped and made again under the same name is the same one to them;
   - `ALTER COLUMN ... TYPE text` of such a column is refused (0A000), as is one
     that is read as a text by a CHECK, a generated column or a `USING`;
   - a whole row of a derived table that has one (`SELECT q FROM (...) q`) is

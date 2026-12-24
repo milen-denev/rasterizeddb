@@ -176,8 +176,30 @@ pub(crate) async fn renamed(database: &Arc<Database>, from: &str, to: &str, tx: 
         // An index's oid is made of its table's name too.
         let indexes = table_parts(database, to).map(|(_, indexes, _)| indexes).unwrap_or_default();
         pairs.extend(indexes.iter().map(|i| (index_oid(from, &i.name), index_oid(to, &i.name))));
+        // (One declared with its column is called after the table, and
+        // follows it: `t_pkey`.)
+        pairs.extend(indexes.iter().filter_map(|i| {
+            let rest = i.name.strip_prefix(to)?.strip_prefix('_')?;
+            Some((index_oid(from, &format!("{from}_{rest}")), index_oid(to, &i.name)))
+        }));
     }
     swap(database, ty, &pairs, tx).await
+}
+
+/// Follows an index that `sql`, an `ALTER TABLE` that has run, gave another
+/// name: by itself, or with the constraint it keeps.
+pub(crate) async fn index_renamed(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<(), String> {
+    use super::catalog_model::index_oid;
+    use super::lexer_alter::{AlterAction, parse_alter_table_actions};
+    if !has_reg_columns() {
+        return Ok(());
+    }
+    for alter in parse_alter_table_actions(sql).unwrap_or_default() {
+        let (AlterAction::RenameConstraint { from, to } | AlterAction::RenameIndex { from, to }) = &alter.action else { continue };
+        let table = &alter.table_name;
+        swap(database, "regclass", &[(index_oid(table, from), index_oid(table, to))], tx).await?;
+    }
+    Ok(())
 }
 
 /// Writes each second oid of `pairs` where a column of the type `ty` has the
