@@ -5497,7 +5497,7 @@ pub fn plan(
                         nulls_first: term.nulls_first,
                     });
                 }
-                keyed.push(term);
+                keyed.push(sorted_under_its_collation(term, select_list, &relations, &schemas));
             }
             order_by = keyed;
         }
@@ -6896,7 +6896,8 @@ fn computed_argument_collation(
     schemas: &[SmallVec<[SchemaField; 20]>],
 ) -> Option<crate::core::rql::collation::Strength> {
     use crate::core::rql::collation;
-    if !schemas.iter().any(|s| collation::any(s)) {
+    let given = crate::core::sql_scan::contains_ignore_ascii_case(text, b"__rdb_ci_");
+    if !given && !schemas.iter().any(|s| collation::any(s)) {
         return None;
     }
     let mut schema: Vec<SchemaField> = Vec::new();
@@ -6921,7 +6922,7 @@ fn computed_argument_collation(
         synthetic.name = unique;
         schema.push(synthetic);
     }
-    if marks.is_empty() {
+    if marks.is_empty() && !given {
         return None;
     }
     // Longest first, so `a.bc` is not partly rewritten by a rule for `a.b`.
@@ -6933,6 +6934,50 @@ fn computed_argument_collation(
     marks.extend(schema);
     let parsed = crate::core::rql::expr::parse(&rewritten, &marks).ok()?;
     crate::core::rql::collated::grouped_under(&parsed, &marks)
+}
+
+/// `term` of a join's `ORDER BY`, a text made of a case-insensitive column
+/// (`a.n || 'x'`, or the name or number of such an item), by its key.
+fn sorted_under_its_collation(
+    term: crate::core::rql::order_by::SortTerm,
+    select_list: &str,
+    relations: &[RelationRef],
+    schemas: &[SmallVec<[SchemaField; 20]>],
+) -> crate::core::rql::order_by::SortTerm {
+    let token = term.token.trim();
+    let items = split_top_level(select_list);
+    let of_the_list = |item: &String| {
+        let (expr, alias) = split_expr_alias(item.trim());
+        alias.is_some_and(|alias| alias.trim_matches('"').eq_ignore_ascii_case(token.trim_matches('"'))).then(|| expr.trim().to_string())
+    };
+    let text = match token.parse::<usize>() {
+        Ok(number) => items.get(number.wrapping_sub(1)).map(|item| split_expr_alias(item.trim()).0.trim().to_string()),
+        Err(_) => items.iter().find_map(of_the_list),
+    };
+    let text = text.unwrap_or_else(|| token.to_string());
+    if !text.contains(['(', '|']) {
+        return term;
+    }
+    let resolve = |name: &str| -> Result<(usize, SchemaField), String> {
+        let (label, column) = match name.rsplit_once('.') {
+            Some((label, column)) => (Some(label.trim_matches('"')), column),
+            None => (None, name),
+        };
+        let column = column.trim_matches('"');
+        relations
+            .iter()
+            .zip(schemas)
+            .enumerate()
+            .filter(|(_, (relation, _))| label.is_none_or(|label| relation.label.trim_matches('"').eq_ignore_ascii_case(label)))
+            .find_map(|(at, (_, fields))| {
+                fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)).map(|f| (at, f.clone()))
+            })
+            .ok_or_else(|| format!("column '{name}' not found"))
+    };
+    match computed_argument_collation(&text, &resolve, schemas).and_then(|strength| strength.function()) {
+        Some(function) => crate::core::rql::order_by::SortTerm { token: format!("{function}({text})"), ..term },
+        None => term,
+    }
 }
 
 /// The least value of a group of `text`, whose key is that under `strength`.
@@ -7665,9 +7710,12 @@ fn build_aggregate_stage(
     fn join_order_key(
         text: &str,
         resolve: &dyn Fn(&str) -> Result<(usize, SchemaField), String>,
+        schemas: &[SmallVec<[SchemaField; 20]>],
         items: &mut Vec<JoinSelectItem>,
         expr_arguments: &mut Vec<String>,
     ) -> Result<(crate::core::rql::expr::Expr, Vec<SchemaField>), String> {
+        let keyed = grouping_key_text(text.trim(), computed_argument_collation(text, resolve, schemas));
+        let text: &str = &keyed;
         let f = match resolve(text.trim()) {
             Ok((rel, field)) => positional(rel, field, items),
             Err(e) if is_column_reference(text) => return Err(e),
@@ -7999,7 +8047,7 @@ fn build_aggregate_stage(
                 };
                 let (arg_text, second, order) = crate::core::rql::aggregate::split_call_arguments(inner)?;
                 let extras = crate::core::rql::aggregate::build_call(func, arg_text, second, order, distinct, &mut |key| {
-                    join_order_key(key, resolve, items, expr_arguments)
+                    join_order_key(key, resolve, schemas, items, expr_arguments)
                 })?;
 
                 let arg = if arg_text == "*" {
@@ -8096,7 +8144,7 @@ fn build_aggregate_stage(
                 return Err(format!("{}(DISTINCT *) is not valid", func_name.to_uppercase()));
             }
             let call = crate::core::rql::aggregate::build_call(func, arg_text, second, order, distinct, &mut |key| {
-                join_order_key(key, resolve, items, expr_arguments)
+                join_order_key(key, resolve, schemas, items, expr_arguments)
             })?;
 
             let arg = if arg_text == "*" {
@@ -8355,6 +8403,9 @@ fn build_aggregate_stage(
     {
         let strength_at = |arg: &Option<SchemaField>| -> Option<crate::core::rql::collation::Strength> {
             let item = items.get(arg.as_ref()?.write_order as usize)?;
+            if item.pending_expression {
+                return computed_argument_collation(&item.label, resolve, schemas);
+            }
             if !item.reads_column() {
                 return None;
             }

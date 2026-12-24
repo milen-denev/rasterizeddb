@@ -272,6 +272,8 @@ mod statement_forms_tests;
 mod right_answers_tests;
 #[cfg(test)]
 mod r11_query_tests;
+#[cfg(test)]
+mod r12_cursor_tests;
 mod fixed_rows;
 mod native_session;
 #[cfg(test)]
@@ -8209,7 +8211,7 @@ fn relation_column_names_carried(database: &Database, name: &str) -> Option<Vec<
 }
 
 /// `join_on` over the tables of `database`.
-fn joined_operands(database: &Database, sql: &str) -> Option<String> {
+pub(crate) fn joined_operands(database: &Database, sql: &str) -> Option<String> {
     use crate::core::rql::collation;
     crate::core::rql::join_on::rewrite_with(sql, &|name| relation_column_names_carried(database, name), &|table, column| {
         let view = database.schema_view(table.trim_matches('"'))?;

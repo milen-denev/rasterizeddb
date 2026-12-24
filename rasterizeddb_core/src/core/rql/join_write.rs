@@ -32,6 +32,20 @@ pub(crate) struct SourceRelation {
     pub list: std::ops::Range<usize>,
 }
 
+/// What writes the comparisons with a source's case-insensitive columns, whose
+/// values each row's own write is given as text, by their keys
+/// (`collation_given::PutIn`). `None` when no source has such a column.
+pub(crate) fn on_keys<'a>(
+    table: &str,
+    target_alias: &str,
+    source_clause: &str,
+    database: &'a Database,
+) -> Option<super::collation_given::PutIn<'a>> {
+    let sources: Vec<(String, String, Vec<String>)> =
+        source_relations(source_clause).into_iter().filter_map(|s| Some((s.label, s.table?, s.columns))).collect();
+    super::collation_given::PutIn::of(&sources, vec![(target_alias.to_string(), table.to_string())], database)
+}
+
 /// Each relation of the list `clause`, those of its `JOIN`s among them, in
 /// the order written.
 pub(crate) fn source_relations(clause: &str) -> Vec<SourceRelation> {

@@ -23,8 +23,22 @@ const COMPARES: [&str; 7] = ["<>", "!=", "<=", ">=", "=", "<", ">"];
 /// Calls whose text is under the collation of the text they are given.
 const TEXT_CALLS: &[&str] = &[
     "coalesce", "trim", "ltrim", "rtrim", "btrim", "upper", "lower", "initcap", "substring", "substr", "left", "right", "replace",
-    "concat", "reverse", "lpad", "rpad", "repeat", "min", "max",
+    "concat", "reverse", "lpad", "rpad", "repeat", "min", "max", "split_part", "__rdb_ci_spell", "__rdb_ci_greatest", "__rdb_ci_least",
 ];
+
+/// Calls that look for one text in another, which stand in their first two
+/// arguments.
+const SEARCHES: &[&str] = &["strpos", "replace", "split_part", "string_to_array"];
+
+const QUANTIFIERS: [&str; 3] = ["ANY", "SOME", "ALL"];
+
+/// The key function of an array's elements (`collated::on_keys_of_array`).
+const KEYS_OF_ARRAY: &str = "__rdb_ci_keys";
+
+/// Aggregates whose answer hangs on the collation of what they are given.
+const AGGREGATES: &[&str] = &["min", "max", "count", "array_agg", "string_agg", "json_agg", "jsonb_agg"];
+
+const SET_OPERATIONS: [&str; 3] = ["UNION", "INTERSECT", "EXCEPT"];
 
 /// Clauses, by the word that starts each.
 const CLAUSES: &[&str] =
@@ -37,7 +51,7 @@ const NO_CALLS: &[&str] = &[
 ];
 
 /// The comparisons one text is looked through for, at most.
-const MOST: usize = 256;
+const MOST: usize = 1024;
 
 fn is_one_of(word: &str, words: &[&str]) -> bool {
     words.iter().any(|w| w.eq_ignore_ascii_case(word))
@@ -131,10 +145,135 @@ fn is_text_type(name: &str) -> bool {
     is_one_of(bare, &["text", "varchar", "bpchar", "char", "character", "character varying"])
 }
 
+/// Past the `END` of the `CASE` that starts at `from`.
+fn case_end(sql: &str, from: usize) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let (mut nested, mut i) = (0usize, from);
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if bytes[i] == b'(' {
+            i = matching_close(sql, i)? + 1;
+            continue;
+        }
+        if !is_identifier_byte(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_identifier_byte(bytes[i]) {
+            i += 1;
+        }
+        let word = &sql[start..i];
+        if word.eq_ignore_ascii_case("CASE") {
+            nested += 1;
+        } else if word.eq_ignore_ascii_case("END") {
+            nested = nested.checked_sub(1)?;
+            if nested == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// Where the `CASE` begins that `at` stands in, no parenthesis between them.
+fn case_around(sql: &str, at: usize) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let mut open = Vec::new();
+    let mut i = enclosing(sql, at).map_or(0, |paren| paren + 1);
+    while i < at {
+        if let Some(end) = skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if bytes[i] == b'(' {
+            i = matching_close(sql, i)? + 1;
+            continue;
+        }
+        if !is_identifier_byte(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < at && is_identifier_byte(bytes[i]) {
+            i += 1;
+        }
+        let word = &sql[start..i];
+        if word.eq_ignore_ascii_case("CASE") {
+            open.push(start);
+        } else if word.eq_ignore_ascii_case("END") {
+            open.pop();
+        }
+    }
+    open.pop()
+}
+
+/// Where the `ARRAY[…]` begins that `at` stands in, no parenthesis between
+/// them.
+fn array_around(sql: &str, at: usize) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let mut open = Vec::new();
+    let mut i = enclosing(sql, at).map_or(0, |paren| paren + 1);
+    while i < at {
+        if let Some(end) = skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => {
+                i = matching_close(sql, i)? + 1;
+                continue;
+            }
+            b'[' => open.push(i),
+            b']' => {
+                open.pop();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    // (The outermost of an array of arrays.)
+    let (start, word) = word_before(sql, *open.first()?);
+    word.eq_ignore_ascii_case("ARRAY").then_some(start)
+}
+
+/// Where the operand that ends at `end` begins, a `CASE` and an array written
+/// out too.
+fn side_start(sql: &str, end: usize) -> Option<usize> {
+    let mut end = end;
+    loop {
+        let text = sql[..end].trim_end();
+        if text.ends_with("[]") {
+            end = text.rfind("::")?;
+            continue;
+        }
+        let array = if text.ends_with(']') { array_around(sql, text.len() - 1) } else { None };
+        let (at, word) = word_before(sql, end);
+        let start = match array {
+            Some(start) => start,
+            None if word.eq_ignore_ascii_case("END") => case_around(sql, at)?,
+            None => return operand_start(sql, end),
+        };
+        // What it is joined to.
+        match sql[..start].trim_end().strip_suffix("||") {
+            Some(before) => end = before.len(),
+            None => return Some(start),
+        }
+    }
+}
+
 /// The text around the one at `span` that has its collation: in parentheses
 /// of its own, joined to more, given to a function of text. `None` where a
 /// cast makes something else of it.
 fn whole(sql: &str, span: Range<usize>) -> Option<Range<usize>> {
+    whole_within(sql, span, &[])
+}
+
+/// [`whole`], no further out than the arguments of the calls `stop`.
+fn whole_within(sql: &str, span: Range<usize>, stop: &[&str]) -> Option<Range<usize>> {
     let (mut start, mut end) = (span.start, span.end);
     for _ in 0..MOST {
         let after = sql[end..].trim_start();
@@ -157,6 +296,19 @@ fn whole(sql: &str, span: Range<usize>) -> Option<Range<usize>> {
             start = operand_start(sql, before.len() - 2)?;
             continue;
         }
+        // What a `CASE` gives.
+        if is_one_of(word_before(sql, start).1, &["THEN", "ELSE"])
+            && ["WHEN", "ELSE", "END"].iter().any(|w| starts_with_keyword(after, w))
+            && let Some(case) = case_around(sql, start)
+        {
+            // (`x COLLATE "C"`, as `collate_rewrite` writes it.)
+            let truth = past(sql, case + "CASE".len(), "WHEN").and_then(|at| past(sql, at, "TRUE"));
+            if truth.is_some_and(|at| past(sql, at, "THEN").is_some()) && starts_with_keyword(after, "END") {
+                return None;
+            }
+            (start, end) = (case, case_end(sql, case)?);
+            continue;
+        }
         let Some(open) = enclosing(sql, start) else { break };
         let Some(close) = matching_close(sql, open) else { break };
         let (named, name) = word_before(sql, open);
@@ -177,7 +329,7 @@ fn whole(sql: &str, span: Range<usize>) -> Option<Range<usize>> {
         let from = is_one_of(name, &["substring", "trim"]);
         let argument = (begins || before.ends_with(',') || from && word_before(sql, start).1.eq_ignore_ascii_case("FROM"))
             && (at == close || after.starts_with(',') || from && (past(sql, end, "FROM").is_some() || past(sql, end, "FOR").is_some()));
-        if argument && is_one_of(name, TEXT_CALLS) {
+        if argument && is_one_of(name, TEXT_CALLS) && !is_one_of(name, stop) {
             (start, end) = (named, close + 1);
             continue;
         }
@@ -190,10 +342,13 @@ fn whole(sql: &str, span: Range<usize>) -> Option<Range<usize>> {
 /// `None` for an array's or a subquery's elements (`ANY (…)`), and under a
 /// collation of its own.
 fn other_end(sql: &str, from: usize) -> Option<usize> {
-    if ["ANY", "SOME", "ALL"].iter().any(|w| past(sql, from, w).is_some()) {
+    if QUANTIFIERS.iter().any(|w| past(sql, from, w).is_some()) {
         return None;
     }
-    let mut end = operand_end(sql, from)?;
+    let mut end = match past(sql, from, "CASE") {
+        Some(at) => case_end(sql, at - "CASE".len())?,
+        None => operand_end(sql, from)?,
+    };
     while let Some(rest) = sql[end..].trim_start().strip_prefix("||") {
         end = operand_end(sql, sql.len() - rest.len())?;
     }
@@ -253,6 +408,249 @@ fn keyed_subquery(inner: &str, strengths: &[Option<Strength>]) -> String {
     format!("SELECT {} FROM ({}) AS __k({})", items.join(", "), inner.trim(), names.join(", "))
 }
 
+/// The keys of the elements of `array`, which is no subquery.
+fn keys_of_array(array: &str, strength: Strength) -> String {
+    let array = array.trim();
+    // A constant alone says no type.
+    let untyped = array.starts_with('\'') && skip_quoted(array.as_bytes(), 0) == Some(array.len())
+        || array.eq_ignore_ascii_case("null")
+        || array.strip_prefix('$').is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+    let accents = if strength == Strength::CaseAccentInsensitive { "accents" } else { "" };
+    format!("{KEYS_OF_ARRAY}({array}{}, '{accents}')", if untyped { "::text[]" } else { "" })
+}
+
+/// `ANY (…)`, `SOME (…)` or `ALL (…)` at `from`, of keys: its text, where it
+/// ends, and whether it holds a subquery.
+fn quantified(sql: &str, from: usize, strength: Strength) -> Option<(String, usize, bool)> {
+    if strength.orders_only() {
+        return None;
+    }
+    let (word, at) = QUANTIFIERS.iter().find_map(|w| past(sql, from, w).map(|at| (*w, at)))?;
+    let open = sql.len() - sql[at..].trim_start().len();
+    if sql.as_bytes().get(open) != Some(&b'(') {
+        return None;
+    }
+    let close = matching_close(sql, open)?;
+    let mut inner = sql[open + 1..close].trim();
+    while inner.starts_with('(') && matching_close(inner, 0) == Some(inner.len() - 1) {
+        inner = inner[1..inner.len() - 1].trim();
+    }
+    let selects = ["SELECT", "WITH", "VALUES"].iter().any(|w| starts_with_keyword(inner, w));
+    let of = match selects {
+        true => keyed_subquery(inner, &[Some(strength)]),
+        false => keys_of_array(inner, strength),
+    };
+    Some((format!("{word} ({of})"), close + 1, selects))
+}
+
+/// The cells of `(a, b)` or `ROW(a, b)`; `None` for anything else.
+fn cells(text: &str) -> Option<Vec<&str>> {
+    let text = text.trim();
+    let row = match text.get(..3) {
+        Some(word) if word.eq_ignore_ascii_case("ROW") => text[3..].trim_start(),
+        _ => text,
+    };
+    if !row.starts_with('(') || matching_close(row, 0) != Some(row.len() - 1) {
+        return None;
+    }
+    let cells = split_top_level(&row[1..row.len() - 1], b',');
+    (cells.len() > 1 && !starts_with_keyword(cells[0], "SELECT") && !starts_with_keyword(cells[0], "WITH")).then_some(cells)
+}
+
+/// `left op right` of two rows, as the comparisons of their cells it means.
+fn cell_by_cell(left: &[&str], op: &str, right: &[&str]) -> Option<String> {
+    if left.len() != right.len() {
+        return None;
+    }
+    let pairs = || left.iter().zip(right);
+    let equal = || format!("({})", pairs().map(|(a, b)| format!("{a} = {b}")).collect::<Vec<_>>().join(" AND "));
+    match op {
+        "=" => return Some(equal()),
+        "<>" | "!=" => return Some(format!("(NOT {})", equal())),
+        _ => {}
+    }
+    // The first pair that differs decides.
+    let strict = op.trim_end_matches('=');
+    let mut written = String::new();
+    for (k, (a, b)) in pairs().enumerate().rev() {
+        written = match k + 1 == left.len() {
+            true => format!("{a} {op} {b}"),
+            false => format!("({a} {strict} {b} OR ({a} = {b} AND {written}))"),
+        };
+    }
+    Some(format!("({written})"))
+}
+
+/// `sql` with what the text at `span` stands in written so that [`on_keys`]
+/// reads it, the text itself as it was: a comparison of rows as those of
+/// their cells, `BETWEEN SYMMETRIC` as the two ranges it means, `GREATEST`,
+/// `LEAST` and a search of one text for another under `strength`. `None` when
+/// there is nothing of it.
+fn spelled_out(sql: &str, span: Range<usize>, strength: Strength, own: &dyn Fn(&str) -> bool) -> Option<String> {
+    let accents = if strength == Strength::CaseAccentInsensitive { "accents" } else { "" };
+    let put = |from: usize, to: usize, text: &str| Some(format!("{}{text}{}", &sql[..from], &sql[to..]));
+    if let Some(open) = enclosing(sql, span.start)
+        && let Some(close) = matching_close(sql, open)
+    {
+        let (at, name) = word_before(sql, open);
+        let inside = &sql[open + 1..close];
+        if is_one_of(name, &["GREATEST", "LEAST"]) {
+            let label = if is_an_item(sql, at, close + 1) { format!(" AS {}", name.to_ascii_lowercase()) } else { String::new() };
+            let call = format!("__rdb_ci_{}({inside}, '{accents}'){label}", name.to_ascii_lowercase());
+            return put(at, close + 1, &call);
+        }
+        let searched = |text: &str, wanted: &str, rest: &str, call: &str| {
+            let label = if is_an_item(sql, at, close + 1) { format!(" AS {}", name.to_ascii_lowercase()) } else { String::new() };
+            format!("{call}(__rdb_ci_spell({text}, {wanted}, '{accents}'), {wanted}{rest}){label}")
+        };
+        if name.eq_ignore_ascii_case("POSITION") {
+            let from = find_keyword(inside, "IN", 0)?;
+            return put(at, close + 1, &searched(inside[from + 2..].trim(), inside[..from].trim(), "", "strpos"));
+        }
+        if is_one_of(name, SEARCHES) {
+            let args = split_top_level(inside, b',');
+            // (Those of what is put in its place are not looked for again.)
+            let first_two = args.iter().take(2).map(|a| a.as_ptr() as usize + a.len()).max().unwrap_or(0) - sql.as_ptr() as usize;
+            if args.len() > 1 && span.start < first_two && !args[0].starts_with("__rdb_ci_spell(") {
+                let rest: String = args[2..].iter().map(|a| format!(", {a}")).collect();
+                return put(at, close + 1, &searched(args[0], args[1], &rest, name));
+            }
+        }
+    }
+    let Range { start, end } = whole(sql, span)?;
+    // A range with its ends in either order.
+    let symmetric = |from: usize| -> Option<(usize, usize, usize, usize)> {
+        let low = other_end(sql, from)?;
+        let high = past(sql, low, "AND")?;
+        Some((from, low, high, other_end(sql, high)?))
+    };
+    let not_after = past(sql, end, "NOT");
+    let after = past(sql, not_after.unwrap_or(end), "BETWEEN").and_then(|at| past(sql, at, "SYMMETRIC"));
+    let (before_at, before) = word_before(sql, start);
+    let as_a_bound = || {
+        let symmetric_at = |at: usize| {
+            let (word_at, word) = word_before(sql, at);
+            (word.eq_ignore_ascii_case("SYMMETRIC") && word_before(sql, word_at).1.eq_ignore_ascii_case("BETWEEN")).then_some(at)
+        };
+        match before.eq_ignore_ascii_case("AND") {
+            true => side_start(sql, before_at).and_then(symmetric_at),
+            false => symmetric_at(start),
+        }
+    };
+    let range = match after {
+        Some(from) => Some((start, end, not_after.is_some(), symmetric(from)?)),
+        None => match as_a_bound() {
+            Some(from) => {
+                let between = word_before(sql, word_before(sql, from).0).0;
+                let (not_at, not) = word_before(sql, between);
+                let negated = not.eq_ignore_ascii_case("NOT");
+                let to = if negated { not_at } else { between };
+                Some((side_start(sql, to)?, to, negated, symmetric(from)?))
+            }
+            None => None,
+        },
+    };
+    if let Some((from, to, negated, (low, low_end, high, high_end))) = range {
+        let (value, low, high) = (sql[from..to].trim(), sql[low..low_end].trim(), sql[high..high_end].trim());
+        if own(value) {
+            return None;
+        }
+        let not = if negated { "NOT " } else { "" };
+        let written = format!(
+            "({not}(({value} >= {low} AND {value} <= {high}) OR ({value} >= {high} AND {value} <= {low})))"
+        );
+        return put(from, high_end, &written);
+    }
+    rows_spelled_out(sql, start, strength)
+}
+
+/// [`spelled_out`] of the row a cell of which starts at `at`.
+fn rows_spelled_out(sql: &str, at: usize, strength: Strength) -> Option<String> {
+    let open = enclosing(sql, at)?;
+    let (named, name) = word_before(sql, open);
+    let is_row = name.eq_ignore_ascii_case("ROW");
+    if !(is_row || name.is_empty() || is_one_of(name, NO_CALLS)) {
+        return None;
+    }
+    let start = if is_row { named } else { open };
+    let end = matching_close(sql, open)? + 1;
+    let row = cells(&sql[start..end])?;
+    let put = |from: usize, to: usize, text: &str| Some(format!("{}{text}{}", &sql[..from], &sql[to..]));
+    let row_at = |from: usize| -> Option<(Vec<&str>, usize)> {
+        let to = operand_end(sql, from)?;
+        Some((cells(&sql[from..to])?, to))
+    };
+    let after = sql[end..].trim_start();
+    if let Some(op) = COMPARES.iter().find(|op| after.starts_with(**op)) {
+        let (other, to) = row_at(sql.len() - after.len() + op.len())?;
+        return put(start, to, &cell_by_cell(&row, op, &other)?);
+    }
+    let not = past(sql, end, "NOT");
+    if let Some(from) = past(sql, not.unwrap_or(end), "IN") {
+        let list = sql.len() - sql[from..].trim_start().len();
+        if sql.as_bytes().get(list) != Some(&b'(') {
+            return None;
+        }
+        let close = matching_close(sql, list)?;
+        let inner = sql[list + 1..close].trim();
+        if starts_with_keyword(inner, "SELECT") || starts_with_keyword(inner, "WITH") {
+            let here = row.iter().position(|cell| cell.as_ptr() as usize + cell.len() > sql.as_ptr() as usize + at)?;
+            let strengths: Vec<Option<Strength>> = (0..row.len()).map(|k| (k == here).then_some(strength)).collect();
+            let keyed = keyed_row(&row, &strengths)?;
+            let word = if not.is_some() { "NOT IN" } else { "IN" };
+            return put(start, close + 1, &format!("({keyed}) {word} ({})", keyed_subquery(inner, &strengths)));
+        }
+        return put(start, close + 1, &any_of_rows(&row, inner, not.is_some())?);
+    }
+    let before = sql[..start].trim_end();
+    if let Some(op) = COMPARES.iter().find(|op| before.ends_with(**op)) {
+        let to = before.len() - op.len();
+        let from = side_start(sql, to)?;
+        return put(from, end, &cell_by_cell(&cells(&sql[from..to])?, op, &row)?);
+    }
+    // One of the rows of a list.
+    let list = enclosing(sql, start)?;
+    let (in_at, word) = word_before(sql, list);
+    if !word.eq_ignore_ascii_case("IN") {
+        return None;
+    }
+    let close = matching_close(sql, list)?;
+    let (not_at, not) = word_before(sql, in_at);
+    let negated = not.eq_ignore_ascii_case("NOT");
+    let to = if negated { not_at } else { in_at };
+    let from = side_start(sql, to)?;
+    put(from, close + 1, &any_of_rows(&cells(&sql[from..to])?, &sql[list + 1..close], negated)?)
+}
+
+/// `row [NOT] IN (list)`, each row of the list compared cell by cell.
+fn any_of_rows(row: &[&str], list: &str, negated: bool) -> Option<String> {
+    let each: Option<Vec<String>> = split_top_level(list, b',').into_iter().map(|other| cell_by_cell(row, "=", &cells(other)?)).collect();
+    Some(format!("({}({}))", if negated { "NOT " } else { "" }, each?.join(" OR ")))
+}
+
+/// The cells of a row, those with a collation in `strengths` as their keys, in
+/// a form the scan's reader leaves to the evaluator.
+fn keyed_row(row: &[&str], strengths: &[Option<Strength>]) -> Option<String> {
+    let cells: Option<Vec<String>> = row
+        .iter()
+        .zip(strengths)
+        .map(|(cell, strength)| match strength {
+            Some(strength) => Some(format!("CASE WHEN TRUE THEN {}({cell}) END", strength.function()?)),
+            None => Some(cell.to_string()),
+        })
+        .collect();
+    Some(cells?.join(", "))
+}
+
+/// Whether what stands at `from..to` is a whole item of the select list of the
+/// statement itself, which goes by the call's name.
+fn is_an_item(sql: &str, from: usize, to: usize) -> bool {
+    clause_at(sql, from).0 == "SELECT"
+        && enclosing(sql, from).is_none()
+        && (sql[..from].trim_end().ends_with(',') || word_before(sql, from).1.eq_ignore_ascii_case("SELECT"))
+        && (sql[to..].trim_start().starts_with(',') || past(sql, to, "FROM").is_some())
+}
+
 /// `sql` with the comparison that the text at `span`, which is under
 /// `strength`, stands in made of keys. `None` when it stands in none, and
 /// where `own` says that the other side is compared on its key as it is.
@@ -267,6 +665,14 @@ pub(crate) fn on_keys(sql: &str, span: Range<usize>, strength: Strength, own: &d
     let after = sql[end..].trim_start();
     if let Some(op) = COMPARES.iter().find(|op| after.starts_with(**op)) {
         let from = sql.len() - after.len() + op.len();
+        if let Some((of, to, selects)) = quantified(sql, from, strength) {
+            let written = format!("{value} {op} {of}");
+            // (No `CASE`, which would hold the subquery twice.)
+            return Some(match selects {
+                true => format!("{}{written}{}", &sql[..start], &sql[to..]),
+                false => replaced(sql, start..to, &written, false),
+            });
+        }
         let to = other_end(sql, from)?;
         let other = &sql[from..to];
         if own(other) {
@@ -286,6 +692,9 @@ pub(crate) fn on_keys(sql: &str, span: Range<usize>, strength: Strength, own: &d
     let negation = if not.is_some() { "NOT " } else { "" };
     for word in ["LIKE", "ILIKE"] {
         if let Some(from) = past(sql, from, word) {
+            if let Some((of, to, false)) = quantified(sql, from, strength) {
+                return Some(replaced(sql, start..to, &format!("{value} {negation}{word} {of}"), false));
+            }
             let to = other_end(sql, from)?;
             let written = format!("{value} {negation}{word} {}", key(&sql[from..to]));
             // (Its `ESCAPE` is of the condition.)
@@ -329,7 +738,7 @@ pub(crate) fn on_keys(sql: &str, span: Range<usize>, strength: Strength, own: &d
         if before[..to].ends_with(|c: char| "<>=!~@#&|?*/%^+-".contains(c)) {
             return None;
         }
-        let from = operand_start(sql, to)?;
+        let from = side_start(sql, to)?;
         let other = &sql[from..to];
         // (`SET a = …` compares nothing.)
         if *op == "=" && is_assigned(sql, from) || own(other) {
@@ -341,11 +750,38 @@ pub(crate) fn on_keys(sql: &str, span: Range<usize>, strength: Strength, own: &d
     if word.eq_ignore_ascii_case("CASE") {
         return simple_case(sql, start..end, value, &key);
     }
+    if word.eq_ignore_ascii_case("WHEN") && past(sql, end, "THEN").is_some() {
+        let operand = case_around(sql, start)? + "CASE".len();
+        let to = operand + find_keyword(&sql[operand..], "WHEN", 0)?;
+        let tested = sql[operand..to].trim();
+        // (A `CASE` of conditions compares nothing by itself.)
+        if tested.is_empty() || own(tested) {
+            return None;
+        }
+        return simple_case(sql, operand..to, format!(" {} ", key(tested)), &key);
+    }
+    if word.eq_ignore_ascii_case("FROM")
+        && let (distinct, true) = (word_before(sql, at), word_before(sql, at).1.eq_ignore_ascii_case("DISTINCT"))
+    {
+        let (mut is, mut word) = word_before(sql, distinct.0);
+        if word.eq_ignore_ascii_case("NOT") {
+            (is, word) = word_before(sql, is);
+        }
+        if !word.eq_ignore_ascii_case("IS") {
+            return None;
+        }
+        let from = side_start(sql, is)?;
+        let other = &sql[from..is];
+        if own(other) {
+            return None;
+        }
+        return Some(replaced(sql, from..end, &format!("{} {} {value}", key(other), sql[is..start].trim()), false));
+    }
     if is_one_of(word, &["LIKE", "ILIKE"]) {
         let (not_at, not) = word_before(sql, at);
         let negated = not.eq_ignore_ascii_case("NOT");
         let to = if negated { not_at } else { at };
-        let from = operand_start(sql, to)?;
+        let from = side_start(sql, to)?;
         let negation = if negated { "NOT " } else { "" };
         let written = format!("{} {negation}{} {value}", key(&sql[from..to]), word.to_ascii_uppercase());
         return Some(replaced(sql, from..end, &written, false));
@@ -353,21 +789,29 @@ pub(crate) fn on_keys(sql: &str, span: Range<usize>, strength: Strength, own: &d
     if let Some(written) = as_a_bound(sql, start, own, &key) {
         return Some(written);
     }
+    if !strength.orders_only()
+        && let Some(array) = array_around(sql, start)
+    {
+        return of_an_array(sql, array, strength, own, &key);
+    }
     // An item of a list.
     let open = enclosing(sql, start)?;
     let (at, word) = word_before(sql, open);
+    if is_one_of(word, &["ARRAY_POSITION", "ARRAY_POSITIONS"]) {
+        let close = matching_close(sql, open)?;
+        let args = split_top_level(&sql[open + 1..close], b',');
+        let [array, wanted, rest @ ..] = args.as_slice() else { return None };
+        let rest: String = rest.iter().map(|a| format!(", {a}")).collect();
+        let call = format!("{word}({}, {}{rest})", keys_of_array(array, strength), key(wanted));
+        return Some(format!("{}{call}{}", &sql[..at], &sql[close + 1..]));
+    }
     if word.eq_ignore_ascii_case("NULLIF") {
         let close = matching_close(sql, open)?;
         let [left, right] = split_top_level(&sql[open + 1..close], b',')[..] else { return None };
         if own(left) || own(right) {
             return None;
         }
-        // (A whole item goes by the call's name.)
-        let item = clause_at(sql, at).0 == "SELECT"
-            && enclosing(sql, at).is_none()
-            && (sql[..at].trim_end().ends_with(',') || word_before(sql, at).1.eq_ignore_ascii_case("SELECT"))
-            && (sql[close + 1..].trim_start().starts_with(',') || past(sql, close + 1, "FROM").is_some());
-        let named = if item { " AS nullif" } else { "" };
+        let named = if is_an_item(sql, at, close + 1) { " AS nullif" } else { "" };
         let written = format!("(CASE WHEN {} = {} THEN NULL ELSE {left} END){named}", key(left), key(right));
         return Some(format!("{}{written}{}", &sql[..at], &sql[close + 1..]));
     }
@@ -382,13 +826,67 @@ pub(crate) fn on_keys(sql: &str, span: Range<usize>, strength: Strength, own: &d
     let (not_at, not) = word_before(sql, at);
     let negated = not.eq_ignore_ascii_case("NOT");
     let to = if negated { not_at } else { at };
-    let from = operand_start(sql, to)?;
+    let from = side_start(sql, to)?;
     if own(&sql[from..to]) {
         return None;
     }
     let items: Vec<String> = split_top_level(list, b',').into_iter().map(key).collect();
     let written = format!("{} {}IN ({})", key(&sql[from..to]), if negated { "NOT " } else { "" }, items.join(", "));
     Some(replaced(sql, from..close + 1, &written, false))
+}
+
+/// The comparison of the array written out at `at`, one of whose elements is
+/// under `strength`: with a value (`x = ANY (ARRAY[…])`) or another array.
+fn of_an_array(
+    sql: &str,
+    at: usize,
+    strength: Strength,
+    own: &dyn Fn(&str) -> bool,
+    key: &dyn Fn(&str) -> String,
+) -> Option<String> {
+    const OPERATORS: [&str; 6] = ["@>", "<@", "&&", "<>", "!=", "="];
+    let end = operand_end(sql, at)?;
+    let array = keys_of_array(&sql[at..end], strength);
+    if let Some(open) = enclosing(sql, at)
+        && sql[..at].trim_end().len() == open + 1
+        && matching_close(sql, open) == Some(sql.len() - sql[end..].trim_start().len())
+        && let (word_at, word) = word_before(sql, open)
+        && is_one_of(word, &QUANTIFIERS)
+    {
+        let to = matching_close(sql, open)? + 1;
+        let before = sql[..word_at].trim_end();
+        let op_at = match COMPARES.iter().find(|op| before.ends_with(**op)) {
+            Some(op) => before.len() - op.len(),
+            None => {
+                let (like_at, like) = word_before(sql, word_at);
+                if !is_one_of(like, &["LIKE", "ILIKE"]) {
+                    return None;
+                }
+                let (not_at, not) = word_before(sql, like_at);
+                if not.eq_ignore_ascii_case("NOT") { not_at } else { like_at }
+            }
+        };
+        let from = side_start(sql, op_at)?;
+        if own(&sql[from..op_at]) {
+            return None;
+        }
+        let written = format!("{} {} {word} ({array})", key(&sql[from..op_at]), sql[op_at..word_at].trim());
+        return Some(replaced(sql, from..to, &written, false));
+    }
+    let after = sql[end..].trim_start();
+    if let Some(op) = OPERATORS.iter().find(|op| after.starts_with(**op)) {
+        let from = sql.len() - after.len() + op.len();
+        let to = other_end(sql, from)?;
+        return Some(replaced(sql, at..to, &format!("{array} {op} {}", keys_of_array(&sql[from..to], strength)), false));
+    }
+    let before = sql[..at].trim_end();
+    let op = OPERATORS.iter().find(|op| before.ends_with(**op))?;
+    let from = side_start(sql, before.len() - op.len())?;
+    if is_assigned(sql, from) {
+        return None;
+    }
+    let other = keys_of_array(&sql[from..before.len() - op.len()], strength);
+    Some(replaced(sql, from..end, &format!("{other} {op} {array}"), false))
 }
 
 /// Whether the name that starts at `at` is one a `SET` assigns to.
@@ -404,7 +902,7 @@ fn as_a_bound(sql: &str, start: usize, own: &dyn Fn(&str) -> bool, key: &dyn Fn(
     let (at, word) = word_before(sql, start);
     let low_at = match begins(word) {
         true => start,
-        false if word.eq_ignore_ascii_case("AND") => operand_start(sql, at).filter(|low| begins(word_before(sql, *low).1))?,
+        false if word.eq_ignore_ascii_case("AND") => side_start(sql, at).filter(|low| begins(word_before(sql, *low).1))?,
         false => return None,
     };
     let low_end = other_end(sql, low_at)?;
@@ -414,7 +912,7 @@ fn as_a_bound(sql: &str, start: usize, own: &dyn Fn(&str) -> bool, key: &dyn Fn(
     let (not_at, not) = word_before(sql, between);
     let negated = not.eq_ignore_ascii_case("NOT");
     let end = if negated { not_at } else { between };
-    let from = operand_start(sql, end)?;
+    let from = side_start(sql, end)?;
     let value = sql[from..end].trim();
     if own(value) {
         return None;
@@ -519,6 +1017,27 @@ fn items_of(sql: &str) -> Vec<(String, String)> {
     vec![(crate::core::sql_scan::bare_name(alias), crate::core::sql_scan::bare_name(table))]
 }
 
+/// [`items_of`] a statement and of each query in it.
+fn every_item_of(sql: &str) -> Vec<(String, String)> {
+    let bytes = sql.as_bytes();
+    let mut items = items_of(sql);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if bytes[i] == b'('
+            && starts_with_keyword(sql[i + 1..].trim_start(), "SELECT")
+            && let Some(close) = matching_close(sql, i)
+        {
+            items.extend(items_of(sql[i + 1..close].trim()));
+        }
+        i += 1;
+    }
+    items
+}
+
 /// `body`, the item of a correlated subquery, with each comparison of the
 /// outer `alias.column`, which is under `strength`, made of keys: its value
 /// is put in as text, which says no collation. One with a column of the
@@ -532,34 +1051,117 @@ pub(crate) fn outer_column_on_keys(
     outer: &[String],
     database: &Database,
 ) -> Option<String> {
-    let function = strength.function()?;
-    let items = items_of(body);
-    let own = |other: &str| match column_strength(other, &items, database) {
-        Some(strength) => strength.is_some(),
-        // A nested query's column, whose collation is not told here.
-        None => {
-            let of_outer = outer.iter().any(|a| {
-                other.trim().get(..a.len()).is_some_and(|q| q.eq_ignore_ascii_case(a)) && other.trim()[a.len()..].starts_with('.')
-            });
-            is_name(other) && !of_outer
-        }
+    let items: Vec<(String, String)> =
+        every_item_of(body).into_iter().filter(|(own, _)| !outer.iter().any(|a| a.eq_ignore_ascii_case(own))).collect();
+    // (A column whose collation is not told, a derived table's, is compared by
+    // its key too: that of a key is the key.)
+    let own = |other: &str| matches!(column_strength(other, &items, database), Some(Some(_)));
+    let of = |qualifier: &str, name: &str| {
+        (qualifier.eq_ignore_ascii_case(alias) && name.eq_ignore_ascii_case(column.trim_matches('"'))).then_some(strength)
     };
-    let mut text = body.to_string();
+    compared_on_keys(body, &of, &own)
+}
+
+/// `text` with each comparison of a column that `of` (its qualifier and its
+/// name) gives a collation made of keys, but for one with a value that `own`
+/// says is compared by its column's. `None` when there is none.
+fn compared_on_keys(text: &str, of: &dyn Fn(&str, &str) -> Option<Strength>, own: &dyn Fn(&str) -> bool) -> Option<String> {
+    let mut text = text.to_string();
     let mut changed = false;
     let mut from = 0usize;
     for _ in 0..MOST {
-        let Some(span) = next_reference(&text, from, alias, column) else { break };
+        let Some((span, qualifier, name)) = next_reference(&text, from) else { break };
         from = span.end;
-        if in_a_call(&text, span.start, function) {
+        let Some(strength) = of(&qualifier, &name) else { continue };
+        let Some(function) = strength.function() else { continue };
+        if in_a_call(&text, span.start, function) || in_a_call(&text, span.start, KEYS_OF_ARRAY) {
             continue;
         }
-        if let Some(next) = on_keys(&text, span, strength, &own) {
+        let spelled = if strength.orders_only() { None } else { spelled_out(&text, span.clone(), strength, own) };
+        let next = spelled.or_else(|| on_keys(&text, span, strength, own));
+        if let Some(next) = next {
             text = next;
             changed = true;
             from = 0;
         }
     }
     changed.then_some(text)
+}
+
+/// The columns whose values a write puts in as text of a row (`UPDATE …
+/// FROM`, `DELETE … USING`, `MERGE`), which says no collation.
+pub(crate) struct PutIn<'a> {
+    /// By alias: each column's name, and its nondeterministic collation.
+    values: Vec<(String, Vec<(String, Option<Strength>)>)>,
+    /// The tables read by their columns beside them, each by its alias.
+    tables: Vec<(String, String)>,
+    database: &'a Database,
+}
+
+impl<'a> PutIn<'a> {
+    /// `values` are relations by alias, each a table or a query in
+    /// parentheses, with the names its columns are given (`AS s (a, b)`).
+    /// `None` when no column of theirs has a nondeterministic collation.
+    pub fn of(values: &[(String, String, Vec<String>)], tables: Vec<(String, String)>, database: &'a Database) -> Option<Self> {
+        let columns = |relation: &str| -> Vec<(String, Option<Strength>)> {
+            if let Some(query) = relation.trim().strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+                let strengths = output_strengths(query.trim(), database);
+                let names = super::cte::output_names(query.trim());
+                return strengths
+                    .into_iter()
+                    .enumerate()
+                    .map(|(at, strength)| {
+                        let name = names.get(at).cloned().flatten().unwrap_or_default();
+                        (name.trim_matches('"').to_string(), strength)
+                    })
+                    .collect();
+            }
+            let Some(view) = database.schema_view(relation.trim().trim_matches('"')) else { return Vec::new() };
+            let fields = &view.schema().fields;
+            if !collation::any(fields) {
+                return Vec::new();
+            }
+            fields
+                .iter()
+                .filter(|f| !f.is_deleted && !super::nullable::is_hidden(&f.name))
+                .map(|f| (f.name.clone(), Some(collation::of(&f.name, fields)).filter(|s| !s.is_binary())))
+                .collect()
+        };
+        let values: Vec<(String, Vec<(String, Option<Strength>)>)> = values
+            .iter()
+            .map(|(alias, relation, names)| {
+                let mut columns = columns(relation);
+                for (column, name) in columns.iter_mut().zip(names) {
+                    column.0 = name.clone();
+                }
+                (alias.clone(), columns)
+            })
+            .collect();
+        let any = values.iter().any(|(_, columns)| columns.iter().any(|(_, strength)| strength.is_some()));
+        any.then_some(PutIn { values, tables, database })
+    }
+
+    /// `text`, a value the write computes, or with `condition` a condition of
+    /// it, with what it compares with those values made of keys.
+    pub fn on_keys(&self, text: &str, condition: bool) -> Option<String> {
+        const CLAUSE: &str = "WHERE ";
+        let of = |qualifier: &str, name: &str| {
+            // A name alone is a table's first.
+            if qualifier.is_empty() && column_strength(name, &self.tables, self.database).is_some() {
+                return None;
+            }
+            self.values
+                .iter()
+                .filter(|(alias, _)| qualifier.is_empty() || alias.eq_ignore_ascii_case(qualifier))
+                .find_map(|(_, columns)| columns.iter().find(|(column, _)| column.eq_ignore_ascii_case(name)))
+                .and_then(|(_, strength)| *strength)
+        };
+        let own = |other: &str| matches!(column_strength(other, &self.tables, self.database), Some(Some(_)));
+        if !condition {
+            return compared_on_keys(text, &of, &own);
+        }
+        compared_on_keys(&format!("{CLAUSE}{text}"), &of, &own).and_then(|t| t.strip_prefix(CLAUSE).map(str::to_string))
+    }
 }
 
 /// Whether `at` stands in the arguments of `function`.
@@ -574,31 +1176,47 @@ fn in_a_call(sql: &str, at: usize, function: &str) -> bool {
     false
 }
 
-/// The next `alias.column` from `from`, outside quotes.
-fn next_reference(sql: &str, from: usize, alias: &str, column: &str) -> Option<Range<usize>> {
+/// The next column from `from`: where it stands, its qualifier, empty for a
+/// name alone, and its name.
+fn next_reference(sql: &str, from: usize) -> Option<(Range<usize>, String, String)> {
     let bytes = sql.as_bytes();
+    let part = |at: usize| match bytes.get(at) {
+        Some(b'"') => crate::core::sql_scan::quoted_end(bytes, at, b'"'),
+        _ => at + bytes[at.min(bytes.len())..].iter().take_while(|b| is_identifier_byte(**b)).count(),
+    };
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'\'' {
-            i = skip_quoted(bytes, i)?.max(i + 1);
+        if bytes[i] != b'"'
+            && let Some(end) = skip_quoted(bytes, i)
+        {
+            i = end.max(i + 1);
             continue;
         }
-        if !is_identifier_byte(bytes[i]) {
+        if !(bytes[i] == b'"' || is_identifier_byte(bytes[i])) || i > 0 && bytes[i - 1] == b'.' {
             i += 1;
             continue;
         }
         let start = i;
-        while i < bytes.len() && (is_identifier_byte(bytes[i]) || bytes[i] == b'.') {
+        let mut parts = Vec::new();
+        loop {
+            let end = part(i);
+            if end == i {
+                break;
+            }
+            parts.push(crate::core::sql_scan::bare_name(&sql[i..end]));
+            i = end;
+            if bytes.get(i) != Some(&b'.') {
+                break;
+            }
             i += 1;
         }
-        if start >= from
-            && (start == 0 || bytes[start - 1] != b'"')
-            && let Some((a, c)) = sql[start..i].split_once('.')
-            && a.eq_ignore_ascii_case(alias)
-            && c.eq_ignore_ascii_case(column)
-        {
-            return Some(start..i);
+        i = i.max(start + 1);
+        // (`a.*`, and a call.)
+        if start < from || matches!(bytes.get(i), Some(b'(' | b'*')) {
+            continue;
         }
+        let Some(name) = parts.pop() else { continue };
+        return Some((start..i, parts.pop().unwrap_or_default(), name));
     }
     None
 }
@@ -610,10 +1228,15 @@ pub(crate) fn output_strengths(query: &str, database: &Database) -> Vec<Option<S
     let reads_one = super::row_version::relations_named(query)
         .iter()
         .any(|name| database.schema_view(name).is_some_and(|v| collation::any(&v.schema().fields)));
-    if !reads_one || ["UNION", "INTERSECT", "EXCEPT"].iter().any(|w| find_keyword(query, w, 0).is_some()) {
+    if !reads_one && !super::collated::may_compare(&[]) {
         return Vec::new();
     }
-    let strengths = collation::set_op_collations(&[query.to_string()], &fields).unwrap_or_default();
+    let strengths = match super::join::split_union(query) {
+        Some(Ok(parts)) => collation::set_op_collations(&parts.branches, &fields),
+        Some(Err(_)) => return Vec::new(),
+        None => collation::set_op_collations(&[query.to_string()], &fields),
+    };
+    let strengths = strengths.unwrap_or_default();
     if strengths.iter().any(Option::is_some) { strengths } else { Vec::new() }
 }
 
@@ -629,12 +1252,21 @@ pub(crate) fn in_on_keys(sql: &str, found: &super::subquery::InSubquery, databas
     if let Some((open, _)) = super::subquery::row_in_operand(sql, found) {
         let Some(close) = matching_close(sql, open) else { return Ok(None) };
         let cells = split_top_level(&sql[open + 1..close], b',');
-        if cells.iter().zip(&strengths).any(|(cell, strength)| strength.is_some() && !has_its_own(cell)) {
-            return Err("a row compared by IN with a subquery's column of a case-insensitive collation is not supported yet \
-                        where the row's own column has another; write it as EXISTS"
-                .to_string());
+        if !cells.iter().zip(&strengths).any(|(cell, strength)| strength.is_some() && !has_its_own(cell)) {
+            return Ok(None);
         }
-        return Ok(None);
+        // (Those the row's own columns have too: it is compared as a whole.)
+        let mut both = strengths.clone();
+        both.resize(cells.len(), None);
+        for (cell, strength) in cells.iter().zip(both.iter_mut()) {
+            match (column_strength(cell, &items, database).flatten(), *strength) {
+                (Some(own), Some(other)) if own != other => return Err(super::collated::undecided()),
+                (own, other) => *strength = own.or(other),
+            }
+        }
+        let Some(keyed) = keyed_row(&cells, &both) else { return Ok(None) };
+        let inner = keyed_subquery(&found.inner_sql, &both);
+        return Ok(Some(format!("{}{keyed}{}({inner}){}", &sql[..open + 1], &sql[close..found.start], &sql[found.end..])));
     }
     let to = match found.negated_start {
         Some(not) => not,
@@ -736,6 +1368,16 @@ pub(crate) fn joined_sides(sides: [&str; 2], strength_of: &dyn Fn(&str) -> Optio
 /// an `ORDER BY` or a `GROUP BY` has written through the keys. `Err` where one
 /// stands in anything else; `None` when there is none.
 pub(crate) fn given(sql: &str) -> Result<Option<String>, String> {
+    written_through(sql, false)
+}
+
+/// [`given`] of a query another one reads (a view's, a `CREATE TABLE AS`'s):
+/// its columns keep the collation.
+pub(crate) fn given_in_a_query(query: &str) -> Result<Option<String>, String> {
+    written_through(query, true)
+}
+
+fn written_through(sql: &str, is_read: bool) -> Result<Option<String>, String> {
     let head = sql.trim_start();
     if !contains_ignore_ascii_case(sql, b"collate")
         // (The SQL Server and MySQL front ends write their own.)
@@ -751,13 +1393,125 @@ pub(crate) fn given(sql: &str) -> Result<Option<String>, String> {
         let from = operand_start(&text, at).ok_or_else(refused)?;
         let to = text[..at].trim_end().len();
         let bare = format!("{}{}", &text[..to], &text[name_end..]);
-        text = match on_keys(&bare, from..to, strength, &|_| false) {
-            Some(next) => next,
-            None => listed(&text, &bare, from..to, at..name_end, strength).ok_or_else(refused)?,
+        let within = |call: &str| in_a_call(&bare, from, call);
+        text = if strength.function().is_some_and(within) || within(KEYS_OF_ARRAY) {
+            bare
+        } else if let Some(next) = aggregated(&bare, from..to, strength, is_read) {
+            next.ok_or_else(refused)?
+        } else if let Some(next) = spelled_out(&text, from..name_end, strength, &|_| false) {
+            // (With the `COLLATE` where it was.)
+            next
+        } else if let Some(next) = on_keys(&bare, from..to, strength, &|_| false) {
+            next
+        } else if let Some(next) = column_given(&bare, from..to, strength, is_read) {
+            next
+        } else if let Some(next) = listed(&text, &bare, from..to, at..name_end, strength) {
+            next
+        } else if ["__rdb_ci_spell", "__rdb_ci_greatest", "__rdb_ci_least"].into_iter().any(within) {
+            bare
+        } else {
+            return Err(refused());
         };
         changed = true;
     }
     Ok(changed.then_some(text))
+}
+
+/// `sql` with the value at `span`, an aggregate's argument, under `strength`
+/// (`collated::given_text`), and what the aggregate gives where that is a text
+/// of it (`max`). `None` for no aggregate's, `Some(None)` where it cannot be.
+fn aggregated(sql: &str, span: Range<usize>, strength: Strength, is_read: bool) -> Option<Option<String>> {
+    let span = whole_within(sql, span, &["min", "max"])?;
+    let open = enclosing(sql, span.start)?;
+    let (named, name) = word_before(sql, open);
+    if !is_one_of(name, AGGREGATES) {
+        return None;
+    }
+    let before = sql[open + 1..span.start].trim();
+    if !(before.is_empty() || before.eq_ignore_ascii_case("DISTINCT") || before.ends_with(',') && find_keyword(before, "ORDER", 0).is_none()) {
+        return None;
+    }
+    let close = matching_close(sql, open)?;
+    let mut after = close + 1;
+    if let Some(filter) = past(sql, after, "FILTER") {
+        after = matching_close(sql, sql.len() - sql[filter..].trim_start().len())? + 1;
+    }
+    if past(sql, after, "OVER").is_some() {
+        return Some(None);
+    }
+    let value = super::collated::given_text(&sql[span.clone()], strength)?;
+    let marked = format!("{}{value}{}", &sql[..span.start], &sql[span.end..]);
+    if !is_one_of(name, &["min", "max"]) {
+        return Some(Some(marked));
+    }
+    let call = named..close + 1 + marked.len() - sql.len();
+    if let Some(next) = on_keys(&marked, call.clone(), strength, &|_| false) {
+        return Some(Some(next));
+    }
+    if matches!(clause_at(&marked, call.start).0, "ORDER" | "GROUP" | "PARTITION") {
+        return Some(listed(&marked, &marked, call.clone(), call.end..call.end, strength));
+    }
+    let is_an_item = clause_at(&marked, call.start) == ("SELECT", false);
+    if is_an_item && let Some(next) = column_given(&marked, call.clone(), strength, is_read) {
+        return Some(Some(next));
+    }
+    // (Of the statement's own list, which nothing reads.)
+    let shown = is_an_item && !is_read && enclosing(&marked, call.start).is_none();
+    let compared = ["DISTINCT", "UNION", "INTERSECT", "EXCEPT"].iter().any(|w| find_keyword(&marked, w, 0).is_some());
+    Some((shown && !compared).then_some(marked))
+}
+
+/// `sql` with the value at `span`, a whole column of a query that another
+/// reads (a derived table, a `WITH` item, a subquery, a branch of a set
+/// operation, with `is_read` the outermost too), under `strength`.
+fn column_given(sql: &str, span: Range<usize>, strength: Strength, is_read: bool) -> Option<String> {
+    let span = whole(sql, span)?;
+    let (from, to) = match enclosing(sql, span.start) {
+        Some(open) => (open + 1, matching_close(sql, open)?),
+        None => (0, sql.len()),
+    };
+    let query = &sql[from..to];
+    if !["SELECT", "WITH"].iter().any(|w| starts_with_keyword(query.trim_start(), w)) || clause_at(sql, span.start) != ("SELECT", false) {
+        return None;
+    }
+    let has = |words: &[&str]| words.iter().any(|w| find_keyword(query, w, 0).is_some());
+    let combined = has(&SET_OPERATIONS);
+    if from == 0 && !is_read && !combined || has(&["DISTINCT", "GROUP"]) {
+        return None;
+    }
+    let (before, after) = (sql[from..span.start].trim_end(), sql[span.end..to].trim_start());
+    let named = starts_with_keyword(after, "AS");
+    let ends = after.is_empty()
+        || after.starts_with([',', ';'])
+        || named
+        || ["FROM", "WHERE", "ORDER", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT"].iter().any(|w| starts_with_keyword(after, w));
+    if !ends || !(before.ends_with(',') || word_before(sql, span.start).1.eq_ignore_ascii_case("SELECT")) {
+        return None;
+    }
+    let value = &sql[span.clone()];
+    let label = super::join::pg_column_name(value);
+    if !combined && is_sorted_by(query, span.start - from, if named { after["AS".len()..].trim_start() } else { &label }) {
+        return None;
+    }
+    let given = super::collated::given_text(value, strength)?;
+    let name = if named { String::new() } else { format!(" AS {}", collation::ident(&label)) };
+    Some(format!("{}{given}{name}{}", &sql[..span.start], &sql[span.end..]))
+}
+
+/// Whether the `ORDER BY` of `query` may sort by the item of its list at `at`,
+/// by its number or by the name that `named` starts with.
+fn is_sorted_by(query: &str, at: usize, named: &str) -> bool {
+    let Some(by) = find_keyword(query, "ORDER", 0).and_then(|o| past(query, o + "ORDER".len(), "BY")) else { return false };
+    let Some(list) = find_keyword(query, "SELECT", 0).map(|s| s + "SELECT".len()).filter(|s| *s <= at) else { return true };
+    let number = split_top_level(&query[list..at], b',').len();
+    let name = match named.strip_prefix('"') {
+        Some(rest) => rest.split('"').next().unwrap_or(rest),
+        None => &named[..named.bytes().take_while(|b| is_identifier_byte(*b)).count()],
+    };
+    split_top_level(&query[by..], b',').iter().any(|term| {
+        let word = term.split_whitespace().next().unwrap_or("");
+        word.trim_matches('"').eq_ignore_ascii_case(name) || word.parse::<usize>().is_ok_and(|n| n == number)
+    })
 }
 
 /// `bare`, which is `sql` without the `COLLATE` at `named` over the value at
@@ -840,7 +1594,7 @@ fn is_only_stored(sql: &str, span: &Range<usize>) -> bool {
         // (Of a row of one value, the row.)
         ("VALUES", None) => writes && sql[span.start..].starts_with('(') && is_a_row(span.start) && ends(&["ON", "RETURNING", "WHEN"]),
         ("SELECT", None) => {
-            (inserts || starts_with_keyword(sql.trim_start(), "SELECT"))
+            (inserts || ["SELECT", "WITH"].iter().any(|w| starts_with_keyword(sql.trim_start(), w)))
                 && ends(&["FROM", "AS", "WHERE", "LIMIT"])
                 && (before.ends_with(',') || word_before(sql, span.start).1.eq_ignore_ascii_case("SELECT"))
                 && !["DISTINCT", "GROUP", "ORDER", "UNION", "INTERSECT", "EXCEPT"].iter().any(|w| find_keyword(sql, w, 0).is_some())
@@ -897,9 +1651,48 @@ mod tests {
         for sql in ["SELECT id FROM p WHERE t COLLATE \"C\" = 'a'", "SELECT 'x COLLATE rdb_ci'", "CREATE TABLE x (t TEXT COLLATE rdb_ci)"] {
             assert_eq!(given(sql), Ok(None), "{sql}");
         }
-        for sql in ["SELECT DISTINCT t COLLATE rdb_ci FROM p", "SELECT strpos(t COLLATE rdb_ci, 'A') FROM p"] {
+        for sql in ["SELECT DISTINCT t COLLATE rdb_ci FROM p", "SELECT max(t COLLATE rdb_ci) OVER () FROM p"] {
             assert!(given(sql).is_err(), "{sql}");
         }
+    }
+
+    #[test]
+    fn a_text_keeps_the_collation_it_is_given() {
+        for (sql, expected) in [
+            ("SELECT max(t COLLATE rdb_ci) FROM p", "SELECT max(__rdb_ci_text(t)) FROM p"),
+            ("SELECT count(DISTINCT t COLLATE rdb_ci_ai) FROM p", "SELECT count(DISTINCT __rdb_ci_ai_text(t)) FROM p"),
+            (
+                "SELECT string_agg(t, ',' ORDER BY t COLLATE rdb_ci) FROM p",
+                "SELECT string_agg(t, ',' ORDER BY __rdb_ci_key(t)) FROM p",
+            ),
+            (
+                "SELECT id FROM (SELECT id, t COLLATE rdb_ci AS v FROM p) q WHERE v = 'a'",
+                "SELECT id FROM (SELECT id, __rdb_ci_text(t) AS v FROM p) q WHERE v = 'a'",
+            ),
+            (
+                "WITH q AS (SELECT t COLLATE rdb_ci FROM p) SELECT t FROM q",
+                "WITH q AS (SELECT __rdb_ci_text(t) AS t FROM p) SELECT t FROM q",
+            ),
+            (
+                "SELECT t COLLATE rdb_ci FROM p UNION SELECT t FROM p",
+                "SELECT __rdb_ci_text(t) AS t FROM p UNION SELECT t FROM p",
+            ),
+        ] {
+            assert_eq!(given(sql).as_ref().map(|t| t.as_deref()), Ok(Some(expected)), "{sql}");
+        }
+        assert_eq!(
+            given_in_a_query("SELECT id, t COLLATE rdb_ci AS v FROM p ORDER BY id"),
+            Ok(Some("SELECT id, __rdb_ci_text(t) AS v FROM p ORDER BY id".to_string()))
+        );
+        assert!(given_in_a_query("SELECT id, t COLLATE rdb_ci AS v FROM p ORDER BY 2").is_err());
+        assert_eq!(
+            given("SELECT id FROM p GROUP BY id HAVING max(t COLLATE rdb_ci) = 'a'"),
+            Ok(Some(
+                "SELECT id FROM p GROUP BY id HAVING CASE WHEN (__rdb_ci_key(max(__rdb_ci_text(t))) = __rdb_ci_key('a')) THEN TRUE \
+                 WHEN NOT (__rdb_ci_key(max(__rdb_ci_text(t))) = __rdb_ci_key('a')) THEN FALSE END = TRUE"
+                    .to_string()
+            ))
+        );
     }
 
     #[test]

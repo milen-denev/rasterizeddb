@@ -1,0 +1,162 @@
+//! Collations in subqueries, joins, calls and joined writes, upserts, queries
+//! that write in a branch, and cursors, each with PostgreSQL 18's answer.
+//! Driven as a client drives it.
+
+use rclite::Arc;
+
+use super::feature_round_tests::{db, ok, q};
+use super::owner_tests::{Session, session};
+use crate::core::database::Database;
+
+/// The rows of `sql`, each as its cells with commas between, or `!` and the
+/// code it fails with.
+async fn answer(db: &Arc<Database>, s: &mut Session, sql: &str) -> Vec<String> {
+    match q(db, s, sql).await {
+        Ok(rows) => rows
+            .iter()
+            .map(|r| r.iter().map(|c| c.clone().unwrap_or_else(|| "NULL".into())).collect::<Vec<_>>().join(","))
+            .collect(),
+        Err(e) => vec![format!("!{}", e.split('\0').find_map(|f| f.strip_prefix('C')).unwrap_or(""))],
+    }
+}
+
+/// Runs each statement in turn: `!` before one that has to run, and beside
+/// any other PostgreSQL's rows. Says every one that differs.
+async fn agree(cases: &[(&str, &[&str])]) {
+    let db = db().await;
+    let mut s = session(&db);
+    let mut wrong = Vec::new();
+    for (sql, expected) in cases {
+        if let Some(sql) = sql.strip_prefix('!') {
+            ok(&db, &mut s, sql).await;
+            continue;
+        }
+        let given = answer(&db, &mut s, sql).await;
+        if given != *expected {
+            wrong.push(format!("{sql}\n  PostgreSQL {expected:?}\n  here       {given:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A case-insensitive outer column in a correlated subquery compares without
+/// case wherever it stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_outer_column_compares_under_its_collation() {
+    agree(&[
+        ("!create table o (id int primary key, n text collate rdb_ci)", &[]),
+        ("!create table b (id int primary key, t text, arr text[], n text collate rdb_ci)", &[]),
+        ("!insert into o values (1,'Bob'),(2,'ann'),(3,null),(4,'zed')", &[]),
+        ("!insert into b values (1,'BOB',array['bOb','x'],'bob'),(2,'Ann',array['ANN','ZED'],'ANN'),(3,'q',null,'Zed'),(4,'zed',array[null,'zeD'],null)", &[]),
+        ("!create table w1 (id int primary key, n text collate rdb_ci, k int)", &[]),
+        ("!insert into w1 values (1,'B',1),(2,'a',1),(3,'b',1),(4,'A',2),(5,null,2),(6,'C',2)", &[]),
+        ("select o.id, (select string_agg(b.id::text, ',' order by b.id) from b where o.n = any(b.arr)) from o order by 1", &["1,1", "2,2", "3,NULL", "4,2,4"]),
+        ("select o.id, (select string_agg(b.id::text, ',' order by b.id) from b where o.n <> all(b.arr)) from o order by 1", &["1,2", "2,1", "3,NULL", "4,1"]),
+        ("select o.id from o where exists (select 1 from b where o.n = any(b.arr) and b.id > 1) order by 1", &["2", "4"]),
+        ("select o.id, (select count(*) from b where b.t = any(array[o.n, 'Q'])) from o order by 1", &["1,2", "2,2", "3,1", "4,2"]),
+        ("select o.id, (select string_agg(b.id::text, ',' order by b.id) from b where nullif(b.t, o.n) is null) from o order by 1", &["1,1", "2,2", "3,NULL", "4,4"]),
+        ("select o.id, (select string_agg(b.id::text, ',' order by b.id) from b where nullif(o.n, b.t) is null) from o order by 1", &["1,1", "2,2", "3,1,2,3,4", "4,4"]),
+        ("select o.id, (select string_agg(b.id::text, ',' order by b.id) from b where b.t between o.n and 'zz') from o order by 1", &["1,1,3,4", "2,1,2,3,4", "3,NULL", "4,4"]),
+        ("select o.id, (select string_agg(b.id::text, ',' order by b.id) from b where b.t between symmetric o.n and 'cc') from o order by 1", &["1,1", "2,1,2", "3,NULL", "4,3,4"]),
+        ("select o.id, (select string_agg(b.id::text, ',' order by b.id) from b where b.t not between symmetric 'cc' and o.n) from o order by 1", &["1,2,3,4", "2,3,4", "3,NULL", "4,1,2"]),
+        ("select o.id, (select string_agg(b.id::text, ',' order by b.id) from b where o.n between b.t and 'ZZ') from o order by 1", &["1,1,2", "2,2", "3,NULL", "4,1,2,3,4"]),
+        ("select o.id, (select string_agg(b.id::text, ',' order by b.id) from b where (o.n, 1) = (b.t, 1)) from o order by 1", &["1,1", "2,2", "3,NULL", "4,4"]),
+        ("select o.id, (select string_agg(b.id::text, ',' order by b.id) from b where o.n > any(b.arr)) from o order by 1", &["1,2", "2,NULL", "3,NULL", "4,1,2"]),
+        ("select o.id, (select string_agg(b.id::text, ',' order by b.id) from b where not (o.n = any(b.arr))) from o order by 1", &["1,2", "2,1", "3,NULL", "4,1"]),
+        ("select o.id, (select string_agg(b.id::text, ',' order by b.id) from b where greatest(o.n, b.t) = 'BOB') from o order by 1", &["1,1,2", "2,1", "3,1", "4,NULL"]),
+        ("select o.id, (select string_agg(b.id::text, ',' order by b.id) from b where b.n = any(array[o.n])) from o order by 1", &["1,1", "2,2", "3,NULL", "4,3"]),
+        ("select o.id, (select string_agg(b.id::text, ',' order by b.id) from b where o.n = any('{BOB,ANN}')) from o order by 1", &["1,1,2,3,4", "2,1,2,3,4", "3,NULL", "4,NULL"]),
+        ("select o.id, (select string_agg((o.n = any(b.arr))::text, ',' order by b.id) from b) from o order by 1", &["1,true,false", "2,false,true", "3,NULL", "4,false,true,true"]),
+        ("select o.id, (select string_agg(coalesce(nullif(b.t, o.n), '-'), ',' order by b.id) from b) from o order by 1", &["1,-,Ann,q,zed", "2,BOB,-,q,zed", "3,BOB,Ann,q,zed", "4,BOB,Ann,q,-"]),
+        ("select o.id, x.id from o cross join lateral (select b.id from b where o.n = any(b.arr)) x order by 1, 2", &["1,1", "2,2", "4,2", "4,4"]),
+        ("select o.id, x.id from o left join lateral (select b.id from b where b.t between symmetric o.n and 'cc' order by b.id limit 1) x on true order by 1, 2", &["1,1", "2,1", "3,NULL", "4,3"]),
+        ("select o.id, (select array_agg(b.id order by b.id) from b where o.n like any(array['b%', 'AN%'])) from o order by 1", &["1,{1,2,3,4}", "2,{1,2,3,4}", "3,NULL", "4,NULL"]),
+        ("select o.id, (select string_agg(b.id::text, ',' order by b.id) from b where o.n = any(string_to_array('BOB,ann', ','))) from o order by 1", &["1,1,2,3,4", "2,1,2,3,4", "3,NULL", "4,NULL"]),
+        ("select o.id, (select string_agg(b.id::text, ',' order by b.id) from b where o.n = any(array(select b2.t from b b2))) from o order by 1", &["1,1,2,3,4", "2,1,2,3,4", "3,NULL", "4,1,2,3,4"]),
+        ("select o.id, (select string_agg(b.id::text, ',' order by b.id) from b where b.arr @> array[o.n]) from o order by 1", &["1,1", "2,2", "3,NULL", "4,2,4"]),
+        ("select o.id, (select string_agg(b.id::text, ',' order by b.id) from b where position(o.n in b.t) > 0) from o order by 1", &["1,1", "2,2", "3,NULL", "4,4"]),
+        ("select o.id, (select string_agg(b.id::text, ',' order by b.id) from b where b.t = any(array[lower(o.n)])) from o order by 1", &["1,1", "2,2", "3,NULL", "4,4"]),
+    ])
+    .await;
+}
+
+/// Joins of such a column and a binary one, rows, a `COLLATE` in a call, a
+/// derived table and a view, texts made of such a column, and joined writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_collation_is_kept_through_joins_calls_and_writes() {
+    agree(&[
+        ("!create table o (id int primary key, n text collate rdb_ci)", &[]),
+        ("!create table b (id int primary key, t text, arr text[], n text collate rdb_ci)", &[]),
+        ("!insert into o values (1,'Bob'),(2,'ann'),(3,null),(4,'zed')", &[]),
+        ("!insert into b values (1,'BOB',array['bOb','x'],'bob'),(2,'Ann',array['ANN','ZED'],'ANN'),(3,'q',null,'Zed'),(4,'zed',array[null,'zeD'],null)", &[]),
+        ("!create table w1 (id int primary key, n text collate rdb_ci, k int)", &[]),
+        ("!insert into w1 values (1,'B',1),(2,'a',1),(3,'b',1),(4,'A',2),(5,null,2),(6,'C',2)", &[]),
+        ("select o.id from o where (n, id) in (select t, id from b) order by 1", &["1", "2", "4"]),
+        ("select b.id from b where (t, id) in (select n, id from o) order by 1", &["1", "2", "4"]),
+        ("select b.id from b where (t, id) not in (select n, id from o where n is not null) order by 1", &["3"]),
+        ("select b.id from b where (t, n) in (select n, n from o) order by 1", &["1", "2"]),
+        ("select b.id from b where row(t, id) in (select n, id from o) order by 1", &["1", "2", "4"]),
+        ("select o.id, b.id from o join b on o.n = any(b.arr) order by 1,2", &["1,1", "2,2", "4,2", "4,4"]),
+        ("select x.id, y.id from (select id, n from o) x join b y on x.n = y.t order by 1,2", &["1,1", "2,2", "4,4"]),
+        ("with x as (select id, n from o) select x.id, y.id from x join b y on x.n = y.t order by 1,2", &["1,1", "2,2", "4,4"]),
+        ("select x.id, y.id from (select id, n from o) x join (select id, t from b) y on x.n = y.t order by 1,2", &["1,1", "2,2", "4,4"]),
+        ("select o.id, y.id, n from o join (select id, t as n from b) y using (n) order by 1,2", &["1,1,Bob", "2,2,ann", "4,4,zed"]),
+        ("with y(id2, n) as (select id, t from b) select id, id2, n from o natural join y order by 1,2", &["1,1,Bob", "2,2,ann", "4,4,zed"]),
+        ("select o.id, y.id2, n from o left join (select id as id2, t as n from b) y using (n) order by 1,2", &["1,1,Bob", "2,2,ann", "3,NULL,NULL", "4,4,zed"]),
+        ("select o.id, y.id2, n from o full join (select id as id2, t as n from b) y using (n) order by 1,2", &["1,1,Bob", "2,2,ann", "3,NULL,NULL", "4,4,zed", "NULL,3,q"]),
+        ("select max(t collate rdb_ci) from b", &["zed"]),
+        ("select upper(t collate rdb_ci) = 'bob' from b order by id", &["t", "f", "f", "f"]),
+        ("select v from (select t collate rdb_ci as v from b) q where v = 'bob'", &["BOB"]),
+        ("with q as (select t collate rdb_ci as v from b) select v from q where v = 'bob'", &["BOB"]),
+        ("!create view vc as select id, t collate rdb_ci as v from b", &[]),
+        ("select id from vc where v = 'bob'", &["1"]),
+        ("!create view vd as select id from b where t collate rdb_ci = 'bob'", &[]),
+        ("select * from vd", &["1"]),
+        ("select b.id from b, o where b.t = o.n and b.id = o.id order by 1", &["1", "2", "4"]),
+        ("select x.id, y.id from b y join (select id, n from o) x on x.n = y.t and x.id = y.id order by 1,2", &["1,1", "2,2", "4,4"]),
+        ("select strpos(t collate rdb_ci, 'O') from b order by id", &["2", "0", "0", "0"]),
+        ("select replace(t collate rdb_ci, 'O', '0') from b order by id", &["B0B", "Ann", "q", "zed"]),
+        ("select id, count(*) over (partition by t collate rdb_ci) from b order by 1", &["1,1", "2,1", "3,1", "4,1"]),
+        ("select string_agg(t, ',' order by t collate rdb_ci) from b", &["Ann,BOB,q,zed"]),
+        ("!create table ct as select id, t collate rdb_ci as v from b", &[]),
+        ("select id from ct where v = 'bob'", &["1"]),
+        ("!drop view if exists vc, vd", &[]),
+        ("select o.id, b.id from o, b where o.n = b.t order by 1,2", &["1,1", "2,2", "4,4"]),
+        ("select o.id, b.id from o, (select id, t from b) b where o.n = b.t order by 1,2", &["1,1", "2,2", "4,4"]),
+        ("select o.id, b.id from o join (select id, t from b) b on o.n = b.t order by 1,2", &["1,1", "2,2", "4,4"]),
+        ("select * from (select o.id, b.id as oid from o join b on o.n = b.t) q order by 1,2", &["1,1", "2,2", "4,4"]),
+        ("select o.id, b.id from o join b on o.id > 0 and o.n = b.t order by 1,2", &["1,1", "2,2", "4,4"]),
+        ("select o.id, b.id from o left join (select id, t from b) b on b.id > 0 and lower(o.n) = b.t order by 1,2", &["1,1", "2,2", "3,NULL", "4,4"]),
+        ("select lower(max(n||'')), lower(min(n||'')), count(distinct n||'') from w1", &["c,a,3"]),
+        ("select lower(max(w1.n||'')), lower(min(w1.n||'')), count(distinct w1.n||'') from w1 join o on o.id >= w1.id", &["b,a,2"]),
+        ("select lower(v) from (select n||'' as v from w1 order by 1) q", &["a", "a", "b", "b", "c", "NULL"]),
+        ("select lower(v) from (select distinct n||'' as v from w1 order by 1) q", &["a", "b", "c", "NULL"]),
+        ("select k, lower(max(n||'')) from w1 group by k order by 1", &["1,b", "2,c"]),
+        ("select v from (select id, n||'' as v from w1) q where v = 'A' order by id", &["a", "A"]),
+        ("select lower(v) from (select n||'' as v from w1 union select 'c' order by 1) q", &["a", "b", "c", "NULL"]),
+        ("select k from w1 group by k having max(n||'') = 'b'", &["1"]),
+        ("!create table w2 as select id, n||'' as v from w1", &[]),
+        ("select count(*) from w2 where v = 'a'", &["2"]),
+        ("!drop table w2", &[]),
+        ("select id from w1 order by n||'', id", &["2", "4", "1", "3", "6", "5"]),
+        ("select lower(n) from (select n from w1 union all select n from w1 where id < 0 order by n) q", &["a", "a", "b", "b", "c", "NULL"]),
+        ("select id from w1 order by upper(n) desc nulls last, id", &["6", "1", "3", "2", "4", "5"]),
+        ("select w1.id from w1 join o on o.id = 1 order by w1.n||'', w1.id", &["2", "4", "1", "3", "6", "5"]),
+        ("select w1.id, w1.n||'' as z from w1 join o on o.id = 1 order by z, w1.id", &["2,a", "4,A", "1,B", "3,b", "6,C", "5,NULL"]),
+        ("select id, rank() over (order by n) from w1 order by 1", &["1,3", "2,1", "3,3", "4,1", "5,6", "6,5"]),
+        ("select k, string_agg(n, ',' order by n, id) from w1 group by k order by 1", &["1,a,B,b", "2,A,C"]),
+        ("select k, string_agg(n, ',' order by n||'', id) from w1 group by k order by 1", &["1,a,B,b", "2,A,C"]),
+        ("select max(w1.n||'') from w1 join o on o.id = 1", &["C"]),
+        ("!create table wt (id int primary key, t text, r text)", &[]),
+        ("!insert into wt values (1,'BOB',null),(2,'Ann',null),(3,'q',null),(4,'zed',null)", &[]),
+        ("!update wt set r = o.n from o where wt.t = o.n", &[]),
+        ("select * from wt order by id", &["1,BOB,Bob", "2,Ann,ann", "3,q,NULL", "4,zed,zed"]),
+        ("!update wt set r = case when wt.t = o.n then 'same' else 'other' end from o where wt.id = o.id and o.id < 3", &[]),
+        ("select * from wt order by id", &["1,BOB,same", "2,Ann,same", "3,q,NULL", "4,zed,zed"]),
+        ("!merge into wt using o on wt.t = o.n when matched and o.n = 'BOB' then update set r = nullif(o.n, 'bob') when matched then update set r = 'm' when not matched then insert values (o.id + 10, o.n, 'new')", &[]),
+        ("select * from wt order by id", &["1,BOB,NULL", "2,Ann,m", "3,q,NULL", "4,zed,m", "13,NULL,new"]),
+        ("!delete from wt using o where wt.t = o.n and o.id > 1", &[]),
+        ("select * from wt order by id", &["1,BOB,NULL", "3,q,NULL", "13,NULL,new"]),
+    ])
+    .await;
+}

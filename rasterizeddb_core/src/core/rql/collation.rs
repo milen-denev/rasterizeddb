@@ -908,7 +908,14 @@ pub fn plan_single(
             continue;
         }
         let Some(column) = ci(&term.token) else {
-            out.push(term);
+            // A text made of such a column sorts by its key too.
+            let made = term.token.contains(['(', '|']) && !distinct && !grouped;
+            let strength = if made { crate::core::rql::collated::strength_of_text(&term.token, fields) } else { None };
+            let token = match strength.and_then(Strength::function) {
+                Some(function) => format!("{function}({})", term.token),
+                None => term.token.clone(),
+            };
+            out.push(crate::core::rql::order_by::SortTerm { token, ..term });
             continue;
         };
         if distinct {
@@ -1111,7 +1118,7 @@ pub fn refuse_in_having(having: &str, fields: &[SchemaField]) -> Result<(), Stri
 /// other DISTINCT aggregates keep one value per key.
 pub fn mark_aggregates(items: &mut [crate::core::rql::aggregate::SelectItem], fields: &[SchemaField]) {
     use crate::core::rql::aggregate::{AggCall, SelectItem};
-    if !any_order(fields) {
+    if !any_order(fields) && !crate::core::rql::collated::may_compare(fields) {
         return;
     }
     // By the order: `min`/`max` of a `uuid` in SQL Server's order pick by
@@ -1658,11 +1665,18 @@ pub fn set_op_collations(
         let mut position = 0usize;
         for item in crate::core::sql_scan::split_top_level(list, b',').iter() {
             let item = item.trim();
-            let expr = match crate::core::rql::join::find_keyword(&item.to_ascii_uppercase(), "AS", 0) {
+            let whole = match crate::core::rql::join::find_keyword(&item.to_ascii_uppercase(), "AS", 0) {
                 Some(a) => item[..a].trim(),
                 None => item,
             };
-            let expr = expr.split_whitespace().next().unwrap_or(expr);
+            let expr = whole.split_whitespace().next().unwrap_or(whole);
+            // A text made of a column, or given a collation by the statement.
+            let made = || match relations.as_slice() {
+                [(_, alias, fields)] if whole.contains(['(', '|']) => {
+                    crate::core::rql::collated::strength_of_text(&crate::core::sql_scan::strip_qualifiers(whole, &[alias.as_str()]), fields)
+                }
+                _ => crate::core::rql::collated::strength_given(whole),
+            };
             // A `*` is its relations' columns, each at its own position, as
             // the star expands: refused before ("UNION, INTERSECT or EXCEPT
             // of * over a column with a case-insensitive collation is not
@@ -1717,6 +1731,7 @@ pub fn set_op_collations(
                             .map(|f| of(&f.name, fields))
                     })
                     .filter(|s| !s.is_binary())
+                    .or_else(made)
                 }]
             };
             for strength in strengths {

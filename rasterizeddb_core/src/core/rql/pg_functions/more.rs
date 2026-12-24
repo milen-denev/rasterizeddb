@@ -153,6 +153,9 @@ pub static MORE: &[More] = &[
     f("UNISTR", (1, 1), text_, |a| unistr(&text_of(&a[0])).map(text_value)),
     nullable("__RDB_CI_SPELL", (3, 3), text_, spelled_as),
     f("__RDB_CI_KEYS", (2, 2), array_, keys_of),
+    // A text under a collation the statement gives it (`collated::GIVEN`).
+    f("__RDB_CI_TEXT", (1, 1), as_first, |a| Ok(a[0].clone())),
+    f("__RDB_CI_AI_TEXT", (1, 1), as_first, |a| Ok(a[0].clone())),
     nullable("__RDB_CI_GREATEST", (2, ANY), as_first, |a| Ok(furthest(a, std::cmp::Ordering::Greater))),
     nullable("__RDB_CI_LEAST", (2, ANY), as_first, |a| Ok(furthest(a, std::cmp::Ordering::Less))),
     f("CASEFOLD", (1, 1), text_, |a| Ok(text_value(pg_lower(&text_of(&a[0])).replace('ß', "ss").replace('ς', "σ")))),

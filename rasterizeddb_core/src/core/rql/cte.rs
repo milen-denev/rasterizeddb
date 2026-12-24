@@ -851,6 +851,7 @@ async fn relation_columns(
             })
             .collect()
     };
+    let collations = made_collations(query, collations, database);
     let varying: Vec<Option<u32>> = {
         use crate::core::rql::type_modifier::TextTypmod;
         declared_fields
@@ -3479,6 +3480,54 @@ fn source_relation_fields(query: &str, database: &Arc<Database>) -> Option<Vec<S
     Some(database.schema_view(name)?.schema().fields.to_vec())
 }
 
+/// `collations`, those of `query`'s outputs that are plain columns, with the
+/// ones of a text made of such a column (`n || ''`), or given one by the
+/// statement (`collated::given_text`), and those of a set operation's.
+fn made_collations(query: &str, mut collations: Vec<Option<&'static str>>, database: &Arc<Database>) -> Vec<Option<&'static str>> {
+    use crate::core::rql::{collated, collation};
+    let fields = |name: &str| database.schema_view(name).map(|v| v.schema().fields.to_vec());
+    let named = |strength: Option<collation::Strength>| strength.filter(|s| !s.is_binary()).map(|s| s.name());
+    if ["UNION", "INTERSECT", "EXCEPT"].iter().any(|w| crate::core::rql::join::find_keyword(query, w, 0).is_some()) {
+        let reads_one = collated::may_compare(&[])
+            || crate::core::rql::row_version::relations_named(query)
+                .iter()
+                .any(|name| database.schema_view(name).is_some_and(|v| collation::any(&v.schema().fields)));
+        if reads_one
+            && let Some(Ok(parts)) = crate::core::rql::join::split_union(query)
+            && let Ok(strengths) = collation::set_op_collations(&parts.branches, &fields)
+        {
+            for (own, of_all) in collations.iter_mut().zip(strengths) {
+                *own = own.or(named(of_all));
+            }
+        }
+        return collations;
+    }
+    let source = source_relation_fields(query, database).unwrap_or_default();
+    if !collated::may_compare(&source) {
+        return collations;
+    }
+    let Some(list) = select_list_of(query) else { return collations };
+    let list = crate::core::rql::lexer_query::leading_word(list.trim(), "DISTINCT").unwrap_or(list);
+    let items = crate::core::sql_scan::split_top_level(list, b',');
+    if items.len() != collations.len() {
+        return collations;
+    }
+    let from_end = crate::core::rql::lateral::clause_end_of_from(query);
+    let aliases: Vec<String> = crate::core::rql::lateral::items_before(query, from_end).into_iter().map(|(alias, _)| alias).collect();
+    let aliases: Vec<&str> = aliases.iter().map(String::as_str).collect();
+    for (item, own) in items.iter().zip(collations.iter_mut()).filter(|(_, own)| own.is_none()) {
+        let (expr, _) = crate::core::rql::join::split_expr_alias(item);
+        // (A join's columns are not told apart here.)
+        let of = match source.is_empty() {
+            true => collated::strength_given(expr),
+            false => collated::strength_of_text(&crate::core::sql_scan::strip_qualifiers(expr, &aliases), &source)
+                .or_else(|| collated::strength_given(expr)),
+        };
+        *own = named(of);
+    }
+    collations
+}
+
 /// The collation of each of `query`'s outputs (`labels`), where it reads
 /// several relations: that of the column an item names (`q.c`, `c`, with or
 /// without `AS`), in the relation of the `FROM` it belongs to, and of each
@@ -4157,6 +4206,9 @@ pub(crate) async fn create_table_as(
     // PostgreSQL names them. It was "over anything but a SELECT or TABLE".
     let values_form = values_as_select(query);
     let query = values_form.as_deref().unwrap_or(query);
+    // `AS SELECT t COLLATE rdb_ci`: the column has it.
+    let given = crate::core::rql::collation_given::given_in_a_query(query)?;
+    let query = given.as_deref().unwrap_or(query);
     // `AS (SELECT …) UNION ALL (SELECT …)`, as the top level reads it.
     let unparenthesised = crate::core::sql_scan::plain_branch_parentheses(query);
     let query = unparenthesised.as_ref();
@@ -4901,6 +4953,24 @@ pub async fn materialize_derived(
     }
 }
 
+/// `sql` with each join of a case-insensitive column and one compared by its
+/// bytes on the keys of both, as the top level has its own
+/// (`pgwire::joined_operands`): a derived table, a `WITH` item and a
+/// subquery's body do not pass there.
+pub(crate) fn joined_on_keys(sql: &str, database: &Arc<Database>) -> Option<String> {
+    use crate::core::rql::collation;
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"join") {
+        return None;
+    }
+    let reads_one = crate::core::rql::row_version::relations_named(sql)
+        .iter()
+        .any(|name| database.schema_view(name).is_some_and(|v| collation::any(&v.schema().fields)));
+    if !reads_one {
+        return None;
+    }
+    crate::pgwire::joined_operands(database, sql)
+}
+
 async fn materialize_derived_inner(
     sql: &str,
     database: &Arc<Database>,
@@ -5064,13 +5134,24 @@ async fn materialize_derived_inner(
         found_any = true;
     }
 
-    if !found_any {
-        return Ok(None);
-    }
     // `JOIN … USING` with what was a derived table whose columns its text did
     // not tell (a `*`, a function's): it is a relation now (`join_using`).
-    if let Some(rewritten) = crate::core::rql::join_using::rewrite_statement(&current, &columns_of) {
+    if found_any && let Some(rewritten) = crate::core::rql::join_using::rewrite_statement(&current, &columns_of) {
         current = rewritten.map_err(|(_, message)| message)?;
+    }
+    if let Some(rewritten) = joined_on_keys(&current, database) {
+        found_any = true;
+        match Box::pin(materialize_derived(&rewritten, database, tx)).await? {
+            Some(inner) => {
+                temps.extend(inner.temps);
+                current = inner.rewritten;
+            }
+            None => current = rewritten,
+        }
+    }
+
+    if !found_any {
+        return Ok(None);
     }
     // A window whose keys are computed (`OVER (ORDER BY x / 3)`) over what
     // was a derived table or a function until now: its columns are known, so

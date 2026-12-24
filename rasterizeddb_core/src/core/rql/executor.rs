@@ -1413,6 +1413,7 @@ async fn run_subquery_answer(
         || crate::core::rql::lateral::next_item(sql).is_some()
         || crate::core::rql::subquery::find_correlated_scalar_subquery(sql).is_some()
         || crate::core::rql::set_branches::may_be_one(sql)
+        || crate::core::rql::cte::joined_on_keys(sql, database).is_some()
     {
         if let Some(materialized) = Box::pin(crate::core::rql::cte::materialize_derived(sql, database, tx)).await? {
             let result = run_subquery_scaled_boxed(&materialized.rewritten, database, tx, need, filed).await;
@@ -11560,6 +11561,9 @@ async fn execute_union_inner(
             Ok(c) => c,
             Err(e) => return ddl_error(&e),
         }
+    } else if parts.order_by.is_some() {
+        // (Sorted under them too.)
+        crate::core::rql::collation::set_op_collations(&parts.branches, &fields).unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -12810,9 +12814,16 @@ async fn delete_using_join(
         .filter(|t| !t.is_empty())
         .map(|terms| pad_varying_beside_padded(terms, table, target_alias, source_clause, database));
     let (recheck_text, recheck_refs) = recheck_of(recheck, target_alias, &target_columns, source_clause, database);
+    let on_keys = crate::core::rql::join_write::on_keys(table, target_alias, source_clause, database);
+    let recheck_text = recheck_text.map(|text| on_keys.as_ref().and_then(|keys| keys.on_keys(&text, true)).unwrap_or(text));
     let mut projection = key.projection(target_alias);
     projection.extend(recheck_refs.iter().map(|r| r.value.clone()));
-    let joined_returning = returning.and_then(|r| JoinedReturning::of(r.trim(), source_clause, database));
+    let mut joined_returning = returning.and_then(|r| JoinedReturning::of(r.trim(), source_clause, database));
+    if let (Some(joined), Some(keys)) = (joined_returning.as_mut(), &on_keys)
+        && let Some(list) = keys.on_keys(&joined.list, false)
+    {
+        joined.list = list;
+    }
     let returning_at = projection.len();
     if let Some(joined) = &joined_returning {
         projection.extend(joined.projection());
@@ -13141,8 +13152,15 @@ async fn update_from_join(
         .filter(|t| !t.is_empty())
         .map(|terms| pad_varying_beside_padded(terms, table, target_alias, source_clause, database));
     let (recheck_text, recheck_refs) = recheck_of(recheck, target_alias, &target_columns, source_clause, database);
+    let on_keys = crate::core::rql::join_write::on_keys(table, target_alias, source_clause, database);
+    let recheck_text = recheck_text.map(|text| on_keys.as_ref().and_then(|keys| keys.on_keys(&text, true)).unwrap_or(text));
     projection.extend(recheck_refs.iter().map(|r| r.value.clone()));
-    let joined_returning = returning.and_then(|r| JoinedReturning::of(r.trim(), source_clause, database));
+    let mut joined_returning = returning.and_then(|r| JoinedReturning::of(r.trim(), source_clause, database));
+    if let (Some(joined), Some(keys)) = (joined_returning.as_mut(), &on_keys)
+        && let Some(list) = keys.on_keys(&joined.list, false)
+    {
+        joined.list = list;
+    }
     let returning_at = projection.len();
     if let Some(joined) = &joined_returning {
         projection.extend(joined.projection());
@@ -13161,6 +13179,15 @@ async fn update_from_join(
     // Which timestamps are instants, for the literals written back.
     cells_of_kinds(&mut rows, &select, database).await?;
     let rows = rows;
+    if let Some(keys) = &on_keys {
+        for source in sources.iter_mut() {
+            if let AssignedValue::Computed { text, .. } = source
+                && let Some(keyed) = keys.on_keys(text, false)
+            {
+                *text = keyed;
+            }
+        }
+    }
     if rows.is_empty() {
         // With RETURNING, an empty row set: the client is owed a
         // RowDescription even when nothing matched, as dedd503 gives an
