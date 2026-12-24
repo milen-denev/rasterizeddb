@@ -1372,7 +1372,25 @@ fn index_names_column(stmt: &str, key: &str) -> bool {
 /// What is asked of a parent other than its rows: DDL carried to its
 /// partitions, and what a parent does not take (a trigger, a policy, a
 /// `COPY … FROM`). `Ok(true)` when the statement was answered here.
-pub(super) async fn intercept<S>(database: &Arc<Database>, state: &mut SessionState, stream: &mut S, stmt: &str) -> io::Result<bool>
+pub(super) fn intercept<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+) -> super::OnTheHeap<impl std::future::Future<Output = io::Result<bool>>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    Box::pin(ask_parent(database, state, stream, stmt))
+}
+
+/// [`intercept`]'s work.
+async fn ask_parent<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+) -> io::Result<bool>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -1468,6 +1486,12 @@ where
     Ok(true)
 }
 
+/// Whether `stmt` is a `CREATE` or `DROP INDEX CONCURRENTLY`, which PostgreSQL
+/// has not for a partitioned table's index.
+fn says_concurrently(stmt: &str) -> bool {
+    super::trigger_exec::index_concurrently(crate::core::sql_scan::after_leading_comments(stmt)).is_some()
+}
+
 /// Why a parent with the key columns `keys` does not take `ddl`.
 fn key_refusal(stmt: &str, ddl: &ParentDdl, keys: &[String]) -> Option<Failure> {
     match ddl {
@@ -1475,6 +1499,10 @@ fn key_refusal(stmt: &str, ddl: &ParentDdl, keys: &[String]) -> Option<Failure> 
             .iter()
             .find(|key| alters_key(stmt, key))
             .map(|key| refuse("0A000", format!("the partition key column \"{key}\" cannot be dropped, renamed or retyped"))),
+        ParentDdl::CreateIndex { table } if says_concurrently(stmt) => Some(refuse(
+            "0A000",
+            format!("cannot create index on partitioned table \"{}\" concurrently", crate::core::sql_scan::shown_spaces(table)),
+        )),
         ParentDdl::CreateIndex { .. }
             if lock_set::tokens_spanned(stmt).0.get(1).is_some_and(|t| lock_set::is_kw(t, "UNIQUE"))
                 && !keys.iter().all(|key| index_names_column(stmt, key)) =>
@@ -1564,6 +1592,13 @@ where
         && let Some((code, message)) = privilege_statements::check(database, state, stmt).await
     {
         fail_statement(state, stream, code, &message).await?;
+        return Ok(true);
+    }
+    if says_concurrently(stmt)
+        && let Some(index) = found.iter().find_map(|(made, _)| made.first())
+    {
+        let message = format!("cannot drop partitioned index \"{}\" concurrently", crate::core::sql_scan::shown_spaces(index));
+        fail_statement(state, stream, "0A000", &message).await?;
         return Ok(true);
     }
     let own_block = match begin_own(database, state).await? {

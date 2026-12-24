@@ -272,7 +272,8 @@ pub fn current() -> Option<Arc<Room>> {
     ROOM.with(|r| r.borrow().clone())
 }
 
-/// `f` with `room` as this thread's.
+/// `f` with `room` as this thread's, and its statement's cancel signal with
+/// it: what the workers compute asks that (`cancel::turn`).
 pub fn within<R>(room: Option<Arc<Room>>, f: impl FnOnce() -> R) -> R {
     struct Back(Option<Arc<Room>>);
     impl Drop for Back {
@@ -280,8 +281,9 @@ pub fn within<R>(room: Option<Arc<Room>>, f: impl FnOnce() -> R) -> R {
             ROOM.with(|r| *r.borrow_mut() = self.0.take());
         }
     }
+    let signal = room.as_ref().and_then(|r| r.cancel.clone());
     let _back = Back(ROOM.with(|r| r.replace(room)));
-    f()
+    crate::core::cancel::on_thread(signal, f)
 }
 
 fn with<R>(f: impl FnOnce(&Room) -> R) -> Option<R> {
@@ -316,7 +318,8 @@ fn stops() -> bool {
 /// whole memory.)
 pub fn grown(bytes: usize) -> Result<(), String> {
     take(bytes as i64);
-    with(|r| r.may_stay(None)).unwrap_or(Ok(()))
+    with(|r| r.may_stay(None)).unwrap_or(Ok(()))?;
+    fits(0)
 }
 
 /// [`grown`] for an operator that has said what it holds, `own` bytes, in a
@@ -352,6 +355,26 @@ pub fn hold(bytes: usize) -> Result<Hold, String> {
     let held = holding(bytes);
     grown(0)?;
     Ok(held)
+}
+
+/// Whether there is room for `need` bytes more, and the statement may go on.
+pub fn enough(need: usize) -> Result<(), String> {
+    check()?;
+    fits(need)
+}
+
+/// Whether the server has the memory for `need` bytes more of this
+/// statement, and its database its part of it. The server is asked only when
+/// little is left.
+fn fits(need: usize) -> Result<(), String> {
+    if !stops() {
+        return Ok(());
+    }
+    let scarce = memory() / 4;
+    if with(|_| process_left() <= scarce.saturating_add(need as u64)).unwrap_or(false) {
+        return crate::core::large_memory::still_fits(need as u64);
+    }
+    Ok(())
 }
 
 /// Whether `bytes` more would be too much to hold.

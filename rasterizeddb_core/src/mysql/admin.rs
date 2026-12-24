@@ -784,7 +784,7 @@ pub(crate) fn as_switch(value: &Value) -> Option<i64> {
             "OFF" | "FALSE" | "0" | "NO" => Some(0),
             _ => None,
         },
-        Value::Null => None,
+        Value::Null | Value::Num(_) => None,
     }
 }
 

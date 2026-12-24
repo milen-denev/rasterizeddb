@@ -179,6 +179,18 @@ pub struct Window {
     pub exhausted: bool,
 }
 
+/// The slots under the highest values of a plan's range
+/// ([`OrderedPlan::highest`]).
+pub struct Highest {
+    pub slots: Vec<u64>,
+    /// The lowest value they are listed under, as a key holds it: every slot
+    /// of the range that is not among them lies under a lower one. `None`
+    /// when there are none.
+    pub lowest: Option<Vec<u8>>,
+    /// They are all the index lists in the range.
+    pub exhausted: bool,
+}
+
 impl TableIndexes {
     /// The index to read `ORDER BY order_column` from, under a `WHERE` whose
     /// index-readable part is `expr` (`None` for no such part): an in-memory
@@ -525,6 +537,40 @@ impl OrderedPlan {
             merged(live.map(|r| (map.range(bound(&r.lo), bound(&r.hi)).peekable(), r.at)).collect(), self.ordered_width, false, want)
         })
     }
+
+    /// The slots under the highest values of the range, as many whole values
+    /// as `most` slots hold: for a reader of the column's largest value, who
+    /// has no use for a window without a bound. A value with more slots than
+    /// that ends the walk before it, with nothing when it is the first.
+    /// `None` when the index cannot vouch for the answer ([`Self::window`]),
+    /// for more ranges than one, and for a column of no fixed width.
+    pub fn highest(&self, most: usize) -> Option<Highest> {
+        let Data::BTree(map) = &self.index.data else { return None };
+        let (Some(width), [range]) = (self.ordered_width, self.ranges.as_slice()) else { return None };
+        // The map first, as in `window`.
+        let map = map.read();
+        if !self.index.unkeyed.read().is_empty() {
+            return None;
+        }
+        let mut slots: Vec<u64> = Vec::new();
+        // The value being walked, the one before it, and where its slots
+        // begin.
+        let mut value: Option<&[u8]> = None;
+        let mut before: Option<&[u8]> = None;
+        let mut begins = 0;
+        for (key, listed) in map.range_rev(bound(&range.lo), bound(&range.hi)) {
+            let this = key.get(range.at..range.at + width)?;
+            if value != Some(this) {
+                (before, value, begins) = (value, Some(this), slots.len());
+            }
+            if slots.len() + listed.len() > most {
+                slots.truncate(begins);
+                return Some(Highest { slots, lowest: before.map(<[u8]>::to_vec), exhausted: false });
+            }
+            slots.extend_from_slice(listed);
+        }
+        Some(Highest { slots, lowest: value.map(<[u8]>::to_vec), exhausted: true })
+    }
 }
 
 #[cfg(test)]
@@ -663,6 +709,41 @@ mod tests {
         assert!(!w.exhausted);
         let w = plan.window(true, 6).unwrap();
         assert!(w.exhausted && w.slots.len() == 6);
+    }
+
+    /// The highest values come whole, as many as fit, with the lowest of them
+    /// named: what is left out lies under lower ones.
+    ///
+    /// Mutations: the walk cut inside a value (`(3, …)` in part); `lowest`
+    /// the value that did not fit.
+    #[test]
+    fn the_highest_values_come_whole_and_no_more_than_asked() {
+        let (indexes, fields) =
+            two_column_index(&[(1, 10, 3), (2, 5, 1), (2, 6, 8), (3, 1, 9), (3, 2, 4), (3, 3, 6), (7, 0, 2)]);
+        let plan = indexes.ordered_plan(None, &fields, 0).expect("a plan");
+        let of = |most: usize| {
+            let mut found = plan.highest(most).expect("an answer");
+            found.slots.sort_unstable();
+            (found.slots, found.lowest, found.exhausted)
+        };
+        let value = |a: i64| Some(i64_key(&[a]).to_vec());
+        assert_eq!(of(0), (vec![], None, false));
+        for most in 1..4 {
+            assert_eq!(of(most), (vec![2], value(7), false), "{most}");
+        }
+        assert_eq!(of(4), (vec![2, 4, 6, 9], value(3), false));
+        assert_eq!(of(6), (vec![1, 2, 4, 6, 8, 9], value(2), false));
+        assert_eq!(of(7), (vec![1, 2, 3, 4, 6, 8, 9], value(1), true));
+        // A shard reads its own values alone.
+        let own = MaskExpr::And(vec![cmp(0, SargOp::Ge, 2), cmp(0, SargOp::Le, 3)]);
+        let plan = indexes.ordered_plan(Some(&own), &fields, 0).expect("a plan");
+        let mut found = plan.highest(100).unwrap();
+        found.slots.sort_unstable();
+        assert_eq!((found.slots, found.exhausted), (vec![1, 4, 6, 8, 9], true));
+        let none = MaskExpr::And(vec![cmp(0, SargOp::Ge, 4), cmp(0, SargOp::Le, 6)]);
+        let plan = indexes.ordered_plan(Some(&none), &fields, 0).expect("a plan");
+        let found = plan.highest(100).unwrap();
+        assert!(found.slots.is_empty() && found.lowest.is_none() && found.exhausted);
     }
 
     /// Text that ends a key is walked a key at a time; text ahead of another

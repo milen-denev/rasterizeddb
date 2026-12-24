@@ -77,6 +77,8 @@ pub mod tenant_limits;
 pub mod arrivals;
 /// Large commands still being received are counted, and may be closed.
 pub mod receive;
+/// What sessions keep (prepared statements, variables) has a total.
+pub(crate) mod kept;
 pub mod mvcc;
 pub mod pg_ops;
 pub mod pg_types;
@@ -130,6 +132,9 @@ pub mod vacuum;
 pub mod scrub;
 /// `--storage-check`: what the data directories are mounted on, at start.
 pub mod storage_check;
+/// What a clean stop hands to the next start, in a file used once.
+#[cfg(any(feature = "kv_cache", feature = "query_stats"))]
+pub mod warm_file;
 /// `--write-min-free`: refuse writes before the data disk fills.
 pub mod tenant_quota;
 pub mod temp_files;

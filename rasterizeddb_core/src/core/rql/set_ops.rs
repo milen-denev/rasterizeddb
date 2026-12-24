@@ -1368,8 +1368,9 @@ pub struct Combined {
     /// Where each kept row starts in `out`.
     starts: Vec<usize>,
     /// The duplicate keys of the rows kept from distinct branches, back to
-    /// back, and where each one starts. Only the distinct prefix has them,
-    /// and it comes first, so key `i` belongs to row `i`.
+    /// back, and where each one starts. Only the distinct prefix has them. A
+    /// row dropped from the page ([`Combined::drop_past_page`]) leaves its
+    /// key, which its duplicates are still told by.
     keys: Vec<u8>,
     key_starts: Vec<usize>,
     seen: hashbrown::HashTable<u32>,
@@ -1393,6 +1394,10 @@ pub struct Combined {
     sort: Vec<SortKey>,
     limit: Option<u64>,
     offset: u64,
+    /// Which output columns are text in every branch ([`Combined::set_text`]).
+    text: Vec<bool>,
+    /// How many rows are held before those past the page are dropped.
+    drop_at: usize,
     /// The operator before each branch after the first, for its name.
     ops: Vec<crate::core::rql::join::SetKind>,
     /// Which branches have no `FROM`.
@@ -1400,6 +1405,8 @@ pub struct Combined {
     /// Each output column's family, the type that set it, and whether that
     /// was a string constant ([`Combined::same_families`]).
     families: Vec<Option<(u8, DbType, bool)>>,
+    /// The memory the kept rows and keys take.
+    room: crate::core::large_memory::Growth,
 }
 
 impl Combined {
@@ -1425,6 +1432,14 @@ impl Combined {
         // (An array's cells say their elements' type themselves.)
         let kind = |t: &DbType| if matches!(t, DbType::ARRAYOF(_)) { DbType::ARRAY } else { t.clone() };
         self.kinds = types.iter().map(|t| t.as_ref().filter(|t| stored_as_text(t)).map(kind)).collect();
+    }
+
+    /// Which output columns every branch declares as text, `declared` being
+    /// each branch's types: no cell of such a column is of another type, so
+    /// its rows are compared alike whatever branches come after.
+    pub fn set_text(&mut self, declared: &[Vec<Option<DbType>>]) {
+        let width = declared.iter().map(Vec::len).min().unwrap_or(0);
+        self.text = (0..width).map(|at| declared.iter().all(|branch| branch[at] == Some(DbType::STRING))).collect();
     }
 
     /// Whether the trailing `ORDER BY` sorts a column of type `json`, `types`
@@ -1460,9 +1475,12 @@ impl Combined {
             sort,
             limit: parts.limit,
             offset: parts.offset,
+            text: Vec::new(),
+            drop_at: 0,
             ops: parts.ops.iter().map(|op| op.kind).collect(),
             constant: parts.branches.iter().map(|b| constant_branch(b).is_some() && has_quoted_item(b)).collect(),
             families: Vec::new(),
+            room: crate::core::large_memory::Growth::in_engine(),
         })
     }
 
@@ -1484,6 +1502,7 @@ impl Combined {
         let mut shown: Vec<bool> = Vec::new();
         for row in serialized_rows(rows) {
             let row = row.map_err(read)?;
+            crate::core::cancel::turn(crate::core::cancel::A_ROW)?;
             for (position, cell) in serialized_cells(row).map_err(read)?.enumerate() {
                 let cell = cell.map_err(read)?;
                 if shown.len() <= position {
@@ -1593,13 +1612,15 @@ impl Combined {
     /// `branch` is its position among the UNION's branches.
     pub fn push(&mut self, rows: &[u8], distinct: bool, branch: usize) -> Result<(), String> {
         self.same_families(rows, branch)?;
-        let rescale = self.rescale.as_ref().and_then(|r| r.get(branch)).map(Vec::as_slice);
+        let rescale: Option<Vec<Option<u32>>> = self.rescale.as_ref().and_then(|r| r.get(branch)).cloned();
+        let rescale = rescale.as_deref();
         let mut key = Vec::new();
         for row in serialized_rows(rows) {
             if self.is_full() {
                 break;
             }
             let row = row.map_err(|e| format!("a UNION branch's rows could not be read: {}", e))?;
+            crate::core::cancel::turn(crate::core::cancel::A_ROW + row.len())?;
             if distinct {
                 key.clear();
                 duplicate_key(row, &self.documents, &self.kinds, rescale, &self.widen, &self.collations, &mut key)
@@ -1628,8 +1649,116 @@ impl Combined {
             } else {
                 self.out.extend_from_slice(row);
             }
+            // With the branch's rows, which are read meanwhile.
+            self.room.reach((rows.len() + self.out.capacity() + self.keys.capacity()) as u64)?;
+            if !self.sort.is_empty() && self.starts.len() >= self.drop_at {
+                self.drop_past_page()?;
+            }
         }
         Ok(())
+    }
+
+    /// Of a sorted result cut by a `LIMIT`, drops the rows held so far that
+    /// are already past its first `OFFSET + LIMIT`: no later row brings one
+    /// back. The rest keep the order they came in, which ties are left in.
+    ///
+    /// Only where two rows compare the same whatever rows come later: how a
+    /// column's cells compare can depend on all of them ([`sorted_as`]). And
+    /// a sort column no row has is left to [`Combined::finish`] to refuse.
+    fn drop_past_page(&mut self) -> Result<(), String> {
+        const FEWEST: usize = 4096;
+        let keep = self.limit.and_then(|n| usize::try_from(n.saturating_add(self.offset)).ok());
+        let Some(keep) = keep.filter(|n| *n > 0) else {
+            self.drop_at = usize::MAX;
+            return Ok(());
+        };
+        let enough = keep.saturating_mul(2).max(FEWEST);
+        let held = self.starts.len();
+        if held < enough {
+            self.drop_at = enough;
+            return Ok(());
+        }
+        crate::core::rql::join::cancel_reason()?;
+        let Some(kept) = self.page_so_far(keep)? else {
+            // Asked again once there are twice as many.
+            self.drop_at = held.saturating_mul(2);
+            return Ok(());
+        };
+        let mut starts = Vec::with_capacity(enough);
+        let mut to = self.starts[0];
+        for i in kept {
+            let from = self.starts[i];
+            let end = self.starts.get(i + 1).copied().unwrap_or(self.out.len());
+            self.out.copy_within(from..end, to);
+            starts.push(to);
+            to += end - from;
+        }
+        self.out.truncate(to);
+        self.starts = starts;
+        self.drop_at = enough;
+        Ok(())
+    }
+
+    /// The rows held that are among the first `keep` (fewer than are held) in
+    /// the sort's order, by their places, ascending. `None` where that is not
+    /// settled yet.
+    fn page_so_far(&self, keep: usize) -> Result<Option<Vec<usize>>, String> {
+        let width = self.sort.len();
+        let mut cells: Vec<(DbType, &[u8])> = Vec::with_capacity(self.starts.len() * width);
+        // The one type each sort column's values have been of.
+        let mut only: Vec<Option<DbType>> = vec![None; width];
+        let mut row: Vec<(DbType, &[u8])> = Vec::new();
+        for (i, start) in self.starts.iter().enumerate() {
+            let end = self.starts.get(i + 1).copied().unwrap_or(self.out.len());
+            row.clear();
+            for cell in serialized_cells(&self.out[*start..end]).map_err(|e| e.to_string())? {
+                let cell = cell.map_err(|e| e.to_string())?;
+                row.push((cell.column_type, cell.data));
+            }
+            for (key, only) in self.sort.iter().zip(&mut only) {
+                let Some((ty, data)) = row.get(key.position) else { return Ok(None) };
+                if *ty != DbType::NULL {
+                    match only {
+                        Some(held) if held == ty => {}
+                        Some(_) => return Ok(None),
+                        None => *only = Some(ty.clone()),
+                    }
+                }
+                cells.push((ty.clone(), *data));
+            }
+        }
+        let settled = |key: &SortKey, only: &Option<DbType>| {
+            let flag = |flags: &[bool]| flags.get(key.position).copied().unwrap_or(false);
+            flag(&self.documents)
+                || match self.kinds.get(key.position).and_then(Option::as_ref) {
+                    Some(kind) => !matches!(kind, DbType::ARRAY | DbType::ARRAYOF(_)),
+                    None => only.as_ref().is_none_or(|t| t.physical() != DbType::STRING || (flag(&self.text) && *t == DbType::STRING)),
+                }
+        };
+        if !self.sort.iter().zip(&only).all(|(key, only)| settled(key, only)) {
+            return Ok(None);
+        }
+        let compare = |a: &usize, b: &usize| {
+            for (at, key) in self.sort.iter().enumerate() {
+                let ord = compare_cells(
+                    cells.get(a * width + at),
+                    cells.get(b * width + at),
+                    self.documents.get(key.position).copied().unwrap_or(false),
+                    self.kinds.get(key.position).and_then(Option::as_ref),
+                    self.collations.get(key.position).copied().flatten(),
+                    key,
+                );
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            a.cmp(b)
+        };
+        let mut order: Vec<usize> = (0..self.starts.len()).collect();
+        order.select_nth_unstable_by(keep - 1, compare);
+        order.truncate(keep);
+        order.sort_unstable();
+        Ok(Some(order))
     }
 
     /// Every branch's serialized rows, combined by `parts.ops` where they
@@ -1647,13 +1776,19 @@ impl Combined {
             self.same_families(bytes, branch)?;
         }
         let mut sets: Vec<Vec<SetRow<'_>>> = Vec::with_capacity(leaves.len());
+        let mut room = crate::core::large_memory::Growth::in_engine();
+        let mut held = 0u64;
         for (branch, bytes) in leaves.iter().enumerate() {
             let rescale = self.rescale.as_ref().and_then(|r| r.get(branch)).map(Vec::as_slice);
             let mut rows = Vec::new();
             for row in serialized_rows(bytes) {
                 let row = row.map_err(read)?;
+                crate::core::cancel::turn(2 * crate::core::cancel::A_ROW + row.len())?;
                 let mut key = Vec::new();
                 duplicate_key(row, &self.documents, &self.kinds, rescale, &self.widen, &self.collations, &mut key).map_err(read)?;
+                // Its key again where it is looked for among the others.
+                held += 2 * key.len() as u64 + 128;
+                room.reach(held)?;
                 rows.push(SetRow { branch, row, key });
             }
             sets.push(rows);
@@ -1693,6 +1828,7 @@ impl Combined {
     /// Keeps one row of branch `branch` as it is, widened or rescaled as the
     /// column says.
     fn keep(&mut self, row: &[u8], branch: usize) -> Result<(), String> {
+        crate::core::cancel::turn(crate::core::cancel::A_ROW + row.len())?;
         let rescale: Option<Vec<Option<u32>>> = self.rescale.as_ref().and_then(|r| r.get(branch)).cloned();
         self.starts.push(self.out.len());
         if self.widen.iter().any(Option::is_some) || rescale.is_some() {
@@ -1701,12 +1837,17 @@ impl Combined {
         } else {
             self.out.extend_from_slice(row);
         }
-        Ok(())
+        self.room.reach(self.out.capacity() as u64)
     }
 
     /// The combined rows, sorted, offset and limited, after what `out` began
     /// with.
-    pub fn finish(self) -> Result<Vec<u8>, String> {
+    pub fn finish(mut self) -> Result<Vec<u8>, String> {
+        // Each row's cells while it is sorted, and the rows once more.
+        let again = if self.limit.is_some() { 0 } else { self.out.len() };
+        if !self.sort.is_empty() || self.offset > 0 {
+            self.room.reach((self.out.capacity() + self.keys.capacity() + again + 128 * self.starts.len()) as u64)?;
+        }
         let base = self.starts.first().copied().unwrap_or(self.out.len());
         let row_at = |i: usize| -> &[u8] {
             let end = self.starts.get(i + 1).copied().unwrap_or(self.out.len());
@@ -1717,6 +1858,7 @@ impl Combined {
             // Each row's sort cells, read once rather than once per comparison.
             let mut cells: Vec<Vec<Option<(DbType, &[u8])>>> = Vec::with_capacity(order.len());
             for i in 0..self.starts.len() {
+                crate::core::cancel::turn(crate::core::cancel::A_ROW)?;
                 let mut row: Vec<Option<(DbType, &[u8])>> = Vec::new();
                 for (position, cell) in serialized_cells(row_at(i)).map_err(|e| e.to_string())?.enumerate() {
                     let cell = cell.map_err(|e| e.to_string())?;
@@ -1748,6 +1890,7 @@ impl Combined {
             // branches produced them in.
             order.sort_by(|&a, &b| {
                 for (key, kind) in self.sort.iter().zip(&kinds) {
+                    crate::core::cancel::must_turn(32);
                     let document = documents.get(key.position).copied().unwrap_or(false);
                     let ord = compare_cells(
                         cells[a][key.position].as_ref(),
@@ -1781,7 +1924,9 @@ impl Combined {
         let mut out = Vec::with_capacity(self.out.len());
         out.extend_from_slice(&self.out[..base]);
         for &i in picked {
-            out.extend_from_slice(row_at(i));
+            let row = row_at(i);
+            crate::core::cancel::turn(crate::core::cancel::A_ROW + row.len())?;
+            out.extend_from_slice(row);
         }
         Ok(out)
     }
@@ -1800,10 +1945,18 @@ struct SetRow<'a> {
     key: Vec<u8>,
 }
 
+impl SetRow<'_> {
+    /// One look at this row by its key: a turn of the statement's.
+    fn looked_at(&self) {
+        crate::core::cancel::must_turn(crate::core::cancel::A_ROW + self.key.len());
+    }
+}
+
 /// How many times each key appears in `rows`.
 fn key_counts(rows: &[SetRow<'_>]) -> std::collections::HashMap<Vec<u8>, usize> {
     let mut counts = std::collections::HashMap::with_capacity(rows.len());
     for r in rows {
+        r.looked_at();
         *counts.entry(r.key.clone()).or_insert(0) += 1;
     }
     counts
@@ -1816,7 +1969,12 @@ fn union_rows<'a>(mut a: Vec<SetRow<'a>>, b: Vec<SetRow<'a>>, all: bool) -> Vec<
         return a;
     }
     let mut seen = std::collections::HashSet::with_capacity(a.len());
-    a.into_iter().filter(|r| seen.insert(r.key.clone())).collect()
+    a.into_iter()
+        .filter(|r| {
+            r.looked_at();
+            seen.insert(r.key.clone())
+        })
+        .collect()
 }
 
 /// `a INTERSECT [ALL] b`: each row of `a` that `b` has, once; or as many
@@ -1831,16 +1989,20 @@ fn union_rows<'a>(mut a: Vec<SetRow<'a>>, b: Vec<SetRow<'a>>, all: bool) -> Vec<
 /// 2.2500. Counted here, where PostgreSQL estimates: a VALUES list, which it
 /// has no statistics for, it takes to have as many groups as rows.
 fn intersect_rows<'a>(a: Vec<SetRow<'a>>, b: Vec<SetRow<'a>>, all: bool) -> Vec<SetRow<'a>> {
-    let groups = |rows: &[SetRow<'a>]| rows.iter().map(|r| &r.key).collect::<std::collections::HashSet<_>>().len();
+    let groups = |rows: &[SetRow<'a>]| {
+        rows.iter().inspect(|r| r.looked_at()).map(|r| &r.key).collect::<std::collections::HashSet<_>>().len()
+    };
     if groups(&b) < groups(&a) {
         let mut from_b: std::collections::HashMap<Vec<u8>, std::collections::VecDeque<SetRow<'a>>> =
             std::collections::HashMap::with_capacity(b.len());
         for r in b {
+            r.looked_at();
             from_b.entry(r.key.clone()).or_default().push_back(r);
         }
         return a
             .into_iter()
             .filter_map(|r| {
+                r.looked_at();
                 let rows = from_b.get_mut(&r.key)?;
                 // Without ALL a key is taken once: its entry goes with it.
                 if all { rows.pop_front() } else { from_b.remove(&r.key).and_then(|mut rows| rows.pop_front()) }
@@ -1850,6 +2012,7 @@ fn intersect_rows<'a>(a: Vec<SetRow<'a>>, b: Vec<SetRow<'a>>, all: bool) -> Vec<
     let mut counts = key_counts(&b);
     let mut seen = std::collections::HashSet::new();
     a.into_iter()
+        .inspect(|r| r.looked_at())
         .filter(|r| match counts.get_mut(&r.key) {
             Some(n) if *n > 0 => {
                 if all {
@@ -1870,6 +2033,7 @@ fn except_rows<'a>(a: Vec<SetRow<'a>>, b: Vec<SetRow<'a>>, all: bool) -> Vec<Set
     let mut counts = key_counts(&b);
     let mut seen = std::collections::HashSet::new();
     a.into_iter()
+        .inspect(|r| r.looked_at())
         .filter(|r| match counts.get_mut(&r.key) {
             Some(n) if *n > 0 => {
                 if all {
@@ -2041,7 +2205,11 @@ fn stored_as_text(ty: &DbType) -> bool {
 fn sorted_as<'a, 'b: 'a>(kind: Option<DbType>, cells: impl Iterator<Item = Option<&'a (DbType, &'b [u8])>> + Clone) -> Option<DbType> {
     let kind = kind.or_else(|| {
         let own = |t: &DbType| *t == DbType::JSONB || stored_as_text(t);
-        cells.clone().flatten().map(|(t, _)| t).find(|t| own(t)).cloned()
+        cells.clone().flatten().map(|(t, _)| t).find(|t| {
+            crate::core::cancel::must_turn(8);
+            own(t)
+        })
+        .cloned()
     })?;
     if !matches!(kind, DbType::ARRAY | DbType::ARRAYOF(_)) {
         return Some(kind);
@@ -2049,6 +2217,7 @@ fn sorted_as<'a, 'b: 'a>(kind: Option<DbType>, cells: impl Iterator<Item = Optio
     let rank = |t: &DbType| [DbType::I16, DbType::I32, DbType::I64, DbType::DECIMAL, DbType::F32, DbType::F64].iter().position(|n| n == t);
     let (mut last, mut mixed, mut element) = (None, false, None::<DbType>);
     for (_, data) in cells.flatten() {
+        crate::core::cancel::must_turn(8);
         // (An empty array may be of no type.)
         let Some(oid) = data.get(8..12).filter(|_| data[..4] != [0; 4]) else { continue };
         if last == Some(oid) {
@@ -2550,6 +2719,46 @@ mod tests {
         assert_eq!(back.columns[2].column_type, DbType::NULL);
         // Nothing is left over after the row.
         assert_eq!(serialized_rows(&out[1..]).count(), 1);
+    }
+
+    /// A page of a sorted UNION, whose rows past it are dropped while the
+    /// branches come in, is the slice the whole sorted result has there.
+    #[test]
+    fn a_page_of_a_union_is_a_slice_of_the_whole_order() {
+        // Eleven keys and NULLs, so that most rows tie; the second column
+        // tells them apart.
+        let branch = |from: i32| -> Vec<u8> {
+            (from..from + 9000)
+                .flat_map(|i| {
+                    let key = i.wrapping_mul(7919) % 12;
+                    let key = if key == 11 { cell(0, DbType::NULL, b"") } else { cell(0, DbType::I32, &key.to_le_bytes()) };
+                    serialized(vec![key, cell(1, DbType::I32, &(i % 13_992).to_le_bytes())])
+                })
+                .collect()
+        };
+        for op in ["UNION ALL", "UNION"] {
+            for order in ["a", "a DESC", "a NULLS FIRST", "a DESC NULLS LAST"] {
+                let answer = |tail: &str| -> Vec<Vec<u8>> {
+                    let parts = split(&format!("SELECT a, b FROM x {op} SELECT a, b FROM y ORDER BY {order}{tail}"));
+                    let names = [Some("a".to_string()), Some("b".to_string())];
+                    let mut combined = Combined::new(&parts, Vec::new(), Vec::new(), &names, vec![2u8]).unwrap();
+                    for (at, from) in [0, 9000].into_iter().enumerate() {
+                        combined.push(&branch(from), at < parts.distinct_prefix, at).unwrap();
+                    }
+                    if !tail.is_empty() {
+                        assert!(combined.starts.len() < 9000, "{} rows are held", combined.starts.len());
+                    }
+                    let out = combined.finish().unwrap();
+                    assert_eq!(out[0], 2);
+                    serialized_rows(&out[1..]).map(|r| r.unwrap().to_vec()).collect()
+                };
+                let whole = answer("");
+                for (limit, offset) in [(1usize, 0usize), (10, 5), (100, 2000), (3000, 1)] {
+                    let page = answer(&format!(" LIMIT {limit} OFFSET {offset}"));
+                    assert!(page == whole[offset..offset + limit], "{op} {order} LIMIT {limit} OFFSET {offset}");
+                }
+            }
+        }
     }
 
     #[test]

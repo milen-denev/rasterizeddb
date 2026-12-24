@@ -514,6 +514,9 @@ fn hash_of(v: &[f32]) -> u64 {
 }
 
 const SAVED_MAGIC: &[u8; 8] = b"RDBHNSW1";
+/// The saved graph's version: the digit its magic ends with. A graph saved
+/// under another one is built again (`index_store::versions`).
+pub(crate) const SAVED_VERSION: u32 = (SAVED_MAGIC[7] - b'0') as u32;
 
 impl Graph {
     pub fn new(metric: AnnMetric) -> Graph {

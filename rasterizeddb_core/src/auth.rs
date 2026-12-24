@@ -208,6 +208,16 @@ pub(crate) fn fill_random(out: &mut [u8]) {
     aws_lc_rs::rand::fill(out).expect("AWS-LC's random generator failed");
 }
 
+/// Seeds the generator behind [`fill_random`] on a thread of its own. AWS-LC
+/// gathers the seed when the first random byte is asked for, 30 to 80 ms once
+/// per process, and that was the first login's to wait for.
+pub fn seed_random_early() {
+    let started = std::thread::Builder::new().name("random-seed".to_string()).spawn(|| fill_random(&mut [0u8; 32]));
+    if let Err(e) = started {
+        log::debug!("The random generator is seeded at its first use: {e}");
+    }
+}
+
 /// A nonce built from the printable ASCII SCRAM allows, excluding `,`.
 fn make_nonce() -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -1979,6 +1989,27 @@ pub async fn admit_role_login(
     if superuser {
         return Ok(RoleSlot(None));
     }
+    let Some(limit) = may_open(database, role, by_password).await?.conn_limit else {
+        return Ok(RoleSlot(None));
+    };
+    let key = (database.name.clone(), role.to_string());
+    let mut map = ROLE_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let n = map.entry(key.clone()).or_insert(0);
+    if *n >= limit {
+        return Err(("53300", format!("too many connections for role \"{role}\"")));
+    }
+    *n += 1;
+    Ok(RoleSlot(Some(key)))
+}
+
+/// Whether `role`, no superuser, may open a session in `database` now: it has
+/// CONNECT, and is within its `VALID UNTIL` when a password was proven. Its
+/// attributes, or SQLSTATE and message.
+pub(crate) async fn may_open(
+    database: &rclite::Arc<crate::core::database::Database>,
+    role: &str,
+    by_password: bool,
+) -> Result<StoredAttrs, (&'static str, String)> {
     // CONNECT on the database, PUBLIC's until `REVOKE CONNECT ON DATABASE …
     // FROM PUBLIC`. An ACL that cannot be read refuses, as every privilege
     // check here fails closed.
@@ -1999,17 +2030,7 @@ pub async fn admit_role_login(
     {
         return Err(("28P01", format!("password authentication failed for user \"{role}\"")));
     }
-    let Some(limit) = attrs.conn_limit else {
-        return Ok(RoleSlot(None));
-    };
-    let key = (database.name.clone(), role.to_string());
-    let mut map = ROLE_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
-    let n = map.entry(key.clone()).or_insert(0);
-    if *n >= limit {
-        return Err(("53300", format!("too many connections for role \"{role}\"")));
-    }
-    *n += 1;
-    Ok(RoleSlot(Some(key)))
+    Ok(attrs)
 }
 
 /// `SET p {TO|=} v`, `RESET p` or `RESET ALL` after `ALTER ROLE name`.

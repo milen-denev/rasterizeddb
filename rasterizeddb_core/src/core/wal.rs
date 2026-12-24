@@ -85,7 +85,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use branches::{likely, unlikely};
@@ -300,7 +300,26 @@ fn write_mark(path: &Path, partial: &str, audit: &'static str, value: u64) -> io
 
 /// Refuses absurd record lengths before allocating for them, so a corrupt header
 /// cannot make recovery try to reserve gigabytes.
+///
+/// A write longer than this is logged as several records of its transaction
+/// ([`record_payloads`]), so it bounds a record and not a row.
 const MAX_RECORD_PAYLOAD: usize = 256 * 1024 * 1024;
+
+/// The payloads a write of `bytes` at `offset` is logged as, each with its
+/// place: itself, unless it is longer than one record may be. All are records
+/// of one transaction, so a replay applies all of them or none.
+#[inline]
+fn record_payloads(offset: u64, bytes: &[u8]) -> impl Iterator<Item = (u64, &[u8])> {
+    #[cfg(test)]
+    let max = test_hooks::RECORD_PAYLOAD.with(|n| n.get()).unwrap_or(MAX_RECORD_PAYLOAD);
+    #[cfg(not(test))]
+    let max = MAX_RECORD_PAYLOAD;
+    // An empty write is a record too, which `chunks` would leave out.
+    let (first, rest) = bytes.split_at(bytes.len().min(max));
+    let after = offset + first.len() as u64;
+    std::iter::once((offset, first))
+        .chain(rest.chunks(max).enumerate().map(move |(i, part)| (after + (i * max) as u64, part)))
+}
 
 /// One process-wide order for writers coming to be and for fences being taken:
 /// see [`Incarnation`].
@@ -501,6 +520,88 @@ fn discarded_tail(total: u64, valid: u64) -> u64 {
     total.saturating_sub(valid)
 }
 
+/// A writer whose bytes go to the log first and to their file only once the
+/// log is durable. Every other file is written before its record, which is
+/// what lets a checkpoint sync the files and drop the records; for this one
+/// the checkpoint has the bytes written first
+/// ([`Wal::land_before_checkpoints`]).
+pub(crate) trait LateWrites: Send + Sync {
+    /// Writes everything logged so far into the file, once `wal` holds it
+    /// durably, and keeps more from being logged until the answer is dropped.
+    fn land<'a>(&'a self, wal: &Wal) -> io::Result<Box<dyn Held + 'a>>;
+}
+
+/// A lock held, whichever it is.
+pub(crate) trait Held {}
+impl<T: ?Sized> Held for parking_lot::MutexGuard<'_, T> {}
+
+/// A file written that way, with the bytes it waits for.
+pub(crate) struct LateFile {
+    file: File,
+    /// Held from logging bytes to staging them, so a checkpoint that holds it
+    /// knows of every record there is.
+    staged: Mutex<std::collections::VecDeque<LateBytes>>,
+}
+
+struct LateBytes {
+    seq: u64,
+    at: u64,
+    bytes: Vec<u8>,
+}
+
+impl LateFile {
+    pub(crate) fn new(file: File) -> Arc<LateFile> {
+        Arc::new(LateFile { file, staged: Mutex::default() })
+    }
+
+    /// Logs `bytes`, for byte `at` of the file, and stages them. No sync.
+    pub(crate) fn log(&self, log: &Wal, file_id: u64, at: u64, bytes: Vec<u8>) -> io::Result<()> {
+        let mut staged = self.staged.lock();
+        let seq = log.log_and_commit_deferred(file_id, at, &bytes)?;
+        staged.push_back(LateBytes { seq, at, bytes });
+        Ok(())
+    }
+
+    /// Writes the bytes staged through sequence `durable`.
+    pub(crate) fn land(&self, durable: u64) -> io::Result<()> {
+        self.write_through(&mut self.staged.lock(), durable)
+    }
+
+    /// In order: two of them can share a byte.
+    fn write_through(&self, staged: &mut std::collections::VecDeque<LateBytes>, durable: u64) -> io::Result<()> {
+        use crate::core::pos_io::FileExt;
+        while let Some(next) = staged.front().filter(|next| next.seq <= durable) {
+            self.file.write_all_at(&next.bytes, next.at)?;
+            staged.pop_front();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_landed(&self) -> bool {
+        self.staged.lock().is_empty()
+    }
+
+    /// Nothing staged is wanted in the file any more.
+    pub(crate) fn forget(&self) {
+        self.staged.lock().clear();
+    }
+
+    pub(crate) fn file(&self) -> &File {
+        &self.file
+    }
+}
+
+impl LateWrites for LateFile {
+    fn land<'a>(&'a self, wal: &Wal) -> io::Result<Box<dyn Held + 'a>> {
+        let mut staged = self.staged.lock();
+        if let Some(last) = staged.back() {
+            wal.commit_through(last.seq)?;
+            self.write_through(&mut staged, u64::MAX)?;
+        }
+        Ok(Box::new(staged))
+    }
+}
+
 /// Returned by [`Wal::hold_checkpoints`]; checkpoints resume when the last
 /// one is dropped.
 pub struct CheckpointHold {
@@ -556,6 +657,10 @@ pub struct Wal {
     prealloc_failed: AtomicBool,
     /// Highest `issued` value known to be on stable storage.
     durable: AtomicU64,
+    /// Writers with bytes that only this log may have yet.
+    late: Mutex<Vec<std::sync::Weak<dyn LateWrites>>>,
+    /// Files with such bytes, kept past the end of whoever writes them.
+    late_files: Mutex<Vec<Arc<LateFile>>>,
     /// Serializes the flush so waiters share one.
     gate: Mutex<()>,
     /// Flush handle. Separate from `writer` so a flush in progress does not
@@ -1183,6 +1288,8 @@ impl Wal {
             prealloc: AtomicU64::new(crate::wal_prealloc_bytes()),
             prealloc_failed: AtomicBool::new(false),
             durable: AtomicU64::new(0),
+            late: Mutex::new(Vec::new()),
+            late_files: Mutex::new(Vec::new()),
             gate: Mutex::new(()),
             sync_handle: Mutex::new(Some(sync_handle)),
             next_txn: AtomicU64::new(resume_txn),
@@ -1363,6 +1470,12 @@ impl Wal {
         self.durable.load(Ordering::Acquire)
     }
 
+    /// Every checkpoint from here on writes what `file` has staged before it
+    /// drops the records of it, until nothing else holds `file`.
+    pub(crate) fn land_file_before_checkpoints(&self, file: &Arc<LateFile>) {
+        self.late_files.lock().push(file.clone());
+    }
+
     /// How many callers have come to take a sync (`commit_through`'s slow
     /// path), for a test that counts the syncs a statement costs.
     #[cfg(test)]
@@ -1484,6 +1597,10 @@ impl Wal {
 
     /// [`Wal::log`] for a file's writer born at `born`: refused, and nothing
     /// logged, when the file was deleted since (see [`Wal::forget_files`]).
+    ///
+    /// A write longer than a record is several ([`record_payloads`]). An error
+    /// may come after some of them: `txn` must not commit then, and without
+    /// its marker they replay as nothing.
     pub fn log_from(
         &self,
         txn: u64,
@@ -1492,8 +1609,11 @@ impl Wal {
         bytes: &[u8],
         born: Incarnation,
     ) -> io::Result<u64> {
-        self.log_at(txn, file_id, offset, bytes, None, born)
-            .map(|(seq, _)| seq)
+        let mut last = 0;
+        for (at, part) in record_payloads(offset, bytes) {
+            last = self.log_at(txn, file_id, at, part, None, born)?.0;
+        }
+        Ok(last)
     }
 
     /// As [`Wal::log`], but also reports the payload's offset within the log.
@@ -1638,8 +1758,14 @@ impl Wal {
             )));
         };
 
-        let (seq, _) = self.log_at(txn, file_id, offset, bytes, Some(path), born)?;
-        Ok(seq)
+        let mut path = Some(path);
+        let mut last = 0;
+        let mut parts = record_payloads(offset, bytes).peekable();
+        while let Some((at, part)) = parts.next() {
+            let path = if parts.peek().is_some() { path.clone() } else { path.take() };
+            last = self.log_at(txn, file_id, at, part, path, born)?.0;
+        }
+        Ok(last)
     }
 
     /// Commits `txn`: makes its records durable, then applies the overwrites it
@@ -1909,7 +2035,7 @@ impl Wal {
             // are rewritten in place under readers (`inplace_seq`).
             {
                 use crate::core::pos_io::FileExt;
-                seq.write(|| f.write_all_at(payload, w.offset))?;
+                seq.write(w.offset + payload.len() as u64, || f.write_all_at(payload, w.offset))?;
             }
             // A new file is only durable once its directory entry is.
             if !existed {
@@ -2137,6 +2263,11 @@ impl Wal {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         CheckpointHold { wal: self.clone() }
+    }
+
+    /// Whether a copy of the files is being taken under a [`CheckpointHold`].
+    pub fn checkpoints_held(&self) -> bool {
+        self.checkpoint_holds.load(Ordering::SeqCst) != 0
     }
 
     /// Copies the log as it stands into `to`, whole records only, and returns
@@ -2707,6 +2838,12 @@ impl Wal {
         self.pending_bytes.load(Ordering::Relaxed)
     }
 
+    /// Every checkpoint from here on has `writer` write what it has logged
+    /// before the records of it are dropped, for as long as it lives.
+    pub(crate) fn land_before_checkpoints(&self, writer: std::sync::Weak<dyn LateWrites>) {
+        self.late.lock().push(writer);
+    }
+
     /// Discards the log after its contents are known to be in the data files.
     ///
     /// Only safe once every file the log refers to has been flushed; see
@@ -2726,6 +2863,19 @@ impl Wal {
         *self.dirty.lock() = DirtyFiles::default();
         self.last_dirty.store(u64::MAX, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Whether a checkpoint would find nothing to do: no record in the log
+    /// since it was last cut, and no file owed a sync. A poisoned log is
+    /// never one, so that its checkpoint still reports it.
+    fn nothing_to_checkpoint(&self) -> bool {
+        // Both change under the writer lock.
+        let _writer = self.writer.lock();
+        let dirty = self.dirty.lock();
+        !self.is_poisoned()
+            && self.write_pos.load(Ordering::Relaxed) == 0
+            && !dirty.all
+            && dirty.ids.is_empty()
     }
 
     /// The body of [`Wal::truncate`], for callers that already hold the writer.
@@ -3002,6 +3152,25 @@ impl Wal {
             }
         });
 
+        // Bytes that only the log has yet go to their files first, or the sync
+        // pass would cover the files without them and their records be
+        // dropped. No more of them are logged until what this checkpoint
+        // covers is fixed: the locks are held to there. The sync before them
+        // leaves little for one under them.
+        let late: Vec<Arc<dyn LateWrites>> = {
+            let mut late = self.late.lock();
+            late.retain(|writer| writer.strong_count() > 0);
+            let files = self.late_files.lock();
+            late.iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .chain(files.iter().map(|file| file.clone() as Arc<dyn LateWrites>))
+                .collect()
+        };
+        if !late.is_empty() {
+            self.sync_pending()?;
+        }
+        let landed = late.iter().map(|writer| writer.land(self)).collect::<io::Result<Vec<_>>>()?;
+
         // What the sync pass below will cover: every record issued by now had
         // its data written before it was logged. Read together, under the lock
         // that moves both.
@@ -3038,6 +3207,10 @@ impl Wal {
                 taken,
             )
         };
+        drop(landed);
+        drop(late);
+        // Their writers are gone, and nothing of theirs is left to write.
+        self.late_files.lock().retain(|file| Arc::strong_count(file) > 1 || !file.is_landed());
         // Put back if this checkpoint does not drop the records they cover —
         // it declined, or a sync failed — so the next one still syncs them.
         struct Restore<'a> {
@@ -3071,18 +3244,21 @@ impl Wal {
         // durable once the sync returns, and recorded as its floor only once
         // every sync of the pass has.
         let mut floors: Vec<(crate::core::torn_tail::FileIdentity, String, u64)> = Vec::new();
+        self.floors.lock().forget_samples();
         for path in paths {
             match File::options().read(true).write(true).open(&path) {
                 Ok(f) => {
-                    if let Some(kind) = crate::core::torn_tail::classify_path(&path)
-                        && let Ok(meta) = f.metadata()
-                    {
-                        let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        floors.push((
-                            crate::core::torn_tail::FileIdentity::of(&path, &meta),
-                            name.into_owned(),
-                            kind.whole(meta.len()),
-                        ));
+                    if let Some(kind) = crate::core::torn_tail::classify_path(&path) {
+                        // Read under the floors' lock, which a cut takes after
+                        // it shortened the file: either the length is the cut
+                        // one, or the cut is remembered against this sample.
+                        let mut kept = self.floors.lock();
+                        if let Ok(meta) = f.metadata() {
+                            let id = crate::core::torn_tail::FileIdentity::of(&path, &meta);
+                            kept.sampled(id);
+                            let name = path.file_name().unwrap_or_default().to_string_lossy();
+                            floors.push((id, name.into_owned(), kind.whole(meta.len())));
+                        }
                     }
                     #[cfg(test)]
                     test_hooks::CHECKPOINT_SYNCS.with(|n| n.set(n.get() + 1));
@@ -3111,6 +3287,12 @@ impl Wal {
             }
         }
 
+        #[cfg(test)]
+        test_hooks::BEFORE_FLOORS_RECORDED.with(|hook| {
+            if let Some(f) = hook.borrow_mut().as_mut() {
+                f();
+            }
+        });
         self.record_floors(floors);
 
         #[cfg(test)]
@@ -3182,7 +3364,8 @@ impl Wal {
     /// refuses, so one that does not land costs a check at the next open,
     /// while failing the checkpoint would let the log grow without bound. The
     /// floors already stored are no higher than the truth, since every
-    /// in-place shrink lowers them durably first.
+    /// in-place shrink lowers them durably first. One made since a file was
+    /// sampled bounds what is stored for it.
     fn record_floors(&self, synced: Vec<(crate::core::torn_tail::FileIdentity, String, u64)>) {
         if synced.is_empty() {
             return;
@@ -3190,8 +3373,9 @@ impl Wal {
         let mut floors = self.floors.lock();
         let mut changed = false;
         for (id, name, floor) in synced {
-            changed |= floors.set(id, &name, floor);
+            changed |= floors.set_sampled(id, &name, floor);
         }
+        floors.forget_samples();
         if changed {
             let at = crate::core::torn_tail::Floors::path_for(&self.path);
             if let Err(e) = floors.store(&at) {
@@ -3208,7 +3392,7 @@ impl Wal {
     /// Lowers the floor of `path` to `len`, durably, for a shrink in place.
     /// Called before the file is shortened, so no floor on disk is ever above
     /// a file's synced length, and again after, to undo a checkpoint that
-    /// sampled the old length in between.
+    /// sampled the old length in between, or bound one that has yet to store it.
     pub fn lower_floor(&self, path: &Path, len: u64) -> io::Result<()> {
         let mut floors = self.floors.lock();
         crate::core::torn_tail::lower_floor_in(&mut floors, &self.path, path, len)
@@ -3341,7 +3525,7 @@ impl Wal {
         resolve: impl Fn(u64) -> Option<PathBuf>,
         upto: Option<u64>,
     ) -> io::Result<RecoveryStats> {
-        Self::replay_log(path.as_ref(), resolve, upto, None, None, None)
+        Self::replay_log(path.as_ref(), resolve, upto, None, None, None, &mut Vec::new())
     }
 
     /// [`Wal::recover_upto`] over files restored from a copy taken when the
@@ -3368,7 +3552,7 @@ impl Wal {
         upto: Option<u64>,
         copied_at: u64,
     ) -> io::Result<RecoveryStats> {
-        Self::replay_log(path.as_ref(), resolve, upto, Some(copied_at), None, None)
+        Self::replay_log(path.as_ref(), resolve, upto, Some(copied_at), None, None, &mut Vec::new())
     }
 
     /// [`Wal::recover_restoring`] over only the records `span` selects
@@ -3381,7 +3565,7 @@ impl Wal {
         copied_at: u64,
         span: &ReplaySpan,
     ) -> io::Result<RecoveryStats> {
-        Self::replay_log(path.as_ref(), resolve, upto, Some(copied_at), Some(span), None)
+        Self::replay_log(path.as_ref(), resolve, upto, Some(copied_at), Some(span), None, &mut Vec::new())
     }
 
     /// [`Wal::recover_span`] that also leaves out every commit stamped after
@@ -3397,7 +3581,7 @@ impl Wal {
         span: &ReplaySpan,
         until: Option<TimeCut>,
     ) -> io::Result<RecoveryStats> {
-        Self::replay_log(path.as_ref(), resolve, upto, Some(copied_at), Some(span), until)
+        Self::replay_log(path.as_ref(), resolve, upto, Some(copied_at), Some(span), until, &mut Vec::new())
     }
 
     /// [`Wal::recover_upto`] with [`Wal::recover_span_until`]'s time cut.
@@ -3407,10 +3591,13 @@ impl Wal {
         upto: Option<u64>,
         until: Option<TimeCut>,
     ) -> io::Result<RecoveryStats> {
-        Self::replay_log(path.as_ref(), resolve, upto, None, None, until)
+        Self::replay_log(path.as_ref(), resolve, upto, None, None, until, &mut Vec::new())
     }
 
     /// [`Wal::recover_upto`], and with `copied_at`, [`Wal::recover_restoring`].
+    /// `synced` takes the ids of the files it wrote, all durable when it
+    /// returns `Ok`.
+    #[allow(clippy::too_many_arguments)]
     fn replay_log(
         path: &Path,
         resolve: impl Fn(u64) -> Option<PathBuf>,
@@ -3418,6 +3605,7 @@ impl Wal {
         copied_at: Option<u64>,
         span: Option<&ReplaySpan>,
         until: Option<TimeCut>,
+        synced: &mut Vec<u64>,
     ) -> io::Result<RecoveryStats> {
         let inside = |ordinal: u64| span.is_none_or(|s| s.contains(ordinal));
         let mut stats = RecoveryStats::default();
@@ -3624,9 +3812,11 @@ impl Wal {
         }
 
         // Recovery is only complete once what it wrote is itself durable.
-        for target in open_files.values_mut().flatten() {
+        for (file_id, target) in &open_files {
+            let Some(target) = target else { continue };
             let _synced = crate::core::sync_audit::note_file("wal.recover.data_file", target);
             target.sync_data()?;
+            synced.push(*file_id);
         }
 
         Ok(stats)
@@ -3907,6 +4097,10 @@ pub(crate) mod test_hooks {
         /// Fails the next extension of the log with zeros, on this thread.
         pub static FAIL_PREALLOC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 
+        /// The longest payload one record takes on this thread, for a write
+        /// logged as several without 256 MiB of it.
+        pub static RECORD_PAYLOAD: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+
         /// Makes the next WAL write on this thread put only this many bytes
         /// in the file and then fail, as a full disk or EIO would.
         pub static SHORT_WAL_WRITE: std::cell::Cell<Option<usize>> =
@@ -3945,6 +4139,16 @@ pub(crate) mod test_hooks {
         /// Runs inside `Wal::checkpoint` after its first pending check and
         /// before it captures what its sync pass covers.
         pub static BEFORE_CHECKPOINT_CAPTURE: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+            const { std::cell::RefCell::new(None) };
+
+        /// Runs inside `Wal::checkpoint` after its data-file sync pass and
+        /// before the lengths it sampled are recorded as floors.
+        pub static BEFORE_FLOORS_RECORDED: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+            const { std::cell::RefCell::new(None) };
+
+        /// Runs after a replay settled the floors and before its log is
+        /// emptied.
+        pub static BEFORE_REPLAYED_LOG_DROPPED: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
             const { std::cell::RefCell::new(None) };
 
         /// Runs inside `Wal::checkpoint` after its data-file sync pass and
@@ -4320,7 +4524,8 @@ pub fn open_and_recover(dir: &str) -> io::Result<(Arc<Wal>, RecoveryStats)> {
     cut_torn_tails_before_replay(dir, &wal)?;
 
     let files = wal.clone();
-    let stats = Wal::recover(&wal_path, move |id| files.resolve_for_replay(id))?;
+    let mut synced = Vec::new();
+    let stats = Wal::replay_log(&wal_path, move |id| files.resolve_for_replay(id), None, None, None, None, &mut synced)?;
 
     // Resume the commit sequence where the previous run left off, so it stays
     // monotonic across restarts and can serve as a durable point-in-time token.
@@ -4348,6 +4553,15 @@ pub fn open_and_recover(dir: &str) -> io::Result<(Arc<Wal>, RecoveryStats)> {
             stats.unresolved,
             stats.truncated_tail
         );
+        // The replay may have cut files below their floors, and once the log is
+        // gone nothing says so.
+        settle_floors_after_replay(dir, &wal, &synced)?;
+        #[cfg(test)]
+        test_hooks::BEFORE_REPLAYED_LOG_DROPPED.with(|hook| {
+            if let Some(f) = hook.borrow_mut().as_mut() {
+                f();
+            }
+        });
         // The log has served its purpose; a fresh one starts empty.
         wal.truncate()?;
     } else {
@@ -4363,11 +4577,114 @@ pub fn open_and_recover(dir: &str) -> io::Result<(Arc<Wal>, RecoveryStats)> {
 /// a durable floor, then clamps the floors to what is there.
 fn cut_torn_tails_before_replay(dir: &str, wal: &Wal) -> io::Result<()> {
     let mut floors = wal.floors.lock();
-    crate::core::torn_tail::cut_torn_tails(Path::new(dir), &floors)?;
+    if let Err(refused) = crate::core::torn_tail::cut_torn_tails(Path::new(dir), &floors) {
+        // A replay that was itself cut short may have cut a file below its
+        // floor and written only some of what follows. The log still holds
+        // that cut and everything after it.
+        if !lower_floors_to_logged_cuts(wal, &mut floors) {
+            return Err(refused);
+        }
+        crate::core::torn_tail::cut_torn_tails(Path::new(dir), &floors)?;
+    }
     if floors.reconcile(Path::new(dir)) {
         let at = crate::core::torn_tail::Floors::path_for(&wal.path);
         if let Err(e) = floors.store(&at) {
             log::error!("Could not update the durable floors in {}: {}", at.display(), e);
+        }
+    }
+    Ok(())
+}
+
+/// Lowers the floor of each file the log's committed records cut to its lowest
+/// such cut: every byte past that is in the log. In memory only, for the check
+/// before the replay that makes those cuts again. Whether any floor changed.
+fn lower_floors_to_logged_cuts(wal: &Wal, floors: &mut crate::core::torn_tail::Floors) -> bool {
+    let cuts = match committed_cuts(&wal.path) {
+        Ok(cuts) => cuts,
+        Err(e) => {
+            log::error!("Could not read the cuts in {}: {}", wal.path.display(), e);
+            return false;
+        }
+    };
+    let mut changed = false;
+    for (file_id, len) in cuts {
+        if let Some(path) = wal.resolve_for_replay(file_id)
+            && let Ok(meta) = std::fs::metadata(&path)
+        {
+            let to = crate::core::torn_tail::classify_path(&path).map_or(len, |kind| kind.whole(len));
+            changed |= floors.lower(crate::core::torn_tail::FileIdentity::of(&path, &meta), to);
+        }
+    }
+    changed
+}
+
+/// The lowest length each file is cut to by the records a replay of the log at
+/// `path` would apply.
+fn committed_cuts(path: &Path) -> io::Result<HashMap<u64, u64>> {
+    let mut committed: HashSet<u64> = HashSet::new();
+    let mut cuts: Vec<(u64, u64, u64, u64)> = Vec::new();
+    let mut barriers: Vec<(u64, u64, u64)> = Vec::new();
+    let mut scan = LogScanner::open(path)?;
+    let mut at = 0u64;
+    while let Some(h) = scan.next()? {
+        at += 1;
+        // A stamp's `txn` is a time.
+        if h.flags & FLAG_TIME != 0 {
+            continue;
+        }
+        if h.flags & FLAG_COMMIT != 0 {
+            committed.insert(h.txn);
+        } else if h.flags & FLAG_FORGET != 0 {
+            barriers.push((h.txn, h.file_id, at));
+        } else if h.flags & FLAG_TRUNCATE != 0 {
+            cuts.push((h.txn, h.file_id, h.offset, at));
+        }
+    }
+    let mut lowest: HashMap<u64, u64> = HashMap::new();
+    for (txn, file_id, len, at) in cuts {
+        let voided = barriers.iter().any(|&(by, id, after)| id == file_id && after > at && committed.contains(&by));
+        if committed.contains(&txn) && !voided {
+            let kept = lowest.entry(file_id).or_insert(len);
+            *kept = (*kept).min(len);
+        }
+    }
+    Ok(lowest)
+}
+
+/// Takes the lengths a replay left as the floors, and stores them before its
+/// log is emptied. A crash before the store replays the same log again.
+///
+/// Raised as well as lowered for the files it wrote, `synced`: they are
+/// durable to their ends, and with the log goes the only other copy. Left at a
+/// cut the file has since grown past, the floor would let a later loss of
+/// those records pass for a torn append.
+///
+/// Where they cannot be stored, the file on disk goes instead: without it the
+/// next open checks nothing, while one naming a floor above a file it was
+/// rightly cut below would refuse the database after its next torn append.
+fn settle_floors_after_replay(dir: &str, wal: &Wal, synced: &[u64]) -> io::Result<()> {
+    use crate::core::torn_tail::{FileIdentity, Floors, classify_path};
+    let mut floors = wal.floors.lock();
+    let at = Floors::path_for(&wal.path);
+    for &file_id in synced {
+        if let Some(path) = wal.resolve_for_replay(file_id)
+            && let Some(kind) = classify_path(&path)
+            && let Ok(meta) = std::fs::metadata(&path)
+        {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            floors.set(FileIdentity::of(&path, &meta), &name, kind.whole(meta.len()));
+        }
+    }
+    floors.reconcile(Path::new(dir));
+    // Compared with the disk's: the store before the replay may have failed.
+    if Floors::load(&at) == *floors {
+        return Ok(());
+    }
+    if let Err(e) = floors.store(&at) {
+        log::error!("Could not update the durable floors in {}: {}; removing them", at.display(), e);
+        match std::fs::remove_file(&at) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => sync_parent_dir(&at)?,
         }
     }
     Ok(())
@@ -4767,19 +5084,67 @@ impl Wal {
     }
 }
 
-/// Checkpoints every installed log, for process shutdown.
+/// The most logs [`checkpoint_all`] works on at once.
+const CHECKPOINTS_AT_ONCE: usize = 8;
+
+/// Checkpoints every installed log that holds anything, for process
+/// shutdown: up to [`CHECKPOINTS_AT_ONCE`] at a time, a thread each, since a
+/// checkpoint is mostly the disk's syncs and the logs share no file. A log
+/// that fails is logged and stops no other; the error returned is that of the
+/// first by path.
 pub fn checkpoint_all() -> io::Result<()> {
-    let logs: Vec<Arc<Wal>> = wals().load().values().cloned().collect();
-    let mut first_err = None;
-    for w in logs {
-        if let Err(e) = w.checkpoint() {
-            log::error!("WAL checkpoint failed for {:?}: {}", w.path(), e);
-            first_err.get_or_insert(e);
+    checkpoint_all_until(None).map(|_| ())
+}
+
+/// [`checkpoint_all`], none begun after `until`; how many were left. A log
+/// left as it is holds nothing back: the next start replays it.
+pub(crate) fn checkpoint_all_until(until: Option<std::time::Instant>) -> io::Result<usize> {
+    checkpoint_each(&every_log(), CHECKPOINTS_AT_ONCE, until)
+}
+
+/// [`checkpoint_all`], `at_once` logs at a time: fewer beside sessions that
+/// wait for the same disk.
+pub(crate) fn checkpoint_all_by(at_once: usize) -> io::Result<()> {
+    checkpoint_each(&every_log(), at_once, None).map(|_| ())
+}
+
+fn every_log() -> Vec<Arc<Wal>> {
+    let mut logs: Vec<Arc<Wal>> = wals().load().values().cloned().collect();
+    logs.sort_by(|a, b| a.path().cmp(b.path()));
+    logs
+}
+
+fn checkpoint_each(logs: &[Arc<Wal>], at_once: usize, until: Option<std::time::Instant>) -> io::Result<usize> {
+    let due: Vec<&Arc<Wal>> = logs.iter().filter(|w| !w.nothing_to_checkpoint()).collect();
+    let next = AtomicUsize::new(0);
+    let left = AtomicUsize::new(0);
+    let failed: Mutex<Vec<(usize, io::Error)>> = Mutex::new(Vec::new());
+    let work = || {
+        while let Some(w) = due.get(next.fetch_add(1, Ordering::Relaxed)) {
+            if until.is_some_and(|until| std::time::Instant::now() >= until) {
+                left.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            if let Err(e) = w.checkpoint() {
+                log::error!("WAL checkpoint failed for {:?}: {}", w.path(), e);
+                let at = due.iter().position(|d| Arc::ptr_eq(d, w)).unwrap_or(usize::MAX);
+                failed.lock().push((at, e));
+            }
         }
-    }
-    match first_err {
-        Some(e) => Err(e),
-        None => Ok(()),
+    };
+    std::thread::scope(|scope| {
+        // This thread is one of them, so all of it runs even where no other
+        // can be started.
+        for _ in 1..at_once.min(due.len()) {
+            if std::thread::Builder::new().name("wal-checkpoint".into()).spawn_scoped(scope, &work).is_err() {
+                break;
+            }
+        }
+        work();
+    });
+    match failed.into_inner().into_iter().min_by_key(|(at, _)| *at) {
+        Some((_, e)) => Err(e),
+        None => Ok(left.into_inner()),
     }
 }
 
@@ -5555,6 +5920,87 @@ mod tests {
         (t, wal)
     }
 
+    /// A row that goes into reclaimed room is written as an appended one is:
+    /// its statement's one sync covers it. Its commit synced the log each
+    /// time, once a row of an INSERT or a COPY.
+    #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rows_in_reclaimed_room_wait_for_no_sync() {
+        use crate::core::db_type::DbType;
+        use crate::core::row::row::{ColumnWritePayload, RowWrite};
+        use crate::core::row::row_pointer::RowPointerIterator;
+        use crate::core::storage_providers::traits::StorageIO;
+        let dir = temp_dir();
+        let (t, wal) = logged_table(dir.path(), 200).await;
+        t.wait_filters_ready().await.unwrap();
+        t.delete_rows(
+            "id < 200",
+            {
+                let calc = crate::core::row::schema::SchemaCalculator;
+                let mut cols = smallvec::SmallVec::new();
+                for f in t.schema.fields.iter() {
+                    let (column_offset, schema_id) = calc.calculate_schema_offset(&f.name, &t.schema.fields);
+                    cols.push(crate::core::row::row::ColumnFetchingData {
+                        column_offset,
+                        column_type: f.db_type.clone(),
+                        size: f.size,
+                        schema_id,
+                    });
+                }
+                crate::core::row::row::RowFetch { columns_fetching_data: cols }
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(t.vacuum_now().await.unwrap().reclaimed_bytes > 0);
+
+        let row = |i: u64| {
+            let payload = |bytes: &[u8], write_order: u32, column_type: DbType| {
+                let mut mb = crate::memory_pool::MEMORY_POOL.acquire(bytes.len());
+                mb.into_slice_mut().copy_from_slice(bytes);
+                let size = column_type.get_size();
+                ColumnWritePayload { data: mb, write_order, column_type, size }
+            };
+            let mut rw = RowWrite { columns_writing_data: smallvec::SmallVec::new() };
+            rw.columns_writing_data.push(payload(&i.to_le_bytes(), 0, DbType::U64));
+            rw.columns_writing_data.push(payload(format!("label-{i:04}").as_bytes(), 1, DbType::STRING));
+            rw
+        };
+        let data = t.data().unwrap();
+        let (length, reused) = (data.io_rows.get_len().await, data.free_space.reused_rows());
+        let durable = wal.durable.load(Ordering::Acquire);
+        for i in 1000..1050 {
+            t.insert_row(row(i)).await.unwrap();
+        }
+        // And many at once: the first of them into the room, the rest after.
+        let batch = t.pack((2000..2400).map(row).collect()).unwrap();
+        let written = t.append_packed(&batch, crate::core::mvcc::transaction::FROZEN_TX).await.unwrap();
+        assert!(matches!(written, crate::core::row::table::load::Appended::Written));
+        assert_eq!(wal.durable.load(Ordering::Acquire), durable, "a row in reclaimed room took a sync of its own");
+        assert_eq!(wal.pending_transactions(), 0);
+        assert!(data.free_space.reused_rows() >= reused + 150, "{} rows went into the room", data.free_space.reused_rows() - reused);
+        assert!(data.io_rows.get_len().await > length, "the rows past the room are appended");
+
+        // Each row reads back whole, one written alone, one in a batch.
+        let mut it = RowPointerIterator::new(data.io_pointers.clone()).await.unwrap();
+        let mut found = 0;
+        while let Some((_, pointer)) = it.next_row_pointer_with_offset().await.unwrap() {
+            if pointer.deleted {
+                continue;
+            }
+            let mut stored = vec![0u8; pointer.length as usize];
+            let mut at = pointer.position;
+            data.io_rows.read_data_into_buffer(&mut at, &mut stored).await.unwrap();
+            let id = u64::from_le_bytes(stored[..8].try_into().unwrap());
+            let label = format!("label-{id:04}");
+            assert!(stored.ends_with(label.as_bytes()), "row {id} at {} is not whole", pointer.position);
+            found += 1;
+        }
+        assert_eq!(found, 450);
+        let _ = remove_for(&dir.path().to_string_lossy());
+    }
+
     /// A storage transaction opened inside a helper must be ended on every
     /// path. One left open after a failed commit kept the log's pending count
     /// raised, and no checkpoint could run again — how a deployed node's log
@@ -6121,15 +6567,10 @@ mod tests {
         exec_sql(&db, &format!("INSERT INTO t (id, v) VALUES {};", values.join(", "))).await;
         exec_sql(&db, "DELETE FROM t WHERE id > 20;").await;
 
-        // An open transaction holding an in-place write: every checkpoint
-        // declines while it is there.
+        // A copy of the files being taken: no checkpoint runs, and no file is
+        // cut under it.
         let wal = wal_for(&dir_str).expect("a log");
-        let scratch = dir.path().join("scratch.db");
-        std::fs::write(&scratch, vec![0u8; 16]).unwrap();
-        let scratch_id = file_id_for_name("scratch.db");
-        wal.register_file(scratch_id, &scratch).unwrap();
-        let pending = wal.begin();
-        wal.log_in_place(pending, scratch_id, 0, b"held").unwrap();
+        let hold = wal.hold_checkpoints();
 
         // It succeeds, as PostgreSQL's does, and says why with a WARNING the
         // wire layer sends ahead of the completion.
@@ -6140,7 +6581,7 @@ mod tests {
         .await;
         assert_eq!(out[0], 0, "VACUUM FULL failed: {}", String::from_utf8_lossy(&out[1..]));
         assert_eq!(notices.len(), 1, "no warning that the space was not returned");
-        assert_eq!((notices[0].severity, notices[0].sqlstate), ("WARNING", "01000"));
+        assert_eq!((notices[0].severity, &*notices[0].sqlstate), ("WARNING", "01000"));
         assert!(notices[0].message.contains("could not return the space"), "{:?}", notices[0]);
         let table = db.table_for_tests("t").unwrap();
         assert_eq!(table.vacuum_stats().unwrap().full_untruncated.load(Ordering::Relaxed), 1);
@@ -6148,8 +6589,8 @@ mod tests {
         let rows = exec_sql(&db, "SELECT id FROM t WHERE id > 0").await;
         assert_eq!(crate::core::row::row::vec_into_rows(&rows[1..]).unwrap().len(), 20);
 
-        // Once the log can be cut, the same statement returns the space.
-        wal.commit_txn(pending).unwrap();
+        // Without it, the same statement returns the space.
+        drop(hold);
         let notices = crate::core::notice::collect(async {
             let out = exec_sql(&db, "VACUUM FULL t;").await;
             assert_eq!(out[0], 0, "{}", String::from_utf8_lossy(&out[1..]));
@@ -6158,6 +6599,81 @@ mod tests {
         .await;
         assert!(notices.is_empty(), "{notices:?}");
         assert_eq!(table.vacuum_stats().unwrap().full_untruncated.load(Ordering::Relaxed), 1);
+    }
+
+    /// Where a transaction always holds an in-place write, every checkpoint
+    /// declines. Compaction kept both tails then, and new pointer records go
+    /// at the end of their file: it grew with every one, for as long as that
+    /// went on. The files are cut all the same, and a crash replays the cut.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compaction_bounds_the_files_while_checkpoints_decline() {
+        use crate::core::row::row_pointer::ROW_POINTER_RECORD_LEN;
+        use crate::core::storage_providers::traits::StorageIO;
+        let _ = crate::MAX_PERMITS_THREADS.set(4);
+        let _ = crate::BATCH_SIZE.set(1024);
+        let dir = temp_dir();
+        let live = dir.path().join("live");
+        std::fs::create_dir_all(&live).unwrap();
+        let live_str = live.to_string_lossy().to_string();
+        let db = rclite::Arc::new(crate::core::database::Database::new(&live_str).await);
+        exec_sql(&db, "CREATE TABLE t (id UBIGINT, v VARCHAR);").await;
+        exec_sql(&db, "INSERT INTO t (id, v) VALUES (1, 'first'), (2, 'second');").await;
+
+        let wal = wal_for(&live_str).expect("a log");
+        let scratch = live.join("scratch.db");
+        std::fs::write(&scratch, vec![0u8; 16]).unwrap();
+        let scratch_id = file_id_for_name("scratch.db");
+        wal.register_file(scratch_id, &scratch).unwrap();
+        let pending = wal.begin();
+        wal.log_in_place(pending, scratch_id, 0, b"held").unwrap();
+        assert!(!wal.checkpoint().unwrap());
+
+        let table = db.table_for_tests("t").unwrap().clone();
+        let slots = async || table.data().unwrap().io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64;
+        for round in 0..3 {
+            let values: Vec<String> = (100..300).map(|i| format!("({i}, '{}')", "x".repeat(50))).collect();
+            exec_sql(&db, &format!("INSERT INTO t (id, v) VALUES {};", values.join(", "))).await;
+            exec_sql(&db, "DELETE FROM t WHERE id >= 100;").await;
+            assert!(slots().await >= 202);
+            let report = crate::core::auto_compact::CHECKPOINT_BUDGET
+                .scope(std::time::Duration::from_millis(1), table.compact())
+                .await
+                .expect("compaction");
+            assert!(report.truncation_skipped.is_none() && report.pointer_bytes_freed > 0, "{report:?}");
+            assert_eq!(slots().await, 2, "round {round}");
+        }
+        exec_sql(&db, "INSERT INTO t (id, v) VALUES (3, 'third');").await;
+        assert!(!wal.checkpoint().unwrap(), "the log still holds all of it");
+
+        // What a crash leaves here: every record since the start is replayed
+        // over files that are already cut.
+        let crashed = dir.path().join("crashed");
+        std::fs::create_dir_all(&crashed).unwrap();
+        for entry in std::fs::read_dir(&live).unwrap().flatten() {
+            if entry.file_type().unwrap().is_file() {
+                std::fs::copy(entry.path(), crashed.join(entry.file_name())).unwrap();
+            }
+        }
+        let crashed_str = crashed.to_string_lossy().to_string();
+        // The pool file names absolute paths: the first directory's.
+        #[cfg(feature = "storage_pools")]
+        {
+            let pool = crashed.join(crate::core::storage::POOL_FILE);
+            if let Ok(text) = std::fs::read_to_string(&pool) {
+                std::fs::write(&pool, text.replace(&live_str, &crashed_str)).unwrap();
+            }
+        }
+        let again = rclite::Arc::new(crate::core::database::Database::new(&crashed_str).await);
+        let rows = exec_sql(&again, "SELECT v FROM t WHERE id > 0").await;
+        assert_eq!(crate::core::row::row::vec_into_rows(&rows[1..]).unwrap().len(), 3);
+        let reopened = again.table_for_tests("t").unwrap().clone();
+        let len = reopened.data().unwrap().io_pointers.get_len().await;
+        assert_eq!(len, 3 * ROW_POINTER_RECORD_LEN as u64, "the replay grew the file back");
+
+        wal.commit_txn(pending).unwrap();
+        drop((table, reopened, db, again));
+        let _ = remove_for(&live_str);
+        let _ = remove_for(&crashed_str);
     }
 
     /// A checkpoint syncs the files the log's records describe, not every
@@ -6478,6 +6994,44 @@ mod tests {
         let stats = Wal::recover(&wal_path, resolver(data.clone())).unwrap();
         assert_eq!(stats.applied, 2);
         assert_eq!(read_file(&data), b"firstsecond");
+    }
+
+    /// A stop's checkpoints: every log that holds records ends empty, one
+    /// that holds none is not synced again, and a poisoned one is reported
+    /// and stops no other.
+    ///
+    /// Mutations: the first error ending the loop (the logs after it keep
+    /// their records); `nothing_to_checkpoint` answering for a poisoned log
+    /// (no error); the deadline not looked at (the logs are cut after it).
+    #[test]
+    fn a_stop_checkpoints_every_log_that_holds_anything() {
+        let dir = temp_dir();
+        let log = |name: &str| {
+            let at = dir.path().join(name);
+            std::fs::create_dir(&at).unwrap();
+            std::fs::write(at.join("table.db"), b"").unwrap();
+            let wal = Arc::new(Wal::open(at.join(DEFAULT_WAL_NAME)).unwrap());
+            wal.register_file(file_id_for_name("table.db"), at.join("table.db")).unwrap();
+            wal
+        };
+        let logs: Vec<Arc<Wal>> = (0..12).map(|i| log(&format!("d{i:02}"))).collect();
+        for w in &logs[..10] {
+            w.log_and_commit(file_id_for_name("table.db"), 0, b"payload").unwrap();
+        }
+        logs[0].poison("a test's failure".to_string());
+        assert!(!logs[0].nothing_to_checkpoint() && !logs[1].nothing_to_checkpoint());
+        assert!(logs[10].nothing_to_checkpoint() && logs[11].nothing_to_checkpoint());
+        // Past its deadline a stop leaves them all to the next start.
+        assert_eq!(checkpoint_each(&logs, CHECKPOINTS_AT_ONCE, Some(std::time::Instant::now())).unwrap(), 10);
+        assert!(logs[1].bytes_since_checkpoint() > 0, "a log was cut after the deadline");
+        checkpoint_each(&logs, CHECKPOINTS_AT_ONCE, None).expect_err("the poisoned log was not reported");
+        assert!(logs[0].bytes_since_checkpoint() > 0, "a poisoned log was cut");
+        for w in &logs[1..] {
+            assert_eq!(w.bytes_since_checkpoint(), 0, "{:?}", w.path());
+            assert!(w.nothing_to_checkpoint(), "{:?}", w.path());
+        }
+        assert_eq!(checkpoint_each(&logs[1..], 1, None).unwrap(), 0);
+        assert_eq!(checkpoint_each(&[], 8, None).unwrap(), 0);
     }
 
     #[test]

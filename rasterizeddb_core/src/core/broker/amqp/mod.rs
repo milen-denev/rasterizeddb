@@ -139,7 +139,7 @@ pub async fn serve(listeners: Listeners, served: impl Into<listen::Served>, conf
                 return;
             };
             let mut conn = Conn::new(shared);
-            if let Err(e) = conn.run(socket).await {
+            if let Some(Err(e)) = listen::until_ended(conn.run(socket)).await {
                 if !matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof) {
                     log::warn!("amqp: connection from {peer} ended: {e}");
                 }
@@ -480,10 +480,11 @@ impl Conn {
         }
         // The connection is going: what its last frames deleted is not
         // waited for.
-        for (kind, name, created) in std::mem::take(&mut self.acl_effects) {
-            if !created {
-                acl::removed_detached(&self.database, &self.shared.main, kind, &name);
-            }
+        let mut gone = std::mem::take(&mut self.acl_effects);
+        gone.retain(|(_, _, created)| !created);
+        if !gone.is_empty() {
+            let gone = gone.into_iter().map(|(kind, name, _)| (kind, name)).collect();
+            acl::removed_detached(&self.database, &self.shared.main, gone, std::mem::take(&mut self._session));
         }
     }
 

@@ -192,11 +192,15 @@ pub(crate) mod stored_calls;
 pub(crate) mod plpgsql_inline;
 pub(crate) mod plpgsql_conditions;
 pub(crate) mod plpgsql_types;
+pub(crate) mod plpgsql_statements;
 pub mod triggers;
 pub mod merge;
 pub mod policies;
 pub(crate) mod zoned;
 pub mod privileges;
+
+#[cfg(test)]
+mod catalogue_mark_tests;
 
 #[cfg(test)]
 mod rename_column_tests;

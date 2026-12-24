@@ -248,7 +248,8 @@ process list.
 | `--s3-snapshot-interval-secs` | 86400 | 0 = manual only. See §10.9 |
 | `--s3-wal-flush-secs` | 300 | The recovery point objective |
 | `--s3-wal-bundle-mb` | 64 | Flush early when staging reaches this |
-| `--s3-retain-snapshots` | 7 | 0 = keep everything |
+| `--s3-retain-snapshots` | 7 | 0 = keep everything, the snapshots of the next row too |
+| `--s3-retain-change-snapshots` | half of the above, at least 1 | Kept beside them: snapshots taken because a change needed one. See below |
 | `--s3-rollover-hours` | 0 | Fresh snapshot, then delete every earlier generation. 0 = never |
 | `--s3-incremental-min-mb` | 0 | Files of at least this many MiB are stored by content and reused. 0 = every snapshot is one full archive. §10.15 |
 | `--s3-incremental-chunk-mb` | 32 | Size of the pieces a large file is stored in |
@@ -358,8 +359,26 @@ cluster (sharding.md §12).
   `archived`), `restorable`, `shard`, `map_epoch`, `map_digest`, `prepared`,
   `points` and `map`.
 - Retention (`BACKUP PRUNE`, `--s3-retain-snapshots`, `--s3-rollover-hours`)
-  keeps the snapshot and the bundles a mark needs. A mark is kept until it is
-  dropped, and so is its storage.
+  does not keep a snapshot because of a mark. A mark goes with the last snapshot
+  it can be restored from, and until then the bundles it needs are kept.
+- Retention waits for whoever reads a snapshot. A restore, on any server or from
+  the command line, and a standby's first copy write an object under
+  `<prefix>/readers/` that names the snapshot and expires after an hour; they
+  renew it every five minutes and delete it at the end. The snapshot and the log
+  it needs stay until then. A reader that may not write to the bucket restores
+  all the same, with a warning in its log, and is not waited for; neither is one
+  older than 1.2.10.
+- A table moved to another location, a database restored, branched or taken into
+  backups: each needs a snapshot at once, whose id ends in `-change`. They do
+  not use up `--s3-retain-snapshots`: that many scheduled ones are kept, and the
+  newest that many of any kind, so every point past the oldest of those can be
+  restored to. Of the older ones taken for a change,
+  `--s3-retain-change-snapshots` are kept too. At most twice
+  `--s3-retain-snapshots` plus those, then. Past that, one that only copied new
+  databases goes first, then the oldest of the database with the most.
+  `BACKUP ROLLOVER` still leaves one snapshot.
+- A snapshot that a restore on the same server is reading is kept until a prune
+  after the restore, also past these numbers.
 - Marks are a list in the catalogue. A catalogue without marks is written as
   before. A server older than 1.2.10 reads one with marks, but drops them when
   it writes it, and its pruning does not know them: do not let an older server
@@ -375,8 +394,8 @@ volume or object count.
 | Snapshot ≤ one part | 1 `PUT` + 1 manifest `PUT` |
 | Snapshot, *n* parts | 1 create + *n* parts + 1 complete + 1 manifest |
 | Archive flush | 1 `PUT` per bundle + 1 manifest `PUT` |
-| Retention prune | 1 manifest `PUT` + 1 batch delete per 1000 objects |
-| Restore | 1 manifest `GET` + 1 snapshot `GET` + 1 `GET` per needed bundle |
+| Retention prune | 1 manifest `PUT` + 1 batch delete per 1000 objects + 2 lists of `readers/` |
+| Restore | 2 manifest `GET` + 1 snapshot `GET` + 1 `GET` per needed bundle + 1 `PUT` and 1 delete under `readers/`, and a `PUT` every 5 minutes |
 
 A database writing ten times as fast makes the same number of requests: the
 flush bundles every segment cut since the last one into a single object. At the
@@ -611,7 +630,9 @@ ever produced a base.
 Each loop now reads what the catalogue says was last done and waits out the
 remainder:
 
-* **Snapshots** measure from the newest `SnapshotEntry.finished_at`. An empty
+* **Snapshots** measure from the newest `SnapshotEntry.finished_at` of one that
+  was scheduled or asked for; one taken for a change does not put the next one
+  off. An empty
   catalogue is due *immediately*, whatever `--s3-snapshot-interval-secs` says
   and including `0` — "manual" is a choice about the schedule, not a request to
   keep paying for log that cannot be replayed. A base snapshot that fails is
@@ -1116,7 +1137,9 @@ Things the implementation cannot do for you:
 - **Restrict the credentials.** The client needs `s3:PutObject`,
   `s3:GetObject`, `s3:DeleteObject`, `s3:AbortMultipartUpload`,
   `s3:ListBucket` and `s3:ListBucketMultipartUploads` on the prefix, and
-  nothing else. The second copy (§10.19) needs the same on its own prefix.
+  nothing else. The second copy (§10.19) needs the same on its own prefix. A
+  server that only restores needs `s3:GetObject`; give it `s3:PutObject` and
+  `s3:DeleteObject` on `<prefix>/readers/` too, so that retention waits for it.
 - **Verify a restore, on a schedule.** `VERIFY BACKUP` does the whole drill
   in one statement: it restores the newest snapshot and its archived log (or
   `FROM SNAPSHOT '<id>'`, `AT LSN n`, `AT TIME '<t>'`) into a scratch
@@ -1378,7 +1401,8 @@ covered:
 | `copy_files_between` (rename, `ALTER` rewrite backup and its restore, block DDL) | Copied bytes logged after the copy (15.1) |
 | `copy_between` (`STORAGE MOVE` and `REBALANCE`, to a directory or a store) | Logged emptying and copied bytes in the destination's log, and a `replaced` fence in the database's own log (the table left this stream) |
 | Compaction's tail cut, `copy_between`'s emptying | `truncate_logged`: a `FLAG_TRUNCATE` record |
-| Mirror resync to a backup location, a partition map's torn-tail cut, a failed append's cut back | Plain `truncate`, as before: a backup location has no log, and the other two cut bytes no committed record wrote |
+| A partition map's torn-tail cut, a failed append's cut back | Plain `truncate`, as before: they cut bytes no committed record wrote |
+| Rebuilding a file in a backup location | A new file in place of the old one, whose records in that location's log are void; in the file itself, through that log, when it is open elsewhere |
 | Barrier-voided deletes (`DROP TABLE`, a rename's old files, rewrites) | Already logged barriers |
 | Bulk load (`IMPORT`, `core::bulk_load`) | `replaced` fence at the import's end |
 | Branch copy, restore-to-branch, `RESET`/`PROMOTE BRANCH`, start-up's promote recovery | Branch drops the generation file; `attach`/`finish_promote` forget it; the open fences `replaced`. A branch's own replay of its parent's log honours generations too |

@@ -119,6 +119,12 @@ pub trait UserRouting: Send + Sync {
     fn epoch(&self) -> u64 {
         0
     }
+    /// The shards some route names, each once and in id order. A login
+    /// without a route is asked for on one of them, so that it takes the time
+    /// of one that has a route (`login_keys`). Asked once per such login.
+    fn shards(&self) -> Vec<u32> {
+        Vec::new()
+    }
     /// The handle of the route [`UserRouting::pin`] answers from, which the
     /// session keeps (`None`: nothing to watch, as for an unmapped login).
     fn watch(&self, _database: &str, _role: &str) -> Option<Arc<RouteWatch>> {

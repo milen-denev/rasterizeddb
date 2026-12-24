@@ -19,6 +19,9 @@ use tokio_postgres::{AsyncMessage, NoTls, SimpleQueryMessage};
 /// What the database `full` may hold; 0 is no limit.
 static FULL: AtomicU64 = AtomicU64::new(0);
 
+/// How long a statement of the database `timed` may run; 0 is no limit.
+static TIMED: AtomicU64 = AtomicU64::new(0);
+
 /// As the strict policy of the licensed crate rules on these points.
 struct Strict;
 
@@ -34,7 +37,12 @@ impl TenancyPolicy for Strict {
     }
     fn limits(&self, database: &str) -> TenantLimits {
         let max = FULL.load(Ordering::SeqCst);
-        TenantLimits { max_bytes: (database == "full" && max > 0).then_some(max), ..TenantLimits::default() }
+        let timed = TIMED.load(Ordering::SeqCst);
+        TenantLimits {
+            max_bytes: (database == "full" && max > 0).then_some(max),
+            statement_timeout_ms: (database == "timed" && timed > 0).then_some(timed),
+            ..TenantLimits::default()
+        }
     }
 }
 
@@ -177,6 +185,35 @@ async fn another_customers_session_is_not_there_to_signal() {
     gone.await.expect("the connection is closed");
 }
 
+/// A limit holds from when it is set, for a session that was open and for a
+/// statement that runs, and is gone when it is taken away. The operator has
+/// none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_changed_statement_limit_reaches_open_and_busy_sessions() {
+    let (server, _) = start(&["timed"]).await;
+    let idle = Client::connect(&server, "timed", "clerk", "pw").await;
+    let busy = Client::connect(&server, "timed", "clerk", "pw").await;
+    let operator = Client::connect(&server, "timed", "rasterized", "boot").await;
+    busy.run("SET statement_timeout = '1h'").await;
+    // As the server's own start does.
+    tokio::spawn(rasterizeddb_core::core::tenant_limits::hold_running());
+
+    let limit = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        TIMED.store(300, Ordering::SeqCst);
+    };
+    let long = async { tokio::join!(busy.refusal("SELECT pg_sleep(60)"), operator.rows("SELECT pg_sleep(4)"), limit) };
+    let ((code, message), slept, ()) = tokio::time::timeout(Duration::from_secs(20), long).await.expect("the limit ends it");
+    assert_eq!(code, "57014", "{message}");
+    assert_eq!(slept.len(), 1, "the operator's goes on");
+
+    assert_eq!(tokio::time::timeout(Duration::from_secs(20), idle.refusal("SELECT pg_sleep(60)")).await.expect("held to it").0, "57014");
+    assert_eq!(idle.rows("SHOW statement_timeout").await, ["300ms"]);
+    TIMED.store(0, Ordering::SeqCst);
+    assert_eq!(idle.rows("SELECT pg_sleep(1)").await.len(), 1, "no limit now");
+    assert_eq!(busy.rows("SHOW statement_timeout").await, ["1h"], "its own is what it was");
+}
+
 /// The marks are of the whole server's backups.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_backup_marks_are_the_operators_to_see() {
@@ -220,9 +257,23 @@ async fn a_full_database_still_takes_the_operators_writes_and_the_catalogues() {
         "INSERT INTO t VALUES (2, 'b')",
         "UPDATE mine SET v = 'b'",
         "CREATE TABLE more (id INT PRIMARY KEY)",
+        // Their rows are read before the table is written.
+        "INSERT INTO mine SELECT g, repeat(md5(g::text), 40) FROM generate_series(10, 20) g",
+        "INSERT INTO mine SELECT q.a, 'b' FROM (VALUES (10), (11)) q(a)",
+        "WITH w AS (SELECT id + 10 AS id FROM mine) INSERT INTO mine SELECT id, 'b' FROM w",
+        "INSERT INTO mine SELECT d.id + 10, 'b' FROM (SELECT id FROM mine WHERE id > 0) d",
+        // Written by a statement the server runs for the client's.
+        "CREATE TEMP TABLE held (id INT)",
+        "CREATE MATERIALIZED VIEW kept AS SELECT id FROM mine",
+        "CREATE TABLE more AS SELECT id FROM mine",
+        "SELECT id INTO more FROM mine",
+        "DO $$ BEGIN INSERT INTO mine VALUES (2, 'b'); END $$",
+        "CREATE INDEX mine_v ON mine (v)",
+        "ALTER TABLE mine ADD COLUMN w INT",
     ] {
         let (code, message) = clerk.refusal(sql).await;
         assert_eq!(code, "53100", "{sql}: {message}");
+        assert!(!message.contains("53100"), "{sql}: the code is in its own field: {message}");
     }
     for sql in ["GRANT SELECT ON mine TO other", "COMMENT ON TABLE mine IS 'a note'", "ALTER USER clerk PASSWORD 'pw2'"] {
         clerk.run(sql).await;

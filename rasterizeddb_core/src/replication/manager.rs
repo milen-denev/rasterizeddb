@@ -345,6 +345,10 @@ pub struct Replication {
     /// belong to. Their statements must not be captured again, or a mesh would
     /// echo every transaction forever.
     applying: DashMap<TxId, NodeId, ahash::RandomState>,
+
+    /// How many `applying` holds: every insert asks, and whether the map is
+    /// empty takes the lock of each of its shards.
+    applying_now: std::sync::atomic::AtomicUsize,
     peers: DashMap<String, Arc<PeerHandle>, ahash::RandomState>,
     stats: Stats,
     table_stamps: DashMap<String, TableStamp, ahash::RandomState>,
@@ -486,6 +490,7 @@ impl Replication {
             capture: DashMap::with_hasher(ahash::RandomState::new()),
             ever_captured: AtomicBool::new(false),
             applying: DashMap::with_hasher(ahash::RandomState::new()),
+            applying_now: std::sync::atomic::AtomicUsize::new(0),
             peers: DashMap::with_hasher(ahash::RandomState::new()),
             stats: Stats::default(),
             table_stamps: DashMap::with_hasher(ahash::RandomState::new()),
@@ -725,7 +730,7 @@ impl Replication {
     /// no write-ahead log, and nobody to ask how a transaction ended. For an
     /// in-memory database, and for tests of the pieces.
     pub fn open_storage(&self, dir: Option<&std::path::Path>) -> std::io::Result<()> {
-        self.open_storage_logged(dir, None, &|_| false)
+        self.open_storage_logged(dir, None, &|_| Ok(false))
     }
 
     /// Opens the log and the applied-position state, and settles what a crash
@@ -739,8 +744,10 @@ impl Replication {
     /// written ahead of the commit they describe (see [`ReplicationLog`] and
     /// [`AppliedState`]), so each may end in an entry whose transaction never
     /// committed. They are decided here, once, at the first open after the
-    /// crash: an aborted transaction's id is eventually forgotten and reads as
-    /// committed from then on.
+    /// crash. `committed` answers by what is on disk
+    /// (`TransactionManager::recorded_outcome`): in memory an aborted
+    /// transaction's id is eventually forgotten and reads as committed. Its
+    /// error is this open's.
     ///
     /// Opening twice is opening once: a `REPLICATION ENABLE` after the server
     /// start finds the storage as the start left it.
@@ -748,7 +755,7 @@ impl Replication {
         &self,
         dir: Option<&std::path::Path>,
         wal: Option<Arc<crate::core::wal::Wal>>,
-        committed: &dyn Fn(TxId) -> bool,
+        committed: &dyn Fn(TxId) -> std::io::Result<bool>,
     ) -> std::io::Result<()> {
         let mut storage = self.storage.lock();
         let wanted = dir.map(std::path::Path::to_path_buf);
@@ -777,8 +784,14 @@ impl Replication {
             self.stamp_tables(&[table], hlc, node);
         }
         let mut voided = 0usize;
-        for (origin, seq, tx) in log.take_undecided() {
-            if committed(tx) {
+        // All asked before any is voided: an error leaves the log as it was.
+        let undecided = log
+            .take_undecided()
+            .into_iter()
+            .map(|(origin, seq, tx)| Ok((origin, seq, committed(tx)?)))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        for (origin, seq, committed) in undecided {
+            if committed {
                 log.confirm(seq);
             } else {
                 voided += 1;
@@ -905,23 +918,27 @@ impl Replication {
     /// forever, each hop re-originating it under a fresh sequence that the
     /// deduplication could not recognise.
     pub fn enter_apply(&self, tx: TxId, origin: NodeId) {
-        self.applying.insert(tx, origin);
+        // Counted before it is in, and out before it is not.
+        self.applying_now.fetch_add(1, Ordering::SeqCst);
+        if self.applying.insert(tx, origin).is_some() {
+            self.applying_now.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     pub fn leave_apply(&self, tx: TxId) {
-        if !self.applying.is_empty() {
-            self.applying.remove(&tx);
+        if self.applies_any() && self.applying.remove(&tx).is_some() {
+            self.applying_now.fetch_sub(1, Ordering::SeqCst);
         }
     }
 
     /// `savepoint`, opened inside `block`, applies what `block` applies.
     pub fn inherit_apply(&self, block: TxId, savepoint: TxId) {
-        if self.applying.is_empty() {
+        if !self.applies_any() {
             return;
         }
         let origin = self.applying.get(&block).map(|origin| *origin);
         if let Some(origin) = origin {
-            self.applying.insert(savepoint, origin);
+            self.enter_apply(savepoint, origin);
         }
     }
 
@@ -960,9 +977,14 @@ impl Replication {
         self.halted.get(&origin).map(|why| why.value().clone())
     }
 
+    fn applies_any(&self) -> bool {
+        self.applying_now.load(Ordering::Acquire) != 0
+    }
+
+    /// One load while nothing is applied.
     #[inline]
     pub fn is_applying(&self, tx: TxId) -> bool {
-        !self.applying.is_empty() && self.applying.contains_key(&tx)
+        self.applies_any() && self.applying.contains_key(&tx)
     }
 
     /// Records that `node` wrote `tables` at `hlc`, for last-writer-wins.
@@ -1095,6 +1117,41 @@ impl Replication {
                 marker
             );
         }
+    }
+
+    /// What a transaction being prepared has buffered, for its commit after a
+    /// restart: the statements that survived, in the order they ran, and their
+    /// tables. `None` where nothing is buffered of anyone, as replication is
+    /// off.
+    pub fn copy_capture(&self, members: &[(TxId, bool)]) -> Option<(Vec<String>, Vec<String>)> {
+        if !self.is_active() {
+            return None;
+        }
+        let (mut statements, mut tables) = (Vec::new(), Vec::new());
+        for (id, _) in members.iter().filter(|(_, survived)| *survived) {
+            let Some(capture) = self.capture.get(id) else { continue };
+            statements.extend(capture.statements.iter().cloned());
+            for table in &capture.tables {
+                if !tables.contains(table) {
+                    tables.push(table.clone());
+                }
+            }
+        }
+        statements.sort_unstable_by_key(|(order, _)| *order);
+        Some((statements.into_iter().map(|(_, sql)| sql).collect(), tables))
+    }
+
+    /// Gives prepared transaction `tx`, whose family is `members`, what
+    /// [`Self::copy_capture`] read, unless something of it is still buffered.
+    pub fn put_capture_back(&self, tx: TxId, members: &[(TxId, bool)], (statements, tables): (Vec<String>, Vec<String>)) {
+        if statements.is_empty() || members.iter().any(|(id, _)| self.capture.contains_key(id)) {
+            return;
+        }
+        let ordered = |sql| (self.capture_order.fetch_add(1, Ordering::Relaxed), sql);
+        let capture = Capture { statements: statements.into_iter().map(ordered).collect(), tables };
+        // Before the entry, as in `note_statement`.
+        self.ever_captured.store(true, Ordering::Release);
+        self.capture.insert(tx, capture);
     }
 
     /// Drops what `tx` had buffered. A rolled-back transaction ships nothing.
@@ -1776,6 +1833,30 @@ mod tests {
         assert_eq!(record.tables, vec!["t".to_string(), "u".to_string()]);
         assert_eq!(record.origin, 1);
         assert_eq!(record.seq, 1);
+    }
+
+    /// A savepoint rolled back stays out, the rest keeps its order, and what
+    /// is still buffered is not put there twice.
+    #[test]
+    fn a_prepared_transactions_statements_are_put_back_whole() {
+        let replication = configured();
+        for (tx, sql, table) in [(7, "a", "t"), (8, "b", "u"), (9, "undone", "v"), (7, "c", "t")] {
+            replication.note_statement(tx, sql, Some(table));
+        }
+        let members = [(7, true), (8, true), (9, false)];
+        let kept = replication.copy_capture(&members).unwrap();
+        assert_eq!(replication.open_captures(), 3, "a copy");
+        replication.put_capture_back(7, &members, kept.clone());
+
+        let next = configured();
+        next.put_capture_back(7, &members, kept.clone());
+        next.put_capture_back(7, &members, kept);
+        for replication in [replication, next] {
+            let record = replication.commit_record_family(&members).unwrap();
+            assert_eq!((record.statements.join(" "), record.tables.join(" ")), ("a b c".to_string(), "t u".to_string()));
+            assert_eq!(replication.open_captures(), 0);
+        }
+        assert_eq!(Replication::new().copy_capture(&members), None);
     }
 
     #[test]

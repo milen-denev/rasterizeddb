@@ -606,7 +606,10 @@ async fn a_plain_store_table_loads_its_snapshot_after_a_restart() {
         _ => panic!("plain is not a plain table"),
     };
     table.index_load_settled().await;
-    assert_eq!(table.index_origin(), Origin::Loaded);
+    // Extended: the stop may keep the checkpoint's snapshot and leave a short
+    // tail to the open (`index_store::seal::kept_base`).
+    let origin = table.index_origin();
+    assert!(matches!(origin, Origin::Loaded | Origin::Extended), "{origin:?}");
     assert_eq!(rows_of(&db, "SELECT id FROM plain WHERE n = 3").await, 8);
     drop(table);
     let sidecar = || holds_objects(&store_files(&d).join("plain.db.ixs"));

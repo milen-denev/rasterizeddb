@@ -40,8 +40,15 @@ pub(crate) fn pow10(n: u32) -> BigInt {
     num_traits::pow(BigInt::from(10u32), n as usize)
 }
 
+/// Counts a step whose time grows with the product of two numbers' sizes in
+/// bits (`cancel::worked`): about a nanosecond for two words of 64.
+fn worked(a: u64, b: u64) {
+    crate::core::cancel::worked(64 + ((a / 64 + 1).saturating_mul(b / 64 + 1)) as usize);
+}
+
 /// `a / b` rounded half away from zero; `b` is not zero.
 fn div_round(a: &BigInt, b: &BigInt) -> BigInt {
+    worked(a.bits(), b.bits());
     let (a, b) = if b.is_negative() { (-a, -b) } else { (a.clone(), b.clone()) };
     let (q, r) = (&a / &b, &a % &b);
     if r.abs() * 2u32 >= b { q + a.signum() } else { q }
@@ -153,6 +160,7 @@ impl WideNum {
     /// Exact, at the sum of the scales; rounded to 16383 places past them,
     /// as `numeric_mul` does.
     pub(crate) fn mul(&self, other: &Self) -> Result<Self, String> {
+        worked(self.m.bits(), other.m.bits());
         let v = WideNum { m: &self.m * &other.m, s: self.s + other.s };
         if v.s > MAX_DSCALE {
             return v.round_to(MAX_DSCALE).checked();
@@ -272,6 +280,7 @@ impl WideNum {
 
     /// PostgreSQL's text: every place of the display scale.
     pub(crate) fn to_text(&self) -> String {
+        worked(self.m.bits(), self.m.bits());
         let digits = self.m.abs().to_str_radix(10);
         let s = self.s as usize;
         let mut out = String::with_capacity(digits.len() + s + 3);
@@ -419,6 +428,8 @@ pub(crate) fn parse_text(text: &str) -> Option<WideNum> {
         return None;
     }
     let digits: String = int.chars().chain(frac.chars()).filter(|c| *c != '_').collect();
+    // Read a word at a time into a number that grows; four bits a digit.
+    worked(digits.len() as u64 * 4, digits.len() as u64 * 4);
     let m: BigInt = digits.parse().ok()?;
     let m = if negative { -m } else { m };
     let places = frac.chars().filter(|c| *c != '_').count() as i64 - exponent;

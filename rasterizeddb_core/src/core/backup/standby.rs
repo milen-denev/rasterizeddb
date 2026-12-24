@@ -83,6 +83,7 @@ use serde::{Deserialize, Serialize};
 
 use super::manifest::{self, Manifest, SegmentEntry};
 use super::crypt::BackupClient;
+use super::pins::ReadPin;
 use super::{BackupConfig, restore, timeutil};
 use crate::core::database::catalog::DatabaseCatalog;
 use crate::core::storage_providers::CRC;
@@ -732,6 +733,9 @@ struct Follower {
     phase: parking_lot::Mutex<(Phase, Option<String>)>,
     promoted_at: parking_lot::Mutex<Option<u64>>,
     awaiting: parking_lot::Mutex<Option<Awaiting>>,
+    /// The snapshot the copy was seeded from, until a round replayed the log
+    /// it needs: the source's retention keeps both.
+    seeded_from: parking_lot::Mutex<Option<ReadPin>>,
     progress: parking_lot::Mutex<Progress>,
     halted: AtomicBool,
     looping: AtomicBool,
@@ -748,6 +752,7 @@ impl Follower {
             phase: parking_lot::Mutex::new((phase, reason)),
             promoted_at: parking_lot::Mutex::new(None),
             awaiting: parking_lot::Mutex::new(None),
+            seeded_from: parking_lot::Mutex::new(None),
             progress: parking_lot::Mutex::new(Progress {
                 last_error: None,
                 ..progress
@@ -1086,14 +1091,15 @@ impl StandbyService {
         }
 
         let layout = self.layout(name);
-        let state = match self.seed(&layout, name, prefix, None).await {
-            Ok(state) => state,
+        let (state, pin) = match self.seed(&layout, name, prefix, None).await {
+            Ok(seeded) => seeded,
             Err(e) => {
                 layout.remove_all();
                 return Err(e.message().to_string());
             }
         };
         let follower = Follower::new(name, prefix, Phase::Following, None, Some(state));
+        *follower.seeded_from.lock() = Some(pin);
         // The first round replays what the snapshot needs. One that cannot is
         // a follow that did not happen.
         if let Err(e) = self.run_round(&follower).await {
@@ -1138,7 +1144,10 @@ impl StandbyService {
         *slot = None;
         let layout = self.layout(name);
         match self.seed(&layout, name, &follower.prefix, None).await {
-            Ok(state) => *slot = Some(state),
+            Ok((state, pin)) => {
+                *slot = Some(state);
+                *follower.seeded_from.lock() = Some(pin);
+            }
             Err(e) => {
                 let e = e.message().to_string();
                 layout.remove_all();
@@ -1349,6 +1358,9 @@ impl StandbyService {
                 Err(e) => Some(e.message().to_string()),
             };
         }
+        if !matches!(outcome, Err(RoundError::Retry(_))) {
+            *follower.seeded_from.lock() = None;
+        }
         match outcome {
             Ok(_) => {}
             Err(RoundError::Retry(m)) => warn!("Standby {}: round failed, retrying: {m}", follower.name),
@@ -1421,8 +1433,9 @@ impl StandbyService {
         }
         *slot = None;
         let layout = self.layout(&name);
-        let state = self.seed(&layout, &name, &follower.prefix, Some(&after)).await?;
+        let (state, pin) = self.seed(&layout, &name, &follower.prefix, Some(&after)).await?;
         *slot = Some(state);
+        *follower.seeded_from.lock() = Some(pin);
         *follower.awaiting.lock() = None;
         follower.set_phase(Phase::Following, None);
         self.persist_set_logged();
@@ -1518,31 +1531,53 @@ impl StandbyService {
     }
 
     /// A new copy of `name`, unpacked from the newest snapshot that holds it.
-    /// Not replayed yet: the first round does that.
+    /// Not replayed yet: the first round does that, and the snapshot stays
+    /// pinned at its source until then.
     async fn seed(
         &self,
         layout: &Layout,
         name: &str,
         prefix: &str,
         allowed: Option<&HashSet<String>>,
-    ) -> Result<FollowState, RoundError> {
+    ) -> Result<(FollowState, ReadPin), RoundError> {
         let refused = |m: String| RoundError::Stop(Phase::Failed, m);
         let config = self.source_config(prefix);
         let client = self.source_client(&config);
-        let manifest = read_manifest(&client, &config).await?;
-        let snapshot = manifest
-            .snapshots_newest_first()
-            .into_iter()
-            .filter(|s| allowed.is_none_or(|a| s.generation_of(name).is_some_and(|g| a.contains(g))))
-            .find(|s| s.windows.iter().any(|w| w.database == name))
-            .ok_or_else(|| {
-                format!(
+        let newest_with = |manifest: &Manifest| {
+            manifest
+                .snapshots_newest_first()
+                .into_iter()
+                .filter(|s| allowed.is_none_or(|a| s.generation_of(name).is_some_and(|g| a.contains(g))))
+                .find(|s| s.windows.iter().any(|w| w.database == name))
+                .cloned()
+        };
+        // Pinned, and chosen from a catalogue read after that, as a restore
+        // chooses (`pins`).
+        let gate = super::retention_gate().read().await;
+        let mut pinned: Option<ReadPin> = None;
+        let mut waits = super::pins::PUT_BACK_WAITS_MS.into_iter();
+        let (manifest, snapshot, pin) = loop {
+            let manifest = read_manifest(&client, &config).await?;
+            let Some(snapshot) = newest_with(&manifest) else {
+                if pinned.is_some()
+                    && let Some(ms) = waits.next()
+                {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    continue;
+                }
+                return Err(refused(format!(
                     "no snapshot at s3://{}/{} holds a database named \"{name}\"",
                     config.bucket,
                     config.normalized_prefix()
-                )
-            })
-            .map_err(refused)?;
+                )));
+            };
+            match pinned.take() {
+                Some(pin) if pin.is_of(&snapshot.id) => break (manifest, snapshot, pin),
+                _ => pinned = Some(ReadPin::new(&client, &config, &snapshot.id).await),
+            }
+        };
+        drop(gate);
+        let snapshot = &snapshot;
         let floor = snapshot.first_segment_sequence.ok_or_else(|| {
             format!(
                 "snapshot {} predates bundle sequences, which a standby follows by; take a new \
@@ -1712,7 +1747,7 @@ impl StandbyService {
             snapshot.id,
             timeutil::format_rfc3339(snapshot.finished_at)
         );
-        Ok(state)
+        Ok((state, pin))
     }
 
     /// A promotion a stop interrupted: finished if the copy is still there,

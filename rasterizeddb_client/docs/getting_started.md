@@ -177,3 +177,6 @@ database. A few things it does not carry, which this client accounts for:
 A connection that fails mid-statement returns
 [`Error::Transport`](crate::Error::Transport): whether that statement ran is
 unknown, and nothing is sent twice. The next statement reconnects.
+[`Error::is_safe_to_retry`](crate::Error::is_safe_to_retry) says of any
+failure whether the work can be run again without doing it twice
+([what can be run again](crate::guide::transactions#what-can-be-run-again)).

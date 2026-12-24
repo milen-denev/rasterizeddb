@@ -17,6 +17,7 @@
 //! implicit `LATERAL` item it is (`core::rql::lateral`). A set-returning call
 //! inside an expression is refused (0A000).
 
+use crate::core::cancel::{A_ROW, must_turn, turn};
 use crate::core::db_type::DbType;
 use crate::core::large_memory::Growth;
 use crate::core::rql::expr::{ArithOp, Value};
@@ -788,9 +789,11 @@ enum Series {
 }
 
 impl Series {
-    /// The next value as a literal, `None` past the last.
+    /// The next value as a literal, `None` past the last. A series may have
+    /// no end: each value is a turn of its statement's.
     fn next_value(&mut self) -> Result<Option<String>, String> {
         use std::cmp::Ordering::{Greater, Less};
+        turn(if matches!(self, Series::Times { .. }) { 4 * A_ROW } else { A_ROW })?;
         match self {
             Series::None => Ok(None),
             Series::Integers { next, stop, step } => {
@@ -895,6 +898,7 @@ fn array_argument(text: &str) -> Result<(Vec<Option<String>>, DbType, String), S
         for e in crate::core::sql_scan::split_top_level(inner, b',') {
             let e = e.trim();
             if !e.is_empty() {
+                turn(A_ROW + e.len())?;
                 written.push((e, evaluated(e, "unnest", true)?.0));
             }
         }
@@ -1073,6 +1077,7 @@ fn unnest(args: &[String]) -> Result<Computed, String> {
     let _room = room_for(len)?;
     let columns = arrays.iter().map(|(_, t, s)| ("unnest".to_string(), t.clone(), s.clone())).collect();
     let rows = (0..len)
+        .inspect(|_| must_turn(A_ROW * arrays.len()))
         .map(|i| arrays.iter().map(|a| a.0.get(i).cloned().flatten().unwrap_or_else(|| "NULL".into())).collect())
         .collect();
     Ok(Computed { columns, rows })
@@ -1096,7 +1101,11 @@ fn found(f: Finder, args: &[String]) -> Result<Computed, String> {
         }
     };
     let _room = room_for(values.len())?;
-    let quoted = |v: &Value| crate::core::value_codec::quote_sql(&crate::core::rql::pg_functions::text_of(v));
+    let quoted = |v: &Value| {
+        let text = crate::core::rql::pg_functions::text_of(v);
+        must_turn(A_ROW + text.len());
+        crate::core::value_codec::quote_sql(&text)
+    };
     Ok(Computed { columns: vec![(name.to_string(), ty, sql.to_string())], rows: values.iter().map(|v| vec![quoted(v)]).collect() })
 }
 
@@ -1105,6 +1114,7 @@ fn together(items: &[Item]) -> Result<Computed, String> {
     let parts: Vec<Computed> = items.iter().map(compute).collect::<Result<_, _>>()?;
     let len = parts.iter().map(|p| p.rows.len()).max().unwrap_or(0);
     let rows = (0..len)
+        .inspect(|_| must_turn(A_ROW * parts.len()))
         .map(|i| {
             parts
                 .iter()
@@ -1146,6 +1156,7 @@ fn json_table(args: &[String]) -> Result<Computed, String> {
         let item = Value::Data { bytes: item, db_type: DbType::JSONB };
         let mut row = Vec::with_capacity(definitions.len());
         for d in &definitions {
+            turn(4 * A_ROW)?;
             row.push(match d {
                 JsonColumn::Ordinality { .. } => (n + 1).to_string(),
                 JsonColumn::Read { ty, path, wanted, behaviour, .. } => {
@@ -1200,6 +1211,7 @@ fn jsonb_rows(f: JsonbFn, args: &[String], definitions: &[String]) -> Result<Com
     let rendered = |v: &serde_json::Value| -> Result<String, String> {
         let mut out = Vec::new();
         crate::core::jsonb::render_text_into(&crate::core::jsonb::encode(v), &mut out)?;
+        turn(A_ROW + 4 * out.len())?;
         String::from_utf8(out).map_err(|e| e.to_string())
     };
     // A value as `->>` gives it: a string's own text, NULL for a JSON null.
@@ -1212,7 +1224,10 @@ fn jsonb_rows(f: JsonbFn, args: &[String], definitions: &[String]) -> Result<Com
     };
     let sorted_entries = |map: &serde_json::Map<String, serde_json::Value>| {
         let mut entries: Vec<(String, serde_json::Value)> = map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        entries.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.as_bytes().cmp(b.0.as_bytes())));
+        entries.sort_by(|a, b| {
+            must_turn(A_ROW);
+            a.0.len().cmp(&b.0.len()).then_with(|| a.0.as_bytes().cmp(b.0.as_bytes()))
+        });
         entries
     };
     // PostgreSQL 17's words for what the document is.
@@ -1268,7 +1283,9 @@ fn jsonb_rows(f: JsonbFn, args: &[String], definitions: &[String]) -> Result<Com
                 };
                 let mut row = Vec::new();
                 for (column, _, sql_type) in &columns {
-                    row.push(match map.get(column) {
+                    turn(A_ROW)?;
+                    // The key is the name as it was written.
+                    row.push(match map.get(&*crate::core::sql_scan::shown_spaces(column)) {
                         None | Some(serde_json::Value::Null) => "NULL".to_string(),
                         // A json or jsonb column takes the value as JSON; any
                         // other its text, as PostgreSQL's record functions
@@ -1296,6 +1313,7 @@ fn json_rows(f: JsonbFn, name: &str, value: &Value, columns: Vec<(String, DbType
     let quote = |t: &str| format!("'{}'", t.replace('\'', "''"));
     // A value as JSON, or as `->>` gives it.
     let cell = |span: json_text::Span, as_text: bool| -> Result<String, String> {
+        turn(A_ROW + 4 * span.len())?;
         if !as_text {
             return Ok(quote(&text[span]));
         }
@@ -1418,6 +1436,7 @@ struct Written {
 
 fn written(text: &str) -> Result<Written, String> {
     let text = text.trim();
+    turn(A_ROW + text.len())?;
     let untyped = text.starts_with('\'') && crate::core::sql_scan::string_literal_end(text.as_bytes(), 0, false) == text.len();
     let (value, expr) = match evaluated(text, "VALUES", true) {
         Ok(read) => read,
@@ -1649,7 +1668,7 @@ fn values_of_front_end(rows: &[Vec<String>], width: usize) -> Result<Computed, S
         let timestamp = crate::core::session_zone::current().is_utc();
         columns.push((format!("column{}", c + 1), ty.clone(), sql_type(&ty, Some(scale), timestamp)));
     }
-    let rows = evaluated.iter().map(|r| r.iter().map(literal_of).collect::<Result<Vec<_>, _>>()).collect::<Result<_, _>>()?;
+    let rows = evaluated.iter().inspect(|r| must_turn(A_ROW * r.len())).map(|r| r.iter().map(literal_of).collect::<Result<Vec<_>, _>>()).collect::<Result<_, _>>()?;
     Ok(Computed { columns, rows })
 }
 
@@ -1868,5 +1887,21 @@ mod tests {
         assert_eq!(of("('a'::char(3), 'a'::char(3), 'a'::text), (NULL, 'b', 'b'::char(3))"), "CHAR(3)|BPCHAR|TEXT");
         assert!(types("SELECT * FROM (VALUES (1), (true)) v").unwrap_err().ends_with("cannot be matched"));
         assert!(types("SELECT * FROM (VALUES (1), (t.a)) v").unwrap_err().contains("LATERAL"));
+    }
+
+    /// The rows a function makes end with their statement's time.
+    #[test]
+    fn a_series_ends_with_its_statement() {
+        use crate::core::cancel::{StatementCancel, on_thread};
+        for sql in [
+            "SELECT * FROM generate_series(1, 200000) g",
+            "SELECT * FROM generate_series(1.5, 200000.5) g",
+            "SELECT * FROM generate_series('2001-01-01'::timestamp, '2101-01-01'::timestamp, '1 hour'::interval) g",
+        ] {
+            let item = next_item(sql).unwrap();
+            let past = std::sync::Arc::new(StatementCancel::new(Some(std::time::Instant::now())));
+            let e = on_thread(Some(past), || compute(&item)).err().unwrap_or_else(|| panic!("{sql} went on"));
+            assert!(e.contains("statement timeout"), "{sql}: {e}");
+        }
     }
 }

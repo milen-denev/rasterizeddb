@@ -26,6 +26,8 @@
 //! registry in `mvcc/transaction.rs`). With the old bound this test misses
 //! ~5 % of its reads; with the fix, none in half a million.
 
+#![recursion_limit = "256"]
+
 use rasterizeddb_core::{
     BATCH_SIZE, MAX_PERMITS_THREADS,
     core::{

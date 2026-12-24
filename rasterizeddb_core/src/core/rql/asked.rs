@@ -905,7 +905,7 @@ pub(crate) fn for_rows<'a>(
             let args: Vec<String> = call.args.iter().map(|a| Ok(format!("({})::text", functions.put_in(a)?))).collect::<Result<_, String>>()?;
             let list = if args.is_empty() { "1".to_string() } else { args.join(", ") };
             let probe = format!("SELECT DISTINCT {list} FROM {} LIMIT {}", super::views::quote_ident(table), MOST_ARGUMENTS + 1);
-            let rows = executor::rows_as_of_now(&probe, database, tx);
+            let rows = executor::rows_as_of_now(table, &probe, database, tx);
             // An instant's text is its zone's, and the scan looks for it by that.
             let rows = if in_utc && !crate::core::session_zone::current().is_utc() {
                 use crate::core::statement_clock::{self, StatementClock};

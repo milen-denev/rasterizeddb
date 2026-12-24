@@ -36,9 +36,10 @@ struct Mark {
 }
 
 /// What [`marked`] made, taken apart: the statement, the clock it ran by, and
-/// the mark, if it was there. (An entry without it may still have a zone.)
+/// the mark, if it was there. (An entry without it may still have a zone and
+/// a front end: `session_zone::to_run_again`.)
 fn unmarked(text: &str) -> (&str, Option<StatementClock>, Option<Mark>) {
-    let (sql, zone) = session_zone::unmarked(text);
+    let (sql, zone, came_through) = session_zone::unmarked(text);
     let clock = |mark: &str| {
         let mut parts = mark.split(',');
         let mut next = || parts.next()?.parse::<i64>().ok();
@@ -49,8 +50,8 @@ fn unmarked(text: &str) -> (&str, Option<StatementClock>, Option<Mark>) {
     let read = sql.strip_suffix("*/").and_then(|t| t.rsplit_once(MARK)).and_then(|(sql, mark)| Some((sql, clock(mark)?)));
     match read {
         Some((sql, (clock, mark))) => (sql, Some(clock), Some(mark)),
-        None if zone.is_utc() => (sql, None, None),
-        None => (sql, Some(StatementClock { zone, ..StatementClock::starting(None) }), None),
+        None if zone.is_utc() && !came_through => (sql, None, None),
+        None => (sql, Some(StatementClock { zone, front_end: came_through, ..StatementClock::starting(None) }), None),
     }
 }
 

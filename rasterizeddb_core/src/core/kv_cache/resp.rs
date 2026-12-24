@@ -368,14 +368,14 @@ async fn connection(
     // cleanup below (its subscriptions, the client count) runs for it too.
     let ran = {
         use futures::FutureExt;
-        std::panic::AssertUnwindSafe(conn.run(socket)).catch_unwind().await
+        crate::core::listen::until_ended(std::panic::AssertUnwindSafe(conn.run(socket)).catch_unwind()).await
     };
     match ran {
-        Ok(Err(e)) if e.kind() != io::ErrorKind::ConnectionReset && e.kind() != io::ErrorKind::BrokenPipe => {
+        Some(Ok(Err(e))) if e.kind() != io::ErrorKind::ConnectionReset && e.kind() != io::ErrorKind::BrokenPipe => {
             warn!("kv cache: connection from {peer} ended: {e}");
         }
-        Ok(_) => {}
-        Err(_) => warn!("kv cache: connection from {peer} ended: a command panicked"),
+        Some(Ok(_)) | None => {}
+        Some(Err(_)) => warn!("kv cache: connection from {peer} ended: a command panicked"),
     }
     conn.cleanup();
     // The database it ended on counts it now (`Conn::switch`).
@@ -829,6 +829,9 @@ impl Conn {
                             break 'batch;
                         }
                         if out.len() >= FLUSH_AT {
+                            if self.handle.closing() {
+                                return Ok(());
+                            }
                             let cut = self.sub.as_ref().map(|s| &*s.cut);
                             send(&mut sock, &out, login_by.filter(|_| !self.authed), &sending, cut).await?;
                             out.clear();
@@ -859,6 +862,12 @@ impl Conn {
                 self.handle.inner().stats.count_commands(commands_run);
             }
             if !out.is_empty() {
+                // The process is stopping, and what these commands wrote may
+                // not be in the file the next start reads: the connection
+                // ends unanswered rather than say it was kept.
+                if self.handle.closing() {
+                    return Ok(());
+                }
                 let cut = self.sub.as_ref().map(|s| &*s.cut);
                 send(&mut sock, &out, login_by.filter(|_| !self.authed), &sending, cut).await?;
                 out.clear();
@@ -885,6 +894,8 @@ impl Conn {
             if inbuf.is_empty() && inbuf.capacity() > 1024 * 1024 {
                 inbuf = Vec::with_capacity(16 * 1024);
             }
+            // Sooner where what it keeps counts against its database.
+            self.receiving.shrink(&mut inbuf, 16 * 1024);
             if out.capacity() > 1024 * 1024 {
                 out = Vec::with_capacity(16 * 1024);
                 sending.let_go();
@@ -1080,6 +1091,13 @@ impl Conn {
             if self.multi.is_some() {
                 self.multi_failed = true;
             }
+            return Ok(Flow::Continue);
+        }
+        if self.handle.unready() && !runs_without_the_keys(spec) {
+            if self.multi.is_some() {
+                self.multi_failed = true;
+            }
+            r.error(super::LOADING_ERROR);
             return Ok(Flow::Continue);
         }
         if self.multi.is_some() && !matches!(spec.cmd, Cmd::Exec | Cmd::Discard | Cmd::Multi | Cmd::Watch | Cmd::Quit | Cmd::Reset) {
@@ -1670,6 +1688,12 @@ impl Conn {
             }
             // Earlier replies of a pipeline go out before this one waits.
             if !out.is_empty() {
+                // As at the end of a batch.
+                if self.handle.closing() {
+                    waiters.unregister(&keys, &notify);
+                    stats.blocked.fetch_sub(1, Ordering::Relaxed);
+                    return Ok(Flow::Close);
+                }
                 sock.write_all(out).await?;
                 out.clear();
             }
@@ -1750,6 +1774,17 @@ fn administers(spec: &Spec, args: &[&[u8]]) -> bool {
         Cmd::Save | Cmd::BgSave | Cmd::FlushAll => true,
         Cmd::Config => !args.get(1).is_some_and(|sub| eq(sub, b"GET")),
         _ => false,
+    }
+}
+
+/// Whether a command runs while the stores are being loaded: it is about the
+/// connection or the server, not about keys. `PING` is refused, as Redis
+/// refuses it, so a health check waits for the keys. `EXEC` runs: what a
+/// transaction queued meanwhile was refused, so it is discarded.
+fn runs_without_the_keys(spec: &Spec) -> bool {
+    match spec.cmd {
+        Cmd::Ping | Cmd::Watch | Cmd::Save | Cmd::BgSave => false,
+        _ => spec.is(CONN) || (spec.is(SERVER) && !spec.is(WRITE)),
     }
 }
 

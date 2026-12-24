@@ -897,6 +897,13 @@ async fn apply_one(
     // policy: the store is a cache, and a command that fails here is counted
     // and skipped rather than stopping the stream.
     if record.is_kv() && !record.is_void() {
+        // Not over a cache still being loaded, and not once it is being
+        // written for the last time: the position would say it was applied.
+        #[cfg(feature = "kv_cache")]
+        let Some(_applying) = database.kv_cache.begin_apply().await else {
+            outcomes.push(refuse(&record, ApplyStatus::Failed, "this node is stopping"));
+            return;
+        };
         if group.waiting.is_empty() {
             // Nothing waiting on a sync: the position is written as for a
             // record passed over, and then the effects run. Written first, a
@@ -1079,7 +1086,7 @@ async fn apply_one(
         // The file being passed over: this node took the same one itself.
         let mut taken: Option<String> = None;
         for (at, statement) in record.statements.iter().enumerate() {
-            let (statement, zone) = crate::core::session_zone::unmarked(statement);
+            let (statement, clock) = crate::core::session_zone::to_run_again(statement);
             let (statement, put_off) = crate::core::rql::triggers::unmarked(statement);
             if put_off.checks != of_statement.checks {
                 if let Err(e) = keys_left(database, &mut keys, of_statement, tx).await {
@@ -1134,7 +1141,9 @@ async fn apply_one(
                     }
                 }
             }
-            let Some(purpose) = recognize_query_purpose(statement) else {
+            // Read and run in the zone of the session that ran it, and as a
+            // MySQL or SQL Server client's where it was one's.
+            let Some(purpose) = crate::core::statement_clock::on_thread(clock, || recognize_query_purpose(statement)) else {
                 failure = Some(format!("could not parse `{}`", truncate(statement)));
                 break;
             };
@@ -1155,12 +1164,9 @@ async fn apply_one(
             if put_off.checks != 0 && keys_wait {
                 run = Box::pin(crate::core::rql::executor::one_of_several_writes(None, &mut keys, run));
             }
-            // In the zone of the session that ran it, for the whole of it.
-            let response = if zone.is_utc() {
-                run.await
-            } else {
-                let clock = crate::core::statement_clock::StatementClock { zone, ..crate::core::statement_clock::StatementClock::starting(None) };
-                crate::core::statement_clock::scope(clock, run).await
+            let response = match clock {
+                None => run.await,
+                Some(clock) => crate::core::statement_clock::scope(clock, run).await,
             };
             if response.first() == Some(&3) {
                 let message = String::from_utf8_lossy(&response[1..]).to_string();
@@ -1344,8 +1350,9 @@ async fn apply_one(
     // Through the same path as a client's commit: rows applied to a table on
     // another storage location are in that location's log, and they have to
     // be durable before the outcome exists for any root flush to carry to
-    // disk.
-    if let Err(e) = database.commit_written_transaction(tx) {
+    // disk. Whether this node may take writes is not asked: this one's origin
+    // has taken it.
+    if let Err(e) = database.commit_applied_transaction(tx) {
         let outcome = give_up(format!("the applied rows could not be made durable: {}", e), group, outcomes);
         owner.release();
         outcomes.push(outcome);
@@ -1358,6 +1365,7 @@ async fn apply_one(
         return;
     }
     applied.advance(record.origin, record.seq);
+    crate::core::rql::sequence_catalog::statements_applied(database, &record.statements);
 
     if group.waiting.is_empty() {
         group.before = before;

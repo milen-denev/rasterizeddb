@@ -1,5 +1,5 @@
 //! Transactions prepared on a member of a Raft group that leads it no
-//! longer (`Database::overtake_prepared`).
+//! longer (`Database::prepared_gives_way`).
 
 use super::owner_tests::{ok, send, session};
 use super::*;
@@ -49,11 +49,10 @@ async fn an_entry_goes_past_a_prepared_transaction() {
     for sql in ["BEGIN", "UPDATE t SET v = 4 WHERE id = 1", "PREPARE TRANSACTION 'came-back'"] {
         ok(&db, &mut s, sql).await;
     }
+    // (Its rows are written from the entry, which is not here.)
     let tx = db.prepared().unwrap()["came-back"];
-    assert!(db.is_prepared(tx));
-    assert!(db.commit_prepared_by_the_group(tx));
-    assert!(!db.is_prepared(tx));
-    assert!(!db.commit_prepared_by_the_group(tx), "once");
+    db.prepared_went_through(tx);
+    assert_eq!(db.transactions.outcome(tx), crate::core::mvcc::TxOutcome::Aborted, "it holds nothing the entry writes");
     let e = send(&db, &mut s, "ROLLBACK PREPARED 'came-back'").await.expect_err("it is committed");
     assert!(e.contains("55000"), "{e}");
     ok(&db, &mut s, "COMMIT PREPARED 'came-back'").await;

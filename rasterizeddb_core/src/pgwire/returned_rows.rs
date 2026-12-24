@@ -1,82 +1,12 @@
 //! What a PL/pgSQL body leaves beside its variables: the rows a function that
 //! returns a set makes one by one (`RETURN NEXT`, `RETURN QUERY`), and what
-//! the last statement did (`FOUND`, `ROW_COUNT`).
+//! its error says to a handler.
 
 use super::*;
 use crate::core::rql::functions::{RowsOf, RowsShape};
 use crate::core::sql_scan::is_identifier_byte;
 
 type Vars = Vec<(String, String, Option<String>)>;
-
-pub(super) const FOUND: &str = "found";
-
-/// The variables every body starts with: [`FOUND`] and `ROW_COUNT`, in the
-/// first two places, where one the body declares hides them.
-pub(super) fn counters() -> Vars {
-    vec![
-        (FOUND.to_string(), "boolean".to_string(), Some("f".to_string())),
-        (triggers::ROW_COUNT.to_string(), "bigint".to_string(), Some("0".to_string())),
-    ]
-}
-
-const COUNTERS: usize = 2;
-
-/// Keeps what a statement did: how many rows, and whether there were any.
-/// `None` leaves what the one before it did.
-pub(super) fn note(vars: &mut Vars, rows: Option<u64>, found: Option<bool>) {
-    let [found_var, count_var, ..] = vars.as_mut_slice() else { return };
-    if count_var.0 != triggers::ROW_COUNT {
-        return;
-    }
-    if let Some(rows) = rows {
-        count_var.2 = Some(rows.to_string());
-    }
-    if let Some(found) = found {
-        found_var.2 = Some(if found { "t" } else { "f" }.to_string());
-    }
-}
-
-/// [`note`] of the statement `text`, answered with `tag` (`UPDATE 3`). A
-/// dynamic one leaves `FOUND` as it was, and so does one that is no query and
-/// no write.
-pub(super) fn note_tag(vars: &mut Vars, text: &str, tag: &str, dynamic: bool) {
-    let rows = tag.split_whitespace().next_back().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
-    let sets = ["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE", "VALUES"];
-    let sets = !dynamic && sets.iter().any(|w| first_word(text).eq_ignore_ascii_case(w));
-    note(vars, Some(rows), sets.then_some(rows > 0));
-}
-
-/// What an item of `GET DIAGNOSTICS` that no variable of the body holds is
-/// read as: `expr` itself where it is no such item. A `STACKED` one is told by
-/// the error a handler was entered with, and there is none outside of one.
-pub(super) async fn diagnosed<'e>(
-    database: &Arc<Database>,
-    ctx: &Context<'_>,
-    expr: &'e str,
-    vars: &Vars,
-) -> Result<std::borrow::Cow<'e, str>, Failure> {
-    use std::borrow::Cow;
-    if !expr.starts_with("__rdb_") {
-        return Ok(Cow::Borrowed(expr));
-    }
-    let held = |wanted: &str| vars.iter().rev().find(|(name, _, _)| name == wanted).and_then(|(_, _, value)| value.as_deref());
-    if expr == triggers::ROUTINE_OID {
-        return Ok(match held(expr) {
-            Some(oid) => Cow::Owned(oid.to_string()),
-            None if ctx.trigger.function == "inline_code_block" => Cow::Borrowed("0"),
-            None => Cow::Owned(crate::core::rql::catalog_model::routine_oid(&ctx.trigger.function, &[]).to_string()),
-        });
-    }
-    let Some(place) = triggers::STACKED.iter().position(|(_, name)| *name == expr) else { return Ok(Cow::Borrowed(expr)) };
-    let (Some(code), Some(message)) = (held(triggers::STACKED[0].1), held(triggers::STACKED[1].1)) else {
-        return Err(("0Z002".into(), "GET STACKED DIAGNOSTICS cannot be used outside an exception handler".into()));
-    };
-    let value = match triggers::STACKED[place].0 {
-        "RETURNED_SQLSTATE" => code.to_string(),
-        item => error_item(database, code, message, item).await,
-    };
-    Ok(Cow::Owned(literal(&Some(value), Some("text"))))
-}
 
 /// What a client would read in the field `item` of an error, empty where the
 /// error does not say it.
@@ -372,7 +302,7 @@ pub(super) async fn next(
     };
     match (returned.rows.shape, expr) {
         (RowsShape::Table, None) => {
-            let value = |name: &String| vars.iter().skip(COUNTERS).find(|(n, _, _)| n == name).and_then(|v| v.2.clone());
+            let value = |name: &String| vars.iter().skip(plpgsql_statements::COUNTERS).find(|(n, _, _)| n == name).and_then(|v| v.2.clone());
             Ok(returned.push(returned.rows.columns.iter().map(|(name, _)| value(name))))
         }
         (RowsShape::Table, Some(_)) => {
@@ -403,7 +333,7 @@ pub(super) async fn query_rows(
     };
     let found = match Box::pin(query_as_caller(database, state, sql, &[])).await? {
         Ok(found) => found,
-        Err(e) => return Ok(Err(failure(e))),
+        Err(e) => return Ok(Err(failed(state, e))),
     };
     let columns = &returned.rows.columns;
     let mismatch = |why: String| Ok(Err(("42804".to_string(), format!("structure of query does not match function result type: {why}"))));
@@ -481,7 +411,7 @@ fn may_be_returned(from: &str, to: &str, sql: &str) -> bool {
 /// The type `ty` is under any of its names and without a length, and whether
 /// it is an array of it; `None` for one the engine may describe as another.
 /// (The character types are one: a description does not tell them apart.)
-fn known_type(ty: &str) -> Option<(&'static str, bool)> {
+pub(super) fn known_type(ty: &str) -> Option<(&'static str, bool)> {
     let ty = ty.trim().to_ascii_lowercase();
     let (ty, array) = match ty.find('[') {
         Some(at) => (ty[..at].trim_end(), true),
@@ -552,24 +482,5 @@ mod tests {
         ] {
             assert_eq!(may_be_returned(from, to, sql), may, "{from} as {to}: {sql}");
         }
-    }
-
-    #[test]
-    fn a_tag_tells_the_rows_of_a_statement() {
-        let after = |text: &str, tag: &str, dynamic: bool| {
-            let mut vars = counters();
-            vars[0].2 = Some("t".to_string());
-            note_tag(&mut vars, text, tag, dynamic);
-            (vars[0].2.clone().unwrap(), vars[1].2.clone().unwrap())
-        };
-        let told = |found: &str, rows: &str| (found.to_string(), rows.to_string());
-        assert_eq!(after("INSERT INTO t VALUES (1)", "INSERT 0 1", false), told("t", "1"));
-        assert_eq!(after("delete from t", "DELETE 0", false), told("f", "0"));
-        assert_eq!(after("DELETE FROM t", "DELETE 0", true), told("t", "0"));
-        assert_eq!(after("DROP TABLE t", "DROP TABLE", false), told("t", "0"));
-        // A body's own variables are never taken for them.
-        let mut own = vec![("a".to_string(), "int".to_string(), None), ("b".to_string(), "int".to_string(), None)];
-        note(&mut own, Some(1), Some(true));
-        assert!(own.iter().all(|v| v.2.is_none()));
     }
 }

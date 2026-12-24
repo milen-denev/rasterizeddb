@@ -44,14 +44,37 @@ use crate::core::database::Database;
 pub(crate) enum Value {
     Null,
     Int(i64),
+    /// A number with decimals, or one past an `i64`: its exact text.
+    Num(String),
     Str(String),
 }
 
 impl Value {
+    /// The value of a number written as `text`: digits, with a sign, a point
+    /// and an exponent or without. Any other form stays a string.
+    pub(crate) fn number(text: String) -> Value {
+        if let Ok(n) = text.parse::<i64>() {
+            return Value::Int(n);
+        }
+        // `1e-07`, as the engine writes a small DOUBLE.
+        let exponent = text.bytes().any(|b| matches!(b, b'e' | b'E'))
+            && text.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'e' | b'E' | b'.' | b'-' | b'+'))
+            && text.parse::<f64>().is_ok_and(f64::is_finite);
+        if exponent {
+            return Value::Num(text);
+        }
+        let digits = text.strip_prefix('-').unwrap_or(&text);
+        let plain = digits.bytes().any(|b| b.is_ascii_digit())
+            && digits.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && digits.bytes().filter(|b| *b == b'.').count() <= 1;
+        if plain { Value::Num(text) } else { Value::Str(text) }
+    }
+
     pub(crate) fn token(&self) -> Token {
         match self {
             Value::Null => Token::word("NULL"),
             Value::Int(n) => Token::new(Tok::Num(n.to_string())),
+            Value::Num(n) => Token::new(Tok::Num(n.clone())),
             Value::Str(s) => Token::new(Tok::Str(s.as_bytes().to_vec())),
         }
     }
@@ -60,7 +83,7 @@ impl Value {
         match self {
             Value::Null => None,
             Value::Int(n) => Some(n.to_string()),
-            Value::Str(s) => Some(s.clone()),
+            Value::Num(s) | Value::Str(s) => Some(s.clone()),
         }
     }
 }
@@ -532,6 +555,118 @@ pub(crate) fn operand_start(tokens: &[Token], i: usize) -> Option<usize> {
     Some(j)
 }
 
+/// Where the left side of the `DIV` at `i` starts: MySQL gives `DIV` the
+/// rank of `*`, `/` and `%` and reads them from the left, so it is all of
+/// `a * b` in `a * b DIV c`. Read in the statement's own tokens.
+fn dividend_start(tokens: &[Token], i: usize) -> Option<usize> {
+    let mut end = i;
+    loop {
+        let mut start = factor_start(tokens, end)?;
+        // `a / -b DIV c`: the signs before it, when nothing they could
+        // subtract from is there.
+        while start > 0
+            && ["-", "+", "~"].iter().any(|s| tokens[start - 1].is_op(s))
+            && (start == 1 || !ends_an_operand(&tokens[start - 2]))
+        {
+            start -= 1;
+        }
+        let chained = start > 1
+            && (["*", "/", "%", "^"].iter().any(|o| tokens[start - 1].is_op(o))
+                || tokens[start - 1].is_word("DIV")
+                || tokens[start - 1].is_word("MOD"))
+            && ends_an_operand(&tokens[start - 2]);
+        if !chained {
+            return Some(start);
+        }
+        end = start - 1;
+    }
+}
+
+/// Whether `token` can be the last of an operand.
+fn ends_an_operand(token: &Token) -> bool {
+    match &token.tok {
+        Tok::Op(o) => o == ")",
+        Tok::Word(w) => {
+            !BEFORE_AN_OPERAND.iter().chain(&["DIV", "MOD", "BINARY", "REGEXP", "RLIKE", "INTERVAL"]).any(|b| w.eq_ignore_ascii_case(b))
+        }
+        _ => true,
+    }
+}
+
+/// Where the one factor that ends just before `end` starts: a value, a call,
+/// a group, a `CASE … END`, a column's JSON path.
+fn factor_start(tokens: &[Token], end: usize) -> Option<usize> {
+    let (mut end, mut last) = (end, end.checked_sub(1)?);
+    while last >= 2 && (tokens[last - 1].is_op("->") || tokens[last - 1].is_op("->>")) {
+        end = last - 1;
+        last = end - 1;
+    }
+    if tokens[last].is_word("END") {
+        let mut open = 0usize;
+        for j in (0..=last).rev() {
+            if tokens[j].is_word("END") {
+                open += 1;
+            } else if tokens[j].is_word("CASE") {
+                open -= 1;
+                if open == 0 {
+                    return Some(j);
+                }
+            }
+        }
+        return None;
+    }
+    if !ends_an_operand(&tokens[last]) {
+        return None;
+    }
+    let start = operand_start(tokens, end)?;
+    // `a MOD (b) DIV c`: an operator there, where `MOD(a, b)` is a call.
+    let operator = tokens[last].is_op(")")
+        && (tokens[start].is_word("DIV")
+            || (tokens[start].is_word("MOD") && split_commas(&tokens[start + 2..last]).len() < 2));
+    Some(if operator { start + 1 } else { start })
+}
+
+/// Where the right side of a `DIV`, starting at `i`, ends (inclusive): one
+/// factor, its signs, and what binds closer than `DIV` (`^`, a JSON path).
+fn divisor_end(tokens: &[Token], i: usize) -> Option<usize> {
+    let mut at = i;
+    loop {
+        while tokens.get(at).is_some_and(|t| t.is_op("-") || t.is_op("+") || t.is_op("~")) {
+            at += 1;
+        }
+        let mut end = if tokens.get(at)?.is_word("CASE") {
+            let mut open = 0usize;
+            (at..tokens.len()).find(|&j| {
+                open += usize::from(tokens[j].is_word("CASE"));
+                open -= usize::from(tokens[j].is_word("END"));
+                open == 0
+            })?
+        } else {
+            operand_end(tokens, at)?
+        };
+        while tokens.get(end + 1).is_some_and(|o| o.is_op("->") || o.is_op("->>")) && end + 2 < tokens.len() {
+            end += 2;
+        }
+        if !tokens.get(end + 1).is_some_and(|o| o.is_op("^")) {
+            return Some(end);
+        }
+        at = end + 2;
+    }
+}
+
+/// `operand` as DIV reads it: a string by itself is the number it starts
+/// with, 0 when it starts with none.
+fn numeric_operand(operand: Vec<Token>) -> Vec<Token> {
+    let Some(text) = str_of(&operand) else { return operand };
+    let text = text.trim_start();
+    let sign = usize::from(text.starts_with(['-', '+']));
+    let whole = sign + text[sign..].bytes().take_while(u8::is_ascii_digit).count();
+    let part = text[whole..].strip_prefix('.').map_or(0, |rest| 1 + rest.bytes().take_while(u8::is_ascii_digit).count());
+    let number = &text[..whole + part];
+    let number = if number.bytes().any(|b| b.is_ascii_digit()) { number.trim_start_matches('+') } else { "0" };
+    vec![Token::raw(format!("({number})"))]
+}
+
 /// Where the operand starting at `i` ends (inclusive).
 pub(crate) fn operand_end(tokens: &[Token], i: usize) -> Option<usize> {
     let mut j = i;
@@ -804,7 +939,71 @@ fn is_string_call(name: &str) -> bool {
     .any(|f| name.eq_ignore_ascii_case(f))
 }
 
-const COMPARISONS: &[&str] = &["=", "<", ">", "<=", ">=", "<>", "!=", "<=>"];
+/// How many of the first arguments of `name` are read as text.
+fn text_arguments(name: &str) -> usize {
+    let is = |names: &[&str]| names.iter().any(|f| name.eq_ignore_ascii_case(f));
+    if is(&[
+        "LENGTH", "OCTET_LENGTH", "BIT_LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "UPPER", "UCASE", "LOWER", "LCASE",
+        "LTRIM", "RTRIM", "TRIM", "REVERSE", "LPAD", "RPAD", "LEFT", "RIGHT", "MID", "SUBSTR", "SUBSTRING", "REPEAT",
+    ]) {
+        1
+    } else if is(&["STRCMP", "INSTR", "LOCATE"]) {
+        2
+    } else if is(&["REPLACE"]) {
+        3
+    } else {
+        0
+    }
+}
+
+/// The number `token` is, written out or in a user variable, as its text.
+fn number_as_text(token: &Token, cx: &Cx) -> Option<Token> {
+    let text = match &token.tok {
+        Tok::Num(n) => n.clone(),
+        Tok::UserVar(name) => match cx.env.user_variable(name) {
+            Value::Int(n) => n.to_string(),
+            Value::Num(n) => n,
+            Value::Null | Value::Str(_) => return None,
+        },
+        _ => return None,
+    };
+    let mut out = Token::new(Tok::Str(text.into_bytes()));
+    out.space = token.space;
+    Some(out)
+}
+
+/// The arguments `inner` of `name` with each number a text is read of as
+/// that text: the engine has no `upper(numeric)`, and its `octet_length` of
+/// one counts the bytes it is stored in. `None` when there is none.
+fn numbers_as_text(name: &str, inner: &[Token], cx: &Cx) -> Option<Vec<Token>> {
+    let texts = text_arguments(name);
+    if texts == 0 {
+        return None;
+    }
+    let mut out: Option<Vec<Token>> = None;
+    let (mut depth, mut argument) = (0i32, 0usize);
+    for (i, t) in inner.iter().enumerate() {
+        let starts = depth == 0 && (i == 0 || inner[i - 1].is_op(","));
+        if t.is_op("(") {
+            depth += 1;
+        } else if t.is_op(")") {
+            depth -= 1;
+        } else if depth == 0 && t.is_op(",") {
+            argument += 1;
+            if argument == texts {
+                break;
+            }
+        } else if starts
+            && inner.get(i + 1).is_none_or(|n| n.is_op(",") || n.is_word("FROM"))
+            && let Some(text) = number_as_text(t, cx)
+        {
+            out.get_or_insert_with(|| inner.to_vec())[i] = text;
+        }
+    }
+    out
+}
+
+pub(super) const COMPARISONS: &[&str] = &["=", "<", ">", "<=", ">=", "<>", "!=", "<=>"];
 
 /// Whether a value between `before` (already rewritten) and `after` (still
 /// to come) is compared with a number literal on either side.
@@ -827,11 +1026,28 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
     let mut out: Vec<Token> = Vec::with_capacity(tokens.len() + 4);
     let mut i = 0usize;
     let n = tokens.len();
-    // The last DIV's quotient: where it starts and ends in `out`, and how
-    // many are in it.
+    // The last DIV's quotient: the token it starts at, how many are in it,
+    // and the token after it.
     let mut quotient_at = (0usize, 0usize, 0usize);
+    // Where in `out` what each token became starts, for the tokens a value
+    // can begin at.
+    let mut placed = vec![usize::MAX; if tokens.iter().any(|t| t.is_word("DIV")) { n } else { 0 }];
     while i < n {
         let t = &tokens[i];
+        if let Some(place) = placed.get_mut(i) {
+            *place = out.len();
+        }
+        // `12.50 LIKE '12%'`: the pattern is of its text.
+        let matched = i + 1 + usize::from(kw(&tokens, i + 1, "NOT"));
+        if matches!(t.tok, Tok::Num(_) | Tok::UserVar(_))
+            && ["LIKE", "REGEXP", "RLIKE"].iter().any(|w| kw(&tokens, matched, w))
+            && !out.last().is_some_and(|p| matches!(&p.tok, Tok::Op(o) if o != "(" && o != ","))
+            && let Some(text) = number_as_text(t, cx)
+        {
+            out.push(text);
+            i += 1;
+            continue;
+        }
         // Function calls: a word directly followed by `(`.
         if let Tok::Word(word) = &t.tok {
             if tokens.get(i + 1).is_some_and(|p| p.is_op("("))
@@ -849,10 +1065,12 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
                     i = end + 1;
                     continue;
                 }
+                let texts = numbers_as_text(word, &tokens[i + 2..close], cx);
+                let inner = texts.as_deref().unwrap_or(&tokens[i + 2..close]);
                 // A function's arguments are values: a `MATCH` among them is
                 // its score.
                 let condition = std::mem::replace(&mut cx.relevance, true);
-                let replacement = rewrite_call(word, &tokens[i + 2..close], cx);
+                let replacement = rewrite_call(word, inner, cx);
                 cx.relevance = condition;
                 if let Some(replacement) = replacement? {
                     // A string compared with a number is MySQL's leading
@@ -875,11 +1093,15 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
                     out.push(Token::raw("rdb_mysql_number("));
                 }
                 out.push(t.clone());
+                // `AND (a) DIV b`: the group is DIV's, `AND` is not.
+                if let Some(place) = placed.get_mut(i + 1) {
+                    *place = out.len();
+                }
                 let mut open = tokens[i + 1].clone();
                 open.space = false;
                 out.push(open);
                 let condition = std::mem::replace(&mut cx.relevance, true);
-                let inner = rewrite_expr(tokens[i + 2..close].to_vec(), cx);
+                let inner = rewrite_expr(inner.to_vec(), cx);
                 cx.relevance = condition;
                 out.extend(inner?);
                 out.push(tokens[close].clone());
@@ -909,6 +1131,12 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
                     return Err(MyError::unsupported(
                         "assigning a user variable inside a statement",
                     ));
+                }
+                // One of a SELECT inside the statement: its own is taken out
+                // before (`routine::select_into`), and any other made a table
+                // named as the variable's value.
+                if out.last().is_some_and(|p| p.is_word("INTO")) {
+                    return Err(super::routine::misplaced_into());
                 }
                 let mut v = cx.env.user_variable(name).token();
                 v.space = t.space;
@@ -958,32 +1186,31 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
                         out.push(v);
                     }
                     "DIV" => {
-                        let (start, levels) = match quotient_at {
-                            // `a DIV b DIV c` is `(a DIV b) DIV c`.
-                            (start, end, levels) if levels > 0 && end == out.len() => (start, levels + 1),
-                            _ => (
-                                operand_start(&out, out.len()).ok_or_else(|| MyError::syntax("DIV needs operands"))?,
-                                1,
-                            ),
+                        // `a DIV b DIV c` is `(a DIV b) DIV c`: the last
+                        // quotient is where a walk back over it would end.
+                        let from = match quotient_at {
+                            (from, levels, at) if levels > 0 && at == i => from,
+                            _ => dividend_start(&tokens, i).ok_or_else(|| MyError::syntax("DIV needs operands"))?,
                         };
+                        let start = placed[from];
+                        if start > out.len() {
+                            return Err(MyError::syntax("DIV needs operands"));
+                        }
+                        let levels = if quotient_at.1 > 0 && placed[quotient_at.0] >= start { quotient_at.1 + 1 } else { 1 };
                         // Deeper than the engine reads.
                         if levels > DEEPEST_DIV {
                             return Err(MyError::new(1436, "HY000", crate::core::stack_limit::MESSAGE));
                         }
-                        let mut end = operand_end(&tokens, i + 1)
-                            .ok_or_else(|| MyError::syntax("DIV needs operands"))?;
-                        while tokens.get(end + 1).is_some_and(|o| o.is_op("->") || o.is_op("->>")) && end + 2 < n {
-                            end += 2;
-                        }
+                        let end = divisor_end(&tokens, i + 1).ok_or_else(|| MyError::syntax("DIV needs operands"))?;
                         // A chain moves what it has at each DIV.
                         crate::core::cancel::text_read((out.len() - start) * 8);
-                        let left: Vec<Token> = out.drain(start..).collect();
-                        let right = rewrite_expr(tokens[i + 1..=end].to_vec(), cx)?;
+                        let left: Vec<Token> = numeric_operand(out.drain(start..).collect());
+                        let right = numeric_operand(rewrite_expr(tokens[i + 1..=end].to_vec(), cx)?);
                         // MySQL's DIV is a BIGINT whatever its operands.
                         let mut quotient = call("div", vec![left, right]);
                         quotient.push(Token::raw("::bigint"));
                         out.extend(wrap(quotient));
-                        quotient_at = (start, out.len(), levels);
+                        quotient_at = (from, levels, end + 1);
                         i = end + 1;
                         continue;
                     }
@@ -2276,7 +2503,7 @@ fn engine_column(name: &str) -> String {
 }
 
 /// The engine's name for a relation as a MySQL statement writes it: lower
-/// case, a space in the form the catalogue keeps.
+/// case, a space and punctuation in the form the catalogue keeps.
 pub(crate) fn stored_name(name: &str) -> String {
     stored_key(name).into_owned()
 }
@@ -2284,10 +2511,10 @@ pub(crate) fn stored_name(name: &str) -> String {
 /// [`stored_name`] without a copy when the name is that already, as most
 /// are: read for every relation of every statement.
 pub(crate) fn stored_key(name: &str) -> std::borrow::Cow<'_, str> {
-    if name.bytes().all(|b| b.is_ascii() && b != b' ' && !b.is_ascii_uppercase()) {
-        return std::borrow::Cow::Borrowed(name);
+    if name.is_ascii() && !name.bytes().any(|b| b.is_ascii_uppercase()) {
+        return crate::core::sql_scan::stored_identifier(name);
     }
-    std::borrow::Cow::Owned(name.to_lowercase().replace(' ', crate::core::sql_scan::SPACE_IN_NAME))
+    std::borrow::Cow::Owned(crate::core::sql_scan::stored_identifier(&name.to_lowercase()).into_owned())
 }
 
 /// The table name a statement names at `tokens[i]` (`db.t` keeps `t`), and
@@ -5545,6 +5772,7 @@ pub(crate) fn translate(
     let tokens = aggregate_order_dropped(tokens);
     let tokens = if env.mysql_system_view("tables").is_some() { tokens } else { with_mysql_table_columns(tokens) };
     let tokens = with_mysql_catalog_views(tokens, env);
+    let tokens = super::typed::strings_as_numbers(tokens, env);
     let tokens = super::typed::typed_expressions(tokens, env);
     let tokens = string_number_comparisons(tokens, env);
     let tokens = signed_numbers(tokens);
@@ -5797,8 +6025,12 @@ mod tests {
                 _ => None,
             }
         }
-        fn user_variable(&self, _name: &str) -> Value {
-            Value::Null
+        fn user_variable(&self, name: &str) -> Value {
+            match name {
+                "text_100_5" => Value::Str("100.5".into()),
+                "number_100_5" => Value::Num("100.5".into()),
+                _ => Value::Null,
+            }
         }
         fn database(&self) -> &Arc<Database> {
             &self.database
@@ -5894,6 +6126,14 @@ mod tests {
             ("a DIV b DIV c > 1", "(div((div(a,b)::bigint),c)::bigint)>1"),
             ("a DIV -2 = b / 2", "(div(a,-2)::bigint)=b*1.0/2"),
             ("a DIV (b + 1) = 1", "(div(a,(b+1))::bigint)=1"),
+            ("(a) DIV b = 1", "(div((a),b)::bigint)=1"),
+            ("NOT (a + 1) DIV (b) = 1", "NOT(div((a+1),(b))::bigint)=1"),
+            // `*`, `/`, `%` and DIV are read from the left; `+` waits.
+            ("a * b DIV 2 = 1", "(div(a*b,2)::bigint)=1"),
+            ("a + (b) DIV 2 * c = 1", "a+(div((b),2)::bigint)*c=1"),
+            ("c - a * -b DIV 2 DIV x = 1", "c-(div((div(a*-b,2)::bigint),x)::bigint)=1"),
+            ("CASE WHEN a > 0 THEN 9 ELSE 4 END DIV 2 = 1", "(div(CASEWHENa>0THEN9ELSE4END,2)::bigint)=1"),
+            ("'9x' DIV '2' = 4", "(div((9),(2))::bigint)=4"),
             ("x.a DIV y.b IN (1 DIV 1, 2 DIV 1)", "(div(x.a,y.b)::bigint)IN((div(1,1)::bigint),(div(2,1)::bigint))"),
         ] {
             assert_eq!(where_of(sql), want, "{sql}");
@@ -5905,6 +6145,29 @@ mod tests {
         assert_eq!(where_of(&format!("a IN ({list}1)")).matches("div(").count(), 5_000);
         let chain = format!("SELECT 1{}", " DIV 1".repeat(DEEPEST_DIV + 1));
         assert_eq!(err(&e, &chain).code, 1436);
+    }
+
+    /// Catches a number (a procedure's DECIMAL is written as one) given to a
+    /// function of text as a number: `UPPER` is refused, `LENGTH` counts the
+    /// bytes it is stored in, `TRIM` loses its zeros.
+    #[test]
+    fn a_number_is_text_to_a_function_of_text() {
+        let e = env();
+        for (sql, want) in [
+            ("LENGTH(12.50)", "octet_length('12.50')"),
+            ("UPPER(12.50)", "UPPER('12.50')"),
+            ("TRIM(12.50)", "TRIM('12.50')"),
+            ("SUBSTRING(12.50 FROM 2)", "SUBSTRING('12.50'FROM2)"),
+            ("LEFT(12.50, 3)", "LEFT('12.50',3)"),
+            ("REPLACE(12.50, 2, 3)", "REPLACE('12.50','2','3')"),
+            ("LENGTH(12.50 + 1)", "octet_length(12.50+1)"),
+            ("ROUND(12.50, 1)", "ROUND(12.50,1)"),
+            ("12.50 NOT LIKE a AND 1", "'12.50'NOTLIKEaAND1"),
+            ("LENGTH(COALESCE(a, 12.50))", "octet_length(COALESCE(a,12.50))"),
+        ] {
+            let got = tr(&e, &format!("SELECT 1 FROM t WHERE {sql} = a")).split_once("WHERE ").unwrap().1.replace(' ', "");
+            assert_eq!(got, format!("{want}=a"), "{sql}");
+        }
     }
 
     /// An ORDER BY of an item's own text is its name, the first of two; and
@@ -5949,6 +6212,63 @@ mod tests {
         // Numbers compared with numbers are left alone.
         let got = tr(&e, "SELECT fileid, qty FROM sn_n WHERE fileid = 5");
         assert!(!got.contains("rdb_mysql_number"), "{got}");
+    }
+
+    /// A string, written or in a user variable, compared with a number is
+    /// its leading number, as the engine reads the string by the column's
+    /// type: `id > '100.5'` was "invalid input syntax for type integer".
+    #[test]
+    fn a_string_compared_with_a_number_is_its_leading_number() {
+        let e = env();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let sql = "CREATE TABLE nstr (id INT PRIMARY KEY, d NUMERIC, s TEXT)";
+        let purpose = crate::core::rql::lexer_s1::recognize_query_purpose(sql).unwrap();
+        let reply = rt.block_on(crate::core::rql::executor::execute(purpose, e.database.clone()));
+        assert_ne!(reply.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&reply));
+        for (written, read) in [
+            ("id > @text_100_5", "id > 100.5"),
+            ("@text_100_5 > nstr.id", "100.5 > nstr.id"),
+            ("id = '100.5'", "id = 100.5"),
+            ("id = 'abc'", "id = 0"),
+            ("id >= ' 12abc'", "id >= 12"),
+            ("id < '99999999999'", "id < 99999999999"),
+            ("d > '6abc'", "d > 6"),
+            ("5 > '3.5'", "5 > 3.5"),
+            ("'3.5' > -5", "3.5 > -5"),
+            ("id IN (@text_100_5, '100', 7)", "id IN (100.5, '100', 7)"),
+            ("id NOT IN ('x')", "id NOT IN (0)"),
+            ("id BETWEEN '0' AND @text_100_5", "id BETWEEN '0' AND 100.5"),
+            ("id NOT BETWEEN '0.5' AND 7", "id NOT BETWEEN 0.5 AND 7"),
+        ] {
+            let of = |condition: &str| tr(&e, &format!("SELECT id FROM nstr WHERE {condition}"));
+            assert_eq!(of(written), of(read), "{written}");
+        }
+        assert!(tr(&e, "SELECT id FROM nstr WHERE id < '-.5x'").ends_with("-0.5"));
+        // Read as it is: the column's own numbers, other columns, a text.
+        for condition in ["id = '100'", "id = ' 7 '", "d = '100.5'", "s = '100.5'", "id IN ('1', '2')", "'5' = 5"] {
+            let got = tr(&e, &format!("SELECT id FROM nstr WHERE {condition}"));
+            assert!(got.contains('\''), "{got}");
+        }
+        assert!(tr(&e, "SELECT id FROM nstr WHERE s = @text_100_5").contains("'100.5'"));
+        assert!(tr(&e, "SELECT id FROM nstr WHERE s = @number_100_5").contains("rdb_mysql_number( s )"));
+        // An assignment is held to the column's type; its WHERE is not.
+        let got = tr(&e, "UPDATE nstr SET id = '5abc', d = 'x' WHERE id = '5abc'");
+        assert!(got.contains("'5abc'") && got.contains("'x'") && got.matches("5abc").count() == 1, "{got}");
+        for (sql, kept) in [
+            ("WITH c AS (SELECT 1 AS a) UPDATE nstr SET id = '5abc' WHERE id IN (SELECT a FROM c)", 1),
+            ("INSERT INTO nstr (id) SELECT id FROM nstr WHERE id = '5abc' ON DUPLICATE KEY UPDATE id = '5abc'", 1),
+            // A text column of a relation that is not known, or another's.
+            ("SELECT * FROM (SELECT s AS id FROM nstr) x WHERE id = '5abc'", 1),
+            ("SELECT * FROM nosuch WHERE d = '5abc' AND x IN (SELECT id FROM nstr)", 1),
+            ("SELECT s AS d, COUNT(*) FROM nstr GROUP BY s HAVING d = '5abc'", 1),
+            ("SELECT id FROM nstr WHERE id IN (SELECT id FROM nstr WHERE s IN ('5abc'))", 1),
+            // Not the string alone is compared with the number.
+            ("SELECT id FROM nstr WHERE s = '5abc' = 0", 1),
+            ("SELECT id FROM nstr WHERE s BETWEEN 'a' AND '5abc' = 0", 1),
+        ] {
+            let got = tr(&e, sql);
+            assert_eq!(got.matches("5abc").count(), kept, "{got}");
+        }
     }
 
     #[test]

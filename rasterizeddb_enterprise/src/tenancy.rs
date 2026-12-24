@@ -353,6 +353,18 @@ mod tests {
         assert!(p.rewrite_statement(&op, "SELECT 1").is_none(), "not a tenant statement: left to the engine");
     }
 
+    /// A gateway answers LISTEN itself, and its shard asks this for it
+    /// (`Request::Notifications`), as for a NOTIFY it runs.
+    #[test]
+    fn gate_a_listen_through_a_gateway_needs_the_feature() {
+        let off = strict("tenant_mode strict\noperator_database postgres\nfeature listen_notify off");
+        let ctx = SessionContext { role: "", database: "acme", protocol: "rshard", superuser: false };
+        for sql in ["LISTEN c", "NOTIFY c"] {
+            assert!(off.check_statement(&ctx, sql).unwrap_err().starts_with("0A000: the listen_notify feature"), "{sql}");
+        }
+        assert!(strict("tenant_mode strict\noperator_database postgres").check_statement(&ctx, "LISTEN c").is_ok());
+    }
+
     #[test]
     fn gate_backup_is_sold_per_database() {
         let t = tempfile::tempdir().unwrap();

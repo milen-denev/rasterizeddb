@@ -20,6 +20,7 @@ use crate::core::{
     storage_providers::traits::StorageIO,
 };
 
+use crate::core::row::gate_turns::GateTurns;
 use crate::core::row::row::{ColumnFetchingData, ColumnWritePayload};
 use crate::core::tokenizer::query_tokenizer::Token;
 
@@ -41,8 +42,8 @@ const RESIDENT_BASE: u64 = 256 << 10;
 const RESIDENT_SHARE: u64 = 8;
 use crate::core::row::schema::SchemaCalculator;
 use crate::core::vacuum::{
-    CompactReport, FreeSpace, ReadTicket, ReaderRegistry, VacuumConfig, VacuumReport,
-    VacuumService, VacuumStats, VersionHorizon, collect_live, plan_row_moves,
+    CompactReport, CompactionPermit, FreeSpace, LiveRecord, ReadTicket, ReaderRegistry, VacuumConfig, VacuumReport,
+    FILES_BEING_COPIED, VacuumService, VacuumStats, VersionHorizon, asked_to_stop, collect_live, plan_row_moves,
 };
 use arc_swap::ArcSwapOption;
 use std::sync::Arc as StdArc;
@@ -2395,6 +2396,7 @@ impl<S: StorageIO> Table<S> {
         let filters_ready = StdArc::new(CacheGuard::new(AtomicBool::new(true)));
         let free_space = StdArc::new(FreeSpace::new(crate::vacuum_enabled()));
         let readers = StdArc::new(ReaderRegistry::new());
+        let compaction_gate = StdArc::new(tokio::sync::RwLock::new(()));
 
         // Secondary indexes are built from the table on a task of their own,
         // like the filter backfill: `Table::new` returns at once, writes
@@ -2450,6 +2452,7 @@ impl<S: StorageIO> Table<S> {
             let io_rows_task = io_rows.clone();
             let fields = schema.fields.clone();
             let readers_task = readers.clone();
+            let compactions = compaction_gate.clone();
             let alive = maintenance_alive.clone();
             starts.push(Box::new(move || {
                 // A load's barrier is raised here, before the start returns,
@@ -2499,7 +2502,15 @@ impl<S: StorageIO> Table<S> {
                     };
                     let build = gate::build_token();
                     load::open_indexes(&build, opened, plan, |from| {
-                        build_indexes(&indexes, &io_pointers_task, &io_rows_task, &fields, Some(&readers_task), from)
+                        build_indexes(
+                            &indexes,
+                            &io_pointers_task,
+                            &io_rows_task,
+                            &fields,
+                            Some(&readers_task),
+                            Some(&compactions),
+                            from,
+                        )
                     })
                     .await;
                 });
@@ -2541,6 +2552,7 @@ impl<S: StorageIO> Table<S> {
             // another row's bytes would not fail — it would silently build a
             // filter that prunes rows that do match.
             let readers_task = readers.clone();
+            let compactions = compaction_gate.clone();
             // Read now, before any compaction can start. One that runs after
             // this demotes the filter, and only its own rebuild, or the next
             // open's backfill, may report it ready again.
@@ -2557,6 +2569,7 @@ impl<S: StorageIO> Table<S> {
                         &fields,
                         resume,
                         Some(&readers_task),
+                        Some(&compactions),
                         Some(&versions_task),
                     )
                     .await
@@ -2599,7 +2612,6 @@ impl<S: StorageIO> Table<S> {
         let cache_generation = StdArc::new(CacheGuard::new(AtomicU64::new(cache_instance)));
         let cache_scope = instance_scope(&cache_scope, cache_instance);
         let write_lock = StdArc::new(tokio::sync::RwLock::new(()));
-        let compaction_gate = StdArc::new(tokio::sync::RwLock::new(()));
         let forget = StdArc::new(std::sync::OnceLock::new());
         let maintenance_tick = StdArc::new(tokio::sync::Mutex::new(()));
 
@@ -2660,6 +2672,7 @@ impl<S: StorageIO> Table<S> {
             retired: AtomicBool::new(false),
             closed,
             index_sections,
+            stands_on_snapshot: AtomicBool::new(was_loaded && !on_store),
             index_origin,
             on_store,
             kv_sealed: parking_lot::Mutex::new(kv_loaded),
@@ -2698,6 +2711,7 @@ impl<S: StorageIO> Table<S> {
                 seal: seal.clone(),
                 fields: schema.fields.clone(),
                 readers: readers.clone(),
+                compactions: compaction_gate.clone(),
                 alive: maintenance_alive.clone(),
                 cache_generation: cache_generation.clone(),
             };
@@ -2923,8 +2937,16 @@ impl<S: StorageIO> Table<S> {
             let _ = self.gate.word().cancel_seal();
             let _sealed = self.gate.maintenance().lock().await;
         }
-        // A freeze checks the flag once it holds this gate: after this none
-        // writes row groups, into files that are another table's by then.
+        // A freeze and a compaction check the flag once they hold this gate:
+        // after this none writes row groups or moves rows, in files that are
+        // another table's by then.
+        //
+        // A plain table is not waited for. Its compactions (`VACUUM FULL`,
+        // `executor::compact_partition`) run under ACCESS EXCLUSIVE on its
+        // name, as this does, so none is in flight here; those that hold no
+        // lock are of column-only tables. And the gate is held shared by
+        // reads, which the caller lets read on and which would be waited for
+        // too.
         if self.schema.special.is_columnar() {
             let _frozen = self.compaction_gate.write().await;
             #[cfg(feature = "columnar")]
@@ -3727,23 +3749,43 @@ impl<S: StorageIO> Table<S> {
     /// a table that is partly compacted and entirely correct, and the next run
     /// picks up where this one stopped.
     ///
-    /// Truncation happens last, after the log is checkpointed so that no
-    /// unreplayed record still refers to the range being dropped. A provider
+    /// Truncation happens last. The cut is logged, so a replay makes it too,
+    /// after the records from before it. The log is checkpointed first where
+    /// it can be, which leaves a replay less to do. A provider
     /// that cannot truncate reports `truncation_unsupported` and keeps the
     /// tail — the space is reusable either way, just not returned.
+    ///
+    /// A retired instance is left as it is, with an empty report: its files
+    /// are its successor's, or gone.
+    ///
+    /// Asked to stop (the statement's timeout, a cancel request, a client
+    /// that has gone, the server's stop for an automatic one), it ends with
+    /// an `Interrupted` error where the table is valid: before anything
+    /// moved, or after the batch it was in is committed.
+    ///
+    /// Waits for the [`CompactionPermit`], except inside a statement, which
+    /// may hold the table's lock (a query that has a column-only table's rows
+    /// moved): there it ends at once with [`FILES_BEING_COPIED`] while a copy
+    /// is made, and the table is compacted later. A caller that has to have
+    /// it done under the lock takes the permit as described there and calls
+    /// [`Self::compact_permitted`].
     pub async fn compact(&self) -> Result<CompactReport> {
+        self.data()?;
+        let permit = if crate::core::mvcc::owner::in_scope() {
+            CompactionPermit::try_now().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::WouldBlock, FILES_BEING_COPIED))?
+        } else {
+            CompactionPermit::wait().await?
+        };
+        self.compact_permitted(&permit).await
+    }
+
+    /// [`Self::compact`] under a permit the caller took.
+    pub(crate) async fn compact_permitted(&self, _permit: &CompactionPermit) -> Result<CompactReport> {
         let d = self.data()?;
         // Phase timings for the closing log line: a stall reported against a
         // compaction is told apart (gate wait, moves, checkpoint, rebuild).
         let started = std::time::Instant::now();
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Maintenance)?;
-        // Compaction is the one writer whose effects the log cannot describe:
-        // it moves rows and then shortens the file, and a truncation has no
-        // redo record. A backup's fuzzy copy is only made consistent by replay,
-        // so it holds this gate for its duration and compaction waits.
-        #[cfg(feature = "s3_backup")]
-        let _backup = crate::core::backup::compaction_permit().await;
-
         // A ticket first, before the exclusive gate (§6 step 1, §2 lock order:
         // readers never queue behind a seal through compaction's exclusive
         // hold), so `DIRTY` is durable before anything below is issued.
@@ -3755,6 +3797,14 @@ impl<S: StorageIO> Table<S> {
         #[cfg(test)]
         compact_test_hooks::gate_point(1);
         let _gate = self.compaction_gate.write().await;
+        // Not every caller holds the table's lock: the one after an export's
+        // or a move's commit has only this instance, which a schema change
+        // may have retired while it waited. Checked with the gate held: such a
+        // caller's table is column-only, and there [`Table::retire`] waits for
+        // the gate after it sets the flag.
+        if self.is_retired() {
+            return Ok(CompactReport::default());
+        }
         // Before a slot moves: a compaction that fails has moved some.
         self.renumbered.fetch_add(1, AtomicOrdering::AcqRel);
         // The express lane's reads take no part in the gate: their cells
@@ -3785,6 +3835,21 @@ impl<S: StorageIO> Table<S> {
                 self.schema.name, e
             );
             return Err(e.into());
+        }
+
+        // What moves where, and that every row to move can be read, before the
+        // first effect. A row that is not whole in the file, two that overlap
+        // or one that cannot be read, and the table stays as it is.
+        let (live, dead_rows, moves, compacted_rows_len) = match plan_compaction(d, &horizon).await {
+            Ok(plan) => plan,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Err(e.into()),
+            Err(e) => {
+                error!("Compaction of {} given up, nothing was moved: {}", self.schema.name, e);
+                return Err(e.into());
+            }
+        };
+        if let Some(why) = asked_to_stop() {
+            return Err(why.into());
         }
 
         // The slot epoch, durably, before the first effect (§6 step 2): its
@@ -3823,9 +3888,10 @@ impl<S: StorageIO> Table<S> {
         // under the new numbering completes; a failed compaction leaves them
         // demoted (no snapshot is sealed while demoted, so a reopened table
         // rebuilds both).
-        // Phase 1 is included because the open-time build and backfill read
-        // rows by pointer without this gate: their epoch check is what stops
-        // anything they read while rows moved from being published.
+        // Phase 1 is included because the open-time build and backfill hold
+        // this gate only a few rows at a time (`gate_turns`): their epoch
+        // check is what stops anything they read before rows moved from being
+        // published, and them from reading on in files that were cut.
         //
         // A snapshot on disk describes a slot layout that is about to stop
         // existing: the ticket taken above made `DIRTY` durable and
@@ -3833,16 +3899,12 @@ impl<S: StorageIO> Table<S> {
         let n_slots_before = d.io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64;
         let renumbering = self.begin_renumbering(d, n_slots_before, &ticket).await;
 
-        let rows_len = d.io_rows.get_len().await;
-        let (live, dead_rows) = collect_live(&*d.io_pointers, rows_len, &horizon).await?;
-
         let mut report = CompactReport {
             live_rows: live.len() as u64,
             dead_rows,
             ..Default::default()
         };
 
-        let (moves, compacted_rows_len) = plan_row_moves(&live);
         let mut pointers = live;
 
         // Every way out of the two move phases ends the open storage
@@ -3864,25 +3926,29 @@ impl<S: StorageIO> Table<S> {
         // --- Phase 1: pack the row bytes ---
         let mut buffer: Vec<u8> = Vec::new();
         let mut txn = d.io_rows.begin_txn();
+        // Why the compaction is to stop, once it was asked to. The batch it is
+        // in is committed all the same: it is whole after every move.
+        let mut stopped: Option<std::io::Error> = None;
+        let mut asking = Asking::default();
 
         for (index, target) in moves {
+            #[cfg(test)]
+            compact_test_hooks::before_row_move(report.rows_moved);
+            stopped = asking.after(buffer.len());
+            if stopped.is_some() {
+                break;
+            }
             let record = &mut pointers[index];
             let length = record.pointer.length as usize;
 
-            buffer.clear();
-            buffer.resize(length, 0);
-            let mut read_at = record.pointer.position;
-            if let Err(e) = d
-                .io_rows
-                .read_data_into_buffer(&mut read_at, &mut buffer)
-                .await
-            {
-                error!(
-                    "Compaction could not read row at {}: {}; leaving it in place",
-                    record.pointer.position, e
-                );
-                continue;
+            // Given up, not skipped: the rows after it are packed over where
+            // it is, and the file is cut below it. The batches already
+            // committed leave the table valid.
+            let read = read_row_to_move(&*d.io_rows, record, &mut buffer).await;
+            if let Err(e) = &read {
+                error!("Compaction of {} given up part-way: {}", self.schema.name, e);
             }
+            or_abort!(read, txn);
 
             // The row's checksum entry moves with it. Checked first: a row
             // whose bytes no longer match keeps its old CRC, so the move does
@@ -3961,9 +4027,16 @@ impl<S: StorageIO> Table<S> {
         let mut target_slot = 0u64;
 
         for record in pointers.iter_mut() {
+            if stopped.is_some() {
+                break;
+            }
             if record.slot == target_slot {
                 target_slot += 1;
                 continue;
+            }
+            stopped = asking.after(0);
+            if stopped.is_some() {
+                break;
             }
 
             let destination = target_slot * ROW_POINTER_RECORD_LEN as u64;
@@ -3985,6 +4058,10 @@ impl<S: StorageIO> Table<S> {
 
             let mut tombstone = record.pointer.clone();
             tombstone.deleted = true;
+            // Its stamps are the moved row's, not this slot's. A server that
+            // reads them before the flag counts the slot as a live row when
+            // the `xmax` rolled back (`VersionHorizon::is_reclaimable`).
+            tombstone.xmax = NO_TX;
             #[cfg(feature = "enable_long_row")]
             {
                 tombstone.is_active = false;
@@ -4030,18 +4107,26 @@ impl<S: StorageIO> Table<S> {
         // on every early return above, by drop) starts the epoch the rebuild
         // below runs in.
         drop(renumbering);
+        if let Some(why) = stopped {
+            // Part of the way: no tail is cut, and the filter and the indexes
+            // are rebuilt for the slots as they are now.
+            info!(
+                "Compaction of {} stopped part-way ({why}): {} rows and {} slots moved, the rest is as it was",
+                self.schema.name, report.rows_moved, report.slots_moved
+            );
+            self.rebuild_by_slot(d).await;
+            return Err(why.into());
+        }
         let moved = std::time::Instant::now();
         let mut checkpoint_attempts = 0u32;
 
         // --- Phase 3: give the tails back ---
         //
-        // After the log is checkpointed, so no unreplayed record can re-extend
-        // a file past the point we are about to cut it at.
-        if let Some(wal) = d
-            .io_pointers
-            .get_location()
-            .and_then(|location| crate::core::wal::wal_for(&location))
-        {
+        // After the log is checkpointed, where it can be. Where it cannot, an
+        // unreplayed record may still name an offset past the cut: a replay
+        // applies it and then the cut itself, which is logged after it.
+        let location = d.io_pointers.get_location();
+        if let Some(wal) = location.as_deref().and_then(crate::core::wal::wal_for) {
             {
                 // A checkpoint declines while another is running or while any
                 // transaction holds an in-place write — both routine under
@@ -4062,6 +4147,14 @@ impl<S: StorageIO> Table<S> {
                     if attempt > 0 && budget.is_some_and(|b| moved.elapsed() >= b) {
                         break;
                     }
+                    // Only after a declined one: a checkpoint that ran goes
+                    // on to the cut.
+                    if attempt > 0 {
+                        stopped = asked_to_stop();
+                        if stopped.is_some() {
+                            break;
+                        }
+                    }
                     checkpoint_attempts += 1;
                     let w = wal.clone();
                     outcome = tokio::task::spawn_blocking(move || w.checkpoint())
@@ -4079,10 +4172,6 @@ impl<S: StorageIO> Table<S> {
                     }
                 }
                 match outcome {
-                    // Only a checkpoint that actually ran makes truncation safe.
-                    // A declined one (`Ok(false)`) leaves live records that
-                    // still name offsets past the cut, so a crash would replay
-                    // them back beyond the new end — the tail must stay.
                     Ok(true) => {}
                     Ok(false) if checkpoint_attempts == 0 => {
                         // auto_compact.checkpoint_wait_ms = 0: never tried.
@@ -4090,6 +4179,17 @@ impl<S: StorageIO> Table<S> {
                         report.truncation_skipped =
                             Some("auto_compact.checkpoint_wait_ms is 0: tails are kept");
                     }
+                    // Declined for the whole wait: some transaction always held
+                    // an in-place write. New slots go at the end of the
+                    // pointer file, so where this went on, keeping the tail
+                    // made that file grow without end. Every move is
+                    // committed in the log and so is the cut
+                    // ([`StorageIO::truncate_logged`]), which a replay makes
+                    // at its place among them. Not while a load bypasses the
+                    // log, nor under a copy of the files being taken.
+                    Ok(false)
+                        if !wal.checkpoints_held()
+                            && !location.as_deref().is_some_and(crate::core::bulk_load::is_active) => {}
                     Ok(false) => {
                         log::warn!(
                             "Compaction of {}: checkpoint declined ({} attempts in {} ms, log still active); \
@@ -4100,8 +4200,8 @@ impl<S: StorageIO> Table<S> {
                         );
                         report.truncation_unsupported = true;
                         report.truncation_skipped = Some(
-                            "the write-ahead log could not be checkpointed: other \
-                             transactions kept it busy for the whole attempt",
+                            "the database's files are being copied, or a load is bypassing the \
+                             write-ahead log",
                         );
                     }
                     Err(e) => {
@@ -4143,60 +4243,7 @@ impl<S: StorageIO> Table<S> {
                 .fetch_max(last.pointer.row_id(), AtomicOrdering::AcqRel);
         }
 
-        // Every slot address changed, so the filter now indexes rows by
-        // addresses they no longer have. Rebuilding from storage is the only
-        // honest answer, and `backfill_row` re-sets each slot rather than
-        // merging into it, so the old bits do not survive the rewrite. Slots
-        // past the new end keep stale bits, but a query bounds itself by the
-        // pointer file's length and never reads them, and a later insert that
-        // reaches one overwrites it.
-        //
-        // The filter has been demoted since the renumbering began. Only a
-        // backfill that completes restores it: one that fails leaves the
-        // prefix untrusted, so no seal can capture it, rather than reporting
-        // ready over planes that still hold the old numbering.
-        if d.filters.is_some() {
-            match self.backfill_filters_from(0).await {
-                Ok(_) => self.filters_ready.store(true, AtomicOrdering::Release),
-                Err(e) => error!("Compaction could not rebuild the filter; it stays unused: {}", e),
-            }
-        }
-
-        // The secondary indexes name slots too, every one of which moved.
-        // Rebuilt under the same exclusive gate, so no query can ask a
-        // half-built index; one that fails to rebuild stays unready, and
-        // queries scan rather than trust slot numbers that no longer exist.
-        if let Some(indexes) = d.indexes.as_ref() {
-            // Unready since the renumbering began; this epoch is the one it
-            // ended in, so only this build can mark them ready again.
-            let epoch = indexes.epoch();
-            let build = gate::build_token();
-            indexes.set_ready(Proof::from(&build), false);
-            indexes.clear(Proof::from(&build));
-            match build_indexes(
-                indexes,
-                &d.io_pointers,
-                &d.io_rows,
-                &self.schema.fields,
-                d.free_space.is_enabled().then_some(&d.readers),
-                0,
-            )
-            .await
-            {
-                Ok(_) => {
-                    indexes.set_ready_at(Proof::from(&build), epoch);
-                }
-                Err(e) => error!("Compaction could not rebuild the indexes; queries scan: {}", e),
-            }
-        }
-
-        // Every slot address moved and the filter was rebuilt from storage, so
-        // nothing has been cleared with respect to the new numbering.
-        self.cleared_below.store(0, AtomicOrdering::Release);
-
-        // Slot addresses moved, so every cached answer keyed by one is stale.
-        self.invalidate_query_caches();
-        self.write_generation.fetch_add(1, AtomicOrdering::AcqRel);
+        self.rebuild_by_slot(d).await;
 
         let done = std::time::Instant::now();
         // Its own log target, so it can be followed without this module's
@@ -4220,7 +4267,82 @@ impl<S: StorageIO> Table<S> {
             done.duration_since(checkpointed).as_millis()
         );
 
-        Ok(report)
+        match stopped {
+            // Everything moved and only the tails were kept, but the
+            // statement was asked to stop and answers so.
+            Some(why) => Err(why.into()),
+            None => Ok(report),
+        }
+    }
+
+    /// Rebuilds what is keyed by slot after [`Self::compact`] moved slots, all
+    /// of them or some, under the exclusive gate it still holds.
+    ///
+    /// Not when the server is stopping: both stay demoted, nothing trusts
+    /// them, no snapshot of them is sealed, and the next open builds them.
+    async fn rebuild_by_slot(&self, d: &TableData<S>) {
+        if !crate::core::auto_compact::ending() {
+            self.rebuild_filter_and_indexes(d).await;
+        }
+
+        // Every slot address moved and the filter was rebuilt from storage, so
+        // nothing has been cleared with respect to the new numbering.
+        self.cleared_below.store(0, AtomicOrdering::Release);
+
+        // Slot addresses moved, so every cached answer keyed by one is stale.
+        self.invalidate_query_caches();
+        self.write_generation.fetch_add(1, AtomicOrdering::AcqRel);
+    }
+
+    async fn rebuild_filter_and_indexes(&self, d: &TableData<S>) {
+        // Every slot address changed, so the filter now indexes rows by
+        // addresses they no longer have. Rebuilding from storage is the only
+        // honest answer, and `backfill_row` re-sets each slot rather than
+        // merging into it, so the old bits do not survive the rewrite. Slots
+        // past the new end keep stale bits, but a query bounds itself by the
+        // pointer file's length and never reads them, and a later insert that
+        // reaches one overwrites it.
+        //
+        // The filter has been demoted since the renumbering began. Only a
+        // backfill that completes restores it: one that fails leaves the
+        // prefix untrusted, so no seal can capture it, rather than reporting
+        // ready over planes that still hold the old numbering.
+        if d.filters.is_some() {
+            match self.backfill_filters_under(None, 0).await {
+                Ok(_) => self.filters_ready.store(true, AtomicOrdering::Release),
+                Err(e) => error!("Compaction could not rebuild the filter; it stays unused: {}", e),
+            }
+        }
+
+        // The secondary indexes name slots too, every one of which moved.
+        // Rebuilt under the same exclusive gate, so no query can ask a
+        // half-built index; one that fails to rebuild stays unready, and
+        // queries scan rather than trust slot numbers that no longer exist.
+        if let Some(indexes) = d.indexes.as_ref() {
+            // Unready since the renumbering began; this epoch is the one it
+            // ended in, so only this build can mark them ready again.
+            let epoch = indexes.epoch();
+            let build = gate::build_token();
+            indexes.set_ready(Proof::from(&build), false);
+            indexes.clear(Proof::from(&build));
+            match build_indexes(
+                indexes,
+                &d.io_pointers,
+                &d.io_rows,
+                &self.schema.fields,
+                d.free_space.is_enabled().then_some(&d.readers),
+                // Held exclusively by the compaction this rebuilds for.
+                None,
+                0,
+            )
+            .await
+            {
+                Ok(_) => {
+                    indexes.set_ready_at(Proof::from(&build), epoch);
+                }
+                Err(e) => error!("Compaction could not rebuild the indexes; queries scan: {}", e),
+            }
+        }
     }
 
     /// Demotes everything keyed by slot number before `compact` moves rows
@@ -4358,6 +4480,12 @@ impl<S: StorageIO> Table<S> {
         txn: u64,
         written_by: TxId,
     ) -> bool {
+        // Before a restart the snapshots just written are kept: one overwrite
+        // would unlink its table's (`forfeit_snapshot` below).
+        if crate::prepare::holds_overwrites(self.gate.dir()) {
+            return false;
+        }
+
         // The long-row layout stores a checksum over the whole row, which this
         // path does not have the bytes to recompute. Rewriting the row is what
         // keeps that field honest, so leave it to the general path.
@@ -4851,7 +4979,9 @@ impl<S: StorageIO> Table<S> {
 
             // A partial unique index constrains only the rows its predicate
             // holds for; see `unique_key` for how that is judged.
-            let partial = match crate::core::rql::unique_key::partial_check(key, &self.schema.fields, row_write) {
+            let partial = match crate::core::stack_limit::caught_now(|| {
+                crate::core::rql::unique_key::partial_check(key, &self.schema.fields, row_write)
+            }) {
                 Ok(partial) => partial,
                 Err(e) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)),
             };
@@ -5148,7 +5278,11 @@ impl<S: StorageIO> Table<S> {
                 continue;
             }
             if let Some(predicate) = predicate {
-                let covered = crate::core::rql::expr::eval_cond(predicate, &row, &self.schema.fields)
+                // An unwind is an error here: an UPDATE asks with its storage
+                // transaction open.
+                let covered = crate::core::stack_limit::caught_now(|| {
+                    crate::core::rql::expr::eval_cond(predicate, &row, &self.schema.fields)
+                })
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
                 if !covered {
                     continue;
@@ -5853,6 +5987,17 @@ impl<S: StorageIO> Table<S> {
     /// frontier makes reopening cost work proportional to what was written
     /// since, not to the size of the table.
     pub async fn backfill_filters_from(&self, start_slot: u64) -> Result<u64> {
+        self.data()?;
+        self.backfill_filters_under(Some(&self.compaction_gate), start_slot).await
+    }
+
+    /// [`Self::backfill_filters_from`], taking turns with compactions on
+    /// `compactions`; `None` for the compaction itself.
+    async fn backfill_filters_under(
+        &self,
+        compactions: Option<&tokio::sync::RwLock<()>>,
+        start_slot: u64,
+    ) -> Result<u64> {
         let d = self.data()?;
         let Some(filters) = d.filters.as_ref() else {
             return Ok(0);
@@ -5864,6 +6009,7 @@ impl<S: StorageIO> Table<S> {
             &self.schema.fields,
             start_slot,
             d.free_space.is_enabled().then_some(&d.readers),
+            compactions,
             Some(&self.versions),
         )
         .await
@@ -8262,6 +8408,7 @@ impl<S: StorageIO> Table<S> {
     /// reclaimed.
     pub async fn ledger_versions(&self, ts: i64) -> Result<Vec<(u64, u64, Vec<(u32, Vec<u8>)>)>> {
         let d = self.data()?;
+        let _gate = self.compaction_gate.read().await;
         let ts_order = self.ledger_ts_field()?.write_order as u32;
         let fetch = Self::build_full_row_fetch(&self.schema.fields);
         let mut iterator = RowPointerIterator::new(d.io_pointers.clone()).await?;
@@ -8287,18 +8434,28 @@ impl<S: StorageIO> Table<S> {
         Ok(out)
     }
 
-    /// Every row of this ledger table visible now: its stamp and its stored
-    /// cells by write order, for `VERIFY LEDGER` (`ledger_hooks`).
-    pub async fn ledger_rows(&self) -> Result<Vec<(i64, Vec<(u32, Vec<u8>)>)>> {
+    /// Every row of this ledger table `visibility` sees: its stamp and its
+    /// stored cells by write order, for `VERIFY LEDGER` (`ledger_hooks`),
+    /// which holds them against the chain as of the same moment
+    /// (`database::ledger_moment`). With them, for a table that keeps its
+    /// versions, `store`'s leaves of each one superseded or deleted by then.
+    #[allow(clippy::type_complexity)]
+    pub async fn ledger_rows(
+        &self,
+        store: &str,
+        visibility: &Visibility,
+    ) -> Result<(Vec<(i64, Vec<(u32, Vec<u8>)>)>, Vec<crate::core::ledger_hooks::RetiredVersion>)> {
         let d = self.data()?;
+        let keeps_versions = crate::core::ledger_hooks::keeps_versions(&self.schema);
+        let _gate = self.compaction_gate.read().await;
         let ts_order = self.ledger_ts_field()?.write_order as u32;
-        let visibility = self.visibility_now_for(FROZEN_TX);
         let fetch = Self::build_full_row_fetch(&self.schema.fields);
         let mut iterator = RowPointerIterator::new(d.io_pointers.clone()).await?;
-        let mut out = Vec::new();
+        let (mut out, mut retired) = (Vec::new(), Vec::new());
         let mut row = Row::default();
         while let Some(pointer) = iterator.next_row_pointer().await? {
-            if !visibility.visible(pointer.deleted, pointer.xmin, pointer.xmax) {
+            let current = visibility.visible(pointer.deleted, pointer.xmin, pointer.xmax);
+            if !current && !(keeps_versions && visibility.visible(pointer.deleted, pointer.xmin, NO_TX)) {
                 continue;
             }
             pointer.fetch_row_reuse_async(&*d.io_rows, &fetch, &mut row).await?;
@@ -8310,9 +8467,14 @@ impl<S: StorageIO> Table<S> {
                 .and_then(|(_, b)| <[u8; 8]>::try_from(b.as_slice()).ok())
                 .map(i64::from_le_bytes)
                 .unwrap_or(0);
-            out.push((ts, cells));
+            if current {
+                out.push((ts, cells));
+            } else {
+                let cells: Vec<(u32, &[u8])> = cells.iter().map(|(o, b)| (*o, b.as_slice())).collect();
+                retired.push((ts, pointer.xmin, crate::core::ledger_hooks::version_leaves(store, &self.schema, ts, &cells)));
+            }
         }
-        Ok(out)
+        Ok((out, retired))
     }
 
     /// A fetch of just the columns named by write order, for the index build
@@ -9209,7 +9371,10 @@ impl<S: StorageIO> Table<S> {
             // the stored value, as PostgreSQL's assignment does: `numeric
             // field overflow`.
             let fields = self.schema.fields.as_slice();
-            let value = match fields.iter().find(|f| f.write_order as u32 == *write_order as u32) {
+            // An unwind out of the expression is its error too: past this
+            // loop nothing would give the storage transaction up, and the
+            // log could not be checkpointed again.
+            let value = crate::core::stack_limit::caught_now(|| match fields.iter().find(|f| f.write_order as u32 == *write_order as u32) {
                 Some(target) => crate::core::rql::expr::eval_into(expression, row, fields, target).and_then(|value| {
                     crate::core::rql::expr::check_declared_precision(&value, target, &self.schema.type_modifiers)?;
                     // A declared text length, as an assignment holds it
@@ -9218,7 +9383,7 @@ impl<S: StorageIO> Table<S> {
                     crate::core::rql::expr::held_to_text_length(value, target)
                 }),
                 None => crate::core::rql::expr::eval(expression, row, fields),
-            };
+            });
             let value = value.map_err(refused)?;
 
             let Some(slot_index) = row_write
@@ -9704,6 +9869,12 @@ impl<S: StorageIO> Table<S> {
                 .into());
             }
 
+            // The statement's time, a cancel, its database's storage limit.
+            if let Err(why) = crate::core::cancel::turn(crate::core::cancel::A_ROW + pointer.length as usize) {
+                d.io_pointers.abort_txn(txn).await;
+                return Err(std::io::Error::other(why).into());
+            }
+
             // Load full row so we can merge updates.
             // A row the scan matched and this cannot read fails the statement:
             // passed over, the client was told of one row fewer.
@@ -9753,12 +9924,10 @@ impl<S: StorageIO> Table<S> {
             // reported a value the row does not hold.
             let returned_image = collect.is_some().then(|| self.returning_image(&row, &row_write, expressions));
             if !row_checks.is_empty() {
-                if let Err(e) = row_checks.hold(
-                    &self.schema.name,
-                    &self.schema.fields,
-                    &row_write.columns_writing_data,
-                    &row,
-                ) {
+                let held = crate::core::stack_limit::caught_now(|| {
+                    row_checks.hold(&self.schema.name, &self.schema.fields, &row_write.columns_writing_data, &row)
+                });
+                if let Err(e) = held {
                     d.io_pointers.abort_txn(txn).await;
                     return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, e).into());
                 }
@@ -10194,6 +10363,9 @@ async fn backfill_into<S: StorageIO>(
     // Epoch registry to register against, or `None` when reclamation is off and
     // nothing can move under the scan.
     readers: Option<&StdArc<ReaderRegistry>>,
+    // The table's compaction gate, held a few rows at a time (`gate_turns`),
+    // or `None` for a caller that holds it.
+    compactions: Option<&tokio::sync::RwLock<()>>,
     // The table's transaction manager, once versioning is on: a row that
     // cannot be read whose deleter committed is an old version whose bytes
     // reclamation reused (below).
@@ -10211,13 +10383,13 @@ async fn backfill_into<S: StorageIO>(
     let _watch = filters.watch_writers(Proof::from(&build));
 
     // Read before the first slot: a batch is written, and the prefix cleared,
-    // only if no renumbering (`Table::compact`, which this does not wait for)
-    // began or ended since, or rows read under one numbering would be indexed
-    // under another.
+    // only if no renumbering (`Table::compact`, which runs between two turns
+    // at its gate) began or ended since, or rows read under one numbering
+    // would be indexed under another.
     let epoch = filters.renumber_epoch();
     let renumbered = || std::io::Error::other("slots were renumbered under the filter backfill");
-    // Read while a renumbering runs (this does not wait for one): every batch
-    // and the prefix clear would be refused anyway, and a scan now reads rows
+    // Read while a renumbering runs (not worth waiting for): every batch and
+    // the prefix clear would be refused anyway, and a scan now reads rows
     // while they move. The renumbering's own rebuild, or the next open's
     // backfill, indexes the table instead.
     if crate::core::filter::renumbering(epoch) {
@@ -10232,6 +10404,13 @@ async fn backfill_into<S: StorageIO>(
         return Ok(0);
     }
 
+    // From here on nothing is read, not even the iterator's mapped chunk,
+    // unless the epoch still stands at the start of the turn: a compaction
+    // that ran between two has cut the files.
+    let mut turns = GateTurns::start(compactions).await;
+    if filters.renumber_epoch() != epoch {
+        return Err(renumbered());
+    }
     let mut iterator = RowPointerIterator::new(io_pointers.clone())
         .await
         .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
@@ -10266,11 +10445,17 @@ async fn backfill_into<S: StorageIO>(
         Vec::with_capacity(BACKFILL_BATCH);
 
     loop {
+        if turns.next().await && filters.renumber_epoch() != epoch {
+            return Err(renumbered());
+        }
         let next = iterator
             .next_row_pointer_with_offset()
             .await
             .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
         let Some((offset, pointer)) = next else { break };
+        if (offset / ROW_POINTER_RECORD_LEN as u64).is_multiple_of(1024) && crate::core::auto_compact::ending() {
+            return Err(std::io::Error::other("the server is stopping"));
+        }
 
         #[cfg(test)]
         let injected = failing.contains(&(offset / ROW_POINTER_RECORD_LEN as u64));
@@ -10340,6 +10525,9 @@ async fn backfill_into<S: StorageIO>(
         }
         indexed += 1;
     }
+    // Nothing is read below.
+    drop(iterator);
+    drop(turns);
     #[cfg(test)]
     backfill_test_hooks::before_last_batch(io_rows.get_location()).await;
     if !filters.backfill_batch_at(Proof::from(&build), epoch, &pending) {
@@ -10417,12 +10605,18 @@ async fn settle_unreadable(
 /// Writers maintain the indexes while this runs, so a version written after
 /// the scan passed its slot is indexed by its writer. One the scan reaches
 /// as well is simply added twice, which a set ignores.
+///
+/// Stops where a compaction ran between two turns at its gate: the files it
+/// was reading were cut. What it indexed is of no use then, and the caller's
+/// `set_ready_at` refuses it by the epoch.
 async fn build_indexes<S: StorageIO>(
     indexes: &crate::core::index::TableIndexes,
     io_pointers: &Arc<S>,
     io_rows: &Arc<S>,
     fields: &SmallVec<[SchemaField; 20]>,
     readers: Option<&StdArc<ReaderRegistry>>,
+    // As in `backfill_into`.
+    compactions: Option<&tokio::sync::RwLock<()>>,
     // The first slot to index: 0 for a build, a crash delta's base after a
     // snapshot load (`index_store::load::open_indexes`).
     from_slot: u64,
@@ -10433,6 +10627,8 @@ async fn build_indexes<S: StorageIO>(
     };
     let build = gate::build_token();
     let fetch = Table::<S>::build_fetch_for(fields, &indexes.columns());
+    let mut turns = GateTurns::start(compactions).await;
+    let epoch = indexes.epoch();
     let mut iterator = RowPointerIterator::new(io_pointers.clone())
         .await
         .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
@@ -10445,12 +10641,18 @@ async fn build_indexes<S: StorageIO>(
     let mut row = Row::default();
     let mut built = 0u64;
     loop {
+        if turns.next().await && indexes.epoch() != epoch {
+            return Ok(built);
+        }
         let next = iterator
             .next_row_pointer_with_offset()
             .await
             .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
         let Some((offset, pointer)) = next else { break };
         let slot = offset / ROW_POINTER_RECORD_LEN as u64;
+        if slot.is_multiple_of(1024) && crate::core::auto_compact::ending() {
+            return Err(std::io::Error::other("the server is stopping"));
+        }
         if pointer
             .fetch_row_reuse_async(&**io_rows, &fetch, &mut row)
             .await
@@ -10495,6 +10697,83 @@ impl Drop for RenumberingGuard<'_> {
     }
 }
 
+/// What [`Table::compact`] does, decided before it does any of it: the live
+/// records in slot order, how many are dead, the row moves and the length the
+/// rows pack to. Every row to move is read once here, so that one that cannot
+/// be read is found while the table is still as it was.
+async fn plan_compaction<S: StorageIO>(
+    d: &TableData<S>,
+    horizon: &VersionHorizon,
+) -> std::io::Result<(Vec<LiveRecord>, u64, Vec<(usize, u64)>, u64)> {
+    // Packing the rows would write over them.
+    if let Some((from, len)) = d.io_rows.unaccounted().first() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{len} bytes at {from} of the rows file are not accounted for, and are kept until the server is \
+                 restarted: check the data directory first (docs/checking-a-data-directory.md)"
+            ),
+        ));
+    }
+    let rows_len = d.io_rows.get_len().await;
+    let (live, dead) = collect_live(&*d.io_pointers, rows_len, horizon).await?;
+    let (moves, compacted_rows_len) = plan_row_moves(&live)?;
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut asking = Asking::default();
+    for &(index, _) in &moves {
+        if let Some(why) = asking.after(buffer.len()) {
+            return Err(why);
+        }
+        read_row_to_move(&*d.io_rows, &live[index], &mut buffer).await?;
+    }
+    Ok((live, dead, moves, compacted_rows_len))
+}
+
+/// Asks, every so many rows or bytes, whether a compaction is to stop: once
+/// a row would cost short rows more than it is worth.
+#[derive(Default)]
+struct Asking {
+    rows: u32,
+    bytes: usize,
+}
+
+impl Asking {
+    const ROWS: u32 = 64;
+    const BYTES: usize = 1 << 20;
+
+    /// One more row, after one of `bytes`: why to stop, if so.
+    fn after(&mut self, bytes: usize) -> Option<std::io::Error> {
+        self.rows += 1;
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.rows < Self::ROWS && self.bytes < Self::BYTES {
+            return None;
+        }
+        *self = Self::default();
+        asked_to_stop()
+    }
+}
+
+/// Reads the whole row `record` names into `buffer`.
+async fn read_row_to_move<S: StorageIO>(io_rows: &S, record: &LiveRecord, buffer: &mut Vec<u8>) -> std::io::Result<()> {
+    buffer.clear();
+    buffer.resize(record.pointer.length as usize, 0);
+    let mut read_at = record.pointer.position;
+    #[cfg(test)]
+    let failed = compact_test_hooks::unreadable(record.slot);
+    #[cfg(not(test))]
+    let failed: std::io::Result<()> = Ok(());
+    let read = match failed {
+        Ok(()) => io_rows.read_data_into_buffer(&mut read_at, buffer).await,
+        Err(e) => Err(e),
+    };
+    read.map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("the row in slot {} at {} could not be read: {e}", record.slot, record.pointer.position),
+        )
+    })
+}
+
 /// Failpoints inside [`Table::compact`], for the tests that need it to fail
 /// at a chosen point. Thread-local: the caller runs `compact` on its own task.
 #[cfg(test)]
@@ -10508,11 +10787,40 @@ pub(crate) mod compact_test_hooks {
         /// committing those moves.
         pub static FAIL_PHASE1_AFTER_ROW_MOVES: std::cell::Cell<Option<u64>> =
             const { std::cell::Cell::new(None) };
+        /// Makes the row at this slot unreadable to `compact` after this many
+        /// reads of it that succeed: 0 fails the check before anything moves,
+        /// 1 the move itself.
+        pub static UNREADABLE_ROW: std::cell::Cell<Option<(u64, u32)>> = const { std::cell::Cell::new(None) };
+        /// Called before each row move of phase 1 with how many were made.
+        pub static BEFORE_ROW_MOVE: std::cell::RefCell<Option<Box<dyn Fn(u64)>>> =
+            const { std::cell::RefCell::new(None) };
         /// Set by `compact` to 1 when it starts waiting for the compaction
         /// gate and to 2 once it holds it, so a test can tell a compaction
         /// that is blocked on the gate from one that is running.
         pub static GATE_PROBE: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicU8>>> =
             const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn unreadable(slot: u64) -> std::io::Result<()> {
+        UNREADABLE_ROW.with(|h| match h.get() {
+            Some((s, 0)) if s == slot => {
+                h.set(None);
+                Err(std::io::Error::other("injected read failure"))
+            }
+            Some((s, n)) if s == slot => {
+                h.set(Some((s, n - 1)));
+                Ok(())
+            }
+            _ => Ok(()),
+        })
+    }
+
+    pub(super) fn before_row_move(made: u64) {
+        BEFORE_ROW_MOVE.with(|h| {
+            if let Some(h) = h.borrow().as_ref() {
+                h(made);
+            }
+        });
     }
 
     pub(super) fn gate_point(state: u8) {
@@ -10712,6 +11020,8 @@ pub(crate) mod table_seal;
 
 #[path = "table_audit.rs"]
 pub(crate) mod table_audit;
+#[path = "table_counts.rs"]
+pub mod counts;
 #[path = "table_checksums.rs"]
 pub(crate) mod table_checksums;
 #[path = "table_serials.rs"]

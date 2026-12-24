@@ -983,6 +983,8 @@ struct Cursor {
     /// Rows a `WHERE CURRENT OF` gave another key: what was kept of them
     /// names them no more.
     renamed: std::collections::BTreeSet<u64>,
+    /// Its place among what the session keeps, where that is counted.
+    _counted: Option<crate::core::kept::Kept>,
 }
 
 /// What a cursor's rows are, for `WHERE CURRENT OF`.
@@ -1050,6 +1052,12 @@ pub(crate) struct Listed {
 impl Cursors {
     pub(super) fn is_empty(&self) -> bool {
         self.open.is_empty()
+    }
+
+    /// Whether one is the session's own, its block having committed.
+    #[cfg(feature = "sharding")]
+    pub(super) fn outlives_its_block(&self) -> bool {
+        self.open.values().any(|c| c.block.is_none())
     }
 
     pub(super) fn clear(&mut self) {
@@ -1589,7 +1597,7 @@ where
             fetch(state, stream, name, way, moving, result_formats, omit_description).await
         }
         Statement::Close(None) => {
-            state.cursors.clear();
+            state.close_portals();
             send_command_complete(stream, "CLOSE CURSOR ALL").await
         }
         Statement::Close(Some(name)) => {
@@ -1785,7 +1793,9 @@ where
             return fail_statement(state, stream, code, &message).await;
         };
         let kept = Kept { fields, description, failure: Some((code, message)), ..Kept::default() };
-        open(state, stmt, what, block, kept, rows_of);
+        if let Err(full) = open(state, stmt, what, block, kept, rows_of) {
+            return fail_statement(state, stream, crate::core::kept::Full::SQLSTATE, full.message()).await;
+        }
         return send_command_complete(stream, "DECLARE CURSOR").await;
     }
 
@@ -1876,12 +1886,18 @@ where
             rows_of = RowsOf::Unknown(NOT_READ);
         }
     }
-    open(state, stmt, what, block, kept, rows_of);
+    if let Err(full) = open(state, stmt, what, block, kept, rows_of) {
+        return fail_statement(state, stream, crate::core::kept::Full::SQLSTATE, full.message()).await;
+    }
     send_command_complete(stream, "DECLARE CURSOR").await
 }
 
-/// Opens the cursor `what` says, over the rows `kept`.
-fn open(state: &mut SessionState, stmt: &str, what: Declare<'_>, block: Option<TxId>, kept: Kept, rows_of: RowsOf) {
+/// Opens the cursor `what` says, over the rows `kept`; or why the session may
+/// not keep them.
+fn open(state: &mut SessionState, stmt: &str, what: Declare<'_>, block: Option<TxId>, kept: Kept, rows_of: RowsOf) -> Result<(), crate::core::kept::Full> {
+    // Bounded for the session by `Cursors::room`, so in its database's total
+    // alone.
+    let counted = state.kept.keep(&state.database_name, kept.held + stmt.len() as u64, false)?;
     state.cursors.made += 1;
     let cursor = Cursor {
         statement: stmt.trim_end_matches(|c: char| c == ';' || c.is_whitespace()).to_string(),
@@ -1896,8 +1912,10 @@ fn open(state: &mut SessionState, stmt: &str, what: Declare<'_>, block: Option<T
         failed: false,
         rows_of,
         renamed: Default::default(),
+        _counted: counted,
     };
     state.cursors.open.insert(what.name, cursor);
+    Ok(())
 }
 
 /// Keeps the rows a session's own answer (`SELECT version()`, `SHOW`) sent as

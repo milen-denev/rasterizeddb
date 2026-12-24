@@ -874,7 +874,8 @@ KV ZRANGE board 0 9 REV WITHSCORES;   -- (member, score) rows
 It runs every core where Redis runs one: 1024 lock-striped shards, each command
 atomic on its key, and multi-key commands and `EXEC` atomic across theirs.
 `maxmemory` and Redis's eviction policies bound it, and `SAVE` and
-`--kv-persist` snapshot it. See [docs/kv-cache.md](docs/kv-cache.md) for the
+`--kv-persist` snapshot it, and `--kv-warm-restart` keeps it over a planned
+restart alone. See [docs/kv-cache.md](docs/kv-cache.md) for the
 command list, what is not implemented, the design, and measurements against
 Redis and Valkey.
 
@@ -915,7 +916,8 @@ rasterizeddb_core --location /var/lib/rasterized \
 
 `--restore-replace` renames the existing directory aside rather than deleting
 it. See [docs/s3-backup.md](docs/s3-backup.md) for the design, the full flag
-list, and what it costs in API requests.
+list, and what it costs in API requests. To look for damaged rows in a data
+directory, see [docs/checking-a-data-directory.md](docs/checking-a-data-directory.md).
 
 ### Database branches
 

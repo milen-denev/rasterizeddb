@@ -218,37 +218,67 @@ pub(crate) fn parse(tokens: &[Token]) -> Result<LoadSpec, MyError> {
     })
 }
 
+/// The longest line of a file.
+pub(crate) const LONGEST_LINE: usize = 1 << 30;
+
 /// Reads records from bytes as they arrive: [`Reader::feed`] the file's
-/// chunks, take the complete records, [`Reader::finish`] at the end.
+/// chunks, and after each take the complete records ([`Reader::records`]).
 pub(crate) struct Reader {
     format: Format,
     buf: Vec<u8>,
+    /// Where in `buf` the next record begins.
+    at: usize,
     to_skip: u64,
+    /// Fields past this many are read over and not kept.
+    fields: usize,
+    /// What an unfinished record must have grown to before it is looked
+    /// over again: a long one is not read from its start with each chunk.
+    again: usize,
 }
 
 impl Reader {
-    pub(crate) fn new(format: Format, ignore_lines: u64) -> Self {
+    pub(crate) fn new(format: Format, ignore_lines: u64, fields: usize) -> Self {
         Reader {
             format,
             buf: Vec::new(),
+            at: 0,
             to_skip: ignore_lines,
+            fields: fields.max(1),
+            again: 0,
         }
     }
 
-    pub(crate) fn feed(&mut self, chunk: &[u8]) -> Vec<Vec<Option<Vec<u8>>>> {
+    pub(crate) fn feed(&mut self, chunk: &[u8]) {
+        self.buf.drain(..self.at);
+        self.at = 0;
+        if self.buf.capacity() > 1 << 20 && self.buf.len() + chunk.len() < self.buf.capacity() / 4 {
+            self.buf.shrink_to(self.buf.len() + chunk.len());
+        }
         self.buf.extend_from_slice(chunk);
-        self.take(false)
     }
 
-    pub(crate) fn finish(&mut self) -> Vec<Vec<Option<Vec<u8>>>> {
-        self.take(true)
+    /// The bytes that came and are in no record yet.
+    pub(crate) fn held(&self) -> usize {
+        self.buf.len() - self.at
     }
 
-    fn take(&mut self, at_end: bool) -> Vec<Vec<Option<Vec<u8>>>> {
+    /// The next complete records, `most` at once: a few bytes make a record
+    /// of many times their size. Fewer than `most` when there are no others
+    /// yet, or no others at all when all of the file is here (`at_end`).
+    pub(crate) fn records(&mut self, at_end: bool, most: usize) -> Vec<Vec<Option<Vec<u8>>>> {
+        const SHORT: usize = 64 << 10;
         let mut out = Vec::new();
-        let mut pos = 0;
-        while let Some((record, next)) = self.record(pos, at_end) {
-            pos = next;
+        if !at_end && self.held() < self.again {
+            return out;
+        }
+        self.again = 0;
+        while out.len() < most {
+            let Some((record, next)) = self.record(self.at, at_end) else {
+                let left = self.held();
+                self.again = if left < SHORT { 0 } else { left + left / 2 };
+                break;
+            };
+            self.at = next;
             if self.to_skip > 0 {
                 self.to_skip -= 1;
                 continue;
@@ -257,7 +287,6 @@ impl Reader {
                 out.push(r);
             }
         }
-        self.buf.drain(..pos);
         out
     }
 
@@ -275,7 +304,9 @@ impl Reader {
         if !f.line_start.is_empty() {
             // Up to the prefix, which must come before the line ends.
             let line_end = find(b, i, &f.line_end);
-            match find(b, i, &f.line_start) {
+            // Not past it: the rest is other lines'.
+            let to = line_end.map_or(b.len(), |e| (e + f.line_start.len() - 1).min(b.len()));
+            match find(&b[..to], i, &f.line_start) {
                 Some(p) if line_end.is_none_or(|e| p < e) => i = p + f.line_start.len(),
                 _ => {
                     return match line_end {
@@ -286,6 +317,11 @@ impl Reader {
                 }
             }
         }
+        let add = |fields: &mut Vec<Option<Vec<u8>>>, value| {
+            if fields.len() < self.fields {
+                fields.push(value);
+            }
+        };
         let mut fields = Vec::new();
         loop {
             // One field.
@@ -303,7 +339,7 @@ impl Reader {
                         if !at_end {
                             return None;
                         }
-                        fields.push(field_value(value, true, false, f));
+                        add(&mut fields, field_value(value, true, false, f));
                         return Some((Some(fields), i));
                     };
                     if Some(c) == f.escape && i + 1 < b.len() {
@@ -336,11 +372,11 @@ impl Reader {
             loop {
                 if starts(b, i, &f.field_end) {
                     i += f.field_end.len();
-                    fields.push(field_value(value, enclosed, escaped_null, f));
+                    add(&mut fields, field_value(value, enclosed, escaped_null, f));
                     break;
                 }
                 if starts(b, i, &f.line_end) {
-                    fields.push(field_value(value, enclosed, escaped_null, f));
+                    add(&mut fields, field_value(value, enclosed, escaped_null, f));
                     return Some((Some(fields), i + f.line_end.len()));
                 }
                 if i >= b.len() {
@@ -350,7 +386,7 @@ impl Reader {
                     if fields.is_empty() && value.is_empty() && !enclosed && i == pos {
                         return None;
                     }
-                    fields.push(field_value(value, enclosed, escaped_null, f));
+                    add(&mut fields, field_value(value, enclosed, escaped_null, f));
                     return Some((Some(fields), i));
                 }
                 // A terminator may be cut by the chunk's end.
@@ -468,13 +504,53 @@ mod tests {
         );
     }
 
+    fn fed(r: &mut Reader, chunk: &[u8]) -> Vec<Vec<Option<Vec<u8>>>> {
+        r.feed(chunk);
+        r.records(false, 99)
+    }
+
+    /// Small lines make large lists of records, and one long line none: the
+    /// first come a few at a time, the second is not read again each time.
+    #[test]
+    fn what_a_chunk_makes_is_bounded() {
+        let mut r = Reader::new(Format::default(), 0, 3);
+        r.feed(&b"\n".repeat(10_000));
+        let mut seen = 0;
+        loop {
+            let rows = r.records(false, 1000);
+            assert!(rows.len() <= 1000);
+            seen += rows.len();
+            if rows.len() < 1000 {
+                break;
+            }
+        }
+        assert_eq!((seen, r.held()), (10_000, 0));
+        r.feed(&b"\t".repeat(10_000));
+        r.feed(b"\n");
+        assert_eq!(r.records(false, 9), vec![vec![s(b""), s(b""), s(b"")]], "no more fields than are used");
+
+        let mut r = Reader::new(Format::default(), 0, 3);
+        let chunk = vec![b'x'; 64 << 10];
+        let mut looks = 0;
+        for _ in 0..256 {
+            r.feed(&chunk);
+            looks += usize::from(r.held() >= r.again);
+            assert!(r.records(false, 9).is_empty());
+        }
+        assert!(looks < 30, "{looks}");
+        assert_eq!(r.held(), 256 * chunk.len());
+        assert_eq!(r.records(true, 9)[0][0].as_ref().map(Vec::len), Some(256 * chunk.len()));
+        r.feed(b"");
+        assert!(r.buf.capacity() < chunk.len());
+    }
+
     #[test]
     fn records_as_mysql_reads_them() {
         // Defaults: tabs, newlines, backslash escapes, \N.
-        let mut r = Reader::new(Format::default(), 0);
-        let rows = r.feed(b"1\ta\\tb\t\\N\n2\t\\\\\tx");
+        let mut r = Reader::new(Format::default(), 0, 9);
+        let rows = fed(&mut r, b"1\ta\\tb\t\\N\n2\t\\\\\tx");
         assert_eq!(rows, vec![vec![s(b"1"), s(b"a\tb"), None]]);
-        assert_eq!(r.finish(), vec![vec![s(b"2"), s(b"\\"), s(b"x")]]);
+        assert_eq!(r.records(true, 99), vec![vec![s(b"2"), s(b"\\"), s(b"x")]]);
 
         // CSV with an enclosure, chunked anywhere.
         let csv = b"id,name\r\n1,\"Ann, \"\"A\"\"\"\r\n2,NULL\r\n3,\"\"\r\n";
@@ -491,10 +567,10 @@ mod tests {
             vec![s(b"3"), s(b"")],
         ];
         for cut in 1..csv.len() {
-            let mut r = Reader::new(format.clone(), 1);
-            let mut got = r.feed(&csv[..cut]);
-            got.extend(r.feed(&csv[cut..]));
-            got.extend(r.finish());
+            let mut r = Reader::new(format.clone(), 1, 9);
+            let mut got = fed(&mut r, &csv[..cut]);
+            got.extend(fed(&mut r, &csv[cut..]));
+            got.extend(r.records(true, 99));
             assert_eq!(got, want, "cut at {cut}");
         }
 
@@ -505,9 +581,10 @@ mod tests {
                 ..Format::default()
             },
             0,
+            9,
         );
-        let mut got = r.feed(b"xxxa\tb\nnope\nzzxxxc\td\n");
-        got.extend(r.finish());
+        let mut got = fed(&mut r, b"xxxa\tb\nnope\nzzxxxc\td\n");
+        got.extend(r.records(true, 99));
         assert_eq!(got, vec![vec![s(b"a"), s(b"b")], vec![s(b"c"), s(b"d")]]);
     }
 }

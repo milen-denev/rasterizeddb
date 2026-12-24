@@ -167,9 +167,16 @@ pub async fn template(
         Ok(Response::Template { schema_epoch, template }) => {
             core.shared.note_schema_epoch(schema_epoch);
             let e = TemplateEntry { template, schema_epoch, generation, seen: Arc::new(Mutex::new(vec![shard])) };
-            core.shared.templates.put(database, parse, text, e.clone());
+            // The caches count entries, not bytes: a very long text, seldom
+            // the same twice, is not kept.
+            let kept = text.len() <= crate::pg::COUNTED;
+            if kept {
+                core.shared.templates.put(database, parse, text, e.clone());
+            }
             let r = Rc::new(Route::from(e));
-            core.templates.borrow_mut().put(core.shared.cfg.template_cache_per_core, database, parse, text, r.clone());
+            if kept {
+                core.templates.borrow_mut().put(core.shared.cfg.template_cache_per_core, database, parse, text, r.clone());
+            }
             Ok(r)
         }
         Ok(Response::Refused(r)) => {

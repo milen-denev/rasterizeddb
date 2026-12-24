@@ -216,7 +216,8 @@ whether a row is written through the parent or into the partition itself. A
 table that is attached takes the parent's identity columns; one that is
 detached keeps its values and has an identity column no more. `TRUNCATE parent
 RESTART IDENTITY` starts the count again, `TRUNCATE partition RESTART IDENTITY`
-does not, as the sequence is not the partition's.
+does not, as the sequence is not the partition's. So it does for a `SERIAL`
+column added by `ALTER TABLE`, and for a sequence `OWNED BY` a column.
 
 Before 1.2.10 each partition counted its identity column by itself, so
 `INSERT INTO parent` gave the same id once per partition. Partitions made then

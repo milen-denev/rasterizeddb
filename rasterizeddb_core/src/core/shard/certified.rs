@@ -10,7 +10,9 @@
 //!   write set and snapshot, proposed from this node (forwarded to the
 //!   leader when this node does not lead), and waited for until the entry
 //!   is certified and applied here. The verdict decides: pass, the commit
-//!   goes on; fail, `40001` and the caller aborts.
+//!   goes on; fail, `40001` and the caller aborts. With no leader to send it
+//!   to (one stopped, the next is not elected yet) it waits for one, up to
+//!   [`leader_wait`]; one that was sent is never sent again.
 //! - **Own passed entries waiting to commit** ([`pending_own`]): the apply
 //!   holds back the next foreign entry until they are visible here.
 //! - **Doomed transactions** ([`doom`]): a local transaction that holds keys
@@ -69,6 +71,19 @@ pub static DOOMS: AtomicU64 = AtomicU64::new(0);
 static STRIDE: AtomicU64 = AtomicU64::new(1);
 static SLOT: AtomicU64 = AtomicU64::new(0);
 
+/// `--raft-leader-wait-ms`.
+static LEADER_WAIT_MS: AtomicU64 = AtomicU64::new(5_000);
+
+/// How long a commit waits for a leader when the group has none; 0: it fails
+/// with `40001` at once.
+pub fn leader_wait() -> std::time::Duration {
+    std::time::Duration::from_millis(LEADER_WAIT_MS.load(Ordering::Relaxed))
+}
+
+pub fn set_leader_wait(ms: u64) {
+    LEADER_WAIT_MS.store(ms, Ordering::Relaxed);
+}
+
 /// Turns certified mode on (once, at start, before sessions). `slot` is this
 /// node's position among the voters, `stride` how many classes sequences
 /// are cut into (docs/certified-replication.md §7).
@@ -98,8 +113,8 @@ pub fn owns_step(step: i64) -> bool {
 }
 
 tokio::task_local! {
-    /// Set over work whose writes are this node's alone (a sequence's
-    /// reservation): capture does not record them.
+    /// Set over work whose writes are this node's alone (the owners it gives
+    /// its relations at a start): capture does not record them.
     static UNCAPTURED: ();
 }
 
@@ -157,6 +172,22 @@ fn snapshot_of(database: &Database, members: &[(TxId, bool)]) -> Option<u64> {
         .min()
 }
 
+/// [`snapshot_of`] without forgetting it: what a prepared transaction keeps
+/// for a commit after a restart.
+pub fn noted(database: &Database, members: &[(TxId, bool)]) -> Option<u64> {
+    members
+        .iter()
+        .flat_map(|(tx, _)| [FIRST.get(&(database.id, *tx)).map(|s| *s), database.transactions.cert_point(*tx)])
+        .flatten()
+        .min()
+}
+
+/// Notes `snapshot`, which an earlier run or attempt read ([`noted`]), as
+/// `tx`'s.
+pub fn note_again(db: u64, tx: TxId, snapshot: u64) {
+    FIRST.insert((db, tx), snapshot);
+}
+
 /// Forgets what was noted for an aborted transaction. Not its doom: that
 /// is consumed by the commit check that refuses it ([`take_doom`]); cleared
 /// by the doom's own abort, it left a window in which the session's COMMIT
@@ -174,6 +205,56 @@ pub fn take_doom(db: u64, tx: TxId) -> bool {
 /// Whether `tx` was doomed by a foreign entry.
 pub fn is_doomed(db: u64, tx: TxId) -> bool {
     !DOOMED.is_empty() && DOOMED.contains(&(db, tx))
+}
+
+/// Dooms block `root` of `db` in a group with one leader, which `proposed`
+/// says has no entry on its way: whether it was. The mark first, as the
+/// commit looks for it once its entry is registered
+/// (`raft_apply::propose_commit`): one of the two sees the other.
+pub fn doom_block(db: &Database, root: TxId, proposed: impl FnOnce() -> bool) -> bool {
+    if !DOOMED.insert((db.id, root)) {
+        return false;
+    }
+    if proposed() {
+        DOOMED.remove(&(db.id, root));
+        return false;
+    }
+    db.abort_transaction(root);
+    // As in [`doom_conflicting`]: its COMMIT reaches the doom check.
+    db.transactions.mark_wrote(root);
+    true
+}
+
+/// In the error of [`propose_commit`] when the group refused the entry: the
+/// transaction can never commit, nor can an earlier entry of the same writes.
+const REFUSED_BY: &str = "(replication entry";
+
+/// Whether `error` is a commit's refusal by the group.
+pub fn is_refusal(error: &str) -> bool {
+    error.contains(REFUSED_BY)
+}
+
+/// Whether `error` says that a transaction gave way to one of another node:
+/// done again, it reads what that one wrote. Not that the group has no
+/// leader, which was waited for already.
+pub fn gave_way(error: &str) -> bool {
+    error.contains("40001") && error.contains("committed on another node")
+}
+
+/// `write`, a statement of the server's own that no client can be asked to
+/// do again, done again when it [`gave_way`].
+pub async fn until_it_holds<T, F>(mut write: impl FnMut() -> F) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    let mut tries = 0;
+    loop {
+        match write().await {
+            Err(e) if tries < 10 && gave_way(&e) => tries += 1,
+            done => return done,
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(2 * tries)).await;
+    }
 }
 
 pub fn doom_error() -> std::io::Error {
@@ -335,8 +416,37 @@ fn run_block<F: std::future::Future>(f: F) -> F::Output {
     tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f))
 }
 
+/// Proposes `command`, waiting for a leader while the group has none
+/// ([`leader_wait`]). Made again only after `NotLeader`, which says that
+/// nobody appended it; whatever else comes back (`Lost` above all: it may
+/// still commit) is the answer. A foreign entry that dooms the transaction
+/// meanwhile ends the wait. `sent` says whether the group may have it.
+async fn propose_when_led(
+    group: &super::raft_group::Group,
+    command: &super::capture::Command,
+    db: u64,
+    root: TxId,
+    sent: &std::cell::Cell<bool>,
+) -> Result<u64, super::raft_group::GroupError> {
+    let deadline = tokio::time::Instant::now() + leader_wait();
+    let mut pause = std::time::Duration::from_millis(10);
+    loop {
+        sent.set(true);
+        match group.propose_any(super::capture::encode(command)).await {
+            Err(super::raft_group::GroupError::NotLeader { .. })
+                if tokio::time::Instant::now() < deadline && !is_doomed(db, root) =>
+            {
+                sent.set(false);
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(std::time::Duration::from_millis(100));
+            }
+            answer => return answer,
+        }
+    }
+}
+
 /// The origin's commit (module docs). `Ok(Some(index))` when an entry passed
-/// (the caller commits, then calls [`own_settled`]); `Ok(None)` when the
+/// (the caller commits, through `raft_apply::OwnCommit`); `Ok(None)` when the
 /// family wrote nothing to replicate.
 pub fn propose_commit(
     database: &Database,
@@ -345,7 +455,8 @@ pub fn propose_commit(
     members: &[(TxId, bool)],
     tx: TxId,
 ) -> std::io::Result<Option<u64>> {
-    if take_doom(database.id, database.transactions.top_level(tx)) {
+    let root = database.transactions.top_level(tx);
+    if take_doom(database.id, root) {
         return Err(doom_error());
     }
     let ops = super::capture::take_family(database.id, members);
@@ -388,12 +499,18 @@ pub fn propose_commit(
         command.cert.as_ref().map_or(0, |c| c.keys.len()),
         command.cert.as_ref().map_or(0, |c| c.snapshot)
     );
-    let proposal = group.propose_any(super::capture::encode(&command));
+    // Whether the group may have the entry: not while there is no leader to
+    // give it to.
+    let sent = std::cell::Cell::new(false);
+    let proposal = propose_when_led(group, &command, database.id, root, &sent);
     let proposed = run_block(async {
         tokio::select! {
             biased;
             done = proposal => done,
-            _ = wake.notified() => Err(super::raft_group::GroupError::Other("given up here".to_string())),
+            _ = wake.notified() => Err(match sent.get() {
+                true => super::raft_group::GroupError::Other("given up here".to_string()),
+                false => super::raft_group::GroupError::NotLeader { leader: None },
+            }),
         }
     });
     // Removed whatever happened: decided, the decision is ours to honour;
@@ -413,8 +530,14 @@ pub fn propose_commit(
             take_doom(database.id, database.transactions.top_level(tx));
             Err(std::io::Error::other(format!(
                 "40001: could not serialize access: a concurrent transaction committed on another node \
-                 (replication entry {with}) wrote the same rows; retry"
+                 {REFUSED_BY} {with}) wrote the same rows; retry"
             )))
+        }
+        // Doomed with no leader to propose it to: it is nowhere.
+        (Err(super::raft_group::GroupError::NotLeader { .. }), None) if doomed.is_some() => {
+            FAILED.fetch_add(1, Ordering::Relaxed);
+            take_doom(database.id, database.transactions.top_level(tx));
+            Err(doom_error())
         }
         // Doomed as it waited: its writes here are gone already.
         (_, None) if doomed == Some(true) => {
@@ -438,10 +561,16 @@ pub fn propose_commit(
             )))
         }
         (Err(super::raft_group::GroupError::NotLeader { leader }), None) => {
+            if take_doom(database.id, root) {
+                return Err(doom_error());
+            }
             Err(std::io::Error::other(format!(
                 "40001: the replication group has no leader to order this commit (last known: {leader:?}); \
                  nothing was committed; retry"
             )))
+        }
+        (Err(super::raft_group::GroupError::Refused(why)), None) => {
+            Err(std::io::Error::other(format!("57P03: this replica halted: {why}; nothing was committed")))
         }
         (Err(e), None) => {
             // The entry may still commit under a new leader. Unregistered,
@@ -450,6 +579,34 @@ pub fn propose_commit(
                 "08007: transaction resolution unknown: the replication group lost this commit's entry ({e:?}); \
                  it was rolled back here and may still apply on every node"
             )))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Mutation: the errors returned at once fails it.
+    #[tokio::test]
+    async fn a_write_that_gave_way_to_another_node_is_done_again() {
+        let refused = format!("could not commit (40001: a concurrent transaction committed on another node {REFUSED_BY} 7) wrote the same rows)");
+        let mut answers = vec![Ok(3), Err(refused.clone()), Err(doom_error().to_string())];
+        assert_eq!(until_it_holds(|| std::future::ready(answers.pop().unwrap())).await, Ok(3));
+
+        for (error, times) in [
+            (refused.as_str(), 11),
+            // Each has waited for a leader already.
+            ("40001: the replication group has no leader to order this commit (last known: None)", 1),
+            ("08007: transaction resolution unknown", 1),
+        ] {
+            let mut n = 0;
+            let done: Result<(), String> = until_it_holds(|| {
+                n += 1;
+                std::future::ready(Err(error.to_string()))
+            })
+            .await;
+            assert_eq!((done, n), (Err(error.to_string()), times));
         }
     }
 }

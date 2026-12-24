@@ -6,6 +6,8 @@
 //! The cache and its counters are process-wide, so this file is its own test
 //! binary with the cache on and one test in it.
 
+#![recursion_limit = "256"]
+
 mod partition_wire;
 
 use partition_wire::*;

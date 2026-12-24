@@ -9,11 +9,14 @@
 //! startup packet; here that parameter is accepted and not required).
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use rclite::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::{SessionState, fail_statement, send_command_complete, send_data_row, send_message, send_ready_for_query, send_row_description};
 use crate::core::cdc;
@@ -23,6 +26,10 @@ use crate::core::rql::publications::{self, Publication};
 
 /// How often a quiet stream tells its consumer it is alive.
 const KEEPALIVE: Duration = Duration::from_secs(10);
+/// How long a consumer may take nothing that is sent to it, PostgreSQL's
+/// `wal_sender_timeout`. A stream that waited for ever kept its slot
+/// `active`, so the consumer could not come back to it.
+const STALLED: Duration = Duration::from_secs(60);
 /// How long a stream trusts the publications it read.
 const PUBLICATION_REFRESH: Duration = Duration::from_secs(5);
 /// Microseconds between the Unix epoch and PostgreSQL's (2000-01-01).
@@ -181,12 +188,9 @@ where
             return Ok(Err(("0A000", "only logical replication slots are supported".to_string())));
         }
         let plugin = word(at + 1).to_string();
-        let slot = match cdc::create_slot(&name, &plugin, database.id, &database.name, Some(database.transactions.clone()), durable_dir(database, temporary)) {
+        let slot = match make_slot(database, state, text, &name, &plugin, temporary).await {
             Ok(slot) => slot,
-            Err(e) => {
-                let code = if e.contains("already exists") { "42710" } else { "42602" };
-                return Ok(Err((code, e)));
-            }
+            Err(refusal) => return Ok(Err(refusal)),
         };
         let row = vec![Some(slot.name.clone()), Some(cdc::lsn_text(slot.created_at)), None, Some(slot.plugin.clone())];
         text_rows(stream, &["slot_name", "consistent_point", "snapshot_name", "output_plugin"], &[row]).await?;
@@ -237,7 +241,118 @@ where
         return stream_slot(database, state, stream, &name, from, &options).await;
     }
     // The slot functions.
-    slot_function(database, stream, text).await
+    slot_function(database, state, stream, text).await
+}
+
+/// A slot that is there while another is made, and goes with this.
+struct Meanwhile(std::sync::Arc<cdc::Slot>);
+
+impl Meanwhile {
+    /// Nobody reads it, and nobody else drops it.
+    fn new(database: &Arc<Database>, name: &str, plugin: &str) -> Result<Self, String> {
+        let slot = cdc::create_slot(name, plugin, database.id, &database.name, Some(database.transactions.clone()), None)?;
+        slot.streaming.store(true, std::sync::atomic::Ordering::Release);
+        Ok(Meanwhile(slot))
+    }
+}
+
+impl Drop for Meanwhile {
+    fn drop(&mut self) {
+        self.0.streaming.store(false, std::sync::atomic::Ordering::Release);
+        let _ = cdc::drop_slot(self.0.database, &self.0.name);
+    }
+}
+
+/// Creates a slot once every transaction that had written before is over, as
+/// PostgreSQL does. What one wrote while the database had no slot was kept
+/// nowhere: committed after the slot was there, it was not streamed, nor was
+/// it in the tables a consumer had copied by then.
+///
+/// While it waits, a temporary slot of that name has the changes gathered of
+/// whoever writes from now on. The slot itself begins after the wait, so it is
+/// given no transaction in part, and a durable one is not left behind half
+/// made.
+async fn make_slot(
+    database: &Arc<Database>,
+    state: &SessionState,
+    text: &str,
+    name: &str,
+    plugin: &str,
+    temporary: bool,
+) -> Result<std::sync::Arc<cdc::Slot>, Refusal> {
+    // It would wait for itself.
+    if state.transaction.as_ref().is_some_and(|t| database.transactions.wrote_family(t.id)) {
+        return Err(("25001", "cannot create logical replication slot in transaction that has performed writes".to_string()));
+    }
+    let refused = |e: String| (if e.contains("already exists") { "42710" } else { "42602" }, e);
+    let first = Meanwhile::new(database, name, plugin).map_err(refused)?;
+    writers_ended(database, state, text).await?;
+    // From one slot to the other the gathering must not stop.
+    static BETWEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let _between = loop {
+        let n = BETWEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match Meanwhile::new(database, &format!("rdb_slot_in_making_{n}"), plugin) {
+            Ok(slot) => break slot,
+            Err(e) if e.contains("already exists") => {}
+            Err(e) => return Err(refused(e)),
+        }
+    };
+    drop(first);
+    let transactions = Some(database.transactions.clone());
+    let slot = cdc::create_slot(name, plugin, database.id, &database.name, transactions, durable_dir(database, temporary)).map_err(refused)?;
+    cdc::earlier_decided(&slot).await;
+    Ok(slot)
+}
+
+/// Waits until every transaction of `database` that has written is over, a
+/// prepared one included; a cancel, `statement_timeout`, `lock_timeout` or the
+/// client's leaving ends the wait.
+async fn writers_ended(database: &Arc<Database>, state: &SessionState, text: &str) -> Result<(), Refusal> {
+    use crate::core::cancel::{STATEMENT_CANCEL, StatementCancel, tripped};
+    let transactions = &database.transactions;
+    let writers = transactions.open_writers();
+    if writers.is_empty() {
+        return Ok(());
+    }
+    let mut signal = StatementCancel::new(super::statement_deadline(state, text));
+    if let Some(watch) = super::PEER_WATCH.try_with(|w| w.clone()).ok().flatten() {
+        signal = signal.watching(Box::new(move || watch.gone()));
+    }
+    let signal = std::sync::Arc::new(signal);
+    let _published = super::SESSION_CANCEL
+        .try_with(|session| {
+            session.statement_started(text);
+            session.publish(signal.clone())
+        })
+        .ok();
+    let limit = state.lock_timeout_ms.filter(|ms| *ms > 0).map(Duration::from_millis);
+    let since = Instant::now();
+    let ended = STATEMENT_CANCEL.scope(signal, async {
+        let watch = transactions.watch_ends();
+        for writer in writers {
+            loop {
+                let notified = watch.notified();
+                tokio::pin!(notified);
+                // Before the question, so an end in between is not missed.
+                notified.as_mut().enable();
+                if !transactions.unfinished(writer) {
+                    break;
+                }
+                if let Some(reason) = tripped() {
+                    return Err(reason.eval_error().as_str().to_string());
+                }
+                if limit.is_some_and(|limit| since.elapsed() >= limit) {
+                    return Err(format!("canceling statement due to lock timeout (waiting for transaction {writer} to end)"));
+                }
+                tokio::select! {
+                    _ = &mut notified => {}
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        }
+        Ok(())
+    });
+    ended.await.map_err(|e| (super::sqlstate_for(&e), e))
 }
 
 /// Where a durable slot of `database` keeps itself; `None` for a temporary
@@ -275,7 +390,7 @@ fn call_arguments(text: &str, function: &str) -> Option<Vec<String>> {
     Some(words(&rest[..end?]).into_iter().filter(|w| w != ",").collect())
 }
 
-async fn slot_function<S>(database: &Arc<Database>, stream: &mut S, text: &str) -> io::Result<Result<(), Refusal>>
+async fn slot_function<S>(database: &Arc<Database>, state: &SessionState, stream: &mut S, text: &str) -> io::Result<Result<(), Refusal>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -284,14 +399,14 @@ where
             return Ok(Err(("42883", "pg_create_logical_replication_slot(slot_name, plugin [, temporary])".to_string())));
         };
         let temporary = args.get(2).is_some_and(|t| matches!(t.to_ascii_lowercase().as_str(), "true" | "t" | "on" | "yes" | "1"));
-        return Ok(match cdc::create_slot(name, plugin, database.id, &database.name, Some(database.transactions.clone()), durable_dir(database, temporary)) {
+        return Ok(match make_slot(database, state, text, name, plugin, temporary).await {
             Ok(slot) => {
                 let row = vec![Some(slot.name.clone()), Some(cdc::lsn_text(slot.created_at))];
                 text_rows(stream, &["slot_name", "lsn"], &[row]).await?;
                 send_command_complete(stream, "SELECT 1").await?;
                 Ok(())
             }
-            Err(e) => Err((if e.contains("already exists") { "42710" } else { "42602" }, e)),
+            Err(refusal) => Err(refusal),
         });
     }
     if let Some(args) = call_arguments(text, "pg_drop_replication_slot") {
@@ -435,6 +550,58 @@ fn now_pg_micros() -> i64 {
         - PG_EPOCH_MICROS
 }
 
+/// A connection whose writes fail once the other side has taken nothing for
+/// `limit`. The clock starts when a write has to wait, and again after each
+/// one that got through, so a slow consumer of a large row is not stalled.
+struct Unstalled<'a, S> {
+    inner: &'a mut S,
+    limit: Duration,
+    deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<'a, S> Unstalled<'a, S> {
+    fn new(inner: &'a mut S, limit: Duration) -> Self {
+        Self { inner, limit, deadline: None }
+    }
+
+    fn judged<T>(&mut self, cx: &mut Context<'_>, polled: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+        if polled.is_ready() {
+            self.deadline = None;
+            return polled;
+        }
+        let limit = self.limit;
+        match self.deadline.get_or_insert_with(|| Box::pin(tokio::time::sleep(limit))).as_mut().poll(cx) {
+            Poll::Ready(()) => {
+                Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, "the replication consumer has stopped reading")))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Unstalled<'_, S> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Unstalled<'_, S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let polled = Pin::new(&mut *self.inner).poll_write(cx, buf);
+        self.judged(cx, polled)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let polled = Pin::new(&mut *self.inner).poll_flush(cx);
+        self.judged(cx, polled)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let polled = Pin::new(&mut *self.inner).poll_shutdown(cx);
+        self.judged(cx, polled)
+    }
+}
+
 /// `CopyData('w' ‖ start ‖ end ‖ clock ‖ data)`.
 async fn send_wal<S>(stream: &mut S, start: u64, end: u64, data: &[u8]) -> io::Result<()>
 where
@@ -539,6 +706,7 @@ where
     }
     let _streaming = Streaming(slot.clone());
 
+    let stream = &mut Unstalled::new(stream, STALLED);
     // CopyBothResponse: text overall, no columns.
     send_message(stream, b'W', &[0, 0, 0]).await?;
     stream.flush().await?;
@@ -692,6 +860,26 @@ mod tests {
             Some(vec!["s".to_string(), "NULL".to_string(), "10".to_string()])
         );
         assert_eq!(call_arguments("SELECT 1", "pg_drop_replication_slot"), None);
+    }
+
+    #[tokio::test]
+    async fn a_consumer_that_stops_reading_ends_the_stream() {
+        let limit = Duration::from_millis(300);
+        let (mut server, mut consumer) = tokio::io::duplex(1024);
+        let mut stream = Unstalled::new(&mut server, limit);
+        // Slow, over twice the limit in all, and read to the end.
+        let reader = tokio::spawn(async move {
+            let mut got = vec![0u8; 1024];
+            for _ in 0..8 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                consumer.read_exact(&mut got).await.unwrap();
+            }
+            consumer
+        });
+        stream.write_all(&[7u8; 8 * 1024]).await.unwrap();
+        let _consumer = reader.await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(20), stream.write_all(&[7u8; 8 * 1024])).await.expect("it waited on");
+        assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]

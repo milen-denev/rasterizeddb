@@ -337,6 +337,13 @@ pub enum PgFunc {
     /// to a domain with constraints (`domains::checked_cast`): the value,
     /// or the error of the first constraint it violates.
     DomainValue,
+    /// The operand of a simple `CASE`, or of an `IN` list, that is another
+    /// value at each call (`expr::compared_once`): the construct's number
+    /// and the value, computed here and kept for [`PgFunc::KeptAgain`].
+    Kept,
+    /// The value the [`PgFunc::Kept`] of the same number computed for this
+    /// row, and a NULL of its type.
+    KeptAgain,
     /// `__rdb_js(shape, source, …)`: a call of a `LANGUAGE javascript`
     /// function (`core::js`), as `functions::inline_calls` writes it.
     JsCall,
@@ -888,6 +895,7 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
         RangeLower | RangeUpper => range_bound_type(&first()),
         RangeIsEmpty | RangeLowerInc | RangeUpperInc | RangeLowerInf | RangeUpperInf => DbType::BOOL,
         RangeMerge | DomainValue => first(),
+        Kept | KeptAgain => args.get(1).map(crate::core::rql::expr::static_type).unwrap_or(DbType::NULL),
         // The shape's first letter: how the result is read (`js::shape`).
         JsCall => match args.first() {
             Some(Expr::Literal { bytes, .. }) => match bytes.first() {
@@ -1656,6 +1664,11 @@ fn regtype_display(name: &str) -> String {
 /// A string compared with a number, as MySQL reads it: its leading number
 /// (`'36-rasterizeddb'` is 36, `'x'` is 0), never an error.
 fn mysql_leading_number(text: &str) -> f64 {
+    leading_number_text(text).parse::<f64>().unwrap_or(0.0)
+}
+
+/// The part of `text` that [`mysql_leading_number`] reads, empty for none.
+pub(crate) fn leading_number_text(text: &str) -> &str {
     let t = text.trim_start();
     let b = t.as_bytes();
     let mut end = 0usize;
@@ -1680,7 +1693,7 @@ fn mysql_leading_number(text: &str) -> f64 {
             stop = exp_end;
         }
     }
-    t[..stop].parse::<f64>().unwrap_or(0.0)
+    &t[..stop]
 }
 
 /// A vector argument's numbers written over `out`: a `vector`'s, a
@@ -2073,6 +2086,42 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
     Ok(made)
 }
 
+std::thread_local! {
+    /// What [`PgFunc::Kept`] computed last, by its construct's number. A
+    /// condition is evaluated on one thread from its first comparison to its
+    /// last, so a value is read back where it was kept.
+    static KEPT: std::cell::RefCell<Vec<(i64, Value)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// How many constructs' values stay: more than nest within one another.
+const KEPT_MOST: usize = 128;
+
+fn kept_number(args: &[Value]) -> Result<i64, String> {
+    match args.first() {
+        Some(Value::Data { bytes, .. }) => {
+            bytes.as_slice().try_into().map(i64::from_le_bytes).map_err(|_| "a kept value has no number".to_string())
+        }
+        _ => Err("a kept value has no number".to_string()),
+    }
+}
+
+fn keep(number: i64, value: &Value) {
+    KEPT.with_borrow_mut(|kept| {
+        if let Some((_, held)) = kept.iter_mut().rev().find(|(n, _)| *n == number) {
+            held.clone_from(value);
+            return;
+        }
+        if kept.len() == KEPT_MOST {
+            kept.remove(0);
+        }
+        kept.push((number, value.clone()));
+    });
+}
+
+fn kept(number: i64) -> Option<Value> {
+    KEPT.with_borrow(|kept| kept.iter().rev().find(|(n, _)| *n == number).map(|(_, value)| value.clone()))
+}
+
 /// Memory for text in `pieces` pieces, `bytes` bytes of it in all, each piece
 /// a string of its own until they are joined.
 fn room_for_pieces(pieces: usize, bytes: usize) -> Result<Option<crate::core::large_memory::Room>, String> {
@@ -2101,6 +2150,11 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         // Not strict: a NULL argument is `null` in the function.
         JsCall => return crate::core::js::call(args),
         SignalBackend => return crate::core::rql::session_calls::call(args),
+        Kept => {
+            keep(kept_number(args)?, &args[1]);
+            return Ok(args[1].clone());
+        }
+        KeptAgain => return kept(kept_number(args)?).ok_or_else(|| "a value was read before it was computed".to_string()),
         _ => {}
     }
     // An element argument may be NULL (it finds, removes or replaces the
@@ -3526,7 +3580,7 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 _ => {}
             }
             let value = match func {
-                NextVal => sequence::next_checked(database, &name)?,
+                NextVal => sequence::next_called(database, &name)?,
                 CurrVal => sequence::session::current(&name)?,
                 LastVal => sequence::session::last()?,
                 _ => {
@@ -3619,7 +3673,7 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             unreachable!("range functions are answered by range_call")
         }
         SearchTerms | SearchTermsSimple | SearchVector | SearchVectorLater | SearchStore | SearchMatch | SearchScore
-        | SearchHighlight | SearchSnippet | JsCall | SignalBackend | More(_) => {
+        | SearchHighlight | SearchSnippet | JsCall | SignalBackend | Kept | KeptAgain | More(_) => {
             unreachable!("search functions, a JavaScript call and a described function are answered first")
         }
     })

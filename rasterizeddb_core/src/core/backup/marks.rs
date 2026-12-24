@@ -67,7 +67,13 @@ pub struct PreparedAt {
     pub database: String,
     pub gid: String,
     pub transaction: u64,
-    /// Its savepoints and locks, as the database's file has them.
+    /// The savepoints in it, whose rows carry their own ids. A restore by a
+    /// server older than 1.2.10 leaves them out, and rolls the transaction
+    /// back as every restore at a mark does (`rdb-shard resolve`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub savepoints: Vec<u64>,
+    /// Its locks, and its changes for a Raft group, as the database's file
+    /// has them, in base64.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub held: String,
 }
@@ -189,8 +195,8 @@ impl BackupService {
                 let lsns = super::read_cut(&streams)?;
                 let mut prepared = Vec::new();
                 for (key, _) in streams.iter().filter(|(k, _)| !k.starts_with(LOCATION_KEY_PREFIX)) {
-                    for (gid, transaction, held) in prepared_in(&me.database_dir_of(key))? {
-                        prepared.push(PreparedAt { database: key.clone(), gid, transaction, held });
+                    for (gid, transaction, savepoints, held) in prepared_in(&me.database_dir_of(key))? {
+                        prepared.push(PreparedAt { database: key.clone(), gid, transaction, savepoints, held });
                     }
                 }
                 Ok((lsns, prepared))
@@ -306,23 +312,49 @@ fn with_prepares_held<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// What the prepared transactions keep beside their ids: a mark is restored
-/// by a server without them too.
-const HELD_FILE: &str = "rdb_prepared_held";
+/// A transaction prepared at the mark: its global id, its id, its savepoints
+/// and [`PreparedAt::held`].
+type Undecided = (String, u64, Vec<u64>, String);
+
+/// What prepared transaction `tx` keeps beside its line
+/// (`database::prepared_held`): a mark is restored by a server without
+/// two-phase commit too.
+fn held_file(tx: u64) -> String {
+    format!("rdb_prepared.{tx}")
+}
 
 #[cfg(feature = "sharding_2pc")]
-fn prepared_in(dir: &Path) -> io::Result<Vec<(String, u64, String)>> {
+fn prepared_in(dir: &Path) -> io::Result<Vec<Undecided>> {
     use crate::core::database;
+    use base64::Engine as _;
     let all = database::prepared_in(dir).map_err(io::Error::other)?;
-    if all.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut held = database::held_in(dir).map_err(io::Error::other)?;
-    Ok(all.into_iter().map(|(gid, tx)| (gid, tx, held.remove(&tx).unwrap_or_default())).collect())
+    all.into_iter()
+        .map(|(gid, t)| {
+            let held = database::prepared_held_for_a_mark(dir, t.tx)?;
+            let held = held.map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes)).unwrap_or_default();
+            Ok((gid, t.tx, t.savepoints, held))
+        })
+        .collect()
+}
+
+/// `p`'s line in the restored `rdb_prepared`.
+#[cfg(feature = "sharding_2pc")]
+fn prepared_line(p: &PreparedAt) -> String {
+    crate::core::database::prepared_line(&p.gid, p.transaction, &p.savepoints)
+}
+
+/// The same line from a server without two-phase commit
+/// (`database::prepared::prepared_line`): it finishes none of them, but may
+/// restore for one that does, which needs the savepoints too.
+#[cfg(not(feature = "sharding_2pc"))]
+fn prepared_line(p: &PreparedAt) -> String {
+    let savepoints: Vec<String> = p.savepoints.iter().map(u64::to_string).collect();
+    let tab = if savepoints.is_empty() { "" } else { "\t" };
+    format!("{} {}{tab}{}\n", p.gid, p.transaction, savepoints.join(","))
 }
 
 #[cfg(not(feature = "sharding_2pc"))]
-fn prepared_in(_dir: &Path) -> io::Result<Vec<(String, u64, String)>> {
+fn prepared_in(_dir: &Path) -> io::Result<Vec<Undecided>> {
     Ok(Vec::new())
 }
 
@@ -335,17 +367,16 @@ pub(super) fn apply(target_dir: &Path, mark: &BackupMark, databases: &[String]) 
         if !dir.is_dir() {
             continue;
         }
-        let (mut lines, mut held) = (String::new(), String::new());
+        let mut lines = String::new();
         for p in mark.prepared.iter().filter(|p| p.database == *database) {
-            lines.push_str(&format!("{} {}\n", p.gid, p.transaction));
+            lines.push_str(&prepared_line(p));
             if !p.held.is_empty() {
-                held.push_str(&format!("{}\n", p.held));
+                use base64::Engine as _;
+                let held = base64::engine::general_purpose::STANDARD
+                    .decode(&p.held)
+                    .map_err(|e| io::Error::other(format!("prepared transaction \"{}\" of the mark: {e}", p.gid)))?;
+                write_synced(&dir, &held_file(p.transaction), &held)?;
             }
-        }
-        if held.is_empty() {
-            remove(&dir.join(HELD_FILE))?;
-        } else {
-            write_synced(&dir, HELD_FILE, held.as_bytes())?;
         }
         if lines.is_empty() {
             remove(&dir.join("rdb_prepared"))?;

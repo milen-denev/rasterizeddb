@@ -155,3 +155,29 @@ async fn by_default_a_slow_multiplexed_request_is_answered_as_timed_out() {
     })
     .await
 }
+
+/// A server that keeps idle connections does so past the request timeout,
+/// between requests too; one that was not told to closes them.
+#[tokio::test]
+async fn an_idle_multiplexed_connection_is_kept_where_asked() {
+    bounded(async {
+        for keep in [true, false] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let mut builder = TcpServerBuilder::from_listener(listener).unwrap().request_timeout(REQUEST_TIMEOUT);
+            if keep {
+                builder = builder.keep_idle_connections(Duration::from_secs(15));
+            }
+            let server = Arc::new(builder.build().await.unwrap());
+            let running = server.clone();
+            tokio::spawn(async move { running.run(|data: Vec<u8>| async move { data }).await });
+
+            let mux = client(&addr).probe_when_quiet(Duration::from_secs(15)).build_multiplexed().await.unwrap();
+            mux.connect().await.unwrap();
+            assert_eq!(mux.send(&[2]).await.unwrap(), vec![2]);
+            tokio::time::sleep(REQUEST_TIMEOUT * 3).await;
+            assert_eq!(mux.is_connected(), keep);
+        }
+    })
+    .await
+}

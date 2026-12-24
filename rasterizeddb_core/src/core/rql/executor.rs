@@ -269,21 +269,23 @@ async fn execute_join(
 /// The answer of a join that folds nothing: its rows, but for those handed
 /// to `to` a chunk at a time as they are made (`row::row_stream`). `own`: a
 /// row that fails ends them where who reads them in parts is to have those
-/// before it (`row::late_error`).
+/// before it (`row::late_error`). `large`: they are worked out off the
+/// runtime's worker (`cancel::computing`).
 async fn joined_rows(
     plan: &crate::core::rql::join::JoinPlan,
     combined: &crate::core::rql::join::Joined<'_>,
     own: bool,
     mut to: Option<&std::sync::Arc<crate::core::row::row_stream::RowStream>>,
+    large: bool,
 ) -> Result<Vec<u8>, String> {
     use crate::core::row::row_stream::{CHUNK, Offered};
     let mut result = vec![2u8];
     let mut sent = false;
-    let mut pieces = crate::core::rql::join::Pieces::of(plan, combined)?;
+    let mut pieces = crate::core::cancel::computing(large, || crate::core::rql::join::Pieces::of(plan, combined))?;
     loop {
         let before = result.len();
         let size = if to.is_some() { before.saturating_add(CHUNK) } else { usize::MAX };
-        let more = match pieces.fill(combined, &mut result, size) {
+        let more = match crate::core::cancel::computing(large, || pieces.fill(combined, &mut result, size)) {
             Ok(more) => more,
             Err(e) if own && (sent || result.len() > 1) && crate::core::row::late_error::keep(&e) => return Ok(result),
             Err(e) => return Err(e),
@@ -373,6 +375,8 @@ async fn execute_join_with(
     // the whole relation (`join::key_restriction`).
     let mut sets: Vec<Option<crate::core::rql::join::RowSet>> =
         plan.relations.iter().map(|_| None).collect();
+    // The room the relations' rows, and then the joined tuples, take.
+    let mut held = crate::core::large_memory::Growth::in_engine();
     // Every relation is read under one snapshot, the statement's. A snapshot
     // per scan let a transaction that committed between two of them show in
     // one relation and not the other: a transfer between two tables joined
@@ -665,6 +669,10 @@ async fn execute_join_with(
                         .collect();
                     *page = Some(JoinPage { take: *take, scanned: set.len() as u64, limit: *limit, ordered: spec.is_some(), chosen });
                 }
+                let rows = sets.iter().flatten().map(|s| s.bytes()).sum::<u64>() + set.bytes();
+                if let Err(e) = held.reach(rows) {
+                    return error(&e);
+                }
                 sets[index] = Some(set)
             }
             Err(e) => {
@@ -675,17 +683,25 @@ async fn execute_join_with(
     }
     let scanned: Vec<crate::core::rql::join::RowSet> = sets.into_iter().flatten().collect();
 
-    let combined = match crate::core::rql::join::combine(&plan, &scanned) {
+    // A long join gives its runtime worker to the other sessions.
+    let pairs = scanned.iter().fold(1usize, |n, rows| n.saturating_mul(rows.len().max(1)));
+    let large = pairs >= 10_000_000 || scanned.iter().any(|rows| rows.len() >= FOLD_ROWS_AWAY);
+    let combined = match crate::core::cancel::computing(large, || crate::core::rql::join::combine(&plan, &scanned)) {
         Ok(rows) => rows,
         Err(e) => {
             error!("Cannot execute join: {}", e);
             return error(&e);
         }
     };
+    if let Err(e) = held.reach(scanned.iter().map(|s| s.bytes()).sum::<u64>() + combined.bytes()) {
+        return error(&e);
+    }
     if let (Some(fold), Some(groups), Some(agg)) = (&fact, &fact_groups, plan.aggregate.as_ref()) {
         crate::core::rql::join_fold::note();
         let mut result = vec![2u8];
-        return match crate::core::rql::join::fold_joined_groups(&plan, agg, &combined, fold, groups, &mut result) {
+        return match crate::core::cancel::computing(large, || {
+            crate::core::rql::join::fold_joined_groups(&plan, agg, &combined, fold, groups, &mut result)
+        }) {
             Ok(()) => result,
             Err(e) => {
                 error!("Aggregate over join failed: {}", e);
@@ -697,7 +713,9 @@ async fn execute_join_with(
         return match plan.aggregate.as_ref() {
             Some(agg) => {
                 let mut result = vec![2u8];
-                match crate::core::rql::join::fold_joined(&plan, agg, &combined, &mut result) {
+                match crate::core::cancel::computing(large, || {
+                    crate::core::rql::join::fold_joined(&plan, agg, &combined, &mut result)
+                }) {
                 Ok(()) => result,
                 Err(e) => {
                     error!("Aggregate over join failed: {}", e);
@@ -708,7 +726,7 @@ async fn execute_join_with(
             // (Those of a page are given once it is known to be full.)
             None => {
                 let to = own.filter(|_| driving.is_none());
-                match Box::pin(joined_rows(&plan, &combined, own.is_some(), to)).await {
+                match Box::pin(joined_rows(&plan, &combined, own.is_some(), to, large)).await {
                     Ok(result) => result,
                     Err(e) => {
                         error!("Join projection failed: {}", e);
@@ -718,7 +736,7 @@ async fn execute_join_with(
             }
         };
     }
-    let mut rows = match crate::core::rql::join::project(&plan, combined) {
+    let mut rows = match crate::core::cancel::computing(large, || crate::core::rql::join::project(&plan, combined)) {
         Ok(rows) => rows,
         Err(e) => {
             error!("Join projection failed: {}", e);
@@ -826,8 +844,9 @@ fn aliased_select_item(sql: &str, start: usize, end: usize) -> bool {
     if crate::core::rql::join::find_keyword(sql, "FROM", 0).is_some_and(|from| from < start) {
         return false;
     }
-    let before = sql[..start].trim_end().to_ascii_uppercase();
-    let opens = before.ends_with(',') || before.ends_with("SELECT") || before.ends_with(" DISTINCT") || before.ends_with(" ALL");
+    let before = sql[..start].trim_end().as_bytes();
+    let follows = |word: &[u8]| before.len() >= word.len() && before[before.len() - word.len()..].eq_ignore_ascii_case(word);
+    let opens = follows(b",") || follows(b"SELECT") || follows(b" DISTINCT") || follows(b" ALL");
     let after = sql[end..].trim_start().as_bytes();
     opens && after.len() > 3 && after[..2].eq_ignore_ascii_case(b"AS") && after[2].is_ascii_whitespace()
 }
@@ -1247,6 +1266,19 @@ async fn run_subquery(
     run_subquery_for(sql, database, tx, SubqueryNeed::All).await
 }
 
+/// [`run_subquery`] for a schema change's own look at `table`'s rows: on a
+/// shard, those it holds. The other shards run the statement on theirs, and
+/// a client's query over all of them is refused here.
+async fn run_over_rows_held_here(
+    table: &str,
+    sql: &str,
+    database: &Arc<Database>,
+    tx: TxId,
+) -> Result<Vec<crate::core::row::row::Row>, String> {
+    let key = database.resolve_key(table).unwrap_or_else(|| table.to_string());
+    crate::core::partition::table::on_rows_held_here(vec![key], Box::pin(run_subquery(sql, database, tx))).await
+}
+
 /// [`run_subquery`] for a caller that needs only part of the result — see
 /// [`SubqueryNeed`]. The rows returned are then only good for that question.
 async fn run_subquery_for(
@@ -1340,6 +1372,7 @@ async fn cells_of_kinds_told(
         return Err("could not tell whether a value a query returned is a timestamp or a timestamptz; cast it to the one it is".to_string());
     }
     for row in rows {
+        crate::core::cancel::turn_async(crate::core::cancel::A_ROW).await?;
         for (cell, (_, described)) in row.columns.iter_mut().zip(columns) {
             // (`CURRENT_DATE` is computed as its midnight.)
             if cell.column_type == DbType::DATETIME && matches!(described, DbType::TIMESTAMP | DbType::DATE) {
@@ -1388,6 +1421,7 @@ async fn cells_as_declared(rows: &mut [crate::core::row::row::Row], sql: &str, d
         return;
     }
     for row in rows {
+        crate::core::cancel::must_turn(8);
         if let Some(cell) = row.columns.first_mut()
             && cell.column_type == DbType::STRING
         {
@@ -1471,10 +1505,19 @@ async fn run_subquery_scaled(
     normalize: bool,
 ) -> Result<(Vec<crate::core::row::row::Row>, Option<Vec<u32>>), String> {
     let (answer, scales) = run_subquery_answer(sql, database, tx, need, None).await?;
+    // The answer, and the rows read out of it.
+    let mut held = crate::core::large_memory::Growth::in_engine();
     let mut rows = match answer {
         SubqueryAnswer::Rows(rows) => rows,
-        SubqueryAnswer::Tagged(response) => crate::core::row::row::vec_into_rows(&response[1..])
-            .map_err(|e| format!("subquery result could not be read: {}", e))?,
+        SubqueryAnswer::Tagged(response) => {
+            if response.len() >= crate::core::large_memory::LARGE / 8 {
+                let count = crate::core::row::row::count_serialized_rows(&response[1..]);
+                let read = count * std::mem::size_of::<crate::core::row::row::Row>() as u64 + response.len() as u64;
+                held.reach(response.capacity() as u64 + read)?;
+            }
+            crate::core::row::row::vec_into_rows(&response[1..])
+                .map_err(|e| format!("subquery result could not be read: {}", e))?
+        }
     };
     if let Some(scales) = scales.as_ref().filter(|_| normalize) {
         normalize_decimal_scales(&mut rows, scales);
@@ -6067,13 +6110,10 @@ fn referenced_in_partition<'a>(
 }
 
 /// Takes a referenced-key lock, waiting for its holder the way `FOR UPDATE`
-/// does: polled, bounded by [`LOCK_WAIT_TIMEOUT`], and ended early by the
-/// statement's own timeout or its client going away.
-///
-/// The bound is what stands in for deadlock detection: two transactions each
-/// inserting a child of the parent the other is deleting would otherwise wait
-/// on each other forever. The timeout is reported as a serialization failure,
-/// which is what it is and what a client retries.
+/// does: polled, ended by the statement's `lock_timeout` (55P03), its own
+/// timeout, its client going away, or a deadlock it is the victim of. Outside
+/// a statement, where none of these can end it, by [`LOCK_WAIT_TIMEOUT`],
+/// reported as a serialization failure.
 async fn acquire_referenced_waiting(
     database: &Arc<Database>,
     table: &str,
@@ -6093,7 +6133,9 @@ async fn acquire_referenced_waiting(
     // (`row_lock_handover_tests`).
     let live = |candidate: TxId| database.transactions.unfinished(candidate);
     let started = std::time::Instant::now();
-    let deadline = started + LOCK_WAIT_TIMEOUT;
+    // As in `acquire_row_lock`.
+    let in_statement = crate::core::cancel::current().is_some();
+    let limit = if in_statement { crate::core::cancel::lock_timeout().limit() } else { Some(LOCK_WAIT_TIMEOUT) };
     let _waiting = database.row_locks.waiting_guard(tx);
     let mut log = crate::core::mvcc::row_locks::WaitLog::new(&database.row_locks, tx, table, "referenced key lock");
     loop {
@@ -6121,7 +6163,12 @@ async fn acquire_referenced_waiting(
         ) {
             return Err(deadlock);
         }
-        if std::time::Instant::now() >= deadline {
+        if limit.is_some_and(|limit| started.elapsed() >= limit) {
+            if in_statement {
+                return Err(format!(
+                    "canceling statement due to lock timeout (waiting for transaction {owner}, which holds a key of \"{table}\")"
+                ));
+            }
             return Err(format!(
                 "could not serialize access: waited {}s for transaction {}, which holds a key \
                  of \"{}\" that a foreign key references",
@@ -8327,7 +8374,8 @@ async fn rewrite_table_with_columns(
     .await
 }
 
-/// Every version of `old` a snapshot can still see, its values by column
+/// Every version of `old` a snapshot can still see (of a versioned ledger
+/// table every one there is, which is its history), its values by column
 /// name and its own stamps (`rewrite_rows`, R5): one table, or one partition
 /// of a partitioned table (phase 6 P8). `may_return` as
 /// [`repeated::gone_may_return`] tells it.
@@ -8339,6 +8387,7 @@ async fn read_rewrite_versions(
     may_return: bool,
 ) -> Result<RewrittenVersions, String> {
     let horizon = old.version_horizon();
+    let keeps_versions = crate::core::ledger_hooks::keeps_versions(&old.schema);
     let io_pointers = old.io_pointers().map_err(|e| e.to_string())?.clone();
     let io_rows = old.io_rows().map_err(|e| e.to_string())?.clone();
     let mut pointers = crate::core::row::row_pointer::RowPointerIterator::new(io_pointers)
@@ -8351,7 +8400,12 @@ async fn read_rewrite_versions(
         .map_err(|e| format!("could not read '{}' for rewrite: {}", old.schema.name, e))?
     {
         // Aborted, or dead for every snapshot that exists or can.
-        if pointer.deleted || horizon.is_reclaimable(false, pointer.xmin, pointer.xmax) {
+        let over = if keeps_versions {
+            read_db.transactions.outcome(pointer.xmin) == crate::core::mvcc::TxOutcome::Aborted
+        } else {
+            horizon.is_reclaimable(false, pointer.xmin, pointer.xmax)
+        };
+        if pointer.deleted || over {
             continue;
         }
         // An aborted deleter's stamp never retired anything.
@@ -8372,6 +8426,7 @@ async fn read_rewrite_versions(
             .fetch_row(io_rows.clone(), &fetch)
             .await
             .map_err(|e| format!("could not read a row of '{}' for rewrite: {}", old.schema.name, e))?;
+        crate::core::cancel::turn_async(crate::core::cancel::A_ROW + pointer.length as usize).await?;
         let values = row
             .columns
             .iter()
@@ -8742,7 +8797,7 @@ where
                             let part = table.partition_for_point(point).await.map_err(|e| e.to_string())?;
                             part.insert_version(row, version.xmin, version.xmax)
                                 .await
-                                .map_err(|e| format!("could not rewrite a row of '{}': {}", table_name, e))?;
+                                .map_err(|e| rewrite_refused(&table_name, &e))?;
                         }
                         fill_goes_on(0)?;
                         Ok(family_versions > 0)
@@ -8819,7 +8874,7 @@ where
                         table
                             .insert_version(row, version.xmin, version.xmax)
                             .await
-                            .map_err(|e| format!("could not rewrite a row of '{}': {}", table_name, e))?;
+                            .map_err(|e| rewrite_refused(&table_name, &e))?;
                         if n == 0 {
                             // After the first row: the fill is under way.
                             crate::core::database::rewrite::point(&database, "mid_fill")?;
@@ -8968,6 +9023,7 @@ impl AddedGenerated {
         if computed.is_empty() {
             return Ok(());
         }
+        crate::core::cancel::turn(crate::core::cancel::A_ROW * computed.len())?;
         // The row as it will be stored, as `check_constraints_hold` reads it.
         let mut read = crate::core::row::row::Row::default();
         for payload in &row.columns_writing_data {
@@ -9112,6 +9168,10 @@ fn rewrite_payload(
                     ));
                 }
                 let from_default = given.as_deref().and_then(|literal| {
+                    // Without quotes a number, which no date takes.
+                    if crate::core::value_codec::number_for_a_date(&field.db_type, literal) {
+                        return None;
+                    }
                     // An unconstrained NUMERIC in the seventeen-byte slot
                     // keeps the default at the scale it is written with:
                     // `ADD COLUMN v NUMERIC DEFAULT 1.5` on a table with rows
@@ -9340,7 +9400,9 @@ impl ComputedColumns {
     fn finish(&self, rows: &[u8]) -> Result<Vec<u8>, String> {
         let mut out = Vec::with_capacity(rows.len());
         for span in crate::core::row::row::serialized_rows(rows) {
-            let mut row = span.and_then(crate::core::row::row::Row::decode).map_err(|e| e.to_string())?;
+            let span = span.map_err(|e| e.to_string())?;
+            crate::core::cancel::turn(crate::core::cancel::A_ROW + span.len())?;
+            let mut row = crate::core::row::row::Row::decode(span).map_err(|e| e.to_string())?;
             retype_flagged(&mut row, &self.null_flags);
             row.columns.truncate(self.visible_columns);
             let computed = slot_values(&row, &self.slots, &self.schema)?;
@@ -10376,7 +10438,7 @@ async fn retype_by_cast(
         let normalized = crate::core::rql::check::normalize_expression(&check.said_here(Some(database.id), &schema.fields)?);
         let judged = crate::core::rql::check::suffix_columns(&normalized, std::slice::from_ref(&field.name), &format!("::{declared}"));
         let probe = format!("SELECT 1 FROM {table_name} WHERE NOT ({judged}) LIMIT 1");
-        match run_subquery(&probe, database, tx).await {
+        match run_over_rows_held_here(table_name, &probe, database, tx).await {
             Ok(rows) if rows.is_empty() => {}
             Ok(_) => {
                 return Err(format!(
@@ -10642,7 +10704,7 @@ async fn retype_using(
         let normalized = crate::core::rql::check::normalize_expression(&check.said_here(Some(database.id), &schema.fields)?);
         let judged = crate::core::rql::check::replace_column(&normalized, &field.name, &transformed);
         let probe = format!("SELECT 1 FROM {table_name} WHERE NOT ({judged}) LIMIT 1");
-        match run_subquery(&probe, database, tx).await {
+        match run_over_rows_held_here(table_name, &probe, database, tx).await {
             Ok(rows) if rows.is_empty() => {}
             Ok(_) => {
                 return Err(format!(
@@ -10849,7 +10911,7 @@ async fn retype_legacy_char(
         }
         let normalized = crate::core::rql::check::normalize_expression(&check.said_here(Some(database.id), &schema.fields)?);
         let probe = format!("SELECT 1 FROM {table_name} WHERE NOT ({normalized}) LIMIT 1");
-        if !run_subquery(&probe, database, tx).await?.is_empty() {
+        if !run_over_rows_held_here(table_name, &probe, database, tx).await?.is_empty() {
             return Err(format!(
                 "check constraint \"{}\" of relation \"{}\" is violated by some row",
                 check.name, table_name
@@ -11031,62 +11093,90 @@ pub async fn scan_legacy_char_keys<S: crate::core::storage_providers::traits::St
         }
     }
     let fetch = crate::core::rql::join::fetch_for(&fetch_fields, &schema.fields);
-    let empty = crate::core::rql::join::fetch_for(&[], &schema.fields);
-    let rows = match table.query_row("", &schema.fields.to_vec(), empty, fetch, None, None).await {
-        Ok(rows) => rows,
-        Err(e) => {
-            error!("could not check table \"{}\" for legacy CHAR duplicates: {}", schema.name, e);
-            return LegacyCharScan::default();
+    // A row's key with every legacy cell in its one stored form, and whether
+    // one was not; `None` for a key a NULL takes out of the comparison.
+    let key_of = |row: &crate::core::row::row::Row, fields: &[crate::core::row::schema::SchemaField]| {
+        let (mut key, mut whole, mut respelled) = (Vec::new(), true, false);
+        for f in fields {
+            let flag = crate::core::rql::nullable::flag_field(&f.name, &schema.fields);
+            let null = flag.is_some_and(|flag| {
+                row.columns
+                    .iter()
+                    .find(|c| u64::from(c.schema_id) == flag.write_order)
+                    .is_some_and(|c| crate::core::rql::nullable::flag_is_set(c.data.into_slice()))
+            });
+            let cell = row.columns.iter().find(|c| u64::from(c.schema_id) == f.write_order);
+            let Some(cell) = cell.filter(|c| !null && c.column_type != DbType::NULL) else {
+                whole = false;
+                break;
+            };
+            let bytes = cell.data.into_slice();
+            if f.db_type == DbType::CHAR {
+                let canonical = crate::core::value_codec::legacy_char_canonical(bytes);
+                respelled |= canonical.as_slice() != bytes;
+                key.extend_from_slice(&canonical);
+            } else {
+                key.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                key.extend_from_slice(bytes);
+            }
         }
+        (whole.then_some(key), respelled)
     };
     let mut scan = LegacyCharScan { duplicates: Vec::new(), canonical: !partial };
-    for (described, fields) in &keys {
-        let mut seen: ahash::HashMap<Vec<u8>, usize> = ahash::HashMap::default();
-        let mut shown: Vec<String> = Vec::new();
-        'rows: for row in &rows {
-            let mut key = Vec::new();
-            for f in fields {
-                let flag = crate::core::rql::nullable::flag_field(&f.name, &schema.fields);
-                let null = flag.is_some_and(|flag| {
-                    row.columns
-                        .iter()
-                        .find(|c| u64::from(c.schema_id) == flag.write_order)
-                        .is_some_and(|c| crate::core::rql::nullable::flag_is_set(c.data.into_slice()))
-                });
-                let Some(cell) = row.columns.iter().find(|c| u64::from(c.schema_id) == f.write_order) else {
-                    continue 'rows;
-                };
-                if null || cell.column_type == DbType::NULL {
-                    continue 'rows;
-                }
-                let bytes = cell.data.into_slice();
-                if f.db_type == DbType::CHAR {
-                    let canonical = crate::core::value_codec::legacy_char_canonical(bytes);
-                    if canonical.as_slice() != bytes {
-                        scan.canonical = false;
+    // Read twice at most, a row at a time: this runs at every open, and it
+    // held every row of the table at once. Two rows the key took for
+    // different values and that now read as one are not both in the stored
+    // form, so the first pass keeps the keys that are not (none, nearly
+    // always), and the second counts the rows of those.
+    let mut suspects: Vec<ahash::HashMap<Vec<u8>, usize>> = vec![Default::default(); keys.len()];
+    let first = table
+        .for_each_row(&fetch, |row| {
+            for ((_, fields), suspects) in keys.iter().zip(suspects.iter_mut()) {
+                let (key, respelled) = key_of(row, fields);
+                if respelled {
+                    scan.canonical = false;
+                    if let Some(key) = key {
+                        suspects.insert(key, 0);
                     }
-                    key.extend_from_slice(&canonical);
-                } else {
-                    key.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                    key.extend_from_slice(bytes);
                 }
             }
-            let count = seen.entry(key).or_insert(0);
-            *count += 1;
-            if *count == 2 && shown.len() < 5 {
-                let value: Vec<String> = fields
-                    .iter()
-                    .map(|f| {
-                        let cell = row.columns.iter().find(|c| u64::from(c.schema_id) == f.write_order);
-                        let text = cell
-                            .and_then(|c| crate::core::rql::subquery::value_to_literal(&f.db_type, c.data.into_slice()))
-                            .unwrap_or_default();
-                        format!("{} = {}", f.name, text)
-                    })
-                    .collect();
-                shown.push(value.join(", "));
-            }
+        })
+        .await;
+    let mut shown_of: Vec<Vec<String>> = vec![Vec::new(); keys.len()];
+    let read = match first {
+        Ok(()) if suspects.iter().any(|s| !s.is_empty()) => {
+            table
+                .for_each_row(&fetch, |row| {
+                    for (((_, fields), suspects), shown) in keys.iter().zip(suspects.iter_mut()).zip(shown_of.iter_mut()) {
+                        let Some(key) = key_of(row, fields).0 else { continue };
+                        let Some(count) = suspects.get_mut(&key) else { continue };
+                        *count += 1;
+                        if *count == 2 && shown.len() < 5 {
+                            let value: Vec<String> = fields
+                                .iter()
+                                .map(|f| {
+                                    let cell = row.columns.iter().find(|c| u64::from(c.schema_id) == f.write_order);
+                                    let text = cell
+                                        .and_then(|c| {
+                                            crate::core::rql::subquery::value_to_literal(&f.db_type, c.data.into_slice())
+                                        })
+                                        .unwrap_or_default();
+                                    format!("{} = {}", f.name, text)
+                                })
+                                .collect();
+                            shown.push(value.join(", "));
+                        }
+                    }
+                })
+                .await
         }
+        other => other,
+    };
+    if let Err(e) = read {
+        error!("could not check table \"{}\" for legacy CHAR duplicates: {}", schema.name, e);
+        return LegacyCharScan::default();
+    }
+    for ((described, _), shown) in keys.iter().zip(shown_of) {
         if !shown.is_empty() {
             let message = format!(
                 "table \"{}\": {} holds rows an older build stored as different values that now read as one \
@@ -11641,8 +11731,14 @@ fn branch_rows_as(rows: Vec<u8>, columns: Option<&Vec<BranchColumn>>) -> Result<
     let Some(columns) = columns.filter(|c| c.iter().any(|m| *m != BranchColumn::AsItIs)) else { return Ok(rows) };
     let zone = crate::core::session_zone::current();
     let unreadable = |e: &dyn std::fmt::Display| format!("a UNION branch's rows could not be read: {e}");
+    // The rows once more, beside the ones they are read from.
+    let mut room = crate::core::large_memory::Growth::in_engine();
+    room.reach(2 * rows.len() as u64)?;
     let mut out = Vec::with_capacity(rows.len());
-    for mut row in crate::core::row::row::vec_into_rows(&rows).map_err(|e| unreadable(&e))? {
+    for row in crate::core::row::row::serialized_rows(&rows) {
+        let row = row.map_err(|e| unreadable(&e))?;
+        crate::core::cancel::turn(crate::core::cancel::A_ROW + row.len())?;
+        let mut row = crate::core::row::row::Row::decode(row).map_err(|e| unreadable(&e))?;
         for (cell, moved) in row.columns.iter_mut().zip(columns) {
             let wall = match cell.column_type {
                 _ if *moved == BranchColumn::AsItIs => continue,
@@ -11847,6 +11943,7 @@ async fn execute_union_inner(
             return ddl_error(crate::core::rql::set_ops::NO_JSON_ORDER);
         }
         combined.set_types(&types);
+        combined.set_text(&declared);
     }
     // A NUMERIC column whose branches keep different scales: each cell at
     // its own (`set_ops::union_decimal_scales`).
@@ -11877,6 +11974,7 @@ async fn execute_union_inner(
     // were refused by name.
     if !parts.is_plain_union() {
         let mut leaves: Vec<Vec<u8>> = Vec::with_capacity(parts.branches.len());
+        let mut held = crate::core::large_memory::Growth::in_engine();
         for (at, branch) in parts.branches.iter().enumerate() {
             if branch.trim().is_empty() {
                 return ddl_error("a set operation's branch is empty");
@@ -11885,11 +11983,15 @@ async fn execute_union_inner(
                 Ok(bytes) => leaves.push(bytes),
                 Err(e) => return ddl_error(&e),
             }
+            if let Err(e) = held.reach(leaves.iter().map(Vec::capacity).sum::<usize>() as u64) {
+                return ddl_error(&e);
+            }
         }
-        if let Err(e) = combined.push_set_ops(&parts, &leaves) {
+        let large = leaves.iter().map(Vec::len).sum::<usize>() >= FOLD_ROWS_AWAY * 100;
+        if let Err(e) = crate::core::cancel::computing(large, || combined.push_set_ops(&parts, &leaves)) {
             return ddl_error(&e);
         }
-        return match combined.finish() {
+        return match crate::core::cancel::computing(large, || combined.finish()) {
             Ok(result) => result,
             Err(e) => ddl_error(&e),
         };
@@ -11910,6 +12012,7 @@ async fn execute_union_inner(
         });
     // Each branch's rows stay serialized from the subquery response to the
     // result: no `Vec<Row>` (1.5 KB a row).
+    let mut rows_long = false;
     for (at, branch) in parts.branches.iter().enumerate() {
         if branch.trim().is_empty() {
             return ddl_error("a UNION branch is empty");
@@ -11950,9 +12053,14 @@ async fn execute_union_inner(
                 return ddl_error(e.strip_prefix("subquery failed: ").unwrap_or(&e));
             }
         };
+        let large = branch_bytes.len() >= FOLD_ROWS_AWAY * 100;
+        rows_long |= large;
         let put = match &mut onward {
             Some(onward) => onward.put(&mut combined, &branch_bytes, at).await,
-            None => combined.push(&branch_bytes, at < parts.distinct_prefix, at),
+            None => {
+                let distinct = at < parts.distinct_prefix;
+                crate::core::cancel::computing(large, || combined.push(&branch_bytes, distinct, at))
+            }
         };
         if let Err(e) = put {
             return ddl_error(&e);
@@ -11965,7 +12073,7 @@ async fn execute_union_inner(
     if onward.is_some() && combined.is_full() {
         crate::core::row::late_error::forget();
     }
-    match combined.finish() {
+    match crate::core::cancel::computing(rows_long, || combined.finish()) {
         Ok(result) => result,
         Err(e) => ddl_error(&e),
     }
@@ -12201,11 +12309,9 @@ async fn execute_update_from(
         ),
         None => (after_from.trim(), ""),
     };
-    if condition.is_empty() {
-        return ddl_error(
-            "UPDATE … FROM without a WHERE would pair every row with every other; refusing",
-        );
-    }
+    // Without a WHERE each row is written once, with a source row (any, as in
+    // PostgreSQL); none when the source has no rows.
+    let condition = if condition.is_empty() { "1 = 1" } else { condition };
     // Every qualifier names the target or a source. One naming neither was
     // dropped by the join's reader, so `WHERE u.tid = nosuch.id AND u.id =
     // 2` paired every target row with u's row 2 and rewrote them all; and an
@@ -13449,7 +13555,10 @@ async fn update_from_join(
             .collect();
         let mut answers: std::collections::HashMap<String, (String, bool)> =
             std::collections::HashMap::new();
+        let mut room = crate::core::large_memory::Growth::in_engine();
+        let mut kept = 0u64;
         for (i, row) in rows.iter().enumerate() {
+            crate::core::cancel::turn_async(crate::core::cancel::A_ROW * (1 + correlated.len())).await?;
             let mut bindings: Vec<(String, String)> = Vec::with_capacity(carried.len());
             for (offset, reference) in carried.iter().enumerate() {
                 let column = &row.columns[carried_at + offset];
@@ -13465,6 +13574,8 @@ async fn update_from_join(
                         None => {
                             let decide = format!("SELECT 1 WHERE ({resolved})");
                             let holds = !run_subquery(&decide, database, tx).await?.is_empty();
+                            kept += resolved.len() as u64 + 128;
+                            room.reach(kept)?;
                             answers.insert(resolved, (String::new(), holds));
                             holds
                         }
@@ -13503,6 +13614,8 @@ async fn update_from_join(
                             .filter(|c| timestamp_in_a_zone(c))
                             .and_then(|c| joined_operand(c, None, 0))
                             .unwrap_or(value);
+                        kept += (resolved.len() + value.len()) as u64 + 128;
+                        room.reach(kept)?;
                         answers.insert(resolved, (value.clone(), document));
                         (value, document)
                     }
@@ -15080,6 +15193,18 @@ pub static SEARCH_TOP_WIDENED: std::sync::atomic::AtomicU64 = std::sync::atomic:
 
 /// Statements answered from the one row. For tests and diagnostics.
 pub static EXTREMUM_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `response`, or the statement's error where one of its loops was told to
+/// stop and the answer was given all the same (`cancel::stopped_short`).
+fn or_stopped_short(response: Vec<u8>) -> Vec<u8> {
+    if response.first() == Some(&3) {
+        return response;
+    }
+    match crate::core::cancel::stopped_short() {
+        Some(message) => ddl_error(&message),
+        None => response,
+    }
+}
 
 /// One attempt of a statement in a retry loop: [`execute_with_context`],
 /// inside a write scope of its own when it is a write that reads first
@@ -17249,7 +17374,9 @@ async fn execute_ledger_statement(sql: &str, database: &Arc<Database>, depth: us
     let (role, superuser) = session.clone().unwrap_or_default();
     // The privilege each statement needs, checked before anything is read.
     let needs: Option<&str> = match (verb.as_str(), op.as_str()) {
-        ("VERIFY", _) | ("SHOW", _) => None,
+        // A row's history is its values, and a check counts its rows. The
+        // whole database's is of the tables the role may read, below.
+        ("VERIFY", _) | ("SHOW", _) => (named.is_some() && session.is_some()).then_some("SELECT"),
         ("VAULT", "GET" | "LIST" | "VERSIONS" | "ENCRYPT" | "DECRYPT" | "SIGN" | "VERIFY" | "PUBLIC") => Some("SELECT"),
         ("VAULT", "SET" | "DISABLE" | "ENABLE" | "DELETE" | "RECOVER") => Some("INSERT"),
         _ => Some("OWNER"),
@@ -17271,7 +17398,7 @@ async fn execute_ledger_statement(sql: &str, database: &Arc<Database>, depth: us
     {
         return Err("42501: RELEASE LEGAL HOLD needs a superuser".to_string());
     }
-    let names: Vec<String> = match named {
+    let mut names: Vec<String> = match named {
         Some(n) => vec![database.resolve_key(n).ok_or_else(|| format!("42P01: relation \"{n}\" does not exist"))?],
         None => database
             .relation_names()
@@ -17295,6 +17422,10 @@ async fn execute_ledger_statement(sql: &str, database: &Arc<Database>, depth: us
             }
         }
     }
+    if named.is_none() && matches!(verb.as_str(), "VERIFY" | "SHOW") && session.is_some() && !superuser {
+        let acl = crate::core::rql::privileges::load(database, Some(tx)).await?;
+        names.retain(|name| crate::core::rql::privileges::allows(&acl, &role, name, "SELECT"));
+    }
     // Held for the statement: a policy change (holds, retention) is not
     // raced by a write it would refuse, and the rows read are the table's.
     let mode = match verb.as_str() {
@@ -17302,7 +17433,7 @@ async fn execute_ledger_statement(sql: &str, database: &Arc<Database>, depth: us
         "VAULT" => crate::core::mvcc::table_locks::TableMode::RowExclusive,
         _ => crate::core::mvcc::table_locks::TableMode::AccessShare,
     };
-    let mut held = Vec::new();
+    let mut relations = Vec::new();
     for name in &names {
         let Some(relation) = database.relation_for(name, crate::core::mvcc::owner::ensure(), mode).await? else { continue };
         let kind = relation.schema().special;
@@ -17312,14 +17443,26 @@ async fn execute_ledger_statement(sql: &str, database: &Arc<Database>, depth: us
                 if verb == "VAULT" { "vault" } else { "ledger table or vault" }
             ));
         }
-        let rows = match (&relation, reads_rows) {
-            (_, false) => Vec::new(),
-            (Relation::Plain(table), true) => table.ledger_rows().await.map_err(|e| e.to_string())?,
-            (Relation::Partitioned(_), true) => {
-                return Err(format!("0A000: \"{name}\" is partitioned; ledger statements on partitioned tables are not supported yet"));
+        if reads_rows && matches!(relation, Relation::Partitioned(_)) {
+            return Err(format!("0A000: \"{name}\" is partitioned; ledger statements on partitioned tables are not supported yet"));
+        }
+        relations.push(relation);
+    }
+    // One moment for the rows of every table and for the chain, which the
+    // hooks read after them.
+    let moment = database.ledger_moment();
+    let store = database.ledger_store();
+    let mut held = Vec::new();
+    let mut retired = Vec::new();
+    for relation in relations {
+        let (rows, versions) = match &relation {
+            Relation::Plain(table) if reads_rows => {
+                table.ledger_rows(&store, &moment.visibility()).await.map_err(|e| e.to_string())?
             }
+            _ => (Vec::new(), Vec::new()),
         };
         held.push((relation, rows));
+        retired.push(versions);
     }
     // `SHOW LEDGER HISTORY <table> <stamp>`: every version of one row.
     let mut versions = Vec::new();
@@ -17329,16 +17472,30 @@ async fn execute_ledger_statement(sql: &str, database: &Arc<Database>, depth: us
             versions = table.ledger_versions(ts).await.map_err(|e| e.to_string())?;
         }
     }
+    // The database's other special tables, for the anchors they name: the
+    // schemas alone, which take no lock and need no privilege.
+    let others: Vec<_> = database
+        .relation_names()
+        .into_iter()
+        .filter(|n| !names.contains(n))
+        .filter_map(|n| database.schema_view(&n))
+        .filter(|view| view.schema().special.is_special())
+        .collect();
+    let chained = |t: TxId| moment.chained(t);
     let request = crate::core::ledger_hooks::LedgerRequest {
         sql,
         tables: held.iter().map(|(r, rows)| (r.schema(), rows.clone())).collect(),
+        others: others.iter().map(|view| view.schema()).collect(),
+        retired,
         versions,
         role: &role,
         superuser,
         tx,
-        aborted: Some(&|t| database.transactions.outcome(t) == crate::core::mvcc::TxOutcome::Aborted),
+        chained: Some(&chained),
     };
-    let reply = crate::core::ledger_hooks::statement(&database.ledger_store(), request)?;
+    let reply = crate::core::ledger_hooks::statement(&store, request)?;
+    // It held vacuum back.
+    drop(moment);
     for insert in &reply.inserts {
         let purpose = crate::core::rql::lexer_s1::recognize_query_purpose(insert)
             .ok_or_else(|| "XX000: a vault write could not be read back as an INSERT".to_string())?;
@@ -17410,6 +17567,13 @@ fn read_anew(database: &Arc<Database>, table: &str, tx: TxId) {
     if let crate::core::database::Relation::Plain(table) = &relation {
         table.invalidate_query_caches();
     }
+}
+
+/// The error of a rewrite's row that `table` did not take. A fence's refusal
+/// keeps its code in front: it says to try again.
+fn rewrite_refused(table: &str, e: &std::io::Error) -> String {
+    let e = e.to_string();
+    if e.starts_with("57P03: ") { e } else { format!("could not rewrite a row of '{table}': {e}") }
 }
 
 /// `TRUNCATE` (`rql::truncate`): every named table's rows deleted, as one
@@ -17550,8 +17714,12 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
             return ddl_error(&format!("could not empty \"{table}\""));
         };
         // Asked of no other table that is emptied: two that reference each
-        // other, partitions of one table for two, have no first.
-        let emptied = TRUNCATED.scope(together.clone(), execute_with_context_boxed(purpose, database.clone(), depth + 1, tx));
+        // other, partitions of one table for two, have no first. On a shard,
+        // the rows it holds: every shard runs the statement.
+        let emptied = crate::core::partition::table::on_rows_held_here(
+            tables.clone(),
+            TRUNCATED.scope(together.clone(), execute_with_context_boxed(purpose, database.clone(), depth + 1, tx)),
+        );
         // In a shard's Raft group a column-only table's rows are not sent
         // one by one: the statement is, noted below.
         #[cfg(feature = "sharding_raft")]
@@ -17573,10 +17741,23 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
     }
     if statement.restart_identity {
         settle_restarts(database);
-        if let Err(e) = Box::pin(crate::core::rql::sequence_catalog::ensure_loaded(database)).await {
+        if !applied_here(database, tx)
+            && let Err(e) = Box::pin(crate::core::rql::sequence_catalog::ensure_loaded(database)).await
+        {
             return ddl_error(&e);
         }
+        let mut restarted = Vec::new();
         for table in &tables {
+            let owned = match Box::pin(crate::core::rql::sequence_catalog::restarted_with(database, table, tx)).await {
+                Ok(owned) => owned,
+                Err(e) => return ddl_error(&e),
+            };
+            for def in owned {
+                restarted.push(def.name.clone());
+                if let Err(e) = Box::pin(crate::core::rql::sequence_catalog::restart(database, def, tx)).await {
+                    return ddl_error(&e);
+                }
+            }
             let Some(view) = database.schema_view(table) else { continue };
             for default in view.schema().defaults.iter().filter(|d| !d.is_deleted) {
                 let Some(name) = crate::core::rql::sequence::parse_nextval(&default.expression) else {
@@ -17586,32 +17767,14 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
                 // those its columns own: one shared with another table would
                 // hand that table values it already holds.
                 let name = name.to_ascii_lowercase();
-                // One that is an object of its own has no restart that a
-                // rollback takes back. (It keeps its name when the table is
-                // renamed: who owns it is what its row says.)
-                if crate::core::rql::sequence::explicit(database.id, &name).is_some() {
-                    let there = Box::pin(crate::core::rql::sequence_catalog::load(
-                        database,
-                        Some(std::slice::from_ref(&name)),
-                        (tx != crate::core::mvcc::transaction::NO_TX).then_some(tx),
-                    ));
-                    let owned = match there.await {
-                        Ok(there) => there.iter().any(|d| d.owned_by.rsplit_once('.').is_some_and(|(of, _)| of.eq_ignore_ascii_case(table))),
-                        Err(e) => return ddl_error(&e),
-                    };
-                    if owned {
-                        crate::core::notice::push(
-                            "WARNING",
-                            "01000",
-                            format!("sequence \"{name}\" was not restarted: use ALTER SEQUENCE … RESTART"),
-                        );
-                    }
+                // One with a row of its own was restarted above. (An apply may
+                // not have its counter in memory.)
+                if restarted.contains(&name) || crate::core::rql::sequence::explicit(database.id, &name).is_some() {
                     continue;
                 }
                 // A `PARTITION BY` table's numbers its partitions' rows too,
                 // which went before it (`declared_partition_statements`).
-                let parent = (partitioned.contains(table) || database.declared_partitions.contains(table))
-                    && crate::core::rql::sequence::explicit(database.id, &name).is_none();
+                let parent = partitioned.contains(table) || database.declared_partitions.contains(table);
                 if parent || name == crate::core::rql::sequence::sequence_name(table, &default.column) {
                     // On disk first, to take effect with `tx`: the counter
                     // restarted alone went back to the old record at a
@@ -17632,6 +17795,9 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
                             Ok(Some(crate::core::database::Relation::Plain(plain))) => {
                                 Box::pin(plain.restart_serial(&name, tx)).await.map_err(|e| e.to_string())
                             }
+                            Ok(Some(crate::core::database::Relation::Partitioned(pt))) => {
+                                pt.restart_serial(&name, tx).map_err(|e| e.to_string())
+                            }
                             Ok(_) => Ok(()),
                             Err(e) => Err(e),
                         };
@@ -17639,7 +17805,7 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
                             return ddl_error(&e);
                         }
                     }
-                    crate::core::rql::sequence::restart(database.id, &name, tx);
+                    crate::core::rql::sequence::restart(database.id, &name, tx, database.transactions.top_level(tx));
                 }
             }
         }
@@ -18064,8 +18230,8 @@ async fn refuse_write_to_locked_rows(
     Ok(())
 }
 
-/// How long a referenced key is waited for, and a row lock outside a
-/// statement (inside one `lock_timeout` decides), before giving up.
+/// How long a referenced key or a row lock is waited for outside a statement
+/// (inside one `lock_timeout` decides), before giving up.
 ///
 /// A bound rather than an indefinite wait: two transactions each holding what
 /// the other wants would otherwise hang both connections with nothing said.
@@ -20329,13 +20495,17 @@ async fn insert_from_select(
         conflict.restore(&mut purpose);
         Ok(purpose)
     };
-    let first = match statement_of(&rows) {
+    let first = match source.held.reach(tuples_bytes(&rows)).and_then(|()| statement_of(&rows)) {
         Ok(first) => first,
         Err(e) => return Some(ddl_error(&e)),
     };
     drop(rows);
     if source.held.is_done() {
         drop(source);
+        let mut room = crate::core::large_memory::Growth::in_engine();
+        if let Err(e) = room.reach(running_bytes(&first)) {
+            return Some(ddl_error(&e));
+        }
         return Some(execute_with_context_boxed(first, database.clone(), depth, tx).await);
     }
     // (The statement may be a piece itself, of an import.)
@@ -20419,6 +20589,21 @@ pub(crate) fn pieces_of_one_insert<'a, T: Send + 'a>(
     }))
 }
 
+/// What `rows` take while they are written as text: themselves, their tuples
+/// and the statement joined of these.
+fn tuples_bytes(rows: &[crate::core::row::row::Row]) -> u64 {
+    3 * crate::core::large_memory::rows_bytes(rows)
+}
+
+/// What a `VALUES` takes while it runs: its text, the statement read from it,
+/// and the rows that one is split into.
+fn running_bytes(statement: &QueryPurpose) -> u64 {
+    match statement {
+        QueryPurpose::InsertRow(data) => 4 * data.query.len() as u64,
+        _ => 0,
+    }
+}
+
 /// Writes `first` and then what is left of `source`, one `VALUES` after the
 /// other, as the one statement they are: every row was read before, and a
 /// piece that fails fails the statement, whose transaction, or the savepoint
@@ -20435,7 +20620,15 @@ async fn insert_in_pieces(
     let mut inserted = 0u64;
     let mut returned: Option<Vec<u8>> = None;
     let mut next = Some(first);
+    // Beside the rows: the keys written, and what was returned.
+    let beside = |returned: &Option<Vec<u8>>| {
+        let seen = INSERT_PIECES.with(|pieces| pieces.borrow().as_ref().map_or(0, |p| p.seen_bytes));
+        seen + returned.as_ref().map_or(0, |r| r.len() as u64)
+    };
     while let Some(piece) = next.take() {
+        if let Err(e) = source.held.reach(beside(&returned) + running_bytes(&piece)) {
+            return ddl_error(&e);
+        }
         let response = execute_with_context_boxed(piece, database.clone(), depth, tx).await;
         match response.first() {
             Some(2) => returned.get_or_insert_with(|| vec![2u8]).extend_from_slice(&response[1..]),
@@ -20446,15 +20639,14 @@ async fn insert_in_pieces(
             _ if inserted > 0 || returned.as_ref().is_some_and(|r| r.len() > 1) => return strip_conflict_marker(response),
             _ => return response,
         }
-        let seen = INSERT_PIECES.with(|pieces| pieces.borrow().as_ref().map_or(0, |p| p.seen_bytes));
-        let beside = seen + returned.as_ref().map_or(0, |r| r.len() as u64);
+        let beside = beside(&returned);
         let rows = match source.held.reach(beside) {
             Ok(()) => source.next_piece(select_sql, database).await,
             Err(e) => Err(e),
         };
         match rows {
             Ok(rows) if rows.is_empty() => break,
-            Ok(rows) => match statement_of(&rows) {
+            Ok(rows) => match source.held.reach(beside + tuples_bytes(&rows)).and_then(|()| statement_of(&rows)) {
                 Ok(piece) => next = Some(piece),
                 Err(e) => return ddl_error(&e),
             },
@@ -20543,7 +20735,6 @@ fn source_tuples(
         }
         tuples.push(format!("({})", parts.join(", ")));
     }
-
     Ok(tuples.join(", "))
 }
 
@@ -21873,13 +22064,15 @@ pub(crate) fn rows_of<'a>(
     Box::pin(run_subquery(sql, database, tx))
 }
 
-/// [`rows_of`] as they are now, a pinned snapshot's block or not.
+/// [`rows_of`] of `table` as they are now, a pinned snapshot's block or not:
+/// on a shard, those it holds.
 pub(crate) fn rows_as_of_now<'a>(
+    table: &'a str,
     sql: &'a str,
     database: &'a Arc<Database>,
     tx: TxId,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<crate::core::row::row::Row>, String>> + Send + 'a>> {
-    Box::pin(repeated::as_of_now(database, tx, rows_of(sql, database, tx)))
+    Box::pin(repeated::as_of_now(database, tx, Box::pin(run_over_rows_held_here(table, sql, database, tx))))
 }
 
 /// Replaces each column name in an expression with the literal that row holds.
@@ -22186,6 +22379,8 @@ async fn insert_values_tuples(
 
     let mut inserted = 0u64;
     let mut returned: Vec<u8> = Vec::new();
+    // What the rows returned take, in `returned` or still in `after`.
+    let (mut room, mut given) = (crate::core::large_memory::Growth::in_engine(), 0u64);
     let mut any_returning = false;
     // A tuple returned a row, so it wrote one: an inserted row or a `DO
     // UPDATE`d one. A `RETURNING` reply with no row (a `DO NOTHING` that
@@ -22320,9 +22515,13 @@ async fn insert_values_tuples(
                 // is added here.
                 any_returning = true;
                 returned_a_row |= response.len() > 1;
+                given += response.len() as u64 - 1;
                 match after.is_empty() {
                     true => returned.extend_from_slice(&response[1..]),
                     false => after.push(Some(response[1..].to_vec())),
+                }
+                if let Err(e) = room.reach(given.max(returned.capacity() as u64)) {
+                    return Some(ddl_error(&e));
                 }
             }
             // A row-count reply carries the count as a `u64`, and it is not
@@ -22381,8 +22580,8 @@ async fn execute_storage(sql: &str, database: &Arc<Database>) -> Vec<u8> {
     // the tail too (`pgwire::privileged_statement`): it needs a superuser of
     // the default database whatever the verb.
     let named;
-    let (sql, database) = match crate::core::storage::sql::for_database(sql) {
-        None => (sql, database),
+    match crate::core::storage::sql::for_database(sql) {
+        None => {}
         Some((rest, name)) => {
             let Some(found) = crate::core::database::catalog::beside_default(database, &name) else {
                 return ddl_error(
@@ -22392,12 +22591,32 @@ async fn execute_storage(sql: &str, database: &Arc<Database>) -> Vec<u8> {
             match found {
                 Some(found) => {
                     named = found;
-                    (rest, &named)
+                    // Under an owner of that database's: a lock owner is one
+                    // database's transaction. Run under this session's own,
+                    // what the statement locked there was let go by nobody
+                    // (its scope releases this database's locks), and until
+                    // then that number could be another session's there. The
+                    // scope lets go on every way out. This statement's owner
+                    // is begun first: it is the one the session is known by.
+                    let _ = crate::core::mvcc::owner::ensure();
+                    return crate::core::mvcc::owner::statement(
+                        &named.transactions,
+                        &named.row_locks,
+                        crate::core::mvcc::owner::OwnerKind::Statement,
+                        Box::pin(run_storage(rest, &named)),
+                    )
+                    .await;
                 }
                 None => return ddl_error(&format!("3D000: database \"{name}\" does not exist")),
             }
         }
     };
+    run_storage(sql, database).await
+}
+
+/// [`execute_storage`] on the database the statement acts on.
+#[cfg(feature = "storage_pools")]
+async fn run_storage(sql: &str, database: &Arc<Database>) -> Vec<u8> {
     // Said without the server's paths to a session that may not name them.
     let paths = crate::core::policy_hooks::session_may_use(
         &database.name,
@@ -23589,17 +23808,19 @@ fn fold_serialized(
     let folded: Vec<Result<crate::core::rql::aggregate::Folder<'_>, String>> =
         std::thread::scope(|scope| {
             // The statement's clock goes with each worker: an aggregate's
-            // FILTER or argument may read `now()`.
+            // FILTER or argument may read `now()`. So does its cancel signal.
             let clock = crate::core::statement_clock::current();
-            let signal = crate::core::cancel::current();
+            let cancel = crate::core::cancel::current();
             let fold_part = &fold_part;
             let handles: Vec<_> = parts
                 .iter()
                 .skip(1)
                 .map(|part| {
-                    let signal = signal.clone();
+                    let cancel = cancel.clone();
                     scope.spawn(move || {
-                        crate::core::cancel::on_thread(signal, || crate::core::statement_clock::on_thread(clock, || fold_part(part)))
+                        crate::core::cancel::on_thread(cancel, || {
+                            crate::core::statement_clock::on_thread(clock, || fold_part(part))
+                        })
                     })
                 })
                 .collect();
@@ -23614,6 +23835,10 @@ fn fold_serialized(
     }
     folder.finish_into(out)
 }
+
+/// From this many rows a fold gives its runtime worker to the other sessions
+/// while it runs.
+const FOLD_ROWS_AWAY: usize = 10_000;
 
 /// Below this many rows a fold runs on the statement's own thread.
 const PARALLEL_FOLD_MIN_ROWS: u64 = 100_000;
@@ -23703,12 +23928,14 @@ fn folded_cells<'p>(
             .map(|run| {
                 let cancel = cancel.clone();
                 scope.spawn(move || {
-                    crate::core::statement_clock::on_thread(clock, || {
-                        let mut part = Folder::new(plan).charged_to(cancel);
-                        for chunk in run.iter() {
-                            part.push_chunk(sources, chunk)?;
-                        }
-                        Ok(part)
+                    crate::core::cancel::on_thread(cancel.clone(), || {
+                        crate::core::statement_clock::on_thread(clock, || {
+                            let mut part = Folder::new(plan).charged_to(cancel);
+                            for chunk in run.iter() {
+                                part.push_chunk(sources, chunk)?;
+                            }
+                            Ok(part)
+                        })
                     })
                 })
             })
@@ -23814,7 +24041,9 @@ async fn fold_fact<'f>(
         }
     }
     .map_err(|e| e.to_string())?;
-    folded_cells(&fold.plan, &sources, &chunks, true)
+    crate::core::cancel::computing(chunks.iter().map(|c| c.rows).sum::<usize>() as u64 >= PARALLEL_FOLD_MIN_ROWS, || {
+        folded_cells(&fold.plan, &sources, &chunks, true)
+    })
 }
 
 /// Splits a scan's serialized rows into contiguous parts for a parallel fold:
@@ -24439,7 +24668,8 @@ pub(crate) fn vacuum_mode(full: bool) -> TableMode {
 /// back when it moves on, so it never holds every table at once: in
 /// autocommit each table is taken under an owner of its own
 /// ([`VacuumOwner`]); in a block, under the block's owner, released unless
-/// the block held that mode before.
+/// the block held that mode before. `VACUUM FULL` can always give it back,
+/// which [`vacuum_full_lock`] needs.
 async fn vacuum_lock(
     database: &Arc<Database>,
     name: &str,
@@ -24472,7 +24702,7 @@ async fn vacuum_lock(
             .contains(mode)
     });
     let relation = database.relation_for(name, statement_owner, mode).await?;
-    let release = (per_table && !held_before).then(|| {
+    let release = ((per_table || full) && !held_before).then(|| {
         VacuumRelease::Mode(ModeRelease {
             database: database.clone(),
             owner: statement_owner.map(|o| o.owner),
@@ -24481,6 +24711,47 @@ async fn vacuum_lock(
         })
     });
     Ok((relation, release))
+}
+
+/// [`vacuum_lock`] for `VACUUM FULL`, with the leave to compact, in the order
+/// [`CompactionPermit`](crate::core::vacuum::CompactionPermit) asks for: a
+/// table is not stopped while a snapshot uploads. An automatic compaction
+/// does not wait for the copy; it comes back at its next pass.
+async fn vacuum_full_lock(
+    database: &Arc<Database>,
+    name: &str,
+    per_table: bool,
+) -> Result<
+    (Option<crate::core::database::Relation>, Option<VacuumRelease>, crate::core::vacuum::CompactionPermit),
+    String,
+> {
+    use crate::core::vacuum::{CompactionPermit, FILES_BEING_COPIED};
+    let automatic = crate::core::auto_compact::is_automatic();
+    loop {
+        if automatic {
+            if CompactionPermit::try_now().is_none() {
+                return Err(FILES_BEING_COPIED.to_string());
+            }
+        } else {
+            CompactionPermit::free().await.map_err(|e| e.to_string())?;
+        }
+        let (relation, release) = vacuum_lock(database, name, true, per_table).await?;
+        if let Some(permit) = CompactionPermit::try_now() {
+            return Ok((relation, release, permit));
+        }
+        if automatic {
+            return Err(FILES_BEING_COPIED.to_string());
+        }
+        // A copy began while this waited for the lock.
+        if release.is_none() {
+            // The block had the lock before, and it is not this statement's
+            // to give back.
+            let permit = CompactionPermit::wait().await.map_err(|e| e.to_string())?;
+            return Ok((relation, release, permit));
+        }
+        drop(relation);
+        drop(release);
+    }
 }
 
 /// The sequences a `DROP TABLE` takes with it, read from the table's schema
@@ -24524,7 +24795,15 @@ async fn drop_several_tables(sql: &str, each: &[String], database: &Arc<Database
             Err(e) => return ddl_error(&e),
         }
     }
-    let exists = |name: &str| database.has_table(name) || database.is_partitioned(name);
+    if each.iter().any(|one| crate::core::rql::lexer_alter::drop_is_forced(one)) {
+        return ddl_error("0A000: DROP TABLE ... FORCE names one table");
+    }
+    let applied = applied_here(database, tx);
+    let exists =
+        |name: &str| database.has_table(name) || database.is_partitioned(name) || applied && database.is_unopened(name);
+    if !applied && let Some(refusal) = names.iter().find_map(|(name, _)| database.unopened_needs_force(name)) {
+        return ddl_error(&format!("55000: {refusal}"));
+    }
     let mut present: Vec<String> = Vec::new();
     for (name, if_exists) in &names {
         if exists(name) {
@@ -24555,7 +24834,7 @@ async fn drop_several_tables(sql: &str, each: &[String], database: &Arc<Database
             Ok(owned) => owned,
             Err(e) => return ddl_error(&e),
         };
-        let response = Box::pin(execute_drop_table(&one, database)).await;
+        let response = Box::pin(execute_drop_table(&one, database, applied)).await;
         if response.first() == Some(&3) {
             return response;
         }
@@ -24566,7 +24845,26 @@ async fn drop_several_tables(sql: &str, each: &[String], database: &Arc<Database
     ddl_ok(0)
 }
 
-async fn execute_drop_table(sql: &str, database: &Arc<Database>) -> Vec<u8> {
+/// Whether `tx` applies what was committed on another node.
+pub(crate) fn applied_here(database: &Database, tx: TxId) -> bool {
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::raft_apply::is_applying(database.id, tx) {
+        return true;
+    }
+    database.replication.is_applying(tx)
+}
+
+/// The `DROP TABLE … FORCE` in `sql` as the other nodes are sent it.
+fn unforced_drop(sql: &str) -> String {
+    let name = crate::core::rql::lexer_alter::parse_drop_table(sql).map(|(name, _)| name).unwrap_or_default();
+    let cascade = if drop_table_cascades(sql) { " CASCADE" } else { "" };
+    format!("DROP TABLE IF EXISTS {}{cascade}", crate::core::rql::ctas::quote_ident(&name))
+}
+
+/// `forced`: a table that is not open goes too (`Database::drop_unopened`).
+/// The statement's `FORCE`, or a drop another node has committed: left in
+/// this node's catalogue, the table was back once its disk was.
+async fn execute_drop_table(sql: &str, database: &Arc<Database>, forced: bool) -> Vec<u8> {
     use crate::core::rql::lexer_alter;
 
     let (table_name, if_exists) = match lexer_alter::parse_drop_table(sql) {
@@ -24586,6 +24884,9 @@ async fn execute_drop_table(sql: &str, database: &Arc<Database>) -> Vec<u8> {
     {
         return ddl_error(&e);
     }
+    if !forced && let Some(refusal) = database.unopened_needs_force(&table_name) {
+        return ddl_error(&format!("55000: {refusal}"));
+    }
     // This transaction's own row locks on it would outlive it, keyed by a
     // name a table created next could take.
     if owner().is_some_and(|o| database.row_locks.txn_holds_rows_on(&table_name, o.owner.id())) {
@@ -24599,7 +24900,13 @@ async fn execute_drop_table(sql: &str, database: &Arc<Database>) -> Vec<u8> {
     if let Err(e) = crate::core::database::rewrite::point(database, "fkdrop_after_keys") {
         return ddl_error(&e);
     }
-    match database.drop_table(&table_name).await {
+    let mut dropped = database.drop_table(&table_name).await;
+    // After the open one of the name, when a `CREATE` made one beside it.
+    if forced && dropped.is_ok() && database.is_unopened(&table_name) {
+        let unopened = Box::pin(database.drop_unopened(&table_name, true)).await;
+        dropped = unopened.map(|gone| gone || matches!(dropped, Ok(true)));
+    }
+    match dropped {
         Ok(true) => ddl_ok(0),
         Ok(false) if if_exists => {
             no_table_notice(&table_name);
@@ -24623,11 +24930,12 @@ pub(crate) async fn drop_keys_naming(database: &Arc<Database>, table: &str) -> R
 /// Whether a `DROP TABLE` ends in `CASCADE`, PostgreSQL's request to drop
 /// what depends on the table too (`RESTRICT`, the default, refuses instead).
 fn drop_table_cascades(sql: &str) -> bool {
-    sql.trim()
-        .trim_end_matches(';')
-        .split_whitespace()
-        .next_back()
-        .is_some_and(|w| w.eq_ignore_ascii_case("CASCADE"))
+    let mut words = sql.trim().trim_end_matches(';').split_whitespace();
+    let mut last = words.next_back();
+    if last.is_some_and(|w| w.eq_ignore_ascii_case("FORCE")) && crate::core::rql::lexer_alter::drop_is_forced(sql) {
+        last = words.next_back();
+    }
+    last.is_some_and(|w| w.eq_ignore_ascii_case("CASCADE"))
 }
 
 /// The foreign keys of other tables that reference `table_name`, which a
@@ -24649,7 +24957,7 @@ fn drop_table_cascades(sql: &str) -> bool {
 async fn drop_dependent_foreign_keys(database: &Arc<Database>, table_name: &str, sql: &str) -> Result<(), String> {
     // A name no table has (`IF EXISTS`) has nothing depending on it, whatever
     // keys a plain table declared on it before it existed.
-    if !database.has_table(table_name) && !database.is_partitioned(table_name) {
+    if !database.has_table(table_name) && !database.is_partitioned(table_name) && !database.is_unopened(table_name) {
         return Ok(());
     }
     let mut dependents: Vec<(String, String)> = database
@@ -25788,6 +26096,16 @@ async fn seed_sequences(
     tx: TxId,
 ) -> Result<(), String> {
     let Some(target) = target else { return Ok(()) };
+    // Those `CREATE SEQUENCE` made, as they stand by now, and once nobody else
+    // is changing them. (The apply of another node's insert takes no value.)
+    if !applied_here(database, tx) {
+        free_sequences(database, &target.schema().defaults, tx).await?;
+        crate::core::rql::sequence_catalog::ensure_loaded(database).await?;
+        // That was all there was to do.
+        if !has_unseeded_sequence(database, table_name, target.schema(), tx) {
+            return Ok(());
+        }
+    }
     let names: Vec<String> = crate::core::rql::sequence::named_by(&target.schema().defaults).collect();
     raise_sequences(database, &names, Some((table_name, target)), tx).await.map(drop)
 }
@@ -25822,9 +26140,16 @@ async fn raise_sequences(
             || own.is_some_and(|(own, _)| own.eq_ignore_ascii_case(&table))
             || sequence::explicit(database.id, &name).is_some()
             || sequence::is_floored(database.id, &name, &table)
-            || sequence::restarted_by(database.id, &name, tx)
-            || !read.insert(table.clone())
+            || sequence::restarted_by(database.id, &name, database.transactions.top_level(tx))
         {
+            continue;
+        }
+        // Read before, by a statement that had to pass over another table.
+        if sequence::is_read(database.id, &name, &table) {
+            done.push((name, table));
+            continue;
+        }
+        if !read.insert(table.clone()) {
             continue;
         }
         // Locked only while it is read: kept to the end of the transaction,
@@ -25839,7 +26164,7 @@ async fn raise_sequences(
             // holds, and is read without a lock: raised to that, the counter
             // hands out none of them again. Marked as nothing, as above.
             for name in names {
-                if sequence::explicit(database.id, name).is_some() || sequence::restarted_by(database.id, name, tx) {
+                if sequence::explicit(database.id, name).is_some() || sequence::restarted_by(database.id, name, database.transactions.top_level(tx)) {
                     continue;
                 }
                 match crate::core::rql::sequence_catalog::implicit_floor(database, &table, name) {
@@ -25882,9 +26207,12 @@ pub(crate) async fn ready_sequence(database: &Arc<Database>, name: &str, tx: Opt
     const ALL: &str = "";
     let tx = tx.unwrap_or(crate::core::mvcc::transaction::FROZEN_TX);
     settle_restarts(database);
+    if sequence::signs() & sequence::ELSEWHERE != 0 {
+        crate::core::rql::sequence_catalog::note_drawn(database, name, tx);
+    }
     if sequence::is_floored(database.id, name, ALL)
         || sequence::explicit(database.id, name).is_some()
-        || sequence::restarted_by(database.id, name, tx)
+        || sequence::restarted_by(database.id, name, database.transactions.top_level(tx))
     {
         return Ok(());
     }
@@ -25925,7 +26253,7 @@ async fn seed_from(
         };
         if names.iter().any(|n| n.eq_ignore_ascii_case(&name))
             && !crate::core::rql::sequence::is_floored(database.id, &name, table_name)
-            && !crate::core::rql::sequence::restarted_by(database.id, &name, tx)
+            && !crate::core::rql::sequence::restarted_by(database.id, &name, database.transactions.top_level(tx))
         {
             wanted.push((name, field.clone()));
         }
@@ -25934,15 +26262,49 @@ async fn seed_from(
         return Ok(done);
     }
 
-    let schema = &table.schema.fields;
-    let fetch_fields: Vec<crate::core::row::schema::SchemaField> =
-        wanted.iter().map(|(_, f)| f.clone()).collect();
-    let fetch = crate::core::rql::join::fetch_for(&fetch_fields, schema);
-    let empty = crate::core::rql::join::fetch_for(&[], schema);
+    // One reader of the table at a time, now that its lock is held
+    // (`sequence::Reading`); what the one before read is not read again.
+    let _reading = crate::core::rql::sequence::Reading::of(database.id, table_name).await?;
+    wanted.retain(|(name, _)| {
+        let read = crate::core::rql::sequence::is_read(database.id, name, table_name);
+        if read {
+            done.push((name.clone(), table_name.to_string()));
+        }
+        !read
+    });
+    if wanted.is_empty() {
+        return Ok(done);
+    }
+    let seeded = Box::pin(seed_from_rows(database, table_name, &table, partitioned, wanted, tx)).await?;
+    for (name, table) in &seeded {
+        crate::core::rql::sequence::mark_read(database.id, name, table);
+    }
+    done.extend(seeded);
+    Ok(done)
+}
+
+/// [`seed_from`] once it is this statement's turn to read the table: the
+/// counters of the columns `wanted`, each raised to the largest value its
+/// column holds. The table is read a batch of rows at a time, keeping one
+/// number for each column (`Table::largest_counts`): gathered first, the rows
+/// took about 900 bytes each, 1.8 GB for a table of two million and that
+/// again for every session whose first insert came at the same time.
+async fn seed_from_rows(
+    database: &Arc<Database>,
+    table_name: &str,
+    table: &Arc<crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>>,
+    partitioned: Option<Arc<crate::core::partition::table::PartitionedTable>>,
+    wanted: Vec<(String, crate::core::row::schema::SchemaField)>,
+    tx: TxId,
+) -> Result<Vec<(String, String)>, String> {
+    // The columnar reads look at what `tx` itself wrote.
+    #[cfg(not(feature = "columnar"))]
+    let _ = tx;
+    let mut done: Vec<(String, String)> = Vec::new();
     #[cfg(feature = "columnar")]
     if partitioned.is_none() && table.schema.special.is_column_only() {
         for (name, field) in wanted {
-            let last = crate::core::columnar::store::largest(&table, &field, tx)
+            let last = crate::core::columnar::store::largest(table, &field, tx)
                 .await
                 .map_err(|e| format!("could not read '{}' to seed its sequences: {}", table_name, e))?
                 .unwrap_or(0)
@@ -25973,21 +26335,13 @@ async fn seed_from(
             return Ok(done);
         }
         let wanted = unseeded;
-        let fetch_fields: Vec<crate::core::row::schema::SchemaField> =
-            wanted.iter().map(|(_, f)| f.clone()).collect();
-        let fetch = crate::core::rql::join::fetch_for(&fetch_fields, schema);
-        let mut rows = Vec::new();
-        let partitions = match pt.epoch() {
-            Ok(epoch) => pt.materialized(&epoch, &crate::core::partition::Route::All).await,
-            Err(e) => Err(e),
-        }
-        .map_err(|e| format!("could not read '{}' to seed its sequences: {}", table_name, e))?;
-        #[cfg_attr(not(feature = "columnar"), allow(unused_mut))]
-        let mut in_groups: Vec<Option<i64>> = vec![None; wanted.len()];
+        let fields: Vec<crate::core::row::schema::SchemaField> = wanted.iter().map(|(_, f)| f.clone()).collect();
+        let partitions = pt.partitions_held_here().await.map_err(|e| format!("could not read '{}' to seed its sequences: {}", table_name, e))?;
+        let mut largest: Vec<Option<i64>> = vec![None; wanted.len()];
         for (pid, partition) in partitions {
             #[cfg(feature = "columnar")]
             if partition.schema.special.is_column_only() {
-                for ((_, field), most) in wanted.iter().zip(&mut in_groups) {
+                for ((_, field), most) in wanted.iter().zip(&mut largest) {
                     let held = crate::core::columnar::store::largest(&partition, field, tx).await.map_err(|e| {
                         format!("could not read partition {} of '{}' to seed its sequences: {}", pid, table_name, e)
                     })?;
@@ -25995,22 +26349,15 @@ async fn seed_from(
                 }
                 continue;
             }
-            let found = partition
-                .query_row("", &schema.to_vec(), empty.clone(), fetch.clone(), None, None)
-                .await
-                .map_err(|e| {
-                    format!(
-                        "could not read partition {} of '{}' to seed its sequences: {}",
-                        pid, table_name, e
-                    )
-                })?;
-            rows.extend(found);
+            let found = partition.largest_counts(&fields).await.map_err(|e| {
+                format!("could not read partition {} of '{}' to seed its sequences: {}", pid, table_name, e)
+            })?;
+            for (most, found) in largest.iter_mut().zip(found) {
+                *most = (*most).max(found);
+            }
         }
-        for ((name, field), in_groups) in wanted.into_iter().zip(in_groups) {
-            let last =
-                crate::core::rql::sequence::max_of_column(&rows, field.write_order, &field.db_type)
-                    .max(in_groups)
-                    .unwrap_or(0);
+        for ((name, _), largest) in wanted.into_iter().zip(largest) {
+            let last = largest.unwrap_or(0);
             crate::core::rql::sequence::seed(database.id, &name, last);
             // The counter is at or above `last` now, whoever seeded it.
             pt.track_serial(&name, last, true)
@@ -26019,12 +26366,15 @@ async fn seed_from(
         }
         return Ok(done);
     }
-    let rows = match table
-        .query_row("", &schema.to_vec(), empty, fetch, None, None)
-        .await
-    {
-        Ok(rows) => rows,
+    let fields: Vec<crate::core::row::schema::SchemaField> = wanted.iter().map(|(_, f)| f.clone()).collect();
+    let largest = match table.largest_counts(&fields).await {
+        Ok(largest) => largest,
         Err(e) => {
+            // Asked to stop: the statement ends here. Gone on, it could write
+            // a row whose id was counted from 1.
+            if let Some(reason) = crate::core::cancel::tripped() {
+                return Err(reason.eval_error().to_string());
+            }
             // Seeding at zero would hand out a key the table may already hold,
             // so the failure is reported rather than papered over. The insert
             // itself then fails on the duplicate, which names the real problem.
@@ -26043,11 +26393,8 @@ async fn seed_from(
         }
     };
 
-    for (name, field) in wanted {
-        let last =
-            crate::core::rql::sequence::max_of_column(&rows, field.write_order, &field.db_type)
-                .unwrap_or(0)
-                .max(table.serial_floor(&name).unwrap_or(0));
+    for ((name, _), largest) in wanted.into_iter().zip(largest) {
+        let last = largest.unwrap_or(0).max(table.serial_floor(&name).unwrap_or(0));
         crate::core::rql::sequence::seed(database.id, &name, last);
         done.push((name, table_name.to_string()));
     }
@@ -26077,15 +26424,34 @@ async fn seed_before_rows_go(
 pub(crate) fn settle_restarts(database: &Database) {
     crate::core::rql::sequence::settle_restarts(database.id, |tx| {
         (!database.transactions.unfinished(tx))
-            .then(|| database.transactions.outcome(tx) == crate::core::mvcc::TxOutcome::Committed)
+            // Unknown is not committed: the counter goes back up, a gap at most.
+            .then(|| database.transactions.recorded_outcome(tx).is_ok_and(|o| o == crate::core::mvcc::TxOutcome::Committed))
     });
 }
 
+/// Before an insert reads `defaults`: the sequences they read that another
+/// transaction is changing (`sequence_catalog::wait_until_free`).
+async fn free_sequences(
+    database: &Arc<Database>,
+    defaults: &[crate::core::rql::column_default::ColumnDefault],
+    tx: TxId,
+) -> Result<(), String> {
+    let names: Vec<String> = crate::core::rql::sequence::named_by(defaults).collect();
+    for name in names {
+        if crate::core::rql::sequence::row_changed_by(database.id, &name).is_some() {
+            crate::core::rql::sequence_catalog::wait_until_free(database, &name, Some(tx)).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether `schema` (table `table_name`'s) declares a serial column whose
-/// sequence this table has not raised to its floor in this process: what
-/// [`seed_sequences`] would do anything for. One pass over the defaults; no
-/// allocation for a table without a `nextval` default, which is nearly every
-/// insert.
+/// sequence this table has not raised to its floor in this process, or which
+/// another node may have moved since
+/// (`sequence_catalog::is_behind`), or which another
+/// transaction is changing: what [`seed_sequences`] would do anything for. One
+/// pass over the defaults; no allocation for a table without a `nextval`
+/// default, which is nearly every insert, and one load for one that has.
 fn has_unseeded_sequence(
     database: &Database,
     table_name: &str,
@@ -26095,14 +26461,33 @@ fn has_unseeded_sequence(
     if schema.defaults.is_empty() {
         return false;
     }
-    settle_restarts(database);
-    schema.fields.iter().filter(|f| !f.is_deleted).any(|field| {
+    use crate::core::rql::{sequence, sequence_catalog};
+    let signs = sequence::signs();
+    if signs >= sequence::CHANGED {
+        settle_restarts(database);
+    }
+    // (The apply of another node's insert takes no value: it reads no rows of
+    // sequences, and would find itself behind at each.)
+    let looks = signs != 0 && !applied_here(database, tx);
+    schema.fields.iter().filter(|f| !f.is_deleted).fold(false, |unseeded, field| {
         crate::core::rql::column_default::expression_for(&field.name, &schema.defaults)
-            .and_then(crate::core::rql::sequence::parse_nextval)
+            .and_then(sequence::parse_nextval)
             .is_some_and(|name| {
-                !crate::core::rql::sequence::is_floored(database.id, &name, table_name)
-                    && !crate::core::rql::sequence::restarted_by(database.id, &name, tx)
+                let mut moved = false;
+                if looks {
+                    let block = database.transactions.top_level(tx);
+                    if signs & sequence::ELSEWHERE != 0 {
+                        // Of every one: the insert takes a value of each next.
+                        sequence_catalog::note_drawn(database, &name, tx);
+                        moved = sequence_catalog::is_behind(database);
+                    }
+                    moved |= signs >= sequence::CHANGED && sequence::row_changed_by(database.id, &name).is_some_and(|by| by != block);
+                }
+                moved
+                    || (!sequence::is_floored(database.id, &name, table_name)
+                        && !sequence::restarted_by(database.id, &name, database.transactions.top_level(tx)))
             })
+            || unseeded
     })
 }
 
@@ -26665,7 +27050,8 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
         };
         let table = format!("\"{}\"", plan.table_name.replace('"', "\"\""));
         let probe = format!("SELECT ({value}) FROM {table}");
-        if let Err(e) = repeated::as_of_now(database, tx, Box::pin(run_subquery(&probe, database, tx))).await {
+        let read = run_over_rows_held_here(&plan.table_name, &probe, database, tx);
+        if let Err(e) = repeated::as_of_now(database, tx, Box::pin(read)).await {
             return ddl_error(e.strip_prefix("subquery failed: ").unwrap_or(&e));
         }
         // The companion gone, the column is retyped.
@@ -27113,7 +27499,7 @@ async fn text_type_change(
                 "SELECT {column} FROM {table} WHERE length({column}) {} {n} LIMIT 1",
                 if fixed { "<>" } else { ">" }
             );
-            if let Some(cell) = Box::pin(run_subquery(&probe, database, tx)).await?.first().and_then(|r| r.columns.first()) {
+            if let Some(cell) = Box::pin(run_over_rows_held_here(table_name, &probe, database, tx)).await?.first().and_then(|r| r.columns.first()) {
                 crate::core::pg_types::check_bit_length(cell.data.into_slice(), n, fixed)?;
                 // The row says one does not fit, whatever form its cell came in.
                 return Err(if fixed {
@@ -27204,7 +27590,7 @@ async fn text_type_change(
             let shrinks = !matches!(had, Some(TextTypmod::Bpchar(m) | TextTypmod::Varchar(m)) if !legacy && m != 0 && m <= n);
             if shrinks {
                 let probe = format!("SELECT 1 FROM {table_name} WHERE length(rtrim({column})) > {n} LIMIT 1");
-                if !run_subquery(&probe, database, tx).await?.is_empty() {
+                if !run_over_rows_held_here(table_name, &probe, database, tx).await?.is_empty() {
                     return Err(format!("value too long for type {}", wanted.expect("has a length").type_name()));
                 }
             }
@@ -27264,7 +27650,7 @@ async fn text_type_change(
                 }
                 let normalized = crate::core::rql::check::normalize_expression(&judged);
                 let probe = format!("SELECT 1 FROM {table_name} WHERE NOT ({normalized}) LIMIT 1");
-                if !run_subquery(&probe, database, tx).await?.is_empty() {
+                if !run_over_rows_held_here(table_name, &probe, database, tx).await?.is_empty() {
                     return Err(format!(
                         "check constraint \"{}\" of relation \"{}\" is violated by some row",
                         check.name, table_name
@@ -27538,12 +27924,12 @@ async fn foreign_keys_hold_after_retype(
         let read = |table: &str, col: &str| {
             format!("SELECT {col}::text FROM {table} WHERE {col} IS NOT NULL")
         };
-        let parents = texts(run_subquery(&read(&fk.parent_table, fk_parent_column), database, reader).await?);
+        let parents = texts(run_over_rows_held_here(&fk.parent_table, &read(&fk.parent_table, fk_parent_column), database, reader).await?);
         let mut held = std::collections::HashSet::new();
         for text in parents {
             held.insert(converted_numeric_text(&text, parent_converts.then_some(to))?.1);
         }
-        let children = texts(run_subquery(&read(&child, fk_column), database, reader).await?);
+        let children = texts(run_over_rows_held_here(&child, &read(&child, fk_column), database, reader).await?);
         for text in children {
             let (shown, key) = converted_numeric_text(&text, child_converts.then_some(to))?;
             if !held.contains(&key) {
@@ -27612,7 +27998,7 @@ async fn retype_numeric(
             let normalized = crate::core::rql::check::normalize_expression(&check.said_here(Some(database.id), &schema.fields)?);
             let judged = crate::core::rql::check::suffix_columns(&normalized, std::slice::from_ref(&field.name), &cast);
             let probe = format!("SELECT 1 FROM {table_name} WHERE NOT ({judged}) LIMIT 1");
-            match run_subquery(&probe, database, reader).await {
+            match run_over_rows_held_here(table_name, &probe, database, reader).await {
                 Ok(rows) if !rows.is_empty() => {
                     return Err(format!(
                         "check constraint \"{}\" of relation \"{}\" is violated by some row",
@@ -27722,6 +28108,7 @@ fn unique_keys_hold(
     for (key, nulls_equal) in keys {
         let mut seen = std::collections::HashSet::new();
         for version in versions.iter().filter(|v| v.xmax == crate::core::mvcc::transaction::NO_TX) {
+            crate::core::cancel::turn(crate::core::cancel::A_ROW)?;
             if !nulls_equal && key.iter().any(|c| is_null(&version.values, c)) {
                 continue;
             }
@@ -28125,6 +28512,7 @@ async fn breaks_check(
     let broken = crate::core::columnar::store::stored::each_row(&*table, &seen, &read, |rows| {
         let compiled = compile_check_cached(expression, &schema.fields)?;
         for row in rows {
+            crate::core::cancel::turn(crate::core::cancel::A_ROW)?;
             if compiled.violated(row, &schema.fields, table_name, name)? {
                 refusal = labels.as_ref().and_then(|labels| labels.refused(row));
                 return Ok(true);
@@ -28389,10 +28777,11 @@ async fn existing_rows_keep_check(
         (Some(u), false) => format!("SELECT 1 FROM {table_name} WHERE NOT ({normalized}) AND NOT ({u}) LIMIT 1"),
         _ => format!("SELECT 1 FROM {table_name} WHERE NOT ({normalized}) LIMIT 1"),
     };
-    let result = repeated::as_of_now(database, tx, Box::pin(run_subquery(&probe, database, tx))).await;
+    let read = run_over_rows_held_here(table_name, &probe, database, tx);
+    let result = repeated::as_of_now(database, tx, Box::pin(read)).await;
     if let (Ok(rows), Some(u)) = (&result, &uncertain) {
         if rows.is_empty() {
-            if let Ok(found) = run_subquery(&format!("SELECT count(*) FROM {table_name} WHERE {u}"), database, tx).await {
+            if let Ok(found) = run_over_rows_held_here(table_name, &format!("SELECT count(*) FROM {table_name} WHERE {u}"), database, tx).await {
                 let n = found
                     .first()
                     .and_then(|r| r.columns.first())
@@ -31541,7 +31930,8 @@ async fn alter_table_action(
                         "SELECT {} FROM {} WHERE {} IS NULL",
                         name, plan.table_name, name
                     );
-                    match repeated::as_of_now(database, tx, Box::pin(run_subquery(&probe, database, tx))).await {
+                    let read = run_over_rows_held_here(&plan.table_name, &probe, database, tx);
+                    match repeated::as_of_now(database, tx, Box::pin(read)).await {
                         Ok(rows) if !rows.is_empty() => {
                             return ddl_error(&format!(
                                 "column \"{}\" of relation \"{}\" contains null values",
@@ -31755,7 +32145,7 @@ async fn add_primary_key(
             continue;
         }
         let probe = format!("SELECT 1 FROM {} WHERE {} IS NULL LIMIT 1", table_name, column);
-        match run_subquery(&probe, database, tx).await {
+        match run_over_rows_held_here(table_name, &probe, database, tx).await {
             Ok(rows) if rows.is_empty() => flags.push(flag.name.clone()),
             Ok(_) => {
                 return ddl_error(&format!(
@@ -32316,16 +32706,22 @@ fn applied(database: &Database, own: TxId) {
     crate::core::shard::raft_apply::leave_apply(database.id, own);
 }
 
-/// The decision for every statement kind, in one place and without a
-/// catch-all: a kind added to [`QueryPurpose`] does not build until someone
-/// decides whether its writes reach the peers. Checked against what the
-/// executor actually records by `rasterizeddb_compat`'s `replication_capture`
-/// test, which runs one statement of each kind on a replicating pair.
-///
-/// Statements answered above the executor are decided where they run:
-/// `CREATE`/`DROP DATABASE` are local (replication is single-database, and
-/// `pgwire::handle_database_statement` says so on a replicating node), and
-/// role statements reach the executor as writes to the role catalogue.
+/// Whether `query` makes or fills a relation of the running statement's own
+/// (a CTE's, a function's rows in `FROM`): it is in memory and gone with the
+/// statement, so a read that needs one goes on when writes are refused.
+fn makes_for_itself(query: &QueryPurpose) -> bool {
+    let own = |name: &str| {
+        name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
+            || name.starts_with(crate::core::rql::catalog_views::TEMP_PREFIX)
+    };
+    match query {
+        QueryPurpose::InsertRow(row) => own(&row.table_name),
+        // As `cte::create_temporary` writes it.
+        QueryPurpose::CreateTable(sql) => sql.split_whitespace().nth(2).is_some_and(own),
+        _ => false,
+    }
+}
+
 /// Whether `tx` is applying what was committed elsewhere (a replication peer,
 /// the Raft log, the broker's stream) or is the server's own local work:
 /// the write floor never refuses those.
@@ -32344,6 +32740,16 @@ fn floor_exempt(database: &Database, tx: TxId) -> bool {
     false
 }
 
+/// The decision for every statement kind, in one place and without a
+/// catch-all: a kind added to [`QueryPurpose`] does not build until someone
+/// decides whether its writes reach the peers. Checked against what the
+/// executor actually records by `rasterizeddb_compat`'s `replication_capture`
+/// test, which runs one statement of each kind on a replicating pair.
+///
+/// Statements answered above the executor are decided where they run:
+/// `CREATE`/`DROP DATABASE` are local (replication is single-database, and
+/// `pgwire::handle_database_statement` says so on a replicating node), and
+/// role statements reach the executor as writes to the role catalogue.
 pub(crate) fn replication_of(query: &QueryPurpose) -> Replicated {
     match query {
         QueryPurpose::CreateTable(_)
@@ -32466,6 +32872,8 @@ fn window_sort_order(
         .map(|(k, _, _)| matches!(k, WindowOrderKey::Expr(e) if crate::core::rql::expr::output_is_wide(e)))
         .collect();
     let mut keyed: Vec<(Vec<Value>, usize)> = Vec::with_capacity(rows.len());
+    let mut room = crate::core::large_memory::Growth::in_engine();
+    let mut held = 0u64;
     for (k, row) in rows.iter().enumerate() {
         let mut key = Vec::with_capacity(keys.len());
         for ((part, _, _), wide) in keys.iter().zip(&wide) {
@@ -32481,10 +32889,19 @@ fn window_sort_order(
                 WindowOrderKey::Expr(expr) => crate::core::rql::expr::eval_output_planned(expr, *wide, row, schema)?,
             });
         }
+        held += 32 + key.iter().map(Value::held).sum::<u64>();
+        room.reach(held)?;
         keyed.push((key, k));
     }
     keyed.sort_by(|a, b| crate::core::rql::expr::compare_key_values(&a.0, &b.0, &directions));
     Ok(keyed.into_iter().map(|(_, k)| k).collect())
+}
+
+/// The answer of a statement that failed with `message`.
+fn failed_with(message: &str) -> Vec<u8> {
+    let mut result = vec![3u8];
+    result.extend_from_slice(message.as_bytes());
+    result
 }
 
 /// `items` reordered so position `i` holds what was at `order[i]`.
@@ -32519,10 +32936,20 @@ fn sort_rows_by_expressions(
     };
 
     let total = crate::core::row::row::count_serialized_rows(rows_bytes) as usize;
+    let mut room = crate::core::large_memory::Growth::in_engine();
+    let held_by = |key: &[crate::core::rql::expr::Value]| {
+        32 + key.iter().map(crate::core::rql::expr::Value::held).sum::<u64>()
+    };
     match cap.filter(|c| *c < total) {
         Some(cap) => {
+            // Only the best `cap` keys so far are kept, thinned out each time
+            // there are twice as many (or a few thousand: thinning costs;
+            // sooner where they are wide).
+            let twice = cap.saturating_mul(2).max(1);
+            let most = twice.max(4096);
             let mut keyed: Vec<(Vec<crate::core::rql::expr::Value>, usize)> =
-                Vec::with_capacity(total);
+                Vec::with_capacity(total.min(most));
+            let mut held = 0u64;
             let mut spans: Vec<&[u8]> = Vec::with_capacity(total);
             // A lone distance key (`ORDER BY v <-> '[…]' LIMIT k`, the exact
             // nearest-neighbour scan) is read from the buffer: decoding each
@@ -32533,13 +32960,17 @@ fn sort_rows_by_expressions(
             };
             for (index, span) in crate::core::row::row::serialized_rows(rows_bytes).enumerate() {
                 let span = span.map_err(|e| e.to_string())?;
-                match lone.and_then(|expr| crate::core::rql::expr::key_of_serialized(expr, span, schema)) {
-                    Some(key) => keyed.push((vec![key?], index)),
-                    None => {
-                        let row = Row::decode(span).map_err(|e| e.to_string())?;
-                        keyed.push((eval_keys(&row)?, index));
-                    }
+                if keyed.len() >= most || (keyed.len() >= twice && held >= crate::core::large_memory::LARGE as u64) {
+                    order_keyed_rows(&mut keyed, &directions, Some(cap));
+                    held = keyed.iter().map(|(key, _)| held_by(key)).sum();
                 }
+                let key = match lone.and_then(|expr| crate::core::rql::expr::key_of_serialized(expr, span, schema)) {
+                    Some(key) => vec![key?],
+                    None => eval_keys(&Row::decode(span).map_err(|e| e.to_string())?)?,
+                };
+                held += held_by(&key);
+                room.reach(held + 16 * total as u64)?;
+                keyed.push((key, index));
                 spans.push(span);
             }
             order_keyed_rows(&mut keyed, &directions, Some(cap));
@@ -32549,12 +32980,18 @@ fn sort_rows_by_expressions(
                 .collect()
         }
         None => {
+            // Every row decoded, and its keys.
+            let mut held = (total * std::mem::size_of::<Row>() + rows_bytes.len()) as u64;
+            room.reach(held)?;
             let mut rows =
                 crate::core::row::row::vec_into_rows(rows_bytes).map_err(|e| e.to_string())?;
             let mut keyed: Vec<(Vec<crate::core::rql::expr::Value>, usize)> =
                 Vec::with_capacity(rows.len());
             for (index, row) in rows.iter().enumerate() {
-                keyed.push((eval_keys(row)?, index));
+                let key = eval_keys(row)?;
+                held += held_by(&key);
+                room.reach(held)?;
+                keyed.push((key, index));
             }
             order_keyed_rows(&mut keyed, &directions, None);
             // Each index appears once, so every row is taken exactly once.
@@ -34282,6 +34719,7 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
         // `execute_with_context` allocated and copied a future sized for every
         // statement arm, on the per-execution path of a statement whose whole
         // dispatch is a table lookup and the scan.
+        let whole;
         let (response, met) = {
             use futures::FutureExt;
             // The blocker is read only to pace a replay, so a statement this
@@ -34289,6 +34727,7 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
             // task-local scope, which is entered and left on every poll
             // (slice B8b). A blocker noted inside it still reaches an
             // enclosing capture, as the capture would have passed it on.
+            whole = retryable || matches!(purpose, QueryPurpose::PreparedRows(_) | QueryPurpose::QueryRows(_));
             let (caught, met) = match purpose {
                 QueryPurpose::PreparedRows(prepared) => (
                     std::panic::AssertUnwindSafe(Box::pin(execute_prepared_rows(
@@ -34352,7 +34791,7 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
                     }
                 },
             };
-            (response, met)
+            (if whole && !logged_ahead { or_stopped_short(response) } else { response }, met)
         };
         let conflicted = is_retryable_conflict(&response);
 
@@ -34498,7 +34937,7 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
     // read whole — so a torn tail can lose the outcome but can never keep it
     // while losing the rows. Two syncs of one file, back to back, was what an
     // `INSERT` used to cost.
-    if let Err(e) = database.transactions.flush_deferred() {
+    if let Err(e) = database.log_committed(tx, &family) {
         error!("Could not record the transaction outcome: {}", e);
         crate::core::mvcc::owner::outlive(tx);
         database.abort_transaction(tx);
@@ -35197,20 +35636,20 @@ async fn execute_in_txn_body(query: QueryPurpose, database: Arc<Database>, tx: T
         let ledger_mark = crate::core::ledger_hooks::pending_mark(tx);
         // See `execute_with_sync`: a prepared `SELECT` skips the box sized for
         // every statement arm.
+        let whole = retryable || matches!(query, QueryPurpose::PreparedRows(_) | QueryPurpose::QueryRows(_));
+        // An unwind (`cancel::must_turn`) is the attempt's error, as it is of
+        // a statement of its own: its savepoint is to be rolled back.
         let (response, met) = match query {
             QueryPurpose::PreparedRows(prepared) => {
-                crate::core::rql::conflict_wait::capture(Box::pin(execute_prepared_rows(
-                    prepared,
-                    database.clone(),
-                    tx,
-                    SubqueryNeed::All,
-                )))
-                .await
+                let work = Box::pin(execute_prepared_rows(prepared, database.clone(), tx, SubqueryNeed::All));
+                crate::core::rql::conflict_wait::capture(crate::core::stack_limit::answered(work)).await
             }
             query => {
-                crate::core::rql::conflict_wait::capture(execute_attempt(query, database.clone(), tx)).await
+                let work = execute_attempt(query, database.clone(), tx);
+                crate::core::rql::conflict_wait::capture(crate::core::stack_limit::answered(work)).await
             }
         };
+        let response = if whole { or_stopped_short(response) } else { response };
         if in_savepoint {
             applied(&database, tx);
             // Before the wait below: nobody waits for an attempt that is over.
@@ -35823,6 +36262,10 @@ async fn insert_row_resolved(
             length: 0,
         });
 
+        // Another node's row says how far that one counted.
+        if !table.schema.defaults.is_empty() && database.replication.is_applying(tx) {
+            crate::core::rql::sequence_catalog::row_arrived(database.id, &table.schema, &insert_row);
+        }
         // A partitioned table routes the final row, defaults and
         // generated values included, to its partition, materializing
         // it on first write; the partition's own unique check is exact
@@ -36293,6 +36736,7 @@ async fn execute_with_need_inner(
                 | QueryPurpose::AddColumn(_)
         )
         && (crate::core::write_floor::disk_is_low() || !crate::core::tenant_quota::exempt_write(&query))
+        && !makes_for_itself(&query)
         && !floor_exempt(&database, tx)
     {
         return ddl_error(&crate::core::write_floor::refusal());
@@ -36308,9 +36752,17 @@ async fn execute_with_need_inner(
             QueryPurpose::CreateIndex(_) | QueryPurpose::AddColumn(_) => true,
             _ => false,
         }
+        && !makes_for_itself(&query)
         && !floor_exempt(&database, tx)
     {
         return ddl_error(&crate::core::tenant_quota::refusal(&database));
+    }
+    if depth == 0
+        && matches!(query, QueryPurpose::InsertRow(_) | QueryPurpose::UpdateRow(_) | QueryPurpose::AddColumn(_))
+        // (What goes on over the limit is not ended for it either.)
+        && !crate::core::tenant_quota::exempt_write(&query)
+    {
+        crate::core::tenant_limits::adding();
     }
     if database.replication.is_active() {
         if let Replicated::Local(why) = replication_of(&query) {
@@ -36680,7 +37132,8 @@ async fn execute_with_need_inner(
                 Ok(owned) => owned,
                 Err(e) => return ddl_error(&e),
             };
-            let response = Box::pin(execute_drop_table(sql, &database)).await;
+            let force = crate::core::rql::lexer_alter::drop_is_forced(sql);
+            let response = Box::pin(execute_drop_table(sql, &database, force || applied_here(&database, tx))).await;
             if response.first() != Some(&3) {
                 // The sequences go with the table. Without this a table dropped
                 // and recreated under the same name kept counting from where
@@ -36694,7 +37147,10 @@ async fn execute_with_need_inner(
                 if let Ok((name, _)) = crate::core::rql::lexer_alter::parse_drop_table(sql) {
                     crate::core::rql::sequence::forget_table_floors(database.id, &name);
                 }
-                note_write(&database, tx, depth, sql, None);
+                // The others drop the name whether or not it is open there
+                // (`applied_here`), and an older build does not read the word.
+                let unforced = force.then(|| unforced_drop(sql));
+                note_write(&database, tx, depth, unforced.as_deref().unwrap_or(sql), None);
             }
             response
         }
@@ -37545,27 +38001,30 @@ async fn execute_with_need_inner(
                 // VACUUM takes each table under an owner of its own and gives
                 // it back when it moves on, so it never holds every table at
                 // once.
-                let relation = match Box::pin(vacuum_lock(
-                    &database,
-                    &name,
-                    request.full,
-                    request.table_name.is_none(),
-                ))
-                .await
-                {
-                    Ok(relation) => relation,
+                let per_table = request.table_name.is_none();
+                let locked = if request.full {
+                    Box::pin(vacuum_full_lock(&database, &name, per_table))
+                        .await
+                        .map(|(relation, release, permit)| (relation, release, Some(permit)))
+                } else {
+                    Box::pin(vacuum_lock(&database, &name, false, per_table))
+                        .await
+                        .map(|(relation, release)| (relation, release, None))
+                };
+                // Dropped in this order's reverse: the permit before the lock.
+                let (relation, _released, permit) = match locked {
+                    Ok(locked) => locked,
                     Err(e) => {
                         let mut result = vec![3u8];
                         result.extend_from_slice(e.as_bytes());
                         return result;
                     }
                 };
-                let _released = relation.1;
                 // Resolved and cloned per table rather than held across the
                 // await: a DashMap reference kept over one would block anything
                 // else touching the map for as long as the vacuum runs.
                 let tables: Vec<_> =
-                    match relation.0 {
+                    match relation {
                         None => continue,
                         Some(crate::core::database::Relation::Plain(table)) => vec![table],
                         Some(crate::core::database::Relation::Partitioned(pt)) => {
@@ -37595,8 +38054,8 @@ async fn execute_with_need_inner(
                     };
 
                 for table in tables {
-                    if request.full {
-                        match table.compact().await {
+                    if let Some(permit) = &permit {
+                        match Box::pin(table.compact_permitted(permit)).await {
                             Ok(report) => {
                                 reclaimed = reclaimed
                                     .saturating_add(report.rows_bytes_freed)
@@ -37636,6 +38095,26 @@ async fn execute_with_need_inner(
                                         }
                                     }
                                 }
+                            }
+                            // The statement was asked to stop, which is
+                            // its answer whatever else it had left to do.
+                            Err(e)
+                                if e.kind() == std::io::ErrorKind::Interrupted
+                                    && crate::core::vacuum::asked_to_stop().is_some() =>
+                            {
+                                let mut result = vec![3u8];
+                                result.extend_from_slice(e.to_string().as_bytes());
+                                return result;
+                            }
+                            // One table that cannot be compacted does not
+                            // keep a bare VACUUM FULL from the others.
+                            Err(e) if request.table_name.is_none() => {
+                                error!("VACUUM FULL failed for {}: {}", name, e);
+                                crate::core::notice::push(
+                                    "WARNING",
+                                    "01000",
+                                    format!("VACUUM FULL skipped table \"{name}\": {e}"),
+                                );
                             }
                             Err(e) => {
                                 error!("VACUUM FULL failed for {}: {}", name, e);
@@ -38162,13 +38641,7 @@ async fn vacuum_targets(
     Vec<rclite::Arc<crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>>>,
 > {
     pt.check()?;
-    let epoch = pt.epoch()?;
-    Ok(pt
-        .materialized(&epoch, &crate::core::partition::Route::All)
-        .await?
-        .into_iter()
-        .map(|(_, part)| part)
-        .collect())
+    Ok(pt.all_partitions().await?.into_iter().map(|(_, part)| part).collect())
 }
 
 /// `VACUUM FULL` of one partition, `pid` of partitioned table `name`, for the
@@ -38202,17 +38675,23 @@ pub(crate) async fn compact_partition(
             kind: OwnerKind::Statement,
         },
     };
+    // Never waited for: see `vacuum_full_lock`.
+    let permit = || {
+        crate::core::vacuum::CompactionPermit::try_now().ok_or_else(|| crate::core::vacuum::FILES_BEING_COPIED.to_string())
+    };
+    drop(permit()?);
     let relation = database
         .relation_for(name, Some(_owner.owner), TableMode::AccessExclusive)
         .await?;
     let Some(crate::core::database::Relation::Partitioned(pt)) = relation else {
         return Ok(None);
     };
+    let permit = permit()?;
     pt.check().map_err(|e| e.to_string())?;
     let Some((_, part)) = pt.open_partitions_now().into_iter().find(|(p, _)| *p == pid) else {
         return Ok(None);
     };
-    part.compact().await.map(Some).map_err(|e| e.to_string())
+    part.compact_permitted(&permit).await.map(Some).map_err(|e| e.to_string())
 }
 
 /// What the partitioned `UPDATE` and `DELETE` check before they write, in
@@ -39355,7 +39834,9 @@ async fn execute_query_rows_body(
                         #[cfg(test)]
                         crate::core::processor::column_scan::note_batches_together(&chunks);
                         let mut result = vec![2u8];
-                        fold_cells(&plan, &sources, &chunks, &mut result).map(|()| result)
+                        let large = chunks.iter().map(|c| c.rows).sum::<usize>() as u64 >= PARALLEL_FOLD_MIN_ROWS;
+                        crate::core::cancel::computing(large, || fold_cells(&plan, &sources, &chunks, &mut result))
+                            .map(|()| result)
                     }
                     Err(e) => Err(e.to_string()),
                 };
@@ -39384,7 +39865,10 @@ async fn execute_query_rows_body(
             {
                 Ok(bytes) => {
                     let mut result = vec![2u8];
-                    fold_serialized(&schema, &plan, &bytes, &mut result).map(|()| result)
+                    // Some 100 bytes a row.
+                    let large = bytes.len() >= FOLD_ROWS_AWAY * 100;
+                    crate::core::cancel::computing(large, || fold_serialized(&schema, &plan, &bytes, &mut result))
+                        .map(|()| result)
                 }
                 Err(e) => Err(e.to_string()),
             };
@@ -39860,6 +40344,14 @@ async fn execute_query_rows_body(
                 // to re-encode the same bytes was wasted work.
                 let may_overfetch = predicate_needs_extra_columns && scan_overfetched;
 
+                // The room for what this statement holds from here on: the
+                // scan's rows, and what is made of them.
+                let mut held = crate::core::large_memory::Growth::in_engine();
+                let scanned_bytes = rows_bytes.capacity() as u64;
+                if let Err(e) = held.reach(scanned_bytes) {
+                    return failed_with(&e);
+                }
+
                 // Everything below that needs a row decoded. `OFFSET`
                 // is deliberately not in it: on its own it only drops
                 // rows from the front, which the length headers can do
@@ -39965,6 +40457,9 @@ async fn execute_query_rows_body(
                     if by_cells {
                         ROW_RETRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let always_trim = trim_sort_key || has_nullable;
+                        if let Err(e) = held.reach(scanned_bytes + rows_bytes.len() as u64) {
+                            return failed_with(&e);
+                        }
                         let mut out: Vec<u8> = Vec::with_capacity(rows_bytes.len());
                         let mut to_skip = offset;
                         let mut processed = 0usize;
@@ -40228,8 +40723,19 @@ async fn execute_query_rows_body(
                                 key
                             };
 
+                            // What is held beside `out`: the scan's rows, a
+                            // sort's decoded ones, the rows and keys kept.
+                            let mut grown = scanned_bytes;
+                            if let PageRows::Sorted(rows) = &source {
+                                grown += (std::mem::size_of_val(rows.as_slice())) as u64 + scanned_bytes;
+                            }
+                            // Of it, the values that wait for the windows.
+                            let mut waiting = 0u64;
                             let mut processed = 0usize;
                             loop {
+                                if let Err(e) = held.reach(grown + out.capacity() as u64) {
+                                    return failed_with(&e);
+                                }
                                 // The page is full: nothing after this
                                 // can reach the client, so it is not
                                 // decoded either.
@@ -40243,11 +40749,17 @@ async fn execute_query_rows_body(
                                 // and every task queued behind it —
                                 // other sessions' point reads — would
                                 // wait. One yield per 1024 rows.
+                                // Sooner where a row takes long.
                                 processed += 1;
-                                if processed % 1024 == 0
+                                if (processed % 1024 == 0 || crate::core::cancel::owes_way())
                                     && crate::core::processor::concurrent_processor::latency_guards_on()
                                 {
-                                    tokio::task::yield_now().await;
+                                    crate::core::cancel::give_way().await;
+                                }
+                                if let Err(e) = crate::core::cancel::turn(crate::core::cancel::A_ROW) {
+                                    let mut result = vec![3u8];
+                                    result.extend_from_slice(e.as_bytes());
+                                    return result;
                                 }
                                 let mut row = match source.next_row() {
                                     None => break,
@@ -40299,9 +40811,11 @@ async fn execute_query_rows_body(
                                             }
                                         }
                                     }
+                                    let bytes = key.len() as u64 + 64;
                                     if !seen_on.insert(key) {
                                         continue;
                                     }
+                                    grown += bytes;
                                 }
                                 // Trimming is driven by the row itself
                                 // rather than by the plan: the scan may
@@ -40444,8 +40958,13 @@ async fn execute_query_rows_body(
 
                                 // With windows the row is not whole yet:
                                 // DISTINCT is applied once they are in.
-                                if distinct && !has_windows && !seen.insert(distinct_key(&row)) {
-                                    continue;
+                                if distinct && !has_windows {
+                                    let key = distinct_key(&row);
+                                    let bytes = key.len() as u64 + 64;
+                                    if !seen.insert(key) {
+                                        continue;
+                                    }
+                                    grown += bytes;
                                 }
 
                                 if streaming {
@@ -40457,8 +40976,11 @@ async fn execute_query_rows_body(
                                     emitted += 1;
                                     continue;
                                 }
+                                grown += row.approx_bytes() as u64;
                                 kept.push(row);
                                 if has_windows && has_literals {
+                                    waiting += row_literals.iter().map(|(_, v, _)| v.len() as u64 + 64).sum::<u64>();
+                                    grown += row_literals.iter().map(|(_, v, _)| v.len() as u64 + 64).sum::<u64>();
                                     kept_literals.push(std::mem::take(&mut row_literals));
                                 }
                                 if let Some(cells) = row_key_cells {
@@ -40489,8 +41011,19 @@ async fn execute_query_rows_body(
                                     // An exact SUM/AVG that overflows
                                     // is an error, as the grouped
                                     // aggregate's is — never a NULL.
-                                    match crate::core::rql::window::assign_output(&kept, spec) {
-                                        Ok(values) => computed.push((position, spec, values)),
+                                    let assigned = crate::core::cancel::computing(kept.len() >= 1000, || {
+                                        crate::core::rql::window::assign_output(&kept, spec)
+                                    });
+                                    match assigned {
+                                        Ok(values) => {
+                                            let bytes = crate::core::rql::window::held_by(&values);
+                                            waiting += bytes;
+                                            grown += bytes;
+                                            if let Err(e) = held.reach(grown) {
+                                                return failed_with(&e);
+                                            }
+                                            computed.push((position, spec, values))
+                                        }
                                         Err(e) => {
                                             error!("Window function failed: {}", e);
                                             let mut result = vec![3u8];
@@ -40521,7 +41054,11 @@ async fn execute_query_rows_body(
                                 // value; any other is evaluated on the row as
                                 // scanned, NULL companions in it.
                                 if !window_order.is_empty() {
-                                    let order = match window_sort_order(&kept, &computed, &window_order, &slot_schema) {
+                                    let large = kept.len() >= crate::core::processor::concurrent_processor::SORT_OFF_RUNTIME_ROWS;
+                                    let sorted = crate::core::cancel::computing(large, || {
+                                        window_sort_order(&kept, &computed, &window_order, &slot_schema)
+                                    });
+                                    let order = match sorted {
                                         Ok(order) => order,
                                         Err(e) => {
                                             let mut result = vec![3u8];
@@ -40552,6 +41089,11 @@ async fn execute_query_rows_body(
                                 // and windows after, `SELECT 'x', id, sum(id)
                                 // OVER (), 'z', max(v) OVER ()` put 'z' and
                                 // the max out of place.
+                                // (Copied into the rows.)
+                                grown += waiting;
+                                if let Err(e) = held.reach(grown) {
+                                    return failed_with(&e);
+                                }
                                 let mut windows: Vec<(usize, crate::core::db_type::DbType, std::vec::IntoIter<Option<Vec<u8>>>)> = computed
                                     .into_iter()
                                     .map(|(position, spec, values)| (*position, spec.result_type(), values.into_iter()))
@@ -40660,6 +41202,9 @@ async fn execute_query_rows_body(
                                 }
                                 row.extend_serialized(&mut out);
                                 emitted += 1;
+                                if let Err(e) = held.reach(grown + out.capacity() as u64) {
+                                    return failed_with(&e);
+                                }
                             }
                             out
                             }
@@ -40675,6 +41220,13 @@ async fn execute_query_rows_body(
                     rows_bytes
                 };
 
+                // A whole result is not held twice for the byte before it.
+                if page_start == 0 {
+                    let mut result = rows_bytes;
+                    result.reserve_exact(1);
+                    result.insert(0, 2u8);
+                    return result;
+                }
                 let page = &rows_bytes[page_start..];
                 let mut final_vec = Vec::with_capacity(1 + page.len());
                 final_vec.push(2u8);

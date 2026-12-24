@@ -92,7 +92,7 @@ const FORMER_ESCAPES: &[(&str, &str, &str)] = &[
     // B5: the lookup moved to its own fn, called twice (before and under
     // the shadow's DDL latch).
     (EXEC, "resolve_shadow_column", "table_for"),
-    (EXEC, "execute_alter_table_action", "table_for"),
+    (EXEC, "alter_table_action", "table_for"),
     (EXEC, "execute_create_index", "table_for"),
     (EXEC, "execute_create_path_index", "table_for"),
     (EXEC, "execute_drop_index", "table_for"),

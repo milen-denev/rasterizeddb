@@ -152,14 +152,71 @@ returns only once its entry is applied there.
 The leader-only refusals of the sharding group (`serving`,
 `statement_barrier`) do not apply in certified mode.
 
+**With no leader.** A commit goes through the leader. While the group has
+none (one has stopped, the next is not elected yet) a COMMIT waits for one,
+up to `--raft-leader-wait-ms` (5000; 0: it fails at once), and then fails
+with `40001`: nothing was sent, so the transaction may be run again. It keeps
+its row locks while it waits; a commit from another node that writes the
+same rows dooms it (§5) and ends the wait. A commit that was sent is never
+sent again. When its leader goes away before it answers, the commit waits
+about 5 s for the entry to be applied under the next leader, and is
+reported as `08007` when it is not.
+
+**A planned stop.** A member that gets `SIGTERM` hands leadership to the
+voter whose log is furthest (not a witness; one that does not take it within
+about a second is passed over), and again if it comes back to it while its
+own sessions end. This takes one round trip where an election takes a second
+or two. When no voter can take it, the member stops all the same after 5 s
+at most, and the others elect a leader when they can. Both modes do this;
+in leader mode it happens after the last session has ended.
+
 ## 7. Sequences
 
-`nextval` on two nodes must not hand out the same value, and the sequence row
-must not be a certification hot spot. In certified mode:
-- a sequence's row is written only on the node it lives on, uncaptured;
-- each node takes values `start + (k * stride + slot) * increment`, with
-  `stride` = `--raft-seq-stride` (default 16) and `slot` = the node's
-  position among the voters.
+`nextval` on two nodes must not hand out the same value. In certified mode
+each node takes values `start + (k * stride + slot) * increment`, with
+`stride` = `--raft-seq-stride` (default 16) and `slot` = the node's position
+among the voters.
+
+The row of a `CREATE SEQUENCE` sequence says how far its values are reserved.
+It goes to every node, in leader mode too, and only ever moves on: a node
+that starts again, takes over as leader, or starts from another's snapshot
+goes on past every value handed out. When nodes write it at once, all but one
+give way (`40001`) and try again; a node that finds the row far enough by then
+has nothing to write. A sequence that every node takes values from at a high
+rate therefore costs commits through the group.
+
+A node keeps its counters in memory and reads the rows again when an entry of
+another node has written one, before the next statement. An `ALTER`, `CREATE`
+or `DROP SEQUENCE`, and a `setval` past the reservation, are then followed on
+every node. In certified mode a node goes on from about where the other one
+is, not from the end of what that one reserved; in leader mode it goes on
+after the reservation. `ALTER SEQUENCE` without `RESTART` leaves a gap in
+certified mode, since other nodes may be further than the one that runs it.
+
+`SERIAL` and identity columns have no such row. In leader mode a follower
+raises its counter to the ids of the rows it applies, so it goes on after them
+when it leads, deleted ones included. In certified mode each node counts its
+own class of values and needs nothing of the others'.
+
+The ids an open block has taken are known to nobody before it commits. In
+leader mode a block that took some, and whose node followed another leader
+that wrote ids meanwhile, is refused at `COMMIT` or `PREPARE TRANSACTION`
+(`40001`): run it again. One that is prepared already is not: `COMMIT PREPARED`
+goes through, and may then hold an id that a leader gave in between.
+
+While a transaction has changed a sequence (`CREATE`, `ALTER`, `DROP
+SEQUENCE`, `TRUNCATE … RESTART IDENTITY`), its values are that transaction's.
+Other sessions that ask for one wait for its end, within their `lock_timeout`.
+A statement that was already taking values when the change came fails
+(`40001`). The apply of another member's entries never waits here.
+
+A leader that cannot record how far a sequence got, because it has lost its
+quorum, refuses the statement that took the values (`57P03`): the next leader
+gives them to someone else.
+
+In leader mode only the leader takes values: `nextval` and `setval` on a
+follower are refused (`25006`). `last_value` read there is what the row says,
+up to 32 values further than the leader's, as on a PostgreSQL standby.
 
 There are gaps, as PostgreSQL allows, and no two nodes collide.
 
@@ -226,6 +283,33 @@ the leader:
 5. At the next start, before anything reads the directory, the old data
    moves aside and the copy moves in, two phases each redone after a crash.
    The node keeps its own `raft/` directory and `rasterizeddb.conf`.
+6. The files of ledgers and vaults are put in place next, once the node knows
+   where it keeps them (`RDB_LEDGER_DIR` or the data directory): the leader's
+   chain, audit log and acknowledged rollbacks, its vaults' keyrings and its
+   registry of encrypted columns. Keys travel wrapped, as they are stored;
+   the leader writes no copy of them, and the node writes them only where it
+   keeps its own. The key that signs anchors stays with its node.
+
+Where `RDB_LEDGER_DIR` is inside the data directory, an install leaves it.
+Inside the directory of one of the databases it cannot: the node then refuses
+the snapshot and logs why. Move the directory out.
+
+**Update every member before one gets a snapshot.** A member of 1.2.9 or older
+that takes a snapshot from a newer leader gets the rows without the keys, as
+before. After its own update, give it a new snapshot.
+
+What the node had of those files itself is not deleted. Keys only it has go
+into the leader's keyring. A chain, an audit log or a keyring that cannot be
+joined with the leader's stays beside it as `<file>.before-<unix time>`.
+
+`VAULT … PURGE SECRET` holds on every member: each destroys its copies of the
+secret's keys, those kept aside too, when it applies the purge. After an
+install, before the group starts, the node also destroys any key of a secret
+that the rows say was purged. A member of 1.2.9 or older does neither.
+
+The log does not carry keys. A vault key or an encrypted column made after the
+snapshot is on the leader that made it only, until the next snapshot. Every
+member must be able to open the vaults' key provider.
 
 A copy may hold entries past its index, and replay sorts them out exactly
 once:
@@ -261,6 +345,27 @@ node that takes writes. `/metrics` reports `rdb_raft_leader`,
 `rdb_raft_term`, `rdb_raft_commit_index`, `rdb_raft_applied_index`,
 `rdb_raft_snapshot_index` and `rdb_raft_halted`.
 
+**When a commit fails on its own node** (both modes). What may refuse a
+commit there (strict statement replication, a slot's file on a full disk) is
+asked before the entry is proposed, so a refusal is one on every member. The
+log not taking the outcome of a commit the group has accepted is tried again
+for 30 s: make room on the disk. After that, or when a sync of the log
+fails, the member halts: it serves nothing, open sessions included
+(`57P03`), and another member leads. A restart applies the entry from the
+group's log. The client is told `08007` where the failure is found in the
+commit itself: every member gets the write, so it must not be run again. A
+shard of one member has no other to lead; it needs room and a restart.
+
+Such a commit is never undone on its node: its row locks went when it
+committed in memory, and a later one may stand on its rows. It reaches the log
+with the next outcome that does, or a restart applies both from the group's
+log, in its order. An exception is a block with schema changes that fails after
+its outcome was logged: it is undone whole, and the member halts.
+
+A transaction prepared with `PREPARE TRANSACTION` is the exception: its
+place in the change streams is taken after the group's acceptance, and a
+failure there halts the member.
+
 ## 8. Configuration
 
 ```
@@ -276,6 +381,8 @@ rasterizeddb_core --location /data --raft-mode certified \
 - `--raft-fsync on|off` (default on): off skips the log's sync before a
   node acknowledges an entry (etcd's `--unsafe-no-fsync`). A commit is then
   lost only when a majority of the nodes lose power at once.
+- `--raft-leader-wait-ms N` (default 5000; 0: no wait): how long a COMMIT
+  waits for a leader while the group has none (§6).
 - `--raft-log-keep N` (default 50000; 0 never cuts the log), `--raft-witness
   ID`, `--raft-preferred-leader ID`: §7c.
 
@@ -329,9 +436,19 @@ Tests:
   - doomed: a held row loses to a foreign commit;
   - parent-child: no orphan;
   - serial: concurrent SERIAL inserts with no collision;
+  - sequence, leader-sequence: a value of a `CREATE SEQUENCE` sequence is not
+    given again after every node is killed, or by the next leader;
+  - leader-sequence-again, sequence-altered: a leader that followed for a
+    while goes on after what the one between gave out, `SERIAL` ids too; an
+    altered, new, moved or dropped sequence is so on every node;
+  - leader-block, leader-cut-off: ids of a block left open while another
+    member led, and values a leader could not record, are not kept twice;
   - restart: a node restarts and catches up, and each node in turn is
     killed while writes go on;
-  - leader mode: leader-replicates, leader-failover;
+  - planned-stop: each node in turn, the leader first, stopped with
+    `SIGTERM` and started again under load; clients of the others see no
+    error;
+  - leader mode: leader-replicates, leader-failover, leader-prepared;
   - witness-failover: primary + standby + witness, failover in about 2 s
     and handback in about 3.5 s, `/readyz` on the serving leader only;
   - leader-snapshot and certified-snapshot: a follower down while the log
@@ -345,5 +462,14 @@ Tests:
   other data node to lead.
 - Snapshot copies of databases with storage locations outside the data
   directory point those at the follower's same paths.
-- `ALTER SEQUENCE` on one node rewrites the sequence row everywhere, and a
-  restart then loads that node's reservation.
+- `setval` and a bare `nextval` of a `SERIAL` or identity column's sequence
+  are not sent to the other nodes until a row holds such a value: a leader that
+  takes over before that does not know of them. `setval` to a lower value of a
+  `CREATE SEQUENCE` sequence, or to one its reservation covers already, is
+  known only to the node it ran on: after a crash or a change of leader the
+  sequence goes on after the reservation.
+- A partition attached without a `nextval` default of its own does not raise
+  the parent's counter on a follower by the ids in its rows.
+- In certified mode an `ALTER SEQUENCE … RESTART` is not seen by a node whose
+  own reservation the restarted sequence has reached already. It goes on with
+  values of its own class from where it was, which no other node gives.

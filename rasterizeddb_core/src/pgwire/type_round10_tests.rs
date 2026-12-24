@@ -575,35 +575,22 @@ async fn a_computed_key_is_compared_as_a_number() {
     .await;
 }
 
-/// `TRUNCATE … RESTART IDENTITY` tells of a sequence it leaves as it is, also
-/// where the table was renamed since.
+/// `TRUNCATE … RESTART IDENTITY` restarts the sequences the table's columns
+/// own, also where the table was renamed since, and no other its defaults read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_sequence_that_is_not_restarted_is_told() {
-    use tokio::io::AsyncReadExt;
-    let db = db().await;
-    let mut s = session(&db);
-    for sql in [
+async fn a_renamed_tables_own_sequence_is_restarted_and_no_other() {
+    answers_once(&[
         "CREATE SEQUENCE r_id_seq",
         "CREATE SEQUENCE apart",
-        "CREATE TABLE r (id int DEFAULT nextval('r_id_seq') NOT NULL, a int DEFAULT nextval('apart'))",
+        "CREATE TABLE r (id int DEFAULT nextval('r_id_seq') NOT NULL, a int DEFAULT nextval('apart'), v int)",
         "ALTER SEQUENCE r_id_seq OWNED BY r.id",
         "ALTER TABLE r RENAME TO r2",
-    ] {
-        ok(&db, &mut s, sql).await;
-    }
-    Box::pin(super::handle_simple_query(&db, &mut s.state, &mut s.server, "TRUNCATE r2 RESTART IDENTITY")).await.unwrap();
-    let mut told = Vec::new();
-    loop {
-        let kind = s.client.read_u8().await.unwrap();
-        let mut body = vec![0u8; s.client.read_i32().await.unwrap() as usize - 4];
-        s.client.read_exact(&mut body).await.unwrap();
-        match kind {
-            b'N' | b'E' => told.push(String::from_utf8_lossy(&body).into_owned()),
-            b'Z' => break,
-            _ => {}
-        }
-    }
-    assert!(told.len() == 1 && told[0].contains("sequence \"r_id_seq\" was not restarted"), "{told:?}");
+        "INSERT INTO r2 (v) VALUES (1), (2)",
+    ], &[
+        ("TRUNCATE r2 RESTART IDENTITY", ""),
+        ("INSERT INTO r2 (v) VALUES (3) RETURNING id, a", "1|3"),
+    ])
+    .await;
 }
 
 /// A `DROP TABLE` that is refused leaves what belongs to the table.

@@ -713,7 +713,7 @@ pub fn top(compiled: &Compiled, columns: &[&Ranks], present: &[u64], within: Opt
 
 fn top_inner(compiled: &Compiled, columns: &[&Ranks], present: &[u64], within: Option<&[u64]>, cap: usize, ties: bool) -> Option<Top> {
     if compiled.mode != Mode::Keyword
-        || !compiled.parsed.phrases.is_empty()
+        || compiled.parsed.reads_text()
         || !compiled.asks_words()
         || columns.len() != compiled.columns.len()
         || columns.len() > usize::from(u8::MAX)

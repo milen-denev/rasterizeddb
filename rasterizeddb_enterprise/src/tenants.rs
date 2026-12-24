@@ -5,7 +5,7 @@
 //! CREATE TENANT acme OWNER acme_admin PASSWORD '…'
 //!        [LIMITS (connections = 50, storage = '20GB', statement_timeout = '60s')]
 //!        [FEATURES (kv = off, branching = on)];
-//! ALTER TENANT acme SET LIMITS (…);
+//! ALTER TENANT acme SET LIMITS (connections = 80, storage = default);
 //! ALTER TENANT acme SET FEATURES (kv = on, branching = default);
 //! ALTER TENANT acme SET MODE managed | customer KEY '…' …;   -- crate::privacy
 //! ALTER TENANT acme RESET PASSWORD '…' [APPROVAL '…'];
@@ -433,14 +433,14 @@ impl Directory {
         Ok(vec![format!("SELECT 'tenant {name} adopted' AS result")])
     }
 
+    /// `ALTER TENANT name SET LIMITS (…)`: the limits named are set, one that
+    /// is `default` is taken away, and the others stay, as with FEATURES.
     fn alter(&self, t: &str, words: &[&str]) -> Result<Vec<String>, String> {
         let name = ident(words[2])?;
         let at = keyword_after_name(t, words, "LIMITS")? + 6;
-        let limits = parse_limits(&t[at..])?;
         let mut tenants = self.tenants.write().unwrap();
-        if !tenants.contains_key(&name) {
-            return Err(format!("tenant \"{name}\" does not exist"));
-        }
+        let mut limits = tenants.get(&name).ok_or_else(|| format!("tenant \"{name}\" does not exist"))?.limits.clone();
+        parse_limits(&t[at..], &mut limits)?;
         // Raising a database's limits must fit too: what it reserves grows.
         Self::fits(&tenants, &name, &limits, false)?;
         let entry = tenants.get_mut(&name).expect("checked above");
@@ -579,9 +579,17 @@ impl Directory {
         )])
     }
 
+    /// `DROP TENANT [IF EXISTS] name [[WITH] (FORCE)]`. The customer's open
+    /// sessions are ended first (57P01), on every port, as `DROP DATABASE …
+    /// WITH (FORCE)` ends them: a customer that is gone has none. FORCE says
+    /// the same, and is what earlier versions needed for it.
     fn drop(&self, words: &[&str], up: &[&str]) -> Result<Vec<String>, String> {
         let if_exists = up.get(2) == Some(&"IF") && up.get(3) == Some(&"EXISTS");
-        let name = ident(words.get(if if_exists { 4 } else { 2 }).ok_or("DROP TENANT names no tenant")?)?;
+        let at = if if_exists { 4 } else { 2 };
+        let name = ident(words.get(at).ok_or("DROP TENANT names no tenant")?)?;
+        if !matches!(up.get(at + 1..).unwrap_or_default().concat().as_str(), "" | "(FORCE)" | "WITH(FORCE)") {
+            return Err("the statement is `DROP TENANT [IF EXISTS] name [WITH (FORCE)]`".to_string());
+        }
         let mut tenants = self.tenants.write().unwrap();
         let Some(record) = tenants.remove(&name) else {
             return if if_exists {
@@ -601,7 +609,7 @@ impl Directory {
         // IF EXISTS: a record whose database is gone already (one left by
         // a failure before the directory took such records back) is
         // dropped too, never put back by a DROP DATABASE that found nothing.
-        Ok(vec![format!("DROP DATABASE IF EXISTS \"{name}\"")])
+        Ok(vec![format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)")])
     }
 
     /// `RESTORE TENANT src AS dst [AT '2026-11-28T10:00:00Z' | AT LSN n | AT SNAPSHOT '…']`:
@@ -922,7 +930,7 @@ fn limits_and_features(rest: &str, usage: &str) -> Result<(TenantLimits, Overrid
     while !rest.is_empty() {
         let (clause, group, after) = clause(rest).ok_or(usage)?;
         match clause.to_ascii_uppercase().as_str() {
-            "LIMITS" => limits = parse_limits(group)?,
+            "LIMITS" => parse_limits(group, &mut limits)?,
             "FEATURES" => parse_features(group, &mut features)?,
             _ => return Err(usage.to_string()),
         }
@@ -1007,22 +1015,26 @@ fn parse_features(s: &str, o: &mut Overrides) -> Result<(), String> {
     Ok(())
 }
 
-/// `(connections = 50, storage = '20GB', statement_timeout = '60s')`.
-fn parse_limits(s: &str) -> Result<TenantLimits, String> {
+/// `(connections = 50, storage = '20GB', statement_timeout = default)` into
+/// `l`; `default` is no such limit.
+fn parse_limits(s: &str, l: &mut TenantLimits) -> Result<(), String> {
     let s = s.trim();
     let inner = s.strip_prefix('(').and_then(|s| s.strip_suffix(')')).ok_or("LIMITS takes (key = value, …)")?;
-    let mut l = TenantLimits::default();
     for part in inner.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         let (k, v) = part.split_once('=').ok_or_else(|| format!("{part:?}: write key = value"))?;
         let v = v.trim().trim_matches('\'');
+        let none = v.eq_ignore_ascii_case("default");
         match k.trim().to_ascii_lowercase().as_str() {
+            "connections" if none => l.max_connections = None,
+            "storage" if none => l.max_bytes = None,
+            "statement_timeout" if none => l.statement_timeout_ms = None,
             "connections" => l.max_connections = Some(v.parse().map_err(|_| format!("connections = {v:?}"))?),
             "storage" => l.max_bytes = Some(crate::admission::size(v)?),
             "statement_timeout" => l.statement_timeout_ms = Some(duration_ms(v)?),
             other => return Err(format!("unknown limit {other:?} (connections, storage, statement_timeout)")),
         }
     }
-    Ok(l)
+    Ok(())
 }
 
 fn duration_ms(v: &str) -> Result<u64, String> {
@@ -1140,7 +1152,7 @@ mod tests {
         assert_eq!(tenants(&d), vec!["c", "c_r"]);
         // A DROP DATABASE that failed puts the record back, limits and all.
         let sql = "DROP TENANT c";
-        assert_eq!(d.rewrite(sql).unwrap().unwrap(), vec!["DROP DATABASE IF EXISTS \"c\"".to_string()], "a record with no database goes too");
+        assert_eq!(d.rewrite(sql).unwrap().unwrap(), vec!["DROP DATABASE IF EXISTS \"c\" WITH (FORCE)".to_string()], "a record with no database goes too");
         d.finished(sql, Some(0));
         d.rewrite(sql).unwrap().unwrap();
         assert_eq!(tenants(&d), vec!["c_r"]);
@@ -1155,6 +1167,30 @@ mod tests {
         assert!(d.dropping.lock().unwrap().is_empty());
         let again = Directory::open(Some(t.path().join("tenants"))).unwrap();
         assert_eq!(tenants(&again), vec!["c_r"], "what was taken back is saved");
+    }
+
+    #[test]
+    fn a_drop_takes_force_and_nothing_else() {
+        let (_t, d) = dir();
+        let tenants = |d: &Directory| d.tenants.read().unwrap().keys().cloned().collect::<Vec<_>>();
+        for (sql, runs) in [
+            ("DROP TENANT acme WITH (FORCE)", "DROP DATABASE IF EXISTS \"acme\" WITH (FORCE)"),
+            ("drop tenant if exists acme with ( force );", "DROP DATABASE IF EXISTS \"acme\" WITH (FORCE)"),
+            ("DROP TENANT acme", "DROP DATABASE IF EXISTS \"acme\" WITH (FORCE)"),
+        ] {
+            d.rewrite("CREATE TENANT acme OWNER boss PASSWORD 'p'").unwrap().unwrap();
+            assert_eq!(d.rewrite(sql).unwrap().unwrap(), vec![runs.to_string()], "{sql}");
+            // One that fails puts the record back whatever it was asked with.
+            d.finished(sql, Some(0));
+            assert_eq!(tenants(&d), vec!["acme"], "{sql}");
+            for wrong in ["DROP TENANT acme CASCADE", "DROP TENANT acme, other", "DROP TENANT acme WITH (FORCE) now"] {
+                assert!(d.rewrite(wrong).unwrap().is_err(), "{wrong}");
+                assert_eq!(tenants(&d), vec!["acme"], "{wrong}");
+            }
+            d.rewrite(sql).unwrap().unwrap();
+            d.finished(sql, None);
+            assert!(tenants(&d).is_empty());
+        }
     }
 
     /// Records `name` as made at `time`.
@@ -1328,5 +1364,27 @@ mod tests {
         d.rewrite("CREATE TENANT limits_inc OWNER o PASSWORD 'p'").unwrap().unwrap();
         d.rewrite("ALTER TENANT limits_inc SET LIMITS (connections = 7)").unwrap().unwrap();
         assert_eq!(d.limits("limits_inc").unwrap().max_connections, Some(7));
+    }
+
+    /// Catches a change of one limit that takes the others away.
+    #[test]
+    fn alter_tenant_limits_merges_and_survives_a_reopen() {
+        let (t, d) = dir();
+        d.rewrite("CREATE TENANT acme OWNER o PASSWORD 'p' LIMITS (connections = 7, storage = '1GB')").unwrap().unwrap();
+        d.rewrite("ALTER TENANT acme SET LIMITS (statement_timeout = '5s')").unwrap().unwrap();
+        let of = |d: &Directory| {
+            let l = d.limits("acme").unwrap();
+            (l.max_connections, l.max_bytes.is_some(), l.statement_timeout_ms)
+        };
+        assert_eq!(of(&d), (Some(7), true, Some(5000)));
+        d.rewrite("ALTER TENANT acme SET LIMITS (connections = 9, storage = DEFAULT)").unwrap().unwrap();
+        assert_eq!(of(&d), (Some(9), false, Some(5000)));
+        // One that is wrong changes none of them.
+        assert!(d.rewrite("ALTER TENANT acme SET LIMITS (connections = 1, storage = 'x')").unwrap().is_err());
+        assert!(d.rewrite("ALTER TENANT acme SET LIMITS (connections = 1, rows = default)").unwrap().is_err());
+        assert!(d.rewrite("ALTER TENANT nobody SET LIMITS (connections = 1)").unwrap().is_err());
+        d.rewrite("ALTER TENANT acme SET LIMITS ()").unwrap().unwrap();
+        assert_eq!(of(&d), (Some(9), false, Some(5000)));
+        assert_eq!(of(&Directory::open(Some(t.path().join("tenants"))).unwrap()), (Some(9), false, Some(5000)));
     }
 }

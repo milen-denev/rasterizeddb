@@ -126,11 +126,13 @@ persisted bit-sliced filter checkpoint, not a B-tree.
 
 `forgotten_below` is the transaction id below which outcomes are no longer
 looked up (every row stamped below it has been proven free of aborted ids by
-vacuum's forget sweeps), and `forgetting_held_by` names the hash-partitioned
-tables that cannot be opened and therefore hold it where it was when they were
-refused: until such a table opens or is dropped the transaction status log
-grows (2 bits per transaction), and the server also logs a warning naming it
-every ten minutes. `partition_compaction_held_by` names the hash-partitioned
+vacuum's forget sweeps), and `forgetting_held_by` names the tables that are not
+open (a storage location that is missing or not confirmed, a schema that cannot
+be read, a hash-partitioned table that was refused) and therefore hold it where
+it was when they were left: until such a table opens or is dropped the
+transaction status log grows (2 bits per transaction), and the server also logs
+a warning naming it every ten minutes. A table that is lost for good is dropped
+with `DROP TABLE <name> FORCE` ([storage-pools.md](storage-pools.md#a-table-that-is-not-open)). `partition_compaction_held_by` names the hash-partitioned
 tables whose map log is not compacted because torn-tail evidence
 (`<map log>.torn`) is still beside it: their map log grows until an operator
 examines and removes that file (the server logs it once per open, at the first
@@ -401,8 +403,8 @@ a table does; `SHOW SESSIONS` is `SELECT * FROM rdb_sessions ORDER BY pid`.
 pid | protocol | database | role | application | client | state | connected_at | connected_ms | transaction_ms | statement_ms | idle_ms | statement
 ```
 
-- `protocol` is `native`, `pgwire`, `mysql` or `tds` (SQL Server), `rshard` for
-  a gateway's session on a shard and `proxied` for one a gateway forwards;
+- `protocol` is `native`, `postgres`, `mysql` or `tds` (SQL Server), and
+  `proxied` for a gateway's session on a shard;
   `client` is `address:port`, or `local` for a socket on this machine.
 - The four `_ms` columns are how long the session has been connected, in its
   open transaction, in its running statement, and idle since its last one, in
@@ -570,8 +572,13 @@ statement costs is an `Instant` and an `Arc`.
 
 ### What it costs, and what it keeps
 
-A ring of 256 statements and a map of at most 5,000 shapes, both in memory and
-both lost on restart. Per statement that is one mutex acquisition; per scan it is
+A ring of 256 statements and a map of at most 5,000 shapes, both in memory.
+Since 1.2.10 the shapes' totals are kept over a clean stop: each database's are
+written to `stats.warm` in its directory as the server ends, and the next start
+reads them, once. A crash loses them, and the ring always starts empty.
+`--stats-warm-restart off` starts the totals empty as well. The file holds
+the statements as shown here, with passwords removed, is in no backup, and
+has mode 0600. Per statement that is one mutex acquisition; per scan it is
 one relaxed atomic add per batch of ten thousand rows, which is why the counter
 is not per row and not per worker. `SET CONFIG query_stats.enabled = off` stops
 recording without forgetting what was recorded, and `SET CONFIG

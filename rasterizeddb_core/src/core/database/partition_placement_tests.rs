@@ -305,6 +305,50 @@ async fn the_reaper_clears_strays_on_every_location() {
     close(db, &d);
 }
 
+/// A copied database whose pool no longer says where its map's directory is
+/// now: the original's files are still there under the same names. They are
+/// no second copy of the ones here, which stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_that_cannot_place_a_partition_keeps_its_files() {
+    let d = dirs();
+    let db = open_pool(&d, PlacementPolicy::RoundRobin).await;
+    let uid = create(&db, "acct", 2).await;
+    let t = partitioned(&db, "acct");
+    fill(&db, &t, 0..32).await;
+    drop(t);
+    close(db, &d);
+
+    let moved = d.root.parent().unwrap().join("moved_disk");
+    std::fs::create_dir_all(&moved).unwrap();
+    for name in uid_files(&d.disk, uid) {
+        std::fs::copy(d.disk.join(&name), moved.join(&name)).unwrap();
+    }
+    let had = uid_files(&moved, uid);
+    assert!(!had.is_empty());
+    let cfg = d.root.join(crate::core::storage::POOL_FILE);
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    let (from, to) = (path_str(&d.disk), path_str(&moved));
+    std::fs::write(&cfg, text.replace(&from, &to)).unwrap();
+
+    let db = open(&d).await;
+    assert_eq!(uid_files(&moved, uid), had, "the copy's files were deleted");
+    drop(db);
+    for at in [&path_str(&d.root), &from, &to] {
+        crate::core::wal::remove_for(at);
+    }
+
+    // Told where it is, it reads them.
+    std::fs::write(&cfg, format!("{}alias\t{from}\t{to}\n", text.replace(&from, &to))).unwrap();
+    let db = open(&d).await;
+    let t = partitioned(&db, "acct");
+    assert_eq!(count(&t).await, 32);
+    drop(t);
+    drop(db);
+    for at in [&path_str(&d.root), &from, &to] {
+        crate::core::wal::remove_for(at);
+    }
+}
+
 /// A map naming a directory the pool does not (copied, restored elsewhere,
 /// or the location removed from the pool file by hand) refuses its table
 /// with the path, and the files there are left as they are.

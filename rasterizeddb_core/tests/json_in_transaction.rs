@@ -13,6 +13,8 @@
 //! transaction had written moments before — and the drop would take them. The
 //! document would come back missing, from a statement that reported success.
 
+#![recursion_limit = "256"]
+
 use rasterizeddb_core::{
     BATCH_SIZE, MAX_PERMITS_THREADS,
     core::{

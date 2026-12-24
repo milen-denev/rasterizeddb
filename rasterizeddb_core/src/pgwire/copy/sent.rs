@@ -34,7 +34,7 @@ impl<'a> Sent<'a> {
     pub(super) fn describe(&mut self, names: Vec<String>) {
         let copy = self.copy;
         self.forced =
-            names.iter().map(|n| copy.force_quote_all || copy.force_quote.iter().any(|f| f.eq_ignore_ascii_case(n))).collect();
+            names.iter().map(|n| copy.force_quote_all || copy.force_quote.iter().any(|f| crate::core::sql_scan::shown_spaces(f).eq_ignore_ascii_case(n))).collect();
         self.names = Some(names);
     }
 

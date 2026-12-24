@@ -26,13 +26,14 @@ use crate::core::database::Database;
 use crate::core::database::relation::Relation;
 use crate::core::db_type::DbType;
 use crate::core::row::schema::{SchemaField, TableSchema};
+use crate::core::sql_scan::same_stored_name;
 
 mod built_in;
 mod objects;
 mod relations;
 
 pub(crate) use built_in::{Needed, OID_BESIDE, function_named, function_oid_of, needed, operator_name, operator_oid, takes_an_oid, with_oids};
-pub(crate) use objects::{Described, ProcRow, UserTypes, trigger_definition, typed_columns, view_columns, view_columns_in};
+pub(crate) use objects::{Described, ProcRow, UserTypes, mode_word, trigger_definition, typed_columns, view_columns, view_columns_in};
 pub(crate) use relations::{information_schema_names, names as tool_relations};
 
 /// `pg_catalog`'s oid.
@@ -77,8 +78,9 @@ impl V {
     fn literal(&self) -> String {
         match self {
             V::I(n) => n.to_string(),
-            // A name stored with its spaces stood in for, as it was written.
-            V::T(s) => crate::auth::quote(&crate::core::sql_scan::shown_spaces(s)),
+            // A name stored with its spaces and punctuation stood in for, as
+            // it was written: alone, or in a definition's text.
+            V::T(s) => crate::auth::quote(&crate::core::sql_scan::shown_sql(s)),
             V::B(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
             V::A(items) => format!(
                 "'{{{}}}'",
@@ -92,7 +94,7 @@ impl V {
                 "{{{}}}",
                 items
                     .iter()
-                    .map(|i| format!("\"{}\"", i.replace('\\', "\\\\").replace('"', "\\\"")))
+                    .map(|i| format!("\"{}\"", crate::core::sql_scan::shown_sql(i).replace('\\', "\\\\").replace('"', "\\\"")))
                     .collect::<Vec<_>>()
                     .join(",")
             )),
@@ -1187,6 +1189,9 @@ pub fn regclass_oid(name: &str) -> i64 {
 }
 
 pub fn oid_of(name: &str) -> i64 {
+    // One oid for a name's two spellings: `'"a-b"'::regclass` is read
+    // without knowing how the database holds it (`Database::keeps_name`).
+    let name = crate::core::sql_scan::once_stored(name);
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in name.as_bytes() {
         hash ^= *byte as u64;
@@ -1970,13 +1975,30 @@ pub(crate) async fn build_model(
     ready_of: &(dyn Fn(&Relation) -> bool + Sync),
     sizes: &HashMap<String, (i64, i64, i64)>,
 ) -> Model {
-    let acl = if database.has_table(crate::core::rql::privileges::ACL_TABLE) {
+    let mut acl = if database.has_table(crate::core::rql::privileges::ACL_TABLE) {
         crate::core::rql::privileges::load(database, tx)
             .await
             .unwrap_or_default()
     } else {
         Vec::new()
     };
+    // A column's sequence is listed as its table's owner's, as PostgreSQL's
+    // is: the ACL has no owner for it.
+    let of_columns: Vec<crate::core::rql::privileges::AclRow> = gathered
+        .sequences
+        .iter()
+        .filter_map(|s| {
+            let owner = crate::core::rql::privileges::owner_of(&acl, s.table.as_deref()?)?;
+            crate::core::rql::privileges::owner_of(&acl, &s.name).is_none().then(|| crate::core::rql::privileges::AclRow {
+                relation: s.name.clone(),
+                grantee: owner.to_string(),
+                privilege: "OWNER".to_string(),
+                grantor: owner.to_string(),
+                grantable: false,
+            })
+        })
+        .collect();
+    acl.extend(of_columns);
     let roles = roles(database, &acl).await;
     let database_config = acl
         .iter()
@@ -2624,7 +2646,7 @@ pub fn relation_sizes(oid: Option<i64>, name: Option<&str>) -> Option<(i64, i64)
     let name = name.map(relation_argument);
     model
         .listed()
-        .find(|r| oid.is_some_and(|o| r.oid == o) || name.as_ref().is_some_and(|n| r.name.eq_ignore_ascii_case(n)))
+        .find(|r| oid.is_some_and(|o| r.oid == o) || name.as_ref().is_some_and(|n| r.name.eq_ignore_ascii_case(n) || same_stored_name(&r.name, n)))
         .map(|r| (r.bytes, r.index_bytes))
 }
 
@@ -2642,8 +2664,8 @@ fn relation_argument(text: &str) -> String {
 /// `None` when it names neither, or no model has been built.
 pub fn named_oid(name: &str) -> Option<i64> {
     let model = lookup()?;
-    let relation = model.listed().find(|r| r.name == name).map(|r| r.oid);
-    relation.or_else(|| model.listed().find_map(|r| r.indexes.iter().find(|i| i.name == name).map(|i| i.oid)))
+    let relation = model.listed().find(|r| same_stored_name(&r.name, name)).map(|r| r.oid);
+    relation.or_else(|| model.listed().find_map(|r| r.indexes.iter().find(|i| same_stored_name(&i.name, name)).map(|i| i.oid)))
 }
 
 /// `pg_database_size(db)`: the files of every relation of the current
@@ -3663,13 +3685,17 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                 // `t`, after the parameters.
                 let names: Vec<String> =
                     p.arg_names.iter().cloned().chain(p.table_columns.iter().map(|(name, _)| name.clone())).collect();
-                let (types, modes) = if p.table_columns.is_empty() {
+                let (types, modes) = if !p.arg_modes.is_empty() {
+                    let modes = p.arg_modes.chars().map(|mode| mode.to_string()).collect();
+                    (V::A(p.arg_oids.clone()), V::TA(modes))
+                } else if p.table_columns.is_empty() {
                     (V::N, V::N)
                 } else {
                     let types = p.arg_oids.iter().copied().chain(p.table_columns.iter().map(|(_, oid)| *oid)).collect();
                     let modes = p.arg_oids.iter().map(|_| "i").chain(p.table_columns.iter().map(|_| "t"));
                     (V::A(types), V::TA(modes.map(str::to_string).collect()))
                 };
+                let given = p.given_oids();
                 rows.push(vec![
                     V::I(p.oid),
                     t(&p.name),
@@ -3679,12 +3705,8 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     t(p.kind),
                     V::I(p.result_oid),
                     V::B(p.returns_set),
-                    V::I(p.arg_oids.len() as i64),
-                    t(p.arg_oids
-                        .iter()
-                        .map(i64::to_string)
-                        .collect::<Vec<_>>()
-                        .join(" ")),
+                    V::I(given.len() as i64),
+                    t(given.iter().map(i64::to_string).collect::<Vec<_>>().join(" ")),
                     t(p.volatility.to_string()),
                     t(&p.body),
                     V::B(p.definer),
@@ -4561,7 +4583,8 @@ mod tests {
     fn a_size_function_reads_a_qualified_or_quoted_name() {
         assert_eq!(relation_argument("customers"), "customers");
         assert_eq!(relation_argument("public.Customers"), "customers");
-        assert_eq!(relation_argument("a.b"), "a.b");
+        // `"a.b"` without its quotes, as it is stored: no schema `a` is known.
+        assert_eq!(relation_argument("a.b"), "a_0x2e_b");
         let stored = "Mixed Case".replace(' ', crate::core::sql_scan::SPACE_IN_NAME);
         for text in ["Mixed Case", "public.\"Mixed Case", "public\".\"Mixed Case", "\"Mixed Case\""] {
             assert_eq!(relation_argument(text), stored, "{text}");
@@ -4724,6 +4747,7 @@ mod tests {
                 arguments: "x numeric".to_string(),
                 arg_oids: vec![1700],
                 arg_names: vec!["x".to_string()],
+                arg_modes: String::new(),
                 table_columns: vec![("total".to_string(), 1700)],
                 returns_set: true,
                 language: "sql".to_string(),
@@ -4764,6 +4788,7 @@ mod tests {
                 cycle: false,
                 cache: 1,
                 last: None,
+                table: None,
             }],
             view_reads: vec![("big_orders".to_string(), vec!["orders".to_string()])],
             shared_descriptions: vec![(oid_of("shop"), 1262, "the shop".to_string())],

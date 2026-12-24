@@ -138,6 +138,154 @@ pub fn fenced_refusal(stmt: &str) -> Option<String> {
     })
 }
 
+/// Whether `stmt` changes what every shard has to hold alike: its tables,
+/// indexes, views, sequences, functions, types, triggers, policies, comments,
+/// roles, privileges and the list of reference tables. Run on one shard alone
+/// it leaves the shards different.
+///
+/// Not a `CREATE TEMPORARY …`, which is the session's. Nor `TRUNCATE`,
+/// `REFRESH`, `VACUUM`, `REINDEX` and `ANALYZE`: they are about rows, and the
+/// rows of a table that is not spread are on one shard.
+pub fn changes_schema(stmt: &str) -> bool {
+    use crate::core::sql_scan::starts_with_keyword;
+    let text = first_statement(stmt);
+    const HEADS: &[&str] = &[
+        "CREATE", "ALTER", "DROP", "COMMENT", "GRANT", "REVOKE", "REASSIGN", "IMPORT", "SECURITY", "SHARD", "SELECT", "WITH", "EXPLAIN",
+    ];
+    let Some(head) = HEADS.iter().find(|h| starts_with_keyword(text, h)) else { return false };
+    match *head {
+        // `SELECT … INTO t` is `CREATE TABLE t AS SELECT …`.
+        "SELECT" | "WITH" => crate::core::sql_scan::select_into(text).is_some_and(|made| creates_for_good(&made)),
+        "CREATE" => creates_for_good(text),
+        // (The engine has one namespace and no extensions: nothing is dropped.)
+        "DROP" => !matches!(second_word(text).as_str(), "SCHEMA" | "EXTENSION"),
+        "SECURITY" => second_word(text) == "LABEL",
+        "SHARD" => matches!(second_word(text).as_str(), "REFERENCE" | "UNREFERENCE"),
+        // One that is run (`ANALYZE`) makes its table.
+        "EXPLAIN" => {
+            let (_, rest) = explained(text);
+            !starts_with_keyword(rest, "EXPLAIN") && changes_schema(rest)
+        }
+        _ => true,
+    }
+}
+
+/// `text` from its first word on: past comments, the `;` of statements with
+/// nothing in them, and the parentheses of a query written in some, none of
+/// which a server that runs it minds.
+pub(crate) fn first_statement(text: &str) -> &str {
+    let mut text = crate::core::sql_scan::after_leading_comments(text);
+    while let Some(b';') = text.as_bytes().first() {
+        text = crate::core::sql_scan::after_leading_comments(&text[1..]);
+    }
+    if text.starts_with('(')
+        && let Some(close) = crate::core::sql_scan::matching_close(text, 0)
+    {
+        let inside = first_statement(&text[1..close]);
+        // `(SELECT 1) UNION …` is the whole of it, whose first word is that.
+        let rest = crate::core::sql_scan::after_leading_comments(&text[close + 1..]);
+        return if rest.is_empty() || rest.starts_with(';') { inside } else { text[1..].trim_start_matches(|c: char| c == '(' || c.is_whitespace()) };
+    }
+    text
+}
+
+/// Whether an `EXPLAIN` runs its statement, and that statement.
+pub(crate) fn explained(text: &str) -> (bool, &str) {
+    use crate::core::sql_scan::{after_leading_comments, starts_with_keyword};
+    let mut run = false;
+    let mut rest = after_leading_comments(&text["EXPLAIN".len()..]);
+    // (Options in parentheses, and not a query in some.)
+    if rest.starts_with('(') && !["SELECT", "WITH", "VALUES", "TABLE"].iter().any(|w| starts_with_keyword(first_statement(rest), w)) {
+        let end = rest.find(')').unwrap_or(rest.len());
+        run = crate::core::sql_scan::contains_ignore_ascii_case(&rest[..end], b"analy");
+        rest = rest.get(end + 1..).unwrap_or("");
+    }
+    loop {
+        rest = after_leading_comments(rest);
+        let Some(option) = ["ANALYZE", "ANALYSE", "VERBOSE"].iter().find(|w| starts_with_keyword(rest, w)) else { break };
+        run |= *option != "VERBOSE";
+        rest = &rest[option.len()..];
+    }
+    (run, first_statement(rest))
+}
+
+/// The word after the first of `text`, in upper case.
+fn second_word(text: &str) -> String {
+    let after = text.trim_start_matches(|c: char| c.is_ascii_alphanumeric());
+    let after = crate::core::sql_scan::after_leading_comments(after);
+    after.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or("").to_ascii_uppercase()
+}
+
+/// Whether `text`, a `CREATE`, makes something that outlives its session.
+fn creates_for_good(text: &str) -> bool {
+    let mut rest = text.trim_start_matches(|c: char| c.is_ascii_alphanumeric());
+    loop {
+        rest = crate::core::sql_scan::after_leading_comments(rest);
+        let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(rest.len());
+        let word = rest[..end].to_ascii_uppercase();
+        match word.as_str() {
+            "OR" | "REPLACE" | "LOCAL" | "GLOBAL" => rest = &rest[end..],
+            "TABLE" => return !crate::core::rql::lock_set::made_in_pg_temp(text),
+            word => return !matches!(word, "TEMP" | "TEMPORARY" | "SCHEMA" | "EXTENSION"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod changes_schema_tests {
+    use super::changes_schema;
+
+    #[test]
+    fn what_every_shard_holds_alike_is_told_from_the_sessions_own() {
+        for sql in [
+            "ALTER TABLE t DROP COLUMN c",
+            "/* v2 */ -- next\n create index i on t (a)",
+            "CREATE TABLE t (id INT)",
+            "create unlogged table t (id int)",
+            "CREATE OR REPLACE VIEW v AS SELECT 1",
+            "DROP SEQUENCE s",
+            "COMMENT ON TABLE t IS 'x'",
+            "GRANT SELECT ON t TO r",
+            "SELECT 1 AS x INTO t",
+            "WITH a AS (SELECT 1 x) SELECT * INTO t FROM a",
+            "EXPLAIN ANALYZE CREATE TABLE t AS SELECT 1",
+            "explain (analyze, costs off) create table t as select 1",
+            "SHARD REFERENCE TABLE t",
+            ";create table t (id int)",
+            "; /* c */ ;; drop table t",
+            "(SELECT 1 AS x INTO t)",
+            "( (select 1 as x into t) );",
+            "EXPLAIN ANALYZE (SELECT 1 AS x INTO t)",
+            "DROP TABLE IF EXISTS t",
+        ] {
+            assert!(changes_schema(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT 1",
+            "SELECT into_col FROM t",
+            "INSERT INTO t SELECT 1",
+            "CREATE TEMP TABLE t (id INT)",
+            "CREATE /* x */ LOCAL TEMPORARY TABLE t (id INT)",
+            "create or replace temp view v as select 1",
+            "SELECT 1 AS x INTO TEMP t",
+            "TRUNCATE t",
+            "ANALYZE t",
+            "EXPLAIN ANALYZE SELECT 1",
+            "SHARD HOST ROLE 'a' 'b'",
+            "CREATE TABLE pg_temp.t (id INT)",
+            "create table if not exists PG_TEMP.t (id int)",
+            "CREATE EXTENSION IF NOT EXISTS pgcrypto",
+            "DROP SCHEMA s",
+            "(SELECT 1) UNION (SELECT 2)",
+            "EXPLAIN (SELECT 1)",
+            ";",
+            "",
+        ] {
+            assert!(!changes_schema(sql), "{sql}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod fence_tests {
     use super::*;

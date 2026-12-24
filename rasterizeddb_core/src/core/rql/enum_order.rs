@@ -58,6 +58,12 @@ fn is_array(ty: usize) -> bool {
     ty & ARRAY != 0
 }
 
+/// The name a table lookup is asked for a session's temporary table by,
+/// before the plain one: no relation's name has a NUL in it.
+pub(crate) fn temporary(name: &str) -> String {
+    format!("\0{name}")
+}
+
 /// How deep queries and parentheses may nest before the pass gives up.
 const MAX_DEPTH: usize = 60;
 
@@ -551,6 +557,11 @@ impl<'a> Pass<'a> {
             return Some((0, hi));
         }
         let lo = match self.word(0)?.as_str() {
+            // `WITH … CREATE TABLE … AS`, as the front ends write one.
+            "with" if self.is(hi - 1, "data") && self.find(1, hi, "create", None).is_some() => {
+                hi = if self.is(hi - 2, "no") { hi - 3 } else { hi - 2 };
+                0
+            }
             "select" | "with" | "values" | "table" | "insert" | "update" | "delete" | "merge" => 0,
             "explain" => {
                 let mut i = 1;
@@ -709,6 +720,9 @@ impl<'a> Pass<'a> {
             let outputs = self.statement(from, to, &Scope { ctes: &seen, ..*scope })?;
             ctes.push((name, rename(outputs.columns(), &renamed)));
             i = to + 1;
+            if self.is(i, "create") {
+                return self.find(i, hi, "as", None).map(|at| at + 1).filter(|at| *at < hi).ok_or(Stop::Unread);
+            }
             // `SEARCH … SET x`, `CYCLE … USING y`.
             while i < hi && !self.punct(i, ',') && !self.is_query(i, hi) && !self.punct(i, '(') && !self.is(i, "table") && !self.is(i, "create") {
                 i += 1;
@@ -1538,10 +1552,14 @@ impl<'a> Pass<'a> {
         let Some(mut name) = self.ident(i) else { return (Rel { name: None, columns: None, table: None }, start) };
         i += 1;
         let mut qualified = false;
+        // `t` and `pg_temp.t` are the session's temporary table when it has
+        // one of that name; `public.t` never is.
+        let mut own = true;
         let mut in_schema = String::new();
         while self.punct(i, '.') {
             let Some(part) = self.ident(i + 1) else { break };
             in_schema = std::mem::replace(&mut name, part);
+            own = in_schema == "pg_temp";
             qualified = true;
             i += 2;
         }
@@ -1550,7 +1568,7 @@ impl<'a> Pass<'a> {
             Some((_, columns)) => columns.clone(),
             None if self.punct(i, '(') => None,
             None if self.wire && in_schema == "information_schema" => (self.table)(&format!("{in_schema}.{name}")),
-            None => (self.table)(&name),
+            None => own.then(|| (self.table)(&temporary(&name))).flatten().or_else(|| (self.table)(&name)),
         };
         let table = (self.wire && cte.is_none() && columns.is_some() && in_schema != "information_schema").then(|| name.clone());
         (Rel { name: Some(name), columns, table }, i)
@@ -3462,9 +3480,48 @@ mod tests {
     }
 
     #[test]
+    fn a_temporary_table_is_read_where_its_name_stands_alone() {
+        // A temporary `t` whose `m` is a text, and a temporary `plain` whose
+        // `m` is an enum.
+        let own = |name: &str| match name {
+            "\0t" => table("plain"),
+            "\0plain" => table("t"),
+            _ => table(name),
+        };
+        let columns = |sql: &str| columns_of(sql, &defs(), &own).unwrap().into_iter().map(|(_, ty)| ty).collect::<Vec<_>>();
+        for (sql, types) in [
+            ("SELECT m FROM t", vec![None]),
+            ("SELECT m FROM pg_temp.t", vec![None]),
+            ("SELECT m FROM public.t", vec![Some(0)]),
+            ("SELECT m FROM plain", vec![Some(0)]),
+            ("SELECT m FROM public.plain", vec![None]),
+            ("SELECT a.m, b.m FROM public.t a JOIN t b ON a.id = b.id", vec![Some(0), None]),
+            ("SELECT k FROM c", vec![Some(0)]),
+            ("WITH t AS (SELECT k AS m FROM c) SELECT m FROM t", vec![Some(0)]),
+        ] {
+            assert_eq!(columns(sql), types, "{sql}");
+        }
+        let written = |sql: &str| rewrite(sql, &defs(), &own).unwrap().is_some();
+        for (sql, by_position) in [
+            ("INSERT INTO t SELECT id, m FROM public.t WHERE m > 'ok'", true),
+            ("INSERT INTO public.t SELECT id, m FROM t WHERE m > 'ok'", false),
+            ("DELETE FROM public.t WHERE m > 'ok'", true),
+            ("DELETE FROM t WHERE m > 'ok'", false),
+            ("MERGE INTO public.t p USING t s ON p.id = s.id WHEN MATCHED AND p.m > 'ok' THEN DELETE", true),
+            ("MERGE INTO t p USING public.t s ON p.id = s.id WHEN MATCHED AND p.m > 'ok' THEN DELETE", false),
+        ] {
+            assert_eq!(written(sql), by_position, "{sql}");
+        }
+    }
+
+    #[test]
     fn a_view_gives_its_columns() {
         let got = columns_of("SELECT id, m AS z, max(k) OVER () AS y FROM t JOIN c USING (id)", &defs(), &table).unwrap();
         assert_eq!(got, vec![("id".to_string(), None), ("z".to_string(), Some(0)), ("y".to_string(), Some(0))]);
         assert_eq!(columns_of("SELECT * FROM unknown", &defs(), &table), None);
+        // A new table's, which may have its `WITH` list before it.
+        for sql in ["CREATE TABLE n AS WITH w AS (SELECT m FROM t) SELECT m FROM w WITH NO DATA", "WITH w AS (SELECT m FROM t) CREATE TABLE n AS SELECT m FROM w WITH NO DATA"] {
+            assert_eq!(columns_of(sql, &defs(), &table), Some(vec![("m".to_string(), Some(0))]), "{sql}");
+        }
     }
 }

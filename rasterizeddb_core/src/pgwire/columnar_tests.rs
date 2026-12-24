@@ -75,6 +75,34 @@ async fn failed(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
     send(db, s, sql).await.expect_err(sql)
 }
 
+/// Long texts an expression makes are charged as they are made: those only
+/// measured pass a budget a part at a time, and those kept go to files or are
+/// refused, with the session going on.
+#[tokio::test(flavor = "multi_thread")]
+async fn long_texts_are_made_in_parts_and_charged() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE few (id BIGINT NOT NULL, pad TEXT NOT NULL) USING columnar").await;
+    let values: Vec<String> = (0..1000).map(|i| format!("({i}, 'x')")).collect();
+    ok(&db, &mut s, &format!("INSERT INTO few (id, pad) VALUES {}", values.join(", "))).await;
+    ok(&db, &mut s, "SET statement_memory = '64MB'").await;
+    // 300 MB in all.
+    assert_eq!(one(&db, &mut s, "SELECT sum(length(repeat(pad, 300000))) FROM few").await, "300000000");
+    // 100 MB, of which the longest so far is kept.
+    assert_eq!(one(&db, &mut s, "SELECT length(max(repeat(pad, 100000) || id::text)) FROM few").await, "100003");
+    // An answer of 300 MB is written to a file and sent from there.
+    assert_eq!(send(&db, &mut s, "SELECT id, repeat(pad, 300000) FROM few").await, Ok(1000));
+    // What sorts or groups by them holds them.
+    for sql in [
+        "SELECT id FROM few ORDER BY repeat(pad, 300000) || id::text",
+        "SELECT count(*) FROM (SELECT repeat(pad, 300000) || id::text AS p FROM few GROUP BY 1) q",
+    ] {
+        let err = failed(&db, &mut s, sql).await;
+        assert!(err.contains("53200"), "{sql}: {err}");
+    }
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM few").await, "1000");
+}
+
 pub(super) async fn one(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
     pg_rows(db, s, sql).await[0][0].clone().unwrap_or_default()
 }
@@ -592,6 +620,7 @@ async fn on_disk(name: &str) -> (tempfile::TempDir, Arc<Database>) {
     (dir, db)
 }
 
+#[cfg(feature = "s3_backup")]
 #[tokio::test(flavor = "multi_thread")]
 async fn column_only_tables_and_partitions_live_on_an_s3_store() {
     let s3 = crate::core::backup::fake_s3::start();

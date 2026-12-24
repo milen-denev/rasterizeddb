@@ -9,6 +9,8 @@
 //! process-wide setting, and the other partition tests run under the
 //! default.
 
+#![recursion_limit = "256"]
+
 mod partition_wire;
 
 use std::time::Duration;

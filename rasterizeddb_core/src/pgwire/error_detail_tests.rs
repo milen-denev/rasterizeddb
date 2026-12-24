@@ -343,24 +343,32 @@ fn no_error_is_sent_past_the_place_that_words_it() {
     assert!(within.len() > 50, "{within:?}");
     for path in within {
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(!text.contains("send_error_response"), "{}: use fail_statement", path.display());
+        for past in ["send_error_response", "refuse_message"] {
+            assert!(!text.contains(past), "{}: use fail_statement", path.display());
+        }
     }
     let text = std::fs::read_to_string(src.join("pgwire.rs")).unwrap();
     let mut others = Vec::new();
-    for (at, call) in text.match_indices("send_error_response(") {
+    let sent = text.match_indices("send_error_response(").map(|(at, call)| (at, call, 1));
+    // (Told the session's `error_in_batch` before the stream.)
+    let refused = text.match_indices("refuse_message(").map(|(at, call)| (at, call, 2));
+    for (at, call, before) in sent.chain(refused) {
         if text[..at].ends_with("fn ") {
             continue;
         }
         let given = &text[at + call.len()..];
-        let mut given = given.splitn(3, ',').map(str::trim_start);
-        let (_, code, message) = (given.next(), given.next().unwrap_or_default(), given.next().unwrap_or_default());
+        let mut given = given.splitn(before + 2, ',').map(str::trim_start).skip(before);
+        let (code, message) = (given.next().unwrap_or_default(), given.next().unwrap_or_default());
+        // (What `refuse_message` itself was told.)
+        if code == "sqlstate" {
+            continue;
+        }
         if !code.starts_with('"') || !(message.starts_with('"') || message.starts_with("&format!(")) {
             others.push(format!("{code}, {}", message.lines().next().unwrap_or_default()));
         }
     }
-    // A bound value that is no text of its type, and a file of a savepoint's
-    // DDL that could not be put back.
-    assert_eq!(others, ["\"08P01\", &e).await?;", "\"XX000\", &e).await?;"], "use fail_statement or fail_commit");
+    // A file of a savepoint's DDL that could not be put back.
+    assert_eq!(others, ["\"XX000\", &e).await?;"], "use fail_statement or fail_commit");
 }
 
 /// A duplicate key names its table, and an index over rows that share a key

@@ -16,7 +16,10 @@ StateDirectoryMode=0700
 # A clean stop (SIGTERM) ends with a checkpoint: give it time.
 KillSignal=SIGTERM
 TimeoutStopSec=120
-Restart=on-failure
+# Always: at an update (SIGUSR2) the service passes to a new process. Should
+# that one end before systemd watches it, the unit ends with the old one's
+# clean exit, which on-failure would leave stopped. A stop stays a stop.
+Restart=always
 RestartSec=5
 # JavaScript functions run in worker processes, which the kernel ends first
 # when memory is short: that ends one statement and not the service.

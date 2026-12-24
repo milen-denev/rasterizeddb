@@ -20,7 +20,7 @@ type Fields = Vec<(String, String, Option<String>)>;
 const HELD: &str = "row";
 /// Not assigned yet, or set to NULL: its fields read NULL, and so does the
 /// whole of it, which is not the row of NULLs that a query gives.
-const NULL_ROW: &str = "null row";
+pub(super) const NULL_ROW: &str = "null row";
 
 /// The type a value described as `oid` is cast to; empty where it stays text.
 pub(super) fn type_of_oid(oid: u32) -> String {
@@ -56,7 +56,7 @@ fn fields_of(vars: &Vars, name: &str) -> Fields {
 }
 
 /// What a declared type is once the catalogue has been asked.
-enum Shape {
+pub(super) enum Shape {
     Value(String),
     Row(Vec<(String, String)>),
 }
@@ -74,7 +74,7 @@ async fn columns_of(database: &Arc<Database>, state: &mut SessionState, name: &s
     Ok(described.ok().map(|rows| rows.names.into_iter().zip(rows.types.into_iter().map(type_of_oid)).collect()))
 }
 
-async fn shape_of(database: &Arc<Database>, state: &mut SessionState, ty: &str, vars: &Vars) -> io::Result<Result<Shape, Failure>> {
+pub(super) async fn shape_of(database: &Arc<Database>, state: &mut SessionState, ty: &str, vars: &Vars) -> io::Result<Result<Shape, Failure>> {
     let no_relation = |name: &str| Ok(Err(("42P01".to_string(), format!("relation \"{name}\" does not exist"))));
     let Some((name, kind)) = ty.rsplit_once('%') else {
         // `r t`: a table's name is the type of its rows.
@@ -117,50 +117,6 @@ async fn shape_of(database: &Arc<Database>, state: &mut SessionState, ty: &str, 
     })
 }
 
-/// Puts the variables of a `DECLARE` after those in `vars`, each with its
-/// initial value.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn declare(
-    database: &Arc<Database>,
-    state: &mut SessionState,
-    ctx: &Context<'_>,
-    declarations: &[(String, String, Option<String>)],
-    new: Option<&Values>,
-    old: Option<&Values>,
-    vars: &mut Vars,
-) -> io::Result<Result<(), Failure>> {
-    for (name, ty, init) in declarations {
-        let shape = match shape_of(database, state, ty, vars).await? {
-            Ok(shape) => shape,
-            Err(e) => return Ok(Err(e)),
-        };
-        match shape {
-            Shape::Value(ty) if ty != RECORD => {
-                let value = match init {
-                    Some(expr) => match value_as(database, state, ctx, expr, &ty, new, old, vars).await? {
-                        Ok(value) => value,
-                        Err(e) => return Ok(Err(e)),
-                    },
-                    None => None,
-                };
-                vars.push((name.clone(), ty, value));
-                continue;
-            }
-            Shape::Value(ty) => vars.push((name.clone(), ty, None)),
-            Shape::Row(columns) => {
-                vars.push((name.clone(), RECORD.to_string(), Some(NULL_ROW.to_string())));
-                vars.extend(columns.into_iter().map(|(column, ty)| (format!("{name}.{column}"), ty, None)));
-            }
-        }
-        if let Some(expr) = init
-            && let Err(e) = assign_whole(database, state, ctx, name, expr, new, old, vars).await?
-        {
-            return Ok(Err(e));
-        }
-    }
-    Ok(Ok(()))
-}
-
 /// Why the declared types of `block`, a routine's body, are none: the
 /// catalogue's answer where the routine is created. `arguments` are its
 /// parameters, by name and type.
@@ -175,6 +131,7 @@ pub(in crate::pgwire) async fn unknown_type(
     }
     let mut vars: Vars = arguments.into_iter().map(|(name, ty)| (name.to_ascii_lowercase(), ty, None)).collect();
     for (name, ty, _) in &block.declarations {
+        let (ty, ..) = crate::core::rql::plpgsql_statements::plain_type(ty);
         match shape_of(database, state, ty, &vars).await? {
             Ok(Shape::Value(ty)) => vars.push((name.clone(), ty, None)),
             Ok(Shape::Row(_)) => vars.push((name.clone(), RECORD.to_string(), Some(NULL_ROW.to_string()))),
@@ -191,7 +148,7 @@ pub(super) async fn typed_value(database: &Arc<Database>, state: &mut SessionSta
             let ty = rows.types.first().copied().map(type_of_oid).unwrap_or_default();
             Ok((rows.rows.into_iter().next().and_then(|r| r.into_iter().next()).flatten(), ty))
         }
-        Err(e) => Err(failure(e)),
+        Err(e) => Err(failed(state, e)),
     })
 }
 
@@ -239,6 +196,45 @@ fn has_its_digits(ty: &str, v: &str) -> bool {
     }
 }
 
+/// What `ty` is under any of its names, without its length; `None` for one
+/// whose values are kept as they come (an enum, an array).
+fn plain(ty: &str) -> Option<&'static str> {
+    match ty.trim() {
+        "json" => Some("json"),
+        "time" | "time without time zone" => Some("time"),
+        ty if ty.starts_with("time(") && !ty.contains("with time zone") => Some("time"),
+        ty => returned_rows::known_type(ty).filter(|(_, array)| !array).map(|(name, _)| name),
+    }
+}
+
+/// Whether `v` is a whole number that a variable of type `ty` holds as it is
+/// written.
+fn is_whole(ty: &str, v: &str) -> bool {
+    v.parse::<i64>().is_ok_and(|n| {
+        n.to_string() == v
+            && match ty {
+                "smallint" => i16::try_from(n).is_ok(),
+                "integer" => i32::try_from(n).is_ok(),
+                _ => true,
+            }
+    })
+}
+
+/// Whether `v`, of type `from`, is what a variable of type `ty` holds, so no
+/// cast is needed. A text is none of a date's or a number's until the cast
+/// has read it.
+fn is_kept(ty: &str, from: &str, v: &str) -> bool {
+    let to = plain(ty);
+    match to {
+        Some("smallint" | "integer" | "bigint") => is_whole(to.unwrap_or_default(), v),
+        None => has_its_digits(ty, v),
+        Some(name) => {
+            let of = plain(from);
+            (of == to || name == "numeric" && matches!(of, Some("smallint" | "integer" | "bigint"))) && has_its_digits(ty, v)
+        }
+    }
+}
+
 /// `value`, of type `from`, as an assignment to a variable of type `ty` takes
 /// it: rounded to a whole number or to the digits `ty` has, padded to its
 /// length, and refused past it.
@@ -275,13 +271,7 @@ pub(super) async fn fit(
             Err(message) => Err(("22001".into(), message)),
         });
     }
-    let whole = matches!(ty, "integer" | "int" | "int4" | "bigint" | "int8" | "smallint" | "int2");
-    let kept = match ty {
-        _ if whole => v.parse::<i64>().is_ok(),
-        "date" => !from.starts_with("timestamp"),
-        _ => has_its_digits(ty, v),
-    };
-    if kept {
+    if is_kept(ty, from, v) {
         return Ok(Ok(value));
     }
     let from = match from {
@@ -292,10 +282,33 @@ pub(super) async fn fit(
     Ok(Box::pin(value_of(database, state, &cast)).await?)
 }
 
-/// Where the variable or field `target` names is in `vars`.
-fn place_of(vars: &Vars, target: &str) -> Result<usize, Failure> {
+/// Where the variable or field `target` names is in `vars`, when the body may
+/// set it.
+pub(super) fn place_of(vars: &Vars, target: &str) -> Result<usize, Failure> {
+    let at = found_at(vars, target)?;
+    let row = vars[at].0.split_once('.').map_or(target, |(row, _)| row);
+    let is_constant = |at: usize| plpgsql_statements::holds(vars, at, plpgsql_statements::CONSTANT);
+    if is_constant(at) || vars.iter().rposition(|(name, ty, _)| name == row && ty == RECORD).is_some_and(is_constant) {
+        return Err(constant(row.trim_matches('"')));
+    }
+    Ok(at)
+}
+
+fn constant(name: &str) -> Failure {
+    ("22005".into(), format!("variable \"{name}\" is declared CONSTANT"))
+}
+
+fn found_at(vars: &Vars, target: &str) -> Result<usize, Failure> {
     if let Some(at) = vars.iter().rposition(|(name, _, _)| name == target) {
         return Ok(at);
+    }
+    // `"My Var"`, which an assignment's target has in small letters.
+    if let Some(quoted) = target.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+        let quoted = quoted.replace("\"\"", "\"");
+        let named = |same: &dyn Fn(&str) -> bool| vars.iter().rposition(|(name, _, _)| same(name));
+        if let Some(at) = named(&|name| name == quoted).or_else(|| named(&|name| name.eq_ignore_ascii_case(&quoted))) {
+            return Ok(at);
+        }
     }
     if let Some((record, column)) = target.split_once('.')
         && is_row(vars, record.trim())
@@ -307,7 +320,7 @@ fn place_of(vars: &Vars, target: &str) -> Result<usize, Failure> {
         return vars.iter().rposition(|(name, _, _)| field(name)).ok_or_else(|| {
             match vars.iter().any(|(name, _, _)| name.starts_with(&prefix)) {
                 true => ("42703".to_string(), format!("record \"{record}\" has no field \"{column}\"")),
-                false => ("55000".to_string(), format!("record \"{record}\" is not assigned yet")),
+                false => plpgsql_statements::not_assigned(record),
             }
         });
     }
@@ -324,6 +337,30 @@ fn set(vars: &mut Vars, at: usize, value: Option<String>) {
     {
         row.2 = Some(HELD.to_string());
     }
+}
+
+/// [`set`] of a value the variable is declared to take: no NULL into one that
+/// is `NOT NULL`.
+fn put(vars: &mut Vars, at: usize, value: Option<String>) -> Result<(), Failure> {
+    if value.is_none() && plpgsql_statements::holds(vars, at, plpgsql_statements::NOT_NULL) {
+        return Err(("22004".into(), format!("null value cannot be assigned to variable \"{}\" declared NOT NULL", vars[at].0)));
+    }
+    set(vars, at, value);
+    Ok(())
+}
+
+/// Gives the variable at `at` a value of the type `from`, as its own type
+/// holds it.
+pub(super) async fn keep(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    vars: &mut Vars,
+    at: usize,
+    from: &str,
+    value: Option<String>,
+) -> io::Result<Result<(), Failure>> {
+    let ty = vars[at].1.clone();
+    Ok(fit(database, state, &ty, from, value).await?.and_then(|value| put(vars, at, value)))
 }
 
 /// `value` as `NEW` keeps it in `column`: the number of an object's name in
@@ -408,13 +445,7 @@ pub(super) async fn assign(
         Err(e) => return Ok(Err(e)),
     };
     let ty = vars[at].1.clone();
-    Ok(match value_as(database, state, ctx, expr, &ty, new.as_ref(), old, vars).await? {
-        Ok(value) => {
-            set(vars, at, value);
-            Ok(())
-        }
-        Err(e) => Err(e),
-    })
+    Ok(value_as(database, state, ctx, expr, &ty, new.as_ref(), old, vars).await?.and_then(|value| put(vars, at, value)))
 }
 
 /// `a[1] := expr`, `js['k'] := expr`: an element of a variable, of a row's
@@ -472,10 +503,7 @@ async fn assign_element(
     };
     Ok(match (place, column) {
         (None, Some(column)) => set_new(ctx, new, column, made),
-        (Some(at), _) => {
-            set(vars, at, made);
-            Ok(())
-        }
+        (Some(at), _) => put(vars, at, made),
         (None, None) => Ok(()),
     })
 }
@@ -548,7 +576,7 @@ pub(super) async fn row_value(
     };
     let found = match Box::pin(query_as_caller(database, state, &format!("SELECT {text}"), &[])).await? {
         Ok(found) => found,
-        Err(e) => return Ok(Err(failure(e))),
+        Err(e) => return Ok(Err(failed(state, e))),
     };
     let values = found.rows.into_iter().next().unwrap_or_default();
     let typed = found.types.into_iter().map(type_of_oid).chain(std::iter::repeat(String::new()));
@@ -567,15 +595,36 @@ async fn assign_whole(
     old: Option<&Values>,
     vars: &mut Vars,
 ) -> io::Result<Result<(), Failure>> {
+    if let Err(e) = settable_row(vars, target) {
+        return Ok(Err(e));
+    }
     match row_value(database, state, ctx, expr, new, old, vars).await? {
+        Ok(None) if is_not_null(vars, target) => {
+            Ok(Err(("22004".into(), format!("null value cannot be assigned to variable \"{target}\" declared NOT NULL"))))
+        }
         Ok(row) => fill(database, state, vars, target, row).await,
         Err(e) => Ok(Err(e)),
     }
 }
 
+/// Refuses to give the row variable `target` another row when it is
+/// `CONSTANT`.
+fn settable_row(vars: &Vars, target: &str) -> Result<(), Failure> {
+    let at = vars.iter().rposition(|(name, _, _)| name == target);
+    match at.is_some_and(|at| plpgsql_statements::holds(vars, at, plpgsql_statements::CONSTANT)) {
+        true => Err(constant(target)),
+        false => Ok(()),
+    }
+}
+
+fn is_not_null(vars: &Vars, target: &str) -> bool {
+    let at = vars.iter().rposition(|(name, _, _)| name == target);
+    at.is_some_and(|at| plpgsql_statements::holds(vars, at, plpgsql_statements::NOT_NULL))
+}
+
 /// Puts `row` into the row variable `target`: by position into the columns
 /// of one of a table's shape, NULL in those past its end.
-async fn fill(
+pub(super) async fn fill(
     database: &Arc<Database>,
     state: &mut SessionState,
     vars: &mut Vars,
@@ -636,6 +685,9 @@ pub(super) async fn place_row(
     if let [target] = targets
         && is_row(vars, target)
     {
+        if let Err(e) = settable_row(vars, target) {
+            return Ok(Err(e));
+        }
         if !vars.iter().rev().any(|(name, ty, value)| name == target && ty == RECORD && value.is_some()) {
             return Ok(assign_row(database, vars, targets, names, types, row));
         }
@@ -665,10 +717,8 @@ pub(super) async fn place_row(
             return Ok(Err(("42601".into(), format!("record variable \"{target}\" cannot be part of a multiple-item INTO list"))));
         }
         let from = types.get(n).copied().map(type_of_oid).unwrap_or_default();
-        let ty = vars[at].1.clone();
-        match fit(database, state, &ty, &from, value).await? {
-            Ok(value) => set(vars, at, value),
-            Err(e) => return Ok(Err(e)),
+        if let Err(e) = keep(database, state, vars, at, &from, value).await? {
+            return Ok(Err(e));
         }
     }
     Ok(Ok(()))
@@ -679,10 +729,11 @@ pub(super) async fn place_row(
 pub(super) fn one_row(rows: Vec<Vec<Option<String>>>, query: &str, strict: bool) -> Result<Option<Vec<Option<String>>>, Failure> {
     let writes = || ["INSERT", "UPDATE", "DELETE", "MERGE"].iter().any(|w| first_word(query).eq_ignore_ascii_case(w));
     if rows.len() > 1 && (strict || writes()) {
-        return Err(("P0003".into(), "query returned more than one row".into()));
+        let hint = "Make sure the query returns a single row, or use LIMIT 1.";
+        return Err(plpgsql_statements::refused("P0003", "query returned more than one row", Some(hint)));
     }
     if rows.is_empty() && strict {
-        return Err(("P0002".into(), "query returned no rows".into()));
+        return Err(plpgsql_statements::refused("P0002", "query returned no rows", None));
     }
     Ok(rows.into_iter().next())
 }
@@ -772,7 +823,7 @@ pub(super) async fn dynamic(
         // Computed whether or not the text reads them.
         let given = match Box::pin(query_as_caller(database, state, &format!("SELECT {text}"), &[])).await? {
             Ok(rows) => rows,
-            Err(e) => return Ok(Err(failure(e))),
+            Err(e) => return Ok(Err(failed(state, e))),
         };
         let types = given.types.into_iter().map(type_of_oid).chain(std::iter::repeat(String::new()));
         let values: Vec<String> =
@@ -946,7 +997,7 @@ pub(super) fn names_a_column(text: &str, at: usize, end: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{has_its_digits, is_value, names_a_column, with_values};
+    use super::{has_its_digits, is_kept, is_value, names_a_column, with_values};
 
     #[test]
     fn a_column_written_is_no_variable() {
@@ -997,6 +1048,24 @@ mod tests {
         assert_eq!(with_values("SELECT $1, '$1', $2 -- $9", &values).unwrap(), "SELECT 1, '$1', 'b' -- $9");
         assert_eq!(with_values("SELECT $$ $1 $$, $12", &values).unwrap_err().0, "42P02");
         assert_eq!(with_values("SELECT $0", &values).unwrap_err().0, "42P02");
+    }
+
+    #[test]
+    fn a_value_is_cast_unless_it_is_what_the_variable_holds() {
+        for (ty, from, v) in [
+            ("int", "bigint", "5"), ("integer", "text", "5"), ("numeric", "integer", "5"), ("double precision", "double precision", "0.5"),
+            ("timestamp with time zone", "timestamptz", "2026-01-01 10:00:00+00"), ("mood", "text", "sad"), ("json", "json", "{ }"),
+            ("numeric(5,2)", "numeric", "1.25"),
+        ] {
+            assert!(is_kept(ty, from, v), "{ty} of {from}");
+        }
+        for (ty, from, v) in [
+            ("integer", "bigint", "3000000000"), ("smallint", "integer", "40000"), ("integer", "text", "007"), ("integer", "numeric", "3.7"),
+            ("numeric", "text", "abc"), ("date", "text", "today"), ("date", "timestamp", "2026-01-01 10:00:00"), ("boolean", "text", "yes"),
+            ("jsonb", "text", "{ }"), ("time", "text", "9:00"), ("numeric(5,2)", "numeric", "1.239"), ("timestamp", "timestamptz", "2026-01-01 10:00:00+00"),
+        ] {
+            assert!(!is_kept(ty, from, v), "{ty} of {from}");
+        }
     }
 
     #[test]

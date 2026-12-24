@@ -71,6 +71,44 @@ impl Digest {
     }
 }
 
+/// The CRC-32C of `a` followed by `b`, from `crc32c(a)`, `crc32c(b)` and
+/// `b`'s length: for bytes whose beginning is known only after the rest was
+/// hashed. Appending `n` zero bytes to a message is a linear map of its
+/// checksum over GF(2); this applies it for `len_b`, by its binary digits.
+pub fn combine(crc_a: u32, crc_b: u32, mut len_b: u64) -> u32 {
+    /// The polynomial, reflected.
+    const POLY: u32 = 0x82F6_3B78;
+    fn times(m: &[u32; 32], mut v: u32) -> u32 {
+        let mut out = 0;
+        let mut i = 0;
+        while v != 0 {
+            if v & 1 != 0 {
+                out ^= m[i];
+            }
+            v >>= 1;
+            i += 1;
+        }
+        out
+    }
+    fn squared(m: &[u32; 32]) -> [u32; 32] {
+        std::array::from_fn(|i| times(m, m[i]))
+    }
+    // One zero bit, then two, four and eight: one zero byte.
+    let bit: [u32; 32] = std::array::from_fn(|i| if i == 0 { POLY } else { 1 << (i - 1) });
+    let mut zeros = squared(&squared(&squared(&bit)));
+    let mut crc = crc_a;
+    while len_b != 0 {
+        if len_b & 1 != 0 {
+            crc = times(&zeros, crc);
+        }
+        len_b >>= 1;
+        if len_b != 0 {
+            zeros = squared(&zeros);
+        }
+    }
+    crc ^ crc_b
+}
+
 /// CRC-32C's reflected state over `bytes`, by the `crc32` instruction.
 ///
 /// # Safety
@@ -100,6 +138,23 @@ mod tests {
         assert_eq!(crc32c(b"123456789"), 0xE306_9283);
         assert_eq!(crc32c(b""), 0);
         assert_eq!(crc32c(&[0u8; 32]), 0x8A91_36AA);
+    }
+
+    /// Two parts' checksums give the whole's, at every cut and over lengths
+    /// that use many of the length's digits.
+    #[test]
+    fn two_checksums_combine_into_the_wholes() {
+        let mut rng = fastrand::Rng::with_seed(0xc0b1);
+        let data: Vec<u8> = (0..200_000).map(|_| rng.u8(..)).collect();
+        for len in [0usize, 1, 2, 12, 13, 255, 256, 4_097, 65_535, 200_000] {
+            let whole = crc32c(&data[..len]);
+            for cut in [0, 1, 12, len / 2, len.saturating_sub(1), len] {
+                if cut <= len {
+                    let (a, b) = data[..len].split_at(cut);
+                    assert_eq!(combine(crc32c(a), crc32c(b), b.len() as u64), whole, "{len} cut at {cut}");
+                }
+            }
+        }
     }
 
     /// The instruction and the table are one function: every length to 300

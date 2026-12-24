@@ -397,7 +397,7 @@ pub(super) fn columns_in(database: &crate::core::database::Database, name: &str)
 }
 
 /// A plain or quoted name, nothing else.
-fn plain_name(n: &str) -> bool {
+pub(super) fn plain_name(n: &str) -> bool {
     (n.len() >= 2 && n.starts_with('"') && n.ends_with('"'))
         || (!n.is_empty() && n.bytes().all(is_identifier_byte) && !n.as_bytes()[0].is_ascii_digit())
 }

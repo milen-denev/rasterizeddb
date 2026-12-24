@@ -2,10 +2,10 @@
 //! AS IDENTITY`: the rows there are get their numbers, and the column's
 //! sequence goes on after them.
 //!
-//! The rows are numbered by a sequence of the column's name, made for it and
-//! gone again at the end: the sequence of a `SERIAL` or identity column is no
-//! object of its own here (`rql::sequence`), and goes on above the largest
-//! value of its column.
+//! The rows are numbered by a sequence of the column's name. A `SERIAL`
+//! column owns it from then on, as after `OWNED BY`. An identity column's is
+//! gone again at the end: its sequence is no object of its own here
+//! (`rql::sequence`), and goes on above the largest value of its column.
 
 use super::view_statements::{run_ddl_as_caller, run_internal, run_internal_ddl};
 use super::*;
@@ -220,7 +220,7 @@ where
 {
     // The table is its owner's to alter: asked of the statement as written,
     // for what it is made of is run as the engine's own.
-    if let Some((code, message)) = privilege_statements::check(database, state, stmt).await {
+    if let Some((code, message)) = Box::pin(privilege_statements::rewritten_ddl_refusal(database, state, stmt)).await {
         return fail_statement(state, stream, code, &message).await;
     }
     if let Some((code, message)) = Box::pin(policy_paths::called_refusal(database, state, stmt)).await {
@@ -359,11 +359,20 @@ async fn add(
     repeated: bool,
     made: &mut Vec<String>,
 ) -> io::Result<Result<(), Failure>> {
-    let name = sequence::sequence_name(table, &column.column);
+    let base = sequence::sequence_name(table, &column.column);
+    let mut name = base.clone();
     let tx = state.current_tx();
-    if sequence_statements::relation_taken(database, &name, tx).await
+    let mut tries = 0u32;
+    while sequence_statements::relation_taken(database, &name, tx).await
         || sequence_catalog::implicit_sequences(database).iter().any(|(taken, _, _)| *taken == name)
     {
+        if column.identity.is_none() {
+            // The next free name, as PostgreSQL takes: one that is there is
+            // somebody's.
+            tries += 1;
+            name = format!("{base}{tries}");
+            continue;
+        }
         return Ok(Err(refuse(
             "0A000",
             format!(
@@ -373,6 +382,22 @@ async fn add(
             ),
         )));
     }
+    // On a table spread over shards each counts in its own values, as for such
+    // a column made with the table: from 1 on every shard, two of them would
+    // give out the same.
+    let mut range = String::new();
+    if database.partitioned_table(table).is_some() && !database.held_whole() {
+        let kind = match column.kind {
+            "smallint" => DbType::I16,
+            "bigint" => DbType::I64,
+            _ => DbType::I32,
+        };
+        match sequence::shard_serial_range(&kind) {
+            Ok(None) => {}
+            Ok(Some((first, last))) => range = format!(" MINVALUE {first} MAXVALUE {last}"),
+            Err(e) => return Ok(Err(refuse(sqlstate_for(&e), e))),
+        }
+    }
     // What an earlier column of the name counted.
     sequence::forget(database.id, std::slice::from_ref(&name));
     let quoted = quote_ident(&column.column);
@@ -380,25 +405,17 @@ async fn add(
     let rest = if column.rest.is_empty() { String::new() } else { format!(" {}", column.rest) };
     let add_plain = alter(format!("ADD COLUMN {quoted} {} NOT NULL{rest}", column.kind));
     let add_filled = alter(format!("ADD COLUMN {quoted} {} NOT NULL DEFAULT nextval('{}'){rest}", column.kind, name.replace('\'', "''")));
-    let make = format!("CREATE SEQUENCE {}", quote_ident(&name));
+    let make = format!("CREATE SEQUENCE {}{range}", quote_ident(&name));
     let own = column.identity.map(|kind| {
         let kind = if kind == IdentityKind::Always { "ALWAYS" } else { "BY DEFAULT" };
         alter(format!("ALTER COLUMN {quoted} ADD GENERATED {kind} AS IDENTITY"))
     });
     // An empty table of several nodes: nothing to number, and the statements
-    // each node runs again say all there is (the sequence of a SERIAL stays
-    // an object of its own then).
-    if repeated {
-        let statements = match own {
-            Some(own) => vec![add_plain, own],
-            None => vec![make, add_filled],
-        };
-        for (at, sql) in statements.iter().enumerate() {
+    // each node runs again say all there is.
+    if repeated && let Some(own) = &own {
+        for sql in [&add_plain, own] {
             if let Err(e) = run_internal_ddl(database, state, sql).await? {
                 return Ok(Err(refuse(sqlstate_for(&e), e)));
-            }
-            if at == 0 && column.identity.is_none() {
-                made.push(name.clone());
             }
         }
         return Ok(Ok(()));
@@ -412,13 +429,22 @@ async fn add(
     if let Err(e) = run_internal_ddl(database, state, &add_filled).await? {
         return Ok(Err(refuse(sqlstate_for(&e), e)));
     }
-    if own.is_some()
-        && let Err(e) = run_internal_ddl(database, state, &alter(format!("ALTER COLUMN {quoted} DROP DEFAULT"))).await?
-    {
+    let Some(own) = own else {
+        // The column's own: `TRUNCATE … RESTART IDENTITY` restarts it, and it
+        // goes with the column and the table.
+        let owned_by = format!("{table}.{}", column.column);
+        if let Err(e) = Box::pin(sequence_catalog::set_owned_by(database, &name, &owned_by, tx)).await {
+            return Ok(Err(refuse(sqlstate_for(&e), e)));
+        }
+        // A sequence with no owner is nobody's to call.
+        Box::pin(privilege_statements::own_with_table(database, state, &name, table)).await;
+        return Ok(Ok(()));
+    };
+    if let Err(e) = run_internal_ddl(database, state, &alter(format!("ALTER COLUMN {quoted} DROP DEFAULT"))).await? {
         return Ok(Err(refuse(sqlstate_for(&e), e)));
     }
-    // The rows have their numbers. Without the sequence the default counts
-    // as every SERIAL column's does, above the largest value there is.
+    // The rows have their numbers. Without the sequence the column counts
+    // above the largest value there is.
     if let Err(e) = sequence_catalog::remove(database, &name, tx).await {
         return Ok(Err(refuse(sqlstate_for(&e), e)));
     }
@@ -428,9 +454,7 @@ async fn add(
     }
     sequence::forget_explicit(database.id, &name);
     sequence::forget(database.id, std::slice::from_ref(&name));
-    if let Some(own) = own
-        && let Err(e) = run_internal_ddl(database, state, &own).await?
-    {
+    if let Err(e) = run_internal_ddl(database, state, &own).await? {
         return Ok(Err(refuse(sqlstate_for(&e), e)));
     }
     Ok(Ok(()))

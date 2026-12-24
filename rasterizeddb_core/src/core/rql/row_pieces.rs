@@ -158,13 +158,13 @@ impl HeldRows {
 
     /// [`Self::of_answer`] with the rows that were handed over before it.
     pub(crate) fn of_filed(filed: Option<FiledRows>, answer: Vec<u8>) -> Result<Self, String> {
-        let mut held = HeldRows { filed, rows: Held::Answer { bytes: answer, at: 1 }, room: Growth::default() };
+        let mut held = HeldRows { filed, rows: Held::Answer { bytes: answer, at: 1 }, room: Growth::in_engine() };
         held.reach(0)?;
         Ok(held)
     }
 
     pub(crate) fn of_rows(rows: Vec<Row>) -> Self {
-        HeldRows { filed: None, rows: Held::Rows { rows, at: 0 }, room: Growth::default() }
+        HeldRows { filed: None, rows: Held::Rows { rows, at: 0 }, room: Growth::in_engine() }
     }
 
     /// Asked with the bytes the statement holds beside the rows, before they

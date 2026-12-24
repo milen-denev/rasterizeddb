@@ -19,6 +19,8 @@
 //! UPDATE … FROM / DELETE … USING) since S19, and row locks and a
 //! partitioned target of UPDATE … FROM / DELETE … USING since phase 3 P3.
 
+#![recursion_limit = "256"]
+
 mod partition_wire;
 
 use std::path::Path;

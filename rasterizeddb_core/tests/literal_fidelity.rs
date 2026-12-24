@@ -5,6 +5,8 @@
 //! found by importing a real PostgreSQL database, where the values are not the
 //! well-behaved ones a hand-written test tends to use.
 
+#![recursion_limit = "256"]
+
 use rasterizeddb_core::core::database::Database;
 use rasterizeddb_core::core::row::row::{Row, vec_into_rows};
 use rasterizeddb_core::core::rql::executor::execute;

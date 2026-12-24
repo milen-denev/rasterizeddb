@@ -42,6 +42,8 @@
 //! fixed ones), `PART_TWIN_OPS` the statements per seed (default 300). The
 //! seed is in every failure message.
 
+#![recursion_limit = "256"]
+
 mod partition_wire;
 
 use std::collections::{BTreeMap, BTreeSet};

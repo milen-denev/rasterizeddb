@@ -14,12 +14,17 @@ User=rasterizeddb
 Group=rasterizeddb
 EnvironmentFile=/etc/rasterizeddb/shard.env
 ExecStart=/usr/local/lib/rasterizeddb-cloud/shard.sh
-Restart=on-failure
+# Always: at an update (SIGUSR2) the service passes to a new process. Should
+# that one end before systemd watches it, the unit ends with the old one's
+# clean exit, which on-failure would leave stopped. A stop stays a stop.
+Restart=always
 RestartSec=2
 # JavaScript functions run in worker processes, which the kernel ends first
 # when memory is short: that ends one statement and not the service.
 OOMPolicy=continue
-# A stop lets sessions finish and the log reach its last checkpoint.
+# A stop lets sessions finish and the log reach its last checkpoint. The
+# server keeps its whole stop below this (--stop-deadline-secs, 50, since
+# 1.2.10): what is killed here is replayed at the next start.
 KillSignal=SIGTERM
 TimeoutStopSec=60
 LimitNOFILE=1048576

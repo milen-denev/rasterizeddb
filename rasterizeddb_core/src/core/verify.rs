@@ -519,6 +519,66 @@ mod tests {
         peer.stop_replication();
     }
 
+    /// A repair writes at the position it read from the row's pointer, so it
+    /// waits for a compaction, which may give that position to another row,
+    /// and a compaction waits for it; one on a retired table is refused.
+    ///
+    /// Mutation: `repair_row` without the compaction gate finishes while the
+    /// gate is held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repair_and_a_compaction_take_turns() {
+        use crate::core::row::table::table_checksums::RepairOutcome;
+        let dir = tempfile::tempdir().unwrap();
+        let rows = dir.path().join("ck.db");
+        {
+            let db = checksummed(dir.path()).await;
+            run(&db, "CREATE TABLE ck (id INT PRIMARY KEY, s TEXT)").await;
+            run(&db, "INSERT INTO ck (id, s) VALUES (1, 'gone'), (2, 'needle-in-the-row'), (3, 'third')").await;
+            let wal = crate::core::wal::wal_for(&dir.path().to_string_lossy()).expect("a log");
+            assert!(matches!(wal.checkpoint(), Ok(true)));
+            db.stop_replication();
+        }
+        let _ = crate::core::wal::remove_for(&dir.path().to_string_lossy());
+        let whole = std::fs::read(&rows).unwrap();
+        let mut bytes = whole.clone();
+        let at = bytes.windows(6).position(|w| w == b"needle").expect("the value is in the rows file");
+        bytes[at] ^= 0x20;
+        std::fs::write(&rows, &bytes).unwrap();
+        let db = checksummed(dir.path()).await;
+
+        let reports = db.scrub_table("ck", &mut crate::core::scrub::Pacer::new(0)).await.expect("scrubbed");
+        let (label, report) = &reports[0];
+        assert_eq!(report.damaged.len(), 1, "{report:?}");
+        let damaged = report.damaged[0];
+        let copy = whole[damaged.position as usize..][..damaged.length as usize].to_vec();
+        let table = db.scrub_target("ck", label).await.expect("the table");
+
+        // As a compaction moving rows holds it.
+        let compacting = table.compaction_gate.clone().write_owned().await;
+        let repair = {
+            let (table, copy) = (table.clone(), copy.clone());
+            tokio::spawn(async move { table.repair_row(damaged, &[copy]).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!repair.is_finished(), "a row was repaired while rows were being moved");
+        assert_eq!(std::fs::read(&rows).unwrap(), bytes, "a repair wrote while rows were being moved");
+        drop(compacting);
+        let done = tokio::time::timeout(std::time::Duration::from_secs(30), repair).await.expect("the repair hung");
+        assert_eq!(done.unwrap(), Ok(RepairOutcome::Repaired));
+
+        // Moved by a compaction since it was found: left alone.
+        run(&db, "DELETE FROM ck WHERE id = 1").await;
+        run(&db, "VACUUM FULL ck").await;
+        let table = db.scrub_target("ck", label).await.expect("the table");
+        let before = std::fs::read(&rows).unwrap();
+        assert_eq!(table.repair_row(damaged, &[copy.clone()]).await, Ok(RepairOutcome::NothingToDo));
+        assert_eq!(std::fs::read(&rows).unwrap(), before);
+
+        table.retire().await;
+        assert!(table.repair_row(damaged, &[copy]).await.is_err(), "a retired table was written to");
+        db.stop_replication();
+    }
+
     /// The background scrub reads every row of every table: a damaged row of
     /// a checksummed table is counted, and a table without checksums is still
     /// read whole (its rows counted unchecked), at the paced rate.

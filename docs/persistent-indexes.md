@@ -1005,7 +1005,8 @@ join every `VacuumService`; stop replication and follower apply; let
 rule selects, in parallel
 up to the device's bandwidth and with no token bucket, ordered by rebuild cost
 saved per byte written (rows × indexes ÷ snapshot bytes), under
-`index_snapshot.shutdown_deadline` (default 120 s), which includes any
+`index_snapshot.shutdown_deadline` (default 120 s, and never past the server's
+`--stop-deadline-secs`, 50, for the whole stop), which includes any
 `seal_timeout` waits. That deadline must stay
 below the unit's `TimeoutStopSec`; `deploy.sh` should set it to the deadline
 plus 60 s, a change for that script's owner. Whatever the deadline leaves is
@@ -1052,6 +1053,52 @@ victim exists, and counts that in `rdb_index_snapshot_skipped_evict_total`, a
 v2-trigger signal (§16). Otherwise memory pressure would turn cheap reopens
 into rebuilds just as the system churns.
 
+
+**Several at once (1.2.10).** A server stops every one of its databases
+first (what a clean stop records, replication, then vacuum, backfills and
+idle watchers everywhere) and then seals all their file sets together
+(`index_checkpoint::seal_stopped`), each as a task of its own, the most
+rebuild saved per snapshot byte first. `index_store::seal_queue` admits them
+by two counts: at most `index_snapshot.parallel_seals` at once (0, the
+default, is four per core within 2 and 16; 1 is one after another), and at
+most a quarter of the memory free below the server's limit held together, by
+each table's estimate (`Table::seal_cost`); a table estimated over the whole
+budget runs alone. One that fails is logged and stops no other. At the
+deadline the seals still running are cancelled and given 2 s. The final
+checkpoint then works on up to 8 logs at once and leaves out a log that holds
+no record.
+
+
+**Written as a stream (1.2.10).** Steps 5 and 6 above no longer build the
+snapshot in memory first: `index_store::snapshot_file` writes each section
+into `.ixs.tmp` as its index is read out, 256 KiB at a time, and fills in
+afterwards what is known only then: a section's entry count, and the header,
+whose length follows from the number of sections. The footer covers the
+header, so the file is read back once, from the page cache, before the
+fdatasync. The bytes and the format version are the same as before, so an
+older release reads the file. What a seal holds is the filter's image, a hash
+index's keys while they are sorted, and one piece. A key/value table's
+snapshot is one value in its store and is still built whole.
+
+**A short tail (1.2.10).** A stop asks each changed file set first whether
+its last snapshot still stands (`index_store::seal::kept_base`): the word is
+`Dirty`, this instance loaded or published the snapshot, nothing was revoked,
+the marker log ends in the `CLEAN` a crash delta would extend, the files only
+grew since, and `.ixs` is the file that `CLEAN` names, with a section for
+every index. When at most 10,000 slots were added after it, and at most one in
+a hundred of the table's, the stop writes the staged rows out, makes the
+outcomes durable as a seal does, and leaves the snapshot as it is. The next
+open loads it and indexes the added slots from their rows, the same proof and
+the same code as after a crash, which 1.2.9 has too. The table is then not
+vouched and is sealed at its next clean point. Never for a key/value table,
+whose snapshot names the exact state of its files. `index_snapshot.delta_stop`
+(on) turns it off: a stop then writes every changed table's snapshot.
+
+An overwrite of a row in place unlinks the snapshot, so one integer `UPDATE`
+is enough to lose it. The prepare before a restart (`prepare.rs`,
+[zero-downtime.md](zero-downtime.md) "Preparing a restart") therefore writes
+the snapshots while the server serves and holds overwrites in place back until
+the stop; an update writes a new row version meanwhile.
 
 **As built (B13).** Seal and publish write FILTER-only snapshots; nothing
 loads them yet (B14). `index_store::seal` is the sequence, over a
@@ -1103,7 +1150,8 @@ instance's shared handles).
   admission, and a session whose read then fails while its server is ending
   terminates; nothing is raced on the statement path, which an earlier
   version paid ~0.7% for), then `shutdown::seal_all` runs per database
-  `Database::seal_for_shutdown`: replication off, every instance quiesced
+  `Database::seal_for_shutdown` (since 1.2.10 all databases together, see
+  "Several at once"): replication off, every instance quiesced
   (vacuum, the filter loop, the watcher and the providers' landing stopped,
   vacuum joined), then a mandatory seal of every file set, up to the core
   count at once, the most rebuild saved per snapshot byte first, under

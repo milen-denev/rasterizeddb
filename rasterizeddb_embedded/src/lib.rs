@@ -474,6 +474,14 @@ impl Builder {
         self
     }
 
+    /// Keeps the key/value store over a clean stop and the next start, once
+    /// (`--kv-warm-restart`, default off). After a crash the store is empty.
+    /// Does nothing beside [`Builder::kv_persist`].
+    pub fn kv_warm_restart(mut self, on: bool) -> Self {
+        self.settings.kv_warm_restart = Some(on);
+        self
+    }
+
     /// Time between two periodic saves under [`Builder::kv_persist`]
     /// (`--kv-save-interval-secs`); at least one second.
     pub fn kv_save_interval(mut self, interval: Duration) -> Self {

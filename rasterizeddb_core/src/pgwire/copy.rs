@@ -23,10 +23,12 @@ use super::policy_paths::Unheld;
 use super::trigger_exec::wire_onward_as_caller;
 use super::view_statements::run_resolved as run_internal;
 use super::{
-    SessionState, fail_statement, read_frame_body, send_command_complete,
+    SessionState, fail_statement, read_frame_len, read_message_body, send_command_complete,
     send_message, sqlstate_for,
 };
+use crate::core::cancel;
 use crate::core::database::Database;
+use crate::core::large_memory::{Growth, LARGE};
 
 #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
 mod bulk;
@@ -605,6 +607,34 @@ fn without_cr(line: &[u8]) -> &[u8] {
     }
 }
 
+/// How many rows one look at the data makes at most, and of how many
+/// fields: a line end and a delimiter are one byte each, and what is made of
+/// them is many times that.
+#[derive(Clone, Copy)]
+struct Most {
+    rows: usize,
+    fields: usize,
+    /// The first row is the header, which is not held to the columns.
+    header: bool,
+}
+
+impl Most {
+    /// For a caller whose data is a block already.
+    #[cfg_attr(not(all(feature = "columnar", not(feature = "enable_long_row"))), allow(dead_code))]
+    const ALL: Most = Most { rows: usize::MAX, fields: usize::MAX, header: false };
+    /// The fields a header may have.
+    const HEADER_FIELDS: usize = 16 << 10;
+
+    /// Asked when the row after `rows` others has `fields` of them.
+    #[inline]
+    fn takes(&self, rows: usize, fields: usize) -> Result<(), Refusal> {
+        if fields <= self.fields || (self.header && rows == 0 && fields <= Self::HEADER_FIELDS) {
+            return Ok(());
+        }
+        Err(refuse("22P04", "extra data after last expected column"))
+    }
+}
+
 /// The complete text-format rows at the start of `buf` (each its fields,
 /// NULL as `None`), and the bytes they took; `\.` ends the data. `ends` is
 /// given where each row ends in `buf`.
@@ -612,11 +642,12 @@ fn text_rows(
     buf: &[u8],
     copy: &Copy,
     at_end: bool,
+    most: Most,
     ends: &mut Vec<usize>,
 ) -> Result<(Vec<Vec<Option<String>>>, usize, bool), Refusal> {
     let mut rows = Vec::new();
     let mut at = 0usize;
-    loop {
+    while rows.len() < most.rows {
         let line_end = match text_line_end(&buf[at..]) {
             Some(p) => at + p,
             None if at_end && at < buf.len() => buf.len(),
@@ -627,7 +658,7 @@ fn text_rows(
         if line == b"\\." {
             return Ok((rows, buf.len(), true));
         }
-        rows.push(text_row(line, copy)?);
+        rows.push(text_row(line, copy, most, rows.len())?);
         at = next;
         ends.push(at);
         if at >= buf.len() {
@@ -637,8 +668,9 @@ fn text_rows(
     Ok((rows, at, false))
 }
 
-/// The fields of one text-format line, given without its line end.
-fn text_row(line: &[u8], copy: &Copy) -> Result<Vec<Option<String>>, Refusal> {
+/// The fields of one text-format line, given without its line end; `row`
+/// others were read before it ([`Most::takes`]).
+fn text_row(line: &[u8], copy: &Copy, most: Most, row: usize) -> Result<Vec<Option<String>>, Refusal> {
     let mut fields = Vec::new();
     let mut raw: Vec<u8> = Vec::new();
     let mut i = 0usize;
@@ -658,6 +690,7 @@ fn text_row(line: &[u8], copy: &Copy) -> Result<Vec<Option<String>>, Refusal> {
             } else {
                 push(&mut raw, &mut fields)?;
             }
+            most.takes(row, fields.len())?;
             written.clear();
             i += 1;
             continue;
@@ -720,11 +753,12 @@ fn csv_rows(
     buf: &[u8],
     copy: &Copy,
     at_end: bool,
+    most: Most,
     ends: &mut Vec<usize>,
 ) -> Result<(Vec<Vec<Option<String>>>, usize, bool), Refusal> {
     let mut rows = Vec::new();
     let mut at = 0usize;
-    'records: while at < buf.len() {
+    'records: while at < buf.len() && rows.len() < most.rows {
         let mut fields: Vec<Option<String>> = Vec::new();
         let mut i = at;
         let mut field: Vec<u8> = Vec::new();
@@ -781,6 +815,8 @@ fn csv_rows(
             }
             if b == copy.delimiter {
                 fields.push(csv_field(std::mem::take(&mut field), quoted, copy)?);
+                // One more follows.
+                most.takes(rows.len(), fields.len() + 1)?;
                 quoted = false;
                 i += 1;
                 continue;
@@ -831,6 +867,7 @@ const BINARY_SIGNATURE: &[u8] = b"PGCOPY\n\xff\r\n\0";
 fn binary_rows(
     buf: &[u8],
     header_read: &mut bool,
+    most: Most,
 ) -> Result<(Vec<Vec<Option<Vec<u8>>>>, usize, bool), Refusal> {
     let mut at = 0usize;
     if !*header_read {
@@ -854,7 +891,7 @@ fn binary_rows(
     }
     let mut rows = Vec::new();
     loop {
-        if buf.len() < at + 2 {
+        if buf.len() < at + 2 || rows.len() >= most.rows {
             return Ok((rows, at, false));
         }
         let count = i16::from_be_bytes([buf[at], buf[at + 1]]);
@@ -933,6 +970,136 @@ fn target_columns(
 
 /// Rows written per INSERT.
 const BATCH: usize = 500;
+/// Rows read out of the data at once.
+const ROWS_AT_ONCE: usize = 8 * BATCH;
+/// PostgreSQL's longest line of a COPY, and what it says of a longer one.
+const LONGEST_LINE: usize = (1 << 30) - 1;
+const LINE_TOO_LONG: &str = "a line of the COPY's data is longer than 1 GB";
+/// How often a COPY looks whether it must stop, while it waits for data and
+/// while data goes on arriving.
+const LOOK: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The data of a COPY that was sent and is not written yet.
+#[derive(Default)]
+struct Incoming {
+    buf: Vec<u8>,
+    /// The memory it takes, asked for ahead of it as it grows.
+    held: Growth,
+    /// What the last look for whole rows left.
+    rest: usize,
+    looked: Option<std::time::Instant>,
+}
+
+impl Incoming {
+    /// A buffer up to this size is not asked for.
+    fn uncounted() -> usize {
+        if crate::core::policy_hooks::installed() { LARGE } else { 32 << 20 }
+    }
+
+    /// Notes in `failure` that the statement must stop, if it must.
+    fn look(&mut self, failure: &mut Option<Refusal>) {
+        let now = std::time::Instant::now();
+        if failure.is_some() || self.looked.is_some_and(|at| now.duration_since(at) < LOOK) {
+            return;
+        }
+        self.looked = Some(now);
+        if let Err(e) = cancel::go_on() {
+            *failure = Some((sqlstate_for(&e), e));
+        }
+    }
+
+    /// The tag of the client's next message.
+    async fn tag<S>(&mut self, stream: &mut S, failure: &mut Option<Refusal>) -> io::Result<u8>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let mut tag = [0u8; 1];
+        // One byte is read or it is not: a wait given up loses nothing.
+        loop {
+            let read = tokio::time::timeout(LOOK, tokio::io::AsyncReadExt::read_exact(stream, &mut tag)).await;
+            self.look(failure);
+            if let Ok(read) = read {
+                read?;
+                return Ok(tag[0]);
+            }
+            if failure.is_some() {
+                self.let_go();
+            }
+        }
+    }
+
+    /// Reads the `len` bytes of a CopyData message behind what is here; away,
+    /// when they are not to be kept or the COPY has failed.
+    async fn data<S>(&mut self, stream: &mut S, len: usize, keep: bool, failure: &mut Option<Refusal>) -> io::Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        const PIECE: usize = 64 << 10;
+        let mut left = len;
+        while left > 0 {
+            let piece = left.min(PIECE);
+            if keep
+                && failure.is_none()
+                && let Err(e) = self.make_place(piece)
+            {
+                *failure = Some(e);
+            }
+            if !keep || failure.is_some() {
+                self.buf.clear();
+                self.buf.reserve(piece);
+            }
+            let mut limited = tokio::io::AsyncReadExt::take(&mut *stream, piece as u64);
+            match tokio::time::timeout(LOOK, tokio::io::AsyncReadExt::read_buf(&mut limited, &mut self.buf)).await {
+                Ok(Ok(0)) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(Ok(n)) => left -= n.min(left),
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {}
+            }
+            self.look(failure);
+        }
+        if !keep || failure.is_some() {
+            self.buf.clear();
+        }
+        Ok(())
+    }
+
+    fn make_place(&mut self, more: usize) -> Result<(), Refusal> {
+        let need = self.buf.len() + more;
+        if need <= self.buf.capacity() {
+            return Ok(());
+        }
+        if need <= Self::uncounted() {
+            self.buf.reserve(more);
+            return Ok(());
+        }
+        let to = need.max(self.buf.capacity() + self.buf.capacity() / 4);
+        // The bytes, and the fields read out of them.
+        let takes = 2 * to as u64;
+        self.held.reach(takes).map_err(|e| (sqlstate_for(&e), e))?;
+        self.buf.reserve_exact(to - self.buf.len());
+        Ok(())
+    }
+
+    /// Whether to look for whole rows now. A long line is not looked over
+    /// again for every piece of it that arrives.
+    fn due(&self, done: bool) -> bool {
+        done || self.rest < (64 << 10) || self.buf.len() >= self.rest + self.rest / 2
+    }
+
+    /// What a look for whole rows left is noted; the error when it is a line
+    /// longer than any may be.
+    fn left(&mut self) -> Result<(), Refusal> {
+        self.rest = self.buf.len();
+        if self.rest > LONGEST_LINE { Err(refuse("54000", LINE_TOO_LONG)) } else { Ok(()) }
+    }
+
+    /// The COPY has failed: nothing is kept.
+    fn let_go(&mut self) {
+        self.buf = Vec::new();
+        self.held = Growth::default();
+        self.rest = 0;
+    }
+}
 
 /// `COPY … FROM STDIN`.
 async fn copy_from<S>(
@@ -1041,7 +1208,7 @@ where
     }
     let over = over.as_ref();
     let rows = Box::pin(async {
-        let rows = Box::pin(copy_rows(database, &mut *state, stream, copy, &columns, &insert_head, &real, copied, unheld.as_ref(), failure));
+        let rows = Box::pin(copy_rows(database, &mut *state, stream, copy, &columns, &insert_head, &real, copied, unheld.as_ref(), own_block, failure));
         let Some(over) = over else { return rows.await };
         let (written, mut failure) = over.within(rows).await?;
         if failure.is_none() && let Err((code, message)) = over.end(database, &mut *state).await? {
@@ -1080,8 +1247,13 @@ where
     }
     // A columnar table's committed rows frozen into row groups now, so the
     // load is read column by column at once (`core::columnar::store`).
-    if failure.is_none() && state.transaction.is_none() && !into_view {
-        settle(database, &real).await;
+    // In an implicit block, once that has committed (`close_implicit_block`).
+    if failure.is_none() && !into_view {
+        if state.transaction.is_none() {
+            settle(database, &real).await;
+        } else if state.transaction.as_ref().is_some_and(|t| t.implicit) && !state.copied.contains(&real) {
+            state.copied.push(real);
+        }
     }
     Ok(match failure {
         None => Ok(written),
@@ -1090,7 +1262,7 @@ where
 }
 
 /// What was loaded into `table`, if it is columnar, written into row groups.
-async fn settle(database: &Arc<Database>, table: &str) {
+pub(super) async fn settle(database: &Arc<Database>, table: &str) {
     #[cfg(feature = "columnar")]
     {
         let mut names = vec![table.to_string()];
@@ -1137,7 +1309,21 @@ fn reads_as(from: i64, to: i64) -> bool {
 /// the query's rows are written as a COPY's are. `None` when the statement
 /// is not one, or says something a COPY cannot.
 #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
-pub(super) async fn insert_select<S>(
+pub(super) fn insert_select<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+) -> super::OnTheHeap<impl std::future::Future<Output = io::Result<Option<()>>>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    Box::pin(run_insert_select(database, state, stream, stmt))
+}
+
+/// [`insert_select`]'s work.
+#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+async fn run_insert_select<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
     stream: &mut S,
@@ -1280,6 +1466,7 @@ async fn select_into(
         columns,
         head,
         pending: Vec::new(),
+        pending_bytes: 0,
         written: 0,
         header_skipped: true,
         binary_header: false,
@@ -1297,7 +1484,7 @@ async fn select_into(
     let mut buf: Vec<u8> = Vec::new();
     loop {
         // The first rows by statement; then as much as a COPY gathers.
-        let wanted = if lane.is_some() { bulk::GATHER } else { 64 << 10 };
+        let wanted = lane.as_ref().map_or(64 << 10, bulk::Lane::gather);
         while buf.len() < wanted {
             let message = match wire.next() {
                 Ok(Some(message)) => message,
@@ -1314,6 +1501,10 @@ async fn select_into(
                 }
             }
             buf.push(b'\n');
+        }
+        // No statement asks between two blocks of the lane.
+        if let Err(e) = cancel::step().await {
+            return Ok(Err((sqlstate_for(e.as_str()), e.as_str().to_string())));
         }
         let done = wire.left() == 0;
         let ran = match &mut lane {
@@ -1360,12 +1551,14 @@ async fn copy_rows<S>(
     table: &str,
     copied: Option<super::trigger_exec::Copied>,
     unheld: Option<&Unheld>,
+    own_block: bool,
     mut failure: Option<Refusal>,
 ) -> io::Result<(u64, Option<Refusal>)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut buf: Vec<u8> = Vec::new();
+    let mut incoming = Incoming::default();
+    let mut undone = false;
     // As the client wrote it.
     let shown = state.temp_tables.iter().find(|t| t.real == table).map_or_else(|| table.to_string(), |t| t.name.clone());
     let mut writer = Writer {
@@ -1373,6 +1566,7 @@ where
         columns,
         head: insert_head,
         pending: Vec::new(),
+        pending_bytes: 0,
         written: 0,
         header_skipped: !copy.header,
         binary_header: false,
@@ -1385,24 +1579,39 @@ where
         kept: place::Kept::default(),
         place: None,
     };
-    // The lane of a large load into a columnar table, asked for once, when
-    // the first rows are in.
+    // The lane of a large load, asked for once, when the first rows are in.
     #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
     let mut lane: Option<bulk::Lane> = None;
     #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
     let mut lane_asked = false;
     loop {
-        // The client's messages, to its CopyDone or CopyFail.
-        let mut tag = [0u8; 1];
-        tokio::io::AsyncReadExt::read_exact(stream, &mut tag).await?;
-        let payload = read_frame_body(stream, tag[0]).await?;
-        let done = match tag[0] {
-            b'd' => {
-                if failure.is_none() && !writer.ended {
-                    buf.extend_from_slice(&payload);
-                }
-                false
+        // Failed: the client may go on sending for as long as it likes, and
+        // neither memory nor locks are kept for it meanwhile.
+        if failure.is_some() && !undone {
+            undone = true;
+            incoming.let_go();
+            writer.pending = Vec::new();
+            writer.copied = None;
+            #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+            {
+                lane = None;
             }
+            if own_block && state.transaction.is_some() {
+                let _ = Box::pin(super::end_own_block(database, state, false)).await;
+            }
+            super::abort_implicit_block(state).await;
+        }
+        // The client's messages, to its CopyDone or CopyFail.
+        let tag = incoming.tag(stream, &mut failure).await?;
+        let len = read_frame_len(stream, tag).await?;
+        let payload = if tag == b'd' {
+            incoming.data(stream, len, !writer.ended, &mut failure).await?;
+            Vec::new()
+        } else {
+            read_message_body(stream, len).await?
+        };
+        let done = match tag {
+            b'd' => false,
             b'c' => true,
             b'f' => {
                 let message = String::from_utf8_lossy(&payload)
@@ -1428,17 +1637,16 @@ where
         // Asked as the rows come, as each INSERT asks: a load may be longer
         // than what is left of the disk, or of the database's limit.
         if failure.is_none() && crate::core::write_floor::is_low() {
-            let refusal = crate::core::write_floor::refusal();
-            failure = Some(("53100", refusal.trim_start_matches("53100: ").to_string()));
+            failure = Some(("53100", crate::core::write_floor::refusal()));
         }
         #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
         if let Some(lane) = &mut lane
             && failure.is_none()
             && !writer.ended
         {
-            if buf.len() >= bulk::GATHER || (done && !buf.is_empty()) {
-                match lane_blocks(database, state, lane, &mut writer, &mut buf, done).await? {
-                    Ok(()) => {}
+            if (incoming.buf.len() >= lane.gather() && incoming.due(done)) || (done && !incoming.buf.is_empty()) {
+                match lane_blocks(database, state, lane, &mut writer, &mut incoming.buf, done).await? {
+                    Ok(()) => failure = incoming.left().err(),
                     Err(e) => failure = Some(e),
                 }
             }
@@ -1447,10 +1655,12 @@ where
             }
             continue;
         }
-        if failure.is_none() && !writer.ended {
-            match writer.rows(database, state, &buf, done).await? {
+        if failure.is_none() && !writer.ended && incoming.due(done) {
+            match writer.rows(database, state, &incoming.buf, done).await? {
                 Ok(consumed) => {
-                    buf.drain(..consumed.min(buf.len()));
+                    let consumed = consumed.min(incoming.buf.len());
+                    incoming.buf.drain(..consumed);
+                    failure = incoming.left().err();
                 }
                 Err(e) => failure = Some(e),
             }
@@ -1525,14 +1735,14 @@ async fn lane_blocks(
     };
     // The other batches are INSERT statements, checked as such.
     if crate::core::tenant_quota::is_over(database) {
-        let refusal = crate::core::tenant_quota::refusal(database);
-        return Ok(Err(("53100", refusal.trim_start_matches("53100: ").to_string())));
+        return Ok(Err(("53100", crate::core::tenant_quota::refusal(database))));
     }
     if let Some(unheld) = writer.unheld
         && let Err(e) = Box::pin(unheld.still(database)).await
     {
         return Ok(Err(e));
     }
+    crate::core::tenant_limits::adding();
     let (loaded, ended) = Box::pin(lane.load(database, state, buf, &ends, done)).await?;
     for block in loaded {
         match block {
@@ -1586,6 +1796,7 @@ struct Writer<'a> {
     head: &'a str,
     /// Tuples read and not written yet.
     pending: Vec<String>,
+    pending_bytes: usize,
     written: u64,
     header_skipped: bool,
     binary_header: bool,
@@ -1612,16 +1823,42 @@ impl Writer<'_> {
     /// The complete rows at the start of `buf`, written [`BATCH`] at a time;
     /// the bytes they took. `done`: nothing follows `buf`.
     async fn rows(&mut self, database: &Arc<Database>, state: &mut SessionState, buf: &[u8], done: bool) -> io::Result<Result<usize, Refusal>> {
+        let mut taken = 0;
+        loop {
+            let (consumed, more) = match self.some_rows(database, state, &buf[taken..], done).await? {
+                Ok(some) => some,
+                Err(e) => return Ok(Err(e)),
+            };
+            taken += consumed;
+            if !more || taken >= buf.len() {
+                return Ok(Ok(taken));
+            }
+            if let Err(e) = cancel::step().await {
+                return Ok(Err((sqlstate_for(e.as_str()), e.as_str().to_string())));
+            }
+        }
+    }
+
+    /// [`Self::rows`] for the first [`ROWS_AT_ONCE`] of them; whether there
+    /// may be more.
+    async fn some_rows(
+        &mut self,
+        database: &Arc<Database>,
+        state: &mut SessionState,
+        buf: &[u8],
+        done: bool,
+    ) -> io::Result<Result<(usize, bool), Refusal>> {
         let (copy, columns) = (self.copy, self.columns);
         let binary = copy.format == Format::Binary;
+        let most = Most { rows: ROWS_AT_ONCE, fields: columns.len(), header: !self.header_skipped };
         let bytes = |rows: Vec<Vec<Option<String>>>| -> Vec<Vec<Option<Vec<u8>>>> {
             rows.into_iter().map(|row| row.into_iter().map(|f| f.map(String::into_bytes)).collect()).collect()
         };
         let mut ends = Vec::new();
         let parsed = match copy.format {
-            Format::Text => text_rows(buf, copy, done, &mut ends).map(|(r, n, e)| (bytes(r), n, e)),
-            Format::Csv => csv_rows(buf, copy, done, &mut ends).map(|(r, n, e)| (bytes(r), n, e)),
-            Format::Binary => binary_rows(buf, &mut self.binary_header),
+            Format::Text => text_rows(buf, copy, done, most, &mut ends).map(|(r, n, e)| (bytes(r), n, e)),
+            Format::Csv => csv_rows(buf, copy, done, most, &mut ends).map(|(r, n, e)| (bytes(r), n, e)),
+            Format::Binary => binary_rows(buf, &mut self.binary_header, most),
         };
         let (rows, consumed, end) = match parsed {
             Ok(parsed) => parsed,
@@ -1631,6 +1868,7 @@ impl Writer<'_> {
             }
         };
         self.ended |= end;
+        let more = !end && rows.len() >= ROWS_AT_ONCE;
         let mut from = 0;
         for (n, row) in rows.into_iter().enumerate() {
             let record = ends.get(n).map(|to| &buf[std::mem::replace(&mut from, *to)..*to]);
@@ -1681,21 +1919,24 @@ impl Writer<'_> {
                     literal(field.as_deref().map(|b| std::str::from_utf8(b).unwrap_or_default()))
                 });
             }
-            self.pending.push(format!("({})", values.join(", ")));
+            let tuple = format!("({})", values.join(", "));
+            self.pending_bytes += tuple.len();
+            self.pending.push(tuple);
             if self.told.is_some() {
                 self.kept.push(line, record);
             }
-            if self.pending.len() >= BATCH
+            if (self.pending.len() >= BATCH || self.pending_bytes >= LARGE)
                 && let Err(e) = self.flush(database, state).await?
             {
                 return Ok(Err(e));
             }
         }
-        Ok(Ok(consumed))
+        Ok(Ok((consumed, more)))
     }
 
     /// Writes the tuples read so far.
     async fn flush(&mut self, database: &Arc<Database>, state: &mut SessionState) -> io::Result<Result<(), Refusal>> {
+        self.pending_bytes = 0;
         if self.pending.is_empty() {
             return Ok(Ok(()));
         }
@@ -1779,6 +2020,16 @@ async fn insert(
     head: &str,
     pending: &mut Vec<String>,
 ) -> io::Result<(Result<u64, Refusal>, String, Option<(String, usize)>)> {
+    // Rows of large values: read as the text of a statement they take many
+    // times their size.
+    let bytes: usize = pending.iter().map(String::len).sum();
+    let mut held = Growth::default();
+    if bytes >= 2 * LARGE
+        && let Err(e) = held.reach(8 * bytes as u64)
+    {
+        pending.clear();
+        return Ok((Err((sqlstate_for(&e), e)), String::new(), None));
+    }
     let sql = format!("{head}{}", pending.join(", "));
     let count = pending.len() as u64;
     pending.clear();
@@ -1786,7 +2037,12 @@ async fn insert(
     let ran = match ran? {
         // (A row a trigger left out is not counted.)
         Ok(tag) => Ok(tag.strip_prefix("INSERT 0 ").and_then(|n| n.trim().parse().ok()).unwrap_or(count)),
-        Err(e) => Err((failed_with(state, &e), e)),
+        // Stopped: whatever step of the INSERT heard of it first, and called
+        // it an error of its own.
+        Err(e) => match cancel::go_on() {
+            Err(why) => return Ok((Err((sqlstate_for(&why), why)), String::new(), None)),
+            Ok(()) => Err((failed_with(state, &e), e)),
+        },
     };
     Ok((ran, sql, at))
 }
@@ -2097,7 +2353,7 @@ where
     };
     // (A role a policy holds already is refused by `copy_in`.)
     let unheld = Box::pin(Unheld::begin(database, state, table, "COPY FROM not supported with row-level security")).await;
-    let mut file = match crdb::copy_in(database, state, table, &copy.columns, options).await? {
+    let file = match crdb::copy_in(database, state, table, &copy.columns, options).await? {
         Ok(file) => file,
         Err(failure) => {
             let _ = crdb::copy_end(database, state, own, false).await?;
@@ -2106,16 +2362,33 @@ where
     };
     send_message(stream, b'G', &[1, 0, 0]).await?;
     state.copy_in_ran = true;
-    // Read to the client's end even after a failure, as the protocol asks.
+    // Read to the client's end even after a failure, as the protocol asks,
+    // but neither the table's locks nor what was taken are kept meanwhile.
     let mut failure: Option<Refusal> = None;
+    let mut file = Some(file);
+    let mut incoming = Incoming::default();
     loop {
-        let mut tag = [0u8; 1];
-        tokio::io::AsyncReadExt::read_exact(stream, &mut tag).await?;
-        let payload = read_frame_body(stream, tag[0]).await?;
-        match tag[0] {
+        if failure.is_some()
+            && let Some(file) = file.take()
+        {
+            incoming.let_go();
+            crdb::copy_abandon(state, file);
+            let _ = crdb::copy_end(database, state, own, false).await?;
+            super::abort_implicit_block(state).await;
+        }
+        let tag = incoming.tag(stream, &mut failure).await?;
+        let len = read_frame_len(stream, tag).await?;
+        let payload = if tag == b'd' {
+            incoming.data(stream, len, true, &mut failure).await?;
+            std::mem::take(&mut incoming.buf)
+        } else {
+            read_message_body(stream, len).await?
+        };
+        match tag {
             b'd' => {
                 if failure.is_none()
-                    && let Err(e) = crdb::copy_push(database, state, &mut file, payload).await?
+                    && let Some(file) = file.as_mut()
+                    && let Err(e) = crdb::copy_push(database, state, file, payload).await?
                 {
                     failure = Some(refusal(e));
                 }
@@ -2134,10 +2407,15 @@ where
         }
     }
     if let Some(failure) = failure {
-        crdb::copy_abandon(state, file);
-        let _ = crdb::copy_end(database, state, own, false).await?;
+        if let Some(file) = file {
+            crdb::copy_abandon(state, file);
+            let _ = crdb::copy_end(database, state, own, false).await?;
+        }
         return Ok(Err(failure));
     }
+    let Some(file) = file else {
+        return Ok(Err(refuse("XX000", "COPY (FORMAT crdb) ended without its file")));
+    };
     let mut done = crdb::copy_done(database, state, file).await?.map_err(refusal);
     if done.is_ok() {
         let still = match unheld {
@@ -2187,6 +2465,24 @@ where
     } else {
         Box::pin(copy_to(database, state, stream, &copy)).await?
     };
+    // An `Execute`'s: what follows the data is read before the answer goes,
+    // so that no client reads of a success not committed yet. Alone before
+    // its Sync, the copy is committed here, and a commit that fails is its
+    // error; otherwise it is one transaction with the statements that follow.
+    if result.is_ok()
+        && let Some(mut ahead) = state.copy_ahead.take()
+    {
+        let next = Box::pin(super::read_ahead(stream, &mut ahead.0, &mut ahead.1)).await?;
+        state.copy_ahead = Some(ahead);
+        let alone = !matches!(next, Some(b'E' | b'H') | None)
+            && state.transaction.as_ref().is_some_and(|t| t.implicit && t.ran == 0);
+        if alone
+            && let Err((code, message)) = Box::pin(super::end_own_block(database, state, true)).await
+        {
+            state.copied.clear();
+            return fail_statement(state, stream, code, &message).await;
+        }
+    }
     match result {
         Ok(n) => send_command_complete(stream, &format!("COPY {n}")).await,
         Err((code, message)) => {
@@ -2313,7 +2609,7 @@ mod tests {
         let c = parse("COPY t FROM STDIN").unwrap();
         // (What each gives was asked of PostgreSQL 18.)
         let read = |data: &[u8]| {
-            let whole = text_rows(data, &c, true, &mut Vec::new()).map(|(rows, _, _)| {
+            let whole = text_rows(data, &c, true, Most::ALL, &mut Vec::new()).map(|(rows, _, _)| {
                 rows.into_iter().map(|r| r.into_iter().map(|f| f.unwrap_or("NULL".into())).collect::<Vec<_>>().join("|")).collect::<Vec<_>>()
             });
             whole.map_err(|e| e.0)
@@ -2327,7 +2623,7 @@ mod tests {
         assert_eq!(read(b"a\n\\\n\\.\n"), Err("22P04"));
         assert_eq!(read(b"a\n\\.\nb\n").unwrap(), ["a"]);
         // The rest of the value may come with the next message.
-        let (rows, used, _) = text_rows(b"a\nb\\\n", &c, false, &mut Vec::new()).unwrap();
+        let (rows, used, _) = text_rows(b"a\nb\\\n", &c, false, Most::ALL, &mut Vec::new()).unwrap();
         assert_eq!((rows.len(), used), (1, 2));
     }
 
@@ -2335,7 +2631,7 @@ mod tests {
     fn a_csv_file_is_read_to_its_end() {
         let c = parse("COPY t FROM STDIN (FORMAT csv, ESCAPE '\\')").unwrap();
         let read = |data: &[u8], at_end| {
-            let (rows, used, ended) = csv_rows(data, &c, at_end, &mut Vec::new()).unwrap();
+            let (rows, used, ended) = csv_rows(data, &c, at_end, Most::ALL, &mut Vec::new()).unwrap();
             (rows.into_iter().map(|mut r| r.remove(0).unwrap_or("NULL".into())).collect::<Vec<_>>(), used, ended)
         };
         // An escaped escape, also before the closing quote.
@@ -2353,7 +2649,7 @@ mod tests {
     fn text_rows_read_escapes_and_nulls() {
         let c = p("COPY t FROM STDIN");
         let mut ends = Vec::new();
-        let (rows, used, end) = text_rows(b"1\ta\\tb\n2\t\\N\n3\tpartial", &c, false, &mut ends).unwrap();
+        let (rows, used, end) = text_rows(b"1\ta\\tb\n2\t\\N\n3\tpartial", &c, false, Most::ALL, &mut ends).unwrap();
         assert_eq!(
             rows,
             vec![
@@ -2362,7 +2658,7 @@ mod tests {
             ]
         );
         assert_eq!((used, end, ends), (12, false, vec![7, 12]));
-        let (rows, _, end) = text_rows(b"4\tx\\\\y\n\\.\n", &c, true, &mut Vec::new()).unwrap();
+        let (rows, _, end) = text_rows(b"4\tx\\\\y\n\\.\n", &c, true, Most::ALL, &mut Vec::new()).unwrap();
         assert_eq!(rows, vec![vec![Some("4".into()), Some("x\\y".into())]]);
         assert!(end);
     }
@@ -2387,7 +2683,7 @@ mod tests {
     #[test]
     fn csv_rows_keep_quoted_delimiters_and_lines() {
         let c = p("COPY t FROM STDIN (FORMAT csv)");
-        let (rows, _, _) = csv_rows(b"1,\"a,b\",\n2,\"x\"\"y\nz\",\"\"\n", &c, true, &mut Vec::new()).unwrap();
+        let (rows, _, _) = csv_rows(b"1,\"a,b\",\n2,\"x\"\"y\nz\",\"\"\n", &c, true, Most::ALL, &mut Vec::new()).unwrap();
         assert_eq!(
             rows,
             vec![
@@ -2400,9 +2696,44 @@ mod tests {
             ]
         );
         // An incomplete quoted record waits for more data.
-        let (rows, used, _) = csv_rows(b"1,\"open\n", &c, false, &mut Vec::new()).unwrap();
+        let (rows, used, _) = csv_rows(b"1,\"open\n", &c, false, Most::ALL, &mut Vec::new()).unwrap();
         assert!(rows.is_empty());
         assert_eq!(used, 0);
+    }
+
+    /// A row of more fields than columns ends at the first one too many, and
+    /// a look makes no more rows than asked for.
+    #[test]
+    fn a_look_makes_only_so_much() {
+        let c = p("COPY t FROM STDIN");
+        let csv = p("COPY t FROM STDIN (FORMAT csv)");
+        let two = Most { rows: 3, fields: 2, header: false };
+        let tabs = vec![b'\t'; 1000];
+        assert_eq!(text_rows(&tabs, &c, true, two, &mut Vec::new()).unwrap_err().0, "22P04");
+        assert_eq!(csv_rows(&[b','; 1000], &csv, false, two, &mut Vec::new()).unwrap_err().1, "extra data after last expected column");
+        let headed = Most { header: true, ..two };
+        assert!(csv_rows(b"a,b,c\n1,2\n", &csv, true, headed, &mut Vec::new()).is_ok(), "a header may have more");
+        assert!(csv_rows(b"a,b,c\n1,2,3\n", &csv, true, headed, &mut Vec::new()).is_err());
+        let (rows, used, end) = text_rows(b"1\t2\n3\t4\n5\t6\n7\t8\n", &c, true, two, &mut Vec::new()).unwrap();
+        assert_eq!((rows.len(), used, end), (3, 12, false));
+        assert_eq!(csv_rows(b"1,2\n3,4\n5,6\n7,8\n", &csv, true, two, &mut Vec::new()).map(|(r, n, _)| (r.len(), n)).unwrap(), (3, 12));
+    }
+
+    /// A line without an end is looked over a few times, not once for each
+    /// piece of it.
+    #[test]
+    fn a_long_line_is_looked_over_seldom() {
+        let mut incoming = Incoming::default();
+        let mut looks = 0;
+        for _ in 0..4096 {
+            incoming.buf.extend_from_slice(&[b'x'; 4096]);
+            if incoming.due(false) {
+                looks += 1;
+                incoming.left().unwrap();
+            }
+        }
+        assert!(looks < 60, "{looks}");
+        assert!(incoming.due(true));
     }
 
     #[test]

@@ -54,6 +54,7 @@ pub(crate) struct Settings {
     pub kv_max_memory: Option<usize>,
     pub kv_eviction: Option<EvictionPolicy>,
     pub kv_persist: Option<bool>,
+    pub kv_warm_restart: Option<bool>,
     pub kv_save_interval: Option<Duration>,
     pub json_shadow_tables: Option<bool>,
     pub settle_status: Option<bool>,
@@ -94,6 +95,7 @@ impl Default for Settings {
             kv_max_memory: None,
             kv_eviction: None,
             kv_persist: None,
+            kv_warm_restart: None,
             kv_save_interval: None,
             json_shadow_tables: None,
             settle_status: None,
@@ -285,6 +287,9 @@ impl Settings {
         }
         if let Some(on) = self.kv_persist {
             kv_cache::set_persist(on);
+        }
+        if let Some(on) = self.kv_warm_restart {
+            kv_cache::set_warm_restart(on);
         }
         if let Some(interval) = self.kv_save_interval {
             kv_cache::set_save_interval_secs(interval.as_secs()).map_err(invalid)?;

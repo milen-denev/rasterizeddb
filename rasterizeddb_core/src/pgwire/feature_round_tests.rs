@@ -827,3 +827,26 @@ async fn a_range_key_of_several_columns_routes_and_prunes_as_a_row() {
     let e = q(&db, &mut s, "CREATE TABLE l (a INT, b INT) PARTITION BY LIST (a, b)").await.expect_err("list of two");
     assert_eq!(sqlstate_of(&e), "42P16", "{e}");
 }
+
+/// The documented point of a restore and of a backup's check reaches the
+/// statement as it is written. Rewritten as a cast on the way, `AT TIME '…'`
+/// was refused as an `AT` without a value.
+#[cfg(feature = "s3_backup")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_to_a_time_is_read_over_the_wire() {
+    let db = db().await;
+    let mut s = session(&db);
+    let dir = tempfile::tempdir().unwrap();
+    let to = dir.path().join("restored");
+    for point in ["TIME '2001-08-20 10:00:00'", "TIMESTAMP '2001-08-20T10:00:00Z'", "time '2001-08-20T10:00:00Z'"] {
+        for sql in [
+            format!("RESTORE DATABASE TO '{}' AT {point}", to.display()),
+            format!("VERIFY BACKUP AT {point}"),
+        ] {
+            // No test's backup has a snapshot that old, where one is
+            // configured at all: refused for that, past the parser.
+            let e = q(&db, &mut s, &sql).await.expect_err(&sql);
+            assert!(!e.contains("AT needs") && !e.contains("syntax"), "{sql}: {e}");
+        }
+    }
+}

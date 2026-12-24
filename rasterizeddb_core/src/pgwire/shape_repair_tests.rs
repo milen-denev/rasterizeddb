@@ -931,9 +931,12 @@ async fn the_prepared_hot_path_takes_one_id_and_registers_nothing() {
 
 /// A description its session's time runs out for is an error, each time it is
 /// asked for, however the long text is reached: never NoData, which rows
-/// would follow, and never "the columns changed".
+/// would follow, and never "the columns changed". `SHOW QUERIES` lists it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_description_that_is_stopped_is_an_error() {
+    // The statement log is the process's: no test that empties it runs now.
+    #[cfg(feature = "query_stats")]
+    let _log = crate::core::query_stats::TEST_SERIAL.lock();
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path(), "desc_stop").await;
     let mut b = Client::connect(&db);
@@ -965,6 +968,14 @@ async fn a_description_that_is_stopped_is_an_error() {
             assert_eq!(error(&described).map(|(code, _)| code).as_deref(), Some("57014"), "{}: {described:?}", &text[..9]);
             assert!(!described.iter().any(|m| matches!(m, Msg::N | Msg::T(_))), "{}: {described:?}", &text[..9]);
         }
+        #[cfg(feature = "query_stats")]
+        {
+            let head = &text[..text.len().min(28)];
+            let listed = crate::core::query_stats::recent(usize::MAX).into_iter().any(|r| {
+                r.sql.starts_with(head) && r.error.as_deref() == Some("canceling statement due to statement timeout")
+            });
+            assert!(listed, "not in the statement log: {head}");
+        }
     }
     // Bind describes afresh once the columns may have changed.
     b.ok("ALTER TABLE ds ADD COLUMN c INT").await;
@@ -976,6 +987,41 @@ async fn a_description_that_is_stopped_is_an_error() {
     close(db, dir.path());
 }
 
+/// The statements that lift a limit or end a block have none of their own;
+/// one that may wait, compute or run beside another has.
+#[test]
+fn what_lifts_a_limit_is_not_under_it() {
+    for sql in [
+        "RESET statement_timeout",
+        "reset all;",
+        "/* pool */ SET statement_timeout = 0",
+        "SET statement_timeout=0",
+        "SET LOCAL statement_timeout TO DEFAULT",
+        "set session lock_timeout to '1s' ; ",
+        "ROLLBACK",
+        "ROLLBACK TO SAVEPOINT a",
+        "ABORT",
+    ] {
+        assert!(outside_limits(sql), "{sql}");
+    }
+    for sql in [
+        "",
+        "SET",
+        "SET CONSTRAINTS ALL IMMEDIATE",
+        "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+        "SET CONFIG a = 1",
+        "SET a = (SELECT count(*) FROM t)",
+        "RESET statement_timeout; SELECT 1",
+        "SETTLE TABLE t",
+        "RESET BRANCH b",
+        "COMMIT",
+        "SELECT 1",
+        "UPDATE t SET a = 1",
+    ] {
+        assert!(!outside_limits(sql), "{sql}");
+    }
+}
+
 /// The signal a description runs under has the session's own memory budget,
 /// holds nothing an earlier statement was given, and bounds no lock wait; one
 /// is made only where something is left to work out.
@@ -984,11 +1030,11 @@ async fn a_descriptions_signal_is_the_sessions() {
     let db = crate::replication::test_support::in_memory_database().await;
     let mut st = default_state(&db);
     (st.statement_memory, st.text_room, st.lock_timeout_ms) = (Some(12_345), 999, Some(50));
-    let signal = text_signal(&st).expect("no statement runs");
+    let signal = text_signal(&st, "").expect("no statement runs");
     assert_eq!((signal.memory_budget(), signal.holding()), (12_345, 0));
     assert!(matches!(signal.lock_timeout(), crate::core::mvcc::table_locks::LockTimeout::Unbounded));
     // Inside a statement its own signal holds.
-    crate::core::cancel::STATEMENT_CANCEL.sync_scope(signal, || assert!(text_signal(&st).is_none()));
+    crate::core::cancel::STATEMENT_CANCEL.sync_scope(signal, || assert!(text_signal(&st, "").is_none()));
 
     let mut out: Vec<u8> = Vec::new();
     for (sql, first, again) in [
@@ -1014,17 +1060,18 @@ async fn reading_a_long_text_before_it_runs_ends_with_its_time() {
     use crate::core::cancel::{StatementCancel, text_read};
     let db = crate::replication::test_support::in_memory_database().await;
     let st = default_state(&db);
-    assert!(long_text_signal(&st, LONG_TEXT - 1).is_none());
-    assert!(long_text_signal(&st, LONG_TEXT).is_some());
+    let long = "x".repeat(LONG_TEXT);
+    assert!(long_text_signal(&st, &long[1..]).is_none());
+    assert!(long_text_signal(&st, &long).is_some());
     let much = || (0..600).for_each(|_| text_read(1 << 20));
     let ended = reading(Some(StdArc::new(StatementCancel::new(Some(std::time::Instant::now())))), much);
     assert_eq!(ended.map_err(|e| sqlstate_for(&e)), Err("57014"));
-    assert_eq!(reading(long_text_signal(&st, LONG_TEXT), much), Ok(()));
+    assert_eq!(reading(long_text_signal(&st, &long), much), Ok(()));
     assert_eq!(reading(None, || 7), Ok(7));
     // A cancel that comes while a text is read is heard, however short the
     // reading; its time alone does not refuse one that was read whole.
     let cancelled = || crate::core::cancel::current().unwrap().flag(crate::core::cancel::CancelReason::UserRequest);
-    let ended = reading(long_text_signal(&st, LONG_TEXT), cancelled);
+    let ended = reading(long_text_signal(&st, &long), cancelled);
     assert_eq!(ended.map_err(|e| sqlstate_for(&e)), Err("57014"));
     let late = StdArc::new(StatementCancel::new(Some(std::time::Instant::now())));
     assert_eq!(reading(Some(late), || 7), Ok(7));

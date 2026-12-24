@@ -13,6 +13,8 @@
 //!
 //! Every wait is bounded, and every directory is a `TempDir`.
 
+#![recursion_limit = "256"]
+
 #![cfg(unix)]
 
 use std::future::Future;

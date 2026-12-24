@@ -54,6 +54,7 @@ static RAFT: std::sync::OnceLock<(super::raft_group::Group, u64, Arc<DatabaseCat
 pub fn install(group: super::raft_group::Group, node: u64, catalog: Arc<DatabaseCatalog>) {
     let _ = RAFT.set((group, node, catalog));
     capture::activate();
+    crate::core::rql::sequence::others_count();
 }
 
 /// The running group and this replica's id, when there is one.
@@ -75,15 +76,10 @@ pub fn serving() -> Result<(), String> {
         if s.witness {
             return Err(witness_refusal(s.leader));
         }
-        return match s.halted {
-            Some(why) => Err(format!("57P03: this replica halted: {why}")),
-            None => Ok(()),
-        };
+        return not_halted(group);
     }
     let s = group.status();
-    if let Some(why) = s.halted {
-        return Err(format!("57P03: this shard replica halted: {why}"));
-    }
+    not_halted(group)?;
     if s.witness {
         return Err(witness_refusal(s.leader));
     }
@@ -94,6 +90,10 @@ pub fn serving() -> Result<(), String> {
             s.leader.map_or("unknown".to_string(), |l| l.to_string())
         )),
     }
+}
+
+fn not_halted(group: &super::raft_group::Group) -> Result<(), String> {
+    group.reads().halted().map_or(Ok(()), |why| Err(format!("57P03: this shard replica halted: {why}")))
 }
 
 fn witness_refusal(leader: Option<u64>) -> String {
@@ -149,9 +149,7 @@ pub fn admits_session() -> Result<(), String> {
         return serving();
     }
     let s = group.status();
-    if let Some(why) = s.halted {
-        return Err(format!("57P03: this shard replica halted: {why}"));
-    }
+    not_halted(group)?;
     if s.witness {
         return Err(witness_refusal(s.leader));
     }
@@ -211,7 +209,8 @@ pub fn replicate_statement(db: &Arc<Database>, sql: &str) -> Result<(), String> 
         capture::discard(db.id, tx);
         return Err(format!("this ran here, and the other members of the Raft group were not told: {e}; run it again"));
     }
-    db.transactions.flush_deferred().map_err(|e| e.to_string())
+    // Its outcome is in the log (`Database::commit_durable`).
+    Ok(())
 }
 
 /// `SHARD MEMBER …`: the group's configuration, changed by its leader.
@@ -302,18 +301,36 @@ pub fn read_confirmed() -> bool {
     let Some((group, _, _)) = RAFT.get() else {
         return true;
     };
-    if super::certified::enabled() {
-        return true;
-    }
     let view = group.reads();
+    if super::certified::enabled() {
+        return view.halted().is_none();
+    }
     match read_mode() {
-        ReadMode::Leader => view.serves(),
+        // One just elected may still be applying what earlier leaders
+        // committed: rows, and how far they counted.
+        ReadMode::Leader => view.serves() && view.caught_up(),
         ReadMode::Lease if view.leased() && view.settled() => {
             LEASE_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             true
         }
         _ => false,
     }
+}
+
+/// Whether `nextval` and `setval` run here: not on a follower, nor on a
+/// leader that has yet to apply how far the last one counted.
+pub fn hands_out_values() -> Result<(), String> {
+    let Some((group, _, _)) = RAFT.get() else {
+        return Ok(());
+    };
+    let view = group.reads();
+    if super::certified::enabled() || (view.serves() && view.caught_up()) {
+        return Ok(());
+    }
+    if view.serves() {
+        return Err("57P03: this shard replica was just elected and still applies its log; retry".to_string());
+    }
+    Err("25006: cannot advance a sequence on a follower of this shard's Raft group; connect to the leader".to_string())
 }
 
 /// Waits until this replica may serve a linearizable read: under its lease,
@@ -480,6 +497,11 @@ pub async fn statement_barrier(stmt: &str) -> Result<(), String> {
     let Some((group, _, _)) = RAFT.get() else {
         return Ok(());
     };
+    // A halted replica's data may lack what the group has accepted: a session
+    // opened before that gets nothing of it, either.
+    if let Err(why) = not_halted(group) {
+        return if harmless(stmt) { Ok(()) } else { Err(why) };
+    }
     // Certified multi-primary: every member takes reads and writes.
     if super::certified::enabled() {
         return Ok(());
@@ -493,14 +515,7 @@ pub async fn statement_barrier(stmt: &str) -> Result<(), String> {
         // Its commit asks the quorum. A leader just elected may still be
         // applying what the last one committed, though, rows and fences
         // alike: a write reads them first.
-        let deadline = tokio::time::Instant::now() + READ_BARRIER;
-        while group.reads().serves() && !group.reads().caught_up() {
-            if tokio::time::Instant::now() >= deadline {
-                return Err("57P03: this shard replica was just elected and still applies its log; retry".to_string());
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-        return Ok(());
+        return just_elected(group).await;
     }
     if asked == Asks::Write || (asked == Asks::Lock && !s.serves) {
         return Err(format!(
@@ -514,6 +529,59 @@ pub async fn statement_barrier(stmt: &str) -> Result<(), String> {
     confirm_read(group).await
 }
 
+/// Waits while this node leads and still applies what earlier leaders
+/// committed.
+async fn just_elected(group: &super::raft_group::Group) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + READ_BARRIER;
+    while group.reads().serves() && !group.reads().caught_up() {
+        if tokio::time::Instant::now() >= deadline {
+            return Err("57P03: this shard replica was just elected and still applies its log; retry".to_string());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    Ok(())
+}
+
+/// Why a statement of block `tx` does not run, if an entry of another
+/// leader's has ended the block ([`block_gives_way`]): the rows it wrote are
+/// gone, and it would read without them.
+pub fn block_ended(db: &Database, tx: TxId) -> Option<String> {
+    super::certified::is_doomed(db.id, db.transactions.top_level(tx)).then(|| super::certified::doom_error().to_string())
+}
+
+/// An entry the group has committed met `blocker`, a transaction of a
+/// session's: a block left open since this node led. It is rolled back, and
+/// its next statement or its COMMIT answers 40001: kept, it would halt this
+/// replica over a row that has been written elsewhere. Not one that has
+/// proposed its own entry: that waits for its place in the log.
+fn block_gives_way(db: &Database, node: u64, blocker: TxId) {
+    let root = db.transactions.top_level(blocker);
+    if db.transactions.outcome(root) != crate::core::mvcc::TxOutcome::InProgress || is_applying(db.id, root) {
+        return;
+    }
+    if super::certified::doom_block(db, root, || ORIGINS.contains_key(&(node, db.name.clone(), root))) {
+        log::warn!(
+            "transaction {root} of {} is rolled back: the Raft group committed a write to a row it wrote or locked, under another \
+             leader",
+            db.name
+        );
+    }
+}
+
+/// Whether a halted replica still runs `stmt`: what ends a block or touches
+/// no table. The COMMIT of one that wrote fails by itself. `COMMIT PREPARED`
+/// and `ROLLBACK PREPARED` are not among them: how such a transaction ends
+/// may be decided by the log.
+fn harmless(stmt: &str) -> bool {
+    let mut words = stmt.split(|c: char| c.is_whitespace() || c == ';').filter(|w| !w.is_empty());
+    let head = words.next().unwrap_or("").to_ascii_uppercase();
+    matches!(
+        head.as_str(),
+        "" | "BEGIN" | "START" | "COMMIT" | "END" | "ROLLBACK" | "ABORT" | "SAVEPOINT" | "RELEASE" | "SET" | "RESET" | "SHOW" | "DISCARD"
+            | "DEALLOCATE" | "CLOSE" | "UNLISTEN"
+    ) && !words.next().is_some_and(|w| w.eq_ignore_ascii_case("PREPARED"))
+}
+
 /// Proposes `database`'s committing transaction `tx` (sharding-plan.md B3,
 /// "propose instead of commit"): its family's captured ops as one entry,
 /// waited for until it is applied here; then the applied index is written
@@ -521,18 +589,43 @@ pub async fn statement_barrier(stmt: &str) -> Result<(), String> {
 /// nothing done when the family captured nothing (a read, temp tables, an
 /// apply). An `Err` means the caller aborts: the write is not visible
 /// anywhere unless a later leader commits the entry, in which case every
-/// replica writes its images then.
+/// replica writes its images then, and the client is told `08007`: run
+/// again, the write could be there twice.
 pub fn propose_commit(database: &Database, members: &[(TxId, bool)], tx: TxId) -> std::io::Result<Option<Index>> {
     let Some((group, node, catalog)) = RAFT.get() else {
         return Ok(None);
     };
+    // Its rows met an entry of another leader's ([`block_gives_way`]).
+    let root = database.transactions.top_level(tx);
+    let doomed = || super::certified::take_doom(database.id, root);
+    if doomed() {
+        return Err(super::certified::doom_error());
+    }
+    // A block may have written while this node led before: what was committed
+    // since then is applied first, and ends the block where it meets it.
+    // Proposed ahead of that, its entry comes after those in the log, and its
+    // rows here were made without them.
+    if capture::holds_any(database.id, members) && !group.reads().caught_up() {
+        run_block(just_elected(group)).map_err(std::io::Error::other)?;
+        if doomed() {
+            return Err(super::certified::doom_error());
+        }
+    }
+    let repeats = crate::core::rql::sequence_catalog::drew_before_others(database.id, root);
     let ops = capture::take_family(database.id, members);
     if ops.is_empty() {
         return Ok(None);
     }
+    if repeats {
+        return Err(std::io::Error::other(crate::core::rql::sequence_catalog::IDS_REPEAT));
+    }
     let clock = if super::clock::active() { super::clock::now() } else { 0 };
     let command = Command { origin_node: *node, origin_tx: tx, database: database.name.clone(), ops, cert: None, clock };
     register_origin(*node, &database.name, tx);
+    if doomed() || database.transactions.outcome(root) == crate::core::mvcc::TxOutcome::Aborted {
+        unregister_origin(*node, &database.name, tx);
+        return Err(super::certified::doom_error());
+    }
     let proposed = run_block(group.propose(capture::encode(&command)));
     // Applied here means committed by a quorum: the apply claimed the
     // origin, and this commit goes ahead even if the answer that came back
@@ -547,7 +640,13 @@ pub fn propose_commit(database: &Database, members: &[(TxId, bool)], tx: TxId) -
                 super::raft_group::GroupError::NotLeader { leader } => {
                     format!("57P03: this shard replica is not its group's leader (leader: {leader:?}); retry on the leader")
                 }
-                other => format!("40001: the write's replication outcome is unknown ({other:?}); it was rolled back here"),
+                super::raft_group::GroupError::Refused(why) => {
+                    format!("57P03: this shard replica halted: {why}; nothing was committed")
+                }
+                other => format!(
+                    "08007: transaction resolution unknown: {OUTCOME_UNKNOWN} ({other:?}); it was rolled back here, and may still \
+                     be applied on every member: look for it before you run it again"
+                ),
             }));
         }
     };
@@ -571,6 +670,218 @@ pub fn own_settled(index: Index) {
     UNSETTLED.lock().unwrap().remove(&index);
 }
 
+/// Of the entries in [`UNSETTLED`] and `certified::PENDING`, those whose local
+/// commit failed. They stay in there: this node's data does not have them, and
+/// only a restart writes them, from the log.
+static FAILED: std::sync::Mutex<std::collections::BTreeSet<Index>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// How long a commit the group has accepted waits for this node's log to take
+/// it, on a full disk above all, before this replica halts.
+#[cfg(not(test))]
+const LOG_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(test)]
+const LOG_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// `write`, tried again for [`LOG_WAIT`] while it fails and leaves the log
+/// whole, since the disk may get room; `lost` says that the log takes nothing
+/// more, `first` hears of the first failure.
+fn until_logged(
+    write: impl Fn() -> std::io::Result<()>,
+    lost: impl Fn() -> bool,
+    first: impl Fn(&std::io::Error),
+) -> std::io::Result<()> {
+    const PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+    let mut waited = std::time::Duration::ZERO;
+    loop {
+        let Err(e) = write() else { return Ok(()) };
+        if lost() || waited >= LOG_WAIT {
+            return Err(e);
+        }
+        if waited.is_zero() {
+            first(&e);
+        }
+        run_block(tokio::time::sleep(PAUSE));
+        waited += PAUSE;
+    }
+}
+
+/// This node's own entry between the group's acceptance and its commit in this
+/// node's log. Every other member applies it, so the commit must follow; where
+/// it cannot, this replica halts ([`halt`]). Led on, it served and committed
+/// on data without the entry, and a restart then wrote the entry over its own
+/// later commits. Once committed in memory it stays so ([`stays_committed`]):
+/// its row locks are gone, and a later commit may stand on its rows.
+pub struct OwnCommit(Index);
+
+impl OwnCommit {
+    pub fn of(index: Index) -> Self {
+        OwnCommit(index)
+    }
+
+    /// Its transaction committed here in memory: `write` puts that into the
+    /// log ([`until_logged`]).
+    pub fn log(self, write: impl Fn() -> std::io::Result<()>, lost: impl Fn() -> bool) -> std::io::Result<()> {
+        let logged = until_logged(write, lost, |e| {
+            log::error!(
+                "raft: the group has accepted entry {}, a write of this node, and the log here does not take it: {e}. Make room \
+                 on the disk; in {} s this replica halts",
+                self.0,
+                LOG_WAIT.as_secs()
+            );
+        });
+        match logged {
+            Ok(()) => {
+                self.landed();
+                Ok(())
+            }
+            Err(e) => Err(self.failed(e)),
+        }
+    }
+
+    /// Its transaction committed here.
+    pub fn landed(self) {
+        own_settled(self.0);
+        super::certified::own_settled(self.0);
+        FAILED.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        std::mem::forget(self);
+    }
+
+    /// Its transaction cannot commit here, for `why`: halts this replica, and
+    /// answers what its client is told.
+    pub fn failed(self, why: std::io::Error) -> std::io::Error {
+        let index = self.0;
+        self.give_up(&why.to_string());
+        std::mem::forget(self);
+        std::io::Error::new(
+            why.kind(),
+            format!(
+                "08007: transaction resolution unknown: the Raft group has accepted this write (entry {index}), and this node could \
+                 not commit it: {why}. Every member applies it, this one when it is restarted: do not run it again"
+            ),
+        )
+    }
+
+    fn give_up(&self, why: &str) {
+        FAILED.lock().unwrap_or_else(|e| e.into_inner()).insert(self.0);
+        halt(format!(
+            "the group has accepted entry {}, a write of this node, and its commit here failed ({why}); see that the disk works and \
+             has room, then restart this node, which applies the entry",
+            self.0
+        ));
+    }
+}
+
+impl Drop for OwnCommit {
+    fn drop(&mut self) {
+        self.give_up("it was left half way");
+    }
+}
+
+/// Halts this replica until a restart ([`super::raft_group::Group::halt`]):
+/// its data may lack what the group has accepted. Another member leads then;
+/// a shard of one member serves nothing until it is restarted.
+pub fn halt(why: String) {
+    log::error!("raft: this replica halts: {why}");
+    if let Some((group, _, _)) = RAFT.get() {
+        group.halt(why);
+    }
+}
+
+/// The latest blocks with DDL steps whose commit came through
+/// (`Database::commit_durable`): undone after it, their tables go back first
+/// (`Database::block_ddl_abort`).
+static DDL_BLOCKS: std::sync::Mutex<std::collections::VecDeque<(u64, TxId)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Block `tx` of database `db`, which has DDL steps, committed.
+pub fn note_ddl_block(db: u64, tx: TxId) {
+    let mut blocks = DDL_BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    // Asked about by the commit that noted it, a moment later.
+    if blocks.len() >= 1024 {
+        blocks.pop_front();
+    }
+    blocks.push_back((db, tx));
+}
+
+/// Transactions committed here that are no entry of the group's, whose outcome
+/// this node's log did not take: their callers undo them next.
+static OWN_ALONE: std::sync::Mutex<std::collections::BTreeSet<(u64, TxId)>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// `tx` of database `db` is one of those: its caller, who tells the client that
+/// it was rolled back, undoes it as on a server of its own.
+pub fn note_own_alone(db: u64, tx: TxId) {
+    if RAFT.get().is_some() {
+        OWN_ALONE.lock().unwrap_or_else(|e| e.into_inner()).insert((db, tx));
+    }
+}
+
+/// Whether `tx` of `db`, which its caller is about to undo, stays committed:
+/// it has committed here in memory, so the group has it and a step after that
+/// failed. Its rows could be read and written over since. Undone, and that
+/// recorded, a restart wrote its entry over a later commit that had reached
+/// the log. Left, the next outcome logged takes it along, and a restart finds
+/// both or applies both.
+///
+/// The outcome is tried again as [`OwnCommit::log`] does it: what the caller
+/// failed on may have been another transaction's. This replica halts if the
+/// log does not take it.
+pub fn stays_committed(db: &Database, tx: TxId) -> bool {
+    let Some((group, _, _)) = RAFT.get() else { return false };
+    if OWN_ALONE.lock().unwrap_or_else(|e| e.into_inner()).remove(&(db.id, tx)) {
+        return false;
+    }
+    if !matches!(db.transactions.recorded_outcome(tx), Ok(crate::core::mvcc::TxOutcome::Committed)) {
+        return false;
+    }
+    let why = |e: &str| {
+        format!(
+            "transaction {tx} of {} was committed by the group and could not be made durable here ({e}); see that the disk works and \
+             has room, then restart this node, which applies it from the group's log",
+            db.name
+        )
+    };
+    // The tables of such a block are as before it already: it is undone whole.
+    if DDL_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).contains(&(db.id, tx)) {
+        halt(why("its schema changes are undone"));
+        return false;
+    }
+    // One this replica halted for, or another leader's entry, whose apply
+    // answers with the error that halts it.
+    if not_halted(group).is_err() || is_applying(db.id, tx) {
+        return true;
+    }
+    let logged = until_logged(
+        || db.transactions.flush_deferred().and_then(|()| db.sync_own_location()),
+        || db.transactions.status_wal().is_some_and(|wal| wal.is_poisoned()),
+        |e| log::error!("raft: the log here does not take how transaction {tx} of {} ended: {e}. Make room on the disk", db.name),
+    );
+    match logged {
+        Ok(()) => log::warn!("raft: transaction {tx} of {} is committed and durable, though its client was told of an error", db.name),
+        Err(e) => halt(why(&e.to_string())),
+    }
+    true
+}
+
+/// `e`, a failed sync of a database's log, as a client of a Raft group is told
+/// of it.
+pub fn sync_failed(e: std::io::Error) -> std::io::Error {
+    if RAFT.get().is_none() {
+        return e;
+    }
+    std::io::Error::new(
+        e.kind(),
+        format!(
+            "{e}. This node is in a Raft group: a write the group has accepted is applied on every member, here after a restart, so \
+             look for it before you run it again"
+        ),
+    )
+}
+
+/// The first own entry at or below `index` whose commit failed here.
+fn own_failed(index: Index) -> Option<Index> {
+    FAILED.lock().unwrap_or_else(|e| e.into_inner()).range(..=index).next().copied()
+}
+
 /// Whether every own entry at or below `index` has committed here (leader
 /// mode and certified mode both).
 pub fn settled_through(index: Index) -> bool {
@@ -581,6 +892,9 @@ pub fn settled_through(index: Index) -> bool {
 pub fn catalog() -> Option<&'static Arc<DatabaseCatalog>> {
     RAFT.get().map(|(_, _, c)| c)
 }
+
+/// In the error of [`propose_commit`] when the entry may still commit.
+pub const OUTCOME_UNKNOWN: &str = "the write's replication outcome is unknown";
 
 /// The leader registers its committing transaction before proposing.
 pub fn register_origin(node: u64, database: &str, tx: u64) {
@@ -681,7 +995,7 @@ const ASK_WHO: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Runs `work`, an entry's writes under `tx`. Where it waits for a prepared
 /// transaction of this member, prepared while it led, that one is rolled
-/// back (`Database::overtake_prepared`): its decision goes to the leader of
+/// back (`Database::prepared_gives_way`): its decision goes to the leader of
 /// now, which does not know it, so an `ALTER TABLE` waited here for ever,
 /// and every entry behind it.
 #[cfg(feature = "sharding_2pc")]
@@ -696,7 +1010,7 @@ pub(crate) async fn past_prepared<F: std::future::Future>(db: &Arc<Database>, tx
             _ = ask.tick() => {
                 let ahead = waited_for(db, tx);
                 if !ahead.is_empty() {
-                    db.overtake_prepared(|prepared| ahead.contains(&prepared));
+                    overtake(db, |prepared| ahead.contains(&prepared));
                 }
             }
         }
@@ -737,14 +1051,27 @@ fn claimed_by_its_session(index: Index, c: &Command) -> bool {
     false
 }
 
-/// Rolls back the prepared transactions that hold what an entry could not
-/// write, by its error `message`: the one it names, or else those with a
-/// lock on a table of `ops`. Whether there was one.
+/// Rolls back the prepared transactions that `in_the_way` says, and answers
+/// whether one was. One a session is ending just now is left to it.
 #[cfg(feature = "sharding_2pc")]
-fn overtake_for(db: &Database, ops: &[Op], message: &str) -> bool {
-    if let Some(blocker) = blocking_transaction(message) {
+fn overtake(db: &Database, in_the_way: impl Fn(TxId) -> bool) -> bool {
+    let running = |tx: TxId| db.transactions.outcome(tx) == crate::core::mvcc::TxOutcome::InProgress;
+    let mut ended = false;
+    for tx in db.prepared().unwrap_or_default().into_values().filter(|tx| running(*tx) && in_the_way(*tx)) {
+        db.prepared_gives_way(tx);
+        ended |= !running(tx);
+    }
+    ended
+}
+
+/// Rolls back the prepared transactions that hold what an entry could not
+/// write: `blocker`, whom it met, or else those with a lock on a table of
+/// `ops`. Whether there was one.
+#[cfg(feature = "sharding_2pc")]
+fn overtake_for(db: &Database, ops: &[Op], blocker: Option<TxId>) -> bool {
+    if let Some(blocker) = blocker {
         let root = db.transactions.top_level(blocker);
-        if db.overtake_prepared(|tx| tx == root) {
+        if overtake(db, |tx| tx == root) {
             return true;
         }
     }
@@ -761,7 +1088,7 @@ fn overtake_for(db: &Database, ops: &[Op], message: &str) -> bool {
         crate::core::mvcc::owner::LockOwner::block(tx)
             .is_some_and(|owner| db.row_locks.table_locks().tables_of(owner).iter().any(|(name, _)| tables.contains(name)))
     };
-    !tables.is_empty() && db.overtake_prepared(holds)
+    !tables.is_empty() && overtake(db, holds)
 }
 
 pub(crate) async fn exec(db: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Vec<u8>, String> {
@@ -967,10 +1294,14 @@ pub(super) async fn insert(db: &Arc<Database>, table: &str, img: &Image, tx: TxI
     match db.relation(table) {
         Some(Relation::Plain(t)) => {
             let w = write_of(&t.schema, img)?;
-            t.insert_row_in_txn(w, tx).await.map_err(|e| format!("{table}: {e}"))
+            crate::core::rql::sequence_catalog::row_arrived(db.id, &t.schema, &w);
+            // A vault takes rows from its own statements only. This one was:
+            // it ran on the leader.
+            crate::core::ledger_hooks::as_vault_write(t.insert_row_in_txn(w, tx)).await.map_err(|e| format!("{table}: {e}"))
         }
         Some(Relation::Partitioned(pt)) => {
             let w = write_of(Relation::Partitioned(pt.clone()).schema(), img)?;
+            crate::core::rql::sequence_catalog::row_arrived(db.id, &pt.shell().schema, &w);
             pt.insert_row_in_txn(w, tx).await.map_err(|e| format!("{table}: {e}"))
         }
         None => Err(format!("{table} does not exist here (schemas diverged)")),
@@ -1202,63 +1533,62 @@ impl ShardMachine {
         // horizon are the snapshot source's, and their outcomes are the
         // copy's: one of the source's own entries is in the copy exactly
         // when its transaction committed there; this node's own from before
-        // the install are not decided by those outcomes at all.
+        // the install, whose ids are all below the horizon, are not decided by
+        // those outcomes at all.
         let horizon = self.installed.as_ref().and_then(|i| i.horizons.get(&c.database).copied());
-        let committed = || db.transactions.outcome(c.origin_tx) == crate::core::mvcc::TxOutcome::Committed;
-        if c.origin_node == self.node && horizon.is_none_or(|h| c.origin_tx >= h) && committed() {
+        // As recorded on disk: the entry may come long after vacuum let the
+        // outcome be forgotten (no quorum, a long backlog, the source still at
+        // ids below the horizon), and a forgotten one reads as committed. The
+        // entry was then skipped, and its rows were missing here for good. An
+        // outcome that cannot be read halts the replica: either guess diverges.
+        let committed = || match db.transactions.recorded_outcome(c.origin_tx) {
+            Ok(outcome) => Ok(outcome == crate::core::mvcc::TxOutcome::Committed),
+            Err(e) => Err(format!("entry {index} of {}: how transaction {} ended could not be read: {e}", c.database, c.origin_tx)),
+        };
+        if c.origin_node == self.node && horizon.is_none_or(|h| c.origin_tx >= h) && committed()? {
             log::debug!("raft apply: entry {index} is this node's own transaction {}, committed here already", c.origin_tx);
             return Ok(());
         }
-        // Or prepared here still: its session asked for the commit and did not
-        // see it applied, or the server stopped in between. The rows are
-        // here, and written beside them they would be there twice.
-        // A session that is ending it just now (its proposal came back
-        // unknown) is waited for: it leaves it prepared, or has ended it.
-        #[cfg(feature = "sharding_2pc")]
-        if c.origin_node == self.node && horizon.is_none_or(|h| c.origin_tx >= h) {
-            let mut waited = 0u32;
-            loop {
-                if db.commit_prepared_by_the_group(c.origin_tx) || committed() {
-                    log::debug!("raft apply: entry {index} commits this node's prepared transaction {}", c.origin_tx);
-                    return Ok(());
-                }
-                if !db.is_prepared(c.origin_tx) {
-                    break;
-                }
-                // One that asks for the commit anew takes this entry for it.
-                if claimed_by_its_session(index, &c) {
-                    return Ok(());
-                }
-                if waited >= 6000 {
-                    return Err(format!(
-                        "entry {index} of {} is this node's prepared transaction {}, which could not be committed",
-                        c.database, c.origin_tx
-                    ));
-                }
-                waited += 1;
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        }
         if let Some(i) = &self.installed
-            && i.source == c.origin_node
             && i.source != self.node
-            && horizon.is_some_and(|h| c.origin_tx < h)
-            && committed()
+            && i.copy_decides(c.origin_node, &c.database, c.origin_tx)
+            && committed()?
         {
             log::debug!("raft apply: entry {index} is node {}'s transaction {}, in the snapshot installed here", i.source, c.origin_tx);
             return Ok(());
         }
-        if let Some(keys) = &foreign_keys {
-            // This node's own passed entries before this one commit first:
-            // this entry may build on their rows.
-            let mut waited = 0u32;
-            while super::certified::pending_own(index) {
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                waited += 1;
-                if waited % 5000 == 0 {
-                    log::warn!("certified replication: entry {index} still waits for this node's earlier commits");
-                }
+        // The entry of a transaction prepared here, whose COMMIT PREPARED
+        // proposed it and is not waiting any more: its rows are written from
+        // the entry, and it holds them. Its session, if it is at it still,
+        // finds it committed.
+        #[cfg(feature = "sharding_2pc")]
+        if c.origin_node == self.node && horizon.is_none_or(|h| c.origin_tx >= h) {
+            db.prepared_went_through(c.origin_tx);
+        }
+        // This node's own entries before this one commit first: this entry may
+        // build on their rows. And it writes its index into the applied table:
+        // that durable and an own commit before it not, a restart would take
+        // the own entry for applied. In leader mode only one that lost the
+        // lead inside a commit has any.
+        let mut waited = 0u32;
+        while !settled_through(index.saturating_sub(1)) {
+            // One that failed never settles. Waited for, the apply kept the
+            // machine locked for good, and a snapshot sent to this member
+            // blocked its group on that. Halted, it says so.
+            if let Some(own) = own_failed(index.saturating_sub(1)) {
+                return Err(format!(
+                    "entry {index} of {}: this node's own entry {own} before it was accepted by the group and its commit \
+                     failed here; restart this node, which then applies both",
+                    c.database
+                ));
             }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            waited += 1;
+            if waited % 5000 == 0 {
+                log::warn!("raft apply: entry {index} still waits for this node's earlier commits");
+            }
+        }
+        if let Some(keys) = &foreign_keys {
             // Local transactions it overlaps can never commit; their rows
             // would block it.
             let tables: Vec<&str> = c
@@ -1280,9 +1610,14 @@ impl ShardMachine {
         // conflict with a local transaction (one dooming did not find, or
         // one that wrote since) dooms again and retries, rather than halting
         // the replica.
-        // Leader mode: the only local writer an entry can meet is this
-        // node's own transaction whose proposal came back unknown, being
-        // rolled back as the entry applies: worth waiting out, briefly.
+        // Leader mode: the local writers an entry can meet are this node's
+        // own transaction whose proposal came back unknown, being rolled
+        // back as the entry applies: worth waiting out, briefly; and one
+        // prepared here before another node led, which nothing may ever
+        // end: it gives way (`Database::prepared_gives_way`), as does a
+        // session's open block that has not ended by itself in a moment
+        // ([`block_gives_way`]).
+        const ENDS_BY_ITSELF: u32 = 50;
         let attempts = if foreign_keys.is_some() { 2000 } else { 500 };
         let again = !self.past_first.contains(&c.database);
         let mut attempt = 0;
@@ -1295,7 +1630,9 @@ impl ShardMachine {
             // ever.
             let owner = crate::core::mvcc::owner::OwnerRelease::for_root(&db.row_locks, tx);
             APPLYING.insert((db.id, tx));
-            let result = super::ownership::as_replica(past_prepared(&db, tx, async {
+            // With whom its writes conflicted: not every message names it (a
+            // key being written, a row locked only).
+            let (result, met) = crate::core::rql::conflict_wait::capture(super::ownership::as_replica(past_prepared(&db, tx, async {
                 let mut by_value = super::column_rows::Rows::new(&db, tx);
                 let mut nameless = Nameless::default();
                 super::column_rows::past_layouts(&db, &c.ops, tx).await;
@@ -1349,29 +1686,49 @@ impl ShardMachine {
                 // kept the table and lost the index, the replay ran the
                 // CREATE again and the replica halted on "already exists"
                 // (`leader-failover`, tools/certified/cluster_test.py).
-                db.commit_written_transaction(tx).map_err(|e| e.to_string())?;
+                #[cfg_attr(not(feature = "logical_replication"), allow(unused_mut, unused_variables))]
+                let mut family = db.commit_written_transaction(tx).map_err(|e| e.to_string())?;
                 // The outcome record into the log, as the autocommit path
                 // writes it (`flush_deferred`): without it the commit lived
                 // only in memory, a SIGKILL took it, and every row and applied
                 // index of the entry read as aborted at the restart, while a
                 // schema change it made had reached the disk on its own.
-                db.transactions.flush_deferred().map_err(|e| e.to_string())?;
-                if c.ops.iter().any(|op| matches!(op, Op::Ddl { .. })) {
-                    db.sync_own_location().map_err(|e| e.to_string())?;
+                let ddl = c.ops.iter().any(|op| matches!(op, Op::Ddl { .. }));
+                let logged = db.transactions.flush_deferred().and_then(|()| if ddl { db.sync_own_location() } else { Ok(()) });
+                #[cfg(feature = "logical_replication")]
+                match &logged {
+                    Ok(()) => db.tell_slots(&mut family, true),
+                    // The next start applies the entry again, and tells them.
+                    Err(_) => family.hold_streamed(),
+                }
+                // (Its tables stay with it: the next start finds how it ended.)
+                if logged.is_err() && stays_committed(&db, tx) {
+                    db.block_ddl_left(tx);
+                }
+                logged.map_err(|e| e.to_string())?;
+                if ddl {
                     // (What a schema change kept aside to be undone.)
                     db.block_ddl_commit(tx).await;
                 }
                 by_value.committed().await;
                 Ok::<(), String>(())
-            }))
+            })))
             .await;
-            APPLYING.remove(&(db.id, tx));
-            let Err(e) = result else { break (tx, owner) };
+            let Err(e) = result else {
+                APPLYING.remove(&(db.id, tx));
+                break (tx, owner);
+            };
             // Its schema change first, under the locks it still holds.
             db.block_ddl_abort(tx).await;
             db.abort_transaction(tx);
+            APPLYING.remove(&(db.id, tx));
             owner.release();
             capture::discard(db.id, tx);
+            // It stays committed though the log did not take it: tried again,
+            // its rows would be here twice.
+            if db.transactions.outcome(tx) == crate::core::mvcc::TxOutcome::Committed {
+                return Err(format!("entry {index} of {}: {e}", c.database));
+            }
             // A passed entry meets only local transactions that cannot commit
             // (their snapshot is older): whichever of them holds a row it
             // writes, as an uncommitted version or a unique value, is the
@@ -1382,10 +1739,11 @@ impl ShardMachine {
                 || e.contains("40P01")
                 || e.contains("duplicate key")
                 || e.contains("being written by another transaction");
+            let blocker = blocking_transaction(&e).or(met.blocker);
             // A prepared transaction of this member may hold it, and be
             // waited for in vain. (One being rolled back is gone in a moment.)
             #[cfg(feature = "sharding_2pc")]
-            if (!retryable || attempt % 50 == 20) && attempt < attempts && overtake_for(&db, &c.ops, &e) {
+            if (!retryable || attempt % 50 == 20) && attempt < attempts && overtake_for(&db, &c.ops, blocker) {
                 continue;
             }
             if !retryable || attempt >= attempts {
@@ -1394,11 +1752,20 @@ impl ShardMachine {
             if attempt % 100 == 1 {
                 log::debug!("certified: entry {index} met a local writer ({e}); dooming it and retrying (attempt {attempt})");
             }
-            if foreign_keys.is_some()
-                && let Some(blocker) = blocking_transaction(&e)
-                && blocker != tx
+            if let Some(blocker) = blocker
+                && db.transactions.top_level(blocker) != tx
             {
-                super::certified::doom_transaction(&db, blocker);
+                if foreign_keys.is_some() {
+                    super::certified::doom_transaction(&db, blocker);
+                } else {
+                    #[cfg(feature = "sharding_2pc")]
+                    let prepared = db.prepared_gives_way(blocker);
+                    #[cfg(not(feature = "sharding_2pc"))]
+                    let prepared = false;
+                    if !prepared && attempt >= ENDS_BY_ITSELF {
+                        block_gives_way(&db, self.node, blocker);
+                    }
+                }
             }
             if let Some(keys) = &foreign_keys {
                 let tables: Vec<&str> = c
@@ -1418,6 +1785,10 @@ impl ShardMachine {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         };
         let _ = tx;
+        // After the commit, and once: the rows a statement reads for it are
+        // the entry's, not those before it, and one that was tried again or
+        // failed has said nothing.
+        crate::core::rql::sequence_catalog::entry_applied(&db, &c.ops);
         owner.release();
         self.applied.insert(c.database.clone(), index);
         if again {
@@ -1465,7 +1836,7 @@ impl StateMachine for ShardMachine {
     fn restore(&mut self, meta: &SnapshotMeta, data: &[u8]) -> Result<(), String> {
         // Fetched whole already: recorded for the start that follows,
         // where it replaces the data (`raft_snapshot::finish_install`).
-        super::raft_snapshot::record_install(&self.root, meta.index, data)
+        super::raft_snapshot::record_install(&self.root, meta.index, data, &super::raft_snapshot::issued(&self.catalog))
     }
 
     fn resume(&mut self, meta: &SnapshotMeta, data: &[u8]) -> Result<(), String> {
@@ -1551,3 +1922,38 @@ mod asks_tests {
         assert_eq!(asks("WITH a AS (SELECT 1) DELETE FROM t").0, "DELETE");
     }
 }
+
+#[cfg(test)]
+mod marked_tests {
+    use super::*;
+    use crate::core::session_zone::{self, SessionZone};
+
+    /// A client's own text is read here as in the session that ran it: a
+    /// front end's, in its zone, or neither.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_captured_statement_is_read_as_where_it_ran() {
+        let db = crate::replication::test_support::in_memory_database().await;
+        exec(&db, "CREATE TABLE t (id INTEGER, note VARCHAR, d DATE)", None).await.unwrap();
+        exec(&db, "INSERT INTO t (id, note, d) VALUES (1, 'x', '2024-01-02')", None).await.unwrap();
+        let sql = "UPDATE t SET note = coalesce(d, '') WHERE id = 1";
+        let sofia = session_zone::parse("Europe/Sofia").unwrap().0;
+        for (front_end, zone) in [(true, SessionZone::Utc), (true, sofia), (false, SessionZone::Utc), (false, sofia)] {
+            let sent = crate::core::statement_clock::session(
+                front_end,
+                session_zone::connection(async {
+                    session_zone::set_session(zone);
+                    session_zone::marked(sql).into_owned()
+                }),
+            )
+            .await;
+            let tx = db.transactions.begin();
+            let ran = super::super::entry_text::as_marked(&sent, |sql| exec(&db, sql, Some(tx))).await;
+            assert_eq!(ran.is_ok(), front_end, "{sent}: {ran:?}");
+            db.abort_transaction(tx);
+        }
+    }
+}
+
+#[cfg(all(test, feature = "sharding_2pc"))]
+#[path = "raft_apply_tests.rs"]
+mod tests;

@@ -1,5 +1,7 @@
 //! TEMPORARY audit reproducers. Deleted before the audit finishes.
 
+#![recursion_limit = "256"]
+
 use rasterizeddb_core::core::db_type::DbType;
 use rasterizeddb_core::core::mvcc::TransactionManager;
 use rasterizeddb_core::core::row::row::{ColumnFetchingData, ColumnWritePayload, Row, RowFetch, RowWrite};

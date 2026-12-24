@@ -421,6 +421,7 @@ impl ColumnTransformer {
             },
         };
 
+        crate::core::cancel::worked(input1.len() + input2.len());
         // A `NUMERIC(p, s)` operand lifted to the engine scale, where the
         // other side already is. In a stack buffer: this is per row. A
         // comparison with a side keeping more places than nine is made at the
@@ -2007,6 +2008,7 @@ impl<'a> TransformerProcessor<'a> {
             return Err(EvalError::PredicateTooComplex);
         }
         self.ensure_intermediate_capacity();
+        crate::core::cancel::worked(self.transformers.len() * 32);
 
         let mut failed = None;
         for t in self.transformers.iter() {
@@ -2030,6 +2032,10 @@ impl<'a> TransformerProcessor<'a> {
             }
         }
         if let Some(error) = failed {
+            // The statement's end is no part's failure.
+            if let Some(why) = crate::core::cancel::tripped() {
+                return Err(why.eval_error());
+            }
             return self.execute_row_after_error(row, comparison_results, error);
         }
 

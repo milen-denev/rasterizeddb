@@ -30,6 +30,9 @@
 //! file before a single key is stored. A torn or truncated snapshot is
 //! refused, never loaded in part.
 //!
+//! The same stream is what `--kv-warm-restart` hands to the next start, inside
+//! the file `core::warm_file` describes, which checks it.
+//!
 //! Like Redis's `BGSAVE`, this is a walk of a live store, not a frozen moment.
 //! Each key is consistent, and keys in different shards may come from
 //! slightly different instants.
@@ -37,9 +40,10 @@
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::store::{Slot, Value, now_ms};
+use super::store::{KvCache, Slot, Value, now_ms};
 use super::values::{HashVal, ListVal, SetVal, ZSet};
 use super::{DATABASES, KvCacheHandle, KvError};
 
@@ -133,59 +137,67 @@ fn encode(out: &mut Vec<u8>, slot: &Slot) {
     }
 }
 
+/// Each store as [`write_stream`] found it, with its version as its walk
+/// began.
+pub(super) type Walked = Vec<(Arc<KvCache>, u64)>;
+
+/// Writes every database's live keys to `out`, in the format above. Returns
+/// how many keys.
+pub(super) fn write_stream(handle: &KvCacheHandle, out: &mut dyn Write) -> std::io::Result<(usize, Walked)> {
+    let now = now_ms();
+    let mut keys = 0usize;
+    let mut versions = Vec::new();
+    let mut w = Crc { inner: out, hasher: crc32fast::Hasher::new() };
+    w.write_all(MAGIC)?;
+    let mut buf = Vec::with_capacity(64 * 1024);
+    for db in 0..DATABASES {
+        let Some(store) = handle.existing(db) else {
+            continue;
+        };
+        let version = store.total_version();
+        w.write_all(&(db as u32).to_le_bytes())?;
+        for cell in store.cells() {
+            buf.clear();
+            {
+                let shard = cell.lock.read();
+                for slot in shard.iter() {
+                    if !slot.is_expired(now) {
+                        encode(&mut buf, slot);
+                        keys += 1;
+                    }
+                }
+            }
+            w.write_all(&buf)?;
+        }
+        w.write_all(&[0])?;
+        versions.push((store.clone(), version));
+    }
+    w.write_all(&END.to_le_bytes())?;
+    let crc = w.hasher.clone().finalize();
+    w.inner.write_all(&crc.to_le_bytes())?;
+    Ok((keys, versions))
+}
+
 /// Writes every database's live keys. Returns how many keys.
 pub fn save(handle: &KvCacheHandle) -> Result<usize, KvError> {
     let path = handle.snapshot_path()?;
     let tmp = path.with_extension("snap.tmp");
     let io = |e: std::io::Error| KvError::Other(format!("{}: {e}", path.display()));
-    let now = now_ms();
-    let mut keys = 0usize;
-    // Each database's version as the walk began, recorded as saved only once
-    // the file is in place.
-    let mut versions = Vec::new();
-    {
+    let (keys, versions) = {
         let file = File::create(&tmp).map_err(io)?;
-        let mut w = Crc {
-            inner: BufWriter::with_capacity(1 << 20, file),
-            hasher: crc32fast::Hasher::new(),
-        };
-        w.write_all(MAGIC).map_err(io)?;
-        let mut buf = Vec::with_capacity(64 * 1024);
-        for db in 0..DATABASES {
-            let Some(store) = handle.existing(db) else {
-                continue;
-            };
-            let version = store.total_version();
-            w.write_all(&(db as u32).to_le_bytes()).map_err(io)?;
-            for cell in store.cells() {
-                buf.clear();
-                {
-                    let shard = cell.lock.read();
-                    for slot in shard.iter() {
-                        if !slot.is_expired(now) {
-                            encode(&mut buf, slot);
-                            keys += 1;
-                        }
-                    }
-                }
-                w.write_all(&buf).map_err(io)?;
-            }
-            w.write_all(&[0]).map_err(io)?;
-            versions.push((store.clone(), version));
-        }
-        w.write_all(&END.to_le_bytes()).map_err(io)?;
-        let crc = w.hasher.clone().finalize();
-        let mut inner = w.inner;
-        inner.write_all(&crc.to_le_bytes()).map_err(io)?;
-        let file = inner.into_inner().map_err(|e| io(e.into_error()))?;
+        let mut out = BufWriter::with_capacity(1 << 20, file);
+        let walked = write_stream(handle, &mut out).map_err(io)?;
+        let file = out.into_inner().map_err(|e| io(e.into_error()))?;
         file.sync_all().map_err(io)?;
-    }
+        walked
+    };
     fs::rename(&tmp, &path).map_err(io)?;
     if let Some(dir) = path.parent() {
         // The rename is what makes the new file the snapshot; a directory
         // that has not been synced can forget it happened.
         crate::core::sync_path::sync_dir(dir).map_err(io)?;
     }
+    // Recorded as saved only once the file is in place.
     for (store, version) in versions {
         store.saved_version.store(version, Ordering::Relaxed);
     }
@@ -311,46 +323,109 @@ fn decode<R: Read>(r: &mut Reader<R>) -> Option<Slot> {
     })
 }
 
+/// What a load came to, in keys.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Loaded {
+    pub restored: usize,
+    /// Expired since they were written.
+    pub expired: usize,
+    /// Past `maxmemory`, or the server is near its memory limit.
+    pub no_room: usize,
+}
+
 /// Loads `path` into the handle's databases. Returns how many keys were
-/// restored and how many had expired since the save.
-pub fn load(handle: &KvCacheHandle, path: &Path) -> Result<(usize, usize), KvError> {
+/// restored and how many had expired since the save. `behind`: on a thread
+/// that alone may hold the handle by now, and stops when it does.
+pub fn load(handle: &KvCacheHandle, path: &Path, behind: bool) -> Result<(usize, usize), KvError> {
     verify(path)?;
-    let corrupt = |what: String| KvError::Other(format!("{} is not a snapshot: {what}", path.display()));
-    let io = |e: std::io::Error| KvError::Other(format!("{}: {e}", path.display()));
-    let mut r = Reader {
-        r: BufReader::with_capacity(1 << 20, File::open(path).map_err(io)?),
-    };
-    r.exact::<8>().ok_or_else(|| corrupt("no magic".into()))?;
+    let file = File::open(path).map_err(|e| KvError::Other(format!("{}: {e}", path.display())))?;
+    let loaded = read_stream(handle, file, false, behind)
+        .map_err(|what| KvError::Other(format!("{} is not a snapshot: {what}", path.display())))?;
+    Ok((loaded.restored, loaded.expired))
+}
+
+/// Loads what a stop handed over (`core::warm_file`, which has checked it)
+/// into the handle's databases, within the bounds of now: this start may have
+/// been given less memory. The stores count as not saved, for no file of
+/// theirs is left.
+pub(super) fn load_handed_over(handle: &KvCacheHandle, payload: impl Read, behind: bool) -> Result<Loaded, String> {
+    read_stream(handle, payload, true, behind)
+}
+
+/// Empties every store: a load that did not succeed leaves none of its keys.
+pub(super) fn empty(handle: &KvCacheHandle) {
+    for db in 0..DATABASES {
+        if let Some(store) = handle.existing(db) {
+            store.flush();
+        }
+    }
+}
+
+/// Reads a whole stream into the handle's databases, or leaves them empty.
+fn read_stream(handle: &KvCacheHandle, stream: impl Read, handed_over: bool, behind: bool) -> Result<Loaded, String> {
+    let loaded = read_entries(handle, stream, handed_over, behind);
+    if loaded.is_err() {
+        empty(handle);
+    }
+    loaded
+}
+
+fn read_entries(handle: &KvCacheHandle, stream: impl Read, handed_over: bool, behind: bool) -> Result<Loaded, String> {
+    let mut r = Reader { r: BufReader::with_capacity(1 << 20, stream) };
+    if r.exact::<8>().as_ref() != Some(MAGIC) {
+        return Err("no magic".into());
+    }
     let now = now_ms();
-    let (mut restored, mut skipped) = (0usize, 0usize);
+    let mut loaded = Loaded::default();
+    // What the bound counts: a store, or the sixteen where they share one.
+    let shared = handle.inner().held.is_some();
+    let mut used = 0usize;
     loop {
-        let db = r.u32().ok_or_else(|| corrupt("missing database header".into()))?;
+        let db = r.u32().ok_or("missing database header")?;
         if db == END {
             break;
         }
         let db = db as usize;
         if db >= DATABASES {
-            return Err(corrupt(format!("database {db} is out of range")));
+            return Err(format!("database {db} is out of range"));
         }
         let store = handle.db(db);
+        if !shared {
+            used = 0;
+        }
+        let mut entries = 0u32;
         loop {
             match r.u8() {
                 Some(0) => break,
                 Some(1) => {}
-                _ => return Err(corrupt(format!("database {db}: malformed entry marker"))),
+                _ => return Err(format!("database {db}: malformed entry marker")),
             }
-            let slot = decode(&mut r).ok_or_else(|| corrupt(format!("database {db}: malformed entry")))?;
+            entries = entries.wrapping_add(1);
+            if behind && entries % 1024 == 0 && Arc::strong_count(handle.inner()) == 1 {
+                return Err("the database was closed meanwhile".into());
+            }
+            let slot = decode(&mut r).ok_or_else(|| format!("database {db}: malformed entry"))?;
             if slot.is_expired(now) {
-                skipped += 1;
+                loaded.expired += 1;
                 continue;
+            }
+            if handed_over {
+                let (cost, max) = (slot.cost(), super::max_memory());
+                if (max != 0 && used.saturating_add(cost) > max) || crate::core::memory_guard::near_limit(cost) {
+                    loaded.no_room += 1;
+                    continue;
+                }
+                used += cost;
             }
             let h = store.hash(slot.key());
             store.cell(h).lock.write().put(h, slot);
-            restored += 1;
+            loaded.restored += 1;
         }
-        store
-            .saved_version
-            .store(store.total_version(), Ordering::Relaxed);
+        if !handed_over {
+            store
+                .saved_version
+                .store(store.total_version(), Ordering::Relaxed);
+        }
     }
-    Ok((restored, skipped))
+    Ok(loaded)
 }

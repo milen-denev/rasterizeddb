@@ -15,6 +15,11 @@ gateway_name = @NAME@
 tls_cert = @CLIENT_CERT@
 tls_key = @CLIENT_KEY@
 auth = scram
+# What keys the salts that unknown roles are answered with. Unset, the API
+# token below does, which is right while every gateway of the cluster has the
+# same token. Otherwise name a file of random bytes (openssl rand -hex 32),
+# the same on every gateway.
+# login_salt_secret_file = /etc/rasterizeddb/secrets/login_salt
 
 # Shards: mTLS with the cluster's CA.
 shard_trust = ca:/etc/rasterizeddb/tls/ca.pem
@@ -34,6 +39,16 @@ shard_down_wait_secs = 30
 # And the portal can hold a shard first, so that open transactions end
 # before it stops (PUT /v1/shards/{id}/hold).
 shard_hold = on
+# From 1.2.10 on (a gateway of 1.2.9 or older does not start with a key it does
+# not know: uncomment this only once none has to read this file, and comment it
+# out before going back). keep: a session whose temporary tables or advisory
+# locks went with its shard goes on without them instead of ending with 57P01.
+# session_state_lost = end
+# Likewise: after an update by hand-over the old process keeps the sessions it
+# has for so many seconds, then closes the idle ones over so many (0 for the
+# first: it closes them at once). The host needs the memory for both.
+# handover_linger_secs = 3600
+# handover_linger_spread_secs = 300
 session_pool = 8
 # Per-database fair use: defaults for a database the portal set no limits
 # for (0 = unlimited); each database's own come from the configuration API.

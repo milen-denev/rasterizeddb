@@ -1115,6 +1115,7 @@ pub(super) fn window_calls(expr: &str) -> Vec<(usize, usize)> {
 /// and rounded to [`WindowSpec::output_scale`], as a row expression's slot
 /// is, so the bytes agree with what the row description announced.
 pub fn assign_output(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, String> {
+    use crate::core::cancel::{A_ROW, turn};
     let values = assign(rows, spec)?;
     let Some(around) = &spec.around else {
         return Ok(values);
@@ -1128,7 +1129,10 @@ pub fn assign_output(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>
     let scale = crate::core::rql::expr::display_scale(&around.expr);
     let ty = spec.result_type();
     let mut out = Vec::with_capacity(rows.len());
+    let mut room = crate::core::large_memory::Growth::in_engine();
+    let mut held = slots.iter().map(|(_, values)| held_by(values)).sum::<u64>();
     for (k, row) in rows.iter().enumerate() {
+        turn(A_ROW * 4)?;
         let mut row = row.clone();
         for (slot, values) in &slots {
             let Some(Some(bytes)) = values.get(k) else { continue };
@@ -1145,12 +1149,19 @@ pub fn assign_output(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>
         let value = crate::core::rql::expr::eval_output_planned(&around.expr, wide, &row, &around.schema)
             .map(|v| crate::core::rql::expr::coerce_to(v, &ty))
             .and_then(|v| crate::core::rql::expr::at_display_scale(v, scale))?;
+        held += value.held();
+        room.reach(held)?;
         out.push(match value {
             crate::core::rql::expr::Value::Data { bytes, .. } => Some(bytes),
             crate::core::rql::expr::Value::Null => None,
         });
     }
     Ok(out)
+}
+
+/// The memory a window's values take.
+pub fn held_by(values: &[WindowValue]) -> u64 {
+    values.iter().map(|v| 24 + v.as_ref().map_or(0, |b| b.capacity() as u64)).sum()
 }
 
 /// `ROWS FIRST n` where a frame would be: not SQL, but what
@@ -1285,6 +1296,7 @@ pub type WindowValue = Option<Vec<u8>>;
 /// range`, `numeric field overflow`, the grouped aggregate's wording. It used
 /// to answer NULL, which a client cannot tell from an all-NULL frame.
 pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, String> {
+    use crate::core::cancel::{A_ROW, turn};
     // By value, as `=` compares: `{"a":1}` and `{"a":1.0}`, `1 day` and
     // `24:00:00`, 0 and -0 are one partition each. A NULL is its own key (`None`), apart
     // from every value: its cell holds the type's zeroes (the NULL lives in
@@ -1317,17 +1329,24 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
     let mut partitions: Vec<Vec<usize>> = Vec::new();
     let mut numbered: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
     let mut key: Vec<u8> = Vec::new();
+    // What the partitions' keys, and then the values, take.
+    let mut room = crate::core::large_memory::Growth::in_engine();
+    let mut held = 0u64;
     if spec.partition_by.is_empty() {
         if !rows.is_empty() {
             partitions.push((0..rows.len()).collect());
         }
     } else {
         for (index, row) in rows.iter().enumerate() {
+            turn(A_ROW)?;
             key.clear();
             key_of(row, &spec.partition_by, &mut key);
+            turn(key.len())?;
             match numbered.get(key.as_slice()) {
                 Some(&at) => partitions[at].push(index),
                 None => {
+                    held += key.len() as u64 + 96;
+                    room.reach(held)?;
                     numbered.insert(key.clone(), partitions.len());
                     partitions.push(vec![index]);
                 }
@@ -1335,10 +1354,9 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
         }
     }
     drop(numbered);
+    held = 24 * rows.len() as u64;
 
     let mut out: Vec<WindowValue> = vec![None; rows.len()];
-    let mut room = crate::core::large_memory::Growth::default();
-    let mut made = 0u64;
     // `FILTER (WHERE …)`: whether each row of the input passes it, once.
     let passes: Option<Vec<bool>> = match &spec.filter {
         None => None,
@@ -1414,19 +1432,11 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
         // is no run of rows, and is folded for each row.
         let mut sliding = (spec.func.honours_frame() && spec.frame.exclude == Exclude::NoOthers)
             .then(|| Sliding::new(rows, &members, passes.as_deref(), spec));
-        // Rows looked at since the statement was last asked whether to stop.
-        let mut looked = 0usize;
-        // What the lists collected for the rows take: each row has its own.
-        let collects = matches!(spec.func, WindowFunc::Aggregate(of) if of.collects());
         // `NTILE`: the bucket count and the row it was read on, the first
         // that gives one. The rows before it have no bucket.
         let mut buckets: Option<(usize, usize)> = None;
         for (position, index) in members.iter().enumerate() {
-            crate::core::rql::join::stop_if_cancelled(position)?;
-            if collects && position > 0 {
-                made += out[members[position - 1]].as_ref().map_or(0, |v| v.len() as u64);
-                room.reach(made)?;
-            }
+            turn(A_ROW)?;
             let (row_number, rank, dense) = ranks[position];
             if spec.first.is_some_and(|first| spec.func == WindowFunc::DenseRank && dense > first) {
                 break;
@@ -1496,8 +1506,16 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
                     let (lo, hi) = frame_range(spec, position, count, &ctx)?;
                     if let Some(sliding) = &mut sliding {
                         out[*index] = if lo > hi { sliding.empty() } else { sliding.over(lo, hi, nth)? };
+                        held += out[*index].as_ref().map_or(0, |v| v.capacity() as u64);
+                        room.reach(held)?;
                         continue;
                     }
+                    // Such a row's frame is read again.
+                    let each = match spec.func {
+                        WindowFunc::FirstValue | WindowFunc::LastValue | WindowFunc::NthValue => 4,
+                        _ => 32,
+                    };
+                    turn((hi + 1).saturating_sub(lo) * each)?;
                     // `EXCLUDE`: the current row, its peers, or both, taken
                     // back out of the frame.
                     let peer_lo = (ranks[position].1 - 1).max(0) as usize;
@@ -1508,11 +1526,6 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
                         Exclude::Group => (peer_lo..=peer_hi).contains(&p),
                         Exclude::Ties => p != position && (peer_lo..=peer_hi).contains(&p),
                     };
-                    looked += (hi + 1).saturating_sub(lo);
-                    if looked > 1 << 16 {
-                        looked = 0;
-                        crate::core::rql::join::cancel_reason()?;
-                    }
                     let mut frame: Vec<usize> = if lo > hi {
                         Vec::new()
                     } else {
@@ -1532,6 +1545,8 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
                     }
                 }
             };
+            held += out[*index].as_ref().map_or(0, |v| v.capacity() as u64);
+            room.reach(held)?;
         }
     }
 
@@ -1608,6 +1623,8 @@ fn compare_by_order(
     order_by: &[(SchemaField, bool, bool)],
 ) -> std::cmp::Ordering {
     use std::cmp::Ordering;
+    // Asked by sorts, which cannot fail, and for every row's peers.
+    crate::core::cancel::must_turn(32);
     for (field, descending, nulls_first) in order_by {
         // `None` for a NULL (typed NULL by the per-row retyping; its bytes
         // are the type's zeroes, which sorted it among the 0s).
@@ -1723,13 +1740,22 @@ struct Sliding<'a> {
     tails_from: usize,
     /// The list collected over the last frame: many rows share one.
     list: Option<WindowValue>,
+    /// The memory `cells` and `tails` take.
+    room: crate::core::large_memory::Growth,
 }
 
 impl<'a> Sliding<'a> {
     fn new(rows: &'a [Row], members: &[usize], passes: Option<&[bool]>, spec: &'a WindowSpec) -> Sliding<'a> {
         use crate::core::rql::aggregate::Acc;
         let passed = |m: &usize| passes.is_none_or(|p| p[*m]);
-        let cells: Vec<Option<&[u8]>> = members.iter().filter(|m| passed(m)).map(|m| argument_cell(rows, *m, spec)).collect();
+        let cells: Vec<Option<&[u8]>> = members
+            .iter()
+            .filter(|m| passed(m))
+            .map(|m| {
+                crate::core::cancel::must_turn(crate::core::cancel::A_ROW);
+                argument_cell(rows, *m, spec)
+            })
+            .collect();
         let before = passes.is_some().then(|| {
             let mut n = 0;
             let mut before = Vec::with_capacity(members.len() + 1);
@@ -1772,6 +1798,7 @@ impl<'a> Sliding<'a> {
             tails: Vec::new(),
             tails_from: 0,
             list: None,
+            room: crate::core::large_memory::Growth::in_engine(),
         }
     }
 
@@ -1789,7 +1816,7 @@ impl<'a> Sliding<'a> {
         if from >= to {
             return Ok(self.empty());
         }
-        let owned = |cell: Option<&[u8]>| cell.map(<[u8]>::to_vec);
+        let owned = |cell: Option<&[u8]>| cell.map(copied);
         Ok(match self.spec.func {
             WindowFunc::Count => {
                 let n = if self.spec.argument.is_some() { self.values_before[to] - self.values_before[from] } else { to - from };
@@ -1817,7 +1844,7 @@ impl<'a> Sliding<'a> {
         }
         let wanted = if self.spec.func.takes_least() { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
         for at in self.to..to {
-            crate::core::rql::join::stop_if_cancelled(at)?;
+            crate::core::cancel::turn(32)?;
             let Some(new) = self.cells[at] else { continue };
             // Of texts equal but for their case the last is given, as in
             // PostgreSQL.
@@ -1845,7 +1872,7 @@ impl<'a> Sliding<'a> {
             self.best.pop_front();
             self.best_keys.pop_front();
         }
-        Ok(self.best.front().and_then(|b| self.cells[*b]).map(<[u8]>::to_vec))
+        Ok(self.best.front().and_then(|b| self.cells[*b]).map(copied))
     }
 
     fn total(&mut self, from: usize, to: usize) -> Result<WindowValue, String> {
@@ -1861,7 +1888,8 @@ impl<'a> Sliding<'a> {
             && (from, to) == (self.from, self.to)
             && let Some(list) = &self.list
         {
-            return Ok(list.clone());
+            // Each row has a copy of its own.
+            return Ok(list.as_deref().map(copied));
         }
         if from < self.from || to < self.to || (!*exact && from != self.from) {
             *sum = fresh.clone();
@@ -1869,7 +1897,7 @@ impl<'a> Sliding<'a> {
             (self.turn, self.to) = (from, from);
         }
         for at in self.to..to {
-            crate::core::rql::join::stop_if_cancelled(at)?;
+            crate::core::cancel::turn(32)?;
             if collects || self.cells[at].is_some() {
                 sum.accumulate(self.cells[at], ty);
             }
@@ -1884,9 +1912,11 @@ impl<'a> Sliding<'a> {
             // Past the rows the tails cover: tails of what the sum holds, and
             // a new sum. Each row is turned over once.
             self.tails.clear();
+            let made = (to - from) * std::mem::size_of::<crate::core::rql::aggregate::Acc>();
+            self.room.reach((std::mem::size_of_val(self.cells.as_slice()) + made) as u64)?;
             let mut tail = fresh.clone();
             for at in (from..to).rev() {
-                crate::core::rql::join::stop_if_cancelled(at)?;
+                crate::core::cancel::turn(32)?;
                 if self.cells[at].is_some() {
                     tail.accumulate(self.cells[at], ty);
                 }
@@ -2112,7 +2142,14 @@ fn frame_range(
 
 /// The argument column's bytes for one row, or `None` when it holds nothing.
 fn argument_bytes(rows: &[Row], index: usize, spec: &WindowSpec) -> Option<Vec<u8>> {
-    argument_cell(rows, index, spec).map(<[u8]>::to_vec)
+    argument_cell(rows, index, spec).map(copied)
+}
+
+/// A value of the partition as an answer's own. A frame of long values copies
+/// each of them, and so does each row that shows one.
+fn copied(bytes: &[u8]) -> Vec<u8> {
+    crate::core::cancel::must_turn(bytes.len());
+    bytes.to_vec()
 }
 
 fn argument_cell<'a>(rows: &'a [Row], index: usize, spec: &WindowSpec) -> Option<&'a [u8]> {

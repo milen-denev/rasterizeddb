@@ -260,6 +260,28 @@ pub(crate) fn relation_span_at(toks: &[Tok<'_>], mut i: usize) -> Option<(String
     Some((word_text(name, name_quoted), start, j))
 }
 
+/// Whether `sql` is a `CREATE TABLE [IF NOT EXISTS] pg_temp.t …`: a temporary
+/// table, as PostgreSQL makes it.
+pub(crate) fn made_in_pg_temp(sql: &str) -> bool {
+    pg_temp_create(sql).is_some()
+}
+
+/// Where the `TABLE` ends in a [`made_in_pg_temp`] statement, and where its
+/// `pg_temp.` is.
+pub(crate) fn pg_temp_create(sql: &str) -> Option<(usize, std::ops::Range<usize>)> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"pg_temp") {
+        return None;
+    }
+    let (toks, spans) = tokens_spanned(sql);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| is_kw(t, w));
+    if !(kw(0, "CREATE") && kw(1, "TABLE")) {
+        return None;
+    }
+    let at = if kw(2, "IF") && kw(3, "NOT") && kw(4, "EXISTS") { 5 } else { 2 };
+    (kw(at, "pg_temp") && toks.get(at + 1) == Some(&Tok::Punct('.')) && matches!(toks.get(at + 2), Some(Tok::Word { .. })))
+        .then(|| (spans[1].end, spans[at].start..spans[at + 2].start))
+}
+
 /// Past an optional alias (`AS a`, `a`, `a (c1, c2)`) after a relation.
 pub(crate) fn skip_alias(toks: &[Tok<'_>], mut i: usize) -> usize {
     if toks.get(i).is_some_and(|t| is_kw(t, "AS")) {
@@ -1605,6 +1627,17 @@ fn relation_list(toks: &[Tok<'_>], mut i: usize, mode: TableMode, out: &mut Vec<
         }
         return i;
     }
+}
+
+/// The tables an `ALTER TABLE`, `DROP TABLE`, `CREATE INDEX` or `TRUNCATE`
+/// changes; none for any other statement.
+#[cfg(feature = "sharding")]
+pub(crate) fn changed_tables(sql: &str) -> Vec<String> {
+    if let Some(truncate) = super::truncate::parse(sql) {
+        return truncate.map(|t| t.tables).unwrap_or_default();
+    }
+    let (toks, _) = tokens_spanned(sql);
+    ddl_targets(&toks).unwrap_or_default().into_iter().map(|(name, _)| name).collect()
 }
 
 /// The ACCESS EXCLUSIVE targets of a DDL statement, or `None` if `toks` is

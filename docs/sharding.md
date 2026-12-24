@@ -266,6 +266,9 @@ synchronous_commit, txn_start_time}`; the last is a new executor input, so
     two-phase transaction of the gateway's own: every shard's rows change or
     none do. It needs `unrouted = fan_out`, as a fan-out read does; a
     reference table's write needs nothing;
+  - a block that wrote on several shards and changed the schema on one is
+    refused at its COMMIT with `0A000` (`shard N could not prepare: …`), and
+    every shard rolls back. Send schema changes outside such a block;
   - a multi-row `INSERT … VALUES (…), (…)` is split by the shard each row
     goes to, and each shard's rows are sent to it as one INSERT, in the same
     transaction: a duplicate key in one row inserts none. `RETURNING` rows
@@ -565,6 +568,43 @@ today:
 | Ids below the forgotten horizon read Committed (`status.rs:1090-1091`) | Forgetting never passes a prepared id | an aborted prepared branch never reads Committed *(forget past it)* |
 | A missing settled block reads Committed (`status.rs:1096-1097`) | A prepared id never lands in a settled block | settle while prepared: block stays dense *(settle past it)* |
 
+**As built on one shard** (`core/database/prepared.rs`, 1.2.10):
+
+- `PREPARE TRANSACTION` records every live id of the transaction PREPARED and
+  every rolled-back savepoint Aborted in one write of the status log. A
+  multi-row `UPDATE` or `DELETE` is a savepoint too. The transaction's line in
+  `rdb_prepared` names its savepoints, and the next start builds the family
+  again from it before anything reads an outcome.
+- Its row, referenced-key and table locks stay with it to the outcome, and are
+  kept in `rdb_prepared.<id>` for the next start, which takes them again before
+  the database serves. A statement that needs one waits, up to its
+  `lock_timeout`. `pg_locks` lists them without a `pid`.
+- What `COMMIT` would refuse (a deferred foreign key, a serialization failure)
+  is refused at `PREPARE`.
+- A block that changed the schema is refused with `0A000`, and rolled back: its
+  undo ends with the session. Temporary tables do not count.
+- A start records a PREPARED id that `rdb_prepared` does not name as Aborted:
+  its `PREPARE` was never answered. It does so only when the file was read, or
+  is not there. A file that cannot be read ends nothing.
+- `COMMIT PREPARED` of a transaction that was rolled back is `40001`, and
+  `ROLLBACK PREPARED` of one that was committed is `55000`.
+- In a Raft group with one leader, an entry of another leader that meets a row
+  written or locked by a transaction prepared here, or waits for a table of it,
+  rolls that one back (`Database::prepared_gives_way`): the group has decided,
+  and this member must apply it. `rdb_prepared.<id>` then says so, and `COMMIT
+  PREPARED` is `40001` after a restart too. Tested by `tools/certified/cluster_test.py --only leader-prepared`.
+- When the answer to a proposed commit is lost, both outcomes are `08007` until
+  the entry has been applied here or never will be: this member leads, and has
+  applied what was committed before it did. A certified group finds out by a
+  second `COMMIT PREPARED`, whose entry it refuses if it has the first; until
+  then `ROLLBACK PREPARED` is refused.
+
+Known limits: in a Raft group the leader alone holds a prepared transaction, so
+a failover loses it: the next leader does not know it, and does not know its
+locks either. In a certified group, a `ROLLBACK PREPARED` after a restart cannot
+tell whether a commit was proposed before it. A replication slot gets a
+transaction prepared before a restart only if it was made before the `PREPARE`.
+
 These rules are built in phase 5, for 2PC only. Phase 3's commit path never
 records PREPARED (§9.2), so it leaves the status-log and vacuum horizons
 untouched. Cross-shard transactions run with `lock_timeout = 10s`; a distributed
@@ -598,7 +638,8 @@ columns run on the leader and replicate as values.
   phase 3 each reservation is a `SeqReserve` entry in the shard's log, committed
   before any value is issued, so no leader, deposed or new, reissues one. Moved
   rows keep their values and the source never reissues its space. Global order
-  is lost, as in Citus.
+  is lost, as in Citus. A column added later (`ADD COLUMN … BIGSERIAL`) has a
+  sequence of its own, held to the same values by `MINVALUE` and `MAXVALUE`.
 - **Row ids are replica-local.** They are drawn inside `RowPointer::new` by
   `last_id.fetch_add` with no way to pass one in (`core/row/row_pointer.rs:946-956`),
   and nothing needs them equal: follower apply and moves address rows by PK,
@@ -654,8 +695,15 @@ DDL is not transactional ("DDL is not transactional"), so a fan-out to 128
 shards can half-apply. It is a resumable procedure.
 
 1. The gateway takes the authority's DDL lock (`55P03` on timeout); the
-   authority appends `SCHEMA{epoch = n+1, ddl_id, sql}`. Physical-rewrite DDL
-   stays refused, as on one node until partitioning phase 6.
+   authority appends `SCHEMA{epoch = n+1, ddl_id, sql}`. DDL that
+   reads or rewrites rows (and `TRUNCATE`, `VACUUM`) runs on every shard over
+   the partitions it holds; a client's statement over all rows stays refused
+   there (`RDB02`). So does any schema change, of rows or not, when a gateway
+   sent it to a shard of its own choice (a `DO` block, a function call, a
+   native request without `route=`): the gateway tells the shard when its
+   client named it by a route key (`SET rdb.shard_named = on`), and only then
+   does the shard run it. Temporary tables, a map of one shard, a pinned role
+   and a database the shard holds whole are exempt.
 2. Each shard leader applies `DdlApply{ddl_id, epoch, sql}` idempotently, records
    it, and acks a **schema fingerprint** per table: a 128-bit hash of
    `TableSchema` including every `write_order`, the dropped-column history and
@@ -929,6 +977,9 @@ attack finds stale reads when the bound is broken.
   index, loudly (`shard_replica_halted`). It never skips or continues. The
   group serves while it has a quorum; the replica is replaced as a learner
   (§10.1).
+- **A leader that cannot finish its own commit halts as well**, once the group
+  has accepted the entry (docs/certified-replication.md §7c): it would lead
+  without rows its followers have. A restart applies the entry.
 - **Followers keep warm indexes for what they write.** The hooks run on every
   partition the follower writes, and partitions written in the last
   `shard_follower_warm_secs` are exempt from idle close. Without
@@ -1125,6 +1176,23 @@ first key level, when TYPE hashes as that level does), so they read only the
 moving range and never reach another shard's span. During the last, fenced
 round a gateway holds an autocommit statement refused `57P03 … fenced for a
 move` and retries it (up to `retries`, 200 ms apart) instead of failing it.
+
+**Schema changes during a move, as built.** Finish them before a move, or
+send them after it. What is sent while one runs is done whole on a shard or
+refused whole there; no row is lost or on both shards:
+
+| When | A rewrite, `ADD COLUMN … DEFAULT` or `TRUNCATE` on the source | On the destination |
+|---|---|---|
+| Blocks fenced | `57P03`, nothing changed | done |
+| New map installed, until the source gives the blocks up | `RDB02`, nothing changed | done |
+| After | done | done |
+
+- Send a refused statement to that shard again after the move.
+- A `TRUNCATE` meant for every shard is sent to every shard again: rows the
+  move copied after the destination's `TRUNCATE` are still there.
+- A partitioned table made on the source while a move runs is not among the
+  tables it copies. The move finds it once the source is fenced, fails and is
+  undone; run it again.
 
 **Offline (phase 2), after the span edits of §5.2 exist.**
 

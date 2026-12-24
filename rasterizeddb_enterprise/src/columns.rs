@@ -969,7 +969,10 @@ fn dek(db: &Database, c: &Col) -> Result<crypto::Dek, String> {
 fn open_dek(db: &Database, c: &Col, cache: &Mutex<HashMap<u128, crypto::Dek>>) -> Result<crypto::Dek, String> {
     let g = crate::ledger::guard().ok_or("XX000: the ledger guard is not installed")?;
     let plain = crate::vault::key_open(g, &db.ledger_store(), &vault_schema(db, &c.vault)?, &c.key, &c.wrapped, &dek_aad(c.id))
-        .map_err(|e| format!("could not unwrap the key of encrypted column {}.{}: {e}", c.table, c.column))?;
+        .map_err(|e| {
+            // Under its own code: 42501 for a vault the operator has not approved.
+            rasterizeddb_core::core::notice::within(&format!("could not unwrap the key of encrypted column {}.{}", c.table, c.column), &e)
+        })?;
     if plain.len() != 32 {
         return Err("XX001: an encrypted column's key is not 32 bytes".into());
     }

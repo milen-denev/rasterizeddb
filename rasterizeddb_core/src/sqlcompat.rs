@@ -416,9 +416,33 @@ pub(crate) fn render_text(tokens: &[Token]) -> String {
 pub(crate) const TEMP_PREFIX: &str = crate::core::tenant_quota::CLIENT_TEMP_PREFIX;
 
 pub(crate) fn temp_table_prefix(protocol: &str, connection: u64) -> String {
+    format!("{}{connection}_", boot_prefix(protocol))
+}
+
+/// What the names of this run's tables of `protocol` begin with.
+fn boot_prefix(protocol: &str) -> String {
+    format!("{TEMP_PREFIX}{protocol}_{}_", this_run())
+}
+
+/// This run of the process, as the names of its tables say it.
+pub(crate) fn this_run() -> String {
     static BOOT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let boot = *BOOT.get_or_init(|| fastrand::u32(..));
-    format!("{TEMP_PREFIX}{protocol}_{boot:08x}_{connection}_")
+    format!("{:08x}", BOOT.get_or_init(|| fastrand::u32(..)))
+}
+
+/// The run that made `table`, a temporary table of either protocol. A SQL
+/// Server `##table`'s name says none (`__rdb_tmp_tds_global_…`).
+pub(crate) fn run_of(table: &str) -> Option<&str> {
+    let (_, rest) = table.strip_prefix(TEMP_PREFIX)?.split_once('_')?;
+    let run = rest.split('_').next()?;
+    (run.len() == 8 && run.bytes().all(|b| b.is_ascii_hexdigit())).then_some(run)
+}
+
+/// Whether `table` holds a temporary table of `protocol` that another run of
+/// this process made. A SQL Server `##table`'s name says no run
+/// (`__rdb_tmp_tds_global_…`): not one of these.
+pub(crate) fn of_another_run(protocol: &str, table: &str) -> bool {
+    table.starts_with(&format!("{TEMP_PREFIX}{protocol}_")) && run_of(table).is_some_and(|run| run != this_run())
 }
 
 /// A number for each connection of this process.
@@ -431,7 +455,8 @@ pub(crate) fn kw(tokens: &[Token], i: usize, word: &str) -> bool {
     tokens.get(i).is_some_and(|t| t.is_word(word))
 }
 
-/// The index of the next depth-0 word among `words`, from `from`.
+/// The index of the next depth-0 word among `words`, from `from`. A word
+/// after a dot is a column's or a table's name (`u.union`).
 pub(crate) fn find_top(tokens: &[Token], from: usize, words: &[&str]) -> Option<usize> {
     let mut depth = 0i32;
     for (i, t) in tokens.iter().enumerate().skip(from) {
@@ -439,7 +464,7 @@ pub(crate) fn find_top(tokens: &[Token], from: usize, words: &[&str]) -> Option<
             depth += 1;
         } else if t.is_op(")") {
             depth -= 1;
-        } else if depth == 0 && words.iter().any(|w| t.is_word(w)) {
+        } else if depth == 0 && words.iter().any(|w| t.is_word(w)) && !(i > 0 && tokens[i - 1].is_op(".")) {
             return Some(i);
         }
     }

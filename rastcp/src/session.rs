@@ -147,6 +147,7 @@ pub struct AuthChannel<'a> {
     binding: ChannelBinding,
     peer: Peer,
     peer_certificate: Option<Vec<u8>>,
+    multiplexed: bool,
 }
 
 impl<'a> AuthChannel<'a> {
@@ -162,7 +163,21 @@ impl<'a> AuthChannel<'a> {
             binding,
             peer,
             peer_certificate: None,
+            multiplexed: false,
         }
+    }
+
+    /// The same channel, of a `rastcp/2` connection.
+    pub fn with_multiplexed(mut self, multiplexed: bool) -> Self {
+        self.multiplexed = multiplexed;
+        self
+    }
+
+    /// Whether many requests may be in flight on the connection once it is
+    /// authenticated, as [`crate::server::ConnectionInfo::multiplexed`] will
+    /// say; set on a server's channel.
+    pub fn multiplexed(&self) -> bool {
+        self.multiplexed
     }
 
     /// The same channel, carrying the certificate the client presented in the

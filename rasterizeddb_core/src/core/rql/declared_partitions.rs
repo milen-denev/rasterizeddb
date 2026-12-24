@@ -58,7 +58,7 @@ use crate::core::rql::nullable;
 /// The per-database system table of parents and partitions.
 pub const PART_TABLE: &str = "__rdb_partitions";
 
-const PART_TABLE_DDL: &str = "CREATE TABLE __rdb_partitions (name TEXT PRIMARY KEY, parent TEXT NOT NULL, \
+pub(crate) const PART_TABLE_DDL: &str = "CREATE TABLE __rdb_partitions (name TEXT PRIMARY KEY, parent TEXT NOT NULL, \
      strategy TEXT NOT NULL, key_column TEXT NOT NULL, bound TEXT NOT NULL, recipe TEXT NOT NULL)";
 
 /// How long the names read from the catalogue table are trusted; as
@@ -1803,9 +1803,12 @@ pub(crate) fn run(
         let purpose = recognize_query_purpose(&sql).ok_or_else(|| format!("could not parse: {sql}"))?;
         let response = match tx {
             Some(tx) => executor::execute_in_txn(purpose, database, tx).await,
-            None => tokio::spawn(executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database))
-                .await
-                .map_err(|e| format!("the partition catalogue statement did not finish: {e}"))?,
+            None => {
+                let work = executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database);
+                tokio::spawn(crate::core::statement_clock::as_the_session(work))
+                    .await
+                    .map_err(|e| format!("the partition catalogue statement did not finish: {e}"))?
+            }
         };
         if response.first() == Some(&3) {
             return Err(String::from_utf8_lossy(&response[1..]).to_string());
@@ -2206,12 +2209,14 @@ pub(crate) fn generated_key(database: &Database, table: &str, keys: &[String]) -
 /// the key. `None` for any other table. The caller holds ROW EXCLUSIVE on
 /// it, which keeps an `ATTACH` of it off until the statement ends.
 ///
-/// Not for what a peer sends: its rows were held to this where they were
-/// written, and it sends the steps of a moved row one at a time. Nor for an
-/// entry of a Raft group's log, which may have made the catalogue itself.
+/// Not for what a peer or a Raft group's leader sends: its rows were held to
+/// this where they were written, and it sends the steps of a moved row one at
+/// a time. Nor could the apply of an entry read the rules here: the entry that
+/// makes their table holds it exclusively until its commit, and the apply
+/// waited for itself, on every follower, at the first `PARTITION BY`.
 pub(crate) async fn row_bound(database: &Arc<Database>, schema: &TableSchema, tx: TxId) -> Result<Option<Arc<RowBound>>, String> {
     let name = schema.name.as_str();
-    if is_no_partition(database, name) || database.replication.is_applying(tx) {
+    if is_no_partition(database, name) || crate::core::rql::executor::applied_here(database, tx) {
         return Ok(None);
     }
     #[cfg(feature = "sharding_raft")]

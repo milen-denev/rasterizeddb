@@ -257,6 +257,9 @@ fn decode(text: &str) -> Option<(TxId, Undo)> {
 /// each name unquoted; `None` for any other statement (a column's or a
 /// constraint's rename included).
 pub(crate) fn rename_target(sql: &str) -> Option<(String, String)> {
+    if !crate::core::sql_scan::starts_with_keyword(sql.trim_start(), "ALTER") {
+        return None;
+    }
     let words: Vec<&str> = sql.trim().trim_end_matches(';').split_whitespace().collect();
     let upper = |i: usize| words.get(i).map(|w| w.to_ascii_uppercase()).unwrap_or_default();
     if upper(0) != "ALTER" || upper(1) != "TABLE" {
@@ -923,6 +926,30 @@ impl Database {
         })
     }
 
+    /// The tables whose changes in block `root` keep it from being prepared
+    /// (`PREPARE TRANSACTION`): those its rollback would have to undo, and
+    /// those a drop still waits for. The undo runs in the session's block,
+    /// and a start runs it for every transaction that has not committed, a
+    /// prepared one too; and a `COMMIT PREPARED` runs no drops. Not the
+    /// session's temporary tables, which end with the session whatever
+    /// becomes of the transaction, nor a table created and gone again.
+    #[cfg(feature = "sharding_2pc")]
+    pub(crate) fn block_ddl_unprepared(&self, root: TxId) -> Vec<String> {
+        let mut tables: Vec<String> = Vec::new();
+        for step in self.block_ddl.get(&root).iter().flat_map(|steps| steps.iter()) {
+            let table = match &step.undo {
+                Undo::Restore { table, .. } | Undo::Swapped { table, .. } | Undo::DropAtCommit { table, .. } => table,
+                Undo::Renamed { to, .. } => to,
+                Undo::Drop { table } if self.has_table(table) || self.is_partitioned(table) => table,
+                Undo::Drop { .. } => continue,
+            };
+            if !crate::core::mvcc::row_locks::is_temporary(table) && !tables.contains(table) {
+                tables.push(table.clone());
+            }
+        }
+        tables
+    }
+
     /// Block `root`'s deferred drops, taken out to run (`None`: every one;
     /// `Some(table)`: that table's, which a `CREATE TABLE` of its name in the
     /// block sets aside first, [`set_aside`]), oldest first. The caller owns
@@ -1382,7 +1409,8 @@ impl Database {
 /// Moves each counter among `sequences` that is spelled `<from>_<column>_seq`
 /// to `<to>_<column>_seq`, keeping the larger where both count.
 fn carry_counters(database: u64, sequences: &[String], from: &str, to: &str) {
-    let prefix = format!("{}_", from.to_ascii_lowercase());
+    // As the sequences are spelled, whatever the table's name holds.
+    let prefix = format!("{}_", crate::core::sql_scan::stored_identifier(&from.to_ascii_lowercase()));
     for name in sequences {
         let Some(column) = name.strip_prefix(&prefix).and_then(|rest| rest.strip_suffix("_seq")) else { continue };
         crate::core::rql::sequence::rename(database, name, &crate::core::rql::sequence::sequence_name(to, column));
@@ -1504,7 +1532,7 @@ pub(super) async fn recover_files(
     seeds: &super::SeedCache,
     tables: &mut [(String, u64)],
     spared: &mut Vec<(u64, u64)>,
-    committed: impl Fn(TxId) -> bool,
+    outcome: impl Fn(TxId) -> std::io::Result<bool>,
 ) -> Vec<Recovered> {
     let mut later = Vec::new();
     let Some(root) = io_pointers.get_location() else { return later };
@@ -1526,6 +1554,29 @@ pub(super) async fn recover_files(
             None => warn!("Malformed block DDL intent {}; leaving it in place", path.display()),
         }
     }
+    // How each ended, asked once. Not readable, its intents stay as they are
+    // for the next start, as one whose move back fails does: undone or
+    // discarded on a guess, a table would lose what it holds.
+    let mut ended: std::collections::HashMap<TxId, bool> = std::collections::HashMap::new();
+    intents.retain(|(path, tx, undo)| {
+        if ended.contains_key(tx) {
+            return true;
+        }
+        match outcome(*tx) {
+            Ok(committed) => {
+                ended.insert(*tx, committed);
+                true
+            }
+            Err(e) => {
+                error!("How transaction {tx} ended could not be read ({e}); leaving its DDL intent {} in place", path.display());
+                if let Undo::Swapped { old_uid, new_uid, .. } = undo {
+                    spared.push((*old_uid, *new_uid));
+                }
+                false
+            }
+        }
+    });
+    let committed = |tx: TxId| ended.get(&tx).copied().unwrap_or(false);
     // The transactions undone whole once open: uncommitted, and renamed.
     let renaming: std::collections::HashSet<TxId> = intents
         .iter()
@@ -1675,7 +1726,19 @@ impl Database {
     /// none). A table created under the name since is left alone.
     async fn finish_committed_drop(&self, table: &str, incarnation: u128) -> io::Result<()> {
         if self.relation(table).is_none() {
-            return Ok(());
+            if !self.is_unopened(table) {
+                return Ok(());
+            }
+            // Its files cannot say whether it is the one: the intent stays
+            // for the start that opens it. Taken away here, the table the
+            // block dropped was back with its disk.
+            if incarnation != 0 {
+                return Err(io::Error::other(format!(
+                    "it is not open; the start that opens it drops it, or DROP TABLE {} FORCE does now",
+                    crate::core::rql::ctas::quote_ident(table)
+                )));
+            }
+            return self.drop_unopened(table, false).await.map(drop);
         }
         if incarnation != 0 && self.incarnation_of(table) != incarnation {
             info!("Not dropping \"{table}\": the table under that name is not the one a committed block dropped");

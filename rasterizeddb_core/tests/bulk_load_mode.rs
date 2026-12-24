@@ -6,6 +6,8 @@
 //! throughout, survives the sync, and is still there after the database is
 //! reopened — which is the only thing a sync is for.
 
+#![recursion_limit = "256"]
+
 use rasterizeddb_core::{
     BATCH_SIZE, MAX_PERMITS_THREADS,
     core::{

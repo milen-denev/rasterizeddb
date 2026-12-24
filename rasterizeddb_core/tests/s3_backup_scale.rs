@@ -19,6 +19,8 @@
 //!   cargo test -p rasterizeddb_core --features s3_backup --test s3_backup_scale -- --nocapture
 //! ```
 
+#![recursion_limit = "256"]
+
 #![cfg(feature = "s3_backup")]
 
 use rasterizeddb_core::core::backup::manifest::RecoveryTarget;

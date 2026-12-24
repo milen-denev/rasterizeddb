@@ -346,6 +346,13 @@ fn statement_recognition_claims_the_whole_phrase_and_no_more() {
     assert_eq!(for_database("SELECT 1 FOR DATABASE x"), None);
     assert_eq!(for_database("STORAGE PLACE TABLE fordatabase AT 'kv:a'"), None);
     assert_eq!(for_database("STORAGE FOR DATABASE x"), Some(("STORAGE", "x".to_string())));
+    // Spaces outside ASCII are part of a path, and a path may end as the tail.
+    assert_eq!(
+        for_database("STORAGE ADD LOCATION '/mnt/a\u{a0}' FOR DATABASE x"),
+        Some(("STORAGE ADD LOCATION '/mnt/a\u{a0}'", "x".to_string()))
+    );
+    assert_eq!(for_database("STORAGE ADD LOCATION '/mnt/a\u{a0}'"), None);
+    assert_eq!(for_database("STORAGE ADD LOCATION '/mnt/a FOR DATABASE x'"), None);
     assert!(is_storage_statement("STORAGE ADD LOCATION '/mnt/b'"));
     assert!(is_storage_statement("  show storage locations;  "));
     assert!(is_storage_statement("SHOW STORAGE"));
@@ -946,13 +953,7 @@ fn a_guarded_pool_file_leads_into_no_other_database() {
     let inside = format!("{mine}/moved");
 
     let read = |text: &str, guarded: bool| {
-        let mut state = PoolState {
-            policy: PlacementPolicy::Primary,
-            min_free_bytes: DEFAULT_MIN_FREE_BYTES,
-            locations: Vec::new(),
-            placements: HashMap::new(),
-            aliases: Vec::new(),
-        };
+        let mut state = PoolState::new(Vec::new());
         let left_out = parse_pool(text, &mine, &mut state, guarded).unwrap();
         let locations: Vec<String> = state.locations.iter().map(|l| l.path.clone()).collect();
         (left_out, locations, state.placements)

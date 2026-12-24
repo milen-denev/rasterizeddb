@@ -559,3 +559,118 @@ async fn a_condition_in_brackets_has_a_truth_to_test() {
     )
     .await;
 }
+
+/// `CREATE TABLE … AS` and `SELECT INTO` of a computed enum: an aggregate, a
+/// cast, a set operation's, one read through `WITH`. Mutation: the columns
+/// not said to the statement that makes the table, each is `text`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_computed_column_of_a_new_table_keeps_its_enum() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    for sql in [
+        "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')",
+        "CREATE TABLE en (id INT, m mood)",
+        "INSERT INTO en VALUES (1, 'happy'), (2, 'sad'), (3, 'ok')",
+        "CREATE TABLE c1 AS SELECT 'ok'::mood AS a, max(m) AS b, m::text AS c, coalesce(min(m), 'sad') AS d FROM en GROUP BY m",
+        "CREATE TABLE c2 (x, y) AS WITH w AS (SELECT id, m FROM en) SELECT id, m FROM w UNION ALL SELECT id, m FROM en",
+        "SELECT max(m) AS top INTO c3 FROM en",
+        "CREATE TABLE c4 AS SELECT CASE WHEN id > 1 THEN m END AS k, id FROM en WITH NO DATA",
+        "CREATE TEMP TABLE c5 ON COMMIT PRESERVE ROWS AS SELECT least(m, 'ok') AS l FROM en",
+        "CREATE TABLE c6 AS WITH w AS (SELECT m FROM en) SELECT max(m) AS m FROM w",
+    ] {
+        run(&c, sql).await;
+    }
+    answers(
+        &c,
+        &[
+            (
+                "SELECT table_name, column_name, udt_name FROM information_schema.columns WHERE table_name IN ('c1', 'c2', 'c3', 'c4', 'c6') ORDER BY 1, ordinal_position",
+                &["c1|a|mood", "c1|b|mood", "c1|c|text", "c1|d|mood", "c2|x|int4", "c2|y|mood", "c3|top|mood", "c4|k|mood", "c4|id|int4", "c6|m|mood"],
+            ),
+            ("SELECT a, b, c, d FROM c1 ORDER BY b", &["ok|sad|sad|sad", "ok|ok|ok|ok", "ok|happy|happy|happy"]),
+            ("SELECT y FROM c2 ORDER BY y, x", &["sad", "sad", "ok", "ok", "happy", "happy"]),
+            ("SELECT top FROM c3", &["happy"]),
+            ("SELECT m FROM c6", &["happy"]),
+            ("SELECT l FROM c5 ORDER BY l", &["sad", "ok", "ok"]),
+        ],
+    )
+    .await;
+    assert_eq!(code(&c, "INSERT INTO c4 VALUES ('nope', 1)").await, "22P02");
+}
+
+/// The enum columns of a temporary table go by their labels' order, however
+/// the table was made, and not by a permanent table of its name. Mutation:
+/// `with_temporaries` left out of the statement path, each goes by its text
+/// or by the hidden table's types; a view's tables looked up among the
+/// session's, or one entry for both tables, the last six are wrong.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_temporary_table_orders_its_enums() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    for sql in [
+        "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')",
+        "CREATE TABLE en (id INT, m mood)",
+        "INSERT INTO en VALUES (1, 'happy'), (2, 'sad'), (3, 'ok')",
+        "CREATE TEMP TABLE b1 (l mood)",
+        "INSERT INTO b1 SELECT m FROM en",
+        "CREATE TEMP TABLE b2 AS SELECT id, m FROM en",
+        // A text column hidden by an enum, and an enum by a text.
+        "CREATE TABLE sh (l TEXT)",
+        "INSERT INTO sh VALUES ('zz'), ('aa'), ('ok')",
+        "CREATE TEMP TABLE sh (l mood)",
+        "INSERT INTO sh SELECT m FROM en",
+        "CREATE TABLE sh2 (l mood)",
+        "INSERT INTO sh2 SELECT m FROM en",
+        "CREATE TEMP TABLE sh2 (l TEXT)",
+        "INSERT INTO sh2 VALUES ('zz'), ('aa'), ('ok')",
+        "CREATE TABLE made AS SELECT least(l, 'ok') AS l FROM b1",
+        "PREPARE p AS SELECT l FROM b1 ORDER BY l DESC",
+    ] {
+        run(&c, sql).await;
+    }
+    answers(
+        &c,
+        &[
+            ("SELECT l FROM b1 ORDER BY l", &["sad", "ok", "happy"]),
+            ("SELECT min(l), max(l) FROM b1", &["sad|happy"]),
+            ("SELECT count(*) FROM b1 WHERE l > 'sad'", &["2"]),
+            ("SELECT x.l FROM b1 x ORDER BY x.l", &["sad", "ok", "happy"]),
+            ("WITH w AS (SELECT l FROM b1) SELECT l FROM w ORDER BY l", &["sad", "ok", "happy"]),
+            ("EXECUTE p", &["happy", "ok", "sad"]),
+            ("SELECT id FROM b2 o WHERE m = (SELECT max(m) FROM b2)", &["1"]),
+            ("SELECT id, row_number() OVER (ORDER BY m) FROM b2 ORDER BY m", &["2|1", "3|2", "1|3"]),
+            ("SELECT l FROM made ORDER BY l", &["sad", "ok", "ok"]),
+            ("SELECT l FROM sh ORDER BY l", &["sad", "ok", "happy"]),
+            ("SELECT max(l) FROM pg_temp.sh", &["happy"]),
+            ("SELECT l FROM public.sh ORDER BY l", &["aa", "ok", "zz"]),
+            ("SELECT l FROM sh2 ORDER BY l", &["aa", "ok", "zz"]),
+            ("SELECT l FROM public.sh2 ORDER BY l", &["sad", "ok", "happy"]),
+        ],
+    )
+    .await;
+    // Both tables of one name: a view reads the permanent one, and so does
+    // a statement that writes `public.` beside the temporary one.
+    for sql in [
+        "CREATE TABLE bo (id INT PRIMARY KEY, m mood)",
+        "INSERT INTO bo VALUES (1, 'happy'), (2, 'sad'), (3, 'ok')",
+        "CREATE VIEW bv AS SELECT id, m FROM bo",
+        "CREATE TEMP TABLE bo (id INT PRIMARY KEY, m TEXT)",
+        "INSERT INTO bo VALUES (1, 'zz'), (2, 'aa')",
+        "CREATE TEMP TABLE got (id INT, m TEXT)",
+        "INSERT INTO got SELECT id, m::text FROM public.bo WHERE m > 'ok' AND id IN (SELECT id FROM bo)",
+    ] {
+        run(&c, sql).await;
+    }
+    answers(
+        &c,
+        &[
+            ("SELECT m FROM bv ORDER BY m", &["sad", "ok", "happy"]),
+            ("SELECT max(m), count(*) FILTER (WHERE m > 'ok') FROM bv", &["happy|1"]),
+            ("SELECT v.m FROM bv v JOIN bo ON bo.id = v.id ORDER BY v.m", &["sad", "happy"]),
+            ("SELECT p.m FROM public.bo p JOIN bo ON bo.id = p.id ORDER BY p.m", &["sad", "happy"]),
+            ("SELECT bo.m FROM public.bo p JOIN bo ON bo.id = p.id ORDER BY bo.m", &["aa", "zz"]),
+            ("SELECT * FROM got", &["1|happy"]),
+        ],
+    )
+    .await;
+}

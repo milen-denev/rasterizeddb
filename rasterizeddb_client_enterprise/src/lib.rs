@@ -250,7 +250,10 @@ impl<'c> Vault<'c> {
         lines(self.client, &sql).await
     }
 
-    /// The audit trail, each line marked `chained` or `UNCHAINED`.
+    /// The audit trail, each line marked `chained` or `UNCHAINED`; a change
+    /// whose transaction did not commit `undone`, one whose transaction is
+    /// not over (a prepared one) `open`, and `UNKNOWN` where that cannot be
+    /// told.
     pub async fn audit(&self, secret: Option<&str>) -> Result<Vec<String>> {
         let mut sql = self.head("AUDIT")?;
         if let Some(s) = secret {

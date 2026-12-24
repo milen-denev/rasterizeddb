@@ -142,6 +142,13 @@ fn cpu_seconds() -> Option<(f64, f64)> {
 /// is bounded and saved by them.
 const PROCESS_PARAMETERS: [&str; 3] = ["maxmemory", "maxmemory-policy", "save"];
 
+/// The port INFO names to a session that does not administer the server:
+/// where customers share it, Redis's own, which a customer came to. Where the
+/// server behind it listens is the operator's to know.
+pub(super) fn shown_port(port: u64, shared: bool) -> u64 {
+    if shared { 6379 } else { port }
+}
+
 fn info<O: Reply>(handle: &KvCacheHandle, args: &[&[u8]], out: &mut O, process_admin: bool) {
     let inner = handle.inner();
     let wanted: Vec<String> = args[1..]
@@ -179,7 +186,7 @@ fn info<O: Reply>(handle: &KvCacheHandle, args: &[&[u8]], out: &mut O, process_a
              redis_mode:standalone\r\narch_bits:64\r\ntcp_port:{}\r\nuptime_in_seconds:{uptime}\r\n\
              uptime_in_days:{}\r\n\r\n",
             env!("CARGO_PKG_VERSION"),
-            inner.port.load(Ordering::Relaxed),
+            shown_port(inner.port.load(Ordering::Relaxed), crate::core::policy_hooks::installed()),
             uptime / 86_400,
         );
     } else if want("server") {
@@ -231,8 +238,9 @@ fn info<O: Reply>(handle: &KvCacheHandle, args: &[&[u8]], out: &mut O, process_a
     if want("persistence") && !process_admin {
         let _ = write!(
             text,
-            "# Persistence\r\nloading:0\r\nrdb_changes_since_last_save:{}\r\nrdb_bgsave_in_progress:{}\r\n\
+            "# Persistence\r\nloading:{}\r\nrdb_changes_since_last_save:{}\r\nrdb_bgsave_in_progress:{}\r\n\
              rdb_last_save_time:{}\r\nrdb_last_bgsave_status:{}\r\naof_enabled:0\r\n\r\n",
+            u8::from(handle.loading()),
             handle.changes_since_save(),
             u8::from(inner.saving.load(Ordering::Relaxed)),
             inner.last_save.load(Ordering::Relaxed),
@@ -241,9 +249,10 @@ fn info<O: Reply>(handle: &KvCacheHandle, args: &[&[u8]], out: &mut O, process_a
     } else if want("persistence") {
         let _ = write!(
             text,
-            "# Persistence\r\nloading:0\r\nrdb_changes_since_last_save:{}\r\nrdb_bgsave_in_progress:{}\r\n\
+            "# Persistence\r\nloading:{}\r\nrdb_changes_since_last_save:{}\r\nrdb_bgsave_in_progress:{}\r\n\
              rdb_last_save_time:{}\r\nrdb_last_bgsave_status:{}\r\naof_enabled:0\r\nkv_persist:{}\r\n\
              kv_save_interval_secs:{}\r\nkv_snapshot:{}\r\n\r\n",
+            u8::from(handle.loading()),
             handle.changes_since_save(),
             u8::from(inner.saving.load(Ordering::Relaxed)),
             inner.last_save.load(Ordering::Relaxed),

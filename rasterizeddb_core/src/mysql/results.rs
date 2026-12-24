@@ -565,6 +565,9 @@ pub(crate) fn error_from_engine(notice: &PgNotice) -> MyError {
     let (code, state): (u16, &'static str) = match notice.code.as_str() {
         "23505" => (1062, "23000"),
         "23502" => (1048, "23000"),
+        // The parent's side: a DELETE or UPDATE its children refuse.
+        "23001" => (1451, "23000"),
+        "23503" if notice.message.starts_with("update or delete on table") => (1451, "23000"),
         "23503" => (1452, "23000"),
         "23514" => (3819, "HY000"),
         "42P01" => (1146, "42S02"),
@@ -591,7 +594,12 @@ pub(crate) fn error_from_engine(notice: &PgNotice) -> MyError {
         "0A000" => (1235, "42000"),
         "28P01" | "28000" => (1045, "28000"),
         "53300" => (1040, "08004"),
+        // ER_RECORD_FILE_FULL: the database's limit or the disk's.
+        "53100" => (1114, "HY000"),
         "57P01" | "57P05" => (1053, "08S01"),
+        // ER_MAX_PREPARED_STMT_COUNT_REACHED: the engine's session has its
+        // own count of what is prepared through it.
+        crate::core::kept::Full::SQLSTATE if notice.message.contains("prepared statements") => (1461, "42000"),
         "25P03" => (1205, "HY000"),
         _ => (1105, "HY000"),
     };
@@ -609,6 +617,23 @@ pub(crate) fn error_from_engine(notice: &PgNotice) -> MyError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_statement_store_has_mysqls_number() {
+        let of = |message: &str| {
+            let notice = PgNotice {
+                code: crate::core::kept::Full::SQLSTATE.into(),
+                message: message.into(),
+                ..PgNotice::default()
+            };
+            let e = error_from_engine(&notice);
+            (e.code, e.state)
+        };
+        for full in [crate::core::kept::Full::Session, crate::core::kept::Full::Database] {
+            assert_eq!(of(full.message()), (1461, "42000"), "{full:?}");
+        }
+        assert_eq!(of("another limit is reached").0, 1105);
+    }
 
     #[test]
     fn text_values() {
@@ -630,6 +655,15 @@ mod tests {
             text_value(Conv::Zoned, b"10:00:00+00").as_ref(),
             b"10:00:00"
         );
+    }
+
+    #[test]
+    fn a_full_database_and_a_refused_right_have_their_own_numbers() {
+        for (code, number) in [("53100", 1114), ("42501", 1142)] {
+            let error = error_from_engine(&PgNotice { code: code.into(), message: "no".into(), ..Default::default() });
+            assert_eq!(error.code, number, "{code}");
+            assert!(error.message.contains(code), "{}", error.message);
+        }
     }
 
     #[test]

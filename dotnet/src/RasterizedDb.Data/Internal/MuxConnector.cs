@@ -153,7 +153,7 @@ internal sealed class MuxConnector : IDisposable
     {
         if (_failure is { } failure)
         {
-            throw failure;
+            throw Unsent(failure);
         }
 
         var id = unchecked((uint)Interlocked.Increment(ref _nextId));
@@ -161,7 +161,6 @@ internal sealed class MuxConnector : IDisposable
         request.PatchUInt32(4, id);
         request.UnderlyingArray[8] = 0;
         var waiter = new TaskCompletionSource<Response>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _pending[id] = waiter;
         Interlocked.Increment(ref _inFlight);
         LastUsed = Environment.TickCount64;
         try
@@ -169,6 +168,13 @@ internal sealed class MuxConnector : IDisposable
             await _write.WaitAsync(cancellation).ConfigureAwait(false);
             try
             {
+                // Failed while this waited for its turn: the request has not left.
+                if (_failure is { } early)
+                {
+                    throw Unsent(early);
+                }
+
+                _pending[id] = waiter;
                 // Written whole under the lock: frames of two requests must not interleave. Not
                 // cancellable part-way, which would leave half a frame on the stream.
                 await _stream.WriteAsync(request.WrittenMemory, CancellationToken.None).ConfigureAwait(false);
@@ -221,6 +227,10 @@ internal sealed class MuxConnector : IDisposable
         }
     }
 
+    /// <summary>The connection's failure, for a request that was not sent on it: such a one can go out on another.</summary>
+    private static RasterizedDbException Unsent(RasterizedDbException failure) =>
+        new(RasterizedDbErrorKind.Transport, failure.Message, inner: failure) { NotSent = true };
+
     private void Abandon(uint id, TaskCompletionSource<Response> waiter)
     {
         _pending.TryRemove(id, out _);
@@ -237,6 +247,6 @@ internal sealed class MuxConnector : IDisposable
         _closing.Cancel();
         _connector.Dispose();
         _closing.Dispose();
-        _write.Dispose();
+        // _write is not disposed: requests waiting for their turn still get it, and learn that they were not sent.
     }
 }

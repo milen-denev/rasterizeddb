@@ -359,6 +359,10 @@ pub struct FreeSpace {
     /// Rows appended at the frontier whose pointer a sweep may not have seen.
     /// See [`Appends`]. Taken after `state` when both are held.
     appends: Mutex<Appends>,
+    /// Whether the log has been told that this table's rows overlap.
+    overlap_told: AtomicBool,
+    /// The same of a check for overlaps that was not made to the end.
+    unchecked_told: AtomicBool,
 }
 
 /// Rows appended at the end of the rows file, from the append until a sweep
@@ -399,15 +403,14 @@ struct Appends {
 /// An append's place in [`Appends`], from before it writes until its pointer
 /// is written (or it gives up). Dropping it marks the pointer written.
 pub struct AppendTicket<'a> {
-    free_space: Option<&'a FreeSpace>,
+    free_space: &'a FreeSpace,
     ticket: u64,
 }
 
 impl AppendTicket<'_> {
     /// The append put its row at `start`, `len` bytes: shielded from here.
     pub fn landed(&mut self, start: u64, len: u64) {
-        let Some(free_space) = self.free_space else { return };
-        let mut appends = free_space.appends.lock();
+        let mut appends = self.free_space.appends.lock();
         appends.writing.remove(&self.ticket);
         if len > 0 {
             appends.ranges.insert(self.ticket, (Extent { start, len }, false));
@@ -417,8 +420,7 @@ impl AppendTicket<'_> {
 
 impl Drop for AppendTicket<'_> {
     fn drop(&mut self) {
-        let Some(free_space) = self.free_space else { return };
-        let mut appends = free_space.appends.lock();
+        let mut appends = self.free_space.appends.lock();
         appends.writing.remove(&self.ticket);
         if appends.sweeping > 0 {
             if let Some(range) = appends.ranges.get_mut(&self.ticket) {
@@ -460,20 +462,39 @@ impl FreeSpace {
             toggles: AtomicU64::new(0),
             layout: AtomicU64::new(0),
             appends: Mutex::new(Appends::default()),
+            overlap_told: AtomicBool::new(false),
+            unchecked_told: AtomicBool::new(false),
         }
     }
 
-    /// Before an append to the rows file: see [`Appends`]. Inert while
-    /// reclamation is off, as reader tickets are.
-    pub fn begin_append(&self) -> AppendTicket<'_> {
-        if !self.is_enabled() {
-            return AppendTicket { free_space: None, ticket: 0 };
+    /// Two kept rows of the table name the same bytes, so at least one names
+    /// bytes that are not its own, and its own may lie in a gap no pointer
+    /// names. Hands out no room, neither found now nor before, and says so
+    /// once. `ours` is whether the overlap can only be damage.
+    fn withhold_all(&self, table: &str, ours: bool) {
+        // Loans stay: their writers have the room already.
+        self.quarantined.lock().clear();
+        self.clear();
+        if !ours {
+            log::debug!("Vacuum of {table}: kept rows overlap; no room is handed out this run");
+        } else if !self.overlap_told.swap(true, Ordering::AcqRel) {
+            log::error!(
+                "Table {table}: rows overlap in the rows file, so some of them name bytes that are not their own. No \
+                 freed room of this table is reused, so that nothing is written over the bytes they lost. Check the \
+                 data directory (docs/checking-a-data-directory.md)"
+            );
         }
+    }
+
+    /// Before an append to the rows file: see [`Appends`]. Taken while
+    /// reclamation is off too: it may be switched on, and sweep, before this
+    /// append has written its pointer.
+    pub fn begin_append(&self) -> AppendTicket<'_> {
         let mut appends = self.appends.lock();
         let ticket = appends.next;
         appends.next += 1;
         appends.writing.insert(ticket);
-        AppendTicket { free_space: Some(self), ticket }
+        AppendTicket { free_space: self, ticket }
     }
 
     /// A sweep starts: before it reads the rows file's length.
@@ -1099,6 +1120,20 @@ impl VersionHorizon {
             return deleted;
         };
 
+        // A tombstoned slot holds nothing, whatever its stamps say: `Visibility`
+        // shows it to no snapshot. Nothing sets the flag on a versioned row a
+        // snapshot can see: `RowPointer::delete` stamps `xmax` instead.
+        //
+        // Asked before the stamps because a slot a compaction moved a row out
+        // of was left with that row's own. Under an `xmax` that rolled back, or
+        // that the bound has not passed, the empty slot read as one more live
+        // row, naming the same bytes: where the file's tail was kept (its
+        // checkpoint declined), the next compaction gave every such copy room
+        // of its own and moved real rows past the end of the rows file.
+        if deleted {
+            return true;
+        }
+
         // A version whose *creator* aborted was never visible to anything and
         // never will be, so unlike a dead-but-once-live version there is no
         // snapshot to outlive: no bound check applies. `FROZEN_TX` and `NO_TX`
@@ -1122,15 +1157,7 @@ impl VersionHorizon {
             return self.precise.as_ref().is_some_and(|p| p.dead(manager, xmin, xmax));
         }
 
-        // No `xmax`, but marked deleted: the row predates versioning, so no
-        // snapshot that could exist is older than versioning itself.
-        //
-        // This is only sound while nothing sets `deleted` *instead of* stamping
-        // `xmax`. Attaching a manager to a table whose `DELETE` still writes the
-        // flag would have this free rows an open snapshot can see — which is why
-        // `Table::enable_versioning` documents that ordering as its
-        // precondition rather than leaving it to be discovered.
-        deleted
+        false
     }
 
     /// The horizon implied by a reader's visibility rule.
@@ -1248,9 +1275,73 @@ pub struct CompactReport {
     /// into the front of the files, but the tail stays allocated.
     pub truncation_unsupported: bool,
     /// Why the tails were kept although the provider could have truncated
-    /// them — the log could not be checkpointed. `VACUUM FULL` still succeeds
+    /// them: a copy of the files was being taken, a load was bypassing the
+    /// log, the log failed, or the wait for it is set to 0. `VACUUM FULL` still succeeds
     /// and tells its client with a WARNING (SQLSTATE 01000).
     pub truncation_skipped: Option<&'static str>,
+}
+
+/// What an automatic compaction answers while a snapshot or a branch copy
+/// holds, or waits for, the gate it needs. It is tried again later.
+pub const FILES_BEING_COPIED: &str = "a snapshot or a branch copy is reading the files";
+
+/// Leave to compact: no snapshot and no branch copy reads the files while one
+/// is held, since a truncation has no redo record that would mend the copy.
+///
+/// The order, for every caller: **never wait for it with a table's lock held,
+/// and never wait for a table's lock while holding it.**
+///
+/// * With the lock held, the table is stopped for the rest of an upload.
+/// * Holding it, a wait for the lock closes a circle: a snapshot has the
+///   relocation gate and waits for this one, a `RENAME` or a rewrite has the
+///   table's lock and waits for the relocation gate.
+///
+/// So wait until it is free ([`Self::free`]) with nothing held, take the
+/// lock, and take this without waiting ([`Self::try_now`]); if a copy began
+/// in between, let the lock go and start again.
+pub struct CompactionPermit {
+    #[cfg(feature = "s3_backup")]
+    _gate: tokio::sync::RwLockReadGuard<'static, ()>,
+}
+
+impl CompactionPermit {
+    /// The permit if it can be had at once.
+    pub fn try_now() -> Option<Self> {
+        #[cfg(feature = "s3_backup")]
+        return crate::core::backup::try_compaction_permit().map(|gate| Self { _gate: gate });
+        #[cfg(not(feature = "s3_backup"))]
+        Some(Self {})
+    }
+
+    /// Waits for the permit, for a caller that holds no table lock (or could
+    /// not let it go). Ends with an error when the statement is asked to stop.
+    pub async fn wait() -> std::io::Result<Self> {
+        #[cfg(feature = "s3_backup")]
+        loop {
+            if let Some(why) = asked_to_stop() {
+                return Err(why);
+            }
+            let turn = std::time::Duration::from_millis(100);
+            if let Ok(gate) = tokio::time::timeout(turn, crate::core::backup::compaction_permit()).await {
+                return Ok(Self { _gate: gate });
+            }
+        }
+        #[cfg(not(feature = "s3_backup"))]
+        Ok(Self {})
+    }
+
+    /// Waits until the permit could be had, and does not keep it.
+    pub async fn free() -> std::io::Result<()> {
+        Self::wait().await.map(drop)
+    }
+}
+
+/// Why the statement this compaction runs for is to stop (its time is up, a
+/// cancel request, a client that has gone), as the `Interrupted` error a
+/// compaction ends with. Asked only where the table is valid.
+pub(crate) fn asked_to_stop() -> Option<std::io::Error> {
+    crate::core::cancel::tripped()
+        .map(|reason| std::io::Error::new(std::io::ErrorKind::Interrupted, reason.eval_error().as_str().to_string()))
 }
 
 /// One live row's pointer, and where its record sits.
@@ -1260,10 +1351,25 @@ pub struct LiveRecord {
     pub pointer: RowPointer,
 }
 
+/// Whether `pointer` has no creating transaction, in a table that has them.
+#[inline]
+fn without_creator(horizon: &VersionHorizon, pointer: &RowPointer) -> bool {
+    horizon.is_versioned() && pointer.xmin == NO_TX
+}
+
 /// Every live pointer, in slot order.
 ///
 /// Compaction needs the whole set before it moves anything: it assigns targets
 /// by walking rows in position order, which cannot be done incrementally.
+///
+/// Refused when a row that has to be kept is not whole inside the rows file.
+///
+/// A record with no creator (`xmin` 0) is one of those only in name: no
+/// writer leaves that behind, a write cut short by a power loss does, before
+/// its transaction committed. No snapshot sees it ([`crate::core::mvcc`]).
+/// One that names bytes outside the file, or bytes another row has, is dead
+/// and is dropped with a warning; kept, it refused every compaction of the
+/// table for good. One whose bytes are its own is carried along as it is.
 pub async fn collect_live<S: StorageIO>(
     io_pointers: &S,
     rows_len: u64,
@@ -1272,8 +1378,13 @@ pub async fn collect_live<S: StorageIO>(
     let mut live = Vec::new();
     let mut slot = 0u64;
     let mut dead = 0u64;
+    let mut outside = None;
+    // Records without a creator: those outside the file, and how many of
+    // `live` are such.
+    let mut torn: Vec<u64> = Vec::new();
+    let mut unclaimed = 0u64;
 
-    sweep_pointers(io_pointers, |pointer| {
+    let stopped = sweep_pointers_until(io_pointers, SCAN_RECORDS_PER_CHUNK, &|| asked_to_stop().is_some(), None, None, |pointer| {
         // Compaction *discards* what it does not collect, so a version still
         // visible to an open snapshot has to be carried across even though it is
         // invisible to newer ones. Same predicate as the sweep, for the same
@@ -1281,30 +1392,79 @@ pub async fn collect_live<S: StorageIO>(
         //
         if horizon.is_reclaimable(pointer.deleted, pointer.xmin, pointer.xmax) {
             dead += 1;
-        } else if clamp_to_file(pointer.position, pointer.length as u64, rows_len).is_some() {
+        } else if pointer.length == 0 {
+            // Names no bytes, so nothing is lost with it.
+            dead += 1;
+        } else {
+            let past = pointer.position.checked_add(pointer.length as u64).is_none_or(|end| end > rows_len);
+            let no_creator = without_creator(horizon, pointer);
+            if past && no_creator {
+                dead += 1;
+                torn.push(slot);
+                slot += 1;
+                return;
+            }
+            unclaimed += u64::from(no_creator);
+            // A row that is kept and whose bytes are not all in the file is
+            // damage, or a length this process has wrong. Dropping its pointer
+            // would make the loss permanent, so nothing is compacted.
+            if past {
+                outside.get_or_insert((slot, pointer.position, pointer.length));
+            }
             live.push(LiveRecord {
                 slot,
                 pointer: pointer.clone(),
             });
-        } else {
-            // A record that points outside the rows file describes nothing that
-            // can be read. Carrying it through compaction would give it a fresh
-            // slot and make it permanent.
-            log::warn!(
-                "Compaction dropping pointer at slot {}: position {} length {} lies outside a \
-                 {}-byte rows file",
-                slot,
-                pointer.position,
-                pointer.length,
-                rows_len
-            );
-            dead += 1;
         }
         slot += 1;
     })
     .await?;
+    if stopped {
+        return Err(asked_to_stop().unwrap_or_else(|| std::io::ErrorKind::Interrupted.into()));
+    }
+    if let Some((slot, position, length)) = outside {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "the row in slot {slot} (position {position}, length {length}) lies outside the {rows_len}-byte rows file"
+            ),
+        ));
+    }
+    if unclaimed > 0 {
+        let sharing = without_creator_on_others_bytes(&live);
+        dead += sharing.len() as u64;
+        live.retain(|r| sharing.binary_search(&r.slot).is_err());
+        torn.extend(sharing);
+    }
+    if let Some(first) = torn.iter().min() {
+        log::warn!(
+            "Compaction of {}: {} pointer record(s) without a creating transaction, the first in slot {first}, name bytes \
+             that are not theirs: writes that were cut short and never committed. Dropped",
+            io_pointers.get_location().unwrap_or_default(),
+            torn.len()
+        );
+    }
 
     Ok((live, dead))
+}
+
+/// The slots, in order, of the records in `live` that have no creator and
+/// name bytes another record names too.
+fn without_creator_on_others_bytes(live: &[LiveRecord]) -> Vec<u64> {
+    let mut order: Vec<&LiveRecord> = live.iter().collect();
+    order.sort_unstable_by_key(|r| r.pointer.position);
+    let mut out = Vec::new();
+    let mut taken = 0u64;
+    for (i, record) in order.iter().enumerate() {
+        let end = record.pointer.position + record.pointer.length as u64;
+        let shares = record.pointer.position < taken || order.get(i + 1).is_some_and(|next| next.pointer.position < end);
+        if record.pointer.xmin == NO_TX && shares {
+            out.push(record.slot);
+        }
+        taken = taken.max(end);
+    }
+    out.sort_unstable();
+    out
 }
 
 /// Plans where each row's bytes go, packed from offset zero in position order.
@@ -1313,27 +1473,33 @@ pub async fn collect_live<S: StorageIO>(
 /// Rows are visited in increasing source position and every target is at or
 /// below its source, so a move can never overwrite bytes a later move still
 /// needs to read — which is what lets compaction run in place, with no second
-/// copy of the table on disk.
-pub fn plan_row_moves(live: &[LiveRecord]) -> (Vec<(usize, u64)>, u64) {
+/// copy of the table on disk. Rows that overlap break that, and are refused.
+pub fn plan_row_moves(live: &[LiveRecord]) -> std::io::Result<(Vec<(usize, u64)>, u64)> {
     let mut order: Vec<usize> = (0..live.len()).collect();
     order.sort_unstable_by_key(|&i| live[i].pointer.position);
 
     let mut moves = Vec::new();
     let mut cursor = 0u64;
+    // Where the rows seen so far end, as they are now. Never below `cursor`.
+    let mut taken = 0u64;
     for i in order {
         let pointer = &live[i].pointer;
-        debug_assert!(
-            pointer.position >= cursor,
-            "live rows overlap: {} < {}",
-            pointer.position,
-            cursor
-        );
+        if pointer.position < taken {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "the row in slot {} at {} overlaps the row before it, which ends at {taken}",
+                    live[i].slot, pointer.position
+                ),
+            ));
+        }
         if pointer.position != cursor {
             moves.push((i, cursor));
         }
         cursor += pointer.length as u64;
+        taken = pointer.position + pointer.length as u64;
     }
-    (moves, cursor)
+    Ok((moves, cursor))
 }
 
 // ---------------------------------------------------------------------------
@@ -1395,8 +1561,8 @@ pub struct VacuumStats {
     pub last_live_bytes: AtomicU64,
     pub last_reclaimed_bytes: AtomicU64,
     pub total_reclaimed_bytes: AtomicU64,
-    /// `VACUUM FULL` runs that compacted but could not give the space back,
-    /// because the log could not be checkpointed.
+    /// `VACUUM FULL` runs that compacted but could not give the space back
+    /// ([`CompactReport::truncation_skipped`]).
     pub full_untruncated: AtomicU64,
     /// Ticks of the background service that panicked and were caught. Each
     /// one is a scan that did not happen; a count that keeps rising means the
@@ -1601,6 +1767,10 @@ struct ScanResult {
     held_min_xmax: TxId,
     live_bytes: u64,
     live: Vec<Extent>,
+    /// Extents of kept records without a creator ([`collect_live`]): cut short
+    /// by a power loss, so they may name another row's bytes. No sign of
+    /// damage, but no free room either.
+    unclaimed: Vec<Extent>,
     /// Extents of tombstoned rows. Always collected: they are the starting
     /// point for the capped path.
     dead: Vec<Extent>,
@@ -1635,7 +1805,7 @@ async fn sweep_pointers<S: StorageIO, F: FnMut(&RowPointer)>(
     io: &S,
     visit: F,
 ) -> std::io::Result<()> {
-    sweep_pointers_until(io, SCAN_RECORDS_PER_CHUNK, &|| false, None, visit)
+    sweep_pointers_until(io, SCAN_RECORDS_PER_CHUNK, &|| false, None, None, visit)
         .await
         .map(|_| ())
 }
@@ -1643,11 +1813,15 @@ async fn sweep_pointers<S: StorageIO, F: FnMut(&RowPointer)>(
 /// [`sweep_pointers`], `records_per_chunk` at a time, asking `stop` after
 /// each chunk: `Ok(true)` when it stopped there, with the rest unread.
 /// `park_key` names the sweep to the test park points; unused otherwise.
+/// `gate` is the table's compaction gate, held shared for each chunk, for a
+/// caller that does not hold it: a chunk is copied out of the file's mapping,
+/// and a compaction that cut the file meanwhile would end the process.
 async fn sweep_pointers_until<S: StorageIO, F: FnMut(&RowPointer)>(
     io: &S,
     records_per_chunk: usize,
     stop: &(dyn Fn() -> bool + Sync),
     park_key: Option<&FreeSpace>,
+    gate: Option<&tokio::sync::RwLock<()>>,
     mut visit: F,
 ) -> std::io::Result<bool> {
     const RECORD: usize = ROW_POINTER_RECORD_LEN;
@@ -1670,6 +1844,10 @@ async fn sweep_pointers_until<S: StorageIO, F: FnMut(&RowPointer)>(
             let want = ((boundary - scanned_to) as usize).min(buffer.len());
             let chunk = &mut buffer[..want];
             let mut position = scanned_to;
+            let held = match gate {
+                Some(gate) => Some(gate.read().await),
+                None => None,
+            };
             match io.read_data_into_buffer(&mut position, chunk).await {
                 Ok(()) => {}
                 // A concurrent append can leave the length ahead of the bytes
@@ -1677,6 +1855,7 @@ async fn sweep_pointers_until<S: StorageIO, F: FnMut(&RowPointer)>(
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
                 Err(e) => return Err(e),
             }
+            drop(held);
 
             for record in chunk.chunks_exact(RECORD) {
                 visit(&RowPointer::from_slice_unknown(record));
@@ -1812,6 +1991,7 @@ async fn scan_pointers<S: StorageIO>(
         held_min_xmax: NO_TX,
         live_bytes: 0,
         live: Vec::new(),
+        unclaimed: Vec::new(),
         dead: Vec::new(),
         live_map_dropped: false,
         clear_runs: Vec::new(),
@@ -1825,7 +2005,7 @@ async fn scan_pointers<S: StorageIO>(
     #[cfg(not(test))]
     let records_per_chunk = SCAN_RECORDS_PER_CHUNK;
     let retired = || ctx.retired();
-    result.retired = sweep_pointers_until(io_pointers, records_per_chunk, &retired, Some(free_space), |pointer| {
+    result.retired = sweep_pointers_until(io_pointers, records_per_chunk, &retired, Some(free_space), None, |pointer| {
         let slot = result.slots;
         result.slots += 1;
 
@@ -1898,10 +2078,15 @@ async fn scan_pointers<S: StorageIO>(
             result.live_bytes += pointer.length as u64;
             if !result.live_map_dropped {
                 if let Some(extent) = extent {
-                    result.live.push(extent);
+                    if without_creator(horizon, pointer) {
+                        result.unclaimed.push(extent);
+                    } else {
+                        result.live.push(extent);
+                    }
                 }
-                if result.live.len() > max_tracked_live {
+                if result.live.len() + result.unclaimed.len() > max_tracked_live {
                     result.live = Vec::new();
+                    result.unclaimed = Vec::new();
                     result.live_map_dropped = true;
                 }
             }
@@ -2138,24 +2323,38 @@ fn push_dead(dead: &mut Vec<Extent>, extent: Extent) {
 /// not a gap. Only the capped path, which starts from tombstones, needs this.
 /// Conflicts are limited to extents this table has previously reclaimed, so the
 /// result is small even where the live map was too large to hold.
+///
+/// `None` when live rows overlap each other: nothing may be handed out then
+/// ([`FreeSpace::withhold_all`]). With it, whether every live row was looked
+/// at for that ([`LiveRuns`]).
+///
+/// Runs without the compaction gate, `gate`, and takes it for each chunk. A
+/// compaction between two makes the answer worthless, and `FreeSpace::layout`
+/// keeps it from being published.
 async fn live_extents_overlapping<S: StorageIO>(
     io_pointers: &S,
+    gate: Option<&tokio::sync::RwLock<()>>,
     dead: &[Extent],
     rows_len: u64,
     horizon: &VersionHorizon,
-) -> std::io::Result<Vec<Extent>> {
+) -> std::io::Result<(Option<Vec<Extent>>, bool)> {
     let mut conflicts = Vec::new();
     if dead.is_empty() {
-        return Ok(conflicts);
+        return Ok((Some(conflicts), true));
     }
+    let mut live = LiveRuns::new(MAX_TRACKED_LIVE_EXTENTS);
 
-    sweep_pointers(io_pointers, |pointer| {
+    sweep_pointers_until(io_pointers, SCAN_RECORDS_PER_CHUNK, &|| false, None, gate, |pointer| {
         if horizon.is_reclaimable(pointer.deleted, pointer.xmin, pointer.xmax) {
             return;
         }
         let Some(extent) = clamp_to_file(pointer.position, pointer.length as u64, rows_len) else {
             return;
         };
+        // One without a creator keeps its bytes, but is no sign of damage.
+        if !without_creator(horizon, pointer) {
+            live.add(extent);
+        }
         // `dead` is sorted and disjoint, so at most two entries can overlap:
         // the last one starting at or before this extent, and the first one
         // starting after it.
@@ -2168,7 +2367,54 @@ async fn live_extents_overlapping<S: StorageIO>(
     })
     .await?;
 
-    Ok(conflicts)
+    let whole = !live.given_up;
+    Ok(((!live.overlap()).then_some(conflicts), whole))
+}
+
+/// Finds live rows that overlap without holding one entry a row: rows that
+/// follow one another in the file, as a table's rows mostly do in slot order,
+/// are one run. A table whose live rows make more than `limit` runs even
+/// after merging is not checked to the end; what was found by then stands.
+struct LiveRuns {
+    runs: Vec<Extent>,
+    limit: usize,
+    overlap: bool,
+    given_up: bool,
+}
+
+impl LiveRuns {
+    fn new(limit: usize) -> Self {
+        Self { runs: Vec::new(), limit: limit.max(2), overlap: false, given_up: false }
+    }
+
+    fn add(&mut self, extent: Extent) {
+        if self.overlap || self.given_up {
+            return;
+        }
+        if let Some(last) = self.runs.last_mut()
+            && extent.start == last.end()
+        {
+            last.len += extent.len;
+            return;
+        }
+        self.runs.push(extent);
+        if self.runs.len() >= self.limit {
+            self.merge();
+            // Or every row from here on would sort the whole list again.
+            self.given_up = self.runs.len() > self.limit / 2;
+        }
+    }
+
+    fn merge(&mut self) {
+        self.runs.sort_unstable_by_key(|e| e.start);
+        self.overlap |= self.runs.windows(2).any(|w| w[1].start < w[0].end());
+        self.runs = merge_overlapping(std::mem::take(&mut self.runs));
+    }
+
+    fn overlap(mut self) -> bool {
+        self.merge();
+        self.overlap
+    }
 }
 
 /// The part of `[position, position + len)` that lies inside a file of
@@ -2211,15 +2457,22 @@ fn merge_overlapping(mut extents: Vec<Extent>) -> Vec<Extent> {
 
 /// Byte ranges below `frontier` that no live row occupies.
 ///
-/// Live extents cannot overlap — each row owns its bytes outright — so sorting
-/// by start and walking the gaps is exact. In-place updates that shrank a row
-/// show up here too: their slack is simply a gap no pointer claims.
-fn dead_extents(mut live: Vec<Extent>, frontier: u64) -> Vec<Extent> {
+/// Each row owns its bytes outright, so sorting by start and walking the gaps
+/// is exact. In-place updates that shrank a row show up here too: their slack
+/// is simply a gap no pointer claims.
+///
+/// `None` when live extents overlap. Then a pointer names bytes that are not
+/// its row's, and a gap may be where that row's bytes really are: the last
+/// copy of it, which no writer may be given ([`FreeSpace::withhold_all`]).
+fn dead_extents(mut live: Vec<Extent>, frontier: u64) -> Option<Vec<Extent>> {
     live.sort_unstable_by_key(|e| e.start);
 
     let mut gaps = Vec::new();
     let mut cursor = 0u64;
     for extent in &live {
+        if extent.start < cursor {
+            return None;
+        }
         if extent.start > cursor {
             // Adjacent holes have already merged: `cursor` only advances past a
             // live row, so each gap runs from one live row to the next.
@@ -2228,7 +2481,7 @@ fn dead_extents(mut live: Vec<Extent>, frontier: u64) -> Vec<Extent> {
                 len: extent.start - cursor,
             });
         }
-        cursor = cursor.max(extent.end());
+        cursor = extent.end();
     }
     if frontier > cursor {
         gaps.push(Extent {
@@ -2236,7 +2489,7 @@ fn dead_extents(mut live: Vec<Extent>, frontier: u64) -> Vec<Extent> {
             len: frontier - cursor,
         });
     }
-    gaps
+    Some(gaps)
 }
 
 // ---------------------------------------------------------------------------
@@ -2465,16 +2718,53 @@ pub async fn run_once<S: StorageIO>(
             scan.live_rows, config.max_tracked_live_extents
         );
         let dead = merge_overlapping(scan.dead);
-        let conflicts = live_extents_overlapping(io_pointers, &dead, rows_len, horizon).await?;
-        if !conflicts.is_empty() {
-            log::debug!(
-                "Vacuum: {} tombstoned extents have since been reused; withholding them",
-                conflicts.len()
+        let (conflicts, whole) =
+            live_extents_overlapping(io_pointers, ctx.compaction_gate, &dead, rows_len, horizon).await?;
+        if !whole && conflicts.is_some() && !free_space.unchecked_told.swap(true, Ordering::AcqRel) {
+            log::warn!(
+                "Table {} ({}): its live rows are too many and too scattered for the sweep to check them all for \
+                 overlaps; freed room is reused without that. tools/datacheck checks every row",
+                io_rows.get_name(),
+                io_rows.get_location().unwrap_or_default()
             );
         }
-        subtract_ranges(dead, &conflicts)
+        conflicts.map(|conflicts| {
+            if !conflicts.is_empty() {
+                log::debug!(
+                    "Vacuum: {} tombstoned extents have since been reused; withholding them",
+                    conflicts.len()
+                );
+            }
+            subtract_ranges(dead, &conflicts)
+        })
     } else {
-        dead_extents(scan.live, scan.frontier)
+        dead_extents(scan.live, scan.frontier).map(|gaps| match scan.unclaimed.as_slice() {
+            [] => gaps,
+            unclaimed => subtract_ranges(gaps, unclaimed),
+        })
+    };
+    // What an earlier run published goes too, and before the thresholds
+    // below, which would keep it.
+    let candidates = candidates.unwrap_or_else(|| {
+        // The precise horizon freed versions an older transaction holds back
+        // now that it is off, and their room was reused: not damage.
+        let ours = horizon.is_precise() || precise_freed() == 0;
+        // The second pass runs without the gate: rows a compaction moved
+        // under it only looked as if they overlapped, and nothing this run
+        // found is published after one anyway.
+        if free_space.layout() == layout {
+            let table = format!("{} ({})", io_rows.get_name(), io_rows.get_location().unwrap_or_default());
+            free_space.withhold_all(&table, ours);
+        }
+        Vec::new()
+    });
+    // Bytes nothing accounts for look like a gap, and are kept.
+    let candidates = match io_rows.unaccounted() {
+        kept if kept.is_empty() => candidates,
+        kept => {
+            let kept: Vec<Extent> = kept.into_iter().map(|(start, len)| Extent { start, len }).collect();
+            subtract_ranges(candidates, &kept)
+        }
     };
     let dead_bytes: u64 = candidates.iter().map(|e| e.len).sum();
 
@@ -2547,7 +2837,7 @@ pub async fn run_once<S: StorageIO>(
             drained = false;
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        crate::shutdown::pause(std::time::Duration::from_millis(25)).await;
     }
 
     if !drained {
@@ -3339,7 +3629,7 @@ pub async fn neutralize_aborted_from<S: StorageIO>(
         if std::time::Instant::now() >= deadline || retired() {
             return Ok(report);
         }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        crate::shutdown::pause(std::time::Duration::from_millis(10)).await;
     }
     // Reader tickets mean nothing across a toggle of reclamation.
     if !parts.free_space.is_enabled() || parts.free_space.toggles() != toggles {
@@ -3596,7 +3886,7 @@ async fn sleep_until_due(interval: std::time::Duration, alive: &AtomicBool) -> b
         if now >= deadline {
             return alive.load(Ordering::Relaxed);
         }
-        tokio::time::sleep(SLICE.min(deadline - now)).await;
+        crate::shutdown::pause(SLICE.min(deadline - now)).await;
     }
 }
 
@@ -3674,20 +3964,56 @@ mod tests {
     #[test]
     fn gaps_between_live_extents_are_dead() {
         let live = vec![e(0, 10), e(30, 10), e(60, 10)];
-        assert_eq!(dead_extents(live, 70), vec![e(10, 20), e(40, 20)]);
+        assert_eq!(dead_extents(live, 70), Some(vec![e(10, 20), e(40, 20)]));
+    }
+
+    /// Mutation: taking the gap of overlapping rows fails the asserts.
+    #[test]
+    fn overlapping_live_extents_leave_no_room() {
+        assert_eq!(dead_extents(vec![e(0, 10), e(30, 10), e(35, 10)], 70), None);
+        // Two pointers to the same bytes.
+        assert_eq!(dead_extents(vec![e(30, 10), e(30, 10)], 70), None);
+    }
+
+    #[test]
+    fn live_runs_find_an_overlap_in_any_order() {
+        let find = |extents: &[Extent], limit| {
+            let mut runs = LiveRuns::new(limit);
+            extents.iter().for_each(|&x| runs.add(x));
+            runs.overlap()
+        };
+        assert!(!find(&[e(0, 10), e(10, 10), e(40, 10), e(20, 5)], 100));
+        assert!(find(&[e(0, 10), e(10, 10), e(40, 10), e(15, 5)], 100));
+        assert!(find(&[e(10, 10), e(10, 10)], 100));
+        // Merged on the way: the runs seen before still count.
+        assert!(find(&[e(0, 10), e(10, 10), e(30, 10), e(20, 10), e(35, 1)], 4));
+        // More runs than may be held: what was not looked at is not called an overlap.
+        let sparse: Vec<Extent> = (0..50).map(|i| e(i * 20, 10)).collect();
+        assert!(!find(&sparse, 10));
+    }
+
+    /// A list published before is dropped too.
+    #[test]
+    fn withholding_drops_what_was_published() {
+        let free = FreeSpace::new(true);
+        free.publish_at(vec![e(0, 4096)], free.layout());
+        assert!(free.free_bytes() > 0);
+        free.withhold_all("t", true);
+        assert_eq!((free.free_bytes(), free.len()), (0, 0));
+        assert!(free.alloc(64).is_none());
     }
 
     #[test]
     fn trailing_slack_below_the_frontier_is_dead() {
         // A shrinking in-place update leaves the tail of its old extent unowned.
         let live = vec![e(0, 10)];
-        assert_eq!(dead_extents(live, 25), vec![e(10, 15)]);
+        assert_eq!(dead_extents(live, 25), Some(vec![e(10, 15)]));
     }
 
     #[test]
     fn a_fully_live_heap_has_no_gaps() {
         let live = vec![e(0, 10), e(10, 10)];
-        assert!(dead_extents(live, 20).is_empty());
+        assert_eq!(dead_extents(live, 20), Some(Vec::new()));
     }
 
     #[test]
@@ -3910,6 +4236,28 @@ mod tests {
         assert!(!fs.appends_landed_before(barrier), "an append still writing was taken as recorded");
         early.landed(0, 50);
         assert!(fs.appends_landed_before(barrier), "an append begun after the barrier held it up");
+    }
+
+    /// An append under way when reclamation is switched on is shielded as
+    /// one that began afterwards: the first sweep waits for its range and
+    /// leaves its bytes out.
+    ///
+    /// Mutation: a ticket that does nothing while reclamation is off fails
+    /// the first assert.
+    #[test]
+    fn an_append_from_before_reclamation_was_switched_on_is_shielded() {
+        let fs = FreeSpace::new(false);
+        let mut append = fs.begin_append();
+        fs.set_enabled(true);
+        let sweep = fs.begin_sweep();
+        assert!(!fs.appends_landed_before(fs.append_barrier()), "the sweep did not see the append under way");
+        append.landed(1000, 100);
+        assert!(fs.appends_landed_before(fs.append_barrier()));
+        fs.publish(vec![e(900, 300)]);
+        assert_eq!(fs.free_bytes(), 200, "an appended row's bytes were published");
+        drop(append);
+        drop(sweep);
+        assert!(fs.unseen_appends().is_empty());
     }
 
     /// A quarantined batch leaves out appended rows whose pointer the sweep
@@ -4630,6 +4978,65 @@ mod tests {
         assert!(!horizon.is_reclaimable(false, FROZEN_TX, NO_TX));
         // And a frozen `xmin` is not an `xmax` — it says nothing about death.
         assert!(!horizon.is_reclaimable(false, FROZEN_TX, NO_TX));
+    }
+
+    /// The flag decides before the stamps: a slot a compaction moved a row out
+    /// of may carry that row's, and it names bytes that belong to the row.
+    #[test]
+    fn an_emptied_slot_is_dead_whatever_its_stamps_say() {
+        let manager = Arc::new(TransactionManager::in_memory());
+        let reader = manager.begin();
+        let _held = manager.snapshot_now(reader);
+        let aborted = manager.begin();
+        manager.abort(aborted);
+        let committed = manager.begin();
+        manager.commit(committed);
+        let running = manager.begin();
+        let horizon = VersionHorizon::sample(&manager);
+        for xmax in [aborted, committed, running] {
+            assert!(!horizon.is_reclaimable(false, FROZEN_TX, xmax), "a row was freed under xmax {xmax}");
+            assert!(horizon.is_reclaimable(true, FROZEN_TX, xmax), "an empty slot is a row under xmax {xmax}");
+        }
+    }
+
+    /// Two rows over the same bytes cannot be packed in place, and are refused
+    /// in every build; rows that only touch, or leave gaps, are packed.
+    #[test]
+    fn overlapping_rows_are_not_planned() {
+        let record = |slot: u64, position: u64, length: u32| {
+            let mut pointer = RowPointer::from_slice_unknown(&vec![0u8; ROW_POINTER_RECORD_LEN]);
+            pointer.position = position;
+            pointer.length = length.into();
+            LiveRecord { slot, pointer }
+        };
+        let (moves, len) = plan_row_moves(&[record(0, 40, 10), record(1, 0, 10), record(2, 10, 10)]).expect("a plan");
+        assert_eq!((moves, len), (vec![(0, 20)], 30));
+        assert!(plan_row_moves(&[record(0, 0, 10), record(1, 0, 10)]).is_err());
+        assert!(plan_row_moves(&[record(0, 0, 10), record(1, 9, 10)]).is_err());
+        // Also with free space before them, where each would still move down.
+        assert!(plan_row_moves(&[record(0, 100, 10), record(1, 109, 10)]).is_err());
+    }
+
+    /// Only records without a creator, and only where their bytes are another
+    /// record's too.
+    #[test]
+    fn a_record_without_a_creator_on_anothers_bytes_is_found() {
+        let record = |slot: u64, xmin: TxId, position: u64, length: u32| {
+            let mut pointer = RowPointer::from_slice_unknown(&vec![0u8; ROW_POINTER_RECORD_LEN]);
+            pointer.position = position;
+            pointer.length = length.into();
+            pointer.xmin = xmin;
+            LiveRecord { slot, pointer }
+        };
+        let live = [
+            record(0, 7, 0, 10),
+            record(1, NO_TX, 5, 10), // begins inside slot 0's row
+            record(2, NO_TX, 20, 10), // its own bytes
+            record(3, NO_TX, 38, 10), // runs into slot 4's row
+            record(4, 7, 40, 10),
+            record(5, 7, 45, 10), // damage, not ours to drop
+        ];
+        assert_eq!(without_creator_on_others_bytes(&live), vec![1, 3]);
     }
 
     #[test]

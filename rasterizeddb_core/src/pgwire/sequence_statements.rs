@@ -17,7 +17,68 @@ pub(super) async fn relation_taken(database: &Arc<Database>, name: &str, tx: Opt
         || matches!(sequence_catalog::load(database, Some(&[name.to_string()]), tx).await, Ok(v) if !v.is_empty())
 }
 
-pub(super) async fn handle_sequence_statement<S>(
+/// The refusal of an `ALTER` or a `DROP` of the sequences `names` by a role
+/// that owns not every one of them: they were any role's to change.
+async fn owner_refusal(database: &Arc<Database>, state: &SessionState, names: &[String]) -> Option<(&'static str, String)> {
+    use crate::core::rql::privileges;
+    if state.principal.may_administer() || !state.role_rights() {
+        return None;
+    }
+    let rows = match privileges::load_shared(database, state.current_tx()).await {
+        Ok(rows) => rows,
+        Err(e) => return Some(privileges::unreadable("privilege", &e)),
+    };
+    names
+        .iter()
+        .find(|name| !privileges::owns(&rows, &state.principal.name, name))
+        .map(|name| ("42501", format!("must be owner of sequence {name}")))
+}
+
+/// The refusal of an `OWNED BY` a column of a table that is another's, whose
+/// `DROP TABLE` would take the sequence with it (PostgreSQL's 55000). `sequence`
+/// is the one altered, `None` for one the session's role makes now. A
+/// superuser's, which restores a dump, is not asked.
+async fn link_refusal(
+    database: &Arc<Database>,
+    state: &SessionState,
+    sequence: Option<&str>,
+    owned_by: Option<&str>,
+) -> Option<(&'static str, String)> {
+    use crate::core::rql::privileges;
+    let (table, _) = owned_by?.rsplit_once('.')?;
+    if state.principal.may_administer() || !state.role_rights() {
+        return None;
+    }
+    let table = table.rsplit('.').next().unwrap_or(table).trim_matches('"');
+    let rows = match privileges::load_shared(database, state.current_tx()).await {
+        Ok(rows) => rows,
+        Err(e) => return Some(privileges::unreadable("privilege", &e)),
+    };
+    let owner = match sequence {
+        Some(name) => privileges::owner_of(&rows, name),
+        None => Some(state.principal.name.as_str()),
+    };
+    // A session's temporary table is its own; one that is not there is not
+    // looked for here.
+    let own = state.temp_tables.iter().any(|t| t.name.eq_ignore_ascii_case(table) || t.real == table);
+    let same = own || !database.has_table(table) || privileges::owner_of(&rows, table) == owner;
+    (!same).then(|| ("55000", "sequence must have same owner as table it is linked to".to_string()))
+}
+
+pub(super) fn handle_sequence_statement<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    parsed: Result<SequenceStatement, sequence_catalog::Refusal>,
+) -> super::OnTheHeap<impl std::future::Future<Output = io::Result<()>>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    Box::pin(run_sequence_statement(database, state, stream, parsed))
+}
+
+/// [`handle_sequence_statement`]'s work.
+async fn run_sequence_statement<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
     stream: &mut S,
@@ -42,77 +103,147 @@ where
         t.queried = true;
     }
     if let Err(e) = sequence_catalog::ensure_loaded(database).await {
-        return fail_statement(state, stream, "XX000", &e).await;
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
     }
-    let tx = state.current_tx();
+    match in_a_block(database, state, statement).await? {
+        Ok(()) => send_command_complete(stream, verb).await,
+        Err((code, message)) => fail_statement(state, stream, code, &message).await,
+    }
+}
+
+/// [`change`] in the session's transaction, or in one of its own: the row and
+/// the counter change together or not at all.
+async fn in_a_block(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    statement: SequenceStatement,
+) -> io::Result<Result<(), (&'static str, String)>> {
+    if let Some(tx) = state.current_tx() {
+        return Box::pin(change(database, state, statement, tx)).await;
+    }
+    if let Err(e) = Box::pin(super::view_statements::open_own_block(database, state)).await? {
+        return Ok(Err((sqlstate_for(&e), e)));
+    }
+    let done = match state.current_tx() {
+        Some(tx) => Box::pin(change(database, state, statement, tx)).await,
+        None => Ok(Err(("XX000", "the statement's transaction was not opened".to_string()))),
+    };
+    let ended = Box::pin(super::end_own_block(database, state, matches!(done, Ok(Ok(()))))).await;
+    match done? {
+        Ok(()) => Ok(ended),
+        refused => Ok(refused),
+    }
+}
+
+/// What a sequence statement does, in the open transaction `tx`.
+async fn change(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    statement: SequenceStatement,
+    tx: TxId,
+) -> io::Result<Result<(), (&'static str, String)>> {
+    let failed = |e: String| Ok(Err((sqlstate_for(&e), e)));
+    // Another transaction's change of it ends first, and is then seen. One
+    // that rolled back puts its counter back before this reads it.
+    let named = match &statement {
+        SequenceStatement::Create { name, .. } | SequenceStatement::Alter { name, .. } => std::slice::from_ref(name),
+        SequenceStatement::Drop { names, .. } => names.as_slice(),
+    };
+    for name in named {
+        if let Err(e) = sequence_catalog::wait_until_free(database, name, Some(tx)).await {
+            return failed(e);
+        }
+    }
+    crate::core::rql::executor::settle_restarts(database);
     match statement {
         SequenceStatement::Create { name, if_not_exists, options } => {
-            if relation_taken(database, &name, tx).await
+            if relation_taken(database, &name, Some(tx)).await
                 || sequence_catalog::implicit_sequences(database).iter().any(|(s, _, _)| *s == name)
             {
                 if if_not_exists {
                     crate::core::notice::push("NOTICE", "42P07", format!("relation \"{name}\" already exists, skipping"));
-                    return send_command_complete(stream, verb).await;
+                    return Ok(Ok(()));
                 }
-                return fail_statement(state, stream, "42P07", &format!("relation \"{name}\" already exists")).await;
+                return Ok(Err(("42P07", format!("relation \"{name}\" already exists"))));
+            }
+            if let Some(refusal) = Box::pin(link_refusal(database, state, None, options.owned_by.as_deref())).await {
+                return Ok(Err(refusal));
             }
             let def = match sequence_catalog::definition_of(&name, &options) {
                 Ok(def) => def,
-                Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+                Err(refusal) => return Ok(Err(refusal)),
             };
-            if let Err(e) = sequence_catalog::store(database, &def, None, tx).await {
-                return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+            if let Err(e) = sequence_catalog::replace(database, None, &def, tx).await {
+                return failed(e);
             }
-            sequence_catalog::register(database, &def);
-            send_command_complete(stream, verb).await
+            Ok(Ok(()))
         }
         SequenceStatement::Alter { name, if_exists, options, rename_to } => {
-            let found = sequence_catalog::load(database, Some(&[name.clone()]), tx).await.unwrap_or_default();
-            let Some(mut def) = found.into_iter().next() else {
+            let found = sequence_catalog::load(database, Some(&[name.clone()]), Some(tx)).await.unwrap_or_default();
+            if found.is_empty() {
                 if if_exists {
                     crate::core::notice::push("NOTICE", "00000", format!("relation \"{name}\" does not exist, skipping"));
-                    return send_command_complete(stream, verb).await;
+                    return Ok(Ok(()));
                 }
-                return fail_statement(state, stream, "42P01", &format!("relation \"{name}\" does not exist")).await;
-            };
-            if let Some((code, message)) = super::privilege_statements::sequences_refusal(database, state, &[name.as_str()]).await {
-                return fail_statement(state, stream, code, &message).await;
+                return Ok(Err(("42P01", format!("relation \"{name}\" does not exist"))));
             }
+            let mut refusal = Box::pin(owner_refusal(database, state, std::slice::from_ref(&name))).await;
+            if refusal.is_none() {
+                refusal = Box::pin(link_refusal(database, state, Some(&name), options.owned_by.as_deref())).await;
+            }
+            if let Some(refusal) = refusal {
+                return Ok(Err(refusal));
+            }
+            // From here no other session takes a value of it.
+            if let Err(e) = sequence_catalog::hold(database, &name, tx).await {
+                return failed(e);
+            }
+            // Read only now: what the last to change it has committed.
+            let mut def = match sequence_catalog::load(database, Some(&[name.clone()]), Some(tx)).await {
+                Ok(found) => match found.into_iter().next() {
+                    Some(def) => def,
+                    None => return Ok(Err(("42P01", format!("relation \"{name}\" does not exist")))),
+                },
+                Err(e) => return failed(e),
+            };
             // The counter as it stands, not as the row last wrote it ahead.
-            if let Some(live) = sequence::explicit(database.id, &name) {
+            // Where other nodes take values too, theirs may be further: the
+            // row covers them all, and leaves a gap.
+            if let Some(live) = sequence::explicit(database.id, &name)
+                && !(sequence_catalog::counted_elsewhere(database) && sequence_catalog::is_past(&def, &live))
+            {
                 def.last_value = live.last.load(std::sync::atomic::Ordering::SeqCst);
                 def.is_called = live.called.load(std::sync::atomic::Ordering::SeqCst);
             }
             if let Some(to) = &rename_to {
-                if relation_taken(database, to, tx).await {
-                    return fail_statement(state, stream, "42P07", &format!("relation \"{to}\" already exists")).await;
+                if relation_taken(database, to, Some(tx)).await {
+                    return Ok(Err(("42P07", format!("relation \"{to}\" already exists"))));
                 }
                 def.name = to.clone();
             }
-            if let Err((code, message)) = sequence_catalog::apply(&mut def, &options, false) {
-                return fail_statement(state, stream, code, &message).await;
+            if let Err(refusal) = sequence_catalog::apply(&mut def, &options, false) {
+                return Ok(Err(refusal));
             }
-            if let Err(e) = sequence_catalog::store(database, &def, Some(&name), tx).await {
-                return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+            if let Err(e) = sequence_catalog::replace(database, Some(&name), &def, tx).await {
+                return failed(e);
             }
-            // Its owner and grants go with it: left, they were those of the
-            // next sequence of the old name.
-            if def.name != name
-                && let Err(e) = crate::core::rql::privileges::rename(database, &name, &def.name, tx).await
+            // Its owner and grants go with its name: left behind, it was
+            // nobody's.
+            if let Some(to) = &rename_to
+                && let Err(e) = Box::pin(crate::core::rql::privileges::rename(database, &name, to, Some(tx))).await
             {
-                return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+                return failed(e);
             }
-            sequence::forget_explicit(database.id, &name);
-            sequence_catalog::register(database, &def);
-            send_command_complete(stream, verb).await
+            Ok(Ok(()))
         }
         SequenceStatement::Drop { names, if_exists, cascade } => {
-            let found = sequence_catalog::load(database, Some(&names), tx).await.unwrap_or_default();
-            let there: Vec<&str> = found.iter().map(|d| d.name.as_str()).collect();
-            if let Some((code, message)) = super::privilege_statements::sequences_refusal(database, state, &there).await {
-                return fail_statement(state, stream, code, &message).await;
-            }
+            let found = sequence_catalog::load(database, Some(&names), Some(tx)).await.unwrap_or_default();
             let readers = sequence_catalog::implicit_sequences(database);
+            // Every one before the first of them goes.
+            let there: Vec<String> = names.iter().filter(|n| found.iter().any(|d| d.name == **n)).cloned().collect();
+            if let Some(refusal) = Box::pin(owner_refusal(database, state, &there)).await {
+                return Ok(Err(refusal));
+            }
             for name in &names {
                 if !found.iter().any(|d| d.name == *name) {
                     if if_exists {
@@ -120,25 +251,22 @@ where
                         continue;
                     }
                     if database.has_table(name) {
-                        return fail_statement(state, stream, "42809", &format!("\"{name}\" is not a sequence")).await;
+                        return Ok(Err(("42809", format!("\"{name}\" is not a sequence"))));
                     }
-                    return fail_statement(state, stream, "42P01", &format!("sequence \"{name}\" does not exist")).await;
+                    return Ok(Err(("42P01", format!("sequence \"{name}\" does not exist"))));
                 }
                 // A column default reads it: PostgreSQL's dependency.
                 let users: Vec<&(String, String, String)> = readers.iter().filter(|(s, _, _)| s == name).collect();
                 if let Some((_, table, column)) = users.first() {
                     if !cascade {
-                        return fail_statement(
-                            state,
-                            stream,
+                        return Ok(Err((
                             "2BP01",
-                            &format!(
+                            format!(
                                 "cannot drop sequence {name} because other objects depend on it: default value for \
                                  column {column} of table {table} depends on sequence {name} (use DROP ... CASCADE \
                                  to drop the dependent objects too)"
                             ),
-                        )
-                        .await;
+                        )));
                     }
                     for (_, table, column) in &users {
                         crate::core::notice::push(
@@ -152,22 +280,120 @@ where
                             crate::core::rql::views::quote_ident(column)
                         );
                         if let Err(e) = super::view_statements::run_internal_ddl(database, state, &sql).await? {
-                            return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+                            return failed(e);
                         }
                     }
                 }
-                if let Err(e) = sequence_catalog::remove(database, name, tx).await {
-                    return fail_statement(state, stream, sqlstate_for(&e), &e).await;
-                }
-                sequence::forget_explicit(database.id, name);
-                let filter = format!("relation = {}", crate::auth::quote(name));
-                if let Err(e) = crate::core::rql::privileges::delete_where(database, &filter, tx).await {
-                    return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+                if let Err(e) = drop_with_grants(database, name, tx).await {
+                    return failed(e);
                 }
             }
-            send_command_complete(stream, verb).await
+            Ok(Ok(()))
         }
     }
+}
+
+/// Drops the sequence `name` with its owner and grants: kept, one made later
+/// under the name was the first one's owner's.
+async fn drop_with_grants(database: &Arc<Database>, name: &str, tx: TxId) -> Result<(), String> {
+    sequence_catalog::drop_in(database, name, tx).await?;
+    if !database.has_table(crate::core::rql::privileges::ACL_TABLE) {
+        return Ok(());
+    }
+    let filter = format!("relation = {}", crate::auth::quote(name));
+    crate::core::rql::privileges::delete_where(database, &filter, Some(tx)).await.map(|_| ())
+}
+
+/// After a table's DDL: the sequences its columns own (`OWNED BY`, a serial
+/// column added) go with a dropped table or column, and follow a renamed one.
+/// `column`: the names of one that was renamed.
+pub(super) async fn owned_follow(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    ddl: &crate::core::rql::views::TableDdl,
+    column: Option<(&str, &str)>,
+) -> io::Result<()> {
+    use crate::core::rql::views::TableDdl;
+    use sequence_catalog::{owner_table, same_table};
+    if !database.has_table(sequence_catalog::SEQUENCE_TABLE) || matches!(ddl, TableDdl::Create { .. }) {
+        return Ok(());
+    }
+    let tables: Vec<&String> = match ddl {
+        TableDdl::Drop { names, .. } => names.iter().collect(),
+        TableDdl::Alter { name, .. } => vec![name],
+        TableDdl::Create { .. } => Vec::new(),
+    };
+    let mut owned = match sequence_catalog::load(database, None, state.current_tx()).await {
+        Ok(defs) => defs,
+        Err(e) => {
+            log::error!("the sequences of {tables:?} could not be read: {e}");
+            return Ok(());
+        }
+    };
+    owned.retain(|def| owner_table(&def.owned_by).is_some_and(|owner| tables.iter().any(|t| same_table(owner, t))));
+    if owned.is_empty() {
+        return Ok(());
+    }
+    let own = state.current_tx().is_none();
+    if own && let Err(e) = Box::pin(super::view_statements::open_own_block(database, state)).await? {
+        log::error!("the sequences of {tables:?} were not changed with it: {e}");
+        return Ok(());
+    }
+    let mut done = Ok(());
+    if let Some(tx) = state.current_tx() {
+        let _ = sequence_catalog::ensure_loaded(database).await;
+        for def in &owned {
+            done = follow(database, ddl, column, def, tx).await;
+            if done.is_err() {
+                break;
+            }
+        }
+    }
+    if own {
+        let ended = Box::pin(super::end_own_block(database, state, done.is_ok())).await;
+        done = done.and(ended.map_err(|(_, e)| e));
+    }
+    if let Err(e) = done {
+        log::error!("the sequences of {tables:?} were not changed with it: {e}");
+        crate::core::notice::push("WARNING", "01000", format!("the sequences its columns own were not changed: {e}"));
+    }
+    Ok(())
+}
+
+/// [`owned_follow`] for the sequence `def` alone.
+async fn follow(
+    database: &Arc<Database>,
+    ddl: &crate::core::rql::views::TableDdl,
+    column: Option<(&str, &str)>,
+    def: &sequence_catalog::SequenceDef,
+    tx: TxId,
+) -> Result<(), String> {
+    use crate::core::rql::views::TableDdl;
+    let Some((table, of)) = def.owned_by.rsplit_once('.') else { return Ok(()) };
+    let now = match (ddl, column) {
+        (TableDdl::Alter { rename_to: Some(to), .. }, _) => Some(format!("{to}.{of}")),
+        (TableDdl::Alter { .. }, Some((from, to))) if sequence_catalog::same_table(from, of) => Some(format!("{table}.{to}")),
+        (TableDdl::Alter { .. }, _) => {
+            let there = database.schema_view(table).is_none_or(|view| {
+                view.schema().fields.iter().any(|f| !f.is_deleted && sequence_catalog::same_table(&f.name, of))
+            });
+            if there {
+                return Ok(());
+            }
+            None
+        }
+        _ => None,
+    };
+    if let Some(now) = now {
+        return sequence_catalog::set_owned_by(database, &def.name, &now, Some(tx)).await;
+    }
+    // One that another column reads stays, nobody's.
+    if sequence_catalog::implicit_sequences(database).iter().any(|(s, t, c)| {
+        *s == def.name && !(sequence_catalog::same_table(t, table) && (matches!(ddl, TableDdl::Drop { .. }) || sequence_catalog::same_table(c, of)))
+    }) {
+        return sequence_catalog::set_owned_by(database, &def.name, "", Some(tx)).await;
+    }
+    drop_with_grants(database, &def.name, tx).await
 }
 
 /// Before a statement runs: sequences read into memory, every sequence its
@@ -181,20 +407,32 @@ pub(super) async fn prepare_statement(
     role: Option<&str>,
 ) -> Result<Option<String>, (&'static str, String)> {
     if database.has_table(sequence_catalog::SEQUENCE_TABLE) {
-        sequence_catalog::ensure_loaded(database).await.map_err(|e| ("XX000", e))?;
+        sequence_catalog::ensure_loaded(database).await.map_err(|e| (sqlstate_for(&e), e))?;
+    }
+    // One another transaction is changing: its end decides what is there.
+    if sequence::any_changed() {
+        for name in sequence_catalog::named_in(stmt) {
+            Box::pin(sequence_catalog::wait_until_free(database, &name, tx)).await.map_err(|e| (sqlstate_for(&e), e))?;
+        }
     }
     // A sequence read as a relation (`SELECT last_value FROM s`), as its row.
     match sequence_catalog::relations_as_rows(database, stmt)? {
-        Some(rows) => Ok(Some(prepare_calls(database, tx, &rows, role).await?.unwrap_or(rows))),
+        Some((rows, read)) => {
+            if let Some(role) = role {
+                let asked = read.iter().map(|name| ("select", name.clone())).collect();
+                let denied = denied_calls(database, tx, asked, role).await?;
+                if let Some(name) = read.into_iter().find(|name| denied.contains(&("select", name.clone()))) {
+                    return Err(("42501", format!("permission denied for sequence {name}")));
+                }
+            }
+            Ok(Some(prepare_calls(database, tx, &rows, role).await?.unwrap_or(rows)))
+        }
         None => prepare_calls(database, tx, stmt, role).await,
     }
 }
 
 /// The refusal when `role` may not make the sequence calls `stmt` makes
-/// (R2), as PostgreSQL checks them: `nextval` needs USAGE or UPDATE,
-/// `currval` USAGE or SELECT, `setval` UPDATE. A SERIAL or identity
-/// column's sequence, which has no ACL of its own here, is its table's: a
-/// write to the table lets it advance, a read lets it be read.
+/// (R2), as PostgreSQL checks them ([`sequence_catalog::allowed`]).
 async fn sequence_refusal(database: &Arc<Database>, tx: Option<TxId>, stmt: &str, role: &str) -> Option<(&'static str, String)> {
     let calls = sequence_catalog::calls_in(stmt);
     if calls.is_empty() {
@@ -210,7 +448,8 @@ async fn sequence_refusal(database: &Arc<Database>, tx: Option<TxId>, stmt: &str
     }
 }
 
-/// Those of `calls` (a function and a sequence) that `role` may not make.
+/// Those of `calls` (a function, or `select`, and a sequence) that `role` may
+/// not make.
 async fn denied_calls(
     database: &Arc<Database>,
     tx: Option<TxId>,
@@ -222,24 +461,9 @@ async fn denied_calls(
     let Ok(rows) = privileges::load_shared(database, tx).await else {
         return Err(("42501", "permission denied: the privileges could not be read".to_string()));
     };
-    let mut implicit = None;
+    let implicit = if calls.is_empty() { Vec::new() } else { sequence_catalog::implicit_sequences(database) };
     for (func, name) in calls {
-        let explicit = privileges::owner_of(&rows, &name).is_some();
-        let (relation, needs): (String, &[&str]) = if explicit {
-            (name.clone(), match func {
-                "nextval" => &["USAGE", "UPDATE"],
-                "currval" => &["USAGE", "SELECT"],
-                _ => &["UPDATE"],
-            })
-        } else {
-            let all = implicit.get_or_insert_with(|| sequence_catalog::implicit_sequences(database));
-            match all.iter().find(|(s, _, _)| *s == name) {
-                Some((_, table, _)) => (table.clone(), if func == "currval" { &["SELECT"] } else { &["INSERT", "UPDATE"] }),
-                // Neither owned nor a column's: a superuser's alone.
-                None => (name.clone(), &["USAGE"]),
-            }
-        };
-        if !needs.iter().any(|p| privileges::allows(&rows, role, &relation, p)) {
+        if !sequence_catalog::allowed(database, &rows, role, func, &name, &implicit) {
             denied.insert((func, name));
         }
     }
@@ -276,12 +500,22 @@ async fn prepare_calls(
     {
         return Err(refusal);
     }
+    // Nor on a member that follows, before it takes one: it knows what its
+    // leader has given out from the rows alone, and one of its own values
+    // would be the next leader's too. (A call this does not see is refused as
+    // it takes the value: `sequence::session::took`.)
+    #[cfg(feature = "sharding_raft")]
+    if sequence::signs() & sequence::ELSEWHERE != 0
+        && sequence_catalog::call_arguments(stmt).iter().any(|(func, _)| *func != "currval")
+    {
+        crate::core::shard::raft_apply::hands_out_values().map_err(|e| (sqlstate_for(&e), e))?;
+    }
     // A rolled back RESTART IDENTITY's counter goes back before the call, or
     // the next insert would undo a `setval`.
     crate::core::rql::executor::settle_restarts(database);
     for (func, name) in sequence_catalog::calls_in(stmt) {
         if func != "currval" {
-            crate::core::rql::executor::ready_sequence(database, &name, tx).await.map_err(|e| ("XX000", e))?;
+            crate::core::rql::executor::ready_sequence(database, &name, tx).await.map_err(|e| (sqlstate_for(&e), e))?;
         }
     }
     // `'s'::regclass`, as pg_dump and ORMs write a sequence argument: the
@@ -296,9 +530,15 @@ async fn prepare_calls(
     let mut denied = std::collections::HashSet::new();
     if computed {
         let mut names: Vec<String> = sequence::explicit_all(database.id).into_iter().map(|(name, _)| name).collect();
-        for (name, _, _) in sequence_catalog::owned_sequences(database) {
-            crate::core::rql::executor::ready_sequence(database, &name, tx).await.map_err(|e| ("XX000", e))?;
-            names.push(name);
+        let owned = names.len();
+        names.extend(sequence_catalog::owned_sequences(database).into_iter().map(|(name, _, _)| name));
+        if sequence::any_changed() {
+            for name in &names {
+                Box::pin(sequence_catalog::wait_until_free(database, name, tx)).await.map_err(|e| (sqlstate_for(&e), e))?;
+            }
+        }
+        for name in &names[owned..] {
+            crate::core::rql::executor::ready_sequence(database, name, tx).await.map_err(|e| (sqlstate_for(&e), e))?;
         }
         if let Some(role) = role {
             let calls = names
@@ -406,6 +646,7 @@ fn fold_serial_sequence(database: &Database, explicit: &[SequenceDef], stmt: &st
                 }
             }
             let lit = |v: &str| format!("'{}'", v.replace('\'', "''"));
+            use crate::core::rql::reg_casts::regclass_text;
             let case = if pairs.is_empty() {
                 "CAST(NULL AS text)".to_string()
             } else {
@@ -414,11 +655,11 @@ fn fold_serial_sequence(database: &Database, explicit: &[SequenceDef], stmt: &st
                     case.push_str(&format!(
                         " WHEN lower(({})::text) IN ({}, {}) AND lower(({})::text) = {} THEN {}",
                         raw[0],
-                        lit(&t.to_lowercase()),
-                        lit(&format!("public.{}", t.to_lowercase())),
+                        lit(&regclass_text(t).to_lowercase()),
+                        lit(&format!("public.{}", regclass_text(t).to_lowercase())),
                         raw[1],
-                        lit(&c.to_lowercase()),
-                        lit(&format!("public.{seq}"))
+                        lit(&crate::core::sql_scan::shown_spaces(&c.to_lowercase())),
+                        lit(&format!("public.{}", regclass_text(seq)))
                     ));
                 }
                 case.push_str(" END)");
@@ -441,20 +682,31 @@ fn fold_serial_sequence(database: &Database, explicit: &[SequenceDef], stmt: &st
             continue;
         };
         let table = sequence::sequence_name_of(table);
-        let column = sequence::sequence_name_of(column);
+        // The column is a name as it is, not one to be read: `'i.d'`.
+        let column = match column.starts_with('"') {
+            true => sequence::sequence_name_of(column),
+            false => crate::core::sql_scan::stored_identifier(column.trim()).into_owned(),
+        };
+        // A table from 1.2.9 or older may hold its punctuation as written.
+        let same = |a: &str, b: &str| {
+            a.eq_ignore_ascii_case(b) || crate::core::sql_scan::same_stored_name(&a.to_ascii_lowercase(), &b.to_ascii_lowercase())
+        };
         let answer = sequence_catalog::owned_sequences(database)
             .into_iter()
-            .find(|(_, t, c)| t.eq_ignore_ascii_case(&table) && c.eq_ignore_ascii_case(&column))
+            .find(|(_, t, c)| same(t, &table) && same(c, &column))
             .map(|(s, _, _)| s)
             .or_else(|| {
                 explicit
                     .iter()
-                    .find(|d| d.owned_by.eq_ignore_ascii_case(&format!("{table}.{column}")))
+                    .find(|d| same(&d.owned_by, &format!("{table}.{column}")))
                     .map(|d| d.name.clone())
             });
         out.push_str(&stmt[cursor..at]);
         match answer {
-            Some(seq) => out.push_str(&format!("'public.{}'", seq.replace('\'', "''"))),
+            Some(seq) => {
+                let seq = crate::core::rql::reg_casts::regclass_text(&seq);
+                out.push_str(&format!("'public.{}'", seq.replace('\'', "''")))
+            }
             None => out.push_str("NULL"),
         }
         // The column is named for the function, as PostgreSQL's is.
@@ -469,8 +721,8 @@ fn fold_serial_sequence(database: &Database, explicit: &[SequenceDef], stmt: &st
 }
 
 /// Table DDL that bears on sequences: a table may not take a sequence's
-/// name (42P07), and `DROP TABLE` takes the sequences `OWNED BY` its columns
-/// with it. `Ok(true)` when the statement was answered here.
+/// name (42P07), nor `DROP TABLE` drop one. `Ok(true)` when the statement was
+/// answered here.
 pub(super) async fn guard_table_ddl<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -509,16 +761,7 @@ where
                 .await?;
                 return Ok(true);
             }
-            // Its `OWNED BY` sequences go with it, in its transaction; the
-            // DROP itself goes on as written.
-            for def in all.iter().filter(|d| {
-                d.owned_by.split('.').next().is_some_and(|t| names.iter().any(|n| n.eq_ignore_ascii_case(t)))
-            }) {
-                if let Err(e) = sequence_catalog::remove(database, &def.name, tx).await {
-                    fail_statement(state, stream, sqlstate_for(&e), &e).await?;
-                    return Ok(true);
-                }
-            }
+            // (Its own go with it once it is gone: `owned_follow`.)
             let _ = stmt;
             Ok(false)
         }

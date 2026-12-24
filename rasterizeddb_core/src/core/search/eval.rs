@@ -223,7 +223,7 @@ pub fn over_cells<'a>(score: bool, options: &[u8], text: &[u8], cells: usize, ce
         return None;
     }
     type Few<T> = smallvec::SmallVec<[T; 4]>;
-    let phrases = !compiled.parsed.phrases.is_empty();
+    let phrases = compiled.parsed.reads_text();
     let mut made: Few<Option<Vec<u8>>> = Few::with_capacity(compiled.columns.len());
     let mut row: Few<RowColumn<'_>> = Few::with_capacity(compiled.columns.len());
     let mut at = 0;

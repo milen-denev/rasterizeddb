@@ -24,7 +24,6 @@ use super::{
 };
 use crate::core::partition::files;
 use crate::core::partition::key::KeySpec;
-use crate::core::partition::route::Route;
 use crate::core::partition::table::{
     MAX_DECLARED_PER_DATABASE, MirrorsConfigured, OpenCtx, PartitionedTable, Placement, check_declared_cap,
     declared_in,
@@ -164,17 +163,17 @@ pub(crate) fn unique_key_refusal<K: AsRef<str>>(key: &[K], columns: &[String]) -
 }
 
 /// `VACUUM` of a partitioned table: [`Table::vacuum_now`] on every
-/// materialized partition, summed into one report. An unmaterialized one
-/// holds no row. A partition's failure fails the whole call, as a broken
-/// table does: a sum that skipped one would read as the table vacuumed.
+/// materialized partition (on a shard, of those it holds), summed into one
+/// report. An unmaterialized one holds no row. A partition's failure fails
+/// the whole call, as a broken table does: a sum that skipped one would read
+/// as the table vacuumed.
 pub(super) async fn vacuum_partitions(table: &PartitionedTable) -> io::Result<VacuumReport> {
     use crate::core::mvcc::transaction::NO_TX;
-    let epoch = table.epoch()?;
     let mut sum = VacuumReport {
         held_min_xmax: NO_TX,
         ..VacuumReport::default()
     };
-    for (pid, partition) in table.materialized(&epoch, &Route::All).await? {
+    for (pid, partition) in table.all_partitions().await? {
         let r = partition
             .vacuum_now()
             .await
@@ -237,6 +236,27 @@ pub(super) fn reap_at_startup(
         .filter(|(_, c)| *c != 0)
         .map(|(_, uid)| (*uid, files::read_live_map(root, *uid)))
         .collect();
+    // A partition in a directory this pool does not name: which of the files
+    // here are its own cannot be told. The directory recorded for it may be
+    // another database's (a copied database's map names the original's), and a
+    // file there is no second copy of the one here.
+    let unknown = live.iter().filter_map(|(uid, map)| Some((uid, map.as_ref().ok()?))).find_map(|(uid, map)| {
+        map.state.parts().filter(|(_, p)| !p.retired).find_map(|(pid, p)| {
+            let recorded = map.state.locations().get(p.location.filter(|at| *at != 0)? as usize)?;
+            let known = crate::core::partition::store::store_spec(recorded).is_some()
+                || super::pool_partition_dir_now(pool, recorded).is_some();
+            (!known).then(|| {
+                format!(
+                    "partition {pid} of partitioned table {uid:016x} is in {recorded}, which is not a storage \
+                     location of this database"
+                )
+            })
+        })
+    });
+    if let Some(why) = unknown {
+        warn!("Partition file reaping deleted nothing this start: {why}");
+        return files::ReapReport { deleted: Vec::new(), kept: Some(why) };
+    }
     // Other storage locations first (phase 4): partitions before the parent
     // files that say what they were, as a DROP orders them.
     // The root under any spelling is skipped: compared by key alone, a
@@ -246,6 +266,13 @@ pub(super) fn reap_at_startup(
     let mut report = files::ReapReport::default();
     for dir in super::pool_table_paths(pool) {
         if files::same_dir(&dir, location) {
+            continue;
+        }
+        // A file there that no table of this database holds may be another
+        // database's, which its reaper would keep.
+        #[cfg(feature = "storage_pools")]
+        if let Some(why) = pool.not_reaped(&dir) {
+            warn!("Partition files in {dir} are not reaped: {why}");
             continue;
         }
         let now = |recorded: &str| super::pool_partition_dir_now(pool, recorded).unwrap_or_else(|| recorded.to_string());
@@ -1551,7 +1578,7 @@ impl Database {
         };
         old.check().map_err(|e| e.to_string())?;
         let key = old.key_columns().map_err(|e| e.to_string())?;
-        let partitions = old.declared().ok_or("the partition count is unknown")?;
+        let partitions = old.declared_for_rewrite().ok_or("the partition count is unknown")?;
         let root = self.partition_root().map_err(|e| e.to_string())?;
         let _snapshot_gate = self.uid_deletion_permit().await;
         let _forget_pause = self.transactions.forget_pause();

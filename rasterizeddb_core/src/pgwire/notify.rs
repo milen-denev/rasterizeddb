@@ -177,11 +177,18 @@ fn identifier(text: &str) -> Option<String> {
     .then(|| t.to_ascii_lowercase())
 }
 
-/// A single-quoted string literal's value.
+/// A single-quoted string literal's value; `None` for two of them with an
+/// operator between.
 fn string_literal(text: &str) -> Option<String> {
     let t = text.trim();
-    (t.len() >= 2 && t.starts_with('\'') && t.ends_with('\''))
-        .then(|| t[1..t.len() - 1].replace("''", "'"))
+    if t.len() < 2 || !t.starts_with('\'') || !t.ends_with('\'') {
+        return None;
+    }
+    let inner = &t[1..t.len() - 1];
+    if inner.replace("''", "").contains('\'') {
+        return None;
+    }
+    Some(inner.replace("''", "'"))
 }
 
 /// PostgreSQL's payload limit.
@@ -232,30 +239,60 @@ pub(crate) fn parse_notify_statement(
         return Some(checked(channel, payload));
     }
     // `SELECT pg_notify('chan', 'payload')`, the function form.
-    let lower = t.to_ascii_lowercase();
-    let call = lower.strip_prefix("select")?.trim_start();
-    let call = call.strip_prefix("pg_catalog.").unwrap_or(call);
-    if !call
-        .strip_prefix("pg_notify")?
-        .trim_start()
-        .starts_with('(')
-        || !t.ends_with(')')
-    {
-        return None;
-    }
-    // The arguments from the original text, so the payload keeps its case:
-    // from the first `(` (the call's: nothing before it can hold one) to the
-    // closing one, the statement's last byte.
-    let open = t.find('(')?;
-    let args = &t[open + 1..t.len() - 1];
-    let parts = crate::core::sql_scan::split_top_level(args, b',');
-    let [channel, payload] = parts.as_slice() else {
-        return None;
-    };
+    let (channel, payload) = call_arguments(t)?;
     let (Some(channel), Some(payload)) = (string_literal(channel), string_literal(payload)) else {
         return None;
     };
     Some(checked(channel, payload))
+}
+
+/// `text` after the word it starts with, in any case.
+fn after<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    text.get(..word.len()).filter(|head| head.eq_ignore_ascii_case(word)).map(|_| &text[word.len()..])
+}
+
+/// The two arguments, as written, of a statement that is one call of
+/// `pg_notify` and nothing else.
+pub(crate) fn call_arguments(sql: &str) -> Option<(&str, &str)> {
+    let call = after(sql.trim_start(), "select")?.trim_start();
+    let call = after(call, "pg_catalog.").unwrap_or(call);
+    let call = after(call, "pg_notify")?.trim_start();
+    if !call.starts_with('(') {
+        return None;
+    }
+    let call = call.trim_end().trim_end_matches(';').trim_end();
+    let close = crate::core::sql_scan::matching_paren_at(call.as_bytes(), 0)?;
+    if close + 1 != call.len() {
+        return None;
+    }
+    let parts = crate::core::sql_scan::split_top_level(&call[1..close], b',');
+    match parts.as_slice() {
+        [channel, payload] => Some((*channel, *payload)),
+        _ => None,
+    }
+}
+
+/// What `SELECT pg_notify(…)` notifies when its arguments are to be computed
+/// first (`new.id::text`, `json_build_object(…)::text`): in the statement's
+/// own rights. `None` for any other statement.
+pub(super) async fn computed(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    sql: &str,
+) -> io::Result<Option<Result<NotifyStatement, (String, String)>>> {
+    let Some((channel, payload)) = call_arguments(sql) else {
+        return Ok(None);
+    };
+    let query = format!("SELECT CAST(({channel}) AS text), CAST(({payload}) AS text)");
+    let rows = match super::trigger_exec::query_as_caller(database, state, &query, &[]).await? {
+        Ok(rows) => rows,
+        Err(e) => return Ok(Some(Err(super::trigger_exec::failed(state, e)))),
+    };
+    // A NULL is an empty text, as PostgreSQL takes it.
+    let mut row = rows.rows.into_iter().next().unwrap_or_default().into_iter();
+    let channel = row.next().flatten().unwrap_or_default();
+    let payload = row.next().flatten().unwrap_or_default();
+    Ok(Some(checked(channel, payload).map_err(|(code, message)| (code.to_string(), message))))
 }
 
 fn checked(channel: String, payload: String) -> Result<NotifyStatement, (&'static str, String)> {
@@ -397,6 +434,14 @@ mod tests {
         );
         assert!(parse_notify_statement("SELECT pg_notify(c, 'x') FROM t").is_none());
         assert!(parse_notify_statement("SELECT 1").is_none());
+        // Arguments to compute are no literals, and only a whole call is one.
+        assert!(parse_notify_statement("SELECT pg_notify('a', 'b') || lower('C')").is_none());
+        assert!(parse_notify_statement("SELECT pg_notify('a', 'b'::text)").is_none());
+        assert!(parse_notify_statement("SELECT pg_notify('a', 'b' || 'c')").is_none());
+        assert_eq!(call_arguments("select PG_CATALOG.pg_notify ('a', f(1, 2)::text);"), Some(("'a'", "f(1, 2)::text")));
+        for other in ["SELECT pg_notify('a')", "SELECT pg_notify('a', 'b') FROM t", "SELECT pg_notify_all('a', 'b')", "SELECT 1", "se"] {
+            assert_eq!(call_arguments(other), None, "{other}");
+        }
         assert!(parse_notify_statement("LISTENER").is_none());
         assert_eq!(
             parse_notify_statement(&format!("NOTIFY j, '{}'", "x".repeat(8000)))

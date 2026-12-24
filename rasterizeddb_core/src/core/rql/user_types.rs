@@ -343,9 +343,12 @@ pub(crate) fn run(
         let purpose = recognize_query_purpose(&sql).ok_or_else(|| format!("could not parse: {sql}"))?;
         let response = match tx {
             Some(tx) => executor::execute_in_txn(purpose, database, tx).await,
-            None => tokio::spawn(executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database))
-                .await
-                .map_err(|e| format!("the type catalogue statement did not finish: {e}"))?,
+            None => {
+                let work = executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database);
+                tokio::spawn(crate::core::statement_clock::as_the_session(work))
+                    .await
+                    .map_err(|e| format!("the type catalogue statement did not finish: {e}"))?
+            }
         };
         if response.first() == Some(&3) {
             return Err(String::from_utf8_lossy(&response[1..]).to_string());
@@ -534,7 +537,8 @@ impl EnumCheck {
     }
 }
 
-/// The registry, read from the table once per process.
+/// The registry, read from the table once per process: a read that failed is
+/// made again by the next statement, which must not go on with no types.
 pub async fn ensure_loaded(database: &Arc<Database>) {
     ensure_loaded_in(database, None).await
 }
@@ -547,10 +551,9 @@ pub(crate) async fn ensure_loaded_in(database: &Arc<Database>, tx: Option<TxId>)
         return;
     }
     if database.has_table(TYPE_TABLE) {
-        if let Ok(all) = load(database, None, tx).await {
-            for t in all {
-                database.types.note(&t.name);
-            }
+        let Ok(all) = load(database, None, tx).await else { return };
+        for t in all {
+            database.types.note(&t.name);
         }
     }
     database.types.loaded.store(true, Ordering::Release);
@@ -806,7 +809,8 @@ async fn rewrite_enums(database: &Arc<Database>, sql: &str, tx: Option<TxId>) ->
         }
         return Ok(None);
     }
-    let relations = if may_order(sql) || may_compare(sql) { Box::pin(relations_of(database, sql, tx)).await? } else { Relations::default() };
+    let creates = crate::core::rql::ctas::with_enum_columns(sql, || Some((1, vec![(0, String::new())]))).is_some();
+    let relations = if creates || may_order(sql) || may_compare(sql) { Box::pin(relations_of(database, sql, tx)).await? } else { Relations::default() };
     let mut wanted = mentioned;
     wanted.extend(relations.types());
     wanted.sort();
@@ -819,7 +823,19 @@ async fn rewrite_enums(database: &Arc<Database>, sql: &str, tx: Option<TxId>) ->
         return Ok(None);
     }
     let found = relations.resolved(&defs);
-    rewrite_with(sql, &defs, &|name| found.get(name).cloned())
+    let table = |name: &str| found.get(name).cloned();
+    // What a `CREATE TABLE … AS` reads is typed before its casts are gone.
+    let typed = creates.then(|| crate::core::rql::ctas::with_enum_columns(sql, || enum_outputs(sql, &defs, &table))).flatten();
+    let sql = typed.as_deref().unwrap_or(sql);
+    Ok(rewrite_with(sql, &defs, &table)?.or(typed))
+}
+
+/// How many columns the query in `sql` has, and the place and the type of
+/// those that are of an enum, or an array of it.
+fn enum_outputs(sql: &str, defs: &[EnumType], table: &dyn Fn(&str) -> Option<enum_order::Columns>) -> Option<(usize, Vec<(usize, String)>)> {
+    let columns = enum_order::columns_of(sql, defs, table)?;
+    let named = columns.iter().enumerate().filter_map(|(at, (_, ty))| Some((at, defs.get((*ty)? & !enum_order::ARRAY)?.name.clone()))).collect();
+    Some((columns.len(), named))
 }
 
 /// A view's stored query as the engine runs it: its enum values in their
@@ -946,7 +962,8 @@ impl Relations {
                 break;
             }
             for view in ready {
-                let read = enum_order::columns_of(&view.definition, defs, &|name| out.get(name).cloned());
+                // Its names are the database's, not the session's.
+                let read = enum_order::columns_of(&view.definition, defs, &|name| if name.starts_with('\0') { None } else { out.get(name).cloned() });
                 let columns = match read {
                     Some(read) if read.len() == view.columns.len() => view.columns.iter().cloned().zip(read.into_iter().map(|(_, ty)| ty)).collect(),
                     _ => view.columns.iter().map(|c| (c.clone(), None)).collect(),
@@ -959,12 +976,31 @@ impl Relations {
     }
 }
 
+tokio::task_local! {
+    /// The session's temporary tables, as it writes them and by their own
+    /// names, while its statement is rewritten ([`with_temporaries`]).
+    static TEMPORARIES: Vec<(String, String)>;
+}
+
+/// Runs `work`, the [`rewrite`] of a session's statement, with its temporary
+/// tables known: the statement names one as the session does, and what has
+/// that name in the database is another table or none, so a temporary
+/// table's enum columns went by their text.
+pub(crate) async fn with_temporaries<T>(temporaries: Vec<(String, String)>, work: impl std::future::Future<Output = T>) -> T {
+    TEMPORARIES.scope(temporaries, work).await
+}
+
 pub(super) async fn relations_of(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Relations, Refusal> {
     let mut names: Vec<String> = crate::core::rql::lock_set::relation_references(sql).into_iter().map(|r| r.name).collect();
     // The references read by clause leave out what a MERGE writes.
     names.extend(crate::core::rql::merge::targets(sql));
     names.sort();
     names.dedup();
+    // The temporary tables `sql` names, beside the relations of those names:
+    // `public.t` and what a view reads are not the session's. Which is meant
+    // is read where the name stands (`enum_order`).
+    let mut temporaries = TEMPORARIES.try_with(Clone::clone).unwrap_or_default();
+    temporaries.retain(|(name, _)| names.contains(name));
     let mut out = Relations::default();
     if crate::core::rql::views::may_name_a_view(database, sql).await {
         // The views named, then the views and tables those read.
@@ -986,13 +1022,14 @@ pub(super) async fn relations_of(database: &Arc<Database>, sql: &str, tx: Option
             }
         }
     }
-    for name in names {
-        // A materialized view is a table too: its columns' types are its
-        // query's, as the table declares none.
-        if out.views.iter().any(|v| v.name == name) {
-            continue;
-        }
-        let Some(view) = database.schema_view(&name) else { continue };
+    // A materialized view is a table too: its columns' types are its query's,
+    // as the table declares none.
+    names.retain(|name| !out.views.iter().any(|v| v.name == *name));
+    // Each relation by the name it is asked for by, and its own.
+    let own = temporaries.into_iter().map(|(name, real)| (enum_order::temporary(&name), real));
+    let relations: Vec<(String, String)> = names.into_iter().map(|name| (name.clone(), name)).chain(own).collect();
+    for (name, real) in relations {
+        let Some(view) = database.schema_view(&real) else { continue };
         let schema = view.schema();
         let enums: Vec<(String, (String, bool))> = schema
             .checks

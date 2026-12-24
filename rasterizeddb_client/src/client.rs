@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use rastcp::client::TcpClientBuilder;
-use rastcp::mux::MuxClient;
+use rastcp::mux::{MuxClient, Stage};
 
 use crate::from_sql::FromSqlOwned;
 use crate::login::Login;
@@ -152,6 +152,8 @@ pub(crate) fn with_grace(timeout: Option<Duration>) -> Option<Duration> {
 /// One multiplexed connection, and what deciding to reopen it needs.
 struct Connection {
     mux: MuxClient,
+    /// What the connection promises about its refusals.
+    refusals: std::sync::Arc<crate::notice::Refusals>,
     /// Senders hold it shared for a statement's whole round trip; a reopen
     /// takes it exclusively, and only when it can at once, so a connection is
     /// never closed under a statement in flight.
@@ -214,7 +216,10 @@ impl Connection {
 /// server, so two that are in flight at once may take effect in either order;
 /// await one before sending the other when the order matters. Nothing is ever
 /// sent twice: a statement whose connection fails returns
-/// [`Error::Transport`], and whether it ran is unknown.
+/// [`Error::Transport`], and whether it ran is unknown. One that had not left
+/// yet goes out on the connection's replacement, and
+/// [`Error::is_safe_to_retry`] says of any failure whether the work can be
+/// run again.
 pub struct Client {
     connections: Vec<Connection>,
     next: AtomicUsize,
@@ -346,11 +351,13 @@ impl Client {
             if let Some(name) = &application {
                 builder = builder.add_setup(name.clone());
             }
-            builder = builder.add_setup(crate::notice::setup());
+            let refusals = std::sync::Arc::new(crate::notice::Refusals::default());
+            builder = builder.add_setup(crate::notice::setup(refusals.clone()));
             let mux = builder.build_multiplexed().await?;
-            mux.connect().await?;
+            mux.connect().await.map_err(Error::not_sent)?;
             connections.push(Connection {
                 mux,
+                refusals,
                 gate: tokio::sync::RwLock::new(()),
                 in_flight: AtomicUsize::new(0),
                 last_used: AtomicU64::new(0),
@@ -452,8 +459,10 @@ impl Client {
     }
 
     /// Runs `body` in a transaction: commits when it returns `Ok`, rolls
-    /// back when it returns `Err`, and after a serialization failure or a
-    /// deadlock ([`Error::is_retryable`]) runs it again in a new transaction,
+    /// back when it returns `Err`, and after a serialization failure, a
+    /// deadlock ([`Error::is_retryable`]) or a connection lost before the
+    /// COMMIT, within the transaction's first 10 s, runs it again in a new
+    /// transaction,
     /// up to [`DEFAULT_TRANSACTION_RETRIES`](crate::DEFAULT_TRANSACTION_RETRIES)
     /// times. **The closure may therefore run more than once**: keep what it
     /// does outside the database to after it returns.
@@ -553,7 +562,8 @@ impl Client {
         options: &crate::SimpleOptions,
     ) -> Result<crate::simple::SimpleAnswer> {
         let request = crate::simple::request(sql, options)?;
-        crate::simple::decode(self.send_bytes(&request).await?)
+        let answer = self.send_bytes(&request).await?;
+        crate::simple::decode_judged(answer.bytes, answer.exact)
     }
 
     /// Stops the statement a simple query sent with `token` (by this client,
@@ -565,7 +575,8 @@ impl Client {
     pub async fn cancel(&self, token: &crate::CancelToken) -> Result<bool> {
         crate::simple::decode_cancel(
             self.send_bytes(&crate::simple::cancel_request(token))
-                .await?,
+                .await?
+                .bytes,
         )
     }
 
@@ -578,10 +589,14 @@ impl Client {
 
     /// Sends text already checked (by [`check_statement`], or by rendering).
     pub(crate) async fn send(&self, sql: &str) -> Result<Rows> {
-        decode_response(self.send_bytes(sql.as_bytes()).await?, &self.notices)
+        let answer = self.send_bytes(sql.as_bytes()).await?;
+        answer.judge(|bytes| decode_response(bytes, &self.notices))
     }
 
-    async fn send_bytes(&self, request: &[u8]) -> Result<Vec<u8>> {
+    /// Sends a request on one of the shared connections. One whose connection
+    /// closed before the request left goes out once more, on the connection
+    /// that takes its place; one that was sent is never sent again.
+    async fn send_bytes(&self, request: &[u8]) -> Result<Answered> {
         let connection = self.pick();
         if let Some(limit) = self.idle_reconnect {
             connection.reopen_if_idle(limit, self.epoch).await;
@@ -593,7 +608,21 @@ impl Client {
             connection,
             epoch: self.epoch,
         };
-        Ok(connection.mux.send(request).await?)
+        let mut again = false;
+        loop {
+            let mark = connection.refusals.mark();
+            match connection.mux.send_tracked(request).await {
+                Ok(bytes) => {
+                    let exact = connection.refusals.exact_since(mark);
+                    return Ok(Answered { bytes, exact });
+                }
+                Err(failed) => match failed.stage {
+                    Stage::NotWritten if !again => again = true,
+                    Stage::NotWritten | Stage::NotTaken => return Err(Error::not_sent(failed.error)),
+                    Stage::Sent => return Err(Error::Transport(failed.error)),
+                },
+            }
+        }
     }
 
     /// Runs `sql` with `$1`…`$n` replaced by `params` (see [`render`]) and
@@ -606,7 +635,8 @@ impl Client {
             })?;
             // `None`: too long to render from a request; sent as text.
             if let Some(request) = request {
-                return decode_response(self.send_bytes(&request).await?, &self.notices);
+                let answer = self.send_bytes(&request).await?;
+                return answer.judge(|bytes| decode_response(bytes, &self.notices));
             }
         }
         let statement = render(sql, params)?;
@@ -627,12 +657,18 @@ impl Client {
         }
         let probe = rastcp::exec::encode("SELECT 1", &[], &[]).expect("a short request");
         let answer = match self.send_bytes(&probe).await {
-            Ok(answer) => answer,
+            Ok(answer) => answer.bytes,
             // Not an answer about the form: decided by a later statement.
             Err(_) => return false,
         };
-        let supported = crate::notice::split(answer)
-            .is_ok_and(|(_, answer)| answer.first() == Some(&2));
+        let answer = crate::notice::split(answer).map(|(_, answer)| answer).unwrap_or_default();
+        if decode_plain(answer.clone()).is_err_and(|e| {
+            e.sqlstate().is_some_and(|code| ["08", "53", "57"].iter().any(|class| code.starts_with(class)))
+        }) {
+            // "Not now" says nothing about the form either.
+            return false;
+        }
+        let supported = answer.first() == Some(&2);
         self.exec.store(if supported { EXEC_YES } else { EXEC_NO }, Ordering::Relaxed);
         supported
     }
@@ -646,7 +682,8 @@ impl Client {
             })?;
             // `None`: too long to render from a request; sent as text.
             if let Some(request) = request {
-                return decode_response(self.send_bytes(&request).await?, &self.notices);
+                let answer = self.send_bytes(&request).await?;
+                return answer.judge(|bytes| decode_response(bytes, &self.notices));
             }
         }
         let statement = render_dyn(sql, params)?;
@@ -777,7 +814,7 @@ impl Client {
     /// spell, or one [`Options::idle_reconnect`] retired, is closed until
     /// the next statement on it reopens it, which happens by itself. A client
     /// that answers `false` here works; one whose server is gone fails its
-    /// next statement with [`Error::Transport`].
+    /// next statement with [`Error::NotSent`].
     pub fn is_connected(&self) -> bool {
         self.connections.iter().all(|c| c.mux.is_connected())
     }
@@ -789,6 +826,21 @@ impl Client {
             connection.mux.close().await;
         }
         self.transactions.forget_spares();
+    }
+}
+
+/// An answer to a request on a shared connection.
+struct Answered {
+    bytes: Vec<u8>,
+    /// Whether the connection promised that its `57P03` means nothing ran.
+    exact: bool,
+}
+
+impl Answered {
+    /// The answer as `decode` reads it, a promised refusal told apart.
+    fn judge<T>(self, decode: impl FnOnce(Vec<u8>) -> Result<T>) -> Result<T> {
+        let exact = self.exact;
+        decode(self.bytes).map_err(|e| if exact { e.refused() } else { e })
     }
 }
 

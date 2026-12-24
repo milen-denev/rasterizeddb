@@ -296,6 +296,16 @@ impl BackupService {
         // Encoded with this backup's keys: the copy opens with the same ones.
         there.raw().put_object(&manifest_key, &self.client.encode_catalogue(&copied)?).await?;
 
+        // A restore that chose its snapshot from the older catalogue reads on:
+        // nothing is removed under it, and the next copy lists it again.
+        let reading = {
+            let _gate = super::retention_gate().write().await;
+            let mut pinned = super::pinned_snapshots(&config);
+            // And those of other processes, now that the new catalogue is
+            // there to be seen (`pins`).
+            pinned.extend(super::pins::pinned_in(there.raw(), &config).await?);
+            pinned.into_iter().any(|id| !copied.snapshots.iter().any(|s| s.id == id))
+        };
         // Only now: until the new catalogue was in place, a restore from the
         // copy could still be reading what the older one named.
         let kept: HashSet<&str> = copied.object_keys().collect();
@@ -309,6 +319,7 @@ impl BackupService {
                     && !kept.contains(key.as_str())
             })
             .collect();
+        let doomed = if reading { Vec::new() } else { doomed };
         if !doomed.is_empty() {
             there.delete_objects(&doomed).await?;
         }

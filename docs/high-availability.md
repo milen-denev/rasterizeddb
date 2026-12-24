@@ -19,11 +19,11 @@ Replication and certified replication keep a database available through a failur
 
 **One server.** A crash of the server process loses nothing that was acknowledged; with synchronous commit on, neither does a power loss. At the next start the write-ahead log is replayed and index snapshots are loaded, so a clean stop restarts in seconds and a crash in the time the log takes to replay. The server refuses to open a log damaged in the middle instead of dropping committed history (unless told otherwise).
 
-**A replicating cluster.** Every node takes reads and writes. A node that is down is caught up from its peers' replication logs when it returns, up to `--replication-retention-mb`; past that it needs a fresh base copy. There is no leader, so there is no election to wait for: clients move to another node, by a load balancer or by a list of addresses in the driver.
+**A replicating cluster.** Every node takes reads and writes. A node that is down is caught up from its peers' replication logs when it returns, up to `--replication-retention-mb`; past that it needs a fresh base copy. There is no leader, so there is no election to wait for: clients move to another node, by a load balancer or by a list of addresses in the driver. To update the cluster, restart its nodes one at a time and wait for `/readyz` on each before the next; with strict replication the other nodes keep taking writes meanwhile.
 
 **A majority cluster.** With `majority` mode a commit waits for acknowledgement from half the peers, rounded up, for at most `--replication-ack-timeout-ms` (2 s in the profiles). With strict replication a commit its peers missed fails with `08007` and an isolated node refuses writes. This is the setup where "acknowledged" means "on more than one machine".
 
-**A certified cluster.** Commits are ordered by a Raft log among the nodes. The cluster elects a new leader for that log by itself when the leader fails; clients are not tied to the leader, since every node takes writes. A witness (a member that votes and keeps the log, with no data) lets two sites keep a majority with a third small machine.
+**A certified cluster.** Commits are ordered by a Raft log among the nodes. The cluster elects a new leader for that log by itself when the leader fails; one that is stopped on purpose hands over first, and a commit that finds no leader waits for one (`--raft-leader-wait-ms`). Clients are not tied to the leader, since every node takes writes. A witness (a member that votes and keeps the log, with no data) lets two sites keep a majority with a third small machine.
 
 **A sharded cluster.** Gateways hold no data, so any number of them serve the same cluster. Each shard is a server and is protected as one. Per-shard Raft replicas exist as a preview: the gateway does not yet follow a change of leader.
 
@@ -32,13 +32,14 @@ Replication and certified replication keep a database available through a failur
 High availability on the server side needs two things from the application:
 
 - **Reconnect.** Use a connection pool that replaces a closed connection, with more than one address (or a load balancer's) where there is more than one node or gateway.
-- **Retry what is safe to retry.** A statement that failed with a connection error before it was sent, with `57P01` (the server or gateway is stopping), with `40001` (a certified or serialization conflict) or with `25006` on a node that lost its majority can be run again, on another node where there is one. A statement that failed with `08007` was sent and its outcome is unknown: check before repeating it, or make it idempotent.
+- **Retry what is safe to retry.** These certainly left nothing behind, so the work can be run again, on another node where there is one: `40001` (a certified or serialization conflict), `40P01` (a deadlock), `25006` on a node that lost its majority, a failure to connect, and `57P03` from a gateway that reports the parameter `rdb.refusals` as `exact` (1.2.10 and later). RasterizedDB's own clients say so themselves: `IsSafeToRetry` in .NET, `safeToRetry` in JavaScript, `is_safe_to_retry()` in Rust.
+- **Do not repeat blindly** a statement that failed after it was sent: with `08007`, with a lost connection, with a timeout, or with `57P01` (the server or gateway is stopping), which may also reach a client whose statement has just run. Check first, or make it idempotent. Inside a transaction whose `COMMIT` had not been sent, all of these mean that it was rolled back, and the whole transaction can be run again.
 
 A transaction that was open when its node stopped is rolled back and must be run again from its start.
 
 ## Checking that it works
 
-- `/livez`, `/readyz` and `/metrics` on the operations port (`--ops-listen`) for a load balancer and a monitor.
+- `/livez`, `/readyz` and `/metrics` on the operations port (`--ops-listen`) for a load balancer and a monitor. `/readyz` answers 503 with one line why while the server starts and from the moment it is told to stop. With `--stop-delay-secs` the node serves on for that long before it closes anything.
 - `SHOW REPLICATION STATUS` and the replication metrics for each link's lag and state; `REPLICATION CHECK` to compare nodes.
 - With S3 backups, `--s3-verify-hours` restores the backup and reads it back on a schedule, so a backup that cannot be restored is found before it is needed.
 - Stop a node on purpose, in a test environment that mirrors production, and watch what clients see. The figures in this section are what the software does; the pause your users feel also depends on your load balancer's health checks and your drivers' timeouts.

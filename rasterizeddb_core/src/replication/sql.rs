@@ -68,7 +68,7 @@ pub const KEYS: &[Key] = &[
     },
     Key {
         name: "mode",
-        help: "async | sync | quorum:N | all",
+        help: "async | sync | majority | quorum:N | all",
     },
     Key {
         name: "conflict",
@@ -1074,6 +1074,10 @@ enum Structured {
 }
 
 fn structured_kind(sql: &str) -> Option<Structured> {
+    // The rest is for what may be one: a long text is not copied to tell.
+    if !crate::core::sql_scan::starts_with_keyword(sql.trim_start(), "SHOW") {
+        return None;
+    }
     let upper = sql
         .trim()
         .trim_end_matches(';')

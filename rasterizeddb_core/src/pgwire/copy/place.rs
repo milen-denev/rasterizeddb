@@ -138,13 +138,38 @@ pub(super) fn of_unread(table: &str, lines: &mut Lines, buf: &[u8], ends: &[usiz
             let end = super::text_line_end(rest).map_or(rest.len(), |at| at + 1);
             of_record(table, lines.next(Some(&rest[..end]), copy.format), Some(&rest[..end]))
         }
-        // A quote that nothing closes: all that is left is its line.
         Format::Csv if code == "22P04" => {
+            // More fields than columns, told before the row was made.
+            if let Some(end) = csv_record_end(rest, copy) {
+                return of_record(table, lines.next(Some(&rest[..end]), copy.format), Some(&rest[..end]));
+            }
+            // A quote that nothing closes: all that is left is its line.
             let within = lines.eol.map_or(0, |eol| memchr::memchr_iter(eol, rest).count() as u64);
             of_line(table, lines.read + 1 + within, cut(rest, false))
         }
         Format::Csv => of_line(table, lines.read + 1, None),
     }
+}
+
+/// Where the CSV record that `rest` begins with ends, with its line end;
+/// `None` where a quote in it is not closed.
+fn csv_record_end(rest: &[u8], copy: &Copy) -> Option<usize> {
+    let (mut at, mut quoted) = (0, false);
+    while let Some(&b) = rest.get(at) {
+        at += 1;
+        if quoted
+            && b == copy.escape
+            && copy.escape != copy.quote
+            && rest.get(at).is_some_and(|n| *n == copy.quote || *n == copy.escape)
+        {
+            at += 1;
+        } else if b == copy.quote {
+            quoted = !quoted;
+        } else if !quoted && (b == b'\n' || b == b'\r') {
+            return Some(at + usize::from(b == b'\r' && rest.get(at) == Some(&b'\n')));
+        }
+    }
+    (!quoted).then_some(at)
 }
 
 /// The values of `text`, a tuple's or a list of tuples: split at its commas
@@ -314,6 +339,9 @@ mod tests {
         assert_eq!(of_unread("t", &mut lines, b"1,\"x\n", &[], &csv, "22P04"), "COPY t, line 1: \"1,\"x\n\"");
         let mut lines = Lines::default();
         assert_eq!(of_unread("t", &mut lines, b"1,a\n2,\"x\nyy\n", &[4], &csv, "22P04"), "COPY t, line 4: \"2,\"x\nyy\n\"");
+        // More fields than columns.
+        let mut lines = Lines::default();
+        assert_eq!(of_unread("t", &mut lines, b"1,a\n2,\"b\nc\",3\n4,d\n", &[4], &csv, "22P04"), "COPY t, line 3: \"2,\"b\nc\",3\"");
         let mut lines = Lines::default();
         let text = copy("COPY t FROM STDIN");
         assert_eq!(of_unread("t", &mut lines, b"1\ta\n2\tb\xffc\n3\td\n", &[4], &text, "22021"), "COPY t, line 2");

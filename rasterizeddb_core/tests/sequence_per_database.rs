@@ -10,6 +10,8 @@
 //! These drive the catalogue the way the server does — one process, several
 //! databases opened from one root — and check every number handed out.
 
+#![recursion_limit = "256"]
+
 use rasterizeddb_core::core::database::Database;
 use rasterizeddb_core::core::database::catalog::DatabaseCatalog;
 use rasterizeddb_core::core::row::row::{Row, vec_into_rows};

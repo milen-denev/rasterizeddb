@@ -131,6 +131,12 @@ pub(crate) fn unwrap_leading_group(sql: &str) -> Option<String> {
     for _ in 0..8 {
         let end = CLAUSE_ENDS.iter().filter_map(|w| find_keyword(&text, w, from_at)).min().unwrap_or(text.len());
         let group = crate::core::sql_scan::split_top_level(&text[from_at..end], b',').into_iter().find_map(|item| {
+            // `a CROSS JOIN (b RIGHT JOIN c ON …)`, at the end of an item, is
+            // `a, b RIGHT JOIN c ON …`.
+            if let Some((cross, inner)) = crossed_group(item) {
+                let at = item.as_ptr() as usize - text.as_ptr() as usize;
+                return Some((at, item.len(), format!("{}, {inner}", item[..cross].trim_end())));
+            }
             let whole = item.starts_with('(') && matching_paren(item, 0) == Some(item.len() - 1);
             let inner = item.get(1..item.len().saturating_sub(1)).filter(|_| whole)?;
             let query = ["SELECT", "VALUES", "WITH"].iter().any(|w| starts_with_word(inner.trim_start(), w));
@@ -145,6 +151,27 @@ pub(crate) fn unwrap_leading_group(sql: &str) -> Option<String> {
         changed = true;
     }
     changed.then_some(text)
+}
+
+/// Where the `CROSS JOIN` of `a … CROSS JOIN (b JOIN c ON …)` stands, and the
+/// join in the parentheses that end `item`.
+fn crossed_group(item: &str) -> Option<(usize, &str)> {
+    let mut from = 0;
+    while let Some(cross) = find_keyword(item, "CROSS", from) {
+        from = cross + "CROSS".len();
+        let rest = item[from..].trim_start();
+        if !starts_with_word(rest, "JOIN") {
+            continue;
+        }
+        let group = rest["JOIN".len()..].trim();
+        if !group.starts_with('(') || matching_paren(group, 0) != Some(group.len() - 1) {
+            continue;
+        }
+        let inner = group[1..group.len() - 1].trim();
+        let query = ["SELECT", "VALUES", "WITH"].iter().any(|w| starts_with_word(inner, w));
+        return (!query && find_keyword(inner, "JOIN", 0).is_some()).then_some((cross, inner));
+    }
+    None
 }
 
 fn nested(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
@@ -580,6 +607,13 @@ mod tests {
             Some("select * from a, b join c using (id) where a.id = 1")
         );
         assert_eq!(unwrap_leading_group("select * from a, (select 1 from b join c using (id)) x"), None);
+        // Crossed, it is the same as after a comma.
+        assert_eq!(
+            unwrap_leading_group("select * from a cross join (b right join c on b.i = c.i) where a.id = 1").as_deref(),
+            Some("select * from a, b right join c on b.i = c.i where a.id = 1")
+        );
+        assert_eq!(unwrap_leading_group("select * from a cross join (select 1 from b join c using (id)) x"), None);
+        assert_eq!(unwrap_leading_group("select * from a cross join b join (c join d on c.i = d.i) on a.i = d.i"), None);
     }
 
     #[test]

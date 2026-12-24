@@ -202,6 +202,12 @@ fn clauses(mut rest: &str) -> Result<Clauses, Refusal> {
 /// Parses a policy statement, or `None` for any other statement.
 pub fn parse_policy_statement(sql: &str) -> Option<Result<PolicyStatement, Refusal>> {
     let text = sql.trim().trim_end_matches(';').trim_end();
+    // Asked of every statement, whose words may be millions: the first one
+    // says whether it can be one of these.
+    let first = text.split_whitespace().next()?;
+    if !["CREATE", "ALTER", "DROP"].iter().any(|w| first.eq_ignore_ascii_case(w)) {
+        return None;
+    }
     let upper = text.to_ascii_uppercase();
     let words: Vec<&str> = upper.split_whitespace().collect();
     // ALTER TABLE t … ROW LEVEL SECURITY
@@ -1124,7 +1130,7 @@ impl Context {
 
     /// The tables whose policies hold `actor` on `table`.
     fn holding(&self, actor: &Actor<'_>, table: &str) -> Vec<String> {
-        let mut out = governing(&self.rows, &self.parents, table);
+        let mut out = governing(&self.rows, &self.parents, &privileges::held_name(&self.rows, table));
         out.retain(|g| held(&self.rows, actor, g));
         out
     }
@@ -1138,7 +1144,7 @@ pub async fn governed(database: &Arc<Database>, rows: &[AclRow], table: &str, tx
         return false;
     }
     match parents_of(database, tx, [table]).await {
-        Ok(parents) => !governing(rows, &parents, table).is_empty(),
+        Ok(parents) => !governing(rows, &parents, &privileges::held_name(rows, table)).is_empty(),
         Err(_) => true,
     }
 }

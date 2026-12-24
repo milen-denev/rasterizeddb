@@ -1201,7 +1201,7 @@ fn merge_sorted(into: &mut Slots, listed: Slots) {
 
 /// The install's worker threads.
 fn install_workers() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, INSTALL_WORKERS)
+    crate::core::index_store::load::settings::cores().clamp(1, INSTALL_WORKERS)
 }
 
 /// A B-tree index's map, as one or more B-trees over disjoint key ranges:

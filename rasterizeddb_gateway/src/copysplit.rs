@@ -22,8 +22,13 @@ use std::collections::BTreeMap;
 
 use rasterizeddb_router::KeyFamily;
 
+use crate::pg::Held;
+
 /// A shard's buffered rows are sent once they pass this.
 pub const FLUSH_BYTES: usize = 256 << 10;
+
+/// The longest line of a COPY, as on a shard (and in PostgreSQL).
+const LONGEST_LINE: usize = 1 << 30;
 
 /// A `COPY … FROM STDIN` statement, as far as splitting it needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,6 +95,11 @@ fn split_options(s: &str) -> Vec<String> {
     out
 }
 
+/// The longest options and the most columns that are taken apart: a statement
+/// can be as large as a message, and its words cost many times its text.
+const MAX_OPTIONS: usize = 64 << 10;
+const MAX_COLUMNS: usize = i16::MAX as usize;
+
 /// `COPY t [(cols)] FROM STDIN [[WITH] (options) | legacy options]`; `None`
 /// for any other statement (a COPY TO, a COPY from a file or program),
 /// `Some(Err)` for one this does not split.
@@ -106,7 +116,11 @@ pub fn parse(sql: &str) -> Option<Result<CopyIn, String>> {
     let (table, columns) = match target.find('(') {
         Some(open) => {
             let close = target.rfind(')')?;
-            let cols = target[open + 1..close].split(',').map(unquote_ident).collect();
+            let list = target.get(open + 1..close)?;
+            if list.split(',').nth(MAX_COLUMNS).is_some() {
+                return Some(Err(format!("54011: a COPY names at most {MAX_COLUMNS} columns")));
+            }
+            let cols = list.split(',').map(unquote_ident).collect();
             (unquote_ident(&target[..open]), Some(cols))
         }
         None => (unquote_ident(target), None),
@@ -117,7 +131,10 @@ pub fn parse(sql: &str) -> Option<Result<CopyIn, String>> {
     }
     let mut c = CopyIn { table, columns, csv: false, delimiter: b'\t', quote: b'"', escape: b'"', header: false, null: b"\\N".to_vec() };
     let mut opts = after[5..].trim();
-    if opts.len() >= 4 && opts[..4].eq_ignore_ascii_case("with") {
+    if opts.len() > MAX_OPTIONS {
+        return Some(Err(format!("54000: the options of a COPY are longer than {MAX_OPTIONS} bytes")));
+    }
+    if opts.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("with")) {
         opts = opts[4..].trim_start();
     }
     let mut explicit_null = None;
@@ -192,13 +209,25 @@ pub fn parse(sql: &str) -> Option<Result<CopyIn, String>> {
 /// fields' raw extents.
 pub struct Rows {
     pending: Vec<u8>,
+    /// How far `pending` was looked through, and whether that was inside a
+    /// CSV quote: a long line is not read again with each message.
+    scanned: usize,
+    quoted: bool,
+    /// What `pending` takes of its database's part of the memory.
+    held: Option<Held>,
     /// The end-of-data line (`\.`) was read: the rest is ignored.
     pub ended: bool,
 }
 
 impl Rows {
     pub fn new() -> Rows {
-        Rows { pending: Vec::new(), ended: false }
+        Rows { pending: Vec::new(), scanned: 0, quoted: false, held: None, ended: false }
+    }
+
+    /// Counts a line that has not ended yet in `held`.
+    pub fn counted_in(mut self, held: Held) -> Rows {
+        self.held = Some(held);
+        self
     }
 
     /// Feeds `data`; calls `row` with each complete row (its line end
@@ -209,13 +238,17 @@ impl Rows {
         }
         self.pending.extend_from_slice(data);
         let mut start = 0;
-        let mut i = 0;
-        let mut quoted = false;
-        let b = std::mem::take(&mut self.pending);
+        let mut i = self.scanned;
+        let mut quoted = self.quoted;
+        let mut b = std::mem::take(&mut self.pending);
         while i < b.len() {
             let ch = b[i];
             if c.csv {
                 if quoted {
+                    if ch == c.escape && c.escape != c.quote && i + 1 == b.len() {
+                        // What it escapes, if anything, comes next.
+                        break;
+                    }
                     if ch == c.escape && c.escape != c.quote && b.get(i + 1).is_some_and(|n| *n == c.quote || *n == c.escape) {
                         i += 2;
                         continue;
@@ -241,6 +274,7 @@ impl Rows {
                 let content = content.strip_suffix(b"\r").unwrap_or(content);
                 if content == b"\\." {
                     self.ended = true;
+                    self.held = None;
                     return Ok(());
                 }
                 row(line)?;
@@ -248,7 +282,20 @@ impl Rows {
             }
             i += 1;
         }
-        self.pending = b[start..].to_vec();
+        b.drain(..start);
+        if b.capacity() > FLUSH_BYTES && b.len() < b.capacity() / 4 {
+            b.shrink_to(b.len());
+        }
+        if b.len() > LONGEST_LINE {
+            return Err(format!("54000: a line of the COPY is longer than {LONGEST_LINE} bytes"));
+        }
+        if self.held.as_mut().is_some_and(|h| !h.hold(b.capacity())) {
+            return Err("53200: a line of the COPY takes more memory than this database has left at the gateway".to_string());
+        }
+        // A text line's last backslash leaves this one past the end.
+        self.scanned = i - start;
+        self.quoted = quoted;
+        self.pending = b;
         Ok(())
     }
 
@@ -429,6 +476,17 @@ mod tests {
     }
 
     #[test]
+    fn a_very_long_copy_statement_is_not_taken_apart() {
+        for sql in [
+            format!("COPY t FROM STDIN {}", "csv ".repeat(100_000)),
+            format!("COPY t FROM STDIN ({}freeze)", "freeze,".repeat(100_000)),
+            format!("COPY t ({}a) FROM STDIN", "a,".repeat(100_000)),
+        ] {
+            assert!(parse(&sql).unwrap().unwrap_err().starts_with("540"), "{}", &sql[..30]);
+        }
+    }
+
+    #[test]
     fn rows_are_cut_across_messages_and_quotes() {
         let c = parse("COPY t FROM STDIN (FORMAT csv)").unwrap().unwrap();
         let mut rows = Rows::new();
@@ -452,6 +510,64 @@ mod tests {
         assert_eq!(field(&c, &got[1], 1).unwrap(), Some(b"c,d".to_vec()));
         assert_eq!(field(&c, b",x\n", 0).unwrap(), None);
         assert_eq!(field(&c, b"\"\",x\n", 0).unwrap(), Some(Vec::new()));
+    }
+
+    /// Wherever the messages are cut, the rows are the same.
+    #[test]
+    fn rows_do_not_depend_on_where_the_messages_are_cut() {
+        for (sql, text) in [
+            ("COPY t FROM STDIN (FORMAT csv, ESCAPE '\\')", &b"1,\"a\\\"\nb\",x\n2,\"c\\\\\"\n3,\"\"\n"[..]),
+            ("COPY t FROM STDIN (FORMAT csv)", &b"1,\"a\"\"\nb\",x\n2,\"\"\n"[..]),
+            ("COPY t FROM STDIN", &b"a\\\nb\tc\nd\\\\\ne\\\\\\\nf\n"[..]),
+        ] {
+            let c = parse(sql).unwrap().unwrap();
+            let cut = |at: usize| {
+                let mut rows = Rows::new();
+                let mut got: Vec<Vec<u8>> = Vec::new();
+                for part in text.chunks(at) {
+                    rows.feed(&c, part, |r| {
+                        got.push(r.to_vec());
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+                got
+            };
+            let whole = cut(text.len());
+            assert!(whole.len() >= 2, "{sql}");
+            for at in 1..text.len() {
+                assert_eq!(cut(at), whole, "{sql} in parts of {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_without_an_end_is_refused_at_its_databases_part() {
+        let memory = crate::pg::LargeMemory::new(64 << 20, std::time::Duration::ZERO);
+        let share = std::sync::Arc::new(crate::pg::Share::new(8 << 20));
+        let c = parse("COPY t FROM STDIN").unwrap().unwrap();
+        let mut rows = Rows::new().counted_in(Held::new(&memory).sharing(&share).lasting());
+        let part = vec![b'x'; 64 << 10];
+        let mut fed = 0;
+        let refused = loop {
+            match rows.feed(&c, &part, |_| Ok(())) {
+                Ok(()) => fed += part.len(),
+                Err(e) => break e,
+            }
+            assert!(fed <= 8 << 20, "never refused");
+        };
+        assert!(refused.starts_with("53200: "), "{refused}");
+        assert!(fed >= 2 << 20, "refused after {fed} bytes");
+        drop(rows);
+        assert_eq!((memory.used(), share.used()), (0, 0));
+        // A line that ends gives its room back.
+        let mut rows = Rows::new().counted_in(Held::new(&memory).sharing(&share).lasting());
+        for _ in 0..16 {
+            rows.feed(&c, &part, |_| Ok(())).unwrap();
+        }
+        assert!(share.used() >= 1 << 20);
+        rows.feed(&c, b"\n", |_| Ok(())).unwrap();
+        assert_eq!(share.used(), 0);
     }
 
     #[test]

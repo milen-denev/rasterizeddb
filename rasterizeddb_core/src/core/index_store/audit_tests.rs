@@ -852,3 +852,42 @@ fn missing_from_checks_the_dangerous_direction_only() {
     assert_eq!(n, 4, "{got:?}");
     assert_eq!(got, vec![(k(0), 6), (k(1), 3), (k(3), 4)]);
 }
+
+/// The index check and the index build of an open hold no table lock: both
+/// wait for a compaction at its gate, which cuts the files they read.
+///
+/// One thread, and the table opened by itself: the build's task has not run
+/// yet when the open returns, so the gate is taken before it.
+///
+/// Mutation: `None` for the gate of either lets it finish.
+#[tokio::test]
+async fn an_opens_index_build_and_a_check_wait_for_a_compaction() {
+    use crate::core::storage_providers::file_sync::LocalStorageProvider;
+    const HELD: Duration = Duration::from_millis(200);
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let _rebuild = storage_override::set(d, IndexStorage::Rebuild);
+    let _never = hooks::rate(d, 0);
+    let db = open(d).await;
+    exec(&db, "CREATE TABLE gt (id BIGINT NOT NULL, a INTEGER)").await;
+    exec(&db, "CREATE INDEX gt_a ON gt (a)").await;
+    exec(&db, "INSERT INTO gt (id, a) VALUES (1, 10), (2, 20), (3, 30)").await;
+    let t = table(&db, "gt");
+    settled(&t).await;
+    assert!(matches!(t.index_check().await, Outcome::Clean(_)));
+    let compacting = t.compaction_gate.write().await;
+    assert!(tokio::time::timeout(HELD, t.index_check()).await.is_err(), "the check read while a compaction may cut");
+    drop(compacting);
+    assert!(matches!(t.index_check().await, Outcome::Clean(_)));
+    drop(t);
+    close(d, db);
+
+    let io = Arc::new(LocalStorageProvider::new(&d.to_string_lossy(), Some("gt")).await);
+    let t = Table::new("gt", io, vec![]).await;
+    let compacting = t.compaction_gate.try_write().expect("a task of the open ran before it returned");
+    let built = t.wait_indexes_ready(HELD).await;
+    assert!(t.indexes().unwrap().is_some(), "the table has no index");
+    assert!(built.is_err(), "the open's index build read while a compaction may cut");
+    drop(compacting);
+    t.wait_indexes_ready(SETTLE).await.unwrap();
+}

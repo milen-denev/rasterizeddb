@@ -95,7 +95,7 @@ impl Session {
             if self.core.shared.cfg.two_phase {
                 return self.fan_write(conn, msg, merge, &shards).await;
             }
-            return self.each_shard(conn, msg, &shards).await;
+            return self.each_shard(conn, msg, merge, &shards).await;
         }
         if in_txn {
             if let Err((code, m)) = self.join_txn(&shards).await {
@@ -653,7 +653,10 @@ impl Session {
             return Ok(None);
         };
         let start = self.out.len();
-        let outcome = self.broadcast_run(conn, &one.text.clone(), small, merge, gather, Some(&one)).await?;
+        self.unasked_parse = one.parse.is_none();
+        let outcome = self.broadcast_run(conn, &one.text.clone(), small, merge, gather, Some(&one)).await;
+        self.unasked_parse = false;
+        let outcome = outcome?;
         if one.parse.is_none() {
             // The client sent no Parse: drop the ParseComplete.
             let mut at = start;
@@ -666,11 +669,9 @@ impl Session {
                 at += 1 + len;
             }
         } else if let Some(p) = &one.parse
-            && let Some((name, text)) = pg::parse_parse(p)
+            && self.parse_was_taken(&outcome, start)
         {
-            self.generation += 1;
-            let generation = self.generation;
-            self.statements.insert(name.to_string(), crate::session::Stmt::new(text, p.clone(), generation));
+            self.keep_statement(p);
         }
         Ok(Some(outcome))
     }
@@ -682,7 +683,10 @@ impl Session {
             return Ok(None);
         };
         let start = self.out.len();
-        let outcome = self.gather_run_with(conn, &one.text.clone(), tables, Some(&one)).await?;
+        self.unasked_parse = one.parse.is_none();
+        let outcome = self.gather_run_with(conn, &one.text.clone(), tables, Some(&one)).await;
+        self.unasked_parse = false;
+        let outcome = outcome?;
         if one.parse.is_none() {
             // The client sent no Parse: drop the ParseComplete.
             let mut at = start;
@@ -695,11 +699,9 @@ impl Session {
                 at += 1 + len;
             }
         } else if let Some(p) = &one.parse
-            && let Some((name, text)) = pg::parse_parse(p)
+            && self.parse_was_taken(&outcome, start)
         {
-            self.generation += 1;
-            let generation = self.generation;
-            self.statements.insert(name.to_string(), crate::session::Stmt::new(text, p.clone(), generation));
+            self.keep_statement(p);
         }
         Ok(Some(outcome))
     }
@@ -804,7 +806,7 @@ impl Session {
 
     /// `unrouted_writes = each_shard`: the write on every shard in turn,
     /// each in its own transaction; counts summed.
-    async fn each_shard<S: AsyncWrite + Unpin>(&mut self, conn: &mut S, msg: &[u8], shards: &[u32]) -> io::Result<Outcome> {
+    async fn each_shard<S: AsyncWrite + Unpin>(&mut self, conn: &mut S, msg: &[u8], merge: Merge, shards: &[u32]) -> io::Result<Outcome> {
         let _ = conn;
         let mut applied: Vec<u32> = Vec::new();
         let mut total = 0u64;
@@ -825,7 +827,10 @@ impl Session {
             };
             // A part, so the shard writes the rows it owns and skips the
             // ranges it does not.
-            let req = Request::ExecPart { session: id, map_epoch: self.core.map().epoch(), merge: Merge::Concat, bytes: msg.to_vec() }.encode();
+            let req = Request::ExecPart { session: id, map_epoch: self.core.map().epoch(), merge: merge.clone(), bytes: msg.to_vec() }.encode();
+            // Every shard's copy of a reference table has the same rows: one
+            // shard's answer is the statement's.
+            let counted = merge != Merge::Any || applied.is_empty();
             let mut bytes = Vec::new();
             let mut resp = link.call(&self.core, &req).await;
             loop {
@@ -834,7 +839,7 @@ impl Session {
                         if first_head.is_none() && !p.head.is_empty() {
                             first_head = Some(p.head.clone());
                         }
-                        for (_, r) in &p.rows {
+                        for (_, r) in p.rows.iter().filter(|_| counted) {
                             rows.extend_from_slice(r);
                         }
                         bytes.extend_from_slice(&p.tail);
@@ -860,7 +865,7 @@ impl Session {
                 && let Some((head, n)) = pg::tag_count(m)
             {
                 tag_head = head;
-                total += n;
+                total += if counted { n } else { 0 };
             }
             applied.push(s);
         }
@@ -1234,8 +1239,9 @@ impl Session {
     /// One extended-protocol statement (`[Parse] Bind [Describe] Execute
     /// Sync`), as any shard can run it: the client's statement under the
     /// unnamed name, parsed in the batch itself. `None` for any other batch.
-    fn one_statement(&self, batch: &[u8]) -> Option<OneStatement> {
-        let msgs: Vec<(u8, &[u8])> = pg::messages(batch).collect();
+    pub(crate) fn one_statement(&self, batch: &[u8]) -> Option<OneStatement> {
+        // One more than the longest that fits: a batch may hold millions.
+        let msgs: Vec<(u8, &[u8])> = pg::messages(batch).take(6).collect();
         let tags: Vec<u8> = msgs.iter().map(|(t, _)| *t).collect();
         if !matches!(tags.as_slice(), [b'P', b'B', b'E', b'S'] | [b'P', b'B', b'D', b'E', b'S'] | [b'B', b'E', b'S'] | [b'B', b'D', b'E', b'S']) {
             return None;
@@ -1250,33 +1256,48 @@ impl Session {
             },
             None => {
                 let st = self.statements.get(&bind.statement)?;
-                (st.text.to_string(), st.parse.clone())
+                (st.text.to_string(), st.parse(&bind.statement))
             }
         };
         let types = pg::parse_types(&parse_msg).unwrap_or_default();
         Some(OneStatement { parse, bind, describe, text, types })
     }
 
+    /// Whether the client's own Parse succeeded in a batch answered from
+    /// `start` of `out` on: with the batch, or before what failed in it.
+    fn parse_was_taken(&self, outcome: &Outcome, start: usize) -> bool {
+        matches!(outcome, Outcome::Done { error: false })
+            || self.out.get(start..).is_some_and(|answer| pg::messages(answer).any(|(t, _)| t == b'1'))
+    }
+
+    /// The one shard of the block that `batch` ends, under two-phase commit:
+    /// it goes there, with nothing to prepare, as a simple query's does.
+    pub(crate) fn ends_on(&self, batch: &[u8]) -> Option<u32> {
+        if self.txn.shards.len() != 1 || self.txn.status == b'I' || !self.core.shared.cfg.two_phase || batch.len() > 4096 {
+            return None;
+        }
+        let one = self.one_statement(batch)?;
+        matches!(crate::session::local_of(&one.text), crate::session::Local::End { .. }).then(|| self.txn.shards[0])
+    }
+
     /// COMMIT or ROLLBACK sent with the extended protocol, under two-phase
     /// commit: the block ends on every shard it reached, as it does for a
     /// simple query. Sent to a shard like any statement, it would end there
-    /// alone. `None` for any other batch, and while no shard is reached.
+    /// alone. `None` for any other batch, and for a block on one shard or none
+    /// ([`Self::ends_on`]).
     pub(crate) async fn end_prepared(&mut self, batch: &[u8]) -> Option<Outcome> {
         // Nothing longer is one of them: not worth taking apart.
-        if self.txn.shards.is_empty() || batch.len() > 4096 {
+        if self.txn.shards.len() < 2 || batch.len() > 4096 {
             return None;
         }
         // COMMIT AND CHAIN opens another block: the shard's to do.
-        let one = self.one_statement(batch).filter(|one| !one.text.to_ascii_lowercase().contains("chain"))?;
+        let one = self.one_statement(batch).filter(|one| !crate::session::says_chain(&one.text))?;
         let crate::session::Local::End { commit } = crate::session::local_of(&one.text) else {
             return None;
         };
         if let Some(p) = &one.parse
-            && let Some((name, text)) = pg::parse_parse(p)
+            && self.keep_statement(p).is_some()
         {
-            self.generation += 1;
-            let generation = self.generation;
-            self.statements.insert(name.to_string(), crate::session::Stmt::new(text, p.clone(), generation));
             self.out.extend_from_slice(&[b'1', 0, 0, 0, 4]);
         }
         self.out.extend_from_slice(&[b'2', 0, 0, 0, 4]);
@@ -1314,7 +1335,10 @@ impl Session {
             vs.parsed.remove("");
         }
         let start = self.out.len();
-        let outcome = self.fan_out(conn, &norm, merge, writes).await?;
+        self.unasked_parse = one.parse.is_none();
+        let outcome = self.fan_out(conn, &norm, merge, writes).await;
+        self.unasked_parse = false;
+        let outcome = outcome?;
         if one.parse.is_none() {
             // The client sent no Parse: drop the first ParseComplete.
             let mut at = start;
@@ -1327,12 +1351,10 @@ impl Session {
                 at += 1 + len;
             }
         } else if let Some(p) = &one.parse
-            && let Some((name, text)) = pg::parse_parse(p)
+            && self.parse_was_taken(&outcome, start)
         {
             // Known here from now on; a later Bind re-parses it where it goes.
-            self.generation += 1;
-            let generation = self.generation;
-            self.statements.insert(name.to_string(), crate::session::Stmt::new(text, p.clone(), generation));
+            self.keep_statement(p);
         }
         Ok(Some(outcome))
     }
@@ -1346,7 +1368,8 @@ impl Session {
     /// The client gets the replies its own messages ask for. `None` when the
     /// batch is not one of these, for the caller to answer as before.
     pub(crate) async fn split_extended<S: AsyncWrite + Unpin>(&mut self, conn: &mut S, batch: &[u8]) -> io::Result<Option<Outcome>> {
-        let msgs: Vec<(u8, &[u8])> = pg::messages(batch).collect();
+        // One more than the longest that fits: a batch may hold millions.
+        let msgs: Vec<(u8, &[u8])> = pg::messages(batch).take(6).collect();
         let tags: Vec<u8> = msgs.iter().map(|(t, _)| *t).collect();
         let shape_ok = matches!(tags.as_slice(), [b'P', b'B', b'E', b'S'] | [b'P', b'B', b'D', b'E', b'S'] | [b'B', b'E', b'S'] | [b'B', b'D', b'E', b'S']);
         if !shape_ok {
@@ -1365,7 +1388,7 @@ impl Session {
                 _ => return Ok(None),
             },
             None => match self.statements.get(&bind.statement) {
-                Some(st) => (st.text.to_string(), st.parse.clone()),
+                Some(st) => (st.text.to_string(), st.parse(&bind.statement)),
                 None => return Ok(None),
             },
         };
@@ -1516,12 +1539,8 @@ impl Session {
         }
         // The client's statement is known here from now on; no shard has it
         // under its name, so a later Bind parses it again where it goes.
-        if let Some(p) = parse
-            && let Some((name, text)) = pg::parse_parse(p)
-        {
-            self.generation += 1;
-            let generation = self.generation;
-            self.statements.insert(name.to_string(), crate::session::Stmt::new(text, p.to_vec(), generation));
+        if let Some(p) = parse {
+            self.keep_statement(p);
         }
 
         let mut out = Vec::new();
@@ -1561,6 +1580,8 @@ impl Session {
     /// home, a COPY TO), for the caller to answer as before.
     pub(crate) async fn copy_split_start<S: AsyncWrite + Unpin>(&mut self, conn: &mut S, text: &str) -> io::Result<Option<Outcome>> {
         let _ = conn;
+        // (Else a comment before it had the rows loaded into one shard alone.)
+        let text = crate::session::past_comments(text);
         let copy = match crate::copysplit::parse(text) {
             None => return Ok(None),
             Some(Ok(c)) => c,
@@ -1641,12 +1662,13 @@ impl Session {
         self.core.counters.borrow_mut().fan_outs += 1;
         let ncols = columns.len();
         let header = copy.header;
+        let held = pg::Held::new(&self.core.shared.large).sharing(self.login.slot.limit().kept()).lasting();
         self.copy_split = Some(crate::copysplit::Split {
             copy,
             statement: text.trim().trim_end_matches(';').to_string(),
             key,
             family,
-            rows: crate::copysplit::Rows::new(),
+            rows: crate::copysplit::Rows::new().counted_in(held),
             header_line: None,
             header_pending: header,
             buffers: std::collections::BTreeMap::new(),
@@ -1737,6 +1759,10 @@ impl Session {
         if let Err(e) = result {
             let (code, msg) = e.split_once(": ").map(|(c, m)| (c.to_string(), m.to_string())).unwrap_or(("22P04".into(), e));
             split.failure = Some((code, msg));
+            // Nothing of it is loaded any more: the client may go on
+            // sending for long.
+            split.rows = crate::copysplit::Rows::new();
+            split.buffers.clear();
             return;
         }
         for (s, rows) in routed {
@@ -1760,6 +1786,11 @@ impl Session {
             let split = self.copy_split.as_ref().expect("a split COPY");
             (split.opened.contains(&s), split.atomic, split.statement.clone())
         };
+        // Its COPY went with its session. Another one is in none, and takes
+        // rows without a word.
+        if opened && !self.lives_on(s) {
+            return Err(copy_gone(s));
+        }
         let id = self.ensure_vs(s).await.map_err(|(c, m)| (c, format!("shard {s}: {m}")))?;
         let epoch = self.core.map().epoch();
         if !opened {
@@ -1808,20 +1839,32 @@ impl Session {
             return self.copy_split_abort(&code, &msg).await;
         }
         let opened = split.opened.clone();
+        // One shard's COPY is gone: the others are ended too, before any of
+        // them stores its part.
+        if let Some(s) = opened.iter().copied().find(|s| !self.lives_on(*s)) {
+            let (code, msg) = copy_gone(s);
+            return self.copy_split_abort(&code, &msg).await;
+        }
         let mut done = Vec::new();
         pg::put(&mut done, b'c', &[]);
         let work: Vec<(u32, Vec<u8>)> = opened.iter().map(|s| (*s, done.clone())).collect();
         // Each shard's CopyDone at once; its reply carries its count.
         let mut handles = Vec::new();
+        let mut failure = None;
         let epoch = self.core.map().epoch();
         for (s, msgs) in &work {
-            let Ok(id) = self.ensure_vs(*s).await else { continue };
+            let id = match self.ensure_vs(*s).await {
+                Ok(id) => id,
+                Err((code, m)) => {
+                    failure.get_or_insert((code, format!("shard {s}: {m}")));
+                    continue;
+                }
+            };
             let mut req = Vec::new();
             Request::encode_pg(&mut req, id, epoch, msgs);
             handles.push((*s, tokio::task::spawn_local(crate::meter::carry(collect_pg(self.core.clone(), *s, id, req)))));
         }
         let mut total = 0u64;
-        let mut failure = None;
         let mut applied = Vec::new();
         for (s, h) in handles {
             match h.await {
@@ -1901,8 +1944,8 @@ impl Session {
         if !crate::session::begins_with_word(text, &["show"]) {
             return Ok(None);
         }
-        let up = text.trim().trim_end_matches(';').trim().to_ascii_uppercase();
-        let up = up.split_whitespace().collect::<Vec<_>>().join(" ");
+        // None of them has more than four words.
+        let up = crate::session::first_words(text.trim().trim_end_matches(';'), 5).join(" ").to_ascii_uppercase();
         let kind = match up.as_str() {
             "SHOW TABLES" => 0,
             "SHOW STORAGE LOCATIONS" | "SHOW STORAGE PLACEMENTS" | "SHOW SHARD LOAD" => 1,
@@ -1989,6 +2032,10 @@ impl Session {
                             Some((*s, r.get(1)?.clone().unwrap_or_default()))
                         })
                         .collect();
+                    if LARGEST.contains(&metric.as_str()) {
+                        out.push(largest(&metric, &answers).unwrap_or_else(|| row.clone()));
+                        continue;
+                    }
                     let value = if counts.contains(&metric.as_str()) {
                         values.iter().filter_map(|(_, v)| v.parse::<i128>().ok()).sum::<i128>().to_string()
                     } else if metric == "free_bytes" {
@@ -2108,8 +2155,8 @@ impl Session {
         if !crate::session::begins_with_word(text, &["show", "rebalance"]) {
             return Ok(None);
         }
-        let up = text.trim().trim_end_matches(';').trim().to_ascii_uppercase();
-        let words: Vec<&str> = up.split_whitespace().collect();
+        let up = crate::session::first_words(text.trim().trim_end_matches(';'), 6).join(" ").to_ascii_uppercase();
+        let words: Vec<&str> = up.split(' ').collect();
         let max_moves = match words.as_slice() {
             ["SHOW", "REBALANCE", "PLAN"] | ["SHOW", "REBALANCE", "STATUS"] | ["REBALANCE", "CLUSTER"] => None,
             ["REBALANCE", "CLUSTER", "MAX", "MOVES", n] => match n.parse::<usize>() {
@@ -2200,6 +2247,8 @@ impl Session {
     /// cached login keys are dropped, so a new password counts at once.
     pub(crate) async fn role_stmt<S: AsyncWrite + Unpin>(&mut self, conn: &mut S, text: &str) -> io::Result<Option<Outcome>> {
         let _ = conn;
+        // (One shard takes the statement as it takes any.)
+        let text = if self.core.map().shards().len() > 1 { crate::session::past_comments(text) } else { text };
         if !crate::session::begins_with_word(text, &["create", "alter", "drop", "comment", "grant", "revoke"]) {
             return Ok(None);
         }
@@ -2357,7 +2406,12 @@ fn begins_a_snapshot(opening: &[u8]) -> bool {
     has(["REPEATABLE", "READ"]) && has(["READ", "ONLY"])
 }
 
-fn query_message(sql: &str) -> Vec<u8> {
+/// The refusal of a COPY whose shard session is gone before its end.
+fn copy_gone(shard: u32) -> (String, String) {
+    ("08006".to_string(), format!("the connection to shard {shard} was lost during the COPY"))
+}
+
+pub(crate) fn query_message(sql: &str) -> Vec<u8> {
     let mut m = Vec::with_capacity(sql.len() + 6);
     push_query(&mut m, sql);
     m
@@ -2368,6 +2422,10 @@ fn query_message(sql: &str) -> Vec<u8> {
 /// apart without a parser.
 fn tail_words(t: &str) -> Option<(usize, Vec<(String, usize)>)> {
     let start = t.rfind([')', '\'', '"']).map_or(0, |i| i + 1);
+    // Nobody writes so much behind the last of them: not worth its words.
+    if t.len() - start > 64 << 10 {
+        return None;
+    }
     let mut words = Vec::new();
     let mut at = start;
     for w in t[start..].split_whitespace() {
@@ -2444,18 +2502,19 @@ fn push_query(out: &mut Vec<u8>, sql: &str) {
 /// One extended-protocol statement of a client's batch.
 pub(crate) struct OneStatement {
     /// The batch's own Parse message, if it had one.
-    parse: Option<Vec<u8>>,
+    pub(crate) parse: Option<Vec<u8>>,
     bind: pg::BindAll,
     /// `b'S'` or `b'P'`.
-    describe: Option<u8>,
-    text: String,
+    pub(crate) describe: Option<u8>,
+    pub(crate) text: String,
     types: Vec<u32>,
 }
 
 /// Which of the statements `role_stmt` applies on every shard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RoleKind {
-    /// CREATE / ALTER / DROP ROLE, USER, GROUP; COMMENT ON ROLE.
+    /// CREATE / ALTER / DROP ROLE, USER, GROUP; COMMENT ON ROLE; ALTER
+    /// DATABASE … SET and RESET.
     Role,
     /// GRANT, REVOKE, ALTER DEFAULT PRIVILEGES.
     Privilege,
@@ -2468,14 +2527,46 @@ pub(crate) fn role_statement_kind(text: &str) -> Option<RoleKind> {
     if t.contains(';') {
         return None;
     }
-    let up: Vec<String> = t.split_whitespace().take(4).map(|w| w.to_ascii_uppercase()).collect();
+    let up: Vec<String> = crate::session::first_words(t, 4).iter().map(|w| w.to_ascii_uppercase()).collect();
     let w = |i: usize| up.get(i).map(String::as_str).unwrap_or("");
     match (w(0), w(1)) {
         ("CREATE" | "ALTER" | "DROP", "ROLE" | "USER" | "GROUP") => Some(RoleKind::Role),
         ("COMMENT", "ON") if w(2) == "ROLE" => Some(RoleKind::Role),
         ("GRANT" | "REVOKE", _) => Some(RoleKind::Privilege),
         ("ALTER", "DEFAULT") if w(2) == "PRIVILEGES" => Some(RoleKind::Privilege),
+        ("ALTER", "DATABASE") if sets_database(t) => Some(RoleKind::Role),
         _ => None,
+    }
+}
+
+/// Whether `t`, an ALTER DATABASE, is `ALTER DATABASE name SET …` or `RESET
+/// …`: a setting its sessions start with, which every shard keeps for
+/// itself (a shard's database has the name the client connects to). `SET
+/// TABLESPACE` is about files.
+fn sets_database(t: &str) -> bool {
+    let Some(at) = t.to_ascii_uppercase().find("DATABASE") else { return false };
+    let rest = t[at + "DATABASE".len()..].trim_start();
+    let rest = match rest.strip_prefix('"') {
+        // A quoted name may have spaces, and quotes written twice.
+        Some(quoted) => {
+            let b = quoted.as_bytes();
+            let mut i = 0;
+            loop {
+                match b.get(i) {
+                    Some(b'"') if b.get(i + 1) == Some(&b'"') => i += 2,
+                    Some(b'"') => break &quoted[i + 1..],
+                    Some(_) => i += 1,
+                    None => return false,
+                }
+            }
+        }
+        None => rest.trim_start_matches(|c: char| !c.is_whitespace()),
+    };
+    let words = crate::session::first_words(rest, 2);
+    match words.first().map(String::as_str) {
+        Some("set") => words.get(1).is_some_and(|w| w != "tablespace"),
+        Some("reset") => words.len() == 2,
+        _ => false,
     }
 }
 
@@ -2489,6 +2580,28 @@ const NOT_SUMMED: &[&str] = &[
     "last_row_id", "next_transaction_id", "oldest_active_transaction", "forgotten_below", "check_constraints", "generated_columns",
     "default_expressions", "path_indexes", "foreign_keys", "unique_constraints", "unique_indexes", "json_columns", "avg_row_bytes",
 ];
+
+/// Metrics that say how long or how old something is: the cluster's is the
+/// largest of its shards'.
+const LARGEST: &[&str] = &["oldest_transaction_seconds"];
+
+/// The row of `metric` with the largest value, and in its last column
+/// (`detail`) the shard it is from: what it names is on that shard.
+fn largest(metric: &str, answers: &[ShardAnswer]) -> Option<Vec<Option<String>>> {
+    let (_, shard, row) = answers
+        .iter()
+        .filter_map(|(s, _, rows)| {
+            let r = rows.iter().find(|r| r.first().and_then(|c| c.as_deref()) == Some(metric))?;
+            Some((r.get(1)?.as_deref()?.parse::<i128>().ok()?, *s, r))
+        })
+        // The first shard of those with the same value.
+        .max_by_key(|&(v, s, _)| (v, std::cmp::Reverse(s)))?;
+    let mut row = row.clone();
+    if let Some(Some(detail)) = row.get_mut(2) {
+        *detail = format!("shard {shard}: {detail}");
+    }
+    Some(row)
+}
 
 /// One plain batch's whole reply on `shard`, every chunk fetched.
 pub(crate) async fn collect_pg(core: Rc<Core>, shard: u32, id: u64, req: Vec<u8>) -> Result<Vec<u8>, (String, String)> {
@@ -2806,9 +2919,18 @@ fn type_name(oid: u32) -> &'static str {
         1082 => "date",
         1114 => "timestamp",
         1184 => "timestamptz",
+        1083 => "time",
+        1266 => "timetz",
+        1186 => "interval",
         2950 => "uuid",
         3802 => "jsonb",
         114 => "json",
+        // The catalogue's own: an oid is ordered as a number. The engine has
+        // no column of type "char" (18).
+        26 => "oid",
+        19 => "name",
+        869 => "inet",
+        650 => "cidr",
         _ => "text",
     }
 }
@@ -2974,12 +3096,39 @@ mod role_statement_tests {
             ("REVOKE ALL ON orders FROM app", Some(RoleKind::Privilege)),
             ("GRANT admin TO app", Some(RoleKind::Privilege)),
             ("ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO app", Some(RoleKind::Privilege)),
+            ("ALTER DATABASE shop SET statement_timeout = '5s'", Some(RoleKind::Role)),
+            ("alter database shop reset all;", Some(RoleKind::Role)),
+            ("ALTER DATABASE \"my \"\"shop\"\" set\" SET lock_timeout TO 100", Some(RoleKind::Role)),
+            ("ALTER DATABASE \"a set\" RENAME TO b", None),
+            ("ALTER DATABASE \"open SET x = 1", None),
+            ("ALTER DATABASE shop SET TABLESPACE fast", None),
+            ("ALTER DATABASE shop OWNER TO app", None),
+            ("ALTER DATABASE shop CHARACTER SET utf8mb4", None),
+            ("ALTER DATABASE", None),
             ("ALTER TABLE orders ADD COLUMN x INT", None),
             ("CREATE TABLE roles (id INT)", None),
             ("SELECT 'GRANT'", None),
             ("GRANT SELECT ON a TO b; DROP TABLE a", None),
         ] {
             assert_eq!(role_statement_kind(sql), kind, "{sql}");
+        }
+    }
+
+    /// The oldest transaction of the cluster is one shard's, not the sum.
+    #[test]
+    fn an_age_is_the_largest_of_the_shards() {
+        let row = |v: &str, d: &str| vec![Some("oldest_transaction_seconds".to_string()), Some(v.to_string()), Some(d.to_string())];
+        let answers: Vec<ShardAnswer> = vec![(0, vec![], vec![row("9", "pid 7")]), (1, vec![], vec![row("40", "pid 3")]), (2, vec![], vec![row("40", "pid 4")])];
+        assert_eq!(largest("oldest_transaction_seconds", &answers), Some(row("40", "shard 1: pid 3")));
+        assert_eq!(largest("open_transactions", &answers), None);
+    }
+
+    /// A gathered copy keeps the types it can: a number is not ordered as
+    /// text.
+    #[test]
+    fn a_gathered_column_keeps_its_type() {
+        for (oid, name) in [(26, "oid"), (19, "name"), (18, "text"), (25, "text"), (1186, "interval"), (20, "bigint")] {
+            assert_eq!(type_name(oid), name, "{oid}");
         }
     }
 }

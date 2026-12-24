@@ -9,6 +9,8 @@
 //! queried. Anything short of that — checking bytes, checking file counts —
 //! would not catch a backup that produces files the engine cannot open.
 
+#![recursion_limit = "256"]
+
 #![cfg(feature = "s3_backup")]
 
 use std::path::Path;

@@ -41,6 +41,9 @@ pub struct Store {
     /// Flip a bit of what a write brings before comparing its `Content-MD5`:
     /// a network that damages bodies.
     pub damage_writes: bool,
+    /// Once a key containing the text is written, this object (`bucket/key`)
+    /// appears: another process's write right after it.
+    pub then_appears: Option<(String, String, Vec<u8>)>,
 }
 
 pub struct FakeS3 {
@@ -433,6 +436,9 @@ fn handle(
             let mut reply = Reply::new(200, Vec::new());
             reply.headers.push(("etag".to_string(), etag(&body)));
             store.objects.insert(full, body);
+            if let Some((_, key, bytes)) = store.then_appears.take_if(|(needle, ..)| path.contains(needle.as_str())) {
+                store.objects.insert(key, bytes);
+            }
             reply
         }
         ("GET", false) => {

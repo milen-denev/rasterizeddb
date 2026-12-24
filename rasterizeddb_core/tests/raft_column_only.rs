@@ -1141,7 +1141,7 @@ fn a_member_joins_by_snapshot_while_rows_are_moved() {
     let ask: raft_snapshot::ChunkFetcher =
         std::sync::Arc::new(|_, request| Box::pin(async move { Ok(raft_snapshot::serve_chunk(&request)) }));
     group.nodes[0].runtime.as_ref().unwrap().block_on(raft_snapshot::fetch(&root, 1, &data, ask)).unwrap();
-    raft_snapshot::record_install(&root, at, &data).unwrap();
+    raft_snapshot::record_install(&root, at, &data, &Default::default()).unwrap();
     let mut joined = Node::open(3, &root);
     for (i, entry) in group.log.iter().enumerate().skip(at as usize) {
         joined.apply(i as u64 + 1, entry).unwrap_or_else(|e| panic!("entry {}: {e}", i + 1));

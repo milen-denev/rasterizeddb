@@ -968,6 +968,7 @@ fn ident(name: &str) -> String {
     ];
     let name = &*crate::core::sql_scan::shown_spaces(name);
     let simple = name.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+        && matches!(crate::core::sql_scan::shown_spaces(name), std::borrow::Cow::Borrowed(_))
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'$');
     if simple && !RESERVED.contains(&name) {
         name.to_string()
@@ -1158,7 +1159,10 @@ fn routine_arguments(dm: &DumpModel, p: &catalog_model::ProcRow) -> String {
         let Some(ty) = known_type(dm, *oid, None) else {
             return p.arguments.clone();
         };
-        let mode = if p.kind == "p" { "IN " } else { "" };
+        let mode = match p.kind {
+            "p" => format!("{} ", catalog_model::mode_word(p.arg_modes.as_bytes().get(i).copied())),
+            _ => String::new(),
+        };
         out.push(match p.arg_names.get(i).filter(|n| !n.is_empty()) {
             Some(name) => format!("{mode}{} {ty}", ident(name)),
             None => format!("{mode}{ty}"),
@@ -1285,9 +1289,9 @@ fn partition_index(dm: &DumpModel, rel: &Rel) -> Option<(i64, String, String)> {
 type Cell = Option<String>;
 
 fn s(v: impl ToString) -> Cell {
-    // A name stored with its spaces stood in for (`sql_scan::spaced_identifiers`)
-    // is dumped as it was written, so the dump restores it.
-    Some(crate::core::sql_scan::shown_spaces(&v.to_string()).into_owned())
+    // A name stored with stand-ins (`sql_scan::stored_identifiers`) is
+    // dumped as it was written, so the dump restores it.
+    Some(crate::core::sql_scan::shown_sql(&v.to_string()).into_owned())
 }
 
 fn flag(v: bool) -> Cell {
@@ -1541,8 +1545,8 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                     ("oid", s(p.oid)),
                     ("proname", s(&p.name)),
                     ("prolang", s(p.language_oid())),
-                    ("pronargs", s(p.arg_oids.len())),
-                    ("proargtypes", s(p.arg_oids.iter().map(i64::to_string).collect::<Vec<_>>().join(" "))),
+                    ("pronargs", s(p.given_oids().len())),
+                    ("proargtypes", s(p.given_oids().iter().map(i64::to_string).collect::<Vec<_>>().join(" "))),
                     ("prorettype", s(p.result_oid)),
                     // Its grants are among `not_dumped`, with every other.
                     ("proacl", None),

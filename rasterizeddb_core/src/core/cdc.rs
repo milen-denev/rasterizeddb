@@ -694,8 +694,7 @@ pub fn position_in(database: &str) -> u64 {
 }
 
 /// Whether a slot of `database` cannot be called `name`. With `customers`
-/// (a tenancy policy is installed) only the database's own slots are asked:
-/// "already exists" would say what another customer has.
+/// (a tenancy policy is installed) only the database's own slots are asked.
 fn name_taken(database: u64, name: &str, customers: bool) -> bool {
     if customers {
         SLOTS.contains_key(&(database, name.to_string()))
@@ -784,6 +783,22 @@ fn create_slot_among(
         return Err(format!("replication slot \"{name}\" could not be kept: {e}"));
     }
     Ok(slot)
+}
+
+/// Waits until every commit that took its place before `slot` was created is
+/// decided: the slot is not given those, so whoever copies the tables once it
+/// has the slot must find them there. In a Raft group a place is held until
+/// the group has answered.
+pub async fn earlier_decided(slot: &Slot) {
+    loop {
+        {
+            let o = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+            if !o.pending.iter().any(|(seq, database)| *database == slot.database && o.base + *seq < slot.created_at) {
+                return;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
 }
 
 /// The spool of `database` in `dir`, opened if it is not.
@@ -1075,6 +1090,31 @@ pub struct Prepared {
     seq: u64,
     database: u64,
     transaction: Option<Transaction>,
+}
+
+/// A place in the commit order of a commit that may not be streamed, held
+/// until it is dropped ([`hold_place`]).
+pub struct Held {
+    seq: u64,
+    database: u64,
+}
+
+/// Takes one for a commit of `database` that is about to wait for others: the
+/// slots made meanwhile ([`earlier_decided`]) wait until it is visible.
+pub fn hold_place(database: u64) -> Held {
+    let mut o = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let seq = o.next;
+    o.next += 1;
+    o.pending.insert(seq, database);
+    Held { seq, database }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut o = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        o.pending.remove(&self.seq);
+        o.flush();
+    }
 }
 
 /// Takes a committing family's ops, in stamp order, and a place in the
@@ -1464,12 +1504,12 @@ pub fn pgoutput_relation(rel: &RelationDesc) -> Vec<u8> {
     let mut b = vec![b'R'];
     b.extend_from_slice(&rel.id.to_be_bytes());
     put_str(&mut b, "public");
-    put_str(&mut b, &rel.name);
+    put_str(&mut b, &crate::core::sql_scan::shown_spaces(&rel.name));
     b.push(if rel.keyed { b'd' } else { b'f' });
     b.extend_from_slice(&(rel.columns.len() as i16).to_be_bytes());
     for c in &rel.columns {
         b.push(u8::from(c.key));
-        put_str(&mut b, &c.name);
+        put_str(&mut b, &crate::core::sql_scan::shown_spaces(&c.name));
         b.extend_from_slice(&c.type_oid.to_be_bytes());
         b.extend_from_slice(&c.typmod.to_be_bytes());
     }
@@ -1554,7 +1594,7 @@ fn text_tuple(out: &mut String, rel: &RelationDesc, t: &Tuple, only_keys: bool) 
             continue;
         }
         out.push(' ');
-        out.push_str(&c.name);
+        out.push_str(&crate::core::rql::reg_casts::regclass_text(&c.name));
         out.push('[');
         match crate::core::rql::catalog_model::format_type(i64::from(c.type_oid), Some(i64::from(c.typmod))) {
             Some(name) => out.push_str(&name),
@@ -1576,7 +1616,7 @@ fn text_tuple(out: &mut String, rel: &RelationDesc, t: &Tuple, only_keys: bool) 
 /// A change as the `test_decoding` plugin prints it.
 pub fn text_change(change: &Change) -> String {
     let rel = change.rel();
-    let mut out = format!("table public.{}: ", rel.name);
+    let mut out = format!("table public.{}: ", crate::core::rql::reg_casts::regclass_text(&rel.name));
     match change {
         Change::Insert { new, .. } => {
             out.push_str("INSERT:");
@@ -1769,6 +1809,41 @@ mod tests {
         prepare(db, 15, &[(15, true)], false).unwrap().unwrap().release();
         assert_eq!(slot.pending(0, 10).unwrap().len(), 2);
         drop_slot(db, "order_test_slot").unwrap();
+    }
+
+    /// A slot made while a commit waits (for its Raft group, or its file) is
+    /// not given it, and is not handed out before it is visible either.
+    #[tokio::test]
+    async fn a_new_slot_waits_for_the_commits_before_it() {
+        let (db, other) = (0xC0DE_0006u64, 0xC0DE_0007u64);
+        create_slot("waits_first", "test_decoding", db, "d", None, None).unwrap();
+        create_slot("waits_other", "test_decoding", other, "o", None, None).unwrap();
+        let table = Layout::of_text((*rel(true)).clone());
+        let take = |database, tx| {
+            record(database, tx, &table, Raw::Insert { new: vec![(0, 0, b"1".to_vec())] });
+            prepare(database, tx, &[(tx, true)], false).unwrap().unwrap()
+        };
+        let (_elsewhere, before) = (take(other, 31), take(db, 32));
+        let slot = create_slot("waits_second", "test_decoding", db, "d", None, None).unwrap();
+        // One after it is the slot's own, and not waited for.
+        let _after = take(db, 33);
+        let short = std::time::Duration::from_millis(50);
+        assert!(tokio::time::timeout(short, earlier_decided(&slot)).await.is_err(), "it did not wait");
+        before.release();
+        tokio::time::timeout(std::time::Duration::from_secs(10), earlier_decided(&slot)).await.expect("it still waits");
+        assert!(slot.pending(0, 10).unwrap().is_empty());
+        // The first slot of a database: the commit before it found none.
+        let first = 0xC0DE_0008u64;
+        let unseen = hold_place(first);
+        assert!(prepare(first, 34, &[(34, true)], false).unwrap().is_none());
+        let slot = create_slot("waits_unseen", "test_decoding", first, "f", None, None).unwrap();
+        assert!(tokio::time::timeout(short, earlier_decided(&slot)).await.is_err(), "it did not wait");
+        drop(unseen);
+        tokio::time::timeout(std::time::Duration::from_secs(10), earlier_decided(&slot)).await.expect("it still waits");
+        drop_slot(first, "waits_unseen").unwrap();
+        for (database, name) in [(db, "waits_first"), (db, "waits_second"), (other, "waits_other")] {
+            drop_slot(database, name).unwrap();
+        }
     }
 
     #[test]

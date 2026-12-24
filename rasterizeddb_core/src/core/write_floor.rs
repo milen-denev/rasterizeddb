@@ -180,6 +180,24 @@ pub(crate) fn available_bytes(path: &str) -> Option<u64> {
         .then(|| (st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
 }
 
+/// The size of the file system `path` is on; `None` where only the free
+/// space is read.
+pub(crate) fn total_bytes(path: &str) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let c = std::ffi::CString::new(path).ok()?;
+        // SAFETY: as in `available_bytes`.
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        (unsafe { libc::statvfs(c.as_ptr(), &mut st) } == 0)
+            .then(|| (st.f_blocks as u64).saturating_mul(st.f_frsize as u64))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn available_bytes(path: &str) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;

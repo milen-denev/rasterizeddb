@@ -504,15 +504,6 @@ impl OwnerRelease {
         self.release_now();
     }
 
-    /// The transaction was prepared: its locks are kept until whoever
-    /// finishes it releases them ([`RowLocks::keep_prepared`]).
-    #[cfg(feature = "sharding_2pc")]
-    pub fn keep_prepared(mut self) {
-        if let Some(owner) = self.owner.take() {
-            self.row_locks.keep_prepared(owner);
-        }
-    }
-
     /// Releases what the owner holds now and stays armed, so the drop (or a
     /// later [`OwnerRelease::release`]) releases again whatever was taken
     /// since: a failed block's owner gives everything back at the error (R3,
@@ -520,6 +511,16 @@ impl OwnerRelease {
     pub fn release_held(&self) {
         if let Some(owner) = self.owner {
             self.row_locks.release_owner(owner);
+        }
+    }
+
+    /// The block was prepared: its locks are its prepared transaction's now,
+    /// and go with its outcome, from whatever session that comes
+    /// (`Database::finish_prepared`).
+    #[cfg(feature = "sharding_2pc")]
+    pub fn leave_prepared(mut self) {
+        if let Some(owner) = self.owner.take() {
+            self.row_locks.leave_prepared(owner.id());
         }
     }
 

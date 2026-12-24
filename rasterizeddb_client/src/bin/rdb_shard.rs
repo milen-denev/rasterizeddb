@@ -813,7 +813,7 @@ async fn move_tenant(args: &Args, options: &Options) -> std::result::Result<(), 
         .map(|(t, c)| Ok((t.clone(), selection.filter(c, "")?)))
         .collect::<std::result::Result<_, String>>()?;
     let Selection::Tenant(tenant) = selection else { unreachable!() };
-    let engine = match begin_move(args, &src, &dst, block, block + 1).await {
+    let engine = match begin_move(args, &src, &dst, &filters, block, block + 1).await {
         Ok(engine) => engine,
         Err(e) => return Err(undo_move(is_shard(&src).await && is_shard(&dst).await, &src, &dst, (from, to), block, block + 1, &filters, e).await),
     };
@@ -1486,7 +1486,7 @@ async fn apply_moves(
             .iter()
             .map(|(t, c, k)| Ok((t.clone(), selection.filter(c, k)?)))
             .collect::<std::result::Result<_, String>>()?;
-        let engine = match begin_move(args, &src, &dst, mv.lo, mv.hi).await {
+        let engine = match begin_move(args, &src, &dst, &filters, mv.lo, mv.hi).await {
             Ok(engine) => engine,
             Err(e) => return Err(undo_move(is_shard(&src).await && is_shard(&dst).await, &src, &dst, (mv.from, mv.to), mv.lo, mv.hi, &filters, e).await),
         };
@@ -1952,7 +1952,14 @@ fn fail_point(point: &str, what: &str) -> std::result::Result<(), String> {
 /// Before a copy into `dst` of blocks `[lo, hi)` from `src`, on shards: the
 /// source's writes there fenced, the destination's span taken in (B2).
 /// Plain servers need the operator's `--fenced`.
-async fn begin_move(args: &Args, src: &Client, dst: &Client, lo: u64, hi: u64) -> std::result::Result<bool, String> {
+async fn begin_move(
+    args: &Args,
+    src: &Client,
+    dst: &Client,
+    tables: &[(String, String)],
+    lo: u64,
+    hi: u64,
+) -> std::result::Result<bool, String> {
     let engine = is_shard(src).await && is_shard(dst).await;
     if args.has("online") {
         // B4.4: the destination takes the range at once and the source keeps
@@ -1969,6 +1976,7 @@ async fn begin_move(args: &Args, src: &Client, dst: &Client, lo: u64, hi: u64) -
         clear_leftovers(dst, lo, hi).await?;
         src.run(&format!("SHARD FENCE RANGE {lo:#x} {hi:#x}")).await.map_err(|e| format!("fencing the source: {e}"))?;
         drain_writers(src).await?;
+        none_made_since(src, tables).await?;
         if let Err(e) = dst.run(&format!("SHARD TAKE RANGE {lo:#x} {hi:#x}")).await {
             let _ = src.run(&format!("SHARD UNFENCE RANGE {lo:#x} {hi:#x}")).await;
             return Err(format!("taking the range on the destination: {e}"));
@@ -2024,6 +2032,17 @@ async fn drain_writers(src: &Client) -> std::result::Result<(), String> {
     }
 }
 
+/// With the source fenced: no partitioned table was made there since the
+/// move listed the ones it copies. The hand-off gives the blocks up in every
+/// one, and rows written to a new table before the fence would be left behind
+/// on the source, where nothing reads them.
+async fn none_made_since(src: &Client, tables: &[(String, String)]) -> std::result::Result<(), String> {
+    match partitioned_names(src).await?.into_iter().find(|name| !tables.iter().any(|(t, _)| t == name)) {
+        Some(name) => Err(format!("{name} was made while the move ran, and is not among the tables it copies: run the move again")),
+        None => Ok(()),
+    }
+}
+
 /// How many changed rows an unfenced round may still find before the
 /// source is fenced for the last one.
 const ONLINE_CONVERGED: u64 = 256;
@@ -2050,6 +2069,7 @@ async fn online_tail(src: &Client, dst: &Client, tables: &[(String, String)], lo
     src.run(&format!("SHARD FENCE RANGE {lo:#x} {hi:#x}")).await.map_err(|e| format!("fencing the source: {e}"))?;
     let finish = async {
         drain_writers(src).await?;
+        none_made_since(src, tables).await?;
         let mut changed = 0;
         for (table, filter) in tables {
             changed += sync_table(src, dst, table, filter).await?;
@@ -2777,6 +2797,41 @@ async fn cluster_restore(args: &Args, options: &Options) -> std::result::Result<
     Ok(())
 }
 
+/// Ends the prepared transactions of `shard`, each as decided (`true`:
+/// commit), through `run`, and answers what could not be ended. One that
+/// cannot does not keep the others waiting, which hold their locks until
+/// they are ended.
+async fn end_prepared<E: std::fmt::Display>(
+    shard: ShardId,
+    decided: &[(String, bool)],
+    mut run: impl AsyncFnMut(String) -> std::result::Result<(), E>,
+) -> Vec<String> {
+    let mut left = Vec::new();
+    for (gid, commit) in decided {
+        let quoted = gid.replace('\'', "''");
+        let sql = if *commit { format!("COMMIT PREPARED '{quoted}'") } else { format!("ROLLBACK PREPARED '{quoted}'") };
+        let said = match run(sql).await {
+            Ok(()) => {
+                println!("shard {shard}: {gid} {}", if *commit { "committed" } else { "rolled back" });
+                continue;
+            }
+            Err(e) => e.to_string(),
+        };
+        // What the shard says of one it can never commit
+        // (`Database::finish_prepared`).
+        left.push(if *commit && said.contains("ROLLBACK PREPARED ends it") {
+            format!(
+                "shard {shard}: {gid} was decided commit, and this shard cannot commit its part: {said}. The other shards' parts \
+                 are committed and this one is lost: write its rows again if they are needed, and end it on this shard \
+                 with ROLLBACK PREPARED '{quoted}'"
+            )
+        } else {
+            format!("shard {shard}: {gid} was decided {}, and is still prepared: {said}", if *commit { "commit" } else { "abort" })
+        });
+    }
+    left
+}
+
 async fn resolve(args: &Args, options: &Options) -> std::result::Result<(), String> {
     let map = read_map(args.one("map")?)?;
     let home: ShardId = match args.opt("home") {
@@ -2786,10 +2841,24 @@ async fn resolve(args: &Args, options: &Options) -> std::result::Result<(), Stri
     let grace: u64 = args.opt("grace").unwrap_or("300").parse().map_err(|_| "--grace takes seconds".to_string())?;
     let anchor = connect(&map, home, options).await?;
     let now_ns = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let mut left: Vec<String> = Vec::new();
     for info in map.shards() {
-        let c = connect(&map, info.id, options).await?;
-        let prepared: Vec<(String, i64)> =
-            c.fetch_all("SHOW PREPARED TRANSACTIONS", &[]).await.map_err(|e| format!("shard {}: {e}", info.id))?;
+        // A shard that does not answer keeps no other from being resolved.
+        let c = match connect(&map, info.id, options).await {
+            Ok(c) => c,
+            Err(e) => {
+                left.push(e);
+                continue;
+            }
+        };
+        let prepared: Vec<(String, i64)> = match c.fetch_all("SHOW PREPARED TRANSACTIONS", &[]).await {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                left.push(format!("shard {}: {e}", info.id));
+                continue;
+            }
+        };
+        let mut ends = Vec::new();
         for (gid, _) in prepared {
             if !gid.starts_with("rdb2pc:") {
                 println!("shard {}: {gid} is not a gateway's; left alone", info.id);
@@ -2822,10 +2891,34 @@ async fn resolve(args: &Args, options: &Options) -> std::result::Result<(), Stri
                     again.first().is_some_and(|(d,)| d == "commit")
                 }
             };
-            let sql = if commit { format!("COMMIT PREPARED '{quoted}'") } else { format!("ROLLBACK PREPARED '{quoted}'") };
-            c.run(&sql).await.map_err(|e| format!("shard {}: {gid}: {e}", info.id))?;
-            println!("shard {}: {gid} {}", info.id, if commit { "committed" } else { "rolled back" });
+            ends.push((gid, commit));
         }
+        left.extend(end_prepared(info.id, &ends, async |sql: String| c.run(&sql).await.map(drop)).await);
     }
-    Ok(())
+    if left.is_empty() { Ok(()) } else { Err(format!("not everything was resolved:\n  {}", left.join("\n  "))) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::end_prepared;
+
+    #[tokio::test]
+    async fn one_that_cannot_be_ended_does_not_keep_the_others_waiting() {
+        let decided = [("rdb2pc:g:1:1", true), ("rdb2pc:g:1:2", true), ("rdb2pc:g:1:3", false), ("rdb2pc:g:1:4", true)]
+            .map(|(gid, commit)| (gid.to_string(), commit));
+        let mut sent = Vec::new();
+        let left = end_prepared(7, &decided, async |sql: String| {
+            sent.push(sql.clone());
+            match sql.as_str() {
+                "COMMIT PREPARED 'rdb2pc:g:1:1'" => Err("server: it was rolled back and cannot be committed; ROLLBACK PREPARED ends it"),
+                "COMMIT PREPARED 'rdb2pc:g:1:2'" => Err("server: whether the Raft group has committed it is not known"),
+                _ => Ok(()),
+            }
+        })
+        .await;
+        assert_eq!(sent[2..], ["ROLLBACK PREPARED 'rdb2pc:g:1:3'", "COMMIT PREPARED 'rdb2pc:g:1:4'"]);
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert!(left[0].contains("is lost") && left[0].ends_with("ROLLBACK PREPARED 'rdb2pc:g:1:1'"), "{}", left[0]);
+        assert!(left[1].contains("still prepared") && !left[1].contains("lost"), "{}", left[1]);
+    }
 }

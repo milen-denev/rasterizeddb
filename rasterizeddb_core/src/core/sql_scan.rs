@@ -2781,54 +2781,75 @@ fn unlogged_and_select_into(sql: &str) -> Option<String> {
     select_into(sql)
 }
 
-/// `[WITH …] SELECT … INTO [TEMP] t …` as the `CREATE TABLE t AS` it stands
-/// for; `None` for any other statement.
+/// `[WITH …] SELECT … INTO [TEMP] [UNLOGGED] [TABLE] t …` as the statement it
+/// is, `CREATE [TEMP] TABLE t AS [WITH …] SELECT … …`; `None` for any other.
+///
+/// Read where a statement arrives (`Database::stored_names_in`), not only
+/// where it is run (`statement_shorthands`): what makes a table is asked for
+/// the right to, has its maker recorded as the owner and is undone with its
+/// block, and by its first word this one was a read. PL/pgSQL's own `INTO`,
+/// which names variables, is read before its statements come here.
 pub(crate) fn select_into(sql: &str) -> Option<String> {
-    let head = after_leading_comments(sql);
-    let with = starts_with_keyword(head, "WITH");
-    if !(with || starts_with_keyword(head, "SELECT")) || !contains_ignore_ascii_case(head, b"into") {
+    use crate::core::rql::lock_set::{self, Tok, is_kw};
+    let text = after_leading_comments(sql);
+    if !(starts_with_keyword(text, "SELECT") || starts_with_keyword(text, "WITH")) || !contains_ignore_ascii_case(text, b"into") {
         return None;
     }
-    if with {
-        let (_, query) = crate::core::rql::cte::split_with(head).ok()??;
-        let query = after_leading_comments(&query);
-        // The clause goes before the query, as it is written.
-        let clause = head.strip_suffix(query)?;
-        if !starts_with_keyword(query, "SELECT") {
-            return None;
+    let (toks, spans) = lock_set::tokens_spanned(text);
+    // The first INTO of the statement's own query: an INSERT's or a MERGE's
+    // stands before its SELECT, a subquery's is in parentheses.
+    let (mut depth, mut selected, mut into) = (0usize, None, None);
+    for (i, tok) in toks.iter().enumerate() {
+        match tok {
+            Tok::Punct('(' | '[') => depth += 1,
+            Tok::Punct(')' | ']') => depth = depth.saturating_sub(1),
+            Tok::Punct(';') if depth == 0 => break,
+            t if depth == 0 && selected.is_none() => {
+                if is_kw(t, "SELECT") {
+                    selected = Some(i);
+                } else if is_kw(t, "INTO") {
+                    return None;
+                }
+            }
+            t if depth == 0 && is_kw(t, "INTO") && !is_kw(&toks[i - 1], "AS") && toks[i - 1] != Tok::Punct('.') => {
+                into = Some(i);
+                break;
+            }
+            _ => {}
         }
-        let (table, query) = into_table(query)?;
-        return Some(format!("{table} AS {} {query}", clause.trim_end()));
     }
-    let (table, query) = into_table(head)?;
-    Some(format!("{table} AS {query}"))
-}
-
-/// The `CREATE [TEMP] TABLE t` of the `SELECT … INTO t …` `head`, and the
-/// query without its `INTO`.
-fn into_table(head: &str) -> Option<(String, String)> {
-    use crate::core::rql::join::find_keyword;
-    let into = find_keyword(head, "INTO", 0)?;
-    let target_start = into + "INTO".len();
-    let target_end = ["FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "UNION", "INTERSECT", "EXCEPT", "WINDOW", "OFFSET", "FETCH", "FOR"]
-        .iter()
-        .filter_map(|k| find_keyword(head, k, target_start))
-        .min()
-        .unwrap_or(head.len());
-    let mut target: Vec<&str> = head[target_start..target_end].split_whitespace().collect();
+    let (into, selected) = (into?, selected?);
+    if into == selected + 1 {
+        return None;
+    }
+    const ENDS: [&str; 13] =
+        ["FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "UNION", "INTERSECT", "EXCEPT", "WINDOW", "OFFSET", "FETCH", "FOR"];
+    let ended = |i: usize| toks.get(i).is_none_or(|t| *t == Tok::Punct(';') || ENDS.iter().any(|k| is_kw(t, k)));
+    let mut at = into + 1;
     let mut temp = false;
-    while let Some(first) = target.first() {
-        match first.to_ascii_uppercase().as_str() {
-            "TEMP" | "TEMPORARY" => temp = true,
-            "UNLOGGED" | "TABLE" => {}
+    // `INTO temp FROM t` names a table `temp`.
+    while !ended(at + 1) && toks.get(at + 1) != Some(&Tok::Punct('.')) {
+        match &toks[at] {
+            t if is_kw(t, "TEMP") || is_kw(t, "TEMPORARY") => temp = true,
+            t if ["LOCAL", "GLOBAL", "UNLOGGED", "TABLE"].iter().any(|k| is_kw(t, k)) => {}
             _ => break,
         }
-        target.remove(0);
+        at += 1;
     }
-    let [name] = target.as_slice() else { return None };
-    Some((
-        format!("CREATE {}TABLE {name}", if temp { "TEMP " } else { "" }),
-        format!("{} {}", head[..into].trim_end(), head[target_end..].trim_start()).trim_end().to_string(),
+    let (_, start, next) = lock_set::relation_span_at(&toks, at)?;
+    if start != at || !ended(next) {
+        return None;
+    }
+    // A line comment before the INTO keeps the newline that ends it.
+    let read = &text[..spans[into].start];
+    let read = if text[spans[into - 1].end..spans[into].start].contains("--") { read } else { read.trim_end() };
+    let rest = text[spans[next - 1].end..].trim();
+    Some(format!(
+        "{}CREATE {}TABLE {} AS {read}{}{rest}",
+        &sql[..sql.len() - text.len()],
+        if temp { "TEMP " } else { "" },
+        &text[spans[start].start..spans[next - 1].end],
+        if rest.is_empty() || read.ends_with('\n') { "" } else { " " },
     ))
 }
 
@@ -3127,9 +3148,256 @@ fn quantifiers_apart(sql: &str) -> Option<String> {
     Some(out)
 }
 
+/// `x LIKE y IS NULL`, `EXISTS (…) IS TRUE`, `a = 1 IS NOT FALSE` with the
+/// operand of the test in parentheses, `(x LIKE y) IS NULL`, the form the
+/// readers know. PostgreSQL binds a comparison, `LIKE`, `IN` and `BETWEEN`
+/// tighter than `IS`, and `IS` tighter than `NOT`: read from the word before
+/// it, `y IS NULL` was the pattern, or the statement was refused. A `NOT`
+/// before a tested group is written over the test, `NOT ((a = 1) IS NULL)`.
+/// `None` when there is none.
+pub fn tested_conditions_grouped(sql: &str) -> Option<String> {
+    /// What one parenthesis, or one `CASE`, holds.
+    #[derive(Default)]
+    struct Level {
+        /// Where the operand being read began.
+        start: Option<usize>,
+        /// It holds an operator that binds tighter than `IS`.
+        compares: bool,
+        /// A `BETWEEN` whose `AND` is still to come.
+        between: bool,
+        /// The word before it is a `NOT`.
+        negated: bool,
+        /// Within an `UPDATE`'s `SET`, and before an assignment's `=`.
+        set: bool,
+        assigns: bool,
+        /// The next group is a `DISTINCT ON`'s.
+        distinct_on: bool,
+        case: bool,
+    }
+    impl Level {
+        fn next_operand(&mut self) {
+            (self.start, self.compares, self.between, self.negated) = (None, false, false, false);
+        }
+    }
+    const TESTS: [&str; 4] = ["NULL", "TRUE", "FALSE", "UNKNOWN"];
+    const STARTS: &[&str] = &[
+        "SELECT", "FROM", "WHERE", "ON", "USING", "HAVING", "BY", "OR", "RETURNING", "LIMIT", "OFFSET", "VALUES", "DEFAULT",
+        "CHECK", "AS", "RETURN", "IF", "WITH", "UNION", "EXCEPT", "INTERSECT", "JOIN", "WHEN", "THEN", "ELSE",
+    ];
+    let bytes = sql.as_bytes();
+    let tests = memchr::memchr2_iter(b'i', b'I', bytes).any(|at| {
+        (at == 0 || !is_identifier_byte(bytes[at - 1]))
+            && matches!(bytes.get(at + 1), Some(b's' | b'S'))
+            && (bytes.get(at + 2).is_none_or(|b| !is_identifier_byte(*b))
+                || bytes.get(at + 2..at + 6).is_some_and(|w| w.eq_ignore_ascii_case(b"null")))
+    });
+    if !tests && !contains_ignore_ascii_case(sql, b"notnull") {
+        return None;
+    }
+    crate::core::cancel::text_read(sql.len());
+    // The word at or after `i`, past blanks and comments.
+    let word_after = |mut i: usize| -> (usize, usize) {
+        while i < bytes.len() {
+            if let Some(end) = skip_comment(bytes, i) {
+                i = end.max(i + 1);
+            } else if bytes[i].is_ascii_whitespace() {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        let start = i;
+        while i < bytes.len() && is_identifier_byte(bytes[i]) {
+            i += 1;
+        }
+        (start, i)
+    };
+    let is = |(from, to): (usize, usize), word: &str| bytes[from..to].eq_ignore_ascii_case(word.as_bytes());
+
+    let mut levels: Vec<Level> = vec![Level::default()];
+    let mut put: Vec<(usize, char)> = Vec::new();
+    // Where the last token ended.
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if let Some(end) = skip_comment(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        let from = i;
+        let level = levels.last_mut()?;
+        if let Some(end) = skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            level.start.get_or_insert(from);
+            last = i;
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' => {
+                level.start.get_or_insert(from);
+                levels.push(Level::default());
+                i += 1;
+            }
+            b')' | b']' => {
+                i += 1;
+                while levels.len() > 1 && levels.pop().is_some_and(|l| l.case) {}
+                let level = levels.last_mut()?;
+                if std::mem::take(&mut level.distinct_on) {
+                    level.next_operand();
+                }
+            }
+            b',' | b';' => {
+                i += 1;
+                level.next_operand();
+                level.assigns = level.set && bytes[from] == b',';
+                level.set &= bytes[from] == b',';
+            }
+            b'+' | b'-' | b'*' | b'/' | b'<' | b'>' | b'=' | b'~' | b'!' | b'@' | b'#' | b'%' | b'^' | b'&' | b'|' | b'?' | b':' => {
+                while i < bytes.len() && b"+-*/<>=~!@#%^&|?:".contains(&bytes[i]) && (i == from || skip_comment(bytes, i).is_none()) {
+                    i += 1;
+                }
+                let mut symbol = &sql[from..i];
+                // `a =-1`: a sign is a token of its own after these.
+                if !symbol.contains(['~', '!', '@', '#', '%', '^', '&', '|', '?']) {
+                    while symbol.len() > 1 && symbol.ends_with(['+', '-']) && !symbol.starts_with(['+', '-']) {
+                        symbol = &symbol[..symbol.len() - 1];
+                    }
+                }
+                if symbol == "=" && std::mem::take(&mut level.assigns) || matches!(symbol, "=>" | ":=") {
+                    level.next_operand();
+                } else {
+                    // Only between two values: a `~` may stand before one,
+                    // and a word taken for the start of a clause may have
+                    // been a column.
+                    level.compares |= level.start.is_some()
+                        && matches!(
+                            symbol,
+                            "=" | "<" | ">" | "<=" | ">=" | "<>" | "!=" | "~" | "~*" | "!~" | "!~*" | "~~" | "!~~" | "~~*" | "!~~*"
+                                | "@>" | "<@" | "&&" | "?" | "?|" | "?&"
+                        );
+                    if !symbol.starts_with(['=', '<', '>']) {
+                        level.start.get_or_insert(from);
+                    }
+                }
+            }
+            b if is_identifier_byte(b) => {
+                while i < bytes.len() && is_identifier_byte(bytes[i]) {
+                    i += 1;
+                }
+                let word = (from, i);
+                // `t.is`, `x AS is`: names, as is one a quote is glued to.
+                let name = from > 0 && bytes[from - 1] == b'.' || bytes.get(i) == Some(&b'.');
+                if name || b.is_ascii_digit() {
+                    level.start.get_or_insert(from);
+                } else if is(word, "CASE") {
+                    level.start.get_or_insert(from);
+                    levels.push(Level { case: true, ..Level::default() });
+                } else if is(word, "END") && level.case {
+                    levels.pop();
+                } else if is(word, "AND") {
+                    if !std::mem::take(&mut level.between) {
+                        level.next_operand();
+                    }
+                } else if is(word, "NOT") {
+                    let next = word_after(i);
+                    if !["LIKE", "ILIKE", "IN", "BETWEEN", "SIMILAR"].iter().any(|k| is(next, k)) {
+                        level.next_operand();
+                        level.negated = true;
+                    }
+                } else if is(word, "SET") {
+                    level.next_operand();
+                    (level.set, level.assigns) = (true, true);
+                } else if is(word, "DISTINCT") {
+                    level.next_operand();
+                    let next = word_after(i);
+                    if is(next, "ON") {
+                        level.distinct_on = true;
+                        i = next.1;
+                    }
+                } else if is(word, "WITH") && level.start.is_some() && is(word_after(i), "TIME") {
+                    // `x::timestamp with time zone`.
+                } else if STARTS.iter().any(|k| is(word, k)) {
+                    level.next_operand();
+                    level.set &= !["SELECT", "FROM", "WHERE", "RETURNING", "WHEN", "ON"].iter().any(|k| is(word, k));
+                } else if is(word, "EXISTS") {
+                    level.start.get_or_insert(from);
+                    level.compares = true;
+                } else if is(word, "LIKE") || is(word, "ILIKE") || is(word, "IN") || is(word, "SIMILAR") {
+                    level.compares |= level.start.is_some();
+                } else if is(word, "BETWEEN") {
+                    level.compares |= level.start.is_some();
+                    level.between = true;
+                } else if is(word, "ALL") && level.start.is_none() {
+                    // `SELECT ALL a`, `UNION ALL`.
+                } else if is(word, "IS") || is(word, "ISNULL") || is(word, "NOTNULL") {
+                    let test = if is(word, "IS") {
+                        let mut next = word_after(i);
+                        if is(next, "NOT") {
+                            next = word_after(next.1);
+                        }
+                        if TESTS.iter().any(|t| is(next, t)) {
+                            Some(next.1)
+                        } else {
+                            // `IS [NOT] DISTINCT FROM`, whose words begin nothing.
+                            if is(next, "DISTINCT") {
+                                next = word_after(next.1);
+                            }
+                            i = next.1.max(i);
+                            None
+                        }
+                    } else {
+                        Some(i)
+                    };
+                    if let (Some(end), Some(start)) = (test, level.start) {
+                        let group = level.negated && bytes[start] == b'(' && matching_close(sql, start).is_some_and(|close| close + 1 == last);
+                        if level.compares {
+                            put.push((start, '('));
+                            put.push((last, ')'));
+                        }
+                        if level.negated && (level.compares || group) {
+                            put.push((start, '('));
+                            put.push((end, ')'));
+                            level.negated = false;
+                        }
+                        level.compares = false;
+                        i = end;
+                    }
+                } else {
+                    level.start.get_or_insert(from);
+                }
+            }
+            _ => {
+                i += 1;
+                level.start.get_or_insert(from);
+            }
+        }
+        last = i;
+    }
+    if put.is_empty() {
+        return None;
+    }
+    put.sort_by_key(|(at, _)| *at);
+    let mut out = String::with_capacity(sql.len() + put.len());
+    let mut copied = 0usize;
+    for (at, c) in put {
+        out.push_str(&sql[copied..at]);
+        out.push(c);
+        copied = at;
+    }
+    out.push_str(&sql[copied..]);
+    Some(out)
+}
+
 pub fn statement_shorthands(sql: &str) -> Cow<'_, str> {
     let mut text = Cow::Borrowed(sql);
     if let Some(t) = quantifiers_apart(&text) {
+        text = Cow::Owned(t);
+    }
+    if let Some(t) = tested_conditions_grouped(&text) {
         text = Cow::Owned(t);
     }
     // Before the casts go: the constant is read as the array's type.
@@ -4232,7 +4500,8 @@ pub fn typed_literals_as_casts(sql: &str) -> Option<String> {
         // `AS OF TIMESTAMP '…'` names a point (`CREATE BRANCH … AS OF
         // TIMESTAMP`, a temporal `FOR SYSTEM_TIME AS OF`), not a value: its
         // reader takes the prefix form, and a cast there is a syntax error.
-        let found = found.filter(|_| !after_as_of(&sql[..i]));
+        // So does `AT TIME '…'` (`RESTORE DATABASE`, `VERIFY BACKUP`).
+        let found = found.filter(|_| !before_a_point(&sql[..i]));
         match found {
             Some((quote, close, cast, modifier, written)) => {
                 let o = out.get_or_insert_with(|| String::with_capacity(sql.len() + 16));
@@ -4347,15 +4616,16 @@ fn date_add_once(sql: &str) -> Option<String> {
     None
 }
 
-/// Whether `before` ends with the words `AS OF`, or with `AT` (any case, any
-/// spacing): `RESTORE DATABASE … AT TIME '…'` names a point too, and no value
-/// follows an `AT` alone.
-fn after_as_of(before: &str) -> bool {
+/// Whether `before` ends with the words `AS OF` or with `AT` (any case, any
+/// spacing). No expression ends in a bare `AT`: `AT TIME ZONE` has the word
+/// `ZONE` before its string, and is no typed literal.
+fn before_a_point(before: &str) -> bool {
     let mut words = before.split_ascii_whitespace().rev();
-    if words.clone().next().is_some_and(|w| w.eq_ignore_ascii_case("AT")) {
-        return true;
+    match words.next() {
+        Some(word) if word.eq_ignore_ascii_case("AT") => true,
+        Some(word) if word.eq_ignore_ascii_case("OF") => words.next().is_some_and(|w| w.eq_ignore_ascii_case("AS")),
+        _ => false,
     }
-    matches!((words.next(), words.next()), (Some(of), Some(r#as)) if of.eq_ignore_ascii_case("OF") && r#as.eq_ignore_ascii_case("AS"))
 }
 
 /// `x = ANY (SELECT …)` and `x = SOME (SELECT …)` as `x IN (SELECT …)`,
@@ -7583,7 +7853,8 @@ pub(crate) fn keyword_spellings(sql: &str) -> Option<String> {
 /// What a space inside a quoted identifier is stored as. A name holding one,
 /// `"Report Id"`, is kept under this spelling (`Report_0x20_Id`), which every
 /// reader of a statement takes whole where it would have cut the name at the
-/// space, and is shown with its space again ([`shown_spaces`]).
+/// space, and is shown with its space again ([`shown_spaces`]). Punctuation
+/// is stored the same way ([`stored_identifiers`]).
 pub(crate) const SPACE_IN_NAME: &str = "_0x20_";
 
 /// `sql` with the spaces of its quoted identifiers as [`SPACE_IN_NAME`];
@@ -7632,20 +7903,330 @@ pub(crate) fn spaced_identifiers(sql: &str) -> Option<String> {
     Some(text)
 }
 
-/// A name, or a text holding names, as the client wrote them: each
-/// [`SPACE_IN_NAME`] a space again, and each other [`stand_in`] its mark.
-pub(crate) fn shown_spaces(text: &str) -> std::borrow::Cow<'_, str> {
-    if !text.contains("_0x") {
-        return std::borrow::Cow::Borrowed(text);
+/// Whether `b` is written as a stand-in inside a stored name: a space, and
+/// every ASCII punctuation but `_`.
+fn stood_in_for(b: u8) -> bool {
+    b == b' ' || (b.is_ascii_punctuation() && b != b'_')
+}
+
+/// `name`, the text of a quoted identifier (its `""` one `"`), as the engine
+/// stores it: each space, each punctuation and a digit it starts with as
+/// `_0x..._`, the byte in hexadecimal ([`SPACE_IN_NAME`] is the space's).
+/// The readers of a statement cut a name at such a byte: `"a-b" = 1` was a
+/// column `a` ("unknown identifier '__null_a'"), and `"a""b"` was refused.
+/// Borrowed when nothing in it is stood in for.
+///
+/// The name the engine gives an item with none, `?column?`, is left alone:
+/// it is compared as that where it is read.
+pub(crate) fn stored_identifier(name: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = name.as_bytes();
+    let plain = !bytes.first().is_some_and(u8::is_ascii_digit) && !bytes.iter().any(|b| stood_in_for(*b));
+    if plain || name.starts_with("?column?") {
+        return std::borrow::Cow::Borrowed(name);
     }
-    let mut out = text.replace(SPACE_IN_NAME, " ");
-    for mark in MARKS {
-        let written = stand_in(mark);
-        if out.contains(&written) {
-            out = out.replace(&written, mark.encode_utf8(&mut [0; 4]));
+    let mut out = String::with_capacity(name.len() + 24);
+    for (i, c) in name.char_indices() {
+        match u8::try_from(c) {
+            Ok(b) if stood_in_for(b) || (i == 0 && b.is_ascii_digit()) => {
+                out.push_str("_0x");
+                out.push(char::from(b"0123456789abcdef"[usize::from(b >> 4)]));
+                out.push(char::from(b"0123456789abcdef"[usize::from(b & 15)]));
+                out.push('_');
+            }
+            _ => out.push(c),
         }
     }
-    std::borrow::Cow::Owned(shown_capitals(&out).into_owned())
+    std::borrow::Cow::Owned(out)
+}
+
+/// The byte the stand-in at `bytes[i..]` is for, `None` when none starts
+/// there. A stand-in is six bytes. A digit's stands only at the start of a
+/// name: `t_0x31_` is a name of its own, never another spelling of `t1`.
+fn stand_in_at(bytes: &[u8], i: usize) -> Option<u8> {
+    let b = bytes.get(i..i + 6)?;
+    if &b[..3] != b"_0x" || b[5] != b'_' {
+        return None;
+    }
+    let digit = |d: u8| char::from(d).to_digit(16);
+    let value = u8::try_from(digit(b[3])? * 16 + digit(b[4])?).ok()?;
+    let starts = i == 0 || !is_identifier_byte(bytes[i - 1]);
+    (stood_in_for(value) || (starts && value.is_ascii_digit())).then_some(value)
+}
+
+/// [`stored_identifier`] for every quoted name of `sql`, a bare name holding
+/// a `$` included (`a$b` and `"a$b"` are one name). `None` when nothing
+/// changes, as for nearly every statement.
+///
+/// `kept` answers whether a name, its spaces stood in for, is one the
+/// database already holds as written: up to 1.2.9 only spaces were stood in
+/// for, and what those releases stored is found under the name they gave it
+/// (`Database::keeps_name`).
+///
+/// Left as written: a statement about none of the database's relations
+/// (`SET`, `LISTEN`, `CREATE ROLE`, …), and in the others the name of a
+/// role, a database, an extension, a collation, a cursor or a prepared
+/// statement, which nothing cuts and which other statements look up as they
+/// were written.
+///
+/// The other way round, a name given with its stand-ins (a front end's, or a
+/// client's) that the database holds as written becomes that one: rights and
+/// policies are found by the one name.
+pub(crate) fn stored_identifiers(sql: &str, kept: &dyn Fn(&str) -> bool) -> Option<String> {
+    stored_identifiers_of(sql, true, kept)
+}
+
+/// [`stored_identifiers`], of one statement or (`statement` false) of a
+/// routine's body, which holds several and begins with a word of its own.
+pub(crate) fn stored_identifiers_of(sql: &str, statement: bool, kept: &dyn Fn(&str) -> bool) -> Option<String> {
+    let bytes = sql.as_bytes();
+    let dollar_name = |i: usize| i > 0 && is_identifier_byte(bytes[i - 1]);
+    let stands_in = memchr::memmem::find(bytes, b"_0x").is_some();
+    if !stands_in && memchr::memchr(b'"', bytes).is_none() && !memchr::memchr_iter(b'$', bytes).any(dollar_name) {
+        return None;
+    }
+    // The spelling the database holds a name given with stand-ins under.
+    let held = |name: &str| -> Option<String> {
+        let once = if name.contains("_0x") { once_stored(name).into_owned() } else { return None };
+        (once != name && kept(&once)).then(|| format!("\"{}\"", once.replace('"', "\"\"")))
+    };
+    // Of the statement `i` is in: a body's are read one after the other.
+    let mut of = StatementHead::of(sql);
+    const OF_RELATIONS: &[&str] = &[
+        "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "WITH", "VALUES", "TABLE", "CREATE", "ALTER", "DROP", "TRUNCATE",
+        "COPY", "LOCK", "COMMENT", "EXPLAIN", "ANALYZE", "VACUUM", "REINDEX", "CLUSTER", "REFRESH", "GRANT", "REVOKE",
+        "DECLARE", "PREPARE", "EXECUTE", "CALL", "SUMMARIZE", "REPLACE",
+    ];
+    if statement && (!OF_RELATIONS.contains(&of.first.as_str()) || of.names_no_relation) {
+        return None;
+    }
+    let is_any = |word: &str, of: &[&str]| of.iter().any(|w| word.eq_ignore_ascii_case(w));
+    // What the engine keeps in no table. Nearly all of these are names a
+    // table, a column or a type may have too (`FROM server "s-1"`), so what
+    // stands before the word says which it is.
+    const OBJECTS: &[&str] = &[
+        "ROLE", "USER", "DATABASE", "EXTENSION", "PUBLICATION", "SUBSCRIPTION", "COLLATION", "LANGUAGE", "SERVER", "TABLESPACE",
+        "TOPIC", "QUEUE", "EXCHANGE",
+    ];
+    // Whether the name at `i` is left as written. `words` are the three bare
+    // words before it, `clause` that it stands in no parentheses and in no
+    // query, `was` the answer for the name before it.
+    let left_as_written = |of: &StatementHead, i: usize, words: (&str, &str, &str), clause: bool, was: bool| -> bool {
+        // `"a"."b"`, and in a list of names `"a", "b"`. A bare name's part
+        // before a dot was passed over, so what stands before it counts.
+        let StatementHead { first, shapes, grants, .. } = of;
+        let mut back = bytes[..i].iter().rev().filter(|b| !b.is_ascii_whitespace());
+        let continues = match back.next() {
+            Some(b'.') => back.next() == Some(&b'"'),
+            Some(b',') => first == "DROP" || *grants,
+            _ => false,
+        };
+        if continues {
+            return was;
+        }
+        let (earlier, before, last) = words;
+        let object = is_any(last, OBJECTS)
+            && (is_any(before, &["ON", "CREATE", "ALTER", "DROP", "FOREIGN", "PROCEDURAL", "TRUSTED"])
+                || (is_any(last, &["ROLE", "USER"]) && is_any(before, &["FOR"]))
+                || (is_any(last, &["ROLE"]) && is_any(before, &["SET", "LOCAL", "SESSION"]))
+                // `LANGUAGE x`, `TABLESPACE x`; not `ADD COLUMN server "t-1"`.
+                || (clause
+                    && (*shapes || matches!(first.as_str(), "COMMENT" | "REINDEX"))
+                    && !is_any(before, &["ADD", "COLUMN", "ATTRIBUTE"])));
+        object
+            || is_any(last, &["COLLATE", "AUTHORIZATION"])
+            // A cursor or a prepared statement. In a body the word before is
+            // PL/pgSQL's: `DECLARE` stands before a variable, and `EXECUTE`
+            // and `CURRENT OF` name one.
+            || (statement
+                && clause
+                && (is_any(last, &["DECLARE", "PREPARE"]) && last.eq_ignore_ascii_case(first)
+                    || is_any(last, &["EXECUTE"]) && matches!(first.as_str(), "EXECUTE" | "EXPLAIN" | "CREATE")))
+            || (statement && is_any(last, &["OF"]) && is_any(before, &["CURRENT"]))
+            || (!statement && is_any(last, &["LISTEN", "UNLISTEN", "NOTIFY"]) && ["", "BEGIN", "THEN", "ELSE", "LOOP"].iter().any(|w| before.eq_ignore_ascii_case(w)))
+            // Not `RENAME COLUMN owner TO "a-b"`.
+            || (is_any(last, &["TO"]) && is_any(before, &["OWNER"]) && !is_any(earlier, &["RENAME", "COLUMN", "ATTRIBUTE", "CONSTRAINT"]))
+            || (is_any(last, &["BY"]) && is_any(before, &["OWNED"]) && first == "DROP")
+    };
+    // `GRANT "r" TO "s"`: with no ON, every name is a role's.
+    let of_a_role =
+        |of: &StatementHead, i: usize, seen_on: bool| of.grants && !seen_on && of.first != "ALTER" && grants_a_role(&sql[i..]);
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    // The last three bare words, less those that only stand before a name.
+    let mut words = ("", "", "");
+    let mut depth = 0usize;
+    // Whether a query or a write has begun (`CREATE VIEW v AS SELECT …`).
+    let mut queried = false;
+    // Whether the name read last was left as written: its next part, and in
+    // a list of names the next one, are of its kind.
+    let mut as_written = false;
+    // Every name from here on is a role's (`GRANT … TO "a", CURRENT_USER`),
+    // or of a statement about no relation.
+    let mut roles = of.names_no_relation;
+    let mut seen_on = false;
+    // Whether a statement of the body may begin with the next word.
+    let mut begins = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            let end = quoted_end(bytes, i, b'"').min(bytes.len());
+            let closed = end >= i + 2 && bytes[end - 1] == b'"';
+            as_written = left_as_written(&of, i, words, depth == 0 && !queried, as_written);
+            begins = false;
+            if closed && !as_written && !roles && !of_a_role(&of, i, seen_on) {
+                let name = sql[i + 1..end - 1].replace("\"\"", "\"");
+                let stored = stored_identifier(&name);
+                if let std::borrow::Cow::Owned(stored) = &stored
+                    && stored.replace(SPACE_IN_NAME, " ") != name
+                    && !kept(&name.replace(' ', SPACE_IN_NAME))
+                {
+                    let text = out.get_or_insert_with(|| String::with_capacity(sql.len() + 32));
+                    text.push_str(&sql[copied..i + 1]);
+                    text.push_str(stored);
+                    text.push('"');
+                    copied = end;
+                } else if let Some(held) = held(&name) {
+                    let text = out.get_or_insert_with(|| String::with_capacity(sql.len() + 32));
+                    text.push_str(&sql[copied..i]);
+                    text.push_str(&held);
+                    copied = end;
+                }
+            }
+            words = ("", "", "");
+            i = end.max(i + 1);
+            continue;
+        }
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            // `E'…'`, `N'…'`: the word before a string is no name.
+            i = end.max(i + 1);
+            continue;
+        }
+        if is_identifier_byte(b) && !b.is_ascii_digit() {
+            let mut end = i + bytes[i..].iter().take_while(|b| is_identifier_byte(**b)).count();
+            let dollar = bytes.get(end) == Some(&b'$') && bytes.get(end + 1).is_some_and(|b| is_identifier_byte(*b));
+            if std::mem::take(&mut begins)
+                && !dollar
+                && is_any(&sql[i..end], &["GRANT", "REVOKE", "CREATE", "ALTER", "DROP", "COMMENT", "REINDEX"])
+            {
+                of = StatementHead::of(&sql[i..]);
+                roles = of.names_no_relation;
+                (seen_on, queried) = (false, false);
+            }
+            // In a list of names any one says what the next is.
+            if dollar || of.first == "DROP" || of.grants {
+                as_written = left_as_written(&of, i, words, depth == 0 && !queried, as_written);
+            }
+            if dollar {
+                let whole = i + bytes[i..].iter().take_while(|b| is_identifier_byte(**b) || **b == b'$').count();
+                let name = &sql[i..whole];
+                // `LIMIT$1` is a word and a parameter to every reader here.
+                let parameter = sql[end + 1..whole].bytes().all(|b| b.is_ascii_digit())
+                    && ["LIMIT", "OFFSET", "AND", "OR", "NOT", "IN", "LIKE", "ILIKE", "BETWEEN", "SELECT", "THEN", "ELSE", "WHEN", "VALUES", "IS", "FROM", "BY"]
+                        .iter()
+                        .any(|w| sql[i..end].eq_ignore_ascii_case(w));
+                if !parameter && !name.ends_with('$') && !name.contains("$$") {
+                    let folded = name.to_lowercase();
+                    // A cursor, a role, a prepared statement: as in quotes.
+                    if !as_written && !roles && !of_a_role(&of, i, seen_on) && !kept(&folded) {
+                        let text = out.get_or_insert_with(|| String::with_capacity(sql.len() + 32));
+                        text.push_str(&sql[copied..i]);
+                        text.push_str(&name.replace('$', "_0x24_"));
+                        copied = whole;
+                    }
+                    end = whole;
+                }
+            }
+            let word = &sql[i..end];
+            if stands_in
+                && copied <= i
+                && let Some(held) = held(&word.to_lowercase())
+            {
+                let text = out.get_or_insert_with(|| String::with_capacity(sql.len() + 32));
+                text.push_str(&sql[copied..i]);
+                text.push_str(&held);
+                copied = end;
+            }
+            if word.eq_ignore_ascii_case("ON") {
+                seen_on = true;
+            }
+            let to = word.eq_ignore_ascii_case("TO");
+            if of.grants && seen_on && (to || word.eq_ignore_ascii_case("FROM"))
+                || of.on_policy && to && !words.2.eq_ignore_ascii_case("RENAME")
+            {
+                roles = true;
+            } else if roles && of.on_policy && (word.eq_ignore_ascii_case("USING") || word.eq_ignore_ascii_case("WITH")) {
+                roles = false;
+            }
+            if depth == 0 && is_any(word, &["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE"]) {
+                queried = true;
+            }
+            begins = !statement && is_any(word, &["BEGIN", "THEN", "ELSE", "LOOP"]);
+            let passed_over = is_any(word, &["IF", "NOT", "EXISTS", "ONLY", "CONCURRENTLY"]);
+            if !passed_over && bytes.get(end) != Some(&b'.') {
+                words = (words.1, words.2, word);
+            }
+            i = end;
+            continue;
+        }
+        if !b.is_ascii_whitespace() && b != b'.' {
+            words = ("", "", "");
+            match b {
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b';' if !statement => {
+                    of = StatementHead::default();
+                    (roles, seen_on, as_written) = (false, false, false);
+                }
+                _ => {}
+            }
+            begins = b == b';' && !statement;
+        }
+        // A number whole: `1e5` holds no name.
+        i += bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count().max(1);
+        if b.is_ascii_digit() {
+            i += bytes[i..].iter().take_while(|b| is_identifier_byte(**b)).count();
+        }
+    }
+    let mut text = out?;
+    text.push_str(&sql[copied..]);
+    Some(text)
+}
+
+/// What a statement begins with, for whose names [`stored_identifiers_of`]
+/// tells the relations' from the rest.
+#[derive(Default)]
+struct StatementHead {
+    first: String,
+    /// `CREATE`, `ALTER` or `DROP`.
+    shapes: bool,
+    grants: bool,
+    on_policy: bool,
+    /// `CREATE ROLE …` and the like.
+    names_no_relation: bool,
+}
+
+impl StatementHead {
+    fn of(sql: &str) -> Self {
+        let mut heads = after_leading_comments(sql)
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .filter(|w| !w.is_empty())
+            .map(str::to_ascii_uppercase);
+        let first = heads.next().unwrap_or_default();
+        let second = heads.next().unwrap_or_default();
+        const NOT_OF_RELATIONS: &[&str] = &[
+            "ROLE", "USER", "GROUP", "DATABASE", "EXTENSION", "SUBSCRIPTION", "LANGUAGE", "SERVER", "COLLATION", "TABLESPACE",
+            "SYSTEM", "BRANCH", "TOPIC", "EXCHANGE", "QUEUE", "TEXT",
+        ];
+        let shapes = matches!(first.as_str(), "CREATE" | "ALTER" | "DROP");
+        Self {
+            shapes,
+            grants: matches!(first.as_str(), "GRANT" | "REVOKE") || (first == "ALTER" && second == "DEFAULT"),
+            on_policy: shapes && second == "POLICY",
+            names_no_relation: shapes && NOT_OF_RELATIONS.contains(&second.as_str()),
+            first,
+        }
+    }
 }
 
 /// `text` with the capitals that `rql::case_marks` wrote stand-ins for.
@@ -7691,6 +8272,161 @@ pub(crate) fn marked_name(name: &str) -> String {
     out
 }
 
+/// Whether the rest of a `GRANT` or `REVOKE` names no object: it grants a
+/// role, not a privilege.
+fn grants_a_role(rest: &str) -> bool {
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    // To the statement's end: a body goes on after it.
+    while i < bytes.len() && bytes[i] != b';' {
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if is_identifier_byte(bytes[i]) {
+            let end = i + bytes[i..].iter().take_while(|b| is_identifier_byte(**b)).count();
+            if bytes[i..end].eq_ignore_ascii_case(b"ON") {
+                return false;
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// A name, or a text holding names, as the client wrote them: each stand-in
+/// ([`stored_identifier`]) the byte it is for. For a text that is SQL see
+/// [`shown_sql`].
+pub(crate) fn shown_spaces(text: &str) -> std::borrow::Cow<'_, str> {
+    shown_with(text, false, true)
+}
+
+/// `name` as 1.2.9 and older stored it: only its spaces stood in for.
+pub(crate) fn once_stored(name: &str) -> std::borrow::Cow<'_, str> {
+    // (A capital's stand-in is `rql::case_marks`', and no stored name's.)
+    match shown_with(name, false, false) {
+        std::borrow::Cow::Owned(shown) => std::borrow::Cow::Owned(shown.replace(' ', SPACE_IN_NAME)),
+        plain => plain,
+    }
+}
+
+/// Whether two stored names are one name, an older release's spelling of it
+/// among them ([`once_stored`]).
+pub(crate) fn same_stored_name(a: &str, b: &str) -> bool {
+    a == b || (a.contains("_0x") || b.contains("_0x")) && stored_identifier(a) == stored_identifier(b)
+}
+
+/// A name the engine makes of stored ones (`<table>_<column>_idx`), as the
+/// client would write it and it would be stored: the digit a column starts
+/// with is no first byte any more (`t_9ab_idx`, not `t__0x39_ab_idx`).
+pub(crate) fn joined_name(name: String) -> String {
+    let bytes = name.as_bytes();
+    let inside = |i: usize| {
+        let b = bytes.get(i..i + 6)?;
+        let digit = b[4].is_ascii_digit() && &b[..4] == b"_0x3" && b[5] == b'_' && i > 0;
+        digit.then(|| char::from(b[4]))
+    };
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while let Some(at) = memchr::memmem::find(&bytes[i..], b"_0x3") {
+        let at = i + at;
+        match inside(at) {
+            Some(digit) => {
+                let text = out.get_or_insert_with(|| String::with_capacity(name.len()));
+                text.push_str(&name[copied..at]);
+                text.push(digit);
+                copied = at + 6;
+                i = copied;
+            }
+            None => i = at + 4,
+        }
+    }
+    match out {
+        Some(mut text) => {
+            text.push_str(&name[copied..]);
+            text
+        }
+        None => name,
+    }
+}
+
+/// [`shown_spaces`] of an SQL text, to be read again as SQL: a quote that
+/// comes back inside a quoted name or a string is written twice there, and a
+/// name with a stand-in that stands without quotes is given them. A text
+/// that is one name reads as with [`shown_spaces`], one that 1.2.9 stored
+/// with only its spaces stood in for (`Price_0x20_(EUR)`) too: no name holds
+/// a space, and hardly a text of SQL has none.
+pub(crate) fn shown_sql(text: &str) -> std::borrow::Cow<'_, str> {
+    shown_with(text, true, true)
+}
+
+/// The capital the stand-in at `bytes[i..]` is for ([`capital_stand_in`]).
+fn capital_at(bytes: &[u8], i: usize) -> Option<u8> {
+    let b = bytes.get(i..i + 6)?;
+    let digit = |d: u8| char::from(d).to_digit(16);
+    let value = u8::try_from(digit(b[3])? * 16 + digit(b[4])?).ok()?;
+    (&b[..3] == b"_0x" && b[5] == b'_' && value.is_ascii_uppercase()).then_some(value)
+}
+
+fn shown_with(text: &str, sql: bool, capitals: bool) -> std::borrow::Cow<'_, str> {
+    let stand_in_at = |bytes: &[u8], i: usize| stand_in_at(bytes, i).or_else(|| if capitals { capital_at(bytes, i) } else { None });
+    let Some(from) = memchr::memmem::find(text.as_bytes(), b"_0x") else {
+        return std::borrow::Cow::Borrowed(text);
+    };
+    let bytes = text.as_bytes();
+    if !(from..bytes.len()).any(|i| bytes[i] == b'_' && stand_in_at(bytes, i).is_some()) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let bare = |b: &u8| is_identifier_byte(*b);
+    let sql = sql && !bytes.iter().all(bare);
+    let one_name = !bytes.contains(&b' ');
+    // The quotes open where the text stands: a string's, a name's.
+    let (mut string, mut name) = (false, false);
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if sql && !string && !name && bare(&bytes[i]) {
+            let end = i + bytes[i..].iter().take_while(|b| bare(b)).count();
+            if let std::borrow::Cow::Owned(shown) = shown_with(&text[i..end], false, capitals) {
+                out.push_str(&text[copied..i]);
+                if one_name && shown.replace(' ', SPACE_IN_NAME) == text[i..end] {
+                    out.push_str(&shown);
+                } else {
+                    out.push('"');
+                    out.push_str(&shown.replace('"', "\"\""));
+                    out.push('"');
+                }
+                copied = end;
+            }
+            i = end;
+            continue;
+        }
+        match bytes[i] {
+            b'\'' if !name => string = !string,
+            b'"' if !string => name = !name,
+            b'_' => {
+                if let Some(b) = stand_in_at(bytes, i) {
+                    out.push_str(&text[copied..i]);
+                    if sql && ((b == b'"' && name) || (b == b'\'' && string)) {
+                        out.push(char::from(b));
+                    }
+                    out.push(char::from(b));
+                    i += 6;
+                    copied = i;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push_str(&text[copied..]);
+    std::borrow::Cow::Owned(out)
+}
 
 /// Two things an array bound as a parameter is written with, spelled the way
 /// the `WHERE` readers take them. `None` when the statement has neither.
@@ -9306,6 +10042,16 @@ mod tests {
     }
 
 
+    /// A capital's stand-in is shown as the capital, and is no older
+    /// release's spelling of a stored name.
+    #[test]
+    fn a_capitals_stand_in_is_shown() {
+        assert_eq!(shown_spaces("n_0x41__0x2e_b"), "nA.b");
+        assert_eq!(shown_sql("SELECT _0x41_, \"b_0x42_\" FROM t"), "SELECT \"A\", \"bB\" FROM t");
+        assert_eq!(shown_sql("f(n_0x41_)"), "f(\"nA\")");
+        assert_eq!(once_stored("n_0x41_b"), "n_0x41_b");
+    }
+
     #[test]
     fn typed_literals_after_as_of_are_points() {
         let s = "CREATE BRANCH \"b\" FROM \"a\" AS OF TIMESTAMP '2026-11-28T14:06:31Z' WITHOUT BASE";
@@ -9320,6 +10066,21 @@ mod tests {
             typed_literals_as_casts("SELECT DATE '2024-01-02' AS of_day").as_deref(),
             Some("SELECT '2024-01-02'::date AS of_day")
         );
+    }
+
+    /// Rewritten as a cast, the point of a restore was refused ("AT needs a
+    /// value").
+    #[test]
+    fn typed_literals_after_at_are_points() {
+        for s in [
+            "RESTORE DATABASE TO '/tmp/x' AT TIME '2026-08-20 10:00:00'",
+            "/* a */ RESTORE DATABASE shop TO '/tmp/x' at\n timestamp '2026-08-20T10:00:00Z' WITH (a)",
+            "VERIFY BACKUP AT TIME '2026-08-20T10:00:00Z'",
+            "SELECT t AT TIME ZONE 'UTC' FROM a",
+        ] {
+            assert_eq!(typed_literals_as_casts(s), None, "{s}");
+        }
+        assert_eq!(typed_literals_as_casts("SELECT at, TIME '10:00'").as_deref(), Some("SELECT at, '10:00'::time"));
     }
 
     #[test]
@@ -9935,12 +10696,32 @@ mod statement_shorthand_tests {
             "CREATE TEMP TABLE d21 AS SELECT id FROM t1 WHERE id < 3"
         );
         assert_eq!(statement_shorthands("SELECT 1 INTO x"), "CREATE TABLE x AS SELECT 1");
-        assert_eq!(
-            select_into("-- made\nWITH q AS (SELECT 1 AS a), w AS (INSERT INTO t VALUES (1) RETURNING a) SELECT q.a INTO TEMP TABLE x FROM q, w").as_deref(),
-            Some("CREATE TEMP TABLE x AS WITH q AS (SELECT 1 AS a), w AS (INSERT INTO t VALUES (1) RETURNING a) SELECT q.a FROM q, w")
-        );
-        for other in ["WITH q AS (SELECT 1 AS a) INSERT INTO t SELECT a FROM q", "WITH w AS (INSERT INTO t VALUES (1) RETURNING a) SELECT a FROM w", "SELECT 'into'"] {
-            assert_eq!(select_into(other), None, "{other}");
+        for (sql, expected) in [
+            ("select a, b into \"My T\" from t order by a;", "CREATE TABLE \"My T\" AS select a, b from t order by a;"),
+            ("/* n */ SELECT 1 INTO UNLOGGED TABLE public.x UNION SELECT 2", "/* n */ CREATE TABLE public.x AS SELECT 1 UNION SELECT 2"),
+            ("WITH c AS (SELECT 1 a) SELECT * INTO x FROM c", "CREATE TABLE x AS WITH c AS (SELECT 1 a) SELECT * FROM c"),
+            (
+                "-- made\nWITH q AS (SELECT 1 AS a), w AS (INSERT INTO t VALUES (1) RETURNING a) SELECT q.a INTO TEMP TABLE x FROM q, w",
+                "-- made\nCREATE TEMP TABLE x AS WITH q AS (SELECT 1 AS a), w AS (INSERT INTO t VALUES (1) RETURNING a) SELECT q.a FROM q, w",
+            ),
+            ("SELECT 1 a -- one\nINTO x FROM t", "CREATE TABLE x AS SELECT 1 a -- one\nFROM t"),
+            ("SELECT 1 INTO temp FROM t", "CREATE TABLE temp AS SELECT 1 FROM t"),
+            ("SELECT arr[1], f(x) INTO LOCAL TEMPORARY TABLE y", "CREATE TEMP TABLE y AS SELECT arr[1], f(x)"),
+        ] {
+            assert_eq!(super::select_into(sql).as_deref(), Some(expected), "{sql}");
+        }
+        for sql in [
+            "INSERT INTO t SELECT 1",
+            "WITH c AS (SELECT 1 a) INSERT INTO t SELECT * FROM c",
+            "WITH c AS (INSERT INTO t VALUES (1) RETURNING id) SELECT * FROM c",
+            "SELECT 'x INTO y' FROM t",
+            "SELECT 1 AS into FROM t",
+            "SELECT 1 /* INTO x */ FROM t",
+            "SELECT \"into\" FROM t",
+            "SELECT 'into'",
+            "SELECT a INTO b, c FROM t",
+        ] {
+            assert_eq!(super::select_into(sql), None, "{sql}");
         }
         assert_eq!(statement_shorthands("SELECT ROW(1,2) < ROW(1,3), row(4)"), "SELECT (1,2) < (1,3), row(4)");
         assert_eq!(statement_shorthands("SELECT t.row FROM t"), "SELECT t.row FROM t");
@@ -10121,6 +10902,37 @@ mod multibyte_text_tests {
     /// character. One did (`quantified_array_casts`), and the server handler
     /// panicked on an ORM UPDATE of a row with Greek text in it.
     #[test]
+    fn a_tests_operand_is_the_whole_comparison() {
+        for (sql, grouped) in [
+            ("SELECT id FROM t WHERE x LIKE y IS NULL", "SELECT id FROM t WHERE (x LIKE y) IS NULL"),
+            ("SELECT id FROM t WHERE EXISTS(SELECT 1) IS NOT NULL AND a", "SELECT id FROM t WHERE (EXISTS(SELECT 1)) IS NOT NULL AND a"),
+            ("SELECT id FROM t WHERE NOT EXISTS (SELECT 1) IS NULL", "SELECT id FROM t WHERE NOT ((EXISTS (SELECT 1)) IS NULL)"),
+            ("SELECT x NOT LIKE 'a%' is true, b", "SELECT (x NOT LIKE 'a%') is true, b"),
+            ("SELECT a, m BETWEEN 1 AND 2 IS NULL FROM t", "SELECT a, (m BETWEEN 1 AND 2) IS NULL FROM t"),
+            ("SELECT 1 WHERE a = 1 AND b IN (1, 2) IS UNKNOWN OR c", "SELECT 1 WHERE a = 1 AND (b IN (1, 2)) IS UNKNOWN OR c"),
+            ("SELECT a = CASE WHEN b = 1 IS NULL THEN 1 END IS NULL", "SELECT (a = CASE WHEN (b = 1) IS NULL THEN 1 END) IS NULL"),
+            ("UPDATE t SET p = x LIKE y IS NULL, q = a > b ISNULL WHERE x ~ 'é' IS NULL", "UPDATE t SET p = (x LIKE y) IS NULL, q = (a > b) ISNULL WHERE (x ~ 'é') IS NULL"),
+            ("SELECT a <= /* IS */ b -- IS NULL\n IS NULL", "SELECT (a <= /* IS */ b) -- IS NULL\n IS NULL"),
+            ("SELECT NOT (1 = 1) IS NULL", "SELECT NOT ((1 = 1) IS NULL)"),
+            ("CREATE TABLE c (a text CHECK (a LIKE 'x%' IS NOT FALSE))", "CREATE TABLE c (a text CHECK ((a LIKE 'x%') IS NOT FALSE))"),
+            ("SELECT DISTINCT ON (a) a = 1 IS NULL", "SELECT DISTINCT ON (a) (a = 1) IS NULL"),
+            ("SELECT a::timestamp with time zone = b IS NULL", "SELECT (a::timestamp with time zone = b) IS NULL"),
+        ] {
+            assert_eq!(super::tested_conditions_grouped(sql).as_deref(), Some(grouped), "{sql}");
+        }
+        for sql in [
+            "SELECT a IS NULL, NOT b IS NOT NULL, (a = b) IS TRUE, a || b IS NULL FROM t WHERE a = 1 AND b IS NULL",
+            "UPDATE t SET p = x IS NULL, q = DEFAULT, r = y IS NULL WHERE id = 1",
+            "SELECT a IS NOT DISTINCT FROM b, \"is\" = 1, 'x = 1 IS NULL'",
+            "COMMENT ON COLUMN t.c IS NULL",
+            "SELECT m BETWEEN 1 AND 2 AND b IS NULL FROM t WHERE a = b OR c IS NULL",
+            "SELECT $$ a = b IS NULL $$",
+        ] {
+            assert_eq!(super::tested_conditions_grouped(sql), None, "{sql}");
+        }
+    }
+
+    #[test]
     fn no_pass_cuts_a_multibyte_character() {
         type Pass = fn(&str);
         let passes: &[(&str, Pass)] = &[
@@ -10133,6 +10945,7 @@ mod multibyte_text_tests {
             ("derived_column_lists", |s| drop(derived_column_lists(s))),
             ("statement_shorthands", |s| drop(statement_shorthands(s))),
             ("quantifiers_apart", |s| drop(quantifiers_apart(s))),
+            ("tested_conditions_grouped", |s| drop(tested_conditions_grouped(s))),
             ("flatten_whitespace", |s| drop(flatten_whitespace(s))),
             ("identifier_with_doubled_quote", |s| { let _ = identifier_with_doubled_quote(s); }),
             ("typed_literals_as_casts", |s| drop(typed_literals_as_casts(s))),
@@ -10494,6 +11307,139 @@ mod spaced_identifier_tests {
         assert_eq!(shown_spaces("Report_0x20_Id"), "Report Id");
         assert_eq!(shown_spaces("plain"), "plain");
         assert_eq!(shown_spaces("a_0x3b_b"), "a;b");
+    }
+
+    #[test]
+    fn a_quoted_names_punctuation_is_stood_in_for() {
+        let stored = |sql: &str| stored_identifiers(sql, &|_| false);
+        assert_eq!(
+            stored(r#"SELECT t."a-b", 'x "c-d"', "a""b" FROM "s.t" t -- "e-f""#).as_deref(),
+            Some(r#"SELECT t."a_0x2d_b", 'x "c-d"', "a_0x22_b" FROM "s_0x2e_t" t -- "e-f""#),
+        );
+        assert_eq!(stored(r#"SELECT a$b, "a$b", $1 FROM t LIMIT$2"#).as_deref(), Some(r#"SELECT a_0x24_b, "a_0x24_b", $1 FROM t LIMIT$2"#));
+        // Names with none, spaces alone, and statements about no relation.
+        for sql in [
+            r#"SELECT "Plain", "with space" FROM t"#,
+            r#"SELECT "?column?" FROM t"#,
+            r#"SET default_transaction_isolation = "repeatable-read""#,
+            r#"CREATE ROLE "r-1""#,
+            r#"DROP ROLE "r-1", "r-2""#,
+            r#"GRANT "r-1" TO "r-2""#,
+            "SELECT $$ \"a-b\" $$",
+        ] {
+            assert_eq!(stored(sql), None, "{sql}");
+        }
+        // The relation of a GRANT, and not its role.
+        assert_eq!(stored(r#"GRANT SELECT ON "t-1" TO "r-1""#).as_deref(), Some(r#"GRANT SELECT ON "t_0x2d_1" TO "r-1""#));
+        assert_eq!(stored("GRANT SELECT ON t$1 TO r$1").as_deref(), Some("GRANT SELECT ON t_0x24_1 TO r$1"));
+        // The names left as written are so without quotes, too: the statements
+        // that look them up (`FETCH`, `CLOSE`, `DEALLOCATE`) are.
+        for sql in ["DECLARE d$1 CURSOR FOR SELECT 1", "PREPARE p$1 AS SELECT 1", "EXECUTE p$1", "GRANT r$1 TO r$2", "DROP OWNED BY r$1, r$2"] {
+            assert_eq!(stored(sql), None, "{sql}");
+        }
+        assert_eq!(stored("DECLARE d$1 CURSOR FOR SELECT a$b FROM t").as_deref(), Some("DECLARE d$1 CURSOR FOR SELECT a_0x24_b FROM t"));
+        for sql in [
+            r#"DROP OWNED BY r, r$2, "r-3""#,
+            r#"EXPLAIN (ANALYZE) EXECUTE "p-1""#,
+            "CREATE TABLE t AS EXECUTE p$1",
+            r#"COMMENT ON ROLE "r-1" IS 'x'"#,
+            r#"REINDEX DATABASE "d-1""#,
+            r#"DROP PUBLICATION IF EXISTS p, "p-1""#,
+            r#"GRANT CONNECT ON DATABASE d, "d-1" TO r"#,
+            r#"GRANT CONSUME ON TOPIC "t-1" TO r"#,
+            r#"ALTER DEFAULT PRIVILEGES FOR ROLE r, "r-1" GRANT SELECT ON TABLES TO "r-2""#,
+            "ALTER TABLE t OWNER TO r$1",
+            "ALTER TABLE t SET TABLESPACE s$1",
+            "CREATE SCHEMA s AUTHORIZATION r$1",
+            "CREATE FUNCTION f(a int) RETURNS int LANGUAGE l$1 AS 'x'",
+            "DELETE FROM t WHERE CURRENT OF c$1",
+        ] {
+            assert_eq!(stored(sql), None, "{sql}");
+        }
+        // Those words are also names of a table, a column or a type's: every
+        // use of the alias after one is stored alike.
+        for sql in [
+            "SELECT s$1.id FROM server s$1 WHERE s$1.id = 1",
+            r#"SELECT "s-1".id FROM server "s-1" WHERE "s-1".id = 1"#,
+            "SELECT d$1.id FROM database d$1 JOIN t ON t.id = d$1.id",
+            "UPDATE server s$1 SET a = 1 WHERE s$1.id = 1",
+            "SELECT role r$1 FROM r ORDER BY r$1",
+            "SELECT user u$1 FROM t ORDER BY u$1",
+            "EXPLAIN DELETE FROM execute e$1 WHERE e$1.a = 1",
+            "CREATE VIEW v AS SELECT s$1.id FROM server s$1",
+            "CREATE TABLE t (language a$b)",
+            "ALTER TABLE t ADD COLUMN server a$b",
+            "ALTER TABLE t RENAME COLUMN owner TO a$b",
+            r#"DROP TABLE a, "b-1""#,
+        ] {
+            let all = sql.replace('$', "_0x24_").replace('-', "_0x2d_");
+            assert_eq!(stored(sql).as_deref(), Some(all.as_str()), "{sql}");
+        }
+        // In a routine's body a variable is one name wherever it stands.
+        for body in [
+            "DECLARE q$1 text := 'x'; BEGIN EXECUTE q$1; END",
+            r#"DECLARE "q-1" text := 'x'; BEGIN EXECUTE "q-1"; END"#,
+            "DECLARE c$1 CURSOR FOR SELECT id FROM t; BEGIN OPEN c$1; DELETE FROM t WHERE CURRENT OF c$1; END",
+        ] {
+            let all = body.replace('$', "_0x24_").replace('-', "_0x2d_");
+            assert_eq!(stored_identifiers_of(body, false, &|_| false).as_deref(), Some(all.as_str()), "{body}");
+        }
+        // A statement of a body is read as it is outside one, and the next
+        // by its own words.
+        for (body, as_stored) in [
+            (r#"BEGIN GRANT SELECT ON "t-1" TO "r-1", "r-2"; SELECT "a-b" FROM t; END"#, r#"BEGIN GRANT SELECT ON "t_0x2d_1" TO "r-1", "r-2"; SELECT "a_0x2d_b" FROM t; END"#),
+            (r#"BEGIN IF x THEN REVOKE ALL ON t$1 FROM "r-1"; ELSE GRANT "r-1" TO r$2; END IF; DELETE FROM "t-1" USING u ON a TO "b-1"; END"#, r#"BEGIN IF x THEN REVOKE ALL ON t_0x24_1 FROM "r-1"; ELSE GRANT "r-1" TO r$2; END IF; DELETE FROM "t_0x2d_1" USING u ON a TO "b_0x2d_1"; END"#),
+            (r#"GRANT "r-1" TO "r-2"; SELECT 1 FROM t AS u JOIN "t-1" ON true"#, r#"GRANT "r-1" TO "r-2"; SELECT 1 FROM t AS u JOIN "t_0x2d_1" ON true"#),
+            (r#"BEGIN ALTER TABLE "t-1" OWNER TO "r-1"; DROP ROLE "r-2", "r-3"; DROP TABLE "t-2", "t-3"; END"#, r#"BEGIN ALTER TABLE "t_0x2d_1" OWNER TO "r-1"; DROP ROLE "r-2", "r-3"; DROP TABLE "t_0x2d_2", "t_0x2d_3"; END"#),
+            (r#"BEGIN CREATE POLICY p ON "t-1" TO "r-1" USING ("a-b" = 1); END"#, r#"BEGIN CREATE POLICY p ON "t_0x2d_1" TO "r-1" USING ("a_0x2d_b" = 1); END"#),
+        ] {
+            assert_eq!(stored_identifiers_of(body, false, &|_| false).as_deref(), Some(as_stored), "{body}");
+        }
+        for body in [
+            r#"BEGIN SET LOCAL ROLE "r-1"; NOTIFY "n-1"; END"#,
+            "BEGIN DROP ROLE r$1; END",
+            r#"BEGIN GRANT SELECT ON t TO "r-1"; GRANT "r-1" TO "r-2"; CREATE ROLE "r-3" IN ROLE "r-1"; END"#,
+            r#"BEGIN ALTER DEFAULT PRIVILEGES FOR ROLE r, "r-1" GRANT SELECT ON TABLES TO "r-2"; END"#,
+        ] {
+            assert_eq!(stored_identifiers_of(body, false, &|_| false), None, "{body}");
+        }
+        // A name the database holds as it was written.
+        let kept = |name: &str| name == "old-one";
+        assert_eq!(stored_identifiers(r#"SELECT "old-one" FROM t"#, &kept), None);
+        // Nor is it found under another spelling than its own.
+        assert_eq!(
+            stored_identifiers(r#"SELECT old_0x2d_one, "old_0x2d_one", 'old_0x2d_one' FROM Old_0x2d_One"#, &kept).as_deref(),
+            Some(r#"SELECT "old-one", "old-one", 'old_0x2d_one' FROM "old-one""#),
+        );
+        // Once stored, a statement is left alone.
+        let once = stored(r#"SELECT "a-b" FROM t"#).unwrap();
+        assert_eq!(stored(&once), None);
+    }
+
+    #[test]
+    fn a_stored_name_is_shown_as_it_was_written() {
+        for name in ["a]b", "a.b", "a\"b", "a'b", "9x", "ä-b", "a (b), c", "."] {
+            let stored = stored_identifier(name);
+            assert!(stored.bytes().all(is_identifier_byte), "{stored}");
+            assert_eq!(shown_spaces(&stored), name);
+        }
+        assert_eq!(stored_identifier("_0x1"), "_0x1");
+        assert_eq!(shown_spaces("a_0x61_b"), "a_0x61_b");
+        // A digit's only where a name starts.
+        assert_eq!(shown_spaces("t_0x31_"), "t_0x31_");
+        assert_eq!(once_stored("t_0x31_"), "t_0x31_");
+        assert!(!same_stored_name("t_0x31_", "t1"));
+        assert_eq!(joined_name("_0x39_t__0x39_ab_a_0x2d_b_idx".to_string()), "_0x39_t_9ab_a_0x2d_b_idx");
+        assert_eq!(joined_name("plain_idx".to_string()), "plain_idx");
+        // In SQL, with the quotes that make it be read again.
+        assert_eq!(shown_sql(r#"("a_0x22_b" > 0)"#), r#"("a""b" > 0)"#);
+        assert_eq!(shown_sql("(a_0x2d_b > 0) AND c = 'x_0x27_y'"), r#"("a-b" > 0) AND c = 'x''y'"#);
+        assert_eq!(shown_sql("a_0x2d_b"), "a-b");
+        assert_eq!(shown_sql("Price_0x20_(EUR)"), "Price (EUR)");
+        assert_eq!(shown_sql("(a_0x20_b > 0)"), r#"("a b" > 0)"#);
+        // Either release's spelling is one name.
+        assert!(same_stored_name("a-b_0x20_c", "a_0x2d_b_0x20_c"));
+        assert!(!same_stored_name("a_0x2d_b", "a_b"));
     }
 
     #[test]

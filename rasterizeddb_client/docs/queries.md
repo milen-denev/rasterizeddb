@@ -92,6 +92,8 @@ let (id, hits): (i64, i64) = client
 | [`Error`](crate::Error) | meaning |
 |---|---|
 | `Transport` | the connection failed; the statement may or may not have run |
+| `NotSent` | no connection could be opened, or it closed before the statement left; nothing ran |
+| `Refused` | a gateway's "not now" (`57P03`) that promises that nothing ran |
 | `TransactionLost` | a transaction's connection failed or idled out; it was rolled back, unless the failure came during COMMIT |
 | `Server` | the server refused the statement; its message |
 | `Unsupported` | refused before sending: a second statement, transaction control, an unsafe ORM call |

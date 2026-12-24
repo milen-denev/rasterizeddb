@@ -106,6 +106,34 @@ async fn words_are_completed_stemmed_excluded_and_phrased() {
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM films WHERE search(title, 'knigth', prefix => false)").await, "2");
 }
 
+/// Punctuation that is part of a word is looked for, whichever way the rows
+/// are read: by the index, by its ranks, counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_word_is_found_with_its_punctuation() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE tools (id int PRIMARY KEY, name search_text)").await;
+    ok(&db, &mut s, "INSERT INTO tools VALUES (1, 'Notepad++ 8'), (2, 'Notepad'), (3, 'Learn C++'), (4, 'Learn C#'), (5, 'Vitamin C'), (6, 'ASP.NET')").await;
+    for (query, expected) in [
+        ("notepad++", vec!["1"]),
+        ("notepad", vec!["1", "2"]),
+        ("c++", vec!["3"]),
+        ("c#", vec!["4"]),
+        ("learn -c++", vec!["4"]),
+        (".net", vec!["6"]),
+    ] {
+        assert_eq!(ids(&db, &mut s, &format!("SELECT id FROM tools WHERE search(name, '{query}') ORDER BY id")).await, expected, "{query}");
+        assert_eq!(
+            one(&db, &mut s, &format!("SELECT count(*) FROM tools WHERE search(name, '{query}')")).await,
+            expected.len().to_string(),
+            "{query}"
+        );
+        let mut best = ids(&db, &mut s, &format!("SELECT id FROM tools WHERE search(name, '{query}') ORDER BY search_score() DESC LIMIT 10")).await;
+        best.sort();
+        assert_eq!(best, expected, "{query}: ranked");
+    }
+}
+
 /// The found words are marked, and a long text is cut around them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn highlights_and_snippets_mark_what_was_found() {

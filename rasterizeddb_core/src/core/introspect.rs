@@ -328,6 +328,19 @@ pub fn is_introspect_statement(sql: &str) -> bool {
 /// unusable instead of a bare "unsupported query".
 pub fn parse(sql: &str) -> Option<Result<Introspect, String>> {
     let trimmed = sql.trim().trim_end_matches(';').trim();
+    // Asked of every statement, whose words may be millions: the first one
+    // says whether it can be one of these.
+    let first = trimmed.split_whitespace().next()?;
+    if !["DESCRIBE", "DESC", "RESET", "SET", "SHARD", "SHOW"].iter().any(|w| first.eq_ignore_ascii_case(w)) {
+        return None;
+    }
+    // A setting's value may be long too.
+    if first.eq_ignore_ascii_case("RESET") || first.eq_ignore_ascii_case("SET") {
+        let second = trimmed.split_whitespace().nth(1)?;
+        if !second.eq_ignore_ascii_case("QUERY") && !second.eq_ignore_ascii_case("CONFIG") {
+            return None;
+        }
+    }
     let upper = trimmed.to_ascii_uppercase();
     let words: Vec<&str> = upper.split_whitespace().collect();
     let original: Vec<&str> = trimmed.split_whitespace().collect();
@@ -531,8 +544,7 @@ fn relation_after(statement: &str, words: usize, what: &str) -> Result<String, S
 /// Consoles quote every identifier, so the name arrives as `"users"` or
 /// `"public"."users"` rather than `users`. A quoted name may hold a space
 /// or a dot: cut at either, `"Mixed Case"` was two names and `"a.b"` was
-/// `b"`. Its spaces are as a stored name has them
-/// (`sql_scan::SPACE_IN_NAME`).
+/// `b"`. It is as a stored name is (`sql_scan::stored_identifier`).
 ///
 /// After `FROM`, a view arrives as the query it is with its name for the
 /// alias (`rql::views::expand`): `(SELECT …) AS v`.
@@ -550,7 +562,7 @@ fn relation_name(text: &str) -> Option<String> {
             if end < at + 3 || end > text.len() || bytes[end - 1] != b'"' {
                 return None;
             }
-            (text[at + 1..end - 1].replace("\"\"", "\"").replace(' ', crate::core::sql_scan::SPACE_IN_NAME), end)
+            (crate::core::sql_scan::stored_identifier(&text[at + 1..end - 1].replace("\"\"", "\"")).into_owned(), end)
         } else {
             let end = at + text[at..].find(|c: char| c.is_whitespace() || matches!(c, '.' | '"' | '(' | ',' | ';')).unwrap_or(text.len() - at);
             if end == at {
@@ -1535,7 +1547,7 @@ async fn database_stats_for(database: &Arc<Database>, operator: bool) -> Result<
     push(
         "forgetting_held_by",
         database.partition_maintenance().broken_pins().join(", "),
-        "partitioned tables that cannot open and hold the forgotten horizon where they were refused",
+        "tables that are not open and hold the forgotten horizon where they were left",
     );
     push(
         "partition_compaction_held_by",
@@ -3220,6 +3232,19 @@ async fn backup_status(database: &Arc<Database>) -> Vec<Row> {
                 "older snapshots, and the segments only they needed, are deleted by BACKUP PRUNE"
             },
         );
+        push(
+            "retain_change_snapshots",
+            // `prune_keeping` removes nothing at all without a count.
+            match config.retain_snapshots {
+                0 => "0".to_string(),
+                _ => config.retain_change_snapshots().to_string(),
+            },
+            if config.retain_snapshots == 0 {
+                "0, as retain_snapshots is, keeps every one of those taken because a table moved or a database was restored or branched"
+            } else {
+                "kept beside retain_snapshots: those taken because a table moved or a database was restored or branched"
+            },
+        );
 
         let staged = service.staged_bytes();
         let suspended = service.archiving_is_suspended();
@@ -3752,8 +3777,8 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         key: "mode",
         hot: true,
         set_with: "SET CONFIG replication.mode = 'quorum:1'",
-        options: "async|sync|all|quorum:N",
-        help: "async | sync | quorum:N | all",
+        options: "async|sync|majority|all|quorum:N",
+        help: "async | sync | majority | quorum:N | all",
     },
     ConfigKey {
         section: "replication",
@@ -4073,7 +4098,7 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         hot: true,
         set_with: "SET CONFIG auto_compact.checkpoint_wait_ms = 250",
         options: "",
-        help: "how long an automatic compaction retries the log checkpoint, its table stopped, before keeping the file tails; 0 never checkpoints",
+        help: "how long an automatic compaction retries the log checkpoint, its table stopped, before cutting the files without one; 0 never checkpoints and never cuts them, so the pointer file only grows",
     },
     ConfigKey {
         section: "storage",
@@ -4169,6 +4194,22 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         set_with: "SET CONFIG index_snapshot.writeback_mb = 64",
         options: "",
         help: "MiB of a snapshot written between two writeback starts",
+    },
+    ConfigKey {
+        section: "index_snapshot",
+        key: "parallel_seals",
+        hot: true,
+        set_with: "SET CONFIG index_snapshot.parallel_seals = 0",
+        options: "",
+        help: "how many tables a stop, or the prepare before a restart, snapshots at once, within a quarter of the free memory; 0 is by the cores, at most 16; 1 is one after another",
+    },
+    ConfigKey {
+        section: "index_snapshot",
+        key: "delta_stop",
+        hot: true,
+        set_with: "SET CONFIG index_snapshot.delta_stop = on",
+        options: "on|off",
+        help: "on: a stop keeps a table's last snapshot when at most 10000 row versions, and at most 1% of the table, came after it, and the next open indexes those; off: a stop writes every changed table's snapshot",
     },
     ConfigKey {
         section: "index_snapshot",
@@ -4381,6 +4422,12 @@ fn config(database: &Arc<Database>) -> Vec<Row> {
                 crate::core::index_store::seal::settings::shutdown_deadline().as_secs().to_string()
             }
             ("index_snapshot", "writeback_mb") => crate::core::index_store::seal::settings::writeback_mb().to_string(),
+            ("index_snapshot", "parallel_seals") => {
+                crate::core::index_store::seal::settings::parallel_seals().to_string()
+            }
+            ("index_snapshot", "delta_stop") => {
+                if crate::core::index_store::seal::settings::delta_stop() { "on" } else { "off" }.to_string()
+            }
             ("index_snapshot", "index_storage") => {
                 crate::core::index_store::load::settings::index_storage().name().to_string()
             }
@@ -5146,6 +5193,11 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                 set_index_storage(s);
                 return Ok(format!("{key} is now {}", s.name()));
             }
+            if name == "delta_stop" {
+                let on = parse_bool(value.trim().trim_matches('\''))?;
+                settings::set_delta_stop(on);
+                return Ok(format!("{key} is now {}", if on { "on" } else { "off" }));
+            }
             let n: u64 = value
                 .trim()
                 .trim_matches('\'')
@@ -5156,6 +5208,7 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                 "seal_timeout_ms" => settings::set_seal_timeout_ms(n),
                 "shutdown_deadline_secs" => settings::set_shutdown_deadline_secs(n),
                 "writeback_mb" => settings::set_writeback_mb(n),
+                "parallel_seals" => settings::set_parallel_seals(n),
                 "max_concurrent_loads" => crate::core::index_store::load::settings::set_max_concurrent_loads(n),
                 "load_wait_ms" => crate::core::index_store::load::settings::set_load_wait_ms(n),
                 "audit_rate" => crate::core::index_store::audit::settings::set_audit_rate(n),
@@ -5637,8 +5690,10 @@ mod tests {
             assert_eq!(ok(sql), Introspect::Columns(stored.clone()), "{sql}");
         }
         assert_eq!(ok("SHOW TABLE STATS \"Mixed Case\""), Introspect::TableStats(stored));
-        assert_eq!(ok("SHOW COLUMNS FROM \"a.b\""), Introspect::Columns("a.b".into()));
-        assert_eq!(ok("SHOW COLUMNS FROM \"a\"\"b\""), Introspect::Columns("a\"b".into()));
+        // Punctuation is stored as stand-ins, as a space is
+        // (`sql_scan::stored_identifier`).
+        assert_eq!(ok("SHOW COLUMNS FROM \"a.b\""), Introspect::Columns("a_0x2e_b".into()));
+        assert_eq!(ok("SHOW COLUMNS FROM \"a\"\"b\""), Introspect::Columns("a_0x22_b".into()));
         // A view, as the session hands it over.
         assert_eq!(ok("SHOW COLUMNS FROM (SELECT a, ')' FROM t) AS v"), Introspect::Columns("v".into()));
         for sql in ["SHOW COLUMNS FROM a b", "SHOW COLUMNS FROM \"a\" b", "SHOW COLUMNS FROM (SELECT 1)", "SHOW COLUMNS FROM \"a"] {

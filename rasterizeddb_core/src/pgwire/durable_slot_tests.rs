@@ -117,6 +117,80 @@ async fn a_durable_slot_survives_a_restart_at_its_confirmed_position() {
     crate::core::wal::remove_for(&path);
 }
 
+/// A slot is made once whoever had written before is over: committed later,
+/// that is not in the stream, and a consumer that has the slot copies the
+/// tables. A transaction that writes while the slot is made is streamed whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_slot_waits_for_open_writers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&path).unwrap();
+    let db = open(&path).await;
+    let [mut s, mut early, mut late, mut reader] = [(); 4].map(|()| session(&db));
+    ok(&db, &mut s, "CREATE TABLE w (id INT PRIMARY KEY)").await;
+    let creates = [
+        ("a", "SELECT pg_create_logical_replication_slot('waits_a', 'test_decoding')", 100),
+        ("b", "CREATE_REPLICATION_SLOT waits_b TEMPORARY LOGICAL test_decoding", 200),
+    ];
+    for (which, create, at) in creates {
+        let slot = format!("waits_{which}");
+        // One that only read is not waited for.
+        ok(&db, &mut reader, "BEGIN").await;
+        ok(&db, &mut reader, "SELECT * FROM w").await;
+        ok(&db, &mut early, "BEGIN").await;
+        ok(&db, &mut early, "SAVEPOINT p").await;
+        ok(&db, &mut early, &format!("INSERT INTO w (id) VALUES ({at})")).await;
+        let made = std::sync::atomic::AtomicBool::new(false);
+        let making = async {
+            ok(&db, &mut s, create).await;
+            made.store(true, std::sync::atomic::Ordering::SeqCst);
+        };
+        let meanwhile = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let waited = !made.load(std::sync::atomic::Ordering::SeqCst);
+            ok(&db, &mut late, "BEGIN").await;
+            ok(&db, &mut late, &format!("INSERT INTO w (id) VALUES ({})", at + 1)).await;
+            ok(&db, &mut early, &format!("INSERT INTO w (id) VALUES ({})", at + 2)).await;
+            ok(&db, &mut early, "COMMIT").await;
+            waited
+        };
+        let ((), waited) = tokio::time::timeout(std::time::Duration::from_secs(30), async { tokio::join!(making, meanwhile) })
+            .await
+            .expect("the slot is never made");
+        assert!(waited, "{create}: it did not wait");
+        let copied = ok(&db, &mut s, &format!("SELECT id FROM w WHERE id >= {at} ORDER BY id")).await;
+        assert_eq!(copied, [[Some(at.to_string())], [Some((at + 2).to_string())]]);
+        ok(&db, &mut late, &format!("INSERT INTO w (id) VALUES ({})", at + 3)).await;
+        ok(&db, &mut late, "COMMIT").await;
+        ok(&db, &mut reader, "COMMIT").await;
+        let streamed = ok(&db, &mut s, &format!("SELECT * FROM pg_logical_slot_get_changes('{slot}', NULL, NULL)")).await;
+        let insert = |id: i32| format!("table public.w: INSERT: id[integer]:{id}");
+        assert_eq!(changes(&streamed), [insert(at + 1), insert(at + 3)], "{create}");
+        ok(&db, &mut s, &format!("SELECT pg_drop_replication_slot('{slot}')")).await;
+        assert!(crate::core::cdc::slots().iter().all(|i| !i.name.starts_with("rdb_slot_in_making")));
+    }
+
+    // Given up: no slot is left, and the name is free.
+    ok(&db, &mut early, "BEGIN").await;
+    ok(&db, &mut early, "INSERT INTO w (id) VALUES (1)").await;
+    let create = "SELECT pg_create_logical_replication_slot('waits_c', 'test_decoding')";
+    let own = q(&db, &mut early, create).await.unwrap_err();
+    assert!(own.contains("25001") && own.contains("has performed writes"), "{own}");
+    ok(&db, &mut early, "ROLLBACK").await;
+    ok(&db, &mut early, "BEGIN").await;
+    ok(&db, &mut early, "INSERT INTO w (id) VALUES (1)").await;
+    for (setting, code) in [("statement_timeout", "57014"), ("lock_timeout", "55P03")] {
+        ok(&db, &mut s, &format!("SET {setting} = '200ms'")).await;
+        let late = q(&db, &mut s, create).await.unwrap_err();
+        assert!(late.contains(code), "{setting}: {late}");
+        ok(&db, &mut s, &format!("SET {setting} = 0")).await;
+        assert!(crate::core::cdc::slot(db.id, "waits_c").is_none());
+    }
+    ok(&db, &mut early, "COMMIT").await;
+    ok(&db, &mut s, create).await;
+    ok(&db, &mut s, "SELECT pg_drop_replication_slot('waits_c')").await;
+}
+
 /// Concurrent committers share the spool's fsyncs; every commit reaches the
 /// slot once, in position order, and again after a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

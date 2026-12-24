@@ -18,6 +18,12 @@
 //!   Each database found under it is checked against the chain of the same
 //!   database under `--store`.
 //!
+//! An entry is chained before its transaction commits. One that did not commit,
+//! by the outcomes recorded under `--data`, has no rows to look for: a WARNING
+//! names its transaction, to be held against what is known of crashes. Make the copy after the chain's last entry: rows
+//! chained later are UNKNOWN, and the last few before the copy may be passed
+//! over as not committed.
+//!
 //! Exits 0 when everything checked is intact, 1 when something is not, 2 on
 //! a usage error.
 
@@ -57,6 +63,7 @@ fn main() {
     for s in sinks {
         anchor::add_global_sink(s);
     }
+    store::another_server_writes();
 
     let mut bad = chain_and_anchors(&store_key);
     if let Some(data) = data {
@@ -67,6 +74,8 @@ fn main() {
 
 /// The chain's links and the anchors: whether anything is wrong.
 fn chain_and_anchors(store_key: &str) -> bool {
+    // Before the chain: a running server may anchor an entry in between.
+    let sinks = anchor::read_sinks(store_key);
     let path = store::chain_dir(store_key).join("chain.log");
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
@@ -91,7 +100,7 @@ fn chain_and_anchors(store_key: &str) -> bool {
         ),
     }
     anchor::load_acks(store_key);
-    for line in anchor::verify_lines(store_key, &read) {
+    for line in anchor::verify_lines(sinks, &read) {
         bad |= line.starts_with("TAMPERED") || line.starts_with("UNKNOWN");
         println!("{line}");
     }
@@ -131,6 +140,9 @@ fn rows(store_key: &str, data: &str, default_db: &str) -> bool {
                 Some(rest) => format!("{store_root}{rest}"),
                 None => here.clone(),
             };
+            // The chain is of the same moment, and holds more than the copy
+            // only after it.
+            let moment = db.ledger_moment();
             let mut held = Vec::new();
             for t in db.relation_names() {
                 let Some(rasterizeddb_core::core::database::relation::Relation::Plain(table)) = db.relation(&t) else {
@@ -139,8 +151,8 @@ fn rows(store_key: &str, data: &str, default_db: &str) -> bool {
                 if !table.schema.special.is_special() {
                     continue;
                 }
-                match table.ledger_rows().await {
-                    Ok(rows) => held.push((table, rows)),
+                match table.ledger_rows(&served, &moment.visibility()).await {
+                    Ok((rows, retired)) => held.push((table, rows, retired)),
                     Err(e) => {
                         bad = true;
                         println!("UNKNOWN   {name}.{t}: rows could not be read: {e}");
@@ -150,14 +162,24 @@ fn rows(store_key: &str, data: &str, default_db: &str) -> bool {
             if held.is_empty() {
                 continue;
             }
+            let chained = |tx: u64| {
+                // Rows committed after the copy was made are not in it, which
+                // must not read as never committed.
+                if tx >= db.transactions.next_id() {
+                    return Err(format!("{data} is older than the chain and never had it"));
+                }
+                moment.chained(tx)
+            };
             let request = LedgerRequest {
                 sql: "VERIFY LEDGER",
-                tables: held.iter().map(|(t, rows)| (&t.schema, rows.clone())).collect(),
+                tables: held.iter().map(|(t, rows, _)| (&t.schema, rows.clone())).collect(),
+                retired: held.iter().map(|(_, _, retired)| retired.clone()).collect(),
+                others: Vec::new(),
                 versions: Vec::new(),
                 role: "rdb-ledger-verify",
                 superuser: true,
                 tx: 0,
-                aborted: None,
+                chained: Some(&chained),
             };
             match rasterizeddb_core::core::ledger_hooks::statement(&served, request) {
                 Ok(reply) => {

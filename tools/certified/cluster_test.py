@@ -18,11 +18,16 @@ Scenarios (one cluster per scenario, every server killed when it ends):
                  under it on another: one fails; no orphan anywhere.
   serial         concurrent SERIAL inserts on every node: no collision,
                  no 40001, every row on every node.
+  sequence       concurrent nextval on every node, then every node killed:
+                 no value is given twice, and every reservation is written.
   restart        a follower restarts and catches up; then the leader is
                  killed, a new one is elected, and writes go on.
   crash-under-load  writers on every node while a random node is SIGKILLed
                  and restarted every few seconds: every acknowledged insert
                  is on every node exactly once, and the nodes agree.
+  planned-stop   writers on every node while each node in turn, the Raft
+                 leader first, is stopped with SIGTERM and started again:
+                 the writers on the other nodes see no error at all.
 
 Leader mode (a shard's Raft group, only the leader serving):
 
@@ -37,9 +42,27 @@ Leader mode (a shard's Raft group, only the leader serving):
                  the leader's rows.
   leader-failover  the leader is killed, another takes over; a full restart
                  applies nothing twice.
+  leader-sequence  the leader is killed: the next one gives no value of a
+                 sequence again.
+  leader-sequence-again  a leader stands still while another leads, takes
+                 values, and alters, makes, renames and drops sequences; it
+                 follows and leads again: no value is given twice, SERIAL ids
+                 included, and the sequences are what the other left.
+  leader-block   a block that took SERIAL ids before another member led does
+                 not commit them once that one has given the same.
+  leader-cut-off  a leader without its followers gives a client no value of
+                 a sequence that the next leader would give again.
+  sequence-altered  a sequence altered, made, moved by setval or dropped on
+                 one node is so on the others.
   leader-names   what the leader made last (a partitioned table, a view, a
                  trigger) is known to the member that takes over from its
                  first write.
+  leader-prepared  transactions prepared on a leader that is then replaced:
+                 one whose rows the next leader writes gives way and does not
+                 halt the old leader; one apart commits when it leads again.
+  leader-refused  a commit the leader refuses (strict statement replication
+                 with no peer up) reaches no member, and its later commits
+                 stay after a restart.
   witness-failover  primary + standby + witness: the preferred primary
                  leads and alone is ready (/readyz), the witness takes no
                  session; the primary dies, the standby takes over; the
@@ -473,6 +496,216 @@ def serial(c, per_node=60):
     assert got == f"{per_node * 3}|{per_node * 3}", got
 
 
+def sequence(c, per_node=300):
+    a = c.nodes[0]
+    assert wait_for(lambda: not a.sql("CREATE SEQUENCE IF NOT EXISTS sq;", check=False).startswith("ERROR"), 30)
+    for n in c.nodes:
+        assert wait_for(lambda: not n.sql("SELECT nextval('sq');", check=False).startswith("ERROR"), 30), f"node {n.nid} has no sequence"
+    given = [[] for _ in c.nodes]
+
+    def take(i, count):
+        given[i] += c.nodes[i].sql("SELECT nextval('sq');" * count, timeout=300).split()
+
+    threads = [threading.Thread(target=take, args=(i, per_node)) for i in range(len(c.nodes))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(300)
+    for n in c.nodes:
+        n.stop(signal.SIGKILL)
+    for n in c.nodes:
+        n.start()
+    assert wait_for(lambda: all(not n.sql("CREATE TABLE IF NOT EXISTS sq_up (id INT PRIMARY KEY);", check=False).startswith("ERROR")
+                                for n in c.nodes), 60), "no writes after the restart"
+    for i in range(len(c.nodes)):
+        take(i, 20)
+    every = [v for g in given for v in g]
+    assert len(every) == (per_node + 20) * len(c.nodes), f"{len(every)} values"
+    assert len(every) == len(set(every)), f"{len(every) - len(set(every))} values given twice"
+    late = sum("reservation could not be written ahead" in line and "committed on another node" in line
+               for log in {n.log for n in c.nodes} for line in open(log, errors="replace"))
+    assert late == 0, f"{late} reservations given up for another node's"
+
+
+def leader_sequence(c):
+    lead = c.leader()
+    lead.sql("CREATE SEQUENCE sq;")
+    last = int(lead.sql("SELECT nextval('sq');" * 100).split()[-1])
+    lead.stop(signal.SIGKILL)
+    assert wait_for(lambda: c.leader() is not None, 60), "no new leader"
+    got = int(c.leader().sql("SELECT nextval('sq');"))
+    assert got > last, f"{got} after {last} on the leader before"
+
+
+def another_leads(c, node):
+    """Another member leads while `node` stands still, which it still does
+    when this returns; that member."""
+    os.killpg(node.proc.pid, signal.SIGSTOP)
+    found = []
+
+    def led():
+        for n in c.nodes:
+            if n is not node and not n.sql("CREATE TABLE IF NOT EXISTS __probe (id INT PRIMARY KEY);", check=False).startswith("ERROR"):
+                found.append(n)
+                return True
+        return False
+
+    assert wait_for(led, 60), f"no new leader while node {node.nid} stood still"
+    return found[0]
+
+
+def leader_sequence_again(c):
+    """A leader that has counted stands still while another leads and goes
+    on; back, it follows, and leads again. It went on from its own counters,
+    and gave out again what the leader between had."""
+    old = c.leader()
+    old.sql("CREATE SEQUENCE sq; CREATE SEQUENCE sa; CREATE SEQUENCE sr; CREATE SEQUENCE sd; CREATE SEQUENCE st;"
+            "CREATE TABLE plain (id BIGSERIAL, k INT PRIMARY KEY);"
+            "CREATE TABLE hashed (id BIGSERIAL, k INT PRIMARY KEY) PARTITION BY HASH (k);"
+            "CREATE TABLE ranged (id BIGSERIAL, k INT NOT NULL) PARTITION BY RANGE (k);"
+            "CREATE TABLE ranged_1 PARTITION OF ranged FOR VALUES FROM (0) TO (15);"
+            "CREATE TABLE ranged_2 PARTITION OF ranged FOR VALUES FROM (15) TO (1000);")
+    old.sql("SELECT nextval('sq'), nextval('sa'), nextval('sr'), nextval('sd');" * 5)
+    # Restarted by the next leader, whose values then reach as far.
+    old.sql("SELECT nextval('st');" * 20)
+    tables = ("plain", "hashed", "ranged")
+    for t in tables:
+        old.sql(f"INSERT INTO {t} (k) SELECT g FROM generate_series(1, 5) g;")
+    try:
+        new = another_leads(c, old)
+        last = int(new.sql("SELECT nextval('sq');" * 60).split()[-1])
+        restarted = int(new.sql("ALTER SEQUENCE st RESTART;" + "SELECT nextval('st');" * 30).split()[-1])
+        new.sql("ALTER SEQUENCE sa RESTART WITH 1000 INCREMENT BY 10; ALTER SEQUENCE sr RENAME TO renamed; DROP SEQUENCE sd;"
+                "CREATE SEQUENCE made START WITH 500;")
+        for t in tables:
+            new.sql(f"INSERT INTO {t} (k) SELECT g FROM generate_series(11, 30) g;")
+        # The ids of rows that are gone are not given again either.
+        top = {t: int(new.sql(f"SELECT max(id) FROM {t};")) for t in tables}
+        for t in tables:
+            new.sql(f"DELETE FROM {t} WHERE k > 25;")
+    finally:
+        os.killpg(old.proc.pid, signal.SIGCONT)
+    assert wait_for(lambda: old.sql("SELECT count(*) FROM ranged;", check=False) == "20\n", 60), "the old leader does not follow"
+    # A follower takes no value, and shows the leader's.
+    said = old.sql("SELECT nextval('sq');", check=False)
+    assert said.startswith("ERROR") and "follower" in said, f"nextval on a follower: {said!r}"
+    assert int(old.sql("SELECT last_value FROM sq;")) >= last, "a follower shows an old last_value"
+    leads_again(c, old, new)
+    got = int(old.sql("SELECT nextval('st');"))
+    assert got > restarted, f"{got} after {restarted} since the restart on the leader between"
+    got = int(old.sql("SELECT nextval('sq');"))
+    assert got > last, f"{got} after {last} on the leader between"
+    assert old.sql("SELECT nextval('sa'); SELECT nextval('sa'); SELECT nextval('made');").split() == ["1000", "1010", "500"]
+    assert int(old.sql("SELECT nextval('renamed');")) > 5
+    for name in ("sr", "sd"):
+        said = old.sql(f"SELECT nextval('{name}');", check=False)
+        assert "does not exist" in said, f"{name}: {said!r}"
+    for t in tables:
+        got = int(old.sql(f"INSERT INTO {t} (k) VALUES (100) RETURNING id;"))
+        assert got > top[t], f"{t}: id {got} after {top[t]} on the leader between"
+
+
+def leads_again(c, old, lead):
+    """`old` leads once more, after `lead`."""
+    for _ in range(25):
+        if lead is old:
+            return
+        stopped, lead = lead, another_leads(c, lead)
+        os.killpg(stopped.proc.pid, signal.SIGCONT)
+    assert lead is old, "the old leader was not elected again"
+
+
+def leader_block(c):
+    """The ids of an open block are known to nobody. It stays open while its
+    node follows, and committed when that led again, beside the rows another
+    leader had given the same ids."""
+    old = c.leader()
+    old.sql("CREATE TABLE t (id BIGSERIAL, k TEXT); CREATE TABLE u (id INT PRIMARY KEY);"
+            "INSERT INTO t (k) SELECT 'first' FROM generate_series(1, 5) g;")
+    block, other = old.session(), old.session()
+    block.run("BEGIN")
+    block.run("INSERT INTO t (k) VALUES ('block')")
+    # One that took no id commits all the same.
+    other.run("BEGIN")
+    other.run("INSERT INTO u VALUES (1)")
+    try:
+        new = another_leads(c, old)
+        new.sql("INSERT INTO t (k) VALUES ('new');")
+    finally:
+        os.killpg(old.proc.pid, signal.SIGCONT)
+    assert wait_for(lambda: old.sql("SELECT count(*) FROM t;", check=False) == "6\n", 60), "the old leader does not follow"
+    leads_again(c, old, new)
+    said = block.run("COMMIT")
+    twice = old.sql("SELECT id, count(*) FROM t GROUP BY id HAVING count(*) > 1;")
+    assert twice == "", f"ids given twice: {twice!r}; COMMIT said {said!r}"
+    assert "could not serialize access" in str(said), f"COMMIT said {said!r}"
+    said = other.run("COMMIT")
+    assert old.sql("SELECT count(*) FROM u;") == "1\n", f"a block without ids was refused: {said!r}"
+    old.sql("INSERT INTO t (k) VALUES ('after');")
+
+
+def leader_cut_off(c):
+    """More values than are reserved, taken where no quorum hears of it: the
+    statement answered them, and the next leader gave them again."""
+    old = c.leader()
+    old.sql("CREATE SEQUENCE sq;")
+    given = [int(old.sql("SELECT nextval('sq');"))]
+    others = [n for n in c.nodes if n is not old]
+    for n in others:
+        os.killpg(n.proc.pid, signal.SIGSTOP)
+    said = old.sql("SELECT nextval('sq') FROM generate_series(1, 100);", check=False, timeout=120)
+    if not said.startswith("ERROR"):
+        given += [int(v) for v in said.split()]
+    os.killpg(old.proc.pid, signal.SIGSTOP)
+    for n in others:
+        os.killpg(n.proc.pid, signal.SIGCONT)
+    try:
+        new = another_leads(c, old)
+        got = int(new.sql("SELECT nextval('sq');"))
+    finally:
+        os.killpg(old.proc.pid, signal.SIGCONT)
+    assert got > max(given), f"{got} after {max(given)}, which the leader before gave a client"
+    assert said.startswith("ERROR"), f"no error: {said[:200]!r}"
+
+
+def sequence_altered(c):
+    a, b, d = c.nodes
+
+    def run(node, sql):
+        """A schema change may give way to another node's; it is run again."""
+        assert wait_for(lambda: not node.sql(sql, check=False).startswith("ERROR"), 30), f"node {node.nid}: {sql}"
+
+    for name in ("sa", "sv", "sd"):
+        run(a, f"CREATE SEQUENCE {name};")
+    # Every node counts on its own from here on.
+    for n in c.nodes:
+        run(n, "SELECT nextval('sa'), nextval('sv'), nextval('sd');")
+    run(a, "ALTER SEQUENCE sa RESTART WITH 1000 INCREMENT BY 10;")
+    run(a, "CREATE SEQUENCE made START WITH 500;")
+    run(a, "SELECT setval('sv', 300);")
+    run(a, "DROP SEQUENCE sd;")
+    run(a, "CREATE TABLE after (id INT PRIMARY KEY);")
+    c.same("SELECT count(*) FROM after;")
+
+    def value(node, name):
+        said = node.sql(f"SELECT nextval('{name}');", check=False)
+        return None if said.startswith("ERROR") else int(said)
+
+    got = {name: [] for name in ("sa", "sv", "made")}
+    for n in (b, d):
+        assert wait_for(lambda: (value(n, "sa") or 0) >= 1000, 30), f"node {n.nid} goes on with the sequence as it was"
+        assert wait_for(lambda: (value(n, "sv") or 0) > 300, 30), f"node {n.nid} has not heard of the setval"
+        assert wait_for(lambda: value(n, "sd") is None, 30), f"node {n.nid} counts a dropped sequence"
+    for n in c.nodes:
+        for name in got:
+            got[name] += [value(n, name) for _ in range(20)]
+    for name, least in (("sa", 1000), ("sv", 300), ("made", 500)):
+        values = got[name]
+        assert None not in values and len(set(values)) == len(values), f"{name}: {sorted(map(str, values))}"
+        assert min(values) >= least, f"{name}: {min(values)}"
+    assert all(v % 10 == 0 for v in got["sa"]), f"sa counts by 10: {got['sa']}"
+
+
 def restart(c):
     a, b, d = c.nodes
     a.sql("CREATE TABLE r (id INT PRIMARY KEY, v INT);")
@@ -573,6 +806,85 @@ def crash_under_load(c, seconds=60, writers_per_node=2):
     extra = present - acked - unknown
     assert not extra, f"{len(extra)} rows were never acknowledged nor in doubt, e.g. {sorted(extra)[:5]}"
     print(f"     {len(acked)} acknowledged, {len(unknown)} in doubt ({len(present & unknown)} of them committed), {refused[0]} refused")
+
+
+def planned_stop(c):
+    """Every node restarted once, the Raft leader first each time. A writer
+    on a node that stays up must see no error: the leader hands over before
+    it stops, and a commit that finds no leader waits for one."""
+    a = c.nodes[0]
+    a.sql("CREATE TABLE planned (id BIGINT PRIMARY KEY, node INT NOT NULL);")
+    c.same("SELECT count(*) FROM planned;")
+    lock = threading.Lock()
+    done = threading.Event()
+    down = set()          # nodes being restarted: their writers stand aside
+    busy = {n.nid: 0 for n in c.nodes}
+    next_id, acked, errors, slowest = [0], set(), [], [0.0]
+
+    def writer(node):
+        s = None
+        while not done.is_set():
+            with lock:
+                off = node.nid in down
+                if not off:
+                    next_id[0] += 1
+                    i = next_id[0]
+                    busy[node.nid] += 1
+            if off:
+                if s:
+                    s.close()
+                    s = None
+                time.sleep(0.05)
+                continue
+            try:
+                s = s or node.session()
+                t = time.time()
+                _, e = s.run(f"INSERT INTO planned VALUES ({i}, {node.nid})", timeout=30)
+                with lock:
+                    slowest[0] = max(slowest[0], time.time() - t)
+                    if e is None:
+                        acked.add(i)
+                    else:
+                        errors.append(f"node {node.nid}: {e}")
+            except Exception as e:
+                with lock:
+                    errors.append(f"node {node.nid}: {e}")
+                s = None
+            finally:
+                with lock:
+                    busy[node.nid] -= 1
+            time.sleep(0.01)
+        if s:
+            s.close()
+
+    threads = [threading.Thread(target=writer, args=(n,)) for n in c.nodes for _ in range(2)]
+    for t in threads:
+        t.start()
+    try:
+        left = list(c.nodes)
+        while left:
+            time.sleep(2)
+            leading = [n for n in left if n.metric("rdb_raft_leader") == 1]
+            victim = (leading or left)[0]
+            left.remove(victim)
+            with lock:
+                down.add(victim.nid)
+            assert wait_for(lambda: busy[victim.nid] == 0, 30), f"node {victim.nid}'s writers did not stop"
+            victim.stop()
+            time.sleep(2)
+            victim.start()
+            assert wait_for(lambda: victim.ready() == 200, 60), f"node {victim.nid} is not ready"
+            with lock:
+                down.discard(victim.nid)
+        time.sleep(2)
+    finally:
+        done.set()
+        for t in threads:
+            t.join(60)
+    assert not errors, f"{len(errors)} errors, e.g. {errors[:3]}"
+    present = {int(x) for x in c.same("SELECT id FROM planned ORDER BY id;", timeout=60).split()}
+    assert present == acked, f"{len(acked - present)} lost, {len(present - acked)} never acknowledged"
+    print(f"     {len(acked)} commits, the slowest took {slowest[0]:.2f} s")
 
 
 def leader_replicates(c):
@@ -871,6 +1183,61 @@ def leader_names(c):
                 f"node {n.nid}: {table} has {n.sql(f'SELECT count(*) FROM {table};', check=False)!r}"
 
 
+def leader_prepared(c):
+    """Transactions are prepared on the leader, which then stands still while
+    another is elected and writes the rows they wrote or locked. Back, the
+    old leader applies those writes: the prepared ones in their way are
+    rolled back, where they halted it for good (a restart met the same entry
+    again), and the one apart can still be committed there."""
+    old = c.leader()
+    old.sql("CREATE TABLE lp (id INT PRIMARY KEY, n INT NOT NULL);")
+    old.sql("INSERT INTO lp VALUES (1, 0), (2, 0), (4, 0);")
+    for gid, work in (("wrote", "UPDATE lp SET n = 10 WHERE id = 1"), ("locked", "SELECT n FROM lp WHERE id = 2 FOR UPDATE"),
+                      ("key", "INSERT INTO lp VALUES (3, 10)"), ("apart", "UPDATE lp SET n = 10 WHERE id = 4")):
+        old.sql(f"BEGIN; {work}; PREPARE TRANSACTION '{gid}';")
+
+    def replace(node):
+        """Another member leads while `node` stands still; that member."""
+        os.killpg(node.proc.pid, signal.SIGSTOP)
+        try:
+            found = []
+
+            def led():
+                for n in c.nodes:
+                    if n is not node and not n.sql("CREATE TABLE IF NOT EXISTS __probe (id INT PRIMARY KEY);", check=False).startswith("ERROR"):
+                        found.append(n)
+                        return True
+                return False
+
+            assert wait_for(led, 60), f"no new leader while node {node.nid} stood still"
+            return found[0]
+        finally:
+            if node is not old:
+                os.killpg(node.proc.pid, signal.SIGCONT)
+
+    try:
+        new = replace(old)
+        new.sql("UPDATE lp SET n = 20 WHERE id = 1; UPDATE lp SET n = 20 WHERE id = 2; INSERT INTO lp VALUES (3, 20);")
+    finally:
+        os.killpg(old.proc.pid, signal.SIGCONT)
+    want = "1|20\n2|20\n3|20\n4|0\n"
+    query = "SELECT id, n FROM lp ORDER BY id;"
+    assert wait_for(lambda: old.sql(query, check=False) == want, 60), f"the old leader: {old.sql(query, check=False)!r}"
+    # It leads again, sooner or later, and answers for what it prepared.
+    lead = new
+    for _ in range(20):
+        if lead is old:
+            break
+        lead = replace(lead)
+    assert lead is old, "the old leader was not elected again"
+    for gid in ("wrote", "locked", "key"):
+        said = old.sql(f"COMMIT PREPARED '{gid}';", check=False)
+        assert "was rolled back" in said, f"{gid}: {said!r}"
+        old.sql(f"ROLLBACK PREPARED '{gid}';")
+    old.sql("COMMIT PREPARED 'apart';")
+    assert c.same(query) == want.replace("4|0", "4|10")
+
+
 def witness_failover(c):
     """Primary + standby + witness (leader mode): node 1 preferred, node 3
     a witness. The primary leads and alone reports ready; the witness takes
@@ -960,19 +1327,51 @@ def snapshot_catch_up(c):
             f"node {n.nid} after a full restart: {n.sql('SELECT count(*), sum(n) FROM sc;', check=False)!r} vs {want!r}"
 
 
-LEADER_SCENARIOS = {"leader-replicates", "leader-columnar", "leader-columnar-crash", "leader-failover", "leader-names", "witness-failover", "leader-snapshot"}
+def leader_refused(c):
+    """Strict statement replication, with no peer up, refuses the leader's
+    commits. The group took their entries before: the followers had rows the
+    leader answered an error for, and its restart wrote them over what it
+    had committed since."""
+    lead = c.nodes[0]
+    lead.stop()
+    lead.args += ["--replication", "--node-id", "1", "--replication-cluster", "x", "--replication-token", "t",
+                  "--replication-port", str(free_port()), "--replication-mode", "sync", "--peer", f"p@127.0.0.1:{free_port()}"]
+    lead.start()
+    assert wait_for(lambda: c.leader() is lead, 60), "the preferred leader does not lead"
+    lead.sql("CREATE TABLE rf (id INT PRIMARY KEY, v TEXT);")
+    lead.sql("INSERT INTO rf VALUES (1, 'one');")
+    lead.sql("REPLICATION SET strict = on;")
+    for write in ("INSERT INTO rf VALUES (2, 'two');", "UPDATE rf SET v = 'refused' WHERE id = 1;"):
+        got = lead.sql(write, check=False)
+        assert got.startswith("ERROR"), f"strict replication with no peer took {write} {got!r}"
+    lead.sql("REPLICATION SET strict = off;")
+    rows = "SELECT id, v FROM rf ORDER BY id;"
+    assert lead.sql(rows) == "1|one\n", lead.sql(rows)
+    assert c.same(rows) == "1|one\n"
+    lead.sql("UPDATE rf SET v = v || '+later' WHERE id = 1;")
+    lead.stop()
+    lead.start()
+    assert wait_for(lambda: c.leader() is lead, 60), "the preferred leader does not lead again"
+    assert c.same(rows) == "1|one+later\n", c.same(rows)
+
+
+LEADER_SCENARIOS = {"leader-replicates", "leader-columnar", "leader-columnar-crash", "leader-failover", "leader-sequence", "leader-sequence-again", "leader-block", "leader-cut-off", "leader-names", "leader-prepared", "leader-refused", "witness-failover", "leader-snapshot"}
 CLUSTER_OPTIONS = {
+    "leader-refused": {"preferred": 1},
     "witness-failover": {"witnesses": (3,), "preferred": 1},
     "leader-snapshot": {"extra": ("--raft-log-keep", "50")},
     "certified-snapshot": {"extra": ("--raft-log-keep", "50")},
 }
 
 SCENARIOS = [("converge", converge), ("overlap", overlap), ("no-lost-update", no_lost_update), ("doomed", doomed),
-             ("parent-child", parent_child), ("serial", serial), ("restart", restart),
-             ("crash-under-load", crash_under_load),
+             ("parent-child", parent_child), ("serial", serial), ("sequence", sequence), ("sequence-altered", sequence_altered), ("restart", restart),
+             ("crash-under-load", crash_under_load), ("planned-stop", planned_stop),
              ("leader-replicates", leader_replicates), ("leader-columnar", leader_columnar),
              ("leader-columnar-crash", leader_columnar_crash),
-             ("leader-failover", leader_failover), ("leader-names", leader_names),
+             ("leader-failover", leader_failover), ("leader-sequence", leader_sequence), ("leader-sequence-again", leader_sequence_again),
+             ("leader-block", leader_block), ("leader-cut-off", leader_cut_off),
+             ("leader-names", leader_names),
+             ("leader-prepared", leader_prepared), ("leader-refused", leader_refused),
              ("witness-failover", witness_failover),
              ("leader-snapshot", snapshot_catch_up), ("certified-snapshot", snapshot_catch_up),
              ("certified-columnar", certified_columnar)]

@@ -14,13 +14,13 @@
 //! Core reads the tables (and, for `VERIFY`, every visible row) and checks
 //! who may run an `ALTER` or `ACKNOWLEDGE`; this decides what it means.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use rasterizeddb_core::core::ledger_hooks::{LedgerReply, LedgerRequest};
+use rasterizeddb_core::core::ledger_hooks::{Chained, LedgerReply, LedgerRequest};
 use rasterizeddb_core::core::row::schema::SpecialTable;
 
 use super::store::{self, Item, OP_DELETE, OP_EVENT, OP_INSERT, OP_POLICY, OP_UPDATE};
-use super::{LedgerGuard, anchor, clauses, clock, policy};
+use super::{LedgerGuard, anchor, clauses, clock, empty_since, policy};
 
 /// Words, with quoted strings kept whole: `'…'` stays one word starting
 /// with `'`, its closing quote dropped and `''` unescaped.
@@ -87,6 +87,7 @@ pub fn run(g: &LedgerGuard, store_key: &str, req: LedgerRequest<'_>) -> Result<L
             if reason.trim().is_empty() {
                 return Err("42601: ACKNOWLEDGE LEDGER ROLLBACK needs a reason".to_string());
             }
+            note_sinks(g, store_key, &req);
             let lines = anchor::acknowledge_rollback(store_key, &reason, req.role)?;
             Ok(LedgerReply { lines, records: Vec::new(), inserts: Vec::new() })
         }
@@ -94,42 +95,107 @@ pub fn run(g: &LedgerGuard, store_key: &str, req: LedgerRequest<'_>) -> Result<L
     }
 }
 
+/// Adds the sinks every ledger table of the database names to its store's.
+/// They reached the store's list only as rows were written, so after a
+/// restart a statement knew none of them until a new row committed, and a
+/// chain that other tables anchor read as having no anchors.
+///
+/// Returned: what of the tables the statement is not about
+/// ([`LedgerRequest::others`]) is left out, and why.
+fn note_sinks(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Vec<String> {
+    let (mut unapproved, mut unread) = (0, 0);
+    let named = req.tables.iter().map(|(table, _)| (*table, false));
+    for (table, other) in named.chain(req.others.iter().map(|table| (*table, true))) {
+        match g.policy(table) {
+            Ok(policy) => {
+                let sinks = crate::server_names::sinks(&policy);
+                anchor::add_sinks(store_key, &sinks);
+                if other {
+                    unapproved += policy.anchors.len() - sinks.len();
+                }
+            }
+            Err(e) => {
+                log::error!("ledger {store_key}: the policy of {}: {e}", table.name);
+                unread += usize::from(other);
+            }
+        }
+    }
+    let mut left = Vec::new();
+    if unapproved > 0 {
+        left.push(format!(
+            "{unapproved} anchor(s) other tables name are not written: the operator of this server has not approved them"
+        ));
+    }
+    if unread > 0 {
+        left.push(format!("the policy of {unread} other table(s) could not be read: an anchor it names is not listed"));
+    }
+    left
+}
+
+/// The rows were read before this, all at one moment, and the chain is judged
+/// as of that moment: an entry of a transaction not over by then is passed
+/// over. One that was has its entry in the chain read here, since an entry is
+/// chained before its commit.
 fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<LedgerReply, String> {
     let chain = store::chain(store_key)?;
-    let read = chain.lock().reread()?;
+    // The anchors before the chain (`anchor::read_sinks`).
+    let left = note_sinks(g, store_key, req);
+    let sinks = anchor::read_sinks(store_key);
+    let (read, changed) = {
+        let c = chain.lock();
+        let read = c.reread()?;
+        let changed = c.not_as_written(&read, store::does_another_write());
+        (read, changed)
+    };
     let mut lines = Vec::new();
-    match &read.broken {
-        Some((seq, why)) => lines.push(format!("TAMPERED  chain: {why} (first bad entry {seq})")),
-        None => lines.push(format!(
+    match (&read.broken, changed) {
+        (Some((seq, why)), _) => lines.push(format!("TAMPERED  chain: {why} (first bad entry {seq})")),
+        (None, Some(why)) => lines.push(format!("TAMPERED  chain: {why}")),
+        (None, None) => lines.push(format!(
             "OK        chain: {} entries, head {}",
             read.entries.len(),
             read.entries.last().map_or_else(|| "(empty)".to_string(), |e| store::hex(&e.hash))
         )),
     }
-    // Every verified table's own sinks: they reached the store's list only
-    // as rows were written, so after a restart VERIFY checked none of them
-    // until a new row committed, and a chain cut back while the server was
-    // down read as "no anchors".
-    for (table, _) in &req.tables {
-        if let Ok(policy) = g.policy(table) {
-            anchor::add_sinks(store_key, &crate::server_names::sinks(&policy));
-        }
-    }
-    lines.extend(anchor::verify_lines(store_key, &read));
-    for (table, rows) in &req.tables {
+    lines.extend(anchor::verify_lines(sinks, &read));
+    lines.extend(left.iter().map(|why| format!("WARNING   {why}")));
+    for (n, (table, rows)) in req.tables.iter().enumerate() {
         let policy = g.policy(table)?;
         if let Some(why) = unapproved(&policy) {
             lines.push(format!("WARNING   {}: {why}", table.name));
         }
         // Every row the chain says was inserted, and whether it was deleted.
         let mut chained: HashMap<i64, (u32, store::Hash, bool)> = HashMap::new();
+        // The rows of entries whose transaction's end cannot be read: neither
+        // right nor wrong, and said so.
+        let mut undecided: HashSet<i64> = HashSet::new();
+        let mut unread: Option<(u64, String)> = None;
+        // The transactions that did not commit, and of a versioned table
+        // every version that did.
+        let mut not_committed: BTreeSet<u64> = BTreeSet::new();
+        let mut versions: HashMap<i64, Vec<Written>> = HashMap::new();
         for e in &read.entries {
-            // An entry whose transaction aborted after it was written: its
-            // rows never committed.
-            if req.aborted.is_some_and(|aborted| aborted(e.txid)) {
+            let mut items = e.items.iter().filter(|i| i.ledger == policy.id).peekable();
+            if items.peek().is_none() {
                 continue;
             }
-            for i in e.items.iter().filter(|i| i.ledger == policy.id) {
+            match req.chained.map_or(Ok(Chained::Committed), |chained| chained(e.txid)) {
+                Ok(Chained::Committed) => {}
+                Ok(Chained::Later) => continue,
+                Ok(Chained::NotCommitted) => {
+                    not_committed.insert(e.txid);
+                    continue;
+                }
+                Err(why) => {
+                    undecided.extend(items.map(|i| i.row_ts));
+                    unread.get_or_insert((e.txid, why));
+                    continue;
+                }
+            }
+            for i in items {
+                if policy.versioned && matches!(i.op, OP_INSERT | OP_UPDATE) {
+                    versions.entry(i.row_ts).or_default().push((e.txid, i.width, i.leaf));
+                }
                 match i.op {
                     OP_INSERT => {
                         chained.insert(i.row_ts, (i.width, i.leaf, false));
@@ -173,23 +239,86 @@ fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<L
                 problems.push(format!("row stamped {ts} appears more than once: a copy written past the guard"));
                 continue;
             }
+            if undecided.contains(ts) {
+                continue;
+            }
             let refs: Vec<(u32, &[u8])> = cells.iter().map(|(o, b)| (*o, b.as_slice())).collect();
             match chained.get(ts) {
                 None => problems.push(format!("row stamped {ts} is not in the chain: written past the guard")),
                 Some((_, _, true)) => problems.push(format!("row stamped {ts} was deleted in the chain but is present")),
                 Some((width, leaf, false)) => {
-                    if store::leaf_upto(policy.id, *ts, *width, &refs) == *leaf {
-                        matched += 1;
-                    } else {
+                    if store::leaf_upto(policy.id, *ts, *width, &refs) != *leaf {
                         problems.push(format!("row stamped {ts} differs from what was committed"));
+                    } else if !empty_since(table, *width, &refs) {
+                        problems.push(format!("row stamped {ts} has a value in a column added after it was committed"));
+                    } else {
+                        matched += 1;
                     }
                 }
             }
         }
         for (ts, (_, _, deleted)) in &chained {
-            if !deleted && !seen.contains(ts) {
+            if !deleted && !seen.contains(ts) && !undecided.contains(ts) {
                 problems.push(format!("row stamped {ts} is missing, and the chain records no deletion of it"));
             }
+        }
+        // The versions the table keeps: each one there is one that was
+        // committed, and no two are the same one. The current ones are
+        // checked above.
+        if policy.versioned {
+            let deleted: HashSet<i64> = chained.iter().filter(|(_, (_, _, deleted))| *deleted).map(|(ts, _)| *ts).collect();
+            let mut on_disk: HashMap<i64, Vec<(u64, &[(u32, store::Hash)])>> = HashMap::new();
+            for (ts, xmin, leaves) in req.retired.get(n).into_iter().flatten() {
+                on_disk.entry(*ts).or_default().push((*xmin, leaves));
+            }
+            for (ts, chained) in &mut versions {
+                // The newest is the current one, or said to be missing.
+                if seen.contains(ts) || !deleted.contains(ts) {
+                    chained.pop();
+                }
+            }
+            let mut gone = 0;
+            for ts in versions.keys().chain(on_disk.keys().filter(|ts| !versions.contains_key(ts))) {
+                if undecided.contains(ts) {
+                    continue;
+                }
+                let chained = versions.get(ts).map_or(&[][..], Vec::as_slice);
+                let there = on_disk.get(ts).map_or(&[][..], Vec::as_slice);
+                let strange = there.len() - pair(chained, there).iter().filter(|found| **found).count();
+                for _ in 0..strange {
+                    problems.push(format!("an earlier version of the row stamped {ts} is not one that was committed, or a copy of one"));
+                }
+                gone += chained.len().saturating_sub(there.len());
+            }
+            if gone > 0 {
+                lines.push(format!(
+                    "WARNING   {}: {gone} earlier version(s) of rows in the chain are not on disk: removed, or dropped by an \
+                     ALTER TABLE … ADD COLUMN of a server before 1.2.10",
+                    table.name
+                ));
+            }
+        }
+        // What stands between such an entry and "missing" is this database's
+        // own record of how the transaction ended: said, so that it can be
+        // held against what is known of crashes and restores.
+        if !not_committed.is_empty() {
+            let some: Vec<String> = not_committed.iter().take(20).map(u64::to_string).collect();
+            lines.push(format!(
+                "WARNING   {}: {} transaction(s) in the chain did not commit, by this database's record of them, and their rows \
+                 were not looked for (a crash or a failed commit leaves such an entry, and so does a restore to a point before \
+                 it): {}{}",
+                table.name,
+                not_committed.len(),
+                some.join(", "),
+                if not_committed.len() > some.len() { ", …" } else { "" }
+            ));
+        }
+        if let Some((tx, why)) = unread {
+            lines.push(format!(
+                "UNKNOWN   {}: {} row(s) in the chain not checked: how transaction {tx} ended could not be read: {why}",
+                table.name,
+                undecided.len()
+            ));
         }
         if problems.is_empty() {
             lines.push(format!("OK        {}: {matched} row(s) match the chain", table.name));
@@ -205,6 +334,38 @@ fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<L
         }
     }
     Ok(LedgerReply { lines, records: Vec::new(), inserts: Vec::new() })
+}
+
+/// A version as the chain has it: its entry's transaction, its width and leaf.
+type Written = (u64, u32, store::Hash);
+
+/// For each version on disk (its writer, and the leaves it may have been
+/// chained with, narrowest first) whether it is one of `chained`, each of
+/// which is found once. A version has to be one of its writer's, if that is
+/// a transaction with an entry here: two whose contents were exchanged told a
+/// history that never was. A savepoint has an id of its own, and its rows are
+/// in the entry of its transaction: any entry left does for them, so two of
+/// those exchanged are not told.
+fn pair(chained: &[Written], versions: &[(u64, &[(u32, store::Hash)])]) -> Vec<bool> {
+    let writers: HashSet<u64> = chained.iter().map(|(tx, _, _)| *tx).collect();
+    let mut left: HashMap<Written, usize> = HashMap::new();
+    for written in chained {
+        *left.entry(*written).or_default() += 1;
+    }
+    let mut found = vec![false; versions.len()];
+    let take = |n: &mut usize| *n > 0 && { *n -= 1; true };
+    for (n, (xmin, leaves)) in versions.iter().enumerate().filter(|(_, (xmin, _))| writers.contains(xmin)) {
+        // The widest first: a wider one is of fewer versions.
+        found[n] = leaves.iter().rev().any(|(width, leaf)| left.get_mut(&(*xmin, *width, *leaf)).is_some_and(take));
+    }
+    let mut rest: HashMap<(u32, store::Hash), usize> = HashMap::new();
+    for ((_, width, leaf), n) in left {
+        *rest.entry((width, leaf)).or_default() += n;
+    }
+    for (n, (_, leaves)) in versions.iter().enumerate().filter(|(_, (xmin, _))| !writers.contains(xmin)) {
+        found[n] = leaves.iter().rev().any(|leaf| rest.get_mut(leaf).is_some_and(take));
+    }
+    found
 }
 
 /// What of `policy` is left alone because the operator has not approved it
@@ -262,6 +423,10 @@ fn receipt(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>, ts: i64) -
         return Err(format!("42704: no row of \"{}\" stamped {ts} is in the chain", table.name));
     };
     let entry = &read.entries[at];
+    note_sinks(g, store_key, req);
+    if let Some(last) = read.entries.last() {
+        anchor::note_held(store_key, last.seq, &last.hash);
+    }
     let anchored = anchor::anchored_seq(store_key).unwrap_or(0);
     let end = if anchored as usize > at { (anchored as usize).min(read.entries.len()) } else { read.entries.len() };
     let mut lines = vec![
@@ -336,19 +501,30 @@ fn history(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<
     let ts: i64 = req.sql.split_whitespace().nth(4).and_then(|x| x.trim_end_matches(';').parse().ok()).ok_or("42601: SHOW LEDGER HISTORY <table> <row stamp>")?;
     let chain = store::chain(store_key)?;
     let read = chain.lock().reread()?;
-    let chained: Vec<(u32, store::Hash)> = read
+    let chained: Vec<Written> = read
         .entries
         .iter()
-        .flat_map(|e| e.items.iter())
-        .filter(|i| i.ledger == policy.id && i.row_ts == ts && (i.op == OP_INSERT || i.op == OP_UPDATE))
-        .map(|i| (i.width, i.leaf))
+        .flat_map(|e| e.items.iter().map(|i| (e.txid, i)))
+        .filter(|(_, i)| i.ledger == policy.id && i.row_ts == ts && (i.op == OP_INSERT || i.op == OP_UPDATE))
+        .map(|(tx, i)| (tx, i.width, i.leaf))
         .collect();
+    let widths: BTreeSet<u32> = chained.iter().map(|(_, width, _)| *width).collect();
+    let leaves: Vec<Vec<(u32, store::Hash)>> = req
+        .versions
+        .iter()
+        .map(|(_, _, cells)| {
+            let refs: Vec<(u32, &[u8])> = cells.iter().map(|(o, b)| (*o, b.as_slice())).collect();
+            let of = widths.iter().filter(|width| empty_since(table, **width, &refs));
+            of.map(|width| (*width, store::leaf_upto(policy.id, ts, *width, &refs))).collect()
+        })
+        .collect();
+    let there: Vec<(u64, &[(u32, store::Hash)])> =
+        req.versions.iter().zip(&leaves).map(|((xmin, _, _), leaves)| (*xmin, leaves.as_slice())).collect();
+    let found = pair(&chained, &there);
     let names: std::collections::HashMap<u32, (&str, &rasterizeddb_core::core::db_type::DbType)> =
         table.fields.iter().map(|f| (f.write_order as u32, (f.name.as_str(), &f.db_type))).collect();
     let mut lines = Vec::new();
     for (n, (xmin, xmax, cells)) in req.versions.iter().enumerate() {
-        let refs: Vec<(u32, &[u8])> = cells.iter().map(|(o, b)| (*o, b.as_slice())).collect();
-        let ok = chained.iter().any(|(w, leaf)| store::leaf_upto(policy.id, ts, *w, &refs) == *leaf);
         let values: Vec<String> = cells
             .iter()
             .filter(|(o, _)| names.get(o).is_some_and(|(n, _)| !n.starts_with("__")))
@@ -360,7 +536,7 @@ fn history(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<
         lines.push(format!(
             "v{} {} xmin {xmin}{} {}",
             n + 1,
-            if ok { "chained  " } else { "UNCHAINED" },
+            if found[n] { "chained  " } else { "UNCHAINED" },
             if *xmax == 0 { String::new() } else { format!(" xmax {xmax}") },
             values.join(" ")
         ));
@@ -400,7 +576,9 @@ fn show(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<Led
     if store::same_device(store_key) == Some(true) {
         lines.push("WARNING: the chain is on the same device as the data".to_string());
     }
-    lines.extend(anchor::show_lines(store_key));
+    let left = note_sinks(g, store_key, req);
+    lines.extend(anchor::show_lines(store_key, seq, &head));
+    lines.extend(left.iter().map(|why| format!("WARNING: {why}")));
     #[cfg(feature = "vault")]
     lines.extend(crate::columns::show_lines(store_key));
     for (table, _) in &req.tables {

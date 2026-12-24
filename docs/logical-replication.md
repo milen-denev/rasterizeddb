@@ -144,6 +144,11 @@ before stamping it (an update already does). In a database that has a slot:
   seen both in the copy and in the stream, so apply changes idempotently
   (by key). `SET TRANSACTION SNAPSHOT '…'` (Debezium's table copy) is
   accepted and takes the transaction's own snapshot, with the same overlap.
+- **Creating a slot waits for the transactions that have written**, as
+  PostgreSQL does: until each is over, prepared ones included. What they
+  wrote is in the tables then, and not in the stream. The wait ends with a
+  cancel, `statement_timeout` or `lock_timeout`, and leaves no slot. A
+  block that has written cannot create one itself (`25001`).
 - `TRUNCATE` and schema changes are not streamed. A table's `Relation`
   message is sent again when its columns or its name change, before the
   first row that is so, also within one transaction.

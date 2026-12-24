@@ -254,3 +254,155 @@ async fn an_upsert_travels_with_its_conflict_clause() {
         );
     }
 }
+
+/// One node of the rolling restart: on disk, strict, on a majority.
+async fn restartable(dir: &std::path::Path, id: usize, ports: [u16; 3], socket: std::net::TcpListener) -> Arc<Database> {
+    super::test_support::init_globals();
+    let db = Arc::new(
+        Database::try_new_named(&dir.to_string_lossy(), false, "strict_disk")
+            .await
+            .expect("the database should open"),
+    );
+    // Before replication starts, so that no node ships its own.
+    if db.relation("strict_t").is_none() {
+        let r = run(&db, "CREATE TABLE strict_t (id INTEGER, v VARCHAR)").await;
+        assert_ne!(r.first(), Some(&3), "{}", String::from_utf8_lossy(&r[1..]));
+    }
+    let peers = (0..3)
+        .filter(|&other| other != id)
+        .map(|other| PeerConfig::new(format!("n{other}"), format!("127.0.0.1:{}", ports[other])))
+        .collect();
+    let config = ReplicationConfig {
+        node_id: id as u64 + 1,
+        listen_port: ports[id],
+        listen_addr: "127.0.0.1".to_string(),
+        sync_mode: SyncMode::Majority,
+        strict: true,
+        ack_timeout: Duration::from_millis(1500),
+        connect_timeout: Duration::from_secs(2),
+        reconnect_base: Duration::from_millis(25),
+        reconnect_max: Duration::from_millis(200),
+        batch_linger: Duration::from_micros(200),
+        peers,
+        ..Default::default()
+    };
+    db.replication.set_config(config).unwrap();
+    db.replication.serve_on(socket);
+    Database::start_replication(db.clone()).unwrap();
+    db
+}
+
+/// Inserts `id`, again while the node refuses writes, for at most 20 s. A
+/// shortfall (08007) stands on the node, so it counts as written.
+async fn write_until_taken(db: &Arc<Database>, id: u64) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let r = run(db, &format!("INSERT INTO strict_t (id, v) VALUES ({id}, 'x')")).await;
+        if r.first() != Some(&3) {
+            return;
+        }
+        let message = String::from_utf8_lossy(&r[1..]).to_string();
+        match crate::pgwire::sqlstate_for(&message) {
+            "08007" => return,
+            "25006" => {}
+            code => panic!("row {id}: {code} {message}"),
+        }
+        assert!(std::time::Instant::now() < deadline, "row {id} is refused for good: {message}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Three strict nodes restarted one after the other while the others take
+/// writes: each takes writes again, and all end with the same rows. The
+/// table has no key, so a transaction applied twice shows as a row too many.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn strict_nodes_restarted_in_turn_take_writes_again_and_hold_the_same_rows() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let mut sockets = Vec::new();
+    let mut ports = [0u16; 3];
+    for port in &mut ports {
+        let (socket, bound) = listener();
+        *port = bound;
+        sockets.push(socket);
+    }
+    let mut nodes: Vec<Option<Arc<Database>>> = Vec::new();
+    for (id, socket) in sockets.into_iter().enumerate() {
+        nodes.push(Some(restartable(dirs[id].path(), id, ports, socket).await));
+    }
+    let next = std::sync::Arc::new(AtomicU64::new(1));
+    for db in nodes.iter().flatten() {
+        write_until_taken(db, next.fetch_add(1, Ordering::Relaxed)).await;
+    }
+
+    for down in 0..3 {
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let mut writers = Vec::new();
+        for (id, db) in nodes.iter().enumerate() {
+            let Some(db) = db.clone().filter(|_| id != down) else { continue };
+            let (next, done) = (next.clone(), done.clone());
+            writers.push(tokio::spawn(async move {
+                while !done.load(Ordering::Relaxed) {
+                    write_until_taken(&db, next.fetch_add(1, Ordering::Relaxed)).await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // The node stops: nothing reaches it, and what it was applying ends.
+        let name = format!("n{down}");
+        for db in nodes.iter().enumerate().filter(|(id, _)| *id != down).filter_map(|(_, db)| db.as_ref()) {
+            db.replication.peer(&name).expect("the peer").set_paused(true);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let stopped = nodes[down].take().expect("the node runs");
+        for peer in stopped.replication.peers() {
+            peer.stop();
+        }
+        stopped.replication.set_active(false);
+        stopped.replication.flush();
+        drop(stopped);
+        crate::core::wal::remove_for(&dirs[down].path().to_string_lossy());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // And comes back, while the others go on writing.
+        let (socket, port) = listener();
+        ports[down] = port;
+        let back = restartable(dirs[down].path(), down, ports, socket).await;
+        for db in nodes.iter().flatten() {
+            let link = db.replication.peer(&name).expect("the peer");
+            link.set_address(format!("127.0.0.1:{port}"));
+            link.set_paused(false);
+        }
+        write_until_taken(&back, next.fetch_add(1, Ordering::Relaxed)).await;
+        nodes[down] = Some(back);
+        done.store(true, Ordering::Relaxed);
+        for writer in writers {
+            writer.await.expect("the writes went on");
+        }
+    }
+
+    for db in nodes.iter().flatten() {
+        write_until_taken(db, next.fetch_add(1, Ordering::Relaxed)).await;
+    }
+    let written = next.load(Ordering::Relaxed) - 1;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    for (id, db) in nodes.iter().enumerate() {
+        let db = db.as_ref().expect("every node runs");
+        loop {
+            let held = count(db).await;
+            if held == written {
+                break;
+            }
+            assert!(held < written, "node {id} holds {held} rows of {written}: one was applied twice");
+            assert!(std::time::Instant::now() < deadline, "node {id} holds {held} rows of {written}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let r = run(db, "SELECT DISTINCT id FROM strict_t").await;
+        assert_eq!(r.first(), Some(&2), "{}", String::from_utf8_lossy(&r[1..]));
+        let distinct = crate::core::row::row::vec_into_rows(&r[1..]).unwrap().len() as u64;
+        assert_eq!(distinct, written, "node {id}");
+    }
+}

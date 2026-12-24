@@ -9,6 +9,8 @@
 //! `[{"a":1},{"b":2}]` (keys first) and concurrent writers adding keys lose
 //! no document.
 
+#![recursion_limit = "256"]
+
 use std::time::Duration;
 
 use rasterizeddb_core::{

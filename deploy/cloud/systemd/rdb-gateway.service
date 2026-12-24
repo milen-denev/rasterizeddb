@@ -14,7 +14,10 @@ User=rasterizeddb
 Group=rasterizeddb
 EnvironmentFile=/etc/rasterizeddb/gateway.env
 ExecStart=/usr/local/lib/rasterizeddb-cloud/gateway.sh
-Restart=on-failure
+# Always: at an update the service passes to a new process. Should that one
+# end while the old one still finishes its sessions, the unit ends with the old
+# one's clean exit, which on-failure would leave stopped. A stop stays a stop.
+Restart=always
 RestartSec=2
 # An update hands over to the new binary on SIGUSR2 (docs/gateway.md):
 # the old process names its successor as the unit's main process, and
@@ -22,9 +25,10 @@ RestartSec=2
 NotifyAccess=main
 RuntimeDirectory=rdb-gateway
 RuntimeDirectoryMode=0700
-# A stop lets sessions finish and the log reach its last checkpoint.
+# A stop lets sessions finish (drain_secs, 30) and closes the configuration
+# store. Keep this above drain_secs by 30 when you raise that.
 KillSignal=SIGTERM
-TimeoutStopSec=40
+TimeoutStopSec=60
 LimitNOFILE=1048576
 UMask=0077
 

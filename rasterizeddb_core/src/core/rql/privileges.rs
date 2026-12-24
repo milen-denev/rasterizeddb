@@ -823,6 +823,30 @@ const NOT_CATALOGUES: &[&str] = &[
 /// relations, written into its translated statements, not a catalogue.
 const FRONT_END_TEMP_PREFIX: &str = "__rdb_tmp_";
 
+/// The prefix of the tables SQL Server's `##t` are kept in, which every
+/// session reads and writes there (`mssql::conn`, `temp_name`).
+const SHARED_TEMP_PREFIX: &str = "__rdb_tmp_tds_global_";
+
+/// Whether `name` is a relation the engine keeps for itself, whose rights no
+/// statement is asked for: its catalogues, which a client's text may not name
+/// at all ([`catalog_refusal`]) and a rewrite reads for it; the relations a
+/// statement materialises, a CTE's and a catalogue view's, whose sources were
+/// asked for; and SQL Server's `##t`, which are every session's.
+///
+/// Every other relation has an owner and is asked for as one, whatever its
+/// name begins with: a role's own `__t` was open to every other, and so was
+/// a session's temporary table to one that knew its name.
+pub fn engine_relation(rows: &[AclRow], name: &str) -> bool {
+    use crate::core::rql::{catalog_views, cte};
+    if name.starts_with("__rdb_") {
+        return is_protected_catalog(name) || name.starts_with(SHARED_TEMP_PREFIX);
+    }
+    // One of these with an owner is a table a client gave such a name.
+    (name.starts_with(cte::TEMP_TABLE_PREFIX) || name.starts_with(catalog_views::TEMP_PREFIX))
+        && !name.starts_with(cte::SESSION_TABLE_PREFIX)
+        && owner_of(rows, name).is_none()
+}
+
 /// The projection of `rdb_roles` a client may read, as PostgreSQL's
 /// `pg_roles` is readable: every column but the verifier.
 pub const ROLE_CATALOG_MASK: &str = "SELECT name, can_login, is_superuser FROM rdb_roles";
@@ -1141,7 +1165,8 @@ pub(super) fn run(
     }
     // A spawned task does not inherit the caller's task-local scopes, so the
     // ones that keep a write on this node (statement replication's
-    // local-only, certified replication's uncaptured) are taken along.
+    // local-only, certified replication's uncaptured) are taken along, and
+    // whose session it is (`statement_clock::as_the_session`).
     let local_only = crate::replication::Replication::is_local_only();
     #[cfg(feature = "sharding_raft")]
     let uncaptured = crate::core::shard::certified::is_uncaptured();
@@ -1171,7 +1196,9 @@ pub(super) fn run(
                 } else {
                     Box::pin(work)
                 };
-                tokio::spawn(work).await.map_err(|e| format!("the privilege catalogue statement did not finish: {e}"))?
+                tokio::spawn(crate::core::statement_clock::as_the_session(work))
+                    .await
+                    .map_err(|e| format!("the privilege catalogue statement did not finish: {e}"))?
             }
         };
         if response.first() == Some(&3) {
@@ -1448,12 +1475,12 @@ pub async fn rename_column(database: &Arc<Database>, relation: &str, from: &str,
 const UPGRADE_MARKER: &str = "@upgrade:r0";
 
 /// The relations a client names and owners are kept for: tables, views and
-/// sequences, not the engine's own (`__…`) nor the role catalogue.
+/// sequences, not the engine's own nor the role catalogue.
 async fn owned_relation_names(database: &Arc<Database>) -> Vec<String> {
     let mut names: Vec<String> = database
         .relation_names()
         .into_iter()
-        .filter(|n| !n.starts_with("__") && n != crate::auth::ROLE_TABLE)
+        .filter(|n| !crate::core::rql::catalog_views::is_internal(n))
         .collect();
     names.extend(crate::core::rql::views::load(database, None, None).await.unwrap_or_default().into_iter().map(|v| v.name));
     names.extend(
@@ -1579,10 +1606,16 @@ pub async fn assign_owners(database: &Arc<Database>, owner: &str) -> Result<usiz
     let rows = load(database, None).await?;
     let legacy = !rows.iter().any(|r| r.relation == UPGRADE_MARKER);
     let mut assigned = 0usize;
+    let of_columns = crate::core::rql::sequence_catalog::implicit_sequences(database);
     for name in owned_relation_names(database).await {
         if owner_of(&rows, &name).is_some() {
             continue;
         }
+        // A sequence `ADD COLUMN … SERIAL` made is its table's owner's: the
+        // database's, whoever else has the table could not call it.
+        let owner = crate::core::rql::sequence_catalog::named_for(&of_columns, &name)
+            .and_then(|table| owner_of(&rows, table))
+            .unwrap_or(owner);
         let row = AclRow {
             relation: name.clone(),
             grantee: owner.to_string(),
@@ -1690,9 +1723,25 @@ pub fn has_admin_option(rows: &[AclRow], actor: &str, role: &str) -> bool {
     rows.iter().any(|r| r.privilege == "MEMBER" && r.grantable && r.relation == relation && mine.contains(&r.grantee))
 }
 
+/// The name `rows` hold `relation`'s rights under: its own or, for one made
+/// by 1.2.9 or older with its punctuation as written and asked for with
+/// stand-ins (a sequence is), that one (`sql_scan::once_stored`). Its own
+/// whenever it has an owner: two relations are never each other's.
+pub fn held_name<'n>(rows: &[AclRow], relation: &'n str) -> std::borrow::Cow<'n, str> {
+    let owned = |name: &str| rows.iter().any(|r| r.privilege == "OWNER" && r.relation == name);
+    if relation.contains("_0x") && !owned(relation) {
+        let once = crate::core::sql_scan::once_stored(relation);
+        if once != relation && owned(&once) {
+            return once;
+        }
+    }
+    std::borrow::Cow::Borrowed(relation)
+}
+
 /// `relation`'s owner, `None` for one created before owners were recorded.
 pub fn owner_of<'a>(rows: &'a [AclRow], relation: &str) -> Option<&'a str> {
-    rows.iter().find(|r| r.privilege == "OWNER" && r.relation == relation).map(|r| r.grantee.as_str())
+    let relation = held_name(rows, relation);
+    rows.iter().find(|r| r.privilege == "OWNER" && r.relation == *relation).map(|r| r.grantee.as_str())
 }
 
 /// [`owner_of`], and for the schema while no `ALTER SCHEMA … OWNER TO` gave
@@ -1726,9 +1775,22 @@ pub fn allows(rows: &[AclRow], role: &str, relation: &str, privilege: &str) -> b
     if acting.iter().any(|r| r == owner) {
         return true;
     }
+    granted_to(rows, &acting, relation, privilege)
+}
+
+/// Whether `privilege` on `relation` was granted to `role`, one it is a
+/// member of or PUBLIC, whether it has an owner here or not: a column's
+/// sequence is its table's (`sequence_catalog::allowed`).
+pub fn granted(rows: &[AclRow], role: &str, relation: &str, privilege: &str) -> bool {
+    granted_to(rows, &roles_of(rows, role), relation, privilege)
+}
+
+fn granted_to(rows: &[AclRow], acting: &[String], relation: &str, privilege: &str) -> bool {
+    // Granted under the name the owner's row has, or since under this one.
+    let held = held_name(rows, relation);
     rows.iter().any(|r| {
-        r.relation == relation
-            && r.privilege == privilege
+        r.privilege == privilege
+            && (r.relation == relation || r.relation == *held)
             && (r.grantee == "public" || acting.iter().any(|a| *a == r.grantee))
     })
 }
@@ -1755,6 +1817,35 @@ pub fn may_grant(rows: &[AclRow], role: &str, relation: &str, privilege: &str) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_engines_own_relations_are_not_asked_for() {
+        let owned = |name: &str| AclRow {
+            relation: name.to_string(),
+            grantee: "a".to_string(),
+            privilege: "OWNER".to_string(),
+            grantor: "a".to_string(),
+            grantable: false,
+        };
+        let rows = [owned("__cat_mine"), owned("__t")];
+        for name in ["__rdb_views", "__rdb_acl", "__rdb_rollup_1_2", "__cte_x_0_ab", "__cat_tables_1f", "__rdb_tmp_tds_global_t"] {
+            assert!(engine_relation(&rows, name), "{name}");
+        }
+        for name in [
+            "__t",
+            "__unowned",
+            "__cat_mine",
+            "__cte_tmp_00000000000000a1_t",
+            "__rdb_tmp_mysql_1_2_t",
+            "__rdb_js",
+            "__json_t_doc_1",
+            "__txd_1",
+            "rdb_roles",
+            "t",
+        ] {
+            assert!(!engine_relation(&rows, name), "{name}");
+        }
+    }
 
     #[test]
     fn a_search_call_written_by_hand_is_found() {
@@ -1900,6 +1991,19 @@ mod tests {
         assert!(allows(&rows, "bob", "u", "INSERT"));
         // Unowned: nobody's but a superuser's (fails closed).
         assert!(!allows(&rows, "bob", "legacy", "DELETE"));
+        // An older release's name is found by its stand-ins, and another
+        // relation's rights never.
+        let owner = |relation: &str, grantee: &str| AclRow {
+            relation: relation.to_string(),
+            grantee: grantee.to_string(),
+            privilege: "OWNER".to_string(),
+            grantor: "o".to_string(),
+            grantable: false,
+        };
+        let named = vec![owner("s-1", "o"), owner("t_0x31_", "bob"), owner("t1", "o")];
+        assert_eq!(owner_of(&named, "s_0x2d_1"), Some("o"));
+        assert_eq!((owner_of(&named, "t1"), owner_of(&named, "t_0x31_")), (Some("o"), Some("bob")));
+        assert!(!allows(&named, "bob", "t1", "SELECT"));
         assert!(!may_grant(&rows, "bob", "legacy", "SELECT"));
         assert!(!may_grant(&rows, "alice", "t", "SELECT"));
     }

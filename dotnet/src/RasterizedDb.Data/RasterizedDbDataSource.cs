@@ -137,10 +137,13 @@ public sealed class RasterizedDbDataSource : DbDataSource
 
     /// <summary>
     /// Runs <paramref name="body"/> in a transaction: commits when it returns, rolls back when it
-    /// throws, and after a serialization failure or a deadlock (<see cref="DbException.IsTransient"/>)
+    /// throws, and after a failure that certainly left nothing of it (a serialization failure, a deadlock,
+    /// a connection lost before the COMMIT was sent: <see cref="RasterizedDbException.IsSafeToRetry"/>)
     /// runs it again in a new transaction, up to <paramref name="retries"/> times. The body may therefore
     /// run more than once: keep what it does outside the database to after it returns. A COMMIT whose
-    /// connection failed is never retried: whether it committed is unknown.
+    /// connection failed is never retried: whether it committed is unknown. Nor is anything that took
+    /// its whole timeout, nor a failure of a statement that the body ran on another connection, or on a
+    /// data source: what the body did there before is not undone with this transaction.
     /// </summary>
     public async Task<T> ExecuteInTransactionAsync<T>(
         Func<RasterizedDbConnection, RasterizedDbTransaction, CancellationToken, Task<T>> body,
@@ -152,30 +155,56 @@ public sealed class RasterizedDbDataSource : DbDataSource
         while (true)
         {
             RasterizedDbException failure;
-            await using (var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false))
+            await using (var connection = CreateConnection())
             {
-                var transaction = (RasterizedDbTransaction)await connection.BeginTransactionAsync(isolationLevel, cancellationToken).ConfigureAwait(false);
+                RasterizedDbTransaction? transaction = null;
                 try
                 {
+                    await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+                    transaction = (RasterizedDbTransaction)await connection.BeginTransactionAsync(isolationLevel, cancellationToken).ConfigureAwait(false);
                     var value = await body(connection, transaction, cancellationToken).ConfigureAwait(false);
                     await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
                     return value;
                 }
-                catch (RasterizedDbException e) when (e.IsTransient && attempt < retries)
+                catch (RasterizedDbException e) when (attempt < retries && RunsAgain(e, transaction is null ? null : connection))
                 {
                     failure = e;
                 }
                 finally
                 {
-                    await transaction.DisposeAsync().ConfigureAwait(false);
+                    if (transaction is not null)
+                    {
+                        await transaction.DisposeAsync().ConfigureAwait(false);
+                    }
                 }
             }
 
-            _ = failure;
             attempt++;
-            var basis = 5 << Math.Min(attempt, 6);
+            // A conflict is over in milliseconds; a server that is being replaced needs longer.
+            var basis = (failure.IsTransient ? 5 : 100) << Math.Min(attempt, 6);
             await Task.Delay(basis + Random.Shared.Next(basis + 1), cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>Whether a transaction that failed so is run again: nothing of it is left, and it did not wait in vain already.
+    /// <paramref name="begun"/> is the transaction's connection, once its block was open.</summary>
+    private static bool RunsAgain(RasterizedDbException e, RasterizedDbConnection? begun)
+    {
+        if (e.Kind == RasterizedDbErrorKind.Timeout || e.InnerException is RasterizedDbException { Kind: RasterizedDbErrorKind.Timeout })
+        {
+            return false;
+        }
+
+        if (begun is null)
+        {
+            // A connection lost at BEGIN had nothing to lose.
+            return e.IsSafeToRetry || e.Kind == RasterizedDbErrorKind.Transport;
+        }
+
+        // Of a statement on another connection it is certain only that this one statement did nothing. A
+        // failure that does not say where it was is another's (a connection that could not be opened),
+        // but for a conflict met while rows were read.
+        return e.IsSafeToRetry && (ReferenceEquals(e.On, begun) || (e.On is null && e.IsTransient));
     }
 
     public Task ExecuteInTransactionAsync(
@@ -257,7 +286,7 @@ public sealed class RasterizedDbDataSource : DbDataSource
                 if (answer.Length == 0 || answer[0] != Answer.Simple)
                 {
                     // A server before marked requests refuses the text as two statements.
-                    _describeUnsupported = true;
+                    _describeUnsupported = Connector.Away(answer, 0) is null;
                     return [];
                 }
 
@@ -294,7 +323,7 @@ public sealed class RasterizedDbDataSource : DbDataSource
     /// be closing it (it closes one idle for 30 s).
     /// </summary>
     private bool Usable(Connector connector) =>
-        !connector.Broken && !connector.InBlock && (Settings.IdleReconnectMs == 0 || connector.IdleMs < Settings.IdleReconnectMs);
+        !connector.Broken && !connector.InBlock && (Settings.IdleReconnectMs == 0 || connector.IdleMs < Settings.IdleReconnectMs) && !connector.Gone();
 
     internal async ValueTask<Connector> Rent(bool async, CancellationToken cancellation)
     {
@@ -313,7 +342,7 @@ public sealed class RasterizedDbDataSource : DbDataSource
             {
                 throw new RasterizedDbException(
                     RasterizedDbErrorKind.Timeout,
-                    $"the pool's {Settings.MaxPoolSize} connections are all in use and none was returned within the connect timeout (Maximum Pool Size)");
+                    $"the pool's {Settings.MaxPoolSize} connections are all in use and none was returned within the connect timeout (Maximum Pool Size)") { NotSent = true };
             }
         }
 

@@ -432,10 +432,13 @@ pub(super) async fn run_client_statement(
     state: &mut SessionState,
     sql: &str,
 ) -> io::Result<Result<String, String>> {
-    // What it is is read from its first word.
+    // What it is is read from its first word, and a `SELECT … INTO t` makes
+    // a table.
     let sql = crate::core::sql_scan::after_leading_comments(sql);
     let into_table = crate::core::sql_scan::select_into(sql);
-    let sql = into_table.as_deref().unwrap_or(sql);
+    let sql = crate::core::sql_scan::after_leading_comments(into_table.as_deref().unwrap_or(sql));
+    let temporary = temp_tables::of_pg_temp(database, state, sql);
+    let sql = temporary.as_deref().unwrap_or(sql);
     // As of a statement the client sends (`execute_recorded`), by its code.
     use crate::core::rql::declared_text;
     let mut refused = declared_text::refusal(database, sql);

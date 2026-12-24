@@ -16,7 +16,6 @@ const CHUNK: usize = 1 << 20;
 const FIRST_CHUNK: usize = 8 << 10;
 
 /// Versions in the order they were read.
-#[derive(Default)]
 pub(super) struct RewrittenVersions {
     /// Of each version its stamps and how many values it has, then per value
     /// its column's place in `names`, its type's in `types`, its length and
@@ -29,6 +28,13 @@ pub(super) struct RewrittenVersions {
     undecided: Vec<u64>,
     held: u64,
     room: Growth,
+}
+
+impl Default for RewrittenVersions {
+    fn default() -> Self {
+        // (A peer's schema change is written here too: it has no statement.)
+        Self { chunks: Vec::new(), names: Vec::new(), types: Vec::new(), undecided: Vec::new(), held: 0, room: Growth::in_engine() }
+    }
 }
 
 fn number<const N: usize>(bytes: &[u8], at: &mut usize) -> [u8; N] {
@@ -125,6 +131,7 @@ impl RewrittenVersions {
             crate::core::cancel::go_on()?;
             let mut at = 0;
             while at < chunk.len() {
+                crate::core::cancel::turn(crate::core::cancel::A_ROW)?;
                 let mut version = unpack(&self.names, &self.types, &chunk, &mut at);
                 match change(&mut version) {
                     Ok(()) => self.push(version)?,

@@ -54,7 +54,7 @@ use rclite::Arc;
 
 #[cfg(test)]
 use crate::core::database::DEFAULT_DATABASE_NAME;
-use crate::core::database::Database;
+use crate::core::database::{Database, opening};
 
 /// Database branches (`CREATE BRANCH`, `MERGE BRANCH`, …): `docs/branching.md`.
 #[cfg(feature = "db_branching")]
@@ -255,28 +255,43 @@ impl DatabaseCatalog {
             customer_keys::prepare(root).await?;
         }
 
+        // The descriptors are counted now and then meanwhile, not every second.
+        let opening_files = crate::core::partition::budget::opening();
+
         // Refusals come back as errors, so the server can say which database
         // would not open and exit, rather than unwinding out of here.
         let default = Database::try_new_named(location, in_memory, default_name).await?;
         databases.insert(default_name.to_string(), Entry::new(Arc::new(default)));
 
         if let Some(root) = root {
-            for name in discover_databases(root, default_name).await {
-                // A customer-controlled database whose key is not held stays
-                // closed, even where its directory still answers (a key whose
-                // removal waits for files another catalogue of this process
-                // still holds).
-                #[cfg(feature = "tde")]
-                if crate::core::tde::is_customer_controlled(std::path::Path::new(root), &name)
-                    && crate::core::tde::unlocked(std::path::Path::new(root), &name).is_none()
-                {
-                    continue;
-                }
-                let path = std::path::Path::new(root).join(&name);
-                let database = Database::try_new_named(&path.to_string_lossy(), false, &name).await?;
+            #[cfg_attr(not(feature = "tde"), allow(unused_mut))]
+            let mut names = discover_databases(root, default_name).await;
+            // A customer-controlled database whose key is not held stays
+            // closed, even where its directory still answers (a key whose
+            // removal waits for files another catalogue of this process
+            // still holds).
+            #[cfg(feature = "tde")]
+            names.retain(|name| {
+                let root = std::path::Path::new(root);
+                !crate::core::tde::is_customer_controlled(root, name) || crate::core::tde::unlocked(root, name).is_some()
+            });
+            // Several at once (`--open-parallel`), those that share a storage
+            // location in turn. The first refused, by name, is what is said.
+            let at_once = opening::open_parallel();
+            let dir = std::path::PathBuf::from(root);
+            let opened = opening::in_groups(opening::groups(&dir, names), at_once, move |name| {
+                let path = dir.join(&name);
+                // On the heap: an open is a large future, and there are many.
+                Box::pin(async move { Database::try_new_named(&path.to_string_lossy(), false, &name).await })
+            })
+            .await
+            .map_err(|(_, e)| e)?;
+            for (name, database) in opened {
                 databases.insert(name, Entry::new(Arc::new(database)));
             }
         }
+
+        drop(opening_files);
 
         // Databases from before identities get theirs, for the backups made
         // from here on. One that cannot be written is said and the server
@@ -324,6 +339,11 @@ impl DatabaseCatalog {
         catalogue.watch_keys();
         #[cfg(feature = "db_branching")]
         catalogue.sweep_branch_leftovers();
+        // Last: what the databases that are there use is known.
+        #[cfg(feature = "storage_pools")]
+        if let Some(root) = root {
+            crate::core::storage::dropped::finish_all(std::path::Path::new(root));
+        }
 
         info!(
             "Database catalogue open with {}: {}",
@@ -803,7 +823,9 @@ impl DatabaseCatalog {
             }
         }
         let tx = default.transactions.begin();
-        default.replication.note_statement(tx, &op.statement(), None);
+        // Not marked with the client's zone or front end: a peer reads its
+        // three words (`CatalogOp::parse`), an older one with no mark off.
+        crate::core::statement_clock::for_no_client(|| default.replication.note_statement(tx, &op.statement(), None));
         let family = default.commit_transaction(tx);
         if let Err(e) = default.publish_transaction(family).await {
             log::error!("{} ran, but its record did not reach the peers in time: {e}", op.statement());
@@ -1033,7 +1055,8 @@ impl DatabaseCatalog {
         // detached for a moment: as PostgreSQL does, the DROP waits up to
         // five seconds for the other sessions to leave before it refuses.
         for _ in 0..if force { 250 } else { 50 } {
-            let attached = self.databases.get(name).map(|e| e.sessions.load(Ordering::Acquire)).unwrap_or(0);
+            let (id, attached) =
+                self.databases.get(name).map(|e| (e.database.id, e.sessions.load(Ordering::Acquire))).unwrap_or((0, 0));
             if attached == 0 {
                 break;
             }
@@ -1047,6 +1070,11 @@ impl DatabaseCatalog {
                         session.terminate();
                     }
                 }
+                // The Redis port's and the broker's, which have no process id.
+                #[cfg(any(feature = "kv_cache", feature = "broker"))]
+                crate::core::listen::end_sessions_of(id);
+                #[cfg(not(any(feature = "kv_cache", feature = "broker")))]
+                let _ = id;
             }
             tokio::time::sleep(std::time::Duration::from_millis(if force { 20 } else { 100 })).await;
         }
@@ -1076,6 +1104,9 @@ impl DatabaseCatalog {
         crate::core::cdc::drop_database(database_id);
         let database = entry.database.clone();
         drop(entry);
+        // What it has on other disks, asked while its catalogue is open.
+        #[cfg(feature = "storage_pools")]
+        let leaving = crate::core::storage::dropped::Leaving::of(name, &database);
 
         // Its replication stops first: its links end, and the listener's
         // router stops serving it with the name gone from the map below.
@@ -1160,10 +1191,28 @@ impl DatabaseCatalog {
             // ntfs-3g, and the directory behind.
             #[cfg(feature = "db_branching")]
             branch::released(&path).await;
+            // Written down before the directory goes, and deleted after it:
+            // see `storage::dropped`.
+            #[cfg(feature = "storage_pools")]
+            let elsewhere = leaving.and_then(|leaving| {
+                leaving.note(std::path::Path::new(root)).unwrap_or_else(|e| {
+                    warn!("the files of dropped database \"{name}\" in its other storage locations stay there: {e}");
+                    None
+                })
+            });
             // The database is gone as far as clients are concerned, so one
             // that cannot be removed yet is a disk-space matter, not a failed
             // statement: it is set aside and removed once it can be.
             remove_eventually(&path);
+            #[cfg(feature = "storage_pools")]
+            if let Some(record) = elsewhere {
+                let data = std::path::PathBuf::from(root);
+                let finished =
+                    tokio::task::spawn_blocking(move || crate::core::storage::dropped::finish(&data, &record)).await;
+                if let Err(e) = finished {
+                    warn!("deleting the files of dropped database \"{name}\" in its other storage locations stopped: {e}");
+                }
+            }
             // Its key goes after its directory: a record without a directory
             // is swept at the next start, a directory without its record
             // could never be read or told apart.
@@ -1233,6 +1282,20 @@ pub(crate) fn beside_default(database: &Arc<Database>, name: &str) -> Option<Opt
         }
     }
     None
+}
+
+/// The open database whose directory is `root`, of whichever catalogue has it.
+#[cfg(feature = "storage_pools")]
+pub(crate) fn open_at(root: &str) -> Option<Arc<Database>> {
+    let maps: Vec<StdArc<Databases>> = {
+        let open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+        open.iter().filter_map(|(weak, _)| weak.upgrade()).collect()
+    };
+    let databases: Vec<Arc<Database>> =
+        maps.iter().flat_map(|map| map.iter().map(|e| e.database.clone()).collect::<Vec<_>>()).collect();
+    databases
+        .into_iter()
+        .find(|db| db.storage.root().is_some_and(|at| crate::core::storage::same_place(at, root)))
 }
 
 /// In a database's directory: its `CREATE` is not yet recorded for the

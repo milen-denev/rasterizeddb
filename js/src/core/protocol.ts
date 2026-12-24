@@ -299,11 +299,17 @@ function tagCount(tag: string): number | undefined {
   return m && m[1] !== 'SELECT' ? Number(m[2]) : undefined;
 }
 
+/** What an answer says of the connection it came on. */
+export interface LinkFacts {
+  /** The gateway said `rdb.refusals = exact`: its `57P03` means that nothing ran. */
+  refusalsExact: boolean;
+}
+
 /**
  * Reads a simple-query answer (after its tag byte): PostgreSQL backend
  * messages, each a kind byte, a big-endian i32 length that counts itself, and a body.
  */
-export function readSimple(a: Uint8Array, at: number, o: DecodeOptions, notices: ((n: Notice) => void) | undefined, objects = true): SimpleAnswerScan {
+export function readSimple(a: Uint8Array, at: number, o: DecodeOptions, notices: ((n: Notice) => void) | undefined, objects = true, link?: LinkFacts): SimpleAnswerScan {
   const dv = new DataView(a.buffer, a.byteOffset, a.byteLength);
   const results: SimpleResult[] = [];
   let error: RasterizedDbError | undefined;
@@ -372,8 +378,9 @@ export function readSimple(a: Uint8Array, at: number, o: DecodeOptions, notices:
       }
       case 0x45: { // E
         const f = errorFields(a, body, end);
-        const e = new RasterizedDbError('server', f.message, f.code);
-        error = error ? new RasterizedDbError('server', `${error.message}; then: ${f.message}`, error.sqlState) : e;
+        // Of a script, what came before the refused statement did run.
+        const e = RasterizedDbError.server(f.message, f.code, link?.refusalsExact && results.length === 0);
+        error = error ? new RasterizedDbError('server', `${error.message}; then: ${f.message}`, error.sqlState, { safeToRetry: false }) : e;
         current = undefined;
         break;
       }
@@ -381,6 +388,14 @@ export function readSimple(a: Uint8Array, at: number, o: DecodeOptions, notices:
         if (notices) {
           const f = errorFields(a, body, end);
           notices({ severity: f.severity, sqlState: f.code ?? '00000', message: f.message });
+        }
+        break;
+      }
+      case 0x53: { // S: ParameterStatus, two strings
+        const stop = a.indexOf(0, body);
+        if (link && stop >= 0 && stop < end && utf8(a, body, stop) === 'rdb.refusals') {
+          const close = a.indexOf(0, stop + 1);
+          link.refusalsExact = utf8(a, stop + 1, close < 0 || close > end ? end : close) === 'exact';
         }
         break;
       }

@@ -7,7 +7,7 @@
 //! front end keeps its own in, by dialect).
 
 use super::lex::{Tok, Token};
-use super::translate::MyError;
+use super::translate::{MyError, Value};
 use crate::sqlcompat::{kw, matching_paren, split_commas};
 
 pub(crate) const ROUTINE_TABLE: &str = "__rdb_routines";
@@ -29,6 +29,183 @@ pub(crate) enum ParamMode {
 pub(crate) struct Param {
     pub(crate) mode: ParamMode,
     pub(crate) name: String,
+    pub(crate) ty: VarType,
+}
+
+/// What a variable or parameter is declared, as far as it decides how a
+/// value is kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VarType {
+    /// `DECIMAL(precision, scale)`: a value takes that form.
+    Decimal {
+        precision: usize,
+        scale: usize,
+        unsigned: bool,
+    },
+    /// Another number type.
+    Number,
+    /// Anything else: a number put into it is its text.
+    Other,
+}
+
+impl VarType {
+    /// The type written at the start of `tokens`.
+    fn of(tokens: &[Token]) -> VarType {
+        match word(tokens, 0).as_str() {
+            "DECIMAL" | "DEC" | "NUMERIC" | "FIXED" => {}
+            "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "INTEGER" | "BIGINT" | "BOOL" | "BOOLEAN" | "BIT" | "FLOAT"
+            | "DOUBLE" | "REAL" | "YEAR" => return VarType::Number,
+            _ => return VarType::Other,
+        }
+        let number = |i: usize| match tokens.get(i).map(|t| &t.tok) {
+            Some(Tok::Num(n)) => n.parse::<usize>().ok(),
+            _ => None,
+        };
+        let (mut precision, mut scale) = (10, 0);
+        if tokens.get(1).is_some_and(|t| t.is_op("(")) {
+            precision = number(2).filter(|p| *p > 0).unwrap_or(10).min(65);
+            if tokens.get(3).is_some_and(|t| t.is_op(",")) {
+                scale = number(4).unwrap_or(0).min(30).min(precision);
+            }
+        }
+        let unsigned = tokens.iter().any(|t| t.is_word("UNSIGNED") || t.is_word("ZEROFILL"));
+        VarType::Decimal { precision, scale, unsigned }
+    }
+
+    /// `value` as the variable `name` of this type keeps it. `strict` is
+    /// MySQL's strict mode: a value that does not fit is an error there, and
+    /// the nearest one otherwise.
+    pub(crate) fn keep(self, name: &str, value: Value, strict: bool) -> Result<Value, MyError> {
+        let (precision, scale, unsigned) = match self {
+            VarType::Decimal { precision, scale, unsigned } => (precision, scale, unsigned),
+            // A number's text is that number: `n < 30` compares it as one.
+            VarType::Number => {
+                return Ok(match value {
+                    Value::Str(s) if read_number(s.trim()).whole => Value::number(s.trim().to_string()),
+                    other => other,
+                });
+            }
+            VarType::Other => {
+                return Ok(match value {
+                    Value::Num(n) => Value::Str(n),
+                    other => other,
+                });
+            }
+        };
+        let Some(text) = value.text() else {
+            return Ok(Value::Null);
+        };
+        let read = read_number(text.trim());
+        if strict && !read.whole {
+            return Err(MyError::new(1366, "HY000", format!("Incorrect decimal value: '{text}' for column '{name}' at row 1")));
+        }
+        let fitted = match fit(&read, precision, scale) {
+            Some(n) if unsigned && n.starts_with('-') => None,
+            other => other,
+        };
+        if let Some(n) = fitted {
+            return Ok(Value::Num(n));
+        }
+        if strict {
+            return Err(MyError::new(1264, "22003", format!("Out of range value for column '{name}' at row 1")));
+        }
+        let most = with_point(&"9".repeat(precision), scale);
+        Ok(Value::Num(match (read.negative, unsigned) {
+            (true, true) => with_point("", scale),
+            (true, false) => format!("-{most}"),
+            (false, _) => most,
+        }))
+    }
+}
+
+/// A number's text taken apart: `digits` without leading zeros, the point
+/// after the first `point` of them.
+struct ReadNumber {
+    negative: bool,
+    digits: Vec<u8>,
+    point: i64,
+    /// The text is a number and nothing else.
+    whole: bool,
+}
+
+fn read_number(text: &str) -> ReadNumber {
+    let bytes = text.as_bytes();
+    let negative = bytes.first() == Some(&b'-');
+    let mut i = usize::from(matches!(bytes.first(), Some(b'-' | b'+')));
+    let mut digits = Vec::new();
+    let mut point = 0i64;
+    let (mut seen, mut after) = (false, false);
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b'0'..=b'9' => {
+                seen = true;
+                if !after {
+                    point += 1;
+                }
+                digits.push(b);
+            }
+            b'.' if !after => after = true,
+            _ => break,
+        }
+        i += 1;
+    }
+    if seen && matches!(bytes.get(i), Some(b'e' | b'E')) {
+        let sign = usize::from(matches!(bytes.get(i + 1), Some(b'-' | b'+')));
+        let from = i + 1 + sign;
+        let to = from + bytes[from..].iter().take_while(|b| b.is_ascii_digit()).count();
+        if to > from {
+            // Past these a number is out of range or nothing.
+            let e = text[from..to].parse::<i64>().unwrap_or(i64::MAX).min(1 << 40);
+            point += if bytes[i + 1] == b'-' { -e } else { e };
+            i = to;
+        }
+    }
+    let zeros = digits.iter().take_while(|b| **b == b'0').count();
+    digits.drain(..zeros);
+    ReadNumber { negative, digits, point: point - zeros as i64, whole: seen && i == bytes.len() }
+}
+
+/// The number rounded to `scale` decimals, half away from zero as MySQL
+/// rounds a DECIMAL. `None` when it has more than `precision` digits.
+fn fit(n: &ReadNumber, precision: usize, scale: usize) -> Option<String> {
+    let kept = n.point + scale as i64;
+    let mut digits: Vec<u8> = Vec::new();
+    if !n.digits.is_empty() && kept >= 0 {
+        if kept > precision as i64 {
+            return None;
+        }
+        let kept = kept as usize;
+        digits.extend(n.digits.iter().take(kept));
+        digits.resize(kept, b'0');
+        if n.digits.get(kept).is_some_and(|d| *d >= b'5') {
+            let mut at = digits.len();
+            loop {
+                if at == 0 {
+                    digits.insert(0, b'1');
+                    break;
+                }
+                at -= 1;
+                if digits[at] != b'9' {
+                    digits[at] += 1;
+                    break;
+                }
+                digits[at] = b'0';
+            }
+        }
+        if digits.len() > precision {
+            return None;
+        }
+    }
+    let sign = if n.negative && digits.iter().any(|d| *d != b'0') { "-" } else { "" };
+    let digits: String = digits.into_iter().map(char::from).collect();
+    Some(format!("{sign}{}", with_point(&digits, scale)))
+}
+
+/// `digits` with the point before the last `scale` of them.
+fn with_point(digits: &str, scale: usize) -> String {
+    let digits = format!("{digits:0>width$}", width = scale + 1);
+    let (whole, decimals) = digits.split_at(digits.len() - scale);
+    if decimals.is_empty() { whole.to_string() } else { format!("{whole}.{decimals}") }
 }
 
 #[derive(Clone, Debug)]
@@ -73,6 +250,7 @@ pub(crate) enum S {
     },
     Declare {
         names: Vec<String>,
+        ty: VarType,
         default: Option<Vec<Token>>,
     },
     Cursor {
@@ -292,6 +470,7 @@ fn parse_definition(tokens: &[Token], mut i: usize) -> Result<ProcDef, MyError> 
         params.push(Param {
             mode,
             name: ident_lower(&part, at)?,
+            ty: VarType::of(part.get(at + 1..).unwrap_or_default()),
         });
     }
     i = close + 1;
@@ -472,8 +651,16 @@ fn to_semicolon(tokens: &[Token], i: usize) -> usize {
     tokens.len()
 }
 
+/// The deepest a body's statements stand one inside the other.
+const MAX_NESTING: u32 = 256;
+
+/// The error of a body whose statements nest too deep.
+pub(crate) fn too_deep() -> MyError {
+    MyError::new(1436, "HY000", crate::core::stack_limit::MESSAGE)
+}
+
 fn parse_stmt(tokens: &[Token], i: usize) -> Result<(S, usize), MyError> {
-    crate::core::stack_limit::must();
+    let _level = crate::core::stack_limit::inside(MAX_NESTING).map_err(|_| too_deep())?;
     // `label:` before BEGIN / WHILE / REPEAT / LOOP.
     let (label, i) = if tokens.get(i).is_some_and(|t| t.ident().is_some())
         && tokens.get(i + 1).is_some_and(|t| t.is_op(":"))
@@ -796,7 +983,8 @@ fn parse_declare(tokens: &[Token], i: usize, end: usize) -> Result<(S, usize), M
         }
     }
     let default = default_at.map(|d| tokens[d + 1..end].to_vec());
-    Ok((S::Declare { names, default }, end + 1))
+    let ty = VarType::of(tokens.get(k + 1..decl_end).unwrap_or_default());
+    Ok((S::Declare { names, ty, default }, end + 1))
 }
 
 /// Each local variable's name, where it stands for its value, as its value.
@@ -828,35 +1016,54 @@ pub(crate) fn substitute(tokens: &[Token], value_of: &dyn Fn(&str) -> Option<Tok
     out
 }
 
+/// The query of a `SELECT … INTO`, and its variables, a user's with its `@`.
+pub(crate) type SelectInto = (Vec<Token>, Vec<String>);
+
 /// `SELECT … INTO a, b [FROM …]`: the query without its INTO, and the
-/// variables.
-pub(crate) fn select_into(tokens: &[Token]) -> Option<(Vec<Token>, Vec<String>)> {
-    if !kw(tokens, 0, "SELECT") {
+/// variables; an error when they are none.
+pub(crate) fn select_into(tokens: &[Token]) -> Option<Result<SelectInto, MyError>> {
+    if !kw(tokens, 0, "SELECT") && !kw(tokens, 0, "WITH") && !tokens.first()?.is_op("(") {
         return None;
     }
-    let into = crate::sqlcompat::find_top(tokens, 1, &["INTO"])?;
+    let into = crate::sqlcompat::find_top(tokens, 0, &["INTO"])?;
+    if kw(tokens, into + 1, "OUTFILE") || kw(tokens, into + 1, "DUMPFILE") {
+        return Some(Err(MyError::unsupported("SELECT … INTO a file on the server")));
+    }
     let end = crate::sqlcompat::find_top(
         tokens,
         into,
         &[
-            "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "FOR", "UNION",
+            "FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "FOR", "LOCK", "UNION", "EXCEPT", "INTERSECT",
         ],
     )
     .unwrap_or(tokens.len());
-    let names = split_commas(&tokens[into + 1..end])
+    // Of the last SELECT of a set operation alone, whatever clauses follow it.
+    if crate::sqlcompat::find_top(tokens, into, &["UNION", "EXCEPT", "INTERSECT"]).is_some() {
+        return Some(Err(misplaced_into()));
+    }
+    let names: Option<Vec<String>> = split_commas(&tokens[into + 1..end])
         .iter()
-        .map(|p| match p.first().map(|t| &t.tok) {
-            Some(Tok::UserVar(u)) => format!("@{}", u.to_lowercase()),
-            _ => p
-                .first()
-                .and_then(|t| t.ident())
-                .unwrap_or("")
-                .to_lowercase(),
+        .map(|part| match part.as_slice() {
+            [Token { tok: Tok::UserVar(u), .. }] => Some(format!("@{}", u.to_lowercase())),
+            [name] => name.ident().map(str::to_lowercase),
+            _ => None,
         })
         .collect();
+    let Some(names) = names.filter(|n| !n.is_empty()) else {
+        return Some(Err(MyError::syntax("You have an error in your SQL syntax: INTO takes variables")));
+    };
     let mut query = tokens[..into].to_vec();
     query.extend(tokens[end..].iter().cloned());
-    Some((query, names))
+    Some(Ok((query, names)))
+}
+
+/// ER_MISPLACED_INTO.
+pub(crate) fn misplaced_into() -> MyError {
+    MyError::new(
+        3954,
+        "HY000",
+        "Misplaced INTO clause, INTO is not allowed inside subqueries, and must be placed at end of UNION clauses.",
+    )
 }
 
 #[cfg(test)]
@@ -893,6 +1100,91 @@ mod tests {
         assert!(matches!(&body[2], S::While { label: Some(l), .. } if l == "l1"));
         assert!(matches!(&body[3], S::Repeat { .. }));
         assert!(matches!(&body[4], S::Sql(_)));
+    }
+
+    #[test]
+    fn a_decimal_is_kept_as_it_is_declared() {
+        let of = |ty: &str| VarType::of(&t(ty));
+        assert_eq!(of("DECIMAL(12,2)"), VarType::Decimal { precision: 12, scale: 2, unsigned: false });
+        assert_eq!(of("numeric unsigned"), VarType::Decimal { precision: 10, scale: 0, unsigned: true });
+        assert_eq!((of("INT UNSIGNED"), of("VARCHAR(20)")), (VarType::Number, VarType::Other));
+
+        let money = of("DECIMAL(5,2)");
+        let keep = |v: &str| money.keep("c", Value::Str(v.into()), true);
+        for (given, kept) in [
+            ("100", "100.00"),
+            ("30.00", "30.00"),
+            ("0.005", "0.01"),
+            ("0.004", "0.00"),
+            ("-0.004", "0.00"),
+            ("-1.005", "-1.01"),
+            (".5", "0.50"),
+            ("1e2", "100.00"),
+            ("1.5E-1", "0.15"),
+            ("1e-999999999999999999999", "0.00"),
+            ("0e99", "0.00"),
+            ("0009.995", "10.00"),
+            ("999.99", "999.99"),
+            (" 7 ", "7.00"),
+        ] {
+            assert_eq!(keep(given).unwrap(), Value::Num(kept.into()), "{given}");
+        }
+        for past in ["1000", "999.995", "-1000", "1e400", "1e999999999999999999999"] {
+            let e = keep(past).unwrap_err();
+            assert_eq!((e.code, e.state), (1264, "22003"), "{past}");
+        }
+        for none in ["", "abc", "1x", "1.2.3", "-", "."] {
+            assert_eq!(keep(none).unwrap_err().code, 1366, "{none:?}");
+        }
+        // Outside strict mode the nearest value is kept.
+        let loose = |ty: VarType, v: &str| ty.keep("c", Value::Str(v.into()), false).unwrap();
+        assert_eq!(loose(money, "1000"), Value::Num("999.99".into()));
+        assert_eq!(loose(money, "-1000"), Value::Num("-999.99".into()));
+        assert_eq!(loose(money, "12abc"), Value::Num("12.00".into()));
+        assert_eq!(loose(of("DECIMAL(5,2) UNSIGNED"), "-3"), Value::Num("0.00".into()));
+
+        assert_eq!(money.keep("c", Value::Int(7), true).unwrap(), Value::Num("7.00".into()));
+        assert_eq!(money.keep("c", Value::Null, true).unwrap(), Value::Null);
+        assert_eq!(of("INT").keep("n", Value::Num("1.5".into()), true).unwrap(), Value::Num("1.5".into()));
+        let int = |v: &str| of("INT").keep("n", Value::Str(v.into()), true).unwrap();
+        assert_eq!((int("100"), int("100.50")), (Value::Int(100), Value::Num("100.50".into())));
+        assert_eq!(int("12x"), Value::Str("12x".into()));
+        assert_eq!(of("TEXT").keep("s", Value::Num("1.5".into()), true).unwrap(), Value::Str("1.5".into()));
+
+        // Both places a type is written.
+        let def = parse_create(&t("CREATE PROCEDURE p(amt DECIMAL(12,2), OUT o INT) BEGIN DECLARE a, b DECIMAL(6,3) DEFAULT 1; END"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(def.params[0].ty, of("DECIMAL(12,2)"));
+        assert_eq!(def.params[1].ty, VarType::Number);
+        let body = parse_body(&def.body).unwrap();
+        let S::Block { body, .. } = &body[0] else { panic!("{body:?}") };
+        assert!(
+            matches!(&body[0], S::Declare { names, ty, default: Some(_) } if names.len() == 2 && *ty == of("DECIMAL(6,3)")),
+            "{body:?}"
+        );
+    }
+
+    #[test]
+    fn a_body_nested_too_deep_is_refused() {
+        let run = || {
+            let nested = |n: usize, open: &str, close: &str| {
+                parse_body(&t(&format!("BEGIN {}SET @a = 1; {}END", open.repeat(n), close.repeat(n)))).map(|_| ())
+            };
+            for (open, close) in [
+                ("BEGIN ", "END; "),
+                ("IF 1 THEN ", "END IF; "),
+                ("CASE 1 WHEN 1 THEN ", "END CASE; "),
+                ("LOOP ", "END LOOP; "),
+                ("WHILE 1 DO ", "END WHILE; "),
+                ("BEGIN DECLARE EXIT HANDLER FOR SQLEXCEPTION ", "END; "),
+            ] {
+                assert!(nested(100, open, close).is_ok(), "{open}");
+                assert_eq!(nested(5_000, open, close).unwrap_err().code, 1436, "{open}");
+                assert!(nested(100, open, close).is_ok(), "nothing is left behind: {open}");
+            }
+        };
+        std::thread::Builder::new().stack_size(32 << 20).spawn(run).unwrap().join().unwrap();
     }
 
     #[test]
@@ -940,11 +1232,46 @@ mod tests {
             crate::sqlcompat::render_text(&out),
             "SELECT 7 AS p_id, t.p_id, p_id(1) FROM t WHERE id = 7"
         );
-        let (q, names) = select_into(&t("SELECT a, b INTO x, @y FROM t WHERE c = 1")).unwrap();
+        let (q, names) = select_into(&t("SELECT a, b INTO x, @y FROM t WHERE c = 1")).unwrap().unwrap();
         assert_eq!(
             crate::sqlcompat::render_text(&q),
             "SELECT a, b FROM t WHERE c = 1"
         );
         assert_eq!(names, ["x", "@y"]);
+
+        let read = |sql: &str| {
+            select_into(&t(sql)).map(|r| r.map(|(q, n)| (crate::sqlcompat::render_text(&q), n.join(","))).map_err(|e| e.code))
+        };
+        for (sql, query, variables) in [
+            ("SELECT a FROM t WHERE c = 1 INTO @V", "SELECT a FROM t WHERE c = 1", "@v"),
+            ("SELECT a INTO @v FROM t FOR UPDATE", "SELECT a FROM t FOR UPDATE", "@v"),
+            ("SELECT a FROM t LIMIT 1 INTO @v LOCK IN SHARE MODE", "SELECT a FROM t LIMIT 1 LOCK IN SHARE MODE", "@v"),
+            ("SELECT 1 UNION SELECT 2 INTO @v", "SELECT 1 UNION SELECT 2", "@v"),
+            ("SELECT 1 UNION SELECT a INTO @v FROM t", "SELECT 1 UNION SELECT a FROM t", "@v"),
+            (
+                "SELECT a INTO @v FROM t WHERE c = (SELECT 1 UNION SELECT 1)",
+                "SELECT a FROM t WHERE c = (SELECT 1 UNION SELECT 1)",
+                "@v",
+            ),
+            // A column of that name.
+            ("SELECT u.union INTO @v FROM u WHERE u.union = 5", "SELECT u.union FROM u WHERE u.union = 5", "@v"),
+            ("WITH c AS (SELECT 1 AS n) SELECT n INTO @v FROM c", "WITH c AS (SELECT 1 AS n) SELECT n FROM c", "@v"),
+        ] {
+            assert_eq!(read(sql), Some(Ok((query.to_string(), variables.to_string()))), "{sql}");
+        }
+        for (sql, code) in [
+            ("SELECT a INTO @v, FROM t", 1064),
+            ("SELECT a INTO FROM t", 1064),
+            ("SELECT a INTO 5 FROM t", 1064),
+            ("SELECT a INTO @v UNION SELECT 2", 3954),
+            ("SELECT a INTO @v FROM t UNION SELECT 2", 3954),
+            ("SELECT a INTO @v FROM t WHERE c = 1 EXCEPT SELECT 2", 3954),
+            ("SELECT 1 UNION SELECT a INTO @v FROM t INTERSECT SELECT 2", 3954),
+            ("SELECT a INTO OUTFILE '/tmp/x' FROM t", 1235),
+        ] {
+            assert_eq!(read(sql), Some(Err(code)), "{sql}");
+        }
+        assert_eq!(read("INSERT INTO t SELECT a FROM u"), None);
+        assert_eq!(read("SELECT (SELECT a INTO @v FROM t)"), None);
     }
 }

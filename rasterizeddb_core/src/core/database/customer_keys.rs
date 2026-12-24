@@ -125,12 +125,25 @@ impl DatabaseCatalog {
         remove_eventually(&dir);
         tde::forget(root, name);
         info!("Dropped closed customer-controlled database \"{}\"", name);
+        #[cfg(feature = "storage_pools")]
+        log::warn!(
+            "which files \"{name}\" had in additional storage locations cannot be read without its key: any there stay, \
+             for the operator to delete"
+        );
         Some(Ok(()))
     }
 
     /// Whether `name` is customer-controlled (open or closed).
     pub fn is_customer_controlled(&self, name: &str) -> bool {
         self.root.as_deref().is_some_and(|root| tde::is_customer_controlled(Path::new(root), name))
+    }
+
+    /// The customer-controlled databases that are open, by name: what a server
+    /// taking this one's place must be able to open (`tde::try_keys`,
+    /// `tde::replacement_refused`).
+    pub fn open_customer_databases(&self) -> Vec<String> {
+        let Some(root) = self.root.as_deref().map(Path::new) else { return Vec::new() };
+        self.names().into_iter().filter(|name| tde::is_customer_controlled(root, name)).collect()
     }
 
     /// `SHOW DATABASE ENCRYPTION`.

@@ -76,8 +76,9 @@ const BUILD_TOKEN_CALLERS: [(&str, &str); 5] = [
     // prefix on a filter not yet installed, and the open-time index build's
     // readiness.
     ("core/row/table.rs", "assemble"),
-    // VACUUM FULL's rebuild of the indexes it made unready.
-    ("core/row/table.rs", "compact"),
+    // VACUUM FULL's rebuild of the indexes it made unready, whole or stopped
+    // part-way: under the exclusive gate `compact_permitted` still holds.
+    ("core/row/table.rs", "rebuild_filter_and_indexes"),
     // The filter backfill.
     ("core/row/table.rs", "backfill_into"),
     // The index build.

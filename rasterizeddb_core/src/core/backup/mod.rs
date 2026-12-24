@@ -94,6 +94,7 @@ pub mod copy;
 pub mod crypt;
 pub mod manifest;
 pub mod marks;
+mod pins;
 
 #[cfg(test)]
 mod pitr_tests;
@@ -130,10 +131,7 @@ const INSTANCE_FILE: &str = "backup_instance.id";
 /// somewhere under a different name ([`RESTORED_LOCATION_PREFIX`]).
 pub const LOCATION_KEY_PREFIX: &str = "~loc-";
 
-/// What a restore into a new directory names the subdirectory a location's
-/// files are placed in. They cannot go back where they came from: that is the
-/// source's disk, still in use.
-pub const RESTORED_LOCATION_PREFIX: &str = "pool-location-";
+pub use crate::core::storage::RESTORED_LOCATION_PREFIX;
 
 /// The stream key of the storage location at `path`.
 fn location_key(path: &str) -> String {
@@ -178,6 +176,8 @@ const EXCLUDED: &[&str] = &[
     // The serving process's lock: this node's, not the data's, and on
     // Windows unreadable while held.
     crate::core::database::catalog::LOCK_FILE,
+    // How this directory's pool file was before an upgrade: not a copy's.
+    crate::core::storage::POOL_FILE_AS_READ,
     "temp.db",
     // Holds copies of what is being uploaded, one subdirectory per log.
     // Backing it up would nest a snapshot inside a snapshot; the walk below
@@ -197,6 +197,9 @@ const EXCLUDED: &[&str] = &[
     ".rdb_branch_bases",
     // A dropped database's log counters, kept for its name on this host.
     ".rdb_stream_marks",
+    // Which files of a dropped database are still to be deleted in storage
+    // locations of this host (`storage::dropped`).
+    ".rdb_dropped_files",
     // Standby copies of another server's databases: that server's backup
     // holds them, and until a promotion makes one a database here it is not
     // this one's data. Every walk that skips this list skips them.
@@ -228,7 +231,14 @@ fn excluded_file(name: &str) -> bool {
         // index is built from the rows.
         || name.ends_with(crate::core::search::lexicon::RANK_SUFFIX)
         || name.ends_with(crate::core::search::lexicon::RANK_TMP_SUFFIX)
+        // What one clean stop of this server hands to its next start
+        // (`core::warm_file`): no copy is that start.
+        || WARM_SUFFIXES.iter().any(|s| name.ends_with(s))
 }
+
+/// `core::warm_file::SUFFIXES`, in a build without that module too: another
+/// build may have left one.
+const WARM_SUFFIXES: [&str; 2] = [".warm", ".warm.tmp"];
 
 /// A directory under a paged index's `<stem>.idxr/` that a snapshot leaves
 /// out: every one but `sealed/`. Each is one process's working runs, merged
@@ -435,6 +445,10 @@ pub struct BackupOptions {
     pub encryption_old_keys: Vec<String>,
     /// Where every backup is copied to. See [`copy`].
     pub copy: Option<copy::CopyTarget>,
+    /// Snapshots taken for a change (a table moved, a database restored or
+    /// branched) kept beside `retain_snapshots`, which they do not count in.
+    /// `None`: half as many, at least one.
+    pub retain_change_snapshots: Option<usize>,
 }
 
 impl BackupOptions {
@@ -472,6 +486,82 @@ impl BackupConfig {
     }
 }
 
+impl BackupConfig {
+    /// How many snapshots taken for a change are kept beside
+    /// [`Self::retain_snapshots`].
+    pub fn retain_change_snapshots(&self) -> usize {
+        self.options.retain_change_snapshots.unwrap_or((self.retain_snapshots / 2).max(1))
+    }
+}
+
+/// Held shared by a restore from its read of the catalogue until it has
+/// pinned the snapshot it chose, and exclusively by a prune from its plan
+/// until the catalogue without what it removes is published: a restore then
+/// reads a catalogue from after the prune, or is seen by it.
+static RETENTION_GATE: OnceLock<RwLock<()>> = OnceLock::new();
+
+fn retention_gate() -> &'static RwLock<()> {
+    RETENTION_GATE.get_or_init(|| RwLock::new(()))
+}
+
+/// The snapshots restores of this process are reading, one entry for each
+/// restore.
+static PINNED: std::sync::Mutex<Vec<Pinned>> = std::sync::Mutex::new(Vec::new());
+
+/// Where a pinned snapshot is, and its id. The store with the bucket: a copy
+/// at another provider may have the bucket's name and prefix, and a restore
+/// from one would keep the other from removing anything.
+#[derive(Clone, PartialEq)]
+struct Pinned {
+    host: String,
+    port: u16,
+    bucket: String,
+    prefix: String,
+    id: String,
+}
+
+impl Pinned {
+    fn new(config: &BackupConfig, id: &str) -> Self {
+        Pinned {
+            host: config.endpoint.host.clone(),
+            port: config.endpoint.port,
+            bucket: config.bucket.clone(),
+            prefix: config.normalized_prefix(),
+            id: id.to_string(),
+        }
+    }
+}
+
+/// Keeps this process's retention from removing a snapshot while a restore
+/// reads it. A restore takes as long as its download, and a snapshot removed
+/// under it failed it on the first object that was gone. Part of a
+/// [`pins::ReadPin`], which every process sees.
+struct PinnedSnapshot(Pinned);
+
+impl PinnedSnapshot {
+    /// Taken under [`retention_gate`].
+    fn new(config: &BackupConfig, id: &str) -> Self {
+        let pin = Pinned::new(config, id);
+        PINNED.lock().unwrap_or_else(|e| e.into_inner()).push(pin.clone());
+        PinnedSnapshot(pin)
+    }
+}
+
+impl Drop for PinnedSnapshot {
+    fn drop(&mut self) {
+        let mut pinned = PINNED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = pinned.iter().position(|pin| *pin == self.0) {
+            pinned.swap_remove(at);
+        }
+    }
+}
+
+/// The ids of the snapshots being restored from the backup at `config`.
+fn pinned_snapshots(config: &BackupConfig) -> std::collections::HashSet<String> {
+    let pinned = PINNED.lock().unwrap_or_else(|e| e.into_inner());
+    pinned.iter().filter(|pin| **pin == Pinned::new(config, &pin.id)).map(|pin| pin.id.clone()).collect()
+}
+
 /// Blocks compaction while a snapshot copies files.
 static COMPACTION_GATE: OnceLock<RwLock<()>> = OnceLock::new();
 
@@ -485,12 +575,16 @@ fn compaction_gate() -> &'static RwLock<()> {
 /// Held shared, so any number of tables compact at once; a snapshot takes it
 /// exclusively and they wait. Cheap when no backup is configured: an uncontended
 /// read lock is one atomic.
+///
+/// Never waited for with a table's lock held: the table would be stopped for
+/// the rest of the upload. See [`crate::core::vacuum::CompactionPermit`].
 pub async fn compaction_permit() -> tokio::sync::RwLockReadGuard<'static, ()> {
     compaction_gate().read().await
 }
 
-/// [`compaction_permit`] without waiting: `None` while a snapshot copies
-/// files, or is about to. For work that can be left for another time.
+/// [`compaction_permit`] without waiting: `None` while a snapshot or a branch
+/// copy copies files, or is about to. For work that can be left for another
+/// time.
 pub fn try_compaction_permit() -> Option<tokio::sync::RwLockReadGuard<'static, ()>> {
     compaction_gate().try_read().ok()
 }
@@ -1516,21 +1610,28 @@ impl BackupService {
     /// Incremental when `incremental_min_bytes` is set: see
     /// [`BackupConfig::incremental_min_bytes`].
     pub async fn snapshot_now(self: &Arc<Self>) -> io::Result<SnapshotReport> {
-        self.take_snapshot(Reuse::Allowed).await
+        self.take_snapshot(Reuse::Allowed, false).await
+    }
+
+    /// [`Self::snapshot_now`], for a change the log does not describe: kept
+    /// beside the retained ones, not in the place of one
+    /// (`manifest::retained`).
+    async fn snapshot_for_change(self: &Arc<Self>) -> io::Result<SnapshotReport> {
+        self.take_snapshot(Reuse::Allowed, true).await
     }
 
     /// [`Self::snapshot_now`], reusing nothing an earlier snapshot stored:
     /// `BACKUP DATABASE FULL`. Later incremental ones build on it.
     pub async fn snapshot_full(self: &Arc<Self>) -> io::Result<SnapshotReport> {
-        self.take_snapshot(Reuse::Nothing).await
+        self.take_snapshot(Reuse::Nothing, false).await
     }
 
-    async fn take_snapshot(self: &Arc<Self>, reuse: Reuse) -> io::Result<SnapshotReport> {
+    async fn take_snapshot(self: &Arc<Self>, reuse: Reuse, for_change: bool) -> io::Result<SnapshotReport> {
         self.require_catalogue()?;
         let _one_at_a_time = self.snapshot_lock.lock().await;
         let attempt = self.activity.begin(activity::Operation::Snapshot);
         let mut id = None;
-        let result = self.take_snapshot_locked(reuse, &mut id).await;
+        let result = self.take_snapshot_locked(reuse, for_change, &mut id).await;
         if let (Err(_), Some(id)) = (&result, id) {
             self.discard_objects_of(&id).await;
         }
@@ -1550,6 +1651,7 @@ impl BackupService {
     async fn take_snapshot_locked(
         self: &Arc<Self>,
         reuse: Reuse,
+        for_change: bool,
         started_id: &mut Option<String>,
     ) -> io::Result<SnapshotReport> {
         let started = std::time::Instant::now();
@@ -1643,9 +1745,10 @@ impl BackupService {
         upload_hooks::parked_here(&self.location).await;
 
         let id = format!(
-            "snap-{}-{:08x}",
+            "snap-{}-{:08x}{}",
             timeutil::format_basic(started_at),
-            fastrand::u32(..)
+            fastrand::u32(..),
+            if for_change { manifest::CHANGE_SNAPSHOT } else { "" }
         );
         *started_id = Some(id.clone());
         let key = self.object_key(&format!("snapshots/{id}.rdba.zst"));
@@ -2778,7 +2881,7 @@ impl BackupService {
                 }
                 let mut wait = Duration::from_secs(5);
                 for attempt in 1..=5 {
-                    match service.snapshot_now().await {
+                    match service.snapshot_for_change().await {
                         Ok(_) => break,
                         Err(e) => {
                             error!("A snapshot that was due failed (attempt {attempt}): {e}");
@@ -3457,7 +3560,10 @@ impl BackupService {
         self.prune_keeping(self.config.retain_snapshots).await
     }
 
-    /// Drops everything past the newest `keep` snapshots.
+    /// Drops everything past the newest `keep` snapshots, and the snapshots
+    /// taken for a change that [`BackupConfig::retain_change_snapshots`] has
+    /// no room for beside them. One a restore is reading stays until a prune
+    /// after it.
     ///
     /// Split out from [`Self::prune`] so a rollover can ask for one generation
     /// without the configured retention having to say so — the two are separate
@@ -3468,43 +3574,60 @@ impl BackupService {
             return Ok(0);
         }
 
-        let doomed: Vec<String> = {
-            let mut manifest = self.manifest.lock().await;
-            let plan = manifest.plan_retention(keep);
-            if plan.doomed.is_empty() {
+        let gate = retention_gate().write().await;
+        let changes = self.config.retain_change_snapshots();
+        let mut pinned = pinned_snapshots(&self.config);
+        // What a restore from the second copy reads goes from there once this
+        // catalogue no longer names it.
+        let copy = self.config.options.copy.as_ref().map(|copy| copy.config(&self.config));
+        if let Some(copy) = &copy {
+            pinned.extend(pinned_snapshots(copy));
+        }
+        if self.manifest.lock().await.plan_retention_with(keep, changes, &pinned).doomed.is_empty() {
+            return Ok(0);
+        }
+        // Those that restores of other processes read (`pins`).
+        pinned.extend(pins::pinned_in(self.client.raw(), &self.config).await?);
+        if let Some(copy) = &copy {
+            let there = async { pins::pinned_in(BackupClient::new(copy)?.raw(), copy).await }.await;
+            match there {
+                Ok(there) => pinned.extend(there),
+                // Nothing goes from the copy before its own look at the pins.
+                Err(e) => warn!("Who reads the backup copy is not known ({e}); retention here goes on"),
+            }
+        }
+        let mut put_back = false;
+        let doomed = loop {
+            let retired = self.manifest.lock().await.retire(keep, changes, &pinned);
+            let Some(mut retired) = retired else {
+                if put_back {
+                    self.publish_manifest().await?;
+                }
                 return Ok(0);
+            };
+            // Catalogue first. An object that outlives its entry is orphaned
+            // storage; an entry that outlives its object is a restore that
+            // fails partway through, which is far worse.
+            self.publish_manifest().await?;
+            // A reader that pinned a snapshot since goes by the catalogue
+            // from before this one: the snapshot comes back.
+            let late = pins::pinned_in(self.client.raw(), &self.config).await;
+            if let Ok(late) = &late
+                && !retired.snapshots.iter().any(|s| late.contains(&s.id))
+            {
+                break std::mem::take(&mut retired.doomed);
             }
-            manifest.snapshots = plan.snapshots;
-            manifest.segments = plan.segments;
-            // A fence goes with the bundle it is in: one whose bundle no
-            // survivor replays is behind every snapshot kept.
-            let kept: std::collections::HashSet<u64> = manifest.segments.iter().map(|s| s.sequence).collect();
-            manifest.fences.retain(|f| kept.contains(&f.segment_sequence));
-            // A mark no snapshot kept can be restored to goes with them.
-            let served: Vec<String> =
-                manifest.marks.iter().filter(|m| manifest.snapshot_for_mark(m).is_some()).map(|m| m.name.clone()).collect();
-            manifest.marks.retain(|m| served.contains(&m.name));
-            // A sidecar shipment below every kept snapshot's first sequence
-            // is applied by no restore: each starts from its snapshot's
-            // full shipment, which is at or above it.
-            let mut doomed = plan.doomed;
-            let floors: Option<Vec<u64>> = manifest.snapshots.iter().map(|s| s.first_segment_sequence).collect();
-            if let Some(floor) = floors.and_then(|f| f.into_iter().min()) {
-                manifest.sidecars.retain(|s| {
-                    let keep = s.sequence >= floor;
-                    if !keep {
-                        doomed.push(s.key.clone());
-                    }
-                    keep
-                });
+            self.manifest.lock().await.put_back(retired);
+            put_back = true;
+            match late {
+                Ok(late) => pinned.extend(late),
+                Err(e) => {
+                    self.publish_manifest().await?;
+                    return Err(e);
+                }
             }
-            doomed
         };
-
-        // Catalogue first. An object that outlives its entry is orphaned
-        // storage; an entry that outlives its object is a restore that fails
-        // partway through, which is far worse.
-        self.publish_manifest().await?;
+        drop(gate);
         self.client.delete_objects(&doomed).await?;
 
         info!("Backup retention removed {} objects", doomed.len());
@@ -3529,7 +3652,7 @@ impl BackupService {
     async fn roll_over(self: &Arc<Self>) -> io::Result<(SnapshotReport, u32)> {
         // Full, never incremental: the prune below removes every older
         // generation, and a snapshot that reused their objects would lose them.
-        let report = self.take_snapshot(Reuse::OneArchive).await?;
+        let report = self.take_snapshot(Reuse::OneArchive, false).await?;
         let removed = self.prune_keeping(1).await?;
 
         // Stamped only once both halves are done, and published on its own
@@ -3584,6 +3707,19 @@ impl BackupService {
             .await
             .snapshots_newest_first()
             .first()
+            .map(|s| s.finished_at)
+    }
+
+    /// The same for those the schedule counts. One taken for a change does
+    /// not put the next scheduled one off: with a change a day, none was
+    /// taken by a server that also restarts.
+    async fn last_counted_snapshot_at(&self) -> Option<u64> {
+        self.manifest
+            .lock()
+            .await
+            .snapshots_newest_first()
+            .into_iter()
+            .find(|s| !s.is_for_change())
             .map(|s| s.finished_at)
     }
 
@@ -3714,7 +3850,10 @@ impl BackupService {
                     None => Some(Duration::ZERO),
                     // A base is already there and no schedule was asked for.
                     Some(_) if interval.is_zero() => None,
-                    Some(last) => Some(first_delay(interval, last)),
+                    Some(_) => Some(match service.last_counted_snapshot_at().await {
+                        Some(last) => first_delay(interval, last),
+                        None => Duration::ZERO,
+                    }),
                 };
                 let mut retrying = false;
                 while let Some(wait) = delay {
@@ -4972,6 +5111,20 @@ mod tests {
         for name in ["rdb.ixe", "t.db", "t_pointers.db", "t_schema.db", "t.db.tmp", "t_ixs.db"] {
             assert!(!excluded_file(name), "{name} would be left out");
         }
+    }
+
+    /// A backup or a branch holding one would show another start the cache.
+    #[test]
+    fn warm_files_are_left_out_of_snapshots() {
+        for name in ["kv.warm", "kv.warm.tmp", "stats.warm", "stats.warm.tmp"] {
+            assert!(excluded_file(name), "{name} would be backed up");
+        }
+        // A table called `a.warm`.
+        for name in ["a.warm.db", "a.warm_pointers.db", "db_kv_cache.snap"] {
+            assert!(!excluded_file(name), "{name} would be left out");
+        }
+        #[cfg(any(feature = "kv_cache", feature = "query_stats"))]
+        assert_eq!(WARM_SUFFIXES, crate::core::warm_file::SUFFIXES);
     }
 
     /// A new database's first scheduled snapshot runs while start-up creates

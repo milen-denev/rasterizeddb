@@ -14,6 +14,7 @@
 //! `task::spawn`. Outside a scope — the native protocol, a background job —
 //! a notice goes to the server log instead, at warn.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::future::Future;
 
@@ -22,8 +23,21 @@ use std::future::Future;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notice {
     pub severity: &'static str,
-    pub sqlstate: &'static str,
+    pub sqlstate: Cow<'static, str>,
     pub message: String,
+    /// What more it says, by PostgreSQL's field letters (`D` its detail, `H`
+    /// its hint, …): the options of a `RAISE`.
+    pub fields: Fields,
+}
+
+/// The further fields of a notice or an error, each with its letter.
+pub type Fields = Vec<(u8, String)>;
+
+/// An error a `RAISE` made ([`raised`]).
+struct Raised {
+    sqlstate: String,
+    message: String,
+    fields: Fields,
 }
 
 /// What one statement has collected: its notices, and the counted ones
@@ -41,6 +55,9 @@ struct Collected {
     /// How many [`hold`]s are open: while any is, [`drain`] answers nothing
     /// and the notices wait for the statement that holds them.
     held: u32,
+    /// The last error a `RAISE` of this statement made. An error travels as
+    /// its message alone; its code and its other fields are read back here.
+    raised: Option<Raised>,
 }
 
 /// Keeps the statement's notices until it is dropped ([`hold`]).
@@ -91,6 +108,53 @@ pub(crate) fn skipped(sqlstate: &'static str, message: std::fmt::Arguments<'_>) 
     if listens {
         push("NOTICE", sqlstate, format!("{message}, skipping"));
     }
+}
+
+/// Keeps the error a `RAISE` makes, for whoever reports it or takes it
+/// ([`raised`]).
+pub fn raise(sqlstate: &str, message: &str, fields: Fields) {
+    let _ = NOTICES.try_with(|n| {
+        n.borrow_mut().raised = Some(Raised { sqlstate: sqlstate.to_string(), message: message.to_string(), fields });
+    });
+}
+
+/// The code and the further fields of the error `message`, when it is the
+/// last one a `RAISE` of this statement made.
+pub fn raised(message: &str) -> Option<(String, Fields)> {
+    NOTICES
+        .try_with(|n| {
+            let n = n.borrow();
+            let raised = n.raised.as_ref()?;
+            let same = message == raised.message
+                || message.strip_prefix(raised.sqlstate.as_str()).and_then(|m| m.strip_prefix(": ")) == Some(raised.message.as_str());
+            same.then(|| (raised.sqlstate.clone(), raised.fields.clone()))
+        })
+        .ok()
+        .flatten()
+}
+
+/// `error`, met while the server did `doing`, as one message: `doing: error`,
+/// or `CODE: doing: …` for an error that leads with its SQLSTATE. A message
+/// is told by the code it leads with (`pgwire::sqlstate_for`); wrapped, a
+/// full database's 53100 or a refused key's 42501 reached the client as a
+/// missing feature. A `RAISE`'s own text leads with no code of the server's.
+pub fn within(doing: &str, error: &str) -> String {
+    let bare = error.trim_start_matches("subquery failed: ");
+    let code = bare.split_once(": ").filter(|(code, rest)| {
+        code.len() == 5
+            && code.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+            && code.bytes().any(|b| b.is_ascii_digit())
+            && !rest.is_empty()
+    });
+    match code {
+        Some((code, rest)) if raised(error).is_none() && raised(bare).is_none() => format!("{code}: {doing}: {rest}"),
+        _ => format!("{doing}: {error}"),
+    }
+}
+
+/// Whether the task running collects notices.
+pub fn collecting() -> bool {
+    NOTICES.try_with(|_| ()).is_ok()
 }
 
 tokio::task_local! {
@@ -150,25 +214,18 @@ pub fn trace_insert(table: &str, why: impl FnOnce() -> String, declared: usize, 
 /// (`cancel::StatementCancel::collecting_notices`: a native statement whose
 /// client asked for them) keeps it there.
 pub fn push(severity: &'static str, sqlstate: &'static str, message: impl Into<String>) -> bool {
-    let message = message.into();
-    let mut message = Some(message);
+    push_notice(Notice { severity, sqlstate: sqlstate.into(), message: message.into(), fields: Vec::new() })
+}
+
+/// [`push`], of a notice with its fields.
+pub fn push_notice(notice: Notice) -> bool {
+    let mut notice = Some(notice);
     let collected = NOTICES
-        .try_with(|n| {
-            n.borrow_mut().notices.push(Notice {
-                severity,
-                sqlstate,
-                message: message.take().expect("taken once"),
-            })
-        })
+        .try_with(|n| n.borrow_mut().notices.push(notice.take().expect("taken once")))
         .is_ok();
     if collected {
         return true;
     }
-    let mut notice = Some(Notice {
-        severity,
-        sqlstate,
-        message: message.take().unwrap_or_default(),
-    });
     let kept = crate::core::cancel::STATEMENT_CANCEL
         .try_with(|c| match c.keep_notice(notice.take().expect("taken once")) {
             Ok(()) => true,
@@ -231,8 +288,11 @@ pub fn drain() -> Vec<Notice> {
         .try_with(|n| {
             let mut n = n.borrow_mut();
             let trace_partitions = n.trace_partitions;
+            let raised = n.raised.take();
             let taken = std::mem::take(&mut *n);
             n.trace_partitions = trace_partitions;
+            // (Notices are sent before the error that ends the statement.)
+            n.raised = raised;
             taken
         })
         .unwrap_or_default();
@@ -240,7 +300,8 @@ pub fn drain() -> Vec<Notice> {
     for (table, why, declared, written, rows) in collected.inserts {
         out.push(Notice {
             severity: "NOTICE",
-            sqlstate: "00000",
+            sqlstate: "00000".into(),
+            fields: Vec::new(),
             message: format!(
                 "partition_trace: \"{table}\": INSERT of {rows} {} into {} of {declared} partitions ({why})",
                 if rows == 1 { "row" } else { "rows" },
@@ -251,7 +312,7 @@ pub fn drain() -> Vec<Notice> {
     for (_, message, n) in collected.counted {
         let message = format!("{message} ({n} {})", if n == 1 { "row" } else { "rows" });
         log::warn!("{message}");
-        out.push(Notice { severity: "WARNING", sqlstate: "01000", message });
+        out.push(Notice { severity: "WARNING", sqlstate: "01000".into(), message, fields: Vec::new() });
     }
     out
 }
@@ -302,5 +363,31 @@ mod tests {
         .await;
         let messages: Vec<&str> = drained.iter().map(|n| n.message.as_str()).collect();
         assert_eq!(messages, ["check c was not judged (3 rows)", "check d was not judged (1 row)"]);
+    }
+
+    #[tokio::test]
+    async fn a_wrapped_error_keeps_its_code_in_front() {
+        assert_eq!(within("could not fill 'g'", "53100: it is full"), "53100: could not fill 'g': it is full");
+        assert_eq!(within("could not fill 'g'", "subquery failed: 42501: no"), "42501: could not fill 'g': no");
+        assert_eq!(within("a", &within("b", "RDB02: moved")), "RDB02: a: b: moved");
+        for plain in ["subquery failed: no such column", "TABLE: x", "00000: ", "column: 53100: x"] {
+            assert_eq!(within("a", plain), format!("a: {plain}"));
+        }
+        collect(async {
+            raise("P0001", "23505: said by a function", Fields::default());
+            assert_eq!(within("a", "23505: said by a function"), "a: 23505: said by a function");
+            assert_eq!(
+                within("a", "subquery failed: 23505: said by a function"),
+                "a: subquery failed: 23505: said by a function"
+            );
+        })
+        .await;
+        for (error, code) in [("53100: database \"d\" is full", "53100"), ("42501: not approved", "42501")] {
+            for wrapped in [within("could not materialise 'g'", error), format!("subquery failed: {error}")] {
+                assert_eq!(crate::pgwire::sqlstate_for(&wrapped), code, "{wrapped}");
+                assert_eq!(crate::pgwire::materialize_sqlstate_in(&wrapped, "SELECT 1"), code, "{wrapped}");
+                assert_eq!(crate::pgwire::sqlstate_of_message(&wrapped), code, "{wrapped}");
+            }
+        }
     }
 }
