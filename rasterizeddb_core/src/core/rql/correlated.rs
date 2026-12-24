@@ -509,7 +509,7 @@ fn names_qualifier(text: &str, name: &str) -> Option<bool> {
 /// (`lateral::is_immutable_function`). TPC-H Q21's `EXISTS (… <> …)` is
 /// written as the least and greatest per key (`executor::exists_other_than`),
 /// each named twice: four grouped reads of lineitem, two with this.
-fn same_answer(text: &str) -> bool {
+pub(crate) fn same_answer(text: &str) -> bool {
     const AGGREGATES: &[&str] = &["min", "max", "count", "sum", "avg", "bool_and", "bool_or", "every"];
     const KEYWORDS: &[&str] = &["select", "in", "exists", "and", "or", "not", "any", "all", "as", "cast", "values", "from", "where", "on", "is"];
     crate::core::rql::generated::words_of(text).iter().filter(|(_, called)| *called).all(|(w, _)| {

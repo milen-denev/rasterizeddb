@@ -500,3 +500,68 @@ async fn a_policy_is_reported_before_a_constraint_under_a_savepoint_too() {
         ok(&db, &mut s, "DROP TABLE pp, pt").await;
     }
 }
+
+/// Few rows kept of a large table: a subquery in the select list runs for
+/// those, however the condition names them, and a `WITH` item read by its
+/// key is not copied whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subquery_runs_for_the_rows_the_statement_keeps() {
+    use crate::core::rql::derived_pushdown::test_hooks::take;
+    use crate::core::rql::lateral::test_hooks::take_runs;
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE rw_o (id int PRIMARY KEY, bid int)").await;
+    ok(&db, &mut s, "INSERT INTO rw_o SELECT g, g * 3 FROM generate_series(1, 500) g").await;
+    ok(&db, &mut s, "INSERT INTO rw_o VALUES (900, NULL), (901, 9000)").await;
+    for stored in READ_FROM {
+        ok(&db, &mut s, &format!("CREATE TABLE rw_big (id int PRIMARY KEY, v int){stored}")).await;
+        ok(&db, &mut s, "INSERT INTO rw_big SELECT g, g * 2 FROM generate_series(1, 3000) g").await;
+        for (sql, answer) in [
+            // SETUP create table rw_big (id int primary key, v int) -> 42P07 relation "rw_big" already exists,
+            // SETUP insert into rw_big select g, g * 2 from generate_series(1, 3000) g -> 23505 duplicate key value violates unique constraint "rw_big_pkey",
+            // SETUP create table rw_o (id int primary key, bid int) -> 42P07 relation "rw_o" already exists,
+            // SETUP insert into rw_o select g, g * 3 from generate_series(1, 500) g -> 23505 duplicate key value violates unique constraint "rw_o_pkey",
+            // SETUP insert into rw_o values (900, null), (901, 9000) -> 23505 duplicate key value violates unique constraint "rw_o_pkey",
+            ("SELECT v, (SELECT z.v FROM rw_big z WHERE z.id = b.id) FROM rw_big b WHERE id = 7", "14|14"),
+            ("SELECT v, (SELECT z.v FROM rw_big z WHERE z.id = b.id) AS w FROM rw_big b WHERE id < 4 AND v > 2 ORDER BY id", "4|4;6|6"),
+            (r#"SELECT "v", (SELECT z.v FROM rw_big z WHERE z.id = "b"."id") AS w FROM rw_big "b" WHERE "id" = 7"#, "14|14"),
+            ("SELECT v FROM rw_big b WHERE id = 7 AND (SELECT z.v FROM rw_big z WHERE z.id = b.id) > 3", "14"),
+        ] {
+            take_runs("rw_big", "b");
+            assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}{stored}");
+            let runs = take_runs("rw_big", "b");
+            assert!(runs < 10, "{runs} runs: {sql}{stored}");
+        }
+        for (sql, answer) in [
+            ("SELECT o.id, (SELECT z.v FROM rw_big z WHERE z.id = b.id) FROM rw_o o JOIN rw_big b ON b.id = o.bid WHERE o.id = 7", "7|42"),
+            ("SELECT o.id, (SELECT z.v FROM rw_big z WHERE z.id = b.id) FROM rw_o o, rw_big b WHERE b.id = o.bid AND o.id IN (7, 8) ORDER BY o.id", "7|42;8|48"),
+            ("SELECT o.id, (SELECT z.v FROM rw_big z WHERE z.id = b.id), (SELECT z.id + 1 FROM rw_big z WHERE z.id = b.id) AS n FROM rw_o o LEFT JOIN rw_big b ON b.id = o.bid WHERE o.id > 499 ORDER BY o.id", "500|3000|1501;900|NULL|NULL;901|NULL|NULL"),
+            ("SELECT o.id, (SELECT coalesce(max(z.v), -1) FROM rw_big z WHERE z.id = b.id) FROM rw_o o LEFT JOIN rw_big b ON b.id = o.bid WHERE o.id > 499 AND b.v IS NULL ORDER BY o.id", "900|-1;901|-1"),
+            ("SELECT o.id, (SELECT z.v + o.bid FROM rw_big z WHERE z.id = b.id) AS n FROM rw_o o JOIN rw_big b ON b.id = o.bid WHERE o.id = 7", "7|63"),
+            ("WITH w AS (SELECT * FROM rw_big) SELECT v FROM w WHERE id = 7", "14"),
+            ("WITH w AS (SELECT id, v FROM rw_big WHERE v > 4) SELECT x.v FROM w x WHERE x.id IN (1, 7, 9) ORDER BY x.v", "14;18"),
+            ("WITH w AS (SELECT * FROM rw_big) SELECT b.v, w.v AS n FROM rw_big b LEFT JOIN w ON w.id = b.id WHERE b.id = 7", "14|14"),
+            ("WITH w AS (SELECT * FROM rw_big) SELECT b.v, (SELECT w.v FROM w WHERE w.id = b.id) AS n FROM rw_big b WHERE b.id = 7", "14|14"),
+            ("WITH w AS (SELECT id, v FROM rw_big), x AS (SELECT * FROM w) SELECT v FROM x WHERE id = 7", "14"),
+            ("WITH w AS (SELECT * FROM rw_big) SELECT (SELECT v FROM w WHERE id = 7) AS a, count(*) FROM rw_o", "14|502"),
+            ("WITH w AS (SELECT * FROM rw_big) SELECT v FROM w WHERE id = 7 UNION ALL SELECT id FROM rw_o WHERE id = 7", "14;7"),
+            ("WITH w AS (SELECT id, v, row_number() OVER (ORDER BY id DESC) AS n FROM rw_big) SELECT n FROM w WHERE id = 7", "2994"),
+            ("WITH w AS (SELECT id, v FROM rw_big ORDER BY id LIMIT 5) SELECT count(*) FROM w WHERE id = 7", "0"),
+            ("SELECT v FROM (SELECT * FROM rw_big) s WHERE id = 7", "14"),
+            ("SELECT o.id, s.v FROM rw_o o LEFT JOIN (SELECT * FROM rw_big) s ON s.id = o.bid WHERE o.bid = 9000", "901|NULL"),
+        ] {
+            assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}{stored}");
+        }
+        take("rwx:with");
+        let sql = "WITH w AS (SELECT * FROM rw_big) SELECT rwx.v FROM w rwx WHERE rwx.id = 7";
+        assert_eq!(said(&db, &mut s, sql).await, "14", "{stored}");
+        assert_eq!(take("rwx:with"), Some(1), "{stored}");
+        // Its rows are counted by a function that answers otherwise a call.
+        let sql = "WITH w AS (SELECT id, nextval('rw_seq') AS n FROM rw_big) SELECT count(*) FROM w rwx WHERE rwx.id = 7";
+        ok(&db, &mut s, "CREATE SEQUENCE rw_seq").await;
+        assert_eq!(said(&db, &mut s, sql).await, "1", "{stored}");
+        assert_eq!(said(&db, &mut s, "SELECT nextval('rw_seq')").await, "3001", "{stored}");
+        ok(&db, &mut s, "DROP SEQUENCE rw_seq").await;
+        ok(&db, &mut s, "DROP TABLE rw_big").await;
+    }
+}
