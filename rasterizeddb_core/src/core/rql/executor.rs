@@ -3708,8 +3708,12 @@ fn correlated_write_where(sql: &str, database: &Arc<Database>, delete: bool) -> 
     let target = if delete { counted_sql.split_whitespace().nth(2) } else { counted_sql.split_whitespace().nth(1) }?
         .trim_matches('"')
         .to_string();
-    let key: Vec<String> = match database.schema_view(&target) {
-        Some(view) => identifying_key(view.schema()).map(|k| k.fields.iter().map(|f| f.name.clone()).collect()).unwrap_or_default(),
+    let key = match database.schema_view(&target) {
+        Some(view) => {
+            let schema = view.schema();
+            let named = identifying_key(schema).map(|k| k.fields.iter().map(|f| f.name.clone()).collect());
+            crate::core::rql::correlated::RowKey::of(&schema.fields, named)
+        }
         None => return None,
     };
     match crate::core::rql::correlated::rewrite_write_where(counted_sql, &key, delete) {
@@ -34227,10 +34231,12 @@ async fn execute_with_need_inner(
                 if crate::core::rql::subquery::find_correlated_scalar_subquery(sql).is_some()
                 {
                     let target = sql.split_whitespace().nth(1).unwrap_or("").trim_matches('"').to_string();
-                    let key: Vec<String> = match database.schema_view(&target) {
-                        Some(view) => identifying_key(view.schema())
-                            .map(|k| k.fields.iter().map(|f| f.name.clone()).collect())
-                            .unwrap_or_default(),
+                    let key = match database.schema_view(&target) {
+                        Some(view) => {
+                            let schema = view.schema();
+                            let named = identifying_key(schema).map(|k| k.fields.iter().map(|f| f.name.clone()).collect());
+                            crate::core::rql::correlated::RowKey::of(&schema.fields, named)
+                        }
                         None => return ddl_error(&format!("relation \"{target}\" does not exist")),
                     };
                     return match crate::core::rql::correlated::rewrite_update(sql, &key) {

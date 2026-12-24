@@ -840,3 +840,45 @@ async fn an_upsert_of_partitions_with_triggers_meets_a_row_once() {
         ok(&db, &mut s, "DROP TABLE q").await;
     }
 }
+
+/// A subquery in the WHERE or SET of a write that reads the row written, on a
+/// table without a key, whose equal rows are each written, and in both on one
+/// with a key. Every answer is PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_correlated_write_without_a_key() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE k (a INT, b INT, n NUMERIC, t TEXT)",
+        "CREATE TABLE h (id INT PRIMARY KEY, v INT)",
+        "INSERT INTO k VALUES (1, 1, 1.0, 'x'), (1, 1, 1.00, 'x'), (1, 1, 1.0, 'x'), (2, 2, NULL, NULL), (3, NULL, 5, '')",
+        "INSERT INTO h VALUES (1, 10), (2, 20), (3, 30), (4, 40)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let rows = "SELECT * FROM k ORDER BY a, n::text";
+    for (sql, answer) in [
+        // Each of the rows that are alike.
+        ("UPDATE k SET b = (SELECT v FROM h WHERE h.id = k.a) WHERE a < 3", "1,10,1.0,x;1,10,1.0,x;1,10,1.00,x;2,20,NULL,NULL;3,NULL,5,"),
+        // The value is of the spelling, not of the number.
+        (
+            "UPDATE k SET b = (SELECT length(k.n::text) FROM h WHERE h.id = k.a) WHERE (SELECT v FROM h WHERE h.id = k.a) = 10",
+            "1,3,1.0,x;1,3,1.0,x;1,4,1.00,x;2,20,NULL,NULL;3,NULL,5,",
+        ),
+        // Run for the rows the WHERE lets through alone.
+        (
+            "UPDATE k SET b = (SELECT 60 / (k.a - 3) FROM h WHERE h.id = k.a) WHERE (SELECT count(*) FROM h WHERE h.id < k.a) = 1",
+            "1,3,1.0,x;1,3,1.0,x;1,4,1.00,x;2,-60,NULL,NULL;3,NULL,5,",
+        ),
+        ("DELETE FROM k WHERE (SELECT v FROM h WHERE h.id = k.a) = 10", "2,-60,NULL,NULL;3,NULL,5,"),
+    ] {
+        ok(&db, &mut s, sql).await;
+        assert_eq!(cells(&db, &mut s, rows).await.join(";"), answer, "{sql}");
+    }
+    let sql = "UPDATE h SET v = (SELECT max(k.a) FROM k WHERE k.a = h.id) WHERE (SELECT count(*) FROM k WHERE k.a = h.id) > 0 AND id < 3 RETURNING id, v";
+    assert_eq!(cells(&db, &mut s, sql).await, ["2,2"]);
+    assert_eq!(cells(&db, &mut s, "SELECT * FROM h ORDER BY id").await, ["1,10", "2,2", "3,30", "4,40"]);
+    // Rows alike in every column would share one answer.
+    let (code, message) = refused(&db, &mut s, "UPDATE k SET b = (SELECT (random() * h.id)::int FROM h WHERE h.id = k.a)").await;
+    assert!(code == "0A000" && message.contains("volatile"), "{message}");
+}
