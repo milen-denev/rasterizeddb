@@ -2219,6 +2219,9 @@ pub(super) async fn run_plpgsql_calls(
         Some((of, values)) if of == stmt && values.len() == calls.len() => values,
         Some(_) => return Ok(Err(("XX000".into(), "the functions of a statement were run for another text of it".into()))),
         None => {
+            if let Some(text) = Box::pin(called_for_no_row(database, state, stmt, &calls)).await? {
+                return Ok(Ok(RanCalls::Text(text)));
+            }
             // In an `ALTER … USING` one value is stored for every row, and in
             // a list, a condition or a SET one stands for every row read: a
             // body that PostgreSQL would find another answer by for the next
@@ -2323,22 +2326,63 @@ pub(super) async fn run_plpgsql_calls(
             }
             continue;
         }
-        let replacement = if call.routine.return_type.eq_ignore_ascii_case("void") {
-            "NULL".to_string()
-        } else {
-            match crate::core::rql::functions::cast_as(&call.routine, &literal(&value, None), &call.routine.return_type) {
-                Ok(cast) => cast,
-                Err((code, message)) => return Ok(Err((code.to_string(), message))),
-            }
-        };
-        let replacement = if call.bare {
-            format!("{replacement} AS {}", crate::core::rql::views::quote_ident(&call.routine.name))
-        } else {
-            replacement
-        };
-        text.replace_range(call.span, &replacement);
+        match standing_for(&call, &value) {
+            Ok(replacement) => text.replace_range(call.span, &replacement),
+            Err((code, message)) => return Ok(Err((code.to_string(), message))),
+        }
     }
     Ok(Ok(RanCalls::Text(text)))
+}
+
+/// The text in a call's place once it returned `value`.
+fn standing_for(call: &crate::core::rql::functions::RunCall, value: &Option<String>) -> Result<String, (&'static str, String)> {
+    let replacement = if call.routine.return_type.eq_ignore_ascii_case("void") {
+        "NULL".to_string()
+    } else {
+        crate::core::rql::functions::cast_as(&call.routine, &literal(value, None), &call.routine.return_type)?
+    };
+    Ok(match call.bare {
+        true => format!("{replacement} AS {}", crate::core::rql::views::quote_ident(&call.routine.name)),
+        false => replacement,
+    })
+}
+
+/// `stmt` with NULL in the place of its `calls`, none of them run, where a key
+/// pins each to a row that is not there. Its conditions then find nothing: a
+/// row that is put there meanwhile would be given the NULLs.
+async fn called_for_no_row(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stmt: &str,
+    calls: &[crate::core::rql::functions::RunCall],
+) -> io::Result<Option<String>> {
+    if calls.iter().any(|call| call.rows.is_some()) {
+        return Ok(None);
+    }
+    let spans: Vec<std::ops::Range<usize>> = calls.iter().map(|call| call.span.clone()).collect();
+    let mut conditions: Vec<std::ops::Range<usize>> = Vec::new();
+    for call in calls {
+        let Some(one) = crate::core::rql::run_once::one_row(database, stmt, call.span.start, &spans) else { return Ok(None) };
+        if conditions.contains(&one.condition) {
+            continue;
+        }
+        // (What the question fails with, the statement will.)
+        match query_as_caller(database, state, &one.asked, &[]).await? {
+            Ok(rows) if rows.rows.is_empty() => conditions.push(one.condition),
+            _ => return Ok(None),
+        }
+    }
+    let mut edits = Vec::with_capacity(calls.len() + 2 * conditions.len());
+    for call in calls {
+        let Ok(replacement) = standing_for(call, &None) else { return Ok(None) };
+        edits.push((call.span.clone(), replacement));
+    }
+    for condition in conditions {
+        edits.push((condition.start..condition.start, " (".to_string()));
+        // (On a line of its own: a comment may end the condition.)
+        edits.push((condition.end..condition.end, "\n) AND FALSE ".to_string()));
+    }
+    Ok(Some(crate::core::sql_scan::put_in(stmt, edits)))
 }
 
 /// What [`run_plpgsql_calls`] did.

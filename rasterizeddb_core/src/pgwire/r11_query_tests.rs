@@ -189,6 +189,35 @@ async fn a_collation_given_in_a_statement_is_followed() {
     assert_eq!(refused(&db, &mut s, "SELECT DISTINCT t COLLATE rdb_ci FROM gp").await, "0A000");
 }
 
+/// A PL/pgSQL call is run for the row it is asked for, and for none where a
+/// key names a row that is not there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_for_a_row_that_is_not_there_is_not_run() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE bt (id INT PRIMARY KEY, v INT)",
+        "INSERT INTO bt VALUES (1, 1), (2, 2)",
+        "CREATE TABLE lg (n INT)",
+        "CREATE FUNCTION f(a INT) RETURNS INT LANGUAGE plpgsql AS $$ BEGIN INSERT INTO lg VALUES (a); RETURN a + 1; END $$",
+        "UPDATE bt SET v = f(1) WHERE id = 9",
+        "UPDATE bt AS b SET v = f(1) WHERE b.id = 1 AND b.v = 9 -- none",
+        "DELETE FROM bt WHERE id = 9 AND v = f(3)",
+        "INSERT INTO bt SELECT 5, f(2) FROM bt WHERE id = 9",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert!(cells(&db, &mut s, "SELECT f(5) FROM bt WHERE id = 9").await.is_empty());
+    assert!(cells(&db, &mut s, "UPDATE bt SET v = f(1) WHERE id = 9 RETURNING f(2)").await.is_empty());
+    assert_eq!(cells(&db, &mut s, "SELECT count(*) FROM lg").await, ["0"]);
+    // Of an aggregate there is a row without one read.
+    assert_eq!(cells(&db, &mut s, "SELECT count(*), f(5) FROM bt WHERE id = 9").await, ["0,6"]);
+    ok(&db, &mut s, "UPDATE bt SET v = f(7) WHERE id = 1").await;
+    ok(&db, &mut s, "DELETE FROM bt WHERE id = 2 AND v = f(1)").await;
+    assert_eq!(cells(&db, &mut s, "SELECT n FROM lg ORDER BY n").await, ["1", "5", "7"]);
+    assert_eq!(cells(&db, &mut s, "SELECT id, v FROM bt").await, ["1,8"]);
+}
+
 /// A correlated subquery that may answer otherwise each time is run for each
 /// row, not once for the rows that agree in what it reads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
