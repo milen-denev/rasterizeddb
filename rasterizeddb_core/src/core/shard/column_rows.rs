@@ -120,6 +120,12 @@ impl<'a> Rows<'a> {
         let (done, met) = conflict_wait::capture(Box::pin(named::delete_named(&target, rows, bounds, self.tx))).await;
         let Err(e) = done else { return Ok(()) };
         let mut message = format!("{table}: {e}");
+        // A member that led before this entry may still be committing one of
+        // its own, whose rows are seen only then. Nothing is missing until
+        // that is through.
+        if e.to_string().ends_with(named::DIVERGED) && settling().await {
+            message.push_str(" (could not serialize access: this member was still committing an entry of its own)");
+        }
         if let Some(by) = met.blocker {
             // It moves rows, and ends by itself. The entry begins again and
             // finds them where they are then.
@@ -151,6 +157,23 @@ impl<'a> Rows<'a> {
             }
         }
     }
+}
+
+/// Leader mode: whether an own entry was still being committed here; it is
+/// waited for, though not for ever. (Under certified replication an entry
+/// begins after them.)
+#[cfg(feature = "columnar")]
+async fn settling() -> bool {
+    const MOST: Duration = Duration::from_secs(10);
+    let settled = || super::raft_apply::settled_through(u64::MAX - 1);
+    if certified::enabled() || settled() {
+        return false;
+    }
+    let begun = tokio::time::Instant::now();
+    while !settled() && begun.elapsed() < MOST {
+        tokio::time::sleep(LOOK).await;
+    }
+    true
 }
 
 /// Certified replication: waits until no other transaction of this member

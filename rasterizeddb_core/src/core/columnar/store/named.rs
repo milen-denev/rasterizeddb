@@ -115,6 +115,9 @@ impl Wanted {
     }
 }
 
+/// What the error of a row that is not here ends with.
+pub(crate) const DIVERGED: &str = "the replica diverged";
+
 /// Deletes from column-only `table`, as `tx`, the rows `rows` names, one for
 /// each time a digest is there: an entry of the Raft group, applied here.
 /// `bounds` holds what all of them lie within. All of them, or an error: a
@@ -157,7 +160,7 @@ async fn delete_them(table: &Arc<Table<DbStorageProvider>>, rows: &[Digest], bou
     let hits = grouped_wanted(&**table, digester, &mut wanted, bounds, &visibility).await?;
     if wanted.left > 0 {
         return Err(io::Error::other(format!(
-            "{}: {} of the {} rows the entry deletes are not here: the replica diverged",
+            "{}: {} of the {} rows the entry deletes are not here: {DIVERGED}",
             table.schema.name,
             wanted.left,
             rows.len()
