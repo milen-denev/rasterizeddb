@@ -70,6 +70,19 @@ pub(crate) fn rewrite(sql: &str) -> Result<Option<String>, Refusal> {
     rewrite_with(sql, &|_, _| None)
 }
 
+/// [`rewrite`], but for a query whose list calls a function of `database`
+/// that gives rows too: the pass that moves those takes the engine's own with
+/// them (`functions::set_calls`), side by side.
+pub(crate) fn rewrite_in(database: &crate::core::database::Database, sql: &str) -> Result<Option<String>, Refusal> {
+    if !contains_ignore_ascii_case(sql, b"select") || !may_call_one(sql) {
+        return Ok(None);
+    }
+    if !super::functions::may_call_for_rows(database, sql) {
+        return rewrite_with(sql, &|_, _| None);
+    }
+    rewrite_leaving(sql, &|_, _| None, &|name| super::functions::may_give_rows(database, name))
+}
+
 /// [`rewrite`] for a pass that reports nothing: what is refused is left as it
 /// is written, and fails where it is run.
 pub(crate) fn rewritten(sql: &str) -> Option<String> {
@@ -78,6 +91,12 @@ pub(crate) fn rewritten(sql: &str) -> Option<String> {
 
 /// [`rewrite`], the functions `known` tells of included.
 pub(crate) fn rewrite_with(sql: &str, known: Known<'_>) -> Result<Option<String>, Refusal> {
+    rewrite_leaving(sql, known, &|_| false)
+}
+
+/// [`rewrite_with`], a query left as it is whose list calls one that `left`
+/// tells of.
+fn rewrite_leaving(sql: &str, known: Known<'_>, left: &dyn Fn(&str) -> bool) -> Result<Option<String>, Refusal> {
     let mut text: Option<String> = None;
     let mut taken = 0;
     // A query inside another is written in a round of its own.
@@ -89,6 +108,7 @@ pub(crate) fn rewrite_with(sql: &str, known: Known<'_>) -> Result<Option<String>
             if t.is(i, "SELECT")
                 && (i == 0 || t.kind(i - 1) != Some(Kind::Dot))
                 && let Some(query) = Query::at(&t, i, known)
+                && !query.calls_one_of(left)
             {
                 edits.extend(query.moved(known, &mut taken)?);
             }
@@ -212,6 +232,14 @@ impl<'t, 's> Query<'t, 's> {
             }
         }
         out
+    }
+
+    /// Whether the select list calls a function whose name `left` tells of.
+    fn calls_one_of(&self, left: &dyn Fn(&str) -> bool) -> bool {
+        let t = self.t;
+        self.outside_subqueries(self.list).into_iter().any(|i| {
+            t.paren(i + 1) && !(i > 0 && t.kind(i - 1) == Some(Kind::Dot)) && t.name(i).is_some_and(|name| left(&name))
+        })
     }
 
     /// What `(f(x))` is: the parentheses that hold the call and nothing else.

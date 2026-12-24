@@ -54,6 +54,7 @@ pub(crate) mod join_on;
 pub(crate) mod nested_join;
 pub(crate) mod comments;
 pub(crate) mod row_address;
+mod row_calls;
 pub(crate) mod row_version;
 pub(crate) mod declared_indexes;
 pub(crate) mod join_using;

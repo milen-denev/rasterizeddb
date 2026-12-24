@@ -291,3 +291,92 @@ async fn the_names_of_a_function_s_query_are_its_own() {
     ])
     .await;
 }
+
+const ROW_FUNCTIONS: &[&str] = &[
+    "CREATE TABLE t7 (id int, n int, s text){u}",
+    "INSERT INTO t7 VALUES (1, 2, 'x'), (2, 1, 'y'), (3, NULL, NULL)",
+    "CREATE FUNCTION rt(k int) RETURNS t7 LANGUAGE sql AS $$ SELECT * FROM t7 WHERE id = k $$",
+    "CREATE FUNCTION rr(k int) RETURNS t7 LANGUAGE sql AS $$ SELECT * FROM t7 WHERE id >= k ORDER BY id $$",
+    "CREATE FUNCTION prt(k int) RETURNS t7 LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN SELECT * INTO r FROM t7 WHERE id = k; RETURN r; END $$",
+    "CREATE FUNCTION f1(k int) RETURNS text LANGUAGE sql AS $$ SELECT s FROM t7 WHERE id >= k ORDER BY id $$",
+    "CREATE FUNCTION f2(k int) RETURNS text LANGUAGE sql AS $$ SELECT s FROM t7 WHERE id = k $$",
+    "CREATE FUNCTION fc() RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) FROM t7 $$",
+    "CREATE FUNCTION sqs(k int) RETURNS SETOF int LANGUAGE sql AS $$ SELECT id * 10 FROM t7 WHERE id <= k ORDER BY id DESC $$",
+    "CREATE FUNCTION sfn(k int) RETURNS TABLE (a int, b text) LANGUAGE sql AS $$ SELECT id, s FROM t7 WHERE id <= k ORDER BY id DESC $$",
+    "CREATE FUNCTION pls(k int) RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN FOR i IN 1..coalesce(k, 0) LOOP RETURN NEXT i * 10; END LOOP; END $$",
+    "CREATE FUNCTION pt(k int) RETURNS TABLE (a int, b text) LANGUAGE plpgsql AS $$ BEGIN FOR i IN 1..coalesce(k, 0) LOOP a := i; b := 'r' || i; RETURN NEXT; END LOOP; END $$",
+];
+
+/// A function that returns a table's row, in an expression and in a `FROM`
+/// list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_function_gives_the_row_of_a_table() {
+    answers(ROW_FUNCTIONS, &[
+        ("SELECT rt(1)", "(1,2,x)"),
+        ("SELECT rt(9), rt(9) IS NULL", "NULL|t"),
+        ("SELECT id, rt(id) FROM t7 ORDER BY 1", "1|(1,2,x) / 2|(2,1,y) / 3|(3,,)"),
+        ("SELECT id, (rt(id)).s FROM t7 ORDER BY 1", "1|x / 2|y / 3|NULL"),
+        ("SELECT id, (rt(id + 1)).* FROM t7 ORDER BY 1", "1|2|1|y / 2|3|NULL|NULL / 3|NULL|NULL|NULL"),
+        ("SELECT (rt(1)).*", "1|2|x"),
+        ("SELECT id FROM t7 WHERE (rt(id)).s = 'y'", "2"),
+        ("SELECT (rt((rt(1)).n)).s", "y"),
+        ("SELECT (rt(1)).nokey", "!42703 column \"nokey\" not found in data type t7"),
+        ("SELECT prt(1), (prt(2)).s", "(1,2,x)|y"),
+        ("SELECT (prt(1)).*", "1|2|x"),
+        // The first of its rows, or a row of NULLs.
+        ("SELECT * FROM rr(1)", "1|2|x"),
+        ("SELECT rr(2)", "(2,1,y)"),
+        ("SELECT * FROM rt(9)", "NULL|NULL|NULL"),
+        ("SELECT f1(1), f2(9)", "x|NULL"),
+        ("SELECT * FROM f1(1)", "x"),
+        ("SELECT * FROM f2(9)", "NULL"),
+        ("SELECT * FROM fc()", "3"),
+        ("SELECT id, f1(id) FROM t7 ORDER BY 1", "1|x / 2|y / 3|NULL"),
+        ("SELECT t7.id, x FROM t7, f2(t7.id + 1) x ORDER BY 1", "1|y / 2|NULL / 3|NULL"),
+        ("SELECT t7.id, x.s FROM t7, rr(t7.id + 1) x ORDER BY 1", "1|y / 2|NULL / 3|NULL"),
+        ("SELECT t7.id, x.s FROM t7, prt(t7.id) x ORDER BY 1", "1|x / 2|y / 3|NULL"),
+    ])
+    .await;
+}
+
+/// The rows of a function with their numbers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_rows_of_a_function_are_numbered() {
+    answers(ROW_FUNCTIONS, &[
+        ("SELECT * FROM pls(2) WITH ORDINALITY", "10|1 / 20|2"),
+        ("SELECT pls, ordinality FROM pls(2) WITH ORDINALITY WHERE ordinality > 1", "20|2"),
+        ("SELECT * FROM pt(2) WITH ORDINALITY", "1|r1|1 / 2|r2|2"),
+        ("SELECT * FROM sqs(2) WITH ORDINALITY AS f(v, o)", "20|1 / 10|2"),
+        ("SELECT t7.id, f.* FROM t7, pls(t7.n) WITH ORDINALITY f ORDER BY 1, 3", "1|10|1 / 1|20|2 / 2|10|1"),
+        ("SELECT t7.id, f.* FROM t7, pls(t7.n) WITH ORDINALITY AS f(v, o) ORDER BY 1, 3", "1|10|1 / 1|20|2 / 2|10|1"),
+        ("SELECT t7.id, f.* FROM t7, LATERAL pt(t7.n) WITH ORDINALITY f ORDER BY 1, 4", "1|1|r1|1 / 1|2|r2|2 / 2|1|r1|1"),
+        (
+            "SELECT t7.id, f.* FROM t7 LEFT JOIN LATERAL pt(t7.n) WITH ORDINALITY AS f(x, y, o) ON true ORDER BY 1, 4",
+            "1|1|r1|1 / 1|2|r2|2 / 2|1|r1|1 / 3|NULL|NULL|NULL",
+        ),
+        (
+            "SELECT t7.id, f.* FROM t7, sfn(t7.id) WITH ORDINALITY f ORDER BY 1, 4",
+            "1|1|x|1 / 2|2|y|1 / 2|1|x|2 / 3|3|NULL|1 / 3|2|y|2 / 3|1|x|3",
+        ),
+        ("SELECT t7.id, o FROM t7, pls(t7.n) WITH ORDINALITY AS f(v, o) WHERE o = 2", "1|2"),
+    ])
+    .await;
+}
+
+/// One of the engine's own sets beside one of a function of the database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_kinds_of_sets_stand_side_by_side() {
+    answers(ROW_FUNCTIONS, &[
+        ("SELECT generate_series(1, 2), pls(3)", "1|10 / 2|20 / NULL|30"),
+        ("SELECT unnest(ARRAY['a', 'b']), pls(1)", "a|10 / b|NULL"),
+        ("SELECT sqs(2), generate_series(5, 6)", "20|5 / 10|6"),
+        ("SELECT generate_series(1, 2), f1(1)", "1|x / 2|x"),
+        ("SELECT generate_series(1, 2), (rt(1)).s", "1|x / 2|x"),
+        // Run for each row beside them, the shorter one has no end there yet.
+        (
+            "SELECT id, generate_series(1, 2), pls(n) FROM t7",
+            "!0A000 these set-returning functions are not supported yet in one select list; call them in the FROM list",
+        ),
+    ])
+    .await;
+}

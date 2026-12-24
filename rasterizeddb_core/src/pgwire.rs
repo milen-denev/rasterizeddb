@@ -8219,8 +8219,16 @@ async fn describe_query_text(
         crate::core::rql::select_aliases::written,
         crate::core::rql::closer_operators::rewrite,
         crate::core::sql_scan::constant_order_terms,
-        crate::core::rql::select_sets::rewritten,
-        crate::core::sql_scan::expand_array_calls,
+    ] {
+        if let Some(text) = pass(&catalog) {
+            catalog = text;
+        }
+    }
+    if let Ok(Some(text)) = crate::core::rql::select_sets::rewrite_in(database, &catalog) {
+        catalog = text;
+    }
+    for pass in [
+        crate::core::sql_scan::expand_array_calls as fn(&str) -> Option<String>,
         crate::core::sql_scan::vector_subscripts,
         crate::core::sql_scan::vector_outputs,
         crate::core::sql_scan::upsert_xmax,
@@ -13534,7 +13542,7 @@ pub(crate) fn rewrite_statement_text<'a>(
         stmt = Cow::Owned(text);
     }
     // `SELECT id, generate_series(1, n) FROM t` (`rql::select_sets`).
-    if let Some(text) = crate::core::rql::select_sets::rewrite(&stmt)? {
+    if let Some(text) = crate::core::rql::select_sets::rewrite_in(database, &stmt)? {
         stmt = Cow::Owned(text);
     }
     // `(information_schema._pg_expandarray(a)).n` (`sql_scan::expand_array_calls`).
