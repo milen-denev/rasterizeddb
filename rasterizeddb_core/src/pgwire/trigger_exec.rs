@@ -26,7 +26,7 @@
 //! and `ON CONFLICT` in `trigger_upsert`.
 
 use super::*;
-use super::held_wire::{HeldWire, row_message};
+use super::held_wire::{HeldWire, Reply, row_message};
 use crate::core::rql::policies::RowChecks;
 use crate::core::rql::triggers::{self, Event, PlBlock, PlStmt, Timing, TriggerDef, TriggerStatement};
 
@@ -2914,7 +2914,7 @@ where
             return fail_statement(state, stream, sqlstate_for(&e), &e).await;
         }
     }
-    let mut out = Vec::<u8>::new();
+    let mut out = HeldWire::new(database);
     let fired = trigger_whole::StatementTriggers::of_statement();
     let mut result = Box::pin(fire_in_block(
         database,
@@ -2937,7 +2937,38 @@ where
     {
         result = Err(e);
     }
-    answer(database, state, stream, own_block, &out, result.map(Some)).await
+    answer_held(database, state, stream, own_block, out, result).await
+}
+
+/// [`answer`] with a reply that may wait in a file.
+async fn answer_held<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    own_block: bool,
+    mut out: HeldWire,
+    result: Result<String, Failure>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if own_block {
+        let ended = Box::pin(super::end_own_block(database, state, result.is_ok())).await;
+        if result.is_ok() && let Err((code, message)) = ended {
+            return fail_statement(state, stream, code, &message).await;
+        }
+    }
+    match result {
+        Ok(tag) => {
+            // (What was written may be committed: a file that cannot be read
+            // now ends the connection, not the statement.)
+            while let Some(message) = out.next().map_err(io::Error::other)? {
+                stream.write_all(message).await?;
+            }
+            send_command_complete(stream, &tag).await
+        }
+        Err((code, message)) => fail_statement(state, stream, &code, &message).await,
+    }
 }
 
 /// Ends a statement run as several: its own transaction, when it has one
@@ -2984,7 +3015,7 @@ where
 async fn fire_in_block(
     database: &Arc<Database>,
     state: &mut SessionState,
-    out: &mut Vec<u8>,
+    out: &mut dyn Reply,
     stmt: &str,
     event: Event,
     table: &str,
@@ -3210,7 +3241,7 @@ async fn set_defaults(
 async fn fire_write(
     database: &Arc<Database>,
     state: &mut SessionState,
-    out: &mut Vec<u8>,
+    out: &mut dyn Reply,
     stmt: &str,
     event: Event,
     table: &str,
@@ -3320,7 +3351,11 @@ async fn fire_write(
                     let mut tag = String::new();
                     for (kind, message) in messages(&reply) {
                         match kind {
-                            b'T' | b'D' => out.extend_from_slice(message),
+                            b'T' | b'D' => {
+                                if let Err(e) = out.put(message) {
+                                    return Ok(Err(failure(e)));
+                                }
+                            }
                             b'C' => {
                                 tag = String::from_utf8_lossy(message.get(5..).unwrap_or_default()).trim_end_matches('\0').to_string();
                             }
@@ -3978,17 +4013,12 @@ async fn fire_write(
                     Ok(rows) => rows,
                     Err(e) => return Ok(Err(failure(e))),
                 };
-                if !described && !omit_description {
-                    if let Some(description) = &rows.description {
-                        out.extend_from_slice(description);
-                    }
-                }
+                let description = rows.description.as_ref().filter(|_| !described && !omit_description);
                 described = true;
-                for message in &rows.data {
-                    if let Err(e) = crate::core::cancel::charge(message.len() as u64) {
-                        return Ok(Err(failure(e.as_str().to_string())));
+                for message in description.into_iter().chain(&rows.data) {
+                    if let Err(e) = out.put(message) {
+                        return Ok(Err(failure(e)));
                     }
-                    out.extend_from_slice(message);
                 }
             }
         }
@@ -4006,8 +4036,10 @@ async fn fire_write(
         if !omit_description {
             let text = format!("{with}SELECT {projected}{} WHERE FALSE", beside_row(&beside, &[]));
             if let Ok(rows) = query_resolved_in(database, state, &text, result_formats).await? {
-                if let Some(description) = rows.description {
-                    out.extend_from_slice(&description);
+                if let Some(description) = rows.description
+                    && let Err(e) = out.put(&description)
+                {
+                    return Ok(Err(failure(e)));
                 }
             }
         }
@@ -5606,7 +5638,7 @@ impl Copied {
         let was_capturing = std::mem::replace(&mut state.native_capture, false);
         let kept_result = state.native_result.take();
         let fired = trigger_whole::StatementTriggers::of_statement();
-        let mut out = Vec::new();
+        let mut out = Vec::<u8>::new();
         let ran = async {
             let proposed = Tuples::of_held(rows, columns);
             let wrote = COPIED.scope(std::cell::RefCell::new(Some(proposed)), Box::pin(fire_in_block(

@@ -48,6 +48,27 @@ pub(crate) struct HeldWire {
     room: crate::core::large_memory::Growth,
 }
 
+/// Where a write puts the messages of its reply, which waits until all of it
+/// is done.
+pub(super) trait Reply: Send {
+    fn put(&mut self, message: &[u8]) -> Result<(), String>;
+}
+
+/// In memory, on the statement's account.
+impl Reply for Vec<u8> {
+    fn put(&mut self, message: &[u8]) -> Result<(), String> {
+        crate::core::cancel::charge(message.len() as u64).map_err(|e| e.as_str().to_string())?;
+        self.extend_from_slice(message);
+        Ok(())
+    }
+}
+
+impl Reply for HeldWire {
+    fn put(&mut self, message: &[u8]) -> Result<(), String> {
+        self.push(message)
+    }
+}
+
 impl HeldWire {
     pub(crate) fn new(database: &Arc<Database>) -> HeldWire {
         HeldWire {

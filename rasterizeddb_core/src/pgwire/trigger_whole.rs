@@ -1446,7 +1446,7 @@ async fn with_parts(
         // The statement itself answers the client; a definition is read here.
         let formats = if def.is_none() { result_formats } else { &[] };
         let undescribed = def.is_none() && omit_description;
-        let mut reply = Vec::new();
+        let mut reply = Vec::<u8>::new();
         if let Some((event, table, all)) = by_row {
             let with = clause(&known, body);
             let mine = StatementTriggers { apart: meets, ..fired.clone() };

@@ -335,6 +335,61 @@ async fn a_trigger_is_made_after_the_writes_under_way() {
     assert_eq!(rows[0][0].as_deref(), Some("1,2,3,104"));
 }
 
+/// The rows a triggered write returns wait in a file past the first MiB, and
+/// all come, in their order, before the tag.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_returning_waits_in_a_file() {
+    use crate::pgwire::result_rest::FILED;
+    use std::sync::atomic::Ordering;
+    use tokio::io::AsyncReadExt;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    all(
+        &db,
+        &mut s,
+        &[
+            "CREATE TABLE t (id int PRIMARY KEY)",
+            "CREATE VIEW v AS SELECT id FROM t",
+            "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+            "CREATE TRIGGER x BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()",
+            "CREATE TRIGGER y INSTEAD OF INSERT ON v FOR EACH ROW EXECUTE FUNCTION f()",
+        ],
+    )
+    .await;
+    for target in ["t", "v"] {
+        let sql = format!("INSERT INTO {target} SELECT g FROM generate_series(1, 300) g RETURNING id, repeat('x', 9000)");
+        let filed = FILED.load(Ordering::Relaxed);
+        let Session { state, server, client, .. } = &mut s;
+        let run = Box::pin(crate::pgwire::execute_recorded(&db, state, server, &sql, &[], false, None));
+        let read = async {
+            let (mut described, mut ids) = (0, Vec::new());
+            loop {
+                let kind = client.read_u8().await.unwrap();
+                let len = client.read_i32().await.unwrap() as usize;
+                let mut body = vec![0u8; len - 4];
+                client.read_exact(&mut body).await.unwrap();
+                match kind {
+                    b'T' => described += 1,
+                    b'D' => {
+                        // (The count of values, a length, the id, a length.)
+                        let id = i32::from_be_bytes(body[2..6].try_into().unwrap()) as usize;
+                        assert_eq!(body.len(), 2 + 4 + id + 4 + 9000);
+                        ids.push(String::from_utf8_lossy(&body[6..6 + id]).parse::<usize>().unwrap());
+                    }
+                    b'C' => return (described, ids, String::from_utf8_lossy(&body).trim_end_matches('\0').to_string()),
+                    b'E' => panic!("{}", String::from_utf8_lossy(&body)),
+                    _ => {}
+                }
+            }
+        };
+        let (ran, (described, ids, tag)) = tokio::join!(run, read);
+        ran.unwrap();
+        assert_eq!((described, tag.as_str()), (1, "INSERT 0 300"), "{target}");
+        assert!(ids.into_iter().eq(1..=300), "{target}");
+        assert!(FILED.load(Ordering::Relaxed) > filed, "{target}: nothing waited in a file");
+    }
+}
+
 /// A foreign key's action joins the rows of a `MERGE` whose own clause changed
 /// none: a row trigger that names the other side of them reads its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
