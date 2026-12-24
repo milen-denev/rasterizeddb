@@ -146,20 +146,26 @@ pub(super) async fn parts(sql: &str, item: &Item, database: &Arc<Database>) -> O
             column
         };
         let integer = matches!(ty, DbType::I16 | DbType::I32 | DbType::I64);
+        // A `numeric` is added up exactly, in any order, with its own scale.
+        let numeric = *ty == DbType::DECIMAL;
         // PostgreSQL sums `bigint` as a `numeric`, and the others as `bigint`.
-        let sum = if *ty == DbType::I64 { "NUMERIC(38,0)" } else { "BIGINT" };
+        let sum = match ty {
+            DbType::DECIMAL => "NUMERIC",
+            DbType::I64 => "NUMERIC(38,0)",
+            _ => "BIGINT",
+        };
         let expr = match name.as_str() {
             "count" => format!("sum({})::bigint", keep(format!("count({argument})"), "BIGINT")),
-            "sum" if integer => {
+            "sum" if integer || numeric => {
                 let column = keep(format!("sum({argument})"), sum);
-                if *ty == DbType::I64 { format!("sum({column})") } else { format!("sum({column})::bigint") }
+                if numeric || *ty == DbType::I64 { format!("sum({column})") } else { format!("sum({column})::bigint") }
             }
-            "avg" if integer => {
+            "avg" if integer || numeric => {
                 let column = keep(format!("sum({argument})"), sum);
                 let count = keep(format!("count({argument})"), "BIGINT");
                 format!("sum({column})::numeric / nullif(sum({count}), 0)")
             }
-            "min" | "max" if integer || matches!(ty, DbType::DATE | DbType::TIMESTAMP | DbType::DATETIME) => {
+            "min" | "max" if integer || numeric || matches!(ty, DbType::DATE | DbType::TIMESTAMP | DbType::DATETIME) => {
                 let column = keep(format!("{name}({argument})"), &crate::core::rql::table_functions::sql_type(ty, None, false));
                 format!("{name}({column})")
             }
@@ -178,6 +184,25 @@ pub(super) async fn parts(sql: &str, item: &Item, database: &Arc<Database>) -> O
 mod tests {
     use super::*;
     use crate::core::rql::table_functions::next_item;
+
+    /// Breaks when a `numeric` or `timestamp` series is made whole under
+    /// aggregates its parts can answer, or a float's sum is put together.
+    #[tokio::test]
+    async fn aggregates_that_do_not_depend_on_the_order_are_asked_of_parts() {
+        let db = crate::replication::test_support::in_memory_database().await;
+        let numeric = "generate_series(1.10, 30.7, 0.5) g";
+        let times = "generate_series(timestamp '2026-01-01', timestamp '2026-03-01', interval '1 hour') g";
+        for (list, series, in_parts) in [
+            ("count(*), sum(g), avg(g), min(g), max(g)", numeric, true),
+            ("sum(g * 2) AS s, avg(g / 3) AS a", numeric, true),
+            ("count(*), min(g), max(g)", times, true),
+            ("sum(g::float8)", numeric, false),
+            ("avg(g::float8)", numeric, false),
+        ] {
+            let sql = format!("SELECT {list} FROM {series}");
+            assert_eq!(parts(&sql, &next_item(&sql).unwrap(), &db).await.is_some(), in_parts, "{sql}");
+        }
+    }
 
     /// Breaks when a statement that needs a row past its `LIMIT` is given
     /// fewer.
