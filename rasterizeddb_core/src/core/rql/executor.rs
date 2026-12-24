@@ -5186,13 +5186,10 @@ async fn relation_rows_as_of(
 }
 
 /// Takes a referenced-key lock, waiting for its holder the way `FOR UPDATE`
-/// does: polled, bounded by [`LOCK_WAIT_TIMEOUT`], and ended early by the
-/// statement's own timeout or its client going away.
-///
-/// The bound is what stands in for deadlock detection: two transactions each
-/// inserting a child of the parent the other is deleting would otherwise wait
-/// on each other forever. The timeout is reported as a serialization failure,
-/// which is what it is and what a client retries.
+/// does: polled, ended by the statement's `lock_timeout` (55P03), its own
+/// timeout, its client going away, or a deadlock it is the victim of. Outside
+/// a statement, where none of these can end it, by [`LOCK_WAIT_TIMEOUT`],
+/// reported as a serialization failure.
 async fn acquire_referenced_waiting(
     database: &Arc<Database>,
     table: &str,
@@ -5212,7 +5209,9 @@ async fn acquire_referenced_waiting(
     // (`row_lock_handover_tests`).
     let live = |candidate: TxId| database.transactions.unfinished(candidate);
     let started = std::time::Instant::now();
-    let deadline = started + LOCK_WAIT_TIMEOUT;
+    // As in `acquire_row_lock`.
+    let in_statement = crate::core::cancel::current().is_some();
+    let limit = if in_statement { crate::core::cancel::lock_timeout().limit() } else { Some(LOCK_WAIT_TIMEOUT) };
     let _waiting = database.row_locks.waiting_guard(tx);
     let mut log = crate::core::mvcc::row_locks::WaitLog::new(&database.row_locks, tx, table, "referenced key lock");
     loop {
@@ -5240,7 +5239,12 @@ async fn acquire_referenced_waiting(
         ) {
             return Err(deadlock);
         }
-        if std::time::Instant::now() >= deadline {
+        if limit.is_some_and(|limit| started.elapsed() >= limit) {
+            if in_statement {
+                return Err(format!(
+                    "canceling statement due to lock timeout (waiting for transaction {owner}, which holds a key of \"{table}\")"
+                ));
+            }
             return Err(format!(
                 "could not serialize access: waited {}s for transaction {}, which holds a key \
                  of \"{}\" that a foreign key references",
@@ -15333,8 +15337,8 @@ async fn refuse_write_to_locked_rows(
     Ok(())
 }
 
-/// How long a referenced key is waited for, and a row lock outside a
-/// statement (inside one `lock_timeout` decides), before giving up.
+/// How long a referenced key or a row lock is waited for outside a statement
+/// (inside one `lock_timeout` decides), before giving up.
 ///
 /// A bound rather than an indefinite wait: two transactions each holding what
 /// the other wants would otherwise hang both connections with nothing said.

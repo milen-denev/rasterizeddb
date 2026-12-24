@@ -433,6 +433,7 @@ Several ways around a policy are closed. If a database relies on row-level secur
 ### Advisory locks
 
 - **`pg_advisory_xact_lock` is held until the commit is seen by every session.** It was let go just before, so the next holder could read the rows as they were and write over the change. Outside a block it lasts to the end of the whole statement.
+- **A wait for a key that a foreign key references obeys `lock_timeout`** (55P03) and otherwise lasts until the other transaction ends, as every row lock does. It gave up after 10 seconds with 40001, whatever the setting. A deadlock is still found after a second (40P01).
 - **A wait for an advisory lock ends**: with `lock_timeout`, `statement_timeout`, a cancel, a client that left, and with a deadlock error (40P01) when two sessions wait for each other, row locks included.
 - A key computed from a table's rows or by a function works (`SELECT pg_advisory_xact_lock(id) FROM …`). A lock call beside other select items is refused; the lock was not taken as asked. Two-integer keys out of `integer`'s range are refused; they were cut to another key.
 
