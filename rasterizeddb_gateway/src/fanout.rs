@@ -2016,6 +2016,10 @@ impl Session {
                             Some((*s, r.get(1)?.clone().unwrap_or_default()))
                         })
                         .collect();
+                    if LARGEST.contains(&metric.as_str()) {
+                        out.push(largest(&metric, &answers).unwrap_or_else(|| row.clone()));
+                        continue;
+                    }
                     let value = if counts.contains(&metric.as_str()) {
                         values.iter().filter_map(|(_, v)| v.parse::<i128>().ok()).sum::<i128>().to_string()
                     } else if metric == "free_bytes" {
@@ -2491,7 +2495,8 @@ pub(crate) struct OneStatement {
 /// Which of the statements `role_stmt` applies on every shard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RoleKind {
-    /// CREATE / ALTER / DROP ROLE, USER, GROUP; COMMENT ON ROLE.
+    /// CREATE / ALTER / DROP ROLE, USER, GROUP; COMMENT ON ROLE; ALTER
+    /// DATABASE … SET and RESET.
     Role,
     /// GRANT, REVOKE, ALTER DEFAULT PRIVILEGES.
     Privilege,
@@ -2511,7 +2516,39 @@ pub(crate) fn role_statement_kind(text: &str) -> Option<RoleKind> {
         ("COMMENT", "ON") if w(2) == "ROLE" => Some(RoleKind::Role),
         ("GRANT" | "REVOKE", _) => Some(RoleKind::Privilege),
         ("ALTER", "DEFAULT") if w(2) == "PRIVILEGES" => Some(RoleKind::Privilege),
+        ("ALTER", "DATABASE") if sets_database(t) => Some(RoleKind::Role),
         _ => None,
+    }
+}
+
+/// Whether `t`, an ALTER DATABASE, is `ALTER DATABASE name SET …` or `RESET
+/// …`: a setting its sessions start with, which every shard keeps for
+/// itself (a shard's database has the name the client connects to). `SET
+/// TABLESPACE` is about files.
+fn sets_database(t: &str) -> bool {
+    let Some(at) = t.to_ascii_uppercase().find("DATABASE") else { return false };
+    let rest = t[at + "DATABASE".len()..].trim_start();
+    let rest = match rest.strip_prefix('"') {
+        // A quoted name may have spaces, and quotes written twice.
+        Some(quoted) => {
+            let b = quoted.as_bytes();
+            let mut i = 0;
+            loop {
+                match b.get(i) {
+                    Some(b'"') if b.get(i + 1) == Some(&b'"') => i += 2,
+                    Some(b'"') => break &quoted[i + 1..],
+                    Some(_) => i += 1,
+                    None => return false,
+                }
+            }
+        }
+        None => rest.trim_start_matches(|c: char| !c.is_whitespace()),
+    };
+    let words = crate::session::first_words(rest, 2);
+    match words.first().map(String::as_str) {
+        Some("set") => words.get(1).is_some_and(|w| w != "tablespace"),
+        Some("reset") => words.len() == 2,
+        _ => false,
     }
 }
 
@@ -2525,6 +2562,28 @@ const NOT_SUMMED: &[&str] = &[
     "last_row_id", "next_transaction_id", "oldest_active_transaction", "forgotten_below", "check_constraints", "generated_columns",
     "default_expressions", "path_indexes", "foreign_keys", "unique_constraints", "unique_indexes", "json_columns", "avg_row_bytes",
 ];
+
+/// Metrics that say how long or how old something is: the cluster's is the
+/// largest of its shards'.
+const LARGEST: &[&str] = &["oldest_transaction_seconds"];
+
+/// The row of `metric` with the largest value, and in its last column
+/// (`detail`) the shard it is from: what it names is on that shard.
+fn largest(metric: &str, answers: &[ShardAnswer]) -> Option<Vec<Option<String>>> {
+    let (_, shard, row) = answers
+        .iter()
+        .filter_map(|(s, _, rows)| {
+            let r = rows.iter().find(|r| r.first().and_then(|c| c.as_deref()) == Some(metric))?;
+            Some((r.get(1)?.as_deref()?.parse::<i128>().ok()?, *s, r))
+        })
+        // The first shard of those with the same value.
+        .max_by_key(|&(v, s, _)| (v, std::cmp::Reverse(s)))?;
+    let mut row = row.clone();
+    if let Some(Some(detail)) = row.get_mut(2) {
+        *detail = format!("shard {shard}: {detail}");
+    }
+    Some(row)
+}
 
 /// One plain batch's whole reply on `shard`, every chunk fetched.
 pub(crate) async fn collect_pg(core: Rc<Core>, shard: u32, id: u64, req: Vec<u8>) -> Result<Vec<u8>, (String, String)> {
@@ -2842,9 +2901,18 @@ fn type_name(oid: u32) -> &'static str {
         1082 => "date",
         1114 => "timestamp",
         1184 => "timestamptz",
+        1083 => "time",
+        1266 => "timetz",
+        1186 => "interval",
         2950 => "uuid",
         3802 => "jsonb",
         114 => "json",
+        // The catalogue's own: an oid is ordered as a number. The engine has
+        // no column of type "char" (18).
+        26 => "oid",
+        19 => "name",
+        869 => "inet",
+        650 => "cidr",
         _ => "text",
     }
 }
@@ -3010,12 +3078,39 @@ mod role_statement_tests {
             ("REVOKE ALL ON orders FROM app", Some(RoleKind::Privilege)),
             ("GRANT admin TO app", Some(RoleKind::Privilege)),
             ("ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO app", Some(RoleKind::Privilege)),
+            ("ALTER DATABASE shop SET statement_timeout = '5s'", Some(RoleKind::Role)),
+            ("alter database shop reset all;", Some(RoleKind::Role)),
+            ("ALTER DATABASE \"my \"\"shop\"\" set\" SET lock_timeout TO 100", Some(RoleKind::Role)),
+            ("ALTER DATABASE \"a set\" RENAME TO b", None),
+            ("ALTER DATABASE \"open SET x = 1", None),
+            ("ALTER DATABASE shop SET TABLESPACE fast", None),
+            ("ALTER DATABASE shop OWNER TO app", None),
+            ("ALTER DATABASE shop CHARACTER SET utf8mb4", None),
+            ("ALTER DATABASE", None),
             ("ALTER TABLE orders ADD COLUMN x INT", None),
             ("CREATE TABLE roles (id INT)", None),
             ("SELECT 'GRANT'", None),
             ("GRANT SELECT ON a TO b; DROP TABLE a", None),
         ] {
             assert_eq!(role_statement_kind(sql), kind, "{sql}");
+        }
+    }
+
+    /// The oldest transaction of the cluster is one shard's, not the sum.
+    #[test]
+    fn an_age_is_the_largest_of_the_shards() {
+        let row = |v: &str, d: &str| vec![Some("oldest_transaction_seconds".to_string()), Some(v.to_string()), Some(d.to_string())];
+        let answers: Vec<ShardAnswer> = vec![(0, vec![], vec![row("9", "pid 7")]), (1, vec![], vec![row("40", "pid 3")]), (2, vec![], vec![row("40", "pid 4")])];
+        assert_eq!(largest("oldest_transaction_seconds", &answers), Some(row("40", "shard 1: pid 3")));
+        assert_eq!(largest("open_transactions", &answers), None);
+    }
+
+    /// A gathered copy keeps the types it can: a number is not ordered as
+    /// text.
+    #[test]
+    fn a_gathered_column_keeps_its_type() {
+        for (oid, name) in [(26, "oid"), (19, "name"), (18, "text"), (25, "text"), (1186, "interval"), (20, "bigint")] {
+            assert_eq!(type_name(oid), name, "{oid}");
         }
     }
 }

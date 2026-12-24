@@ -450,6 +450,14 @@ to `N` of them instead. This is for clients that connect per request.
 - An idle session is closed after `session_pool_idle_secs`.
 - `SHOW GATEWAY` counts the reuses in `virtual_sessions_reused`.
 
+### Roles and settings of a database
+
+`CREATE`, `ALTER` and `DROP ROLE`, `GRANT`, `REVOKE`, `ALTER DEFAULT
+PRIVILEGES` and `ALTER DATABASE name SET` and `RESET` are applied on every
+shard: the home shard first, then the others, outside a transaction block. A
+shard that refuses is named with the shards that took the statement; run it
+again. A login pinned to one shard changes that shard alone.
+
 ### Prepared statements
 
 - Parse, Bind, Describe, Execute and Close are forwarded unchanged.
