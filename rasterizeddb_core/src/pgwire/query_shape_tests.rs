@@ -581,6 +581,17 @@ const PLPGSQL_ROWS_FOR_EACH_ROW_AROUND_THE_CALL: &[Answer] = &[
     ("SELECT id, (SELECT sum(x) FROM pf(id) x) AS s FROM pt ORDER BY id", "1|10 / 2|30 / 3|60 / 4|100"),
     ("SELECT id, (SELECT count(*) FROM pf(pt.n) x, pf(pt.id) y WHERE x < y) AS s FROM pt ORDER BY id", "1|0 / 2|1 / 3|0 / 4|0"),
     ("SELECT id FROM pt WHERE id > 1 AND (SELECT max(x) FROM pf(pt.id) x) = 30", "3"),
+    // What is beside the call leaves none for some of the rows around it.
+    ("SELECT id, (SELECT count(*) FROM pf(pt.n) x WHERE pt.id = 1) AS s FROM pt ORDER BY id", "1|2 / 2|0 / 3|0 / 4|0"),
+    ("SELECT id, (SELECT count(*) FROM pt q, pf(pt.n) x WHERE q.id = pt.id AND q.id > 2) AS s FROM pt ORDER BY id", "1|0 / 2|0 / 3|0 / 4|0"),
+    ("SELECT id, (SELECT count(*) FROM generate_series(1, pt.n) y, pf(pt.n) x) AS s FROM pt ORDER BY id", "1|4 / 2|1 / 3|0 / 4|0"),
+    ("SELECT id, (SELECT count(*) FROM pt q LEFT JOIN pf(pt.n) x ON true WHERE q.id = pt.id) AS s FROM pt ORDER BY id", "1|2 / 2|1 / 3|1 / 4|1"),
+    ("SELECT id FROM pt WHERE EXISTS (SELECT 1 FROM pt q, pf(pt.n) x WHERE q.id = pt.id AND q.id = 1) ORDER BY id", "1"),
+    ("SELECT id, (SELECT count(*) FROM (SELECT pt.n AS z) q, pf(q.z) x) AS s FROM pt ORDER BY id", "1|2 / 2|1 / 3|0 / 4|0"),
+    ("SELECT id, (SELECT count(*) FROM pf(pt.n) x, pf(x / 10) y) AS s FROM pt ORDER BY id", "1|3 / 2|1 / 3|0 / 4|0"),
+    ("SELECT id, (SELECT count(*) FROM pf(id) x, pf(pt.id) y) AS s FROM pt ORDER BY id", "1|1 / 2|4 / 3|9 / 4|16"),
+    ("SELECT id, (SELECT (SELECT count(*) FROM pf(pt.n) x) FROM pt q WHERE q.id = pt.id AND q.id > 2) AS s FROM pt ORDER BY id", "1|NULL / 2|NULL / 3|0 / 4|0"),
+    ("SELECT id, (SELECT count(*) FROM pt q JOIN LATERAL pf(q.n + pt.n) x ON true WHERE q.id = pt.id AND pt.id < 3) AS s FROM pt ORDER BY id", "1|4 / 2|2 / 3|0 / 4|0"),
     ("SELECT id, x FROM pc WHERE x = 5", ""),
     ("SELECT id, x FROM pv ORDER BY id, x", "1|10 / 1|20 / 2|10"),
     ("SELECT id, y FROM pv2 ORDER BY id, y", "1|10 / 1|20 / 2|10"),
@@ -588,6 +599,20 @@ const PLPGSQL_ROWS_FOR_EACH_ROW_AROUND_THE_CALL: &[Answer] = &[
     ("SELECT pt.id, (SELECT count(*) FROM pv WHERE pv.id = pt.id) AS c FROM pt ORDER BY id", "1|2 / 2|1 / 3|0 / 4|0"),
 ];
 const PLPGSQL_ROWS_FOR_EACH_ROW_AROUND_THE_CALL_REFUSED: &[Refusal] = &[];
+
+/// A `character(n)` beside a query in a COALESCE keeps its blanks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_padded_value_beside_a_query_in_a_coalesce() {
+    let setup = ["CREATE TABLE t (id int, c char(4), v text)", "INSERT INTO t VALUES (1, 'a', 'a'), (2, 'b', 'b')"];
+    let cases: &[Answer] = &[
+        ("SELECT coalesce((SELECT 'a'::char(3)), max(c)) FROM t", "a  "),
+        ("SELECT coalesce((SELECT c FROM t WHERE id = 9), max(c)) FROM t", "b   "),
+        ("SELECT coalesce((SELECT c FROM t WHERE id = 9), max(v), 'zz ') FROM t", "b"),
+        ("SELECT coalesce((SELECT v FROM t WHERE id = 9), max(c)) FROM t", "b"),
+        ("SELECT coalesce(max(c), (SELECT 'a'::char(3))) FROM t", "b   "),
+    ];
+    check("a_padded_value_beside_a_query_in_a_coalesce", &setup, cases, &[]).await;
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn plpgsql_rows_for_each_row_around_the_call() {

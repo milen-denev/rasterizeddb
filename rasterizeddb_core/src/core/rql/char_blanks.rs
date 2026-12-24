@@ -742,6 +742,12 @@ impl One<'_> {
                 }
                 if t.paren(a) {
                     self.inside(a, b, at, hi, &mut more, depth + 1);
+                    continue;
+                }
+                let mut read = Vec::new();
+                if let Some(value) = self.kept(a, b, at, hi, true, &mut read, depth + 1) {
+                    add(&mut more, read);
+                    more.push((t.t[a].start, t.t[b - 1].end, value));
                 }
             }
             add(edits, more);
@@ -1764,6 +1770,16 @@ mod tests {
             "SELECT COALESCE((SELECT array_agg( ~c~ ORDER BY id) AS array_agg FROM t), '{}'::text[])",
         );
         assert_eq!(rewrite("SELECT coalesce((SELECT v FROM t), (SELECT c FROM t))", &chars), None);
+        assert_eq!(rewrite("SELECT coalesce((SELECT v FROM t), max(c)) FROM t", &chars), None);
+        // The value beside the query keeps its blanks too.
+        check(
+            "SELECT coalesce((SELECT 'a'::char(3)), max(c)) FROM t",
+            "SELECT coalesce((SELECT ~'a'::char(3)~ AS bpchar), max( ~c~ )) FROM t",
+        );
+        check(
+            "SELECT coalesce((SELECT c FROM t LIMIT 1), max(v), 'zz ') FROM t",
+            "SELECT coalesce((SELECT ~c~ AS c FROM t LIMIT 1), max(v), 'zz ') FROM t",
+        );
     }
 
     #[test]
@@ -1829,7 +1845,6 @@ mod tests {
             "SELECT to_json(x), count(*) FROM (SELECT coalesce(c, d) AS x FROM t) s GROUP BY x",
             "SELECT ARRAY[v, c], ARRAY['a'], (SELECT v FROM t) FROM t",
             "WITH w AS (SELECT coalesce(c, 'zz') AS x FROM t) SELECT a.x, (SELECT count(*) FROM (SELECT * FROM w) q) FROM w a",
-            "SELECT coalesce((SELECT 'a'::char(3)), max(c)) FROM t",
             "SELECT * FROM (SELECT c, v FROM t) s",
             "SELECT coalesce(c, 'zz') INTO v FROM t",
             // The column more would be seen.

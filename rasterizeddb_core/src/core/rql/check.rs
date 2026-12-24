@@ -987,7 +987,7 @@ pub(crate) fn matches_of_a_where(text: &str) -> Result<String, String> {
         if let Err(e @ crate::core::rql::pg_regex::PgRegexError::Invalid(_)) =
             crate::core::rql::pg_regex::compile_cached(&pattern, flags)
         {
-            if has_a_constant_term(&lowered) {
+            if a_constant_decides(&lowered, at) {
                 break;
             }
             return Err(e.message());
@@ -1166,51 +1166,103 @@ fn is_a_condition(text: &str, mut start: usize, mut end: usize) -> bool {
     }
 }
 
-/// Whether a term of `text`'s `AND`s and `OR`s, at any depth, reads no column.
-fn has_a_constant_term(text: &str) -> bool {
-    let constant = |term: &str| {
-        matches!(term.to_ascii_uppercase().as_str(), "TRUE" | "FALSE" | "NULL")
-            || crate::core::rql::expr::parse_condition(term, &[]).is_ok_and(|condition| {
-                crate::core::rql::expr::eval_condition(&condition, &crate::core::row::row::Row::default(), &[]).is_ok()
-            })
-    };
-    let bytes = text.as_bytes();
-    let (mut start, mut i) = (0, 0);
-    while i <= bytes.len() {
-        if i < bytes.len() && matches!(bytes[i], b'\'' | b'"') {
-            i = crate::core::sql_scan::quoted_end(bytes, i, bytes[i]).max(i + 1);
-            continue;
+/// The parts of `text` that `word`, `AND` or `OR`, joins outside its
+/// parentheses, by their bytes.
+fn joined_by(text: &str, word: &str) -> Vec<std::ops::Range<usize>> {
+    use crate::core::rql::join::find_keyword;
+    let mut out = Vec::new();
+    let (mut start, mut read) = (0, 0);
+    while let Some(at) = find_keyword(text, word, read) {
+        // The `AND` of a `BETWEEN` is its own.
+        let between = word == "AND" && find_keyword(&text[read..at], "BETWEEN", 0).is_some();
+        read = at + word.len();
+        if !between {
+            out.push(start..at);
+            start = read;
         }
-        let word_start = i == 0 || !crate::core::sql_scan::is_identifier_byte(bytes[i - 1]);
-        let connective = ["AND", "OR"]
-            .into_iter()
-            .find(|w| word_start && text.is_char_boundary(i) && crate::core::sql_scan::starts_with_keyword(&text[i..], w));
-        if i < bytes.len() && connective.is_none() {
-            i += 1;
-            continue;
-        }
-        // Without what opens around it or closes after it.
-        let mut term = text[start..i.min(text.len())].trim();
-        loop {
-            if let Some(rest) = crate::core::rql::lexer_query::leading_word(term, "NOT") {
-                term = rest;
-            } else if term.starts_with('(') && crate::core::sql_scan::matching_close(term, 0).is_none() {
-                term = term[1..].trim_start();
-            } else {
-                break;
+    }
+    out.push(start..text.len());
+    out
+}
+
+/// The value of a condition that constants decide, NULL as `Some(None)`;
+/// `None` where a column does.
+fn constant_value(condition: &str) -> Option<Option<bool>> {
+    crate::core::stack_limit::check().ok()?;
+    let mut term = condition.trim();
+    let mut negated = false;
+    loop {
+        for (word, decides) in [("OR", true), ("AND", false)] {
+            let parts = joined_by(term, word);
+            if parts.len() == 1 {
+                continue;
             }
+            let values: Vec<_> = parts.into_iter().map(|part| constant_value(&term[part])).collect();
+            let value = match () {
+                _ if values.contains(&Some(Some(decides))) => Some(decides),
+                _ if values.contains(&None) => return None,
+                _ if values.contains(&Some(None)) => None,
+                _ => Some(!decides),
+            };
+            return Some(value.map(|value| value != negated));
         }
-        while !term.is_empty() {
-            if constant(term) {
+        if crate::core::sql_scan::starts_with_keyword(term, "NOT") {
+            term = term["NOT".len()..].trim_start();
+            negated = !negated;
+        } else if term.starts_with('(') && crate::core::sql_scan::matching_close(term, 0) == Some(term.len() - 1) {
+            term = term[1..term.len() - 1].trim();
+        } else {
+            break;
+        }
+    }
+    let read = crate::core::rql::expr::parse_cond(term, &[]).ok()?;
+    let value = crate::core::rql::expr::eval_cond_3vl(&read, &crate::core::row::row::Row::default(), &[]).ok()?;
+    Some(value.map(|value| value != negated))
+}
+
+/// Whether a constant decides an `AND` or `OR` of `text` that the match at
+/// the byte `at` is in: the planner drops the match then, its pattern unread.
+fn a_constant_decides(text: &str, at: usize) -> bool {
+    let (mut term, mut at) = (text.trim_end().trim_end_matches(';'), at);
+    let mut negated = false;
+    'inward: loop {
+        let trimmed = term.trim_start();
+        at -= term.len() - trimmed.len();
+        term = trimmed.trim_end();
+        for (word, decides) in [("OR", true), ("AND", false)] {
+            let parts = joined_by(term, word);
+            if parts.len() == 1 {
+                continue;
+            }
+            let Some(own) = parts.iter().find(|part| part.contains(&at)).cloned() else { return false };
+            // A NULL is as good as FALSE where a row is chosen.
+            let decided = parts.into_iter().filter(|part| *part != own).any(|part| match constant_value(&term[part]) {
+                Some(Some(value)) => value == decides,
+                Some(None) => word == "AND" || negated,
+                None => false,
+            });
+            if decided {
                 return true;
             }
-            let Some(rest) = term.strip_suffix(')') else { break };
-            term = rest.trim_end();
+            at -= own.start;
+            term = &term[own];
+            continue 'inward;
         }
-        i += connective.map_or(1, str::len);
-        start = i;
+        let cut = if crate::core::sql_scan::starts_with_keyword(term, "NOT") {
+            negated = !negated;
+            "NOT".len()..term.len()
+        } else if term.starts_with('(') {
+            // What is after it tests its truth.
+            match crate::core::sql_scan::matching_close(term, 0) {
+                Some(close) if at < close => 1..close,
+                _ => return false,
+            }
+        } else {
+            return false;
+        };
+        at -= cut.start;
+        term = &term[cut];
     }
-    false
 }
 
 /// `a @@ b` (outside quotes) as the comparison `(ts_match_xx(a, b) =
@@ -1685,15 +1737,15 @@ fn find_keyword(upper: &str, keyword: &str) -> Option<usize> {
 mod tests {
     use super::*;
 
-    /// A constant that is no pattern is refused, but where the planner may
-    /// have decided the condition by another constant.
+    /// A constant that is no pattern is refused, but where the planner has
+    /// decided the condition by another constant.
     #[test]
     fn a_wrong_pattern_beside_a_constant_term_is_left_to_the_rows() {
-        for refused in ["s ~ '('", "id < 0 AND s ~ '('", "s ~ 'a' OR (id = 1 AND NOT s !~* '(')", "t = ' OR 1=1 OR ' OR s ~ '('"] {
+        for refused in ["s ~ '('", "id < 0 AND s ~ '('", "s ~ 'a' OR (id = 1 AND NOT s !~* '(')", "t = ' OR 1=1 OR ' OR s ~ '('", "s ~ '(' OR (1 = 0)", "s ~ '(' OR NOT (lower('A') = 'a')", "id = 9 AND 1 = 1 AND s ~ '('", "(1 = 0 AND id = 1) OR s ~ '('", "s ~ '(' OR NULL", "(s ~ '(' OR 1 = 0) IS TRUE"] {
             let e = matches_of_a_where(refused).expect_err(refused);
             assert_eq!(e, "invalid regular expression: parentheses () not balanced", "{refused}");
         }
-        for left in ["'(' = '(' OR s ~ '('", "id < 5 AND (1 = 0 AND s ~ '(')", "id < 5 AND (s ~ '(' OR NOT (lower('A') = 'b'))", "TRUE OR s ~ '('"] {
+        for left in ["'(' = '(' OR s ~ '('", "id < 5 AND (1 = 0 AND s ~ '(')", "id < 5 AND (s ~ '(' OR NOT (lower('A') = 'b'))", "id < 5 AND (s ~ '(' OR ((1 = 1)))", "TRUE OR s ~ '('", "(1 = 1 AND 2 = 2) OR s ~ '('", "(1 = 1 OR id = 1) OR s ~ '('", "s ~ '(' AND (NULL)", "id = 1 OR ((1 = 0 OR s ~ '(') AND 1 = 0)", "1 BETWEEN 0 AND 2 OR s ~ '('", "(s ~ '(' OR 1 = 1) IS TRUE"] {
             assert_eq!(matches_of_a_where(left).unwrap(), lower_regex_operators(left, REGEXP_OPERATOR), "{left}");
         }
     }

@@ -1149,26 +1149,44 @@ pub(crate) fn arguments_query(
             })
         })
     };
-    if nested && (end == from || items_read_around || arguments.iter().any(|a| reads_around(a)) || terms.iter().any(|term| reads_around(term))) {
+    // Where the arguments read those alone, the statement asks for the rows of
+    // each row of theirs, whatever the items beside the call leave of them.
+    let around_alone =
+        nested && arguments.iter().any(|a| reads_around(a)) && arguments.iter().all(|a| reads_none_of(a, &beside));
+    if around_alone {
+        terms.clear();
+    } else if nested && arguments.iter().any(|a| reads_around(a)) {
+        // Nor what a condition on those alone leaves.
+        terms.retain(|term| !reads_none_of(term, &beside));
+    }
+    if nested && (around_alone || end == from || items_read_around || arguments.iter().any(|a| reads_around(a)) || terms.iter().any(|term| reads_around(term))) {
         // (An aggregate of theirs is over their groups.)
         if arguments.iter().any(|a| crate::core::rql::distinct_on::calls_an_aggregate(a)) {
             return None;
         }
-        let mut lists = vec![read];
+        let mut lists = vec![if around_alone { (from, from) } else { (from, end) }];
+        let mut further = around_alone;
         for &(lo, hi, holder) in &levels[1..] {
             let (list, conditions) = match around(&t, lo, hi, holder)? {
                 Some(found) => found,
                 None => continue,
             };
+            // As well for a query between them and the call.
+            further = further && arguments.iter().all(|a| reads_none_of(a, &names_of_items(&t, list.0, list.1).0));
+            if further {
+                continue;
+            }
             lists.push(list);
             terms.extend(conditions);
         }
-        lists.retain(|list| !list.is_empty());
+        lists.retain(|(from, end)| from < end);
         lists.reverse();
-        if lists.is_empty() {
-            return None;
+        let (outermost, others) = lists.split_first()?;
+        read = t.span(outermost.0, outermost.1).to_string();
+        for &(from, end) in others {
+            read.push_str(", ");
+            read.push_str(&after_others(&t, from, end));
         }
-        read = lists.join(", ");
     }
 
     // The `WITH` queries it may name.
@@ -1245,16 +1263,76 @@ fn names_of_items(t: &Text<'_>, from: usize, end: usize) -> (Vec<String>, bool) 
     (names, around)
 }
 
+/// Whether `argument` names none of the items `beside` the call. Not so where
+/// it has a name that cannot be told: a column without its relation.
+fn reads_none_of(argument: &str, beside: &[String]) -> bool {
+    const WORDS: &[&str] = &[
+        "CAST", "CASE", "WHEN", "THEN", "ELSE", "END", "AND", "OR", "NOT", "IS", "NULL", "TRUE", "FALSE", "IN", "BETWEEN", "LIKE",
+        "ILIKE", "DISTINCT", "FROM", "ARRAY",
+    ];
+    let Some(t) = Text::new(argument) else { return false };
+    let mut i = 0;
+    while i < t.t.len() {
+        // `CAST(x AS double precision)`: the type.
+        if t.is(i, "AS") {
+            while i < t.t.len() && t.kind(i) != Some(Kind::Close) {
+                i = t.next(i);
+            }
+            continue;
+        }
+        let part = i > 0 && t.kind(i - 1) == Some(Kind::Dot);
+        let of_a_type = i > 1 && t.text(i - 1) == ":" && t.text(i - 2) == ":";
+        if let Some(name) = t.name(i)
+            // (`q` in `public.q.n`.)
+            && (!part || t.kind(i + 1) == Some(Kind::Dot))
+            && !of_a_type
+            && !t.paren(i + 1)
+            && !t.is_any(i, WORDS)
+            && (t.kind(i + 1) != Some(Kind::Dot) || beside.contains(&name))
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The items `from..end` of a `FROM` list, put behind those of the queries
+/// around them: a derived table that reads one of these is beside it then,
+/// which takes a `LATERAL`.
+fn after_others(t: &Text<'_>, from: usize, end: usize) -> String {
+    let start = t.t[from].start;
+    let mut edits = Vec::new();
+    let mut item = true;
+    let mut i = from;
+    while i < end {
+        if t.paren(i) && item {
+            if !t.opens_query(i + 1) {
+                // Joined items in parentheses.
+                i += 1;
+                continue;
+            }
+            if names_of_items(t, i, t.next(i)).1 {
+                let at = t.t[i].start - start;
+                edits.push((at..at, "LATERAL ".to_string()));
+            }
+        }
+        item = t.kind(i) == Some(Kind::Comma) || t.is(i, "JOIN");
+        i = t.next(i);
+    }
+    crate::core::sql_scan::put_in(t.span(from, end), edits)
+}
+
 /// The name at token `i` where it qualifies another: `t` of `t.a`.
 fn qualifier(t: &Text<'_>, i: usize) -> Option<String> {
     (t.kind(i + 1) == Some(Kind::Dot) && (i == 0 || t.kind(i - 1) != Some(Kind::Dot))).then(|| t.name(i)).flatten()
 }
 
 /// Of the query in `lo..hi` whose token `holder` is, or holds, a query of its
-/// own: the relations that one can read, and the terms of the `WHERE` that
-/// hold for their rows. `Some(None)` where there is no query or none of them;
-/// `None` where they cannot be read by themselves.
-fn around<'s>(t: &Text<'s>, lo: usize, hi: usize, holder: usize) -> Option<Option<(String, Vec<&'s str>)>> {
+/// own: the relations that one can read, by their tokens, and the terms of the
+/// `WHERE` that hold for their rows. `Some(None)` where there is no query or
+/// none of them; `None` where they cannot be read by themselves.
+fn around<'s>(t: &Text<'s>, lo: usize, hi: usize, holder: usize) -> Option<Option<((usize, usize), Vec<&'s str>)>> {
     let mut select = None;
     let mut i = lo;
     while i < holder {
@@ -1280,7 +1358,7 @@ fn around<'s>(t: &Text<'s>, lo: usize, hi: usize, holder: usize) -> Option<Optio
             true => Some(None),
             // (Or a condition of a join, or one that keeps the item's rows.)
             false if end == holder || t.is_any(end - 1, &["RIGHT", "FULL", "NATURAL"]) => None,
-            false => Some(Some((t.span(from + 1, end).to_string(), Vec::new()))),
+            false => Some(Some(((from + 1, end), Vec::new()))),
         };
     }
     let mut terms = Vec::new();
@@ -1292,7 +1370,11 @@ fn around<'s>(t: &Text<'s>, lo: usize, hi: usize, holder: usize) -> Option<Optio
             }
         }
     }
-    Some(Some((t.span(from + 1, past).trim_end_matches(';').to_string(), terms)))
+    let mut end = past;
+    while end > from + 1 && t.text(end - 1) == ";" {
+        end -= 1;
+    }
+    Some(Some(((from + 1, end), terms)))
 }
 
 /// The terms of a condition that an `AND` joins; the whole of one with an `OR`
@@ -1366,16 +1448,28 @@ mod tests {
             ),
             (
                 "SELECT * FROM st, LATERAL (SELECT max(a) FROM sv, f(st.n) x WHERE sv.id = st.id) l WHERE st.id = 1",
-                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st, sv WHERE (sv.id = st.id) LIMIT 9"),
+                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st LIMIT 9"),
             ),
             // A table that goes by its alias is not the one around it.
             (
                 "SELECT (SELECT count(*) FROM st q, f(st.n) x WHERE q.id = st.id) FROM st",
-                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st, st q WHERE (q.id = st.id) LIMIT 9"),
+                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st LIMIT 9"),
             ),
             (
                 "SELECT (SELECT count(*) FROM g(st.id) AS y, f(st.n) x) FROM st",
-                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st, g(st.id) AS y LIMIT 9"),
+                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st LIMIT 9"),
+            ),
+            (
+                "SELECT (SELECT count(*) FROM (SELECT st.id AS a) y, f(st.n) x WHERE y.a = 1 AND st.id = 2) FROM st WHERE st.id > 0",
+                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st WHERE (st.id > 0) LIMIT 9"),
+            ),
+            (
+                "SELECT (SELECT (SELECT count(*) FROM f(st.n) x) FROM su q WHERE q.id = st.id AND q.id > 2) FROM st",
+                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st LIMIT 9"),
+            ),
+            (
+                "SELECT (SELECT (SELECT count(*) FROM f(st.n) x) FROM st WHERE st.id > 2) FROM su",
+                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM su, st WHERE (st.id > 2) LIMIT 9"),
             ),
             (
                 "SELECT (SELECT count(*) FROM (sv JOIN st ON st.id = sv.id), f(st.n) x WHERE sv.id > 1) FROM su",
@@ -1387,6 +1481,61 @@ mod tests {
             let start = sql.find("f(st.n)").unwrap();
             let found = arguments_query(sql, &(start..start + 7), &["st.n".to_string()], &["a".to_string()], 9);
             assert_eq!(found.as_ref().map(|(text, _)| text.as_str()), want, "{sql}");
+        }
+    }
+
+    /// An argument that reads an item beside the call: what the item reads of
+    /// the queries around them is read with it.
+    #[test]
+    fn the_arguments_of_a_call_are_read_from_the_items_beside_it() {
+        for (sql, argument, want) in [
+            (
+                "SELECT (SELECT count(*) FROM st q, f(q.n) x WHERE q.id = st.id) FROM st",
+                "CAST((q.n) AS text)",
+                "SELECT DISTINCT CAST((q.n) AS text) AS __rdb_a1 FROM st, st q WHERE (q.id = st.id) LIMIT 9",
+            ),
+            (
+                "SELECT (SELECT count(*) FROM (SELECT st.id AS a) y, f(y.a) x) FROM st",
+                "y.a",
+                "SELECT DISTINCT y.a AS __rdb_a1 FROM st, LATERAL (SELECT st.id AS a) y LIMIT 9",
+            ),
+            (
+                "SELECT (SELECT count(*) FROM (su JOIN (SELECT st.id AS a) y ON su.id IN (SELECT 1)), g(y.a, 2) z, f(y.a) x) FROM st",
+                "y.a + st.n",
+                "SELECT DISTINCT y.a + st.n AS __rdb_a1 FROM st, (su JOIN LATERAL (SELECT st.id AS a) y ON su.id IN (SELECT 1)), g(y.a, 2) z LIMIT 9",
+            ),
+            (
+                "SELECT (SELECT count(*) FROM (SELECT id FROM su) y, f(y.id) x WHERE y.id = st.id) FROM st",
+                "y.id",
+                "SELECT DISTINCT y.id AS __rdb_a1 FROM st, (SELECT id FROM su) y WHERE (y.id = st.id) LIMIT 9",
+            ),
+            (
+                "SELECT (SELECT count(*) FROM su q, f(q.n) x WHERE q.id = st.id AND st.id < 3 AND q.id > 1) FROM st",
+                "q.n + st.n",
+                "SELECT DISTINCT q.n + st.n AS __rdb_a1 FROM st, su q WHERE (q.id = st.id) AND (q.id > 1) LIMIT 9",
+            ),
+        ] {
+            let start = sql.find("f(").unwrap();
+            let end = start + sql[start..].find(')').unwrap() + 1;
+            let found = arguments_query(sql, &(start..end), &[argument.to_string()], &["a".to_string()], 9);
+            assert_eq!(found.as_ref().map(|(text, _)| text.as_str()), Some(want), "{sql}");
+        }
+    }
+
+    #[test]
+    fn an_argument_of_the_queries_around_the_call() {
+        let beside = ["q".to_string()];
+        for (argument, alone) in [
+            ("CAST((CAST((st.n) AS double precision)) AS text)", true),
+            ("(CASE WHEN TRUE THEN CAST((st.n + 1) AS text) END)", true),
+            ("abs(st.n)::text", true),
+            ("st.n + q.n", false),
+            ("st.n + n", false),
+            ("f(q)", false),
+            ("public.q.n", false),
+            ("public.st.n", true),
+        ] {
+            assert_eq!(reads_none_of(argument, &beside), alone, "{argument}");
         }
     }
 

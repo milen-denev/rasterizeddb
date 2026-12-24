@@ -1663,9 +1663,9 @@ impl CallByRow {
         self.call.rows.as_ref()
     }
 
-    /// The arguments as they are written, shown as text.
-    pub(crate) fn arguments(&self) -> Result<Vec<String>, Refusal> {
-        shown_arguments(&self.call.routine, &self.call.args)
+    /// The arguments shown as text, each column with its relation.
+    pub(crate) fn arguments(&self) -> Vec<String> {
+        self.placed.clone()
     }
 
     /// `sql` with the rows kept under `key` in the call's place.
@@ -1755,9 +1755,12 @@ pub async fn call_by_row(
         let placed = call_scope::placed(&names, &call.span, ROWS, &[], &|n: &str| columns_of(database, &views, n))
             .map_err(|refused| refused.of(&routine.name))?;
         let shown = shown_arguments(&routine, &placed.args)?;
+        // After another item the planner reads a column of the queries around
+        // this one in a `LATERAL` item alone.
+        let lateral = placed.lateral || placed.outside && after_an_item(sql, call.span.start);
         call.span.end = end.unwrap_or(call.span.end);
         let call = RunCall { span: call.span, bare: false, routine, args: call.args, rows: Some(rows), list, ordinality };
-        return Ok(Some(CallByRow { call, placed: shown, lateral: placed.lateral }));
+        return Ok(Some(CallByRow { call, placed: shown, lateral }));
     }
     Ok(None)
 }
@@ -2151,7 +2154,7 @@ fn placed_call(
     routine: &Routine,
     columns: call_scope::Columns<'_>,
 ) -> Result<call_scope::Placed, Refusal> {
-    let as_written = || call_scope::Placed { args: call.args.clone(), body: None, lateral: false };
+    let as_written = || call_scope::Placed { args: call.args.clone(), body: None, lateral: false, outside: false };
     if call.args.is_empty() || call.args.len() != routine.arg_types.len() {
         return Ok(as_written());
     }
@@ -2171,7 +2174,7 @@ pub(super) fn stored_call_text(text: &call_scope::Text<'_>, call: &Call, routine
         // body that reads a table: refused when it is declared. One an older
         // release took is evaluated as it was.
         Err(("0A000", _)) if !text.in_a_query(call.span.start) => {
-            call_scope::Placed { args: call.args.clone(), body: None, lateral: false }
+            call_scope::Placed { args: call.args.clone(), body: None, lateral: false, outside: false }
         }
         Err(refusal) => return Err(refusal),
     };
@@ -2747,7 +2750,7 @@ async fn inline_calls_of(
                 }
             }
             let placed = match placed_call(&names, call, routine, &|n: &str| columns_of(database, &views, n)) {
-                Err(_) if only_read => call_scope::Placed { args: call.args.clone(), body: None, lateral: false },
+                Err(_) if only_read => call_scope::Placed { args: call.args.clone(), body: None, lateral: false, outside: false },
                 placed => placed?,
             };
             let text_for = match from {
@@ -2856,9 +2859,18 @@ async fn inline_calls_of(
 
 /// Whether `LATERAL` is the word before the byte `at` of `text`.
 pub(super) fn after_lateral(text: &str, at: usize) -> bool {
+    follows_word(text, at, "LATERAL")
+}
+
+/// Whether the item at `at` of a `FROM` list has another before it.
+fn after_an_item(text: &str, at: usize) -> bool {
+    text[..at].trim_end().ends_with(',') || follows_word(text, at, "JOIN")
+}
+
+fn follows_word(text: &str, at: usize, word: &str) -> bool {
     let before = text[..at].trim_end();
-    let word = before.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).map_or(0, |p| p + 1);
-    before.is_char_boundary(word) && before[word..].eq_ignore_ascii_case("LATERAL")
+    let start = before.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).map_or(0, |p| p + 1);
+    before.is_char_boundary(start) && before[start..].eq_ignore_ascii_case(word)
 }
 
 /// An argument written `name => value` or `name := value`: its name, as
