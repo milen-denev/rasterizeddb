@@ -9040,6 +9040,8 @@ async fn run_native_query_in(
             Err(e) => return error_response(e),
         },
     };
+    // Past the statement: what is written after it can be stopped too.
+    let (mut stop, mut published) = (None, None);
     let response = match session {
         Some(session) => {
             // The signal scopes the statement's boxed future, not a copy of
@@ -9053,8 +9055,8 @@ async fn run_native_query_in(
             // For a cancelable request: the statement a `CANCEL` carrying its
             // token stops, for as long as it runs and no longer (the guard
             // clears the slot on every way out).
-            let _published =
-                crate::pgwire::current_session_cancel().map(|session| session.publish(signal.clone()));
+            published = crate::pgwire::current_session_cancel().map(|session| session.publish(signal.clone()));
+            stop = Some(signal.clone());
             let response = crate::core::rql::sequence::session::scoped(
                 session.sequence_scope(),
                 crate::core::cancel::STATEMENT_CANCEL.scope(
@@ -9079,7 +9081,13 @@ async fn run_native_query_in(
         None => crate::core::stack_limit::answered(run_native_query(query, database.clone())).await,
     };
     let values = session.map(|session| session.sequence_scope().values);
-    match crate::core::rql::sequence_catalog::flush(&database, values.as_deref()).await {
+    let flushing = crate::core::rql::sequence_catalog::flush(&database, values.as_deref());
+    let flushed = match stop {
+        Some(signal) => crate::core::cancel::STATEMENT_CANCEL.scope(signal, flushing).await,
+        None => flushing.await,
+    };
+    drop(published);
+    match flushed {
         Err(e) if response.first() != Some(&3) => error_response(&e),
         _ => response,
     }

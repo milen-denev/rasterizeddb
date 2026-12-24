@@ -180,13 +180,13 @@ async fn change(
         }
         SequenceStatement::Alter { name, if_exists, options, rename_to } => {
             let found = sequence_catalog::load(database, Some(&[name.clone()]), Some(tx)).await.unwrap_or_default();
-            let Some(mut def) = found.into_iter().next() else {
+            if found.is_empty() {
                 if if_exists {
                     crate::core::notice::push("NOTICE", "00000", format!("relation \"{name}\" does not exist, skipping"));
                     return Ok(Ok(()));
                 }
                 return Ok(Err(("42P01", format!("relation \"{name}\" does not exist"))));
-            };
+            }
             let mut refusal = Box::pin(owner_refusal(database, state, std::slice::from_ref(&name))).await;
             if refusal.is_none() {
                 refusal = Box::pin(link_refusal(database, state, Some(&name), options.owned_by.as_deref())).await;
@@ -198,6 +198,14 @@ async fn change(
             if let Err(e) = sequence_catalog::hold(database, &name, tx).await {
                 return failed(e);
             }
+            // Read only now: what the last to change it has committed.
+            let mut def = match sequence_catalog::load(database, Some(&[name.clone()]), Some(tx)).await {
+                Ok(found) => match found.into_iter().next() {
+                    Some(def) => def,
+                    None => return Ok(Err(("42P01", format!("relation \"{name}\" does not exist")))),
+                },
+                Err(e) => return failed(e),
+            };
             // The counter as it stands, not as the row last wrote it ahead.
             // Where other nodes take values too, theirs may be further: the
             // row covers them all, and leaves a gap.
@@ -522,14 +530,15 @@ async fn prepare_calls(
     let mut denied = std::collections::HashSet::new();
     if computed {
         let mut names: Vec<String> = sequence::explicit_all(database.id).into_iter().map(|(name, _)| name).collect();
-        for (name, _, _) in sequence_catalog::owned_sequences(database) {
-            crate::core::rql::executor::ready_sequence(database, &name, tx).await.map_err(|e| (sqlstate_for(&e), e))?;
-            names.push(name);
-        }
+        let owned = names.len();
+        names.extend(sequence_catalog::owned_sequences(database).into_iter().map(|(name, _, _)| name));
         if sequence::any_changed() {
             for name in &names {
                 Box::pin(sequence_catalog::wait_until_free(database, name, tx)).await.map_err(|e| (sqlstate_for(&e), e))?;
             }
+        }
+        for name in &names[owned..] {
+            crate::core::rql::executor::ready_sequence(database, name, tx).await.map_err(|e| (sqlstate_for(&e), e))?;
         }
         if let Some(role) = role {
             let calls = names

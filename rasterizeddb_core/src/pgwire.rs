@@ -13605,6 +13605,7 @@ where
         values: state.sequence_values.clone(),
         read_only: state.transaction.as_ref().map(|t| t.read_only).unwrap_or(state.default_read_only),
         computed: Default::default(),
+        asker: None,
     };
     // Who runs it, for the ledger's statements and a vault's read audit
     // (`ledger_hooks::session`).

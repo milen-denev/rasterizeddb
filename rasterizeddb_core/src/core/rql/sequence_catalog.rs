@@ -566,17 +566,26 @@ pub fn same_table(a: &str, b: &str) -> bool {
 /// Starts `def` again at its `START` for `tx`: its row first, which takes
 /// effect with `tx`, then the counter ([`sequence::restart_explicit`]).
 pub async fn restart(database: &Arc<Database>, mut def: SequenceDef, tx: TxId) -> Result<(), String> {
+    let name = def.name.clone();
+    // Another node's statement: its rows are written here, and the counters
+    // read from them ([`arrived`]). Nor may an apply wait for a session here
+    // ([`hold`]).
+    let applied = crate::core::rql::executor::applied_here(database, tx);
+    if !applied {
+        hold(database, &name, tx).await?;
+        // Altered or dropped, perhaps, by the transaction that was waited for.
+        let now = load(database, Some(std::slice::from_ref(&name)), Some(tx)).await?;
+        match now.into_iter().find(|now| now.name == name) {
+            Some(now) => def = now,
+            None => return Ok(()),
+        }
+    }
     def.last_value = def.start;
     def.is_called = false;
-    let name = def.name.clone();
-    if crate::core::rql::executor::applied_here(database, tx) {
-        // Another node's statement: its rows are written here, and the
-        // counters read from them ([`arrived`]). Nor may an apply wait for a
-        // session here ([`hold`]).
-        return store(database, &def, Some(&name), Some(tx)).await;
-    }
-    hold(database, &name, tx).await?;
     store(database, &def, Some(&name), Some(tx)).await?;
+    if applied {
+        return Ok(());
+    }
     if sequence::explicit(database.id, &name).is_none() {
         register(database, &def);
     }
@@ -606,7 +615,10 @@ pub async fn hold(database: &Arc<Database>, name: &str, tx: TxId) -> Result<(), 
     }
     // Alone: a write ahead that is under way has ended, and the next finds the
     // change.
-    let _alone = writing(database.id).write_owned().await;
+    let alone = until_stopped(Some(name), writing(database.id).write_owned()).await?;
+    // What other nodes wrote during these waits: once the change is noted, it
+    // is not taken over.
+    ensure_loaded(database).await?;
     // Before the counter is looked at: who takes a value from here on finds
     // the change, and fails (`sequence::take`).
     sequence::note_change(database.id, name, tx, block);
@@ -614,19 +626,70 @@ pub async fn hold(database: &Arc<Database>, name: &str, tx: TxId) -> Result<(), 
     // come to its write: this change may roll back.
     if let Some(s) = sequence::explicit(database.id, name)
         && let Some(target) = sequence::reserve_needed(&s)
-        && s.called.load(Ordering::SeqCst)
         && past(&s)
     {
-        write_value(database, name, target, true, &ahead_of(&s, target)).await?;
-        reserved_to(&s, target);
+        record_ahead(database, name, &s, target, alone).await?;
     }
     Ok(())
 }
 
-/// Whether the last value is past the reservation, not only near it.
+/// Waits for `turn`, or for the statement to be asked to stop. `sequence`:
+/// what it wants to change, where its `lock_timeout` counts too.
+async fn until_stopped<T>(sequence: Option<&str>, turn: impl std::future::Future<Output = T>) -> Result<T, String> {
+    let started = tokio::time::Instant::now();
+    tokio::pin!(turn);
+    loop {
+        match tokio::time::timeout(LOOK, &mut turn).await {
+            Ok(turn) => return Ok(turn),
+            Err(_) => given_up(sequence, started)?,
+        }
+    }
+}
+
+/// How often [`until_stopped`] looks.
+const LOOK: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// The error of a wait since `started` that is to end ([`until_stopped`]).
+fn given_up(sequence: Option<&str>, started: tokio::time::Instant) -> Result<(), String> {
+    if let Some(reason) = crate::core::cancel::tripped() {
+        return Err(reason.eval_error().to_string());
+    }
+    if let Some(name) = sequence
+        && let LockTimeout::After(limit) = crate::core::cancel::lock_timeout()
+        && started.elapsed() >= limit
+    {
+        return Err(format!("canceling statement due to lock timeout (waiting for sequence \"{name}\")"));
+    }
+    Ok(())
+}
+
+/// Whether a value was handed out past the reservation, not only near it.
 fn past(s: &ExplicitSequence) -> bool {
     let (last, reserved) = (s.last.load(Ordering::SeqCst), s.reserved.load(Ordering::SeqCst));
-    if s.increment > 0 { last > reserved } else { last < reserved }
+    s.called.load(Ordering::SeqCst) && if s.increment > 0 { last > reserved } else { last < reserved }
+}
+
+/// Writes the row of `s`, the sequence `name`, ahead to `target`. `turn` (of
+/// [`writing`]) is held by the write itself, which goes on when the statement
+/// that asked for it is cancelled: who has it next finds what came of it.
+async fn record_ahead(
+    database: &Arc<Database>,
+    name: &str,
+    s: &std::sync::Arc<ExplicitSequence>,
+    target: i64,
+    turn: impl Send + 'static,
+) -> Result<(), String> {
+    let (database, name, s, ahead) = (database.clone(), name.to_string(), s.clone(), ahead_of(s, target));
+    tokio::spawn(async move {
+        let _turn = turn;
+        write_value(&database, &name, target, true, &ahead).await?;
+        // The counter the target was of: one an `ALTER` put in its place
+        // since has a reservation of its own.
+        reserved_to(&s, target);
+        Ok(())
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("the write did not finish: {e}")))
 }
 
 /// The row of `s` reaches as far as `target` now.
@@ -645,23 +708,28 @@ fn reserved_to(s: &ExplicitSequence, target: i64) {
 /// nothing waits between a session and the apply of another node's changes:
 /// that takes no value and changes no counter with a row, and what it waits
 /// for itself could be this statement's.
+///
+/// After a wait the rows are read again ([`ensure_loaded`]): a rollback puts
+/// back the counter of before it, and another leader may have given values
+/// meanwhile.
 pub async fn wait_until_free(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<(), String> {
     use crate::core::rql::executor::applied_here;
     if tx.is_some_and(|tx| applied_here(database, tx)) {
         return Ok(());
     }
     let own = tx.map(|tx| database.transactions.top_level(tx));
-    let mut waited = false;
+    let (mut found, mut waited) = (false, false);
     let started = tokio::time::Instant::now();
     loop {
         if !sequence::any_changed() {
-            return Ok(());
+            break;
         }
         crate::core::rql::executor::settle_restarts(database);
-        let Some(block) = sequence::changed_by(database.id, name) else { return Ok(()) };
+        let Some(block) = sequence::changed_by(database.id, name) else { break };
         if own == Some(block) || applied_here(database, block) {
-            return Ok(());
+            break;
         }
+        found = true;
         match crate::core::mvcc::owner::ensure() {
             // Its lock, so that a cycle is found; given back, or held to the
             // end of the block that asked, as the lock of a table is.
@@ -672,18 +740,12 @@ pub async fn wait_until_free(database: &Arc<Database>, name: &str, tx: Option<Tx
             // The lock goes a moment before or after the transaction's end is
             // known; and a prepared one has kept no lock of a restart.
             _ => {
-                if let Some(reason) = crate::core::cancel::tripped() {
-                    return Err(reason.eval_error().to_string());
-                }
-                if let LockTimeout::After(limit) = crate::core::cancel::lock_timeout()
-                    && started.elapsed() >= limit
-                {
-                    return Err(format!("canceling statement due to lock timeout (waiting for sequence \"{name}\")"));
-                }
+                given_up(Some(name), started)?;
                 tokio::time::sleep(std::time::Duration::from_millis(2)).await;
             }
         }
     }
+    if found { ensure_loaded(database).await } else { Ok(()) }
 }
 
 /// Before the block `block` commits: what its statements took of the
@@ -1252,33 +1314,37 @@ pub async fn flush(
         }
         _ => Default::default(),
     };
-    let short = needing_reserve(database);
-    if drawn.keys().any(|name| sequence::changed_by(database.id, name).is_some()) {
-        // A value taken just before another transaction's change is written by
-        // that one ([`hold`]): not told of before it is.
-        drop(writing(database.id).read_owned().await);
+    let (mut short, being_written) = needing_reserve(database);
+    if being_written {
+        short = Box::pin(after_the_writes(database)).await?;
     }
-    if short.is_empty() {
-        return Ok(());
+    if !short.is_empty() {
+        // A follower takes no value, and its rows are the leader's to write.
+        #[cfg(feature = "sharding_raft")]
+        let writes = crate::core::shard::raft_apply::hands_out_values().is_ok();
+        #[cfg(not(feature = "sharding_raft"))]
+        let writes = true;
+        if writes {
+            // Boxed: rare, and part of every statement's future otherwise.
+            Box::pin(write_ahead(database)).await?;
+        }
     }
-    // A follower takes no value, and its rows are the leader's to write.
-    #[cfg(feature = "sharding_raft")]
-    let writes = crate::core::shard::raft_apply::hands_out_values().is_ok();
-    #[cfg(not(feature = "sharding_raft"))]
-    let writes = true;
-    let unwritten = if writes {
-        // Boxed: rare, and part of every statement's future otherwise.
-        Box::pin(write_ahead(database)).await
-    } else {
-        short.into_iter().map(|(name, _)| name).collect()
-    };
-    if in_a_led_group() && let Some(name) = uncovered(database, &unwritten, &drawn) {
+    if in_a_led_group() && let Some(name) = uncovered(&drawn) {
         return Err(format!(
             "57P03: a value of the sequence \"{name}\" could not be recorded with this shard's Raft group, and the next leader may \
              give it again: take another one"
         ));
     }
     Ok(())
+}
+
+/// [`needing_reserve`] once the writes ahead that are under way have ended: a
+/// value taken just before another transaction's change of the sequence is
+/// written by that one ([`hold`]), and no client is told of it before it is.
+/// On any server, or a crash comes first.
+async fn after_the_writes(database: &Arc<Database>) -> Result<Vec<(String, i64)>, String> {
+    let _written = until_stopped(None, writing(database.id).read_owned()).await?;
+    Ok(needing_reserve(database).0)
 }
 
 /// Whether another member hands out this node's sequences' values after it.
@@ -1289,16 +1355,11 @@ fn in_a_led_group() -> bool {
     false
 }
 
-/// A sequence of `unwritten`, whose rows could not be written ahead, of which
-/// `drawn` holds a value its row does not cover. Not one that an open
-/// transaction has changed: that block's commit writes it ([`reserve_with`]).
-fn uncovered(database: &Database, unwritten: &[String], drawn: &std::collections::HashMap<String, i64>) -> Option<String> {
-    let past = |name: &String, value: i64| {
-        unwritten.contains(name)
-            && sequence::changed_by(database.id, name).is_none()
-            && sequence::explicit(database.id, name).is_some_and(|s| !covers(&s, value))
-    };
-    drawn.iter().find(|(name, value)| past(name, **value)).map(|(name, _)| name.clone())
+/// A sequence of which `drawn` holds a value that the row does not cover.
+/// Asked of the counter the value is of: whoever has changed the sequence
+/// since wrote that one's row first ([`hold`]), or could not.
+fn uncovered(drawn: &std::collections::HashMap<usize, sequence::session::Drawn>) -> Option<&str> {
+    drawn.values().find(|d| !covers(&d.of, d.value)).map(|d| d.name.as_str())
 }
 
 /// Whether the row of `s` says of `value`.
@@ -1309,53 +1370,45 @@ fn covers(s: &ExplicitSequence, value: i64) -> bool {
 
 /// [`sequence::explicit_needing_reserve`], without those an open transaction
 /// has changed: their rows are its own to write ([`reserve_with`]), and any
-/// session that did would wait for it, itself included.
-fn needing_reserve(database: &Database) -> Vec<(String, i64)> {
+/// session that did would wait for it, itself included. And whether values of
+/// one of those were handed out before the change and are not written yet.
+fn needing_reserve(database: &Database) -> (Vec<(String, i64)>, bool) {
     let mut short = sequence::explicit_needing_reserve(database.id);
+    let mut being_written = false;
     if !short.is_empty() && sequence::any_changed() {
         crate::core::rql::executor::settle_restarts(database);
-        leave_changed(database.id, &mut short);
+        being_written = leave_changed(database.id, &mut short);
     }
-    short
+    (short, being_written)
 }
 
-fn leave_changed(database: u64, short: &mut Vec<(String, i64)>) {
-    short.retain(|(name, _)| sequence::changed_by(database, name).is_none());
+fn leave_changed(database: u64, short: &mut Vec<(String, i64)>) -> bool {
+    let mut being_written = false;
+    short.retain(|(name, _)| match sequence::before_changes(database, name) {
+        None => true,
+        Some(before) => {
+            being_written |= before.is_some_and(|s| past(&s));
+            false
+        }
+    });
+    being_written
 }
 
-/// Answers the sequences whose rows could not be written.
-async fn write_ahead(database: &Arc<Database>) -> Vec<String> {
-    let mut unwritten = Vec::new();
+/// Writes ahead every sequence that needs it. An `Err` is of the wait; a row
+/// that could not be written is logged, and stays short.
+async fn write_ahead(database: &Arc<Database>) -> Result<(), String> {
     // Not while a stop writes the exact values ([`record_exact`]); asked
     // again once it has, for it lowers what is reserved first.
-    let writing = std::sync::Arc::new(writing(database.id).read_owned().await);
-    for (name, target) in needing_reserve(database) {
+    let writing = std::sync::Arc::new(until_stopped(None, writing(database.id).read_owned()).await?);
+    for (name, target) in needing_reserve(database).0 {
         let Some(s) = sequence::explicit(database.id, &name) else {
             continue;
         };
-        // Held by the write itself, which goes on when the statement that
-        // asked for it is cancelled.
-        let (database_, writing, row) = (database.clone(), writing.clone(), name.clone());
-        let ahead = ahead_of(&s, target);
-        let written = tokio::spawn(async move {
-            let _writing = writing;
-            write_value(&database_, &row, target, true, &ahead).await
-        })
-        .await
-        .unwrap_or_else(|e| Err(format!("the write did not finish: {e}")));
-        match written {
-            Ok(_) => {
-                // The counter the target was of: one an `ALTER` put in its
-                // place since has a reservation of its own.
-                reserved_to(&s, target);
-            }
-            Err(e) => {
-                log::warn!("sequence \"{name}\": its reservation could not be written ahead: {e}");
-                unwritten.push(name);
-            }
+        if let Err(e) = record_ahead(database, &name, &s, target, writing.clone()).await {
+            log::warn!("sequence \"{name}\": its reservation could not be written ahead: {e}");
         }
     }
-    unwritten
+    Ok(())
 }
 
 /// The condition that keeps a reservation from lowering its row: sessions
@@ -2041,6 +2094,33 @@ mod tests {
             assert_eq!(short(), vec![("s".to_string(), last + 32)], "the block has ended");
             sequence::forget_explicit(DB, "s");
         }
+    }
+
+    /// Values taken past the reservation just before another transaction's
+    /// change: every session waits for that one's write of them, and a value
+    /// is held to the counter it is of.
+    ///
+    /// Mutation: `leave_changed` that answers `false`.
+    #[test]
+    fn a_value_from_before_a_change_is_waited_for() {
+        const DB: u64 = u64::MAX - 80;
+        sequence::register_explicit(DB, "s", counter(1, 133, true, 33));
+        let of = sequence::explicit(DB, "s").unwrap();
+        let drawn = |value| {
+            let drawn = sequence::session::Drawn { name: "s".into(), value, of: of.clone() };
+            std::collections::HashMap::from([(0, drawn)])
+        };
+        sequence::note_change(DB, "s", 7, 7);
+        let mut short = sequence::explicit_needing_reserve(DB);
+        assert!(leave_changed(DB, &mut short) && short.is_empty());
+        assert_eq!((uncovered(&drawn(33)), uncovered(&drawn(133))), (None, Some("s")));
+        reserved_to(&of, 165);
+        sequence::change_explicit(DB, "s", 7, 7, Some(counter(1, 1, true, 0)));
+        let mut short = sequence::explicit_needing_reserve(DB);
+        assert!(!leave_changed(DB, &mut short) && short.is_empty(), "the block's own are its commit's");
+        assert_eq!(uncovered(&drawn(133)), None);
+        sequence::settle_restarts(DB, |_| Some(true));
+        sequence::forget_explicit(DB, "s");
     }
 
     #[test]

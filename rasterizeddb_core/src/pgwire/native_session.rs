@@ -1999,6 +1999,7 @@ impl NativeSession {
             // session's own state, whose scope says so.
             read_only: false,
             computed: Default::default(),
+            asker: None,
         }
     }
 

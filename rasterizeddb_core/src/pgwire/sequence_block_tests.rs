@@ -121,6 +121,44 @@ async fn a_value_waits_for_the_block_that_changes_its_sequence() {
     assert!(send(&db, &mut b, "SELECT nextval('made')").await.is_err());
 }
 
+/// Mutation: `sequence::forget` that takes every change out (1 after the
+/// rollback).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_table_leaves_the_undo_of_a_sequence_it_only_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = on_disk(dir.path(), "seq_block_drop").await;
+    let (mut a, mut b) = (session(&db), session(&db));
+    ok(&db, &mut a, "CREATE SEQUENCE t_id_seq").await;
+    ok(&db, &mut a, "CREATE TABLE t (id bigint DEFAULT nextval('t_id_seq'), k int)").await;
+    ok(&db, &mut a, "INSERT INTO t (k) SELECT g FROM generate_series(1, 9) g").await;
+    ok(&db, &mut a, "BEGIN").await;
+    ok(&db, &mut a, "ALTER SEQUENCE t_id_seq RESTART").await;
+    tokio::time::timeout(SOON, ok(&db, &mut b, "DROP TABLE t")).await.expect("the table is not the block's");
+    ok(&db, &mut a, "ROLLBACK").await;
+    assert_eq!(one(&db, &mut b, "SELECT nextval('t_id_seq')").await, "10");
+}
+
+/// Two blocks alter one sequence: the second changes what the first left.
+///
+/// Mutation: `ALTER SEQUENCE` that keeps the row it read before `hold`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alter_that_waited_keeps_what_the_other_one_did() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = on_disk(dir.path(), "seq_block_two").await;
+    let (mut a, mut b) = (session(&db), session(&db));
+    ok(&db, &mut a, "CREATE SEQUENCE s").await;
+    ok(&db, &mut a, "BEGIN").await;
+    ok(&db, &mut a, "ALTER SEQUENCE s INCREMENT 7 RESTART 100").await;
+    let both = async {
+        tokio::join!(ok(&db, &mut b, "ALTER SEQUENCE s CACHE 5"), async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            ok(&db, &mut a, "COMMIT").await;
+        })
+    };
+    tokio::time::timeout(SOON, both).await.expect("the second waited for ever");
+    assert_eq!(one(&db, &mut b, "SELECT nextval('s') FROM generate_series(1, 2)").await, "100,107");
+}
+
 /// Mutations: `restarted_with` that knows a sequence by its name; the
 /// privilege check without `restart_refusal`.
 #[tokio::test(flavor = "multi_thread")]
