@@ -201,6 +201,25 @@ async fn a_table_that_is_not_to_be_scanned_is_refused() {
     assert_eq!(line(&db, &mut s, "SELECT count(*), sum(v) FROM sr").await, "100|5050");
 }
 
+/// A table that is scanned, not copied, gives a cursor the rows before one
+/// that fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cursor_over_a_scanned_table_gives_the_rows_before_one_that_fails() {
+    let _on = SWITCH.read().await;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    grouped(&db, &mut s, "slf", 1000).await;
+    scanned("slf");
+    for read in ["SELECT id FROM slf WHERE 60 / (901 - id) >= 0", "SELECT id, 60 / (901 - id) FROM slf"] {
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &format!("DECLARE c CURSOR FOR {read}")).await;
+        assert_eq!(ok(&db, &mut s, "FETCH 900 FROM c").await.len(), 900, "{read}");
+        let e = send(&db, &mut s, "FETCH 1 FROM c").await.expect_err(read);
+        assert!(e.contains("22012"), "{read}: {e}");
+        ok(&db, &mut s, "ROLLBACK").await;
+    }
+}
+
 /// A transaction whose own waiting rows are more than the engine reads outside
 /// the groups still reads the table, its own changes with it.
 #[tokio::test(flavor = "multi_thread")]

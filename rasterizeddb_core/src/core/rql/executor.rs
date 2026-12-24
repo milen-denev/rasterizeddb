@@ -35058,7 +35058,8 @@ async fn execute_with_need_inner(
             Err(e)
                 if crate::core::row::late_error::watched()
                     && crate::pgwire::sqlstate_for(&e).starts_with("22")
-                    && !database.schema_view(&data.table_name).is_some_and(|v| v.schema().special.is_column_only()) => {}
+                    && (crate::core::columnar::exec::fallback::scans(&data.table_name)
+                        || !database.schema_view(&data.table_name).is_some_and(|v| v.schema().special.is_column_only())) => {}
             // Not run by the engine: the row executor scans the table below
             // (`columnar::store::scan`).
             Err(e)
