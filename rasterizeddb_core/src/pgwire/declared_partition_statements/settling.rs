@@ -956,6 +956,14 @@ fn altered<'a>(database: &'a Arc<Database>, state: &'a mut SessionState, stmt: &
         if let Err(failure) = owns_beside(database, state, &found).await {
             return Ok(Some(Err(failure)));
         }
+        // What it calls and reads, for its parts are run as the engine's own.
+        let refused = match policy_paths::called_refusal(database, state, stmt).await {
+            None if policy_paths::works_out_values(database, stmt) => policy_paths::kept_values_refusal(database, state, stmt).await,
+            refused => refused,
+        };
+        if let Some((code, message)) = refused {
+            return Ok(Some(Err(refuse(code, message))));
+        }
         if let Some(what) = actions.iter().enumerate().find_map(|(at, a)| unfollowed(&actions[..at], a)) {
             return Ok(Some(Err(refuse(
                 "0A000",

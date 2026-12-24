@@ -13946,6 +13946,13 @@ where
         fail_statement(state, stream, code, &message).await?;
         return Ok(true);
     }
+    // Asked here, as below an `ALTER` that views follow is the engine's own.
+    if matches!(ddl, crate::core::rql::views::TableDdl::Alter { .. })
+        && let Some((code, message)) = Box::pin(policy_paths::called_refusal(database, state, stmt)).await
+    {
+        fail_statement(state, stream, code, &message).await?;
+        return Ok(true);
+    }
     if database.has_table(crate::core::rql::sequence_catalog::SEQUENCE_TABLE)
         && sequence_statements::guard_table_ddl(database, state, stream, stmt, &ddl).await?
     {

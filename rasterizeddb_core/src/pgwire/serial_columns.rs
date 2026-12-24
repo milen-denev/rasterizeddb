@@ -7,7 +7,7 @@
 //! object of its own here (`rql::sequence`), and goes on above the largest
 //! value of its column.
 
-use super::view_statements::{run_internal, run_internal_ddl};
+use super::view_statements::{run_ddl_as_caller, run_internal, run_internal_ddl};
 use super::*;
 use crate::core::rql::column_default::IdentityKind;
 use crate::core::rql::lexer_alter::{bare_name, parse_column_type, words_of};
@@ -223,6 +223,9 @@ where
     if let Some((code, message)) = privilege_statements::check(database, state, stmt).await {
         return fail_statement(state, stream, code, &message).await;
     }
+    if let Some((code, message)) = Box::pin(policy_paths::called_refusal(database, state, stmt)).await {
+        return fail_statement(state, stream, code, &message).await;
+    }
     let added = match added {
         Ok(added) => added,
         Err((code, message)) => return fail_statement(state, stream, &code, &message).await,
@@ -319,7 +322,9 @@ async fn run(
         let column = match action {
             Action::Numbered(column) => column,
             Action::Other(text) => {
-                if let Err(e) = run_internal_ddl(database, state, &format!("{} {text}", added.head)).await? {
+                // The client's own: held to what an `ALTER TABLE` of it alone
+                // is, the views that read a dropped column among it.
+                if let Err(e) = run_ddl_as_caller(database, state, &format!("{} {text}", added.head)).await? {
                     return Ok(Err(engine(e)));
                 }
                 continue;
