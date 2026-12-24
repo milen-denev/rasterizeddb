@@ -590,6 +590,8 @@ const PLPGSQL_ROWS_FOR_EACH_ROW_AROUND_THE_CALL: &[Answer] = &[
     ("SELECT id, (SELECT count(*) FROM (SELECT pt.n AS z) q, pf(q.z) x) AS s FROM pt ORDER BY id", "1|2 / 2|1 / 3|0 / 4|0"),
     ("SELECT id, (SELECT count(*) FROM pf(pt.n) x, pf(x / 10) y) AS s FROM pt ORDER BY id", "1|3 / 2|1 / 3|0 / 4|0"),
     ("SELECT id, (SELECT count(*) FROM pf(id) x, pf(pt.id) y) AS s FROM pt ORDER BY id", "1|1 / 2|4 / 3|9 / 4|16"),
+    ("SELECT id, (SELECT (SELECT count(*) FROM pf(pt.n) x) FROM pt q WHERE q.id = pt.id AND q.id > 2) AS s FROM pt ORDER BY id", "1|NULL / 2|NULL / 3|0 / 4|0"),
+    ("SELECT id, (SELECT count(*) FROM pt q JOIN LATERAL pf(q.n + pt.n) x ON true WHERE q.id = pt.id AND pt.id < 3) AS s FROM pt ORDER BY id", "1|4 / 2|2 / 3|0 / 4|0"),
     ("SELECT id, x FROM pc WHERE x = 5", ""),
     ("SELECT id, x FROM pv ORDER BY id, x", "1|10 / 1|20 / 2|10"),
     ("SELECT id, y FROM pv2 ORDER BY id, y", "1|10 / 1|20 / 2|10"),

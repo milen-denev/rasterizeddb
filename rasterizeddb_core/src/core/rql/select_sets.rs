@@ -1155,6 +1155,9 @@ pub(crate) fn arguments_query(
         nested && arguments.iter().any(|a| reads_around(a)) && arguments.iter().all(|a| reads_none_of(a, &beside));
     if around_alone {
         terms.clear();
+    } else if nested && arguments.iter().any(|a| reads_around(a)) {
+        // Nor what a condition on those alone leaves.
+        terms.retain(|term| !reads_none_of(term, &beside));
     }
     if nested && (around_alone || end == from || items_read_around || arguments.iter().any(|a| reads_around(a)) || terms.iter().any(|term| reads_around(term))) {
         // (An aggregate of theirs is over their groups.)
@@ -1162,11 +1165,17 @@ pub(crate) fn arguments_query(
             return None;
         }
         let mut lists = vec![if around_alone { (from, from) } else { (from, end) }];
+        let mut further = around_alone;
         for &(lo, hi, holder) in &levels[1..] {
             let (list, conditions) = match around(&t, lo, hi, holder)? {
                 Some(found) => found,
                 None => continue,
             };
+            // As well for a query between them and the call.
+            further = further && arguments.iter().all(|a| reads_none_of(a, &names_of_items(&t, list.0, list.1).0));
+            if further {
+                continue;
+            }
             lists.push(list);
             terms.extend(conditions);
         }
@@ -1274,7 +1283,8 @@ fn reads_none_of(argument: &str, beside: &[String]) -> bool {
         let part = i > 0 && t.kind(i - 1) == Some(Kind::Dot);
         let of_a_type = i > 1 && t.text(i - 1) == ":" && t.text(i - 2) == ":";
         if let Some(name) = t.name(i)
-            && !part
+            // (`q` in `public.q.n`.)
+            && (!part || t.kind(i + 1) == Some(Kind::Dot))
             && !of_a_type
             && !t.paren(i + 1)
             && !t.is_any(i, WORDS)
@@ -1454,6 +1464,14 @@ mod tests {
                 Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st WHERE (st.id > 0) LIMIT 9"),
             ),
             (
+                "SELECT (SELECT (SELECT count(*) FROM f(st.n) x) FROM su q WHERE q.id = st.id AND q.id > 2) FROM st",
+                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st LIMIT 9"),
+            ),
+            (
+                "SELECT (SELECT (SELECT count(*) FROM f(st.n) x) FROM st WHERE st.id > 2) FROM su",
+                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM su, st WHERE (st.id > 2) LIMIT 9"),
+            ),
+            (
                 "SELECT (SELECT count(*) FROM (sv JOIN st ON st.id = sv.id), f(st.n) x WHERE sv.id > 1) FROM su",
                 Some("SELECT DISTINCT st.n AS __rdb_a1 FROM (sv JOIN st ON st.id = sv.id) WHERE (sv.id > 1) LIMIT 9"),
             ),
@@ -1491,6 +1509,11 @@ mod tests {
                 "y.id",
                 "SELECT DISTINCT y.id AS __rdb_a1 FROM st, (SELECT id FROM su) y WHERE (y.id = st.id) LIMIT 9",
             ),
+            (
+                "SELECT (SELECT count(*) FROM su q, f(q.n) x WHERE q.id = st.id AND st.id < 3 AND q.id > 1) FROM st",
+                "q.n + st.n",
+                "SELECT DISTINCT q.n + st.n AS __rdb_a1 FROM st, su q WHERE (q.id = st.id) AND (q.id > 1) LIMIT 9",
+            ),
         ] {
             let start = sql.find("f(").unwrap();
             let end = start + sql[start..].find(')').unwrap() + 1;
@@ -1509,6 +1532,8 @@ mod tests {
             ("st.n + q.n", false),
             ("st.n + n", false),
             ("f(q)", false),
+            ("public.q.n", false),
+            ("public.st.n", true),
         ] {
             assert_eq!(reads_none_of(argument, &beside), alone, "{argument}");
         }
