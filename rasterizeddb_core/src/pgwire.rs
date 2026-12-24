@@ -11699,7 +11699,8 @@ where
         t.queried = true;
     }
     if state.transaction.as_ref().is_some_and(|t| t.failed) {
-        send_error_response(
+        refuse_message(
+            &mut state.error_in_batch,
             stream,
             "25P02",
             "current transaction is aborted, commands ignored until end of transaction block",
@@ -11790,7 +11791,8 @@ where
         t.queried = true;
     }
     if state.transaction.as_ref().is_some_and(|t| t.failed) {
-        send_error_response(
+        refuse_message(
+            &mut state.error_in_batch,
             stream,
             "25P02",
             "current transaction is aborted, commands ignored until end of transaction block",
@@ -14011,7 +14013,8 @@ where
     // the block. Letting them through would produce a transaction that commits
     // having skipped the statement that did not work.
     if state.transaction.as_ref().is_some_and(|t| t.failed) {
-        send_error_response(
+        refuse_message(
+            &mut state.error_in_batch,
             stream,
             "25P02",
             "current transaction is aborted, commands ignored until end of transaction block",
@@ -17387,7 +17390,7 @@ where
         {
             match commit_block(database, state, t).await {
                 Ok(()) => send_command_complete(stream, "COMMIT READ ONLY").await?,
-                Err((code, message)) => send_error_response(stream, code, &message).await?,
+                Err((code, message)) => refuse_message(&mut state.error_in_batch, stream, code, &message).await?,
             }
             return Ok(Some(true));
         }
@@ -17406,7 +17409,7 @@ where
             database.abort_transaction(t.id);
             t.owner.release();
             state.advisory.end_block();
-            send_error_response(stream, code, &message).await?;
+            refuse_message(&mut state.error_in_batch, stream, code, &message).await?;
             return Ok(Some(true));
         }
         // The block's notifications wait for its outcome: sent by COMMIT
@@ -17429,7 +17432,7 @@ where
             t.owner.release();
             advisory::prepared::release(database, t.id);
             let (code, msg) = fail(e);
-            send_error_response(stream, &code, &msg).await?;
+            refuse_message(&mut state.error_in_batch, stream, &code, &msg).await?;
             return Ok(Some(true));
         }
         database.block_ddl_commit(t.id).await;
@@ -17711,7 +17714,8 @@ where
         || lower == "rollback transaction"
         || lower == "abort";
     if chain && !is_commit && !is_rollback {
-        send_error_response(
+        refuse_message(
+            &mut state.error_in_batch,
             stream,
             "42601",
             "AND CHAIN is only valid on COMMIT or ROLLBACK",
@@ -17724,7 +17728,7 @@ where
         let modes = match TransactionModes::parse(&modes) {
             Ok(m) => m,
             Err(e) => {
-                send_error_response(stream, "42601", &format!("syntax error in BEGIN: {}", e))
+                refuse_message(&mut state.error_in_batch, stream, "42601", &format!("syntax error in BEGIN: {}", e))
                     .await?;
                 return Ok(true);
             }
@@ -17806,7 +17810,7 @@ where
             Some(t) => {
                 state.end_block_settings(&t);
                 if let Err((code, message)) = commit_block(database, state, t).await {
-                    send_error_response(stream, code, &message).await?;
+                    refuse_message(&mut state.error_in_batch, stream, code, &message).await?;
                     state.transaction = None;
                     state.statement_failed = false;
                     return Ok(true);
@@ -17841,7 +17845,8 @@ where
         || strip_keyword(&lower, "release savepoint").is_some()
         || strip_keyword(&lower, "release").is_some();
     if block_aborted && opens_or_changes {
-        send_error_response(
+        refuse_message(
+            &mut state.error_in_batch,
             stream,
             "25P02",
             "current transaction is aborted, commands ignored until end of transaction block",
@@ -17853,7 +17858,8 @@ where
         let modes = match TransactionModes::parse(rest) {
             Ok(m) => m,
             Err(e) => {
-                send_error_response(
+                refuse_message(
+                    &mut state.error_in_batch,
                     stream,
                     "42601",
                     &format!("syntax error in SET TRANSACTION: {}", e),
@@ -17912,11 +17918,12 @@ where
     // IMMEDIATE checks what was put off for those keys now, as PostgreSQL does.
     if let Some(rest) = strip_keyword(&lower, "set constraints") {
         let Some((names, deferred)) = set_constraints_args(rest) else {
-            send_error_response(stream, "42601", "syntax error in SET CONSTRAINTS").await?;
+            refuse_message(&mut state.error_in_batch, stream, "42601", "syntax error in SET CONSTRAINTS").await?;
             return Ok(true);
         };
         if block_aborted {
-            send_error_response(
+            refuse_message(
+                &mut state.error_in_batch,
                 stream,
                 "25P02",
                 "current transaction is aborted, commands ignored until end of transaction block",
@@ -17963,14 +17970,15 @@ where
     // and every ORM that offers nested transactions builds them out of these.
     if let Some(rest) = strip_keyword(&lower, "savepoint") {
         let Some(name) = savepoint_name(rest) else {
-            send_error_response(stream, "42601", "SAVEPOINT requires a name").await?;
+            refuse_message(&mut state.error_in_batch, stream, "42601", "SAVEPOINT requires a name").await?;
             return Ok(true);
         };
         // In a failed block only ROLLBACK, ROLLBACK TO and COMMIT are
         // answered, as in PostgreSQL (25P02). Run here, a RELEASE merged away
         // the savepoint a ROLLBACK TO would have revived the block from.
         if state.transaction.as_ref().is_some_and(|t| t.failed) {
-            send_error_response(
+            refuse_message(
+                &mut state.error_in_batch,
                 stream,
                 "25P02",
                 "current transaction is aborted, commands ignored until end of transaction block",
@@ -17989,7 +17997,8 @@ where
                 // PostgreSQL refuses rather than opening a block implicitly: a
                 // savepoint with nothing to roll back to is a mistake worth
                 // reporting.
-                send_error_response(
+                refuse_message(
+                    &mut state.error_in_batch,
                     stream,
                     "25P01",
                     "SAVEPOINT can only be used in transaction blocks",
@@ -18034,14 +18043,15 @@ where
         let mut restore: Option<set_config::SettingsMark> = None;
         match state.transaction.as_mut() {
             None => {
-                send_error_response(stream, "25P01", "ROLLBACK TO SAVEPOINT can only be used in transaction blocks").await?;
+                refuse_message(&mut state.error_in_batch, stream, "25P01", "ROLLBACK TO SAVEPOINT can only be used in transaction blocks").await?;
             }
             Some(t) => {
                 // Innermost match wins, so a shadowed name resolves to the
                 // savepoint that shadowed it.
                 match t.savepoints.iter().rposition(|sp| sp.name == name) {
                     None => {
-                        send_error_response(
+                        refuse_message(
+                            &mut state.error_in_batch,
                             stream,
                             "3B001",
                             &format!("savepoint \"{}\" does not exist", name),
@@ -18056,7 +18066,7 @@ where
                         let ddl_steps = t.savepoints[index].ddl_steps;
                         if let Err(e) = database.block_ddl_rollback_to(t.id, ddl_steps).await {
                             t.failed = true;
-                            send_error_response(stream, "XX000", &e).await?;
+                            refuse_message(&mut state.error_in_batch, stream, "XX000", &e).await?;
                             return Ok(true);
                         }
                         // Everything after it goes, and so does its own work —
@@ -18107,7 +18117,8 @@ where
         // answered, as in PostgreSQL (25P02). Run here, a RELEASE merged away
         // the savepoint a ROLLBACK TO would have revived the block from.
         if state.transaction.as_ref().is_some_and(|t| t.failed) {
-            send_error_response(
+            refuse_message(
+                &mut state.error_in_batch,
                 stream,
                 "25P02",
                 "current transaction is aborted, commands ignored until end of transaction block",
@@ -18122,11 +18133,12 @@ where
         }
         match state.transaction.as_mut() {
             None => {
-                send_error_response(stream, "25P01", "RELEASE SAVEPOINT can only be used in transaction blocks").await?;
+                refuse_message(&mut state.error_in_batch, stream, "25P01", "RELEASE SAVEPOINT can only be used in transaction blocks").await?;
             }
             Some(t) => match t.savepoints.iter().rposition(|sp| sp.name == name) {
                 None => {
-                    send_error_response(
+                    refuse_message(
+                        &mut state.error_in_batch,
                         stream,
                         "3B001",
                         &format!("savepoint \"{}\" does not exist", name),
@@ -22057,6 +22069,19 @@ fn foreign_key_fields(message: &str) -> Option<ForeignKeyFields<'_>> {
         return None;
     }
     Some(ForeignKeyFields { message: head, detail, table })
+}
+
+/// [`send_error_response`] for an error that ends an extended message
+/// without failing the block ([`fail_statement`] does both): what follows up
+/// to the `Sync` is dropped, as in PostgreSQL. `error_in_batch` is the
+/// session's; answered on, a client (and the gateway) reads every later
+/// answer as another message's.
+async fn refuse_message<S>(error_in_batch: &mut bool, stream: &mut S, sqlstate: &str, message: &str) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    *error_in_batch = true;
+    send_error_response(stream, sqlstate, message).await
 }
 
 async fn send_error_response<S>(stream: &mut S, sqlstate: &str, message: &str) -> io::Result<()>

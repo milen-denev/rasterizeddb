@@ -22,7 +22,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use super::trigger_exec::{Rows, query_resolved_as_caller as query_as_caller};
 use super::view_statements::run_resolved as run_internal;
 use super::{
-    SessionState, fail_statement, read_frame_body, send_command_complete, send_error_response,
+    SessionState, fail_statement, read_frame_body, send_command_complete, refuse_message,
     send_message, sqlstate_for,
 };
 use crate::core::database::Database;
@@ -1856,7 +1856,7 @@ where
             if state.transaction.is_some() {
                 fail_statement(state, stream, code, &message).await
             } else {
-                send_error_response(stream, code, &message).await
+                refuse_message(&mut state.error_in_batch, stream, code, &message).await
             }
         }
     }

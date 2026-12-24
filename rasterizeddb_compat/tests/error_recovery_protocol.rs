@@ -177,3 +177,89 @@ async fn a_failed_simple_query_does_not_swallow_the_next_batch() {
         .expect("the batch after a failed simple query must be answered");
     assert_eq!(id, 7);
 }
+
+/// Every refusal drops the rest of its batch, those of a failed block and of
+/// the block statements included. They were answered and the batch went on:
+/// the client (and a gateway in between) then read each later answer as
+/// another message's. The tags are PostgreSQL's for the same bytes, but for
+/// the block's own refusal, which it gives at the `Parse` and this at the
+/// `Execute`.
+#[tokio::test]
+async fn a_refused_statement_drops_the_rest_of_its_batch() {
+    fn run(sql: &str) -> Vec<u8> {
+        let mut parse = cstr("");
+        parse.extend_from_slice(&cstr(sql));
+        parse.extend_from_slice(&0i16.to_be_bytes());
+        let mut out = msg(b'P', &parse);
+        let mut bind = cstr("");
+        bind.extend_from_slice(&cstr(""));
+        bind.extend_from_slice(&[0u8; 6]);
+        out.extend_from_slice(&msg(b'B', &bind));
+        let mut execute = cstr("");
+        execute.extend_from_slice(&0i32.to_be_bytes());
+        out.extend_from_slice(&msg(b'E', &execute));
+        out
+    }
+    /// What the server sends up to `ready` ReadyForQuerys, as its tags, an
+    /// error with its code; notices left out.
+    async fn answers(stream: &mut TcpStream, mut ready: usize) -> String {
+        let mut out = String::new();
+        while ready > 0 {
+            let read = tokio::time::timeout(std::time::Duration::from_secs(20), read_tag(stream)).await;
+            let (tag, body) = read.unwrap_or_else(|_| panic!("no answer after {out:?}")).expect("the connection stays open");
+            match tag {
+                b'N' | b'S' => continue,
+                b'E' => {
+                    let code = body.split(|b| *b == 0).find(|f| f.first() == Some(&b'C')).expect("a code");
+                    out.push_str(&format!("E({})", String::from_utf8_lossy(&code[1..])));
+                }
+                b'Z' => {
+                    ready -= 1;
+                    out.push_str(&format!("Z{} ", body[0] as char));
+                }
+                t => out.push(t as char),
+            }
+        }
+        out.trim_end().to_string()
+    }
+
+    let server = TestServer::start().await.expect("server should start");
+    let mut stream = TcpStream::connect(("127.0.0.1", server.port())).await.expect("connect");
+    startup(&mut stream).await;
+    stream.write_all(&msg(b'Q', &cstr("CREATE TABLE refused_batch (id INT PRIMARY KEY)"))).await.unwrap();
+    assert_eq!(answers(&mut stream, 1).await, "CZI");
+
+    // The block the batch runs in ("" for none), the batch, its answer.
+    let failed = "BEGIN; SELECT 1/0";
+    for (block, batch, expected) in [
+        (failed, &["SELECT 'x'", "SELECT 'y'"][..], "12E(25P02)ZE"),
+        (failed, &["INSERT INTO refused_batch VALUES (1)", "SELECT 'y'"], "12E(25P02)ZE"),
+        (failed, &["SAVEPOINT q", "SELECT 'x'"], "12E(25P02)ZE"),
+        (failed, &["RELEASE SAVEPOINT q", "SELECT 'x'"], "12E(25P02)ZE"),
+        (failed, &["SET CONSTRAINTS ALL IMMEDIATE", "SELECT 'x'"], "12E(25P02)ZE"),
+        // The ROLLBACK behind the refused statement is dropped with the rest.
+        (failed, &["SELECT 'x'", "ROLLBACK"], "12E(25P02)ZE"),
+        (failed, &["ROLLBACK", "SELECT 'x'"], "12C12DCZI"),
+        ("", &["SAVEPOINT q", "SELECT 'x'"], "12E(25P01)ZI"),
+        ("", &["RELEASE SAVEPOINT q", "SELECT 'x'"], "12E(25P01)ZI"),
+        ("", &["ROLLBACK TO SAVEPOINT q", "SELECT 'x'"], "12E(25P01)ZI"),
+        ("BEGIN", &["RELEASE SAVEPOINT q", "SELECT 'x'"], "12E(3B001)ZE"),
+        ("BEGIN", &["ROLLBACK TO SAVEPOINT q", "SELECT 'x'"], "12E(3B001)ZE"),
+    ] {
+        if !block.is_empty() {
+            stream.write_all(&msg(b'Q', &cstr(block))).await.unwrap();
+            answers(&mut stream, 1).await;
+        }
+        let mut bytes: Vec<u8> = batch.iter().flat_map(|sql| run(sql)).collect();
+        bytes.extend_from_slice(&msg(b'S', &[]));
+        stream.write_all(&bytes).await.unwrap();
+        assert_eq!(answers(&mut stream, 1).await, expected, "{block:?} then {batch:?}");
+        // The session is whole: the next batch's answers are its own.
+        stream.write_all(&msg(b'Q', &cstr("ROLLBACK"))).await.unwrap();
+        answers(&mut stream, 1).await;
+        let mut bytes = run("SELECT 'z'");
+        bytes.extend_from_slice(&msg(b'S', &[]));
+        stream.write_all(&bytes).await.unwrap();
+        assert_eq!(answers(&mut stream, 1).await, "12DCZI", "after {block:?} then {batch:?}");
+    }
+}
