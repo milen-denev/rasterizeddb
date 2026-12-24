@@ -144,7 +144,20 @@ async fn a_cut_inside_a_keyed_tables_step_keeps_the_key() {
     let ddl = "CREATE TABLE os (id BIGINT PRIMARY KEY, n BIGINT, s TEXT) USING column_only";
     cut_each(ddl, STEPS).await;
     cut_each(ddl, MARK_STEPS).await;
+    cut_each(ddl, KEY_STEPS).await;
 }
+
+/// The key given other values and the rows written again, over deleted rows
+/// and rows that wait.
+const KEY_STEPS: &[&str] = &[
+    "ALTER TABLE os ALTER COLUMN n TYPE INT USING n * 2",
+    "INSERT INTO os (id, n, s) VALUES (100, 1, 'single'), (101, 2, NULL)",
+    "DELETE FROM os WHERE id < 3",
+    "ALTER TABLE os ALTER COLUMN id TYPE BIGINT USING id + 100000",
+    "INSERT INTO os (id, n, s) VALUES (4, 3, 'an old key')",
+    "ALTER TABLE os ADD COLUMN g BIGINT GENERATED ALWAYS AS (id * 2) STORED",
+    "M",
+];
 
 /// Deletes and compactions over a row table, cut the same way: what a
 /// column-only table's row files go through when its rows leave them.

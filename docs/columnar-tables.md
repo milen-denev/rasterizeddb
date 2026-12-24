@@ -76,7 +76,7 @@ What it refuses (SQLSTATE `0A000` unless given):
 - Indexes that are not unique: every group already records the range of each column. Unique indexes
   with a `WHERE` or over an expression.
 - A foreign key, of another table or its own, that references it.
-- `ALTER TABLE` that adds such an index, or that would rewrite the rows of a table with a key (see below).
+- `ALTER TABLE` that adds such an index.
 - The columns `ctid` (`42703`) and `xmin`.
 - `UPDATE` of the table that holds the settled rows of a [settling table](settling-tables.md).
 
@@ -211,9 +211,9 @@ every node would compute its own. There, a transaction that has already changed 
 a statement, an `ADD COLUMN` with a `DEFAULT` or `SET ACCESS METHOD` on it either (`0A000`): use a transaction of
 its own.
 
-A table with a primary key or a unique constraint cannot have its rows written again (`0A000`): drop the key
-first and add it back. An `ADD COLUMN` with a `DEFAULT` that is one value for every row writes none, and works
-on such a table too.
+A primary key or a unique constraint is checked over the whole table once the rows are written again. A type or
+a `USING` that gives two rows one key fails with `23505` and changes nothing. The check reads the key's columns
+once more and keeps up to 256 MB of them in memory.
 
 An index that is not unique is refused with `0A000`, and so is `ALTER COLUMN … SET EXPRESSION`. An
 `ALTER TABLE` that fails changes nothing, also when it has several actions.

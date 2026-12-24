@@ -25994,17 +25994,20 @@ fn unique_keys_hold(
                 .collect();
             if let Some(tuple) = tuple {
                 if !seen.insert(tuple) {
-                    return Err(format!(
-                        "could not create unique index on \"{}\" ({}): duplicate key value, two rows \
-                         hold one key under the new type",
-                        table,
-                        key.join(", ")
-                    ));
+                    return Err(held_twice(table, &key));
                 }
             }
         }
     }
     Ok(())
+}
+
+/// The 23505 of a rewrite after which two rows have one key of `columns`.
+fn held_twice(table: &str, columns: &[String]) -> String {
+    format!(
+        "could not create unique index on \"{table}\" ({}): duplicate key value, two rows hold one key under the new type",
+        columns.join(", ")
+    )
 }
 
 /// `expression` with every reference to column `from` spelled `to` instead.

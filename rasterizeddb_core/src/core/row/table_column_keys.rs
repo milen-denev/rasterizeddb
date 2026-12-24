@@ -66,7 +66,7 @@ impl<S: StorageIO> Table<S> {
 
     /// The table's keys that every row is checked against, each as its
     /// columns, their names and the constraint's, as an error shows them.
-    fn keys_checked(&self) -> Vec<(Vec<&SchemaField>, Vec<String>, String)> {
+    pub(crate) fn keys_checked(&self) -> Vec<(Vec<&SchemaField>, Vec<String>, String)> {
         let own = self
             .schema
             .fields

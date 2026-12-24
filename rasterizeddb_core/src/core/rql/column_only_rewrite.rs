@@ -367,11 +367,7 @@ where
     }
     {
         let table = held_column_only(database, table_name).await?;
-        // (Said here too, whatever a column-only table may have: `reshape`
-        // looks for equal keys in the rows it is given, which are some of
-        // the table's, and nothing writes the entries of the new groups.)
-        let keyed = has_any_key(&table.schema).then_some("a PRIMARY KEY or UNIQUE constraint");
-        if let Some(what) = keyed.or_else(|| column_only_obstacle(&table.schema)) {
+        if let Some(what) = column_only_obstacle(&table.schema) {
             return Err(format!(
                 "0A000: rewriting the rows of column-only table \"{table_name}\" is not supported while it has {what}: drop it first and \
                  add it back"
@@ -475,5 +471,28 @@ where
     // The new groups are there, and the old ones not yet dropped.
     crate::core::database::rewrite::point(&database, "mid_fill")?;
     fill_goes_on(0)?;
-    before.drop_as(&*table, &seen, tx).await.map_err(said)
+    before.drop_as(&*table, &seen, tx).await.map_err(said)?;
+    keys_hold(&table, &plan.old, tx).await
+}
+
+/// Whether the rows written again have each of `table`'s keys once: a type
+/// or a `USING` may have made two values one, in rows far apart, of which
+/// `reshape` was given some at a time. The groups of before are dropped by
+/// now, so that `tx` sees the new ones alone. What says where a key lies is
+/// made of a group when it is first asked for (`store::keys`), so nothing
+/// else is to be written for the new ones.
+async fn keys_hold(table: &DbTable, old: &crate::core::row::schema::TableSchema, tx: TxId) -> Result<(), String> {
+    let live = |schema: &crate::core::row::schema::TableSchema| schema.fields.iter().filter(|f| !f.is_deleted).count();
+    // A column was added, and no value there was before is another.
+    if !table.has_keys() || live(&table.schema) > live(old) {
+        return Ok(());
+    }
+    let now = table.visibility_now_for(tx);
+    for (fields, columns, _) in table.keys_checked() {
+        let fields: Vec<crate::core::row::schema::SchemaField> = fields.into_iter().cloned().collect();
+        if store::keys::repeated_there(table, &fields, &now).await.map_err(|e| e.to_string())?.is_some() {
+            return Err(held_twice(&table.schema.name, &columns));
+        }
+    }
+    Ok(())
 }
