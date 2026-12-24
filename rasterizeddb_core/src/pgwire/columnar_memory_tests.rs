@@ -501,3 +501,22 @@ async fn a_querys_rows_for_triggers_keep_their_columns() {
     assert_eq!(line(&db, &mut s, "SELECT string_agg(concat_ws(' ', a, b, g), ',' ORDER BY a) FROM given").await, "60 7 120,61 7 122,62 7 124,70 7 140,71 7 142");
     assert_eq!(line(&db, &mut s, "SELECT string_agg(n::text, ',' ORDER BY n) FROM given WHERE n >= 50").await, "60,61");
 }
+
+/// The defaults of a row are worked out when its turn comes, between the
+/// triggers of the rows before and after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_rows_defaults_come_before_its_own_triggers() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE SEQUENCE os_s",
+        "CREATE TABLE od (a int, n bigint DEFAULT nextval('os_s'), t bigint)",
+        "CREATE FUNCTION od_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.t := nextval('os_s'); RETURN NEW; END $$",
+        "CREATE TRIGGER od_t BEFORE INSERT ON od FOR EACH ROW EXECUTE FUNCTION od_f()",
+        "INSERT INTO od (a) SELECT i FROM generate_series(1, 2) i",
+        "INSERT INTO od (a) VALUES (3), (4)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(line(&db, &mut s, "SELECT string_agg(concat_ws(' ', a, n, t), ',' ORDER BY a) FROM od").await, "1 1 2,2 3 4,3 5 6,4 7 8");
+}
