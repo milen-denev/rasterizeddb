@@ -26472,10 +26472,11 @@ mod index_store_wire_tests {
 
         for (sql, expected) in [
             ("CREATE TABLE t (id BIGINT PRIMARY KEY)", "CZ"),
-            // The savepoint fails the string, and what ran before it.
-            ("INSERT INTO t VALUES (1); SAVEPOINT a; INSERT INTO t VALUES (2)", "CE25P01Z"),
-            ("INSERT INTO t VALUES (1); ROLLBACK TO a", "CE25P01Z"),
-            ("INSERT INTO t VALUES (1); RELEASE a", "CE25P01Z"),
+            // The savepoint fails the string, and what ran before it (which
+            // the notice says, this server's own).
+            ("INSERT INTO t VALUES (1); SAVEPOINT a; INSERT INTO t VALUES (2)", "CE25P01NZ"),
+            ("INSERT INTO t VALUES (1); ROLLBACK TO a", "CE25P01NZ"),
+            ("INSERT INTO t VALUES (1); RELEASE a", "CE25P01NZ"),
             ("SAVEPOINT a", "E25P01Z"),
             ("SELECT id FROM t", "TCZ"),
             ("BEGIN", "CZ"),
@@ -26505,7 +26506,7 @@ mod index_store_wire_tests {
         let mut bytes = parse("", "INSERT INTO t VALUES (1)");
         bytes.extend([bind("", ""), run(""), parse("", "SAVEPOINT a"), bind("", ""), run(""), sync()].concat());
         client.write_all(&bytes).await.unwrap();
-        assert_eq!(told(&frames(&mut client).await), "12C12E25P01Z");
+        assert_eq!(told(&frames(&mut client).await), "12C12E25P01NZ");
         send_query(&mut client, "SELECT id FROM t").await;
         assert_eq!(told(&frames(&mut client).await), "TCZ");
 
