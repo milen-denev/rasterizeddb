@@ -111,6 +111,7 @@ const CALLED_ON_SHELL: &[&str] = &[
     "ledger_rows",
     "ledger_versions",
     "compact",
+    "compact_permitted",
     "vacuum_stats",
     "reclaimable_bytes",
     "vacuum_enabled",
@@ -502,6 +503,9 @@ async fn a_shell_refuses_every_data_method() {
     expect("ledger_rows", unit(shell.ledger_rows("", &shell.visibility_now_for(FROZEN_TX)).await));
     expect("ledger_versions", unit(shell.ledger_versions(0).await));
     expect("compact", unit(shell.compact().await));
+    let permit = crate::core::vacuum::CompactionPermit::wait().await.expect("the permit");
+    expect("compact_permitted", unit(shell.compact_permitted(&permit).await));
+    drop(permit);
     expect("vacuum_stats", unit(shell.vacuum_stats()));
     expect("reclaimable_bytes", unit(shell.reclaimable_bytes()));
     expect("vacuum_enabled", unit(shell.vacuum_enabled()));

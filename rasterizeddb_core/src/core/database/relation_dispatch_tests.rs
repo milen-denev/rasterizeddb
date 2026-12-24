@@ -221,6 +221,11 @@ const ALLOWLIST: &[(&str, &str)] = &[
     ("refuse_partitioned", "the dispatch itself"),
     ("resolve", "the name-to-key rule every slot primitive's lookup goes through"),
     ("folded_key", "resolve's case-insensitive fallback: reads the keys of both maps, the relation itself"),
+    (
+        "other_spelling",
+        "resolve's fallback for a name with punctuation: asks is_exact_key, then only spells the name another way; its \
+         callers look that up themselves",
+    ),
     ("resolve_key", "a slot primitive: the key a DDL mutator acts on, asked before its own dispatch"),
     ("schema_view", "a slot primitive: asks the partitioned map itself, as relation() does"),
     ("slot", "a slot primitive: the raw slot, for B3b's table_for, which dispatches"),

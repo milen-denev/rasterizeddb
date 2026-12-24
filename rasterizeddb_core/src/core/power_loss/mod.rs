@@ -171,13 +171,15 @@ pub(crate) const SYNC_TAGS: &[(&str, bool)] = &[
     // `sync_path::replace_durably`: the temporary file itself, then a rename
     // over the target and a directory sync. Its callers: the storage pool
     // file, the key/value store registry and its secrets, a local-directory
-    // key/value store's objects, a branch's metadata, the MVCC sidecar.
+    // key/value store's objects, a branch's metadata, the MVCC sidecar, and
+    // what a clean stop hands to the next start (`warm_file`).
     ("storage.pool_config", true),
     ("storage.dropped_files", true),
     ("kv.registry", true),
     ("kv.local_put", true),
     ("branch.meta", true),
     ("mvcc.sidecar", true),
+    ("warm_file", true),
     // `mvcc::status`: the status bitmap written in place where there is no
     // log, and a reservation file created before a log record names it.
     ("mvcc.status", true),
