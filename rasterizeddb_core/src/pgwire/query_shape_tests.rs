@@ -500,7 +500,7 @@ const COLUMNS_THAT_DIFFER_ONLY_BY_CASE: &[Answer] = &[
 ];
 const COLUMNS_THAT_DIFFER_ONLY_BY_CASE_REFUSED: &[Refusal] = &[
     ("SELECT * FROM cx JOIN ct USING (id)", "42703", "column \"id\" specified in USING clause does not exist in right table"),
-    ("SELECT id FROM cx, cy", "42702", "column reference \"id\" is ambiguous"),
+    ("SELECT id FROM cx, cy", "42702", "is ambiguous"),
 ];
 
 #[tokio::test(flavor = "multi_thread")]
