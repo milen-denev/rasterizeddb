@@ -1374,7 +1374,8 @@ covered:
 | `copy_files_between` (rename, `ALTER` rewrite backup and its restore, block DDL) | Copied bytes logged after the copy (15.1) |
 | `copy_between` (`STORAGE MOVE` and `REBALANCE`, to a directory or a store) | Logged emptying and copied bytes in the destination's log, and a `replaced` fence in the database's own log (the table left this stream) |
 | Compaction's tail cut, `copy_between`'s emptying | `truncate_logged`: a `FLAG_TRUNCATE` record |
-| Mirror resync to a backup location, a partition map's torn-tail cut, a failed append's cut back | Plain `truncate`, as before: a backup location has no log, and the other two cut bytes no committed record wrote |
+| A partition map's torn-tail cut, a failed append's cut back | Plain `truncate`, as before: they cut bytes no committed record wrote |
+| Rebuilding a file in a backup location | A new file in place of the old one, whose records in that location's log are void; in the file itself, through that log, when it is open elsewhere |
 | Barrier-voided deletes (`DROP TABLE`, a rename's old files, rewrites) | Already logged barriers |
 | Bulk load (`IMPORT`, `core::bulk_load`) | `replaced` fence at the import's end |
 | Branch copy, restore-to-branch, `RESET`/`PROMOTE BRANCH`, start-up's promote recovery | Branch drops the generation file; `attach`/`finish_promote` forget it; the open fences `replaced`. A branch's own replay of its parent's log honours generations too |

@@ -117,6 +117,11 @@ starts empty, so a record lands at the same offset in all of them. Row pointers
 record absolute offsets, so they are valid against any copy. That is what makes
 a backup directory directly usable rather than only an archive.
 
+One lock per file keeps that order: a write to the primary and the same write to
+each backup are made under it. Before 1.2.10 there was none, and two sessions
+writing to one table at once could leave a backup with their records the other
+way round, at the same length. See "The first start of 1.2.10" below.
+
 Backup appends always take the immediate path, whatever the caller asked for.
 The deferred path stages into a per-file temp buffer that a background task
 lands later — a backup would hold bytes in a `.tmp` that the primary already has
@@ -126,19 +131,44 @@ happened to run. The `fsync` is still deferred, so this is a write, not a flush.
 ### What it is not
 
 A **warm copy**, not a synchronous replica. The primary's write is the one a
-commit waits on; a backup's is issued at the same time and flushed by its own
-directory's log, so a crash can leave a backup a few records behind — a window
-of one group commit. The copy is repaired at the next open, not continuously:
-`MirrorStorageProvider::attach` compares lengths when a file is opened and
-rewrites any backup that disagrees.
+commit waits on. A write to a backup is made at the same time and flushed with
+its own directory's log, by the next statement or the log writer's next round, so
+a power cut can leave a backup without the last transactions. It lacks them
+whole: which transactions committed is written to the backup's log behind the
+rows they wrote.
 
-Lengths, not contents. A full comparison would read both files end to end every
-time a table opens, which on a large table costs more than the copy it is trying
-to avoid. Lengths can only diverge through a crash, and a crash that leaves them
-equal has left the same records in both. When they do disagree the backup is
-emptied and rewritten rather than having its tail appended: appending is only
-correct if the shared prefix is identical, which is exactly what a length
-mismatch gives no grounds to assume.
+A copy is repaired when the database starts, not continuously. A file is rebuilt
+from the primary when
+
+- a write to it failed, or a crash came between a change to the primary and the
+  same change to it: a file `__mirror_behind.<name>` beside it says so. The
+  server logs a failed write when it happens;
+- its length is not the primary's;
+- it was never found the same as the primary byte for byte, and is not.
+
+The last is asked **once per file**, not at every start: a comparison reads both
+files end to end, which on a large table costs more than the copy it is trying to
+avoid. `__mirror_compared` in the backup location lists the files it is known of.
+They are compared again when either file is another one than it was (a restore),
+when the location is added, enabled or made a backup again, and when the copy's
+record of committed transactions is not the original's, as after a power cut or
+after a version before 1.2.10 has written to the database.
+
+A rebuild writes the new copy as `__mirror_new.<name>` and puts it in the old
+one's place when it is whole and on disk, so a crash leaves one of the two. The
+location needs room for a second copy of the largest file. Without it the old
+copy stays as it was, the log says so, and the next start tries again.
+
+#### The first start of 1.2.10
+
+The first start after the upgrade compares every mirrored file with its copy and
+rebuilds those that differ. It takes as long as reading the database twice, and
+once. Tables open when they have been compared.
+
+After going back to an older version and up again, delete `__mirror_compared` from
+the backup location before the start, if you want to be sure of the comparison:
+the older version writes without the lock, and leaves nothing that says so when no
+transaction committed.
 
 It is also not a replacement for replication, which ships transactions to
 another *process* and survives this machine. A backup location survives the
@@ -146,12 +176,48 @@ primary disk. Those are different failures.
 
 ### Opening a copy
 
-A backup location is a database: point `--location` at it and it opens.
-`db_storage.cfg` names absolute paths, though, and the mirror's copy of it names
-the primary (with the mirror itself only as the *backup*), so read as it was it
-sent every table back to the primary's files: reads answered from there and
-writes landed there. The same held for a data directory copied or moved by
-hand.
+When the original is gone, its backup location is a database: point `--location`
+at it. Since 1.2.10 it holds, besides the files of the mirrored tables and the
+catalogue, the record of which transactions committed (`db_transactions.status`),
+the mark of the ids in use (`db_transactions.next`) and the on-disk features they
+need (`incompat_features`). Indexes that are files are not copied, and are built
+again. Not in it, and so not in a database opened from it:
+
+- tables on a key/value store or in memory;
+- `db_storage.cfg`: the settings of the original's locations. The copy starts with
+  its own directory alone.
+
+Two kinds of copy are **not opened**. Both are refused before the log is replayed
+or anything in the directory is written, and the error says what to do:
+
+- **It holds rows and has no `db_transactions.status`.** Every backup location a
+  version before 1.2.10 wrote is one. Opened, each row would read as never
+  committed: the tables look empty, and the first vacuum deletes what is in them,
+  which is what those versions did. Its rows may also be in another order than
+  their pointers say (see above). Stop the original, copy
+  `db_transactions.status` and `db_transactions.next` from its directory into the
+  copy, and start again. Better, start the original with 1.2.10 once, while it is
+  there: it adds both.
+- **It has a file `__mirror_incomplete`.** Its files are not of one moment: the
+  location was added, enabled or made a backup and the original was not started
+  since, a write to it had failed, or the original stopped while it was bringing
+  the copy up to date at a start. Starting the original once completes it. If
+  there is no original any more, keep a copy of the directory, then remove that
+  file to open it as it is: rows may be missing or unreadable.
+
+One window is not covered: while a table is moved between locations or rewritten
+(`STORAGE MOVE TABLE`, some forms of `ALTER TABLE`), its
+copy is rewritten too. If the original is lost at that moment, the copy can open
+with that table incomplete.
+
+Do not start the original again with the location still a backup once the copy has
+been opened and written to: the original makes it a copy of itself, and what was
+written there is lost. Take the location out first (`STORAGE DROP LOCATION`, or
+its line in `db_storage.cfg` while the server is stopped).
+
+A directory copied or moved by hand does have a `db_storage.cfg`, and that names
+absolute paths: read as it was it sent every table back to the original's files,
+where reads were answered from and writes landed.
 
 An open now checks that one of the file's primary locations is the directory
 being opened (the same directory reached through a symlink counts). When none
@@ -168,7 +234,8 @@ is, the directory is a copy:
   a copy; a hand-made one needs the file edited or removed. Partition maps
   refuse the same way for partitions placed off the root.
 
-Adding a backup location mirrors tables **created or opened afterwards**. Tables
+Adding a backup location mirrors tables **created or opened afterwards**, so it
+is no copy to rely on, and does not open, until the next restart. Tables
 already open are mirrored from the next restart — their providers were built
 before the location existed and cannot be swapped underneath a live table. The
 `STORAGE ADD LOCATION` output says so.
