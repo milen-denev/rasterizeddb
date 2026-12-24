@@ -245,6 +245,13 @@ async fn a_refused_statement_drops_the_rest_of_its_batch() {
         ("", &["ROLLBACK TO SAVEPOINT q", "SELECT 'x'"], "12E(25P01)ZI"),
         ("BEGIN", &["RELEASE SAVEPOINT q", "SELECT 'x'"], "12E(3B001)ZE"),
         ("BEGIN", &["ROLLBACK TO SAVEPOINT q", "SELECT 'x'"], "12E(3B001)ZE"),
+        ("", &["SETTLE TABLE nosuch", "SELECT 'x'"], "12E(42809)ZI"),
+        // One that cannot be read fails the block it is in, implicit or not:
+        // the row before it is not kept without the one after it.
+        ("", &["INSERT INTO refused_batch VALUES (1)", "SET TRANSACTION ISOLATION LEVEL FOO", "INSERT INTO refused_batch VALUES (2)"], "12C12E(42601)ZI"),
+        ("BEGIN", &["INSERT INTO refused_batch VALUES (1)", "SET TRANSACTION ISOLATION LEVEL FOO", "INSERT INTO refused_batch VALUES (2)"], "12C12E(42601)ZE"),
+        // An error inside a body that handles it is not the statement's.
+        ("", &["DO $$ BEGIN BEGIN PERFORM 1/0; EXCEPTION WHEN OTHERS THEN NULL; END; END $$", "SELECT 'x'"], "12C12DCZI"),
     ] {
         if !block.is_empty() {
             stream.write_all(&msg(b'Q', &cstr(block))).await.unwrap();
@@ -255,8 +262,10 @@ async fn a_refused_statement_drops_the_rest_of_its_batch() {
         stream.write_all(&bytes).await.unwrap();
         assert_eq!(answers(&mut stream, 1).await, expected, "{block:?} then {batch:?}");
         // The session is whole: the next batch's answers are its own.
-        stream.write_all(&msg(b'Q', &cstr("ROLLBACK"))).await.unwrap();
+        stream.write_all(&msg(b'Q', &cstr("COMMIT"))).await.unwrap();
         answers(&mut stream, 1).await;
+        stream.write_all(&msg(b'Q', &cstr("SELECT 'kept' FROM refused_batch"))).await.unwrap();
+        assert_eq!(answers(&mut stream, 1).await, "TCZI", "a row was kept of {block:?} then {batch:?}");
         let mut bytes = run("SELECT 'z'");
         bytes.extend_from_slice(&msg(b'S', &[]));
         stream.write_all(&bytes).await.unwrap();

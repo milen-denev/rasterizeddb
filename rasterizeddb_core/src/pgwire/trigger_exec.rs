@@ -1239,6 +1239,9 @@ async fn run_handled_block(
         Ok(result) => {
             if let Some(name) = &savepoint {
                 let _ = Box::pin(super::view_statements::run_internal(database, state, &format!("RELEASE SAVEPOINT {name}"))).await?;
+                // Refused when the body ended the transaction: no error of
+                // the client's statement.
+                state.error_in_batch = batch_error;
             }
             return Ok(Ok(result));
         }

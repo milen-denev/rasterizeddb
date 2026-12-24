@@ -19470,8 +19470,8 @@ where
         || lower == "rollback transaction"
         || lower == "abort";
     if chain && !is_commit && !is_rollback {
-        refuse_message(
-            &mut state.error_in_batch,
+        fail_statement(
+            state,
             stream,
             "42601",
             "AND CHAIN is only valid on COMMIT or ROLLBACK",
@@ -19484,7 +19484,7 @@ where
         let modes = match TransactionModes::parse(&modes) {
             Ok(m) => m,
             Err(e) => {
-                refuse_message(&mut state.error_in_batch, stream, "42601", &format!("syntax error in BEGIN: {}", e))
+                fail_statement(state, stream, "42601", &format!("syntax error in BEGIN: {}", e))
                     .await?;
                 return Ok(true);
             }
@@ -19614,8 +19614,8 @@ where
         let modes = match TransactionModes::parse(rest) {
             Ok(m) => m,
             Err(e) => {
-                refuse_message(
-                    &mut state.error_in_batch,
+                fail_statement(
+                    state,
                     stream,
                     "42601",
                     &format!("syntax error in SET TRANSACTION: {}", e),
@@ -19678,7 +19678,7 @@ where
     // IMMEDIATE checks what was put off for those keys now, as PostgreSQL does.
     if let Some(rest) = strip_keyword(&lower, "set constraints") {
         let Some((names, deferred)) = set_constraints_args(rest) else {
-            refuse_message(&mut state.error_in_batch, stream, "42601", "syntax error in SET CONSTRAINTS").await?;
+            fail_statement(state, stream, "42601", "syntax error in SET CONSTRAINTS").await?;
             return Ok(true);
         };
         if block_aborted {
@@ -19730,7 +19730,7 @@ where
     // and every ORM that offers nested transactions builds them out of these.
     if let Some(rest) = strip_keyword(&lower, "savepoint") {
         let Some(name) = savepoint_name(rest) else {
-            refuse_message(&mut state.error_in_batch, stream, "42601", "SAVEPOINT requires a name").await?;
+            fail_statement(state, stream, "42601", "SAVEPOINT requires a name").await?;
             return Ok(true);
         };
         // In a failed block only ROLLBACK, ROLLBACK TO and COMMIT are
