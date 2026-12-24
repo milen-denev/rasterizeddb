@@ -2801,8 +2801,6 @@ mod tests {
         assert!(a >= FIRST_TX);
     }
 
-    /// Nothing below `oldest_active` can still be running, which is what lets
-    /// vacuum decide a version is dead for good.
     #[test]
     fn open_writers_are_the_transactions_that_wrote_and_go_on() {
         let m = TransactionManager::in_memory();
@@ -2821,6 +2819,8 @@ mod tests {
         assert!(m.open_writers().is_empty());
     }
 
+    /// Nothing below `oldest_active` can still be running, which is what lets
+    /// vacuum decide a version is dead for good.
     #[test]
     fn oldest_active_bounds_what_can_still_be_running() {
         let m = TransactionManager::in_memory();
