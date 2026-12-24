@@ -781,8 +781,17 @@ async fn a_create_that_failed_owns_nothing() {
     ok(&db, &mut s, "CREATE TYPE minet AS ENUM ('a')").await;
     ok(&db, &mut s, "CREATE DOMAIN mined AS int").await;
     ok(&db, &mut s, "DROP FUNCTION mine()").await;
-    ok(&db, &mut s, "DROP TYPE minet").await;
-    ok(&db, &mut s, "DROP DOMAIN mined").await;
+    // Renamed, they are still.
+    ok(&db, &mut s, "ALTER TYPE minet RENAME TO minet2").await;
+    ok(&db, &mut s, "ALTER DOMAIN mined RENAME TO mined2").await;
+    act_as(&mut s, None);
+    ok(&db, &mut s, "CREATE TYPE minet AS ENUM ('a')").await;
+    ok(&db, &mut s, "CREATE DOMAIN mined AS int").await;
+    act_as(&mut s, Some("app"));
+    refused(&db, &mut s, "DROP TYPE minet").await;
+    refused(&db, &mut s, "DROP DOMAIN mined").await;
+    ok(&db, &mut s, "DROP TYPE minet2").await;
+    ok(&db, &mut s, "DROP DOMAIN mined2").await;
 }
 
 /// The grants are the name's: dropping one of two functions of it took them

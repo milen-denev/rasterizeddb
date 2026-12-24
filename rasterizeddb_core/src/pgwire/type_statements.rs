@@ -467,9 +467,13 @@ async fn apply_change(
             }
         }
     }
-    // And the domains over it.
+    // And the domains over it, and who owns it.
     if old_name != new.name {
         use crate::core::rql::domains;
+        let (old, renamed) = (format!("@type:{old_name}"), format!("@type:{}", new.name));
+        if let Err(e) = crate::core::rql::privileges::rename(database, &old, &renamed, tx).await {
+            return Ok(Err(e));
+        }
         let every = match domains::load_own(database, None, tx).await {
             Ok(every) => every,
             Err(e) => return Ok(Err(e)),
@@ -938,6 +942,10 @@ async fn alter_domain(
                     ));
                     statements.push(format!("ALTER TABLE {} DROP CONSTRAINT {}", quote_ident(table), quote_ident(&constraint)));
                 }
+            }
+            let (from, renamed) = (format!("@domain:{old}"), format!("@domain:{to}"));
+            if let Err(e) = crate::core::rql::privileges::rename(database, &from, &renamed, tx).await {
+                return Ok(Err((sqlstate_for(&e), e)));
             }
             domain.name = to.clone();
         }
