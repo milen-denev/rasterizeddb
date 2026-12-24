@@ -79,6 +79,9 @@ mod tests {
     ///
     /// Mutation: a `next` that does not take the gate ends the test process
     /// with SIGBUS.
+    ///
+    /// Not on Windows, which maps no file.
+    #[cfg(not(windows))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cut_waits_for_the_turn_and_the_next_one_sees_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -113,8 +116,11 @@ mod tests {
         assert_eq!(read, ROWS, "a waiting compaction ran at the end of the turn");
         assert_eq!(io.get_len().await, 4096);
         compaction.await.unwrap();
+    }
 
-        // Without a gate there is nothing to take turns with.
+    /// Without a gate there is nothing to take turns with.
+    #[tokio::test]
+    async fn without_a_gate_no_turn_ends() {
         let mut none = GateTurns::start(None).await;
         for _ in 0..2 * ROWS {
             assert!(!none.next().await);
