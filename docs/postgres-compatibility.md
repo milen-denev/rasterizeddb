@@ -273,6 +273,10 @@ stored in a `bpchar` column without a length (`CREATE TABLE … AS` makes one of
 it), and where it is read out of a set operation in a `FROM` clause, a view or
 a `WITH` query that is read more than once.
 
+An argument or a result of a function declared `character(n)` or `char` has no
+length, as in PostgreSQL: the value is kept whole, with its blanks. (A
+JavaScript function's is held to the length it declares.)
+
 A `timestamp(p)`, `timestamptz(p)`, `time(p)`, `timetz(p)` or `interval(p)`
 column rounds what is written to it to `p` fractional digits, on every write
 path, and `ALTER COLUMN … TYPE` to a narrower precision rounds the stored

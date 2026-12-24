@@ -272,8 +272,8 @@ fn type_text(text: &str) -> String {
 
 /// `ty`, a declared type or a list of columns with theirs ([`type_text`]),
 /// without the lengths and precisions PostgreSQL does not keep for a function:
-/// `numeric(5,1)` is `numeric`. (A `character(n)` keeps its own, which its
-/// type and its blanks are told by here.)
+/// `numeric(5,1)` is `numeric`, and a `character(n)` a `bpchar`, whose value
+/// is kept whole with its blanks.
 fn without_lengths(ty: &str) -> String {
     const MEASURED: [&str; 12] = [
         "numeric", "decimal", "dec", "varchar", "varying", "bit", "varbit", "timestamp", "timestamptz", "time", "timetz", "interval",
@@ -301,6 +301,54 @@ fn without_lengths(ty: &str) -> String {
         i += 1;
     }
     out.push_str(&ty[copied..]);
+    if out.contains("char") { characters_of_any_length(&out) } else { out }
+}
+
+/// `ty` with `character(n)`, `char`, `nchar` and `national character` as
+/// `bpchar`: `char` alone is a length too, of one.
+fn characters_of_any_length(ty: &str) -> String {
+    let bytes = ty.as_bytes();
+    let part = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    let mut out = String::with_capacity(ty.len());
+    // Where a `national` just before stands in `out`.
+    let mut national: Option<usize> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let end = crate::core::sql_scan::quoted_end(bytes, i, b'"').max(i + 1);
+            out.push_str(&ty[i..end]);
+            national = None;
+            i = end;
+            continue;
+        }
+        if !part(&bytes[i]) {
+            let ch = ty[i..].chars().next().expect("in bounds");
+            out.push(ch);
+            if ch != ' ' {
+                national = None;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        let mut end = i + bytes[i..].iter().take_while(|b| part(b)).count();
+        let word = &ty[i..end];
+        let varying = || {
+            let next = ty[end..].trim_start();
+            next.strip_prefix("varying").is_some_and(|rest| !rest.as_bytes().first().is_some_and(part))
+        };
+        if matches!(word, "character" | "char" | "nchar" | "bpchar") && !varying() {
+            out.truncate(national.take().unwrap_or(out.len()));
+            out.push_str("bpchar");
+            let length = ty[end..].trim_start();
+            if length.starts_with('(') {
+                end = crate::core::sql_scan::matching_close(ty, ty.len() - length.len()).map_or(end, |close| close + 1);
+            }
+        } else {
+            national = (word == "national").then_some(out.len());
+            out.push_str(word);
+        }
+        i = end;
+    }
     out
 }
 
@@ -1574,7 +1622,17 @@ impl CallByRow {
 pub(crate) const MOST_CALLS_BY_ROW: usize = 16;
 
 fn shown_arguments(routine: &Routine, args: &[String]) -> Result<Vec<String>, Refusal> {
-    args.iter().zip(&routine.arg_types).map(|(arg, ty)| Ok(format!("CAST(({}) AS text)", cast_as(routine, arg, ty)?))).collect()
+    args.iter()
+        .zip(&routine.arg_types)
+        .map(|(arg, ty)| {
+            let value = cast_as(routine, arg, ty)?;
+            // With its blanks, which a cast to text takes.
+            Ok(match base_type(&routine.types, ty).as_str() {
+                "bpchar" => format!("CAST((__rdb_shown({value})) AS text)"),
+                _ => format!("CAST(({value}) AS text)"),
+            })
+        })
+        .collect()
 }
 
 /// The first call in `sql` of a PL/pgSQL function that gives rows, in a
@@ -2866,7 +2924,14 @@ mod tests {
             ("character varying(4)", "character varying"),
             ("timestamp(0) with time zone", "timestamp with time zone"),
             ("table(a numeric(5,1), \"b numeric(5,1)\" varchar(2), c int)", "table(a numeric, \"b numeric(5,1)\" varchar, c int)"),
-            ("char(3)", "char(3)"),
+            ("char(3)", "bpchar"),
+            ("char", "bpchar"),
+            ("character (3)[]", "bpchar[]"),
+            ("national character(2)", "bpchar"),
+            ("national character varying(2)", "national character varying"),
+            ("\"char\"", "\"char\""),
+            ("table(\"char(2)\" char(2), b char varying(3), c character)", "table(\"char(2)\" bpchar, b char varying, c bpchar)"),
+            ("chars", "chars"),
             ("vector(3)", "vector(3)"),
             ("int", "int"),
         ] {

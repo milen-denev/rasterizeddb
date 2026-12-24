@@ -39,6 +39,10 @@ pub(crate) fn rewrite_in(database: &Database, sql: &str, real: &dyn Fn(&str) -> 
     if !may_hold_one(sql) || crate::core::statement_clock::front_end() {
         return None;
     }
+    over_tables(database, sql, real)
+}
+
+fn over_tables(database: &Database, sql: &str, real: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     rewrite(sql, &|name| {
         let temporary = real(name);
         let view = database.schema_view(temporary.as_deref().unwrap_or(name))?;
@@ -48,6 +52,15 @@ pub(crate) fn rewrite_in(database: &Database, sql: &str, real: &dyn Fn(&str) -> 
         };
         Some(super::nullable::visible_fields(&view.schema().fields).iter().filter(|f| !f.is_deleted).map(of).collect())
     })
+}
+
+/// [`rewrite_in`] of a statement that has been written so, once the calls of
+/// the database's functions in it are put in: what those give is new to it.
+pub(crate) fn of_calls(database: &Database, sql: &str) -> Option<String> {
+    if !contains_ignore_ascii_case(sql, b"bpchar") || crate::core::statement_clock::front_end() {
+        return None;
+    }
+    over_tables(database, sql, &|_| None)
 }
 
 /// [`rewrite_in`] of the query of a `COPY` or a cursor, which is read as it
@@ -1276,7 +1289,12 @@ fn gives(t: &Text<'_>, l: usize, h: usize, columns: &[(String, u32)]) -> Gives {
         return if reads { Gives::Mixed } else { Gives::Other };
     }
     let item = t.span(l, h);
-    let cast = item.rfind("::").and_then(|at| parse_text_typmod(item[at + 2..].trim()));
+    // `CAST(x AS bpchar)`: a function's call is put in as one.
+    let cast = if t.is(l, "CAST") && t.paren(l + 1) && t.t[l + 1].mate == h - 1 {
+        t.find(l + 2, h - 1, &["AS"]).and_then(|at| parse_text_typmod(t.span(at + 1, h - 1)))
+    } else {
+        item.rfind("::").and_then(|at| parse_text_typmod(item[at + 2..].trim()))
+    };
     match cast {
         Some(Ok(TextTypmod::Bpchar(0))) => Gives::Mixed,
         Some(Ok(TextTypmod::Bpchar(n))) => Gives::Char(n),

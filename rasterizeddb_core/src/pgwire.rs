@@ -237,6 +237,8 @@ mod type_round_tests;
 #[cfg(test)]
 mod type_round8_tests;
 #[cfg(test)]
+mod type_round9_tests;
+#[cfg(test)]
 mod wire_type_tests;
 #[cfg(test)]
 mod expression_shape_tests;
@@ -15164,6 +15166,13 @@ where
     } else {
         stmt
     };
+    // The blanks of a `character(n)` that one of those functions gives
+    // (`rql::char_blanks`).
+    let with_called_blanks = match new_text || declares || std::ptr::eq(stmt, without_bodies) {
+        true => None,
+        false => crate::core::rql::char_blanks::of_calls(database, stmt),
+    };
+    let stmt = with_called_blanks.as_deref().unwrap_or(stmt);
     // `pg_get_viewdef(view)` as the view's query (`views::viewdef_calls`).
     let with_viewdefs = match crate::core::rql::views::viewdef_calls(database, stmt, state.current_tx()).await {
         Ok(text) => text,
@@ -15277,6 +15286,7 @@ where
                         // query is here. (A temporary table has its own name.)
                         let shown = match new_text {
                             true => None,
+                            false if with_called_blanks.is_some() => crate::core::rql::char_blanks::of_calls(database, &again),
                             false => crate::core::rql::char_blanks::rewrite_in(database, &again, &|_| None),
                         };
                         expanded_views = shown.unwrap_or_else(|| again.into_owned());
