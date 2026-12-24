@@ -5,6 +5,9 @@
 //! table that is written. In one buffer they were the whole result in memory.
 //! The first [`BLOCK`] bytes are kept there now, and what comes after them in
 //! a file without a name (`result_rest`).
+//!
+//! The rows of a MySQL client's cursor wait here too until it fetches them,
+//! and those of a SQL Server result until the scale of its numbers is known.
 
 use std::collections::VecDeque;
 use std::io;
@@ -29,7 +32,7 @@ enum Block {
 }
 
 /// See the module docs. Messages may be added while others are read.
-pub(super) struct HeldWire {
+pub(crate) struct HeldWire {
     rest: Rest,
     blocks: VecDeque<Block>,
     filling: Vec<u8>,
@@ -46,7 +49,7 @@ pub(super) struct HeldWire {
 }
 
 impl HeldWire {
-    pub(super) fn new(database: &Arc<Database>) -> HeldWire {
+    pub(crate) fn new(database: &Arc<Database>) -> HeldWire {
         HeldWire {
             rest: Rest::new(database),
             blocks: VecDeque::new(),
@@ -101,8 +104,25 @@ impl HeldWire {
         if self.width.is_none() {
             self.width = message.get(5..7).map(|n| u16::from_be_bytes([n[0], n[1]]) as usize);
         }
-        self.left += 1;
         self.filling.extend_from_slice(message);
+        self.added()
+    }
+
+    /// Adds the row whose message, without its tag and length, is `body`.
+    #[cfg(any(feature = "mysql_wire", feature = "mssql_wire", test))]
+    pub(crate) fn push_row(&mut self, body: &[u8]) -> Result<(), String> {
+        if self.width.is_none() {
+            self.width = body.get(..2).map(|n| u16::from_be_bytes([n[0], n[1]]) as usize);
+        }
+        self.filling.push(b'D');
+        self.filling.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+        self.filling.extend_from_slice(body);
+        self.added()
+    }
+
+    /// Counts the message put into `filling`, and files a full block.
+    fn added(&mut self) -> Result<(), String> {
+        self.left += 1;
         if self.filling.len() < BLOCK {
             return Ok(());
         }
@@ -118,7 +138,7 @@ impl HeldWire {
         Ok(())
     }
 
-    pub(super) fn left(&self) -> usize {
+    pub(crate) fn left(&self) -> usize {
         self.left
     }
 
@@ -128,7 +148,7 @@ impl HeldWire {
     }
 
     /// The next message; `None` after the last there is now.
-    pub(super) fn next(&mut self) -> Result<Option<&[u8]>, String> {
+    pub(crate) fn next(&mut self) -> Result<Option<&[u8]>, String> {
         while self.at >= self.block.len() {
             self.block = match self.blocks.pop_front() {
                 Some(Block::Memory(block)) => block,
@@ -204,6 +224,19 @@ mod tests {
         }
         assert_eq!(held.next(), Ok(None));
         assert_eq!(held.left(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_row_added_by_its_body_is_the_same_message() {
+        let db = crate::replication::test_support::in_memory_database().await;
+        let mut held = HeldWire::new(&db);
+        let row = row_message([Some("a"), None].into_iter());
+        held.push_row(&row[5..]).unwrap();
+        held.push(&row).unwrap();
+        assert_eq!((held.left(), held.width()), (2, Some(2)));
+        assert_eq!(held.next(), Ok(Some(&row[..])));
+        assert_eq!(held.next(), Ok(Some(&row[..])));
+        assert_eq!(held.next(), Ok(None));
     }
 
     #[test]

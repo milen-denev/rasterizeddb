@@ -270,7 +270,7 @@ pub fn set_frontend_upstream(gateway: String) -> Result<(), String> {
 }
 mod result_stream;
 pub(crate) mod result_rest;
-mod held_wire;
+pub(crate) mod held_wire;
 mod wire_out;
 mod point_unions;
 pub(crate) use point_unions::{Asked as PointUnion, branches as point_union_branches};

@@ -173,7 +173,8 @@ without `FROM`, or `DO SLEEP(n)`; elsewhere it is refused.
   options, a column list and `IGNORE n LINES`; one transaction. A server-side
   file (`LOAD DATA INFILE`) is refused as under `secure_file_priv`.
 - **Server-side cursors**: `COM_STMT_EXECUTE` with a cursor type and
-  `COM_STMT_FETCH` (Connector/J's `useCursorFetch`).
+  `COM_STMT_FETCH` (Connector/J's `useCursorFetch`). The rows are read when it
+  opens and wait in a temporary file for the client to fetch them.
 
 **Full-text search** is the engine's (`to_tsvector`, `@@`, and a GIN index
 over `to_tsvector(…)`). A `FULLTEXT` key (in `CREATE TABLE`, `ALTER TABLE …

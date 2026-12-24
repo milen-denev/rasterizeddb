@@ -2263,3 +2263,105 @@ async fn mysql_a_date_beside_an_empty_string() {
     let row = c.fetch_one("SELECT d = '', d = 'nope', d = 'today' FROM ed WHERE id = 1").await.unwrap();
     assert_eq!([cell(&row, 0), cell(&row, 1), cell(&row, 2)], ["0", "0", "0"]);
 }
+
+/// A client that speaks the protocol by itself: sqlx opens no cursors.
+struct Raw(tokio::net::TcpStream);
+
+impl Raw {
+    async fn read(&mut self) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+        let mut head = [0u8; 4];
+        self.0.read_exact(&mut head).await.unwrap();
+        let mut body = vec![0u8; u32::from_le_bytes([head[0], head[1], head[2], 0]) as usize];
+        self.0.read_exact(&mut body).await.unwrap();
+        body
+    }
+
+    async fn write(&mut self, seq: u8, body: &[u8]) {
+        use tokio::io::AsyncWriteExt;
+        let mut packet = (body.len() as u32).to_le_bytes()[..3].to_vec();
+        packet.push(seq);
+        packet.extend_from_slice(body);
+        self.0.write_all(&packet).await.unwrap();
+    }
+
+    /// Protocol 4.1 with the caller's password length first, and no more.
+    async fn login(port: u16) -> Raw {
+        let mut raw = Raw(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap());
+        assert_eq!(raw.read().await[0], 10);
+        let mut hello = 0x8200u32.to_le_bytes().to_vec();
+        hello.extend_from_slice(&(1u32 << 24).to_le_bytes());
+        hello.push(45);
+        hello.extend_from_slice(&[0; 23]);
+        hello.extend_from_slice(b"rasterized\0\0");
+        raw.write(1, &hello).await;
+        assert_eq!(raw.read().await[0], 0, "the login was refused");
+        raw
+    }
+
+    async fn command(&mut self, code: u8, body: &[u8]) {
+        self.write(0, &[&[code][..], body].concat()).await;
+    }
+
+    /// Packets up to the EOF, and the status in it.
+    async fn until_eof(&mut self) -> (Vec<Vec<u8>>, u16) {
+        let mut packets = Vec::new();
+        loop {
+            let p = self.read().await;
+            assert_ne!(p[0], 0xff, "{}", String::from_utf8_lossy(&p));
+            if p[0] == 0xfe && p.len() < 9 {
+                return (packets, u16::from_le_bytes([p[3], p[4]]));
+            }
+            packets.push(p);
+        }
+    }
+}
+
+/// A cursor's rows come in their order, as many as are asked for, also when
+/// they are more than are kept in memory; after the last there is no cursor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_a_cursor_gives_many_rows_in_parts() {
+    const ROWS: i64 = 4000;
+    let s = start(MyAuth::Trust);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE cur_many (id BIGINT PRIMARY KEY, pad TEXT)").await.unwrap();
+    for part in 0..8 {
+        let rows: Vec<String> =
+            (part * 500..(part + 1) * 500).map(|i| format!("({i}, '{}')", format!("{i:04}").repeat(250))).collect();
+        c.execute(sqlx::AssertSqlSafe(format!("INSERT INTO cur_many VALUES {}", rows.join(", ")))).await.unwrap();
+    }
+
+    let mut raw = Raw::login(s.mysql_port).await;
+    raw.command(0x16, b"SELECT id, pad FROM cur_many ORDER BY id").await;
+    let ready = raw.read().await;
+    assert_eq!(ready[0], 0, "{}", String::from_utf8_lossy(&ready));
+    let id = &ready[1..5];
+    raw.until_eof().await;
+
+    // CURSOR_TYPE_READ_ONLY, one iteration.
+    raw.command(0x17, &[id, &[1, 1, 0, 0, 0]].concat()).await;
+    assert_eq!(raw.read().await, [2]);
+    let (columns, status) = raw.until_eof().await;
+    assert_eq!((columns.len(), status & 0x40), (2, 0x40), "no cursor was opened");
+
+    let mut next = 0i64;
+    for part in [1u32, 999, 2500, 10_000] {
+        raw.command(0x1c, &[id, &part.to_le_bytes()].concat()).await;
+        let (rows, status) = raw.until_eof().await;
+        assert_eq!(rows.len() as i64, (ROWS - next).min(part as i64));
+        for row in rows {
+            // The row's 0, its NULLs, the id, the text's length (0xfc, u16).
+            assert_eq!(&row[..2], [0, 0]);
+            assert_eq!(i64::from_le_bytes(row[2..10].try_into().unwrap()), next);
+            assert_eq!(row[10..13], [0xfc, 0xe8, 0x03]);
+            assert_eq!(row[13..], *format!("{next:04}").repeat(250).as_bytes());
+            next += 1;
+        }
+        // SERVER_STATUS_LAST_ROW_SENT, with the last row only.
+        assert_eq!(status & 0x80 != 0, next == ROWS, "after {next} rows");
+    }
+
+    raw.command(0x1c, &[id, &1u32.to_le_bytes()].concat()).await;
+    let refused = raw.read().await;
+    assert_eq!((refused[0], u16::from_le_bytes([refused[1], refused[2]])), (0xff, 1421));
+}

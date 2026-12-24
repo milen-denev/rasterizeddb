@@ -1714,8 +1714,9 @@ column-only table, is sent another way: it is written to a temporary file, and
 sent from it when the statement has ended. It does not take the server's
 memory, and an error comes before the first row.
 
-Every other result, and every result over the native, MySQL and SQL Server
-protocols, is gathered whole before it is sent.
+The MySQL and SQL Server protocols send a result as this one does. Over the
+native protocol every result is gathered whole before it is sent, and so is
+every other result over the others.
 
 Things to know:
 
