@@ -1246,6 +1246,12 @@ async fn run_statements(
                     }
                     sql.clone()
                 } else {
+                    // A part of an array would be taken by a text variable.
+                    let into = vars.iter().rfind(|(name, _, _)| source.starts_with(triggers::SLICES) && targets.first() == Some(name));
+                    if into.is_some_and(|(_, ty, _)| !ty.trim_end().ends_with(']') && !ty.to_ascii_lowercase().contains(" array")) {
+                        let message = "FOREACH ... SLICE loop variable must be of an array type";
+                        return Ok(Err(("42804".into(), message.into())));
+                    }
                     let text = match substitute(source, ctx, new.as_ref(), old.as_ref(), vars) {
                         Ok(text) => text,
                         Err(e) => return Ok(Err(e)),

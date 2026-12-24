@@ -1703,6 +1703,7 @@ fn column_info(field: &crate::core::row::schema::SchemaField, schema: &crate::co
     }
     match crate::core::rql::type_modifier::catalogue_type_of(field) {
         Some(26) => return info("oid", "oid"),
+        Some(18) => return info("\"char\"", "char"),
         Some(_) => return info("name", "name"),
         None => {}
     }
@@ -1862,6 +1863,8 @@ struct ColumnFacts<'a> {
     generated: Option<String>,
     /// Whether an UPDATE may write it: not a view's.
     updatable: bool,
+    /// The collation of a client's own it was given.
+    collation: Option<&'a str>,
 }
 
 /// A row of `information_schema.columns`, in the order of [`columns_of`].
@@ -1905,9 +1908,9 @@ fn information_column(
         V::N,
         V::N,
         V::N,
-        V::N,
-        V::N,
-        V::N,
+        facts.collation.map_or(V::N, |_| text(database)),
+        facts.collation.map_or(V::N, |_| text(SCHEMA)),
+        facts.collation.map_or(V::N, text),
         if domain { text(database) } else { V::N },
         if domain { text(SCHEMA) } else { V::N },
         words(ty.domain.clone()),
@@ -2164,6 +2167,11 @@ async fn build(
                             sequence,
                             generated: generated.map(|g| g.to_string()),
                             updatable: true,
+                            collation: types
+                                .collated
+                                .iter()
+                                .find(|(table, column, _)| table == name && *column == field.name)
+                                .map(|(_, _, collation)| collation.as_str()),
                         },
                     ));
                 }

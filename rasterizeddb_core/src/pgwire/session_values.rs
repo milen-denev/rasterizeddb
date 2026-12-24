@@ -122,6 +122,15 @@ fn name_argument(argument: &str, session: &Session) -> Option<String> {
     a.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')).map(|x| x.replace("''", "'"))
 }
 
+/// `SELECT WITH GRANT OPTION` as the privilege, and whether the option to
+/// grant it is asked for.
+fn grant_option_of(privilege: &str) -> (&str, bool) {
+    match privilege.strip_suffix(" WITH GRANT OPTION") {
+        Some(base) => (base.trim(), true),
+        None => (privilege, false),
+    }
+}
+
 /// A privilege function's answer: `TRUE` or `FALSE` when its object is
 /// named, a test of the expression against the objects the role holds the
 /// privilege on when it is an oid (`has_table_privilege(current_user, c.oid,
@@ -158,10 +167,7 @@ fn privilege_answer(function: &str, args: &str, session: &Session) -> Option<Str
     // The column, which may have a grant of its own.
     let column = if base == 3 { name_argument(rest[1], session) } else { None };
     let holds = |object: &str, privilege: &str| -> bool {
-        let (privilege, with_grant) = match privilege.strip_suffix(" WITH GRANT OPTION") {
-            Some(base) => (base.trim(), true),
-            None => (privilege, false),
-        };
+        let (privilege, with_grant) = grant_option_of(privilege);
         if superuser {
             return true;
         }
@@ -169,25 +175,37 @@ fn privilege_answer(function: &str, args: &str, session: &Session) -> Option<Str
             "has_table_privilege" | "has_sequence_privilege" | "has_column_privilege" => {
                 if with_grant {
                     p::may_grant(acl, &role, object, privilege)
+                        || column.as_ref().is_some_and(|c| p::may_grant_column(acl, &role, object, privilege, |name| name == c))
                 } else {
                     p::allows(acl, &role, object, privilege)
                         || column.as_ref().is_some_and(|c| p::granted_columns(acl, &role, object, privilege).contains(c))
                 }
             }
+            "has_any_column_privilege" if with_grant => {
+                p::may_grant(acl, &role, object, privilege) || p::may_grant_column(acl, &role, object, privilege, |_| true)
+            }
             "has_any_column_privilege" => {
                 p::allows(acl, &role, object, privilege) || !p::granted_columns(acl, &role, object, privilege).is_empty()
             }
+            "has_function_privilege" if with_grant => p::may_grant(acl, &role, &format!("@function:{object}"), privilege),
             "has_function_privilege" => privilege == "EXECUTE" && p::may_execute(acl, &role, &format!("@function:{object}")),
             // The database a session is in, by its ACL: CONNECT and
             // TEMPORARY are PUBLIC's until revoked, CREATE a grantee's.
+            "has_database_privilege" if with_grant => {
+                let privilege = if privilege == "TEMP" { "TEMPORARY" } else { privilege };
+                object == session.database && p::may_grant(acl, &role, p::DATABASE_KEY, privilege)
+            }
             "has_database_privilege" => object == session.database && p::may_use_database(acl, &role, privilege),
             // Schemas are one namespace: every role may name its objects,
             // and may create one unless CREATE was revoked from PUBLIC.
+            "has_schema_privilege" if with_grant => p::may_grant(acl, &role, p::SCHEMA_KEY, privilege),
             "has_schema_privilege" => match privilege {
                 "USAGE" => true,
                 "CREATE" => p::may_create(acl, &role),
                 _ => false,
             },
+            // Either option asks who may make others members of it.
+            "pg_has_role" if with_grant || privilege.ends_with(" WITH ADMIN OPTION") => p::has_admin_option(acl, &role, object),
             "pg_has_role" => p::has_role(acl, &role, privilege).iter().any(|r| r == object),
             _ => false,
         }
@@ -198,7 +216,7 @@ fn privilege_answer(function: &str, args: &str, session: &Session) -> Option<Str
         let yes = wanted.iter().any(|w| holds(&object, w));
         // Which column is not known here (its number, an expression), and
         // some have grants of their own.
-        if !yes && base == 3 && column.is_none() && wanted.iter().any(|w| !p::granted_columns(acl, &role, &object, w).is_empty()) {
+        if !yes && base == 3 && column.is_none() && wanted.iter().any(|w| !p::granted_columns(acl, &role, &object, grant_option_of(w).0).is_empty()) {
             return None;
         }
         // Another role may be a superuser, which its memberships do not say.

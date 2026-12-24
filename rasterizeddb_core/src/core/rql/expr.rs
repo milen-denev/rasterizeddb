@@ -450,6 +450,31 @@ pub fn bpchar_width(expr: &Expr) -> Option<u32> {
     }
 }
 
+/// What `pg_typeof` names the text `expr`: the type of a column or a cast that
+/// is declared as another than `text`.
+fn declared_text_name(expr: &Expr) -> &'static str {
+    use crate::core::rql::type_modifier::TextTypmod;
+    if bpchar_width(expr).is_some() {
+        return "character";
+    }
+    let typmod = match expr {
+        Expr::Column(f) => f.text_typmod(),
+        Expr::TypmodCast { typmod: CastTypmod::Text(typmod), .. } => Some(*typmod),
+        _ => None,
+    };
+    match typmod {
+        Some(TextTypmod::Varchar(_)) => "character varying",
+        _ => match expr {
+            Expr::Column(f) => match crate::core::rql::type_modifier::catalogue_type_of(f) {
+                Some(19) => "name",
+                Some(18) => "\"char\"",
+                _ => "text",
+            },
+            _ => "text",
+        },
+    }
+}
+
 /// `expr`, which yields `character(n)`, as the value PostgreSQL has: each
 /// branch it may come from filled with the blanks of its own length. A value
 /// here is held without them, and only a length of the whole fills it.
@@ -3133,7 +3158,7 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                         // PostgreSQL's full names, as `format_type` gives them.
                         DbType::TIME => "time without time zone",
                         DbType::TIMETZ => "time with time zone",
-                        DbType::STRING => "text",
+                        DbType::STRING => declared_text_name(&args[0]),
                         DbType::ARRAY => {
                             let element = match typed_array_element(&args[0]).map(DbType::from_byte) {
                                 None => "text",
@@ -4490,16 +4515,13 @@ fn untyped_literal_as(other: &Expr, literal: &mut Expr) -> Result<(), String> {
             Expr::Literal { bytes: vec![u8::from(value)], db_type: DbType::BOOL }
         }
         // Read when it is compared; here only refused when it cannot be.
-        // An infinity is the end of a date's or a timestamp's range; an
-        // interval has none here, and is compared with it as before.
+        // An infinity is the end of a date's or a timestamp's range.
         _ => match crate::core::date_input::infinite(&target, t) {
             Some(value) => Expr::Literal { bytes: value, db_type: target.clone() },
             None => {
-                let infinite = target == DbType::INTERVAL
-                    && matches!(t.trim_start_matches(['-', '+']).to_ascii_lowercase().as_str(), "infinity" | "inf");
                 return match unreadable_literal(&literal_target(other), bytes) {
-                    Some(refusal) if !infinite => Err(refusal),
-                    _ => Ok(()),
+                    Some(refusal) => Err(refusal),
+                    None => Ok(()),
                 };
             }
         },
@@ -5579,6 +5601,15 @@ pub(crate) fn arith(a: &Value, op: ArithOp, b: &Value) -> Result<Value, String> 
             Value::Data { bytes, db_type: DbType::INTERVAL } => crate::core::pg_types::decode_interval(bytes).map(|i| i.micros),
             other => as_i64(other),
         };
+        for v in [a, b] {
+            if matches!(v, Value::Data { bytes, db_type: DbType::INTERVAL } if endless_interval(bytes).is_some()) {
+                return Err(match op {
+                    ArithOp::Sub => "cannot subtract infinite interval from time",
+                    _ => "cannot add infinite interval to time",
+                }
+                .to_string());
+            }
+        }
         let clock = |micros: i64| Value::Data { bytes: micros.rem_euclid(DAY).to_be_bytes().to_vec(), db_type: DbType::TIME };
         return match (time_of(a), time_of(b), op) {
             (Some(x), Some(y), ArithOp::Sub) => Ok(Value::Data {
@@ -5620,20 +5651,7 @@ pub(crate) fn arith(a: &Value, op: ArithOp, b: &Value) -> Result<Value, String> 
         };
         // Checked, as PostgreSQL's `interval_pl`: past a field's range is
         // "interval out of range", never a wrapped value.
-        let out = || "interval out of range".to_string();
-        let sum = if matches!(op, ArithOp::Add) {
-            crate::core::pg_types::Interval {
-                months: x.months.checked_add(y.months).ok_or_else(out)?,
-                days: x.days.checked_add(y.days).ok_or_else(out)?,
-                micros: x.micros.checked_add(y.micros).ok_or_else(out)?,
-            }
-        } else {
-            crate::core::pg_types::Interval {
-                months: x.months.checked_sub(y.months).ok_or_else(out)?,
-                days: x.days.checked_sub(y.days).ok_or_else(out)?,
-                micros: x.micros.checked_sub(y.micros).ok_or_else(out)?,
-            }
-        };
+        let sum = if matches!(op, ArithOp::Add) { x.plus(y) } else { x.minus(y) }.ok_or("interval out of range")?;
         return Ok(Value::Data {
             bytes: crate::core::pg_types::encode_interval(sum),
             db_type: DbType::INTERVAL,
@@ -5691,14 +5709,9 @@ pub(crate) fn arith(a: &Value, op: ArithOp, b: &Value) -> Result<Value, String> 
                 return Err("an interval could not be read".to_string());
             };
             if matches!(op, ArithOp::Sub) {
-                span = crate::core::pg_types::Interval {
-                    months: -span.months,
-                    days: -span.days,
-                    micros: -span.micros,
-                };
+                span = span.negated().ok_or("interval out of range")?;
             }
-            let shifted = crate::core::pg_types::shift_timestamp(instant, span)
-                .and_then(crate::core::pg_types::timestamp_in_range)
+            let shifted = crate::core::pg_types::moved_timestamp(instant, span)
                 .ok_or_else(|| "timestamp out of range".to_string())?;
             return Ok(Value::Data {
                 bytes: shifted.to_le_bytes().to_vec(),
@@ -6619,6 +6632,12 @@ pub(crate) fn call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, S
             // as a constant one is when the call is parsed.
             if let Value::Data { db_type: db_type @ (DbType::DATE | DbType::INTERVAL | DbType::TIME | DbType::TIMETZ), .. } = &args[1] {
                 date_field_applies(field, db_type, func == TextFunc::ExtractField)?;
+            }
+            // A float has the infinities a NUMERIC lacks here.
+            if func == TextFunc::DatePart
+                && let Some(answer) = endless_field(field, &args[1])
+            {
+                return Ok(answer.map_or(Value::Null, |v| Value::Data { bytes: v.to_le_bytes().to_vec(), db_type: DbType::F64 }));
             }
             match date_field_value(field, &args[1])? {
                 None => Value::Null,
@@ -9219,8 +9238,7 @@ fn untyped_operand(expr: Expr, op: ArithOp, other: &Expr) -> Result<Expr, String
 
 /// Arithmetic with an infinite date or timestamp, as PostgreSQL's operators:
 /// moved by days or an interval it stays infinite, and its distance to
-/// another time is refused (an `interval` has no infinity here). `None` when
-/// neither side is one.
+/// another time is an infinite interval. `None` when neither side is one.
 fn infinite_arith(a: &Value, op: ArithOp, b: &Value) -> Option<Result<Value, String>> {
     let time = |v: &Value| matches!(v.db_type(), Some(DbType::DATE | DbType::DATETIME));
     let infinity = |v: &Value| match v {
@@ -9240,7 +9258,21 @@ fn infinite_arith(a: &Value, op: ArithOp, b: &Value) -> Option<Result<Value, Str
             return None;
         }
         let dates = a.db_type() == Some(&DbType::DATE) && b.db_type() == Some(&DbType::DATE);
-        return Some(Err(if dates { "cannot subtract infinite dates" } else { "interval out of range" }.to_string()));
+        if dates {
+            return Some(Err("cannot subtract infinite dates".to_string()));
+        }
+        let instant = |v: &Value| match v {
+            Value::Data { bytes, db_type } => instant_of(db_type, bytes),
+            Value::Null => None,
+        };
+        let (Some(later), Some(earlier)) = (instant(a), instant(b)) else {
+            return Some(Err("a timestamp could not be read".to_string()));
+        };
+        return Some(
+            crate::core::pg_types::interval_of_instants(later, earlier)
+                .map(|span| Value::Data { bytes: crate::core::pg_types::encode_interval(span), db_type: DbType::INTERVAL })
+                .ok_or_else(|| "interval out of range".to_string()),
+        );
     }
     let moved = match op {
         ArithOp::Add => true,
@@ -9256,6 +9288,12 @@ fn infinite_arith(a: &Value, op: ArithOp, b: &Value) -> Option<Result<Value, Str
     };
     if !moved {
         return None;
+    }
+    // Moved the other way without end, it is nowhere.
+    if let Value::Data { bytes, db_type: DbType::INTERVAL } = other
+        && endless_interval(bytes).is_some_and(|longer| (longer == matches!(op, ArithOp::Add)) != last)
+    {
+        return Some(Err("timestamp out of range".to_string()));
     }
     let bytes = crate::core::date_input::infinite_value(&target, last)?;
     Some(Ok(Value::Data { bytes, db_type: target }))
@@ -9452,7 +9490,7 @@ fn negate(inner: Expr) -> Result<Expr, String> {
             }),
             DbType::INTERVAL,
         ),
-        other => return Err(format!("operator does not exist: - {}", other)),
+        other => return Err(format!("operator does not exist: - {}", crate::core::value_codec::pg_input_type_name(&other))),
     };
     Ok(Expr::Arith(
         Box::new(Expr::Literal {
@@ -9957,6 +9995,7 @@ fn truncate_interval(unit: &str, db_type: &DbType, bytes: &[u8]) -> Result<Value
         "MICROSECONDS" => span,
         _ => return Err(format!("unit \"{unit}\" not supported for type interval")),
     };
+    let kept = if *db_type == DbType::INTERVAL && span.infinity().is_some() { span } else { kept };
     Ok(Value::Data { bytes: encode_interval(kept), db_type: DbType::INTERVAL })
 }
 
@@ -9993,6 +10032,31 @@ fn field_scale(field: &str) -> u32 {
     }
 }
 
+/// Which infinity an interval's bytes are, if one.
+fn endless_interval(bytes: &[u8]) -> Option<bool> {
+    crate::core::pg_types::decode_interval(bytes)?.infinity()
+}
+
+/// `field` of an infinite date, timestamp or interval, as PostgreSQL answers
+/// it: an infinity for what grows without end with the value, NULL for what
+/// comes round again. `None` for a finite value.
+fn endless_field(field: &str, value: &Value) -> Option<Option<f64>> {
+    let Value::Data { bytes, db_type } = value else {
+        return None;
+    };
+    let (last, grows) = match db_type {
+        DbType::INTERVAL => (
+            endless_interval(bytes)?,
+            matches!(field, "HOUR" | "DAY" | "YEAR" | "DECADE" | "CENTURY" | "MILLENNIUM" | "EPOCH"),
+        ),
+        _ => (
+            crate::core::date_input::infinity_of(db_type, bytes)?,
+            matches!(field, "YEAR" | "ISOYEAR" | "DECADE" | "CENTURY" | "MILLENNIUM" | "EPOCH"),
+        ),
+    };
+    Some(grows.then_some(if last { f64::INFINITY } else { f64::NEG_INFINITY }))
+}
+
 /// `field` of a timestamp, date (its midnight) or interval, exactly, at
 /// [`field_scale`]'s places; `None` for NULL. Timestamps are read in UTC,
 /// this engine's only time zone.
@@ -10001,6 +10065,16 @@ pub(crate) fn date_field_value(field: &str, value: &Value) -> Result<Option<crat
     let Value::Data { bytes, db_type } = value else {
         return Ok(None);
     };
+    // Of an infinity PostgreSQL gives `Infinity` for what grows with time; a
+    // NUMERIC has no `Infinity` here (`date_part`'s float has).
+    match endless_field(field, value) {
+        None => {}
+        Some(None) => return Ok(None),
+        Some(Some(_)) => {
+            let of = if *db_type == DbType::INTERVAL { "interval" } else { "date or timestamp" };
+            return Err(format!("the {} of an infinite {of} is not supported", field.to_lowercase()));
+        }
+    }
     let at = |m: i128| PgNum::new(m, field_scale(field)).ok_or_else(|| "a date field could not be read".to_string());
     if *db_type == DbType::INTERVAL {
         let span = crate::core::pg_types::decode_interval(bytes).ok_or("an interval could not be read")?;
@@ -10056,16 +10130,6 @@ pub(crate) fn date_field_value(field: &str, value: &Value) -> Result<Option<crat
         _ => None,
     }
     .ok_or("a timestamp could not be read")?;
-    // Of an infinity PostgreSQL gives `Infinity` for what grows with time and
-    // NULL for the rest; a NUMERIC has no `Infinity` here.
-    if us == i64::MAX || us == i64::MIN {
-        return match field {
-            "YEAR" | "ISOYEAR" | "DECADE" | "CENTURY" | "MILLENNIUM" | "EPOCH" => {
-                Err(format!("the {} of an infinite date or timestamp is not supported", field.to_lowercase()))
-            }
-            _ => Ok(None),
-        };
-    }
     let days = us.div_euclid(DAY_US);
     let tod = us.rem_euclid(DAY_US) as i128;
     let (y, m, d) = crate::core::value_codec::civil_from_days(days);
@@ -11681,6 +11745,14 @@ pub fn cast(value: Value, target: &DbType) -> Result<Value, String> {
     {
         let db_type = if *target == DbType::DATE { DbType::DATE } else { DbType::DATETIME };
         return Ok(Value::Data { bytes: value, db_type });
+    }
+    // An interval as a time of day: its clock, whole days dropped.
+    if *target == DbType::TIME && db_type == DbType::INTERVAL {
+        let span = crate::core::pg_types::decode_interval(&bytes).ok_or("an interval could not be read")?;
+        if span.infinity().is_some() {
+            return Err("cannot convert infinite interval to time".to_string());
+        }
+        return Ok(Value::Data { bytes: span.micros.rem_euclid(DAY_US).to_be_bytes().to_vec(), db_type: DbType::TIME });
     }
     // Between `vector`, `halfvec` and `real[]`: the numbers, re-stored at
     // the target's width (a value past a half's range is that error).

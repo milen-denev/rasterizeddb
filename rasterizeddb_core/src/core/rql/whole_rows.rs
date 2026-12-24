@@ -297,7 +297,7 @@ impl<'a> Text<'a> {
         }
     }
 
-    fn opens_query(&self, i: usize) -> bool {
+    pub(super) fn opens_query(&self, i: usize) -> bool {
         self.is_any(i, &["SELECT", "VALUES", "INSERT", "UPDATE", "DELETE"])
             || (self.is(i, "WITH") && !self.paren(i + 1))
             || (self.paren(i) && self.opens_query(i + 1))

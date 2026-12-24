@@ -192,6 +192,81 @@ async fn a_views_columns_are_granted_one_by_one() {
     refused(&db, &mut s, "SELECT a FROM gv").await;
 }
 
+/// A column's grants go with it: one added under its name has none. Those on
+/// the other columns stay, and so do all when nothing was dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_columns_grants_go_with_it() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["dr"]).await;
+    ok(&db, &mut s, "CREATE TABLE gt (a INT, b INT, c INT)").await;
+    ok(&db, &mut s, "GRANT SELECT (a, b, c) ON gt TO dr").await;
+    ok(&db, &mut s, "GRANT UPDATE (b) ON gt TO dr").await;
+    let asked = "SELECT concat(has_column_privilege('dr', 'gt', 'a', 'select'), has_column_privilege('dr', 'gt', 'b', 'select'), \
+                 has_column_privilege('dr', 'gt', 'b', 'update'), has_column_privilege('dr', 'gt', 'c', 'select'))";
+    refused(&db, &mut s, "ALTER TABLE gt DROP COLUMN nosuch").await;
+    assert_eq!(first_cell(&db, &mut s, asked).await.as_deref(), Some("tttt"));
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "ALTER TABLE gt DROP COLUMN b").await;
+    ok(&db, &mut s, "ROLLBACK").await;
+    assert_eq!(first_cell(&db, &mut s, asked).await.as_deref(), Some("tttt"));
+    ok(&db, &mut s, "ALTER TABLE gt DROP COLUMN b").await;
+    ok(&db, &mut s, "ALTER TABLE gt ADD COLUMN b INT").await;
+    assert_eq!(first_cell(&db, &mut s, asked).await.as_deref(), Some("tfft"));
+    ok(&db, &mut s, "ALTER TABLE gt DROP COLUMN c, ADD COLUMN d INT").await;
+    ok(&db, &mut s, "ALTER TABLE gt RENAME COLUMN a TO c").await;
+    let asked = "SELECT concat(has_column_privilege('dr', 'gt', 'c', 'select'), has_column_privilege('dr', 'gt', 'd', 'select'))";
+    assert_eq!(first_cell(&db, &mut s, asked).await.as_deref(), Some("tf"));
+    act_as(&mut s, Some("dr"));
+    assert_eq!(ok(&db, &mut s, "SELECT c FROM gt").await, 0);
+    refused(&db, &mut s, "SELECT b FROM gt").await;
+}
+
+/// `… WITH GRANT OPTION` asks who may grant the privilege, of a column by the
+/// column's own grant too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_grant_option_is_asked_for_by_itself() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["ga", "gb", "gc"]).await;
+    for sql in [
+        "CREATE TABLE gt (a INT, b INT, c INT)",
+        "GRANT SELECT (a) ON gt TO ga WITH GRANT OPTION",
+        "GRANT SELECT (b) ON gt TO ga",
+        "GRANT UPDATE ON gt TO gb WITH GRANT OPTION",
+        "GRANT ga TO gc",
+        "GRANT gb TO gc WITH ADMIN OPTION",
+        "CREATE FUNCTION gf() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (asked, want) in [
+        ("has_column_privilege('ga', 'gt', 'a', 'SELECT WITH GRANT OPTION')", "t"),
+        ("has_column_privilege('ga', 'gt', 'b', 'SELECT WITH GRANT OPTION')", "f"),
+        ("has_column_privilege('ga', 'gt', 'a', 'SELECT')", "t"),
+        ("has_column_privilege('ga', 'gt', 'c', 'SELECT WITH GRANT OPTION')", "f"),
+        ("has_column_privilege('gb', 'gt', 'c', 'UPDATE WITH GRANT OPTION')", "t"),
+        ("has_column_privilege('gc', 'gt', 'a', 'SELECT WITH GRANT OPTION')", "t"),
+        ("has_column_privilege('ga', 'gt', 'a', 'UPDATE WITH GRANT OPTION, SELECT WITH GRANT OPTION')", "t"),
+        ("has_table_privilege('ga', 'gt', 'SELECT WITH GRANT OPTION')", "f"),
+        ("has_any_column_privilege('ga', 'gt', 'SELECT WITH GRANT OPTION')", "t"),
+        ("has_any_column_privilege('ga', 'gt', 'UPDATE WITH GRANT OPTION')", "f"),
+        ("has_any_column_privilege('gb', 'gt', 'UPDATE WITH GRANT OPTION')", "t"),
+        ("has_function_privilege('ga', 'gf()', 'EXECUTE')", "t"),
+        ("has_function_privilege('ga', 'gf()', 'EXECUTE WITH GRANT OPTION')", "f"),
+        ("has_schema_privilege('ga', 'public', 'USAGE')", "t"),
+        ("has_schema_privilege('ga', 'public', 'USAGE WITH GRANT OPTION')", "f"),
+        ("has_database_privilege('ga', current_database(), 'CONNECT')", "t"),
+        ("has_database_privilege('ga', current_database(), 'CONNECT WITH GRANT OPTION')", "f"),
+        ("pg_has_role('gc', 'ga', 'MEMBER')", "t"),
+        ("pg_has_role('gc', 'ga', 'MEMBER WITH ADMIN OPTION')", "f"),
+        ("pg_has_role('gc', 'gb', 'MEMBER WITH ADMIN OPTION')", "t"),
+        ("pg_has_role('gc', 'gc', 'USAGE WITH ADMIN OPTION')", "f"),
+    ] {
+        assert_eq!(first_cell(&db, &mut s, &format!("SELECT {asked}")).await.as_deref(), Some(want), "{asked}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r2r3_sequence_calls_need_their_privileges() {
     let db = db().await;

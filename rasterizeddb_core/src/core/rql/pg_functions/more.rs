@@ -182,6 +182,8 @@ pub static MORE: &[More] = &[
     // expression reader makes a cast of its own: any other argument is itself.
     f("__RDB_SHOWN", (1, 1), as_first, |a| Ok(a[0].clone())),
     f("ARRAY_REVERSE", (1, 1), array_, array_reverse),
+    // PL/pgSQL's `FOREACH … SLICE n` (`triggers::foreach_loop`).
+    nullable("__RDB_ARRAY_SLICES", (2, 2), array_, array_slices),
     f("ARRAY_SORT", (1, 3), array_, array_sort),
     f("ARRAY_TO_JSON", (1, 2), json_, |a| Ok(data(array_json(&a[0])?.into_bytes(), DbType::JSONTEXT))),
     nullable("__RDB_ARRAY_NESTED", (1, ANY), array_, array_nested),
@@ -330,7 +332,7 @@ pub static MORE: &[More] = &[
     volatile("PG_STAT_GET_LAST_ANALYZE_TIME", (1, 1), stamp_, |_| Ok(Value::Null)),
     volatile("PG_STAT_GET_LAST_AUTOANALYZE_TIME", (1, 1), stamp_, |_| Ok(Value::Null)),
     // What `more_syntax` writes its spellings to.
-    f("__RDB_JULIAN", (1, 1), numeric_, julian),
+    f("__RDB_JULIAN", (1, 2), numeric_, julian),
     nullable("__RDB_RECORD_JSON", (0, ANY), json_, |a| record_json(a, ",")),
     // A row an outer join may leave out, NULL where the first argument is 0,
     // as `json_agg`'s element and as a value (`whole_rows`).
@@ -351,7 +353,7 @@ pub static MORE: &[More] = &[
     }),
     // One text for every row value `=` calls equal (`count(DISTINCT (a, b))`).
     nullable("__RDB_ROW_KEY", (0, ANY), text_, row_key),
-    nullable("__RDB_WITH_DELIMITER", (3, 3), as_first, with_delimiter),
+    nullable("__RDB_WITH_DELIMITER", (2, 2), as_first, with_delimiter),
     // The rows a PL/pgSQL function returned for these arguments.
     More { name: "__RDB_KEPT_ROWS", args: (1, ANY), strict: false, answers: text_, eval: crate::core::rql::kept_rows::find, fixed: false },
     // The first argument, evaluated in the zone the second names
@@ -1195,7 +1197,7 @@ fn regexp_replace_from(a: &[Value]) -> Result<Value, String> {
     Ok(text_value(out))
 }
 
-/// `__rdb_with_delimiter(value, delimiter, distinct)`: what `string_agg`
+/// `__rdb_with_delimiter(value, delimiter)`: what `string_agg`
 /// collects where each value has a delimiter of its own.
 fn with_delimiter(a: &[Value]) -> Result<Value, String> {
     use crate::core::rql::aggregate;
@@ -1212,12 +1214,9 @@ fn with_delimiter(a: &[Value]) -> Result<Value, String> {
         return Err(format!("function string_agg({}, {}) does not exist", named(&a[0]), named(&a[1])));
     }
     if *db_type == DbType::BYTEA {
-        if matches!(&a[2], Value::Data { bytes, .. } if bytes.first().is_some_and(|b| *b != 0)) {
-            return Err("0A000: string_agg(DISTINCT …) of bytea with a delimiter that is not a constant is not supported".to_string());
-        }
         let own = match &a[1] {
-            Value::Data { bytes, .. } => bytes.as_slice(),
-            Value::Null => &[],
+            Value::Data { bytes, .. } => Some(bytes.as_slice()),
+            Value::Null => None,
         };
         return Ok(data(aggregate::bytes_with_delimiter(bytes, own), DbType::BYTEA));
     }
@@ -1257,6 +1256,9 @@ fn is_infinite(v: &Value) -> bool {
 /// `at` brought down to a multiple of `stride` from `origin`.
 fn bin(stride: &Value, at: &Value, origin: i64) -> Result<Value, String> {
     let iv = interval_of(stride)?;
+    if iv.infinity().is_some() {
+        return Err("timestamps cannot be binned into infinite intervals".to_string());
+    }
     if iv.months != 0 {
         return Err("0A000: timestamps cannot be binned into intervals containing months or years".to_string());
     }
@@ -1274,6 +1276,9 @@ fn bin(stride: &Value, at: &Value, origin: i64) -> Result<Value, String> {
 
 fn time_bucket(a: &[Value]) -> Result<Value, String> {
     let iv = interval_of(&a[0])?;
+    if iv.infinity().is_some() {
+        return Err("timestamps cannot be binned into infinite intervals".to_string());
+    }
     if iv.months == 0 {
         // 2000-01-03.
         let origin = a.get(2).map(timestamp_of).transpose()?.unwrap_or(946_857_600_000_000);
@@ -1339,13 +1344,16 @@ fn make_timestamptz(a: &[Value]) -> Result<Value, String> {
 /// `date_subtract`: the days and months counted on the zone's clock.
 fn date_shift(a: &[Value]) -> Result<Value, String> {
     let sign = int_of(&a[0], "the direction")?;
-    if is_infinite(&a[1]) {
-        return crate::core::rql::expr::cast(a[1].clone(), &DbType::DATETIME);
+    let iv = interval_of(&a[2])?;
+    let iv = if sign < 0 { iv.negated().ok_or("interval out of range")? } else { iv };
+    let out_of_range = || "timestamp out of range".to_string();
+    if is_infinite(&a[1]) || iv.infinity().is_some() {
+        let Value::Data { bytes, .. } = crate::core::rql::expr::cast(a[1].clone(), &DbType::DATETIME)? else { return Ok(Value::Null) };
+        let at = i64::from_le_bytes(bytes.as_slice().try_into().map_err(|_| "a timestamp could not be read")?);
+        let us = pg_types::shift_timestamp(at, iv).ok_or_else(out_of_range)?;
+        return Ok(data(us.to_le_bytes().to_vec(), DbType::DATETIME));
     }
     let at = timestamp_of(&a[1])?;
-    let iv = interval_of(&a[2])?;
-    let iv = Interval { months: iv.months * sign as i32, days: iv.days * sign as i32, micros: iv.micros * sign };
-    let out_of_range = || "timestamp out of range".to_string();
     let us = match a.get(3) {
         None => pg_types::shift_timestamp(at, iv).ok_or_else(out_of_range)?,
         Some(zone) => {
@@ -1359,8 +1367,17 @@ fn date_shift(a: &[Value]) -> Result<Value, String> {
 }
 
 /// `extract(julian from at)`: a date's number, or a timestamp's with the
-/// part of the day that has passed.
+/// part of the day that has passed. `date_part`'s has a second argument, and
+/// is then cast to a float: only a float has an infinity here.
 fn julian(a: &[Value]) -> Result<Value, String> {
+    if let Value::Data { bytes, db_type } = &a[0]
+        && let Some(last) = crate::core::date_input::infinity_of(db_type, bytes)
+    {
+        if a.len() < 2 {
+            return Err("the julian of an infinite date or timestamp is not supported".to_string());
+        }
+        return Ok(float_value(if last { f64::INFINITY } else { f64::NEG_INFINITY }));
+    }
     let us = timestamp_of(&a[0])?;
     let day = PgNum::int(2_440_588 + us.div_euclid(86_400_000_000) as i128);
     if matches!(&a[0], Value::Data { db_type: DbType::DATE, .. }) {
@@ -1789,6 +1806,35 @@ pub(crate) fn array_json(v: &Value) -> Result<String, String> {
     let mut out = String::new();
     level(&dims, &items, &mut out);
     Ok(out)
+}
+
+/// The parts of an array over its last `n` dimensions, in storage order, each
+/// as an array's text: a `text[]`, as no array holds arrays. Each keeps the
+/// bounds of those dimensions.
+fn array_slices(a: &[Value]) -> Result<Value, String> {
+    if a[0].is_null() {
+        return Err("FOREACH expression must not be null".to_string());
+    }
+    if !matches!(a[0], Value::Data { db_type: DbType::ARRAY, .. }) {
+        return Err("FOREACH expression must yield an array".to_string());
+    }
+    let n = subscript(&a[1])?;
+    let (oid, dims, elements) = array_of(&a[0])?;
+    let Some(outer) = usize::try_from(n).ok().and_then(|n| dims.len().checked_sub(n)) else {
+        return Err(format!("slice dimension ({n}) is out of the valid range 0..{}", dims.len()));
+    };
+    let (inner, lower) = (&dims[outer..], array_lower_of(&a[0]));
+    let size = inner.iter().product::<usize>().max(1);
+    let mut room = crate::core::large_memory::Growth::default();
+    let (mut parts, mut made) = (Vec::with_capacity(elements.len() / size), 0u64);
+    for part in elements.chunks(size) {
+        let part = codec::with_array_lower(codec::build_array_dims(oid, inner, part.iter().copied()), &lower[outer..]);
+        let text = codec::format_array(&part).ok_or("could not read the array")?;
+        made += text.len() as u64;
+        room.reach_value(made)?;
+        parts.push(text);
+    }
+    Ok(text_array(&parts))
 }
 
 /// `ARRAY[ARRAY[…], ARRAY[…]]`: arrays of one shape as one array of a

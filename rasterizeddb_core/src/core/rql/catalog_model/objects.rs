@@ -27,6 +27,8 @@ pub(crate) struct UserTypes {
     pub enums: Vec<EnumType>,
     pub domains: Vec<Domain>,
     pub collations: Vec<crate::core::rql::collations::Collation>,
+    /// The columns given one of those: table, column, collation.
+    pub collated: Vec<(String, String, String)>,
 }
 
 /// A type as `information_schema` spells it out (`columns`, `domains`,
@@ -75,10 +77,15 @@ fn written_typmod(text: &str, oid: i64) -> i64 {
 
 impl UserTypes {
     pub(crate) async fn load(database: &Arc<Database>, tx: Option<crate::core::mvcc::transaction::TxId>) -> UserTypes {
+        let collations = Box::pin(crate::core::rql::collations::load(database, None, tx)).await.unwrap_or_default();
         UserTypes {
             enums: Box::pin(user_types::load(database, None, tx)).await.unwrap_or_default(),
             domains: Box::pin(domains::load(database, None, tx)).await.unwrap_or_default(),
-            collations: Box::pin(crate::core::rql::collations::load(database, None, tx)).await.unwrap_or_default(),
+            collated: match collations.is_empty() {
+                true => Vec::new(),
+                false => crate::core::rql::comments::collated(database, tx).await.unwrap_or_default(),
+            },
+            collations,
         }
     }
 

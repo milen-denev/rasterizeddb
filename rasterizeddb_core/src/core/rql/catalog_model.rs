@@ -634,10 +634,9 @@ pub(crate) struct Constraint {
 }
 
 impl Constraint {
-    /// Whether the rows stored before it are known to keep it. (A foreign
-    /// key's `NOT VALID` is not recorded.)
+    /// Whether the rows stored before it are known to keep it.
     pub(crate) fn validated(&self) -> bool {
-        self.contype != "c" || !self.definition.ends_with(" NOT VALID")
+        !matches!(self.contype, "c" | "f") || !self.definition.ends_with(" NOT VALID")
     }
 }
 
@@ -1204,7 +1203,7 @@ fn column_type(field: &SchemaField, schema: &TableSchema) -> (i64, i64, i64) {
         return (3802, -1, -1);
     }
     if let Some(oid) = crate::core::rql::type_modifier::catalogue_type_of(field) {
-        return (i64::from(oid), -1, if oid == 26 { 4 } else { 64 });
+        return (i64::from(oid), -1, match oid { 26 => 4, 18 => 1, _ => 64 });
     }
     let ty = field.literal_type();
     let typmod = field.text_typmod();
@@ -1257,6 +1256,18 @@ pub(crate) fn column_type_and_modifier(field: &SchemaField, schema: &TableSchema
 /// A column's type oid, as `pg_attribute.atttypid` gives it.
 pub(crate) fn column_type_oid(field: &SchemaField, schema: &TableSchema) -> i64 {
     column_type(field, schema).0
+}
+
+/// The oid of a collation a client made.
+pub(crate) fn collation_oid(name: &str) -> i64 {
+    crate::core::rql::user_types::oid_of(&format!("collation {name}"))
+}
+
+/// The oid of the role that owns the collation `name`.
+pub(crate) fn collation_owner(model: &Model, name: &str) -> i64 {
+    crate::core::rql::privileges::owner_of(&model.acl, &format!("@collation:{name}"))
+        .and_then(|owner| model.roles.iter().find(|r| r.name == owner))
+        .map_or(BOOTSTRAP_ROLE, |r| r.oid)
 }
 
 fn collation_of(type_oid: i64) -> i64 {
@@ -1765,6 +1776,9 @@ fn table_indexes(
             }
         }
         definition.push_str(fk.deferral.sql());
+        if fk.not_valid {
+            definition.push_str(" NOT VALID");
+        }
         constraints.push(Constraint {
             oid: constraint_oid(name, &fk.name),
             name: fk.name.clone(),
@@ -1902,6 +1916,11 @@ pub(crate) async fn build_model(
         };
         let schema = relation.schema();
         let mut columns = typed_columns(&schema, &types);
+        for (_, column, collation) in types.collated.iter().filter(|(table, ..)| table == name) {
+            if let Some(c) = columns.iter_mut().find(|c| c.name == *column) {
+                c.collation = collation_oid(collation);
+            }
+        }
         if let Some(view) = gathered.views.iter().find(|v| materialized.contains(&name) && v.name == name) {
             objects::settle_materialized(database, view, &gathered.views, &view_columns, &types, &mut columns);
         }
@@ -3945,17 +3964,19 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                 ]
             })
             .chain(model.types.collations.iter().map(|c| {
+                // An operating system's is `collcollate`, any other the locale.
+                let of = |provided: bool| if provided { t(&c.locale) } else { V::N };
                 vec![
-                    V::I(crate::core::rql::user_types::oid_of(&format!("collation {}", c.name))),
+                    V::I(collation_oid(&c.name)),
                     t(&c.name),
                     V::I(NS_PUBLIC),
-                    V::I(BOOTSTRAP_ROLE),
+                    V::I(collation_owner(model, &c.name)),
                     t(c.provider),
                     V::B(c.strength.is_binary()),
                     V::I(-1),
-                    V::N,
-                    V::N,
-                    t(&c.locale),
+                    of(c.provider == "c"),
+                    of(c.provider == "c"),
+                    of(c.provider != "c"),
                     V::N,
                     V::N,
                 ]
@@ -4461,6 +4482,7 @@ mod tests {
                     not_valid: Vec::new(),
                 }],
                 collations: Vec::new(),
+                collated: Vec::new(),
             },
             procs: vec![ProcRow {
                 oid: routine_oid("add_vat", &["numeric".to_string()]),

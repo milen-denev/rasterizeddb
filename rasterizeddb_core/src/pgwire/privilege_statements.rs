@@ -691,8 +691,9 @@ where
                 let broker_object = broker_object_exists(database, &relation);
                 // `topic orders`, `exchange events`, or `table t`.
                 let schema = relation == privileges::SCHEMA_KEY;
-                // Found by `alter_objects`, which sends it here.
-                let routine = matches!(tag, "ALTER FUNCTION" | "ALTER PROCEDURE" | "ALTER ROUTINE");
+                // Found by `alter_objects`, or among the collations, which
+                // send it here.
+                let routine = matches!(tag, "ALTER FUNCTION" | "ALTER PROCEDURE" | "ALTER ROUTINE" | "ALTER COLLATION");
                 let shown = match relation.strip_prefix('@').and_then(|k| k.split_once(':')) {
                     Some((kind, name)) if broker_object.is_some() || schema || routine => format!("{kind} {name}"),
                     _ if of_database => format!("database {}", database.name),
@@ -2174,6 +2175,42 @@ pub(super) async fn about_to_create(database: &Arc<Database>, state: &SessionSta
         return None;
     };
     (!relation_exists(database, &name, tx).await).then_some(name)
+}
+
+/// Whether [`ungranted_by`] has anything to look for.
+pub(super) fn may_ungrant(database: &Database, stmt: &str) -> bool {
+    use crate::core::sql_scan::{after_leading_comments, contains_ignore_ascii_case, starts_with_keyword};
+    starts_with_keyword(after_leading_comments(stmt), "ALTER")
+        && database.has_table(privileges::ACL_TABLE)
+        && [&b"DROP"[..], b"ADD", b"RENAME"].iter().any(|word| contains_ignore_ascii_case(stmt, word))
+}
+
+/// The column grants that go when `stmt`, an `ALTER TABLE`, has run: those on
+/// a column it drops, and those on one the table has not, which a column it
+/// adds or renames may be called.
+pub(super) async fn ungranted_by(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Vec<(String, String)> {
+    use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
+    let text = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
+    // (What does not parse is the engine's to refuse.)
+    let Ok(actions) = parse_alter_table_actions(&crate::core::sql_scan::fold_core_statement(&text)) else { return Vec::new() };
+    let Some(table) = actions.first().map(|a| a.table_name.clone()) else { return Vec::new() };
+    if state.temp_tables.iter().any(|t| t.name == table) {
+        return Vec::new();
+    }
+    let dropped: Vec<String> = actions
+        .into_iter()
+        .filter_map(|a| match a.action {
+            AlterAction::DropColumn { name, .. } => Some(name),
+            _ => None,
+        })
+        .collect();
+    match privileges::grants_without_column(database, &table, &dropped, state.current_tx()).await {
+        Ok(grants) => grants,
+        Err(e) => {
+            log::error!("the grants on the columns of {table} could not be read: {e}");
+            Vec::new()
+        }
+    }
 }
 
 /// After a `CREATE` made `name`: its creator owns it, and the creator's

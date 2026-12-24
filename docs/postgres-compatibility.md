@@ -197,16 +197,24 @@ driver reads them as from PostgreSQL: tokio-postgres takes a `u32` for an `oid`
 and an `i8` for a `"char"`, asyncpg gives a `"char"` as `bytes`. Underneath they
 are `bigint` and `text`, so:
 
-- a column that a table declares `oid` or `name` is described as one, and an
-  `oid` takes what fits 32 bits (`-1` is 4294967295 there, a larger number is
-  22003); one declared before 1.2.10 stays `bigint` or `text` until `ALTER
-  COLUMN ... TYPE oid`. A `name` is not cut at 63 bytes, and a column cannot be
-  declared `"char"`;
+- a column that a table declares `oid`, `name` or `"char"` is described as one,
+  and an `oid` takes what fits 32 bits (`-1` is 4294967295 there, a larger
+  number is 22003); one declared before 1.2.10 stays `bigint` or `text` until
+  `ALTER COLUMN ... TYPE oid`. A `name` is cut at 63 bytes and a `"char"` at
+  one where a column takes it. A cast to `name` counts 63 characters, and
+  `"char"` values past ASCII (`\303`) sort as that text;
 - a constant that is no `oid` is refused (22003, 22P02), as is a sign before
-  one (`-1::oid`, 42883; `(-1)::oid` is 4294967295), but a computed value
-  past 32 bits is not in the text form (in the binary form it is, XX001);
-- `x::regclass` and the other `reg` types but `regtype` are described as
-  `text`, and `xmin` is a `bigint`: a row's version here has more than 32 bits;
+  one (`-1::oid`, 42883; `(-1)::oid` is 4294967295), and a computed value past
+  32 bits where it is sent (22003). One that is only compared is not refused,
+  and a `bigint` below zero is taken as an `integer` is;
+- `xid`, `cid` and `xid8` are described so too, and `xmin` as an `xid`: a row's
+  version here has more than 32 bits, of which a client reads, and compares
+  with, the lower 32;
+- `regclass`, `regtype` and `regnamespace` are described so, four bytes in the
+  binary form. `regproc`, `regprocedure` and `regrole` are described as `text`,
+  and so are their arrays. An array of a `reg` type is names where it is shown
+  and oids where it is compared; given to a function it is refused (0A000)
+  until it is cast on to `oid[]` or `text[]`;
 - a cursor's `FETCH` is described as `bigint` and `text`, as are a function's
   results; an enum is `text`, below.
 
@@ -278,11 +286,13 @@ a typed literal and a value written for such a column: `'5'` is five hours in an
 `interval hour` column, where before 1.2.10 it was stored as none.
 
 A `date`, a `timestamp` and a `timestamptz` hold `infinity` and `-infinity`,
-the ends of their range as in PostgreSQL, on the wire too. An interval has no
-infinity here, and a `numeric` none, so `'infinity'::interval`, `age` and the
-difference of two infinite timestamps are refused, and `extract` of a field that
-only grows (`year`, `epoch`, `julian`) is too. Releases before 1.2.10 refused
-to store an infinity. The MySQL and SQL Server front ends have none: they refuse the
+the ends of their range as in PostgreSQL, on the wire too, and an `interval`
+holds them as PostgreSQL 17 does: `age` and the difference of two timestamps are
+infinite where one of them is. A `numeric` has no infinity here, so `extract` of
+a field that only grows (`year`, `epoch`, `julian`) of an infinite value is
+refused; `date_part`, whose answer is a `double precision`, gives `Infinity`.
+Releases before 1.2.10 refused to store an infinity, and one of them shows an
+infinite interval as `178956970 years 7 mons …`. The MySQL and SQL Server front ends have none: they refuse the
 word, and show one stored by a PostgreSQL client as the word.
 
 A `bit(n)` column takes bit strings of exactly `n` bits (22026) and a `bit
@@ -757,6 +767,8 @@ lost when that object is renamed.
 **Columns that a view reads.** This holds for views, materialized views and
 continuous views:
 
+- `ALTER VIEW v RENAME COLUMN a TO b`, also written `ALTER TABLE v …`, renames
+  a column of the view itself. A materialized view's is refused (0A000).
 - `RENAME COLUMN` rewrites the views that read the column. Each view keeps the
   names of its own columns. A view written as `SELECT *` is stored with its
   columns written out from then on.
@@ -974,10 +986,11 @@ What a database written by an older binary holds, read by this one:
   name makes it their parent again, and a later `DROP TABLE` of it is refused
   with 2BP01 naming them; drop them (`DROP CONSTRAINT`) or use `DROP TABLE …
   CASCADE`.
-- **A key added `NOT VALID` looks like any other key after a restart**:
-  validity is not recorded and `pg_constraint` is not emulated, so nothing
-  shows which keys still have unchecked rows; run `VALIDATE CONSTRAINT` on
-  each to find their orphans.
+- **A key added `NOT VALID` by a release before 1.2.10 looks like any other
+  key**: those kept no mark of it. A key added since says so
+  (`pg_constraint.convalidated`, `pg_get_constraintdef`) until `VALIDATE
+  CONSTRAINT` has checked its rows; that checks an older key's rows too, so
+  run it on each of them to find their orphans.
 
 ### CHECK constraints
 
@@ -2063,9 +2076,9 @@ source) all run now and are no longer gaps. What is still missing:
 - **Subscripts**: `UPDATE … SET js['k'][0] = …, a[2] = …, a[1:2] = …`,
   `INSERT INTO t (id, a[1], a[2]) …`, slices of arrays of any number of
   dimensions and arrays that do not start at 1 (`'[2:4]={1,2,3}'`) are
-  supported. An `INSERT` of elements from a query needs the query's columns
-  written out: from a `SELECT *` it is refused (0A000). `FOREACH … SLICE n`
-  is not supported.
+  supported. An `INSERT` of elements from a `SELECT *` over a view or a
+  temporary table is refused (0A000): write the columns out. `FOREACH …
+  SLICE n` gives the parts of an array over its last `n` dimensions.
 - **Queries**: a set operation of a `date` column and a `timestamp` column
   is refused (0A000; cast the date, `d::timestamp`), where PostgreSQL makes
   the date a timestamp; values of different type
@@ -2106,8 +2119,8 @@ source) all run now and are no longer gaps. What is still missing:
   `SELECT … INTO r` gives the same. `EXECUTE` runs several statements in one
   text, with `INTO [STRICT]` and `USING`. PL/pgSQL has `FOUND`, `GET [STACKED]
   DIAGNOSTICS` with every item but `PG_CONTEXT` and `PG_EXCEPTION_CONTEXT`
-  (`PG_EXCEPTION_DETAIL` is empty where the server sends no detail with the
-  error, as for a duplicate key, and `PG_EXCEPTION_HINT` always is),
+  (`PG_EXCEPTION_DETAIL` and `PG_EXCEPTION_HINT` are empty where the server
+  sends neither with the error, as for a duplicate key),
   `RETURN NEXT` and `RETURN QUERY [EXECUTE]`, whose columns must have the
   types the function returns. A function that
   returns a set is called in a `FROM` list, or in a select list, as

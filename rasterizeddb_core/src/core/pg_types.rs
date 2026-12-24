@@ -120,6 +120,69 @@ pub struct Interval {
     pub micros: i64,
 }
 
+impl Interval {
+    /// The longest interval, or (`last` false) the most negative: every field
+    /// at its end, as PostgreSQL 17 stores and sends them.
+    pub const fn infinite(last: bool) -> Interval {
+        if last {
+            Interval { months: i32::MAX, days: i32::MAX, micros: i64::MAX }
+        } else {
+            Interval { months: i32::MIN, days: i32::MIN, micros: i64::MIN }
+        }
+    }
+
+    /// Which infinity this is (`true` for the longest), if it is one.
+    pub fn infinity(&self) -> Option<bool> {
+        if *self == Interval::infinite(true) {
+            Some(true)
+        } else if *self == Interval::infinite(false) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// A computed interval, `None` when its fields say infinity: a finite
+    /// sum that long is out of range.
+    fn finite(self) -> Option<Interval> {
+        self.infinity().is_none().then_some(self)
+    }
+
+    pub fn negated(self) -> Option<Interval> {
+        if let Some(last) = self.infinity() {
+            return Some(Interval::infinite(!last));
+        }
+        Interval { months: self.months.checked_neg()?, days: self.days.checked_neg()?, micros: self.micros.checked_neg()? }.finite()
+    }
+
+    /// `self + other`, each field by itself; `None` past a field's range and
+    /// for the two infinities, whose sum is nothing.
+    pub fn plus(self, other: Interval) -> Option<Interval> {
+        match (self.infinity(), other.infinity()) {
+            (None, None) => Interval {
+                months: self.months.checked_add(other.months)?,
+                days: self.days.checked_add(other.days)?,
+                micros: self.micros.checked_add(other.micros)?,
+            }
+            .finite(),
+            (Some(a), Some(b)) if a != b => None,
+            (Some(last), _) | (_, Some(last)) => Some(Interval::infinite(last)),
+        }
+    }
+
+    pub fn minus(self, other: Interval) -> Option<Interval> {
+        if self.infinity().is_some() || other.infinity().is_some() {
+            return self.plus(other.negated()?);
+        }
+        Interval {
+            months: self.months.checked_sub(other.months)?,
+            days: self.days.checked_sub(other.days)?,
+            micros: self.micros.checked_sub(other.micros)?,
+        }
+        .finite()
+    }
+}
+
 /// Why a text is no interval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntervalFault {
@@ -367,6 +430,9 @@ pub fn parse_interval_in(text: &str, range: u32) -> Result<Interval, IntervalFau
     if text.starts_with(['P', 'p']) {
         return parse_iso_interval(text);
     }
+    if let Some(last) = infinity_word(text) {
+        return Ok(Interval::infinite(last));
+    }
     let tokens = interval_tokens(text).ok_or(Syntax)?;
     let mut out = Interval::default();
     // The unit of the next number: the word read last, or what follows from
@@ -462,6 +528,18 @@ pub fn parse_interval_in(text: &str, range: u32) -> Result<Interval, IntervalFau
         out.micros = out.micros.checked_neg().ok_or(OutOfRange)?;
     }
     Ok(out)
+}
+
+/// `infinity` with or without a sign, `true` for the later one: PostgreSQL
+/// reads it so and has no short form of it. The other front ends' databases
+/// have none.
+fn infinity_word(text: &str) -> Option<bool> {
+    let (last, word) = match text.as_bytes().first()? {
+        b'-' => (false, text[1..].trim_start()),
+        b'+' => (true, text[1..].trim_start()),
+        _ => (true, text),
+    };
+    (word.eq_ignore_ascii_case("infinity") && !crate::core::statement_clock::front_end()).then_some(last)
 }
 
 /// The number an ISO 8601 interval has at `text`, and what is after it.
@@ -581,6 +659,18 @@ pub fn interval_between(micros: i64) -> Interval {
     Interval { months: 0, days: (micros / DAY) as i32, micros: micros % DAY }
 }
 
+/// `later - earlier` of two instants, an infinity of either included; `None`
+/// for one infinity less itself.
+pub fn interval_of_instants(later: i64, earlier: i64) -> Option<Interval> {
+    let infinity = |us: i64| crate::core::session_zone::is_infinite(us).then_some(us == i64::MAX);
+    match (infinity(later), infinity(earlier)) {
+        (None, None) => later.checked_sub(earlier).map(interval_between),
+        (Some(a), Some(b)) if a == b => None,
+        (Some(last), _) => Some(Interval::infinite(last)),
+        (None, Some(last)) => Some(Interval::infinite(!last)),
+    }
+}
+
 /// The 16 bytes PostgreSQL puts on the wire.
 pub fn encode_interval(iv: Interval) -> Vec<u8> {
     let mut out = Vec::with_capacity(INTERVAL_LEN);
@@ -606,19 +696,28 @@ pub fn decode_interval(bytes: &[u8]) -> Option<Interval> {
 /// carry rounded to the microsecond (`TSROUND`), as `avg(interval)` and
 /// `interval / n` compute it. `None` when the result does not fit.
 pub fn interval_div(span: Interval, factor: f64) -> Option<Interval> {
-    if factor == 0.0 || !factor.is_finite() {
+    if factor == 0.0 || factor.is_nan() {
         return None;
     }
-    interval_scaled(span, |x| x / factor)
+    if let Some(last) = span.infinity() {
+        return factor.is_finite().then(|| Interval::infinite(last == (factor > 0.0)));
+    }
+    interval_scaled(span, |x| x / factor)?.finite()
 }
 
 /// PostgreSQL's `interval_mul`, `interval * n`: [`interval_div`]'s carries
 /// over each part multiplied.
 pub fn interval_mul(span: Interval, factor: f64) -> Option<Interval> {
-    if !factor.is_finite() {
+    if factor.is_nan() {
         return None;
     }
-    interval_scaled(span, |x| x * factor)
+    let endless = span.infinity();
+    if endless.is_some() || factor.is_infinite() {
+        let longer = endless.unwrap_or(interval_sort_key(span) > 0);
+        let nothing = factor == 0.0 || (endless.is_none() && interval_sort_key(span) == 0);
+        return (!nothing).then(|| Interval::infinite(longer == (factor > 0.0)));
+    }
+    interval_scaled(span, |x| x * factor)?.finite()
 }
 
 fn interval_scaled(span: Interval, scale: impl Fn(f64) -> f64) -> Option<Interval> {
@@ -664,7 +763,21 @@ pub fn timestamp_in_range(us: i64) -> Option<i64> {
     (us >= MIN_TIMESTAMP_US).then_some(us)
 }
 
+/// [`shift_timestamp`] within PostgreSQL's range.
+pub fn moved_timestamp(micros_since_epoch: i64, span: Interval) -> Option<i64> {
+    // `i64::MIN` is only ever the earlier infinity.
+    shift_timestamp(micros_since_epoch, span).filter(|us| *us == i64::MIN || *us >= MIN_TIMESTAMP_US)
+}
+
+/// An infinity, of the instant or of the interval, is where it ends; `None`
+/// for the two against each other.
 pub fn shift_timestamp(micros_since_epoch: i64, span: Interval) -> Option<i64> {
+    let endless = crate::core::session_zone::is_infinite(micros_since_epoch).then_some(micros_since_epoch == i64::MAX);
+    match (endless, span.infinity()) {
+        (None, None) => {}
+        (Some(a), Some(b)) if a != b => return None,
+        (Some(last), _) | (_, Some(last)) => return Some(if last { i64::MAX } else { i64::MIN }),
+    }
     let mut days = micros_since_epoch.div_euclid(86_400_000_000);
     let time_of_day = micros_since_epoch.rem_euclid(86_400_000_000);
 
@@ -683,6 +796,7 @@ pub fn shift_timestamp(micros_since_epoch: i64, span: Interval) -> Option<i64> {
     days.checked_mul(86_400_000_000)?
         .checked_add(time_of_day)?
         .checked_add(span.micros)
+        .filter(|us| !crate::core::session_zone::is_infinite(*us))
 }
 
 /// Days in a month, leap years included.
@@ -718,6 +832,9 @@ pub fn interval_sort_key(iv: Interval) -> i128 {
 /// different interval: `-5 days 01:00:00` is minus five days and one hour.
 pub fn format_interval(bytes: &[u8]) -> Option<String> {
     let iv = decode_interval(bytes)?;
+    if let Some(last) = iv.infinity() {
+        return Some(if last { "infinity" } else { "-infinity" }.to_string());
+    }
     let mut out = String::new();
     let (mut is_zero, mut is_before) = (true, false);
     let mut part = |value: i64, unit: &str, out: &mut String| {

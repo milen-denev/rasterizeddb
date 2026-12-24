@@ -276,7 +276,7 @@ where
         ViewStatement::Refresh { .. } => "REFRESH MATERIALIZED VIEW",
         ViewStatement::Rename { kind: ViewKind::View, .. } => "ALTER VIEW",
         ViewStatement::Rename { .. } => "ALTER MATERIALIZED VIEW",
-        ViewStatement::Invoker { .. } => "ALTER VIEW",
+        ViewStatement::Invoker { .. } | ViewStatement::RenameColumn { .. } => "ALTER VIEW",
     };
     if read_only(state) {
         return fail_statement(state, stream, "25006", &read_only_message(verb)).await;
@@ -292,6 +292,7 @@ where
             ViewStatement::Refresh { name, .. } => vec![name.clone()],
             ViewStatement::Rename { from, .. } => vec![from.clone()],
             ViewStatement::Invoker { name, .. } => vec![name.clone()],
+            ViewStatement::RenameColumn { view, .. } => vec![view.clone()],
             ViewStatement::Create { name, or_replace: true, .. } => vec![name.clone()],
             ViewStatement::Create { .. } => Vec::new(),
         };
@@ -313,6 +314,95 @@ where
         ViewStatement::Invoker { name, if_exists, invoker } => {
             set_invoker(database, state, stream, &name, if_exists, invoker, verb).await
         }
+        ViewStatement::RenameColumn { view, from, to, if_exists } => {
+            Box::pin(rename_view_column(database, state, stream, &view, &from, &to, if_exists, verb)).await
+        }
+    }
+}
+
+/// `ALTER VIEW name RENAME COLUMN from TO to`, or `ALTER TABLE` (`verb`): the
+/// view's query under other names, and the views that read the column, which
+/// go on showing what they showed.
+async fn rename_view_column<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    name: &str,
+    from: &str,
+    to: &str,
+    if_exists: bool,
+    verb: &str,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let tx = state.current_tx();
+    let view = match views::lookup(database, name, tx).await {
+        Ok(Some(view)) => view,
+        Ok(None) if database.has_table(name) => {
+            return fail_statement(state, stream, "42809", &format!("\"{name}\" is not a view")).await;
+        }
+        Ok(None) if if_exists => {
+            crate::core::notice::push("NOTICE", "00000", format!("relation \"{name}\" does not exist, skipping"));
+            return send_command_complete(stream, verb).await;
+        }
+        Ok(None) => return fail_statement(state, stream, "42P01", &format!("relation \"{name}\" does not exist")).await,
+        Err(e) => return fail_statement(state, stream, "XX000", &e).await,
+    };
+    if view.kind != ViewKind::View {
+        let noun = view.kind.noun();
+        return fail_statement(state, stream, "0A000", &format!("RENAME COLUMN of a {noun} is not supported here")).await;
+    }
+    let Some(at) = view.columns.iter().position(|c| c == from) else {
+        return fail_statement(state, stream, "42703", &format!("column \"{from}\" does not exist")).await;
+    };
+    if view.columns.iter().any(|c| c == to) {
+        return fail_statement(state, stream, "42701", &format!("column \"{to}\" of relation \"{name}\" already exists")).await;
+    }
+    if let Err((code, message)) = crate::core::rql::policies::rename_column(database, name, from, to, tx, false).await {
+        return fail_statement(state, stream, code, &message).await;
+    }
+    let mut columns = view.columns.clone();
+    columns[at] = to.to_string();
+    let next = ViewDef { definition: views::with_columns_named(&view.definition, &view.columns, &columns), columns, ..view.clone() };
+    let mut followed = Vec::new();
+    match views::rename_column(database, &[name], from, to, Some(name), tx).await {
+        Ok(renamed) => {
+            for one in renamed {
+                let shown = match views::lookup(database, &one.name, tx).await {
+                    Ok(Some(before)) => described(database, &before, tx).await,
+                    _ => None,
+                };
+                followed.push(Followed { view: one, shown });
+            }
+        }
+        Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+    }
+    // The view, those that follow it, its comments and its grants: together.
+    let own_block = state.transaction.is_none();
+    if own_block && let Err(e) = open_own_block(database, state).await? {
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    }
+    let tx = state.current_tx();
+    let mut result = views::store(database, &next, true, tx).await.map_err(|e| (sqlstate_for(&e).to_string(), e));
+    if result.is_ok() {
+        result = after_columns_change(database, tx, &ColumnChange::Renamed(followed)).await;
+    }
+    if result.is_ok() {
+        let rest = crate::core::rql::policies::rename_column(database, name, from, to, tx, true).await;
+        result = rest.map_err(|(code, message)| (code.to_string(), message));
+    }
+    if own_block {
+        let ended = Box::pin(super::end_own_block(database, state, result.is_ok())).await;
+        if result.is_ok()
+            && let Err((code, message)) = ended
+        {
+            result = Err((code.to_string(), message));
+        }
+    }
+    match result {
+        Ok(()) => send_command_complete(stream, verb).await,
+        Err((code, message)) => fail_statement(state, stream, &code, &message).await,
     }
 }
 
@@ -1389,6 +1479,9 @@ where
                             Some(Ok(ViewStatement::Invoker { invoker, .. })) => {
                                 set_invoker(database, state, stream, &name, false, invoker, "ALTER TABLE").await?;
                             }
+                            Some(Ok(ViewStatement::RenameColumn { from, to, .. })) => {
+                                Box::pin(rename_view_column(database, state, stream, &name, &from, &to, false, "ALTER TABLE")).await?;
+                            }
                             Some(Err((code, message))) => fail_statement(state, stream, code, &message).await?,
                             _ => {}
                         }
@@ -1402,7 +1495,7 @@ where
                             &format!(
                                 "\"{name}\" is not a table (ALTER {} supports RENAME TO{})",
                                 noun.to_ascii_uppercase(),
-                                if view.kind == ViewKind::View { " and SET (security_invoker)" } else { "" }
+                                if view.kind == ViewKind::View { ", RENAME COLUMN and SET (security_invoker)" } else { "" }
                             ),
                         )
                         .await?;

@@ -1084,6 +1084,8 @@ pub fn parse_column_type(tokens: &[&str]) -> Result<(DbType, usize), String> {
         // `'ABCD'`, and `'x '` in a bare `CHAR` was stored as the codepoint
         // its two bytes spell (`⁸`). Columns created that way keep it.
         "CHARACTER" | "BPCHAR" | "CHAR" | "NCHAR" => DbType::STRING,
+        // One byte, the type of the catalogues' flags.
+        "\"CHAR\"" => DbType::STRING,
         "NUMERIC" | "DECIMAL" | "MONEY" => DbType::DECIMAL,
         "BOOL" | "BOOLEAN" => DbType::BOOL,
         "UUID" => DbType::UUID,

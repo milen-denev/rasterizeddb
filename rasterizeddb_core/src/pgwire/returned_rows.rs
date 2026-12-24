@@ -83,6 +83,8 @@ pub(super) async fn diagnosed<'e>(
 async fn error_item(database: &Arc<Database>, code: &str, message: &str, item: &str) -> String {
     let message = without_code(message, code);
     let key = matches!(code, "23503" | "23001").then(|| foreign_key_fields(message)).flatten();
+    let told = error_position::told(code, message, true);
+    let message = told.message;
     let overflow = (code == "22003").then(|| message.strip_prefix("numeric field overflow: a field with ")).flatten();
     let of_violated = |field: u8| {
         let named = if matches!(code, "23502" | "23514") { violated(message) } else { Vec::new() };
@@ -95,7 +97,11 @@ async fn error_item(database: &Arc<Database>, code: &str, message: &str, item: &
             (None, Some(_)) => Some("numeric field overflow".to_string()),
             (None, None) => Some(message.to_string()),
         },
-        "PG_EXCEPTION_DETAIL" => key.and_then(|k| k.detail).or_else(|| overflow.map(|rest| format!("A field with {}.", rest.trim_end_matches('.')))),
+        "PG_EXCEPTION_DETAIL" => key
+            .and_then(|k| k.detail)
+            .or_else(|| overflow.map(|rest| format!("A field with {}.", rest.trim_end_matches('.'))))
+            .or(told.detail),
+        "PG_EXCEPTION_HINT" => told.hint,
         "CONSTRAINT_NAME" => code.starts_with("23").then(|| quoted_constraint(message)).flatten().map(str::to_string),
         "COLUMN_NAME" => of_violated(b'c'),
         "PG_DATATYPE_NAME" => of_violated(b'd'),
@@ -119,7 +125,6 @@ async fn error_item(database: &Arc<Database>, code: &str, message: &str, item: &
                 (None, _) => of_violated(field),
             }
         }
-        // (No error of the engine's has a hint of its own.)
         _ => None,
     };
     found.unwrap_or_default()
@@ -335,7 +340,8 @@ async fn add_row(
         Err(e) => return Ok(Err(e)),
     };
     if row.len() != columns.len() {
-        return Ok(Err(("42804".into(), "returned record type does not match expected record type".into())));
+        let why = counted(row.len(), columns.len());
+        return Ok(Err(("42804".into(), format!("returned record type does not match expected record type: {why}"))));
     }
     let mut values = Vec::with_capacity(row.len());
     for ((_, from, value), (_, ty)) in row.into_iter().zip(columns) {
@@ -394,10 +400,18 @@ pub(super) async fn query_rows(
         Err(e) => return Ok(Err(failure(e))),
     };
     let columns = &returned.rows.columns;
-    let mismatch = || Ok(Err(("42804".to_string(), "structure of query does not match function result type".to_string())));
+    let mismatch = |why: String| Ok(Err(("42804".to_string(), format!("structure of query does not match function result type: {why}"))));
     if found.names.len() != columns.len() {
-        return mismatch();
+        return mismatch(counted(found.names.len(), columns.len()));
     }
+    // (The rows of a function that returns single values have no names.)
+    let other = |k: usize, from: &str| {
+        let (name, ty) = &columns[k];
+        let name = if returned.rows.shape == RowsShape::Values { "" } else { name.as_str() };
+        let known = crate::core::rql::catalog_model::type_oid_by_name(ty.split('(').next().unwrap_or(ty));
+        let ty = crate::core::rql::catalog_model::format_type(known, None).filter(|_| known != 0).unwrap_or_else(|| ty.to_string());
+        format!("Returned type {from} does not match expected type {ty} in column \"{name}\" (position {})", k + 1)
+    };
     for (k, (oid, (_, ty))) in found.types.iter().zip(columns).enumerate() {
         let from = trigger_records::type_of_oid(*oid);
         let (tx, count) = (state.current_tx(), columns.len());
@@ -409,7 +423,7 @@ pub(super) async fn query_rows(
                 && lists_a_number(sql)
                 && Box::pin(crate::core::rql::wire_types::is_an_integer(database, sql, tx, k, count)).await
             {
-                return mismatch();
+                return mismatch(other(k, "integer"));
             }
             continue;
         }
@@ -417,7 +431,8 @@ pub(super) async fn query_rows(
         // (`(SELECT max(a) FROM t)` beside a column): that is left to the cast.
         let a_text = known_type(&from).is_some_and(|(name, _)| name == "text");
         if !a_text || Box::pin(crate::core::rql::wire_types::is_text(database, sql, tx, k, count)).await {
-            return mismatch();
+            let shown = crate::core::rql::catalog_model::format_type(i64::from(*oid), None);
+            return mismatch(other(k, shown.as_deref().unwrap_or(&from)));
         }
     }
     let rows = found.rows.len();
@@ -433,6 +448,11 @@ pub(super) async fn query_rows(
         }
     }
     Ok(Ok(rows))
+}
+
+/// The DETAIL of a row that has not as many columns as its function returns.
+fn counted(returned: usize, expected: usize) -> String {
+    format!("Number of returned columns ({returned}) does not match expected column count ({expected})")
 }
 
 /// Whether a column described as `from` may be one of the declared type `to`:

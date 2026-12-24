@@ -586,7 +586,10 @@ impl PackedTypmod {
 
     pub fn pack(t: TextTypmod) -> Option<PackedTypmod> {
         let (kind, n) = match t {
-            TextTypmod::Bpchar(n) => (0u32, n),
+            TextTypmod::Bpchar(n) => {
+                PADDED_COLUMNS.store(true, std::sync::atomic::Ordering::Relaxed);
+                (0u32, n)
+            }
             TextTypmod::Varchar(n) => (1, n),
             TextTypmod::Precision(p) => {
                 if p & CATALOGUE_TYPE != 0 {
@@ -773,7 +776,12 @@ pub fn assign_bytes(field: &crate::core::row::schema::SchemaField, bytes: &[u8])
     }
     if let TextTypmod::Precision(p) = typmod {
         if p & CATALOGUE_TYPE != 0 {
-            return if catalogue_type_of(field) == Some(26) { oid_bytes(bytes) } else { Ok(None) };
+            return match catalogue_type_of(field) {
+                Some(26) => oid_bytes(bytes),
+                Some(19) => Ok(name_bytes(bytes)),
+                Some(18) => Ok(char_bytes(bytes)),
+                _ => Ok(None),
+            };
         }
         // A time value assigned to a column of declared precision is rounded
         // to it, as PostgreSQL's assignment does.
@@ -839,6 +847,9 @@ pub fn round_time_bytes(db_type: &crate::core::db_type::DbType, bytes: &[u8], pr
         }
         DbType::INTERVAL if bytes.len() == 16 => {
             let mut iv = crate::core::pg_types::decode_interval(bytes)?;
+            if iv.infinity().is_some() {
+                return Some(bytes.to_vec());
+            }
             restrict_interval_fields(&mut iv, precision >> INTERVAL_FIELDS_SHIFT);
             iv.micros = round_micros(iv.micros, precision & PRECISION_DIGITS);
             Some(crate::core::pg_types::encode_interval(iv))
@@ -876,13 +887,21 @@ const CATALOGUE_TYPE: u32 = 1 << 28;
 /// for one, as few databases have any.
 static CATALOGUE_COLUMNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether some table may have a column declared `oid` or `name`.
+/// The same for a column declared `character(n)`.
+static PADDED_COLUMNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether some table may have a column declared `character(n)`.
+pub(crate) fn has_padded_columns() -> bool {
+    PADDED_COLUMNS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether some table may have a column declared `oid`, `name` or `"char"`.
 pub(crate) fn has_catalogue_columns() -> bool {
     CATALOGUE_COLUMNS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The mark of a column declared `oid`, held in a `bigint`, or `name`, held
-/// in a text: by it the column is described as what it was declared.
+/// The mark of a column declared `oid`, held in a `bigint`, or `name` or
+/// `"char"`, held in a text: by it the column is described as what it was declared.
 /// `None` for any other type.
 pub(crate) fn parse_catalogue_type(declared: &str) -> Option<TextTypmod> {
     let text = declared.trim();
@@ -893,21 +912,56 @@ pub(crate) fn parse_catalogue_type(declared: &str) -> Option<TextTypmod> {
     let oid = match bare {
         t if t.eq_ignore_ascii_case("oid") => 26,
         t if t.eq_ignore_ascii_case("name") => 19,
+        "\"char\"" => 18,
         _ => return None,
     };
     Some(TextTypmod::Precision(CATALOGUE_TYPE | oid))
 }
 
-/// The oid of the type `field` was declared as, when that is `oid` or `name`.
+/// The oid of the type `field` was declared as, when that is `oid`, `name` or
+/// `"char"`.
 pub(crate) fn catalogue_type_of(field: &crate::core::row::schema::SchemaField) -> Option<u32> {
     use crate::core::db_type::DbType;
     match field.text_typmod() {
         Some(TextTypmod::Precision(p)) if p & CATALOGUE_TYPE != 0 => match (&field.db_type, p & !CATALOGUE_TYPE) {
             (DbType::I64, 26) => Some(26),
-            (DbType::STRING, 19) => Some(19),
+            (DbType::STRING, ty @ (18 | 19)) => Some(ty),
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// The bytes a `name` has room for, one less than its 64.
+const NAME_BYTES: usize = 63;
+
+/// A text for a column declared `name`, when it is longer than one: cut, as
+/// PostgreSQL cuts it, before the character that does not fit.
+fn name_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() <= NAME_BYTES {
+        return None;
+    }
+    let end = (0..=NAME_BYTES).rev().find(|at| bytes[*at] & 0xC0 != 0x80)?;
+    Some(bytes[..end].to_vec())
+}
+
+/// A text for a column declared `"char"`, when it is longer than one: its
+/// first byte, one that is no ASCII written as PostgreSQL shows it, `\303`.
+fn char_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    let octal = |b: &u8| (b'0'..=b'7').contains(b);
+    match bytes {
+        [] => None,
+        [first, ..] if *first >= 0x80 => Some(format!("\\{first:03o}").into_bytes()),
+        [b'\\', a @ b'0'..=b'3', b, c] if octal(b) && octal(c) => {
+            let byte = (a - b'0') << 6 | (b - b'0') << 3 | (c - b'0');
+            match byte {
+                0 => Some(Vec::new()),
+                0x80.. => None,
+                _ => Some(vec![byte]),
+            }
+        }
+        [_] => None,
+        [first, ..] => Some(vec![*first]),
     }
 }
 
@@ -1269,7 +1323,8 @@ pub fn is_bpchar_type(declared: &str) -> bool {
 /// and an array of either.
 pub fn parse_text_typmod(declared: &str) -> Option<Result<TextTypmod, String>> {
     let text = declared.trim();
-    if text.contains('[') {
+    // (`"char"` is a type of its own, `parse_catalogue_type`.)
+    if text.contains('[') || text == "\"char\"" {
         return None;
     }
     let (name, args) = match text.find('(') {

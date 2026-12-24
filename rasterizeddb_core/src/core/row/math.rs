@@ -93,7 +93,7 @@ pub fn perform_math_operation(
             let (Some(a), Some(b)) = (le_i64(input1), le_i64(input2)) else {
                 return Err(EvalError::OperandSizeMismatch);
             };
-            let span = crate::core::pg_types::interval_between(a.checked_sub(b).ok_or(EvalError::UnsupportedType)?);
+            let span = crate::core::pg_types::interval_of_instants(a, b).ok_or(EvalError::IntervalOutOfRange)?;
             return Ok(block_of(&crate::core::pg_types::encode_interval(span)));
         }
         MathOperation::ShiftForward | MathOperation::ShiftBackward => {
@@ -104,14 +104,9 @@ pub fn perform_math_operation(
                 return Err(EvalError::OperandSizeMismatch);
             };
             if matches!(operation, MathOperation::ShiftBackward) {
-                span = crate::core::pg_types::Interval {
-                    months: -span.months,
-                    days: -span.days,
-                    micros: -span.micros,
-                };
+                span = span.negated().ok_or(EvalError::IntervalOutOfRange)?;
             }
-            let shifted = crate::core::pg_types::shift_timestamp(instant, span)
-                .and_then(crate::core::pg_types::timestamp_in_range)
+            let shifted = crate::core::pg_types::moved_timestamp(instant, span)
                 .ok_or(EvalError::TimestampOutOfRange)?;
             return Ok(block_of(&shifted.to_le_bytes()));
         }

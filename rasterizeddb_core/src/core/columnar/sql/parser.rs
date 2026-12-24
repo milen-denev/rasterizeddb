@@ -1377,7 +1377,8 @@ impl Parser {
 /// The text of an interval, however PostgreSQL lets it be written.
 pub(crate) fn interval_text(text: &str) -> Result<(i64, i64, i64), String> {
     interval_pairs(text).or_else(|e| {
-        let iv = crate::core::pg_types::parse_interval(text).ok_or(e)?;
+        // (An infinity is the row executor's.)
+        let iv = crate::core::pg_types::parse_interval(text).filter(|iv| iv.infinity().is_none()).ok_or(e)?;
         Ok((i64::from(iv.months), i64::from(iv.days), iv.micros))
     })
 }

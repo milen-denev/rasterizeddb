@@ -182,7 +182,7 @@ fn at_once(text: &str) -> bool {
 }
 
 pub(crate) fn age(name: &str, text: &str) -> Result<Interval, Refusal> {
-    let found = parse_interval(text).ok_or_else(|| refusal("22007", format!("invalid value for \"{name}\": \"{text}\" is not an interval")))?;
+    let found = parse_interval(text).filter(|iv| iv.infinity().is_none()).ok_or_else(|| refusal("22007", format!("invalid value for \"{name}\": \"{text}\" is not an interval")))?;
     if found.months < 0 || found.days < 0 || found.micros < 0 || found == Interval::default() {
         return Err(refusal("22023", format!("\"{name}\" must be longer than zero")));
     }

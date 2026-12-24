@@ -43,10 +43,10 @@ pub(crate) fn rewrite_in(database: &Database, sql: &str, real: &dyn Fn(&str) -> 
         let temporary = real(name);
         let view = database.schema_view(temporary.as_deref().unwrap_or(name))?;
         let of = |f: &crate::core::row::schema::SchemaField| match f.text_typmod() {
-            Some(TextTypmod::Bpchar(n)) => (f.name.to_ascii_lowercase(), n),
-            _ => (f.name.to_ascii_lowercase(), 0),
+            Some(TextTypmod::Bpchar(n)) => (f.name.clone(), n),
+            _ => (f.name.clone(), 0),
         };
-        Some(view.schema().fields.iter().filter(|f| !f.is_deleted).map(of).collect())
+        Some(super::nullable::visible_fields(&view.schema().fields).iter().filter(|f| !f.is_deleted).map(of).collect())
     })
 }
 
@@ -62,13 +62,19 @@ pub(crate) fn of_query(database: &Database, sql: &str, real: &dyn Fn(&str) -> Op
 
 fn may_hold_one(sql: &str) -> bool {
     let head = sql.trim_start();
-    (starts_with_keyword(head, "SELECT") || starts_with_keyword(head, "WITH"))
-        && [
-            &b"union"[..], b"intersect", b"except", b"coalesce", b"case", b"greatest", b"least", b"bpchar", b"rollup", b"cube",
-            b"grouping", b"_value", b"lag", b"lead", b"array_agg",
-        ]
-        .iter()
-        .any(|w| contains_ignore_ascii_case(sql, w))
+    let has = |w: &[u8]| contains_ignore_ascii_case(sql, w);
+    if !(starts_with_keyword(head, "SELECT") || starts_with_keyword(head, "WITH")) {
+        return false;
+    }
+    [
+        &b"union"[..], b"intersect", b"except", b"coalesce", b"case", b"greatest", b"least", b"bpchar", b"rollup", b"cube",
+        b"grouping", b"_value", b"lag", b"lead", b"array_agg",
+    ]
+    .iter()
+    .any(|w| has(w))
+        // An array or a subquery as an item, where something is padded.
+        || ((has(b"array") || has(b"(select") || has(b"( select") || has(b"__rdb_record"))
+            && (super::type_modifier::has_padded_columns() || has(b"char")))
 }
 
 const SET_OPERATORS: &[&str] = &["UNION", "INTERSECT", "EXCEPT"];
@@ -185,6 +191,8 @@ const AGGREGATES: &[&str] = &[
 const MOST_READ: usize = 1 << 22;
 /// How many queries inside one another a column is followed through.
 const DEEPEST: usize = 16;
+/// How often a `WITH` query may be read to be followed.
+const MOST_USES: usize = 8;
 
 /// The items of the `SELECT` at `at`, in a query that ends at `hi`.
 fn items(t: &Text<'_>, at: usize, hi: usize) -> Vec<Item> {
@@ -223,6 +231,10 @@ struct Source {
     names: Option<(Vec<String>, usize)>,
     /// The token in the `FROM` clause that gives it its alias.
     named: usize,
+    /// Its first token there.
+    at: usize,
+    /// The `WITH` query it is, when others read that too.
+    shared: Option<String>,
 }
 
 /// What a query makes of the rows it reads.
@@ -654,7 +666,124 @@ impl One<'_> {
                 self.put(item, format!("__rdb_shown({})", t.span(l, h)), edits);
             } else if let Some(value) = self.kept(l, h, at, hi, false, edits, 0) {
                 self.put(item, value, edits);
+            } else {
+                self.inside(l, h, at, hi, edits, 0);
             }
+        }
+        Some(())
+    }
+
+    /// The values in `l..h`, an item of the `SELECT` at `at` that is a
+    /// subquery, an array or a row, each written with its blanks where it
+    /// stands.
+    fn inside(&self, l: usize, h: usize, at: usize, hi: usize, edits: &mut Edits, depth: usize) {
+        let t = self.t;
+        if depth >= DEEPEST {
+            return;
+        }
+        if t.paren(l) && t.t[l].mate + 1 == h {
+            match t.is(l + 1, "SELECT") {
+                true => self.subquery(l + 1, h - 1, edits, depth + 1),
+                false => self.inside(l + 1, h - 1, at, hi, edits, depth + 1),
+            }
+        } else if t.is(l, "ARRAY") && t.paren(l + 1) && t.t[l + 1].mate + 1 == h {
+            self.subquery(l + 2, h - 1, edits, depth + 1);
+        } else if t.is(l, "ARRAY") && t.text(l + 1) == "[" {
+            let mut more = Vec::new();
+            let close = t.t[l + 1].mate;
+            let length = match close + 1 == h {
+                true => Some(0),
+                // `ARRAY[…]::char(6)[]`.
+                false => t
+                    .span(close + 1, h)
+                    .strip_prefix("::")
+                    .and_then(|ty| ty.trim_end().strip_suffix("[]"))
+                    .and_then(|ty| match parse_text_typmod(ty.trim()) {
+                        Some(Ok(TextTypmod::Bpchar(n))) => Some(n),
+                        _ => None,
+                    }),
+            };
+            if let Some(length) = length
+                && self.elements(l + 2, close, length, at, hi, &mut false, &mut more, depth + 1).is_some()
+            {
+                add(edits, more);
+            }
+        } else if t.is_any(l, &["__rdb_record", "__rdb_record_of"]) && t.paren(l + 1) && t.t[l + 1].mate + 1 == h {
+            // Names and values in turn, behind whether there is a row.
+            let first = 1 + usize::from(t.is(l, "__rdb_record_of"));
+            for (a, b) in t.split(l + 2, h - 1).into_iter().skip(first).step_by(2) {
+                let mut more = Vec::new();
+                match self.kept(a, b, at, hi, false, &mut more, depth + 1) {
+                    Some(value) => {
+                        add(edits, more);
+                        edits.push((t.t[a].start, t.t[b - 1].end, value));
+                    }
+                    None => self.inside(a, b, at, hi, edits, depth + 1),
+                }
+            }
+        }
+    }
+
+    /// The one column of the subquery in `lo..hi`.
+    fn subquery(&self, lo: usize, hi: usize, edits: &mut Edits, depth: usize) {
+        let t = self.t;
+        let Some(select) = self.alone(lo, hi) else { return };
+        let list = items(t, select, hi);
+        let &[item] = &list[..] else { return };
+        if is_star(t, item) || !matches!(self.shape(select, hi), Some(Shape::Rows)) {
+            return;
+        }
+        let mut more = Vec::new();
+        match self.kept(item.0, item.1, select, hi, true, &mut more, depth) {
+            Some(value) => {
+                add(edits, more);
+                self.put(item, value, edits);
+            }
+            None => self.inside(item.0, item.1, select, hi, edits, depth),
+        }
+    }
+
+    /// The elements `lo..hi` of an array, each cast to `character(length)`
+    /// where that is not zero. `None` when the first that has a type has
+    /// another, which the array is of then; `typed`: one was `character`.
+    #[allow(clippy::too_many_arguments)]
+    fn elements(
+        &self,
+        lo: usize,
+        hi: usize,
+        length: u32,
+        at: usize,
+        end: usize,
+        typed: &mut bool,
+        edits: &mut Edits,
+        depth: usize,
+    ) -> Option<()> {
+        let t = self.t;
+        if depth >= DEEPEST {
+            return None;
+        }
+        for (a, b) in t.split(lo, hi) {
+            if b <= a {
+                return None;
+            }
+            // `[…]` in an ARRAY is one too.
+            let open = if t.is(a, "ARRAY") { a + 1 } else { a };
+            if t.text(open) == "[" && t.t[open].mate + 1 == b {
+                self.elements(open + 1, b - 1, length, at, end, typed, edits, depth + 1)?;
+                continue;
+            }
+            let value = match gives(t, a, b, &[]) {
+                Gives::Null => continue,
+                _ if length > 0 => with_blanks(&format!("({})::char({length})", t.span(a, b))),
+                Gives::Constant => continue,
+                _ => match self.kept(a, b, at, end, true, edits, depth + 1) {
+                    Some(value) => value,
+                    None if *typed => continue,
+                    None => return None,
+                },
+            };
+            *typed = true;
+            edits.push((t.t[a].start, t.t[b - 1].end, value));
         }
         Some(())
     }
@@ -663,14 +792,31 @@ impl One<'_> {
     /// such column, or a name twice.
     fn star(&self, (l, h, _): Item, at: usize, hi: usize, edits: &mut Edits) {
         let t = self.t;
-        let Some((sources, true)) = self.sources(at, hi) else { return };
+        let Some((sources, alone)) = self.sources(at, hi) else { return };
+        if !alone {
+            let of = if h == l + 3 { t.name(l) } else { None };
+            let Some(relations) = self.joined(at, hi).filter(|_| h == l + 1 || of.is_some()) else { return };
+            let mut read_one = false;
+            let mut written: Vec<String> = Vec::new();
+            for (alias, names) in relations.iter().filter(|(alias, _)| of.as_ref().is_none_or(|of| of == alias)) {
+                for name in names {
+                    let read = self.column(Some(alias), name, at, hi, edits, 0);
+                    read_one |= read.is_some();
+                    let read = read.unwrap_or_else(|| format!("{}.{}", identifier(alias), identifier(name)));
+                    written.push(format!("{read} AS {}", identifier(name)));
+                }
+            }
+            if read_one {
+                edits.push((t.t[l].start, t.t[h - 1].end, written.join(", ")));
+            }
+            return;
+        }
         let [source] = &sources[..] else { return };
         // `*` or `s.*`.
         if h != l + 1 && !(h == l + 3 && t.name(l).as_ref() == Some(&source.alias)) {
             return;
         }
-        let Some(select) = self.alone(source.lo, source.hi) else { return };
-        let inner = items(t, select, source.hi);
+        let Some(inner) = self.outputs(source) else { return };
         let Some(names) = self.expanded(source, &inner) else { return };
         let read: Vec<Option<String>> = names.iter().map(|name| self.column(None, name, at, hi, edits, 0)).collect();
         if read.iter().all(Option::is_none) {
@@ -699,7 +845,11 @@ impl One<'_> {
     /// `count(s.*)`), or a `NATURAL JOIN`.
     fn shows_all(&self, source: &Source, inner: &[Item], alone: bool, at: usize, hi: usize) -> bool {
         let t = self.t;
-        if t.find(at, hi, &["NATURAL"]).is_some() {
+        // Another query may have a column more of the name, and they are
+        // joined by it.
+        if t.find(at, hi, &["NATURAL"]).is_some()
+            && (source.shared.is_some() || self.sources(at, hi).is_none_or(|(sources, _)| sources.len() > 1))
+        {
             return true;
         }
         let of_it = |i: usize| t.name(i).as_ref() == Some(&source.alias);
@@ -710,7 +860,8 @@ impl One<'_> {
                 stars.push(h - 1);
             }
         }
-        if !stars.is_empty() && !(alone && self.expanded(source, inner).is_some()) {
+        let expands = || if alone { self.expanded(source, inner).is_some() } else { self.joined(at, hi).is_some() };
+        if !stars.is_empty() && (source.shared.is_some() || !expands()) {
             return true;
         }
         (at..hi).any(|k| {
@@ -719,6 +870,212 @@ impl One<'_> {
                 && !(source.lo..source.hi).contains(&k)
                 && !(k > 0 && (t.kind(k - 1) == Some(Kind::Dot) || t.is(k - 1, "AS")))
                 && (t.kind(k + 1) != Some(Kind::Dot) || (t.kind(k + 2) == Some(Kind::Star) && !stars.contains(&(k + 2))))
+        })
+    }
+
+    /// The relations of the `FROM` clause of the `SELECT` at `at` and the
+    /// names of their columns, where they are all known and a `*` is all of
+    /// them in turn: not of a join that merges some.
+    fn joined(&self, at: usize, hi: usize) -> Option<Vec<(String, Vec<String>)>> {
+        let t = self.t;
+        let from = t.find(at, hi, &["FROM"])?;
+        let end = t.find(from + 1, hi, AFTER_FROM).unwrap_or(hi);
+        if t.find(from, end, &["NATURAL", "USING", "TABLESAMPLE"]).is_some() {
+            return None;
+        }
+        let (sources, _) = self.sources(at, hi)?;
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        let mut count = 0;
+        let mut i = from + 1;
+        while i < end {
+            let begins = i == from + 1 || t.kind(i - 1) == Some(Kind::Comma) || t.is_any(i - 1, &["JOIN", "LATERAL"]);
+            let next = t.next(i);
+            if begins && !t.is(i, "LATERAL") {
+                let (alias, names) = match sources.iter().find(|s| s.at == i) {
+                    Some(source) => (source.alias.clone(), self.expanded(source, &self.outputs(source)?)?),
+                    None => {
+                        // A table; with a list of names it is not followed.
+                        let name = t.name(i).filter(|_| t.kind(next) != Some(Kind::Dot) || next >= end)?;
+                        let k = if t.is(next, "AS") { next + 1 } else { next };
+                        let alias = if k < end && !t.is_any(k, NOT_AN_ALIAS) { t.name(k) } else { None };
+                        let after = if alias.is_some() { k + 1 } else { next };
+                        if after < end && t.kind(after) == Some(Kind::Open) {
+                            return None;
+                        }
+                        // A WITH query of the name hides the table.
+                        let query = |k: usize| {
+                            let mut k = if t.paren(k + 1) { t.next(k + 1) } else { k + 1 };
+                            let is_as = t.is(k, "AS");
+                            while t.is_any(k, &["AS", "NOT", "MATERIALIZED"]) {
+                                k += 1;
+                            }
+                            is_as && t.paren(k) && t.opens_query(k + 1)
+                        };
+                        if (0..t.t.len()).any(|k| t.name(k).as_ref() == Some(&name) && query(k)) {
+                            return None;
+                        }
+                        let columns = (self.chars)(&name)?;
+                        (alias.unwrap_or(name), columns.into_iter().map(|(column, _)| column).collect())
+                    }
+                };
+                if out.iter().any(|(other, _)| *other == alias) {
+                    return None;
+                }
+                count += names.len();
+                out.push((alias, names));
+            }
+            i = next;
+        }
+        (count.saturating_mul(t.t.len()) <= MOST_READ).then_some(out)
+    }
+
+    /// The columns of `source`: those of its first branch, when it is a
+    /// union this follows.
+    fn outputs(&self, source: &Source) -> Option<Vec<Item>> {
+        if let Some(select) = self.alone(source.lo, source.hi) {
+            return Some(items(self.t, select, source.hi));
+        }
+        Some(self.branches(source)?.1.swap_remove(0))
+    }
+
+    /// The branches of `source`, each the token of its `SELECT`, where it
+    /// ends and its items, when it is `SELECT … UNION [ALL] SELECT …` with
+    /// one of the two throughout; and whether it keeps every row.
+    #[allow(clippy::type_complexity)]
+    fn branches(&self, source: &Source) -> Option<(Vec<(usize, usize)>, Vec<Vec<Item>>, bool)> {
+        let t = self.t;
+        let (lo, hi) = (source.lo, source.hi);
+        if t.find(lo, hi, &["INTO", "INTERSECT", "EXCEPT", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"]).is_some() {
+            return None;
+        }
+        let mut spans = Vec::new();
+        let mut all: Option<bool> = None;
+        let mut at = lo;
+        loop {
+            let end = t.find(at, hi, &["UNION"]).unwrap_or(hi);
+            if !t.is(at, "SELECT") || !matches!(self.shape(at, end)?, Shape::Rows) {
+                return None;
+            }
+            spans.push((at, end));
+            if end == hi {
+                break;
+            }
+            let keeps = t.is(end + 1, "ALL");
+            if all.is_some_and(|all| all != keeps) {
+                return None;
+            }
+            all = Some(keeps);
+            at = end + 1 + usize::from(keeps);
+        }
+        let all = all?;
+        let lists: Vec<Vec<Item>> = spans.iter().map(|&(at, end)| items(t, at, end)).collect();
+        let width = lists[0].len();
+        let whole = lists.iter().all(|list| list.len() == width && !list.iter().any(|i| is_star(t, *i)));
+        let small = width.saturating_mul(t.t.len()) <= MOST_READ;
+        (width > 0 && whole && small).then_some((spans, lists, all))
+    }
+
+    /// Gives every `character(n)` column of `source`, a union, its column
+    /// more, and says whether column `n` has one. A union of all rows has the
+    /// value beside the others; one of distinct rows is written as the groups
+    /// of all rows, as the blanks are no part of what tells them apart.
+    fn of_union(&self, source: &Source, n: usize, edits: &mut Edits, depth: usize) -> Option<()> {
+        let t = self.t;
+        let (spans, lists, all) = self.branches(source)?;
+        let names = self.names(source, &lists[0])?;
+        let own: Vec<String> = lists[0].iter().map(|i| output_name(t, *i)).collect::<Option<_>>()?;
+        if own.iter().enumerate().any(|(k, name)| name == "?column?" || own[..k].contains(name) || name.starts_with("__shown_")) {
+            return None;
+        }
+        let mut more = Vec::new();
+        let mut shown: Vec<String> = Vec::new();
+        let mut found = false;
+        for k in 0..names.len() {
+            let given: Vec<Gives> = lists.iter().map(|list| gives(t, list[k].0, list[k].1, self.columns)).collect();
+            // Of one length, which the column then has.
+            if matches!(given[0], Gives::Char(_)) && given.iter().all(|g| *g == given[0] || *g == Gives::Null) {
+                continue;
+            }
+            let mut typed = false;
+            let mut kept = Vec::new();
+            let mut of_it = Vec::new();
+            for (list, &(at, end)) in lists.iter().zip(&spans) {
+                let (l, h, _) = list[k];
+                let as_it_is = || format!("({})::text", t.span(l, h));
+                kept.push(match gives(t, l, h, &[]) {
+                    Gives::Null | Gives::Constant => as_it_is(),
+                    _ => match self.kept(l, h, at, end, true, &mut of_it, depth + 1) {
+                        Some(value) => {
+                            typed = true;
+                            value
+                        }
+                        None if typed => as_it_is(),
+                        // The first that has a type gives the column its own.
+                        None => break,
+                    },
+                });
+            }
+            if !typed || kept.len() != lists.len() {
+                continue;
+            }
+            found |= k == n;
+            add(&mut more, of_it);
+            let hidden = identifier(&format!("__shown_{}", names[k]));
+            for (value, list) in kept.iter().zip(&lists) {
+                let end = t.t[list[list.len() - 1].2 - 1].end;
+                more.push((end, end, format!(", {value} AS {hidden}")));
+            }
+            if let Some((_, close)) = &source.names {
+                let close = t.t[*close].start;
+                more.push((close, close, format!(", {hidden}")));
+            }
+            shown.push(hidden);
+        }
+        if !found {
+            return None;
+        }
+        if !all {
+            for &(_, end) in &spans[..spans.len() - 1] {
+                more.push((t.t[end].end, t.t[end].end, " ALL".to_string()));
+            }
+            let keys = own.iter().map(|name| identifier(name)).collect::<Vec<_>>().join(", ");
+            let most = shown.iter().map(|hidden| format!(", max({hidden}) AS {hidden}")).collect::<String>();
+            let (start, end) = (t.t[source.lo].start, t.t[source.hi - 1].end);
+            more.push((start, start, format!("SELECT {keys}{most} FROM (")));
+            more.push((end, end, format!(") __shown_all GROUP BY {keys}")));
+        }
+        add(edits, more);
+        Some(())
+    }
+
+    /// Whether the readers of `source`, a `WITH` query, but for the `SELECT`
+    /// at `at` name the columns they read of it, so that one more is not seen.
+    fn others_name_theirs(&self, name: &str, source: &Source, inner: &[Item]) -> bool {
+        let t = self.t;
+        let same = |k: &usize| t.name(*k).as_deref() == Some(name) && t.kind(k + 1) != Some(Kind::Dot);
+        (source.hi..t.t.len()).chain(0..source.lo).filter(same).all(|k| {
+            // Its own name in the `WITH` list.
+            let past = if t.paren(k + 1) { t.next(k + 1) } else { k + 1 };
+            if t.is(past, "AS") && (t.paren(past + 1) || (t.is_any(past + 1, &["NOT", "MATERIALIZED"]) && !t.is_any(past + 2, AFTER_FROM))) {
+                return true;
+            }
+            // An alias or a column called so.
+            if k > 0 && (t.is(k - 1, "AS") || t.kind(k - 1) == Some(Kind::Dot)) {
+                return true;
+            }
+            let Some(&(lo, hi, _)) = t.levels(k).first() else { return false };
+            let mut select = None;
+            let mut i = lo;
+            while i < k {
+                if t.is(i, "SELECT") {
+                    select = Some(i);
+                }
+                i = t.next(i);
+            }
+            let Some(select) = select else { return false };
+            let end = t.find(select, hi, SET_OPERATORS).unwrap_or(hi);
+            let Some((sources, _)) = self.sources(select, end) else { return false };
+            sources.iter().find(|s| s.at == k).is_some_and(|s| !self.shows_all(s, inner, false, select, end))
         })
     }
 
@@ -757,16 +1114,22 @@ impl One<'_> {
             None if alone => sources.first()?,
             None => return None,
         };
-        let select = self.alone(source.lo, source.hi)?;
-        let inner = items(t, select, source.hi);
+        let inner = self.outputs(source)?;
         let n = self.numbered(source, &inner, name)?;
         // The list takes a name for each column, the one more too.
         if source.names.as_ref().is_some_and(|(given, _)| given.len() != inner.len()) {
             return None;
         }
-        if self.shows_all(source, &inner, alone, at, hi) {
+        if self.shows_all(source, &inner, alone, at, hi)
+            || source.shared.as_ref().is_some_and(|shared| !self.others_name_theirs(shared, source, &inner))
+        {
             return None;
         }
+        let hidden = identifier(&format!("__shown_{name}"));
+        let Some(select) = self.alone(source.lo, source.hi) else {
+            self.of_union(source, n, edits, depth)?;
+            return Some(format!("{}.{hidden}", identifier(&source.alias)));
+        };
         let mut more = Vec::new();
         let (l, h, _) = inner[n];
         let read = match self.shape(select, source.hi)? {
@@ -783,7 +1146,6 @@ impl One<'_> {
                 format!("max({value})")
             }
         };
-        let hidden = identifier(&format!("__shown_{name}"));
         // Behind the last item, once for all that read it.
         let end = t.t[inner.last()?.2 - 1].end;
         more.push((end, end, format!(", {read} AS {hidden}")));
@@ -813,6 +1175,7 @@ impl One<'_> {
         let mut i = from + 1;
         while i < end {
             let begins = i == from + 1 || t.kind(i - 1) == Some(Kind::Comma) || t.is_any(i - 1, &["JOIN", "LATERAL"]);
+            let mut shared = None;
             let found = if !begins {
                 None
             } else if t.paren(i) && t.is(i + 1, "SELECT") {
@@ -820,13 +1183,14 @@ impl One<'_> {
             } else {
                 t.name(i).and_then(|name| {
                     let w = with.iter().find(|w| w.name == name)?;
-                    // Read once: a column more is in the way of nothing else.
                     let uses = (0..t.t.len())
                         .filter(|&k| t.name(k).as_ref() == Some(&name) && t.kind(k + 1) != Some(Kind::Dot))
                         .count();
-                    if w.recursive || uses != 2 {
+                    if w.recursive || !(2..=MOST_USES).contains(&uses) {
                         return None;
                     }
+                    // Read once: a column more is in the way of nothing else.
+                    shared = (uses > 2).then(|| name.clone());
                     let names = match &w.names {
                         // `w (x) AS NOT MATERIALIZED (…)`.
                         Some(names) => {
@@ -856,7 +1220,7 @@ impl One<'_> {
                     k = t.next(k);
                 }
                 if read && let Some(alias) = alias.or(own) {
-                    out.push(Source { alias, lo, hi: inner, names, named });
+                    out.push(Source { alias, lo, hi: inner, names, named, at: i, shared });
                     alone = i == from + 1 && k == end;
                 }
             }
@@ -1033,6 +1397,65 @@ mod tests {
     }
 
     #[test]
+    fn a_value_in_a_subquery_an_array_or_a_row_has_its_blanks() {
+        check(
+            "SELECT (SELECT c FROM t WHERE id = 1), ARRAY[c, 'q', NULL], ARRAY[ARRAY[d]]::char(6)[] FROM t",
+            "SELECT (SELECT ~c~ AS c FROM t WHERE id = 1), ARRAY[~c~, 'q', NULL], ARRAY[ARRAY[~(d)::char(6)~]]::char(6)[] FROM t",
+        );
+        check("SELECT ARRAY[NULL, c, v] FROM t", "SELECT ARRAY[NULL, ~c~, v] FROM t");
+        check(
+            "SELECT ARRAY(SELECT c FROM t ORDER BY id), (SELECT 'ab'::char(4))",
+            "SELECT ARRAY(SELECT ~c~ AS c FROM t ORDER BY id), (SELECT ~'ab'::char(4)~ AS bpchar)",
+        );
+        check(
+            "SELECT __rdb_record('x', s.x) FROM (SELECT coalesce(c, d) AS x FROM t) s",
+            "SELECT __rdb_record('x', s.__shown_x) FROM (SELECT coalesce(c, d) AS x, ~coalesce(c, d)~ AS __shown_x FROM t) s",
+        );
+    }
+
+    #[test]
+    fn a_union_in_the_from_clause_puts_out_one_column_more() {
+        check(
+            "SELECT x FROM (SELECT c FROM t UNION SELECT d FROM t) s (x)",
+            "SELECT s.__shown_x AS x FROM (SELECT c, max(__shown_x) AS __shown_x FROM (SELECT c, ~c~ AS __shown_x FROM t \
+             UNION ALL SELECT d, ~d~ AS __shown_x FROM t) __shown_all GROUP BY c) s (x, __shown_x)",
+        );
+        check(
+            "SELECT * FROM (SELECT id, c FROM t UNION ALL SELECT id, d FROM t UNION ALL SELECT 1, 'q') s",
+            "SELECT s.id AS id, s.__shown_c AS c FROM (SELECT id, c, ~c~ AS __shown_c FROM t \
+             UNION ALL SELECT id, d, ~d~ AS __shown_c FROM t UNION ALL SELECT 1, 'q', ('q')::text AS __shown_c) s",
+        );
+    }
+
+    #[test]
+    fn beside_a_star_a_natural_join_and_another_reader() {
+        check(
+            "WITH w AS (SELECT coalesce(c, 'zz') AS x FROM t) SELECT a.x FROM w a, w b",
+            "WITH w AS (SELECT coalesce(c, 'zz') AS x, ~coalesce(c, 'zz')~ AS __shown_x FROM t) SELECT a.__shown_x AS x FROM w a, w b",
+        );
+        check(
+            "SELECT *, s.x FROM (SELECT coalesce(c, d) AS x FROM t) s JOIN t ON true",
+            "SELECT s.__shown_x AS x, t.c AS c, t.d AS d, t.id AS id, t.v AS v, s.__shown_x AS x \
+             FROM (SELECT coalesce(c, d) AS x, ~coalesce(c, d)~ AS __shown_x FROM t) s JOIN t ON true",
+        );
+        check(
+            "SELECT s.x FROM (SELECT coalesce(c, d) AS x, id FROM t) s NATURAL JOIN t",
+            "SELECT s.__shown_x AS x FROM (SELECT coalesce(c, d) AS x, id, ~coalesce(c, d)~ AS __shown_x FROM t) s NATURAL JOIN t",
+        );
+    }
+
+    /// A `*` is not written out with the columns of a table that a `WITH`
+    /// query of the same name hides.
+    #[test]
+    fn a_with_query_hides_the_table_of_its_name() {
+        let sql = "WITH RECURSIVE t (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 2) \
+                   SELECT * FROM t JOIN (SELECT coalesce('a'::char(3), NULL) AS x) s ON true";
+        assert!(!rewrite(sql, &chars).unwrap_or_default().contains("t.id"), "{:?}", rewrite(sql, &chars));
+        let of_the_table = "SELECT * FROM t JOIN (SELECT coalesce(c, d) AS x FROM t) s ON true";
+        assert!(rewrite(of_the_table, &chars).unwrap_or_default().contains("t.id"));
+    }
+
+    #[test]
     fn any_other_statement_is_left() {
         for sql in [
             "SELECT c FROM t",
@@ -1049,10 +1472,13 @@ mod tests {
             // Which of the two `z` a column is not told.
             "SELECT coalesce(c, 'zz') AS z FROM t, u GROUP BY z",
             "SELECT x FROM (SELECT coalesce(v, 'zz') AS x FROM t) s",
-            "SELECT x FROM (SELECT c FROM t UNION SELECT d FROM t) s (x)",
+            "SELECT x FROM (SELECT c FROM t UNION SELECT c FROM t) s (x)",
+            "SELECT x FROM (SELECT v FROM t UNION SELECT c FROM t) s (x)",
+            "SELECT x FROM (SELECT c FROM t INTERSECT SELECT d FROM t) s (x)",
+            "SELECT ARRAY[v, c], ARRAY['a'], (SELECT v FROM t) FROM t",
+            "WITH w AS (SELECT coalesce(c, 'zz') AS x FROM t) SELECT a.x, (SELECT count(*) FROM (SELECT * FROM w) q) FROM w a",
             "SELECT coalesce((SELECT 'a'::char(3)), max(c)) FROM t",
             "SELECT * FROM (SELECT c, v FROM t) s",
-            "WITH w AS (SELECT coalesce(c, 'zz') AS x FROM t) SELECT a.x FROM w a, w b",
             "SELECT coalesce(c, 'zz') INTO v FROM t",
             // The column more would be seen.
             "SELECT *, s.x FROM (SELECT coalesce(c, d) AS x FROM t) s JOIN u ON true",

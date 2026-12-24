@@ -4178,6 +4178,30 @@ pub async fn substitute_in_subqueries(
                 // `(SELECT v …)[1]` reads an element of the value.
                 Some(name) if current[found.end..].trim_start().starts_with('[') => format!("({literal}::{name})"),
                 Some(name) => format!("{literal}::{name}"),
+                // A bare `5` is an integer: `CASE … THEN (SELECT max(b) …)`
+                // over a bigint was described by the size of what it held.
+                // (Not where a GROUP BY may hold the same expression: there it
+                // is written bare, and the two are compared as text.)
+                None if listed
+                    && place == subquery::ValuePlace::Inside
+                    && !crate::core::statement_clock::front_end()
+                    && !(crate::core::sql_scan::contains_ignore_ascii_case(&current[found.end..], b"group")
+                        && current[found.end..]
+                            .to_ascii_lowercase()
+                            .split_once("group")
+                            .is_some_and(|(_, keys)| keys.contains("select"))) =>
+                {
+                    let width = match cell.column_type {
+                        crate::core::db_type::DbType::I64 => Some("bigint"),
+                        crate::core::db_type::DbType::I16 => Some("smallint"),
+                        _ => None,
+                    };
+                    match width {
+                        Some(width) if literal.starts_with('-') => format!("({literal})::{width}"),
+                        Some(width) => format!("{literal}::{width}"),
+                        None => select_list_typed_literal(literal, Some(&cell.column_type), zoned_item),
+                    }
+                }
                 None => select_list_typed_literal(literal, Some(&cell.column_type), zoned_item),
             }
         } else if boolean
@@ -18300,14 +18324,16 @@ mod cast_call_as_suffix_tests {
 /// and for anything that is not a constant.
 fn stored_text_literal(literal: &str, field: &crate::core::row::schema::SchemaField) -> Option<String> {
     use crate::core::rql::type_modifier::TextTypmod;
+    // A `name` cuts what is longer than one, a plain literal too.
+    let cut = crate::core::rql::type_modifier::catalogue_type_of(field).is_some();
     if field.db_type != crate::core::db_type::DbType::STRING
-        || !matches!(field.text_typmod(), Some(TextTypmod::Bpchar(_)) | Some(TextTypmod::Varchar(1..)))
+        || !(cut || matches!(field.text_typmod(), Some(TextTypmod::Bpchar(_)) | Some(TextTypmod::Varchar(1..))))
     {
         return None;
     }
     let text = literal.trim();
     let plain = |t: &str| {
-        t.len() >= 2 && t.starts_with('\'') && crate::core::sql_scan::quoted_end(t.as_bytes(), 0, b'\'') == t.len()
+        !cut && t.len() >= 2 && t.starts_with('\'') && crate::core::sql_scan::quoted_end(t.as_bytes(), 0, b'\'') == t.len()
     };
     if plain(text) || text.eq_ignore_ascii_case("NULL") || text.eq_ignore_ascii_case("DEFAULT") {
         return None;
@@ -21197,9 +21223,9 @@ async fn add_foreign_key(
     // is (this table's own, for a self-reference).
     for (at, (column, parent_column)) in fk.columns.iter().zip(&fk.parent_columns).enumerate() {
         let child_type =
-            schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)).map(|f| f.db_type.clone());
+            schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)).map(|f| (f.db_type.clone(), f.text_typmod()));
         let parent_type = if fk.parent_table.eq_ignore_ascii_case(table_name) {
-            schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(parent_column)).map(|f| f.db_type.clone())
+            schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(parent_column)).map(|f| (f.db_type.clone(), f.text_typmod()))
         } else {
             database.column_type(&fk.parent_table, parent_column)
         };
@@ -21216,6 +21242,7 @@ async fn add_foreign_key(
             return ddl_error(&format!("could not mark the database for composite foreign keys: {e}"));
         }
     }
+    fk.not_valid = not_valid;
     if not_valid {
         info!("ALTER TABLE {table_name}: foreign key {} added NOT VALID; its existing rows are not checked", fk.name);
     } else {
@@ -25225,6 +25252,23 @@ async fn text_type_change(
                 && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
         };
         let column = if simple(&field.name) { field.name.clone() } else { format!("\"{}\"", field.name.replace('"', "\"\"")) };
+        // A `name` and a `"char"` have room for so many bytes.
+        let cut = match type_modifier::catalogue_type_of(&retyped) {
+            Some(19) => 63,
+            Some(18) => 1,
+            _ => 0,
+        };
+        if cut > 0 {
+            let probe = format!("SELECT 1 FROM {table_name} WHERE octet_length(substr({column}, 1, {cut})) > {cut} LIMIT 1");
+            if !run_subquery(&probe, database, tx).await?.is_empty() {
+                return Err(format!(
+                    "column \"{}\" has a value of other letters than ASCII that is longer than the type {} holds: \
+                     changing its type is not supported yet",
+                    field.name,
+                    declared.trim()
+                ));
+            }
+        }
         // Past the length is an error unless the excess is spaces.
         if let Some(n) = wanted.and_then(|t| t.length()) {
             let shrinks = !matches!(had, Some(TextTypmod::Bpchar(m) | TextTypmod::Varchar(m)) if !legacy && m != 0 && m <= n);
@@ -25245,6 +25289,9 @@ async fn text_type_change(
             Some(TextTypmod::Varchar(n)) if n > 0 => {
                 Some(format!("UPDATE {table_name} SET {column} = rpad({column}, {n}) WHERE length({column}) > {n}"))
             }
+            // Cut as a cast cuts them. One that is longer in bytes still has
+            // to be read as another text, and is refused below.
+            _ if cut > 0 => Some(format!("UPDATE {table_name} SET {column} = rpad({column}, {cut}) WHERE length({column}) > {cut}")),
             // `character(n)` to text loses the padding, which an older
             // binary's column still stores.
             None | Some(TextTypmod::Varchar(0)) if legacy => Some(format!("UPDATE {table_name} SET {column} = rtrim({column}) WHERE {column} LIKE '% '")),
@@ -26986,10 +27033,10 @@ async fn execute_alter_table_action(
             };
         }
         // A foreign key's rows checked now, as `ADD` would have checked
-        // them without `NOT VALID` (23503 for the first orphan, nothing
-        // written either way: no record says "not valid", so validating an
-        // already-valid key checks again and passes). A CHECK added `NOT
-        // VALID` has its rows checked, and its record says so. A UNIQUE or
+        // them without `NOT VALID` (23503 for the first orphan, and nothing
+        // written); its record says so then. One that does not say it was
+        // added `NOT VALID` is checked all the same: a release before 1.2.10
+        // kept no mark of it. A CHECK is the same. A UNIQUE or
         // primary key was checked when it was added: a no-op. A name no
         // constraint has is 42704, as in PostgreSQL (P4 round 3): reported as
         // done, a migration validating the wrong name (an older binary's
@@ -27011,7 +27058,18 @@ async fn execute_alter_table_action(
                 ));
             };
             return match Box::pin(existing_rows_break_foreign_key(database, &plan.table_name, &fk, tx)).await {
-                Ok(None) => ddl_ok(0),
+                Ok(None) if !fk.not_valid => ddl_ok(0),
+                Ok(None) => {
+                    match database
+                        .reload_with(&plan.table_name, |old| async move {
+                            crate::core::rql::foreign_key::mark_validated(old.io_schema.clone(), &fk.name).await.map_err(|e| e.to_string())
+                        })
+                        .await
+                    {
+                        Ok(()) => ddl_ok(0),
+                        Err(failure) => reload_failed(failure, ""),
+                    }
+                }
                 Ok(Some(violation)) => ddl_error(&violation),
                 Err(e) => ddl_error(&format!("foreign key \"{}\" could not be validated: {e}", fk.name)),
             };

@@ -172,6 +172,8 @@ pub enum ViewStatement {
         /// `WITH (security_invoker = true)`.
         invoker: bool,
     },
+    /// `ALTER VIEW v RENAME [COLUMN] a TO b`.
+    RenameColumn { view: String, from: String, to: String, if_exists: bool },
     /// `ALTER VIEW v SET (security_invoker = …)`, or `RESET`.
     Invoker { name: String, if_exists: bool, invoker: Option<bool> },
     Drop {
@@ -378,6 +380,9 @@ pub fn parse_view_statement(sql: &str) -> Option<Result<ViewStatement, Refusal>>
             };
             return Some(Ok(ViewStatement::Rename { from, to, kind, if_exists }));
         }
+        if kind == ViewKind::View && c.eat("RENAME") {
+            return Some(renamed_view_column(&mut c, "ALTER VIEW", from, if_exists));
+        }
         let sets = kind == ViewKind::View && c.eat("SET");
         if sets || kind == ViewKind::View && c.eat("RESET") {
             c.skip_ws();
@@ -387,15 +392,65 @@ pub fn parse_view_statement(sql: &str) -> Option<Result<ViewStatement, Refusal>>
         }
         return Some(Err(refusal(
             "0A000",
-            format!("ALTER {} supports only RENAME TO{} here", kind.noun().to_ascii_uppercase(), if materialized { "" } else { " and SET (security_invoker)" }),
+            format!(
+                "ALTER {} supports only RENAME TO{} here",
+                kind.noun().to_ascii_uppercase(),
+                if materialized { "" } else { ", RENAME COLUMN and SET (security_invoker)" }
+            ),
         )));
     }
     None
 }
 
-/// `ALTER TABLE v SET (…)` or `RESET (…)` of the options of a view `v`, which
-/// PostgreSQL takes as `ALTER VIEW`'s; `None` for any other statement. Only
-/// for a name known to be a view's: a table has options of its own.
+/// What is left of a view's `RENAME [COLUMN] a TO b` after `RENAME`.
+fn renamed_view_column(c: &mut Cursor<'_>, verb: &str, view: String, if_exists: bool) -> Result<ViewStatement, Refusal> {
+    c.eat("COLUMN");
+    let names = c.name().and_then(|from| if c.eat("TO") { Some((from, c.name()?)) } else { None });
+    c.skip_ws();
+    match names {
+        Some((from, to)) if c.rest().is_empty() => Ok(ViewStatement::RenameColumn { view, from, to, if_exists }),
+        Some(_) => Err(refusal("42601", format!("syntax error at or near \"{}\"", c.rest()))),
+        None => Err(refusal("42601", format!("syntax error in {verb}: expected RENAME COLUMN name TO name"))),
+    }
+}
+
+/// `definition`, a view's query with the columns `shown`, with its columns
+/// called `names`: an outer select over it, as `CREATE VIEW v (names)` writes
+/// one, or the names of the one it has already.
+pub fn with_columns_named(definition: &str, shown: &[String], names: &[String]) -> String {
+    let written = || -> Option<String> {
+        const HEAD: &str = "SELECT __v.";
+        if !definition.starts_with(HEAD) || !definition.ends_with(") AS __v") {
+            return None;
+        }
+        let from = crate::core::rql::join::find_keyword(definition, "FROM", 0)?;
+        let query = definition[from..].strip_prefix("FROM (")?;
+        // (Another query may stand in front of the last ` AS __v`.)
+        if crate::core::sql_scan::matching_close(definition, from + 5)? + ") AS __v".len() != definition.len() {
+            return None;
+        }
+        let items = crate::core::sql_scan::split_top_level(&definition["SELECT ".len()..from], b',');
+        if items.len() != shown.len() {
+            return None;
+        }
+        let items: Option<Vec<String>> = items
+            .iter()
+            .zip(shown.iter().zip(names))
+            .map(|(item, (old, new))| Some(format!("{} AS {}", item.trim().strip_suffix(&format!(" AS {}", quote_ident(old)))?, quote_ident(new))))
+            .collect();
+        Some(format!("SELECT {} FROM ({query}", items?.join(", ")))
+    };
+    written().unwrap_or_else(|| {
+        let items: Vec<String> =
+            shown.iter().zip(names).map(|(old, new)| format!("__v.{} AS {}", quote_ident(old), quote_ident(new))).collect();
+        format!("SELECT {} FROM ({definition}) AS __v", items.join(", "))
+    })
+}
+
+/// `ALTER TABLE v SET (…)` or `RESET (…)` of the options of a view `v`, or
+/// `RENAME COLUMN` of one of its columns, which PostgreSQL takes as `ALTER
+/// VIEW`'s; `None` for any other statement. Only for a name known to be a
+/// view's: a table has options of its own.
 pub fn altered_options(sql: &str) -> Option<Result<ViewStatement, Refusal>> {
     let sql = crate::core::sql_scan::after_leading_comments(sql);
     let mut c = Cursor::new(sql.trim().trim_end_matches(';').trim_end());
@@ -405,6 +460,9 @@ pub fn altered_options(sql: &str) -> Option<Result<ViewStatement, Refusal>> {
     let if_exists = c.eat_all(&["IF", "EXISTS"]);
     c.eat("ONLY");
     let name = c.name()?;
+    if c.eat("RENAME") {
+        return Some(renamed_view_column(&mut c, "ALTER TABLE", name, if_exists));
+    }
     let sets = c.eat("SET");
     if !sets && !c.eat("RESET") {
         return None;
@@ -912,8 +970,10 @@ pub async fn rename_column(
     let all = load(database, None, tx).await.map_err(|e| refusal("XX000", e))?;
     let shown = |relation: &str| -> Option<Vec<String>> {
         if let Some(view) = all.iter().find(|v| v.name.eq_ignore_ascii_case(relation)) {
-            // (One over a `*` shows what its tables have by now.)
-            return (!view.definition.contains('*')).then(|| view.columns.clone());
+            // (One over a `*` shows what its tables have by now; the one whose
+            // column is renamed is written out with those it was made with.)
+            let ours = tables.iter().any(|t| t.eq_ignore_ascii_case(relation));
+            return (ours || !view.definition.contains('*')).then(|| view.columns.clone());
         }
         let view = database.schema_view(relation)?;
         let mut fields: Vec<_> =
@@ -1943,6 +2003,20 @@ mod tests {
         assert_eq!(
             create("ALTER VIEW v RENAME TO w"),
             ViewStatement::Rename { from: "v".into(), to: "w".into(), kind: ViewKind::View, if_exists: false }
+        );
+        for sql in ["ALTER VIEW v RENAME COLUMN a TO \"B c\"", "alter view v rename a to \"B c\";"] {
+            let Some(Ok(ViewStatement::RenameColumn { view, from, if_exists: false, .. })) = parse_view_statement(sql) else {
+                panic!("{sql}");
+            };
+            assert_eq!((view.as_str(), from.as_str()), ("v", "a"));
+        }
+        assert_eq!(parse_view_statement("ALTER VIEW v RENAME COLUMN a").unwrap().unwrap_err().0, "42601");
+        let columns = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let once = with_columns_named("SELECT a, 1 AS b FROM t", &columns(&["a", "b"]), &columns(&["a", "c"]));
+        assert_eq!(once, "SELECT __v.\"a\" AS \"a\", __v.\"b\" AS \"c\" FROM (SELECT a, 1 AS b FROM t) AS __v");
+        assert_eq!(
+            with_columns_named(&once, &columns(&["a", "c"]), &columns(&["d", "c"])),
+            "SELECT __v.\"a\" AS \"d\", __v.\"b\" AS \"c\" FROM (SELECT a, 1 AS b FROM t) AS __v"
         );
         assert!(parse_view_statement("CREATE TABLE t (a INT)").is_none());
         assert!(parse_view_statement("DROP TABLE v").is_none());

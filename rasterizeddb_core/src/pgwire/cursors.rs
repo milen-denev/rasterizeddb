@@ -2053,7 +2053,7 @@ where
         let (fields, rows) = kept.shown(rows)?;
         if let Err(e) = send_serialized_rows(stream, fields, kept.scales.as_deref(), &rows, formats).await {
             return Err(match CellDecodeError::of(&e) {
-                Some(bad) => Stopped::Said("XX001", bad.to_string()),
+                Some(bad) => Stopped::Said(bad.sqlstate(), bad.to_string()),
                 None => Stopped::Io(e),
             });
         }

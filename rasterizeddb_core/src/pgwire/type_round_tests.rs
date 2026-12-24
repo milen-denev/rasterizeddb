@@ -25,7 +25,7 @@ fn said(answer: Result<Rows, String>) -> String {
 
 /// Every storage a table of these tests is made in, and what follows its
 /// columns there.
-fn storages() -> Vec<&'static str> {
+pub(super) fn storages() -> Vec<&'static str> {
     let mut out = kinds().to_vec();
     if out.len() > 1 {
         out.push(" USING column_only");
@@ -36,7 +36,7 @@ fn storages() -> Vec<&'static str> {
 /// Runs `cases` over tables made by `setup` (`{u}` is the storage) in each of
 /// `storages`, by the simple and the extended protocol. All that differ are
 /// reported, not the first alone.
-async fn answers_in(storages: &[&str], setup: &[&str], cases: &[(&str, &str)]) {
+pub(super) async fn answers_in(storages: &[&str], setup: &[&str], cases: &[(&str, &str)]) {
     let mut wrong = Vec::new();
     for using in storages {
         let db = db().await;
@@ -57,7 +57,7 @@ async fn answers_in(storages: &[&str], setup: &[&str], cases: &[(&str, &str)]) {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-async fn answers(setup: &[&str], cases: &[(&str, &str)]) {
+pub(super) async fn answers(setup: &[&str], cases: &[(&str, &str)]) {
     answers_in(&storages(), setup, cases).await;
 }
 
@@ -399,7 +399,7 @@ async fn an_array_of_documents_goes_by_their_values() {
 }
 
 /// Runs `setup` and then `steps` once, in order, in each of `storages`.
-async fn once_in(storages: &[&str], setup: &[&str], steps: &[(&str, &str)]) {
+pub(super) async fn once_in(storages: &[&str], setup: &[&str], steps: &[(&str, &str)]) {
     let mut wrong = Vec::new();
     for using in storages {
         let db = db().await;
@@ -924,8 +924,8 @@ async fn a_column_kept_by_columns_alone_becomes_one_of_an_enum() {
     .await;
 }
 
-/// A client's own collation, by its name: it was refused. A column made with
-/// one keeps its order when the name is gone.
+/// A client's own collation, by its name: it was refused. It is not dropped
+/// from under a column, which goes with it when the statement says so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_collation_is_made_used_and_dropped() {
     let storages: Vec<&str> = storages().into_iter().filter(|using| !using.contains("column")).collect();
@@ -952,8 +952,10 @@ async fn a_collation_is_made_used_and_dropped() {
         ("DROP COLLATION IF EXISTS nope, french", ""),
         ("DROP COLLATION german, \"Any\", c4", ""),
         ("SELECT 'a' COLLATE german = 'A'", "!42704 collation \"german\" for encoding \"UTF8\" does not exist"),
-        ("DROP COLLATION cc CASCADE", ""),
+        ("DROP COLLATION cc", "!2BP01 cannot drop collation cc because other objects depend on it"),
         ("SELECT id FROM ctt WHERE s = 'BOB' ORDER BY id", "1 / 2"),
+        ("DROP COLLATION cc CASCADE", ""),
+        ("SELECT * FROM ctt ORDER BY id", "1 / 2 / 3"),
     ])
     .await;
 }

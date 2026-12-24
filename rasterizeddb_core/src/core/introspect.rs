@@ -5177,6 +5177,7 @@ pub(crate) fn declared_type(
     use crate::core::rql::type_modifier::TextTypmod;
     match crate::core::rql::type_modifier::catalogue_type_of(field) {
         Some(26) => return "OID".to_string(),
+        Some(18) => return "\"char\"".to_string(),
         Some(_) => return "NAME".to_string(),
         None => {}
     }

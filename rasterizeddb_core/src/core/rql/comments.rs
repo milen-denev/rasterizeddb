@@ -42,6 +42,10 @@ pub enum Target {
     /// A table, view, materialized view or foreign table.
     Relation(String),
     Column { table: String, column: String },
+    /// The collation of a client's own a column was given, kept as the
+    /// "comment" on it (`rql::collations`): no comment, and listed as none.
+    /// A server that knows no such kind passes over it.
+    Collated { table: String, column: String },
     Index { table: String, name: String },
     Sequence(String),
     Constraint { table: String, name: String },
@@ -81,6 +85,7 @@ impl Target {
         match self {
             Target::Relation(name) => (name.clone(), None),
             Target::Column { table, column } => (table.clone(), Some(column.clone())),
+            Target::Collated { table, column } => on("collation", table, column),
             Target::Index { table, name } => on("index", table, name),
             Target::Sequence(name) => plain("sequence", name),
             Target::Constraint { table, name } => on("constraint", table, name),
@@ -108,6 +113,7 @@ impl Target {
         let (kind, parent) = marked.split_once(KIND_MARK).unwrap_or((marked, ""));
         let (parent, name) = (parent.to_string(), col?);
         Some(match kind {
+            "collation" => Target::Collated { table: parent, column: name },
             "index" => Target::Index { table: parent, name },
             "sequence" => Target::Sequence(name),
             "constraint" => Target::Constraint { table: parent, name },
@@ -137,7 +143,9 @@ impl Target {
     fn oids(&self) -> (i64, i64) {
         use crate::core::rql::catalog_model::{self as model, oid_of};
         match self {
-            Target::Relation(name) | Target::Sequence(name) | Target::Column { table: name, .. } => (oid_of(name), 1259),
+            Target::Relation(name) | Target::Sequence(name) | Target::Column { table: name, .. } | Target::Collated { table: name, .. } => {
+                (oid_of(name), 1259)
+            }
             Target::Index { table, name } => (model::index_oid(table, name), 1259),
             Target::Constraint { table, name } => (model::constraint_oid(table, name), 2606),
             Target::DomainConstraint { domain, name } => (model::domain_constraint_oid(domain, name), 2606),
@@ -554,7 +562,7 @@ impl Objects {
         let missing_relation = |name: &str| ("42P01", format!("relation \"{}\" does not exist", shown_spaces(name)));
         Ok(match target {
             Target::Relation(name) => Target::Relation(self.relation(database, name, tx).await?.0),
-            Target::Column { table, column } => {
+            Target::Column { table, column } | Target::Collated { table, column } => {
                 let (table, columns) = self.relation(database, table, tx).await?;
                 let column = match &columns {
                     Some(columns) => pick(columns, column).ok_or_else(|| {
@@ -562,7 +570,10 @@ impl Objects {
                     })?,
                     None => column.clone(),
                 };
-                Target::Column { table, column }
+                match target {
+                    Target::Collated { .. } => Target::Collated { table, column },
+                    _ => Target::Column { table, column },
+                }
             }
             Target::Index { table, name } => {
                 if self.indexes.is_none() {
@@ -761,7 +772,7 @@ async fn refused(database: &Arc<Database>, target: &Target, tx: Option<TxId>) ->
     };
     let of = |key: &str, what: String| (!privileges::owns(&rows, me, key)).then(|| ("42501", format!("must be owner of {what}")));
     match target {
-        Target::Relation(t) | Target::Column { table: t, .. } => of(t, format!("table {}", shown_spaces(t))),
+        Target::Relation(t) | Target::Column { table: t, .. } | Target::Collated { table: t, .. } => of(t, format!("table {}", shown_spaces(t))),
         Target::Index { table, name } => of(table, format!("index {}", shown_spaces(name))),
         Target::Constraint { table, .. } | Target::Trigger { table, .. } | Target::Policy { table, .. } => {
             of(table, format!("table {}", shown_spaces(table)))
@@ -845,19 +856,20 @@ fn row_id(tbl: &str, col: Option<&str>) -> String {
 
 /// Every stored comment, its object there or not.
 async fn all(database: &Arc<Database>, tx: Option<TxId>) -> Vec<Stored> {
+    try_all(database, tx).await.unwrap_or_default()
+}
+
+async fn try_all(database: &Arc<Database>, tx: Option<TxId>) -> Result<Vec<Stored>, String> {
     if !database.has_table(COMMENT_TABLE) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let Ok(response) = run(database, &format!("SELECT tbl, col, body FROM {COMMENT_TABLE}"), tx).await else {
-        return Vec::new();
-    };
+    let response = run(database, &format!("SELECT tbl, col, body FROM {COMMENT_TABLE}"), tx).await?;
     if response.first() != Some(&2) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let Ok(rows) = crate::core::row::row::vec_into_rows(&response[1..]) else {
-        return Vec::new();
-    };
-    rows.into_iter()
+    let rows = crate::core::row::row::vec_into_rows(&response[1..]).map_err(|e| e.to_string())?;
+    let stored = rows
+        .into_iter()
         .filter_map(|row| {
             let text = |i: usize| {
                 row.columns.get(i).and_then(|c| {
@@ -866,7 +878,69 @@ async fn all(database: &Arc<Database>, tx: Option<TxId>) -> Vec<Stored> {
             };
             Some(Stored { target: Target::from_key(text(0)?, text(1))?, body: text(2)? })
         })
-        .collect()
+        .collect();
+    Ok(stored)
+}
+
+/// The columns given a collation of a client's own that `tx` sees: table,
+/// column, collation.
+pub(crate) fn collated(database: &Arc<Database>, tx: Option<TxId>) -> Boxed<'_, Result<Vec<(String, String, String)>, String>> {
+    Box::pin(async move {
+        let mut objects = Objects::default();
+        let mut out = Vec::new();
+        for stored in try_all(database, tx).await? {
+            let Target::Collated { table, column } = &stored.target else { continue };
+            if !is_gone(&stored.target, &objects.resolve(database, &stored.target, tx).await) {
+                out.push((table.clone(), column.clone(), stored.body));
+            }
+        }
+        Ok(out)
+    })
+}
+
+/// Keeps `collation` as the one `column` of `table` was given, or that it has
+/// none of a client's own any more.
+pub(crate) fn note_collation<'a>(
+    database: &'a Arc<Database>,
+    table: &'a str,
+    column: &'a str,
+    collation: Option<&'a str>,
+    tx: Option<TxId>,
+) -> Boxed<'a, Result<(), String>> {
+    Box::pin(async move {
+        if !database.has_table(COMMENT_TABLE) {
+            if collation.is_none() {
+                return Ok(());
+            }
+            run(database, COMMENT_TABLE_DDL, None).await?;
+        }
+        let named = Target::Collated { table: table.to_string(), column: column.to_string() };
+        // (A temporary table's is no relation of this list, nor what a word
+        // that begins a constraint would name.)
+        let target = match Objects::default().resolve(database, &named, tx).await {
+            Ok(target) => target,
+            Err((UNREAD, e)) => return Err(e),
+            Err(_) => return Ok(()),
+        };
+        delete_row(database, &target, tx).await?;
+        match collation {
+            Some(name) => insert_row(database, &target, name, tx).await,
+            None => Ok(()),
+        }
+    })
+}
+
+/// The columns kept as given the collation `from` have it as `to`.
+pub(crate) fn rename_collation<'a>(database: &'a Arc<Database>, from: &'a str, to: &'a str, tx: Option<TxId>) -> Boxed<'a, Result<(), String>> {
+    Box::pin(async move {
+        for stored in try_all(database, tx).await? {
+            if matches!(stored.target, Target::Collated { .. }) && stored.body == from {
+                delete_row(database, &stored.target, tx).await?;
+                insert_row(database, &stored.target, to, tx).await?;
+            }
+        }
+        Ok(())
+    })
 }
 
 /// The comments `tx` sees, of objects that still exist.
@@ -875,6 +949,9 @@ pub fn load(database: &Arc<Database>, tx: Option<TxId>) -> Boxed<'_, Vec<Stored>
         let mut objects = Objects::default();
         let mut out = Vec::new();
         for stored in all(database, tx).await {
+            if matches!(stored.target, Target::Collated { .. }) {
+                continue;
+            }
             // Its own name still, not another's that differs by case.
             if objects.resolve(database, &stored.target, tx).await.is_ok_and(|found| found == stored.target) {
                 out.push(stored);
@@ -919,6 +996,7 @@ fn may_make(sql: &str, target: &Target) -> bool {
         Target::Routine { name, .. } => has(name),
         Target::Index { table, name } => has(table) || has(name),
         Target::Column { table: on, .. }
+        | Target::Collated { table: on, .. }
         | Target::Constraint { table: on, .. }
         | Target::Trigger { table: on, .. }
         | Target::Policy { table: on, .. }
@@ -962,7 +1040,7 @@ fn delete_gone<'a>(database: &'a Arc<Database>, sql: &'a str, tx: Option<TxId>) 
 fn moved(target: &Target, from: &str, to: &str) -> Option<Target> {
     let mut target = target.clone();
     let name = match &mut target {
-        Target::Relation(name) | Target::Column { table: name, .. } => name,
+        Target::Relation(name) | Target::Column { table: name, .. } | Target::Collated { table: name, .. } => name,
         Target::Index { table, .. } | Target::Constraint { table, .. } | Target::Trigger { table, .. } | Target::Policy { table, .. } => table,
         _ => return None,
     };
@@ -993,6 +1071,9 @@ pub(crate) fn rename_column<'a>(
     follow(database, tx, move |target| match target {
         Target::Column { table: t, column } if t.eq_ignore_ascii_case(&table) && column.eq_ignore_ascii_case(&from) => {
             Some(Target::Column { table: t.clone(), column: to.clone() })
+        }
+        Target::Collated { table: t, column } if t.eq_ignore_ascii_case(&table) && column.eq_ignore_ascii_case(&from) => {
+            Some(Target::Collated { table: t.clone(), column: to.clone() })
         }
         _ => None,
     })

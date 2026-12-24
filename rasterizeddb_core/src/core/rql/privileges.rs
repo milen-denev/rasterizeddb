@@ -344,6 +344,18 @@ pub fn granted_columns(rows: &[AclRow], role: &str, relation: &str, privilege: &
         .collect()
 }
 
+/// Whether `role` may grant `privilege` on a column of `relation` that `of`
+/// takes, by a column grant made `WITH GRANT OPTION`.
+pub fn may_grant_column(rows: &[AclRow], role: &str, relation: &str, privilege: &str, of: impl Fn(&str) -> bool) -> bool {
+    let acting = roles_of(rows, role);
+    rows.iter().any(|r| {
+        r.grantable
+            && r.relation == relation
+            && acting.contains(&r.grantee)
+            && r.privilege.strip_prefix(privilege).and_then(|p| p.strip_prefix(':')).is_some_and(&of)
+    })
+}
+
 /// One option of a role membership.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MembershipOption {
@@ -1343,6 +1355,60 @@ pub async fn rename(database: &Arc<Database>, relation: &str, to: &str, tx: Opti
     }
     for mut row in rows {
         row.relation = to.to_string();
+        put(database, &row, tx).await?;
+    }
+    Ok(())
+}
+
+/// The grants on columns of `relation`, and of its partitions, that are one of
+/// `dropped` or that it has not: each its relation and its privilege.
+pub async fn grants_without_column(
+    database: &Arc<Database>,
+    relation: &str,
+    dropped: &[String],
+    tx: Option<TxId>,
+) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    for row in load(database, tx).await? {
+        let Some((_, column)) = row.privilege.split_once(':') else { continue };
+        if row.relation != relation
+            && !crate::core::rql::declared_partitions::noted_parent(database, &row.relation)
+                .is_some_and(|parent| parent.eq_ignore_ascii_case(relation))
+        {
+            continue;
+        }
+        let Some(view) = database.schema_view(&row.relation) else { continue };
+        let has = view.schema().fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column));
+        if !has || dropped.iter().any(|d| d == column) {
+            out.push((row.relation, row.privilege));
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+/// Deletes `grants`, as [`grants_without_column`] found them.
+pub async fn forget_grants(database: &Arc<Database>, grants: &[(String, String)], tx: Option<TxId>) -> Result<(), String> {
+    for (relation, privilege) in grants {
+        let filter = format!("relation = {} AND privilege = {}", crate::auth::quote(relation), crate::auth::quote(privilege));
+        delete_where(database, &filter, tx).await?;
+    }
+    Ok(())
+}
+
+/// The grants on column `from` of `relation`, once that is called `to`.
+pub async fn rename_column(database: &Arc<Database>, relation: &str, from: &str, to: &str, tx: Option<TxId>) -> Result<(), String> {
+    let on = |r: &AclRow| r.privilege.split_once(':').is_some_and(|(_, column)| column == from);
+    let rows: Vec<AclRow> = load(database, tx).await?.into_iter().filter(|r| r.relation == relation && on(r)).collect();
+    for row in &rows {
+        let filter = format!("relation = {} AND privilege = {}", crate::auth::quote(relation), crate::auth::quote(&row.privilege));
+        delete_where(database, &filter, tx).await?;
+    }
+    for mut row in rows {
+        if let Some((privilege, _)) = row.privilege.split_once(':') {
+            row.privilege = column_key(privilege, to);
+        }
         put(database, &row, tx).await?;
     }
     Ok(())

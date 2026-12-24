@@ -964,6 +964,9 @@ pub(crate) enum Zone {
 fn zone_of(v: &Value) -> Result<Zone, String> {
     if let Value::Data { bytes, db_type: DbType::INTERVAL } = v {
         let iv = crate::core::pg_types::decode_interval(bytes).ok_or("could not read the interval time zone")?;
+        if iv.infinity().is_some() {
+            return Err("interval time zone \"{}\" must be finite".replace("{}", &text_of(v)));
+        }
         if iv.months != 0 || iv.days != 0 {
             return Err("interval time zone \"{}\" must not include months or days".replace("{}", &text_of(v)));
         }
@@ -2643,6 +2646,9 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 return Err(format!("function {}(unknown) does not exist", format!("{func:?}").to_lowercase()));
             };
             let iv = crate::core::pg_types::decode_interval(bytes).ok_or("an interval could not be read")?;
+            if iv.infinity().is_some() {
+                return Ok(args[0].clone());
+            }
             let (mut month, mut day, mut time) = (iv.months as i64, iv.days as i64, iv.micros);
             const DAY: i64 = 86_400_000_000;
             if func != JustifyDays {
@@ -2776,6 +2782,9 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 data(us.to_le_bytes().to_vec(), DbType::DATETIME)
             }
         }
+        ToChar if matches!(&args[0], Value::Data { bytes, db_type: DbType::INTERVAL } if crate::core::pg_types::decode_interval(bytes).is_some_and(|iv| iv.infinity().is_some())) => {
+            Value::Null
+        }
         ToChar if matches!(&args[0], Value::Data { db_type: DbType::INTERVAL, .. }) => {
             text_value(more::to_char_interval(&args[0], &s(1))?)
         }
@@ -2783,6 +2792,19 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         ToChar if matches!(&args[0], Value::Data { bytes, db_type } if crate::core::date_input::infinity_of(db_type, bytes).is_some()) => Value::Null,
         ToChar => text_value(to_char(&args[0], &s(1))?),
         Age => {
+            // From or to an infinity it is without end.
+            let endless = |v: &Value| match v {
+                Value::Data { bytes, db_type } => {
+                    crate::core::date_input::infinity_of(db_type, bytes).map(|last| if last { i64::MAX } else { i64::MIN })
+                }
+                Value::Null => None,
+            };
+            let earlier = args.last().expect("one or two");
+            let (from, to) = (endless(earlier), if args.len() == 2 { endless(&args[0]) } else { None });
+            if from.is_some() || to.is_some() {
+                let span = crate::core::pg_types::interval_of_instants(to.unwrap_or(0), from.unwrap_or(0)).ok_or("interval out of range")?;
+                return Ok(data(crate::core::pg_types::encode_interval(span), DbType::INTERVAL));
+            }
             let later = match args.len() {
                 2 => timestamp_of(&args[0])?,
                 _ => {
@@ -2793,7 +2815,7 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                     now - now.rem_euclid(86_400_000_000)
                 }
             };
-            let earlier = timestamp_of(args.last().expect("one or two"))?;
+            let earlier = timestamp_of(earlier)?;
             data(crate::core::pg_types::encode_interval(age(later, earlier)), DbType::INTERVAL)
         }
         Encode => {

@@ -228,6 +228,8 @@ mod condition_round_tests;
 #[cfg(test)]
 mod type_round_tests;
 #[cfg(test)]
+mod type_round8_tests;
+#[cfg(test)]
 mod wire_type_tests;
 #[cfg(test)]
 mod expression_shape_tests;
@@ -6584,6 +6586,7 @@ fn renamed_column(database: &Database, stmt: &str) -> Option<(String, String, St
     use crate::core::rql::lexer_alter::{parse_alter_table, AlterAction};
     if !(database.has_table(crate::core::rql::policies::POLICY_TABLE)
         || database.has_table(crate::core::rql::comments::COMMENT_TABLE)
+        || database.has_table(crate::core::rql::privileges::ACL_TABLE)
         || database.has_table(crate::core::rql::declared_indexes::DECL_TABLE))
         || !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"RENAME")
     {
@@ -8283,6 +8286,8 @@ async fn describe_query_text(
             // One made by an older release may have a set in its list.
             expanded_views = crate::core::rql::select_sets::rewritten(&expanded_views).unwrap_or(expanded_views);
             expanded_views = crate::core::rql::type_names::one_word(&expanded_views).unwrap_or(expanded_views);
+            // As it is run.
+            expanded_views = crate::core::rql::char_blanks::rewrite_in(database, &expanded_views, &|_| None).unwrap_or(expanded_views);
             expanded_views.as_str()
         }
         _ => stmt,
@@ -9942,6 +9947,16 @@ where
         _ => None,
     };
     let message = null_message.as_deref().unwrap_or(message);
+    // A type there is none of, in PostgreSQL's words (42704, 3F000).
+    let missing = error_position::missing_type(&state.error_text, message, &|name| {
+        state.catalog.get(&state.database_name).is_none_or(|d| {
+            d.types.contains(name) || d.domains.contains(name) || (message.contains("column type '") && d.schema_view(name).is_some())
+        })
+    });
+    let (sqlstate, message) = match &missing {
+        Some((code, worded)) => (*code, worded.as_str()),
+        None => (sqlstate, message),
+    };
     // `'(1,x)'::t`: a table's row type is one, though nothing casts to it
     // yet; the cast's reader does not know the tables.
     let row_type = message
@@ -9967,6 +9982,7 @@ where
         Some((code, worded)) => (*code, worded.as_str()),
         None => (sqlstate, message),
     };
+    let message = error_position::plain_words(message);
     // `WHERE CURRENT OF c` with no cursor open was read as a column `c`.
     let no_cursor = matches!(sqlstate, "42703" | "42601")
         .then(|| cursors::no_cursor(state, &state.error_text))
@@ -10039,7 +10055,8 @@ where
     let worded = if sqlstate == "42703" { error_position::pg_wording(&state.error_text, message) } else { None };
     let message = worded.as_deref().unwrap_or(message);
     let position = state.error_base.and_then(|base| error_position::find(&state.error_text, message).map(|p| p + base));
-    send_error_response_at(stream, sqlstate, message, position).await
+    let called = !error_position::is_about_functions(&state.error_text);
+    send_error_response_at(stream, sqlstate, message, position, called).await
 }
 
 /// The code a failure the planning paths report as a syntax error (42601)
@@ -10960,6 +10977,11 @@ where
             Err((code, message)) => return fail_statement(state, stream, code, &message).await,
         },
     };
+    // Which columns it gives one, kept once it has run.
+    let given = match !state.system_catalog && !state.view_internal && crate::core::rql::collations::may_give(database, stmt) {
+        false => None,
+        true => Box::pin(crate::core::rql::collations::given(database, stmt)).await,
+    };
     let stmt = with_collations.as_deref().unwrap_or(stmt);
     // `CREATE ANALYTICS TABLE` is the CREATE TABLE it stands for from here
     // on (`rql::analytics`).
@@ -11340,6 +11362,13 @@ where
                 stream.flush().await?;
             }
         }
+    }
+    if let Some(given) = &given
+        && result.is_ok()
+        && !state.statement_failed
+        && let Err(e) = Box::pin(crate::core::rql::collations::note(database, given, state.current_tx())).await
+    {
+        log::warn!("the collations of a table's columns were not kept by name: {e}");
     }
     // A branch records the schema changes it makes, for a merge to replay
     // (`branch::note_ddl`). Inside a block, kept until the block commits.
@@ -13799,6 +13828,10 @@ where
     } else {
         privilege_statements::about_to_create(database, state, stmt).await
     };
+    let ungranted = match privilege_statements::may_ungrant(database, stmt) {
+        true => Box::pin(privilege_statements::ungranted_by(database, state, stmt)).await,
+        false => Vec::new(),
+    };
     let scope = crate::core::rql::sequence::session::Scope {
         database: database.id,
         values: state.sequence_values.clone(),
@@ -13839,6 +13872,12 @@ where
         && !state.statement_failed
         && let Some(ddl) = crate::core::rql::views::table_ddl(temp_named.as_deref().unwrap_or(stmt))
     {
+        // (Before the grants on a renamed column take its new name.)
+        if !ungranted.is_empty()
+            && let Err(e) = Box::pin(crate::core::rql::privileges::forget_grants(database, &ungranted, state.current_tx())).await
+        {
+            log::error!("the grants on the columns that `{stmt}` dropped were not removed: {e}");
+        }
         // The policies that name a renamed column follow it. A temporary
         // table has none, and hides the table of its name. Before
         // the hooks below, which drop an index over a column that is gone.
@@ -15056,7 +15095,13 @@ where
                 // Through the rewrites again: the derived tables are new text.
                 match rewrite_statement_text(database, &text) {
                     Ok(again) => {
-                        expanded_views = again.into_owned();
+                        // What a view keeps of a `character(n)`, now that its
+                        // query is here. (A temporary table has its own name.)
+                        let shown = match new_text {
+                            true => None,
+                            false => crate::core::rql::char_blanks::rewrite_in(database, &again, &|_| None),
+                        };
+                        expanded_views = shown.unwrap_or_else(|| again.into_owned());
                         expanded_views.as_str()
                     }
                     Err((code, message)) => {
@@ -17406,7 +17451,7 @@ where
                 match CellDecodeError::of(&e) {
                     Some(bad) => {
                         let message = bad.to_string();
-                        fail_statement(state, stream, "XX001", &message).await?;
+                        fail_statement(state, stream, bad.sqlstate(), &message).await?;
                     }
                     None => match cursors::refused(&e) {
                         Some((code, message)) => fail_statement(state, stream, code, &message).await?,
@@ -17831,7 +17876,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // as XX000. The vaults' own codes are here too (an unknown key 42704, an
     // existing one 42710, a bad argument 22023, …), which matched no phrase.
     for code in [
-        "RDB02", "RDB03", "57P03", "0A000", "22003", "42501", "XX000", "55000", "XX001", "42601", "42704", "42P01",
+        "RDB02", "RDB03", "57P03", "3F000", "0A000", "22003", "42501", "XX000", "55000", "XX001", "42601", "42704", "42P01",
         "42710", "22023", "22021", "42809", "42602", "58030", "22007", "22001", "25001", "08007", "25006",
         "53100", "3D000", "08P01", "21000", "22008", "22012", "22014", "22P02", "23502", "23503", "23505", "23514",
         "25P01", "28000", "2BP01", "40001", "42702", "42703", "42803", "42804", "42883", "42939", "42P10", "42P17",
@@ -18050,6 +18095,8 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // The everyday functions' own errors (`rql::pg_functions`), with
     // PostgreSQL's codes. Early: they quote the argument text.
     if has("step size cannot equal zero")
+        || has("step size cannot be infinite")
+        || has("interval time zone")
         || has("field position must not be zero")
         || has("unrecognized encoding:")
         || has("invalid hexadecimal")
@@ -18109,6 +18156,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         || has("array subscript out of range")
         || has("source array too small")
         || has("array slice subscript must provide both boundaries")
+        || m.starts_with("slice dimension (")
         || has("upper bound cannot be less than lower bound")
     {
         return "2202E";
@@ -18131,11 +18179,14 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if has(" exceeds the maximum allowed (") {
         return "54000";
     }
-    if has("cannot accumulate null arrays") {
+    if has("cannot accumulate null arrays") || has("foreach expression must not be null") {
         return "22004";
     }
     if has("argument must be empty or one-dimensional array") {
         return "22000";
+    }
+    if has("foreach expression must yield an array") {
+        return "42804";
     }
     // A RANGE offset over a type with no distance (PostgreSQL's 42883).
     if has("range with offset preceding/following is not supported for column type") {
@@ -18470,7 +18521,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         "42P17"
     } else if has("missing from-clause entry for table") {
         "42P01"
-    } else if (has("unknown type") && has("in a cast")) || (has_raw("type \"") && has("\" does not exist")) {
+    } else if (has("unknown type") && has("in a cast")) || (has_raw("type \"") && has("type ") && has(" does not exist")) {
         // `x::nosuchtype`: undefined_object, as PostgreSQL's "type … does
         // not exist".
         "42704"
@@ -18514,6 +18565,9 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     } else if has("date/time field value out of range") || has("timestamp out of range")
         || has("cannot subtract infinite dates")
         || has("interval out of range")
+        || has("infinite interval to time")
+        || has("infinite interval from time")
+        || has("cannot be binned into infinite intervals")
     {
         // Before the generic "out of range": a date/time field is 22008,
         // and so is a timestamp past PostgreSQL's range.
@@ -23027,7 +23081,7 @@ fn encode_result_cell(
         let column = col_meta.get(i).map(|(name, _)| name.as_str()).unwrap_or("?");
         return Err(io::Error::new(io::ErrorKind::InvalidData, CellDecodeError(format!(
             "a stored jsonb value of column \"{column}\" could not be decoded: the value is damaged"
-        ))));
+        ), "XX001")));
     }
     let len: i32 = if present {
         (frame.len() - len_at - 4).try_into().unwrap_or(i32::MAX)
@@ -23079,15 +23133,38 @@ fn write_as_told(
     };
     if format_of(result_formats, i) != 1 {
         if crate::core::rql::wire_types::unsigned_text(oid) {
-            crate::core::rql::wire_types::write_oid_text(frame, at);
+            crate::core::rql::wire_types::write_oid_text(oid, frame, at).map_err(unsent)?;
         }
         return Ok(());
     }
-    if crate::core::rql::wire_types::write_as(oid, frame, at) {
-        return Ok(());
-    }
-    let message = format!("a value of column {} is out of range for type oid", i + 1);
-    Err(io::Error::new(io::ErrorKind::InvalidData, CellDecodeError(message)))
+    crate::core::rql::wire_types::write_as(oid, frame, at, &relation_shown).map_err(unsent)
+}
+
+fn unsent((code, message): crate::core::rql::wire_types::Unsent) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, CellDecodeError(message, code))
+}
+
+/// The oid of the relation `regclass` printed as `name`, for its binary form.
+fn relation_shown(name: &str) -> Option<u32> {
+    use crate::core::rql::catalog_model;
+    let name = crate::core::rql::reg_casts::relation_name(name)?;
+    let database = DESCRIBED.try_with(|d| d.database.clone()).ok()?;
+    let relation = catalog_model::catalogue_relation_oid(&name).is_some()
+        || database.schema_view(&name).is_some()
+        || database.is_partitioned(&name)
+        || database.views.contains(&name)
+        || crate::core::rql::sequence::explicit(database.id, &name).is_some()
+        || crate::core::rql::sequence_catalog::owned_sequences(&database).iter().any(|(sequence, _, _)| *sequence == name);
+    let oid = if relation {
+        catalog_model::regclass_oid(&name)
+    } else {
+        // An index of one table, or a name that is not told here.
+        let mut of = database.relation_names().into_iter().filter(|table| {
+            catalog_model::table_parts(&database, table).is_some_and(|(_, indexes, _)| indexes.iter().any(|i| i.name == name))
+        });
+        catalog_model::index_oid(&of.next()?, &name)
+    };
+    u32::try_from(oid).ok()
 }
 
 /// Whether `sql` may give its columns `fields` types past the engine's own
@@ -23123,7 +23200,7 @@ fn integer_as(db_type: &DbType, data: &[u8]) -> Option<smallvec::SmallVec<[u8; 8
 /// sender returns, so the statement fails with XX001 (`data_corrupted`)
 /// rather than the connection, and rather than the value going out as NULL.
 #[derive(Debug)]
-pub(crate) struct CellDecodeError(String);
+pub(crate) struct CellDecodeError(String, &'static str);
 
 impl std::fmt::Display for CellDecodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -23137,6 +23214,12 @@ impl CellDecodeError {
     /// The decode failure inside a sender's error, if that is what it is.
     pub(crate) fn of(e: &io::Error) -> Option<&CellDecodeError> {
         e.get_ref().and_then(|inner| inner.downcast_ref::<CellDecodeError>())
+    }
+
+    /// Its SQLSTATE: XX001 for a damaged value, 22003 for one that its type
+    /// does not hold.
+    pub(crate) fn sqlstate(&self) -> &'static str {
+        self.1
     }
 }
 
@@ -24872,12 +24955,19 @@ async fn send_error_response<S>(stream: &mut S, sqlstate: &str, message: &str) -
 where
     S: AsyncWrite + Unpin,
 {
-    send_error_response_at(stream, sqlstate, message, None).await
+    send_error_response_at(stream, sqlstate, message, None, true).await
 }
 
 /// [`send_error_response`] with the statement position the error points at
-/// (the `P` field: 1-based, in characters), as PostgreSQL sends it.
-async fn send_error_response_at<S>(stream: &mut S, sqlstate: &str, message: &str, position: Option<usize>) -> io::Result<()>
+/// (the `P` field: 1-based, in characters), as PostgreSQL sends it. `called`
+/// is `error_position::told`'s.
+async fn send_error_response_at<S>(
+    stream: &mut S,
+    sqlstate: &str,
+    message: &str,
+    position: Option<usize>,
+    called: bool,
+) -> io::Result<()>
 where
     S: AsyncWrite + Unpin,
 {
@@ -24908,6 +24998,13 @@ where
     let message = crate::core::sql_scan::shown_spaces(message);
     let message = field_text(&message);
     let message: &str = &message;
+    // The rest of what it says as fields of their own. (Not of a reply that
+    // another statement reads: it passes the message on whole.)
+    let told = match INTERNAL_RUN.try_with(|_| ()).is_ok() {
+        true => error_position::Told { message, detail: None, hint: None },
+        false => error_position::told(sqlstate, message, called),
+    };
+    let message = told.message;
     // ErrorResponse fields: (type_byte, cstring)..., terminated by 0.
     // Minimal set: Severity (S), SQLSTATE (C), Message (M)
     let mut payload = Vec::new();
@@ -24937,9 +25034,14 @@ where
     payload.push(b'M');
     payload.extend_from_slice(fk.as_ref().map_or(message, |f| f.message).as_bytes());
     payload.push(0);
-    if let Some(detail) = overflow_detail.as_deref().or(denied.map(|(_, detail)| detail)) {
+    if let Some(detail) = overflow_detail.as_deref().or(denied.map(|(_, detail)| detail)).or(told.detail.as_deref()) {
         payload.push(b'D');
         payload.extend_from_slice(detail.as_bytes());
+        payload.push(0);
+    }
+    if let Some(hint) = &told.hint {
+        payload.push(b'H');
+        payload.extend_from_slice(hint.as_bytes());
         payload.push(0);
     }
     if sqlstate == "21000" && message == merge_exec::MERGE_ROW_TWICE {
@@ -25101,11 +25203,11 @@ where
         }
         _ => None,
     };
-    // A column declared `oid` or `name` is held as another type too.
+    // A column declared `oid`, `name` or `"char"` is held as another type too.
     // (Not for a front end, as in `may_have_wire_types`.)
     let own = PROXIED_SESSION.try_with(|_| ()).is_err();
     let declared = |o: &Option<crate::core::rql::catalog_model::ColumnOrigin>| {
-        o.filter(|o| own && matches!(o.type_oid, 19 | 26)).map(|o| (o.type_oid, -1))
+        o.filter(|o| own && matches!(o.type_oid, 18 | 19 | 26)).map(|o| (o.type_oid, -1))
     };
     let told = match &origins {
         Some(origins) if origins.iter().any(|o| declared(o).is_some()) => Some(

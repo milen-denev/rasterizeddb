@@ -675,6 +675,9 @@ fn generate_series(args: &[String], alias: &str) -> Result<Computed, String> {
         if iv.months == 0 && iv.days == 0 && iv.micros == 0 {
             return Err("step size cannot equal zero".to_string());
         }
+        if iv.infinity().is_some() {
+            return Err("step size cannot be infinite".to_string());
+        }
         let forward = iv.months > 0 || (iv.months == 0 && (iv.days > 0 || (iv.days == 0 && iv.micros > 0)));
         let zone = crate::core::session_zone::current();
         let midnight = |v: &Value| -> Result<Value, String> {

@@ -140,6 +140,9 @@ pub enum EvalError {
     /// A timestamp moved past PostgreSQL's range (before 4714 BC): 22008,
     /// not the integer overflow it was reported as.
     TimestampOutOfRange,
+    /// The difference of two instants no interval holds: an infinity less
+    /// itself. 22008.
+    IntervalOutOfRange,
     /// The `WHERE` clause has more comparisons than the compiled boolean
     /// program can index.
     ///
@@ -199,6 +202,7 @@ impl EvalError {
             EvalError::OutOfMemory => crate::core::memory_guard::CANCELLED,
             EvalError::StatementMemory => crate::core::cancel::OVER_BUDGET,
             EvalError::TimestampOutOfRange => "timestamp out of range",
+            EvalError::IntervalOutOfRange => "interval out of range",
             EvalError::ExpressionFailed => "an expression in the WHERE clause could not be evaluated",
             EvalError::InexactNumeric => {
                 "a NUMERIC value with more than 9 decimal places cannot be carried exactly by arithmetic \
@@ -229,6 +233,7 @@ impl EvalError {
             EvalError::OutOfMemory => 16,
             EvalError::TimestampOutOfRange => 17,
             EvalError::StatementMemory => 18,
+            EvalError::IntervalOutOfRange => 19,
         }
     }
 
@@ -252,6 +257,7 @@ impl EvalError {
             16 => Some(EvalError::OutOfMemory),
             17 => Some(EvalError::TimestampOutOfRange),
             18 => Some(EvalError::StatementMemory),
+            19 => Some(EvalError::IntervalOutOfRange),
             _ => None,
         }
     }
@@ -270,6 +276,8 @@ impl EvalError {
             EvalError::InexactNumeric
         } else if lower.contains("timestamp out of range") {
             EvalError::TimestampOutOfRange
+        } else if lower.contains("interval out of range") {
+            EvalError::IntervalOutOfRange
         } else if lower.contains("out of range") || lower.contains("overflow") {
             EvalError::ArithmeticOverflow
         } else {
