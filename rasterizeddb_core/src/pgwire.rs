@@ -9489,6 +9489,18 @@ fn catalog_row(cells: &[CatalogCell]) -> Row {
     }
 }
 
+/// What every statement of a failed block is answered, with 25P02.
+const BLOCK_FAILED: &str = "current transaction is aborted, commands ignored until end of transaction block";
+
+/// Whether `stmt` is one a failed block still answers: those that end it, or
+/// go back to a savepoint (PostgreSQL's `IsTransactionExitStmt`).
+fn leaves_a_failed_block(stmt: &str) -> bool {
+    use crate::core::sql_scan::{after_leading_comments, starts_with_keyword};
+    let text = after_leading_comments(stmt);
+    ["COMMIT", "END", "ROLLBACK", "ABORT"].iter().any(|w| starts_with_keyword(text, w))
+        || (starts_with_keyword(text, "PREPARE") && starts_with_keyword(after_leading_comments(&text["PREPARE".len()..]), "TRANSACTION"))
+}
+
 /// Reports a statement failure and poisons an open transaction block.
 ///
 /// PostgreSQL refuses everything after a failure until the block is closed. The
@@ -10504,6 +10516,11 @@ where
     state.statement_sqlstate = None;
     // What an error's position counts in (`error_position`).
     state.error_text.clear();
+    // Here, before any of the statements answered on their own (`LISTEN`,
+    // `COPY`, `PREPARE`, a schema change): each went on in a failed block.
+    if state.transaction.as_ref().is_some_and(|t| t.failed) && !leaves_a_failed_block(stmt) {
+        return fail_statement(state, stream, "25P02", BLOCK_FAILED).await;
+    }
     if let Some((code, message)) = set_config::too_long(stmt, crate::core::policy_hooks::installed()) {
         return fail_statement(state, stream, code, &message).await;
     }
@@ -12428,14 +12445,7 @@ where
         t.queried = true;
     }
     if state.transaction.as_ref().is_some_and(|t| t.failed) {
-        refuse_message(
-            &mut state.error_in_batch,
-            stream,
-            "25P02",
-            "current transaction is aborted, commands ignored until end of transaction block",
-        )
-        .await?;
-        return Ok(());
+        return fail_statement(state, stream, "25P02", BLOCK_FAILED).await;
     }
     if let Some(lock) = &run.rows.query_row.row_lock
         && state.transaction.as_ref().map_or(state.default_read_only, |t| t.read_only)
@@ -12556,14 +12566,7 @@ where
         t.queried = true;
     }
     if state.transaction.as_ref().is_some_and(|t| t.failed) {
-        refuse_message(
-            &mut state.error_in_batch,
-            stream,
-            "25P02",
-            "current transaction is aborted, commands ignored until end of transaction block",
-        )
-        .await?;
-        return Ok(());
+        return fail_statement(state, stream, "25P02", BLOCK_FAILED).await;
     }
     let (purpose, purpose_kind) = match kind {
         learned_write::Kind::Update => (QueryPurpose::UpdateRow(text), PurposeKind::UpdateRow),
@@ -15330,14 +15333,7 @@ where
     // the block. Letting them through would produce a transaction that commits
     // having skipped the statement that did not work.
     if state.transaction.as_ref().is_some_and(|t| t.failed) {
-        refuse_message(
-            &mut state.error_in_batch,
-            stream,
-            "25P02",
-            "current transaction is aborted, commands ignored until end of transaction block",
-        )
-        .await?;
-        return Ok(());
+        return fail_statement(state, stream, "25P02", BLOCK_FAILED).await;
     }
 
     // A cluster DDL is changing a table this touches (B4.6): retryable.
@@ -19687,13 +19683,7 @@ where
         || strip_keyword(&lower, "release savepoint").is_some()
         || strip_keyword(&lower, "release").is_some();
     if block_aborted && opens_or_changes {
-        refuse_message(
-            &mut state.error_in_batch,
-            stream,
-            "25P02",
-            "current transaction is aborted, commands ignored until end of transaction block",
-        )
-        .await?;
+        fail_statement(state, stream, "25P02", BLOCK_FAILED).await?;
         return Ok(true);
     }
     if let Some((for_session, rest)) = session_modes.or(transaction_modes) {
@@ -19768,13 +19758,7 @@ where
             return Ok(true);
         };
         if block_aborted {
-            refuse_message(
-                &mut state.error_in_batch,
-                stream,
-                "25P02",
-                "current transaction is aborted, commands ignored until end of transaction block",
-            )
-            .await?;
+            fail_statement(state, stream, "25P02", BLOCK_FAILED).await?;
             return Ok(true);
         }
         let in_block = state.transaction.as_ref().map(|t| t.id);
