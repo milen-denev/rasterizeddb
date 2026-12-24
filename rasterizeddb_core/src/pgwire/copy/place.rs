@@ -135,7 +135,7 @@ pub(super) fn of_unread(table: &str, lines: &mut Lines, buf: &[u8], ends: &[usiz
     match copy.format {
         Format::Binary => of_line(table, lines.read + 1, None),
         Format::Text => {
-            let end = memchr::memchr(b'\n', rest).map_or(rest.len(), |at| at + 1);
+            let end = super::text_line_end(rest).map_or(rest.len(), |at| at + 1);
             of_record(table, lines.next(Some(&rest[..end]), copy.format), Some(&rest[..end]))
         }
         // A quote that nothing closes: all that is left is its line.

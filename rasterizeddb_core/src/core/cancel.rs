@@ -330,6 +330,11 @@ impl StatementCancel {
         self
     }
 
+    /// Whether this signal collects notices.
+    pub(crate) fn keeps_notices(&self) -> bool {
+        self.notices.is_some()
+    }
+
     /// Keeps `notice` if this signal collects notices; gives it back if not.
     pub(crate) fn keep_notice(
         &self,

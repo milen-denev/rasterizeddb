@@ -541,7 +541,7 @@ async fn execute_join_with(
         // here would drop rows that the join still needs.
         let set = match &source {
             crate::core::database::Relation::Plain(table) => {
-                let visibility = match table.read_visibility_for(tx) {
+                let visibility = match table.shared_visibility_for(tx) {
                     crate::core::mvcc::Visibility::All => crate::core::mvcc::Visibility::All,
                     // A relation the statement filled itself is read by its
                     // own rule, and its snapshot is not the other tables':
@@ -549,7 +549,7 @@ async fn execute_join_with(
                     // filled, it was empty, and `UPDATE … FROM (SELECT …) x
                     // WHERE … EXISTS (… > x.m)` wrote no row.
                     own if table.is_statement_relation() => own,
-                    own => statement_snapshot.get_or_insert(own).clone(),
+                    own => table.renewed(statement_snapshot.get_or_insert(own).clone()),
                 };
                 let from_keys = match &key_list {
                     Some((column, keys)) if !legacy_rows && scan_limit.is_none() => {
@@ -622,7 +622,7 @@ async fn execute_join_with(
             // nothing.
             crate::core::database::Relation::Partitioned(pt) => {
                 let visibility =
-                    statement_snapshot.get_or_insert_with(|| pt.read_visibility_for(tx)).clone();
+                    pt.renewed(statement_snapshot.get_or_insert_with(|| pt.shared_visibility_for(tx)).clone());
                 if let Some(fold) = fact.as_ref().filter(|f| f.fact == index) {
                     match Box::pin(fold_fact(fold, &source, &relation.predicate, query_fetch.clone(), visibility.clone(), tx, true)).await {
                         Ok(groups) => fact_groups = groups,
@@ -17330,6 +17330,18 @@ fn special_create(
     Ok((QueryPurpose::CreateTable(split.create_sql), Some((split.kind, policy, written))))
 }
 
+/// Has the block of `tx`, when it keeps its snapshot, read `table` as it is
+/// now (`TransactionManager::renew`): `tx`, which holds it in ACCESS EXCLUSIVE,
+/// has emptied it or written every row again.
+fn read_anew(database: &Arc<Database>, table: &str, tx: TxId) {
+    let Some(relation) = database.relation(table) else { return };
+    database.transactions.renew(tx, &relation.schema().name);
+    // (What the block has read by its snapshot is not to answer it again.)
+    if let crate::core::database::Relation::Plain(table) = &relation {
+        table.invalidate_query_caches();
+    }
+}
+
 /// `TRUNCATE` (`rql::truncate`): every named table's rows deleted, as one
 /// statement of transaction `tx`, under ACCESS EXCLUSIVE on each.
 ///
@@ -17436,6 +17448,10 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
             return ddl_error(&e);
         }
     }
+    // Every row there is goes, those committed since the snapshot of a
+    // REPEATABLE READ block too, and none that others have deleted since is
+    // in the way: nobody else changes the tables now.
+    let _of_every_row = database.transactions.unpinned(tx);
     // Referencing tables first: a parent's rows go only once nothing in the
     // statement still points at them. A cycle (a table referencing itself,
     // or two referencing each other) is broken where the walk meets it.
@@ -17481,6 +17497,9 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
         if response.first() == Some(&3) {
             return response;
         }
+    }
+    for table in &order {
+        read_anew(database, table, tx);
     }
     if statement.restart_identity {
         settle_restarts(database);
@@ -20995,6 +21014,16 @@ async fn declare_calls(
         let kept = kept.chain(create_table.checks.iter().map(|c| &c.expression));
         for expression in kept.chain(create_table.generated.iter().map(|g| &g.expression)) {
             known_functions(database, &columns, expression)?;
+        }
+        let table = &create_table.table_name;
+        let calls = create_table.checks.iter().map(|c| &c.written).chain(create_table.generated.iter().map(|g| &g.written));
+        for written in calls {
+            repeated::members_call(database, table, written.as_deref(), tx)?;
+        }
+        for default in create_table.defaults.iter().filter(|d| d.identity.is_none()) {
+            if let Some(column) = create_table.columns.iter().find(|c| c.name.eq_ignore_ascii_case(&default.column)) {
+                repeated::members_default(database, table, &default.expression, default.written.as_deref(), &column.data_type, tx)?;
+            }
         }
     }
     for default in create_table.defaults.iter().filter(|d| d.identity.is_none()) {
@@ -26479,6 +26508,22 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
     if let Some(done) = Box::pin(repeated::in_a_block(database, sql, &plans, tx)).await {
         return done;
     }
+    // Several changes are one statement whoever sends it: an embedded or a
+    // native caller has no block that would undo the first when a later one
+    // fails. (A dropped column takes what is computed from it with it.)
+    #[cfg(any(feature = "columnar", feature = "sharding_raft"))]
+    {
+        let more = |plan: &lexer_alter::AlterTable| {
+            matches!(&plan.action, lexer_alter::AlterAction::DropColumn { name, .. }
+                if database.schema_view(&plan.table_name).is_some_and(|v| !generated_over(v.schema(), name).is_empty()))
+        };
+        if (plans.iter().filter(|(_, inline)| !inline).count() > 1 || plans.iter().any(|(plan, _)| more(plan)))
+            && DROPPING_COMPANION.try_with(|_| ()).is_err()
+            && let Some(done) = Box::pin(repeated::steps_in_a_block(database, sql, tx)).await
+        {
+            return done;
+        }
+    }
 
     // Retyping a column with a nondeterministic collation to a type with
     // none (SQL Server's `ALTER COLUMN c tinyint`, Keycloak 21.1.0): every
@@ -26595,6 +26640,7 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
                     "ALTER TABLE IF EXISTS {}: relation absent, nothing to do",
                     first.table_name
                 );
+                crate::core::notice::skipped("00000", format_args!("relation \"{}\" does not exist", first.table_name));
                 return ddl_ok(0);
             }
         }
@@ -26673,8 +26719,9 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
             // A constraint written on a column failed — a DEFAULT the rows
             // share breaks UNIQUE, has no parent, fails the CHECK. Every
             // column this statement added goes, and its constraints with it:
-            // in PostgreSQL the statement changes nothing. Other actions'
-            // failures keep what earlier actions did, as DDL here always has.
+            // in PostgreSQL the statement changes nothing. (What other
+            // actions did before one that failed is undone by the block they
+            // run in, `repeated::steps_in_a_block`.)
             if inline {
                 for (table_name, name) in added.drain(..).rev() {
                     let undo = lexer_alter::AlterTable {
@@ -26911,6 +26958,19 @@ async fn retype_array(
     Ok(())
 }
 
+/// Whether a time column's values of the declared precision `had` may be
+/// others in `wanted`: fewer digits, or other interval fields.
+fn rounds_times(had: Option<crate::core::rql::type_modifier::TextTypmod>, wanted: Option<crate::core::rql::type_modifier::TextTypmod>) -> bool {
+    use crate::core::rql::type_modifier::{INTERVAL_FIELDS_SHIFT, PRECISION_DIGITS, TextTypmod};
+    match (had, wanted) {
+        (_, None) => false,
+        (Some(TextTypmod::Precision(h)), Some(TextTypmod::Precision(w))) => {
+            w & PRECISION_DIGITS < h & PRECISION_DIGITS || w >> INTERVAL_FIELDS_SHIFT != h >> INTERVAL_FIELDS_SHIFT
+        }
+        _ => true,
+    }
+}
+
 /// What `ALTER COLUMN column TYPE declared` changes about a text column's
 /// declared length (`type_modifier::TextTypmod`), which shares text's
 /// storage: the marker records to write, after the stored values have been
@@ -26950,16 +27010,7 @@ async fn text_type_change(
         if wanted == had {
             return Ok(Vec::new());
         }
-        let narrower = match (had, wanted) {
-            (_, None) => false,
-            // Fewer digits, or other interval fields, change stored values.
-            (Some(TextTypmod::Precision(h)), Some(TextTypmod::Precision(w))) => {
-                use type_modifier::{INTERVAL_FIELDS_SHIFT, PRECISION_DIGITS};
-                w & PRECISION_DIGITS < h & PRECISION_DIGITS || w >> INTERVAL_FIELDS_SHIFT != h >> INTERVAL_FIELDS_SHIFT
-            }
-            _ => true,
-        };
-        if row_count > 0 && narrower {
+        if row_count > 0 && rounds_times(had, wanted) {
             let column = format!("\"{}\"", field.name.replace('"', "\"\""));
             let sql = format!("UPDATE {table_name} SET {column} = CAST({column} AS {})", declared.trim());
             let purpose = recognize_query_purpose(&sql)
@@ -28088,6 +28139,7 @@ async fn add_check_constraint(
     }
     if !repeated::applies_an_entry(database, tx)
         && let Err(e) = known_functions(database, &field_kinds(&schema.fields), &expression)
+            .and_then(|()| repeated::members_call(database, table_name, written.as_deref(), tx))
     {
         return ddl_error(&e);
     }
@@ -28203,9 +28255,11 @@ async fn rows_keep_check(
         return Ok(());
     }
     let what = format!("check constraint \"{name}\"");
-    let (text, _asked) = asked::for_rows(database, table_name, &what, asks, false, tx).await?.unwrap_or_else(|| (expression.to_string(), Vec::new()));
+    let (text, given) = asked::for_rows(database, table_name, &what, asks, false, tx).await?.unwrap_or_else(|| (expression.to_string(), Vec::new()));
     let text = asked::in_this_session(database, &what, text, tx)?;
-    existing_rows_keep_check(database, table_name, schema, name, &text, tx).await
+    let kept = existing_rows_keep_check(database, table_name, schema, name, &text, tx).await;
+    // What its function raised for a row is said as the function said it.
+    kept.map_err(|e| given.iter().find_map(|kept| kept.raised(&e)).unwrap_or(e))
 }
 
 /// Tests the rows stored in `table_name` against a check, for `ADD CHECK`
@@ -28814,7 +28868,100 @@ fn mark_layout(
     }
 }
 
+/// Whether PostgreSQL writes every row of `schema`'s table again for `action`,
+/// so that a block that keeps its snapshot reads all rows there are from then
+/// on. What only the catalogue takes (a longer `varchar`, a constant
+/// `DEFAULT`) leaves the block its snapshot.
+fn writes_every_row(database: &Database, schema: &crate::core::row::schema::TableSchema, action: &crate::core::rql::lexer_alter::AlterAction) -> bool {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::lexer_alter::AlterAction;
+    use crate::core::rql::type_modifier::{self, TextTypmod};
+    let field_of = |name: &str| schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name));
+    match action {
+        AlterAction::AddColumn { name, default, generated, .. } => {
+            field_of(name).is_none() && (generated.is_some() || default.as_deref().is_some_and(|e| repeated::differs_by_row(database, e)))
+        }
+        AlterAction::SetAccessMethod { kind } => schema.special != *kind,
+        AlterAction::AlterColumn { name, detail } => {
+            let detail = detail.trim_start();
+            if set_expression::clause(detail).is_some() {
+                return true;
+            }
+            let Some(field) = field_of(name).filter(|_| crate::core::sql_scan::starts_with_keyword(detail, "TYPE")) else {
+                return false;
+            };
+            let declared = &detail["TYPE".len()..];
+            let using = crate::core::rql::join::find_keyword(declared, "USING", 0);
+            if using.is_some_and(|at| !using_is_the_column(declared[at + "USING".len()..].trim(), &field.name)) {
+                return true;
+            }
+            let declared = &declared[..using.unwrap_or(declared.len())];
+            let declared = declared[..crate::core::rql::join::find_keyword(declared, "COLLATE", 0).unwrap_or(declared.len())].trim();
+            let words: Vec<&str> = declared.split_whitespace().collect();
+            let Ok((to, _)) = crate::core::rql::lexer_alter::parse_column_type(&words) else { return true };
+            let from = field.literal_type();
+            let stamps = |t: &DbType| matches!(t, DbType::DATETIME | DbType::TIMESTAMP);
+            if to != from && !(stamps(&to) && stamps(&from) && crate::core::session_zone::current().is_utc()) {
+                return true;
+            }
+            match to {
+                // (Their values are rounded by an UPDATE.)
+                DbType::DATETIME | DbType::TIMESTAMP | DbType::TIME | DbType::TIMETZ | DbType::INTERVAL => {
+                    let to = type_modifier::parse_time_precision(declared).and_then(Result::ok);
+                    to != field.text_typmod() && rounds_times(field.text_typmod(), to)
+                }
+                DbType::STRING => {
+                    let to = type_modifier::parse_text_typmod(declared)
+                        .and_then(Result::ok)
+                        .or_else(|| type_modifier::parse_catalogue_type(declared));
+                    match (field.text_typmod(), to) {
+                        (a, b) if a == b => type_modifier::is_legacy_bpchar(&field.name, &schema.type_modifiers),
+                        // (`Precision`: a `name` or a `"char"`.)
+                        (Some(TextTypmod::Bpchar(_) | TextTypmod::Precision(_)), _) | (_, Some(TextTypmod::Bpchar(_))) => true,
+                        (_, None | Some(TextTypmod::Varchar(0))) => false,
+                        (Some(TextTypmod::Varchar(had)), Some(TextTypmod::Varchar(now))) => had == 0 || now < had,
+                        _ => true,
+                    }
+                }
+                DbType::DECIMAL => {
+                    let had = schema.type_modifiers.iter().find(|m| !m.is_deleted && m.column.eq_ignore_ascii_case(&field.name));
+                    match (had, type_modifier::parse_numeric_modifier(declared).and_then(Result::ok)) {
+                        (_, None) => false,
+                        (Some(had), Some((precision, scale))) => scale != had.scale || precision < had.precision,
+                        (None, Some(_)) => true,
+                    }
+                }
+                DbType::ARRAY => type_modifier::parse_array_element(declared) != field.text_typmod().filter(|t| matches!(t, TextTypmod::Element(_))),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// [`alter_table_action`], and what a block that keeps its snapshot reads of
+/// the table afterwards.
 async fn execute_alter_table_action(
+    plan: crate::core::rql::lexer_alter::AlterTable,
+    database: &Arc<Database>,
+    tx: TxId,
+) -> Vec<u8> {
+    let anew = match database.transactions.kept_snapshot(tx) {
+        Some(_) => database.relation(&plan.table_name).is_some_and(|r| writes_every_row(database, r.schema(), &plan.action)),
+        None => false,
+    };
+    if !anew {
+        return Box::pin(alter_table_action(plan, database, tx)).await;
+    }
+    let table = plan.table_name.clone();
+    let response = Box::pin(alter_table_action(plan, database, tx)).await;
+    if response.first() != Some(&3) {
+        read_anew(database, &table, tx);
+    }
+    response
+}
+
+async fn alter_table_action(
     plan: crate::core::rql::lexer_alter::AlterTable,
     database: &Arc<Database>,
     tx: TxId,
@@ -29256,7 +29403,7 @@ async fn execute_alter_table_action(
                 let message = format!("column \"{name}\" of relation \"{}\" already exists", plan.table_name);
                 return if if_not_exists {
                     if !companion {
-                        crate::core::notice::push("NOTICE", "42701", format!("{message}, skipping"));
+                        crate::core::notice::skipped("42701", format_args!("{message}"));
                     }
                     ddl_ok(0)
                 } else {
@@ -29282,6 +29429,13 @@ async fn execute_alter_table_action(
                     if let Some(message) = refusal {
                         return ddl_error(&message);
                     }
+                }
+                let known = match default.is_some() {
+                    true => repeated::members_default(database, &plan.table_name, kept, default_written.as_deref(), &db_type, tx),
+                    false => repeated::members_call(database, &plan.table_name, generated_written.as_deref(), tx),
+                };
+                if let Err(e) = known {
+                    return ddl_error(&e);
                 }
             }
             if let Some(expression) = default.as_deref() {
@@ -29847,6 +30001,15 @@ async fn execute_alter_table_action(
                 }
                 _ => {
                     return if if_exists {
+                        // (A name in quotes that only another case has is
+                        // marked: `exact_names::without_absent`.)
+                        let written = name.trim_end_matches('\u{1f}');
+                        if !nullable::is_hidden(written) && DROPPING_COMPANION.try_with(|_| ()).is_err() {
+                            crate::core::notice::skipped(
+                                "00000",
+                                format_args!("column \"{written}\" of relation \"{}\" does not exist", plan.table_name),
+                            );
+                        }
                         ddl_ok(0)
                     } else {
                         ddl_error(&format!("column '{}' does not exist", name))
@@ -30049,6 +30212,7 @@ async fn execute_alter_table_action(
                     plan.table_name, to, e
                 ));
             }
+            database.transactions.renewed_renamed(tx, &plan.table_name, &to);
             // SERIAL floor marks are by table name: the new name's are a
             // dropped table's, whose rows are not this table's, and the old
             // name's would let a table created under it skip its seed.
@@ -30146,6 +30310,10 @@ async fn execute_alter_table_action(
                     };
                     if quoted && !names().any(|n| n == name) && names().any(|n| n.eq_ignore_ascii_case(name)) {
                         if if_exists {
+                            crate::core::notice::skipped(
+                                "00000",
+                                format_args!("constraint \"{name}\" of relation \"{}\" does not exist", plan.table_name),
+                            );
                             return ddl_ok(0);
                         }
                         return ddl_error(&format!(
@@ -30302,6 +30470,12 @@ async fn execute_alter_table_action(
                         "ALTER TABLE {}: no stored constraint matched ({}); IF EXISTS makes that a no-op",
                         plan.table_name, description
                     );
+                    if let Some(name) = &dropped {
+                        crate::core::notice::skipped(
+                            "00000",
+                            format_args!("constraint \"{name}\" of relation \"{}\" does not exist", plan.table_name),
+                        );
+                    }
                     return ddl_ok(0);
                 }
                 return ddl_error(&format!(
@@ -30335,6 +30509,7 @@ async fn execute_alter_table_action(
                     "Constraint '{}' already exists on '{}'; IF NOT EXISTS makes that success",
                     name, plan.table_name
                 );
+                crate::core::notice::skipped("42P07", format_args!("relation \"{name}\" already exists"));
                 return ddl_ok(0);
             }
             let keyword = |word: &str| crate::core::rql::join::find_keyword(&description, word, 0).is_some();
@@ -30409,6 +30584,7 @@ async fn execute_alter_table_action(
                                  that success",
                                 key.name, plan.table_name
                             );
+                            crate::core::notice::skipped("42P07", format_args!("relation \"{}\" already exists", key.name));
                             return ddl_ok(0);
                         }
                         return ddl_error(&format!(
@@ -30560,6 +30736,11 @@ async fn execute_alter_table_action(
                 }
                 if let Err(e) =
                     crate::core::rql::table_defaults::validate(database, &stored, written.as_deref(), &field.db_type, own_scale)
+                {
+                    return ddl_error(&e);
+                }
+                if let Err(e) =
+                    repeated::members_default(database, &plan.table_name, &stored, written.as_deref(), &field.db_type, tx)
                 {
                     return ddl_error(&e);
                 }
@@ -31632,6 +31813,7 @@ async fn execute_create_path_index(sql: &str, database: &Arc<Database>) -> Vec<u
         .any(|i| i.name.eq_ignore_ascii_case(&statement.name))
     {
         return if statement.if_not_exists {
+            crate::core::notice::skipped("42P07", format_args!("relation \"{}\" already exists", statement.name));
             ddl_ok(0)
         } else {
             ddl_error(&format!(
@@ -31766,6 +31948,7 @@ async fn execute_create_index(sql: &str, database: &Arc<Database>) -> Vec<u8> {
 
     if index_name_taken(database, &name).is_some() {
         return if statement.if_not_exists {
+            crate::core::notice::skipped("42P07", format_args!("relation \"{name}\" already exists"));
             ddl_ok(0)
         } else {
             ddl_error(&format!("relation \"{}\" already exists", name))
@@ -31978,6 +32161,9 @@ async fn execute_drop_path_index(sql: &str, database: &Arc<Database>) -> Vec<u8>
         }
         // Not an error when the index is one this engine never stored: an
         // ordinary index is a no-op here, so dropping it is one too.
+        if if_exists && !name.starts_with("rdb_search") {
+            crate::core::notice::skipped("00000", format_args!("index \"{name}\" does not exist"));
+        }
         return ddl_ok(0);
     };
 

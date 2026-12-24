@@ -43,6 +43,11 @@ const SCHEMA_ONLY: &[&str] = &[
     // The statement snapshot over `visibility_for`, and the cache counters:
     // all on `Table`, none on its data.
     "read_visibility_for",
+    "shared_visibility_for",
+    // What a block that emptied the table reads it by, asked of the
+    // transactions; and the caches' own counter.
+    "renewed",
+    "invalidate_query_caches",
     // The snapshot a write's statement read under (`statement_snapshot::
     // kept`): on `Table`, none on its data.
     "statement_visibility",

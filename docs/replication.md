@@ -784,3 +784,13 @@ its catalogues exist first (tools/compat).
 
 `last-writer-wins` resolves per table, not per row (§5.1). Row-level resolution
 would need a per-row commit stamp, which the storage format does not carry.
+
+### 9.7 Nodes of different releases
+
+A node runs each statement again, so it has to know it. A node does not ask
+what release its peers run. Bring every node to 1.2.10 before you use what is
+new in it: a `DEFAULT` that names the session, is a condition (`(1 = 1)`) or is
+a number outside the range of its column; a `CHECK`, a `DEFAULT` or a generated
+column that calls a function which reads a table; `SET EXPRESSION`; an `UPDATE`
+of a column-only table. A 1.2.9 node refuses such a statement, and with the
+`abort` policy the stream stops there until the node is upgraded.

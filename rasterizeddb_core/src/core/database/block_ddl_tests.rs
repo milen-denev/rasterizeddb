@@ -78,6 +78,46 @@ async fn a_crash_before_commit_undoes_the_blocks_ddl() {
     shut(db, dir.path());
 }
 
+/// An entry of a Raft group that is one change: a crash before its applied
+/// index leaves the table as the entry finds it when it is applied again.
+#[cfg(feature = "sharding_raft")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_undoes_an_entrys_only_change() {
+    use crate::core::mvcc::owner;
+    for (sql, copied) in [
+        ("ALTER TABLE t RENAME COLUMN name TO other", 0),
+        ("ALTER TABLE t ALTER COLUMN name SET DEFAULT 'x'", 0),
+        ("ALTER TABLE t ADD CONSTRAINT longer CHECK (length(name) > 0)", 0),
+        ("ALTER TABLE t ADD CONSTRAINT once UNIQUE (name)", 0),
+        ("ALTER TABLE t ADD COLUMN extra INT", 1),
+        ("CREATE TABLE fresh (id INT PRIMARY KEY)", 0),
+    ] {
+        let dir = tempfile::tempdir().expect("dir");
+        let db = Arc::new(open(dir.path()).await);
+        exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, name TEXT)").await.expect("create");
+        exec(&db, "INSERT INTO t (id, name) VALUES (1, 'a'), (2, 'b')").await.expect("insert");
+        let root = db.transactions.begin();
+        let db2 = db.clone();
+        owner::under(&db.transactions, root, owner::OwnerKind::Block, async move {
+            assert!(db2.block_ddl_prepare_alone(root, sql).await.expect("prepare"), "{sql}");
+            let purpose = crate::core::rql::lexer_s1::recognize_query_purpose(sql).expect("parse");
+            let out = crate::core::rql::executor::execute_in_txn(purpose, db2.clone(), root).await;
+            assert_ne!(out.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&out[1..]));
+        })
+        .await;
+        // The rows are copied only for a change that may write them.
+        assert_eq!(usize::from(db.block_holds_rows("t")), copied, "{sql}");
+        shut(db, dir.path());
+
+        let db = Arc::new(open(dir.path()).await);
+        assert_eq!(columns(&db, "t"), vec!["id".to_string(), "name".to_string()], "{sql}");
+        assert_eq!(ids(&db, "t").await, 2, "{sql}");
+        assert!(db.relation("fresh").is_none(), "{sql}");
+        exec(&db, sql).await.unwrap_or_else(|e| panic!("a second time: {e}"));
+        shut(db, dir.path());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_crash_after_a_recorded_commit_keeps_the_blocks_ddl() {
     let dir = tempfile::tempdir().expect("dir");

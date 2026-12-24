@@ -452,6 +452,31 @@ pub(crate) fn targets(database: &Database, sql: &str) -> Option<(Vec<(String, Fi
     }
 }
 
+/// Whether every change of the `ALTER TABLE` `sql` is one of the schema files
+/// alone. In doubt, no. `rows`: no table it names is column-only, whose
+/// layout may be marked with more of them.
+///
+/// Indexes and keys are made of the rows when the table is opened: what is
+/// declared of them is in the schema files too. (A primary key also takes a
+/// column's place for NULL.)
+fn declares_alone(sql: &str, rows: bool) -> bool {
+    use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
+    let declares = |action: &AlterAction| match action {
+        AlterAction::SetDefault { .. } | AlterAction::RenameColumn { .. } | AlterAction::NoOp { .. } => true,
+        AlterAction::ConstraintClause { drop: true, .. }
+        | AlterAction::ValidateConstraint { .. }
+        | AlterAction::RenameConstraint { .. }
+        | AlterAction::RenameIndex { .. }
+        | AlterAction::SetRowCompression { .. } => rows,
+        AlterAction::ConstraintClause { drop: false, description } => {
+            rows && !crate::core::sql_scan::contains_ignore_ascii_case(description, b"PRIMARY")
+        }
+        _ => false,
+    };
+    crate::core::sql_scan::starts_with_keyword(sql.trim_start(), "ALTER")
+        && parse_alter_table_actions(sql).is_ok_and(|plans| !plans.is_empty() && plans.iter().all(|p| declares(&p.action)))
+}
+
 impl Database {
     /// Whether `table` is one a block can hold aside and put back: a plain
     /// table on any backend (a key/value store's objects are copied through
@@ -532,6 +557,18 @@ impl Database {
     /// the statement is not one phase 1 makes transactional (it then runs as
     /// before); `Ok(true)` when it is, and the block must keep its lock.
     pub(crate) async fn block_ddl_prepare(&self, root: TxId, sql: &str) -> Result<bool, String> {
+        self.ddl_prepare(root, sql, false).await
+    }
+
+    /// [`Self::block_ddl_prepare`] for a statement that is all its block has:
+    /// of one that writes nothing but the schema ([`declares_alone`]) no row
+    /// file is copied.
+    #[cfg(feature = "sharding_raft")]
+    pub(crate) async fn block_ddl_prepare_alone(&self, root: TxId, sql: &str) -> Result<bool, String> {
+        self.ddl_prepare(root, sql, true).await
+    }
+
+    async fn ddl_prepare(&self, root: TxId, sql: &str, alone: bool) -> Result<bool, String> {
         let plain = crate::core::sql_scan::plain_schema_change(sql);
         let sql = plain.as_deref().unwrap_or(sql);
         // Folded as PostgreSQL folds a name (bare is lower case): an
@@ -544,9 +581,12 @@ impl Database {
         if let Some((from, to)) = rename_target(sql) {
             return self.block_rename_prepare(root, &from, &to).await;
         }
-        let Some((existing, created)) = targets(self, sql) else {
+        let Some((mut existing, created)) = targets(self, sql) else {
             return Ok(false);
         };
+        if alone && declares_alone(sql, !existing.iter().any(|(t, _)| self.schema_view(t).is_some_and(|v| v.schema().special.is_column_only()))) {
+            existing.iter_mut().for_each(|(_, set)| *set = FileSet::Schema);
+        }
         if existing.is_empty() && created.is_empty() {
             return Ok(true);
         }

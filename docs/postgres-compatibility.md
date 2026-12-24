@@ -236,6 +236,8 @@ are `bigint` and `text`, so:
   kept as `text[]` (of a `varchar`, a `name`, a range) are not told apart;
 - a session's temporary tables are listed by the catalogues and by
   `information_schema` to that session alone, in the schema `pg_temp_3`;
+  `CREATE TABLE pg_temp.t` makes one too, and a view or a sequence there is
+  refused (0A000), as `CREATE TEMP VIEW` is;
 - a cursor's `FETCH` is described as `bigint` and `text`, as are a function's
   results; an enum is `text`, below.
 
@@ -1189,8 +1191,10 @@ What is refused with 0A000:
 - an `UPDATE` of several rows by an embedded program that runs without a
   session. Name one row by its key, or use a connection.
 
-A function is called even where PostgreSQL would not come to it, as in the
-second half of `a IS NULL OR f(a) > 0`: one that fails there fails the write.
+A function that `AND`, `OR`, `CASE` or `COALESCE` passes over, as in the second
+half of `a IS NULL OR f(a) > 0`, is not called for a row being written. Where
+an `ALTER TABLE` asks for the rows that are there, it may be called; an error
+it raises counts only where a row comes to it.
 
 #### Regular expressions in a CHECK
 
@@ -1875,6 +1879,12 @@ where it is not known: for a constraint that a partition's row breaks, and for
 what a trigger raises. Through the gateway, a `COPY` into a sharded table counts
 the lines each shard got. `HEADER MATCH` checks the names in the first line.
 
+In the text format a line feed behind a backslash is one of the value, and a
+`\.` that is not alone on its line is refused (22P04). In a CSV file a line of
+`\.` is a value, as in PostgreSQL 18, unless it is the last line: older versions
+of `psql` end the data with it. A file may end its lines in more than one way,
+which PostgreSQL refuses, and one whose lines end with a CR alone is not read.
+
 `CREATE TRIGGER` waits for the transactions that have written the table, and
 writes that come meanwhile wait for it, as in PostgreSQL. Reads do not.
 
@@ -2119,6 +2129,14 @@ statement; `REPEATABLE READ` fixes one for the transaction. `SERIALIZABLE` is
 serializable snapshot isolation: a transaction that would complete a write
 skew fails with 40001 (tracked by table, and by key for `column = constant`
 statements, so with more false conflicts than PostgreSQL; `docs/mvcc.md` §9). `READ UNCOMMITTED` behaves as `READ COMMITTED`.
+
+A `TRUNCATE` in a `REPEATABLE READ` block empties the whole table, also of rows
+committed after the block's snapshot, and the block sees none of them. After an
+`ALTER TABLE` that writes every row again (another type, a generated column, a
+`DEFAULT` that differs from row to row) the block reads all committed rows of
+that table. Both are as in PostgreSQL. When another session truncates a table or
+writes it again, the block goes on reading the rows of its snapshot; in
+PostgreSQL the table looks empty to it.
 
 A failure inside a block poisons it: later statements are refused with `25P02`
 until the block is closed, and committing a poisoned block rolls it back. A

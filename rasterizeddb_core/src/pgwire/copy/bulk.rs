@@ -536,11 +536,8 @@ impl Rows<'_> {
         let bytes = text.as_bytes();
         let mut at = 0;
         while at < bytes.len() {
-            let end = memchr::memchr(b'\n', &bytes[at..]).map_or(bytes.len(), |p| at + p);
-            let mut line = &text[at..end];
-            if let Some(cut) = line.strip_suffix('\r') {
-                line = cut;
-            }
+            let end = super::text_line_end(&bytes[at..]).map_or(bytes.len(), |p| at + p);
+            let line = &text[at..at + super::without_cr(&bytes[at..end]).len()];
             let next = end + 1;
             if line == "\\." {
                 self.ended = true;
@@ -577,10 +574,7 @@ impl Rows<'_> {
             }
             if escaped {
                 self.values.clear();
-                let (mut rows, _, _) = super::text_rows(b, copy, true, &mut Vec::new()).ok()?;
-                // An empty line is a row of one empty field.
-                let row = if rows.len() == 1 { rows.pop()? } else { return None };
-                for value in &row {
+                for value in &super::text_row(b, copy).ok()? {
                     self.push(value.as_deref())?;
                 }
             }
@@ -624,7 +618,8 @@ impl Rows<'_> {
                 if (!ends && bytes[stop] == copy.quote) || field.contains('\r') {
                     break;
                 }
-                if ends && self.values.is_empty() && field == "\\." {
+                // The end only as the data's last line (`csv_rows`).
+                if last && stop + 1 == bytes.len() && ends && self.values.is_empty() && field == "\\." {
                     self.ended = true;
                     return Some(());
                 }
@@ -694,6 +689,14 @@ impl Rows<'_> {
     }
 }
 
+/// Whether the end of `rows`, whole lines and one without its line feed, is
+/// a line `\.`: whether that one ends a CSV copy depends on what follows it,
+/// so no block ends there.
+fn is_marker(rows: &[u8]) -> bool {
+    let line = rows.strip_suffix(b"\r").unwrap_or(rows);
+    line.strip_suffix(b"\\.").is_some_and(|before| before.is_empty() || before.ends_with(b"\n"))
+}
+
 /// Where the whole rows at the start of `buf` can be cut into blocks: each
 /// block's end, the last one the end of the last whole row. Nothing when the
 /// format's rows cannot be told apart without reading them.
@@ -705,19 +708,21 @@ pub(super) fn cuts(buf: &[u8], copy: &Copy, done: bool) -> Vec<usize> {
         Format::Text => {
             while from < buf.len() {
                 let full = &buf[from..(from + BLOCK).min(buf.len())];
-                last = match memchr::memchr_iter(b'\n', full).nth(BLOCK_ROWS - 1) {
-                    Some(p) => from + p + 1,
-                    None if from + BLOCK < buf.len() => match memchr::memchr(b'\n', &buf[from + BLOCK..]) {
-                        Some(p) => from + BLOCK + p + 1,
-                        None => break,
-                    },
+                let past = match memchr::memchr_iter(b'\n', full).nth(BLOCK_ROWS - 1) {
+                    Some(p) => from + p,
+                    None if from + BLOCK < buf.len() => from + BLOCK,
+                    None => break,
+                };
+                // (A line feed behind a backslash is one of a value.)
+                last = match memchr::memchr_iter(b'\n', &buf[past..]).map(|p| past + p).find(|p| !super::escaped(buf, *p)) {
+                    Some(p) => p + 1,
                     None => break,
                 };
                 ends.push(last);
                 from = last;
             }
-            if let Some(p) = memchr::memrchr(b'\n', &buf[last..]) {
-                last += p + 1;
+            if let Some(p) = memchr::memrchr_iter(b'\n', &buf[last..]).map(|p| last + p).find(|p| !super::escaped(buf, *p)) {
+                last = p + 1;
                 ends.push(last);
             }
         }
@@ -730,7 +735,7 @@ pub(super) fn cuts(buf: &[u8], copy: &Copy, done: bool) -> Vec<usize> {
             for p in memchr::memchr2_iter(copy.quote, b'\n', buf) {
                 if buf[p] == copy.quote {
                     quoted = !quoted;
-                } else if !quoted {
+                } else if !quoted && !is_marker(&buf[last..p]) {
                     last = p + 1;
                     rows += 1;
                     if last - from >= BLOCK || rows == BLOCK_ROWS {
@@ -1145,6 +1150,19 @@ mod tests {
             huge.push(b'\n');
             assert_eq!(most(&huge.repeat(3), sql, true), (1, huge.len()), "{sql}");
         }
+        // A line feed behind a backslash is no row's end, one behind two is.
+        let copy = crate::pgwire::copy::parse("COPY t FROM STDIN").unwrap();
+        assert_eq!(cuts(b"a\\\nb\nc\\\n", &copy, false), vec![5]);
+        assert_eq!(cuts(b"a\\\\\nb\\\n", &copy, false), vec![4]);
+        assert_eq!(cuts(b"a\nb\\\n", &copy, true), vec![2, 5]);
+        let mut run = b"7\n".repeat(BLOCK_ROWS - 1);
+        run.extend_from_slice(b"x\\\ny\nz\n");
+        assert_eq!(cuts(&run, &copy, false), vec![run.len() - 2, run.len()]);
+        // A CSV line `\.` stays with what follows it.
+        let csv = crate::pgwire::copy::parse("COPY t FROM STDIN (FORMAT csv)").unwrap();
+        assert_eq!(cuts(b"a\n\\.\n", &csv, false), vec![2]);
+        assert_eq!(cuts(b"a\n\\.\r\n", &csv, true), vec![2, 6]);
+        assert_eq!(cuts(b"a\n\\.\nb\n", &csv, false), vec![7]);
         // The rows of a gather not ended yet wait for their rest.
         let copy = crate::pgwire::copy::parse("COPY t FROM STDIN").unwrap();
         let mut open = b"7\n".repeat(BLOCK_ROWS + 5);

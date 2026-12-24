@@ -251,12 +251,90 @@ async fn answered(
     let Some(functions) = Functions::of_a_write(database.id) else {
         return in_this_session(database, what, written.to_string(), tx);
     };
-    let mut text = written.to_string();
-    for call in functions.asking(written)?.iter().rev() {
-        let given = answer(database, &functions, target, what, call, &written[call.span.clone()], values, kept, tx).await?;
-        text.replace_range(call.span.clone(), &given);
+    let calls = functions.asking(written)?;
+    let mut given: Vec<Option<String>> = vec![None; calls.len()];
+    // One at a time while the value of the row turns on it: a function that
+    // `AND`, `OR` or `CASE` passes over is not run, as in PostgreSQL. What
+    // stands for it then is NULL, which decides nothing.
+    let mut in_turn = may_pass_over(written);
+    while in_turn && given.iter().any(Option::is_none) {
+        let text = with_given(written, &calls, &given, |at, call| call.returned(&kept_rows::not_run(at)))?;
+        let next = match in_this_session(database, what, functions.put_in(&text)?, tx).and_then(|text| executor::with_values(&text, values)) {
+            Ok(text) => next_call(&text),
+            Err(_) => Next::Unknown,
+        };
+        match next {
+            Next::Call(at) if given.get(at).is_some_and(Option::is_none) => {
+                let call = &calls[at];
+                given[at] = Some(answer(database, &functions, target, what, call, &written[call.span.clone()], values, &mut *kept, tx).await?);
+            }
+            Next::Settled => {
+                let text = with_given(written, &calls, &given, |_, call| call.returned("NULL"))?;
+                return in_this_session(database, what, functions.put_in(&text)?, tx);
+            }
+            _ => in_turn = false,
+        }
     }
+    for (at, call) in calls.iter().enumerate() {
+        if given[at].is_none() {
+            given[at] = Some(answer(database, &functions, target, what, call, &written[call.span.clone()], values, &mut *kept, tx).await?);
+        }
+    }
+    let text = with_given(written, &calls, &given, |_, call| call.returned("NULL"))?;
     in_this_session(database, what, functions.put_in(&text)?, tx)
+}
+
+/// Whether what `written` says may leave a call in it aside.
+fn may_pass_over(written: &str) -> bool {
+    let holds = |word: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(written, word);
+    holds(b"AND") || holds(b"OR") || holds(b"CASE") || holds(b"COALESCE")
+}
+
+/// Whether `error` is one of what a function computed, and not of the
+/// statement or the server around it: ended, in conflict, out of room.
+fn is_the_functions(error: &str) -> bool {
+    let code = crate::pgwire::sqlstate_for(error);
+    !["0A", "25", "40", "53", "54", "55", "57", "58"].iter().any(|class| code.starts_with(class))
+}
+
+/// `written` with what its `calls` gave, and `other` for each not run.
+fn with_given(
+    written: &str,
+    calls: &[Asking],
+    given: &[Option<String>],
+    other: impl Fn(usize, &Asking) -> Result<String, String>,
+) -> Result<String, String> {
+    let mut text = written.to_string();
+    for (at, call) in calls.iter().enumerate().rev() {
+        let value = match &given[at] {
+            Some(value) => value.clone(),
+            None => other(at, call)?,
+        };
+        text.replace_range(call.span.clone(), &value);
+    }
+    Ok(text)
+}
+
+/// What the value of a row turns on.
+enum Next {
+    /// This call, which was not run.
+    Call(usize),
+    /// Nothing more: it has a value.
+    Settled,
+    /// It could not be worked out here.
+    Unknown,
+}
+
+/// What the value of `text`, an expression of constants, turns on.
+fn next_call(text: &str) -> Next {
+    let (value, came_to) = kept_rows::coming_to(|| {
+        super::expr::parse(&format!("({text})"), &[]).and_then(|expr| super::expr::eval_output(&expr, &Row::default(), &[]))
+    });
+    match (value, came_to) {
+        (_, Some(at)) => Next::Call(at),
+        (Ok(_), None) => Next::Settled,
+        (Err(_), None) => Next::Unknown,
+    }
 }
 
 /// `text` with what it names of the session.
@@ -820,6 +898,7 @@ pub(crate) fn for_rows<'a>(
             return Ok(None);
         }
         let mut answers = Kept::default();
+        let passes = may_pass_over(&text);
         let mut out = text.clone();
         let mut kept = Vec::with_capacity(calls.len());
         for call in calls.iter().rev() {
@@ -842,6 +921,7 @@ pub(crate) fn for_rows<'a>(
                 ));
             }
             let mut given = HashMap::with_capacity(rows.len());
+            let mut errors = HashMap::new();
             for row in &rows {
                 if let Some(reason) = crate::core::cancel::tripped() {
                     return Err(reason.eval_error().as_str().to_string());
@@ -859,11 +939,20 @@ pub(crate) fn for_rows<'a>(
                 let one = call.with_constants(&one);
                 // (The table is no target: none of it is written before the
                 // last value is there.)
-                let value = answer(database, &functions, "", what, &one, &text[call.span.clone()], &[], &mut answers, tx).await?;
+                // An error is the statement's where a row's value turns on
+                // the call: `AND`, `OR` and `CASE` may pass over it.
+                let value = match answer(database, &functions, "", what, &one, &text[call.span.clone()], &[], &mut answers, tx).await {
+                    Ok(value) => value,
+                    Err(e) if passes && is_the_functions(&e) => {
+                        errors.insert(kept_rows::arguments(texts.iter().map(Option::as_deref)), e);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
                 let value = super::expr::parse(&format!("({value})::text"), &[]).and_then(|expr| super::expr::eval_output(&expr, &Row::default(), &[]))?;
                 given.insert(kept_rows::arguments(texts.iter().map(Option::as_deref)), text_in(value));
             }
-            let found = kept_rows::Kept::new(given);
+            let found = kept_rows::Kept::with_errors(given, errors);
             let asked: String = args.iter().take(call.args.len()).map(|a| format!(", {a}")).collect();
             out.replace_range(call.span.clone(), &call.returned(&format!("__rdb_kept_rows('{}'{asked})", found.key))?);
             kept.push(found);

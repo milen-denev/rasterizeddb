@@ -615,6 +615,8 @@ pub struct ShardMachine {
     node: u64,
     /// Highest index applied, per database, loaded on first use.
     applied: HashMap<String, u64>,
+    /// The databases an entry was applied to since the server started.
+    past_first: std::collections::HashSet<String>,
     /// Certified replication's window (docs/certified-replication.md §4),
     /// fed every certified entry in log order, replayed ones included.
     certifier: super::certify::Certifier,
@@ -643,6 +645,7 @@ impl ShardMachine {
             catalog,
             node,
             applied: HashMap::new(),
+            past_first: Default::default(),
             certifier: super::certify::Certifier::new(),
             root,
             last_index: 0,
@@ -777,21 +780,50 @@ pub(crate) async fn exec(db: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Res
 /// Runs a schema change of the log by the clock and in the zone of the
 /// session that made it (`entry_text`).
 ///
-/// `in_a_block`: the entry does more than this. What the change replaces is
-/// kept aside then, as the leader's block kept it, so that an entry that fails
-/// further on, or is cut short by a crash, is applied again to the tables it
-/// found.
-async fn as_it_was_given(db: &Arc<Database>, sql: &str, tx: TxId, in_a_block: bool) -> Result<Vec<u8>, String> {
+/// What the change replaces is kept aside, as a leader's block keeps it, so
+/// that an entry that fails further on, or is cut short by a crash, is applied
+/// again to the tables it found. `alone`: the entry does no more than this.
+///
+/// A change that nothing keeps aside (a `DROP`) is made at once. `again`: the
+/// server has applied no entry since it started, and so may have stopped
+/// between such a change and the entry's end; the change is there then.
+/// `ours`: this node was the leader, which made it before it was an entry.
+async fn as_it_was_given(db: &Arc<Database>, sql: &str, tx: TxId, alone: bool, again: bool, ours: bool) -> Result<Vec<u8>, String> {
     use crate::core::mvcc::owner;
     super::entry_text::as_marked(sql, |sql| async move {
-        if in_a_block {
-            let aside = Box::pin(db.block_ddl_prepare(tx, sql));
-            // (`false`: a change that is made at once, or at the commit.)
-            owner::under(&db.transactions, tx, owner::OwnerKind::Block, aside).await?;
+        let aside = async {
+            match alone {
+                true => Box::pin(db.block_ddl_prepare_alone(tx, sql)).await,
+                false => Box::pin(db.block_ddl_prepare(tx, sql)).await,
+            }
+        };
+        let kept = owner::under(&db.transactions, tx, owner::OwnerKind::Block, aside).await?;
+        match exec(db, sql, Some(tx)).await {
+            Err(e) if again && (ours || !kept) && was_made(sql, &e) => {
+                log::info!("raft apply: made before the server stopped: {sql} ({e})");
+                Ok(vec![0])
+            }
+            done => done,
         }
-        exec(db, sql, Some(tx)).await
     })
     .await
+}
+
+/// Whether `error` says of `sql`, a schema change, that it is made already.
+fn was_made(sql: &str, error: &str) -> bool {
+    use crate::core::sql_scan::{after_leading_comments, starts_with_keyword};
+    let sql = after_leading_comments(sql).trim_start();
+    let says = |words: &str| error.to_ascii_lowercase().contains(words);
+    let alters = starts_with_keyword(sql, "ALTER");
+    let has = |word: &str| crate::core::rql::join::find_keyword(sql, word, 0).is_some();
+    if starts_with_keyword(sql, "DROP") || alters && has("RENAME") {
+        return says("does not exist");
+    }
+    // (Not of the table itself, which a change of it that was made leaves.)
+    if alters && has("DROP") && (says("column ") || says("constraint ")) && says("does not exist") {
+        return true;
+    }
+    (starts_with_keyword(sql, "CREATE") || alters) && (says("already exists") || says("multiple primary keys"))
 }
 
 /// Makes the names `ops` wrote to the catalogues known here, as `tx`, which
@@ -1252,6 +1284,7 @@ impl ShardMachine {
         // node's own transaction whose proposal came back unknown, being
         // rolled back as the entry applies: worth waiting out, briefly.
         let attempts = if foreign_keys.is_some() { 2000 } else { 500 };
+        let again = !self.past_first.contains(&c.database);
         let mut attempt = 0;
         let (tx, owner) = loop {
             attempt += 1;
@@ -1295,7 +1328,8 @@ impl ShardMachine {
                             nameless.flush(&db, tx).await?;
                             // (It may call a function made before it.)
                             know_names(&db, &c.ops[..at], tx).await?;
-                            as_it_was_given(&db, sql, tx, c.ops.len() > 1).await?;
+                            let ours = c.origin_node == self.node;
+                            as_it_was_given(&db, sql, tx, c.ops.len() == 1, again, ours).await?;
                         }
                     }
                 }
@@ -1386,6 +1420,9 @@ impl ShardMachine {
         let _ = tx;
         owner.release();
         self.applied.insert(c.database.clone(), index);
+        if again {
+            self.past_first.insert(c.database.clone());
+        }
         log::debug!("certified: entry {index} of {} written", c.database);
         Ok(())
     }
@@ -1452,6 +1489,28 @@ impl StateMachine for ShardMachine {
 #[cfg(test)]
 mod asks_tests {
     use super::{Asks, asks};
+
+    /// Breaks when a change cut short by a crash halts the member that meets
+    /// it again, or when another failure is taken for one.
+    #[test]
+    fn a_change_that_is_made_says_so() {
+        for (sql, error, made) in [
+            ("DROP TABLE t", "relation 't' does not exist", true),
+            ("/* n */ drop index i", "index \"i\" does not exist", true),
+            ("ALTER TABLE t RENAME TO u", "relation \"t\" does not exist", true),
+            ("CREATE TABLE t (a INT)", "Table already exists", true),
+            ("ALTER TABLE t ADD COLUMN a INT", "42701: column \"a\" of relation \"t\" already exists", true),
+            ("ALTER TABLE t ADD COLUMN a INT", "relation 't' does not exist", false),
+            ("ALTER TABLE t DROP COLUMN a", "column 'a' does not exist", true),
+            ("ALTER TABLE t DROP CONSTRAINT c", "constraint \"c\" of relation \"t\" does not exist", true),
+            ("ALTER TABLE t DROP COLUMN a", "relation 't' does not exist", false),
+            ("ALTER TABLE t ADD PRIMARY KEY (a)", "multiple primary keys for table \"t\" are not allowed", true),
+            ("DROP TABLE t", "cannot drop table t because other objects depend on it", false),
+            ("CREATE TABLE t (a nosuch)", "type \"nosuch\" does not exist", false),
+        ] {
+            assert_eq!(super::was_made(sql, error), made, "{sql}: {error}");
+        }
+    }
 
     /// Breaks when a read with a comment or a parenthesis ahead of it is
     /// served without asking whether this replica may.

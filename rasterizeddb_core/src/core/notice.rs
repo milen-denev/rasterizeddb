@@ -65,6 +65,34 @@ pub fn hold() -> Held {
     Held(())
 }
 
+/// How many notices the statement has kept so far, for [`forget_since`].
+pub(crate) fn kept() -> usize {
+    NOTICES.try_with(|n| n.borrow().notices.len()).unwrap_or(0)
+}
+
+/// Forgets each `NOTICE` said since [`kept`] answered `from`; a `WARNING`
+/// stays. What a parent's statement says of each partition it says of the
+/// parent once, as PostgreSQL does.
+pub(crate) fn forget_since(from: usize) {
+    let _ = NOTICES.try_with(|n| {
+        let mut at = 0;
+        n.borrow_mut().notices.retain(|notice| {
+            at += 1;
+            at <= from || notice.severity != "NOTICE"
+        });
+    });
+}
+
+/// [`push`] of PostgreSQL's `…, skipping`, which nobody has to read where no
+/// client asked: a member that applies an entry, an embedded migration.
+pub(crate) fn skipped(sqlstate: &'static str, message: std::fmt::Arguments<'_>) {
+    let listens = NOTICES.try_with(|_| ()).is_ok()
+        || crate::core::cancel::STATEMENT_CANCEL.try_with(|c| c.keeps_notices()).unwrap_or(false);
+    if listens {
+        push("NOTICE", sqlstate, format!("{message}, skipping"));
+    }
+}
+
 tokio::task_local! {
     static NOTICES: RefCell<Collected>;
 }
@@ -245,6 +273,21 @@ mod tests {
         assert_eq!(drained[0].message, "first");
         assert_eq!(drained[1].severity, "NOTICE");
         assert!(drain().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_partitions_notice_is_forgotten() {
+        let drained = collect(async {
+            skipped("42701", format_args!("first"));
+            let from = kept();
+            skipped("42701", format_args!("second"));
+            push("WARNING", "01000", "third");
+            forget_since(from);
+            drain()
+        })
+        .await;
+        let messages: Vec<&str> = drained.iter().map(|n| n.message.as_str()).collect();
+        assert_eq!(messages, ["first, skipping", "third"]);
     }
 
     #[tokio::test]

@@ -554,6 +554,9 @@ pub struct TransactionManager {
     /// A sub-transaction's outcome reaches the log (`retire_family`) before
     /// its entry goes and the bound moves past it.
     oldest_savepoint: CacheGuard<AtomicU64>,
+    /// How many entries `Inner::renewed` has, republished with `savepoints`:
+    /// asked for every table a statement reads, and nearly always zero.
+    renewals: AtomicUsize,
     /// Last id passed to [`TransactionManager::mark_wrote`].
     ///
     /// Marking happens per row written, not per statement, so the hot path has
@@ -843,6 +846,11 @@ struct Inner {
     /// Those of `pinned` that a statement has put aside while it reads as of
     /// now ([`TransactionManager::unpinned`]).
     aside: std::collections::BTreeMap<TxId, Snapshot>,
+    /// The tables that a transaction which keeps its snapshot has emptied or
+    /// written again whole: each with who did it (a savepoint, perhaps) and
+    /// the snapshot it reads the table by since
+    /// ([`TransactionManager::renew`]).
+    renewed: Vec<(String, TxId, Snapshot)>,
     /// Transactions that end when their statement does.
     ///
     /// An autocommit statement's transaction commits the moment the statement
@@ -969,6 +977,7 @@ impl TransactionManager {
                 running,
                 pinned: std::collections::BTreeMap::new(),
                 aside: std::collections::BTreeMap::new(),
+                renewed: Vec::new(),
                 statement_scoped: BTreeSet::new(),
                 parent: std::collections::BTreeMap::new(),
                 children: std::collections::BTreeMap::new(),
@@ -981,6 +990,7 @@ impl TransactionManager {
             in_place: std::sync::Mutex::new(0),
             in_place_done: std::sync::Condvar::new(),
             savepoints: AtomicUsize::new(0),
+            renewals: AtomicUsize::new(0),
             oldest_savepoint: AtomicU64::new(TxId::MAX).into(),
             last_writer: AtomicU64::new(NO_TX).into(),
             committed: AtomicU64::new(0).into(),
@@ -1382,6 +1392,7 @@ impl TransactionManager {
     /// `rolled_back` — those two are the whole of what `outcome` consults.
     #[inline]
     fn publish_savepoints(&self, inner: &Inner) {
+        self.renewals.store(inner.renewed.len(), Ordering::Release);
         self.savepoints.store(
             inner.parent.len() + inner.rolled_back.len(),
             Ordering::Release,
@@ -1453,6 +1464,7 @@ impl TransactionManager {
         inner.running.remove(&id);
         inner.pinned.remove(&id);
         inner.statement_scoped.remove(&id);
+        inner.renewed.retain(|(_, by, _)| *by != id);
         inner.rolled_back.remove(&id);
         inner.wrote.remove(&id);
         inner.owner_only.remove(&id);
@@ -1503,6 +1515,7 @@ impl TransactionManager {
             inner.rolled_back.insert(id);
             inner.running.remove(&id);
             inner.pinned.remove(&id);
+            inner.renewed.retain(|(_, by, _)| *by != id);
         }
         self.publish_savepoints(&inner);
         drop(inner);
@@ -2348,6 +2361,70 @@ impl TransactionManager {
             }
         };
         Some(self.snapshot_as(&found, tx))
+    }
+
+    /// Has `tx`, when it keeps its snapshot, read `table` from here on as the
+    /// table is now: it has emptied it, or written every row of it again, and
+    /// in PostgreSQL such a table holds no older version for anyone. `tx`
+    /// holds it in ACCESS EXCLUSIVE, so nobody else changes it before `tx`
+    /// ends. Undone with the savepoint it was done in, and in memory only: a
+    /// restart ends the transaction.
+    pub(crate) fn renew(&self, tx: TxId, table: &str) {
+        if self.kept_snapshot(tx).is_none() {
+            return;
+        }
+        let mut inner = self.inner_write();
+        let snapshot = self.snapshot_now_locked(&inner, tx);
+        inner.renewed.retain(|(t, by, _)| *by != tx || t != table);
+        inner.renewed.push((table.to_string(), tx, snapshot));
+        self.publish_savepoints(&inner);
+    }
+
+    /// `tx` has renamed table `from` to `to`: what [`Self::renew`] said of the
+    /// one is of the other, and what it said of another `to` is not.
+    pub(crate) fn renewed_renamed(&self, tx: TxId, from: &str, to: &str) {
+        if self.renewals.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let Some(kept) = self.kept_snapshot(tx) else { return };
+        let mut inner = self.inner_write();
+        let family = Self::family_locked(&inner, tx);
+        let of = |name: &str| inner.renewed.iter().rev().find(|(t, by, _)| t == name && family.contains(by)).map(|(_, _, s)| s.clone());
+        let (old, new) = (of(from), of(to));
+        if old.is_none() && new.is_none() {
+            return;
+        }
+        inner.renewed.push((to.to_string(), tx, old.unwrap_or(kept)));
+        self.publish_savepoints(&inner);
+    }
+
+    /// What `seen`, a snapshot of a transaction, is for `table` when that
+    /// transaction has renewed it ([`Self::renew`]): the later moment, the
+    /// same writes counted as its own. `None` for any other table.
+    #[inline]
+    pub(crate) fn renewed_as(&self, seen: &Snapshot, table: &str) -> Option<Snapshot> {
+        if self.renewals.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.renewed_found(seen, table)
+    }
+
+    #[cold]
+    fn renewed_found(&self, seen: &Snapshot, table: &str) -> Option<Snapshot> {
+        let inner = self.inner.read();
+        if !inner.renewed.iter().any(|(t, _, _)| t == table) {
+            return None;
+        }
+        let family = Self::family_locked(&inner, seen.own);
+        let (_, _, now) = inner.renewed.iter().rev().find(|(t, by, _)| t == table && family.contains(by))?;
+        let own = match &seen.family {
+            Some(family) => (**family).clone(),
+            None => BTreeSet::from([seen.own]),
+        };
+        let mut renewed = Snapshot::at_with_family(now.xmax, (*now.running).clone(), seen.own, own);
+        renewed.registration = now.registration.clone();
+        renewed.skips_held = seen.skips_held;
+        Some(renewed)
     }
 
     /// Keeps every version the oldest live snapshot's bound keeps, while
@@ -3737,6 +3814,51 @@ mod savepoint_bookkeeping {
         assert!(snap.sees(sub, NO_TX, &outcome), "a row the savepoint wrote");
         assert!(snap.sees(t, NO_TX, &outcome), "a row written before the savepoint");
         assert!(!snap.sees(t, sub, &outcome), "a row the savepoint deleted");
+    }
+
+    /// Breaks when a table renewed is read by the old snapshot, when any
+    /// other table is not, or when the savepoint it was done in is undone and
+    /// it stays.
+    #[test]
+    fn a_renewed_table_is_read_as_of_then() {
+        let m = TransactionManager::in_memory();
+        let t = m.begin();
+        m.pin_snapshot(t);
+        let later = m.begin();
+        m.commit(later);
+        let sees = |id: TxId, table: &str| {
+            let seen = m.snapshot(id);
+            let seen = m.renewed_as(&seen, table).unwrap_or(seen);
+            assert!(seen.sees(id, NO_TX, &|id: TxId| m.outcome(id)));
+            seen.sees(later, NO_TX, &|id: TxId| m.outcome(id))
+        };
+        let sub = m.begin_savepoint(t);
+        assert!(!sees(sub, "a"));
+        m.renew(sub, "a");
+        let inner = m.begin_savepoint(sub);
+        for id in [t, sub, inner] {
+            assert!(sees(id, "a") && !sees(id, "b"));
+        }
+        // Its new name, and the old one given to another table.
+        m.renewed_renamed(inner, "a", "c");
+        m.renewed_renamed(inner, "b", "a");
+        assert!(sees(inner, "c") && !sees(inner, "a"));
+        m.rollback_savepoint(inner);
+        assert!(sees(sub, "a") && !sees(sub, "c"));
+        // Another transaction has nothing of it.
+        let other = m.begin();
+        m.pin_snapshot(other);
+        assert!(m.renewed_as(&m.snapshot(other), "a").is_none());
+        m.commit(other);
+        m.rollback_savepoint(sub);
+        assert!(!sees(t, "a"));
+        m.renew(t, "a");
+        m.commit(t);
+        assert_eq!(m.renewals.load(Ordering::Acquire), 0);
+        // One whose statements take their own snapshots has nothing to renew.
+        let plain = m.begin();
+        m.renew(plain, "a");
+        assert_eq!(m.renewals.load(Ordering::Acquire), 0);
     }
 
     /// Breaks when a statement over every row still reads by the snapshot of

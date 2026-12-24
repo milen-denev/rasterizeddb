@@ -1785,13 +1785,23 @@ impl PartitionedTable {
     /// The visibility rule for a statement under `tx`, from the database's
     /// one manager: step 1 of §4.4, taken before [`Self::epoch`].
     pub fn visibility_for(&self, tx: TxId) -> Visibility {
+        self.renewed(self.kept_visibility_for(tx))
+    }
+
+    fn kept_visibility_for(&self, tx: TxId) -> Visibility {
         Visibility::for_snapshot(self.transactions.snapshot(tx), self.transactions.clone())
+    }
+
+    /// `Table::renewed` for a partitioned table.
+    pub(crate) fn renewed(&self, seen: Visibility) -> Visibility {
+        self.shell.renewed(seen)
     }
 
     /// `Table::statement_visibility` for a partitioned table: the snapshot
     /// its write's statement already read under, if it read first.
     pub fn statement_visibility(&self, tx: TxId) -> Option<Visibility> {
-        crate::core::rql::statement_snapshot::target_visibility(&self.transactions, tx, || self.visibility_for(tx))
+        crate::core::rql::statement_snapshot::target_visibility(&self.transactions, tx, || self.kept_visibility_for(tx))
+            .map(|seen| self.renewed(seen))
     }
 
     /// The rule for `tx` as of now, ignoring a snapshot it has pinned, as
@@ -1807,7 +1817,12 @@ impl PartitionedTable {
     /// read of that statement shares (`statement_snapshot`), else a new one.
     /// A partitioned table is always versioned, so this is never `All`.
     pub fn read_visibility_for(&self, tx: TxId) -> Visibility {
-        crate::core::rql::statement_snapshot::get_or_take(&self.transactions, || self.visibility_for(tx))
+        self.renewed(self.shared_visibility_for(tx))
+    }
+
+    /// `Table::shared_visibility_for` for a partitioned table.
+    pub(crate) fn shared_visibility_for(&self, tx: TxId) -> Visibility {
+        crate::core::rql::statement_snapshot::get_or_take(&self.transactions, || self.kept_visibility_for(tx))
     }
 
     /// The current map epoch, counted (`load_full`, never `load`): step 2 of
