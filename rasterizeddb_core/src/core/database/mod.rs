@@ -7765,6 +7765,21 @@ pub(crate) fn gateway_native_connection(
     (context, connection)
 }
 
+/// Admits a gateway's native `connection` as it is opened, so that its client
+/// is refused at its login and not at its first statement: SQLSTATE and
+/// message. Its places are the connection's own from then on
+/// ([`NativeConnection::admission`]).
+#[cfg(feature = "sharding")]
+pub(crate) async fn admit_gateway_native(connection: &NativeConnection) -> Result<(), (&'static str, String)> {
+    let database = &connection.context.database;
+    let slot = admit_native(&connection.context, database, &connection.principal).await?;
+    let place = crate::core::tenant_limits::place_soon(database, connection.principal.superuser)
+        .await
+        .map_err(|refused| (refused.code, refused.message))?;
+    let _ = connection.admission.set(Ok((slot, place)));
+    Ok(())
+}
+
 /// One request of a gateway's native connection, and whether a block is
 /// open after it; with `asked`, what changed of what the connection holds
 /// (`pgwire::gateway_report`).
@@ -8021,12 +8036,12 @@ fn native_session_in(
 }
 
 /// Whether the role a native connection runs as may open one in `database`:
-/// its place under its CONNECTION LIMIT, or why not.
+/// its place under its CONNECTION LIMIT, or why not (SQLSTATE and message).
 async fn admit_native(
     context: &NativeContext,
     database: &Arc<Database>,
     principal: &rastcp::session::Principal,
-) -> Result<crate::auth::RoleSlot, String> {
+) -> Result<crate::auth::RoleSlot, (&'static str, String)> {
     // Only a password proves a credential here; a listener without
     // authentication is held to the limit but not to VALID UNTIL.
     let slot = crate::auth::admit_role_login(
@@ -8035,8 +8050,7 @@ async fn admit_native(
         principal.superuser,
         context.authentication_required,
     )
-    .await
-    .map_err(|(_, message)| message)?;
+    .await?;
     let ctx = crate::core::policy_hooks::SessionContext {
         role: &principal.user,
         database: &database.name,
@@ -8045,7 +8059,7 @@ async fn admit_native(
     };
     crate::core::policy_hooks::tenancy()
         .admit(&ctx)
-        .map_err(|e| e.trim_start_matches("28000: ").to_string())?;
+        .map_err(|e| ("28000", e.trim_start_matches("28000: ").to_string()))?;
     Ok(slot)
 }
 
@@ -8108,7 +8122,7 @@ async fn serve_native_request(
             let place = crate::core::tenant_limits::place_soon(database, principal.superuser)
                 .await
                 .map_err(|refused| format!("{} (SQLSTATE {})", refused.message, refused.code))?;
-            Ok::<_, String>(admit_native(&context, database, &principal).await.map(|slot| (slot, place)))
+            Ok::<_, String>(admit_native(&context, database, &principal).await.map(|slot| (slot, place)).map_err(|(_, message)| message))
         })
         .await;
     match admitted {

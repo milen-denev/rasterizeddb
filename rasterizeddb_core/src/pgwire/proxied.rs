@@ -509,6 +509,23 @@ pub(crate) enum OpenRefused {
     Io(io::Error),
 }
 
+/// The refusal of a login a gateway has passed on, in an
+/// [`OpenRefused::Io`]: with the code its client is to have.
+#[derive(Debug)]
+pub(crate) struct LoginRefused {
+    #[cfg_attr(not(feature = "sharding"), allow(dead_code))]
+    pub(crate) code: [u8; 5],
+    pub(crate) message: String,
+}
+
+impl std::fmt::Display for LoginRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for LoginRefused {}
+
 /// One backend message, borrowed from the bridge's read buffer.
 pub(crate) struct Frame<'a> {
     pub(crate) tag: u8,
@@ -809,10 +826,14 @@ impl PgBridge {
                     let gateways = port.is_none();
                     let kind = match notice.code.as_str() {
                         "53300" if gateways || crate::core::policy_hooks::installed() => io::ErrorKind::ResourceBusy,
-                        "28000" | "28P01" if gateways => io::ErrorKind::PermissionDenied,
+                        "28000" | "28P01" | "42501" if gateways => io::ErrorKind::PermissionDenied,
                         _ => io::ErrorKind::Other,
                     };
-                    return Err(OpenRefused::Io(io::Error::new(kind, notice.message)));
+                    let refused = match <[u8; 5]>::try_from(notice.code.as_bytes()) {
+                        Ok(code) if gateways && kind != io::ErrorKind::Other => io::Error::new(kind, LoginRefused { code, message: notice.message }),
+                        _ => io::Error::new(kind, notice.message),
+                    };
+                    return Err(OpenRefused::Io(refused));
                 }
                 _ => {}
             }
@@ -1726,12 +1747,33 @@ mod reading_tests {
             }
         }
         let one = PgBridge::open(catalog.clone(), "app", options("narrow_clerk", false)).await.unwrap();
-        match PgBridge::open(catalog, "app", options("narrow_clerk", false)).await {
-            Err(OpenRefused::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::ResourceBusy, "{e}"),
+        let refused_with = |e: &io::Error| e.get_ref().and_then(|e| e.downcast_ref::<LoginRefused>()).map(|r| r.code);
+        match PgBridge::open(catalog.clone(), "app", options("narrow_clerk", false)).await {
+            Err(OpenRefused::Io(e)) => {
+                assert_eq!(e.kind(), io::ErrorKind::ResourceBusy, "{e}");
+                assert_eq!(refused_with(&e), Some(*b"53300"));
+            }
             Err(_) => panic!("refused for another reason"),
             Ok(_) => panic!("it has one connection"),
         }
         one.terminate().await;
+        // A role without CONNECT is told that, by its own code.
+        for sql in ["CREATE ROLE kept_clerk LOGIN", "REVOKE CONNECT ON DATABASE app FROM PUBLIC"] {
+            root.query(sql);
+            loop {
+                let frame = root.next().await.unwrap();
+                match frame.tag {
+                    b'E' => panic!("{}", PgNotice::parse(frame.body).message),
+                    b'Z' => break,
+                    _ => {}
+                }
+            }
+        }
+        match PgBridge::open(catalog, "app", options("kept_clerk", false)).await {
+            Err(OpenRefused::Io(e)) => assert_eq!(refused_with(&e), Some(*b"42501"), "{e}"),
+            Err(_) => panic!("refused for another reason"),
+            Ok(_) => panic!("it may not connect"),
+        }
         root.terminate().await;
     }
 
