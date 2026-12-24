@@ -718,6 +718,11 @@ The arbiter may name the expressions of a unique index: `ON CONFLICT
 (lower(email))`, `ON CONFLICT (org, lower(name)) WHERE deleted_at IS NULL`. An
 expression is the index's when it reads as the same one, and one that is no
 index's is refused with 42P10, as is a partial index without its predicate.
+A partial index is the clause's when the clause's `WHERE` implies the index's
+own predicate, as in PostgreSQL: `WHERE n > 15` names an index `WHERE n > 10`,
+and `WHERE n > 5` names none (42P10). Of several partial indexes over the same
+columns, only those are the arbiter's; a clash on another is raised (23505). A
+`DO UPDATE` whose `WHERE` names more than one of them is refused with 0A000.
 
 Two rows of one `INSERT … ON CONFLICT DO UPDATE` with the same arbiter key
 refuse the statement with 21000, as in PostgreSQL, the keys compared as each

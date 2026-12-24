@@ -155,17 +155,18 @@ impl InsertRowData {
     /// The `ON CONFLICT …` clause rebuilt from its parts; empty when there
     /// was none.
     fn conflict_clause(&self) -> String {
-        fn target(columns: &[String], constraint: &Option<String>) -> String {
-            match constraint {
-                Some(c) => format!(" ON CONSTRAINT {c}"),
-                None if !columns.is_empty() => format!(" ({})", columns.join(", ")),
-                None => String::new(),
+        fn target(columns: &[String], constraint: &Option<String>, predicate: &Option<String>) -> String {
+            match (constraint, predicate) {
+                (Some(c), _) => format!(" ON CONSTRAINT {c}"),
+                (None, Some(p)) if !columns.is_empty() => format!(" ({}) WHERE {p}", columns.join(", ")),
+                (None, None) if !columns.is_empty() => format!(" ({})", columns.join(", ")),
+                _ => String::new(),
             }
         }
         if let Some(update) = &self.on_conflict_update {
             let mut out = format!(
                 "ON CONFLICT{} DO UPDATE SET {}",
-                target(&update.arbiter, &update.constraint),
+                target(&update.arbiter, &update.constraint, &update.predicate),
                 update.assignments.trim()
             );
             if let Some(w) = &update.where_clause {
@@ -177,7 +178,7 @@ impl InsertRowData {
         if self.on_conflict_do_nothing {
             return format!(
                 "ON CONFLICT{} DO NOTHING",
-                target(&self.on_conflict_target.columns, &self.on_conflict_target.constraint)
+                target(&self.on_conflict_target.columns, &self.on_conflict_target.constraint, &self.on_conflict_target.predicate)
             );
         }
         String::new()
@@ -189,6 +190,9 @@ impl InsertRowData {
 pub struct ConflictTarget {
     pub columns: Vec<String>,
     pub constraint: Option<String>,
+    /// `ON CONFLICT (a) WHERE predicate`: which partial index is meant
+    /// (`rql::conflict_arbiter`).
+    pub predicate: Option<String>,
 }
 
 impl ConflictTarget {
@@ -209,6 +213,8 @@ pub struct ConflictUpdate {
     /// The constraint `ON CONFLICT ON CONSTRAINT name` names, as written
     /// (unquoted). The executor resolves it to the constraint's columns.
     pub constraint: Option<String>,
+    /// The target's own `WHERE` ([`ConflictTarget::predicate`]).
+    pub predicate: Option<String>,
     /// The `SET` list, as written.
     pub assignments: String,
     /// The optional `WHERE` that decides whether the update happens at all.
@@ -275,8 +281,8 @@ pub(crate) fn split_on_conflict(query: &str) -> (String, bool, Option<ConflictUp
     let update_at = find_top_level(clause_upper, "DO UPDATE");
     let nothing_at = find_top_level(clause_upper, "DO NOTHING").filter(|n| update_at.is_none_or(|u| *n < u));
     if let Some(do_at) = nothing_at {
-        let (columns, constraint) = conflict_target(clause[..do_at].trim());
-        return (rebuilt, true, None, ConflictTarget { columns, constraint });
+        let target = conflict_target(clause[..do_at].trim());
+        return (rebuilt, true, None, target);
     }
 
     let Some(do_at) = update_at else {
@@ -285,7 +291,7 @@ pub(crate) fn split_on_conflict(query: &str) -> (String, bool, Option<ConflictUp
         return (query.to_string(), false, None, ConflictTarget::default());
     };
 
-    let (arbiter, constraint) = conflict_target(clause[..do_at].trim());
+    let ConflictTarget { columns: arbiter, constraint, predicate } = conflict_target(clause[..do_at].trim());
 
     let after_do = &clause[do_at + "DO UPDATE".len()..];
     let after_do_upper = &clause_upper[do_at + "DO UPDATE".len()..];
@@ -309,6 +315,7 @@ pub(crate) fn split_on_conflict(query: &str) -> (String, bool, Option<ConflictUp
         Some(ConflictUpdate {
             arbiter,
             constraint,
+            predicate,
             assignments,
             where_clause,
         }),
@@ -364,9 +371,7 @@ fn one_space_between(text: &str, pairs: &[(&str, &str)]) -> Option<String> {
 /// `ON CONFLICT (a) WHERE pred` names a partial unique index. The column list
 /// ends at the parenthesis matching its own: the last one in the clause may be
 /// the predicate's, and reading up to it took `a) WHERE (pred` for a column.
-/// The predicate itself is not needed here; the executor finds the index from
-/// the columns (see `apply_conflict_update`).
-fn conflict_target(arbiter_text: &str) -> (Vec<String>, Option<String>) {
+fn conflict_target(arbiter_text: &str) -> ConflictTarget {
     let upper = arbiter_text.to_ascii_uppercase();
     if let Some(on) = find_top_level(&upper, "ON CONSTRAINT") {
         let name = arbiter_text[on + "ON CONSTRAINT".len()..]
@@ -374,7 +379,7 @@ fn conflict_target(arbiter_text: &str) -> (Vec<String>, Option<String>) {
             .next()
             .map(|n| n.trim_matches('"').to_string())
             .filter(|n| !n.is_empty());
-        return (Vec::new(), name);
+        return ConflictTarget { constraint: name, ..Default::default() };
     }
     let arbiter_close = arbiter_text.find('(').and_then(|open| {
         let mut depth = 0usize;
@@ -400,7 +405,11 @@ fn conflict_target(arbiter_text: &str) -> (Vec<String>, Option<String>) {
             .collect(),
         _ => Vec::new(),
     };
-    (columns, None)
+    let predicate = arbiter_close
+        .map(|close| arbiter_text[close + 1..].trim())
+        .filter(|rest| crate::core::sql_scan::starts_with_keyword(rest, "WHERE"))
+        .map(|rest| rest["WHERE".len()..].trim().to_string());
+    ConflictTarget { columns, constraint: None, predicate }
 }
 
 /// Finds `needle` in `haystack` outside quotes and parentheses.
@@ -1014,6 +1023,8 @@ mod conflict_target_tests {
         let update = update.expect("DO UPDATE");
         assert_eq!(update.arbiter, vec!["a".to_string()]);
         assert!(update.constraint.is_none());
+        assert_eq!(update.predicate.as_deref(), Some("(n > 0)"));
+        assert!(update.where_clause.is_none());
 
         let (_, nothing, update, target) = split_on_conflict("INSERT INTO t (a) VALUES (1) ON CONFLICT DO NOTHING");
         assert!(nothing && update.is_none() && target.is_empty());
@@ -1038,6 +1049,8 @@ mod statement_text_tests {
             "INSERT INTO t (id, v) VALUES (1, 'a')",
             "INSERT INTO t (id, v) VALUES (1, 'a') ON CONFLICT DO NOTHING",
             "INSERT INTO t (id, v) VALUES (1, 'a') ON CONFLICT (id) DO NOTHING",
+            "INSERT INTO t (id, v) VALUES (1, 'a') ON CONFLICT (id) WHERE v = 'do' DO NOTHING",
+            "INSERT INTO t (id, v) VALUES (1, 'a') ON CONFLICT (id) WHERE NOT (v = 'x') DO UPDATE SET v = 'b' WHERE t.id < 5",
             "INSERT INTO t (id, v) VALUES (1, 'a') ON CONFLICT ON CONSTRAINT t_pkey DO NOTHING",
             "INSERT INTO t (id, v) VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
             "INSERT INTO t (id, v) VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v WHERE t.n < 5 RETURNING id, v",
@@ -1049,6 +1062,8 @@ mod statement_text_tests {
             assert_eq!(again.query, first.query, "{sql} → {text}");
             assert_eq!(again.on_conflict_do_nothing, first.on_conflict_do_nothing, "{text}");
             assert_eq!(again.on_conflict_target, first.on_conflict_target, "{text}");
+            let predicate = |d: &InsertRowData| d.on_conflict_update.as_ref().and_then(|u| u.predicate.clone());
+            assert_eq!(predicate(&again), predicate(&first), "{text}");
             let (a, b) = (first.on_conflict_update.as_ref(), again.on_conflict_update.as_ref());
             assert_eq!(a.map(|u| (&u.arbiter, &u.constraint, u.assignments.trim(), u.where_clause.as_deref())),
                        b.map(|u| (&u.arbiter, &u.constraint, u.assignments.trim(), u.where_clause.as_deref())), "{text}");

@@ -161,6 +161,57 @@ async fn an_upsert_over_a_partial_index() {
     assert_eq!(refused(&db, &mut s, twice).await.0, "21000");
 }
 
+/// A clause names the partial index whose predicate its own `WHERE` implies,
+/// and no other over the same columns; one that implies none is refused, as
+/// is one without a predicate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_conflict_target_means_the_index_its_predicate_implies() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE FUNCTION pass() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$").await;
+    for triggered in [false, true] {
+        let t = if triggered { "tt" } else { "tw" };
+        for sql in [
+            "CREATE TABLE $t (id INT PRIMARY KEY, a INT, kind TEXT, n INT)",
+            "CREATE UNIQUE INDEX $t1 ON $t (a) WHERE kind = 'x'",
+            "CREATE UNIQUE INDEX $t2 ON $t (a) WHERE kind = 'y'",
+            "INSERT INTO $t VALUES (1, 1, 'x', 0), (2, 1, 'y', 0)",
+        ] {
+            ok(&db, &mut s, &sql.replace("$t", t)).await;
+        }
+        if triggered {
+            ok(&db, &mut s, "CREATE TRIGGER g BEFORE INSERT OR UPDATE ON tt FOR EACH ROW EXECUTE FUNCTION pass()").await;
+        }
+        for (sql, answer) in [
+            ("INSERT INTO $t VALUES (3, 1, 'y', 5) ON CONFLICT (a) WHERE kind = 'y' DO UPDATE SET n = excluded.n RETURNING *", "2,1,y,5"),
+            ("INSERT INTO $t VALUES (3, 1, 'x', 6) ON CONFLICT (a) WHERE kind = 'x' DO UPDATE SET n = excluded.n RETURNING *", "1,1,x,6"),
+            ("INSERT INTO $t VALUES (3, 1, 'z', 6) ON CONFLICT (a) WHERE kind = 'y' DO UPDATE SET n = 9 RETURNING *", "3,1,z,6"),
+            ("INSERT INTO $t VALUES (4, 1, 'y', 7) ON CONFLICT (a) WHERE $t.kind = 'y' AND n < 100 DO NOTHING RETURNING *", ""),
+            ("INSERT INTO $t VALUES (4, 1, 'y', 7) ON CONFLICT DO NOTHING RETURNING *", ""),
+            ("INSERT INTO $t VALUES (1, 1, 'z', 7) ON CONFLICT (id) WHERE n > 5 DO NOTHING RETURNING *", ""),
+        ] {
+            let sql = sql.replace("$t", t);
+            assert_eq!(cells(&db, &mut s, &sql).await.join(";"), answer, "{sql}");
+        }
+        for (sql, code) in [
+            // The other index's clash is the statement's.
+            ("INSERT INTO $t VALUES (4, 1, 'x', 6) ON CONFLICT (a) WHERE kind = 'y' DO NOTHING", "23505"),
+            ("INSERT INTO $t VALUES (4, 1, 'x', 6) ON CONFLICT (a) WHERE kind = 'y' DO UPDATE SET n = 9", "23505"),
+            ("INSERT INTO $t VALUES (4, 1, 'y', 7) ON CONFLICT (a) DO NOTHING", "42P10"),
+            ("INSERT INTO $t VALUES (4, 1, 'y', 7) ON CONFLICT (a) DO UPDATE SET n = 9", "42P10"),
+            ("INSERT INTO $t VALUES (4, 1, 'y', 7) ON CONFLICT (a) WHERE kind = 'z' DO NOTHING", "42P10"),
+            ("INSERT INTO $t VALUES (4, 1, 'y', 7) ON CONFLICT (a) WHERE n = 7 DO NOTHING", "42P10"),
+            ("INSERT INTO $t VALUES (4, 1, 'y', 7) ON CONFLICT (a) WHERE nosuch.kind = 'y' DO NOTHING", "42P01"),
+            ("INSERT INTO $t VALUES (1, 1, 'z', 7) ON CONFLICT (id) WHERE nosuch > 5 DO NOTHING", "42703"),
+        ] {
+            let sql = sql.replace("$t", t);
+            assert_eq!(refused(&db, &mut s, &sql).await.0, code, "{sql}");
+        }
+        let all = cells(&db, &mut s, &format!("SELECT * FROM {t} ORDER BY id")).await;
+        assert_eq!(all, ["1,1,x,6", "2,1,y,5", "3,1,z,6"], "{t}");
+    }
+}
+
 /// A NULL for a column of a `NOT NULL` domain is refused as the domain's, and
 /// for a column that is `NOT NULL` itself as the column's; the error's fields
 /// name what was violated.
