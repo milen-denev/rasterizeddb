@@ -25131,7 +25131,8 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
             None => format!("CAST({quoted} AS {ty})"),
         };
         let table = format!("\"{}\"", plan.table_name.replace('"', "\"\""));
-        if let Err(e) = run_subquery(&format!("SELECT ({value}) FROM {table}"), database, tx).await {
+        let probe = format!("SELECT ({value}) FROM {table}");
+        if let Err(e) = repeated::as_of_now(database, tx, Box::pin(run_subquery(&probe, database, tx))).await {
             return ddl_error(e.strip_prefix("subquery failed: ").unwrap_or(&e));
         }
         // The companion gone, the column is retyped.
@@ -26510,6 +26511,8 @@ async fn compute_generated_column(
     let Some(purpose) = recognize_query_purpose(&sql) else {
         return ddl_error(&format!("could not compute the generated column \"{}\"", column));
     };
+    // (Rows a pinned snapshot does not see among them.)
+    let _of_every_row = database.transactions.unpinned(tx);
     let response = Box::pin(execute_in_txn(purpose, database.clone(), tx)).await;
     match response.first() {
         Some(3) => ddl_error(&format!(
@@ -27295,6 +27298,15 @@ async fn execute_alter_table_action(
 ) -> Vec<u8> {
     use crate::core::rql::lexer_alter::AlterAction;
     use crate::core::rql::nullable;
+
+    // It is of every row there is, those too that were committed after the
+    // snapshot of a REPEATABLE READ block: the probes and the writes below
+    // see them, as every member of a Raft group does that runs it again.
+    // (The DEFAULT of an added column may read a table, by that snapshot.)
+    let _of_every_row = match &plan.action {
+        AlterAction::AddColumn { .. } => None,
+        _ => database.transactions.unpinned(tx),
+    };
 
     // `row_count` says whether there are rows for the statement to change or
     // to ask of; `slots`, how much the table's files hold, deleted rows that

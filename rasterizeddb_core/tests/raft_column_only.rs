@@ -923,6 +923,37 @@ fn a_default_for_each_row_waits_for_an_empty_table() {
     }
 }
 
+/// A change of a column's type is of every row there is, one committed after
+/// the snapshot of its REPEATABLE READ block among them: the leader refuses
+/// it for such a row, or changes that row, as every member does.
+#[test]
+fn a_block_with_a_snapshot_changes_the_rows_it_does_not_see() {
+    let mut group = Group::of(2);
+    for (n, part) in ["", " PARTITION BY HASH (a) PARTITIONS 4"].into_iter().enumerate() {
+        let table = format!("s{n}");
+        group.run(&format!("CREATE TABLE {table} (a INT NOT NULL PRIMARY KEY, t TEXT, i BIGINT CHECK (i > 0)){part}"));
+        group.run(&format!("INSERT INTO {table} VALUES (1, 'ab', 1)"));
+        let mut client = group.nodes[0].client();
+        let mut change = |group: &mut Group, row: &str, alter: &str| {
+            client.ok("BEGIN ISOLATION LEVEL REPEATABLE READ");
+            client.ok(&format!("SELECT * FROM {table}"));
+            group.run(&format!("INSERT INTO {table} VALUES {row}"));
+            let sql = format!("ALTER TABLE {table} ALTER COLUMN {alter}");
+            let refused = client.simple(&sql).err().map(|e| e.code);
+            client.ok(if refused.is_some() { "ROLLBACK" } else { "COMMIT" });
+            group.pass_on(&sql);
+            refused
+        };
+        assert_eq!(change(&mut group, "(2, 'abcdef', 2)", "t TYPE VARCHAR(3)").as_deref(), Some("22001"), "{table}");
+        assert_eq!(change(&mut group, "(3, 'c   ', 3)", "t TYPE CHAR(8)"), None, "{table}");
+        assert_eq!(change(&mut group, "(4, 'd', 4)", "i TYPE NUMERIC(6,2)"), None, "{table}");
+        let asked = format!("SELECT a, t, length(t), i FROM {table} ORDER BY a");
+        let rows = group.nodes[0].client().ok(&asked).rows;
+        assert!(rows.len() == 4 && rows[2][2].as_deref() == Some("1"), "{table}: {rows:?}");
+        assert_eq!(group.nodes[1].client().ok(&asked).rows, rows, "{table}");
+    }
+}
+
 /// A temporary table is the session's alone: its values are nobody else's to
 /// compute, and nothing of it is sent.
 #[test]
