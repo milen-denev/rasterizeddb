@@ -4,6 +4,7 @@
 //! (`store::keys::may_hold`). What is left is read as ever.
 
 use super::*;
+use crate::core::rql::collation;
 
 /// Leaves out of `meta` the groups that hold no row of the key `q` names.
 pub(super) async fn narrow(q: &Query, meta: &mut TableMeta) {
@@ -30,11 +31,16 @@ fn named<'s>(q: &Query, meta: &TableMeta, schema: &'s crate::core::row::schema::
     let SetExpr::Select(s) = &q.body else { return None };
     let mut held = Vec::new();
     equal(s.selection.as_ref()?, &mut held);
+    let folding = collation::any(&schema.fields);
     let cells = |columns: &[String]| -> Option<(Vec<&'s SchemaField>, Vec<Vec<u8>>)> {
         columns
             .iter()
             .map(|column| {
                 let field = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column))?;
+                // (Under such a collation other bytes are equal too.)
+                if folding && !collation::of(&field.name, &schema.fields).is_binary() {
+                    return None;
+                }
                 // (By its exact name: `"Id"` and `id` are two columns.)
                 let (_, value) = held.iter().find(|(name, _)| name.folded() == field.name)?;
                 Some((field, stored(field, value)?))

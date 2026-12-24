@@ -1464,8 +1464,8 @@ pub(crate) fn key_columns(schema: &crate::core::row::schema::TableSchema) -> Opt
 
 /// Whether the rows of a table can be written one at a time: by
 /// [`key_columns`], or, with a unique key that may hold NULL or covers part
-/// of the table, by all their values. So are a column-only table's, which can
-/// have no key: a refusal would ask for one it does not take.
+/// of the table, by all their values. So are a column-only table's, with
+/// a key or without one.
 pub(crate) fn names_rows(schema: &crate::core::row::schema::TableSchema) -> bool {
     key_columns(schema).is_some()
         || schema.unique_keys.iter().any(|k| !k.is_deleted)
