@@ -9225,10 +9225,12 @@ mod tool_spelling_tests {
             "SELECT extract(epoch FROM age(a)) FROM t",
             "SELECT trim(both FROM lower(a)) FROM t",
             "SELECT * FROM upper(t.a) u",
-            "SELECT CAST('t' AS regclass), CAST(25 AS regtype), CAST($1 AS regclass), CAST(c AS oid) FROM t",
+            "SELECT CAST('t' AS regclass), CAST(25 AS regtype), CAST($1 AS regclass) FROM t",
         ] {
             assert_eq!(seen(kept), kept);
         }
+        // As `c::oid` is: an oid is held as a bigint.
+        assert_eq!(seen("SELECT CAST(c AS oid) FROM t"), "SELECT CAST(c AS bigint) FROM t");
         assert_eq!(
             seen("SELECT CAST(c AS regclass), CAST(CAST('t' AS REGCLASS) AS OID) FROM t"),
             "SELECT c::regclass, 't'::regclass::bigint FROM t"
