@@ -77,7 +77,6 @@ mod cursors;
 mod current_row;
 mod policy_paths;
 mod rights_in_force;
-mod moved_rows;
 pub(crate) mod privilege_statements;
 mod ssi_hint;
 #[cfg(test)]
@@ -4260,9 +4259,6 @@ struct SessionState {
     /// What the next statement this session runs is held to as the write of a
     /// view it was made of. Taken by that statement.
     through: Option<StdArc<view_writes::Through>>,
-    /// The next statement takes the rows an `UPDATE` moves to another
-    /// partition, or is that `UPDATE` (`moved_rows`). Taken by that statement.
-    moved: Option<StdArc<moved_rows::Moved>>,
     /// The target of the `MERGE` this statement is a step of, whose rights
     /// were asked of the `MERGE` whole (`merge_exec::AskedTarget`).
     merge_target: Option<String>,
@@ -4917,7 +4913,6 @@ impl SessionState {
             pieces_upserted: None,
             names_resolved: false,
             through: None,
-            moved: None,
             merge_target: None,
             reply_held: None,
             as_written: false,
@@ -14371,7 +14366,6 @@ where
 {
     let resolved = std::mem::take(&mut state.names_resolved);
     let through = state.through.take();
-    let moved = state.moved.take();
     let as_written = std::mem::take(&mut state.as_written);
     // This statement's alone: one it runs reports its own errors.
     let row_columns = std::mem::replace(&mut state.row_columns, RowColumns::Final);
@@ -14598,7 +14592,6 @@ where
         Some(Ok((answer, _held))) => {
             crate::core::rql::prepared::note_rewritten();
             state.through = through;
-            state.moved = moved;
             return Box::pin(execute_single_statement_unscoped(database, state, stream, &answer, result_formats, omit_description)).await;
         }
         Some(Err((code, message))) => return fail_statement(state, stream, &code, &message).await,
@@ -14610,7 +14603,6 @@ where
         Some(Ok(answer)) => {
             crate::core::rql::prepared::note_rewritten();
             state.through = through;
-            state.moved = moved;
             return Box::pin(execute_single_statement_unscoped(database, state, stream, &answer, result_formats, omit_description)).await;
         }
         Some(Err(message)) => return fail_statement(state, stream, sqlstate_for(&message), &message).await,
@@ -14793,7 +14785,6 @@ where
             }
             state.names_resolved = resolved;
             state.through = through;
-            state.moved = moved;
             return Box::pin(trigger_exec::rest_in_own_block(database, state, stream, given, result_formats, omit_description)).await;
         }
         Ok(locks) => locks,
@@ -15155,7 +15146,6 @@ where
                 Ok(trigger_exec::RanCalls::Wrote) => {
                     state.names_resolved = resolved;
                     state.through = through;
-                    state.moved = moved;
                     return Box::pin(trigger_exec::rest_in_own_block(database, state, stream, given, result_formats, omit_description)).await;
                 }
                 Ok(trigger_exec::RanCalls::Text(text)) => {
@@ -15372,7 +15362,6 @@ where
         Ok(trigger_exec::RanCalls::Wrote) => {
             state.names_resolved = resolved;
             state.through = through;
-            state.moved = moved;
             return Box::pin(trigger_exec::rest_in_own_block(database, state, stream, given, result_formats, omit_description)).await;
         }
         Ok(trigger_exec::RanCalls::Text(text)) => {
@@ -15621,7 +15610,6 @@ where
                 let was_partition = std::mem::replace(&mut state.partition_internal, true);
                 state.names_resolved = true;
                 state.through = through;
-                state.moved = moved;
                 // A role is told of a row that breaks a check what it wrote,
                 // by the columns of the table (`told_keys::with_its_row`).
                 let around = policy_paths::held_role(state).then(|| state.body_text.replace(text.clone()));
@@ -15631,7 +15619,6 @@ where
                 }
                 state.names_resolved = false;
                 state.through = None;
-                state.moved = None;
                 state.partition_internal = was_partition;
                 return ran;
             }
@@ -15834,7 +15821,6 @@ where
                     return fail_statement(state, stream, code, &message).await;
                 }
                 statements.through = through;
-                statements.moved = moved;
                 return Box::pin(declared_partition_statements::run_many(
                     database,
                     state,
@@ -15935,11 +15921,6 @@ where
     if let Some(through) = through.as_ref().filter(|_| !of_no_partition) {
         if let Err((code, message)) = view_writes::with_checks(database, through, stmt, &mut rls_checks) {
             return fail_statement(state, stream, code, &message).await;
-        }
-    }
-    if let Some(moved) = moved.as_ref().filter(|_| !of_no_partition) {
-        if let Err((code, message)) = Box::pin(moved.hold(database, state, stmt, &mut rls_checks)).await {
-            return fail_statement(state, stream, &code, &message).await;
         }
     }
     // A `RETURNING` that names the row as it was: written a row at a time,

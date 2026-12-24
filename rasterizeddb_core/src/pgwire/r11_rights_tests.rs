@@ -304,3 +304,89 @@ async fn notices(db: &Arc<Database>, s: &mut Session, sql: &str) -> Vec<String> 
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_row_is_deleted_and_inserted_to_the_triggers() {
+    let (db, mut s) = with_roles().await;
+    all(
+        &db,
+        &mut s,
+        &[
+            "CREATE TABLE mp (id INT, k INT, v INT, PRIMARY KEY (id, k)) PARTITION BY LIST (k)",
+            "CREATE TABLE mp1 PARTITION OF mp FOR VALUES IN (1)",
+            "CREATE TABLE mp2 PARTITION OF mp FOR VALUES IN (2)",
+            "CREATE FUNCTION lg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE '% % % % %', tg_table_name, tg_when, tg_op, \
+             CASE WHEN tg_op <> 'INSERT' THEN old.k END, CASE WHEN tg_op <> 'DELETE' THEN new.k END; \
+             IF tg_op = 'DELETE' THEN RETURN old; END IF; RETURN new; END $$",
+            "CREATE TRIGGER a AFTER INSERT OR UPDATE OR DELETE ON mp1 FOR EACH ROW EXECUTE FUNCTION lg()",
+            "CREATE TRIGGER b BEFORE INSERT OR UPDATE OR DELETE ON mp1 FOR EACH ROW EXECUTE FUNCTION lg()",
+            "INSERT INTO mp VALUES (1, 1, 1), (2, 1, 2), (3, 1, 3), (4, 1, 4)",
+            "CREATE TRIGGER a AFTER INSERT OR UPDATE OR DELETE ON mp2 FOR EACH ROW EXECUTE FUNCTION lg()",
+            "CREATE TRIGGER b BEFORE INSERT OR UPDATE OR DELETE ON mp2 FOR EACH ROW EXECUTE FUNCTION lg()",
+        ],
+    )
+    .await;
+    let moved = ["mp1 BEFORE UPDATE 1 2", "mp1 BEFORE DELETE 1 <NULL>", "mp2 BEFORE INSERT <NULL> 2", "mp1 AFTER DELETE 1 <NULL>", "mp2 AFTER INSERT <NULL> 2"];
+    assert_eq!(notices(&db, &mut s, "UPDATE mp SET k = 2 WHERE id = 1").await, moved);
+    // What references the row follows it, with a trigger of its own or none.
+    all(
+        &db,
+        &mut s,
+        &[
+            "CREATE TABLE ch (cid INT, id INT, k INT, FOREIGN KEY (id, k) REFERENCES mp ON UPDATE CASCADE ON DELETE CASCADE)",
+            "INSERT INTO ch VALUES (2, 2, 1), (3, 3, 1)",
+            "UPDATE mp SET k = 2 WHERE id = 2",
+            "CREATE TRIGGER a AFTER UPDATE ON ch FOR EACH ROW EXECUTE FUNCTION lg()",
+            "UPDATE mp SET k = 2 WHERE id = 3",
+        ],
+    )
+    .await;
+    assert_eq!(column(&db, &mut s, "SELECT k FROM ch ORDER BY cid").await, ["2", "2"]);
+    // One that a trigger keeps stays as it was, and is not in both.
+    all(
+        &db,
+        &mut s,
+        &[
+            "CREATE FUNCTION nul() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$",
+            "CREATE TRIGGER c BEFORE DELETE ON mp1 FOR EACH ROW EXECUTE FUNCTION nul()",
+        ],
+    )
+    .await;
+    assert!(column(&db, &mut s, "UPDATE mp SET k = 2 WHERE id = 4 RETURNING id").await.is_empty());
+    assert_eq!(column(&db, &mut s, "SELECT k FROM mp WHERE id = 4").await, ["1"]);
+    // And one that is not taken where it goes is gone, as PostgreSQL has it.
+    all(&db, &mut s, &["DROP TRIGGER c ON mp1", "CREATE TRIGGER c BEFORE INSERT ON mp2 FOR EACH ROW EXECUTE FUNCTION nul()"]).await;
+    assert!(column(&db, &mut s, "UPDATE mp SET k = 2 WHERE id = 4 RETURNING id").await.is_empty());
+    assert!(column(&db, &mut s, "SELECT k FROM mp WHERE id = 4").await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_row_is_judged_as_the_trigger_where_it_goes_leaves_it() {
+    let (db, mut s) = with_roles().await;
+    all(
+        &db,
+        &mut s,
+        &[
+            "CREATE TABLE mv (id INT, k INT, v INT NOT NULL, CONSTRAINT cv CHECK (v < 100)) PARTITION BY LIST (k)",
+            "CREATE TABLE mv1 PARTITION OF mv FOR VALUES IN (1)",
+            "CREATE TABLE mv2 PARTITION OF mv FOR VALUES IN (2)",
+            "INSERT INTO mv VALUES (1, 1, 1), (2, 1, 2), (3, 1, 3)",
+            "ALTER TABLE mv ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY p ON mv USING (true) WITH CHECK (v < 50)",
+            "GRANT ALL ON mv TO ra",
+            "CREATE FUNCTION less() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF new.v > 90 THEN new.v := 7; END IF; RETURN new; END $$",
+            "CREATE TRIGGER t BEFORE INSERT ON mv2 FOR EACH ROW EXECUTE FUNCTION less()",
+        ],
+    )
+    .await;
+    assert_eq!(column(&db, &mut s, "UPDATE mv SET k = 2, v = 500 WHERE id = 1 RETURNING v").await, ["7"]);
+    act_as(&mut s, Some("ra"));
+    assert_eq!(column(&db, &mut s, "UPDATE mv SET k = 2, v = 500 WHERE id = 2 RETURNING v").await, ["7"]);
+    let e = refused(&db, &mut s, "UPDATE mv SET k = 2, v = 60 WHERE id = 3").await;
+    assert!(e.contains("42501"), "{e}");
+    act_as(&mut s, None);
+    let e = told(&db, &mut s, "UPDATE mv SET k = 2, v = NULL WHERE id = 3", "CMD").await;
+    assert_eq!(e, "23502|null value in column \"v\" of relation \"mv2\" violates not-null constraint|Failing row contains (3, 2, null).");
+    let e = told(&db, &mut s, "UPDATE mv SET k = 3 WHERE id = 3", "C").await;
+    assert_eq!(e, "23514");
+}

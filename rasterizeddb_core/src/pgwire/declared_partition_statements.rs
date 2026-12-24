@@ -2281,8 +2281,6 @@ pub(super) struct Statements {
     into: Vec<String>,
     /// What each is held to as the write of a view (`view_writes`).
     pub(super) through: Option<std::sync::Arc<super::view_writes::Through>>,
-    /// The rows they write are moved by an `UPDATE` held to this.
-    pub(super) moved: Option<std::sync::Arc<super::moved_rows::Moved>>,
     /// The memory the texts were given.
     _room: crate::core::large_memory::Growth,
 }
@@ -3310,6 +3308,16 @@ impl Routes {
         &self.loaded.parent.partitions[at].name
     }
 
+    /// The place of the partition `name`.
+    pub(super) fn place(&self, name: &str) -> Option<usize> {
+        self.loaded.parent.partitions.iter().position(|p| p.name.eq_ignore_ascii_case(name))
+    }
+
+    /// The refusal of a row whose key no partition takes.
+    pub(super) fn no_partition(&self, key: &[Option<String>]) -> Failure {
+        no_partition(&self.loaded.parent, key)
+    }
+
     /// Whether a row with no partition gets one made.
     pub(super) fn grows(&self) -> bool {
         self.loaded.parent.analytics.is_some()
@@ -4292,9 +4300,9 @@ where
         return finish(database, state, stream, own_block, Err(failure), &[]).await;
     }
     // The triggers and the foreign keys' actions of all of them, once each has
-    // written its rows. (Rows that move to another partition are no foreign
-    // key's business, and each statement that moves them ends by itself.)
-    let each: analytics::Boxed<'_, io::Result<Ran>> = if verb != "INSERT" && counted > 1 && counted == statements.texts.len() {
+    // written its rows, and those that move to another partition are there:
+    // what references one finds it nowhere before.
+    let each: analytics::Boxed<'_, io::Result<Ran>> = if verb != "INSERT" && statements.texts.len() > 1 {
         let (statements, state) = (&statements, &mut *state);
         Box::pin(async move {
             let whole = super::trigger_exec::OverPartitions::new();
@@ -4305,9 +4313,6 @@ where
             }
             Ok(ran)
         })
-    } else if verb == "UPDATE" && counted < statements.texts.len() {
-        let part = run_each(database, state, &statements, verb, counted, result_formats, omit_description);
-        Box::pin(super::trigger_exec::moving_rows(part))
     } else {
         run_each(database, state, &statements, verb, counted, result_formats, omit_description)
     };
@@ -4450,11 +4455,20 @@ async fn run_each_of(
         }
     }
     let mixed = several && without_triggers.len() < statements.tables.len();
-    // The rows an UPDATE moves are held to it where they go.
-    let moved = match verb == "UPDATE" && counted < statements.texts.len() {
-        true => Some(std::sync::Arc::new(super::moved_rows::Moved::by(&statements.texts[0], statements.moved.as_deref()))),
-        false => statements.moved.clone(),
-    };
+    // The rows an UPDATE moves have been through their triggers as they were
+    // written (`moved_rows`): none fires as they are taken on.
+    let mut told = Vec::new();
+    if verb == "UPDATE"
+        && database.has_table(crate::core::rql::triggers::TRIGGER_TABLE)
+        && let Some(first) = statements.texts.get(counted)
+        && let Some(parent) = lock_set::relation_references(first).into_iter().find(|r| r.is_written())
+    {
+        let names = dp::partition_names(database, &parent.name, state.current_tx());
+        match crate::core::rql::statement_snapshot::apart(names).await {
+            Ok(names) => told = names,
+            Err(e) => return Ok(Ran { out, total, result: Err(engine(e)) }),
+        }
+    }
     let mut pieces = mixed.then(|| crate::core::rql::executor::InsertPieces::of(without_triggers.clone()));
     for (at_statement, sql) in statements.texts.iter().enumerate() {
         let own_count = at_statement < counted;
@@ -4484,7 +4498,10 @@ async fn run_each_of(
         // owner's policies: the UPDATE of each partition was. Held to them,
         // the copy was refused, or the row left where it was as well.
         state.through = if own_count { statements.through.clone() } else { None };
-        state.moved = moved.clone();
+        let fired_before = state.triggers_suppressed.len();
+        if !own_count {
+            state.triggers_suppressed.extend(told.iter().cloned());
+        }
         let one = internal_run(Box::pin(execute_single_statement(database, state, &mut sink, sql, result_formats, omit_description)));
         let ran = if !own_count && verb == "UPDATE" {
             // Moved as the statement left them, and no foreign key's business.
@@ -4507,7 +4524,7 @@ async fn run_each_of(
         };
         state.names_resolved = false;
         state.through = None;
-        state.moved = None;
+        state.triggers_suppressed.truncate(fired_before);
         state.native_capture = was_capturing;
         state.native_result = kept_result;
         state.partition_internal = was;
