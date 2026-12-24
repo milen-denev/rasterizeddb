@@ -1132,6 +1132,8 @@ pub(crate) async fn rows_of(
 pub(crate) fn alter_in_own_block<'a>(database: &'a Arc<Database>, sql: &'a str) -> Boxed<'a, Result<(), Failure>> {
     use crate::pgwire::view_statements::{open_own_block, run_resolved_ddl};
     Box::pin(crate::replication::Replication::local_only(async move {
+        // What it says is said by the statement it is run for.
+        let _notices = crate::core::notice::hold();
         let mut own = Own::new(database, "rdb_analytics");
         // (It waits for the table as any statement does.)
         own.state.lock_timeout_ms = None;

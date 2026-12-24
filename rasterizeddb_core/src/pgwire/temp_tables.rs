@@ -63,6 +63,61 @@ struct CreateTemp {
     template: String,
 }
 
+/// `CREATE TABLE pg_temp.t` as the `CREATE TEMP TABLE t` it is: the schema
+/// makes a table temporary without the word. (It made a permanent `t`.)
+/// `None` for any other statement; an `UNLOGGED` one is refused, and a view
+/// or a sequence, as with the word.
+pub(super) fn as_temporary(stmt: &str) -> Option<Result<String, (&'static str, String)>> {
+    if !crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "CREATE")
+        || !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"pg_temp")
+    {
+        return None;
+    }
+    let (toks, spans) = lock_set::tokens_spanned(stmt);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    let mut at = 1;
+    if kw(at, "GLOBAL") || kw(at, "LOCAL") {
+        at += 1;
+    }
+    let temporary = kw(at, "TEMP") || kw(at, "TEMPORARY");
+    let unlogged = kw(at, "UNLOGGED");
+    if temporary || unlogged {
+        at += 1;
+    }
+    if kw(at, "OR") && kw(at + 1, "REPLACE") {
+        at += 2;
+    }
+    let other = ["VIEW", "SEQUENCE"].into_iter().find(|w| kw(at, w));
+    if !kw(at, "TABLE") && other.is_none() {
+        return None;
+    }
+    let table = at;
+    at += 1;
+    if kw(at, "IF") && kw(at + 1, "NOT") && kw(at + 2, "EXISTS") {
+        at += 3;
+    }
+    let theirs = match toks.get(at)? {
+        Tok::Word { text, quoted: true } => matches!(*text, "pg_temp" | crate::core::rql::own_temporaries::SCHEMA),
+        Tok::Word { text, quoted: false } => {
+            text.eq_ignore_ascii_case("pg_temp") || text.eq_ignore_ascii_case(crate::core::rql::own_temporaries::SCHEMA)
+        }
+        _ => false,
+    };
+    if !theirs || toks.get(at + 1) != Some(&Tok::Punct('.')) {
+        return None;
+    }
+    if let Some(what) = other {
+        return Some(Err(("0A000", format!("CREATE TEMPORARY {what} is not supported yet"))));
+    }
+    if unlogged {
+        return Some(Err(("42P16", "only temporary relations may be created in temporary schemas".to_string())));
+    }
+    let name = spans.get(at + 2)?.start;
+    let (table, schema) = (spans[table].start, spans[at].start);
+    let word = if temporary { "" } else { "TEMP " };
+    Some(Ok(format!("{}{word}{}{}", &stmt[..table], &stmt[table..schema], &stmt[name..])))
+}
+
 fn parse_create_temp(stmt: &str) -> Option<Result<CreateTemp, (&'static str, String)>> {
     let text = stmt.trim().trim_end_matches(';').trim_end();
     if !crate::core::sql_scan::starts_with_keyword(text, "CREATE") {
@@ -157,7 +212,16 @@ pub(super) async fn handle_create<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let Some(parsed) = parse_create_temp(stmt) else {
+    // (Read already where a client wrote it; a body's statement was not.)
+    let named = match as_temporary(stmt) {
+        Some(Err((code, message))) => {
+            fail_statement(state, stream, code, &message).await?;
+            return Ok(true);
+        }
+        Some(Ok(text)) => Some(text),
+        None => None,
+    };
+    let Some(parsed) = parse_create_temp(named.as_deref().unwrap_or(stmt)) else {
         return Ok(false);
     };
     let create = match parsed {
@@ -580,6 +644,23 @@ mod tests {
             assert_eq!(written_transition(&temps, other), None, "{other}");
         }
         assert!(of_a_called_body(&temps).is_empty());
+    }
+
+    #[test]
+    fn the_schema_makes_a_table_temporary() {
+        let of = |sql: &str| as_temporary(sql).map(|r| r.map_err(|(code, _)| code));
+        for (sql, expected) in [
+            ("CREATE TABLE pg_temp.t (a INT)", "CREATE TEMP TABLE t (a INT)"),
+            ("create table if not exists \"pg_temp\" . \"T\"(a int)", "create TEMP table if not exists \"T\"(a int)"),
+            ("CREATE LOCAL TEMP TABLE PG_TEMP.t AS SELECT 1", "CREATE LOCAL TEMP TABLE t AS SELECT 1"),
+        ] {
+            assert_eq!(of(sql), Some(Ok(expected.to_string())), "{sql}");
+        }
+        assert_eq!(of("CREATE UNLOGGED TABLE pg_temp.t (a INT)"), Some(Err("42P16")));
+        assert_eq!(of("CREATE OR REPLACE VIEW pg_temp.v AS SELECT 1"), Some(Err("0A000")));
+        for sql in ["CREATE TABLE pg_temp (a INT)", "CREATE TABLE t (a text DEFAULT 'pg_temp.t')", "SELECT 1 FROM pg_temp.t"] {
+            assert_eq!(of(sql), None, "{sql}");
+        }
     }
 
     #[test]

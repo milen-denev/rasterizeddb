@@ -26630,6 +26630,7 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
                     "ALTER TABLE IF EXISTS {}: relation absent, nothing to do",
                     first.table_name
                 );
+                crate::core::notice::skipped("00000", format_args!("relation \"{}\" does not exist", first.table_name));
                 return ddl_ok(0);
             }
         }
@@ -29375,7 +29376,7 @@ async fn alter_table_action(
                 let message = format!("column \"{name}\" of relation \"{}\" already exists", plan.table_name);
                 return if if_not_exists {
                     if !companion {
-                        crate::core::notice::push("NOTICE", "42701", format!("{message}, skipping"));
+                        crate::core::notice::skipped("42701", format_args!("{message}"));
                     }
                     ddl_ok(0)
                 } else {
@@ -29966,6 +29967,15 @@ async fn alter_table_action(
                 }
                 _ => {
                     return if if_exists {
+                        // (A name in quotes that only another case has is
+                        // marked: `exact_names::without_absent`.)
+                        let written = name.trim_end_matches('\u{1f}');
+                        if !nullable::is_hidden(written) && DROPPING_COMPANION.try_with(|_| ()).is_err() {
+                            crate::core::notice::skipped(
+                                "00000",
+                                format_args!("column \"{written}\" of relation \"{}\" does not exist", plan.table_name),
+                            );
+                        }
                         ddl_ok(0)
                     } else {
                         ddl_error(&format!("column '{}' does not exist", name))
@@ -30266,6 +30276,10 @@ async fn alter_table_action(
                     };
                     if quoted && !names().any(|n| n == name) && names().any(|n| n.eq_ignore_ascii_case(name)) {
                         if if_exists {
+                            crate::core::notice::skipped(
+                                "00000",
+                                format_args!("constraint \"{name}\" of relation \"{}\" does not exist", plan.table_name),
+                            );
                             return ddl_ok(0);
                         }
                         return ddl_error(&format!(
@@ -30422,6 +30436,12 @@ async fn alter_table_action(
                         "ALTER TABLE {}: no stored constraint matched ({}); IF EXISTS makes that a no-op",
                         plan.table_name, description
                     );
+                    if let Some(name) = &dropped {
+                        crate::core::notice::skipped(
+                            "00000",
+                            format_args!("constraint \"{name}\" of relation \"{}\" does not exist", plan.table_name),
+                        );
+                    }
                     return ddl_ok(0);
                 }
                 return ddl_error(&format!(
@@ -30455,6 +30475,7 @@ async fn alter_table_action(
                     "Constraint '{}' already exists on '{}'; IF NOT EXISTS makes that success",
                     name, plan.table_name
                 );
+                crate::core::notice::skipped("42P07", format_args!("relation \"{name}\" already exists"));
                 return ddl_ok(0);
             }
             let keyword = |word: &str| crate::core::rql::join::find_keyword(&description, word, 0).is_some();
@@ -30529,6 +30550,7 @@ async fn alter_table_action(
                                  that success",
                                 key.name, plan.table_name
                             );
+                            crate::core::notice::skipped("42P07", format_args!("relation \"{}\" already exists", key.name));
                             return ddl_ok(0);
                         }
                         return ddl_error(&format!(
@@ -31752,6 +31774,7 @@ async fn execute_create_path_index(sql: &str, database: &Arc<Database>) -> Vec<u
         .any(|i| i.name.eq_ignore_ascii_case(&statement.name))
     {
         return if statement.if_not_exists {
+            crate::core::notice::skipped("42P07", format_args!("relation \"{}\" already exists", statement.name));
             ddl_ok(0)
         } else {
             ddl_error(&format!(
@@ -31886,6 +31909,7 @@ async fn execute_create_index(sql: &str, database: &Arc<Database>) -> Vec<u8> {
 
     if index_name_taken(database, &name).is_some() {
         return if statement.if_not_exists {
+            crate::core::notice::skipped("42P07", format_args!("relation \"{name}\" already exists"));
             ddl_ok(0)
         } else {
             ddl_error(&format!("relation \"{}\" already exists", name))
@@ -32098,6 +32122,9 @@ async fn execute_drop_path_index(sql: &str, database: &Arc<Database>) -> Vec<u8>
         }
         // Not an error when the index is one this engine never stored: an
         // ordinary index is a no-op here, so dropping it is one too.
+        if if_exists && !name.starts_with("rdb_search") {
+            crate::core::notice::skipped("00000", format_args!("index \"{name}\" does not exist"));
+        }
         return ddl_ok(0);
     };
 

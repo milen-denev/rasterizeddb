@@ -316,6 +316,7 @@ where
 {
     let mut result = result;
     if own_block {
+        let _notices = crate::core::notice::hold();
         let ended = Box::pin(super::end_own_block(database, state, result.is_ok())).await;
         if result.is_ok()
             && let Err((code, message)) = ended
@@ -1453,12 +1454,16 @@ where
             return Ok(true);
         }
     };
+    // What it says of the parent is said with its own completion: each
+    // statement it runs, the block's end too, took the notices with it.
+    let notices = crate::core::notice::hold();
     // Only now, for a role that may change the table: one that may not would
     // hold up its readers by asking.
     let result = match Box::pin(lock_with_partitions(database, state, &table)).await {
         Ok(loaded) => Box::pin(change_parent(database, state, stmt, &ddl, &table, &loaded)).await?,
         Err(failure) => Err(failure),
     };
+    drop(notices);
     finish(database, state, stream, own_block, result, &[]).await?;
     Ok(true)
 }
@@ -1845,6 +1850,7 @@ async fn carry_ddl(
         let sql = format!("TRUNCATE TABLE {}{}{}", quote_ident(&parent.name), with.0, with.1);
         return Ok(run_plain(database, state, &sql, false).await?.map(|_| "TRUNCATE TABLE".to_string()));
     }
+    let said = crate::core::notice::kept();
     for partition in &parent.partitions {
         // A partition that has the key keeps its own, as in PostgreSQL.
         if let Some((_, key)) = &key
@@ -1861,6 +1867,7 @@ async fn carry_ddl(
         if let Err(e) = run_plain(database, state, &theirs, !truncate).await? {
             return Ok(Err(e));
         }
+        crate::core::notice::forget_since(said);
     }
     if truncate {
         // The counters are the parent's, which holds no rows: restarted once

@@ -11407,6 +11407,16 @@ where
     // owner and stayed when the block was rolled back.
     let into_table = if prepared.is_none() { crate::core::sql_scan::select_into(stmt) } else { None };
     let stmt = into_table.as_deref().unwrap_or(stmt);
+    // `CREATE TABLE pg_temp.t`, before a right is asked for it.
+    let as_temporary;
+    let stmt = match temp_tables::as_temporary(stmt) {
+        None => stmt,
+        Some(Ok(text)) => {
+            as_temporary = text;
+            as_temporary.as_str()
+        }
+        Some(Err((code, message))) => return fail_statement(state, stream, code, &message).await,
+    };
     // `SUMMARIZE t`, `SHOW PARTITIONS FROM t`: the queries they are.
     let as_query;
     let stmt = match crate::core::rql::analytics::as_query(database, stmt) {
