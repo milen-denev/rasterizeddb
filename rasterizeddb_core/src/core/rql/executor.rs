@@ -4148,7 +4148,7 @@ pub async fn substitute_in_subqueries(
             break;
         };
         let found = found?;
-        if let Some(text) = crate::core::rql::collation_given::quantified_on_keys(&current, &found, database) {
+        if let Some(text) = crate::core::rql::collation_given::quantified_on_keys(&current, &found, database)? {
             current = text;
             continue;
         }
