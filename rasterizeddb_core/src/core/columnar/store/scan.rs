@@ -612,6 +612,10 @@ pub(crate) async fn bytes<S: StorageIO>(
             out.extend_from_slice(&some);
         }
         account.after(before, out.capacity() as u64)?;
+        // A row failed: no row after it is wanted.
+        if crate::core::row::late_error::scans() && crate::core::row::late_error::met() {
+            return Ok((out, more));
+        }
     }
     if out.is_empty() || limit.is_none_or(|k| found < k) {
         let mut iterator = waiting(table).await?;

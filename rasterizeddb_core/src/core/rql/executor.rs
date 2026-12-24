@@ -14361,6 +14361,18 @@ fn may_fail(condition: &str) -> bool {
     crate::core::rql::replicated_values::calls_volatile(condition)
 }
 
+/// Whether `expr` does more than read or join up what a row holds, so that
+/// computing it can fail.
+fn computes(expr: &crate::core::rql::expr::Expr) -> bool {
+    use crate::core::rql::expr::Expr;
+    match expr {
+        Expr::Column(_) | Expr::Literal { .. } | Expr::Null => false,
+        Expr::Coalesce(of) => of.iter().any(computes),
+        Expr::Concat(a, b) => computes(a) || computes(b),
+        _ => true,
+    }
+}
+
 /// `condition` with each run of whitespace outside quotes as one space, and
 /// one between a bracket and an `AND` or `OR` it touches: the readers of a
 /// joined write's condition look for ` AND `.
@@ -37531,6 +37543,12 @@ async fn execute_query_rows_body(
         && crate::core::row::late_error::watched()
         && query_row.order_by.as_deref().is_none_or(|by| led_by_a_key(by, &schema))
         && !(distinct || has_distinct_on || has_windows || has_order_exprs || row_lock.is_some());
+    // A scan in no asked order then reads in the table's, by one worker: only
+    // where a row can fail at all.
+    let scan_ends_at_an_error = ends_at_an_error
+        && query_row.order_by.is_none()
+        && (value_slots.iter().any(|(_, slot, _)| matches!(slot, SlotValue::RowExpression(expr, ..) if computes(expr)))
+            || may_fail(&query_row.where_clause));
     // Nothing below is left to do to a row but what the scan was told to:
     // its rows are the client's as it makes them.
     // Those of several partitions have no shape: they are retyped and trimmed
@@ -37662,6 +37680,9 @@ async fn execute_query_rows_body(
     if let Some(stream) = &stream {
         stream.arm(scan_shape.is_some());
     }
+    if scan_ends_at_an_error {
+        crate::core::row::late_error::scan_ends_at_an_error(true);
+    }
     {
         let mut scanned = crate::core::vector::nearest_scope(nearest_keep, crate::core::row::shaped::scope(scan_shape, source
             .query_bytes_reporting(
@@ -37683,6 +37704,9 @@ async fn execute_query_rows_body(
                 tx,
             )))
             .await;
+        if scan_ends_at_an_error {
+            crate::core::row::late_error::scan_ends_at_an_error(false);
+        }
         if let Some(stream) = &stream {
             stream.disarm();
         }

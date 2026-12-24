@@ -12,9 +12,17 @@
 //! must fail whole ([`apart`]).
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-type Kept = Arc<Mutex<Option<String>>>;
+#[derive(Default)]
+struct Watch {
+    error: Mutex<Option<String>>,
+    /// The scan under way gives the rows before one that fails ([`scans`]).
+    scans: AtomicBool,
+}
+
+type Kept = Arc<Watch>;
 
 tokio::task_local! {
     static KEPT: Option<Kept>;
@@ -24,7 +32,7 @@ tokio::task_local! {
 pub(crate) async fn watching<F: Future>(fut: F) -> (F::Output, Option<String>) {
     let kept: Kept = Arc::default();
     let out = KEPT.scope(Some(kept.clone()), fut).await;
-    let late = kept.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let late = kept.error.lock().unwrap_or_else(PoisonError::into_inner).take();
     (out, late)
 }
 
@@ -47,7 +55,7 @@ pub(crate) fn keep(error: &str) -> bool {
     }
     KEPT.try_with(|kept| {
         if let Some(kept) = kept {
-            *kept.lock().unwrap_or_else(PoisonError::into_inner) = Some(error.to_string());
+            *kept.error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error.to_string());
         }
     })
     .is_ok()
@@ -55,8 +63,24 @@ pub(crate) fn keep(error: &str) -> bool {
 
 /// Whether an error was kept: the rows end where it was met.
 pub(crate) fn met() -> bool {
-    KEPT.try_with(|kept| kept.as_ref().is_some_and(|kept| kept.lock().unwrap_or_else(PoisonError::into_inner).is_some()))
+    KEPT.try_with(|kept| kept.as_ref().is_some_and(|kept| kept.error.lock().unwrap_or_else(PoisonError::into_inner).is_some()))
         .unwrap_or(false)
+}
+
+/// Tells the scans run until this is called with `false` that a row of theirs
+/// may fail and that the rows before it are wanted: they read in the table's
+/// order, since "before" means nothing to workers side by side.
+pub(crate) fn scan_ends_at_an_error(on: bool) {
+    let _ = KEPT.try_with(|kept| {
+        if let Some(kept) = kept {
+            kept.scans.store(on, Ordering::Relaxed);
+        }
+    });
+}
+
+/// Whether the scan that asks was told so ([`scan_ends_at_an_error`]).
+pub(crate) fn scans() -> bool {
+    KEPT.try_with(|kept| kept.as_ref().is_some_and(|kept| kept.scans.load(Ordering::Relaxed))).unwrap_or(false)
 }
 
 #[cfg(test)]

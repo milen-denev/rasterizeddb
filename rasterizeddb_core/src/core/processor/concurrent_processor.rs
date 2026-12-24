@@ -3263,6 +3263,13 @@ impl ConcurrentProcessor {
         if let Some(shape) = crate::core::row::shaped::armed(requested_row_fetch.columns_fetching_data.len()) {
             shape.scan_starts();
         }
+        // The rows before one that fails are wanted (`row::late_error`), and
+        // the cache holds what it has in no order.
+        let ends_at_an_error = order_by.is_none() && crate::core::row::late_error::scans();
+        let generation = generation.filter(|_| !ends_at_an_error);
+        if ends_at_an_error {
+            iterator.set_in_order(true);
+        }
         // ORDER BY requires materialized Row structs to sort by column value;
         // fall back to the row-mode path and serialize at the end.
         if order_by.is_some() {
@@ -3425,7 +3432,12 @@ impl ConcurrentProcessor {
         if let Some(e) = pointer_read_error {
             return Err(e.into());
         }
-        Self::check_worker_outcome(join_results, &eval_error)?;
+        if let Err(e) = Self::check_worker_outcome(join_results, &eval_error) {
+            // One worker read in order: what it gathered is every row before.
+            if !(ends_at_an_error && crate::core::row::late_error::keep(&e.to_string())) {
+                return Err(e);
+            }
+        }
 
         // Drain bytes chunks; pick the largest as the base to avoid copying it.
         let mut chunks: Vec<Vec<u8>> = Vec::new();

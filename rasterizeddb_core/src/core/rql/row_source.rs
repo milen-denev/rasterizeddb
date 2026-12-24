@@ -425,8 +425,10 @@ impl RowSource {
         };
         let ordered = order_by.is_some();
         let whole = !ordered && limit.is_none();
+        // One partition after another, none after a row that failed.
+        let in_turn = !ordered && crate::core::row::late_error::scans();
         let enough = |got: &[(Vec<u8>, bool)]| {
-            !ordered
+            in_turn && crate::core::row::late_error::met() || !ordered
                 && limit.is_some_and(|k| {
                     got.iter().map(|(b, _)| crate::core::row::row::count_serialized_rows(b)).sum::<u64>() >= k
                 })
@@ -608,6 +610,7 @@ impl FanOut {
         let width = if hook.is_some() { 1 } else { FANOUT_IN_FLIGHT };
         #[cfg(not(test))]
         let width = FANOUT_IN_FLIGHT;
+        let width = if crate::core::row::late_error::scans() { 1 } else { width };
         for (group, chunk) in self.parts.chunks(width).enumerate() {
             if enough(&out) {
                 break;

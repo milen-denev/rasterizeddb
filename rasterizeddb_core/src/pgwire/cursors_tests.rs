@@ -608,6 +608,46 @@ async fn a_read_that_fails_at_a_late_row_gives_the_rows_before_it() {
     }
 }
 
+/// The same where the condition fails, and in a table that several workers
+/// would read: every row before the failing one, in the table's order. What
+/// each step answers is PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_condition_that_fails_at_a_late_row_gives_the_rows_before_it() {
+    let mut kinds = vec!["", " PARTITION BY RANGE (id)"];
+    if cfg!(all(feature = "columnar", not(feature = "enable_long_row"))) {
+        kinds.extend([" USING columnar", " USING column_only"]);
+    }
+    for kind in kinds {
+        let db = db().await;
+        let mut s = session(&db);
+        ok(&db, &mut s, &format!("CREATE TABLE lw (id int, v int){kind}")).await;
+        if kind.contains("PARTITION") {
+            ok(&db, &mut s, "CREATE TABLE lw1 PARTITION OF lw FOR VALUES FROM (0) TO (5000)").await;
+            ok(&db, &mut s, "CREATE TABLE lw2 PARTITION OF lw FOR VALUES FROM (5000) TO (16000)").await;
+            ok(&db, &mut s, "CREATE TABLE lw3 PARTITION OF lw FOR VALUES FROM (16000) TO (90000)").await;
+        }
+        ok(&db, &mut s, "INSERT INTO lw SELECT g, g FROM generate_series(1, 40000) g").await;
+        for (read, before, next, left) in [
+            ("SELECT id FROM lw WHERE 60000 / (15001 - id) <> 7", 13920, "14992,14993,14994,14995,14996", 4),
+            ("SELECT id FROM lw WHERE 60000 / (15001 - id) <> 7 LIMIT 14000", 13920, "14992,14993,14994,14995,14996", 4),
+            ("SELECT id, 60000 / (15001 - id) FROM lw WHERE id > 10", 14985, "14996,14997,14998,14999,15000", 0),
+            ("SELECT id, 60000 / (15002 - id) FROM lw WHERE 60000 / (15001 - id) <> 7", 13920, "14992,14993,14994,14995,14996", 4),
+        ] {
+            ok(&db, &mut s, "BEGIN").await;
+            ok(&db, &mut s, &format!("DECLARE c CURSOR FOR {read}")).await;
+            assert_eq!(tag(&db, &mut s, &format!("MOVE {before} FROM c")).await, format!("MOVE {before}"), "{kind}: {read}");
+            assert_eq!(ids(&ok(&db, &mut s, "FETCH 5 FROM c").await), next, "{kind}: {read}");
+            if left > 0 {
+                assert_eq!(tag(&db, &mut s, &format!("MOVE {left} FROM c")).await, format!("MOVE {left}"), "{kind}: {read}");
+            }
+            refused(&db, &mut s, "FETCH 1 FROM c", "22012").await;
+            ok(&db, &mut s, "ROLLBACK").await;
+            // Asked for whole, it fails whole.
+            assert_eq!(send_frames(&db, &mut s, read).await.as_deref(), Some("22012"), "{kind}: {read}");
+        }
+    }
+}
+
 /// The same over a join, over a `UNION ALL`, and in the order of a key; what
 /// is sorted or made distinct first fails before its first row, as in
 /// PostgreSQL 18.
