@@ -271,7 +271,7 @@ async fn a_rolled_back_delete_is_not_forgotten_as_one_that_committed() {
     ok(&db, &mut s, "DELETE FROM rb WHERE id = 1").await;
     let tx = db.transactions.begin();
     let seen = table.visibility_for(tx);
-    assert_eq!(Box::pin(store::delete_where(&table, "id <= 100", None, &seen, tx)).await.unwrap(), 99);
+    assert_eq!(Box::pin(store::delete_where(&table, "id <= 100", None, None, &seen, tx)).await.unwrap(), 99);
     drop(seen);
     let of_it = |m: &crate::core::columnar::group::Manifest| m.marks.values().any(|m| m.sets().iter().any(|(by, _)| *by == tx));
     assert!(of_it(&manifest(&table).await));

@@ -572,3 +572,39 @@ async fn a_foreign_key_from_a_column_only_table_is_kept() {
         }
     }
 }
+
+/// A condition the columnar engine does not compute is asked of each row
+/// where it lies: the rows it does not hold for are not written. One that
+/// answers anew each time is asked once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_condition_asked_row_by_row_brings_out_its_rows_only() {
+    use crate::core::row::row_pointer::ROW_POINTER_RECORD_LEN;
+    use crate::core::storage_providers::traits::StorageIO;
+    let _on = SWITCH.read().await;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE rr (id INT, n TEXT COLLATE rdb_ci, v INT) USING column_only").await;
+    ok(&db, &mut s, "INSERT INTO rr SELECT i, CASE WHEN i % 10 <> 0 THEN 'Name' || i % 100 END, i FROM generate_series(1, 500) i").await;
+    move_now(&db, "rr").await;
+    let table = super::columnar_marks_tests::stored(&db, "rr");
+    let slots = || async { table.io_pointers().unwrap().get_len().await / ROW_POINTER_RECORD_LEN as u64 };
+    let before = slots().await;
+    for (sql, want) in [
+        ("UPDATE rr SET v = -v WHERE n = 'NAME7' AND id < 200 RETURNING id", "107;7 UPDATE 2"),
+        ("DELETE FROM rr WHERE n = 'nAME8' OR n = 'NAME9'", "DELETE 10"),
+        ("DELETE FROM rr WHERE n = 'NAME11' RETURNING id", "11;111;211;311;411 DELETE 5"),
+        ("UPDATE rr SET v = 0 WHERE NOT (n = 'NAME7') AND id <= 12", "UPDATE 7"),
+        ("UPDATE rr SET v = 1 WHERE n = 'none'", "UPDATE 0"),
+        ("SELECT count(*), sum(v) FROM rr", "485,121849 SELECT 1"),
+    ] {
+        assert_eq!(said(&db, &mut s, sql).await, want, "{sql}");
+    }
+    assert!(slots().await - before < 100, "rows the condition does not hold for were written");
+    for (sql, want) in [
+        ("UPDATE rr SET v = 2 WHERE random() < 0", "UPDATE 0"),
+        ("UPDATE rr SET v = 2 WHERE random() >= 0", "UPDATE 485"),
+        ("SELECT count(*), sum(v) FROM rr", "485,970 SELECT 1"),
+    ] {
+        assert_eq!(said(&db, &mut s, sql).await, want, "{sql}");
+    }
+}

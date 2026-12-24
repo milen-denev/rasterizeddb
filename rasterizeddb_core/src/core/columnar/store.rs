@@ -1604,14 +1604,21 @@ impl RowShape {
         RowShape { live, all }
     }
 
-    /// The live columns of the group in `bytes`. One the group was written
-    /// without is `None`: it reads NULL.
+    /// The live columns of the group in `bytes` that a row is made of. One
+    /// the group was written without is `None`: it reads NULL.
     fn columns(&self, bytes: &[u8], g: &GroupMeta) -> io::Result<Vec<Option<Column>>> {
+        let mut read = vec![false; self.live.len()];
+        for (_, from) in &self.all {
+            if let FromGroup::Column(at) | FromGroup::IsNull(at) | FromGroup::Key(at, _) = from {
+                read[*at] = true;
+            }
+        }
         self.live
             .iter()
-            .map(|(f, _)| match g.fields.iter().position(|o| *o == f.write_order) {
-                Some(k) => group::decode_column(bytes, &g.columns[k]).map(Some).map_err(io::Error::other),
-                None => Ok(None),
+            .zip(read)
+            .map(|((f, _), read)| match g.fields.iter().position(|o| *o == f.write_order) {
+                Some(k) if read => group::decode_column(bytes, &g.columns[k]).map(Some).map_err(io::Error::other),
+                _ => Ok(None),
             })
             .collect()
     }
@@ -1666,6 +1673,44 @@ impl RowShape {
         row
     }
 
+    /// Notes in `hit` for which rows of the group `columns` are of, from row
+    /// `first` on, the condition `plan` was made of is true. One that is gone
+    /// is not asked: the condition may fail on it.
+    fn ask(
+        &self,
+        plan: &crate::core::processor::transformer::TransformerPlan,
+        fields: &[SchemaField],
+        columns: &[Option<Column>],
+        gone: &Gone,
+        first: usize,
+        hit: &mut [bool],
+    ) -> Result<(), &'static str> {
+        use crate::core::processor::concurrent_processor::{build_write_order_map, RowView};
+        use crate::core::processor::transformer::TransformerProcessor;
+        let mut transformers = smallvec::SmallVec::new();
+        let mut between = smallvec::SmallVec::new();
+        let mut processor = TransformerProcessor::new(&mut transformers, &mut between);
+        processor.load_plan(plan);
+        let mut answers = smallvec::SmallVec::new();
+        let mut places: smallvec::SmallVec<[u8; 32]> = smallvec::SmallVec::new();
+        let mut cell = Vec::new();
+        let mut row = crate::core::row::row::Row::default();
+        for (i, hit) in (first..).zip(hit.iter_mut()) {
+            if gone.as_ref().is_some_and(|bits| marks::bit(bits, i)) {
+                continue;
+            }
+            row.columns.clear();
+            row.columns.extend(self.row(columns, i, &mut cell).columns_writing_data.into_iter().map(|c| {
+                crate::core::row::row::Column { schema_id: c.write_order, data: c.data, column_type: c.column_type }
+            }));
+            if places.is_empty() {
+                build_write_order_map(&mut places, &row, fields);
+            }
+            *hit = processor.execute_row(&RowView::new(&row, &places), &mut answers).map_err(|e| e.as_str())?;
+        }
+        Ok(())
+    }
+
     /// Writes the rows of `g` that `wanted` says yes to into `table`'s row
     /// files, as `tx`: how many. The caller keeps the group's bytes where
     /// they are.
@@ -1705,15 +1750,18 @@ impl RowShape {
 /// transaction's own by then. Another transaction that wants one of them
 /// waits for this one to end.
 ///
-/// A condition the columnar engine does not compute brings every row, and
-/// the statement's own reading of the row files decides: for a table of as
-/// many rows as the row executor is given copies of (`exec::fallback`), and
+/// A condition the columnar engine does not compute is asked of each row the
+/// way the row executor asks it ([`rows_matching`], by `by_row`). One that
+/// may answer anew each time it is asked (`random()`) is not, for the row
+/// files are asked it again: it brings every row, for a table of as many
+/// rows as the row executor is given copies of (`exec::fallback`), and is
 /// refused for a larger one.
 ///
 /// A change stream is not told: no row has changed yet.
 pub async fn take_out(
     table: &Arc<Table<crate::core::storage_providers::backend::DbStorageProvider>>,
     written: Option<(&str, Option<&str>)>,
+    by_row: Option<ByRow<'_>>,
     visibility: &Visibility,
     tx: u64,
 ) -> io::Result<u64> {
@@ -1738,12 +1786,21 @@ pub async fn take_out(
         Some((condition, alias)) => match super::exec::matching_rows(table.clone(), condition, alias, visibility).await {
             Ok(hits) => hits,
             Err(e) if e.starts_with("0A000") => {
-                let all = every_row(seen(&**table, visibility).await?);
-                let rows: u64 = all.iter().map(|(_, hit, _)| hit.iter().filter(|h| **h).count() as u64).sum();
-                if rows > super::exec::fallback::most_rows() {
-                    return Err(io::Error::new(io::ErrorKind::Unsupported, e));
+                let asked = match by_row.filter(|_| !answers_anew(condition)) {
+                    Some(by_row) => rows_matching(&**table, by_row, visibility).await?,
+                    None => None,
+                };
+                match asked {
+                    Some(hits) => hits,
+                    None => {
+                        let all = every_row(seen(&**table, visibility).await?);
+                        let rows: u64 = all.iter().map(|(_, hit, _)| hit.iter().filter(|h| **h).count() as u64).sum();
+                        if rows > super::exec::fallback::most_rows() {
+                            return Err(io::Error::new(io::ErrorKind::Unsupported, e));
+                        }
+                        all
+                    }
                 }
-                all
             }
             Err(e) => return Err(io::Error::other(e)),
         },
@@ -1772,6 +1829,79 @@ pub async fn take_out(
     work.await
 }
 
+/// A condition as the row executor reads it, and the columns it fetches for
+/// it.
+pub type ByRow<'a> = (&'a str, &'a crate::core::row::row::RowFetch);
+
+/// Whether `condition` may answer otherwise when it is asked of a row again,
+/// or do something a second time. Told by the words in it, a name that only
+/// holds one too: such a condition costs more, and is answered alike. (The
+/// bodies of the functions it calls stand in it by now.)
+fn answers_anew(condition: &str) -> bool {
+    const WORDS: [&[u8]; 10] = [
+        b"random",
+        b"clock_timestamp",
+        b"timeofday",
+        b"nextval",
+        b"setval",
+        b"uuid_generate",
+        b"uuidv4",
+        b"uuidv7",
+        b"advisory",
+        b"set_config",
+    ];
+    condition.contains('(')
+        && (condition.contains(crate::core::js::CALL_FUNCTION)
+            || WORDS.iter().any(|w| crate::core::sql_scan::contains_ignore_ascii_case(condition, w)))
+}
+
+/// How many rows a condition is asked of between two looks at whether the
+/// statement is to end.
+const ASKED_AT_ONCE: usize = 4096;
+
+/// The rows of column-only `table`'s row groups, as `visibility` sees them,
+/// that a condition is true for, each asked it as the row executor asks a row
+/// of the row files: what the columnar engine does not compute. `None` when
+/// that cannot read the condition either.
+///
+/// Slower than the engine, which reads a column at once, but no row is
+/// written for a condition that does not hold for it.
+async fn rows_matching<S: StorageIO>(
+    table: &Table<S>,
+    (clause, fetch): ByRow<'_>,
+    visibility: &Visibility,
+) -> io::Result<Option<Vec<super::exec::Hits>>> {
+    use crate::core::processor::concurrent_processor::ConcurrentProcessor;
+    let schema = Arc::new(table.schema.fields.clone());
+    let plan = match ConcurrentProcessor::prepare_query(clause, &schema) {
+        Ok((false, tokens)) => ConcurrentProcessor::compile_query_plan(&schema, &tokens).ok(),
+        _ => None,
+    };
+    let Some(plan) = plan else { return Ok(None) };
+    let read = &fetch.columns_fetching_data;
+    // (More columns than a row's places are counted for.)
+    if read.len() >= u8::MAX as usize {
+        return Ok(None);
+    }
+    let mut shape = RowShape::of(&table.schema.fields);
+    shape.all.retain(|(f, _)| read.iter().any(|c| c.schema_id == f.write_order));
+    let mut found = Vec::new();
+    for (g, gone) in seen(table, visibility).await? {
+        let bytes = read_group(&table.io_schema, &g).await?;
+        let columns = shape.columns(&bytes, &g)?;
+        drop(bytes);
+        let mut hit = vec![false; g.rows as usize];
+        for (n, some) in hit.chunks_mut(ASKED_AT_ONCE).enumerate() {
+            crate::core::cancel::step().await.map_err(|e| io::Error::other(e.as_str()))?;
+            shape.ask(&plan, &schema, &columns, &gone, n * ASKED_AT_ONCE, some).map_err(io::Error::other)?;
+        }
+        if hit.contains(&true) {
+            found.push((g, hit, gone));
+        }
+    }
+    Ok(Some(found))
+}
+
 /// Each row of `groups` that is not gone, as [`super::exec::matching_rows`]
 /// gives the rows a condition holds for.
 fn every_row(groups: Vec<SeenGroup>) -> Vec<super::exec::Hits> {
@@ -1794,10 +1924,14 @@ fn every_row(groups: Vec<SeenGroup>) -> Vec<super::exec::Hits> {
 /// With `analytics.delete_marks` off, each group that holds such a row is
 /// dropped, and its other rows are written as new groups, both as `tx`: a
 /// snapshot that sees `tx` committed reads the new groups, any other the old.
+///
+/// `by_row`: how to ask a condition the columnar engine does not compute
+/// ([`rows_matching`]). Each row is asked once, here or in the row files.
 pub async fn delete_where(
     table: &Arc<Table<crate::core::storage_providers::backend::DbStorageProvider>>,
     where_sql: &str,
     alias: Option<&str>,
+    by_row: Option<ByRow<'_>>,
     visibility: &Visibility,
     tx: u64,
 ) -> io::Result<u64> {
@@ -1818,13 +1952,17 @@ pub async fn delete_where(
         state.load(&**table).await?;
         refuse_moved(&**table, &mut state, visibility)?;
     }
-    let hits = super::exec::matching_rows(table.clone(), where_sql, alias, visibility).await.map_err(|e| {
-        if e.starts_with("0A000") {
-            io::Error::new(io::ErrorKind::Unsupported, e)
-        } else {
-            io::Error::other(e)
+    let hits = match super::exec::matching_rows(table.clone(), where_sql, alias, visibility).await {
+        Ok(hits) => hits,
+        Err(e) if e.starts_with("0A000") => {
+            let asked = match by_row {
+                Some(by_row) => rows_matching(&**table, by_row, visibility).await?,
+                None => None,
+            };
+            asked.ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, e))?
         }
-    })?;
+        Err(e) => return Err(io::Error::other(e)),
+    };
     if marked {
         return mark_rows(&**table, &hits, visibility, tx).await;
     }

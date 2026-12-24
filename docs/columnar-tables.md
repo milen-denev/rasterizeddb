@@ -115,9 +115,12 @@ change is that of the same change of a row table, plus reading the groups that c
 table whose every row is changed often is better a `columnar` one. The space of the old rows comes back
 when their groups are written again, in the background.
 
-- A condition the columnar engine does not compute, such as `random()`, a value inside a JSON
-  document, or a correlated subquery, takes every row of the table out of the groups. That is done for
-  tables of up to `RDB_COLUMN_ONLY_FALLBACK_ROWS` rows, and refused with `0A000` over that.
+- A condition the columnar engine does not compute, such as one on a value inside a JSON document or
+  on a case-insensitive column, is asked of the rows one by one. That is slower, and only the rows it
+  holds for are taken out.
+- A condition that answers anew each time it is asked, such as `random() < 0.1`, takes every row of the
+  table out of the groups, except in a `DELETE` without `RETURNING`. That is done for tables of up to
+  `RDB_COLUMN_ONLY_FALLBACK_ROWS` rows, and refused with `0A000` over that.
 - An `UPDATE` of a foreign key's column by an expression is checked once the rows are written; the
   statement fails and changes nothing if a new value has no parent.
 
@@ -425,7 +428,7 @@ None is needed in normal use. The variables are read from the environment at sta
 | `RDB_COLUMNAR_RECLAIM=0` | on | Space freed by a delete is not given back by itself, but at the next load into the table or by the periodic sweep. This also turns off what `RDB_COLUMNAR_MERGE=0` does. |
 | `RDB_COLUMNAR_MERGE=0` | on | Small column groups are not put together, and those that lost many rows are not written again without them. |
 | `RDB_COLUMN_ONLY_DELETE_MARKS=0` | on | An `UPDATE` or a `DELETE … WHERE` writes every group that holds a matching row again, as before 1.2.10. |
-| `RDB_COLUMN_ONLY_FALLBACK_ROWS` | 5,000,000 | The most rows a column-only table may have for a query the columnar engine does not run to be answered from a copy, and for an `UPDATE` or `DELETE` with a condition it does not compute; `0` refuses both. |
+| `RDB_COLUMN_ONLY_FALLBACK_ROWS` | 5,000,000 | The most rows a column-only table may have for a query the columnar engine does not run to be answered from a copy, and for an `UPDATE`, or a `DELETE` with `RETURNING`, whose condition answers anew each time (`random()`); `0` refuses both. |
 | `RDB_COLUMNAR_CRC=always` | first read | A column's checksum is verified at every read, not only the first time the server reads it. |
 
 Some have a setting that works without a restart and is kept over one. A superuser sets it in the

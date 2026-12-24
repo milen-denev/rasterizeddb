@@ -636,8 +636,7 @@ fn shell_refusal(name: &str) -> std::io::Error {
 ///
 /// With `collect` the rows of the groups are first written as rows
 /// ([`crate::core::columnar::store::take_out`]), where each is read as it is
-/// deleted; so are those a condition is asked of that the columnar engine
-/// does not compute.
+/// deleted; so are those of a condition no reader of the groups can ask.
 pub async fn delete_rows_routed(
     table: &Arc<Table<crate::core::storage_providers::backend::DbStorageProvider>>,
     where_clause: &str,
@@ -659,7 +658,16 @@ pub async fn delete_rows_routed(
         let seen = visibility.unwrap_or_else(|| table.target_visibility_under_lock(deleted_by));
         let condition = written_condition(where_clause, written);
         let marked = match condition {
-            Some((text, alias)) if collect.is_none() => match Box::pin(store::delete_where(table, text, alias, &seen, deleted_by)).await {
+            Some((text, alias)) if collect.is_none() => match Box::pin(store::delete_where(
+                table,
+                text,
+                alias,
+                Some((where_clause, &query_row_fetch)),
+                &seen,
+                deleted_by,
+            ))
+            .await
+            {
                 Ok(n) => Some(n),
                 Err(e) if e.kind() == std::io::ErrorKind::Unsupported => None,
                 Err(e) => return Err(e.into()),
@@ -668,7 +676,7 @@ pub async fn delete_rows_routed(
         };
         let (groups, taken) = match marked {
             Some(n) => (n, n),
-            None => (0, Box::pin(store::take_out(table, condition, &seen, deleted_by)).await?),
+            None => (0, Box::pin(store::take_out(table, condition, Some((where_clause, &query_row_fetch)), &seen, deleted_by)).await?),
         };
         let rows = table.delete_rows_stamping(where_clause, query_row_fetch, limit, deleted_by, Some(seen), collect).await?;
         if taken > 0 {
@@ -725,7 +733,8 @@ pub async fn update_rows_routed(
         crate::core::ledger_hooks::admit_io(&table.schema, crate::core::ledger_hooks::WriteKind::Update)?;
         // One snapshot for both halves, as in `delete_rows_routed`.
         let seen = visibility.unwrap_or_else(|| table.target_visibility_under_lock(written_by));
-        let taken = Box::pin(store::take_out(table, written_condition(where_clause, written), &seen, written_by)).await?;
+        let condition = written_condition(where_clause, written);
+        let taken = Box::pin(store::take_out(table, condition, Some((where_clause, &query_row_fetch)), &seen, written_by)).await?;
         let n = table
             .update_rows_as_of(where_clause, query_row_fetch, updates, expressions, None, written_by, Some(seen), collect)
             .await?;
