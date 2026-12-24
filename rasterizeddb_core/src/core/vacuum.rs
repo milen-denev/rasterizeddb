@@ -359,6 +359,8 @@ pub struct FreeSpace {
     /// Rows appended at the frontier whose pointer a sweep may not have seen.
     /// See [`Appends`]. Taken after `state` when both are held.
     appends: Mutex<Appends>,
+    /// Whether the log has been told that this table's rows overlap.
+    overlap_told: AtomicBool,
 }
 
 /// Rows appended at the end of the rows file, from the append until a sweep
@@ -460,6 +462,26 @@ impl FreeSpace {
             toggles: AtomicU64::new(0),
             layout: AtomicU64::new(0),
             appends: Mutex::new(Appends::default()),
+            overlap_told: AtomicBool::new(false),
+        }
+    }
+
+    /// Two kept rows of the table name the same bytes, so at least one names
+    /// bytes that are not its own, and its own may lie in a gap no pointer
+    /// names. Hands out no room, neither found now nor before, and says so
+    /// once. `ours` is whether the overlap can only be damage.
+    fn withhold_all(&self, table: &str, ours: bool) {
+        // Loans stay: their writers have the room already.
+        self.quarantined.lock().clear();
+        self.clear();
+        if !ours {
+            log::debug!("Vacuum of {table}: kept rows overlap; no room is handed out this run");
+        } else if !self.overlap_told.swap(true, Ordering::AcqRel) {
+            log::error!(
+                "Table {table}: rows overlap in the rows file, so some of them name bytes that are not their own. No \
+                 freed room of this table is reused, so that nothing is written over the bytes they lost. Check the \
+                 data directory (docs/checking-a-data-directory.md)"
+            );
         }
     }
 
@@ -2276,16 +2298,20 @@ fn push_dead(dead: &mut Vec<Extent>, extent: Extent) {
 /// not a gap. Only the capped path, which starts from tombstones, needs this.
 /// Conflicts are limited to extents this table has previously reclaimed, so the
 /// result is small even where the live map was too large to hold.
+///
+/// `None` when live rows overlap each other: nothing may be handed out then
+/// ([`FreeSpace::withhold_all`]).
 async fn live_extents_overlapping<S: StorageIO>(
     io_pointers: &S,
     dead: &[Extent],
     rows_len: u64,
     horizon: &VersionHorizon,
-) -> std::io::Result<Vec<Extent>> {
+) -> std::io::Result<Option<Vec<Extent>>> {
     let mut conflicts = Vec::new();
     if dead.is_empty() {
-        return Ok(conflicts);
+        return Ok(Some(conflicts));
     }
+    let mut live = LiveRuns::new(MAX_TRACKED_LIVE_EXTENTS);
 
     sweep_pointers(io_pointers, |pointer| {
         if horizon.is_reclaimable(pointer.deleted, pointer.xmin, pointer.xmax) {
@@ -2294,6 +2320,7 @@ async fn live_extents_overlapping<S: StorageIO>(
         let Some(extent) = clamp_to_file(pointer.position, pointer.length as u64, rows_len) else {
             return;
         };
+        live.add(extent);
         // `dead` is sorted and disjoint, so at most two entries can overlap:
         // the last one starting at or before this extent, and the first one
         // starting after it.
@@ -2306,7 +2333,53 @@ async fn live_extents_overlapping<S: StorageIO>(
     })
     .await?;
 
-    Ok(conflicts)
+    Ok((!live.overlap()).then_some(conflicts))
+}
+
+/// Finds live rows that overlap without holding one entry a row: rows that
+/// follow one another in the file, as a table's rows mostly do in slot order,
+/// are one run. A table whose live rows make more than `limit` runs even
+/// after merging is not checked to the end; what was found by then stands.
+struct LiveRuns {
+    runs: Vec<Extent>,
+    limit: usize,
+    overlap: bool,
+    given_up: bool,
+}
+
+impl LiveRuns {
+    fn new(limit: usize) -> Self {
+        Self { runs: Vec::new(), limit: limit.max(2), overlap: false, given_up: false }
+    }
+
+    fn add(&mut self, extent: Extent) {
+        if self.overlap || self.given_up {
+            return;
+        }
+        if let Some(last) = self.runs.last_mut()
+            && extent.start == last.end()
+        {
+            last.len += extent.len;
+            return;
+        }
+        self.runs.push(extent);
+        if self.runs.len() >= self.limit {
+            self.merge();
+            // Or every row from here on would sort the whole list again.
+            self.given_up = self.runs.len() > self.limit / 2;
+        }
+    }
+
+    fn merge(&mut self) {
+        self.runs.sort_unstable_by_key(|e| e.start);
+        self.overlap |= self.runs.windows(2).any(|w| w[1].start < w[0].end());
+        self.runs = merge_overlapping(std::mem::take(&mut self.runs));
+    }
+
+    fn overlap(mut self) -> bool {
+        self.merge();
+        self.overlap
+    }
 }
 
 /// The part of `[position, position + len)` that lies inside a file of
@@ -2349,15 +2422,22 @@ fn merge_overlapping(mut extents: Vec<Extent>) -> Vec<Extent> {
 
 /// Byte ranges below `frontier` that no live row occupies.
 ///
-/// Live extents cannot overlap — each row owns its bytes outright — so sorting
-/// by start and walking the gaps is exact. In-place updates that shrank a row
-/// show up here too: their slack is simply a gap no pointer claims.
-fn dead_extents(mut live: Vec<Extent>, frontier: u64) -> Vec<Extent> {
+/// Each row owns its bytes outright, so sorting by start and walking the gaps
+/// is exact. In-place updates that shrank a row show up here too: their slack
+/// is simply a gap no pointer claims.
+///
+/// `None` when live extents overlap. Then a pointer names bytes that are not
+/// its row's, and a gap may be where that row's bytes really are: the last
+/// copy of it, which no writer may be given ([`FreeSpace::withhold_all`]).
+fn dead_extents(mut live: Vec<Extent>, frontier: u64) -> Option<Vec<Extent>> {
     live.sort_unstable_by_key(|e| e.start);
 
     let mut gaps = Vec::new();
     let mut cursor = 0u64;
     for extent in &live {
+        if extent.start < cursor {
+            return None;
+        }
         if extent.start > cursor {
             // Adjacent holes have already merged: `cursor` only advances past a
             // live row, so each gap runs from one live row to the next.
@@ -2366,7 +2446,7 @@ fn dead_extents(mut live: Vec<Extent>, frontier: u64) -> Vec<Extent> {
                 len: extent.start - cursor,
             });
         }
-        cursor = cursor.max(extent.end());
+        cursor = extent.end();
     }
     if frontier > cursor {
         gaps.push(Extent {
@@ -2374,7 +2454,7 @@ fn dead_extents(mut live: Vec<Extent>, frontier: u64) -> Vec<Extent> {
             len: frontier - cursor,
         });
     }
-    gaps
+    Some(gaps)
 }
 
 // ---------------------------------------------------------------------------
@@ -2604,16 +2684,33 @@ pub async fn run_once<S: StorageIO>(
         );
         let dead = merge_overlapping(scan.dead);
         let conflicts = live_extents_overlapping(io_pointers, &dead, rows_len, horizon).await?;
-        if !conflicts.is_empty() {
-            log::debug!(
-                "Vacuum: {} tombstoned extents have since been reused; withholding them",
-                conflicts.len()
-            );
-        }
-        subtract_ranges(dead, &conflicts)
+        conflicts.map(|conflicts| {
+            if !conflicts.is_empty() {
+                log::debug!(
+                    "Vacuum: {} tombstoned extents have since been reused; withholding them",
+                    conflicts.len()
+                );
+            }
+            subtract_ranges(dead, &conflicts)
+        })
     } else {
         dead_extents(scan.live, scan.frontier)
     };
+    // What an earlier run published goes too, and before the thresholds
+    // below, which would keep it.
+    let candidates = candidates.unwrap_or_else(|| {
+        // The precise horizon freed versions an older transaction holds back
+        // now that it is off, and their room was reused: not damage.
+        let ours = horizon.is_precise() || precise_freed() == 0;
+        // The second pass runs without the gate: rows a compaction moved
+        // under it only looked as if they overlapped, and nothing this run
+        // found is published after one anyway.
+        if free_space.layout() == layout {
+            let table = format!("{} ({})", io_rows.get_name(), io_rows.get_location().unwrap_or_default());
+            free_space.withhold_all(&table, ours);
+        }
+        Vec::new()
+    });
     let dead_bytes: u64 = candidates.iter().map(|e| e.len).sum();
 
     let mut report = VacuumReport {
@@ -3812,20 +3909,56 @@ mod tests {
     #[test]
     fn gaps_between_live_extents_are_dead() {
         let live = vec![e(0, 10), e(30, 10), e(60, 10)];
-        assert_eq!(dead_extents(live, 70), vec![e(10, 20), e(40, 20)]);
+        assert_eq!(dead_extents(live, 70), Some(vec![e(10, 20), e(40, 20)]));
+    }
+
+    /// Mutation: taking the gap of overlapping rows fails the asserts.
+    #[test]
+    fn overlapping_live_extents_leave_no_room() {
+        assert_eq!(dead_extents(vec![e(0, 10), e(30, 10), e(35, 10)], 70), None);
+        // Two pointers to the same bytes.
+        assert_eq!(dead_extents(vec![e(30, 10), e(30, 10)], 70), None);
+    }
+
+    #[test]
+    fn live_runs_find_an_overlap_in_any_order() {
+        let find = |extents: &[Extent], limit| {
+            let mut runs = LiveRuns::new(limit);
+            extents.iter().for_each(|&x| runs.add(x));
+            runs.overlap()
+        };
+        assert!(!find(&[e(0, 10), e(10, 10), e(40, 10), e(20, 5)], 100));
+        assert!(find(&[e(0, 10), e(10, 10), e(40, 10), e(15, 5)], 100));
+        assert!(find(&[e(10, 10), e(10, 10)], 100));
+        // Merged on the way: the runs seen before still count.
+        assert!(find(&[e(0, 10), e(10, 10), e(30, 10), e(20, 10), e(35, 1)], 4));
+        // More runs than may be held: what was not looked at is not called an overlap.
+        let sparse: Vec<Extent> = (0..50).map(|i| e(i * 20, 10)).collect();
+        assert!(!find(&sparse, 10));
+    }
+
+    /// A list published before is dropped too.
+    #[test]
+    fn withholding_drops_what_was_published() {
+        let free = FreeSpace::new(true);
+        free.publish_at(vec![e(0, 4096)], free.layout());
+        assert!(free.free_bytes() > 0);
+        free.withhold_all("t", true);
+        assert_eq!((free.free_bytes(), free.len()), (0, 0));
+        assert!(free.alloc(64).is_none());
     }
 
     #[test]
     fn trailing_slack_below_the_frontier_is_dead() {
         // A shrinking in-place update leaves the tail of its old extent unowned.
         let live = vec![e(0, 10)];
-        assert_eq!(dead_extents(live, 25), vec![e(10, 15)]);
+        assert_eq!(dead_extents(live, 25), Some(vec![e(10, 15)]));
     }
 
     #[test]
     fn a_fully_live_heap_has_no_gaps() {
         let live = vec![e(0, 10), e(10, 10)];
-        assert!(dead_extents(live, 20).is_empty());
+        assert_eq!(dead_extents(live, 20), Some(Vec::new()));
     }
 
     #[test]
