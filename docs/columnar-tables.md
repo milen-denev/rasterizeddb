@@ -20,8 +20,8 @@ table, also inside a `BEGIN … COMMIT` block. Changing a column-only table to `
 every row back into row files, one row at a time, so it takes as long as inserting them did. Until the
 transaction ends the disk also holds a copy of the column groups, which a `ROLLBACK` puts back. A block that
 has changed the columns of a column-only table cannot change its access method afterwards (`0A000`): put
-`SET ACCESS METHOD` first. A table with a primary key, a unique constraint or an
-index cannot become column-only (`0A000`).
+`SET ACCESS METHOD` first. The primary key and the unique constraints of the table go with it. A table
+with an index that is not unique, or that a foreign key references, cannot become column-only (`0A000`).
 
 Other ways to get one:
 
@@ -64,6 +64,8 @@ What it takes:
   [Locking rows](#locking-rows).
 - `TRUNCATE`, which can be rolled back.
 - `CHECK`, `NOT NULL`, `DEFAULT`, sequences, generated columns, and triggers of every kind.
+- Primary keys and unique constraints, and `INSERT … ON CONFLICT` with one of them. See
+  [Keys](#keys).
 - Foreign keys to other tables, with every `ON DELETE` and `ON UPDATE` action. A change of the
   referenced table looks through the key's column: there is no index to find the rows by.
 - The `ALTER TABLE` clauses under [Changing the table](#changing-the-table).
@@ -71,9 +73,10 @@ What it takes:
 
 What it refuses (SQLSTATE `0A000` unless given):
 
-- Primary keys, unique constraints and indexes. `ON CONFLICT` with a target (`42P10`): there is no
-  key to conflict on. No foreign key of another table can name it either.
-- `ALTER TABLE` that adds a key or an index (see below).
+- Indexes that are not unique: every group already records the range of each column. Unique indexes
+  with a `WHERE` or over an expression.
+- A foreign key, of another table or its own, that references it.
+- `ALTER TABLE` that adds such an index, or that would rewrite the rows of a table with a key (see below).
 - The columns `ctid` (`42703`) and `xmin`.
 - `UPDATE` of the table that holds the settled rows of a [settling table](settling-tables.md).
 
@@ -102,11 +105,36 @@ Single rows wait in a small row file; they are readable from the moment they com
 For a column-only partition of an analytics table the background job does it too. A column that
 holds only NULLs in a group costs a few bytes for the group.
 
-A column-only table has no indexes, and for ids that grow with time it does not need one.
+A column-only table takes no ordinary index, and for ids that grow with time it does not need one.
 Each group of rows records the smallest and largest value of every column, so a lookup such
 as `WHERE id = '…'` (a number, a timestamp, a text or a uuid such as UUIDv7) reads only the
 groups whose range can hold the value: usually one. Random ids (UUIDv4) fall in every
-group's range and every group is read.
+group's range and every group is read, unless the column has a key.
+
+### Keys
+
+`PRIMARY KEY` and `UNIQUE`, over one column or several, are kept as in a row table (since 1.2.10): a
+second row with the same key fails with `23505`, whether it comes by `INSERT`, `COPY`, `UPDATE`, `MERGE`
+or `IMPORT CRDB`. A session that writes a key another session has written or deleted, and not yet
+committed, waits for it to end. `CREATE UNIQUE INDEX` over plain columns and `ALTER TABLE … ADD PRIMARY
+KEY`, `ADD UNIQUE` and `DROP CONSTRAINT` work on a table that holds rows.
+
+There is no index in the data directory. The ranges of the groups say which of them may hold a key; for
+those, the server keeps a small filter in memory, about two bytes a row, made when it is first needed.
+
+- **Loads.** When the new keys lie above all that are there, as ids that grow do, no old group is read.
+  Keys in no order are looked up in the filter of every group whose range has them. While a group of
+  about 120,000 rows is checked and written, other writers of the same table wait.
+- **Memory.** The filters of all tables take at most `RDB_COLUMNAR_KEY_MEMORY_MB`, 256 by default. Past
+  that, the key columns are read from the files again each time: slower, and as right.
+- **Reading by the key.** `WHERE id = …` with every column of a key reads only the groups that may hold
+  that key, also for random ids. This is done for integer, text and uuid columns.
+- **An `UPDATE` that shifts a key**, such as `SET id = id + 1`, may fail with `23505` on a row it has not
+  come to yet, as in PostgreSQL.
+- `UNIQUE NULLS NOT DISTINCT` is refused, as on every table.
+- Row locks go by all the values of a row, with a key as without one. See [Locking rows](#locking-rows).
+
+A server older than 1.2.10 does not open a data directory in which a column-only table has had a key.
 
 ### Changing rows
 
@@ -158,6 +186,8 @@ A column-only table takes these `ALTER TABLE` clauses without rewriting its rows
   row groups are written again, not at once.
 - `SET DEFAULT` and `DROP DEFAULT`, `SET NOT NULL` and `DROP NOT NULL`.
 - `DROP EXPRESSION`: a generated column becomes a plain one and keeps its values.
+- `ADD PRIMARY KEY` and `ADD UNIQUE`, but not `USING INDEX`. They read the key's columns of every row, and
+  fail with `23505` if a key is there twice.
 - `ADD CHECK`, `ADD FOREIGN KEY`, `VALIDATE CONSTRAINT` and `DROP CONSTRAINT`.
 - `ADD GENERATED … AS IDENTITY`, `SET GENERATED` and `DROP IDENTITY`.
 - `SET STATISTICS`, `SET STORAGE` and `SET COMPRESSION`.
@@ -181,9 +211,12 @@ every node would compute its own. There, a transaction that has already changed 
 a statement, an `ADD COLUMN` with a `DEFAULT` or `SET ACCESS METHOD` on it either (`0A000`): use a transaction of
 its own.
 
-Adding a primary key, a unique constraint or an index is refused with `0A000`, and so is
-`ALTER COLUMN … SET EXPRESSION`. An `ALTER TABLE` that fails changes nothing, also when it has several
-actions.
+A table with a primary key or a unique constraint cannot have its rows written again (`0A000`): drop the key
+first and add it back. An `ADD COLUMN` with a `DEFAULT` that is one value for every row writes none, and works
+on such a table too.
+
+An index that is not unique is refused with `0A000`, and so is `ALTER COLUMN … SET EXPRESSION`. An
+`ALTER TABLE` that fails changes nothing, also when it has several actions.
 
 A table that was given a column with a `DEFAULT` cannot be read by 1.2.9: that version refuses the one table,
 and opens the rest of the directory. Run `VACUUM FULL` on the table before going back; it writes the value
@@ -291,7 +324,7 @@ CREATE ANALYTICS TABLE events (
 | `time_unit` | off | For a `BIGINT` time column: what it counts since 1970-01-01 UTC, `'seconds'`, `'milliseconds'` or `'microseconds'`. Fixed when the table is made. |
 | `partition_interval` | chosen by the server | The time each partition covers (`'1 day'`, `'1 month'`, …), at least one minute, whole days for a `DATE` column, and whole units of `time_unit`. Unset, the server starts at 7 days and picks a length from one hour to one year by how many rows arrive. Partitions are made as rows arrive, and stay if the statement that needed them is rolled back. |
 | `columnar_after` | `'7 days'` | A partition older than this has all its rows in the column copy (it stays updatable). Larger numbers of rows are written there sooner, at any age. |
-| `column_only_after` | off | A partition older than this becomes column-only. The age counts from the end of the time the partition covers. `'0'` makes every partition column-only from the moment it is made: loads are written straight into column groups and no row copy is ever kept. The table then takes no primary key, no unique constraint and no index. |
+| `column_only_after` | off | A partition older than this becomes column-only. The age counts from the end of the time the partition covers. `'0'` makes every partition column-only from the moment it is made: loads are written straight into column groups and no row copy is ever kept. The table may have a primary key and unique constraints, and no other index. |
 | `retention` | off | A partition wholly older than this is dropped. |
 | `partition_by`, `partitions` | off, 8 | A second level under each time partition: rows are split by the hash of this column into this many parts (2 to 256). Use it for a tenant id. The column is an integer, text or UUID. Fixed when the table is made. |
 | `row_group_size` | 122,880 | Rows per column group, 1,024 to 122,880. Smaller groups use less memory to write and are skipped more precisely; larger ones compress better. |
@@ -315,18 +348,16 @@ Once one partition is column-only, the limits of a column-only table hold for th
 `ALTER TABLE` and `CREATE INDEX`. `UPDATE` and `DELETE` work in every partition, also an `UPDATE` that
 moves a row to another one.
 
-### A table with a primary key cannot become column-only
+### Keys and column-only partitions
 
 An analytics table may have a primary key; the key must include the time column, and the
-`partition_by` column if there is one. But a column-only table has no keys. So `column_only_after`
-is refused (`0A000`) on a table with a primary key, a unique constraint or an index,
-and adding one of these to a table that has `column_only_after` set is refused too. It is also refused
-on a table that keeps a JSON column in a shadow table (`--json-shadow-tables`), until
+`partition_by` column if there is one. It holds in every partition, also in those that
+`column_only_after` has made column-only. `column_only_after` is refused (`0A000`) on a table with an index
+that is not unique, and on one that a foreign key references; adding one of these to a table that has
+`column_only_after` set is refused too. It is also refused on a table that keeps a JSON column in a shadow table (`--json-shadow-tables`), until
 `ALTER TABLE … SET (json_storage = inline)`. Analytics tables made since 1.2.10 store their documents
 whole.
 `columnar_after` works with all of them.
-
-Leave the key out if the table is to become column-only.
 
 ### A BIGINT time column
 
@@ -420,9 +451,9 @@ have calls for both. See [crdb-files.md](crdb-files.md).
 
 | Setup | What happens to a column-only table |
 |---|---|
-| Replica by statements ([replication.md](replication.md)) | Every statement is replayed on the replica, which keeps its own column groups. Bring every node to 1.2.10 before the first `UPDATE` of a column-only table: a 1.2.9 node refuses it, and its stream stops there. A `COPY` or a large `INSERT … SELECT` is loaded directly on the node that runs it and sent to the replica as `INSERT` statements. An `IMPORT CRDB` sends its rows as `INSERT` statements. `EXPORT CRDB … DRAIN` is refused (`0A000`), because the table has no key to name the drained rows by. When several nodes write one analytics table, set `partition_interval`, so that they make the same partitions, and keep `retention` longer than the longest replication lag. |
-| Shard with Raft ([high-availability.md](high-availability.md)) | Rows stay in the row files on every node and are not moved into column groups, so the table is correct on every node but takes the space of a normal table. `COPY` and `IMPORT CRDB` go row by row. `UPDATE`, `DELETE`, with or without a `WHERE`, and `EXPORT CRDB … DRAIN` are refused (the table has no key a follower could find the rows by): empty it with `TRUNCATE`, or drop a partition. `ADD COLUMN`, `ALTER COLUMN … TYPE` and `DROP NOT NULL` are refused (`0A000`) while the table has rows. |
-| Certified replication ([certified-replication.md](certified-replication.md)) | A column-only table cannot be written: certified replication writes only tables with a primary key or a unique column, and a column-only table has neither. Every `INSERT`, `COPY` and load fails at its commit with `0A000` and stores nothing. Use `USING columnar`, which keeps a key. |
+| Replica by statements ([replication.md](replication.md)) | Every statement is replayed on the replica, which keeps its own column groups. Bring every node to 1.2.10 before the first `UPDATE` of a column-only table: a 1.2.9 node refuses it, and its stream stops there. A `COPY` or a large `INSERT … SELECT` is loaded directly on the node that runs it and sent to the replica as `INSERT` statements. An `IMPORT CRDB` sends its rows as `INSERT` statements. `EXPORT CRDB … DRAIN` is refused (`0A000`), because the rows of a column-only table are not named by a key, also when it has one. When several nodes write one analytics table, set `partition_interval`, so that they make the same partitions, and keep `retention` longer than the longest replication lag. |
+| Shard with Raft ([high-availability.md](high-availability.md)) | Rows stay in the row files on every node and are not moved into column groups, so the table is correct on every node but takes the space of a normal table. `COPY` and `IMPORT CRDB` go row by row. `UPDATE`, `DELETE`, with or without a `WHERE`, and `EXPORT CRDB … DRAIN` are refused, with a key as without (a follower could not find the rows): empty it with `TRUNCATE`, or drop a partition. `ADD COLUMN` and `DROP NOT NULL` are refused (`0A000`) while the table has rows. |
+| Certified replication ([certified-replication.md](certified-replication.md)) | A column-only table cannot be written: certified replication names rows by a key, and those of a column-only table are not named so, also when it has one. Every `INSERT`, `COPY` and load fails at its commit with `0A000` and stores nothing. Use `USING columnar`. |
 | Change stream ([logical-replication.md](logical-replication.md)) | Every inserted row is reported, including the rows of a `COPY` or an `IMPORT CRDB`. The background move into column groups reports nothing. A `DELETE` reports every row it deletes and an `UPDATE` every row it changes, old and new, read back from the column groups; a row lock reports nothing. Loads stay direct. The rows of one transaction are held in memory for the stream until it commits, so change millions of rows in parts while a slot exists. |
 
 With a Raft shard, loads into a column-only table take the row-by-row path and are several times
@@ -456,6 +487,7 @@ None is needed in normal use. The variables are read from the environment at sta
 | `RDB_COLUMNAR_GROUP_ROWS` | 122,880 | Rows per column group for tables that do not set `row_group_size`. |
 | `RDB_COLUMNAR_COMPRESS_TEXT=0` | on | New groups do not store long text by a table of its most common byte sequences, and take more space. |
 | `RDB_COLUMNAR_KEY_READS=0` | on | A lookup by a whole key on a columnar table does not go to the index. |
+| `RDB_COLUMNAR_KEY_MEMORY_MB` | 256 | Memory for the filters that find the keys of column-only tables, all tables together. `0` keeps none: the key columns are read again for every check. |
 | `RDB_COLUMNAR_REFREEZE=0` | on | A query that finds rows not yet in the column copy does not start a background refresh of it (a load still does). |
 | `RDB_COLUMNAR_RECLAIM=0` | on | Space freed by a delete is not given back by itself, but at the next load into the table or by the periodic sweep. This also turns off what `RDB_COLUMNAR_MERGE=0` does. |
 | `RDB_COLUMNAR_MERGE=0` | on | Small column groups are not put together, and those that lost many rows are not written again without them. |
@@ -477,7 +509,7 @@ Some have a setting that works without a restart and is kept over one. A superus
 
 ## Limits
 
-- A column-only table has no keys, so nothing stops the same row being inserted twice.
+- A column-only table without a [key](#keys) does not stop the same row being inserted twice.
   `IMPORT CRDB … ONCE` refuses a file it has already taken.
 
 ### Memory and temporary files

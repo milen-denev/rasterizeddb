@@ -346,8 +346,7 @@ where
         // (Said here too, whatever a column-only table may have: `reshape`
         // looks for equal keys in the rows it is given, which are some of
         // the table's, and nothing writes the entries of the new groups.)
-        let keyed = (table.schema.primary_key.is_some() || table.schema.unique_keys.iter().any(|k| !k.is_deleted))
-            .then_some("a PRIMARY KEY or UNIQUE constraint");
+        let keyed = has_any_key(&table.schema).then_some("a PRIMARY KEY or UNIQUE constraint");
         if let Some(what) = keyed.or_else(|| column_only_obstacle(&table.schema)) {
             return Err(format!(
                 "0A000: rewriting the rows of column-only table \"{table_name}\" is not supported while it has {what}: drop it first and \

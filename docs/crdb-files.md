@@ -214,7 +214,7 @@ until the import commits.
   replication stream between them stops.
 - An export with `DRAIN` deletes on the peers exactly the rows that are in the file, by their key.
   It is refused (`0A000`) when the table has no key, has `DELETE` triggers, or has a row with a NULL in
-  its key. A column-only table has no key, so it cannot be drained there. Export without `DRAIN`
+  its key. A column-only table cannot be drained there, with a key or without. Export without `DRAIN`
   and delete the rows with a statement.
 
 ## Limits

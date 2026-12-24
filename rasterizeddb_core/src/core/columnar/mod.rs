@@ -40,25 +40,16 @@ use crate::core::ledger_hooks::WriteKind;
 ///
 /// A column-only table (`only`) takes new rows and lets rows be changed and
 /// deleted (`store::mark_out`, `store::delete_where`); the rest is refused:
-/// no row of it is in a place an ALTER that rewrites rows, or a key's check,
-/// would find it.
+/// no row of it is in a place an ALTER that rewrites rows would
+/// find it.
 pub fn admit(table: &str, only: bool, write: &WriteKind<'_>) -> Result<(), String> {
     if only {
-        let what = match write {
-            WriteKind::InsertOnConflict => "INSERT … ON CONFLICT".to_string(),
-            // (Not in the words of the ALTER TABLE it is run as.)
-            WriteKind::Alter("UNIQUE INDEX") if !takes_alter("UNIQUE INDEX") => return Err(refuse_unique_index(table)),
-            WriteKind::Alter(clause) if !takes_alter(clause) => {
-                return Err(format!(
-                    "0A000: ALTER TABLE … {clause} is not supported on column-only table \"{table}\": it would rewrite rows, or need them \
-                     where a row table has them; ALTER TABLE {table} SET ACCESS METHOD heap makes it one"
-                ));
-            }
-            _ => String::new(),
-        };
-        if !what.is_empty() {
+        if let WriteKind::Alter(clause) = write
+            && !takes_alter(clause)
+        {
             return Err(format!(
-                "0A000: {what} is not supported on column-only table \"{table}\": it has no key an INSERT could meet a row by"
+                "0A000: ALTER TABLE … {clause} is not supported on column-only table \"{table}\": it would rewrite rows, or need them \
+                 where a row table has them; ALTER TABLE {table} SET ACCESS METHOD heap makes it one"
             ));
         }
     }
@@ -79,11 +70,12 @@ pub fn admit(table: &str, only: bool, write: &WriteKind<'_>) -> Result<(), Strin
     Err(format!("0A000: {what} is not supported on columnar table \"{table}\" yet"))
 }
 
-/// The refusal of a `CREATE UNIQUE INDEX` on column-only `table`.
+/// The refusal of a `CREATE UNIQUE INDEX` over an expression on column-only
+/// `table`: a row group holds no column the engine keeps for itself.
 pub fn refuse_unique_index(table: &str) -> String {
     format!(
-        "0A000: a unique index is not supported on column-only table \"{table}\": it has no key to find a row by; ALTER TABLE {table} SET \
-         ACCESS METHOD heap makes it a table that has"
+        "0A000: a unique index over an expression is not supported on column-only table \"{table}\": add a generated column and make that \
+         unique, or ALTER TABLE {table} SET ACCESS METHOD heap"
     )
 }
 
@@ -107,6 +99,8 @@ fn takes_alter(clause: &str) -> bool {
                 | "ALTER COLUMN IDENTITY"
                 | "ALTER COLUMN SETTING"
                 | "DROP CONSTRAINT"
+                | "ADD KEY"
+                | "UNIQUE INDEX"
                 | "ADD CHECK"
                 | "ADD FOREIGN KEY"
                 | "VALIDATE CONSTRAINT"

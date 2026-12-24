@@ -5020,11 +5020,14 @@ impl Database {
         {
             self.require_composite_foreign_keys()?;
         }
-        // A column-only table's rows are not where a unique key's check, or
-        // a document's store, would look for them.
+        // A column-only table's rows are not where a document's store would
+        // look for them, nor a foreign key's check of the row it names.
         if create_table.special.is_column_only() {
-            let what = if create_table.primary_key.is_some() || !create_table.unique_columns.is_empty() || !create_table.unique_keys.is_empty() {
-                Some("a PRIMARY KEY or UNIQUE constraint")
+            let itself = |fk: &crate::core::rql::foreign_key::ForeignKey| fk.parent_table.eq_ignore_ascii_case(&create_table.table_name);
+            let what = if create_table.unique_keys.iter().any(|k| k.predicate.is_some()) {
+                Some("a partial unique index")
+            } else if create_table.foreign_keys.iter().any(itself) {
+                Some("a foreign key that references it")
             } else if !create_table.json_columns.is_empty() {
                 Some("a JSON column")
             } else {
@@ -5035,6 +5038,10 @@ impl Database {
                     io::ErrorKind::InvalidInput,
                     format!("0A000: {what} is not supported on a column-only table (\"{}\")", create_table.table_name),
                 ));
+            }
+            let keyed = create_table.primary_key.is_some() || !create_table.unique_columns.is_empty() || !create_table.unique_keys.is_empty();
+            if keyed && temp_seed(&create_table.table_name).is_none() {
+                self.require_on_disk(incompat::COLUMN_ONLY_KEYS_V1)?;
             }
         }
         // A ledger table or vault: the directory is fenced first.

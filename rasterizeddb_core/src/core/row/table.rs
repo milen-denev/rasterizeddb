@@ -1415,7 +1415,7 @@ impl OwnKeys {
     /// A key as the check compares it: each value length-prefixed, a
     /// document in its canonical form (`same_unique_value` compares documents
     /// by value and everything else by bytes).
-    fn key<'a>(values: impl Iterator<Item = (&'a SchemaField, &'a [u8])>) -> Vec<u8> {
+    pub(crate) fn key<'a>(values: impl Iterator<Item = (&'a SchemaField, &'a [u8])>) -> Vec<u8> {
         let mut out = Vec::new();
         for (field, value) in values {
             let mut one = Vec::new();
@@ -4291,7 +4291,7 @@ impl<S: StorageIO> Table<S> {
     /// What a clash on `key`, of the constraint `name`, is reported as: the
     /// key after a colon, which pgwire sends as DETAIL (`Key (a, b)=(1, x)
     /// already exists.`), as it does a foreign key's.
-    fn duplicate_key(&self, name: &str, key: &[(&SchemaField, &[u8])], row_write: &RowWrite) -> String {
+    fn duplicate_key(&self, name: &str, key: &[(&SchemaField, &[u8])], row_write: Option<&RowWrite>) -> String {
         let mut columns = Vec::with_capacity(key.len());
         let mut values = Vec::with_capacity(key.len());
         for (field, value) in key {
@@ -4299,9 +4299,13 @@ impl<S: StorageIO> Table<S> {
             // named, with the value written to it.
             let base = crate::core::rql::collation::companion_of(&field.name).and_then(|(base, _)| {
                 let field = self.schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(base))?;
-                let cell = row_write.columns_writing_data.iter().find(|c| c.write_order == field.write_order as u32)?;
+                let cell = row_write?.columns_writing_data.iter().find(|c| c.write_order == field.write_order as u32)?;
                 Some((field, cell.data.into_slice()))
             });
+            // (What a collation compares is not the value written.)
+            if base.is_none() && crate::core::rql::collation::is_companion(&field.name) {
+                return format!("duplicate key value violates unique constraint \"{name}\"");
+            }
             let (field, value) = base.unwrap_or((*field, *value));
             // An expression of a unique index is kept in a hidden column: the
             // client reads the expression it wrote.
@@ -4392,10 +4396,16 @@ impl<S: StorageIO> Table<S> {
                 continue;
             }
 
-            if let Some((existing, in_flight)) = self
-                .find_row_with_value(field, value, exclude_id, own.as_deref().map(|o| &o.updated), visibility, written_by)
-                .await?
-            {
+            let stale = own.as_deref().map(|o| &o.updated);
+            #[cfg(feature = "columnar")]
+            let found = if self.schema.special.is_column_only() {
+                Box::pin(self.column_only_holder(&[(field, value)], exclude_id, stale, written_by)).await?
+            } else {
+                self.find_row_with_value(field, value, exclude_id, stale, visibility, written_by).await?
+            };
+            #[cfg(not(feature = "columnar"))]
+            let found = self.find_row_with_value(field, value, exclude_id, stale, visibility, written_by).await?;
+            if let Some((existing, in_flight)) = found {
                 if in_flight {
                     // Another transaction is writing this value and has not
                     // finished. Whether that is a duplicate depends on whether
@@ -4420,14 +4430,14 @@ impl<S: StorageIO> Table<S> {
                 }
                 let name = self.column_constraint_name(&field.name);
                 log::debug!("{name}: row {existing} holds the key written (updating {exclude_id:?})");
-                violations.push(vec![field.name.clone()], "", self.duplicate_key(&name, &[(field, value)], row_write));
+                violations.push(vec![field.name.clone()], "", self.duplicate_key(&name, &[(field, value)], Some(row_write)));
                 continue;
             }
             if let Some(own) = own.as_deref_mut()
                 && !own.claim(field.write_order as usize, OwnKeys::key(std::iter::once((field, value))))
             {
                 let name = self.column_constraint_name(&field.name);
-                violations.push(vec![field.name.clone()], "", self.duplicate_key(&name, &[(field, value)], row_write));
+                violations.push(vec![field.name.clone()], "", self.duplicate_key(&name, &[(field, value)], Some(row_write)));
             }
         }
 
@@ -4504,10 +4514,16 @@ impl<S: StorageIO> Table<S> {
                 continue;
             }
 
-            if let Some((existing, in_flight)) = self
-                .find_row_with_tuple(&tuple, exclude_id, own.as_deref().map(|o| &o.updated), visibility, written_by, condition)
-                .await?
-            {
+            let stale = own.as_deref().map(|o| &o.updated);
+            #[cfg(feature = "columnar")]
+            let found = if self.schema.special.is_column_only() {
+                Box::pin(self.column_only_holder(&tuple, exclude_id, stale, written_by)).await?
+            } else {
+                self.find_row_with_tuple(&tuple, exclude_id, stale, visibility, written_by, condition).await?
+            };
+            #[cfg(not(feature = "columnar"))]
+            let found = self.find_row_with_tuple(&tuple, exclude_id, stale, visibility, written_by, condition).await?;
+            if let Some((existing, in_flight)) = found {
                 // Another transaction's unfinished write: replayed, not
                 // guessed at — the single-column rule above, for the reason
                 // given there.
@@ -4530,13 +4546,13 @@ impl<S: StorageIO> Table<S> {
                 // (The rows' ids are the log's: a client has no use for them.)
                 let name = self.shown_key_name(key);
                 log::debug!("{name}: row {existing} holds the key written (updating {exclude_id:?})");
-                violations.push(key.columns.clone(), &key.name, self.duplicate_key(&name, &tuple, row_write));
+                violations.push(key.columns.clone(), &key.name, self.duplicate_key(&name, &tuple, Some(row_write)));
                 continue;
             }
             if let Some(own) = own.as_deref_mut()
                 && !own.claim(Self::unique_key_constraint(position), OwnKeys::key(tuple.iter().copied()))
             {
-                violations.push(key.columns.clone(), &key.name, self.duplicate_key(&self.shown_key_name(key), &tuple, row_write));
+                violations.push(key.columns.clone(), &key.name, self.duplicate_key(&self.shown_key_name(key), &tuple, Some(row_write)));
             }
         }
 
@@ -5961,6 +5977,10 @@ impl<S: StorageIO> Table<S> {
     /// one: a full-key equality on it is not a point.
     pub(crate) fn point_indexes(&self) -> Result<Vec<Vec<(u32, DbType, StdArc<str>)>>> {
         let d = self.data()?;
+        // (A column-only table's index knows the rows of its row files alone.)
+        if self.schema.special.is_column_only() {
+            return Ok(Vec::new());
+        }
         let Some(indexes) = d.indexes.as_ref().filter(|i| i.is_ready()) else {
             return Ok(Vec::new());
         };
@@ -6263,14 +6283,18 @@ impl<S: StorageIO> Table<S> {
     pub(crate) async fn insert_conflict_in_txn(&self, mut row_write: RowWrite, written_by: TxId) -> Result<()> {
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::InsertOnConflict)?;
-        // (A column-only table has no unique key.)
         if !self.has_unique {
             return Ok(());
         }
-        self.row_writes()?;
         // The key as the insert would compare it (`character(n)` padding).
         self.hold_text_lengths(&mut row_write, |_| true, true)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        // A column-only table's check reads the pointers of its row files, which
+        // a compaction moves. Before the key's stripe, as an insert takes them.
+        let _gate = match self.schema.special.is_column_only() {
+            true => Some(self.compaction_gate.read().await),
+            false => None,
+        };
         let _write = self.unique_lock.lock(&self.unique_stripes(&row_write)).await;
         self.check_unique(&row_write, None, &self.visibility_for(written_by), written_by, None, None)
             .await
@@ -7534,6 +7558,11 @@ impl<S: StorageIO> Table<S> {
         out: &mut Vec<u8>,
     ) -> Option<u64> {
         let d = self.data().ok()?;
+        // Nor is a column-only table read by its index, which knows the rows
+        // of its row files alone.
+        if self.schema.special.is_column_only() {
+            return None;
+        }
         // A table that checks each row it reads against its checksum reads
         // through its scan, which does.
         // With the scan-less read of a key switched off (`set_point_rows`)
@@ -10052,6 +10081,9 @@ mod snapshot_order_tests;
 #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
 #[path = "table_load.rs"]
 pub(crate) mod load;
+#[cfg(feature = "columnar")]
+#[path = "table_column_keys.rs"]
+mod column_keys;
 #[path = "table_seal.rs"]
 pub(crate) mod table_seal;
 

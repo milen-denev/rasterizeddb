@@ -18,7 +18,7 @@
 //! enough: one that was locked elsewhere, or that no longer belongs, is
 //! followed by the next. That is what a job queue behind a view asks for.
 //!
-//! A column-only table has no key. Its rows are named by their values in every
+//! A column-only table is taken to have no key. Its rows are named by their values in every
 //! column that compares as it is stored, and one that says there is a row
 //! ([`Base::by_values`]): so are those of a join it is read in, whose rows
 //! another table's are locked by key.
@@ -1207,14 +1207,14 @@ async fn base(locks: &mut Locks<'_>, name: &str) -> Result<Vec<Option<String>>, 
     drop(view);
     let columns: Option<Vec<SchemaField>> = key.and_then(|key| key.iter().map(|c| field(&fields, c).cloned()).collect());
     let by_values = false;
+    // A column-only table's rows by their values, with a key as without.
     #[cfg(feature = "columnar")]
-    let (columns, by_values) = match columns {
-        None if crate::core::columnar::exec::any_columnar()
-            && Box::pin(crate::core::columnar::exec::fallback::column_only(locks.database, name)).await =>
-        {
-            (values, true)
-        }
-        columns => (columns, by_values),
+    let (columns, by_values) = if crate::core::columnar::exec::any_columnar()
+        && Box::pin(crate::core::columnar::exec::fallback::column_only(locks.database, name)).await
+    {
+        (values, true)
+    } else {
+        (columns, by_values)
     };
     let Some(columns) = columns.filter(|c| !c.is_empty()) else {
         let clause = locks.lock.clause;

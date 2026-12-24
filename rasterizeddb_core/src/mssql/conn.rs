@@ -7084,6 +7084,14 @@ mod inline_tests {
         (0, Some(v.as_bytes().to_vec()), 0)
     }
 
+    #[test]
+    fn a_duplicates_values_are_read_from_its_detail() {
+        assert_eq!(duplicate_values("Key (id)=(1) already exists.").as_deref(), Some("1"));
+        assert_eq!(duplicate_values("Key (a, f)=(it's, 1) already exists.").as_deref(), Some("it's, 1"));
+        assert_eq!(duplicate_values("Key (a)=(x, y) already exists.").as_deref(), Some("x, y"));
+        assert_eq!(duplicate_values("Key (a)=(1) is not present in table \"p\"."), None);
+    }
+
     /// A value is written as a quoted literal whose text is exactly the
     /// value: a quote doubled, a backslash as itself (standard strings),
     /// so no value can end the literal and add SQL of its own.

@@ -934,6 +934,18 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             };
             let theirs = visible_fields(view.schema());
             let refusal = loaded.parent.analytics.as_ref().and_then(|o| column_only_refusal(o, view.schema(), &name));
+            let refusal = refusal.or_else(|| {
+                let (child, fk) = database.referencing_keys(&loaded.parent.name).into_iter().next()?;
+                view.schema().special.is_column_only().then(|| {
+                    refuse(
+                        "0A000",
+                        format!(
+                            "column-only table \"{name}\" cannot be attached to \"{}\": foreign key \"{}\" of table \"{child}\" references it",
+                            loaded.parent.name, fk.name
+                        ),
+                    )
+                })
+            });
             drop(view);
             if let Some(e) = refusal {
                 return Ok(Err(e));

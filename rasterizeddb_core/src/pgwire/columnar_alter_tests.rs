@@ -49,7 +49,7 @@ async fn a_failed_add_column_leaves_a_column_only_table_as_it_was() {
     let mut s = session(&db);
     for (n, (what, code)) in [
         ("ADD COLUMN u BIGINT CHECK (u IS NOT NULL)", "C23514"),
-        ("ADD COLUMN u BIGINT UNIQUE", "C0A000"),
+        ("ADD COLUMN u BIGINT, ADD UNIQUE (no_such)", "C42703"),
         ("ADD COLUMN u INT REFERENCES no_such_table (id)", "C42P01"),
         ("ADD COLUMN a INT, ADD COLUMN u INT CHECK (u IS NOT NULL)", "C23514"),
     ]
@@ -469,9 +469,9 @@ async fn a_column_only_table_takes_what_leaves_its_rows_as_they_are() {
         for what in [
             "ALTER COLUMN v SET EXPRESSION AS (id + 1)",
             "REPLICA IDENTITY FULL",
-            "ADD UNIQUE (id)",
-            "ADD PRIMARY KEY (id)",
-            "DROP COLUMN w, ADD UNIQUE (id)",
+            "ADD UNIQUE USING INDEX no_such",
+            "ADD UNIQUE NULLS NOT DISTINCT (id)",
+            "DROP COLUMN w, ADD UNIQUE NULLS NOT DISTINCT (id)",
         ] {
             assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} {what}")).await, "0A000", "{t}: {what}");
             assert_eq!(read(&db, &mut s, &all).await, rows, "{t}: {what}");
@@ -953,27 +953,28 @@ async fn a_partition_is_created_with_an_access_method() {
     assert_eq!(read(&db, &mut s, "SELECT count(*), sum(id) FROM pu_rest").await, "1|30");
 }
 
-/// A unique index is refused as an index, before a column for its expression
-/// is added.
+/// A unique index over an expression or of some rows is refused as an index,
+/// before a column for its expression is added.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_unique_index_of_a_column_only_table_is_refused_as_one() {
+async fn what_a_unique_index_of_a_column_only_table_cannot_be_is_refused() {
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
     ok(&db, &mut s, "CREATE TABLE ui (id INT, v TEXT) USING column_only").await;
     ok(&db, &mut s, "INSERT INTO ui VALUES (1, 'a')").await;
     for sql in [
-        "CREATE UNIQUE INDEX ui_a ON ui (id)",
         "CREATE UNIQUE INDEX IF NOT EXISTS ui_a ON ui (id) WHERE id > 1",
         "CREATE UNIQUE INDEX ui_b ON ui (lower(v))",
         "CREATE UNIQUE INDEX ON ui (id, (id + 1))",
     ] {
         let (code, message) = code_and_message(&failed(&db, &mut s, sql).await);
         assert_eq!(code, "0A000", "{sql}");
-        assert!(message.starts_with("a unique index is not supported on column-only table \"ui\""), "{sql}: {message}");
+        assert!(message.contains("unique index") && message.contains("not supported on"), "{sql}: {message}");
         assert_eq!(read(&db, &mut s, "SELECT * FROM ui").await, "1|a", "{sql}");
         assert_eq!(read(&db, &mut s, "SELECT count(*) FROM pg_attribute WHERE attrelid = 'ui'::regclass AND attnum > 0").await, "2", "{sql}");
     }
-    // The same on a table that has keys.
+    ok(&db, &mut s, "CREATE UNIQUE INDEX ui_a ON ui (id)").await;
+    assert_eq!(code_of(&db, &mut s, "INSERT INTO ui VALUES (1, 'z')").await, "23505");
+    // The same on a row table; the index goes with it.
     ok(&db, &mut s, "ALTER TABLE ui SET ACCESS METHOD heap").await;
     ok(&db, &mut s, "CREATE UNIQUE INDEX ui_b ON ui (lower(v))").await;
     assert_eq!(code_of(&db, &mut s, "INSERT INTO ui VALUES (2, 'A')").await, "23505");

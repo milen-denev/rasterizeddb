@@ -13,6 +13,7 @@
 //! [`set_enabled`] (`SET CONFIG columnar.exec`).
 
 pub mod answer;
+mod by_key;
 pub mod expr;
 pub mod fallback;
 mod held;
@@ -548,7 +549,8 @@ async fn answer_taken(
     for (name, table) in tables {
         let passing = crate::core::rql::statement_snapshot::passed_over(table.writer_mark(), &visibility);
         match load_meta(&name, table, wanted.as_ref(), passing.as_ref().unwrap_or(&visibility), raw, plain, true).await {
-            Ok(Some(meta)) => {
+            Ok(Some(mut meta)) => {
+                Box::pin(by_key::narrow(&q, &mut meta)).await;
                 catalog.insert(name, std::sync::Arc::new(meta));
             }
             Ok(None) => return declined(only, sql, "a table holds a type the engine does not compute in, or too much outside its row groups"),
@@ -1138,9 +1140,10 @@ async fn matching_rows_as(
         without_case::on_keys(condition, &folded).map_err(|e| refused(&e))?;
     }
     let wanted = plan::wanted_columns(&q);
-    let Some(meta) = load_meta(&name.clone(), table, wanted.as_ref(), visibility, raw, false, false).await? else {
+    let Some(mut meta) = load_meta(&name.clone(), table, wanted.as_ref(), visibility, raw, false, false).await? else {
         return Err(refused("it reads a type the columnar engine does not compute in"));
     };
+    Box::pin(by_key::narrow(&q, &mut meta)).await;
     let mut catalog = Catalog::new();
     catalog.insert(name.clone(), std::sync::Arc::new(meta));
     let handle = tokio::runtime::Handle::current();

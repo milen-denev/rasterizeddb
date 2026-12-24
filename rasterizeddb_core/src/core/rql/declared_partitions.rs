@@ -2504,6 +2504,25 @@ pub(crate) async fn analytics_settings(database: &Arc<Database>, tx: Option<TxId
         .collect()
 }
 
+/// Why no foreign key can reference `name`: it is a column-only table, or
+/// one of its partitions is or will become one. A row there is not found and
+/// locked the way the other side of a foreign key needs it.
+pub(crate) async fn unreferenced(database: &Arc<Database>, name: &str, tx: TxId) -> Result<Option<String>, String> {
+    let only = |table: &str| database.schema_view(table).is_some_and(|view| view.schema().special.is_column_only());
+    let mut yes = only(name);
+    if !yes && database.declared_partitions.contains(name) {
+        let quoted = crate::auth::quote(&name.to_ascii_lowercase());
+        let sql = format!("SELECT name, parent, bound FROM {PART_TABLE} WHERE name = {quoted} OR parent = {quoted}");
+        yes = rows(database, &sql, Some(tx)).await?.iter().filter(|r| r.len() == 3).any(|r| match r[1].is_empty() {
+            true => Options::decode(&r[2]).is_some_and(|o| o.column_only_after.is_some()),
+            false => only(&r[0]),
+        });
+    }
+    Ok(yes.then(|| {
+        format!("0A000: a foreign key that references \"{name}\" is not supported: its rows are in a column-only table, or will be moved to one")
+    }))
+}
+
 /// The parent of the partition `name`, if it is one.
 pub async fn parent_of(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<Option<String>, String> {
     if !database.has_table(PART_TABLE) {

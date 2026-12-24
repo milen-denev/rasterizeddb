@@ -920,7 +920,7 @@ impl TableLayout {
         match self {
             TableLayout::Rows => "rows in row files: keys, indexes, updates",
             TableLayout::Columnar => "row files plus a column copy that analytics queries read",
-            TableLayout::ColumnOnly => "columns alone, far smaller: loaded, read and deleted, never updated; no keys or indexes",
+            TableLayout::ColumnOnly => "columns alone, far smaller: for rows seldom changed; keys, and no other indexes",
             TableLayout::Analytics => "partitioned by time; old partitions move into columns, and are dropped when you say",
             TableLayout::Settling => "rows while they change, moved into columns once your rule says they are done",
         }
@@ -7344,9 +7344,6 @@ pub fn create_table_with(
         if partitioning.enabled {
             return Err("a columnar table is not partitioned here: CREATE ANALYTICS TABLE partitions one by time".to_string());
         }
-        if partitioning.layout == TableLayout::ColumnOnly && usable.iter().any(|c| c.primary_key || c.unique) {
-            return Err("a column-only table has no primary key or unique column: its rows are loaded and read, never looked up one by one".to_string());
-        }
         sql.push_str(partitioning.layout.clause());
     }
     if partitioning.enabled {
@@ -8455,12 +8452,12 @@ mod tests {
         // Switched off, a picked key is not written.
         let off = Partitioning { enabled: false, ..on(vec![0], "8") };
         assert!(!create_table_with("t", &fine, &off).unwrap().contains("PARTITION"));
-        // How the rows are kept follows the column list; column files take no keys and no partitions here.
+        // How the rows are kept follows the column list; column files take keys, and no partitions here.
         let kept = |layout: TableLayout| Partitioning { layout, ..Partitioning::default() };
         assert!(create_table_with("t", &nullable, &kept(TableLayout::Columnar)).unwrap().ends_with(") USING columnar"));
         assert!(create_table_with("t", &nullable, &kept(TableLayout::ColumnOnly)).unwrap().ends_with(") USING column_only"));
         let keyed = [NewColumn { primary_key: true, ..column("k", "BIGINT") }];
-        assert!(create_table_with("t", &keyed, &kept(TableLayout::ColumnOnly)).unwrap_err().contains("primary key"));
+        assert!(create_table_with("t", &keyed, &kept(TableLayout::ColumnOnly)).unwrap().contains("PRIMARY KEY"));
         assert!(create_table_with("t", &keyed, &kept(TableLayout::Columnar)).is_ok());
         assert!(create_table_with("t", &fine, &Partitioning { layout: TableLayout::Columnar, ..on(vec![0], "8") }).is_err());
     }

@@ -52,6 +52,7 @@ use crate::core::torn_tail::{sidecar_name, SidecarWrites};
 
 pub(crate) mod anew;
 pub(crate) mod fills;
+pub(crate) mod keys;
 pub(crate) mod leave;
 pub mod rewrite;
 pub(crate) mod scan;
@@ -259,6 +260,8 @@ pub struct Changes {
     /// The rows a new row group of this table ends at, when the table says
     /// (an analytics table's `row_group_size`); 0 for the engine's.
     rows_most: std::sync::atomic::AtomicU32,
+    /// What is known of the keys its row groups hold; empty without a key.
+    keys: keys::Cache,
 }
 
 /// The row group size each table was given, by the name of its schema file:
@@ -2385,6 +2388,9 @@ pub async fn append<S: StorageIO>(table: &Table<S>, groups: Vec<Encoded>, tx: u6
             })?;
         }
     }
+    if table.has_keys() {
+        return Box::pin(keys::append(table, groups, tx)).await;
+    }
     add(table, groups, tx, false).await
 }
 
@@ -2399,6 +2405,11 @@ async fn add<S: StorageIO>(table: &Table<S>, groups: Vec<Encoded>, tx: u64, move
     }
     // Not into the files of a table that is being dropped or made again.
     let _gate = table.compaction_gate.read().await;
+    add_held(table, groups, tx, moved).await
+}
+
+/// [`add`] for a caller that holds the table's compaction gate.
+async fn add_held<S: StorageIO>(table: &Table<S>, groups: Vec<Encoded>, tx: u64, moved: bool) -> io::Result<u64> {
     if table.is_retired() {
         return Err(io::Error::other(format!("table \"{}\" changed while rows were loaded into it", table.schema.name)));
     }

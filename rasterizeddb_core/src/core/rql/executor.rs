@@ -19627,6 +19627,21 @@ fn resolve_default_referenced_columns(
     Ok(())
 }
 
+/// Refuses a foreign key of a new table that names a table none can
+/// reference (`declared_partitions::unreferenced`).
+async fn check_referenced_tables(
+    database: &Arc<Database>,
+    create_table: &crate::core::rql::lexer_ct::CreateTable,
+    tx: TxId,
+) -> Result<(), String> {
+    for fk in &create_table.foreign_keys {
+        if let Some(why) = crate::core::rql::declared_partitions::unreferenced(database, &fk.parent_table, tx).await? {
+            return Err(why);
+        }
+    }
+    Ok(())
+}
+
 /// A `CREATE TABLE` naming one column twice, refused as PostgreSQL does
 /// (42701). It was accepted: the schema held two fields of one name and every
 /// statement resolved the name to the first, so the second could never be
@@ -21307,6 +21322,10 @@ async fn add_foreign_key(
             Ok(name) => name,
             Err(e) => return ddl_error(&e),
         };
+    }
+    match Box::pin(crate::core::rql::declared_partitions::unreferenced(database, &fk.parent_table, tx)).await {
+        Ok(None) => {}
+        Ok(Some(why)) | Err(why) => return ddl_error(&why),
     }
     let refusal = if fk.parent_table.eq_ignore_ascii_case(table_name) {
         let key = match database.partitioned_table(table_name) {
@@ -24440,6 +24459,51 @@ fn has_unseeded_sequence(
     })
 }
 
+/// [`existing_rows_break_unique`] of a column-only table, whose rows are in
+/// its row groups too, as `tx` finds them now. The directory is marked for
+/// such keys, since one is about to be added.
+#[cfg(feature = "columnar")]
+async fn column_only_rows_break_key(
+    database: &Arc<Database>,
+    table_name: &str,
+    schema: &crate::core::row::schema::TableSchema,
+    key: &crate::core::rql::unique_key::UniqueKey,
+    tx: TxId,
+) -> Result<Option<String>, String> {
+    use crate::core::rql::{collation, nullable};
+    let refused = |what: &str| Err(format!("0A000: {what} is not supported on a column-only table (\"{table_name}\")"));
+    if key.predicate.is_some() {
+        return refused("a partial unique index");
+    }
+    // (A row group does not hold a column the engine keeps for itself.)
+    if key.columns.iter().any(|c| nullable::is_hidden(c) && !collation::is_companion(c)) {
+        return refused("a unique index over an expression");
+    }
+    let mut fields = Vec::with_capacity(key.columns.len());
+    for column in &key.columns {
+        let field = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column));
+        fields.push(field.cloned().ok_or_else(|| format!("column '{column}' does not exist"))?);
+    }
+    database.require_on_disk(crate::core::database::incompat::COLUMN_ONLY_KEYS_V1).map_err(|e| e.to_string())?;
+    let table = held_column_only(database, table_name).await?;
+    let now = table.visibility_now_for(tx);
+    let Some(cells) =
+        crate::core::columnar::store::keys::repeated_there(&*table, &fields, &now).await.map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    let values: Vec<String> = fields
+        .iter()
+        .zip(&cells)
+        .map(|(f, cell)| crate::core::rql::subquery::stored_value_literal(f, cell).unwrap_or_else(|| "?".to_string()))
+        .collect();
+    Ok(Some(format!(
+        "duplicate key value: the table already holds duplicate values for ({}): first duplicate is ({})",
+        key.columns.join(", "),
+        values.join(", ")
+    )))
+}
+
 async fn existing_rows_break_unique(
     database: &Arc<Database>,
     table_name: &str,
@@ -26824,8 +26888,10 @@ pub(crate) fn shadow_tables_under(database: &Database, shadow: &str, depth: usiz
 /// What a table has that a column-only table cannot keep: all that reads a
 /// row by its place.
 pub(crate) fn column_only_obstacle(schema: &crate::core::row::schema::TableSchema) -> Option<&'static str> {
-    if schema.primary_key.is_some() || schema.unique_keys.iter().any(|k| !k.is_deleted) {
-        Some("a PRIMARY KEY or UNIQUE constraint")
+    if schema.unique_keys.iter().any(|k| !k.is_deleted && k.predicate.is_some()) {
+        Some("a partial unique index")
+    } else if schema.fields.iter().any(|f| !f.is_deleted && crate::core::rql::expression_key::is_column(&f.name)) {
+        Some("an index over an expression")
     } else if schema.json_columns.iter().any(|c| !c.is_deleted) {
         Some("a JSON column kept in a table of its own (ALTER TABLE … SET (json_storage = inline) brings it back)")
     } else if schema.secondary_indexes.iter().any(|i| !i.is_deleted) || schema.path_indexes.iter().any(|i| !i.is_deleted) {
@@ -26833,6 +26899,15 @@ pub(crate) fn column_only_obstacle(schema: &crate::core::row::schema::TableSchem
     } else {
         None
     }
+}
+
+/// Whether `schema` has a key its writes check: a PRIMARY KEY, a UNIQUE
+/// constraint, a unique index.
+#[cfg(feature = "columnar")]
+fn has_any_key(schema: &crate::core::row::schema::TableSchema) -> bool {
+    schema.primary_key.is_some()
+        || schema.fields.iter().any(|f| f.is_unique && !f.is_deleted)
+        || schema.unique_keys.iter().any(|k| !k.is_deleted)
 }
 
 /// `ALTER TABLE … SET ACCESS METHOD`: the header's kind changed, and the row
@@ -26865,6 +26940,17 @@ async fn set_access_method(
                 return ddl_error(&format!(
                     "0A000: {what} is not supported on a column-only table: \"{table_name}\" has one, and keeps its access method until it is dropped"
                 ));
+            }
+            if let Some((child, fk)) = crate::core::rql::declared_partitions::referencing(database, table_name).first() {
+                return ddl_error(&format!(
+                    "0A000: a foreign key that references a column-only table is not supported: \"{}\" of table \"{child}\" references \"{table_name}\"",
+                    fk.name
+                ));
+            }
+            if has_any_key(&schema)
+                && let Err(e) = database.require_on_disk(crate::core::database::incompat::COLUMN_ONLY_KEYS_V1)
+            {
+                return ddl_error(&format!("the database could not be marked for keys of column-only tables: {e}"));
             }
         }
         if let Err(e) = database.require_special(kind) {
@@ -28440,7 +28526,15 @@ async fn execute_alter_table_action(
                         ));
                     }
 
-                    match existing_rows_break_unique(database, &plan.table_name, &key).await {
+                    #[cfg(feature = "columnar")]
+                    let broken = if schema.special.is_column_only() {
+                        Box::pin(column_only_rows_break_key(database, &plan.table_name, &schema, &key, tx)).await
+                    } else {
+                        existing_rows_break_unique(database, &plan.table_name, &key).await
+                    };
+                    #[cfg(not(feature = "columnar"))]
+                    let broken = existing_rows_break_unique(database, &plan.table_name, &key).await;
+                    match broken {
                         Err(e) => return ddl_error(&e),
                         Ok(Some(conflict)) => {
                             return ddl_error(&crate::core::rql::expression_key::shown_in(
@@ -29356,6 +29450,26 @@ async fn add_primary_key(
         let Some(flag) = nullable::flag_field(column, &schema.fields) else {
             continue;
         };
+        // A column-only table's rows are looked at where they are, as for SET
+        // NOT NULL.
+        #[cfg(feature = "columnar")]
+        if schema.special.is_column_only() {
+            let Some(field) = schema.fields.iter().find(|f| !f.is_deleted && f.name == *column) else { continue };
+            let table = match held_column_only(database, table_name).await {
+                Ok(table) => table,
+                Err(e) => return ddl_error(&e),
+            };
+            let seen = table.visibility_now_for(tx);
+            match Box::pin(crate::core::columnar::store::stored::holds_null(&*table, &seen, field)).await {
+                Ok(false) => flags.push(flag.name.clone()),
+                Ok(true) => {
+                    return ddl_error(&format!("column \"{column}\" of relation \"{table_name}\" contains null values"));
+                }
+                Err(e) => return ddl_error(&e.to_string()),
+            }
+            mark_layout(database, table_name, &table, tx);
+            continue;
+        }
         let probe = format!("SELECT 1 FROM {} WHERE {} IS NULL LIMIT 1", table_name, column);
         match run_subquery(&probe, database, tx).await {
             Ok(rows) if rows.is_empty() => flags.push(flag.name.clone()),
@@ -32607,6 +32721,11 @@ pub(crate) fn writes_at_most_one_row(database: &Database, sql: &str) -> bool {
     let Some(view) = database.schema_view(&one.name) else {
         return false;
     };
+    // (A column-only table's row is written in two steps: taken out of its
+    // place, then added.)
+    if view.schema().special.is_column_only() {
+        return false;
+    }
     let Some(key) = crate::core::rql::unique_key::primary_key_of(view.schema()) else {
         return false;
     };
@@ -34066,6 +34185,11 @@ async fn execute_with_need_inner(
                 }
                 let mut create_table = create_table;
                 if let Err(e) = resolve_default_referenced_columns(&database, &mut create_table) {
+                    return ddl_error(&e);
+                }
+                if !create_table.foreign_keys.is_empty()
+                    && let Err(e) = Box::pin(check_referenced_tables(&database, &create_table, tx)).await
+                {
                     return ddl_error(&e);
                 }
                 // Columns with a nondeterministic collation get their key
