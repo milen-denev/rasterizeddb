@@ -3586,24 +3586,32 @@ async fn policy_is_first(
         }
         _ => false,
     };
-    // The transaction ended at the error, and its locks with it. Under a
-    // savepoint it has not, and a query beside it could wait for it.
-    if !of_the_table || !state.transaction.as_ref().is_some_and(|t| t.aborted) {
-        return Ok(false);
-    }
-    // Asked beside the ended transaction, which is put back whatever ends
-    // this.
+    let Some(transaction) = state.transaction.as_mut().filter(|_| of_the_table) else { return Ok(false) };
+    // Asked beside the transaction that ended at the error, its locks with
+    // it. Under a savepoint it goes on, and is asked in it: a query beside it
+    // could wait for it. Either is put back whatever ends this.
     struct Beside<'a> {
         state: &'a mut SessionState,
         ended: Option<super::SessionTransaction>,
+        failed: bool,
     }
     impl Drop for Beside<'_> {
         fn drop(&mut self) {
-            self.state.transaction = self.ended.take();
+            if let Some(ended) = self.ended.take() {
+                self.state.transaction = Some(ended);
+            } else if let Some(transaction) = self.state.transaction.as_mut() {
+                transaction.failed = self.failed;
+            }
         }
     }
-    let ended = state.transaction.take();
-    let beside = Beside { state, ended };
+    let failed = std::mem::replace(&mut transaction.failed, false);
+    let ended = if transaction.aborted {
+        transaction.failed = failed;
+        state.transaction.take()
+    } else {
+        None
+    };
+    let beside = Beside { state, ended, failed };
     let mut row = new.clone();
     if event == Event::Insert {
         let (mut given, mut constants) = (assigned.to_vec(), std::collections::HashMap::new());

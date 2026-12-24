@@ -447,3 +447,56 @@ async fn a_view_of_a_partitioned_table_reads_under_its_owners_policies() {
     ])
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_policy_is_reported_before_a_constraint_under_a_savepoint_too() {
+    let db = db().await;
+    let mut s = session(&db);
+    for stored in STORED {
+        for sql in [
+            format!("CREATE TABLE pt (id int PRIMARY KEY, who text, n int CHECK (n > 0), m int NOT NULL, u int UNIQUE){stored}"),
+            format!("CREATE TABLE pp (id int PRIMARY KEY, r int REFERENCES pt){stored}"),
+            "INSERT INTO pt VALUES (1, 'rc', 1, 1, 1), (2, 'z', 1, 1, 2)".to_string(),
+            "INSERT INTO pp VALUES (1, 1)".to_string(),
+            "ALTER TABLE pt ENABLE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE pp ENABLE ROW LEVEL SECURITY".to_string(),
+            "CREATE POLICY a ON pt USING (who = 'rc')".to_string(),
+            "CREATE POLICY b ON pp USING (id < 10)".to_string(),
+        ] {
+            ok(&db, &mut s, &sql).await;
+        }
+        if stored.is_empty() {
+            ok(&db, &mut s, "CREATE ROLE rc LOGIN PASSWORD 'pw'").await;
+        }
+        ok(&db, &mut s, "GRANT ALL ON pt, pp TO rc").await;
+        act_as(&mut s, Some("rc"));
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, "INSERT INTO pt VALUES (7, 'rc', 1, 1, 7)").await;
+        ok(&db, &mut s, "SAVEPOINT s").await;
+        for (sql, code) in [
+            ("INSERT INTO pt VALUES (1, 'q', 1, 1, 1)", "42501"),
+            // A key that this transaction wrote.
+            ("INSERT INTO pt VALUES (7, 'q', 1, 1, 8)", "42501"),
+            ("INSERT INTO pt VALUES (3, 'q', -1, 1, 1)", "42501"),
+            ("INSERT INTO pt VALUES (3, 'q', 1, NULL, 1)", "42501"),
+            ("INSERT INTO pt VALUES (3, 'rc', 1, 1, 2)", "23505"),
+            ("INSERT INTO pp VALUES (20, 99)", "42501"),
+            ("INSERT INTO pp VALUES (2, 99)", "23503"),
+            ("UPDATE pt SET who = 'q', id = 2 WHERE id = 1", "42501"),
+            ("UPDATE pt SET who = 'q', n = -1 WHERE id = 1", "42501"),
+            ("UPDATE pt SET who = 'q', u = 2 WHERE id = 1", "42501"),
+            ("UPDATE pp SET id = 20, r = 99", "42501"),
+            ("INSERT INTO pt VALUES (5, 'rc', 1, 1, 5), (1, 'q', 1, 1, 9)", "42501"),
+            ("INSERT INTO pt VALUES (1, 'rc', 1, 1, 5), (6, 'q', 1, 1, 9)", "23505"),
+        ] {
+            assert_eq!(code_or_rows(&db, &mut s, sql).await, code, "{sql}{stored}");
+            // The block failed, and goes on from its savepoint.
+            assert_eq!(code_or_rows(&db, &mut s, "SELECT 1").await, "25P02", "{sql}{stored}");
+            ok(&db, &mut s, "ROLLBACK TO s").await;
+        }
+        ok(&db, &mut s, "COMMIT").await;
+        assert_eq!(said(&db, &mut s, "SELECT id FROM pt ORDER BY 1").await, "1;7", "{stored}");
+        act_as(&mut s, None);
+        ok(&db, &mut s, "DROP TABLE pp, pt").await;
+    }
+}
