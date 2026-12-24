@@ -23,7 +23,7 @@ use super::policy_paths::Unheld;
 use super::trigger_exec::wire_onward_as_caller;
 use super::view_statements::run_resolved as run_internal;
 use super::{
-    SessionState, fail_statement, read_frame_body, send_command_complete, send_error_response,
+    SessionState, fail_statement, read_frame_body, send_command_complete,
     send_message, sqlstate_for,
 };
 use crate::core::database::Database;
@@ -1974,13 +1974,7 @@ where
     };
     match result {
         Ok(n) => send_command_complete(stream, &format!("COPY {n}")).await,
-        Err((code, message)) => {
-            if state.transaction.is_some() {
-                fail_statement(state, stream, code, &message).await
-            } else {
-                send_error_response(stream, code, &message).await
-            }
-        }
+        Err((code, message)) => fail_statement(state, stream, code, &message).await,
     }
 }
 

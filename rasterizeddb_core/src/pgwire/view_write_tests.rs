@@ -257,6 +257,128 @@ async fn a_view_over_a_view_and_over_a_partitioned_table() {
     .await;
 }
 
+/// What stands in the partitions of `t`, after a row was moved through a view.
+const IN_A: &str = "SELECT id, team, v FROM t_a ORDER BY id";
+const IN_B: &str = "SELECT id, team, v FROM t_b ORDER BY id";
+
+/// A partitioned table under row security whose policies let its rows be read
+/// and changed, and no more; views of `own` over it, and of the writer's.
+const MOVED: &[&str] = &[
+    "CREATE ROLE own LOGIN PASSWORD 'pw'",
+    "CREATE ROLE wr LOGIN PASSWORD 'pw'",
+    "CREATE TABLE t (id INT, team TEXT, v INT, PRIMARY KEY (id, team)) PARTITION BY LIST (team)",
+    "CREATE TABLE t_a PARTITION OF t FOR VALUES IN ('a')",
+    "CREATE TABLE t_b PARTITION OF t FOR VALUES IN ('b')",
+    "INSERT INTO t VALUES (1, 'a', 1), (2, 'a', 2), (3, 'a', 3), (4, 'a', 4), (5, 'b', 5)",
+    "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+    "CREATE POLICY t_read ON t FOR SELECT USING (true)",
+    "CREATE POLICY t_change ON t FOR UPDATE USING (true) WITH CHECK (v < 90)",
+    "GRANT SELECT, INSERT, UPDATE, DELETE ON t TO own",
+    "GRANT SELECT, UPDATE ON t TO wr",
+    "CREATE VIEW plain AS SELECT * FROM t WHERE v < 50",
+    "CREATE VIEW checked AS SELECT * FROM t WHERE v < 50 WITH CHECK OPTION",
+    "CREATE VIEW asked WITH (security_invoker) AS SELECT * FROM t WHERE v < 50",
+    "ALTER VIEW plain OWNER TO own",
+    "ALTER VIEW checked OWNER TO own",
+    "GRANT SELECT, INSERT, UPDATE ON plain TO wr",
+    "GRANT SELECT, INSERT, UPDATE ON checked TO wr",
+    "GRANT SELECT, INSERT, UPDATE ON asked TO wr",
+];
+
+/// A row that changes its partition is asked what an `UPDATE` is, and the
+/// policies for an `INSERT` and a `DELETE` have no say in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_moved_to_another_partition_through_a_view_is_an_update() {
+    // With no policy for either, with one for INSERT alone, and with one for
+    // DELETE alone: the same answers.
+    for more in [None, Some("CREATE POLICY t_add ON t FOR INSERT WITH CHECK (true)"), Some("CREATE POLICY t_go ON t FOR DELETE USING (true)")] {
+        let made: Vec<&str> = MOVED.iter().copied().chain(more).collect();
+        check(
+            &made,
+            &[
+                ("wr", "UPDATE plain SET team = 'b' WHERE id = 1 RETURNING id, team", "1|b; UPDATE 1"),
+                ("", IN_A, "2|a|2; 3|a|3; 4|a|4; SELECT 3"),
+                ("", IN_B, "1|b|1; 5|b|5; SELECT 2"),
+                // Past the view's condition, which it does not check.
+                ("wr", "UPDATE plain SET team = 'b', v = 70 WHERE id = 2", "UPDATE 1"),
+                ("wr", "UPDATE plain SET team = 'b', v = 95 WHERE id = 3", "42501 new row violates row-level security policy for table \"t\""),
+                ("wr", "UPDATE checked SET team = 'b', v = 70 WHERE id = 3", "44000 new row violates check option for view \"checked\""),
+                ("", IN_A, "3|a|3; 4|a|4; SELECT 2"),
+                ("wr", "UPDATE checked SET team = 'b' WHERE id = 3", "UPDATE 1"),
+                ("wr", "UPDATE asked SET team = 'b' WHERE id = 4", "UPDATE 1"),
+                ("", IN_A, "SELECT 0"),
+                ("", IN_B, "1|b|1; 2|b|70; 3|b|3; 4|b|4; 5|b|5; SELECT 5"),
+                // Two at once, each the other way.
+                ("wr", "UPDATE checked SET team = 'a' WHERE id IN (3, 5)", "UPDATE 2"),
+                ("wr", "UPDATE checked SET team = CASE team WHEN 'a' THEN 'b' ELSE 'a' END WHERE id IN (1, 3)", "UPDATE 2"),
+                ("", IN_A, "1|a|1; 5|a|5; SELECT 2"),
+                ("", IN_B, "2|b|70; 3|b|3; 4|b|4; SELECT 3"),
+            ],
+        )
+        .await;
+    }
+}
+
+/// The same where the partitions have triggers, which write a row at a time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_moved_through_a_view_past_triggers_is_one_row() {
+    let triggers = [
+        "CREATE FUNCTION same() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN coalesce(new, old); END $$",
+        "CREATE TRIGGER a_first BEFORE INSERT OR UPDATE OR DELETE ON t_a FOR EACH ROW EXECUTE FUNCTION same()",
+        "CREATE TRIGGER b_first BEFORE INSERT OR UPDATE OR DELETE ON t_b FOR EACH ROW EXECUTE FUNCTION same()",
+    ];
+    let made: Vec<&str> = MOVED.iter().copied().chain(triggers).collect();
+    check(
+        &made,
+        &[
+            ("wr", "UPDATE plain SET team = 'b' WHERE id = 1", "UPDATE 1"),
+            ("wr", "UPDATE plain SET team = 'b', v = 70 WHERE id = 2", "UPDATE 1"),
+            ("wr", "UPDATE checked SET team = 'b' WHERE id = 3", "UPDATE 1"),
+            ("wr", "UPDATE asked SET team = 'b' WHERE id = 4", "UPDATE 1"),
+            ("", IN_A, "SELECT 0"),
+            ("", IN_B, "1|b|1; 2|b|70; 3|b|3; 4|b|4; 5|b|5; SELECT 5"),
+        ],
+    )
+    .await;
+}
+
+/// `MERGE` moves a row as an `UPDATE` does; `ON CONFLICT DO UPDATE` moves
+/// none, and the row stays as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn merge_through_a_view_moves_a_row_and_an_upsert_does_not() {
+    check(
+        MOVED,
+        &[
+            (
+                "wr",
+                "MERGE INTO checked USING (VALUES (1)) AS s(id) ON checked.id = s.id WHEN MATCHED THEN UPDATE SET team = 'b'",
+                "MERGE 1",
+            ),
+            ("wr", "MERGE INTO asked USING (VALUES (2)) AS s(id) ON asked.id = s.id WHEN MATCHED THEN UPDATE SET team = 'b'", "MERGE 1"),
+            ("", IN_A, "3|a|3; 4|a|4; SELECT 2"),
+            ("", IN_B, "1|b|1; 2|b|2; 5|b|5; SELECT 3"),
+        ],
+    )
+    .await;
+
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in MOVED.iter().copied().chain(["CREATE POLICY t_add ON t FOR INSERT WITH CHECK (true)"]) {
+        ok(&db, &mut s, sql).await;
+    }
+    for view in ["plain", "checked", "asked"] {
+        act_as(&mut s, None);
+        ok(&db, &mut s, "GRANT INSERT ON t TO wr").await;
+        act_as(&mut s, Some("wr"));
+        let sql = format!("INSERT INTO {view} VALUES (5, 'b', 9) ON CONFLICT (id, team) DO UPDATE SET team = 'a'");
+        let refused = said(&db, &mut s, &sql).await;
+        assert!(refused.starts_with("23514 ") || refused.starts_with("0A000 "), "{view}: {refused}");
+        act_as(&mut s, None);
+        assert_eq!(said(&db, &mut s, IN_B).await, "5|b|5; SELECT 1", "{view}");
+        assert_eq!(said(&db, &mut s, IN_A).await, "1|a|1; 2|a|2; 3|a|3; 4|a|4; SELECT 4", "{view}");
+    }
+}
+
 /// Every pair: the writer's right on the view, the owner's on the table.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_writer_needs_the_view_and_its_owner_the_table() {

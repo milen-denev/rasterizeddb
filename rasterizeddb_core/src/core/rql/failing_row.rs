@@ -36,20 +36,27 @@ pub(crate) struct FailingRow {
 }
 
 impl FailingRow {
-    /// `(1, null, x)`, or `(a, c) = (1, x)` of some of the columns, as
-    /// PostgreSQL writes a row; `None` without a column.
-    pub(crate) fn shown(&self, told: impl Fn(&str) -> bool) -> Option<String> {
+    /// `(1, null, x)`, as PostgreSQL writes a row to one who may read all of
+    /// it; `None` without a column.
+    pub(crate) fn shown(&self) -> Option<String> {
+        (!self.columns.is_empty()).then(|| format!("({})", values(self.columns.iter())))
+    }
+
+    /// `(a, c) = (1, x)`, the columns that `told` lets through, with their
+    /// names also where that is each of them; `None` without one.
+    pub(crate) fn shown_of(&self, told: impl Fn(&str) -> bool) -> Option<String> {
         let of: Vec<&(String, Option<String>)> = self.columns.iter().filter(|(name, _)| told(name)).collect();
         if of.is_empty() {
             return None;
         }
-        let values = of.iter().map(|(_, value)| value.as_deref().map_or_else(|| "null".into(), clipped)).collect::<Vec<_>>().join(", ");
-        if of.len() == self.columns.len() {
-            return Some(format!("({values})"));
-        }
+        let values = values(of.iter().copied());
         let names = of.iter().map(|(name, _)| crate::core::sql_scan::shown_spaces(name).into_owned()).collect::<Vec<_>>().join(", ");
         Some(format!("({names}) = ({values})"))
     }
+}
+
+fn values<'a>(of: impl Iterator<Item = &'a (String, Option<String>)>) -> String {
+    of.map(|(_, value)| value.as_deref().map_or_else(|| "null".into(), clipped)).collect::<Vec<_>>().join(", ")
 }
 
 fn clipped(value: &str) -> std::borrow::Cow<'_, str> {
@@ -152,10 +159,11 @@ mod tests {
             columns: vec![("id".into(), Some("1".into())), ("n".into(), None), ("t".into(), Some("é".repeat(40)))],
             ..Default::default()
         };
-        assert_eq!(row.shown(|_| true), Some(format!("(1, null, {}...)", "é".repeat(32))));
-        assert_eq!(row.shown(|c| c != "t").as_deref(), Some("(id, n) = (1, null)"));
-        assert_eq!(row.shown(|_| false), None);
-        assert_eq!(FailingRow::default().shown(|_| true), None);
+        assert_eq!(row.shown(), Some(format!("(1, null, {}...)", "é".repeat(32))));
+        assert_eq!(row.shown_of(|c| c != "t").as_deref(), Some("(id, n) = (1, null)"));
+        assert_eq!(row.shown_of(|_| true), Some(format!("(id, n, t) = (1, null, {}...)", "é".repeat(32))));
+        assert_eq!(row.shown_of(|_| false), None);
+        assert_eq!(FailingRow::default().shown(), None);
         assert_eq!(clipped(&"x".repeat(64)), "x".repeat(64));
         assert_eq!(clipped(&"x".repeat(65)), format!("{}...", "x".repeat(64)));
     }

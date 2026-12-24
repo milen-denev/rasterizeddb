@@ -802,7 +802,7 @@ where
     let own_block = state.transaction.is_none();
     if own_block {
         if let Err(e) = super::view_statements::open_own_block(database, state).await? {
-            return send_error_response(stream, sqlstate_for(&e), &e).await;
+            return fail_statement(state, stream, sqlstate_for(&e), &e).await;
         }
     }
     let result = with_rows_inside(database, state, text, queries, resolved, result_formats, omit_description).await?;
@@ -1392,7 +1392,7 @@ where
     let own_block = state.transaction.is_none();
     if own_block {
         if let Err(e) = super::view_statements::open_own_block(database, state).await? {
-            return send_error_response(stream, sqlstate_for(&e), &e).await;
+            return fail_statement(state, stream, sqlstate_for(&e), &e).await;
         }
     }
     let marks = crate::core::rql::view_marks::Marks::new(database);
@@ -1436,7 +1436,11 @@ fn locked_names(plain: &str, wanted: Option<&[String]>) -> Vec<String> {
     for item in parts.items.iter().filter(|item| wanted.is_none_or(|w| w.contains(&item.label))) {
         match &item.source {
             Source::Relation(name) => out.push(name.clone()),
-            Source::Query(at) => out.extend(lock_set::relation_references(&plain[at.clone()]).into_iter().map(|r| r.name)),
+            // What its conditions read is not locked.
+            Source::Query(at) => match self::parts(&plain[at.clone()]) {
+                Ok(Some(_)) => out.extend(locked_names(&plain[at.clone()], None)),
+                _ => out.extend(lock_set::relation_references(&plain[at.clone()]).into_iter().map(|r| r.name)),
+            },
             Source::Function => {}
         }
     }

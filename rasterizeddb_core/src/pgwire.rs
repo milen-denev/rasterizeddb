@@ -4352,6 +4352,9 @@ struct SessionState {
     error_base: Option<usize>,
     /// What the last integrity error is about (`rql::failing_row`).
     failing_row: Option<Box<crate::core::rql::failing_row::FailingRow>>,
+    /// An error of a `COMMIT`, worded for the session's role already: while
+    /// the block's own tables and grants were still there to ask.
+    key_settled: Option<String>,
     /// The channels this session listens on and its notifications' queue
     /// (`notify`), from its first `LISTEN`.
     listener: Option<notify::Listener>,
@@ -4905,6 +4908,7 @@ impl SessionState {
             native: false,
             error_text: String::new(),
             failing_row: None,
+            key_settled: None,
             error_base: Some(0),
             listener: None,
             advisory: advisory::Held::new(),
@@ -10018,6 +10022,9 @@ async fn without_unread_items(database: &Arc<Database>, stmt: &str) -> Option<St
 /// point: a statement can fail at parse, at name resolution, or in the engine,
 /// and a path that reports without poisoning lets the block commit with a hole
 /// in it.
+///
+/// Every error with words of the engine in it goes out here, in a block or
+/// not: what it tells of a key and of a row is settled here (`told_keys`).
 async fn fail_statement<S>(
     state: &mut SessionState,
     stream: &mut S,
@@ -10074,7 +10081,9 @@ where
         state.failing_row = Some(row);
     }
     // A key's values and a row's, to whom they are told.
+    let settled = state.key_settled.take().is_some_and(|settled| settled == message);
     let told_message = match state.catalog.get(&state.database_name) {
+        Some(_) if settled => None,
         Some(database) if matches!(sqlstate, "23505" | "23503" | "23001") => Box::pin(told_keys::shortened(&database, state, message)).await,
         Some(database) if matches!(sqlstate, "23514" | "44000") => Box::pin(told_keys::with_its_row(&database, state, without_code(message, sqlstate))).await,
         _ => None,
@@ -10195,6 +10204,21 @@ where
         _ => None,
     };
     send_error_response_at(stream, sqlstate, message, position, called, table.as_deref()).await
+}
+
+/// [`fail_statement`] for the block a batch shares, which did not commit at
+/// the batch's end: with it nothing is left failed, and the next batch runs.
+/// (A client's own `COMMIT` that fails is a statement that failed: what
+/// follows it in its text or its batch is not run, as in PostgreSQL.)
+async fn fail_commit<S>(state: &mut SessionState, stream: &mut S, sqlstate: &str, message: &str) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    let discards = state.error_in_batch;
+    let told = fail_statement(state, stream, sqlstate, message).await;
+    state.statement_failed = false;
+    state.error_in_batch = discards;
+    told
 }
 
 /// The code a failure the planning paths report as a syntax error (42601)
@@ -11091,6 +11115,7 @@ where
     // What an error's position counts in (`error_position`).
     state.error_text.clear();
     state.failing_row = None;
+    state.key_settled = None;
     // The internal call of a JavaScript function, before any pass that
     // writes one: in a client's own text it is refused, and read as the
     // function's name in a dump (`stored_calls::client_text`). A statement
@@ -13920,6 +13945,13 @@ where
     };
     // A table's DDL is its owner's (`rql::privileges`).
     if let Some((code, message)) = privilege_statements::check(database, state, stmt).await {
+        fail_statement(state, stream, code, &message).await?;
+        return Ok(true);
+    }
+    // Asked here, as below an `ALTER` that views follow is the engine's own.
+    if matches!(ddl, crate::core::rql::views::TableDdl::Alter { .. })
+        && let Some((code, message)) = Box::pin(policy_paths::called_refusal(database, state, stmt)).await
+    {
         fail_statement(state, stream, code, &message).await?;
         return Ok(true);
     }
@@ -19527,16 +19559,34 @@ async fn commit_block(
 /// session's future is `Send` ends here, not at the compiler's recursion limit.
 fn commit_block_boxed<'a>(
     database: &'a Arc<Database>,
-    state: &'a SessionState,
+    state: &'a mut SessionState,
     t: SessionTransaction,
     must_sync: bool,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), (&'static str, String)>> + Send + 'a>> {
     Box::pin(commit_block_inner(database, state, t, must_sync))
 }
 
+/// Whether the keys the block `tx` put off to its end hold now. What is
+/// wrong with one is worded for the session's role here, before the block is
+/// undone: a table or a grant of its own is gone after that.
+async fn deferred_keys_hold(database: &Arc<Database>, state: &mut SessionState, tx: TxId) -> Result<(), (&'static str, String)> {
+    let deferred = crate::core::rql::deferred_constraints::take_pending(database, tx);
+    if deferred.is_empty() {
+        return Ok(());
+    }
+    let Err(message) = crate::core::rql::deferred_constraints::validate_all(database, tx, &deferred).await else { return Ok(()) };
+    let code = match sqlstate_for(&message) {
+        "XX000" => "23503",
+        code => code,
+    };
+    let message = Box::pin(told_keys::shortened_in(database, state, &message, Some(tx))).await.unwrap_or(message);
+    state.key_settled = Some(message.clone());
+    Err((code, message))
+}
+
 async fn commit_block_inner(
     database: &Arc<Database>,
-    state: &SessionState,
+    state: &mut SessionState,
     t: SessionTransaction,
     must_sync: bool,
 ) -> Result<(), (&'static str, String)> {
@@ -19562,22 +19612,15 @@ async fn commit_block_inner(
     }
     // Foreign keys deferred to COMMIT (`deferred_constraints`), checked
     // against the block's final rows; a violation rolls it back.
-    let deferred = crate::core::rql::deferred_constraints::take_pending(database, t.id);
-    if !deferred.is_empty() {
-        if let Err(message) = crate::core::rql::deferred_constraints::validate_all(database, t.id, &deferred).await {
-            database.block_ddl_abort(t.id).await;
-            let wrote = database.transactions.wrote_family(t.id);
-            database.abort_transaction(t.id);
-            if wrote {
-                flush_outcomes(database);
-            }
-            t.owner.release();
-            let code = match sqlstate_for(&message) {
-                "XX000" => "23503",
-                code => code,
-            };
-            return Err((code, message));
+    if let Err(refused) = deferred_keys_hold(database, state, t.id).await {
+        database.block_ddl_abort(t.id).await;
+        let wrote = database.transactions.wrote_family(t.id);
+        database.abort_transaction(t.id);
+        if wrote {
+            flush_outcomes(database);
         }
+        t.owner.release();
+        return Err(refused);
     }
     crate::core::rql::deferred_constraints::end_block(database, t.id);
     // A serializable block that is the pivot of a dangerous structure
@@ -20006,8 +20049,7 @@ where
         return send_rolled_back_notice(stream, t.ran).await;
     }
     if let Err((code, message)) = commit_block(database, state, t).await {
-        state.statement_failed = false;
-        send_error_response(stream, code, &message).await?;
+        fail_commit(state, stream, code, &message).await?;
     }
     Ok(())
 }
@@ -20210,10 +20252,28 @@ where
         {
             match commit_block(database, state, t).await {
                 Ok(()) => send_command_complete(stream, "COMMIT READ ONLY").await?,
-                Err((code, message)) => send_error_response(stream, code, &message).await?,
+                Err((code, message)) => fail_statement(state, stream, code, &message).await?,
             }
             return Ok(Some(true));
         }
+        // The keys put off to the block's end are asked now, as PostgreSQL
+        // asks them: at COMMIT PREPARED there is no session to refuse. And
+        // what a serializable block is asked at its COMMIT (`mvcc::ssi`): one
+        // that passes counts as committing until its outcome.
+        let holds = match deferred_keys_hold(database, state, t.id).await {
+            Ok(()) if !database.transactions.ssi.precommit(t.id) => Err(("40001", crate::core::mvcc::ssi::FAILURE.to_string())),
+            asked => asked,
+        };
+        if let Err((code, message)) = holds {
+            state.undo_block_settings(&t);
+            database.block_ddl_abort(t.id).await;
+            database.abort_transaction(t.id);
+            t.owner.release();
+            state.advisory.end_block();
+            fail_statement(state, stream, code, &message).await?;
+            return Ok(Some(true));
+        }
+        crate::core::rql::deferred_constraints::end_block(database, t.id);
         // The block's advisory locks go to the prepared transaction, which
         // holds them to its outcome (`advisory::prepared`). One the session
         // holds too cannot be split between them: refused, as in PostgreSQL.
@@ -20229,7 +20289,7 @@ where
             database.abort_transaction(t.id);
             t.owner.release();
             state.advisory.end_block();
-            send_error_response(stream, code, &message).await?;
+            fail_statement(state, stream, code, &message).await?;
             return Ok(Some(true));
         }
         // The block's notifications wait for its outcome: sent by COMMIT
@@ -20254,7 +20314,7 @@ where
                 t.owner.release();
                 advisory::prepared::release(database, t.id);
                 let (code, msg) = fail(e);
-                send_error_response(stream, &code, &msg).await?;
+                fail_statement(state, stream, &code, &msg).await?;
                 return Ok(Some(true));
             }
         };
@@ -20659,9 +20719,7 @@ where
             Some(t) => {
                 state.end_block_settings(&t);
                 if let Err((code, message)) = commit_block(database, state, t).await {
-                    send_error_response(stream, code, &message).await?;
-                    state.transaction = None;
-                    state.statement_failed = false;
+                    fail_statement(state, stream, code, &message).await?;
                     return Ok(true);
                 }
                 if let Some((level, read_only)) = chain_into {

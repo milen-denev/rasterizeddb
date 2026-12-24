@@ -605,7 +605,7 @@ where
     let own_block = state.transaction.is_none();
     if own_block {
         if let Err(e) = super::view_statements::open_own_block(database, state).await? {
-            return send_error_response(stream, sqlstate_for(&e), &e).await;
+            return fail_statement(state, stream, sqlstate_for(&e), &e).await;
         }
     }
     let result = match Box::pin(run_definitions(database, state, &defs, &rest)).await? {
@@ -719,7 +719,7 @@ where
     let own_block = state.transaction.is_none();
     if own_block {
         if let Err(e) = super::view_statements::open_own_block(database, state).await? {
-            return send_error_response(stream, sqlstate_for(&e), &e).await;
+            return fail_statement(state, stream, sqlstate_for(&e), &e).await;
         }
     }
     let mut out = Vec::<u8>::new();
@@ -746,7 +746,7 @@ where
     if own_block {
         let ended = Box::pin(super::end_own_block(database, state, result.is_ok())).await;
         if result.is_ok() && let Err((code, message)) = ended {
-            return send_error_response(stream, code, &message).await;
+            return fail_statement(state, stream, code, &message).await;
         }
     }
     match result {
@@ -757,13 +757,7 @@ where
                 None => Ok(()),
             }
         }
-        Err((code, message)) => {
-            if state.transaction.is_some() {
-                fail_statement(state, stream, &code, &message).await
-            } else {
-                send_error_response(stream, &code, &message).await
-            }
-        }
+        Err((code, message)) => fail_statement(state, stream, &code, &message).await,
     }
 }
 

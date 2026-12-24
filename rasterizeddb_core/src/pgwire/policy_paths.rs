@@ -324,6 +324,22 @@ pub(super) async fn role_is_held(
     Ok(policies::context(database, read, &actor, tx).await?.is_some())
 }
 
+/// The refusal of the table DDL `stmt` for a function it calls that the
+/// session's role may not execute: asked before the statement is taken apart,
+/// for its parts are run as the engine's own. What else is wrong with a call
+/// is said where the part with it is run.
+pub(super) async fn called_refusal(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<Refusal> {
+    if !held_role(state) || !calls_a_routine(database, stmt).await {
+        return None;
+    }
+    let role = state.principal.name.as_str();
+    match functions::inline_calls(database, stmt, state.current_tx(), Some(role), true).await {
+        Err(("42501", message)) => return Some(("42501", message)),
+        Ok(_) | Err(_) => {}
+    }
+    super::privilege_statements::definer_refusal(database, state, stmt).await
+}
+
 /// Whether `sql` is a `DROP TABLE` or an `ALTER TABLE` in text a client
 /// wrote that another statement runs: guarded as the client's own is, or
 /// the table's owner, grants and policies outlived it for the next table of

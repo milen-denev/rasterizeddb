@@ -232,14 +232,6 @@ fn row_description_columns(bytes: &[u8]) -> Vec<(String, DbType)> {
     Vec::new()
 }
 
-/// Reports a failure a [`run_internal`] statement already recorded.
-async fn report_run_failure<S>(stream: &mut S, message: &str) -> io::Result<()>
-where
-    S: AsyncWrite + Unpin,
-{
-    send_error_response(stream, sqlstate_for(message), message).await
-}
-
 fn read_only(state: &SessionState) -> bool {
     state.transaction.as_ref().map(|t| t.read_only).unwrap_or(state.default_read_only)
 }
@@ -647,7 +639,7 @@ where
                     )
                     .await;
                 }
-                Err(e) => return report_run_failure(stream, &e).await,
+                Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await,
             }
         }
         Err(e) => return fail_statement(state, stream, "XX000", &e.to_string()).await,
@@ -762,7 +754,7 @@ where
         // keeps, for everyone who may read it.
         match run_ddl_as_caller(database, state, &ctas).await? {
             Ok(tag) => tag,
-            Err(e) => return report_run_failure(stream, &e).await,
+            Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await,
         }
     } else {
         "CREATE VIEW".to_string()
@@ -871,7 +863,7 @@ where
         if view.kind == ViewKind::Materialized {
             let sql = format!("DROP TABLE {}", views::quote_ident(&view.name));
             if let Err(e) = run_internal_ddl(database, state, &sql).await? {
-                report_run_failure(stream, &e).await?;
+                fail_statement(state, stream, sqlstate_for(&e), &e).await?;
                 return Ok(Err(()));
             }
         }
@@ -880,7 +872,7 @@ where
             let dropped = run_internal_ddl(database, state, &format!("DROP TABLE IF EXISTS {}", views::quote_ident(&rollup.store))).await;
             state.system_catalog = was;
             if let Err(e) = dropped? {
-                report_run_failure(stream, &e).await?;
+                fail_statement(state, stream, sqlstate_for(&e), &e).await?;
                 return Ok(Err(()));
             }
         }
@@ -955,7 +947,7 @@ where
     let own_block = state.transaction.is_none();
     if own_block {
         if let Err(e) = open_own_block(database, state).await? {
-            return report_run_failure(stream, &e).await;
+            return fail_statement(state, stream, sqlstate_for(&e), &e).await;
         }
     }
     let previous = state.refreshing_materialized.replace(name.clone());
@@ -987,7 +979,7 @@ where
         }
     }
     match failure {
-        Some(e) => report_run_failure(stream, &e).await,
+        Some(e) => fail_statement(state, stream, sqlstate_for(&e), &e).await,
         None => send_command_complete(stream, "REFRESH MATERIALIZED VIEW").await,
     }
 }
@@ -1035,7 +1027,7 @@ where
     if view.kind == ViewKind::Materialized {
         let sql = format!("ALTER TABLE {} RENAME TO {}", views::quote_ident(from), views::quote_ident(to));
         if let Err(e) = run_internal_ddl(database, state, &sql).await? {
-            return report_run_failure(stream, &e).await;
+            return fail_statement(state, stream, sqlstate_for(&e), &e).await;
         }
     }
     if let Err(e) = views::rename(database, from, to, tx).await {
@@ -1362,6 +1354,16 @@ where
         fail_statement(state, stream, "25006", &read_only_message("ALTER TABLE")).await?;
         return Ok(true);
     }
+    // It is run below as the engine's own: what its USING reads is asked here,
+    // which a client's block has not done yet. (A PL/pgSQL call is run before
+    // the scan where that is possible, as what a superuser may call.)
+    if policy_paths::works_out_values(database, stmt)
+        && let Some((code, message)) = Box::pin(policy_paths::kept_values_refusal(database, state, stmt)).await
+        && (policy_paths::held_role(state) || code != "0A000" || !message.starts_with("PL/pgSQL function "))
+    {
+        fail_statement(state, stream, code, &message).await?;
+        return Ok(true);
+    }
     // A policy that cannot follow the rename refuses it, as it does where no
     // view is concerned: a block asks here before it asks the policies.
     if let Some((of, from, to)) = renamed_column(database, stmt)
@@ -1585,7 +1587,7 @@ where
             match run_internal_ddl(database, state, stmt).await? {
                 Ok(_) => {}
                 Err(e) => {
-                    report_run_failure(stream, &e).await?;
+                    fail_statement(state, stream, sqlstate_for(&e), &e).await?;
                     return Ok(true);
                 }
             }

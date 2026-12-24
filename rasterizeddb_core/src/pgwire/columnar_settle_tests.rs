@@ -270,6 +270,33 @@ pub(super) async fn until(db: &Arc<Database>, s: &mut Session, sql: &str, want: 
     }
 }
 
+/// What a job failed with is for the table's owner and for a superuser, and
+/// that it ran for everyone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_jobs_error_is_told_to_the_tables_owner() {
+    use crate::core::cancel::{VIEWER, Viewer};
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in ["CREATE ROLE ow", "CREATE ROLE other", "GRANT CREATE ON SCHEMA public TO ow"] {
+        ok(&db, &mut s, sql).await;
+    }
+    s.state.principal = Principal { name: "ow".to_string(), superuser: false, authenticated: true };
+    with_children(&db, &mut s).await;
+    pass_now(&db).await;
+    for (user, superuser, told) in [("ow", false, true), ("other", false, false), ("root", true, true)] {
+        s.state.principal = Principal { name: user.to_string(), superuser, authenticated: true };
+        for view in ["pg_rdb_analytics_jobs", "pg_rdb_settling_tables"] {
+            let sql = format!("SELECT last_error, last_run IS NOT NULL FROM {view} WHERE table_name = 'o'");
+            let viewer = Viewer { user: user.to_string(), superuser };
+            let rows = VIEWER.scope(viewer, Box::pin(pg_rows(&db, &mut s, &sql))).await;
+            assert_eq!(rows.len(), 1, "{user}: {view}: {rows:?}");
+            assert_eq!(rows[0][0].as_deref().is_some_and(|e| e.contains("rows of \"o\"")), told, "{user}: {view}: {rows:?}");
+            assert!(told || rows[0][0].is_none(), "{user}: {view}: {rows:?}");
+            assert_eq!(rows[0][1].as_deref(), Some("t"), "{user}: {view}");
+        }
+    }
+}
+
 /// Two nodes that settle the same rows doubled them. One settles, and its
 /// moves name the rows: a peer ran the rule against its own, and lost one
 /// that had come to meet it there.

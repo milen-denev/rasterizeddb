@@ -146,6 +146,157 @@ async fn a_role_is_told_what_it_may_read_or_wrote() {
     }
 }
 
+/// A write done row by row, and what a `COMMIT` finds, answer as a plain
+/// statement does: alone, in a block and at its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_error_of_a_row_is_told_alike_in_a_block_and_out_of_one() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE p (id int PRIMARY KEY, n int)",
+        "INSERT INTO p VALUES (41, 1)",
+        "CREATE TABLE c (a int CONSTRAINT c_fk REFERENCES p (id))",
+        "INSERT INTO c VALUES (41)",
+        "CREATE FUNCTION same() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN coalesce(new, old); END $$",
+        "CREATE TRIGGER p_first BEFORE INSERT OR DELETE ON p FOR EACH ROW EXECUTE FUNCTION same()",
+        "CREATE VIEW pv AS SELECT id, n FROM p WHERE n < 10 WITH CHECK OPTION",
+        "CREATE TABLE p2 (id int PRIMARY KEY)",
+        "INSERT INTO p2 VALUES (7)",
+        "CREATE TABLE c2 (a int CONSTRAINT c2_fk REFERENCES p2 (id) DEFERRABLE INITIALLY DEFERRED)",
+        "INSERT INTO c2 VALUES (7)",
+        "CREATE ROLE r9t_e",
+        "GRANT DELETE, INSERT ON p TO r9t_e",
+        "GRANT DELETE, INSERT ON p2 TO r9t_e",
+        "GRANT DELETE, INSERT ON c2 TO r9t_e",
+        "GRANT INSERT ON pv TO r9t_e",
+        "CREATE TABLE p3 (id int PRIMARY KEY, n int)",
+        "INSERT INTO p3 VALUES (41, 1)",
+        "ALTER TABLE p3 ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p3_all ON p3 USING (true) WITH CHECK (true)",
+        "GRANT SELECT, INSERT ON p3 TO r9t_e",
+        "GRANT CREATE ON SCHEMA public TO r9t_e",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let all = s.state.principal.clone();
+    // The code, the DETAIL and the table, to the role and to a superuser.
+    let cases = [
+        (
+            "DELETE FROM p",
+            "23503|Key is still referenced from table \"c\".|c",
+            "23503|Key (id)=(41) is still referenced from table \"c\".|c",
+        ),
+        ("INSERT INTO p VALUES (41, 2)", "23505|-|p", "23505|Key (id)=(41) already exists.|p"),
+        (
+            "MERGE INTO p3 USING (VALUES (41)) AS s(i) ON p3.id = s.i + 1 WHEN NOT MATCHED THEN INSERT VALUES (s.i, 3)",
+            "23505|-|p3",
+            "23505|Key (id)=(41) already exists.|p3",
+        ),
+        ("INSERT INTO pv (id, n) VALUES (5, 50)", "44000|Failing row contains (id, n) = (5, 50).|-", "44000|Failing row contains (5, 50).|-"),
+    ];
+    for (sql, to_role, to_all) in cases {
+        for (who, expected) in [("r9t_e", to_role), ("", to_all)] {
+            for block in [false, true] {
+                s.state.principal = if who.is_empty() { all.clone() } else { role(who) };
+                if block {
+                    ok(&db, &mut s, "BEGIN").await;
+                }
+                let [code, _, detail, _, table, _] = fields(&db, &mut s, sql).await;
+                assert_eq!([code, detail, table].join("|"), expected, "{who:?}, in a block: {block}: {sql}");
+                if block {
+                    ok(&db, &mut s, "ROLLBACK").await;
+                }
+            }
+        }
+    }
+    // Put off to the end of the block, and asked before it.
+    for end in ["COMMIT", "SET CONSTRAINTS ALL IMMEDIATE"] {
+        for (sql, to_role, to_all) in [
+            (
+                "DELETE FROM p2",
+                "23503|Key is still referenced from table \"c2\".|c2",
+                "23503|Key (id)=(7) is still referenced from table \"c2\".|c2",
+            ),
+            (
+                "INSERT INTO c2 VALUES (99)",
+                "23503|Key is not present in table \"p2\".|c2",
+                "23503|Key (a)=(99) is not present in table \"p2\".|c2",
+            ),
+        ] {
+            for (who, expected) in [("r9t_e", to_role), ("", to_all)] {
+                s.state.principal = if who.is_empty() { all.clone() } else { role(who) };
+                ok(&db, &mut s, "BEGIN").await;
+                ok(&db, &mut s, sql).await;
+                let [code, _, detail, _, table, _] = fields(&db, &mut s, end).await;
+                assert_eq!([code, detail, table].join("|"), expected, "{who:?}: {sql}; {end}");
+                ok(&db, &mut s, "ROLLBACK").await;
+                assert_eq!(said(q(&db, &mut s, "SELECT 1").await), "1");
+            }
+        }
+    }
+    // What stands after a COMMIT that failed is not run, in a text or in a
+    // batch, whose messages are left out up to its Sync.
+    s.state.principal = all.clone();
+    let text = "BEGIN; INSERT INTO c2 VALUES (99); COMMIT; INSERT INTO c2 VALUES (7)";
+    let [code, ..] = fields(&db, &mut s, text).await;
+    assert_eq!(code, "23503");
+    assert!(s.state.error_in_batch && s.state.transaction.is_none());
+    assert_eq!(said(q(&db, &mut s, "SELECT count(*) FROM c2").await), "1");
+    // The block's own tables, gone when the error is sent.
+    s.state.principal = role("r9t_e");
+    for sql in [
+        "BEGIN",
+        "CREATE TABLE mp (id int PRIMARY KEY)",
+        "CREATE TABLE mc (a int CONSTRAINT mc_fk REFERENCES mp (id) DEFERRABLE INITIALLY DEFERRED)",
+        "INSERT INTO mc VALUES (5)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let [code, _, detail, ..] = fields(&db, &mut s, "COMMIT").await;
+    assert_eq!([code, detail].join("|"), "23503|Key (a)=(5) is not present in table \"mp\".");
+}
+
+/// Every error with words of the engine in it goes through `fail_statement`,
+/// which settles what is told of a key and a row. What is sent past it is a
+/// text of its own: this looks at the source for any other.
+#[test]
+fn no_error_is_sent_past_the_place_that_words_it() {
+    fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            match path.is_dir() {
+                true => files(&path, out),
+                false if path.extension().is_some_and(|e| e == "rs") && !path.to_string_lossy().ends_with("_tests.rs") => out.push(path),
+                false => {}
+            }
+        }
+    }
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut within = Vec::new();
+    files(&src.join("pgwire"), &mut within);
+    assert!(within.len() > 50, "{within:?}");
+    for path in within {
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("send_error_response"), "{}: use fail_statement", path.display());
+    }
+    let text = std::fs::read_to_string(src.join("pgwire.rs")).unwrap();
+    let mut others = Vec::new();
+    for (at, call) in text.match_indices("send_error_response(") {
+        if text[..at].ends_with("fn ") {
+            continue;
+        }
+        let given = &text[at + call.len()..];
+        let mut given = given.splitn(3, ',').map(str::trim_start);
+        let (_, code, message) = (given.next(), given.next().unwrap_or_default(), given.next().unwrap_or_default());
+        if !code.starts_with('"') || !(message.starts_with('"') || message.starts_with("&format!(")) {
+            others.push(format!("{code}, {}", message.lines().next().unwrap_or_default()));
+        }
+    }
+    // A bound value that is no text of its type, and a file of a savepoint's
+    // DDL that could not be put back.
+    assert_eq!(others, ["\"08P01\", &e).await?;", "\"XX000\", &e).await?;"], "use fail_statement or fail_commit");
+}
+
 /// A duplicate key names its table, and an index over rows that share a key
 /// says which.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

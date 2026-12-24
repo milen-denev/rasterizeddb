@@ -1261,3 +1261,230 @@ async fn a_copy_is_held_to_policies_that_come_while_it_is_sent() {
         }
     }
 }
+
+const CALLED: [&str; 7] = [
+    "CREATE ROLE ow LOGIN PASSWORD 'pw'",
+    "CREATE TABLE sec (id INT PRIMARY KEY, v INT)",
+    "INSERT INTO sec VALUES (1, 77)",
+    "CREATE FUNCTION peek(int) RETURNS int LANGUAGE sql STABLE AS 'SELECT max(v) FROM sec WHERE $1 IS NOT NULL'",
+    "CREATE FUNCTION fine(int) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT $1 > 0'",
+    "REVOKE EXECUTE ON FUNCTION fine(int) FROM PUBLIC",
+    "GRANT CREATE ON SCHEMA public TO ow",
+];
+
+/// An `ALTER TABLE` that is run in parts is held to what one of a single
+/// action is: PostgreSQL 18's answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_alter_that_numbers_a_column_asks_for_its_other_actions() {
+    let (execute, read) = ("42501 permission denied for function fine", "42501 permission denied for table sec");
+    let depends = "2BP01 cannot drop column x of table mine because other objects depend on it: view mv depends on column x of table mine \
+                   (use DROP ... CASCADE to drop the dependent objects too)";
+    super::view_write_tests::check(
+        &CALLED,
+        &[
+            ("ow", "CREATE TABLE mine (id INT PRIMARY KEY, c INT, x INT)", "CREATE TABLE"),
+            ("ow", "INSERT INTO mine VALUES (1, 5, 6)", "INSERT 0 1"),
+            ("ow", "CREATE VIEW mv AS SELECT id, x FROM mine", "CREATE VIEW"),
+            ("ow", "ALTER TABLE mine ALTER COLUMN c TYPE bigint USING peek(c)", read),
+            ("ow", "ALTER TABLE mine ADD COLUMN s serial, ALTER COLUMN c TYPE bigint USING peek(c)", read),
+            ("ow", "ALTER TABLE mine ADD COLUMN s serial, ADD COLUMN k int CHECK (fine(k))", execute),
+            ("ow", "ALTER TABLE mine ADD COLUMN s serial CHECK (fine(s))", execute),
+            ("ow", "ALTER TABLE mine ADD COLUMN s int GENERATED ALWAYS AS IDENTITY CHECK (fine(s))", execute),
+            ("ow", "ALTER TABLE mine ADD COLUMN s serial, DROP COLUMN x", depends),
+            ("ow", "SELECT * FROM mine", "1|5|6; SELECT 1"),
+            ("ow", "SELECT * FROM mv", "1|6; SELECT 1"),
+            ("ow", "ALTER TABLE mine DROP COLUMN x CASCADE, ADD COLUMN k int CHECK (fine(k))", execute),
+            ("ow", "SELECT * FROM mv", "1|6; SELECT 1"),
+            // With the view, which goes first, also in a block.
+            ("ow", "ALTER TABLE mine DROP COLUMN x CASCADE, ALTER COLUMN c TYPE bigint USING peek(1)", read),
+            ("ow", "BEGIN", "BEGIN"),
+            ("ow", "ALTER TABLE mine DROP COLUMN x CASCADE, ALTER COLUMN c TYPE bigint USING peek(1)", read),
+            ("ow", "ROLLBACK", "ROLLBACK"),
+            ("ow", "BEGIN", "BEGIN"),
+            ("ow", "ALTER TABLE mine DROP COLUMN x CASCADE, ADD COLUMN s serial, ALTER COLUMN c TYPE bigint USING peek(1)", read),
+            ("ow", "ROLLBACK", "ROLLBACK"),
+            ("ow", "SELECT * FROM mine", "1|5|6; SELECT 1"),
+            ("ow", "SELECT * FROM mv", "1|6; SELECT 1"),
+            ("", "GRANT EXECUTE ON FUNCTION fine(int) TO ow", "GRANT"),
+            ("ow", "ALTER TABLE mine ADD COLUMN s serial CHECK (fine(s)), DROP COLUMN x CASCADE", "ALTER TABLE"),
+            ("ow", "SELECT * FROM mine", "1|5|1; SELECT 1"),
+            ("ow", "SELECT count(*) FROM information_schema.views WHERE table_name = 'mv'", "0; SELECT 1"),
+        ],
+    )
+    .await;
+}
+
+/// So is one of a partitioned table, which is carried to its partitions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_alter_of_a_partitioned_table_asks_for_the_functions_it_calls() {
+    let refused = "42501 permission denied for function fine";
+    super::view_write_tests::check(
+        &CALLED,
+        &[
+            ("ow", "CREATE TABLE pp (id INT, k INT) PARTITION BY LIST (k)", "CREATE TABLE"),
+            ("ow", "CREATE TABLE pp1 PARTITION OF pp FOR VALUES IN (1)", "CREATE TABLE"),
+            ("ow", "INSERT INTO pp VALUES (1, 1)", "INSERT 0 1"),
+            ("ow", "ALTER TABLE pp ADD COLUMN x int CHECK (fine(x))", refused),
+            ("ow", "ALTER TABLE pp ADD COLUMN z boolean GENERATED ALWAYS AS (fine(id)) STORED", refused),
+            ("ow", "ALTER TABLE pp ADD CONSTRAINT cc CHECK (fine(id))", refused),
+            ("ow", "SELECT * FROM pp", "1|1; SELECT 1"),
+            ("", "GRANT EXECUTE ON FUNCTION fine(int) TO ow", "GRANT"),
+            ("ow", "ALTER TABLE pp ADD CONSTRAINT cc CHECK (fine(id))", "ALTER TABLE"),
+            ("ow", "ALTER TABLE pp ADD COLUMN y int", "ALTER TABLE"),
+        ],
+    )
+    .await;
+}
+
+/// The rows there are get their values and numbers whoever may see them, and
+/// a view over the column reads the new ones: PostgreSQL 18's answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_column_computed_anew_or_numbered_is_so_in_rows_a_policy_hides() {
+    super::view_write_tests::check(
+        &[
+            "CREATE ROLE ow LOGIN PASSWORD 'pw'",
+            "CREATE TABLE rl (id INT PRIMARY KEY, own TEXT, g INT GENERATED ALWAYS AS (id + 1) STORED)",
+            "INSERT INTO rl VALUES (1, 'ow'), (2, 'zz')",
+            "ALTER TABLE rl OWNER TO ow",
+            "ALTER TABLE rl ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE rl FORCE ROW LEVEL SECURITY",
+            "CREATE POLICY pp ON rl USING (own = current_user AND g > 0)",
+            "CREATE VIEW rlv AS SELECT id, g FROM rl",
+        ],
+        &[
+            ("ow", "SELECT * FROM rl", "1|ow|2; SELECT 1"),
+            ("ow", "ALTER TABLE rl ALTER COLUMN g SET EXPRESSION AS (id + 10)", "ALTER TABLE"),
+            ("ow", "ALTER TABLE rl ADD COLUMN n serial", "ALTER TABLE"),
+            ("ow", "SELECT * FROM rl", "1|ow|11|1; SELECT 1"),
+            ("", "SELECT * FROM rl ORDER BY id", "1|ow|11|1; 2|zz|12|2; SELECT 2"),
+            ("", "SELECT * FROM rlv ORDER BY id", "1|11; 2|12; SELECT 2"),
+        ],
+    )
+    .await;
+}
+
+#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_alter_of_a_settling_table_asks_for_what_it_calls_and_reads() {
+    super::view_write_tests::check(
+        &CALLED,
+        &[
+            ("ow", "CREATE SETTLING TABLE st (id INT PRIMARY KEY, c INT, done BOOLEAN) SETTLE WHEN (done)", "CREATE TABLE"),
+            ("ow", "INSERT INTO st VALUES (1, 5, false)", "INSERT 0 1"),
+            ("ow", "ALTER TABLE st ALTER COLUMN c TYPE bigint USING peek(c)", "42501 permission denied for table sec"),
+            ("ow", "ALTER TABLE st ADD COLUMN k boolean DEFAULT fine(1)", "42501 permission denied for function fine"),
+            ("ow", "SELECT * FROM st", "1|5|f; SELECT 1"),
+        ],
+    )
+    .await;
+}
+
+/// A query with a locking clause that is run ahead of the statement around it,
+/// or over a view, asks for what it locks, calls and reads: PostgreSQL 18's
+/// answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_that_locks_rows_ahead_of_its_statement_asks_for_its_rights() {
+    let made = CALLED.iter().copied().chain([
+        "CREATE TABLE pt (id INT, k INT, own TEXT, PRIMARY KEY (id, k)) PARTITION BY LIST (k)",
+        "CREATE TABLE pt1 PARTITION OF pt FOR VALUES IN (1)",
+        "CREATE TABLE pt2 PARTITION OF pt FOR VALUES IN (2)",
+        "INSERT INTO pt VALUES (1, 1, 'ow'), (2, 2, 'zz'), (3, 2, 'ow')",
+        "CREATE TABLE jobs (id INT PRIMARY KEY, done BOOLEAN)",
+        "INSERT INTO jobs VALUES (1, false), (2, false), (3, false)",
+        "CREATE TABLE ls (id INT)",
+        "INSERT INTO ls VALUES (1), (3)",
+        "CREATE VIEW ptv AS SELECT id, k FROM pt",
+        "CREATE VIEW ptf AS SELECT id, k FROM pt WHERE fine(id)",
+        "GRANT SELECT ON pt, ptv, ptf, ls TO ow",
+        "GRANT SELECT, UPDATE ON jobs TO ow",
+    ]);
+    let execute = "42501 permission denied for function fine";
+    super::view_write_tests::check(
+        &made.collect::<Vec<_>>(),
+        &[
+            ("ow", "UPDATE jobs SET done = true WHERE id IN (SELECT id FROM pt FOR UPDATE)", "42501 permission denied for table pt"),
+            ("ow", "WITH q AS (SELECT id FROM ptv FOR UPDATE) SELECT count(*) FROM q", "42501 permission denied for view ptv"),
+            ("", "GRANT UPDATE ON pt, ptv, ptf TO ow", "GRANT"),
+            ("ow", "UPDATE jobs SET done = true WHERE id IN (SELECT id FROM pt WHERE fine(id) FOR UPDATE)", execute),
+            ("ow", "WITH q AS (SELECT id FROM ptf FOR UPDATE) SELECT count(*) FROM q", execute),
+            ("ow", "SELECT id FROM ptf ORDER BY id FOR UPDATE", execute),
+            (
+                "ow",
+                "WITH q AS (SELECT id FROM pt WHERE id < (SELECT max(v) FROM sec) FOR UPDATE) SELECT count(*) FROM q",
+                "42501 permission denied for table sec",
+            ),
+            ("ow", "SELECT s.id FROM (SELECT id FROM pt WHERE id IN (SELECT id FROM ls)) s ORDER BY s.id FOR UPDATE", "1; 3; SELECT 2"),
+            ("ow", "SELECT s.id FROM (SELECT pt.id FROM pt JOIN ls ON ls.id = pt.id) s FOR UPDATE", "42501 permission denied for table ls"),
+            ("", "ALTER TABLE pt ENABLE ROW LEVEL SECURITY", "ALTER TABLE"),
+            ("", "CREATE POLICY p ON pt USING (own = current_user)", "CREATE POLICY"),
+            ("ow", "UPDATE jobs SET done = true WHERE id IN (SELECT id FROM pt FOR UPDATE)", "UPDATE 2"),
+            ("", "SELECT id FROM jobs WHERE done ORDER BY id", "1; 3; SELECT 2"),
+            ("ow", "WITH q AS (SELECT id FROM ptv FOR UPDATE) SELECT count(*) FROM q", "3; SELECT 1"),
+        ],
+    )
+    .await;
+}
+
+/// The first row a function gives is the first its reader may see:
+/// PostgreSQL 18's answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_of_one_row_gives_the_first_its_reader_sees() {
+    super::view_write_tests::check(
+        &[
+            "CREATE ROLE ow LOGIN PASSWORD 'pw'",
+            "CREATE TABLE d (id INT PRIMARY KEY, own TEXT, c CHAR(4), v INT)",
+            "INSERT INTO d VALUES (1, 'zz', 'a', 10), (2, 'ow', 'b', 20), (3, 'zz', 'c', 30), (4, 'ow', 'd', 40)",
+            "ALTER TABLE d ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY pd ON d USING (own = current_user)",
+            "CREATE FUNCTION f_row() RETURNS d LANGUAGE sql STABLE AS 'SELECT * FROM d ORDER BY id'",
+            "CREATE FUNCTION f_val() RETURNS int LANGUAGE sql STABLE AS 'SELECT v FROM d ORDER BY id'",
+            "CREATE FUNCTION f_none() RETURNS int LANGUAGE sql STABLE AS 'SELECT v FROM d WHERE id = 1'",
+            "CREATE FUNCTION f_nrow() RETURNS d LANGUAGE sql STABLE AS 'SELECT * FROM d WHERE id = 3'",
+            "CREATE FUNCTION f_def() RETURNS int LANGUAGE sql STABLE SECURITY DEFINER AS 'SELECT v FROM d ORDER BY id'",
+            "CREATE VIEW dv AS SELECT id, coalesce(c, 'zz') AS c FROM d",
+            "CREATE VIEW di WITH (security_invoker = true) AS SELECT id, coalesce(c, 'zz') AS c FROM d",
+            "GRANT SELECT ON d, dv, di TO ow",
+        ],
+        &[
+            ("ow", "SELECT id, v FROM f_row()", "2|20; SELECT 1"),
+            ("ow", "SELECT * FROM f_val()", "20; SELECT 1"),
+            ("ow", "SELECT f_val(), f_none()", "20|NULL; SELECT 1"),
+            ("ow", "SELECT * FROM f_none()", "NULL; SELECT 1"),
+            ("ow", "SELECT id, v FROM f_nrow()", "NULL|NULL; SELECT 1"),
+            ("ow", "SELECT (f_row()).v, (f_nrow()).v", "20|NULL; SELECT 1"),
+            ("ow", "SELECT * FROM f_def()", "10; SELECT 1"),
+            // The values with their blanks, of the rows it may see.
+            ("ow", "SELECT DISTINCT coalesce(c, 'zz') AS c FROM d ORDER BY c", "b   ; d   ; SELECT 2"),
+            ("ow", "SELECT c FROM di ORDER BY id", "b   ; d   ; SELECT 2"),
+            ("ow", "SELECT count(*) FROM dv", "4; SELECT 1"),
+        ],
+    )
+    .await;
+}
+
+/// A foreign key needs `REFERENCES` on what it names: PostgreSQL 18's answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_foreign_key_asks_for_references() {
+    let refused = "42501 permission denied for table sec";
+    super::view_write_tests::check(
+        &CALLED,
+        &[
+            ("ow", "CREATE TABLE fk (a INT REFERENCES sec (id))", refused),
+            ("ow", "CREATE TABLE fk (a INT REFERENCES sec)", refused),
+            ("ow", "CREATE TABLE fk (a INT, FOREIGN KEY (a) REFERENCES public.sec (id))", refused),
+            // A table of its own, and the one that is made.
+            ("ow", "CREATE TABLE fk (a INT PRIMARY KEY, up INT REFERENCES fk)", "CREATE TABLE"),
+            ("ow", "CREATE TABLE f2 (a INT REFERENCES fk (a))", "CREATE TABLE"),
+            ("ow", "ALTER TABLE f2 ADD CONSTRAINT c FOREIGN KEY (a) REFERENCES sec (id)", refused),
+            ("ow", "ALTER TABLE f2 ADD COLUMN b INT REFERENCES sec", refused),
+            ("", "GRANT REFERENCES (id) ON sec TO ow", "GRANT"),
+            ("ow", "ALTER TABLE f2 ADD CONSTRAINT c FOREIGN KEY (a) REFERENCES sec (id)", "ALTER TABLE"),
+            ("ow", "CREATE TABLE f3 (a INT REFERENCES sec)", "CREATE TABLE"),
+            ("", "ALTER TABLE sec ADD CONSTRAINT sec_v UNIQUE (v)", "ALTER TABLE"),
+            ("ow", "CREATE TABLE f4 (a INT REFERENCES sec (v))", refused),
+            ("", "GRANT REFERENCES ON sec TO ow", "GRANT"),
+            ("ow", "CREATE TABLE f4 (a INT REFERENCES sec (v))", "CREATE TABLE"),
+        ],
+    )
+    .await;
+}

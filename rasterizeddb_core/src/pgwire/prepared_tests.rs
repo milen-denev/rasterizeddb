@@ -133,3 +133,65 @@ async fn a_transaction_no_global_id_names_is_rolled_back_at_the_next_start() {
     drop(db);
     crate::core::wal::remove_for(&dir.path().to_string_lossy());
 }
+
+/// A key put off to the block's end is asked when it is prepared, as in
+/// PostgreSQL: there is no asking it at `COMMIT PREPARED`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deferred_key_is_asked_when_the_block_is_prepared() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = opened(dir.path(), "prepared_deferred").await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE p (id INT PRIMARY KEY)",
+        "CREATE TABLE c (v INT CONSTRAINT c_fk REFERENCES p (id) DEFERRABLE INITIALLY DEFERRED)",
+        "BEGIN",
+        "INSERT INTO c VALUES (1)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let e = send(&db, &mut s, "PREPARE TRANSACTION 'g'").await.expect_err("no such parent");
+    assert!(e.contains("23503") && e.contains("Key (v)=(1) is not present in table \"p\"."), "{e}");
+    assert!(s.state.transaction.is_none());
+    let e = send(&db, &mut s, "COMMIT PREPARED 'g'").await.expect_err("nothing was prepared");
+    assert!(e.contains("42704"), "{e}");
+    assert_eq!(sums(&db, &mut s, "c").await, "0|");
+    // With its parent there it is prepared, and committed.
+    for sql in ["BEGIN", "INSERT INTO c VALUES (1)", "INSERT INTO p VALUES (1)", "PREPARE TRANSACTION 'g'", "COMMIT PREPARED 'g'"] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(sums(&db, &mut s, "c").await, "1|1");
+}
+
+/// A serializable block that others read and wrote around is refused when it
+/// is prepared, as it is at a `COMMIT`: `COMMIT PREPARED` asks nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_serializable_block_is_asked_when_it_is_prepared() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = opened(dir.path(), "prepared_serializable").await;
+    let (mut a, mut reader, mut writer) = (session(&db), session(&db), session(&db));
+    for sql in ["CREATE TABLE x (v INT)", "CREATE TABLE y (v INT)", "INSERT INTO x VALUES (1)", "INSERT INTO y VALUES (1)"] {
+        ok(&db, &mut a, sql).await;
+    }
+    const BEGIN: &str = "BEGIN ISOLATION LEVEL SERIALIZABLE";
+    for s in [&mut a, &mut reader, &mut writer] {
+        ok(&db, s, BEGIN).await;
+    }
+    // It reads what one of them writes after, and writes what the other reads
+    // as it was before.
+    ok(&db, &mut a, "SELECT v FROM x").await;
+    ok(&db, &mut a, "UPDATE y SET v = 2").await;
+    ok(&db, &mut writer, "UPDATE x SET v = 2").await;
+    ok(&db, &mut writer, "COMMIT").await;
+    ok(&db, &mut reader, "SELECT v FROM y").await;
+    let e = send(&db, &mut a, "PREPARE TRANSACTION 'g'").await.expect_err("a pivot");
+    assert!(e.contains("40001"), "{e}");
+    assert!(a.state.transaction.is_none());
+    ok(&db, &mut reader, "ROLLBACK").await;
+    assert_eq!(sums(&db, &mut a, "y").await, "1|1");
+    // Alone it is prepared and committed, and nothing of it is left recorded.
+    for sql in [BEGIN, "SELECT v FROM x", "UPDATE y SET v = 3", "PREPARE TRANSACTION 'g'", "COMMIT PREPARED 'g'"] {
+        ok(&db, &mut a, sql).await;
+    }
+    assert_eq!(sums(&db, &mut a, "y").await, "1|3");
+    assert_eq!(db.transactions.ssi.recorded(), 0);
+}

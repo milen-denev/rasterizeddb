@@ -309,6 +309,23 @@ fn a_commit_that_failed_and_is_given_again_tells_every_change() {
     }
 }
 
+/// A crash between the keeping of the changes and the record that says the
+/// transaction is prepared: it is none, and they go at the next start.
+#[test]
+fn changes_kept_for_a_prepare_that_did_not_happen_go_at_the_next_start() {
+    let b = Bench::new(0xC0DE_1015, u64::from(cdc_spool::RECORD_LIMIT));
+    let tx = b.transactions.begin();
+    b.insert(tx, 1);
+    keep_prepared(b.id, tx, &[(tx, true)]).unwrap();
+    // As a start ends what has no record.
+    b.transactions.abort(tx);
+    assert_eq!(b.files(".changes"), 1);
+    b.restart();
+    assert!(!was_kept(b.id, tx));
+    assert_eq!((b.files(".changes"), b.told().len()), (0, 0));
+    b.over();
+}
+
 /// A prepared transaction's changes are on disk from its PREPARE to its
 /// outcome: told whole and once by the commit, after a restart and after a
 /// commit that failed, and after one that a crash cut off; gone with the
