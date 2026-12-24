@@ -8306,7 +8306,6 @@ fn rewritten_payload(
     may_return: bool,
 ) -> Result<crate::core::row::row::RowWrite, String> {
     let database_id = database.id;
-    // (Its own transaction's, not ended, may come back as a row.)
     if version.xmax == crate::core::mvcc::transaction::NO_TX
         || may_return
             && database.transactions.outcome(version.xmax) != crate::core::mvcc::TxOutcome::Committed
@@ -21938,6 +21937,16 @@ async fn json_default_reference(
     if document.is_null() {
         return Ok(Some(expression));
     }
+    // The statement names the document, not where it is kept, and each
+    // member of a Raft group would keep one of its own: a row that takes the
+    // default after another became the leader would name one only that has.
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::capture::sends(database.id, tx, table) {
+        return Err(format!(
+            "0A000: a DEFAULT of JSON column \"{column}\", which is kept in a table of its own, is not supported in a Raft group: \
+             declare it without the DEFAULT, or have the document kept in the row"
+        ));
+    }
     let shadow = crate::core::rql::json_map::shadow_table_name(table, column);
     // Keys first, then the rows (`shadow_lock`).
     crate::core::rql::shadow_lock::scoped(table, true, Box::pin(store_json_document(database, &shadow, &document, 0, tx)))
@@ -26123,7 +26132,9 @@ async fn retype_numeric(
                     continue;
                 }
                 let (bytes, changed) = convert_numeric_value(block.into_slice(), from, to, &column)?;
-                rounded_any |= changed && !null;
+                // (A deleted row is no reason to refuse: another member of a
+                // Raft group may not have it any more.)
+                rounded_any |= changed && !null && version.xmax == crate::core::mvcc::transaction::NO_TX;
                 let mut converted = crate::memory_pool::MEMORY_POOL.acquire(bytes.len());
                 converted.into_slice_mut().copy_from_slice(&bytes);
                 *block = converted;
