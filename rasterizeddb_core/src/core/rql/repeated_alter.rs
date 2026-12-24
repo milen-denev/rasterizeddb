@@ -71,6 +71,34 @@ pub(super) async fn in_a_block(
     })
 }
 
+/// Runs `sql`, one `ALTER TABLE` that becomes several (a `search_text` column,
+/// one of a case-insensitive collation), in a block of its own where none has
+/// it, whoever sent it: what the first ones made stayed when a later one
+/// failed.
+///
+/// `None`: a block has it, or it is an entry of a log, and the caller goes on.
+#[cfg(any(feature = "columnar", feature = "sharding_raft"))]
+pub(super) async fn steps_in_a_block(database: &Arc<Database>, sql: &str, tx: TxId) -> Option<Vec<u8>> {
+    use crate::core::mvcc::owner::OwnerKind;
+    let plain = crate::core::sql_scan::plain_schema_change(sql);
+    let (table, _) = crate::core::rql::lock_set::statement_lock_set(plain.as_deref().unwrap_or(sql)).into_iter().next()?;
+    if FOR_THE_OTHERS.try_with(|_| ()).is_ok()
+        || applies_an_entry(database, tx)
+        // (As in [`in_a_block`].)
+        || !owner().is_some_and(|o| {
+            matches!(o.kind, OwnerKind::Statement | OwnerKind::Native) && o.owner.id() == database.transactions.top_level(tx)
+        })
+        || database.block_keeps_rows(&table)
+    {
+        return None;
+    }
+    let run = crate::pgwire::declared_partition_statements::analytics::alter_in_own_block(database, sql);
+    Some(match Box::pin(for_the_others(database, &table, tx, run)).await {
+        Ok(()) => ddl_ok(0),
+        Err((_, e)) => ddl_error(&e),
+    })
+}
+
 /// Whether the members of a Raft group are sent what `tx` does to the schema
 /// of `table`: nothing of a temporary table, nor of an entry being applied.
 fn is_logged(database: &Database, table: &str, tx: TxId) -> bool {

@@ -25778,7 +25778,15 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
         })
     {
         return match expanded {
-            Ok(statements) => Box::pin(run_search_statements(statements, database, tx)).await,
+            Ok(statements) => {
+                #[cfg(any(feature = "columnar", feature = "sharding_raft"))]
+                if statements.len() > 1
+                    && let Some(done) = Box::pin(repeated::steps_in_a_block(database, sql, tx)).await
+                {
+                    return done;
+                }
+                Box::pin(run_search_statements(statements, database, tx)).await
+            }
             Err(e) => ddl_error(&e),
         };
     }
@@ -25790,6 +25798,10 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
         // companion (`collation::add_column_statements`).
         return match crate::core::rql::collation::add_column_statements(sql) {
             Some(Ok(statements)) => {
+                #[cfg(any(feature = "columnar", feature = "sharding_raft"))]
+                if let Some(done) = Box::pin(repeated::steps_in_a_block(database, sql, tx)).await {
+                    return done;
+                }
                 let _unbroken = crate::core::cancel::unbroken();
                 let mut last = Vec::new();
                 for statement in statements {
