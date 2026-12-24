@@ -221,17 +221,21 @@ fn reads_a_name(text: &str) -> bool {
 /// in a clause of conditions it stands in a `CASE`, which that reads whole,
 /// but for an equality two relations are joined by (`rql::join_on`).
 fn replaced(sql: &str, span: Range<usize>, written: &str, joins: bool) -> String {
-    let (clause, in_a_case) = clause_at(sql, span.start);
+    format!("{}{}{}", &sql[..span.start], as_a_condition(sql, span.start, written, joins), &sql[span.end..])
+}
+
+/// `written`, to stand at `at`, as [`replaced`] writes it.
+fn as_a_condition(sql: &str, at: usize, written: &str, joins: bool) -> String {
+    let (clause, in_a_case) = clause_at(sql, at);
     let wrapped = match clause {
         "ON" => !joins,
         "WHERE" | "HAVING" => true,
         _ => false,
     };
-    let text = match wrapped && !in_a_case {
+    match wrapped && !in_a_case {
         true => format!("CASE WHEN ({written}) THEN TRUE WHEN NOT ({written}) THEN FALSE END = TRUE"),
         false => written.to_string(),
-    };
-    format!("{}{text}{}", &sql[..span.start], &sql[span.end..])
+    }
 }
 
 /// `inner`, a subquery, with each of its columns that has a collation in
@@ -328,10 +332,7 @@ pub(crate) fn on_keys(sql: &str, span: Range<usize>, strength: Strength, own: &d
         let from = operand_start(sql, to)?;
         let other = &sql[from..to];
         // (`SET a = …` compares nothing.)
-        let set = *op == "="
-            && clause_at(sql, from).0 == "SET"
-            && (sql[..from].trim_end().ends_with(',') || word_before(sql, from).1.eq_ignore_ascii_case("SET"));
-        if set || own(other) {
+        if *op == "=" && is_assigned(sql, from) || own(other) {
             return None;
         }
         return Some(replaced(sql, from..end, &format!("{} {op} {value}", key(other)), *op == "=" && reads_a_name(other)));
@@ -349,9 +350,27 @@ pub(crate) fn on_keys(sql: &str, span: Range<usize>, strength: Strength, own: &d
         let written = format!("{} {negation}{} {value}", key(&sql[from..to]), word.to_ascii_uppercase());
         return Some(replaced(sql, from..end, &written, false));
     }
+    if let Some(written) = as_a_bound(sql, start, own, &key) {
+        return Some(written);
+    }
     // An item of a list.
     let open = enclosing(sql, start)?;
     let (at, word) = word_before(sql, open);
+    if word.eq_ignore_ascii_case("NULLIF") {
+        let close = matching_close(sql, open)?;
+        let [left, right] = split_top_level(&sql[open + 1..close], b',')[..] else { return None };
+        if own(left) || own(right) {
+            return None;
+        }
+        // (A whole item goes by the call's name.)
+        let item = clause_at(sql, at).0 == "SELECT"
+            && enclosing(sql, at).is_none()
+            && (sql[..at].trim_end().ends_with(',') || word_before(sql, at).1.eq_ignore_ascii_case("SELECT"))
+            && (sql[close + 1..].trim_start().starts_with(',') || past(sql, close + 1, "FROM").is_some());
+        let named = if item { " AS nullif" } else { "" };
+        let written = format!("(CASE WHEN {} = {} THEN NULL ELSE {left} END){named}", key(left), key(right));
+        return Some(format!("{}{written}{}", &sql[..at], &sql[close + 1..]));
+    }
     if !word.eq_ignore_ascii_case("IN") || clause_at(sql, start).1 != clause_at(sql, open).1 {
         return None;
     }
@@ -370,6 +389,43 @@ pub(crate) fn on_keys(sql: &str, span: Range<usize>, strength: Strength, own: &d
     let items: Vec<String> = split_top_level(list, b',').into_iter().map(key).collect();
     let written = format!("{} {}IN ({})", key(&sql[from..to]), if negated { "NOT " } else { "" }, items.join(", "));
     Some(replaced(sql, from..close + 1, &written, false))
+}
+
+/// Whether the name that starts at `at` is one a `SET` assigns to.
+fn is_assigned(sql: &str, at: usize) -> bool {
+    clause_at(sql, at).0 == "SET" && (sql[..at].trim_end().ends_with(',') || word_before(sql, at).1.eq_ignore_ascii_case("SET"))
+}
+
+/// `x [NOT] BETWEEN low AND high`, one of whose bounds starts at `start`, as
+/// the two comparisons it means: the one with that bound is made of keys, and
+/// the other keeps the collation of its own two sides, as in PostgreSQL.
+fn as_a_bound(sql: &str, start: usize, own: &dyn Fn(&str) -> bool, key: &dyn Fn(&str) -> String) -> Option<String> {
+    let begins = |word: &str| word.eq_ignore_ascii_case("BETWEEN");
+    let (at, word) = word_before(sql, start);
+    let low_at = match begins(word) {
+        true => start,
+        false if word.eq_ignore_ascii_case("AND") => operand_start(sql, at).filter(|low| begins(word_before(sql, *low).1))?,
+        false => return None,
+    };
+    let low_end = other_end(sql, low_at)?;
+    let high_at = past(sql, low_end, "AND")?;
+    let to = other_end(sql, high_at)?;
+    let (between, _) = word_before(sql, low_at);
+    let (not_at, not) = word_before(sql, between);
+    let negated = not.eq_ignore_ascii_case("NOT");
+    let end = if negated { not_at } else { between };
+    let from = operand_start(sql, end)?;
+    let value = sql[from..end].trim();
+    if own(value) {
+        return None;
+    }
+    let (low, high) = (sql[low_at..low_end].trim(), sql[high_at..to].trim());
+    let keyed = |op: &str, bound: &str| as_a_condition(sql, from, &format!("{} {op} {}", key(value), key(bound)), false);
+    let (above, below) = match low_at == start {
+        true => (keyed(">=", low), format!("{value} <= {high}")),
+        false => (format!("{value} >= {low}"), keyed("<=", high)),
+    };
+    Some(format!("{}{}({above} AND {below}){}", &sql[..from], if negated { "NOT " } else { "" }, &sql[to..]))
 }
 
 /// `CASE x WHEN y THEN …`, whose operand is at `span`, with it and each `y`
@@ -710,6 +766,9 @@ pub(crate) fn given(sql: &str) -> Result<Option<String>, String> {
 /// plain column's is (`collation::group_by_keys`).
 fn listed(sql: &str, bare: &str, span: Range<usize>, named: Range<usize>, strength: Strength) -> Option<String> {
     let span = whole(bare, span)?;
+    if is_only_stored(bare, &span) {
+        return Some(bare.to_string());
+    }
     let value = &bare[span.clone()];
     let after = bare[span.end..].trim_start();
     let (before, word) = (bare[..span.start].trim_end(), word_before(bare, span.start).1);
@@ -751,6 +810,45 @@ fn listed(sql: &str, bare: &str, span: Range<usize>, named: Range<usize>, streng
     Some(format!("{}{shown}{}", &bare[..span.start], &bare[span.end..]))
 }
 
+/// Whether the value at `span` is a whole one that nothing compares: what a
+/// `SET` assigns, an item of a row an `INSERT` writes, or one of the list of a
+/// query that has no `DISTINCT`, group, order or set operation. Its collation
+/// changes nothing there.
+fn is_only_stored(sql: &str, span: &Range<usize>) -> bool {
+    let (before, after) = (sql[..span.start].trim_end(), sql[span.end..].trim_start());
+    let (clause, in_a_case) = clause_at(sql, span.start);
+    let ends = |words: &[&str]| after.is_empty() || after.starts_with([',', ';']) || words.iter().any(|w| starts_with_keyword(after, w));
+    if in_a_case {
+        return false;
+    }
+    let around = enclosing(sql, span.start);
+    let inserts = starts_with_keyword(sql.trim_start(), "INSERT");
+    let writes = inserts || starts_with_keyword(sql.trim_start(), "MERGE");
+    let is_a_row = |at: usize| sql[..at].trim_end().ends_with(',') || word_before(sql, at).1.eq_ignore_ascii_case("VALUES");
+    match (clause, around) {
+        ("SET", None) => {
+            ends(&["WHERE", "FROM", "RETURNING", "WHEN"])
+                && before.strip_suffix('=').is_some_and(|name| operand_start(name, name.len()).is_some_and(|at| is_assigned(sql, at)))
+        }
+        ("VALUES", Some(row)) => {
+            writes
+                && after.starts_with([',', ')'])
+                && (before.ends_with(',') || before.len() == row + 1)
+                && enclosing(sql, row).is_none()
+                && is_a_row(row)
+        }
+        // (Of a row of one value, the row.)
+        ("VALUES", None) => writes && sql[span.start..].starts_with('(') && is_a_row(span.start) && ends(&["ON", "RETURNING", "WHEN"]),
+        ("SELECT", None) => {
+            (inserts || starts_with_keyword(sql.trim_start(), "SELECT"))
+                && ends(&["FROM", "AS", "WHERE", "LIMIT"])
+                && (before.ends_with(',') || word_before(sql, span.start).1.eq_ignore_ascii_case("SELECT"))
+                && !["DISTINCT", "GROUP", "ORDER", "UNION", "INTERSECT", "EXCEPT"].iter().any(|w| find_keyword(sql, w, 0).is_some())
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -784,6 +882,10 @@ mod tests {
                 "SELECT a.id FROM p a JOIN p b ON a.t = b.t COLLATE rdb_ci",
                 "SELECT a.id FROM p a JOIN p b ON __rdb_ci_key(a.t) = __rdb_ci_key(b.t)".into(),
             ),
+            ("INSERT INTO p VALUES (1, 'a' COLLATE rdb_ci), (2, ('b') COLLATE rdb_ci)", "INSERT INTO p VALUES (1, 'a'), (2, ('b'))".into()),
+            ("INSERT INTO p (t) VALUES ('a' COLLATE rdb_ci), ('b' COLLATE rdb_ci)", "INSERT INTO p (t) VALUES ('a'), ('b')".into()),
+            ("UPDATE p SET id = 1, t = 'z' COLLATE rdb_ci WHERE id = 4", "UPDATE p SET id = 1, t = 'z' WHERE id = 4".into()),
+            ("SELECT id, t COLLATE rdb_ci FROM p WHERE id = 1", "SELECT id, t FROM p WHERE id = 1".into()),
             (
                 "SELECT count(*) FILTER (WHERE id = 1), CASE t COLLATE rdb_ci WHEN 'A' THEN 1 WHEN 'b' THEN 2 END FROM p",
                 "SELECT count(*) FILTER (WHERE id = 1), CASE __rdb_ci_key(t) WHEN __rdb_ci_key('A') THEN 1 WHEN __rdb_ci_key('b') THEN 2 END FROM p"
@@ -819,6 +921,18 @@ mod tests {
                 Some("SELECT __rdb_ci_key(o.n) IN (SELECT __rdb_ci_key(__k.__v1) FROM (SELECT b.t FROM b) AS __k(__v1)) FROM c"),
             ),
             ("SELECT b.t IN ('q', o.n) FROM b", Some("SELECT __rdb_ci_key(b.t) IN (__rdb_ci_key('q'), __rdb_ci_key(o.n)) FROM b")),
+            (
+                "SELECT b.t BETWEEN o.n AND 'z' FROM b",
+                Some("SELECT (__rdb_ci_key(b.t) >= __rdb_ci_key(o.n) AND b.t <= 'z') FROM b"),
+            ),
+            (
+                "SELECT b.t NOT BETWEEN 'a' AND o.n FROM b",
+                Some("SELECT NOT (b.t >= 'a' AND __rdb_ci_key(b.t) <= __rdb_ci_key(o.n)) FROM b"),
+            ),
+            (
+                "SELECT nullif(o.n, 'X') FROM b",
+                Some("SELECT (CASE WHEN __rdb_ci_key(o.n) = __rdb_ci_key('X') THEN NULL ELSE o.n END) AS nullif FROM b"),
+            ),
             ("SELECT b.t LIKE o.n || '%' FROM b", Some("SELECT __rdb_ci_key(b.t) LIKE __rdb_ci_key(o.n || '%') FROM b")),
             (
                 "SELECT o.n IS NOT DISTINCT FROM 'X' FROM b",

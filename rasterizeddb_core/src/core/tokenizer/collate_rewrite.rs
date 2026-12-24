@@ -1353,6 +1353,15 @@ fn comparison(toks: &[Tok], schema: &dyn Columns, touched: &Cell<bool>) -> Resul
         };
         if let Some(strength) = strength {
             touched.set(true);
+            // `coalesce(name, '') = code`: a call beside a bare column of its
+            // row is the evaluator's, as below.
+            let beside = |side: &[Tok], other: &[Tok]| {
+                let [Tok::Word(own)] = unwrapped(side) else { return false };
+                other.iter().any(|t| matches!(t, Tok::Word(w) if schema.of_one_relation(own, w)))
+            };
+            if matches!(op.as_str(), "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=") && (beside(left, right) || beside(right, left)) {
+                return Ok(evaluated(toks));
+            }
             let mut out = folded(left, strength);
             out.extend(render(&toks[op_start..op_end]));
             out.extend(other_side(right, &op, strength)?);
@@ -1600,7 +1609,7 @@ mod tests {
         assert_eq!(r("name IS NOT DISTINCT FROM 'X'"), "__ci_name IS NOT DISTINCT FROM 'x'");
         assert_eq!(r("name IS NULL"), "name IS NULL");
         // With a column of its own row that has no key.
-        for piece in ["name = code", "t.code LIKE t.name", "name IN ( code , 'x' )"] {
+        for piece in ["coalesce ( name , 'x' ) = code", "name = code", "t.code LIKE t.name", "name IN ( code , 'x' )"] {
             let whole = format!("CASE WHEN ( {piece} ) THEN TRUE WHEN NOT ( {piece} ) THEN FALSE END = TRUE");
             assert_eq!(r(piece), whole);
             assert_eq!(r(&whole), whole);
