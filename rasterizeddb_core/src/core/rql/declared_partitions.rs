@@ -51,6 +51,7 @@ use crate::core::mvcc::TxId;
 use crate::core::row::row::ColumnWritePayload;
 use crate::core::row::schema::{SchemaField, TableSchema};
 use crate::core::rql::analytics::{self, Options};
+use crate::core::rql::foreign_key::ForeignKey;
 use crate::core::rql::lock_set::{self, Tok};
 use crate::core::rql::nullable;
 
@@ -93,8 +94,9 @@ pub struct Registry {
     names: dashmap::DashMap<String, ()>,
     loaded_at: AtomicU64,
     /// The names of the partitions, lowercased: every one there is, and
-    /// some there were ([`is_no_partition`]).
-    partitions: dashmap::DashMap<String, ()>,
+    /// some there were ([`is_no_partition`]). With each the parent it was
+    /// last known under ([`noted_parent`]).
+    partitions: dashmap::DashMap<String, String>,
     /// The last writer of the catalogue, plus one, when `partitions` was
     /// read from it and nothing was being written to it; 0 before that.
     partitions_as_of: AtomicU64,
@@ -103,6 +105,9 @@ pub struct Registry {
     /// What each partition takes, with the last writer of the catalogue it
     /// was read after ([`rule_of`]). `None` for a table that is none.
     rules: dashmap::DashMap<String, (TxId, Option<Arc<Rule>>)>,
+    /// Each parent a foreign key was asked of, with its partitions, kept as
+    /// `rules` are ([`holding`]).
+    parents: dashmap::DashMap<String, (TxId, Arc<Parent>)>,
 }
 
 impl Registry {
@@ -119,8 +124,8 @@ impl Registry {
     }
 
     /// The catalogue row of the partition `name` was written by this process.
-    fn note_partition(&self, name: &str) {
-        self.partitions.insert(name.to_ascii_lowercase(), ());
+    fn note_partition(&self, name: &str, parent: &str) {
+        self.partitions.insert(name.to_ascii_lowercase(), parent.to_ascii_lowercase());
         self.rules.clear();
     }
 
@@ -170,9 +175,11 @@ async fn add_parents(database: &Arc<Database>, tx: Option<TxId>) -> Result<(), S
 /// checked for (`rql::applied_names`).
 pub(crate) async fn add_names(database: &Arc<Database>, tx: Option<TxId>) -> Result<(), String> {
     add_parents(database, tx).await?;
-    let found = rows(database, &format!("SELECT name FROM {PART_TABLE} WHERE parent <> ''"), tx).await?;
-    for name in found.into_iter().filter_map(|r| r.into_iter().next()) {
-        database.declared_partitions.note_partition(&name);
+    let found = rows(database, &format!("SELECT name, parent FROM {PART_TABLE} WHERE parent <> ''"), tx).await?;
+    for row in found {
+        if let [name, parent] = row.as_slice() {
+            database.declared_partitions.note_partition(name, parent);
+        }
     }
     Ok(())
 }
@@ -1340,8 +1347,9 @@ pub fn note_row_partitions(sql: &str, method: &str) {
 
 /// `statement`, written for the table `from`, as the same statement for the
 /// table `to`: the name after `CREATE TABLE`, `ALTER TABLE`, an index's
-/// `ON` and a self-reference's `REFERENCES`, and an index's own name
-/// prefixed with `to` so that it is unique. Names a statement gives its
+/// `ON`, and an index's own name prefixed with `to` so that it is unique. A
+/// foreign key of the table onto itself goes on naming `from`: the row a
+/// partition's row references may be in any of them. Names a statement gives its
 /// constraints are prefixed likewise, but for those that stand for a
 /// column's type (`catalog_model::is_type_check`).
 pub fn retarget(statement: &str, from: &str, to: &str) -> String {
@@ -1367,7 +1375,7 @@ pub fn retarget(statement: &str, from: &str, to: &str) -> String {
                     before -= 2;
                 }
                 let prev = |w: &str| before >= 1 && kw(before - 1, w);
-                prev("TABLE") || prev("EXISTS") || prev("ONLY") || prev("ON") || prev("REFERENCES")
+                prev("TABLE") || prev("EXISTS") || prev("ONLY") || prev("ON")
             };
         if named_here {
             edits.push((spans[i].clone(), quoted_to.clone()));
@@ -1749,6 +1757,8 @@ impl Settled {
 /// Which rows one partition takes, as its catalogue row says.
 #[derive(Debug)]
 pub(crate) struct Rule {
+    /// The parent, lowercased.
+    parent: String,
     keys: Vec<String>,
     kinds: Vec<Kind>,
     /// Of an analytics table with `partition_by`: how many buckets its
@@ -1868,10 +1878,12 @@ fn partitions_are_known(database: &Database) -> bool {
 async fn read_partitions(database: &Arc<Database>) -> Result<(), String> {
     let registry = &database.declared_partitions;
     let mark = Settled::mark(database);
-    let found = rows(database, &format!("SELECT name FROM {PART_TABLE} WHERE parent <> ''"), None).await?;
-    for name in found.into_iter().filter_map(|r| r.into_iter().next()) {
+    let found = rows(database, &format!("SELECT name, parent FROM {PART_TABLE} WHERE parent <> ''"), None).await?;
+    for row in found {
         // (Not `note_partition`: nothing changed.)
-        registry.partitions.insert(name.to_ascii_lowercase(), ());
+        if let [name, parent] = row.as_slice() {
+            registry.partitions.insert(name.to_ascii_lowercase(), parent.to_ascii_lowercase());
+        }
     }
     registry.partitions_read_at.store(now_ms().max(1), Ordering::Release);
     if let (Some(last), true) = (mark.0, mark.still(database)) {
@@ -1958,7 +1970,7 @@ async fn read_rule(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Re
     } else {
         vec![own_bound]
     };
-    Ok(Some(Arc::new(Rule { keys, kinds, buckets, bounds, default })))
+    Ok(Some(Arc::new(Rule { parent: parent.to_ascii_lowercase(), keys, kinds, buckets, bounds, default })))
 }
 
 /// The first of `keys` that is a generated column of `table`.
@@ -2060,6 +2072,301 @@ pub(crate) fn held_to<F: std::future::Future>(
 /// The bound [`held_to`] gave the running `UPDATE` of `table`.
 pub(crate) fn updated_bound(table: &str) -> Option<Arc<RowBound>> {
     UPDATED.try_with(Clone::clone).ok().flatten().filter(|b| b.table == table)
+}
+
+// ---------------------------------------------------------------------------
+// Foreign keys onto a parent
+// ---------------------------------------------------------------------------
+
+type Boxed<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// Whether the names of the partitions are to be read before
+/// [`noted_parent`] can answer: a look at memory, for every `UPDATE` and
+/// `DELETE`.
+pub(crate) fn partitions_are_unread(database: &Database) -> bool {
+    database.has_table(PART_TABLE) && !partitions_are_known(database)
+}
+
+/// Reads the names of the partitions, when they are not known as they are
+/// now: what [`noted_parent`] answers from.
+pub(crate) fn know_partitions(database: &Arc<Database>) -> Boxed<'_, Result<(), String>> {
+    Box::pin(async move {
+        if !partitions_are_unread(database) {
+            return Ok(());
+        }
+        crate::core::rql::statement_snapshot::apart(read_partitions(database)).await
+    })
+}
+
+/// The parent the table `name` is or was a partition of, from memory and
+/// lowercased. One that was detached since still has it: [`partition_of`]
+/// says whose it is now.
+pub(crate) fn noted_parent(database: &Database, name: &str) -> Option<String> {
+    if !database.has_table(PART_TABLE) {
+        return None;
+    }
+    let partitions = &database.declared_partitions.partitions;
+    if let Some(parent) = partitions.get(name) {
+        return Some(parent.value().clone());
+    }
+    if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    partitions.get(&name.to_ascii_lowercase()).map(|parent| parent.value().clone())
+}
+
+/// The parent whose partition the table `name` is now, lowercased.
+pub(crate) fn partition_of<'a>(database: &'a Arc<Database>, name: &'a str, tx: TxId) -> Boxed<'a, Result<Option<String>, String>> {
+    Box::pin(async move {
+        know_partitions(database).await?;
+        if noted_parent(database, name).is_none() {
+            return Ok(None);
+        }
+        if let Ok(Some(rule)) = rule_of(database, name, tx).await {
+            return Ok(Some(rule.parent.clone()));
+        }
+        let parent = crate::core::rql::statement_snapshot::apart(parent_of(database, name, Some(tx))).await?;
+        Ok(parent.map(|parent| parent.to_ascii_lowercase()))
+    })
+}
+
+/// The foreign keys that may reference a row of `table`: those that name it
+/// and, for a partition, those that name its parent. From memory, so one
+/// that was detached may still be given its parent's.
+pub(crate) fn referencing(database: &Database, table: &str) -> Vec<(String, ForeignKey)> {
+    let mut keys = database.referencing_keys(table);
+    if let Some(parent) = noted_parent(database, table) {
+        keys.extend(database.referencing_keys(&parent));
+    }
+    keys
+}
+
+/// Whether two foreign keys have the same columns on both sides.
+pub(crate) fn same_columns(a: &ForeignKey, b: &ForeignKey) -> bool {
+    let same = |a: &[String], b: &[String]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.eq_ignore_ascii_case(b));
+    same(&a.columns, &b.columns) && same(&a.parent_columns, &b.parent_columns)
+}
+
+/// [`referencing`] as it is now, with the parent `table` is a partition of
+/// when keys name that one. The parent itself is no child of its own here:
+/// it holds no rows, and each of its partitions has the key.
+pub(crate) fn referencing_now<'a>(
+    database: &'a Arc<Database>,
+    table: &'a str,
+    tx: TxId,
+) -> Boxed<'a, Result<(Vec<(String, ForeignKey)>, Option<String>), String>> {
+    Box::pin(async move {
+        know_partitions(database).await?;
+        let mut own = database.referencing_keys(table);
+        let named = noted_parent(database, table).is_some_and(|parent| !database.referencing_keys(&parent).is_empty());
+        if !named {
+            return Ok((own, None));
+        }
+        let Some(parent) = partition_of(database, table, tx).await? else { return Ok((own, None)) };
+        let (itself, mut keys): (Vec<_>, Vec<_>) =
+            database.referencing_keys(&parent).into_iter().partition(|(child, _)| child.eq_ignore_ascii_case(&parent));
+        // A partition made before 1.2.10 names itself where the parent does.
+        if !itself.is_empty() {
+            let partitions: Vec<String> = database
+                .declared_partitions
+                .partitions
+                .iter()
+                .filter(|p| *p.value() == parent)
+                .map(|p| p.key().clone())
+                .collect();
+            for partition in partitions {
+                for (child, mut fk) in database.referencing_keys(&partition) {
+                    if child.eq_ignore_ascii_case(&partition)
+                        && itself.iter().any(|(_, of)| same_columns(of, &fk))
+                        && partition_of(database, &partition, tx).await?.as_deref() == Some(parent.as_str())
+                    {
+                        fk.parent_table = parent.clone();
+                        keys.push((child, fk));
+                    }
+                }
+            }
+        }
+        own.retain(|(child, fk)| !keys.iter().any(|(c, k)| c.eq_ignore_ascii_case(child) && k.name == fk.name));
+        keys.extend(own);
+        Ok((keys, Some(parent)))
+    })
+}
+
+/// The foreign key `fk` of the partition `table` onto itself, as the one onto
+/// its parent it stands for: what a partition made before 1.2.10 has. `None`
+/// for any other key.
+pub(crate) fn onto_the_parent<'a>(
+    database: &'a Arc<Database>,
+    table: &'a str,
+    fk: &'a ForeignKey,
+    tx: TxId,
+) -> Boxed<'a, Result<Option<ForeignKey>, String>> {
+    Box::pin(async move {
+        if !fk.parent_table.eq_ignore_ascii_case(table) {
+            return Ok(None);
+        }
+        let Some(parent) = partition_of(database, table, tx).await? else { return Ok(None) };
+        let declared = database.schema_view(&parent).is_some_and(|view| {
+            let keys = &view.schema().foreign_keys;
+            keys.iter().any(|k| !k.is_deleted && k.parent_table.eq_ignore_ascii_case(&parent) && same_columns(k, fk))
+        });
+        Ok(declared.then(|| ForeignKey { parent_table: parent, ..fk.clone() }))
+    })
+}
+
+/// Whether a row of `table` may reference another of the same table through
+/// `fk`: a key onto itself, or a partition's onto its parent.
+pub(crate) fn onto_itself(database: &Database, table: &str, fk: &ForeignKey) -> bool {
+    fk.parent_table.eq_ignore_ascii_case(table)
+        || noted_parent(database, table).is_some_and(|parent| parent.eq_ignore_ascii_case(&fk.parent_table))
+}
+
+/// Whether `name` may be a declared parent, whose keys are looked for by
+/// [`holding`]: the cheap test before it.
+pub(crate) fn may_be_a_parent(database: &Database, name: &str) -> bool {
+    database.has_table(PART_TABLE)
+        && (database.declared_partitions.loaded_at.load(Ordering::Acquire) == 0 || database.declared_partitions.contains(name))
+}
+
+/// Where a key of the table `name` is looked for: for each partition that
+/// may hold one, its name and which of `tuples` (literals of `columns`) those
+/// are. `None` for a table that is no declared parent.
+pub(crate) fn holding<'a>(
+    database: &'a Arc<Database>,
+    name: &'a str,
+    columns: &'a [String],
+    tuples: &'a [Vec<String>],
+    tx: TxId,
+) -> Boxed<'a, Result<Option<Vec<(String, Vec<usize>)>>, String>> {
+    Box::pin(async move {
+        if !may_be_a_parent(database, name) {
+            return Ok(None);
+        }
+        if database.declared_partitions.loaded_at.load(Ordering::Acquire) == 0 {
+            crate::core::rql::statement_snapshot::apart(may_name_a_parent(database, name)).await;
+        }
+        if !database.declared_partitions.contains(name) {
+            return Ok(None);
+        }
+        let Some(parent) = parent_now(database, name, tx).await? else { return Ok(None) };
+        // Where each key column is in a tuple, with its kind; nowhere for one
+        // whose rows were placed without its value.
+        let generated = generated_key(database, name, &parent.keys).is_some();
+        let mut at: Vec<(usize, usize, Kind)> = Vec::new();
+        if !generated && let Some(view) = database.schema_view(name) {
+            for (level, key) in parent.keys.iter().enumerate() {
+                let field = view.schema().fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(key));
+                let place = columns.iter().position(|c| c.eq_ignore_ascii_case(key));
+                if let (Some(place), Some(kind)) = (place, field.and_then(Kind::of)) {
+                    at.push((level, place, kind));
+                }
+            }
+        }
+        let mut out: Vec<(String, Vec<usize>)> = parent.partitions.iter().map(|p| (p.name.clone(), Vec::new())).collect();
+        for (i, tuple) in tuples.iter().enumerate() {
+            let constraints: Vec<KeyConstraint> = at
+                .iter()
+                .filter_map(|(level, place, kind)| Some((*level, "=", literal_key(*kind, tuple.get(*place)?)?)))
+                .collect();
+            let reachable = parent.reachable(&constraints);
+            // Both in the order of the partitions.
+            let mut next = reachable.iter().peekable();
+            for (name, which) in &mut out {
+                if next.peek().is_some_and(|p| p.name == *name) {
+                    which.push(i);
+                    next.next();
+                }
+            }
+        }
+        out.retain(|(_, which)| !which.is_empty());
+        Ok(Some(out))
+    })
+}
+
+/// The partitions of the declared parent `name` as they are now; `None` for
+/// a table that is none.
+pub(crate) fn partitions_now<'a>(
+    database: &'a Arc<Database>,
+    name: &'a str,
+    tx: TxId,
+) -> Boxed<'a, Result<Option<Vec<String>>, String>> {
+    Box::pin(async move {
+        let all = holding(database, name, &[], &[Vec::new()], tx).await?;
+        Ok(all.map(|partitions| partitions.into_iter().map(|(name, _)| name).collect()))
+    })
+}
+
+/// A key's value from its literal, when that says it by itself: a time whose
+/// text leaves its zone open is read by none, and looked for everywhere.
+fn literal_key(kind: Kind, literal: &str) -> Option<Scalar> {
+    let inner = plain_literal(literal)??;
+    let text = inner.trim();
+    let zoned = text.ends_with(['Z', 'z']) || text.get(10..).is_some_and(|rest| rest.contains(['+', '-']));
+    match kind {
+        Kind::TimestampTz if !zoned => None,
+        Kind::Timestamp if zoned => None,
+        Kind::Date if text.len() > 10 => None,
+        _ => Scalar::parse(kind, &inner),
+    }
+}
+
+/// The parent `name` with its partitions as they are now, kept until the
+/// catalogue is written to again.
+async fn parent_now(database: &Arc<Database>, name: &str, tx: TxId) -> Result<Option<Arc<Parent>>, String> {
+    let registry = &database.declared_partitions;
+    let key = name.to_ascii_lowercase();
+    let last = Settled::last_writer(database, PART_TABLE);
+    if let Some(kept) = registry.parents.get(&key)
+        && last == Some(kept.0)
+    {
+        return Ok(Some(kept.1.clone()));
+    }
+    let kind = |column: &str| {
+        let view = database.schema_view(name)?;
+        let found = view.schema().fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)).and_then(Kind::of);
+        found
+    };
+    let mark = Settled::mark(database);
+    // As `rule_of`: while a transaction is changing the catalogue, as this
+    // one sees it.
+    let reader = if mark.0.is_some() { None } else { Some(tx) };
+    let Some(parent) = crate::core::rql::statement_snapshot::apart(load(database, name, kind, reader)).await? else {
+        return Ok(None);
+    };
+    let parent = Arc::new(parent);
+    if let Some(settled) = mark.0
+        && mark.still(database)
+    {
+        registry.parents.insert(key, (settled, parent.clone()));
+    }
+    Ok(Some(parent))
+}
+
+tokio::task_local! {
+    /// The table the statement running moves rows into or out of
+    /// ([`rows_that_move`]).
+    static MOVED: Option<String>;
+}
+
+/// Runs `work`, the engine's own `INSERT` or `DELETE` `sql` that takes the
+/// rows an `UPDATE` of the key put outside their partition to another one.
+/// The rows stay the parent's, so no foreign key is asked of them, and none
+/// of its actions is done: the `UPDATE` has seen to both.
+pub(crate) fn rows_that_move<F: std::future::Future>(sql: &str, work: F) -> impl std::future::Future<Output = F::Output> + use<F> {
+    let (toks, _) = lock_set::tokens_spanned(sql);
+    // After `INSERT INTO` and `DELETE FROM`.
+    MOVED.scope(name_at(&toks, 2).map(|(name, _)| name.to_ascii_lowercase()), work)
+}
+
+/// Whether what is written to `table` now is [`rows_that_move`].
+pub(crate) fn is_moving(database: &Database, table: &str) -> bool {
+    MOVED
+        .try_with(|moved| {
+            moved.as_ref().is_some_and(|moved| {
+                moved.eq_ignore_ascii_case(table) || noted_parent(database, table).is_some_and(|parent| parent == *moved)
+            })
+        })
+        .unwrap_or(false)
 }
 
 /// The parent `name` and its partitions, as `tx` sees them; `Ok(None)` when
@@ -2251,7 +2558,7 @@ pub async fn store_partition(
         quote(bound)
     );
     run(database, &sql, tx).await?;
-    database.declared_partitions.note_partition(name);
+    database.declared_partitions.note_partition(name, &parent.name);
     Ok(())
 }
 
@@ -2321,9 +2628,14 @@ pub async fn rename(database: &Arc<Database>, from: &str, to: &str, tx: Option<T
         )
         .await?;
         database.declared_partitions.note(to);
+        for mut partition in database.declared_partitions.partitions.iter_mut() {
+            if *partition.value() == from_key {
+                *partition.value_mut() = to_key.clone();
+            }
+        }
         database.declared_partitions.rules.clear();
     } else {
-        database.declared_partitions.note_partition(to);
+        database.declared_partitions.note_partition(to, row.first().map_or("", String::as_str));
     }
     Ok(())
 }
@@ -2522,6 +2834,10 @@ mod tests {
         assert_eq!(
             retarget("ALTER TABLE events DROP CONSTRAINT IF EXISTS events_pkey", "events", "e1"),
             "ALTER TABLE \"e1\" DROP CONSTRAINT IF EXISTS \"e1_pkey\""
+        );
+        assert_eq!(
+            retarget("ALTER TABLE events ADD CONSTRAINT up FOREIGN KEY (up) REFERENCES events (id)", "events", "e1"),
+            "ALTER TABLE \"e1\" ADD CONSTRAINT \"e1_up\" FOREIGN KEY (up) REFERENCES events (id)"
         );
         assert_eq!(
             dropped_constraints("ALTER TABLE IF EXISTS ONLY t DROP CONSTRAINT IF EXISTS A, DROP CONSTRAINT \"B\" CASCADE")

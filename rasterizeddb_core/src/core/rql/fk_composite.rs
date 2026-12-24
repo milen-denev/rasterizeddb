@@ -186,6 +186,24 @@ async fn tuples_now_fut(
         // data calls refuse, which is the error, never an empty answer.
         table.data().map_err(|e| e.to_string())?;
     }
+    // A declared parent's rows are its partitions' (`referenced_values_now`).
+    if side == KeySide::Parent
+        && crate::core::rql::declared_partitions::may_be_a_parent(database, table_name)
+        && let Some(partitions) =
+            crate::core::rql::declared_partitions::holding(database, table_name, columns, tuples, tx).await?
+    {
+        let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for (partition, which) in partitions {
+            let tuples: Vec<Vec<String>> = which.into_iter().map(|i| tuples[i].clone()).collect();
+            let found = tuples_now(database, &partition, columns, &tuples, tx, limit, side).await?;
+            out.extend(found.into_iter().filter(|cells| seen.insert(lock_key(cells))));
+            if limit.is_some_and(|k| out.len() as u64 >= k) {
+                break;
+            }
+        }
+        return Ok(out);
+    }
     let schema = &relation.schema().fields;
     let fields = key_fields(schema, columns, table_name)?;
     let names: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
@@ -460,6 +478,12 @@ async fn check_child_row_fut(
     values: &[String],
     tx: TxId,
 ) -> Result<(), String> {
+    use crate::core::rql::declared_partitions;
+    if declared_partitions::is_moving(database, table_name) {
+        return Ok(());
+    }
+    let onto_the_parent = declared_partitions::onto_the_parent(database, table_name, fk, tx).await?;
+    let fk = onto_the_parent.as_ref().unwrap_or(fk);
     // A deferred key waits for COMMIT, its MATCH FULL rule too
     // (`deferred_constraints`).
     if fk.deferral.deferrable() && crate::core::rql::deferred_constraints::defer(database, tx, table_name, fk) {
@@ -492,7 +516,7 @@ async fn check_child_row_fut(
     }
     let pairs = || -> Vec<(String, String)> { fk.columns.iter().cloned().zip(values.iter().cloned()).collect() };
     let deferred = || {
-        let deferred = defer_self_reference(schema, table_name, fk, pairs());
+        let deferred = defer_self_reference(database, schema, table_name, fk, pairs());
         if deferred {
             database.transactions.forbid_in_place(tx);
         }
@@ -846,11 +870,12 @@ async fn on_update_fut(
     tx: TxId,
 ) -> Result<(), String> {
     use crate::core::rql::foreign_key::ReferentialAction;
-    let restrict_self = fk.on_update == ReferentialAction::Restrict && child_table.eq_ignore_ascii_case(parent_table);
+    let restrict_self = fk.on_update == ReferentialAction::Restrict
+        && crate::core::rql::declared_partitions::onto_itself(database, child_table, fk);
     let (mut vanished, gone): (Vec<usize>, Vec<bool>) = if restrict_self {
         ((0..change.old_stored.len()).collect(), vec![true; change.old_stored.len()])
     } else {
-        vanished_tuples(database, parent_table, change, tx).await.map_err(|e| {
+        vanished_tuples(database, &fk.parent_table, change, tx).await.map_err(|e| {
             format!("foreign key \"{}\" could not be checked: {}", fk.name, e)
         })?
     };

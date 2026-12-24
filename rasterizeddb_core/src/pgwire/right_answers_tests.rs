@@ -107,3 +107,103 @@ async fn a_delete_from_row_groups_compares_without_case() {
         assert_eq!(said(&db, &mut s, "SELECT count(*) FROM cd").await, left, "{sql}");
     }
 }
+
+/// An error as its code, rows in no order of their own as sorted: what does
+/// not hang on the names the partitions' constraints have.
+async fn code_or_rows(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
+    match super::feature_round_tests::q(db, s, sql).await {
+        Ok(rows) => {
+            let mut rows: Vec<String> = super::statement_forms_tests::text_of(&rows).split(';').map(str::to_string).collect();
+            if sql.contains("RETURNING") {
+                rows.sort();
+            }
+            rows.join(";")
+        }
+        Err(e) => e.split('\0').find_map(|f| f.strip_prefix('C')).unwrap_or("").to_string(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_foreign_key_onto_a_partitioned_table_looks_in_every_partition() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE tn (id int, k int, up int, upk int, v text, PRIMARY KEY (k, id), CONSTRAINT tn_up FOREIGN KEY (upk, up) REFERENCES tn (k, id)) PARTITION BY RANGE (k)",
+        "CREATE TABLE tn1 PARTITION OF tn FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE tn2 PARTITION OF tn FOR VALUES FROM (10) TO (20)",
+        "CREATE TABLE co (k int PRIMARY KEY, up int REFERENCES co (k) ON DELETE CASCADE ON UPDATE CASCADE) PARTITION BY RANGE (k)",
+        "CREATE TABLE co1 PARTITION OF co FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE co2 PARTITION OF co FOR VALUES FROM (10) TO (20)",
+        "CREATE TABLE sn (k int PRIMARY KEY, up int REFERENCES sn ON DELETE SET NULL ON UPDATE SET NULL) PARTITION BY RANGE (k)",
+        "CREATE TABLE sn1 PARTITION OF sn FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE sn2 PARTITION OF sn FOR VALUES FROM (10) TO (20)",
+        "CREATE TABLE ch (id int PRIMARY KEY, r int REFERENCES co ON DELETE CASCADE ON UPDATE CASCADE)",
+        "CREATE TABLE de (k int PRIMARY KEY, up int REFERENCES de DEFERRABLE INITIALLY DEFERRED) PARTITION BY RANGE (k)",
+        "CREATE TABLE de1 PARTITION OF de FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE de2 PARTITION OF de FOR VALUES FROM (10) TO (20)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, answer) in [
+        ("INSERT INTO tn VALUES (1, 1, NULL, NULL, 'root'), (2, 12, 1, 1, 'of tn1'), (3, 2, 2, 12, 'of tn2')", ""),
+        ("INSERT INTO tn VALUES (7, 7, 8, 18, 'first'), (8, 18, 7, 7, 'second')", ""),
+        ("INSERT INTO tn VALUES (4, 3, 9, 9, 'none')", "23503"),
+        ("INSERT INTO tn1 VALUES (5, 5, 2, 12, 'by its name')", ""),
+        ("UPDATE tn SET up = 7, upk = 7 WHERE id = 5", ""),
+        ("UPDATE tn SET up = 1, upk = 7 WHERE id = 5", "23503"),
+        ("DELETE FROM tn WHERE id = 1", "23503"),
+        ("UPDATE tn SET id = 100 WHERE id = 2", "23503"),
+        ("UPDATE tn SET k = 13 WHERE id = 1", "23503"),
+        ("DELETE FROM tn WHERE id = 7", "23503"),
+        ("DELETE FROM tn WHERE id IN (5, 7, 8)", ""),
+        ("SELECT id, k, up, upk FROM tn ORDER BY id", "1|1|NULL|NULL;2|12|1|1;3|2|2|12"),
+        ("TRUNCATE tn1", "0A000"),
+        ("DROP TABLE tn1", "2BP01"),
+        ("ALTER TABLE tn DETACH PARTITION tn1", "23503"),
+        ("DELETE FROM tn RETURNING id", "1;2;3"),
+        ("INSERT INTO tn VALUES (1, 1, NULL, NULL, 'root'), (2, 12, 1, 1, 'of tn1')", ""),
+        ("TRUNCATE tn", ""),
+        ("SELECT count(*) FROM tn", "0"),
+        ("INSERT INTO co VALUES (1, NULL), (11, 1), (2, 11), (12, 12)", ""),
+        ("INSERT INTO ch VALUES (1, 1), (2, 11), (3, 12)", ""),
+        ("INSERT INTO ch VALUES (4, 5)", "23503"),
+        ("UPDATE co SET k = 3 WHERE k = 1", ""),
+        ("SELECT k, up FROM co ORDER BY k", "2|11;3|NULL;11|3;12|12"),
+        ("UPDATE co SET k = 15 WHERE k = 3", ""),
+        ("SELECT k, up FROM co ORDER BY k", "2|11;11|15;12|12;15|NULL"),
+        ("SELECT id, r FROM ch ORDER BY id", "1|15;2|11;3|12"),
+        ("DELETE FROM co WHERE k = 15", ""),
+        ("SELECT k, up FROM co ORDER BY k", "12|12"),
+        ("SELECT id, r FROM ch ORDER BY id", "3|12"),
+        ("INSERT INTO co VALUES (1, NULL), (11, 1), (2, 11)", ""),
+        ("DELETE FROM co RETURNING k", "1;11;12;2"),
+        ("SELECT count(*) FROM ch", "0"),
+        ("INSERT INTO sn VALUES (1, NULL), (11, 1), (2, 1), (12, 2)", ""),
+        ("DELETE FROM sn WHERE k = 1", ""),
+        ("UPDATE sn SET k = 3 WHERE k = 2", ""),
+        ("SELECT k, up FROM sn ORDER BY k", "3|NULL;11|NULL;12|NULL"),
+        ("BEGIN", ""),
+        ("INSERT INTO de VALUES (1, 11)", ""),
+        ("INSERT INTO de VALUES (11, 1)", ""),
+        ("COMMIT", ""),
+        ("SELECT k, up FROM de ORDER BY k", "1|11;11|1"),
+        ("BEGIN", ""),
+        ("INSERT INTO de VALUES (2, 12)", ""),
+        ("COMMIT", "23503"),
+        ("CREATE TABLE co3 (k int PRIMARY KEY, up int)", ""),
+        ("INSERT INTO co3 VALUES (21, 99)", ""),
+        ("ALTER TABLE co ATTACH PARTITION co3 FOR VALUES FROM (20) TO (30)", "23503"),
+        ("UPDATE co3 SET up = 21", ""),
+        ("ALTER TABLE co ATTACH PARTITION co3 FOR VALUES FROM (20) TO (30)", ""),
+        ("INSERT INTO co VALUES (1, 21)", ""),
+        ("INSERT INTO co VALUES (22, 23)", "23503"),
+        ("ALTER TABLE co DETACH PARTITION co3", "23503"),
+        ("DELETE FROM co WHERE k = 21", ""),
+        ("SELECT count(*) FROM co", "0"),
+        ("ALTER TABLE co DETACH PARTITION co3", ""),
+        ("DROP TABLE co3", ""),
+        ("DROP TABLE tn, co, sn, de, ch", ""),
+    ] {
+        assert_eq!(code_or_rows(&db, &mut s, sql).await, answer, "{sql}");
+    }
+}

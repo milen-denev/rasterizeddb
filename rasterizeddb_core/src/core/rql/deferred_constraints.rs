@@ -204,6 +204,12 @@ pub async fn validate(database: &Arc<Database>, tx: TxId, table: &str, name: &st
         return Ok(());
     };
     drop(view);
+    let fk = crate::core::rql::declared_partitions::onto_the_parent(database, table, &fk, tx).await?.unwrap_or(fk);
+    // The tables that hold the parent's rows: a declared parent's partitions.
+    let holders: Vec<String> = match crate::core::rql::declared_partitions::partitions_now(database, &fk.parent_table, tx).await? {
+        Some(partitions) => partitions,
+        None => vec![fk.parent_table.clone()],
+    };
     // Worded as PostgreSQL words the check that fails at COMMIT, the key's
     // values (`shown`, text) in the detail part pgwire sends as DETAIL.
     let violation = |shown: Option<String>| {
@@ -238,17 +244,30 @@ pub async fn validate(database: &Arc<Database>, tx: TxId, table: &str, name: &st
         crate::core::rql::executor::run_statement_affected(&sql, database, tx).await
     };
     let child = ident(table);
-    let parent = ident(&fk.parent_table);
+    let parent = match holders.as_slice() {
+        [one] => ident(one),
+        [] => ident(&fk.parent_table),
+        several => {
+            let columns = fk.parent_columns.iter().map(|c| ident(c)).collect::<Vec<_>>().join(", ");
+            let each: Vec<String> = several.iter().map(|h| format!("SELECT {columns} FROM {}", ident(h))).collect();
+            format!("({})", each.join(" UNION ALL "))
+        }
+    };
     let all_set = fk.columns.iter().map(|c| format!("c.{} IS NOT NULL", ident(c))).collect::<Vec<_>>().join(" AND ");
 
     if let Some((column, parent_column)) = fk.single() {
         // The parents found, key-share locked to COMMIT as an immediate check
         // locks them, against the distinct keys the children hold.
         let (c, p) = (ident(column), ident(parent_column));
-        let locked = count(format!(
-            "SELECT {p} FROM {parent} WHERE {p} IN (SELECT {c} FROM {child} WHERE {c} IS NOT NULL) FOR KEY SHARE"
-        ))
-        .await;
+        let mut locked = Ok(0);
+        for holder in &holders {
+            let held = ident(holder);
+            let found = count(format!(
+                "SELECT {p} FROM {held} WHERE {p} IN (SELECT {c} FROM {child} WHERE {c} IS NOT NULL) FOR KEY SHARE"
+            ))
+            .await;
+            locked = locked.and_then(|before| found.map(|found| before + found));
+        }
         let wanted = count(format!("SELECT DISTINCT {c} FROM {child} WHERE {c} IS NOT NULL")).await;
         match (locked, wanted) {
             (Ok(locked), Ok(wanted)) if locked >= wanted => return Ok(()),
