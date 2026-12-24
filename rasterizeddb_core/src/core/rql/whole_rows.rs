@@ -503,7 +503,9 @@ impl<'a> Reader<'a> {
                 return None;
             }
             let width = self.split(main + 2, self.t[main + 1].mate).len();
-            return Some((1..=width).map(|n| Column::new(&format!("column{n}"), false)).collect());
+            let types = if self.fields { self.values_types(main + 1, width) } else { vec![None; width] };
+            let column = |(n, ty): (usize, Option<String>)| Column { ty, ..Column::new(&format!("column{}", n + 1), false) };
+            return Some(types.into_iter().enumerate().map(column).collect());
         }
         let (from, to) = if self.is(main, "SELECT") {
             let from = self.after_quantifier(main + 1);
@@ -691,6 +693,46 @@ impl<'a> Reader<'a> {
             columns.push(Column { ty, row, ..Column::new(&name, false) });
         }
         Some(RowOf { table: None, columns })
+    }
+
+    /// The types of the `width` columns of a `VALUES` whose first row opens at
+    /// `open`, of each that its rows agree on: of numbers the widest, and a
+    /// `NULL` is of any.
+    fn values_types(&self, open: usize, width: usize) -> Vec<Option<String>> {
+        let wide = |ty: &str| ["integer", "bigint", "numeric"].iter().position(|t| *t == ty);
+        let mut types: Vec<Option<String>> = vec![None; width];
+        let mut told = vec![true; width];
+        let mut row = open;
+        while self.paren(row) {
+            let values = self.split(row + 1, self.t[row].mate);
+            if values.len() != width {
+                return vec![None; width];
+            }
+            for (n, (l, h)) in values.into_iter().enumerate() {
+                if h == l + 1 && self.is(l, "NULL") {
+                    continue;
+                }
+                let Some(ty) = self.value_type(l, h, &[]) else {
+                    told[n] = false;
+                    continue;
+                };
+                match &types[n] {
+                    None => types[n] = Some(ty),
+                    Some(had) if *had == ty => {}
+                    Some(had) => match (wide(had), wide(&ty)) {
+                        (Some(a), Some(b)) if a < b => types[n] = Some(ty),
+                        (Some(_), Some(_)) => {}
+                        _ => told[n] = false,
+                    },
+                }
+            }
+            row = self.t[row].mate + 1;
+            if self.kind(row) != Some(Kind::Comma) {
+                break;
+            }
+            row += 1;
+        }
+        types.into_iter().zip(told).map(|(ty, told)| told.then(|| ty.unwrap_or_else(|| "text".into()))).collect()
     }
 
     /// The type of the value in `lo..hi`, where its text tells it: a constant,
