@@ -29372,6 +29372,9 @@ async fn execute_alter_table_action(
             {
                 let own_scale = field.db_type == crate::core::db_type::DbType::DECIMAL
                     && !schema.type_modifiers.iter().any(|m| !m.is_deleted && m.column.eq_ignore_ascii_case(&name));
+                if let Some(message) = crate::core::rql::user_types::refused_default(&schema, &name, &stored) {
+                    return ddl_error(&message);
+                }
                 if let Err(e) =
                     crate::core::rql::table_defaults::validate(database, &stored, written.as_deref(), &field.db_type, own_scale)
                 {
