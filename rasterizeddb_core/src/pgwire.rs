@@ -9856,6 +9856,15 @@ async fn fail_statement<S>(
 where
     S: AsyncWrite + Unpin,
 {
+    // The fault of a row a subquery read, whatever read the subquery and
+    // what it said around it ("the subquery for 'q' failed: …"):
+    // PostgreSQL's words.
+    let of_a_subquery = message.rsplit("failed: ").next().unwrap_or(message);
+    let (sqlstate, message) = match of_a_subquery {
+        crate::core::rql::subquery::MORE_THAN_ONE_ROW => ("21000", of_a_subquery),
+        "division by zero" => ("22012", of_a_subquery),
+        _ => (sqlstate, message),
+    };
     // A value no label of its enum type, which the column's constraint
     // caught: PostgreSQL's 22P02, as a cast of it reports (`user_types`).
     let enum_message;
