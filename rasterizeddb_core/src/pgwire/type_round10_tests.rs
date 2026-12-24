@@ -503,6 +503,7 @@ async fn a_condition_is_a_boolean() {
         ("select a from t where not a and e", "!42804 argument of NOT must be type boolean, not type integer"),
         ("select x.a from t x join t y on x.a = y.a and x.s order by 1", "!42804 argument of AND must be type boolean, not type smallint"),
         ("select x.a from t x join t y on x.a = y.a where x.s order by 1", "!42804 argument of WHERE must be type boolean, not type smallint"),
+        ("select x.a from t x join t y on x.s order by 1", "!42804 argument of JOIN/ON must be type boolean, not type smallint"),
         ("select x.a from t x, t y where x.a = y.a and x.s order by 1", "!42804 argument of AND must be type boolean, not type smallint"),
         ("select a from t where exists (select 1 from t y where y.a and y.a = t.a)", "!42804 argument of AND must be type boolean, not type integer"),
         ("select count(*) from t where a", "!42804 argument of WHERE must be type boolean, not type integer"),

@@ -1357,9 +1357,13 @@ impl NotParser<'_> {
 /// The type of the column `col`, where it is none a condition can be. The
 /// MySQL and SQL Server front ends have a rule of their own.
 fn not_a_truth_value(col: &str, schema: &[SchemaField]) -> Option<&'static str> {
-    let field = schema.iter().find(|f| f.name == col && !f.is_deleted)?;
+    no_condition(schema.iter().find(|f| f.name == col && !f.is_deleted)?)
+}
+
+/// [`not_a_truth_value`] of a column at hand.
+pub(crate) fn no_condition(field: &SchemaField) -> Option<&'static str> {
     (field.db_type != crate::core::db_type::DbType::BOOL && !crate::core::statement_clock::front_end())
-        .then(|| crate::core::value_codec::pg_input_type_name(&field.db_type))
+        .then(|| operator_type_of(field))
 }
 
 /// What the term at token `i` is an argument of, as PostgreSQL names it.
@@ -5671,7 +5675,8 @@ fn modified_constant(item: &str, own: &crate::core::db_type::DbType) -> Result<O
 fn operator_type_name(ty: &crate::core::db_type::DbType) -> &'static str {
     use crate::core::db_type::DbType;
     match ty {
-        DbType::JSONB => "jsonb",
+        // (A `json` column is a JSONTEXT; JSON is a `jsonb` one held as text.)
+        DbType::JSONB | DbType::JSON => "jsonb",
         DbType::TIME => "time without time zone",
         DbType::DATETIME => "timestamp with time zone",
         DbType::TIMESTAMP => "timestamp without time zone",
@@ -7439,7 +7444,7 @@ fn lift_comparison(
             return Err(format!(
                 "argument of IS {} must be type boolean, not type {}",
                 upper[1..].join(" "),
-                crate::core::value_codec::pg_input_type_name(&left_type)
+                operator_type_name(&left_type)
             ));
         }
         Ok(format!("{} = {}", left, value))
@@ -7655,7 +7660,7 @@ fn lift_operand(
     if boolean && db_type != crate::core::db_type::DbType::BOOL {
         return Err(format!(
             "argument of WHERE must be type boolean, not type {}",
-            crate::core::value_codec::pg_input_type_name(&db_type)
+            operator_type_name(&db_type)
         ));
     }
     Ok(lifted)
@@ -9961,7 +9966,7 @@ fn folded_constant_list(name: &str, items: &[&str], schema: &SmallVec<[SchemaFie
 ///
 /// Before that, arithmetic of constants is the number it makes: `k IN (5.5,
 /// 1 + 1)` is `k IN (5.5, 2)`, a list still, which a key's index answers.
-fn expand_expression_in_lists(clause: &str, schema: &SmallVec<[SchemaField; 20]>) -> String {
+pub(crate) fn expand_expression_in_lists(clause: &str, schema: &SmallVec<[SchemaField; 20]>) -> String {
     use crate::core::db_type::DbType;
     let integer_column = |name: &str| {
         let column = name.rsplit('.').next().unwrap_or(name).trim_matches('"');
@@ -10370,7 +10375,7 @@ fn rewrite_where_in(clause: &str, schema: &SmallVec<[SchemaField; 20]>, scan: bo
                             f.name == col && f.db_type == crate::core::db_type::DbType::BOOL
                         });
                         if !is_bool {
-                            let said = schema.iter().find(|f| f.name == col && !f.is_deleted).map_or("text", |f| crate::core::value_codec::pg_input_type_name(&f.db_type));
+                            let said = schema.iter().find(|f| f.name == col && !f.is_deleted).map_or("text", operator_type_of);
                             return Err(format!(
                                 "argument of IS {}{} must be type boolean, not type {said}",
                                 if negated { "NOT " } else { "" },

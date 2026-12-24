@@ -18860,11 +18860,15 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if has(" must be type boolean, not type ") {
         return "42804";
     }
-    if has("op ANY/ALL (array) requires array on right side") {
+    // (`has` looks in the lowercased message, so its words are lowercase.)
+    if has("op any/all (array) requires array on right side") {
         return "42809";
     }
-    if has("LIKE pattern must not end with escape character") {
+    if has("like pattern must not end with escape character") {
         return "22025";
+    }
+    if raw.contains("time zone \"") && raw.ends_with("\" not recognized") {
+        return "22023";
     }
     if has("collations are not supported by type") || has("collations are not supported by the type") {
         return "42804";
@@ -18951,8 +18955,8 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     {
         return "42702";
     }
-    if has("SELECT DISTINCT ON expressions must match initial ORDER BY expressions")
-        || has("in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list")
+    if has("select distinct on expressions must match initial order by expressions")
+        || has("in an aggregate with distinct, order by expressions must appear in argument list")
     {
         return "42P10";
     }
@@ -26852,6 +26856,21 @@ mod sqlstate_tests {
         ] {
             assert_eq!(sqlstate_for(message), code, "{message:?}");
             assert_eq!(sqlstate_in(message, "VAULT v CREATE KEY 'k'"), code, "{message:?}");
+        }
+    }
+
+    /// A message is matched in lowercase, whatever it is written in.
+    #[test]
+    fn a_message_with_capitals_has_its_code() {
+        for (message, code) in [
+            ("op ANY/ALL (array) requires array on right side", "42809"),
+            ("LIKE pattern must not end with escape character", "22025"),
+            ("SELECT DISTINCT ON expressions must match initial ORDER BY expressions", "42P10"),
+            ("in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list", "42P10"),
+            ("time zone \"Mars/Olympus\" not recognized", "22023"),
+            ("argument of JOIN/ON must be type boolean, not type smallint", "42804"),
+        ] {
+            assert_eq!(sqlstate_for(message), code, "{message:?}");
         }
     }
 

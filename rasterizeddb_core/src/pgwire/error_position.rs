@@ -172,7 +172,8 @@ pub(super) fn plain_words(message: &str) -> &str {
     while let Some(inner) = ["could not compile the query plan: ", "subquery failed: "].iter().find_map(|w| rest.strip_prefix(*w)) {
         rest = inner;
     }
-    if rest.starts_with("operator does not exist: ") { rest } else { message }
+    let whole = rest.starts_with("operator does not exist: ") || (rest.starts_with("argument of ") && rest.contains(" must be type boolean, not type "));
+    if whole { rest } else { message }
 }
 
 /// PostgreSQL's error for a cast, or a column, of `text` to a type there is
@@ -596,6 +597,7 @@ mod tests {
         assert_eq!(told("42883", "function f() does not exist", false).hint, None);
         assert_eq!(plain_words("could not compile the query plan: operator does not exist: integer = text"), "operator does not exist: integer = text");
         assert_eq!(plain_words("could not compile the query plan: x"), "could not compile the query plan: x");
+        assert_eq!(plain_words("subquery failed: argument of AND must be type boolean, not type integer"), "argument of AND must be type boolean, not type integer");
     }
 
     #[test]
