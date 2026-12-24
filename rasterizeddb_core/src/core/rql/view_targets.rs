@@ -787,6 +787,7 @@ pub(crate) fn rewrite(
     target: &Target,
     base: &[String],
     defaults: &[(String, String)],
+    of_types: &[(String, String)],
     reads: Option<bool>,
     columns_of: ColumnsOf<'_>,
 ) -> Result<Written, Refusal> {
@@ -888,10 +889,11 @@ pub(crate) fn rewrite(
                 updated.push(column.to_string());
                 set.push(at);
                 write.edits.push((begin, end, quote_ident(column)));
-                // The view's own default. Where it has none the new value is
-                // NULL: the table's is for an INSERT alone.
+                // The view's own default, or its type's. Where it has none the
+                // new value is NULL: the table's is for an INSERT alone.
                 if let Some(at) = write.default_of(met.first) {
-                    let value = defaults.iter().find(|(c, _)| is_named(c, &output.name)).map_or("NULL", |(_, value)| value);
+                    let mut given = defaults.iter().chain(of_types);
+                    let value = given.find(|(c, _)| is_named(c, &output.name)).map_or("NULL", |(_, value)| value.as_str());
                     write.edits.push((r.t[at].start, r.t[at].end, format!("({value})")));
                 }
             }
@@ -1253,7 +1255,7 @@ mod tests {
 
     fn write(sql: &str) -> Result<String, Refusal> {
         let target = read(VIEW, &["id", "aa", "b", "c"]).expect("updatable");
-        rewrite(sql, "v", &target, &names(&["id", "a", "b", "hid"]), &[], None, &columns).map(|w| w.text)
+        rewrite(sql, "v", &target, &names(&["id", "a", "b", "hid"]), &[], &[], None, &columns).map(|w| w.text)
     }
 
     #[test]
@@ -1314,7 +1316,7 @@ mod tests {
     #[test]
     fn a_collation_is_no_column() {
         let target = read("SELECT a AS c, b FROM t", &["c", "b"]).unwrap();
-        let of = |sql: &str| rewrite(sql, "v", &target, &names(&["id", "a", "b", "hid"]), &[], None, &columns).map(|w| w.text);
+        let of = |sql: &str| rewrite(sql, "v", &target, &names(&["id", "a", "b", "hid"]), &[], &[], None, &columns).map(|w| w.text);
         assert_eq!(
             of("UPDATE v SET c = 1 WHERE b COLLATE \"C\" < 'x' AND c = 2").unwrap(),
             "UPDATE \"t\" SET \"a\" = 1 WHERE \"b\" COLLATE \"C\" < 'x' AND \"a\" = 2"
@@ -1401,7 +1403,9 @@ mod tests {
         let target = read(VIEW, &["id", "aa", "b", "c"]).unwrap();
         let of = |sql: &str| {
             let defaults = [("b".to_string(), "'vb'".to_string())];
-            rewrite(sql, "v", &target, &names(&["id", "a", "b", "hid"]), &defaults, None, &columns).unwrap().text
+            // (A domain's, for a SET alone.)
+            let of_types = [("id".to_string(), "42".to_string())];
+            rewrite(sql, "v", &target, &names(&["id", "a", "b", "hid"]), &defaults, &of_types, None, &columns).unwrap().text
         };
         assert_eq!(of("INSERT INTO v (id) VALUES (1), (2)"), "INSERT INTO \"t\" (\"id\", \"b\") VALUES (1, ('vb')), (2, ('vb'))");
         assert_eq!(of("INSERT INTO v (id, b) VALUES (1, DEFAULT)"), "INSERT INTO \"t\" (\"id\", \"b\") VALUES (1, ('vb'))");
@@ -1415,13 +1419,15 @@ mod tests {
             "INSERT INTO \"t\" (\"id\", \"a\", \"b\") SELECT view_source.*, ('vb') FROM (SELECT q, q FROM s) AS view_source(view_column1, view_column2)"
         );
         assert_eq!(of("UPDATE v SET b = DEFAULT"), "UPDATE \"t\" SET \"b\" = ('vb') WHERE \"id\" < 3");
+        assert_eq!(of("UPDATE v SET id = DEFAULT"), "UPDATE \"t\" SET \"id\" = (42) WHERE \"id\" < 3");
+        assert_eq!(of("INSERT INTO v (id) VALUES (DEFAULT)"), "INSERT INTO \"t\" (\"id\", \"b\") VALUES (DEFAULT, ('vb'))");
         assert_eq!(of("UPDATE v SET aa = DEFAULT"), "UPDATE \"t\" SET \"a\" = (NULL) WHERE \"id\" < 3");
     }
 
     #[test]
     fn the_owner_is_asked_for_what_is_written_and_read() {
         let target = read(VIEW, &["id", "aa", "b", "c"]).unwrap();
-        let asked = |sql: &str| rewrite(sql, "v", &target, &names(&["id", "a", "b", "hid"]), &[], None, &columns).unwrap().asked;
+        let asked = |sql: &str| rewrite(sql, "v", &target, &names(&["id", "a", "b", "hid"]), &[], &[], None, &columns).unwrap().asked;
         assert_eq!(asked("INSERT INTO v VALUES (1, 2)"), "INSERT INTO \"t\" AS \"view_row\" (\"id\", \"a\") VALUES (NULL, NULL)");
         assert_eq!(
             asked("UPDATE v SET b = 'x' WHERE c = 1"),

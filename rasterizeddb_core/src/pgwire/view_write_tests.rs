@@ -1888,6 +1888,9 @@ async fn a_view_written_another_way_is_written_the_same() {
             "CREATE MATERIALIZED VIEW mv AS SELECT 1 AS x",
             "CREATE SEQUENCE sq",
             "CREATE INDEX d_a ON d (a)",
+            "CREATE DOMAIN dd AS INT DEFAULT 42",
+            "CREATE TABLE dt (id INT PRIMARY KEY, d dd, a INT DEFAULT 7)",
+            "CREATE VIEW dtv AS SELECT id, d, a FROM dt",
         ],
         &[
             // The view first of two, each with columns of its own.
@@ -1920,6 +1923,11 @@ async fn a_view_written_another_way_is_written_the_same() {
             ("", "UPDATE d SET a = 3, b = 3", "UPDATE 1"),
             ("", "MERGE INTO dv USING s ON k = id WHEN MATCHED THEN UPDATE SET b = DEFAULT", "MERGE 1"),
             ("", "SELECT * FROM d", "1|3|NULL; SELECT 1"),
+            // A domain's own default is of the view's column too.
+            ("", "INSERT INTO dtv VALUES (1, 1, 1)", "INSERT 0 1"),
+            ("", "UPDATE dtv SET d = DEFAULT RETURNING d", "42; UPDATE 1"),
+            ("", "UPDATE dt SET d = 1", "UPDATE 1"),
+            ("", "INSERT INTO dtv (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET (d, a) = (DEFAULT, DEFAULT) RETURNING d, a", "42|NULL; INSERT 0 1"),
             ("", "UPDATE dv SET a = 1, a2 = 2", "42601 multiple assignments to same column \"a\""),
             // A default is judged when it is given.
             ("", "ALTER VIEW dv ALTER a SET DEFAULT 'word'", "22P02 invalid input syntax for type integer: \"word\""),

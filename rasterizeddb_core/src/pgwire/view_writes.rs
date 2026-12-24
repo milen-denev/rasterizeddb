@@ -286,36 +286,38 @@ async fn target_text(database: &Arc<Database>, text: &str, layer: &Layer, reads:
     let whole = crate::core::rql::whole_rows::rewrite(text, &columns);
     let text = whole.as_deref().unwrap_or(text);
     let base = known.names(&layer.target.relation).unwrap_or_default();
-    let mut defaults: Vec<(String, String)> =
+    let defaults: Vec<(String, String)> =
         layer.view.settings.defaults.iter().map(|(column, value)| (privilege_statements::stored_name(column), value.clone())).collect();
-    if layer.verb == Verb::Update && crate::core::sql_scan::contains_ignore_ascii_case(text, b"DEFAULT") {
-        domain_defaults(database, layer, &mut defaults, tx).await?;
-    }
-    view_targets::rewrite(text, &layer.view.name, &layer.target, &base, &defaults, reads, &|name| known.columns(name))
+    // (An INSERT's are for its DO UPDATE.)
+    let of_types = match layer.verb != Verb::Delete && crate::core::sql_scan::contains_ignore_ascii_case(text, b"DEFAULT") {
+        true => domain_defaults(database, layer, tx).await?,
+        false => Vec::new(),
+    };
+    view_targets::rewrite(text, &layer.view.name, &layer.target, &base, &defaults, &of_types, reads, &|name| known.columns(name))
 }
 
-/// Adds to `defaults` what a domain gives the layer's columns that are of one
-/// and have no default of their own.
-async fn domain_defaults(database: &Arc<Database>, layer: &Layer, defaults: &mut Vec<(String, String)>, tx: Option<TxId>) -> Result<(), Refusal> {
+/// What a domain gives the layer's columns that are of one.
+async fn domain_defaults(database: &Arc<Database>, layer: &Layer, tx: Option<TxId>) -> Result<Vec<(String, String)>, Refusal> {
     use crate::core::rql::domains;
     let with_default: Vec<domains::Domain> =
         domains::load(database, None, tx).await.map_err(|e| ("XX000", e))?.into_iter().filter(|d| d.default.is_some()).collect();
+    let mut out = Vec::new();
     if with_default.is_empty() {
-        return Ok(());
+        return Ok(out);
     }
     let of_domains = domains::domain_columns(database);
     for output in &layer.target.outputs {
-        if output.column().is_none() || defaults.iter().any(|(c, _)| c.eq_ignore_ascii_case(&output.name)) {
+        if output.column().is_none() {
             continue;
         }
         let (table, columns) = table_under(database, &layer.view, std::slice::from_ref(&output.name), tx).await?;
         let Some(column) = columns.first() else { continue };
         let domain = of_domains.iter().find(|(t, c, _)| t.eq_ignore_ascii_case(&table) && c.eq_ignore_ascii_case(column)).map(|(_, _, d)| d);
         if let Some(value) = domain.and_then(|name| with_default.iter().find(|d| d.name == *name)).and_then(|d| d.default.clone()) {
-            defaults.push((output.name.clone(), value));
+            out.push((output.name.clone(), value));
         }
     }
-    Ok(())
+    Ok(out)
 }
 
 /// `text` with each row of a view it names whole (`RETURNING v`) as a record of
