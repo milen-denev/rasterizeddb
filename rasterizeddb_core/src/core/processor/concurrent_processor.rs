@@ -2073,7 +2073,13 @@ impl ConcurrentProcessor {
                         if enough && acc_bytes.len() >= CHUNK {
                             match stream.offer(std::mem::take(&mut acc_bytes)).await {
                                 Offered::Sent => told_stream = 0,
-                                Offered::Kept(rows) => acc_bytes = rows,
+                                Offered::Kept(rows) => {
+                                    acc_bytes = rows;
+                                    if stream.has_failed() {
+                                        stop_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        break;
+                                    }
+                                }
                                 Offered::Gone => {
                                     stop_ref.store(true, std::sync::atomic::Ordering::Relaxed);
                                     break;

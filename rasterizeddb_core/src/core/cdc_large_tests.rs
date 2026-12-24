@@ -5,12 +5,20 @@ use super::*;
 use crate::core::mvcc::status::StatusLog;
 use crate::core::mvcc::{TransactionManager, TxOutcome};
 
+/// `table`, with a column of texts called `column`.
+fn layout(table: &str, column: &str) -> Arc<Layout> {
+    let columns = vec![Column { name: column.into(), type_oid: 25, typmod: -1, key: false }];
+    Layout::of_text(RelationDesc { id: 1, name: table.into(), columns, keyed: false })
+}
+
 /// A database with one durable slot, and nothing else of a database.
 struct Bench {
     id: u64,
     dir: PathBuf,
     transactions: Arc<TransactionManager>,
     slot: Arc<Slot>,
+    /// The table `t`: one column, a text.
+    table: Arc<Layout>,
     _kept: tempfile::TempDir,
 }
 
@@ -21,12 +29,12 @@ impl Bench {
         let transactions = Arc::new(TransactionManager::new(StatusLog::open_with(kept.path().join("status"), true).unwrap()));
         let slot = create_slot(&format!("large_{id:x}"), "test_decoding", id, "d", Some(transactions.clone()), Some(dir.clone())).unwrap();
         set_spool_limits(id, SPILL_LEAST, record_limit);
-        Bench { id, dir, transactions, slot, _kept: kept }
+        Bench { id, dir, transactions, slot, table: layout("t", "note"), _kept: kept }
     }
 
     fn insert(&self, tx: TxId, n: usize) {
         let text = format!("{n:06}{}", "x".repeat(100));
-        record(self.id, tx, Raw::Insert { table: "t".into(), new: vec![(0, 0, text.into_bytes())] });
+        record(self.id, tx, &self.table, Raw::Insert { new: vec![(0, 0, text.into_bytes())] });
     }
 
     fn commit(&self, root: TxId, members: &[(TxId, bool)]) -> Prepared {
@@ -36,13 +44,7 @@ impl Bench {
     }
 
     fn prepared(&self, root: TxId, members: &[(TxId, bool)]) -> io::Result<Option<Prepared>> {
-        prepare(
-            self.id,
-            root,
-            members,
-            |table| (table == "t").then(|| Arc::new(RelationDesc { id: 1, name: "t".into(), columns: Vec::new(), keyed: false })),
-            |_, image| Some(vec![Some(String::from_utf8(image[0].2.clone()).unwrap())]),
-        )
+        prepare(self.id, root, members, false)
     }
 
     fn files(&self, suffix: &str) -> usize {
@@ -71,6 +73,21 @@ impl Bench {
         q.spilled = true;
         q.transactions.clear();
         q.cursor = None;
+    }
+
+    /// The server starts again: what is on disk, and how the transactions
+    /// ended.
+    fn restart(&self) {
+        KEPT.retain(|(id, _), _| *id != self.id);
+        BUFFER.retain(|(id, _), _| *id != self.id);
+        cdc_large::clear(&self.dir).unwrap();
+        let spool = Spool::open(&self.dir).unwrap();
+        spool.drop_large(|root| self.transactions.recorded_outcome(root).unwrap() == TxOutcome::Aborted);
+        take_up_prepared(self.id, &self.transactions, &spool);
+        let limit = SPOOLS.get(&self.id).unwrap().record_limit();
+        SPOOLS.insert(self.id, Arc::new(spool));
+        set_spool_limits(self.id, SPILL_LEAST, limit);
+        self.behind();
     }
 
     fn over(self) {
@@ -144,6 +161,49 @@ fn a_large_transaction_is_told_whole_and_in_order() {
     }
 }
 
+/// Two ids of one transaction, spilled, that met a table under other names
+/// and columns: each row is told as its own layout, also where an id saw the
+/// layouts in another order; two instances of one layout are one relation.
+#[test]
+fn spilled_changes_keep_the_layout_they_were_made_in() {
+    let b = Bench::new(0xC0DE_1008, u64::from(cdc_spool::RECORD_LIMIT));
+    let root = b.transactions.begin();
+    let nested = b.transactions.begin_savepoint(root);
+    let (before, after, reopened) = (layout("t", "a"), layout("u", "b"), layout("u", "b"));
+    let mut expected = Vec::new();
+    for n in 0..3000 {
+        let (tx, layout) = match n {
+            0..1000 => (root, &before),
+            1000..2000 => (nested, &after),
+            _ if n % 2 == 0 => (nested, &reopened),
+            _ => (root, &after),
+        };
+        record(b.id, tx, layout, Raw::Insert { new: vec![(0, 0, format!("{n:0100}").into_bytes())] });
+        let (table, column) = if n < 1000 { ("t", "a") } else { ("u", "b") };
+        expected.push(format!("table public.{table}: INSERT: {column}[text]:'{n:0100}'"));
+    }
+    assert!(b.files(".part") >= 2, "nothing was spilled, so nothing is shown");
+    b.commit(root, &[(root, true), (nested, true)]).release();
+    for from in ["memory", "the spool"] {
+        let told = b.slot.pending(0, 10).unwrap();
+        let mut lines = Vec::new();
+        let mut rels: Vec<Arc<RelationDesc>> = Vec::new();
+        let mut read = told[0].read();
+        while let Some(block) = read.next_block().unwrap() {
+            for change in block.iter() {
+                lines.push(text_change(change));
+                if !rels.iter().any(|r| Arc::ptr_eq(r, change.rel())) {
+                    rels.push(change.rel().clone());
+                }
+            }
+        }
+        assert_eq!(lines, expected, "from {from}");
+        assert_eq!(rels.len(), 2);
+        b.behind();
+    }
+    b.over();
+}
+
 /// Few bytes stored that are more text than one record holds: told whole, by
 /// what was handed over and from the disk.
 #[test]
@@ -194,6 +254,169 @@ fn a_large_transaction_that_does_not_commit_leaves_nothing() {
     discard(b.id, failed);
     assert_eq!(b.files(".log"), 0);
     b.over();
+}
+
+/// A commit that fails while its record is made keeps the changes, those in
+/// a file too: given again it tells all of them, once. The abort of one that
+/// failed frees them.
+#[cfg(unix)]
+#[test]
+fn a_commit_that_failed_and_is_given_again_tells_every_change() {
+    for (id, count) in [(0xC0DE_1009u64, 3usize), (0xC0DE_100A, 2000)] {
+        let b = Bench::new(id, u64::from(cdc_spool::RECORD_LIMIT));
+        // No file can be made in the spool: it is not a directory.
+        let aside = b.dir.with_file_name("aside");
+        let blocked = |what: &dyn Fn()| {
+            std::fs::rename(&b.dir, &aside).unwrap();
+            std::fs::write(&b.dir, b"").unwrap();
+            what();
+            std::fs::remove_file(&b.dir).unwrap();
+            std::fs::rename(&aside, &b.dir).unwrap();
+        };
+        let given_up = b.transactions.begin();
+        for n in 0..count {
+            b.insert(given_up, n);
+        }
+        blocked(&|| drop(b.prepared(given_up, &[(given_up, true)]).unwrap_err()));
+        b.transactions.abort(given_up);
+        discard(b.id, given_up);
+        assert!(!BUFFER.contains_key(&(b.id, given_up)));
+        assert_eq!(b.files(".part"), 0);
+
+        let root = b.transactions.begin();
+        let (kept, undone) = (b.transactions.begin_savepoint(root), b.transactions.begin_savepoint(root));
+        b.transactions.rollback_savepoint(undone);
+        for n in 0..count {
+            b.insert([root, kept][n % 2], n);
+        }
+        b.insert(undone, 9);
+        let members = [(root, true), (kept, true), (undone, false)];
+        let parts = b.files(".part");
+        assert_eq!(parts > 0, count > 1000);
+        blocked(&|| {
+            for _ in 0..2 {
+                b.prepared(root, &members).unwrap_err();
+            }
+        });
+        assert_eq!(b.files(".part"), parts, "its changes went with the failure");
+        b.commit(root, &members).release();
+        assert_eq!(b.files(".part"), 0);
+        for _ in 0..2 {
+            assert_eq!(b.told(), [(root as u32, (0..count).collect::<Vec<_>>())]);
+            b.behind();
+        }
+        b.over();
+    }
+}
+
+/// A prepared transaction's changes are on disk from its PREPARE to its
+/// outcome: told whole and once by the commit, after a restart and after a
+/// commit that failed, and after one that a crash cut off; gone with the
+/// rollback. In memory and spilled, in one record and past its limit.
+#[test]
+fn a_prepared_transactions_changes_wait_for_its_outcome() {
+    let whole = u64::from(cdc_spool::RECORD_LIMIT);
+    for (id, count, limit) in [(0xC0DE_100Bu64, 3usize, whole), (0xC0DE_100C, 2000, whole), (0xC0DE_100D, 2000, 10_000)] {
+        let b = Bench::new(id, limit);
+        let [waits, rolled_back, unchanged] = [(); 3].map(|()| b.transactions.begin());
+        let kept = b.transactions.begin_savepoint(waits);
+        let undone = b.transactions.begin_savepoint(waits);
+        b.transactions.rollback_savepoint(undone);
+        for n in 0..count {
+            b.insert([waits, kept][n % 2], n);
+            b.insert(rolled_back, n);
+        }
+        b.insert(undone, 9);
+        let members = [(waits, true), (kept, true), (undone, false)];
+        keep_prepared(b.id, waits, &members).unwrap();
+        keep_prepared(b.id, rolled_back, &[(rolled_back, true)]).unwrap();
+        keep_prepared(b.id, unchanged, &[(unchanged, true)]).unwrap();
+        assert_eq!((b.files(".changes"), b.files(".part"), b.files(".log")), (3, 0, 0));
+        assert!(BUFFER.iter().all(|e| e.key().0 != b.id), "held in memory too");
+
+        b.restart();
+        assert!([waits, rolled_back, unchanged].iter().all(|tx| was_kept(b.id, *tx)));
+        // Another commits meanwhile: this one holds nothing back.
+        let between = b.transactions.begin();
+        b.insert(between, 7);
+        b.commit(between, &[(between, true)]).release();
+        b.transactions.abort(rolled_back);
+        discard(b.id, rolled_back);
+        forget_prepared(b.id, rolled_back);
+        assert_eq!(b.files(".changes"), 2);
+        assert!(b.prepared(unchanged, &[(unchanged, true)]).unwrap().is_none());
+
+        // Its record is made, and the commit fails; then a crash comes there.
+        drop(b.prepared(waits, &members).unwrap().unwrap());
+        drop(b.prepared(waits, &members).unwrap().unwrap());
+        let segments = b.files(".log");
+        b.restart();
+        assert_eq!(b.files(".log"), segments - 1, "the record of a commit that did not happen stays");
+        assert_eq!(b.told(), [(between as u32, vec![7])]);
+        b.commit(waits, &members).release();
+        // The crash before its line is gone finds it committed.
+        assert_eq!(b.files(".changes"), 2);
+        let all = [(between as u32, vec![7]), (waits as u32, (0..count).collect::<Vec<_>>())];
+        assert_eq!(b.told(), all, "{count} rows, limit {limit}");
+        b.restart();
+        assert_eq!(b.told(), all, "after a restart: {count} rows, limit {limit}");
+        assert!(!was_kept(b.id, waits));
+        forget_prepared(b.id, waits);
+        forget_prepared(b.id, unchanged);
+        assert_eq!(b.files(".changes"), 0);
+        b.over();
+    }
+}
+
+/// With temporary slots alone nothing is written, and one that lost its
+/// durable slot is still told to the others.
+#[test]
+fn a_prepared_transaction_is_told_to_temporary_slots() {
+    let b = Bench::new(0xC0DE_100E, u64::from(cdc_spool::RECORD_LIMIT));
+    let temporary = create_slot("large_temporary", "test_decoding", b.id, "d", Some(b.transactions.clone()), None).unwrap();
+    let (first, second) = (b.transactions.begin(), b.transactions.begin());
+    b.insert(first, 1);
+    keep_prepared(b.id, first, &[(first, true)]).unwrap();
+    drop_slot(b.id, &b.slot.name).unwrap();
+    assert!(!b.dir.exists());
+    b.insert(second, 2);
+    keep_prepared(b.id, second, &[(second, true)]).unwrap();
+    for (tx, n) in [(first, 1), (second, 2)] {
+        b.commit(tx, &[(tx, true)]).release();
+        forget_prepared(b.id, tx);
+        assert_eq!(rows(temporary.pending(0, 10).unwrap().last().unwrap()).unwrap(), [n]);
+    }
+    assert_eq!(temporary.pending(0, 10).unwrap().len(), 2);
+    drop_slot(b.id, "large_temporary").unwrap();
+}
+
+/// One whose file is damaged is not committed as if it had changed nothing.
+#[test]
+fn a_prepared_transaction_with_damaged_changes_is_not_committed() {
+    for (id, limit) in [(0xC0DE_100Fu64, u64::from(cdc_spool::RECORD_LIMIT)), (0xC0DE_1010, 1_000)] {
+        let b = Bench::new(id, limit);
+        let root = b.transactions.begin();
+        for n in 0..50 {
+            b.insert(root, n);
+        }
+        keep_prepared(b.id, root, &[(root, true)]).unwrap();
+        let path = b.dir.join(cdc_large::kept_name(root));
+        let sound = std::fs::read(&path).unwrap();
+        for at in [20, sound.len() / 2] {
+            let mut bytes = sound.clone();
+            bytes[at] ^= 1;
+            std::fs::write(&path, &bytes).unwrap();
+            b.restart();
+            assert!(b.prepared(root, &[(root, true)]).is_err(), "byte {at}, limit {limit}");
+            assert_eq!((b.files(".log"), b.files(".part")), (0, 0));
+        }
+        std::fs::write(&path, &sound).unwrap();
+        b.restart();
+        b.commit(root, &[(root, true)]).release();
+        assert_eq!(b.told(), [(root as u32, (0..50).collect::<Vec<_>>())]);
+        forget_prepared(b.id, root);
+        b.over();
+    }
 }
 
 /// One of which nobody can say whether it is on disk holds back those after

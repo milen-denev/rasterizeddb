@@ -2,11 +2,11 @@
 //!
 //! Every row a writing transaction stamps is recorded at the storage layer
 //! (insert: the new image; delete: the old one; update: both), beside the
-//! Raft capture and independent of it. At commit the family's ops are
-//! decoded against the tables' schemas into text tuples and handed, in
-//! commit order, to every replication slot of the database; a slot's
-//! consumer (the `pgoutput` walsender, or `pg_logical_slot_get_changes`)
-//! reads them from there.
+//! Raft capture and independent of it, with the layout its table had then
+//! ([`Layout`]). At commit the family's ops are decoded by those layouts
+//! into text tuples and handed, in commit order, to every replication slot
+//! of the database; a slot's consumer (the `pgoutput` walsender, or
+//! `pg_logical_slot_get_changes`) reads them from there.
 //!
 //! Dormant without a slot: one relaxed load per stamped row and per commit,
 //! and nothing else. With a slot, in-place writes are off for its database
@@ -29,7 +29,8 @@
 //!   `max_slot_wal_keep_size`. No spool, no fsync.
 //!
 //! `TRUNCATE` and schema changes are not streamed; a table's `Relation`
-//! message is sent again when its columns change.
+//! message is sent again when its columns or its name change, also within
+//! one transaction.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
@@ -42,6 +43,7 @@ use crate::core::cdc_spool::{self, Cursor, Spool, StoredSlot};
 
 use dashmap::DashMap;
 
+use crate::core::db_type::DbType;
 use crate::core::mvcc::TxId;
 use crate::core::row::schema::TableSchema;
 
@@ -49,17 +51,79 @@ use crate::core::row::schema::TableSchema;
 pub type Image = Vec<(u32, u8, Vec<u8>)>;
 
 /// A stamped row, as captured.
+#[derive(Clone)]
 pub enum Raw {
-    Insert { table: String, new: Image },
-    Delete { table: String, old: Image },
-    Update { table: String, old: Image, new: Image },
+    Insert { new: Image },
+    Delete { old: Image },
+    Update { old: Image, new: Image },
 }
 
-impl Raw {
-    pub(crate) fn table(&self) -> &str {
-        match self {
-            Raw::Insert { table, .. } | Raw::Delete { table, .. } | Raw::Update { table, .. } => table,
+/// A table as it was when a row of it was written: what the row's image is
+/// decoded by at the commit, whatever the transaction does to the table
+/// before that. An open table has one and never another, since a schema
+/// change opens it anew.
+#[derive(Debug)]
+pub struct Layout {
+    rel: Arc<RelationDesc>,
+    /// The relation's columns, as they are stored.
+    cells: Vec<Cell>,
+    /// Its rows are told to no slot.
+    internal: bool,
+}
+
+#[derive(Debug)]
+struct Cell {
+    write_order: u64,
+    /// The column that says whether this one is `NULL`.
+    null: Option<u64>,
+    kind: DbType,
+    scale: Option<u32>,
+}
+
+impl Layout {
+    pub fn of(schema: &TableSchema) -> Layout {
+        use crate::core::rql::nullable::{flag_field, visible_fields};
+        let cells = visible_fields(&schema.fields)
+            .iter()
+            .map(|f| Cell {
+                write_order: f.write_order,
+                null: flag_field(&f.name, &schema.fields).map(|flag| flag.write_order),
+                kind: f.literal_type(),
+                scale: f.scale,
+            })
+            .collect();
+        Layout { rel: Arc::new(describe(schema)), cells, internal: internal(&schema.name) }
+    }
+
+    /// An image's visible columns as text, in the order [`describe`] lists
+    /// them.
+    fn decode(&self, image: &Image) -> Tuple {
+        let stored = |write_order: u64| image.iter().find(|(wo, _, _)| u64::from(*wo) == write_order).map(|(_, _, b)| b.as_slice());
+        self.cells
+            .iter()
+            .map(|cell| {
+                if cell.null.and_then(stored).is_some_and(crate::core::rql::nullable::flag_is_set) {
+                    return None;
+                }
+                crate::pgwire::format_column_text_scaled(cell.kind.clone(), stored(cell.write_order)?, cell.scale)
+            })
+            .collect()
+    }
+
+    /// `raw`, a change of this table told as one of `rel`, as text.
+    fn change(&self, rel: Arc<RelationDesc>, raw: &Raw) -> Change {
+        match raw {
+            Raw::Insert { new } => Change::Insert { rel, new: self.decode(new) },
+            Raw::Delete { old } => Change::Delete { rel, old: self.decode(old) },
+            Raw::Update { old, new } => Change::Update { rel, old: self.decode(old), new: self.decode(new) },
         }
+    }
+
+    /// A table of text columns stored in their order.
+    #[cfg(test)]
+    fn of_text(rel: RelationDesc) -> Arc<Layout> {
+        let cell = |i: usize| Cell { write_order: i as u64, null: None, kind: DbType::STRING, scale: None };
+        Arc::new(Layout { cells: (0..rel.columns.len()).map(cell).collect(), rel: Arc::new(rel), internal: false })
     }
 }
 
@@ -76,6 +140,11 @@ static SLOTS: LazyLock<DashMap<(u64, String), Arc<Slot>>> = LazyLock::new(DashMa
 static SLOT_BUDGET: AtomicUsize = AtomicUsize::new(256 << 20);
 /// The spool of each database with a durable slot.
 static SPOOLS: LazyLock<DashMap<u64, Arc<Spool>>> = LazyLock::new(DashMap::new);
+/// What each transaction prepared for a second phase waits with, by database
+/// and first id: its changes in a file ([`keep_prepared`]), `Err` where a
+/// start could not read that, and `None` where they are in [`BUFFER`] still.
+static KEPT: LazyLock<DashMap<(u64, TxId), KeptChanges>> = LazyLock::new(DashMap::new);
+type KeptChanges = Option<Result<Stored, String>>;
 /// Per database, the highest position handed to its slots: every position
 /// at or below it is decided (handed over, or given up).
 static RELEASED: LazyLock<DashMap<u64, u64>> = LazyLock::new(DashMap::new);
@@ -142,14 +211,14 @@ pub async fn unstreamed<F: std::future::Future>(work: F) -> F::Output {
     UNSTREAMED.scope((), work).await
 }
 
-/// Records `raw`, stamped by transaction `tx` of database `database`.
-/// The caller asked [`active`].
-pub fn record(database: u64, tx: TxId, raw: Raw) {
-    if internal(raw.table()) || !has_slot(database) || UNSTREAMED.try_with(|_| ()).is_ok() {
+/// Records `raw`, stamped by transaction `tx` of database `database`, of the
+/// table that is `layout` now. The caller asked [`active`].
+pub fn record(database: u64, tx: TxId, layout: &Arc<Layout>, raw: Raw) {
+    if layout.internal || !has_slot(database) || UNSTREAMED.try_with(|_| ()).is_ok() {
         return;
     }
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let waiting = BUFFER.entry((database, tx)).or_default().push(seq, raw);
+    let waiting = BUFFER.entry((database, tx)).or_default().push(seq, layout, raw);
     // Past what a transaction may hold in memory it waits on disk, where
     // the database has a spool to lie beside.
     if waiting >= SPILL_LEAST
@@ -344,24 +413,6 @@ pub fn describe(schema: &TableSchema) -> RelationDesc {
         columns,
         keyed,
     }
-}
-
-/// An image's visible columns as text, in the order [`describe`] lists them.
-fn decode(schema: &TableSchema, image: &Image) -> Tuple {
-    let cell = |write_order: u64| image.iter().find(|(wo, _, _)| u64::from(*wo) == write_order).map(|(_, _, b)| b.as_slice());
-    crate::core::rql::nullable::visible_fields(&schema.fields)
-        .iter()
-        .map(|f| {
-            let null = crate::core::rql::nullable::flag_field(&f.name, &schema.fields)
-                .and_then(|flag| cell(flag.write_order))
-                .is_some_and(crate::core::rql::nullable::flag_is_set);
-            if null {
-                return None;
-            }
-            let bytes = cell(f.write_order)?;
-            crate::pgwire::format_column_text_scaled(f.literal_type(), bytes, f.scale)
-        })
-        .collect()
 }
 
 // ------------------------------------------------------------------ slots
@@ -803,6 +854,9 @@ fn drop_slot_among(customers: bool, database: u64, name: &str) -> Result<(), Str
     if !active() {
         BUFFER.clear();
     }
+    if !has_slot(found.database) {
+        KEPT.retain(|(database, _), _| *database != found.database);
+    }
     Ok(())
 }
 
@@ -818,6 +872,7 @@ pub fn drop_database(database: u64) {
     if let Some((_, spool)) = SPOOLS.remove(&database) {
         spool.retire();
     }
+    KEPT.retain(|(of, _), _| *of != database);
     RELEASED.remove(&database);
 }
 
@@ -867,6 +922,7 @@ pub fn recover(database: &crate::core::database::Database) {
     let stale: Vec<u64> = SPOOLS.iter().filter(|s| s.dir == dir && *s.key() != database.id).map(|s| *s.key()).collect();
     for old in stale {
         SPOOLS.remove(&old);
+        KEPT.retain(|(of, _), _| *of != old);
     }
     let spool = match cdc_large::clear(&dir).and_then(|()| Spool::open(&dir)) {
         Ok(s) => Arc::new(s),
@@ -879,6 +935,7 @@ pub fn recover(database: &crate::core::database::Database) {
     // Written and never committed. One whose end cannot be read stays: it is
     // asked again when a slot comes to it.
     spool.drop_large(|root| matches!(database.transactions.recorded_outcome(root), Ok(crate::core::mvcc::TxOutcome::Aborted)));
+    take_up_prepared(database.id, &database.transactions, &spool);
     SPOOLS.insert(database.id, spool);
     RELEASED.entry(database.id).and_modify(|r| *r = (*r).max(top)).or_insert(top);
     {
@@ -924,6 +981,34 @@ pub fn recover(database: &crate::core::database::Database) {
         SLOTS.insert((database.id, kept.name.clone()), slot.clone());
         slot.count(true);
         log::info!("change stream: replication slot \"{}\" of {} is open again at {}", kept.name, database.name, lsn_text(kept.confirmed));
+    }
+}
+
+/// The changes kept for transactions that are still prepared, for their
+/// second phase; those of one that has ended go. The segment of a commit
+/// that a crash cut off goes too: the next try makes another.
+fn take_up_prepared(database: u64, transactions: &crate::core::mvcc::TransactionManager, spool: &Spool) {
+    use crate::core::mvcc::TxOutcome;
+    let kept = match cdc_large::kept_in(&spool.dir) {
+        Ok(kept) => kept,
+        Err(e) => {
+            log::error!("change stream: the changes of prepared transactions in {} could not be listed: {e}", spool.dir.display());
+            return;
+        }
+    };
+    for (root, path) in kept {
+        match transactions.recorded_outcome(root) {
+            Ok(TxOutcome::InProgress) => {
+                let stored = Stored::kept(&path, root).map_err(|e| {
+                    log::error!("change stream: {} could not be read, and its transaction cannot be committed while there is a replication slot: {e}", path.display());
+                    format!("{}: {e}", path.display())
+                });
+                KEPT.insert((database, root), Some(stored));
+                spool.drop_large(|of| of == root);
+            }
+            Ok(_) => cdc_spool::delete(vec![path]),
+            Err(e) => log::warn!("change stream: {} stays: how its transaction ended could not be read: {e}", path.display()),
+        }
     }
 }
 
@@ -994,96 +1079,188 @@ pub struct Prepared {
 
 /// Takes a committing family's ops, in stamp order, and a place in the
 /// commit order for them. `members` pairs each id with whether its writes
-/// survive; every member's buffer is emptied either way. `schema_of` names
-/// a table's schema as it is now. `None` when there is nothing to stream.
+/// survive. `None` when there is nothing to stream.
+///
+/// The ops are taken with the answer. On an error they are still there, their
+/// files too: a prepared transaction's commit is given again and tells all
+/// of them, and the abort of any other frees them ([`discard`]).
 ///
 /// Where the database has a durable slot the transaction is spooled and
 /// made durable here, before its commit is visible; `Err`: it could not
 /// be, and the commit must not happen.
-pub fn prepare(
-    database: u64,
-    root: TxId,
-    members: &[(TxId, bool)],
-    schema_of: impl Fn(&str) -> Option<Arc<RelationDesc>>,
-    decode_with: impl Fn(&str, &Image) -> Option<Tuple>,
-) -> io::Result<Option<Prepared>> {
-    prepare_stoppable(database, root, members, schema_of, decode_with, false)
+///
+/// `may_stop`: the statement's timeout or cancellation ends it, which it may
+/// only while nobody has been told of the commit yet.
+pub fn prepare(database: u64, root: TxId, members: &[(TxId, bool)], may_stop: bool) -> io::Result<Option<Prepared>> {
+    let kept = KEPT.get(&(database, root)).map(|k| k.value().clone());
+    match &kept {
+        Some(Some(stored)) if has_slot(database) => {
+            let stored = stored.as_ref().map_err(|e| {
+                io::Error::other(format!("58030: the prepared transaction's changes for the replication slots could not be read: {e}"))
+            })?;
+            return crate::core::wal::blocking_io(|| prepare_kept(database, root, stored, may_stop));
+        }
+        None if BUFFER.is_empty() => return Ok(None),
+        _ => {}
+    }
+    let mut taken = Taken::of(database, members);
+    let prepared =
+        if has_slot(database) { prepare_taken(database, root, &mut taken.changes, kept.is_some(), may_stop)? } else { None };
+    taken.done = true;
+    Ok(prepared)
 }
 
-/// [`prepare`], ended by the statement's timeout or cancellation where
-/// `may_stop`: only while nobody has been told of the commit yet.
-fn prepare_stoppable(
-    database: u64,
-    root: TxId,
-    members: &[(TxId, bool)],
-    schema_of: impl Fn(&str) -> Option<Arc<RelationDesc>>,
-    decode_with: impl Fn(&str, &Image) -> Option<Tuple>,
-    may_stop: bool,
-) -> io::Result<Option<Prepared>> {
-    if BUFFER.is_empty() {
+/// Keeps what transaction `root` changed for its second phase, which may
+/// come after a restart: durable on return where the database has a durable
+/// slot, whose restart it is. `members` as for [`prepare`]. For PREPARE
+/// TRANSACTION, once the transaction writes nothing more and before the
+/// record that says it is prepared.
+///
+/// [`prepare`] then takes the changes from there, each time its commit is
+/// tried. [`forget_prepared`] frees them, once the outcome is durable or
+/// where the PREPARE failed: a crash in between finds a transaction that is
+/// still prepared, and its changes with it. On an error they are where they
+/// were, for the abort to free.
+pub fn keep_prepared(database: u64, root: TxId, members: &[(TxId, bool)]) -> io::Result<()> {
+    if !has_slot(database) {
+        return Ok(());
+    }
+    let mut taken = Taken::of(database, members);
+    all_there(&taken.changes)?;
+    let Some(spool) = spool_of(database) else {
+        // Its slots end with this run, as the memory the changes are in.
+        KEPT.insert((database, root), None);
+        return Ok(());
+    };
+    let path = spool.dir.join(cdc_large::kept_name(root));
+    // One that changed nothing has a file too: a start then knows that.
+    let stored = crate::core::wal::blocking_io(|| written(root, &spool, &mut taken.changes, now_micros(), true)?.keep(&path))?;
+    KEPT.insert((database, root), Some(Ok(stored)));
+    taken.done = true;
+    Ok(())
+}
+
+/// Whether the changes of prepared transaction `root` are here for its
+/// commit: without them, one prepared before a restart is told to no slot.
+pub fn was_kept(database: u64, root: TxId) -> bool {
+    KEPT.contains_key(&(database, root))
+}
+
+/// Frees what [`keep_prepared`] kept.
+pub fn forget_prepared(database: u64, root: TxId) {
+    KEPT.remove(&(database, root));
+    if let Some(spool) = SPOOLS.get(&database).map(|s| s.value().clone()) {
+        cdc_spool::delete(vec![spool.dir.join(cdc_large::kept_name(root))]);
+    }
+}
+
+/// [`prepare`] of a transaction whose changes were kept, which stay for the
+/// next try. It has a segment of its own, never a place among other records:
+/// that goes with a commit that fails ([`discard`]), or at the start after a
+/// crash, so none of its changes is told twice.
+fn prepare_kept(database: u64, root: TxId, stored: &Stored, may_stop: bool) -> io::Result<Option<Prepared>> {
+    if stored.count() == 0 {
         return Ok(None);
     }
-    let mut kept: Vec<Changes> = Vec::new();
-    for &(tx, survived) in members {
-        if let Some((_, changes)) = BUFFER.remove(&(database, tx))
-            && survived
-        {
-            kept.push(changes);
+    let (xid, commit_micros) = (root as u32, now_micros());
+    let Some(spool) = spool_of(database) else {
+        // The durable slots are gone, and their files. The others read the
+        // one that is open.
+        let (seq, lsn) = place(database);
+        let transaction = Some(Transaction::stored(lsn, xid, commit_micros, stored.clone()));
+        return Ok(Some(Prepared { seq, database, transaction }));
+    };
+    // That of a try before this one, whose commit failed.
+    spool.drop_large(|of| of == root);
+    let rels = stored.rels();
+    let place_of: std::collections::HashMap<*const RelationDesc, u16> =
+        rels.iter().enumerate().map(|(i, r)| (Arc::as_ptr(r), i as u16)).collect();
+    let mut whole = Whole::new(&spool.dir, spool.record_limit(), root, xid, commit_micros, rels.to_vec())?;
+    let mut read = stored.read();
+    while let Some(block) = read.next_block()? {
+        if may_stop {
+            crate::core::cancel::go_on().map_err(io::Error::other)?;
+        }
+        for change in &block {
+            whole.put(place_of[&Arc::as_ptr(change.rel())], change)?;
         }
     }
-    if !has_slot(database) {
+    adopted(database, &spool, whole, xid, commit_micros).map(Some)
+}
+
+/// The spool of `database`, looked for under the order's lock (see
+/// `create_slot`).
+fn spool_of(database: u64) -> Option<Arc<Spool>> {
+    let _o = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    SPOOLS.get(&database).map(|s| s.value().clone())
+}
+
+/// The changes of a transaction's ids, taken from [`BUFFER`] and put back
+/// unless `done`.
+struct Taken {
+    database: u64,
+    ids: Vec<TxId>,
+    changes: Vec<Changes>,
+    done: bool,
+}
+
+impl Taken {
+    /// Those of `members` that survive. The others' go.
+    fn of(database: u64, members: &[(TxId, bool)]) -> Taken {
+        let mut taken = Taken { database, ids: Vec::new(), changes: Vec::new(), done: false };
+        for &(tx, survived) in members {
+            if let Some((_, changes)) = BUFFER.remove(&(database, tx))
+                && survived
+            {
+                taken.ids.push(tx);
+                taken.changes.push(changes);
+            }
+        }
+        taken
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        if !self.done {
+            for (tx, changes) in self.ids.drain(..).zip(self.changes.drain(..)) {
+                BUFFER.insert((self.database, tx), changes);
+            }
+        }
+    }
+}
+
+/// `Err` where some of `kept` could not be written while it was open.
+fn all_there(kept: &[Changes]) -> io::Result<()> {
+    match kept.iter().find_map(|c| c.failed()) {
+        Some(e) => Err(io::Error::other(format!("53100: the transaction's changes could not be kept for the replication slots: {e}"))),
+        None => Ok(()),
+    }
+}
+
+/// [`prepare`] of the changes `kept`, which are left as they are. `apart`:
+/// in a segment of its own, as in [`prepare_kept`].
+fn prepare_taken(database: u64, root: TxId, kept: &mut [Changes], apart: bool, may_stop: bool) -> io::Result<Option<Prepared>> {
+    all_there(kept)?;
+    if kept.iter().all(Changes::is_empty) {
         return Ok(None);
     }
-    if let Some(e) = kept.iter().find_map(|c| c.failed()) {
-        return Err(io::Error::other(format!("53100: the transaction's changes could not be kept for the replication slots: {e}")));
-    }
-    kept.retain(|c| !c.is_empty());
-    if kept.is_empty() {
-        return Ok(None);
-    }
-    // Looked for under the order's lock (see `create_slot`).
-    let spool = {
-        let _o = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-        SPOOLS.get(&database).map(|s| s.value().clone())
-    };
+    let spool = spool_of(database);
     let spilled = kept.iter().any(Changes::spilled);
     if let Some(spool) = &spool
-        && (spilled || kept.iter().map(Changes::bytes).sum::<usize>() > spool.spill_at())
+        && (apart || spilled || kept.iter().map(Changes::bytes).sum::<usize>() > spool.spill_at())
     {
-        return crate::core::wal::blocking_io(|| prepare_large(database, root, spool, kept, &schema_of, &decode_with, may_stop));
+        return crate::core::wal::blocking_io(|| prepare_large(database, root, spool, kept, may_stop));
     }
-    let all: Vec<Raw> = if spilled {
-        // Its spool has gone with the last durable slot.
-        let (_, mut merged) = Merged::of(kept)?;
-        let mut all = Vec::new();
-        while let Some(raw) = merged.next()? {
-            all.push(raw);
-        }
-        all
-    } else {
-        let mut all: Vec<(u64, Raw)> = kept.into_iter().flat_map(Changes::into_ops).collect();
-        all.sort_by_key(|(seq, _)| *seq);
-        all.into_iter().map(|(_, raw)| raw).collect()
-    };
-    let mut rels: Vec<(String, Arc<RelationDesc>)> = Vec::new();
-    let mut changes = Vec::with_capacity(all.len());
+    let told = Told::of(kept);
+    // From a file too where its spool has gone with the last durable slot.
+    let mut merged = Merged::of(kept)?;
+    let mut changes = Vec::new();
     let mut bytes = 64usize;
-    for raw in all {
-        let table = raw.table().to_string();
-        let rel = match rels.iter().find(|(n, _)| *n == table) {
-            Some((_, r)) => r.clone(),
-            None => {
-                let Some(r) = schema_of(&table) else { continue };
-                rels.push((table.clone(), r.clone()));
-                r
-            }
-        };
-        let Some(change) = decoded(raw, rel, &decode_with) else { continue };
+    while let Some(next) = merged.next()? {
+        let (_, change) = told.change(&next)?;
         bytes += change_bytes(&change);
         changes.push(change);
-    }
-    if changes.is_empty() {
-        return Ok(None);
     }
     let commit_micros = now_micros();
     let xid = root as u32;
@@ -1099,10 +1276,9 @@ fn prepare_stoppable(
     if !spool.fits(encoded.len()) {
         // Few stored bytes can be much text (`1e100000`).
         drop(encoded);
-        let told = rels.iter().map(|(_, r)| r.clone()).collect();
-        let mut whole = Whole::new(&spool.dir, spool.record_limit(), root, xid, commit_micros, told)?;
+        let mut whole = Whole::new(&spool.dir, spool.record_limit(), root, xid, commit_micros, told.rels.clone())?;
         for change in &changes {
-            let at = rels.iter().position(|(_, r)| Arc::ptr_eq(r, change.rel())).expect("a relation listed above");
+            let at = told.rels.iter().position(|r| Arc::ptr_eq(r, change.rel())).expect("one of those told");
             whole.put(at as u16, change)?;
         }
         return adopted(database, &spool, whole, xid, commit_micros).map(Some);
@@ -1133,16 +1309,36 @@ fn now_micros() -> i64 {
         .unwrap_or(0)
 }
 
-/// `raw`, a change of `rel`, as text.
-fn decoded(raw: Raw, rel: Arc<RelationDesc>, decode_with: &impl Fn(&str, &Image) -> Option<Tuple>) -> Option<Change> {
-    Some(match raw {
-        Raw::Insert { table, new } => Change::Insert { rel, new: decode_with(&table, &new)? },
-        Raw::Delete { table, old } => Change::Delete { rel, old: decode_with(&table, &old)? },
-        Raw::Update { table, old, new } => {
-            let old = decode_with(&table, &old)?;
-            Change::Update { rel, old, new: decode_with(&table, &new)? }
-        }
-    })
+/// The relations a transaction's record names, and the layouts of its ids,
+/// each with the relation it is told as.
+struct Told {
+    rels: Vec<Arc<RelationDesc>>,
+    layouts: Vec<Vec<(Arc<Layout>, usize)>>,
+}
+
+impl Told {
+    fn of(all: &[Changes]) -> Told {
+        let mut rels: Vec<Arc<RelationDesc>> = Vec::new();
+        let mut of_one = |layout: &Arc<Layout>| {
+            // The partitions of a table, and one opened again unchanged, are
+            // the same relation.
+            let at = rels.iter().position(|r| Arc::ptr_eq(r, &layout.rel) || *r == layout.rel).unwrap_or_else(|| {
+                rels.push(layout.rel.clone());
+                rels.len() - 1
+            });
+            (layout.clone(), at)
+        };
+        let layouts = all.iter().map(|c| c.layouts().iter().map(&mut of_one).collect()).collect();
+        Told { rels, layouts }
+    }
+
+    /// A change as text, and which of the relations it is one of.
+    fn change(&self, next: &cdc_large::Next<'_>) -> io::Result<(usize, Change)> {
+        let Some((layout, rel)) = self.layouts[next.of].get(next.layout as usize) else {
+            return Err(cdc_large::damaged("a change of no table"));
+        };
+        Ok((*rel, layout.change(self.rels[*rel].clone(), &next.raw)))
+    }
 }
 
 /// [`prepare`] of a transaction too large to hold: read, decoded and written
@@ -1152,34 +1348,30 @@ fn prepare_large(
     database: u64,
     root: TxId,
     spool: &Spool,
-    kept: Vec<Changes>,
-    schema_of: &impl Fn(&str) -> Option<Arc<RelationDesc>>,
-    decode_with: &impl Fn(&str, &Image) -> Option<Tuple>,
+    kept: &mut [Changes],
     may_stop: bool,
 ) -> io::Result<Option<Prepared>> {
-    let (tables, mut merged) = Merged::of(kept)?;
-    let rels: Vec<(String, Arc<RelationDesc>)> = tables.into_iter().filter_map(|t| schema_of(&t).map(|r| (t, r))).collect();
     let xid = root as u32;
     let commit_micros = now_micros();
-    let told = rels.iter().map(|(_, r)| r.clone()).collect();
-    let mut whole = Whole::new(&spool.dir, spool.record_limit(), root, xid, commit_micros, told)?;
+    let whole = written(root, spool, kept, commit_micros, may_stop)?;
+    adopted(database, spool, whole, xid, commit_micros).map(Some)
+}
+
+/// The changes of `kept` as text, in a file of their own.
+fn written(root: TxId, spool: &Spool, kept: &mut [Changes], commit_micros: i64, may_stop: bool) -> io::Result<Whole> {
+    let told = Told::of(kept);
+    let mut merged = Merged::of(kept)?;
+    let mut whole = Whole::new(&spool.dir, spool.record_limit(), root, root as u32, commit_micros, told.rels.clone())?;
     let mut read = 0u64;
-    while let Some(raw) = merged.next()? {
+    while let Some(next) = merged.next()? {
         read += 1;
         if may_stop && read % 1024 == 0 {
             crate::core::cancel::go_on().map_err(io::Error::other)?;
         }
-        // In the order of their names, as the set of them was.
-        let Ok(at) = rels.binary_search_by(|(name, _)| name.as_str().cmp(raw.table())) else { continue };
-        if let Some(change) = decoded(raw, rels[at].1.clone(), decode_with) {
-            whole.put(at as u16, &change)?;
-        }
+        let (at, change) = told.change(&next)?;
+        whole.put(at as u16, &change)?;
     }
-    drop(merged);
-    if whole.count() == 0 {
-        return Ok(None);
-    }
-    adopted(database, spool, whole, xid, commit_micros).map(Some)
+    Ok(whole)
 }
 
 /// Makes `whole`, with all of its changes in it, durable and gives it its
@@ -1196,29 +1388,6 @@ fn adopted(database: u64, spool: &Spool, mut whole: Whole, xid: u32, commit_micr
         prepared.transaction = Some(Transaction::stored(t.lsn, xid, commit_micros, stored));
     }
     Ok(prepared)
-}
-
-/// [`prepare`] against a database's live schemas.
-pub fn prepare_for(database: &crate::core::database::Database, root: TxId, members: &[(TxId, bool)], may_stop: bool) -> io::Result<Option<Prepared>> {
-    // Asked once for each table and not for each row.
-    let known: std::cell::RefCell<std::collections::HashMap<String, Option<crate::core::database::Relation>>> = Default::default();
-    let relation = |table: &str| {
-        let mut known = known.borrow_mut();
-        if let Some(found) = known.get(table) {
-            return found.clone();
-        }
-        let found = database.relation(table);
-        known.insert(table.to_string(), found.clone());
-        found
-    };
-    prepare_stoppable(
-        database.id,
-        root,
-        members,
-        |table| relation(table).map(|r| Arc::new(describe(r.schema()))),
-        |table, image| relation(table).map(|r| decode(r.schema(), image)),
-        may_stop,
-    )
 }
 
 impl Prepared {
@@ -1576,13 +1745,11 @@ mod tests {
         // commits first and must not overtake the first.
         let db = 0xC0DE_0001u64;
         let slot = create_slot("order_test_slot", "test_decoding", db, "d", None, None).unwrap();
-        let r = rel(true);
-        let describe = |_: &str| Some(r.clone());
-        let decode = |_: &str, image: &Image| Some(vec![Some(String::from_utf8(image[0].2.clone()).unwrap()), None]);
-        record(db, 11, Raw::Insert { table: "t".into(), new: vec![(0, 0, b"1".to_vec())] });
-        record(db, 12, Raw::Insert { table: "t".into(), new: vec![(0, 0, b"2".to_vec())] });
-        let first = prepare(db, 11, &[(11, true)], describe, decode).unwrap().unwrap();
-        let second = prepare(db, 12, &[(12, true)], describe, decode).unwrap().unwrap();
+        let t = Layout::of_text((*rel(true)).clone());
+        record(db, 11, &t, Raw::Insert { new: vec![(0, 0, b"1".to_vec())] });
+        record(db, 12, &t, Raw::Insert { new: vec![(0, 0, b"2".to_vec())] });
+        let first = prepare(db, 11, &[(11, true)], false).unwrap().unwrap();
+        let second = prepare(db, 12, &[(12, true)], false).unwrap().unwrap();
         second.release();
         assert!(slot.pending(0, 10).unwrap().is_empty());
         first.release();
@@ -1594,12 +1761,12 @@ mod tests {
         assert_eq!(slot.pending(0, 10).unwrap().len(), 1);
         // A rolled-back member's rows are dropped, and an abandoned place
         // does not hold the stream.
-        record(db, 13, Raw::Insert { table: "t".into(), new: vec![(0, 0, b"3".to_vec())] });
-        assert!(prepare(db, 13, &[(13, false)], describe, decode).unwrap().is_none());
-        record(db, 14, Raw::Insert { table: "t".into(), new: vec![(0, 0, b"4".to_vec())] });
-        drop(prepare(db, 14, &[(14, true)], describe, decode));
-        record(db, 15, Raw::Insert { table: "t".into(), new: vec![(0, 0, b"5".to_vec())] });
-        prepare(db, 15, &[(15, true)], describe, decode).unwrap().unwrap().release();
+        record(db, 13, &t, Raw::Insert { new: vec![(0, 0, b"3".to_vec())] });
+        assert!(prepare(db, 13, &[(13, false)], false).unwrap().is_none());
+        record(db, 14, &t, Raw::Insert { new: vec![(0, 0, b"4".to_vec())] });
+        drop(prepare(db, 14, &[(14, true)], false));
+        record(db, 15, &t, Raw::Insert { new: vec![(0, 0, b"5".to_vec())] });
+        prepare(db, 15, &[(15, true)], false).unwrap().unwrap().release();
         assert_eq!(slot.pending(0, 10).unwrap().len(), 2);
         drop_slot(db, "order_test_slot").unwrap();
     }
@@ -1609,14 +1776,12 @@ mod tests {
         let (a, b) = (0xC0DE_0002u64, 0xC0DE_0003u64);
         let slot = create_slot("order_test_other_db", "test_decoding", a, "a", None, None).unwrap();
         let _b_slot = create_slot("order_test_other_db_b", "test_decoding", b, "b", None, None).unwrap();
-        let r = rel(true);
-        let describe = |_: &str| Some(r.clone());
-        let decode = |_: &str, image: &Image| Some(vec![Some(String::from_utf8(image[0].2.clone()).unwrap()), None]);
-        record(b, 21, Raw::Insert { table: "t".into(), new: vec![(0, 0, b"b".to_vec())] });
-        record(a, 22, Raw::Insert { table: "t".into(), new: vec![(0, 0, b"a".to_vec())] });
+        let t = Layout::of_text((*rel(true)).clone());
+        record(b, 21, &t, Raw::Insert { new: vec![(0, 0, b"b".to_vec())] });
+        record(a, 22, &t, Raw::Insert { new: vec![(0, 0, b"a".to_vec())] });
         // Database b's commit takes its place first and is slow.
-        let slow = prepare(b, 21, &[(21, true)], describe, decode).unwrap().unwrap();
-        prepare(a, 22, &[(22, true)], describe, decode).unwrap().unwrap().release();
+        let slow = prepare(b, 21, &[(21, true)], false).unwrap().unwrap();
+        prepare(a, 22, &[(22, true)], false).unwrap().unwrap().release();
         assert_eq!(slot.pending(0, 10).unwrap().len(), 1, "a's commit is streamed without waiting for b's");
         slow.release();
         drop_slot(a, "order_test_other_db").unwrap();

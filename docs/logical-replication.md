@@ -38,9 +38,10 @@ in the startup packet is accepted and not required.
 
 Every row a transaction stamps is recorded at the storage layer: an insert's
 new image, a delete's old one, an update's both (`core::cdc`). At commit the
-transaction's rows are decoded against the tables' schemas into text and
-given a position in commit order; each slot of the database queues the
-transaction, and a consumer reads it from there.
+transaction's rows are decoded into text, each by its table's columns and
+name as they were when the row was written, and given a position in commit
+order; each slot of the database queues the transaction, and a consumer
+reads it from there.
 
 Positions ("LSNs") number committed transactions. They start from the clock
 at process start, and past every position a durable slot has kept, so they
@@ -70,6 +71,10 @@ A durable slot is kept in the database's directory, `rdb_cdc/`:
   position while it is open, and its files go when it ends without a commit
   or, after a crash, at the next start. From 1 GB on the log says how large
   an open transaction's file has become.
+- `prepared-*.changes`: what a transaction ended with `PREPARE TRANSACTION`
+  changed, durable before `PREPARE TRANSACTION` answers. `COMMIT PREPARED`
+  gives it to the slots from there, also after a restart; the file goes once
+  the outcome is on disk, that of a `ROLLBACK PREPARED` too.
 
 A consumer is given a transaction once its commit is on disk, also under
 `synchronous_commit = off`.
@@ -140,7 +145,8 @@ before stamping it (an update already does). In a database that has a slot:
   (by key). `SET TRANSACTION SNAPSHOT '…'` (Debezium's table copy) is
   accepted and takes the transaction's own snapshot, with the same overlap.
 - `TRUNCATE` and schema changes are not streamed. A table's `Relation`
-  message is sent again when its columns change.
+  message is sent again when its columns or its name change, before the
+  first row that is so, also within one transaction.
 - Protocol version 1: no streaming of transactions in progress, no
   two-phase messages, no origin or type messages. Values are text.
 - No row filters, no column lists, no `FOR TABLES IN SCHEMA` (refused, not

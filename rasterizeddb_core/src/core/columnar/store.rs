@@ -2287,7 +2287,7 @@ async fn leave_out<S: StorageIO>(
                             old.push((f.write_order as u32, f.db_type.to_byte(), c));
                         }
                     }
-                    crate::core::cdc::record(db, tx, crate::core::cdc::Raw::Delete { table: table.schema.name.clone(), old });
+                    crate::core::cdc::record(db, tx, table.stream_layout(), crate::core::cdc::Raw::Delete { old });
                 }
                 continue;
             }
@@ -2391,7 +2391,7 @@ pub async fn append<S: StorageIO>(table: &Table<S>, groups: Vec<Encoded>, tx: u6
         let fields = group_fields(&table.schema.fields);
         for g in &groups {
             images(&g.bytes, &g.fields, &g.columns, g.rows, &fields, |_| true, |new| {
-                crate::core::cdc::record(db, tx, crate::core::cdc::Raw::Insert { table: table.schema.name.clone(), new });
+                crate::core::cdc::record(db, tx, table.stream_layout(), crate::core::cdc::Raw::Insert { new });
             })?;
         }
     }
@@ -2689,7 +2689,7 @@ async fn mark_rows<S: StorageIO>(
         for (g, hit, _) in hits {
             let bytes = read_group(&table.io_schema, g).await?;
             images(&bytes, &g.fields, &g.columns, g.rows, &fields, |i| hit[i], |old| {
-                crate::core::cdc::record(db, tx, crate::core::cdc::Raw::Delete { table: table.schema.name.clone(), old });
+                crate::core::cdc::record(db, tx, table.stream_layout(), crate::core::cdc::Raw::Delete { old });
             })?;
         }
     }
@@ -2844,7 +2844,7 @@ async fn drop_groups<S: StorageIO>(
             let bytes = read_group(&table.io_schema, g).await?;
             let there = |i: usize| !gone.as_ref().is_some_and(|bits| marks::bit(bits, i));
             images(&bytes, &g.fields, &g.columns, g.rows, &fields, there, |old| {
-                crate::core::cdc::record(db, tx, crate::core::cdc::Raw::Delete { table: table.schema.name.clone(), old });
+                crate::core::cdc::record(db, tx, table.stream_layout(), crate::core::cdc::Raw::Delete { old });
             })?;
         }
     }

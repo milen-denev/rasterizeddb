@@ -64,6 +64,66 @@ pub(super) async fn held_refusal(database: &Arc<Database>, state: &SessionState,
     None
 }
 
+/// The policies a load into a table began under. It writes its rows past
+/// them, which it may because none held its role then; its client may take
+/// its time, and one may hold it meanwhile. PostgreSQL makes that `ALTER
+/// TABLE` wait for the load; here the load is refused.
+pub(super) struct Unheld {
+    role: String,
+    probe: String,
+    refusal: String,
+    /// The generation of the permission rows it was last asked of.
+    seen: std::sync::atomic::AtomicU64,
+}
+
+impl Unheld {
+    /// `Err` with `message` where a policy of `table` holds the session's
+    /// role, as [`held_refusal`]; `None` where none can.
+    pub(super) async fn begin(database: &Arc<Database>, state: &SessionState, table: &str, message: &str) -> Result<Option<Unheld>, Refusal> {
+        // Before the rows are read: a change after that is seen by the next
+        // look.
+        let seen = privileges::settled_generation(database);
+        let probe = format!("INSERT INTO {} DEFAULT VALUES", views::quote_ident(table));
+        if let Some(refusal) = held_refusal(database, state, std::slice::from_ref(&probe), message).await {
+            return Err(refusal);
+        }
+        if !held_role(state) {
+            return Ok(None);
+        }
+        let refusal = format!("row-level security came to hold this role on \"{table}\" while its rows were written; none is kept");
+        let unheld = Unheld { role: state.principal.name.clone(), probe, refusal, seen: seen.into() };
+        Ok(match unheld.holds(database).await? {
+            false => Some(unheld),
+            // Committed, and not so for this transaction, which has turned
+            // it off itself; or it was committed this moment.
+            true if privileges::settled_generation(database) == seen => None,
+            true => return Err(("0A000", message.to_string())),
+        })
+    }
+
+    /// Whether what is committed now holds the role, whatever the
+    /// transaction's snapshot sees.
+    async fn holds(&self, database: &Arc<Database>) -> Result<bool, Refusal> {
+        let actor = policies::Actor { role: &self.role, superuser: false };
+        Ok(policies::context(database, &self.probe, &actor, None).await?.is_some())
+    }
+
+    /// Asked before rows are written, and once more after the last: those
+    /// written before a policy was there may stay.
+    pub(super) async fn still(&self, database: &Arc<Database>) -> Result<(), Refusal> {
+        use std::sync::atomic::Ordering;
+        let now = privileges::settled_generation(database);
+        if self.seen.load(Ordering::Relaxed) == now {
+            return Ok(());
+        }
+        if self.holds(database).await? {
+            return Err(("0A000", self.refusal.clone()));
+        }
+        self.seen.store(now, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
 /// Whether `stmt` works out what a table or an index keeps: an `ALTER TABLE …
 /// USING f(a)`, or an index, which may be over `f(a)`.
 pub(super) fn works_out_values(database: &Database, stmt: &str) -> bool {

@@ -1899,6 +1899,10 @@ the native protocol, and the MySQL and SQL Server front ends.
     FORCE ROW LEVEL SECURITY`, with PostgreSQL's combination rules.
   - Predicates go in before the scan, so indexes still serve them.
   - New rows are checked as stored, defaults filled.
+  - `COPY … FROM` into a table whose policies hold the role is refused
+    (0A000), as in PostgreSQL. A policy that comes to hold it while the rows
+    are being sent refuses the COPY too, and none of its rows is kept;
+    PostgreSQL's `ALTER TABLE` waits for the COPY instead.
   - `INSERT … ON CONFLICT` checks each proposed row by the `INSERT`
     policies, whether or not it conflicts, and by the `SELECT` ones when
     the clause names a key or a constraint. `DO UPDATE` holds the row there

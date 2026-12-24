@@ -171,7 +171,7 @@ impl<S: StorageIO> Table<S> {
         {
             for row in &batch.rows {
                 let new = crate::core::cdc::image_of_write(row);
-                crate::core::cdc::record(db, written_by, crate::core::cdc::Raw::Insert { table: self.schema.name.clone(), new });
+                crate::core::cdc::record(db, written_by, self.stream_layout(), crate::core::cdc::Raw::Insert { new });
             }
         }
 

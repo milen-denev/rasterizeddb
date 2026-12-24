@@ -1190,3 +1190,74 @@ async fn a_policy_held_for_a_views_owner_reads_an_invokers_view_as_the_reader() 
     .await;
 }
 
+
+/// Row security turned on, or a policy made to hold the role, while its COPY
+/// is still being sent: none of the COPY's rows is kept. One that holds
+/// others, or was turned on for another table, leaves it alone, as does the
+/// block's own `DISABLE`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_is_held_to_policies_that_come_while_it_is_sent() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (db, mut admin) = guarded().await;
+    let mut kinds = vec![""];
+    if cfg!(feature = "columnar") {
+        kinds.extend([" USING columnar", " USING column_only"]);
+    }
+    let mut n = 0;
+    for kind in kinds {
+        for (rows, meanwhile, kept) in [
+            (1, "ALTER TABLE {t} ENABLE ROW LEVEL SECURITY", false),
+            (3000, "ALTER TABLE {t} ENABLE ROW LEVEL SECURITY", false),
+            (3000, "ALTER TABLE secret ENABLE ROW LEVEL SECURITY", true),
+        ] {
+            n += 1;
+            let t = format!("loaded_{n}");
+            ok(&db, &mut admin, &format!("CREATE TABLE {t} (id INT, v INT){kind}")).await;
+            ok(&db, &mut admin, &format!("GRANT SELECT, INSERT ON {t} TO ra")).await;
+            let mut s = session(&db);
+            act_as(&mut s, Some("ra"));
+            let Session { state, server, client } = &mut s;
+            let sql = format!("COPY {t} FROM STDIN");
+            let run = Box::pin(execute_recorded(&db, state, server, &sql, &[], false, None));
+            let talk = async {
+                let part = |from: usize| (from..from + rows).map(|i| format!("{i}\t1\n")).collect::<String>().into_bytes();
+                // CopyInResponse: the COPY has begun.
+                assert_eq!(client.read_u8().await.unwrap(), b'G');
+                let len = client.read_i32().await.unwrap() as usize;
+                client.read_exact(&mut vec![0u8; len - 4]).await.unwrap();
+                for from in [0, rows] {
+                    let data = part(from);
+                    client.write_u8(b'd').await.unwrap();
+                    client.write_i32(data.len() as i32 + 4).await.unwrap();
+                    client.write_all(&data).await.unwrap();
+                    if from == 0 {
+                        ok(&db, &mut admin, &meanwhile.replace("{t}", &t)).await;
+                    }
+                }
+                client.write_u8(b'c').await.unwrap();
+                client.write_i32(4).await.unwrap();
+                loop {
+                    let kind = client.read_u8().await.unwrap();
+                    let len = client.read_i32().await.unwrap() as usize;
+                    let mut body = vec![0u8; len - 4];
+                    client.read_exact(&mut body).await.unwrap();
+                    match kind {
+                        b'C' => return Ok(()),
+                        b'E' => return Err(String::from_utf8_lossy(&body).to_string()),
+                        _ => {}
+                    }
+                }
+            };
+            let (ran, said) = tokio::join!(run, talk);
+            ran.unwrap();
+            let there = column(&db, &mut admin, &format!("SELECT count(*) FROM {t}")).await;
+            if kept {
+                assert_eq!((said, there), (Ok(()), vec![(2 * rows).to_string()]), "{kind}: {rows} rows, {meanwhile}");
+            } else {
+                let e = said.expect_err("the COPY went past the policies");
+                assert!(e.contains("0A000") && e.contains("row-level security"), "{e}");
+                assert_eq!(there, ["0"], "{kind}: {rows} rows, {meanwhile}");
+            }
+        }
+    }
+}

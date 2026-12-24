@@ -304,3 +304,195 @@ async fn a_block_larger_than_memory_reaches_a_durable_slot_whole() {
     drop(db);
     crate::core::wal::remove_for(&path);
 }
+
+/// A block that changes a table's schema after it wrote rows: each change is
+/// told by the table's columns and name as they were when it was made, held
+/// in memory and spilled, from memory and after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_is_told_by_the_schema_it_was_made_under() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&path).unwrap();
+    let spool_dir = std::path::Path::new(&path).join("rdb_cdc");
+    let db = open(&path).await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "SELECT pg_create_logical_replication_slot('cdc_layouts', 'test_decoding')").await;
+    let mut tables = vec![("plain", "plain", "")];
+    if cfg!(feature = "columnar") {
+        tables.extend([("mirrored", "mirrored", " USING columnar"), ("only_columns", "only_columns", " USING column_only")]);
+    }
+    tables.push(("parted", "parted_1", " PARTITION BY RANGE (id)"));
+    let mut expected: Vec<String> = Vec::new();
+    for spilled in [false, true] {
+        if spilled {
+            crate::core::cdc::set_spool_limits(db.id, 64 << 10, 1 << 30);
+        }
+        for (table, told, kind) in &tables {
+            ok(&db, &mut s, &format!("CREATE TABLE {table} (id INT, v INT, w INT){kind}")).await;
+            if table != told {
+                ok(&db, &mut s, &format!("CREATE TABLE {told} PARTITION OF {table} FOR VALUES FROM (0) TO (1000000)")).await;
+            }
+            let rows = if spilled { 1000 } else { 2 };
+            let mut row = |name: &str, columns: String| expected.push(format!("table public.{name}: INSERT: {columns}"));
+            ok(&db, &mut s, "BEGIN").await;
+            ok(&db, &mut s, &format!("INSERT INTO {table} SELECT g, g, 7 FROM generate_series(1, {rows}) g")).await;
+            for g in 1..=rows {
+                row(told, format!("id[integer]:{g} v[integer]:{g} w[integer]:7"));
+            }
+            if spilled {
+                let parts = std::fs::read_dir(&spool_dir).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "part"));
+                assert!(parts.count() > 0, "nothing was spilled, so nothing is shown");
+            }
+            ok(&db, &mut s, &format!("ALTER TABLE {table} DROP COLUMN w")).await;
+            ok(&db, &mut s, &format!("INSERT INTO {table} VALUES (5001, 1)")).await;
+            row(told, "id[integer]:5001 v[integer]:1".into());
+            // A column-only table refuses to rewrite its rows.
+            if !kind.contains("column_only") {
+                ok(&db, &mut s, &format!("ALTER TABLE {table} ALTER COLUMN v TYPE TEXT")).await;
+                ok(&db, &mut s, &format!("INSERT INTO {table} VALUES (5002, 'x')")).await;
+                row(told, "id[integer]:5002 v[text]:'x'".into());
+            }
+            if table == told {
+                ok(&db, &mut s, &format!("ALTER TABLE {table} RENAME TO {table}_new")).await;
+                ok(&db, &mut s, &format!("INSERT INTO {table}_new (id) VALUES (5003)")).await;
+                let v = if kind.contains("column_only") { "integer" } else { "text" };
+                row(&format!("{told}_new"), format!("id[integer]:5003 v[{v}]:null"));
+            }
+            ok(&db, &mut s, "COMMIT").await;
+            let last = if table == told { format!("{table}_new") } else { table.to_string() };
+            ok(&db, &mut s, &format!("DROP TABLE {last}")).await;
+        }
+    }
+    let sorted = |mut lines: Vec<String>| {
+        lines.sort();
+        lines
+    };
+    let peeked = ok(&db, &mut s, "SELECT * FROM pg_logical_slot_peek_changes('cdc_layouts', NULL, NULL)").await;
+    // The rows of one statement come in the order it took them.
+    let told = changes(&peeked);
+    let wrong = told.iter().zip(&expected).find(|(got, want)| got.split(':').next() != want.split(':').next());
+    assert_eq!((told.len(), wrong), (expected.len(), None));
+    assert_eq!(sorted(told), sorted(expected.clone()));
+    // `pgoutput` names a relation again where it is another than the last of
+    // its id: it is told of each layout before the first row of it.
+    let slot = crate::core::cdc::slot(db.id, "cdc_layouts").unwrap();
+    let first = slot.pending(0, 1).unwrap().remove(0);
+    let mut layouts: Vec<(String, Vec<(String, u32)>)> = Vec::new();
+    let mut read = first.read();
+    while let Some(block) = read.next_block().unwrap() {
+        for change in block.iter() {
+            let rel = change.rel();
+            let one = (rel.name.clone(), rel.columns.iter().map(|c| (c.name.clone(), c.type_oid)).collect());
+            if layouts.last() != Some(&one) {
+                layouts.push(one);
+            }
+        }
+    }
+    let columns = |list: &[(&str, u32)]| list.iter().map(|(n, t)| (n.to_string(), *t)).collect::<Vec<_>>();
+    assert_eq!(
+        layouts,
+        [
+            ("plain".to_string(), columns(&[("id", 23), ("v", 23), ("w", 23)])),
+            ("plain".to_string(), columns(&[("id", 23), ("v", 23)])),
+            ("plain".to_string(), columns(&[("id", 23), ("v", 25)])),
+            ("plain_new".to_string(), columns(&[("id", 23), ("v", 25)])),
+        ]
+    );
+    drop(read);
+    drop(first);
+    drop(slot);
+    drop(s);
+    drop(db);
+    crate::core::wal::remove_for(&path);
+
+    let db = open(&path).await;
+    let mut s = session(&db);
+    let again = ok(&db, &mut s, "SELECT * FROM pg_logical_slot_get_changes('cdc_layouts', NULL, NULL)").await;
+    assert_eq!(sorted(changes(&again)), sorted(expected), "after a restart");
+    ok(&db, &mut s, "SELECT pg_drop_replication_slot('cdc_layouts')").await;
+    drop(s);
+    drop(db);
+    crate::core::wal::remove_for(&path);
+}
+
+/// One key of a column-only table deleted and written again is told in that
+/// order, in one transaction and by two of which the second waits: a consumer
+/// that applies the changes one by one meets no key twice.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_written_again_is_told_after_its_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&path).unwrap();
+    let db = open(&path).await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE again (id INT PRIMARY KEY, v INT) USING column_only").await;
+    ok(&db, &mut s, "INSERT INTO again SELECT g, 0 FROM generate_series(1, 100) g").await;
+    ok(&db, &mut s, "SELECT pg_create_logical_replication_slot('cdc_again', 'test_decoding')").await;
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "DELETE FROM again WHERE id = 7").await;
+    ok(&db, &mut s, "INSERT INTO again VALUES (7, 1)").await;
+    ok(&db, &mut s, "DELETE FROM again WHERE id = 7").await;
+    ok(&db, &mut s, "INSERT INTO again VALUES (7, 2)").await;
+    ok(&db, &mut s, "COMMIT").await;
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "DELETE FROM again WHERE id = 7").await;
+    let second = tokio::spawn({
+        let db = db.clone();
+        async move {
+            let mut other = session(&db);
+            ok(&db, &mut other, "INSERT INTO again VALUES (7, 3)").await;
+        }
+    });
+    // Its row is noted for the stream before it waits for the key.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!second.is_finished(), "the second did not wait for the key");
+    ok(&db, &mut s, "COMMIT").await;
+    second.await.unwrap();
+    let told = changes(&ok(&db, &mut s, "SELECT * FROM pg_logical_slot_get_changes('cdc_again', NULL, NULL)").await);
+    let kinds: Vec<&str> = told.iter().map(|l| l.split(':').nth(1).unwrap().trim()).collect();
+    assert_eq!(kinds, ["DELETE", "INSERT", "DELETE", "INSERT", "DELETE", "INSERT"], "{told:?}");
+    let written: Vec<&String> = told.iter().filter(|l| l.contains("INSERT")).collect();
+    for (line, v) in written.iter().zip(1..) {
+        assert!(line.ends_with(&format!("id[integer]:7 v[integer]:{v}")), "{line}");
+    }
+    ok(&db, &mut s, "SELECT pg_drop_replication_slot('cdc_again')").await;
+    drop(s);
+    drop(db);
+    crate::core::wal::remove_for(&path);
+}
+
+/// A commit whose outcome is in the log syncs nothing for others before the
+/// slots are told: their outcomes stay where they wait. One that is not there
+/// yet, as a prepared transaction's, goes there first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn telling_a_slot_logs_an_outcome_only_where_it_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&path).unwrap();
+    let db = open(&path).await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE told (id INT)").await;
+    ok(&db, &mut s, "SELECT pg_create_logical_replication_slot('cdc_told', 'test_decoding')").await;
+    for logged in [true, false] {
+        let tx = db.transactions.begin();
+        let purpose = crate::core::rql::lexer_s1::recognize_query_purpose("INSERT INTO told (id) VALUES (1)").unwrap();
+        let out = crate::core::rql::executor::execute_in_txn(purpose, db.clone(), tx).await;
+        assert_ne!(out.first(), Some(&3), "{}", String::from_utf8_lossy(&out));
+        let mut family = db.commit_written_transaction(tx).unwrap();
+        if logged {
+            db.transactions.flush_deferred().unwrap();
+        }
+        // One that only read, whose outcome waits for the next that writes.
+        drop(db.commit_transaction(db.transactions.begin()));
+        assert!(db.transactions.dirty_outcome_bytes() > 0, "nothing waits, so nothing is shown");
+        db.tell_slots(&mut family, logged);
+        assert_eq!(db.transactions.dirty_outcome_bytes() > 0, logged);
+        db.release_owner(crate::core::mvcc::owner::LockOwner::block(tx).unwrap());
+    }
+    assert_eq!(changes(&ok(&db, &mut s, "SELECT * FROM pg_logical_slot_get_changes('cdc_told', NULL, NULL)").await).len(), 2);
+    ok(&db, &mut s, "SELECT pg_drop_replication_slot('cdc_told')").await;
+    drop(s);
+    drop(db);
+    crate::core::wal::remove_for(&path);
+}

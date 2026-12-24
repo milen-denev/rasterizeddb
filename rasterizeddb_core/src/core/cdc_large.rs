@@ -17,9 +17,14 @@
 //!   otherwise: its count of changes says [`FOLLOWS`], and they come after
 //!   it, with a [`FOOTER`] that tells how many and their checksum. 1.2.9
 //!   takes that for a record it cannot read and says so; it does not skip it.
+//!
+//! PREPARE TRANSACTION writes the same record, without a position, to
+//! `prepared-<root>.changes`, where it is until the outcome is durable. The
+//! commit copies it to a segment; [`clear`] leaves it.
 
-use std::collections::{BTreeSet, BinaryHeap};
+use std::borrow::Cow;
 use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -28,7 +33,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
-use crate::core::cdc::{Change, Image, Raw, RelationDesc};
+use crate::core::cdc::{Change, Image, Layout, Raw, RelationDesc};
 use crate::core::cdc_spool::{self, Head};
 use crate::core::pos_io::FileExt;
 
@@ -72,7 +77,7 @@ impl Part {
     }
 
     /// Writes `ops`, in order, and returns where they are.
-    fn write(&self, ops: &[(u64, Raw)]) -> io::Result<(u64, u64)> {
+    fn write(&self, ops: &[Op]) -> io::Result<(u64, u64)> {
         let mut held = self.file.lock();
         if held.is_none() {
             let file = OpenOptions::new().read(true).write(true).create_new(true).open(&self.path)?;
@@ -82,8 +87,8 @@ impl Part {
         let from = *end;
         let mut at = from;
         let mut block = Vec::with_capacity(BLOCK + (BLOCK >> 2));
-        for (seq, raw) in ops {
-            put_raw(&mut block, *seq, raw);
+        for op in ops {
+            put_op(&mut block, op);
             if block.len() >= BLOCK {
                 file.write_all_at(&block, at)?;
                 at += block.len() as u64;
@@ -101,31 +106,53 @@ impl Part {
     }
 }
 
+/// One change: its place among all, which of its transaction's layouts it
+/// was made in, and the row.
+struct Op {
+    seq: u64,
+    layout: u32,
+    raw: Raw,
+}
+
 /// What one transaction id has changed so far.
 #[derive(Default)]
 pub(crate) struct Changes {
-    ops: Vec<(u64, Raw)>,
+    ops: Vec<Op>,
     /// Of `ops`, about.
     bytes: usize,
     part: Option<Arc<Part>>,
     /// Where in `part` each spilled run is, in order within itself.
     runs: Vec<(u64, u64)>,
-    /// The tables of the spilled runs.
-    tables: BTreeSet<String>,
+    /// The tables it changed, each as it was then: one more where a table's
+    /// schema changed in between.
+    layouts: Vec<Arc<Layout>>,
+    /// Where in `layouts` each is, by its address, and the last one asked.
+    places: HashMap<usize, u32>,
+    last: u32,
     /// Why some of it is not here: the transaction cannot commit.
     failed: Option<String>,
 }
 
 impl Changes {
     /// Adds one, and says how much waits in memory.
-    pub(crate) fn push(&mut self, seq: u64, raw: Raw) -> usize {
+    pub(crate) fn push(&mut self, seq: u64, layout: &Arc<Layout>, raw: Raw) -> usize {
         // Nothing more is kept for a transaction that cannot commit.
         if self.failed.is_some() {
             return 0;
         }
         self.bytes += raw_bytes(&raw);
-        self.ops.push((seq, raw));
+        if !self.layouts.get(self.last as usize).is_some_and(|l| Arc::ptr_eq(l, layout)) {
+            self.last = *self.places.entry(Arc::as_ptr(layout) as usize).or_insert_with(|| {
+                self.layouts.push(layout.clone());
+                (self.layouts.len() - 1) as u32
+            });
+        }
+        self.ops.push(Op { seq, layout: self.last, raw });
         self.bytes
+    }
+
+    pub(crate) fn layouts(&self) -> &[Arc<Layout>] {
+        &self.layouts
     }
 
     pub(crate) fn bytes(&self) -> usize {
@@ -145,20 +172,10 @@ impl Changes {
     }
 
     /// Takes what waits in memory, and the file it goes to.
-    fn take(&mut self, dir: &Path, tx: u64) -> (Vec<(u64, Raw)>, Arc<Part>) {
-        for (_, raw) in &self.ops {
-            if !self.tables.contains(raw.table()) {
-                self.tables.insert(raw.table().to_string());
-            }
-        }
+    fn take(&mut self, dir: &Path, tx: u64) -> (Vec<Op>, Arc<Part>) {
         self.bytes = 0;
         let part = self.part.get_or_insert_with(|| Arc::new(Part::new(dir, tx))).clone();
         (std::mem::take(&mut self.ops), part)
-    }
-
-    /// What there is in memory, for a transaction that spilled nothing.
-    pub(crate) fn into_ops(self) -> Vec<(u64, Raw)> {
-        self.ops
     }
 }
 
@@ -172,7 +189,7 @@ pub(crate) fn spill(dir: &Path, tx: u64, with: impl Fn(&mut dyn FnMut(&mut Chang
     if ops.is_empty() {
         return;
     }
-    ops.sort_by_key(|(seq, _)| *seq);
+    ops.sort_by_key(|op| op.seq);
     match part.write(&ops) {
         Ok((from, to)) => {
             with(&mut |changes| changes.runs.push((from, to)));
@@ -212,16 +229,34 @@ pub(crate) fn clear(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The file a prepared transaction's changes wait in.
+pub(crate) fn kept_name(root: u64) -> String {
+    format!("prepared-{root}.changes")
+}
+
+/// Those there are, each with its transaction.
+pub(crate) fn kept_in(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
+    let mut kept = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let root = name.to_str().and_then(|n| n.strip_prefix("prepared-")?.strip_suffix(".changes")?.parse().ok());
+        if let Some(root) = root {
+            kept.push((root, entry.path()));
+        }
+    }
+    Ok(kept)
+}
+
 fn image_bytes(image: &Image) -> usize {
     24 + image.iter().map(|(_, _, b)| 48 + b.len()).sum::<usize>()
 }
 
 fn raw_bytes(raw: &Raw) -> usize {
-    64 + raw.table().len()
-        + match raw {
-            Raw::Insert { new: one, .. } | Raw::Delete { old: one, .. } => image_bytes(one),
-            Raw::Update { old, new, .. } => image_bytes(old) + image_bytes(new),
-        }
+    64 + match raw {
+        Raw::Insert { new: one } | Raw::Delete { old: one } => image_bytes(one),
+        Raw::Update { old, new } => image_bytes(old) + image_bytes(new),
+    }
 }
 
 fn put_image(b: &mut Vec<u8>, image: &Image) {
@@ -234,21 +269,19 @@ fn put_image(b: &mut Vec<u8>, image: &Image) {
     }
 }
 
-fn put_raw(b: &mut Vec<u8>, seq: u64, raw: &Raw) {
-    b.extend_from_slice(&seq.to_le_bytes());
-    let table = raw.table().as_bytes();
-    b.extend_from_slice(&(table.len() as u32).to_le_bytes());
-    b.extend_from_slice(table);
-    match raw {
-        Raw::Insert { new, .. } => {
+fn put_op(b: &mut Vec<u8>, op: &Op) {
+    b.extend_from_slice(&op.seq.to_le_bytes());
+    b.extend_from_slice(&op.layout.to_le_bytes());
+    match &op.raw {
+        Raw::Insert { new } => {
             b.push(b'I');
             put_image(b, new);
         }
-        Raw::Delete { old, .. } => {
+        Raw::Delete { old } => {
             b.push(b'D');
             put_image(b, old);
         }
-        Raw::Update { old, new, .. } => {
+        Raw::Update { old, new } => {
             b.push(b'U');
             put_image(b, old);
             put_image(b, new);
@@ -289,20 +322,19 @@ fn take_image(r: &mut impl Read) -> io::Result<Image> {
     Ok(image)
 }
 
-fn take_raw(r: &mut impl Read) -> io::Result<(u64, Raw)> {
+fn take_op(r: &mut impl Read) -> io::Result<Op> {
     let seq = u64::from_le_bytes(take_array(r)?);
-    let len = u32::from_le_bytes(take_array(r)?);
-    let table = String::from_utf8(take_bytes(r, u64::from(len))?).map_err(|_| damaged("a table's name"))?;
+    let layout = u32::from_le_bytes(take_array(r)?);
     let raw = match take_array::<1>(r)? {
-        [b'I'] => Raw::Insert { table, new: take_image(r)? },
-        [b'D'] => Raw::Delete { table, old: take_image(r)? },
+        [b'I'] => Raw::Insert { new: take_image(r)? },
+        [b'D'] => Raw::Delete { old: take_image(r)? },
         [b'U'] => {
             let old = take_image(r)?;
-            Raw::Update { table, old, new: take_image(r)? }
+            Raw::Update { old, new: take_image(r)? }
         }
         _ => return Err(damaged("a change of no known kind")),
     };
-    Ok((seq, raw))
+    Ok(Op { seq, layout, raw })
 }
 
 /// The bytes `at..end` of a file, read by position: the handle is shared.
@@ -336,85 +368,86 @@ impl Read for Span {
 }
 
 /// The changes of a transaction's ids in the order they were made.
-pub(crate) struct Merged {
-    runs: Vec<Run>,
+///
+/// It borrows them: they are all still there when the reading fails.
+pub(crate) struct Merged<'a> {
+    runs: Vec<Run<'a>>,
     /// Each run's next change by its place, the first one on top.
     heads: BinaryHeap<Reverse<(u64, usize)>>,
-    /// Kept so that the files stay until they are read.
-    _parts: Vec<Arc<Part>>,
 }
 
-struct Run {
-    next: Option<Raw>,
-    rest: Rest,
+/// A change as it is read: of which of the ids, in which of its layouts.
+pub(crate) struct Next<'a> {
+    pub(crate) of: usize,
+    pub(crate) layout: u32,
+    pub(crate) raw: Cow<'a, Raw>,
 }
 
-enum Rest {
+struct Run<'a> {
+    of: usize,
+    next: Option<Next<'a>>,
+    rest: Rest<'a>,
+}
+
+enum Rest<'a> {
     File(BufReader<Span>),
-    Memory(std::vec::IntoIter<(u64, Raw)>),
+    Memory(std::slice::Iter<'a, Op>),
 }
 
-impl Run {
+impl<'a> Run<'a> {
     /// Moves to the next change and returns its place.
     fn advance(&mut self) -> io::Result<Option<u64>> {
         let next = match &mut self.rest {
-            Rest::Memory(ops) => ops.next(),
+            Rest::Memory(ops) => ops.next().map(|op| (op.seq, op.layout, Cow::Borrowed(&op.raw))),
             Rest::File(r) => {
                 if r.buffer().is_empty() && r.get_ref().at >= r.get_ref().end {
                     None
                 } else {
-                    Some(take_raw(r)?)
+                    let op = take_op(r)?;
+                    Some((op.seq, op.layout, Cow::Owned(op.raw)))
                 }
             }
         };
-        let place = next.as_ref().map(|(seq, _)| *seq);
-        self.next = next.map(|(_, raw)| raw);
+        let place = next.as_ref().map(|(seq, _, _)| *seq);
+        self.next = next.map(|(_, layout, raw)| Next { of: self.of, layout, raw });
         Ok(place)
     }
 }
 
-impl Merged {
-    /// The tables of `all`, and its changes to be read.
-    pub(crate) fn of(all: Vec<Changes>) -> io::Result<(BTreeSet<String>, Merged)> {
-        let mut tables = BTreeSet::new();
+impl<'a> Merged<'a> {
+    pub(crate) fn of(all: &'a mut [Changes]) -> io::Result<Merged<'a>> {
+        for changes in all.iter_mut() {
+            changes.ops.sort_by_key(|op| op.seq);
+        }
+        let all: &'a [Changes] = all;
         let count: usize = all.iter().map(|c| c.runs.len()).sum();
         // Together about a spilled run's size, however many there are.
         let buffer = ((16 << 20) / count.max(1)).clamp(8 << 10, 64 << 10);
-        let mut merged = Merged { runs: Vec::with_capacity(count + all.len()), heads: BinaryHeap::new(), _parts: Vec::new() };
-        for mut changes in all {
-            tables.append(&mut changes.tables);
-            for (_, raw) in &changes.ops {
-                if !tables.contains(raw.table()) {
-                    tables.insert(raw.table().to_string());
+        let mut merged = Merged { runs: Vec::with_capacity(count + all.len()), heads: BinaryHeap::new() };
+        for (of, changes) in all.iter().enumerate() {
+            if let Some(file) = changes.part.as_ref().and_then(|part| part.file()) {
+                for (from, to) in &changes.runs {
+                    let span = Span::new(file.clone(), *from, *to);
+                    merged.runs.push(Run { of, next: None, rest: Rest::File(BufReader::with_capacity(buffer, span)) });
                 }
             }
-            if let Some(part) = changes.part.take() {
-                if let Some(file) = part.file() {
-                    for (from, to) in &changes.runs {
-                        let span = Span::new(file.clone(), *from, *to);
-                        merged.runs.push(Run { next: None, rest: Rest::File(BufReader::with_capacity(buffer, span)) });
-                    }
-                }
-                merged._parts.push(part);
-            }
-            changes.ops.sort_by_key(|(seq, _)| *seq);
-            merged.runs.push(Run { next: None, rest: Rest::Memory(changes.ops.into_iter()) });
+            merged.runs.push(Run { of, next: None, rest: Rest::Memory(changes.ops.iter()) });
         }
         for i in 0..merged.runs.len() {
             if let Some(seq) = merged.runs[i].advance()? {
                 merged.heads.push(Reverse((seq, i)));
             }
         }
-        Ok((tables, merged))
+        Ok(merged)
     }
 
-    pub(crate) fn next(&mut self) -> io::Result<Option<Raw>> {
+    pub(crate) fn next(&mut self) -> io::Result<Option<Next<'a>>> {
         let Some(Reverse((_, i))) = self.heads.pop() else { return Ok(None) };
-        let raw = self.runs[i].next.take();
+        let next = self.runs[i].next.take();
         if let Some(seq) = self.runs[i].advance()? {
             self.heads.push(Reverse((seq, i)));
         }
-        Ok(raw)
+        Ok(next)
     }
 }
 
@@ -481,10 +514,6 @@ impl Whole {
         self.head.root
     }
 
-    pub(crate) fn count(&self) -> u64 {
-        self.count
-    }
-
     /// Writes what is left and makes the changes durable.
     pub(crate) fn finish(&mut self) -> io::Result<()> {
         self.write_block()?;
@@ -502,6 +531,20 @@ impl Whole {
             self.file.write_all_at(&footer, self.at)?;
         }
         self.file.sync_data()
+    }
+
+    /// Finishes it without a position, under the name `path`, durably: the
+    /// changes of a prepared transaction.
+    pub(crate) fn keep(mut self, path: &Path) -> io::Result<Stored> {
+        self.finish()?;
+        let stored = self.seal(0)?;
+        std::fs::rename(&self.path, path)?;
+        self.adopted = true;
+        if let Err(e) = path.parent().map_or(Ok(()), cdc_spool::sync_dir) {
+            cdc_spool::delete(vec![path.to_path_buf()]);
+            return Err(e);
+        }
+        Ok(stored)
     }
 
     /// Gives it its position, durably, and says what a slot is handed.
@@ -574,6 +617,36 @@ impl Stored {
             return Err(damaged("a transaction's changes are not whole"));
         }
         Ok(Stored { file, start, end, count, rels: head.rels.clone(), before: (0, 0), crc })
+    }
+
+    /// Those [`Whole::keep`] left at `path` for transaction `root`. What is
+    /// damaged among them is found as they are read.
+    pub(crate) fn kept(path: &Path, root: u64) -> io::Result<Stored> {
+        let file = Arc::new(File::open(path)?);
+        let len = file.metadata()?.len();
+        let mut from = BufReader::new(Span::new(file.clone(), 0, len));
+        let end = 8 + u64::from(u32::from_le_bytes(take_array(&mut from)?));
+        let crc = u32::from_le_bytes(take_array(&mut from)?);
+        let head = Head::read(&mut from)?;
+        let start = 8 + head.encode().len() as u64;
+        if end > len || start > end || head.root != root {
+            return Err(damaged("it is not the transaction's"));
+        }
+        if head.count != FOLLOWS {
+            return Stored::in_record(file, &head, 8, start, end, crc);
+        }
+        if cdc_spool::checksum(&file, 8, end)? != crc {
+            return Err(damaged("what is said of the changes"));
+        }
+        Stored::following(file, &head, start)
+    }
+
+    pub(crate) fn count(&self) -> u64 {
+        self.count
+    }
+
+    pub(crate) fn rels(&self) -> &[Arc<RelationDesc>] {
+        &self.rels
     }
 
     /// Reads them from the first one on.
