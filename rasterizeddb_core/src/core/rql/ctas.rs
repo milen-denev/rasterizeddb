@@ -56,7 +56,13 @@ pub(crate) fn with_enum_columns(sql: &str, columns: impl FnOnce() -> Option<(usi
         table = table[word.len()..].trim_start();
     }
     let table = match find_keyword(table, "ON", 0) {
-        Some(on) if starts_with_keyword(table[on + 2..].trim_start(), "COMMIT") => &table[..on],
+        Some(on) if starts_with_keyword(table[on + 2..].trim_start(), "COMMIT") => {
+            // What was said before is after `ON COMMIT`, too.
+            if table[on..].split_ascii_whitespace().any(|word| word == ENUM_COLUMNS) {
+                return None;
+            }
+            &table[..on]
+        }
         _ => table,
     };
     if parse(&format!("CREATE {} AS SELECT 1", table.trim_end()))?.enum_columns.is_some() {
