@@ -49,7 +49,7 @@ pub(crate) fn asks_the_session(expression: &str) -> bool {
     use crate::core::sql_scan::contains_ignore_ascii_case as contains;
     const WORDS: &[&str] = &["current_user", "current_role", "session_user", "current_catalog"];
     const CALLS: &[&str] = &["current_database", "current_setting", "pg_backend_pid", "txid_current", "pg_current_xact_id"];
-    if !["current_", "user", "backend_pid"].iter().any(|part| contains(expression, part.as_bytes())) {
+    if !["current_", "user", "backend_pid", "txid_current"].iter().any(|part| contains(expression, part.as_bytes())) {
         return false;
     }
     // (`user` is a column's name in a query, as `session_values` reads it.)
