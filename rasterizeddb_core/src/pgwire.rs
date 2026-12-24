@@ -8127,6 +8127,9 @@ async fn describe_query_text(
     if let Some(text) = crate::core::rql::set_branches::values_as_selects(&catalog) {
         catalog = text;
     }
+    if let Some(text) = crate::core::rql::set_branches::opening_branches(&catalog) {
+        catalog = text;
+    }
     if let Some(text) = crate::core::rql::from_less_values::rewrite_in(database, &catalog) {
         catalog = text;
     }
@@ -13282,6 +13285,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     // `SELECT a FROM t UNION VALUES (6)`: the list as the SELECT it means
     // (`rql::set_branches::values_as_selects`).
     if let Some(text) = crate::core::rql::set_branches::values_as_selects(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `FROM ((SELECT … LIMIT 1) UNION …) x` (`rql::set_branches::opening_branches`).
+    if let Some(text) = crate::core::rql::set_branches::opening_branches(&stmt) {
         stmt = Cow::Owned(text);
     }
     // `INSERT INTO t (SELECT …)` and `CREATE TABLE t AS (SELECT …)`: the

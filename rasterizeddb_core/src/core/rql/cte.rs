@@ -4888,7 +4888,7 @@ async fn materialize_derived_inner(
     // `LATERAL` items last: each reads the items before it, which are
     // relations by now, and its keys join to them (`lateral`). Its body sits
     // in parentheses after `LATERAL`, where neither pass above looks.
-    if let Some(rewritten) = crate::core::rql::lateral::materialize(&current, database, temps, tx).await? {
+    if let Some(rewritten) = crate::core::rql::lateral::materialize_any(&current, database, temps, tx).await? {
         current = rewritten;
         found_any = true;
     }

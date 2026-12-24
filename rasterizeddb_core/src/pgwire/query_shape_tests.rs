@@ -4,6 +4,7 @@
 //! PostgreSQL 18's.
 
 use super::expression_shape_tests::{Answer, Refusal, answers, refusals};
+use super::correlated_subquery_tests::pg_rows;
 use super::owner_tests::{ok, session};
 use super::*;
 
@@ -15,7 +16,21 @@ async fn check(name: &str, setup: &[&str], cases: &[Answer], refused: &[Refusal]
     for sql in setup {
         ok(&db, &mut s, sql).await;
     }
-    answers(&db, &mut s, cases).await;
+    for case in cases {
+        // Without an ORDER BY the rows have no order of their own.
+        if case.0.contains("ORDER BY") {
+            answers(&db, &mut s, std::slice::from_ref(case)).await;
+            continue;
+        }
+        let sorted = |rows: Vec<String>| {
+            let mut rows = rows;
+            rows.sort();
+            rows.join(" / ")
+        };
+        let rows = pg_rows(&db, &mut s, case.0).await;
+        let got = rows.iter().map(|r| r.iter().map(|c| c.as_deref().unwrap_or("NULL")).collect::<Vec<_>>().join("|")).collect();
+        assert_eq!(sorted(got), sorted(case.1.split(" / ").map(str::to_string).collect()), "{}", case.0);
+    }
     refusals(&db, &mut s, refused).await;
 }
 
@@ -173,5 +188,53 @@ const MATCHES_OVER_ARRAYS_REFUSED: &[Refusal] = &[
 #[tokio::test(flavor = "multi_thread")]
 async fn matches_over_arrays() {
     check("matches_over_arrays", MATCHES_OVER_ARRAYS_SETUP, MATCHES_OVER_ARRAYS, MATCHES_OVER_ARRAYS_REFUSED).await;
+}
+
+/// LATERAL items: set operations and DISTINCT that read bare outer columns, DELETE ... USING, a RETURNING of every column.
+const LATERAL_ITEMS_IN_EVERY_FORM_SETUP: &[&str] = &[
+    "CREATE TABLE la (id int primary key, v int, k text)",
+    "CREATE TABLE lb (id int primary key, aid int, w int)",
+    "INSERT INTO la VALUES (1, 10, 'a'), (2, 20, 'b'), (3, NULL, 'c'), (4, 10, 'd')",
+    "INSERT INTO lb VALUES (1, 1, 5), (2, 1, 7), (3, 2, 9), (4, 3, 1)",
+];
+const LATERAL_ITEMS_IN_EVERY_FORM: &[Answer] = &[
+    ("SELECT la.id, l.v FROM la, LATERAL (SELECT DISTINCT v) l ORDER BY 1", "1|10 / 2|20 / 3|NULL / 4|10"),
+    ("SELECT la.id, l.v FROM la, LATERAL (SELECT DISTINCT la.v) l ORDER BY 1", "1|10 / 2|20 / 3|NULL / 4|10"),
+    ("SELECT la.id, l.* FROM la, LATERAL (SELECT DISTINCT v, k) l ORDER BY 1", "1|10|a / 2|20|b / 3|NULL|c / 4|10|d"),
+    ("SELECT la.id, l.v FROM la, LATERAL (SELECT ALL v) l ORDER BY 1", "1|10 / 2|20 / 3|NULL / 4|10"),
+    ("SELECT la.id, l.v FROM la, LATERAL (SELECT v) l ORDER BY 1", "1|10 / 2|20 / 3|NULL / 4|10"),
+    ("SELECT la.id, l.x FROM la, LATERAL (SELECT DISTINCT v + 1 AS x) l ORDER BY 1", "1|11 / 2|21 / 3|NULL / 4|11"),
+    ("SELECT la.id, l.w FROM la, LATERAL (SELECT DISTINCT w FROM lb WHERE aid = la.id) l ORDER BY 1, 2", "1|5 / 1|7 / 2|9 / 3|1"),
+    ("SELECT la.id, l.x FROM la, LATERAL (SELECT v AS x UNION ALL SELECT w FROM lb WHERE aid = la.id) l ORDER BY 1, 2", "1|5 / 1|7 / 1|10 / 2|9 / 2|20 / 3|1 / 3|NULL / 4|10"),
+    ("SELECT la.id, l.x FROM la, LATERAL (SELECT la.v AS x UNION ALL SELECT w FROM lb WHERE aid = la.id) l ORDER BY 1, 2", "1|5 / 1|7 / 1|10 / 2|9 / 2|20 / 3|1 / 3|NULL / 4|10"),
+    ("SELECT la.id, l.x FROM la, LATERAL (SELECT w AS x FROM lb WHERE aid = v / 10 UNION SELECT v) l ORDER BY 1, 2", "1|5 / 1|7 / 1|10 / 2|9 / 2|20 / 3|NULL / 4|5 / 4|7 / 4|10"),
+    ("SELECT la.id, l.x FROM la, LATERAL (SELECT v AS x UNION SELECT 10) l ORDER BY 1, 2", "1|10 / 2|10 / 2|20 / 3|10 / 3|NULL / 4|10"),
+    ("SELECT la.id, l.x FROM la, LATERAL (SELECT v AS x INTERSECT SELECT 10) l ORDER BY 1, 2", "1|10 / 4|10"),
+    ("SELECT la.id, l.x FROM la, LATERAL (SELECT 10 AS x EXCEPT SELECT v) l ORDER BY 1, 2", "2|10 / 3|10"),
+    ("SELECT la.id, l.x FROM la LEFT JOIN LATERAL (SELECT w AS x FROM lb WHERE k = 'a' UNION ALL SELECT v FROM lb WHERE lb.id = 1) l ON true ORDER BY 1, 2", "1|1 / 1|5 / 1|7 / 1|9 / 1|10 / 2|20 / 3|NULL / 4|10"),
+    ("SELECT la.id, l.x FROM la, LATERAL ((SELECT w AS x FROM lb WHERE aid = v / 10 ORDER BY w LIMIT 1) UNION ALL (SELECT v)) l ORDER BY 1, 2", "1|5 / 1|10 / 2|9 / 2|20 / 3|NULL / 4|5 / 4|10"),
+    ("SELECT la.id, l.v FROM la, LATERAL (VALUES (v), (v + 1)) l(v) ORDER BY 1, 2", "1|10 / 1|11 / 2|20 / 2|21 / 3|NULL / 3|NULL / 4|10 / 4|11"),
+    ("DELETE FROM la USING lb, LATERAL (SELECT lb.w + 1 AS x) l WHERE la.id = lb.aid AND l.x = 10 RETURNING la.id, l.x", "2|10"),
+    ("DELETE FROM la USING lb b, LATERAL (SELECT max(c.w) AS m FROM lb c WHERE c.aid = b.aid) l WHERE la.id = b.aid AND l.m = 7 RETURNING la.id", "1"),
+    ("DELETE FROM la USING lb b, LATERAL (SELECT b.w AS x) l WHERE la.id = b.aid AND l.x = 1", ""),
+    ("SELECT id FROM la ORDER BY 1", "4"),
+    ("DELETE FROM la USING lb b JOIN LATERAL (SELECT b.id + 3 AS x) l ON true WHERE la.id = l.x RETURNING la.id, b.id", "4|1"),
+    ("UPDATE la SET v = l.x FROM lb b, LATERAL (SELECT b.w + 1 AS x) l WHERE la.id = b.id RETURNING la.id, la.v", ""),
+    ("INSERT INTO la VALUES (1, 10, 'a'), (2, 20, 'b'), (3, NULL, 'c') ON CONFLICT (id) DO UPDATE SET v = excluded.v", ""),
+    ("UPDATE la SET v = 1 FROM lb b, LATERAL (SELECT b.w AS x) l WHERE la.id = b.aid AND b.id > 1 RETURNING *", "1|1|a|2|1|7|7 / 2|1|b|3|2|9|9 / 3|1|c|4|3|1|1"),
+    ("UPDATE la SET v = 2 FROM lb b, LATERAL (SELECT b.w AS x, 1 AS y) l WHERE la.id = b.aid AND b.id > 1 RETURNING la.id, l.*", "1|7|1 / 2|9|1 / 3|1|1"),
+    ("DELETE FROM la USING lb b, LATERAL (SELECT w AS x) l WHERE la.id = b.aid AND l.x = 9 RETURNING *", "2|2|b|3|2|9|9"),
+    ("SELECT x.id FROM ((SELECT id FROM lb ORDER BY id LIMIT 2) UNION ALL (SELECT w FROM lb ORDER BY w DESC LIMIT 1)) x ORDER BY 1", "1 / 2 / 9"),
+    ("WITH x AS ((SELECT id FROM lb ORDER BY id LIMIT 2) UNION ALL (SELECT w FROM lb ORDER BY w DESC LIMIT 1)) SELECT * FROM x ORDER BY 1", "1 / 2 / 9"),
+    ("SELECT id FROM lb WHERE id IN ((SELECT id FROM lb ORDER BY id LIMIT 2) UNION ALL (SELECT w FROM lb ORDER BY w DESC LIMIT 1)) ORDER BY 1", "1 / 2"),
+    ("SELECT id FROM lb WHERE id IN (SELECT aid UNION SELECT 4) ORDER BY 1", "1 / 4"),
+];
+const LATERAL_ITEMS_IN_EVERY_FORM_REFUSED: &[Refusal] = &[
+    ("DELETE FROM la USING lb b, LATERAL (SELECT nosuch AS x) l WHERE la.id = l.x", "42703", "column \"nosuch\" does not exist"),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lateral_items_in_every_form() {
+    check("lateral_items_in_every_form", LATERAL_ITEMS_IN_EVERY_FORM_SETUP, LATERAL_ITEMS_IN_EVERY_FORM, LATERAL_ITEMS_IN_EVERY_FORM_REFUSED).await;
 }
 

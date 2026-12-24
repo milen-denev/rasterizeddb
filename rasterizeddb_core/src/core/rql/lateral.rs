@@ -2003,6 +2003,83 @@ async fn star_as_columns(
     Ok(Some(out))
 }
 
+/// [`materialize`] for a write too: a `RETURNING` with a `*` reads its columns
+/// by name, or it would show the keys an item is joined on, and a `DELETE …
+/// USING` is read as the `FROM` list it has.
+pub(crate) async fn materialize_any(
+    sql: &str,
+    database: &Arc<Database>,
+    temps: &mut Vec<String>,
+    tx: TxId,
+) -> Result<Option<String>, String> {
+    let head = sql.trim_start();
+    let deletes = crate::core::sql_scan::starts_with_keyword(head, "DELETE");
+    if !(deletes || crate::core::sql_scan::starts_with_keyword(head, "UPDATE")) || find_keyword(sql, "LATERAL", 0).is_none() {
+        return materialize(sql, database, temps, tx).await;
+    }
+    let named = Box::pin(returning_by_name(sql, database)).await?;
+    let sql = named.as_deref().unwrap_or(sql);
+    if !deletes {
+        return Box::pin(materialize(sql, database, temps, tx)).await;
+    }
+    let Some(read) = using_as_from(sql) else { return Err("LATERAL outside a FROM list is not supported yet".to_string()) };
+    match Box::pin(materialize(&read, database, temps, tx)).await? {
+        Some(done) => match from_as_using(&done) {
+            Some(done) => Ok(Some(done)),
+            None => Err("a LATERAL item in this DELETE is not supported yet".to_string()),
+        },
+        None => Ok(None),
+    }
+}
+
+/// `DELETE FROM t USING a, b …` as `DELETE t FROM a, b …`, whose list the
+/// readers here find where an `UPDATE`'s is ([`from_as_using`] is the way
+/// back).
+fn using_as_from(sql: &str) -> Option<String> {
+    let from = find_keyword(sql, "FROM", 0)?;
+    let using = find_keyword(sql, "USING", from)?;
+    Some(format!("DELETE {} FROM{}", sql[from + "FROM".len()..using].trim(), &sql[using + "USING".len()..]))
+}
+
+fn from_as_using(sql: &str) -> Option<String> {
+    let from = find_keyword(sql, "FROM", 0)?;
+    Some(format!("DELETE FROM {} USING{}", sql["DELETE".len()..from].trim(), &sql[from + "FROM".len()..]))
+}
+
+/// The write `sql` with each `*` of its `RETURNING` that shows a `LATERAL`
+/// item as columns by name; `None` where it has none.
+async fn returning_by_name(sql: &str, database: &Arc<Database>) -> Result<Option<String>, String> {
+    let Some((body, list)) = crate::core::rql::lexer_ir::returning_split(sql) else { return Ok(None) };
+    if !list.contains('*') {
+        return Ok(None);
+    }
+    // The list as that of a query over what the write reads.
+    let Some(mut query) = crate::core::rql::executor::joined_returning_select(sql) else { return Ok(None) };
+    let Some(from) = find_keyword(&query, "FROM", 0) else { return Ok(None) };
+    if let Some((named, _)) = named_stars(&query, from, query.len()) {
+        query = named;
+    }
+    let mut at = 0;
+    while let Some(lateral) = find_keyword(&query, "LATERAL", at) {
+        let item = qualify_outer_columns(&query, &parse_item(&query, lateral)?, database).await?;
+        let every = every_outer_reference(&query, &item)?;
+        at = lateral + "LATERAL".len();
+        if every.is_empty() || !selects_star(&query, &item) {
+            continue;
+        }
+        let named = star_as_columns(&query, &item, &every, database).await?;
+        let moved = named.as_ref().map_or(0, |named| named.len() - query.len());
+        let shown = Item { start: item.start + moved, ..item };
+        query = named.unwrap_or(query);
+        if selects_star(&query, &shown) {
+            return Err(format!("RETURNING * over the LATERAL item {} is not supported yet; name the columns", shown.alias));
+        }
+        at += moved;
+    }
+    let Some(from) = find_keyword(&query, "FROM", 0) else { return Ok(None) };
+    Ok(Some(format!("{} RETURNING {}", body.trim_end(), query["SELECT".len()..from].trim())))
+}
+
 /// Whether the statement's select list shows every column with `*`: over a
 /// materialised item it would show the keys too.
 fn selects_star(sql: &str, item: &Item) -> bool {
