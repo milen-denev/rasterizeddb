@@ -179,6 +179,7 @@ async fn a_default_is_of_a_type_its_column_takes() {
         ("alter table d1 add column x int default true", "!42804 column \"x\" is of type integer but default expression is of type boolean"),
         ("alter table d1 add column x boolean default 0", "!42804 column \"x\" is of type boolean but default expression is of type integer"),
         ("alter table d1 add column x int default 3, add column y smallint default false", "!42804 column \"y\" is of type smallint but default expression is of type boolean"),
+        ("create temp table d1(a int default true)", "!42804 column \"a\" is of type integer but default expression is of type boolean"),
         ("alter table d1 add column a int", "!42701 column \"a\" of relation \"d1\" already exists"),
         ("alter table d1 add column if not exists a int default true", ""),
         ("alter table d1 add column if not exists a text", ""),

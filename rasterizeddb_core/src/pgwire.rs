@@ -18688,7 +18688,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         "RDB02", "RDB03", "57P03", "3F000", "0A000", "22003", "42501", "XX000", "55000", "XX001", "42601", "42704", "42P01",
         "42710", "22023", "22021", "42809", "42602", "58030", "22007", "22001", "25001", "08007", "25006",
         "53100", "3D000", "08P01", "21000", "22008", "22012", "22014", "22P02", "23502", "23503", "23505", "23514",
-        "25P01", "28000", "2BP01", "40001", "42702", "42703", "42803", "42804", "42883", "42939", "42P10", "42P17",
+        "25P01", "28000", "2BP01", "40001", "42701", "42702", "42703", "42803", "42804", "42883", "42939", "42P10", "42P17",
         "42P20", "53200", "53400", "54000", "54001", "55006", "57014", "23001",
     ] {
         if message.get(..code.len()).is_some_and(|head| head.eq_ignore_ascii_case(code))
@@ -27251,6 +27251,7 @@ mod sqlstate_tests {
             ),
             ("Table already exists", "42P07"),
             ("column 'x' already exists", "42701"),
+            ("42701: column \"a\" of relation \"t\" already exists", "42701"),
             ("constraint 'u' already exists on 'users'", "42710"),
             ("value 300 is out of range for type U8", "22003"),
             ("permission denied: CREATE ROLE requires superuser", "42501"),

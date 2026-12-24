@@ -25,7 +25,9 @@ pub(crate) fn refusal(database: &Database, sql: &str) -> Option<String> {
         return None;
     }
     let (table, definitions, adds) = declared(sql)?;
-    let there = super::catalog_model::column_types(database, &table);
+    // A temporary table may take the name of one that is not the session's own.
+    let hides = !adds && is_temporary(sql) && super::own_temporaries::real_name(&table).is_none();
+    let there = if hides { None } else { super::catalog_model::column_types(database, &table) };
     // (One that is there already, or is not there to add to, is answered for
     // that.)
     if adds != there.is_some() {
@@ -137,6 +139,12 @@ fn declared(sql: &str) -> Option<(String, Vec<String>, bool)> {
     Some((table, super::lexer_ct::split_definitions(&rest[1..close]), false))
 }
 
+/// Whether a `CREATE TABLE` makes a temporary one.
+fn is_temporary(sql: &str) -> bool {
+    let words = sql.split_whitespace().take_while(|w| !starts_with_keyword(w, "TABLE"));
+    words.skip(1).any(|w| w.eq_ignore_ascii_case("TEMP") || w.eq_ignore_ascii_case("TEMPORARY"))
+}
+
 /// The table a `CREATE TABLE` or an `ALTER TABLE` names, and what follows.
 fn table_of(sql: &str) -> Option<(String, &str)> {
     let at = super::join::find_keyword(sql, "TABLE", 0)? + "TABLE".len();
@@ -222,6 +230,8 @@ mod tests {
         assert_eq!(name_end("\"a b\" TYPE int"), Some(5));
         assert!(declared("CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1)").is_none());
         assert!(declared("CREATE TABLE t AS SELECT 1").is_none());
+        assert!(is_temporary("create local temporary table t (a int)") && is_temporary("CREATE TEMP TABLE t (a int)"));
+        assert!(!is_temporary("CREATE TABLE temp (temp int)"));
     }
 
     #[test]
