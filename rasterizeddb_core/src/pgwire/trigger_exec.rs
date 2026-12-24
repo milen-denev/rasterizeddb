@@ -5303,7 +5303,7 @@ fn compared(f: &crate::core::row::schema::SchemaField, value: &Option<String>) -
 /// `-0`): taken for this row, they were a second one. A column of a collation
 /// that takes other spellings for equal is compared by its bytes. `stored`
 /// are the table's fields, those that say its collations among them.
-fn row_match(
+pub(super) fn row_match(
     stored: &[crate::core::row::schema::SchemaField],
     fields: &[crate::core::row::schema::SchemaField],
     old: &Values,
