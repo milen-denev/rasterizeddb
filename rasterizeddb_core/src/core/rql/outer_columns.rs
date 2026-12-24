@@ -10,7 +10,7 @@
 //! name, the subquery's own first; this does the same with the schema.
 //!
 //! Only where the answer is certain. A query level whose columns are not all
-//! known (a function in `FROM`, a relation that does not exist, `*` over one
+//! known (a function not known here in `FROM`, no such relation, `*` over one
 //! of them) or a set operation is left as it is written, and so
 //! is a name two relations of one level have (PostgreSQL's 42702), a name in
 //! a keyword's place (`EXTRACT(year FROM …)`, `NULLS first`) and anything
@@ -80,7 +80,7 @@ pub(crate) fn qualify(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>
     }
     let lead = sql.len() - head.len();
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    let mut ctx = Ctx { sql, columns_of, edits: &mut edits, ctes: Vec::new(), within_stars: 0, functions: false };
+    let mut ctx = Ctx { sql, columns_of, edits: &mut edits, ctes: Vec::new(), within_stars: 0 };
     if with {
         ctx.with_statement(lead)?;
     } else if starts_word(head, "SELECT") {
@@ -115,7 +115,7 @@ pub(crate) fn qualify(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>
 /// read as the columns of its relations; `None` where they are not all known.
 pub(super) fn output_columns(sql: &str, start: usize, end: usize, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<Vec<String>> {
     let mut edits = Vec::new();
-    Ctx { sql, columns_of, edits: &mut edits, ctes: Vec::new(), within_stars: 0, functions: true }.output_of(start, end, &[])
+    Ctx { sql, columns_of, edits: &mut edits, ctes: Vec::new(), within_stars: 0 }.output_of(start, end, &[])
 }
 
 /// Each query of the `WITH` clause `sql` begins with, and its columns where
@@ -126,7 +126,7 @@ pub(super) fn with_columns(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<St
         return Vec::new();
     }
     let mut edits = Vec::new();
-    let mut ctx = Ctx { sql, columns_of, edits: &mut edits, ctes: Vec::new(), within_stars: 0, functions: true };
+    let mut ctx = Ctx { sql, columns_of, edits: &mut edits, ctes: Vec::new(), within_stars: 0 };
     match ctx.with_statement(sql.len() - head.len()) {
         Some(()) => ctx.ctes,
         None => Vec::new(),
@@ -392,8 +392,6 @@ struct Ctx<'a, 'e> {
     ctes: Vec<(String, Option<Vec<String>>)>,
     /// How many `*` are being read within each other ([`Ctx::output_of`]).
     within_stars: u8,
-    /// Whether the columns of the functions in a `FROM` list are asked for.
-    functions: bool,
 }
 
 /// `*` within `*` read this deep and no deeper: each level reads its query
@@ -494,7 +492,7 @@ impl Ctx<'_, '_> {
             if body_at < close && starts_word(&sql[body_at..close], "SELECT") {
                 self.query(body_at, close, &[], false);
                 columns = self.output_of(body_at, close, &[]);
-            } else if self.functions && starts_word(&sql[body_at..close], "VALUES") {
+            } else if starts_word(&sql[body_at..close], "VALUES") {
                 let row = past(body_at + "VALUES".len());
                 let end = matching_close(sql, row).filter(|_| sql[row..].starts_with('('));
                 columns = end.map(|end| (1..=split_top_level(&sql[row + 1..end], b',').len()).map(|n| format!("column{n}")).collect());
@@ -669,10 +667,6 @@ impl Ctx<'_, '_> {
             let rest = text["LATERAL".len()..].trim_start();
             text_at += text.len() - rest.len();
             text = rest;
-            if !text.starts_with('(') {
-                self.arguments(text, text_at, outers, before);
-                return None;
-            }
         }
         if starts_word(text, "ONLY") {
             let rest = text[4..].trim_start();
@@ -724,7 +718,7 @@ impl Ctx<'_, '_> {
             }
             if i == 0 || text[i..].trim_start().starts_with('(') {
                 self.arguments(text, text_at, outers, before);
-                if i == 0 || !self.functions {
+                if i == 0 {
                     return None;
                 }
                 let open = i + (text[i..].len() - text[i..].trim_start().len());
@@ -734,6 +728,10 @@ impl Ctx<'_, '_> {
                 }
                 let alias = alias_of(after).unwrap_or_else(|| text[..i].to_string());
                 return self.aliased(function_columns(text, open, &alias), after, &alias);
+            }
+            // `ROWS FROM (f(), …)`.
+            if starts_word(&text[i..], "FROM") {
+                return None;
             }
             let name = &text[..i];
             let last = name.rsplit('.').next().unwrap_or(name);
@@ -1153,12 +1151,26 @@ mod tests {
             run("SELECT name, (SELECT count(*) FROM ord o WHERE o.customer_id = id) FROM cu c").as_deref(),
             Some("SELECT name, (SELECT count(*) FROM ord o WHERE o.customer_id = c.id) FROM cu c")
         );
+        // Beside the rows of a function, whose own columns stay its.
+        assert_eq!(
+            run("SELECT id, (SELECT max(g + id) FROM generate_series(1, 3) g) FROM cu").as_deref(),
+            Some("SELECT id, (SELECT max(g + cu.id) FROM generate_series(1, 3) g) FROM cu")
+        );
+        assert_eq!(
+            run("SELECT (SELECT (ARRAY[id, 4])[e.name] FROM (SELECT 1 AS o) z CROSS JOIN LATERAL generate_series(1, cardinality(ARRAY[id, 4])) AS e(name) WHERE name > 0) FROM cu")
+                .as_deref(),
+            Some("SELECT (SELECT (ARRAY[cu.id, 4])[e.name] FROM (SELECT 1 AS o) z CROSS JOIN LATERAL generate_series(1, cardinality(ARRAY[cu.id, 4])) AS e(name) WHERE name > 0) FROM cu")
+        );
         // In a function's arguments, beside another item of the list.
         assert_eq!(
             run("SELECT (SELECT g FROM (SELECT 1 AS q) z, generate_series(CAST((id) AS int), q) g LIMIT 1) FROM cu").as_deref(),
             Some("SELECT (SELECT g FROM (SELECT 1 AS q) z, generate_series(CAST((cu.id) AS int), q) g LIMIT 1) FROM cu")
         );
         for kept in [
+            // What a function not known here gives may have the name.
+            "SELECT (SELECT max(id) FROM rows_of_mine(1)) FROM cu",
+            "SELECT (SELECT max(id) FROM unnest('{1}'::int[]) WITH ORDINALITY) FROM cu",
+            "SELECT (SELECT name FROM unnest('{1}'::int[]) name) FROM cu",
             "SELECT (SELECT g FROM (SELECT 1 AS q) z, make_interval(id => 1) g) FROM cu",
             "SELECT (SELECT g FROM (SELECT 1 AS q) z, make_interval(id := 1) g) FROM cu",
             "SELECT (SELECT x.id FROM (SELECT 1 AS q) z, json_table('[]'::jsonb, '$[*]' COLUMNS (id int PATH '$.id')) x) FROM cu",
@@ -1332,7 +1344,7 @@ mod tests {
             "SELECT 1 FROM nope WHERE EXISTS (SELECT 1 FROM ord WHERE customer_id = id)",
             "SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM (SELECT * FROM nope) s WHERE s.customer_id = id)",
             "WITH c AS (SELECT * FROM nope) SELECT 1 FROM c WHERE EXISTS (SELECT 1 FROM ord WHERE customer_id = id)",
-            "SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM generate_series(1, 3) g WHERE g = id)",
+            "SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM rows_of_mine(1, 3) g WHERE g = id)",
             // Qualified, called, typed, quoted, a keyword's place.
             "SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM ord WHERE ord.customer_id = cu.id)",
             "SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM item WHERE sku = 'id')",

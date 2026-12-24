@@ -128,6 +128,9 @@ async fn a_default_that_reads_a_column_is_refused() {
         ("ALTER TABLE q1 ADD v int DEFAULT 'zz'", "!22P02 invalid input syntax for type integer: \"zz\""),
         ("ALTER TABLE q1 ALTER id SET DEFAULT id", "!0A000 cannot use column reference in DEFAULT expression"),
         ("ALTER TABLE q1 ALTER id SET DEFAULT 'zz'", "!22P02 invalid input syntax for type integer: \"zz\""),
+        ("ALTER TABLE q1 ADD t text", ""),
+        ("ALTER TABLE q1 ALTER id SET DEFAULT t", "!0A000 cannot use column reference in DEFAULT expression"),
+        ("ALTER TABLE q1 ALTER id SET DEFAULT 'a'::text", "!42804 column \"id\" is of type integer but default expression is of type text"),
     ])
     .await;
 }
@@ -479,4 +482,52 @@ async fn a_named_oid_is_grouped_by() {
         ("select c, id from (select 'rt'::regclass as c, id from rt) q where c = 'rt'::regclass order by id", "rt|1 / rt|2"),
     ])
     .await;
+}
+
+/// A schema change is undone with its block wherever a comment, or more than
+/// one space, stands in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_schema_change_with_a_comment_is_undone_with_its_block() {
+    let changes = [
+        "-- n\nALTER TABLE co ALTER a SET DEFAULT 5",
+        "/* n */ ALTER TABLE co ADD COLUMN q int",
+        "ALTER /* n */ TABLE co ADD COLUMN q int, ADD COLUMN r int",
+        "ALTER TABLE co -- RENAME TO cx\n ADD COLUMN q text DEFAULT '-- /* n'",
+        "/* n */ ALTER TABLE co RENAME TO cn",
+        "-- n\nDROP TABLE co",
+        "DROP/* n */TABLE co",
+        "DROP TABLE /* n */ co",
+        "DROP  TABLE co",
+        "DO $$ BEGIN DROP\nTABLE co; END $$",
+        "/* n */ -- n\n CREATE TABLE cn (a int)",
+        "CREATE TABLE -- n\n cn (a int)",
+        "/* n */ CREATE INDEX co_i ON co (a)",
+        "DO $$ BEGIN EXECUTE 'ALTER /* n */ TABLE co ADD COLUMN q int'; END $$",
+        "DO $$ BEGIN DROP /* n */ TABLE co; END $$",
+    ];
+    let mut steps = vec![("CREATE TABLE co (a int)", ""), ("INSERT INTO co VALUES (1), (2)", "")];
+    for change in changes {
+        steps.extend([
+            ("BEGIN", ""),
+            (change, ""),
+            ("ROLLBACK", ""),
+            ("SELECT table_name, column_name, column_default FROM information_schema.columns WHERE table_name IN ('co', 'cn')", "co|a|NULL"),
+            ("SELECT count(*) FROM pg_indexes WHERE tablename = 'co'", "0"),
+            ("SELECT a FROM co ORDER BY a", "1 / 2"),
+        ]);
+    }
+    // One that no block may hold is given none.
+    steps.extend([
+        ("CREATE TABLE rp (id int PRIMARY KEY, v int) PARTITION BY HASH (id) PARTITIONS 4", ""),
+        ("-- n\nALTER TABLE rp MERGE PARTITIONS FOR (id = 1), FOR (id = 2)", ""),
+    ]);
+    // Kept as written where it is a value.
+    steps.extend([
+        ("/* n */ ALTER TABLE co -- n\n ADD COLUMN q text DEFAULT '-- /* n'", ""),
+        ("SELECT DISTINCT q FROM co", "-- /* n"),
+        ("ALTER TABLE co ALTER q DROP DEFAULT", ""),
+        ("/* n */ ALTER TABLE co ADD COLUMN z int, ALTER COLUMN q TYPE int USING q::int", "!22P02 invalid input syntax for type integer: \"-- /* n\""),
+        ("SELECT * FROM co ORDER BY a", "1|-- /* n / 2|-- /* n"),
+    ]);
+    in_order(&[""], &steps).await;
 }

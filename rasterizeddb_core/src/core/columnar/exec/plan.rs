@@ -119,6 +119,9 @@ pub struct FieldMeta {
     /// Declared `character varying`, which a `character(n)` is compared with
     /// in another way than with a `text`.
     pub varchar: bool,
+    /// The type of an array column's elements, by its code: `db` is the one
+    /// [`DbType::ARRAY`] for all of them.
+    pub element: Option<u8>,
 }
 
 impl FieldMeta {
@@ -339,6 +342,31 @@ impl Plan {
             Plan::Empty(shape) => shape.clone(),
             Plan::Union { inputs, .. } => inputs[0].shape(),
             Plan::Shared { plan, .. } => plan.shape(),
+        }
+    }
+
+    /// The type of the elements of its column `at`, where that is an array
+    /// column of a table shown as it is.
+    fn element(&self, at: usize) -> Option<u8> {
+        match self {
+            Plan::Scan { table, cols, .. } => table.fields[*cols.get(at)?].element,
+            Plan::Filter { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Distinct { input } => {
+                input.element(at)
+            }
+            Plan::Project { input, exprs } => match exprs.get(at)?.k {
+                K::Col(from) => input.element(from),
+                _ => None,
+            },
+            Plan::Exists { left, .. } => left.element(at),
+            Plan::Join { left, right, .. } => match left.shape().len() {
+                width if at < width => left.element(at),
+                width => right.element(at - width),
+            },
+            // (A function's value after the input's columns is none.)
+            Plan::Window { input, .. } => (at < input.shape().len()).then(|| input.element(at)).flatten(),
+            Plan::Union { inputs, .. } => inputs.first()?.element(at),
+            Plan::Shared { plan, .. } => plan.element(at),
+            Plan::Agg { .. } | Plan::One | Plan::Empty(_) => None,
         }
     }
 
@@ -858,6 +886,10 @@ impl<'a> Planner<'a> {
                 let (ls, rs) = (l.plan.shape(), r.plan.shape());
                 if ls.len() != rs.len() {
                     return Err("a set operation of different shapes".into());
+                }
+                // Which the row executor casts to one type, or refuses.
+                if (0..ls.len()).any(|i| matches!((l.plan.element(i), r.plan.element(i)), (Some(a), Some(b)) if a != b)) {
+                    return Err("a set operation of arrays of two types".into());
                 }
                 // (A `timestamptz` beside a `timestamp` or a date makes the
                 // column one, and the others are moved.)

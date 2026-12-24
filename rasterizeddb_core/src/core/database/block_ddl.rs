@@ -507,6 +507,8 @@ impl Database {
     /// [`Database::block_ddl_prepare`] would take on), for the warning about
     /// the DDL that does not.
     pub(crate) fn block_ddl_covers(&self, sql: &str) -> bool {
+        let plain = crate::core::sql_scan::plain_schema_change(sql);
+        let sql = plain.as_deref().unwrap_or(sql);
         // Folded, as `block_ddl_prepare` reads it.
         let folded = crate::core::sql_scan::fold_core_statement(sql);
         let sql = folded.as_ref();
@@ -530,6 +532,8 @@ impl Database {
     /// the statement is not one phase 1 makes transactional (it then runs as
     /// before); `Ok(true)` when it is, and the block must keep its lock.
     pub(crate) async fn block_ddl_prepare(&self, root: TxId, sql: &str) -> Result<bool, String> {
+        let plain = crate::core::sql_scan::plain_schema_change(sql);
+        let sql = plain.as_deref().unwrap_or(sql);
         // Folded as PostgreSQL folds a name (bare is lower case): an
         // unfolded `ALTER TABLE public.REALM_CLIENT …` (Liquibase writes
         // upper case, over pgjdbc's extended protocol) named no table here,
