@@ -25526,10 +25526,13 @@ async fn column_only_rows_break_key(
     Ok(Some(crate::core::rql::failing_row::duplicated(&key.name, table_name, all, &schema.generated, keyed, null, cell)))
 }
 
+/// The refusal of `key` over the rows of `table_name` as `tx` finds them now,
+/// those it wrote itself among them, where two hold one value.
 async fn existing_rows_break_unique(
     database: &Arc<Database>,
     table_name: &str,
     key: &crate::core::rql::unique_key::UniqueKey,
+    tx: TxId,
 ) -> Result<Option<String>, String> {
     let entry = database.table_for(table_name, owner(), TableMode::AccessExclusive).await?;
     let Some(table) = entry.as_ref().clone() else {
@@ -25602,7 +25605,15 @@ async fn existing_rows_break_unique(
     for holder in &holders {
         rows.extend(
             holder
-                .query_row("", &schema.to_vec(), empty.clone(), fetch.clone(), None, None)
+                .query_row_with_visibility(
+                    "",
+                    &schema.to_vec(),
+                    empty.clone(),
+                    fetch.clone(),
+                    None,
+                    None,
+                    holder.visibility_now_for(tx),
+                )
                 .await
                 .map_err(|e| {
                     format!(
@@ -29719,10 +29730,10 @@ async fn execute_alter_table_action(
                     let broken = if schema.special.is_column_only() {
                         Box::pin(column_only_rows_break_key(database, &plan.table_name, &schema, &key, tx)).await
                     } else {
-                        existing_rows_break_unique(database, &plan.table_name, &key).await
+                        existing_rows_break_unique(database, &plan.table_name, &key, tx).await
                     };
                     #[cfg(not(feature = "columnar"))]
-                    let broken = existing_rows_break_unique(database, &plan.table_name, &key).await;
+                    let broken = existing_rows_break_unique(database, &plan.table_name, &key, tx).await;
                     match broken {
                         Err(e) => return ddl_error(&e),
                         Ok(Some(conflict)) => {
