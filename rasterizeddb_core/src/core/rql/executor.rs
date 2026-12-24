@@ -14976,6 +14976,21 @@ mod per_row_error_tests {
     }
 
     /// What computes in a RETURNING list, and so may fail after the write.
+    /// A statement keeps one for each row it writes, however long the key.
+    #[test]
+    fn a_key_an_upsert_has_seen_takes_few_bytes() {
+        let key = |n: u32, text: &str| super::upsert_key_of(&[n.to_le_bytes().to_vec(), text.as_bytes().to_vec()]);
+        let long = "x".repeat(200);
+        let mut pieces = super::InsertPieces::default();
+        pieces.learn((0..1000).map(|n| key(n, &long)).collect());
+        assert_eq!(pieces.seen.len(), 1000);
+        assert!(pieces.seen_bytes < 50_000, "{}", pieces.seen_bytes);
+        assert!(pieces.seen.contains(&key(7, &long)));
+        assert!(!pieces.seen.contains(&key(1000, &long)));
+        // Where a part ends is a part of the key.
+        assert_ne!(super::upsert_key_of(&[b"ab".to_vec(), b"c".to_vec()]), super::upsert_key_of(&[b"a".to_vec(), b"bc".to_vec()]));
+    }
+
     #[test]
     fn returning_can_fail_reads_items_not_words() {
         use super::returning_can_fail as f;
@@ -15129,12 +15144,26 @@ tokio::task_local! {
 /// one of several, and its own. Apart, as one that is run again wrote nothing.
 #[derive(Default)]
 struct Upserted {
-    before: std::collections::HashSet<Vec<Vec<u8>>>,
-    now: std::collections::HashSet<Vec<Vec<u8>>>,
+    before: std::collections::HashSet<UpsertKey>,
+    now: std::collections::HashSet<UpsertKey>,
 }
 
+/// A key a row was written under, as a hash of its parts: a statement keeps
+/// one for each row it writes. Of 128 bits, by secrets of this process, so
+/// that no two keys anybody chooses are taken for one.
+type UpsertKey = u128;
+
+fn upsert_key_of(parts: &[Vec<u8>]) -> UpsertKey {
+    use std::hash::{BuildHasher, RandomState};
+    static SECRETS: std::sync::LazyLock<(RandomState, RandomState)> = std::sync::LazyLock::new(Default::default);
+    u128::from(SECRETS.0.hash_one(parts)) << 64 | u128::from(SECRETS.1.hash_one(parts))
+}
+
+/// What one takes in a set, with the room that grows ahead.
+const UPSERT_KEY_BYTES: u64 = 2 * (std::mem::size_of::<UpsertKey>() as u64 + 1);
+
 /// Records the key of a row the statement wrote ([`UPSERTED`]).
-fn note_upserted(key: Option<Vec<Vec<u8>>>) {
+fn note_upserted(key: Option<UpsertKey>) {
     if let Some(key) = key {
         let _ = UPSERTED.try_with(|written| written.borrow_mut().now.insert(key));
     }
@@ -15148,7 +15177,7 @@ fn upsert_key(
     table_name: &str,
     spec: &crate::core::rql::lexer_s1::ConflictUpdate,
     values: &[(String, String)],
-) -> Option<Vec<Vec<u8>>> {
+) -> Option<UpsertKey> {
     UPSERTED.try_with(|_| ()).ok()?;
     let columns = upsert_key_columns(schema, table_name, spec)?;
     let nulls_meet = crate::core::rql::unique_key::nulls_meet(schema, &columns);
@@ -15172,7 +15201,8 @@ fn upsert_key(
                 _ => part,
             })
         })
-        .collect()
+        .collect::<Option<Vec<Vec<u8>>>>()
+        .map(|parts| upsert_key_of(&parts))
 }
 
 /// Whether a proposed row has a NULL in `column`: as `written`, or for want
@@ -15254,9 +15284,9 @@ async fn upserted_key_after(
     spec: &crate::core::rql::lexer_s1::ConflictUpdate,
     statement: &str,
     predicates: &[String],
-    key: &Option<Vec<Vec<u8>>>,
+    key: &Option<UpsertKey>,
     tx: TxId,
-) -> Result<Option<Vec<Vec<u8>>>, String> {
+) -> Result<Option<UpsertKey>, String> {
     let Some(columns) = upsert_key_columns(schema, table_name, spec).filter(|_| key.is_some()) else { return Ok(None) };
     let assigned = crate::core::rql::lexer_ur::assignments_of_update(statement).unwrap_or_default();
     let defaulted: Vec<(String, String)> = assigned.iter().filter(|(_, value)| value.trim().eq_ignore_ascii_case("DEFAULT")).cloned().collect();
@@ -15283,7 +15313,7 @@ async fn upserted_key_after(
         });
     }
     if !columns.iter().zip(&computed).any(|(c, computed)| computed.is_some() || set(c).is_some()) {
-        return Ok(key.clone());
+        return Ok(*key);
     }
     let items: Vec<String> = columns
         .iter()
@@ -15297,7 +15327,7 @@ async fn upserted_key_after(
         .collect();
     let read = format!("SELECT {} FROM {} WHERE {}", items.join(", "), table_name, predicates.join(" AND "));
     let rows = run_subquery(&read, database, tx).await?;
-    let Some(row) = rows.first() else { return Ok(key.clone()) };
+    let Some(row) = rows.first() else { return Ok(*key) };
     let values: Vec<(String, String)> = columns
         .iter()
         .enumerate()
@@ -19272,7 +19302,7 @@ pub(crate) struct InsertPieces {
     tables: Vec<String>,
     /// The arbiter keys of the rows written so far, and about what they
     /// take: a second row with one of them is refused (21000).
-    seen: std::collections::HashSet<Vec<Vec<u8>>>,
+    seen: std::collections::HashSet<UpsertKey>,
     seen_bytes: u64,
     /// The defaults that are one value for the whole statement.
     kept_defaults: crate::core::rql::table_defaults::Kept,
@@ -19293,10 +19323,9 @@ impl InsertPieces {
         InsertPieces { tables, kept_defaults, ..Default::default() }
     }
 
-    /// Adds the keys of the rows a piece wrote. (A key's hash, its lists and
-    /// what the allocator adds.)
-    fn learn(&mut self, keys: std::collections::HashSet<Vec<Vec<u8>>>) {
-        self.seen_bytes += keys.iter().map(|key| 64 + key.iter().map(|part| part.len() as u64 + 48).sum::<u64>()).sum::<u64>();
+    /// Adds the keys of the rows a piece wrote.
+    fn learn(&mut self, keys: std::collections::HashSet<UpsertKey>) {
+        self.seen_bytes += keys.len() as u64 * UPSERT_KEY_BYTES;
         if self.seen.is_empty() {
             self.seen = keys;
         } else {
