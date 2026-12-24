@@ -62,6 +62,7 @@ use crate::core::database::Database;
 use crate::core::database::relation::Relation;
 use crate::core::db_type::DbType;
 use crate::core::rql::catalog_model::{self, Model, Rel};
+use crate::core::rql::collation::{self, Strength};
 
 use super::SessionState;
 
@@ -512,6 +513,9 @@ pub(super) struct DumpModel {
     attached: HashMap<i64, (i64, String)>,
     /// A settling table's rule as an option of its `CREATE TABLE`, by oid.
     settling: HashMap<i64, Vec<String>>,
+    /// The collation of the engine's own a column was declared with, by its
+    /// table's oid and its name.
+    engine_collations: HashMap<(i64, String), &'static EngineCollation>,
     /// The database's name.
     database: String,
     /// What this database holds that a dump from here leaves out: its
@@ -519,7 +523,49 @@ pub(super) struct DumpModel {
     not_dumped: Vec<String>,
 }
 
+/// A collation the engine has and no client made (`rql::collation`). It is
+/// listed under `pg_catalog`, so that a dump names it and does not make it.
+#[derive(Debug, PartialEq)]
+struct EngineCollation {
+    strength: Strength,
+    name: &'static str,
+    locale: &'static str,
+}
+
+static ENGINE_COLLATIONS: [EngineCollation; 3] = [
+    EngineCollation { strength: Strength::CaseInsensitive, name: collation::CI_NAME, locale: "und-u-ks-level2" },
+    EngineCollation { strength: Strength::CaseAccentInsensitive, name: collation::CIA_NAME, locale: "und-u-ks-level1" },
+    EngineCollation { strength: Strength::GuidOrder, name: collation::GUID_NAME, locale: collation::GUID_NAME },
+];
+
+impl EngineCollation {
+    fn oid(&self) -> i64 {
+        catalog_model::collation_oid(self.name)
+    }
+}
+
+/// The columns of `model`'s tables under a collation of the engine's own.
+fn engine_collations(database: &Database, model: &Model) -> HashMap<(i64, String), &'static EngineCollation> {
+    let mut found = HashMap::new();
+    for rel in model.rels.iter().filter(|r| matches!(r.kind, "r" | "p")) {
+        let Some(view) = database.schema_view(&rel.name) else { continue };
+        for field in view.schema().fields.iter().filter(|f| !f.is_deleted) {
+            if let Some((column, strength)) = collation::companion_of(&field.name)
+                && let Some(of) = ENGINE_COLLATIONS.iter().find(|c| c.strength == strength)
+            {
+                found.insert((rel.oid, column.to_ascii_lowercase()), of);
+            }
+        }
+    }
+    found
+}
+
 impl DumpModel {
+    /// Those of the engine's own collations that a column has.
+    fn used_engine_collations(&self) -> impl Iterator<Item = &'static EngineCollation> + '_ {
+        ENGINE_COLLATIONS.iter().filter(|c| self.engine_collations.values().any(|used| used == c))
+    }
+
     fn rel(&self, oid: i64) -> Option<&Rel> {
         self.model.rels.iter().find(|r| r.oid == oid)
     }
@@ -666,7 +712,8 @@ async fn build(database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxI
             not_dumped.push(format!("GRANT {} ON {} TO {}", a.privilege, a.relation, a.grantee));
         }
     }
-    Ok(DumpModel { model, sequences, views: view_map, partitions, parents, attached, settling, database: database.name.clone(), not_dumped })
+    let engine_collations = engine_collations(database, &model);
+    Ok(DumpModel { model, sequences, views: view_map, partitions, parents, attached, settling, engine_collations, database: database.name.clone(), not_dumped })
 }
 
 /// The model this session's transaction sees, built once per transaction:
@@ -1607,9 +1654,29 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                     ("collencoding", s(-1)),
                 ]);
             }
+            for c in dm.used_engine_collations() {
+                rows.push(vec![
+                    ("tableoid", s(PG_COLLATION)),
+                    ("oid", s(c.oid())),
+                    ("collname", s(c.name)),
+                    ("collnamespace", s(catalog_model::NS_CATALOG)),
+                    ("collowner", s(catalog_model::BOOTSTRAP_ROLE)),
+                    ("collencoding", s(-1)),
+                ]);
+            }
         }
         Kind::Collation(oid) => {
-            if let Some(c) = dm.model.types.collations.iter().find(|c| catalog_model::collation_oid(&c.name) == *oid) {
+            if let Some(c) = dm.used_engine_collations().find(|c| c.oid() == *oid) {
+                rows.push(vec![
+                    ("collprovider", s("i")),
+                    ("collversion", None),
+                    ("collisdeterministic", flag(c.strength == Strength::GuidOrder)),
+                    ("colllocale", s(c.locale)),
+                    ("collicurules", None),
+                    ("collcollate", None),
+                    ("collctype", None),
+                ]);
+            } else if let Some(c) = dm.model.types.collations.iter().find(|c| catalog_model::collation_oid(&c.name) == *oid) {
                 let of = |provided: bool| provided.then(|| c.dumped_locale().to_string());
                 rows.push(vec![
                     ("collprovider", s(c.provider)),
@@ -1645,7 +1712,12 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                         ("attoptions", s("")),
                         ("attversion", None),
                         // 0 for the type's own; one a client made by its oid.
-                        ("attcollation", s(if own_collations.contains(&c.collation) { c.collation } else { 0 })),
+                        // (`citext` is text under one of the engine's own.)
+                        ("attcollation", s(if own_collations.contains(&c.collation) {
+                            c.collation
+                        } else {
+                            dm.engine_collations.get(&(rel.oid, c.name.to_ascii_lowercase())).map_or(0, |of| of.oid())
+                        })),
                         ("attfdwoptions", s("")),
                         // `pg_dump` before 18 reads NOT NULL here; 18 off
                         // `notnull_name`.

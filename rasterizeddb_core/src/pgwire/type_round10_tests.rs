@@ -272,3 +272,28 @@ async fn a_null_that_is_refused_tells_its_row() {
         assert!(told.contains("null value in column \"a\" of relation \"n"), "{sql}: {told}");
     }
 }
+
+/// A column under a collation of the engine's own is dumped with it, by a name
+/// in `pg_catalog`, which a dump does not make: restored, it was another column.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_built_in_collation_is_dumped() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE cd (a text COLLATE case_insensitive, b varchar(5) COLLATE rdb_ci_ai, c text, d citext)").await;
+    let one = |rows: Vec<Vec<Option<String>>>| rows[0][0].clone().unwrap();
+    let table = one(ok(&db, &mut s, "SELECT oid FROM pg_class WHERE relname = 'cd'").await);
+    ok(&db, &mut s, "SET synchronize_seqscans TO off").await;
+    let some = |v: &str| Some(v.to_string());
+    let listed = ok(&db, &mut s, "SELECT tableoid, oid, collname, collnamespace, collowner, collencoding FROM pg_collation").await;
+    let named = |oid: &Option<String>| listed.iter().find(|r| r[1] == *oid).map(|r| (r[2].clone(), r[3].clone()));
+    let columns = format!(
+        "SELECT a.attrelid, a.attname, CASE WHEN a.attcollation <> t.typcollation THEN a.attcollation ELSE 0 END AS attcollation FROM \
+         unnest('{{{table}}}'::pg_catalog.oid[]) AS src(tbloid) JOIN pg_catalog.pg_attribute a ON (src.tbloid = a.attrelid) LEFT JOIN \
+         pg_catalog.pg_type t ON (a.atttypid = t.oid) WHERE a.attnum > 0::pg_catalog.int2 ORDER BY a.attrelid, a.attnum"
+    );
+    let columns = ok(&db, &mut s, &columns).await;
+    let ci = Some((some("rdb_ci"), some("11")));
+    let of: Vec<_> = columns.iter().map(|r| named(&r[2])).collect();
+    assert_eq!(of, [ci.clone(), Some((some("rdb_ci_ai"), some("11"))), None, ci]);
+    assert_eq!(columns[2][2], some("0"));
+}
