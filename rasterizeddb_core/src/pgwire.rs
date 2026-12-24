@@ -8456,6 +8456,14 @@ async fn describe_query_text(
     let mut expanded_views;
     let stmt = match crate::core::rql::views::expand(database, stmt, None, Default::default()).await {
         Ok(Some(text)) => {
+            // One run for each row of the view's query, as its rows.
+            let text = if crate::core::rql::functions::may_call_for_rows(database, &text) {
+                let moved = Box::pin(crate::core::rql::functions::set_calls(database, &text, None)).await;
+                let text = moved.ok().flatten().unwrap_or(text);
+                crate::core::rql::functions::described_calls(database, &text).await.unwrap_or(text)
+            } else {
+                text
+            };
             // A function a view's query calls, as the execute path puts it in.
             expanded_views = match crate::core::rql::functions::inline_calls(database, &text, None, None, false).await {
                 Ok(Some(inlined)) => inlined,
@@ -15634,6 +15642,7 @@ where
         return Box::pin(view_locks::run(database, state, stream, stmt, reader, result_formats, omit_description)).await;
     }
     let expanded_views;
+    let _kept_view_rows;
     let mut stores_read = false;
     let stmt = if database.has_table(crate::core::rql::views::VIEW_TABLE) {
         let session = crate::core::rql::view_marks::Who {
@@ -15663,6 +15672,31 @@ where
                 {
                     return fail_statement(state, stream, "0A000", message).await;
                 }
+                // One in PL/pgSQL that gives rows for each row of the view's
+                // query: run for each, as the statement's own were. What it
+                // is beside is read as the session, so for one that may read
+                // all; another role's is refused below, as it was.
+                let text = if reader.is_none() && crate::core::rql::functions::may_call_for_rows(database, &text) {
+                    let text = match rewrite_statement_text(database, &text) {
+                        Ok(again) => again.into_owned(),
+                        Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+                    };
+                    let text = match Box::pin(crate::core::rql::functions::set_calls(database, &text, state.current_tx())).await {
+                        Ok(moved) => moved.unwrap_or(text),
+                        Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+                    };
+                    match Box::pin(trigger_exec::run_by_row(database, state, &text)).await? {
+                        Ok(None) => text,
+                        Ok(Some((with_rows, rows))) => {
+                            crate::core::rql::statement_snapshot::rewind(snapshots_before);
+                            _kept_view_rows = rows;
+                            with_rows
+                        }
+                        Err((code, message)) => return fail_statement(state, stream, &code, &message).await,
+                    }
+                } else {
+                    text
+                };
                 // A function a view's query calls is put in here: the view's
                 // text is new to this statement, and its calls were not there
                 // when the statement's own were put in. EXECUTE is asked of
