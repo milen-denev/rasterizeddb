@@ -102,7 +102,42 @@ static REGISTRY: parking_lot::Mutex<Option<HashMap<Key, Weak<InPlaceSeq>>>> =
 /// The count of the file at `path`, which exists: for a provider, once it
 /// has the file open.
 pub fn for_path(path: &str) -> Arc<InPlaceSeq> {
+    // A new file may have the identity of a deleted one.
+    if !UNACCOUNTED.lock().is_empty() {
+        _ = unaccounted(path);
+    }
     shared(key_of(std::fs::metadata(path), path))
+}
+
+/// Stretches of files, as (start, length), that hold bytes nothing accounts
+/// for (`StorageIO::unaccounted`). For the life of the process, not of a
+/// handle: an idle partition's file is closed and opened again.
+static UNACCOUNTED: parking_lot::Mutex<Vec<(Key, u64, u64)>> = parking_lot::Mutex::new(Vec::new());
+
+/// Notes `len` bytes at `start` of the file at `path` that nothing accounts for.
+#[cold]
+pub fn note_unaccounted(path: &str, start: u64, len: u64) {
+    let key = key_of(std::fs::metadata(path), path);
+    UNACCOUNTED.lock().push((key, start, len));
+}
+
+/// What [`note_unaccounted`] was told of the file at `path`. What the file no
+/// longer reaches is forgotten.
+pub fn unaccounted(path: &str) -> Vec<(u64, u64)> {
+    let mut noted = UNACCOUNTED.lock();
+    if noted.is_empty() {
+        return Vec::new();
+    }
+    let metadata = std::fs::metadata(path);
+    let end = metadata.as_ref().map_or(u64::MAX, |m| m.len());
+    let key = key_of(metadata, path);
+    noted.retain_mut(|(of, start, len)| {
+        if *of == key {
+            *len = (*len).min(end.saturating_sub(*start));
+        }
+        *len > 0
+    });
+    noted.iter().filter(|(of, ..)| *of == key).map(|&(_, start, len)| (start, len)).collect()
 }
 
 /// The count of the open file `file` (at `path`, for the fallback).
@@ -258,6 +293,36 @@ mod tests {
         let c = for_path(&format!("{}/c", dir.path().display()));
         assert!(Arc::ptr_eq(&a, &b), "two names of one file got two counts");
         assert!(!Arc::ptr_eq(&a, &c));
+    }
+
+    /// Noted bytes stay noted while nobody has the file open, for as long as
+    /// the file reaches them; another file has none.
+    ///
+    /// Mutation: `for_path` not looking leaves the last file with bytes it
+    /// never had.
+    #[test]
+    fn unaccounted_bytes_are_noted_until_they_are_cut_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| format!("{}/{name}", dir.path().display());
+        let resize = |name: &str, len: u64| {
+            let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(path(name));
+            file.unwrap().set_len(len).unwrap();
+        };
+        resize("a", 300);
+        resize("b", 300);
+        drop(for_path(&path("a")));
+        note_unaccounted(&path("a"), 100, 50);
+        note_unaccounted(&path("a"), 200, 50);
+        drop(for_path(&path("a")));
+        assert_eq!(unaccounted(&path("a")), [(100, 50), (200, 50)]);
+        assert!(unaccounted(&path("b")).is_empty());
+        resize("a", 120);
+        assert_eq!(unaccounted(&path("a")), [(100, 20)]);
+        // As a new file under the same identity: opened empty, then filled.
+        resize("a", 0);
+        drop(for_path(&path("a")));
+        resize("a", 300);
+        assert!(unaccounted(&path("a")).is_empty());
     }
 
     /// A read overlapping a write is done again; one before or after it

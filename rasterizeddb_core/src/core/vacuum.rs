@@ -2746,6 +2746,14 @@ pub async fn run_once<S: StorageIO>(
         }
         Vec::new()
     });
+    // Bytes nothing accounts for look like a gap, and are kept.
+    let candidates = match io_rows.unaccounted() {
+        kept if kept.is_empty() => candidates,
+        kept => {
+            let kept: Vec<Extent> = kept.into_iter().map(|(start, len)| Extent { start, len }).collect();
+            subtract_ranges(candidates, &kept)
+        }
+    };
     let dead_bytes: u64 = candidates.iter().map(|e| e.len).sum();
 
     let mut report = VacuumReport {

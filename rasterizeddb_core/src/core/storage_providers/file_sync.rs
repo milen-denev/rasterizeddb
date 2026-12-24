@@ -366,6 +366,8 @@ impl LocalStorageProvider {
             let file = self.files.main.get()?;
             self.inplace.shorten(len, || file.set_len(len))?;
             self.file_len.store(len, Ordering::Release);
+            // Before the file grows again: what was cut off is not kept.
+            _ = super::inplace_seq::unaccounted(&self.file_str);
 
             // `inplace_end` is a high-water claim about where in-place writes
             // have reached, and `commit_durable` raises `file_len` to it.
@@ -1900,7 +1902,9 @@ impl LocalStorageProvider {
 
     /// Raises the length of a rows file to where the file really ends, so that
     /// the bytes past it stay as they are and the next append is recorded
-    /// where it lands. `false`, and nothing changed, for any other file: a
+    /// where it lands. They are noted (`StorageIO::unaccounted`): no room is
+    /// handed out there and the table is not compacted until a restart.
+    /// `false`, and nothing changed, for any other file: a
     /// pointer file or a sidecar is read by the length of its records, and a
     /// log by what follows what, so neither may have a stretch of unknown
     /// bytes in it. Nor with bytes staged, which are read at the length as it
@@ -1922,11 +1926,14 @@ impl LocalStorageProvider {
             return false;
         }
         error!(
-            "{} is {disk} bytes long where {at} are accounted for. The {} bytes past that are left as they are, and rows \
-             are added after them. Check the data directory (docs/checking-a-data-directory.md)",
+            "{} is {disk} bytes long where {at} are accounted for. The {} bytes past that are kept until the server is \
+             restarted, rows are added after them, and the table is not compacted. Check the data directory before a \
+             restart (docs/checking-a-data-directory.md)",
             self.file_str,
             disk - at
         );
+        // Before the length: no sweep may take them for free room.
+        super::inplace_seq::note_unaccounted(&self.file_str, at, disk - at);
         self.file_len.fetch_max(disk, Ordering::AcqRel);
         true
     }
@@ -2988,6 +2995,10 @@ impl StorageIO for LocalStorageProvider {
         Some(unsafe { super::traits::BorrowedBytes::new(map, ptr, len) }.with_seq(self.inplace.clone()))
     }
 
+    fn unaccounted(&self) -> Vec<(u64, u64)> {
+        super::inplace_seq::unaccounted(&self.file_str)
+    }
+
     async fn get_len(&self) -> u64 {
         // Logical length = main persisted on disk + staged temp
         // Re-read filesystem metadata to avoid stale length on freshly opened handles.
@@ -3997,6 +4008,7 @@ mod test {
         let on_disk = std::fs::read(at("t.db")).unwrap();
         assert_eq!((&on_disk[100..120], &on_disk[120..]), ([7u8; 20].as_slice(), b"aaabbb".as_slice()));
         assert_eq!(rows.get_len().await, 126);
+        assert_eq!((rows.unaccounted(), pointers.unaccounted()), (vec![(100, 20)], vec![]));
 
         let (_, token) = pointers.append_data_txn(pointers.begin_txn(), &[2u8; 37]).await;
         assert!(pointers.commit_durable(token).await.is_err(), "a pointer record was added past unknown bytes");

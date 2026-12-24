@@ -9602,6 +9602,16 @@ async fn plan_compaction<S: StorageIO>(
     d: &TableData<S>,
     horizon: &VersionHorizon,
 ) -> std::io::Result<(Vec<LiveRecord>, u64, Vec<(usize, u64)>, u64)> {
+    // Packing the rows would write over them.
+    if let Some((from, len)) = d.io_rows.unaccounted().first() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{len} bytes at {from} of the rows file are not accounted for, and are kept until the server is \
+                 restarted: check the data directory first (docs/checking-a-data-directory.md)"
+            ),
+        ));
+    }
     let rows_len = d.io_rows.get_len().await;
     let (live, dead) = collect_live(&*d.io_pointers, rows_len, horizon).await?;
     let (moves, compacted_rows_len) = plan_row_moves(&live)?;

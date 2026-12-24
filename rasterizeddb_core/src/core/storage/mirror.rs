@@ -795,6 +795,10 @@ impl StorageIO for MirrorStorageProvider {
         self.primary.get_len().await
     }
 
+    fn unaccounted(&self) -> Vec<(u64, u64)> {
+        self.primary.unaccounted()
+    }
+
     fn exists(location: &str, table_name: &str) -> bool {
         LocalStorageProvider::exists(location, table_name)
     }

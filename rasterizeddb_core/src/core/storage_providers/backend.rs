@@ -476,6 +476,17 @@ impl StorageIO for DbStorageProvider {
         }
     }
 
+    fn unaccounted(&self) -> Vec<(u64, u64)> {
+        match self {
+            Self::File(p) => p.unaccounted(),
+            Self::Memory(_) => Vec::new(),
+            #[cfg(feature = "kv_storage")]
+            Self::KeyValue(_) => Vec::new(),
+            #[cfg(feature = "storage_pools")]
+            Self::Mirror(p) => p.unaccounted(),
+        }
+    }
+
     fn exists(location: &str, table_name: &str) -> bool {
         // Exists is only meaningful for file-backed providers.
         LocalStorageProvider::exists(location, table_name)

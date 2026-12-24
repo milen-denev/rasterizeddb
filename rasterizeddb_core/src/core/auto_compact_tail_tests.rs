@@ -448,3 +448,31 @@ async fn overlapping_rows_stop_the_reuse_of_room() {
     drop(t);
     close(db, dir.path());
 }
+
+/// Bytes of the rows file that nothing accounts for are neither handed out
+/// as free room nor packed over, though no pointer names them.
+///
+/// Mutation: `run_once` not asking for them finds as much room as before;
+/// `plan_compaction` not asking compacts the table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bytes_not_accounted_for_are_kept() {
+    let dir = tempfile::tempdir().expect("dir");
+    let db = open(dir.path()).await;
+    let t = fill(&db, "tail_kept").await;
+    let room = async || {
+        t.vacuum_now().await.expect("a sweep");
+        t.data().expect("data").free_space.free_bytes()
+    };
+    let free = room().await;
+    let first = records(&t).await[0].clone();
+    let io = &t.data().expect("data").io_rows;
+    let path = std::path::Path::new(&io.get_location().expect("a location")).join(io.get_name());
+    crate::core::storage_providers::inplace_seq::note_unaccounted(path.to_str().expect("utf-8"), first.position, 40);
+    assert_eq!(room().await, free - 40);
+    let before = contents(&t).await;
+    let refused = t.compact().await.expect_err("the bytes were packed over").to_string();
+    assert!(refused.contains("not accounted for"), "{refused}");
+    assert!(contents(&t).await == before, "a refused compaction changed a file");
+    drop(t);
+    close(db, dir.path());
+}

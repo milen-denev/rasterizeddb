@@ -52,9 +52,17 @@ match its checksum, from a peer's copy, where
 
 - `VACUUM FULL` and the automatic compaction refuse a table with a row outside
   the file or over another one, and change nothing.
+- When a rows file turns out longer than the server has accounted for, the
+  extra bytes are left where they are and new rows go after them. Until the
+  server is restarted, no row is written there and the table is not compacted
+  (`VACUUM FULL` is refused). **After a restart they count as free room**, and
+  can be written over, so copy the directory first. A statement that writes
+  the table anew, such as some forms of `ALTER TABLE`, leaves them out too.
 - In a table whose rows overlap, freed room is not reused, so that new rows are
   not written over bytes an old row may still have there. The file grows until
-  the table is mended.
+  the table is mended. With millions of rows scattered over the file, the
+  server cannot look at all of them for this; the log says so once, and
+  datacheck does look at them.
 - Records of a write that was cut short before it committed are not rows. A
   compaction drops them with a warning.
 
