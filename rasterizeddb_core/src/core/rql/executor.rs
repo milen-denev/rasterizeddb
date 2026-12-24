@@ -18291,14 +18291,16 @@ mod cast_call_as_suffix_tests {
 /// and for anything that is not a constant.
 fn stored_text_literal(literal: &str, field: &crate::core::row::schema::SchemaField) -> Option<String> {
     use crate::core::rql::type_modifier::TextTypmod;
+    // A `name` cuts what is longer than one, a plain literal too.
+    let cut = crate::core::rql::type_modifier::catalogue_type_of(field).is_some();
     if field.db_type != crate::core::db_type::DbType::STRING
-        || !matches!(field.text_typmod(), Some(TextTypmod::Bpchar(_)) | Some(TextTypmod::Varchar(1..)))
+        || !(cut || matches!(field.text_typmod(), Some(TextTypmod::Bpchar(_)) | Some(TextTypmod::Varchar(1..))))
     {
         return None;
     }
     let text = literal.trim();
     let plain = |t: &str| {
-        t.len() >= 2 && t.starts_with('\'') && crate::core::sql_scan::quoted_end(t.as_bytes(), 0, b'\'') == t.len()
+        !cut && t.len() >= 2 && t.starts_with('\'') && crate::core::sql_scan::quoted_end(t.as_bytes(), 0, b'\'') == t.len()
     };
     if plain(text) || text.eq_ignore_ascii_case("NULL") || text.eq_ignore_ascii_case("DEFAULT") {
         return None;
@@ -25205,6 +25207,23 @@ async fn text_type_change(
                 && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
         };
         let column = if simple(&field.name) { field.name.clone() } else { format!("\"{}\"", field.name.replace('"', "\"\"")) };
+        // A `name` and a `"char"` have room for so many bytes.
+        let cut = match type_modifier::catalogue_type_of(&retyped) {
+            Some(19) => 63,
+            Some(18) => 1,
+            _ => 0,
+        };
+        if cut > 0 {
+            let probe = format!("SELECT 1 FROM {table_name} WHERE octet_length(substr({column}, 1, {cut})) > {cut} LIMIT 1");
+            if !run_subquery(&probe, database, tx).await?.is_empty() {
+                return Err(format!(
+                    "column \"{}\" has a value of other letters than ASCII that is longer than the type {} holds: \
+                     changing its type is not supported yet",
+                    field.name,
+                    declared.trim()
+                ));
+            }
+        }
         // Past the length is an error unless the excess is spaces.
         if let Some(n) = wanted.and_then(|t| t.length()) {
             let shrinks = !matches!(had, Some(TextTypmod::Bpchar(m) | TextTypmod::Varchar(m)) if !legacy && m != 0 && m <= n);
@@ -25225,6 +25244,9 @@ async fn text_type_change(
             Some(TextTypmod::Varchar(n)) if n > 0 => {
                 Some(format!("UPDATE {table_name} SET {column} = rpad({column}, {n}) WHERE length({column}) > {n}"))
             }
+            // Cut as a cast cuts them. One that is longer in bytes still has
+            // to be read as another text, and is refused below.
+            _ if cut > 0 => Some(format!("UPDATE {table_name} SET {column} = rpad({column}, {cut}) WHERE length({column}) > {cut}")),
             // `character(n)` to text loses the padding, which an older
             // binary's column still stores.
             None | Some(TextTypmod::Varchar(0)) if legacy => Some(format!("UPDATE {table_name} SET {column} = rtrim({column}) WHERE {column} LIKE '% '")),

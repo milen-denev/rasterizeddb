@@ -601,6 +601,7 @@ pub(crate) fn with_length(sql_type: &str, (oid, typmod): (i32, i32)) -> Option<S
         (BPCHAR, "TEXT" | "BPCHAR") if length > 0 => format!("CHAR({length})"),
         (OID, "BIGINT") => "OID".to_string(),
         (NAME, "TEXT") => "NAME".to_string(),
+        (CHAR, "TEXT") => "\"char\"".to_string(),
         (NUMERIC, _) if length > 0 && length >> 16 <= 38 && sql_type.starts_with("NUMERIC") => {
             format!("NUMERIC({},{})", length >> 16, length & 0xFFFF)
         }
@@ -837,8 +838,11 @@ pub(crate) fn write_as(oid: i32, frame: &mut Vec<u8>, at: usize, relation: &dyn 
             frame.truncate(data);
             frame.extend_from_slice(&array);
         }
-        // One byte, a zero for the empty one.
+        // One byte, a zero for the empty one; `\303` is one of no ASCII.
         CHAR => {
+            if let [b'\\', a @ b'0'..=b'3', b @ b'0'..=b'7', c @ b'0'..=b'7'] = frame[data..] {
+                frame[data] = (a - b'0') << 6 | (b - b'0') << 3 | (c - b'0');
+            }
             frame.truncate(data + 1);
             if length == 0 {
                 frame.push(0);
@@ -1034,6 +1038,9 @@ mod tests {
         assert_eq!(written(26, &4_294_967_296i64.to_be_bytes()), None);
         assert_eq!(written(18, b""), Some(cell(&[0])));
         assert_eq!(written(18, b"r"), Some(cell(b"r")));
+        assert_eq!(written(18, b"\\303"), Some(cell(&[0o303])));
+        // The name a parameter's cast gives.
+        assert_eq!(enum_order::wire_columns("SELECT $1::oid", &|_| None).map(|found| found.2), Some(vec![Some("oid")]));
         assert_eq!(written(19, b"abc"), Some(cell(b"abc")));
         let array = |element: i32, values: &[Option<&[u8]>]| {
             let mut out = Vec::new();

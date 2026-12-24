@@ -189,7 +189,10 @@ fn catalog_qualifiers(sql: &str) -> Cow<'_, str> {
             && bytes[i + ty.name.len()..].iter().find(|b| !b.is_ascii_whitespace()) == Some(&b')')
             && after_as(&out)
         {
-            out.push_str(ty.here);
+            // (Before the ` AS`.)
+            let operand = out.trim_end();
+            let here = ty.over(operand[..operand.len() - 2].trim_end());
+            out.push_str(here);
             i += ty.name.len();
             word_start = false;
             continue;
@@ -264,8 +267,9 @@ fn catalog_qualifiers(sql: &str) -> Cow<'_, str> {
                 if matches!(ty.name, "oid" | "xid" | "cid") {
                     without_sign(&mut out);
                 }
+                let here = ty.over(out.trim_end());
                 out.push_str("::");
-                out.push_str(ty.here);
+                out.push_str(here);
                 i = ty_at + ty.name.len();
                 word_start = false;
                 continue;
@@ -298,6 +302,20 @@ fn catalog_qualifiers(sql: &str) -> Cow<'_, str> {
 struct CatalogueType {
     name: &'static str,
     here: &'static str,
+}
+
+impl CatalogueType {
+    /// What stands for it as the type `operand` is cast to: a `"char"` has
+    /// one byte, which only a constant of no more is known to be.
+    fn over(self, operand: &str) -> &'static str {
+        let bytes = operand.as_bytes();
+        let one = match bytes {
+            [.., b'\'', b'\'', _, b'\''] => false,
+            [.., b'\'', b, b'\''] => b.is_ascii() && *b != b'\'',
+            _ => operand.ends_with("''") && !operand.ends_with("'''"),
+        };
+        if self.name.starts_with('"') && !one { "varchar(1)" } else { self.here }
+    }
 }
 
 /// `out`, which ends in a constant that is cast to `oid`, with one below zero
@@ -8665,7 +8683,11 @@ mod tests {
         assert_eq!(catalog_syntax("SELECT 'a'::name, b::pg_catalog.name, c::names"), "SELECT 'a'::varchar(63), b::varchar(63), c::names");
         assert_eq!(
             catalog_syntax("SELECT CAST(CAST(a AS oid) AS pg_catalog.name ), cast (b AS \"char\"), CAST((c) AS\noid)"),
-            "SELECT CAST(CAST(a AS bigint) AS varchar(63) ), cast (b AS text), CAST((c) AS\nbigint)"
+            "SELECT CAST(CAST(a AS bigint) AS varchar(63) ), cast (b AS varchar(1)), CAST((c) AS\nbigint)"
+        );
+        assert_eq!(
+            catalog_syntax("SELECT 'ab'::\"char\", CAST('b' AS \"char\"), 'a''b'::\"char\", ''::\"char\""),
+            "SELECT 'ab'::varchar(1), CAST('b' AS text), 'a''b'::varchar(1), ''::text"
         );
         // A name is no type.
         for sql in ["SELECT CAST(a AS text) AS name, (SELECT b AS oid)", "SELECT CAST((SELECT a AS name) AS int)", "SELECT broadcast(a AS name)"] {

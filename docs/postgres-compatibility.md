@@ -197,11 +197,12 @@ driver reads them as from PostgreSQL: tokio-postgres takes a `u32` for an `oid`
 and an `i8` for a `"char"`, asyncpg gives a `"char"` as `bytes`. Underneath they
 are `bigint` and `text`, so:
 
-- a column that a table declares `oid` or `name` is described as one, and an
-  `oid` takes what fits 32 bits (`-1` is 4294967295 there, a larger number is
-  22003); one declared before 1.2.10 stays `bigint` or `text` until `ALTER
-  COLUMN ... TYPE oid`. A `name` is not cut at 63 bytes, and a column cannot be
-  declared `"char"`;
+- a column that a table declares `oid`, `name` or `"char"` is described as one,
+  and an `oid` takes what fits 32 bits (`-1` is 4294967295 there, a larger
+  number is 22003); one declared before 1.2.10 stays `bigint` or `text` until
+  `ALTER COLUMN ... TYPE oid`. A `name` is cut at 63 bytes and a `"char"` at
+  one where a column takes it. A cast to `name` counts 63 characters, and
+  `"char"` values past ASCII (`\303`) sort as that text;
 - a constant that is no `oid` is refused (22003, 22P02), as is a sign before
   one (`-1::oid`, 42883; `(-1)::oid` is 4294967295), and a computed value past
   32 bits where it is sent (22003). One that is only compared is not refused,

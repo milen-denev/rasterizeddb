@@ -210,3 +210,36 @@ async fn a_subquery_s_value_is_described_by_its_column() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+const NAMES: &[&str] = &[
+    "CREATE TABLE nt (id int, n name){u}",
+];
+
+/// What a column of the catalogues' two texts takes: as many bytes as it has room for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_has_63_bytes_and_a_char_one() {
+    once_in(&storages(), NAMES, &[
+        ("SELECT length(repeat('x', 70)::name), 'abc'::\"char\", ''::\"char\", 'r'::\"char\" = 'r'", "63|a||t"),
+        ("INSERT INTO nt VALUES (1, repeat('x', 70)) RETURNING length(n)", "63"),
+        ("INSERT INTO nt VALUES (2, repeat('é', 40)) RETURNING length(n), octet_length(n::text)", "31|62"),
+        ("UPDATE nt SET n = repeat('y', 80) WHERE id = 1 RETURNING length(n)", "63"),
+        ("SELECT id FROM nt WHERE n = repeat('y', 63)::name", "1"),
+        ("CREATE TABLE nc (id int, c \"char\", d \"char\" DEFAULT 'x')", ""),
+        ("INSERT INTO nc VALUES (1, 'abc'), (2, ''), (3, NULL), (4, 'é') RETURNING id, c, d", "1|a|x / 2||x / 3|NULL|x / 4|\\303|x"),
+        ("SELECT id, c, pg_typeof(c) FROM nc ORDER BY id", "1|a|\"char\" / 2||\"char\" / 3|NULL|\"char\" / 4|\\303|\"char\""),
+        ("SELECT id FROM nc WHERE c = 'a'", "1"),
+        ("SELECT data_type FROM information_schema.columns WHERE table_name = 'nc' ORDER BY ordinal_position", "integer / \"char\" / \"char\""),
+        ("SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'nc'::regclass AND attnum > 0 ORDER BY attnum", "integer / \"char\" / \"char\""),
+        ("UPDATE nc SET c = 'qq' WHERE id = 3 RETURNING c", "q"),
+        ("CREATE TABLE ncp (c \"char\" PRIMARY KEY)", ""),
+        ("INSERT INTO ncp VALUES ('ab')", ""),
+        ("INSERT INTO ncp VALUES ('ac')", "!23505 duplicate key value violates unique constraint \"ncp_pkey\""),
+        ("CREATE TABLE nca AS SELECT c, 'w'::\"char\" AS w FROM nc", ""),
+        ("SELECT pg_typeof(c), pg_typeof(w), count(*) FROM nca GROUP BY 1, 2", "\"char\"|\"char\"|4"),
+        ("CREATE TABLE nr (id int, t text)", ""),
+        ("INSERT INTO nr VALUES (1, 'abc'), (2, repeat('z', 70))", ""),
+        ("ALTER TABLE nr ALTER COLUMN t TYPE name", ""),
+        ("SELECT id, length(t), pg_typeof(t) FROM nr ORDER BY id", "1|3|name / 2|63|name"),
+    ])
+    .await;
+}

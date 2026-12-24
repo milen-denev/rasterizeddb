@@ -25060,11 +25060,11 @@ where
         }
         _ => None,
     };
-    // A column declared `oid` or `name` is held as another type too.
+    // A column declared `oid`, `name` or `"char"` is held as another type too.
     // (Not for a front end, as in `may_have_wire_types`.)
     let own = PROXIED_SESSION.try_with(|_| ()).is_err();
     let declared = |o: &Option<crate::core::rql::catalog_model::ColumnOrigin>| {
-        o.filter(|o| own && matches!(o.type_oid, 19 | 26)).map(|o| (o.type_oid, -1))
+        o.filter(|o| own && matches!(o.type_oid, 18 | 19 | 26)).map(|o| (o.type_oid, -1))
     };
     let told = match &origins {
         Some(origins) if origins.iter().any(|o| declared(o).is_some()) => Some(

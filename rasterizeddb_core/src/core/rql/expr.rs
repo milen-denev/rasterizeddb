@@ -465,7 +465,11 @@ fn declared_text_name(expr: &Expr) -> &'static str {
     match typmod {
         Some(TextTypmod::Varchar(_)) => "character varying",
         _ => match expr {
-            Expr::Column(f) if crate::core::rql::type_modifier::catalogue_type_of(f) == Some(19) => "name",
+            Expr::Column(f) => match crate::core::rql::type_modifier::catalogue_type_of(f) {
+                Some(19) => "name",
+                Some(18) => "\"char\"",
+                _ => "text",
+            },
             _ => "text",
         },
     }
