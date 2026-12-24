@@ -7756,14 +7756,17 @@ impl NativeDirect {
 
     /// Serves one request: what a client would have written to the socket,
     /// answered with what the server would have written back.
-    pub async fn request(&self, request: Vec<u8>) -> Vec<u8> {
-        serve_native_request(
+    ///
+    /// Of a named type, so that an application that spawns it need not prove
+    /// every statement path inside it `Send`: that ran past the compiler's
+    /// recursion limit in the caller's own crate.
+    pub fn request(&self, request: Vec<u8>) -> std::pin::Pin<Box<dyn Future<Output = Vec<u8>> + Send + 'static>> {
+        Box::pin(serve_native_request(
             self.context.clone(),
             self.connection.principal.clone(),
             self.connection.clone(),
             request,
-        )
-        .await
+        ))
     }
 }
 
