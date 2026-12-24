@@ -252,17 +252,17 @@ pub(super) fn named_constant<'a>(
 }
 
 /// The expression that gives a row the name its `column`, of the type `ty`,
-/// stands for (`ALTER COLUMN … TYPE text`), with the catalogue read for it.
+/// stands for (`ALTER COLUMN … TYPE text`), and the catalogue it is read by
+/// (`own_temporaries::reading`).
 pub(super) fn as_a_text<'a>(
     database: &'a Arc<Database>,
     column: &'a str,
     ty: &'a str,
     tx: TxId,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>> {
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(String, std::sync::Arc<super::catalog_model::Model>), String>> + Send + 'a>> {
     Box::pin(async move {
         let model = super::statement_snapshot::apart(super::catalog_views::model_for(database, tx)).await?;
-        super::catalog_model::publish(database.id, std::sync::Arc::new(model));
-        Ok(format!("__{ty}_name({})", super::views::quote_ident(column)))
+        Ok((format!("__{ty}_name({})", super::views::quote_ident(column)), std::sync::Arc::new(model)))
     })
 }
 

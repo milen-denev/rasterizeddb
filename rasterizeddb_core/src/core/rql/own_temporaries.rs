@@ -43,6 +43,13 @@ pub(crate) fn keep_model(model: Arc<Model>) {
     let _ = MODEL.try_with(|kept| *kept.lock().unwrap_or_else(|e| e.into_inner()) = Some(model));
 }
 
+/// Runs `run`, whose functions read the catalogue by `model` alone: not by the
+/// one published for the database, which another session's statement replaces
+/// meanwhile, and which an entry of a Raft group's log has none of.
+pub(crate) async fn reading<F: std::future::Future>(model: Arc<Model>, run: F) -> F::Output {
+    MODEL.scope(Mutex::new(Some(model)), run).await
+}
+
 /// The model [`keep_model`] kept.
 pub(crate) fn kept_model() -> Option<Arc<Model>> {
     MODEL.try_with(|kept| kept.lock().unwrap_or_else(|e| e.into_inner()).clone()).ok().flatten()

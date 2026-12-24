@@ -14804,7 +14804,7 @@ where
                 if refusal.is_none()
                     && let Err(e) = Box::pin(crate::core::rql::reg_columns::index_renamed(database, &as_the_tables, state.current_tx())).await
                 {
-                    crate::core::notice::push("WARNING", "01000", format!("the columns that hold the index did not follow it: {e}"));
+                    refusal = Some((sqlstate_for(&e), format!("the columns that hold the index did not follow it: {e}")));
                 }
                 return match refusal {
                     Some((code, message)) => fail_statement(state, stream, code, &message).await,

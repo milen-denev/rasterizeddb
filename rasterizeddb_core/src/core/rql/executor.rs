@@ -30669,6 +30669,7 @@ async fn execute_alter_table_action(
                 }
                 // A text is made of the name, not of the number the rows hold.
                 let named;
+                let mut names_by = None;
                 let mut detail = detail.as_str();
                 if crate::core::rql::type_modifier::has_reg_columns() {
                     use crate::core::rql::{reg_columns, type_modifier::reg_type_of};
@@ -30689,10 +30690,11 @@ async fn execute_alter_table_action(
                                 field.name
                             ));
                         }
-                        let name = match reg_columns::as_a_text(database, &field.name, ty, tx).await {
-                            Ok(name) => name,
+                        let (name, model) = match reg_columns::as_a_text(database, &field.name, ty, tx).await {
+                            Ok(read) => read,
                             Err(e) => return ddl_error(&e),
                         };
+                        names_by = Some(model);
                         named = format!("{detail} USING {name}");
                         detail = &named;
                     }
@@ -30757,7 +30759,13 @@ async fn execute_alter_table_action(
                             }
                         }
                         Ok((db_type, _)) => {
-                            match retype_using(&database, &plan.table_name, &schema, &field, &type_tokens.join(" "), db_type, using, tx).await {
+                            let declared = type_tokens.join(" ");
+                            let run = Box::pin(retype_using(&database, &plan.table_name, &schema, &field, &declared, db_type, using, tx));
+                            let ran = match names_by {
+                                Some(model) => crate::core::rql::own_temporaries::reading(model, run).await,
+                                None => run.await,
+                            };
+                            match ran {
                                 Ok(()) => ddl_ok(0),
                                 Err(e) => ddl_error(&e),
                             }
