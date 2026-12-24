@@ -1545,8 +1545,11 @@ pub(crate) fn whole_rows_with_hidden(body: &str, database: &Database) -> Option<
     let quoted = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
     // Read as a value and named as it was: a hidden column is not a select
     // item by its name ("column d.__t7_at does not exist").
-    let extra: Vec<String> =
-        hidden.iter().map(|c| format!("CAST({}.{} AS smallint) AS {}", quoted(alias), quoted(c), quoted(c))).collect();
+    let kept_as = |name: &str| if name == crate::core::rql::row_version::COLUMN { "bigint" } else { "smallint" };
+    let extra: Vec<String> = hidden
+        .iter()
+        .map(|c| format!("CAST({}.{} AS {}) AS {}", quoted(alias), quoted(c), kept_as(c), quoted(c)))
+        .collect();
     Some(format!("{}, {} {}", body[..from].trim_end(), extra.join(", "), &body[from..]))
 }
 

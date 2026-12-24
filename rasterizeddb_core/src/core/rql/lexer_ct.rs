@@ -423,8 +423,11 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
             }
 
             // A time column's 100 ns digit (`__t7_`) is declared, by the
-            // SQL Server front end.
-            if crate::core::rql::nullable::is_hidden(&name) && !crate::core::rql::nullable::is_tick_digit(&name) {
+            // SQL Server front end; and a row's version, by a statement's own
+            // copy of whole rows (`cte::whole_rows_with_hidden`).
+            let copied = name == crate::core::rql::row_version::COLUMN
+                && table_name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX);
+            if crate::core::rql::nullable::is_hidden(&name) && !crate::core::rql::nullable::is_tick_digit(&name) && !copied {
                 rejection.replace(format!(
                     "column names beginning with __null_ are reserved: '{}'",
                     name
