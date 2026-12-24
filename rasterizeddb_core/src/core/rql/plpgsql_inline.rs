@@ -255,6 +255,12 @@ fn substitute(text: &str, values: &[(String, String)]) -> String {
                 j += 1;
             }
             let word = text[i..j].to_ascii_lowercase();
+            // `b'101'`: the constant's own letter, whatever variable is called so.
+            if bytes.get(j) == Some(&b'\'') && matches!(word.as_str(), "b" | "x" | "e" | "n") {
+                out.push_str(&text[i..j]);
+                i = j;
+                continue;
+            }
             let after_dot = i > 0 && bytes[i - 1] == b'.';
             let before_dot = bytes.get(j) == Some(&b'.');
             let cast_type = i >= 2 && &bytes[i - 2..i] == b"::";

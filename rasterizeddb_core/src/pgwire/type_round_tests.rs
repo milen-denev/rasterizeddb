@@ -241,6 +241,9 @@ const BITS: &[&str] = &[
     "CREATE TABLE bs (id int, v varbit, t text){u}",
     "INSERT INTO bs VALUES (1, '101', '110'), (2, '011', '01'), (3, NULL, NULL)",
     "CREATE FUNCTION whole(b bit) RETURNS varbit LANGUAGE sql AS 'SELECT b::varbit'",
+    "CREATE FUNCTION bits(b bit(3)) RETURNS SETOF bit(3) LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT b; RETURN NEXT b'11'; END $$",
+    "CREATE FUNCTION bit_rows(b bit, e bit[]) RETURNS TABLE (x bit, y bit[]) LANGUAGE plpgsql AS $$ BEGIN x := b; y := e; RETURN NEXT; END $$",
+    "CREATE FUNCTION letter(b text) RETURNS varbit LANGUAGE sql AS $$ SELECT CASE WHEN b = 'q' THEN b'101' END $$",
 ];
 
 /// A cast to a bare `bit` is one to `bit(1)`; `"bit"` keeps every bit.
@@ -268,6 +271,10 @@ async fn a_bare_bit_cast_keeps_one_bit() {
         ("SELECT l.b FROM (SELECT * FROM bs) q, LATERAL (SELECT id + 1) l(b) ORDER BY 1", "2 / 3 / 4"),
         ("WITH q AS (SELECT id AS k FROM bs) SELECT k, (SELECT t FROM bs WHERE id = k) FROM q ORDER BY 1", "1|110 / 2|01 / 3|NULL"),
         ("SELECT whole(B'101')", "101"),
+        // A function's `bit` has no length, whatever it is declared with.
+        ("SELECT * FROM bits(B'101')", "101 / 11"),
+        ("SELECT * FROM bit_rows(B'101', '{101,1}')", "101|{101,1}"),
+        ("SELECT letter('q')", "101"),
     ])
     .await;
 }
@@ -1263,6 +1270,9 @@ const DIAGNOSED: &[&str] = &[
     "CREATE FUNCTION outside() RETURNS text LANGUAGE plpgsql AS $$ DECLARE a text; BEGIN GET STACKED DIAGNOSTICS a = MESSAGE_TEXT; RETURN a; END $$",
     "CREATE FUNCTION detail() RETURNS text LANGUAGE plpgsql AS $$ DECLARE a text; BEGIN INSERT INTO gc VALUES (1, 7); RETURN ''; EXCEPTION WHEN others THEN GET STACKED DIAGNOSTICS a = PG_EXCEPTION_DETAIL; RETURN a; END $$",
     "CREATE FUNCTION keyed(q text) RETURNS text LANGUAGE plpgsql AS $$ DECLARE a text; BEGIN EXECUTE q; RETURN ''; EXCEPTION WHEN others THEN GET STACKED DIAGNOSTICS a = PG_EXCEPTION_DETAIL; RETURN a; END $$",
+    "CREATE FUNCTION errm(q text) RETURNS text LANGUAGE plpgsql AS $$ BEGIN EXECUTE q; RETURN ''; EXCEPTION WHEN others THEN RETURN SQLSTATE || ' ' || SQLERRM; END $$",
+    "CREATE TABLE gf (id int REFERENCES gt (id))",
+    "CREATE FUNCTION said() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'division by zero'; END $$",
 ];
 
 /// What a handler asks of its error: the names it holds, empty where it has
@@ -1291,6 +1301,9 @@ async fn a_handler_reads_what_its_error_names() {
         ("SELECT keyed('INSERT INTO gt VALUES (5), (5)')", "Key (id)=(5) already exists."),
         ("SELECT keyed('WITH w AS (INSERT INTO gt VALUES (1) RETURNING id) SELECT * FROM w')", "Key (id)=(1) already exists."),
         ("INSERT INTO gt VALUES (1)", "!23505 duplicate key value violates unique constraint \"gt_pkey\""),
+        ("SELECT errm('INSERT INTO gt VALUES (1)')", "23505 duplicate key value violates unique constraint \"gt_pkey\""),
+        ("SELECT errm('INSERT INTO gf VALUES (9)')", "23503 insert or update on table \"gf\" violates foreign key constraint \"gf_id_fkey\""),
+        ("SELECT said()", "!P0001 division by zero"),
     ])
     .await;
 }

@@ -1162,6 +1162,12 @@ fn substitute(body: &str, routine: &Routine, args: &[String]) -> Result<String, 
                 j += 1;
             }
             let word = body[i..j].to_ascii_lowercase();
+            // `b'101'`: the constant's own letter, whatever variable is called so.
+            if bytes.get(j) == Some(&b'\'') && matches!(word.as_str(), "b" | "x" | "e" | "n") {
+                out.push_str(&body[i..j]);
+                i = j;
+                continue;
+            }
             let after_dot = i > 0 && bytes[i - 1] == b'.';
             let before_dot = bytes.get(j) == Some(&b'.');
             match routine.arg_names.iter().position(|n| !n.is_empty() && *n == word) {

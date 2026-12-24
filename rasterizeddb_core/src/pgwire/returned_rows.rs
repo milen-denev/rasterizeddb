@@ -80,7 +80,7 @@ pub(super) async fn diagnosed<'e>(
 
 /// What a client would read in the field `item` of an error, empty where the
 /// error does not say it.
-async fn error_item(database: &Arc<Database>, code: &str, message: &str, item: &str) -> String {
+pub(super) async fn error_item(database: &Arc<Database>, code: &str, message: &str, item: &str) -> String {
     let message = without_code(message, code);
     let key = matches!(code, "23503" | "23001").then(|| foreign_key_fields(message)).flatten();
     let duplicate = (code == "23505").then(|| duplicate_key_fields(message)).flatten();
@@ -143,7 +143,10 @@ impl<'a> ReturnedRows<'a> {
     /// The variables that are the columns of `RETURNS TABLE`.
     pub(super) fn variables(&self) -> Vars {
         match self.rows.shape {
-            RowsShape::Table => self.rows.columns.iter().map(|(name, ty)| (name.clone(), ty.clone(), None)).collect(),
+            RowsShape::Table => {
+                let kept = |ty: &str| crate::core::rql::type_modifier::without_bit_length(ty).to_string();
+                self.rows.columns.iter().map(|(name, ty)| (name.clone(), kept(ty), None)).collect()
+            }
             _ => Vec::new(),
         }
     }

@@ -9862,6 +9862,8 @@ where
     // PostgreSQL's words.
     let of_a_subquery = failed_within(message);
     let (sqlstate, message) = match of_a_subquery {
+        // (A `RAISE` in a body may say either, under its own code.)
+        _ if sqlstate == "P0001" => (sqlstate, message),
         crate::core::rql::subquery::MORE_THAN_ONE_ROW => ("21000", of_a_subquery),
         "division by zero" => ("22012", of_a_subquery),
         // (A constraint's own words, which name its key, table and column.)
