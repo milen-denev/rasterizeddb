@@ -32,6 +32,12 @@ use crate::core::rql::views::quote_ident;
 /// types the pass was given).
 pub(crate) type Columns = Vec<(String, Option<usize>)>;
 
+/// The name a table lookup is asked for a session's temporary table by,
+/// before the plain one: no relation's name has a NUL in it.
+pub(crate) fn temporary(name: &str) -> String {
+    format!("\0{name}")
+}
+
 /// How deep queries and parentheses may nest before the pass gives up.
 const MAX_DEPTH: usize = 60;
 
@@ -1025,9 +1031,12 @@ impl<'a> Pass<'a> {
         let Some(mut name) = self.ident(i) else { return (Rel { name: None, columns: None }, start) };
         i += 1;
         let mut qualified = false;
+        // `t` and `pg_temp.t` are the session's temporary table when it has
+        // one of that name; `public.t` never is.
+        let mut own = true;
         while self.punct(i, '.') {
             let Some(part) = self.ident(i + 1) else { break };
-            name = part;
+            own = std::mem::replace(&mut name, part) == "pg_temp";
             qualified = true;
             i += 2;
         }
@@ -1035,7 +1044,7 @@ impl<'a> Pass<'a> {
         let columns = match cte {
             Some((_, columns)) => columns.clone(),
             None if self.punct(i, '(') => None,
-            None => (self.table)(&name),
+            None => own.then(|| (self.table)(&temporary(&name))).flatten().or_else(|| (self.table)(&name)),
         };
         (Rel { name: Some(name), columns }, i)
     }
@@ -1973,6 +1982,41 @@ mod tests {
             unchanged(sql);
         }
         unchanged(&format!("SELECT {}m < 'ok'{} FROM t", "(".repeat(500), ")".repeat(500)));
+    }
+
+    #[test]
+    fn a_temporary_table_is_read_where_its_name_stands_alone() {
+        // A temporary `t` whose `m` is a text, and a temporary `plain` whose
+        // `m` is an enum.
+        let own = |name: &str| match name {
+            "\0t" => table("plain"),
+            "\0plain" => table("t"),
+            _ => table(name),
+        };
+        let columns = |sql: &str| columns_of(sql, &defs(), &own).unwrap().into_iter().map(|(_, ty)| ty).collect::<Vec<_>>();
+        for (sql, types) in [
+            ("SELECT m FROM t", vec![None]),
+            ("SELECT m FROM pg_temp.t", vec![None]),
+            ("SELECT m FROM public.t", vec![Some(0)]),
+            ("SELECT m FROM plain", vec![Some(0)]),
+            ("SELECT m FROM public.plain", vec![None]),
+            ("SELECT a.m, b.m FROM public.t a JOIN t b ON a.id = b.id", vec![Some(0), None]),
+            ("SELECT k FROM c", vec![Some(0)]),
+            ("WITH t AS (SELECT k AS m FROM c) SELECT m FROM t", vec![Some(0)]),
+        ] {
+            assert_eq!(columns(sql), types, "{sql}");
+        }
+        let written = |sql: &str| rewrite(sql, &defs(), &own).unwrap().is_some();
+        for (sql, by_position) in [
+            ("INSERT INTO t SELECT id, m FROM public.t WHERE m > 'ok'", true),
+            ("INSERT INTO public.t SELECT id, m FROM t WHERE m > 'ok'", false),
+            ("DELETE FROM public.t WHERE m > 'ok'", true),
+            ("DELETE FROM t WHERE m > 'ok'", false),
+            ("MERGE INTO public.t p USING t s ON p.id = s.id WHEN MATCHED AND p.m > 'ok' THEN DELETE", true),
+            ("MERGE INTO t p USING public.t s ON p.id = s.id WHEN MATCHED AND p.m > 'ok' THEN DELETE", false),
+        ] {
+            assert_eq!(written(sql), by_position, "{sql}");
+        }
     }
 
     #[test]

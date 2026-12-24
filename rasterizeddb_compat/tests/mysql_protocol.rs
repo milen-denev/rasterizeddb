@@ -2615,6 +2615,7 @@ async fn mysql_select_into_sets_user_variables() {
         ("SELECT x INTO v FROM si WHERE id = 1", 1327),
         ("SELECT x INTO @v, FROM si WHERE id = 1", 1064),
         ("SELECT x INTO @v FROM si UNION SELECT 3", 3954),
+        ("SELECT x INTO @v FROM si WHERE id = 1 UNION SELECT 10", 3954),
         ("SELECT (SELECT x INTO @v FROM si WHERE id = 1)", 3954),
     ] {
         let e = c.execute(sql).await.unwrap_err();
@@ -2715,11 +2716,17 @@ async fn mysql_temporary_tables_go_with_their_client() {
         c.execute("CREATE TEMPORARY TABLE mine (a INT)").await.unwrap();
         let id: i64 = sqlx::query_scalar("SELECT CONNECTION_ID()").fetch_one(&mut c).await.unwrap();
         assert_eq!(temporaries(&s, "postgres").len(), 1);
+        // The visit waits for a lock: `pg_sleep` beside a FROM is refused.
+        let to = format!("host=127.0.0.1 port={} user=rasterized password={PASSWORD} dbname={own}", s.pg_port);
+        let (holder, conn) = tokio_postgres::connect(&to, tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(conn);
+        holder.batch_execute("BEGIN; LOCK TABLE visited IN ACCESS EXCLUSIVE MODE").await.unwrap();
         let running = tokio::spawn(async move {
-            let _ = c.execute(sqlx::AssertSqlSafe(format!("SELECT pg_sleep(60), a FROM {own}.visited"))).await;
+            let _ = c.execute(sqlx::AssertSqlSafe(format!("SELECT a FROM {own}.visited"))).await;
         });
         let since = std::time::Instant::now();
-        while sessions(&pg, own).await.is_empty() {
+        // The holder's and the visitor's.
+        while sessions(&pg, own).await.len() < 2 {
             assert!(since.elapsed() < wait && !running.is_finished(), "it visits the other database");
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -2729,8 +2736,12 @@ async fn mysql_temporary_tables_go_with_their_client() {
         } else {
             running.abort();
         }
+        // While the lock is still held.
         temporaries_go(&s, "postgres", "a visiting client").await;
-        sessions_end(&pg, own, 0, "a visiting client").await;
+        sessions_end(&pg, own, 1, "a visiting client").await;
+        holder.batch_execute("COMMIT").await.unwrap();
+        drop(holder);
+        sessions_end(&pg, own, 0, "the holder").await;
     }
 
     // Each database has its own; a USE back finds them again.

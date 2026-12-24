@@ -1037,7 +1037,8 @@ pub(crate) fn select_into(tokens: &[Token]) -> Option<Result<SelectInto, MyError
         ],
     )
     .unwrap_or(tokens.len());
-    if ["UNION", "EXCEPT", "INTERSECT"].iter().any(|w| kw(tokens, end, w)) {
+    // Of the last SELECT of a set operation alone, whatever clauses follow it.
+    if crate::sqlcompat::find_top(tokens, into, &["UNION", "EXCEPT", "INTERSECT"]).is_some() {
         return Some(Err(misplaced_into()));
     }
     let names: Option<Vec<String>> = split_commas(&tokens[into + 1..end])
@@ -1246,6 +1247,14 @@ mod tests {
             ("SELECT a INTO @v FROM t FOR UPDATE", "SELECT a FROM t FOR UPDATE", "@v"),
             ("SELECT a FROM t LIMIT 1 INTO @v LOCK IN SHARE MODE", "SELECT a FROM t LIMIT 1 LOCK IN SHARE MODE", "@v"),
             ("SELECT 1 UNION SELECT 2 INTO @v", "SELECT 1 UNION SELECT 2", "@v"),
+            ("SELECT 1 UNION SELECT a INTO @v FROM t", "SELECT 1 UNION SELECT a FROM t", "@v"),
+            (
+                "SELECT a INTO @v FROM t WHERE c = (SELECT 1 UNION SELECT 1)",
+                "SELECT a FROM t WHERE c = (SELECT 1 UNION SELECT 1)",
+                "@v",
+            ),
+            // A column of that name.
+            ("SELECT u.union INTO @v FROM u WHERE u.union = 5", "SELECT u.union FROM u WHERE u.union = 5", "@v"),
             ("WITH c AS (SELECT 1 AS n) SELECT n INTO @v FROM c", "WITH c AS (SELECT 1 AS n) SELECT n FROM c", "@v"),
         ] {
             assert_eq!(read(sql), Some(Ok((query.to_string(), variables.to_string()))), "{sql}");
@@ -1255,6 +1264,9 @@ mod tests {
             ("SELECT a INTO FROM t", 1064),
             ("SELECT a INTO 5 FROM t", 1064),
             ("SELECT a INTO @v UNION SELECT 2", 3954),
+            ("SELECT a INTO @v FROM t UNION SELECT 2", 3954),
+            ("SELECT a INTO @v FROM t WHERE c = 1 EXCEPT SELECT 2", 3954),
+            ("SELECT 1 UNION SELECT a INTO @v FROM t INTERSECT SELECT 2", 3954),
             ("SELECT a INTO OUTFILE '/tmp/x' FROM t", 1235),
         ] {
             assert_eq!(read(sql), Some(Err(code)), "{sql}");

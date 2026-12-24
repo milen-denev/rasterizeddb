@@ -703,7 +703,8 @@ impl Relations {
                 break;
             }
             for view in ready {
-                let read = enum_order::columns_of(&view.definition, defs, &|name| out.get(name).cloned());
+                // Its names are the database's, not the session's.
+                let read = enum_order::columns_of(&view.definition, defs, &|name| if name.starts_with('\0') { None } else { out.get(name).cloned() });
                 let columns = match read {
                     Some(read) if read.len() == view.columns.len() => view.columns.iter().cloned().zip(read.into_iter().map(|(_, ty)| ty)).collect(),
                     _ => view.columns.iter().map(|c| (c.clone(), None)).collect(),
@@ -716,6 +717,20 @@ impl Relations {
     }
 }
 
+tokio::task_local! {
+    /// The session's temporary tables, as it writes them and by their own
+    /// names, while its statement is rewritten ([`with_temporaries`]).
+    static TEMPORARIES: Vec<(String, String)>;
+}
+
+/// Runs `work`, the [`rewrite`] of a session's statement, with its temporary
+/// tables known: the statement names one as the session does, and what has
+/// that name in the database is another table or none, so a temporary
+/// table's enum columns went by their text.
+pub(crate) async fn with_temporaries<T>(temporaries: Vec<(String, String)>, work: impl std::future::Future<Output = T>) -> T {
+    TEMPORARIES.scope(temporaries, work).await
+}
+
 async fn relations_of(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Relations, Refusal> {
     let mut names: Vec<String> = crate::core::rql::lock_set::relation_references(sql).into_iter().map(|r| r.name).collect();
     // The references read by clause leave out what a MERGE writes.
@@ -724,6 +739,11 @@ async fn relations_of(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> 
     }
     names.sort();
     names.dedup();
+    // The temporary tables `sql` names, beside the relations of those names:
+    // `public.t` and what a view reads are not the session's. Which is meant
+    // is read where the name stands (`enum_order`).
+    let mut temporaries = TEMPORARIES.try_with(Clone::clone).unwrap_or_default();
+    temporaries.retain(|(name, _)| names.contains(name));
     let mut out = Relations::default();
     if crate::core::rql::views::may_name_a_view(database, sql).await {
         // The views named, then the views and tables those read.
@@ -745,13 +765,14 @@ async fn relations_of(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> 
             }
         }
     }
-    for name in names {
-        // A materialized view is a table too: its columns' types are its
-        // query's, as the table declares none.
-        if out.views.iter().any(|v| v.name == name) {
-            continue;
-        }
-        let Some(view) = database.schema_view(&name) else { continue };
+    // A materialized view is a table too: its columns' types are its query's,
+    // as the table declares none.
+    names.retain(|name| !out.views.iter().any(|v| v.name == *name));
+    // Each relation by the name it is asked for by, and its own.
+    let own = temporaries.into_iter().map(|(name, real)| (enum_order::temporary(&name), real));
+    let relations: Vec<(String, String)> = names.into_iter().map(|name| (name.clone(), name)).chain(own).collect();
+    for (name, real) in relations {
+        let Some(view) = database.schema_view(&real) else { continue };
         let schema = view.schema();
         let enums: Vec<(String, String)> = schema
             .checks

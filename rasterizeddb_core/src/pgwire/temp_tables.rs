@@ -132,6 +132,12 @@ fn prune(database: &Database, state: &mut SessionState) {
     state.temp_tables.retain(|t| database.has_table(&t.real));
 }
 
+/// The session's temporary tables, each as the session writes it and by its
+/// own name.
+pub(super) fn names(temps: &[TempTable]) -> Vec<(String, String)> {
+    temps.iter().map(|t| (t.name.clone(), t.real.clone())).collect()
+}
+
 /// Whether `stmt` is a `CREATE TEMP TABLE` ([`handle_create`]).
 pub(super) fn is_create(stmt: &str) -> bool {
     parse_create_temp(stmt).is_some()

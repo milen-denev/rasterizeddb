@@ -14233,7 +14233,14 @@ where
     // Enum types (`user_types`): a column, a cast and an `ORDER BY` of one
     // in their stored form, read in this statement's transaction so a type
     // the block created is seen.
-    let with_types = match crate::core::rql::user_types::rewrite(database, stmt, state.current_tx()).await {
+    // (Temporary tables are named by their own names further down.)
+    let with_types = if resolved || state.temp_tables.is_empty() {
+        crate::core::rql::user_types::rewrite(database, stmt, state.current_tx()).await
+    } else {
+        let rewritten = crate::core::rql::user_types::rewrite(database, stmt, state.current_tx());
+        Box::pin(crate::core::rql::user_types::with_temporaries(temp_tables::names(&state.temp_tables), rewritten)).await
+    };
+    let with_types = match with_types {
         Ok(text) => text,
         Err((code, message)) => {
             fail_statement(state, stream, code, &message).await?;
