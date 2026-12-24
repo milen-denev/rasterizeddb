@@ -28,7 +28,7 @@ async fn open(data: &std::path::Path) -> Embedded {
 }
 
 async fn connect(db: &Embedded, database: &str) -> Client {
-    db.connect_with(Options { database: database.to_string(), ..db.options() }).await.unwrap()
+    db.connect_with(Options { database: Some(database.to_string()), ..db.options() }).await.unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
