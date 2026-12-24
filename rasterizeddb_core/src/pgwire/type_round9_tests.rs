@@ -607,3 +607,27 @@ async fn keys_of_a_case_insensitive_text_are_listed_as_declared() {
     ])
     .await;
 }
+
+/// An array is no element of an array: beside `any` and `all` it is refused,
+/// where it was compared with each element and was never one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_array_is_no_element_of_one() {
+    answers(&["CREATE TABLE aq (id int, a int[], t text[], n int){u}", "INSERT INTO aq VALUES (1, '{1,2}', '{x}', 2), (2, '{3}', '{y,z}', 9)"], &[
+        ("SELECT id FROM aq WHERE a = ANY (ARRAY[1, 2])", "!42883 operator does not exist: integer[] = integer"),
+        ("SELECT id FROM aq WHERE a <> ALL (ARRAY[1])", "!42883 operator does not exist: integer[] <> integer"),
+        ("SELECT id FROM aq WHERE t = ANY ('{x}'::text[])", "!42883 operator does not exist: text[] = text"),
+        ("SELECT id FROM aq WHERE a = ANY (a)", "!42883 operator does not exist: integer[] = integer"),
+        ("SELECT id FROM aq WHERE a = ANY ('{1,2}')", "!42704 could not find array type for data type integer[]"),
+        ("SELECT id FROM aq WHERE n = ANY (a)", "1"),
+        ("SELECT id FROM aq WHERE a[1] = ANY (ARRAY[3, 4])", "2"),
+        ("SELECT id FROM aq WHERE 'z' = ANY (t)", "2"),
+        ("SELECT id FROM aq WHERE a = (SELECT a FROM aq WHERE id = 1)", "1"),
+        ("SELECT id FROM aq WHERE a = '{3}' AND id = ANY ('{1,2}')", "2"),
+    ])
+    .await;
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE aq (id int, a int[])").await;
+    assert_eq!(said(bound(&db, &mut s, "SELECT id FROM aq WHERE a = ANY ($1)", &["{1}"]).await), "!42704 could not find array type for data type integer[]");
+    assert_eq!(said(bound(&db, &mut s, "SELECT id FROM aq WHERE id = ANY ($1)", &["{1}"]).await), "");
+}

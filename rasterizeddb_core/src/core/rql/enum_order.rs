@@ -2259,6 +2259,7 @@ impl<'a> Pass<'a> {
             }
             for second in right {
                 refused(wire_types::no_operator(first.ty, op, second.ty))?;
+                no_element(first, op, second)?;
                 no_boolean(first, second)?;
                 no_boolean(second, first)?;
             }
@@ -2553,6 +2554,20 @@ fn refused(message: Option<String>) -> Read<()> {
     match message {
         Some(message) => Err(Stop::Refused(refusal("42883", message))),
         None => Ok(()),
+    }
+}
+
+/// Refuses an array beside `any(…)` or `all(…)` of an array: what it is
+/// compared with is an element, and no array has arrays for elements.
+fn no_element(value: &Prim, op: &str, among: &Prim) -> Read<()> {
+    let (Some(ty), Some(array)) = (value.ty.filter(|ty| is_array(*ty)), &among.array) else { return Ok(()) };
+    match array.ty {
+        Some(of) if is_array(of) => refused(wire_types::not_of_type(ty, op, element_of(of))),
+        ty_of if ty_of == Some(wire_types::UNKNOWN) || (ty_of.is_none() && array.kind == Kind::Param) => match wire_types::shown(ty) {
+            Some(name) => Err(Stop::Refused(refusal("42704", format!("could not find array type for data type {name}")))),
+            None => Ok(()),
+        },
+        _ => Ok(()),
     }
 }
 
