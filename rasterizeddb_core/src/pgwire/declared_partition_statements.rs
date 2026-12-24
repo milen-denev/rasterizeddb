@@ -249,7 +249,7 @@ where
             if state.transaction.is_some() {
                 fail_statement(state, stream, &code, &message).await
             } else {
-                send_error_response(stream, &code, &message).await
+                refuse_message(&mut state.error_in_batch, stream, &code, &message).await
             }
         }
     }
@@ -677,7 +677,7 @@ where
     }
     let own_block = match begin_own(database, state).await? {
         Ok(own) => own,
-        Err((code, message)) => return send_error_response(stream, &code, &message).await,
+        Err((code, message)) => return refuse_message(&mut state.error_in_batch, stream, &code, &message).await,
     };
     let result = Box::pin(run_statement_steps(database, state, statement)).await?;
     finish(database, state, stream, own_block, result.map(|()| tag.to_string()), &[]).await
@@ -1242,7 +1242,7 @@ where
     let own_block = match begin_own(database, state).await? {
         Ok(own) => own,
         Err((code, message)) => {
-            send_error_response(stream, &code, &message).await?;
+            refuse_message(&mut state.error_in_batch, stream, &code, &message).await?;
             return Ok(true);
         }
     };
@@ -1374,7 +1374,7 @@ where
     let own_block = match begin_own(database, state).await? {
         Ok(own) => own,
         Err((code, message)) => {
-            send_error_response(stream, &code, &message).await?;
+            refuse_message(&mut state.error_in_batch, stream, &code, &message).await?;
             return Ok(true);
         }
     };
@@ -3041,7 +3041,7 @@ where
 {
     let own_block = match begin_own(database, state).await? {
         Ok(own) => own,
-        Err((code, message)) => return send_error_response(stream, &code, &message).await,
+        Err((code, message)) => return refuse_message(&mut state.error_in_batch, stream, &code, &message).await,
     };
     if own_block && let Some(tx) = state.current_tx() {
         crate::core::rql::statement_snapshot::hand_over(&database.transactions, tx);
