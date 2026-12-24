@@ -9,7 +9,7 @@ use super::owner_tests::{Session, ok, send, session};
 use super::*;
 
 /// Acts as `role` (not a superuser) from now on; `None` is the superuser.
-fn act_as(s: &mut Session, role: Option<&str>) {
+pub(super) fn act_as(s: &mut Session, role: Option<&str>) {
     s.state.session_user = None;
     s.state.principal = match role {
         Some(name) => Principal { name: name.to_string(), superuser: false, authenticated: true },
@@ -19,7 +19,7 @@ fn act_as(s: &mut Session, role: Option<&str>) {
 
 /// The error of `sql`, which must fail. Bounded: a `COPY … FROM STDIN` that
 /// is not refused waits for its rows.
-async fn refused(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
+pub(super) async fn refused(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
     let ran = tokio::time::timeout(std::time::Duration::from_secs(60), send(db, s, sql)).await;
     match ran.unwrap_or_else(|_| panic!("{sql}: not refused")) {
         Ok(rows) => panic!("{sql}: expected a refusal, got {rows} rows"),
@@ -28,7 +28,7 @@ async fn refused(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
 }
 
 /// The first column of every row `sql` returns, or every line it copies out.
-async fn column(db: &Arc<Database>, s: &mut Session, sql: &str) -> Vec<String> {
+pub(super) async fn column(db: &Arc<Database>, s: &mut Session, sql: &str) -> Vec<String> {
     use tokio::io::AsyncReadExt;
     Box::pin(execute_recorded(db, &mut s.state, &mut s.server, sql, &[], false, None)).await.unwrap();
     let mut out = Vec::new();
@@ -1191,10 +1191,9 @@ async fn a_policy_held_for_a_views_owner_reads_an_invokers_view_as_the_reader() 
 }
 
 
-/// Row security turned on, or a policy made to hold the role, while its COPY
-/// is still being sent: none of the COPY's rows is kept. One that holds
-/// others, or was turned on for another table, leaves it alone, as does the
-/// block's own `DISABLE`.
+/// Row security turned on for a table while a role's COPY into it is still
+/// being sent waits for the COPY, as in PostgreSQL; for another table it does
+/// not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_copy_is_held_to_policies_that_come_while_it_is_sent() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1205,10 +1204,10 @@ async fn a_copy_is_held_to_policies_that_come_while_it_is_sent() {
     }
     let mut n = 0;
     for kind in kinds {
-        for (rows, meanwhile, kept) in [
-            (1, "ALTER TABLE {t} ENABLE ROW LEVEL SECURITY", false),
-            (3000, "ALTER TABLE {t} ENABLE ROW LEVEL SECURITY", false),
-            (3000, "ALTER TABLE secret ENABLE ROW LEVEL SECURITY", true),
+        for (rows, meanwhile, waits) in [
+            (1, "ALTER TABLE {t} ENABLE ROW LEVEL SECURITY", true),
+            (3000, "ALTER TABLE {t} ENABLE ROW LEVEL SECURITY", true),
+            (3000, "ALTER TABLE secret ENABLE ROW LEVEL SECURITY", false),
         ] {
             n += 1;
             let t = format!("loaded_{n}");
@@ -1231,7 +1230,10 @@ async fn a_copy_is_held_to_policies_that_come_while_it_is_sent() {
                     client.write_i32(data.len() as i32 + 4).await.unwrap();
                     client.write_all(&data).await.unwrap();
                     if from == 0 {
-                        ok(&db, &mut admin, &meanwhile.replace("{t}", &t)).await;
+                        ok(&db, &mut admin, "SET lock_timeout = '200ms'").await;
+                        let ran = send(&db, &mut admin, &meanwhile.replace("{t}", &t)).await;
+                        assert_eq!(ran.as_ref().is_err_and(|e| e.contains("55P03")), waits, "{kind}: {rows} rows, {meanwhile}: {ran:?}");
+                        ok(&db, &mut admin, "RESET lock_timeout").await;
                     }
                 }
                 client.write_u8(b'c').await.unwrap();
@@ -1251,13 +1253,8 @@ async fn a_copy_is_held_to_policies_that_come_while_it_is_sent() {
             let (ran, said) = tokio::join!(run, talk);
             ran.unwrap();
             let there = column(&db, &mut admin, &format!("SELECT count(*) FROM {t}")).await;
-            if kept {
-                assert_eq!((said, there), (Ok(()), vec![(2 * rows).to_string()]), "{kind}: {rows} rows, {meanwhile}");
-            } else {
-                let e = said.expect_err("the COPY went past the policies");
-                assert!(e.contains("0A000") && e.contains("row-level security"), "{e}");
-                assert_eq!(there, ["0"], "{kind}: {rows} rows, {meanwhile}");
-            }
+            assert_eq!((said, there), (Ok(()), vec![(2 * rows).to_string()]), "{kind}: {rows} rows, {meanwhile}");
+            ok(&db, &mut admin, &meanwhile.replace("{t}", &t)).await;
         }
     }
 }
@@ -1487,4 +1484,99 @@ async fn a_foreign_key_asks_for_references() {
         ],
     )
     .await;
+}
+
+/// A row that an `UPDATE` moves to another partition is held to the `UPDATE`'s
+/// policies, the view's check option and the constraints as a `BEFORE INSERT`
+/// trigger of that partition leaves it: PostgreSQL 18's answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_row_is_asked_again_after_the_triggers_where_it_goes() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE ROLE ra LOGIN PASSWORD 'pw'",
+        "CREATE TABLE p (id INT, k INT, v INT, CONSTRAINT vpos CHECK (v < 100)) PARTITION BY LIST (k)",
+        "CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1)",
+        "CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2)",
+        "INSERT INTO p VALUES (1, 1, 1), (2, 1, 2)",
+        "CREATE VIEW w AS SELECT * FROM p WHERE v < 20 WITH CHECK OPTION",
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON p TO ra",
+        "ALTER TABLE p ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY look ON p FOR SELECT USING (true)",
+        "CREATE POLICY change ON p FOR UPDATE USING (true) WITH CHECK (p.v < 20)",
+        "CREATE POLICY make ON p FOR INSERT WITH CHECK (false)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (n, (makes, role, sql, code)) in [
+        (50, Some("ra"), "UPDATE p SET k = 2 WHERE id = 1", Some("42501")),
+        (50, None, "UPDATE w SET k = 2 WHERE id = 1", Some("44000")),
+        (200, None, "UPDATE p SET k = 2 WHERE id = 1", Some("23514")),
+        (10, Some("ra"), "UPDATE p SET k = 2 WHERE id = 1", None),
+        (11, None, "UPDATE w SET k = 2 WHERE id = 2", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        act_as(&mut s, None);
+        ok(&db, &mut s, "DROP TRIGGER IF EXISTS b ON p2").await;
+        ok(&db, &mut s, &format!("CREATE FUNCTION f{n}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := {makes}; RETURN NEW; END $$")).await;
+        ok(&db, &mut s, &format!("CREATE TRIGGER b BEFORE INSERT ON p2 FOR EACH ROW EXECUTE FUNCTION f{n}()")).await;
+        act_as(&mut s, role);
+        match code {
+            Some(code) => {
+                let e = refused(&db, &mut s, sql).await;
+                assert!(e.contains(code), "{sql} with {makes}: {e}");
+            }
+            None => drop(ok(&db, &mut s, sql).await),
+        }
+    }
+    act_as(&mut s, None);
+    assert_eq!(column(&db, &mut s, "SELECT v FROM p2 ORDER BY id").await, ["10", "11"]);
+    assert_eq!(column(&db, &mut s, "SELECT count(*) FROM p1").await, ["0"]);
+}
+
+/// An `UPDATE` returns its rows before they move: one that moves a row past a
+/// trigger that may change it is refused, whole, and no other is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_a_trigger_may_change_as_it_moves_is_not_returned() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE p (id INT, k INT, v INT) PARTITION BY LIST (k)",
+        "CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1)",
+        "CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2)",
+        "CREATE TABLE p3 PARTITION OF p FOR VALUES IN (3)",
+        "INSERT INTO p VALUES (1, 1, 1), (2, 1, 2)",
+        "CREATE VIEW w AS SELECT * FROM p",
+        "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := 50; RETURN NEW; END $$",
+        "CREATE TRIGGER b BEFORE INSERT ON p2 FOR EACH ROW EXECUTE FUNCTION f()",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for sql in [
+        "UPDATE p SET k = 2 WHERE id = 1 RETURNING v",
+        "UPDATE p SET k = id RETURNING v",
+        "UPDATE w SET k = 2 WHERE id = 1 RETURNING v",
+        // (Its value is worked out by a function that is run first.)
+        "UPDATE p SET k = abs(-2) WHERE id = 1 RETURNING v",
+        "MERGE INTO p USING (SELECT 1 AS i) s ON p.id = s.i WHEN MATCHED THEN UPDATE SET k = 2 RETURNING p.v",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("0A000") && e.contains("RETURNING"), "{sql}: {e}");
+        assert_eq!(column(&db, &mut s, "SELECT v FROM p1 ORDER BY id").await, ["1", "2"], "{sql}");
+        assert_eq!(column(&db, &mut s, "SELECT count(*) FROM p").await, ["2"], "{sql}");
+    }
+    // It stays, it goes where no trigger is, or nothing of it is returned.
+    assert_eq!(column(&db, &mut s, "UPDATE p SET k = 1, v = 7 WHERE id = 1 RETURNING v").await, ["7"]);
+    assert_eq!(column(&db, &mut s, "UPDATE p SET k = 3 WHERE id = 1 RETURNING v").await, ["7"]);
+    ok(&db, &mut s, "UPDATE p SET k = 2 WHERE id = 2").await;
+    assert_eq!(column(&db, &mut s, "SELECT v FROM p2").await, ["50"]);
+    // (A MERGE is made of an UPDATE that returns its rows to the engine.)
+    for target in ["p", "w"] {
+        ok(&db, &mut s, "INSERT INTO p VALUES (4, 1, 4)").await;
+        let merge = format!("MERGE INTO {target} USING (SELECT 4 AS i) s ON {target}.id = s.i WHEN MATCHED THEN UPDATE SET k = 2");
+        ok(&db, &mut s, &merge).await;
+        assert_eq!(column(&db, &mut s, "DELETE FROM p2 WHERE id = 4 RETURNING v").await, ["50"], "{target}");
+    }
 }

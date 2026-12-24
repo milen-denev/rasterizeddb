@@ -295,21 +295,33 @@ where
         PolicyStatement::Create(p) => p.table.clone(),
         PolicyStatement::Alter { table, .. } | PolicyStatement::Drop { table, .. } | PolicyStatement::Toggle { table, .. } => table.clone(),
     };
-    if !relation_exists(database, &table, tx).await {
-        // Only a policy of its own may be missing with its table.
-        if matches!(&statement, PolicyStatement::Drop { if_exists: true, .. }) {
-            crate::core::notice::push("NOTICE", "00000", format!("relation \"{table}\" does not exist, skipping"));
-            return send_command_complete(stream, "DROP POLICY").await;
+    for locked in [false, true] {
+        if !relation_exists(database, &table, tx).await {
+            // Only a policy of its own may be missing with its table.
+            if matches!(&statement, PolicyStatement::Drop { if_exists: true, .. }) {
+                crate::core::notice::push("NOTICE", "00000", format!("relation \"{table}\" does not exist, skipping"));
+                return send_command_complete(stream, "DROP POLICY").await;
+            }
+            return fail_statement(state, stream, "42P01", &format!("relation \"{table}\" does not exist")).await;
         }
-        return fail_statement(state, stream, "42P01", &format!("relation \"{table}\" does not exist")).await;
-    }
-    if crate::core::rql::views::lookup(database, &table, tx).await.ok().flatten().is_some() {
-        return fail_statement(state, stream, "42809", &format!("\"{table}\" is not a table")).await;
-    }
-    if !state.principal.may_administer() {
-        let owns = privileges::load_shared(database, tx).await.is_ok_and(|rows| privileges::owns(&rows, &state.principal.name, &table));
-        if !owns {
-            return fail_statement(state, stream, "42501", &format!("must be owner of table {table}")).await;
+        if crate::core::rql::views::lookup(database, &table, tx).await.ok().flatten().is_some() {
+            return fail_statement(state, stream, "42809", &format!("\"{table}\" is not a table")).await;
+        }
+        if !state.principal.may_administer() {
+            let owns =
+                privileges::load_shared(database, tx).await.is_ok_and(|rows| privileges::owns(&rows, &state.principal.name, &table));
+            if !owns {
+                return fail_statement(state, stream, "42501", &format!("must be owner of table {table}")).await;
+            }
+        }
+        if locked {
+            break;
+        }
+        // Those who read or write it, or a partition of it, are done with it
+        // first, and the next find the policies as this statement leaves
+        // them. It may be another's, or gone, once it has been waited for.
+        if let Err(e) = rights_in_force::change_table(database, state, &table).await {
+            return fail_statement(state, stream, sqlstate_for(&e), &e).await;
         }
     }
     let existing = match policies::load(database, Some(&table), tx).await {
@@ -862,7 +874,8 @@ pub(super) async fn check(database: &Arc<Database>, state: &SessionState, stmt: 
     // What this session made for itself is its own, though the catalogue has
     // no owner for it.
     let own: Vec<&str> = state.own_tables.iter().chain(state.temp_tables.iter().map(|t| &t.real)).map(String::as_str).collect();
-    let asks = Asks { asked: &state.policy_reads, own: &own, engines: !state.role_rights(), reader: None };
+    let merged = state.merge_target.as_deref();
+    let asks = Asks { asked: &state.policy_reads, own: &own, engines: !state.role_rights(), reader: None, merged };
     check_reading(database, state.principal.name.as_str(), state.current_tx(), stmt, &asks).await
 }
 
@@ -927,6 +940,71 @@ struct Asks<'a> {
     /// Who reads what its views `WITH (security_invoker = true)` read, where
     /// that is not the role asked; in it `None` for a superuser.
     reader: Option<Option<&'a str>>,
+    /// The target of a `MERGE` the text is a step of: what is done with it was
+    /// asked by [`merge_refusal`].
+    merged: Option<&'a str>,
+}
+
+/// What a `MERGE` does with its target, for [`merge_refusal`].
+pub(super) struct MergeUse {
+    /// Each privilege its clauses need, and the columns they write; an
+    /// `INSERT` or `UPDATE` of no named column needs it on one of them.
+    pub(super) writes: Vec<(&'static str, Vec<String>)>,
+    /// Queries that read together what its expressions read. The first names
+    /// the target once more than the `MERGE` reads it.
+    pub(super) queries: Vec<String>,
+}
+
+/// The refusal of a `MERGE` into `target` by the session's role, asked before
+/// a row of it is read: each privilege its clauses need, whether or not a row
+/// comes to them, and SELECT on the columns it reads, as in PostgreSQL. Else
+/// whether it may read those columns and not the whole: its steps, which read
+/// whole rows, are then not to be asked ([`Asks::merged`]).
+pub(super) async fn merge_refusal(
+    database: &Arc<Database>,
+    state: &SessionState,
+    target: &str,
+    of: &MergeUse,
+) -> Result<bool, (&'static str, String)> {
+    let me = state.principal.name.as_str();
+    if state.principal.may_administer() || !state.role_rights() || state.own_tables.iter().any(|t| t == target) || state.temp_tables.iter().any(|t| t.name == target || t.real == target) {
+        return Ok(false);
+    }
+    let tx = state.current_tx();
+    let rows = privileges::load_shared(database, tx).await.map_err(|e| privileges::unreadable("privilege", &e))?;
+    let denied = || {
+        let noun = if database.schema_view(target).is_some() { "table" } else { "view" };
+        ("42501", format!("permission denied for {noun} {target}"))
+    };
+    for (privilege, columns) in &of.writes {
+        if privileges::allows(&rows, me, target, privilege) {
+            continue;
+        }
+        let granted = privileges::granted_columns(&rows, me, target, privilege);
+        if *privilege == "DELETE" || granted.is_empty() || !columns.iter().all(|c| granted.contains(c)) {
+            return Err(denied());
+        }
+    }
+    if privileges::allows(&rows, me, target, "SELECT") {
+        return Ok(false);
+    }
+    let granted = privileges::granted_columns(&rows, me, target, "SELECT");
+    for (at, query) in of.queries.iter().enumerate() {
+        let spaced = crate::core::sql_scan::spaced_identifiers(query);
+        let query = spaced.as_deref().unwrap_or(query);
+        let named = crate::core::rql::lock_set::relation_references(query).iter().filter(|r| r.name == target).count();
+        if named == 0 {
+            continue;
+        }
+        let Some(read) = reads_of(database, tx, target, query).await else { return Err(denied()) };
+        // One that is read for no column needs a right to any; so does the
+        // target of a MERGE that writes nothing.
+        let any = named > usize::from(at == 0) || of.writes.is_empty();
+        if (any && granted.is_empty()) || !read.iter().all(|c| granted.contains(c)) {
+            return Err(denied());
+        }
+    }
+    Ok(true)
 }
 
 /// The refusal of a `LOCK TABLE` of a table the role may not lock, as
@@ -1082,7 +1160,7 @@ pub(crate) async fn check_role(
     stmt: &str,
 ) -> Option<(&'static str, String)> {
     let none = std::collections::HashSet::new();
-    check_reading(database, me, tx, stmt, &Asks { asked: &none, own: &[], engines: false, reader: None }).await
+    check_reading(database, me, tx, stmt, &Asks { asked: &none, own: &[], engines: false, reader: None, merged: None }).await
 }
 
 /// [`check_role`] of `stmt`, which `me` reads inside the statement of
@@ -1095,7 +1173,7 @@ pub(crate) async fn check_role_read_by(
     stmt: &str,
 ) -> Option<(&'static str, String)> {
     let none = std::collections::HashSet::new();
-    check_reading(database, me, tx, stmt, &Asks { asked: &none, own: &[], engines: false, reader: Some(reader) }).await
+    check_reading(database, me, tx, stmt, &Asks { asked: &none, own: &[], engines: false, reader: Some(reader), merged: None }).await
 }
 
 /// [`check_role`], as `asks` says.
@@ -1106,7 +1184,7 @@ async fn check_reading(
     stmt: &str,
     asks: &Asks<'_>,
 ) -> Option<(&'static str, String)> {
-    let Asks { asked, own, engines, reader } = *asks;
+    let Asks { asked, own, engines, reader, merged } = *asks;
     // A name the scan below reads otherwise than the parsers do (a space
     // that is not ASCII) would be asked about as no relation at all.
     if !stmt.is_ascii()
@@ -1209,7 +1287,7 @@ async fn check_reading(
         }
         return None;
     }
-    let locking = locking_read(stmt);
+    let locked = if locking_read(stmt) { crate::core::rql::lock_set::locked_starts(stmt) } else { Vec::new() };
     for r in crate::core::rql::lock_set::relation_references(stmt) {
         if r.name.starts_with("__") || !relation_exists(database, &r.name, tx).await {
             continue;
@@ -1217,7 +1295,7 @@ async fn check_reading(
         // What this reference does, from the keyword written before it, so
         // a data-modifying CTE (`WITH d AS (DELETE FROM t …) SELECT …`)
         // needs DELETE on t, not SELECT (roles plan R1).
-        let privilege = if r.mode == crate::core::mvcc::table_locks::TableMode::AccessShare {
+        let privilege = if !r.is_written() {
             "SELECT"
         } else {
             written_as(stmt, r.span.start).unwrap_or(write)
@@ -1225,10 +1303,12 @@ async fn check_reading(
         if privilege == "SELECT" && asked.contains(&r.name) {
             continue;
         }
+        let merged = merged == Some(r.name.as_str());
         // A locking read needs UPDATE besides SELECT, as in PostgreSQL: on
         // one column is enough.
         if privilege == "SELECT"
-            && locking
+            && !merged
+            && locked.contains(&r.span.start)
             && !privileges::allows(&rows, me, &r.name, "UPDATE")
             && privileges::granted_columns(&rows, me, &r.name, "UPDATE").is_empty()
         {
@@ -1251,7 +1331,9 @@ async fn check_reading(
             true => drawn_column(database, &r.name),
             false => None,
         };
-        let refused = if privileges::allows(&rows, me, &r.name, privilege) {
+        let refused = if merged {
+            false
+        } else if privileges::allows(&rows, me, &r.name, privilege) {
             privilege != "SELECT" && reads_asked && {
                 let after = stmt.get(r.span.end..).unwrap_or("");
                 (privilege == "INSERT" && !may_update_on_conflict(&rows, me, &r.name, after))
@@ -1684,24 +1766,21 @@ fn insert_targets(database: &Arc<Database>, table: &str, after: &str, of_view: O
     Some(crate::core::rql::nullable::visible_fields(fields).into_iter().map(|f| f.name).take(width).collect())
 }
 
-/// The columns of `table` that `stmt`, one `INSERT` or `UPDATE` of it,
-/// writes; none where that cannot be told.
+/// The columns of `table` that `stmt` writes, in its one `INSERT` or `UPDATE`
+/// of it or in one of its `WITH`; none where that cannot be told.
 pub(super) fn written_columns(database: &Arc<Database>, stmt: &str, table: &str) -> Vec<String> {
-    let stmt = crate::core::sql_scan::after_leading_comments(stmt);
-    let is = |verb: &str| crate::core::sql_scan::starts_with_keyword(stmt, verb);
     let refs = crate::core::rql::lock_set::relation_references(stmt);
-    let mut written = refs.iter().filter(|r| r.is_written());
+    let mut written = refs.iter().filter(|r| r.is_written() && r.name.eq_ignore_ascii_case(table));
     let (Some(r), None) = (written.next(), written.next()) else { return Vec::new() };
-    if !r.name.eq_ignore_ascii_case(table) {
-        return Vec::new();
-    }
     let after = stmt.get(r.span.end..).unwrap_or("");
-    let columns = if is("INSERT") {
-        insert_targets(database, table, after, None)
-    } else if is("UPDATE") {
-        set_targets(to_its_end(after))
-    } else {
-        None
+    let columns = match written_as(stmt, r.span.start) {
+        Some("INSERT") => {
+            let changed = set_on_conflict(after).unwrap_or_default();
+            insert_targets(database, table, after, None).map(|to| to.into_iter().chain(changed).collect())
+        }
+        // (A `MERGE` writes each row by a statement of its own.)
+        Some("UPDATE") if !crate::core::rql::merge::is_merge(crate::core::sql_scan::after_leading_comments(stmt)) => set_targets(to_its_end(after)),
+        _ => None,
     };
     columns.unwrap_or_default()
 }

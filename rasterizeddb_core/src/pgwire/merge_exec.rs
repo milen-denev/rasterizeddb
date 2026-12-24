@@ -332,11 +332,101 @@ fn last_word(text: &str) -> &str {
 }
 
 /// Runs the locking read `sql` of the target ([`policy_paths::LocksRead`]).
-async fn query_target(database: &Arc<Database>, state: &mut SessionState, sql: &str, held: bool) -> io::Result<Result<super::trigger_exec::Rows, String>> {
+async fn query_target(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    sql: &str,
+    held: bool,
+    asked: Option<&str>,
+) -> io::Result<Result<super::trigger_exec::Rows, String>> {
     let reading = policy_paths::LocksRead::when(state, held);
-    let read = query(database, &mut *reading.state, sql).await;
+    let read = query_step(database, &mut *reading.state, sql, asked).await;
     drop(reading);
     read
+}
+
+/// Runs one of the statements a `MERGE` is made of; `asked` is its target
+/// where the role's rights to that were asked of the `MERGE` whole
+/// ([`target_rights`]): it reads whole rows, of which the role may read some
+/// columns only.
+async fn query_step(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    sql: &str,
+    asked: Option<&str>,
+) -> io::Result<Result<super::trigger_exec::Rows, String>> {
+    let Some(asked) = asked else { return query(database, state, sql).await };
+    let step = AskedTarget::begin(state, asked);
+    query(database, &mut *step.state, sql).await
+}
+
+/// Sets `SessionState::merge_target` while it lives.
+struct AskedTarget<'a> {
+    state: &'a mut SessionState,
+    was: Option<String>,
+}
+
+impl<'a> AskedTarget<'a> {
+    fn begin(state: &'a mut SessionState, target: &str) -> AskedTarget<'a> {
+        let was = state.merge_target.replace(target.to_string());
+        AskedTarget { state, was }
+    }
+}
+
+impl Drop for AskedTarget<'_> {
+    fn drop(&mut self) {
+        self.state.merge_target = self.was.take();
+    }
+}
+
+/// Asks the session's role for what `merge` does with its target
+/// ([`privilege_statements::merge_refusal`]): whether its steps are not to be
+/// asked again.
+async fn target_rights(database: &Arc<Database>, state: &SessionState, merge: &Merge, fields: &[SchemaField]) -> Result<bool, Failure> {
+    if !policy_paths::held_role(state) {
+        return Ok(false);
+    }
+    fn values<'v>(list: impl Iterator<Item = &'v String>) -> Vec<String> {
+        list.filter(|v| !v.eq_ignore_ascii_case("DEFAULT")).map(|v| format!("({v})")).collect()
+    }
+    let stored = |name: &str| field(fields, name).map(|f| f.name.clone());
+    let mut writes: Vec<(&'static str, Vec<String>)> = Vec::new();
+    // What sees the target's row, and what sees the source's alone.
+    let (mut of_both, mut of_source) = (vec![format!("({})", merge.on)], Vec::new());
+    for clause in &merge.clauses {
+        let of_row = if clause.kind == WhenKind::NotMatchedByTarget { &mut of_source } else { &mut of_both };
+        of_row.extend(clause.condition.as_ref().map(|c| format!("({c})")));
+        match &clause.action {
+            Action::Update(set) => {
+                writes.push(("UPDATE", set.iter().filter_map(|(c, _)| stored(c)).collect()));
+                of_row.extend(values(set.iter().map(|(_, v)| v)));
+            }
+            Action::Insert { columns, values: given } => {
+                let given = given.as_deref().unwrap_or_default();
+                let into = match columns {
+                    Some(columns) => columns.iter().filter_map(|c| stored(c)).collect(),
+                    None => fields.iter().take(given.len()).map(|f| f.name.clone()).collect(),
+                };
+                writes.push(("INSERT", into));
+                of_row.extend(values(given.iter()));
+            }
+            Action::Delete => writes.push(("DELETE", Vec::new())),
+            Action::Nothing => {}
+        }
+    }
+    of_both.extend(merge.returning.clone());
+    let target = quote_ident(&merge.target);
+    let mut queries =
+        vec![format!("SELECT {} FROM {target} AS {}, {}", of_both.join(", "), quote_ident(&merge.target_alias), merge.source)];
+    if !of_source.is_empty() {
+        queries.push(format!("SELECT {} FROM {}", of_source.join(", "), merge.source));
+    }
+    let all = queries.join(" ");
+    let some = Box::pin(super::privilege_statements::merge_refusal(database, state, &merge.target, &super::privilege_statements::MergeUse { writes, queries }))
+        .await
+        .map_err(|(code, message)| (code.to_string(), message))?;
+    // What a function reads is asked where it runs: each step asks then.
+    Ok(some && !policy_paths::calls_a_routine(database, &all).await)
 }
 
 async fn holds(database: &Arc<Database>, state: &mut SessionState, with: &With, condition: &str) -> io::Result<Result<bool, Failure>> {
@@ -545,7 +635,9 @@ pub(super) async fn run_as_caller(
     // Its rows to this buffer, never a native session's answer.
     let was_capturing = std::mem::replace(&mut state.native_capture, false);
     let kept_result = state.native_result.take();
+    let before = super::told_keys::body_begins(state, sql, client_text);
     let ran = internal_run(Box::pin(execute_inner_statement(database, state, &mut sink, sql, result_formats, omit_description))).await;
+    super::told_keys::body_ends(state, before);
     state.native_capture = was_capturing;
     state.native_result = kept_result;
     state.view_internal = was_internal;
@@ -896,6 +988,8 @@ struct Run<'a> {
     outputs: Vec<Output>,
     /// The target's name as it is written.
     target: String,
+    /// It again, where its steps are not to be asked for the rights to it.
+    asked: Option<&'a str>,
     /// What an `INSERT` gives back: a row inserted and not returned need not
     /// be one the role may read.
     inserted: &'static str,
@@ -1117,6 +1211,14 @@ impl Run<'_> {
         Ok(Ok(()))
     }
 
+    /// Before an `UPDATE`: it returns the rows it wrote, which the client does
+    /// not see unless the `MERGE` has a `RETURNING` (`moved_rows`).
+    fn rows_unseen(&self, state: &mut SessionState) {
+        if self.merge.returning.is_none() && !self.database.declared_partitions.is_empty() {
+            state.moved = Some(StdArc::new(super::moved_rows::Moved::unseen()));
+        }
+    }
+
     /// Writes what `chosen` says, and answers its `RETURNING`. Without a key,
     /// `unwritten` are the values of the rows still to be written.
     async fn write(
@@ -1143,7 +1245,10 @@ impl Run<'_> {
             Ok(text) => self.with.before(text),
             Err(e) => return Ok(Err(e)),
         };
-        let stored = match query(self.database, state, &text).await? {
+        if matches!(chosen.clause.action, Action::Update(_)) {
+            self.rows_unseen(state);
+        }
+        let stored = match query_step(self.database, state, &text, self.asked).await? {
             Ok(rows) => rows.rows,
             Err(e) => return Ok(Err(failure(e))),
         };
@@ -1189,7 +1294,7 @@ impl Run<'_> {
             return Ok(Ok(0));
         }
         let text = format!("SELECT count(*) FROM {} WHERE {named}", self.target);
-        Ok(match query(self.database, state, &text).await? {
+        Ok(match query_step(self.database, state, &text, self.asked).await? {
             Ok(rows) => Ok(rows.rows.first().and_then(|r| r.first()).cloned().flatten().and_then(|n| n.parse().ok()).unwrap_or(0)),
             Err(e) => Err(failure(e)),
         })
@@ -1309,7 +1414,8 @@ impl Run<'_> {
         let any: Vec<String> = names.iter().map(|n| format!("({n})")).collect();
         let any = any.join(" OR ");
         let text = format!("UPDATE {} SET {} WHERE {any} RETURNING *", self.target, items.join(", "));
-        let stored = match query(self.database, state, &text).await? {
+        self.rows_unseen(state);
+        let stored = match query_step(self.database, state, &text, self.asked).await? {
             Ok(rows) => rows.rows,
             Err(e) => return Ok(Err(failure(e))),
         };
@@ -1463,6 +1569,11 @@ async fn merge_rows(
     let columns_list = fields.iter().map(|f| quote_ident(&f.name)).collect::<Vec<_>>().join(", ");
     let keyed = crate::core::rql::triggers::key_columns(schema).is_some();
 
+    let asked = match Box::pin(target_rights(database, state, merge, &fields)).await {
+        Ok(asked) => asked.then_some(merge.target.as_str()),
+        Err(e) => return Ok(Err(e)),
+    };
+
     // What the policies ask of a row it updates, and of one it deletes. A
     // temporary table goes by its real name.
     let table = state.temp_tables.iter().find(|t| t.name == merge.target).map_or_else(|| merge.target.clone(), |t| t.real.clone());
@@ -1520,6 +1631,7 @@ async fn merge_rows(
         source: &source,
         outputs: merge.returning.as_ref().map(|list| outputs(list, merge, &source.names, &fields, false)).unwrap_or_default(),
         target: target.clone(),
+        asked,
         inserted: if merge.returning.is_none() && (into != MergeInto::Table || policy_paths::held_role(state)) { "1" } else { "*" },
         result_formats,
         omit_description,
@@ -1554,7 +1666,7 @@ async fn merge_rows(
     // in neither, where read after it would be one that no source row matches.
     let mut every: Vec<(Values, String, usize)> = Vec::new();
     if merge.clauses.iter().any(|c| c.kind == WhenKind::NotMatchedBySource) {
-        let all = match query(database, state, &format!("SELECT {columns_list} FROM {target}")).await? {
+        let all = match query_step(database, state, &format!("SELECT {columns_list} FROM {target}"), asked).await? {
             Ok(rows) => rows,
             Err(e) => return Ok(Err(failure(e))),
         };
@@ -1571,7 +1683,7 @@ async fn merge_rows(
             Err(e) => return Ok(Err(e)),
         };
         let text = format!("SELECT {columns_list} FROM {target} AS {target_alias} WHERE {on}{matched_lock}");
-        let found = match query_target(database, state, &with.before(text), target_held).await? {
+        let found = match query_target(database, state, &with.before(text), target_held, asked).await? {
             Ok(rows) => rows,
             Err(e) => return Ok(Err(failure(e))),
         };
@@ -1608,7 +1720,7 @@ async fn merge_rows(
         // and all. One that is gone by now has nothing to be done to it.
         if kind == WhenKind::NotMatchedBySource && lock_rest && let Some(read) = &row {
             let again = format!("SELECT {columns_list} FROM {target} WHERE {} FOR UPDATE", run.named(read));
-            let found = match query_target(database, state, &again, target_held).await? {
+            let found = match query_target(database, state, &again, target_held, asked).await? {
                 Ok(rows) => rows,
                 Err(e) => return Ok(Err(failure(e))),
             };

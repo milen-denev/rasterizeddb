@@ -366,3 +366,122 @@ async fn a_merge_reads_the_source_columns_it_names() {
     ];
     all(&db, &mut s, "", &one).await;
 }
+
+/// A `MERGE` asks for the columns of its target it reads, and for each right
+/// its clauses need, whether or not a row comes to them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_reads_the_target_columns_it_names() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["r1", "r2", "r3"]).await;
+    for sql in [
+        "CREATE TABLE mt (id int primary key, a int, b int)",
+        "CREATE TABLE ms (id int primary key, x int)",
+        "INSERT INTO mt VALUES (1, 1, 1), (2, 2, 2)",
+        "INSERT INTO ms VALUES (1, 10), (3, 30)",
+        "CREATE FUNCTION top_b() RETURNS int LANGUAGE sql AS 'SELECT max(b) FROM mt'",
+        "GRANT SELECT ON ms TO r1, r2, r3",
+        "GRANT SELECT (id), UPDATE (a), INSERT (id, a) ON mt TO r1",
+        "GRANT UPDATE (a) ON mt TO r2",
+        "GRANT SELECT (id), DELETE ON mt TO r3",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("r1"));
+    let on = "MERGE INTO mt USING ms ON mt.id = ms.id WHEN";
+    let cases: Vec<(String, bool)> = [
+        ("MATCHED THEN UPDATE SET a = ms.x", false),
+        ("MATCHED THEN UPDATE SET a = ms.x WHEN NOT MATCHED THEN INSERT (id, a) VALUES (ms.id, ms.x)", false),
+        ("MATCHED THEN UPDATE SET a = 1 RETURNING mt.id, old.id", false),
+        ("MATCHED THEN DO NOTHING", false),
+        ("MATCHED THEN UPDATE SET a = (SELECT max(m.id) FROM mt m)", false),
+        ("MATCHED AND mt.b = 1 THEN UPDATE SET a = ms.x", true),
+        ("MATCHED THEN UPDATE SET b = ms.x", true),
+        ("MATCHED THEN UPDATE SET a = mt.a + 1", true),
+        ("MATCHED THEN UPDATE SET a = (SELECT max(m.b) FROM mt m)", true),
+        ("MATCHED THEN UPDATE SET a = top_b()", true),
+        ("MATCHED THEN UPDATE SET a = 1 RETURNING mt.b", true),
+        ("MATCHED THEN UPDATE SET a = 1 RETURNING old.b", true),
+        ("MATCHED THEN UPDATE SET a = 1 RETURNING *", true),
+        ("MATCHED AND mt IS NOT NULL THEN UPDATE SET a = 1", true),
+        ("MATCHED AND false THEN DELETE", true),
+        ("NOT MATCHED THEN INSERT VALUES (ms.id, 1, 1)", true),
+        ("NOT MATCHED BY SOURCE THEN UPDATE SET a = 0", false),
+        ("NOT MATCHED BY SOURCE AND b = 2 THEN UPDATE SET a = 0", true),
+    ]
+    .iter()
+    .map(|(rest, refused)| (format!("{on} {rest}"), *refused))
+    .collect();
+    let cases: Vec<(&str, bool)> = cases.iter().map(|(sql, refused)| (sql.as_str(), *refused)).collect();
+    all(&db, &mut s, "", &cases).await;
+    act_as(&mut s, Some("r2"));
+    let none = [
+        ("MERGE INTO mt USING ms ON true AND ms.id = 1 WHEN MATCHED THEN UPDATE SET a = 1", false),
+        ("MERGE INTO mt USING ms ON ms.id = 1 WHEN MATCHED THEN DO NOTHING", true),
+        ("MERGE INTO mt USING ms ON mt.id = ms.id WHEN MATCHED THEN UPDATE SET a = 1", true),
+    ];
+    all(&db, &mut s, "", &none).await;
+    act_as(&mut s, Some("r3"));
+    all(&db, &mut s, "", &[(&format!("{on} MATCHED THEN DELETE"), false)]).await;
+    act_as(&mut s, Some("r1"));
+    ok(&db, &mut s, &format!("{on} MATCHED THEN UPDATE SET a = ms.x WHEN NOT MATCHED THEN INSERT (id, a) VALUES (ms.id, ms.x)")).await;
+    act_as(&mut s, None);
+    let rows = q(&db, &mut s, "SELECT string_agg(id || ':' || a, ',' ORDER BY id) FROM mt").await.unwrap();
+    assert_eq!(rows, vec![vec![Some("1:10,2:2,3:30".to_string())]]);
+}
+
+/// A row lock asks UPDATE of the tables whose rows it locks, and of no other
+/// the statement reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_lock_asks_for_what_it_locks() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["r1"]).await;
+    for sql in [
+        "CREATE TABLE la (id int primary key, v int)",
+        "CREATE TABLE lb (id int primary key, v int)",
+        "CREATE TABLE lc (id int)",
+        "INSERT INTO la VALUES (1, 1), (2, 2)",
+        "INSERT INTO lb VALUES (1, 1)",
+        "GRANT SELECT ON la, lb TO r1",
+        "GRANT UPDATE (v) ON la TO r1",
+        "GRANT INSERT ON lc TO r1",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("r1"));
+    let cases = [
+        ("SELECT la.id FROM la, lb WHERE la.id = lb.id FOR UPDATE OF la", false),
+        ("SELECT id FROM la WHERE id IN (SELECT id FROM lb) FOR UPDATE", false),
+        ("SELECT id, (SELECT max(v) FROM lb) FROM la FOR UPDATE", false),
+        ("SELECT id FROM la WHERE EXISTS (SELECT 1 FROM lb WHERE lb.id = la.id) FOR SHARE", false),
+        ("INSERT INTO lc SELECT id FROM la FOR UPDATE", false),
+        ("SELECT la.id FROM la, lb WHERE la.id = lb.id FOR UPDATE", true),
+        ("SELECT la.id FROM la, lb WHERE la.id = lb.id FOR UPDATE OF la FOR SHARE OF lb", true),
+        ("SELECT q.id FROM (SELECT id FROM lb) q FOR UPDATE", true),
+        ("INSERT INTO lc SELECT id FROM lb FOR UPDATE", true),
+    ];
+    all(&db, &mut s, "", &cases).await;
+}
+
+/// An `ALTER … USING f(a)` or an index over `f(a)` by who does not own the
+/// table is refused for that, whatever its function is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_is_its_owners_before_a_function_is_looked_at() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["r1"]).await;
+    for sql in [
+        "CREATE TABLE la (id int primary key, v int)",
+        "CREATE TABLE lb (id int primary key, v int)",
+        "CREATE FUNCTION rf(int) RETURNS int LANGUAGE sql AS 'SELECT max(v) FROM lb'",
+        "GRANT SELECT, UPDATE ON la, lb TO r1",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("r1"));
+    for sql in ["ALTER TABLE la ALTER COLUMN v TYPE bigint USING rf(v)", "CREATE INDEX la_f ON la (rf(v))"] {
+        let error = q(&db, &mut s, sql).await.expect_err(sql);
+        assert!(error.contains("42501") && error.contains("must be owner of table la"), "{sql}: {error}");
+    }
+}

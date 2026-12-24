@@ -1884,8 +1884,10 @@ the native protocol, and the MySQL and SQL Server front ends.
     role that may write a table but not read it needs SELECT on those
     columns, as in PostgreSQL. `*` and a whole row (`to_jsonb(t)`) read
     every column. `ON CONFLICT … DO UPDATE` needs UPDATE on what it sets.
-    `MERGE` needs SELECT on the whole target and on the columns of its source
-    that it names. Over the MySQL and SQL Server protocols, what a write reads
+    `MERGE` needs SELECT on the columns of its target and source that it
+    names, and each right its clauses need whether or not a row comes to them;
+    one that calls a `CREATE FUNCTION` function needs SELECT on the whole
+    target. Over the MySQL and SQL Server protocols, what a write reads
     is not asked for.
   - `ALTER DEFAULT PRIVILEGES … ON TABLES|SEQUENCES|FUNCTIONS` applies to
     each new object of its kind.
@@ -1902,9 +1904,13 @@ the native protocol, and the MySQL and SQL Server front ends.
   - Predicates go in before the scan, so indexes still serve them.
   - New rows are checked as stored, defaults filled.
   - `COPY … FROM` into a table whose policies hold the role is refused
-    (0A000), as in PostgreSQL. A policy that comes to hold it while the rows
-    are being sent refuses the COPY too, and none of its rows is kept;
-    PostgreSQL's `ALTER TABLE` waits for the COPY instead.
+    (0A000), as in PostgreSQL. An `ALTER TABLE … ENABLE ROW LEVEL SECURITY`
+    waits for a COPY that is being sent.
+  - A statement is held to the policies, the grants and the views as they
+    are once it has its tables' locks, in a `REPEATABLE READ` block too. The
+    statements that change a table's policies take `ACCESS EXCLUSIVE` on it,
+    and those that change a view take it on the view, until their
+    transaction ends.
   - `INSERT … ON CONFLICT` checks each proposed row by the `INSERT`
     policies, whether or not it conflicts, and by the `SELECT` ones when
     the clause names a key or a constraint. `DO UPDATE` holds the row there

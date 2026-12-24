@@ -146,6 +146,72 @@ async fn a_role_is_told_what_it_may_read_or_wrote() {
     }
 }
 
+/// The same of a write a trigger's body does, and of a row that a trigger
+/// changes: the columns the statement that writes it names. A body run as its
+/// owner is told what the owner is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_is_told_what_a_body_wrote() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE inr (id int PRIMARY KEY, a int NOT NULL, b int CHECK (b < 10))",
+        "INSERT INTO inr VALUES (1, 1, 1)",
+        "CREATE TABLE outr (id int, v int)",
+        "CREATE TABLE dfr (id int, v int)",
+        "CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+         IF new.id = 1 THEN INSERT INTO inr VALUES (101, 1, new.v); \
+         ELSIF new.id = 2 THEN UPDATE inr SET b = new.v WHERE id = 1; \
+         ELSIF new.id = 3 THEN INSERT INTO inr (id, a) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET b = 77; \
+         ELSIF new.id = 4 THEN EXECUTE 'INSERT INTO inr (id, b, a) VALUES (9, 77, 1)'; \
+         ELSE INSERT INTO inr VALUES (1, 1, 5); END IF; RETURN new; END $$",
+        "CREATE FUNCTION td() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN \
+         INSERT INTO inr VALUES (CASE WHEN new.id = 1 THEN 101 ELSE 1 END, 1, new.v); RETURN new; END $$",
+        "CREATE TRIGGER t BEFORE INSERT ON outr FOR EACH ROW EXECUTE FUNCTION tf()",
+        "CREATE TRIGGER t BEFORE INSERT ON dfr FOR EACH ROW EXECUTE FUNCTION td()",
+        "CREATE TABLE own (id int PRIMARY KEY, a int, b int CHECK (b < 10), c int DEFAULT 1)",
+        "INSERT INTO own VALUES (9, 9, 9)",
+        "CREATE FUNCTION tb() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN new.b := 77; RETURN new; END $$",
+        "CREATE TRIGGER t BEFORE INSERT OR UPDATE ON own FOR EACH ROW EXECUTE FUNCTION tb()",
+        "CREATE ROLE r9t_b",
+        "GRANT INSERT ON outr, dfr TO r9t_b",
+        "GRANT INSERT, UPDATE, SELECT (id) ON inr TO r9t_b",
+        "GRANT INSERT (id, a), UPDATE (a), SELECT (id) ON own TO r9t_b",
+        "CREATE ROLE r9t_n",
+        "GRANT INSERT ON outr, dfr, inr TO r9t_n",
+        "CREATE TABLE bt (id int PRIMARY KEY, a int, b int CHECK (b < 10), c int DEFAULT 1)",
+        "INSERT INTO bt VALUES (9, 9, 9, 9)",
+        "CREATE VIEW bv AS SELECT id, a, b AS bb, c FROM bt",
+        "CREATE TABLE o2 (id int)",
+        "CREATE FUNCTION tv() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO bv (id, bb) VALUES (3, 60); RETURN new; END $$",
+        "CREATE TRIGGER t BEFORE INSERT ON o2 FOR EACH ROW EXECUTE FUNCTION tv()",
+        "GRANT INSERT, UPDATE, SELECT ON bv TO r9t_b",
+        "GRANT SELECT (id) ON bt TO r9t_b",
+        "GRANT INSERT ON o2 TO r9t_b",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (who, sql, expected) in [
+        ("r9t_b", "INSERT INTO outr VALUES (1, 50)", "23514|Failing row contains (id, a, b) = (101, 1, 50)."),
+        ("r9t_b", "INSERT INTO outr VALUES (2, 50)", "23514|Failing row contains (id, b) = (1, 50)."),
+        ("r9t_b", "INSERT INTO outr VALUES (3, 1)", "23514|Failing row contains (id, a, b) = (1, 1, 77)."),
+        ("r9t_b", "INSERT INTO outr VALUES (4, 1)", "23514|Failing row contains (id, a, b) = (9, 1, 77)."),
+        ("r9t_b", "INSERT INTO outr VALUES (5, 1)", "23505|Key (id)=(1) already exists."),
+        ("r9t_n", "INSERT INTO outr VALUES (5, 1)", "23505|-"),
+        ("r9t_n", "INSERT INTO dfr VALUES (1, 50)", "23514|Failing row contains (101, 1, 50)."),
+        ("r9t_n", "INSERT INTO dfr VALUES (5, 1)", "23505|Key (id)=(1) already exists."),
+        ("r9t_b", "INSERT INTO own (id, a) VALUES (1, 2)", "23514|Failing row contains (id, a) = (1, 2)."),
+        ("r9t_b", "UPDATE own SET a = 3 WHERE id = 9", "23514|Failing row contains (id, a) = (9, 3)."),
+        // Through a view, whose columns have other names.
+        ("r9t_b", "INSERT INTO bv (id, bb) VALUES (1, 50)", "23514|Failing row contains (id, b) = (1, 50)."),
+        ("r9t_b", "UPDATE bv SET bb = 50 WHERE id = 9", "23514|Failing row contains (id, b) = (9, 50)."),
+        ("r9t_b", "INSERT INTO o2 VALUES (1)", "23514|Failing row contains (id, b) = (3, 60)."),
+    ] {
+        s.state.principal = role(who);
+        let [code, _, detail, ..] = fields(&db, &mut s, sql).await;
+        assert_eq!([code, detail].join("|"), expected, "{who}: {sql}");
+    }
+}
+
 /// A write done row by row, and what a `COMMIT` finds, answer as a plain
 /// statement does: alone, in a block and at its end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

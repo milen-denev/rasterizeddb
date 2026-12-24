@@ -8283,6 +8283,8 @@ async fn process_native_request_plain(
     // executions is asked here, every time: an open block, a policy that
     // reads statements, and what `learned_needs_session_path` lists.
     let mut exec_template = exec_template;
+    // Read before the checks below ask what the role may do.
+    let rights = session.and_then(crate::pgwire::NativeSession::rights_at);
     let mut ready: Option<crate::pgwire::NativeTextStep> = None;
     if let Some(session) = session
         && exec_template.is_some()
@@ -8573,7 +8575,7 @@ async fn process_native_request_plain(
 
     #[cfg(not(feature = "query_stats"))]
     {
-        as_reader(reader, run_native_query_in(&query, context.database, session, exec_template, ready, statement_timeout, notices)).await
+        as_reader(reader, run_native_query_in(&query, context.database, session, exec_template, ready, statement_timeout, notices, rights)).await
     }
 
     // Recorded for `SHOW QUERIES` the same way a statement arriving over the
@@ -8584,7 +8586,7 @@ async fn process_native_request_plain(
         let Some(recording) = crate::core::query_stats::begin() else {
             return as_reader(
                 reader,
-                run_native_query_in(&query, context.database, session, exec_template, ready, statement_timeout, notices),
+                run_native_query_in(&query, context.database, session, exec_template, ready, statement_timeout, notices, rights),
             )
             .await;
         };
@@ -8592,7 +8594,7 @@ async fn process_native_request_plain(
         let response = crate::core::query_stats::observe(recording.probe(), async {
             let response = as_reader(
                 reader,
-                run_native_query_in(&query, context.database, session, exec_template, ready, statement_timeout, notices),
+                run_native_query_in(&query, context.database, session, exec_template, ready, statement_timeout, notices, rights),
             )
             .await;
             // Counted inside the scope: outside it the statement's counters are
@@ -8733,6 +8735,8 @@ async fn run_native_query_in(
     ready: Option<crate::pgwire::NativeTextStep>,
     statement_timeout: Option<std::time::Duration>,
     notices: bool,
+    // The generation the rights of a role held to them were asked at.
+    rights: Option<u64>,
 ) -> Vec<u8> {
     let response = match session {
         Some(session) => {
@@ -8748,7 +8752,10 @@ async fn run_native_query_in(
             // `Send` up to here, at its own recursion limit, and not through
             // all a statement may run.
             let running: std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send + '_>> =
-                Box::pin(run_native_query_learning(query, database.clone(), session, template, ready));
+                match rights {
+                    None => Box::pin(run_native_query_learning(query, database.clone(), session, template, ready)),
+                    Some(seen) => Box::pin(run_native_in_force(query, database.clone(), session, template, ready, seen)),
+                };
             // For a cancelable request: the statement a `CANCEL` carrying its
             // token stops, for as long as it runs and no longer (the guard
             // clears the slot on every way out).
@@ -8780,6 +8787,33 @@ async fn run_native_query_in(
     };
     crate::core::rql::sequence_catalog::flush(&database).await;
     response
+}
+
+/// [`run_native_query_learning`] for a role held to its rights, asked at
+/// generation `seen`: the statement's tables are locked first, and one whose
+/// rights have changed by then runs on the session's path, which asks again.
+async fn run_native_in_force(
+    query: &str,
+    database: Arc<Database>,
+    session: &crate::pgwire::NativeSession,
+    template: Option<crate::pgwire::NativeTemplate>,
+    ready: Option<crate::pgwire::NativeTextStep>,
+    seen: u64,
+) -> Vec<u8> {
+    let (transactions, row_locks) = (database.transactions.clone(), database.row_locks.clone());
+    let run = Box::pin(async move {
+        match session.still_in_force(query, seen).await {
+            Ok(true) => Some(run_native_query_learning(query, database, session, template, ready).await),
+            Ok(false) => None,
+            Err(e) => Some(error_response(&e)),
+        }
+    });
+    let kind = crate::core::mvcc::owner::OwnerKind::Native;
+    match crate::core::mvcc::owner::statement(&transactions, &row_locks, kind, run).await {
+        Some(response) => response,
+        // (Its locks are let go: the session's statement takes its own.)
+        None => Box::pin(session.run_alone(query)).await,
+    }
 }
 
 /// An autocommit statement on a connection: from a parse learned for its

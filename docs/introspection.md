@@ -409,12 +409,13 @@ pid | protocol | database | role | application | client | state | connected_at |
   milliseconds. `transaction_ms` is NULL outside a transaction,
   `statement_ms` while nothing runs, `idle_ms` while something does.
 - A superuser sees every session. Any other role sees its own database's
-  sessions, and the details of its own only: another role's session shows its
+  sessions, and the details of its own and of the roles whose rights it has.
+  After a `SET ROLE` the role it names is asked. Another role's session shows its
   `pid`, `protocol`, `database`, `role` and `application`, NULL for the rest,
   and `<insufficient privilege>` for its `statement`, as `pg_stat_activity`
   shows it. `SHOW QUERIES`
   and `pg_stat_statements` follow the same rule since 1.2.7: a role sees only
-  its own statements' text.
+  its own statements' text, after a `SET ROLE` that of the role it names.
 
 ## `SHOW QUERIES` and `SHOW QUERY STATS`
 

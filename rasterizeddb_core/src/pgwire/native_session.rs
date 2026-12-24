@@ -1061,6 +1061,19 @@ impl NativeSession {
         unpoliced
     }
 
+    /// The generation a statement's rights are about to be asked at, for a
+    /// role that is held to them; `None` for one that administers.
+    pub(crate) fn rights_at(&self) -> Option<u64> {
+        (!self.effective_superuser()).then(|| crate::core::rql::privileges::settled_generation(&self.database))
+    }
+
+    /// Whether `stmt`, found to be the native path's at [`Self::rights_at`],
+    /// still is once it holds its tables: it may have waited for an `ALTER
+    /// TABLE … ENABLE ROW LEVEL SECURITY` of one.
+    pub(crate) async fn still_in_force(&self, stmt: &str, seen: u64) -> Result<bool, String> {
+        super::rights_in_force::still_native(&self.database, stmt, seen).await
+    }
+
     /// What a watched statement's plain run teaches its template. The
     /// native path types its rows from the statement's description only
     /// when a cell needs it, so the description is worked out here, once

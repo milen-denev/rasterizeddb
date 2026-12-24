@@ -5303,7 +5303,7 @@ fn reset_query_stats() -> Result<String, String> {
 /// a session (an internal statement), the database's own alone.
 #[cfg(feature = "query_stats")]
 fn may_see(database: &str, in_database: &str, username: Option<&str>) -> bool {
-    match crate::core::cancel::viewer() {
+    match crate::core::cancel::reader() {
         Some(v) if v.superuser => true,
         Some(v) => in_database == database && username.is_none_or(|u| u == v.user),
         None => in_database == database,
@@ -5354,7 +5354,7 @@ fn recent_queries(limit: Option<u64>, database: &str) -> Result<Vec<Row>, String
 /// another's the code beside it.
 #[cfg(feature = "query_stats")]
 fn error_shown(error: String, of: &str) -> String {
-    match crate::core::cancel::viewer() {
+    match crate::core::cancel::reader() {
         Some(v) if !v.superuser && v.user != of => String::new(),
         _ => error,
     }
@@ -5514,6 +5514,22 @@ mod tests {
             .scope(root, async {
                 assert!(may_see("shop", "other", Some("bob")), "a superuser sees every one");
                 assert_eq!(error_shown("no".into(), "bob"), "no");
+            })
+            .await;
+        // After a `SET ROLE`, as the role it names.
+        let root = Viewer { user: "root".into(), superuser: true };
+        VIEWER
+            .scope(root, async {
+                use crate::core::cancel::{other_reader, reading_as};
+                assert!(other_reader("root", true).is_none());
+                let bob = other_reader("bob", false);
+                reading_as(bob, async {
+                    assert!(may_see("shop", "shop", Some("bob")));
+                    assert!(!may_see("shop", "shop", Some("root")) && !may_see("shop", "other", Some("bob")));
+                    assert!(other_reader("bob", false).is_none() && other_reader("root", true).is_some());
+                })
+                .await;
+                assert!(may_see("shop", "other", Some("bob")));
             })
             .await;
         assert!(may_see("shop", "shop", Some("bob")));

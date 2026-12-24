@@ -65,9 +65,9 @@ pub(super) async fn held_refusal(database: &Arc<Database>, state: &SessionState,
 }
 
 /// The policies a load into a table began under. It writes its rows past
-/// them, which it may because none held its role then; its client may take
-/// its time, and one may hold it meanwhile. PostgreSQL makes that `ALTER
-/// TABLE` wait for the load; here the load is refused.
+/// them, which it may because none held its role then. It has the table's lock
+/// from before it asked, so a statement that changes them waits for its end;
+/// what no lock keeps (a role's BYPASSRLS taken from it) is asked again.
 pub(super) struct Unheld {
     role: String,
     probe: String,
@@ -80,6 +80,12 @@ impl Unheld {
     /// `Err` with `message` where a policy of `table` holds the session's
     /// role, as [`held_refusal`]; `None` where none can.
     pub(super) async fn begin(database: &Arc<Database>, state: &SessionState, table: &str, message: &str) -> Result<Option<Unheld>, Refusal> {
+        let wanted = [(table.to_string(), crate::core::mvcc::table_locks::TableMode::RowExclusive)];
+        if held_role(state)
+            && let Err(e) = Box::pin(database.lock_names(&wanted, crate::core::mvcc::owner::ensure())).await
+        {
+            return Err((sqlstate_for(&e), e));
+        }
         // Before the rows are read: a change after that is seen by the next
         // look.
         let seen = privileges::settled_generation(database);
@@ -147,6 +153,11 @@ pub(super) fn works_out_values(database: &Database, stmt: &str) -> bool {
 pub(super) async fn kept_values_refusal(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<Refusal> {
     if !state.role_rights() || state.system_catalog || state.system_statement || !calls_a_routine(database, stmt).await {
         return None;
+    }
+    // Whose the table is comes first: nothing is said of the function to who
+    // may not alter it.
+    if let Some(refusal) = privilege_statements::check(database, state, stmt).await {
+        return Some(refusal);
     }
     let tx = state.current_tx();
     let marks = crate::core::rql::view_marks::Marks::new(database);
@@ -598,6 +609,7 @@ pub(super) struct AroundBody {
     client_text: bool,
     partition_internal: bool,
     policy_reads: std::collections::HashSet<String>,
+    merge_target: Option<String>,
     locks_read: bool,
 }
 
@@ -610,6 +622,7 @@ pub(super) fn enter_body(state: &mut SessionState) -> AroundBody {
         client_text: std::mem::replace(&mut state.client_text, true),
         partition_internal: std::mem::replace(&mut state.partition_internal, false),
         policy_reads: std::mem::take(&mut state.policy_reads),
+        merge_target: state.merge_target.take(),
         locks_read: std::mem::replace(&mut state.locks_read, false),
     }
 }
@@ -618,5 +631,6 @@ pub(super) fn leave_body(state: &mut SessionState, around: AroundBody) {
     state.client_text = around.client_text;
     state.partition_internal = around.partition_internal;
     state.policy_reads = around.policy_reads;
+    state.merge_target = around.merge_target;
     state.locks_read = around.locks_read;
 }

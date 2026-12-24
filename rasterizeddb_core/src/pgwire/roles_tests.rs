@@ -970,3 +970,24 @@ async fn what_a_write_reads_is_asked_of_every_front_end() {
     let e = refused(&db, &mut s, "INSERT INTO sec (a) VALUES (3) RETURNING id").await;
     assert!(e.contains("permission denied for table sec"), "{e}");
 }
+
+/// `COMMENT ON` is the owner's of what it names: after a `SET ROLE` the role
+/// it names is asked, not the one that logged in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_comment_asks_the_role_of_the_statement() {
+    use crate::core::cancel::{VIEWER, Viewer};
+    let db = super::feature_round_tests::db().await;
+    let mut s = super::owner_tests::session(&db);
+    let login = Viewer { user: s.state.principal.name.clone(), superuser: true };
+    VIEWER
+        .scope(login, Box::pin(async {
+            for sql in ["CREATE ROLE cr_a", "CREATE TABLE cr_t (id int)", "SET ROLE cr_a"] {
+                super::feature_round_tests::ok(&db, &mut s, sql).await;
+            }
+            let refused = super::feature_round_tests::q(&db, &mut s, "COMMENT ON TABLE cr_t IS 'x'").await;
+            assert!(refused.is_err_and(|e| e.contains("42501")));
+            super::feature_round_tests::ok(&db, &mut s, "RESET ROLE").await;
+            super::feature_round_tests::ok(&db, &mut s, "COMMENT ON TABLE cr_t IS 'x'").await;
+        }))
+        .await;
+}

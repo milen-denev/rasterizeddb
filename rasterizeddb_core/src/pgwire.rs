@@ -76,6 +76,8 @@ mod sql_prepare;
 mod cursors;
 mod current_row;
 mod policy_paths;
+mod rights_in_force;
+mod moved_rows;
 pub(crate) mod privilege_statements;
 mod ssi_hint;
 #[cfg(test)]
@@ -219,6 +221,8 @@ mod write_answers_tests;
 mod policy_rules_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod policy_paths_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
+mod rights_in_force_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod view_write_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
@@ -4229,6 +4233,12 @@ struct SessionState {
     /// What the next statement this session runs is held to as the write of a
     /// view it was made of. Taken by that statement.
     through: Option<StdArc<view_writes::Through>>,
+    /// The next statement takes the rows an `UPDATE` moves to another
+    /// partition, or is that `UPDATE` (`moved_rows`). Taken by that statement.
+    moved: Option<StdArc<moved_rows::Moved>>,
+    /// The target of the `MERGE` this statement is a step of, whose rights
+    /// were asked of the `MERGE` whole (`merge_exec::AskedTarget`).
+    merge_target: Option<String>,
     /// The reply of the statement running now is held whole by the one it is
     /// run for: that statement's signal, and the bytes charged to it while
     /// the reply came (`trigger_exec::reply_begins`).
@@ -4355,6 +4365,9 @@ struct SessionState {
     /// An error of a `COMMIT`, worded for the session's role already: while
     /// the block's own tables and grants were still there to ask.
     key_settled: Option<String>,
+    /// The write a body's statement running now is, for a role that may be
+    /// told a part of its row only (`told_keys::body_begins`).
+    body_text: Option<String>,
     /// The channels this session listens on and its notifications' queue
     /// (`notify`), from its first `LISTEN`.
     listener: Option<notify::Listener>,
@@ -4383,6 +4396,10 @@ struct SessionState {
     /// A learned write's text for the statement about to run, taken at the
     /// top of the statement path (`learned_write`, `run_learned_write`).
     learned_write: Option<(String, learned_write::Kind, String)>,
+    /// The generation of the permission catalogue a learned statement's
+    /// rights were asked at, for a role held to them, until it holds its
+    /// tables (`rights_in_force::still_learned`).
+    rights_seen: Option<u64>,
     /// Set while a prepared write is watched: what the statement path hands
     /// the executor (`learned_write::Capture`).
     write_capture: Option<learned_write::Capture>,
@@ -4873,6 +4890,8 @@ impl SessionState {
             pieces_upserted: None,
             names_resolved: false,
             through: None,
+            moved: None,
+            merge_target: None,
             reply_held: None,
             as_written: false,
             row_columns: RowColumns::Final,
@@ -4909,6 +4928,7 @@ impl SessionState {
             error_text: String::new(),
             failing_row: None,
             key_settled: None,
+            body_text: None,
             error_base: Some(0),
             listener: None,
             advisory: advisory::Held::new(),
@@ -4916,6 +4936,7 @@ impl SessionState {
             shape_change: ShapeChangeMode::default(),
             stale_plan: false,
             learned_write: None,
+            rights_seen: None,
             write_capture: None,
             startup_settings: (None, None, None, None, None, LoginSettings::default()),
             native_capture: false,
@@ -6303,7 +6324,7 @@ async fn describe_in_session(
 ) -> io::Result<Option<(Vec<(String, DbType)>, bool)>> {
     // The session's values as it runs them (`session_values`); one that
     // fails is left for `Execute` to report.
-    let acl = match session_values::names_privilege_function(query) {
+    let acl = match asks_for_rights(state, query) {
         true => crate::core::rql::privileges::load_shared(database, state.current_tx()).await.ok(),
         false => None,
     };
@@ -6556,22 +6577,38 @@ async fn held_to_policies(
     // A superuser's statement comes here for the views it reads, which their
     // owners' policies hold.
     let actor = policies::Actor { role: &role, superuser: !policy_paths::held_role(state) };
-    let context = match policies::written_context(database, stmt, &actor, writers, state.current_tx()).await {
-        Ok(Some(mut context)) => {
-            context.locks_read = state.locks_read;
-            context
+    let snapshots_before = crate::core::rql::statement_snapshot::mark();
+    let mut applied = loop {
+        let asked_at = crate::core::rql::privileges::settled_generation(database);
+        let context = match policies::written_context(database, stmt, &actor, writers, state.current_tx()).await {
+            Ok(Some(mut context)) => {
+                context.locks_read = state.locks_read;
+                context
+            }
+            Ok(None) => return Ok(Ok(policies::Applied::default())),
+            Err((code, message)) => return Ok(Err((code.to_string(), message))),
+        };
+        let applied = {
+            let session: &SessionState = state;
+            let substitute = |pred: &str| -> String { with_session_values(database, session, pred) };
+            policies::rewrite_locked(&context, stmt, &actor, &substitute, locked)
+        };
+        let applied = match applied {
+            Ok(applied) => applied,
+            Err((code, message)) => return Ok(Err((code.to_string(), message))),
+        };
+        if applied.reads.is_empty() {
+            break applied;
         }
-        Ok(None) => return Ok(Ok(policies::Applied::default())),
-        Err((code, message)) => return Ok(Err((code.to_string(), message))),
-    };
-    let applied = {
-        let session: &SessionState = state;
-        let substitute = |pred: &str| -> String { with_session_values(database, session, pred) };
-        policies::rewrite_locked(&context, stmt, &actor, &substitute, locked)
-    };
-    let mut applied = match applied {
-        Ok(applied) => applied,
-        Err((code, message)) => return Ok(Err((code.to_string(), message))),
+        // The statement names none of the tables its policies read, so none
+        // is locked yet: theirs may have changed while they are waited for.
+        if let Err(e) = rights_in_force::hold_reads(database, &applied.reads).await {
+            return Ok(Err((sqlstate_for(&e).to_string(), e)));
+        }
+        crate::core::rql::statement_snapshot::rewind(snapshots_before);
+        if crate::core::rql::privileges::settled_generation(database) == asked_at {
+            break applied;
+        }
     };
     let Some(mut text) = applied.text.take() else { return Ok(Ok(applied)) };
     if applied.bare {
@@ -10089,6 +10126,10 @@ where
         _ => None,
     };
     let message = told_message.as_deref().unwrap_or(message);
+    // Settled for the role that ran it, whoever's statement it fails.
+    if state.view_internal && matches!(sqlstate, "23505" | "23503" | "23001") && (settled || state.role_rights()) {
+        state.key_settled = Some(message.to_string());
+    }
     // A type there is none of, in PostgreSQL's words (42704, 3F000).
     let missing = error_position::missing_type(&state.error_text, message, &|name| {
         state.catalog.get(&state.database_name).is_none_or(|d| {
@@ -11969,6 +12010,12 @@ fn express_ahead(database: &Arc<Database>, state: &mut SessionState, query: &str
         run.express = None;
         return None;
     };
+    // Asked once the row is read, since the lane holds no lock that a change
+    // of its rights would wait for: the statement's own path answers then.
+    if state.rights_seen.is_some_and(|seen| crate::core::rql::privileges::settled_generation(database) != seen) {
+        run.express = None;
+        return None;
+    }
     state.statement_failed = false;
     state.statement_error = None;
     state.statement_sqlstate = None;
@@ -12211,6 +12258,9 @@ where
     let generation = database
         .schema_generation
         .load(std::sync::atomic::Ordering::Acquire);
+    // Before the rights below are asked: what a learned run is held to.
+    let rights = policy_paths::held_role(state).then(|| crate::core::rql::privileges::settled_generation(database));
+    state.rights_seen = None;
     // Each value's literal as it stands in `query`, and its class.
     let classes: Option<Vec<u8>> = literals
         .as_ref()
@@ -12344,6 +12394,7 @@ where
         match write {
             Write::Run(kind, text) if plain => {
                 state.learned_write = Some((query.to_string(), kind, text));
+                state.rights_seen = rights;
                 let result =
                     execute_recorded(database, state, stream, query, result_formats, omit_description, None).await;
                 // Not reached (a guard above the statement path answered):
@@ -12373,6 +12424,7 @@ where
     match step {
         WatchStep::Run(mut run) => {
             run.express = express_for(state, database, &key, generation, literals);
+            state.rights_seen = rights;
             // Answered by the lane: the rows go out as the executor's
             // would, with none of what a statement is given to run in.
             if let Some(answer) = express_ahead(database, state, query, &mut run) {
@@ -12962,6 +13014,26 @@ async fn run_statement<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // What it may see of others' work goes by the role it runs as.
+    if let Some(reader) = crate::core::cancel::other_reader(&state.principal.name, state.principal.superuser) {
+        let run = Box::pin(run_statement_hinted(database, state, stream, stmt, result_formats, omit_description, prepared));
+        return crate::core::cancel::reading_as(Some(reader), run).await;
+    }
+    run_statement_hinted(database, state, stream, stmt, result_formats, omit_description, prepared).await
+}
+
+async fn run_statement_hinted<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+    result_formats: &[i16],
+    omit_description: bool,
+    prepared: Option<PreparedRun>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     if state.transaction.as_ref().is_some_and(|t| t.level == IsolationLevel::Serializable && !t.failed)
         && ssi_hint::recorded_statement(stmt)
     {
@@ -13120,7 +13192,9 @@ where
     {
         return Box::pin(view_locks::run_inside(database, state, stream, text, queries, result_formats, omit_description)).await;
     }
+    let reader = crate::core::cancel::other_reader(&state.principal.name, state.principal.superuser);
     let run = Box::pin(execute_single_statement(database, state, stream, stmt, result_formats, omit_description));
+    let run = crate::core::cancel::reading_as(reader, run);
     if database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
         && !statement_snapshot::in_scope()
         && statement_snapshot::is_read_only(stmt)
@@ -13172,6 +13246,16 @@ where
         )
         .await?;
         return Ok(());
+    }
+    // Its rights have changed while it waited for its table: its text, which
+    // asks them again, runs instead.
+    match rights_in_force::still_learned(database, state, stmt).await {
+        Ok(true) => {}
+        Ok(false) => {
+            state.stale_plan = true;
+            return Box::pin(execute_single_statement(database, state, stream, stmt, result_formats, omit_description)).await;
+        }
+        Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await,
     }
     if let Some(lock) = &run.rows.query_row.row_lock
         && state.transaction.as_ref().map_or(state.default_read_only, |t| t.read_only)
@@ -13299,6 +13383,14 @@ where
         )
         .await?;
         return Ok(());
+    }
+    match rights_in_force::still_learned(database, state, stmt).await {
+        Ok(true) => {}
+        // (As its text: what was learned for it was taken already.)
+        Ok(false) => {
+            return Box::pin(execute_single_statement(database, state, stream, stmt, result_formats, omit_description)).await;
+        }
+        Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await,
     }
     let (purpose, purpose_kind) = match kind {
         learned_write::Kind::Update => (QueryPurpose::UpdateRow(text), PurposeKind::UpdateRow),
@@ -14136,6 +14228,7 @@ where
 {
     let resolved = std::mem::take(&mut state.names_resolved);
     let through = state.through.take();
+    let moved = state.moved.take();
     let as_written = std::mem::take(&mut state.as_written);
     // This statement's alone: one it runs reports its own errors.
     let row_columns = std::mem::replace(&mut state.row_columns, RowColumns::Final);
@@ -14362,6 +14455,7 @@ where
         Some(Ok((answer, _held))) => {
             crate::core::rql::prepared::note_rewritten();
             state.through = through;
+            state.moved = moved;
             return Box::pin(execute_single_statement_unscoped(database, state, stream, &answer, result_formats, omit_description)).await;
         }
         Some(Err((code, message))) => return fail_statement(state, stream, &code, &message).await,
@@ -14373,6 +14467,7 @@ where
         Some(Ok(answer)) => {
             crate::core::rql::prepared::note_rewritten();
             state.through = through;
+            state.moved = moved;
             return Box::pin(execute_single_statement_unscoped(database, state, stream, &answer, result_formats, omit_description)).await;
         }
         Some(Err(message)) => return fail_statement(state, stream, sqlstate_for(&message), &message).await,
@@ -14478,6 +14573,12 @@ where
         };
     }
 
+    // A statement held to privileges, policies or a view's query locks what
+    // it names before it reads any of them.
+    if let Err(e) = rights_in_force::hold_named(database, state, stmt, resolved).await {
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    }
+
     // Row-level security (R3): a condition that closes a parenthesis it did
     // not open ends the one the passes below put it in, and what follows it
     // is held to nothing. Refused before the first of them, as PostgreSQL
@@ -14536,6 +14637,7 @@ where
             }
             state.names_resolved = resolved;
             state.through = through;
+            state.moved = moved;
             return Box::pin(trigger_exec::rest_in_own_block(database, state, stream, given, result_formats, omit_description)).await;
         }
         Ok(locks) => locks,
@@ -14653,7 +14755,7 @@ where
     // `current_user`, `current_setting(…)` and the other values of this
     // session, as literals (`session_values`).
     // The ACL only for a statement that asks about privileges.
-    let acl = match session_values::names_privilege_function(stmt) {
+    let acl = match asks_for_rights(state, stmt) {
         true => crate::core::rql::privileges::load_shared(database, state.current_tx()).await.ok(),
         false => None,
     };
@@ -14875,6 +14977,7 @@ where
                 Ok(trigger_exec::RanCalls::Wrote) => {
                     state.names_resolved = resolved;
                     state.through = through;
+                    state.moved = moved;
                     return Box::pin(trigger_exec::rest_in_own_block(database, state, stream, given, result_formats, omit_description)).await;
                 }
                 Ok(trigger_exec::RanCalls::Text(text)) => {
@@ -15065,12 +15168,12 @@ where
     // A function of the database that returns a set, called in a select list,
     // in the FROM list its rows are read from.
     let set_calls;
-    let moved = if crate::core::rql::functions::has_functions(database) {
+    let called = if crate::core::rql::functions::has_functions(database) {
         Box::pin(crate::core::rql::functions::set_calls(database, stmt, state.current_tx())).await
     } else {
         Ok(None)
     };
-    let stmt = match moved {
+    let stmt = match called {
         Ok(None) => stmt,
         Ok(Some(text)) => {
             crate::core::rql::prepared::note_rewritten();
@@ -15091,6 +15194,7 @@ where
         Ok(trigger_exec::RanCalls::Wrote) => {
             state.names_resolved = resolved;
             state.through = through;
+            state.moved = moved;
             return Box::pin(trigger_exec::rest_in_own_block(database, state, stream, given, result_formats, omit_description)).await;
         }
         Ok(trigger_exec::RanCalls::Text(text)) => {
@@ -15220,8 +15324,12 @@ where
     };
     // A non-superuser's privileges on what the statement names, views as
     // views (`rql::privileges`).
-    if crate::core::rql::views::table_ddl(stmt).is_none()
-        && !state.partition_internal
+    let asks_rights = crate::core::rql::views::table_ddl(stmt).is_none() && !state.partition_internal;
+    // What was asked, and as of when: asked again below if the locks taken
+    // since were waited for and a grant went meanwhile.
+    let asked = (asks_rights && sequence_role.is_some()).then_some(stmt);
+    let mut rights_at = asked.map_or(0, |_| crate::core::rql::privileges::settled_generation(database));
+    if asks_rights
         && let Some((code, message)) = match privilege_statements::check(database, state, stmt).await {
             None => privilege_statements::view_owners_refusal(database, state, stmt).await,
             refusal => refusal,
@@ -15323,9 +15431,17 @@ where
                 let was_partition = std::mem::replace(&mut state.partition_internal, true);
                 state.names_resolved = true;
                 state.through = through;
+                state.moved = moved;
+                // A role is told of a row that breaks a check what it wrote,
+                // by the columns of the table (`told_keys::with_its_row`).
+                let around = policy_paths::held_role(state).then(|| state.body_text.replace(text.clone()));
                 let ran = Box::pin(execute_single_statement_unscoped(database, state, stream, &text, result_formats, omit_description)).await;
+                if let Some(around) = around {
+                    state.body_text = around;
+                }
                 state.names_resolved = false;
                 state.through = None;
+                state.moved = None;
                 state.partition_internal = was_partition;
                 return ran;
             }
@@ -15386,7 +15502,7 @@ where
                 // `current_user` and the session's other values in a view's
                 // query, which are its reader's, as in PostgreSQL: the
                 // statement's own were put in before the view's text came.
-                let acl = match session_values::names_privilege_function(&text) {
+                let acl = match asks_for_rights(state, &text) {
                     true => crate::core::rql::privileges::load_shared(database, state.current_tx()).await.ok(),
                     false => None,
                 };
@@ -15429,6 +15545,14 @@ where
     // Read here: the role's name is borrowed from the session, which the
     // partition rewrite below takes whole.
     let role_scoped = sequence_role.is_some();
+    // What the bodies of functions put in is locked too, before its policies
+    // are read; the rows are read as of after that.
+    if role_scoped && crate::core::rql::functions::has_functions(database) {
+        if let Err(e) = rights_in_force::hold_named(database, state, stmt, true).await {
+            return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+        }
+        crate::core::rql::statement_snapshot::rewind(snapshots_before);
+    }
     // A partitioned parent (`rql::declared_partitions`), after the views: a
     // view may read one. A read becomes the partitions its WHERE can reach,
     // a write is routed to them.
@@ -15513,7 +15637,14 @@ where
                 partition_text.as_str()
             }
             Ok(Rewrite::Many { mut statements, verb, counted }) => {
+                // (Its partitions may have been waited for.)
+                if let Some(asked) = asked
+                    && let Some((code, message)) = rights_in_force::refused_since(database, state, asked, &mut rights_at).await
+                {
+                    return fail_statement(state, stream, code, &message).await;
+                }
                 statements.through = through;
+                statements.moved = moved;
                 return Box::pin(declared_partition_statements::run_many(
                     database,
                     state,
@@ -15603,9 +15734,19 @@ where
     } else {
         stmt
     };
+    if let Some(asked) = asked
+        && let Some((code, message)) = rights_in_force::refused_since(database, state, asked, &mut rights_at).await
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
     if let Some(through) = through.as_ref().filter(|_| !of_no_partition) {
         if let Err((code, message)) = view_writes::with_checks(database, through, stmt, &mut rls_checks) {
             return fail_statement(state, stream, code, &message).await;
+        }
+    }
+    if let Some(moved) = moved.as_ref().filter(|_| !of_no_partition) {
+        if let Err((code, message)) = Box::pin(moved.hold(database, state, stmt, &mut rls_checks)).await {
+            return fail_statement(state, stream, &code, &message).await;
         }
     }
     // A `RETURNING` that names the row as it was: written a row at a time,
@@ -21416,6 +21557,12 @@ pub(super) fn schema_verb(stmt: &str) -> bool {
     ["CREATE", "ALTER", "DROP", "COMMENT"].iter().any(|v| verb.eq_ignore_ascii_case(v))
 }
 
+/// Whether what `sql` reads of the session depends on the roles its role is a
+/// member of: the ACL is loaded only then.
+fn asks_for_rights(state: &SessionState, sql: &str) -> bool {
+    session_values::names_privilege_function(sql) || (!state.principal.may_administer() && session_values::names_sessions(sql))
+}
+
 /// `sql` with this session's values in it (`session_values::rewrite`).
 fn session_rewrite(
     state: &SessionState,
@@ -22546,7 +22693,9 @@ where
             }
         };
         if let Some(database) = state.catalog.get(&state.database_name) {
-            if let Err((code, message)) = crate::core::rql::comments::store(&database, &comment, state.current_tx()).await {
+            let reader = crate::core::cancel::other_reader(&state.principal.name, state.principal.superuser);
+            let store = Box::pin(crate::core::rql::comments::store(&database, &comment, state.current_tx()));
+            if let Err((code, message)) = crate::core::cancel::reading_as(reader, store).await {
                 fail_statement(state, stream, code, &message).await?;
                 return Ok(true);
             }

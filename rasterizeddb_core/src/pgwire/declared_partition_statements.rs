@@ -2261,6 +2261,8 @@ pub(super) struct Statements {
     into: Vec<String>,
     /// What each is held to as the write of a view (`view_writes`).
     pub(super) through: Option<std::sync::Arc<super::view_writes::Through>>,
+    /// The rows they write are moved by an `UPDATE` held to this.
+    pub(super) moved: Option<std::sync::Arc<super::moved_rows::Moved>>,
     /// The memory the texts were given.
     _room: crate::core::large_memory::Growth,
 }
@@ -4425,6 +4427,11 @@ async fn run_each_of(
         }
     }
     let mixed = several && without_triggers.len() < statements.tables.len();
+    // The rows an UPDATE moves are held to it where they go.
+    let moved = match verb == "UPDATE" && counted < statements.texts.len() {
+        true => Some(std::sync::Arc::new(super::moved_rows::Moved::by(&statements.texts[0], statements.moved.as_deref()))),
+        false => statements.moved.clone(),
+    };
     let mut pieces = mixed.then(|| crate::core::rql::executor::InsertPieces::of(without_triggers.clone()));
     for (at_statement, sql) in statements.texts.iter().enumerate() {
         let own_count = at_statement < counted;
@@ -4454,6 +4461,7 @@ async fn run_each_of(
         // owner's policies: the UPDATE of each partition was. Held to them,
         // the copy was refused, or the row left where it was as well.
         state.through = if own_count { statements.through.clone() } else { None };
+        state.moved = moved.clone();
         let one = internal_run(Box::pin(execute_single_statement(database, state, &mut sink, sql, result_formats, omit_description)));
         let ran = if !own_count && verb == "UPDATE" {
             // Moved as the statement left them, and no foreign key's business.
@@ -4476,6 +4484,7 @@ async fn run_each_of(
         };
         state.names_resolved = false;
         state.through = None;
+        state.moved = None;
         state.native_capture = was_capturing;
         state.native_result = kept_result;
         state.partition_internal = was;

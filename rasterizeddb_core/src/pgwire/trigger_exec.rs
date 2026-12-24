@@ -275,8 +275,10 @@ async fn wire_held(
     let was_capturing = std::mem::replace(&mut state.native_capture, false);
     let kept_result = state.native_result.take();
     let was_held = reply_begins(state);
+    let before = super::told_keys::body_begins(state, sql, client_text);
     let ran =
         internal_run(Box::pin(execute_inner_statement(database, state, &mut sink, sql, result_formats, false))).await;
+    super::told_keys::body_ends(state, before);
     reply_came(state, was_held);
     state.native_capture = was_capturing;
     state.native_result = kept_result;
@@ -323,8 +325,10 @@ pub(super) async fn wire_onward(
     let kept_result = state.native_result.take();
     // Nobody keeps the reply: what is read of it is charged to no one.
     let was_held = state.reply_held.take();
+    let before = super::told_keys::body_begins(state, sql, client_text);
     let ran =
         internal_run(Box::pin(execute_inner_statement(database, state, &mut sink, sql, result_formats, false))).await;
+    super::told_keys::body_ends(state, before);
     state.reply_held = was_held;
     state.native_capture = was_capturing;
     state.native_result = kept_result;
@@ -2755,6 +2759,18 @@ pub(super) enum Firing {
     /// A `WITH` with a write that fires, in it or after it, or whose parts
     /// meet in a table one of them writes.
     With { defs: Vec<crate::core::rql::cte::CteDef>, rest: String },
+}
+
+impl Firing {
+    /// Whether a trigger is asked for each new row before it is stored.
+    pub(super) fn changes_new_rows(&self) -> bool {
+        match self {
+            Firing::Table { triggers: Ok(all), .. } => {
+                all.iter().any(|(t, _)| t.row_level && t.timing == triggers::Timing::Before && t.events.contains(&Event::Insert))
+            }
+            _ => false,
+        }
+    }
 }
 
 /// [`triggered_write`], when the table has a trigger for what `stmt` does.

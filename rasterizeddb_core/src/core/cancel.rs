@@ -635,6 +635,38 @@ pub fn viewer() -> Option<Viewer> {
     VIEWER.try_with(Clone::clone).ok()
 }
 
+tokio::task_local! {
+    /// The role a statement runs as where that is not its session's
+    /// [`VIEWER`]: after a `SET ROLE`, and in a `SECURITY DEFINER` body.
+    static READER: Viewer;
+}
+
+/// The role whose rights decide what the running statement is shown and may
+/// do: `current_user`. [`viewer`] is who logged in, which the server's own
+/// limits go by.
+pub fn reader() -> Option<Viewer> {
+    READER.try_with(Clone::clone).ok().or_else(viewer)
+}
+
+/// The role `user` for [`reading_as`], where it is not the [`reader`]
+/// already. `None` outside a session too.
+pub(crate) fn other_reader(user: &str, superuser: bool) -> Option<Viewer> {
+    let other = |now: &Viewer| now.user != user || now.superuser != superuser;
+    READER
+        .try_with(other)
+        .or_else(|_| VIEWER.try_with(other))
+        .unwrap_or(false)
+        .then(|| Viewer { user: user.to_string(), superuser })
+}
+
+/// Runs `run` with `reader` for [`reader`]; `None` leaves the one there is.
+pub(crate) async fn reading_as<F: std::future::Future>(reader: Option<Viewer>, run: F) -> F::Output {
+    match reader {
+        Some(reader) => READER.scope(reader, run).await,
+        None => run.await,
+    }
+}
+
 /// This statement's cancel signal, or `None` outside a statement.
 pub fn current() -> Option<Arc<StatementCancel>> {
     STATEMENT_CANCEL.try_with(Arc::clone).ok()

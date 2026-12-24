@@ -761,7 +761,7 @@ fn database_exists(database: &Arc<Database>, name: &str) -> bool {
 async fn refused(database: &Arc<Database>, target: &Target, tx: Option<TxId>) -> Option<(&'static str, String)> {
     use crate::core::rql::privileges;
     use crate::core::sql_scan::shown_spaces;
-    let viewer = crate::core::cancel::viewer()?;
+    let viewer = crate::core::cancel::reader()?;
     if viewer.superuser {
         return None;
     }

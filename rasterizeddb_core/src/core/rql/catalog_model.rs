@@ -2258,7 +2258,7 @@ pub(crate) async fn build_model(
         sequences: gathered.sequences,
         descriptions,
         shared_descriptions,
-        viewer: crate::core::cancel::viewer().filter(|v| !v.superuser).map(|v| v.user),
+        viewer: crate::core::cancel::reader().filter(|v| !v.superuser).map(|v| v.user),
         acl,
         publications,
         public_schema,
@@ -2553,7 +2553,7 @@ pub fn database_bytes(oid: Option<i64>, name: Option<&str>) -> Result<Option<i64
     // Another database: a superuser's to measure, as PostgreSQL's needs
     // CONNECT on it; on a server of tenants anyone else would learn of
     // theirs.
-    if !current && !crate::core::cancel::viewer().is_some_and(|v| v.superuser) {
+    if !current && !crate::core::cancel::reader().is_some_and(|v| v.superuser) {
         return Err(match name {
             Some(n) => format!("permission denied for database {n}"),
             None => "permission denied for that database".to_string(),
@@ -2582,7 +2582,7 @@ pub fn tablespace_bytes(tablespace: &str) -> Result<Option<i64>, String> {
     match tablespace.trim() {
         "1664" | "pg_global" => Ok(Some(0)),
         "1663" | "pg_default" => {
-            if !crate::core::cancel::viewer().is_some_and(|v| v.superuser) {
+            if !crate::core::cancel::reader().is_some_and(|v| v.superuser) {
                 let Some(model) = lookup() else { return Ok(None) };
                 return database_bytes(None, Some(&model.database));
             }

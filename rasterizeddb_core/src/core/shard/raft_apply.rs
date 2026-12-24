@@ -1118,6 +1118,15 @@ impl ShardMachine {
                     }
                 }
                 applied_names::add(&db, &written, tx).await?;
+                // And that they say who may do what: the rows go past the
+                // executor, which notes it for a statement.
+                let tables = c.ops.iter().filter_map(|op| match op {
+                    Op::Insert { table, .. } | Op::Update { table, .. } | Op::Delete { table, .. } | Op::DeleteRows { table, .. } => {
+                        Some(table.as_str())
+                    }
+                    Op::Ddl { .. } => None,
+                });
+                applied_names::note_rights(&db, tables, tx);
                 // Rows only: no sync of its own. The entry is durable in the
                 // Raft log already and the applied index commits with the
                 // rows, so a crash before the next sync loses both, and the

@@ -56,6 +56,29 @@ pub(super) async fn shortened_in(database: &Arc<Database>, state: &SessionState,
     shortened_for(database, &Reader { tx, ..Reader::of(state) }, about, message).await
 }
 
+/// Before `sql` is run for another statement: what stood before, for
+/// [`body_ends`]. A client's text (`client_text`) that writes, and that a
+/// role runs which may read some columns only, is kept: what it writes is
+/// the role's to be told ([`with_its_row`]).
+pub(super) fn body_begins(state: &mut SessionState, sql: &str, client_text: bool) -> Option<Option<String>> {
+    state.key_settled = None;
+    if !client_text {
+        return None;
+    }
+    let writes = || {
+        let sql = crate::core::sql_scan::after_leading_comments(sql);
+        ["INSERT", "UPDATE", "WITH"].iter().any(|word| crate::core::sql_scan::starts_with_keyword(sql, word))
+    };
+    let text = (!state.principal.may_administer() && writes()).then(|| sql.to_string());
+    Some(std::mem::replace(&mut state.body_text, text))
+}
+
+pub(super) fn body_ends(state: &mut SessionState, before: Option<Option<String>>) {
+    if let Some(before) = before {
+        state.body_text = before;
+    }
+}
+
 /// `message` up to the key it names.
 fn head(message: &str) -> &str {
     message.find(HOLDS).map_or(message, |at| &message[..=at])
@@ -172,9 +195,9 @@ pub(super) fn table_of(database: &Arc<Database>, state: &SessionState, message: 
 pub(super) async fn with_its_row(database: &Arc<Database>, state: &mut SessionState, message: &str) -> Option<String> {
     // Told once: with the statement that wrote it, whoever runs that.
     let row = state.failing_row.take_if(|row| row.message == message)?;
-    // (Of the client's own statement alone: of one that is run for it the
-    // text is another.)
-    let statement = (!state.view_internal).then_some(state.error_text.as_str());
+    // (The client's own where no body's is: a row the engine writes for a
+    // statement is that statement's.)
+    let statement = Some(state.body_text.as_deref().unwrap_or(&state.error_text));
     let reader = (!state.principal.may_administer()).then(|| Reader::of(state));
     let row = Box::pin(shown_row(database, reader.as_ref(), &row, statement)).await?;
     let detail = &error_position::ROW_FOLLOWS;

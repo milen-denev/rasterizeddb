@@ -17,7 +17,7 @@ use rclite::Arc;
 
 use crate::core::database::Database;
 use crate::core::mvcc::TxId;
-use crate::core::rql::{declared_partitions, functions, triggers, views};
+use crate::core::rql::{declared_partitions, functions, privileges, triggers, views};
 
 /// The catalogue among these that `statement`, one of the engine's own,
 /// writes.
@@ -57,9 +57,19 @@ pub(crate) async fn add(database: &Arc<Database>, written: &[&'static str], tx: 
     Ok(())
 }
 
+/// Notes that `tx`, which is about to commit, wrote rows of `tables`, when one
+/// of them says who may do what: what was read of it before is read again.
+pub(crate) fn note_rights<'a>(database: &Database, mut tables: impl Iterator<Item = &'a str>, tx: TxId) {
+    if tables.any(privileges::is_kept_there) {
+        privileges::note_catalogue_write(database.id, tx);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TRIGGERS: &str = triggers::TRIGGER_TABLE;
 
     #[test]
     fn a_catalogue_is_known_by_the_statement_that_writes_it() {
@@ -71,5 +81,24 @@ mod tests {
         assert_eq!(written_by(&format!("DELETE FROM {}", views::VIEW_TABLE)), None, "a name too many is no fault");
         assert_eq!(written_by(&format!("INSERT INTO t VALUES ('{}')", views::VIEW_TABLE)), None);
         assert_eq!(written_by(""), None);
+    }
+
+    /// What was read of who may do what is read again after an applied entry
+    /// that wrote it, and only after one that did.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn applied_rows_of_rights_are_read_again() {
+        let db = crate::replication::test_support::in_memory_database().await;
+        let seen = privileges::settled_generation(&db);
+        let tx = db.transactions.begin();
+        note_rights(&db, ["t", TRIGGERS].into_iter(), tx);
+        assert_eq!(privileges::settled_generation(&db), seen, "neither says who may do what");
+        for table in [privileges::ACL_TABLE, crate::core::rql::policies::POLICY_TABLE, views::VIEW_TABLE] {
+            let seen = privileges::settled_generation(&db);
+            note_rights(&db, ["t", table].into_iter(), tx);
+            assert_ne!(privileges::settled_generation(&db), seen, "{table}");
+        }
+        let running = privileges::settled_generation(&db);
+        db.transactions.abort(tx);
+        assert_ne!(privileges::settled_generation(&db), running, "its end shows what it wrote");
     }
 }
