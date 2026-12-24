@@ -3230,11 +3230,19 @@ fn main() -> std::io::Result<()> {
                         args.shard.raft_seq_stride
                     );
                 }
-                tokio::spawn(async move {
-                    if let Err(e) = raft_net::serve(net, group).await {
-                        log::error!("the raft listener stopped: {e}");
+                // Bound here, not in the task: a socket handed over by the
+                // server before this one is closed if nobody has taken it
+                // when this one says it serves.
+                match raft_net::bind(&net).await {
+                    Ok(server) => {
+                        tokio::spawn(async move {
+                            if let Err(e) = raft_net::serve(server, group).await {
+                                log::error!("the raft listener stopped: {e}");
+                            }
+                        });
                     }
-                });
+                    Err(e) => log::error!("the raft listener stopped: {e}"),
+                }
             }
             Ok(None) => {}
             Err(e) => {
@@ -3253,15 +3261,23 @@ fn main() -> std::io::Result<()> {
                 // before effect, so a gateway holds them for the process
                 // that starts next; those running finish (`drain`, below).
                 rasterizeddb_core::shutdown::on_termination(rasterizeddb_core::core::shard::rshard::stop_admitting);
+                // A shard the gateways cannot reach only looks alive: its
+                // own pgwire answers, every routed statement fails. Its
+                // listener failing (a port in use, a bad certificate)
+                // ends the process, for the supervisor to see.
+                let stopped = |e: std::io::Error| -> ! {
+                    log::error!("the rshard listener stopped: {e}; a shard cannot run without it, exiting");
+                    eprintln!("the rshard listener stopped: {e}; a shard cannot run without it, exiting");
+                    std::process::exit(2);
+                };
+                // Bound before the start goes on, as the raft listener is.
+                let server = match rasterizeddb_core::core::shard::rshard::bind(&config).await {
+                    Ok(server) => server,
+                    Err(e) => stopped(e),
+                };
                 tokio::spawn(async move {
-                    // A shard the gateways cannot reach only looks alive: its
-                    // own pgwire answers, every routed statement fails. Its
-                    // listener failing (a port in use, a bad certificate)
-                    // ends the process, for the supervisor to see.
-                    if let Err(e) = rasterizeddb_core::core::shard::rshard::serve(catalog, config).await {
-                        log::error!("the rshard listener stopped: {e}; a shard cannot run without it, exiting");
-                        eprintln!("the rshard listener stopped: {e}; a shard cannot run without it, exiting");
-                        std::process::exit(2);
+                    if let Err(e) = rasterizeddb_core::core::shard::rshard::serve_on(catalog, server).await {
+                        stopped(e);
                     }
                 });
             }

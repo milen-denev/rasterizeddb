@@ -166,8 +166,9 @@ impl Transport for Sender {
     }
 }
 
-/// Serves peers' messages into `group` until the process ends.
-pub async fn serve(net: RaftNet, group: Group) -> std::io::Result<()> {
+/// Binds the peers' listener: before the server says it serves, for the
+/// reason `rshard::bind` gives.
+pub async fn bind(net: &RaftNet) -> std::io::Result<rastcp::server::TcpServer> {
     use rastcp::tls::{ClientAuth, load_certificates, load_private_key};
     let io = |e: rastcp::error::RastcpError| std::io::Error::other(e.to_string());
     let server = rastcp::server::TcpServerBuilder::new(&net.listen_addr, net.listen_port)
@@ -179,6 +180,11 @@ pub async fn serve(net: RaftNet, group: Group) -> std::io::Result<()> {
         .await
         .map_err(io)?;
     log::info!("raft listening on {}:{}", net.listen_addr, net.listen_port);
+    Ok(server)
+}
+
+/// Serves peers' messages into `group` until the process ends.
+pub async fn serve(server: rastcp::server::TcpServer, group: Group) -> std::io::Result<()> {
     server
         .run_with_context(group, |group: Group, data: Vec<u8>| async move {
             // A peer fetching a snapshot this node built.
@@ -192,5 +198,5 @@ pub async fn serve(net: RaftNet, group: Group) -> std::io::Result<()> {
             Vec::new()
         })
         .await
-        .map_err(io)
+        .map_err(|e| std::io::Error::other(e.to_string()))
 }

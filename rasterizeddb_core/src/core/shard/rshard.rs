@@ -416,6 +416,14 @@ const MOST_IN_FLIGHT: usize = 1 << 16;
 
 /// Starts the listener; runs until the process ends.
 pub async fn serve(catalog: Arc<DatabaseCatalog>, config: RshardConfig) -> std::io::Result<()> {
+    let server = bind(&config).await?;
+    serve_on(catalog, server).await
+}
+
+/// Binds the listener. A step of its own, for a server that takes another
+/// one's place: a socket handed over that nobody has taken when the server
+/// says it serves is closed (`crate::handover`).
+pub async fn bind(config: &RshardConfig) -> std::io::Result<rastcp::server::TcpServer> {
     use rastcp::tls::{ClientAuth, load_certificates, load_private_key, parse_fingerprint};
     let io = |e: rastcp::error::RastcpError| std::io::Error::other(e.to_string());
     let client_auth = match (&config.gateway_ca, config.gateway_pins.is_empty()) {
@@ -456,6 +464,11 @@ pub async fn serve(catalog: Arc<DatabaseCatalog>, config: RshardConfig) -> std::
         .await
         .map_err(io)?;
     log::info!("rshard listening on {}:{}", config.addr, config.port);
+    Ok(server)
+}
+
+/// Serves the gateways on what [`bind`] made, until the process ends.
+pub async fn serve_on(catalog: Arc<DatabaseCatalog>, server: rastcp::server::TcpServer) -> std::io::Result<()> {
     let _ = LISTENER.set(server.shutdown_handle());
     // The stop's grace is `drain`'s to give: by the time it stops the
     // listener nothing runs, or its limit has passed.
@@ -509,7 +522,7 @@ pub async fn serve(catalog: Arc<DatabaseCatalog>, config: RshardConfig) -> std::
             },
         )
         .await
-        .map_err(io);
+        .map_err(|e| std::io::Error::other(e.to_string()));
     LISTENER_DONE.store(true, Ordering::Release);
     served
 }
