@@ -349,7 +349,7 @@ impl SessionState {
 }
 
 /// The identifier (or word) `text` starts with, and what follows it.
-fn word(text: &str) -> (&str, &str) {
+pub(super) fn word(text: &str) -> (&str, &str) {
     let end = text.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'.').count();
     (&text[..end], text[end..].trim_start())
 }

@@ -60,6 +60,7 @@ mod temp_tables;
 pub(crate) mod gateway_report;
 mod session_values;
 mod set_config;
+mod setting_values;
 mod advisory;
 mod signal;
 mod called_values;
@@ -21093,22 +21094,26 @@ where
         fail_statement(state, stream, "42501", &message).await?;
         return Ok(true);
     }
+    let refused = setting_values::refused(stmt, key);
     // `SET LOCAL` outside a block has nothing to be local to but its own
     // statement: PostgreSQL warns, and the session keeps what it had.
     if local && state.transaction.is_none() {
         send_notice(stream, "25P01", "SET LOCAL can only be used in transaction blocks").await?;
         if !state.settings_scope {
             // Nothing is set, and a value that is none is refused all the same.
-            if key == "timezone"
-                && let Err(e) = crate::core::session_zone::read_set(stmt.trim())
-            {
-                let code = if e.starts_with("syntax") { "42601" } else { "22023" };
-                fail_statement(state, stream, code, &e).await?;
+            let zone = if key == "timezone" { crate::core::session_zone::read_set(stmt.trim()).err() } else { None };
+            let zone = zone.map(|e| (if e.starts_with("syntax") { "42601" } else { "22023" }, e));
+            if let Some((code, message)) = zone.or(refused) {
+                fail_statement(state, stream, code, &message).await?;
                 return Ok(true);
             }
             send_command_complete(stream, "SET").await?;
             return Ok(true);
         }
+    }
+    if let Some((code, message)) = refused {
+        fail_statement(state, stream, code, &message).await?;
+        return Ok(true);
     }
     // Asked again for what `set_config` sets, whose value may be computed.
     if let Some((code, message)) = set_config::too_long(stmt, crate::core::policy_hooks::installed()) {
