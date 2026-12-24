@@ -2,7 +2,7 @@
 //! after it. The caller persists what [`crate::Ready`] hands it; on restart
 //! it rebuilds this from its storage ([`RaftLog::restore`]).
 
-use crate::types::{Entry, Index, Term};
+use crate::types::{Entry, EntryData, Index, Term};
 
 #[derive(Clone, Debug, Default)]
 pub struct RaftLog {
@@ -88,6 +88,23 @@ impl RaftLog {
         // max` wrapped to `start - 1`, an end before the start.
         let end = ((hi.min(self.last_index()) - self.snapshot_index) as usize).min(start.saturating_add(max));
         self.entries[start..end].to_vec()
+    }
+
+    /// [`slice`](Self::slice) for one message: it ends before the entry that
+    /// takes its commands past `bytes`. The first one goes whatever its size.
+    pub(crate) fn slice_to_send(&self, lo: Index, hi: Index, max: usize, bytes: usize) -> Vec<Entry> {
+        let mut taken = 0usize;
+        let mut last = lo;
+        for index in lo..=hi.min(self.last_index()).min(lo.saturating_add(max as u64)) {
+            if let Some(Entry { data: EntryData::Command(command), .. }) = self.entry(index) {
+                taken = taken.saturating_add(command.len());
+            }
+            if taken > bytes && index > lo {
+                break;
+            }
+            last = index;
+        }
+        self.slice(lo, hi.min(last), max)
     }
 
     /// Whether a log ending at `(index, term)` is at least as up to date as
@@ -250,5 +267,35 @@ impl RaftLog {
 
     pub fn applied(&self) -> Index {
         self.applied
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Breaks when two entries that one message cannot hold together are
+    /// sent in one, which the follower refuses each time, or when one that is
+    /// past the bound alone is never sent.
+    #[test]
+    fn a_message_takes_entries_up_to_its_bytes() {
+        let sizes = [4usize, 4, 100, 1, 1, 9];
+        let entries = sizes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| Entry { term: 1, index: 4 + i as u64, data: EntryData::Command(vec![0; *n]) })
+            .collect();
+        let log = RaftLog::restore(3, 1, entries, 3).unwrap();
+        let sent = |lo, hi, max| log.slice_to_send(lo, hi, max, 10).iter().map(|e| e.index).collect::<Vec<_>>();
+        assert_eq!(sent(4, 9, 256), [4, 5]);
+        assert_eq!(sent(6, 9, 256), [6]);
+        assert_eq!(sent(7, 9, 256), [7, 8]);
+        assert_eq!(sent(9, 20, 256), [9]);
+        assert_eq!(sent(4, 9, 1), [4]);
+        assert_eq!(sent(4, 4, 256), [4]);
+        // Nothing to send, or compacted away.
+        assert!(sent(10, 9, 256).is_empty());
+        assert!(sent(10, 20, 256).is_empty());
+        assert!(sent(2, 9, 256).is_empty());
     }
 }
