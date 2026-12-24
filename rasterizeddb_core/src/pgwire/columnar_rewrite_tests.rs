@@ -392,6 +392,12 @@ async fn a_replicated_table_is_given_one_value_and_no_other() {
     }
     ok(&db, &mut s, "ALTER TABLE re ADD COLUMN z INT NOT NULL DEFAULT 5").await;
     assert_eq!(read(&db, &mut s, "SELECT * FROM re ORDER BY id").await, "1|10|a|5;2|20||5;3||c|5;4|40|d|5");
+    // The clock's is written into the statement before it runs or is sent
+    // (`replicated_values::fold_write`), and is the default of later rows.
+    ok(&db, &mut s, "ALTER TABLE re ADD COLUMN seen TIMESTAMPTZ NOT NULL DEFAULT now()").await;
+    assert_eq!(read(&db, &mut s, "SELECT count(*), count(DISTINCT seen) FROM re WHERE seen > now() - interval '1 hour'").await, "4|1");
+    ok(&db, &mut s, "INSERT INTO re (id) VALUES (5)").await;
+    assert_eq!(read(&db, &mut s, "SELECT count(DISTINCT seen) FROM re").await, "2");
 }
 
 /// The parent's ALTER is one of every partition, whatever its kind, or of
@@ -436,6 +442,11 @@ async fn a_parents_alter_reaches_every_partition_or_none() {
         let all = format!("SELECT count(*), sum(k), sum(v), sum(a), sum(g) FROM {t}");
         let want = "1802|3401|8003602800|9010|5203";
         assert_eq!(read(&db, &mut s, &all).await, want, "{t}");
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN g SET EXPRESSION AS (k * 2)")).await;
+        assert_eq!(read(&db, &mut s, &all).await, "1802|3401|8003602800|9010|6802", "{t}");
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert_eq!(read(&db, &mut s, &all).await, want, "{t}");
         // The last partition's one row does not convert.
         for (what, code) in [("ALTER COLUMN w TYPE INT USING w::int", "22P02"), ("ALTER COLUMN k TYPE BIGINT", "0A000"), ("ALTER COLUMN ts TYPE DATE", "0A000")] {
             assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} {what}")).await, code, "{t}: {what}");
@@ -458,16 +469,19 @@ async fn a_rollup_keeps_the_columns_it_reads() {
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
     for sql in [
-        "CREATE ANALYTICS TABLE ru (ts TIMESTAMPTZ NOT NULL, v INT, w INT) WITH (partition_interval = '1 month', column_only_after = '0')",
+        "CREATE ANALYTICS TABLE ru (ts TIMESTAMPTZ NOT NULL, v INT, w INT, g INT GENERATED ALWAYS AS (v * 0) STORED, h INT GENERATED ALWAYS AS (v * 0 + 1) STORED) WITH (partition_interval = '1 month', column_only_after = '0')",
         "INSERT INTO ru SELECT TIMESTAMPTZ '2026-01-01 00:00:00+00' + g * interval '1 hour', g, g FROM generate_series(1, 1000) g",
         "CREATE MATERIALIZED VIEW ru_d WITH (refresh = 'continuous') AS \
-         SELECT time_bucket('1 day', ts) AS d, sum(v) AS s, count(*) AS c FROM ru GROUP BY 1",
+         SELECT time_bucket('1 day', ts) AS d, sum(v) AS s, count(*) AS c, sum(g) AS g FROM ru GROUP BY 1",
     ] {
         ok(&db, &mut s, sql).await;
     }
     let sums = "SELECT sum(s), sum(c) FROM ru_d";
     assert_eq!(read(&db, &mut s, sums).await, "500500|1000");
     assert_eq!(code_of(&db, &mut s, "ALTER TABLE ru ALTER COLUMN v TYPE BIGINT").await, "0A000");
+    assert_eq!(code_of(&db, &mut s, "ALTER TABLE ru ALTER COLUMN g SET EXPRESSION AS (w)").await, "0A000");
+    ok(&db, &mut s, "ALTER TABLE ru ALTER COLUMN h SET EXPRESSION AS (v * 0 + 2)").await;
+    assert_eq!(read(&db, &mut s, "SELECT sum(g), sum(h) FROM ru").await, "0|2000");
     ok(&db, &mut s, "ALTER TABLE ru ALTER COLUMN w TYPE BIGINT USING w * 3").await;
     ok(&db, &mut s, "ALTER TABLE ru ADD COLUMN n INT DEFAULT 1").await;
     ok(&db, &mut s, "INSERT INTO ru VALUES ('2026-01-05 00:30:00+00', 7, 7)").await;
@@ -568,4 +582,75 @@ async fn an_older_snapshot_keeps_its_rows_through_a_change_of_access_method() {
         ok(&db, &mut a, "COMMIT").await;
         assert_eq!(read(&db, &mut a, &sums).await, "3000|4557489|4501434", "{kind}");
     }
+}
+
+/// A table with keys written again: each key holds over the rows as they are
+/// after it, whether the change made two of them one or not, and one that
+/// comes to nothing leaves the rows and the keys of before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_with_keys_is_written_again_and_keeps_them() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for kind in ["heap", "column_only"] {
+        for lie in LIES {
+            let t = format!("kw_{kind}_{}", format!("{lie:?}").to_lowercase());
+            let t = t.as_str();
+            let all = format!("SELECT * FROM {t} ORDER BY v");
+            ok(&db, &mut s, &format!("CREATE TABLE {t} (a NUMERIC(6,2) PRIMARY KEY, b TEXT UNIQUE, v INT) USING {kind}")).await;
+            let rows = ["(1.10, 'aa', 1)", "(1.90, 'ab', 2)", "(3, 'b', 3)", "(4, NULL, 4)", "(5, NULL, 5)"];
+            if kind == "heap" {
+                ok(&db, &mut s, &format!("INSERT INTO {t} VALUES {}", rows.join(", "))).await;
+            } else {
+                put(&db, &mut s, t, &rows, lie).await;
+            }
+            // Undone, the numbers are as they were and keys as before.
+            ok(&db, &mut s, "BEGIN").await;
+            ok(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN a TYPE INT")).await;
+            ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (6, 'six', 6)")).await;
+            ok(&db, &mut s, "SAVEPOINT sp").await;
+            assert_eq!(code_of(&db, &mut s, &format!("INSERT INTO {t} VALUES (2, 'x', 7)")).await, "23505", "{t}");
+            ok(&db, &mut s, "ROLLBACK").await;
+            assert_eq!(read(&db, &mut s, &all).await, "1.10|aa|1;1.90|ab|2;3.00|b|3;4.00||4;5.00||5", "{t}");
+            assert_eq!(code_of(&db, &mut s, &format!("INSERT INTO {t} VALUES (1.9, 'x', 7)")).await, "23505", "{t}");
+            ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (2, 'x', 7)")).await;
+            // 1.90 and 2.00 are one integer.
+            assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN a TYPE INT")).await, "23505", "{t}");
+            assert_eq!(read(&db, &mut s, &all).await, "1.10|aa|1;1.90|ab|2;3.00|b|3;4.00||4;5.00||5;2.00|x|7", "{t}");
+            ok(&db, &mut s, &format!("DELETE FROM {t} WHERE v = 7")).await;
+            ok(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN a TYPE INT")).await;
+            assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN b TYPE TEXT USING left(b, 1)")).await, "23505", "{t}");
+            ok(&db, &mut s, &format!("ALTER TABLE {t} ADD COLUMN g INT GENERATED ALWAYS AS (v * 2) STORED")).await;
+            ok(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN a TYPE BIGINT USING v")).await;
+            let rows = "1|aa|1|2;2|ab|2|4;3|b|3|6;4||4|8;5||5|10";
+            assert_eq!(read(&db, &mut s, &all).await, rows, "{t}");
+            for values in ["(3, 'z', 9)", "(9, 'b', 9)"] {
+                assert_eq!(code_of(&db, &mut s, &format!("INSERT INTO {t} (a, b, v) VALUES {values}")).await, "23505", "{t}: {values}");
+            }
+            ok(&db, &mut s, &format!("INSERT INTO {t} (a, b, v) VALUES (3, 'z', 9) ON CONFLICT (a) DO UPDATE SET b = excluded.b")).await;
+            ok(&db, &mut s, &format!("INSERT INTO {t} (a, b, v) VALUES (9, 'b', 9)")).await;
+            assert_eq!(read(&db, &mut s, &all).await, "1|aa|1|2;2|ab|2|4;3|z|3|6;4||4|8;5||5|10;9|b|9|18", "{t}");
+        }
+    }
+}
+
+/// Two rows an `ALTER` gives one key are found however far apart they lie,
+/// and the old table is there afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn keys_made_equal_far_apart_are_found() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE far (id INT PRIMARY KEY, v INT) USING column_only").await;
+    ok(&db, &mut s, "INSERT INTO far SELECT g, g % 10 FROM generate_series(1, 150000) g").await;
+    ok(&db, &mut s, "INSERT INTO far VALUES (150001, 0)").await;
+    let sums = "SELECT count(*), sum(id), sum(v) FROM far";
+    let want = "150001|11250225001|675000";
+    // 1 and 150001 become one.
+    assert_eq!(code_of(&db, &mut s, "ALTER TABLE far ALTER COLUMN id TYPE BIGINT USING id % 150000").await, "23505");
+    assert_eq!(read(&db, &mut s, sums).await, want);
+    assert_eq!(code_of(&db, &mut s, "INSERT INTO far VALUES (75000, 0)").await, "23505");
+    // Gone, it stands in nobody's way.
+    ok(&db, &mut s, "DELETE FROM far WHERE id = 1").await;
+    ok(&db, &mut s, "ALTER TABLE far ALTER COLUMN id TYPE BIGINT USING id % 150000").await;
+    assert_eq!(read(&db, &mut s, "SELECT count(*), count(DISTINCT id), min(id), max(id) FROM far").await, "150000|150000|0|149999");
+    assert_eq!(code_of(&db, &mut s, "INSERT INTO far VALUES (1, 0)").await, "23505");
 }

@@ -402,13 +402,14 @@ fn plan_table(table: &SourceTable, options: &ImportOptions) -> Result<TablePlan,
             }
             let name = constraint_name(&key.name, &table.name, &key.columns, &mut used_names);
             let columns = key.columns.join(", ");
-            definitions.push(format!("CONSTRAINT {} UNIQUE ({})", name, columns));
+            let unique = if key.nulls_equal { "UNIQUE NULLS NOT DISTINCT" } else { "UNIQUE" };
+            definitions.push(format!("CONSTRAINT {} {unique} ({})", name, columns));
             drop_constraints.push(format!(
                 "ALTER TABLE {} DROP CONSTRAINT {}",
                 table.name, name
             ));
             add_constraints.push(format!(
-                "ALTER TABLE {} ADD CONSTRAINT {} UNIQUE ({})",
+                "ALTER TABLE {} ADD CONSTRAINT {} {unique} ({})",
                 table.name, name, columns
             ));
         }
@@ -737,6 +738,7 @@ mod tests {
         source.unique_keys = vec![UniqueKey {
             name: "users_email_key".to_string(),
             columns: vec!["email".to_string()],
+            nulls_equal: false,
         }];
         let plan = plan_one(source);
 
@@ -781,15 +783,20 @@ mod tests {
             UniqueKey {
                 name: "t_c_key".to_string(),
                 columns: vec!["c".to_string()],
+                nulls_equal: true,
             },
             UniqueKey {
                 name: "weird-name!".to_string(),
                 columns: vec!["b".to_string()],
+                nulls_equal: false,
             },
         ];
         let plan = plan_one(source);
 
         assert_eq!(plan.drop_constraints.len(), plan.add_constraints.len());
+        // What the source says of the NULLs of a key comes with it.
+        assert!(plan.create.contains("CONSTRAINT t_c_key UNIQUE NULLS NOT DISTINCT (c)"), "{}", plan.create);
+        assert!(plan.add_constraints.contains(&"ALTER TABLE t ADD CONSTRAINT t_c_key UNIQUE NULLS NOT DISTINCT (c)".to_string()));
         for drop in &plan.drop_constraints {
             let name = drop.rsplit(' ').next().unwrap();
             assert!(

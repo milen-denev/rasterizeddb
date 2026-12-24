@@ -547,16 +547,6 @@ async fn store(database: &Arc<Database>, state: &SessionState, loaded: &Loaded, 
         if let Some(e) = super::column_only_refusal(&options, &loaded.schema, &loaded.parent.name) {
             return Err(e);
         }
-        if let Some((child, fk)) = dp::referencing(database, &loaded.parent.name).first() {
-            return Err(refuse(
-                "0A000",
-                format!(
-                    "\"column_only_after\" cannot be set for \"{}\": foreign key \"{}\" of table \"{child}\" references it, and none can \
-                     reference a column-only table",
-                    loaded.parent.name, fk.name
-                ),
-            ));
-        }
     }
     // Refused now, not at the next row that needs a partition.
     analytics::place(&options, loaded.time_kind(), &[], 0).map_err(|(code, m)| refuse(code, m))?;

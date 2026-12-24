@@ -561,6 +561,8 @@ pub(crate) struct Column {
 /// An index, as `pg_index` and `pg_class` list it.
 #[derive(Debug, Clone)]
 pub(crate) struct Index {
+    /// `NULLS NOT DISTINCT`.
+    pub nulls_equal: bool,
     pub oid: i64,
     pub name: String,
     pub unique: bool,
@@ -1668,7 +1670,9 @@ fn table_indexes(
             .collect::<Vec<_>>()
             .join(", ");
         let oid = index_oid(name, &index_name);
+        let nulls_equal = unique && crate::core::rql::unique_key::nulls_equal_in(schema, &index_name);
         indexes.push(Index {
+            nulls_equal,
             oid,
             name: index_name.clone(),
             unique,
@@ -1677,12 +1681,13 @@ fn table_indexes(
             keys: resolved.iter().map(|(a, _)| *a).collect(),
             method,
             definition: format!(
-                "CREATE {}INDEX {} ON public.{} USING {} ({}){}",
+                "CREATE {}INDEX {} ON public.{} USING {} ({}){}{}",
                 if unique { "UNIQUE " } else { "" },
                 quote_ident(&index_name),
                 quote_ident(name),
                 method,
                 column_list,
+                if nulls_equal { " NULLS NOT DISTINCT" } else { "" },
                 predicate
                     .as_ref()
                     .map(|p| format!(" WHERE ({p})"))
@@ -1713,7 +1718,11 @@ fn table_indexes(
                 foreign_columns: Vec::new(),
                 definition: format!(
                     "{} ({})",
-                    if primary { "PRIMARY KEY" } else { "UNIQUE" },
+                    match (primary, nulls_equal) {
+                        (true, _) => "PRIMARY KEY",
+                        (_, true) => "UNIQUE NULLS NOT DISTINCT",
+                        _ => "UNIQUE",
+                    },
                     column_list
                 ),
                 expression: None,
@@ -1743,6 +1752,7 @@ fn table_indexes(
             _ => String::new(),
         };
         indexes.push(Index {
+            nulls_equal: false,
             oid: index_oid(name, &decl.name),
             name: decl.name.clone(),
             unique: false,
@@ -1949,6 +1959,7 @@ pub(crate) async fn build_model(
             }
             let method = ["hash", "gin", "hnsw"].into_iter().find(|m| definition.contains(&format!(" USING {m} (")));
             indexes.push(Index {
+                nulls_equal: false,
                 oid: index_oid(name, &index_name),
                 name: index_name,
                 unique: false,
@@ -2173,6 +2184,7 @@ pub(crate) async fn build_model(
             })
             .collect();
         rel.indexes.push(Index {
+            nulls_equal: false,
             oid: index_oid(&d.table, &d.name),
             name: d.name.clone(),
             unique: false,
@@ -3710,7 +3722,11 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         t(if c.deferral.deferrable() { "YES" } else { "NO" }),
                         t(if c.deferral.initially_deferred() { "YES" } else { "NO" }),
                         t("YES"),
-                        if matches!(c.contype, "p" | "u") { t("YES") } else { V::N },
+                        match c.contype {
+                            "u" if rel.indexes.iter().any(|i| i.oid == c.index && i.nulls_equal) => t("NO"),
+                            "p" | "u" => t("YES"),
+                            _ => V::N,
+                        },
                     ]);
                 }
             }
@@ -4167,7 +4183,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         i.predicate.as_ref().map_or(V::N, t),
                         i.expressions().map_or(V::N, t),
                         V::I(i.keys.len() as i64),
-                        V::B(false),
+                        V::B(i.nulls_equal),
                         V::B(false),
                         V::B(true),
                         V::B(false),
@@ -4467,6 +4483,7 @@ mod tests {
         };
         let mut table = rel("orders", "r");
         table.indexes.push(Index {
+            nulls_equal: false,
             oid: index_oid("orders", "orders_pkey"),
             name: "orders_pkey".to_string(),
             unique: true,

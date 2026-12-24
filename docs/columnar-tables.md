@@ -21,7 +21,7 @@ every row back into row files, one row at a time, so it takes as long as inserti
 transaction ends the disk also holds a copy of the column groups, which a `ROLLBACK` puts back. A block that
 has changed the columns of a column-only table cannot change its access method afterwards (`0A000`): put
 `SET ACCESS METHOD` first. The primary key and the unique constraints of the table go with it. A table
-with an index that is not unique, or that a foreign key references, cannot become column-only (`0A000`).
+with an index that is not unique cannot become column-only (`0A000`).
 
 Other ways to get one:
 
@@ -66,8 +66,12 @@ What it takes:
 - `CHECK`, `NOT NULL`, `DEFAULT`, sequences, generated columns, and triggers of every kind.
 - Primary keys and unique constraints, and `INSERT … ON CONFLICT` with one of them. See
   [Keys](#keys).
-- Foreign keys to other tables, with every `ON DELETE` and `ON UPDATE` action. A change of the
-  referenced table looks through the key's column: there is no index to find the rows by.
+- Foreign keys, to other tables, from them and of the table to itself, with every `ON DELETE` and
+  `ON UPDATE` action. A row that is referenced is held against other sessions as in a row table. A
+  change of a referenced key looks through the referencing table's column when that table is
+  column-only: there is no index to find the rows by. A new reference to a column-only table is asked
+  of each group's [key filter](#keys) first when its columns are whole numbers, dates, `UUID` or text;
+  for other types the groups whose range fits are read.
 - The `ALTER TABLE` clauses under [Changing the table](#changing-the-table).
 - `SELECT`, with the exceptions under [Queries](#queries).
 
@@ -75,8 +79,7 @@ What it refuses (SQLSTATE `0A000` unless given):
 
 - Indexes that are not unique: every group already records the range of each column. Unique indexes
   with a `WHERE` or over an expression.
-- A foreign key, of another table or its own, that references it.
-- `ALTER TABLE` that adds such an index, or that would rewrite the rows of a table with a key (see below).
+- `ALTER TABLE` that adds such an index.
 - The columns `ctid` (`42703`) and `xmin`.
 - `UPDATE` of the table that holds the settled rows of a [settling table](settling-tables.md).
 
@@ -131,7 +134,9 @@ those, the server keeps a small filter in memory, about two bytes a row, made wh
   that key, also for random ids. This is done for integer, text and uuid columns.
 - **An `UPDATE` that shifts a key**, such as `SET id = id + 1`, may fail with `23505` on a row it has not
   come to yet, as in PostgreSQL.
-- `UNIQUE NULLS NOT DISTINCT` is refused, as on every table.
+- `INSERT … ON CONFLICT … DO UPDATE` waits for a session that is changing the row, and goes on from what
+  it left, also on a table with triggers or row-level security.
+- `UNIQUE NULLS NOT DISTINCT` works as on every table: a `NULL` equals a `NULL`.
 - Row locks go by all the values of a row, with a key as without one. See [Locking rows](#locking-rows).
 
 A server older than 1.2.10 does not open a data directory in which a column-only table has had a key.
@@ -199,7 +204,8 @@ A column-only table takes these `ALTER TABLE` clauses without rewriting its rows
 These compute a value for every row and write all row groups again, in one transaction:
 
 - `ALTER COLUMN … TYPE`, with `USING` or without.
-- `ADD COLUMN … GENERATED ALWAYS AS (…) STORED`.
+- `ADD COLUMN … GENERATED ALWAYS AS (…) STORED`, and `ALTER COLUMN … SET EXPRESSION AS (…)` of a generated
+  column. The `CHECK` constraints that read the column are asked of the new values (`23514`).
 - `ADD COLUMN` with a `DEFAULT` that gives each row another value (`nextval`, `random`,
   `gen_random_uuid`), or with a value of more than about 500 bytes.
 - `ADD COLUMN … SERIAL` and `ADD COLUMN … GENERATED … AS IDENTITY`.
@@ -208,15 +214,16 @@ The memory such a statement needs is that of a row group or two, whatever the si
 holds the old groups and the new ones until the transaction has ended and no older snapshot needs the old
 ones: have as much free space as the table takes. A rollback or a crash leaves the table as it was. Under
 statement replication a `DEFAULT` or `USING` that gives each row another value is refused (`0A000`), because
-every node would compute its own. There, a transaction that has already changed the table's rows cannot run such
+every node would compute its own. `DEFAULT now()` is one instant, the same on every node. There, a transaction that has already changed the table's rows cannot run such
 a statement, an `ADD COLUMN` with a `DEFAULT` or `SET ACCESS METHOD` on it either (`0A000`): use a transaction of
 its own.
 
-A table with a primary key or a unique constraint cannot have its rows written again (`0A000`): drop the key
-first and add it back. An `ADD COLUMN` with a `DEFAULT` that is one value for every row writes none, and works
-on such a table too.
+A primary key or a unique constraint is checked over the whole table once the rows are written again. A type, a
+`USING` or an expression that gives two rows one key fails with `23505` and changes nothing. The check reads the key's columns
+once more and keeps up to 256 MB of them in memory.
 
-An index that is not unique is refused with `0A000`, and so is `ALTER COLUMN … SET EXPRESSION`. An
+An index that is not unique is refused with `0A000`, and so is `SET EXPRESSION` of a column that a foreign key, an
+index over an expression or a case-insensitive collation uses, or of a settling table's column. An
 `ALTER TABLE` that fails changes nothing, also when it has several actions.
 
 A table that was given a column with a `DEFAULT` cannot be read by 1.2.9: that version refuses the one table,
@@ -354,8 +361,7 @@ moves a row to another one.
 An analytics table may have a primary key; the key must include the time column, and the
 `partition_by` column if there is one. It holds in every partition, also in those that
 `column_only_after` has made column-only. `column_only_after` is refused (`0A000`) on a table with an index
-that is not unique, and on one that a foreign key references; adding one of these to a table that has
-`column_only_after` set is refused too. It is also refused on a table that keeps a JSON column in a shadow table (`--json-shadow-tables`), until
+that is not unique, and adding one to a table that has `column_only_after` set is refused too. It is also refused on a table that keeps a JSON column in a shadow table (`--json-shadow-tables`), until
 `ALTER TABLE … SET (json_storage = inline)`. Analytics tables made since 1.2.10 store their documents
 whole.
 `columnar_after` works with all of them.
@@ -453,8 +459,8 @@ have calls for both. See [crdb-files.md](crdb-files.md).
 | Setup | What happens to a column-only table |
 |---|---|
 | Replica by statements ([replication.md](replication.md)) | Every statement is replayed on the replica, which keeps its own column groups. A write that takes rows of the table by their place is refused (`0A000`) on a node that replicates, because each node has the rows in another order. That is an `UPDATE`, `DELETE` or `MERGE` of the table, or a write to another table that reads it, with `nextval()`, `ctid`, `row_number()` and the like (`ntile`, `lag`, `lead`, `first_value`, `last_value`, `nth_value`, a `ROWS` frame), with `LIMIT`, `OFFSET`, `FETCH` or `DISTINCT ON` in a query whose `ORDER BY` does not name every selected column, or with `array_agg`, `string_agg` and the like without an `ORDER BY` of what they collect. Not noticed are a table read through a view or a function, several rows of a `FROM` list that match one row, a `SERIAL` column filled by an `INSERT … SELECT` from the table, and a sum of floats: there the nodes may differ, so write such a statement so that one answer is right. Bring every node to 1.2.10 before the first `UPDATE` of a column-only table: a 1.2.9 node refuses it, and its stream stops there. A `COPY` or a large `INSERT … SELECT` is loaded directly on the node that runs it and sent to the replica as `INSERT` statements. An `IMPORT CRDB` sends its rows as `INSERT` statements. `EXPORT CRDB … DRAIN` is refused (`0A000`), because the rows of a column-only table are not named by a key, also when it has one. When several nodes write one analytics table, set `partition_interval`, so that they make the same partitions, and keep `retention` longer than the longest replication lag. |
-| Shard with Raft ([high-availability.md](high-availability.md)) | Every node moves its rows into column groups and merges them for itself: the rows are the same on every node, their places are not. `COPY` and `IMPORT CRDB` go row by row. `UPDATE`, `DELETE`, row locks and `EXPORT CRDB … DRAIN` work: the group is told the deleted rows by what they held, 16 bytes for each, and one transaction may name 16 million of them (`54000` past that). This needs 1.2.10 on every member. A table with a key refuses them (`0A000`). Until each one has said so, which takes a few seconds after the last upgrade, `UPDATE`, `DELETE`, row locks, and `ADD COLUMN` and `DROP NOT NULL` on a table with rows are refused (`0A000`), and rows stay in the row files. After the first such change a member cannot go back to 1.2.9: it stops at that entry of the log. |
-| Certified replication ([certified-replication.md](certified-replication.md)) | As in a Raft group, and every node may write. A column-only table with a key is not written (`0A000`): use `USING columnar`. Two transactions on two nodes that change or delete the same row clash, and the later one fails with `40001`. So do two that each take one of several equal rows, and one that takes more than 4096 rows beside any other that takes rows of the table. Inserts never clash. |
+| Shard with Raft ([high-availability.md](high-availability.md)) | Every node moves its rows into column groups and merges them for itself: the rows are the same on every node, their places are not. `COPY` and `IMPORT CRDB` go row by row. `UPDATE`, `DELETE`, row locks and `EXPORT CRDB … DRAIN` work: the group is told the deleted rows by what they held, 16 bytes for each, and one transaction may name 16 million of them (`54000` past that). Under a key the deleted rows go before the written ones come, so a transaction may give a key up and take it again, or exchange the keys of two rows. This needs 1.2.10 on every member. Until each one has said so, which takes a few seconds after the last upgrade, a column-only table with a key, `UPDATE`, `DELETE`, row locks, and `ADD COLUMN` and `DROP NOT NULL` on a table with rows are refused (`0A000`), and rows stay in the row files. After the first such change a member cannot go back to 1.2.9: it stops at that entry of the log. |
+| Certified replication ([certified-replication.md](certified-replication.md)) | As in a Raft group, and every node may write. Two transactions on two nodes that change or delete the same row clash, and the later one fails with `40001`. So do two that each take one of several equal rows, and one that takes more than 4096 rows beside any other that takes rows of the table. Inserts clash only when they write the same key of a `PRIMARY KEY` or `UNIQUE` constraint. |
 | Change stream ([logical-replication.md](logical-replication.md)) | Every inserted row is reported, including the rows of a `COPY` or an `IMPORT CRDB`. The background move into column groups reports nothing. A `DELETE` reports every row it deletes and an `UPDATE` every row it changes, old and new, read back from the column groups; a row lock reports nothing. Loads stay direct. A transaction that changes many rows keeps them in a file for the stream until it commits ([logical-replication.md](logical-replication.md)). |
 
 With a Raft shard, loads into a column-only table take the row-by-row path and are several times

@@ -7,6 +7,12 @@
 //! the table: which of two equal rows goes, or whether a row the same entry
 //! wrote is taken for the one it deleted, is all the same.
 //!
+//! **Under a key** the row that goes has to be gone before the one that
+//! takes its key comes, and one entry may delete a key and write it again
+//! more than once. So the rows it writes into a table with a key are kept
+//! until then too: what it both wrote and deleted is left out
+//! (`named::apart`), the rest goes, and then comes.
+//!
 //! **What moves its rows here.** A member keeps its rows where it likes: its
 //! own movers put them into row groups, on a follower as on the leader. An
 //! entry holds the table in ROW EXCLUSIVE to its commit, as a statement does,
@@ -26,7 +32,7 @@ use std::time::Duration;
 
 use rclite::Arc;
 
-use super::capture::{Op, RowBound, RowDigest};
+use super::capture::{Image, Op, RowBound, RowDigest};
 use super::certified;
 use crate::core::database::Database;
 use crate::core::mvcc::owner::{self, LockOwner, OwnerKind};
@@ -47,11 +53,15 @@ pub(super) struct Rows<'a> {
     /// The rows to delete, not looked for yet.
     #[allow(clippy::type_complexity)]
     gone: Vec<(&'a str, &'a [RowDigest], &'a [RowBound])>,
+    /// The rows to write into column-only tables with a key, and by name
+    /// whether a table is one, as the schema is now.
+    come: Vec<(&'a str, Vec<&'a Image>)>,
+    keyed: HashMap<&'a str, bool>,
 }
 
 impl<'a> Rows<'a> {
     pub(super) fn new(db: &'a Arc<Database>, tx: TxId) -> Rows<'a> {
-        Rows { db, tx, held: HashMap::new(), gone: Vec::new() }
+        Rows { db, tx, held: HashMap::new(), gone: Vec::new(), come: Vec::new(), keyed: HashMap::new() }
     }
 
     /// Before a row is written to `table`: a column-only one is held from
@@ -97,19 +107,93 @@ impl<'a> Rows<'a> {
         self.gone.push((table, rows, bounds));
     }
 
-    /// Deletes what is to go. Before a schema change of the entry's, and at
-    /// its end.
+    /// Whether `row`, to be written to `table`, is kept until the entry's
+    /// deletions are done: the table is column-only and has a key.
+    pub(super) fn keep(&mut self, table: &'a str, row: &'a Image) -> bool {
+        let db = self.db;
+        let keyed = *self.keyed.entry(table).or_insert_with(|| {
+            db.schema_view(table).is_some_and(|v| v.schema().special.is_column_only() && super::capture::has_key(v.schema()))
+        });
+        if keyed {
+            match self.come.iter_mut().find(|(t, _)| *t == table) {
+                Some((_, rows)) => rows.push(row),
+                None => self.come.push((table, vec![row])),
+            }
+        }
+        keyed
+    }
+
+    /// Deletes what is to go and writes what was kept. Before a schema
+    /// change of the entry's, and at its end.
     pub(super) async fn flush(&mut self) -> Result<(), String> {
+        let mut come = std::mem::take(&mut self.come);
         for (table, rows, bounds) in std::mem::take(&mut self.gone) {
             self.hold(table).await?;
-            self.delete_now(table, rows, bounds).await?;
+            match come.iter_mut().find(|(t, _)| *t == table) {
+                Some((_, kept)) => {
+                    let (rows, left) = self.apart(table, rows, std::mem::take(kept))?;
+                    *kept = left;
+                    self.delete_now(table, &rows, bounds).await?;
+                }
+                None => self.delete_now(table, rows, bounds).await?,
+            }
         }
+        for (table, rows) in come {
+            self.write_now(table, &rows).await?;
+        }
+        // (A schema change may add a key, or take the last.)
+        self.keyed.clear();
         Ok(())
     }
 
     #[cfg(feature = "columnar")]
+    fn apart(&self, table: &str, rows: &[RowDigest], come: Vec<&'a Image>) -> Result<(Vec<RowDigest>, Vec<&'a Image>), String> {
+        let target = self.db.relation(table);
+        let Some(crate::core::database::relation::Relation::Plain(target)) = target else {
+            return Err(format!("{table} is no column-only table here (schemas diverged)"));
+        };
+        Ok(crate::core::columnar::store::named::apart(&*target, rows, come))
+    }
+
+    #[cfg(not(feature = "columnar"))]
+    fn apart(&self, table: &str, _rows: &[RowDigest], _come: Vec<&'a Image>) -> Result<(Vec<RowDigest>, Vec<&'a Image>), String> {
+        Err(format!("{table} is a column-only table, which this build does not have"))
+    }
+
+    /// Writes the rows that were kept for `table`.
+    async fn write_now(&self, table: &str, rows: &[&Image]) -> Result<(), String> {
+        let work = async {
+            for row in rows {
+                super::raft_apply::insert(self.db, table, row, self.tx).await?;
+            }
+            Ok::<(), String>(())
+        };
+        let (done, met) = crate::core::rql::conflict_wait::capture(Box::pin(work)).await;
+        match done {
+            Ok(()) => Ok(()),
+            Err(e) => Err(self.past_mover(e, met.blocker).await),
+        }
+    }
+
+    /// `message`, of a write that met transaction `by` of this member. A
+    /// mover ends by itself and is waited for: the entry begins again and
+    /// finds its rows where they are then.
+    async fn past_mover(&self, mut message: String, by: Option<TxId>) -> String {
+        let Some(by) = by else { return message };
+        #[cfg(feature = "columnar")]
+        while crate::core::columnar::store::carried::is_mover(self.db.id, by) && self.db.transactions.unfinished(by) {
+            tokio::time::sleep(LOOK).await;
+        }
+        // (Named, a certified entry has it give way.)
+        if !message.contains("(transaction ") {
+            message.push_str(&format!(" (transaction {by} got there first)"));
+        }
+        message
+    }
+
+    #[cfg(feature = "columnar")]
     async fn delete_now(&self, table: &str, rows: &[RowDigest], bounds: &[RowBound]) -> Result<(), String> {
-        use crate::core::columnar::store::{carried, named};
+        use crate::core::columnar::store::named;
         use crate::core::database::relation::Relation;
         use crate::core::rql::conflict_wait;
         let target = match self.db.relation(table) {
@@ -126,18 +210,7 @@ impl<'a> Rows<'a> {
         if e.to_string().ends_with(named::DIVERGED) && settling().await {
             message.push_str(" (could not serialize access: this member was still committing an entry of its own)");
         }
-        if let Some(by) = met.blocker {
-            // It moves rows, and ends by itself. The entry begins again and
-            // finds them where they are then.
-            while carried::is_mover(self.db.id, by) && self.db.transactions.unfinished(by) {
-                tokio::time::sleep(LOOK).await;
-            }
-            // (Named, a certified entry has it give way.)
-            if !message.contains("(transaction ") {
-                message.push_str(&format!(" (transaction {by} got there first)"));
-            }
-        }
-        Err(message)
+        Err(self.past_mover(message, met.blocker).await)
     }
 
     #[cfg(not(feature = "columnar"))]

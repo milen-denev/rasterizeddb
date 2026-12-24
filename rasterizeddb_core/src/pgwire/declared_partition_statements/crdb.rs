@@ -1048,8 +1048,12 @@ async fn export(database: &Arc<Database>, state: &mut SessionState, what: Export
     drop(view);
     let fields = tri!(columns_named(&schema, table, &named));
     // (Sent on, a drain is the `DELETE` the other nodes are sent; and it is
-    // one where a trigger waits for it.)
-    let direct = !parent && schema.special.is_column_only() && !(drain && (sent_on(database) || has_triggers(database, table).await));
+    // one where a trigger waits for it, or a foreign key references a row.)
+    let mut direct = !parent && schema.special.is_column_only() && !(drain && (sent_on(database) || has_triggers(database, table).await));
+    if drain && direct {
+        let (keys, _) = tri!(dp::referencing_now(database, table, tx).await.map_err(engine));
+        direct = keys.iter().all(|(_, fk)| fk.is_deleted);
+    }
     let mut told = None;
     if drain && !direct {
         tri!(hold_still(database, state, table).await?);
@@ -1104,6 +1108,17 @@ async fn export(database: &Arc<Database>, state: &mut SessionState, what: Export
         staging
     };
     let from = tri!(plain(database, tx, &source, TableMode::RowExclusive).await);
+    if drain && direct {
+        // Asked again under the lock, which keeps a new foreign key out: one
+        // may have come since, and its rows must be looked for.
+        let (keys, _) = tri!(dp::referencing_now(database, table, tx).await.map_err(engine));
+        if keys.iter().any(|(_, fk)| !fk.is_deleted) {
+            return Ok(Err((
+                "40001".to_string(),
+                format!("could not serialize access: a foreign key that references \"{table}\" was added meanwhile"),
+            )));
+        }
+    }
     if !direct {
         // (All of the staging table's rows wait. Nobody else can name it.)
         let moved = owner::under(&database.transactions, tx, OwnerKind::Block, store::move_waiting(&from, tx)).await;

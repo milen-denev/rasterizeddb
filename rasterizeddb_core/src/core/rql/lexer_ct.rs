@@ -452,18 +452,25 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
             let serial = crate::core::rql::sequence::serial_type(&type_phrase);
             let constraints =
                 parse_constraints(&tokens[1 + tokens_used..], serial.is_some() || identity.is_some());
-            // `b INT UNIQUE NULLS NOT DISTINCT`: the flag above is a plain
-            // UNIQUE, under which two NULLs never conflict.
-            if tokens[1 + tokens_used..]
-                .windows(3)
-                .any(|w| w.iter().map(|t| t.to_ascii_uppercase()).eq(["NULLS", "NOT", "DISTINCT"]))
-            {
-                rejection.replace(format!(
-                    "UNIQUE NULLS NOT DISTINCT is not supported: NULLs are always distinct here, so two rows \
-                     with a NULL in column {} never conflict",
-                    name
-                ));
-                return None;
+            // `b INT UNIQUE NULLS NOT DISTINCT`: the flag on a column is a
+            // plain UNIQUE, so this one is a key of the table over the one
+            // column, under the name written or the one it would have had.
+            let nulls_equal = constraints.unique
+                && !constraints.primary_key
+                && crate::core::rql::unique_key::nulls_clause(&tokens[1 + tokens_used..].join(" "))
+                    == Some(crate::core::rql::unique_key::NullsAre::Equal);
+            if nulls_equal {
+                let written = tokens[1 + tokens_used..]
+                    .windows(3)
+                    .find(|w| w[0].eq_ignore_ascii_case("CONSTRAINT") && w[2].eq_ignore_ascii_case("UNIQUE"))
+                    .map(|w| crate::core::rql::unique_key::stored_name(&crate::core::sql_scan::bare_name(w[1])));
+                unique_keys.push(crate::core::rql::unique_key::UniqueKey {
+                    nulls_equal: true,
+                    ..crate::core::rql::unique_key::UniqueKey::new(
+                        written.unwrap_or_else(|| crate::core::rql::unique_key::implicit_key_name(&table_name, &name)),
+                        vec![name.clone()],
+                    )
+                });
             }
 
             // Map SQL type to DbType (Postgres-friendly mapping; extend as needed)
@@ -691,7 +698,7 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
             if constraints.nullable {
                 nullable_columns.push(name.clone());
             }
-            if constraints.unique {
+            if constraints.unique && !nulls_equal {
                 unique_columns.push(name.clone());
             }
             if constraints.primary_key && primary_key.is_none() {

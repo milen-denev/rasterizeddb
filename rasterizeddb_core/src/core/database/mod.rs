@@ -2259,6 +2259,10 @@ impl Database {
                     );
                     continue;
                 }
+                if let Err(e) = incompat::fence_unique_keys(std::path::Path::new(location), &table.schema) {
+                    error!("table '{table_name}' is left unopened: the directory could not be marked for its unique keys: {e}");
+                    continue;
+                }
                 if let Err(e) = incompat::fence_numeric_own_scale(std::path::Path::new(location), &table.schema.fields) {
                     error!(
                         "table '{}' is left unopened: it keeps NUMERIC values at their own scale and the \
@@ -5064,14 +5068,14 @@ impl Database {
         {
             self.require_composite_foreign_keys()?;
         }
+        if create_table.unique_keys.iter().any(|k| k.nulls_equal) && temp_seed(&create_table.table_name).is_none() {
+            self.may_have_equal_nulls(&create_table.table_name)?;
+        }
         // A column-only table's rows are not where a document's store would
-        // look for them, nor a foreign key's check of the row it names.
+        // look for them.
         if create_table.special.is_column_only() {
-            let itself = |fk: &crate::core::rql::foreign_key::ForeignKey| fk.parent_table.eq_ignore_ascii_case(&create_table.table_name);
             let what = if create_table.unique_keys.iter().any(|k| k.predicate.is_some()) {
                 Some("a partial unique index")
-            } else if create_table.foreign_keys.iter().any(itself) {
-                Some("a foreign key that references it")
             } else if !create_table.json_columns.is_empty() {
                 Some("a JSON column")
             } else {
@@ -5085,6 +5089,9 @@ impl Database {
             }
             let keyed = create_table.primary_key.is_some() || !create_table.unique_columns.is_empty() || !create_table.unique_keys.is_empty();
             if keyed && temp_seed(&create_table.table_name).is_none() {
+                #[cfg(feature = "sharding_raft")]
+                crate::core::shard::members::may_have_keys(&create_table.table_name)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
                 self.require_on_disk(incompat::COLUMN_ONLY_KEYS_V1)?;
             }
         }
@@ -5297,6 +5304,18 @@ impl Database {
             Some(root) => incompat::require(std::path::Path::new(root), flag),
             None => Ok(()),
         }
+    }
+
+    /// Before `table` is given a key whose NULLs are equal: refused while a
+    /// member of the Raft group would not know what it is, and the directory
+    /// marked for it.
+    pub(crate) fn may_have_equal_nulls(&self, table: &str) -> io::Result<()> {
+        #[cfg(feature = "sharding_raft")]
+        crate::core::shard::members::may_have_equal_nulls(table)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        #[cfg(not(feature = "sharding_raft"))]
+        let _ = table;
+        self.require_on_disk(incompat::UNIQUE_NULLS_V1)
     }
 
     fn creates_durably(&self, table_name: &str) -> bool {

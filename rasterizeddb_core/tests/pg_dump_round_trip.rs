@@ -700,6 +700,110 @@ fn real_pg_dump_round_trips_routines_triggers_domains_and_comments() {
     }
 }
 
+/// A column-only table with keys, `ck`, and a row table made alike, `hk`: each
+/// referenced by another.
+#[cfg(feature = "columnar")]
+const KEYED: &[&str] = &[
+    "CREATE TABLE {t} (a INT PRIMARY KEY, b TEXT, c INT NOT NULL, g INT GENERATED ALWAYS AS (c + 1) STORED, \
+     UNIQUE NULLS NOT DISTINCT (b, c))",
+    "CREATE UNIQUE INDEX {t}_u ON {t} (c)",
+    "CREATE TABLE {t}c (a INT REFERENCES {t} (a) ON DELETE CASCADE)",
+    "INSERT INTO {t} (a, b, c) SELECT i, CASE WHEN i % 5 > 0 THEN 'b' || i END, i FROM generate_series(1, 200) i",
+    "INSERT INTO {t}c VALUES (1), (2)",
+];
+
+/// A column-only table with keys is dumped and restored as one, and `psql`
+/// describes it as it does a row table.
+#[cfg(feature = "columnar")]
+#[test]
+fn real_pg_dump_round_trips_a_column_only_table_with_keys() {
+    let Some(bin) = pg_bin() else {
+        eprintln!("skipped: no pg_dump, pg_restore and psql on PATH or in RDB_PG_BIN");
+        return;
+    };
+    let (_server, port, cleanup) = start("pg_dump_keyed");
+    let mut pg = Pg::connect(port, "postgres");
+    for t in ["ck", "hk"] {
+        for (at, sql) in KEYED.iter().enumerate() {
+            let using = if t == "ck" && at == 0 { " USING column_only" } else { "" };
+            let sql = format!("{}{using}", sql.replace("{t}", t));
+            pg.query(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+    }
+    let tool = |name: &str| {
+        let mut c = Command::new(bin.join(name));
+        c.args(["-h", "127.0.0.1", "-p", &port.to_string(), "-U", "rasterized", "-w"]).env("PGCONNECT_TIMEOUT", "30");
+        c
+    };
+    let described = |database: &str, t: &str| {
+        let mut c = tool("psql");
+        c.args(["-X", "-d", database, "-c", &format!("\\d {t}")]);
+        let out = c.output().expect("psql");
+        assert!(out.status.success(), "\\d {t}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    let shown = described("postgres", "ck");
+    assert_eq!(shown, described("postgres", "hk").replace("hk", "ck"));
+    for part in [
+        "    \"ck_pkey\" PRIMARY KEY, btree (a)\n",
+        "    \"ck_b_c_key\" UNIQUE CONSTRAINT, btree (b, c) NULLS NOT DISTINCT\n",
+        "    \"ck_u\" UNIQUE, btree (c)\n",
+        "    TABLE \"ckc\" CONSTRAINT \"ckc_a_fkey\" FOREIGN KEY (a) REFERENCES ck(a) ON DELETE CASCADE\n",
+    ] {
+        assert!(shown.contains(part), "{part} is not in\n{shown}");
+    }
+
+    let plain = cleanup.0.join("keyed.sql");
+    let custom = cleanup.0.join("keyed.custom");
+    for (format, file) in [("-Fp", &plain), ("-Fc", &custom)] {
+        let mut c = tool("pg_dump");
+        c.args([format, "--no-owner", "-d", "postgres", "-f"]).arg(file);
+        run(c, Duration::from_secs(300)).unwrap_or_else(|e| panic!("pg_dump {format}: {e}"));
+    }
+    let text = std::fs::read_to_string(&plain).unwrap();
+    for part in [
+        "SET default_table_access_method = column_only;",
+        "ADD CONSTRAINT ck_pkey PRIMARY KEY (a);",
+        "ADD CONSTRAINT ck_b_c_key UNIQUE NULLS NOT DISTINCT (b, c);",
+        "CREATE UNIQUE INDEX ck_u ON public.ck USING btree (c);",
+        "ADD CONSTRAINT ckc_a_fkey FOREIGN KEY (a) REFERENCES public.ck(a) ON DELETE CASCADE;",
+    ] {
+        assert!(text.contains(part), "the dump lacks `{part}`:\n{text}");
+    }
+    let all = "SELECT a, b, c, g FROM ck ORDER BY a";
+    let want = pg.rows(all);
+    assert_eq!(want.len(), 200);
+    for (database, restore) in [("keyed_plain", "plain"), ("keyed_custom", "custom")] {
+        pg.rows(&format!("CREATE DATABASE {database}"));
+        let mut c = if restore == "plain" {
+            let mut c = tool("psql");
+            c.args(["-X", "-q", "-v", "ON_ERROR_STOP=1", "-d", database, "-f"]).arg(&plain);
+            c
+        } else {
+            let mut c = tool("pg_restore");
+            c.args(["--no-owner", "--exit-on-error", "-d", database]).arg(&custom);
+            c
+        };
+        c.env("PGOPTIONS", "");
+        run(c, Duration::from_secs(300)).unwrap_or_else(|e| panic!("restore {restore}: {e}"));
+        let mut r = Pg::connect(port, database);
+        assert_eq!(r.rows(all), want, "{restore}");
+        assert_eq!(cell(&r.rows("SELECT amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE relname = 'ck'"), 0, 0), "column_only");
+        assert_eq!(described(database, "ck"), shown, "{restore}");
+        for sql in [
+            "INSERT INTO ck (a, b, c) VALUES (7, 'n', 1000)",
+            "INSERT INTO ck (a, b, c) VALUES (1000, 'n', 7)",
+            "INSERT INTO ck (a, b, c) VALUES (1000, NULL, 5)",
+        ] {
+            let e = r.query(sql).expect_err(sql);
+            assert!(e.contains("duplicate key"), "{restore}: {sql}: {e}");
+        }
+        assert!(r.query("INSERT INTO ckc VALUES (1000)").expect_err("no parent").contains("foreign key"), "{restore}");
+        r.rows("DELETE FROM ck WHERE a = 1");
+        assert_eq!(cell(&r.rows("SELECT count(*) FROM ckc"), 0, 0), "1", "{restore}: cascaded");
+    }
+}
+
 /// The `pms` layout: composite keys on and onto hash-partitioned tables.
 const PMS: &[&str] = &[
     "CREATE TABLE \"case\" (domain_id BIGINT NOT NULL, id BIGINT NOT NULL, PRIMARY KEY (domain_id, id))",

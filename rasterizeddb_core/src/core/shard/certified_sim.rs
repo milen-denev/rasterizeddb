@@ -70,7 +70,7 @@ fn write_set(rng: &mut Rng, alters: Option<usize>, writes: Option<usize>, layout
             _ => Op::DeleteRows { table: name(t), rows: vec![[rng.below(20) as u8; 16]], bounds: Vec::new() },
         });
     }
-    let mut keys = certify::write_set("d", &ops, |_| Ok(TableKeys { uniques: Vec::new(), parents: Vec::new() })).unwrap();
+    let mut keys = certify::write_set("d", &ops, |_| Ok(TableKeys::default())).unwrap();
     // As `certified::keys_of` adds them for the tables it holds alone.
     keys.extend(alters.map(|t| layout_key(Kind::Guard, "d", &name(t))));
     if !layouts {
@@ -203,5 +203,141 @@ fn what_was_given_up_and_passes_is_written_as_a_foreign_entry() {
     for seed in 1..400 {
         let (_, has) = run(seed, either_way, false, false);
         assert!(has.iter().all(|h| *h == has[0]), "seed {seed}: {has:?}");
+    }
+}
+
+/// Column-only tables with a key, on nodes that all write: rows that go are
+/// named by what they held, and rows that come by their keys.
+mod keyed {
+    use super::*;
+
+    /// A transaction's rows, as key and value: those that go and those that
+    /// come.
+    #[derive(Clone, Default)]
+    struct Change {
+        gone: Vec<(u8, u8)>,
+        come: Vec<(u8, u8)>,
+    }
+
+    impl Change {
+        fn touches(&self, key: u8) -> bool {
+            self.gone.iter().chain(&self.come).any(|(k, _)| *k == key)
+        }
+
+        fn ops(&self) -> Vec<Op> {
+            let digest = |(k, v): &(u8, u8)| {
+                let mut d = [0; 16];
+                (d[0], d[1]) = (*k, *v);
+                d
+            };
+            let mut ops: Vec<Op> =
+                self.come.iter().map(|(k, v)| Op::Insert { table: "t".into(), row: vec![(0, 1, vec![*k]), (1, 1, vec![*v])] }).collect();
+            if !self.gone.is_empty() {
+                ops.push(Op::DeleteRows { table: "t".into(), rows: self.gone.iter().map(digest).collect(), bounds: Vec::new() });
+            }
+            ops
+        }
+    }
+
+    #[derive(Default)]
+    struct Node {
+        certifier: Certifier,
+        applied: usize,
+        rows: BTreeMap<u8, u8>,
+        waiting: Vec<(usize, Change, Vec<Key>)>,
+    }
+
+    #[derive(Default, Debug, PartialEq)]
+    struct Faults {
+        /// A row to go that is not there.
+        missing: usize,
+        /// A row that comes under a key that is taken.
+        twice: usize,
+        /// An entry met a transaction that nothing gives up.
+        blocked: usize,
+    }
+
+    fn run(seed: u64, named: bool) -> (Faults, Vec<BTreeMap<u8, u8>>) {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut nodes: Vec<Node> = (0..3).map(|_| Node::default()).collect();
+        let mut log: Vec<(usize, usize, Change, Cert)> = Vec::new();
+        let mut faults = Faults::default();
+        let mut number = 0;
+        while number < 200 || nodes.iter().any(|n| n.applied < log.len()) {
+            let at = rng.below(3);
+            if number < 200 && rng.below(2) == 0 {
+                // A session of `at` writes keys nobody else here is writing,
+                // under the rules of the key as it sees it.
+                let node = &mut nodes[at];
+                let mut change = Change::default();
+                for _ in 0..1 + rng.below(3) {
+                    let (k, to, v) = (rng.below(12) as u8, rng.below(12) as u8, rng.below(200) as u8);
+                    let busy = |key| change.touches(key) || node.waiting.iter().any(|(_, w, _)| w.touches(key));
+                    if busy(k) || busy(to) {
+                        continue;
+                    }
+                    match (node.rows.get(&k), node.rows.contains_key(&to)) {
+                        (None, _) => change.come.push((k, v)),
+                        (Some(old), taken) => {
+                            let old = *old;
+                            change.gone.push((k, old));
+                            match rng.below(3) {
+                                0 => {}
+                                // Locked: the row is written again as it was.
+                                1 => change.come.push((k, if rng.below(2) == 0 { old } else { v })),
+                                _ if !taken => change.come.push((to, old)),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if change.gone.is_empty() && change.come.is_empty() {
+                    continue;
+                }
+                number += 1;
+                let of = || TableKeys { uniques: vec![("k".into(), vec![0])], ..TableKeys::default() };
+                let keys = certify::write_set("d", &change.ops(), |_| Ok(if named { of() } else { TableKeys::default() })).unwrap();
+                node.waiting.push((number, change.clone(), keys.clone()));
+                log.push((at, number, change, Cert { snapshot: node.applied as u64, keys }));
+                continue;
+            }
+            let node = &mut nodes[at];
+            let Some((from, number, change, cert)) = log.get(node.applied).cloned() else { continue };
+            node.applied += 1;
+            let passed = node.certifier.certify(node.applied as u64, &cert) == Verdict::Pass;
+            if from == at {
+                node.waiting.retain(|(n, _, _)| *n != number);
+            }
+            if !passed {
+                continue;
+            }
+            node.waiting.retain(|(_, _, keys)| !certify::fails_after(keys, &cert.keys));
+            faults.blocked += node.waiting.iter().filter(|(_, w, _)| change.gone.iter().chain(&change.come).any(|(k, _)| w.touches(*k))).count();
+            for (k, v) in &change.gone {
+                if node.rows.get(k) == Some(v) {
+                    node.rows.remove(k);
+                } else {
+                    faults.missing += 1;
+                }
+            }
+            for (k, v) in &change.come {
+                faults.twice += node.rows.insert(*k, *v).is_some() as usize;
+            }
+        }
+        (faults, nodes.into_iter().map(|n| n.rows).collect())
+    }
+
+    /// Breaks when two nodes that write one key both pass, or when what an
+    /// entry takes is not there on another node.
+    #[test]
+    fn two_nodes_that_write_one_key_clash() {
+        let mut without = 0;
+        for seed in 1..300 {
+            let (faults, rows) = run(seed, true);
+            assert_eq!(faults, Faults::default(), "seed {seed}");
+            assert!(rows.iter().all(|r| *r == rows[0]), "seed {seed}: {rows:?}");
+            without += run(seed, false).0.twice;
+        }
+        assert!(without > 50, "without the keys no node writes one twice: {without}");
     }
 }

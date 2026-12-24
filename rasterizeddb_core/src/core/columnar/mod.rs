@@ -109,6 +109,7 @@ fn takes_alter(clause: &str) -> bool {
                 | "SET NOT NULL"
                 | "DROP NOT NULL"
                 | "DROP EXPRESSION"
+                | "SET EXPRESSION"
                 | "SET ACCESS METHOD"
         )
 }

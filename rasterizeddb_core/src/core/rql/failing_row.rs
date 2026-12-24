@@ -103,19 +103,22 @@ pub(crate) fn note_table(message: &str, table: &str) {
 
 /// The message about two rows of `table` that share the key of `name`, an
 /// index or constraint that is to be: `could not create unique index "k":
-/// key (a)=(1) is duplicated`. `cell` gives a field's value in one of them.
+/// key (a)=(1) is duplicated`. `cell` gives a field's value in one of them,
+/// and `null` says that it has none there.
 pub(crate) fn duplicated(
     name: &str,
     table: &str,
     schema: &[SchemaField],
     generated: &[GeneratedColumn],
     fields: &[SchemaField],
+    null: impl Fn(&SchemaField) -> bool,
     cell: impl Fn(&SchemaField) -> Option<Vec<u8>>,
 ) -> String {
     let mut message = format!("could not create unique index \"{name}\"");
     let key: Option<Vec<(String, String)>> = fields
         .iter()
         .map(|field| {
+            let of = field;
             // A companion holds its column's value folded: the column's own.
             let base = match collation::companion_of(&field.name) {
                 Some((base, _)) => Some(schema.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(base))?),
@@ -127,7 +130,7 @@ pub(crate) fn duplicated(
             } else {
                 collation::ident(&field.name)
             };
-            Some((shown, text_of(field, &cell(field)?)?))
+            Some((shown, if null(of) { "null".to_string() } else { text_of(field, &cell(field)?)? }))
         })
         .collect();
     if let Some(key) = key {

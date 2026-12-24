@@ -43,6 +43,24 @@ fn digest_of(digester: &Digester, row: &Row, bounds: Option<&mut Bounds>) -> Dig
     digester.row(row.columns.len(), cell, bounds)
 }
 
+/// What an entry comes to on a table with keys: of the rows `gone` names and
+/// the rows `come` it writes, those that are not both. One transaction may
+/// write a row and delete it, and write another under its key, and an entry
+/// does not say in which order. What is left of `gone` was there before the
+/// entry, and what is left of `come` is there after it, so the first can go
+/// before the second comes and no two rows meet under one key. (Rows with
+/// one digest are equal: which of them stays is all the same.)
+pub(crate) fn apart<'a, S: StorageIO>(table: &Table<S>, gone: &[Digest], come: Vec<&'a capture::Image>) -> (Vec<Digest>, Vec<&'a capture::Image>) {
+    let mut left = Wanted::of(gone);
+    let digester = digester(table);
+    let cells = |row: &'a capture::Image, k: usize| {
+        let (id, ty, data) = &row[k];
+        (*id, data.as_slice(), is_null(&crate::core::db_type::DbType::from_byte(*ty)))
+    };
+    let come = come.into_iter().filter(|row| !left.take(&digester.row(row.len(), |k| cells(*row, k), None))).collect();
+    (left.of.into_iter().flat_map(|(digest, n)| std::iter::repeat_n(digest, n as usize)).collect(), come)
+}
+
 /// What a Raft group is told of `row`, a row of column-only `table`'s row
 /// files that goes.
 pub(crate) fn gone_row<S: StorageIO>(table: &Table<S>, row: &Row) -> Op {
@@ -103,6 +121,14 @@ struct Wanted {
 }
 
 impl Wanted {
+    fn of(rows: &[Digest]) -> Wanted {
+        let mut wanted = Wanted { of: HashMap::with_capacity(rows.len()), left: rows.len() };
+        for digest in rows {
+            *wanted.of.entry(*digest).or_default() += 1;
+        }
+        wanted
+    }
+
     fn take(&mut self, digest: &Digest) -> bool {
         match self.of.get_mut(digest) {
             Some(n) if *n > 0 => {
@@ -151,10 +177,7 @@ async fn delete_them(table: &Arc<Table<DbStorageProvider>>, rows: &[Digest], bou
         state.load(&**table).await?;
         refuse_moved(&**table, &mut state, &visibility)?;
     }
-    let mut wanted = Wanted { of: HashMap::with_capacity(rows.len()), left: rows.len() };
-    for digest in rows {
-        *wanted.of.entry(*digest).or_default() += 1;
-    }
+    let mut wanted = Wanted::of(rows);
     let digester = digester(&**table);
     let waiting = waiting_wanted(&**table, digester, &mut wanted, &visibility).await?;
     let hits = grouped_wanted(&**table, digester, &mut wanted, bounds, &visibility).await?;

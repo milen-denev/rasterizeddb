@@ -319,6 +319,101 @@ async fn a_key_is_added_to_rows_that_keep_it() {
     }
 }
 
+/// A table with more keys than are looked at together is looked at part by
+/// part, and a key that is there twice is found in whichever part it falls.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_is_looked_for_in_parts_of_a_large_table() {
+    use crate::core::columnar::store::keys::FEW_AT_ONCE;
+    let _on = SWITCH.read().await;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE many_parts (id INT, v TEXT) USING column_only").await;
+    for from in [1, 10_001, 20_001] {
+        ok(&db, &mut s, &format!("INSERT INTO many_parts SELECT i, 'v' || i FROM generate_series({from}, {}) i", from + 9_999)).await;
+        move_now(&db, "many_parts").await;
+    }
+    FEW_AT_ONCE.lock().unwrap().push(("many_parts".to_string(), 3_000, 0));
+    for id in [1, 2, 3, 4, 5, 6, 7, 8, 15_000, 30_000] {
+        // Far from the first, or beside it.
+        ok(&db, &mut s, &format!("INSERT INTO many_parts VALUES ({id}, 'twice')")).await;
+        for add in ["ADD PRIMARY KEY (id)", "ADD UNIQUE (id)"] {
+            assert!(refused(&db, &mut s, &format!("ALTER TABLE many_parts {add}")).await.starts_with("23505"), "{id}: {add}");
+        }
+        ok(&db, &mut s, "DELETE FROM many_parts WHERE v = 'twice'").await;
+    }
+    ok(&db, &mut s, "INSERT INTO many_parts VALUES (30001, 'v1')").await;
+    assert!(refused(&db, &mut s, "ALTER TABLE many_parts ADD UNIQUE (v)").await.starts_with("23505"));
+    ok(&db, &mut s, "ALTER TABLE many_parts ADD UNIQUE (id, v)").await;
+    ok(&db, &mut s, "ALTER TABLE many_parts ADD PRIMARY KEY (id)").await;
+    let parts = FEW_AT_ONCE.lock().unwrap().iter().find(|(name, ..)| name == "many_parts").map(|f| f.2);
+    assert!(parts > Some(1), "{parts:?}");
+    assert_eq!(refused(&db, &mut s, "INSERT INTO many_parts VALUES (15000, 'n')").await, twice("many_parts_pkey", "(id)=(15000)"));
+    assert_eq!(line(&db, &mut s, "SELECT count(*), sum(id) FROM many_parts").await, "30001|450045001");
+}
+
+/// A change stream is told of a table with a key what it is told of a row
+/// table: the old key where the key changed, the key of a row that went, and
+/// in the order in which it was done.
+#[cfg(feature = "logical_replication")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_stream_is_told_the_keys() {
+    use super::feature_round_tests::ok as rows;
+    let _on = SWITCH.read().await;
+    let dir = tempfile::tempdir().unwrap();
+    let db = on_disk(dir.path(), "keys_stream").await;
+    let mut s = session(&db);
+    for (t, using) in [("sh", ""), ("sc", " USING column_only")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT PRIMARY KEY, v INT, w TEXT UNIQUE){using}")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} SELECT i, i, 't' || i FROM generate_series(1, 30) i")).await;
+    }
+    move_now(&db, "sc").await;
+    rows(&db, &mut s, "SELECT pg_create_logical_replication_slot('keys_stream', 'test_decoding', true)").await;
+    for t in ["sh", "sc"] {
+        for sql in [
+            "INSERT INTO {t} VALUES (31, 31, 'new')",
+            "UPDATE {t} SET v = 100 WHERE id = 5",
+            "UPDATE {t} SET id = 105 WHERE id = 6",
+            "DELETE FROM {t} WHERE id = 7",
+            "BEGIN",
+            "DELETE FROM {t} WHERE id = 8",
+            "INSERT INTO {t} VALUES (8, 0, 'again')",
+            "UPDATE {t} SET v = 1 WHERE id = 8",
+            "COMMIT",
+            "INSERT INTO {t} VALUES (9, 0, 'up') ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+            "INSERT INTO {t} VALUES (10, 0, 'up') ON CONFLICT DO NOTHING",
+            "SELECT id FROM {t} WHERE id = 11 FOR UPDATE",
+            // Two keys change places.
+            "BEGIN",
+            "UPDATE {t} SET id = -1 WHERE id = 13",
+            "UPDATE {t} SET id = 13 WHERE id = 14",
+            "UPDATE {t} SET id = 14 WHERE id = -1",
+            "COMMIT",
+            "BEGIN",
+            "UPDATE {t} SET v = 0",
+            "ROLLBACK",
+        ] {
+            ok(&db, &mut s, &sql.replace("{t}", t)).await;
+        }
+        assert!(refused(&db, &mut s, &format!("INSERT INTO {t} VALUES (12, 0, 'no')")).await.starts_with("23505"));
+        assert!(refused(&db, &mut s, &format!("UPDATE {t} SET id = 1 WHERE id = 2")).await.starts_with("23505"));
+    }
+    // Rows that change their place, or are written again, are no changes.
+    move_now(&db, "sc").await;
+    ok(&db, &mut s, "ALTER TABLE sc ALTER COLUMN v TYPE BIGINT").await;
+    ok(&db, &mut s, "VACUUM FULL sc").await;
+    let changes = rows(&db, &mut s, "SELECT * FROM pg_logical_slot_get_changes('keys_stream', NULL, NULL)").await;
+    let told = |t: &str| -> Vec<String> {
+        let head = format!("table public.{t}: ");
+        changes.iter().filter_map(|r| r.get(2).cloned().flatten()).filter_map(|d| d.strip_prefix(&head).map(str::to_string)).collect()
+    };
+    let of = told("sc");
+    assert_eq!(of, told("sh"));
+    assert_eq!(of.len(), 11, "{of:?}");
+    assert_eq!(of[2], "UPDATE: old-key: id[integer]:6 new-tuple: id[integer]:105 v[integer]:6 w[text]:'t6'");
+    assert_eq!(of[3], "DELETE: id[integer]:7");
+    rows(&db, &mut s, "SELECT pg_drop_replication_slot('keys_stream')").await;
+}
+
 /// The key goes with the table from one access method to another.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_key_outlives_a_change_of_access_method() {
@@ -414,25 +509,16 @@ async fn a_read_by_the_key_leaves_out_the_groups_without_it() {
     stop.go_on.notify_one();
 }
 
-/// What cannot be kept is refused: nothing may reference such a table.
+/// A foreign key references a key: a table without one is referenced by none
+/// and written without a look at any.
 #[tokio::test(flavor = "multi_thread")]
-async fn no_foreign_key_references_a_column_only_table() {
+async fn a_table_without_a_key_checks_none() {
     let _on = SWITCH.read().await;
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
-    ok(&db, &mut s, "CREATE TABLE fp (a INT PRIMARY KEY) USING column_only").await;
-    ok(&db, &mut s, "CREATE TABLE fh (a INT PRIMARY KEY)").await;
-    ok(&db, &mut s, "CREATE TABLE fc (a INT REFERENCES fh (a))").await;
-    for sql in [
-        "CREATE TABLE f1 (a INT REFERENCES fp (a))",
-        "CREATE TABLE f2 (a INT REFERENCES fp)",
-        "ALTER TABLE fc ADD FOREIGN KEY (a) REFERENCES fp (a)",
-        "ALTER TABLE fh SET ACCESS METHOD column_only",
-    ] {
-        let e = refused(&db, &mut s, sql).await;
-        assert!(e.starts_with("0A000"), "{sql}: {e}");
-    }
-    // The table without a key is written as before.
+    ok(&db, &mut s, "CREATE TABLE fp (a INT) USING column_only").await;
+    let e = refused(&db, &mut s, "CREATE TABLE f1 (a INT REFERENCES fp (a))").await;
+    assert!(e.starts_with("42830"), "{e}");
     let table = grouped(&db, &mut s, "fg", 10).await;
     assert!(!table.has_keys());
     ok(&db, &mut s, "INSERT INTO fg VALUES (1, 1)").await;
@@ -565,6 +651,88 @@ async fn a_key_is_kept_with_row_security() {
         let all = "SELECT string_agg(id || ':' || who || ':' || v, ' ' ORDER BY id) FROM kp";
         assert_eq!(line(&db, &mut s, all).await, "1:ck_w:9 2:other:2 4:ck_w:4", "{grouped}");
         ok(&db, &mut s, "DROP TABLE kp").await;
+    }
+}
+
+/// Upserts of the same rows from several sessions, with a trigger and with
+/// a policy: each waits for the row and counts on from what it finds there,
+/// as in a row table and in PostgreSQL. In REPEATABLE READ one that comes
+/// second is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn upserts_with_triggers_or_policies_wait_for_the_row() {
+    let _on = SWITCH.read().await;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE ROLE up_w").await;
+    ok(&db, &mut s, "CREATE FUNCTION up_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.seen = NEW.seen + 1; RETURN NEW; END $$").await;
+    for (kind, using) in [("heap", ""), ("only", " USING column_only")] {
+        for with in ["trigger", "policy"] {
+            let t = format!("up_{kind}_{with}");
+            ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT PRIMARY KEY, n INT, seen INT){using}")).await;
+            ok(&db, &mut s, &format!("INSERT INTO {t} SELECT i, 0, 0 FROM generate_series(1, 200) i")).await;
+            if kind == "only" {
+                move_now(&db, &t).await;
+            }
+            if with == "trigger" {
+                ok(&db, &mut s, &format!("CREATE TRIGGER up BEFORE UPDATE ON {t} FOR EACH ROW EXECUTE FUNCTION up_f()")).await;
+            } else {
+                ok(&db, &mut s, &format!("GRANT ALL ON {t} TO up_w")).await;
+                ok(&db, &mut s, &format!("ALTER TABLE {t} ENABLE ROW LEVEL SECURITY")).await;
+                ok(&db, &mut s, &format!("CREATE POLICY up ON {t} USING (id > 0) WITH CHECK (id > 0)")).await;
+            }
+            let as_writer = |s: &mut Session| {
+                if with == "policy" {
+                    s.state.principal = Principal { name: "up_w".to_string(), superuser: false, authenticated: true };
+                }
+            };
+            let mut writers = Vec::new();
+            for w in 0..4 {
+                let (db, t) = (db.clone(), t.clone());
+                let mut s = session(&db);
+                as_writer(&mut s);
+                writers.push(tokio::spawn(async move {
+                    for i in 0..30 {
+                        // Two rows that are there and one that the first makes.
+                        let id = [1, 2, 500][(i + w) % 3];
+                        let sql = format!("INSERT INTO {t} AS x VALUES ({id}, 1, 0) ON CONFLICT (id) DO UPDATE SET n = x.n + excluded.n");
+                        assert_eq!(said(&db, &mut s, &sql).await, "INSERT 0 1", "{sql}");
+                    }
+                }));
+            }
+            for w in writers {
+                w.await.unwrap();
+            }
+            let sum = format!("SELECT sum(n), sum(seen), count(*) FROM {t}");
+            // (The one insert fires no `UPDATE` trigger.)
+            let want = if with == "trigger" { "120|119|201" } else { "120|0|201" };
+            assert_eq!(line(&db, &mut s, &sum).await, want, "{t}");
+
+            // One that has changed the row and not ended.
+            let mut b = session(&db);
+            as_writer(&mut b);
+            for (level, end, want) in [
+                ("READ COMMITTED", "COMMIT", "INSERT 0 1"),
+                ("READ COMMITTED", "ROLLBACK", "INSERT 0 1"),
+                ("REPEATABLE READ", "COMMIT", "40001"),
+            ] {
+                ok(&db, &mut b, &format!("BEGIN ISOLATION LEVEL {level}")).await;
+                ok(&db, &mut b, &format!("SELECT count(*) FROM {t}")).await;
+                ok(&db, &mut s, "BEGIN").await;
+                ok(&db, &mut s, &format!("UPDATE {t} SET n = 1000 WHERE id = 7")).await;
+                let sql = format!("INSERT INTO {t} AS x VALUES (7, 1, 0) ON CONFLICT (id) DO UPDATE SET n = x.n + excluded.n");
+                let begun = std::time::Instant::now();
+                let (got, ()) = tokio::join!(said(&db, &mut b, &sql), async {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    ok(&db, &mut s, end).await;
+                });
+                let case = format!("{t}, {level}, {end}: {got}");
+                assert!(begun.elapsed() >= Duration::from_millis(200), "{case}: did not wait");
+                assert!(got.starts_with(want), "{case}");
+                ok(&db, &mut b, if want == "40001" { "ROLLBACK" } else { "COMMIT" }).await;
+                let n = one(&db, &mut s, &format!("SELECT n FROM {t} WHERE id = 7")).await;
+                assert_eq!(n, if want == "40001" { "1000" } else if end == "COMMIT" { "1001" } else { "1002" }, "{case}");
+            }
+        }
     }
 }
 

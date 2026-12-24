@@ -17,6 +17,8 @@ fn owner() -> Option<crate::core::mvcc::owner::StatementOwner> {
 
 #[path = "fk_composite.rs"]
 mod fk_composite;
+#[path = "set_expression.rs"]
+pub(crate) mod set_expression;
 #[cfg(feature = "columnar")]
 #[path = "column_only_rewrite.rs"]
 mod column_only_rewrite;
@@ -8382,7 +8384,7 @@ where
                     let (mut definition, carried_indexes, carried_path_indexes) = rewrite_definition(&shell.schema, &ordered);
                     let versions = reshape(&mut definition, versions)?;
                     let defaults = defaults_for_rows(&definition.defaults, filled);
-                    let added = AddedGenerated::of(&definition, &ordered);
+                    let added = AddedGenerated::of(&definition, &ordered, &shell.schema.generated);
                     Ok((definition, Plan { versions, carried_indexes, carried_path_indexes, defaults, added }))
                 },
                 |plan, io_schema, fields| {
@@ -8394,11 +8396,15 @@ where
                         let table_name = table.name().to_string();
                         let schema = table.shell().schema.fields.clone();
                         let computed = plan.added.compile(&schema)?;
+                        let mut judged = set_expression::Judged::of(&plan.added.changed, &table.shell().schema, true);
                         let mut family_versions = 0u64;
                         for (n, version) in plan.versions.into_iter().enumerate() {
                             fill_goes_on(n)?;
                             let mut row = rewrite_payload(&table_name, &schema, &plan.defaults, &version.values, database_id)?;
                             plan.added.fill(&computed, &table_name, &schema, &mut row, version.xmax)?;
+                            if let Some(judged) = &mut judged {
+                                judged.row(&row, version.xmax, database_id)?;
+                            }
                             for id in [version.xmin, version.xmax] {
                                 if id != crate::core::mvcc::transaction::NO_TX
                                     && id != crate::core::mvcc::transaction::FROZEN_TX
@@ -8443,7 +8449,7 @@ where
                 let (mut definition, carried_indexes, carried_path_indexes) = rewrite_definition(&old.schema, &ordered);
                 let versions = reshape(&mut definition, versions)?;
                 let defaults = defaults_for_rows(&definition.defaults, filled);
-                let added = AddedGenerated::of(&definition, &ordered);
+                let added = AddedGenerated::of(&definition, &ordered, &old.schema.generated);
                 Ok((
                     definition,
                     Plan {
@@ -8468,11 +8474,15 @@ where
                     let table_name = table.schema.name.clone();
                     let schema = table.schema.fields.clone();
                     let computed = plan.added.compile(&schema)?;
+                    let mut judged = set_expression::Judged::of(&plan.added.changed, &table.schema, true);
                     let mut family_versions = 0u64;
                     for (n, version) in plan.versions.into_iter().enumerate() {
                         fill_goes_on(n)?;
                         let mut row = rewrite_payload(&table_name, &schema, &plan.defaults, &version.values, database_id)?;
                         plan.added.fill(&computed, &table_name, &schema, &mut row, version.xmax)?;
+                        if let Some(judged) = &mut judged {
+                            judged.row(&row, version.xmax, database_id)?;
+                        }
                         for id in [version.xmin, version.xmax] {
                             if id != crate::core::mvcc::transaction::NO_TX
                                 && id != crate::core::mvcc::transaction::FROZEN_TX
@@ -8533,8 +8543,8 @@ fn fill_goes_on(n: usize) -> Result<(), String> {
     if n % 256 == 0 { crate::core::cancel::go_on() } else { Ok(()) }
 }
 
-/// The generated columns a rewrite adds, computed as each row is written
-/// under the new layout.
+/// The generated columns a rewrite adds, or gives another expression,
+/// computed as each row is written under the new layout.
 ///
 /// They were computed afterwards, by an `UPDATE` of the finished table: a row
 /// whose expression failed then failed the statement, and the column stayed,
@@ -8543,6 +8553,8 @@ fn fill_goes_on(n: usize) -> Result<(), String> {
 struct AddedGenerated {
     columns: Vec<crate::core::rql::generated::GeneratedColumn>,
     modifiers: Vec<crate::core::rql::type_modifier::TypeModifier>,
+    /// Those of them that were there, with another expression.
+    changed: Vec<String>,
 }
 
 impl AddedGenerated {
@@ -8553,17 +8565,28 @@ impl AddedGenerated {
         crate::core::rql::collation::companion_of(column).is_none() && crate::core::search::companion_of(column).is_none()
     }
 
-    /// Those of `definition` that the table of columns `old` does not have.
-    fn of(definition: &crate::core::rql::lexer_ct::CreateTable, old: &[crate::core::row::schema::SchemaField]) -> Self {
+    /// Those of `definition` that the table of columns `old` does not have,
+    /// or computes from another expression, among `before`.
+    fn of(
+        definition: &crate::core::rql::lexer_ct::CreateTable,
+        old: &[crate::core::row::schema::SchemaField],
+        before: &[crate::core::rql::generated::GeneratedColumn],
+    ) -> Self {
+        let changed: Vec<String> = definition
+            .generated
+            .iter()
+            .filter(|g| !g.is_deleted && before.iter().any(|b| b.column.eq_ignore_ascii_case(&g.column) && b != *g))
+            .map(|g| g.column.clone())
+            .collect();
         let columns: Vec<_> = definition
             .generated
             .iter()
             .filter(|g| !g.is_deleted && Self::computes(&g.column))
-            .filter(|g| !old.iter().any(|f| f.name.eq_ignore_ascii_case(&g.column)))
+            .filter(|g| changed.contains(&g.column) || !old.iter().any(|f| f.name.eq_ignore_ascii_case(&g.column)))
             .cloned()
             .collect();
         let modifiers = if columns.is_empty() { Vec::new() } else { definition.type_modifiers.clone() };
-        AddedGenerated { columns, modifiers }
+        AddedGenerated { columns, modifiers, changed }
     }
 
     /// Each with the field it fills, as an `UPDATE` compiles it
@@ -10516,33 +10539,36 @@ async fn retype_legacy_char(
         // PostgreSQL's rebuilt index refuses it. A partial one is judged over
         // every row, which can refuse what PostgreSQL would take, never the
         // other way round.
-        let mut keys: Vec<Vec<String>> = definition
+        let mut keys: Vec<(Vec<String>, bool)> = definition
             .unique_columns
             .iter()
             .filter(|c| **c == column)
-            .map(|c| vec![c.clone()])
+            .map(|c| (vec![c.clone()], false))
             .collect();
         keys.extend(
             definition
                 .unique_keys
                 .iter()
                 .filter(|k| !k.is_deleted && k.columns.iter().any(|c| c.eq_ignore_ascii_case(&column)))
-                .map(|k| k.columns.clone()),
+                .map(|k| (k.columns.clone(), k.nulls_equal)),
         );
-        for key in keys {
+        for (key, nulls_equal) in keys {
             let mut seen = std::collections::HashSet::new();
             for version in versions.iter().filter(|v| v.xmax == crate::core::mvcc::transaction::NO_TX) {
-                if key.iter().any(|c| is_null(&version.values, c)) {
+                if !nulls_equal && key.iter().any(|c| is_null(&version.values, c)) {
                     continue;
                 }
-                let tuple: Option<Vec<Vec<u8>>> = key
+                let tuple: Option<Vec<Option<Vec<u8>>>> = key
                     .iter()
                     .map(|c| {
+                        if is_null(&version.values, c) {
+                            return Some(None);
+                        }
                         version
                             .values
                             .iter()
                             .find(|(n, _, _)| n.eq_ignore_ascii_case(c))
-                            .map(|(_, block, _)| block.into_slice().to_vec())
+                            .map(|(_, block, _)| Some(block.into_slice().to_vec()))
                     })
                     .collect();
                 if let Some(tuple) = tuple {
@@ -15020,11 +15046,17 @@ fn upsert_key(
     values: &[(String, String)],
 ) -> Option<Vec<Vec<u8>>> {
     UPSERTED.try_with(|_| ()).ok()?;
-    upsert_key_columns(schema, table_name, spec)?
+    let columns = upsert_key_columns(schema, table_name, spec)?;
+    let nulls_meet = crate::core::rql::unique_key::nulls_meet(schema, &columns);
+    columns
         .iter()
         .map(|column| {
             let field = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column))?;
             let written = values.iter().find(|(name, _)| name.eq_ignore_ascii_case(column)).map(|(_, l)| l.as_str());
+            // (Tagged 2, which no value is.)
+            if nulls_meet && proposes_null(schema, &field.name, written) {
+                return Some(vec![2]);
+            }
             let part = batch_key_part(written, field, &schema.defaults, &schema.generated)?;
             // As the column's collation compares: `'A'` and `'a'` are one key
             // of a case-insensitive one.
@@ -15037,6 +15069,20 @@ fn upsert_key(
             })
         })
         .collect()
+}
+
+/// Whether a proposed row has a NULL in `column`: as `written`, or for want
+/// of a value and of a default.
+fn proposes_null(schema: &crate::core::row::schema::TableSchema, column: &str, written: Option<&str>) -> bool {
+    use crate::core::rql::lexer_ir::written_null;
+    match written.map(str::trim).filter(|w| !w.eq_ignore_ascii_case("DEFAULT")) {
+        Some(value) => written_null(value),
+        None => {
+            crate::core::rql::generated::expression_for(column, &schema.generated).is_none()
+                && crate::core::rql::column_default::declared_for(column, &schema.defaults)
+                    .is_none_or(|d| constant_default(d) && written_null(&d.expression))
+        }
+    }
 }
 
 /// Whether `row` is outside the predicate of the partial index `spec` names:
@@ -15284,8 +15330,13 @@ async fn apply_conflict_update(
         );
     }
 
+    let nulls_meet = target.as_ref().is_some_and(|t| crate::core::rql::unique_key::nulls_meet(&t.schema, &keys));
     let mut predicates: Vec<String> = Vec::with_capacity(keys.len() + 1);
     for key in &keys {
+        if nulls_meet && target.as_ref().is_some_and(|t| proposes_null(&t.schema, key, value_of(key).as_deref())) {
+            predicates.push(format!("{key} IS NULL"));
+            continue;
+        }
         let Some(literal) = value_of(key) else {
             return ddl_error(&format!(
                 "ON CONFLICT names column '{}', which this INSERT does not write",
@@ -19724,21 +19775,6 @@ fn resolve_default_referenced_columns(
     Ok(())
 }
 
-/// Refuses a foreign key of a new table that names a table none can
-/// reference (`declared_partitions::unreferenced`).
-async fn check_referenced_tables(
-    database: &Arc<Database>,
-    create_table: &crate::core::rql::lexer_ct::CreateTable,
-    tx: TxId,
-) -> Result<(), String> {
-    for fk in &create_table.foreign_keys {
-        if let Some(why) = crate::core::rql::declared_partitions::unreferenced(database, &fk.parent_table, tx).await? {
-            return Err(why);
-        }
-    }
-    Ok(())
-}
-
 /// A `CREATE TABLE` naming one column twice, refused as PostgreSQL does
 /// (42701). It was accepted: the schema held two fields of one name and every
 /// statement resolved the name to the first, so the second could never be
@@ -21419,10 +21455,6 @@ async fn add_foreign_key(
             Ok(name) => name,
             Err(e) => return ddl_error(&e),
         };
-    }
-    match Box::pin(crate::core::rql::declared_partitions::unreferenced(database, &fk.parent_table, tx)).await {
-        Ok(None) => {}
-        Ok(Some(why)) | Err(why) => return ddl_error(&why),
     }
     let refusal = if fk.parent_table.eq_ignore_ascii_case(table_name) {
         let key = match database.partitioned_table(table_name) {
@@ -24579,6 +24611,13 @@ async fn column_only_rows_break_key(
         let field = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column));
         fields.push(field.cloned().ok_or_else(|| format!("column '{column}' does not exist"))?);
     }
+    let columns = fields.len();
+    if key.nulls_equal {
+        let flags: Vec<_> = fields.iter().filter_map(|f| nullable::flag_field(&f.name, &schema.fields).cloned()).collect();
+        fields.extend(flags);
+    }
+    #[cfg(feature = "sharding_raft")]
+    crate::core::shard::members::may_have_keys(table_name)?;
     database.require_on_disk(crate::core::database::incompat::COLUMN_ONLY_KEYS_V1).map_err(|e| e.to_string())?;
     let table = held_column_only(database, table_name).await?;
     let now = table.visibility_now_for(tx);
@@ -24587,10 +24626,14 @@ async fn column_only_rows_break_key(
     else {
         return Ok(None);
     };
+    let null = |f: &crate::core::row::schema::SchemaField| {
+        fields.iter().zip(&cells).any(|(flag, set)| nullable::is_flag_name_of(&flag.name, &f.name) && nullable::flag_is_set(set))
+    };
     let cell = |field: &crate::core::row::schema::SchemaField| {
         fields.iter().position(|f| f.write_order == field.write_order).and_then(|at| cells.get(at).cloned())
     };
-    Ok(Some(crate::core::rql::failing_row::duplicated(&key.name, table_name, &schema.fields, &schema.generated, &fields, cell)))
+    let (keyed, all) = (&fields[..columns], &schema.fields);
+    Ok(Some(crate::core::rql::failing_row::duplicated(&key.name, table_name, all, &schema.generated, keyed, null, cell)))
 }
 
 async fn existing_rows_break_unique(
@@ -24692,6 +24735,8 @@ async fn existing_rows_break_unique(
         // rather than the same run of bytes.
         let mut encoded: Vec<u8> = Vec::new();
         let mut has_null = false;
+        // Which of the columns hold a NULL, where one equals another.
+        let mut nulls: Vec<u8> = Vec::new();
         for (index, field) in fields.iter().enumerate() {
             let Some(column) = row
                 .columns
@@ -24718,6 +24763,12 @@ async fn existing_rows_break_unique(
                         None => bytes.is_empty(),
                     },
                 };
+            if key.nulls_equal {
+                nulls.push(u8::from(is_null));
+                if is_null {
+                    continue;
+                }
+            }
             if is_null {
                 has_null = true;
                 break;
@@ -24747,9 +24798,13 @@ async fn existing_rows_break_unique(
         if has_null {
             continue;
         }
+        encoded.extend_from_slice(&nulls);
         if !seen.insert(encoded) {
             // The key that is there twice is named, as PostgreSQL names it, so
             // the operator can find the rows to clean up.
+            let null = |field: &crate::core::row::schema::SchemaField| {
+                fields.iter().position(|f| f.write_order == field.write_order).is_some_and(|at| nulls.get(at) == Some(&1))
+            };
             let cell = |field: &crate::core::row::schema::SchemaField| {
                 let column = row.columns.iter().find(|c| u64::from(c.schema_id) == field.write_order)?;
                 Some(column.data.into_slice().to_vec())
@@ -24760,6 +24815,7 @@ async fn existing_rows_break_unique(
                 schema,
                 &table.schema.generated,
                 &fields,
+                null,
                 cell,
             )));
         }
@@ -26054,49 +26110,55 @@ fn unique_keys_hold(
             .find(|(n, _, _)| n.eq_ignore_ascii_case(&flag))
             .is_some_and(|(_, block, _)| nullable::flag_is_set(block.into_slice()))
     };
-    let mut keys: Vec<Vec<String>> = definition
+    let mut keys: Vec<(Vec<String>, bool)> = definition
         .unique_columns
         .iter()
         .chain(definition.primary_key.iter())
         .filter(|c| c.eq_ignore_ascii_case(column))
-        .map(|c| vec![c.clone()])
+        .map(|c| (vec![c.clone()], false))
         .collect();
     keys.extend(
         definition
             .unique_keys
             .iter()
             .filter(|k| !k.is_deleted && k.columns.iter().any(|c| c.eq_ignore_ascii_case(column)))
-            .map(|k| k.columns.clone()),
+            .map(|k| (k.columns.clone(), k.nulls_equal)),
     );
-    for key in keys {
+    for (key, nulls_equal) in keys {
         let mut seen = std::collections::HashSet::new();
         for version in versions.iter().filter(|v| v.xmax == crate::core::mvcc::transaction::NO_TX) {
-            if key.iter().any(|c| is_null(&version.values, c)) {
+            if !nulls_equal && key.iter().any(|c| is_null(&version.values, c)) {
                 continue;
             }
-            let tuple: Option<Vec<Vec<u8>>> = key
+            let tuple: Option<Vec<Option<Vec<u8>>>> = key
                 .iter()
                 .map(|c| {
+                    if is_null(&version.values, c) {
+                        return Some(None);
+                    }
                     version
                         .values
                         .iter()
                         .find(|(n, _, _)| n.eq_ignore_ascii_case(c))
-                        .map(|(_, block, _)| block.into_slice().to_vec())
+                        .map(|(_, block, _)| Some(block.into_slice().to_vec()))
                 })
                 .collect();
             if let Some(tuple) = tuple {
                 if !seen.insert(tuple) {
-                    return Err(format!(
-                        "could not create unique index on \"{}\" ({}): duplicate key value, two rows \
-                         hold one key under the new type",
-                        table,
-                        key.join(", ")
-                    ));
+                    return Err(held_twice(table, &key));
                 }
             }
         }
     }
     Ok(())
+}
+
+/// The 23505 of a rewrite after which two rows have one key of `columns`.
+fn held_twice(table: &str, columns: &[String]) -> String {
+    format!(
+        "could not create unique index on \"{table}\" ({}): duplicate key value, two rows hold one key in the rows written again",
+        columns.join(", ")
+    )
 }
 
 /// `expression` with every reference to column `from` spelled `to` instead.
@@ -27035,11 +27097,11 @@ async fn set_access_method(
                     "0A000: {what} is not supported on a column-only table: \"{table_name}\" has one, and keeps its access method until it is dropped"
                 ));
             }
-            if let Some((child, fk)) = crate::core::rql::declared_partitions::referencing(database, table_name).first() {
-                return ddl_error(&format!(
-                    "0A000: a foreign key that references a column-only table is not supported: \"{}\" of table \"{child}\" references \"{table_name}\"",
-                    fk.name
-                ));
+            #[cfg(feature = "sharding_raft")]
+            if has_any_key(&schema)
+                && let Err(e) = crate::core::shard::members::may_have_keys(table_name)
+            {
+                return ddl_error(&e);
             }
             if has_any_key(&schema)
                 && let Err(e) = database.require_on_disk(crate::core::database::incompat::COLUMN_ONLY_KEYS_V1)
@@ -27644,6 +27706,14 @@ async fn execute_alter_table_action(
                     .any(|c| c.eq_ignore_ascii_case(&name))
                 {
                     return ddl_error(&format!("generation expression of \"{}\" cannot reference itself", name));
+                }
+                // As `CREATE TABLE` refuses them. (What the server keeps
+                // beside a column may read a generated one.)
+                if !companion
+                    && !nullable::is_hidden(&name)
+                    && let Err(e) = set_expression::refused(written_generated.as_deref().unwrap_or(expression), &schema)
+                {
+                    return ddl_error(&e);
                 }
                 if let Err(reason) = crate::core::rql::generated::parse_expression(expression, &fields) {
                     return ddl_error(&format!(
@@ -28624,6 +28694,12 @@ async fn execute_alter_table_action(
                         ));
                     }
 
+                    if key.nulls_equal
+                        && let Err(e) = database.may_have_equal_nulls(&plan.table_name)
+                    {
+                        return ddl_error(&e.to_string());
+                    }
+
                     #[cfg(feature = "columnar")]
                     let broken = if schema.special.is_column_only() {
                         Box::pin(column_only_rows_break_key(database, &plan.table_name, &schema, &key, tx)).await
@@ -29192,11 +29268,15 @@ async fn execute_alter_table_action(
                 };
             }
             // (Ignored as well, the rows kept the values of the old one.)
-            if upper.starts_with("SET EXPRESSION") {
-                return ddl_error(&format!(
-                    "0A000: ALTER COLUMN {} SET EXPRESSION is not supported: drop the column and add it again with the new expression",
-                    field.name
-                ));
+            if let Some(expression) = set_expression::clause(&detail) {
+                let done = match expression {
+                    Ok(text) => Box::pin(set_expression::run(database, &plan.table_name, &schema, &field, text, tx)).await,
+                    Err(e) => Err(e),
+                };
+                return match done {
+                    Ok(()) => ddl_ok(0),
+                    Err(e) => ddl_error(&e),
+                };
             }
             // The other identity forms are not built: refused, where they
             // were ignored as above.
@@ -34283,11 +34363,6 @@ async fn execute_with_need_inner(
                 }
                 let mut create_table = create_table;
                 if let Err(e) = resolve_default_referenced_columns(&database, &mut create_table) {
-                    return ddl_error(&e);
-                }
-                if !create_table.foreign_keys.is_empty()
-                    && let Err(e) = Box::pin(check_referenced_tables(&database, &create_table, tx)).await
-                {
                     return ddl_error(&e);
                 }
                 // Columns with a nondeterministic collation get their key

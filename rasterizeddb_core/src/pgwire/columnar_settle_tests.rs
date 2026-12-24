@@ -487,6 +487,9 @@ async fn a_settled_row_is_given_what_an_alter_gives() {
         ok(&db, &mut s, "ALTER TABLE carts ADD COLUMN a INT NOT NULL DEFAULT 7").await;
         assert_eq!(tag(&db, &mut s, "ALTER TABLE carts ALTER COLUMN v TYPE BIGINT USING v * 10").await, "ALTER TABLE");
         ok(&db, &mut s, "ALTER TABLE carts ADD COLUMN g BIGINT GENERATED ALWAYS AS (v + a) STORED").await;
+        // (The settled side keeps the values, not the expression.)
+        let e = failed(&db, &mut s, "ALTER TABLE carts ALTER COLUMN g SET EXPRESSION AS (v)").await;
+        assert!(e.contains("0A000") && e.contains("settling table"), "{e}");
         ok(&db, &mut s, "ALTER TABLE carts ADD COLUMN u UUID DEFAULT gen_random_uuid(), ADD COLUMN t TIMESTAMPTZ DEFAULT now()").await;
         assert_eq!(one(&db, &mut s, "SELECT count(DISTINCT u) || ':' || count(DISTINCT t) FROM carts_all").await, "3:1");
         ok(&db, &mut s, "ALTER TABLE carts DROP COLUMN u, DROP COLUMN t").await;

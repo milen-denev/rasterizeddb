@@ -914,6 +914,9 @@ impl Database {
         if ct.foreign_keys.iter().any(|fk| fk.is_composite()) {
             self.require_composite_foreign_keys()?;
         }
+        if ct.unique_keys.iter().any(|k| k.nulls_equal) {
+            self.may_have_equal_nulls(&ct.table_name)?;
+        }
         let mut schema =
             Table::create_schema_files_with(io_schema.clone(), &ct.table_name, columns, &ct.unique_columns, &own_scale)
                 .await?;
@@ -1193,6 +1196,8 @@ impl Database {
             super::incompat::fence_numeric_own_scale(Path::new(location), &schema.fields).map_err(|e| {
                 format!("the directory could not be marked for its NUMERIC columns ({}): {e}", super::incompat::NUMERIC_OWN_SCALE_V1)
             })?;
+            super::incompat::fence_unique_keys(Path::new(location), &schema)
+                .map_err(|e| format!("the directory could not be marked for its unique keys: {e}"))?;
             super::incompat::fence_compressed_values(Path::new(location), &schema).map_err(|e| {
                 format!(
                     "the directory could not be marked for its compressed columns ({}): {e}",

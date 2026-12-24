@@ -23,7 +23,7 @@ const MOST_STEPS: usize = 100_000;
 
 /// Whether `named` are the columns of a key declared over `columns`. A key on
 /// a collation's companion is a key on its column.
-fn same_columns(columns: &[String], named: &[String]) -> bool {
+pub(crate) fn same_columns(columns: &[String], named: &[String]) -> bool {
     let plain = |c: &String| {
         let c = c.trim_matches('"');
         super::collation::companion_of(c).map_or(c, |(base, _)| base).to_ascii_lowercase()
