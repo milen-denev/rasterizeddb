@@ -246,6 +246,8 @@ impl Declared {
         // A column is a name the text writes, too: `year` of `extract(year
         // FROM at)` and the like are left out by one reading or the other.
         let mut read = |text: String| {
+            // (`date '…'`, which the parser reads as a cast alone.)
+            let text = crate::core::sql_scan::typed_literals_as_casts(&text).unwrap_or(text);
             let written = words(&text, false);
             // No name is a column to the parser but those it is given. Read
             // as one type a comparison may be a constant (`made > date '…'`
