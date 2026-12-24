@@ -239,10 +239,10 @@ are `bigint` and `text`, so:
 - an array beside one of another kind, and an enum's value or array beside a
   text, have no operator and no common type (42883, 42804, 42846). The arrays
   kept as `text[]` (of a `varchar`, a `name`, a range) are not told apart;
-- a session's temporary tables are listed by the catalogues and by
+- a session's temporary tables and views are listed by the catalogues and by
   `information_schema` to that session alone, in the schema `pg_temp_3`;
-  `CREATE TABLE pg_temp.t` makes one too, and a view or a sequence there is
-  refused (0A000), as `CREATE TEMP VIEW` is;
+  `CREATE TABLE pg_temp.t` makes one too, and so does `CREATE VIEW pg_temp.v`.
+  A sequence there is refused (0A000);
 - a cursor's `FETCH` is described as `bigint` and `text`, as are a function's
   results; an enum is `text`, below.
 
@@ -2394,9 +2394,17 @@ source) all run now and are no longer gaps. What is still missing:
   supported. An `INSERT` of elements from a `SELECT *` over a view or a
   temporary table is refused (0A000): write the columns out. `FOREACH …
   SLICE n` gives the parts of an array over its last `n` dimensions.
-- **Views**: `CREATE TEMP VIEW` is refused (`0A000`). Use a view, a temporary
-  table or a `WITH`. A `CREATE VIEW` over a temporary table, which PostgreSQL
-  makes a temporary view, is refused too, as is a materialized view over one.
+- **Temporary views**: `CREATE [OR REPLACE] TEMP VIEW` makes a view for its
+  session alone. A `CREATE VIEW` over a temporary table or view makes one too,
+  with PostgreSQL's notice. It is kept in memory only, and goes when the
+  session ends. These are refused (`0A000`): `CREATE TEMP RECURSIVE VIEW` (write
+  `WITH RECURSIVE` inside the view), a trigger on a temporary view, a
+  materialized view over a temporary relation, and `PREPARE TRANSACTION` after
+  a change to a temporary view.
+  - A `SECURITY DEFINER` function does not read a temporary view of its caller
+    (`0A000`), unless its owner or a superuser made the view. PostgreSQL reads
+    it. Name the permanent relation with its schema in the function.
+  - A temporary table cannot be renamed, granted or commented on (`0A000`).
 - **Queries**: a set operation of a `date` column and a `timestamp` column
   is refused (0A000; cast the date, `d::timestamp`), where PostgreSQL makes
   the date a timestamp; values of different type
