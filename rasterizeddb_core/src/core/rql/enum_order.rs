@@ -2223,18 +2223,36 @@ impl<'a> Pass<'a> {
         Ok(())
     }
 
-    /// `value BETWEEN low AND high` as its two comparisons, for a `value` that
-    /// is a column and may be written twice; `None` for any other.
+    /// Whether the value in `span` may be written twice: a column, or what
+    /// the functions of arrays make of columns and constants. One that a
+    /// function of the client's or a query gives may be another the second
+    /// time; one this pass has written into would lose that.
+    fn repeats(&self, span: &Range<usize>) -> bool {
+        const PURE: &[&str] = &[
+            "array", "array_append", "array_prepend", "array_cat", "array_remove", "array_replace", "array_reverse", "trim_array",
+            "coalesce", "nullif",
+        ];
+        let from = self.spans.partition_point(|s| s.start < span.start);
+        let to = self.spans.partition_point(|s| s.start < span.end);
+        let called = |i: usize| self.punct(i + 1, '(') && !self.word(i).is_some_and(|w| PURE.contains(&w.as_str()));
+        !(from..to).any(|i| self.is(i, "select") || (matches!(self.toks[i], Tok::Word { .. }) && called(i)))
+            && !self.edits.iter().any(|edit| match edit {
+                Edit::Before(at, _) | Edit::After(at, _) => span.start < *at && *at < span.end,
+                Edit::Replace(range, _) => range.start < span.end && span.start < range.end,
+            })
+    }
+
+    /// `value BETWEEN low AND high` as its two comparisons, for a `value`
+    /// that [`repeats`](Self::repeats); `None` for any other.
     fn two_bounds(&self, value: &Prim, low: &Prim, high: &Prim, ty: usize) -> Option<Vec<Edit>> {
         let text = &self.sql[value.span.clone()];
-        let column = text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'"') || b >= 0x80);
         let between = self.sql[value.span.end..low.span.start].to_ascii_lowercase();
         let negated = match between.split_ascii_whitespace().collect::<Vec<_>>().as_slice() {
             ["between"] => false,
             ["not", "between"] => true,
             _ => return None,
         };
-        if !column || low.kind == Kind::Null || high.kind == Kind::Null {
+        if !self.repeats(&value.span) || low.kind == Kind::Null || high.kind == Kind::Null {
             return None;
         }
         let again = self.placed(ty, text);
@@ -2751,6 +2769,10 @@ mod tests {
         check_array(
             "SELECT id FROM t WHERE ms NOT BETWEEN '{sad}' AND '{ok}' AND id > 1",
             "SELECT id FROM t WHERE NOT (~ms~ >= ARRAY[1] AND ~ms~ <= ARRAY[2]) AND id > 1",
+        );
+        check_array(
+            "SELECT id FROM t WHERE array_append(ms, 'ok') BETWEEN '{sad}' AND '{ok}'",
+            "SELECT id FROM t WHERE (~array_append(ms, 'ok')~ >= ARRAY[1] AND ~array_append(ms, 'ok')~ <= ARRAY[2])",
         );
         // One that cannot be taken apart here is when the statement runs.
         check_array("SELECT id FROM t WHERE ms > '[0:0]={ok}'", "SELECT id FROM t WHERE ~ms~ > ~'[0:0]={ok}'~");
