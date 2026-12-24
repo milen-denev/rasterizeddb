@@ -36107,7 +36107,8 @@ impl LockingRead {
             let table = Box::pin(database.table_for(&self.table, owner(), TableMode::RowExclusive))
                 .await?
                 .ok_or_else(|| no_such_relation(&self.table))?;
-            let write = Box::pin(crate::core::row::table::lock_rows_routed(&table, &mut named, &seen.skipping(skip), own));
+            let under = seen.skipping(skip);
+            let write = Box::pin(crate::core::row::table::lock_rows_routed(&table, &mut named, &under, own));
             #[cfg(feature = "logical_replication")]
             let done = crate::core::cdc::unstreamed(write).await;
             #[cfg(not(feature = "logical_replication"))]
