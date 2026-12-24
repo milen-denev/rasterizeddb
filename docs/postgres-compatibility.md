@@ -1868,7 +1868,10 @@ the native protocol, and the MySQL and SQL Server front ends.
     USING f(a)`; with constant arguments and a function declared `STABLE` or
     `IMMUTABLE` the `ALTER` works. There a PL/pgSQL body of several statements
     with constant arguments is run once for all rows, and refused (0A000) when
-    it writes or calls `random()`, `nextval()` or the like.
+    it writes or calls `random()`, `nextval()` or the like. So is a `VOLATILE`
+    one with such a body in the list, the condition or the `SET` of a query
+    over more than one row, which PostgreSQL runs for each: `(SELECT f(1))`
+    runs it once.
 - **Introspection:**
   - `pg_roles`, `pg_authid`, `pg_auth_members`, `pg_class.relacl` and
     `relrowsecurity`, `pg_policy` and `pg_default_acl`, so psql's `\du`,

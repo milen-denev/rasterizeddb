@@ -2145,23 +2145,35 @@ pub(super) async fn run_plpgsql_calls(
         Some((of, values)) if of == stmt && values.len() == calls.len() => values,
         Some(_) => return Ok(Err(("XX000".into(), "the functions of a statement were run for another text of it".into()))),
         None => {
-            // In an `ALTER … USING` one value is stored for every row: a body
-            // that PostgreSQL would find another answer by for the next row,
-            // or that writes for each, is refused.
+            // In an `ALTER … USING` one value is stored for every row, and in
+            // a list, a condition or a SET one stands for every row read: a
+            // body that PostgreSQL would find another answer by for the next
+            // row, or that writes for each, is refused.
             let stored = crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(stmt).trim_start(), "ALTER");
             let by_row = |call: &functions::RunCall| -> Failure {
+                let place = match stored {
+                    true => "in ALTER TABLE ... USING",
+                    false => "where it is run for each row; SELECT it by itself, in parentheses, to run it once",
+                };
                 let message = format!(
-                    "PL/pgSQL function {}: a body that writes or gives another answer each time it is run is not supported in \
-                     ALTER TABLE ... USING",
+                    "PL/pgSQL function {}: a body that writes or gives another answer each time it is run is not supported {place}",
                     call.routine.name
                 );
                 ("0A000".into(), message)
             };
-            if stored {
-                for call in &calls {
-                    if functions::unsteady(database, &call.routine.body, state.current_tx()).await {
-                        return Ok(Err(by_row(call)));
-                    }
+            let for_each: Vec<bool> = calls
+                .iter()
+                .map(|call| {
+                    stored
+                        || call.rows.is_none()
+                            && call.routine.volatility == 'v'
+                            && crate::core::rql::run_once::for_each_row(database, stmt, call.span.start)
+                })
+                .collect();
+            for (call, _) in calls.iter().zip(&for_each).filter(|(_, each)| **each) {
+                let (body, tx) = (call.routine.body.as_str(), state.current_tx());
+                if functions::unsteady(database, body, tx).await || crate::core::rql::run_once::may_hide_a_write(database, body, tx).await {
+                    return Ok(Err(by_row(call)));
                 }
             }
             let own_block = state.transaction.is_none()
@@ -2184,7 +2196,11 @@ pub(super) async fn run_plpgsql_calls(
                     values.push(value);
                     continue;
                 }
-                let was = match state.transaction.as_mut().filter(|_| stored) {
+                // Outside a block nothing would hold it from writing.
+                if for_each[n] && state.transaction.is_none() {
+                    return Ok(Err(by_row(call)));
+                }
+                let was = match state.transaction.as_mut().filter(|_| for_each[n]) {
                     Some(t) => Some(std::mem::replace(&mut t.read_only, true)),
                     None => None,
                 };

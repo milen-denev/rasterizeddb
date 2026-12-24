@@ -1467,3 +1467,51 @@ async fn a_materialized_view_over_anothers_view_is_its_owners_to_refresh() {
     ])
     .await;
 }
+
+/// PostgreSQL runs a volatile function for each row; here one with constant
+/// arguments runs once, so that a body for which it matters is refused there
+/// (0A000) and writes nothing. The other answers are PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_that_writes_is_not_run_once_for_many_rows() {
+    let by_row = |name: &str| {
+        format!(
+            "0A000 PL/pgSQL function {name}: a body that writes or gives another answer each time it is run is not supported \
+             where it is run for each row; SELECT it by itself, in parentheses, to run it once"
+        )
+    };
+    let (adds, tries, draws) = (by_row("adds"), by_row("tries"), by_row("draws"));
+    let (adds, tries, draws) = (adds.as_str(), tries.as_str(), draws.as_str());
+    super::view_write_tests::check(
+        &[
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT)",
+            "INSERT INTO t VALUES (1, 0), (2, 0), (3, 0)",
+            "CREATE TABLE told (n INT)",
+            "CREATE SEQUENCE sq",
+            "CREATE FUNCTION adds(k int) RETURNS int LANGUAGE plpgsql AS $$ DECLARE n int; BEGIN INSERT INTO told VALUES (k); SELECT count(*) INTO n FROM told; RETURN n; END $$",
+            "CREATE FUNCTION tries(k int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO told VALUES (k); RETURN 1; EXCEPTION WHEN others THEN RETURN 0; END $$",
+            "CREATE FUNCTION draws(k int) RETURNS int LANGUAGE plpgsql AS $$ DECLARE n int; BEGIN FOR i IN 1..k LOOP n := nextval('sq'); END LOOP; RETURN n; END $$",
+            "CREATE FUNCTION counts(k int) RETURNS int LANGUAGE plpgsql AS $$ DECLARE n int := k; BEGIN FOR i IN 1..3 LOOP n := n + 1; END LOOP; RETURN n; END $$",
+        ],
+        &[
+            ("", "SELECT adds(1)", "1; SELECT 1"),
+            ("", "SELECT id, (SELECT adds(1)) AS n FROM t ORDER BY id", "1|2; 2|2; 3|2; SELECT 3"),
+            ("", "UPDATE t SET a = adds(1) WHERE id = 2 RETURNING id, a", "2|3; UPDATE 1"),
+            ("", "SELECT id, adds(1) AS n FROM t WHERE id = 1", "1|4; SELECT 1"),
+            ("", "INSERT INTO t VALUES (4, adds(1)), (5, adds(1)) RETURNING id, a", "4|5; 5|6; INSERT 0 2"),
+            ("", "SELECT n, adds(1) AS m FROM (SELECT 7 AS n) q", "7|7; SELECT 1"),
+            ("", "SELECT id, counts(4) AS n FROM t WHERE counts(1) = 4 ORDER BY id LIMIT 2", "1|7; 2|7; SELECT 2"),
+            ("", "UPDATE t SET a = counts(0)", "UPDATE 5"),
+            ("", "SELECT id, adds(1) FROM t", adds),
+            ("", "SELECT id FROM t WHERE adds(1) > 0", adds),
+            ("", "UPDATE t SET a = adds(1) WHERE a = 3", adds),
+            ("", "DELETE FROM t WHERE tries(1) = 0", tries),
+            ("", "INSERT INTO t SELECT id + 10, draws(2) FROM t", draws),
+            ("", "INSERT INTO t VALUES (8, 1), (9, 1) RETURNING adds(1)", adds),
+            ("", "WITH q AS (SELECT adds(1) AS n FROM t) SELECT max(n) FROM q", adds),
+            ("", "SELECT count(*) FROM told", "7; SELECT 1"),
+            ("", "SELECT count(*), sum(a) FROM t", "5|15; SELECT 1"),
+            ("", "SELECT nextval('sq')", "1; SELECT 1"),
+        ],
+    )
+    .await;
+}
