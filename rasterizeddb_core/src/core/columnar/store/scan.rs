@@ -432,18 +432,26 @@ impl<S: StorageIO> Slices<S> {
             let mut columns = Vec::with_capacity(self.layout.read.len());
             let mut bytes = 0;
             for ((f, _), read) in self.layout.shape.live.iter().zip(&self.layout.read) {
-                // A column the group was written without reads NULL.
+                // A column the group was written without reads NULL, or what
+                // the group's `tail` has for it.
                 let Some(k) = g.fields.iter().position(|o| *o == f.write_order).filter(|_| *read) else {
                     columns.push(None);
                     continue;
                 };
                 let meta = &g.columns[k];
-                if u64::from(meta.offset) + u64::from(meta.len) > g.seg_len {
+                let added = g.tail_chunk(meta);
+                if added.is_none() && u64::from(meta.offset) + u64::from(meta.len) > g.seg_len {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{}: a chunk lies outside its row group", self.table)));
                 }
-                let mut stored = vec![0u8; meta.len as usize];
-                self.file.read_data_into_buffer(&mut (g.seg_offset + u64::from(meta.offset)), &mut stored).await?;
-                let column = chunk::decode(&stored).map_err(io::Error::other)?;
+                let column = match added {
+                    Some(chunk) => chunk::decode(chunk),
+                    None => {
+                        let mut stored = vec![0u8; meta.len as usize];
+                        self.file.read_data_into_buffer(&mut (g.seg_offset + u64::from(meta.offset)), &mut stored).await?;
+                        chunk::decode(&stored)
+                    }
+                };
+                let column = column.map_err(io::Error::other)?;
                 bytes += match &column.data {
                     Data::Int(v) => std::mem::size_of_val(v.as_slice()),
                     Data::Fixed { bytes, .. } => bytes.len(),

@@ -978,6 +978,29 @@ pub fn verify(chunk: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// The chunk of one row `one`, for `rows` rows that all have its value: as
+/// long as it is, whatever they are.
+pub fn spread(one: &[u8], rows: u32) -> Result<Encoded, String> {
+    let class = header(one)?.class;
+    let column = decode(one)?;
+    if column.rows != 1 || !column.is_valid(0) {
+        return Err("not a chunk of one value".into());
+    }
+    let mut made = encode(class, &column)?;
+    if made.encoding != Encoding::Const {
+        return Err("one value is not kept as a constant".into());
+    }
+    if rows as usize > super::group::GROUP_ROWS {
+        return Err(format!("a column chunk of {rows} rows"));
+    }
+    made.bytes[8..12].copy_from_slice(&rows.to_le_bytes());
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&made.bytes[..20]);
+    hasher.update(&made.bytes[HEADER_LEN..]);
+    made.bytes[20..24].copy_from_slice(&hasher.finalize().to_le_bytes());
+    Ok(made)
+}
+
 /// What a chunk's offsets, of 32 bits, cannot count.
 const TOO_LONG: &str = "values longer together than a column chunk holds";
 
@@ -1239,6 +1262,35 @@ mod tests {
             assert!(decode(&bad).is_err(), "flip at {pos} under {:?} was read", enc.encoding);
         }
         enc.encoding
+    }
+
+    /// The chunk of one value is that of as many rows as are asked for, as
+    /// if each had been pushed.
+    #[test]
+    fn one_value_is_spread_over_many_rows() {
+        let int = Class::Int { width: 4, signed: true, big_endian: false };
+        for (class, cell) in [
+            (int, (-7i32).to_le_bytes().to_vec()),
+            (Class::Fixed(17), vec![3; 17]),
+            (Class::Var, b"text".to_vec()),
+            (Class::Var, Vec::new()),
+        ] {
+            let of = |n: usize| {
+                let mut b = ColumnBuilder::new(class, n);
+                (0..n).for_each(|_| b.push(Some(&cell)).unwrap());
+                encode(class, &b.finish()).unwrap()
+            };
+            let one = of(1);
+            for rows in [1, 63, 64, 65, 122_880] {
+                let (made, want) = (spread(&one.bytes, rows as u32).unwrap(), of(rows));
+                assert_eq!(made.stats, want.stats, "{class:?} {rows}");
+                assert_eq!(decode(&made.bytes).unwrap(), decode(&want.bytes).unwrap(), "{class:?} {rows}");
+            }
+            assert!(spread(&of(2).bytes, 5).is_err());
+        }
+        let mut null = ColumnBuilder::new(int, 1);
+        null.push(None).unwrap();
+        assert!(spread(&encode(int, &null.finish()).unwrap().bytes, 5).is_err());
     }
 
     #[test]

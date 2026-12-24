@@ -776,6 +776,7 @@ async fn load_meta(
             changed: false,
             fields: stored.iter().map(|f| f.write_order).collect(),
             columns,
+            tail: None,
         };
         groups.push(TableGroup { meta: std::sync::Arc::new(meta), gone: None, made: Some(std::sync::Arc::new(bytes)) });
     }
