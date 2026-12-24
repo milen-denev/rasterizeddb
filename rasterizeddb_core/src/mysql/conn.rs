@@ -4636,10 +4636,14 @@ impl Session {
             // One statement, as MySQL's (1295 for several).
             let mode = self.mode();
             let one = self.reading(text.len(), || {
-                let tokens = lex::lex(text.as_bytes(), mode).ok();
-                match tokens.is_some_and(|t| super::routine::split(t).len() == 1) {
-                    true => Ok(()),
-                    false => Err(MyError::new(1064, "42000", "You have an error in your SQL syntax in the prepared statement")),
+                let statements = lex::lex(text.as_bytes(), mode).map(super::routine::split).unwrap_or_default();
+                match statements.as_slice() {
+                    // One of these could be told to run itself.
+                    [one] if runs_prepared(one) => {
+                        Err(MyError::new(1295, "HY000", "This command is not supported in the prepared statement protocol yet"))
+                    }
+                    [_] => Ok(()),
+                    _ => Err(MyError::new(1064, "42000", "You have an error in your SQL syntax in the prepared statement")),
                 }
             });
             if let Err(e) = one {
@@ -4670,6 +4674,10 @@ impl Session {
         }
         if kw(tokens, 0, "EXECUTE") {
             let name = name_at(1)?;
+            if crate::core::stack_limit::low_for_a_statement() {
+                self.err(&MyError::new(1436, "HY000", "Thread stack overrun"));
+                return Some(Ok(false));
+            }
             let Some(text) = self.sql_prepared.get(&name).map(|(text, _)| text.clone()) else {
                 self.err(&MyError::new(1243, "HY000", format!("Unknown prepared statement handler ({name}) given to EXECUTE")));
                 return Some(Ok(false));
@@ -6145,6 +6153,13 @@ fn mysql_type_name(
         "uuid" => ("char(36)".into(), true),
         other => (other.to_string(), true),
     }
+}
+
+/// Whether a statement is of the ones over prepared statements, which MySQL
+/// takes in no `PREPARE`.
+fn runs_prepared(tokens: &[Token]) -> bool {
+    use crate::sqlcompat::kw;
+    ["PREPARE", "EXECUTE", "DEALLOCATE"].iter().any(|w| kw(tokens, 0, w)) || (kw(tokens, 0, "DROP") && kw(tokens, 1, "PREPARE"))
 }
 
 fn check_charset(cs: &str) -> Result<(), MyError> {

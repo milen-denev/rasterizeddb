@@ -53,6 +53,14 @@ pub(crate) fn executed(stmt: &str) -> Option<String> {
     name(&s[n..]).map(|(name, _)| name)
 }
 
+/// The first word of a statement that `PREPARE` does not take, as PostgreSQL
+/// takes a query or a write alone. One of these may run a prepared statement,
+/// so the one being made could be told to run itself.
+fn not_prepared(body: &str) -> Option<&str> {
+    let s = crate::core::sql_scan::after_leading_comments(body).trim_start();
+    ["PREPARE", "EXECUTE", "DEALLOCATE", "EXPLAIN", "COPY", "DECLARE"].iter().find_map(|w| word_at(s, w)).map(|n| &s[..n])
+}
+
 /// The statement as one of the three, `None` for any other; a malformed one
 /// is 42601's message.
 pub(crate) fn parse(stmt: &str) -> Option<Result<SqlPrepare, String>> {
@@ -75,6 +83,9 @@ pub(crate) fn parse(stmt: &str) -> Option<Result<SqlPrepare, String>> {
         let body = rest[n..].trim().to_string();
         if body.is_empty() {
             return Some(Err("PREPARE needs a statement after AS".to_string()));
+        }
+        if let Some(word) = not_prepared(&body) {
+            return Some(Err(format!("syntax error at or near \"{word}\"")));
         }
         return Some(Ok(SqlPrepare::Prepare { name, types, body }));
     }
@@ -235,6 +246,25 @@ mod tests {
         assert_eq!(parse("DEALLOCATE ALL").unwrap().unwrap(), SqlPrepare::Deallocate { name: None });
         assert_eq!(parse("PREPARE TRANSACTION 'x'"), None);
         assert_eq!(parse("SELECT 1"), None);
+    }
+
+    #[test]
+    fn a_prepared_statement_is_a_query_or_a_write() {
+        for (body, word) in [
+            ("EXECUTE p", "EXECUTE"),
+            ("/* a */ execute p", "execute"),
+            ("-- a\nEXECUTE p", "EXECUTE"),
+            ("EXPLAIN EXECUTE p", "EXPLAIN"),
+            ("PREPARE q AS SELECT 1", "PREPARE"),
+            ("DEALLOCATE ALL", "DEALLOCATE"),
+            ("COPY (EXECUTE p) TO STDOUT", "COPY"),
+            ("DECLARE c CURSOR FOR EXECUTE p", "DECLARE"),
+        ] {
+            assert_eq!(parse(&format!("PREPARE p AS {body}")), Some(Err(format!("syntax error at or near \"{word}\""))), "{body}");
+        }
+        for body in ["SELECT 1", "(SELECT 1)", "VALUES (1)", "INSERT INTO t VALUES ($1)", "SELECT 'EXECUTE p'"] {
+            assert!(parse(&format!("PREPARE p AS {body}")).unwrap().is_ok(), "{body}");
+        }
     }
 
     #[test]

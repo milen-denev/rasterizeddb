@@ -2168,6 +2168,12 @@ async fn mysql_sql_level_prepare_execute() {
     c.execute("DEALLOCATE PREPARE ins").await.unwrap();
     assert!(c.execute("EXECUTE ins USING @a, @b").await.is_err(), "deallocated");
     c.execute("DROP PREPARE sel").await.unwrap();
+    // The statements over prepared ones are not prepared (1295).
+    for text in ["EXECUTE own", "/* a */ execute own", "PREPARE p FROM ''SELECT 1''", "DEALLOCATE PREPARE own", "DROP PREPARE own"] {
+        let refused = c.execute(format!("PREPARE own FROM '{text}'").as_str()).await.unwrap_err();
+        assert!(refused.to_string().contains("1295"), "{text}: {refused}");
+        assert!(c.execute("EXECUTE own").await.is_err(), "{text}");
+    }
 }
 
 /// knex's columnInfo (Directus's setNullable): `select * from
