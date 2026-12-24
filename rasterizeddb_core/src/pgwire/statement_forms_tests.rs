@@ -383,6 +383,37 @@ async fn a_merge_after_a_with_and_into_a_table_without_a_key() {
     }
 }
 
+/// The queries among the values of an `INSERT` into a partitioned table, and
+/// in its `RETURNING`, read the `WITH` before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_with_before_values_for_a_partitioned_table() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE parted (id int, v int, g text DEFAULT 'dd') PARTITION BY RANGE (id)",
+        "CREATE TABLE parted1 PARTITION OF parted FOR VALUES FROM (0) TO (2)",
+        "CREATE TABLE parted2 PARTITION OF parted FOR VALUES FROM (2) TO (100)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, answer) in [
+        ("WITH m AS (SELECT 300 AS top) INSERT INTO parted (id, v) VALUES (3, (SELECT top FROM m)) RETURNING *", "3|300|dd"),
+        (
+            "WITH m AS (SELECT 300 AS top), k AS (SELECT top + 1 AS n FROM m) INSERT INTO parted (id, v, g) \
+             VALUES (4, (SELECT n FROM k), DEFAULT), (1, '9', (WITH m AS (SELECT 'own' AS w) SELECT w FROM m)) RETURNING *",
+            "4|301|dd;1|9|own",
+        ),
+        ("WITH m AS (SELECT 5 AS top) INSERT INTO parted (id) VALUES (6) RETURNING id, (SELECT top FROM m)", "6|5"),
+        ("WITH m AS (SELECT 8 AS top) INSERT INTO parted (id, v) SELECT top, top FROM m RETURNING id, (SELECT top + 1 FROM m)", "8|9"),
+        ("SELECT * FROM parted ORDER BY id", "1|9|own;3|300|dd;4|301|dd;6|NULL|dd;8|8|dd"),
+    ] {
+        assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}");
+    }
+    // Each query would have its own.
+    let sql = "WITH m AS (SELECT random() AS r) INSERT INTO parted VALUES (1, (SELECT r FROM m), (SELECT r FROM m))";
+    assert!(said(&db, &mut s, sql).await.starts_with("0A000 "), "{sql}");
+}
+
 /// Rows a trigger's function keeps as they are, and what is refused before
 /// anything is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

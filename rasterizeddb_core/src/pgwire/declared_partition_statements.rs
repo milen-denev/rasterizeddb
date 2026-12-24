@@ -2261,12 +2261,46 @@ fn after_with(stmt: &str) -> usize {
 
 /// `WITH … INSERT INTO t … SELECT …` as `INSERT INTO t … WITH … SELECT …`,
 /// which is the same statement with its items beside the query that reads
-/// them. `None` for one whose rows are not from a query.
-fn with_in_source(stmt: &str) -> Option<String> {
+/// them. What else reads one is given them by [`with_in_queries`].
+fn with_in_source(database: &Database, stmt: &str) -> Option<String> {
     let at = after_with(stmt);
+    if at == 0 {
+        return None;
+    }
     let (with, insert) = stmt.split_at(at);
-    let query = insert_query(insert)?;
-    (at > 0).then(|| format!("{}{} {}", &insert[..query.start], with.trim(), &insert[query.start..]))
+    let Some(query) = insert_query(insert) else { return with_in_queries(database, with.trim(), insert, 0) };
+    let text = with_in_queries(database, with.trim(), insert, query.end)?;
+    Some(format!("{}{} {}", &text[..query.start], with.trim(), &text[query.start..]))
+}
+
+/// `WITH m AS (…) INSERT INTO t VALUES (1, (SELECT v FROM m))` with the items
+/// before each query of the `INSERT` from `from` on that reads one. `None`
+/// where an item is read outside a query, or may give another answer to each
+/// that reads it.
+fn with_in_queries(database: &Database, with: &str, insert: &str, from: usize) -> Option<String> {
+    let (defs, _) = crate::core::rql::cte::split_with(&format!("{with} SELECT 1")).ok()??;
+    let queries = queries_within(insert);
+    let mut readers: Vec<std::ops::Range<usize>> = Vec::new();
+    for r in lock_set::relation_references(insert) {
+        if r.is_written() || r.span.start < from || !defs.iter().any(|d| d.name.eq_ignore_ascii_case(&r.name)) {
+            continue;
+        }
+        // The outermost, as they are in the order they open.
+        let query = queries.iter().find(|q| q.contains(&r.span.start))?;
+        if !readers.contains(query) {
+            readers.push(query.clone());
+        }
+    }
+    if !readers.is_empty() && defs.iter().any(|d| answers_anew(database, &d.body)) {
+        return None;
+    }
+    readers.sort_unstable_by_key(|q| q.start);
+    let mut text = insert.to_string();
+    for query in readers.into_iter().rev() {
+        let read = super::trigger_exec::with_before(&format!("{with} "), &insert[query.clone()]);
+        text.replace_range(query, &read);
+    }
+    Some(text)
 }
 
 /// Whether a reference to `name` at `at` reads a WITH item rather than the
@@ -2398,7 +2432,7 @@ async fn rewrite_once(
             let target = refs.iter().find(|r| r.mode != TableMode::AccessShare).expect("an INSERT has a target");
             let loaded = parents.iter().find(|l| l.parent.name.eq_ignore_ascii_case(&target.name)).expect("a target is loaded");
             if after_with(stmt) > 0 {
-                let moved = with_in_source(stmt);
+                let moved = with_in_source(database, stmt);
                 let target = moved.as_deref().and_then(|text| {
                     lock_set::relation_references(text).into_iter().find(|r| r.mode != TableMode::AccessShare && r.name == target.name)
                 });
