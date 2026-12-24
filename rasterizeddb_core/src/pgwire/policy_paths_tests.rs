@@ -1389,3 +1389,30 @@ async fn a_function_of_one_row_gives_the_first_its_reader_sees() {
     )
     .await;
 }
+
+/// A foreign key needs `REFERENCES` on what it names: PostgreSQL 18's answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_foreign_key_asks_for_references() {
+    let refused = "42501 permission denied for table sec";
+    super::view_write_tests::check(
+        &CALLED,
+        &[
+            ("ow", "CREATE TABLE fk (a INT REFERENCES sec (id))", refused),
+            ("ow", "CREATE TABLE fk (a INT REFERENCES sec)", refused),
+            ("ow", "CREATE TABLE fk (a INT, FOREIGN KEY (a) REFERENCES public.sec (id))", refused),
+            // A table of its own, and the one that is made.
+            ("ow", "CREATE TABLE fk (a INT PRIMARY KEY, up INT REFERENCES fk)", "CREATE TABLE"),
+            ("ow", "CREATE TABLE f2 (a INT REFERENCES fk (a))", "CREATE TABLE"),
+            ("ow", "ALTER TABLE f2 ADD CONSTRAINT c FOREIGN KEY (a) REFERENCES sec (id)", refused),
+            ("ow", "ALTER TABLE f2 ADD COLUMN b INT REFERENCES sec", refused),
+            ("", "GRANT REFERENCES (id) ON sec TO ow", "GRANT"),
+            ("ow", "ALTER TABLE f2 ADD CONSTRAINT c FOREIGN KEY (a) REFERENCES sec (id)", "ALTER TABLE"),
+            ("ow", "CREATE TABLE f3 (a INT REFERENCES sec)", "CREATE TABLE"),
+            ("", "ALTER TABLE sec ADD CONSTRAINT sec_v UNIQUE (v)", "ALTER TABLE"),
+            ("ow", "CREATE TABLE f4 (a INT REFERENCES sec (v))", refused),
+            ("", "GRANT REFERENCES ON sec TO ow", "GRANT"),
+            ("ow", "CREATE TABLE f4 (a INT REFERENCES sec (v))", "CREATE TABLE"),
+        ],
+    )
+    .await;
+}

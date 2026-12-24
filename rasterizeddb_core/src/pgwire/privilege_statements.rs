@@ -866,6 +866,54 @@ pub(super) async fn check(database: &Arc<Database>, state: &SessionState, stmt: 
     check_reading(database, state.principal.name.as_str(), state.current_tx(), stmt, &asks).await
 }
 
+/// The refusal of a `CREATE` or an `ALTER` with a foreign key to a table of
+/// which `me` has no `REFERENCES`: on the table, or on each column the key
+/// names. A table that is not there is the engine's to report, and one the
+/// statement makes is its maker's.
+async fn references_refusal(database: &Arc<Database>, rows: &[AclRow], me: &str, stmt: &str, tx: Option<TxId>) -> Option<(&'static str, String)> {
+    use crate::core::rql::lock_set::{Tok, column_key, is_kw, tokens_spanned};
+    use crate::core::sql_scan::{contains_ignore_ascii_case, starts_with_keyword};
+    if !["CREATE", "ALTER"].iter().any(|verb| starts_with_keyword(stmt.trim_start(), verb)) || !contains_ignore_ascii_case(stmt, b"REFERENCES") {
+        return None;
+    }
+    let toks = tokens_spanned(stmt).0;
+    let word = |i: usize| match toks.get(i) {
+        Some(Tok::Word { text, quoted }) => Some((*text, *quoted)),
+        _ => None,
+    };
+    for at in (0..toks.len()).filter(|at| is_kw(&toks[*at], "REFERENCES")) {
+        let mut i = at + 1;
+        while toks.get(i + 1) == Some(&Tok::Punct('.')) {
+            i += 2;
+        }
+        let Some((text, quoted)) = word(i) else { continue };
+        // As the engine finds it: as written, else folded.
+        let folded = column_key(text, quoted);
+        let written = if quoted { folded.clone() } else { text.to_string() };
+        let name = if relation_exists(database, &written, tx).await {
+            written
+        } else if relation_exists(database, &folded, tx).await {
+            folded
+        } else {
+            continue;
+        };
+        if privileges::allows(rows, me, &name, "REFERENCES") {
+            continue;
+        }
+        let mut columns = Vec::new();
+        if toks.get(i + 1) == Some(&Tok::Punct('(')) {
+            columns.extend(((i + 2)..toks.len()).take_while(|n| toks[*n] != Tok::Punct(')')).filter_map(word).map(|(c, q)| column_key(c, q)));
+        } else if let Some(view) = database.schema_view(&name) {
+            columns.extend(crate::core::rql::unique_key::primary_key_of(view.schema()).into_iter().flat_map(|key| key.columns));
+        }
+        let granted = privileges::granted_columns(rows, me, &name, "REFERENCES");
+        if columns.is_empty() || !columns.iter().all(|c| granted.iter().any(|g| g.eq_ignore_ascii_case(c))) {
+            return Some(("42501", format!("permission denied for table {name}")));
+        }
+    }
+    None
+}
+
 /// What [`check_reading`] is told of a statement besides its text.
 struct Asks<'a> {
     /// The relations a row security policy put in the statement, whose reads
@@ -1129,8 +1177,11 @@ async fn check_reading(
             }
         }
         if !creating {
-            return None;
+            return if engines { None } else { references_refusal(database, rows, me, stmt, tx).await };
         }
+    }
+    if !engines && let Some(refusal) = references_refusal(database, rows, me, stmt, tx).await {
+        return Some(refusal);
     }
     let head = stmt.trim_start().split(|c: char| c.is_whitespace()).next().unwrap_or("").to_ascii_uppercase();
     let write = match head.as_str() {

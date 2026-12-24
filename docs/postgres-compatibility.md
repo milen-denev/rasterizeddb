@@ -946,6 +946,8 @@ enforced on the tuple, never column by column: a row references the one
 parent row holding all of its key values at once.
 
 - `REFERENCES p` with no column list is `p`'s primary key, composite or not.
+- A role that is not a superuser needs `REFERENCES` on `p`, or on each column
+  the key names, unless it owns `p`; otherwise 42501.
 - The referenced columns must be exactly some `UNIQUE` or `PRIMARY KEY` of
   `p`, in any order (`REFERENCES p (y, x)` against `PRIMARY KEY (x, y)` is
   accepted, as PostgreSQL accepts it); otherwise 42830, "there is no unique
