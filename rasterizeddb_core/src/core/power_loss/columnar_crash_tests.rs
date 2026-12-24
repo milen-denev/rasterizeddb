@@ -43,7 +43,7 @@ async fn step(db: &Arc<Database>, what: &str) -> Result<(), String> {
         }
         let tx = db.transactions.begin();
         let seen = table.visibility_for(tx);
-        let deleted = Box::pin(store::delete_where(&table, "id % 3 = 1", None, &seen, tx)).await;
+        let deleted = Box::pin(store::delete_where(&table, "id % 3 = 1", None, None, &seen, tx)).await;
         drop(seen);
         db.abort_transaction(tx);
         deleted.map(|_| ()).map_err(|e| e.to_string())

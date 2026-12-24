@@ -710,14 +710,25 @@ pub async fn held<S: StorageIO>(table: &Table<S>) -> tokio::sync::OwnedRwLockRea
 
 /// The table under `visibility`, the snapshot taken before this is called;
 /// `fields` are those whose loose values are wanted. `None` when too many
-/// rows lie outside the groups.
-pub async fn view<S: StorageIO>(table: &Table<S>, visibility: &Visibility, fields: &[SchemaField]) -> io::Result<Option<View>> {
+/// rows lie outside the groups. Without `waiting`, the rows outside a
+/// column-only table's groups are not read: a write that asks which rows of
+/// the groups it is to take finds the others by itself, however many wait.
+pub async fn view<S: StorageIO>(
+    table: &Table<S>,
+    visibility: &Visibility,
+    fields: &[SchemaField],
+    waiting: bool,
+) -> io::Result<Option<View>> {
     // No compaction moves a row while its slot is in hand, and no sweep
     // gives away the bytes of one.
     let _gate = table.compaction_gate.read().await;
     let _reading = table.reading()?;
     let segment = table.columnar_changes.segment.clone().read_owned().await;
-    let slots = table.io_pointers()?.get_len().await / ROW_POINTER_RECORD_LEN as u64;
+    let slots = if waiting || !table.schema.special.is_column_only() {
+        table.io_pointers()?.get_len().await / ROW_POINTER_RECORD_LEN as u64
+    } else {
+        0
+    };
     let columnar = table.schema.special.is_columnar();
     let (groups, ask, frozen, freeze) = if !columnar {
         (Vec::new(), Vec::new(), 0, false)
@@ -1515,9 +1526,6 @@ pub async fn largest<S: StorageIO>(table: &Table<S>, field: &SchemaField, tx: u6
 /// in its row files. A snapshot that sees `tx` committed reads them there,
 /// any other in the groups: each row once. How many were moved.
 pub async fn move_back<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result<u64> {
-    use crate::core::row::row::{ColumnWritePayload, RowWrite};
-    use crate::core::rql::nullable;
-    use crate::memory_pool::MEMORY_POOL;
     if !table.schema.special.is_column_only() {
         return Ok(0);
     }
@@ -1532,89 +1540,475 @@ pub async fn move_back<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result<u6
     if groups.is_empty() {
         return Ok(0);
     }
-    let live = group_fields(&table.schema.fields);
-    let mut all: Vec<&SchemaField> = table.schema.fields.iter().collect();
-    all.sort_by_key(|f| f.write_order);
-    // Where each of a row's fields comes from: a column, the NULL flag of
-    // one, or nothing (a dropped column, one the engine keeps for itself).
-    enum From {
-        Column(usize),
-        IsNull(usize),
-        Nothing,
-    }
-    let from: Vec<From> = all
-        .iter()
-        .map(|f| {
-            if f.is_deleted {
-                From::Nothing
-            } else if let Some(at) = live.iter().position(|(l, _)| l.write_order == f.write_order) {
-                // (First: a user's column may be named like a flag.)
-                From::Column(at)
-            } else if nullable::is_flag(&f.name) {
-                let of = &f.name[nullable::NULL_FLAG_PREFIX.len()..];
-                live.iter().position(|(l, _)| l.name.eq_ignore_ascii_case(of)).map_or(From::Nothing, From::IsNull)
-            } else {
-                From::Nothing
-            }
-        })
-        .collect();
-    let block = |bytes: &[u8]| {
-        let mut b = MEMORY_POOL.acquire(bytes.len());
-        b.into_slice_mut().copy_from_slice(bytes);
-        b
-    };
+    let shape = RowShape::of(&table.schema.fields);
     let mut moved = 0u64;
     let mut addrs = Vec::with_capacity(groups.len());
-    let mut cell = Vec::new();
     for (g, gone) in &groups {
-        let bytes = read_group(&table.io_schema, g).await?;
-        // A column the group was written without reads NULL.
-        let mut columns: Vec<Option<Column>> = Vec::with_capacity(live.len());
-        for (f, _) in &live {
-            columns.push(match g.fields.iter().position(|o| *o == f.write_order) {
-                Some(k) => Some(group::decode_column(&bytes, &g.columns[k]).map_err(io::Error::other)?),
-                None => None,
-            });
-        }
-        for i in 0..g.rows as usize {
-            if gone.as_ref().is_some_and(|bits| marks::bit(bits, i)) {
-                continue;
-            }
-            let mut row = RowWrite { columns_writing_data: smallvec::SmallVec::with_capacity(all.len()) };
-            for (field, from) in all.iter().zip(&from) {
-                let zero = || {
-                    if field.db_type.is_variable_width() {
-                        return crate::memory_pool::MemoryBlock::default();
-                    }
-                    let mut zero = MEMORY_POOL.acquire(field.size as usize);
-                    zero.into_slice_mut().fill(0);
-                    zero
-                };
-                let data = match from {
-                    From::Column(at) => {
-                        cell.clear();
-                        match &columns[*at] {
-                            Some(column) if chunk_cell(live[*at].1, column, i, &mut cell) => block(&cell),
-                            _ => zero(),
-                        }
-                    }
-                    From::IsNull(at) => block(&nullable::flag_bytes(columns[*at].as_ref().is_none_or(|c| !c.is_valid(i)))),
-                    From::Nothing => zero(),
-                };
-                row.columns_writing_data.push(ColumnWritePayload {
-                    data,
-                    write_order: field.write_order as u32,
-                    column_type: field.db_type.physical(),
-                    size: field.size,
-                });
-            }
-            table.insert_row_in_txn(row, tx).await.map_err(|e| io::Error::other(e.to_string()))?;
-            moved += 1;
-        }
+        let left = |i: usize| !gone.as_ref().is_some_and(|bits| marks::bit(bits, i));
+        moved += shape.write_rows(table, g, left, tx).await?;
         addrs.push(g.addr);
     }
     drop_these(table, &visibility, tx, &addrs).await?;
     Ok(moved)
+}
+
+/// Where each field of a row of the row files comes from in a row group.
+enum FromGroup {
+    /// The group's column of that place among the live ones.
+    Column(usize),
+    /// Whether that column's value is NULL.
+    IsNull(usize),
+    /// The key a column with a collation of its own is compared by, made
+    /// from that column's value: a group does not hold it.
+    Key(usize, crate::core::rql::collation::Strength),
+    /// Nothing: a dropped column, one the engine keeps for itself.
+    Nothing,
+}
+
+/// How a row of a row group is written as one of the row files.
+struct RowShape {
+    live: Vec<(SchemaField, Class)>,
+    /// Every field a row is stored with, in the order written.
+    all: Vec<(SchemaField, FromGroup)>,
+}
+
+impl RowShape {
+    fn of(fields: &[SchemaField]) -> RowShape {
+        use crate::core::rql::{collation, nullable};
+        let live = group_fields(fields);
+        // The live column a name is of, itself or as its collation key.
+        let of = |name: &str| {
+            let name = collation::companion_of(name).map_or(name, |(base, _)| base);
+            live.iter().position(|(l, _)| l.name.eq_ignore_ascii_case(name))
+        };
+        let mut all: Vec<SchemaField> = fields.to_vec();
+        all.sort_by_key(|f| f.write_order);
+        let all = all
+            .into_iter()
+            .map(|f| {
+                let from = if f.is_deleted {
+                    FromGroup::Nothing
+                } else if let Some(at) = live.iter().position(|(l, _)| l.write_order == f.write_order) {
+                    // (First: a user's column may be named like a flag.)
+                    FromGroup::Column(at)
+                } else if nullable::is_flag(&f.name) {
+                    of(&f.name[nullable::NULL_FLAG_PREFIX.len()..]).map_or(FromGroup::Nothing, FromGroup::IsNull)
+                } else if let Some((base, strength)) = collation::companion_of(&f.name) {
+                    of(base).map_or(FromGroup::Nothing, |at| FromGroup::Key(at, strength))
+                } else {
+                    FromGroup::Nothing
+                };
+                (f, from)
+            })
+            .collect();
+        RowShape { live, all }
+    }
+
+    /// The live columns of the group in `bytes` that a row is made of. One
+    /// the group was written without is `None`: it reads NULL.
+    fn columns(&self, bytes: &[u8], g: &GroupMeta) -> io::Result<Vec<Option<Column>>> {
+        let mut read = vec![false; self.live.len()];
+        for (_, from) in &self.all {
+            if let FromGroup::Column(at) | FromGroup::IsNull(at) | FromGroup::Key(at, _) = from {
+                read[*at] = true;
+            }
+        }
+        self.live
+            .iter()
+            .zip(read)
+            .map(|((f, _), read)| match g.fields.iter().position(|o| *o == f.write_order) {
+                Some(k) if read => group::decode_column(bytes, &g.columns[k]).map(Some).map_err(io::Error::other),
+                _ => Ok(None),
+            })
+            .collect()
+    }
+
+    /// Row `i` of the group `columns` are of.
+    fn row(&self, columns: &[Option<Column>], i: usize, cell: &mut Vec<u8>) -> crate::core::row::row::RowWrite {
+        use crate::core::row::row::{ColumnWritePayload, RowWrite};
+        use crate::core::rql::nullable;
+        use crate::memory_pool::MEMORY_POOL;
+        let block = |bytes: &[u8]| {
+            let mut b = MEMORY_POOL.acquire(bytes.len());
+            b.into_slice_mut().copy_from_slice(bytes);
+            b
+        };
+        let mut row = RowWrite { columns_writing_data: smallvec::SmallVec::with_capacity(self.all.len()) };
+        for (field, from) in &self.all {
+            let zero = || {
+                if field.db_type.is_variable_width() {
+                    return crate::memory_pool::MemoryBlock::default();
+                }
+                let mut zero = MEMORY_POOL.acquire(field.size as usize);
+                zero.into_slice_mut().fill(0);
+                zero
+            };
+            let data = match from {
+                FromGroup::Column(at) => {
+                    cell.clear();
+                    match &columns[*at] {
+                        Some(column) if chunk_cell(self.live[*at].1, column, i, cell) => block(cell.as_slice()),
+                        _ => zero(),
+                    }
+                }
+                FromGroup::Key(at, strength) => {
+                    cell.clear();
+                    match &columns[*at] {
+                        Some(column) if chunk_cell(self.live[*at].1, column, i, cell) => {
+                            block(&crate::core::rql::collation::key_bytes(cell, *strength))
+                        }
+                        _ => zero(),
+                    }
+                }
+                FromGroup::IsNull(at) => block(&nullable::flag_bytes(columns[*at].as_ref().is_none_or(|c| !c.is_valid(i)))),
+                FromGroup::Nothing => zero(),
+            };
+            row.columns_writing_data.push(ColumnWritePayload {
+                data,
+                write_order: field.write_order as u32,
+                column_type: field.db_type.physical(),
+                size: field.size,
+            });
+        }
+        row
+    }
+
+    /// Notes in `hit` for which rows of the group `columns` are of, from row
+    /// `first` on, the condition `plan` was made of is true. One that is gone
+    /// is not asked: the condition may fail on it.
+    fn ask(
+        &self,
+        plan: &crate::core::processor::transformer::TransformerPlan,
+        fields: &[SchemaField],
+        columns: &[Option<Column>],
+        gone: &Gone,
+        first: usize,
+        hit: &mut [bool],
+    ) -> Result<(), &'static str> {
+        use crate::core::processor::concurrent_processor::{build_write_order_map, RowView};
+        use crate::core::processor::transformer::TransformerProcessor;
+        let mut transformers = smallvec::SmallVec::new();
+        let mut between = smallvec::SmallVec::new();
+        let mut processor = TransformerProcessor::new(&mut transformers, &mut between);
+        processor.load_plan(plan);
+        let mut answers = smallvec::SmallVec::new();
+        let mut places: smallvec::SmallVec<[u8; 32]> = smallvec::SmallVec::new();
+        let mut cell = Vec::new();
+        let mut row = crate::core::row::row::Row::default();
+        for (i, hit) in (first..).zip(hit.iter_mut()) {
+            if gone.as_ref().is_some_and(|bits| marks::bit(bits, i)) {
+                continue;
+            }
+            row.columns.clear();
+            row.columns.extend(self.row(columns, i, &mut cell).columns_writing_data.into_iter().map(|c| {
+                crate::core::row::row::Column { schema_id: c.write_order, data: c.data, column_type: c.column_type }
+            }));
+            if places.is_empty() {
+                build_write_order_map(&mut places, &row, fields);
+            }
+            *hit = processor.execute_row(&RowView::new(&row, &places), &mut answers).map_err(|e| e.as_str())?;
+        }
+        Ok(())
+    }
+
+    /// Writes the rows of `g` that `wanted` says yes to into `table`'s row
+    /// files, as `tx`: how many. The caller keeps the group's bytes where
+    /// they are.
+    async fn write_rows<S: StorageIO>(
+        &self,
+        table: &Table<S>,
+        g: &GroupMeta,
+        wanted: impl Fn(usize) -> bool,
+        tx: u64,
+    ) -> io::Result<u64> {
+        let bytes = read_group(&table.io_schema, g).await?;
+        let columns = self.columns(&bytes, g)?;
+        drop(bytes);
+        let mut cell = Vec::new();
+        let mut written = 0u64;
+        for i in (0..g.rows as usize).filter(|i| wanted(*i)) {
+            // One statement may bring millions: it ends when it is told to.
+            if written % 1024 == 0 {
+                crate::core::cancel::step().await.map_err(|e| io::Error::other(e.as_str().to_string()))?;
+            }
+            let row = self.row(&columns, i, &mut cell);
+            table.insert_row_in_txn(row, tx).await.map_err(|e| io::Error::other(e.to_string()))?;
+            written += 1;
+        }
+        Ok(written)
+    }
+}
+
+/// Brings rows of column-only `table`'s row groups into its row files, as
+/// `tx`: those `written` (the condition of an `UPDATE` or a `DELETE`, and the
+/// alias the table goes by in it) is true for, of the groups `visibility`
+/// (the statement's snapshot) sees; every row for `None`. How many.
+///
+/// They are deleted from the groups and written as rows by one transaction,
+/// so a snapshot sees each row once, whoever looks. What the statement does
+/// to them after that, it does as to rows of a row table: they are the
+/// transaction's own by then. Another transaction that wants one of them
+/// waits for this one to end.
+///
+/// A condition the columnar engine does not compute is asked of each row the
+/// way the row executor asks it ([`rows_matching`], by `by_row`). One that
+/// may answer anew each time it is asked (`random()`) is not, for the row
+/// files are asked it again: it brings every row, for a table of as many
+/// rows as the row executor is given copies of (`exec::fallback`), and is
+/// refused for a larger one.
+///
+/// A change stream is not told: no row has changed yet.
+pub async fn take_out(
+    table: &Arc<Table<crate::core::storage_providers::backend::DbStorageProvider>>,
+    written: Option<(&str, Option<&str>)>,
+    by_row: Option<ByRow<'_>>,
+    visibility: &Visibility,
+    tx: u64,
+) -> io::Result<u64> {
+    let mut taken = mark_out(table, written, by_row, visibility, tx).await?;
+    taken.write(&**table, tx, u64::MAX).await
+}
+
+/// Rows that are deleted from the row groups they are in ([`mark_out`]) and
+/// are still to be written as rows of the row files, by the same transaction.
+pub struct Taken {
+    hits: std::vec::IntoIter<super::exec::Hits>,
+    shape: RowShape,
+    /// Keeps the groups' bytes where they are.
+    _segment: tokio::sync::OwnedRwLockReadGuard<()>,
+}
+
+impl Taken {
+    /// Whether any are left.
+    pub fn more(&self) -> bool {
+        !self.hits.as_slice().is_empty()
+    }
+
+    /// Writes those of the next groups, of so many that they are `most` rows
+    /// or more, as `tx`: how many.
+    pub async fn write<S: StorageIO>(&mut self, table: &Table<S>, tx: u64, most: u64) -> io::Result<u64> {
+        let work = async {
+            let mut brought = 0u64;
+            while brought < most
+                && let Some((g, hit, _)) = self.hits.next()
+            {
+                brought += self.shape.write_rows(table, &g, |i| hit.get(i) == Some(&true), tx).await?;
+            }
+            Ok::<u64, io::Error>(brought)
+        };
+        #[cfg(feature = "logical_replication")]
+        return crate::core::cdc::unstreamed(work).await;
+        #[cfg(not(feature = "logical_replication"))]
+        work.await
+    }
+}
+
+/// The first half of [`take_out`]: the rows are found and deleted from their
+/// groups, and what is still to be written is given back. Every conflict with
+/// another transaction over a row of a group is met here.
+pub async fn mark_out(
+    table: &Arc<Table<crate::core::storage_providers::backend::DbStorageProvider>>,
+    written: Option<(&str, Option<&str>)>,
+    by_row: Option<ByRow<'_>>,
+    visibility: &Visibility,
+    tx: u64,
+) -> io::Result<Taken> {
+    if !table.schema.special.is_column_only() {
+        return Err(io::Error::other(format!("{} is not a column-only table", table.schema.name)));
+    }
+    if tx == NO_TX || tx == FROZEN_TX {
+        return Err(io::Error::other("rows of a row group are changed by a transaction only"));
+    }
+    let marked = marks::enabled();
+    // A `SKIP LOCKED` finds its rows without those another transaction
+    // holds. They are in the groups all the same: a group none of whose
+    // other rows is left is not to be dropped with them.
+    let whole = visibility.skipping(false);
+    // As in [`delete_where`].
+    let _held = if marked { None } else { Some(freeze_lock(&table.io_schema.get_name()).lock_owned().await) };
+    let segment = held(&**table).await;
+    refuse_relaid_delete(&**table, visibility)?;
+    {
+        let mut state = table.columnar_changes.state.lock().await;
+        state.load(&**table).await?;
+        refuse_moved(&**table, &mut state, visibility)?;
+    }
+    let hits = match written {
+        None => every_row(seen(&**table, visibility).await?),
+        Some((condition, alias)) => match super::exec::matching_rows(table.clone(), condition, alias, visibility).await {
+            Ok(hits) => hits,
+            Err(e) if e.starts_with("0A000") => {
+                let asked = match by_row.filter(|_| !answers_anew(condition)) {
+                    Some(by_row) => rows_matching(&**table, by_row, visibility).await?,
+                    None => None,
+                };
+                match asked {
+                    Some(hits) => hits,
+                    None => {
+                        let all = every_row(seen(&**table, visibility).await?);
+                        let rows: u64 = all.iter().map(|(_, hit, _)| hit.iter().filter(|h| **h).count() as u64).sum();
+                        if rows > super::exec::fallback::most_rows() {
+                            return Err(io::Error::new(io::ErrorKind::Unsupported, e));
+                        }
+                        all
+                    }
+                }
+            }
+            Err(e) => return Err(io::Error::other(e)),
+        },
+    };
+    if !hits.is_empty() {
+        // Out of the groups first: a row another transaction is taking is
+        // this statement's conflict, before a row is written.
+        let work = async {
+            if marked {
+                mark_rows(&**table, &hits, &whole, tx).await
+            } else {
+                leave_out(&**table, &hits, &whole, tx).await
+            }
+        };
+        #[cfg(feature = "logical_replication")]
+        crate::core::cdc::unstreamed(work).await?;
+        #[cfg(not(feature = "logical_replication"))]
+        work.await?;
+    }
+    Ok(Taken { hits: hits.into_iter(), shape: RowShape::of(&table.schema.fields), _segment: segment })
+}
+
+/// The rows an `UPDATE` brings out of the row groups and changes at a time:
+/// what it writes lies in the row files until [`gather`] has put it into
+/// groups again, and is looked through by every read of them.
+const TAKEN_AT_ONCE: u64 = 1 << 20;
+
+/// [`TAKEN_AT_ONCE`] of a table a test gives another.
+#[cfg(test)]
+pub fn taken_at_once_for_tests() -> &'static std::sync::Mutex<HashMap<String, u64>> {
+    static T: LazyLock<std::sync::Mutex<HashMap<String, u64>>> = LazyLock::new(Default::default);
+    &T
+}
+
+/// How many rows an `UPDATE` of `table` where `condition` changes at a time.
+/// All for a condition that may answer otherwise the next time: a waiting row
+/// is asked it each time.
+pub fn taken_at_once<S: StorageIO>(table: &Table<S>, condition: Option<&str>) -> u64 {
+    if condition.is_some_and(answers_anew) {
+        return u64::MAX;
+    }
+    #[cfg(test)]
+    if let Some(n) = taken_at_once_for_tests().lock().unwrap().get(&table.schema.name) {
+        return *n;
+    }
+    let _ = table;
+    TAKEN_AT_ONCE
+}
+
+/// Whether the `n` rows an `UPDATE` has changed are to be put into row groups
+/// by itself: they and those of the transaction's earlier statements may be
+/// more than a query reads outside the groups ([`LOOSE_MOST`]), and nobody
+/// else moves them before it commits.
+pub async fn worth_gathering<S: StorageIO>(table: &Table<S>, n: u64, condition: Option<&str>) -> io::Result<bool> {
+    let slots = table.io_pointers()?.get_len().await / ROW_POINTER_RECORD_LEN as u64;
+    Ok(n >= taken_at_once(table, condition).min(MOVE_AT) && slots >= taken_at_once(table, condition).min(LOOSE_MOST / 4))
+}
+
+/// Puts the rows of column-only `table`'s row files that `tx` itself has
+/// written, in this statement or an earlier one, into row groups, as `tx`. How
+/// many. No other transaction has seen them where they were.
+pub async fn gather<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result<u64> {
+    let mut all = 0;
+    loop {
+        let (n, more) = move_rows(table, tx, Moving::Own).await?;
+        all += n;
+        if !more {
+            return Ok(all);
+        }
+    }
+}
+
+/// A condition as the row executor reads it, and the columns it fetches for
+/// it.
+pub type ByRow<'a> = (&'a str, &'a crate::core::row::row::RowFetch);
+
+/// Whether `condition` may answer otherwise when it is asked of a row again,
+/// or do something a second time. Told by the words in it, a name that only
+/// holds one too: such a condition costs more, and is answered alike. (The
+/// bodies of the functions it calls stand in it by now.)
+fn answers_anew(condition: &str) -> bool {
+    const WORDS: [&[u8]; 10] = [
+        b"random",
+        b"clock_timestamp",
+        b"timeofday",
+        b"nextval",
+        b"setval",
+        b"uuid_generate",
+        b"uuidv4",
+        b"uuidv7",
+        b"advisory",
+        b"set_config",
+    ];
+    condition.contains('(')
+        && (condition.contains(crate::core::js::CALL_FUNCTION)
+            || WORDS.iter().any(|w| crate::core::sql_scan::contains_ignore_ascii_case(condition, w)))
+}
+
+/// How many rows a condition is asked of between two looks at whether the
+/// statement is to end.
+const ASKED_AT_ONCE: usize = 4096;
+
+/// The rows of column-only `table`'s row groups, as `visibility` sees them,
+/// that a condition is true for, each asked it as the row executor asks a row
+/// of the row files: what the columnar engine does not compute. `None` when
+/// that cannot read the condition either.
+///
+/// Slower than the engine, which reads a column at once, but no row is
+/// written for a condition that does not hold for it.
+async fn rows_matching<S: StorageIO>(
+    table: &Table<S>,
+    (clause, fetch): ByRow<'_>,
+    visibility: &Visibility,
+) -> io::Result<Option<Vec<super::exec::Hits>>> {
+    use crate::core::processor::concurrent_processor::ConcurrentProcessor;
+    let schema = Arc::new(table.schema.fields.clone());
+    let plan = match ConcurrentProcessor::prepare_query(clause, &schema) {
+        Ok((false, tokens)) => ConcurrentProcessor::compile_query_plan(&schema, &tokens).ok(),
+        _ => None,
+    };
+    let Some(plan) = plan else { return Ok(None) };
+    let read = &fetch.columns_fetching_data;
+    // (More columns than a row's places are counted for.)
+    if read.len() >= u8::MAX as usize {
+        return Ok(None);
+    }
+    let mut shape = RowShape::of(&table.schema.fields);
+    shape.all.retain(|(f, _)| read.iter().any(|c| c.schema_id == f.write_order));
+    let mut found = Vec::new();
+    for (g, gone) in seen(table, visibility).await? {
+        let bytes = read_group(&table.io_schema, &g).await?;
+        let columns = shape.columns(&bytes, &g)?;
+        drop(bytes);
+        let mut hit = vec![false; g.rows as usize];
+        for (n, some) in hit.chunks_mut(ASKED_AT_ONCE).enumerate() {
+            crate::core::cancel::step().await.map_err(|e| io::Error::other(e.as_str()))?;
+            shape.ask(&plan, &schema, &columns, &gone, n * ASKED_AT_ONCE, some).map_err(io::Error::other)?;
+        }
+        if hit.contains(&true) {
+            found.push((g, hit, gone));
+        }
+    }
+    Ok(Some(found))
+}
+
+/// Each row of `groups` that is not gone, as [`super::exec::matching_rows`]
+/// gives the rows a condition holds for.
+fn every_row(groups: Vec<SeenGroup>) -> Vec<super::exec::Hits> {
+    groups
+        .into_iter()
+        .map(|(g, gone)| {
+            let left: Vec<bool> = (0..g.rows as usize).map(|i| !gone.as_ref().is_some_and(|bits| marks::bit(bits, i))).collect();
+            (g, left, gone)
+        })
+        .filter(|(_, left, _)| left.contains(&true))
+        .collect()
 }
 
 /// `DELETE … WHERE` of column-only `table`'s row groups, as `tx`: the rows
@@ -1626,15 +2020,17 @@ pub async fn move_back<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result<u6
 /// With `analytics.delete_marks` off, each group that holds such a row is
 /// dropped, and its other rows are written as new groups, both as `tx`: a
 /// snapshot that sees `tx` committed reads the new groups, any other the old.
+///
+/// `by_row`: how to ask a condition the columnar engine does not compute
+/// ([`rows_matching`]). Each row is asked once, here or in the row files.
 pub async fn delete_where(
     table: &Arc<Table<crate::core::storage_providers::backend::DbStorageProvider>>,
     where_sql: &str,
     alias: Option<&str>,
+    by_row: Option<ByRow<'_>>,
     visibility: &Visibility,
     tx: u64,
 ) -> io::Result<u64> {
-    use crate::core::row::row::{ColumnWritePayload, RowWrite};
-    use crate::memory_pool::MEMORY_POOL;
     if !table.schema.special.is_column_only() {
         return Ok(0);
     }
@@ -1652,16 +2048,34 @@ pub async fn delete_where(
         state.load(&**table).await?;
         refuse_moved(&**table, &mut state, visibility)?;
     }
-    let hits = super::exec::matching_rows(table.clone(), where_sql, alias, visibility).await.map_err(|e| {
-        if e.starts_with("0A000") {
-            io::Error::new(io::ErrorKind::Unsupported, e)
-        } else {
-            io::Error::other(e)
+    let hits = match super::exec::matching_rows(table.clone(), where_sql, alias, visibility).await {
+        Ok(hits) => hits,
+        Err(e) if e.starts_with("0A000") => {
+            let asked = match by_row {
+                Some(by_row) => rows_matching(&**table, by_row, visibility).await?,
+                None => None,
+            };
+            asked.ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, e))?
         }
-    })?;
+        Err(e) => return Err(io::Error::other(e)),
+    };
     if marked {
         return mark_rows(&**table, &hits, visibility, tx).await;
     }
+    leave_out(&**table, &hits, visibility, tx).await
+}
+
+/// Drops, as `tx`, each group that holds a row `hits` names, and writes its
+/// other rows as new groups: what [`mark_rows`] does without a note in the
+/// manifest. The caller holds the table's freeze lock. How many rows went.
+async fn leave_out<S: StorageIO>(
+    table: &Table<S>,
+    hits: &[super::exec::Hits],
+    visibility: &Visibility,
+    tx: u64,
+) -> io::Result<u64> {
+    use crate::core::row::row::{ColumnWritePayload, RowWrite};
+    use crate::memory_pool::MEMORY_POOL;
     if hits.is_empty() {
         return Ok(0);
     }
@@ -1677,7 +2091,7 @@ pub async fn delete_where(
     let mut addrs = Vec::with_capacity(hits.len());
     let mut gone = 0u64;
     let mut cell = Vec::new();
-    for (g, hit, before) in &hits {
+    for (g, hit, before) in hits {
         let bytes = read_group(&table.io_schema, g).await?;
         // A column the group was written without reads NULL.
         let mut columns: Vec<Option<Column>> = Vec::with_capacity(live.len());
@@ -1691,7 +2105,7 @@ pub async fn delete_where(
         // values are not known, and NULLs would say they were.
         let kept: Vec<SchemaField> =
             live.iter().map(|(f, _)| f).filter(|f| !f.name.starts_with("__") || g.fields.contains(&f.write_order)).cloned().collect();
-        let fresh = || Loading { cells: Cells::new(&**table, &kept), most: rows_most_of(&**table) };
+        let fresh = || Loading { cells: Cells::new(table, &kept), most: rows_most_of(table) };
         let mut loading = fresh();
         for (i, hit) in hit.iter().enumerate().take(g.rows as usize) {
             // (Deleted before: no part of the new groups, nor of the count.)
@@ -1738,10 +2152,10 @@ pub async fn delete_where(
     // statement's serialization failure, before anything is written. Their
     // rows reach a change stream above, those that went.
     #[cfg(feature = "logical_replication")]
-    crate::core::cdc::unstreamed(drop_these(&**table, visibility, tx, &addrs)).await?;
+    crate::core::cdc::unstreamed(drop_these(table, visibility, tx, &addrs)).await?;
     #[cfg(not(feature = "logical_replication"))]
-    drop_these(&**table, visibility, tx, &addrs).await?;
-    add(&**table, made, tx, false).await?;
+    drop_these(table, visibility, tx, &addrs).await?;
+    add(table, made, tx, false).await?;
     Ok(gone)
 }
 
@@ -2446,7 +2860,7 @@ pub async fn move_waiting<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result
         return Ok(0);
     }
     let _held = freeze_lock(&table.io_schema.get_name()).lock_owned().await;
-    Ok(move_rows(table, tx, false).await?.0)
+    Ok(move_rows(table, tx, Moving::All).await?.0)
 }
 
 /// [`move_waiting`] of the rows of one row group at most, the first by their
@@ -2461,12 +2875,24 @@ pub async fn move_group<S: StorageIO>(table: &Table<S>, tx: u64, _mover: &tokio:
     if crate::core::shard::capture::active() && !is_stage(&table.schema.name) {
         return Ok((0, false));
     }
-    move_rows(table, tx, true).await
+    move_rows(table, tx, Moving::OneGroup).await
+}
+
+/// Which rows [`move_rows`] moves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Moving {
+    All,
+    /// Of one row group at most.
+    OneGroup,
+    /// Those the transaction itself has written, of as many groups as one
+    /// write carries.
+    Own,
 }
 
 /// The rows of column-only `table`'s row files that `visibility` sees, by id,
-/// each with the slot it is in. The caller keeps them there.
-async fn waiting_order<S: StorageIO>(table: &Table<S>, visibility: &Visibility) -> io::Result<Vec<(u64, u64)>> {
+/// each with the slot it is in: those the reader itself has written when
+/// `own`. The caller keeps them there.
+async fn waiting_order<S: StorageIO>(table: &Table<S>, visibility: &Visibility, own: bool) -> io::Result<Vec<(u64, u64)>> {
     let slots = table.io_pointers()?.get_len().await / ROW_POINTER_RECORD_LEN as u64;
     // The rows in the order they were inserted (a row's id grows with
     // it): slots are reused, so their order is not that one, and groups
@@ -2478,7 +2904,7 @@ async fn waiting_order<S: StorageIO>(table: &Table<S>, visibility: &Visibility) 
     while at < slots {
         let n = (slots - at).min(16 << 10);
         for (i, p) in pointers(table, at, n as usize).await?.iter().enumerate() {
-            if !visibility.visible(p.deleted, p.xmin, p.xmax) {
+            if !visibility.visible(p.deleted, p.xmin, p.xmax) || own && !visibility.wrote(p.xmin) {
                 continue;
             }
             let id = p.id as u64;
@@ -2493,9 +2919,10 @@ async fn waiting_order<S: StorageIO>(table: &Table<S>, visibility: &Visibility) 
     Ok(order)
 }
 
-/// The body of [`move_waiting`] and, when `one`, of [`move_group`]: how many
-/// rows were moved, and whether others are left.
-async fn move_rows<S: StorageIO>(table: &Table<S>, tx: u64, one: bool) -> io::Result<(u64, bool)> {
+/// The body of [`move_waiting`], [`move_group`] and [`gather`]: how many rows
+/// were moved, and whether others are left.
+async fn move_rows<S: StorageIO>(table: &Table<S>, tx: u64, which: Moving) -> io::Result<(u64, bool)> {
+    let own = which == Moving::Own;
     let visibility = table.visibility_for(tx);
     refuse_relaid(table, &visibility)?;
     let fields: Vec<SchemaField> = group_fields(&table.schema.fields).into_iter().map(|(f, _)| f).collect();
@@ -2511,8 +2938,9 @@ async fn move_rows<S: StorageIO>(table: &Table<S>, tx: u64, one: bool) -> io::Re
         let _reading = table.reading()?;
         let io_rows = table.io_rows()?.clone();
         let mut loading = Loading { cells: Cells::new(table, &fields), most: rows_most_of(table) };
-        let order = waiting_order(table, &visibility).await?;
+        let order = waiting_order(table, &visibility, own).await?;
         let mut next = 0;
+        let mut bytes = 0usize;
         'rows: while next < order.len() {
             // A run of slots side by side is read at once.
             let first = order[next].1;
@@ -2527,8 +2955,10 @@ async fn move_rows<S: StorageIO>(table: &Table<S>, tx: u64, one: bool) -> io::Re
                 moved += 1;
                 if loading.full() {
                     let full = std::mem::replace(&mut loading, Loading { cells: Cells::new(table, &fields), most: rows_most_of(table) });
-                    groups.extend(full.encode()?);
-                    if one {
+                    let full = full.encode()?;
+                    bytes += full.as_ref().map_or(0, |g| g.bytes.len());
+                    groups.extend(full);
+                    if which == Moving::OneGroup || own && bytes >= WRITE_MOST {
                         break 'rows;
                     }
                 }
@@ -2543,12 +2973,21 @@ async fn move_rows<S: StorageIO>(table: &Table<S>, tx: u64, one: bool) -> io::Re
     if moved == 0 {
         return Ok((0, false));
     }
-    add(table, groups, tx, true).await?;
+    // (Of rows the transaction itself wrote, no other snapshot has seen where
+    // they were: they are not noted as moved, for others to beware of.)
+    add(table, groups, tx, !own).await?;
+    let seen = visibility.clone();
+    let among_them = |p: &RowPointer| match &among {
+        Some(ids) => ids.contains(&(p.id as u64)),
+        None => !own || seen.wrote(p.xmin),
+    };
+    let which: Option<&(dyn Fn(&RowPointer) -> bool + Send + Sync)> =
+        if own || among.is_some() { Some(&among_them) } else { None };
     // No row a reader sees comes or goes: a change stream is told nothing.
     #[cfg(feature = "logical_replication")]
-    let deleted = crate::core::cdc::unstreamed(table.delete_waiting_rows(tx, visibility, among.as_ref())).await;
+    let deleted = crate::core::cdc::unstreamed(table.delete_waiting_rows(tx, visibility, which)).await;
     #[cfg(not(feature = "logical_replication"))]
-    let deleted = table.delete_waiting_rows(tx, visibility, among.as_ref()).await;
+    let deleted = table.delete_waiting_rows(tx, visibility, which).await;
     let deleted = deleted.map_err(|e| io::Error::other(e.to_string()))?;
     if deleted != moved {
         // (The transaction is rolled back by the caller: nothing is moved.)

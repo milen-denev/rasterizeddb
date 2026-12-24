@@ -38,13 +38,13 @@ use crate::core::ledger_hooks::WriteKind;
 /// Partitioning a columnar table, and moving versions between file sets, are
 /// refused until the groups can follow them.
 ///
-/// A column-only table (`only`) takes new rows and gives all of them up at
-/// once; the rest is refused: no row of it is in a place an UPDATE, or an
-/// ALTER that rewrites rows, would find it.
+/// A column-only table (`only`) takes new rows and lets rows be changed and
+/// deleted (`store::take_out`, `store::delete_where`); the rest is refused:
+/// no row of it is in a place an ALTER that rewrites rows, or a key's check,
+/// would find it.
 pub fn admit(table: &str, only: bool, write: &WriteKind<'_>) -> Result<(), String> {
     if only {
         let what = match write {
-            WriteKind::Update => "UPDATE".to_string(),
             WriteKind::InsertOnConflict => "INSERT … ON CONFLICT".to_string(),
             WriteKind::Alter(clause) if !alters_schema_alone(clause) => {
                 return Err(format!(
@@ -56,7 +56,7 @@ pub fn admit(table: &str, only: bool, write: &WriteKind<'_>) -> Result<(), Strin
         };
         if !what.is_empty() {
             return Err(format!(
-                "0A000: {what} is not supported on column-only table \"{table}\": its rows are loaded, read by queries, and deleted all at once"
+                "0A000: {what} is not supported on column-only table \"{table}\": it has no key an INSERT could meet a row by"
             ));
         }
     }
@@ -93,6 +93,7 @@ fn alters_schema_alone(clause: &str) -> bool {
                 | "ALTER COLUMN SETTING"
                 | "DROP CONSTRAINT"
                 | "ADD CHECK"
+                | "ADD FOREIGN KEY"
                 | "VALIDATE CONSTRAINT"
                 | "SET NOT NULL"
                 | "DROP NOT NULL"

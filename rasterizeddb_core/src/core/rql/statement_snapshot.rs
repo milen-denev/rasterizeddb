@@ -113,6 +113,35 @@ pub fn under<F: std::future::Future>(snapshot: Option<Visibility>, f: F) -> impl
     }
 }
 
+#[cfg(feature = "columnar")]
+tokio::task_local! {
+    /// The table, by its `max_writer`, whose rows a `SKIP LOCKED` passes over
+    /// while another transaction holds them ([`passing_over`]).
+    static PASSED_OVER: Arc<AtomicU64>;
+}
+
+/// Runs `f`, a query, so that it does not see the rows of `table` (its
+/// `max_writer`) another transaction is changing or holds. Of that table
+/// only: a row of any other the query reads is not one it is to lock, and is
+/// there whoever is changing it.
+#[cfg(feature = "columnar")]
+pub(crate) fn passing_over<F: std::future::Future>(
+    table: Option<Arc<AtomicU64>>,
+    f: F,
+) -> impl std::future::Future<Output = F::Output> {
+    match table {
+        Some(table) => futures::future::Either::Left(PASSED_OVER.scope(table, f)),
+        None => futures::future::Either::Right(f),
+    }
+}
+
+/// What the query sees of `table` in place of `seen`, when it is the one
+/// [`passing_over`] names.
+#[cfg(feature = "columnar")]
+pub(crate) fn passed_over(table: &Arc<AtomicU64>, seen: &Visibility) -> Option<Visibility> {
+    PASSED_OVER.try_with(|t| Arc::ptr_eq(t, table)).unwrap_or(false).then(|| seen.skipping(true))
+}
+
 /// Runs `f` with one snapshot for all its reads.
 ///
 /// Not an `async fn`, so `f` is stored once rather than once as an

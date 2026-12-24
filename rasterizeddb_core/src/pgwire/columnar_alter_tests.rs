@@ -44,11 +44,10 @@ const ROWS: [&str; 4] = ["(1, 10)", "(2, 20)", "(3, 30)", "(4, 40)"];
 async fn a_failed_add_column_leaves_a_column_only_table_as_it_was() {
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
-    ok(&db, &mut s, "CREATE TABLE ref_of (id INT PRIMARY KEY)").await;
     for (n, (what, code)) in [
         ("ADD COLUMN u BIGINT CHECK (u IS NOT NULL)", "C23514"),
         ("ADD COLUMN u BIGINT UNIQUE", "C0A000"),
-        ("ADD COLUMN u INT REFERENCES ref_of (id)", "C0A000"),
+        ("ADD COLUMN u INT REFERENCES no_such_table (id)", "C42P01"),
         ("ADD COLUMN a INT, ADD COLUMN u INT CHECK (u IS NOT NULL)", "C23514"),
     ]
     .into_iter()
@@ -229,7 +228,7 @@ async fn a_message_reaches_the_client_without_its_code_in_front() {
     // Refused by the table, and by a partition of the table named.
     ok(&db, &mut s, "CREATE ANALYTICS TABLE oc (ts TIMESTAMPTZ NOT NULL, v BIGINT) WITH (partition_interval = '1 month', column_only_after = '0')").await;
     ok(&db, &mut s, "INSERT INTO oc VALUES ('2026-01-06 00:00:00+00', 5)").await;
-    for sql in ["UPDATE dz SET v = 0", "UPDATE oc SET v = 0 WHERE v = 5", "ALTER TABLE dz ADD COLUMN u INT DEFAULT 5"] {
+    for sql in ["INSERT INTO dz VALUES (3, 30, 3) ON CONFLICT DO NOTHING", "CREATE INDEX oc_v ON oc (v)", "ALTER TABLE dz ADD COLUMN u INT DEFAULT 5"] {
         let (code, message) = code_and_message(&failed(&db, &mut s, sql).await);
         assert_eq!(code, "0A000", "{sql}: {message}");
         assert!(!message.starts_with("0A000"), "{sql}: {message}");

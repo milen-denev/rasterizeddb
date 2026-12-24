@@ -110,6 +110,14 @@ before stamping it (an update already does). In a database that has a slot:
   to its spool instead.)
 - A slot is not copied to a standby or a promoted replica: after a
   failover the consumer creates its slot again on the new primary.
+- **One transaction at a time is held in memory.** While a database has a
+  slot, the changes of each open transaction are kept in memory until it
+  ends, and its commit decodes all of them at once, for tables of every
+  kind. An `UPDATE` or `DELETE` of millions of rows then needs several times
+  the size of those rows: split it into several transactions. With a durable
+  slot a transaction whose changes take more than 1 GiB as text cannot commit
+  (`54000`); before 1.2.10 it committed, and its changes and later ones could
+  be missing from the stream.
 - **No exported snapshot.** `CREATE_REPLICATION_SLOT` returns no snapshot
   name. A consumer that creates the slot first and then copies the tables
   sees every change at least once; a row committed between the two may be

@@ -137,14 +137,13 @@ async fn columnar_and_column_only_tables_answer_as_a_row_table() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_column_only_table_refuses_what_changes_a_row() {
+async fn a_column_only_table_refuses_what_finds_a_row_by_its_place() {
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
     fill(&db, &mut s, "rr", 6_000, 3).await;
     copy_of(&db, &mut s, "ro", "rr", "column_only").await;
     for sql in [
-        "UPDATE ro SET qty = 1 WHERE id = 5",
-        "DELETE FROM ro WHERE id = 5 RETURNING id",
+        "INSERT INTO ro SELECT * FROM rr WHERE id = 5 ON CONFLICT DO NOTHING",
         "CREATE INDEX ro_k ON ro (k)",
         "ALTER TABLE ro ADD COLUMN z INT NOT NULL DEFAULT 4",
         "ALTER TABLE ro ADD COLUMN z INT DEFAULT 4",
@@ -218,8 +217,14 @@ async fn set_access_method_column_only_keeps_every_row() {
         assert_eq!(one(&db, &mut s, &format!("SELECT a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.relname = '{t}'")).await, "column_only");
     }
     alike(&db, &mut s, "sr", &["sh", "sc"], QUERIES).await;
-    let e = failed(&db, &mut s, "UPDATE sh SET qty = 0").await;
+    let e = failed(&db, &mut s, "CREATE INDEX sh_k ON sh (k)").await;
     assert!(e.contains("0A000"), "{e}");
+    let sql = |t: &str| format!("UPDATE {t} SET qty = qty + 1, note = NULL, price = price / 2 WHERE grp = 4 AND id % 3 = 0");
+    let want = tag(&db, &mut s, &sql("sr")).await.unwrap();
+    for t in ["sh", "sc"] {
+        assert_eq!(tag(&db, &mut s, &sql(t)).await.as_ref(), Ok(&want), "{t}");
+    }
+    alike(&db, &mut s, "sr", &["sh", "sc"], &QUERIES[..8]).await;
     // A table with a key keeps its access method.
     ok(&db, &mut s, "CREATE TABLE sk (id BIGINT PRIMARY KEY, v INT)").await;
     let e = failed(&db, &mut s, "ALTER TABLE sk SET ACCESS METHOD column_only").await;
@@ -1914,7 +1919,11 @@ async fn a_delete_with_a_condition_takes_its_rows_out_of_a_column_only_table() {
     let want = tag(&db, &mut s, "DELETE FROM dr AS x WHERE x.grp = 5 AND x.note IS NOT NULL").await.unwrap();
     assert_eq!(tag(&db, &mut s, "DELETE FROM do_ x WHERE x.grp = 5 AND x.note IS NOT NULL").await.unwrap(), want);
     alike(&db, &mut s, "dr", &["do_"], &QUERIES[..8]).await;
-    assert!(failed(&db, &mut s, "DELETE FROM do_ WHERE id = 5 RETURNING id").await.contains("not supported"));
+    let some = "WHERE id % 500 = 5 RETURNING id, k, price, name, note, flag, d";
+    let (mut want, mut got) = (pg_rows(&db, &mut s, &format!("DELETE FROM dr {some}")).await, pg_rows(&db, &mut s, &format!("DELETE FROM do_ {some}")).await);
+    (want.sort(), got.sort());
+    assert!(!want.is_empty() && want == got, "{want:?} {got:?}");
+    alike(&db, &mut s, "dr", &["do_"], &QUERIES[..8]).await;
 
     let columns = "ts TIMESTAMPTZ NOT NULL, tenant_id UUID NOT NULL, class_uid INT, n INT";
     ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE eb ({columns}) WITH (partition_interval = '1 month', column_only_after = '0')")).await;

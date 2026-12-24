@@ -410,7 +410,7 @@ pub async fn describe(database: &Arc<Database>, sql: &str) -> Option<Vec<(String
         let relation = database.relation_for(&name, crate::core::mvcc::owner::ensure(), mode).await.ok()??;
         let crate::core::database::Relation::Plain(table) = relation else { return None };
         let segment = super::store::held(&table).await;
-        let (fields, _) = fields_of(&table.schema, wanted.as_ref(), false)?;
+        let (fields, _) = fields_of(&table.schema, wanted.as_ref(), false, plain_read(&q))?;
         let meta = TableMeta { name: name.clone(), fields, groups: Vec::new(), rows: 0, segment, table };
         catalog.insert(name, std::sync::Arc::new(meta));
     }
@@ -544,8 +544,10 @@ async fn answer_taken(
     // of them is looked into (`store::view`).
     let visibility = tables[0].1.read_visibility_for(tx);
     let mut catalog = Catalog::new();
+    let plain = plain_read(&q);
     for (name, table) in tables {
-        match load_meta(&name, table, wanted.as_ref(), &visibility, raw).await {
+        let passing = crate::core::rql::statement_snapshot::passed_over(table.writer_mark(), &visibility);
+        match load_meta(&name, table, wanted.as_ref(), passing.as_ref().unwrap_or(&visibility), raw, plain, true).await {
             Ok(Some(meta)) => {
                 catalog.insert(name, std::sync::Arc::new(meta));
             }
@@ -658,17 +660,22 @@ fn plain_read(q: &Query) -> bool {
 /// A table's fields as the engine computes in them, and the stored ones of
 /// those that are wanted; `None` when all are and one is of a type it does
 /// not know. A shredded JSON column is one of those: what the table holds is
-/// the `uuid` its document is found by, which is no answer to anybody.
+/// the `uuid` its document is found by, which is no answer to anybody. So is
+/// a text whose collation calls other bytes equal, but for a plain read
+/// (`plain`): the engine compares bytes.
 #[allow(clippy::type_complexity)]
 fn fields_of(
     schema: &crate::core::row::schema::TableSchema,
     wanted: Option<&HashSet<String>>,
     raw: bool,
+    plain: bool,
 ) -> Option<(Vec<FieldMeta>, Vec<(SchemaField, Class)>)> {
     let all_fields = super::store::group_fields(&schema.fields);
     let shredded = |name: &str| schema.json_columns.iter().any(|j| !j.is_deleted && j.column.eq_ignore_ascii_case(name));
     let mut fields = Vec::new();
     let mut read: Vec<(SchemaField, Class)> = Vec::new();
+    // (Asked once: a table of many columns would be walked for each.)
+    let folding = !plain && crate::core::rql::collation::any(&schema.fields);
     for (f, class) in &all_fields {
         // `timestamp` and `timestamptz` are stored alike and shown apart.
         // And a `character(n)` is stored as text and compared, and shown,
@@ -683,7 +690,8 @@ fn fields_of(
             _ => f.db_type.clone(),
         };
         let scale = f.scale.unwrap_or(crate::core::value_codec::DECIMAL_SCALE);
-        let ty = ty_of(&db).filter(|_| !shredded(&f.name)).map(|ty| match (ty, class) {
+        let folded = folding && !crate::core::rql::collation::of(&f.name, &schema.fields).is_binary();
+        let ty = ty_of(&db).filter(|_| !folded && !shredded(&f.name)).map(|ty| match (ty, class) {
             (Ty::Dec(_), Class::Int { .. }) if scale <= DEC_SCALE => Ty::Dec(scale as u8),
             // A plain read passes each value's cell through, past 38 digits
             // too ([`plain_read`]).
@@ -725,14 +733,17 @@ async fn load_meta(
     wanted: Option<&HashSet<String>>,
     visibility: &Visibility,
     raw: bool,
+    plain: bool,
+    // Whether the rows outside a column-only table's groups are read too.
+    waiting: bool,
 ) -> Result<Option<TableMeta>, String> {
-    let Some((fields, read)) = fields_of(&table.schema, wanted, raw) else { return Ok(None) };
+    let Some((fields, read)) = fields_of(&table.schema, wanted, raw, plain) else { return Ok(None) };
     if table.io_pointers().is_err() {
         return Ok(None);
     }
     let refreeze = table.schema.special.is_columnar() && super::store::refreeze_enabled();
     let (stored, classes): (Vec<SchemaField>, Vec<Class>) = read.into_iter().unzip();
-    let view = match super::store::view(&table, visibility, &stored).await {
+    let view = match super::store::view(&table, visibility, &stored, waiting).await {
         Ok(Some(v)) => v,
         Ok(None) => {
             // Too much of it outside its groups: the row executor's this
@@ -1062,7 +1073,7 @@ fn to_literal(s: &Scalar, ty: Ty, db: &DbType) -> Expr {
 pub type Hits = (std::sync::Arc<crate::core::columnar::group::GroupMeta>, Vec<bool>, super::store::Gone);
 
 /// The rows of column-only `table`'s row groups, as `visibility` sees them,
-/// that `where_sql` (the condition of a `DELETE`) is true for: each group
+/// that `where_sql` (the condition of an `UPDATE` or a `DELETE`) is true for: each group
 /// that holds any, with a flag a row. The rows outside the groups are not
 /// looked at. The condition is the columnar engine's to compute, whether or
 /// not the engine answers queries ([`enabled`]): no other executor reads the
@@ -1114,7 +1125,7 @@ async fn matching_rows_as(
         if told_as_is(why) {
             return why.to_string();
         }
-        format!("0A000: DELETE … WHERE on column-only table \"{of}\" is not supported for this condition: {why}")
+        format!("0A000: this condition of an UPDATE or a DELETE is not supported on column-only table \"{of}\", which holds more rows than the row executor is given: {why}")
     };
     let mut q = super::sql::parse_answered(&sql).map_err(|e| refused(&e))?;
     let folded = without_case::folded(&table.schema.fields);
@@ -1125,8 +1136,8 @@ async fn matching_rows_as(
         without_case::on_keys(condition, &folded).map_err(|e| refused(&e))?;
     }
     let wanted = plan::wanted_columns(&q);
-    let Some(meta) = load_meta(&name.clone(), table, wanted.as_ref(), visibility, raw).await? else {
-        return Err(refused("it reads a type the columnar engine does not compute in, or too many rows wait outside the row groups"));
+    let Some(meta) = load_meta(&name.clone(), table, wanted.as_ref(), visibility, raw, false, false).await? else {
+        return Err(refused("it reads a type the columnar engine does not compute in"));
     };
     let mut catalog = Catalog::new();
     catalog.insert(name.clone(), std::sync::Arc::new(meta));

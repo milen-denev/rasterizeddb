@@ -996,6 +996,7 @@ pub fn prepare(
     // position order in their files. A failed append drops what `place`
     // made, which gives the place up.
     let encoded = cdc_spool::encode_changes(xid, commit_micros, &changes);
+    cdc_spool::fits(encoded.len())?;
     let (prepared, mark) = spool.append(|| {
         let (seq, lsn) = place();
         let prepared = Prepared { seq, database, transaction: Some(Transaction { lsn, xid, commit_micros, changes, bytes }) };

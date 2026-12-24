@@ -541,10 +541,11 @@ async fn a_merge_beside_a_with_query_of_its_targets_name_and_one_that_fills_a_ta
     }
 }
 
-/// A table that takes no UPDATE yet still takes the other actions.
+/// A table whose rows have no key takes every action, a row it holds twice
+/// by all its values.
 #[cfg(feature = "columnar")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_merge_into_a_column_only_table_deletes_and_inserts() {
+async fn a_merge_into_a_column_only_table_changes_its_rows() {
     let db = db().await;
     let mut s = session(&db);
     ok(&db, &mut s, "CREATE TABLE s (id int, v int)").await;
@@ -555,6 +556,14 @@ async fn a_merge_into_a_column_only_table_deletes_and_inserts() {
                WHEN NOT MATCHED THEN INSERT VALUES (q.id, q.v, 'n') RETURNING merge_action(), t.id";
     assert_eq!(said(&db, &mut s, sql).await, "DELETE|2;DELETE|2;INSERT|3");
     assert_eq!(said(&db, &mut s, "SELECT id, v, g FROM t ORDER BY id").await, "1|10|a;3|300|n;4|40|NULL");
+    ok(&db, &mut s, "INSERT INTO s VALUES (1, NULL), (4, 5)").await;
+    let sql = "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED AND s.v IS NULL THEN DELETE \
+               WHEN MATCHED THEN UPDATE SET v = t.v + s.v, g = 'm' WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v, 'n') \
+               RETURNING merge_action(), t.id, t.v";
+    let mut done: Vec<String> = said(&db, &mut s, sql).await.split(';').map(str::to_string).collect();
+    done.sort();
+    assert_eq!(done, ["DELETE|1|10", "INSERT|2|200", "UPDATE|3|600", "UPDATE|4|45"]);
+    assert_eq!(said(&db, &mut s, "SELECT id, v, g FROM t ORDER BY id").await, "2|200|n;3|600|m;4|45|m");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -825,10 +834,8 @@ async fn a_rows_tableoid_is_its_tables_oid() {
         ] {
             assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}{stored}");
         }
-        if !stored.ends_with("only") {
-            let sql = "UPDATE u SET a = 5 WHERE id = 1 AND tableoid = 'u'::regclass RETURNING tableoid::regclass, *";
-            assert_eq!(said(&db, &mut s, sql).await, "u|1|5", "{stored}");
-        }
+        let sql = "UPDATE u SET a = 5 WHERE id = 1 AND tableoid = 'u'::regclass RETURNING tableoid::regclass, *";
+        assert_eq!(said(&db, &mut s, sql).await, "u|1|5", "{stored}");
         let (_, columns) = described(&db, &mut s, "SELECT tableoid, tableoid::regclass, tableoid::text AS t FROM u WHERE id = $1").await.unwrap();
         assert_eq!(columns.unwrap().into_iter().map(|c| c.0).collect::<Vec<_>>(), ["tableoid", "tableoid", "t"]);
         ok(&db, &mut s, "DROP TABLE u").await;

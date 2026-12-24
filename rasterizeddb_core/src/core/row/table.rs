@@ -614,7 +614,7 @@ pub(crate) fn column_only_refusal(name: &str, what: &str) -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         format!(
-            "0A000: {what} is not supported on column-only table \"{name}\": its rows are loaded, read by queries, and deleted all at once"
+            "0A000: {what} is not supported on column-only table \"{name}\": its rows are kept by column, where a row is not found one by one"
         ),
     )
 }
@@ -636,6 +636,10 @@ fn shell_refusal(name: &str) -> std::io::Error {
 /// for out of the row groups ([`crate::core::columnar::store::delete_where`])
 /// and out of the row files. `written` is the condition as the statement spells it, and the
 /// alias the table goes by in it ([`crate::core::rql::lexer_dr::DeleteRow`]).
+///
+/// With `collect` the rows of the groups are first written as rows
+/// ([`crate::core::columnar::store::take_out`]), where each is read as it is
+/// deleted; so are those of a condition no reader of the groups can ask.
 pub async fn delete_rows_routed(
     table: &Arc<Table<crate::core::storage_providers::backend::DbStorageProvider>>,
     where_clause: &str,
@@ -647,25 +651,43 @@ pub async fn delete_rows_routed(
     written: Option<&(String, Option<String>)>,
 ) -> Result<u64> {
     #[cfg(feature = "columnar")]
-    if table.schema.special.is_column_only()
-        && !where_clause.trim().is_empty()
-        && limit.is_none()
-        && collect.is_none()
-        && let Some((condition, alias)) = written
-    {
+    if table.schema.special.is_column_only() && limit.is_none() && (collect.is_some() || !where_clause.trim().is_empty()) {
+        use crate::core::columnar::store;
         table.data()?;
         crate::core::ledger_hooks::admit_io(&table.schema, crate::core::ledger_hooks::WriteKind::Delete)?;
         // One snapshot for both halves. A snapshot of its own for the row
         // files let rows moved into groups between the two be found in
         // neither: `DELETE 0`, and every row still there.
         let seen = visibility.unwrap_or_else(|| table.target_visibility_under_lock(deleted_by));
-        let groups = crate::core::columnar::store::delete_where(table, condition, alias.as_deref(), &seen, deleted_by).await?;
-        let rows = table.delete_rows_stamping(where_clause, query_row_fetch, limit, deleted_by, Some(seen), None).await?;
-        if groups > 0 {
-            crate::core::columnar::store::reclaim_soon(table.clone());
+        let condition = written_condition(where_clause, written);
+        let marked = match condition {
+            Some((text, alias)) if collect.is_none() => match Box::pin(store::delete_where(
+                table,
+                text,
+                alias,
+                Some((where_clause, &query_row_fetch)),
+                &seen,
+                deleted_by,
+            ))
+            .await
+            {
+                Ok(n) => Some(n),
+                Err(e) if e.kind() == std::io::ErrorKind::Unsupported => None,
+                Err(e) => return Err(e.into()),
+            },
+            _ => None,
+        };
+        let (groups, taken) = match marked {
+            Some(n) => (n, n),
+            None => (0, Box::pin(store::take_out(table, condition, Some((where_clause, &query_row_fetch)), &seen, deleted_by)).await?),
+        };
+        let rows = table.delete_rows_stamping(where_clause, query_row_fetch, limit, deleted_by, Some(seen), collect).await?;
+        if taken > 0 {
+            store::reclaim_soon(table.clone());
         }
         return Ok(groups + rows);
     }
+    let _ = written;
     let n = table.delete_rows_as_of(where_clause, query_row_fetch, limit, deleted_by, visibility, collect).await?;
     // The row groups a DELETE of every row dropped give their room back.
     #[cfg(feature = "columnar")]
@@ -673,6 +695,105 @@ pub async fn delete_rows_routed(
         crate::core::columnar::store::reclaim_soon(table.clone());
     }
     Ok(n)
+}
+
+/// The condition a statement asks of a column-only table's row groups:
+/// `written`, as the statement spells it, or `where_clause` where no one
+/// kept that; `None` for a statement without one.
+#[cfg(feature = "columnar")]
+fn written_condition<'a>(where_clause: &'a str, written: Option<&'a (String, Option<String>)>) -> Option<(&'a str, Option<&'a str>)> {
+    if where_clause.trim().is_empty() {
+        return None;
+    }
+    Some(match written {
+        Some((text, alias)) => (text.as_str(), alias.as_deref()),
+        None => (where_clause, None),
+    })
+}
+
+/// An `UPDATE` of `table`'s rows, as [`Table::update_rows_as_of`]: that of a
+/// column-only table too. The rows of its row groups that `written` (see
+/// [`delete_rows_routed`]) holds for are first written as rows, by the
+/// statement's own transaction
+/// ([`crate::core::columnar::store::take_out`]), and changed there as a row
+/// table's are. They go into row groups again once it has committed.
+#[allow(clippy::too_many_arguments)]
+pub async fn update_rows_routed(
+    table: &Arc<Table<crate::core::storage_providers::backend::DbStorageProvider>>,
+    where_clause: &str,
+    query_row_fetch: RowFetch,
+    updates: smallvec::SmallVec<[ColumnWritePayload; 32]>,
+    expressions: &[(u32, crate::core::rql::expr::Expr)],
+    written_by: TxId,
+    visibility: Option<Visibility>,
+    collect: Option<&mut Vec<Row>>,
+    written: Option<&(String, Option<String>)>,
+) -> Result<u64> {
+    #[cfg(feature = "columnar")]
+    if table.schema.special.is_column_only() {
+        use crate::core::columnar::store;
+        table.data()?;
+        crate::core::ledger_hooks::admit_io(&table.schema, crate::core::ledger_hooks::WriteKind::Update)?;
+        // One snapshot for both halves, as in `delete_rows_routed`.
+        let seen = visibility.unwrap_or_else(|| table.target_visibility_under_lock(written_by));
+        let condition = written_condition(where_clause, written);
+        let mut taken =
+            Box::pin(store::mark_out(table, condition, Some((where_clause, &query_row_fetch)), &seen, written_by)).await?;
+        let reclaims = taken.more();
+        let at_once = store::taken_at_once(&**table, condition.map(|(text, _)| text));
+        let mut collect = collect;
+        let mut n = 0;
+        // So many rows at a time, however many the statement changes. Those
+        // changed are in row groups again before the next are brought out:
+        // the row files hold no row then that this statement has written, and
+        // none is changed twice.
+        loop {
+            Box::pin(taken.write(&**table, written_by, at_once)).await?;
+            let changed = Box::pin(table.update_rows_body(
+                where_clause,
+                query_row_fetch.clone(),
+                updates.iter().map(copied).collect(),
+                expressions,
+                None,
+                written_by,
+                Some(seen.clone()),
+                collect.as_deref_mut(),
+                None,
+            ))
+            .await?;
+            n += changed;
+            let more = taken.more();
+            if more || store::worth_gathering(&**table, changed, condition.map(|(text, _)| text)).await? {
+                let gathered = Box::pin(store::gather(&**table, written_by)).await?;
+                if more && gathered < changed {
+                    return Err(std::io::Error::other(format!(
+                        "{}: {changed} rows were changed and {gathered} put into row groups again",
+                        table.schema.name
+                    )));
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        if reclaims {
+            store::reclaim_soon(table.clone());
+        }
+        return Ok(n);
+    }
+    let _ = written;
+    table.update_rows_as_of(where_clause, query_row_fetch, updates, expressions, None, written_by, visibility, collect).await
+}
+
+/// An assignment once more, for a write that takes its own.
+#[cfg(feature = "columnar")]
+fn copied(payload: &ColumnWritePayload) -> ColumnWritePayload {
+    ColumnWritePayload {
+        data: payload.data.clone(),
+        write_order: payload.write_order,
+        column_type: payload.column_type.clone(),
+        size: payload.size,
+    }
 }
 
 /// The database that owns `table`, as its cache scope names it: nothing for
@@ -2735,13 +2856,13 @@ impl<S: StorageIO> Table<S> {
     /// that `visibility` sees: those [`crate::core::columnar::store::move_waiting`]
     /// has written as row groups.
     ///
-    /// `among`: only those of them whose ids it holds.
+    /// `among`: only those of them it says yes to.
     #[cfg(feature = "columnar")]
     pub(crate) async fn delete_waiting_rows(
         &self,
         deleted_by: TxId,
         visibility: Visibility,
-        among: Option<&std::collections::HashSet<u64>>,
+        among: Option<&(dyn Fn(&RowPointer) -> bool + Send + Sync)>,
     ) -> Result<u64> {
         self.data()?;
         let fetch = Self::build_full_row_fetch(&self.schema.fields);
@@ -3006,6 +3127,12 @@ impl<S: StorageIO> Table<S> {
         }
         let noting = crate::core::rql::statement_snapshot::Noting::Table(&self.max_writer);
         crate::core::rql::statement_snapshot::get_or_take_noting(manager, noting, || self.visibility_for(tx))
+    }
+
+    /// What this table is known by to `statement_snapshot::passing_over`.
+    #[cfg(feature = "columnar")]
+    pub(crate) fn writer_mark(&self) -> &StdArc<AtomicU64> {
+        &self.max_writer
     }
 
     /// The highest transaction id that ever wrote this table (since it was
@@ -7780,7 +7907,7 @@ impl<S: StorageIO> Table<S> {
         visibility: Option<Visibility>,
         point: Option<usize>,
         mut collect: Option<&mut Vec<Row>>,
-        among: Option<&std::collections::HashSet<u64>>,
+        among: Option<&(dyn Fn(&RowPointer) -> bool + Send + Sync)>,
     ) -> Result<Option<u64>> {
         let d = self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Delete)?;
@@ -7907,7 +8034,7 @@ impl<S: StorageIO> Table<S> {
         let mut pending_filters: Vec<PendingFilterOp> = Vec::new();
 
         for pwo in matches.into_iter() {
-            if pwo.pointer.deleted || among.is_some_and(|ids| !ids.contains(&(pwo.pointer.id as u64))) {
+            if pwo.pointer.deleted || among.is_some_and(|among| !among(&pwo.pointer)) {
                 continue;
             }
 
@@ -8181,6 +8308,12 @@ impl<S: StorageIO> Table<S> {
     ) -> Result<u64> {
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Update)?;
+        // Those of a column-only table's rows that lie in its row groups
+        // would be passed over: `update_rows_routed` brings them here first.
+        #[cfg(feature = "columnar")]
+        if self.schema.special.is_column_only() {
+            return Err(column_only_refusal(&self.schema.name, "this UPDATE"));
+        }
         self.update_rows_body(where_clause, query_row_fetch, updates, expressions, limit, written_by, visibility, collect, None)
             .await
     }
@@ -8207,6 +8340,10 @@ impl<S: StorageIO> Table<S> {
     ) -> Result<u64> {
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Update)?;
+        #[cfg(feature = "columnar")]
+        if self.schema.special.is_column_only() {
+            return Err(column_only_refusal(&self.schema.name, "this UPDATE"));
+        }
         self.update_rows_body(
             where_clause,
             query_row_fetch,

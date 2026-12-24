@@ -188,7 +188,32 @@ pub(crate) fn identifying_key(schema: &crate::core::row::schema::TableSchema) ->
 /// column's values do not compare exactly as stored (a float, JSON, an
 /// array): a predicate over them could miss the row, silently.
 pub(crate) fn whole_row_key(schema: &crate::core::row::schema::TableSchema) -> Option<IdentifyingKey> {
-    whole_row_key_by_text(schema).filter(|key| key.fields.iter().all(compares_as_stored))
+    let fields = own_fields(schema);
+    fields.iter().all(compares_as_stored).then_some(())?;
+    by_values(schema, fields)
+}
+
+/// The columns of `schema` whose values compare exactly as stored, as a key:
+/// it names a row and every row equal to it in those. For a lock, which may
+/// take more rows than it was asked for and never fewer. `None` when there
+/// is no such column.
+#[cfg(feature = "columnar")]
+pub(crate) fn exact_columns_key(schema: &crate::core::row::schema::TableSchema) -> Option<IdentifyingKey> {
+    let mut fields = own_fields(schema);
+    fields.retain(compares_as_stored);
+    by_values(schema, fields)
+}
+
+/// The columns a user of the table sees.
+fn own_fields(schema: &crate::core::row::schema::TableSchema) -> Vec<crate::core::row::schema::SchemaField> {
+    schema.fields.iter().filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name)).cloned().collect()
+}
+
+/// [`whole_row_key`] of any columns. A row's cell of one that does not
+/// compare as stored ([`compares_as_stored`]) is to be its text, `CAST(c AS
+/// text)`, by which [`IdentifyingKey::predicate`] then names it.
+pub(crate) fn whole_row_key_by_text(schema: &crate::core::row::schema::TableSchema) -> Option<IdentifyingKey> {
+    by_values(schema, own_fields(schema))
 }
 
 /// Whether `f`'s values compare exactly as stored: a float, a document, an
@@ -204,16 +229,10 @@ pub(crate) fn compares_as_stored(f: &crate::core::row::schema::SchemaField) -> b
         )
 }
 
-/// [`whole_row_key`] of any columns. A row's cell of one that does not
-/// compare as stored ([`compares_as_stored`]) is to be its text, `CAST(c AS
-/// text)`, by which [`IdentifyingKey::predicate`] then names it.
-pub(crate) fn whole_row_key_by_text(schema: &crate::core::row::schema::TableSchema) -> Option<IdentifyingKey> {
-    let fields: Vec<crate::core::row::schema::SchemaField> = schema
-        .fields
-        .iter()
-        .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name))
-        .cloned()
-        .collect();
+fn by_values(
+    schema: &crate::core::row::schema::TableSchema,
+    fields: Vec<crate::core::row::schema::SchemaField>,
+) -> Option<IdentifyingKey> {
     if fields.is_empty() {
         return None;
     }

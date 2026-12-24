@@ -1265,13 +1265,72 @@ async fn run_subquery_answer(
         || crate::core::rql::set_branches::may_be_one(sql)
     {
         if let Some(materialized) = Box::pin(crate::core::rql::cte::materialize_derived(sql, database, tx)).await? {
-            let result =
-                run_subquery_scaled_boxed(&materialized.rewritten, database, tx, need).await;
+            let result = run_over_columns(&materialized.rewritten, database, tx, need).await;
             crate::core::rql::cte::drop_temps(database, &materialized.temps, tx).await;
             return result;
         }
     }
-    run_subquery_scaled_boxed(sql, database, tx, need).await
+    run_over_columns(sql, database, tx, need).await
+}
+
+/// [`run_subquery_scaled_boxed`], and, where the query reads a column-only
+/// table in a way the columnar engine does not compute, once more over a
+/// copy of the columns it reads, as a client's own query is
+/// (`columnar::exec::fallback`): a joined write whose source is a derived
+/// table is one.
+async fn run_over_columns(
+    sql: &str,
+    database: &Arc<Database>,
+    tx: TxId,
+    need: SubqueryNeed,
+) -> Result<(SubqueryAnswer, Option<Vec<u32>>), String> {
+    let answer = run_subquery_scaled_boxed(sql, database, tx, need).await;
+    #[cfg(feature = "columnar")]
+    {
+        let refused = match &answer {
+            Err(e)
+                if e.contains(crate::core::columnar::exec::fallback::REFUSAL)
+                    || e.contains("0A000: this statement is not supported on column-only table") =>
+            {
+                Some(e.clone())
+            }
+            _ => None,
+        };
+        if let Some(refused) = refused
+            && let Some(copied) = over_copies(sql, &refused, database, tx, need).await
+        {
+            return copied;
+        }
+    }
+    answer
+}
+
+/// The query as [`run_over_columns`] runs it the second time; `None` when it
+/// is not one copies help. Boxed, its type hidden: it runs a statement that
+/// may come here again.
+#[cfg(feature = "columnar")]
+#[allow(clippy::type_complexity)]
+fn over_copies<'a>(
+    sql: &'a str,
+    refused: &'a str,
+    database: &'a Arc<Database>,
+    tx: TxId,
+    need: SubqueryNeed,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Result<(SubqueryAnswer, Option<Vec<u32>>), String>>> + Send + 'a>> {
+    Box::pin(async move {
+        let why = refused.rsplit_once("does not run it (").map_or("it does not read it", |(_, w)| w.trim_end_matches(')'));
+        let text = match crate::core::columnar::exec::fallback::rewritten(database, sql, why).await? {
+            Ok(text) => text,
+            Err(e) => return Some(Err(e)),
+        };
+        let made = match crate::core::rql::cte::materialize(&text, database, tx).await {
+            Ok(made) => made?,
+            Err(e) => return Some(Err(e)),
+        };
+        let answer = run_subquery_scaled_boxed(&made.rewritten, database, tx, need).await;
+        crate::core::rql::cte::drop_temps(database, &made.temps, tx).await;
+        Some(answer)
+    })
 }
 
 /// [`run_subquery_scaled_body`], boxed and of an erased type: a statement
@@ -5354,6 +5413,14 @@ async fn referenced_values_now(
             column, table_name
         ));
     };
+    #[cfg(feature = "columnar")]
+    if let crate::core::database::Relation::Plain(table) = &relation
+        && table.schema.special.is_column_only()
+    {
+        let one: Vec<Vec<String>> = literals.iter().map(|l| vec![l.clone()]).collect();
+        let held = Box::pin(fk_composite::keys_in_columns(table, std::slice::from_ref(&field), &one, tx, limit)).await?;
+        return Ok(held.into_iter().flatten().collect());
+    }
     let chunk_size = match &relation {
         crate::core::database::Relation::Partitioned(pt) => {
             if side == KeySide::Parent {
@@ -6946,12 +7013,15 @@ async fn check_foreign_keys_for_update(
     // computed here as well, the check read one value and the row stored
     // the next, a key no parent holds, and a sequence advanced twice per
     // row. Its column is the caller's to check once the rows are written
-    // (`check_written_foreign_keys`).
+    // (`check_written_foreign_keys`). So is every one of a column-only
+    // table's, whose rows are read by the write and not here.
+    let by_column = target.schema().special.is_column_only();
     let mut after_write: Vec<crate::core::row::schema::SchemaField> = Vec::new();
     by_expression.retain(|(column, field, _)| {
-        let volatile = assignments
-            .iter()
-            .any(|(name, text)| name.eq_ignore_ascii_case(column) && crate::core::rql::generated::is_volatile(text));
+        let volatile = by_column
+            || assignments
+                .iter()
+                .any(|(name, text)| name.eq_ignore_ascii_case(column) && crate::core::rql::generated::is_volatile(text));
         if volatile && !after_write.iter().any(|f| f.write_order == field.write_order) {
             after_write.push(field.clone());
         }
@@ -14306,6 +14376,27 @@ fn execute_attempt(
     })
 }
 
+/// Refuses an `UPDATE` of column-only `table` when it holds the settled rows
+/// of a settling table (`declared_partition_statements::settling`): its rule
+/// is that they change no more until `UNSETTLE TABLE` brings them back.
+async fn refuse_settled(database: &Arc<Database>, table: &str, tx: TxId) -> Result<(), String> {
+    for rules in ["__rdb_settling", "__rdb_settling_held"] {
+        if !database.has_table(rules) {
+            continue;
+        }
+        let sql = format!("SELECT tbl FROM {rules} WHERE settled = {}", crate::auth::quote(table));
+        let found = run_subquery(&sql, database, tx).await?;
+        if let Some(of) = found.first().and_then(|r| r.columns.first()) {
+            let of = String::from_utf8_lossy(of.data.into_slice()).into_owned();
+            return Err(format!(
+                "0A000: UPDATE is not supported on column-only table \"{table}\": it holds the settled rows of \"{of}\"; \
+                 UNSETTLE TABLE brings a row back to be changed"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The snapshot an `UPDATE`'s or a `DELETE`'s target rows are scanned under
 /// when its statement read first: the one its reads took. Only the
 /// statement's own target (`depth` 0); a foreign-key action it sets off
@@ -21186,6 +21277,14 @@ async fn existing_rows_break_foreign_key(
     let mut pending: Vec<String> = Vec::with_capacity(REFERENCED_PROBE_CHUNK);
     let mut row = crate::core::row::row::Row::default();
     for holder in &holders {
+        #[cfg(feature = "columnar")]
+        if holder.schema.special.is_column_only() {
+            let broken = Box::pin(fk_composite::columns_break_foreign_key(database, holder, fk, &visibility, tx)).await?;
+            if broken.is_some() {
+                return Ok(broken);
+            }
+            continue;
+        }
         let d = holder.data().map_err(|e| e.to_string())?;
         // A read ticket, as a scan holds: reclamation hands out no extent
         // this walk may still fetch from.
@@ -26447,8 +26546,6 @@ pub(crate) fn shadow_tables_under(database: &Database, shadow: &str, depth: usiz
 pub(crate) fn column_only_obstacle(schema: &crate::core::row::schema::TableSchema) -> Option<&'static str> {
     if schema.primary_key.is_some() || schema.unique_keys.iter().any(|k| !k.is_deleted) {
         Some("a PRIMARY KEY or UNIQUE constraint")
-    } else if schema.foreign_keys.iter().any(|k| !k.is_deleted) {
-        Some("a FOREIGN KEY")
     } else if schema.json_columns.iter().any(|c| !c.is_deleted) {
         Some("a JSON column kept in a table of its own (ALTER TABLE … SET (json_storage = inline) brings it back)")
     } else if schema.secondary_indexes.iter().any(|i| !i.is_deleted) || schema.path_indexes.iter().any(|i| !i.is_deleted) {
@@ -33272,6 +33369,17 @@ async fn execute_with_need_inner(
     if let Some(why) = broken_relation_refusal(&query, &database) {
         return ddl_error(&why);
     }
+    // A locking read of a column-only table, which has no key to lock a row
+    // by: its rows are locked by writing them.
+    #[cfg(feature = "columnar")]
+    if let QueryPurpose::QueryRows(data) = &query
+        && crate::core::columnar::exec::any_columnar()
+        && crate::core::sql_scan::contains_ignore_ascii_case(&data.query, b"for")
+        && database.schema_view(&data.table_name).is_some_and(|v| v.schema().special.is_column_only())
+        && let Some(answer) = lock_columns(data.query.clone(), data.table_name.clone(), database.clone(), tx).await
+    {
+        return answer;
+    }
     // A query over columnar tables whose rows are all frozen: answered by
     // the vectorised engine from row groups (`core::columnar::exec`). It
     // declines anything it does not know, and the statement goes on below.
@@ -34242,6 +34350,11 @@ async fn execute_with_need_inner(
             {
                 return ddl_error(&e);
             }
+            let by_column = table.schema.special.is_column_only();
+            if by_column && let Err(e) = Box::pin(refuse_settled(&database, &table_name, tx)).await {
+                return ddl_error(&e);
+            }
+
             // One snapshot for the statement when its foreign keys need to know
             // which rows it changes: the rows judged and the rows written must
             // be the same rows. The one its reads took when it read first (a
@@ -34250,9 +34363,10 @@ async fn execute_with_need_inner(
             let foreign_keys_read =
                 update_needs_statement_snapshot(&database, &table.schema, &table_name, &update_plan);
             // With no foreign-key work, the target's snapshot is settled under
-            // its write lock (`statement_visibility_deferred`).
+            // its write lock (`statement_visibility_deferred`). (Not for a
+            // column-only table, as in the DELETE arm.)
             let statement_visibility = statement_snapshot_for(depth, || {
-                if foreign_keys_read { table.statement_visibility(tx) } else { table.statement_visibility_deferred(tx) }
+                if foreign_keys_read || by_column { table.statement_visibility(tx) } else { table.statement_visibility_deferred(tx) }
             })
             .or_else(|| foreign_keys_read.then(|| table.visibility_for(tx)));
             // What the foreign-key work reads under: only when it has any.
@@ -34376,7 +34490,9 @@ async fn execute_with_need_inner(
 
             // Nothing after the write can fail this statement: its outcome
             // may be logged ahead of the write's sync (`mvcc::commit_ahead`).
+            // (Nor a column-only table's, whose row groups are written apart.)
             let _ahead = (depth == 0
+                && !by_column
                 && !foreign_keys_read
                 && read_for_a_constant.is_none()
                 && !returning_wanted
@@ -34386,15 +34502,16 @@ async fn execute_with_need_inner(
             .flatten();
             match crate::core::rql::declared_partitions::held_to(
                 bound,
-                table.update_rows_as_of(
+                crate::core::row::table::update_rows_routed(
+                    &table,
                     &update_plan.where_clause,
                     update_plan.query_row_fetch,
                     update_plan.updates,
                     &update_plan.expressions,
-                    None,
                     tx,
                     read_for_a_constant.or(statement_visibility),
                     (returning_wanted || !keys_after_write.is_empty()).then_some(&mut before),
+                    update_plan.written.as_ref(),
                 ),
             )
             .await
@@ -35699,6 +35816,325 @@ pub(crate) async fn execute_query_rows(
 /// How many times a locking read scans before it gives up on rows that keep
 /// changing under it ([`execute_query_rows`]).
 const MAX_LOCKING_ROUNDS: usize = 4;
+
+/// How many times a `SKIP LOCKED` reads again after another transaction took
+/// a row between its read and its lock ([`lock_columns`]).
+#[cfg(feature = "columnar")]
+const MAX_SKIPPING_ROUNDS: usize = 32;
+
+/// `SELECT … FOR UPDATE | SHARE` of column-only `table`; `None` where `sql`
+/// has no such clause.
+///
+/// No row of such a table has a key to lock it by. Its rows are locked by
+/// writing them: each one chosen becomes a row of this transaction's own,
+/// with the values it had ([`columnar::store::take_out`]). Whoever writes or
+/// locks it next meets that write, and waits for this transaction to end, as
+/// for any other. So `FOR SHARE` keeps other lockers out here too.
+///
+/// Read and locked in one savepoint: a row another transaction took between
+/// the two is waited for, and the query read again.
+///
+/// Boxed, its type hidden: it runs statements that may come here again.
+///
+/// [`columnar::store::take_out`]: crate::core::columnar::store::take_out
+#[cfg(feature = "columnar")]
+fn lock_columns(
+    sql: String,
+    table: String,
+    database: Arc<Database>,
+    tx: TxId,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<u8>>> + Send>> {
+    Box::pin(async move {
+        use crate::core::mvcc::Visibility;
+        use crate::core::rql::conflict_wait::{Pacing, Pause, Site, capture};
+        use crate::core::rql::row_lock::{LockWait, split_locking_clause};
+
+        let (plain, lock) = match split_locking_clause(&sql) {
+            Ok((plain, Some(lock))) => (plain, lock),
+            Ok((_, None)) => return None,
+            Err(e) => return Some(ddl_error(&e)),
+        };
+        let reading = match LockingRead::of(&sql, &plain, &table, &lock, &database) {
+            Ok(reading) => reading,
+            Err(e) => return Some(ddl_error(&e)),
+        };
+        if crate::core::rql::sequence::session::is_read_only()
+            && let Some(refusal) = lock.read_only_refusal(&table)
+        {
+            return Some(ddl_error(&refusal));
+        }
+        if tx == crate::core::mvcc::transaction::FROZEN_TX || tx == crate::core::mvcc::transaction::NO_TX {
+            // Its locks would be written by nobody who could end them.
+            return Some(ddl_error(&format!(
+                "0A000: {} of column-only table \"{table}\" inside another query is not supported outside a transaction block: BEGIN first",
+                lock.clause
+            )));
+        }
+        let mut pacing = Pacing::new(Site::Block);
+        let mut rounds = 0usize;
+        let lost = || ddl_error("could not serialize access due to concurrent update");
+        loop {
+            rounds += 1;
+            let own = database.transactions.begin_savepoint(tx);
+            applies_for(&database, tx, own);
+            let seen = Visibility::for_snapshot(database.transactions.snapshot(own), database.transactions.clone());
+            let (response, met) = capture(reading.round(&database, own, seen, lock.behaviour == LockWait::Skip)).await;
+            applied(&database, own);
+            let response = match response {
+                Some(done) if done.first() != Some(&3) => {
+                    database.transactions.release_savepoint(own);
+                    return Some(done);
+                }
+                other => other,
+            };
+            database.transactions.rollback_savepoint(own);
+            // (`None`: some of its rows were changed since they were read, by
+            // a transaction that has ended.)
+            let failed = response.unwrap_or_else(|| {
+                ddl_error(&format!(
+                    "could not serialize access due to concurrent update{}",
+                    crate::core::row::table::Table::<crate::core::storage_providers::file_sync::LocalStorageProvider>::CONFLICT_RETRYABLE
+                ))
+            });
+            if !is_retryable_conflict(&failed) {
+                return Some(failed);
+            }
+            let held = met.blocker.is_some_and(|by| database.transactions.unfinished(by));
+            match lock.behaviour {
+                LockWait::NoWait if held => {
+                    return Some(ddl_error(&format!(
+                        "could not obtain lock on a row of '{table}': held by another transaction"
+                    )));
+                }
+                LockWait::Skip if held && rounds < MAX_SKIPPING_ROUNDS => continue,
+                LockWait::Skip if held => return Some(lost()),
+                _ => {}
+            }
+            let waiter = database.row_locks.owner_of(tx);
+            match pacing.pause(&database, waiter, met.blocker, MAX_CONFLICT_RETRIES).await {
+                Pause::Retry => {}
+                Pause::GiveUp => return Some(strip_conflict_marker(failed)),
+                Pause::Fail(message) => return Some(ddl_error(&message)),
+            }
+        }
+    })
+}
+
+/// A locking read of one column-only table, as [`lock_columns`] runs it.
+#[cfg(feature = "columnar")]
+struct LockingRead {
+    /// The query without its clause, and after its own columns those of
+    /// `key`, which its rows are found again by.
+    select: String,
+    key: IdentifyingKey,
+    /// The decimal places the caller reads the query's own columns at.
+    scales: Option<Vec<u32>>,
+    table: String,
+}
+
+#[cfg(feature = "columnar")]
+impl LockingRead {
+    fn of(
+        sql: &str,
+        plain: &str,
+        table: &str,
+        lock: &crate::core::rql::row_lock::RowLock,
+        database: &Arc<Database>,
+    ) -> Result<LockingRead, String> {
+        use crate::core::rql::join::find_keyword;
+        use crate::core::rql::lock_set::{self, Tok};
+        let not_here = |what: &str| {
+            format!("0A000: {} of column-only table \"{table}\" is not supported in {what}: lock its rows by a query of that table alone", lock.clause)
+        };
+        if crate::core::rql::join::statement_has_join(plain) {
+            return Err(not_here("a join"));
+        }
+        // (Its other mention is to see the rows that are passed over.)
+        if lock.behaviour == crate::core::rql::row_lock::LockWait::Skip
+            && lock_set::relation_references(plain).iter().filter(|r| r.name.eq_ignore_ascii_case(table)).count() > 1
+        {
+            return Err(not_here("a query with SKIP LOCKED that names the table twice"));
+        }
+        let view = database.schema_view(table).ok_or_else(|| format!("relation '{table}' does not exist"))?;
+        let schema = view.schema();
+        // What is no row of the table's is refused in PostgreSQL's words. (A
+        // query the row parser does not read is asked below.)
+        let purpose = recognize_query_purpose(plain);
+        if let Some(Err(e)) = recognize_query_purpose(sql)
+            .map(|purpose| crate::core::rql::lexer_query::row_fetch_from_select_query(&purpose, &schema.fields))
+            && e.contains(" is not allowed with ")
+        {
+            return Err(e);
+        }
+        // The FROM of the query: not that of `IS DISTINCT FROM`.
+        let mut start = 0;
+        let from = loop {
+            let at = find_keyword(plain, "FROM", start).ok_or_else(|| not_here("this query"))?;
+            let before = plain[..at].trim_end().as_bytes();
+            if before.len() < 8 || !before[before.len() - 8..].eq_ignore_ascii_case(b"DISTINCT") {
+                break at;
+            }
+            start = at + 4;
+        };
+        let head = plain.trim_start();
+        if !crate::core::sql_scan::starts_with_keyword(head, "SELECT") {
+            return Err(not_here("this query"));
+        }
+        if crate::core::sql_scan::starts_with_keyword(head["SELECT".len()..].trim_start(), "DISTINCT") {
+            return Err(lock.not_allowed_with("DISTINCT clause"));
+        }
+        if find_keyword(&plain[..from], "OVER", 0).is_some() {
+            return Err(lock.not_allowed_with("window functions"));
+        }
+        for (word, clause) in [("GROUP", "GROUP BY clause"), ("HAVING", "HAVING clause")] {
+            if find_keyword(plain, word, from).is_some() {
+                return Err(lock.not_allowed_with(clause));
+            }
+        }
+        let key = crate::core::row::identifying_key::exact_columns_key(schema)
+            .ok_or_else(|| not_here("a query of a table without a column of a number, text, date, time or uuid type"))?;
+        let written = |name: &str| {
+            let plain = name.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+                && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                && !lock_set::reserved(&Tok::Word { text: name, quoted: false });
+            if plain { name.to_string() } else { crate::core::value_codec::double_quoted(name) }
+        };
+        let relations = lock_set::locked_relations(sql);
+        let [(_, label)] = relations.as_slice() else { return Err(not_here("a query of more than one relation")) };
+        let label = written(label);
+        // (Under names of their own, or an ORDER BY would find two of one.)
+        let more: String =
+            key.names().enumerate().map(|(n, name)| format!(", {label}.{} AS __row_{n}", written(name))).collect();
+        Ok(LockingRead {
+            select: format!("{}{more} {}", plain[..from].trim_end(), &plain[from..]),
+            scales: purpose.and_then(|purpose| query_output_scales(&purpose, database)),
+            table: schema.name.clone(),
+            key,
+        })
+    }
+
+    /// Reads the rows as `seen` sees them and makes each `own`'s, those
+    /// another transaction holds passed over when `skip`. The answer; `None`
+    /// when fewer rows were there to lock than were read.
+    async fn round(&self, database: &Arc<Database>, own: TxId, seen: crate::core::mvcc::Visibility, skip: bool) -> Option<Vec<u8>> {
+        match self.locked(database, own, seen, skip).await {
+            Ok(answer) => answer,
+            Err(e) => Some(ddl_error(&e)),
+        }
+    }
+
+    async fn locked(
+        &self,
+        database: &Arc<Database>,
+        own: TxId,
+        seen: crate::core::mvcc::Visibility,
+        skip: bool,
+    ) -> Result<Option<Vec<u8>>, String> {
+        use crate::core::rql::statement_snapshot;
+        let over = match database.relation(&self.table) {
+            Some(crate::core::database::Relation::Plain(table)) if skip => Some(table.writer_mark().clone()),
+            _ => None,
+        };
+        let reading = run_subquery_answer(&self.select, database, own, SubqueryNeed::All);
+        let (answer, scales) = statement_snapshot::under(Some(seen.clone()), statement_snapshot::passing_over(over, reading))
+            .await
+            .map_err(|e| e.strip_prefix("subquery failed: ").map(str::to_string).unwrap_or(e))?;
+        let mut rows = match answer {
+            SubqueryAnswer::Rows(rows) => rows,
+            SubqueryAnswer::Tagged(response) => {
+                // (Its rows are held apart, beside it, until they are locked.)
+                crate::core::cancel::charge(response.len() as u64).map_err(|e| e.as_str().to_string())?;
+                crate::core::row::row::vec_into_rows(&response[1..]).map_err(|e| format!("the rows to lock could not be read: {e}"))?
+            }
+        };
+        let width = self.key.fields.len();
+        let mut key = IdentifyingKey { fields: self.key.fields.clone(), scales: self.key.scales.clone(), whole_row: true };
+        let mut named = ahash::HashSet::<Vec<u8>>::default();
+        let mut conditions: Vec<String> = Vec::new();
+        for (n, row) in rows.iter_mut().enumerate() {
+            let visible = row.columns.len().checked_sub(width).ok_or_else(|| "the rows to lock came without their values".to_string())?;
+            if n == 0 && let Some(scales) = scales.as_ref().filter(|s| s.len() >= visible + width) {
+                key.scales = scales[visible..visible + width].to_vec();
+            }
+            {
+                let cells: Vec<&crate::core::row::row::Column> = row.columns[visible..].iter().collect();
+                if named.insert(key.row_key(&cells)?) {
+                    conditions.push(format!("({})", key.predicate(&cells)?));
+                }
+            }
+            row.columns.truncate(visible);
+            self.as_described(row, scales.as_deref())?;
+        }
+        drop(named);
+        if !conditions.is_empty() {
+            Box::pin(refuse_settled(database, &self.table, own)).await?;
+            let table = Box::pin(database.table_for(&self.table, owner(), TableMode::RowExclusive))
+                .await?
+                .ok_or_else(|| no_such_relation(&self.table))?;
+            // Written under the snapshot the rows were read under, so the
+            // rows found are those that were read: one changed since is a
+            // conflict. Under a later one it was only missing, and an equal
+            // row that was still there hid that.
+            let seen = seen.skipping(skip);
+            for chunk in conditions.chunks(JOIN_WRITE_BATCH) {
+                let of = format!("DELETE FROM {} WHERE {}", crate::core::rql::views::quote_ident(&self.table), chunk.join(" OR "));
+                let Some(purpose) = recognize_query_purpose(&of) else {
+                    return Err(format!("could not lock rows of \"{}\"", self.table));
+                };
+                let rows = match crate::core::rql::lexer_dr::delete_row_with_reason(&purpose, &table.schema.fields) {
+                    (Some(rows), _) => rows,
+                    (None, why) => {
+                        return Err(why.unwrap_or_else(|| format!("could not lock rows of \"{}\"", self.table)));
+                    }
+                };
+                // Each written again as it is: no column is assigned, so no
+                // check or key is asked about it.
+                let write = Box::pin(crate::core::row::table::update_rows_routed(
+                    &table,
+                    &rows.where_clause,
+                    rows.query_row_fetch,
+                    smallvec::SmallVec::new(),
+                    &[],
+                    own,
+                    Some(seen.clone()),
+                    None,
+                    rows.written.as_ref(),
+                ));
+                // Nothing for a change stream, then.
+                #[cfg(feature = "logical_replication")]
+                let locked = crate::core::cdc::unstreamed(write).await;
+                #[cfg(not(feature = "logical_replication"))]
+                let locked = write.await;
+                match locked {
+                    Ok(n) if n < chunk.len() as u64 => return Ok(None),
+                    Ok(_) => {}
+                    Err(e) => return Ok(Some(ddl_error(&e.to_string()))),
+                }
+            }
+        }
+        let mut answer = vec![2u8];
+        rows.iter().for_each(|row| row.extend_serialized(&mut answer));
+        Ok(Some(answer))
+    }
+
+    /// `row`'s decimals at the places the client was told of, where the
+    /// query was answered at others (`scales`: over a copy of the table).
+    fn as_described(&self, row: &mut crate::core::row::row::Row, scales: Option<&[u32]>) -> Result<(), String> {
+        let (Some(from), Some(to)) = (scales, self.scales.as_deref()) else { return Ok(()) };
+        for ((cell, from), to) in row.columns.iter_mut().zip(from).zip(to) {
+            if from == to || cell.column_type != crate::core::db_type::DbType::DECIMAL {
+                continue;
+            }
+            // (A cell that carries its own scale says it already.)
+            let Some((v, None)) = crate::core::value_codec::split_decimal_cell(cell.data.into_slice()) else { continue };
+            let bytes = crate::core::rql::expr::rescale_decimal(v, *from, *to).ok_or("numeric field overflow")?.to_le_bytes();
+            let mut block = crate::memory_pool::MEMORY_POOL.acquire(bytes.len());
+            block.into_slice_mut().copy_from_slice(&bytes);
+            cell.data = block;
+        }
+        Ok(())
+    }
+}
 
 /// What `lock_selected_rows` reports when a row it newly locked may have
 /// changed since the scan: the caller scans again. Never reaches a client.

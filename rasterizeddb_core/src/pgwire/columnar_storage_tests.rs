@@ -41,7 +41,7 @@ async fn a_delete_whose_rows_were_moved_meanwhile_runs_again() {
     let seen = table.visibility_for(tx);
     assert_eq!(move_now(&db, "mw").await, 3);
     for condition in ["id = 2", "id = 99"] {
-        let answer = crate::core::columnar::store::delete_where(&table, condition, None, &seen, tx).await;
+        let answer = crate::core::columnar::store::delete_where(&table, condition, None, None, &seen, tx).await;
         let error = answer.expect_err(condition).to_string();
         assert!(error.starts_with("40001: could not serialize access"), "{error}");
         assert!(error.ends_with(" [retryable]"), "{error}");
@@ -385,7 +385,7 @@ async fn a_snapshot_older_than_a_change_of_layout_is_refused() {
     assert!(refused(store::seen(&*table, &before).await));
     assert!(!refused(store::seen(&*table, &between).await));
     // A DELETE may run again under a snapshot that sees the change.
-    let error = store::delete_where(&table, "id = 1", None, &before, old).await.expect_err("an older snapshot").to_string();
+    let error = store::delete_where(&table, "id = 1", None, None, &before, old).await.expect_err("an older snapshot").to_string();
     assert!(error.starts_with("40001: ") && error.ends_with(" [retryable]"), "{error}");
     assert!(store::drop_all(&*table, &before, old).await.is_err());
 

@@ -2956,7 +2956,7 @@ async fn fire_write(
                         && crate::core::rql::join::find_keyword(head, "CONFLICT", 0).is_some())
             }
             Event::Update | Event::Delete => {
-                all.iter().all(|(t, _)| !t.row_level) && (all.is_empty() || !triggers::names_rows(schema))
+                all.iter().all(|(t, _)| !t.row_level) && (all.is_empty() || !triggers::names_rows(schema) || schema.special.is_column_only())
             }
             Event::Truncate => false,
         };

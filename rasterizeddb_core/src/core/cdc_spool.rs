@@ -37,6 +37,23 @@ pub const SEGMENT_BYTES: u64 = 64 << 20;
 /// A record larger than this is damage, not a record.
 const RECORD_LIMIT: u32 = 1 << 30;
 const VERSION: u8 = 1;
+/// What a record's body has before its changes: version, position, root.
+const BODY_HEAD: usize = 17;
+
+/// Refuses changes of `bytes` encoded that would make a larger record: a
+/// reader takes it for a torn one, and would hand over neither it nor what
+/// was committed after it.
+pub fn fits(bytes: usize) -> io::Result<()> {
+    if bytes + BODY_HEAD <= RECORD_LIMIT as usize {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "54000: the transaction's changes are {} MB as a replication slot sends them, and at most {} MB of one transaction can be: \
+         commit them in parts, or drop the slot",
+        bytes >> 20,
+        RECORD_LIMIT >> 20
+    )))
+}
 
 pub struct Spool {
     pub dir: PathBuf,
@@ -159,7 +176,7 @@ impl Spool {
         if self.retired.load(Ordering::Acquire) {
             return Ok((placed, 0));
         }
-        let mut body = Vec::with_capacity(changes.len() + 17);
+        let mut body = Vec::with_capacity(changes.len() + BODY_HEAD);
         body.push(VERSION);
         body.extend_from_slice(&lsn.to_le_bytes());
         body.extend_from_slice(&root.to_le_bytes());
@@ -586,6 +603,15 @@ mod tests {
             Change::Update { rel: r.clone(), old: vec![Some(n.into()), None], new: vec![Some(n.into()), Some("é'x".into())] },
             Change::Delete { rel: r, old: vec![Some(n.into()), Some("y".into())] },
         ]
+    }
+
+    #[test]
+    fn a_record_no_reader_would_take_is_refused() {
+        assert!(fits(0).is_ok());
+        assert!(fits(RECORD_LIMIT as usize - BODY_HEAD).is_ok());
+        for bytes in [RECORD_LIMIT as usize - BODY_HEAD + 1, 5usize << 30] {
+            assert!(fits(bytes).unwrap_err().to_string().starts_with("54000: "));
+        }
     }
 
     fn put(spool: &Spool, lsn: u64, root: u64) -> u64 {

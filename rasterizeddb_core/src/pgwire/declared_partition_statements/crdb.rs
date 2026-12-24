@@ -1270,7 +1270,8 @@ async fn has_triggers(database: &Arc<Database>, table: &str) -> bool {
 pub(crate) async fn takes_groups(database: &Arc<Database>, tx: Option<TxId>, table: &str, schema: &TableSchema) -> Result<bool, String> {
     // (A column of a domain with no check has a `CHECK (TRUE)`.)
     let checked = schema.checks.iter().any(|c| !c.is_deleted && !c.expression.trim().eq_ignore_ascii_case("TRUE"));
-    if checked || has_triggers(database, table).await {
+    let references = schema.foreign_keys.iter().any(|k| !k.is_deleted);
+    if checked || references || has_triggers(database, table).await {
         return Ok(false);
     }
     Ok(dp::parent_of(database, table, tx).await?.is_none())

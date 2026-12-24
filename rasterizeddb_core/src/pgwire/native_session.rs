@@ -1245,6 +1245,11 @@ impl NativeSession {
         if super::view_locks::named(stmt).is_some() {
             return true;
         }
+        // One of a column-only table: run in a transaction there.
+        #[cfg(feature = "columnar")]
+        if !matches!(super::view_locks::by_column(database, stmt), Ok(false)) {
+            return true;
+        }
         // The oid of a row's table, which pgwire's path writes in.
         if super::table_oids::mentioned(stmt) {
             return true;

@@ -5017,13 +5017,11 @@ impl Database {
         {
             self.require_composite_foreign_keys()?;
         }
-        // A column-only table's rows are not where a key's check, or a
-        // document's store, would look for them.
+        // A column-only table's rows are not where a unique key's check, or
+        // a document's store, would look for them.
         if create_table.special.is_column_only() {
             let what = if create_table.primary_key.is_some() || !create_table.unique_columns.is_empty() || !create_table.unique_keys.is_empty() {
                 Some("a PRIMARY KEY or UNIQUE constraint")
-            } else if !create_table.foreign_keys.is_empty() {
-                Some("a FOREIGN KEY")
             } else if !create_table.json_columns.is_empty() {
                 Some("a JSON column")
             } else {
