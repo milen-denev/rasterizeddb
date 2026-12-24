@@ -19773,23 +19773,30 @@ fn alters_column_only(database: &Arc<Database>, sql: &str) -> bool {
     leaves || (only || becomes) && !actions.iter().all(|a| plain(&a.action))
 }
 
+/// The table of `sql`, where that is an `ALTER TABLE` of more than one change
+/// that a block may hold.
+pub(crate) fn several_changes(sql: &str) -> Option<String> {
+    if !crate::core::sql_scan::starts_with_keyword(sql.trim_start(), "ALTER")
+        || crate::core::partition::reshape::restructure_verb(sql).is_some()
+    {
+        return None;
+    }
+    let actions = crate::core::rql::lexer_alter::parse_alter_table_actions_tagged(sql).ok()?;
+    if actions.iter().filter(|(_, inline)| !inline).count() < 2 {
+        return None;
+    }
+    actions.into_iter().next().map(|(first, _)| first.table_name)
+}
+
 /// Whether `sql` is an `ALTER TABLE` of more than one change that the other
 /// members of a Raft group are sent. (A column added with constraints of its
 /// own is one: what fails there takes the column back.)
 #[cfg(feature = "sharding_raft")]
 fn alters_in_steps(database: &Arc<Database>, sql: &str) -> bool {
-    if !crate::core::shard::capture::active()
-        || !crate::core::sql_scan::starts_with_keyword(sql.trim_start(), "ALTER")
-        || crate::core::partition::reshape::restructure_verb(sql).is_some()
-    {
+    if !crate::core::shard::capture::active() {
         return false;
     }
-    let Ok(actions) = crate::core::rql::lexer_alter::parse_alter_table_actions_tagged(sql) else { return false };
-    let Some((first, _)) = actions.first() else { return false };
-    if actions.iter().filter(|(_, inline)| !inline).count() < 2 {
-        return false;
-    }
-    let name = database.resolve_key(&first.table_name);
+    let name = several_changes(sql).and_then(|table| database.resolve_key(&table));
     name.is_some_and(|name| crate::core::shard::capture::sends(database.id, crate::core::mvcc::transaction::NO_TX, &name))
 }
 

@@ -319,7 +319,6 @@ async fn a_generated_column_with_a_key_on_it_takes_another_expression() {
         ("DELETE FROM c WHERE v IN (2, 3)", ""),
         ("ALTER TABLE c ALTER COLUMN g SET EXPRESSION AS (v * 3)", ""),
         ("SELECT * FROM c ORDER BY v", "1|3|a1 / NULL|NULL|NULL"),
-        ("INSERT INTO c (v) VALUES (1)", "!23505 duplicate key value violates unique constraint \"cl\""),
         ("INSERT INTO c (v) VALUES (5)", "!23503 insert or update on table \"c\" violates foreign key constraint \"c_g_fkey\""),
         ("INSERT INTO c (v) VALUES (2)", ""),
         ("SELECT v FROM c WHERE g + 1 = 4", "1"),

@@ -1178,7 +1178,9 @@ impl NativeSession {
         let stmt = crate::core::sql_scan::after_leading_comments(query.trim());
         // Certified replication: a schema change runs in a block of its own
         // (`run_alone`), so a certification it fails is undone.
-        if super::certified_ddl(stmt) {
+        // So does an `ALTER TABLE` of several changes, whose first stayed
+        // when a later one failed.
+        if super::certified_ddl(stmt) || super::several_changes(stmt).is_some() {
             return true;
         }
         // A query over columnar tables: the session path hands it to the
@@ -1567,7 +1569,10 @@ impl NativeSession {
         // As pgwire runs one (`open_implicit_block`). Its commit is
         // certified; one that fails (40001, or no leader) undoes the change,
         // which an autocommitted one left on this node alone.
-        let block = state.transaction.is_none() && super::certified_ddl(query.trim());
+        let block = state.transaction.is_none() && {
+            let stmt = crate::core::sql_scan::after_leading_comments(query.trim());
+            super::certified_ddl(stmt) || super::several_changes(stmt).is_some()
+        };
         if block {
             let opening: Answering<'_> = Box::pin(self.run_in(state, "BEGIN", alone));
             let _ = opening.await;
