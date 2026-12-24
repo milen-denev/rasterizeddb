@@ -270,6 +270,40 @@ fn type_text(text: &str) -> String {
     out
 }
 
+/// `ty`, a declared type or a list of columns with theirs ([`type_text`]),
+/// without the lengths and precisions PostgreSQL does not keep for a function:
+/// `numeric(5,1)` is `numeric`. (A `character(n)` keeps its own, which its
+/// type and its blanks are told by here.)
+fn without_lengths(ty: &str) -> String {
+    const MEASURED: [&str; 12] = [
+        "numeric", "decimal", "dec", "varchar", "varying", "bit", "varbit", "timestamp", "timestamptz", "time", "timetz", "interval",
+    ];
+    let bytes = ty.as_bytes();
+    let mut out = String::with_capacity(ty.len());
+    let (mut copied, mut i) = (0, 0);
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i = crate::core::sql_scan::quoted_end(bytes, i, b'"').max(i + 1);
+            continue;
+        }
+        if bytes[i] == b'(' {
+            let before = ty[copied..i].trim_end();
+            let word = before.rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '"').next().unwrap_or_default();
+            if MEASURED.contains(&word)
+                && let Some(close) = crate::core::sql_scan::matching_close(ty, i)
+            {
+                out.push_str(before);
+                i = close + 1;
+                copied = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&ty[copied..]);
+    out
+}
+
 /// The words a parameter may open with that are not its name.
 const ARG_MODES: &[&str] = &["in", "out", "inout", "variadic"];
 
@@ -522,6 +556,11 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
     if kind == RoutineKind::Function && return_type.is_empty() {
         return Err(("42P13", "function result type must be specified".to_string()));
     }
+    // (A JavaScript function's result is rounded to what it declares.)
+    let (arg_types, return_type) = match language == crate::core::js::LANGUAGE {
+        true => (arg_types, return_type),
+        false => (arg_types.iter().map(|ty| without_lengths(ty)).collect(), without_lengths(&return_type)),
+    };
     let routine = Routine {
         name,
         kind,
@@ -630,6 +669,9 @@ pub async fn load(database: &Arc<Database>, name: Option<&str>, tx: Option<TxId>
             // `Routine::kind_code`.
             let code = text(1);
             let attributes = code.get(1..).unwrap_or_default();
+            // Stored with their lengths up to 1.2.9.
+            let language = text(6);
+            let declared = |ty: String| if language == crate::core::js::LANGUAGE { ty } else { without_lengths(&ty) };
             Routine {
                 strict: attributes.contains('s'),
                 volatility: if attributes.contains('i') {
@@ -642,11 +684,11 @@ pub async fn load(database: &Arc<Database>, name: Option<&str>, tx: Option<TxId>
                 name: text(0),
                 kind: if code.starts_with('p') { RoutineKind::Procedure } else { RoutineKind::Function },
                 arg_names: split_joined(&text(2)),
-                arg_types: split_joined(&text(3)),
-                return_type: text(4),
+                arg_types: split_joined(&text(3)).into_iter().map(declared).collect(),
+                return_type: declared(text(4)),
                 returns_set: flag(5),
-                language: text(6),
                 body: text(7),
+                language,
                 types: std::sync::Arc::default(),
             }
         })
@@ -2743,6 +2785,26 @@ mod tests {
         let columns = f.table_columns().unwrap().unwrap();
         assert_eq!(columns, [("OrderId".to_string(), "int".to_string()), ("My  Col".to_string(), "text".to_string())]);
         assert_eq!(type_text(" DOUBLE\n  Precision "), "double precision");
+    }
+
+    #[test]
+    fn a_declared_type_keeps_no_length() {
+        for (written, kept) in [
+            ("numeric(5,1)", "numeric"),
+            ("numeric (5, 1)[]", "numeric[]"),
+            ("character varying(4)", "character varying"),
+            ("timestamp(0) with time zone", "timestamp with time zone"),
+            ("table(a numeric(5,1), \"b numeric(5,1)\" varchar(2), c int)", "table(a numeric, \"b numeric(5,1)\" varchar, c int)"),
+            ("char(3)", "char(3)"),
+            ("vector(3)", "vector(3)"),
+            ("int", "int"),
+        ] {
+            assert_eq!(without_lengths(written), kept);
+        }
+        let f = create("CREATE FUNCTION f(n numeric(5,1)) RETURNS varchar(2) LANGUAGE sql AS 'SELECT 1'");
+        assert_eq!((f.arg_types[0].as_str(), f.return_type.as_str()), ("numeric", "varchar"));
+        let f = create("CREATE FUNCTION f(n numeric(5,1)) RETURNS numeric(12,2) LANGUAGE js AS 'return n'");
+        assert_eq!((f.arg_types[0].as_str(), f.return_type.as_str()), ("numeric(5,1)", "numeric(12,2)"));
     }
 
     #[test]
