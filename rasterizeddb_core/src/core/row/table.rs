@@ -814,11 +814,23 @@ impl<S: StorageIO> Table<S> {
         self.data.as_ref().ok_or_else(|| shell_refusal(&self.schema.name))
     }
 
-    /// Refuses a read of the row files of a column-only table: its rows
-    /// are in its row groups, which only the columnar engine reads, and an
-    /// answer from the row files alone would be short of them.
+    /// Refuses a read of the row files of a column-only table alone: its
+    /// rows are in its row groups, and an answer from the row files would be
+    /// short of them. A scan reads both (`columnar::store::scan`), unless
+    /// `RDB_COLUMN_ONLY_FALLBACK_ROWS=0` leaves them to the columnar engine.
     #[inline]
     fn row_reads(&self) -> std::io::Result<()> {
+        #[cfg(feature = "columnar")]
+        if self.schema.special.is_column_only() && !crate::core::columnar::exec::fallback::scans(&self.schema.name) {
+            return Err(column_only_refusal(&self.schema.name, "this statement"));
+        }
+        Ok(())
+    }
+
+    /// Refuses what finds a row of a column-only table by its place in the
+    /// row files.
+    #[inline]
+    fn row_writes(&self) -> std::io::Result<()> {
         #[cfg(feature = "columnar")]
         if self.schema.special.is_column_only() {
             return Err(column_only_refusal(&self.schema.name, "this statement"));
@@ -826,11 +838,16 @@ impl<S: StorageIO> Table<S> {
         Ok(())
     }
 
-    /// Refuses a write that finds its rows in the row files, as
-    /// [`Self::row_reads`] refuses a read.
+    /// What a scan of a column-only table sees under `visibility`; `None` for
+    /// any other table.
+    #[cfg(feature = "columnar")]
     #[inline]
-    fn row_writes(&self) -> std::io::Result<()> {
-        self.row_reads()
+    fn column_only_scan(&self, visibility: &Visibility) -> Option<Visibility> {
+        if !self.schema.special.is_column_only() {
+            return None;
+        }
+        let passing = crate::core::rql::statement_snapshot::passed_over(&self.max_writer, visibility);
+        Some(passing.unwrap_or_else(|| visibility.clone()))
     }
 
     /// Whether this is a partitioned table's shell: schema only, no rows.
@@ -5222,7 +5239,7 @@ impl<S: StorageIO> Table<S> {
     /// Linear in the pointer file. Intended for resolving a handle, not for
     /// query execution, which goes through the filter index.
     pub async fn locate_row_by_id(&self, id: u64) -> Result<Option<(u64, RowPointer)>> {
-        self.row_reads()?;
+        self.row_writes()?;
         let d = self.data()?;
         const RECORD: usize = ROW_POINTER_RECORD_LEN;
 
@@ -6507,6 +6524,13 @@ impl<S: StorageIO> Table<S> {
         let _gate = self.compaction_gate.read().await;
         let _read = d.read_guard();
 
+        // (Boxed here and below: held inline it would be part of every
+        // read's future.)
+        #[cfg(feature = "columnar")]
+        if let Some(seen) = self.column_only_scan(&visibility) {
+            return Box::pin(crate::core::columnar::store::scan::count(self, query, schema_fields, &query_row_fetch, &seen)).await;
+        }
+
         let generation = self.cache_generation();
         let cache_generation = (cache && self.caches_queries()).then(|| cache_generation_for(&visibility, generation)).flatten();
         let base_candidates = self.candidates_unless_cached(d, query, None, cache_generation, false).await;
@@ -6611,6 +6635,21 @@ impl<S: StorageIO> Table<S> {
         // not hand out an extent while a pointer into it is still in play.
         let _gate = self.compaction_gate.read().await;
         let _read = d.read_guard();
+
+        #[cfg(feature = "columnar")]
+        if let Some(seen) = self.column_only_scan(&visibility) {
+            return Box::pin(crate::core::columnar::store::scan::rows(
+                self,
+                query,
+                schema_fields,
+                query_row_fetch,
+                requested_row_fetch,
+                limit,
+                order_by,
+                &seen,
+            ))
+            .await;
+        }
 
         // Read before the scan, so a mutation that commits while it runs leaves
         // this query's cache entry stamped with a generation nobody will match.
@@ -6861,6 +6900,10 @@ impl<S: StorageIO> Table<S> {
     ) -> Result<Option<Vec<u8>>> {
         self.row_reads()?;
         let d = self.data()?;
+        #[cfg(feature = "columnar")]
+        if self.schema.special.is_column_only() {
+            return Ok(None);
+        }
         let _gate = self.compaction_gate.read().await;
         let _read = d.read_guard();
         let Some(by_keys) = self.join_key_candidates(d, key_column, keys).await else {
@@ -7072,6 +7115,20 @@ impl<S: StorageIO> Table<S> {
         // real. Still read before the scan, so an entry this query stamps is
         // retired by a mutation that lands while it runs.
         let visibility = visibility.unwrap_or_else(|| self.read_visibility_for(reader));
+        #[cfg(feature = "columnar")]
+        if let Some(seen) = self.column_only_scan(&visibility) {
+            return Box::pin(crate::core::columnar::store::scan::bytes(
+                self,
+                query,
+                schema_fields,
+                query_row_fetch,
+                requested_row_fetch,
+                limit,
+                order_by,
+                &seen,
+            ))
+            .await;
+        }
         let generation = self.cache_generation();
         let cache_generation = cache_generation_for(&visibility, generation).filter(|_| cache && self.caches_queries());
 
@@ -7540,6 +7597,11 @@ impl<S: StorageIO> Table<S> {
         // The snapshot first, then the generation: see
         // `query_row_bytes_reporting`, whose cache rule this shares.
         let visibility = visibility.unwrap_or_else(|| self.read_visibility_for(reader));
+        #[cfg(feature = "columnar")]
+        if let Some(seen) = self.column_only_scan(&visibility) {
+            let scan = crate::core::columnar::store::scan::cells(self, query, schema_fields, query_row_fetch, layout, &seen);
+            return Box::pin(scan).await;
+        }
         let generation = self.cache_generation();
         let cache_generation = cache_generation_for(&visibility, generation).filter(|_| cache && self.caches_queries());
 

@@ -1407,8 +1407,9 @@ async fn a_with_item_named_like_its_own_table_reads_the_table() {
 }
 
 /// What the columnar engine does not run on a column-only table is run by
-/// the row executor over a copy of the columns it reads: the row table's
-/// answers and errors, and over the row limit the refusal.
+/// the row executor over a copy of the columns it reads, or, where the table
+/// has more rows than are copied, over the table itself: the row table's
+/// answers and errors.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_statement_the_engine_declines_on_a_column_only_table_runs_over_a_copy() {
     let db = crate::replication::test_support::in_memory_database().await;
@@ -1462,11 +1463,11 @@ async fn a_statement_the_engine_declines_on_a_column_only_table_runs_over_a_copy
     // PostgreSQL's own error, not the engine's refusal.
     let e = failed(&db, &mut s, "SELECT count(*) FROM fc WHERE message = 5").await;
     assert!(!e.contains("column-only"), "{e}");
-    // Over the limit: refused, saying why.
-    crate::core::columnar::exec::fallback::set_most_rows(100);
-    let e = failed(&db, &mut s, "SELECT x.name, (SELECT count(*) FROM fc g WHERE g.tenant_id = x.tenant_id) FROM ften x").await;
-    assert!(e.contains("RDB_COLUMN_ONLY_FALLBACK_ROWS"), "{e}");
-    crate::core::columnar::exec::fallback::set_most_rows(5_000_000);
+    // Too large to be copied: scanned.
+    crate::core::columnar::exec::fallback::scanned_for_tests().lock().unwrap().insert("fc".into());
+    alike(&db, &mut s, "fr", &["fc"], &own).await;
+    alike(&db, &mut s, "fr", &["fc"], &queries).await;
+    crate::core::columnar::exec::fallback::scanned_for_tests().lock().unwrap().remove("fc");
     assert!(crate::core::columnar::exec::DECLINED.load(std::sync::atomic::Ordering::Relaxed) > before);
 }
 

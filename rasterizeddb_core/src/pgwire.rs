@@ -174,6 +174,8 @@ mod columnar_marks_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_update_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+mod columnar_scan_tests;
+#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_storage_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_alter_tests;
@@ -15538,7 +15540,13 @@ where
                     answer = Some(Err(at_a_row.take().unwrap_or(too_big)));
                     stmt
                 }
-                None => stmt,
+                // No copy: the row executor scans the table itself.
+                None => {
+                    if crate::core::columnar::exec::fallback::most_rows() != 0 {
+                        answer = None;
+                    }
+                    stmt
+                }
             }
         }
         None => stmt,

@@ -1265,72 +1265,12 @@ async fn run_subquery_answer(
         || crate::core::rql::set_branches::may_be_one(sql)
     {
         if let Some(materialized) = Box::pin(crate::core::rql::cte::materialize_derived(sql, database, tx)).await? {
-            let result = run_over_columns(&materialized.rewritten, database, tx, need).await;
+            let result = run_subquery_scaled_boxed(&materialized.rewritten, database, tx, need).await;
             crate::core::rql::cte::drop_temps(database, &materialized.temps, tx).await;
             return result;
         }
     }
-    run_over_columns(sql, database, tx, need).await
-}
-
-/// [`run_subquery_scaled_boxed`], and, where the query reads a column-only
-/// table in a way the columnar engine does not compute, once more over a
-/// copy of the columns it reads, as a client's own query is
-/// (`columnar::exec::fallback`): a joined write whose source is a derived
-/// table is one.
-async fn run_over_columns(
-    sql: &str,
-    database: &Arc<Database>,
-    tx: TxId,
-    need: SubqueryNeed,
-) -> Result<(SubqueryAnswer, Option<Vec<u32>>), String> {
-    let answer = run_subquery_scaled_boxed(sql, database, tx, need).await;
-    #[cfg(feature = "columnar")]
-    {
-        let refused = match &answer {
-            Err(e)
-                if e.contains(crate::core::columnar::exec::fallback::REFUSAL)
-                    || e.contains("0A000: this statement is not supported on column-only table") =>
-            {
-                Some(e.clone())
-            }
-            _ => None,
-        };
-        if let Some(refused) = refused
-            && let Some(copied) = over_copies(sql, &refused, database, tx, need).await
-        {
-            return copied;
-        }
-    }
-    answer
-}
-
-/// The query as [`run_over_columns`] runs it the second time; `None` when it
-/// is not one copies help. Boxed, its type hidden: it runs a statement that
-/// may come here again.
-#[cfg(feature = "columnar")]
-#[allow(clippy::type_complexity)]
-fn over_copies<'a>(
-    sql: &'a str,
-    refused: &'a str,
-    database: &'a Arc<Database>,
-    tx: TxId,
-    need: SubqueryNeed,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Result<(SubqueryAnswer, Option<Vec<u32>>), String>>> + Send + 'a>> {
-    Box::pin(async move {
-        let why = refused.rsplit_once("does not run it (").map_or("it does not read it", |(_, w)| w.trim_end_matches(')'));
-        let text = match crate::core::columnar::exec::fallback::rewritten(database, sql, why).await? {
-            Ok(text) => text,
-            Err(e) => return Some(Err(e)),
-        };
-        let made = match crate::core::rql::cte::materialize(&text, database, tx).await {
-            Ok(made) => made?,
-            Err(e) => return Some(Err(e)),
-        };
-        let answer = run_subquery_scaled_boxed(&made.rewritten, database, tx, need).await;
-        crate::core::rql::cte::drop_temps(database, &made.temps, tx).await;
-        Some(answer)
-    })
+    run_subquery_scaled_boxed(sql, database, tx, need).await
 }
 
 /// [`run_subquery_scaled_body`], boxed and of an erased type: a statement
@@ -1357,6 +1297,13 @@ async fn columnar_or_respelled(sql: &str, database: &Arc<Database>, tx: TxId) ->
         let scales = recognize_query_purpose(sql).and_then(|purpose| query_output_scales(&purpose, database));
         return match Box::pin(crate::core::columnar::exec::try_run(database, sql, tx, scales)).await {
             Some(Ok(rows)) => (Some(rows), None),
+            // Not run by the engine: the row executor scans the table.
+            Some(Err(e))
+                if e.starts_with(crate::core::columnar::exec::fallback::REFUSAL)
+                    && crate::core::columnar::exec::fallback::most_rows() != 0 =>
+            {
+                (None, crate::core::rql::more_syntax::rewrite(sql))
+            }
             Some(Err(e)) => (Some(ddl_error(&e)), None),
             None => (None, crate::core::rql::more_syntax::rewrite(sql)),
         };
@@ -33485,6 +33432,11 @@ async fn execute_with_need_inner(
                 if crate::core::row::late_error::watched()
                     && crate::pgwire::sqlstate_for(&e).starts_with("22")
                     && !database.schema_view(&data.table_name).is_some_and(|v| v.schema().special.is_column_only()) => {}
+            // Not run by the engine: the row executor scans the table below
+            // (`columnar::store::scan`).
+            Err(e)
+                if e.starts_with(crate::core::columnar::exec::fallback::REFUSAL)
+                    && crate::core::columnar::exec::fallback::scans(&data.table_name) => {}
             Err(e) => return ddl_error(&e),
         }
     }

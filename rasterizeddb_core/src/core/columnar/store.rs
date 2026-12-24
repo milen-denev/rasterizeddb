@@ -51,6 +51,7 @@ use crate::core::storage_providers::traits::StorageIO;
 use crate::core::torn_tail::{sidecar_name, SidecarWrites};
 
 pub mod rewrite;
+pub(crate) mod scan;
 pub mod stored;
 
 pub use rewrite::reclaim_soon;
@@ -769,6 +770,8 @@ pub async fn view<S: StorageIO>(
     };
     let tail = slots.saturating_sub(frozen);
     let most = if columnar { LOOSE_MOST } else { ROWS_MOST };
+    #[cfg(test)]
+    let most = scan::for_tests::loose_most(&table.schema.name).unwrap_or(most);
     // (A column-only table's slots are mostly those of rows moved out of
     // them: the rows this snapshot sees are counted below.)
     let only = table.schema.special.is_column_only();
@@ -809,14 +812,10 @@ pub async fn view<S: StorageIO>(
         let n = (slots - at).min(16 << 10);
         seen.extend(pointers(table, at, n as usize).await?.into_iter().filter(|p| visibility.visible(p.deleted, p.xmin, p.xmax)));
         at += n;
-    }
-    if only && seen.len() as u64 > most {
-        // No other executor reads it.
-        return Err(io::Error::other(format!(
-            "{} rows of column-only table \"{}\" wait in its row files, more than a query reads; they are being moved into its row groups",
-            seen.len(),
-            table.schema.name
-        )));
+        // The row executor's, which scans them where they are ([`scan`]).
+        if only && seen.len() as u64 > most {
+            return Ok(None);
+        }
     }
     let mut loose = Vec::new();
     let io_rows = table.io_rows()?.clone();
