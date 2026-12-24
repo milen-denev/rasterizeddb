@@ -987,7 +987,7 @@ fn creates_schema_object(stmt: &str) -> bool {
     }
     matches!(
         rest.first().map(String::as_str),
-        Some("TABLE" | "VIEW" | "SEQUENCE" | "FUNCTION" | "PROCEDURE" | "TYPE" | "DOMAIN" | "VAULT" | "AGGREGATE")
+        Some("TABLE" | "VIEW" | "SEQUENCE" | "FUNCTION" | "PROCEDURE" | "TYPE" | "DOMAIN" | "VAULT" | "AGGREGATE" | "COLLATION")
     )
 }
 

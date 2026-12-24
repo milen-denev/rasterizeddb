@@ -3897,6 +3897,22 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     V::N,
                 ]
             })
+            .chain(model.types.collations.iter().map(|c| {
+                vec![
+                    V::I(crate::core::rql::user_types::oid_of(&format!("collation {}", c.name))),
+                    t(&c.name),
+                    V::I(NS_PUBLIC),
+                    V::I(BOOTSTRAP_ROLE),
+                    t(c.provider),
+                    V::B(c.strength.is_binary()),
+                    V::I(-1),
+                    V::N,
+                    V::N,
+                    t(&c.locale),
+                    V::N,
+                    V::N,
+                ]
+            }))
             .collect(),
         "pg_tablespace" => vec![
             vec![V::I(1663), t("pg_default"), V::I(BOOTSTRAP_ROLE), V::N, V::N],
@@ -4397,6 +4413,7 @@ mod tests {
                     checks: vec![("email_check".to_string(), "VALUE LIKE '%@%'".to_string())],
                     not_valid: Vec::new(),
                 }],
+                collations: Vec::new(),
             },
             procs: vec![ProcRow {
                 oid: routine_oid("add_vat", &["numeric".to_string()]),

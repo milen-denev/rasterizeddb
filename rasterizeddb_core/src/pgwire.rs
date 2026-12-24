@@ -7937,6 +7937,11 @@ async fn describe_query_text(
     if let Some(text) = set_config::described(stmt) {
         return Box::pin(describe_query(database, &text)).await;
     }
+    let with_collations = match crate::core::rql::collations::may_use_one(database, stmt) {
+        true => Box::pin(crate::core::rql::collations::described(database, stmt)).await,
+        false => None,
+    };
+    let stmt = with_collations.as_deref().unwrap_or(stmt);
     // `SUMMARIZE t`, `SHOW PARTITIONS FROM t`: the queries that run.
     if let Some(Ok(text)) = crate::core::rql::analytics::as_query(database, stmt) {
         return Box::pin(describe_query(database, &text)).await;
@@ -10720,6 +10725,15 @@ where
             Err((code, message)) => return fail_statement(state, stream, code, &message).await,
         }
     };
+    // A client's own collations, by the engine's names (`rql::collations`).
+    let with_collations = match !state.system_catalog && crate::core::rql::collations::may_use_one(database, stmt) {
+        false => None,
+        true => match Box::pin(crate::core::rql::collations::rewrite(database, stmt, state.current_tx())).await {
+            Ok(text) => text,
+            Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+        },
+    };
+    let stmt = with_collations.as_deref().unwrap_or(stmt);
     // `CREATE ANALYTICS TABLE` is the CREATE TABLE it stands for from here
     // on (`rql::analytics`).
     let expanded;
@@ -14347,6 +14361,9 @@ where
     }
     if let Some(parsed) = crate::core::rql::domains::parse_domain_statement(stmt) {
         return Box::pin(type_statements::handle_domain_statement(database, state, stream, parsed)).await;
+    }
+    if let Some(parsed) = crate::core::rql::collations::parse(stmt) {
+        return Box::pin(type_statements::handle_collation_statement(database, state, stream, parsed)).await;
     }
     if let Some(parsed) = crate::core::rql::functions::parse_routine_statement(stmt) {
         return routine_statements::handle_routine_statement(database, state, stream, parsed).await;

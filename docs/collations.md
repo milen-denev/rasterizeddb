@@ -26,6 +26,21 @@ SELECT id FROM people WHERE place = 'cafe';    -- finds 'Café'
 
 A value is returned as it was written; only comparisons change.
 
+## Collations of your own
+
+`CREATE COLLATION [IF NOT EXISTS] name (provider = …, locale = …,
+deterministic = …)`, `CREATE COLLATION name FROM other` and `DROP COLLATION
+[IF EXISTS] name` give one of the collations here a name of your own, listed in
+`pg_collation`. A deterministic one of any locale is the engine's byte order. A
+nondeterministic one is taken when its ICU locale has `ks-level2` (`rdb_ci`) or
+`ks-level1` (`rdb_ci_ai`) and no other setting; anything else, and `rules`, is
+refused (0A000).
+
+A column made with it is recorded as of `rdb_ci` or `rdb_ci_ai`. So `DROP
+COLLATION` is not refused while a column uses it, and changes no column, also
+with `CASCADE`. `ALTER COLLATION` is not supported, and `pg_dump` writes none
+of them.
+
 ## What follows the collation
 
 - `=`, `<>`, `<`, `<=`, `>`, `>=`, `IN (…)`, `IN (SELECT …)`, `BETWEEN`,

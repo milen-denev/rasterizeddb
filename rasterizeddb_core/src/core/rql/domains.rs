@@ -224,7 +224,7 @@ fn after_word<'a>(text: &'a str, word: &str) -> &'a str {
 }
 
 /// A name at the front of `text` (`d`, `"D"`, `public.d`), folded, and the rest.
-fn name_at(text: &str) -> Option<(String, &str)> {
+pub(crate) fn name_at(text: &str) -> Option<(String, &str)> {
     let t = text.trim_start();
     let bytes = t.as_bytes();
     let mut end = if bytes.first() == Some(&b'"') {

@@ -26,6 +26,7 @@ pub(super) const JAVASCRIPT: i64 = 13_001;
 pub(crate) struct UserTypes {
     pub enums: Vec<EnumType>,
     pub domains: Vec<Domain>,
+    pub collations: Vec<crate::core::rql::collations::Collation>,
 }
 
 /// A type as `information_schema` spells it out (`columns`, `domains`,
@@ -77,6 +78,7 @@ impl UserTypes {
         UserTypes {
             enums: Box::pin(user_types::load(database, None, tx)).await.unwrap_or_default(),
             domains: Box::pin(domains::load(database, None, tx)).await.unwrap_or_default(),
+            collations: Box::pin(crate::core::rql::collations::load(database, None, tx)).await.unwrap_or_default(),
         }
     }
 

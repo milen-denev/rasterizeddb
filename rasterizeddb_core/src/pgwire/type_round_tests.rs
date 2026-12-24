@@ -890,3 +890,37 @@ async fn a_column_kept_by_columns_alone_becomes_one_of_an_enum() {
     ])
     .await;
 }
+
+/// A client's own collation, by its name: it was refused. A column made with
+/// one keeps its order when the name is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_collation_is_made_used_and_dropped() {
+    let storages: Vec<&str> = storages().into_iter().filter(|using| !using.contains("column")).collect();
+    once_in(&storages, &[], &[
+        ("CREATE COLLATION cc (provider = icu, locale = 'und-u-ks-level2', deterministic = false)", ""),
+        ("CREATE COLLATION cc (provider = icu, locale = 'und')", "!42710 collation \"cc\" already exists"),
+        ("CREATE COLLATION IF NOT EXISTS cc (provider = icu, locale = 'und')", ""),
+        ("CREATE COLLATION IF NOT EXISTS public.\"Any\" FROM cc", ""),
+        ("CREATE COLLATION german (provider = icu, locale = 'de-DE')", ""),
+        ("CREATE COLLATION french FROM \"C\"", ""),
+        ("CREATE COLLATION c4 (LC_COLLATE = 'C', LC_CTYPE = 'C')", ""),
+        ("CREATE COLLATION c5 (provider = icu)", "!42P17 parameter \"locale\" must be specified"),
+        ("CREATE COLLATION c5 (provider = nope, locale = 'C')", "!42P17 unrecognized collation provider: nope"),
+        ("CREATE COLLATION c5 (nope = 1)", "!42601 collation attribute \"nope\" not recognized"),
+        ("CREATE COLLATION c5 (locale = 'C', locale = 'C')", "!42601 conflicting or redundant options"),
+        ("CREATE COLLATION c5 FROM nope", "!42704 collation \"nope\" for encoding \"UTF8\" does not exist"),
+        ("CREATE COLLATION c5 (locale = 'C', deterministic = false)", "!0A000 nondeterministic collations not supported with this provider"),
+        ("CREATE TABLE ctt (id int, s text COLLATE cc){u}", ""),
+        ("INSERT INTO ctt VALUES (1, 'Bob'), (2, 'bob'), (3, 'al')", ""),
+        ("SELECT id FROM ctt WHERE s = 'BOB' ORDER BY id", "1 / 2"),
+        ("SELECT 'a' COLLATE german = 'A'", "f"),
+        ("SELECT collname, collisdeterministic FROM pg_collation WHERE collname IN ('cc', 'german') ORDER BY 1", "cc|f / german|t"),
+        ("DROP COLLATION nope", "!42704 collation \"nope\" for encoding \"UTF8\" does not exist"),
+        ("DROP COLLATION IF EXISTS nope, french", ""),
+        ("DROP COLLATION german, \"Any\", c4", ""),
+        ("SELECT 'a' COLLATE german = 'A'", "!42704 collation \"german\" for encoding \"UTF8\" does not exist"),
+        ("DROP COLLATION cc CASCADE", ""),
+        ("SELECT id FROM ctt WHERE s = 'BOB' ORDER BY id", "1 / 2"),
+    ])
+    .await;
+}

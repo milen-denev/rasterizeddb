@@ -77,6 +77,7 @@ pub(crate) mod outer_columns;
 pub(crate) mod table_column_lists;
 pub(crate) mod reg_casts;
 pub(crate) mod domains;
+pub(crate) mod collations;
 pub mod user_types;
 pub mod truncate;
 pub(crate) mod case_marks;

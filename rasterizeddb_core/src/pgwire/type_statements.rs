@@ -951,3 +951,97 @@ async fn alter_domain(
     }
     Ok(Ok(()))
 }
+
+/// `CREATE COLLATION`, `DROP COLLATION` (`core::rql::collations`). The role
+/// that makes one owns it, and it alone or a superuser drops it.
+pub(super) async fn handle_collation_statement<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    parsed: Result<crate::core::rql::collations::CollationStatement, user_types::Refusal>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let done = match parsed {
+        Ok(statement) => run_collation_statement(database, state, statement).await,
+        Err(refusal) => Err(refusal),
+    };
+    match done {
+        Ok(tag) => send_command_complete(stream, tag).await,
+        Err((code, message)) => fail_statement(state, stream, code, &message).await,
+    }
+}
+
+async fn run_collation_statement(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    statement: crate::core::rql::collations::CollationStatement,
+) -> Result<&'static str, user_types::Refusal> {
+    use crate::core::rql::collations::{self, Collation, CollationStatement};
+    use crate::core::rql::privileges;
+    let verb = if matches!(statement, CollationStatement::Drop { .. }) { "DROP COLLATION" } else { "CREATE COLLATION" };
+    if read_only(state) {
+        return Err(("25006", read_only_message(verb)));
+    }
+    if let Some(t) = state.transaction.as_mut() {
+        t.queried = true;
+    }
+    collations::ensure_loaded(database).await;
+    let tx = state.current_tx();
+    let failed = |e: String| (sqlstate_for(&e), e);
+    let key = |name: &str| format!("@collation:{name}");
+    let made = match statement {
+        CollationStatement::Create { collation, if_not_exists } => (collation, if_not_exists),
+        CollationStatement::Copy { name, from, if_not_exists } => {
+            let from = collations::named(database, &from, tx).await?;
+            (Collation { name, ..from }, if_not_exists)
+        }
+        CollationStatement::Drop { names, if_exists } => {
+            let mut going = Vec::new();
+            for name in names {
+                let found = collations::load(database, Some(std::slice::from_ref(&name)), tx).await.map_err(failed)?;
+                match found.is_empty() {
+                    false => going.push(name),
+                    true if if_exists => {
+                        crate::core::notice::push("NOTICE", "00000", format!("collation \"{name}\" does not exist, skipping"));
+                    }
+                    true => return Err(("42704", format!("collation \"{name}\" for encoding \"UTF8\" does not exist"))),
+                }
+            }
+            if state.role_rights() && !state.principal.may_administer() {
+                let rows = privileges::load_shared(database, tx)
+                    .await
+                    .map_err(|e| privileges::unreadable("privilege", &e.to_string()))?;
+                let mine = |name: &String| privileges::owner_of(&rows, &key(name)).is_some_and(|owner| owner == state.principal.name);
+                if let Some(name) = going.iter().find(|name| !mine(name)) {
+                    return Err(("42501", format!("must be owner of collation {name}")));
+                }
+            }
+            for name in going {
+                collations::remove(database, &name, tx).await.map_err(failed)?;
+                let filter = format!("relation = {}", crate::auth::quote(&key(&name)));
+                privileges::delete_where(database, &filter, tx).await.map_err(failed)?;
+            }
+            return Ok(verb);
+        }
+    };
+    let (collation, if_not_exists) = made;
+    if collations::exists(database, &collation.name, tx).await? {
+        if !if_not_exists {
+            return Err(("42710", format!("collation \"{}\" already exists", collation.name)));
+        }
+        crate::core::notice::push("NOTICE", "42710", format!("collation \"{}\" already exists, skipping", collation.name));
+        return Ok(verb);
+    }
+    collations::store(database, &collation, tx).await.map_err(failed)?;
+    let owner = privileges::AclRow {
+        relation: key(&collation.name),
+        grantee: state.principal.name.clone(),
+        privilege: "OWNER".to_string(),
+        grantor: state.principal.name.clone(),
+        grantable: false,
+    };
+    privileges::put(database, &owner, tx).await.map_err(failed)?;
+    Ok(verb)
+}

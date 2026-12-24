@@ -1594,6 +1594,8 @@ pub struct Database {
     pub(crate) types: crate::core::rql::user_types::TypeRegistry,
     /// The domains' names (`rql::domains`).
     pub(crate) domains: crate::core::rql::user_types::TypeRegistry,
+    /// The names of the collations clients made (`rql::collations`).
+    pub(crate) collations: crate::core::rql::user_types::TypeRegistry,
     /// The names of the routines this database may hold (`rql::functions`).
     pub(crate) functions: crate::core::rql::functions::FunctionRegistry,
     /// The tables that may have triggers (`rql::triggers`).
@@ -2297,6 +2299,7 @@ impl Database {
             declared_partitions: Default::default(),
             types: crate::core::rql::user_types::TypeRegistry::default(),
             domains: crate::core::rql::user_types::TypeRegistry::default(),
+            collations: crate::core::rql::user_types::TypeRegistry::default(),
             functions: crate::core::rql::functions::FunctionRegistry::default(),
             triggers: crate::core::rql::triggers::TriggerRegistry::default(),
             id,
@@ -8867,6 +8870,11 @@ async fn run_native_query_body(query: &str, database: Arc<Database>) -> Vec<u8> 
     if let Some((_, message)) = crate::core::rql::wire_types::refusal(&database, query, &|_| None) {
         return error_response(&message);
     }
+    let with_collations = match crate::core::rql::collations::rewrite(&database, query, None).await {
+        Ok(text) => text,
+        Err((_, message)) => return error_response(&message),
+    };
+    let query = with_collations.as_deref().unwrap_or(query);
     let rewritten = match crate::pgwire::rewrite_statement_text(&database, query) {
         Ok(text) => text,
         Err((_, message)) => return error_response(&message),
@@ -8876,6 +8884,7 @@ async fn run_native_query_body(query: &str, database: Arc<Database>) -> Vec<u8> 
     // statements are a session's, which this request has none of.
     if crate::core::rql::user_types::parse_type_statement(stmt).is_some()
         || crate::core::rql::domains::parse_domain_statement(stmt).is_some()
+        || crate::core::rql::collations::parse(stmt).is_some()
     {
         return error_response(
             "a type statement needs a session: send it over a native connection of its own, or over the PostgreSQL \
