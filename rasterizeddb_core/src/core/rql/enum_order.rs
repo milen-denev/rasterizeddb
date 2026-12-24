@@ -97,6 +97,8 @@ struct Output {
     window: bool,
     /// The value is folded to a position (`max(m)`).
     fold: bool,
+    /// Its name is a cast's type ([`Prim::cast`]).
+    cast: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -141,6 +143,9 @@ struct Prim {
     /// Written as another call, which does not give its name.
     renamed: bool,
     name: Option<String>,
+    /// The type of the catalogues it is cast to, whose name it has where
+    /// what is cast has none (`1::oid`).
+    cast: Option<&'static str>,
     window: bool,
     /// `any`, `all` or `some` over a query: that query's only output.
     quantified: Option<Output>,
@@ -164,6 +169,7 @@ impl Prim {
             foreign: false,
             renamed: false,
             name: None,
+            cast: None,
             window: false,
             quantified: None,
             array: None,
@@ -266,14 +272,16 @@ pub(crate) fn types_in(sql: &str, defs: &[EnumType], table: &dyn Fn(&str) -> Opt
 }
 
 /// The columns the query `sql` puts out, each of the type `wire_types` finds
-/// for it, and whether a `*` is among its items. `None` when not all are known.
-pub(crate) fn wire_columns(sql: &str, table: &dyn Fn(&str) -> Option<Columns>) -> Option<(Columns, bool)> {
+/// for it, whether a `*` is among its items, and the names casts give. `None`
+/// when not all are known.
+pub(crate) fn wire_columns(sql: &str, table: &dyn Fn(&str) -> Option<Columns>) -> Option<(Columns, bool, Vec<Option<&'static str>>)> {
     let mut pass = Pass::new(sql, &[], table)?;
     pass.domains = true;
     pass.wire = true;
     let (lo, hi) = pass.body()?;
     let outputs = pass.statement(lo, hi, &Scope { rels: &[], outer: None, ctes: &[] }).ok()?;
-    Some((outputs.columns()?, outputs.starred))
+    let casts = outputs.list.iter().map(|o| o.cast).collect();
+    Some((outputs.columns()?, outputs.starred, casts))
 }
 
 /// What PostgreSQL refuses `sql` for: an operator or an aggregate it has not
@@ -745,7 +753,7 @@ impl<'a> Pass<'a> {
                     self.finish(items);
                     if first {
                         let name = Some(format!("column{}", n + 1));
-                        outputs.list.push(Output { name, ty, source: Source::Unknown, window: false, fold: false });
+                        outputs.list.push(Output { name, ty, source: Source::Unknown, window: false, fold: false, cast: None });
                     } else if let Some(output) = outputs.list.get_mut(n) {
                         output.ty = self.either(output.ty, ty);
                     }
@@ -1450,7 +1458,8 @@ impl<'a> Pass<'a> {
                 // The label is read out of an array now, and named by that.
                 self.edits.push(Edit::After(p.span.end, format!(" AS {}", quote_ident(name).trim_matches('"'))));
             }
-            outputs.list.push(Output { name: alias.or(name), ty, source: Source::Expr(a, end), window, fold });
+            let cast = one.as_ref().filter(|_| alias.is_none()).and_then(|p| p.cast);
+            outputs.list.push(Output { name: alias.or(name), ty, source: Source::Expr(a, end), window, fold, cast });
         }
         Ok(outputs)
     }
@@ -1589,12 +1598,14 @@ impl<'a> Pass<'a> {
                     if let [only] = outputs.list.as_slice() {
                         prim.ty = only.ty.map(wire_types::settled);
                         prim.name = only.name.clone();
+                        prim.cast = only.cast;
                     }
                 } else {
                     let items = self.items(i + 1, c, scope)?;
                     if let Some(inner) = single(&items) {
                         prim.ty = inner.ty;
                         prim.name = inner.name.clone();
+                        prim.cast = inner.cast;
                         prim.window = inner.window;
                         prim.kind = inner.kind.clone();
                         prim.foreign = inner.foreign;
@@ -1780,6 +1791,8 @@ impl<'a> Pass<'a> {
         if let Some(inner) = single(&items) {
             prim.kind = cast_kind(&inner.kind, ty);
             prim.name = inner.name.clone();
+            prim.cast = self.cast_name(inner, ty);
+            self.is_an_oid(inner, ty)?;
             if ty.is_some_and(is_array) {
                 prim.elements = inner.elements.clone();
                 prim.elements_end = 0;
@@ -1789,6 +1802,26 @@ impl<'a> Pass<'a> {
         prim.ty = ty;
         self.finish(items);
         Ok((prim, c + 1))
+    }
+
+    /// The name a cast of `prim` to `ty` gives, when that is a type of the
+    /// catalogues: only what has no name of its own takes one of a cast.
+    fn cast_name(&self, prim: &Prim, ty: Option<usize>) -> Option<&'static str> {
+        let unnamed = prim.name.as_deref().is_none_or(|name| name == "case");
+        ty.filter(|_| self.wire && unnamed).and_then(wire_types::cast_name)
+    }
+
+    /// Refuses a constant cast to `oid`, the type `ty`, that is none.
+    fn is_an_oid(&self, prim: &Prim, ty: Option<usize>) -> Read<()> {
+        if !self.checks || !ty.is_some_and(wire_types::is_oid) {
+            return Ok(());
+        }
+        let refusal = match &prim.kind {
+            Kind::Literal(text) if prim.ty == Some(wire_types::UNKNOWN) => wire_types::no_oid(text, true),
+            Kind::Other if prim.ty.is_some() => wire_types::no_oid(&self.sql[prim.span.clone()], false),
+            _ => None,
+        };
+        refusal.map_or(Ok(()), |refusal| Err(Stop::Refused(refusal)))
     }
 
     /// The type named at `i`, when it is an enum, and what follows it.
@@ -1811,6 +1844,9 @@ impl<'a> Pass<'a> {
             i = self.close[i] + 1;
         }
         if (name == "timestamp" || name == "time") && i + 2 < hi + 1 && (self.is(i, "with") || self.is(i, "without")) && self.is(i + 1, "time") {
+            if self.wire && self.is(i, "with") {
+                name.push_str("tz");
+            }
             i += 3;
         }
         let mut array = false;
@@ -1831,6 +1867,8 @@ impl<'a> Pass<'a> {
             if self.punct(i, ':') && self.punct(i + 1, ':') {
                 let (ty, next) = self.type_name(i + 2, hi);
                 self.as_label(&mut prim);
+                self.is_an_oid(&prim, ty)?;
+                prim.cast = self.cast_name(&prim, ty);
                 prim = Prim { kind: cast_kind(&prim.kind, ty), ty, done: false, fold: false, renamed: false, foreign: ty.is_none(), ..prim };
                 i = next;
             } else if self.punct(i, '[') {
@@ -2572,7 +2610,7 @@ fn outputs_of(rels: &[Rel]) -> Outputs {
                 Some(rel) => Source::Column(format!("{}.{}", quote_ident(rel), quote_ident(name))),
                 None => Source::Column(quote_ident(name)),
             };
-            outputs.list.push(Output { name: Some(name.clone()), ty: *ty, source, window: false, fold: false });
+            outputs.list.push(Output { name: Some(name.clone()), ty: *ty, source, window: false, fold: false, cast: None });
         }
     }
     outputs

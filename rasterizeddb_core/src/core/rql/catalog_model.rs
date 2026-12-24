@@ -1151,6 +1151,9 @@ fn column_type(field: &SchemaField, schema: &TableSchema) -> (i64, i64, i64) {
     if crate::core::rql::json_map::shadow_for(&field.name, &schema.json_columns).is_some() {
         return (3802, -1, -1);
     }
+    if let Some(oid) = crate::core::rql::type_modifier::catalogue_type_of(field) {
+        return (i64::from(oid), -1, if oid == 26 { 4 } else { 64 });
+    }
     let ty = field.literal_type();
     let typmod = field.text_typmod();
     let (oid, modifier) = match (&ty, typmod) {

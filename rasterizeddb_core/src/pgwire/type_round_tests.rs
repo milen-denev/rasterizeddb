@@ -646,3 +646,71 @@ async fn a_bound_boolean_is_compared() {
         }
     }
 }
+
+/// An `oid` is a number of 32 bits with no sign. It was a `bigint`, which
+/// showed the sign and took any number.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_oid_has_32_bits_and_no_sign() {
+    answers(&[], &[
+        ("SELECT (-1)::oid, '-1'::oid, (-1)::oid = 4294967295", "4294967295|4294967295|t"),
+        ("SELECT 4294967295::oid, '5'::oid, 5::oid", "4294967295|5|5"),
+        ("SELECT 99999999999::oid", "!22003 OID out of range"),
+        ("SELECT '99999999999'::oid", "!22003 value \"99999999999\" is out of range for type oid"),
+        ("SELECT 'a'::oid", "!22P02 invalid input syntax for type oid: \"a\""),
+        ("SELECT ''::oid", "!22P02 invalid input syntax for type oid: \"\""),
+        ("SELECT CAST('x' AS oid)", "!22P02 invalid input syntax for type oid: \"x\""),
+        ("SELECT 'x -- ''a''::oid'", "x -- 'a'::oid"),
+    ])
+    .await;
+}
+
+/// A column declared `oid` or `name` was a `bigint` or a `text`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_column_is_declared_as_a_type_of_the_catalogues() {
+    const TYPES: &str = "SELECT string_agg(format_type(atttypid, atttypmod), ',' ORDER BY attnum) FROM pg_attribute \
+        WHERE attrelid = 'ot'::regclass AND attnum > 0";
+    once_in(&storages(), &["CREATE TABLE ot (id int, o oid, n name){u}"], &[
+        ("INSERT INTO ot VALUES (1, 4294967295, 'x'), (2, -1, 'y'), (3, NULL, NULL)", ""),
+        ("INSERT INTO ot VALUES (4, 4294967296, 'x')", "!22003 OID out of range"),
+        ("SELECT * FROM ot ORDER BY id", "1|4294967295|x / 2|4294967295|y / 3|NULL|NULL"),
+        ("SELECT id FROM ot WHERE o = 4294967295 AND n = 'y'", "2"),
+        (TYPES, "integer,oid,name"),
+        ("SELECT string_agg(data_type || ' ' || udt_name, ',' ORDER BY ordinal_position) FROM information_schema.columns \
+          WHERE table_name = 'ot'", "integer int4,oid oid,name name"),
+    ])
+    .await;
+    once_in(kinds(), &["CREATE TABLE ot (id int, o oid, n name){u}", "INSERT INTO ot VALUES (1, 6, 'x')"], &[
+        ("UPDATE ot SET o = 7 WHERE id = 1", ""),
+        ("UPDATE ot SET o = 4294967296 WHERE id = 1", "!22003 OID out of range"),
+        ("ALTER TABLE ot ALTER COLUMN o TYPE bigint", ""),
+        ("ALTER TABLE ot ALTER COLUMN n TYPE text", ""),
+        ("ALTER TABLE ot ADD COLUMN p oid", ""),
+        (TYPES, "integer,bigint,text,oid"),
+        ("SELECT * FROM ot", "1|7|x|NULL"),
+        ("ALTER TABLE ot ALTER COLUMN o TYPE oid", ""),
+        (TYPES, "integer,oid,text,oid"),
+    ])
+    .await;
+}
+
+/// A table made of a query has the lengths its text gives a value: a cast's
+/// was lost, and a `numeric(5,1)` became a `numeric(38,1)`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_table_made_of_a_query_keeps_lengths() {
+    once_in(&storages(), &[
+        "CREATE TABLE lt (v varchar(4), n numeric(5,1), c char(4), ts timestamp(0), id int, o oid){u}",
+        "INSERT INTO lt VALUES ('ab', 1.25, 'x', '2020-01-01 10:00:00.6', 1, 5)",
+    ], &[
+        ("CREATE TABLE z2 AS SELECT v, n, c, ts, v::varchar(2) a, n::numeric(4,2) b, 'a'::char(3) d, coalesce(v, v) e, 'q'::text f, \
+          'z'::varchar g, id::numeric h, o FROM lt", ""),
+        ("SELECT string_agg(format_type(atttypid, atttypmod), ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'z2'::regclass \
+          AND attnum > 0", "character varying(4),numeric(5,1),character(4),timestamp(0) without time zone,character varying(2),\
+          numeric(4,2),character(3),character varying(4),text,character varying,numeric,oid"),
+        ("SELECT * FROM z2", "ab|1.3|x   |2020-01-01 10:00:01|ab|1.30|a  |ab|q|z|1|5"),
+        ("CREATE TABLE z3 AS SELECT q.v, q.c, q.n FROM (SELECT v, c, n FROM lt) q WHERE false", ""),
+        ("SELECT string_agg(format_type(atttypid, atttypmod), ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'z3'::regclass \
+          AND attnum > 0", "character varying(4),character(4),numeric(5,1)"),
+        ("INSERT INTO z2 (a) VALUES ('abc')", "!22001 value too long for type character varying(2)"),
+    ])
+    .await;
+}

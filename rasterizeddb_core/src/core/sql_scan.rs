@@ -260,6 +260,9 @@ fn catalog_qualifiers(sql: &str) -> Cow<'_, str> {
                 ty_at += 11;
             }
             if let Some(ty) = catalogue_type(sql, ty_at) {
+                if ty.name == "oid" {
+                    without_sign(&mut out);
+                }
                 out.push_str("::");
                 out.push_str(ty.here);
                 i = ty_at + ty.name.len();
@@ -294,6 +297,31 @@ fn catalog_qualifiers(sql: &str) -> Cow<'_, str> {
 struct CatalogueType {
     name: &'static str,
     here: &'static str,
+}
+
+/// `out`, which ends in a constant that is cast to `oid`, with one below zero
+/// as the number PostgreSQL makes of it: `(-1)::oid` and `'-1'::oid` are
+/// 4294967295.
+fn without_sign(out: &mut String) {
+    let text = out.trim_end();
+    let (open, inner) = match text.strip_suffix(')') {
+        Some(inner) => ('(', inner),
+        None => match text.strip_suffix('\'') {
+            Some(inner) => ('\'', inner),
+            None => return,
+        },
+    };
+    let digits = inner.len() - inner.bytes().rev().take_while(u8::is_ascii_digit).count();
+    let Some(before) = inner[..digits].strip_suffix('-').and_then(|before| before.strip_suffix(open)) else { return };
+    // Not a call's argument, nor the end of a longer string.
+    if before.ends_with(|c: char| c == '\'' || c == '"' || c.is_alphanumeric() || c == '_') {
+        return;
+    }
+    if let Ok(below) = inner[digits - 1..].parse::<i32>() {
+        let at = before.len();
+        out.truncate(at);
+        out.push_str(&format!("({})", below as u32));
+    }
 }
 
 /// The one of them named at `at`.

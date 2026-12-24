@@ -9468,7 +9468,7 @@ async fn retype_by_cast(
                 None => None,
             }
         }
-        _ => None,
+        _ => type_modifier::parse_catalogue_type(declared),
     };
     rewrite_rows(database, table_name, tx, move |definition, mut versions| {
         let Some(declared_column) = definition.columns.iter_mut().find(|c| c.name.eq_ignore_ascii_case(&column)) else {
@@ -9499,7 +9499,11 @@ async fn retype_by_cast(
                 let records = type_modifier::text_typmod_records(&column, time_typmod, &definition.type_modifiers);
                 definition.type_modifiers.extend(records);
             }
-            _ => {}
+            // A mark its former type left says nothing of the new one.
+            _ => {
+                let records = type_modifier::text_typmod_records(&column, None, &definition.type_modifiers);
+                definition.type_modifiers.extend(records);
+            }
         }
         let companion = nullable::flag_column_name(&column);
         versions.change(|version| {
@@ -9724,7 +9728,7 @@ async fn retype_using(
                 None => None,
             }
         }
-        _ => None,
+        _ => type_modifier::parse_catalogue_type(declared),
     };
     rewrite_rows(database, table_name, tx, move |definition, mut versions| {
         let Some(declared_column) = definition.columns.iter_mut().find(|c| c.name.eq_ignore_ascii_case(&column)) else {
@@ -9753,7 +9757,11 @@ async fn retype_using(
                 let records = type_modifier::text_typmod_records(&column, time_typmod, &definition.type_modifiers);
                 definition.type_modifiers.extend(records);
             }
-            _ => {}
+            // A mark its former type left says nothing of the new one.
+            _ => {
+                let records = type_modifier::text_typmod_records(&column, None, &definition.type_modifiers);
+                definition.type_modifiers.extend(records);
+            }
         }
         let companion = nullable::flag_column_name(&column);
         versions.change(|version| {
@@ -24596,13 +24604,28 @@ async fn text_type_change(
         // A table with rows is converted by `retype_array` before this.
         return Ok(type_modifier::text_typmod_records(&field.name, wanted, &schema.type_modifiers));
     }
+    // `bigint` to `oid`, or back: its values as the new type counts them.
+    if field.db_type == DbType::I64 {
+        let wanted = type_modifier::parse_catalogue_type(declared);
+        if wanted == field.text_typmod() {
+            return Ok(Vec::new());
+        }
+        if wanted.is_some() && row_count > 0 {
+            let column = format!(""{}"", field.name.replace('"', """"));
+            let probe = format!("SELECT 1 FROM {table_name} WHERE {column} < 0 OR {column} > 4294967295 LIMIT 1");
+            if !run_subquery(&probe, database, tx).await?.is_empty() {
+                return Err("OID out of range".to_string());
+            }
+        }
+        return Ok(type_modifier::text_typmod_records(&field.name, wanted, &schema.type_modifiers));
+    }
     if field.db_type != DbType::STRING {
         return Ok(Vec::new());
     }
     let wanted = match type_modifier::parse_text_typmod(declared) {
         Some(Ok(t)) => Some(t),
         Some(Err(e)) => return Err(e),
-        None => None,
+        None => type_modifier::parse_catalogue_type(declared),
     };
     let had = field.text_typmod();
     let legacy = type_modifier::is_legacy_bpchar(&field.name, &schema.type_modifiers);

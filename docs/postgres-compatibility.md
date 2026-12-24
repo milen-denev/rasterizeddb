@@ -187,6 +187,8 @@ A `varchar(n)`, a `numeric(p,s)` and a `char(n)` are described with their
 length or precision, as in PostgreSQL, also when the column is read through a
 derived table, `LATERAL`, a `WITH`, a set operation, a view, a scalar subquery
 or a temporary table, or comes out of a cast, `coalesce`, `CASE` or an array.
+So are the digits of a `timestamp(p)` and a `time(p)`. `CREATE TABLE ... AS`
+declares its columns with them.
 
 The catalogues' columns are `oid`, `name`, `"char"` and arrays of these on the
 wire, those of `information_schema` `name` and `varchar`; `x::oid`, `x::name`
@@ -195,10 +197,15 @@ driver reads them as from PostgreSQL: tokio-postgres takes a `u32` for an `oid`
 and an `i8` for a `"char"`, asyncpg gives a `"char"` as `bytes`. Underneath they
 are `bigint` and `text`, so:
 
-- a column that a user's table declares `oid` or `name` is `bigint` or `text`;
-- `(-1)::oid` prints `-1` in the text form, and `99999999999::oid` is not
-  refused there (in the binary form it is, XX001);
-- `x::oid` with no alias is a column named `int8`;
+- a column that a table declares `oid` or `name` is described as one, and an
+  `oid` takes what fits 32 bits (`-1` is 4294967295 there, a larger number is
+  22003); one declared before 1.2.10 stays `bigint` or `text` until `ALTER
+  COLUMN ... TYPE oid`. A `name` is not cut at 63 bytes, and a column cannot be
+  declared `"char"`;
+- a constant that is no `oid` is refused (22003, 22P02), but a computed value
+  past 32 bits is not in the text form (in the binary form it is, XX001);
+- `x::regclass` and the other `reg` types but `regtype` are described as
+  `text`, and `xmin` is a `bigint`: a row's version here has more than 32 bits;
 - a cursor's `FETCH` is described as `bigint` and `text`, as are a function's
   results; an enum is `text`, below.
 

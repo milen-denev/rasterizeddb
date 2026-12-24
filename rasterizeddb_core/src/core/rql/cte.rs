@@ -4136,7 +4136,7 @@ async fn build_table_as(
     }
     // Typed under the query's own labels, which is what the declared-type
     // lookups match against; the table then takes the statement's names.
-    let columns = relation_columns(query, &labels, &telling, scales.as_deref(), database)
+    let mut columns = relation_columns(query, &labels, &telling, scales.as_deref(), database)
         .await
         .map_err(|index| {
             format!(
@@ -4151,6 +4151,14 @@ async fn build_table_as(
         }
     }
     drop(telling);
+    // A length or a precision that the query's text says a value has
+    // (`x::numeric(5,1)`), which its rows do not.
+    let lengths = Box::pin(crate::core::rql::wire_types::declared_lengths(database, &statement.query, tx, labels.len())).await;
+    for (column, length) in columns.iter_mut().zip(lengths) {
+        if let Some(sql_type) = length.and_then(|length| crate::core::rql::wire_types::with_length(&column.sql_type, length)) {
+            column.sql_type = sql_type;
+        }
+    }
     // A column of an enum or a domain stays one: as its base type the new
     // table took any value, and sorted an enum by its letters.
     let own_types = match statement.types.len() == labels.len() {

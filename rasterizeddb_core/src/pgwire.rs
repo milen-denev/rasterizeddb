@@ -22573,20 +22573,20 @@ fn format_of(result_formats: &[i16], i: usize) -> i16 {
 
 /// The types the client was told for the rows about to be sent, where some
 /// column goes out in a binary form that is not the engine's own: an `oid` is
-/// four bytes and a `bigint` eight. As text they are the same.
+/// four bytes and a `bigint` eight. As text they are the same, but that an
+/// `oid` has no sign.
 ///
 /// By the `RowDescription` sent with the rows, or else by the `Describe` that
 /// this `Execute` follows.
 fn told_in_binary(result_formats: &[i16]) -> Option<crate::core::rql::wire_types::Told> {
-    if !result_formats.contains(&1) {
-        return None;
-    }
+    let binary = result_formats.contains(&1);
     let sent = DESCRIBED.try_with(|d| d.sent.lock().ok().and_then(|sent| sent.clone())).ok().flatten();
     let told = match sent {
         Some(told) => told,
         None => SHAPE_CHECK.try_with(|check| check.told.wire.clone()).ok().flatten(),
     }?;
-    told.iter().flatten().any(|(oid, _)| crate::core::rql::wire_types::differs_in_binary(*oid)).then_some(told)
+    use crate::core::rql::wire_types::{differs_in_binary, unsigned_text};
+    told.iter().flatten().any(|(oid, _)| unsigned_text(*oid) || (binary && differs_in_binary(*oid))).then_some(told)
 }
 
 /// Makes the cell of the column `i`, written at `at` of `frame`, one of the
@@ -22598,9 +22598,15 @@ fn write_as_told(
     told: &crate::core::rql::wire_types::Told,
     result_formats: &[i16],
 ) -> io::Result<()> {
-    let Some((oid, _)) = told.get(i).copied().flatten().filter(|_| format_of(result_formats, i) == 1) else {
+    let Some((oid, _)) = told.get(i).copied().flatten() else {
         return Ok(());
     };
+    if format_of(result_formats, i) != 1 {
+        if crate::core::rql::wire_types::unsigned_text(oid) {
+            crate::core::rql::wire_types::write_oid_text(frame, at);
+        }
+        return Ok(());
+    }
     if crate::core::rql::wire_types::write_as(oid, frame, at) {
         return Ok(());
     }
@@ -24607,6 +24613,24 @@ where
         Some((database, sql, tx)) => Box::pin(crate::core::rql::wire_types::told(database, sql, *tx, fields)).await,
         None => None,
     };
+    let casts = match &statement {
+        Some((database, sql, tx)) if fields.iter().any(|(name, _)| crate::core::rql::wire_types::named_by_the_engine(name.as_ref())) => {
+            Box::pin(crate::core::rql::wire_types::cast_names(database, sql, *tx, fields)).await
+        }
+        _ => None,
+    };
+    // A column declared `oid` or `name` is held as another type too.
+    // (Not for a front end, as in `may_have_wire_types`.)
+    let own = PROXIED_SESSION.try_with(|_| ()).is_err();
+    let declared = |o: &Option<crate::core::rql::catalog_model::ColumnOrigin>| {
+        o.filter(|o| own && matches!(o.type_oid, 19 | 26)).map(|o| (o.type_oid, -1))
+    };
+    let told = match &origins {
+        Some(origins) if origins.iter().any(|o| declared(o).is_some()) => Some(
+            origins.iter().enumerate().map(|(i, o)| declared(o).or_else(|| told.as_ref().and_then(|t| t[i]).filter(|_| o.is_none()))).collect(),
+        ),
+        _ => told,
+    };
     let _ = DESCRIBED.try_with(|d| {
         if let Ok(mut sent) = d.sent.lock() {
             *sent = Some(told.clone());
@@ -24618,7 +24642,13 @@ where
         let name: &str = name.as_ref();
         // (A relation numbers its unnamed columns, `rql::item_names`.)
         let unnamed = name.strip_prefix("?column?").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
-        let shown = if unnamed { std::borrow::Cow::Borrowed("?column?") } else { crate::core::sql_scan::shown_spaces(name) };
+        let shown = match casts.as_ref().and_then(|c| c[i]) {
+            Some(cast) => std::borrow::Cow::Borrowed(cast),
+            None if unnamed => std::borrow::Cow::Borrowed("?column?"),
+            // A row's version is read as the column `xmin`.
+            None if name == crate::core::rql::row_version::COLUMN => std::borrow::Cow::Borrowed("xmin"),
+            None => crate::core::sql_scan::shown_spaces(name),
+        };
         payload.extend_from_slice(shown.as_bytes());
         payload.push(0);
 
@@ -24631,7 +24661,7 @@ where
             Some(o) if oid == 25 && matches!(o.type_oid, 1043) => (o.type_oid, o.typmod),
             _ => (oid as i32, db_type.pg_typmod()),
         };
-        let told = told.as_ref().and_then(|t| t[i]).filter(|_| origin.is_none());
+        let told = told.as_ref().and_then(|t| t[i]).filter(|_| declared(&origin).is_some() || origin.is_none());
         let (type_oid, typmod) = told.unwrap_or((type_oid, typmod));
         // An unsigned byte keeps its mark whatever the catalogue's column
         // says (`db_type::U8_TYPMOD`): a SQL Server client reads a tinyint.
