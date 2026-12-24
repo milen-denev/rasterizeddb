@@ -677,8 +677,11 @@ pub fn reclaim_soon(table: Arc<Table<crate::core::storage_providers::backend::Db
             }
         }
     }
-    let mut running = Running { key, forgotten: false };
+    let running = Running { key, forgotten: false };
     tokio::spawn(async move {
+        // Whole: only its flag, a copy, went into the task, and it was
+        // dropped here, before the first pass.
+        let mut running = running;
         let begun = Instant::now();
         let mut queued: Option<Instant> = None;
         let mut wait = Duration::from_millis(200);

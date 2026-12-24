@@ -129,6 +129,10 @@ pub(crate) mod select_aliases;
 /// The branches of a set operation, one at a time.
 pub(crate) mod set_branches;
 pub mod statement_snapshot;
+/// A query's rows, held as they were answered and decoded some at a time.
+pub(crate) mod row_pieces;
+/// The row versions an `ALTER TABLE` writes again.
+mod rewritten_rows;
 pub mod subquery;
 pub(crate) mod output_types;
 pub(crate) mod type_changes;

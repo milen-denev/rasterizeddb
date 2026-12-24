@@ -44,7 +44,9 @@ Above the engine, as views are (`rql::declared_partitions`,
     (`key = …`, `IN (…)`, `<`, `<=`, `>`, `>=`, `BETWEEN` on the key prune),
     with the `WHERE` pushed into each branch;
   - an `INSERT` is routed row by row (23514 when no partition takes a row
-    and there is no `DEFAULT`);
+    and there is no `DEFAULT`). `RETURNING` gives the rows in the order they
+    were given; where `ON CONFLICT` or a trigger left some out, partition by
+    partition;
   - an `UPDATE` or `DELETE` runs on each partition it can reach, in one
     transaction. An `UPDATE` that assigns the key moves a row its new value
     puts outside its partition, as PostgreSQL does: after the updates, each
