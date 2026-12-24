@@ -1387,9 +1387,9 @@ impl<'a> PutIn<'a> {
                 || !own_items.is_empty() && other.contains('.') && matches!(column_strength(other, &own_items, self.database), Some(Some(_)))
         };
         if !condition {
-            return compared_on_keys(text, &of, &own, database);
+            return compared_on_keys(text, &of, &own, self.database);
         }
-        compared_on_keys(&format!("{CLAUSE}{text}"), &of, &own).and_then(|t| t.strip_prefix(CLAUSE).map(str::to_string))
+        compared_on_keys(&format!("{CLAUSE}{text}"), &of, &own, self.database).and_then(|t| t.strip_prefix(CLAUSE).map(str::to_string))
     }
 }
 
