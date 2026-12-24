@@ -10,6 +10,13 @@
 //! the last one handed out, so a crash resumes past every value a client
 //! could have seen, leaving a gap as PostgreSQL's does. A clean stop writes
 //! the value reached instead ([`record_exact`]), and leaves no gap.
+//!
+//! In a group the row is written on other nodes too, and what is in memory is
+//! good for as long as none of theirs has come: each that is applied here is
+//! counted ([`arrived`]), and the next statement reads the rows again and
+//! takes over what another node changed ([`ensure_loaded`]). Read once per
+//! process, a member that had led, followed and led again went on from its old
+//! counter and handed out what the leader between had.
 
 use std::sync::atomic::Ordering;
 
@@ -583,46 +590,265 @@ pub fn register(database: &Database, def: &SequenceDef) {
 /// transaction `block`: its row is written ahead once that has ended
 /// ([`flush`]).
 pub fn register_made(database: &Database, def: &SequenceDef, block: Option<TxId>, created: bool) {
-    sequence::register_explicit(
-        database.id,
-        &def.name,
-        ExplicitSequence {
-            data_type: def.data_type.clone(),
-            increment: def.increment,
-            min: def.min,
-            max: def.max,
-            start: def.start,
-            cache: def.cache,
-            cycle: def.cycle,
-            last: std::sync::atomic::AtomicI64::new(def.last_value),
-            called: std::sync::atomic::AtomicBool::new(def.is_called),
-            reserved: std::sync::atomic::AtomicI64::new(if def.is_called {
-                def.last_value
-            } else {
-                def.last_value.saturating_sub(def.increment)
-            }),
-            log_cnt: std::sync::atomic::AtomicI64::new(0),
-            made_by: block.map(|tx| sequence::MadeBy { tx, created, at: (def.last_value, def.is_called) }),
-        },
-    );
+    sequence::register_explicit(database.id, &def.name, counter_of(def, block, created));
 }
 
-/// The databases whose sequences this process has read, by id.
-static LOADED: std::sync::LazyLock<dashmap::DashMap<u64, ()>> = std::sync::LazyLock::new(dashmap::DashMap::new);
+fn counter_of(def: &SequenceDef, block: Option<TxId>, created: bool) -> ExplicitSequence {
+    ExplicitSequence {
+        data_type: def.data_type.clone(),
+        increment: def.increment,
+        min: def.min,
+        max: def.max,
+        start: def.start,
+        cache: def.cache,
+        cycle: def.cycle,
+        last: std::sync::atomic::AtomicI64::new(def.last_value),
+        called: std::sync::atomic::AtomicBool::new(def.is_called),
+        reserved: std::sync::atomic::AtomicI64::new(reach(def)),
+        log_cnt: std::sync::atomic::AtomicI64::new(0),
+        made_by: block.map(|tx| sequence::MadeBy { tx, created, at: (def.last_value, def.is_called) }),
+    }
+}
 
-/// Reads every committed sequence into memory, once per process, before a
-/// statement may take a value from one.
+/// The value up to which `row` covers the counter.
+fn reach(row: &SequenceDef) -> i64 {
+    if row.is_called { row.last_value } else { row.last_value.saturating_sub(row.increment) }
+}
+
+/// The databases whose sequences this process has read, by id, each with how
+/// many changes from elsewhere had come before it was read ([`ARRIVED`]).
+static LOADED: std::sync::LazyLock<dashmap::DashMap<u64, u64>> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+/// How many transactions of other nodes that wrote [`SEQUENCE_TABLE`] have
+/// committed here, by database id.
+static ARRIVED: std::sync::LazyLock<dashmap::DashMap<u64, u64>> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+/// Whether there was ever one: all that a server on its own looks at.
+static ANY_ARRIVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A transaction of another node that wrote [`SEQUENCE_TABLE`] has committed
+/// here: the counters are read again before the next value is taken. After
+/// the commit, or the rows read would be those before it.
+pub(crate) fn arrived(database: &Database) {
+    *ARRIVED.entry(database.id).or_insert(0) += 1;
+    ANY_ARRIVED.store(true, Ordering::Release);
+}
+
+fn arrivals(database: u64) -> u64 {
+    if !ANY_ARRIVED.load(Ordering::Acquire) {
+        return 0;
+    }
+    ARRIVED.get(&database).map_or(0, |n| *n)
+}
+
+/// [`arrived`], for an entry of a Raft group that wrote `ops`. A schema change
+/// counts whatever it is: a `TRUNCATE … RESTART IDENTITY` writes the rows too.
+#[cfg(feature = "sharding_raft")]
+pub(crate) fn entry_applied(database: &Database, ops: &[crate::core::shard::capture::Op]) {
+    use crate::core::shard::capture::Op;
+    let elsewhere = |table: &str| !table.eq_ignore_ascii_case(SEQUENCE_TABLE);
+    let may_have = ops.iter().any(|op| match op {
+        Op::Insert { table, .. } | Op::Update { table, .. } | Op::Delete { table, .. } if elsewhere(table) => false,
+        Op::Ddl { sql } if crate::core::introspect::is_shard_statement(sql) => false,
+        _ => true,
+    });
+    if may_have {
+        arrived(database);
+    }
+}
+
+/// [`arrived`], for a replicated transaction that ran `statements`.
+pub(crate) fn statements_applied(database: &Database, statements: &[String]) {
+    if statements.iter().any(|s| writes_the_rows(crate::core::session_zone::unmarked(s).0)) {
+        arrived(database);
+    }
+}
+
+/// Whether `statement` may write [`SEQUENCE_TABLE`], as `TRUNCATE … RESTART
+/// IDENTITY` does.
+fn writes_the_rows(statement: &str) -> bool {
+    // (A statement may carry megabytes of rows; its table is at its start.)
+    let mut words = statement.split_ascii_whitespace().take(3);
+    words.any(|w| {
+        let name = w.split('(').next().unwrap_or(w).trim_matches('"');
+        name.eq_ignore_ascii_case(SEQUENCE_TABLE) || w.eq_ignore_ascii_case("TRUNCATE")
+    })
+}
+
+/// Whether sequences of `database` changed on another node since they were
+/// read here. One load on a server of its own.
+pub(crate) fn is_behind(database: &Database) -> bool {
+    let arrived = arrivals(database.id);
+    arrived != 0 && database.has_table(SEQUENCE_TABLE) && LOADED.get(&database.id).is_none_or(|at| *at < arrived)
+}
+
+/// Reads every committed sequence into memory before a statement may take a
+/// value from one: once per process, and again after another node changed one.
+///
+/// Not for the apply of another node's changes: it hands out no value, and
+/// would read the rows without its own.
 pub async fn ensure_loaded(database: &Arc<Database>) -> Result<(), String> {
-    if LOADED.contains_key(&database.id) || !database.has_table(SEQUENCE_TABLE) {
+    if !database.has_table(SEQUENCE_TABLE)
+        || LOADED.get(&database.id).is_some_and(|at| *at >= arrivals(database.id))
+    {
         return Ok(());
     }
-    for def in load(database, None, None).await? {
-        if sequence::explicit(database.id, &def.name).is_none() {
-            register(database, &def);
+    // Boxed: rare, and part of every statement's future otherwise.
+    Box::pin(read_rows(database)).await
+}
+
+async fn read_rows(database: &Arc<Database>) -> Result<(), String> {
+    // Again when a statement here changed one meanwhile.
+    for _ in 0..3 {
+        // Before the rows, as what is in memory: a change that comes while
+        // they are read is read again, and a reservation written meanwhile
+        // only makes a row further than it was.
+        let at = arrivals(database.id);
+        let kept: Vec<_> = sequence::explicit_all(database.id)
+            .into_iter()
+            .map(|(name, s)| {
+                let reserved = s.reserved.load(Ordering::SeqCst);
+                let open = s.made_by.is_some_and(|made| database.transactions.is_running(made.tx));
+                (name, s, reserved, open)
+            })
+            .collect();
+        let rows = load(database, None, None).await?;
+        let mut whole = true;
+        // One a block here has made or altered and not committed is that
+        // block's until it ends.
+        let open = at != 0 && kept.iter().any(|(_, _, _, open)| *open);
+        for (name, s, reserved, _) in kept.iter().filter(|(_, _, _, open)| at != 0 && !open) {
+            whole &= match rows.iter().find(|row| row.name == *name) {
+                None => sequence::put_explicit(database.id, name, Some(s), None),
+                Some(row) => match told(s, *reserved, row, behind_by()) {
+                    Told::Nothing => true,
+                    Told::Further(to) => {
+                        s.raise(to, reach(row));
+                        sequence::explicit(database.id, name).is_some_and(|now| std::sync::Arc::ptr_eq(&now, s))
+                    }
+                    Told::Another => sequence::put_explicit(database.id, name, Some(s), Some(counter_of(row, None, false))),
+                },
+            };
+        }
+        for row in rows.iter().filter(|row| !kept.iter().any(|(name, ..)| row.name == *name)) {
+            whole &= sequence::put_explicit(database.id, &row.name, None, Some(counter_of(row, None, false)));
+        }
+        if at == 0 || (whole && !open) {
+            let mut loaded = LOADED.entry(database.id).or_insert(at);
+            *loaded = (*loaded).max(at);
+            return Ok(());
+        }
+        if whole {
+            break;
         }
     }
-    LOADED.insert(database.id, ());
     Ok(())
+}
+
+/// How many steps behind a row that another node wrote ahead this node goes
+/// on. In a certified group each node hands out values of its own class, so a
+/// row's reach, at which another node's counter is not yet, need not be passed
+/// over: every write ahead would push all the other nodes one further.
+/// Otherwise the values up to there may have been handed out.
+fn behind_by() -> i64 {
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::certified::enabled() {
+        return sequence::RESERVE_AHEAD;
+    }
+    0
+}
+
+/// Whether other nodes take values of `database`'s sequences while this one
+/// does: in a certified group, and among replication peers.
+pub(crate) fn counted_elsewhere(database: &Database) -> bool {
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::certified::enabled() {
+        return true;
+    }
+    database.replication.is_active()
+}
+
+/// Whether `row` says of values further on than those `s` has handed out.
+pub(crate) fn is_past(row: &SequenceDef, s: &ExplicitSequence) -> bool {
+    let last = s.last.load(Ordering::SeqCst);
+    row.is_called && if row.increment > 0 { row.last_value > last } else { row.last_value < last }
+}
+
+/// What a sequence's row, read again, says of its counter here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Told {
+    /// Nothing new: the row is as this node last wrote or read it.
+    Nothing,
+    /// Another node went further: go on after this value.
+    Further(i64),
+    /// It was altered, restarted or made again elsewhere: as the row says.
+    Another,
+}
+
+/// See [`Told`]. `reserved`: how far the row was known to reach before it was
+/// read. A row only ever goes further by itself; one that is behind that was
+/// started again, and is not held to what was handed out before.
+fn told(s: &ExplicitSequence, reserved: i64, row: &SequenceDef, behind_by: i64) -> Told {
+    let same = (s.increment, s.min, s.max, s.start, s.cache, s.cycle) == (row.increment, row.min, row.max, row.start, row.cache, row.cycle)
+        && s.data_type == row.data_type;
+    let further = |a: i64, b: i64| if row.increment > 0 { a > b } else { a < b };
+    let (called, last) = (s.called.load(Ordering::SeqCst), s.last.load(Ordering::SeqCst));
+    let at = reach(row);
+    // (Restarted at just the value after the reservation, it reaches as far.)
+    if same && at == reserved && (row.is_called || !further(row.last_value, last)) {
+        return Told::Nothing;
+    }
+    if !same || !row.is_called || !called || !further(at, reserved) {
+        return Told::Another;
+    }
+    if behind_by == 0 {
+        return Told::Further(at);
+    }
+    let step = i128::from(row.increment);
+    let mut to = i128::from(at) - step * i128::from(behind_by);
+    // Cut off at the bound, it is no value the sequence counts through.
+    if at == if step > 0 { row.max } else { row.min } {
+        to -= (to - i128::from(row.start)) * step.signum() % step.abs() * step.signum();
+    }
+    Told::Further(i64::try_from(to).ok().filter(|to| (row.min..=row.max).contains(to)).unwrap_or(last))
+}
+
+/// A row that came from another node, about to be written to a table with
+/// `schema`: the counters behind its `SERIAL` and identity columns are raised
+/// to the values it holds, so that this node, when it leads, goes on after
+/// them. The write then records them ahead as one of this node's own does.
+///
+/// Not left to the first insert as after a start (`seed_sequences`): a node
+/// that has led is done with that, and the rows say nothing of one that was
+/// deleted. Not in a certified group, whose nodes each count values of their
+/// own.
+pub(crate) fn row_arrived(database: u64, schema: &crate::core::row::schema::TableSchema, row: &crate::core::row::row::RowWrite) {
+    if schema.defaults.is_empty() {
+        return;
+    }
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::certified::enabled() {
+        return;
+    }
+    for default in schema.defaults.iter().filter(|d| !d.is_deleted) {
+        let Some(name) = sequence::parse_nextval(&default.expression) else { continue };
+        // (One with a row of its own follows that.)
+        if sequence::explicit(database, &name).is_some() {
+            continue;
+        }
+        let value = schema
+            .fields
+            .iter()
+            .find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&default.column))
+            .and_then(|f| {
+                let cell = row.columns_writing_data.iter().find(|c| u64::from(c.write_order) == f.write_order)?;
+                sequence::value_in(cell.data.into_slice(), &f.db_type)
+            })
+            .and_then(sequence::count_of);
+        if let Some(value) = value.filter(|v| *v > 0) {
+            sequence::seed(database, &name, value);
+        }
+    }
 }
 
 /// Writes ahead every sequence of `database` whose values have reached past
@@ -631,6 +857,11 @@ pub async fn ensure_loaded(database: &Arc<Database>) -> Result<(), String> {
 /// `own`: the transactions the asking session has open.
 pub async fn flush(database: &Arc<Database>, own: [Option<TxId>; 2]) {
     if !database.has_table(SEQUENCE_TABLE) || needing_reserve(database, own).is_empty() {
+        return;
+    }
+    // A follower takes no value, and its rows are the leader's to write.
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::raft_apply::hands_out_values().is_err() {
         return;
     }
     // Boxed: rare, and part of every statement's future otherwise.
@@ -660,6 +891,15 @@ async fn write_ahead(database: &Arc<Database>, own: [Option<TxId>; 2]) {
         // asked for it is cancelled.
         let (database_, writing, row) = (database.clone(), writing.clone(), name.clone());
         let ahead = only_ahead(s.increment, target);
+        // Tried again after another node's write, it must not undo a restart
+        // made there: a row that is behind what this node knows of it.
+        #[cfg(feature = "sharding_raft")]
+        let ahead = if crate::core::shard::certified::enabled() {
+            let not_behind = if s.increment > 0 { ">=" } else { "<=" };
+            format!("{ahead} AND last_value {not_behind} {}", s.reserved.load(Ordering::SeqCst))
+        } else {
+            ahead
+        };
         let written = tokio::spawn(async move {
             let _writing = writing;
             write_value(&database_, &row, target, true, &ahead).await
@@ -1212,6 +1452,99 @@ mod tests {
             last_value,
             is_called,
             owned_by: String::new(),
+        }
+    }
+
+    /// What another node's write of the row does to a counter here that was
+    /// at 5 of a reservation to 34.
+    #[test]
+    fn a_row_another_node_wrote_is_followed() {
+        let s = || counter(1, 5, true, 34);
+        let alone = |r: &SequenceDef| told(&s(), 34, r, 0);
+        // This node's own reservation.
+        assert_eq!(alone(&row(1, 34, true)), Told::Nothing);
+        // Further: the values between may have been handed out.
+        assert_eq!(alone(&row(1, 98, true)), Told::Further(98));
+        // Started again, before or after, and at just the next value.
+        for r in [row(1, 1, false), row(1, 1000, false), row(1, 35, false), row(1, 33, true)] {
+            assert_eq!(alone(&r), Told::Another, "{r:?}");
+        }
+        // Another definition, though it reaches as far.
+        assert_eq!(alone(&row(2, 34, true)), Told::Another);
+        assert_eq!(alone(&SequenceDef { cycle: true, ..row(1, 34, true) }), Told::Another);
+        // A value taken of a new one whose row is not written ahead yet.
+        assert_eq!(told(&counter(1, 3, true, 0), 0, &row(1, 1, false), 0), Told::Nothing);
+        assert_eq!(told(&counter(1, 1, false, 0), 0, &row(1, 33, true), 0), Told::Another);
+        // Downwards.
+        let down = counter(-2, -10, true, -74);
+        assert_eq!(told(&down, -74, &row(-2, -200, true), 0), Told::Further(-200));
+        assert_eq!(told(&down, -74, &row(-2, -20, true), 0), Told::Another);
+    }
+
+    /// In a certified group a node goes on from where the other one is, not
+    /// from the end of what that one reserved.
+    #[test]
+    fn a_certified_node_stays_behind_anothers_reservation() {
+        let behind = |s: &ExplicitSequence, r: &SequenceDef| told(s, s.reserved.load(Ordering::SeqCst), r, sequence::RESERVE_AHEAD);
+        assert_eq!(behind(&counter(1, 5, true, 34), &row(1, 60, true)), Told::Further(28));
+        assert_eq!(behind(&counter(10, 51, true, 371), &row(10, 1321, true)), Told::Further(1001));
+        // Cut off at the bound: still a value the sequence counts through.
+        let r = SequenceDef { max: 1000, ..row(10, 1000, true) };
+        let s = ExplicitSequence { max: 1000, ..counter(10, 51, true, 371) };
+        assert_eq!(behind(&s, &r), Told::Further(671));
+        // Nor outside the bounds.
+        let r = SequenceDef { min: 1, ..row(1, 20, true) };
+        let s = ExplicitSequence { min: 1, ..counter(1, 5, true, 10) };
+        assert_eq!(behind(&s, &r), Told::Further(5));
+        assert_eq!(behind(&counter(i64::MAX, 1, true, 2), &row(i64::MAX, i64::MAX, true)), Told::Further(1));
+        // A raise never takes a counter back.
+        s.raise(3, 20);
+        assert_eq!((s.last.load(Ordering::SeqCst), s.reserved.load(Ordering::SeqCst)), (5, 20));
+        s.raise(28, 60);
+        assert_eq!((s.last.load(Ordering::SeqCst), s.reserved.load(Ordering::SeqCst)), (28, 60));
+    }
+
+    #[test]
+    fn a_counter_is_replaced_only_as_it_was_found() {
+        const DB: u64 = u64::MAX - 77;
+        let now = || sequence::explicit(DB, "s").map(|s| s.last.load(Ordering::SeqCst));
+        assert!(sequence::put_explicit(DB, "s", None, Some(counter(1, 5, true, 34))));
+        assert!(!sequence::put_explicit(DB, "s", None, Some(counter(1, 9, true, 34))), "there is one");
+        let was = sequence::explicit(DB, "s").unwrap();
+        sequence::register_explicit(DB, "s", counter(1, 7, true, 34));
+        assert!(!sequence::put_explicit(DB, "s", Some(&was), Some(counter(1, 9, true, 34))));
+        assert!(!sequence::put_explicit(DB, "s", Some(&was), None));
+        assert_eq!(now(), Some(7), "one altered here meanwhile is left");
+        let was = sequence::explicit(DB, "s").unwrap();
+        assert!(sequence::put_explicit(DB, "s", Some(&was), Some(counter(1, 9, true, 34))));
+        assert_eq!(now(), Some(9));
+        let was = sequence::explicit(DB, "s").unwrap();
+        assert!(sequence::put_explicit(DB, "s", Some(&was), None));
+        assert_eq!(now(), None);
+    }
+
+    /// A `setval` past the reservation is written ahead, and until then the
+    /// reservation is still what the row says.
+    #[test]
+    fn a_setval_leaves_the_reservation_to_its_write() {
+        const DB: u64 = u64::MAX - 78;
+        sequence::register_explicit(DB, "s", counter(1, 5, true, 34));
+        sequence::set_value(DB, "s", 300, true).unwrap();
+        assert_eq!(sequence::explicit(DB, "s").unwrap().reserved.load(Ordering::SeqCst), 34);
+        assert_eq!(sequence::explicit_needing_reserve(DB), vec![("s".to_string(), 332)]);
+    }
+
+    #[test]
+    fn a_replicated_write_of_the_rows_is_known_by_its_table() {
+        for (sql, writes) in [
+            ("UPDATE __rdb_sequences SET last_value = 5", true),
+            ("INSERT INTO __rdb_sequences(name) VALUES ('s')", true),
+            ("DELETE FROM __rdb_sequences WHERE name = 's'", true),
+            ("TRUNCATE t RESTART IDENTITY", true),
+            ("INSERT INTO t (a) VALUES ('__rdb_sequences')", false),
+            ("UPDATE t SET a = 1", false),
+        ] {
+            assert_eq!(writes_the_rows(sql), writes, "{sql}");
         }
     }
 

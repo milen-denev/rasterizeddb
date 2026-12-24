@@ -885,6 +885,21 @@ impl ExplicitSequence {
     }
 }
 
+impl ExplicitSequence {
+    /// Its row reaches as far as `reserved` now, and it goes on after `last`,
+    /// or from where it is if that is further.
+    pub(crate) fn raise(&self, last: i64, reserved: i64) {
+        // The reservation first, or a value past the old one is written ahead.
+        if self.increment > 0 {
+            self.reserved.fetch_max(reserved, Ordering::SeqCst);
+            self.last.fetch_max(last, Ordering::SeqCst);
+        } else {
+            self.reserved.fetch_min(reserved, Ordering::SeqCst);
+            self.last.fetch_min(last, Ordering::SeqCst);
+        }
+    }
+}
+
 /// See [`ExplicitSequence::log_cnt`]: its value after a `nextval` that found
 /// it at `before`, the sequence called (`true`) or not before.
 fn log_cnt_after_next(before: i64, called: bool) -> i64 {
@@ -908,6 +923,33 @@ static ANY_EXPLICIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 pub fn register_explicit(database: u64, name: &str, sequence: ExplicitSequence) {
     EXPLICIT.insert(key(database, name), std::sync::Arc::new(sequence));
     ANY_EXPLICIT.store(true, Ordering::Release);
+}
+
+/// Puts `sequence` in the place of `was`, `database`'s explicit sequence
+/// `name` as it was found (`None`: there was none; a `sequence` of `None`: it
+/// is forgotten). `false` when it is another by now, which is left.
+pub(crate) fn put_explicit(
+    database: u64,
+    name: &str,
+    was: Option<&std::sync::Arc<ExplicitSequence>>,
+    sequence: Option<ExplicitSequence>,
+) -> bool {
+    use dashmap::mapref::entry::Entry;
+    match (EXPLICIT.entry(key(database, name)), was, sequence) {
+        (Entry::Occupied(mut now), Some(was), sequence) if std::sync::Arc::ptr_eq(now.get(), was) => {
+            match sequence {
+                Some(sequence) => drop(now.insert(std::sync::Arc::new(sequence))),
+                None => drop(now.remove()),
+            }
+            true
+        }
+        (Entry::Vacant(free), None, Some(sequence)) => {
+            free.insert(std::sync::Arc::new(sequence));
+            ANY_EXPLICIT.store(true, Ordering::Release);
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Forgets `database`'s explicit sequence `name`.
@@ -1044,13 +1086,9 @@ pub fn set_value(database: u64, name: &str, value: i64, is_called: bool) -> Resu
             }
             sequence.last.store(value, Ordering::SeqCst);
             sequence.called.store(is_called, Ordering::SeqCst);
+            // Past the reservation, it is written ahead at the statement's
+            // end. (`reserved` is what the row covers, and stays that.)
             sequence.log_cnt.store(0, Ordering::Relaxed);
-            // Past the reservation: written ahead at the statement's end.
-            if (sequence.increment > 0 && value > sequence.reserved.load(Ordering::SeqCst))
-                || (sequence.increment < 0 && value < sequence.reserved.load(Ordering::SeqCst))
-            {
-                sequence.reserved.store(value, Ordering::SeqCst);
-            }
         }
         None => {
             let last = if is_called { value } else { value - 1 };
@@ -1171,6 +1209,11 @@ pub mod session {
                 }
                 if s.read_only && function != "currval" {
                     return Err(format!("cannot execute {function}() in a read-only transaction"));
+                }
+                // Nor does a follower: its leader hands out the same values.
+                #[cfg(feature = "sharding_raft")]
+                if function != "currval" {
+                    crate::core::shard::raft_apply::hands_out_values()?;
                 }
                 Ok(())
             })

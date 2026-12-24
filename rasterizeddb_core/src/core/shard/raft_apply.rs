@@ -302,13 +302,31 @@ pub fn read_confirmed() -> bool {
         return view.halted().is_none();
     }
     match read_mode() {
-        ReadMode::Leader => view.serves(),
+        // One just elected may still be applying what earlier leaders
+        // committed: rows, and how far they counted.
+        ReadMode::Leader => view.serves() && view.caught_up(),
         ReadMode::Lease if view.leased() && view.settled() => {
             LEASE_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             true
         }
         _ => false,
     }
+}
+
+/// Whether `nextval` and `setval` run here: not on a follower, nor on a
+/// leader that has yet to apply how far the last one counted.
+pub fn hands_out_values() -> Result<(), String> {
+    let Some((group, _, _)) = RAFT.get() else {
+        return Ok(());
+    };
+    let view = group.reads();
+    if super::certified::enabled() || (view.serves() && view.caught_up()) {
+        return Ok(());
+    }
+    if view.serves() {
+        return Err("57P03: this shard replica was just elected and still applies its log; retry".to_string());
+    }
+    Err("25006: cannot advance a sequence on a follower of this shard's Raft group; connect to the leader".to_string())
 }
 
 /// Waits until this replica may serve a linearizable read: under its lease,
@@ -953,12 +971,14 @@ async fn insert(db: &Arc<Database>, table: &str, img: &Image, tx: TxId) -> Resul
     match db.relation(table) {
         Some(Relation::Plain(t)) => {
             let w = write_of(&t.schema, img)?;
+            crate::core::rql::sequence_catalog::row_arrived(db.id, &t.schema, &w);
             // A vault takes rows from its own statements only. This one was:
             // it ran on the leader.
             crate::core::ledger_hooks::as_vault_write(t.insert_row_in_txn(w, tx)).await.map_err(|e| format!("{table}: {e}"))
         }
         Some(Relation::Partitioned(pt)) => {
             let w = write_of(Relation::Partitioned(pt.clone()).schema(), img)?;
+            crate::core::rql::sequence_catalog::row_arrived(db.id, &pt.shell().schema, &w);
             pt.insert_row_in_txn(w, tx).await.map_err(|e| format!("{table}: {e}"))
         }
         None => Err(format!("{table} does not exist here (schemas diverged)")),
@@ -1297,6 +1317,7 @@ impl ShardMachine {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         };
         let _ = tx;
+        crate::core::rql::sequence_catalog::entry_applied(&db, &c.ops);
         owner.release();
         self.applied.insert(c.database.clone(), index);
         log::debug!("certified: entry {index} of {} written", c.database);

@@ -150,7 +150,11 @@ where
                 return fail_statement(state, stream, code, &message).await;
             }
             // The counter as it stands, not as the row last wrote it ahead.
-            if let Some(live) = sequence::explicit(database.id, &name) {
+            // Where other nodes take values too, theirs may be further: the
+            // row covers them all, and leaves a gap.
+            if let Some(live) = sequence::explicit(database.id, &name)
+                && !(sequence_catalog::counted_elsewhere(database) && sequence_catalog::is_past(&def, &live))
+            {
                 def.last_value = live.last.load(std::sync::atomic::Ordering::SeqCst);
                 def.is_called = live.called.load(std::sync::atomic::Ordering::SeqCst);
             }

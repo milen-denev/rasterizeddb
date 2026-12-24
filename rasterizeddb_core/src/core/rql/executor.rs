@@ -15065,7 +15065,9 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
     }
     if statement.restart_identity {
         settle_restarts(database);
-        if let Err(e) = Box::pin(crate::core::rql::sequence_catalog::ensure_loaded(database)).await {
+        if !applied_here(database, tx)
+            && let Err(e) = Box::pin(crate::core::rql::sequence_catalog::ensure_loaded(database)).await
+        {
             return ddl_error(&e);
         }
         for table in &tables {
@@ -22571,6 +22573,11 @@ async fn seed_sequences(
     tx: TxId,
 ) -> Result<(), String> {
     let Some(target) = target else { return Ok(()) };
+    // Those `CREATE SEQUENCE` made, as they stand by now. (The apply of
+    // another node's insert takes no value.)
+    if !applied_here(database, tx) {
+        crate::core::rql::sequence_catalog::ensure_loaded(database).await?;
+    }
     let names: Vec<String> = crate::core::rql::sequence::named_by(&target.schema().defaults).collect();
     raise_sequences(database, &names, Some((table_name, target)), tx).await.map(drop)
 }
@@ -22892,7 +22899,8 @@ pub(crate) fn settle_restarts(database: &Database) {
 }
 
 /// Whether `schema` (table `table_name`'s) declares a serial column whose
-/// sequence this table has not raised to its floor in this process: what
+/// sequence this table has not raised to its floor in this process, or which
+/// another node may have moved since ([`crate::core::rql::sequence_catalog::is_behind`]): what
 /// [`seed_sequences`] would do anything for. One pass over the defaults; no
 /// allocation for a table without a `nextval` default, which is nearly every
 /// insert.
@@ -22910,8 +22918,9 @@ fn has_unseeded_sequence(
         crate::core::rql::column_default::expression_for(&field.name, &schema.defaults)
             .and_then(crate::core::rql::sequence::parse_nextval)
             .is_some_and(|name| {
-                !crate::core::rql::sequence::is_floored(database.id, &name, table_name)
-                    && !crate::core::rql::sequence::restarted_by(database.id, &name, database.transactions.top_level(tx))
+                (!crate::core::rql::sequence::is_floored(database.id, &name, table_name)
+                    && !crate::core::rql::sequence::restarted_by(database.id, &name, database.transactions.top_level(tx)))
+                    || crate::core::rql::sequence_catalog::is_behind(database)
             })
     })
 }
@@ -31383,6 +31392,10 @@ async fn insert_row_resolved(
             length: 0,
         });
 
+        // Another node's row says how far that one counted.
+        if database.replication.is_applying(tx) {
+            crate::core::rql::sequence_catalog::row_arrived(database.id, &table.schema, &insert_row);
+        }
         // A partitioned table routes the final row, defaults and
         // generated values included, to its partition, materializing
         // it on first write; the partition's own unique check is exact
