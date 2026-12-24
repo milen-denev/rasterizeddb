@@ -141,11 +141,42 @@ async fn load_in(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Resu
         for key in &parent.keys {
             let column = field(&fields, key)?;
             let kind = Kind::of(column)?;
-            casts.push(cast_of(column).unwrap_or(kind.cast()));
+            casts.push(rounding_cast(column, &schema).or_else(|| cast_of(column)).unwrap_or(kind.cast()));
             kinds.push(kind);
         }
         Some(Loaded { parent, kinds, casts, schema, fields })
     }))
+}
+
+/// The cast of a key declared `numeric(p, s)`, `timestamp(p)` or `time(p)`:
+/// a row is placed by its value as the column keeps it, rounded.
+fn rounding_cast(column: &SchemaField, schema: &TableSchema) -> Option<&'static str> {
+    use crate::core::rql::type_modifier::{TextTypmod, precision_of, scale_of};
+    // One text a declared type, for as long as the server runs.
+    static CASTS: parking_lot::Mutex<std::collections::BTreeSet<&'static str>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
+    let cast = match (Kind::of(column)?, column.text_typmod()) {
+        (Kind::Numeric, _) => {
+            let precision = precision_of(&column.name, &schema.type_modifiers)?;
+            format!("numeric({precision},{})", scale_of(&column.name, &schema.type_modifiers))
+        }
+        (kind @ (Kind::Timestamp | Kind::TimestampTz | Kind::Time), Some(TextTypmod::Precision(p))) if p < 6 => {
+            format!("{}({p})", kind.cast())
+        }
+        _ => return None,
+    };
+    let mut casts = CASTS.lock();
+    if let Some(known) = casts.get(cast.as_str()) {
+        return Some(*known);
+    }
+    let cast: &'static str = cast.leak();
+    casts.insert(cast);
+    Some(cast)
+}
+
+/// Whether a column written with `cast` ([`rounding_cast`]) may keep another
+/// value than `text`, which only the engine then reads.
+fn may_round(cast: &str, text: &str) -> bool {
+    cast.ends_with(')') && text.contains('.')
 }
 
 /// The partitions of a table, told apart by a row's key: what a row is in
@@ -436,6 +467,8 @@ async fn evaluate(
 fn printed(kind: Kind, value: &str) -> String {
     match kind {
         Kind::Int => value.to_string(),
+        // As PostgreSQL prints a constant of the type.
+        Kind::Numeric if value.starts_with(|c: char| c.is_ascii_digit()) && value.contains('.') => value.to_string(),
         _ => crate::auth::quote(value),
     }
 }
@@ -771,8 +804,8 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                     return Ok(Err(refuse(
                         "0A000",
                         format!(
-                            "a column of this type cannot be a partition key here: \"{key}\" must be an integer, date, \
-                             timestamp, timestamptz, text or uuid column"
+                            "a column of this type cannot be a partition key here: \"{key}\" must be an integer, numeric, \
+                             double precision, date, time, timestamp, timestamptz, bytea, text or uuid column"
                         ),
                     )));
                 };
@@ -787,7 +820,11 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                 if strategy == Strategy::Range && !kind.ordered() && !bucketed {
                     return Ok(Err(refuse(
                         "0A000",
-                        format!("PARTITION BY RANGE needs an integer, date, timestamp or timestamptz column; \"{key}\" is {}", kind.cast()),
+                        format!(
+                            "PARTITION BY RANGE needs an integer, numeric, double precision, date, time, timestamp, timestamptz or bytea \
+                             column; \"{key}\" is {}",
+                            kind.cast()
+                        ),
                     )));
                 }
                 named.push(column.name.clone());
@@ -2344,6 +2381,10 @@ fn constraints(loaded: &Loaded, conjuncts: &[lock_set::KeyConjunct]) -> Vec<KeyC
                         Kind::Text => to == "text",
                         Kind::Padded => matches!(to.as_str(), "text" | "bpchar"),
                         Kind::Uuid => to == "uuid",
+                        Kind::Numeric => matches!(to.as_str(), "numeric" | "decimal"),
+                        Kind::Double => to == "float8",
+                        Kind::Time => to == "time",
+                        Kind::Bytes => to == "bytea",
                     };
                     if same { read_plain(kind, &inner) } else { None }
                 }
@@ -3290,6 +3331,9 @@ impl Routes {
     /// The value of the key column at `column` a field's text is; `None` when
     /// only the engine can read it.
     pub(super) fn scalar(&self, column: usize, text: &str) -> Option<Scalar> {
+        if may_round(self.loaded.casts[column], text) {
+            return None;
+        }
         compared_instant_or_plain(self.loaded.kinds[column], text)
     }
 
@@ -3901,7 +3945,7 @@ async fn key_values(
             // out is the same default when the engine stores the row.
             match dp::plain_literal(&expression) {
                 Some(None) => {}
-                Some(Some(inner)) => match read_plain(kind, &inner) {
+                Some(Some(inner)) => match read_plain(kind, &inner).filter(|_| !may_round(loaded.casts[column], &inner)) {
                     Some(scalar) => {
                         keys[i][column] = Some(scalar);
                         texts[i][column] = Some(inner);

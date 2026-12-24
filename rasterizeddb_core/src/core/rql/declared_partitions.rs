@@ -28,14 +28,14 @@
 //!
 //! A bound is stored as the engine printed it after a cast to the key
 //! column's type (`SELECT CAST(<bound> AS <type>)`), and compared here as a
-//! [`Scalar`]: an integer, an instant, or text. The values of an `INSERT`
+//! [`Scalar`]: a number, an instant, bytes, or text. The values of an `INSERT`
 //! are brought to the same form, read straight from a plain literal or
 //! computed by the engine for anything else, and the value routed is the
 //! value stored. So routing never depends on how a literal was spelled.
 //!
-//! A `RANGE` key is one or more integer, `date`, `timestamp` or
-//! `timestamptz` columns, compared as a row; a `LIST` key is one column,
-//! which may also be `text` or `uuid`.
+//! A `RANGE` key is one or more integer, `numeric`, `double precision`,
+//! `date`, `time`, `timestamp`, `timestamptz` or `bytea` columns, compared as
+//! a row; a `LIST` key is one column, which may also be `text` or `uuid`.
 //!
 //! [`Registry`] keeps the names of the parents this process has seen, a
 //! superset of those any snapshot sees, so a statement naming none costs a
@@ -278,6 +278,10 @@ pub fn names_a_known_parent(database: &Database, sql: &str) -> bool {
 // Values and bounds
 // ---------------------------------------------------------------------------
 
+/// What a parent with such a key ([`Kind::is_later`]) has for settings, so
+/// that a copy of the files tells it.
+pub(crate) const LATER_KEY_TYPES: &str = "key_types=2";
+
 /// How a key column's values are compared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -294,6 +298,13 @@ pub enum Kind {
     /// side has them.
     Padded,
     Uuid,
+    /// `1.0` and `1.00` are one value.
+    Numeric,
+    /// `-0` is `0`, and `NaN` is one value above `infinity`.
+    Double,
+    /// A `time`: microseconds of the day, `24:00:00` above every other.
+    Time,
+    Bytes,
 }
 
 impl Kind {
@@ -309,6 +320,10 @@ impl Kind {
             DbType::STRING if matches!(field.text_typmod(), Some(crate::core::rql::type_modifier::TextTypmod::Bpchar(_))) => Kind::Padded,
             DbType::STRING if !field.json_text => Kind::Text,
             DbType::UUID => Kind::Uuid,
+            DbType::DECIMAL => Kind::Numeric,
+            DbType::F64 => Kind::Double,
+            DbType::TIME => Kind::Time,
+            DbType::BYTEA => Kind::Bytes,
             _ => return None,
         })
     }
@@ -316,6 +331,12 @@ impl Kind {
     /// Whether values of this kind have an order a range can use.
     pub fn ordered(self) -> bool {
         !matches!(self, Kind::Text | Kind::Padded | Kind::Uuid)
+    }
+
+    /// Whether a build before 1.2.10 has no such key
+    /// (`incompat::PARTITION_KEY_TYPES_V1`).
+    fn is_later(self) -> bool {
+        matches!(self, Kind::Numeric | Kind::Double | Kind::Time | Kind::Bytes)
     }
 
     /// The SQL type a value is cast to.
@@ -327,6 +348,10 @@ impl Kind {
             Kind::TimestampTz => "timestamptz",
             Kind::Text | Kind::Padded => "text",
             Kind::Uuid => "uuid",
+            Kind::Numeric => "numeric",
+            Kind::Double => "double precision",
+            Kind::Time => "time",
+            Kind::Bytes => "bytea",
         }
     }
 }
@@ -338,6 +363,103 @@ pub enum Scalar {
     /// Microseconds since 1970-01-01 00:00:00 UTC.
     Instant(i64),
     Text(String),
+    Number(Number),
+    /// A `double precision` by its bits, in the values' order
+    /// ([`double_order`]).
+    Double(u64),
+    Bytes(Vec<u8>),
+}
+
+/// A `numeric` as it compares, whatever scale it is written with.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Number {
+    /// `-infinity`, a negative number, zero, a positive one, `infinity`,
+    /// `NaN`: -2 to 3.
+    class: i8,
+    /// How many digits the whole part has; below zero, the zeros that follow
+    /// the point.
+    exponent: i64,
+    /// The digits from the first that is no zero to the last.
+    digits: Vec<u8>,
+}
+
+impl Number {
+    fn special(class: i8) -> Number {
+        Number { class, exponent: 0, digits: Vec::new() }
+    }
+
+    /// `[-+]digits[.digits]` or a special value; `None` for anything else (an
+    /// exponent), which the engine is then asked to compute.
+    fn parse(text: &str) -> Option<Number> {
+        let t = text.trim();
+        let (negative, t) = match t.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, t.strip_prefix('+').unwrap_or(t)),
+        };
+        if ["infinity", "inf"].iter().any(|word| t.eq_ignore_ascii_case(word)) {
+            return Some(Number::special(if negative { -2 } else { 2 }));
+        }
+        if t.eq_ignore_ascii_case("NaN") {
+            return (!negative).then(|| Number::special(3));
+        }
+        let (whole, fraction) = t.split_once('.').unwrap_or((t, ""));
+        let digits: Vec<u8> = whole.bytes().chain(fraction.bytes()).collect();
+        if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let Some(first) = digits.iter().position(|d| *d != b'0') else { return Some(Number::special(0)) };
+        let last = digits.iter().rposition(|d| *d != b'0').unwrap_or(first);
+        Some(Number {
+            class: if negative { -1 } else { 1 },
+            exponent: whole.len() as i64 - first as i64,
+            digits: digits[first..=last].to_vec(),
+        })
+    }
+}
+
+impl Ord for Number {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let size = || (self.exponent, &self.digits).cmp(&(other.exponent, &other.digits));
+        self.class.cmp(&other.class).then_with(|| if self.class < 0 { size().reverse() } else { size() })
+    }
+}
+
+impl PartialOrd for Number {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// The bits of `v` so that they are ordered, and equal, as PostgreSQL has the
+/// values: one zero, and one `NaN` above all.
+fn double_order(v: f64) -> u64 {
+    const SIGN: u64 = 1 << 63;
+    if v.is_nan() {
+        return u64::MAX;
+    }
+    let bits = if v == 0.0 { 0 } else { v.to_bits() };
+    if bits & SIGN == 0 { bits | SIGN } else { !bits }
+}
+
+/// `HH:MM[:SS[.ffffff]]`, to `24:00:00`, as microseconds of the day; `None`
+/// for anything else.
+fn parse_time_of_day(text: &str) -> Option<i64> {
+    let t = text.trim();
+    let two = |part: &str| (part.len() == 2 && part.bytes().all(|b| b.is_ascii_digit())).then(|| part.parse::<i64>().ok()).flatten();
+    let mut parts = t.split(':');
+    let (hour, minute) = (two(parts.next()?)?, two(parts.next()?)?);
+    let (second, micros) = match parts.next() {
+        None => (0, 0),
+        Some(rest) => {
+            let (second, fraction) = rest.split_once('.').unwrap_or((rest, "0"));
+            if fraction.is_empty() || fraction.len() > 6 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (two(second)?, format!("{fraction:0<6}").parse::<i64>().ok()?)
+        }
+    };
+    let at = (hour * 3600 + minute * 60 + second) * 1_000_000 + micros;
+    (parts.next().is_none() && minute < 60 && second < 60 && at <= 86_400_000_000).then_some(at)
 }
 
 /// Days since 1970-01-01 of a proleptic Gregorian date (Hinnant's
@@ -487,6 +609,17 @@ impl Scalar {
                         _ => c.is_ascii_hexdigit(),
                     });
                 shaped.then(|| Scalar::Text(text.to_ascii_lowercase()))
+            }
+            Kind::Numeric => Number::parse(text).map(Scalar::Number),
+            Kind::Double => {
+                // (One out of range is the engine's to refuse.)
+                crate::core::value_codec::parse_float8(text).map(|v| Scalar::Double(double_order(v)))
+            }
+            Kind::Time => parse_time_of_day(text).map(Scalar::Instant),
+            Kind::Bytes => {
+                let hex = text.strip_prefix("\\x").filter(|hex| hex.len() % 2 == 0 && hex.bytes().all(|b| b.is_ascii_hexdigit()))?;
+                let bytes = (0..hex.len()).step_by(2).map(|at| u8::from_str_radix(&hex[at..at + 2], 16));
+                bytes.collect::<Result<Vec<u8>, _>>().ok().map(Scalar::Bytes)
             }
         }
     }
@@ -709,6 +842,8 @@ pub fn bucket_of(value: Option<&Scalar>, buckets: u32) -> u32 {
         Some(Scalar::Int(v)) => eat(&(*v as i64).to_le_bytes()),
         Some(Scalar::Instant(v)) => eat(&v.to_le_bytes()),
         Some(Scalar::Text(t)) => eat(t.as_bytes()),
+        // Of no `partition_by` column.
+        Some(Scalar::Number(_) | Scalar::Double(_) | Scalar::Bytes(_)) => return 0,
     }
     // FNV's low bits are weak for short keys: mixed before the remainder.
     h ^= h >> 33;
@@ -1852,6 +1987,8 @@ struct StoredKey {
     column: u32,
     null_flag: Option<u32>,
     db_type: DbType,
+    /// A `numeric(p, s)` column's places.
+    scale: Option<u32>,
     kind: Kind,
 }
 
@@ -1877,6 +2014,16 @@ impl StoredKey {
             Kind::Timestamp | Kind::TimestampTz => bytes.try_into().ok().map(|b| Scalar::Instant(i64::from_le_bytes(b))),
             Kind::Text | Kind::Padded => std::str::from_utf8(bytes).ok().and_then(|t| Scalar::parse(self.kind, t)),
             Kind::Uuid => (bytes.len() == 16).then(|| Scalar::Text(crate::core::value_codec::format_uuid(bytes).to_ascii_lowercase())),
+            Kind::Double => bytes.try_into().ok().map(|b| Scalar::Double(double_order(f64::from_le_bytes(b)))),
+            Kind::Bytes => Some(Scalar::Bytes(bytes.to_vec())),
+            Kind::Numeric => {
+                let scale = self.scale.unwrap_or(crate::core::value_codec::DECIMAL_SCALE);
+                crate::core::rql::wide_numeric::read_cell(bytes, Some(scale)).and_then(|v| Scalar::parse(self.kind, &v.to_text()))
+            }
+            Kind::Time => {
+                let cell = crate::core::rql::expr::Value::Data { bytes: bytes.to_vec(), db_type: self.db_type.clone() };
+                Scalar::parse(self.kind, &crate::core::rql::expr::as_text(&cell))
+            }
         };
         scalar.map(Some).ok_or(())
     }
@@ -2085,6 +2232,7 @@ pub(crate) async fn row_bound(database: &Arc<Database>, schema: &TableSchema, tx
             column: field.write_order as u32,
             null_flag: nullable::flag_field(&field.name, &schema.fields).map(|f| f.write_order as u32),
             db_type: field.db_type.clone(),
+            scale: field.scale,
             kind: *kind,
         });
     }
@@ -2548,13 +2696,24 @@ pub async fn store_parent(
     use crate::auth::quote;
     ensure_table(database).await?;
     fence_time_unit(database, analytics)?;
+    let later = database.schema_view(name).is_some_and(|view| {
+        let is_key = |f: &SchemaField| !f.is_deleted && keys.iter().any(|k| f.name.eq_ignore_ascii_case(k));
+        view.schema().fields.iter().any(|f| is_key(f) && Kind::of(f).is_some_and(Kind::is_later))
+    });
+    if later {
+        database.require_on_disk(crate::core::database::incompat::PARTITION_KEY_TYPES_V1).map_err(|e| e.to_string())?;
+    }
     let recipe = serde_json::to_string(recipe).map_err(|e| e.to_string())?;
     let sql = format!(
         "INSERT INTO {PART_TABLE} (name, parent, strategy, key_column, bound, recipe) VALUES ({}, '', {}, {}, {}, {})",
         quote(&name.to_ascii_lowercase()),
         quote(strategy.word()),
         quote(&join_keys(keys)),
-        quote(&analytics.map(Options::encode).unwrap_or_default()),
+        quote(&match analytics {
+            Some(options) => options.encode(),
+            None if later => LATER_KEY_TYPES.to_string(),
+            None => String::new(),
+        }),
         quote(&recipe)
     );
     run(database, &sql, tx).await?;
@@ -2865,6 +3024,37 @@ mod tests {
         assert_eq!(Scalar::parse(Kind::TimestampTz, "infinity"), Some(Scalar::Instant(i64::MAX)));
         assert_eq!(Scalar::parse(Kind::Int, "-12"), Some(Scalar::Int(-12)));
         assert_eq!(Scalar::parse(Kind::Int, "1e3"), None);
+        let ordered = |kind, texts: &[&str]| {
+            let read: Vec<Scalar> = texts.iter().map(|t| Scalar::parse(kind, t).unwrap_or_else(|| panic!("{kind:?} {t}"))).collect();
+            assert!(read.windows(2).all(|w| w[0] < w[1]), "{kind:?} {read:?}");
+        };
+        ordered(Kind::Numeric, &["-Infinity", "-100", "-12.5", "-12", "-0.5", "-0.05", "0", "0.049", "0.05", "0.5", "9", "10", "10.01", "inf", "NaN"]);
+        ordered(Kind::Double, &["-inf", "-1e300", "-1.5", "-1e-300", "0", "1e-300", "0.1", "1.5", "1e300", "infinity", "nan"]);
+        ordered(Kind::Time, &["00:00", "00:00:00.000001", "00:00:01", "11:59:59.999999", "12:00", "24:00:00"]);
+        ordered(Kind::Bytes, &["\\x", "\\x00", "\\x7fff", "\\x80", "\\xFF"]);
+        for (kind, a, b) in [
+            (Kind::Numeric, "1.0", "001.000"),
+            (Kind::Numeric, "-0.00", "0"),
+            (Kind::Numeric, "100", "100.0"),
+            (Kind::Double, "-0", "0"),
+            (Kind::Double, "-nan", "NaN"),
+            (Kind::Time, "12:00", "12:00:00.0"),
+            (Kind::Bytes, "\\xab", "\\xAB"),
+        ] {
+            assert_eq!(Scalar::parse(kind, a).unwrap(), Scalar::parse(kind, b).unwrap());
+        }
+        for (kind, text) in [
+            (Kind::Numeric, "1e3"),
+            (Kind::Numeric, "."),
+            (Kind::Double, "1e400"),
+            (Kind::Time, "24:00:01"),
+            (Kind::Time, "04:05 PM"),
+            (Kind::Time, "12:00:60"),
+            (Kind::Bytes, "\\xa"),
+            (Kind::Bytes, "ab"),
+        ] {
+            assert_eq!(Scalar::parse(kind, text), None, "{kind:?} {text}");
+        }
         assert_eq!(Scalar::parse(Kind::Padded, " ab  "), Some(Scalar::Text(" ab".into())));
         assert_eq!(Scalar::parse(Kind::Text, "ab "), Some(Scalar::Text("ab ".into())));
         assert_eq!(parse_instant("2000-03-01", Kind::Date), Some(11_017 * day));

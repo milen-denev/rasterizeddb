@@ -102,10 +102,18 @@ Above the engine, as views are (`rql::declared_partitions`,
   known from the moment it is there. An `INSERT` into it on the receiving node
   is routed at once.
 
-A `RANGE` key is one or more (up to 32) integer, `date`, `timestamp` or
-`timestamptz` columns; a `LIST` key is one column, which may also be `text`
-or `uuid` (PostgreSQL's rule: 42P16 for a list of several). `MINVALUE` and
-`MAXVALUE` are read.
+A `RANGE` key is one or more (up to 32) integer, `numeric`, `double
+precision`, `date`, `time`, `timestamp`, `timestamptz` or `bytea` columns; a
+`LIST` key is one column, which may also be `text` or `uuid` (PostgreSQL's
+rule: 42P16 for a list of several). `MINVALUE` and `MAXVALUE` are read.
+
+`numeric`, `double precision`, `time` and `bytea` keys are new in 1.2.10. They
+compare as in PostgreSQL: `1.0` and `1.00` are one value, `-0` is `0`, and
+`NaN` is above `infinity`. A key declared `numeric(p, s)`, `timestamp(p)`,
+`timestamptz(p)` or `time(p)` places a row by the rounded value it keeps. A
+data directory with a parent that has such a key cannot be opened by an
+earlier version. A `real`, `boolean`, `interval`, `timetz` or `jsonb` column
+cannot be a key (`0A000`).
 
 A range key of several columns compares as PostgreSQL compares a row: the
 first column that differs decides, so `(2026, 6)` is below `(2026, 7)` and
