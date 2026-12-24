@@ -59,6 +59,7 @@ use std::io;
 use std::sync::Arc as StdArc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use crate::core::mvcc::TxId;
 use crate::core::storage_providers::backend::DbStorageProvider;
 use crate::core::storage_providers::traits::StorageIO;
 
@@ -81,6 +82,19 @@ struct Entry {
     /// hand-written `nextval` default, seeded from its own rows) can sit below
     /// this table's values.
     seeded_here: bool,
+    /// A `TRUNCATE … RESTART IDENTITY` began the counter again, in this
+    /// transaction, and what is `reserved` is of before.
+    restarted_by: Option<TxId>,
+    /// One has ended: the counter in memory is what to go on from, and the
+    /// reservation above it is no floor. Until the process ends; after a
+    /// crash the next value is past the reservation, a gap.
+    restarted: bool,
+}
+
+impl Entry {
+    fn at(reserved: i64) -> Entry {
+        Entry { reserved, seeded_here: false, restarted_by: None, restarted: false }
+    }
 }
 
 /// The durable `SERIAL` reservations of one partitioned table.
@@ -167,7 +181,7 @@ impl SerialSource {
             BTreeMap::new()
             })
             .into_iter()
-            .map(|(name, reserved)| (name, Entry { reserved, seeded_here: false }))
+            .map(|(name, reserved)| (name, Entry::at(reserved)))
             .collect();
         let tracked = !entries.is_empty();
         Ok(SerialSource {
@@ -198,15 +212,40 @@ impl SerialSource {
     /// left, this table drew values it already held. Either way the counter
     /// is at or above every value this table holds afterwards, so the entry
     /// is seeded here.
-    pub(crate) fn resume(&self, name: &str) -> bool {
+    ///
+    /// `committed`: whether a transaction that has ended did.
+    pub(crate) fn resume(&self, name: &str, committed: impl FnOnce(TxId) -> bool) -> bool {
         let mut entries = self.entries.lock();
         let Some(entry) = entries.get_mut(name) else {
             return false;
         };
-        crate::core::rql::sequence::seed(self.db_id, name, entry.reserved);
+        if let Some(tx) = entry.restarted_by.take() {
+            // Rolled back, the counter this process had is there again.
+            entry.restarted |= entry.seeded_here || committed(tx);
+        }
+        if !entry.restarted {
+            crate::core::rql::sequence::seed(self.db_id, name, entry.reserved);
+        }
         entry.seeded_here = true;
         self.tracked.store(true, Ordering::Release);
         true
+    }
+
+    /// Notes that `tx` empties the table and begins `name`'s counter again.
+    pub(crate) fn restart(&self, name: &str, tx: TxId) {
+        if let Some(entry) = self.entries.lock().get_mut(name) {
+            entry.restarted_by = Some(tx);
+        }
+    }
+
+    /// Forgets that this process's counter of `name` is ahead of the
+    /// table's rows: another member of the group has written some.
+    #[cfg(feature = "sharding_raft")]
+    pub(crate) fn written_elsewhere(&self, name: &str) {
+        let mut entries = self.entries.lock();
+        if entries.get(name).is_some_and(|e| e.restarted || e.restarted_by.is_some()) {
+            entries.remove(name);
+        }
     }
 
     /// Tracks `name`, whose counter the caller seeded from the maximum `last`
@@ -220,7 +259,7 @@ impl SerialSource {
             return;
         }
         let mut entries = self.entries.lock();
-        let entry = entries.entry(name.to_string()).or_insert(Entry { reserved: last, seeded_here: false });
+        let entry = entries.entry(name.to_string()).or_insert(Entry::at(last));
         entry.seeded_here |= seeded;
         self.tracked.store(true, Ordering::Release);
     }
@@ -236,7 +275,7 @@ impl SerialSource {
             let mut entries = self.entries.lock().clone();
             for (name, high) in highs {
                 let live = crate::core::rql::sequence::current(self.db_id, &name).is_some_and(|c| c >= high);
-                let entry = entries.entry(name).or_insert(Entry { reserved: high, seeded_here: false });
+                let entry = entries.entry(name).or_insert(Entry::at(high));
                 entry.reserved = entry.reserved.max(high);
                 entry.seeded_here |= live;
             }

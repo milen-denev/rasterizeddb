@@ -86,6 +86,8 @@ mod startup_tests;
 mod quiet_login_tests;
 #[cfg(test)]
 mod owner_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
+mod sequence_block_tests;
 #[cfg(test)]
 mod roles_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
@@ -6622,7 +6624,12 @@ fn take_temporaries(state: &mut SessionState, names: &std::collections::HashSet<
 /// or with comments, which are kept by the column's name.
 fn renamed_column(database: &Database, stmt: &str) -> Option<(String, String, String)> {
     use crate::core::rql::lexer_alter::{parse_alter_table, AlterAction};
-    if !(database.has_table(crate::core::rql::policies::POLICY_TABLE) || database.has_table(crate::core::rql::comments::COMMENT_TABLE))
+    let read_by = [
+        crate::core::rql::policies::POLICY_TABLE,
+        crate::core::rql::comments::COMMENT_TABLE,
+        crate::core::rql::sequence_catalog::SEQUENCE_TABLE,
+    ];
+    if !read_by.iter().any(|table| database.has_table(table))
         || !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"RENAME")
     {
         return None;
@@ -13574,8 +13581,7 @@ where
         Ok(ran) => ran,
         ran => Box::pin(around.ended(database, state, stream, ran)).await,
     };
-    let open = [state.statement_tx, state.transaction.as_ref().map(|t| t.id)];
-    crate::core::rql::sequence_catalog::flush(database, open).await;
+    crate::core::rql::sequence_catalog::flush(database).await;
     if !state.view_internal {
         temp_tables::end_of_transaction(database, state).await;
     }
@@ -13595,9 +13601,17 @@ where
         trigger_exec::after_table_ddl(database, state.current_tx(), &ddl).await;
         declared_partition_statements::after_table_ddl(database, state.current_tx(), &ddl).await;
         Box::pin(declared_partition_statements::counters_follow_rename(database, state, &ddl)).await;
+        let renamed = renamed_column(database, stmt);
+        Box::pin(sequence_statements::owned_follow(
+            database,
+            state,
+            &ddl,
+            renamed.as_ref().map(|(_, from, to)| (from.as_str(), to.as_str())),
+        ))
+        .await?;
         // The policies that name a renamed column follow it. A temporary
         // table has none, and hides the table of its name.
-        if let Some((table, from, to)) = renamed_column(database, stmt)
+        if let Some((table, from, to)) = renamed
             && !state.temp_tables.iter().any(|t| t.name == table)
             && let Err((_, e)) = crate::core::rql::policies::rename_column(database, &table, &from, &to, state.current_tx(), true).await
         {
@@ -13948,12 +13962,16 @@ where
     if let Some((mut sequence, alter)) = crate::core::rql::lexer_alter::serial_add_column(stmt) {
         // `IF NOT EXISTS` of a column that is there: nothing is done.
         let mut there = false;
+        let mut owner = None;
         if let Ok(crate::core::rql::lexer_alter::AlterTable {
             table_name,
             action: crate::core::rql::lexer_alter::AlterAction::AddColumn { name, db_type, if_not_exists, .. },
             ..
         }) = crate::core::rql::lexer_alter::parse_alter_table(&alter)
         {
+            // (A temporary table's by its real name, which its drop is by.)
+            let table = state.temp_tables.iter().find(|t| t.name == table_name).map_or(table_name.as_str(), |t| t.real.as_str());
+            owner = Some((crate::core::rql::sequence::sequence_name(&table_name, &name), format!("{table}.{name}")));
             there = if_not_exists
                 && database
                     .schema_view(&table_name)
@@ -13976,11 +13994,26 @@ where
             return send_command_complete(stream, "ALTER TABLE").await;
         }
         let made = Box::pin(privilege_statements::about_to_create(database, state, &sequence)).await;
+        // One that was there is somebody's: it is read, and not taken over.
+        if let Some((name, _)) = &owner {
+            let found = crate::core::rql::sequence_catalog::load(database, Some(&[name.clone()]), state.current_tx()).await;
+            if found.is_ok_and(|found| !found.is_empty()) {
+                owner = None;
+            }
+        }
         for sql in [sequence.as_str(), alter.as_str()] {
             if let Err(message) = Box::pin(view_statements::run_internal_ddl(database, state, sql)).await? {
                 let code = sqlstate_for(&message);
                 return fail_statement(state, stream, code, &message).await;
             }
+        }
+        // The column's own: `TRUNCATE … RESTART IDENTITY` restarts it, and it
+        // goes with the column.
+        if let Some((name, owned_by)) = owner
+            && let Err(message) =
+                Box::pin(crate::core::rql::sequence_catalog::set_owned_by(database, &name, &owned_by, state.current_tx())).await
+        {
+            return fail_statement(state, stream, sqlstate_for(&message), &message).await;
         }
         // A sequence with no owner is nobody's to call.
         if let Some(made) = made
@@ -18781,6 +18814,13 @@ async fn commit_block_inner(
         }
     }
     crate::core::rql::deferred_constraints::end_block(database, t.id);
+    if let Err(message) = Box::pin(crate::core::rql::sequence_catalog::reserve_with(database, t.id)).await {
+        database.block_ddl_abort(t.id).await;
+        database.abort_transaction(t.id);
+        flush_outcomes(database);
+        t.owner.release();
+        return Err((sqlstate_for(&message), message));
+    }
     // A serializable block that is the pivot of a dangerous structure
     // (`mvcc::ssi`): it rolls back instead. Passing marks it as committing,
     // and a failure further down ends in `abort_transaction`, which forgets
@@ -19386,6 +19426,9 @@ async fn check_before_prepare(database: &Arc<Database>, tx: crate::core::mvcc::T
         return Err((code, message));
     }
     deferred_constraints::end_block(database, tx);
+    if let Err(message) = Box::pin(crate::core::rql::sequence_catalog::reserve_with(database, tx)).await {
+        return Err((sqlstate_for(&message), message));
+    }
     if !database.transactions.ssi.precommit(tx) {
         return Err(("40001", crate::core::mvcc::ssi::FAILURE.to_string()));
     }

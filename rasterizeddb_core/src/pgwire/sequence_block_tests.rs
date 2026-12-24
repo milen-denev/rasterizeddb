@@ -1,0 +1,203 @@
+//! Sequences changed inside an open transaction: whose the values are, what
+//! another session waits for, and what a crash after the commit hands out.
+
+use super::correlated_subquery_tests::pg_rows;
+use super::owner_tests::{ok, send, session, Session};
+use super::*;
+
+async fn on_disk(dir: &std::path::Path, name: &str) -> Arc<Database> {
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let _ = crate::core::processor::concurrent_processor::ENABLE_CACHE.set(false);
+    Arc::new(Database::new_named(&dir.to_string_lossy(), false, name).await)
+}
+
+async fn one(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
+    let rows = pg_rows(db, s, sql).await;
+    rows.into_iter().map(|r| r[0].clone().unwrap_or_else(|| "NULL".into())).collect::<Vec<_>>().join(",")
+}
+
+/// A table with a serial column added later, and 40 rows.
+async fn table(db: &Arc<Database>, s: &mut Session, name: &str) {
+    ok(db, s, &format!("CREATE TABLE {name} (k int)")).await;
+    ok(db, s, &format!("ALTER TABLE {name} ADD COLUMN n BIGSERIAL")).await;
+    ok(db, s, &format!("INSERT INTO {name} (k) SELECT g FROM generate_series(1, 40) g")).await;
+}
+
+const SOON: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Mutations: `needing_reserve` that keeps what an open block has changed
+/// (every session waits for the block, and the block for itself); one
+/// `RESTARTED` entry for a sequence (41 in place of 1).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_in_an_open_block_holds_up_nobody() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = on_disk(dir.path(), "seq_block_open").await;
+    let (mut a, mut b) = (session(&db), session(&db));
+    table(&db, &mut a, "g").await;
+    ok(&db, &mut a, "CREATE TABLE other (k int)").await;
+    let ran = tokio::time::timeout(SOON, async {
+        ok(&db, &mut a, "BEGIN").await;
+        ok(&db, &mut a, "TRUNCATE g RESTART IDENTITY").await;
+        ok(&db, &mut a, "SAVEPOINT s").await;
+        ok(&db, &mut a, "TRUNCATE g RESTART IDENTITY").await;
+        ok(&db, &mut a, "ROLLBACK TO s").await;
+        ok(&db, &mut a, "INSERT INTO g (k) SELECT g FROM generate_series(1, 90) g").await;
+        ok(&db, &mut b, "INSERT INTO other VALUES (1)").await;
+        ok(&db, &mut a, "INSERT INTO g (k) SELECT g FROM generate_series(1, 90) g").await;
+        assert_eq!(one(&db, &mut b, "SELECT count(*) FROM other").await, "1");
+        ok(&db, &mut a, "COMMIT").await;
+        assert_eq!(one(&db, &mut b, "SELECT count(DISTINCT n) || ' ' || min(n) || ' ' || max(n) FROM g").await, "180 1 180");
+        // The same inside one statement.
+        ok(
+            &db,
+            &mut a,
+            "DO $$ BEGIN TRUNCATE g RESTART IDENTITY; BEGIN TRUNCATE g RESTART IDENTITY; RAISE EXCEPTION 'x'; \
+             EXCEPTION WHEN OTHERS THEN NULL; END; FOR i IN 1..100 LOOP INSERT INTO g (k) VALUES (i); END LOOP; END $$",
+        )
+        .await;
+        assert_eq!(one(&db, &mut b, "SELECT count(DISTINCT n) || ' ' || max(n) FROM g").await, "100 100");
+    });
+    ran.await.expect("a session waited for the block");
+}
+
+/// Mutations: `reserve_with` that writes nothing, or `write_ahead` that
+/// counts the row of an open block as written.
+#[tokio::test(flavor = "multi_thread")]
+async fn ids_of_a_committed_restart_are_not_given_again_after_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = on_disk(dir.path(), "seq_block_crash").await;
+        let (mut a, mut b) = (session(&db), session(&db));
+        table(&db, &mut a, "g").await;
+        ok(&db, &mut a, "INSERT INTO g (k) SELECT g FROM generate_series(1, 200) g").await;
+        ok(&db, &mut a, "BEGIN").await;
+        ok(&db, &mut a, "TRUNCATE g RESTART IDENTITY").await;
+        ok(&db, &mut a, "INSERT INTO g (k) SELECT g FROM generate_series(1, 10) g").await;
+        ok(&db, &mut b, "SELECT 1").await;
+        ok(&db, &mut a, "COMMIT").await;
+        ok(&db, &mut a, "DELETE FROM g").await;
+        // No clean stop.
+    }
+    let db = on_disk(dir.path(), "seq_block_crash").await;
+    let mut a = session(&db);
+    let next: i64 = one(&db, &mut a, "SELECT nextval('g_n_seq')").await.parse().unwrap();
+    assert!(next > 10, "{next} was given before the crash");
+    assert!(next < 100, "{next}: the restart was lost");
+}
+
+/// Mutations: `wait_until_free` that returns at once (values of a block that
+/// rolls back are handed out by it and again after it).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_waits_for_the_block_that_changes_its_sequence() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = on_disk(dir.path(), "seq_block_wait").await;
+    let (mut a, mut b) = (session(&db), session(&db));
+    ok(&db, &mut a, "CREATE SEQUENCE s").await;
+    assert_eq!(one(&db, &mut a, "SELECT nextval('s') FROM generate_series(1, 9)").await, "1,2,3,4,5,6,7,8,9");
+    for change in ["ALTER SEQUENCE s RESTART 500", "DROP SEQUENCE s", "ALTER SEQUENCE s RENAME TO s2", "ALTER SEQUENCE s INCREMENT 7"] {
+        let before: i64 = one(&db, &mut a, "SELECT nextval('s')").await.parse().unwrap();
+        ok(&db, &mut a, "BEGIN").await;
+        ok(&db, &mut a, change).await;
+        ok(&db, &mut b, "SET lock_timeout = '200ms'").await;
+        let refused = send(&db, &mut b, "SELECT nextval('s')").await.expect_err(change);
+        assert!(refused.contains("lock timeout"), "{change}: {refused}");
+        ok(&db, &mut b, "SET lock_timeout = 0").await;
+        let waits = tokio::time::timeout(std::time::Duration::from_millis(300), async {
+            one(&db, &mut b, "SELECT nextval('s')").await
+        });
+        // (Dropped with its wait: a client that left.)
+        assert!(waits.await.is_err(), "{change}: a value was handed out");
+        b = session(&db);
+        ok(&db, &mut a, "ROLLBACK").await;
+        let after = tokio::time::timeout(SOON, one(&db, &mut b, "SELECT nextval('s')")).await.expect(change);
+        assert_eq!(after, (before + 1).to_string(), "{change}: not where it was");
+    }
+    // One made in a block that rolls back is gone.
+    ok(&db, &mut a, "BEGIN").await;
+    ok(&db, &mut a, "CREATE SEQUENCE made START 7").await;
+    assert_eq!(one(&db, &mut a, "SELECT nextval('made')").await, "7");
+    ok(&db, &mut a, "ROLLBACK").await;
+    assert!(send(&db, &mut b, "SELECT nextval('made')").await.is_err());
+}
+
+/// Mutations: `restarted_with` that knows a sequence by its name; the
+/// privilege check without `restart_refusal`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_is_of_owned_sequences_and_their_owners() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = on_disk(dir.path(), "seq_block_owner").await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE SEQUENCE u_n_seq").await;
+    ok(&db, &mut s, "CREATE TABLE u (n bigint DEFAULT nextval('u_n_seq'), k int)").await;
+    ok(&db, &mut s, "INSERT INTO u (k) VALUES (1), (2)").await;
+    ok(&db, &mut s, "TRUNCATE u RESTART IDENTITY").await;
+    assert_eq!(one(&db, &mut s, "SELECT nextval('u_n_seq')").await, "3", "nobody's sequence was restarted");
+    // A column added over it reads it, and does not take it.
+    ok(&db, &mut s, "CREATE SEQUENCE w_n_seq").await;
+    ok(&db, &mut s, "CREATE TABLE w (k int)").await;
+    ok(&db, &mut s, "ALTER TABLE w ADD COLUMN n BIGSERIAL").await;
+    ok(&db, &mut s, "DROP TABLE w").await;
+    assert_eq!(one(&db, &mut s, "SELECT nextval('w_n_seq')").await, "1");
+
+    table(&db, &mut s, "o").await;
+    ok(&db, &mut s, "CREATE TABLE m (id BIGSERIAL, k int)").await;
+    ok(&db, &mut s, "INSERT INTO m (k) VALUES (1)").await;
+    ok(&db, &mut s, "CREATE ROLE lim").await;
+    ok(&db, &mut s, "GRANT TRUNCATE, SELECT, INSERT ON o, m TO lim").await;
+    ok(&db, &mut s, "SET ROLE lim").await;
+    for t in ["o", "m"] {
+        let refused = send(&db, &mut s, &format!("TRUNCATE {t} RESTART IDENTITY")).await.expect_err(t);
+        assert!(refused.contains("must be owner of sequence"), "{refused}");
+    }
+    ok(&db, &mut s, "TRUNCATE o").await;
+    ok(&db, &mut s, "RESET ROLE").await;
+    assert_eq!(one(&db, &mut s, "SELECT nextval('o_n_seq')").await, "41");
+}
+
+/// A serial column added later owns its sequence as one made with the table
+/// does: it follows a rename and goes with the column and the table.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_added_columns_sequence_goes_where_the_column_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = on_disk(dir.path(), "seq_block_follow").await;
+    let mut s = session(&db);
+    let restarted = "SELECT nextval('a_n_seq')";
+    table(&db, &mut s, "a").await;
+    ok(&db, &mut s, "ALTER TABLE a RENAME TO b").await;
+    ok(&db, &mut s, "ALTER TABLE b RENAME COLUMN n TO m").await;
+    ok(&db, &mut s, "TRUNCATE b RESTART IDENTITY").await;
+    assert_eq!(one(&db, &mut s, restarted).await, "1");
+    // Another change of the table leaves it.
+    ok(&db, &mut s, "ALTER TABLE b ADD COLUMN x int").await;
+    assert_eq!(one(&db, &mut s, restarted).await, "2");
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "ALTER TABLE b DROP COLUMN m").await;
+    ok(&db, &mut s, "ROLLBACK").await;
+    assert_eq!(one(&db, &mut s, restarted).await, "3");
+    ok(&db, &mut s, "ALTER TABLE b DROP COLUMN m").await;
+    assert!(send(&db, &mut s, restarted).await.is_err(), "it outlived its column");
+    table(&db, &mut s, "c").await;
+    ok(&db, &mut s, "DROP TABLE c").await;
+    assert!(send(&db, &mut s, "SELECT nextval('c_n_seq')").await.is_err(), "it outlived its table");
+}
+
+/// Mutation: `SerialSource::resume` that always seeds from the reservation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hash_partitioned_tables_ids_begin_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = on_disk(dir.path(), "seq_block_hash").await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE h (k int, id bigserial, PRIMARY KEY (k, id)) PARTITION BY HASH (k)").await;
+    let insert = "INSERT INTO h (k) SELECT g FROM generate_series(1, 20) g";
+    ok(&db, &mut s, insert).await;
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "TRUNCATE h RESTART IDENTITY").await;
+    ok(&db, &mut s, "ROLLBACK").await;
+    assert_eq!(one(&db, &mut s, "INSERT INTO h (k) VALUES (1) RETURNING id").await, "21");
+    ok(&db, &mut s, "TRUNCATE h RESTART IDENTITY").await;
+    ok(&db, &mut s, insert).await;
+    assert_eq!(one(&db, &mut s, "SELECT min(id) || ' ' || max(id) FROM h").await, "1 20");
+    ok(&db, &mut s, insert).await;
+    assert_eq!(one(&db, &mut s, "SELECT count(DISTINCT id) || ' ' || max(id) FROM h").await, "40 40");
+}

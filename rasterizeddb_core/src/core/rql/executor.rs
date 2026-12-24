@@ -15114,6 +15114,13 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
                             Ok(Some(crate::core::database::Relation::Plain(plain))) => {
                                 Box::pin(plain.restart_serial(&name, tx)).await.map_err(|e| e.to_string())
                             }
+                            // Not one that another member truncates: its rows
+                            // written after say how far that one got.
+                            #[cfg(feature = "sharding_raft")]
+                            Ok(Some(_)) if crate::core::shard::raft_apply::is_applying(database.id, tx) => Ok(()),
+                            Ok(Some(crate::core::database::Relation::Partitioned(pt))) => {
+                                pt.restart_serial(&name, tx).map_err(|e| e.to_string())
+                            }
                             Ok(_) => Ok(()),
                             Err(e) => Err(e),
                         };
@@ -22891,6 +22898,23 @@ pub(crate) fn settle_restarts(database: &Database) {
     });
 }
 
+/// Before an insert reads `defaults`: the sequences they read that another
+/// transaction is changing (`sequence_catalog::wait_until_free`).
+async fn free_sequences(
+    database: &Arc<Database>,
+    defaults: &[crate::core::rql::column_default::ColumnDefault],
+    tx: TxId,
+) -> Result<(), String> {
+    let names: Vec<String> = crate::core::rql::sequence::named_by(defaults).collect();
+    for name in names {
+        // One the table's own TRUNCATE restarts is held by the table's lock.
+        if crate::core::rql::sequence::explicit(database.id, &name).is_some() {
+            crate::core::rql::sequence_catalog::wait_until_free(database, &name, Some(tx)).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether `schema` (table `table_name`'s) declares a serial column whose
 /// sequence this table has not raised to its floor in this process: what
 /// [`seed_sequences`] would do anything for. One pass over the defaults; no
@@ -30268,6 +30292,9 @@ pub(crate) async fn insert_loaded_row(
         .await
         .ok()
         .flatten()?;
+    if crate::core::rql::sequence::any_changed() {
+        Box::pin(free_sequences(database, &table.schema.defaults, tx)).await.ok()?;
+    }
     if has_unseeded_sequence(database, table_name, &table.schema, tx) {
         let target = crate::core::database::Relation::Plain(table.clone());
         Box::pin(seed_sequences(database, table_name, Some(&target), tx)).await.ok()?;
@@ -32341,6 +32368,12 @@ async fn execute_with_need_inner(
             // in memory and a reopened database has not yet learned what the
             // table already holds. Skipped for a table with no serial column,
             // and after the first insert for one that has.
+            if crate::core::rql::sequence::any_changed()
+                && let Some(target) = target.as_ref()
+                && let Err(e) = Box::pin(free_sequences(&database, &target.schema().defaults, tx)).await
+            {
+                return ddl_error(&e);
+            }
             if target.as_ref().is_some_and(|t| has_unseeded_sequence(&database, &row_data.table_name, t.schema(), tx)) {
                 if let Err(e) = Box::pin(seed_sequences(&database, &row_data.table_name, target.as_ref(), tx)).await {
                     error!("{}", e);

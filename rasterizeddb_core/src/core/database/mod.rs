@@ -9078,7 +9078,7 @@ async fn run_native_query_in(
         }
         None => crate::core::stack_limit::answered(run_native_query(query, database.clone())).await,
     };
-    crate::core::rql::sequence_catalog::flush(&database, [None, None]).await;
+    crate::core::rql::sequence_catalog::flush(&database).await;
     response
 }
 
