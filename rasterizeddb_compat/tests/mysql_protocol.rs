@@ -2533,6 +2533,12 @@ async fn mysql_decimals_of_a_procedure_are_numbers() {
             "DECLARE d DOUBLE; SELECT f INTO d FROM dc WHERE id = 1; IF d < 30 THEN SET @r = 'less'; ELSE SET @r = d; END IF;",
             "100.5",
         ),
+        (
+            "d_small",
+            "DECLARE d DOUBLE; SELECT f * 1e-9 INTO d FROM dc WHERE id = 1; IF d < 30 THEN SET @r = 'less'; ELSE SET @r = 'more'; END IF;",
+            "less",
+        ),
+        ("d_of_text", "DECLARE n INT; SELECT '100' INTO n; IF n < 30.5 THEN SET @r = 'less'; ELSE SET @r = n; END IF;", "100"),
         // A function of text reads it as it is written.
         ("d_text", "DECLARE c DECIMAL(6,2) DEFAULT 12.5; SET @r = CONCAT(LENGTH(c), ' ', UPPER(c), ' ', TRIM(c));", "5 12.50 12.50"),
         ("d_text_user", "DECLARE c DECIMAL(6,2) DEFAULT 12.5; SET @held = c; SET @r = CONCAT(LENGTH(@held), ' ', LEFT(@held, 5));", "5 12.50"),
@@ -2559,6 +2565,71 @@ async fn mysql_decimals_of_a_procedure_are_numbers() {
     }
     let e = c.execute("CALL d_set(100000000000)").await.unwrap_err();
     assert_eq!(code(&e).0, Some(1264), "{e}");
+}
+
+/// `SELECT … INTO @v` outside a procedure made a table named as the
+/// variable's value, and left the variable NULL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_select_into_sets_user_variables() {
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE si (id INT PRIMARY KEY, x INT, d DECIMAL(12,2), s VARCHAR(20), f DOUBLE)").await.unwrap();
+    c.execute("INSERT INTO si VALUES (1, 10, 100.00, '100', 1e20), (2, 20, 5.5, 'abc', 1e-7)").await.unwrap();
+    async fn held(c: &mut sqlx::MySqlConnection, expression: &str) -> Option<String> {
+        let sql = format!("SELECT CAST({expression} AS CHAR)");
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).fetch_one(c).await.unwrap()
+    }
+    for (sql, expression, expected) in [
+        ("SELECT x INTO @v FROM si WHERE id = 1", "@v", "10"),
+        ("SELECT x FROM si WHERE id = 2 INTO @V", "@v", "20"),
+        ("SELECT x INTO @v FROM si WHERE id = 1 FOR UPDATE", "@v", "10"),
+        ("SELECT x, d INTO @v, @w FROM si WHERE id = 1", "CONCAT(@v, ' ', @w)", "10 100.00"),
+        ("SELECT 3 UNION SELECT 3 INTO @v", "@v", "3"),
+        ("WITH q AS (SELECT 9 AS n) SELECT n INTO @v FROM q", "@v", "9"),
+        ("SELECT f INTO @f FROM si WHERE id = 2", "IF(@f < 30, 'less', 'more')", "less"),
+        ("SELECT f INTO @f FROM si WHERE id = 1", "IF(@f < 30, 'less', 'more')", "more"),
+        ("SELECT d INTO @d FROM si WHERE id = 1", "IF(@d < 30, 'less', 'more')", "more"),
+        ("SELECT COUNT(*) INTO @n FROM information_schema.columns WHERE table_name = 'si'", "@n", "5"),
+    ] {
+        c.execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(held(&mut c, expression).await.as_deref(), Some(expected), "{sql}");
+    }
+
+    // No row: a warning, and the variables as they were.
+    c.execute("SET @v = 7").await.unwrap();
+    c.execute("SELECT x INTO @v FROM si WHERE id = 99").await.unwrap();
+    let warning = sqlx::raw_sql("SHOW WARNINGS").fetch_one(&mut c).await.unwrap();
+    assert_eq!(cell(&warning, 1), "1329");
+    for (sql, number) in [
+        ("SELECT x INTO @v FROM si", 1172),
+        ("SELECT x, d INTO @v FROM si WHERE id = 1", 1222),
+        ("SELECT x INTO @v, @w FROM si WHERE id = 99", 1222),
+        ("SELECT x INTO v FROM si WHERE id = 1", 1327),
+        ("SELECT x INTO @v, FROM si WHERE id = 1", 1064),
+        ("SELECT x INTO @v FROM si UNION SELECT 3", 3954),
+        ("SELECT (SELECT x INTO @v FROM si WHERE id = 1)", 3954),
+    ] {
+        let e = c.execute(sql).await.unwrap_err();
+        assert_eq!(code(&e).0, Some(number), "{sql}: {e}");
+        assert_eq!(held(&mut c, "@v").await.as_deref(), Some("7"), "{sql}");
+    }
+    let tables = sqlx::raw_sql("SHOW TABLES").fetch_all(&mut c).await.unwrap();
+    assert_eq!(tables.len(), 1, "no table was made");
+
+    // Prepared, with a parameter; and a failure inside a transaction leaves
+    // what that did.
+    sqlx::query("SELECT x INTO @p FROM si WHERE id = ?").bind(2).execute(&mut c).await.unwrap();
+    assert_eq!(held(&mut c, "@p").await.as_deref(), Some("20"));
+    c.execute("CREATE PROCEDURE bad() BEGIN DECLARE n INT; DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET @r = 'handled'; SELECT nope INTO n FROM si; END")
+        .await
+        .unwrap();
+    c.execute("START TRANSACTION").await.unwrap();
+    c.execute("UPDATE si SET x = 11 WHERE id = 1").await.unwrap();
+    c.execute("SELECT nope INTO @v FROM si").await.unwrap_err();
+    c.execute("CALL bad()").await.unwrap();
+    c.execute("COMMIT").await.unwrap();
+    assert_eq!(held(&mut c, "@r").await.as_deref(), Some("handled"));
+    assert_eq!(held(&mut c, "(SELECT x FROM si WHERE id = 1)").await.as_deref(), Some("11"));
 }
 
 /// An error in a handler's own body is not that handler's to handle.

@@ -167,7 +167,8 @@ without `FROM`, or `DO SLEEP(n)`; elsewhere it is refused.
   `DECLARE`, `SET`, `IF`, `CASE`, `WHILE`, `REPEAT`, `LOOP` with labels,
   `LEAVE`, `ITERATE`, `SELECT … INTO`, cursors, `CONTINUE`/`EXIT` handlers
   (`NOT FOUND`, `SQLEXCEPTION`, `SQLWARNING`, `SQLSTATE`, codes), `SIGNAL`,
-  `RESIGNAL`, nested `CALL`. A `CALL` answers with its queries' result sets
+  `RESIGNAL`, nested `CALL`. `SELECT … INTO @v` works outside a procedure
+  too; `INTO OUTFILE` is refused. A `CALL` answers with its queries' result sets
   and one OK, as MySQL does. Definitions are kept in the database's
   `__rdb_routines` table.
 - **`CREATE TEMPORARY TABLE`**: a table for the connection, which hides a

@@ -2533,6 +2533,9 @@ impl Session {
                 Box::pin(self.explain(sql, tokens, more, rows_mode)).await
             }
             Action::Data => {
+                if let Some(into) = super::routine::select_into(&tokens) {
+                    return Ok(Box::pin(self.select_into_variables(sql, into, more)).await);
+                }
                 let tokens = if reports::sleeps(&tokens) {
                     match Box::pin(self.sleep(sql, tokens)).await {
                         Ok(t) => t,
@@ -2746,6 +2749,102 @@ impl Session {
                 }
             },
         }
+    }
+
+    /// `SELECT … INTO @a, @b`; whether it succeeded. No row leaves the
+    /// variables as they are, with a warning.
+    async fn select_into_variables(
+        &mut self,
+        sql: &[u8],
+        into: Result<super::routine::SelectInto, MyError>,
+        more: bool,
+    ) -> bool {
+        let set: Result<bool, MyError> = async {
+            let (mut query, names) = into?;
+            if let Some(local) = names.iter().find(|n| !n.starts_with('@')) {
+                return Err(MyError::new(1327, "42000", format!("Undeclared variable: {local}")));
+            }
+            if reports::sleeps(&query) {
+                query = self.sleep(sql, query).await?;
+            }
+            let Some(row) = self.row_for(sql, query, names.len()).await? else { return Ok(false) };
+            for (name, value) in names.iter().zip(row) {
+                self.keep_user_var(name[1..].to_string(), value)?;
+            }
+            Ok(true)
+        }
+        .await;
+        match set {
+            Ok(found) => {
+                if !found {
+                    let none = no_data();
+                    self.warnings.push(("Warning".into(), none.code, none.message));
+                }
+                self.row_count = if found { 1 } else { -1 };
+                self.found_rows = u64::from(found);
+                let status = self.status(more);
+                let warnings = self.warnings.len() as u16;
+                results::write_ok(&mut self.io, u64::from(found), 0, status, warnings, "", false);
+                true
+            }
+            Err(e) => {
+                self.err(&e);
+                false
+            }
+        }
+    }
+
+    /// The one row a `SELECT … INTO` of `wanted` variables reads.
+    async fn row_for(&mut self, text: &[u8], query: Vec<Token>, wanted: usize) -> Result<Option<Vec<Value>>, MyError> {
+        let (columns, mut rows) = self.query_values(text, query).await?;
+        if columns != wanted {
+            return Err(MyError::new(1222, "21000", "The used SELECT statements have a different number of columns"));
+        }
+        if rows.len() > 1 {
+            return Err(MyError::new(1172, "42000", "Result consisted of more than one row"));
+        }
+        Ok(rows.pop())
+    }
+
+    /// How many columns a client's query has, and its rows, read here.
+    async fn query_values(&mut self, text: &[u8], tokens: Vec<Token>) -> Result<(usize, Vec<Vec<Value>>), MyError> {
+        self.own_database(&tokens)?;
+        self.load_names(&tokens).await;
+        self.load_columns_view(&tokens).await;
+        self.load_system_views(&tokens).await?;
+        let forward = self.translated(text, tokens, false)?;
+        let sql = forward.statements.last().cloned().unwrap_or_default();
+        let (fields, rows) = self.fetch_in_block(&sql).await.map_err(|e| results::error_from_engine(&e))?;
+        let value = |(k, cell): (usize, Option<String>)| value_of_cell(fields.get(k).map_or(25, |f| f.type_oid), cell);
+        let rows = rows.into_iter().map(|r| r.into_iter().enumerate().map(value).collect()).collect();
+        Ok((fields.len(), rows))
+    }
+
+    /// [`Self::fetch`] of a statement of the client's: in the transaction
+    /// that AUTOCOMMIT = 0 opens for it, and in an open one so that its
+    /// failure leaves what was done before (as [`Self::forward`]).
+    async fn fetch_in_block(&mut self, sql: &str) -> Result<(Vec<PgField>, Vec<Vec<Option<String>>>), PgNotice> {
+        if self.bridge().status == b'E' {
+            let _ = self.silent("ROLLBACK").await;
+        }
+        if !self.autocommit() && !self.bridge().in_block() {
+            let begin = self.begin_sql(None, None);
+            self.silent(&begin).await?;
+        }
+        if !self.bridge().in_block() {
+            return self.fetch(sql).await;
+        }
+        self.silent(&format!("SAVEPOINT {STATEMENT_SAVEPOINT}")).await?;
+        let read = self.fetch(sql).await;
+        if read.as_ref().is_err_and(|e| e.code == "40001" || e.code == "40P01") {
+            let _ = self.silent("ROLLBACK").await;
+            return read;
+        }
+        if read.is_err() {
+            let _ = self.silent(&format!("ROLLBACK TO SAVEPOINT {STATEMENT_SAVEPOINT}")).await;
+        }
+        let _ = self.silent(&format!("RELEASE SAVEPOINT {STATEMENT_SAVEPOINT}")).await;
+        read
     }
 
     fn ok_more(&mut self, more: bool) {
@@ -4163,7 +4262,10 @@ impl Session {
         // run as text at each execute, in the database it is then about.
         let elsewhere = match self.other_database(&tokens) {
             Ok(other) => {
-                other.is_some() || super::databases::filtered_by_parameter(&tokens) || reports::answered_here(&tokens)
+                other.is_some()
+                    || super::databases::filtered_by_parameter(&tokens)
+                    || reports::answered_here(&tokens)
+                    || super::routine::select_into(&tokens).is_some()
             }
             Err(e) => {
                 self.err(&e);
@@ -5077,7 +5179,18 @@ fn value_of_cell(oid: u32, text: Option<String>) -> Value {
             Value::Int(n) => Value::Num(n.to_string()),
             other => other,
         },
-        Some(v) => Value::Str(v),
+        // As the client is shown it: bytes that are text, a time without its
+        // zone. (A backslash is no plain byte to the engine that reads it back.)
+        Some(v) => {
+            let conv = match oid {
+                17 => results::Conv::Bytea,
+                1082 | 1114 => results::Conv::When,
+                1184 | 1266 => results::Conv::Zoned,
+                _ => return Value::Str(v),
+            };
+            let shown = String::from_utf8(results::text_value(conv, v.as_bytes()).into_owned());
+            Value::Str(shown.ok().filter(|s| !s.contains(['\\', '\0'])).unwrap_or(v))
+        }
     }
 }
 
@@ -5085,7 +5198,8 @@ fn truthy(v: &Value) -> bool {
     match v {
         Value::Null => false,
         Value::Int(n) => *n != 0,
-        Value::Num(n) => n.bytes().any(|b| matches!(b, b'1'..=b'9')),
+        // Its exponent makes no zero of it, and none of a zero.
+        Value::Num(n) => n.bytes().take_while(|b| !matches!(b, b'e' | b'E')).any(|b| matches!(b, b'1'..=b'9')),
         Value::Str(s) => {
             let t = s.trim();
             t.parse::<f64>()
@@ -5775,29 +5889,9 @@ impl Session {
         Ok(self.evaluate(&t).await?.unwrap_or(Value::Null))
     }
 
-    /// A query's rows, for the procedure (SELECT … INTO, a cursor).
-    async fn proc_query(
-        &mut self,
-        ctx: &ProcCtx,
-        tokens: &[Token],
-    ) -> Result<Vec<Vec<Value>>, MyError> {
-        let t = self.rename_temp_references(Self::subst(ctx, tokens));
-        self.own_database(&t)?;
-        let forward = self.translated(&ctx.text, t, false)?;
-        let sql = forward.statements.last().cloned().unwrap_or_default();
-        let (fields, rows) = self
-            .fetch(&sql)
-            .await
-            .map_err(|e| results::error_from_engine(&e))?;
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                r.into_iter()
-                    .enumerate()
-                    .map(|(k, c)| value_of_cell(fields.get(k).map(|f| f.type_oid).unwrap_or(25), c))
-                    .collect()
-            })
-            .collect())
+    /// A query of the procedure (SELECT … INTO's, a cursor's), as it is read.
+    fn proc_tokens(&self, ctx: &ProcCtx, tokens: &[Token]) -> Vec<Token> {
+        self.rename_temp_references(Self::subst(ctx, tokens))
     }
 
     fn assign_target(
@@ -5925,30 +6019,21 @@ impl Session {
             }
             match s {
                 S::Sql(tokens) => {
-                    if let Some((query, names)) = super::routine::select_into(tokens) {
-                        let rows = match self.proc_query(ctx, &query).await {
-                            Ok(r) => r,
+                    if let Some(into) = super::routine::select_into(tokens) {
+                        let (query, names) = match into {
+                            Ok(into) => into,
                             Err(e) => return self.raise(ctx, e, true).await,
                         };
-                        if rows.len() > 1 {
-                            return self
-                                .raise(
-                                    ctx,
-                                    MyError::new(
-                                        1172,
-                                        "42000",
-                                        "Result consisted of more than one row",
-                                    ),
-                                    true,
-                                )
-                                .await;
-                        }
-                        let Some(row) = rows.into_iter().next() else {
+                        let query = self.proc_tokens(ctx, &query);
+                        let row = match self.row_for(&ctx.text, query, names.len()).await {
+                            Ok(row) => row,
+                            Err(e) => return self.raise(ctx, e, true).await,
+                        };
+                        self.row_count = if row.is_some() { 1 } else { -1 };
+                        self.found_rows = u64::from(row.is_some());
+                        let Some(row) = row else {
                             return self.raise(ctx, no_data(), false).await;
                         };
-                        if row.len() != names.len() {
-                            return self.raise(ctx, MyError::new(1222, "21000", "The used SELECT statements have a different number of columns"), true).await;
-                        }
                         for (n, v) in names.iter().zip(row) {
                             if let Err(e) = self.assign_target(ctx, n, v) {
                                 return self.raise(ctx, e, true).await;
@@ -6169,8 +6254,9 @@ impl Session {
                             )
                             .await;
                     }
-                    let rows = match self.proc_query(ctx, &select).await {
-                        Ok(r) => r,
+                    let query = self.proc_tokens(ctx, &select);
+                    let rows = match self.query_values(&ctx.text, query).await {
+                        Ok((_, rows)) => rows,
                         Err(e) => return self.raise(ctx, e, true).await,
                     };
                     ctx.scopes[d]
