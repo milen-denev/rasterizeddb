@@ -897,7 +897,13 @@ fn row_named(schema: &crate::core::row::schema::TableSchema, img: &Image) -> Res
     if let Some(key) = identifying_key(schema)
         && !key.fields.iter().any(null)
     {
-        return Ok((key_predicate(schema, &key, img)?, None));
+        let mut filter = key_predicate(schema, &key, img)?;
+        // (`id = 0` finds a row whose `id` is NULL too; a statement's
+        // condition has this from `predicate_rewrite`.)
+        for flag in key.fields.iter().filter_map(|f| nullable::flag_field(&f.name, &schema.fields)) {
+            filter = format!("{} = 0 AND {filter}", flag.name);
+        }
+        return Ok((filter, None));
     }
     let whole = RowAsWritten::of(schema, cell)?;
     let narrowed = whole.narrowed_by(schema).map(|key| key_predicate(schema, &key, img)).transpose()?;

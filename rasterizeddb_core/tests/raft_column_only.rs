@@ -1196,10 +1196,12 @@ fn a_row_without_a_key_is_the_one_that_is_changed() {
 fn a_row_with_no_value_in_its_key_is_the_one_that_is_changed() {
     let mut group = Group::of(2);
     group.run("CREATE TABLE u (id INT UNIQUE, v INT)");
-    group.run("INSERT INTO u VALUES (0, 1), (NULL, 1), (NULL, 2)");
+    group.run("INSERT INTO u VALUES (NULL, 1), (0, 1), (NULL, 2)");
     group.run("CREATE TABLE p (k INT NOT NULL, a INT, v INT) PARTITION BY HASH (k)");
     group.run("INSERT INTO p VALUES (1, 0, 1), (1, NULL, 1), (2, NULL, 1), (2, 0, 1)");
     for (table, sql) in [
+        // (A NULL is kept as 0, and the first row has one.)
+        ("u", "UPDATE u SET v = 4 WHERE id = 0"),
         ("u", "UPDATE u SET v = 3 WHERE id IS NULL AND v = 1"),
         ("u", "DELETE FROM u WHERE v = 2"),
         ("p", "UPDATE p SET v = 3 WHERE a IS NULL AND k = 1"),

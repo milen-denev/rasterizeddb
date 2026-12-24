@@ -199,9 +199,9 @@ fn is_temp_table(t: &str) -> bool {
 
 /// Whether a replica can find the rows an UPDATE or a DELETE of `schema`'s
 /// table changes: by a key, or by every column as it is stored, which 1.2.9
-/// can only ask of values that compare exactly so. Asked before the leader changes a row, so that a statement no
-/// follower could apply fails there, alone; captured and sent, it halted
-/// every member of the group.
+/// can only ask of values that compare exactly so. Asked before the leader
+/// changes a row, so that a statement no follower could apply fails there,
+/// alone; captured and sent, it halted every member of the group.
 pub fn addressable(schema: &crate::core::row::schema::TableSchema) -> Result<(), String> {
     use crate::core::row::identifying_key::{identifying_key, whole_row_key};
     let name = &schema.name;

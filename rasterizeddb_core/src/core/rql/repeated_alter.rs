@@ -55,7 +55,11 @@ pub(super) async fn in_a_block(
     if plans.iter().filter(|(_, inline)| !inline).count() < 2
         || FOR_THE_OTHERS.try_with(|_| ()).is_ok()
         || !is_logged(database, table, tx)
-        || !owner().is_some_and(|o| matches!(o.kind, OwnerKind::Statement | OwnerKind::Native))
+        // (Its transaction is the statement's own, and not a block that the
+        // statement opened, whose rows another would not see.)
+        || !owner().is_some_and(|o| {
+            matches!(o.kind, OwnerKind::Statement | OwnerKind::Native) && o.owner.id() == database.transactions.top_level(tx)
+        })
         || database.block_keeps_rows(table)
     {
         return None;
