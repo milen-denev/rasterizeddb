@@ -2108,6 +2108,11 @@ pub(crate) fn rows_may_move<F: std::future::Future>(sql: &str, work: F) -> impl 
     MOVING.scope(updated_table(sql), work)
 }
 
+/// Whether `table` is what [`rows_may_move`] runs the `UPDATE` of.
+pub(crate) fn may_move_from(table: &str) -> bool {
+    MOVING.try_with(|moving| moving.as_ref().is_some_and(|name| name.eq_ignore_ascii_case(table))).unwrap_or(false)
+}
+
 /// The table an `UPDATE` writes, lowercased.
 fn updated_table(sql: &str) -> Option<String> {
     let (toks, _) = lock_set::tokens_spanned(sql);

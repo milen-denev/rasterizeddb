@@ -3207,6 +3207,20 @@ async fn fire_write(
             fired.done(table, *event, fields, all, assigned);
         }
     };
+    if event == Event::Update
+        && let Some(checks) = rls_check
+        && crate::core::rql::declared_partitions::may_move_from(table)
+    {
+        let _ = HELD_TO.try_with(|held| held.borrow_mut().push((table.to_string(), checks.new.clone(), checks.views.clone())));
+    }
+    let held_again: Vec<HeldTo> = if event == Event::Insert
+        && !row_triggers(Timing::Before, event).is_empty()
+        && crate::core::rql::declared_partitions::is_moving(database, table)
+    {
+        HELD_TO.try_with(|held| held.borrow().clone()).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let quoted = quote_ident(table);
     let stmt = stmt.trim().trim_end_matches(';').trim_end();
     let returning_list = crate::core::rql::lexer_ir::returning_split(stmt).map(|(_, tail)| tail.trim().to_string());
@@ -3824,6 +3838,20 @@ async fn fire_write(
             }
             if apart && event != Event::Delete && key_columns(schema).is_some() {
                 fired.wrote_row(table, key_match(schema, fields, &after));
+            }
+            for (label, policies, views) in &held_again {
+                match Box::pin(row_passes(database, state, label, fields, &after, policies, None, false)).await? {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(Err(violates(table))),
+                    Err(e) => return Ok(Err(e)),
+                }
+                for held in views {
+                    match Box::pin(row_passes(database, state, &held.label, fields, &after, &held.condition, None, false)).await? {
+                        Ok(true) => {}
+                        Ok(false) => return Ok(Err(("44000".into(), format!("new row violates check option for view \"{}\"", held.view)))),
+                        Err(e) => return Ok(Err(e)),
+                    }
+                }
             }
             // Row-level security: the row as stored, defaults filled.
             if let Some(checks) = rls_check {
@@ -4616,6 +4644,24 @@ const SEARCH_ROUNDS: usize = 8;
 /// What a part of a `WITH` fails with (27000) when a trigger another part
 /// fired has written its row.
 const WRITTEN_BY_A_TRIGGER: &str = "tuple to be updated was already modified by an operation triggered by the current command";
+
+/// What the rows an `UPDATE` changes in one partition are held to: the name
+/// they go by, the policies' condition, and the views'.
+type HeldTo = (String, String, Vec<crate::core::rql::view_targets::ViewCheck>);
+
+tokio::task_local! {
+    /// Of the `UPDATE` whose rows may move to another partition
+    /// ([`moving_rows`]).
+    static HELD_TO: std::cell::RefCell<Vec<HeldTo>>;
+}
+
+/// Runs `work`, an `UPDATE` of a parent's partitions and then the moves of
+/// the rows it put outside theirs. A `BEFORE INSERT` trigger of the new
+/// partition may change such a row, which is held to the policies and the
+/// views the `UPDATE` is held to again then, as in PostgreSQL.
+pub(super) fn moving_rows<F: std::future::Future>(work: F) -> impl std::future::Future<Output = F::Output> {
+    HELD_TO.scope(Default::default(), work)
+}
 
 /// The rows of `select` (`SELECT … FROM t`, no `WHERE` yet) under
 /// `where_clause`, locked, after the types of their columns. A subquery that

@@ -4296,6 +4296,9 @@ where
             }
             Ok(ran)
         })
+    } else if verb == "UPDATE" && counted < statements.texts.len() {
+        let part = run_each(database, state, &statements, verb, counted, result_formats, omit_description);
+        Box::pin(super::trigger_exec::moving_rows(part))
     } else {
         run_each(database, state, &statements, verb, counted, result_formats, omit_description)
     };
