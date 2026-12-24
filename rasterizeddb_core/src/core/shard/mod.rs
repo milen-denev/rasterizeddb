@@ -24,6 +24,8 @@ mod certified_sim;
 #[cfg(feature = "sharding_raft")]
 mod column_rows;
 #[cfg(feature = "sharding_raft")]
+pub mod entry_text;
+#[cfg(feature = "sharding_raft")]
 pub mod members;
 #[cfg(feature = "sharding_raft")]
 pub mod raft_apply;

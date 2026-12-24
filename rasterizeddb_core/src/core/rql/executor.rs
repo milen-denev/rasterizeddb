@@ -32727,12 +32727,7 @@ fn note_write(database: &Arc<Database>, tx: TxId, depth: usize, sql: &str, table
         // order with the row images (sharding-plan.md B3, Schema entries).
         #[cfg(feature = "sharding_raft")]
         if crate::core::shard::capture::active() && crate::core::shard::capture::is_ddl(sql) {
-            // With the zone it ran in, for members that read it.
-            let sql = if crate::core::shard::members::all_know().is_ok() {
-                crate::core::session_zone::marked(sql).into_owned()
-            } else {
-                sql.to_string()
-            };
+            let sql = crate::core::shard::entry_text::marked(sql);
             crate::core::shard::capture::record(database.id, tx, crate::core::shard::capture::Op::Ddl { sql });
             // A schema change stamps no row, so nothing marked the
             // transaction as writing, and its commit took the read-only
