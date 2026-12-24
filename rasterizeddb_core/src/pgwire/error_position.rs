@@ -63,6 +63,177 @@ pub(super) fn pg_wording(text: &str, message: &str) -> Option<String> {
     None
 }
 
+/// What an error says beside its message: PostgreSQL's DETAIL and HINT, which
+/// travel in the message inside the server.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct Told<'m> {
+    pub message: &'m str,
+    pub detail: Option<String>,
+    pub hint: Option<String>,
+}
+
+const CAST_IT: &str = "You will need to rewrite or cast the expression.";
+
+/// `message` taken apart. `called` is false where a function is named by a
+/// statement about it (`DROP FUNCTION f()`), for which there is no advice.
+pub(super) fn told<'m>(sqlstate: &str, message: &'m str, called: bool) -> Told<'m> {
+    let sentence = |text: &str| {
+        let mut text = text.to_string();
+        if let Some(first) = text.get(..1).map(str::to_ascii_uppercase) {
+            text.replace_range(..1, &first);
+        }
+        if !text.ends_with('.') {
+            text.push('.');
+        }
+        text
+    };
+    if let Some((head, hint)) = message.strip_suffix(')').and_then(|m| m.rsplit_once(" (HINT: ")) {
+        return Told { message: head, detail: None, hint: Some(sentence(hint)) };
+    }
+    let plain = Told { message, detail: None, hint: None };
+    let hint = |hint: String| Told { message, detail: None, hint: Some(hint) };
+    match sqlstate {
+        "42804" => {
+            let refused = [" cannot be implemented: ", " function result type: ", " expected record type: "];
+            if let Some((at, words)) = refused.iter().find_map(|w| message.find(*w).map(|at| (at, *w)))
+                && ["foreign key constraint \"", "structure of query does not match", "returned record type does not match"]
+                    .iter()
+                    .any(|head| message.starts_with(*head))
+            {
+                let colon = at + words.len() - ": ".len();
+                return Told { message: &message[..colon], detail: Some(sentence(&message[colon + 2..])), hint: None };
+            }
+            let assigned = (message.starts_with("column \"") && message.contains("\" is of type "))
+                || message.starts_with("subscripted assignment to \"");
+            if assigned && message.contains("expression is of type ") { hint(CAST_IT.to_string()) } else { plain }
+        }
+        "42883" => {
+            if let Some(operands) = message.strip_prefix("operator does not exist: ") {
+                // `- text`: an operator before its one operand.
+                let one = operands.starts_with(|c: char| "+-*/<>=~!@#%^&|`?".contains(c));
+                return hint(match one {
+                    true => "No operator matches the given name and argument type. You might need to add an explicit type cast.".to_string(),
+                    false => "No operator matches the given name and argument types. You might need to add explicit type casts.".to_string(),
+                });
+            }
+            let kind = ["function", "procedure"].into_iter().find(|kind| {
+                message.strip_prefix(*kind).is_some_and(|m| m.starts_with(' ')) && message.ends_with(") does not exist")
+            });
+            match kind {
+                Some(kind) if called => {
+                    hint(format!("No {kind} matches the given name and argument types. You might need to add explicit type casts."))
+                }
+                _ => plain,
+            }
+        }
+        _ => plain,
+    }
+}
+
+/// Whether `text` says something about functions rather than calling one.
+pub(super) fn is_about_functions(text: &str) -> bool {
+    let text = crate::core::sql_scan::after_leading_comments(text.trim_start());
+    ["DROP", "ALTER", "COMMENT", "GRANT", "REVOKE", "SECURITY", "CREATE"]
+        .iter()
+        .any(|w| crate::core::sql_scan::starts_with_keyword(text, w))
+}
+
+/// `message` without the words of the reader that met the error, where what is
+/// left is PostgreSQL's whole message.
+pub(super) fn plain_words(message: &str) -> &str {
+    let mut rest = message;
+    while let Some(inner) = ["could not compile the query plan: ", "subquery failed: "].iter().find_map(|w| rest.strip_prefix(*w)) {
+        rest = inner;
+    }
+    if rest.starts_with("operator does not exist: ") { rest } else { message }
+}
+
+/// PostgreSQL's error for a cast, or a column, of `text` to a type there is
+/// none of, whichever reader met it and however it worded that: 42704, or
+/// 3F000 where the type's schema is what does not exist. `held` tells of a
+/// type a client made.
+pub(super) fn missing_type(text: &str, message: &str, held: &dyn Fn(&str) -> bool) -> Option<(&'static str, String)> {
+    const SCHEMAS: [&str; 3] = ["public", "pg_catalog", "information_schema"];
+    let quoted = |start: &str, end: &str| Some(&message[message.find(start)? + start.len()..]).and_then(|r| r.split_once(end)).map(|(n, _)| n);
+    let written = if let Some(name) =
+        message.strip_suffix("\" does not exist").and_then(|m| m.rsplit_once("type \"")).filter(|(head, _)| head.is_empty() || head.ends_with(": "))
+    {
+        name.1
+    } else if let Some(name) = quoted("unknown type '", "' in a cast") {
+        name
+    } else if let Some(name) = quoted("cast to '", "' is not supported yet").or_else(|| quoted("column type '", "' is not supported yet")) {
+        name
+    } else if message.ends_with("' not found in schema") {
+        let item = message[..message.len() - "' not found in schema".len()].split_once('\'')?.1;
+        // (`id::nosuch AS x`: up to the name's end.)
+        let ty = item.rsplit_once("::")?.1.trim_start();
+        let end = ty.bytes().take_while(|b| is_identifier_byte(*b) || matches!(b, b'.' | b'"' | b'[' | b']')).count();
+        &ty[..end]
+    } else {
+        return None;
+    };
+    let (written, array) = match written.trim().strip_suffix("[]") {
+        Some(element) => (element, "[]"),
+        None => (written.trim(), ""),
+    };
+    let (mut schema, name) = match written.rsplit_once('.') {
+        Some((schema, name)) => (Some(schema.trim_matches('"').to_ascii_lowercase()), name),
+        None => (None, written),
+    };
+    let mut name = name.trim_matches('"').to_string();
+    if name.is_empty() || !name.bytes().all(is_identifier_byte) {
+        return None;
+    }
+    // As the client wrote it: a reader may have kept the schema for the type,
+    // dropped it, or folded the name.
+    let bytes = text.as_bytes();
+    let found = scan(text, |i| {
+        if bytes[i] == b'\'' {
+            return false;
+        }
+        let Some((first, end)) = name_at(text, i) else { return false };
+        let qualified = (bytes.get(end) == Some(&b'.')).then(|| name_at(text, end + 1)).flatten();
+        let named = |n: &str| n.eq_ignore_ascii_case(&name);
+        match (schema.clone(), qualified) {
+            (None, Some((second, _))) if (named(&first) && after_cast(text, i)) || (named(&second) && SCHEMAS.contains(&first.as_str())) => {
+                (schema, name) = (Some(first), second);
+                true
+            }
+            (Some(s), Some((second, _))) if first.eq_ignore_ascii_case(&s) && named(&second) => {
+                name = second;
+                true
+            }
+            (None, None) if named(&first) => {
+                name = first;
+                true
+            }
+            _ => false,
+        }
+    });
+    if found.is_none() {
+        name.make_ascii_lowercase();
+    }
+    if held(&name) {
+        return None;
+    }
+    match schema {
+        Some(schema) if !SCHEMAS.contains(&schema.as_str()) => Some(("3F000", format!("schema \"{schema}\" does not exist"))),
+        schema => {
+            let spelled = if name.bytes().all(|b| is_identifier_byte(b) && !b.is_ascii_uppercase()) { name.clone() } else { format!("\"{name}\"") };
+            crate::core::rql::expr::no_such_type(&spelled)?;
+            let schema = schema.map(|s| s + ".").unwrap_or_default();
+            Some(("42704", format!("type \"{schema}{name}{array}\" does not exist")))
+        }
+    }
+}
+
+/// Whether a type is what is written at `at`: after `::`, or the `AS` of a
+/// `CAST`.
+fn after_cast(text: &str, at: usize) -> bool {
+    let before = text[..at].trim_end();
+    before.ends_with("::") || before.len() >= 3 && before.is_char_boundary(before.len() - 3) && before[before.len() - 3..].eq_ignore_ascii_case(" as")
+}
+
 /// The 1-based character position in `text` of what `message` names, `None`
 /// when it names nothing found.
 pub(super) fn find(text: &str, message: &str) -> Option<usize> {
@@ -93,8 +264,17 @@ fn locate(text: &str, message: &str) -> Option<usize> {
             None => word(text, name, Some(false)),
         };
     }
+    if let Some(name) = between(message, "type \"", "\" does not exist") {
+        let name = name.strip_suffix("[]").unwrap_or(name);
+        return match name.split_once('.') {
+            Some((schema, name)) => qualified(text, schema, name),
+            None => word(text, name, Some(false)),
+        };
+    }
+    if let Some(schema) = between(message, "schema \"", "\" does not exist") {
+        return qualifier_use(text, schema);
+    }
     if let Some(name) = between(message, "relation \"", "\" does not exist")
-        .or_else(|| between(message, "type \"", "\" does not exist"))
         .or_else(|| between(message, "column reference \"", "\" is ambiguous"))
     {
         let name = name.rsplit('.').next().unwrap_or(name);
@@ -110,6 +290,7 @@ fn locate(text: &str, message: &str) -> Option<usize> {
     if let Some(rest) = message.strip_prefix("function ")
         && rest.ends_with(" does not exist")
         && let Some(open) = rest.find('(')
+        && !is_about_functions(text)
     {
         return match rest[..open].split_once('.') {
             // `public.f(1)`: at the qualifier, where PostgreSQL points.
@@ -308,6 +489,86 @@ mod tests {
         assert_eq!(pg_wording("", "Column 'a + b' not found in schema"), None);
         assert_eq!(find("INSERT INTO ep (id, nosuch) VALUES (1, 2)", "column \"nosuch\" of relation \"ep\" does not exist"), Some(21));
         assert_eq!(find("UPDATE ep SET nosuch = 1", "column \"nosuch\" of relation \"ep\" does not exist"), Some(15));
+    }
+
+    #[test]
+    fn a_type_there_is_none_of_is_named_however_it_was_met() {
+        let missing = |text: &str, message: &str| missing_type(text, message, &|name| name == "mood");
+        let no_type = |name: &str| Some(("42704", format!("type \"{name}\" does not exist")));
+        let no_schema = Some(("3F000", "schema \"nosuch\" does not exist".to_string()));
+        for (text, message, want) in [
+            ("SELECT id::nosuch FROM t", "Column 'id::nosuch' not found in schema", no_type("nosuch")),
+            ("SELECT id::nosuch AS x FROM t", "Column 'id::nosuch AS x' not found in schema", no_type("nosuch")),
+            ("SELECT * FROM t WHERE id::NoSuch = 1", "unknown type 'NoSuch' in a cast", no_type("nosuch")),
+            ("SELECT id::nosuch[] FROM t", "type \"nosuch[]\" does not exist", no_type("nosuch[]")),
+            ("SELECT id::public.nosuch FROM t", "type \"public.nosuch\" does not exist", no_type("public.nosuch")),
+            ("SELECT 'a'::pg_catalog.nosuch", "type \"nosuch\" does not exist", no_type("pg_catalog.nosuch")),
+            ("INSERT INTO t SELECT id::nosuch FROM t", "subquery failed: type \"nosuch\" does not exist", no_type("nosuch")),
+            ("CREATE TABLE t (x nosuch)", "column type 'NOSUCH' is not supported yet", no_type("nosuch")),
+            ("CREATE TABLE t (x nosuch.y)", "column type 'NOSUCH.Y' is not supported yet", no_schema.clone()),
+            ("SELECT 1::nosuch.x", "cast to 'nosuch.x' is not supported yet", no_schema.clone()),
+            ("SELECT id::nosuch.x FROM t", "Column 'id::nosuch.x' not found in schema", no_schema.clone()),
+            ("SELECT * FROM t WHERE id::nosuch.x = 1", "unknown type 'nosuch' in a cast", no_schema.clone()),
+            // A type there is, and what is no cast at all.
+            ("SELECT * FROM t WHERE e::mood = 1", "unknown type 'mood' in a cast", None),
+            ("SELECT id::xml FROM t", "Column 'id::xml' not found in schema", None),
+            ("SELECT nosuch FROM t", "Column 'nosuch' not found in schema", None),
+        ] {
+            assert_eq!(missing(text, message), want, "{text}");
+        }
+        assert_eq!(find("SELECT id::public.nosuch FROM t", "type \"public.nosuch\" does not exist"), Some(12));
+        assert_eq!(find("SELECT 1::nosuch.x", "schema \"nosuch\" does not exist"), Some(11));
+        assert_eq!(find("SELECT id::nosuch[] FROM t", "type \"nosuch[]\" does not exist"), Some(12));
+    }
+
+    #[test]
+    fn a_detail_and_a_hint_are_fields_of_their_own() {
+        let parts = |code: &str, message: &str| {
+            let told = told(code, message, true);
+            (told.message.to_string(), told.detail, told.hint)
+        };
+        let s = str::to_string;
+        for (code, message, want) in [
+            (
+                "42804",
+                "column \"n\" is of type integer but expression is of type text",
+                ("column \"n\" is of type integer but expression is of type text", None, Some(CAST_IT)),
+            ),
+            (
+                "42804",
+                "structure of query does not match function result type: Number of returned columns (1) does not match expected column count (2)",
+                (
+                    "structure of query does not match function result type",
+                    Some("Number of returned columns (1) does not match expected column count (2)."),
+                    None,
+                ),
+            ),
+            (
+                "42804",
+                "column \"t\" cannot be cast automatically to type integer (HINT: you might need to specify \"USING t::integer\")",
+                (
+                    "column \"t\" cannot be cast automatically to type integer",
+                    None,
+                    Some("You might need to specify \"USING t::integer\"."),
+                ),
+            ),
+            (
+                "42883",
+                "operator does not exist: - text",
+                (
+                    "operator does not exist: - text",
+                    None,
+                    Some("No operator matches the given name and argument type. You might need to add an explicit type cast."),
+                ),
+            ),
+            ("42804", "UNION types integer and text cannot be matched", ("UNION types integer and text cannot be matched", None, None)),
+            ("XX000", "a (HINT: b", ("a (HINT: b", None, None)),
+        ] {
+            assert_eq!(parts(code, message), (s(want.0), want.1.map(s), want.2.map(s)), "{message}");
+        }
+        assert_eq!(told("42883", "function f() does not exist", false).hint, None);
+        assert_eq!(plain_words("could not compile the query plan: operator does not exist: integer = text"), "operator does not exist: integer = text");
+        assert_eq!(plain_words("could not compile the query plan: x"), "could not compile the query plan: x");
     }
 
     #[test]

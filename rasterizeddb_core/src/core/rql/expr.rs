@@ -9477,7 +9477,7 @@ fn negate(inner: Expr) -> Result<Expr, String> {
             }),
             DbType::INTERVAL,
         ),
-        other => return Err(format!("operator does not exist: - {}", other)),
+        other => return Err(format!("operator does not exist: - {}", crate::core::value_codec::pg_input_type_name(&other))),
     };
     Ok(Expr::Arith(
         Box::new(Expr::Literal {

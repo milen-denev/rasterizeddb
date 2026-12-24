@@ -2103,8 +2103,8 @@ source) all run now and are no longer gaps. What is still missing:
   `SELECT … INTO r` gives the same. `EXECUTE` runs several statements in one
   text, with `INTO [STRICT]` and `USING`. PL/pgSQL has `FOUND`, `GET [STACKED]
   DIAGNOSTICS` with every item but `PG_CONTEXT` and `PG_EXCEPTION_CONTEXT`
-  (`PG_EXCEPTION_DETAIL` is empty where the server sends no detail with the
-  error, as for a duplicate key, and `PG_EXCEPTION_HINT` always is),
+  (`PG_EXCEPTION_DETAIL` and `PG_EXCEPTION_HINT` are empty where the server
+  sends neither with the error, as for a duplicate key),
   `RETURN NEXT` and `RETURN QUERY [EXECUTE]`, whose columns must have the
   types the function returns. A function that
   returns a set is called in a `FROM` list, or in a select list, as

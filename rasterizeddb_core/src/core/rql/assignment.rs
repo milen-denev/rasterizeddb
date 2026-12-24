@@ -188,6 +188,9 @@ fn branch_kinds(database: &Database, source: &str) -> Option<(Vec<Typed>, bool)>
 /// Whether an element, or a slice, of type `to` takes a value of type `from`:
 /// [`assignable`], and of two arrays by their elements.
 pub(crate) fn takes(from: i64, to: i64) -> bool {
+    if from == STRINGS_JOINED {
+        return !takes_no_joined(to);
+    }
     let element = |oid: i64| i32::try_from(oid).ok().and_then(crate::pg_params::array_element_oid).map(i64::from);
     match (element(from), element(to)) {
         (Some(from), Some(to)) => assignable(from, to),
@@ -198,6 +201,21 @@ pub(crate) fn takes(from: i64, to: i64) -> bool {
     }
 }
 
+/// What two strings and nothing else joined are where their type matters
+/// ([`joins_strings`]).
+pub(crate) const STRINGS_JOINED: i64 = -25;
+
+/// Whether `value` is strings alone, joined: a text, unless they stand for
+/// parameters that are arrays, documents or byte strings.
+fn joins_strings(value: &str) -> bool {
+    concatenated(value).is_some_and(|parts| parts.iter().all(|p| is_string(p)))
+}
+
+/// Whether nothing that `||` gives can be assigned to a `to`.
+fn takes_no_joined(to: i64) -> bool {
+    matches!(family(to), Some(Family::Number | Family::Boolean | Family::Moment | Family::Uuid))
+}
+
 /// The type of `value` among the columns of the `FROM` list `sources`, where
 /// its spelling fixes one.
 pub(crate) fn known_type(database: &Database, sources: Option<&str>, value: &str) -> Option<i64> {
@@ -206,6 +224,7 @@ pub(crate) fn known_type(database: &Database, sources: Option<&str>, value: &str
     }
     match (Scope { database, sources, seen: Default::default() }).kind(value) {
         Typed::Known(oid) => Some(oid),
+        _ if joins_strings(value.trim()) => Some(STRINGS_JOINED),
         _ => None,
     }
 }
@@ -471,7 +490,11 @@ fn update_refusal(database: &Database, head: &str) -> Option<String> {
     }
     let scope = Scope { database, sources: Some(&sources), seen: Default::default() };
     judged.iter().find_map(|((name, to), value)| {
-        let Typed::Known(from) = scope.kind(value) else { return None };
+        let from = match scope.kind(value) {
+            Typed::Known(from) => from,
+            _ if joins_strings(value) && takes_no_joined(*to) => 25,
+            _ => return None,
+        };
         (!assignable(from, *to)).then(|| mismatch(name, *to, from))
     })
 }
@@ -542,6 +565,10 @@ mod tests {
             assert_eq!(spelled_type(v), None, "{v}");
         }
         assert_eq!(concatenated("a || 'b|c' || f(x, y)"), Some(vec!["a", "'b|c'", "f(x, y)"]));
+        assert!(joins_strings("'5' || '6'") && !joins_strings("'5'") && !joins_strings("a || '6'"));
+        // (Strings may stand for arrays, documents or byte strings.)
+        assert!(!takes(STRINGS_JOINED, 23) && !takes(STRINGS_JOINED, 2950) && takes(STRINGS_JOINED, 1007) && takes(STRINGS_JOINED, 3802));
+        assert!(takes(STRINGS_JOINED, 25) && takes(STRINGS_JOINED, 17) && takes(STRINGS_JOINED, 99_999));
         assert_eq!(concatenated("a | b"), None);
         assert_eq!(concatenated("a"), None);
         assert!(is_string("'it''s'") && !is_string("'a' + 'b'") && !is_string("a"));

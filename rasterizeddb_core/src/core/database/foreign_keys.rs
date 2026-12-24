@@ -48,6 +48,10 @@ impl Database {
             .map(|c| c.name.as_str())
             .chain(ct.unique_keys.iter().map(|k| k.name.as_str()))
             .collect();
+        let declared = |column: &str| {
+            let c = ct.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column))?;
+            Some((c.data_type.clone(), crate::core::rql::type_modifier::text_typmod_of(&c.name, &ct.type_modifiers)))
+        };
         for (i, fk) in ct.foreign_keys.iter().enumerate() {
             if let Some(missing) = fk.columns.iter().find(|column| {
                 !ct.columns
@@ -76,14 +80,14 @@ impl Database {
             // Each pair's types (42804), against the parent as it is now or
             // as this statement declares it.
             for (at, (column, parent_column)) in fk.columns.iter().zip(&fk.parent_columns).enumerate() {
-                let child_type = ct.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column)).map(|c| &c.data_type);
+                let child_type = declared(column);
                 let parent_type = if fk.parent_table.eq_ignore_ascii_case(&ct.table_name) {
-                    ct.columns.iter().find(|c| c.name.eq_ignore_ascii_case(parent_column)).map(|c| c.data_type.clone())
+                    declared(parent_column)
                 } else {
                     self.column_type(&fk.parent_table, parent_column)
                 };
                 if let (Some(child), Some(parent)) = (child_type, parent_type)
-                    && let Some(why) = crate::core::rql::foreign_key::type_refusal(fk, at, child, &parent)
+                    && let Some(why) = crate::core::rql::foreign_key::type_refusal(fk, at, &child, &parent)
                 {
                     return Some(why);
                 }
@@ -103,9 +107,9 @@ impl Database {
                 return Some(format!("table \"{child}\" has foreign key \"{}\" naming \"{}\": {why}", fk.name, ct.table_name));
             }
             for (at, (column, parent_column)) in fk.columns.iter().zip(&fk.parent_columns).enumerate() {
-                let parent_type = ct.columns.iter().find(|c| c.name.eq_ignore_ascii_case(parent_column)).map(|c| &c.data_type);
+                let parent_type = declared(parent_column);
                 if let (Some(child_type), Some(parent)) = (self.column_type(&child, column), parent_type)
-                    && let Some(why) = crate::core::rql::foreign_key::type_refusal(&fk, at, &child_type, parent)
+                    && let Some(why) = crate::core::rql::foreign_key::type_refusal(&fk, at, &child_type, &parent)
                 {
                     return Some(why);
                 }
@@ -162,13 +166,13 @@ impl Database {
     }
 
     /// The declared type of `table`'s live column `column`, if both exist.
-    pub(crate) fn column_type(&self, table: &str, column: &str) -> Option<crate::core::db_type::DbType> {
+    pub(crate) fn column_type(&self, table: &str, column: &str) -> Option<crate::core::rql::foreign_key::KeyType> {
         let view = self.schema_view(table)?;
         view.schema()
             .fields
             .iter()
             .find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column))
-            .map(|f| f.db_type.clone())
+            .map(|f| (f.db_type.clone(), f.text_typmod()))
     }
 
     /// Why `fk` cannot reference its parent, a table other than the one

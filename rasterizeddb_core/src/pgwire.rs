@@ -9889,6 +9889,16 @@ where
         _ => None,
     };
     let message = null_message.as_deref().unwrap_or(message);
+    // A type there is none of, in PostgreSQL's words (42704, 3F000).
+    let missing = error_position::missing_type(&state.error_text, message, &|name| {
+        state.catalog.get(&state.database_name).is_none_or(|d| {
+            d.types.contains(name) || d.domains.contains(name) || (message.contains("column type '") && d.schema_view(name).is_some())
+        })
+    });
+    let (sqlstate, message) = match &missing {
+        Some((code, worded)) => (*code, worded.as_str()),
+        None => (sqlstate, message),
+    };
     // `'(1,x)'::t`: a table's row type is one, though nothing casts to it
     // yet; the cast's reader does not know the tables.
     let row_type = message
@@ -9914,6 +9924,7 @@ where
         Some((code, worded)) => (*code, worded.as_str()),
         None => (sqlstate, message),
     };
+    let message = error_position::plain_words(message);
     // `WHERE CURRENT OF c` with no cursor open was read as a column `c`.
     let no_cursor = matches!(sqlstate, "42703" | "42601")
         .then(|| cursors::no_cursor(state, &state.error_text))
@@ -9986,7 +9997,8 @@ where
     let worded = if sqlstate == "42703" { error_position::pg_wording(&state.error_text, message) } else { None };
     let message = worded.as_deref().unwrap_or(message);
     let position = state.error_base.and_then(|base| error_position::find(&state.error_text, message).map(|p| p + base));
-    send_error_response_at(stream, sqlstate, message, position).await
+    let called = !error_position::is_about_functions(&state.error_text);
+    send_error_response_at(stream, sqlstate, message, position, called).await
 }
 
 /// The code a failure the planning paths report as a syntax error (42601)
@@ -17765,7 +17777,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // as XX000. The vaults' own codes are here too (an unknown key 42704, an
     // existing one 42710, a bad argument 22023, …), which matched no phrase.
     for code in [
-        "RDB02", "RDB03", "57P03", "0A000", "22003", "42501", "XX000", "55000", "XX001", "42601", "42704", "42P01",
+        "RDB02", "RDB03", "57P03", "3F000", "0A000", "22003", "42501", "XX000", "55000", "XX001", "42601", "42704", "42P01",
         "42710", "22023", "22021", "42809", "42602", "58030", "22007", "22001", "25001", "08007", "25006",
         "53100", "3D000", "08P01", "21000", "22008", "22012", "22014", "22P02", "23502", "23503", "23505", "23514",
         "25P01", "28000", "2BP01", "40001", "42702", "42703", "42803", "42804", "42883", "42939", "42P10", "42P17",
@@ -18402,7 +18414,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         "42P17"
     } else if has("missing from-clause entry for table") {
         "42P01"
-    } else if (has("unknown type") && has("in a cast")) || (has_raw("type \"") && has("\" does not exist")) {
+    } else if (has("unknown type") && has("in a cast")) || (has_raw("type \"") && has("type ") && has(" does not exist")) {
         // `x::nosuchtype`: undefined_object, as PostgreSQL's "type … does
         // not exist".
         "42704"
@@ -24831,12 +24843,19 @@ async fn send_error_response<S>(stream: &mut S, sqlstate: &str, message: &str) -
 where
     S: AsyncWrite + Unpin,
 {
-    send_error_response_at(stream, sqlstate, message, None).await
+    send_error_response_at(stream, sqlstate, message, None, true).await
 }
 
 /// [`send_error_response`] with the statement position the error points at
-/// (the `P` field: 1-based, in characters), as PostgreSQL sends it.
-async fn send_error_response_at<S>(stream: &mut S, sqlstate: &str, message: &str, position: Option<usize>) -> io::Result<()>
+/// (the `P` field: 1-based, in characters), as PostgreSQL sends it. `called`
+/// is `error_position::told`'s.
+async fn send_error_response_at<S>(
+    stream: &mut S,
+    sqlstate: &str,
+    message: &str,
+    position: Option<usize>,
+    called: bool,
+) -> io::Result<()>
 where
     S: AsyncWrite + Unpin,
 {
@@ -24867,6 +24886,13 @@ where
     let message = crate::core::sql_scan::shown_spaces(message);
     let message = field_text(&message);
     let message: &str = &message;
+    // The rest of what it says as fields of their own. (Not of a reply that
+    // another statement reads: it passes the message on whole.)
+    let told = match INTERNAL_RUN.try_with(|_| ()).is_ok() {
+        true => error_position::Told { message, detail: None, hint: None },
+        false => error_position::told(sqlstate, message, called),
+    };
+    let message = told.message;
     // ErrorResponse fields: (type_byte, cstring)..., terminated by 0.
     // Minimal set: Severity (S), SQLSTATE (C), Message (M)
     let mut payload = Vec::new();
@@ -24896,9 +24922,14 @@ where
     payload.push(b'M');
     payload.extend_from_slice(fk.as_ref().map_or(message, |f| f.message).as_bytes());
     payload.push(0);
-    if let Some(detail) = overflow_detail.as_deref().or(denied.map(|(_, detail)| detail)) {
+    if let Some(detail) = overflow_detail.as_deref().or(denied.map(|(_, detail)| detail)).or(told.detail.as_deref()) {
         payload.push(b'D');
         payload.extend_from_slice(detail.as_bytes());
+        payload.push(0);
+    }
+    if let Some(hint) = &told.hint {
+        payload.push(b'H');
+        payload.extend_from_slice(hint.as_bytes());
         payload.push(0);
     }
     if sqlstate == "21000" && message == merge_exec::MERGE_ROW_TWICE {

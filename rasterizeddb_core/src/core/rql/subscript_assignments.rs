@@ -78,7 +78,7 @@ pub(crate) fn rewrite_in(database: &Database, sql: &str) -> Result<Option<String
             return None;
         }
         let named = |oid| format_type(oid, None).unwrap_or_else(|| "unknown".to_string());
-        let message = format!("subscripted assignment to \"{column}\" requires type {} but expression is of type {}", named(to), named(from));
+        let message = format!("subscripted assignment to \"{column}\" requires type {} but expression is of type {}", named(to), named(if from == crate::core::rql::assignment::STRINGS_JOINED { 25 } else { from }));
         Some(("42804", message))
     };
     let typed = |sources: Option<&str>, value: &str| crate::core::rql::assignment::known_type(database, sources, value);

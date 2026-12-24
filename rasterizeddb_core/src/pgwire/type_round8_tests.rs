@@ -3,7 +3,7 @@
 //! that is not there. Every answer is PostgreSQL 18's, written as in
 //! `type_round_tests`.
 
-use super::feature_round_tests::{db, ok};
+use super::feature_round_tests::{db, ok, q};
 use super::owner_tests::session;
 use super::type_round_tests::{answers, once_in, storages};
 use super::wire_type_tests::{binary, simple};
@@ -242,4 +242,98 @@ async fn a_name_has_63_bytes_and_a_char_one() {
         ("SELECT id, length(t), pg_typeof(t) FROM nr ORDER BY id", "1|3|name / 2|63|name"),
     ])
     .await;
+}
+
+const MISSING_TYPES: &[&str] = &[
+    "CREATE TABLE mt (id int, t text, a int[]){u}",
+    "INSERT INTO mt VALUES (1, 'x', '{56,2}')",
+];
+
+/// A cast to a type there is none of names the type, or its schema, wherever it
+/// is written; two strings joined are a text, which no number takes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_type_that_is_not_there_is_what_is_reported() {
+    answers(MISSING_TYPES, &[
+        ("SELECT id::nosuch FROM mt", "!42704 type \"nosuch\" does not exist"),
+        ("SELECT id::nosuch AS x, t FROM mt", "!42704 type \"nosuch\" does not exist"),
+        ("SELECT CAST(t AS nosuch) FROM mt WHERE id = 1", "!42704 type \"nosuch\" does not exist"),
+        ("SELECT id::nosuch[] FROM mt", "!42704 type \"nosuch[]\" does not exist"),
+        ("SELECT id::public.nosuch FROM mt", "!42704 type \"public.nosuch\" does not exist"),
+        ("SELECT 'a'::pg_catalog.nosuch", "!42704 type \"pg_catalog.nosuch\" does not exist"),
+        ("SELECT * FROM mt WHERE id::nosuch = 1", "!42704 type \"nosuch\" does not exist"),
+        ("SELECT * FROM mt ORDER BY id::nosuch", "!42704 type \"nosuch\" does not exist"),
+        ("SELECT count(*) FROM mt GROUP BY id::nosuch", "!42704 type \"nosuch\" does not exist"),
+        ("UPDATE mt SET id = '1'::nosuch", "!42704 type \"nosuch\" does not exist"),
+        ("INSERT INTO mt (id) VALUES (1::nosuch)", "!42704 type \"nosuch\" does not exist"),
+        ("INSERT INTO mt (id) SELECT id::nosuch FROM mt", "!42704 type \"nosuch\" does not exist"),
+        ("CREATE TABLE mu (x nosuch)", "!42704 type \"nosuch\" does not exist"),
+        ("SELECT 1::nosuch.x", "!3F000 schema \"nosuch\" does not exist"),
+        ("SELECT id::nosuch.x FROM mt", "!3F000 schema \"nosuch\" does not exist"),
+        ("SELECT * FROM mt WHERE id::nosuch.x = 1", "!3F000 schema \"nosuch\" does not exist"),
+        ("CREATE TABLE mu (x nosuch.y)", "!3F000 schema \"nosuch\" does not exist"),
+        ("SELECT id::nosuch_column FROM mt", "!42704 type \"nosuch_column\" does not exist"),
+        ("SELECT nosuch::int FROM mt", "!42703 column \"nosuch\" does not exist"),
+        ("SELECT id::text FROM mt", "1"),
+        ("SELECT id FROM mt WHERE a[1] = '5'||'6'", "!42883 operator does not exist: integer = text"),
+        ("SELECT id FROM mt WHERE a[1] IN ('5'||'6')", "!42883 operator does not exist: integer = text"),
+        ("SELECT id FROM mt WHERE a[1] = ('5'||'6')::int", "1"),
+        ("UPDATE mt SET a[1] = '5'||'6'", "!42804 subscripted assignment to \"a\" requires type integer but expression is of type text"),
+        ("UPDATE mt SET a[1] = '5'||'6' WHERE false", "!42804 subscripted assignment to \"a\" requires type integer but expression is of type text"),
+        ("INSERT INTO mt (id, a[1]) VALUES (3, '5'||'6')", "!42804 subscripted assignment to \"a\" requires type integer but expression is of type text"),
+        ("UPDATE mt SET id = '5'||'6'", "!42804 column \"id\" is of type integer but expression is of type text"),
+        ("UPDATE mt SET t = '5'||'6', a[1] = '56' RETURNING t, a", "56|{56,2}"),
+        ("SELECT -t FROM mt", "!42883 operator does not exist: - text"),
+    ])
+    .await;
+}
+
+/// What PostgreSQL says in DETAIL and HINT is in those fields, and none of it
+/// in the message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_error_s_detail_and_hint_are_sent() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE fp (id int PRIMARY KEY, t text UNIQUE)",
+        "CREATE TABLE fc (x timestamptz, y varchar(9), z int[])",
+        "CREATE FUNCTION rq1() RETURNS TABLE(a int, b text) LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT 1, 2; END $$",
+        "CREATE FUNCTION rq2() RETURNS TABLE(a int, b text) LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT 1; END $$",
+        "CREATE FUNCTION rq3() RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT 'a'::text; END $$",
+        "CREATE FUNCTION hinted() RETURNS text LANGUAGE plpgsql AS $$ DECLARE m text; h text; BEGIN PERFORM id FROM fp WHERE id = '5'||'6'; RETURN ''; EXCEPTION WHEN others THEN GET STACKED DIAGNOSTICS m = MESSAGE_TEXT, h = PG_EXCEPTION_HINT; RETURN m || '/' || h; END $$",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let keys = |c: &str, p: &str, from: &str, to: &str| {
+        format!("Key columns \"{c}\" of the referencing table and \"{p}\" of the referenced table are of incompatible types: {from} and {to}.")
+    };
+    let no_key = "42804 foreign key constraint \"q\" cannot be implemented";
+    let no_match = "42804 structure of query does not match function result type";
+    let cast_it = "You will need to rewrite or cast the expression.";
+    let no_operator = "No operator matches the given name and argument types. You might need to add explicit type casts.";
+    let mut wrong = Vec::new();
+    for (sql, message, detail, hint) in [
+        ("ALTER TABLE fc ADD CONSTRAINT q FOREIGN KEY (x) REFERENCES fp (id)", no_key, keys("x", "id", "timestamp with time zone", "integer"), ""),
+        ("ALTER TABLE fc ADD CONSTRAINT q FOREIGN KEY (y) REFERENCES fp (id)", no_key, keys("y", "id", "character varying", "integer"), ""),
+        ("ALTER TABLE fc ADD CONSTRAINT q FOREIGN KEY (z) REFERENCES fp (id)", no_key, keys("z", "id", "integer[]", "integer"), ""),
+        ("CREATE TABLE fd (x text, CONSTRAINT q FOREIGN KEY (x) REFERENCES fp (id))", no_key, keys("x", "id", "text", "integer"), ""),
+        ("SELECT * FROM rq1()", no_match, "Returned type integer does not match expected type text in column \"b\" (position 2).".to_string(), ""),
+        ("SELECT * FROM rq2()", no_match, "Number of returned columns (1) does not match expected column count (2).".to_string(), ""),
+        ("SELECT * FROM rq3()", no_match, "Returned type text does not match expected type integer in column \"\" (position 1).".to_string(), ""),
+        ("UPDATE fp SET id = t", "42804 column \"id\" is of type integer but expression is of type text", String::new(), cast_it),
+        ("UPDATE fc SET z[1] = y", "42804 subscripted assignment to \"z\" requires type integer but expression is of type character varying", String::new(), cast_it),
+        ("ALTER TABLE fc ALTER y TYPE integer", "42804 column \"y\" cannot be cast automatically to type integer", String::new(), "You might need to specify \"USING y::integer\"."),
+        ("SELECT id FROM fp WHERE id = '5'||'6'", "42883 operator does not exist: integer = text", String::new(), no_operator),
+        ("SELECT nosuch(1)", "42883 function nosuch(integer) does not exist", String::new(), "No function matches the given name and argument types. You might need to add explicit type casts."),
+        ("DROP FUNCTION nosuch()", "42883 function nosuch() does not exist", String::new(), ""),
+        ("SELECT id FROM fp UNION SELECT t FROM fp", "42804 UNION types integer and text cannot be matched", String::new(), ""),
+    ] {
+        let error = q(&db, &mut s, sql).await.expect_err(sql);
+        let field = |k: char| error.split('\0').find_map(|f| f.strip_prefix(k)).unwrap_or("").to_string();
+        let got = (format!("{} {}", field('C'), field('M')), field('D'), field('H'));
+        if got != (message.to_string(), detail.clone(), hint.to_string()) {
+            wrong.push(format!("{sql}\n  expected {message} | {detail} | {hint}\n  got      {} | {} | {}", got.0, got.1, got.2));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert_eq!(ok(&db, &mut s, "SELECT hinted()").await, vec![vec![Some(format!("operator does not exist: integer = text/{no_operator}"))]]);
 }

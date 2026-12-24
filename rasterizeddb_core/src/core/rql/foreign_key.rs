@@ -1243,20 +1243,38 @@ fn canonical_number(text: &str) -> String {
 pub fn type_refusal(
     fk: &ForeignKey,
     at: usize,
-    child: &crate::core::db_type::DbType,
-    parent: &crate::core::db_type::DbType,
+    child: &KeyType,
+    parent: &KeyType,
 ) -> Option<String> {
-    (!compatible_key_types(child, parent)).then(|| {
+    (!compatible_key_types(&child.0, &parent.0)).then(|| {
         format!(
-            "foreign key constraint \"{}\" cannot be implemented: key columns \"{}\" and \"{}\" are of \
-             incompatible types: {:?} and {:?}",
+            "foreign key constraint \"{}\" cannot be implemented: Key columns \"{}\" of the referencing table and \"{}\" of \
+             the referenced table are of incompatible types: {} and {}",
             fk.name,
             fk.columns.get(at).map(String::as_str).unwrap_or(""),
             fk.parent_columns.get(at).map(String::as_str).unwrap_or(""),
-            child,
-            parent
+            key_type_name(child),
+            key_type_name(parent)
         )
     })
+}
+
+/// A key column's type and what it was declared with.
+pub type KeyType = (crate::core::db_type::DbType, Option<crate::core::rql::type_modifier::TextTypmod>);
+
+/// PostgreSQL's name for it.
+fn key_type_name((ty, declared): &KeyType) -> String {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::type_modifier::{TextTypmod, described_element};
+    let oid = match (ty, declared) {
+        (DbType::STRING, Some(TextTypmod::Varchar(_))) => 1043,
+        (DbType::STRING, Some(TextTypmod::Bpchar(_))) => 1042,
+        (DbType::ARRAY, Some(TextTypmod::Element(code))) => {
+            described_element(*code).map_or(1009, |c| i64::from(DbType::ARRAYOF(c).pg_oid()))
+        }
+        _ => i64::from(ty.pg_oid()),
+    };
+    crate::core::rql::catalog_model::format_type(oid, None).unwrap_or_else(|| format!("{ty}").to_ascii_lowercase())
 }
 
 /// Reads the action after `keyword`, defaulting to `NO ACTION` as SQL does,

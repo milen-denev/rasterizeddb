@@ -21179,9 +21179,9 @@ async fn add_foreign_key(
     // is (this table's own, for a self-reference).
     for (at, (column, parent_column)) in fk.columns.iter().zip(&fk.parent_columns).enumerate() {
         let child_type =
-            schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)).map(|f| f.db_type.clone());
+            schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)).map(|f| (f.db_type.clone(), f.text_typmod()));
         let parent_type = if fk.parent_table.eq_ignore_ascii_case(table_name) {
-            schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(parent_column)).map(|f| f.db_type.clone())
+            schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(parent_column)).map(|f| (f.db_type.clone(), f.text_typmod()))
         } else {
             database.column_type(&fk.parent_table, parent_column)
         };
