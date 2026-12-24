@@ -987,6 +987,41 @@ async fn a_description_that_is_stopped_is_an_error() {
     close(db, dir.path());
 }
 
+/// The statements that lift a limit or end a block have none of their own;
+/// one that may wait, compute or run beside another has.
+#[test]
+fn what_lifts_a_limit_is_not_under_it() {
+    for sql in [
+        "RESET statement_timeout",
+        "reset all;",
+        "/* pool */ SET statement_timeout = 0",
+        "SET statement_timeout=0",
+        "SET LOCAL statement_timeout TO DEFAULT",
+        "set session lock_timeout to '1s' ; ",
+        "ROLLBACK",
+        "ROLLBACK TO SAVEPOINT a",
+        "ABORT",
+    ] {
+        assert!(outside_limits(sql), "{sql}");
+    }
+    for sql in [
+        "",
+        "SET",
+        "SET CONSTRAINTS ALL IMMEDIATE",
+        "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+        "SET CONFIG a = 1",
+        "SET a = (SELECT count(*) FROM t)",
+        "RESET statement_timeout; SELECT 1",
+        "SETTLE TABLE t",
+        "RESET BRANCH b",
+        "COMMIT",
+        "SELECT 1",
+        "UPDATE t SET a = 1",
+    ] {
+        assert!(!outside_limits(sql), "{sql}");
+    }
+}
+
 /// The signal a description runs under has the session's own memory budget,
 /// holds nothing an earlier statement was given, and bounds no lock wait; one
 /// is made only where something is left to work out.

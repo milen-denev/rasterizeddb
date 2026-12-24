@@ -314,7 +314,7 @@ async fn writers_ended(database: &Arc<Database>, state: &SessionState, text: &st
     if writers.is_empty() {
         return Ok(());
     }
-    let mut signal = StatementCancel::new(super::statement_deadline(state));
+    let mut signal = StatementCancel::new(super::statement_deadline(state, text));
     if let Some(watch) = super::PEER_WATCH.try_with(|w| w.clone()).ok().flatten() {
         signal = signal.watching(Box::new(move || watch.gone()));
     }

@@ -5773,11 +5773,57 @@ where
     send_message(stream, b'2', &[]).await
 }
 
-/// When a statement of this session that starts now must have ended.
-fn statement_deadline(state: &SessionState) -> Option<std::time::Instant> {
-    // None in a failed block, whose statements are refused (25P02) and whose
-    // ROLLBACK must not be: a short limit answered 57014 for both.
-    if state.transaction.as_ref().is_some_and(|t| t.failed) {
+/// Whether `text` is a statement no time limit ends: a `SET name = value`, a
+/// `RESET` or a `ROLLBACK`. They wait for nothing, and are what a session gets
+/// out of a short limit or a stopped block with: on a busy machine
+/// `RESET statement_timeout` itself was answered 57014 under a limit of 1 ms,
+/// which PostgreSQL, whose limit is heard only where a statement asks, does
+/// not do. One statement and no expression in it: with a `;` or a `(` in the
+/// text it has its limit.
+fn outside_limits(text: &str) -> bool {
+    use crate::core::sql_scan::{after_leading_comments, starts_with_keyword};
+    // (Not read to its end: such a statement is short.)
+    if text.len() > 1024 {
+        return false;
+    }
+    let text = after_leading_comments(text).trim_end_matches(|c: char| c == ';' || c.is_whitespace());
+    if text.contains([';', '(']) {
+        return false;
+    }
+    if starts_with_keyword(text, "ROLLBACK") || starts_with_keyword(text, "ABORT") {
+        return true;
+    }
+    // `RESET BRANCH b` is work, and has a second word.
+    if starts_with_keyword(text, "RESET") {
+        return text.split_whitespace().count() == 2;
+    }
+    if !starts_with_keyword(text, "SET") {
+        return false;
+    }
+    // `SET CONSTRAINTS` checks rows and `SET CONFIG a = 1` writes the server's
+    // configuration: neither has a `=` or a `TO` behind its second word.
+    let mut name = text[3..].trim_start();
+    for scope in ["SESSION", "LOCAL"] {
+        if starts_with_keyword(name, scope) {
+            name = name[scope.len()..].trim_start();
+            break;
+        }
+    }
+    let end = name.find(|c: char| c == '=' || c.is_whitespace()).unwrap_or(name.len());
+    let value = name[end..].trim_start();
+    end > 0 && (value.starts_with('=') || starts_with_keyword(value, "TO"))
+}
+
+/// Whether the session's limits hold for its statement `text`: not in a
+/// failed block, whose statements are refused (25P02) and whose ROLLBACK must
+/// not be (a short limit answered 57014 for both), nor for [`outside_limits`].
+fn has_limit(state: &SessionState, text: &str) -> bool {
+    !state.transaction.as_ref().is_some_and(|t| t.failed) && !outside_limits(text)
+}
+
+/// When the statement `text` of this session, starting now, must have ended.
+fn statement_deadline(state: &SessionState, text: &str) -> Option<std::time::Instant> {
+    if !has_limit(state, text) {
         return None;
     }
     // Zero means no limit, as it does in PostgreSQL, so it produces no
@@ -5796,8 +5842,8 @@ fn statement_deadline(state: &SessionState) -> Option<std::time::Instant> {
 
 /// Whether a limit its database is given while the statement runs ends it, as
 /// one that was there when it began does ([`statement_deadline`]).
-fn limit_holds(state: &SessionState) -> bool {
-    state.tenant_held && !state.transaction.as_ref().is_some_and(|t| t.failed)
+fn limit_holds(state: &SessionState, text: &str) -> bool {
+    state.tenant_held && has_limit(state, text)
 }
 
 /// The signal a statement's text is read under outside the statement's run:
@@ -5809,11 +5855,11 @@ fn text_signal(state: &SessionState, text: &str) -> Option<StdArc<crate::core::c
     if crate::core::cancel::STATEMENT_CANCEL.try_with(|_| ()).is_ok() {
         return None;
     }
-    let deadline = statement_deadline(state);
+    let deadline = statement_deadline(state, text);
     // Read for a write, it is read to the end as the write is run.
     let mut signal = crate::core::cancel::StatementCancel::new(deadline)
         .finishing(crate::core::cancel::writes(cursors::query_of(text)))
-        .held_to_limit(limit_holds(state));
+        .held_to_limit(limit_holds(state, text));
     if let Some(bytes) = state.statement_memory {
         signal = signal.with_memory_budget(bytes);
     }
@@ -10815,7 +10861,7 @@ where
     // Counted as running until it returns, so the idle trimmer
     // (`idle_trim`) never walks the heap under a statement.
     let _running = crate::idle_trim::statement();
-    let deadline = statement_deadline(state);
+    let deadline = statement_deadline(state, stmt);
     // The scan asks this per batch, in the same place it checks the deadline.
     // An autocommit statement's reply ends after its owner has released its
     // locks (see `ReplyHold`): held on the signal, drained below once the
@@ -10832,7 +10878,7 @@ where
             .within(outer)
             // One run for another ends with it (`within`), not for its client.
             .finishing(writes || nested)
-            .held_to_limit(limit_holds(state))
+            .held_to_limit(limit_holds(state, stmt))
             .with_lock_timeout(state.lock_timeout_ms.unwrap_or(0))
             .with_owner_cell(state.advisory.begin_statement(database, state.transaction.as_ref().map(|t| t.id)))
             .with_reserved(state.text_room);
