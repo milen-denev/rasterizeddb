@@ -26,6 +26,8 @@ internal struct SimpleScan
     public long Affected;
     /// <summary>The last command tag, for a caller that asked one statement.</summary>
     public string? LastTag;
+    /// <summary>The answer said <c>rdb.refusals = exact</c>: from here on 57P03 means that nothing ran.</summary>
+    public bool RefusalsExact;
 }
 
 /// <summary>
@@ -172,6 +174,9 @@ internal static class SimpleAnswer
                     }
 
                     break;
+                case (byte)'S':
+                    scan.RefusalsExact |= IsExact(messages.Slice(bodyAt, bodyLength));
+                    break;
                 case (byte)'Z':
                     scan.Status = bodyLength > 0 ? messages[bodyAt] : (byte)'I';
                     ready = true;
@@ -185,6 +190,24 @@ internal static class SimpleAnswer
         }
 
         return scan;
+    }
+
+    /// <summary>Whether a ParameterStatus (a name and a value, each ending in NUL) is <c>rdb.refusals = exact</c>.</summary>
+    private static bool IsExact(ReadOnlySpan<byte> status) => status.SequenceEqual("rdb.refusals\0exact\0"u8);
+
+    /// <summary>Whether an answer to a setup request says <c>rdb.refusals = exact</c>.</summary>
+    public static bool SaysExact(ReadOnlySpan<byte> messages)
+    {
+        var at = 0;
+        while (at < messages.Length)
+        {
+            if (Next(messages, ref at, out var bodyAt, out var bodyLength) == (byte)'S' && IsExact(messages.Slice(bodyAt, bodyLength)))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>

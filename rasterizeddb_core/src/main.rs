@@ -2070,6 +2070,24 @@ fn main() -> std::io::Result<()> {
             None => 1,
         });
     }
+    // `--data-dir-oldest DIR`: the oldest version that can open what is in
+    // DIR, alone on standard output. No answer is exit 1 and nothing there.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--data-dir-oldest")) {
+        let Some(dir) = std::env::args_os().nth(2) else {
+            eprintln!("--data-dir-oldest needs a data directory");
+            std::process::exit(2);
+        };
+        match rasterizeddb_core::core::database::incompat::oldest_version(std::path::Path::new(&dir)) {
+            Ok(version) => {
+                println!("{version}");
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("the oldest version that can open {} is not known: {e}", dir.to_string_lossy());
+                std::process::exit(1);
+            }
+        }
+    }
     // Before anything else is open: the sockets of the server this one
     // replaces, if it does.
     rasterizeddb_core::handover::begin();

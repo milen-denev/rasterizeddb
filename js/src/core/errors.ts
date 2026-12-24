@@ -48,18 +48,42 @@ export class RasterizedDbError extends Error {
   readonly code: string | undefined;
   /** Extra context, such as the fields of a unique violation. */
   meta?: Record<string, unknown>;
+  /**
+   * Whether it is certain that nothing of the work took effect, so that
+   * running it again cannot do it twice. Outside a transaction that is the
+   * statement; inside one it is the whole transaction, from its start.
+   *
+   * True for a serialization failure (`40001`), a deadlock (`40P01`), a
+   * failure before anything was sent (no connection could be opened, or it
+   * closed first), and a gateway's "not now" (`57P03`) when that gateway says
+   * that its refusals are exact. False for every failure after a statement
+   * was sent, `57P01` among them: it may have run.
+   */
+  readonly safeToRetry: boolean;
 
-  constructor(kind: ErrorKind, message: string, sqlState?: string, options?: { cause?: unknown; code?: string }) {
+  constructor(kind: ErrorKind, message: string, sqlState?: string, options?: { cause?: unknown; code?: string; safeToRetry?: boolean }) {
     super(message, options?.cause === undefined ? undefined : { cause: options.cause });
     this.kind = kind;
     this.sqlState = sqlState;
     this.code = options?.code ?? (sqlState ? (ORM_CODES[sqlState] ?? sqlState) : undefined);
+    this.safeToRetry = options?.safeToRetry ?? (kind === 'server' && (sqlState === '40001' || sqlState === '40P01'));
   }
 
-  /** An error answer's text: the message, ending in ` (SQLSTATE xxxxx)` when the server knew a code. */
-  static fromServer(text: string): RasterizedDbError {
+  /** What the server said with its code. `exact`: its `57P03` means that nothing ran. */
+  static server(message: string, sqlState: string | undefined, exact = false): RasterizedDbError {
+    return new RasterizedDbError('server', message, sqlState, exact && sqlState === '57P03' ? { safeToRetry: true } : undefined);
+  }
+
+  /**
+   * An error answer's text: the message, ending in ` (SQLSTATE xxxxx)` when
+   * the server knew a code. A gateway's own errors begin with theirs instead
+   * (`57P03: …`); every code has a digit, which a word before a colon has not.
+   */
+  static fromServer(text: string, exact = false): RasterizedDbError {
     const m = /\s*\(SQLSTATE ([0-9A-Z]{5})\)\s*$/.exec(text);
-    if (m) return new RasterizedDbError('server', text.slice(0, m.index), m[1]);
+    if (m) return RasterizedDbError.server(text.slice(0, m.index), m[1], exact);
+    const g = /^(?=[A-Z]*[0-9])([0-9A-Z]{5}): /.exec(text);
+    if (g) return RasterizedDbError.server(text.slice(g[0].length), g[1], exact);
     // No code given: an integrity violation is known by the engine's own
     // words, which open its message (a value the client wrote cannot).
     const lower = text.toLowerCase();

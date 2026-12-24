@@ -42,6 +42,7 @@ services.AddDbContext<ShopContext>(o => o.UseRasterizedDb("Host=db.example.com;U
 | `Pooling`, `Maximum Pool Size`, `Minimum Pool Size` | on, 100, 0 | |
 | `Keepalive` | 10 | Seconds between pings of an unused pooled connection (0: none). |
 | `Idle Reconnect` | 20 | A connection quiet this long is replaced before the next statement (0: never). |
+| `Check Connection` | true | Looks, without waiting, whether the server or a gateway has closed the connection before a statement is sent on it, and replaces it then. One system call; `false` turns it off. |
 | `Connection Idle Lifetime` | 300 | Seconds an unused pooled connection is kept. |
 | `Max Message Size` | 8 MiB | The largest answer accepted. |
 | `Client Certificate`, `Client Key` | | PEM files of a certificate to present to a server that asks for one. |
@@ -55,6 +56,28 @@ connections, and an open connection that has gone quiet is swapped for a fresh o
 statement, unless a transaction is open on it. Nothing is ever sent twice: a statement whose connection
 fails throws, because whether it ran is unknown. A transaction left quiet for 30 s is lost and says so
 (`RasterizedDbErrorKind.TransactionLost`).
+
+### When the server is updated or restarted
+
+A connection that was closed while nobody used it is replaced, and the statement goes out on the new
+one. `RasterizedDbException.IsSafeToRetry` says of a failure whether the work can be run again without
+doing it twice. Outside a transaction the work is the statement; inside one it is the whole
+transaction, from its start.
+
+| failure | `IsSafeToRetry` |
+|---|---|
+| 40001 (serialization failure), 40P01 (deadlock) | true |
+| no connection could be opened, or it closed before the statement was sent | true |
+| a transaction's connection lost before its `COMMIT` was sent (`TransactionLost`, `CommitOutcomeUnknown` false) | true |
+| 57P03 from a gateway that says its refusals are exact (1.2.10 and later) | true |
+| 57P03 from anything else | false |
+| 57P01, 08006, 08007, a timeout, a connection lost after a statement outside a transaction was sent | false |
+| a `COMMIT` that was sent and not answered (`CommitOutcomeUnknown`) | false |
+
+A gateway says that its refusals are exact in its answer to the request for notices, or in a
+text-format answer; with `Notices=false` and the binary format, 57P03 counts as not safe. In the text
+format any request of an open transaction may have carried its `COMMIT`, so a connection lost during one
+counts as `CommitOutcomeUnknown`.
 
 ## Two result formats
 
@@ -113,8 +136,8 @@ values travel apart, so the text is the same bytes every time.
 `BeginTransaction` opens the block PostgreSQL clients get: isolation levels, savepoints
 (`transaction.Save("name")`), DDL that rolls back. A statement that fails inside it fails the block
 (25P02) until it is rolled back. `RasterizedDbDataSource.ExecuteInTransactionAsync` runs a body again
-after a serialization failure or a deadlock (`DbException.IsTransient`), and never repeats a COMMIT
-whose outcome is unknown (`RasterizedDbException.CommitOutcomeUnknown`).
+after a failure that is safe to retry (above; a serialization failure, a deadlock, a connection lost
+before the COMMIT), but not after a timeout, and never repeats a COMMIT whose outcome is unknown (`RasterizedDbException.CommitOutcomeUnknown`).
 
 `IsolationLevel.Serializable` is serializable snapshot isolation (server 1.2.1 and later): a transaction
 that would complete a write skew with another serializable one fails with 40001. The server tracks

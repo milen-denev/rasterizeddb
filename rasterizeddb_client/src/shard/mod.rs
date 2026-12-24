@@ -605,6 +605,7 @@ impl Inner {
 pub(crate) fn on_shard(id: ShardId, e: Error) -> Error {
     match e {
         Error::Server(m) => Error::Server(format!("shard {id}: {m}")),
+        Error::Refused(m) => Error::Refused(format!("shard {id}: {m}")),
         Error::Unsupported(m) => Error::Unsupported(format!("shard {id}: {m}")),
         Error::Conflict(m) => Error::Conflict(format!("shard {id}: {m}")),
         other => other,

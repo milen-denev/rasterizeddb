@@ -267,6 +267,16 @@ if [ "${LEDGER_ANCHORS:-1}" = 1 ] && [ -n "$ledger_bucket" ] && [ -n "${AWS_ACCE
   export RDB_LEDGER_ANCHOR_LOCK_DAYS="${LEDGER_LOCK_DAYS:-400}"
 fi
 
+# An update by hand-over (SIGUSR2, docs/zero-downtime.md): open transactions
+# have HANDOVER_DRAIN_SECS [10] to end, and the new process HANDOVER_OPEN_SECS
+# [45] to open the data and serve before the old one takes it back. Short,
+# because the gateways hold the shard's clients meanwhile. Given only to a
+# server that knows them: one before 1.2.10 does not start with them.
+handover=()
+if rasterizeddb_core_enterprise --supports handover >/dev/null 2>&1; then
+  handover=(--handover-drain-secs "${HANDOVER_DRAIN_SECS:-10}" --handover-open-secs "${HANDOVER_OPEN_SECS:-45}")
+fi
+
 exec rasterizeddb_core_enterprise \
   --enterprise-config "${ENTERPRISE_CONFIG:-/etc/rdb-cloud/shard.conf}" \
   --location "$D/data" \
@@ -276,4 +286,4 @@ exec rasterizeddb_core_enterprise \
   --shard-cert "$S/tls/shard$SHARD_ID.pem" --shard-key "$S/tls/shard$SHARD_ID.key" \
   --gateway-ca "$S/tls/ca.pem" --peer-ca "$S/tls/ca.pem" \
   "${front_cert[@]}" \
-  --log-level "${LOG_LEVEL:-warn}" "${backup[@]}" "${fronts[@]}" "${sizing[@]}" "$@"
+  --log-level "${LOG_LEVEL:-warn}" "${backup[@]}" "${fronts[@]}" "${sizing[@]}" "${handover[@]}" "$@"

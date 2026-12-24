@@ -8,3 +8,17 @@ post_install() {
     file adds server flags, e.g. --pg-addr 0.0.0.0.
 MSG
 }
+
+post_upgrade() {
+  # The running server is the old one until it is told: a package never stops
+  # a database on its own.
+  if [ -d /run/systemd/system ] && systemctl is-active --quiet rasterizeddb.service; then
+    cat <<'MSG'
+==> RasterizedDB: the server that is running is still the old version.
+    To replace it without refusing a connection:
+      sudo rasterizeddb --update-running rasterizeddb.service
+    If that says that only a restart is possible (from 1.2.9 and older it is):
+      sudo systemctl restart rasterizeddb
+MSG
+  fi
+}

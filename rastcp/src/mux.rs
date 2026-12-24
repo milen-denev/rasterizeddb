@@ -22,7 +22,8 @@
 //! - A lost connection fails every request in flight on it, and the next
 //!   request opens a new one. Nothing is sent twice: a request that failed may
 //!   or may not have been carried out, and sending it again is the caller's
-//!   decision.
+//!   decision. [`MuxClient::send_tracked`] says when it certainly was not:
+//!   the request had not left this process.
 //! - Requests from one task are not ordered relative to each other unless that
 //!   task waits for each response before sending the next.
 
@@ -72,6 +73,37 @@ struct Shared {
     handles: AtomicUsize,
 }
 
+/// How far a request that got no answer had come ([`Unanswered`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// There was no connection for it: none could be opened, or the request
+    /// itself could not be framed. Nothing of it was sent.
+    NotTaken,
+    /// It waited to be written when its connection went. Nothing of it was
+    /// sent, and it can go out on the next connection.
+    NotWritten,
+    /// It was handed to the connection, so the server may have carried it
+    /// out, whatever became of the answer.
+    Sent,
+}
+
+/// Why a request has no answer, and whether the server can have seen it.
+#[derive(Debug)]
+pub struct Unanswered {
+    pub error: RastcpError,
+    pub stage: Stage,
+}
+
+impl Unanswered {
+    fn sent(error: RastcpError) -> Self {
+        Self { error, stage: Stage::Sent }
+    }
+
+    fn not_taken(error: RastcpError) -> Self {
+        Self { error, stage: Stage::NotTaken }
+    }
+}
+
 struct State {
     /// Counts connections opened and closed. The task that owns a connection
     /// carries the number it was started with; once the two differ the
@@ -81,6 +113,9 @@ struct State {
     up: bool,
     /// Requests framed and waiting for the connection's task to write them.
     outbound: FrameWriter,
+    /// Counts the times the connection's task took `outbound`. A request
+    /// queued since the last time ([`Slot::batch`]) has not left.
+    batch: u64,
     /// The connection's task, when it had nothing to write.
     io_waker: Option<Waker>,
     slots: Vec<Slot>,
@@ -102,6 +137,8 @@ struct Slot {
     /// Counts the requests that have held this id, so a record of an earlier
     /// one cannot be mistaken for the current one.
     turn: u32,
+    /// [`State::batch`] when the request was queued.
+    batch: u64,
     caller: Caller,
     /// The server was sent this id and has not answered it. Until it does, or
     /// the connection is gone, the id cannot name another request: the answer
@@ -115,7 +152,7 @@ enum Caller {
     /// The caller is waiting, and this wakes it.
     Waiting(Option<Waker>),
     /// The outcome is here for the caller to collect.
-    Done(Result<Vec<u8>, RastcpError>),
+    Done(Result<Vec<u8>, Unanswered>),
     /// The caller has its outcome or stopped waiting for one.
     Gone,
 }
@@ -197,6 +234,7 @@ impl State {
                 })?;
                 self.slots.push(Slot {
                     turn: 0,
+                    batch: 0,
                     caller: Caller::Free,
                     owed: false,
                 });
@@ -212,6 +250,7 @@ impl State {
         let received = self.received;
         let slot = &mut self.slots[id as usize];
         slot.turn = slot.turn.wrapping_add(1);
+        slot.batch = self.batch;
         slot.caller = Caller::Waiting(None);
         slot.owed = true;
         let turn = slot.turn;
@@ -267,7 +306,7 @@ impl State {
 
         if let Caller::Waiting(waker) = &mut slot.caller {
             wakers.extend(waker.take());
-            slot.caller = Caller::Done(outcome);
+            slot.caller = Caller::Done(outcome.map_err(Unanswered::sent));
         }
 
         // Otherwise the request timed out here before the answer came, or its
@@ -289,7 +328,7 @@ impl State {
         slot.owed = false;
         if let Caller::Waiting(waker) = &mut slot.caller {
             wakers.extend(waker.take());
-            slot.caller = Caller::Done(Err(err));
+            slot.caller = Caller::Done(Err(Unanswered::sent(err)));
         }
         self.release(id);
     }
@@ -322,7 +361,8 @@ impl State {
 
         if let Caller::Waiting(waker) = &mut slot.caller {
             wakers.extend(waker.take());
-            slot.caller = Caller::Done(Err(RastcpError::ConnectionTimeout));
+            // Even one not written yet: its frame stays queued, and may go.
+            slot.caller = Caller::Done(Err(Unanswered::sent(RastcpError::ConnectionTimeout)));
         }
     }
 
@@ -344,7 +384,9 @@ impl State {
 
             if let Caller::Waiting(waker) = &mut slot.caller {
                 wakers.extend(waker.take());
-                slot.caller = Caller::Done(Err(replicate(reason)));
+                // The queue it was in has just been cleared.
+                let stage = if slot.batch == self.batch { Stage::NotWritten } else { Stage::Sent };
+                slot.caller = Caller::Done(Err(Unanswered { error: replicate(reason), stage }));
             }
 
             self.release(id as u32);
@@ -550,6 +592,7 @@ impl Link {
                     }
                 } else {
                     state.outbound.swap(&mut self.out);
+                    state.batch += 1;
                     self.written = 0;
                 }
             }
@@ -702,7 +745,7 @@ struct Wait<'a> {
 }
 
 impl Wait<'_> {
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Vec<u8>, RastcpError>> {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Vec<u8>, Unanswered>> {
         let mut state = self.shared.lock();
         let id = self.id as usize;
 
@@ -726,7 +769,7 @@ impl Wait<'_> {
             other => {
                 state.slots[id].caller = other;
                 self.collected = true;
-                Poll::Ready(Err(RastcpError::NotConnected))
+                Poll::Ready(Err(Unanswered::sent(RastcpError::NotConnected)))
             }
         }
     }
@@ -759,6 +802,7 @@ impl MuxClient {
                     epoch: 0,
                     up: false,
                     outbound: FrameWriter::new(),
+                    batch: 0,
                     io_waker: None,
                     slots: Vec::new(),
                     free: Vec::new(),
@@ -796,19 +840,28 @@ impl MuxClient {
     /// the returned future abandons the wait, not the request: it may already
     /// have reached the server.
     pub async fn send(&self, request: &[u8]) -> Result<Vec<u8>, RastcpError> {
+        self.send_tracked(request).await.map_err(|failed| failed.error)
+    }
+
+    /// [`MuxClient::send`], whose failure also says whether the request had
+    /// left: only one that had not can be sent again without the risk of
+    /// being carried out twice.
+    pub async fn send_tracked(&self, request: &[u8]) -> Result<Vec<u8>, Unanswered> {
         let _permit = self
             .shared
             .permits
             .acquire()
             .await
-            .map_err(|_| RastcpError::NotConnected)?;
+            .map_err(|_| Unanswered::not_taken(RastcpError::NotConnected))?;
 
         let id = loop {
             {
                 let mut state = self.shared.lock();
 
                 if state.up {
-                    let id = state.enqueue(request, self.shared.dialer.timeout)?;
+                    let id = state
+                        .enqueue(request, self.shared.dialer.timeout)
+                        .map_err(Unanswered::not_taken)?;
                     let waker = state.io_waker.take();
                     drop(state);
 
@@ -819,7 +872,7 @@ impl MuxClient {
                 }
             }
 
-            self.shared.open().await?;
+            self.shared.open().await.map_err(Unanswered::not_taken)?;
         };
 
         let mut wait = Wait {
@@ -854,5 +907,45 @@ impl Drop for MuxClient {
         if self.shared.handles.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.shared.close();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A request the connection's task had taken may have run; one still in
+    /// the queue when the connection went has not, and says so.
+    #[test]
+    fn a_lost_connection_tells_the_queued_from_the_sent() {
+        let mut state = State {
+            epoch: 1,
+            up: true,
+            outbound: FrameWriter::new(),
+            batch: 0,
+            io_waker: None,
+            slots: Vec::new(),
+            free: Vec::new(),
+            deadlines: VecDeque::new(),
+            received: 0,
+            dials: 1,
+            dial_error: None,
+        };
+        let stage = |state: &State, id: u32| match &state.slots[id as usize].caller {
+            Caller::Done(Err(failed)) => failed.stage,
+            _ => panic!("request {id} has no failure"),
+        };
+
+        let taken = state.enqueue(b"one", None).unwrap();
+        let mut out = Vec::new();
+        state.outbound.swap(&mut out);
+        state.batch += 1;
+        assert!(!out.is_empty());
+        let queued = state.enqueue(b"two", None).unwrap();
+
+        state.lose(&RastcpError::ConnectionClosed, &mut Vec::new());
+        assert_eq!(stage(&state, taken), Stage::Sent);
+        assert_eq!(stage(&state, queued), Stage::NotWritten);
+        assert!(state.outbound.is_empty(), "what was not sent is not sent later either");
     }
 }
