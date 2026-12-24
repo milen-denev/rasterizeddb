@@ -684,3 +684,46 @@ async fn a_row_lock_over_a_union() {
         assert!(code == "0A000" && message.ends_with("is not allowed with UNION/INTERSECT/EXCEPT"), "{sql}: {message}");
     }
 }
+
+/// A query of a `WITH` that nothing reads is not run, nor what it calls; its
+/// mistakes are told all the same, and a part that writes is always run.
+/// Every answer is PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_with_query_nothing_reads_is_not_run() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+        "INSERT INTO t VALUES (1, 1), (2, 2)",
+        "CREATE SEQUENCE sq",
+        "CREATE TABLE told (n INT)",
+        "CREATE FUNCTION tell() RETURNS int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO told VALUES (1); RETURN 1; END $$",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, answer) in [
+        ("WITH a AS (SELECT 1/0) SELECT 1", "1"),
+        ("WITH a AS (SELECT 1/(v-1) FROM t) SELECT id FROM t ORDER BY id", "1;2"),
+        ("WITH a AS MATERIALIZED (SELECT 1/(v-1) FROM t) SELECT 2", "2"),
+        ("WITH a AS (SELECT 1/(v-1) AS q FROM t), b AS (SELECT * FROM a) SELECT 3", "3"),
+        ("WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r) SELECT 7", "7"),
+        ("SELECT * FROM (WITH a AS (SELECT 1/(v-1) FROM t) SELECT 3 AS x) d", "3"),
+        ("WITH a AS (SELECT nextval('sq')) SELECT 4", "4"),
+        ("WITH a AS (SELECT tell()) SELECT 5", "5"),
+        ("WITH a AS (SELECT nextval('sq')), w AS (UPDATE t SET v = v RETURNING id) SELECT count(*) FROM w", "2"),
+        ("WITH w AS (UPDATE t SET v = v + 10 RETURNING id) SELECT 6", "6"),
+        ("SELECT v FROM t ORDER BY id", "11;12"),
+        // The first one that is read, and the first call of the sequence.
+        ("WITH a AS (SELECT nextval('sq') AS n) SELECT n FROM a", "1"),
+        ("SELECT count(*) FROM told", "0"),
+    ] {
+        assert_eq!(cells(&db, &mut s, sql).await.join(";"), answer, "{sql}");
+    }
+    for (sql, code) in [
+        ("WITH a AS (SELECT 1/0 AS q) SELECT q FROM a", "22012"),
+        ("WITH a AS (SELECT 1 FROM nosuch) SELECT 1", "42P01"),
+        ("WITH a AS (SELECT 1 FROM t WHERE nosuch = 1) SELECT 1", "42703"),
+    ] {
+        assert_eq!(refused(&db, &mut s, sql).await.0, code, "{sql}");
+    }
+}
