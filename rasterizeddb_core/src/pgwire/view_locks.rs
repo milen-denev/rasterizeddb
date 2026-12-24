@@ -577,7 +577,7 @@ pub(super) fn of_unkeyed(database: &Database, stmt: &str) -> bool {
 /// Whether `stmt` ends in a locking clause over a `FROM` with a view, a
 /// derived table, several partitions of a table, a table without a key, or a
 /// join whose tables cannot each be locked by one column, a column-only one
-/// among them: [`run`] runs it.
+/// among them, or that has a `WITH` item beside a table: [`run`] runs it.
 pub(super) async fn concerns(database: &Arc<Database>, stmt: &str, tx: Option<TxId>) -> bool {
     if !may_lock(stmt) {
         return false;
@@ -635,8 +635,11 @@ pub(super) async fn concerns(database: &Arc<Database>, stmt: &str, tx: Option<Tx
         };
         let joined = items.len() > 1;
         let skips = joined && lock.behaviour == LockWait::Skip;
+        // What stands beside a table and has no rows to lock is passed over
+        // here: a WITH item, and under a clause without names a function.
+        let beside = joined && (is(0, "WITH") || wanted.is_none() && items.iter().any(|item| item.source == Source::Function));
         let mut locked = locked.peekable();
-        if skips && locked.peek().is_some() || locked.any(|name| !names_its_rows(database, name) || joined && !one_column(name)) {
+        if (skips || beside) && locked.peek().is_some() || locked.any(|name| !names_its_rows(database, name) || joined && !one_column(name)) {
             return true;
         }
     }
