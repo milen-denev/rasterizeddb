@@ -259,6 +259,11 @@ impl TableKeys {
     /// hold.)
     pub fn of(schema: &crate::core::row::schema::TableSchema) -> Result<TableKeys, String> {
         let id = crate::core::row::identifying_key::identifying_key(schema);
+        // One with a key is not named by it, so two nodes that write the same
+        // key would not be told of each other.
+        if schema.special.is_column_only() && super::capture::has_key(schema) {
+            return Err(format!("0A000: certified replication does not write column-only table \"{}\", which has a key", schema.name));
+        }
         if id.is_none() && schema.special.is_column_only() {
             return Ok(TableKeys { uniques: Vec::new(), parents: Vec::new() });
         }

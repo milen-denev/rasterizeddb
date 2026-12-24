@@ -206,6 +206,12 @@ pub fn addressable(schema: &crate::core::row::schema::TableSchema) -> Result<(),
         if is_truncating() || super::certified::is_uncaptured() || crate::replication::Replication::is_local_only() {
             return Ok(());
         }
+        if has_key(schema) {
+            return Err(format!(
+                "0A000: UPDATE, DELETE and row locks are not supported in a Raft group on column-only table \"{name}\", which has a key: \
+                 its rows are named by what they held, and a row written again under its key would meet the old one"
+            ));
+        }
         return super::members::all_know().map_err(|why| {
             format!(
                 "0A000: UPDATE, DELETE and row locks are not supported on column-only table \"{name}\" yet (a drain deletes too): {why}; \
@@ -226,6 +232,11 @@ pub fn addressable(schema: &crate::core::row::schema::TableSchema) -> Result<(),
          constraint, and a column whose values a replica cannot match exactly (a float, JSON, an array, bytes); \
          add a key to the table"
     ))
+}
+
+/// Whether `schema` has a unique key of any kind.
+pub(super) fn has_key(schema: &crate::core::row::schema::TableSchema) -> bool {
+    schema.fields.iter().any(|f| f.is_unique && !f.is_deleted) || schema.unique_keys.iter().any(|k| !k.is_deleted)
 }
 
 /// The table an `EXPORT CRDB` or `IMPORT CRDB` makes for itself and drops
@@ -657,6 +668,26 @@ mod named_tests {
         assert!(within(ROWS_NAMED_MOST, 16 * ROWS_NAMED_MOST).is_ok());
         assert!(within(ROWS_NAMED_MOST + 1, 0).unwrap_err().starts_with("54000"));
         assert!(within(1, ENTRY_MOST + 1).unwrap_err().starts_with("54000"));
+    }
+
+    /// Breaks when the rows of a column-only table that has a key are named
+    /// by what they held: a new row under the same key would be written
+    /// before the old one goes.
+    #[test]
+    fn a_column_only_table_with_a_key_is_refused() {
+        use crate::core::db_type::DbType;
+        use crate::core::row::schema::{SchemaField, SpecialTable, TableSchema};
+        let table = |unique: bool| {
+            let mut s = TableSchema::new("t".to_string(), false);
+            s.special = SpecialTable::ColumnOnly;
+            s.fields.push(SchemaField::new("a".into(), DbType::I32, 4, 0, 0, unique));
+            s
+        };
+        assert!(addressable(&table(false)).is_ok());
+        assert!(addressable(&table(true)).unwrap_err().starts_with("0A000"));
+        let certified = super::super::certify::TableKeys::of;
+        assert!(certified(&table(false)).is_ok());
+        assert!(certified(&table(true)).err().is_some_and(|e| e.starts_with("0A000")));
     }
 
     /// Breaks when many small writes are taken for less than they are sent
