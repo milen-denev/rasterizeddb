@@ -21222,6 +21222,23 @@ where
         return Ok(true);
     }
 
+    // `SET rdb.shard_named = on|off`: a gateway's word that its client named
+    // this shard by a route key, so that DDL of its own runs on this shard's
+    // rows (`partition::table::on_this_shard_alone`).
+    #[cfg(feature = "sharding")]
+    if let Some(v) = s_lower.trim_end_matches(';').strip_prefix("set rdb.shard_named = ") {
+        let on = match v.trim() {
+            "on" => true,
+            "off" => false,
+            _ => return Ok(false),
+        };
+        if let Some(c) = current_session_cancel() {
+            c.shard_named(on);
+        }
+        send_command_complete(stream, "SET").await?;
+        return Ok(true);
+    }
+
     // `RESET ALL` and `DISCARD`: how a pool clears a connection between
     // borrowers (Npgsql sends `DISCARD ALL`). Both used to fail as a syntax
     // error, which was harmless while every `SET` was dropped; with the

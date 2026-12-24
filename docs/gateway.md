@@ -367,6 +367,10 @@ The gateway tries these in order (B1a.6):
    - A quoted value names its family: `'i:42'`, `'u:<uuid>'`, `'t:<text>'`.
    - Any other quoted string is a text key.
    - `RESET rdb.route_key` clears it, and `SHOW rdb.route_key` shows it.
+   - DDL, `TRUNCATE` and `VACUUM` over a sharded table with rows run under a
+     route key on the shard it names, and on that shard's rows alone: send
+     them once for every shard. Without one they are refused (`0A000`, and
+     `RDB02` inside a `DO` block, a function or a multi-statement request).
 3. **A route template** for the statement's shape:
    - For a prepared statement, the shape is its Parse text. Every Bind is
      routed by hashing the bound parameter the template names, in text or

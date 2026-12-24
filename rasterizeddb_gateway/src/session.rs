@@ -79,6 +79,8 @@ pub(crate) struct VSession {
     pub pin: Option<crate::schema::Pin>,
     /// What the shard said the session holds, not taken yet.
     pub told: crate::core::Told,
+    /// The shard was told that the client named it ([`Session::tell_named`]).
+    named: bool,
 }
 
 /// A shard session that holds what no other can be given: a temporary table,
@@ -1017,6 +1019,9 @@ impl Session {
     /// The value a setting has now, whatever statement gave it that.
     fn setting_reported(&mut self, report: &str) {
         match reported_setting(report) {
+            // An older shard's word on the gateway's own mark
+            // ([`Self::tell_named`]), which is no setting of the client's.
+            Some(Ok(("rdb.shard_named", _)) | Err("rdb.shard_named")) => {}
             Some(Ok((name, msg))) if !self.session_sets.has(name, &msg) => {
                 if self.room_to_keep(Settings::cost(name, &msg)).is_ok() {
                     self.session_sets.put(name.to_string(), &msg);
@@ -2824,7 +2829,7 @@ impl Session {
             && let Some(idle) = self.core.take_idle(&self.session_key(shard), link.connection.get())
         {
             let told = self.core.told(idle.id);
-            self.vs.insert(shard, VSession { id: idle.id, connection: idle.connection, parsed: HashMap::new(), backend_key: idle.backend_key, pin: None, told });
+            self.vs.insert(shard, VSession { id: idle.id, connection: idle.connection, parsed: HashMap::new(), backend_key: idle.backend_key, pin: None, told, named: false });
             if let Ok(mut t) = self.login.cancel.lock() {
                 t.push((shard, idle.backend_key));
             }
@@ -2856,7 +2861,7 @@ impl Session {
         match opened {
             Ok(Response::SessionOpened { backend_key, .. }) => {
                 let told = self.core.told(id);
-                self.vs.insert(shard, VSession { id, connection: link.connection.get(), parsed: HashMap::new(), backend_key, pin: None, told });
+                self.vs.insert(shard, VSession { id, connection: link.connection.get(), parsed: HashMap::new(), backend_key, pin: None, told, named: false });
                 if let Ok(mut t) = self.login.cancel.lock() {
                     t.push((shard, backend_key));
                 }
@@ -2955,6 +2960,43 @@ impl Session {
         }
     }
 
+    /// Tells `shard`, where it was told otherwise, whether the client named
+    /// it by a route key of its own: only then does the shard run DDL that
+    /// reads or empties a spread table's rows, on its own part of them. A
+    /// client that named none is refused there (`RDB02`), since the other
+    /// shards would keep their rows and their schema. `false`: the shard
+    /// could not be told that it is no longer named, and its session is gone.
+    ///
+    /// Asked for when a statement starts, never between two of one batch or
+    /// in a failed block.
+    async fn tell_named(&mut self, shard: u32) -> bool {
+        let key = self.local_key.as_ref().or(self.route_key.as_ref()).filter(|_| self.login.pinned.is_none());
+        let named = key.is_some_and(|k| self.core.map().shard_of_block(k.block()) == shard);
+        if self.part.is_some() || self.txn.status == b'E' || self.vs.get(&shard).is_none_or(|vs| vs.named == named) {
+            return true;
+        }
+        let ask = crate::fanout::query_message(if named { "SET rdb.shard_named = on" } else { "SET rdb.shard_named = off" });
+        match self.send_discarding(shard, &ask).await {
+            Ok(()) => {
+                if let Some(vs) = self.vs.get_mut(&shard) {
+                    vs.named = named;
+                }
+                true
+            }
+            // Its DDL is refused; the statement meets what this one met.
+            Err(_) if named => true,
+            Err(e) => {
+                log::warn!("shard {shard} was not told that the client names it no more: {e}");
+                if let Some(vs) = self.drop_vs(shard)
+                    && let Ok(link) = self.core.link(shard)
+                {
+                    let _ = link.call(&self.core, &Request::CloseSession { session: vs.id }.encode()).await;
+                }
+                false
+            }
+        }
+    }
+
     /// Runs `msgs` on `shard` and relays the reply to the client.
     ///
     /// `needs`: statement names the batch uses without parsing them first,
@@ -3013,6 +3055,14 @@ impl Session {
                 return Ok(Outcome::Done { error: true });
             }
         };
+
+        if copying.is_none() && !self.tell_named(shard).await {
+            if self.txn.shard == Some(shard) || self.txn.shards.contains(&shard) {
+                pg::error(&mut self.out, "FATAL", "08006", &format!("the session on shard {shard} was lost inside a transaction"));
+                return Ok(Outcome::Close);
+            }
+            return Ok(Outcome::Retry);
+        }
 
         // Its place among what the customer has in flight on the link.
         let share = self.link_share(shard);
@@ -4694,7 +4744,7 @@ mod tests {
         // A failed attempt ends the unnamed statement.
         s.after_extended(&parse("", 10), 0, 0, false);
         assert!(!s.statements.contains_key(""));
-        s.vs.insert(0, VSession { id: 1, connection: 0, parsed: HashMap::from([("a".to_string(), 1)]), backend_key: Default::default(), pin: None, told: s.core.told(1) });
+        s.vs.insert(0, VSession { id: 1, connection: 0, parsed: HashMap::from([("a".to_string(), 1)]), backend_key: Default::default(), pin: None, told: s.core.told(1), named: false });
         s.after_extended(&parse("", 10), 0, 1, true);
         s.deallocate(None, Some(1));
         assert!(!s.statements.contains_key("a") && s.statements.contains_key(""), "the unnamed one stays");
@@ -4729,7 +4779,7 @@ mod tests {
     fn on_shard(s: &mut Session, reports: &[(&'static str, String)]) {
         if !s.vs.contains_key(&0) {
             let told = s.core.told(1);
-            s.vs.insert(0, VSession { id: 1, connection: 7, parsed: HashMap::new(), backend_key: 0, pin: None, told });
+            s.vs.insert(0, VSession { id: 1, connection: 7, parsed: HashMap::new(), backend_key: 0, pin: None, told, named: false });
         }
         s.core.tell(1, reports);
         s.take_reports();

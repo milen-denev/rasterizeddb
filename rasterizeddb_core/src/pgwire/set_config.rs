@@ -420,7 +420,7 @@ pub(super) fn change_of(stmt: &str) -> Option<(bool, String)> {
         // `SET [SESSION | LOCAL] TIME ZONE …`, `RESET TIME ZONE`.
         "time" if word(rest).0.eq_ignore_ascii_case("ZONE") => "timezone".to_string(),
         // A gateway's marks on its connection, not settings.
-        "rdb.global_txn" | "rdb.shard_part" => return None,
+        "rdb.global_txn" | "rdb.shard_part" | "rdb.shard_named" => return None,
         name => name.to_string(),
     };
     Some((local, key))

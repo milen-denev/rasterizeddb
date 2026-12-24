@@ -698,7 +698,10 @@ shards can half-apply. It is a resumable procedure.
    authority appends `SCHEMA{epoch = n+1, ddl_id, sql}`. DDL that
    reads or rewrites rows (and `TRUNCATE`, `VACUUM`) runs on every shard over
    the partitions it holds; a client's statement over all rows stays refused
-   there (`RDB02`).
+   there (`RDB02`). So does that DDL when a gateway sent it to a shard of its
+   own choice (a `DO` block, a function call, several statements in one
+   Query): the gateway tells the shard when its client named it by a route
+   key (`SET rdb.shard_named = on`), and only then does the shard run it.
 2. Each shard leader applies `DdlApply{ddl_id, epoch, sql}` idempotently, records
    it, and acks a **schema fingerprint** per table: a 128-bit hash of
    `TableSchema` including every `write_order`, the dropped-column history and

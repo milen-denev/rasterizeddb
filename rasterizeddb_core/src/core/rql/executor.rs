@@ -22772,7 +22772,7 @@ async fn seed_from_rows(
         }
         let wanted = unseeded;
         let fields: Vec<crate::core::row::schema::SchemaField> = wanted.iter().map(|(_, f)| f.clone()).collect();
-        let partitions = pt.all_partitions().await.map_err(|e| format!("could not read '{}' to seed its sequences: {}", table_name, e))?;
+        let partitions = pt.partitions_held_here().await.map_err(|e| format!("could not read '{}' to seed its sequences: {}", table_name, e))?;
         let mut largest: Vec<Option<i64>> = vec![None; wanted.len()];
         for (pid, partition) in partitions {
             #[cfg(feature = "columnar")]

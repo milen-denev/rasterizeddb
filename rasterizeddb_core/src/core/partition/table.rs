@@ -1123,8 +1123,9 @@ tokio::task_local! {
 /// Runs `work`, a schema change's or a `TRUNCATE`'s own statement over
 /// `tables` (their catalogue names), on the partitions of them this shard
 /// holds: DDL runs on every shard, each on its own rows. Only those tables,
-/// and never around a client's statement: that one is refused, since an
-/// answer without the other shards' rows would read as the whole.
+/// and never around a client's read or write: that one is refused, since an
+/// answer without the other shards' rows would read as the whole. So is the
+/// DDL itself where a gateway chose the shard ([`on_this_shard_alone`]).
 pub(crate) fn on_rows_held_here<F: std::future::Future>(
     tables: Vec<String>,
     work: F,
@@ -1133,7 +1134,25 @@ pub(crate) fn on_rows_held_here<F: std::future::Future>(
 }
 
 fn held_here_only(table: &str) -> bool {
-    HELD_HERE.try_with(|tables| tables.iter().any(|t| t == table)).unwrap_or(false)
+    HELD_HERE.try_with(|tables| tables.iter().any(|t| t == table)).unwrap_or(false) && on_this_shard_alone()
+}
+
+/// Whether DDL running now may go by the rows of this shard alone: whoever
+/// sent it knows that it runs on one shard. That is a connection to the shard
+/// itself (`rdb-shard ddl`), a client of a gateway that named the shard by a
+/// route key, and the shard's own work. A gateway sends a `DO` block, a
+/// function call or several statements in one Query to a shard of its own
+/// choice: the `TRUNCATE` in one would leave the other shards' rows, and say
+/// that it was done.
+fn on_this_shard_alone() -> bool {
+    #[cfg(feature = "sharding")]
+    {
+        !crate::pgwire::current_session_cancel().is_some_and(|s| s.sent_by_the_gateways_choice())
+    }
+    #[cfg(not(feature = "sharding"))]
+    {
+        true
+    }
 }
 
 /// For a fan-out's part (`part`) on a shard: whether a partition over
@@ -1649,8 +1668,17 @@ impl PartitionedTable {
     /// rows in, and what it rewrites. Never only the open ones: a closed
     /// partition's rows would escape the check (phase 3 P5b). On a shard,
     /// those it holds: another shard's range has no rows here, and that shard
-    /// runs the statement on its own.
+    /// runs the statement on its own. Refused for a statement that a gateway
+    /// sent to one shard unasked ([`on_this_shard_alone`]).
     pub(crate) async fn all_partitions(&self) -> io::Result<Vec<(u32, Arc<Table<DbStorageProvider>>)>> {
+        let epoch = self.epoch()?;
+        let planned = self.planned_from(&epoch, &Route::All, on_this_shard_alone())?;
+        self.opened(planned).await
+    }
+
+    /// [`Self::all_partitions`] for the shard's own work, whatever statement
+    /// it is done in: what a sequence goes on from is this shard's to know.
+    pub(crate) async fn partitions_held_here(&self) -> io::Result<Vec<(u32, Arc<Table<DbStorageProvider>>)>> {
         let epoch = self.epoch()?;
         let planned = self.planned_from(&epoch, &Route::All, true)?;
         self.opened(planned).await
