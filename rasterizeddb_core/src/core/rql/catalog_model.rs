@@ -953,6 +953,9 @@ pub(crate) struct Model {
     /// Each sequence a column owns, as `pg_depend` lists it: (sequence oid,
     /// table oid, column attnum, by an identity column).
     pub owned_sequences: Vec<(i64, i64, i64, bool)>,
+    /// What can be written through each view: for the two functions that
+    /// tell it, and read only for a statement that calls one.
+    pub writable: crate::pgwire::view_catalogue::Writable,
 }
 
 impl Model {
@@ -2074,8 +2077,14 @@ pub(crate) async fn build_model(
                 Some(r) => std::iter::once("refresh=continuous".to_string())
                     .chain(r.every.iter().map(|e| format!("refresh_every={e}")))
                     .collect(),
-                None if view.invoker => vec!["security_invoker=true".to_string()],
-                None => Vec::new(),
+                None => {
+                    let settings = &view.settings;
+                    let mut options = Vec::new();
+                    options.extend(settings.barrier.then(|| "security_barrier=true".to_string()));
+                    options.extend(view.invoker.then(|| "security_invoker=true".to_string()));
+                    options.extend(settings.check.map(|c| format!("check_option={}", c.word())));
+                    options
+                }
             },
             owner: owner(&view.name),
             columns,
@@ -2231,6 +2240,7 @@ pub(crate) async fn build_model(
         publications,
         public_schema,
         owned_sequences,
+        writable: Default::default(),
     }
 }
 
@@ -2746,6 +2756,23 @@ pub fn regclass_name(oid: i64) -> String {
         .and_then(|m| m.relation_name(oid))
         .map(|name| crate::core::rql::reg_casts::regclass_text(&name))
         .unwrap_or_else(|| oid.to_string())
+}
+
+/// `pg_relation_is_updatable(oid, triggers)`: the writes it takes, counted
+/// up as `1 << CmdType`; 0 for what is no relation.
+pub fn relation_is_updatable(oid: i64, triggers: bool) -> i32 {
+    let Some(model) = lookup() else { return 0 };
+    let Some(rel) = model.rels.iter().find(|r| r.oid == oid && matches!(r.kind, "r" | "p" | "v")) else { return 0 };
+    model.writable.events(&rel.name, triggers, None) as i32
+}
+
+/// `pg_column_is_updatable(oid, attnum, triggers)`.
+pub fn column_is_updatable(oid: i64, attnum: i64, triggers: bool) -> bool {
+    use crate::pgwire::view_catalogue::updatable;
+    let Ok(position) = usize::try_from(attnum - 1) else { return false };
+    let Some(model) = lookup() else { return false };
+    let rel = model.rels.iter().find(|r| r.oid == oid && matches!(r.kind, "r" | "p" | "v"));
+    rel.is_some_and(|r| updatable(model.writable.column_events(&r.name, triggers, position)))
 }
 
 /// `pg_relation_is_publishable(oid)`: the oid names an ordinary or a

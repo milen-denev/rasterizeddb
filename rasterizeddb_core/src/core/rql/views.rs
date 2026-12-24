@@ -36,6 +36,7 @@ use rclite::Arc;
 use crate::core::database::Database;
 use crate::core::mvcc::TxId;
 use crate::core::rql::lock_set::RelationRef;
+use crate::core::rql::view_settings::{CheckOption, ViewOptions, ViewSettings};
 
 pub mod columns;
 
@@ -153,6 +154,8 @@ pub struct ViewDef {
     /// `WITH (security_invoker = true)`: what it reads is read with its
     /// reader's rights and policies, not its owner's.
     pub invoker: bool,
+    /// Its other options, and its columns' defaults.
+    pub settings: ViewSettings,
 }
 
 /// A view statement, parsed.
@@ -171,11 +174,15 @@ pub enum ViewStatement {
         every: Option<String>,
         /// `WITH (security_invoker = true)`.
         invoker: bool,
+        /// The other options, `WITH CHECK OPTION` among them.
+        settings: ViewSettings,
     },
     /// `ALTER VIEW v RENAME [COLUMN] a TO b`.
     RenameColumn { view: String, from: String, to: String, if_exists: bool },
     /// `ALTER VIEW v SET (security_invoker = …)`, or `RESET`.
-    Invoker { name: String, if_exists: bool, invoker: Option<bool> },
+    Options { name: String, if_exists: bool, options: ViewOptions },
+    /// `ALTER VIEW v ALTER [COLUMN] c SET DEFAULT …`, or `DROP DEFAULT`.
+    ColumnDefault { view: String, column: String, value: Option<String>, if_exists: bool },
     Drop {
         names: Vec<String>,
         kind: ViewKind,
@@ -387,19 +394,49 @@ pub fn parse_view_statement(sql: &str) -> Option<Result<ViewStatement, Refusal>>
         if sets || kind == ViewKind::View && c.eat("RESET") {
             c.skip_ws();
             if c.rest().starts_with('(') {
-                return Some(view_options(&mut c, "ALTER VIEW", !sets).map(|invoker| ViewStatement::Invoker { name: from, if_exists, invoker }));
+                return Some(view_options(&mut c, "ALTER VIEW", !sets).map(|options| ViewStatement::Options { name: from, if_exists, options }));
             }
+        }
+        if kind == ViewKind::View && c.eat("ALTER") {
+            return Some(view_column_default(&mut c, "ALTER VIEW", from, if_exists));
         }
         return Some(Err(refusal(
             "0A000",
             format!(
                 "ALTER {} supports only RENAME TO{} here",
                 kind.noun().to_ascii_uppercase(),
-                if materialized { "" } else { ", RENAME COLUMN and SET (security_invoker)" }
+                if materialized { "" } else { ", RENAME COLUMN, ALTER COLUMN … DEFAULT and SET (…) of its options" }
             ),
         )));
     }
     None
+}
+
+/// What is left of a view's `ALTER [COLUMN] c SET DEFAULT …` or `DROP
+/// DEFAULT` after the second `ALTER`.
+fn view_column_default(c: &mut Cursor<'_>, verb: &str, view: String, if_exists: bool) -> Result<ViewStatement, Refusal> {
+    c.eat("COLUMN");
+    let column = c.name().ok_or_else(|| refusal("42601", format!("syntax error in {verb}: expected a column name")))?;
+    let value = if c.eat_all(&["SET", "DEFAULT"]) {
+        let value = c.rest().trim();
+        if value.is_empty() {
+            return Err(refusal("42601", "syntax error at end of input"));
+        }
+        if crate::core::rql::lock_set::unclosed(value, true).is_some() || crate::core::sql_scan::split_top_level(value, b',').len() > 1 {
+            return Err(refusal("0A000", format!("{verb} of a view supports one action at a time here")));
+        }
+        Some(value.to_string())
+    } else if c.eat_all(&["DROP", "DEFAULT"]) {
+        c.skip_ws();
+        if !c.rest().is_empty() {
+            return Err(refusal("0A000", format!("{verb} of a view supports one action at a time here")));
+        }
+        None
+    } else {
+        let message = format!("ALTER action ALTER COLUMN cannot be performed on relation \"{view}\" (DETAIL: This operation is not supported for views.)");
+        return Err(refusal("42809", message));
+    };
+    Ok(ViewStatement::ColumnDefault { view, column, value, if_exists })
 }
 
 /// What is left of a view's `RENAME [COLUMN] a TO b` after `RENAME`.
@@ -463,6 +500,9 @@ pub fn altered_options(sql: &str) -> Option<Result<ViewStatement, Refusal>> {
     if c.eat("RENAME") {
         return Some(renamed_view_column(&mut c, "ALTER TABLE", name, if_exists));
     }
+    if c.eat("ALTER") {
+        return Some(view_column_default(&mut c, "ALTER TABLE", name, if_exists));
+    }
     let sets = c.eat("SET");
     if !sets && !c.eat("RESET") {
         return None;
@@ -471,15 +511,15 @@ pub fn altered_options(sql: &str) -> Option<Result<ViewStatement, Refusal>> {
     if !c.rest().starts_with('(') {
         return None;
     }
-    let invoker = match view_options(&mut c, "ALTER TABLE", !sets) {
-        Ok(invoker) => invoker,
+    let options = match view_options(&mut c, "ALTER TABLE", !sets) {
+        Ok(options) => options,
         Err(refusal) => return Some(Err(refusal)),
     };
     c.skip_ws();
     if !c.rest().is_empty() {
         return Some(Err(refusal("0A000", "ALTER TABLE of a view supports one SET or RESET of its options here")));
     }
-    Some(Ok(ViewStatement::Invoker { name, if_exists, invoker }))
+    Some(Ok(ViewStatement::Options { name, if_exists, options }))
 }
 
 fn parse_create(
@@ -533,12 +573,12 @@ fn parse_create(
         }
         c.at = close + 1;
     }
-    let mut invoker = false;
+    let mut options = ViewOptions::default();
     if c.eat("WITH") {
         if materialized {
             return Err(refusal("0A000", format!("{} options (WITH (…)) are not supported", kind.noun())));
         }
-        invoker = view_options(&mut c, "CREATE VIEW", false)?.unwrap_or(false);
+        options = view_options(&mut c, "CREATE VIEW", false)?;
     }
     if c.eat("USING") || c.eat("TABLESPACE") {
         return Err(refusal("0A000", format!("{} storage clauses are not supported", kind.noun())));
@@ -556,13 +596,17 @@ fn parse_create(
             query = rest;
         }
     } else {
-        for option in [&["WITH", "CHECK", "OPTION"][..], &["WITH", "LOCAL", "CHECK", "OPTION"], &["WITH", "CASCADED", "CHECK", "OPTION"]] {
-            if strip_trailing_words(query, option).is_some() {
-                return Err(refusal(
-                    "0A000",
-                    "WITH CHECK OPTION is not supported: views here are read-only, so there is nothing for it to check",
-                ));
+        for (words, check) in [
+            (&["WITH", "CHECK", "OPTION"][..], CheckOption::Cascaded),
+            (&["WITH", "CASCADED", "CHECK", "OPTION"], CheckOption::Cascaded),
+            (&["WITH", "LOCAL", "CHECK", "OPTION"], CheckOption::Local),
+        ] {
+            let Some(rest) = strip_trailing_words(query, words) else { continue };
+            query = rest;
+            if options.check.replace(Some(check)).is_some() {
+                return Err(refusal("22023", "parameter \"check_option\" specified more than once"));
             }
+            break;
         }
     }
     let query = query.trim();
@@ -587,62 +631,21 @@ fn parse_create(
     };
     let query = over_derived.as_deref().unwrap_or(query);
     let query = crate::core::rql::ctas::table_as_select(query).unwrap_or_else(|| query.to_string());
-    Ok(ViewStatement::Create { name, columns, query, or_replace, kind, if_not_exists, with_data, every, invoker })
+    let (invoker, settings) = (options.invoker.unwrap_or(false), ViewSettings::default().with(&options));
+    Ok(ViewStatement::Create { name, columns, query, or_replace, kind, if_not_exists, with_data, every, invoker, settings })
 }
 
-/// The options in parentheses after `WITH`, `SET` or `RESET`: what they say of
-/// `security_invoker`, `None` for nothing. `security_barrier = false`, the
-/// default, says nothing; the others are refused.
-fn view_options(c: &mut Cursor<'_>, verb: &str, names_only: bool) -> Result<Option<bool>, Refusal> {
+/// The options in parentheses after `WITH`, `SET` or `RESET`.
+fn view_options(c: &mut Cursor<'_>, verb: &str, names_only: bool) -> Result<ViewOptions, Refusal> {
     c.skip_ws();
     let open = c.at;
     let close = (c.rest().starts_with('(')).then(|| crate::core::sql_scan::matching_close(c.text, open)).flatten();
     let Some(close) = close else {
         return Err(refusal("42601", format!("syntax error in {verb}: expected the options in parentheses")));
     };
-    let mut invoker = None;
-    for option in crate::core::sql_scan::split_top_level(&c.text[open + 1..close], b',') {
-        let (name, value) = match option.split_once('=') {
-            Some((name, value)) => (name.trim(), Some(value.trim().trim_matches('\''))),
-            None => (option.trim(), None),
-        };
-        let name = name.trim_matches('"').to_ascii_lowercase();
-        if !matches!(name.as_str(), "security_invoker" | "security_barrier" | "check_option") {
-            return Err(refusal("22023", format!("unrecognized parameter \"{name}\"")));
-        }
-        if name == "check_option" {
-            if names_only {
-                continue;
-            }
-            return Err(refusal(
-                "0A000",
-                "check_option is not supported: views here are read-only, so there is nothing for it to check",
-            ));
-        }
-        if names_only {
-            if value.is_some() {
-                return Err(refusal("42601", "RESET must not include values for parameters"));
-            }
-            if name == "security_invoker" {
-                invoker = Some(false);
-            }
-            continue;
-        }
-        let on = match value.map(str::to_ascii_lowercase).as_deref() {
-            None | Some("true" | "on" | "yes" | "1" | "t" | "y") => true,
-            Some("false" | "off" | "no" | "0" | "f" | "n") => false,
-            Some(other) => {
-                return Err(refusal("22023", format!("invalid value for boolean option \"{name}\": {other}")));
-            }
-        };
-        if name == "security_invoker" {
-            invoker = Some(on);
-        } else if on {
-            return Err(refusal("0A000", "security_barrier is not supported: a view here is written into the query that reads it"));
-        }
-    }
+    let options = super::view_settings::options(&c.text[open + 1..close], names_only)?;
     c.at = close + 1;
-    Ok(invoker)
+    Ok(options)
 }
 
 /// `text` without the trailing whitespace-separated `words`, ignoring case;
@@ -742,6 +745,7 @@ pub async fn load(
             ViewKind::Rollup if rollup.is_none() => ViewKind::View,
             kind => kind,
         };
+        let mut deps = lines(&text(4));
         out.push(ViewDef {
             name: text(0),
             kind,
@@ -749,7 +753,8 @@ pub async fn load(
             rollup,
             definition: text(2),
             columns: lines(&text(3)),
-            deps: lines(&text(4)),
+            settings: ViewSettings::taken_from(&mut deps),
+            deps,
         });
     }
     Ok(out)
@@ -1043,7 +1048,7 @@ pub async fn store(database: &Arc<Database>, view: &ViewDef, replace: bool, tx: 
         None if view.invoker => INVOKER.to_string(),
         None => view.kind.code().to_string(),
     };
-    let deps = view.deps.join("\n");
+    let deps = view.deps.iter().cloned().chain(view.settings.lines()).collect::<Vec<_>>().join("\n");
     let sql = if replace {
         format!(
             "UPDATE {VIEW_TABLE} SET kind = {}, definition = {}, columns = {}, deps = {} WHERE name = {}",
@@ -1071,7 +1076,12 @@ pub async fn store(database: &Arc<Database>, view: &ViewDef, replace: bool, tx: 
 /// Deletes the view `name`'s row.
 pub async fn remove(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<(), String> {
     let sql = format!("DELETE FROM {VIEW_TABLE} WHERE name = {}", crate::auth::quote(name));
-    run(database, &sql, tx).await.map(|_| ())
+    run(database, &sql, tx).await?;
+    // Its triggers go with it.
+    if super::triggers::may_have_triggers(database, name).await {
+        super::triggers::remove_table(database, name, tx).await?;
+    }
+    Ok(())
 }
 
 /// Renames the view `from` to `to`, and points every view that names it at
@@ -1081,6 +1091,7 @@ pub async fn rename(database: &Arc<Database>, from: &str, to: &str, tx: Option<T
     let sql = format!("UPDATE {VIEW_TABLE} SET name = {} WHERE name = {}", quote(to), quote(from));
     run(database, &sql, tx).await?;
     database.views.note(to);
+    super::triggers::rename_table(database, from, to, tx).await?;
     retarget_dependents(database, from, to, tx).await
 }
 
@@ -1962,6 +1973,7 @@ mod tests {
                 with_data: true,
                 every: None,
                 invoker: false,
+                settings: ViewSettings::default(),
             }
         );
         assert_eq!(
@@ -1976,6 +1988,7 @@ mod tests {
                 with_data: false,
                 every: None,
                 invoker: false,
+                settings: ViewSettings::default(),
             }
         );
         assert_eq!(
@@ -1990,6 +2003,7 @@ mod tests {
                 with_data: true,
                 every: None,
                 invoker: false,
+                settings: ViewSettings::default(),
             }
         );
         assert_eq!(
@@ -2020,7 +2034,21 @@ mod tests {
         );
         assert!(parse_view_statement("CREATE TABLE t (a INT)").is_none());
         assert!(parse_view_statement("DROP TABLE v").is_none());
-        assert!(parse_view_statement("CREATE VIEW v AS SELECT 1 WITH CHECK OPTION").unwrap().is_err());
+        for (sql, check) in [
+            ("CREATE VIEW v AS SELECT a FROM t WITH CHECK OPTION", CheckOption::Cascaded),
+            ("CREATE VIEW v AS SELECT a FROM t WITH LOCAL CHECK OPTION", CheckOption::Local),
+            ("CREATE VIEW v WITH (check_option = local) AS SELECT a FROM t", CheckOption::Local),
+        ] {
+            let ViewStatement::Create { query, settings, .. } = create(sql) else { panic!("{sql}") };
+            assert_eq!((query.as_str(), settings.check), ("SELECT a FROM t", Some(check)), "{sql}");
+        }
+        let twice = "CREATE VIEW v WITH (check_option = local) AS SELECT a FROM t WITH CHECK OPTION";
+        assert_eq!(parse_view_statement(twice).unwrap().unwrap_err().0, "22023");
+        assert_eq!(
+            create("ALTER VIEW v ALTER COLUMN a SET DEFAULT f(1, 2)"),
+            ViewStatement::ColumnDefault { view: "v".into(), column: "a".into(), value: Some("f(1, 2)".into()), if_exists: false }
+        );
+        assert_eq!(parse_view_statement("ALTER VIEW v ALTER a TYPE text").unwrap().unwrap_err().0, "42809");
         assert!(parse_view_statement("CREATE TEMP VIEW v AS SELECT 1").unwrap().is_err());
         assert!(parse_view_statement("CREATE VIEW v").unwrap().is_err());
     }

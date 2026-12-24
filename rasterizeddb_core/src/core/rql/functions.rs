@@ -1385,7 +1385,13 @@ pub async fn plpgsql_calls_to_run(
     let mut out = Vec::new();
     let mut from_items: Option<Vec<crate::core::rql::lock_set::RelationRef>> = None;
     let mut acl: Option<std::sync::Arc<Vec<crate::core::rql::privileges::AclRow>>> = None;
+    let alters = crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(sql).trim_start(), "ALTER");
     for call in outermost {
+        // A `DEFAULT` or a `CHECK` beside a `USING` is evaluated again for
+        // each row: its call stays.
+        if alters && !in_a_using(sql, call.span.start) {
+            continue;
+        }
         let routines = load(database, Some(&call.name), tx).await.map_err(|e| ("XX000", e))?;
         let Some(mut routine) = routines
             .iter()
@@ -1397,7 +1403,10 @@ pub async fn plpgsql_calls_to_run(
         // A SECURITY DEFINER function of one query, where row-level security
         // is used: run as its owner, whose policies then hold what it reads.
         // Put into the statement, it was held to the caller's.
-        if role.is_some()
+        // One in an `ALTER … USING` too, whoever's it is, that is the same for
+        // every row: the scan that works the values out asks no policy.
+        let kept = alters && routine.volatility != 'v';
+        if (role.is_some() || kept)
             && call.args.iter().all(|a| is_constant(a))
             && let Some(body) = one_query_body(database, &routine)
             // One in a FROM list stands for a row, not a value.
@@ -1408,7 +1417,7 @@ pub async fn plpgsql_calls_to_run(
             }
             let rows = acl.as_deref().map(Vec::as_slice).unwrap_or_default();
             if rows.iter().any(|r| r.privilege == crate::core::rql::policies::RLS)
-                && crate::core::rql::privileges::is_definer(rows, &format!("@function:{}", routine.name))
+                && (kept || crate::core::rql::privileges::is_definer(rows, &format!("@function:{}", routine.name)))
             {
                 if routine.language == "sql" {
                     // Its parameters are in the body by position already.
@@ -1455,6 +1464,17 @@ pub async fn plpgsql_calls_to_run(
         out.push(RunCall { span: call.span.clone(), bare, routine, args: call.args.clone(), rows, list });
     }
     Ok(out)
+}
+
+/// Whether what stands at `at` is in the `USING` of an `ALTER TABLE`'s action.
+fn in_a_using(sql: &str, at: usize) -> bool {
+    use crate::core::rql::join::find_keyword;
+    crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(sql).trim_start(), "ALTER")
+        && find_keyword(sql, "USING", 0).is_some()
+        && crate::core::sql_scan::split_top_level(sql, b',').iter().any(|action| {
+            let start = action.as_ptr() as usize - sql.as_ptr() as usize;
+            (start..start + action.len()).contains(&at) && find_keyword(&sql[start..at], "USING", 0).is_some()
+        })
 }
 
 /// The rows the call in a `FROM` list of `sql` stands for ([`rows_of`]), and

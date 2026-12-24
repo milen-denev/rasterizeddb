@@ -2269,6 +2269,8 @@ pub(super) struct Statements {
     tables: Vec<String>,
     /// For an `INSERT`, the partition each text writes.
     into: Vec<String>,
+    /// What each is held to as the write of a view (`view_writes`).
+    pub(super) through: Option<std::sync::Arc<super::view_writes::Through>>,
     /// The memory the texts were given.
     _room: crate::core::large_memory::Growth,
 }
@@ -4445,6 +4447,7 @@ async fn run_each_of(
         let was_capturing = std::mem::replace(&mut state.native_capture, false);
         let kept_result = state.native_result.take();
         state.names_resolved = true;
+        state.through = statements.through.clone();
         let one = internal_run(Box::pin(execute_single_statement(database, state, &mut sink, sql, result_formats, omit_description)));
         let ran = if !own_count && verb == "UPDATE" {
             // Moved as the statement left them, and no foreign key's business.
@@ -4466,6 +4469,7 @@ async fn run_each_of(
             one.await
         };
         state.names_resolved = false;
+        state.through = None;
         state.native_capture = was_capturing;
         state.native_result = kept_result;
         state.partition_internal = was;

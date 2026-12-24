@@ -897,14 +897,25 @@ where
         return crdb_from(database, state, stream, copy).await;
     }
     let real = table.clone();
-    let columns = match target_columns(database, &real, &copy.columns) {
+    // A view's, which its triggers take.
+    let of_view = if database.has_table(&real) {
+        None
+    } else {
+        match Box::pin(super::trigger_exec::view_instead::copied(database, state, &real, &copy.columns)).await {
+            Ok(columns) => columns,
+            Err(e) => return Ok(Err(e)),
+        }
+    };
+    let into_view = of_view.is_some();
+    let columns = match of_view.map_or_else(|| target_columns(database, &real, &copy.columns), Ok) {
         Ok(c) => c,
         Err(e) => return Ok(Err(e)),
     };
     // The rows go to the table in batches of the engine's own, which no
     // policy's WITH CHECK is asked of: refused, as PostgreSQL refuses it.
     let probe = format!("INSERT INTO {} DEFAULT VALUES", crate::core::rql::views::quote_ident(&real));
-    if let Some(refusal) =
+    if !into_view
+        && let Some(refusal) =
         Box::pin(super::policy_paths::held_refusal(database, state, &[probe], "COPY FROM not supported with row-level security")).await
     {
         return Ok(Err(refusal));
@@ -974,7 +985,7 @@ where
     }
     // A columnar table's committed rows frozen into row groups now, so the
     // load is read column by column at once (`core::columnar::store`).
-    if failure.is_none() && state.transaction.is_none() {
+    if failure.is_none() && state.transaction.is_none() && !into_view {
         settle(database, &real).await;
     }
     Ok(match failure {
@@ -1569,7 +1580,8 @@ async fn insert(
     let count = pending.len() as u64;
     pending.clear();
     Ok(match run_internal(database, state, &sql).await? {
-        Ok(_) => Ok(count),
+        // (A row a trigger left out is not counted.)
+        Ok(tag) => Ok(tag.strip_prefix("INSERT 0 ").and_then(|n| n.trim().parse().ok()).unwrap_or(count)),
         Err(e) => Err((failed_with(state, &e), e)),
     })
 }

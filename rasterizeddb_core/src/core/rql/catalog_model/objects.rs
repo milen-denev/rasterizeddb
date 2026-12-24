@@ -292,6 +292,8 @@ pub(crate) async fn view_columns(database: &Arc<Database>, views: &[ViewDef], ty
             .map(|(i, (name, ty))| {
                 let oid = ty.pg_oid() as i64;
                 let (len, collation) = types.storage(oid);
+                // The describe keeps the view's own columns in their order.
+                let default = view.columns.get(i).and_then(|own| view.settings.defaults.iter().find(|(column, _)| column == own));
                 Column {
                     attnum: i as i64 + 1,
                     name: name.clone(),
@@ -299,7 +301,7 @@ pub(crate) async fn view_columns(database: &Arc<Database>, views: &[ViewDef], ty
                     typmod: ty.pg_typmod() as i64,
                     len,
                     not_null: false,
-                    default: None,
+                    default: default.map(|(_, value)| value.clone()),
                     identity: "",
                     generated: "",
                     collation,
@@ -634,9 +636,11 @@ pub(super) async fn procs(
 /// events.
 pub(super) fn trigger_type(t: &TriggerDef) -> i64 {
     let mut bits = i64::from(t.row_level);
-    if t.timing == Timing::Before {
-        bits |= 2;
-    }
+    bits |= match t.timing {
+        Timing::Before => 2,
+        Timing::After => 0,
+        Timing::Instead => 64,
+    };
     for event in &t.events {
         bits |= match event {
             Event::Insert => 4,
@@ -652,6 +656,7 @@ pub(super) fn timing_word(t: &TriggerDef) -> &'static str {
     match t.timing {
         Timing::Before => "BEFORE",
         Timing::After => "AFTER",
+        Timing::Instead => "INSTEAD OF",
     }
 }
 

@@ -74,6 +74,11 @@ pub(super) struct Told<'m> {
 
 const CAST_IT: &str = "You will need to rewrite or cast the expression.";
 
+/// `message (DETAIL: …)` as its two parts.
+fn detailed(message: &str) -> Option<(&str, &str)> {
+    message.strip_suffix(')')?.rsplit_once(" (DETAIL: ")
+}
+
 /// `message` taken apart. `called` is false where a function is named by a
 /// statement about it (`DROP FUNCTION f()`), for which there is no advice.
 pub(super) fn told<'m>(sqlstate: &str, message: &'m str, called: bool) -> Told<'m> {
@@ -88,7 +93,11 @@ pub(super) fn told<'m>(sqlstate: &str, message: &'m str, called: bool) -> Told<'
         text
     };
     if let Some((head, hint)) = message.strip_suffix(')').and_then(|m| m.rsplit_once(" (HINT: ")) {
-        return Told { message: head, detail: None, hint: Some(sentence(hint)) };
+        let (head, detail) = detailed(head).map_or((head, None), |(head, detail)| (head, Some(sentence(detail))));
+        return Told { message: head, detail, hint: Some(sentence(hint)) };
+    }
+    if let Some((head, detail)) = detailed(message) {
+        return Told { message: head, detail: Some(sentence(detail)), hint: None };
     }
     let plain = Told { message, detail: None, hint: None };
     let hint = |hint: String| Told { message, detail: None, hint: Some(hint) };

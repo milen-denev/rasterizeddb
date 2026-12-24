@@ -43,6 +43,8 @@ mod trigger_records;
 mod returned_rows;
 #[path = "set_calls.rs"]
 mod set_calls;
+#[path = "view_instead.rs"]
+pub(super) mod view_instead;
 pub(super) use set_calls::run_by_row;
 pub(super) use trigger_records::unknown_type;
 
@@ -637,7 +639,7 @@ fn substitute(
                 let tg = match word.as_str() {
                     "tg_op" => Some(format!("'{}'", ctx.event.word())),
                     "tg_name" => Some(format!("'{}'", ctx.trigger.name.replace('\'', "''"))),
-                    "tg_when" => Some(if ctx.timing == Timing::Before { "'BEFORE'".into() } else { "'AFTER'".into() }),
+                    "tg_when" => Some(format!("'{}'", when_word(ctx.timing))),
                     "tg_level" => Some(if ctx.row_level { "'ROW'".into() } else { "'STATEMENT'".into() }),
                     "tg_table_name" | "tg_relname" => Some(format!("'{}'", ctx.trigger.table.replace('\'', "''"))),
                     "tg_table_schema" => Some("'public'".into()),
@@ -2316,8 +2318,8 @@ async fn fire_body(
         Err(e) => return Ok(Err(e)),
     };
     Ok(Ok(match (trigger.timing, trigger.row_level, returned) {
-        (Timing::Before, true, Some(Returned::Row(row))) => row,
-        (Timing::Before, true, _) => {
+        (Timing::Before | Timing::Instead, true, Some(Returned::Row(row))) => row,
+        (Timing::Before | Timing::Instead, true, _) => {
             return Ok(Err((
                 "2F005".into(),
                 format!("control reached end of trigger procedure without RETURN: {}()", trigger.function),
@@ -2437,12 +2439,12 @@ fn fire_javascript(
         op: event.word(),
         name: &trigger.name,
         table: &trigger.table,
-        when: if trigger.timing == Timing::Before { "BEFORE" } else { "AFTER" },
+        when: when_word(trigger.timing),
         level: if trigger.row_level { "ROW" } else { "STATEMENT" },
         args: &trigger.args,
     };
     let returned = crate::core::js::call_trigger_row(&call).map_err(failure)?;
-    if !(trigger.timing == Timing::Before && trigger.row_level) {
+    if !(trigger.timing != Timing::After && trigger.row_level) {
         return Ok(new.or(old));
     }
     let mut changed = match returned {
@@ -2484,6 +2486,15 @@ fn when_with_offsets(when: &str, fields: &[crate::core::row::schema::SchemaField
         })
     };
     crate::core::sql_scan::literals_as_instants(when, &instant).into_owned()
+}
+
+/// `TG_WHEN`.
+fn when_word(timing: Timing) -> &'static str {
+    match timing {
+        Timing::Before => "BEFORE",
+        Timing::After => "AFTER",
+        Timing::Instead => "INSTEAD OF",
+    }
 }
 
 /// Whether `trigger` fires for this row: its `UPDATE OF` columns and its
@@ -3608,6 +3619,16 @@ async fn fire_write(
                     Err(e) => return Ok(Err(e)),
                 }
             }
+            for held in rls_check.map(|checks| checks.shown.as_slice()).unwrap_or_default() {
+                match Box::pin(row_passes(database, state, &held.label, fields, &old, &held.condition, began.as_ref(), false)).await? {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let message = format!("conflicting row is not visible through view \"{}\"", held.view);
+                        return Ok(Err(("55000".into(), message)));
+                    }
+                    Err(e) => return Ok(Err(e)),
+                }
+            }
             let from = if began.is_some() {
                 let one = |(c, v): &(String, Option<String>)| format!("{} AS {}", literal(v, field(fields, c).and_then(read_cast_of)), quote_ident(c));
                 format!("(SELECT {}) AS {}", old.iter().map(one).collect::<Vec<_>>().join(", "), quote_ident(&known_as))
@@ -3671,6 +3692,15 @@ async fn fire_write(
                     Ok(true) => {}
                     Ok(false) => return Ok(Err(violates(table))),
                     Err(e) => return Ok(Err(e)),
+                }
+                for held in checks.views.iter().filter(|_| event != Event::Delete) {
+                    match Box::pin(row_passes(database, state, &held.label, fields, &after, &held.condition, began.as_ref(), false)).await? {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return Ok(Err(("44000".into(), format!("new row violates check option for view \"{}\"", held.view))));
+                        }
+                        Err(e) => return Ok(Err(e)),
+                    }
                 }
             }
             let (after_new, after_old) = match event {
@@ -3790,6 +3820,10 @@ pub(super) async fn act_on_held(
     fired.end(database, state).await
 }
 
+/// The policies' condition ([`RowChecks::new`]) of a table that has none, whose
+/// rows only the views they are written through ask something of.
+pub(super) const UNHELD: &str = "TRUE";
+
 /// The refusal of a row the policies of `table` do not let be stored.
 fn violates(table: &str) -> Failure {
     ("42501".into(), format!("new row violates row-level security policy for table \"{table}\""))
@@ -3812,6 +3846,9 @@ async fn policy_is_first(
     error: &Failure,
 ) -> io::Result<bool> {
     let (code, message) = error;
+    if checks.new == UNHELD && checks.conflict.is_none() {
+        return Ok(false);
+    }
     // A domain's or an enum's constraint is the value's own, asked before.
     let of_the_table = match code.as_str() {
         "23505" | "23503" | "23P01" => true,
@@ -3889,6 +3926,9 @@ pub(super) async fn row_passes(
     began: Option<&crate::core::mvcc::Visibility>,
     proposed: bool,
 ) -> io::Result<Result<bool, Failure>> {
+    if check == UNHELD {
+        return Ok(Ok(true));
+    }
     // A SELECT's columns, not those of a `VALUES`, which gives a boolean NULL
     // no type (`x = 1 OR b` was refused).
     let one = |(c, v): &(String, Option<String>)| {
@@ -3935,6 +3975,19 @@ async fn read_fresh(database: &Arc<Database>, state: &mut SessionState, sql: &st
         snapshot::write_scope(Box::pin(query_resolved(database, state, sql))).await
     } else {
         query_resolved(database, state, sql).await
+    }
+}
+
+/// [`read_fresh`] for a query the client's text is in still, whose tables no
+/// policy was put on yet: held to the session's role.
+async fn read_fresh_as_caller(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> io::Result<Result<Rows, String>> {
+    use crate::core::rql::statement_snapshot as snapshot;
+    if snapshot::is_read_only(sql) {
+        snapshot::scope(Box::pin(query_resolved_as_caller(database, state, sql, &[]))).await
+    } else if snapshot::in_scope() {
+        snapshot::write_scope(Box::pin(query_resolved_as_caller(database, state, sql, &[]))).await
+    } else {
+        query_resolved_as_caller(database, state, sql, &[]).await
     }
 }
 
@@ -4915,7 +4968,7 @@ async fn insert_rows(
         Ok(split) => split,
         Err(e) => return Ok(Err(("42601".into(), e))),
     };
-    let mut rows = match tuples_of_insert(database, state, &head, fields, with, read_under).await? {
+    let mut rows = match tuples_of_insert(database, state, &head, fields, with, read_under, false).await? {
         Ok(rows) => rows,
         Err(e) => return Ok(Err(e)),
     };
@@ -4951,7 +5004,8 @@ async fn insert_rows(
     Ok(Ok(rows))
 }
 
-/// [`insert_rows`] as the statement wrote them.
+/// [`insert_rows`] as the statement wrote them. `as_caller`: the text is the
+/// client's still ([`read_fresh_as_caller`]).
 async fn tuples_of_insert(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -4959,6 +5013,7 @@ async fn tuples_of_insert(
     fields: &[crate::core::row::schema::SchemaField],
     with: &str,
     read_under: Option<crate::core::mvcc::Visibility>,
+    as_caller: bool,
 ) -> io::Result<Result<Tuples, Failure>> {
     let all_columns: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
     // The column list, if any, and what follows it.
@@ -5036,7 +5091,12 @@ async fn tuples_of_insert(
         }
         let mut out = Vec::new();
         for (select, defaulted) in selects.iter().zip(defaults) {
-            let read = Box::pin(query_resolved(database, state, select));
+            let read = Box::pin(async {
+                match as_caller {
+                    true => query_resolved_as_caller(database, state, select, &[]).await,
+                    false => query_resolved(database, state, select).await,
+                }
+            });
             let rows = match crate::core::rql::statement_snapshot::under(read_under.clone(), read).await? {
                 Ok(rows) => rows,
                 Err(e) => return Ok(Err(failure(e))),
@@ -5057,7 +5117,12 @@ async fn tuples_of_insert(
         trigger_whole::with_before(with, source)
     };
     let before = charged();
-    let read = Box::pin(wire_resolved(database, state, &query_text, &[]));
+    let read = Box::pin(async {
+        match as_caller {
+            true => wire_resolved_as_caller(database, state, &query_text, &[]).await,
+            false => wire_resolved(database, state, &query_text, &[]).await,
+        }
+    });
     let wire = match crate::core::rql::statement_snapshot::under(read_under, read).await? {
         Ok(wire) => wire,
         Err(e) => return Ok(Err(failure(e))),
@@ -5094,11 +5159,8 @@ where
             if read_only {
                 return fail_statement(state, stream, "25006", &read_only_message("CREATE TRIGGER")).await;
             }
-            if !database.has_table(&trigger.table) {
-                return fail_statement(state, stream, "42P01", &format!("relation \"{}\" does not exist", trigger.table)).await;
-            }
-            if matches!(crate::core::rql::views::lookup(database, &trigger.table, tx).await, Ok(Some(_))) {
-                return fail_statement(state, stream, "42809", &format!("\"{}\" is a view", trigger.table)).await;
+            if let Some((code, message)) = view_instead::unfit(database, &trigger, tx).await {
+                return fail_statement(state, stream, code, &message).await;
             }
             let routine = crate::core::rql::functions::load(database, Some(&trigger.function), tx)
                 .await
@@ -5181,7 +5243,7 @@ where
                         format!("trigger \"{name}\" for relation \"{table}\" does not exist, skipping"),
                     );
                 }
-                None if !database.has_table(&table) => {
+                None if !database.has_table(&table) && !matches!(crate::core::rql::views::lookup(database, &table, tx).await, Ok(Some(_))) => {
                     return fail_statement(state, stream, "42P01", &format!("relation \"{table}\" does not exist")).await;
                 }
                 None => {

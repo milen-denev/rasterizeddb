@@ -33,6 +33,10 @@
 //! too, and what a replica cannot address is refused for them as for any
 //! (`shard::capture::addressable`).
 //!
+//! A view is merged into as a target without a key: its rows are read from it
+//! and each is written through it, as an `UPDATE` of it is (`view_writes`), or
+//! by its `INSTEAD OF` triggers.
+//!
 //! The definitions of a `WITH` before the `MERGE` are read as [`with_of`]
 //! says.
 
@@ -48,6 +52,9 @@ use crate::core::sql_scan::after_leading_comments;
 
 /// PostgreSQL's 21000 for a target row two source rows write.
 pub(super) const MERGE_ROW_TWICE: &str = "MERGE command cannot affect row a second time";
+
+/// Views' columns, by their names.
+pub(super) type OfViews = std::collections::HashMap<String, Vec<SchemaField>>;
 
 /// What an expression of the `MERGE` can name: the source row and the
 /// target row, each by alias, and `merge_action()`.
@@ -570,7 +577,11 @@ where
     let WithMerge { defs, rest, makes } = statement;
     if let Some(crate::core::rql::merge::Makes { head, with_data: false }) = &makes {
         // The table is made as the query is described, which is not run.
-        let read = describe_with(database, &WithMerge { defs, rest, makes: None });
+        let mut of_views = OfViews::new();
+        for part in defs.iter().map(|d| d.body.as_str()).chain([rest.as_str()]) {
+            of_views.extend(Box::pin(written_views(database, part)).await);
+        }
+        let read = describe_with(database, &WithMerge { defs, rest, makes: None }, &of_views);
         let result = match read {
             Some(read) => super::view_statements::run_as_caller(database, state, &format!("{head}{read} WITH NO DATA")).await?.map_err(failure),
             None => Err(("0A000".into(), "a MERGE without a RETURNING list gives no columns to make a table of".into())),
@@ -619,6 +630,47 @@ where
     answer(database, state, stream, own_block, result).await
 }
 
+/// What the target of a `MERGE` is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MergeInto {
+    Table,
+    /// A view that is written through.
+    View,
+    /// A view whose triggers do its writes.
+    Triggers,
+}
+
+/// The writes the clauses of `merge` do, each once, in PostgreSQL's order.
+fn verbs_of(merge: &Merge) -> Vec<crate::core::rql::view_targets::Verb> {
+    use crate::core::rql::view_targets::Verb;
+    let does = |verb: Verb| {
+        merge.clauses.iter().any(|c| match c.action {
+            Action::Insert { .. } => verb == Verb::Insert,
+            Action::Update(_) => verb == Verb::Update,
+            Action::Delete => verb == Verb::Delete,
+            Action::Nothing => false,
+        })
+    };
+    [Verb::Insert, Verb::Update, Verb::Delete].into_iter().filter(|v| does(*v)).collect()
+}
+
+/// The columns of the views `stmt` merges into, for its description.
+pub(super) async fn written_views(database: &Arc<Database>, stmt: &str) -> OfViews {
+    let mut out = OfViews::new();
+    if !crate::core::rql::views::names_a_known_view(database, stmt) {
+        return out;
+    }
+    for r in crate::core::rql::lock_set::relation_references(stmt) {
+        if r.is_written()
+            && database.schema_view(&r.name).is_none()
+            && let Ok(Some(fields)) = super::trigger_exec::view_instead::fields_of(database, &r.name).await
+        {
+            out.insert(r.name, fields);
+        }
+    }
+    out
+}
+
 /// Runs `merge`, written after the `WITH` of `defs`, and answers it.
 pub(super) async fn run_merge<S>(
     database: &Arc<Database>,
@@ -640,24 +692,30 @@ where
         return fail_statement(state, stream, "42712", &format!("name \"{}\" specified more than once", merge.target_alias)).await;
     }
     let (merge, defs) = if defs.iter().any(|d| d.name == merge.target) { apart(merge, defs) } else { (merge, defs) };
-    // Said as an UPDATE of one is.
-    if database.views.contains(&merge.target)
+    let mut into = MergeInto::Table;
+    let schema = if database.views.contains(&merge.target)
         && let Ok(Some(view)) = crate::core::rql::views::lookup(database, &merge.target, state.current_tx()).await
     {
-        let (code, message) = match view.kind {
-            crate::core::rql::views::ViewKind::View => (
-                "55000",
-                format!("cannot merge into view \"{}\": views are not automatically updatable here; write to the table it reads", view.name),
-            ),
-            _ => ("42809", format!("cannot change materialized view \"{}\"", view.name)),
+        // Said as an UPDATE of one is.
+        if view.kind != crate::core::rql::views::ViewKind::View {
+            return fail_statement(state, stream, "42809", &format!("cannot change materialized view \"{}\"", view.name)).await;
+        }
+        let tx = state.current_tx();
+        match Box::pin(view_writes::merges(database, &view, &verbs_of(&merge), tx)).await {
+            Ok(true) => into = MergeInto::Triggers,
+            Ok(false) => into = MergeInto::View,
+            Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+        }
+        match Box::pin(super::trigger_exec::view_instead::schema_of(database, &view, tx)).await {
+            Ok(schema) => schema,
+            Err(message) => return fail_statement(state, stream, "0A000", &message).await,
+        }
+    } else {
+        let Some(view) = database.schema_view(&merge.target) else {
+            return fail_statement(state, stream, "42P01", &format!("relation \"{}\" does not exist", merge.target)).await;
         };
-        return fail_statement(state, stream, code, &message).await;
-    }
-    let Some(view) = database.schema_view(&merge.target) else {
-        return fail_statement(state, stream, "42P01", &format!("relation \"{}\" does not exist", merge.target)).await;
+        view.schema().clone()
     };
-    let schema = view.schema().clone();
-    drop(view);
     let own_block = state.transaction.is_none();
     if own_block {
         if let Err(e) = super::view_statements::open_own_block(database, state).await? {
@@ -666,7 +724,7 @@ where
     }
     let mut out = Vec::<u8>::new();
     let result = match Box::pin(with_of(database, state, &merge, &defs)).await? {
-        Ok(with) => Box::pin(merge_rows(database, state, &mut out, &merge, &with, &schema, result_formats, omit_description)).await?,
+        Ok(with) => Box::pin(merge_rows(database, state, &mut out, &merge, &with, &schema, into, result_formats, omit_description)).await?,
         Err(e) => Err(e),
     };
     let result = result.map(|count| (out, Some(format!("MERGE {count}"))));
@@ -838,6 +896,7 @@ struct Run<'a> {
     merge: &'a Merge,
     with: &'a With,
     schema: &'a crate::core::row::schema::TableSchema,
+    into: MergeInto,
     fields: &'a [SchemaField],
     source: &'a Rows,
     outputs: Vec<Output>,
@@ -1096,13 +1155,17 @@ impl Run<'_> {
         };
         // Not locked when they were read: written by another session since,
         // or joined by a row of the same values.
-        if !keyed && let (false, Some(row)) = (matches!(chosen.clause.action, Action::Insert { .. }), &chosen.target) && stored.len() != chosen.copies {
+        // (A trigger is given the row whatever became of it since.)
+        if !keyed && self.into != MergeInto::Triggers && let (false, Some(row)) = (matches!(chosen.clause.action, Action::Insert { .. }), &chosen.target) && stored.len() != chosen.copies {
             let left = match Box::pin(self.left_by_a_trigger(state, &self.named(row))).await? {
                 Ok(left) => left,
                 Err(e) => return Ok(Err(e)),
             };
             if stored.len() + left != chosen.copies {
                 return Ok(Err(changed_since()));
+            }
+            if self.into == MergeInto::View {
+                return Ok(Err(left_there(self.merge)));
             }
         }
         for row in stored {
@@ -1125,7 +1188,8 @@ impl Run<'_> {
     /// trigger's function that gives NULL leaves a row as it is, and it is
     /// not counted, as in PostgreSQL. None where the table has no trigger.
     async fn left_by_a_trigger(&self, state: &mut SessionState, named: &str) -> io::Result<Result<usize, Failure>> {
-        if !crate::core::rql::triggers::may_have_triggers(self.database, &self.merge.target).await {
+        // (What is under a view may have some.)
+        if self.into == MergeInto::Table && !crate::core::rql::triggers::may_have_triggers(self.database, &self.merge.target).await {
             return Ok(Ok(0));
         }
         let text = format!("SELECT count(*) FROM {} WHERE {named}", self.target);
@@ -1271,6 +1335,9 @@ impl Run<'_> {
             if stored.len() + still.saturating_sub(given) != asked {
                 return Ok(Err(changed_since()));
             }
+            if self.into == MergeInto::View {
+                return Ok(Err(left_there(self.merge)));
+            }
         }
         // Which row became which, by the values each was given.
         let mut left: Vec<usize> = rest.iter().map(|c| c.copies).collect();
@@ -1291,6 +1358,18 @@ impl Run<'_> {
 
 fn needs_a_key(merge: &Merge) -> Failure {
     ("0A000".into(), format!("MERGE needs a primary key on \"{}\" to tell its rows apart here", merge.target))
+}
+
+/// A row a view shows was not written: a policy of its table does not let it
+/// be, which PostgreSQL makes an error of, or a trigger left it as it is, which
+/// it does not. The two are not told apart here.
+fn left_there(merge: &Merge) -> Failure {
+    let message = format!(
+        "a row MERGE is to write through view \"{}\" was left as it is by a trigger or a row-level security policy of its table, \
+         which is not supported: use MERGE on the table, or an UPDATE or DELETE of the view",
+        merge.target
+    );
+    ("0A000".into(), message)
 }
 
 fn changed_since() -> Failure {
@@ -1380,6 +1459,7 @@ async fn merge_rows(
     merge: &Merge,
     with: &With,
     schema: &crate::core::row::schema::TableSchema,
+    into: MergeInto,
     result_formats: &[i16],
     omit_description: bool,
 ) -> io::Result<Result<u64, Failure>> {
@@ -1449,11 +1529,12 @@ async fn merge_rows(
         merge,
         with,
         schema,
+        into,
         fields: &fields,
         source: &source,
         outputs: merge.returning.as_ref().map(|list| outputs(list, merge, &source.names, &fields, false)).unwrap_or_default(),
         target: target.clone(),
-        inserted: if merge.returning.is_none() && policy_paths::held_role(state) { "1" } else { "*" },
+        inserted: if merge.returning.is_none() && (into != MergeInto::Table || policy_paths::held_role(state)) { "1" } else { "*" },
         result_formats,
         omit_description,
         described: false,
@@ -1625,11 +1706,12 @@ async fn merge_rows(
 /// What a `MERGE … RETURNING` is described as: its list as a query over the
 /// source, each target column a NULL of its type and `merge_action()` text.
 /// `None` without `RETURNING` (no rows) or when it cannot be built.
-pub(super) fn describe_text(database: &Database, merge: &Merge) -> Option<String> {
+pub(super) fn describe_text(database: &Database, merge: &Merge, of_views: &OfViews) -> Option<String> {
     let list = merge.returning.as_ref()?;
-    let view = database.schema_view(&merge.target)?;
-    let fields = visible_fields(view.schema());
-    drop(view);
+    let fields = match database.schema_view(&merge.target) {
+        Some(view) => visible_fields(view.schema()),
+        None => of_views.get(&merge.target)?.clone(),
+    };
     let scope = Scope {
         database,
         merge,
@@ -1651,7 +1733,7 @@ pub(super) fn describe_text(database: &Database, merge: &Merge) -> Option<String
 
 /// What a statement with a `MERGE` in or after its `WITH` is described as:
 /// each `MERGE` as [`describe_text`] has it. `None` when it gives no rows.
-pub(super) fn describe_with(database: &Database, statement: &WithMerge) -> Option<String> {
+pub(super) fn describe_with(database: &Database, statement: &WithMerge, of_views: &OfViews) -> Option<String> {
     if statement.makes.is_some() {
         return None;
     }
@@ -1660,7 +1742,7 @@ pub(super) fn describe_with(database: &Database, statement: &WithMerge) -> Optio
         let body = after_leading_comments(def.body.trim());
         let text = match parse_merge(body) {
             // One without a RETURNING is read by nothing.
-            Some(Ok(merge)) => match describe_text(database, &merge) {
+            Some(Ok(merge)) => match describe_text(database, &merge, of_views) {
                 Some(text) => text,
                 None => continue,
             },
@@ -1669,7 +1751,7 @@ pub(super) fn describe_with(database: &Database, statement: &WithMerge) -> Optio
         defs.push(with_definition(&CteDef { name: def.name.clone(), body: text, columns: def.columns.clone(), recursive: def.recursive }));
     }
     let rest = match parse_merge(&statement.rest) {
-        Some(Ok(merge)) => describe_text(database, &merge)?,
+        Some(Ok(merge)) => describe_text(database, &merge, of_views)?,
         _ => statement.rest.clone(),
     };
     let recursive = if statement.defs.iter().any(|d| d.recursive) { "RECURSIVE " } else { "" };

@@ -23,6 +23,7 @@ use crate::core::db_type::DbType;
 use crate::core::row::schema::SchemaField;
 use crate::core::rql::catalog_model::{Described, UserTypes, V};
 use crate::core::rql::cte::Materialized;
+use crate::pgwire::view_catalogue::{self, Writable};
 use smallvec::SmallVec;
 
 /// The catalogue relations this module can produce.
@@ -311,8 +312,6 @@ pub fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]> {
             ("sql_path", STRING),
         ],
         "pg_inherits" => &[("inhrelid", I64), ("inhparent", I64), ("inhseqno", I64), ("inhdetachpending", BOOL)],
-        // `information_schema.views`: views here are not updatable and take
-        // no check option.
         "views" => &[
             ("table_catalog", STRING),
             ("table_schema", STRING),
@@ -593,7 +592,13 @@ pub async fn materialize(
     // relation built. Keycloak's install spent ~60 s in these.
     let started = std::time::Instant::now();
     let model = if reads_model || wanted.iter().any(|v| from_model(v)) {
-        let model = std::sync::Arc::new(model_for(database, tx).await?);
+        let mut model = model_for(database, tx).await?;
+        if words.contains("pg_relation_is_updatable") || words.contains("pg_column_is_updatable") {
+            let view_tx = (tx != crate::core::mvcc::transaction::FROZEN_TX).then_some(tx);
+            let views = crate::core::rql::views::load(database, None, view_tx).await?;
+            model.writable = Box::pin(Writable::load(database, &views, view_tx)).await?;
+        }
+        let model = std::sync::Arc::new(model);
         crate::core::rql::catalog_model::publish(database.id, model.clone());
         Some(model)
     } else {
@@ -642,6 +647,8 @@ const READS_MODEL: &[&str] = &[
     "pg_get_userbyid",
     "acldefault",
     "pg_relation_is_publishable",
+    "pg_relation_is_updatable",
+    "pg_column_is_updatable",
     "pg_tablespace_size",
     "pg_stat_get_live_tuples",
     // What `relation::regclass` over `pg_locks` is written as.
@@ -1861,7 +1868,8 @@ struct ColumnFacts<'a> {
     /// The identity's sequence.
     sequence: Option<&'a SequenceRow>,
     generated: Option<String>,
-    /// Whether an UPDATE may write it: not a view's.
+    /// Whether an UPDATE may write it: a table's, and a view's that stands for
+    /// one.
     updatable: bool,
     /// The collation of a client's own it was given.
     collation: Option<&'a str>,
@@ -2177,10 +2185,16 @@ async fn build(
                 }
             }
             // A view's columns and their types, as its query describes them.
+            let writable = Box::pin(Writable::load(database, &view_defs, view_tx)).await?;
             for (view, columns) in crate::core::rql::catalog_model::view_columns(database, &view_defs, &types).await {
                 for (position, column) in columns.iter().enumerate() {
                     let described = types.described(column.type_oid, column.typmod);
-                    let facts = ColumnFacts { nullable: true, ..ColumnFacts::default() };
+                    let facts = ColumnFacts {
+                        nullable: true,
+                        default: column.default.clone(),
+                        updatable: view_catalogue::updatable(writable.column_events(&view, false, position)),
+                        ..ColumnFacts::default()
+                    };
                     rows.push(information_column(&database.name, &view, &column.name, position, &described, facts));
                 }
             }
@@ -2228,20 +2242,27 @@ async fn build(
         "views" | "pg_views" | "pg_matviews" => {
             use crate::core::rql::views::ViewKind;
             let wanted = if view == "pg_matviews" { ViewKind::Materialized } else { ViewKind::View };
+            let writable = match view {
+                "views" => Box::pin(Writable::load(database, &view_defs, view_tx)).await?,
+                _ => Writable::default(),
+            };
+            let yes = |b: bool| text(if b { "YES" } else { "NO" });
             let mut rows = Vec::new();
             for def in view_defs.iter().filter(|v| v.kind.is(wanted)) {
+                let itself = writable.events(&def.name, false, None);
+                let by_triggers = writable.by_triggers(&def.name);
                 rows.push(match view {
                     "views" => vec![
                         text(&database.name),
                         text(SCHEMA),
                         text(&def.name),
                         text(&def.definition),
-                        text("NONE"),
-                        text("NO"),
-                        text("NO"),
-                        text("NO"),
-                        text("NO"),
-                        text("NO"),
+                        text(def.settings.check.map_or("NONE".to_string(), |c| c.word().to_ascii_uppercase()).as_str()),
+                        yes(view_catalogue::updatable(itself)),
+                        yes(itself & view_catalogue::INSERT != 0),
+                        yes(by_triggers & view_catalogue::UPDATE != 0),
+                        yes(by_triggers & view_catalogue::DELETE != 0),
+                        yes(by_triggers & view_catalogue::INSERT != 0),
                     ],
                     "pg_views" => vec![text(SCHEMA), text(&def.name), owner(&def.name), text(&def.definition)],
                     _ => {
@@ -2303,8 +2324,8 @@ async fn build(
                     .filter(|v| v.kind == crate::core::rql::views::ViewKind::View)
                     .map(|v| (v.name.as_str(), "VIEW")),
             );
-            // The catalog is the database, as in `columns`. A view here takes
-            // no INSERT.
+            // The catalog is the database, as in `columns`.
+            let writable = Box::pin(Writable::load(database, &view_defs, view_tx)).await?;
             let rows = kinds
                 .map(|(name, kind)| {
                     vec![
@@ -2317,7 +2338,7 @@ async fn build(
                         V::N,
                         V::N,
                         V::N,
-                        text(if kind == "VIEW" { "NO" } else { "YES" }),
+                        text(if writable.events(name, false, None) & view_catalogue::INSERT != 0 { "YES" } else { "NO" }),
                         text("NO"),
                         V::N,
                     ]

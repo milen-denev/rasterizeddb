@@ -2,6 +2,7 @@
 //! engine (`core::rql::views` holds the catalogue and the expansion).
 
 use super::*;
+use crate::core::rql::view_settings::{ViewOptions, ViewSettings};
 use crate::core::rql::views::{self, TableDdl, ViewDef, ViewKind, ViewStatement};
 
 /// The last `CommandComplete` tag in a run's output, or "" when there is none.
@@ -276,7 +277,7 @@ where
         ViewStatement::Refresh { .. } => "REFRESH MATERIALIZED VIEW",
         ViewStatement::Rename { kind: ViewKind::View, .. } => "ALTER VIEW",
         ViewStatement::Rename { .. } => "ALTER MATERIALIZED VIEW",
-        ViewStatement::Invoker { .. } | ViewStatement::RenameColumn { .. } => "ALTER VIEW",
+        ViewStatement::Options { .. } | ViewStatement::RenameColumn { .. } | ViewStatement::ColumnDefault { .. } => "ALTER VIEW",
     };
     if read_only(state) {
         return fail_statement(state, stream, "25006", &read_only_message(verb)).await;
@@ -291,8 +292,8 @@ where
             ViewStatement::Drop { names, .. } => names.clone(),
             ViewStatement::Refresh { name, .. } => vec![name.clone()],
             ViewStatement::Rename { from, .. } => vec![from.clone()],
-            ViewStatement::Invoker { name, .. } => vec![name.clone()],
-            ViewStatement::RenameColumn { view, .. } => vec![view.clone()],
+            ViewStatement::Options { name, .. } => vec![name.clone()],
+            ViewStatement::RenameColumn { view, .. } | ViewStatement::ColumnDefault { view, .. } => vec![view.clone()],
             ViewStatement::Create { name, or_replace: true, .. } => vec![name.clone()],
             ViewStatement::Create { .. } => Vec::new(),
         };
@@ -301,8 +302,8 @@ where
         }
     }
     match statement {
-        ViewStatement::Create { name, columns, query, or_replace, kind, if_not_exists, with_data, every, invoker } => {
-            create_view(database, state, stream, name, columns, query, or_replace, kind, if_not_exists, with_data, every, invoker).await
+        ViewStatement::Create { name, columns, query, or_replace, kind, if_not_exists, with_data, every, invoker, settings } => {
+            create_view(database, state, stream, name, columns, query, or_replace, kind, if_not_exists, with_data, every, invoker, settings).await
         }
         ViewStatement::Drop { names, kind, if_exists, cascade } => {
             drop_views(database, state, stream, names, kind, if_exists, cascade, verb).await
@@ -311,8 +312,11 @@ where
         ViewStatement::Rename { from, to, kind, if_exists } => {
             rename_view(database, state, stream, &from, &to, Some(kind), if_exists, verb).await
         }
-        ViewStatement::Invoker { name, if_exists, invoker } => {
-            set_invoker(database, state, stream, &name, if_exists, invoker, verb).await
+        ViewStatement::Options { name, if_exists, options } => {
+            alter_settings(database, state, stream, &name, if_exists, ViewChange::Options(options), verb).await
+        }
+        ViewStatement::ColumnDefault { view, column, value, if_exists } => {
+            alter_settings(database, state, stream, &view, if_exists, ViewChange::Default { column, value }, verb).await
         }
         ViewStatement::RenameColumn { view, from, to, if_exists } => {
             Box::pin(rename_view_column(database, state, stream, &view, &from, &to, if_exists, verb)).await
@@ -364,7 +368,9 @@ where
     }
     let mut columns = view.columns.clone();
     columns[at] = to.to_string();
-    let next = ViewDef { definition: views::with_columns_named(&view.definition, &view.columns, &columns), columns, ..view.clone() };
+    let mut settings = view.settings.clone();
+    settings.defaults.iter_mut().filter(|(c, _)| c == from).for_each(|(c, _)| *c = to.to_string());
+    let next = ViewDef { definition: views::with_columns_named(&view.definition, &view.columns, &columns), columns, settings, ..view.clone() };
     let mut followed = Vec::new();
     match views::rename_column(database, &[name], from, to, Some(name), tx).await {
         Ok(renamed) => {
@@ -406,15 +412,21 @@ where
     }
 }
 
-/// `ALTER VIEW v SET (security_invoker = …)`, or `ALTER TABLE` (`verb`);
-/// `None` changes nothing.
-async fn set_invoker<S>(
+/// What an `ALTER VIEW` changes beside the view's query.
+enum ViewChange {
+    Options(ViewOptions),
+    Default { column: String, value: Option<String> },
+}
+
+/// `ALTER VIEW v SET (…)`, or of a column's default; `ALTER TABLE` too
+/// (`verb`).
+async fn alter_settings<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
     stream: &mut S,
     name: &str,
     if_exists: bool,
-    invoker: Option<bool>,
+    change: ViewChange,
     verb: &str,
 ) -> io::Result<()>
 where
@@ -436,8 +448,32 @@ where
     if view.kind != ViewKind::View {
         return fail_statement(state, stream, "42809", &format!("\"{name}\" is not a view")).await;
     }
-    if let Some(invoker) = invoker.filter(|on| *on != view.invoker) {
-        view.invoker = invoker;
+    let was = view.clone();
+    match change {
+        ViewChange::Options(options) => {
+            view.invoker = options.invoker.unwrap_or(view.invoker);
+            view.settings = view.settings.with(&options);
+            if view.settings.check.is_some()
+                && options.check.is_some()
+                && let Some((code, message)) = super::view_writes::check_option_refusal(database, &view, tx).await
+            {
+                return fail_statement(state, stream, code, &message).await;
+            }
+        }
+        ViewChange::Default { column, value } => {
+            let column = crate::core::sql_scan::shown_capitals(&column).into_owned();
+            if !view.columns.contains(&column) {
+                return fail_statement(state, stream, "42703", &format!("column \"{column}\" of relation \"{name}\" does not exist")).await;
+            }
+            if let Some(value) = &value
+                && let Some((code, message)) = Box::pin(super::view_writes::default_refusal(database, state, &view, &column, value)).await?
+            {
+                return fail_statement(state, stream, &code, &message).await;
+            }
+            view.settings.set_default(&column, value);
+        }
+    }
+    if view != was {
         if let Err(e) = views::store(database, &view, true, tx).await {
             return fail_statement(state, stream, sqlstate_for(&e), &e).await;
         }
@@ -492,6 +528,7 @@ async fn create_view<S>(
     with_data: bool,
     every: Option<String>,
     invoker: bool,
+    mut settings: ViewSettings,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -694,13 +731,22 @@ where
     }
 
     if kind == ViewKind::Rollup {
-        let view = ViewDef { name, kind, definition, columns: names, deps, rollup: None, invoker: false };
+        let view = ViewDef { name, kind, definition, columns: names, deps, rollup: None, invoker: false, settings };
         return match super::declared_partition_statements::rollups::create(database, state, view, &query, every, with_data).await? {
             Ok(()) => send_command_complete(stream, "CREATE MATERIALIZED VIEW").await,
             Err((code, message)) => fail_statement(state, stream, &code, &message).await,
         };
     }
-    let view = ViewDef { name: name.clone(), kind, definition: definition.clone(), columns: names.clone(), deps, rollup: None, invoker };
+    // (Replaced, a view keeps its columns' defaults and no option.)
+    if let Some(existing) = &existing {
+        settings.defaults = existing.settings.defaults.clone();
+    }
+    let view = ViewDef { name: name.clone(), kind, definition: definition.clone(), columns: names.clone(), deps, rollup: None, invoker, settings };
+    if view.settings.check.is_some()
+        && let Some((code, message)) = super::view_writes::check_option_refusal(database, &view, tx).await
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
     let tag = if kind == ViewKind::Materialized {
         // The table, filled by the query (expanded, so a view it reads is
         // read as one), then its row.
@@ -1477,8 +1523,12 @@ where
                             return Ok(true);
                         }
                         match options {
-                            Some(Ok(ViewStatement::Invoker { invoker, .. })) => {
-                                set_invoker(database, state, stream, &name, false, invoker, "ALTER TABLE").await?;
+                            Some(Ok(ViewStatement::Options { options, .. })) => {
+                                alter_settings(database, state, stream, &name, false, ViewChange::Options(options), "ALTER TABLE").await?;
+                            }
+                            Some(Ok(ViewStatement::ColumnDefault { column, value, .. })) => {
+                                let change = ViewChange::Default { column, value };
+                                Box::pin(alter_settings(database, state, stream, &name, false, change, "ALTER TABLE")).await?;
                             }
                             Some(Ok(ViewStatement::RenameColumn { from, to, .. })) => {
                                 Box::pin(rename_view_column(database, state, stream, &name, &from, &to, false, "ALTER TABLE")).await?;
@@ -1496,7 +1546,7 @@ where
                             &format!(
                                 "\"{name}\" is not a table (ALTER {} supports RENAME TO{})",
                                 noun.to_ascii_uppercase(),
-                                if view.kind == ViewKind::View { ", RENAME COLUMN and SET (security_invoker)" } else { "" }
+                                if view.kind == ViewKind::View { ", RENAME COLUMN, ALTER COLUMN … DEFAULT and SET (…) of its options" } else { "" }
                             ),
                         )
                         .await?;
