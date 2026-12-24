@@ -630,7 +630,8 @@ where
             .await;
         }
         for (at, column) in list.iter().enumerate() {
-            names[at] = column.clone();
+            // (The list has their stand-ins too: `("x", "X")`.)
+            names[at] = crate::core::sql_scan::shown_capitals(column).into_owned();
         }
     }
     let mut seen: Vec<&str> = Vec::new();

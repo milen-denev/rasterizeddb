@@ -380,7 +380,8 @@ fn output_names<'c>(
                 read.insert(i, within.clone());
                 starred.push((out.len(), i, within));
             }
-            if items.len() > 1 || star {
+            // One alone may stand beside a `*`'s in the query that reads it.
+            if !items.is_empty() || star {
                 out.push((items, (lo, hi)));
             }
         } else if text.paren(i) && i > 0 && matches!(text.kind(i - 1), Some(Kind::Word | Kind::Quoted)) {
@@ -399,7 +400,7 @@ fn output_names<'c>(
                 .filter(|(a, b)| b - a == 1)
                 .filter_map(|(a, _)| text.name(*a).map(|name| Item { name, place: Some((*a, true)), select: i }))
                 .collect();
-            if items.len() > 1 && items.len() == parts.len() {
+            if !items.is_empty() && items.len() == parts.len() {
                 out.push((items, (i, close)));
             }
         }

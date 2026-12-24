@@ -295,6 +295,17 @@ pub(super) fn subject(message: &str) -> Option<Option<NamedFunction>> {
         "has no FROM clause",
         "unknown column or unsupported keyword",
     ];
+    // A system column is in no table's list of columns: read again it was one
+    // that does not exist.
+    if ["tableoid", "xmin", "ctid"].iter().any(|name| {
+        message == format!("column reference \"{name}\" is ambiguous")
+            || message
+                .strip_prefix("column \"")
+                .and_then(|rest| rest.split_once("\" must appear in the GROUP BY clause"))
+                .is_some_and(|(column, _)| column.rsplit('.').next() == Some(*name))
+    }) {
+        return None;
+    }
     if COLUMN_WORDINGS.iter().any(|w| message.contains(w)) {
         return Some(None);
     }
@@ -1341,6 +1352,14 @@ mod tests {
         );
         // A function PostgreSQL has that the engine does not: unchanged.
         assert_eq!(subject("function 'pg_backend_pid' is not supported yet").map(|s| s.is_some()), None);
+        // A system column is there, though no table lists it.
+        for told in [
+            "column reference \"tableoid\" is ambiguous",
+            "column \"x.tableoid\" must appear in the GROUP BY clause or be used in an aggregate function",
+        ] {
+            assert!(subject(told).is_none(), "{told}");
+        }
+        assert!(subject("column reference \"id\" is ambiguous").is_some());
         assert!(is_postgres_function("abs") && is_postgres_function("generate_series") && !is_postgres_function("nosuchfn"));
     }
 }

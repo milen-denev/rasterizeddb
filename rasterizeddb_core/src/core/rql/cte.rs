@@ -2666,6 +2666,12 @@ pub fn hoist_insert_with(sql: &str) -> Option<String> {
         return None;
     }
     let (defs, rest) = split_with(source).ok()??;
+    // A table made after a MERGE is made from where its WITH stands
+    // (`merge::split_with_merge`): moved, the MERGE was run as a query.
+    let merges = |d: &CteDef| crate::core::rql::merge::is_merge(crate::core::sql_scan::after_leading_comments(d.body.trim()));
+    if crate::core::sql_scan::starts_with_keyword(head.trim_start(), "CREATE") && defs.iter().any(merges) {
+        return None;
+    }
     // Rebuilt with what the clause said beyond names and bodies: dropping
     // `RECURSIVE` ran a recursive body as a plain UNION over whatever table
     // shares the CTE's name, and dropping a column list renamed the columns.
@@ -3076,6 +3082,11 @@ async fn materialize_inner(
         published.push((def.name.clone(), temp));
     }
     if let Some(text) = using_over_built(&rewritten, database)? {
+        rewritten = text;
+    }
+    // `k IN (SELECT … WHERE b.id = a.id)` over a join of what was built: whose
+    // column `k` is can be told now, and what places the subquery needs it.
+    if let Some(text) = crate::core::rql::outer_columns::qualify_columns_in(database, &rewritten) {
         rewritten = text;
     }
 
@@ -4716,6 +4727,10 @@ mod tests {
         );
         assert!(hoist_insert_with("CREATE TABLE c AS SELECT n FROM d").is_none());
         assert!(hoist_insert_with("CREATE TABLE c (n INT)").is_none());
+        assert!(
+            hoist_insert_with("CREATE TABLE c AS WITH m AS (MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN DELETE RETURNING t.a) SELECT a FROM m")
+                .is_none()
+        );
     }
 
     #[test]

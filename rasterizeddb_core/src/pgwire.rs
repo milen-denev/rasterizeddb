@@ -18005,7 +18005,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         return "0A000";
     }
     if has("more than one row returned by a subquery used as an expression")
-        || (has("a subquery used as a value returned ") && has(" rows, but must return at most one"))
+        || has("rows, but must return at most one")
     {
         return "21000";
     }

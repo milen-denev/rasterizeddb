@@ -32,7 +32,8 @@ use crate::core::rql::triggers::{self, Event, PlBlock, PlStmt, Timing, TriggerDe
 #[path = "trigger_whole.rs"]
 mod trigger_whole;
 pub(super) use trigger_whole::{
-    alone as with_alone, clause as with_clause, constant as with_constant, definition as with_definition, parts_write_a_parent, run_with_clause, with_before,
+    alone as with_alone, clause as with_clause, close_mark, constant as with_constant, definition as with_definition, open_mark, parts_write_a_parent,
+    run_with_clause, with_before,
 };
 #[path = "trigger_upsert.rs"]
 mod trigger_upsert;
@@ -482,6 +483,24 @@ pub(super) fn literal(value: &Option<String>, cast: Option<&str>) -> String {
 fn same_column(kept: &str, written: &str) -> bool {
     use crate::core::sql_scan::shown_spaces;
     kept.eq_ignore_ascii_case(written) || shown_spaces(kept).eq_ignore_ascii_case(&shown_spaces(written))
+}
+
+/// The column shown as `name` in an answer, as the statement `text` reads it:
+/// under the stand-in that is written there, or its spaces' own.
+pub(super) fn kept_name(name: &str, text: &str) -> String {
+    use crate::core::rql::lock_set::{Tok, tokens_spanned};
+    use crate::core::sql_scan::{SPACE_IN_NAME, shown_spaces};
+    if text.contains("_0x") {
+        for tok in tokens_spanned(text).0 {
+            if let Tok::Word { text: written, .. } = tok
+                && written.contains("_0x")
+                && shown_spaces(written) == name
+            {
+                return written.to_string();
+            }
+        }
+    }
+    name.replace(' ', SPACE_IN_NAME)
 }
 
 /// What a trigger function sees, besides its variables.
@@ -4317,6 +4336,7 @@ async fn returned_beside(
         };
         let mut columns: Vec<(String, Option<String>)> = Vec::new();
         for (name, oid) in told.names.into_iter().zip(told.types) {
+            let name = kept_name(&name, list);
             if !whole && !(0..toks.len()).any(|i| word(i).is_some_and(|w| w.eq_ignore_ascii_case(&name))) {
                 continue;
             }

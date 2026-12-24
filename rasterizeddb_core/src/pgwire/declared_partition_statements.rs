@@ -2509,6 +2509,24 @@ fn with_in_source(database: &Database, stmt: &str) -> Option<String> {
     Some(format!("{}{} {}", &text[..query.start], with.trim(), &text[query.start..]))
 }
 
+/// What [`with_in_source`] became, with the items each value or `RETURNING`
+/// query was given in front of the statement again, where one is run: read
+/// where it stood, the item's own query was taken for a value, and `(WITH m
+/// AS (SELECT 300 AS top) SELECT top FROM m)` became `WITH m AS 300 …`.
+fn items_in_front(rewrite: Rewrite) -> Rewrite {
+    let front = |text: String| crate::core::rql::cte::hoist_nested_with(&text).unwrap_or(text);
+    match rewrite {
+        Rewrite::Unchanged => Rewrite::Unchanged,
+        Rewrite::Text(text) => Rewrite::Text(front(text)),
+        Rewrite::Many { mut statements, verb, counted } => {
+            for text in &mut statements.texts {
+                *text = front(std::mem::take(text));
+            }
+            Rewrite::Many { statements, verb, counted }
+        }
+    }
+}
+
 /// `WITH m AS (…) INSERT INTO t VALUES (1, (SELECT v FROM m))` with the items
 /// before each query of the `INSERT` from `from` on that reads one. `None`
 /// where an item is read outside a query, or may give another answer to each
@@ -2676,7 +2694,7 @@ async fn rewrite_once(
                 let (Some(text), Some(target)) = (moved, target) else {
                     return Ok(Err(refuse("0A000", WRITES_FROM_INSIDE)));
                 };
-                return Box::pin(route_insert(database, state, &text, &target, loaded)).await;
+                return Ok(Box::pin(route_insert(database, state, &text, &target, loaded)).await?.map(items_in_front));
             }
             // Its source may read parents: those reads are rewritten when the
             // statements made here run.
