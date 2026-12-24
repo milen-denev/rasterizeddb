@@ -638,7 +638,8 @@ columns run on the leader and replicate as values.
   phase 3 each reservation is a `SeqReserve` entry in the shard's log, committed
   before any value is issued, so no leader, deposed or new, reissues one. Moved
   rows keep their values and the source never reissues its space. Global order
-  is lost, as in Citus.
+  is lost, as in Citus. A column added later (`ADD COLUMN … BIGSERIAL`) has a
+  sequence of its own, held to the same values by `MINVALUE` and `MAXVALUE`.
 - **Row ids are replica-local.** They are drawn inside `RowPointer::new` by
   `last_id.fetch_add` with no way to pass one in (`core/row/row_pointer.rs:946-956`),
   and nothing needs them equal: follower apply and moves address rows by PK,
@@ -694,8 +695,13 @@ DDL is not transactional ("DDL is not transactional"), so a fan-out to 128
 shards can half-apply. It is a resumable procedure.
 
 1. The gateway takes the authority's DDL lock (`55P03` on timeout); the
-   authority appends `SCHEMA{epoch = n+1, ddl_id, sql}`. Physical-rewrite DDL
-   stays refused, as on one node until partitioning phase 6.
+   authority appends `SCHEMA{epoch = n+1, ddl_id, sql}`. DDL that
+   reads or rewrites rows (and `TRUNCATE`, `VACUUM`) runs on every shard over
+   the partitions it holds; a client's statement over all rows stays refused
+   there (`RDB02`). So does that DDL when a gateway sent it to a shard of its
+   own choice (a `DO` block, a function call, several statements in one
+   Query): the gateway tells the shard when its client named it by a route
+   key (`SET rdb.shard_named = on`), and only then does the shard run it.
 2. Each shard leader applies `DdlApply{ddl_id, epoch, sql}` idempotently, records
    it, and acks a **schema fingerprint** per table: a 128-bit hash of
    `TableSchema` including every `write_order`, the dropped-column history and

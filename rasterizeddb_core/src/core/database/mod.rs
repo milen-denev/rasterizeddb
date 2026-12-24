@@ -7652,6 +7652,9 @@ pub(crate) struct NativeConnection {
     /// Taken as it logs in, not at its first statement: a connection that
     /// sends none holds one of the listener's all the same.
     seat: Option<Result<crate::core::tenant_limits::Place, NoSeat>>,
+    /// A gateway opened it, for a client of its own.
+    #[cfg(feature = "sharding")]
+    by_gateway: bool,
 }
 
 /// Why a native connection has no place at its port, and what ends it.
@@ -7713,6 +7716,10 @@ impl NativeConnection {
             let mut key = [0u8; 4];
             crate::auth::fill_random(&mut key);
             let registration = crate::core::cancel::register_session(key);
+            #[cfg(feature = "sharding")]
+            if self.by_gateway {
+                registration.session.opened_by_a_gateway();
+            }
             {
                 let mut a = registration.session.activity.lock().unwrap_or_else(|e| e.into_inner());
                 a.user = self.principal().user.clone();
@@ -7921,6 +7928,8 @@ pub(crate) fn gateway_native_connection(
         mode: StdArc::default(),
         listed: None,
         seat: None,
+        #[cfg(feature = "sharding")]
+        by_gateway: true,
     });
     (context, connection)
 }
@@ -7996,6 +8005,8 @@ impl DirectEndpoint {
             mode: StdArc::default(),
             listed: None,
             seat: None,
+            #[cfg(feature = "sharding")]
+            by_gateway: false,
         });
         NativeDirect { context, connection }
     }
@@ -8088,6 +8099,8 @@ fn open_native_session(
         mode: StdArc::default(),
         listed: None,
         seat: None,
+        #[cfg(feature = "sharding")]
+        by_gateway: false,
     }
 }
 

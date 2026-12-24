@@ -13943,9 +13943,35 @@ where
     // `ALTER TABLE t ADD COLUMN c SERIAL`: its sequence, then the column
     // defaulting to it (`lexer_alter::serial_add_column`). Both as the
     // block's own DDL, so a ROLLBACK takes them back together.
-    if let Some((sequence, alter)) = crate::core::rql::lexer_alter::serial_add_column(stmt) {
+    if let Some((mut sequence, alter)) = crate::core::rql::lexer_alter::serial_add_column(stmt) {
+        // `IF NOT EXISTS` of a column that is there: nothing is done.
+        let mut there = false;
+        if let Ok(crate::core::rql::lexer_alter::AlterTable {
+            table_name,
+            action: crate::core::rql::lexer_alter::AlterAction::AddColumn { name, db_type, if_not_exists, .. },
+            ..
+        }) = crate::core::rql::lexer_alter::parse_alter_table(&alter)
+        {
+            there = if_not_exists
+                && database
+                    .schema_view(&table_name)
+                    .is_some_and(|v| v.schema().fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&name)));
+            // On a table spread over shards each counts in its own values, as
+            // for a serial column made with the table: from 1 on every shard,
+            // two of them would give out the same.
+            if !there && database.partitioned_table(&table_name).is_some() && !database.held_whole() {
+                match crate::core::rql::sequence::shard_serial_range(&db_type) {
+                    Ok(None) => {}
+                    Ok(Some((first, last))) => sequence.push_str(&format!(" MINVALUE {first} MAXVALUE {last}")),
+                    Err(message) => return fail_statement(state, stream, sqlstate_for(&message), &message).await,
+                }
+            }
+        }
         if let Some((code, message)) = Box::pin(privilege_statements::rewritten_ddl_refusal(database, state, stmt)).await {
             return fail_statement(state, stream, code, &message).await;
+        }
+        if there {
+            return send_command_complete(stream, "ALTER TABLE").await;
         }
         let made = Box::pin(privilege_statements::about_to_create(database, state, &sequence)).await;
         for sql in [sequence.as_str(), alter.as_str()] {
@@ -21285,6 +21311,23 @@ where
         };
         if let Some(c) = current_session_cancel() {
             c.fan_out_part.store(on, std::sync::atomic::Ordering::Release);
+        }
+        send_command_complete(stream, "SET").await?;
+        return Ok(true);
+    }
+
+    // `SET rdb.shard_named = on|off`: a gateway's word that its client named
+    // this shard by a route key, so that DDL of its own runs on this shard's
+    // rows (`partition::table::on_this_shard_alone`).
+    #[cfg(feature = "sharding")]
+    if let Some(v) = s_lower.trim_end_matches(';').strip_prefix("set rdb.shard_named = ") {
+        let on = match v.trim() {
+            "on" => true,
+            "off" => false,
+            _ => return Ok(false),
+        };
+        if let Some(c) = current_session_cancel() {
+            c.shard_named(on);
         }
         send_command_complete(stream, "SET").await?;
         return Ok(true);

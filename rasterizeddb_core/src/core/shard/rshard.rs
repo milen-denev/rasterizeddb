@@ -1171,6 +1171,9 @@ async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, mut
     if conn.catalog.get(database).is_none_or(|now| now.id != checked) {
         return refuse(*b"3D000", true, format!("database \"{database}\" does not exist"));
     }
+    if let Some(c) = crate::core::cancel::session_by_pid(bridge.pid) {
+        c.opened_by_a_gateway();
+    }
     let backend_key = ((bridge.pid as u32 as u64) << 32) | bridge.key as u32 as u64;
     conn.targets.lock().unwrap().insert(session, bridge.pid);
     let previous = conn.sessions.lock().unwrap().insert(
@@ -2262,6 +2265,10 @@ async fn reset_session(conn: &Conn, session: u64) -> Response {
     }
     if shape != [b'C', b'Z', b'C', b'Z'] || i != reply.len() {
         return refuse(*b"25001", false, "the session did not reset cleanly: it is not reused");
+    }
+    // The shard was named by the client that left.
+    if let Some(c) = crate::core::cancel::session_by_pid(s.bridge.pid) {
+        c.shard_named(false);
     }
     // What it had told of the client that left is no news to the next.
     s.bridge.take_reports();

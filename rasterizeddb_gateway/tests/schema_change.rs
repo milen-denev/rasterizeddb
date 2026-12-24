@@ -5,8 +5,13 @@
 //!
 //! Two shards and two gateways of real processes. Needs the engine's binary:
 //! `RDB_CORE_BIN`, or `rasterizeddb_core` beside this test's gateway binary;
-//! without one the tests say so and pass. `RDB_GATEWAY_BIN` runs another
-//! gateway (an older one, against a newer shard).
+//! without one the tests say so and pass. Build it with `sharding_2pc`, as
+//! the releases are: writes of a reference table through a gateway are only
+//! tested on such a one. `RDB_GATEWAY_BIN` runs another gateway (an older
+//! one, against a newer shard: one before 1.2.10 does not tell the shard that
+//! its client named it, and DDL over a spread table's rows is refused then).
+//!
+//! And what every shard runs on its own rows alone: DDL, VACUUM, TRUNCATE.
 
 #![cfg(unix)]
 
@@ -99,6 +104,9 @@ impl Cluster {
         for n in 0..2 {
             let child = Command::new(core)
                 .args(["--location", &p(&format!("s{n}")), "--protocol", "pgwire", "--pg-addr", "127.0.0.1", "--pg-port", &shards[n].to_string(), "--pg-default-db", "postgres"])
+                // The tests' own connections to a shard's port are plain,
+                // which a server refuses unless told otherwise.
+                .args(["--pg-tls", "prefer"])
                 .args(["--role", "shard", "--cluster-map", &p("cluster.map"), "--shard-id", &n.to_string(), "--cluster-id", "7"])
                 .args(["--shard-listen", &format!("127.0.0.1:{}", links[n]), "--shard-cert", &p("shard.pem"), "--shard-key", &p("shard.key")])
                 .args(["--gateway-ca", &p("ca.pem"), "--peer-ca", &p("ca.pem"), "--log-level", "warn"])
@@ -336,10 +344,21 @@ async fn matrix(way: Way) {
     r.ddl("DROP TABLE to_ref").await;
     r.ddl("CREATE TABLE to_ref (id BIGINT PRIMARY KEY, v BIGINT)").await;
     r.ddl("SHARD REFERENCE TABLE to_ref").await;
-    let got = simple(&readers[0], "INSERT INTO to_ref (id, v) VALUES (1, 1)").await;
-    r.check("sharded to reference: INSERT", got, "");
-    let got = simple(&readers[1], "INSERT INTO to_ref (id, v) VALUES (2, 2)").await;
-    r.check("sharded to reference: INSERT, the other reader", got, "");
+    let prepares = !simple(&connect(r.cluster.shards[0]).await, "ROLLBACK PREPARED 'none'").await.starts_with("ERROR 42601");
+    for (i, c) in readers.iter().enumerate() {
+        let row = format!("INSERT INTO to_ref (id, v) VALUES ({0}, {0})", i + 1);
+        let got = simple(c, &row).await;
+        if prepares {
+            r.check(&format!("sharded to reference: INSERT, reader {i}"), got, "");
+            continue;
+        }
+        // Refused whole by a server that cannot prepare: written on each
+        // shard, so that the reads below are checked there too.
+        r.check(&format!("sharded to reference: INSERT, reader {i}"), got.chars().take(11).collect(), "ERROR 42601");
+        for port in r.cluster.shards {
+            connect(port).await.simple_query(&row).await.unwrap();
+        }
+    }
     let held = r.held("SELECT count(*) FROM to_ref").await.join(",");
     r.check("sharded to reference: rows each shard holds", held, "2,2");
     for (i, c) in readers.iter().enumerate() {
@@ -410,6 +429,172 @@ async fn matrix(way: Way) {
 
     let shown = r.problems.join("\n  ");
     assert!(r.problems.is_empty(), "{} stale answers:\n  {shown}", r.problems.len());
+}
+
+/// The statements every shard runs on its own rows, on a table with rows on
+/// both shards. Each was refused with RDB02, as a client's statement over
+/// all rows is on one shard, and that one still is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_shard_runs_a_schema_change_on_its_own_rows() {
+    let Some(core) = core_bin() else {
+        eprintln!("skipped: no rasterizeddb_core binary (set RDB_CORE_BIN)");
+        return;
+    };
+    let mut r = Run::new(Way::Direct, &core).await;
+    let reader = connect(r.cluster.gateways[0]).await;
+    let keys: Vec<i64> = (1..=8).collect();
+    assert!(keys.iter().any(|k| shard_of(*k) == 0) && keys.iter().any(|k| shard_of(*k) == 1));
+    for t in ["parent", "part"] {
+        r.ddl(&format!("CREATE TABLE {t} (id BIGINT PRIMARY KEY, v BIGINT, n BIGINT NOT NULL) PARTITION BY HASH (id)")).await;
+        for k in &keys {
+            reader.simple_query(&format!("INSERT INTO {t} (id, v, n) VALUES ({k}, {k}0, 1)")).await.unwrap();
+        }
+    }
+    // One that a shard's rows break is refused there, whole.
+    for (sql, want) in [
+        ("ALTER TABLE part ADD CONSTRAINT small CHECK (v < 0)", "23514"),
+        ("ALTER TABLE part ADD COLUMN w BIGINT NOT NULL", "23502"),
+    ] {
+        for i in 0..2 {
+            let got = simple(&r.ddl[i], sql).await;
+            r.check(&format!("{sql}, connection {i}"), got.chars().skip(6).take(5).collect(), want);
+        }
+    }
+    for sql in [
+        "ALTER TABLE part ALTER COLUMN v SET NOT NULL",
+        "ALTER TABLE part ALTER COLUMN n DROP NOT NULL",
+        "ALTER TABLE part ADD CONSTRAINT positive CHECK (v > 0)",
+        "ALTER TABLE part ADD CONSTRAINT both_once UNIQUE (id, v)",
+        "ALTER TABLE part ADD CONSTRAINT to_parent FOREIGN KEY (id) REFERENCES parent (id)",
+        "CREATE UNIQUE INDEX part_once ON part (id, n)",
+        "CREATE INDEX part_n ON part (n)",
+        "ALTER TABLE part ADD COLUMN w INT NOT NULL DEFAULT 4",
+        "ALTER TABLE part ADD COLUMN made BIGINT GENERATED ALWAYS AS (v * 2) STORED",
+        "ALTER TABLE part ADD COLUMN num BIGSERIAL",
+        "ALTER TABLE part ALTER COLUMN n TYPE INT USING (n + 1)::int",
+        "VACUUM part",
+        "VACUUM FULL part",
+        "ANALYZE part",
+        "REINDEX TABLE part",
+    ] {
+        for i in 0..2 {
+            let got = simple(&r.ddl[i], sql).await;
+            r.check(&format!("{sql}, connection {i}"), got, "");
+        }
+    }
+    let want = keys.iter().map(|k| format!("{k}|{k}0|2|4|{}", k * 20)).collect::<Vec<_>>().join(";");
+    let got = simple(&reader, "SELECT id, v, n, w, made FROM part ORDER BY id").await;
+    r.check("the rows after the changes", got, &want);
+    let numbered = simple(&reader, "SELECT num FROM part").await;
+    let distinct: std::collections::HashSet<&str> = numbered.split(';').collect();
+    r.check("the numbers of a serial column added", distinct.len().to_string(), "8");
+
+    // A client's statement on one shard would leave out the other's rows.
+    for sql in ["SELECT count(*) FROM part", "UPDATE part SET v = 1", "DELETE FROM part", "CREATE TABLE copied AS SELECT * FROM part"] {
+        for i in 0..2 {
+            let got = simple(&r.ddl[i], sql).await;
+            r.check(&format!("{sql}, connection {i}"), got.chars().take(11).collect(), "ERROR RDB02");
+        }
+    }
+
+    // Nor does one that a gateway sends to a shard of its own choice, as a
+    // DO block, a function call or several statements in one Query: done there
+    // alone, the other shard would keep its rows, or its schema.
+    r.ddl("CREATE FUNCTION empty_part() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN TRUNCATE part; RETURN 1; END $$").await;
+    let before = simple(&reader, "SELECT * FROM part ORDER BY id").await;
+    let unasked = [
+        "BEGIN; TRUNCATE part; COMMIT",
+        "BEGIN; ALTER TABLE part ALTER COLUMN n SET NOT NULL; COMMIT",
+        "DO $$ BEGIN TRUNCATE part; END $$",
+        "SELECT empty_part()",
+        "DO $$ BEGIN ALTER TABLE part ADD COLUMN x TEXT DEFAULT 'x'; END $$",
+        "DO $$ BEGIN ALTER TABLE part ALTER COLUMN n TYPE BIGINT; END $$",
+        "DO $$ BEGIN ALTER TABLE part ADD CONSTRAINT more CHECK (v > 1); END $$",
+        "DO $$ BEGIN CREATE UNIQUE INDEX part_twice ON part (id, v, n); END $$",
+    ];
+    let refused = |got: String| got.starts_with("ERROR RDB02").then(|| "RDB02".to_string()).unwrap_or(got);
+    for sql in unasked {
+        let got = refused(simple(&reader, sql).await);
+        let _ = reader.simple_query("ROLLBACK").await;
+        r.check(&format!("{sql}, through a gateway"), got, "RDB02");
+    }
+    for sql in ["DO $$ BEGIN TRUNCATE part; END $$", "SELECT empty_part()"] {
+        let got = match reader.execute(sql, &[]).await {
+            Err(e) => refused(format!("ERROR {}", text(&e))),
+            Ok(n) => format!("{n} rows"),
+        };
+        r.check(&format!("{sql}, prepared, through a gateway"), got, "RDB02");
+    }
+    let got = simple(&reader, "SELECT * FROM part ORDER BY id").await;
+    r.check("the rows after what was refused", got, &before);
+
+    // A client that names the shard gets it there, for as long as it does,
+    // and the next client of its pooled session does not.
+    let key = |shard: usize| keys.iter().find(|k| shard_of(**k) == shard).unwrap();
+    let there = |shard: usize| keys.iter().filter(|k| shard_of(**k) == shard).count().to_string();
+    r.ddl("CREATE TABLE named (id BIGINT PRIMARY KEY) PARTITION BY HASH (id)").await;
+    for k in &keys {
+        reader.simple_query(&format!("INSERT INTO named (id) VALUES ({k})")).await.unwrap();
+    }
+    let empty = "DO $$ BEGIN TRUNCATE named; END $$";
+    for round in ["first", "second"] {
+        let c = connect(r.cluster.gateways[0]).await;
+        let got = refused(simple(&c, empty).await);
+        r.check(&format!("{round} client, no route key"), got, "RDB02");
+        c.simple_query(&format!("SET rdb.route_key = {}", key(1))).await.unwrap();
+        let got = simple(&c, empty).await;
+        r.check(&format!("{round} client, a route key"), got, "");
+        c.simple_query(&format!("SET rdb.route_key = {}", key(0))).await.unwrap();
+        c.simple_query("BEGIN").await.unwrap();
+        let got = simple(&c, empty).await;
+        r.check(&format!("{round} client, another route key, in a block"), got, "");
+        c.simple_query("ROLLBACK").await.unwrap();
+        c.simple_query("RESET rdb.route_key").await.unwrap();
+        let got = refused(simple(&c, empty).await);
+        r.check(&format!("{round} client, the route key gone"), got, "RDB02");
+        c.simple_query("BEGIN").await.unwrap();
+        c.simple_query(&format!("SET LOCAL rdb.route_key = {}", key(0))).await.unwrap();
+        let got = simple(&c, empty).await;
+        r.check(&format!("{round} client, a route key for one block"), got, "");
+        c.simple_query("ROLLBACK").await.unwrap();
+        let got = refused(simple(&c, empty).await);
+        r.check(&format!("{round} client, after that block"), got, "RDB02");
+        c.simple_query(&format!("SET rdb.route_key = {}", key(0))).await.unwrap();
+        c.simple_query("SELECT 1").await.unwrap();
+        drop(c);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    let got = simple(&reader, "SELECT count(*) FROM named").await;
+    r.check("only the shard that was named is empty", got, &there(0));
+
+    // A migration run again finds its column there and does nothing.
+    r.ddl("CREATE TABLE again (id BIGINT PRIMARY KEY, w INT) PARTITION BY HASH (id)").await;
+    for i in 0..2 {
+        let got = simple(&r.ddl[i], "ALTER TABLE again ADD COLUMN IF NOT EXISTS w SERIAL").await;
+        r.check(&format!("a SERIAL column that is there, connection {i}"), got, "");
+        let got = simple(&r.ddl[i], "SELECT to_regclass('again_w_seq') IS NULL").await;
+        r.check(&format!("no sequence for a column that is there, connection {i}"), got, "t");
+        let got = simple(&r.ddl[i], "ALTER TABLE again ADD COLUMN IF NOT EXISTS z SERIAL").await;
+        r.check(&format!("a new SERIAL column, connection {i}"), got.chars().take(11).collect(), "ERROR 0A000");
+    }
+
+    // Emptied on one shard, the other's rows stay until it is asked too.
+    let here = keys.iter().filter(|k| shard_of(**k) == 0).count();
+    r.ddl[0].simple_query("TRUNCATE part").await.unwrap();
+    let got = simple(&reader, "SELECT count(*) FROM part").await;
+    r.check("TRUNCATE on shard 1", got, &here.to_string());
+    r.ddl[1].simple_query("TRUNCATE part").await.unwrap();
+    let got = simple(&reader, "SELECT count(*) FROM part").await;
+    r.check("TRUNCATE on both", got, "0");
+    for k in &keys {
+        let got = simple(&reader, &format!("INSERT INTO part (id, v, n) VALUES ({k}, 1, 1)")).await;
+        r.check(&format!("INSERT {k} after it"), got, "");
+    }
+    let got = simple(&reader, "SELECT count(*), sum(made) FROM part").await;
+    r.check("the rows written after it", got, "8|16");
+
+    let shown = r.problems.join("\n  ");
+    assert!(r.problems.is_empty(), "{} wrong:\n  {shown}", r.problems.len());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
