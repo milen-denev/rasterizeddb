@@ -221,7 +221,10 @@ const ASKED: &[(&str, &str, May)] = &[
 ];
 
 /// Asks everything of a table for each policy, made with `kind` after its
-/// columns; `keyed` is whether it has a primary key.
+/// columns; `keyed` is whether it has a primary key. Without one `ON CONFLICT
+/// (id)` names no key, in PostgreSQL too. The rows of a column-only table are
+/// named by their values, with a key or without one: a statement that has to
+/// name by key the rows a policy shows is refused.
 async fn ask(kind: &str, keyed: bool) {
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
@@ -229,6 +232,7 @@ async fn ask(kind: &str, keyed: bool) {
         ok(&db, &mut s, sql).await;
     }
     let key = if keyed { " primary key" } else { "" };
+    let column_only = kind.contains("column_only");
     for (n, policy) in POLICIES.iter().enumerate() {
         let t = format!("t{}", n + 1);
         for sql in [
@@ -240,7 +244,7 @@ async fn ask(kind: &str, keyed: bool) {
         ] {
             ok(&db, &mut s, &sql).await;
         }
-        if keyed {
+        if keyed && !column_only {
             ok(&db, &mut s, &format!("CREATE INDEX {t}_v ON {t} (v)")).await;
         }
     }
@@ -263,8 +267,13 @@ async fn ask(kind: &str, keyed: bool) {
                 Always => ["0A000", "42703", "42601", "42P01", "XX000"].iter().any(|code| got.starts_with(code)),
                 Beside => policy.contains("m.lvl > ") && got.starts_with("0A000"),
                 Never => false,
-            } || (!keyed && writes && got.contains("needs a primary key"));
-            if got != wanted && !refused {
+            } || (column_only && (writes || sql.ends_with(" FOR UPDATE")) && got.starts_with("0A000") && got.contains("needs a primary key"));
+            let answered = if !keyed && sql.contains(" ON CONFLICT (id) ") {
+                got.starts_with("42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification")
+            } else {
+                got == wanted
+            };
+            if !answered && !refused {
                 wrong.push(format!("[{policy}] {sql}\n   got    {got}\n   wanted {wanted}"));
             }
         }
@@ -287,6 +296,12 @@ async fn a_columnar_table_is_asked_only_of_the_rows_a_policy_shows() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_column_only_table_is_asked_only_of_the_rows_a_policy_shows() {
     ask(" USING column_only", false).await;
+}
+
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_column_only_table_with_a_key_is_asked_only_of_the_rows_a_policy_shows() {
+    ask(" USING column_only", true).await;
 }
 
 /// The same of a view with `security_barrier` that has the policy's condition

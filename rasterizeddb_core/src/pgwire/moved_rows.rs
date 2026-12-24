@@ -21,6 +21,7 @@ pub(super) struct Moved {
 struct Held {
     /// The partition whose name the condition's columns go by.
     table: String,
+    held_by: Vec<String>,
     new: String,
     views: Vec<ViewCheck>,
 }
@@ -56,7 +57,7 @@ impl Moved {
         if is("UPDATE") {
             if let Some(check) = checks.iter().find(|check| check.part.is_none()) {
                 // (Held to the same whichever partition it is.)
-                let _ = self.held.set(Held { table: check.table.clone(), new: check.new.clone(), views: check.views.clone() });
+                let _ = self.held.set(Held { table: check.table.clone(), held_by: check.held_by.clone(), new: check.new.clone(), views: check.views.clone() });
             }
             return Ok(());
         }
@@ -75,7 +76,16 @@ impl Moved {
         }
         let Some(held) = held else { return Ok(()) };
         let new = policies::requalified(held.new.clone(), &held.table, &crate::core::rql::views::quote_ident(&table));
-        checks.push(RowChecks { part: None, table, new, conflict: None, views: held.views.clone(), shown: Vec::new(), rows: None });
+        checks.push(RowChecks {
+            part: None,
+            table,
+            held_by: held.held_by.clone(),
+            new,
+            conflict: None,
+            views: held.views.clone(),
+            shown: Vec::new(),
+            rows: None,
+        });
         Ok(())
     }
 }

@@ -13564,8 +13564,9 @@ async fn returned_rows(database: &Arc<Database>, temps: &[temp_tables::TempTable
         return None;
     }
     let named = crate::core::rql::lock_set::relation_references(sql);
+    let merged = crate::core::rql::lock_set::merge_targets(sql);
     let mut views: Vec<(String, Vec<String>)> = Vec::new();
-    for name in named.into_iter().map(|r| r.name) {
+    for name in named.into_iter().map(|r| r.name).chain(merged) {
         if temps.iter().all(|t| t.name != name)
             && database.schema_view(&name).is_none()
             && let Ok(Some(view)) = Box::pin(crate::core::rql::views::lookup(database, &name, tx)).await
@@ -15080,6 +15081,13 @@ where
     {
         return Ok(done);
     }
+    if !state.partition_internal
+        && !state.view_internal
+        && crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(stmt).trim_start(), "TRUNCATE")
+        && let Some((code, message)) = Box::pin(view_statements::truncate_refusal(database, state, stmt)).await
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
     if let Some(parsed) = crate::core::rql::declared_partitions::parse_statement(stmt) {
         let parsed = match parsed {
             Ok(statement) if state.role_rights() => match privilege_statements::check(database, state, stmt).await {
@@ -15445,15 +15453,12 @@ where
             // A body may read a temporary table: its names are resolved as
             // the statement's were. (Before the views are written out, whose
             // names are the permanent tables'.)
-            let temps: &[temp_tables::TempTable] = if resolved { &[] } else { &state.temp_tables };
-            let text = match table_oids::in_new_text(database, temps, text, state.current_tx()).await {
+            let temps = if resolved { Default::default() } else { temp_tables::of_a_called_body(&state.temp_tables) };
+            let text = match table_oids::in_new_text(database, &temps, text, state.current_tx()).await {
                 Ok(text) => text,
                 Err((code, message)) => return fail_statement(state, stream, code, &message).await,
             };
-            let text = match if resolved { None } else { temp_tables::rewrite(&state.temp_tables, &text) } {
-                Some(named) => named,
-                None => text,
-            };
+            let text = temp_tables::rewrite(&temps, &text).unwrap_or(text);
             match rewrite_statement_text(database, &text) {
                 Ok(again) => {
                     inlined_calls = again.into_owned();
@@ -15873,6 +15878,9 @@ where
             Ok(applied) => {
                 if !of_no_partition {
                     rls_checks = applied.checks;
+                    if to_partition || state.partition_internal {
+                        rls_checks.iter_mut().for_each(crate::core::rql::policies::RowChecks::by_the_parent);
+                    }
                 }
                 policy_names = applied.names;
                 policy_reads = applied.reads;
@@ -15913,6 +15921,7 @@ where
                 rls_checks.push(crate::core::rql::policies::RowChecks {
                     part,
                     table,
+                    held_by: Vec::new(),
                     new: crate::core::rql::held_rows::UNHELD.to_string(),
                     conflict: None,
                     views: Vec::new(),

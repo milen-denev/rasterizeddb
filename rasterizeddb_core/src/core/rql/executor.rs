@@ -29298,12 +29298,17 @@ async fn execute_alter_table_action(
             if written.is_none() && crate::core::rql::table_defaults::holds_a_query(&stored) {
                 return ddl_error("0A000: cannot use subquery in DEFAULT expression");
             }
-            if crate::core::rql::table_defaults::holds_a_query(&stored)
+            // Judged as the default of a new column is.
+            if expression.is_some()
                 && let Some(field) = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&name))
-                && let Err(e) =
-                    crate::core::rql::table_defaults::validate(database, &stored, written.as_deref(), &field.db_type, false)
             {
-                return ddl_error(&e);
+                let own_scale = field.db_type == crate::core::db_type::DbType::DECIMAL
+                    && !schema.type_modifiers.iter().any(|m| !m.is_deleted && m.column.eq_ignore_ascii_case(&name));
+                if let Err(e) =
+                    crate::core::rql::table_defaults::validate(database, &stored, written.as_deref(), &field.db_type, own_scale)
+                {
+                    return ddl_error(&e);
+                }
             }
             let entry = crate::core::rql::column_default::ColumnDefault {
                 column: name,

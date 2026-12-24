@@ -319,6 +319,39 @@ async fn a_row_moved_to_another_partition_through_a_view_is_an_update() {
     }
 }
 
+/// A refusal names the table whose policies they are, not the partition the
+/// row would go to; a partition with its own, written by its name, is named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partitioned_tables_policies_refuse_in_its_name() {
+    const NEW: &str = "42501 new row violates row-level security policy for table \"t\"";
+    const THERE: &str = "42501 new row violates row-level security policy (USING expression) for table \"t\"";
+    let more = [
+        "CREATE POLICY t_add ON t FOR INSERT WITH CHECK (v < 90)",
+        "GRANT INSERT ON t TO wr",
+        "ALTER TABLE t_a ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY own_one ON t_a USING (v < 80)",
+        "GRANT ALL ON t_a TO wr",
+    ];
+    let made: Vec<&str> = MOVED.iter().copied().chain(more).collect();
+    check(
+        &made,
+        &[
+            ("wr", "INSERT INTO t VALUES (9, 'a', 95)", NEW),
+            ("wr", "INSERT INTO t VALUES (9, 'b', 95)", NEW),
+            ("wr", "INSERT INTO plain VALUES (9, 'b', 95)", NEW),
+            ("wr", "UPDATE t SET v = 95 WHERE id = 3", NEW),
+            ("wr", "UPDATE t SET v = 95", NEW),
+            ("wr", "UPDATE t SET team = 'b', v = 95 WHERE id = 3", NEW),
+            ("wr", "INSERT INTO t VALUES (3, 'a', 5) ON CONFLICT (id, team) DO UPDATE SET v = 95", NEW),
+            ("wr", "INSERT INTO t_a VALUES (9, 'a', 95)", "42501 new row violates row-level security policy for table \"t_a\""),
+            ("", "DROP POLICY t_change ON t", "DROP POLICY"),
+            ("", "CREATE POLICY t_change ON t FOR UPDATE USING (v < 3)", "CREATE POLICY"),
+            ("wr", "INSERT INTO t VALUES (3, 'a', 5) ON CONFLICT (id, team) DO UPDATE SET v = 1", THERE),
+        ],
+    )
+    .await;
+}
+
 /// The same where the partitions have triggers, which write a row at a time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_row_moved_through_a_view_past_triggers_is_one_row() {
@@ -1817,14 +1850,108 @@ async fn writes_that_cannot_be_held_to_their_view_are_refused() {
     ] {
         ok(&db, &mut s, sql).await;
     }
-    for sql in [
-        "WITH w AS (DELETE FROM g RETURNING a) SELECT * FROM w",
+    // One that the view's trigger answers is no longer among them.
+    assert_eq!(said(&db, &mut s, "WITH w AS (DELETE FROM g RETURNING a) SELECT * FROM w ORDER BY a").await, "0; 10; SELECT 2");
+    for (sql, wanted) in [
+        ("WITH w AS (UPDATE g SET a = 1 RETURNING a) SELECT * FROM w", "55000 cannot update view \"g\""),
+        ("WITH w AS (INSERT INTO g VALUES (1, 1) RETURNING a) SELECT * FROM w", "55000 cannot insert into view \"g\""),
+        (
+            "WITH w AS (DELETE FROM g RETURNING a), y AS (UPDATE t SET a = 1), z AS (DELETE FROM t) SELECT 1",
+            "0A000 a WITH that writes a view by its INSTEAD OF triggers and changes rows of one table in two parts is not supported",
+        ),
     ] {
-        let got = said(&db, &mut s, sql).await;
-        assert!(got.starts_with("0A000 "), "{sql}: {got}");
+        assert_eq!(said(&db, &mut s, sql).await, wanted, "{sql}");
     }
     assert_eq!(said(&db, &mut s, "SELECT id, a FROM t ORDER BY id").await, "1|10; 2|0; SELECT 2");
     assert_eq!(said(&db, &mut s, "SELECT id, a FROM r ORDER BY id").await, "1|1; 2|2; SELECT 2");
+}
+
+/// What the condition, the query and the defaults of a view may be written
+/// as, and what is refused of a write of it. As PostgreSQL 18 answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_written_another_way_is_written_the_same() {
+    check(
+        &[
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT)",
+            "INSERT INTO t VALUES (1, 10), (2, 20)",
+            "CREATE TABLE s (k INT PRIMARY KEY, n INT)",
+            "INSERT INTO s VALUES (1, 100), (2, 200)",
+            "CREATE VIEW v AS SELECT id, a FROM t",
+            "CREATE TABLE ck (id INT PRIMARY KEY, team TEXT)",
+            "CREATE FUNCTION f_ok(x text) RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT x = 'a' $$",
+            "CREATE VIEW ckv AS SELECT id, team FROM ck WHERE f_ok(team) WITH CHECK OPTION",
+            "CREATE VIEW wv AS WITH q AS (SELECT * FROM t) SELECT id, a FROM q",
+            "CREATE VIEW wvv AS SELECT id, a FROM wv",
+            "CREATE TABLE d (id INT PRIMARY KEY, a INT DEFAULT 7, b INT DEFAULT 8)",
+            "CREATE VIEW dv AS SELECT id, a, b, a AS a2 FROM d",
+            "ALTER VIEW dv ALTER a SET DEFAULT 70",
+            "CREATE MATERIALIZED VIEW mv AS SELECT 1 AS x",
+            "CREATE SEQUENCE sq",
+            "CREATE INDEX d_a ON d (a)",
+            "CREATE DOMAIN dd AS INT DEFAULT 42",
+            "CREATE TABLE dt (id INT PRIMARY KEY, d dd, a INT DEFAULT 7)",
+            "CREATE VIEW dtv AS SELECT id, d, a FROM dt",
+        ],
+        &[
+            // The view first of two, each with columns of its own.
+            ("", "SELECT id, n FROM v, s WHERE k = id ORDER BY id", "1|100; 2|200; SELECT 2"),
+            ("", "SELECT count(*) FROM v, s", "4; SELECT 1"),
+            ("", "UPDATE v SET a = s.n FROM s WHERE k = id", "UPDATE 2"),
+            ("", "SELECT * FROM t ORDER BY id", "1|100; 2|200; SELECT 2"),
+            // A condition that is a call and no more.
+            ("", "INSERT INTO ckv VALUES (1, 'a')", "INSERT 0 1"),
+            ("", "INSERT INTO ckv VALUES (2, 'b')", "44000 new row violates check option for view \"ckv\""),
+            ("", "UPDATE ckv SET team = 'b'", "44000 new row violates check option for view \"ckv\""),
+            ("", "SELECT * FROM ck", "1|a; SELECT 1"),
+            // One with a WITH, and a view over it.
+            ("", "UPDATE wv SET a = 1", "55000 cannot update view \"wv\""),
+            ("", "INSERT INTO wvv VALUES (9, 9)", "55000 cannot insert into view \"wv\""),
+            ("", "MERGE INTO wv USING s ON k = id WHEN MATCHED THEN DELETE", "55000 cannot delete from view \"wv\""),
+            (
+                "",
+                "SELECT table_name, is_updatable FROM information_schema.views WHERE table_name IN ('wv', 'wvv') ORDER BY 1",
+                "wv|NO; wvv|NO; SELECT 2",
+            ),
+            // SET ... = DEFAULT is the view's default, or NULL: the table's is
+            // for an INSERT alone.
+            ("", "INSERT INTO dv (id, a, b) VALUES (1, 5, 5)", "INSERT 0 1"),
+            ("", "UPDATE dv SET a = DEFAULT, b = DEFAULT WHERE id = 1", "UPDATE 1"),
+            ("", "SELECT * FROM d", "1|70|NULL; SELECT 1"),
+            ("", "UPDATE d SET a = 3, b = 3", "UPDATE 1"),
+            ("", "INSERT INTO dv (id, a) VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET b = DEFAULT, a = DEFAULT", "INSERT 0 1"),
+            ("", "SELECT * FROM d", "1|70|NULL; SELECT 1"),
+            ("", "UPDATE d SET a = 3, b = 3", "UPDATE 1"),
+            ("", "MERGE INTO dv USING s ON k = id WHEN MATCHED THEN UPDATE SET b = DEFAULT", "MERGE 1"),
+            ("", "SELECT * FROM d", "1|3|NULL; SELECT 1"),
+            // A domain's own default is of the view's column too.
+            ("", "INSERT INTO dtv VALUES (1, 1, 1)", "INSERT 0 1"),
+            ("", "UPDATE dtv SET d = DEFAULT RETURNING d", "42; UPDATE 1"),
+            ("", "UPDATE dt SET d = 1", "UPDATE 1"),
+            ("", "INSERT INTO dtv (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET (d, a) = (DEFAULT, DEFAULT) RETURNING d, a", "42|NULL; INSERT 0 1"),
+            ("", "UPDATE dv SET a = 1, a2 = 2", "42601 multiple assignments to same column \"a\""),
+            // A default is judged when it is given.
+            ("", "ALTER VIEW dv ALTER a SET DEFAULT 'word'", "22P02 invalid input syntax for type integer: \"word\""),
+            (
+                "",
+                "ALTER VIEW dv ALTER a SET DEFAULT true",
+                "42804 column \"a\" is of type integer but default expression is of type boolean",
+            ),
+            // (In the words CREATE TABLE has for it.)
+            (
+                "",
+                "ALTER TABLE d ALTER a SET DEFAULT 'word'",
+                "22P02 invalid DEFAULT 'word': invalid input syntax for type integer: \"word\"",
+            ),
+            ("", "INSERT INTO d (id) VALUES (2)", "INSERT 0 1"),
+            ("", "SELECT * FROM d WHERE id = 2", "2|7|8; SELECT 1"),
+            ("", "TRUNCATE mv", "42809 \"mv\" is not a table"),
+            ("", "TRUNCATE sq", "42809 \"sq\" is not a table"),
+            ("", "TRUNCATE d_a", "42809 \"d_a\" is not a table"),
+            ("", "TRUNCATE t, dv", "42809 \"dv\" is not a table"),
+            ("", "SELECT count(*) FROM t", "2; SELECT 1"),
+        ],
+    )
+    .await;
 }
 
 /// A view made, written and dropped in a block that is rolled back.

@@ -208,6 +208,28 @@ async fn the_names_are_the_bodys_and_only_read() {
         assert!(e.contains(refused), "{function}: {e}");
         ok(&db, &mut s, "DROP TRIGGER x ON c1").await;
     }
+    // Whatever its body is, and beside the rows themselves.
+    all(
+        &db,
+        &mut s,
+        &[
+            "CREATE FUNCTION deeper() RETURNS bigint LANGUAGE plpgsql AS $$ DECLARE x bigint; BEGIN SELECT count(*) INTO x FROM n; RETURN x; END $$",
+            "CREATE TABLE n (id int, v text)",
+            "CREATE FUNCTION deepest() RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) FROM n $$",
+            "CREATE FUNCTION asks() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             INSERT INTO lg (m) SELECT deep() || '-' || deeper() || '-' || deepest() || '-' || count(*) FROM n; RETURN NULL; END $$",
+            "CREATE TRIGGER x AFTER INSERT ON c1 REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION asks()",
+            "INSERT INTO c1 VALUES (1, 'a')",
+        ],
+    )
+    .await;
+    assert_eq!(logged(&db, &mut s).await, "0-0-0-1");
+    all(
+        &db,
+        &mut s,
+        &["DROP TRIGGER x ON c1", "DROP FUNCTION deepest()", "DROP TABLE n", "DELETE FROM lg", "DELETE FROM c1"],
+    )
+    .await;
     let group = "w('INSERT INTO lg (m) SELECT count(*) || v FROM n GROUP BY v')";
     ok(&db, &mut s, &format!("CREATE TRIGGER x AFTER INSERT ON c1 REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION {group}")).await;
     // A temporary table of the name is hidden while the body runs.

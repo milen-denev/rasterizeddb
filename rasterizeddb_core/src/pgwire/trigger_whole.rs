@@ -1621,6 +1621,11 @@ pub(in crate::pgwire) fn constant(def: &CteDef, rows: &Rows) -> Result<String, F
         .types
         .iter()
         .map(|oid| {
+            // A row by its text: no cast makes one, whether it is any row or a
+            // table's.
+            if matches!(oid, 2249 | 2287) || crate::core::rql::catalog_model::is_row_type(i64::from(*oid)) {
+                return "text".to_string();
+            }
             cast_of_oid(*oid)
                 .map(str::to_string)
                 .or_else(|| crate::core::rql::catalog_model::format_type(i64::from(*oid), None))
@@ -1772,6 +1777,12 @@ mod tests {
         assert_eq!(
             constant(&def("My CTE", None), &rows(&[("Id", 23)], vec![vec![Some("1")]])).unwrap(),
             r#""My CTE" AS (SELECT * FROM (VALUES (CAST('1' AS integer))) AS rdb_rows("Id"))"#
+        );
+        // (No model of the catalogue is held here: a table's row all the same.)
+        let whole = vec![vec![Some("(1,x)"), Some("(1,x)")]];
+        assert_eq!(
+            constant(&def("m", None), &rows(&[("r", 2249), ("t", 900_000_002)], whole)).unwrap(),
+            "m AS (SELECT * FROM (VALUES (CAST('(1,x)' AS text), CAST('(1,x)' AS text))) AS rdb_rows(r, t))"
         );
         assert_eq!(constant(&def("m", Some(&["a", "b"])), &rows(&[("id", 23)], Vec::new())).unwrap_err().0, "42P10");
     }
