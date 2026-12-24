@@ -1555,17 +1555,22 @@ impl StandbyService {
         // chooses (`pins`).
         let gate = super::retention_gate().read().await;
         let mut pinned: Option<ReadPin> = None;
+        let mut waits = super::pins::PUT_BACK_WAITS_MS.into_iter();
         let (manifest, snapshot, pin) = loop {
             let manifest = read_manifest(&client, &config).await?;
-            let snapshot = newest_with(&manifest)
-                .ok_or_else(|| {
-                    format!(
-                        "no snapshot at s3://{}/{} holds a database named \"{name}\"",
-                        config.bucket,
-                        config.normalized_prefix()
-                    )
-                })
-                .map_err(refused)?;
+            let Some(snapshot) = newest_with(&manifest) else {
+                if pinned.is_some()
+                    && let Some(ms) = waits.next()
+                {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    continue;
+                }
+                return Err(refused(format!(
+                    "no snapshot at s3://{}/{} holds a database named \"{name}\"",
+                    config.bucket,
+                    config.normalized_prefix()
+                )));
+            };
             match pinned.take() {
                 Some(pin) if pin.is_of(&snapshot.id) => break (manifest, snapshot, pin),
                 _ => pinned = Some(ReadPin::new(&client, &config, &snapshot.id).await),

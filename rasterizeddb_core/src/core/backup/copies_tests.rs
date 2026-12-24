@@ -264,6 +264,45 @@ async fn retention_waits_for_readers_of_other_processes() {
     site.end();
 }
 
+/// Retention may take a snapshot from the catalogue just as a reader pins it,
+/// and puts it back when it sees the pin: the reader looks again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_waits_for_its_snapshot_to_be_put_back() {
+    let site = Site::new(|c, _| c.retain_snapshots = 1).await;
+    let config = site.service.config().clone();
+    let (pin, catalogue) = (
+        format!("{}/{}", config.bucket, config.key("readers/other.json")),
+        format!("{}/{}", config.bucket, config.key(MANIFEST_KEY)),
+    );
+    let first = site.service.snapshot_now().await.expect("snapshot").id;
+    let until = super::timeutil::now_unix() + 600;
+    site.s3.store.lock().objects.insert(pin.clone(), pin_of(&first, until));
+    site.note(2).await;
+    site.service.snapshot_now().await.expect("snapshot");
+    // Everything as it is with both, and the catalogue without the first.
+    let both = site.s3.store.lock().objects.clone();
+    site.s3.store.lock().objects.remove(&pin);
+    site.service.prune().await.expect("prune");
+    let without = site.s3.store.lock().objects[&catalogue].clone();
+    {
+        let mut store = site.s3.store.lock();
+        store.objects = both.clone();
+        store.objects.remove(&pin);
+        store.then_appears = Some(("readers/".to_string(), catalogue.clone(), without.clone()));
+    }
+    let store = site.s3.store.clone();
+    let retention = tokio::spawn(async move {
+        while store.lock().objects[&catalogue] != without {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        store.lock().objects.insert(catalogue.clone(), both[&catalogue].clone());
+    });
+    assert_eq!(site.restored(&config, RecoveryTarget::Snapshot(first)).await.unwrap().0, 400);
+    retention.await.unwrap();
+    site.end();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_full_snapshot_comes_by_age() {
     let site = Site::new(|c, _| c.options.full_max_age_secs = 2).await;

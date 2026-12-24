@@ -37,6 +37,10 @@ pub(super) const READERS: &str = "readers/";
 /// differ by.
 const HOLDS_SECS: u64 = 3600;
 const RENEW: Duration = Duration::from_secs(300);
+/// How often, and after what waits, a reader looks for a snapshot that went
+/// from the catalogue as it was pinned: retention puts it back, once it has
+/// seen the pin.
+pub(super) const PUT_BACK_WAITS_MS: [u64; 6] = [100, 300, 600, 1_000, 2_000, 4_000];
 /// A pin that claims to hold longer than this was not written by a reader.
 const LONGEST_SECS: u64 = 86_400;
 

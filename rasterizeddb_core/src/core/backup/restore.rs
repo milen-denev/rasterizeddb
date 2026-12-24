@@ -360,9 +360,20 @@ async fn build(
     // The catalogue used is one read after the pin was there to be seen, which
     // is what holds off another server's retention (`pins`).
     let gate = super::retention_gate().read().await;
+    let mut waits = super::pins::PUT_BACK_WAITS_MS.into_iter();
     let manifest = loop {
         let manifest = read_catalogue(client, config).await?;
-        let Some(id) = manifest.snapshot_for(&target).map(|s| s.id.clone()) else { break manifest };
+        let Some(id) = manifest.snapshot_for(&target).map(|s| s.id.clone()) else {
+            // Gone since it was pinned: retention, which sees the pin, is
+            // about to put it back.
+            if pin.is_some()
+                && let Some(ms) = waits.next()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                continue;
+            }
+            break manifest;
+        };
         if pin.as_ref().is_some_and(|pin| pin.is_of(&id)) {
             break manifest;
         }
