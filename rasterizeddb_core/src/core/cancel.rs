@@ -1332,6 +1332,9 @@ pub struct SessionCancel {
     /// other shard's rows (sharding-plan.md B1a.4).
     #[cfg(feature = "sharding")]
     pub fan_out_part: std::sync::atomic::AtomicBool,
+    /// ...of a write of a reference table, which every shard makes alike.
+    #[cfg(feature = "sharding")]
+    pub on_every_copy: std::sync::atomic::AtomicBool,
     /// The shard's ownership a fan-out part is answered under: the one in
     /// force when the request carrying the part was accepted at its map
     /// epoch. A map installed while the part runs changes nothing it reads,
@@ -1422,6 +1425,8 @@ impl SessionCancel {
             fold: std::sync::Mutex::new(Fold::Normal),
             #[cfg(feature = "sharding")]
             fan_out_part: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "sharding")]
+            on_every_copy: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "sharding")]
             part_owned: std::sync::Mutex::new(None),
             #[cfg(feature = "sharding")]

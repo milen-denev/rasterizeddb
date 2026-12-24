@@ -1699,7 +1699,7 @@ impl NativeSession {
         if super::one_shard::concerns(&self.database, query)
             && split_statements(query).len() == 1
             && !state.transaction.as_ref().is_some_and(|t| t.failed)
-            && let Some((code, message)) = super::one_shard::refusal(&self.database, state, query)
+            && let Some((code, message)) = super::one_shard::refusal(&self.database, state, query).await
         {
             let _ = fail_statement(state, &mut sink, code, &message).await;
             state.error_in_batch = false;
@@ -1816,7 +1816,7 @@ impl NativeSession {
         #[cfg(feature = "sharding")]
         let refused = match state.transaction.as_ref().is_some_and(|t| t.failed) {
             true => None,
-            false => super::one_shard::refusal(&self.database, state, stmt),
+            false => super::one_shard::refusal(&self.database, state, stmt).await,
         };
         #[cfg(not(feature = "sharding"))]
         let refused: Option<(&'static str, String)> = None;

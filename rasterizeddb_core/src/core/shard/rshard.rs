@@ -1561,6 +1561,7 @@ impl Drop for PartGuard {
     fn drop(&mut self) {
         if let Some(c) = &self.0 {
             c.fan_out_part.store(false, Ordering::Release);
+            c.on_every_copy.store(false, Ordering::Release);
             *c.part_owned.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
@@ -2402,6 +2403,9 @@ async fn exec_part(conn: &Conn, session: u64, merge: Merge, bytes: &[u8], owned:
         None
     };
     let _part = PartGuard::on(&s);
+    if let Some(c) = &_part.0 {
+        c.on_every_copy.store(merge == Merge::Any, Ordering::Release);
+    }
     s.bridge.raw(bytes);
     let (mut head, mut rows, mut tail) = (Vec::new(), Vec::new(), Vec::new());
     let mut status = 0;

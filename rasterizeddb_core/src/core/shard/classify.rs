@@ -33,11 +33,11 @@ use crate::core::sql_scan::{skip_comment, skip_quoted};
 /// The template for `text` (module docs).
 pub fn classify(database: &Database, source: Source, text: &str) -> RouteTemplate {
     // One shard has it all: nothing in a request can miss another.
-    if database.held_whole() || super::map_state::current().is_some_and(|m| m.map.shards().len() < 2) {
+    if on_one_shard(database) {
         return classify_one(database, source, text);
     }
-    // (A comment before it is no word of a statement.)
-    let text = crate::core::sql_scan::after_leading_comments(text);
+    // (A comment, a `;` or a `(` before it is no word of a statement.)
+    let text = past_empty(text);
     let whole = match super::ddl::changes_schema(text) {
         // `SELECT … INTO t`, `EXPLAIN ANALYZE CREATE TABLE …`, `SHARD
         // REFERENCE TABLE t` too, which do not begin as one.
@@ -45,7 +45,8 @@ pub fn classify(database: &Database, source: Source, text: &str) -> RouteTemplat
         false => classify_one(database, source, text),
     };
     if source == Source::Shape && text.trim_end().trim_end_matches(';').contains(';') {
-        let statements = crate::pgwire::split_statements(text);
+        let mut statements = crate::pgwire::split_statements(text);
+        statements.retain(|s| !past_empty(s).is_empty());
         if statements.len() > 1 {
             return several(database, &statements, whole);
         }
@@ -53,8 +54,17 @@ pub fn classify(database: &Database, source: Source, text: &str) -> RouteTemplat
     whole
 }
 
+/// Whether one shard has all of `database`.
+fn on_one_shard(database: &Database) -> bool {
+    database.held_whole() || super::map_state::current().is_some_and(|m| m.map.shards().len() < 2)
+}
+
 /// The template of a request of several statements, whose text read as one
-/// is `whole`. Reads alone are what `whole` says.
+/// is `whole`.
+///
+/// Reads alone that need several shards run on one, which is brought the
+/// tables' rows: a fan-out gave each shard's answer to every one of them, a
+/// `SELECT 1` once per shard.
 ///
 /// With a write among them it is a write. A fan-out merges the answers of one
 /// statement, and a read's runs on each shard for itself: a write in one was
@@ -67,7 +77,7 @@ fn several(database: &Database, statements: &[String], whole: RouteTemplate) -> 
     let mut on_every_shard = false;
     let mut alike = true;
     for s in statements {
-        let s = crate::core::sql_scan::after_leading_comments(s);
+        let s = past_empty(s);
         let schema = super::ddl::changes_schema(s);
         if !schema && !is_write(s) {
             alike = false;
@@ -81,12 +91,68 @@ fn several(database: &Database, statements: &[String], whole: RouteTemplate) -> 
         on_every_shard |= spread || (names_no_row(s) && words(s).iter().any(|w| on_all_shards(database, w)));
     }
     match whole {
+        RouteTemplate::FanOut { .. } | RouteTemplate::Broadcast { .. } if !writes => {
+            if !statements.iter().all(|s| gatherable(past_empty(s))) {
+                return RouteTemplate::NeedsKey;
+            }
+            let mut tables: Vec<String> = statements.iter().flat_map(|s| spread_named(database, s)).collect();
+            tables.sort();
+            tables.dedup();
+            RouteTemplate::Gather { tables }
+        }
         whole if !writes => whole,
         RouteTemplate::FanOut { writes: true, .. } if alike => whole,
         RouteTemplate::FanOut { .. } | RouteTemplate::Gather { .. } | RouteTemplate::Broadcast { .. } => RouteTemplate::NeedsKey,
         _ if on_every_shard => RouteTemplate::NeedsKey,
         whole => whole,
     }
+}
+
+/// `text` past the comments and the empty statements before it.
+fn past_empty(text: &str) -> &str {
+    let mut text = crate::core::sql_scan::after_leading_comments(text);
+    while let Some(rest) = text.strip_prefix(';') {
+        text = crate::core::sql_scan::after_leading_comments(rest);
+    }
+    text
+}
+
+/// The reference table `stmt` writes, one of them: an `INSERT`, `UPDATE`,
+/// `DELETE`, `MERGE` or `COPY … FROM`, in a `WITH` too, or in an `EXPLAIN` that
+/// runs its statement. Every shard has a copy, which one shard's write leaves
+/// different from the others.
+pub(crate) fn reference_written(database: &Database, stmt: &str) -> Option<String> {
+    if !super::reference::has_any(&database.name) {
+        return None;
+    }
+    let mut stmt = super::ddl::first_statement(stmt);
+    if first_word(stmt) == "EXPLAIN" {
+        let (run, explained) = super::ddl::explained(stmt);
+        if !run {
+            return None;
+        }
+        stmt = explained;
+    }
+    if !matches!(first_word(stmt).as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "WITH" | "COPY") {
+        return None;
+    }
+    let words = words(stmt);
+    let word = |i: usize| words.get(i).map(String::as_str).unwrap_or("");
+    if word(0) == "copy" {
+        // (`COPY t TO` reads.)
+        return (word(2) != "to" && words.iter().any(|w| w == "from") && writes_reference(database, word(1))).then(|| word(1).to_string());
+    }
+    (0..words.len()).find_map(|i| {
+        let mut at = match (word(i), word(i + 1)) {
+            ("insert" | "merge", "into") | ("delete", "from") => i + 2,
+            ("update" | "merge", _) => i + 1,
+            _ => return None,
+        };
+        if word(at) == "only" {
+            at += 1;
+        }
+        writes_reference(database, word(at)).then(|| word(at).to_string())
+    })
 }
 
 /// Whether `s` writes, by its first word.
@@ -117,12 +183,7 @@ fn classify_one(database: &Database, source: Source, text: &str) -> RouteTemplat
         // every sharded table it names, fetched from every shard onto the
         // home shard. A write or a locking read stays refused.
         RouteTemplate::NeedsKey if gatherable(text) => {
-            let mut tables: Vec<String> = Vec::new();
-            for w in words(text) {
-                if matches!(database.relation(&w), Some(Relation::Partitioned(_))) && !tables.contains(&w) {
-                    tables.push(w);
-                }
-            }
+            let tables = spread_named(database, text);
             if tables.is_empty() {
                 RouteTemplate::NeedsKey
             } else {
@@ -131,6 +192,17 @@ fn classify_one(database: &Database, source: Source, text: &str) -> RouteTemplat
         }
         t => t,
     }
+}
+
+/// The spread tables `text` names, each once.
+fn spread_named(database: &Database, text: &str) -> Vec<String> {
+    let mut tables: Vec<String> = Vec::new();
+    for w in words(text) {
+        if matches!(database.relation(&w), Some(Relation::Partitioned(_))) && !tables.contains(&w) {
+            tables.push(w);
+        }
+    }
+    tables
 }
 
 /// A read of one sharded table inner-joined with global tables, and no
@@ -189,6 +261,12 @@ fn classify_inner(database: &Database, source: Source, text: &str) -> RouteTempl
     {
         return RouteTemplate::NeedsKey;
     }
+    // Every shard makes a reference table's write on its own copy, and alike
+    // only from what each of them has.
+    if !on_one_shard(database) && reference_written(database, t).is_some() {
+        let alike = first != "EXPLAIN" && first != "COPY" && !mentions_partitioned(database, t) && !mentions_global(database, t);
+        return if alike { RouteTemplate::FanOut { merge: Merge::Any, writes: true } } else { RouteTemplate::NeedsKey };
+    }
     match first.as_str() {
         "SELECT" => select(database, source, t),
         "UPDATE" | "DELETE" => write(database, source, t, &first),
@@ -206,7 +284,9 @@ fn classify_inner(database: &Database, source: Source, text: &str) -> RouteTempl
 }
 
 fn first_word(t: &str) -> String {
-    t.split(|c: char| c.is_whitespace() || c == '(')
+    // (A query may stand in parentheses.)
+    t.trim_start_matches(|c: char| c == '(' || c.is_whitespace())
+        .split(|c: char| c.is_whitespace() || c == '(')
         .next()
         .unwrap_or("")
         .to_ascii_uppercase()
@@ -1005,8 +1085,21 @@ mod several_tests {
             assert_eq!(c(sql), RouteTemplate::NeedsKey, "{sql}");
         }
         assert!(matches!(c("UPDATE m SET v = 1; UPDATE m2 SET v = 2"), RouteTemplate::FanOut { writes: true, .. }));
-        for sql in ["SELECT id FROM m; SELECT id FROM m2", "SELECT 1; SELECT id FROM m", "SELECT 1; SELECT 2"] {
-            assert_eq!(c(sql), classify_one(&db, Source::Shape, sql), "{sql}");
+        // Reads: on one shard, with the rows of the others.
+        let gather = |t: &[&str]| RouteTemplate::Gather { tables: t.iter().map(|t| t.to_string()).collect() };
+        for (sql, is) in [
+            ("SELECT id FROM m; SELECT id FROM m2", gather(&["m", "m2"])),
+            ("SELECT 1; SELECT id FROM m", gather(&["m"])),
+            ("SELECT count(*) FROM m; SELECT count(*) FROM m", gather(&["m"])),
+            ("SELECT id FROM m; SELECT id FROM m FOR UPDATE", RouteTemplate::NeedsKey),
+            ("SELECT id FROM m; SHOW timezone", RouteTemplate::NeedsKey),
+            ("SELECT id FROM m;", RouteTemplate::FanOut { merge: Merge::Concat, writes: false }),
+            ("SELECT 1; SELECT 2", RouteTemplate::Home),
+        ] {
+            assert_eq!(c(sql), is, "{sql}");
+        }
+        for sql in ["; TRUNCATE m", "(SELECT 1 AS x INTO n)", ";; SELECT 1 AS x INTO n", "EXPLAIN ANALYZE (SELECT 1 AS x INTO n)"] {
+            assert_eq!(c(sql), RouteTemplate::NeedsKey, "{sql}");
         }
         for sql in ["SELECT 1; INSERT INTO plain VALUES (1, 1)", "BEGIN; TRUNCATE plain; COMMIT", "SELECT 1; CREATE TEMP TABLE t (id INT)", "SELECT 1 AS x INTO TEMP t"] {
             assert_eq!(c(sql), RouteTemplate::Home, "{sql}");

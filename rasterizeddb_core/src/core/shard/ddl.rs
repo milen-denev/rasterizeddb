@@ -143,8 +143,8 @@ pub fn fenced_refusal(stmt: &str) -> Option<String> {
 /// `REFRESH`, `VACUUM`, `REINDEX` and `ANALYZE`: they are about rows, and the
 /// rows of a table that is not spread are on one shard.
 pub fn changes_schema(stmt: &str) -> bool {
-    use crate::core::sql_scan::{after_leading_comments, starts_with_keyword};
-    let text = after_leading_comments(stmt);
+    use crate::core::sql_scan::starts_with_keyword;
+    let text = first_statement(stmt);
     const HEADS: &[&str] = &[
         "CREATE", "ALTER", "DROP", "COMMENT", "GRANT", "REVOKE", "REASSIGN", "IMPORT", "SECURITY", "SHARD", "SELECT", "WITH", "EXPLAIN",
     ];
@@ -153,23 +153,56 @@ pub fn changes_schema(stmt: &str) -> bool {
         // `SELECT … INTO t` is `CREATE TABLE t AS SELECT …`.
         "SELECT" | "WITH" => crate::core::sql_scan::select_into(text).is_some_and(|made| creates_for_good(&made)),
         "CREATE" => creates_for_good(text),
+        // (The engine has one namespace and no extensions: nothing is dropped.)
+        "DROP" => !matches!(second_word(text).as_str(), "SCHEMA" | "EXTENSION"),
         "SECURITY" => second_word(text) == "LABEL",
         "SHARD" => matches!(second_word(text).as_str(), "REFERENCE" | "UNREFERENCE"),
         // One that is run (`ANALYZE`) makes its table.
         "EXPLAIN" => {
-            let mut rest = after_leading_comments(&text["EXPLAIN".len()..]);
-            if rest.starts_with('(') {
-                rest = rest.find(')').map_or("", |end| &rest[end + 1..]);
-            }
-            loop {
-                rest = after_leading_comments(rest);
-                let Some(option) = ["ANALYZE", "ANALYSE", "VERBOSE"].iter().find(|w| starts_with_keyword(rest, w)) else { break };
-                rest = &rest[option.len()..];
-            }
+            let (_, rest) = explained(text);
             !starts_with_keyword(rest, "EXPLAIN") && changes_schema(rest)
         }
         _ => true,
     }
+}
+
+/// `text` from its first word on: past comments, the `;` of statements with
+/// nothing in them, and the parentheses of a query written in some, none of
+/// which a server that runs it minds.
+pub(crate) fn first_statement(text: &str) -> &str {
+    let mut text = crate::core::sql_scan::after_leading_comments(text);
+    while let Some(b';') = text.as_bytes().first() {
+        text = crate::core::sql_scan::after_leading_comments(&text[1..]);
+    }
+    if text.starts_with('(')
+        && let Some(close) = crate::core::sql_scan::matching_close(text, 0)
+    {
+        let inside = first_statement(&text[1..close]);
+        // `(SELECT 1) UNION …` is the whole of it, whose first word is that.
+        let rest = crate::core::sql_scan::after_leading_comments(&text[close + 1..]);
+        return if rest.is_empty() || rest.starts_with(';') { inside } else { text[1..].trim_start_matches(|c: char| c == '(' || c.is_whitespace()) };
+    }
+    text
+}
+
+/// Whether an `EXPLAIN` runs its statement, and that statement.
+pub(crate) fn explained(text: &str) -> (bool, &str) {
+    use crate::core::sql_scan::{after_leading_comments, starts_with_keyword};
+    let mut run = false;
+    let mut rest = after_leading_comments(&text["EXPLAIN".len()..]);
+    // (Options in parentheses, and not a query in some.)
+    if rest.starts_with('(') && !["SELECT", "WITH", "VALUES", "TABLE"].iter().any(|w| starts_with_keyword(first_statement(rest), w)) {
+        let end = rest.find(')').unwrap_or(rest.len());
+        run = crate::core::sql_scan::contains_ignore_ascii_case(&rest[..end], b"analy");
+        rest = rest.get(end + 1..).unwrap_or("");
+    }
+    loop {
+        rest = after_leading_comments(rest);
+        let Some(option) = ["ANALYZE", "ANALYSE", "VERBOSE"].iter().find(|w| starts_with_keyword(rest, w)) else { break };
+        run |= *option != "VERBOSE";
+        rest = &rest[option.len()..];
+    }
+    (run, first_statement(rest))
 }
 
 /// The word after the first of `text`, in upper case.
@@ -188,7 +221,8 @@ fn creates_for_good(text: &str) -> bool {
         let word = rest[..end].to_ascii_uppercase();
         match word.as_str() {
             "OR" | "REPLACE" | "LOCAL" | "GLOBAL" => rest = &rest[end..],
-            word => return !matches!(word, "TEMP" | "TEMPORARY"),
+            "TABLE" => return !crate::core::rql::lock_set::made_in_pg_temp(text),
+            word => return !matches!(word, "TEMP" | "TEMPORARY" | "SCHEMA" | "EXTENSION"),
         }
     }
 }
@@ -213,6 +247,12 @@ mod changes_schema_tests {
             "EXPLAIN ANALYZE CREATE TABLE t AS SELECT 1",
             "explain (analyze, costs off) create table t as select 1",
             "SHARD REFERENCE TABLE t",
+            ";create table t (id int)",
+            "; /* c */ ;; drop table t",
+            "(SELECT 1 AS x INTO t)",
+            "( (select 1 as x into t) );",
+            "EXPLAIN ANALYZE (SELECT 1 AS x INTO t)",
+            "DROP TABLE IF EXISTS t",
         ] {
             assert!(changes_schema(sql), "{sql}");
         }
@@ -228,6 +268,13 @@ mod changes_schema_tests {
             "ANALYZE t",
             "EXPLAIN ANALYZE SELECT 1",
             "SHARD HOST ROLE 'a' 'b'",
+            "CREATE TABLE pg_temp.t (id INT)",
+            "create table if not exists PG_TEMP.t (id int)",
+            "CREATE EXTENSION IF NOT EXISTS pgcrypto",
+            "DROP SCHEMA s",
+            "(SELECT 1) UNION (SELECT 2)",
+            "EXPLAIN (SELECT 1)",
+            ";",
             "",
         ] {
             assert!(!changes_schema(sql), "{sql}");
