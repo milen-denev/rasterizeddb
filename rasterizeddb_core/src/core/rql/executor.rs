@@ -26498,6 +26498,22 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
     if let Some(done) = Box::pin(repeated::in_a_block(database, sql, &plans, tx)).await {
         return done;
     }
+    // Several changes are one statement whoever sends it: an embedded or a
+    // native caller has no block that would undo the first when a later one
+    // fails. (A dropped column takes what is computed from it with it.)
+    #[cfg(any(feature = "columnar", feature = "sharding_raft"))]
+    {
+        let more = |plan: &lexer_alter::AlterTable| {
+            matches!(&plan.action, lexer_alter::AlterAction::DropColumn { name, .. }
+                if database.schema_view(&plan.table_name).is_some_and(|v| !generated_over(v.schema(), name).is_empty()))
+        };
+        if (plans.iter().filter(|(_, inline)| !inline).count() > 1 || plans.iter().any(|(plan, _)| more(plan)))
+            && DROPPING_COMPANION.try_with(|_| ()).is_err()
+            && let Some(done) = Box::pin(repeated::steps_in_a_block(database, sql, tx)).await
+        {
+            return done;
+        }
+    }
 
     // Retyping a column with a nondeterministic collation to a type with
     // none (SQL Server's `ALTER COLUMN c tinyint`, Keycloak 21.1.0): every
