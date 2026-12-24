@@ -604,6 +604,7 @@ pub(super) struct AroundBody {
     client_text: bool,
     partition_internal: bool,
     policy_reads: std::collections::HashSet<String>,
+    merge_target: Option<String>,
     locks_read: bool,
 }
 
@@ -616,6 +617,7 @@ pub(super) fn enter_body(state: &mut SessionState) -> AroundBody {
         client_text: std::mem::replace(&mut state.client_text, true),
         partition_internal: std::mem::replace(&mut state.partition_internal, false),
         policy_reads: std::mem::take(&mut state.policy_reads),
+        merge_target: state.merge_target.take(),
         locks_read: std::mem::replace(&mut state.locks_read, false),
     }
 }
@@ -624,5 +626,6 @@ pub(super) fn leave_body(state: &mut SessionState, around: AroundBody) {
     state.client_text = around.client_text;
     state.partition_internal = around.partition_internal;
     state.policy_reads = around.policy_reads;
+    state.merge_target = around.merge_target;
     state.locks_read = around.locks_read;
 }

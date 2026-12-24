@@ -4236,6 +4236,9 @@ struct SessionState {
     /// The next statement takes the rows an `UPDATE` moves to another
     /// partition, or is that `UPDATE` (`moved_rows`).
     moved: Option<StdArc<moved_rows::Moved>>,
+    /// The target of the `MERGE` this statement is a step of, whose rights
+    /// were asked of the `MERGE` whole (`merge_exec::AskedTarget`).
+    merge_target: Option<String>,
     /// The reply of the statement running now is held whole by the one it is
     /// run for: that statement's signal, and the bytes charged to it while
     /// the reply came (`trigger_exec::reply_begins`).
@@ -4885,6 +4888,7 @@ impl SessionState {
             names_resolved: false,
             through: None,
             moved: None,
+            merge_target: None,
             reply_held: None,
             as_written: false,
             row_columns: RowColumns::Final,

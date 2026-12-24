@@ -871,7 +871,8 @@ pub(super) async fn check(database: &Arc<Database>, state: &SessionState, stmt: 
     // What this session made for itself is its own, though the catalogue has
     // no owner for it.
     let own: Vec<&str> = state.own_tables.iter().chain(state.temp_tables.iter().map(|t| &t.real)).map(String::as_str).collect();
-    let asks = Asks { asked: &state.policy_reads, own: &own, engines: !state.role_rights(), reader: None };
+    let merged = state.merge_target.as_deref();
+    let asks = Asks { asked: &state.policy_reads, own: &own, engines: !state.role_rights(), reader: None, merged };
     check_reading(database, state.principal.name.as_str(), state.current_tx(), stmt, &asks).await
 }
 
@@ -936,6 +937,71 @@ struct Asks<'a> {
     /// Who reads what its views `WITH (security_invoker = true)` read, where
     /// that is not the role asked; in it `None` for a superuser.
     reader: Option<Option<&'a str>>,
+    /// The target of a `MERGE` the text is a step of: what is done with it was
+    /// asked by [`merge_refusal`].
+    merged: Option<&'a str>,
+}
+
+/// What a `MERGE` does with its target, for [`merge_refusal`].
+pub(super) struct MergeUse {
+    /// Each privilege its clauses need, and the columns they write; an
+    /// `INSERT` or `UPDATE` of no named column needs it on one of them.
+    pub(super) writes: Vec<(&'static str, Vec<String>)>,
+    /// Queries that read together what its expressions read. The first names
+    /// the target once more than the `MERGE` reads it.
+    pub(super) queries: Vec<String>,
+}
+
+/// The refusal of a `MERGE` into `target` by the session's role, asked before
+/// a row of it is read: each privilege its clauses need, whether or not a row
+/// comes to them, and SELECT on the columns it reads, as in PostgreSQL. Else
+/// whether it may read those columns and not the whole: its steps, which read
+/// whole rows, are then not to be asked ([`Asks::merged`]).
+pub(super) async fn merge_refusal(
+    database: &Arc<Database>,
+    state: &SessionState,
+    target: &str,
+    of: &MergeUse,
+) -> Result<bool, (&'static str, String)> {
+    let me = state.principal.name.as_str();
+    if state.principal.may_administer() || !state.role_rights() || state.own_tables.iter().any(|t| t == target) || state.temp_tables.iter().any(|t| t.name == target || t.real == target) {
+        return Ok(false);
+    }
+    let tx = state.current_tx();
+    let rows = privileges::load_shared(database, tx).await.map_err(|e| privileges::unreadable("privilege", &e))?;
+    let denied = || {
+        let noun = if database.schema_view(target).is_some() { "table" } else { "view" };
+        ("42501", format!("permission denied for {noun} {target}"))
+    };
+    for (privilege, columns) in &of.writes {
+        if privileges::allows(&rows, me, target, privilege) {
+            continue;
+        }
+        let granted = privileges::granted_columns(&rows, me, target, privilege);
+        if *privilege == "DELETE" || granted.is_empty() || !columns.iter().all(|c| granted.contains(c)) {
+            return Err(denied());
+        }
+    }
+    if privileges::allows(&rows, me, target, "SELECT") {
+        return Ok(false);
+    }
+    let granted = privileges::granted_columns(&rows, me, target, "SELECT");
+    for (at, query) in of.queries.iter().enumerate() {
+        let spaced = crate::core::sql_scan::spaced_identifiers(query);
+        let query = spaced.as_deref().unwrap_or(query);
+        let named = crate::core::rql::lock_set::relation_references(query).iter().filter(|r| r.name == target).count();
+        if named == 0 {
+            continue;
+        }
+        let Some(read) = reads_of(database, tx, target, query).await else { return Err(denied()) };
+        // One that is read for no column needs a right to any; so does the
+        // target of a MERGE that writes nothing.
+        let any = named > usize::from(at == 0) || of.writes.is_empty();
+        if (any && granted.is_empty()) || !read.iter().all(|c| granted.contains(c)) {
+            return Err(denied());
+        }
+    }
+    Ok(true)
 }
 
 /// The refusal of a `LOCK TABLE` of a table the role may not lock, as
@@ -1091,7 +1157,7 @@ pub(crate) async fn check_role(
     stmt: &str,
 ) -> Option<(&'static str, String)> {
     let none = std::collections::HashSet::new();
-    check_reading(database, me, tx, stmt, &Asks { asked: &none, own: &[], engines: false, reader: None }).await
+    check_reading(database, me, tx, stmt, &Asks { asked: &none, own: &[], engines: false, reader: None, merged: None }).await
 }
 
 /// [`check_role`] of `stmt`, which `me` reads inside the statement of
@@ -1104,7 +1170,7 @@ pub(crate) async fn check_role_read_by(
     stmt: &str,
 ) -> Option<(&'static str, String)> {
     let none = std::collections::HashSet::new();
-    check_reading(database, me, tx, stmt, &Asks { asked: &none, own: &[], engines: false, reader: Some(reader) }).await
+    check_reading(database, me, tx, stmt, &Asks { asked: &none, own: &[], engines: false, reader: Some(reader), merged: None }).await
 }
 
 /// [`check_role`], as `asks` says.
@@ -1115,7 +1181,7 @@ async fn check_reading(
     stmt: &str,
     asks: &Asks<'_>,
 ) -> Option<(&'static str, String)> {
-    let Asks { asked, own, engines, reader } = *asks;
+    let Asks { asked, own, engines, reader, merged } = *asks;
     // A name the scan below reads otherwise than the parsers do (a space
     // that is not ASCII) would be asked about as no relation at all.
     if !stmt.is_ascii()
@@ -1234,9 +1300,11 @@ async fn check_reading(
         if privilege == "SELECT" && asked.contains(&r.name) {
             continue;
         }
+        let merged = merged == Some(r.name.as_str());
         // A locking read needs UPDATE besides SELECT, as in PostgreSQL: on
         // one column is enough.
         if privilege == "SELECT"
+            && !merged
             && locking
             && !privileges::allows(&rows, me, &r.name, "UPDATE")
             && privileges::granted_columns(&rows, me, &r.name, "UPDATE").is_empty()
@@ -1260,7 +1328,9 @@ async fn check_reading(
             true => drawn_column(database, &r.name),
             false => None,
         };
-        let refused = if privileges::allows(&rows, me, &r.name, privilege) {
+        let refused = if merged {
+            false
+        } else if privileges::allows(&rows, me, &r.name, privilege) {
             privilege != "SELECT" && reads_asked && {
                 let after = stmt.get(r.span.end..).unwrap_or("");
                 (privilege == "INSERT" && !may_update_on_conflict(&rows, me, &r.name, after))
