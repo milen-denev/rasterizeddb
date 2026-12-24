@@ -6263,7 +6263,9 @@ fn lift_term(
     }
     let lifted = if body.starts_with('(') && matching_paren_at(body, 0) == Some(body.len() - 1) {
         format!("({})", lift_condition(&body[1..body.len() - 1], schema, depth + 1)?)
-    } else if let Some((condition, test)) = truth_tested_group(body).filter(|_| plain && may_compare_an_array(body, schema)) {
+    } else if let Some((condition, test)) = truth_tested_group(body)
+        .filter(|(condition, _)| plain && may_compare_an_array(body, schema) || mentions_a_record(condition))
+    {
         // `(tags <> ARRAY['x']) IS NOT TRUE`: the comparison inside is lifted,
         // as one alone is, and the test is expanded over it.
         format!("({}) {test}", lift_condition(condition, schema, depth + 1)?)
@@ -6286,6 +6288,7 @@ fn lift_term(
         || tests_a_computed_time_or_interval(body, schema)
         || compares_a_computed_uuid(body, schema)
         || (array && compares_an_array(body, schema))
+        || compares_a_record(body, schema)
         || compares_a_computed_range(body, schema)
         || compares_a_computed_jsonb(body, schema)
         || contains_over_a_computed_side(body, schema)
@@ -6812,6 +6815,31 @@ fn compares_an_array(body: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
             && crate::core::rql::expr::parse(side, schema).is_ok_and(|e| is_array(&crate::core::rql::expr::static_type(&e)))
     };
     array(&body[..at]) || array(&body[end..])
+}
+
+/// Whether `text` holds a whole row as a value (`whole_rows` writes one so).
+fn mentions_a_record(text: &str) -> bool {
+    text.contains("__rdb_record(") || text.contains("__rdb_record_of(")
+}
+
+/// Whether `body` is a symbol comparison with a side that is a whole row
+/// (`u = ROW(1, 'x')`, `a > b` of two tables): only the evaluator compares
+/// records, field by field. The scan's operand was refused ("yields a RECORD
+/// value, which a WHERE clause cannot compare yet").
+fn compares_a_record(body: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
+    if !mentions_a_record(body) {
+        return false;
+    }
+    let Some((at, end, false)) = comparison_operator(body) else {
+        return false;
+    };
+    let record = |side: &str| {
+        let side = side.trim();
+        !side.is_empty()
+            && crate::core::rql::expr::parse(side, schema)
+                .is_ok_and(|e| crate::core::rql::expr::static_type(&e) == crate::core::db_type::DbType::RECORD)
+    };
+    matches!(body[at..end].trim(), "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=") && (record(&body[..at]) || record(&body[end..]))
 }
 
 /// Whether `body` compares with `ANY`/`SOME`/`ALL` over an array the

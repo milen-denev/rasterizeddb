@@ -728,6 +728,10 @@ const ROW_USES: &[Answer] = &[
     ("SELECT (ROW(1, 2)).*", "1|2"),
     ("SELECT u.id FROM u WHERE u IS DISTINCT FROM ROW(1, 1, 5, 'p'::text) ORDER BY 1", "2 / 3 / 4"),
     ("SELECT count(*) FROM u WHERE u = ROW(1, 1, 5, 'p'::text)", "1"),
+    ("SELECT id FROM u WHERE u > ROW(2, 1, 5, 'p'::text) AND id < 9 ORDER BY id", "2 / 3 / 4"),
+    ("SELECT id FROM u WHERE (u = ROW(1, 1, 5, 'p'::text)) IS TRUE", "1"),
+    ("SELECT id FROM u WHERE NOT u = ROW(1, 1, 5, 'p'::text) OR id = 1 AND u = u ORDER BY id", "1 / 2 / 3 / 4"),
+    ("SELECT id FROM u GROUP BY id, u HAVING u <> ROW(1, 1, 5, 'p'::text) ORDER BY id", "2 / 3 / 4"),
     ("SELECT ROW(id, w) FROM u WHERE id = 1 UNION SELECT ROW(1, 'p'::text) UNION SELECT ROW(2, 'z'::text) ORDER BY 1", "(1,p) / (2,z)"),
 ];
 const ROWS_REFUSED: &[Refusal] = &[
