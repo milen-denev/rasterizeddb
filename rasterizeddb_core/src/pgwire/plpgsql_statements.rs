@@ -542,12 +542,16 @@ pub(super) fn untake(vars: &mut Vars, names: Vec<String>) {
 
 /// The error `message` as a client is told it (`send_error_response_at`): its
 /// message, and the further fields a `RAISE` gave it or a broken constraint
-/// and a number too large have.
+/// and a number too large have. The names in them are as the client wrote
+/// them, cut out while they are as stored, where no quote is inside one: a
+/// handler that asked CONSTRAINT_NAME of "f-k" read `f_0x2d_k`. The values are
+/// as they are ([`super::names_as_written`]).
 pub(super) fn told(code: &str, message: &str) -> (String, notice::Fields) {
     if let Some((_, fields)) = notice::raised(message) {
         return (message.to_string(), fields);
     }
     let message = without_code(message, code);
+    let as_written = |text: &str| super::names_as_written(text, code).into_owned();
     if code == "22003"
         && let Some(rest) = message.strip_prefix("numeric field overflow: a field with ")
     {
@@ -559,19 +563,19 @@ pub(super) fn told(code: &str, message: &str) -> (String, notice::Fields) {
     if code.starts_with("23")
         && let Some(name) = quoted_constraint(message)
     {
-        fields.push((b'n', name.to_string()));
+        fields.push((b'n', as_written(name)));
     }
     if code == "23503"
         && let Some(fk) = foreign_key_fields(message)
     {
         fields.push((b's', "public".to_string()));
-        fields.push((b't', fk.table.to_string()));
+        fields.push((b't', as_written(&fk.table)));
         if let Some(detail) = fk.detail {
-            fields.push((b'D', detail));
+            fields.push((b'D', as_written(&detail)));
         }
         shown = fk.message;
     }
-    (shown.to_string(), fields)
+    (as_written(shown), fields)
 }
 
 /// The value the innermost handler kept under `name`.
@@ -937,6 +941,29 @@ mod tests {
             told("23503", r#"insert or update on table "c" violates foreign key constraint "f": key (a)=(20) is not present in table "p""#);
         assert_eq!(message, r#"insert or update on table "c" violates foreign key constraint "f""#);
         assert!(fields.contains(&(b'n', "f".into())) && fields.contains(&(b'D', r#"Key (a)=(20) is not present in table "p"."#.into())));
+        // Names that hold a quote and a hyphen, as they are stored.
+        let (message, fields) = told(
+            "23503",
+            r#"insert or update on table "c_0x22_d" violates foreign key constraint "f_0x2d_k": key (a)=(5) is not present in table "p_0x22_1""#,
+        );
+        assert_eq!(message, r#"insert or update on table "c"d" violates foreign key constraint "f-k""#);
+        assert_eq!(
+            fields,
+            [
+                (b'n', "f-k".to_string()),
+                (b's', "public".to_string()),
+                (b't', "c\"d".to_string()),
+                (b'D', "Key (a)=(5) is not present in table \"p\"1\".".to_string()),
+            ]
+        );
+        // A value that reads as a stored name is the client's own text.
+        let (_, fields) = told(
+            "23503",
+            r#"insert or update on table "c" violates foreign key constraint "f": key (a_0x20_b)=(a_0x20_b) is not present in table "p""#,
+        );
+        assert!(fields.contains(&(b'D', r#"Key (a b)=(a_0x20_b) is not present in table "p"."#.into())), "{fields:?}");
+        let message = r#"invalid input syntax for type integer: "a_0x20_b""#;
+        assert_eq!(told("22P02", message), (message.to_string(), Vec::new()));
         assert_eq!(told("22012", "22012: division by zero"), ("division by zero".to_string(), Vec::new()));
     }
 

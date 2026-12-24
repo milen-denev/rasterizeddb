@@ -5773,11 +5773,57 @@ where
     send_message(stream, b'2', &[]).await
 }
 
-/// When a statement of this session that starts now must have ended.
-fn statement_deadline(state: &SessionState) -> Option<std::time::Instant> {
-    // None in a failed block, whose statements are refused (25P02) and whose
-    // ROLLBACK must not be: a short limit answered 57014 for both.
-    if state.transaction.as_ref().is_some_and(|t| t.failed) {
+/// Whether `text` is a statement no time limit ends: a `SET name = value`, a
+/// `RESET` or a `ROLLBACK`. They wait for nothing, and are what a session gets
+/// out of a short limit or a stopped block with: on a busy machine
+/// `RESET statement_timeout` itself was answered 57014 under a limit of 1 ms,
+/// which PostgreSQL, whose limit is heard only where a statement asks, does
+/// not do. One statement and no expression in it: with a `;` or a `(` in the
+/// text it has its limit.
+fn outside_limits(text: &str) -> bool {
+    use crate::core::sql_scan::{after_leading_comments, starts_with_keyword};
+    // (Not read to its end: such a statement is short.)
+    if text.len() > 1024 {
+        return false;
+    }
+    let text = after_leading_comments(text).trim_end_matches(|c: char| c == ';' || c.is_whitespace());
+    if text.contains([';', '(']) {
+        return false;
+    }
+    if starts_with_keyword(text, "ROLLBACK") || starts_with_keyword(text, "ABORT") {
+        return true;
+    }
+    // `RESET BRANCH b` is work, and has a second word.
+    if starts_with_keyword(text, "RESET") {
+        return text.split_whitespace().count() == 2;
+    }
+    if !starts_with_keyword(text, "SET") {
+        return false;
+    }
+    // `SET CONSTRAINTS` checks rows and `SET CONFIG a = 1` writes the server's
+    // configuration: neither has a `=` or a `TO` behind its second word.
+    let mut name = text[3..].trim_start();
+    for scope in ["SESSION", "LOCAL"] {
+        if starts_with_keyword(name, scope) {
+            name = name[scope.len()..].trim_start();
+            break;
+        }
+    }
+    let end = name.find(|c: char| c == '=' || c.is_whitespace()).unwrap_or(name.len());
+    let value = name[end..].trim_start();
+    end > 0 && (value.starts_with('=') || starts_with_keyword(value, "TO"))
+}
+
+/// Whether the session's limits hold for its statement `text`: not in a
+/// failed block, whose statements are refused (25P02) and whose ROLLBACK must
+/// not be (a short limit answered 57014 for both), nor for [`outside_limits`].
+fn has_limit(state: &SessionState, text: &str) -> bool {
+    !state.transaction.as_ref().is_some_and(|t| t.failed) && !outside_limits(text)
+}
+
+/// When the statement `text` of this session, starting now, must have ended.
+fn statement_deadline(state: &SessionState, text: &str) -> Option<std::time::Instant> {
+    if !has_limit(state, text) {
         return None;
     }
     // Zero means no limit, as it does in PostgreSQL, so it produces no
@@ -5796,8 +5842,8 @@ fn statement_deadline(state: &SessionState) -> Option<std::time::Instant> {
 
 /// Whether a limit its database is given while the statement runs ends it, as
 /// one that was there when it began does ([`statement_deadline`]).
-fn limit_holds(state: &SessionState) -> bool {
-    state.tenant_held && !state.transaction.as_ref().is_some_and(|t| t.failed)
+fn limit_holds(state: &SessionState, text: &str) -> bool {
+    state.tenant_held && has_limit(state, text)
 }
 
 /// The signal a statement's text is read under outside the statement's run:
@@ -5809,11 +5855,11 @@ fn text_signal(state: &SessionState, text: &str) -> Option<StdArc<crate::core::c
     if crate::core::cancel::STATEMENT_CANCEL.try_with(|_| ()).is_ok() {
         return None;
     }
-    let deadline = statement_deadline(state);
+    let deadline = statement_deadline(state, text);
     // Read for a write, it is read to the end as the write is run.
     let mut signal = crate::core::cancel::StatementCancel::new(deadline)
         .finishing(crate::core::cancel::writes(cursors::query_of(text)))
-        .held_to_limit(limit_holds(state));
+        .held_to_limit(limit_holds(state, text));
     if let Some(bytes) = state.statement_memory {
         signal = signal.with_memory_budget(bytes);
     }
@@ -10815,7 +10861,7 @@ where
     // Counted as running until it returns, so the idle trimmer
     // (`idle_trim`) never walks the heap under a statement.
     let _running = crate::idle_trim::statement();
-    let deadline = statement_deadline(state);
+    let deadline = statement_deadline(state, stmt);
     // The scan asks this per batch, in the same place it checks the deadline.
     // An autocommit statement's reply ends after its owner has released its
     // locks (see `ReplyHold`): held on the signal, drained below once the
@@ -10832,7 +10878,7 @@ where
             .within(outer)
             // One run for another ends with it (`within`), not for its client.
             .finishing(writes || nested)
-            .held_to_limit(limit_holds(state))
+            .held_to_limit(limit_holds(state, stmt))
             .with_lock_timeout(state.lock_timeout_ms.unwrap_or(0))
             .with_owner_cell(state.advisory.begin_statement(database, state.transaction.as_ref().map(|t| t.id)))
             .with_reserved(state.text_room);
@@ -24361,6 +24407,45 @@ pub(crate) fn field_text(text: &str) -> std::borrow::Cow<'_, str> {
     if text.contains('\0') { text.replace('\0', "\\0").into() } else { text.into() }
 }
 
+/// An error's `message` with the names in it as the client wrote them (a name
+/// is stored with stand-ins, `sql_scan::shown_spaces`). A value it quotes is
+/// the client's own text, and stays as it is: `'a_0x20_b'::int` was told as
+/// `invalid input syntax for type integer: "a b"`.
+pub(crate) fn names_as_written<'m>(message: &'m str, sqlstate: &str) -> std::borrow::Cow<'m, str> {
+    use crate::core::sql_scan::shown_spaces;
+    if !message.contains("_0x") {
+        return message.into();
+    }
+    // `invalid input value for enum e: "value"`.
+    if sqlstate.starts_with("22")
+        && let Some(at) = [": \"", ": '"].iter().filter_map(|lead| message.find(lead)).min()
+    {
+        return format!("{}{}", shown_spaces(&message[..at]), &message[at..]).into();
+    }
+    // `... "f": key (a)=(value) is not present in table "p"`.
+    if sqlstate == "23503"
+        && let Some(at) = message.find(")=(")
+        && let Some(end) = message.rfind(") is ")
+        && at < end
+    {
+        return format!("{}{}{}", shown_spaces(&message[..at]), &message[at..end], shown_spaces(&message[end..])).into();
+    }
+    // `... "t_pkey" (row 1 already holds it): a = 'value', b = 2`.
+    if sqlstate == "23505"
+        && let Some(at) = message.find(" already holds it): ")
+    {
+        let mut out = shown_spaces(&message[..at]).into_owned();
+        for (i, part) in message[at..].split('\'').enumerate() {
+            if i > 0 {
+                out.push('\'');
+            }
+            out.push_str(&if i % 2 == 0 { shown_spaces(part) } else { part.into() });
+        }
+        return out.into();
+    }
+    shown_spaces(message)
+}
+
 /// A `NoticeResponse` for a notice the engine raised: severity (localised
 /// `S` and non-localised `V`), SQLSTATE and message.
 async fn send_engine_notice<S>(stream: &mut S, notice: &crate::core::notice::Notice) -> io::Result<()>
@@ -24471,8 +24556,13 @@ where
     // A reply another statement reads (`internal_run`) keeps the code in the
     // message: that statement may pass the message on without its field.
     let message = if INTERNAL_RUN.try_with(|_| ()).is_ok() { message } else { without_code(message, sqlstate) };
+    // The names a field of its own tells are cut out at their quotes while
+    // they are as stored: a name that holds a quote ended there ("f""k" was
+    // CONSTRAINT NAME f).
+    let stored = message;
+    let shown = |name: &str| field_text(&crate::core::sql_scan::shown_spaces(name)).into_owned();
     // A name stored with its spaces stood in for, as the client wrote it.
-    let message = crate::core::sql_scan::shown_spaces(message);
+    let message = names_as_written(message, sqlstate);
     let message = field_text(&message);
     let message: &str = &message;
     // ErrorResponse fields: (type_byte, cstring)..., terminated by 0.
@@ -24519,7 +24609,8 @@ where
         payload.extend_from_slice(b"public");
         payload.push(0);
         payload.push(b't');
-        payload.extend_from_slice(f.table.as_bytes());
+        let table = foreign_key_fields(stored).map_or_else(|| f.table.clone(), |f| shown(&f.table));
+        payload.extend_from_slice(table.as_bytes());
         payload.push(0);
     }
 
@@ -24539,10 +24630,10 @@ where
     // Npgsql's `ConstraintName`).
     if sqlstate.starts_with("23")
         && raised.is_none()
-        && let Some(name) = quoted_constraint(message)
+        && let Some(name) = quoted_constraint(stored)
     {
         payload.push(b'n');
-        payload.extend_from_slice(name.as_bytes());
+        payload.extend_from_slice(shown(name).as_bytes());
         payload.push(0);
     }
 
@@ -27223,6 +27314,27 @@ mod mission_critical_parse_tests {
 #[cfg(test)]
 mod foreign_key_field_tests {
     use super::foreign_key_fields;
+
+    #[test]
+    fn an_errors_names_are_as_written_and_its_values_as_they_are() {
+        for (code, message, told) in [
+            ("22P02", r#"invalid input syntax for type integer: "a_0x20_b""#, r#"invalid input syntax for type integer: "a_0x20_b""#),
+            ("22P02", r#"invalid input value for enum m_0x20_d: "a_0x20_b""#, r#"invalid input value for enum m d: "a_0x20_b""#),
+            (
+                "23503",
+                r#"insert or update on table "c_0x20_c" violates foreign key constraint "x_0x2d_y": key (f_0x20_f)=(a_0x20_b) is not present in table "p_0x20_p""#,
+                r#"insert or update on table "c c" violates foreign key constraint "x-y": key (f f)=(a_0x20_b) is not present in table "p p""#,
+            ),
+            (
+                "23505",
+                r#"duplicate key value violates unique constraint "p_0x20_p_pkey" (row 1 already holds it): k_0x20_k = 'a_0x20_b''_0x20_', l_0x20_l = 2"#,
+                r#"duplicate key value violates unique constraint "p p_pkey" (row 1 already holds it): k k = 'a_0x20_b''_0x20_', l l = 2"#,
+            ),
+            ("42P01", r#"relation "p_0x20_p" does not exist"#, r#"relation "p p" does not exist"#),
+        ] {
+            assert_eq!(names_as_written(message, code), told, "{code}");
+        }
+    }
 
     #[test]
     fn a_foreign_key_violation_is_split_as_postgresql_sends_it() {

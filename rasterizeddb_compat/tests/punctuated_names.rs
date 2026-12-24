@@ -121,7 +121,8 @@ async fn a_name_with_punctuation_is_a_name() {
 #[tokio::test(flavor = "multi_thread")]
 async fn other_objects_take_such_names() {
     let server = TestServer::start().await.expect("server");
-    let pool = server.connect_sqlx().await.expect("connect");
+    // One connection: `currval` is what its own session was given last.
+    let pool = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&server.url()).await.expect("connect");
     for sql in [
         r#"CREATE TABLE kt (a int, b int)"#,
         r#"INSERT INTO kt VALUES (1, 2)"#,

@@ -158,19 +158,24 @@ async fn what_the_copy_leaves_out_is_filled_in() {
 #[tokio::test(flavor = "multi_thread")]
 async fn rows_of_a_partitioned_table_go_to_their_partitions() {
     let (_server, c) = started().await;
+    // (A partition that is itself partitioned is refused, 0A000: two tables,
+    // one by range and one by list with a default partition.)
     c.batch_execute(
         "CREATE TABLE p (id INT, k TEXT, n INT) PARTITION BY RANGE (id);
          CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10000);
-         CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10000) TO (20000) PARTITION BY LIST (k);
-         CREATE TABLE p2a PARTITION OF p2 FOR VALUES IN ('a');
-         CREATE TABLE p2b PARTITION OF p2 DEFAULT",
+         CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10000) TO (20000);
+         CREATE TABLE l (id INT, k TEXT, n INT) PARTITION BY LIST (k);
+         CREATE TABLE la PARTITION OF l FOR VALUES IN ('a');
+         CREATE TABLE lb PARTITION OF l DEFAULT",
     )
     .await
     .expect("create");
     let line = |i: i64| format!("{i}\t{}\t1", if i % 4 == 0 { "a" } else { "b" });
-    copy(&c, "COPY p (id, k, n) FROM STDIN", (0..N).map(line)).await.expect("copy");
-    assert_eq!(rows(&c, "SELECT count(*), sum(id) FROM p").await, ["20000|199990000"]);
-    for (part, n) in [("p1", "10000"), ("p2", "10000"), ("p2a", "2500"), ("p2b", "7500")] {
+    for table in ["p", "l"] {
+        copy(&c, &format!("COPY {table} (id, k, n) FROM STDIN"), (0..N).map(line)).await.expect("copy");
+        assert_eq!(rows(&c, &format!("SELECT count(*), sum(id) FROM {table}")).await, ["20000|199990000"], "{table}");
+    }
+    for (part, n) in [("p1", "10000"), ("p2", "10000"), ("la", "5000"), ("lb", "15000")] {
         assert_eq!(rows(&c, &format!("SELECT count(*) FROM {part}")).await, [n], "{part}");
     }
     let past = (0..N).chain([20_000]).map(line);
