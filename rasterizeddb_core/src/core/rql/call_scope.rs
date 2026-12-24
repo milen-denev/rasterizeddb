@@ -1152,6 +1152,8 @@ pub(crate) struct Placed {
     /// In a `FROM` list: an argument reads an item before the call, which a
     /// derived table in its place sees only as `LATERAL`.
     pub lateral: bool,
+    /// An argument reads an item before the call, or a query around its own.
+    pub outside: bool,
 }
 
 /// Why an argument cannot be put into a body.
@@ -1358,7 +1360,7 @@ pub(crate) fn placed(
         done => done?,
     };
     let body = changed.or(kept);
-    Ok(Placed { args, body, lateral })
+    Ok(Placed { args, body, lateral, outside: !free.is_empty() })
 }
 
 /// `body` with each relation that goes by one of the names `free` under

@@ -67,16 +67,13 @@ async fn answers_of(database: &Arc<Database>, state: &mut SessionState, sql: &st
     if functions::unsteady(database, &call.call.routine.body, state.current_tx()).await {
         return Ok(Err(refused(call, "its body gives another answer each time it is run")));
     }
-    let arguments = match call.arguments() {
-        Ok(arguments) => arguments,
-        Err((code, message)) => return Ok(Err((code.to_string(), message))),
-    };
     // Text by its bytes, as the rows are found again: of a case-insensitive
     // column's `x` and `X` only one was run for. (`rql::lateral::distinct_key`)
     const NO_TEXT: [&str; 14] = [
         "int", "bigint", "smallint", "numeric", "decimal", "real", "double", "float", "bool", "date", "time", "uuid", "json", "bytea",
     ];
-    let arguments: Vec<String> = arguments
+    let arguments: Vec<String> = call
+        .arguments()
         .into_iter()
         .zip(&call.call.routine.arg_types)
         .map(|(argument, arg_type)| {
