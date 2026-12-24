@@ -721,6 +721,10 @@ fn fields_of(
             write_order: f.write_order,
             scale,
             varchar: matches!(f.text_typmod(), Some(crate::core::rql::type_modifier::TextTypmod::Varchar(_))),
+            element: (f.db_type == DbType::ARRAY).then(|| match f.text_typmod() {
+                Some(crate::core::rql::type_modifier::TextTypmod::Element(raw)) => crate::core::rql::type_modifier::element_code(raw),
+                _ => DbType::STRING.to_byte(),
+            }),
         });
     }
     Some((fields, read))
