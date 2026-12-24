@@ -584,6 +584,27 @@ fn literal(field: Option<&str>) -> String {
     }
 }
 
+/// Whether the byte at `at` stands behind a backslash that is not itself
+/// escaped.
+fn escaped(buf: &[u8], at: usize) -> bool {
+    buf[..at].iter().rev().take_while(|b| **b == b'\\').count() % 2 == 1
+}
+
+/// Where the text-format line that `buf` begins with ends: at its first line
+/// feed that no backslash makes part of a value.
+fn text_line_end(buf: &[u8]) -> Option<usize> {
+    memchr::memchr_iter(b'\n', buf).find(|p| !escaped(buf, *p))
+}
+
+/// A text-format line, given without its line feed, without the carriage
+/// return in front of that one; a backslash makes this too part of a value.
+fn without_cr(line: &[u8]) -> &[u8] {
+    match line.strip_suffix(b"\r") {
+        Some(cut) if !escaped(line, cut.len()) => cut,
+        _ => line,
+    }
+}
+
 /// The complete text-format rows at the start of `buf` (each its fields,
 /// NULL as `None`), and the bytes they took; `\.` ends the data. `ends` is
 /// given where each row ends in `buf`.
@@ -596,85 +617,17 @@ fn text_rows(
     let mut rows = Vec::new();
     let mut at = 0usize;
     loop {
-        let line_end = match memchr::memchr(b'\n', &buf[at..]) {
+        let line_end = match text_line_end(&buf[at..]) {
             Some(p) => at + p,
             None if at_end && at < buf.len() => buf.len(),
             None => break,
         };
-        let mut line = &buf[at..line_end];
+        let line = without_cr(&buf[at..line_end]);
         let next = (line_end + 1).min(buf.len());
-        if line.last() == Some(&b'\r') {
-            line = &line[..line.len() - 1];
-        }
         if line == b"\\." {
             return Ok((rows, buf.len(), true));
         }
-        let mut fields = Vec::new();
-        let mut raw: Vec<u8> = Vec::new();
-        let mut i = 0usize;
-        let push = |raw: &mut Vec<u8>, fields: &mut Vec<Option<String>>| -> Result<(), Refusal> {
-            let text = String::from_utf8(std::mem::take(raw))
-                .map_err(|_| refuse("22021", "invalid byte sequence for encoding \"UTF8\""))?;
-            fields.push(Some(text));
-            Ok(())
-        };
-        // Whether the field as written was the NULL marker.
-        let mut written: Vec<u8> = Vec::new();
-        while i <= line.len() {
-            if i == line.len() || line[i] == copy.delimiter {
-                if written == copy.null.as_bytes() {
-                    fields.push(None);
-                    raw.clear();
-                } else {
-                    push(&mut raw, &mut fields)?;
-                }
-                written.clear();
-                i += 1;
-                continue;
-            }
-            let b = line[i];
-            written.push(b);
-            if b == b'\\' && i + 1 < line.len() {
-                let c = line[i + 1];
-                written.push(c);
-                i += 2;
-                match c {
-                    b'b' => raw.push(8),
-                    b'f' => raw.push(12),
-                    b'n' => raw.push(b'\n'),
-                    b'r' => raw.push(b'\r'),
-                    b't' => raw.push(b'\t'),
-                    b'v' => raw.push(11),
-                    b'x' if i < line.len() && line[i].is_ascii_hexdigit() => {
-                        let mut v = 0u8;
-                        let mut n = 0;
-                        while n < 2 && i < line.len() && line[i].is_ascii_hexdigit() {
-                            v = v * 16 + (line[i] as char).to_digit(16).unwrap_or(0) as u8;
-                            written.push(line[i]);
-                            i += 1;
-                            n += 1;
-                        }
-                        raw.push(v);
-                    }
-                    b'0'..=b'7' => {
-                        let mut v = u32::from(c - b'0');
-                        let mut n = 1;
-                        while n < 3 && i < line.len() && (b'0'..=b'7').contains(&line[i]) {
-                            v = v * 8 + u32::from(line[i] - b'0');
-                            written.push(line[i]);
-                            i += 1;
-                            n += 1;
-                        }
-                        raw.push(v as u8);
-                    }
-                    other => raw.push(other),
-                }
-                continue;
-            }
-            raw.push(b);
-            i += 1;
-        }
-        rows.push(fields);
+        rows.push(text_row(line, copy)?);
         at = next;
         ends.push(at);
         if at >= buf.len() {
@@ -684,8 +637,85 @@ fn text_rows(
     Ok((rows, at, false))
 }
 
+/// The fields of one text-format line, given without its line end.
+fn text_row(line: &[u8], copy: &Copy) -> Result<Vec<Option<String>>, Refusal> {
+    let mut fields = Vec::new();
+    let mut raw: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    let push = |raw: &mut Vec<u8>, fields: &mut Vec<Option<String>>| -> Result<(), Refusal> {
+        let text = String::from_utf8(std::mem::take(raw))
+            .map_err(|_| refuse("22021", "invalid byte sequence for encoding \"UTF8\""))?;
+        fields.push(Some(text));
+        Ok(())
+    };
+    // Whether the field as written was the NULL marker.
+    let mut written: Vec<u8> = Vec::new();
+    while i <= line.len() {
+        if i == line.len() || line[i] == copy.delimiter {
+            if written == copy.null.as_bytes() {
+                fields.push(None);
+                raw.clear();
+            } else {
+                push(&mut raw, &mut fields)?;
+            }
+            written.clear();
+            i += 1;
+            continue;
+        }
+        let b = line[i];
+        if b == b'\\' && i + 1 == line.len() {
+            // The data ends within an escape: PostgreSQL reads no character.
+            i += 1;
+            continue;
+        }
+        written.push(b);
+        if b == b'\\' && i + 1 < line.len() {
+            let c = line[i + 1];
+            written.push(c);
+            i += 2;
+            match c {
+                b'.' => return Err(refuse("22P04", "end-of-copy marker is not alone on its line")),
+                b'b' => raw.push(8),
+                b'f' => raw.push(12),
+                b'n' => raw.push(b'\n'),
+                b'r' => raw.push(b'\r'),
+                b't' => raw.push(b'\t'),
+                b'v' => raw.push(11),
+                b'x' if i < line.len() && line[i].is_ascii_hexdigit() => {
+                    let mut v = 0u8;
+                    let mut n = 0;
+                    while n < 2 && i < line.len() && line[i].is_ascii_hexdigit() {
+                        v = v * 16 + (line[i] as char).to_digit(16).unwrap_or(0) as u8;
+                        written.push(line[i]);
+                        i += 1;
+                        n += 1;
+                    }
+                    raw.push(v);
+                }
+                b'0'..=b'7' => {
+                    let mut v = u32::from(c - b'0');
+                    let mut n = 1;
+                    while n < 3 && i < line.len() && (b'0'..=b'7').contains(&line[i]) {
+                        v = v * 8 + u32::from(line[i] - b'0');
+                        written.push(line[i]);
+                        i += 1;
+                        n += 1;
+                    }
+                    raw.push(v as u8);
+                }
+                other => raw.push(other),
+            }
+            continue;
+        }
+        raw.push(b);
+        i += 1;
+    }
+    Ok(fields)
+}
+
 /// The complete CSV records at the start of `buf`, and the bytes they took,
-/// as [`text_rows`].
+/// as [`text_rows`]. A line `\.` ends the data where it is the last one (a
+/// psql before 18 sends it); before others it is a value, as in PostgreSQL 18.
 fn csv_rows(
     buf: &[u8],
     copy: &Copy,
@@ -729,9 +759,9 @@ fn csv_rows(
                     let c = buf[i];
                     if c == copy.escape
                         && copy.escape != copy.quote
-                        && buf.get(i + 1) == Some(&copy.quote)
+                        && let Some(next) = buf.get(i + 1).filter(|n| **n == copy.quote || **n == copy.escape)
                     {
-                        field.push(copy.quote);
+                        field.push(*next);
                         i += 2;
                         continue;
                     }
@@ -756,14 +786,22 @@ fn csv_rows(
                 continue;
             }
             if b == b'\n' || b == b'\r' {
-                fields.push(csv_field(std::mem::take(&mut field), quoted, copy)?);
                 let mut next = i + 1;
+                // The line feed of this carriage return may be still to come.
+                if b == b'\r' && next == buf.len() && !at_end {
+                    break 'records;
+                }
                 if b == b'\r' && buf.get(next) == Some(&b'\n') {
                     next += 1;
                 }
-                if fields.len() == 1 && fields[0].as_deref() == Some("\\.") && !quoted {
-                    return Ok((rows, buf.len(), true));
+                if next == buf.len() && fields.is_empty() && !quoted && field == b"\\." {
+                    match at_end {
+                        true => return Ok((rows, buf.len(), true)),
+                        // Whether more follows is not known yet.
+                        false => break 'records,
+                    }
                 }
+                fields.push(csv_field(std::mem::take(&mut field), quoted, copy)?);
                 rows.push(fields);
                 at = next;
                 ends.push(at);
@@ -2268,6 +2306,47 @@ mod tests {
         ] {
             assert_eq!(parse_copy(sql).unwrap().unwrap_err().0, code, "{sql}");
         }
+    }
+
+    #[test]
+    fn a_line_feed_behind_a_backslash_is_one_of_the_value() {
+        let c = parse("COPY t FROM STDIN").unwrap();
+        // (What each gives was asked of PostgreSQL 18.)
+        let read = |data: &[u8]| {
+            let whole = text_rows(data, &c, true, &mut Vec::new()).map(|(rows, _, _)| {
+                rows.into_iter().map(|r| r.into_iter().map(|f| f.unwrap_or("NULL".into())).collect::<Vec<_>>().join("|")).collect::<Vec<_>>()
+            });
+            whole.map_err(|e| e.0)
+        };
+        assert_eq!(read(b"1\ta\\\nb\n2\tc\n").unwrap(), ["1|a\nb", "2|c"]);
+        assert_eq!(read(b"a\\\\\nb\n").unwrap(), ["a\\", "b"]);
+        assert_eq!(read(b"a\\\r\n").unwrap(), ["a\r"]);
+        assert_eq!(read(b"a\\\\\r\n").unwrap(), ["a\\"]);
+        assert_eq!(read(b"a\\\n").unwrap(), ["a\n"]);
+        assert_eq!(read(b"a\\").unwrap(), ["a"]);
+        assert_eq!(read(b"a\n\\\n\\.\n"), Err("22P04"));
+        assert_eq!(read(b"a\n\\.\nb\n").unwrap(), ["a"]);
+        // The rest of the value may come with the next message.
+        let (rows, used, _) = text_rows(b"a\nb\\\n", &c, false, &mut Vec::new()).unwrap();
+        assert_eq!((rows.len(), used), (1, 2));
+    }
+
+    #[test]
+    fn a_csv_file_is_read_to_its_end() {
+        let c = parse("COPY t FROM STDIN (FORMAT csv, ESCAPE '\\')").unwrap();
+        let read = |data: &[u8], at_end| {
+            let (rows, used, ended) = csv_rows(data, &c, at_end, &mut Vec::new()).unwrap();
+            (rows.into_iter().map(|mut r| r.remove(0).unwrap_or("NULL".into())).collect::<Vec<_>>(), used, ended)
+        };
+        // An escaped escape, also before the closing quote.
+        assert_eq!(read(b"\"a\\\\\"\n\"b\\\\c\\\"\"\n", true).0, ["a\\", "b\\c\""]);
+        // `\.` before other lines is a value.
+        assert_eq!(read(b"a\n\\.\nb\n", true), (vec!["a".to_string(), "\\.".into(), "b".into()], 7, false));
+        assert_eq!(read(b"a\n\\.\n", true), (vec!["a".to_string()], 5, true));
+        assert_eq!(read(b"a\n\\.\n", false), (vec!["a".to_string()], 2, false));
+        // A line end cut in two by the messages is one.
+        assert_eq!(read(b"a\r", false), (vec![], 0, false));
+        assert_eq!(read(b"a\r\nb\r", true).0, ["a", "b"]);
     }
 
     #[test]
