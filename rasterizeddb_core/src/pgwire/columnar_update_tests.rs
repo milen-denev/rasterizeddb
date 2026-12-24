@@ -11,7 +11,7 @@ use std::time::Duration;
 
 /// What `sql` answers: its rows, sorted, cells by `,` and rows by `;`, then
 /// its command tag; or its error's code and message.
-async fn said(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
+pub(super) async fn said(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
     use tokio::io::AsyncReadExt;
     Box::pin(execute_recorded(db, &mut s.state, &mut s.server, sql, &[], false, None)).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
     let mut rows = Vec::new();
@@ -414,10 +414,10 @@ async fn rows_are_locked_in_a_join_a_view_and_a_parent() {
 }
 
 /// Rows equal in all that names them, which a float does not, are locked
-/// together, and those a partition key tells apart are not. Where another transaction holds one of them, a `SKIP
-/// LOCKED` that cannot tell which is refused.
+/// together, and those a partition key tells apart are not. Those another
+/// transaction holds are passed over by a `SKIP LOCKED` in a join.
 #[tokio::test(flavor = "multi_thread")]
-async fn equal_rows_are_locked_together_or_refused() {
+async fn equal_rows_are_locked_together_or_passed_over() {
     let _on = SWITCH.read().await;
     let db = crate::replication::test_support::in_memory_database().await;
     let (mut a, mut b) = (session(&db), session(&db));
@@ -440,8 +440,8 @@ async fn equal_rows_are_locked_together_or_refused() {
     let join = "SELECT q.id, r.t FROM eq q JOIN er r ON r.id = q.id";
     ok(&db, &mut a, "BEGIN").await;
     ok(&db, &mut a, "UPDATE eq_1 SET id = id WHERE id = 1 AND w = 1").await;
-    let e = said(&db, &mut b, &format!("{join} WHERE q.id = 1 FOR UPDATE OF q SKIP LOCKED")).await;
-    assert!(e.starts_with("0A000"), "{e}");
+    // (The one held is (1, 5, 1): (1, 5, 2) and (1, 15, 1) are left.)
+    assert_eq!(said(&db, &mut b, &format!("{join} WHERE q.id = 1 FOR UPDATE OF q SKIP LOCKED")).await, "1,a;1,a SELECT 2");
     assert_eq!(said(&db, &mut b, &format!("{join} WHERE q.id = 1 AND q.p = 15 FOR UPDATE OF q SKIP LOCKED")).await, "1,a SELECT 1");
     assert_eq!(said(&db, &mut b, &format!("{join} WHERE q.id = 2 FOR UPDATE OF q SKIP LOCKED")).await, "2,b;2,b SELECT 2");
     ok(&db, &mut a, "ROLLBACK").await;
