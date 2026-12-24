@@ -654,6 +654,46 @@ pub fn charge(bytes: u64) -> Result<(), EvalError> {
     }
 }
 
+/// What a step of the running statement holds, on the statement's account
+/// until it is dropped: a write's rows and what waits for its commit. A
+/// function may run a million writes, so each gives back what it charged.
+pub(crate) struct Holds {
+    statement: Option<Arc<StatementCancel>>,
+    bytes: u64,
+}
+
+impl Holds {
+    pub(crate) fn new() -> Holds {
+        Holds { statement: current(), bytes: 0 }
+    }
+
+    /// `bytes` more are held; the reason the statement must stop, if it must.
+    pub(crate) fn more(&mut self, bytes: u64) -> Result<(), EvalError> {
+        let Some(statement) = &self.statement else { return Ok(()) };
+        statement.charge(bytes);
+        self.bytes += bytes;
+        match statement.tripped() {
+            Some(reason) => Err(reason.eval_error()),
+            None => Ok(()),
+        }
+    }
+
+    /// `bytes` of them are let go.
+    pub(crate) fn less(&mut self, bytes: u64) {
+        let bytes = bytes.min(self.bytes);
+        self.bytes -= bytes;
+        if let Some(statement) = &self.statement {
+            statement.give_back(bytes);
+        }
+    }
+}
+
+impl Drop for Holds {
+    fn drop(&mut self) {
+        self.less(self.bytes);
+    }
+}
+
 tokio::task_local! {
     /// The signal of the statement a worker evaluates rows for, on a task or
     /// a thread of its own. Not [`STATEMENT_CANCEL`], which what charges

@@ -51,6 +51,39 @@ pub struct RowPointerWithOffset {
     pub pointer: RowPointer,
 }
 
+/// The rows a write is to change ([`ConcurrentProcessor::process_row_pointers`]),
+/// in the order of the table, on the statement's account until dropped.
+pub struct MatchedPointers {
+    /// Batch by batch, each let go once its rows are written.
+    pub chunks: Vec<Vec<RowPointerWithOffset>>,
+    pub(crate) held: crate::core::cancel::Holds,
+}
+
+impl MatchedPointers {
+    pub fn len(&self) -> usize {
+        self.chunks.iter().map(Vec::len).sum()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &RowPointerWithOffset> {
+        self.chunks.iter().flatten()
+    }
+}
+
+/// Gives a batch's rows to the statement that waits for them.
+async fn hand_over(
+    mut found: Vec<RowPointerWithOffset>,
+    to: &kanal::AsyncSender<Vec<RowPointerWithOffset>>,
+    bytes: &AtomicU64,
+) {
+    if found.is_empty() {
+        return;
+    }
+    found.shrink_to_fit();
+    let held = found.len() * std::mem::size_of::<RowPointerWithOffset>();
+    bytes.fetch_add(held as u64, std::sync::atomic::Ordering::Relaxed);
+    let _ = to.send(found).await;
+}
+
 /// One resolved `ORDER BY` key.
 pub struct SortKey {
     /// The column being ordered by.
@@ -3471,7 +3504,7 @@ impl ConcurrentProcessor {
         // Which row versions this statement may see. `Visibility::All` is the
         // unversioned rule and admits every untombstoned row.
         visibility: Visibility,
-    ) -> std::io::Result<Vec<RowPointerWithOffset>> {
+    ) -> std::io::Result<MatchedPointers> {
         let prep_stopwatch = std::time::Instant::now();
 
         log::info!(
@@ -3479,7 +3512,10 @@ impl ConcurrentProcessor {
             where_query
         );
 
-        let (tx, rx) = kanal::unbounded_async::<RowPointerWithOffset>();
+        let (tx, rx) = kanal::unbounded_async::<Vec<RowPointerWithOffset>>();
+        // What the workers have found and the statement was not charged for yet.
+        let found_bytes = Arc::new(AtomicU64::new(0));
+        let mut held = crate::core::cancel::Holds::new();
 
         let limit_counter = Arc::new(AtomicU64::new(0));
         let stop_processing = Arc::new(AtomicBool::new(false));
@@ -3583,8 +3619,8 @@ impl ConcurrentProcessor {
             // As in the row-mode dispatcher above: the error is recorded before
             // the stop flag, so a cancelled scan fails rather than returning a
             // prefix of its rows as a complete answer.
-            if let Some(reason) = crate::core::cancel::tripped() {
-                eval_error.record(reason.eval_error());
+            if let Err(e) = held.more(found_bytes.swap(0, std::sync::atomic::Ordering::Relaxed)) {
+                eval_error.record(e);
                 stop_processing.store(true, std::sync::atomic::Ordering::Relaxed);
                 break;
             }
@@ -3598,6 +3634,7 @@ impl ConcurrentProcessor {
 
             let tuple_clone = Arc::clone(&shared_tuple);
             let tx_clone = tx.clone();
+            let found_bytes_ref = Arc::clone(&found_bytes);
             let schema_ref = Arc::clone(&schema_arc);
             let tokens_ref = Arc::clone(&tokens_arc);
             let prefilter_ref = prefilter.as_ref().map(Arc::clone);
@@ -3621,6 +3658,10 @@ impl ConcurrentProcessor {
             let batch_handle = task::spawn(Box::pin(crate::core::statement_clock::inherit(async move {
                 // Owned permit acquired in the outer loop; held until task completion.
                 let _batch_permit = batch_permit;
+
+                // The batch's rows, handed over as one: a statement of a
+                // million rows held each twice while they were gathered.
+                let mut found: Vec<RowPointerWithOffset> = Vec::new();
 
                 // Fast-path for empty WHERE: accept all non-deleted pointers.
                 if no_filter {
@@ -3668,11 +3709,10 @@ impl ConcurrentProcessor {
                             }
                         }
 
-                        if tx_clone.send(pwo).await.is_err() {
-                            break;
-                        }
+                        found.push(pwo);
                     }
 
+                    hand_over(found, &tx_clone, &found_bytes_ref).await;
                     return;
                 }
 
@@ -3845,12 +3885,11 @@ impl ConcurrentProcessor {
                             }
                         }
 
-                        if tx_clone.send(pwo).await.is_err() {
-                            break;
-                        }
+                        found.push(pwo);
                     }
                 }
 
+                hand_over(found, &tx_clone, &found_bytes_ref).await;
                 let elapsed_ns = batch_read_start.elapsed().as_nanos() as u64;
                 reading_time_total_clone
                     .fetch_add(elapsed_ns, std::sync::atomic::Ordering::Relaxed);
@@ -3879,11 +3918,17 @@ impl ConcurrentProcessor {
             ));
         }
 
-        let mut matches = Vec::with_capacity(50);
+        let mut chunks = Vec::new();
         if !rx.is_empty() {
-            rx.drain_into(&mut matches).unwrap();
+            rx.drain_into(&mut chunks).unwrap();
         }
         drop(rx);
+        // As they stand in the table, whichever worker was done first.
+        chunks.sort_unstable_by_key(|c: &Vec<RowPointerWithOffset>| c.first().map(|p| p.pointer_record_pos));
+        let mut matches = MatchedPointers { chunks, held };
+        if found_bytes.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            matches.held.more(found_bytes.swap(0, std::sync::atomic::Ordering::Relaxed))?;
+        }
 
         let total_reading_ns = reading_time_total.load(std::sync::atomic::Ordering::Relaxed);
         log::info!(

@@ -6801,6 +6801,7 @@ async fn column_values_as_of(
 
     let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
     let mut out = Vec::new();
+    let mut listed = 0u64;
     for row in &rows {
         if let Some(f) = &flag {
             let is_null = row
@@ -6819,7 +6820,13 @@ async fn column_values_as_of(
         if !seen.insert(bytes.to_vec()) {
             continue;
         }
-        out.push((bytes.to_vec(), key_literal(&field, bytes)?));
+        let literal = key_literal(&field, bytes)?;
+        listed += (3 * 24 + 32 + 2 * bytes.len() + literal.len()) as u64;
+        out.push((bytes.to_vec(), literal));
+        // The list stands until the statement's foreign keys are done with.
+        if out.len() % 1024 == 0 {
+            crate::core::cancel::charge(std::mem::take(&mut listed)).map_err(|e| e.as_str().to_string())?;
+        }
     }
     Ok(out)
 }
@@ -36268,7 +36275,10 @@ async fn execute_partitioned_update(
             return ddl_error(&e.to_string());
         }
     };
-    let moved: std::sync::Arc<parking_lot::Mutex<Vec<crate::core::row::row::RowWrite>>> = Default::default();
+    // (With what they take, on the statement's account.)
+    type Moved = (Vec<Vec<crate::core::row::row::ColumnWritePayload>>, crate::core::cancel::Holds);
+    let moved: std::sync::Arc<parking_lot::Mutex<Moved>> =
+        std::sync::Arc::new(parking_lot::Mutex::new((Vec::new(), crate::core::cancel::Holds::new())));
     // Foreign keys (phase 3 P4), as the plain arm runs them and in its
     // order: one snapshot for the statement when they need to know which
     // rows it changes, the child side's checks, the parent side's keys
@@ -36345,7 +36355,10 @@ async fn execute_partitioned_update(
                             &mut moves,
                         )
                         .await?;
-                    moved.lock().extend(moves);
+                    let bytes = moves.iter().flatten().map(|c| (std::mem::size_of_val(c) + c.data.len()) as u64).sum();
+                    let mut moved = moved.lock();
+                    moved.0.extend(moves);
+                    moved.1.more(bytes)?;
                     n
                 } else {
                     part.update_rows_as_of(
@@ -36371,9 +36384,10 @@ async fn execute_partitioned_update(
     // retryable, since rows were already retired.
     let outcome = match outcome {
         Ok(n) if moving => {
-            let rows = std::mem::take(&mut *moved.lock());
+            let rows = std::mem::take(&mut moved.lock().0);
             let mut failed = None;
-            for row in rows {
+            for columns in rows {
+                let row = crate::core::row::row::RowWrite { columns_writing_data: smallvec::SmallVec::from_vec(columns) };
                 if let Err(e) = Box::pin(pt.insert_row_in_txn(row, tx)).await {
                     let text = e.to_string();
                     let text = text.strip_suffix(crate::core::row::table::Table::<crate::core::storage_providers::backend::DbStorageProvider>::CONFLICT_RETRYABLE).unwrap_or(&text);

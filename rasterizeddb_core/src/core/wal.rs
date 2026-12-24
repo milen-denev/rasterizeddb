@@ -1570,6 +1570,10 @@ impl Wal {
                 if entry.is_empty() {
                     self.pending_count.fetch_add(1, Ordering::AcqRel);
                 }
+                let path = match entry.last() {
+                    Some(last) if *last.path == *path => last.path.clone(),
+                    _ => path.into(),
+                };
                 entry.push(PendingWrite {
                     path,
                     file_id,
@@ -3720,7 +3724,9 @@ impl LogScanner {
 /// statement is allowed to be. This keeps the footprint of a pending write at a
 /// few dozen bytes regardless of row size.
 struct PendingWrite {
-    path: PathBuf,
+    /// Shared by a transaction's writes to one file: a statement may hold a
+    /// million of these.
+    path: Arc<Path>,
     /// The file it was logged for, and when that file's writer came to be:
     /// a fence [`Wal::forget_files`] took for the id since means the file was
     /// deleted after this was logged, and the apply must not open the path,
@@ -4727,6 +4733,13 @@ pub fn should_break_transaction<S: crate::core::storage_providers::traits::Stora
         Some(w) => w.grant_break(crate::wal_checkpoint_bytes()),
         None => false,
     }
+}
+
+/// Whether a statement's storage transaction on `io` may be committed in
+/// parts at all ([`should_break_transaction`] says when the log asks for it):
+/// for a statement that is to let go of what waits for the commit.
+pub(crate) fn may_break_transaction<S: crate::core::storage_providers::traits::StorageIO>(io: &S) -> bool {
+    io.get_location().is_some_and(|loc| wal_for(&loc).is_some())
 }
 
 impl Wal {
