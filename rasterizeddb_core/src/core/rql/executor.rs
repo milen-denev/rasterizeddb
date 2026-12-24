@@ -25289,7 +25289,7 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
     // Whether a JSON column it adds is stored whole though the setting is to
     // take it apart is its table's to say, and not in the statement.
     let whole = crate::core::rql::json_map::stored_whole()
-        || crate::json_shadow_tables()
+        || crate::core::rql::json_map::takes_apart()
             && crate::core::sql_scan::contains_ignore_ascii_case(sql, b"json")
             && match Box::pin(stores_json_whole(database, sql, tx)).await {
                 Ok(whole) => whole,

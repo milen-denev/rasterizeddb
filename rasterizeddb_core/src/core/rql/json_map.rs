@@ -43,14 +43,30 @@ use crate::core::value_codec;
 tokio::task_local! {
     /// Whether the statement being run stores its JSON columns whole.
     static WHOLE: bool;
+    /// Whether the node that made the schema change being run again takes
+    /// documents apart.
+    static APART: bool;
+}
+
+/// What [`crate::json_shadow_tables`] says, or said where the schema change
+/// was made that a member of a Raft group runs again: members that store one
+/// column in two ways could not take each other's rows.
+pub fn takes_apart() -> bool {
+    APART.try_with(|apart| *apart).unwrap_or_else(|_| crate::json_shadow_tables())
+}
+
+/// Runs `fut`, a schema change of a node that takes documents apart or not.
+#[cfg(feature = "sharding_raft")]
+pub(crate) fn as_taken_apart<F: std::future::Future>(apart: bool, fut: F) -> impl std::future::Future<Output = F::Output> {
+    APART.scope(apart, fut)
 }
 
 /// Whether a column declared `JSON` or `JSONB` now is taken apart into a
-/// table of its own: when [`crate::json_shadow_tables`] says so, and the
+/// table of its own: when [`takes_apart`] says so, and the
 /// table is not one whose rows are, or will be, in row groups. A document
 /// apart from its row is not carried there.
 pub fn shreds_new_columns() -> bool {
-    crate::json_shadow_tables() && !stored_whole()
+    takes_apart() && !stored_whole()
 }
 
 /// Whether this runs under [`storing_whole`] or [`stored_whole_in`].
