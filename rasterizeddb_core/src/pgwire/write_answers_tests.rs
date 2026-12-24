@@ -467,6 +467,12 @@ async fn a_write_by_the_bytes_of_a_case_insensitive_column() {
                 (r#"n COLLATE "C" BETWEEN 'X' AND 'Y'"#, "2;4"),
                 (r#"n COLLATE "C" = ANY (ARRAY['X'])"#, "2"),
                 (r#"n COLLATE "C" = upper(n)"#, "2;4"),
+                (r#"'X' COLLATE "C" = n"#, "2"),
+                (r#"n LIKE ('X%' COLLATE "C")"#, "2"),
+                (r#"n NOT LIKE ('X%' COLLATE "C")"#, "1;3;4"),
+                (r#"NOT (n = 'X' COLLATE "C")"#, "1;3;4"),
+                (r#"m = 'X' COLLATE "C""#, "2"),
+                (r#"m = 'x' COLLATE "C" OR n = 'Y' COLLATE "C""#, "1;4"),
                 // Text made from the column, and text the collation is said
                 // of inside.
                 ("lower(n) = 'X'", "1;2"),
@@ -486,6 +492,22 @@ async fn a_write_by_the_bytes_of_a_case_insensitive_column() {
         ok(&db, &mut s, &format!(r#"PREPARE wd_{k}(text) AS DELETE FROM {t} WHERE n COLLATE "C" = $1"#)).await;
         ok(&db, &mut s, &format!("EXECUTE wd_{k}('X')")).await;
         assert_eq!(cells(&db, &mut s, &format!("SELECT id FROM {t} ORDER BY id")).await, ["1", "3", "4"], "{k}");
+    }
+
+    // Said of a parameter, of the outer row's column, and in a join.
+    ok(&db, &mut s, "CREATE TABLE wo (id INT PRIMARY KEY, n TEXT COLLATE rdb_ci)").await;
+    ok(&db, &mut s, "INSERT INTO wo VALUES (1,'x'), (2,'X'), (3,'y'), (4,'Y'), (5,NULL)").await;
+    ok(&db, &mut s, r#"PREPARE wp(text) AS SELECT id FROM wo WHERE n = $1 COLLATE "C""#).await;
+    for (query, ids) in [
+        ("EXECUTE wp('X')", "2"),
+        (r#"SELECT id FROM wo WHERE EXISTS (SELECT 1 FROM wo b WHERE b.id = 1 AND b.n = wo.n COLLATE "C") ORDER BY id"#, "1"),
+        (r#"SELECT id FROM wo WHERE NOT EXISTS (SELECT 1 FROM wo b WHERE b.id = 1 AND b.n = wo.n COLLATE "C") ORDER BY id"#, "2;3;4;5"),
+        (r#"SELECT id FROM wo WHERE (SELECT count(*) FROM wo b WHERE b.n = wo.n COLLATE "C") = 1 ORDER BY id"#, "1;2;3;4"),
+        (r#"SELECT a.id FROM wo a JOIN wo b ON a.id = b.id AND a.n = 'X' COLLATE "C""#, "2"),
+        (r#"SELECT a.id FROM wo a JOIN wo b ON a.id = b.id WHERE b.n = 'X' COLLATE "C""#, "2"),
+        (r#"SELECT count(*) FROM wo WHERE n = 'X' COLLATE "C""#, "1"),
+    ] {
+        assert_eq!(cells(&db, &mut s, query).await.join(";"), ids, "{query}");
     }
 
     // By the primary key, in a join and in a function's body.

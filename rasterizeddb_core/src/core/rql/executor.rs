@@ -17027,6 +17027,11 @@ fn fold_constants_in_predicate_into(text: &str, refused: &mut Option<String>, pe
                 return operand.to_string();
             }
         };
+        // `'x' COLLATE "C"` over a table with a case-insensitive column
+        // (`pgwire::byte_collations`): its text stays under that collation.
+        // As the bare literal it was compared with the column's key, and a
+        // `DELETE … WHERE n = 'X' COLLATE "C"` took the row of 'x' too.
+        let by_its_bytes = trimmed.contains("(CASE WHEN TRUE THEN ");
         let empty = crate::core::row::row::Row {
             position: 0,
             length: 0,
@@ -17108,6 +17113,9 @@ fn fold_constants_in_predicate_into(text: &str, refused: &mut Option<String>, pe
             }
             crate::core::rql::expr::Value::Data { bytes, db_type } => {
                 match crate::core::rql::subquery::value_to_literal(&db_type, &bytes) {
+                    Some(literal) if by_its_bytes && db_type == crate::core::db_type::DbType::STRING => {
+                        wrap(format!("(CASE WHEN TRUE THEN {literal} END)"))
+                    }
                     // A computed string is typed text (`CAST(… AS TEXT)`,
                     // `lower(…)`, `'a' || ' '`, `NULLIF`, `COALESCE`), which
                     // a `character(n)` value compares with exactly. Folded to
@@ -38092,6 +38100,16 @@ mod predicate_folding_tests {
         // Not one group, and not a comparison's own parentheses.
         assert_eq!(fold_where_constants("SELECT id FROM t WHERE (a) < (b)"), "SELECT id FROM t WHERE (a) < (b)");
         assert_eq!(fold_where_constants("SELECT id FROM t WHERE (a = ')')"), "SELECT id FROM t WHERE (a = ')')");
+    }
+
+    #[test]
+    fn a_folded_constant_keeps_its_explicit_collation() {
+        let f = |clause: &str| fold_where_constants(&format!("SELECT id FROM t WHERE {clause}"));
+        assert_eq!(f("n = (CASE WHEN TRUE THEN 'X'  END) AND id = 1"), "SELECT id FROM t WHERE n = (CASE WHEN TRUE THEN 'X' END) AND id = 1");
+        assert_eq!(f("n LIKE upper((CASE WHEN TRUE THEN 'x%' END))"), "SELECT id FROM t WHERE n LIKE (CASE WHEN TRUE THEN 'X%' END)");
+        // A number has no collation, and other text keeps none.
+        assert_eq!(f("id = length((CASE WHEN TRUE THEN 'xyz' END))"), "SELECT id FROM t WHERE id = 3");
+        assert_eq!(f("n = upper('x')"), "SELECT id FROM t WHERE n = 'X'");
     }
 
     #[test]

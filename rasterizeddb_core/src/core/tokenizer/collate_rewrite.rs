@@ -76,7 +76,7 @@ pub(crate) fn rewrite_with(clause: &str, columns: &dyn Columns) -> Result<String
         // A term that reads no such column is as it was: the lexer below has
         // no word for an `ARRAY[…]`.
         if !names_ci(piece, columns) {
-            out.push_str(piece);
+            out.push_str(constants_alone(piece).as_deref().unwrap_or(piece));
             continue;
         }
         let quantified = quantified_comparisons(piece, columns);
@@ -96,6 +96,45 @@ pub(crate) fn rewrite_with(clause: &str, columns: &dyn Columns) -> Result<String
         }
     }
     Ok(out)
+}
+
+/// `piece`, which reads no such column, with each `'x' COLLATE "C"`
+/// (`(CASE WHEN TRUE THEN 'x' END)`) as the literal, which an index is
+/// searched by; `None` when it has none.
+fn constants_alone(piece: &str) -> Option<String> {
+    const WRITTEN: &str = "(CASE WHEN TRUE THEN '";
+    if !piece.contains(WRITTEN) || crate::core::sql_scan::contains_ignore_ascii_case(piece, b"select") {
+        return None;
+    }
+    let bytes = piece.as_bytes();
+    let mut out = String::new();
+    let (mut copied, mut i) = (0usize, 0usize);
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        // (Not the parentheses of a call or an `IN`.)
+        let alone = bytes[i..].starts_with(WRITTEN.as_bytes())
+            && !piece[..i].trim_end().bytes().last().is_some_and(crate::core::sql_scan::is_identifier_byte);
+        let literal = i + WRITTEN.len() - 1;
+        if alone
+            && let Some(end) = crate::core::sql_scan::skip_quoted(bytes, literal)
+            && let Some(rest) = piece.get(end..).and_then(|r| r.trim_start().strip_prefix("END)"))
+        {
+            out.push_str(&piece[copied..i]);
+            out.push_str(&piece[literal..end]);
+            copied = piece.len() - rest.len();
+            i = copied;
+            continue;
+        }
+        i += 1;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&piece[copied..]);
+    Some(out)
 }
 
 /// Where the name that begins at `at` ends, its qualifier and quotes with it.
@@ -1116,6 +1155,19 @@ fn compared_with_bytes(right: &[Tok], op: &str) -> Result<bool, String> {
     }
 }
 
+/// A side that is `'x' COLLATE "C"` as the literal alone (with its `ESCAPE`),
+/// for a comparison whose other side says it is by the bytes.
+fn literal_alone(side: &[Tok]) -> Option<Vec<String>> {
+    let end = side.iter().position(|t| t.is_keyword("escape")).unwrap_or(side.len());
+    if !is_by_the_bytes(&side[..end]) {
+        return None;
+    }
+    let [_, _, _, _, Tok::Str(text), _] = unwrapped(&side[..end]) else { return None };
+    let mut out = vec![text.clone()];
+    out.extend(render(&side[end..]));
+    Some(out)
+}
+
 /// Whether `toks` ends in a cast to a text type, `a::text`, which the lexer
 /// gives as one symbol.
 fn casts_to_text(toks: &[Tok]) -> bool {
@@ -1149,7 +1201,25 @@ fn comparison(toks: &[Tok], schema: &dyn Columns, touched: &Cell<bool>) -> Resul
             return Err(regex_refused());
         }
         if by_the_bytes {
-            return Ok(render(toks));
+            let (a, b) = (literal_alone(left), literal_alone(right));
+            if a.is_none() && b.is_none() {
+                return Ok(render(toks));
+            }
+            touched.set(true);
+            // Text made from such a column says so itself now.
+            let side = |literal: Option<Vec<String>>, side: &[Tok]| -> Result<Vec<String>, String> {
+                Ok(match literal {
+                    Some(literal) => literal,
+                    None if reads_ci(side, schema) && !explicitly_bytes(side)? => {
+                        vec![format!("(CASE WHEN TRUE THEN {} END)", render(side).join(" "))]
+                    }
+                    None => render(side),
+                })
+            };
+            let mut out = side(a, left)?;
+            out.extend(render(&toks[op_start..op_end]));
+            out.extend(side(b, right)?);
+            return Ok(out);
         }
         // Text made from such a column is text under the column's
         // collation (`name || '!' = 'BOB!'` and `COALESCE(name, '') LIKE
@@ -1188,7 +1258,11 @@ fn comparison(toks: &[Tok], schema: &dyn Columns, touched: &Cell<bool>) -> Resul
     // form no pass moves onto its key.
     if by_the_bytes {
         let bytes = |side: &[Tok], ci: bool| {
-            if ci { vec![format!("(CASE WHEN TRUE THEN {} END)", render(side).join(" "))] } else { render(side) }
+            if ci {
+                vec![format!("(CASE WHEN TRUE THEN {} END)", render(side).join(" "))]
+            } else {
+                literal_alone(side).unwrap_or_else(|| render(side))
+            }
         };
         touched.set(true);
         let mut out = bytes(left, l.is_some());
@@ -1411,8 +1485,14 @@ mod tests {
         );
         assert_eq!(r("name = 'Q' AND code = ANY(ARRAY['Q'])"), "__ci_name = 'q' AND code = ANY(ARRAY['Q'])");
         // An explicit byte collation outranks the column's.
-        assert_eq!(r("name = (CASE WHEN TRUE THEN 'Q' END)"), "(CASE WHEN TRUE THEN name END) = ( CASE WHEN TRUE THEN 'Q' END )");
-        assert_eq!(r("lower(name) = (CASE WHEN TRUE THEN 'Q' END)"), "lower(name) = (CASE WHEN TRUE THEN 'Q' END)");
+        assert_eq!(r("name = (CASE WHEN TRUE THEN 'Q' END)"), "(CASE WHEN TRUE THEN name END) = 'Q'");
+        assert_eq!(
+            r("name NOT LIKE (CASE WHEN TRUE THEN 'Q!%' END) ESCAPE '!'"),
+            "(CASE WHEN TRUE THEN name END) NOT LIKE 'Q!%' ESCAPE '!'"
+        );
+        assert_eq!(r("lower(name) = (CASE WHEN TRUE THEN 'Q' END)"), "(CASE WHEN TRUE THEN lower ( name ) END) = 'Q'");
+        assert_eq!(r("code = (CASE WHEN TRUE THEN 'Q'  END) AND id = 1"), "code = 'Q' AND id = 1");
+        assert_eq!(r("code = lower(CASE WHEN TRUE THEN 'Q' END)"), "code = lower(CASE WHEN TRUE THEN 'Q' END)");
         assert_eq!(r("(CASE WHEN TRUE THEN name END) || 'a' = 'Qa'"), "(CASE WHEN TRUE THEN name END) || 'a' = 'Qa'");
         assert_eq!(
             r("name IN ('x', (CASE WHEN TRUE THEN 'Q' END))"),
