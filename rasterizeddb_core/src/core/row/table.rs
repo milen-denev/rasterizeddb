@@ -2469,8 +2469,16 @@ impl<S: StorageIO> Table<S> {
             let _ = self.gate.word().cancel_seal();
             let _sealed = self.gate.maintenance().lock().await;
         }
-        // A freeze checks the flag once it holds this gate: after this none
-        // writes row groups, into files that are another table's by then.
+        // A freeze and a compaction check the flag once they hold this gate:
+        // after this none writes row groups or moves rows, in files that are
+        // another table's by then.
+        //
+        // A plain table is not waited for. Its compactions (`VACUUM FULL`,
+        // `executor::compact_partition`) run under ACCESS EXCLUSIVE on its
+        // name, as this does, so none is in flight here; those that hold no
+        // lock are of column-only tables. And the gate is held shared by
+        // reads, which the caller lets read on and which would be waited for
+        // too.
         if self.schema.special.is_columnar() {
             let _frozen = self.compaction_gate.write().await;
         }
@@ -3108,6 +3116,9 @@ impl<S: StorageIO> Table<S> {
     /// unreplayed record still refers to the range being dropped. A provider
     /// that cannot truncate reports `truncation_unsupported` and keeps the
     /// tail — the space is reusable either way, just not returned.
+    ///
+    /// A retired instance is left as it is, with an empty report: its files
+    /// are its successor's, or gone.
     pub async fn compact(&self) -> Result<CompactReport> {
         let d = self.data()?;
         // Phase timings for the closing log line: a stall reported against a
@@ -3132,6 +3143,14 @@ impl<S: StorageIO> Table<S> {
         #[cfg(test)]
         compact_test_hooks::gate_point(1);
         let _gate = self.compaction_gate.write().await;
+        // Not every caller holds the table's lock: the one after an export's
+        // or a move's commit has only this instance, which a schema change
+        // may have retired while it waited. Checked with the gate held: such a
+        // caller's table is column-only, and there [`Table::retire`] waits for
+        // the gate after it sets the flag.
+        if self.is_retired() {
+            return Ok(CompactReport::default());
+        }
         // The express lane's reads take no part in the gate: their cells
         // are closed and waited empty (`ReaderRegistry::lane_close`).
         let _lanes = d.readers.lane_close().await;
