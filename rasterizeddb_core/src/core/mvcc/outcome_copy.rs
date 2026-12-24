@@ -440,7 +440,11 @@ mod tests {
             let status = StatusLog::open(path).unwrap();
             let of = [10, 11, 12, 13, 5000].map(|tx| status.outcome(tx));
             use TxOutcome::*;
-            assert_eq!(of[..4], [Committed, Aborted, Aborted, InProgress], "{}", path.display());
+            // 13 has no outcome recorded (nor is it prepared, which has a
+            // mark of its own): cut off by the crash, it is over once its
+            // ids are settled.
+            assert!(status.settled_below() > 13, "{}", path.display());
+            assert_eq!(of[..4], [Committed, Aborted, Aborted, Aborted], "{}", path.display());
             assert_eq!(of[4], Committed, "{}", path.display());
             assert!(read_reservation(path).is_some_and(|mark| mark > 5000), "{}", path.display());
         }
