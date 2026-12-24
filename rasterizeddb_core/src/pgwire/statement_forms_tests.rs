@@ -1131,3 +1131,95 @@ async fn keys_that_change_places_are_refused_before_their_actions() {
     ok(&db, &mut s, "UPDATE xp SET k = CASE n WHEN 1 THEN 'x' ELSE 'A' END").await;
     assert_eq!(said(&db, &mut s, "SELECT * FROM xc ORDER BY id").await, "1|x|1;2|A|1");
 }
+
+/// A signal to another session is sent for the rows the statement reaches,
+/// and for no other: which sessions each statement ended.
+#[tokio::test]
+async fn a_signal_is_sent_for_the_rows_that_are_reached() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE sone (n INT PRIMARY KEY)").await;
+    ok(&db, &mut s, "INSERT INTO sone VALUES (2)").await;
+    ok(&db, &mut s, "CREATE TABLE snone (n INT PRIMARY KEY)").await;
+    let mut kinds = vec![""];
+    if cfg!(feature = "columnar") {
+        kinds.extend([" USING columnar", " USING column_only"]);
+    }
+    kinds.push(" PARTITION BY RANGE (n)");
+    const F: &str = "pg_terminate_backend";
+    for kind in kinds {
+        ok(&db, &mut s, &format!("CREATE TABLE sg (n INT, pid INT){kind}")).await;
+        let parts = kind.contains("PARTITION");
+        if parts {
+            ok(&db, &mut s, "CREATE TABLE sg_1 PARTITION OF sg FOR VALUES FROM (1) TO (2)").await;
+            ok(&db, &mut s, "CREATE TABLE sg_2 PARTITION OF sg FOR VALUES FROM (2) TO (9)").await;
+        }
+        let mut cases: Vec<(String, &str, &[i32])> = vec![
+            (format!("SELECT n, CASE WHEN n = 2 THEN {F}(pid) END FROM sg ORDER BY n"), "1|NULL;2|t;3|NULL", &[2][..]),
+            (format!("SELECT n, coalesce(n = 3, {F}(pid)) FROM sg ORDER BY n"), "1|f;2|f;3|t", &[][..]),
+            (format!("SELECT count(*) FILTER (WHERE n > 1 AND {F}(pid)) FROM sg"), "2", &[2, 3][..]),
+            (format!("SELECT n FROM sg WHERE n = 1 OR {F}(pid) ORDER BY n"), "1;2;3", &[2, 3][..]),
+            (format!("SELECT n FROM sg WHERE n <> 2 ORDER BY {F}(pid), n"), "1;3", &[1, 3][..]),
+            (format!("SELECT t.n FROM sg t JOIN sone o ON o.n = t.n AND {F}(t.pid)"), "2", &[2][..]),
+            (format!("SELECT t.n, x.ok FROM sg t, LATERAL (SELECT {F}(t.pid) AS ok) x WHERE t.n = 3"), "3|t", &[3][..]),
+            (format!("SELECT t.n, ok FROM sg t, {F}(t.pid) AS ok ORDER BY n"), "1|t;2|t;3|t", &[1, 2, 3][..]),
+            (format!("SELECT n, (SELECT {F}(t.pid) WHERE t.n = 1) FROM sg t ORDER BY n"), "1|t;2|NULL;3|NULL", &[1][..]),
+            (format!("SELECT * FROM (SELECT n, {F}(pid) AS ok FROM sg) x WHERE n = 2"), "2|t", &[2][..]),
+            (format!("SELECT n, count(*) FROM sg GROUP BY n, pid HAVING n > 1 AND {F}(pid) ORDER BY n"), "2|1;3|1", &[2, 3][..]),
+            (format!("SELECT (SELECT count({F}(pid)) FROM sg WHERE n < 3)"), "2", &[1, 2][..]),
+            (format!("SELECT EXISTS (SELECT {F}(pid) FROM sg)"), "t", &[][..]),
+            (format!("WITH v AS (SELECT {F}(pid) FROM sg) SELECT 1"), "1", &[][..]),
+        ];
+        if !parts {
+            cases.push((format!("SELECT n FROM sg WHERE n < 3 AND {F}(pid) LIMIT 1"), "1", &[1][..]));
+        }
+        // The pids are constants of the statement: they are judged for a row
+        // too, and a relation without one judges none.
+        for (sql, answer, ended) in [
+            ("SELECT 1 FROM snone WHERE false OR pg_terminate_backend(PID1)", "", &[][..]),
+            ("SELECT CASE WHEN true THEN pg_terminate_backend(PID1) END FROM snone", "", &[][..]),
+            ("SELECT CASE WHEN 1 = 2 THEN pg_terminate_backend(PID1) ELSE pg_terminate_backend(PID2) END AS x", "t", &[2][..]),
+            ("SELECT CASE WHEN true THEN pg_terminate_backend(-5) END AS x", "f", &[][..]),
+        ] {
+            if kind.is_empty() {
+                cases.push((sql.to_string(), answer, ended));
+            }
+        }
+        for (sql, answer, ended) in cases {
+            let others: Vec<_> = (1..=3u8).map(|n| crate::core::cancel::register_session([9, 9, 9, n])).collect();
+            for other in &others {
+                other.session.activity.lock().unwrap().database = db.name.clone();
+            }
+            let pid = |n: usize| others[n - 1].session.pid();
+            ok(&db, &mut s, "DELETE FROM sg WHERE n > 0").await;
+            ok(&db, &mut s, &format!("INSERT INTO sg VALUES (1, {}), (2, {}), (3, {})", pid(1), pid(2), pid(3))).await;
+            let sql = sql.replace("PID1", &pid(1).to_string()).replace("PID2", &pid(2).to_string());
+            assert_eq!(said(&db, &mut s, &sql).await, answer, "{kind}: {sql}");
+            let gone: Vec<i32> = (1..=3).filter(|n| others[*n as usize - 1].session.is_terminated()).collect();
+            assert_eq!(gone, ended, "{kind}: {sql}");
+        }
+        // Where the engine reads further than PostgreSQL, nobody is signalled.
+        let other = crate::core::cancel::register_session([9, 9, 9, 9]);
+        other.session.activity.lock().unwrap().database = db.name.clone();
+        ok(&db, &mut s, "DELETE FROM sg WHERE n > 0").await;
+        ok(&db, &mut s, &format!("INSERT INTO sg VALUES (1, {0}), (2, {0})", other.session.pid())).await;
+        let mut refused = vec![
+            "SELECT t.n FROM sg t JOIN sone o ON true WHERE pg_terminate_backend(t.pid) LIMIT 1",
+            "SELECT n, CASE WHEN n > 5 THEN (SELECT count(pg_terminate_backend(pid)) FROM sg) END FROM sg",
+            "SELECT n, pg_terminate_backend(max(pid)) FROM sg GROUP BY n",
+            "SELECT CASE WHEN n > 5 THEN pg_terminate_backend(pid, 100) END FROM sg",
+        ];
+        if parts {
+            refused.push("SELECT n FROM sg WHERE pg_terminate_backend(pid) LIMIT 1");
+        }
+        for sql in refused {
+            let answer = said(&db, &mut s, sql).await;
+            assert!(answer.starts_with("0A000"), "{kind}: {sql}: {answer}");
+            assert!(!other.session.is_terminated(), "{kind}: {sql}");
+        }
+        ok(&db, &mut s, "DROP TABLE sg").await;
+    }
+    // Nobody signals by the engine's own function.
+    let answer = said(&db, &mut s, "SELECT rdb_signal_backend('0', 0, 1)").await;
+    assert!(answer.starts_with("42501"), "{answer}");
+}

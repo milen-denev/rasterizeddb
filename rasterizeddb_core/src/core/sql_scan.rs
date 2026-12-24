@@ -785,7 +785,7 @@ pub(crate) fn with_over_derived_tables(query: &str) -> Option<String> {
             .filter(|r| reads_item(text, r, &d.name))
             .count()
     };
-    const DRAWN: &[&[u8]] = &[b"random(", b"gen_random", b"uuid_generate", b"uuidv", b"clock_timestamp", b"nextval"];
+    const DRAWN: &[&[u8]] = &[b"random(", b"gen_random", b"uuid_generate", b"uuidv", b"clock_timestamp", b"nextval", b"rdb_signal_backend"];
     let mut drawn: Vec<bool> = Vec::with_capacity(defs.len());
     for (i, d) in defs.iter().enumerate() {
         // Its own, or by a definition it reads.

@@ -2136,11 +2136,16 @@ Refused by name rather than run in part:
   a superuser's, and only the server's administrator a session of another
   database (42501 otherwise). An unknown pid answers `f` with a warning. An
   ended native session answers 57P01 from then on; its socket closes when the
-  client leaves, or by the idle limit. The calls are refused (0A000), and
-  nobody is signalled, where it is not known which rows they are evaluated
-  for: in a `CASE`, a `COALESCE`, a `FILTER` or beside an `OR`, in a `WHERE`
-  beside a `LIMIT`, in an `ORDER BY` or a join's condition, and in a subquery
-  that is not read whole or stands beside a `WITH` that writes. In a `WHERE` they reach only rows the other
+  client leaves, or by the idle limit. A call is made for the rows the
+  statement reaches and no other, once for each session it names, in a `CASE`,
+  a `COALESCE`, a `FILTER`, beside an `OR`, in an `ORDER BY`, a `HAVING`, a
+  join's condition, a lateral item and a subquery too. The calls are refused
+  (0A000), and nobody is signalled, where the engine may read further than
+  PostgreSQL: in a subquery with a `FROM` of its own under a `CASE`, in a
+  `WHERE` or beside one, in a `WHERE` over a join or a partitioned table beside
+  a `LIMIT` without `ORDER BY`, in a lateral item beside a join, outside the
+  aggregates of a grouped `SELECT`, and with a timeout where it is not known
+  beforehand which rows they are made for. In a `WHERE` they reach only rows the other
   conditions take, whatever the order they are written in.
 - **`EXPLAIN (FORMAT JSON)` and `(FORMAT XML)`**: the steps the text form
   prints, as a tree of `Plan` objects with `Node Type`, `Relation Name`,

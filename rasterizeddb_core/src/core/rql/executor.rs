@@ -16779,7 +16779,8 @@ fn compared_timestamp_constants(left: &str, op: &str, right: &str) -> Option<&'s
 /// and is left alone, as is any failure outside class 22 (a function the
 /// evaluator lacks, say), which the tokenizer may still answer.
 fn constant_refusal(text: &str) -> Option<String> {
-    if !text.contains('\'') {
+    // A call that signals a session is not made to see whether it fails.
+    if !text.contains('\'') || crate::core::rql::session_calls::named_in(text) {
         return None;
     }
     let bare_literal = text.starts_with('\'')
@@ -17327,7 +17328,9 @@ fn constant_cast_term(term: &str) -> Option<String> {
     // MySQL and SQL Server read the words as numbers, which no text equals.
     let truth = !crate::core::statement_clock::front_end()
         && [b"true".as_slice(), b"false".as_slice()].iter().any(|word| contains_ignore_ascii_case(trimmed, word));
-    if !quoted && !truth {
+    // One that signals a session is asked of each row, and of none if there
+    // is none.
+    if !quoted && !truth || crate::core::rql::session_calls::named_in(trimmed) {
         return None;
     }
     // `CAST('10 days' AS interval) > '3 days'`, as a correlated subquery's

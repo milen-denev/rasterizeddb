@@ -73,8 +73,12 @@ struct Call {
 
 /// Whether `text` calls a function that answers anew at every call
 /// (`random()`, `gen_random_uuid()`, `clock_timestamp()`, `timeofday()`):
-/// an expression no fold may compute once for the statement.
+/// an expression no fold may compute once for the statement. So is one that
+/// signals a session (`session_calls`).
 pub fn calls_volatile(text: &str) -> bool {
+    if crate::core::rql::session_calls::named_in(text) {
+        return true;
+    }
     let lower = text.to_ascii_lowercase();
     if !FUNCTIONS.iter().any(|(name, _, kind, _)| *kind == Kind::Volatile && lower.contains(name)) {
         return false;

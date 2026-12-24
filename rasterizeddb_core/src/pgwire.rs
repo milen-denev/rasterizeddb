@@ -62,6 +62,7 @@ mod session_values;
 mod set_config;
 mod advisory;
 mod signal;
+mod signal_rows;
 mod called_values;
 mod alter_objects;
 mod pg_dump;
@@ -13825,7 +13826,7 @@ where
     let stmt = configured.as_deref().unwrap_or(stmt);
     // `pg_cancel_backend` and `pg_terminate_backend` (`signal`).
     match Box::pin(signal::run(database, state, stmt)).await? {
-        Some(Ok(answer)) => {
+        Some(Ok((answer, _held))) => {
             crate::core::rql::prepared::note_rewritten();
             return Box::pin(execute_single_statement_unscoped(database, state, stream, &answer, result_formats, omit_description)).await;
         }

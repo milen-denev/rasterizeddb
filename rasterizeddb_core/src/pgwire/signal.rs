@@ -7,8 +7,9 @@
 //! as the one thing a `FROM` reads. What the statement reads of the sessions
 //! is read first, once, and the pids computed from it: ending a session takes
 //! it out of `pg_stat_activity`, and the statement would then give no row for
-//! it. So a call is only taken where it is known which rows it is evaluated
-//! for; anywhere else the statement is refused, and nobody is signalled.
+//! it. That is for a call where it is known which rows it is evaluated for.
+//! Anywhere else the engine evaluates it as it runs the statement
+//! (`signal_rows`), or the statement is refused, and nobody is signalled.
 //!
 //! Who may signal whom is PostgreSQL's rule: a role its own sessions and
 //! those of a role it is a member of, and a superuser's sessions only a
@@ -18,13 +19,14 @@
 use super::*;
 use crate::core::cancel::{self, CancelReason};
 use crate::core::rql::lock_set::{self, Tok};
+use crate::core::rql::session_calls::Held;
 use std::ops::Range;
 
-type Failure = (String, String);
+pub(super) type Failure = (String, String);
 
 /// What a call is in its `SELECT`.
 #[derive(Clone, PartialEq)]
-enum Place {
+pub(super) enum Place {
     /// A select item, or part of one.
     Item,
     /// A condition of its `WHERE`, or part of one.
@@ -35,7 +37,7 @@ enum Place {
 }
 
 /// Where a call is written, and its arguments' text.
-struct Call {
+pub(super) struct Call {
     whole: Range<usize>,
     pid: String,
     timeout: Option<String>,
@@ -44,7 +46,7 @@ struct Call {
 }
 
 impl Call {
-    fn name(&self) -> &'static str {
+    pub(super) fn name(&self) -> &'static str {
         if self.terminate { "pg_terminate_backend" } else { "pg_cancel_backend" }
     }
 }
@@ -66,21 +68,33 @@ fn names_a_call(stmt: &str) -> bool {
             || crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"pg_terminate_backend"))
 }
 
-fn refusal(why: &str) -> Failure {
+pub(super) fn refusal(why: &str) -> Failure {
     ("0A000".to_string(), format!("pg_cancel_backend and pg_terminate_backend are not supported {why}: write the call as a select item of its own"))
 }
 
 /// Words after which a part of an expression may not be evaluated.
-const MAYBE: &[&str] = &["CASE", "COALESCE", "AND", "OR", "SELECT", "FILTER"];
+pub(super) const MAYBE: &[&str] = &["CASE", "COALESCE", "AND", "OR", "SELECT", "FILTER"];
 
 /// The aggregates that read every row, whatever a value is.
-const AGGREGATES: &[&str] = &[
+pub(super) const AGGREGATES: &[&str] = &[
     "count", "bool_and", "bool_or", "every", "array_agg", "string_agg", "json_agg", "jsonb_agg", "sum", "avg", "min", "max",
 ];
 
 /// `stmt`'s calls, by the `SELECT` each is in; `None` when it makes none, or
 /// is not a query.
 fn read(stmt: &str) -> Option<Result<Vec<Select>, Failure>> {
+    let (toks, spans, calls) = match calls_of(stmt)? {
+        Ok(found) => found,
+        Err(e) => return Some(Err(e)),
+    };
+    Some(selects(stmt, &toks, &spans, calls))
+}
+
+/// `stmt`'s tokens, and the calls it makes.
+type Calls<'a> = (Vec<Tok<'a>>, Vec<Range<usize>>, Vec<(Range<usize>, Call)>);
+
+/// [`Calls`] of `stmt`; `None` when it makes none, or is not a query.
+fn calls_of(stmt: &str) -> Option<Result<Calls<'_>, Failure>> {
     if !names_a_call(stmt) {
         return None;
     }
@@ -120,7 +134,23 @@ fn read(stmt: &str) -> Option<Result<Vec<Select>, Failure>> {
     if calls.is_empty() {
         return None;
     }
-    Some(selects(stmt, &toks, &spans, calls))
+    Some(Ok((toks, spans, calls)))
+}
+
+/// `stmt`, which [`read`] refuses, for the engine to evaluate its calls as
+/// it runs, each written as `with` gives it (`signal_rows::rewritten`).
+fn evaluated(stmt: &str, partitioned: bool, with: &dyn Fn(usize, &Call) -> String) -> Result<String, Failure> {
+    let (toks, spans, calls) = match calls_of(stmt) {
+        Some(Ok(found)) => found,
+        Some(Err(e)) => return Err(e),
+        None => return Err(refusal("here")),
+    };
+    // It is not waited for inside the statement, whose thread the session to
+    // end may need.
+    if calls.iter().any(|(_, call)| call.timeout.as_ref().is_some_and(|t| t.trim() != "0")) {
+        return Err(refusal("with a timeout where the statement decides whether they are evaluated"));
+    }
+    signal_rows::rewritten(stmt, &toks, &spans, &calls, partitioned, &|n| with(n, &calls[n].1))
 }
 
 /// The `SELECT`s `calls` are in, each call with its place in one.
@@ -331,7 +361,7 @@ fn select(
 }
 
 /// The comma that ends the select item at `item`, or `end`.
-fn item_end(toks: &[Tok<'_>], item: usize, end: usize) -> usize {
+pub(super) fn item_end(toks: &[Tok<'_>], item: usize, end: usize) -> usize {
     let mut depth = 0usize;
     for i in item..end {
         match toks[i] {
@@ -346,7 +376,7 @@ fn item_end(toks: &[Tok<'_>], item: usize, end: usize) -> usize {
 
 /// The conditions the `AND`s of a `WHERE` join, outside parentheses, a `CASE`
 /// and a `BETWEEN`.
-fn conditions(toks: &[Tok<'_>], all: Range<usize>) -> Vec<Range<usize>> {
+pub(super) fn conditions(toks: &[Tok<'_>], all: Range<usize>) -> Vec<Range<usize>> {
     let is = |i: usize, kw: &str| lock_set::is_kw(&toks[i], kw);
     let (mut depth, mut cases, mut between) = (0usize, 0usize, 0usize);
     let mut out = Vec::new();
@@ -413,19 +443,28 @@ fn replaced(stmt: &str, selects: &[Select], with: impl Fn(usize, usize) -> Strin
 /// The statement to describe for one with these calls: each a boolean,
 /// nothing signalled.
 pub(super) fn described(stmt: &str) -> Option<String> {
-    let selects = read(stmt)?.ok()?;
+    let selects = match read(stmt)? {
+        Ok(selects) => selects,
+        Err(_) => return evaluated(stmt, false, &|_, _| "NULL::boolean".to_string()).ok(),
+    };
     Some(replaced(stmt, &selects, |_, _| "NULL::boolean".to_string()))
 }
 
 /// Runs `stmt`'s calls, one per row; the statement with their answers in
-/// it, or `None` when it makes none.
-pub(super) async fn run(database: &Arc<Database>, state: &mut SessionState, stmt: &str) -> io::Result<Option<Result<String, Failure>>> {
+/// it, or `None` when it makes none. With it comes what its calls do where
+/// the engine evaluates them, to be kept until the statement has run.
+pub(super) async fn run(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stmt: &str,
+) -> io::Result<Option<Result<(String, Option<Held>), Failure>>> {
     if !names_a_call(stmt) || state.transaction.as_ref().is_some_and(|t| t.failed) {
         return Ok(None);
     }
     let plain = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
     match read(&plain) {
         None => return Ok(None),
+        Some(Err(e)) if e.0 == "0A000" => return Ok(Some(engine_evaluates(database, state, &plain).await)),
         Some(Err(e)) => return Ok(Some(Err(e))),
         Some(Ok(_)) => {}
     }
@@ -495,7 +534,120 @@ pub(super) async fn run(database: &Arc<Database>, state: &mut SessionState, stmt
         let arms: String = sent.iter().map(|(pid, sent)| format!(" WHEN {pid} THEN {}", word(*sent))).collect();
         format!("(CASE ({})::bigint{arms} END)", selects[s].calls[n].pid)
     };
-    Ok(Some(Ok(replaced(&frozen, &selects, answer))))
+    Ok(Some(Ok((replaced(&frozen, &selects, answer), None))))
+}
+
+/// `stmt` with calls the engine evaluates, and what they do: each session
+/// there was when the statement began is signalled, by each call, the first
+/// time a row it is evaluated for names it.
+async fn engine_evaluates(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Result<(String, Option<Held>), Failure> {
+    let partitioned = crate::core::rql::declared_partitions::may_name_a_parent(database, stmt).await;
+    // Refused before anything is asked.
+    evaluated(stmt, partitioned, &|_, _| "NULL::boolean".to_string())?;
+    let mut ends: Vec<bool> = Vec::new();
+    if let Some(Ok((_, _, calls))) = calls_of(stmt) {
+        ends.extend(calls.iter().map(|(_, call)| call.terminate));
+    }
+    let acl = crate::core::rql::privileges::load_shared(database, state.current_tx()).await.unwrap_or_default();
+    // Who may be signalled is asked here: the engine's evaluation cannot wait.
+    let mut roles: std::collections::HashMap<(String, String), Verdict> = Default::default();
+    let mut sessions: std::collections::HashMap<i64, (StdArc<cancel::SessionCancel>, Verdict)> = Default::default();
+    for (pid, activity) in cancel::activities() {
+        let Some(session) = cancel::session_by_pid(pid) else { continue };
+        let of = (activity.user, activity.database);
+        let verdict = match roles.get(&of) {
+            Some(verdict) => *verdict,
+            None => {
+                let verdict = may_signal(database, state, &acl, &of.0, &of.1).await;
+                roles.insert(of, verdict);
+                verdict
+            }
+        };
+        sessions.insert(i64::from(pid), (session, verdict));
+    }
+    let own = i64::from(state.backend_pid);
+    let by = format!("{}@{}", state.principal.name, database.name);
+    let sent: parking_lot::Mutex<std::collections::HashMap<(usize, i64), bool>> = Default::default();
+    let held = crate::core::rql::session_calls::hold(Box::new(move |n: usize, pid: i64| {
+        // Two threads may be at rows that name one session.
+        let mut sent = sent.lock();
+        if let Some(sent) = sent.get(&(n, pid)) {
+            return Ok(*sent);
+        }
+        let terminate = ends.get(n).copied().unwrap_or(false);
+        let there = sessions.get(&pid).filter(|(session, _)| !session.is_terminated());
+        let answer = match there {
+            Some((session, Verdict::Allowed)) if terminate => {
+                log::info!("session {pid} ended by {by}");
+                session.terminate();
+                true
+            }
+            Some((session, Verdict::Allowed)) => {
+                session.flag_current(CancelReason::UserRequest);
+                true
+            }
+            Some((_, Verdict::Denied { administrator })) => return Err(denied(terminate, *administrator)),
+            Some((_, Verdict::Hidden)) | None => {
+                crate::core::notice::push("WARNING", "01000", format!("PID {pid} is not a PostgreSQL backend process"));
+                false
+            }
+        };
+        sent.insert((n, pid), answer);
+        if pid == own {
+            cancel::go_on()?;
+        }
+        Ok(answer)
+    }));
+    let text = evaluated(stmt, partitioned, &|n, call| held.call(n, &call.pid))?;
+    Ok((text, Some(held)))
+}
+
+/// Whether a role may signal a session.
+#[derive(Clone, Copy)]
+enum Verdict {
+    Allowed,
+    /// Another customer's, which is not there for this one: a refusal would
+    /// tell its pid.
+    Hidden,
+    /// `administrator`: because its role is one.
+    Denied { administrator: bool },
+}
+
+/// Whether the session's role may signal one of the role `user` in the
+/// database `of`.
+async fn may_signal(
+    database: &Arc<Database>,
+    state: &SessionState,
+    acl: &[crate::core::rql::privileges::AclRow],
+    user: &str,
+    of: &str,
+) -> Verdict {
+    let me = &state.principal;
+    let mut administrator = false;
+    let allowed = if of != database.name {
+        crate::core::policy_hooks::tenancy().is_process_admin(&crate::core::policy_hooks::SessionContext {
+            role: &me.name,
+            database: &database.name,
+            protocol: "pgwire",
+            superuser: me.may_administer(),
+        })
+    } else if me.may_administer() {
+        true
+    } else {
+        // A role the catalogue does not have (a database without roles, a
+        // peer login) administers: only an administrator ends its session.
+        let superuser = crate::auth::lookup_role(database, user).await.is_none_or(|r| r.is_superuser);
+        administrator = superuser;
+        !superuser && {
+            let mine = crate::core::rql::privileges::roles_of(acl, &me.name);
+            user == me.name || mine.iter().any(|r| r == user || r == "pg_signal_backend")
+        }
+    };
+    match allowed {
+        true => Verdict::Allowed,
+        false if of != database.name && crate::core::policy_hooks::installed() => Verdict::Hidden,
+        false => Verdict::Denied { administrator },
+    }
 }
 
 /// Signals the session `pid`: whether there was one to signal.
@@ -516,41 +668,19 @@ async fn signal(
         let a = target.activity.lock().unwrap_or_else(|e| e.into_inner());
         (a.user.clone(), a.database.clone())
     };
-    let me = &state.principal;
-    let mut its_role_administers = false;
-    let allowed = if of != database.name {
-        crate::core::policy_hooks::tenancy().is_process_admin(&crate::core::policy_hooks::SessionContext {
-            role: &me.name,
-            database: &database.name,
-            protocol: "pgwire",
-            superuser: me.may_administer(),
-        })
-    } else if me.may_administer() {
-        true
-    } else {
-        // A role the catalogue does not have (a database without roles, a
-        // peer login) administers: only an administrator ends its session.
-        let superuser = crate::auth::lookup_role(database, &user).await.is_none_or(|r| r.is_superuser);
-        its_role_administers = superuser;
-        !superuser && {
-            let mine = crate::core::rql::privileges::roles_of(acl, &me.name);
-            user == me.name || mine.iter().any(|r| *r == user || r == "pg_signal_backend")
-        }
-    };
-    if !allowed {
-        // Another customer's session is not there for this one: a refusal
-        // would tell its pid.
-        if of != database.name && crate::core::policy_hooks::installed() {
+    match may_signal(database, state, acl, &user, &of).await {
+        Verdict::Allowed => {}
+        Verdict::Hidden => {
             crate::core::notice::push("WARNING", "01000", format!("PID {pid} is not a PostgreSQL backend process"));
             return Ok(false);
         }
-        return Err(("42501".to_string(), denied(terminate, its_role_administers)));
+        Verdict::Denied { administrator } => return Err(("42501".to_string(), denied(terminate, administrator))),
     }
     if !terminate {
         target.flag_current(CancelReason::UserRequest);
         return Ok(true);
     }
-    log::info!("session {pid} ({user}@{of}) ended by {}@{}", me.name, database.name);
+    log::info!("session {pid} ({user}@{of}) ended by {}@{}", state.principal.name, database.name);
     target.terminate();
     // A native connection has nothing left once it is ended; another is
     // waited for as long as the caller asked.
@@ -609,8 +739,8 @@ mod tests {
             ),
             ("SELECT pg_cancel_backend(7) WHERE true", "SELECT NULL::boolean AS pg_cancel_backend WHERE true"),
             ("SELECT count(pg_terminate_backend(pid)) FROM a", "SELECT count(NULL::boolean) FROM a"),
-            ("SELECT * FROM pg_cancel_backend(7)", "SELECT * FROM (SELECT NULL::boolean AS pg_cancel_backend) AS pg_cancel_backend"),
-            ("SELECT x.ok FROM pg_cancel_backend(7) AS x(ok)", "SELECT x.ok FROM (SELECT NULL::boolean AS x) AS x(ok)"),
+            ("SELECT * FROM pg_cancel_backend(7)", "SELECT * FROM (SELECT NULL::boolean AS \"pg_cancel_backend\") AS \"pg_cancel_backend\""),
+            ("SELECT x.ok FROM pg_cancel_backend(7) AS x(ok)", "SELECT x.ok FROM (SELECT NULL::boolean AS \"x\") AS x(ok)"),
         ] {
             assert_eq!(described(sql).as_deref(), Some(want), "{sql}");
         }
@@ -633,6 +763,76 @@ mod tests {
         assert_eq!(selects.len(), 2);
         for sql in ["SELECT 'pg_cancel_backend(7)'", "SELECT pg_cancel_backend", "DELETE FROM a WHERE b = 'pg_cancel_backend(1)'"] {
             assert!(read(sql).is_none(), "{sql}");
+        }
+    }
+
+    /// Catches a call the engine would evaluate for a row PostgreSQL does
+    /// not reach, and one left where it is evaluated for each it does.
+    #[test]
+    fn a_call_is_written_where_its_rows_are_reached() {
+        let written = |sql: &str| evaluated(sql, false, &|n, _| format!("f{n}"));
+        for (sql, want) in [
+            ("SELECT CASE WHEN a THEN pg_cancel_backend(7) END FROM t", "SELECT CASE WHEN a THEN f0 END FROM t"),
+            (
+                "SELECT 1 FROM t WHERE pg_cancel_backend(p) AND a > 1;",
+                "SELECT 1 FROM t WHERE a > 1 AND CASE WHEN (a > 1) AND (f0) THEN true ELSE false END;",
+            ),
+            (
+                "SELECT 1 FROM t WHERE a = 1 OR pg_cancel_backend(p) LIMIT 1",
+                "SELECT 1 FROM t WHERE CASE WHEN ((a = 1 OR f0)) THEN true ELSE false END LIMIT 1",
+            ),
+            (
+                "SELECT a, count(*) FROM t GROUP BY a HAVING a > 1 AND pg_cancel_backend(a)",
+                "SELECT a, count(*) FROM t GROUP BY a HAVING a > 1 AND CASE WHEN a > 1 THEN CASE WHEN f0 THEN true ELSE false END ELSE false END",
+            ),
+            (
+                "SELECT count(*) FILTER (WHERE a AND pg_cancel_backend(p)) FROM t",
+                "SELECT count(*) FILTER (WHERE a AND CASE WHEN (a) AND (f0) THEN true ELSE false END) FROM t",
+            ),
+            (
+                "SELECT a, (SELECT pg_cancel_backend(p) WHERE a > 1) FROM t",
+                "SELECT a, (CASE WHEN a > 1 THEN (f0) END) AS pg_cancel_backend FROM t",
+            ),
+            ("SELECT EXISTS (SELECT pg_cancel_backend(p) FROM t)", "SELECT EXISTS (SELECT NULL::boolean AS pg_cancel_backend FROM t)"),
+            (
+                "SELECT * FROM (SELECT p, pg_cancel_backend(p) AS ok FROM t) x WHERE x.p = 2 AND ok",
+                "SELECT * FROM (SELECT p, f0 AS ok FROM t WHERE (p) = 2) x WHERE x.p = 2 AND ok",
+            ),
+            (
+                "WITH v AS (SELECT pg_cancel_backend(p) FROM t) SELECT 1",
+                "WITH v AS (SELECT NULL::boolean AS pg_cancel_backend FROM t) SELECT 1",
+            ),
+            (
+                "SELECT 1 FROM t JOIN u ON u.a = t.a AND pg_cancel_backend(t.p)",
+                "SELECT 1 FROM t JOIN u ON u.a = t.a AND CASE WHEN (u.a = t.a) AND (f0) THEN true ELSE false END",
+            ),
+            ("SELECT * FROM t, pg_cancel_backend(t.p) AS k", "SELECT * FROM t, LATERAL (SELECT f0 AS \"k\") AS k"),
+            ("SELECT 1 FROM t ORDER BY pg_cancel_backend(p), pg_terminate_backend(q)", "SELECT 1 FROM t ORDER BY f0, f1"),
+            ("SELECT (SELECT count(pg_cancel_backend(p)) FROM t)", "SELECT (SELECT count(f0) FROM t)"),
+            (
+                "SELECT (SELECT count(pg_cancel_backend(u.p)) FROM u WHERE u.a = t.a) FROM t",
+                "SELECT (SELECT count(f0) FROM u WHERE u.a = t.a) FROM t",
+            ),
+        ] {
+            match written(sql) {
+                Ok(text) => assert_eq!(text, want, "{sql}"),
+                Err((_, e)) => panic!("{sql}: {e}"),
+            }
+        }
+        for sql in [
+            "SELECT 1 FROM a, b WHERE a.x = b.x AND pg_cancel_backend(p) LIMIT 1",
+            "SELECT count(*), pg_cancel_backend(7) FROM a",
+            "SELECT CASE WHEN x THEN (SELECT count(pg_cancel_backend(p)) FROM b) END FROM a",
+            "SELECT (SELECT count(pg_cancel_backend(p)) FROM b) FROM a",
+            "SELECT 1 FROM a WHERE EXISTS (SELECT 1 FROM b WHERE pg_cancel_backend(b.p))",
+            "SELECT 1 FROM a JOIN b ON true, LATERAL (SELECT pg_cancel_backend(a.p)) x",
+            "SELECT CASE WHEN x THEN pg_terminate_backend(p, 100) END FROM a",
+            "SELECT * FROM (SELECT count(pg_cancel_backend(p)) AS n, q FROM a GROUP BY q) x WHERE q = 5",
+            "SELECT p FROM (SELECT pg_cancel_backend(p), q FROM a) x(q, p) WHERE p = 5",
+            "WITH v AS (SELECT pg_cancel_backend(p) FROM a) SELECT * FROM v LIMIT 1",
+            "INSERT INTO b SELECT pg_cancel_backend(p) FROM a",
+        ] {
+            assert!(written(sql).is_err(), "{sql}");
         }
     }
 

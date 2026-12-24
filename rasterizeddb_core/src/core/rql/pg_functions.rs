@@ -319,6 +319,8 @@ pub enum PgFunc {
     /// `__rdb_js(shape, source, …)`: a call of a `LANGUAGE javascript`
     /// function (`core::js`), as `functions::inline_calls` writes it.
     JsCall,
+    /// `rdb_signal_backend(key, n, pid)` (`rql::session_calls`).
+    SignalBackend,
     /// `pg_sleep(seconds)`, `pg_sleep_for(interval)`, `pg_sleep_until(timestamptz)`:
     /// a wait, made by the async caller of a `SELECT` with no `FROM`
     /// (`no_from::NoFrom::wait`) before it evaluates the row. Evaluated
@@ -429,7 +431,7 @@ pub const NAMES: &[&str] = &[
     "VECTOR_NORM", "L2_NORM", "VECTOR_KNN_CANDIDATE",
     "__RDB_SEARCH_TERMS", "__RDB_SEARCH_TERMS_SIMPLE", "__RDB_SEARCH_VECTOR", "__RDB_SEARCH_VECTOR_LATER", "__RDB_SEARCH_STORE",
     "__RDB_SEARCH_MATCH", "__RDB_SEARCH_SCORE", "__RDB_SEARCH_HIGHLIGHT", "__RDB_SEARCH_SNIPPET",
-    "__RDB_JS",
+    "__RDB_JS", "RDB_SIGNAL_BACKEND",
     "LEFT", "RIGHT", "SUBSTR", "SUBSTRING", "STRPOS", "POSITION", "REVERSE", "REPEAT", "CONCAT", "CONCAT_WS",
     "SPLIT_PART", "SUBSTRING_INDEX", "TRANSLATE", "ASCII", "CHR", "STARTS_WITH", "INITCAP", "MD5", "TO_HEX", "RDB_ROUTE_BLOCK", "RDB_ROUTE_POINT", "RDB_SHARD_OF", "QUOTE_LITERAL",
     "FORMAT", "REGEXP_REPLACE", "CEIL", "CEILING", "FLOOR", "SIGN", "POWER", "POW", "SQRT", "CBRT", "EXP", "LN",
@@ -683,6 +685,7 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "TSTZRANGE" => (TstzRange, &[2, 3]),
         "__RDB_DOMAIN_VALUE" => (DomainValue, &[]),
         "__RDB_JS" => (JsCall, &[]),
+        "RDB_SIGNAL_BACKEND" => (SignalBackend, &[3]),
         "PG_SLEEP" => (PgSleep, &[1]),
         "PG_WAL_LSN_DIFF" => (PgWalLsnDiff, &[2]),
         "PG_TABLESPACE_LOCATION" => (PgTablespaceLocation, &[1]),
@@ -816,7 +819,7 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
         NextVal | CurrVal | SetVal | LastVal => DbType::I64,
         PgGetUserById | FormatType | PgGetIndexDef | PgGetConstraintDef | PgGetPartKeyDef | PgGetFunctionResult
         | PgGetFunctionArguments | PgGetExpr | PgEncodingToChar | Description | RegclassName | RegtypeName => DbType::STRING,
-        RelationIsPublishable | ColumnIsUpdatable => DbType::BOOL,
+        RelationIsPublishable | ColumnIsUpdatable | SignalBackend => DbType::BOOL,
         Sha1 | Sha224 | Sha256 | Sha384 | Sha512 | ConvertTo => DbType::BYTEA,
         ConvertFrom | Host | Abbrev => DbType::STRING,
         TsVectorToArray => DbType::ARRAY,
@@ -2047,6 +2050,7 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         SearchSnippet => return crate::core::search::eval::snippet(args),
         // Not strict: a NULL argument is `null` in the function.
         JsCall => return crate::core::js::call(args),
+        SignalBackend => return crate::core::rql::session_calls::call(args),
         _ => {}
     }
     // An element argument may be NULL (it finds, removes or replaces the
@@ -3428,7 +3432,7 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             unreachable!("range functions are answered by range_call")
         }
         SearchTerms | SearchTermsSimple | SearchVector | SearchVectorLater | SearchStore | SearchMatch | SearchScore
-        | SearchHighlight | SearchSnippet | JsCall | More(_) => {
+        | SearchHighlight | SearchSnippet | JsCall | SignalBackend | More(_) => {
             unreachable!("search functions, a JavaScript call and a described function are answered first")
         }
     })

@@ -525,6 +525,7 @@ const VOLATILE_CALLS: &[&str] = &[
     "currval",
     "lastval",
     "setval",
+    "rdb_signal_backend",
     "txid_current",
     "pg_current_xact_id",
     "current_setting",
@@ -559,10 +560,11 @@ pub(crate) fn is_volatile(expression: &str) -> bool {
 }
 
 /// Whether `expression` calls a function that moves a sequence (`nextval`,
-/// `setval`): a call with an effect, which nothing may make on the
+/// `setval`), or one that signals a session (`session_calls`): a call with an effect, which nothing may make on the
 /// statement's behalf before the statement makes it.
 pub(crate) fn moves_a_sequence(expression: &str) -> bool {
-    crate::core::sql_scan::contains_ignore_ascii_case(expression, b"val")
+    crate::core::rql::session_calls::named_in(expression)
+        || crate::core::sql_scan::contains_ignore_ascii_case(expression, b"val")
         && words_of(expression)
             .iter()
             .any(|(w, called)| *called && (w.eq_ignore_ascii_case("nextval") || w.eq_ignore_ascii_case("setval")))
@@ -958,7 +960,7 @@ mod tests {
         for text in ["pn + 1", "abs(-3)", "'nextval(''s'')'", "upper('random()')", "nextval", "random_seed + 1"] {
             assert!(!is_volatile(text), "{text}");
         }
-        for text in ["nextval('s')", "NEXTVAL ('s') + 100", "setval('s', 5)", "oc.n < nextval('q')"] {
+        for text in ["rdb_signal_backend('k', 0, (7)::bigint)", "nextval('s')", "NEXTVAL ('s') + 100", "setval('s', 5)", "oc.n < nextval('q')"] {
             assert!(moves_a_sequence(text), "{text}");
         }
         for text in ["currval('s')", "'nextval(''s'')'", "nextval", "interval '1 day'", "gen_random_uuid()"] {
