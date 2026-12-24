@@ -352,6 +352,9 @@ All of these are off unless set.
 - **An `Execute` followed by a `Flush` is committed at the `Sync`**, so an error before that undoes it.
 - **`pg_notify` takes any expression** (`pg_notify('jobs', new.id::text)`), and a statement refused inside a trigger or function keeps its error code.
 - **Whoever creates a table owns it** when its name has a space or a column is called `temp`: such a table had no owner, and its creator was refused. For one made before, run `ALTER TABLE … OWNER TO …` as a superuser. `GRANT … ON ALL TABLES IN SCHEMA` leaves out the role table.
+- **A write that the log does not take is an error.** With the log's disk full, or for a row over 256 MiB, a row was written to its file and acknowledged without a log record, and a restart could remove it. A row over 256 MiB is now logged like any other. The largest row is 4 GiB less one byte, and one value in it at most 256 MiB, as before; the log needs as much free space as the row.
+- **A database opens again after a crash that follows `VACUUM FULL`.** A checkpoint running at the same time, or a restart that finished the `VACUUM FULL` from the log, could leave a note of the table's old length, and after a second crash the database refused to open (`its durable floor is …`).
+- **`VACUUM FULL` while a table's indexes are still being built after a start** no longer ends the server (`SIGBUS`). The same held for the index check that follows some starts.
 
 ### Updating a replicated shard
 
