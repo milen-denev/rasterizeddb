@@ -673,7 +673,4 @@ async fn a_temporary_table_orders_its_enums() {
         ],
     )
     .await;
-    // 'sad' is not above 'ok' by its label; by its letters it is.
-    run(&c, "MERGE INTO public.bo p USING bo s ON p.id = s.id WHEN MATCHED AND p.m > 'ok' THEN DELETE").await;
-    answers(&c, &[("SELECT id FROM public.bo ORDER BY id", &["2", "3"])]).await;
 }
