@@ -93,6 +93,10 @@ pub(super) fn told<'m>(sqlstate: &str, message: &'m str, called: bool) -> Told<'
     let plain = Told { message, detail: None, hint: None };
     let hint = |hint: String| Told { message, detail: None, hint: Some(hint) };
     match sqlstate {
+        "23505" => match held_key(message) {
+            Some((end, detail)) => Told { message: &message[..end], detail, hint: None },
+            None => plain,
+        },
         "2BP01" => match message.split_once(" because other objects depend on ") {
             Some((what, rest)) if what.starts_with("cannot drop collation ") || what == "cannot drop desired object(s)" => {
                 let Some((_, detail)) = rest.split_once(": ") else { return plain };
@@ -139,6 +143,68 @@ pub(super) fn told<'m>(sqlstate: &str, message: &'m str, called: bool) -> Told<'
         }
         _ => plain,
     }
+}
+
+/// A duplicate key's message as the engine words it, `… constraint "k" (row 1
+/// already holds it): a = 1, b = 'x'`: where PostgreSQL's ends, and its
+/// DETAIL, `Key (a, b)=(1, x) already exists.` No DETAIL where the engine
+/// names no value.
+fn held_key(message: &str) -> Option<(usize, Option<String>)> {
+    const LEAD: &str = "duplicate key value violates unique constraint \"";
+    let name = message.find(LEAD)? + LEAD.len();
+    let end = name + message[name..].find("\" (")? + 1;
+    let said = &message[end + 2..];
+    let (by, mut pairs) = said.split_once("holds it): ")?;
+    let known = matches!(by, "a row already " | "an earlier row of this statement ")
+        || by.strip_prefix("row ").and_then(|b| b.strip_suffix(" already ")).is_some_and(|id| id.bytes().all(|b| b.is_ascii_digit()));
+    if !known {
+        return None;
+    }
+    if let Some((head, id)) = pairs.rsplit_once("; the row being updated is ")
+        && id.bytes().all(|b| b.is_ascii_digit())
+    {
+        pairs = head;
+    }
+    let (mut columns, mut values) = (Vec::new(), Vec::new());
+    for pair in outside_quotes(pairs, ", ") {
+        let (column, value) = match outside_quotes(pair, " = ").as_slice() {
+            [.., value] if pair.len() > value.len() + 3 => (&pair[..pair.len() - value.len() - 3], *value),
+            _ => return Some((end, None)),
+        };
+        // (What a collation compares is not the value written.)
+        if crate::core::rql::collation::is_companion(column) {
+            return Some((end, None));
+        }
+        columns.push(column.to_string());
+        // As the value is printed, not as a literal is written.
+        let text = value.strip_suffix("::cidr").unwrap_or(value);
+        values.push(match text.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')) {
+            Some(text) => text.replace("''", "'"),
+            None => text.to_string(),
+        });
+    }
+    Some((end, Some(format!("Key ({})=({}) already exists.", columns.join(", "), values.join(", ")))))
+}
+
+/// `text` split at each `at` that is in no quotes and no brackets.
+fn outside_quotes<'t>(text: &'t str, at: &str) -> Vec<&'t str> {
+    let (mut parts, mut from, mut quote, mut depth) = (Vec::new(), 0, None, 0i32);
+    for (i, c) in text.char_indices() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '(' | '[') => depth += 1,
+            (None, ')' | ']') => depth -= 1,
+            (None, _) if depth == 0 && i >= from && text[i..].starts_with(at) => {
+                parts.push(&text[from..i]);
+                from = i + at.len();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&text[from..]);
+    parts
 }
 
 /// Whether `text` says something about functions rather than calling one.
@@ -458,6 +524,26 @@ mod tests {
         assert_eq!(name_at("SELECT \"ab\u{20ac}", 7).map(|(n, _)| n), Some("ab\u{20ac}".to_string()));
         assert_eq!(name_at("SELECT \"ab\" x", 7).map(|(n, _)| n), Some("ab".to_string()));
         assert_eq!(literal("SELECT 'ab'", "ab"), Some(7));
+    }
+
+    #[test]
+    fn a_duplicate_key_is_told_as_postgresql_tells_it() {
+        let lead = "duplicate key value violates unique constraint \"h_b_c_key\"";
+        for (rest, detail) in [
+            (" (row 1 already holds it): a = 1", Some("Key (a)=(1) already exists.")),
+            (" (a row already holds it): b = 'x', c = 1.50", Some("Key (b, c)=(x, 1.50) already exists.")),
+            (" (row 4 already holds it): a = 1; the row being updated is 7", Some("Key (a)=(1) already exists.")),
+            (" (row 4 already holds it): b = 'it''s, c = 2', c = 3", Some("Key (b, c)=(it's, c = 2, 3) already exists.")),
+            (" (row 4 already holds it): lower(b, 'x') = 'q'", Some("Key (lower(b, 'x'))=(q) already exists.")),
+            (" (an earlier row of this statement holds it): a = 1", Some("Key (a)=(1) already exists.")),
+        ] {
+            let message = format!("{lead}{rest}");
+            let told = told("23505", &message, true);
+            assert_eq!((told.message, told.detail.as_deref()), (lead, detail), "{message}");
+        }
+        // Another text is left whole.
+        assert_eq!(told("23505", "a function's own (row 1 already holds it): a = 1", true).detail, None);
+        assert_eq!(told("23505", lead, true).message, lead);
     }
 
     #[test]
