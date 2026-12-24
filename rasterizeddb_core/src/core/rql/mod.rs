@@ -125,6 +125,7 @@ pub mod expression_key;
 pub mod generated;
 pub mod lexer_alter;
 pub mod nullable;
+pub mod returning_rows;
 pub mod row_lock;
 /// What a single-table `SELECT` reads: one table, or a partitioned table's
 /// partitions under one snapshot.

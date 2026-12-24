@@ -1070,6 +1070,8 @@ async fn a_prepared_write_of_a_view_is_described() {
         ("INSERT INTO v (k, x) VALUES ($1, $2) RETURNING *", &[("k", DbType::I32), ("x", DbType::I64), ("loud", DbType::STRING)][..]),
         ("UPDATE v SET x = $1 WHERE k = $2 RETURNING x AS now, loud", &[("now", DbType::I64), ("loud", DbType::STRING)]),
         ("DELETE FROM v WHERE k = $1 RETURNING k", &[("k", DbType::I32)]),
+        ("UPDATE v SET x = $1 WHERE k = $2 RETURNING old.x AS was, new.k", &[("was", DbType::I64), ("k", DbType::I32)]),
+        ("DELETE FROM t WHERE id = $1 RETURNING WITH (OLD AS o, NEW AS n) o.a, n.b", &[("a", DbType::I64), ("b", DbType::STRING)]),
         ("INSERT INTO g (k) VALUES ($1) RETURNING n, k", &[("n", DbType::I64), ("k", DbType::I32)]),
     ] {
         let (fields, returns) = describe_query(&db, sql).await.unwrap().unwrap_or_else(|| panic!("{sql}: not described"));
@@ -1323,6 +1325,197 @@ async fn a_merge_into_a_view_leaves_a_row_as_a_merge_into_its_table_does() {
         ],
     )
     .await;
+}
+
+/// `RETURNING WITH (OLD AS o, NEW AS n)`, of tables, views and a MERGE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_rows_a_write_returns_go_by_other_names() {
+    check(
+        &[
+            "CREATE ROLE wr LOGIN PASSWORD 'pw'",
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT)",
+            "INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')",
+            "CREATE VIEW v AS SELECT id AS k, a AS x FROM t",
+            "CREATE TABLE u (k INT PRIMARY KEY, w INT)",
+            "INSERT INTO u VALUES (1, 100), (4, 400)",
+            "CREATE TABLE old (id INT PRIMARY KEY, a INT)",
+            "INSERT INTO old VALUES (1, 5)",
+            "CREATE VIEW i AS SELECT id AS k, a AS x FROM t",
+            "CREATE FUNCTION itf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE t SET a = new.x WHERE id = old.k; RETURN new; END $$",
+            "CREATE TRIGGER i INSTEAD OF UPDATE ON i FOR EACH ROW EXECUTE FUNCTION itf()",
+            "GRANT ALL ON t, v, u, old, i TO wr",
+        ],
+        &[
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "UPDATE t SET a = a + 1 WHERE id < 3 RETURNING WITH (OLD AS o, NEW AS n) id, o.a, n.a, n.a - o.a AS more",
+                "1|10|11|1; 2|20|21|1; UPDATE 2",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE t SET a = a + 1 WHERE id = 1 RETURNING WITH (old AS o) o.a AS was, new.a AS now", "10|11; UPDATE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "UPDATE t SET a = a + 1 WHERE id = 1 RETURNING WITH (NEW AS n, OLD AS \"O x\") \"O x\".a AS was, n.a AS now, n.b || 'o.a' AS s",
+                "10|11|xo.a; UPDATE 1",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE t SET a = a + 1 WHERE id = 1 RETURNING WITH (OLD AS o) o.*", "1|10|x; UPDATE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "INSERT INTO t VALUES (7, 70, 'q') RETURNING WITH (OLD AS o, NEW AS n) o.id, n.id", "NULL|7; INSERT 0 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "INSERT INTO t VALUES (1, 70, 'q') ON CONFLICT (id) DO UPDATE SET a = excluded.a RETURNING WITH (OLD AS o, NEW AS n) o.a AS was, n.a AS now",
+                "10|70; INSERT 0 1",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "DELETE FROM t WHERE id = 2 RETURNING WITH (OLD AS o, NEW AS n) o.a, n.a", "20|NULL; DELETE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "UPDATE t SET a = w FROM u WHERE k = id RETURNING WITH (OLD AS o, NEW AS n) o.a AS was, n.a AS now, u.w",
+                "10|100|100; UPDATE 1",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "MERGE INTO t USING u ON k = id WHEN MATCHED THEN UPDATE SET a = w WHEN NOT MATCHED THEN INSERT VALUES (k, w, 'm') RETURNING WITH (OLD AS o, NEW AS n) merge_action(), o.a AS was, n.a AS now",
+                "INSERT|NULL|400; UPDATE|10|100; MERGE 2",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE v SET x = 5 WHERE k = 1 RETURNING WITH (OLD AS o, NEW AS n) k, o.x AS was, n.x AS now", "1|10|5; UPDATE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE v SET x = 5 WHERE k = 1 RETURNING old.x AS was, new.x AS now", "10|5; UPDATE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "DELETE FROM v WHERE k = 1 RETURNING WITH (OLD AS o) o.*", "1|10; DELETE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "WITH q AS (UPDATE t SET a = 1 WHERE id = 1 RETURNING WITH (OLD AS o) o.a AS was) SELECT * FROM q", "10; SELECT 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE t SET a = 5 WHERE id = 1 RETURNING WITH (OLD AS o) old.a", "42P01 missing FROM-clause entry for table \"old\""),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "UPDATE t SET a = 5 WHERE id = 1 RETURNING WITH (OLD AS o, OLD AS p) o.a",
+                "42601 OLD cannot be specified multiple times",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "UPDATE t SET a = 5 WHERE id = 1 RETURNING WITH (OLD AS o, NEW AS o) o.a",
+                "42712 table name \"o\" specified more than once",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE t SET a = 5 WHERE id = 1 RETURNING WITH (OLD AS t) t.a", "42712 table name \"t\" specified more than once"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE t SET a = 5 WHERE id = 1 RETURNING WITH (OLD o) o.a", "42601 syntax error at or near \"o\""),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE t SET a = 5 WHERE id = 1 RETURNING WITH (OLD AS o) o", "(1,10,x); UPDATE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "UPDATE old SET a = 6 RETURNING WITH (OLD AS o) o.a AS was, old.a AS now",
+                "0A000 the name \"o\" of a RETURNING list is not supported beside a relation called \"o\" or \"old\"",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE old SET a = 6 RETURNING old.a", "6; UPDATE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "UPDATE t SET a = a + 1 WHERE id = 1 RETURNING WITH (OLD AS o) (SELECT o.a + 1) AS s, (SELECT w FROM u WHERE k = o.id) AS w",
+                "11|100; UPDATE 1",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "UPDATE t SET a = a + 1 WHERE id = 1 RETURNING WITH (OLD AS o) (SELECT o.w FROM u o LIMIT 1) AS s",
+                "0A000 the name \"o\" of a RETURNING list is not supported beside a relation called \"o\" or \"old\"",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "DELETE FROM t WHERE id = 2 RETURNING WITH (OLD AS o, NEW AS n)", "42601 syntax error at or near \";\""),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE v SET x = 5 WHERE k = 1 RETURNING v", "(1,5); UPDATE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE v AS w SET x = 5 WHERE k = 1 RETURNING w, to_jsonb(w)", "(1,5)|{\"k\": 1, \"x\": 5}; UPDATE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "DELETE FROM v WHERE k = 1 RETURNING old, new", "(1,10)|NULL; DELETE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "INSERT INTO v VALUES (9, 90) RETURNING to_jsonb(v), old, new", "{\"k\": 9, \"x\": 90}|NULL|(9,90); INSERT 0 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE t SET a = 11 WHERE id = 1 RETURNING old, new, t", "(1,10,x)|(1,11,x)|(1,11,x); UPDATE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "INSERT INTO t VALUES (8, 80, 'r') RETURNING old IS NULL AS was, new", "t|(8,80,r); INSERT 0 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE i SET x = 7 WHERE k = 1 RETURNING i, old.x AS was", "(1,7)|10; UPDATE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "WITH q AS (UPDATE v SET x = 5 WHERE k = 1 RETURNING v AS r) SELECT r FROM q", "(1,5); SELECT 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+        ],
+    )
+    .await;
+}
+
+/// PostgreSQL has no `WHERE CURRENT OF` on a view, whatever the cursor reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_is_not_written_where_a_cursor_is() {
+    let refused = "0A000 WHERE CURRENT OF on a view is not implemented";
+    for (cursor, sql) in [
+        ("SELECT * FROM t", "UPDATE v SET x = 5 WHERE CURRENT OF c"),
+        ("SELECT * FROM v", "UPDATE v SET x = 5 WHERE CURRENT OF c RETURNING k"),
+        ("SELECT * FROM v", "DELETE FROM v WHERE CURRENT OF c"),
+        ("SELECT * FROM t", "UPDATE iv SET x = 7 WHERE CURRENT OF c"),
+    ] {
+        check(
+            &[
+                "CREATE TABLE t (id INT PRIMARY KEY, a INT)",
+                "INSERT INTO t VALUES (1, 10), (2, 20)",
+                "CREATE VIEW v AS SELECT id AS k, a AS x FROM t",
+                "CREATE VIEW iv AS SELECT id AS k, a AS x FROM t",
+                "CREATE FUNCTION itf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN new; END'",
+                "CREATE TRIGGER i INSTEAD OF UPDATE ON iv FOR EACH ROW EXECUTE FUNCTION itf()",
+            ],
+            &[
+                ("", "BEGIN", "BEGIN"),
+                ("", &format!("DECLARE c CURSOR FOR {cursor}"), "DECLARE CURSOR"),
+                ("", sql, refused),
+                ("", "ROLLBACK", "ROLLBACK"),
+                ("", "SELECT id, a FROM t ORDER BY id", "1|10; 2|20; SELECT 2"),
+            ],
+        )
+        .await;
+    }
 }
 
 /// What PostgreSQL does and this engine refuses, each leaving its rows as

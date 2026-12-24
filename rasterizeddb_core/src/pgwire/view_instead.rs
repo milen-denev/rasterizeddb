@@ -406,7 +406,7 @@ async fn write_rows(
         let condition = find_keyword(head, "WHERE", 0).map(|at| &head[at..]).unwrap_or_default();
         let words: Vec<&str> = condition.split_whitespace().skip(1).take(2).collect();
         if matches!(words.as_slice(), [a, b] if a.eq_ignore_ascii_case("CURRENT") && b.eq_ignore_ascii_case("OF")) {
-            return Ok(Err(("0A000".into(), format!("WHERE CURRENT OF is not supported for view \"{view}\""))));
+            return Ok(Err(("0A000".into(), "WHERE CURRENT OF on a view is not implemented".into())));
         }
         if let Some((code, message)) = Box::pin(privilege_statements::view_read_refusal(database, state, &def)).await {
             return Ok(Err((code.to_string(), message)));

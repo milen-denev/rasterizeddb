@@ -258,10 +258,21 @@ async fn layer(database: &Arc<Database>, text: &str, tx: Option<TxId>) -> Result
 /// `text` as a write of what the layer's view reads.
 async fn target_text(database: &Arc<Database>, text: &str, layer: &Layer, reads: Option<bool>, tx: Option<TxId>) -> Result<view_targets::Written, Refusal> {
     let known = Known::of(database, &[text, &layer.query], None, tx).await?;
+    let columns = |name: &str| known.columns(name);
+    let whole = crate::core::rql::whole_rows::rewrite(text, &columns);
+    let text = whole.as_deref().unwrap_or(text);
     let base = known.names(&layer.target.relation).unwrap_or_default();
     let defaults: Vec<(String, String)> =
         layer.view.settings.defaults.iter().map(|(column, value)| (privilege_statements::stored_name(column), value.clone())).collect();
     view_targets::rewrite(text, &layer.view.name, &layer.target, &base, &defaults, reads, &|name| known.columns(name))
+}
+
+/// `text` with each row of a view it names whole (`RETURNING v`) as a record of
+/// the view's columns.
+async fn whole_rows_of(database: &Arc<Database>, text: &str, tx: Option<TxId>) -> Result<Option<String>, Refusal> {
+    let known = Known::of(database, &[text], None, tx).await?;
+    let columns = |name: &str| known.columns(name);
+    Ok(crate::core::rql::whole_rows::rewrite(text, &columns))
 }
 
 /// `text` with another name for each of its `WITH` items that would be read
@@ -347,6 +358,9 @@ async fn through_views(
             Found::Through(layer) => *layer,
             Found::Instead(verb, name) => {
                 inside |= view_targets::written_at(&text, &name).is_some_and(|(_, inside)| inside);
+                if let Some(rows) = whole_rows_of(database, &text, tx).await? {
+                    text = rows;
+                }
                 instead = Some((verb, name));
                 break;
             }
@@ -585,6 +599,8 @@ pub(super) async fn returned(database: &Arc<Database>, stmt: &str) -> Option<Str
         return None;
     }
     let Some(Found::Instead(verb, view)) = layer(database, stmt, None).await.ok()? else { return None };
+    let rows = whole_rows_of(database, stmt, None).await.ok()?;
+    let stmt = rows.as_deref().unwrap_or(stmt);
     trigger_exec::view_instead::described(database, stmt, verb, &view).await
 }
 

@@ -1516,6 +1516,16 @@ pub(crate) fn write_part(stmt: &str, relation: &str) -> Option<Option<usize>> {
     write_place(&toks, &cte_items(&toks), at).map(|place| place.part)
 }
 
+/// Which write of `stmt` names its target at the byte `at`, as [`write_part`]
+/// has it, and the table.
+pub(crate) fn write_at(stmt: &str, at: usize) -> Option<(Option<usize>, String)> {
+    use crate::core::rql::lock_set::{cte_items, relation_references, tokens_spanned};
+    let written = relation_references(stmt).into_iter().find(|r| r.is_written() && r.span.start == at)?;
+    let (toks, spans) = tokens_spanned(stmt);
+    let place = write_place(&toks, &cte_items(&toks), token_at(&spans, at)?)?;
+    Some((place.part, written.name))
+}
+
 /// The write `part` of `stmt`, and the table it writes.
 pub(crate) fn write_of(stmt: &str, part: Option<usize>) -> Option<(&str, String)> {
     use crate::core::rql::lock_set::{cte_items, relation_references, tokens_spanned};

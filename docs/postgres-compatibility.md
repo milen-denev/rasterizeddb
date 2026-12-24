@@ -809,6 +809,11 @@ or function that returns rows.
   write of any view, one that is not updatable by itself too. A row they
   return `NULL` for is not counted, and `RETURNING` gives the row they
   returned. `COPY v FROM` needs an `INSTEAD OF INSERT` trigger.
+- `RETURNING` may name the row as it was and as it is, `old.x` and `new.x`, or by
+  names given with `RETURNING WITH (OLD AS o, NEW AS n)`, and a row whole
+  (`RETURNING v`, `RETURNING old`), as for a table. A given name may not also be
+  the name of a relation in the list, nor may a relation be called `old` or
+  `new` beside it (0A000).
 - `information_schema.views`, `information_schema.columns`,
   `pg_relation_is_updatable` and `pg_column_is_updatable` tell what can be
   written.
@@ -816,10 +821,10 @@ or function that returns rows.
 Refused (0A000) where PostgreSQL does it: in a `WITH`, or beside another write
 of the same statement, a write that a view's triggers do, and one through a view
 with a check option or to a table with row-level security when the statement
-writes a partitioned table; `WHERE CURRENT OF` on a view;
-`RETURNING WITH (OLD AS …)`; the view's row named whole (`RETURNING v`); and a
+writes a partitioned table; and a
 `MERGE` into a view when the table has both triggers and policies for the
-view's owner, and one of them leaves a row unwritten. A violated check option is told without the row's values. In an
+view's owner, and one of them leaves a row unwritten. (`WHERE CURRENT OF` on a
+view is refused by PostgreSQL as well.) A violated check option is told without the row's values. In an
 `INSTEAD OF` trigger `NEW` has the values as they were written, not yet rounded
 or cut to a length the view's column declares. Version 1.2.9 opens a database
 with such views, reads them as before, refuses writes of them and does not fire

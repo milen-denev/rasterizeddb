@@ -958,7 +958,7 @@ pub(crate) fn rewrite(
     if verb != Verb::Insert {
         let condition = r.find(end_of_target, body_end, &["WHERE"]);
         if condition.is_some_and(|w| r.is(w + 1, "CURRENT") && r.is(w + 2, "OF")) {
-            return Err(("0A000", format!("WHERE CURRENT OF is not supported for view \"{view}\"")));
+            return Err(("0A000", "WHERE CURRENT OF on a view is not implemented".to_string()));
         }
         if let Some(own) = &target.condition {
             let own = own.written(write.qualifier.as_deref());
