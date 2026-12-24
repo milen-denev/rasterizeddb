@@ -38,6 +38,7 @@ use crate::pg_params::{BoundParam, inline_params};
 mod param_infer;
 mod view_statements;
 mod sequence_statements;
+mod serial_columns;
 mod column_origins;
 mod type_resolver;
 mod error_position;
@@ -14297,22 +14298,19 @@ where
             stmt = &without_dropped;
         }
     }
-    // `ALTER TABLE t ADD COLUMN c SERIAL`: its sequence, then the column
-    // defaulting to it (`lexer_alter::serial_add_column`). Both as the
-    // block's own DDL, so a ROLLBACK takes them back together.
-    if let Some((sequence, alter)) = crate::core::rql::lexer_alter::serial_add_column(stmt) {
-        for sql in [sequence.as_str(), alter.as_str()] {
-            if let Err(message) = Box::pin(view_statements::run_internal_ddl(database, state, sql)).await? {
-                let code = sqlstate_for(&message);
-                return fail_statement(state, stream, code, &message).await;
-            }
-        }
-        return send_command_complete(stream, "ALTER TABLE").await;
+    // `ALTER TABLE t ADD COLUMN c SERIAL`, or `… GENERATED … AS IDENTITY`:
+    // the rows there are numbered (`serial_columns`).
+    if let Some(added) = serial_columns::parse(stmt) {
+        return Box::pin(serial_columns::handle(database, state, stream, stmt, added)).await;
     }
     // `ADD CONSTRAINT c PRIMARY KEY USING INDEX i` (n8n, pg_dump): the
     // constraint over the unique index's columns, the index it supersedes
     // dropped first, both as the block's own DDL.
     if let Some((table, others, constraints)) = crate::core::rql::lexer_alter::using_index_constraint(stmt) {
+        // Asked of the statement as written: what it is made of is the engine's.
+        if let Some((code, message)) = privilege_statements::check(database, state, stmt).await {
+            return fail_statement(state, stream, code, &message).await;
+        }
         if database.schema_view(&table).is_some_and(|view| view.schema().special.is_column_only()) {
             let message = format!("\"{table}\" is a column-only table, which takes no key USING INDEX: name the columns of the key, ADD {} (…)", constraints[0].1);
             return fail_statement(state, stream, "0A000", &message).await;

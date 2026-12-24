@@ -11,7 +11,7 @@ fn read_only(state: &SessionState) -> bool {
 }
 
 /// Whether `name` is taken by a relation of any kind.
-async fn relation_taken(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> bool {
+pub(super) async fn relation_taken(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> bool {
     database.has_table(name)
         || matches!(crate::core::rql::views::lookup(database, name, tx).await, Ok(Some(_)))
         || matches!(sequence_catalog::load(database, Some(&[name.to_string()]), tx).await, Ok(v) if !v.is_empty())
