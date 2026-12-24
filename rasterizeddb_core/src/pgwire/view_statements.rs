@@ -125,8 +125,12 @@ pub(super) async fn open_own_block(database: &Arc<Database>, state: &mut Session
 /// `ROLLBACK` takes it back. Run as a plain internal statement, a
 /// materialized view's table, a temporary table or a rename survived the
 /// block's ROLLBACK.
-pub(super) async fn run_internal_ddl(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> io::Result<Result<String, String>> {
-    run_ddl_held(database, state, sql, false).await
+pub(super) fn run_internal_ddl(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    sql: &str,
+) -> super::OnTheHeap<impl std::future::Future<Output = io::Result<Result<String, String>>>> {
+    Box::pin(run_ddl_held(database, state, sql, false))
 }
 
 /// [`run_internal_ddl`] for DDL that carries a query a client wrote (a
@@ -253,7 +257,20 @@ async fn relation_exists(database: &Arc<Database>, name: &str, tx: Option<TxId>)
 /// The view statements: `CREATE [OR REPLACE] [MATERIALIZED] VIEW`, `DROP
 /// [MATERIALIZED] VIEW`, `REFRESH MATERIALIZED VIEW`, `ALTER … VIEW …
 /// RENAME TO`.
-pub(super) async fn handle_view_statement<S>(
+pub(super) fn handle_view_statement<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    parsed: Result<ViewStatement, views::Refusal>,
+) -> super::OnTheHeap<impl std::future::Future<Output = io::Result<()>>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    Box::pin(run_view_statement(database, state, stream, parsed))
+}
+
+/// [`handle_view_statement`]'s work.
+async fn run_view_statement<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
     stream: &mut S,
