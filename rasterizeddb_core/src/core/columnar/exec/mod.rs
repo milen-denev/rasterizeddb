@@ -669,6 +669,8 @@ fn fields_of(
     let shredded = |name: &str| schema.json_columns.iter().any(|j| !j.is_deleted && j.column.eq_ignore_ascii_case(name));
     let mut fields = Vec::new();
     let mut read: Vec<(SchemaField, Class)> = Vec::new();
+    // (Asked once: a table of many columns would be walked for each.)
+    let folding = !plain && crate::core::rql::collation::any(&schema.fields);
     for (f, class) in &all_fields {
         // `timestamp` and `timestamptz` are stored alike and shown apart.
         // And a `character(n)` is stored as text and compared, and shown,
@@ -683,7 +685,7 @@ fn fields_of(
             _ => f.db_type.clone(),
         };
         let scale = f.scale.unwrap_or(crate::core::value_codec::DECIMAL_SCALE);
-        let folded = !plain && !crate::core::rql::collation::of(&f.name, &schema.fields).is_binary();
+        let folded = folding && !crate::core::rql::collation::of(&f.name, &schema.fields).is_binary();
         let ty = ty_of(&db).filter(|_| !folded && !shredded(&f.name)).map(|ty| match (ty, class) {
             (Ty::Dec(_), Class::Int { .. }) if scale <= DEC_SCALE => Ty::Dec(scale as u8),
             // A plain read passes each value's cell through, past 38 digits
