@@ -827,19 +827,17 @@ pub(crate) fn computed_input_field(
     // `array_agg(n)` is an array of its argument's type, so an element
     // of it is one: `(array_agg(n ORDER BY ts DESC))[1]` over a bigint
     // was described (and sent) as text, and a driver reading an integer
-    // refused the column.
-    if matches!(func, AggFunc::ArrayAgg)
+    // refused the column. An array that is picked from others (`max(a)`)
+    // is one of its argument's elements.
+    let picked = matches!(func, AggFunc::Min | AggFunc::Max | AggFunc::AnyValue | AggFunc::Mode | AggFunc::PercentileDisc);
+    if (matches!(func, AggFunc::ArrayAgg) || picked && ty == DbType::ARRAY)
         && let DbType::ARRAYOF(code) = collected_array_type(arg, arg_expr)
     {
         synth_field.set_text_typmod(crate::core::rql::type_modifier::element_typmod(code, None));
     }
     // MIN and MAX of a `timestamp` (without time zone) column are one
     // too, so `max(a)::text` has no offset (`expr::yields_timestamp`).
-    if matches!(
-        func,
-        AggFunc::Min | AggFunc::Max
-    ) && ty == DbType::DATETIME
-    {
+    if picked && ty == DbType::DATETIME {
         synth_field.without_time_zone = match arg_expr {
             Some(computed) => crate::core::rql::expr::yields_timestamp(&computed.expr),
             None => arg.is_some_and(|f| f.without_time_zone),
