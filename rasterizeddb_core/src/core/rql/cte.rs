@@ -3013,6 +3013,11 @@ async fn materialize_inner(
     if let Some(text) = using_over_built(&rewritten, database)? {
         rewritten = text;
     }
+    // `k IN (SELECT … WHERE b.id = a.id)` over a join of what was built: whose
+    // column `k` is can be told now, and what places the subquery needs it.
+    if let Some(text) = crate::core::rql::outer_columns::qualify_columns_in(database, &rewritten) {
+        rewritten = text;
+    }
 
     Ok(Some(Materialized {
         rewritten,

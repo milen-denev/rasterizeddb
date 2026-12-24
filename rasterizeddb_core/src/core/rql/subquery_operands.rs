@@ -184,12 +184,19 @@ fn own_name(body: &str, name: &str) -> Option<String> {
     // it has another.
     let mut out = String::with_capacity(replaced.len() + 16);
     let mut copied = 0usize;
+    let mut relation_end: Option<usize> = None;
     for (at, _) in replaced.match_indices(&own) {
         let end = at + own.len();
         let after = &replaced[end..];
         if after.starts_with('.') {
             continue;
         }
+        // The alias this gave it before: a statement comes here again once a
+        // part of it is written otherwise.
+        if relation_end.is_some_and(|last| replaced[last..at].trim().eq_ignore_ascii_case("AS")) {
+            continue;
+        }
+        relation_end = Some(end);
         out.push_str(&replaced[copied..at]);
         out.push_str(name);
         let next = after.trim_start();
@@ -204,7 +211,7 @@ fn own_name(body: &str, name: &str) -> Option<String> {
         copied = end;
     }
     out.push_str(&replaced[copied..]);
-    Some(out)
+    (out != body).then_some(out)
 }
 
 /// `position(x IN (SELECT …))` as `strpos((SELECT …), x)`: its `IN` was read
@@ -599,6 +606,8 @@ mod tests {
                  (SELECT __own_t.k FROM t AS __own_t WHERE __own_t.id > 1))"
             )
         );
+        // Once: the rest of a statement may be rewritten after it.
+        assert_eq!(rewrite("SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM t AS __own_t WHERE __own_t.id = t.id)"), None);
         // Its own all through, or the outer one's.
         assert_eq!(rewrite("SELECT t.id FROM t WHERE t.k IN (SELECT t.k FROM t WHERE t.id = 2)"), None);
         assert_eq!(rewrite("SELECT t.id FROM t WHERE t.k IN (SELECT b.k FROM b WHERE b.id = t.id)"), None);

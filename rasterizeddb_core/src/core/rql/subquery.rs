@@ -1210,7 +1210,9 @@ pub fn exists_to_in_pinned(
     // `FROM` becomes the rewritten subquery's `FROM`, and the join path runs it
     // like any other. Only the *set of inner names* had to grow — the rewrite
     // itself never depended on there being exactly one relation.
-    let joined = relation_text.to_ascii_uppercase().contains(" JOIN ");
+    // (`FROM a, b` joins too.)
+    let joined = crate::core::rql::join::find_keyword(relation_text, "JOIN", 0).is_some()
+        || crate::core::sql_scan::split_top_level(relation_text, b',').len() > 1;
     let inner = inner_names(relation_text);
     if inner.is_empty() {
         return Err("EXISTS names no relation".to_string());
@@ -3250,6 +3252,17 @@ mod tests {
         assert!(rewritten.contains(r#"SELECT "d0"."tagsid" FROM"#), "{rewritten}");
         assert!(rewritten.contains(r#"WHERE "d0"."tagsid" IS NOT NULL"#), "{rewritten}");
         assert!(!rewritten.contains(r#"d0"."tagsid IS"#), "{rewritten}");
+    }
+
+    /// So does one of a list, `FROM a, b`, or of a join over several lines.
+    #[test]
+    fn an_inner_key_of_several_relations_is_kept_whole() {
+        for from in ["a, b", "a JOIN b ON true", "a\nJOIN\nb ON true"] {
+            let sql = format!("SELECT id FROM o WHERE EXISTS (SELECT 1 FROM {from} WHERE b.id = o.id)");
+            let (clause, _) = strip_exists_tail(&find_exists(&sql).unwrap()).unwrap();
+            let rewritten = exists_to_in(&clause, &["o".to_string()]).unwrap();
+            assert_eq!(rewritten, format!("o.id IN (SELECT b.id FROM {from} WHERE b.id IS NOT NULL)"));
+        }
     }
 
     #[test]
