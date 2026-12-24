@@ -2101,6 +2101,7 @@ fn call_text_of(
     let body = substitute(&body, routine, args)?;
     if in_from {
         let body = under_declared_names(routine, body, args)?;
+        let body = from.value.as_ref().and_then(|name| value_named(&body, name)).unwrap_or(body);
         // Aliased by the statement (`f(1) AS x`), or by its own name.
         return Ok(if alias.is_empty() {
             format!("({body})")
@@ -2156,6 +2157,31 @@ fn under_declared_names(routine: &Routine, body: String, args: &[String]) -> Res
     Ok(format!("SELECT {names} FROM ({body}) AS __rows({names})"))
 }
 
+/// `body`, the query of a function that returns single values, with its column
+/// called `name`: the function's alias, or its own name. Under the query's own
+/// name, `SELECT g FROM f(1) g` was a row and not the value. `None` where the
+/// query reads its column's own name further on, or is no plain `SELECT`.
+fn value_named(body: &str, name: &str) -> Option<String> {
+    use crate::core::rql::join::{find_keyword, pg_column_name};
+    if !crate::core::sql_scan::starts_with_keyword(body, "SELECT") {
+        return None;
+    }
+    let end = ["FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT"]
+        .iter()
+        .filter_map(|word| find_keyword(body, word, 0))
+        .min()
+        .unwrap_or(body.len());
+    let items = super::outer_columns::select_items(&body["SELECT".len()..end])?;
+    let [(own, expression)] = items.as_slice() else { return None };
+    if pg_column_name(expression) != *own && crate::core::sql_scan::contains_ignore_ascii_case(&body[end..], own.as_bytes()) {
+        return None;
+    }
+    let (before, after) = ("SELECT * FROM (", ") AS __rows");
+    let listed = format!("{before}{body}{after}({})", crate::core::rql::views::quote_ident(name));
+    let named = crate::core::sql_scan::derived_column_lists(&listed)?;
+    Some(named.strip_prefix(before)?.strip_suffix(after)?.to_string())
+}
+
 /// What a call in a `FROM` list is written with, beyond the call: the name
 /// its rows go by (the alias written after it, or the function's), and the
 /// columns of the table a `RETURNS SETOF <table>` function answers rows of.
@@ -2163,6 +2189,8 @@ fn under_declared_names(routine: &Routine, body: String, args: &[String]) -> Res
 #[derive(Default)]
 pub(super) struct FromCall {
     name: String,
+    /// The name of the one column of a function that returns single values.
+    value: Option<String>,
     table_columns: Option<Vec<(String, String)>>,
 }
 
@@ -2544,6 +2572,13 @@ async fn inline_calls_of(
                     }
                     if let Some(list) = &list {
                         written.table_columns = Some(list.columns.clone());
+                    }
+                    let name = if unnamed { call.name.clone() } else { alias_after(&text, call.span.end) };
+                    if !name.is_empty()
+                        && let Some(rows) = rows_of(database, routine, Some(name))?
+                        && matches!(rows.shape, RowsShape::Values | RowsShape::Value)
+                    {
+                        written.value = rows.columns.into_iter().next().map(|(name, _)| name);
                     }
                     let relation = call_text_of(routine, placed.body, &placed.args, true, alias, &written)?;
                     // A function in a FROM list sees the items before it, and

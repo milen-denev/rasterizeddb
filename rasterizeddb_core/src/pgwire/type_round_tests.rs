@@ -1455,6 +1455,22 @@ async fn a_body_is_run_for_each_row_beside_it() {
     .await;
 }
 
+/// The column of a function that returns single values has the name the call
+/// goes by. It had its query's: `g` was a row, `(x)`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_value_a_function_returns_goes_by_its_alias() {
+    answers(SETS, &[
+        ("SELECT g FROM sqs(1) g", "x / y"),
+        ("SELECT g.g, 1 FROM sqs(1) AS g", "x|1 / y|1"),
+        ("SELECT sqs FROM sqs(1)", "x / y"),
+        ("SELECT g, h FROM sqs(1) g, sqs(3) h", "x|z / y|z"),
+        ("SELECT st.id, g FROM st, sqs(st.id) g ORDER BY 1, 2", "1|x / 1|y / 3|z"),
+        ("SELECT upper(g) FROM sqs(1) g WHERE g > 'x'", "Y"),
+        ("SELECT g.a FROM sqs(1) AS g(a)", "x / y"),
+    ])
+    .await;
+}
+
 /// `RETURNS SETOF record` and the list after the call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_record_has_the_columns_its_definition_list_says() {
