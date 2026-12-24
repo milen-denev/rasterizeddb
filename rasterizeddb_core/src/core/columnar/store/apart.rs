@@ -243,12 +243,17 @@ pub(crate) async fn leave_behind<S: StorageIO>(table: &Table<S>, tx: u64, before
 /// [`leave_behind`] of the groups alone. (A group whose rows are marked one
 /// by one is there `now` too, with none left: the change drops it, or
 /// [`emptied`] tells of it.)
+///
+/// What hides a group from the block already stays: this may be undone to a
+/// savepoint, and that is not.
 pub(crate) async fn hide_gone<S: StorageIO>(table: &Table<S>, tx: u64, now: &Visibility) -> io::Result<()> {
+    let horizon = table.version_horizon();
     let mut state = table.columnar_changes.state.lock().await;
     state.load(table).await?;
     let hidden: Vec<(u64, Apart)> = state
         .live()
         .iter()
+        .filter(|g| state.apart.get(&g.addr).is_none_or(|a| !horizon.in_progress(a.by) || !now.visible(false, a.by, NO_TX)))
         .filter_map(|g| {
             let after = emptied(now, g, state.marks.get(&g.addr))?;
             Some((g.addr, Apart { by: tx, after, created: g.created_tx }))
