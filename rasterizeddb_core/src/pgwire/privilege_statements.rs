@@ -1284,7 +1284,7 @@ async fn check_reading(
         }
         return None;
     }
-    let locking = locking_read(stmt);
+    let locked = if locking_read(stmt) { crate::core::rql::lock_set::locked_starts(stmt) } else { Vec::new() };
     for r in crate::core::rql::lock_set::relation_references(stmt) {
         if r.name.starts_with("__") || !relation_exists(database, &r.name, tx).await {
             continue;
@@ -1292,7 +1292,7 @@ async fn check_reading(
         // What this reference does, from the keyword written before it, so
         // a data-modifying CTE (`WITH d AS (DELETE FROM t …) SELECT …`)
         // needs DELETE on t, not SELECT (roles plan R1).
-        let privilege = if r.mode == crate::core::mvcc::table_locks::TableMode::AccessShare {
+        let privilege = if !r.is_written() {
             "SELECT"
         } else {
             written_as(stmt, r.span.start).unwrap_or(write)
@@ -1305,7 +1305,7 @@ async fn check_reading(
         // one column is enough.
         if privilege == "SELECT"
             && !merged
-            && locking
+            && locked.contains(&r.span.start)
             && !privileges::allows(&rows, me, &r.name, "UPDATE")
             && privileges::granted_columns(&rows, me, &r.name, "UPDATE").is_empty()
         {

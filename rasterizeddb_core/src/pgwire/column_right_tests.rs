@@ -429,3 +429,37 @@ async fn a_merge_reads_the_target_columns_it_names() {
     let rows = q(&db, &mut s, "SELECT string_agg(id || ':' || a, ',' ORDER BY id) FROM mt").await.unwrap();
     assert_eq!(rows, vec![vec![Some("1:10,2:2,3:30".to_string())]]);
 }
+
+/// A row lock asks UPDATE of the tables whose rows it locks, and of no other
+/// the statement reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_lock_asks_for_what_it_locks() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["r1"]).await;
+    for sql in [
+        "CREATE TABLE la (id int primary key, v int)",
+        "CREATE TABLE lb (id int primary key, v int)",
+        "CREATE TABLE lc (id int)",
+        "INSERT INTO la VALUES (1, 1), (2, 2)",
+        "INSERT INTO lb VALUES (1, 1)",
+        "GRANT SELECT ON la, lb TO r1",
+        "GRANT UPDATE (v) ON la TO r1",
+        "GRANT INSERT ON lc TO r1",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("r1"));
+    let cases = [
+        ("SELECT la.id FROM la, lb WHERE la.id = lb.id FOR UPDATE OF la", false),
+        ("SELECT id FROM la WHERE id IN (SELECT id FROM lb) FOR UPDATE", false),
+        ("SELECT id, (SELECT max(v) FROM lb) FROM la FOR UPDATE", false),
+        ("SELECT id FROM la WHERE EXISTS (SELECT 1 FROM lb WHERE lb.id = la.id) FOR SHARE", false),
+        ("INSERT INTO lc SELECT id FROM la FOR UPDATE", false),
+        ("SELECT la.id FROM la, lb WHERE la.id = lb.id FOR UPDATE", true),
+        ("SELECT la.id FROM la, lb WHERE la.id = lb.id FOR UPDATE OF la FOR SHARE OF lb", true),
+        ("SELECT q.id FROM (SELECT id FROM lb) q FOR UPDATE", true),
+        ("INSERT INTO lc SELECT id FROM lb FOR UPDATE", true),
+    ];
+    all(&db, &mut s, "", &cases).await;
+}
