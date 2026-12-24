@@ -183,6 +183,9 @@ fn group_close(bytes: &[u8], open: usize) -> Option<usize> {
     None
 }
 
+/// A scalar subquery that gave a second row, in PostgreSQL's words (21000).
+pub const MORE_THAN_ONE_ROW: &str = "more than one row returned by a subquery used as an expression";
+
 /// A parenthesised `SELECT` standing where a value is expected, in the select
 /// list.
 ///
@@ -905,10 +908,7 @@ pub fn rows_to_scalar(rows: &[Row], document: bool, exact_text: bool, zoned: Opt
                 )
             })
         }
-        n => Err(format!(
-            "a subquery used as a value returned {} rows, but must return at most one",
-            n
-        )),
+        _ => Err(MORE_THAN_ONE_ROW.to_string()),
     }
 }
 

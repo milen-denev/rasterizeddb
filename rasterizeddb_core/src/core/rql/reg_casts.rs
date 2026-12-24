@@ -1208,7 +1208,10 @@ fn rewrite_literals(
                 (false, false) => "0".to_string(),
             }
         } else if kind.starts_with("regproc") {
-            let cast_on = next.strip_prefix("::").map(str::trim_start).is_some_and(|t| crate::core::sql_scan::starts_with_keyword(t, "oid"));
+            // (An earlier pass writes `oid` as `bigint`.)
+            let cast_on = next.strip_prefix("::").map(str::trim_start).is_some_and(|t| {
+                ["oid", "int8", "bigint", "int4", "integer", "int"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(t, w))
+            });
             let wants_oid = cast_on || compared_with_an_oid(sql, span_start, end);
             // No function, which is oid 0 and prints as `-`.
             let none = matches!(text.trim(), "-" | "0");
@@ -1863,6 +1866,7 @@ mod tests {
         // Functions: the name, 42883 for none, the oid beside an oid.
         assert_eq!(ok("SELECT 'add_vat'::regproc"), "SELECT 'add_vat' AS regproc");
         assert_eq!(ok("SELECT 1 WHERE typinput = 'array_in'::regproc"), "SELECT 1 WHERE typinput = 'array_in'");
+        assert_eq!(ok("SELECT ('add_vat'::regproc::bigint)::text"), "SELECT (__pg_reg_routine_oid('add_vat')::bigint)::text");
         assert_eq!(ok("SELECT 1 WHERE p.oid = 'add_vat'::regproc"), "SELECT 1 WHERE p.oid = __pg_reg_routine_oid('add_vat')");
         assert_eq!(run("SELECT 'nosuch'::regproc").unwrap_err().0, "42883");
         // No function, which was refused as one called `-`.

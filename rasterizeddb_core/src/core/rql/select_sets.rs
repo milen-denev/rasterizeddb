@@ -380,7 +380,7 @@ impl<'t, 's> Query<'t, 's> {
         let columns = |alias: &str, gives: &[&Gives]| -> Vec<String> {
             (1..=gives.iter().map(|g| width(g)).sum::<usize>()).map(|n| format!("{alias}c{n}")).collect()
         };
-        let mut out = Sources { list: Vec::new(), of: Vec::new(), inner: None };
+        let mut out = Sources { list: Vec::new(), of: Vec::new(), rows: Vec::new(), inner: None };
         // The same call written twice returns the same rows side by side.
         let mut distinct: Vec<&Found> = Vec::new();
         for call in outermost {
@@ -400,6 +400,8 @@ impl<'t, 's> Query<'t, 's> {
             out.inner = Some((inner.at, inner.close, format!("{alias}.{}", names[0])));
         }
         let mut together: Option<(String, Vec<String>)> = None;
+        // The number of each one's row, NULL past its last.
+        let mut numbers: Vec<String> = Vec::new();
         if distinct.len() > 1 {
             let alias = fresh();
             let gives: Vec<&Gives> = distinct.iter().map(|c| &c.gives).collect();
@@ -408,9 +410,12 @@ impl<'t, 's> Query<'t, 's> {
             let call = if distinct.iter().all(|c| built_in(&c.name).as_ref() == Some(&c.gives)) {
                 format!("__rdb_rows_from({})", texts.join(", "))
             } else {
+                numbers = (1..=distinct.len()).map(|n| format!("{alias}n{n}")).collect();
                 side_by_side(&distinct, &texts, &names)?
             };
-            out.list.push(Source { call, alias: alias.clone(), columns: names.clone() });
+            let all = names.iter().chain(&numbers).cloned().collect();
+            out.list.push(Source { call, alias: alias.clone(), columns: all });
+            numbers.iter_mut().for_each(|n| *n = format!("{alias}.{n}"));
             together = Some((alias, names));
         }
         let mut place = 0;
@@ -442,9 +447,11 @@ impl<'t, 's> Query<'t, 's> {
                 distinct.iter().any(|d| d.at == *at && self.same(d, call.at))
             });
             out.of.push(found.map(|(_, names)| names.clone()).unwrap_or_default());
+            let n = distinct.iter().position(|d| self.same(d, call.at));
+            out.rows.push(n.and_then(|n| numbers.get(n).cloned()));
         }
         // Side by side, a row that is not there is no row of NULLs.
-        if distinct.len() > 1 && outermost.iter().any(|c| c.gives.columns.is_some() && self.field(c).is_none()) {
+        if distinct.len() > 1 && outermost.iter().zip(&out.rows).any(|(c, row)| c.gives.columns.is_some() && self.field(c).is_none() && row.is_none()) {
             return Err(beside());
         }
         Ok(out)
@@ -463,14 +470,20 @@ impl<'t, 's> Query<'t, 's> {
     }
 
     /// What stands where `call` is: its tokens, and the value.
-    fn value(&self, call: &Found, columns: &[String], item: (usize, usize)) -> Result<(usize, usize, String), Refusal> {
+    /// `row` is NULL where the call has no row.
+    fn value(&self, call: &Found, columns: &[String], row: Option<&str>, item: (usize, usize)) -> Result<(usize, usize, String), Refusal> {
         let Some(names) = &call.gives.columns else {
             return Ok((call.at, call.close + 1, columns.first().cloned().unwrap_or_default()));
         };
         let Some((lo, hi, field)) = self.field(call) else {
             let fields: Vec<String> =
                 names.iter().zip(columns).map(|(name, column)| format!("{}, {column}", crate::auth::quote(name))).collect();
-            return Ok((call.at, call.close + 1, format!("__rdb_record({})", fields.join(", "))));
+            let record = format!("__rdb_record({})", fields.join(", "));
+            let record = match row {
+                Some(row) => format!("CASE WHEN {row} IS NOT NULL THEN {record} END"),
+                None => record,
+            };
+            return Ok((call.at, call.close + 1, record));
         };
         if field == "*" {
             if (lo, hi) != item {
@@ -502,11 +515,11 @@ impl<'t, 's> Query<'t, 's> {
         let mut edits: Vec<(usize, usize, String)> = beside.into_iter().map(|(lo, hi, text)| (lo - base, hi - base, text)).collect();
         // `(f(x)).a` is named by its field.
         let mut field = None;
-        for (call, columns) in outermost.iter().zip(&sources.of) {
+        for ((call, columns), row) in outermost.iter().zip(&sources.of).zip(&sources.rows) {
             if !(item.0..item.1).contains(&call.at) {
                 continue;
             }
-            let (lo, hi, value) = self.value(call, columns, item)?;
+            let (lo, hi, value) = self.value(call, columns, row.as_deref(), item)?;
             if (lo, hi) == item {
                 field = self.field(call).map(|(_, _, name)| name);
             }
@@ -943,12 +956,15 @@ struct Sources {
     list: Vec<Source>,
     /// The columns each of the outermost calls is read as.
     of: Vec<Vec<String>>,
+    /// The column that is NULL where one of them has no row beside another's.
+    rows: Vec<Option<String>>,
     /// A call in another's arguments: its tokens, and the column it is.
     inner: Option<(usize, usize, String)>,
 }
 
 /// Calls side by side, one of them a function the database holds: joined by
-/// the number of each row. Their arguments are read in no row.
+/// the number of each row, which are its last columns, one for each call.
+/// Their arguments are read in no row.
 fn side_by_side(sets: &[&Found], texts: &[&str], names: &[String]) -> Result<String, Refusal> {
     if !texts.iter().all(|text| super::functions::is_constant(text)) {
         return Err(beside());
@@ -962,12 +978,22 @@ fn side_by_side(sets: &[&Found], texts: &[&str], names: &[String]) -> Result<Str
     let mut till = wide.next().ok_or_else(beside)?;
     let mut a = format!("{first}l");
     let mut left = numbered(texts[0], &names[..till], &a, &format!("{a}n"));
+    // The number of each call's row, NULL past its last.
+    let mut rows = vec![format!("{a}n")];
     let last = sets.len() - 1;
     for (n, wide) in wide.enumerate().map(|(n, wide)| (n + 1, wide)) {
         let b = if n == 1 { format!("{first}r") } else { format!("{first}r{n}") };
         let own = &names[till..till + wide];
         let right = numbered(texts[n], own, &b, &format!("{b}n"));
-        let all: Vec<String> = names[..till].iter().map(|c| format!("{a}.{c}")).chain(own.iter().map(|c| format!("{b}.{c}"))).collect();
+        let all: Vec<String> = names[..till]
+            .iter()
+            .map(|c| format!("{a}.{c}"))
+            .chain(own.iter().map(|c| format!("{b}.{c}")))
+            // Which rows there are, behind them.
+            .chain(rows.iter().map(|c| format!("{a}.{c}")))
+            .chain([format!("{b}.{b}n")])
+            .collect();
+        rows.push(format!("{b}n"));
         let number = format!("coalesce({a}.{a}n, {b}.{b}n)");
         let joined = format!("FROM {left} FULL JOIN {right} ON {a}.{a}n = {b}.{b}n");
         till += wide;

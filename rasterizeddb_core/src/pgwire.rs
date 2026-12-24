@@ -6009,7 +6009,7 @@ where
     if let Some(portal) = cursors::portal_fetched(state, &sql)
         && let Some(fields) = cursors::portal_columns(database, state, &portal).await?
     {
-        return send_row_description(stream, &fields, &result_formats).await;
+        return Box::pin(cursors::send_portal_description(database, state, stream, &portal, &fields, &result_formats)).await;
     }
     match cursors::describe(state, &sql, &result_formats) {
         None => {}
@@ -8184,6 +8184,7 @@ async fn describe_query_text(
         crate::core::sql_scan::computed_reg_casts,
         crate::core::rql::type_names::one_word,
         crate::core::rql::select_aliases::written,
+        crate::core::rql::closer_operators::rewrite,
         crate::core::sql_scan::constant_order_terms,
         crate::core::rql::select_sets::rewritten,
         crate::core::sql_scan::expand_array_calls,
@@ -9930,6 +9931,19 @@ async fn fail_statement<S>(
 where
     S: AsyncWrite + Unpin,
 {
+    // The fault of a row a subquery read, whatever read the subquery and
+    // what it said around it ("the subquery for 'q' failed: …"):
+    // PostgreSQL's words.
+    let of_a_subquery = failed_within(message);
+    let (sqlstate, message) = match of_a_subquery {
+        // (A `RAISE` in a body may say either, under its own code.)
+        _ if sqlstate == "P0001" => (sqlstate, message),
+        crate::core::rql::subquery::MORE_THAN_ONE_ROW => ("21000", of_a_subquery),
+        "division by zero" => ("22012", of_a_subquery),
+        // (A constraint's own words, which name its key, table and column.)
+        _ if sqlstate.starts_with("23") => (sqlstate, of_a_subquery),
+        _ => (sqlstate, message),
+    };
     // A value no label of its enum type, which the column's constraint
     // caught: PostgreSQL's 22P02, as a cast of it reports (`user_types`).
     let enum_message;
@@ -13428,6 +13442,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::rql::select_aliases::written(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // `x IN (1) = true`: the test in parentheses (`rql::closer_operators`).
+    if let Some(text) = crate::core::rql::closer_operators::rewrite(&stmt) {
+        stmt = Cow::Owned(text);
+    }
     // `UPDATE ONLY t` (`join_write::without_only`).
     if let Some(text) = crate::core::rql::join_write::without_only(&stmt, database) {
         stmt = Cow::Owned(text);
@@ -13633,6 +13651,15 @@ pub(crate) fn rewrite_statement_text<'a>(
     #[cfg(not(feature = "columnar"))]
     let whole = false;
     if !whole {
+        // A grouping set's arms are told apart no more once they are written
+        // out, so its `character(n)` keys are shown with their blanks before
+        // (`rql::char_blanks`). The engine's own queries read them as held.
+        if ["rollup", "cube", "grouping"].iter().any(|w| crate::core::sql_scan::contains_ignore_ascii_case(&stmt, w.as_bytes()))
+            && INTERNAL_RUN.try_with(|_| ()).is_err()
+        {
+            let with_blanks = crate::core::rql::char_blanks::rewrite_in(database, &stmt, &|_| None);
+            take(&mut stmt, with_blanks);
+        }
         let relational = relational_rewrites(&stmt, database)?;
         take(&mut stmt, relational);
     }
@@ -15872,6 +15899,11 @@ where
         crate::core::rql::prepared::note_rewritten();
     }
 
+    let told = match (materialized.is_some() || derived.is_some()).then(|| crate::core::rql::ctas::whole_query(stmt)).flatten() {
+        Some(query) => Box::pin(crate::core::rql::wire_types::all_lengths(database, &query, Some(effective_tx))).await,
+        None => Vec::new(),
+    };
+
     // The outer statement runs in the same transaction as its CTE bodies.
     let restore_tx = state.statement_tx;
     if let Some((tx, owned)) = cte_tx {
@@ -15890,6 +15922,7 @@ where
         omit_description,
         unique_index,
     )));
+    let ran = crate::core::rql::ctas::TOLD.scope(told, ran);
     let result = crate::core::rql::statement_snapshot::with_source(source, ran).await;
 
     state.statement_tx = restore_tx;
@@ -17884,6 +17917,12 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // `'could not serialize access'::int` as 40001, so a retry loop resent a
     // statement that fails the same way every time.
     let m = unquoted(&raw);
+    // The key a constraint's message ends with (`…: key (a)=(x) already
+    // exists`) is the client's too, and stands outside any quotes.
+    let m = match m.find(": key (") {
+        Some(at) if m[..at].contains("violates") && m[..at].contains(" constraint ") => &m[..at],
+        _ => m.as_str(),
+    };
     let has = |needle: &str| m.contains(needle);
     let has_raw = |needle: &str| raw.contains(needle);
 
@@ -23146,8 +23185,14 @@ fn told_in_binary(result_formats: &[i16]) -> Option<crate::core::rql::wire_types
         Some(told) => told,
         None => SHAPE_CHECK.try_with(|check| check.told.wire.clone()).ok().flatten(),
     }?;
+    written_otherwise(&told, binary).then_some(told)
+}
+
+/// Whether a value of one of the types `told` is written in other bytes than
+/// the engine's own type is.
+fn written_otherwise(told: &crate::core::rql::wire_types::Told, binary: bool) -> bool {
     use crate::core::rql::wire_types::{differs_in_binary, unsigned_text};
-    told.iter().flatten().any(|(oid, _)| unsigned_text(*oid) || (binary && differs_in_binary(*oid))).then_some(told)
+    told.iter().flatten().any(|(oid, _)| unsigned_text(*oid) || (binary && differs_in_binary(*oid)))
 }
 
 /// Makes the cell of the column `i`, written at `at` of `frame`, one of the
@@ -23381,8 +23426,22 @@ where
     {
         return kept;
     }
+    send_rows_as_told(stream, col_meta, scales, rows_bytes, result_formats, told_in_binary(result_formats)).await
+}
+
+/// The DataRows, each value one of the type `told` says of its column.
+async fn send_rows_as_told<S>(
+    stream: &mut S,
+    col_meta: &[(String, DbType)],
+    scales: Option<&[u32]>,
+    rows_bytes: &[u8],
+    result_formats: &[i16],
+    told: Option<crate::core::rql::wire_types::Told>,
+) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
     let invalid = |e: io::Error| io::Error::new(io::ErrorKind::InvalidData, e.to_string());
-    let told = told_in_binary(result_formats);
     // Planned from the first row; every row is still checked against it.
     let fixed_shape = crate::core::row::row::serialized_rows(rows_bytes)
         .next()
@@ -24982,6 +25041,33 @@ fn foreign_key_fields(message: &str) -> Option<ForeignKeyFields<'_>> {
     Some(ForeignKeyFields { message: head, detail, table })
 }
 
+/// A duplicate key's message as PostgreSQL sends it, and its DETAIL: `duplicate
+/// key value violates unique constraint "k"` and `Key (a)=(1) already exists.`,
+/// which the engine writes after a colon (`Table::duplicate_key`).
+fn duplicate_key_fields(message: &str) -> Option<(&str, String)> {
+    let name = message.strip_prefix("duplicate key value violates unique constraint \"")?;
+    let at = message.len() - name.len() + name.find("\": key (")? + 1;
+    Some((&message[..at], format!("Key {}.", &message[at + ": key ".len()..])))
+}
+
+/// What failed in a subquery, a WITH clause, a LATERAL item or a foreign key's
+/// action, without what was said around it; the message itself where nothing
+/// was. (Not from any `failed: ` on: a `RAISE` may say that of its own.)
+fn failed_within(message: &str) -> &str {
+    const AROUND: [(&str, &str); 5] = [
+        ("subquery failed: ", ""),
+        ("the subquery for '", "' failed: "),
+        ("the WITH clause '", "' failed: "),
+        ("the LATERAL item '", "' failed: "),
+        ("foreign key \"", "\" failed: "),
+    ];
+    let mut within = message;
+    while let Some(rest) = AROUND.iter().find_map(|(lead, end)| within.strip_prefix(lead)?.split_once(end).map(|(_, rest)| rest)) {
+        within = rest;
+    }
+    within
+}
+
 async fn send_error_response<S>(stream: &mut S, sqlstate: &str, message: &str) -> io::Result<()>
 where
     S: AsyncWrite + Unpin,
@@ -25062,10 +25148,17 @@ where
     let message = if overflow_detail.is_some() { "numeric field overflow" } else { message };
     let denied = (sqlstate == "42501").then(|| signal::detail(message)).flatten();
     let message = denied.map_or(message, |(head, _)| head);
+    let duplicate = (sqlstate == "23505").then(|| duplicate_key_fields(message)).flatten();
+    let message = duplicate.as_ref().map_or(message, |(head, _)| *head);
     payload.push(b'M');
     payload.extend_from_slice(fk.as_ref().map_or(message, |f| f.message).as_bytes());
     payload.push(0);
-    if let Some(detail) = overflow_detail.as_deref().or(denied.map(|(_, detail)| detail)).or(told.detail.as_deref()) {
+    let detail = overflow_detail
+        .as_deref()
+        .or(denied.map(|(_, detail)| detail))
+        .or(duplicate.as_ref().map(|(_, detail)| detail.as_str()))
+        .or(told.detail.as_deref());
+    if let Some(detail) = detail {
         payload.push(b'D');
         payload.extend_from_slice(detail.as_bytes());
         payload.push(0);
@@ -27509,5 +27602,23 @@ mod foreign_key_field_tests {
         assert_eq!(f.table, "c");
 
         assert!(foreign_key_fields("duplicate key value violates unique constraint \"k\"").is_none());
+    }
+
+    #[test]
+    fn a_duplicate_key_is_split_and_only_the_engines_own_words_are_taken_off() {
+        use super::{duplicate_key_fields, failed_within};
+        let plain = r#"duplicate key value violates unique constraint "k""#;
+        assert_eq!(duplicate_key_fields(plain), None);
+        let whole = format!("{plain}: key (a, b)=(1, x: key (y) already exists");
+        assert_eq!(duplicate_key_fields(&whole), Some((plain, "Key (a, b)=(1, x: key (y) already exists.".to_string())));
+        assert_eq!(failed_within(&format!("the WITH clause 'a' failed: the subquery for 'b' failed: {plain}")), plain);
+        assert_eq!(failed_within("subquery failed: division by zero"), "division by zero");
+        // What the key holds does not say what failed.
+        for value in ["deadlock detected", "could not serialize access", "it's canceling statement"] {
+            assert_eq!(super::sqlstate_for(&format!("{plain}: key (a)=({value}) already exists")), "23505");
+            let of_a_foreign_key = format!(r#"insert or update on table "c" violates foreign key constraint "f": key (a)=({value}) is not present in table "p""#);
+            assert_eq!(super::sqlstate_for(&of_a_foreign_key), "23503");
+        }
+        assert_eq!(failed_within("load failed: division by zero"), "load failed: division by zero");
     }
 }

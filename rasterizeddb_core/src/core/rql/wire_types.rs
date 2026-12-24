@@ -213,15 +213,15 @@ pub(crate) fn of_word(word: &str, alone: bool) -> Option<usize> {
 }
 
 /// The name of `ty`, a type of the catalogues, for a column that has only a
-/// cast's.
+/// cast's (an array's is its elements').
 pub(crate) fn cast_name(ty: usize) -> Option<&'static str> {
-    match (ty & ARRAY, oid(ty)) {
-        (0, OID) => Some("oid"),
-        (0, XID) => Some("xid"),
-        (0, CID) => Some("cid"),
-        (0, XID8) => Some("xid8"),
-        (0, NAME) => Some("name"),
-        (0, CHAR) => Some("char"),
+    match oid(ty) {
+        OID => Some("oid"),
+        XID => Some("xid"),
+        CID => Some("cid"),
+        XID8 => Some("xid8"),
+        NAME => Some("name"),
+        CHAR => Some("char"),
         _ => None,
     }
 }
@@ -435,7 +435,7 @@ fn may_be_refused(database: &Database, sql: &str, real: &dyn Fn(&str) -> Option<
     if crate::core::sql_scan::starts_with_keyword(head, "INSERT") && !has("select") && !has("conflict") {
         return false;
     }
-    if has("true") || has("false") || has("json") || (extreme && (has("::") || has("cast"))) {
+    if has("true") || has("false") || has("json") || (extreme && (has("::") || has("cast"))) || super::closer_operators::compares_a_test(sql) {
         return true;
     }
     super::lock_set::relation_references(sql).iter().any(|r| {
@@ -481,7 +481,8 @@ pub(crate) fn of_call(name: &str, types: &[Option<usize>]) -> Option<usize> {
         // Compared as text, a `varchar` is one.
         "nullif" => argument(0).filter(|ty| *ty != UNKNOWN && oid(*ty) != VARCHAR),
         // (Of a table's rows they give a record.)
-        "max" | "min" => argument(0).filter(|ty| *ty & ARRAY == 0 && matches!(oid(*ty), OID | BPCHAR)).map(bare),
+        "max" | "min" => argument(0).filter(|ty| *ty & ARRAY == 0 && matches!(oid(*ty), OID | BPCHAR | NUMERIC)).map(bare),
+        "sum" => argument(0).filter(|ty| *ty & ARRAY == 0 && oid(*ty) == NUMERIC).map(bare),
         "first_value" | "last_value" | "nth_value" | "any_value" => argument(0).map(bare),
         "lag" | "lead" if types.len() == 3 => common([argument(0), argument(2)]).map(bare),
         "lag" | "lead" => argument(0).map(bare),
@@ -582,12 +583,18 @@ async fn certain(database: &Arc<Database>, sql: &str, tx: Option<TxId>, k: usize
 /// The types of `sql`'s `count` columns for the table made of it, as
 /// PostgreSQL's oid and modifier; nothing where they are not all known.
 pub(crate) async fn declared_lengths(database: &Arc<Database>, sql: &str, tx: TxId, count: usize) -> Vec<Option<(i32, i32)>> {
+    let all = all_lengths(database, sql, Some(tx)).await;
+    if all.len() == count { all } else { Vec::new() }
+}
+
+/// The same of a query whose columns are not counted yet.
+pub(crate) async fn all_lengths(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Vec<Option<(i32, i32)>> {
     if sql.len() > LONGEST {
         return Vec::new();
     }
-    match columns(database, sql, Some(tx)).await {
-        Some(found) if found.0.len() == count => found.0.iter().map(|(_, ty)| ty.and_then(parts)).collect(),
-        _ => Vec::new(),
+    match columns(database, sql, tx).await {
+        Some(found) => found.0.iter().map(|(_, ty)| ty.and_then(parts)).collect(),
+        None => Vec::new(),
     }
 }
 
@@ -605,6 +612,9 @@ pub(crate) fn with_length(sql_type: &str, (oid, typmod): (i32, i32)) -> Option<S
         (NUMERIC, _) if length > 0 && length >> 16 <= 38 && sql_type.starts_with("NUMERIC") => {
             format!("NUMERIC({},{})", length >> 16, length & 0xFFFF)
         }
+        // The engine's own for a value of no declared precision (`max(n)`): as
+        // a column's type it rounded what is written later.
+        (NUMERIC, _) if typmod < 0 && sql_type.starts_with("NUMERIC(38,") => "NUMERIC".to_string(),
         (1114, "TIMESTAMP") | (1083, "TIME") if (0..6).contains(&typmod) => format!("{sql_type}({typmod})"),
         (1184, "TIMESTAMPTZ") | (1266, "TIMETZ") if (0..6).contains(&typmod) => format!("{sql_type}({typmod})"),
         _ => return None,

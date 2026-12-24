@@ -124,6 +124,16 @@ where
             {
                 return fail_statement(state, stream, code, &message).await.map(|()| None);
             }
+            // So are the items its GET DIAGNOSTICS names. (Any other body
+            // that does not parse is kept: what the reader here calls a syntax
+            // error may be one it does not know, and is said when it is run.)
+            if routine.language == "plpgsql"
+                && state.settings.get("check_function_bodies").and_then(|v| parse_bool_setting(v)) != Some(false)
+                && let Err((code, message)) = crate::core::rql::triggers::parse_plpgsql(&routine.body)
+                && (message.starts_with("diagnostics item ") || message.starts_with("unrecognized GET DIAGNOSTICS item "))
+            {
+                return fail_statement(state, stream, code, &message).await.map(|()| None);
+            }
             // So are the types it takes from a table or a column.
             if routine.language == "plpgsql"
                 && routine.body.contains('%')

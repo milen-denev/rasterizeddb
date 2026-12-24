@@ -583,6 +583,12 @@ fn substitute(
                 j += 1;
             }
             let word = text[i..j].to_ascii_lowercase();
+            // `b'101'`: the constant's own letter, whatever variable is called so.
+            if bytes.get(j) == Some(&b'\'') && matches!(word.as_str(), "b" | "x" | "e" | "n") {
+                out.push_str(&text[i..j]);
+                i = j;
+                continue;
+            }
             let after_dot = i > 0 && bytes[i - 1] == b'.';
             // `to_jsonb(NEW)`, `NEW IS DISTINCT FROM OLD`, `SELECT NEW.*`.
             let star = text[j..].starts_with(".*");
@@ -1600,10 +1606,12 @@ async fn run_handled_block(
     state.statement_error = None;
     state.error_in_batch = batch_error;
     let [(_, stacked_code), (_, stacked_message), ..] = triggers::STACKED;
+    // What `SQLERRM` reads: the message as a client gets it, its key in no part of it.
+    let said = Box::pin(returned_rows::error_item(database, &code, &message, "MESSAGE_TEXT")).await;
     vars.push((stacked_code.to_string(), "text".to_string(), Some(code.clone())));
-    vars.push((stacked_message.to_string(), "text".to_string(), Some(message.clone())));
+    vars.push((stacked_message.to_string(), "text".to_string(), Some(message)));
     vars.push(("sqlstate".to_string(), "text".to_string(), Some(code)));
-    vars.push(("sqlerrm".to_string(), "text".to_string(), Some(message)));
+    vars.push(("sqlerrm".to_string(), "text".to_string(), Some(said)));
     let ran = Box::pin(run_statements(database, state, ctx, stmts, new, old, vars)).await?;
     for name in ["sqlerrm", "sqlstate", stacked_message, stacked_code] {
         if let Some(at) = vars.iter().rposition(|(n, _, _)| n == name) {
@@ -2035,7 +2043,8 @@ pub(super) async fn run_function(
     // Each parameter, by its name and by its position, at its type.
     let mut vars = returned_rows::counters();
     for (n, arg) in args.iter().enumerate() {
-        let ty = routine.arg_types.get(n).cloned().unwrap_or_default();
+        // (A bare `bit` of a declaration has no length, that of a cast one bit.)
+        let ty = routine.arg_types.get(n).map(|ty| crate::core::rql::type_modifier::without_bit_length(ty).to_string()).unwrap_or_default();
         let value = match Box::pin(value_of(database, state, &format!("CAST(({arg}) AS {})", if ty.is_empty() { "text" } else { &ty }))).await? {
             Ok(v) => v,
             Err(e) => return Ok(Err(e)),

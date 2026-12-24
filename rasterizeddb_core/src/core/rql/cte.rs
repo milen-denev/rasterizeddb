@@ -4243,7 +4243,11 @@ async fn build_table_as(
     drop(telling);
     // A length or a precision that the query's text says a value has
     // (`x::numeric(5,1)`), which its rows do not.
-    let lengths = Box::pin(crate::core::rql::wire_types::declared_lengths(database, &statement.query, tx, labels.len())).await;
+    let told = crate::core::rql::ctas::TOLD.try_with(|told| (told.len() == labels.len()).then(|| told.clone())).ok().flatten();
+    let lengths = match told {
+        Some(told) => told,
+        None => Box::pin(crate::core::rql::wire_types::declared_lengths(database, &statement.query, tx, labels.len())).await,
+    };
     for (column, length) in columns.iter_mut().zip(lengths) {
         if let Some(sql_type) = length.and_then(|length| crate::core::rql::wire_types::with_length(&column.sql_type, length)) {
             column.sql_type = sql_type;

@@ -80,11 +80,13 @@ pub(super) async fn diagnosed<'e>(
 
 /// What a client would read in the field `item` of an error, empty where the
 /// error does not say it.
-async fn error_item(database: &Arc<Database>, code: &str, message: &str, item: &str) -> String {
+pub(super) async fn error_item(database: &Arc<Database>, code: &str, message: &str, item: &str) -> String {
     let message = without_code(message, code);
     let key = matches!(code, "23503" | "23001").then(|| foreign_key_fields(message)).flatten();
     let told = error_position::told(code, message, true);
     let message = told.message;
+    let duplicate = (code == "23505").then(|| duplicate_key_fields(message)).flatten();
+    let message = duplicate.as_ref().map_or(message, |(head, _)| *head);
     let overflow = (code == "22003").then(|| message.strip_prefix("numeric field overflow: a field with ")).flatten();
     let of_violated = |field: u8| {
         let named = if matches!(code, "23502" | "23514") { violated(message) } else { Vec::new() };
@@ -99,6 +101,7 @@ async fn error_item(database: &Arc<Database>, code: &str, message: &str, item: &
         },
         "PG_EXCEPTION_DETAIL" => key
             .and_then(|k| k.detail)
+            .or(duplicate.as_ref().map(|(_, detail)| detail.clone()))
             .or_else(|| overflow.map(|rest| format!("A field with {}.", rest.trim_end_matches('.'))))
             .or(told.detail),
         "PG_EXCEPTION_HINT" => told.hint,
@@ -146,7 +149,10 @@ impl<'a> ReturnedRows<'a> {
     /// The variables that are the columns of `RETURNS TABLE`.
     pub(super) fn variables(&self) -> Vars {
         match self.rows.shape {
-            RowsShape::Table => self.rows.columns.iter().map(|(name, ty)| (name.clone(), ty.clone(), None)).collect(),
+            RowsShape::Table => {
+                let kept = |ty: &str| crate::core::rql::type_modifier::without_bit_length(ty).to_string();
+                self.rows.columns.iter().map(|(name, ty)| (name.clone(), kept(ty), None)).collect()
+            }
             _ => Vec::new(),
         }
     }

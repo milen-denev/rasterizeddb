@@ -1373,23 +1373,16 @@ fn quoted_names(message: &str) -> Vec<&str> {
     message.split('"').skip(1).step_by(2).collect()
 }
 
-/// A duplicate's values from the engine's `…: a = 'x', b = 2` tail, as
+/// A duplicate's values from its DETAIL (`Key (a, b)=(x, 2) already exists.`), as
 /// SQL Server lists them (`x, 2`).
-fn duplicate_values(message: &str) -> Option<String> {
-    let (_, tail) = message.split_once("): ")?;
-    let tail = tail.split("; the row being updated is").next().unwrap_or(tail);
-    let mut values = Vec::new();
-    for part in tail.split(", ") {
-        let (column, v) = part.split_once(" = ")?;
-        // A case-insensitive key compares its folded companion, whose
-        // value is not the one written: none shown rather than a wrong one.
-        if column.starts_with("__ci_") {
-            return None;
-        }
-        let v = v.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')).unwrap_or(v);
-        values.push(v.replace("''", "'"));
+fn duplicate_values(detail: &str) -> Option<String> {
+    let (columns, values) = detail.strip_prefix("Key (")?.split_once(")=(")?;
+    // A case-insensitive key compares its folded companion, whose value is
+    // not the one written: none shown rather than a wrong one.
+    if columns.contains("__ci_") || columns.contains("__cia_") {
+        return None;
     }
-    Some(values.join(", "))
+    values.strip_suffix(") already exists.").map(str::to_string)
 }
 
 /// A time parameter's type as bound: none (read as its text, as a literal
@@ -6451,7 +6444,7 @@ impl Session {
                     Some((t, if k.from_index { None } else { Some(false) }))
                 });
                 owner.map(|(table, kind)| {
-                    let values = duplicate_values(&n.message)
+                    let values = n.detail.as_deref().and_then(duplicate_values)
                         .map(|v| format!(" The duplicate key value is ({v})."))
                         .unwrap_or_default();
                     match kind {

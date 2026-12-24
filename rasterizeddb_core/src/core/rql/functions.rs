@@ -270,6 +270,40 @@ fn type_text(text: &str) -> String {
     out
 }
 
+/// `ty`, a declared type or a list of columns with theirs ([`type_text`]),
+/// without the lengths and precisions PostgreSQL does not keep for a function:
+/// `numeric(5,1)` is `numeric`. (A `character(n)` keeps its own, which its
+/// type and its blanks are told by here.)
+fn without_lengths(ty: &str) -> String {
+    const MEASURED: [&str; 12] = [
+        "numeric", "decimal", "dec", "varchar", "varying", "bit", "varbit", "timestamp", "timestamptz", "time", "timetz", "interval",
+    ];
+    let bytes = ty.as_bytes();
+    let mut out = String::with_capacity(ty.len());
+    let (mut copied, mut i) = (0, 0);
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i = crate::core::sql_scan::quoted_end(bytes, i, b'"').max(i + 1);
+            continue;
+        }
+        if bytes[i] == b'(' {
+            let before = ty[copied..i].trim_end();
+            let word = before.rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '"').next().unwrap_or_default();
+            if MEASURED.contains(&word)
+                && let Some(close) = crate::core::sql_scan::matching_close(ty, i)
+            {
+                out.push_str(before);
+                i = close + 1;
+                copied = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&ty[copied..]);
+    out
+}
+
 /// The words a parameter may open with that are not its name.
 const ARG_MODES: &[&str] = &["in", "out", "inout", "variadic"];
 
@@ -522,6 +556,11 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
     if kind == RoutineKind::Function && return_type.is_empty() {
         return Err(("42P13", "function result type must be specified".to_string()));
     }
+    // (A JavaScript function's result is rounded to what it declares.)
+    let (arg_types, return_type) = match language == crate::core::js::LANGUAGE {
+        true => (arg_types, return_type),
+        false => (arg_types.iter().map(|ty| without_lengths(ty)).collect(), without_lengths(&return_type)),
+    };
     let routine = Routine {
         name,
         kind,
@@ -630,6 +669,9 @@ pub async fn load(database: &Arc<Database>, name: Option<&str>, tx: Option<TxId>
             // `Routine::kind_code`.
             let code = text(1);
             let attributes = code.get(1..).unwrap_or_default();
+            // Stored with their lengths up to 1.2.9.
+            let language = text(6);
+            let declared = |ty: String| if language == crate::core::js::LANGUAGE { ty } else { without_lengths(&ty) };
             Routine {
                 strict: attributes.contains('s'),
                 volatility: if attributes.contains('i') {
@@ -642,11 +684,11 @@ pub async fn load(database: &Arc<Database>, name: Option<&str>, tx: Option<TxId>
                 name: text(0),
                 kind: if code.starts_with('p') { RoutineKind::Procedure } else { RoutineKind::Function },
                 arg_names: split_joined(&text(2)),
-                arg_types: split_joined(&text(3)),
-                return_type: text(4),
+                arg_types: split_joined(&text(3)).into_iter().map(declared).collect(),
+                return_type: declared(text(4)),
                 returns_set: flag(5),
-                language: text(6),
                 body: text(7),
+                language,
                 types: std::sync::Arc::default(),
             }
         })
@@ -1120,6 +1162,12 @@ fn substitute(body: &str, routine: &Routine, args: &[String]) -> Result<String, 
                 j += 1;
             }
             let word = body[i..j].to_ascii_lowercase();
+            // `b'101'`: the constant's own letter, whatever variable is called so.
+            if bytes.get(j) == Some(&b'\'') && matches!(word.as_str(), "b" | "x" | "e" | "n") {
+                out.push_str(&body[i..j]);
+                i = j;
+                continue;
+            }
             let after_dot = i > 0 && bytes[i - 1] == b'.';
             let before_dot = bytes.get(j) == Some(&b'.');
             match routine.arg_names.iter().position(|n| !n.is_empty() && *n == word) {
@@ -2059,6 +2107,7 @@ fn call_text_of(
     let body = substitute(&body, routine, args)?;
     if in_from {
         let body = under_declared_names(routine, body, args)?;
+        let body = from.value.as_ref().and_then(|name| value_named(&body, name)).unwrap_or(body);
         // Aliased by the statement (`f(1) AS x`), or by its own name.
         return Ok(if alias.is_empty() {
             format!("({body})")
@@ -2108,7 +2157,42 @@ fn under_declared_names(routine: &Routine, body: String, args: &[String]) -> Res
         return Ok(body);
     }
     let names: Vec<String> = columns.iter().map(|(name, _)| crate::core::rql::views::quote_ident(name)).collect();
-    Ok(format!("SELECT * FROM ({body}) AS __rows({})", names.join(", ")))
+    // Each by its name: a list after the call (`AS f(a, b)`) renames them, and
+    // is not read over a `*`.
+    let names = names.join(", ");
+    Ok(format!("SELECT {names} FROM ({body}) AS __rows({names})"))
+}
+
+/// `body`, the query of a function that returns single values, with its column
+/// called `name`: the function's alias, or its own name. Under the query's own
+/// name, `SELECT g FROM f(1) g` was a row and not the value. `None` where it
+/// is called so already, or the query is no plain `SELECT` of one column.
+fn value_named(body: &str, name: &str) -> Option<String> {
+    use crate::core::rql::join::{find_keyword, pg_column_name};
+    if !crate::core::sql_scan::starts_with_keyword(body, "SELECT") {
+        return None;
+    }
+    let end = ["FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT"]
+        .iter()
+        .filter_map(|word| find_keyword(body, word, 0))
+        .min()
+        .unwrap_or(body.len());
+    let items = super::outer_columns::select_items(&body["SELECT".len()..end])?;
+    let [(own, expression)] = items.as_slice() else { return None };
+    if own == name {
+        return None;
+    }
+    // Renamed where it stands, but not where the query reads either name
+    // further on: `ORDER BY id` would then sort by the value called `id`.
+    let read = |name: &str| crate::core::sql_scan::contains_ignore_ascii_case(&body[end..], name.as_bytes());
+    if pg_column_name(expression) != *own && read(own) || read(name) {
+        let (own, name) = (crate::core::rql::views::quote_ident(own), crate::core::rql::views::quote_ident(name));
+        return Some(format!("SELECT {own} AS {name} FROM ({body}) AS __rows"));
+    }
+    let (before, after) = ("SELECT * FROM (", ") AS __rows");
+    let listed = format!("{before}{body}{after}({})", crate::core::rql::views::quote_ident(name));
+    let named = crate::core::sql_scan::derived_column_lists(&listed)?;
+    Some(named.strip_prefix(before)?.strip_suffix(after)?.to_string())
 }
 
 /// What a call in a `FROM` list is written with, beyond the call: the name
@@ -2118,6 +2202,8 @@ fn under_declared_names(routine: &Routine, body: String, args: &[String]) -> Res
 #[derive(Default)]
 pub(super) struct FromCall {
     name: String,
+    /// The name of the one column of a function that returns single values.
+    value: Option<String>,
     table_columns: Option<Vec<(String, String)>>,
 }
 
@@ -2500,6 +2586,13 @@ async fn inline_calls_of(
                     if let Some(list) = &list {
                         written.table_columns = Some(list.columns.clone());
                     }
+                    let name = if unnamed { call.name.clone() } else { alias_after(&text, call.span.end) };
+                    if !name.is_empty()
+                        && let Some(rows) = rows_of(database, routine, Some(name))?
+                        && matches!(rows.shape, RowsShape::Values | RowsShape::Value)
+                    {
+                        written.value = rows.columns.into_iter().next().map(|(name, _)| name);
+                    }
                     let relation = call_text_of(routine, placed.body, &placed.args, true, alias, &written)?;
                     // A function in a FROM list sees the items before it, and
                     // a derived table only as LATERAL.
@@ -2743,6 +2836,26 @@ mod tests {
         let columns = f.table_columns().unwrap().unwrap();
         assert_eq!(columns, [("OrderId".to_string(), "int".to_string()), ("My  Col".to_string(), "text".to_string())]);
         assert_eq!(type_text(" DOUBLE\n  Precision "), "double precision");
+    }
+
+    #[test]
+    fn a_declared_type_keeps_no_length() {
+        for (written, kept) in [
+            ("numeric(5,1)", "numeric"),
+            ("numeric (5, 1)[]", "numeric[]"),
+            ("character varying(4)", "character varying"),
+            ("timestamp(0) with time zone", "timestamp with time zone"),
+            ("table(a numeric(5,1), \"b numeric(5,1)\" varchar(2), c int)", "table(a numeric, \"b numeric(5,1)\" varchar, c int)"),
+            ("char(3)", "char(3)"),
+            ("vector(3)", "vector(3)"),
+            ("int", "int"),
+        ] {
+            assert_eq!(without_lengths(written), kept);
+        }
+        let f = create("CREATE FUNCTION f(n numeric(5,1)) RETURNS varchar(2) LANGUAGE sql AS 'SELECT 1'");
+        assert_eq!((f.arg_types[0].as_str(), f.return_type.as_str()), ("numeric", "varchar"));
+        let f = create("CREATE FUNCTION f(n numeric(5,1)) RETURNS numeric(12,2) LANGUAGE js AS 'return n'");
+        assert_eq!((f.arg_types[0].as_str(), f.return_type.as_str()), ("numeric(5,1)", "numeric(12,2)"));
     }
 
     #[test]

@@ -5911,10 +5911,18 @@ fn concat_arrays(lhs: (&Expr, Value, bool), rhs: (&Expr, Value, bool)) -> Result
     if adds_left {
         b.as_deref().map_or(Ok(()), crate::core::value_codec::takes_an_element)?;
     }
+    // An array an element is put before starts where it did.
+    let lower = match &b {
+        Some(b) if adds_left => crate::core::value_codec::array_lower(b),
+        _ => Vec::new(),
+    };
     Ok(match (a, b) {
         (None, None) => Value::Null,
         (Some(only), None) | (None, Some(only)) => Value::Data { bytes: only, db_type: DbType::ARRAY },
-        (Some(a), Some(b)) => Value::Data { bytes: crate::core::value_codec::array_cat(&a, &b)?, db_type: DbType::ARRAY },
+        (Some(a), Some(b)) => Value::Data {
+            bytes: crate::core::value_codec::with_array_lower(crate::core::value_codec::array_cat(&a, &b)?, &lower),
+            db_type: DbType::ARRAY,
+        },
     })
 }
 

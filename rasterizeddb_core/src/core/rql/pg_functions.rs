@@ -1016,6 +1016,10 @@ fn zone_of(v: &Value) -> Result<Zone, String> {
 /// 07:30 UTC, `2024-11-03 01:30` 06:30 UTC.
 pub(crate) fn shift_zone(us: i64, zone: &Zone, to_local: bool) -> Result<i64, String> {
     let out_of_range = || "timestamp out of range".to_string();
+    // An infinity is the same one in every zone.
+    if crate::core::session_zone::is_infinite(us) {
+        return Ok(us);
+    }
     match zone {
         Zone::Fixed(east) => {
             let shift = east.checked_mul(1_000_000).ok_or_else(out_of_range)?;

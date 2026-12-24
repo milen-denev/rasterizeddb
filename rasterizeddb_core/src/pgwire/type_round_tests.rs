@@ -241,6 +241,9 @@ const BITS: &[&str] = &[
     "CREATE TABLE bs (id int, v varbit, t text){u}",
     "INSERT INTO bs VALUES (1, '101', '110'), (2, '011', '01'), (3, NULL, NULL)",
     "CREATE FUNCTION whole(b bit) RETURNS varbit LANGUAGE sql AS 'SELECT b::varbit'",
+    "CREATE FUNCTION bits(b bit(3)) RETURNS SETOF bit(3) LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT b; RETURN NEXT b'11'; END $$",
+    "CREATE FUNCTION bit_rows(b bit, e bit[]) RETURNS TABLE (x bit, y bit[]) LANGUAGE plpgsql AS $$ BEGIN x := b; y := e; RETURN NEXT; END $$",
+    "CREATE FUNCTION letter(b text) RETURNS varbit LANGUAGE sql AS $$ SELECT CASE WHEN b = 'q' THEN b'101' END $$",
 ];
 
 /// A cast to a bare `bit` is one to `bit(1)`; `"bit"` keeps every bit.
@@ -261,7 +264,17 @@ async fn a_bare_bit_cast_keeps_one_bit() {
         ("SELECT bit '101', '101'::\"bit\", '{101}'::\"bit\"[]", "101|101|{101}"),
         ("SELECT x FROM (VALUES (B'101'), (B'01')) q(x)", "101 / 01"),
         ("SELECT l.b FROM bs, LATERAL (SELECT v || B'1') l(b) WHERE id = 1", "1011"),
+        // The same over a query of a WITH clause, which a copy of a
+        // column-only table is, and over a `*`.
+        ("WITH q AS (SELECT id, v FROM bs) SELECT l.b FROM q, LATERAL (SELECT v || B'1') l(b) WHERE id = 1", "1011"),
+        ("WITH q AS (SELECT * FROM bs) SELECT l.t FROM q, LATERAL (SELECT t) l WHERE id = 2", "01"),
+        ("SELECT l.b FROM (SELECT * FROM bs) q, LATERAL (SELECT id + 1) l(b) ORDER BY 1", "2 / 3 / 4"),
+        ("WITH q AS (SELECT id AS k FROM bs) SELECT k, (SELECT t FROM bs WHERE id = k) FROM q ORDER BY 1", "1|110 / 2|01 / 3|NULL"),
         ("SELECT whole(B'101')", "101"),
+        // A function's `bit` has no length, whatever it is declared with.
+        ("SELECT * FROM bits(B'101')", "101 / 11"),
+        ("SELECT * FROM bit_rows(B'101', '{101,1}')", "101|{101,1}"),
+        ("SELECT letter('q')", "101"),
     ])
     .await;
 }
@@ -332,6 +345,10 @@ async fn a_char_keeps_its_blanks_out_of_sets_calls_and_named_columns() {
         ("SELECT coalesce(c, 'zz') AS x, count(*) FROM ch GROUP BY ROLLUP (x) ORDER BY 1", "x   |1 / y   |1 / zz|1 / NULL|3"),
         ("SELECT coalesce(c, d), count(*) FROM ch GROUP BY CUBE (1) ORDER BY 1, 2", "x   |1 / y   |1 / NULL|1 / NULL|3"),
         ("SELECT c, v, sum(id) FROM ch WHERE id < 3 GROUP BY GROUPING SETS ((c, v), (v), ()) ORDER BY 1, 2", "x   |ab|1 / y   |cd|2 / NULL|ab|1 / NULL|cd|2 / NULL|NULL|3"),
+        ("SELECT x, count(*) FROM (SELECT coalesce(c, 'zz') AS x FROM ch) s GROUP BY ROLLUP (x) ORDER BY 1", "x   |1 / y   |1 / zz|1 / NULL|3"),
+        ("SELECT * FROM (SELECT c, v, count(*) AS n FROM ch WHERE id = 1 GROUP BY CUBE (c, v)) s ORDER BY 1, 2", "x   |ab|1 / x   |NULL|1 / NULL|ab|1 / NULL|NULL|1"),
+        ("WITH w AS (SELECT c, count(*) AS n FROM ch GROUP BY ROLLUP (c)) SELECT c, n FROM w ORDER BY 1, 2", "x   |1 / y   |1 / NULL|1 / NULL|3"),
+        ("SELECT c, count(*) FROM ch GROUP BY GROUPING SETS ((c)) ORDER BY 1", "x   |1 / y   |1 / NULL|1"),
         ("SELECT id, coalesce(max(c), 'zz') FROM ch GROUP BY id ORDER BY 1", "1|x    / 2|y    / 3|zz"),
         ("SELECT max(coalesce(c, d)), max(c), coalesce(max(c), 'zz') || '|' FROM ch", "y   |y   |y|"),
         ("SELECT CASE WHEN count(*) > 5 THEN 'q' ELSE max(d) END FROM ch", "cd    "),
@@ -638,8 +655,21 @@ async fn what_has_no_operator_is_refused() {
         ("SELECT id BETWEEN SYMMETRIC 3 AND 1 = true, js::text LIKE '%a%' = true, js::text NOT LIKE 'q!%' ESCAPE '!' = b FROM cm", "t|t|t"),
         ("SELECT b = id IN (1, 2), b = id BETWEEN 1 AND 2, b = js::text LIKE '{%', b = id NOT IN (2) FROM cm", "t|t|t|t"),
         ("SELECT id FROM cm WHERE id IS DISTINCT FROM 2 AND b = id IN (1, 2) AND 1 = id", "1"),
+        ("SELECT id FROM cm WHERE id + 1 IN (2) = true AND js ->> 'a' IN ('1') = b AND id IN (1) <> id IN (2)", "1"),
+        ("SELECT id FROM cm WHERE (id + 1 IN (7)) = false AND (id + 1 NOT IN (2, 5)) <> true AND true = ((id + 1) = 2)", "1"),
+        ("SELECT id IN (1) = b IS TRUE, b IS NULL = false, b IS NOT NULL = b, id IN (1) <> id IN (2) FROM cm", "t|t|t|t"),
+        ("UPDATE cm SET b = id IN (1) = true WHERE id IN (1) = b RETURNING b = id IN (1) AS ok", "t"),
         ("SELECT id FROM cm WHERE id IN (1) = 1", "!42883 operator does not exist: boolean = integer"),
+        ("SELECT id FROM cm WHERE id BETWEEN 1 AND 2 = 1", "!42883 operator does not exist: boolean = integer"),
+        ("SELECT 1 = id IN (1) FROM cm", "!42883 operator does not exist: integer = boolean"),
+        ("SELECT (id = 1) = 1 FROM cm", "!42883 operator does not exist: boolean = integer"),
+        ("SELECT id FROM cm WHERE (id > 0 AND b) <> 0", "!42883 operator does not exist: boolean <> integer"),
         ("SELECT id FROM cm WHERE id = 1 AND id = true", "!42883 operator does not exist: integer = boolean"),
+        // A constant beside a condition is a boolean.
+        ("SELECT id FROM cm WHERE (id > 1 OR b) = 'x'", "!22P02 invalid input syntax for type boolean: \"x\""),
+        ("SELECT id FROM cm WHERE 'x' <> (id > 1 OR b)", "!22P02 invalid input syntax for type boolean: \"x\""),
+        ("SELECT id FROM cm WHERE (id = 1) IN ('t', 'x')", "!22P02 invalid input syntax for type boolean: \"x\""),
+        ("SELECT id FROM cm WHERE (id > 1 OR b) = 'yes' AND 'off' <> (id = 1)", "1"),
     ])
     .await;
 }
@@ -747,6 +777,19 @@ async fn a_table_made_of_a_query_keeps_lengths() {
         ("CREATE TABLE z3 AS SELECT q.v, q.c, q.n FROM (SELECT v, c, n FROM lt) q WHERE false", ""),
         ("SELECT string_agg(format_type(atttypid, atttypmod), ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'z3'::regclass \
           AND attnum > 0", "character varying(4),character(4),numeric(5,1)"),
+        // Through a derived table and a CTE, each of which runs first.
+        ("CREATE TABLE z4 AS SELECT * FROM (SELECT n, id::numeric(7,3) AS m, max(n) OVER () AS w FROM lt) q", ""),
+        ("SELECT string_agg(format_type(atttypid, atttypmod), ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'z4'::regclass \
+          AND attnum > 0", "numeric(5,1),numeric(7,3),numeric"),
+        ("CREATE TABLE z5 AS WITH q AS (SELECT n, v FROM lt) SELECT n, v, max(n) OVER () AS w FROM q", ""),
+        ("SELECT string_agg(format_type(atttypid, atttypmod), ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'z5'::regclass \
+          AND attnum > 0", "numeric(5,1),character varying(4),numeric"),
+        // A value of no declared precision gives its column none.
+        ("CREATE TABLE z6 AS SELECT max(n) AS a, sum(n) AS b FROM lt", ""),
+        ("SELECT string_agg(format_type(atttypid, atttypmod), ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'z6'::regclass \
+          AND attnum > 0", "numeric,numeric"),
+        ("INSERT INTO z6 VALUES (1.25, 2.375)", ""),
+        ("SELECT * FROM z6 ORDER BY a", "1.25|2.375 / 1.3|1.3"),
         ("INSERT INTO z2 (a) VALUES ('abc')", "!22001 value too long for type character varying(2)"),
     ])
     .await;
@@ -850,6 +893,11 @@ async fn a_check_added_not_valid_leaves_the_rows() {
         "ALTER TABLE nv ADD CONSTRAINT p CHECK (v > 0) NOT VALID",
     ], &[
         ("UPDATE nv SET id = 4 WHERE id = 2", BROKEN),
+        ("UPDATE nv SET id = id + 1", BROKEN),
+        ("UPDATE nv SET id = 6 WHERE id = 1", ""),
+        ("ALTER TABLE nv ADD CONSTRAINT never CHECK (false) NOT VALID", ""),
+        ("UPDATE nv SET id = 7 WHERE id = 6", "!23514 new row for relation \"nv\" violates check constraint \"never\""),
+        ("ALTER TABLE nv DROP CONSTRAINT never", ""),
         ("DELETE FROM nv WHERE id = 2", ""),
         ("ALTER TABLE nv VALIDATE CONSTRAINT p", ""),
         ("ALTER TABLE nv VALIDATE CONSTRAINT p", ""),
@@ -1051,6 +1099,8 @@ async fn an_infinite_constant_is_read_and_shown() {
         ("SELECT 'infinity'::date = 'infinity'::timestamp, 'infinity'::timestamptz = 'infinity'::date", "t|t"),
         ("SELECT now() < 'infinity', current_date > '-infinity'", "t|t"),
         ("SELECT greatest('infinity'::date, '2024-01-01'), 'infinity'::timestamptz AT TIME ZONE 'Europe/Sofia'", "infinity|infinity"),
+        ("SELECT '-infinity'::timestamptz AT TIME ZONE 'Europe/Sofia', 'infinity'::timestamp AT TIME ZONE 'Europe/Sofia'", "-infinity|infinity"),
+        ("SELECT '-infinity'::timestamp AT TIME ZONE '+02', 'infinity'::timestamptz AT TIME ZONE interval '2 hours'", "-infinity|infinity"),
         ("SELECT date_bin('1 day', 'infinity'::timestamp, '2024-01-01'::timestamp)", "infinity"),
         ("SELECT daterange('2024-01-01', 'infinity')", "[2024-01-01,infinity)"),
         ("SELECT daterange('2024-01-01', 'infinity') @> 'infinity'::date, daterange('2024-01-01', 'infinity', '[]') @> 'infinity'::date", "f|t"),
@@ -1141,6 +1191,7 @@ async fn an_array_starts_where_it_says() {
         ("SELECT array_lower(a, 1), array_upper(a, 1), array_length(a, 1), array_dims(a), array_dims(m), cardinality(m) FROM la WHERE id = 1", "2|4|3|[2:4]|[1:2][1:3]|6"),
         ("SELECT array_position(a, 2), array_position(a, 2, 4), array_positions(a, 1) FROM la WHERE id = 1", "3|NULL|{2}"),
         ("SELECT a || 4, 4 || a, a || '[7:8]={8,9}'::int[], '{}'::int[] || a FROM la WHERE id = 1", "[2:5]={1,2,3,4}|[2:5]={4,1,2,3}|[2:6]={1,2,3,8,9}|[2:4]={1,2,3}"),
+        ("SELECT NULL::int || a, 0 || (4 || a), (4 || a)[2], 4 || '{}'::int[] FROM la WHERE id = 1", "[2:5]={NULL,1,2,3}|[2:6]={0,4,1,2,3}|4|{4}"),
         ("SELECT array_append(a, 9), array_prepend(9, a), array_remove(a, 2), array_replace(a, 2, 5), trim_array(a, 1) FROM la WHERE id = 1", "[2:5]={1,2,3,9}|[2:5]={9,1,2,3}|[2:3]={1,3}|[2:4]={1,5,3}|{1,2}"),
         ("SELECT array_reverse(a), array_sort(a, true), a::text, a::text[], a::text::int[], array_to_string(a, ',') FROM la WHERE id = 1", "[2:4]={3,2,1}|[2:4]={3,2,1}|[2:4]={1,2,3}|[2:4]={1,2,3}|[2:4]={1,2,3}|1,2,3"),
         ("SELECT x.a = y.a, x.a > y.a, x.a @> y.a FROM la x, la y WHERE x.id = 1 AND y.id = 2", "f|t|t"),
@@ -1225,6 +1276,10 @@ const DIAGNOSED: &[&str] = &[
     "CREATE FUNCTION own() RETURNS boolean LANGUAGE plpgsql AS $$ DECLARE o oid; BEGIN GET DIAGNOSTICS o = PG_ROUTINE_OID; RETURN o::text = ('own'::regproc::oid)::text; END $$",
     "CREATE FUNCTION outside() RETURNS text LANGUAGE plpgsql AS $$ DECLARE a text; BEGIN GET STACKED DIAGNOSTICS a = MESSAGE_TEXT; RETURN a; END $$",
     "CREATE FUNCTION detail() RETURNS text LANGUAGE plpgsql AS $$ DECLARE a text; BEGIN INSERT INTO gc VALUES (1, 7); RETURN ''; EXCEPTION WHEN others THEN GET STACKED DIAGNOSTICS a = PG_EXCEPTION_DETAIL; RETURN a; END $$",
+    "CREATE FUNCTION keyed(q text) RETURNS text LANGUAGE plpgsql AS $$ DECLARE a text; BEGIN EXECUTE q; RETURN ''; EXCEPTION WHEN others THEN GET STACKED DIAGNOSTICS a = PG_EXCEPTION_DETAIL; RETURN a; END $$",
+    "CREATE FUNCTION errm(q text) RETURNS text LANGUAGE plpgsql AS $$ BEGIN EXECUTE q; RETURN ''; EXCEPTION WHEN others THEN RETURN SQLSTATE || ' ' || SQLERRM; END $$",
+    "CREATE TABLE gf (id int REFERENCES gt (id))",
+    "CREATE FUNCTION said() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'division by zero'; END $$",
 ];
 
 /// What a handler asks of its error: the names it holds, empty where it has
@@ -1242,6 +1297,20 @@ async fn a_handler_reads_what_its_error_names() {
         ("SELECT own()", "t"),
         ("SELECT outside()", "!0Z002 GET STACKED DIAGNOSTICS cannot be used outside an exception handler"),
         ("CREATE FUNCTION w() RETURNS text LANGUAGE plpgsql AS $$ DECLARE a text; BEGIN GET DIAGNOSTICS a = TABLE_NAME; RETURN a; END $$", "!42601 diagnostics item TABLE_NAME is not allowed in GET CURRENT DIAGNOSTICS"),
+        ("CREATE FUNCTION w() RETURNS text LANGUAGE plpgsql AS $$ DECLARE a text; BEGIN GET STACKED DIAGNOSTICS a = ROW_COUNT; RETURN a; END $$", "!42601 diagnostics item ROW_COUNT is not allowed in GET STACKED DIAGNOSTICS"),
+        ("CREATE FUNCTION w() RETURNS text LANGUAGE plpgsql AS $$ DECLARE a text; BEGIN GET DIAGNOSTICS a = NOPE; RETURN a; END $$", "!42601 unrecognized GET DIAGNOSTICS item at or near \"NOPE\""),
+        ("CREATE TABLE gk (id int, \"B\" text, b boolean, d date, by bytea, n numeric(6,2))", ""),
+        ("CREATE UNIQUE INDEX gk_all ON gk (id, \"B\", b, d, by, n)", ""),
+        ("CREATE UNIQUE INDEX gk_low ON gk (lower(\"B\"))", ""),
+        ("INSERT INTO gk VALUES (1, 'it''s', true, '2024-01-02', '\\x01', 1.5)", ""),
+        ("SELECT keyed('INSERT INTO gk VALUES (1, ''it''''s'', true, ''2024-01-02'', ''\\x01'', 1.5)')", "Key (id, \"B\", b, d, by, n)=(1, it's, t, 2024-01-02, \\x01, 1.50) already exists."),
+        ("SELECT keyed('INSERT INTO gk (id, \"B\") VALUES (2, ''IT''''S'')')", "Key (lower(\"B\"))=(it's) already exists."),
+        ("SELECT keyed('INSERT INTO gt VALUES (5), (5)')", "Key (id)=(5) already exists."),
+        ("SELECT keyed('WITH w AS (INSERT INTO gt VALUES (1) RETURNING id) SELECT * FROM w')", "Key (id)=(1) already exists."),
+        ("INSERT INTO gt VALUES (1)", "!23505 duplicate key value violates unique constraint \"gt_pkey\""),
+        ("SELECT errm('INSERT INTO gt VALUES (1)')", "23505 duplicate key value violates unique constraint \"gt_pkey\""),
+        ("SELECT errm('INSERT INTO gf VALUES (9)')", "23503 insert or update on table \"gf\" violates foreign key constraint \"gf_id_fkey\""),
+        ("SELECT said()", "!P0001 division by zero"),
     ])
     .await;
 }
@@ -1255,6 +1324,8 @@ const RETURNED: &[&str] = &[
     "CREATE FUNCTION constant() RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT 1; RETURN QUERY VALUES (2), (3); END $$",
     "CREATE FUNCTION nothing() RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT NULL; END $$",
     "CREATE FUNCTION scaled() RETURNS SETOF numeric(5,1) LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT 1.25; END $$",
+    "CREATE FUNCTION scaled_table(n numeric(5,1), v varchar(2)) RETURNS TABLE (a numeric(5,1), b varchar(2)) LANGUAGE sql AS $$ SELECT n, v $$",
+    "CREATE FUNCTION scaled_value(n numeric(5,1)) RETURNS numeric(5,1) LANGUAGE plpgsql AS $$ BEGIN RETURN n; END $$",
     "CREATE FUNCTION computed() RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY EXECUTE 'SELECT 1.5'; END $$",
     "CREATE FUNCTION tabled() RETURNS TABLE (x int, y varchar(5)) LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT a, v FROM rr; END $$",
     "CREATE FUNCTION beside() RETURNS TABLE (x int, m int, l int[], n bigint) LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT a, (SELECT max(a) FROM rr), ARRAY[1, 2], (SELECT count(*) FROM rr) FROM rr; END $$",
@@ -1279,6 +1350,8 @@ async fn a_body_returns_the_types_it_says() {
         ("SELECT * FROM constant()", "1 / 2 / 3"),
         ("SELECT * FROM nothing()", OTHER),
         ("SELECT * FROM scaled()", "1.25"),
+        ("SELECT * FROM scaled_table(1.25, 'abc')", "1.25|abc"),
+        ("SELECT scaled_value(1.25), scaled_value(a + 0.125) FROM rr WHERE a = 1", "1.25|1.125"),
         ("SELECT * FROM computed()", OTHER),
         ("SELECT * FROM tabled() ORDER BY x", "1|p / 2|q"),
         ("SELECT * FROM beside() ORDER BY x", "1|2|{1,2}|2 / 2|2|{1,2}|2"),
@@ -1359,6 +1432,17 @@ async fn a_function_of_the_database_gives_its_set_in_the_select_list() {
         ("SELECT rec(1)", "(1,x) / (2,y)"),
         ("SELECT count(*) FROM (SELECT sqs(id) FROM st) q", "3"),
         ("SELECT sqs(1), sqt(1) IS NULL", "x|f / y|f"),
+        // A row that is not there is NULL, and not a row of NULLs.
+        ("SELECT pls(3), sqt(1)", "10|(1,x) / 20|(2,y) / 30|NULL"),
+        ("SELECT pls(3), sqt(1) IS NULL AS n", "10|f / 20|f / 30|t"),
+        ("SELECT f.a, f.b FROM sqt(1) AS f(a, b) WHERE f.a > 1", "2|y"),
+        ("SELECT a, q FROM sqt(1) f(a) ORDER BY a DESC", "2|y / 1|x"),
+        ("SELECT sqr(1)", "(1,1,x) / (2,1,y)"),
+        ("SELECT (sqr(1)).v", "x / y"),
+        ("SELECT id, sqr(id) FROM st ORDER BY 1,2", "1|(1,1,x) / 1|(2,1,y) / 3|(3,3,z)"),
+        ("SELECT f.a, f.v FROM sqr(1) AS f(a)", "1|x / 2|y"),
+        ("SELECT f.a FROM (SELECT * FROM su) AS f(a) ORDER BY 1", "1 / 2 / 3"),
+        ("SELECT f.c FROM st, sqr(st.id) AS f(a, b, c) ORDER BY 1", "x / y / z"),
         ("SELECT pls(3)", "10 / 20 / 30"),
         ("SELECT id, pls(n) FROM st ORDER BY 1,2", "1|10 / 1|20 / 3|10"),
         ("SELECT id, plt(id) FROM st ORDER BY 1,2", "1|(1,x) / 1|(2,y) / 3|(3,z)"),
@@ -1390,6 +1474,34 @@ async fn a_body_is_run_for_each_row_beside_it() {
             "11|10|n / 11|20|n",
         ),
         ("SELECT st.id, f.b FROM st, recp(st.id) AS f(a int, b text) ORDER BY 1,2", "1|x / 1|y / 3|z"),
+        ("SELECT DISTINCT f.* FROM st, pls(st.n) f ORDER BY 1", "10 / 20"),
+        ("SELECT f.*, st.id FROM st, plr(st.id) f WHERE f.v = 'z'", "3|3|z|3"),
+        ("SELECT s.id, f.*, g.* FROM st s, plt(s.id) f, pls(s.n) g ORDER BY 1,2,3,4", "1|1|x|10 / 1|1|x|20 / 1|2|y|10 / 1|2|y|20 / 3|3|z|10"),
+        // Run for the values the join gives, and for no other row of `b`.
+        (
+            "SELECT a.id, b.id, f.q FROM st a LEFT JOIN st b ON b.id = a.id + 1 LEFT JOIN LATERAL plt(b.id) f ON true ORDER BY 1,2,3",
+            "1|2|NULL / 2|3|z / 3|NULL|NULL",
+        ),
+    ])
+    .await;
+}
+
+/// The column of a function that returns single values has the name the call
+/// goes by. It had its query's: `g` was a row, `(x)`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_value_a_function_returns_goes_by_its_alias() {
+    answers(SETS, &[
+        ("SELECT g FROM sqs(1) g", "x / y"),
+        ("SELECT g.g, 1 FROM sqs(1) AS g", "x|1 / y|1"),
+        ("SELECT sqs FROM sqs(1)", "x / y"),
+        // The function's query reads a column called as its call is.
+        ("SELECT id FROM backward(1) id", "y / x"),
+        ("SELECT v FROM backward(1) v", "y / x"),
+        ("SELECT u FROM renamed(1) u", "Y / X"),
+        ("SELECT g, h FROM sqs(1) g, sqs(3) h", "x|z / y|z"),
+        ("SELECT st.id, g FROM st, sqs(st.id) g ORDER BY 1, 2", "1|x / 1|y / 3|z"),
+        ("SELECT upper(g) FROM sqs(1) g WHERE g > 'x'", "Y"),
+        ("SELECT g.a FROM sqs(1) AS g(a)", "x / y"),
     ])
     .await;
 }
@@ -1429,7 +1541,10 @@ const SETS: &[&str] = &[
     "CREATE TABLE su (id int, st_id int, v text){u}",
     "INSERT INTO su VALUES (1, 1, 'x'), (2, 1, 'y'), (3, 3, 'z')",
     "CREATE FUNCTION sqs(k int) RETURNS SETOF text LANGUAGE sql AS $$ SELECT v FROM su WHERE st_id = k ORDER BY id $$",
+    "CREATE FUNCTION backward(k int) RETURNS SETOF text LANGUAGE sql AS $$ SELECT v FROM su WHERE st_id = k ORDER BY st_id - id $$",
+    "CREATE FUNCTION renamed(k int) RETURNS SETOF text LANGUAGE sql AS $$ SELECT upper(v) AS w FROM su WHERE st_id = k ORDER BY w DESC $$",
     "CREATE FUNCTION sqt(k int) RETURNS TABLE (p int, q text) LANGUAGE sql AS $$ SELECT id, v FROM su WHERE st_id = k ORDER BY id $$",
+    "CREATE FUNCTION sqr(k int) RETURNS SETOF su LANGUAGE sql AS $$ SELECT * FROM su WHERE st_id = k ORDER BY id $$",
     "CREATE FUNCTION pls(k int) RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN FOR i IN 1..k LOOP RETURN NEXT i * 10; END LOOP; RETURN; END $$",
     "CREATE FUNCTION plt(k int) RETURNS TABLE (p int, q text) LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT id, v FROM su WHERE st_id = k ORDER BY id; END $$",
     "CREATE FUNCTION plr(k int) RETURNS SETOF su LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT * FROM su WHERE st_id = k ORDER BY id; END $$",

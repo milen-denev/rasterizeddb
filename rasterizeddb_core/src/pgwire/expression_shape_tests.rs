@@ -773,6 +773,26 @@ async fn a_row_is_read_grouped_and_kept_as_any_value() {
     everywhere("expression_shape_row_uses", ROW_USES, &[], &[]).await;
 }
 
+/// An array picked by an aggregate keeps its elements' type.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_element_of_a_picked_array_is_of_its_type() {
+    const ARRAYS: &str = "FROM (SELECT array_agg(a ORDER BY id) AS p, array_agg((a, b) ORDER BY id) AS r FROM t WHERE id < 3) q";
+    let cases = [
+        ("SELECT (max(p))[1] + 1, (any_value(p))[2] + 1, (min(p) || 5)[3] + 1", "11|21|6"),
+        ("SELECT (max(p))[2:2], (mode() WITHIN GROUP (ORDER BY p))[1] + 1", "{20}|11"),
+        ("SELECT (any_value(r))[1], (array_cat(max(r), max(r)))[4]", "(10,x)|(20,\"y, \"\"q\"\"\")"),
+    ];
+    let cases: Vec<(String, &str)> = cases.iter().map(|(list, want)| (format!("{list} {ARRAYS}"), *want)).collect();
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    fill(&db, &mut s, "", &[]).await;
+    for (sql, want) in &cases {
+        let row = &pg_rows(&db, &mut s, sql).await[0];
+        let got: Vec<&str> = row.iter().map(|c| c.as_deref().unwrap_or("NULL")).collect();
+        assert_eq!(got.join("|"), *want, "{sql}");
+    }
+}
+
 /// What `sql`, a `COPY … TO STDOUT`, sends.
 async fn copied(db: &Arc<Database>, s: &mut Session, sql: &str) -> Vec<u8> {
     Box::pin(handle_simple_query(db, &mut s.state, &mut s.server, sql)).await.unwrap();
