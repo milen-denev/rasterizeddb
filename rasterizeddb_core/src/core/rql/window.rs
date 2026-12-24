@@ -965,6 +965,21 @@ fn window_slot(spec: &WindowSpec, n: usize) -> SchemaField {
     if let Some(code) = spec.array_element() {
         slot.set_text_typmod(crate::core::rql::type_modifier::element_typmod(code, None));
     }
+    // A value given back is a `character(n)` or a `varchar` as the column is,
+    // the greatest of a `varchar` a text.
+    if ty == DbType::STRING
+        && let Some(typmod) = spec.argument.as_ref().and_then(|f| f.text_typmod())
+    {
+        use crate::core::rql::type_modifier::TextTypmod;
+        let picked = matches!(spec.func, WindowFunc::Min | WindowFunc::Max);
+        let given = matches!(
+            spec.func,
+            WindowFunc::Lag | WindowFunc::Lead | WindowFunc::FirstValue | WindowFunc::LastValue | WindowFunc::NthValue
+        );
+        if given || picked && matches!(typmod, TextTypmod::Bpchar(_)) {
+            slot.set_text_typmod(Some(typmod));
+        }
+    }
     if ty == DbType::DECIMAL {
         // The scale the value's bytes are at, so the expression lifts it as
         // it lifts a column. A value function over an unconstrained NUMERIC
@@ -1015,7 +1030,11 @@ fn around_calls(
     rewritten.push_str(&expr[cursor..]);
     let mut around_schema = schema.to_vec();
     around_schema.extend(specs.iter().map(|(_, slot)| slot.clone()));
-    let parsed = crate::core::rql::expr::parse(&rewritten, &around_schema)?;
+    // (A condition, `max(n) OVER () > 3`, is the boolean it makes.)
+    let parsed = match crate::core::rql::expr::parse(&rewritten, &around_schema) {
+        Ok(parsed) => parsed,
+        Err(e) => crate::core::rql::join::comparison_value(&rewritten, &around_schema)?.ok_or(e)?,
+    };
     let mut specs = specs.into_iter();
     let (mut spec, slot) = specs.next().expect("at least one call");
     spec.label = alias.unwrap_or_else(|| crate::core::rql::distinct_on::figure_name(expr));

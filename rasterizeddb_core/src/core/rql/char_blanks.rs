@@ -390,6 +390,18 @@ impl One<'_> {
             match self.kept(a, b, at, hi, true, edits, depth + 1) {
                 Some(part) => parts.push((a, b, part)),
                 None if (a, b) == first => return None,
+                // `coalesce(c, (SELECT 'zz'::char(4)))`.
+                None if t.paren(a) && t.is(a + 1, "SELECT") => {
+                    let mut own = Vec::new();
+                    self.inside(a, b, at, hi, &mut own, depth + 1);
+                    let (start, end) = (t.t[a].start, t.t[b - 1].end);
+                    let (own, more): (Edits, Edits) = own.into_iter().partition(|e| e.0 >= start && e.1 <= end);
+                    add(edits, more);
+                    if !own.is_empty() {
+                        let own = own.into_iter().map(|(l, h, put)| (l - start, h - start, put)).collect();
+                        parts.push((a, b, with_edits(t.span(a, b), own)));
+                    }
+                }
                 None => {}
             }
         }
@@ -596,6 +608,8 @@ impl One<'_> {
         for (n, &item) in items.iter().enumerate() {
             if let Some(value) = self.of_group(&items, n, at, group, hi, edits) {
                 self.put(item, value, edits);
+            } else if self.picks_of_a_query(item.0, item.1) {
+                self.beside_a_query(item.0, item.1, at, hi, true, edits, 0);
             } else if !self.of_a_row(item) {
                 self.calls(item.0, item.1, at, hi, true, edits, 0);
             }
@@ -732,25 +746,8 @@ impl One<'_> {
             }
         } else if t.is(l, "ARRAY") && t.paren(l + 1) && t.t[l + 1].mate + 1 == h {
             self.subquery(l + 2, h - 1, edits, depth + 1);
-        } else if t.is(l, "COALESCE") && t.paren(l + 1) && t.t[l + 1].mate + 1 == h && t.paren(l + 2) && t.is(l + 3, "SELECT") {
-            // `ARRAY(SELECT c …)` is written so. The first value gives the
-            // type: the others are of it where that one is.
-            let mut more = Vec::new();
-            for (n, (a, b)) in t.split(l + 2, h - 1).into_iter().enumerate() {
-                if n > 0 && more.is_empty() {
-                    break;
-                }
-                if t.paren(a) {
-                    self.inside(a, b, at, hi, &mut more, depth + 1);
-                    continue;
-                }
-                let mut read = Vec::new();
-                if let Some(value) = self.kept(a, b, at, hi, true, &mut read, depth + 1) {
-                    add(&mut more, read);
-                    more.push((t.t[a].start, t.t[b - 1].end, value));
-                }
-            }
-            add(edits, more);
+        } else if self.picks_of_a_query(l, h) {
+            self.beside_a_query(l, h, at, hi, false, edits, depth);
         } else if t.is(l, "ARRAY") && t.text(l + 1) == "[" {
             let mut more = Vec::new();
             let close = t.t[l + 1].mate;
@@ -787,6 +784,43 @@ impl One<'_> {
         } else {
             self.calls(l, h, at, hi, false, edits, depth);
         }
+    }
+
+    /// Whether `l..h` is `coalesce((SELECT …), …)`, or `greatest` or `least`
+    /// of the like. `ARRAY(SELECT c …)` is written as the first.
+    fn picks_of_a_query(&self, l: usize, h: usize) -> bool {
+        let t = self.t;
+        t.is_any(l, &["COALESCE", "GREATEST", "LEAST"])
+            && t.paren(l + 1)
+            && t.t[l + 1].mate + 1 == h
+            && t.paren(l + 2)
+            && t.is(l + 3, "SELECT")
+    }
+
+    /// The values of such a call. The first gives the type: the others are of
+    /// it where that one is. `grouped`: a value of the row is the group's key.
+    #[allow(clippy::too_many_arguments)]
+    fn beside_a_query(&self, l: usize, h: usize, at: usize, hi: usize, grouped: bool, edits: &mut Edits, depth: usize) {
+        let t = self.t;
+        let mut more = Vec::new();
+        for (n, (a, b)) in t.split(l + 2, h - 1).into_iter().enumerate() {
+            if n > 0 && more.is_empty() {
+                break;
+            }
+            if t.paren(a) {
+                self.inside(a, b, at, hi, &mut more, depth + 1);
+                continue;
+            }
+            let mut read = Vec::new();
+            if let Some(value) = self.kept(a, b, at, hi, true, &mut read, depth + 1) {
+                add(&mut more, read);
+                // (Any of the group's stands for the key.)
+                let key = grouped && self.of_a_row((a, b, b)) && !matches!(gives(t, a, b, &[]), Gives::Char(_));
+                let value = if key { format!("max({value})") } else { value };
+                more.push((t.t[a].start, t.t[b - 1].end, value));
+            }
+        }
+        add(edits, more);
     }
 
     /// Writes the arguments of the calls in `l..h` that are given a
@@ -1779,6 +1813,22 @@ mod tests {
         check(
             "SELECT coalesce((SELECT c FROM t LIMIT 1), max(v), 'zz ') FROM t",
             "SELECT coalesce((SELECT ~c~ AS c FROM t LIMIT 1), max(v), 'zz ') FROM t",
+        );
+        check(
+            "SELECT greatest((SELECT 'a'::char(3)), max(c)) FROM t",
+            "SELECT greatest((SELECT ~'a'::char(3)~ AS bpchar), max( ~c~ )) FROM t",
+        );
+        check(
+            "SELECT coalesce((SELECT 'a'::char(3)), max(c)) FROM t GROUP BY v",
+            "SELECT coalesce((SELECT ~'a'::char(3)~ AS bpchar), max( ~c~ )) FROM t GROUP BY v",
+        );
+        check(
+            "SELECT coalesce((SELECT 'a'::char(3)), c) FROM t GROUP BY c",
+            "SELECT coalesce((SELECT ~'a'::char(3)~ AS bpchar), max(~c~)) FROM t GROUP BY c",
+        );
+        check(
+            "SELECT coalesce(c, (SELECT 'zz'::char(4))) FROM t",
+            "SELECT coalesce( ~c~ , (SELECT ~'zz'::char(4)~ AS bpchar) ) AS coalesce FROM t",
         );
     }
 

@@ -853,11 +853,18 @@ async fn relation_columns(
     };
     let varying: Vec<Option<u32>> = {
         use crate::core::rql::type_modifier::TextTypmod;
+        let computed = varying_items(query, labels.len(), database);
         declared_fields
             .iter()
-            .map(|f| match f.as_ref().and_then(|f| (f.db_type == DbType::STRING).then(|| f.text_typmod()).flatten()) {
-                Some(TextTypmod::Varchar(n)) => Some(n),
-                _ => None,
+            .enumerate()
+            .map(|(k, f)| {
+                if let Some(own) = computed.get(k).copied().flatten() {
+                    return own;
+                }
+                match f.as_ref().and_then(|f| (f.db_type == DbType::STRING).then(|| f.text_typmod()).flatten()) {
+                    Some(TextTypmod::Varchar(n)) => Some(n),
+                    _ => None,
+                }
             })
             .collect()
     };
@@ -987,6 +994,51 @@ async fn relation_columns(
         });
     }
     Ok(columns)
+}
+
+/// Each of the `count` items of `query` that is computed: the length it has
+/// as a `character varying` (`v::varchar(3)`; 0 for none, `coalesce(v, 'q')`),
+/// and `Some(None)` for one that is `text`, as the `max` of such a column is.
+/// `None` for a plain column, and for an item this cannot read.
+fn varying_items(query: &str, count: usize, database: &Arc<Database>) -> Vec<Option<Option<u32>>> {
+    use crate::core::rql::expr;
+    use crate::core::rql::type_modifier::TextTypmod;
+    use crate::core::sql_scan::contains_ignore_ascii_case;
+    const MADE_BY: &[&[u8]] = &[b"::", b"cast", b"coalesce", b"case", b"greatest", b"least", b"max(", b"min("];
+    let Some(list) = select_list_of(query) else { return Vec::new() };
+    let union = || ["UNION", "INTERSECT", "EXCEPT"].iter().any(|w| crate::core::rql::join::find_keyword(query, w, 0).is_some());
+    if !MADE_BY.iter().any(|word| contains_ignore_ascii_case(list, word)) || union() {
+        return Vec::new();
+    }
+    let items = crate::core::sql_scan::split_top_level(list, b',');
+    if items.len() != count {
+        return Vec::new();
+    }
+    let mut fields = source_relation_fields(query, database).unwrap_or_default();
+    fields.retain(|f| !f.is_deleted);
+    let varying = |f: &SchemaField| f.db_type == DbType::STRING && matches!(f.text_typmod(), Some(TextTypmod::Varchar(_)));
+    if !fields.iter().any(varying) && !contains_ignore_ascii_case(list, b"varchar") && !contains_ignore_ascii_case(list, b"varying") {
+        return Vec::new();
+    }
+    items
+        .iter()
+        .map(|item| {
+            let item = crate::core::rql::join::split_expr_alias(item.trim()).0;
+            let item = item.trim();
+            if !MADE_BY.iter().any(|word| contains_ignore_ascii_case(item, word)) {
+                return None;
+            }
+            if min_max_argument(item).is_some() {
+                return Some(None);
+            }
+            let read = expr::parse(item, &fields).ok()?;
+            let length = match &read {
+                expr::Expr::TypmodCast { typmod: expr::CastTypmod::Text(TextTypmod::Varchar(n)), .. } => *n,
+                _ => 0,
+            };
+            expr::yields_varchar(&read).then_some(Some(length))
+        })
+        .collect()
 }
 
 /// The element type every non-empty array cell of column `index` carries,

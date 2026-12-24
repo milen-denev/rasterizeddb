@@ -330,24 +330,96 @@ fn integer_argument(bytes: &[u8], db_type: &DbType) -> Option<i64> {
 /// spaces not part of it (`rtrim`). A join's condition, evaluated over the
 /// joined row, compares two columns this way.
 fn blank_pad_varying(expr: &mut Expr) {
-    use crate::core::rql::type_modifier::TextTypmod;
-    // A `COALESCE`, `GREATEST`, `LEAST` or `CASE` is of its first typed
-    // branch's type, a `CASE` of its `ELSE`'s before the others'.
-    fn varies(expr: &Expr) -> bool {
-        crate::core::stack_limit::must();
-        let typed = |b: &&Expr| !matches!(b, Expr::Null | Expr::Literal { db_type: DbType::STRING, .. });
-        match expr {
-            Expr::Column(f) => f.db_type == DbType::STRING && matches!(f.text_typmod(), Some(TextTypmod::Varchar(_))),
-            Expr::Coalesce(args) | Expr::Least(args) | Expr::Greatest(args) => args.iter().find(typed).is_some_and(varies),
-            Expr::Case { whens, otherwise } => {
-                otherwise.as_deref().into_iter().chain(whens.iter().map(|(_, e)| e)).find(typed).is_some_and(varies)
-            }
-            _ => false,
-        }
-    }
-    if varies(expr) {
+    if yields_varchar(expr) {
         let value = std::mem::replace(expr, Expr::Null);
         *expr = Expr::Call(TextFunc::Rtrim, vec![value]);
+    }
+}
+
+/// Whether `expr` yields a `character varying`: a column declared so, a cast
+/// to the type, or a `COALESCE`, `GREATEST`, `LEAST` or `CASE` of one, which
+/// is of its first typed branch's type, a `CASE` of its `ELSE`'s before the
+/// others'.
+pub(crate) fn yields_varchar(expr: &Expr) -> bool {
+    use crate::core::rql::type_modifier::TextTypmod;
+    crate::core::stack_limit::must();
+    let typed = |b: &&Expr| !matches!(b, Expr::Null | Expr::Literal { db_type: DbType::STRING, .. });
+    match expr {
+        Expr::Column(f) => f.db_type == DbType::STRING && matches!(f.text_typmod(), Some(TextTypmod::Varchar(_))),
+        Expr::TypmodCast { typmod: CastTypmod::Text(TextTypmod::Varchar(_)), .. } => true,
+        Expr::Coalesce(args) | Expr::Least(args) | Expr::Greatest(args) => args.iter().find(typed).is_some_and(yields_varchar),
+        Expr::Case { whens, otherwise } => {
+            otherwise.as_deref().into_iter().chain(whens.iter().map(|(_, e)| e)).find(typed).is_some_and(yields_varchar)
+        }
+        _ => false,
+    }
+}
+
+/// `NULLIF(value, other)` where one of the two is a `character(n)`: compared
+/// as `=` compares them, and giving the value as it is written.
+fn null_if_padded(value: Expr, mut other: Expr) -> Expr {
+    if yields_bpchar(&value) {
+        strip_trailing_spaces(&mut other);
+        blank_pad_varying(&mut other);
+        return Expr::NullIf(Box::new(value), Box::new(other));
+    }
+    let mut read = value.clone();
+    strip_trailing_spaces(&mut read);
+    blank_pad_varying(&mut read);
+    let equal = Condition { left: Box::new(read), cmp: Cmp::Eq, right: Some(Box::new(other)), wide: Default::default() };
+    Expr::Case { whens: vec![(Cond::Cmp(equal), Expr::Null)], otherwise: Some(Box::new(value)) }
+}
+
+/// What each item of `items`, a list beside `left` in an `IN`, is cast to so
+/// that it is compared as the one type PostgreSQL gives the list: of a
+/// `character varying` and `character(n)` constants that is the first, whose
+/// blanks count; of a `character(n)` it is that. Only the items that read no
+/// column are of the list, and only of two or more. `None` for an item read
+/// as it is.
+fn listed_texts(left: &str, items: &[String], schema: &[SchemaField]) -> Vec<Option<&'static str>> {
+    let as_written = vec![None; items.len()];
+    if items.len() < 2 || !items.iter().any(|i| i.contains("::") || crate::core::sql_scan::contains_ignore_ascii_case(i, b"cast")) {
+        return as_written;
+    }
+    let Ok(left) = parse(left, schema) else { return as_written };
+    let (padded, varying) = (yields_bpchar(&left), yields_varchar(&left));
+    if !(padded || varying) {
+        return as_written;
+    }
+    let read: Vec<Option<Expr>> =
+        items.iter().map(|i| parse(i.trim(), schema).ok().filter(|e| columns_of(e).is_empty())).collect();
+    if read.iter().flatten().count() < 2 {
+        return as_written;
+    }
+    read.iter()
+        .map(|item| match item {
+            Some(e) if varying && yields_bpchar(e) => Some("text"),
+            Some(Expr::Literal { .. } | Expr::Null) | None => None,
+            Some(e) if padded && static_type(e) == DbType::STRING && !yields_bpchar(e) => Some("bpchar"),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The string type the elements of `ARRAY[…]` have in common, that of the
+/// first with a type and `text` where none has, when `left` or one of them is
+/// a `character(n)`; `None` where it makes no difference to a comparison.
+fn elements_text(left: &str, elements: &[String], schema: &[SchemaField]) -> Option<&'static str> {
+    let left = parse(left, schema).ok().filter(|e| !matches!(e, Expr::Literal { .. } | Expr::Null))?;
+    if static_type(&left) != DbType::STRING {
+        return None;
+    }
+    let read: Vec<Expr> = elements.iter().map(|e| parse(e, schema).ok()).collect::<Option<_>>()?;
+    if !yields_bpchar(&left) && !read.iter().any(yields_bpchar) {
+        return None;
+    }
+    let untyped = |e: &&Expr| matches!(e, Expr::Null | Expr::Literal { db_type: DbType::STRING, .. });
+    match read.iter().find(|e| !untyped(e)) {
+        None => Some("text"),
+        Some(e) if static_type(e) != DbType::STRING => None,
+        Some(e) if yields_bpchar(e) => Some("bpchar"),
+        Some(e) if yields_varchar(e) => Some("varchar"),
+        Some(_) => Some("text"),
     }
 }
 
@@ -2798,10 +2870,11 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                         return Ok(by_key);
                     }
                     let mut it = args.into_iter();
-                    Ok(Expr::NullIf(
-                        Box::new(it.next().expect("checked")),
-                        Box::new(it.next().expect("checked")),
-                    ))
+                    let (value, other) = (it.next().expect("checked"), it.next().expect("checked"));
+                    if yields_bpchar(&value) != yields_bpchar(&other) {
+                        return Ok(null_if_padded(value, other));
+                    }
+                    Ok(Expr::NullIf(Box::new(value), Box::new(other)))
                 }
                 "LEAST" => {
                     if args.is_empty() {
@@ -3700,8 +3773,13 @@ fn in_or_between(text: &str, schema: &[SchemaField]) -> Result<Option<Cond>, Str
                 return Ok(Some(wrap(any, negated)));
             }
             let mut parts = Vec::with_capacity(items.len());
-            for item in items {
-                parts.push(Cond::Cmp(parse_condition(&format!("{} = {}", left, item.trim()), schema)?));
+            let texts = listed_texts(&left, &items, schema);
+            for (item, text) in items.iter().zip(texts) {
+                let compared = match text {
+                    Some(text) => format!("{} = ({})::{text}", left, item.trim()),
+                    None => format!("{} = {}", left, item.trim()),
+                };
+                parts.push(Cond::Cmp(parse_condition(&compared, schema)?));
             }
             let any = if parts.len() == 1 { parts.pop().expect("one") } else { Cond::Or(parts) };
             return Ok(Some(wrap(any, negated)));
@@ -3805,6 +3883,8 @@ fn quantified_condition(text: &str, schema: &[SchemaField]) -> Result<Option<Con
         return Ok(None);
     }
     let inner = arg[1..close].trim();
+    // What each element is cast to, where the comparison would not read it so.
+    let mut element_type: Option<String> = None;
     let elements: Vec<String> = if inner.len() > 5 && inner.as_bytes()[..5].eq_ignore_ascii_case(b"ARRAY") && inner[5..].trim_start().starts_with('[') {
         let list = inner[5..].trim_start();
         if !list.ends_with(']') {
@@ -3814,7 +3894,9 @@ fn quantified_condition(text: &str, schema: &[SchemaField]) -> Result<Option<Con
         if body.trim().is_empty() {
             Vec::new()
         } else {
-            split_top_level_commas(body).into_iter().map(|e| e.trim().to_string()).collect()
+            let elements: Vec<String> = split_top_level_commas(body).into_iter().map(|e| e.trim().to_string()).collect();
+            element_type = elements_text(left, &elements, schema).map(str::to_string);
+            elements
         }
     } else if inner.starts_with('\'') {
         // Its array cast says what the elements are read as beside the left
@@ -3822,6 +3904,16 @@ fn quantified_condition(text: &str, schema: &[SchemaField]) -> Result<Option<Con
         let end = crate::core::sql_scan::quoted_end(inner.as_bytes(), 0, b'\'');
         let cast = inner[end..].trim();
         let literal = if cast.starts_with("::") && cast.ends_with("[]") { &inner[..end] } else { inner };
+        // Of a string type: a `character(n)` beside a `character varying` is
+        // compared without either's blanks, a `text` with its own.
+        let named = cast.strip_prefix("::").and_then(|c| c.strip_suffix("[]")).map(str::trim).unwrap_or("");
+        element_type = match crate::core::rql::type_modifier::parse_text_typmod(named) {
+            Some(Ok(crate::core::rql::type_modifier::TextTypmod::Bpchar(_))) => Some(named.to_string()),
+            _ if named.eq_ignore_ascii_case("text") && parse(left, schema).is_ok_and(|e| yields_bpchar(&e)) => {
+                Some("text".to_string())
+            }
+            _ => None,
+        };
         match crate::core::tokenizer::predicate_rewrite::pg_array_elements(literal) {
             Some(elements) => elements,
             None => return Ok(None),
@@ -3850,7 +3942,11 @@ fn quantified_condition(text: &str, schema: &[SchemaField]) -> Result<Option<Con
     }
     let mut parts = Vec::with_capacity(elements.len());
     for element in &elements {
-        parts.push(Cond::Cmp(parse_condition(&format!("({left}) {op} ({element})"), schema)?));
+        let compared = match &element_type {
+            Some(ty) => format!("({left}) {op} (({element})::{ty})"),
+            None => format!("({left}) {op} ({element})"),
+        };
+        parts.push(Cond::Cmp(parse_condition(&compared, schema)?));
     }
     Ok(Some(if any { Cond::Or(parts) } else { Cond::And(parts) }))
 }

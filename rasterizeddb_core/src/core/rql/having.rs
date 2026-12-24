@@ -1369,6 +1369,12 @@ impl Parser<'_, '_> {
             };
             let name = name.to_ascii_lowercase();
             let raw = match raw {
+                // Cut to a length, and compared by the type's rules.
+                Raw::Lit { quoted: true, .. }
+                    if matches!(name.as_str(), "char" | "character" | "bpchar" | "nchar" | "varchar" | "nvarchar") =>
+                {
+                    return Err(format!("a constant cast to {name} is the expression evaluator's"));
+                }
                 // `2.2::real` is the nearest real, not 2.2.
                 Raw::Lit { text, .. } if matches!(name.as_str(), "real" | "float4") => {
                     let read = parse_float(&text).ok_or_else(|| format!("invalid input syntax for type real: \"{text}\""))?;
@@ -1458,6 +1464,14 @@ impl Parser<'_, '_> {
         (HavingOperand::Aggregate(at), read.unwrap_or(text))
     }
 
+    /// Whether `raw` is an aggregate that gives a `character(n)`, whose blanks
+    /// count for nothing in a comparison.
+    fn character(&self, raw: &Raw) -> bool {
+        let Raw::Agg(at) = raw else { return false };
+        matches!(&self.aggregates[*at], SelectItem::Aggregate { func, arg, arg_expr, .. }
+            if crate::core::rql::aggregate::picked_character(*func, arg.as_ref(), arg_expr.as_ref()).is_some())
+    }
+
     fn result_of(&self, at: usize) -> (DbType, u32) {
         aggregate_result(&self.aggregates[at]).expect("only aggregates are recorded")
     }
@@ -1469,6 +1483,9 @@ impl Parser<'_, '_> {
         {
             // Read as a date the constant would lose its time of day.
             return Err("the expression evaluator compares a date with a timestamp".to_string());
+        }
+        if self.character(&left) || self.character(&right) {
+            return Err("the expression evaluator compares a character(n)".to_string());
         }
         Ok(match (left, right) {
             (Raw::Null, _) | (_, Raw::Null) => HavingCond::Const(None),

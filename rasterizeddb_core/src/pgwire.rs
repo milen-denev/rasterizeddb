@@ -259,6 +259,8 @@ mod type_round10_tests;
 #[cfg(test)]
 mod ddl_round11_tests;
 #[cfg(test)]
+mod r13_types_tests;
+#[cfg(test)]
 mod error_detail_tests;
 #[cfg(test)]
 mod wire_type_tests;

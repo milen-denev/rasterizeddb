@@ -879,6 +879,67 @@ fn select_list_typed_literal(
     format!("{literal}::{cast}")
 }
 
+/// Whether the value at `start..end` of `sql` is an operand of a comparison,
+/// not what a `SET` assigns.
+fn compared_at(sql: &str, start: usize, end: usize, listed: bool) -> bool {
+    use crate::core::sql_scan::starts_with_keyword;
+    let before = sql[..start].trim_end();
+    let after = sql[end..].trim_start();
+    let mut words = after.split_whitespace().skip(1).map(|word| word.eq_ignore_ascii_case("NOT"));
+    let distinct = starts_with_keyword(after, "IS") && {
+        let at = 1 + usize::from(words.next() == Some(true));
+        after.split_whitespace().nth(at).is_some_and(|word| word.eq_ignore_ascii_case("DISTINCT"))
+    };
+    let from = before.len() >= 4
+        && before.as_bytes()[before.len() - 4..].eq_ignore_ascii_case(b"FROM")
+        && before.split_whitespace().nth_back(1).is_some_and(|word| word.eq_ignore_ascii_case("DISTINCT"));
+    after.starts_with(['=', '<', '>'])
+        || after.starts_with("!=")
+        || distinct
+        || from
+        || before.ends_with(['=', '<', '>']) && (listed || crate::pg_params::compared_in_a_where(before))
+}
+
+/// The value of a subquery whose column is a `character(n)`, as a constant of
+/// that type; `None` for any other. One that is shown has its blanks in it
+/// already (`__rdb_shown`).
+fn character_scalar<'a>(
+    inner: &'a str,
+    cell: &'a crate::core::row::row::Column,
+    database: &'a Arc<Database>,
+) -> std::pin::Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> {
+    Box::pin(async move {
+        use crate::core::db_type::DbType;
+        use crate::core::rql::type_modifier::TextTypmod;
+        use crate::core::sql_scan::contains_ignore_ascii_case;
+        if !matches!(cell.column_type, DbType::STRING | DbType::BPCHAR(_)) || inner.contains("__rdb_shown") {
+            return None;
+        }
+        let declared = crate::core::rql::cte::declared_item_fields_among(inner, database, &[]).into_iter().next().flatten();
+        let length = match (&cell.column_type, declared) {
+            (DbType::BPCHAR(n), _) => u32::from(*n),
+            (_, Some(field)) => match field.text_typmod() {
+                Some(TextTypmod::Bpchar(n)) => n,
+                _ => return None,
+            },
+            // An expression: described only where it may be one.
+            _ if [&b"char"[..], b"join", b"coalesce", b"case", b"greatest", b"least", b"nullif"]
+                .iter()
+                .any(|word| contains_ignore_ascii_case(inner, word)) =>
+            {
+                match described_columns(inner, database).await.first() {
+                    Some((_, DbType::BPCHAR(n))) => u32::from(*n),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        let text = std::str::from_utf8(cell.data.into_slice()).ok()?;
+        let text = crate::core::value_codec::quote_sql(text.trim_end_matches(' '));
+        Some(if length == 0 { format!("{text}::bpchar") } else { format!("{text}::char({length})") })
+    })
+}
+
 /// The type a subquery's array, `bytea` or range value is written with in a
 /// select list, where its text alone would be text; `None` for any other.
 fn own_type_name(cell: &crate::core::row::row::Column) -> Option<String> {
@@ -4330,7 +4391,20 @@ pub async fn substitute_in_subqueries(
             && place != subquery::ValuePlace::Item
             && crate::core::statement_clock::front_end()
             && !stands_as_condition(&current, found.start, found.end);
-        let literal = if as_text || number {
+        // A `character(n)` value that is compared: its blanks count for nothing
+        // beside a `character`, and as a bare text they did.
+        let character = match cell {
+            Some(cell)
+                if matches!(place, subquery::ValuePlace::Inside | subquery::ValuePlace::Element | subquery::ValuePlace::BesideConstant)
+                    || place == subquery::ValuePlace::Whole && compared_at(&current, found.start, found.end, listed) =>
+            {
+                character_scalar(&found.inner_sql, cell, database).await
+            }
+            _ => None,
+        };
+        let literal = if let Some(character) = character {
+            character
+        } else if as_text || number {
             literal
         } else if boolean && place == subquery::ValuePlace::BesideConstant {
             // Under a cast: the filter compares a bare `true` with a string

@@ -6982,6 +6982,13 @@ fn computed_synth_schema(inputs: &[crate::core::rql::aggregate::ComputedInput]) 
             // `max(coalesce(f.ts, g.ts))::text` is a wall clock's.
             field.without_time_zone = matches!(input.func, crate::core::rql::aggregate::AggFunc::Min | crate::core::rql::aggregate::AggFunc::Max)
                 && input.arg.as_ref().is_some_and(|f| f.without_time_zone);
+            // And so is the greatest `character(n)` one.
+            if ty == DbType::STRING
+                && let Some(n) =
+                    crate::core::rql::aggregate::picked_character(input.func, input.arg.as_ref(), input.arg_expr.as_ref())
+            {
+                field.set_text_typmod(Some(crate::core::rql::type_modifier::TextTypmod::Bpchar(n)));
+            }
             field
         })
         .chain(marks)
