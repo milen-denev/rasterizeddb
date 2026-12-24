@@ -137,9 +137,12 @@ transaction's own. It differs from a row table, and from PostgreSQL, in this:
 - A `REPEATABLE READ` transaction that writes a row another has locked since its snapshot gets
   `40001`, also when the other changed nothing.
 - With `RDB_COLUMN_ONLY_DELETE_MARKS=0`, or `analytics.delete_marks` off, whole groups are locked.
-- It is refused (`0A000`) in a join, through a view, and through a partitioned table when more than one
-  column-only partition can hold the rows. `SKIP LOCKED` is refused too in a query that names the table
-  twice. Inside a subquery a lock needs a `BEGIN … COMMIT` block over the native protocol.
+- In a join, through a view and through a partitioned table, the query is read once to find the rows,
+  they are locked by their values, and the query is read again. When more than 500 rows are locked and
+  one column has a different value in each of them, that column alone names them.
+- `SKIP LOCKED` is refused (`0A000`) in a query of one table that names it twice. So is a lock in a join
+  inside a subquery that reads the statement around it. Inside a subquery a lock needs a
+  `BEGIN … COMMIT` block over the native protocol.
 
 ### Changing the table
 

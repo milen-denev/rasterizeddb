@@ -157,7 +157,7 @@ async fn partitions(database: &Arc<Database>, name: &str) -> Option<Vec<String>>
 
 /// Whether `name` is column-only, or a parent with a column-only partition
 /// (an analytics table's).
-async fn column_only(database: &Arc<Database>, name: &str) -> bool {
+pub(crate) async fn column_only(database: &Arc<Database>, name: &str) -> bool {
     let only = |n: &str| database.schema_view(n).is_some_and(|v| v.schema().special.is_column_only());
     only(name) || partitions(database, name).await.is_some_and(|p| p.iter().any(|p| only(p)))
 }

@@ -293,7 +293,7 @@ async fn rows_are_locked_by_a_reader() {
         ("SELECT count(*) FROM lk FOR UPDATE", "FOR UPDATE is not allowed with aggregate functions"),
         ("SELECT DISTINCT v FROM lk FOR UPDATE", "FOR UPDATE is not allowed with DISTINCT clause"),
         ("SELECT v FROM lk GROUP BY v FOR SHARE", "FOR SHARE is not allowed with GROUP BY clause"),
-        ("SELECT x.id FROM lk x JOIN lk y ON x.id = y.id FOR UPDATE", "FOR UPDATE of column-only table \"lk\" is not supported in a join: lock its rows by a query of that table alone"),
+        ("SELECT x.id FROM lk y LEFT JOIN lk x ON x.id = y.id FOR UPDATE", "FOR UPDATE cannot be applied to the nullable side of an outer join"),
     ] {
         assert_eq!(said(&db, &mut b, sql).await, format!("0A000 {want}"), "{sql}");
     }
@@ -343,6 +343,74 @@ async fn skip_locked_passes_over_held_rows_of_its_table_only() {
     // A lock asks no check or key about the row.
     ok(&db, &mut a, "ALTER TABLE sk ADD CONSTRAINT small CHECK (id < 10) NOT VALID").await;
     assert_eq!(said(&db, &mut b, "SELECT id FROM sk WHERE id = 15 FOR UPDATE").await, "15 SELECT 1");
+}
+
+/// In a join, through a view, a derived table and a parent of several
+/// column-only partitions: the rows PostgreSQL gives, each held from others.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_are_locked_in_a_join_a_view_and_a_parent() {
+    let _on = SWITCH.read().await;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let (mut a, mut b) = (session(&db), session(&db));
+    ok(&db, &mut a, "CREATE TABLE jl (id INT, v INT, w DOUBLE PRECISION) USING column_only").await;
+    ok(&db, &mut a, "INSERT INTO jl SELECT i, i % 10, i FROM generate_series(1, 40) i").await;
+    move_now(&db, "jl").await;
+    ok(&db, &mut a, "INSERT INTO jl VALUES (41, NULL, 1), (NULL, NULL, 2)").await;
+    ok(&db, &mut a, "CREATE TABLE jr (id INT PRIMARY KEY, t TEXT)").await;
+    ok(&db, &mut a, "INSERT INTO jr SELECT i, 'r' || i FROM generate_series(1, 10) i").await;
+    ok(&db, &mut a, "CREATE VIEW jv AS SELECT id, v + 1 AS v1 FROM jl WHERE id < 30").await;
+    let count = "SELECT count(*), sum(id), sum(v), sum(w) FROM jl";
+    let was = line(&db, &mut a, count).await;
+    let held = "SELECT count(*) FROM (SELECT id FROM jl FOR UPDATE SKIP LOCKED) z";
+    for (sql, want, left) in [
+        (
+            "SELECT x.id, r.t FROM jl x JOIN jr r ON r.id = x.v WHERE x.id <= 12 ORDER BY 1 FOR UPDATE",
+            "1,r1;11,r1;12,r2;2,r2;3,r3;4,r4;5,r5;6,r6;7,r7;8,r8;9,r9 SELECT 11",
+            31,
+        ),
+        ("SELECT x.id, y.id FROM jl x, jl y WHERE x.id = y.v AND x.id < 3 FOR UPDATE OF y", "1,1;1,11;1,21;1,31;2,12;2,2;2,22;2,32 SELECT 8", 34),
+        ("SELECT x.id FROM jl x LEFT JOIN jr r ON r.id = x.v WHERE x.id > 39 OR x.id IS NULL FOR UPDATE OF x", ";40;41 SELECT 3", 39),
+        ("SELECT id, v1 FROM jv WHERE v1 > 9 ORDER BY id FOR UPDATE", "19,10;29,10;9,10 SELECT 3", 39),
+        ("SELECT * FROM jv ORDER BY id LIMIT 2 FOR SHARE", "1,2;2,3 SELECT 2", 40),
+        ("SELECT count(*) FROM (SELECT x.id FROM jl x JOIN jr r ON r.id = x.v FOR UPDATE) z", "36 SELECT 1", 6),
+        // Of the row table alone, beside a column-only one.
+        ("SELECT x.id FROM jl x JOIN jr r ON r.id = x.v WHERE x.id = 7 FOR UPDATE OF r", "7 SELECT 1", 42),
+    ] {
+        ok(&db, &mut a, "BEGIN").await;
+        assert_eq!(said(&db, &mut a, sql).await, want, "{sql}");
+        assert_eq!(said(&db, &mut b, held).await, format!("{left} SELECT 1"), "after {sql}");
+        ok(&db, &mut a, "COMMIT").await;
+        assert_eq!(line(&db, &mut b, count).await, was, "after {sql}");
+    }
+    ok(&db, &mut a, "BEGIN").await;
+    let sql = "SELECT x.id FROM jl x JOIN jr r ON r.id = x.v WHERE x.id IN (3, 4) FOR UPDATE";
+    assert_eq!(said(&db, &mut a, sql).await, "3;4 SELECT 2");
+    let e = said(&db, &mut b, &format!("{sql} NOWAIT")).await;
+    assert!(e.starts_with("55P03"), "{e}");
+    assert_eq!(said(&db, &mut b, &format!("{sql} SKIP LOCKED")).await, "SELECT 0");
+    // A row changed while its lock was waited for is given as it is now.
+    let (got, ()) = tokio::join!(said(&db, &mut b, "SELECT x.id, x.w FROM jl x JOIN jr r ON r.id = x.v WHERE x.id = 3 FOR UPDATE"), async {
+        ok(&db, &mut a, "UPDATE jl SET v = 5, w = 77 WHERE id = 3").await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        ok(&db, &mut a, "COMMIT").await;
+    });
+    assert_eq!(got, "3,77 SELECT 1");
+    // Through a parent.
+    ok(&db, &mut a, "CREATE TABLE jp (id INT, v INT) PARTITION BY RANGE (id)").await;
+    for (n, from, to) in [(1, 1, 101), (2, 101, 201)] {
+        ok(&db, &mut a, &format!("CREATE TABLE jp_{n} PARTITION OF jp FOR VALUES FROM ({from}) TO ({to})")).await;
+        ok(&db, &mut a, &format!("ALTER TABLE jp_{n} SET ACCESS METHOD column_only")).await;
+    }
+    ok(&db, &mut a, "INSERT INTO jp SELECT i, i % 7 FROM generate_series(1, 200) i").await;
+    move_now(&db, "jp_1").await;
+    ok(&db, &mut a, "BEGIN").await;
+    assert_eq!(said(&db, &mut a, "SELECT id, v FROM jp WHERE id IN (2, 150) FOR UPDATE").await, "150,3;2,2 SELECT 2");
+    assert_eq!(said(&db, &mut b, "SELECT id FROM jp WHERE id IN (1, 2, 150, 151) FOR UPDATE SKIP LOCKED").await, "1;151 SELECT 2");
+    assert_eq!(ok(&db, &mut a, "SELECT id FROM jp FOR UPDATE").await, 200);
+    assert_eq!(said(&db, &mut b, "SELECT id FROM jp ORDER BY id LIMIT 3 FOR UPDATE SKIP LOCKED").await, "SELECT 0");
+    ok(&db, &mut a, "COMMIT").await;
+    assert_eq!(said(&db, &mut b, "SELECT id FROM jp ORDER BY id DESC LIMIT 2 FOR UPDATE SKIP LOCKED").await, "199;200 SELECT 2");
+    assert_eq!(line(&db, &mut b, "SELECT count(*), sum(v), count(DISTINCT id) FROM jp").await, "200|598|200");
 }
 
 /// More rows than one condition names are found by one look at the table, in
