@@ -348,10 +348,12 @@ cluster (sharding.md §12).
   it can be restored from, and until then the bundles it needs are kept.
 - A table moved to another location, a database restored, branched or taken into
   backups: each needs a snapshot at once, whose id ends in `-change`. They do
-  not count in `--s3-retain-snapshots`. `--s3-retain-change-snapshots` of them
-  are kept beside it, and more while fewer scheduled ones exist, so at most the
-  sum of the two is kept. Past that, the database with the most of them loses
-  its oldest first; one older than every other snapshot kept goes with them.
+  not use up `--s3-retain-snapshots`: that many scheduled ones are kept, and the
+  newest that many of any kind, so every point past the oldest of those can be
+  restored to. Of the older ones taken for a change,
+  `--s3-retain-change-snapshots` are kept too. At most twice
+  `--s3-retain-snapshots` plus those, then. Past that, one that only copied new
+  databases goes first, then the oldest of the database with the most.
   `BACKUP ROLLOVER` still leaves one snapshot.
 - A snapshot that a restore on the same server is reading is kept until a prune
   after the restore, also past these numbers.
