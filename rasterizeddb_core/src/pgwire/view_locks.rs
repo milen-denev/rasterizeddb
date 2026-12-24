@@ -549,6 +549,9 @@ fn without_queries(list: &str) -> String {
 /// and is not one a NULL passes. Told from the words, and in doubt it may: a
 /// row that is not there is not locked.
 fn may_be_joined(toks: &[Tok<'_>], conditions: Range<usize>, label: &str) -> bool {
+    // Words of a condition that are no column's name.
+    const OF_A_CONDITION: [&str; 13] =
+        ["IS", "NULL", "ISNULL", "NOTNULL", "TRUE", "FALSE", "IN", "LIKE", "ILIKE", "BETWEEN", "ANY", "ALL", "SOME"];
     let word = |i: usize| match toks.get(i) {
         Some(Tok::Word { text, quoted }) => Some(lock_set::column_key(text, *quoted)),
         _ => None,
@@ -556,7 +559,7 @@ fn may_be_joined(toks: &[Tok<'_>], conditions: Range<usize>, label: &str) -> boo
     let is = |i: usize, kw: &str| toks.get(i).is_some_and(|t| is_kw(t, kw));
     conditions.clone().any(|i| {
         let Some(name) = word(i) else { return false };
-        if lock_set::reserved(&toks[i]) || toks.get(i + 1) == Some(&Tok::Punct('(')) {
+        if lock_set::reserved(&toks[i]) || OF_A_CONDITION.iter().any(|w| is(i, w)) || toks.get(i + 1) == Some(&Tok::Punct('(')) {
             return false;
         }
         let qualified = toks.get(i + 1) == Some(&Tok::Punct('.'));
@@ -565,7 +568,7 @@ fn may_be_joined(toks: &[Tok<'_>], conditions: Range<usize>, label: &str) -> boo
             return false;
         }
         let after = if qualified { i + 3 } else { i + 1 };
-        !(is(after, "IS") && is(after + 1, "NULL"))
+        !(is(after, "IS") && is(after + 1, "NULL") || is(after, "ISNULL"))
     })
 }
 
