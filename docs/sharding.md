@@ -698,10 +698,12 @@ shards can half-apply. It is a resumable procedure.
    authority appends `SCHEMA{epoch = n+1, ddl_id, sql}`. DDL that
    reads or rewrites rows (and `TRUNCATE`, `VACUUM`) runs on every shard over
    the partitions it holds; a client's statement over all rows stays refused
-   there (`RDB02`). So does that DDL when a gateway sent it to a shard of its
-   own choice (a `DO` block, a function call, several statements in one
-   Query): the gateway tells the shard when its client named it by a route
-   key (`SET rdb.shard_named = on`), and only then does the shard run it.
+   there (`RDB02`). So does any schema change, of rows or not, when a gateway
+   sent it to a shard of its own choice (a `DO` block, a function call, a
+   native request without `route=`): the gateway tells the shard when its
+   client named it by a route key (`SET rdb.shard_named = on`), and only then
+   does the shard run it. Temporary tables, a map of one shard, a pinned role
+   and a database the shard holds whole are exempt.
 2. Each shard leader applies `DdlApply{ddl_id, epoch, sql}` idempotently, records
    it, and acks a **schema fingerprint** per table: a 128-bit hash of
    `TableSchema` including every `write_order`, the dropped-column history and
@@ -1158,6 +1160,23 @@ first key level, when TYPE hashes as that level does), so they read only the
 moving range and never reach another shard's span. During the last, fenced
 round a gateway holds an autocommit statement refused `57P03 … fenced for a
 move` and retries it (up to `retries`, 200 ms apart) instead of failing it.
+
+**Schema changes during a move, as built.** Finish them before a move, or
+send them after it. What is sent while one runs is done whole on a shard or
+refused whole there; no row is lost or on both shards:
+
+| When | A rewrite, `ADD COLUMN … DEFAULT` or `TRUNCATE` on the source | On the destination |
+|---|---|---|
+| Blocks fenced | `57P03`, nothing changed | done |
+| New map installed, until the source gives the blocks up | `RDB02`, nothing changed | done |
+| After | done | done |
+
+- Send a refused statement to that shard again after the move.
+- A `TRUNCATE` meant for every shard is sent to every shard again: rows the
+  move copied after the destination's `TRUNCATE` are still there.
+- A partitioned table made on the source while a move runs is not among the
+  tables it copies. The move finds it once the source is fenced, fails and is
+  undone; run it again.
 
 **Offline (phase 2), after the span edits of §5.2 exist.**
 

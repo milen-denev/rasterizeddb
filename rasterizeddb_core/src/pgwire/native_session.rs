@@ -349,6 +349,11 @@ pub(crate) fn parse_simple(request: &[u8]) -> Option<Result<(SimpleOptions, &[u8
                     )));
                 }
             },
+            // The gateway's, which has read it; it stands in the request to
+            // say that the client named the shard (`one_shard`).
+            #[cfg(feature = "sharding")]
+            "route" if rasterizeddb_router::rshard::parse_native_route(value).is_some()
+                || rasterizeddb_router::rshard::parse_native_text_route(value).is_some() => {}
             other => {
                 return Some(Err(format!(
                     "this server does not know the simple-query option '{other}'"
@@ -1109,6 +1114,11 @@ impl NativeSession {
         if super::certified_ddl(stmt) {
             return true;
         }
+        // Refused there (`run_in`), where the temporary tables are known.
+        #[cfg(feature = "sharding")]
+        if super::one_shard::concerns(database, stmt) {
+            return true;
+        }
         // A query over columnar tables: the session path hands it to the
         // vectorised engine whole, before anything splits its subqueries.
         #[cfg(feature = "columnar")]
@@ -1683,6 +1693,21 @@ impl NativeSession {
                 }
             },
         };
+        // One of several is refused where they run; alone, a gateway takes it
+        // to its home shard, whatever it is (as in [`Self::run_in`]).
+        #[cfg(feature = "sharding")]
+        if super::one_shard::concerns(&self.database, query)
+            && split_statements(query).len() == 1
+            && !state.transaction.as_ref().is_some_and(|t| t.failed)
+            && let Some((code, message)) = super::one_shard::refusal(&self.database, state, query)
+        {
+            let _ = fail_statement(state, &mut sink, code, &message).await;
+            state.error_in_batch = false;
+            state.statement_failed = false;
+            let status = state.ready_status();
+            let _ = send_ready_for_query(&mut sink, status).await;
+            return sink.out;
+        }
         let ran = match &run.cancel {
             // Each statement publishes itself in the slot as it starts
             // (`execute_recorded`), as a pgwire session's statements do.
@@ -1785,6 +1810,21 @@ impl NativeSession {
                 );
             }
         };
+
+        // A gateway takes a request without a route key to its home shard,
+        // whatever the statement is.
+        #[cfg(feature = "sharding")]
+        let refused = match state.transaction.as_ref().is_some_and(|t| t.failed) {
+            true => None,
+            false => super::one_shard::refusal(&self.database, state, stmt),
+        };
+        #[cfg(not(feature = "sharding"))]
+        let refused: Option<(&'static str, String)> = None;
+        if let Some((code, message)) = refused {
+            let _ = fail_statement(state, &mut sink, code, &message).await;
+            state.statement_failed = false;
+            return native_error(code, &message);
+        }
 
         let ran = answered(execute_recorded(&self.database, state, &mut sink, stmt, &[], false, None)).await;
         let engine = state.native_result.take();

@@ -754,8 +754,12 @@ fn a_simple_query_header_is_read_or_refused() {
     assert_eq!(options.cancel.as_deref(), Some("a-B_9"));
     assert_eq!(options.rows, Some(10));
     assert_eq!(text, b"SELECT 1; SELECT 2");
+    // A gateway's client names its shard so.
+    #[cfg(feature = "sharding")]
+    assert!(parse_simple(b"\x01SIMPLE:route=i42,rows=1;SELECT 1").unwrap().is_ok());
     for bad in [
         &b"\x01SIMPLE:rows=10"[..],
+        b"\x01SIMPLE:route=42;SELECT 1",
         b"\x01SIMPLE:rows=ten;SELECT 1",
         b"\x01SIMPLE:rows=1,rows=2;SELECT 1",
         b"\x01SIMPLE:cancel=a b;SELECT 1",

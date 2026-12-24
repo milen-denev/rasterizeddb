@@ -813,7 +813,7 @@ async fn move_tenant(args: &Args, options: &Options) -> std::result::Result<(), 
         .map(|(t, c)| Ok((t.clone(), selection.filter(c, "")?)))
         .collect::<std::result::Result<_, String>>()?;
     let Selection::Tenant(tenant) = selection else { unreachable!() };
-    let engine = match begin_move(args, &src, &dst, block, block + 1).await {
+    let engine = match begin_move(args, &src, &dst, &filters, block, block + 1).await {
         Ok(engine) => engine,
         Err(e) => return Err(undo_move(is_shard(&src).await && is_shard(&dst).await, &src, &dst, (from, to), block, block + 1, &filters, e).await),
     };
@@ -1486,7 +1486,7 @@ async fn apply_moves(
             .iter()
             .map(|(t, c, k)| Ok((t.clone(), selection.filter(c, k)?)))
             .collect::<std::result::Result<_, String>>()?;
-        let engine = match begin_move(args, &src, &dst, mv.lo, mv.hi).await {
+        let engine = match begin_move(args, &src, &dst, &filters, mv.lo, mv.hi).await {
             Ok(engine) => engine,
             Err(e) => return Err(undo_move(is_shard(&src).await && is_shard(&dst).await, &src, &dst, (mv.from, mv.to), mv.lo, mv.hi, &filters, e).await),
         };
@@ -1952,7 +1952,14 @@ fn fail_point(point: &str, what: &str) -> std::result::Result<(), String> {
 /// Before a copy into `dst` of blocks `[lo, hi)` from `src`, on shards: the
 /// source's writes there fenced, the destination's span taken in (B2).
 /// Plain servers need the operator's `--fenced`.
-async fn begin_move(args: &Args, src: &Client, dst: &Client, lo: u64, hi: u64) -> std::result::Result<bool, String> {
+async fn begin_move(
+    args: &Args,
+    src: &Client,
+    dst: &Client,
+    tables: &[(String, String)],
+    lo: u64,
+    hi: u64,
+) -> std::result::Result<bool, String> {
     let engine = is_shard(src).await && is_shard(dst).await;
     if args.has("online") {
         // B4.4: the destination takes the range at once and the source keeps
@@ -1969,6 +1976,7 @@ async fn begin_move(args: &Args, src: &Client, dst: &Client, lo: u64, hi: u64) -
         clear_leftovers(dst, lo, hi).await?;
         src.run(&format!("SHARD FENCE RANGE {lo:#x} {hi:#x}")).await.map_err(|e| format!("fencing the source: {e}"))?;
         drain_writers(src).await?;
+        none_made_since(src, tables).await?;
         if let Err(e) = dst.run(&format!("SHARD TAKE RANGE {lo:#x} {hi:#x}")).await {
             let _ = src.run(&format!("SHARD UNFENCE RANGE {lo:#x} {hi:#x}")).await;
             return Err(format!("taking the range on the destination: {e}"));
@@ -2024,6 +2032,17 @@ async fn drain_writers(src: &Client) -> std::result::Result<(), String> {
     }
 }
 
+/// With the source fenced: no partitioned table was made there since the
+/// move listed the ones it copies. The hand-off gives the blocks up in every
+/// one, and rows written to a new table before the fence would be left behind
+/// on the source, where nothing reads them.
+async fn none_made_since(src: &Client, tables: &[(String, String)]) -> std::result::Result<(), String> {
+    match partitioned_names(src).await?.into_iter().find(|name| !tables.iter().any(|(t, _)| t == name)) {
+        Some(name) => Err(format!("{name} was made while the move ran, and is not among the tables it copies: run the move again")),
+        None => Ok(()),
+    }
+}
+
 /// How many changed rows an unfenced round may still find before the
 /// source is fenced for the last one.
 const ONLINE_CONVERGED: u64 = 256;
@@ -2050,6 +2069,7 @@ async fn online_tail(src: &Client, dst: &Client, tables: &[(String, String)], lo
     src.run(&format!("SHARD FENCE RANGE {lo:#x} {hi:#x}")).await.map_err(|e| format!("fencing the source: {e}"))?;
     let finish = async {
         drain_writers(src).await?;
+        none_made_since(src, tables).await?;
         let mut changed = 0;
         for (table, filter) in tables {
             changed += sync_table(src, dst, table, filter).await?;

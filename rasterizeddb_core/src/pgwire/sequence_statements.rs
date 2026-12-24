@@ -105,6 +105,8 @@ where
     if let Err(e) = sequence_catalog::ensure_loaded(database).await {
         return fail_statement(state, stream, "XX000", &e).await;
     }
+    // A restart that rolled back puts its counter back before this reads it.
+    crate::core::rql::executor::settle_restarts(database);
     let tx = state.current_tx();
     let block = state.statement_tx.or(state.transaction.as_ref().map(|t| t.id));
     match statement {

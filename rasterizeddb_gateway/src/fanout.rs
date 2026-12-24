@@ -2231,6 +2231,8 @@ impl Session {
     /// cached login keys are dropped, so a new password counts at once.
     pub(crate) async fn role_stmt<S: AsyncWrite + Unpin>(&mut self, conn: &mut S, text: &str) -> io::Result<Option<Outcome>> {
         let _ = conn;
+        // (One shard takes the statement as it takes any.)
+        let text = if self.core.map().shards().len() > 1 { crate::session::past_comments(text) } else { text };
         if !crate::session::begins_with_word(text, &["create", "alter", "drop", "comment", "grant", "revoke"]) {
             return Ok(None);
         }
