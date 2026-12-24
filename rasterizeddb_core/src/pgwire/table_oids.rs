@@ -12,14 +12,19 @@
 //!   [`READ_NAME`], which each partition's rows bring along
 //!   (`declared_partition_statements`);
 //! * one that is written is given [`TARGET_OID`] and [`TARGET_NAME`], which
-//!   become the values in each partition's own statement;
+//!   become the values in each partition's own statement; where its rows may
+//!   be in another afterwards, and in a `MERGE`, the partition is told by the
+//!   row's key (`declared_partition_statements::ByKey`);
+//! * a query grouped by `ROLLUP`, `CUBE` or `GROUPING SETS` reads its table
+//!   through a derived one that has the two columns;
 //! * on the side of an outer join that may have no row it is NULL when a
 //!   column that is never NULL is.
 //!
 //! A `*` beside such a column is written as the columns it means.
 
 use super::temp_tables::TempTable;
-use super::view_locks::{Item, Source, TAIL, bare, items};
+use super::declared_partition_statements::ByKey;
+use super::view_locks::{Item, Source, TAIL, bare, items, merged_columns};
 use super::*;
 use crate::core::rql::catalog_model::{catalogue_relation_oid, oid_of};
 use crate::core::rql::lock_set::{self, CteItem, Tok, is_kw};
@@ -131,7 +136,8 @@ async fn read(
         return Ok(None);
     }
     let text = fold_core_statement(&stripped);
-    let mut parents: HashSet<String> = HashSet::new();
+    let mut parents: HashMap<String, Option<ByKey>> = HashMap::new();
+    let writes = ["MERGE", "UPDATE"].iter().any(|w| contains_ignore_ascii_case(&text, w.as_bytes()));
     if !described && crate::core::rql::declared_partitions::may_name_a_parent(database, &text).await {
         // The list may hold a name no parent has any more.
         let mut asked: HashSet<String> = HashSet::new();
@@ -153,7 +159,13 @@ async fn read(
                 .await
                 .map_err(|e| (sqlstate_for(&e), e))?;
             if !partitions.is_empty() {
-                parents.insert(name);
+                let by_key = match writes {
+                    true => super::declared_partition_statements::by_key(database, &name, tx)
+                        .await
+                        .map_err(|(_, message)| (sqlstate_for(&message), message))?,
+                    false => None,
+                };
+                parents.insert(name, by_key);
             }
         }
     }
@@ -182,6 +194,8 @@ struct Table {
     columns: Vec<String>,
     /// A column that is never NULL.
     never_null: Option<String>,
+    /// The columns that name one row, or none.
+    key: Vec<String>,
     parent: bool,
 }
 
@@ -210,6 +224,9 @@ struct Arm {
     order: Range<usize>,
     /// Joined by `USING` or `NATURAL`.
     merges_columns: bool,
+    /// Grouped by `ROLLUP`, `CUBE` or `GROUPING SETS`: what it groups by is
+    /// NULL in some of its rows.
+    rolls: bool,
 }
 
 /// Where a reference was found.
@@ -235,12 +252,14 @@ enum Value {
     /// The columns of a relation read, or of the one written.
     Read,
     Target,
+    /// By the key of the row written, a row of the relation of this name.
+    ByKey(String),
 }
 
 struct Reader<'a> {
     database: &'a Database,
     temps: &'a [TempTable],
-    parents: &'a HashSet<String>,
+    parents: &'a HashMap<String, Option<ByKey>>,
     described: bool,
     text: &'a str,
     toks: &'a [Tok<'a>],
@@ -303,7 +322,8 @@ impl<'a> Reader<'a> {
             return Some(Table {
                 never_null: never_null.map(|f| f.name.clone()),
                 columns: fields.iter().map(|f| f.name.clone()).collect(),
-                parent: temporary.is_none() && self.parents.contains(name),
+                key: crate::core::rql::triggers::key_columns(schema).unwrap_or_default(),
+                parent: temporary.is_none() && self.parents.contains_key(name),
                 shown,
             });
         }
@@ -398,14 +418,16 @@ impl<'a> Reader<'a> {
             _ => end..end,
         };
         let from = from.map_or(tail..tail, |f| f + 1..tail);
+        let group = clause("GROUP", &["HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"]);
         Arm {
+            rolls: group.clone().any(|k| ["ROLLUP", "CUBE", "GROUPING"].iter().any(|w| self.is(k, w))),
             reach: at..end,
             items: self.read_items(from.clone()),
             merges_columns: self.find(from.clone(), &["USING", "NATURAL"]).is_some(),
             writes: false,
             merges: false,
             list: list..if from.is_empty() { tail } else { from.start - 1 },
-            group: clause("GROUP", &["HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"]),
+            group,
             order: clause("ORDER", &["LIMIT", "OFFSET", "FETCH", "FOR"]),
             from,
         }
@@ -434,6 +456,7 @@ impl<'a> Reader<'a> {
             list: returning.map_or(end..end, |r| r + 1..end),
             group: end..end,
             order: end..end,
+            rolls: false,
         };
         let both = |target: Range<usize>, read: Range<usize>| {
             let mut all = self.read_items(target)?;
@@ -666,7 +689,113 @@ impl<'a> Reader<'a> {
         depth == 0
     }
 
-    fn value_of(&self, found: &Found, anew: &mut HashSet<(usize, usize, usize)>) -> Result<(Value, Table), Refusal> {
+    /// The partitions of the table `item` names, by their keys.
+    fn by_key(&self, item: &Item) -> Option<(&str, &ByKey)> {
+        let Source::Relation(name) = &item.source else { return None };
+        let lower = name.to_ascii_lowercase();
+        [name.as_str(), lower.as_str()].iter().find_map(|name| {
+            let (name, by_key) = self.parents.get_key_value(*name)?;
+            Some((name.as_str(), by_key.as_ref()?))
+        })
+    }
+
+    /// Whether the token `k` is the name of an aggregate that is called, and
+    /// not over a window.
+    fn calls_an_aggregate(&self, k: usize) -> bool {
+        if !matches!(self.toks[k], Tok::Word { quoted: false, .. })
+            || !self.punct(k + 1, '(')
+            || !crate::core::sql_scan::contains_aggregate_call(&self.text[self.spans[k].start..self.spans[k + 1].end])
+        {
+            return false;
+        }
+        let mut after = lock_set::past_parens(self.toks, k + 1);
+        if self.is(after, "WITHIN") && self.is(after + 1, "GROUP") {
+            after = lock_set::past_parens(self.toks, after + 2);
+        }
+        if self.is(after, "FILTER") {
+            after = lock_set::past_parens(self.toks, after + 1);
+        }
+        !self.is(after, "OVER")
+    }
+
+    /// The parenthesis the token `at` stands in, no further back than `from`.
+    fn opening(&self, from: usize, at: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        (from..at).rev().find(|&k| match self.toks[k] {
+            Tok::Punct(')') => {
+                depth += 1;
+                false
+            }
+            Tok::Punct('(') if depth > 0 => {
+                depth -= 1;
+                false
+            }
+            Tok::Punct('(') => true,
+            _ => false,
+        })
+    }
+
+    /// How `arm`, grouped or with an aggregate, reads its table's column at
+    /// the token `i`.
+    fn grouped(&self, level: usize, arm: &Arm, i: usize, table: &Table) -> Grouped {
+        if arm.writes {
+            return Grouped::Fine;
+        }
+        let end = arm.reach.end;
+        let having = match self.find(arm.from.end.max(arm.list.end)..end, &["HAVING"]) {
+            Some(at) => at + 1..self.find(at + 1..end, &["WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"]).unwrap_or(end),
+            None => end..end,
+        };
+        if ![&arm.list, &arm.order, &having].iter().any(|place| place.contains(&i)) {
+            return Grouped::Fine;
+        }
+        let aggregates = |range: &Range<usize>| range.clone().any(|k| self.level_of[k] == level && self.calls_an_aggregate(k));
+        if arm.group.is_empty() && having.is_empty() && !aggregates(&arm.list) && !aggregates(&arm.order) {
+            return Grouped::Fine;
+        }
+        let mut inside = i;
+        while let Some(open) = self.opening(arm.reach.start, inside) {
+            if open > 0 && (self.is(open - 1, "FILTER") || self.is(open - 1, "GROUP") || self.calls_an_aggregate(open - 1)) {
+                return Grouped::Fine;
+            }
+            inside = open;
+        }
+        if arm.group.clone().any(|k| self.is_the_column(k)) {
+            return Grouped::Fine;
+        }
+        // By an item of the list that has the column: its number, or its name.
+        let mut list = Vec::new();
+        let mut at = arm.list.start;
+        while let Some(item) = self.item_in(&arm.list, at) {
+            at = item.end + 1;
+            list.push(item);
+        }
+        let has_it = |item: &Range<usize>| item.clone().any(|k| self.is_the_column(k));
+        let by_an_item = arm.group.clone().any(|k| match &self.toks[k] {
+            Tok::Word { text, quoted } => list.iter().any(|item| {
+                item.len() > 1
+                    && matches!(&self.toks[item.end - 1], Tok::Word { text: alias, quoted: q }
+                        if lock_set::column_key(alias, *q) == lock_set::column_key(text, *quoted))
+                    && has_it(item)
+            }),
+            _ => self.text[self.spans[k].clone()].parse::<usize>().is_ok_and(|n| n > 0 && list.get(n - 1).is_some_and(has_it)),
+        });
+        if by_an_item {
+            return Grouped::Fine;
+        }
+        let names = |column: &String| {
+            arm.group
+                .clone()
+                .any(|k| matches!(&self.toks[k], Tok::Word { text, quoted } if lock_set::column_key(text, *quoted) == *column))
+        };
+        if !arm.rolls && !table.key.is_empty() && table.key.iter().all(names) {
+            return Grouped::ByRow;
+        }
+        Grouped::No
+    }
+
+    /// What the reference at the token `i` reads.
+    fn value_of(&self, found: &Found, i: usize, anew: &mut HashSet<(usize, usize, usize)>) -> Result<(Value, Table), Refusal> {
         let arm = &self.arms_of(found.level)[found.arm];
         let item = &arm.items.as_ref().expect("its items were read")[found.item].0;
         let table = self.table_of(item).expect("it was found there");
@@ -674,9 +803,35 @@ impl<'a> Reader<'a> {
             return Ok((Value::Constant, table));
         }
         let target = arm.writes && found.item == 0;
-        if arm.merges && table.parent {
-            let message = format!("{NAME} of a partitioned table in a MERGE is not supported: \"{}\" is one", table.shown);
-            return Err(("0A000", message));
+        if arm.merges && table.parent && target {
+            let Some((name, _)) = self.by_key(item) else {
+                let message = format!(
+                    "{NAME} of the table a MERGE writes is not supported where its partitions are made as rows come: \"{}\" is one",
+                    table.shown
+                );
+                return Err(("0A000", message));
+            };
+            return Ok((Value::ByKey(name.to_string()), table));
+        }
+        // An `UPDATE` that sets the key, where the row it gives back may be in
+        // another partition than it was.
+        if target
+            && table.parent
+            && arm.list.contains(&i)
+            && self.is(arm.reach.start.wrapping_sub(1), "SET")
+            && let Some((name, by_key)) = self.by_key(item)
+        {
+            let end = self.find(arm.reach.clone(), &["FROM", "WHERE", "RETURNING"]).unwrap_or(arm.reach.end);
+            let sets_the_key = self.toks[arm.reach.start..end]
+                .iter()
+                .any(|t| matches!(t, Tok::Word { text, quoted } if by_key.is_key(&lock_set::column_key(text, *quoted))));
+            if sets_the_key {
+                return Ok((Value::ByKey(name.to_string()), table));
+            }
+        }
+        if (arm.merges && table.parent) || (arm.rolls && !table.parent) {
+            anew.insert((found.level, found.arm, found.item));
+            return Ok((Value::Read, table));
         }
         let value = match &table.never_null {
             _ if table.parent => {
@@ -691,6 +846,15 @@ impl<'a> Reader<'a> {
         };
         Ok((value, table))
     }
+}
+
+/// How a grouped query reads the column.
+#[derive(PartialEq)]
+enum Grouped {
+    Fine,
+    /// It is grouped by the table's key, which says what the column is.
+    ByRow,
+    No,
 }
 
 /// The parenthesis that closes the group the token `at` stands in.
@@ -740,7 +904,7 @@ fn written(
     database: &Database,
     temps: &[TempTable],
     text: &str,
-    parents: &HashSet<String>,
+    parents: &HashMap<String, Option<ByKey>>,
     described: bool,
 ) -> Result<Option<String>, Refusal> {
     let (toks, spans) = lock_set::tokens_spanned(text);
@@ -763,6 +927,8 @@ fn written(
     let mut named: HashMap<(usize, usize), Option<Form>> = HashMap::new();
     // The tables read through a derived table that has the column.
     let mut anew: HashSet<(usize, usize, usize)> = HashSet::new();
+    // The queries grouped by a partitioned table's key alone.
+    let mut by_row: HashSet<(usize, usize, String)> = HashSet::new();
     let mut reads = contains_ignore_ascii_case(text, READ_OID.as_bytes());
     for i in 0..toks.len() {
         if !reader.is_the_column(i) || reader.punct(i + 1, '(') || reader.punct(i + 1, '.') {
@@ -857,12 +1023,17 @@ fn written(
             }) && own_arm.is_some_and(|n| reader.arms_of(own_level)[n].list.contains(&i));
             form = if compared || asked { Form::Oid } else { Form::Name };
         }
-        let (value, table) = reader.value_of(&found, &mut anew)?;
+        let (value, table) = reader.value_of(&found, i, &mut anew)?;
         reads |= matches!(value, Value::Read);
         let label = {
             let arm = &reader.arms_of(found.level)[found.arm];
             let items = arm.items.as_deref().unwrap_or_default();
             if found.own && items.len() == 1 { String::new() } else { format!("{}.", bare(&items[found.item].0.label)) }
+        };
+        let by_key = |name: &str, form: Form| {
+            let item = &reader.arms_of(found.level)[found.arm].items.as_ref().expect("its items were read")[found.item].0;
+            let partitions = parents.get(name).and_then(Option::as_ref).expect("it was found there");
+            partitions.case(&bare(&item.label), if form == Form::Oid { oid_text } else { name_text })
         };
         let write = |form: Form| {
             let plain = match form {
@@ -874,6 +1045,7 @@ fn written(
                 Value::Nullable(column) => format!("CASE WHEN {column} IS NULL THEN NULL ELSE {plain} END"),
                 Value::Read => format!("{label}{}", if form == Form::Oid { READ_OID } else { READ_NAME }),
                 Value::Target => (if form == Form::Oid { TARGET_OID } else { TARGET_NAME }).to_string(),
+                Value::ByKey(name) => by_key(name, form),
             }
         };
         let span = spans[at.start].start..spans[at.end - 1].end;
@@ -881,9 +1053,20 @@ fn written(
         // Grouped by the one it is grouped by the other, so both may be
         // selected.
         if let Some(item) = arm.and_then(|(_, arm)| reader.item_in(&arm.group, i)) {
-            if item.clone().any(|k| ["ROLLUP", "CUBE", "GROUPING"].iter().any(|w| reader.is(k, w))) {
-                let message = format!("{NAME} in ROLLUP, CUBE or GROUPING SETS is not supported: group by it in a query of its own");
-                return Err(("0A000", message));
+            // Alone in a list of sets, or beside others in one set.
+            if item != at
+                && matches!(value, Value::Read)
+                && item.clone().any(|k| ["ROLLUP", "CUBE", "GROUPING"].iter().any(|w| reader.is(k, w)))
+                && at.start.checked_sub(1).is_some_and(|k| reader.punct(k, '(') || reader.punct(k, ','))
+                && (reader.punct(at.end, ')') || reader.punct(at.end, ','))
+            {
+                let both = format!("{}, {}", write(Form::Oid), write(Form::Name));
+                let of_sets = reader
+                    .opening(item.start, at.start)
+                    .and_then(|open| open.checked_sub(1))
+                    .is_some_and(|k| ["ROLLUP", "CUBE", "SETS"].iter().any(|w| reader.is(k, w)));
+                edits.push((span, if of_sets { format!("({both})") } else { both }));
+                continue;
             }
             if item == at && !matches!(value, Value::Constant) {
                 edits.push((span, format!("{}, {}", write(Form::Oid), write(Form::Name))));
@@ -905,11 +1088,26 @@ fn written(
                 continue;
             }
         }
+        if found.own
+            && let Some((n, arm)) = arm
+        {
+            match reader.grouped(own_level, arm, i, &table) {
+                Grouped::No => {
+                    let name = &arm.items.as_deref().unwrap_or_default()[found.item].0.label;
+                    let message = format!("column \"{name}.{NAME}\" must appear in the GROUP BY clause or be used in an aggregate function");
+                    return Err(("42803", message));
+                }
+                Grouped::ByRow if matches!(value, Value::Read) => {
+                    by_row.insert((own_level, n, label.clone()));
+                }
+                Grouped::ByRow | Grouped::Fine => {}
+            }
+        }
         let mut new = write(form);
         let operator = |k: Option<usize>| {
             k.and_then(|k| toks.get(k)).is_some_and(|t| matches!(t, Tok::Punct(c) if !matches!(c, '(' | ')' | ',' | ';')))
         };
-        if matches!(value, Value::Nullable(_)) && (operator(at.start.checked_sub(1)) || operator(Some(at.end))) {
+        if matches!(value, Value::Nullable(_) | Value::ByKey(_)) && (operator(at.start.checked_sub(1)) || operator(Some(at.end))) {
             new = format!("({new})");
         }
         // PostgreSQL names the item by the column.
@@ -930,16 +1128,27 @@ fn written(
         }
         edits.push((span, new));
     }
+    for (level, arm, label) in by_row {
+        let end = spans[reader.arms_of(level)[arm].group.end - 1].end;
+        edits.push((end..end, format!(", {label}{READ_OID}, {label}{READ_NAME}")));
+    }
     if reads && !described {
         write_stars_out(&mut reader, &anew, &mut edits)?;
     }
     for (level, arm, item) in anew {
         let item = &reader.arms_of(level)[arm].items.as_ref().expect("its items were read")[item].0;
         let table = reader.table_of(item).expect("it was found there");
-        let (oid, name) = values_of(&table.shown);
+        // (A partitioned table's rows bring them along.)
+        let both = match table.parent {
+            true => format!("{READ_OID}, {READ_NAME}"),
+            false => {
+                let (oid, name) = values_of(&table.shown);
+                format!("{oid} AS {READ_OID}, {name} AS {READ_NAME}")
+            }
+        };
         let columns: Vec<String> = table.columns.iter().map(|c| quote_ident(c)).collect();
         let mut query = format!(
-            "(SELECT {}, {oid} AS {READ_OID}, {name} AS {READ_NAME} FROM {})",
+            "(SELECT {}, {both} FROM {})",
             columns.join(", "),
             &reader.text[item.span.clone()]
         );
@@ -964,7 +1173,8 @@ fn written(
 }
 
 /// Each `*` that would show the columns this module gives a relation, as the
-/// relation's own.
+/// relation's own; and each `NATURAL` join that would join by them, by the
+/// columns it has in common without.
 fn write_stars_out(
     reader: &mut Reader<'_>,
     anew: &HashSet<(usize, usize, usize)>,
@@ -991,12 +1201,12 @@ fn write_stars_out(
                 };
                 stars.push((item, of));
             }
-            if stars.is_empty() {
+            if stars.is_empty() && !arm.merges_columns {
                 continue;
             }
             let Some(items) = &arm.items else {
                 let parent = arm.from.clone().any(|i| {
-                    matches!(&reader.toks[i], Tok::Word { text, quoted } if reader.parents.contains(&lock_set::column_key(text, *quoted)))
+                    matches!(&reader.toks[i], Tok::Word { text, quoted } if reader.parents.contains_key(&lock_set::column_key(text, *quoted)))
                 });
                 if parent {
                     return Err(("0A000", format!("* with {NAME} over a partitioned table in this FROM is not supported: name the columns")));
@@ -1014,10 +1224,28 @@ fn write_stars_out(
             if given.iter().all(Option::is_none) {
                 continue;
             }
-            for (star, of) in stars {
-                if of.is_none() && arm.merges_columns {
-                    return Err(("0A000", format!("* with {NAME} over a join by USING or NATURAL is not supported: name the columns")));
+            // (A written table is not one of those joined.)
+            let joined = usize::from(arm.writes);
+            let merged = arm.merges_columns.then(|| {
+                let columns: Option<Vec<Vec<String>>> =
+                    items[joined..].iter().map(|(item, _)| reader.table_of(item).map(|t| t.columns)).collect();
+                let items: Vec<Item> = items[joined..].iter().map(|(item, _)| item.clone()).collect();
+                merged_columns(reader.toks, reader.spans, arm.from.clone(), &items, &columns?)
+            });
+            let unknown = || {
+                let message = format!("{NAME} over a join by USING or NATURAL with what is no table is not supported here: name the columns");
+                ("0A000", message)
+            };
+            if given.iter().flatten().count() > 1 && arm.from.clone().any(|k| reader.is(k, "NATURAL")) {
+                let Some(Some((_, naturals))) = &merged else { return Err(unknown()) };
+                for join in naturals {
+                    edits.push((join.word.clone(), String::new()));
+                    let by: Vec<String> = join.columns.iter().map(|c| quote_ident(c)).collect();
+                    let by = if by.is_empty() { " ON TRUE".to_string() } else { format!(" USING ({})", by.join(", ")) };
+                    edits.push((join.after..join.after, by));
                 }
+            }
+            for (star, of) in stars {
                 let columns = |k: usize| -> String {
                     let label = bare(&items[k].0.label);
                     match &given[k] {
@@ -1033,6 +1261,12 @@ fn write_stars_out(
                         Some(k) if given[k].is_some() => columns(k),
                         _ => continue,
                     },
+                    None if arm.merges_columns => {
+                        let Some(Some((all, _))) = &merged else { return Err(unknown()) };
+                        (0..joined).map(columns).chain(all.iter().cloned()).collect::<Vec<_>>().join(", ")
+                    }
+                    // A `MERGE` shows what it reads first.
+                    None if arm.merges => (1..items.len()).chain(0..1).map(columns).collect::<Vec<_>>().join(", "),
                     None => (0..items.len()).map(columns).collect::<Vec<_>>().join(", "),
                 };
                 edits.push((reader.spans[star.start].start..reader.spans[star.end - 1].end, new));

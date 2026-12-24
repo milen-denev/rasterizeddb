@@ -1830,9 +1830,10 @@ change to the committed version if the row still qualifies (or skips it).
 The oid of the table a row is in, as `pg_class` shows it; of a partitioned
 table's row, the partition's. It is a `bigint` on the wire, as every oid here,
 and `tableoid::regclass` is the table's name as text where it is shown.
-Refused (0A000): grouping by it in `ROLLUP`, `CUBE` or `GROUPING SETS`; that of
-a partitioned table in a `MERGE`; returning it from an `UPDATE` of a partition
-key; and `*` beside it over a partitioned table joined by `USING` or `NATURAL`.
+Refused (0A000), of an analytics table, whose partitions are made as rows come:
+as the target of a `MERGE`, and returned from an `UPDATE` of its time column.
+Refused too: `*` beside it over a partitioned table joined by `USING` or
+`NATURAL` with a derived table, a view or a `WITH` query.
 
 ### Row locks (`FOR UPDATE`, `FOR SHARE`, `SKIP LOCKED`, `NOWAIT`)
 

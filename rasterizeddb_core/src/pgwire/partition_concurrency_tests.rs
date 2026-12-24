@@ -356,26 +356,22 @@ async fn a_write_that_reads_its_own_parent_reads_it_as_it_was() {
     }
 }
 
-/// What a WITH item before a write may not do: be worked out once for each
-/// partition when that shows.
+/// A WITH item before a write that would give each partition's statement
+/// other rows, or write more than once, is run once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_with_item_that_answers_anew_does_not_feed_a_write_of_a_parent() {
+async fn a_with_item_that_answers_anew_feeds_a_write_of_a_parent_once() {
     let db = db().await;
     let mut s = session(&db);
     days(&db, "wv").await;
     ok(&db, &mut s, "INSERT INTO wv VALUES (TIMESTAMPTZ '2026-01-02 00:00:00+00', 4)").await;
     ok(&db, &mut s, "CREATE TABLE wq (id INT)").await;
-    ok(&db, &mut s, "INSERT INTO wq VALUES (1), (2)").await;
-    let before = pg_rows(&db, &mut s, "SELECT count(*)::text, sum(a)::text FROM wv").await;
-    for write in [
-        "WITH q AS (SELECT random() AS r) UPDATE wv SET a = 0 WHERE (SELECT r FROM q) >= 0",
-        "WITH q AS (DELETE FROM wq RETURNING id) DELETE FROM wv USING q WHERE wv.a = q.id",
-    ] {
-        let e = send(&db, &mut s, write).await.expect_err(write);
-        assert!(e.contains("0A000"), "{write}: {e}");
-    }
-    assert_eq!(pg_rows(&db, &mut s, "SELECT count(*)::text, sum(a)::text FROM wv").await, before);
-    assert_eq!(pg_rows(&db, &mut s, "SELECT count(*)::text FROM wq").await[0][0].as_deref(), Some("2"));
+    ok(&db, &mut s, "INSERT INTO wq VALUES (1), (4)").await;
+    let held = "SELECT count(*)::text, sum(a)::text FROM wv";
+    ok(&db, &mut s, "WITH q AS (SELECT random() AS r) UPDATE wv SET a = a + 1 WHERE (SELECT r FROM q) >= 0").await;
+    assert_eq!(pg_rows(&db, &mut s, held).await[0], [Some("4".to_string()), Some("14".to_string())]);
+    ok(&db, &mut s, "WITH q AS (DELETE FROM wq RETURNING id) DELETE FROM wv USING q WHERE wv.a = q.id").await;
+    assert_eq!(pg_rows(&db, &mut s, held).await[0], [Some("3".to_string()), Some("10".to_string())]);
+    assert_eq!(pg_rows(&db, &mut s, "SELECT count(*)::text FROM wq").await[0][0].as_deref(), Some("0"));
 }
 
 /// Such a write beside another writer of its rows loses no update: replayed

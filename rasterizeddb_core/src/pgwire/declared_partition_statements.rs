@@ -79,7 +79,11 @@ impl Loaded {
     /// table with buckets the first key is a row's bucket, as the bounds
     /// name it.
     fn condition(&self, partition: &Partition) -> String {
-        let mut keys = self.quoted_keys();
+        self.condition_over(partition, self.quoted_keys())
+    }
+
+    /// [`Self::condition`] over `keys`, the key columns as they are written.
+    fn condition_over(&self, partition: &Partition, mut keys: Vec<String>) -> String {
         if let Some(n) = self.parent.buckets() {
             keys[0] = format!("{}({}, {n})", crate::core::rql::analytics::BUCKET_FUNCTION, keys[0]);
         }
@@ -141,6 +145,36 @@ async fn load_in(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Resu
         }
         Some(Loaded { parent, kinds, casts, schema, fields })
     }))
+}
+
+/// The partitions of a table, told apart by a row's key: what a row is in
+/// where no partition is read or written by its name (`table_oids`).
+pub(super) struct ByKey {
+    loaded: Loaded,
+}
+
+/// `None` for a table whose partitions are made as its rows come: the one a
+/// new row is in may not be there yet.
+pub(super) async fn by_key(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<Option<ByKey>, Failure> {
+    let loaded = load_in(database, name, tx).await?;
+    Ok(loaded.filter(|l| l.parent.time_unit().is_none() && !l.parent.partitions.is_empty()).map(|loaded| ByKey { loaded }))
+}
+
+impl ByKey {
+    pub(super) fn is_key(&self, column: &str) -> bool {
+        self.loaded.parent.keys.iter().any(|k| k.eq_ignore_ascii_case(column))
+    }
+
+    /// `value` of the partition that takes the row `label`.
+    pub(super) fn case(&self, label: &str, value: impl Fn(&str) -> String) -> String {
+        let mut text = "CASE".to_string();
+        for partition in &self.loaded.parent.partitions {
+            let keys = self.loaded.parent.keys.iter().map(|k| format!("{label}.{}", quote_ident(k))).collect();
+            text.push_str(&format!(" WHEN {} THEN {}", self.loaded.condition_over(partition, keys), value(&partition.name)));
+        }
+        text.push_str(" END");
+        text
+    }
 }
 
 /// Whether the query `stmt` reads more than one partition of the table

@@ -784,10 +784,83 @@ async fn a_partitioned_tables_tableoid_is_the_partitions() {
     }
     assert_eq!(said(&db, &mut s, "SELECT count(*) FROM pt").await, "3");
     for sql in [
-        "UPDATE pt SET k = 19 WHERE id = 1 RETURNING tableoid::regclass",
-        "SELECT tableoid::regclass, count(*) FROM pt GROUP BY ROLLUP (tableoid)",
+        "CREATE TABLE pk (id int PRIMARY KEY, v int) PARTITION BY RANGE (id)",
+        "CREATE TABLE pk1 PARTITION OF pk FOR VALUES FROM (0) TO (2)",
+        "CREATE TABLE pk2 PARTITION OF pk FOR VALUES FROM (2) TO (20)",
+        "INSERT INTO pk VALUES (1, 5), (2, 6)",
     ] {
-        assert!(said(&db, &mut s, sql).await.starts_with("0A000 "), "{sql}");
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, answer) in [
+        // Grouped, in rows where it is NULL too.
+        ("SELECT tableoid::regclass, count(*) FROM pt GROUP BY ROLLUP (tableoid) ORDER BY 2", "p2|1;p1|2;NULL|3"),
+        (
+            "SELECT tableoid::regclass, id, count(*) FROM pt GROUP BY CUBE (tableoid, id) ORDER BY 1, 2",
+            "p1|1|1;p1|2|1;p1|NULL|2;p2|3|1;p2|NULL|1;NULL|1|1;NULL|2|1;NULL|3|1;NULL|NULL|3",
+        ),
+        (
+            "SELECT tableoid::regclass, a, count(*), GROUPING(tableoid) FROM u GROUP BY GROUPING SETS ((tableoid, a), (tableoid), ()) ORDER BY 1, 2",
+            "u|1|1|0;u|4|1|0;u|NULL|2|0;NULL|NULL|2|1",
+        ),
+        ("SELECT p.tableoid::regclass, sum(u.a) FROM pt p JOIN u USING (id) GROUP BY ROLLUP (p.tableoid) ORDER BY 1", "p1|1;NULL|1"),
+        ("SELECT tableoid::regclass, count(*) FROM u WHERE tableoid = 'u'::regclass GROUP BY ROLLUP (1) ORDER BY 1", "u|2;NULL|2"),
+        ("SELECT id, tableoid::regclass FROM u GROUP BY id ORDER BY id", "1|u;4|u"),
+        ("SELECT id, tableoid::regclass, count(*) FROM pk GROUP BY id ORDER BY id", "1|pk1|1;2|pk2|1"),
+        ("SELECT count(*) FILTER (WHERE tableoid = 'p1'::regclass), max(tableoid::regclass::text) FROM pt", "2|p2"),
+        ("SELECT count(*) OVER (), tableoid::regclass FROM u", "2|u;2|u"),
+        ("SELECT max(id) AS tableoid FROM u ORDER BY tableoid", "4"),
+        ("SELECT tableoid, count(*) FROM pt", "42803 column \"pt.tableoid\" MUST"),
+        ("SELECT x.tableoid::regclass, count(*) FROM u x", "42803 column \"x.tableoid\" MUST"),
+        ("SELECT count(*) FROM u HAVING tableoid = 1", "42803 column \"u.tableoid\" MUST"),
+        ("SELECT a, u.tableoid FROM pt JOIN u USING (id) GROUP BY a", "42803 column \"u.tableoid\" MUST"),
+        // Beside a `*` over a join that merges columns.
+        ("SELECT pt.tableoid::regclass, * FROM pt JOIN u USING (id)", "p1|1|1|1"),
+        ("SELECT pt.tableoid::regclass, * FROM u NATURAL JOIN pt", "p1|1|1|1"),
+        ("SELECT pt.tableoid::regclass, * FROM u FULL JOIN pt USING (id) ORDER BY id", "p1|1|1|1;p1|2|NULL|2;p2|3|NULL|15;NULL|4|4|NULL"),
+        (
+            "SELECT x.tableoid::regclass, y.tableoid::regclass, * FROM pt x NATURAL JOIN pt y ORDER BY id",
+            "p1|p1|1|1;p1|p1|2|2;p2|p2|3|15",
+        ),
+        ("SELECT x.id FROM pt x NATURAL JOIN pt AS y WHERE x.tableoid = y.tableoid ORDER BY 1", "1;2;3"),
+        // Of the partition a row is in once it is written.
+        ("UPDATE pt SET k = 19 WHERE id = 1 RETURNING tableoid::regclass, *", "p2|1|19"),
+        ("UPDATE pt x SET k = k - 9 WHERE id = 1 RETURNING x.tableoid::regclass::text || '!', x.k", "p2!|10"),
+        (
+            "MERGE INTO u USING pt ON pt.id = u.id WHEN MATCHED THEN UPDATE SET a = 0 RETURNING pt.tableoid::regclass, *",
+            "p2|1|10|1|0",
+        ),
+        (
+            "MERGE INTO u USING pt ON pt.id = u.id AND pt.tableoid = 'p2'::regclass WHEN MATCHED THEN DELETE \
+             WHEN NOT MATCHED THEN INSERT VALUES (pt.id + 10, pt.tableoid::int * 0) \
+             RETURNING pt.tableoid::regclass, u.tableoid::regclass, u.*",
+            "p1|u|12|0;p2|u|1|0;p2|u|13|0",
+        ),
+        (
+            "MERGE INTO pt USING u ON u.id = pt.id + 10 WHEN MATCHED AND pt.tableoid = 'p1'::regclass THEN UPDATE SET id = 9 \
+             WHEN MATCHED THEN DELETE RETURNING merge_action(), pt.tableoid::regclass, pt.*",
+            "DELETE|p2|3|15;UPDATE|p1|9|2",
+        ),
+        (
+            "MERGE INTO pt USING (VALUES (50, 11), (51, 3)) v(i, n) ON pt.id = v.i WHEN NOT MATCHED THEN INSERT VALUES (i, n) \
+             RETURNING pt.tableoid::regclass, pt.*",
+            "p1|51|3;p2|50|11",
+        ),
+        (
+            "MERGE INTO pt USING (VALUES (50)) v(i) ON pt.id = v.i WHEN MATCHED THEN UPDATE SET k = 5 \
+             RETURNING pt.tableoid::regclass, pt.*",
+            "p1|50|5",
+        ),
+        ("SELECT tableoid::regclass, * FROM pt ORDER BY id", "p2|1|10;p1|9|2;p1|50|5;p1|51|3"),
+    ] {
+        let mut found = said(&db, &mut s, sql).await;
+        // A MERGE's rows come in no order of their own.
+        if sql.starts_with("MERGE") {
+            let mut rows: Vec<&str> = found.split(';').collect();
+            rows.sort_unstable();
+            found = rows.join(";");
+        }
+        let answer = answer.replace("MUST", "must appear in the GROUP BY clause or be used in an aggregate function");
+        assert_eq!(found, answer, "{sql}");
     }
     let (_, columns) = described(&db, &mut s, "SELECT tableoid::regclass, * FROM pt WHERE k = $1").await.unwrap();
     assert_eq!(columns.unwrap().into_iter().map(|c| c.0).collect::<Vec<_>>(), ["tableoid", "id", "k"]);
