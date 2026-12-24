@@ -510,3 +510,30 @@ async fn a_parameter_beside_an_oid_is_one() {
     assert_eq!(said(bound(&db, &mut s, "SELECT id FROM po WHERE o = $1", &["4000000000"]).await), "2");
     assert_eq!(said(bound(&db, &mut s, "SELECT id FROM po WHERE o = $1", &["5"]).await), "1");
 }
+
+/// A key computed from a text that ignores case groups as the text does, and
+/// a group shows its least spelling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computed_text_groups_by_its_collation() {
+    answers(&[
+        "CREATE TABLE ci (id int, b text COLLATE case_insensitive, c int){u}",
+        "INSERT INTO ci VALUES (1, 'X', 1), (2, 'x', 2), (3, 'Y', 3), (4, NULL, 4)",
+        "CREATE TABLE cj (id int, n int){u}",
+        "INSERT INTO cj VALUES (1, 1), (2, 1), (3, 1), (4, 1)",
+    ], &[
+        ("SELECT b || 'k', count(*) FROM ci GROUP BY b || 'k' ORDER BY 1", "Xk|2 / Yk|1 / NULL|1"),
+        ("SELECT b || 'k' AS v, sum(c) FROM ci GROUP BY v ORDER BY v DESC", "NULL|4 / Yk|3 / Xk|3"),
+        ("SELECT count(*) FROM ci GROUP BY b || 'k' ORDER BY 1", "1 / 1 / 2"),
+        ("SELECT coalesce(b, 'y'), count(*) FROM ci GROUP BY 1 ORDER BY 1", "X|2 / Y|2"),
+        ("SELECT DISTINCT b || 'k' FROM ci ORDER BY 1", "Xk / Yk / NULL"),
+        ("SELECT count(DISTINCT b || 'k') FROM ci", "2"),
+        ("SELECT b, b || 'k', count(*) FROM ci GROUP BY b ORDER BY 1", "X|Xk|2 / Y|Yk|1 / NULL|NULL|1"),
+        ("SELECT length(b || 'k'), count(*) FROM ci GROUP BY length(b || 'k') ORDER BY 1", "2|3 / NULL|1"),
+        ("SELECT ci.b || 'k', sum(cj.n) FROM ci JOIN cj ON cj.id = ci.id GROUP BY ci.b || 'k' ORDER BY 1", "Xk|2 / Yk|1 / NULL|1"),
+        ("SELECT ci.b, ci.b || 'k', sum(cj.n) FROM ci JOIN cj ON cj.id = ci.id GROUP BY ci.b ORDER BY 1", "X|Xk|2 / Y|Yk|1 / NULL|NULL|1"),
+        // Another collation, and no text column at all: by the bytes.
+        ("SELECT (b || 'k') COLLATE \"C\" AS v, count(*) FROM ci GROUP BY (b || 'k') COLLATE \"C\" ORDER BY 1", "Xk|1 / Yk|1 / xk|1 / NULL|1"),
+        ("SELECT c || 'k', count(*) FROM ci GROUP BY c || 'k' ORDER BY 1", "1k|1 / 2k|1 / 3k|1 / 4k|1"),
+    ])
+    .await;
+}

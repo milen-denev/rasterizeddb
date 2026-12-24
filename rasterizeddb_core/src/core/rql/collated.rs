@@ -209,6 +209,51 @@ pub(crate) fn on_keys_of_array(left: &mut Expr, array: &mut Expr, schema: &[Sche
     Ok(())
 }
 
+/// The nondeterministic collation the text `expr` groups under.
+pub(crate) fn grouped_under(expr: &Expr, schema: &[SchemaField]) -> Option<Strength> {
+    strength_of(expr, schema).filter(|s| !s.orders_only() && is_text(&static_type(expr)))
+}
+
+/// Groups by the keys of the computed `keys` that are text under a
+/// nondeterministic collation: `GROUP BY name || 'x'` had 'bobx' and 'Bobx'
+/// apart. An item that shows such a key shows the group's least value, as one
+/// of a plain column does (`collation::group_by_keys`).
+pub(crate) fn group_by_computed_keys(
+    keys: &mut [super::aggregate::ComputedKey],
+    items: &mut [super::aggregate::SelectItem],
+    schema: &[SchemaField],
+) {
+    use super::aggregate::{AggCall, AggFunc, ArgExpression, SelectItem};
+    if !collation::any(schema) {
+        return;
+    }
+    for key in keys.iter_mut() {
+        let Some(strength) = grouped_under(&key.expr, schema) else { continue };
+        // (`Expr` has no equality; its Debug form is its structure.)
+        let written = format!("{:?}", key.expr);
+        for item in items.iter_mut() {
+            let SelectItem::RowExpr { expr, db_type, label } = item else { continue };
+            if format!("{expr:?}") != written {
+                continue;
+            }
+            let field = SchemaField::new(label.clone(), db_type.clone(), db_type.get_size(), 0, u64::MAX, false);
+            *item = SelectItem::Aggregate {
+                func: AggFunc::Min,
+                arg: Some(field),
+                label: label.clone(),
+                filter: None,
+                arg_expr: Some(ArgExpression { expr: expr.clone(), schema: key.schema.clone() }),
+                distinct: false,
+                call: Some(Box::new(AggCall { collation: Some(strength), ..Default::default() })),
+            };
+        }
+        key.item = None;
+        let value = std::mem::replace(&mut key.expr, Expr::Null);
+        key.expr = key_of(value, strength);
+        key.wide = false;
+    }
+}
+
 /// What tells the `__rdb_ci_…` functions the collation.
 fn tag_of(strength: Strength) -> Expr {
     let accents: &[u8] = if strength == Strength::CaseAccentInsensitive { b"accents" } else { b"" };

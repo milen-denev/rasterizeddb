@@ -1084,8 +1084,11 @@ pub fn mark_aggregates(items: &mut [crate::core::rql::aggregate::SelectItem], fi
     }
     // By the order: `min`/`max` of a `uuid` in SQL Server's order pick by
     // it, and its DISTINCT keys are its values' (one key per value).
-    let strength_of = |arg: &Option<SchemaField>, expr: bool| -> Option<Strength> {
-        let f = arg.as_ref().filter(|_| !expr)?;
+    let strength_of = |arg: &Option<SchemaField>, expr: &Option<crate::core::rql::aggregate::ArgExpression>| -> Option<Strength> {
+        if let Some(computed) = expr {
+            return crate::core::rql::collated::grouped_under(&computed.expr, fields);
+        }
+        let f = arg.as_ref()?;
         Some(order_of(&f.name, fields)).filter(|s| !s.is_binary())
     };
     let mark = |call: &mut Option<Box<AggCall>>, strength: Option<Strength>| {
@@ -1096,12 +1099,12 @@ pub fn mark_aggregates(items: &mut [crate::core::rql::aggregate::SelectItem], fi
     for item in items.iter_mut() {
         match item {
             SelectItem::Aggregate { arg, arg_expr, call, .. } => {
-                let strength = strength_of(arg, arg_expr.is_some());
+                let strength = strength_of(arg, arg_expr);
                 mark(call, strength);
             }
             SelectItem::Computed { inputs, .. } => {
                 for input in inputs.iter_mut() {
-                    let strength = strength_of(&input.arg, input.arg_expr.is_some());
+                    let strength = strength_of(&input.arg, &input.arg_expr);
                     mark(&mut input.call, strength);
                 }
             }
