@@ -13440,8 +13440,8 @@ where
     // delete below commits by itself, and the DROP that then waited for a
     // reader's block had already taken the partitions out of the catalogue,
     // so that reader's next statement read a table with none (0 rows).
-    if let crate::core::rql::views::TableDdl::Drop { names, .. } = &ddl
-        && let Err((code, message)) = declared_partition_statements::lock_dropped(database, state, names).await
+    if let crate::core::rql::views::TableDdl::Drop { names, cascade, .. } = &ddl
+        && let Err((code, message)) = Box::pin(declared_partition_statements::lock_dropped(database, state, names, *cascade)).await?
     {
         fail_statement(state, stream, &code, &message).await?;
         return Ok(true);
@@ -19997,6 +19997,16 @@ where
         let Some(tx) = in_block else {
             send_command_complete(stream, "SET CONSTRAINTS").await?;
             return Ok(true);
+        };
+        let names = match names {
+            Some(names) => match crate::core::rql::deferred_constraints::with_partitions(database, &names).await {
+                Ok(names) => Some(names),
+                Err(e) => {
+                    fail_statement(state, stream, sqlstate_for(&e), &e).await?;
+                    return Ok(true);
+                }
+            },
+            None => None,
         };
         let now = crate::core::rql::deferred_constraints::set_constraints(database, tx, names.as_deref(), deferred)
             .unwrap_or_default();

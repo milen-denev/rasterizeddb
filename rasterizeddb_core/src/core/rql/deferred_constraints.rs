@@ -331,6 +331,42 @@ pub async fn validate(database: &Arc<Database>, tx: TxId, table: &str, name: &st
     Ok(())
 }
 
+/// `names`, and what the partitions of a partitioned table call its keys of
+/// those names: each partition's is a key of its own here.
+pub async fn with_partitions(database: &Arc<Database>, names: &[String]) -> Result<Vec<String>, String> {
+    use crate::core::rql::declared_partitions as dp;
+    let mut out = names.to_vec();
+    if !database.has_table(dp::PART_TABLE) {
+        return Ok(out);
+    }
+    dp::know_partitions(database).await?;
+    let mut keys: Vec<(String, ForeignKey)> = Vec::new();
+    database.each_schema(|table, schema| {
+        keys.extend(schema.foreign_keys.iter().filter(|f| !f.is_deleted && f.deferral.deferrable()).map(|f| (table.to_string(), f.clone())));
+    });
+    // Those of the names, whose tables' partitions are looked for; a
+    // partition may have partitions.
+    let named = |f: &ForeignKey| names.iter().any(|n| n.eq_ignore_ascii_case(&f.name));
+    let mut found: Vec<usize> = (0..keys.len()).filter(|i| named(&keys[*i].1)).collect();
+    let mut at = 0;
+    while at < found.len() {
+        let (parent, key) = &keys[found[at]];
+        at += 1;
+        if !database.declared_partitions.contains(parent) {
+            continue;
+        }
+        for (i, (table, fk)) in keys.iter().enumerate() {
+            let same = dp::same_columns(fk, key)
+                && (fk.parent_table.eq_ignore_ascii_case(&key.parent_table) || fk.parent_table.eq_ignore_ascii_case(table));
+            if same && !found.contains(&i) && dp::noted_parent(database, table).is_some_and(|of| of.eq_ignore_ascii_case(parent)) {
+                out.push(fk.name.clone());
+                found.push(i);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The names a `SET CONSTRAINTS name, …` lists, checked as PostgreSQL checks
 /// them before acting: a foreign key that is not `DEFERRABLE`, or another
 /// constraint (a key or index of the name; only foreign keys defer here), is

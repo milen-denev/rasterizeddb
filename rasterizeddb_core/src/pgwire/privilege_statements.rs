@@ -1131,6 +1131,9 @@ async fn check_reading(
         let Some(Ok(truncate)) = crate::core::rql::truncate::parse(stmt) else {
             return None;
         };
+        if let Err(e) = crate::core::rql::declared_partitions::know_partitions(database).await {
+            return Some(privileges::unreadable("partition", &e));
+        }
         for name in crate::core::rql::truncate::emptied(database, &truncate) {
             if relation_exists(database, &name, tx).await && !privileges::allows(&rows, me, &name, "TRUNCATE") {
                 return Some(("42501", format!("permission denied for table {name}")));

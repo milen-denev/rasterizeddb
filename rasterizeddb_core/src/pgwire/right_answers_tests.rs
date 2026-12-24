@@ -728,3 +728,82 @@ async fn a_view_under_a_superusers_asks_its_readers_rights() {
     ])
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partition_dropped_with_cascade_takes_the_keys_onto_its_parent() {
+    let db = db().await;
+    let mut s = session(&db);
+    for (sql, answer) in [
+        ("CREATE TABLE dp (k int PRIMARY KEY, up int CONSTRAINT dp_upf REFERENCES dp) PARTITION BY RANGE (k)", ""),
+        ("CREATE TABLE dp1 PARTITION OF dp FOR VALUES FROM (0) TO (10)", ""),
+        ("CREATE TABLE dp2 PARTITION OF dp FOR VALUES FROM (10) TO (20)", ""),
+        ("CREATE TABLE dc (id int, r int CONSTRAINT dc_r REFERENCES dp)", ""),
+        ("INSERT INTO dp VALUES (1, NULL), (11, 1)", ""),
+        ("INSERT INTO dc VALUES (1, 1)", ""),
+        ("DROP TABLE dp1", "2BP01"),
+        ("DROP TABLE dp1 CASCADE", ""),
+        ("SELECT * FROM dp", "11|1"),
+        ("SELECT * FROM dc", "1|1"),
+        ("INSERT INTO dc VALUES (2, 77)", ""),
+        ("INSERT INTO dp VALUES (12, 77)", ""),
+        ("CREATE TABLE dp3 PARTITION OF dp FOR VALUES FROM (20) TO (30)", ""),
+        ("INSERT INTO dp VALUES (22, 77)", ""),
+        ("DROP TABLE dp, dc", ""),
+    ] {
+        assert_eq!(code_or_rows(&db, &mut s, sql).await, answer, "{sql}");
+    }
+}
+
+/// A partition's rows are its parent's to a foreign key: who empties one with
+/// `CASCADE` empties the tables that reference the parent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partition_truncated_with_cascade_asks_for_every_table_it_empties() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE ROLE tr LOGIN PASSWORD 'pw'",
+        "CREATE TABLE tp (k int PRIMARY KEY) PARTITION BY RANGE (k)",
+        "CREATE TABLE tp1 PARTITION OF tp FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE tc (r int REFERENCES tp)",
+        "INSERT INTO tp VALUES (1)",
+        "INSERT INTO tc VALUES (1)",
+        "GRANT TRUNCATE ON tp1 TO tr",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    asked_as(&db, &mut s, &[
+        (Some("tr"), "TRUNCATE tp1 CASCADE", "42501"),
+        (None, "SELECT count(*) FROM tc", "1"),
+        (None, "GRANT TRUNCATE ON tc TO tr", ""),
+        (Some("tr"), "TRUNCATE tp1 CASCADE", ""),
+        (None, "SELECT count(*) FROM tc", "0"),
+    ])
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partitioned_tables_constraint_is_set_for_its_partitions() {
+    let db = db().await;
+    let mut s = session(&db);
+    for (sql, answer) in [
+        ("CREATE TABLE sc (k int PRIMARY KEY, up int CONSTRAINT sc_upf REFERENCES sc DEFERRABLE) PARTITION BY RANGE (k)", ""),
+        ("CREATE TABLE sc1 PARTITION OF sc FOR VALUES FROM (0) TO (10)", ""),
+        ("CREATE TABLE sc2 PARTITION OF sc FOR VALUES FROM (10) TO (20)", ""),
+        ("INSERT INTO sc VALUES (1, 11)", "23503"),
+        ("BEGIN", ""),
+        ("SET CONSTRAINTS sc_upf DEFERRED", ""),
+        ("INSERT INTO sc VALUES (1, 11)", ""),
+        ("INSERT INTO sc VALUES (11, 1)", ""),
+        ("SET CONSTRAINTS sc_upf IMMEDIATE", ""),
+        ("INSERT INTO sc VALUES (2, 12)", "23503"),
+        ("ROLLBACK", ""),
+        ("BEGIN", ""),
+        ("SET CONSTRAINTS sc_upf DEFERRED", ""),
+        ("INSERT INTO sc VALUES (1, 11)", ""),
+        ("SET CONSTRAINTS sc_upf IMMEDIATE", "23503"),
+        ("ROLLBACK", ""),
+        ("SELECT count(*) FROM sc", "0"),
+    ] {
+        assert_eq!(code_or_rows(&db, &mut s, sql).await, answer, "{sql}");
+    }
+}

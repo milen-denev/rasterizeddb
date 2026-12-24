@@ -1859,32 +1859,77 @@ pub(super) async fn widen_drop(database: &Arc<Database>, state: &SessionState, s
 /// Takes ACCESS EXCLUSIVE on what a `DROP TABLE` of a parent drops, the
 /// parents first and then the other tables, the order every statement on a
 /// parent locks in: while it waits for a reader it holds nothing that reader
-/// needs. Nothing for a `DROP` that names no parent.
-pub(super) async fn lock_dropped(database: &Arc<Database>, state: &SessionState, names: &[String]) -> Result<(), Failure> {
-    let (parents, others): (Vec<&String>, Vec<&String>) =
-        names.iter().filter(|n| database.has_table(n)).partition(|n| database.declared_partitions.contains(n));
-    // A partition that goes alone, of a table a foreign key names: the rows
-    // that reference it would be left without their parent.
+/// needs. Nothing for a `DROP` that names no parent. The foreign keys onto
+/// the parent of a partition that goes alone go first with `cascade`, or
+/// refuse the statement.
+pub(super) async fn lock_dropped(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    names: &[String],
+    cascade: bool,
+) -> io::Result<Result<(), Failure>> {
+    if database.has_table(dp::PART_TABLE)
+        && let Err(e) = keys_onto_dropped(database, state, names, cascade).await?
+    {
+        return Ok(Err(e));
+    }
+    Ok(lock_dropped_parents(database, state, names).await)
+}
+
+/// The foreign keys that name the parent of a partition among `names`, which
+/// goes without that parent: the rows that reference it would be left without
+/// theirs. With `cascade` the keys are dropped, as in PostgreSQL.
+async fn keys_onto_dropped(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    names: &[String],
+    cascade: bool,
+) -> io::Result<Result<(), Failure>> {
+    let listed = |table: &str| names.iter().any(|n| n.eq_ignore_ascii_case(table));
     for name in names {
         if dp::is_no_partition(database, name) {
             continue;
         }
-        let Some(parent) = dp::parent_of(database, name, state.current_tx()).await.map_err(engine)? else { continue };
-        let listed = |table: &str| names.iter().any(|n| n.eq_ignore_ascii_case(table));
-        if listed(&parent) {
-            continue;
-        }
-        if let Some((child, fk)) = database.referencing_keys(&parent).into_iter().find(|(child, fk)| !fk.is_deleted && !listed(child)) {
-            return Err(refuse(
-                "2BP01",
-                format!(
-                    "cannot drop table {name} because other objects depend on it: constraint {} on table {child} depends on \
-                     table {name} (HINT: detach it from \"{parent}\" first, which looks for rows that reference it)",
-                    fk.name
-                ),
-            ));
+        let parent = match dp::parent_of(database, name, state.current_tx()).await {
+            Ok(Some(parent)) if !listed(&parent) => parent,
+            Ok(_) => continue,
+            Err(e) => return Ok(Err(engine(e))),
+        };
+        let mut dropped: Vec<(String, String)> = Vec::new();
+        loop {
+            // A partitioned table's own first: its partitions' go with it.
+            let mut keys = database.referencing_keys(&parent);
+            keys.retain(|(child, fk)| !fk.is_deleted && !listed(child));
+            let at = keys.iter().position(|(child, _)| database.declared_partitions.contains(child)).unwrap_or(0);
+            let Some((child, fk)) = keys.get(at) else { break };
+            let key = (child.clone(), fk.name.clone());
+            if !cascade || dropped.contains(&key) {
+                return Ok(Err(refuse(
+                    "2BP01",
+                    format!(
+                        "cannot drop table {name} because other objects depend on it: constraint {} on table {child} depends on \
+                         table {name} (HINT: use DROP ... CASCADE to drop the constraint too, or detach it from \"{parent}\" first)",
+                        fk.name
+                    ),
+                )));
+            }
+            crate::core::notice::push("NOTICE", "00000", format!("drop cascades to constraint {} on table {child}", fk.name));
+            let sql = format!("ALTER TABLE {} DROP CONSTRAINT {}", quote_ident(child), quote_ident(&fk.name));
+            let resolved = state.names_resolved;
+            let ran = Box::pin(run_internal_ddl(database, state, &sql)).await;
+            state.names_resolved = resolved;
+            if let Err(e) = ran? {
+                return Ok(Err(engine(e)));
+            }
+            dropped.push(key);
         }
     }
+    Ok(Ok(()))
+}
+
+async fn lock_dropped_parents(database: &Arc<Database>, state: &SessionState, names: &[String]) -> Result<(), Failure> {
+    let (parents, others): (Vec<&String>, Vec<&String>) =
+        names.iter().filter(|n| database.has_table(n)).partition(|n| database.declared_partitions.contains(n));
     if parents.is_empty() {
         return Ok(());
     }

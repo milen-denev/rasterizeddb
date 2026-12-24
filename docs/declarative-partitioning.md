@@ -70,9 +70,9 @@ Above the engine, as views are (`rql::declared_partitions`,
   keys, which its rows are checked against. `DETACH PARTITION` is refused
   while a row references one of the partition's (`23503`), and so are
   `DROP TABLE` (`2BP01`) and `TRUNCATE` (`0A000`) of one partition alone while
-  a foreign key names the table. Unlike PostgreSQL's, `DROP TABLE partition
-  CASCADE` does not drop that key: detach the partition first. A partition's
-  foreign keys have names of their own (`e1_up_fkey`), which the messages give.
+  a foreign key names the table; `DROP TABLE partition CASCADE` drops that key.
+  A partition's foreign keys have names of their own (`e1_up_fkey`), which the
+  messages give.
 
 - Every statement on the parent takes its table lock on the parent first
   (`ACCESS SHARE` to read, `ROW EXCLUSIVE` to write or to make, attach or
