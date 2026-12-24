@@ -534,8 +534,21 @@ async fn a_null_with_a_type_gives_its_column_the_type() {
     let mut s = session(&db);
     fill(&db, &mut s, "").await;
     answers(&db, &mut s, &TYPED_NULLS).await;
-    let error = send(&db, &mut s, "SELECT NULL::text UNION ALL SELECT 15").await.expect_err("text and an integer");
-    assert!(error.contains("\0C42804\0"), "{error}");
+    for (sql, types) in [
+        ("SELECT NULL::text UNION ALL SELECT 15", "text and integer"),
+        ("SELECT 15 UNION ALL SELECT NULL::text", "integer and text"),
+        ("SELECT CAST(NULL AS text) UNION SELECT id FROM e1", "text and integer"),
+        ("SELECT id FROM e1 EXCEPT SELECT NULL::date", "integer and date"),
+        ("SELECT NULL::date UNION ALL SELECT 15", "date and integer"),
+        ("SELECT NULL::boolean UNION ALL SELECT 15", "boolean and integer"),
+        ("SELECT NULL::int UNION ALL SELECT NULL::text", "integer and text"),
+        ("SELECT NULL::json UNION ALL SELECT 'a'::text", "json and text"),
+        ("SELECT NULL::int[] UNION ALL SELECT 'a'::text", "integer[] and text"),
+        ("SELECT * FROM (SELECT NULL::text UNION ALL SELECT 15) q", "text and integer"),
+    ] {
+        let error = send(&db, &mut s, sql).await.expect_err(sql);
+        assert!(error.contains("\0C42804\0") && error.contains(&format!("types {types} cannot be matched")), "{sql}: {error}");
+    }
 }
 
 /// A bare `NULL` has the type of the other side's column, also where the

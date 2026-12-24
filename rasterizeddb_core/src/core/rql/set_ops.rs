@@ -966,29 +966,78 @@ fn operator_name(ops: &[crate::core::rql::join::SetKind], branch: usize) -> &'st
     }
 }
 
+/// The type of each item of `branch` that is a NULL with a type written on it
+/// (`NULL::text`, `true`), or a constant that has one (`15`, `'a'::text`):
+/// what the cells of the first never tell, being NULL. A quoted constant
+/// takes the other branch's.
+fn written_types(branch: &str) -> Vec<Option<(DbType, bool)>> {
+    let branch = crate::core::sql_scan::without_outer_parentheses(branch);
+    let Some((_, list, _)) = branch_list(branch) else { return Vec::new() };
+    if crate::core::rql::join::union_operands(branch).is_some() {
+        return Vec::new();
+    }
+    let constants = constant_branch(branch);
+    let items = crate::core::rql::lexer_ct::split_definitions(list);
+    let of = |(at, item): (usize, &String)| {
+        let value = crate::core::rql::lexer_query::split_alias(item.trim()).0.trim();
+        if is_cast_null(value) {
+            return Some((cast_null_type(value), true));
+        }
+        // (A `regclass` stands beside an `oid`, and is held as text.)
+        if is_quoted_constant(value) || crate::core::sql_scan::contains_ignore_ascii_case(value, b"reg") {
+            return None;
+        }
+        Some((constants.as_ref()?.get(at)?.0.clone()?, false))
+    };
+    if items.iter().any(|item| item.trim() == "*" || item.trim().ends_with(".*")) {
+        return Vec::new();
+    }
+    items.iter().enumerate().map(of).collect()
+}
+
 /// Refuses a set operation whose branches read columns of different
 /// families at one position, before a row is read: PostgreSQL's 42804,
 /// `UNION types text and bigint cannot be matched`. Only columns are judged
 /// here, by their declared types, which tell a `bytea`, a document and an
-/// array from text where their cells do not; everything else a branch can
-/// yield is judged on its cells ([`Combined::same_families`]).
+/// array from text where their cells do not, and a NULL with a type beside a
+/// column or a constant, whose cell has none (`NULL::boolean` beside `15` was
+/// true); everything else a branch can yield is judged on its cells
+/// ([`Combined::same_families`]).
 pub fn refuse_mismatched_columns(parts: &UnionParts, database: &Arc<Database>) -> Result<(), String> {
     let declared: Vec<Vec<Option<DbType>>> =
         parts.branches.iter().map(|b| crate::core::rql::cte::declared_item_types(b, database)).collect();
+    // (Not in a MySQL or SQL Server session, whose own rules these are not.)
+    let casts = |b: &String| {
+        let has = |word: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(b, word);
+        has(b"NULL") && (b.contains("::") || has(b"CAST"))
+    };
+    let written: Vec<Vec<Option<(DbType, bool)>>> =
+        if parts.branches.iter().any(casts) && !crate::core::statement_clock::front_end() {
+            parts.branches.iter().map(|b| written_types(b)).collect()
+        } else {
+            Vec::new()
+        };
     let ops: Vec<crate::core::rql::join::SetKind> = parts.ops.iter().map(|op| op.kind).collect();
-    let width = declared.iter().map(Vec::len).max().unwrap_or(0);
+    let width = declared.iter().map(Vec::len).chain(written.iter().map(Vec::len)).max().unwrap_or(0);
     for position in 0..width {
+        // Its family and type, whether it is a column's, and a typed NULL's.
         let mut held: Option<(u8, &DbType)> = None;
+        let mut held_by = (false, false);
         for (branch, types) in declared.iter().enumerate() {
-            let Some(t) = types.get(position).and_then(Option::as_ref) else {
+            let own = written.get(branch).and_then(|w| w.get(position)).and_then(Option::as_ref);
+            let column = types.get(position).and_then(Option::as_ref);
+            let by = (column.is_some(), column.is_none() && own.is_some_and(|(_, null)| *null));
+            let Some(t) = column.or(own.map(|(t, _)| t)) else {
                 continue;
             };
             let Some(family) = type_family(t, false) else {
                 continue;
             };
             match held {
-                None => held = Some((family, t)),
+                None => (held, held_by) = (Some((family, t)), by),
                 Some((first_family, _)) if first_family == family => {}
+                // The cells of the two tell it.
+                Some(_) if !(by.0 && held_by.0 || by.1 || held_by.1) => {}
                 // A date beside a timestamp is one family to PostgreSQL;
                 // said in its own words where the rows meet.
                 Some((4, _)) if family == 5 => {}
