@@ -16870,6 +16870,15 @@ fn fold_constants_in_predicate_into(text: &str, refused: &mut Option<String>, pe
         let lead = &operand[..operand.len() - operand.trim_start().len()];
         let tail = &operand[lead.len() + trimmed.len()..];
         let wrap = |value: String| format!("{}{}{}", lead, value, tail);
+        // `'q' COLLATE "C"`, as `pgwire::byte_collations` writes it: its value
+        // alone would be compared under the column's collation.
+        let by_the_bytes = || {
+            let mut words = trimmed.trim_start_matches(['(', ' ']).split_ascii_whitespace();
+            ["CASE", "WHEN", "TRUE", "THEN"].iter().all(|w| words.next().is_some_and(|x| x.eq_ignore_ascii_case(w)))
+        };
+        if trimmed.contains('\'') && by_the_bytes() {
+            return operand.to_string();
+        }
         // Asked by computing the operand, which a `nextval('s')` in it must
         // not be twice: the fold below computes it, once.
         let moves_a_sequence = crate::core::rql::generated::moves_a_sequence(trimmed);

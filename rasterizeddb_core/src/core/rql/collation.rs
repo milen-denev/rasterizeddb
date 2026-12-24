@@ -820,7 +820,9 @@ pub fn plan_single(
             .filter(|f| !of(&f.name, fields).is_binary())
             .map(|f| f.name.clone())
     };
-    if let Some(f) = group_by.iter().find(|f| !of(&f.name, fields).is_binary()) {
+    // (A computed key only has a name like it.)
+    let stored = |f: &SchemaField| fields.iter().any(|c| c.write_order == f.write_order);
+    if let Some(f) = group_by.iter().find(|f| !of(&f.name, fields).is_binary() && stored(f)) {
         return refuse("GROUP BY", &f.name);
     }
     // `SELECT DISTINCT *` selects every column, such ones among them. A
@@ -948,7 +950,9 @@ pub fn group_by_keys(
     if !any(fields) {
         return false;
     }
-    let ci = |f: &SchemaField| !of(&f.name, fields).is_binary();
+    // A computed key has its output's name, which may be a column's:
+    // `SELECT upper(a) AS a … GROUP BY upper(a)`.
+    let ci = |f: &SchemaField| !of(&f.name, fields).is_binary() && fields.iter().any(|c| c.write_order == f.write_order);
     let mut converted = false;
     if as_distinct {
         let plain = items.iter().all(|i| matches!(i, SelectItem::Column { .. }));

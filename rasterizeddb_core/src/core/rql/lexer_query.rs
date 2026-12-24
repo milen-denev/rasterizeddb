@@ -1592,6 +1592,16 @@ fn parse_having(
     })
 }
 
+/// Whether the column `f` is one of the grouping keys. A computed key has its
+/// output's name, which may be a column's, and is not that column: `SELECT n %
+/// 2 AS n, n * 10 … GROUP BY n % 2`.
+fn is_a_key(f: &SchemaField, keys: &[SchemaField], computed: &[crate::core::rql::aggregate::ComputedKey]) -> bool {
+    keys.iter().any(|g| {
+        g.write_order == f.write_order
+            || (g.name.eq_ignore_ascii_case(&f.name) && !computed.iter().any(|k| k.write_order == g.write_order))
+    })
+}
+
 /// Whether grouping by `field` makes every group a single row of its relation,
 /// so that the relation's other columns are functionally dependent on it.
 ///
@@ -3118,7 +3128,7 @@ fn parse_select_query(
             for field in crate::core::rql::expr::columns_of(expr) {
                 if field.name.starts_with(crate::core::rql::aggregate::COMPUTED_INPUT_PREFIX)
                     || determined_by_key
-                    || group_by.iter().any(|g| g.name.eq_ignore_ascii_case(&field.name))
+                    || is_a_key(&field, &group_by, &computed_group_keys)
                 {
                     continue;
                 }
@@ -3172,7 +3182,7 @@ fn parse_select_query(
             // expression becomes a key of its own, so spellings it tells
             // apart are two groups, never one group's rows mixed.
             let grouped = |f: &SchemaField| {
-                group_by.iter().any(|g| g.write_order == f.write_order || g.name.eq_ignore_ascii_case(&f.name))
+                is_a_key(f, &group_by, &computed_group_keys)
                     || crate::core::rql::collation::companion(&f.name, &schema[..])
                         .is_some_and(|(c, _)| group_by.iter().any(|g| g.write_order == c.write_order))
             };
@@ -3214,7 +3224,7 @@ fn parse_select_query(
                         // PostgreSQL names it.
                         let column = crate::core::rql::expr::columns_of(expr)
                             .into_iter()
-                            .find(|f| !group_by.iter().any(|g| g.write_order == f.write_order || g.name.eq_ignore_ascii_case(&f.name)))
+                            .find(|f| !is_a_key(f, &group_by, &computed_group_keys))
                             .map_or_else(|| label.clone(), |f| f.name);
                         return Err(format!(
                             "column \"{column}\" must appear in the GROUP BY clause or be used in an aggregate function"
