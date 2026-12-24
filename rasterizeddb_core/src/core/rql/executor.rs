@@ -33011,7 +33011,7 @@ async fn execute_with_need_inner(
                             }
                             // The statement was asked to stop, which is
                             // its answer whatever else it had left to do.
-                            Err(crate::core::row::error::RowError::Io(e))
+                            Err(e)
                                 if e.kind() == std::io::ErrorKind::Interrupted
                                     && crate::core::vacuum::asked_to_stop().is_some() =>
                             {
