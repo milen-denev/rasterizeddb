@@ -5043,6 +5043,9 @@ impl Database {
             }
             let keyed = create_table.primary_key.is_some() || !create_table.unique_columns.is_empty() || !create_table.unique_keys.is_empty();
             if keyed && temp_seed(&create_table.table_name).is_none() {
+                #[cfg(feature = "sharding_raft")]
+                crate::core::shard::members::may_have_keys(&create_table.table_name)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
                 self.require_on_disk(incompat::COLUMN_ONLY_KEYS_V1)?;
             }
         }

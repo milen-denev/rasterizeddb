@@ -206,12 +206,6 @@ pub fn addressable(schema: &crate::core::row::schema::TableSchema) -> Result<(),
         if is_truncating() || super::certified::is_uncaptured() || crate::replication::Replication::is_local_only() {
             return Ok(());
         }
-        if has_key(schema) {
-            return Err(format!(
-                "0A000: UPDATE, DELETE and row locks are not supported in a Raft group on column-only table \"{name}\", which has a key: \
-                 its rows are named by what they held, and a row written again under its key would meet the old one"
-            ));
-        }
         return super::members::all_know().map_err(|why| {
             format!(
                 "0A000: UPDATE, DELETE and row locks are not supported on column-only table \"{name}\" yet (a drain deletes too): {why}; \
@@ -670,11 +664,11 @@ mod named_tests {
         assert!(within(1, ENTRY_MOST + 1).unwrap_err().starts_with("54000"));
     }
 
-    /// Breaks when the rows of a column-only table that has a key are named
-    /// by what they held: a new row under the same key would be written
-    /// before the old one goes.
+    /// Breaks when the rows of a column-only table that has a key are not
+    /// written in a group, or two nodes that write one key are not told of
+    /// each other.
     #[test]
-    fn a_column_only_table_with_a_key_is_refused() {
+    fn a_column_only_table_is_written_with_a_key_and_without() {
         use crate::core::db_type::DbType;
         use crate::core::row::schema::{SchemaField, SpecialTable, TableSchema};
         let table = |unique: bool| {
@@ -684,10 +678,14 @@ mod named_tests {
             s
         };
         assert!(addressable(&table(false)).is_ok());
-        assert!(addressable(&table(true)).unwrap_err().starts_with("0A000"));
-        let certified = super::super::certify::TableKeys::of;
-        assert!(certified(&table(false)).is_ok());
-        assert!(certified(&table(true)).err().is_some_and(|e| e.starts_with("0A000")));
+        assert!(addressable(&table(true)).is_ok());
+        let certified = |unique| super::super::certify::TableKeys::of(&table(unique)).unwrap().uniques;
+        assert!(certified(false).is_empty());
+        assert_eq!(certified(true), [("a".to_string(), vec![0])]);
+        // A row table without one has nothing to name its rows by.
+        let mut rows = table(false);
+        rows.special = SpecialTable::None;
+        assert!(super::super::certify::TableKeys::of(&rows).err().is_some_and(|e| e.starts_with("0A000")));
     }
 
     /// Breaks when many small writes are taken for less than they are sent

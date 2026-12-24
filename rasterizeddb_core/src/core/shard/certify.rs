@@ -245,12 +245,22 @@ fn hash(parts: &[&[u8]]) -> u64 {
 }
 
 /// What the write set needs of a table's schema.
+#[derive(Default)]
 pub struct TableKeys {
     /// Each unique constraint (the identifying key first): its label and its
     /// columns' write orders, in declared order.
     pub uniques: Vec<(String, Vec<u64>)>,
     /// The parent tables its foreign keys reference.
     pub parents: Vec<String>,
+    /// The columns of `uniques`.
+    pub columns: Vec<KeyColumn>,
+}
+
+/// A column of a unique constraint: how its values are compared, and the
+/// write order of the flag that says one is NULL.
+pub struct KeyColumn {
+    pub field: crate::core::row::schema::SchemaField,
+    pub null: Option<u64>,
 }
 
 impl TableKeys {
@@ -259,26 +269,27 @@ impl TableKeys {
     /// hold.)
     pub fn of(schema: &crate::core::row::schema::TableSchema) -> Result<TableKeys, String> {
         let id = crate::core::row::identifying_key::identifying_key(schema);
-        // One with a key is not named by it, so two nodes that write the same
-        // key would not be told of each other.
-        if schema.special.is_column_only() && super::capture::has_key(schema) {
-            return Err(format!("0A000: certified replication does not write column-only table \"{}\", which has a key", schema.name));
-        }
-        if id.is_none() && schema.special.is_column_only() {
-            return Ok(TableKeys { uniques: Vec::new(), parents: Vec::new() });
-        }
-        let id = id.ok_or_else(|| {
-            format!(
+        if id.is_none() && !schema.special.is_column_only() {
+            return Err(format!(
                 "0A000: table \"{}\" has no primary key or unique column, so its rows cannot be named on \
                  another node; certified replication writes only tables with one",
                 schema.name
-            )
-        })?;
-        let order_of = |name: &str| schema.fields.iter().find(|f| f.name == name).map(|f| f.write_order);
-        let mut uniques = vec![(
-            id.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(","),
-            id.fields.iter().map(|f| f.write_order).collect::<Vec<_>>(),
-        )];
+            ));
+        }
+        let order_of = |name: &str| schema.fields.iter().find(|f| !f.is_deleted && f.name == name).map(|f| f.write_order);
+        let mut uniques: Vec<(String, Vec<u64>)> = Vec::new();
+        if let Some(id) = &id {
+            uniques.push((
+                id.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(","),
+                id.fields.iter().map(|f| f.write_order).collect::<Vec<_>>(),
+            ));
+        }
+        // (A constraint of one column is noted on the column.)
+        for f in schema.fields.iter().filter(|f| f.is_unique && !f.is_deleted) {
+            if !uniques.iter().any(|(l, _)| *l == f.name) {
+                uniques.push((f.name.clone(), vec![f.write_order]));
+            }
+        }
         for u in schema.unique_keys.iter().filter(|u| !u.is_deleted) {
             let Some(orders) = u.columns.iter().map(|c| order_of(c)).collect::<Option<Vec<_>>>() else { continue };
             let label = u.columns.join(",");
@@ -289,31 +300,74 @@ impl TableKeys {
         let mut parents: Vec<String> = schema.foreign_keys.iter().map(|f| f.parent_table.clone()).collect();
         parents.sort();
         parents.dedup();
-        Ok(TableKeys { uniques, parents })
+        let mut columns: Vec<KeyColumn> = Vec::new();
+        for wo in uniques.iter().flat_map(|(_, orders)| orders) {
+            if columns.iter().any(|c| c.field.write_order == *wo) {
+                continue;
+            }
+            if let Some(field) = schema.fields.iter().find(|f| f.write_order == *wo) {
+                let null = crate::core::rql::nullable::flag_field(&field.name, &schema.fields).map(|f| f.write_order);
+                columns.push(KeyColumn { field: field.clone(), null });
+            }
+        }
+        Ok(TableKeys { uniques, parents, columns })
     }
+}
+
+/// What a unique check compares `value` by (`OwnKeys::key`, without the
+/// length before it).
+fn compared_by(field: &crate::core::row::schema::SchemaField, value: &[u8]) -> Vec<u8> {
+    crate::core::row::table::OwnKeys::key(std::iter::once((field, value))).split_off(4)
 }
 
 fn cell<'a>(img: &'a Image, wo: u64) -> Option<&'a [u8]> {
     img.iter().find(|(o, _, _)| *o as u64 == wo).map(|(_, _, b)| b.as_slice())
 }
 
+/// Whether the value `img` has in the column `wo` is NULL, as the check of a
+/// written key decides it (`Table::written_value_is_null`): `''` is a value.
+fn is_null(column: Option<&KeyColumn>, img: &Image, value: &[u8]) -> bool {
+    match column {
+        Some(KeyColumn { null: None, .. }) => false,
+        Some(KeyColumn { null: Some(flag), .. }) => {
+            cell(img, *flag).map_or(value.is_empty(), crate::core::rql::nullable::flag_is_set)
+        }
+        None => value.is_empty(),
+    }
+}
+
 /// The `Excl` keys of one image: its identity and its unique values. A
-/// constraint with a NULL (an absent or empty cell) is skipped: NULLs never
-/// collide.
+/// constraint with a NULL is skipped: NULLs never collide.
+///
+/// A value is named by its bytes and, where that is not the same, by what it
+/// is compared by: 1.5 and 1.50 are one key.
 fn row_keys(database: &str, table: &str, keys: &TableKeys, img: &Image, out: &mut Vec<Key>) {
     for (label, orders) in &keys.uniques {
+        let mut compared: Vec<Vec<u8>> = Vec::with_capacity(orders.len());
         let mut parts: Vec<&[u8]> = vec![database.as_bytes(), table.as_bytes(), label.as_bytes()];
         let mut null = false;
         for wo in orders {
+            let column = keys.columns.iter().find(|c| c.field.write_order == *wo);
             match cell(img, *wo) {
-                Some(b) if !b.is_empty() => parts.push(b),
+                Some(b) if !is_null(column, img, b) => {
+                    parts.push(b);
+                    if let Some(c) = column {
+                        compared.push(compared_by(&c.field, b));
+                    }
+                }
                 _ => {
                     null = true;
                     break;
                 }
             }
         }
-        if !null {
+        if null {
+            continue;
+        }
+        out.push(Key { kind: Kind::Excl, hash: hash(&parts) });
+        if compared.len() == orders.len() && compared.iter().zip(&parts[3..]).any(|(c, b)| c != b) {
+            parts.truncate(3);
+            parts.extend(compared.iter().map(Vec::as_slice));
             out.push(Key { kind: Kind::Excl, hash: hash(&parts) });
         }
     }
@@ -524,7 +578,7 @@ mod tests {
 
     #[test]
     fn a_write_set_names_rows_uniques_parents_and_removals() {
-        let tk = || TableKeys { uniques: vec![("id".into(), vec![0]), ("email".into(), vec![1])], parents: vec!["parent".into()] };
+        let tk = || TableKeys { uniques: vec![("id".into(), vec![0]), ("email".into(), vec![1])], parents: vec!["parent".into()], ..TableKeys::default() };
         let row = |id: u8, email: &[u8]| -> Image { vec![(0, 1, vec![id]), (1, 2, email.to_vec())] };
         let ins = write_set("d", &[Op::Insert { table: "t".into(), row: row(1, b"a@x") }], |_| Ok(tk())).unwrap();
         // id, email (Excl), the parent (Ref), the table's layout (Ref), the
@@ -535,7 +589,7 @@ mod tests {
         // The same email in another row collides on the email key.
         let other = write_set("d", &[Op::Insert { table: "t".into(), row: row(2, b"a@x") }], |_| Ok(tk())).unwrap();
         assert!(ins.iter().filter(|k| k.kind == Kind::Excl).any(|k| other.contains(k)));
-        // A NULL email is no key.
+        // An email that is not there is no key.
         let null = write_set("d", &[Op::Insert { table: "t".into(), row: row(3, b"") }], |_| Ok(tk())).unwrap();
         assert_eq!(null.iter().filter(|k| k.kind == Kind::Excl).count(), 1);
         // A delete guards the table; an update of a non-key column does not.
@@ -564,5 +618,42 @@ mod tests {
         // DDL holds the schema.
         let ddl = write_set("d", &[Op::Ddl { sql: "CREATE TABLE z (id INT)".into() }], |_| Ok(tk())).unwrap();
         assert_eq!(ddl, vec![database_key(Kind::Ddl, "d")]);
+    }
+
+    /// Breaks when a constraint noted on its column is not among a write
+    /// set's keys, when `''` is taken for a NULL or a NULL for a value, or
+    /// when two spellings of one key do not clash.
+    #[test]
+    fn a_key_is_named_as_it_is_checked() {
+        use crate::core::db_type::DbType;
+        use crate::core::row::schema::{SchemaField, SpecialTable, TableSchema};
+        let field = |name: &str, ty: DbType, size: u32, at: u64, unique: bool| SchemaField::new(name.to_string(), ty, size, 0, at, unique);
+        for special in [SpecialTable::None, SpecialTable::ColumnOnly] {
+            let mut schema = TableSchema::new("t".to_string(), false);
+            schema.special = special;
+            let mut gone = field("mail", DbType::STRING, 0, 9, false);
+            gone.is_deleted = true;
+            schema.fields.push(gone);
+            schema.fields.push(field("id", DbType::I32, 4, 0, true));
+            schema.fields.push(field("mail", DbType::STRING, 0, 1, true));
+            schema.fields.push(field("__null_mail", DbType::BOOL, 1, 2, false));
+            schema.fields.push(field("rate", DbType::F64, 8, 3, true));
+            let row = |id: i32, mail: &[u8], null: u8, rate: f64| -> Op {
+                let row = vec![(0, 3, id.to_le_bytes().to_vec()), (1, 2, mail.to_vec()), (2, 1, vec![null]), (3, 7, rate.to_le_bytes().to_vec())];
+                Op::Insert { table: "t".into(), row }
+            };
+            let excl = |op: Op| -> Vec<Key> {
+                let set = write_set("d", &[op], |_| TableKeys::of(&schema)).unwrap();
+                set.into_iter().filter(|k| k.kind == Kind::Excl).collect()
+            };
+            let clash = |a: Op, b: Op| fails_after(&excl(a), &excl(b));
+            assert!(!clash(row(1, b"a", 0, 1.0), row(2, b"b", 0, 2.0)), "{special:?}");
+            assert!(clash(row(1, b"a", 0, 1.0), row(1, b"b", 0, 2.0)), "{special:?}");
+            assert!(clash(row(1, b"a", 0, 1.0), row(2, b"a", 0, 2.0)), "{special:?}: the second constraint");
+            assert!(clash(row(1, b"", 0, 1.0), row(2, b"", 0, 2.0)), "{special:?}: '' is a value");
+            assert!(!clash(row(1, b"", 1, 1.0), row(2, b"", 1, 2.0)), "{special:?}: NULL is none");
+            assert!(!clash(row(1, b"", 1, 1.0), row(2, b"", 0, 2.0)), "{special:?}");
+            assert!(clash(row(1, b"a", 0, 0.0), row(2, b"b", 0, -0.0)), "{special:?}: -0 is 0");
+        }
     }
 }

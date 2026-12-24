@@ -390,6 +390,190 @@ fn a_row_of_every_type_is_found_where_a_member_keeps_it() {
     }
 }
 
+/// One entry gives a key up and takes it again, more than once, and rows
+/// exchange their keys: a member has the leader's rows after it. The values
+/// are PostgreSQL's.
+#[test]
+fn a_key_is_given_up_and_taken_again_in_one_entry() {
+    let mut group = Group::of(3);
+    group.run("CREATE TABLE u (a INT PRIMARY KEY, b TEXT UNIQUE, c NUMERIC) USING column_only");
+    group.run("INSERT INTO u SELECT i, 'b' || i, i % 7 FROM generate_series(1, 3000) i");
+    group.nodes[0].move_rows("u");
+    group.nodes[1].move_rows("u");
+    for (step, sql) in [
+        "BEGIN; INSERT INTO u VALUES (9001, 'n', 1); DELETE FROM u WHERE a = 9001; INSERT INTO u VALUES (9001, 'n', 2); COMMIT",
+        "BEGIN; DELETE FROM u WHERE a = 5; INSERT INTO u VALUES (5, 'x', 1); DELETE FROM u WHERE a = 5; INSERT INTO u VALUES (5, 'b5', 1.50); \
+         COMMIT",
+        "BEGIN; UPDATE u SET a = -1 WHERE a = 7; UPDATE u SET a = 7 WHERE a = 8; UPDATE u SET a = 8 WHERE a = -1; COMMIT",
+        "BEGIN; UPDATE u SET b = 'tmp' WHERE a = 11; UPDATE u SET b = 'b11' WHERE a = 12; UPDATE u SET b = 'b12' WHERE a = 11; COMMIT",
+        "BEGIN; SELECT * FROM u WHERE a < 50 FOR UPDATE; UPDATE u SET a = a WHERE a < 40; COMMIT",
+        "UPDATE u SET a = a + 10000 WHERE a <= 1000",
+        "BEGIN; DELETE FROM u WHERE a = 2000; SAVEPOINT s; INSERT INTO u VALUES (2000, 'gone', 0); ROLLBACK TO SAVEPOINT s; \
+         INSERT INTO u VALUES (2000, 'kept', 0); COMMIT",
+        "BEGIN; DELETE FROM u WHERE a = 2020; INSERT INTO u VALUES (2020, 'p', 0); ALTER TABLE u ADD COLUMN d INT; \
+         DELETE FROM u WHERE a = 2020; INSERT INTO u VALUES (2020, 'q', 0, 4); COMMIT",
+        "INSERT INTO u VALUES (2020, 'z', 0, 1), (3500, 'z2', 0, 1) ON CONFLICT (a) DO UPDATE SET b = excluded.b, d = 9",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        group.run(sql);
+        group.agree("u", sql);
+        // A member that stops behind the entry is told it again.
+        let node = group.nodes.remove(2).restart();
+        group.nodes.push(node);
+        let index = group.log.len() as u64;
+        let last = group.log[index as usize - 1].clone();
+        group.nodes[2].apply(index, &last).unwrap();
+        group.nodes[step % 3].move_rows("u");
+        group.agree("u", &format!("{sql}, again"));
+    }
+    for node in &mut group.nodes {
+        let mut client = node.client();
+        let text = |rows: Vec<Vec<Option<String>>>| -> Vec<String> {
+            rows.into_iter().map(|r| r.into_iter().map(|v| v.unwrap_or_default()).collect::<Vec<_>>().join("|")).collect()
+        };
+        assert_eq!(text(client.ok("SELECT count(*), sum(a), sum(c), count(DISTINCT b) FROM u").rows), ["3002|14514001|8987.50|3002"]);
+        let some = "SELECT * FROM u WHERE a IN (9001, 10005, 10007, 10008, 10011, 10012, 2000, 2020, 3500) ORDER BY a";
+        assert_eq!(
+            text(client.ok(some).rows),
+            [
+                "2000|kept|0|", "2020|z|0|9", "3500|z2|0|1", "9001|n|2|", "10005|b5|1.50|", "10007|b8|1|", "10008|b7|0|", "10011|b12|4|",
+                "10012|b11|5|",
+            ]
+        );
+        // Each member knows the keys it has: the next leader refuses them.
+        for twice in ["INSERT INTO u VALUES (2020, 'other', 0, 1)", "UPDATE u SET b = 'q2', a = 2021 WHERE a = 2020"] {
+            assert_eq!(client.simple(twice).unwrap_err().code, "23505", "{twice}");
+        }
+    }
+}
+
+/// Entries that take keys from their own rows, on members that move their
+/// rows meanwhile, are stopped after an entry, or are told one twice.
+#[test]
+fn members_with_keys_agree_wherever_each_keeps_its_rows() {
+    for seed in [5, 17] {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ seed);
+        let mut group = Group::of(3);
+        // (`b` is `a` or `-a - 1` in every row.)
+        group.run("CREATE TABLE k (a INT PRIMARY KEY, b INT, c TEXT, UNIQUE (b)) USING column_only");
+        for step in 0..60 {
+            let (from, m, x, y) = (rng.below(400), 2 + rng.below(9), rng.below(400), 400 + rng.below(400));
+            let insert = |tag: &str| {
+                format!(
+                    "INSERT INTO k SELECT i, i, '{tag}{step}' FROM generate_series({from}, {}) i ON CONFLICT DO NOTHING",
+                    from + 300
+                )
+            };
+            let delete = format!("DELETE FROM k WHERE a % {m} = 0");
+            let turn = format!("UPDATE k SET b = -b - 1 WHERE a % {m} = 1");
+            let sql = match rng.below(8) {
+                0 | 1 => insert("i"),
+                2 => delete,
+                3 => turn,
+                4 => format!("BEGIN; {delete}; {}; {turn}; {delete}; {}; COMMIT", insert("p"), insert("q")),
+                5 => format!(
+                    "BEGIN; UPDATE k SET a = -1, b = 2000000000 WHERE a = {x}; UPDATE k SET a = {x}, b = {x} WHERE a = {y}; \
+                     UPDATE k SET a = {y}, b = {y} WHERE a = -1; COMMIT"
+                ),
+                6 => format!("BEGIN; {turn}; SAVEPOINT s; {delete}; {}; ROLLBACK TO SAVEPOINT s; {turn}; COMMIT", insert("s")),
+                _ => format!("BEGIN; SELECT * FROM k WHERE a > {x} FOR UPDATE; {delete}; {}; COMMIT", insert("l")),
+            };
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let beside: Vec<_> = [1, 2]
+                .into_iter()
+                .filter(|_| rng.below(2) == 0)
+                .map(|i| {
+                    let (db, stop) = (group.nodes[i].db(), stop.clone());
+                    group.nodes[i].runtime.as_ref().unwrap().spawn(async move {
+                        while !stop.load(Ordering::Acquire) {
+                            let _ = named::move_now(&db, "k").await;
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                    })
+                })
+                .collect();
+            group.run(&sql);
+            stop.store(true, Ordering::Release);
+            for moves in beside {
+                group.nodes[0].runtime.as_ref().unwrap().block_on(moves).unwrap();
+            }
+            for i in 0..3 {
+                match rng.below(5) {
+                    0 | 1 => group.nodes[i].move_rows("k"),
+                    2 => group.nodes[i].merge("k"),
+                    _ => {}
+                }
+            }
+            if rng.below(6) == 0 {
+                let node = group.nodes.remove(2).restart();
+                group.nodes.push(node);
+                let index = group.log.len() as u64;
+                let last = group.log[index as usize - 1].clone();
+                group.nodes[2].apply(index, &last).unwrap();
+            }
+            if step % 5 == 4 {
+                group.agree("k", &format!("seed {seed}, step {step}, {sql}"));
+                let counted = "SELECT count(*) - count(DISTINCT a), count(*) - count(DISTINCT b) FROM k";
+                let zero = Some("0".to_string());
+                assert_eq!(group.nodes[1].client().ok(counted).rows, [[zero.clone(), zero]], "seed {seed}, step {step}");
+            }
+        }
+        group.agree("k", &format!("seed {seed}, the end"));
+    }
+}
+
+/// A row of every type that can be a key is changed twice in one entry, and
+/// changed back: what the entry wrote and what it deleted are told to be one
+/// row.
+#[test]
+fn a_row_an_entry_writes_and_deletes_is_told_by_every_type() {
+    let mut group = Group::of(2);
+    for (i, (ty, one, two)) in [
+        ("SMALLINT", "1", "-2"),
+        ("INT", "1", "2"),
+        ("BIGINT", "1", "-9223372036854775808"),
+        ("REAL", "1.5", "'-0'"),
+        ("DOUBLE PRECISION", "1.5", "'Infinity'"),
+        ("NUMERIC", "1.50", "100"),
+        ("NUMERIC(12,2)", "1.5", "-3"),
+        ("NUMERIC", "12345678901234567890123456789012345678901234567890.5", "1e60"),
+        ("BOOLEAN", "true", "false"),
+        ("TEXT", "''", "'a '"),
+        ("VARCHAR(5)", "'a '", "'b'"),
+        ("CHAR(5)", "'a'", "'b'"),
+        ("DATE", "'2026-01-01'", "'infinity'"),
+        ("TIME", "'10:00'", "'10:00:00.5'"),
+        ("TIMETZ", "'10:00+02'", "'10:00+01'"),
+        ("TIMESTAMP", "'2026-01-01 1:2:3.456789'", "'-infinity'"),
+        ("TIMESTAMPTZ", "'2026-01-01 1:2:3+02'", "'2026-01-01 1:2:3+01'"),
+        ("INTERVAL", "'1 mon 2 days'", "'1 mon'"),
+        ("UUID", "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'", "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12'"),
+        ("BYTEA", "'\\x00ff'", "''"),
+        ("JSONB", "'{\"a\": 1.0}'", "'[]'"),
+        ("INT[]", "'{1,2}'", "'{1,NULL}'"),
+        ("INET", "'10.0.0.1'", "'10.0.0.2'"),
+        ("INT4RANGE", "'[1,3)'", "'empty'"),
+        ("BIT(3)", "'101'", "'100'"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let t = format!("w{i}");
+        group.run(&format!("CREATE TABLE {t} (v {ty}, n INT, UNIQUE (v)) USING column_only"));
+        group.run(&format!("INSERT INTO {t} VALUES ({one}, 1), (NULL, 2)"));
+        group.nodes[i % 2].move_rows(&t);
+        let other = format!("UPDATE {t} SET v = {two} WHERE n = 1");
+        let back = format!("UPDATE {t} SET v = {one} WHERE n = 1");
+        group.run(&format!("BEGIN; {other}; {back}; {other}; {back}; DELETE FROM {t} WHERE n = 2; INSERT INTO {t} VALUES ({two}, 3); COMMIT"));
+        group.agree(&t, ty);
+        assert_eq!(group.nodes[1].rows(&t).len(), 2, "{ty}");
+        group.run(&format!("BEGIN; DELETE FROM {t}; INSERT INTO {t} VALUES ({two}, 4), ({one}, 5); COMMIT"));
+        group.agree(&t, &format!("{ty}, exchanged"));
+    }
+}
+
 /// The leader stops in the middle of an UPDATE: one that was not proposed is
 /// nowhere, and one whose entry the group kept is on every member, the old
 /// leader too, whose own transaction is gone. Another member leads on.

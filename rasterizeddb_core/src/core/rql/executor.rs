@@ -24484,6 +24484,8 @@ async fn column_only_rows_break_key(
         let field = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column));
         fields.push(field.cloned().ok_or_else(|| format!("column '{column}' does not exist"))?);
     }
+    #[cfg(feature = "sharding_raft")]
+    crate::core::shard::members::may_have_keys(table_name)?;
     database.require_on_disk(crate::core::database::incompat::COLUMN_ONLY_KEYS_V1).map_err(|e| e.to_string())?;
     let table = held_column_only(database, table_name).await?;
     let now = table.visibility_now_for(tx);
@@ -26951,6 +26953,12 @@ async fn set_access_method(
                     "0A000: a foreign key that references a column-only table is not supported: \"{}\" of table \"{child}\" references \"{table_name}\"",
                     fk.name
                 ));
+            }
+            #[cfg(feature = "sharding_raft")]
+            if has_any_key(&schema)
+                && let Err(e) = crate::core::shard::members::may_have_keys(table_name)
+            {
+                return ddl_error(&e);
             }
             if has_any_key(&schema)
                 && let Err(e) = database.require_on_disk(crate::core::database::incompat::COLUMN_ONLY_KEYS_V1)

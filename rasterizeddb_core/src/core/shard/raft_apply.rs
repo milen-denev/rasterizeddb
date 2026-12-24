@@ -848,7 +848,7 @@ fn key_predicate(schema: &crate::core::row::schema::TableSchema, img: &Image) ->
     key.predicate(&refs)
 }
 
-async fn insert(db: &Arc<Database>, table: &str, img: &Image, tx: TxId) -> Result<(), String> {
+pub(super) async fn insert(db: &Arc<Database>, table: &str, img: &Image, tx: TxId) -> Result<(), String> {
     match db.relation(table) {
         Some(Relation::Plain(t)) => {
             let w = write_of(&t.schema, img)?;
@@ -1077,7 +1077,9 @@ impl ShardMachine {
                     match op {
                         Op::Insert { table, row } => {
                             by_value.hold(table).await?;
-                            insert(&db, table, row, tx).await?;
+                            if !by_value.keep(table, row) {
+                                insert(&db, table, row, tx).await?;
+                            }
                         }
                         Op::DeleteRows { table, rows, bounds } => by_value.delete(table, rows, bounds),
                         Op::Delete { table, old } => delete(&db, table, old, tx).await?,

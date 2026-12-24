@@ -69,7 +69,12 @@ writes the table fails with `40001`, and is run again.
 A table with no identifying key (no primary key and no unique column) cannot
 be written in certified mode. Its rows cannot be named on another node, so the
 commit is refused with `0A000` before anything is proposed. A column-only
-table is the exception: its rows are named by what they held.
+table is the exception: its rows are named by what they held. Its unique keys,
+if it has any, are among the exclusive keys of the rows it gets.
+
+A constraint skips a row with a NULL in it, as the constraint itself does. A
+value that equals another written otherwise (`1.5` and `1.50`, `0` and `-0`)
+clashes with it.
 
 ## 4. Certification
 
