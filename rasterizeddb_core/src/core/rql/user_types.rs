@@ -703,7 +703,8 @@ impl Relations {
                 break;
             }
             for view in ready {
-                let read = enum_order::columns_of(&view.definition, defs, &|name| out.get(name).cloned());
+                // Its names are the database's, not the session's.
+                let read = enum_order::columns_of(&view.definition, defs, &|name| if name.starts_with('\0') { None } else { out.get(name).cloned() });
                 let columns = match read {
                     Some(read) if read.len() == view.columns.len() => view.columns.iter().cloned().zip(read.into_iter().map(|(_, ty)| ty)).collect(),
                     _ => view.columns.iter().map(|c| (c.clone(), None)).collect(),
@@ -730,44 +731,25 @@ pub(crate) async fn with_temporaries<T>(temporaries: Vec<(String, String)>, work
     TEMPORARIES.scope(temporaries, work).await
 }
 
-/// The own names of the temporary tables that `sql` reads or writes, by the
-/// name in the text. `public.t` is the permanent table; `t` and `pg_temp.t`
-/// are the temporary one.
-fn temporaries_in(sql: &str, references: &[crate::core::rql::lock_set::RelationRef]) -> std::collections::HashMap<String, String> {
-    let known = TEMPORARIES.try_with(Clone::clone).unwrap_or_default();
-    let permanent = |r: &crate::core::rql::lock_set::RelationRef| {
-        let written = &sql[r.span.clone()];
-        written.contains('.') && !written.to_ascii_lowercase().starts_with("pg_temp.")
-    };
-    known
-        .into_iter()
-        .filter(|(name, _)| {
-            let mut named = references.iter().filter(|r| r.name == *name).peekable();
-            named.peek().is_none() || named.any(|r| !permanent(r))
-        })
-        .collect()
-}
-
 async fn relations_of(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Relations, Refusal> {
-    let references = crate::core::rql::lock_set::relation_references(sql);
-    let temporaries = temporaries_in(sql, &references);
-    let mut names: Vec<String> = references.into_iter().map(|r| r.name).collect();
+    let mut names: Vec<String> = crate::core::rql::lock_set::relation_references(sql).into_iter().map(|r| r.name).collect();
     // The references read by clause leave out what a MERGE writes.
     if let Some(Ok(merge)) = crate::core::rql::merge::parse_merge(sql) {
         names.push(merge.target);
     }
     names.sort();
     names.dedup();
+    // The temporary tables `sql` names, beside the relations of those names:
+    // `public.t` and what a view reads are not the session's. Which is meant
+    // is read where the name stands (`enum_order`).
+    let mut temporaries = TEMPORARIES.try_with(Clone::clone).unwrap_or_default();
+    temporaries.retain(|(name, _)| names.contains(name));
     let mut out = Relations::default();
     if crate::core::rql::views::may_name_a_view(database, sql).await {
         // The views named, then the views and tables those read.
         let mut from = 0;
         loop {
-            let views: Vec<String> = names[from..]
-                .iter()
-                .filter(|n| !temporaries.contains_key(*n) && database.views.contains(n.as_str()))
-                .cloned()
-                .collect();
+            let views: Vec<String> = names[from..].iter().filter(|n| database.views.contains(n.as_str())).cloned().collect();
             from = names.len();
             if views.is_empty() {
                 break;
@@ -783,13 +765,14 @@ async fn relations_of(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> 
             }
         }
     }
-    for name in names {
-        // A materialized view is a table too: its columns' types are its
-        // query's, as the table declares none.
-        if out.views.iter().any(|v| v.name == name) {
-            continue;
-        }
-        let Some(view) = database.schema_view(temporaries.get(&name).unwrap_or(&name)) else { continue };
+    // A materialized view is a table too: its columns' types are its query's,
+    // as the table declares none.
+    names.retain(|name| !out.views.iter().any(|v| v.name == *name));
+    // Each relation by the name it is asked for by, and its own.
+    let own = temporaries.into_iter().map(|(name, real)| (enum_order::temporary(&name), real));
+    let relations: Vec<(String, String)> = names.into_iter().map(|name| (name.clone(), name)).chain(own).collect();
+    for (name, real) in relations {
+        let Some(view) = database.schema_view(&real) else { continue };
         let schema = view.schema();
         let enums: Vec<(String, String)> = schema
             .checks

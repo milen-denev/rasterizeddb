@@ -601,7 +601,8 @@ async fn a_computed_column_of_a_new_table_keeps_its_enum() {
 /// The enum columns of a temporary table go by their labels' order, however
 /// the table was made, and not by a permanent table of its name. Mutation:
 /// `with_temporaries` left out of the statement path, each goes by its text
-/// or by the hidden table's types.
+/// or by the hidden table's types; a view's tables looked up among the
+/// session's, or one entry for both tables, the last six are wrong.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_temporary_table_orders_its_enums() {
     let server = TestServer::start().await.expect("server");
@@ -647,4 +648,32 @@ async fn a_temporary_table_orders_its_enums() {
         ],
     )
     .await;
+    // Both tables of one name: a view reads the permanent one, and so does
+    // a statement that writes `public.` beside the temporary one.
+    for sql in [
+        "CREATE TABLE bo (id INT PRIMARY KEY, m mood)",
+        "INSERT INTO bo VALUES (1, 'happy'), (2, 'sad'), (3, 'ok')",
+        "CREATE VIEW bv AS SELECT id, m FROM bo",
+        "CREATE TEMP TABLE bo (id INT PRIMARY KEY, m TEXT)",
+        "INSERT INTO bo VALUES (1, 'zz'), (2, 'aa')",
+        "CREATE TEMP TABLE got (id INT, m TEXT)",
+        "INSERT INTO got SELECT id, m::text FROM public.bo WHERE m > 'ok' AND id IN (SELECT id FROM bo)",
+    ] {
+        run(&c, sql).await;
+    }
+    answers(
+        &c,
+        &[
+            ("SELECT m FROM bv ORDER BY m", &["sad", "ok", "happy"]),
+            ("SELECT max(m), count(*) FILTER (WHERE m > 'ok') FROM bv", &["happy|1"]),
+            ("SELECT v.m FROM bv v JOIN bo ON bo.id = v.id ORDER BY v.m", &["sad", "happy"]),
+            ("SELECT p.m FROM public.bo p JOIN bo ON bo.id = p.id ORDER BY p.m", &["sad", "happy"]),
+            ("SELECT bo.m FROM public.bo p JOIN bo ON bo.id = p.id ORDER BY bo.m", &["aa", "zz"]),
+            ("SELECT * FROM got", &["1|happy"]),
+        ],
+    )
+    .await;
+    // 'sad' is not above 'ok' by its label; by its letters it is.
+    run(&c, "MERGE INTO public.bo p USING bo s ON p.id = s.id WHEN MATCHED AND p.m > 'ok' THEN DELETE").await;
+    answers(&c, &[("SELECT id FROM public.bo ORDER BY id", &["2", "3"])]).await;
 }
