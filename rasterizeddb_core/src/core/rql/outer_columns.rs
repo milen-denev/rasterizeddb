@@ -10,7 +10,7 @@
 //! name, the subquery's own first; this does the same with the schema.
 //!
 //! Only where the answer is certain. A query level whose columns are not all
-//! known (a function in `FROM`, a relation that does not exist, `*` over one
+//! known (a function not known here in `FROM`, no such relation, `*` over one
 //! of them) or a set operation is left as it is written, and so
 //! is a name two relations of one level have (PostgreSQL's 42702), a name in
 //! a keyword's place (`EXTRACT(year FROM …)`, `NULLS first`) and anything
@@ -1344,7 +1344,7 @@ mod tests {
             "SELECT 1 FROM nope WHERE EXISTS (SELECT 1 FROM ord WHERE customer_id = id)",
             "SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM (SELECT * FROM nope) s WHERE s.customer_id = id)",
             "WITH c AS (SELECT * FROM nope) SELECT 1 FROM c WHERE EXISTS (SELECT 1 FROM ord WHERE customer_id = id)",
-            "SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM generate_series(1, 3) g WHERE g = id)",
+            "SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM rows_of_mine(1, 3) g WHERE g = id)",
             // Qualified, called, typed, quoted, a keyword's place.
             "SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM ord WHERE ord.customer_id = cu.id)",
             "SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM item WHERE sku = 'id')",
