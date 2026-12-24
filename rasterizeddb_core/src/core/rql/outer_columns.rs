@@ -68,9 +68,24 @@ pub(super) const KEYWORDS: &[&str] = &[
 /// `None` when there is none (or the statement holds no subquery).
 /// `columns_of` gives a table's column names, `None` for no such table.
 pub(crate) fn qualify(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
+    qualified(sql, columns_of, None)
+}
+
+/// [`qualify`] over `database`'s tables, and the columns a query's `WHERE`
+/// and the calls in its `FROM` list read of its own relations qualified too:
+/// a part of it may be read beside another query's relations
+/// (`select_sets::arguments_query`). Not a name in `but`, which an item whose
+/// columns are not known here has.
+pub(crate) fn qualify_conditions_in(database: &crate::core::database::Database, sql: &str, but: &[String]) -> Option<String> {
+    qualified(sql, &|name: &str| super::table_column_lists::columns_in(database, name), Some(but))
+}
+
+fn qualified(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>, own: Option<&[String]>) -> Option<String> {
     let head = sql.trim_start();
     let with = starts_word(head, "WITH");
-    let nests = if starts_word(head, "SELECT") {
+    let nests = if own.is_some() {
+        true
+    } else if starts_word(head, "SELECT") {
         crate::core::rql::subquery::may_nest_select(sql)
     } else {
         sql.contains('(') && crate::core::sql_scan::contains_ignore_ascii_case(sql, b"select")
@@ -80,7 +95,7 @@ pub(crate) fn qualify(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>
     }
     let lead = sql.len() - head.len();
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    let mut ctx = Ctx { sql, columns_of, edits: &mut edits, ctes: Vec::new(), within_stars: 0 };
+    let mut ctx = Ctx { sql, columns_of, edits: &mut edits, ctes: Vec::new(), within_stars: 0, own };
     if with {
         ctx.with_statement(lead)?;
     } else if starts_word(head, "SELECT") {
@@ -115,7 +130,7 @@ pub(crate) fn qualify(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>
 /// read as the columns of its relations; `None` where they are not all known.
 pub(super) fn output_columns(sql: &str, start: usize, end: usize, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<Vec<String>> {
     let mut edits = Vec::new();
-    Ctx { sql, columns_of, edits: &mut edits, ctes: Vec::new(), within_stars: 0 }.output_of(start, end, &[])
+    Ctx { sql, columns_of, edits: &mut edits, ctes: Vec::new(), within_stars: 0, own: None }.output_of(start, end, &[])
 }
 
 /// Each query of the `WITH` clause `sql` begins with, and its columns where
@@ -126,16 +141,50 @@ pub(super) fn with_columns(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<St
         return Vec::new();
     }
     let mut edits = Vec::new();
-    let mut ctx = Ctx { sql, columns_of, edits: &mut edits, ctes: Vec::new(), within_stars: 0 };
+    let mut ctx = Ctx { sql, columns_of, edits: &mut edits, ctes: Vec::new(), within_stars: 0, own: None };
     match ctx.with_statement(sql.len() - head.len()) {
         Some(()) => ctx.ctes,
         None => Vec::new(),
     }
 }
 
+/// How many columns the query at `sql[start..end]` puts out, whatever they
+/// are called; `None` where a `*` among them is over what is not known.
+pub(super) fn output_width(sql: &str, start: usize, end: usize, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<usize> {
+    let body = &sql[start..end];
+    let body = match is_a_set_operation(body) {
+        true => {
+            let &(a, b) = crate::core::rql::executor::set_op_branch_spans(body).first()?;
+            &body[a..b]
+        }
+        false => body,
+    };
+    if starts_word(body, "VALUES") {
+        let row = body.trim_start()["VALUES".len()..].trim_start();
+        let close = row.starts_with('(').then(|| matching_close(row, 0)).flatten()?;
+        return Some(split_top_level(&row[1..close], b',').len());
+    }
+    if !starts_word(body, "SELECT") {
+        return None;
+    }
+    let list_at = body.len() - body.trim_start().len() + "SELECT".len();
+    let list_end = std::iter::once("FROM").chain(AFTER_FROM.iter().copied()).filter_map(|kw| find_keyword(body, kw, list_at)).min();
+    let items = split_top_level(&body[list_at..list_end.unwrap_or(body.len())], b',');
+    // (`SELECT` alone, of no column, is left to the parser.)
+    if items.iter().any(|item| item.trim().is_empty()) {
+        return None;
+    }
+    match items.iter().any(|item| item.trim_end().ends_with('*')) {
+        true => output_columns(sql, start, end, columns_of).map(|columns| columns.len()),
+        false => Some(items.len()),
+    }
+}
+
 /// The columns of the call `text` of a function that gives rows, under the
-/// name `alias`; `None` for one not known here.
-fn function_columns(text: &str, open: usize, alias: &str) -> Option<Vec<String>> {
+/// name `alias`; `None` for one not known here. `listed` is whether a column
+/// list follows: without one, the second array of `unnest(a, b)` is
+/// `unnest_1`, as `rql::table_functions` names it.
+fn function_columns(text: &str, open: usize, alias: &str, listed: bool) -> Option<Vec<String>> {
     // One column, which goes by the relation's name.
     const NAMED: &[&str] =
         &["generate_series", "generate_subscripts", "unnest", "regexp_split_to_table", "string_to_table", "json_object_keys", "jsonb_object_keys"];
@@ -144,8 +193,12 @@ fn function_columns(text: &str, open: usize, alias: &str) -> Option<Vec<String>>
     let name = text[..open].trim().to_ascii_lowercase();
     let is = |names: &[&str]| names.contains(&name.as_str());
     if is(NAMED) {
-        let several = name == "unnest" && split_top_level(&text[open + 1..matching_close(text, open)?], b',').len() > 1;
-        return (!several).then(|| vec![folded(alias)]);
+        let arrays = if name == "unnest" { split_top_level(&text[open + 1..matching_close(text, open)?], b',').len() } else { 1 };
+        if arrays > 1 {
+            let named = |n: usize| if n == 0 || listed { name.clone() } else { format!("{name}_{n}") };
+            return Some((0..arrays).map(named).collect());
+        }
+        return Some(vec![folded(alias)]);
     }
     if is(VALUE) {
         return Some(vec!["value".to_string()]);
@@ -392,6 +445,9 @@ struct Ctx<'a, 'e> {
     ctes: Vec<(String, Option<Vec<String>>)>,
     /// How many `*` are being read within each other ([`Ctx::output_of`]).
     within_stars: u8,
+    /// Where a query's conditions name its own columns too, the names left as
+    /// they are ([`qualify_conditions_in`]).
+    own: Option<&'a [String]>,
 }
 
 /// `*` within `*` read this deep and no deeper: each level reads its query
@@ -432,20 +488,59 @@ impl Ctx<'_, '_> {
             self.walk(list_end, end, &scope, outers);
             return;
         };
+        // (What is written while a `*` is read is dropped.)
+        if !outers.is_empty() && self.within_stars == 0 {
+            self.name_a_star(select_list_at, start + from, start, end, outers);
+        }
         let from_end = AFTER_FROM.iter().filter_map(|kw| find_keyword(body, kw, from + 4)).min().unwrap_or(body.len());
         let mut scope = self.from_scope(start + from + 4, start + from_end, outers);
         let own = output_names(&self.sql[select_list_at..start + from]).unwrap_or_default();
         if !lateral {
             scope.own = own;
             self.walk(select_list_at, start + from, &scope, outers);
-            self.walk(start + from_end, end, &scope, outers);
+            self.conditions(start + from_end, end, &scope, outers);
             return;
         }
         let own_at = ["GROUP", "ORDER"].iter().filter_map(|kw| find_keyword(body, kw, from_end)).min().unwrap_or(body.len());
         self.walk(select_list_at, start + from, &scope, outers);
-        self.walk(start + from_end, start + own_at, &scope, outers);
+        self.conditions(start + from_end, start + own_at, &scope, outers);
         scope.own = own;
         self.walk(start + own_at, end, &scope, outers);
+    }
+
+    /// `(SELECT l.* FROM (SELECT max(v) FROM …) l)`: the star of a subquery's
+    /// select list at `sql[at..to]` as the one column it is, by which the
+    /// passes that read a subquery's value name it.
+    fn name_a_star(&mut self, at: usize, to: usize, start: usize, end: usize, outers: &[&Scope]) {
+        let list = &self.sql[at..to];
+        let item = list.trim();
+        let Some(of) = item.strip_suffix('*') else { return };
+        if !(of.is_empty() || of.ends_with('.') && of[..of.len() - 1].bytes().all(|b| is_identifier_byte(b) || b == b'"')) {
+            return;
+        }
+        if let Some([name]) = self.output_of(start, end, outers).as_deref()
+            && name != "?column?"
+        {
+            let at = at + (list.len() - list.trim_start().len());
+            let named = format!("{of}{}", crate::core::rql::views::quote_ident(name));
+            self.edits.push((at, at + item.len(), named));
+        }
+    }
+
+    /// [`Ctx::walk`] of what follows a `FROM` list. With [`Ctx::own`], the
+    /// `WHERE` is read as a query of its own inside this one, whose columns
+    /// are outer ones there.
+    fn conditions(&mut self, start: usize, end: usize, scope: &Scope, outers: &[&Scope]) {
+        let text = &self.sql[start..end];
+        if self.own.is_none() || !starts_word(text, "WHERE") {
+            return self.walk(start, end, scope, outers);
+        }
+        let past = AFTER_FROM[1..].iter().filter_map(|kw| find_keyword(text, kw, "WHERE".len())).min().unwrap_or(text.len());
+        let inside = Scope { relations: Vec::new(), complete: true, own: Vec::new() };
+        let mut levels = outers.to_vec();
+        levels.push(scope);
+        self.walk(start, start + past, &inside, &levels);
+        self.walk(start + past, end, scope, outers);
     }
 
     /// `WITH a [(…)] AS (…), … <statement>`: each query of the clause, which
@@ -722,12 +817,21 @@ impl Ctx<'_, '_> {
                     return None;
                 }
                 let open = i + (text[i..].len() - text[i..].trim_start().len());
-                let after = text[matching_close(text, open)? + 1..].trim_start();
-                if starts_word(after, "WITH") {
-                    return None;
+                let mut after = text[matching_close(text, open)? + 1..].trim_start();
+                let numbered = starts_word(after, "WITH");
+                if numbered {
+                    after = after["WITH".len()..].trim_start();
+                    if !starts_word(after, "ORDINALITY") {
+                        return None;
+                    }
+                    after = after["ORDINALITY".len()..].trim_start();
                 }
                 let alias = alias_of(after).unwrap_or_else(|| text[..i].to_string());
-                return self.aliased(function_columns(text, open, &alias), after, &alias);
+                let mut columns = function_columns(text, open, &alias, after.ends_with(')'));
+                if numbered && let Some(columns) = &mut columns {
+                    columns.push("ordinality".to_string());
+                }
+                return self.aliased(columns, after, &alias);
             }
             // `ROWS FROM (f(), …)`.
             if starts_word(&text[i..], "FROM") {
@@ -752,12 +856,18 @@ impl Ctx<'_, '_> {
     /// names that `JSON_TABLE(… COLUMNS (id int …))` gives its own columns,
     /// nor those in a `ROWS FROM (f() AS (id int))`.
     fn arguments(&mut self, text: &str, text_at: usize, outers: &[&Scope], before: &Scope) {
-        let Some(open) = text.find('(').filter(|_| !outers.is_empty()) else { return };
+        let Some(open) = text.find('(').filter(|_| !outers.is_empty() || self.own.is_some()) else { return };
         if text[..open].trim_end().contains(char::is_whitespace) {
             return;
         }
         if let Some(close) = matching_close(text, open) {
             let end = find_keyword(&text[..close], "COLUMNS", open + 1).unwrap_or(close);
+            if self.own.is_some() {
+                let inside = Scope { relations: Vec::new(), complete: true, own: Vec::new() };
+                let mut levels = outers.to_vec();
+                levels.push(before);
+                return self.walk(text_at + open + 1, text_at + end, &inside, &levels);
+            }
             self.walk(text_at + open + 1, text_at + end, before, outers);
         }
     }
@@ -1000,7 +1110,7 @@ impl Ctx<'_, '_> {
             return None;
         }
         let name = folded(quoted);
-        if scope.has(&name) || !scope.complete {
+        if scope.has(&name) || !scope.complete || self.own.is_some_and(|but| but.contains(&name)) {
             return None;
         }
         for outer in outers.iter().rev() {
@@ -1044,7 +1154,7 @@ impl Ctx<'_, '_> {
             }
         }
         let name = word.to_ascii_lowercase();
-        if scope.has(&name) || !scope.complete {
+        if scope.has(&name) || !scope.complete || self.own.is_some_and(|but| but.contains(&name)) {
             return None;
         }
         for outer in outers.iter().rev() {
@@ -1161,6 +1271,34 @@ mod tests {
                 .as_deref(),
             Some("SELECT (SELECT (ARRAY[cu.id, 4])[e.name] FROM (SELECT 1 AS o) z CROSS JOIN LATERAL generate_series(1, cardinality(ARRAY[cu.id, 4])) AS e(name) WHERE name > 0) FROM cu")
         );
+        // A star that is one column, by its name.
+        assert_eq!(
+            run("SELECT (SELECT l.* FROM (SELECT max(total) FROM ord WHERE customer_id = id) l) FROM cu").as_deref(),
+            Some(r#"SELECT (SELECT l."max" FROM (SELECT max(total) FROM ord WHERE customer_id = cu.id) l) FROM cu"#)
+        );
+        assert_eq!(run("SELECT (SELECT * FROM ord LIMIT 1) FROM cu"), None);
+        // A query's own columns too, where a part of it is read elsewhere.
+        let own = |sql: &str| {
+            let columns = |table: &str| (table == "cu").then(|| vec!["id".to_string(), "name".to_string()]);
+            qualified(sql, &columns, Some(&["g1".to_string()]))
+        };
+        assert_eq!(
+            own("SELECT id FROM cu c, f(id, 2) x WHERE name = 'a' AND g1 > 1 ORDER BY id").as_deref(),
+            Some("SELECT id FROM cu c, f(c.id, 2) x WHERE c.name = 'a' AND g1 > 1 ORDER BY id")
+        );
+        assert_eq!(
+            own("SELECT id FROM cu WHERE id IN (1, 4) AND EXISTS (SELECT 1 FROM cu q, f(q.id) x WHERE q.id = 2)").as_deref(),
+            Some("SELECT id FROM cu WHERE cu.id IN (1, 4) AND EXISTS (SELECT 1 FROM cu q, f(q.id) x WHERE q.id = 2)")
+        );
+        // Beside its rows' numbers, and the rows of several arrays.
+        assert_eq!(
+            run("SELECT (SELECT max(u + id) FROM unnest('{1}'::int[]) WITH ORDINALITY u WHERE ordinality < id) FROM cu").as_deref(),
+            Some("SELECT (SELECT max(u + cu.id) FROM unnest('{1}'::int[]) WITH ORDINALITY u WHERE ordinality < cu.id) FROM cu")
+        );
+        assert_eq!(
+            run("SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM unnest('{1}'::int[], '{2}'::int[]) AS u(k) WHERE k = id AND unnest = 2)").as_deref(),
+            Some("SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM unnest('{1}'::int[], '{2}'::int[]) AS u(k) WHERE k = cu.id AND unnest = 2)")
+        );
         // In a function's arguments, beside another item of the list.
         assert_eq!(
             run("SELECT (SELECT g FROM (SELECT 1 AS q) z, generate_series(CAST((id) AS int), q) g LIMIT 1) FROM cu").as_deref(),
@@ -1169,7 +1307,6 @@ mod tests {
         for kept in [
             // What a function not known here gives may have the name.
             "SELECT (SELECT max(id) FROM rows_of_mine(1)) FROM cu",
-            "SELECT (SELECT max(id) FROM unnest('{1}'::int[]) WITH ORDINALITY) FROM cu",
             "SELECT (SELECT name FROM unnest('{1}'::int[]) name) FROM cu",
             "SELECT (SELECT g FROM (SELECT 1 AS q) z, make_interval(id => 1) g) FROM cu",
             "SELECT (SELECT g FROM (SELECT 1 AS q) z, make_interval(id := 1) g) FROM cu",

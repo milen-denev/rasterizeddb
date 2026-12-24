@@ -9029,6 +9029,9 @@ async fn run_native_query_body(query: &str, database: Arc<Database>) -> Vec<u8> 
     }
     let spared = crate::core::rql::exact_names::spared(&database, query, &|_| None);
     let query = spared.as_deref().unwrap_or(query);
+    if let Some(message) = crate::core::rql::outer_aggregates::refused_in(&database, query) {
+        return error_response(&message);
+    }
     // `b = 1`, `max(b)` with a boolean `b` (`wire_types::refusal`).
     if let Some((_, message)) = crate::core::rql::wire_types::refusal(&database, query, &|_| None) {
         return error_response(&message);
@@ -9154,6 +9157,11 @@ async fn run_native_query_body(query: &str, database: Arc<Database>) -> Vec<u8> 
         crate::core::rql::prepared::note_rewritten();
     }
     let stmt = folded.as_str();
+
+    // A view and a function called in `FROM` are queries by now.
+    if let Some(reason) = crate::core::rql::table_column_lists::too_many_names_in(&database, stmt) {
+        return error_response(&reason);
+    }
 
     // An outer column a subquery names bare, qualified by its relation
     // (`rql::outer_columns`), so the correlated passes below find it.

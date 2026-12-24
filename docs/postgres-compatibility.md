@@ -437,7 +437,8 @@ nothing at all, and point lookups improve ~18x.
   down, so filter pruning and predicate evaluation still apply per relation.
   Ordering and paging run over the combined rows.
 - **`SELECT DISTINCT`** — deduplicated after the scan, with `LIMIT`/`OFFSET`
-  applied to what survives.
+  applied to what survives. It may be sorted by an expression of its list
+  (`SELECT DISTINCT a + 1 AS v … ORDER BY a + 1`) and stand over a `GROUP BY`.
 - **Uncorrelated `IN (SELECT …)`** — the inner query runs once and its results
   are folded into the outer statement as a literal list, which then follows the
   ordinary `IN` path, filter pruning included. A subquery returning nothing
@@ -715,6 +716,12 @@ one the server has no room for fails with `53200`.
 
 A `LATERAL` subquery may be a set operation, name the outer columns without
 their table, and stand in the list of an `UPDATE … FROM` or a `DELETE … USING`.
+It may be the first item of a subquery's `FROM`.
+
+An aggregate in a subquery that reads outer columns alone (`(SELECT max(t.id)
+FROM u)`) is one of the outer query in PostgreSQL. It is refused here
+(`0A000`): compute it in the outer query. An aggregate that reads a column of
+its own query, or none, is answered.
 
 `x op ANY (SELECT …)` and `x op ALL (SELECT …)` take a correlated subquery of
 one column too. A correlated subquery of `IN`, `ANY`, `ALL` or `EXISTS` may
@@ -2169,8 +2176,15 @@ tables here, and none in PostgreSQL. A `UNION ALL` written in the statement is
 refused as in PostgreSQL. Row-level security holds such a lock as it does in
 PostgreSQL: the rows that are given and locked are those that the policies FOR
 SELECT and FOR UPDATE both show, the view's owner's for what a view reads.
+The clause may stand after a query in parentheses, with an `ORDER BY`, `LIMIT`
+or `OFFSET` there, and after a `WITH`: `(SELECT … LIMIT 5) ORDER BY id FOR
+UPDATE` sorts first and then takes five, as in PostgreSQL. Of two locks of one
+table (`FOR SHARE FOR UPDATE`) the stronger is taken. A join with a `LIMIT`
+locks every row the join gives, not only those within the limit.
 Refused (0A000) here alone: reading a view whose own query has the clause over
 a join or a derived table. Put the clause in the query that reads the view.
+Also refused here alone: the clause over a view, a derived table or a join
+beside a `WITH` query that writes. Write first, then lock.
 
 A table without a key has nothing to name one row by, so it is locked whole:
 in EXCLUSIVE mode, or in SHARE mode for `FOR SHARE` and `FOR KEY SHARE`. No row
@@ -2286,7 +2300,7 @@ aggregate may be one, `array_agg`, `json_agg` and `string_agg` included),
 sequences, views, triggers, `MERGE`, `DO` blocks, `PREPARE`/`EXECUTE`,
 `RIGHT`/`FULL`/`CROSS JOIN`, `JOIN … USING`, `NATURAL JOIN`,
 `ROLLUP`/`CUBE`/`GROUPING SETS`, `WITH RECURSIVE`, a column list on a table
-alias (`FROM t AS x(a, b)`), `^@`, `OVERLAPS`, a literal's `::regclass` /
+alias (`FROM t AS x(a, b)`), a `WITH` query's or a function's, `^@`, `OVERLAPS`, a literal's `::regclass` /
 `::regtype` (a name, a name with a modifier, an oid written as a number, an
 enum's or a domain's name; 42704 for a name no type has), `to_regclass`
 and `to_regtype`, `CREATE TABLE … [USING method] [WITH (…)] AS` over a `SELECT`, `TABLE`, `VALUES` or a parenthesised
@@ -2325,6 +2339,8 @@ source) all run now and are no longer gaps. What is still missing:
   supported. An `INSERT` of elements from a `SELECT *` over a view or a
   temporary table is refused (0A000): write the columns out. `FOREACH …
   SLICE n` gives the parts of an array over its last `n` dimensions.
+- **Views**: `CREATE TEMP VIEW` is refused (`0A000`). Use a view, a temporary
+  table or a `WITH`.
 - **Queries**: a set operation of a `date` column and a `timestamp` column
   is refused (0A000; cast the date, `d::timestamp`), where PostgreSQL makes
   the date a timestamp; values of different type

@@ -1311,7 +1311,8 @@ pub(crate) fn matching_paren_at(bytes: &[u8], open: usize) -> Option<usize> {
 /// ("the SELECT inside EXISTS has no FROM clause", 42601), so `WHERE NOT
 /// EXISTS (SELECT 1 WHERE $1 = 2)` failed whatever `$1` was.
 ///
-/// Only that shape is rewritten, an allowlist: a select list calling no
+/// One over an `INTERSECT` or an `EXCEPT` is over the derived table of its
+/// rows. Of the rest only that shape is rewritten, an allowlist: a select list calling no
 /// function (an aggregate yields a row whatever the condition, a
 /// set-returning function any number) and holding no subquery, and no
 /// clause but `WHERE` (`LIMIT 0`, `HAVING` and a set operation change the
@@ -1347,6 +1348,20 @@ pub fn from_less_exists(sql: &str) -> Option<String> {
             continue;
         };
         let Some(condition) = from_less_condition(&sql[open + 1..close]) else {
+            // What `INTERSECT` and `EXCEPT` leave, no branch says alone: the
+            // rows of the whole, as a derived table's. Correlated, only the
+            // first branch was asked.
+            let inner = sql[open + 1..close].trim();
+            let whole = (starts_with_keyword(inner, "SELECT") || inner.starts_with('('))
+                && ["INTERSECT", "EXCEPT"].iter().any(|k| crate::core::rql::join::find_keyword(inner, k, 0).is_some());
+            if whole {
+                let inner = from_less_exists(inner).map_or(Cow::Borrowed(inner), Cow::Owned);
+                out.push_str(&sql[copied..open]);
+                out.push_str(&format!("({})", rows_of_a_set(&inner)));
+                copied = close + 1;
+                i = close + 1;
+                continue;
+            }
             i += 6;
             continue;
         };
@@ -1375,6 +1390,37 @@ pub fn from_less_exists(sql: &str) -> Option<String> {
     }
     out.push_str(&sql[copied..]);
     Some(out)
+}
+
+/// For [`from_less_exists`]: a row for each of the set operation `inner`. Two
+/// columns of one name (`SELECT 1, 1 EXCEPT …`), which no derived table may
+/// have, are given names of their own.
+fn rows_of_a_set(inner: &str) -> String {
+    use crate::core::rql::join::find_keyword;
+    let plain = format!("SELECT 1 FROM ({inner}) AS __set");
+    // (An `ORDER BY` reads the names it has.)
+    if !starts_with_keyword(inner, "SELECT") || find_keyword(inner, "ORDER", 0).is_some() {
+        return plain;
+    }
+    let list_at = "SELECT".len();
+    let list_end = ["FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "UNION", "INTERSECT", "EXCEPT"]
+        .iter()
+        .filter_map(|kw| find_keyword(inner, kw, list_at))
+        .min()
+        .unwrap_or(inner.len());
+    let list = &inner[list_at..list_end];
+    let width = split_top_level(list, b',').len();
+    if width < 2 {
+        return plain;
+    }
+    if let Some(items) = crate::core::rql::outer_columns::select_items(list) {
+        let names: std::collections::HashSet<&str> = items.iter().map(|(name, _)| name.as_str()).collect();
+        if names.len() == items.len() {
+            return plain;
+        }
+    }
+    let names: Vec<String> = (1..=width).map(|n| format!("__c{n}")).collect();
+    derived_column_lists(&format!("{plain}({})", names.join(", "))).unwrap_or(plain)
 }
 
 /// For [`from_less_exists`]: `Some(None)` when `inner` is a `SELECT` with
@@ -1524,22 +1570,45 @@ fn distinct_apart(list: &str) -> (String, &str) {
 }
 
 /// `(a, b) = (VALUES (1, 2))`, `v > (VALUES (3))`: a `VALUES` that is an
-/// operand, as the `SELECT` it means. `None` where there is none.
+/// operand, as the `SELECT` it means; one row where a condition or an item of
+/// a select list stands (`WHERE (VALUES (true))`), as that row. `None` where
+/// there is none.
 fn values_operands(sql: &str) -> Option<String> {
     if !contains_ignore_ascii_case(sql, b"values") {
         return None;
     }
+    // After these an expression stands. (Not after `IN`, `EXISTS`, `ANY`,
+    // `FROM` and a set operator, whose `VALUES` is a list of rows.)
+    const CONDITION: &[&str] = &["WHERE", "AND", "OR", "NOT", "ON", "HAVING", "WHEN", "THEN", "ELSE", "SELECT"];
+    const ENDS_A_LIST: &[&str] = &["FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT", "INTO"];
     let bytes = sql.as_bytes();
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     let mut before = 0u8;
+    // The word before, where nothing but blanks follows it; and for each
+    // parenthesis open, whether a select list is read in it.
+    let mut word: &str = "";
+    let mut listing = vec![false];
     let mut i = 0;
     while i < bytes.len() {
         if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
             i = end.max(i + 1);
             before = 0;
+            word = "";
             continue;
         }
-        let operand = bytes[i] == b'(' && b"=<>+-*/|%".contains(&before);
+        if is_identifier_byte(bytes[i]) {
+            let end = i + bytes[i..].iter().take_while(|b| is_identifier_byte(**b)).count();
+            word = if before == b'.' { "" } else { &sql[i..end] };
+            if let Some(list) = listing.last_mut() {
+                *list = word.eq_ignore_ascii_case("SELECT") || *list && !ENDS_A_LIST.iter().any(|w| word.eq_ignore_ascii_case(w));
+            }
+            before = bytes[end - 1];
+            i = end;
+            continue;
+        }
+        let compared = b"=<>+-*/|%".contains(&before);
+        let in_list = listing.last() == Some(&true) && (before == b',' || word.eq_ignore_ascii_case("SELECT"));
+        let operand = bytes[i] == b'(' && (compared || in_list || CONDITION.iter().any(|w| word.eq_ignore_ascii_case(w)));
         if operand
             && starts_with_keyword(sql[i + 1..].trim_start(), "VALUES")
             && let Some(close) = matching_close(sql, i)
@@ -1547,21 +1616,39 @@ fn values_operands(sql: &str) -> Option<String> {
             let rows = sql[i + 1..close].trim()["VALUES".len()..].trim();
             if let Some(end) = matching_close(rows, 0).filter(|_| rows.starts_with('(')) {
                 let row = rows[1..end].trim();
-                let query = match rows[end + 1..].trim().is_empty() {
-                    true => format!("(SELECT {row})"),
-                    false => {
-                        let names: Vec<String> = (1..=split_top_level(row, b',').len()).map(|n| format!("column{n}")).collect();
-                        format!("(SELECT {} FROM (VALUES {rows}) AS __values)", names.join(", "))
-                    }
+                let width = split_top_level(row, b',').len();
+                let alone = rows[end + 1..].trim().is_empty();
+                let mut query = if !alone {
+                    let names: Vec<String> = (1..=width).map(|n| format!("column{n}")).collect();
+                    format!("(SELECT {} FROM (VALUES {rows}) AS __values)", names.join(", "))
+                } else if compared || in_list && width != 1 {
+                    format!("(SELECT {row})")
+                } else {
+                    format!("({row})")
                 };
+                // An item with no name of its own has the row's.
+                let after = sql[close + 1..].trim_start();
+                let ends = after.is_empty() || after.starts_with([',', ')', ';']) || ENDS_A_LIST.iter().any(|w| starts_with_keyword(after, w));
+                if in_list && width == 1 && ends {
+                    query.push_str(" AS column1");
+                }
                 edits.push((i..close + 1, query));
                 i = close + 1;
                 before = b')';
+                word = "";
                 continue;
             }
         }
+        match bytes[i] {
+            b'(' => listing.push(false),
+            b')' if listing.len() > 1 => {
+                listing.pop();
+            }
+            _ => {}
+        }
         if !bytes[i].is_ascii_whitespace() {
             before = bytes[i];
+            word = "";
         }
         i += 1;
     }
@@ -1873,6 +1960,10 @@ pub(crate) fn may_answer_anew(text: &str) -> bool {
         "over", "filter", "within", "group", "by", "having", "then", "else", "when", "case", "between", "like", "ilike", "some",
         "array", "row", "using", "join", "lateral", "distinct", "union", "intersect", "except", "limit", "offset", "with", "extract",
         "numeric", "decimal", "varchar", "char", "bpchar", "bit", "interval", "time", "timestamp", "timestamptz", "partition",
+        // Functions that give rows, the same for the same arguments.
+        "generate_series", "generate_subscripts", "unnest", "json_each", "jsonb_each", "json_each_text", "jsonb_each_text",
+        "json_array_elements", "jsonb_array_elements", "json_array_elements_text", "jsonb_array_elements_text",
+        "json_object_keys", "jsonb_object_keys", "regexp_split_to_table", "string_to_table",
     ];
     // (A quoted name that is called is none of ours.)
     text.contains("\"(")
@@ -4530,6 +4621,10 @@ fn next_text_operator(sql: &str, most: usize) -> Option<(usize, usize, String)> 
 /// operation, whose order of evaluation they decide, is written as the
 /// derived table it means (`(a UNION b) INTERSECT c` read its group as a
 /// relation with no name).
+///
+/// What stands after the parentheses around the whole query belongs to that
+/// query, as in PostgreSQL: `(SELECT … LIMIT 5) ORDER BY id` sorts first and
+/// then takes five. So does what follows a `WITH` clause.
 pub fn plain_branch_parentheses(sql: &str) -> std::borrow::Cow<'_, str> {
     crate::core::stack_limit::must();
     use crate::core::rql::join::find_keyword;
@@ -4537,6 +4632,12 @@ pub fn plain_branch_parentheses(sql: &str) -> std::borrow::Cow<'_, str> {
     const OPERATORS: [&str; 3] = ["UNION", "INTERSECT", "EXCEPT"];
     const OWN_TAIL: [&str; 5] = ["ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"];
     let head = sql.trim_start();
+    if let Some(at) = parentheses_after_with(sql) {
+        return match plain_branch_parentheses(&sql[at..]) {
+            Cow::Owned(plain) if starts_with_keyword(&plain, "SELECT") => Cow::Owned(format!("{}{plain}", &sql[..at])),
+            _ => Cow::Borrowed(sql),
+        };
+    }
     let opens = head.starts_with('(');
     // A point read has no parenthesis at all; anything else is a query
     // with a parenthesis and, unless it opens with one, a set operation.
@@ -4585,8 +4686,6 @@ pub fn plain_branch_parentheses(sql: &str) -> std::borrow::Cow<'_, str> {
         // What follows a branch's parenthesis is the whole's `ORDER BY` or
         // `LIMIT` (after the last branch) or nothing.
         let after = text[close + 1..end].trim();
-        // (Two LIMITs are refused, as PostgreSQL refuses them.)
-        let limits = |text: &str| OWN_TAIL[1..4].iter().any(|kw| find_keyword(text, kw, 0).is_some());
         let locks = is_locking_clause(after);
         if !after.is_empty() && !locks && !OWN_TAIL[..4].iter().any(|kw| starts_with_keyword(after, kw)) {
             continue;
@@ -4598,17 +4697,22 @@ pub fn plain_branch_parentheses(sql: &str) -> std::borrow::Cow<'_, str> {
             inner = inner[1..inner.len() - 1].trim();
         }
         let within = plain_branch_parentheses(inner);
-        let inner = within.as_ref();
-        if !starts_with_keyword(inner, "SELECT") {
+        let table = (alone && starts_with_keyword(&within, "TABLE")).then(|| format!("SELECT * FROM{}", &within["TABLE".len()..]));
+        let inner = table.as_deref().unwrap_or(within.as_ref());
+        if !(starts_with_keyword(inner, "SELECT") || alone && starts_with_keyword(inner, "WITH")) {
             continue;
         }
         let set_operation = operator(inner, 0).is_some();
         let own_tail = OWN_TAIL.iter().any(|kw| find_keyword(inner, kw, 0).is_some());
-        let replacement = if alone && (after.is_empty() || !own_tail || locks && !(limits(inner) && limits(after))) {
-            // The whole query: the same without them. (A locking clause after
-            // them stands behind its own ORDER BY and LIMIT.)
+        let replacement = if alone && (after.is_empty() || !own_tail) {
+            // The whole query: the same without them.
             inner.to_string()
-        } else if alone || own_tail {
+        } else if alone {
+            let Ok(joined) = with_outer_clauses(inner, after) else { continue };
+            out.push_str(&text[..open]);
+            out.push_str(&joined);
+            return Cow::Owned(out);
+        } else if own_tail {
             continue;
         } else if set_operation {
             // Named outside the catalogue's `__rdb_` namespace: the role
@@ -4630,6 +4734,305 @@ pub fn plain_branch_parentheses(sql: &str) -> std::borrow::Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Where the query after a leading `WITH` clause begins, when it stands in
+/// parentheses: `WITH q AS (…) (SELECT …) ORDER BY 1`.
+fn parentheses_after_with(sql: &str) -> Option<usize> {
+    let lead = sql.len() - sql.trim_start().len();
+    if !starts_with_keyword(&sql[lead..], "WITH") {
+        return None;
+    }
+    // Asked of every `WITH`: a parenthesis that opens where one has closed is
+    // looked for first.
+    let bytes = sql.as_bytes();
+    let next = |at: usize| bytes[at..].iter().find(|b| !b.is_ascii_whitespace());
+    if !memchr::memchr_iter(b')', bytes).any(|at| next(at + 1) == Some(&b'(')) {
+        return None;
+    }
+    let (_, main) = crate::core::rql::cte::split_with(sql).ok()??;
+    (main.starts_with('(') && sql.ends_with(main.as_str())).then(|| sql.len() - main.len())
+}
+
+/// The clauses that end a query: `ORDER BY`, how many rows, from which, and
+/// the locks, each with what PostgreSQL calls it where there are two.
+#[derive(Default)]
+struct EndClauses<'a> {
+    order: Option<&'a str>,
+    limit: Option<&'a str>,
+    offset: Option<&'a str>,
+    locks: Vec<&'a str>,
+}
+
+/// `text`, a query, as what stands before its [`EndClauses`], and those.
+/// The error names the clause there are two of.
+fn end_clauses(text: &str) -> Result<(&str, EndClauses<'_>), &'static str> {
+    use crate::core::rql::join::find_keyword;
+    let mut starts: Vec<usize> = ["ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"]
+        .iter()
+        .flat_map(|kw| {
+            let mut from = 0;
+            std::iter::from_fn(move || {
+                loop {
+                    let at = find_keyword(text, kw, from)?;
+                    from = at + kw.len();
+                    if *kw != "FOR" || is_locking_clause(&text[at..]) {
+                        return Some(at);
+                    }
+                }
+            })
+        })
+        .collect();
+    starts.sort_unstable();
+    let mut found = EndClauses::default();
+    for (n, &at) in starts.iter().enumerate() {
+        let clause = text[at..starts.get(n + 1).copied().unwrap_or(text.len())].trim();
+        let (slot, name) = match clause.as_bytes()[..2].to_ascii_uppercase().as_slice() {
+            b"OR" => (&mut found.order, "ORDER BY"),
+            b"OF" => (&mut found.offset, "OFFSET"),
+            b"FO" => {
+                found.locks.push(clause);
+                continue;
+            }
+            _ => (&mut found.limit, "LIMIT"),
+        };
+        if slot.replace(clause).is_some() {
+            return Err(name);
+        }
+    }
+    Ok((text[..starts.first().copied().unwrap_or(text.len())].trim_end(), found))
+}
+
+/// The query `inner` with the clauses `after` its parentheses, which are its
+/// own. The error names the clause both have, which PostgreSQL refuses.
+fn with_outer_clauses(inner: &str, after: &str) -> Result<String, &'static str> {
+    let (body, own) = end_clauses(inner)?;
+    let (rest, outer) = end_clauses(after)?;
+    if !rest.is_empty() {
+        return Err("SELECT");
+    }
+    let mut out = body.to_string();
+    let mut clauses = [(own.order, outer.order, "ORDER BY"), (own.limit, outer.limit, "LIMIT"), (own.offset, outer.offset, "OFFSET")];
+    if let Some(&(_, _, name)) = clauses.iter().find(|(own, outer, _)| own.is_some() && outer.is_some()) {
+        return Err(name);
+    }
+    // (`FETCH` is written behind an `OFFSET`.)
+    if own.limit.or(outer.limit).is_some_and(|clause| starts_with_keyword(clause, "FETCH")) {
+        clauses.swap(1, 2);
+    }
+    for clause in clauses.iter().filter_map(|(own, outer, _)| own.or(*outer)) {
+        out.push(' ');
+        out.push_str(clause);
+    }
+    for clause in own.locks.into_iter().chain(outer.locks) {
+        out.push(' ');
+        out.push_str(clause);
+    }
+    Ok(out)
+}
+
+/// PostgreSQL's refusal of a query in parentheses with a clause of its own
+/// that also stands after them, or with a `WITH` inside and outside.
+pub(crate) fn repeated_clause(sql: &str) -> Option<String> {
+    let text = sql.trim().trim_end_matches(';').trim_end();
+    let at = match text.starts_with('(') {
+        true => 0,
+        false => parentheses_after_with(text)?,
+    };
+    let query = &text[at..];
+    let close = matching_close(query, 0)?;
+    let inner = plain_branch_parentheses(query[1..close].trim());
+    if at > 0 && starts_with_keyword(&inner, "WITH") {
+        return Some("multiple WITH clauses not allowed".to_string());
+    }
+    if !["SELECT", "WITH"].iter().any(|kw| starts_with_keyword(&inner, kw)) {
+        return None;
+    }
+    match with_outer_clauses(&inner, query[close + 1..].trim()) {
+        Err(name) if name != "SELECT" => Some(format!("multiple {name} clauses not allowed")),
+        _ => None,
+    }
+}
+
+/// One locking clause: its strength (from `KEY SHARE` to `UPDATE`), the names
+/// after its `OF`, and what it does about a row that is locked (from waiting
+/// over `SKIP LOCKED` to `NOWAIT`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LockingClause {
+    strength: usize,
+    of: Option<Vec<String>>,
+    wait: usize,
+}
+
+const LOCK_STRENGTHS: [&str; 4] = ["KEY SHARE", "SHARE", "NO KEY UPDATE", "UPDATE"];
+const LOCK_WAITS: [&str; 3] = ["", " SKIP LOCKED", " NOWAIT"];
+
+impl LockingClause {
+    /// The clause `text` begins with, and where it ends.
+    pub(crate) fn read(text: &str) -> Option<(LockingClause, usize)> {
+        let skip = |at: usize| at + (text[at..].len() - text[at..].trim_start().len());
+        let words = |mut at: usize, words: &str| -> Option<usize> {
+            for word in words.split_whitespace() {
+                at = skip(at);
+                if !starts_with_keyword(&text[at..], word) {
+                    return None;
+                }
+                at += word.len();
+            }
+            Some(at)
+        };
+        let after = words(0, "FOR")?;
+        let (strength, mut end) = LOCK_STRENGTHS.iter().enumerate().find_map(|(n, s)| Some((n, words(after, *s)?)))?;
+        let mut of = None;
+        if let Some(mut at) = words(end, "OF") {
+            let mut names = Vec::new();
+            loop {
+                let start = skip(at);
+                let bytes = text.as_bytes();
+                at = if bytes.get(start) == Some(&b'"') {
+                    skip_quoted(bytes, start)?
+                } else {
+                    start + bytes[start..].iter().take_while(|b| is_identifier_byte(**b)).count()
+                };
+                if at == start {
+                    return None;
+                }
+                let name = &text[start..at];
+                names.push(if name.starts_with('"') { bare_name(name) } else { name.to_ascii_lowercase() });
+                end = at;
+                if bytes.get(skip(at)) != Some(&b',') {
+                    break;
+                }
+                at = skip(at) + 1;
+            }
+            of = Some(names);
+        }
+        let wait = [2, 1].into_iter().find_map(|n| Some((n, words(end, LOCK_WAITS[n])?)));
+        let (wait, end) = wait.unwrap_or((0, end));
+        Some((LockingClause { strength, of, wait }, end))
+    }
+
+    /// The clauses `text` begins with, one after another, and where they end.
+    pub(crate) fn read_all(text: &str) -> (Vec<LockingClause>, usize) {
+        let (mut found, mut end) = (Vec::new(), 0);
+        while let Some((clause, len)) = LockingClause::read(text[end..].trim_start()) {
+            end = text.len() - text[end..].trim_start().len() + len;
+            found.push(clause);
+        }
+        (found, end)
+    }
+
+    /// What `clauses` ask of the relation that goes by `label`, as a clause
+    /// without its name; `None` where none names it. The strongest lock wins,
+    /// and `NOWAIT` over `SKIP LOCKED` over waiting.
+    pub(crate) fn of_relation(clauses: &[LockingClause], label: &str) -> Option<String> {
+        let own = clauses.iter().filter(|c| c.of.as_ref().is_none_or(|names| names.iter().any(|n| n == label)));
+        let (strength, wait) = own.fold(None, |most, c| {
+            let (s, w) = most.unwrap_or((0, 0));
+            Some((c.strength.max(s), c.wait.max(w)))
+        })?;
+        Some(format!("FOR {}{}", LOCK_STRENGTHS[strength], LOCK_WAITS[wait]))
+    }
+
+    /// Whether `other` asks nothing that this one does not.
+    fn covers(&self, other: &LockingClause) -> bool {
+        let names = match (&self.of, &other.of) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(own), Some(names)) => names.iter().all(|n| own.contains(n)),
+        };
+        names && self.strength >= other.strength && self.wait >= other.wait
+    }
+
+    /// The names after `OF`, in the clauses that have one; `None` where one
+    /// locks every relation.
+    pub(crate) fn names(clauses: &[LockingClause]) -> Option<Vec<String>> {
+        let mut all = Vec::new();
+        for clause in clauses {
+            for name in clause.of.as_ref()? {
+                if !all.contains(name) {
+                    all.push(name.clone());
+                }
+            }
+        }
+        Some(all)
+    }
+}
+
+/// `FROM LATERAL (…)` as `FROM (…)`: the first item of a query's list has no
+/// item before it to read, and what it reads of the levels around the query
+/// it reads without the word too. Not in the `FROM` of an `UPDATE`.
+pub(crate) fn first_laterals(sql: &str) -> Option<String> {
+    use crate::core::rql::lock_set::{find_at_depth, is_kw, query_around, tokens_spanned};
+    if !contains_ignore_ascii_case(sql, b"lateral") {
+        return None;
+    }
+    let (toks, spans) = tokens_spanned(sql);
+    let mut out: Option<String> = None;
+    let mut copied = 0;
+    for i in 1..toks.len() {
+        if !is_kw(&toks[i], "LATERAL") || !is_kw(&toks[i - 1], "FROM") {
+            continue;
+        }
+        let (Some(from), Some(word)) = (spans.get(i - 1), spans.get(i)) else { continue };
+        if find_at_depth(&toks, query_around(&toks, i).start..i, |t| is_kw(&toks[t], "SELECT")).is_none() {
+            continue;
+        }
+        let text = out.get_or_insert_with(|| String::with_capacity(sql.len()));
+        text.push_str(&sql[copied..from.end]);
+        copied = word.end;
+        // (`FROM LATERAL(…)`.)
+        if !sql[copied..].starts_with(char::is_whitespace) {
+            text.push(' ');
+        }
+    }
+    let mut out = out?;
+    out.push_str(&sql[copied..]);
+    Some(out)
+}
+
+/// `sql` with locking clauses that follow one another as the one they mean:
+/// `FOR SHARE FOR UPDATE` is `FOR UPDATE`. Those of different relations are
+/// left as they are. `None` when there is nothing to change.
+pub(crate) fn one_locking_clause(sql: &str) -> Option<String> {
+    if count_ignore_ascii_case(sql, b"for") < 2 || !(contains_ignore_ascii_case(sql, b"update") || contains_ignore_ascii_case(sql, b"share")) {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        let starts = matches!(bytes[i], b'f' | b'F') && (i == 0 || !(is_identifier_byte(bytes[i - 1]) || bytes[i - 1] == b'.'));
+        if !starts || !is_locking_clause(&sql[i..]) {
+            i += 1;
+            continue;
+        }
+        let (clauses, len) = LockingClause::read_all(&sql[i..]);
+        if clauses.len() > 1 {
+            let mut one = clauses[0].clone();
+            let same = clauses.iter().all(|c| c.of == one.of);
+            if same {
+                one.strength = clauses.iter().map(|c| c.strength).max().unwrap_or(one.strength);
+                one.wait = clauses.iter().map(|c| c.wait).max().unwrap_or(one.wait);
+            }
+            let whole = if same { Some(&one) } else { clauses.iter().find(|c| clauses.iter().all(|o| c.covers(o))) };
+            if let Some(clause) = whole {
+                let of = clause.of.as_ref().map_or(String::new(), |names| {
+                    let plain = |n: &str| n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+                    let names: Vec<String> =
+                        names.iter().map(|n| if plain(n) { n.clone() } else { format!("\"{}\"", n.replace('"', "\"\"")) }).collect();
+                    format!(" OF {}", names.join(", "))
+                });
+                edits.push((i..i + len, format!("FOR {}{of}{}", LOCK_STRENGTHS[clause.strength], LOCK_WAITS[clause.wait])));
+            }
+        }
+        i += len.max("FOR".len());
+    }
+    (!edits.is_empty()).then(|| put_in(sql, edits))
+}
+
 /// Whether `text` begins with a locking clause: `FOR UPDATE`, `FOR NO KEY
 /// UPDATE`, `FOR SHARE` or `FOR KEY SHARE`, not the `FOR 2` of a `substring`.
 fn is_locking_clause(text: &str) -> bool {
@@ -4643,30 +5046,27 @@ fn is_locking_clause(text: &str) -> bool {
 /// query it locks written in that query: `((SELECT …) FOR UPDATE)` and
 /// `(SELECT … LIMIT 1) FOR UPDATE`, which are one query to PostgreSQL. What
 /// takes the locks, and what holds the rows to policies, looks for the clause
-/// in the query that reads the table. `None` when there is none.
+/// in the query that reads the table. So is a clause in parentheses that
+/// something follows, `(SELECT … FOR UPDATE) ORDER BY 1`, and a query in them
+/// after its `WITH`. `None` when there is none.
 pub fn locks_inside(sql: &str) -> Option<String> {
-    use crate::core::rql::join::find_keyword;
     let words = |words: &[&str]| words.iter().any(|w| contains_ignore_ascii_case(sql, w.as_bytes()));
     if !sql.contains('(') || !words(&["FOR"]) || !words(&["UPDATE", "SHARE"]) {
         return None;
     }
     // `group`, what a pair of parentheses holds or the whole statement, when
-    // it is a query in parentheses and a locking clause.
+    // it is a query in parentheses and there is a locking clause.
     let inside = |group: &str| -> Option<String> {
-        let head = group.trim_start();
-        let close = head.starts_with('(').then(|| matching_close(head, 0)).flatten()?;
-        let after = &head[close + 1..];
-        let mut from = 0;
-        while let Some(at) = find_keyword(after, "FOR", from) {
-            if is_locking_clause(&after[at..]) {
-                return match plain_branch_parentheses(group) {
-                    Cow::Owned(plain) if starts_with_keyword(&plain, "SELECT") => Some(plain),
-                    _ => None,
-                };
-            }
-            from = at + "FOR".len();
+        let bytes = group.as_bytes();
+        let locks = memchr::memchr2_iter(b'F', b'f', bytes)
+            .any(|at| (at == 0 || !is_identifier_byte(bytes[at - 1])) && is_locking_clause(&group[at..]));
+        if !locks || !(group.trim_start().starts_with('(') || parentheses_after_with(group).is_some()) {
+            return None;
         }
-        None
+        match plain_branch_parentheses(group) {
+            Cow::Owned(plain) if ["SELECT", "WITH"].iter().any(|kw| starts_with_keyword(plain.trim_start(), kw)) => Some(plain),
+            _ => None,
+        }
     };
     let mut out = inside(sql);
     let mut i = 0usize;
@@ -4680,7 +5080,8 @@ pub fn locks_inside(sql: &str) -> Option<String> {
             i = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)).map_or(i + 1, |end| end.max(i + 1));
             continue;
         }
-        if text[i + 1..].trim_start().starts_with('(')
+        let first = text[i + 1..].trim_start();
+        if (first.starts_with('(') || starts_with_keyword(first, "WITH"))
             && let Some(close) = matching_close(text, i)
             && let Some(plain) = inside(&text[i + 1..close])
         {
@@ -4702,6 +5103,9 @@ pub fn without_outer_parentheses(text: &str) -> &str {
     text
 }
 
+/// The words that begin a clause after the parentheses around a query.
+const OUTER_CLAUSES: [&str; 5] = ["ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"];
+
 /// [`plain_branch_parentheses`] for every query written inside parentheses,
 /// at any depth: `x IN ((SELECT 1) UNION (SELECT 2))`, `EXISTS ((SELECT …)
 /// EXCEPT (SELECT …))`, `((SELECT 1) UNION (SELECT 1))` as a value, a
@@ -4712,8 +5116,21 @@ pub fn without_outer_parentheses(text: &str) -> &str {
 /// \"SELECT\" does not exist" or "EXISTS must contain a SELECT".
 pub fn nested_branch_parentheses(sql: &str) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
-    // Only a set operation has branches to write in parentheses.
-    if !["UNION", "INTERSECT", "EXCEPT"].iter().any(|kw| contains_ignore_ascii_case(sql, kw.as_bytes())) {
+    // Only a set operation has branches to write in parentheses. Any query
+    // may have a clause after its own: `IN ((SELECT … LIMIT 3) ORDER BY 1)`.
+    let branches = ["UNION", "INTERSECT", "EXCEPT"].iter().any(|kw| contains_ignore_ascii_case(sql, kw.as_bytes()));
+    let goes_on = |text: &str, open: usize| {
+        // (So many parentheses and no more: each of a long run is asked.)
+        let first = text[open + 1..].trim_start();
+        let query = &first[first.bytes().take(64).take_while(|b| *b == b'(' || b.is_ascii_whitespace()).count()..];
+        first.starts_with('(')
+            && ["SELECT", "WITH", "TABLE"].iter().any(|kw| starts_with_keyword(query, kw))
+            && matching_close(first, 0).is_some_and(|close| OUTER_CLAUSES.iter().any(|kw| starts_with_keyword(first[close + 1..].trim_start(), kw)))
+    };
+    let followed = |at: usize| OUTER_CLAUSES.iter().any(|kw| starts_with_keyword(sql[at + 1..].trim_start(), kw));
+    if !branches
+        && !(memchr::memchr_iter(b')', sql.as_bytes()).any(followed) && memchr::memchr_iter(b'(', sql.as_bytes()).any(|open| goes_on(sql, open)))
+    {
         return Cow::Borrowed(sql);
     }
     let mut out: Option<String> = None;
@@ -4731,7 +5148,7 @@ pub fn nested_branch_parentheses(sql: &str) -> std::borrow::Cow<'_, str> {
         // A group that opens with a parenthesis or with a query; anything
         // else is stepped into without looking for where it closes.
         let first = text[i + 1..].trim_start();
-        if !(first.starts_with('(') || starts_with_keyword(first, "SELECT")) {
+        if !(first.starts_with('(') || starts_with_keyword(first, "SELECT")) || !branches && !goes_on(text, i) {
             i += 1;
             continue;
         }
@@ -9262,6 +9679,14 @@ mod tests {
         for kept in ["INSERT INTO t (VALUES (1))", "SELECT 1 FROM (VALUES (1)) v WHERE x IN (VALUES (1))", "SELECT '= (VALUES (1))'", "SELECT 1 = ANY (VALUES (1))"] {
             assert_eq!(s(kept), None, "{kept}");
         }
+        for (sql, plain) in [
+            ("SELECT a FROM t WHERE (VALUES (true))", "SELECT a FROM t WHERE (true)"),
+            ("SELECT a FROM t WHERE a = 1 AND NOT (VALUES (b > 2))", "SELECT a FROM t WHERE a = 1 AND NOT (b > 2)"),
+            ("SELECT 1, (VALUES (a)) FROM t", "SELECT 1, (a) AS column1 FROM t"),
+            ("SELECT (VALUES (a)) AS x, f(1, 2) FROM t", "SELECT (a) AS x, f(1, 2) FROM t"),
+        ] {
+            assert_eq!(s(sql).as_deref(), Some(plain));
+        }
     }
 
     #[test]
@@ -9545,6 +9970,7 @@ mod row_assignment_tests {
             ("SELECT nextval('s'), 1", true),
             ("SELECT upper(a), count(*), 'nx()' FROM e WHERE a IN (1, 2) AND b = cast(c AS numeric(5, 2))", false),
             ("SELECT to_char(a, 'YY'), string_agg(b, ',') FROM e", false),
+            ("SELECT count(*) FROM generate_series(1, 3) g WHERE g < 2", false),
         ] {
             assert_eq!(super::may_answer_anew(query), anew, "{query}");
         }
@@ -9627,6 +10053,8 @@ mod multibyte_text_tests {
         "SELECT (SELECT(count(a) > 0) FROM t), s FROM string_to_array('a,b', ',') s, CAST(format('%I', 't') AS regclass)",
         "SELECT \"MixedCase\", Lower FROM T -- note\nWHERE /* c */ x = 1",
         "UPDATE stores SET name = 'Probe', guest_buttons = '[{\"label\":\"Call the waiter\"}]', basic_guest_buttons = '[]' WHERE id = 's1' RETURNING id",        "SELECT 1 WHERE NOT EXISTS (SELECT 'x' WHERE a = 'y') AND EXISTS (SELECT 1) OR EXISTS (SELECT 2 WHERE b > 3)",
+        "WITH q AS (SELECT 1) (SELECT a, (VALUES (b)) FROM LATERAL f(1) t LIMIT 5 FOR SHARE) ORDER BY a FOR UPDATE OF \"t\", u NOWAIT",
+        "((SELECT a FROM t OFFSET 1) FETCH FIRST ROW ONLY FOR UPDATE)",
     ];
 
     /// Every pass over every trigger statement with a 2-, 3- and 4-byte
@@ -9658,6 +10086,12 @@ mod multibyte_text_tests {
             ("normalize_string_literals", |s| drop(normalize_string_literals(s))),
             ("zone_free_timestamp_literals", |s| drop(zone_free_timestamp_literals(s))),
             ("from_less_exists", |s| drop(from_less_exists(s))),
+            ("plain_branch_parentheses", |s| drop(plain_branch_parentheses(s))),
+            ("nested_branch_parentheses", |s| drop(nested_branch_parentheses(s))),
+            ("repeated_clause", |s| drop(repeated_clause(s))),
+            ("one_locking_clause", |s| drop(one_locking_clause(s))),
+            ("locks_inside", |s| drop(locks_inside(s))),
+            ("first_laterals", |s| drop(first_laterals(s))),
         ];
         let mut failures = Vec::new();
         for base in TRIGGERS {
@@ -9717,13 +10151,73 @@ mod branch_parentheses_tests {
         assert_eq!(plain("(SELECT a FROM t) ORDER BY a LIMIT 1"), "SELECT a FROM t ORDER BY a LIMIT 1");
         assert_eq!(plain("(SELECT 1 UNION SELECT 2) ORDER BY 1"), "SELECT 1 UNION SELECT 2 ORDER BY 1");
         assert_eq!(plain("((SELECT a FROM t ORDER BY a LIMIT 1)) FOR UPDATE"), "SELECT a FROM t ORDER BY a LIMIT 1 FOR UPDATE");
+        // A clause after them is the query's own, in its place.
+        assert_eq!(plain("(SELECT a FROM t LIMIT 5) ORDER BY a FOR UPDATE"), "SELECT a FROM t ORDER BY a LIMIT 5 FOR UPDATE");
+        assert_eq!(plain("(SELECT a FROM t ORDER BY a) OFFSET 1 FOR UPDATE"), "SELECT a FROM t ORDER BY a OFFSET 1 FOR UPDATE");
+        assert_eq!(plain("(SELECT a FROM t FETCH FIRST 2 ROWS ONLY) OFFSET 1"), "SELECT a FROM t OFFSET 1 FETCH FIRST 2 ROWS ONLY");
+        assert_eq!(plain("WITH q AS (SELECT 1) (SELECT a FROM t LIMIT 5) ORDER BY a"), "WITH q AS (SELECT 1) SELECT a FROM t ORDER BY a LIMIT 5");
+    }
+
+    #[test]
+    fn a_clause_inside_and_after_the_parentheses_is_refused() {
+        for (sql, message) in [
+            ("(SELECT a FROM t ORDER BY a LIMIT 2) ORDER BY a DESC", Some("multiple ORDER BY clauses not allowed")),
+            ("(SELECT a FROM t LIMIT 5) FOR UPDATE LIMIT 1;", Some("multiple LIMIT clauses not allowed")),
+            ("(SELECT a FROM t FETCH FIRST ROW ONLY) LIMIT 1", Some("multiple LIMIT clauses not allowed")),
+            ("(SELECT a FROM t OFFSET 1) OFFSET 1", Some("multiple OFFSET clauses not allowed")),
+            ("WITH q AS (SELECT 1) (WITH r AS (SELECT 2) SELECT * FROM r) LIMIT 1", Some("multiple WITH clauses not allowed")),
+            ("(SELECT a FROM t LIMIT 5) ORDER BY a", None),
+            ("(SELECT a FROM t LIMIT 1) UNION ALL (SELECT a FROM t LIMIT 1) LIMIT 1", None),
+            ("SELECT a FROM (SELECT a FROM t LIMIT 1) q LIMIT 1", None),
+        ] {
+            assert_eq!(repeated_clause(sql).as_deref(), message, "{sql}");
+        }
+    }
+
+    #[test]
+    fn locking_clauses_that_follow_one_another_are_one() {
+        for (sql, one) in [
+            ("SELECT a FROM t FOR SHARE FOR UPDATE", Some("SELECT a FROM t FOR UPDATE")),
+            ("SELECT a FROM t FOR UPDATE SKIP LOCKED FOR KEY SHARE NOWAIT", Some("SELECT a FROM t FOR UPDATE NOWAIT")),
+            ("SELECT a FROM t FOR SHARE OF t FOR NO KEY UPDATE OF t", Some("SELECT a FROM t FOR NO KEY UPDATE OF t")),
+            ("SELECT a FROM t, u FOR UPDATE FOR SHARE OF u", Some("SELECT a FROM t, u FOR UPDATE")),
+            // One relation is locked harder than the other: both are kept.
+            ("SELECT a FROM t, u FOR SHARE FOR UPDATE OF u", None),
+            ("SELECT a FROM t FOR UPDATE", None),
+            ("SELECT 'FOR SHARE FOR UPDATE' FROM t FOR UPDATE", None),
+        ] {
+            assert_eq!(one_locking_clause(sql).as_deref(), one, "{sql}");
+        }
+        let (clauses, end) = LockingClause::read_all("FOR SHARE FOR UPDATE OF u, \"V w\" NOWAIT LIMIT 1");
+        assert_eq!((clauses.len(), end), (2, "FOR SHARE FOR UPDATE OF u, \"V w\" NOWAIT".len()));
+        assert_eq!(LockingClause::of_relation(&clauses, "t").as_deref(), Some("FOR SHARE"));
+        assert_eq!(LockingClause::of_relation(&clauses, "V w").as_deref(), Some("FOR UPDATE NOWAIT"));
+        assert_eq!(LockingClause::of_relation(&clauses[1..], "t"), None);
+        assert_eq!(LockingClause::names(&clauses), None);
+        assert_eq!(LockingClause::names(&clauses[1..]), Some(vec!["u".to_string(), "V w".to_string()]));
+    }
+
+    #[test]
+    fn the_first_item_of_a_from_needs_no_lateral() {
+        for (sql, plain) in [
+            ("SELECT (SELECT max(x) FROM LATERAL (SELECT t.a AS x) l) FROM t", Some("SELECT (SELECT max(x) FROM (SELECT t.a AS x) l) FROM t")),
+            ("SELECT * FROM lateral f(1) x, LATERAL g(x) y", Some("SELECT * FROM f(1) x, LATERAL g(x) y")),
+            ("SELECT * FROM t, LATERAL (SELECT t.a) l", None),
+            ("UPDATE t SET a = 1 FROM LATERAL (SELECT 1) l", None),
+            ("SELECT 'FROM LATERAL (SELECT 1)'", None),
+        ] {
+            assert_eq!(first_laterals(sql).as_deref(), plain, "{sql}");
+        }
     }
 
     #[test]
     fn a_locking_clause_outside_parentheses_goes_into_them() {
         for (sql, inside) in [
             ("(SELECT a FROM t LIMIT 1) FOR SHARE", "SELECT a FROM t LIMIT 1 FOR SHARE"),
-            ("((SELECT a FROM t) FOR UPDATE)", "(SELECT a FROM t FOR UPDATE)"),
+            ("((SELECT a FROM t) FOR UPDATE)", "SELECT a FROM t FOR UPDATE"),
+            ("(SELECT a FROM t LIMIT 5 FOR UPDATE) ORDER BY a", "SELECT a FROM t ORDER BY a LIMIT 5 FOR UPDATE"),
+            ("(SELECT a FROM t FOR SHARE) FOR UPDATE", "SELECT a FROM t FOR SHARE FOR UPDATE"),
+            ("WITH q AS (SELECT 1) (SELECT a FROM t) FOR UPDATE", "WITH q AS (SELECT 1) SELECT a FROM t FOR UPDATE"),
             ("WITH q AS ((SELECT a FROM t) FOR UPDATE) SELECT * FROM q", "WITH q AS (SELECT a FROM t FOR UPDATE) SELECT * FROM q"),
             ("SELECT * FROM (((SELECT a FROM t)) ORDER BY a FOR NO KEY UPDATE) q", "SELECT * FROM (SELECT a FROM t ORDER BY a FOR NO KEY UPDATE) q"),
         ] {
@@ -9900,6 +10394,21 @@ mod from_less_exists_tests {
         ] {
             assert_eq!(from_less_exists(sql), None, "{sql}");
         }
+        // What the branches leave together is asked of the whole.
+        assert_eq!(
+            from_less_exists("SELECT a FROM t WHERE EXISTS (SELECT t.a EXCEPT SELECT b FROM u)").as_deref(),
+            Some("SELECT a FROM t WHERE EXISTS (SELECT 1 FROM (SELECT t.a EXCEPT SELECT b FROM u) AS __set)")
+        );
+        assert_eq!(from_less_exists("SELECT EXISTS (SELECT 1 FROM (SELECT 1 INTERSECT SELECT 2) q)"), None);
+        // Two columns of one name have names of their own there.
+        assert_eq!(
+            from_less_exists("SELECT EXISTS (SELECT 1, 1 EXCEPT SELECT a, a FROM t)").as_deref(),
+            Some("SELECT EXISTS (SELECT 1 FROM (SELECT 1 AS __c1, 1 AS __c2 EXCEPT SELECT a, a FROM t) AS __set)")
+        );
+        assert_eq!(
+            from_less_exists("SELECT EXISTS (SELECT a, b FROM t EXCEPT SELECT 1, 2 ORDER BY a)").as_deref(),
+            Some("SELECT EXISTS (SELECT 1 FROM (SELECT a, b FROM t EXCEPT SELECT 1, 2 ORDER BY a) AS __set)")
+        );
     }
 }
 

@@ -280,6 +280,8 @@ mod right_answers_tests;
 mod r11_query_tests;
 #[cfg(test)]
 mod r12_cursor_tests;
+#[cfg(test)]
+mod r13_forms_tests;
 mod fixed_rows;
 mod native_session;
 #[cfg(test)]
@@ -6759,36 +6761,37 @@ fn top_level_join_lock_split(database: &Database, stmt: &str) -> Option<(Vec<Str
         return None;
     }
     let for_at = find_keyword(trimmed, "FOR", 0)?;
-    let tail = trimmed[for_at + 3..].trim();
-    let upper = tail.to_ascii_uppercase();
-    let (strength, rest) = ["NO KEY UPDATE", "UPDATE", "KEY SHARE", "SHARE"]
-        .iter()
-        .find(|s| upper.starts_with(*s))
-        .map(|s| (*s, upper[s.len()..].trim().to_string()))?;
-    if rest.contains("SKIP") {
+    // Several clauses name each its own relations (`FOR UPDATE OF a FOR SHARE
+    // OF b`); a LIMIT may stand behind them.
+    let (clauses, past) = crate::core::sql_scan::LockingClause::read_all(&trimmed[for_at..]);
+    let behind = trimmed[for_at + past..].trim();
+    if clauses.is_empty() || !(behind.is_empty() || ["LIMIT", "OFFSET", "FETCH"].iter().any(|k| crate::core::sql_scan::starts_with_keyword(behind, k))) {
         return None;
     }
-    let nowait = rest.ends_with("NOWAIT");
-    let of_list = rest.strip_prefix("OF").map(|r| r.trim_end_matches("NOWAIT").trim().to_string());
     let body = trimmed[..for_at].trim_end();
     let from_at = find_keyword(body, "FROM", 0)?;
     let from_text = &body[from_at + 4..];
-    let source_end = ["WHERE", "GROUP", "ORDER", "LIMIT", "OFFSET", "HAVING"]
+    let source_end = ["WHERE", "GROUP", "ORDER", "LIMIT", "OFFSET", "HAVING", "FETCH", "WINDOW"]
         .iter()
         .filter_map(|k| find_keyword(from_text, k, 0))
         .min()
         .unwrap_or(from_text.len());
     let relations = crate::core::rql::join::parse_from_clause(from_text[..source_end].trim()).ok()?;
     // The query's rows without its sort or limit: which rows it reads.
-    let reads_end = ["ORDER", "LIMIT", "OFFSET"].iter().filter_map(|k| find_keyword(from_text, k, 0)).min().unwrap_or(from_text.len());
+    let reads_end = ["ORDER", "LIMIT", "OFFSET", "FETCH"].iter().filter_map(|k| find_keyword(from_text, k, 0)).min().unwrap_or(from_text.len());
     let reads = &from_text[..reads_end];
-    let wanted: Vec<String> = match &of_list {
-        Some(list) => list.split(',').map(|a| a.trim().trim_matches('"').to_ascii_lowercase()).filter(|a| !a.is_empty()).collect(),
-        None => relations.iter().map(|r| r.label.to_ascii_lowercase()).collect(),
+    let wanted: Vec<String> = match crate::core::sql_scan::LockingClause::names(&clauses) {
+        Some(names) => names,
+        None => relations.iter().map(|r| r.label.trim_matches('"').to_string()).collect(),
     };
     let mut locks = Vec::new();
     for alias in wanted {
-        let relation = relations.iter().find(|r| r.label.eq_ignore_ascii_case(&alias))?;
+        let clause = crate::core::sql_scan::LockingClause::of_relation(&clauses, &alias)
+            .or_else(|| crate::core::sql_scan::LockingClause::of_relation(&clauses, &alias.to_ascii_lowercase()))?;
+        if clause.ends_with("LOCKED") {
+            return None;
+        }
+        let relation = relations.iter().find(|r| r.label.trim_matches('"').eq_ignore_ascii_case(&alias))?;
         let view = database.schema_view(&relation.table)?;
         // One whose rows no single column names is locked another way
         // (`view_locks`), and a column-only one by writing its rows.
@@ -6799,14 +6802,13 @@ fn top_level_join_lock_split(database: &Database, stmt: &str) -> Option<(Vec<Str
         let [column] = key.columns.as_slice() else { return None };
         let column = crate::core::rql::ctas::quote_ident(column);
         locks.push(format!(
-            "SELECT 1 FROM {table} WHERE {column} IN (SELECT {label}.{column} FROM {reads}) FOR {strength}{wait}",
+            "SELECT 1 FROM {table} WHERE {column} IN (SELECT {label}.{column} FROM {reads}) {clause}",
             table = crate::core::rql::ctas::quote_ident(&relation.table),
             label = relation.label,
             reads = reads.trim(),
-            wait = if nowait { " NOWAIT" } else { "" },
         ));
     }
-    Some((locks, body.to_string()))
+    Some((locks, format!("{body} {behind}").trim_end().to_string()))
 }
 
 /// The SQL Server and MySQL front ends' explicit case-sensitive collations
@@ -8305,6 +8307,15 @@ async fn describe_query_text(
     if let std::borrow::Cow::Owned(text) = crate::core::sql_scan::plain_branch_parentheses(&catalog) {
         catalog = text;
     }
+    if let std::borrow::Cow::Owned(text) = crate::core::sql_scan::nested_branch_parentheses(&catalog) {
+        catalog = text;
+    }
+    if let Some(text) = crate::core::sql_scan::one_locking_clause(&catalog) {
+        catalog = text;
+    }
+    if let Some(text) = crate::core::sql_scan::first_laterals(&catalog) {
+        catalog = text;
+    }
     if let Some(text) = crate::core::rql::set_branches::values_as_selects(&catalog) {
         catalog = text;
     }
@@ -8355,6 +8366,7 @@ async fn describe_query_text(
     for pass in [
         crate::core::sql_scan::having_without_group as fn(&str) -> Option<String>,
         crate::core::rql::grouped_select::having_as_filter,
+        |sql: &str| crate::core::rql::grouped_select::distinct_queries(sql).ok().flatten(),
         crate::core::sql_scan::scalar_subqueries_in_join_conditions,
         crate::core::sql_scan::keyword_spellings,
         crate::core::rql::named_arguments::rewrite,
@@ -10454,6 +10466,7 @@ pub(crate) fn refine_syntax_sqlstate<'a>(sqlstate: &'a str, message: &str) -> &'
         "42P01"
     } else if message == "SELECT DISTINCT ON expressions must match initial ORDER BY expressions"
         || message == "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list"
+        || message.ends_with("for SELECT DISTINCT, ORDER BY expressions must appear in select list")
     {
         // `invalid_column_reference`, as PostgreSQL reports it.
         "42P10"
@@ -13846,6 +13859,18 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Cow::Owned(text) = crate::core::sql_scan::nested_branch_parentheses(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // `(SELECT … LIMIT 1) LIMIT 2`, which has no meaning.
+    if let Some(message) = crate::core::sql_scan::repeated_clause(&stmt) {
+        return Err(("42601", message));
+    }
+    // `FOR SHARE FOR UPDATE` (`sql_scan::one_locking_clause`).
+    if let Some(text) = crate::core::sql_scan::one_locking_clause(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `(SELECT … FROM LATERAL (…) x)` (`sql_scan::first_laterals`).
+    if let Some(text) = crate::core::sql_scan::first_laterals(&stmt) {
+        stmt = Cow::Owned(text);
+    }
     // `SELECT a FROM t UNION VALUES (6)`: the list as the SELECT it means
     // (`rql::set_branches::values_as_selects`).
     if let Some(text) = crate::core::rql::set_branches::values_as_selects(&stmt) {
@@ -13873,6 +13898,11 @@ pub(crate) fn rewrite_statement_text<'a>(
     // Any other HAVING the fold does not read, over the groups
     // (`grouped_select::having_as_filter`).
     if let Some(text) = crate::core::rql::grouped_select::having_as_filter(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `SELECT DISTINCT count(*) … GROUP BY g`, `SELECT DISTINCT a + 1 … ORDER
+    // BY a + 1` (`grouped_select::distinct_queries`).
+    if let Some(text) = crate::core::rql::grouped_select::distinct_queries(&stmt).map_err(|e| ("42P10", e))? {
         stmt = Cow::Owned(text);
     }
     // A scalar subquery in a join's ON, as a lateral join before it
@@ -14020,6 +14050,11 @@ pub(crate) fn rewrite_statement_text<'a>(
     // (`rql::named_types`).
     let named = crate::core::rql::named_types::rewrite(database, &stmt);
     take(&mut stmt, named);
+    // `FROM t AS x(a, b, c)` of a table of two columns
+    // (`table_column_lists::too_many_names`).
+    if let Some(reason) = crate::core::rql::table_column_lists::too_many_names_in(database, &stmt) {
+        return Err(("42P10", reason));
+    }
     // `'t'::regclass`, `'int4'::regtype` and `to_regclass('t')` as the name
     // or oid they stand for (`rql::reg_casts`).
     // (One of the session's temporary tables is looked up when it runs.)
@@ -14928,6 +14963,8 @@ where
     if let Some((code, message)) = view_locks::named(stmt) {
         return fail_statement(state, stream, &code, &message).await;
     }
+    let one_lock = crate::core::sql_scan::one_locking_clause(stmt);
+    let stmt = one_lock.as_deref().unwrap_or(stmt);
     // The rows of a column-only table are locked by writing them, so the
     // statement runs in a transaction whose end lets go of them.
     #[cfg(feature = "columnar")]
@@ -15028,6 +15065,13 @@ where
         return fail_statement(state, stream, "42703", &message).await;
     }
     let stmt = spared.as_deref().unwrap_or(stmt);
+    // `(SELECT max(t.id) FROM u)` over `t` (`rql::outer_aggregates`).
+    if !resolved
+        && !state.view_internal
+        && let Some(message) = crate::core::rql::outer_aggregates::refused_in(database, stmt)
+    {
+        return fail_statement(state, stream, "0A000", &message).await;
+    }
     // The text-only rewrites, shared with the native protocol
     // (`rewrite_statement_text`).
     let search_width = show_parameter(state, "hnsw.ef_search")
@@ -16432,6 +16476,13 @@ where
         crate::core::rql::prepared::note_rewritten();
     }
     let stmt = folded_where.as_str();
+
+    // Asked once more: a view and a function called in `FROM` are queries by
+    // now, whose columns are known.
+    if let Some(reason) = crate::core::rql::table_column_lists::too_many_names_in(database, stmt) {
+        fail_statement(state, stream, "42P10", &reason).await?;
+        return Ok(());
+    }
 
     // A statement naming `pg_class` or `pg_type` gets them built now and
     // pointed at temporary tables. Before the CTE and derived-table passes,

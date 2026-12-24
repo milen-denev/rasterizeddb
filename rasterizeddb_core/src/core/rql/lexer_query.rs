@@ -3661,10 +3661,7 @@ fn parse_select_query(
                     .iter()
                     .any(|c| c.eq_ignore_ascii_case(&name))
                 {
-                    return Err(format!(
-                        "for SELECT DISTINCT, ORDER BY term '{}' must appear in the select list",
-                        name
-                    ));
+                    return Err("for SELECT DISTINCT, ORDER BY expressions must appear in select list".to_string());
                 }
             }
         }
@@ -3731,7 +3728,7 @@ fn parse_select_query(
                 continue;
             }
             if distinct && !selected_columns.iter().any(|c| c.eq_ignore_ascii_case(bare)) {
-                return Err(format!("for SELECT DISTINCT, ORDER BY term '{}' must appear in the select list", term.token));
+                return Err("for SELECT DISTINCT, ORDER BY expressions must appear in select list".to_string());
             }
             let window_item = select_items.iter().position(|s| {
                 matches!(s, SelectItem::Window { .. }) && s.label().eq_ignore_ascii_case(bare)

@@ -577,7 +577,7 @@ pub(super) fn of_unkeyed(database: &Database, stmt: &str) -> bool {
 /// Whether `stmt` ends in a locking clause over a `FROM` with a view, a
 /// derived table, several partitions of a table, a table without a key, or a
 /// join whose tables cannot each be locked by one column, a column-only one
-/// among them: [`run`] runs it.
+/// among them, or that has a `WITH` item beside a table: [`run`] runs it.
 pub(super) async fn concerns(database: &Arc<Database>, stmt: &str, tx: Option<TxId>) -> bool {
     if !may_lock(stmt) {
         return false;
@@ -635,8 +635,11 @@ pub(super) async fn concerns(database: &Arc<Database>, stmt: &str, tx: Option<Tx
         };
         let joined = items.len() > 1;
         let skips = joined && lock.behaviour == LockWait::Skip;
+        // What stands beside a table and has no rows to lock is passed over
+        // here: a WITH item, and under a clause without names a function.
+        let beside = joined && (is(0, "WITH") || wanted.is_none() && items.iter().any(|item| item.source == Source::Function));
         let mut locked = locked.peekable();
-        if skips && locked.peek().is_some() || locked.any(|name| !names_its_rows(database, name) || joined && !one_column(name)) {
+        if (skips || beside) && locked.peek().is_some() || locked.any(|name| !names_its_rows(database, name) || joined && !one_column(name)) {
             return true;
         }
     }
@@ -1366,6 +1369,10 @@ where
         Ok((_, None)) => return fail_statement(state, stream, "42601", "syntax error at or near \"FOR\"").await,
         Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await,
     };
+    if writes_in_with(&plain) {
+        let message = format!("{} beside a WITH query that writes is not supported here: write first, then lock", lock.clause);
+        return fail_statement(state, stream, "0A000", &message).await;
+    }
     let read_only = state.transaction.as_ref().map(|t| t.read_only).unwrap_or(state.default_read_only);
     if read_only && let Some(message) = lock.read_only_refusal("") {
         return fail_statement(state, stream, "25006", &message).await;
@@ -1407,6 +1414,19 @@ where
         ran?
     };
     merge_exec::answer(database, state, stream, own_block, result).await
+}
+
+/// Whether an item of the `WITH` clause `plain` begins with writes: the query
+/// is read more than once here, and would write each time.
+fn writes_in_with(plain: &str) -> bool {
+    use crate::core::sql_scan::starts_with_keyword;
+    const WRITES: [&str; 4] = ["INSERT", "UPDATE", "DELETE", "MERGE"];
+    let Ok(Some((items, _))) = crate::core::rql::cte::split_with(plain) else { return false };
+    items.iter().any(|item| {
+        let body = item.body.trim_start();
+        WRITES.iter().any(|w| starts_with_keyword(body, w))
+            || starts_with_keyword(body, "WITH") && WRITES.iter().any(|w| crate::core::rql::join::find_keyword(body, w, 0).is_some())
+    })
 }
 
 /// The session while the engine's own text is run for a statement whose

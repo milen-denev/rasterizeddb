@@ -531,7 +531,7 @@ fn parse_create(
 ) -> Result<ViewStatement, Refusal> {
     let mut kind = if materialized { ViewKind::Materialized } else { ViewKind::View };
     if temporary {
-        return Err(refusal("0A000", "CREATE TEMPORARY VIEW is not supported yet"));
+        return Err(refusal("0A000", "CREATE TEMPORARY VIEW is not supported here: a view is kept for every session; use CREATE VIEW, CREATE TEMP TABLE … AS, or a WITH clause"));
     }
     if recursive {
         return Err(refusal("0A000", "CREATE RECURSIVE VIEW is not supported; use WITH RECURSIVE in a view's query"));
