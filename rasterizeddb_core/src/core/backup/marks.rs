@@ -320,10 +320,14 @@ fn prepared_line(p: &PreparedAt) -> String {
     crate::core::database::prepared_line(&p.gid, p.transaction, &p.savepoints)
 }
 
-/// A server without two-phase commit cannot open what these name anyway.
+/// The same line from a server without two-phase commit
+/// (`database::prepared::prepared_line`): it finishes none of them, but may
+/// restore for one that does, which needs the savepoints too.
 #[cfg(not(feature = "sharding_2pc"))]
 fn prepared_line(p: &PreparedAt) -> String {
-    format!("{} {}\n", p.gid, p.transaction)
+    let savepoints: Vec<String> = p.savepoints.iter().map(u64::to_string).collect();
+    let tab = if savepoints.is_empty() { "" } else { "\t" };
+    format!("{} {}{tab}{}\n", p.gid, p.transaction, savepoints.join(","))
 }
 
 #[cfg(not(feature = "sharding_2pc"))]
