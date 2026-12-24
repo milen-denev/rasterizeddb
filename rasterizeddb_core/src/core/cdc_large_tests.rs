@@ -241,6 +241,59 @@ fn a_large_transaction_that_does_not_commit_leaves_nothing() {
     b.over();
 }
 
+/// A commit that fails while its record is made keeps the changes, those in
+/// a file too: given again it tells all of them, once. The abort of one that
+/// failed frees them.
+#[cfg(unix)]
+#[test]
+fn a_commit_that_failed_and_is_given_again_tells_every_change() {
+    for (id, count) in [(0xC0DE_1009u64, 3usize), (0xC0DE_100A, 2000)] {
+        let b = Bench::new(id, u64::from(cdc_spool::RECORD_LIMIT));
+        // No file can be made in the spool: it is not a directory.
+        let aside = b.dir.with_file_name("aside");
+        let blocked = |what: &dyn Fn()| {
+            std::fs::rename(&b.dir, &aside).unwrap();
+            std::fs::write(&b.dir, b"").unwrap();
+            what();
+            std::fs::remove_file(&b.dir).unwrap();
+            std::fs::rename(&aside, &b.dir).unwrap();
+        };
+        let given_up = b.transactions.begin();
+        for n in 0..count {
+            b.insert(given_up, n);
+        }
+        blocked(&|| drop(b.prepared(given_up, &[(given_up, true)]).unwrap_err()));
+        b.transactions.abort(given_up);
+        discard(b.id, given_up);
+        assert!(!BUFFER.contains_key(&(b.id, given_up)));
+        assert_eq!(b.files(".part"), 0);
+
+        let root = b.transactions.begin();
+        let (kept, undone) = (b.transactions.begin_savepoint(root), b.transactions.begin_savepoint(root));
+        b.transactions.rollback_savepoint(undone);
+        for n in 0..count {
+            b.insert([root, kept][n % 2], n);
+        }
+        b.insert(undone, 9);
+        let members = [(root, true), (kept, true), (undone, false)];
+        let parts = b.files(".part");
+        assert_eq!(parts > 0, count > 1000);
+        blocked(&|| {
+            for _ in 0..2 {
+                b.prepared(root, &members).unwrap_err();
+            }
+        });
+        assert_eq!(b.files(".part"), parts, "its changes went with the failure");
+        b.commit(root, &members).release();
+        assert_eq!(b.files(".part"), 0);
+        for _ in 0..2 {
+            assert_eq!(b.told(), [(root as u32, (0..count).collect::<Vec<_>>())]);
+            b.behind();
+        }
+        b.over();
+    }
+}
+
 /// One of which nobody can say whether it is on disk holds back those after
 /// it, so that a slot does not confirm past it; the spool has them all.
 #[test]

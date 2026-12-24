@@ -1040,8 +1040,11 @@ pub struct Prepared {
 
 /// Takes a committing family's ops, in stamp order, and a place in the
 /// commit order for them. `members` pairs each id with whether its writes
-/// survive; every member's buffer is emptied either way. `None` when there
-/// is nothing to stream.
+/// survive. `None` when there is nothing to stream.
+///
+/// The ops are taken with the answer. On an error they are still there, their
+/// files too: a prepared transaction's commit is given again and tells all
+/// of them, and the abort of any other frees them ([`discard`]).
 ///
 /// Where the database has a durable slot the transaction is spooled and
 /// made durable here, before its commit is visible; `Err`: it could not
@@ -1053,22 +1056,59 @@ pub fn prepare(database: u64, root: TxId, members: &[(TxId, bool)], may_stop: bo
     if BUFFER.is_empty() {
         return Ok(None);
     }
-    let mut kept: Vec<Changes> = Vec::new();
-    for &(tx, survived) in members {
-        if let Some((_, changes)) = BUFFER.remove(&(database, tx))
-            && survived
-        {
-            kept.push(changes);
+    let mut taken = Taken::of(database, members);
+    let prepared = if has_slot(database) { prepare_taken(database, root, &mut taken.changes, may_stop)? } else { None };
+    taken.done = true;
+    Ok(prepared)
+}
+
+/// The changes of a transaction's ids, taken from [`BUFFER`] and put back
+/// unless `done`.
+struct Taken {
+    database: u64,
+    ids: Vec<TxId>,
+    changes: Vec<Changes>,
+    done: bool,
+}
+
+impl Taken {
+    /// Those of `members` that survive. The others' go.
+    fn of(database: u64, members: &[(TxId, bool)]) -> Taken {
+        let mut taken = Taken { database, ids: Vec::new(), changes: Vec::new(), done: false };
+        for &(tx, survived) in members {
+            if let Some((_, changes)) = BUFFER.remove(&(database, tx))
+                && survived
+            {
+                taken.ids.push(tx);
+                taken.changes.push(changes);
+            }
+        }
+        taken
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        if !self.done {
+            for (tx, changes) in self.ids.drain(..).zip(self.changes.drain(..)) {
+                BUFFER.insert((self.database, tx), changes);
+            }
         }
     }
-    if !has_slot(database) {
-        return Ok(None);
+}
+
+/// `Err` where some of `kept` could not be written while it was open.
+fn all_there(kept: &[Changes]) -> io::Result<()> {
+    match kept.iter().find_map(|c| c.failed()) {
+        Some(e) => Err(io::Error::other(format!("53100: the transaction's changes could not be kept for the replication slots: {e}"))),
+        None => Ok(()),
     }
-    if let Some(e) = kept.iter().find_map(|c| c.failed()) {
-        return Err(io::Error::other(format!("53100: the transaction's changes could not be kept for the replication slots: {e}")));
-    }
-    kept.retain(|c| !c.is_empty());
-    if kept.is_empty() {
+}
+
+/// [`prepare`] of the changes `kept`, which are left as they are.
+fn prepare_taken(database: u64, root: TxId, kept: &mut [Changes], may_stop: bool) -> io::Result<Option<Prepared>> {
+    all_there(kept)?;
+    if kept.iter().all(Changes::is_empty) {
         return Ok(None);
     }
     // Looked for under the order's lock (see `create_slot`).
@@ -1080,11 +1120,11 @@ pub fn prepare(database: u64, root: TxId, members: &[(TxId, bool)], may_stop: bo
     if let Some(spool) = &spool
         && (spilled || kept.iter().map(Changes::bytes).sum::<usize>() > spool.spill_at())
     {
-        return crate::core::wal::blocking_io(|| prepare_large(database, root, spool, &mut kept, may_stop));
+        return crate::core::wal::blocking_io(|| prepare_large(database, root, spool, kept, may_stop));
     }
-    let told = Told::of(&kept);
+    let told = Told::of(kept);
     // From a file too where its spool has gone with the last durable slot.
-    let mut merged = Merged::of(&mut kept)?;
+    let mut merged = Merged::of(kept)?;
     let mut changes = Vec::new();
     let mut bytes = 64usize;
     while let Some(next) = merged.next()? {
