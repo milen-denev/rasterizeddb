@@ -171,6 +171,10 @@ async fn a_comparison_takes_the_collation_of_either_side() {
         ("SELECT id FROM q1 WHERE n COLLATE \"C\" = ANY (SELECT n FROM q2) ORDER BY id", &["2"]),
         ("SELECT id FROM q1 WHERE n COLLATE \"C\" = (SELECT n FROM q2 WHERE id = 1) ORDER BY id", &["2"]),
         ("SELECT id FROM q1 WHERE t IN (SELECT * FROM q3) ORDER BY id", &["1", "2"]),
+        ("SELECT id FROM q1 WHERE t IN (SELECT n AS m FROM q2 ORDER BY m LIMIT 1) ORDER BY id", &["1", "2"]),
+        ("SELECT id FROM q1 WHERE t <= ALL (SELECT n FROM q2) ORDER BY id", &["1", "2"]),
+        ("SELECT id FROM q1 WHERE id > 1 AND t < ANY (SELECT n FROM q2) ORDER BY id", &["2", "3"]),
+        ("SELECT (SELECT n FROM q2 WHERE id = 1) IN (SELECT t FROM q1 WHERE id = 1)", &["t"]),
     ] {
         assert_eq!(cells(&db, &mut s, sql).await, rows, "{sql}");
     }

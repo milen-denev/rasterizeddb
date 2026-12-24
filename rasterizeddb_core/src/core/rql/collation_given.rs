@@ -287,7 +287,11 @@ fn keyed_subquery(inner: &str, strengths: &[Option<Strength>]) -> String {
             None => format!("__k.{name}"),
         })
         .collect();
-    format!("SELECT {} FROM ({}) AS __k({})", items.join(", "), inner.trim(), names.join(", "))
+    let inner = inner.trim();
+    // (The names take the place of its own, by which these may read them.)
+    let named = ["GROUP", "ORDER"].iter().any(|clause| find_keyword(inner, clause, 0).is_some());
+    let inner = if named { format!("SELECT * FROM ({inner}) AS __j") } else { inner.to_string() };
+    format!("SELECT {} FROM ({inner}) AS __k({})", items.join(", "), names.join(", "))
 }
 
 /// `sql` with the comparison that the text at `span`, which is under
@@ -715,8 +719,9 @@ pub(crate) fn quantified_on_keys(
     if !COMPARES.contains(&found.op) || is_by_its_bytes(&found.operand) || has_its_own() {
         return Ok(None);
     }
+    // (In a form the scan's reader leaves to the evaluator.)
     let written = format!(
-        "{}{function}({}) {} {} ({}){}",
+        "{}(CASE WHEN TRUE THEN {function}({}) END) {} {} ({}){}",
         &sql[..found.start],
         found.operand.trim(),
         found.op,
@@ -758,7 +763,7 @@ pub(crate) fn value_on_keys(sql: &str, span: Range<usize>, query: &str, database
     let [Some(strength)] = strengths.as_slice() else { return None };
     let items = items_of(sql);
     let own = |other: &str| is_by_its_bytes(other) || matches!(column_strength(other, &items, database), Some(Some(_)));
-    on_keys(sql, span, *strength, &own)
+    on_keys(sql, span, *strength, &own).map(|text| columns_named(text, database))
 }
 
 /// `a.n = b.t` as the `ON` of a join, where `n` has a nondeterministic
@@ -991,6 +996,16 @@ mod tests {
         ] {
             assert_eq!(on(sql).as_deref(), expected, "{sql}");
         }
+    }
+
+    #[test]
+    fn a_sorted_subquery_keeps_its_own_names() {
+        let keyed = |query: &str| keyed_subquery(query, &[Some(Strength::CaseInsensitive)]);
+        assert_eq!(keyed("SELECT n AS m FROM q"), "SELECT __rdb_ci_key(__k.__v1) FROM (SELECT n AS m FROM q) AS __k(__v1)");
+        assert_eq!(
+            keyed("SELECT n AS m FROM q ORDER BY m LIMIT 1"),
+            "SELECT __rdb_ci_key(__k.__v1) FROM (SELECT * FROM (SELECT n AS m FROM q ORDER BY m LIMIT 1) AS __j) AS __k(__v1)"
+        );
     }
 
     #[test]
