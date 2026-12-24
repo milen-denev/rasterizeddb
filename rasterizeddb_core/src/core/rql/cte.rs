@@ -4898,6 +4898,36 @@ pub(crate) fn is_a_deletes_source(sql: &str, start: usize) -> bool {
         && head.len().checked_sub(5).and_then(|at| head.get(at..)).is_some_and(|w| w.eq_ignore_ascii_case("USING"))
 }
 
+/// The alias `tail` begins with (`x`, `AS x`, `"x"`) and where it ends in
+/// `tail`; `None` when it begins with none. A quoted alias that is a plain
+/// word comes without its quotes, any other as it is written, since the
+/// statement is rewritten with it ([`with_relation_at`]).
+///
+/// It ends where the name does, not at the next space: of `"v", t s` the
+/// alias was `v",`, the rest of the statement stood behind one open quote,
+/// and `t` was not joined. A view is written with a quoted alias, so
+/// `FROM a_view, t` gave the view's rows alone.
+fn derived_alias(tail: &str) -> Option<(String, usize)> {
+    let bytes = tail.as_bytes();
+    let past_space = |at: usize| at + tail[at..].len() - tail[at..].trim_start().len();
+    let mut at = past_space(0);
+    if crate::core::sql_scan::starts_with_keyword(&tail[at..], "AS") {
+        at = past_space(at + "AS".len());
+    }
+    let word = |name: &str| {
+        name.bytes().all(crate::core::sql_scan::is_identifier_byte) && name.bytes().next().is_some_and(|b| !b.is_ascii_digit())
+    };
+    if bytes.get(at) == Some(&b'"') {
+        let end = crate::core::sql_scan::quoted_end(bytes, at, b'"');
+        let written = &tail[at..end];
+        let inner = written.get(1..written.len() - 1).filter(|inner| !inner.is_empty() && written.ends_with('"'))?;
+        let bare = word(inner) && !crate::core::rql::lateral::NOT_ALIASES.iter().any(|w| w.eq_ignore_ascii_case(inner));
+        return Some((if bare { inner } else { written }.to_string(), end));
+    }
+    let end = at + bytes[at..].iter().take_while(|b| crate::core::sql_scan::is_identifier_byte(**b) || **b == b'$').count();
+    word(tail[at..end].split('$').next().unwrap_or("")).then(|| (tail[at..end].to_string(), end))
+}
+
 /// Finds the first `FROM (SELECT …) alias` or `JOIN (SELECT …) alias`.
 ///
 /// Returns the byte range covering `(…) alias`, the subquery text, and the
@@ -4943,35 +4973,16 @@ pub fn next_derived_table(sql: &str) -> Option<(usize, usize, String, String)> {
                 continue;
             }
 
-            // `) alias` or `) AS alias`.
-            let tail = &sql[close + 1..];
-            let tail_trimmed = tail.trim_start();
-            let lead_alias = tail.len() - tail_trimmed.len();
-            let mut words = tail_trimmed.split_whitespace();
-            let first = words.next().unwrap_or("");
-            let (alias, alias_len) = if first.eq_ignore_ascii_case("AS") {
-                let name = words.next().unwrap_or("");
-                (name, first.len() + 1 + name.len())
-            } else {
-                (first, first.len())
-            };
-            let alias = alias.trim_matches('"');
-            if alias.is_empty()
-                || !alias
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            {
-                // PostgreSQL requires one, and guessing a name would make the
-                // rewritten statement refer to something the caller never wrote.
-                return None;
-            }
+            // `) alias` or `) AS alias`. PostgreSQL requires one, and guessing
+            // a name would make the rewritten statement refer to something the
+            // caller never wrote.
+            let (alias, alias_end) = derived_alias(&sql[close + 1..])?;
 
             return Some((
                 open,
-                close + 1 + lead_alias + alias_len,
+                close + 1 + alias_end,
                 inner.to_string(),
-                alias.to_string(),
+                alias,
             ));
         }
     }
@@ -5047,6 +5058,32 @@ mod derived_tests {
     fn the_as_spelling_is_accepted() {
         let (_, _, _, alias) = next_derived_table("SELECT * FROM (SELECT 1) AS r").expect("found");
         assert_eq!(alias, "r");
+    }
+
+    /// Breaks when the alias is read up to the next space: the comma after it
+    /// goes with it, and the item behind the comma is not joined.
+    #[test]
+    fn an_alias_ends_where_its_name_does() {
+        for (written, rewritten) in [
+            ("(SELECT 1 AS a) x, t s", "d x, t s"),
+            ("(SELECT 1 AS a) \"x\", t s", "d x, t s"),
+            ("(SELECT 1 AS a) AS \"x\",t s", "d x,t s"),
+            ("(SELECT 1 AS a)\nAS  x,\nt s", "d x,\nt s"),
+            ("(SELECT 1 AS a) AS\"X\" JOIN t s ON true", "d X JOIN t s ON true"),
+            ("(SELECT 1 AS a) \"my view\", t s", "d \"my view\", t s"),
+            ("(SELECT 1 AS a) \"a,\"\"b\" WHERE a = 1", "d \"a,\"\"b\" WHERE a = 1"),
+            ("(SELECT 1 AS a) \"order\" JOIN t s ON true", "d \"order\" JOIN t s ON true"),
+            ("(SELECT 1 AS a) \"1st\";", "d \"1st\";"),
+            ("(SELECT 1 AS a) \"é\", t s", "d é, t s"),
+            ("(SELECT 1 AS a) x$1;", "d x$1;"),
+        ] {
+            let sql = format!("SELECT * FROM {written}");
+            let (start, end, _, alias) = next_derived_table(&sql).expect(written);
+            assert_eq!(with_relation_at(&sql, start, end, "d", &alias), format!("SELECT * FROM {rewritten}"));
+        }
+        for none in ["(SELECT 1 AS a)", "(SELECT 1 AS a);", "(SELECT 1 AS a), t s", "(SELECT 1 AS a) \"\"", "(SELECT 1 AS a) \"x", "(SELECT 1 AS a) 1x"] {
+            assert!(next_derived_table(&format!("SELECT * FROM {none}")).is_none(), "{none}");
+        }
     }
 
     #[test]
