@@ -15428,6 +15428,13 @@ struct HeldUpserts {
     /// The `INSERT`s of rows whose conflicting row was gone when it was to be
     /// written: to be run again, each alone.
     vanished: Vec<String>,
+    /// The `RETURNING` list, as an `UPDATE` reads it.
+    returning: Option<String>,
+    /// What it gave each row written, in the order they were taken, until the
+    /// statement takes it (`settle`); a row that was not written gave nothing.
+    answers: Vec<Vec<u8>>,
+    /// Whether the last row was taken.
+    took: bool,
 }
 
 /// The most rows [`HeldUpserts`] holds, and the most text of them: past some
@@ -15436,22 +15443,30 @@ const HELD_UPSERTS: usize = 64;
 const HELD_UPSERT_BYTES: usize = 1 << 18;
 
 impl HeldUpserts {
-    /// `None` where the rows are to be written one by one: they are returned,
-    /// a later row's insert or a key could depend on an earlier one's update,
+    /// `None` where the rows are to be written one by one: a later row's insert or a key could depend on an earlier one's update,
     /// or a value may be another at each call.
-    fn of(row_data: &crate::core::rql::lexer_s1::InsertRowData, target: Option<&crate::core::database::Relation>) -> Option<Self> {
+    fn of(
+        row_data: &crate::core::rql::lexer_s1::InsertRowData,
+        target: Option<&crate::core::database::Relation>,
+        tx: TxId,
+    ) -> Option<Self> {
         use crate::core::db_type::DbType;
         use crate::core::rql::type_modifier::{TextTypmod, catalogue_type_of};
         let spec = row_data.on_conflict_update.as_ref()?;
-        let target = target.filter(|t| matches!(t, crate::core::database::Relation::Plain(_)))?;
+        let target = target?;
         let schema = target.schema();
-        if schema.special != crate::core::row::schema::SpecialTable::None
-            || !schema.json_columns.is_empty()
-            || crate::core::rql::lexer_ir::returning_split(&row_data.query).is_some()
-        {
+        if schema.special.is_special() || !schema.json_columns.is_empty() {
             return None;
         }
-        let texts = || std::iter::once(spec.assignments.as_str()).chain(spec.where_clause.as_deref());
+        // As `apply_conflict_update` reads it.
+        let returning = crate::core::rql::lexer_ir::returning_split(&row_data.query).map(|(_, list)| {
+            let alias = insert_alias(&row_data.query);
+            let known = crate::core::sql_scan::relation_qualifiers(&row_data.table_name, alias.as_deref());
+            let known: Vec<&str> = known.iter().map(String::as_str).collect();
+            crate::core::sql_scan::strip_qualifiers(list.trim().trim_end_matches(';').trim(), &known)
+                .replace(crate::core::sql_scan::INSERTED_XMAX, &format!("CAST('{}' AS bigint)", tx.max(1)))
+        });
+        let texts = || std::iter::once(spec.assignments.as_str()).chain(spec.where_clause.as_deref()).chain(returning.as_deref());
         if texts().any(|text| holds_query(text) || !calls_answer_alike(text)) {
             return None;
         }
@@ -15508,6 +15523,9 @@ impl HeldUpserts {
             begun: false,
             written: 0,
             vanished: Vec::new(),
+            returning,
+            answers: Vec::new(),
+            took: false,
         })
     }
 
@@ -15549,7 +15567,20 @@ impl HeldUpserts {
         });
         self.keys.push(key);
         self.inserts.push(insert.to_string());
+        self.took = true;
         true
+    }
+
+    /// Puts what the rows written gave into `returned`, each in its place
+    /// among the replies in `after`, where a row held is a `None`.
+    fn settle(&mut self, after: &mut Vec<Option<Vec<u8>>>, returned: &mut Vec<u8>) {
+        if self.answers.is_empty() {
+            return;
+        }
+        let mut answers = std::mem::take(&mut self.answers).into_iter();
+        for reply in after.drain(..) {
+            returned.extend_from_slice(&reply.or_else(|| answers.next()).unwrap_or_default());
+        }
     }
 
     /// Writes the rows held; the response of a statement that failed.
@@ -15558,9 +15589,47 @@ impl HeldUpserts {
         let keys = std::mem::take(&mut self.keys);
         let inserts = std::mem::take(&mut self.inserts);
         self.bytes = 0;
-        if writes.is_empty() {
-            return None;
+        // A partition's rows by a statement of their own: one that meets
+        // another writer has written nothing then, and is run again
+        // (`row_source::write_partitions_as_of`).
+        let mut groups: Vec<(Vec<u32>, HeldGroup)> = Vec::new();
+        for (at, ((write, key), insert)) in writes.into_iter().zip(keys).zip(inserts).enumerate() {
+            let pids = match &self.target {
+                crate::core::database::Relation::Plain(_) => Vec::new(),
+                crate::core::database::Relation::Partitioned(pt) => {
+                    match pt.epoch().and_then(|epoch| Ok(pt.route_where(&write.named)?.pids(&epoch.map))) {
+                        Ok(pids) => pids,
+                        Err(e) => return Some(ddl_error(&e.to_string())),
+                    }
+                }
+            };
+            let group = match groups.iter().position(|(of, _)| *of == pids) {
+                Some(group) => group,
+                None => {
+                    groups.push((pids, HeldGroup::default()));
+                    groups.len() - 1
+                }
+            };
+            let group = &mut groups[group].1;
+            group.at.push(self.answers.len() + at);
+            group.writes.push(write);
+            group.keys.push(key);
+            group.inserts.push(insert);
         }
+        if self.returning.is_some() {
+            let held: usize = groups.iter().map(|(_, group)| group.writes.len()).sum();
+            self.answers.resize(self.answers.len() + held, Vec::new());
+        }
+        for (_, group) in groups {
+            if let Some(failed) = Box::pin(self.write_group(group, database, depth, tx)).await {
+                return Some(failed);
+            }
+        }
+        None
+    }
+
+    async fn write_group(&mut self, group: HeldGroup, database: &Arc<Database>, depth: usize, tx: TxId) -> Option<Vec<u8>> {
+        let HeldGroup { at, writes, keys, inserts } = group;
         let schema = self.target.schema();
         let Some(mut sql) = batch_update_sql(&self.table, &self.columns, &writes, None, &self.key, &schema.fields, &schema.type_modifiers)
         else {
@@ -15569,8 +15638,12 @@ impl HeldUpserts {
         // Which rows a `WHERE` let through: a second row for one of them is
         // refused, one for another is not.
         let conditional = writes.iter().any(|w| w.recheck.is_some());
-        if conditional {
-            sql.push_str(&format!(" RETURNING {}", self.key.names().collect::<Vec<_>>().join(", ")));
+        let named = self.key.names().collect::<Vec<_>>().join(", ");
+        match &self.returning {
+            // (The key last, and taken off again.)
+            Some(list) => sql.push_str(&format!(" RETURNING {list}, {named}")),
+            None if conditional => sql.push_str(&format!(" RETURNING {named}")),
+            None => {}
         }
         let mut pacing = crate::core::rql::conflict_wait::Pacing::new(crate::core::rql::conflict_wait::Site::Batch);
         let response = loop {
@@ -15597,16 +15670,27 @@ impl HeldUpserts {
                     Ok(rows) => rows,
                     Err(e) => return Some(ddl_error(&e.to_string())),
                 };
-                for row in &rows {
+                let found = rows.len();
+                for mut row in rows {
+                    let first = row.columns.len().saturating_sub(self.key.fields.len());
                     let values: Option<Vec<(String, String)>> = self
                         .key
                         .names()
                         .enumerate()
-                        .map(|(at, name)| Some((name.to_string(), joined_literal(row.columns.get(at)?, None, at)?)))
+                        .map(|(at, name)| Some((name.to_string(), joined_literal(row.columns.get(first + at)?, None, first + at)?)))
                         .collect();
-                    note_upserted(values.and_then(|values| upsert_key(schema, &self.table, &self.spec, &values)));
+                    let key = values.and_then(|values| upsert_key(schema, &self.table, &self.spec, &values));
+                    note_upserted(key);
+                    if self.returning.is_none() {
+                        continue;
+                    }
+                    let Some(place) = key.and_then(|key| keys.iter().position(|k| *k == key)) else {
+                        return Some(ddl_error("ON CONFLICT DO UPDATE: a row written could not be told by its key"));
+                    };
+                    row.columns.truncate(first);
+                    self.answers[at[place]] = crate::core::row::row::rows_into_vec(vec![row]);
                 }
-                rows.len()
+                found
             }
             Some(3) => return Some(response),
             _ => affected_by(&response).unwrap_or(0) as usize,
@@ -15639,6 +15723,16 @@ impl HeldUpserts {
         self.vanished.extend(vanished);
         None
     }
+}
+
+/// Rows [`HeldUpserts`] writes by one statement: for each its place among the
+/// answers, its write, its key and its own `INSERT`.
+#[derive(Default)]
+struct HeldGroup {
+    at: Vec<usize>,
+    writes: Vec<JoinedWrite>,
+    keys: Vec<UpsertKey>,
+    inserts: Vec<String>,
 }
 
 /// How many rows of `table` the condition `filter` holds of now.
@@ -21669,7 +21763,10 @@ async fn insert_values_tuples(
     // skipped, a `DO UPDATE … WHERE` that declined) wrote nothing, so it
     // leaves the statement as replayable as a skipped count of zero does.
     let mut returned_a_row = false;
-    let mut held = if several { HeldUpserts::of(row_data, target.as_ref()) } else { None };
+    let mut held = if several { HeldUpserts::of(row_data, target.as_ref(), tx) } else { None };
+    // The replies of the rows since the first one held, a held row's a `None`.
+    let mut after: Vec<Option<Vec<u8>>> = Vec::new();
+    any_returning |= held.as_ref().is_some_and(|h| h.returning.is_some());
     let mut statements = statements.into_iter();
     // Rows to be written once more, each alone (`HeldUpserts::vanished`).
     let mut again: Vec<String> = Vec::new();
@@ -21683,6 +21780,7 @@ async fn insert_values_tuples(
                     if let Some(failed) = Box::pin(last.write(database, depth, tx)).await {
                         return Some(failed);
                     }
+                    last.settle(&mut after, &mut returned);
                     again.append(&mut last.vanished);
                     continue;
                 }
@@ -21761,6 +21859,12 @@ async fn insert_values_tuples(
                 crate::core::rql::conflict_wait::Pause::Fail(message) => break ddl_error(&message),
             }
         };
+        if let Some(held) = held.as_mut() {
+            held.settle(&mut after, &mut returned);
+            if std::mem::take(&mut held.took) && held.returning.is_some() {
+                after.push(None);
+            }
+        }
         match response.first() {
             // Having applied nothing, the statement as a whole is still safe
             // for the caller to replay, so the marker is left on. Once a tuple
@@ -21779,7 +21883,10 @@ async fn insert_values_tuples(
                 // is added here.
                 any_returning = true;
                 returned_a_row |= response.len() > 1;
-                returned.extend_from_slice(&response[1..]);
+                match after.is_empty() {
+                    true => returned.extend_from_slice(&response[1..]),
+                    false => after.push(Some(response[1..].to_vec())),
+                }
             }
             // A row-count reply carries the count as a `u64`, and it is not
             // always one: `ON CONFLICT … DO NOTHING` answers zero for a tuple
@@ -21800,6 +21907,7 @@ async fn insert_values_tuples(
             {
                 return Some(failed);
             }
+            held.settle(&mut after, &mut returned);
             again.append(&mut held.vanished);
         }
     }

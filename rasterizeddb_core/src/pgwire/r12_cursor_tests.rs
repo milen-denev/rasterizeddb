@@ -160,3 +160,57 @@ async fn a_collation_is_kept_through_joins_calls_and_writes() {
     ])
     .await;
 }
+
+/// Upserts that return their rows, and those of a partitioned table: each row
+/// in its place, as row by row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upsert_of_many_rows_returns_them_in_order() {
+    agree(&[
+        ("!create table up0 (id int, r text, v int, primary key (id))", &[]),
+        ("!insert into up0 select g, 'a' || g, g from generate_series(1, 200) g", &[]),
+        ("insert into up0 values (3, 'x', 1), (500, 'y', 2), (1, 'z', 3), (501, 'w', 4), (2, 'q', 5) on conflict (id) do update set v = up0.v + excluded.v, r = excluded.r returning id, r, v", &["3,x,4", "500,y,2", "1,z,4", "501,w,4", "2,q,7"]),
+        ("insert into up0 as p values (4, 'x', 1), (5, 'y', 200), (502, 'n', 1), (6, 'z', 3), (7, 'q', 90) on conflict (id) do update set v = excluded.v where p.v < excluded.v returning p.id, p.v + 1 as next, r", &["5,201,a5", "502,2,n", "7,91,a7"]),
+        ("insert into up0 (id, v) values (8, 1), (9, 2), (8, 3) on conflict (id) do update set v = excluded.v returning id", &["!21000"]),
+        ("insert into up0 (id, v) values (8, 1), (9, 2), (10, 3) on conflict (id) do update set v = excluded.v returning *", &["8,a8,1", "9,a9,2", "10,a10,3"]),
+        ("insert into up0 (id, v) values (8, 1), (9, 2), (10, 3) on conflict (id) do update set v = up0.v + 1 returning old.v, new.v, id", &["1,2,8", "2,3,9", "3,4,10"]),
+        ("with w as (insert into up0 (id, r, v) select g, 'n' || g, 1 from generate_series(101, 300) g on conflict (id) do update set v = up0.v + excluded.v, r = excluded.r returning id, r, v) select count(*), sum(id), sum(v), min(r), max(r) from w", &["200,40100,15250,n101,n300"]),
+        ("select count(*), sum(id), sum(v), min(r), max(r) from up0", &["303,46653,20576,a10,z"]),
+        ("!create table up1 (id int, r text, v int, primary key (id)) partition by hash (id) partitions 8", &[]),
+        ("!insert into up1 select g, 'a' || g, g from generate_series(1, 200) g", &[]),
+        ("insert into up1 values (3, 'x', 1), (500, 'y', 2), (1, 'z', 3), (501, 'w', 4), (2, 'q', 5) on conflict (id) do update set v = up1.v + excluded.v, r = excluded.r returning id, r, v", &["3,x,4", "500,y,2", "1,z,4", "501,w,4", "2,q,7"]),
+        ("insert into up1 as p values (4, 'x', 1), (5, 'y', 200), (502, 'n', 1), (6, 'z', 3), (7, 'q', 90) on conflict (id) do update set v = excluded.v where p.v < excluded.v returning p.id, p.v + 1 as next, r", &["5,201,a5", "502,2,n", "7,91,a7"]),
+        ("insert into up1 (id, v) values (8, 1), (9, 2), (8, 3) on conflict (id) do update set v = excluded.v returning id", &["!21000"]),
+        ("insert into up1 (id, v) values (8, 1), (9, 2), (10, 3) on conflict (id) do update set v = excluded.v returning *", &["8,a8,1", "9,a9,2", "10,a10,3"]),
+        ("insert into up1 (id, v) values (8, 1), (9, 2), (10, 3) on conflict (id) do update set v = up1.v + 1 returning old.v, new.v, id", &["1,2,8", "2,3,9", "3,4,10"]),
+        ("with w as (insert into up1 (id, r, v) select g, 'n' || g, 1 from generate_series(101, 300) g on conflict (id) do update set v = up1.v + excluded.v, r = excluded.r returning id, r, v) select count(*), sum(id), sum(v), min(r), max(r) from w", &["200,40100,15250,n101,n300"]),
+        ("select count(*), sum(id), sum(v), min(r), max(r) from up1", &["303,46653,20576,a10,z"]),
+    ])
+    .await;
+}
+
+/// The same of a table kept by columns.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upsert_of_many_rows_of_a_columnar_table() {
+    agree(&[
+        ("!create table up2 (id int, r text, v int, primary key (id)) using columnar", &[]),
+        ("!insert into up2 select g, 'a' || g, g from generate_series(1, 200) g", &[]),
+        ("insert into up2 values (3, 'x', 1), (500, 'y', 2), (1, 'z', 3), (501, 'w', 4), (2, 'q', 5) on conflict (id) do update set v = up2.v + excluded.v, r = excluded.r returning id, r, v", &["3,x,4", "500,y,2", "1,z,4", "501,w,4", "2,q,7"]),
+        ("insert into up2 as p values (4, 'x', 1), (5, 'y', 200), (502, 'n', 1), (6, 'z', 3), (7, 'q', 90) on conflict (id) do update set v = excluded.v where p.v < excluded.v returning p.id, p.v + 1 as next, r", &["5,201,a5", "502,2,n", "7,91,a7"]),
+        ("insert into up2 (id, v) values (8, 1), (9, 2), (8, 3) on conflict (id) do update set v = excluded.v returning id", &["!21000"]),
+        ("insert into up2 (id, v) values (8, 1), (9, 2), (10, 3) on conflict (id) do update set v = excluded.v returning *", &["8,a8,1", "9,a9,2", "10,a10,3"]),
+        ("insert into up2 (id, v) values (8, 1), (9, 2), (10, 3) on conflict (id) do update set v = up2.v + 1 returning old.v, new.v, id", &["1,2,8", "2,3,9", "3,4,10"]),
+        ("with w as (insert into up2 (id, r, v) select g, 'n' || g, 1 from generate_series(101, 300) g on conflict (id) do update set v = up2.v + excluded.v, r = excluded.r returning id, r, v) select count(*), sum(id), sum(v), min(r), max(r) from w", &["200,40100,15250,n101,n300"]),
+        ("select count(*), sum(id), sum(v), min(r), max(r) from up2", &["303,46653,20576,a10,z"]),
+        ("!create table up3 (id int, r text, v int, primary key (id)) using column_only", &[]),
+        ("!insert into up3 select g, 'a' || g, g from generate_series(1, 200) g", &[]),
+        ("insert into up3 values (3, 'x', 1), (500, 'y', 2), (1, 'z', 3), (501, 'w', 4), (2, 'q', 5) on conflict (id) do update set v = up3.v + excluded.v, r = excluded.r returning id, r, v", &["3,x,4", "500,y,2", "1,z,4", "501,w,4", "2,q,7"]),
+        ("insert into up3 as p values (4, 'x', 1), (5, 'y', 200), (502, 'n', 1), (6, 'z', 3), (7, 'q', 90) on conflict (id) do update set v = excluded.v where p.v < excluded.v returning p.id, p.v + 1 as next, r", &["5,201,a5", "502,2,n", "7,91,a7"]),
+        ("insert into up3 (id, v) values (8, 1), (9, 2), (8, 3) on conflict (id) do update set v = excluded.v returning id", &["!21000"]),
+        ("insert into up3 (id, v) values (8, 1), (9, 2), (10, 3) on conflict (id) do update set v = excluded.v returning *", &["8,a8,1", "9,a9,2", "10,a10,3"]),
+        ("insert into up3 (id, v) values (8, 1), (9, 2), (10, 3) on conflict (id) do update set v = up3.v + 1 returning old.v, new.v, id", &["1,2,8", "2,3,9", "3,4,10"]),
+        ("with w as (insert into up3 (id, r, v) select g, 'n' || g, 1 from generate_series(101, 300) g on conflict (id) do update set v = up3.v + excluded.v, r = excluded.r returning id, r, v) select count(*), sum(id), sum(v), min(r), max(r) from w", &["200,40100,15250,n101,n300"]),
+        ("select count(*), sum(id), sum(v), min(r), max(r) from up3", &["303,46653,20576,a10,z"]),
+    ])
+    .await;
+}
