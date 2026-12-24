@@ -3080,6 +3080,22 @@ async fn materialize_inner(
             }
         }
 
+        // Nor what the statement reads nothing of (`unread_columns`).
+        if !modifies && !a_copy {
+            use crate::core::rql::unread_columns::{limited, pruned};
+            let later: Vec<_> =
+                defs[index + 1..].iter().map(|d| (d.name.as_str(), d.body.as_str(), d.columns.is_some())).collect();
+            if let Some(cut) = pruned(&body, &def.name, def.columns.as_deref(), &later, &rewritten, database) {
+                body = cut;
+            }
+            let name = def.name.to_ascii_lowercase();
+            if !later.iter().any(|(_, of_later, _)| of_later.to_ascii_lowercase().contains(&name))
+                && let Some(cut) = limited(&body, &def.name, &rewritten)
+            {
+                body = cut;
+            }
+        }
+
         // A CTE body may itself select from a derived table. Those are
         // materialised in the statement path, which runs *after* this — so a
         // body reaching the scan with `FROM (SELECT …) x` still in it was
@@ -5258,6 +5274,10 @@ async fn materialize_derived_inner(
             Some(narrowed) => narrowed,
             None => inner,
         };
+        // A column nothing reads is not worked out, nor a row past a `LIMIT`.
+        let reader = with_relation_at(&current, start, end, "__rdb_item", &alias);
+        let inner = crate::core::rql::unread_columns::pruned(&inner, "__rdb_item", None, &[], &reader, database).unwrap_or(inner);
+        let inner = crate::core::rql::unread_columns::limited(&inner, "__rdb_item", &reader).unwrap_or(inner);
         // A copy of whole rows carries the hidden columns read by name.
         let inner = whole_rows_with_hidden(&inner, database).unwrap_or(inner);
         // `SELECT count(*) FROM (…) q`: its rows are counted, not kept.
