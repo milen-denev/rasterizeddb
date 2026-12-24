@@ -221,6 +221,8 @@ struct Source {
     hi: usize,
     /// The names a list gives its columns, and the token that closes it.
     names: Option<(Vec<String>, usize)>,
+    /// The token in the `FROM` clause that gives it its alias.
+    named: usize,
 }
 
 /// What a query makes of the rows it reads.
@@ -669,12 +671,7 @@ impl One<'_> {
         }
         let Some(select) = self.alone(source.lo, source.hi) else { return };
         let inner = items(t, select, source.hi);
-        let Some(names) = self.names(source, &inner) else { return };
-        if names.len().saturating_mul(t.t.len()) > MOST_READ
-            || names.iter().enumerate().any(|(n, name)| name == "?column?" || names[..n].contains(name))
-        {
-            return;
-        }
+        let Some(names) = self.expanded(source, &inner) else { return };
         let read: Vec<Option<String>> = names.iter().map(|name| self.column(None, name, at, hi, edits, 0)).collect();
         if read.iter().all(Option::is_none) {
             return;
@@ -686,6 +683,43 @@ impl One<'_> {
             .map(|(name, read)| format!("{} AS {}", read.unwrap_or_else(|| format!("{alias}.{}", identifier(name))), identifier(name)))
             .collect();
         edits.push((t.t[l].start, t.t[h - 1].end, written.join(", ")));
+    }
+
+    /// What [`star`](Self::star) writes a `*` over `source` as, `None` where
+    /// it leaves the `*`.
+    fn expanded(&self, source: &Source, inner: &[Item]) -> Option<Vec<String>> {
+        let names = self.names(source, inner)?;
+        let fits = names.len().saturating_mul(self.t.t.len()) <= MOST_READ
+            && !names.iter().enumerate().any(|(n, name)| name == "?column?" || names[..n].contains(name));
+        fits.then_some(names)
+    }
+
+    /// Whether the `SELECT` at `at` would show a column more of `source`, or
+    /// join by it: by a `*` that is left as it is, its whole row (`SELECT s`,
+    /// `count(s.*)`), or a `NATURAL JOIN`.
+    fn shows_all(&self, source: &Source, inner: &[Item], alone: bool, at: usize, hi: usize) -> bool {
+        let t = self.t;
+        if t.find(at, hi, &["NATURAL"]).is_some() {
+            return true;
+        }
+        let of_it = |i: usize| t.name(i).as_ref() == Some(&source.alias);
+        // The stars of the list that are of it.
+        let mut stars: Vec<usize> = Vec::new();
+        for (l, h, _) in items(t, at, hi).into_iter().filter(|i| is_star(t, *i)) {
+            if h == l + 1 || (h == l + 3 && of_it(l)) {
+                stars.push(h - 1);
+            }
+        }
+        if !stars.is_empty() && !(alone && self.expanded(source, inner).is_some()) {
+            return true;
+        }
+        (at..hi).any(|k| {
+            of_it(k)
+                && k != source.named
+                && !(source.lo..source.hi).contains(&k)
+                && !(k > 0 && (t.kind(k - 1) == Some(Kind::Dot) || t.is(k - 1, "AS")))
+                && (t.kind(k + 1) != Some(Kind::Dot) || (t.kind(k + 2) == Some(Kind::Star) && !stars.contains(&(k + 2))))
+        })
     }
 
     /// The names of the columns `inner` of `source`, a list's first; `None`
@@ -728,6 +762,9 @@ impl One<'_> {
         let n = self.numbered(source, &inner, name)?;
         // The list takes a name for each column, the one more too.
         if source.names.as_ref().is_some_and(|(given, _)| given.len() != inner.len()) {
+            return None;
+        }
+        if self.shows_all(source, &inner, alone, at, hi) {
             return None;
         }
         let mut more = Vec::new();
@@ -806,6 +843,7 @@ impl One<'_> {
                 let mut k = if t.is(next, "AS") { next + 1 } else { next };
                 let word = k < end && !t.is_any(k, NOT_AN_ALIAS);
                 let alias = if word { t.name(k) } else { None };
+                let named = if alias.is_some() { k } else { i };
                 if alias.is_some() {
                     k += 1;
                 }
@@ -818,7 +856,7 @@ impl One<'_> {
                     k = t.next(k);
                 }
                 if read && let Some(alias) = alias.or(own) {
-                    out.push(Source { alias, lo, hi: inner, names });
+                    out.push(Source { alias, lo, hi: inner, names, named });
                     alone = i == from + 1 && k == end;
                 }
             }
@@ -940,6 +978,10 @@ mod tests {
             "WITH w AS (SELECT coalesce(c, d) AS x, id FROM t) SELECT * FROM w",
             "WITH w AS (SELECT coalesce(c, d) AS x, id, ~coalesce(c, d)~ AS __shown_x FROM t) SELECT w.__shown_x AS x, w.id AS id FROM w",
         );
+        check(
+            "SELECT u.*, s.x FROM (SELECT coalesce(c, d) AS x FROM t) AS s, u ORDER BY s.x",
+            "SELECT u.*, s.__shown_x AS x FROM (SELECT coalesce(c, d) AS x, ~coalesce(c, d)~ AS __shown_x FROM t) AS s, u ORDER BY s.x",
+        );
         // Through two, beside a table, and read twice.
         check(
             "SELECT s.x, s.x AS y FROM t JOIN (SELECT x FROM (SELECT coalesce(c, d) AS x FROM t) q) s ON true",
@@ -1012,6 +1054,14 @@ mod tests {
             "SELECT * FROM (SELECT c, v FROM t) s",
             "WITH w AS (SELECT coalesce(c, 'zz') AS x FROM t) SELECT a.x FROM w a, w b",
             "SELECT coalesce(c, 'zz') INTO v FROM t",
+            // The column more would be seen.
+            "SELECT *, s.x FROM (SELECT coalesce(c, d) AS x FROM t) s JOIN u ON true",
+            "SELECT s.*, u.id, s.x FROM (SELECT coalesce(c, d) AS x FROM t) s, u",
+            "SELECT *, x FROM (SELECT coalesce(c, d) AS x, 1, 2 FROM t) s",
+            "SELECT row_to_json(s), s.x FROM (SELECT coalesce(c, d) AS x FROM t) s",
+            "SELECT s, x FROM (SELECT coalesce(c, d) AS x FROM t) AS s",
+            "SELECT x, count(s.*) OVER () FROM (SELECT coalesce(c, d) AS x FROM t) s",
+            "SELECT s.x FROM (SELECT coalesce(c, d) AS x FROM t) s NATURAL JOIN (SELECT coalesce(c, d) AS x FROM t) q",
         ] {
             assert_eq!(rewrite(sql, &chars), None, "{sql}");
         }
