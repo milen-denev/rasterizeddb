@@ -1101,3 +1101,30 @@ async fn a_view_of_an_open_transaction_is_written_in_it() {
     )
     .await;
 }
+
+/// The view follows its column to the new name, and so does a write of it that
+/// waited for the table meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_that_waited_reads_its_view_again() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let mut other = session(&db);
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT)",
+        "INSERT INTO t VALUES (1, 10, 20)",
+        "CREATE VIEW v AS SELECT id, a AS x FROM t",
+        "BEGIN",
+        "ALTER TABLE t RENAME COLUMN a TO c",
+        "ALTER TABLE t RENAME COLUMN b TO a",
+        "ALTER TABLE t RENAME COLUMN c TO b",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let (wrote, ended) = tokio::join!(said(&db, &mut other, "UPDATE v SET x = 5 WHERE id = 1 RETURNING *"), async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        said(&db, &mut s, "COMMIT").await
+    });
+    assert_eq!(ended, "COMMIT");
+    assert_eq!(wrote, "1|5; UPDATE 1");
+    assert_eq!(said(&db, &mut s, "SELECT id, a, b FROM t").await, "1|20|5; SELECT 1");
+}

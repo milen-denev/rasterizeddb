@@ -258,9 +258,16 @@ fn items_apart(text: &str, layer: &Layer) -> Option<String> {
     call_scope::without_hiding(&call_scope::Text::new(text), at, &layer.query)
 }
 
+/// How often the views are read again before a write takes them as they are.
+const TURNS: usize = 5;
+
 /// The write `stmt` of a view as one of the table under it, its rights
 /// asked. `reader` is the session's role where it does not administer.
 /// `None` when it writes no view that is written through.
+///
+/// The table is locked before the views are taken as read, as a query's are
+/// (`view_statements::expand_locked`): a wait for an `ALTER TABLE` that gives
+/// a column another name changes the view too.
 pub(super) async fn rewrite(
     database: &Arc<Database>,
     state: &SessionState,
@@ -268,9 +275,50 @@ pub(super) async fn rewrite(
     reader: Option<&str>,
     marks: &Marks,
 ) -> Result<Option<Rewritten>, Refusal> {
+    use crate::core::mvcc::Visibility;
+    use crate::core::rql::declared_partitions::Settled;
+    use crate::core::rql::statement_snapshot;
     if state.refreshing_materialized.is_some() || !views::may_name_a_view(database, stmt).await {
         return Ok(None);
     }
+    // The views as they are now, whatever snapshot a block has.
+    let written = || {
+        let manager = &database.transactions;
+        let now = state.current_tx().map(|tx| Visibility::for_snapshot(manager.snapshot_now(tx), manager.clone()));
+        statement_snapshot::under(now, Box::pin(through_views(database, state, stmt, reader, marks)))
+    };
+    let mut read_at = Settled::mark_of(database, views::VIEW_TABLE);
+    let mut found = written().await?;
+    // (A block that failed waits for nobody.)
+    if state.transaction.as_ref().is_some_and(|t| t.failed) {
+        return Ok(found);
+    }
+    for _ in 0..TURNS {
+        let Some(write) = &found else { break };
+        let tables = crate::core::rql::lock_set::statement_lock_set(&write.text);
+        let locked = database.tables_for(&tables, crate::core::mvcc::owner::ensure()).await;
+        locked.map_err(|e| (sqlstate_for(&e), e))?;
+        if read_at.still(database) {
+            break;
+        }
+        read_at = Settled::mark_of(database, views::VIEW_TABLE);
+        let again = written().await?;
+        let same = again.as_ref().map(|w| &w.text) == Some(&write.text);
+        found = again;
+        if same {
+            break;
+        }
+    }
+    Ok(found)
+}
+
+async fn through_views(
+    database: &Arc<Database>,
+    state: &SessionState,
+    stmt: &str,
+    reader: Option<&str>,
+    marks: &Marks,
+) -> Result<Option<Rewritten>, Refusal> {
     let tx = state.current_tx();
     let session = Who { role: state.principal.name.clone(), superuser: !policy_paths::held_role(state) };
     // Whether this statement's rights are asked at all: not one of the
