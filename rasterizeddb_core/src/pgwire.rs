@@ -4305,6 +4305,9 @@ struct SessionState {
     sql_prepared: HashMap<String, sql_prepare::Prepared>,
     /// The cursors `DECLARE` made (`cursors`).
     cursors: cursors::Cursors,
+    /// The portal an `Execute` ran last, until a simple `Query` comes: a row
+    /// of `pg_cursors`.
+    running_portal: Option<String>,
     /// What a `pg_dump` session's catalogue queries are answered from
     /// (`pg_dump`), built once for the transaction it reads in.
     dump_model: Option<(TxId, StdArc<pg_dump::DumpModel>)>,
@@ -4879,6 +4882,7 @@ impl SessionState {
             definer_caller: None,
             sql_prepared: HashMap::new(),
             cursors: cursors::Cursors::default(),
+            running_portal: None,
             dump_model: None,
             branch_ddl: Vec::new(),
             login_application_name: String::new(),
@@ -5308,6 +5312,8 @@ struct PortalInfo {
     /// The transaction block it was bound in, where SQL's `MOVE`, `FETCH` and
     /// `CLOSE` know it by its name (`cursors`).
     block: Option<TxId>,
+    /// When it was bound, of one with a name: the unnamed one is run at once.
+    bound_at: Option<std::time::SystemTime>,
 }
 
 /// What is left of a portal's result after an `Execute` with a nonzero
@@ -5776,6 +5782,7 @@ where
     }
 
     let block = state.transaction.as_ref().map(|t| t.id);
+    let bound_at = (!portal.is_empty()).then(std::time::SystemTime::now);
     state.portals.insert(
         portal,
         PortalInfo {
@@ -5786,6 +5793,7 @@ where
             room: state.room.take(),
             spent: false,
             block,
+            bound_at,
         },
     );
     // BindComplete
@@ -7256,6 +7264,10 @@ where
             still_good_at: std::sync::Mutex::new(None),
         })
     });
+
+    if state.running_portal.as_ref() != Some(&portal) {
+        state.running_portal = Some(portal.clone());
+    }
 
     // The engine only parses whole statements, so the bound values are folded
     // back into the SQL text as properly quoted literals.
@@ -13740,7 +13752,7 @@ pub(crate) fn rewrite_statement_text<'a>(
         if ["rollup", "cube", "grouping"].iter().any(|w| crate::core::sql_scan::contains_ignore_ascii_case(&stmt, w.as_bytes()))
             && INTERNAL_RUN.try_with(|_| ()).is_err()
         {
-            let with_blanks = crate::core::rql::char_blanks::rewrite_in(database, &stmt, &|_| None);
+            let with_blanks = crate::core::rql::char_blanks::rewrite_in(database, &stmt, &crate::core::rql::whole_rows::temporary_kept_as);
             take(&mut stmt, with_blanks);
         }
         let relational = relational_rewrites(&stmt, database)?;
@@ -14548,7 +14560,8 @@ where
         .filter(|w| (1..=1000).contains(w))
         .unwrap_or(0);
     // A temporary table's columns are read once its own name is in the text.
-    let temporary: Vec<String> = if resolved { Vec::new() } else { state.temp_tables.iter().map(|t| t.name.clone()).collect() };
+    let temporary: Vec<(String, String)> =
+        if resolved { Vec::new() } else { state.temp_tables.iter().map(|t| (t.name.clone(), t.real.clone())).collect() };
     let generation = database.schema_generation.load(std::sync::atomic::Ordering::Acquire);
     let _ = crate::core::rql::whole_rows::take_written();
     let rewritten = match crate::core::rql::whole_rows::with_temporary(temporary, || {
@@ -19006,6 +19019,7 @@ where
     if logical_replication::is_command(query) {
         return Box::pin(logical_replication::handle_command(database, state, stream, query)).await;
     }
+    state.running_portal = None;
     // The simple query protocol may carry several statements separated by ';'.
     // Splitting on the character alone cut inside string literals and comments:
     // a migration whose comment ended a sentence with a semicolon — "identifies
@@ -21264,7 +21278,13 @@ fn session_rewrite(
     database: &Database,
 ) -> Result<Option<String>, (&'static str, String)> {
     let setting = |key: &str| show_parameter(state, key);
-    let cursors = || state.cursors.listed(state.transaction.as_ref().map(|t| t.id));
+    let cursors = || {
+        // They are put in as they are now: no parse of the text is kept.
+        crate::core::rql::prepared::note_rewritten();
+        let mut all = state.cursors.listed(state.transaction.as_ref().map(|t| t.id));
+        all.extend(cursors::portals_listed(state));
+        all
+    };
     session_values::rewrite(
         sql,
         &session_values::Session {

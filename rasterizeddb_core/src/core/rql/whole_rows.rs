@@ -2390,18 +2390,23 @@ thread_local! {
     static WRITTEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The names of the session's temporary tables while its statement is
     /// rewritten ([`with_temporary`]).
-    static TEMPORARY: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static TEMPORARY: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Whether `name` is a temporary table of the session ([`with_temporary`]).
 pub(super) fn is_temporary(name: &str) -> bool {
-    TEMPORARY.with(|t| t.borrow().iter().any(|n| n == name))
+    TEMPORARY.with(|t| t.borrow().iter().any(|(n, _)| n == name))
 }
 
-/// Runs `f` (a statement's text rewrites) with `names` known as temporary
-/// tables: their columns are not those of a table of the same name, and the
+/// The name such a table is kept under.
+pub(crate) fn temporary_kept_as(name: &str) -> Option<String> {
+    TEMPORARY.with(|t| t.borrow().iter().find(|(n, _)| n == name).map(|(_, kept)| kept.clone()))
+}
+
+/// Runs `f` (a statement's text rewrites) with `names`, each with the name it
+/// is kept under, known as temporary tables: their columns are not those of a table of the same name, and the
 /// statement is read again once it names them by their own.
-pub(crate) fn with_temporary<T>(names: Vec<String>, f: impl FnOnce() -> T) -> T {
+pub(crate) fn with_temporary<T>(names: Vec<(String, String)>, f: impl FnOnce() -> T) -> T {
     if names.is_empty() {
         return f();
     }

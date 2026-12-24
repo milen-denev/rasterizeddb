@@ -989,6 +989,33 @@ struct RowOf {
     columns: Vec<(String, usize)>,
 }
 
+/// The portals the extended protocol bound, as `pg_cursors` lists them: those
+/// of the block that is open, and the one that is running. A simple query's
+/// own is not listed, and the unnamed one is gone once such a query comes.
+pub(super) fn portals_listed(state: &SessionState) -> Vec<Listed> {
+    let block = state.transaction.as_ref().map(|t| t.id);
+    let running = state.running_portal.as_deref();
+    let mut out: Vec<Listed> = state
+        .portals
+        .iter()
+        .filter(|(name, info)| {
+            running == Some(name.as_str()) || (block.is_some() && info.block == block && (running.is_some() || !name.is_empty()))
+        })
+        .filter_map(|(name, info)| {
+            Some(Listed {
+                name: name.clone(),
+                statement: state.statements.get(&info.stmt_name)?.sql.to_string(),
+                hold: false,
+                binary: false,
+                scroll: false,
+                created: info.bound_at.unwrap_or_else(std::time::SystemTime::now),
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
 /// The cursors of a session, by name.
 #[derive(Default)]
 pub(super) struct Cursors {

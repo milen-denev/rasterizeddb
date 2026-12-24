@@ -5,7 +5,7 @@
 
 use super::feature_round_tests::{db, ok, q};
 use super::owner_tests::session;
-use super::type_round_tests::{answers, said, storages};
+use super::type_round_tests::{answers, answers_in, said, storages};
 use super::untyped_param_tests::bound;
 
 const OF_ANY_LENGTH: &[&str] = &[
@@ -536,4 +536,41 @@ async fn a_computed_text_groups_by_its_collation() {
         ("SELECT c || 'k', count(*) FROM ci GROUP BY c || 'k' ORDER BY 1", "1k|1 / 2k|1 / 3k|1 / 4k|1"),
     ])
     .await;
+}
+
+/// A temporary table's `character(n)` key keeps its blanks in grouping sets
+/// too, and a table of the same name does not say how long it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_temporary_table_s_char_key_keeps_its_blanks() {
+    answers_in(&[""], &[
+        "CREATE TABLE tc (c char(2), n int)",
+        "CREATE TEMP TABLE tc (c char(5), n int)",
+        "INSERT INTO tc VALUES ('ab', 1), ('ab ', 2), ('q', 3), (NULL, 4)",
+    ], &[
+        ("SELECT c, count(*) FROM tc GROUP BY ROLLUP (c) ORDER BY 1 NULLS FIRST, 2", "NULL|1 / NULL|4 / ab   |2 / q    |1"),
+        ("SELECT c, sum(n) FROM tc GROUP BY GROUPING SETS ((c), ()) ORDER BY 1, 2", "ab   |3 / q    |3 / NULL|4 / NULL|10"),
+        ("SELECT c, n, count(*) FROM tc WHERE n < 3 GROUP BY CUBE (c, n) ORDER BY 1, 2", "ab   |1|1 / ab   |2|1 / ab   |NULL|2 / NULL|1|1 / NULL|2|1 / NULL|NULL|2"),
+        ("SELECT c, count(*) FROM public.tc GROUP BY ROLLUP (c)", "NULL|0"),
+    ])
+    .await;
+}
+
+/// The portal that reads `pg_cursors` is one of its rows; a simple query's
+/// own is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_portal_is_a_cursor() {
+    let db = db().await;
+    let mut s = session(&db);
+    let sql = "SELECT name, statement, is_holdable, is_binary, is_scrollable, creation_time <= clock_timestamp() FROM pg_cursors WHERE name <> 'k'";
+    let own = format!("|{}|f|f|f|t", sql);
+    // Twice: the second must not be answered from what the first one read.
+    assert_eq!(said(bound(&db, &mut s, sql, &[]).await), own);
+    assert_eq!(said(bound(&db, &mut s, sql, &[]).await), own);
+    assert_eq!(said(q(&db, &mut s, sql).await), "");
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "DECLARE k CURSOR FOR SELECT 1").await;
+    assert_eq!(said(bound(&db, &mut s, "SELECT name FROM pg_cursors ORDER BY 1", &[]).await), " / k");
+    assert_eq!(said(q(&db, &mut s, "SELECT name FROM pg_cursors ORDER BY 1").await), "k");
+    ok(&db, &mut s, "COMMIT").await;
+    assert_eq!(said(bound(&db, &mut s, "SELECT count(*) FROM pg_cursors", &[]).await), "1");
 }
