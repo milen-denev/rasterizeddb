@@ -17463,7 +17463,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if m.starts_with("cannot cast type void to ")
         || m.starts_with("cannot cast type boolean to ")
         || has("cannot cast type bit")
-        || (m.starts_with("cannot cast type ") && m.ends_with(" to boolean"))
+        || (m.starts_with("cannot cast type ") && (m.ends_with(" to boolean") || m.ends_with(" to date") || m.contains(" to timestamp")))
     {
         return "42846";
     }

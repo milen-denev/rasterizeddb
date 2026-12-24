@@ -914,8 +914,9 @@ fn clock_after_day(text: &str) -> Option<&str> {
         (Some(era), None) => era.eq_ignore_ascii_case("BC") || era.eq_ignore_ascii_case("AD"),
         _ => false,
     };
-    let is_day = day.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'/'))
-        && (parse_iso_date(day).is_some() || parse_written_date(day).is_some());
+    let is_day = (day.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'/'))
+        && (parse_iso_date(day).is_some() || parse_written_date(day).is_some()))
+        || crate::core::date_input::julian_day(day).is_some();
     (ends && is_day).then_some(clock)
 }
 
@@ -998,7 +999,10 @@ fn session_offset_at(text: &str, micros: i64) -> Option<i32> {
         return Some(0);
     }
     const DAY: i64 = 86_400_000_000;
-    let written = text.split_once(' ').and_then(|(date, _)| parse_date(date)).map(|d| i64::from(d) + i64::from(PG_EPOCH_DAYS));
+    let written = text.split_once(' ').and_then(|(date, _)| {
+        let day = parse_date(date).map(|d| i64::from(d) + i64::from(PG_EPOCH_DAYS));
+        day.or_else(|| crate::core::date_input::julian_day(date))
+    });
     let day = written.unwrap_or_else(|| zone.to_local(crate::core::statement_clock::transaction_us()).div_euclid(DAY));
     let wall = day.checked_mul(DAY)?.checked_add(micros)?;
     i32::try_from((wall - zone.to_utc(wall)) / 1_000_000).ok()

@@ -605,14 +605,18 @@ pub(crate) fn encode_written_literal(db_type: &crate::core::db_type::DbType, lit
     {
         return Some(us.to_le_bytes().to_vec());
     }
+    if number_for_a_date(db_type, literal) {
+        return None;
+    }
     encode_literal(db_type, literal)
 }
 
 /// Whether `literal`, as its statement writes it, is a number with a point
-/// for a `date` column. In quotes `2024.183` is a day of 2024; without them
-/// it is a number, which no date takes.
+/// for a date or a timestamp. In quotes `2024.183` is a day of 2024; without
+/// them it is a number, which neither takes.
 pub(crate) fn number_for_a_date(db_type: &crate::core::db_type::DbType, literal: &str) -> bool {
-    matches!(db_type, crate::core::db_type::DbType::DATE)
+    use crate::core::db_type::DbType;
+    matches!(db_type, DbType::DATE | DbType::DATETIME | DbType::TIMESTAMP)
         && literal.contains('.')
         && literal.trim().bytes().all(|b| b.is_ascii_digit() || b == b'.')
 }
@@ -4698,6 +4702,9 @@ mod tests {
             assert_eq!(encode_written_literal(&t, "'20240101'"), count(day));
             assert_eq!(encode_written_literal(&t, "'1700000000000000'"), None);
             assert_eq!(encode_literal(&t, "20240101"), count(day));
+            // In quotes a year and its day, without them a number.
+            assert_eq!(encode_written_literal(&t, "'2024.001'"), count(day));
+            assert_eq!(encode_written_literal(&t, "2024.001"), None);
         }
         for (literal, number) in [("2024.183", true), (" 2024.183 ", true), ("'2024.183'", false), ("'2024-07-01'", false), ("20240701", false)] {
             assert_eq!(number_for_a_date(&DbType::DATE, literal), number, "{literal}");
@@ -4744,17 +4751,26 @@ mod tests {
         }
         assert_eq!(clock("2023-366 1000 Europe/Sofia"), clock("10:00"));
         // A date before a time of day is dropped, and an era after it.
-        for text in ["2024-07-01 10:00", "0044-03-15 10:00:00 BC", "2024/183 10:00", "2024.07.01 10:00", "2024-07-01 10:00+02", "EST 10:00", "+02 10:00"] {
+        for text in ["2024-07-01 10:00", "0044-03-15 10:00:00 BC", "2024/183 10:00", "2024.07.01 10:00", "2024-07-01 10:00+02", "EST 10:00", "+02 10:00",
+            // A day by its Julian number.
+            "J2460311 10:00", "j0 10:00", "J2460311 10:00 BC", "J2460311 1000", "J2460311 10:00 UTC", "J2460311 10:00 Europe/Sofia",
+        ] {
             assert_eq!(clock(text), clock("10:00"), "{text}");
         }
         assert_eq!(zoned("0044-03-15 10:00:00 BC"), zoned("10:00"));
         assert_eq!(zoned("EST 10:00"), zoned("10:00-05"));
+        assert_eq!(zoned("J2460311 10:00"), zoned("10:00"));
+        assert_eq!(zoned("J2460311 1000+02"), zoned("10:00+02"));
+        assert_eq!(zoned("J2460311 10:00 Europe/Sofia"), zoned("10:00+02"));
+        assert_eq!(zoned("J2460493 10:00 Europe/Sofia"), zoned("10:00+03"));
+        assert_eq!(clock("J2460311 10:00 PM"), clock("22:00"));
         for text in ["PM 10:00", "2024-07-01 10:00 PM"] {
             assert_eq!((zoned(text), clock(text)), (zoned("22:00"), clock("22:00")), "{text}");
         }
         // Any other word is not: a day's name, a word that is none, a day
         // that is not there.
         for text in [
+            "J 10:00", "J2460311.5 10:00", "J99999999999 10:00", "J2460311", "J2460311 Mon 10:00", "J2460311 2024-01-01 10:00", "J2460311 PM",
             "Mon 10:00", "10:00 Mon", "Monday 10:00", "Mon 10:00 PM", "Mon 1000", "Mon 2024-01-01 10:00", "2024-01-01 Mon 10:00",
             "2024-01-01 10:00 Mon", "foo 10:00", "today 10:00", "1 10:00", "2024 10:00", "2024-02-30 10:00", "2023-367 10:00",
             "2024-01-01 10:00 junk", "2024-01-01 10:00 11:00", "2024-01-01Tjunk 10:00", "2024.183 10:00",
