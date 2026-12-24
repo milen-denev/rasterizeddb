@@ -1618,6 +1618,9 @@ pub(crate) async fn with_marks(
 
 /// A view's stored `query` as this session reads it.
 pub(crate) async fn as_read(database: &Arc<Database>, query: &str, tx: Option<TxId>) -> Result<String, Refusal> {
+    // `t COLLATE rdb_ci`, as a statement's own (`rql::collation_given`).
+    let given = crate::core::rql::collation_given::given_in_a_query(query).map_err(|e| refusal("0A000", e))?;
+    let query = given.as_deref().unwrap_or(query);
     let ordered = Box::pin(crate::core::rql::user_types::run_view(database, query, tx)).await?;
     let query = ordered.unwrap_or_else(|| query.to_string());
     // A constant kept without an offset is one of a view a UTC session made.

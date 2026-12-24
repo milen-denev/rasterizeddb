@@ -810,6 +810,7 @@ where
         return fail_statement(state, stream, "42712", &format!("name \"{}\" specified more than once", merge.target_alias)).await;
     }
     let (merge, defs) = if defs.iter().any(|d| d.name == merge.target) { apart(merge, defs) } else { (merge, defs) };
+    let merge = compared_on_keys(database, merge, &defs);
     let mut into = MergeInto::Table;
     let schema = if database.views.contains(&merge.target)
         && let Ok(Some(view)) = crate::core::rql::views::lookup(database, &merge.target, state.current_tx()).await
@@ -851,6 +852,58 @@ where
     let result = result.map(|count| (out, Some(format!("MERGE {count}"))));
     drop(notices);
     answer(database, state, stream, own_block, result).await
+}
+
+/// `merge` with what it compares with a case-insensitive column by the keys:
+/// each row's values are put into its texts, which say no collation
+/// (`collation_given::PutIn`).
+fn compared_on_keys(database: &Database, mut merge: Merge, defs: &[CteDef]) -> Merge {
+    use crate::core::rql::collation_given::PutIn;
+    let source = merge.source.trim();
+    let found = crate::core::rql::join_write::source_relations(source).into_iter().next();
+    let names = found.as_ref().map(|f| f.columns.clone()).unwrap_or_default();
+    let (relation, names) = match source.starts_with('(') {
+        true => match crate::core::sql_scan::matching_close(source, 0) {
+            Some(close) => (source[..=close].to_string(), names),
+            None => return merge,
+        },
+        false => {
+            let Some(table) = found.and_then(|f| f.table) else { return merge };
+            match defs.iter().find(|d| d.name.eq_ignore_ascii_case(&table)) {
+                Some(def) if names.is_empty() => (format!("({})", def.body.trim()), def.columns.clone().unwrap_or_default()),
+                Some(def) => (format!("({})", def.body.trim()), names),
+                None => (table, names),
+            }
+        }
+    };
+    let source = (merge.source_alias.clone(), relation, names);
+    let target = |alias: &str| (alias.to_string(), merge.target.clone(), Vec::new());
+    let own = vec![(merge.target_alias.clone(), merge.target.clone())];
+    let on = PutIn::of(std::slice::from_ref(&source), own, database).and_then(|keys| keys.on_keys(&merge.on, true));
+    let both = PutIn::of(&[source, target(&merge.target_alias), target("old"), target("new")], Vec::new(), database);
+    if let Some(on) = on {
+        merge.on = on;
+    }
+    let Some(both) = both else { return merge };
+    let keyed = |text: &mut String, condition: bool| {
+        if let Some(next) = both.on_keys(text, condition) {
+            *text = next;
+        }
+    };
+    for clause in merge.clauses.iter_mut() {
+        if let Some(condition) = clause.condition.as_mut() {
+            keyed(condition, true);
+        }
+        match &mut clause.action {
+            Action::Update(set) => set.iter_mut().for_each(|(_, value)| keyed(value, false)),
+            Action::Insert { values: Some(values), .. } => values.iter_mut().for_each(|value| keyed(value, false)),
+            _ => {}
+        }
+    }
+    if let Some(returning) = merge.returning.as_mut() {
+        keyed(returning, false);
+    }
+    merge
 }
 
 /// Ends the block a statement opened for itself and sends its reply, with a

@@ -24,6 +24,74 @@ enum By {
     Bytes,
 }
 
+/// Whether a statement of this process has given a text a collation that no
+/// column says (`x COLLATE rdb_ci` as `__rdb_ci_text(x)`,
+/// `collation_given::given`). Until one has, a table without such a column is
+/// asked nothing more.
+static GIVEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says that a statement has given one.
+pub(crate) fn mark_given() {
+    GIVEN.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `value`, a text, under the collation `strength`: what the evaluator reads
+/// as a column's of it.
+pub(crate) fn given_text(value: &str, strength: Strength) -> Option<String> {
+    let name = match strength {
+        Strength::CaseInsensitive => "__rdb_ci_text",
+        Strength::CaseAccentInsensitive => "__rdb_ci_ai_text",
+        Strength::Binary | Strength::GuidOrder => return None,
+    };
+    mark_given();
+    Some(format!("{name}({value})"))
+}
+
+/// The collation of `written` where it is one call of [`given_text`]'s.
+pub(crate) fn strength_given(written: &str) -> Option<Strength> {
+    let written = written.trim();
+    let of = |name: &str| {
+        written.get(..name.len()).is_some_and(|w| w.eq_ignore_ascii_case(name))
+            && crate::core::sql_scan::matching_close(written, name.len() - 1) == Some(written.len() - 1)
+    };
+    match () {
+        _ if of("__rdb_ci_text(") => Some(Strength::CaseInsensitive),
+        _ if of("__rdb_ci_ai_text(") => Some(Strength::CaseAccentInsensitive),
+        _ => None,
+    }
+}
+
+/// The collation a call of [`given_text`]'s functions gives.
+fn given_by(func: super::pg_functions::PgFunc) -> Option<Strength> {
+    let super::pg_functions::PgFunc::More(index) = func else { return None };
+    match super::pg_functions::more::MORE.get(usize::from(index))?.name {
+        "__RDB_CI_TEXT" => Some(Strength::CaseInsensitive),
+        "__RDB_CI_AI_TEXT" => Some(Strength::CaseAccentInsensitive),
+        _ => None,
+    }
+}
+
+/// Whether a text over `schema` may have a nondeterministic collation.
+pub(crate) fn may_compare(schema: &[SchemaField]) -> bool {
+    GIVEN.load(std::sync::atomic::Ordering::Relaxed) || collation::any(schema)
+}
+
+/// [`may_compare`] of a text not parsed yet, which may name the functions
+/// [`given_text`] writes in a process that has not written them.
+pub(crate) fn may_compare_in(written: &str, schema: &[SchemaField]) -> bool {
+    may_compare(schema) || crate::core::sql_scan::contains_ignore_ascii_case(written, b"__rdb_ci_")
+}
+
+/// The nondeterministic collation of the text `written`, an expression over
+/// `schema`.
+pub(crate) fn strength_of_text(written: &str, schema: &[SchemaField]) -> Option<Strength> {
+    if !may_compare_in(written, schema) {
+        return None;
+    }
+    let expr = super::expr::parse(written, schema).ok()?;
+    grouped_under(&expr, schema)
+}
+
 fn is_text(t: &DbType) -> bool {
     matches!(t, DbType::STRING | DbType::CHAR | DbType::BPCHAR(_))
 }
@@ -40,7 +108,7 @@ fn by_the_bytes(whens: &[(Cond, Expr)], otherwise: &Option<Box<Expr>>) -> bool {
 }
 
 /// PostgreSQL's 42P22, two implicit collations that differ.
-fn undecided() -> String {
+pub(crate) fn undecided() -> String {
     "could not determine which collation to use for string comparison".to_string()
 }
 
@@ -70,6 +138,7 @@ fn by(expr: &Expr, schema: &[SchemaField]) -> Result<By, String> {
         Expr::Case { whens, otherwise } => of_all(whens.iter().map(|(_, e)| e).chain(otherwise.iter().map(|e| &**e)), schema),
         Expr::Cast(value, target) if is_text(target) => by(value, schema),
         Expr::TypmodCast { value, .. } => by(value, schema),
+        Expr::Call(TextFunc::Pg(func), _) if given_by(*func).is_some() => Ok(given_by(*func).map_or(By::Either, By::Key)),
         // A key is compared as it is.
         Expr::Call(TextFunc::CiKey | TextFunc::CiAiKey | TextFunc::GuidKey, _) => Ok(By::Either),
         Expr::Call(_, args) if is_text(&static_type(expr)) => of_all(args.iter(), schema),
@@ -79,7 +148,7 @@ fn by(expr: &Expr, schema: &[SchemaField]) -> Result<By, String> {
 
 /// The collation `expr` compares under, when it is a nondeterministic one.
 pub(crate) fn strength_of(expr: &Expr, schema: &[SchemaField]) -> Option<Strength> {
-    if !collation::any(schema) {
+    if !may_compare(schema) {
         return None;
     }
     match by(expr, schema) {
@@ -91,7 +160,7 @@ pub(crate) fn strength_of(expr: &Expr, schema: &[SchemaField]) -> Option<Strengt
 /// The collation `left` and `right` are compared under, when it is a
 /// nondeterministic one and both are text. `Err` for two that differ.
 fn between(left: &Expr, right: &Expr, schema: &[SchemaField]) -> Result<Option<Strength>, String> {
-    if !collation::any(schema) {
+    if !may_compare(schema) {
         return Ok(None);
     }
     let strength = match (by(left, schema)?, by(right, schema)?) {
@@ -101,6 +170,14 @@ fn between(left: &Expr, right: &Expr, schema: &[SchemaField]) -> Result<Option<S
     };
     let text = |e: &Expr| matches!(e, Expr::Null) || is_text(&static_type(e));
     Ok((text(left) && text(right)).then_some(strength))
+}
+
+/// `expr`, a sort key, as what sorts it under its collation.
+pub(crate) fn sorted_by(expr: Expr, schema: &[SchemaField]) -> Expr {
+    match grouped_under(&expr, schema) {
+        Some(strength) => key_of(expr, strength),
+        None => expr,
+    }
 }
 
 /// `expr` as the key it compares by.
@@ -165,7 +242,7 @@ pub(crate) fn searched(name: &str, mut args: Vec<Expr>, schema: &[SchemaField]) 
     };
     if !(searches || !refused.is_empty())
         || args.len() < 2
-        || !collation::any(schema)
+        || !may_compare(schema)
         || crate::core::statement_clock::front_end()
     {
         return Ok(args);
@@ -184,7 +261,7 @@ pub(crate) fn searched(name: &str, mut args: Vec<Expr>, schema: &[SchemaField]) 
 /// Puts `left op ANY (array)` on keys, the array's elements too. An array
 /// column has no collation, one made of texts has theirs.
 pub(crate) fn on_keys_of_array(left: &mut Expr, array: &mut Expr, schema: &[SchemaField]) -> Result<(), String> {
-    if !collation::any(schema) {
+    if !may_compare(schema) {
         return Ok(());
     }
     let elements = match &*array {
@@ -224,7 +301,7 @@ pub(crate) fn group_by_computed_keys(
     schema: &[SchemaField],
 ) {
     use super::aggregate::{AggCall, AggFunc, ArgExpression, SelectItem};
-    if !collation::any(schema) {
+    if !may_compare(schema) {
         return;
     }
     for key in keys.iter_mut() {
@@ -389,7 +466,7 @@ const MOST_COMPARED: usize = 16;
 /// value no other goes past, a NULL left out. `None` under any other
 /// collation.
 pub(crate) fn extreme(args: &[Expr], greatest: bool, schema: &[SchemaField]) -> Result<Option<Expr>, String> {
-    if args.len() < 2 || !collation::any(schema) {
+    if args.len() < 2 || !may_compare(schema) {
         return Ok(None);
     }
     let By::Key(strength) = of_all(args.iter(), schema)? else { return Ok(None) };

@@ -276,6 +276,8 @@ mod statement_forms_tests;
 mod right_answers_tests;
 #[cfg(test)]
 mod r11_query_tests;
+#[cfg(test)]
+mod r12_cursor_tests;
 mod fixed_rows;
 mod native_session;
 #[cfg(test)]
@@ -4292,7 +4294,7 @@ struct SessionState {
     /// The values of a statement's PL/pgSQL calls, run in the transaction that
     /// is open for them, and the statement's text: taken by that statement as
     /// it runs (`trigger_exec::rest_in_own_block`).
-    plpgsql_values: Option<(String, Vec<Option<String>>)>,
+    plpgsql_values: Option<(String, trigger_exec::RanValues)>,
     /// The tables the statement running now made for itself
     /// (`declared_partition_statements::crdb`): the session's role may do
     /// anything with them, though no catalogue says they are its own.
@@ -8213,7 +8215,7 @@ fn relation_column_names_carried(database: &Database, name: &str) -> Option<Vec<
 }
 
 /// `join_on` over the tables of `database`.
-fn joined_operands(database: &Database, sql: &str) -> Option<String> {
+pub(crate) fn joined_operands(database: &Database, sql: &str) -> Option<String> {
     use crate::core::rql::collation;
     crate::core::rql::join_on::rewrite_with(sql, &|name| relation_column_names_carried(database, name), &|table, column| {
         let view = database.schema_view(table.trim_matches('"'))?;
@@ -16639,6 +16641,7 @@ where
         }
     }
 
+    crate::core::row::late_error::own(stmt);
     let source_read = crate::core::rql::cte::materialize(stmt, database, effective_tx);
     let materialized = match crate::core::rql::statement_snapshot::under(source.clone(), source_read).await {
         Ok(m) => m,
@@ -16661,6 +16664,7 @@ where
     // the same way a CTE does, and for the same reason: the scan reads one
     // relation at a time. Run after the CTE rewrite so a derived table inside a
     // CTE body is handled too.
+    crate::core::row::late_error::own(after_cte);
     let source_read = crate::core::rql::cte::materialize_derived(after_cte, database, effective_tx);
     let derived =
         match crate::core::rql::statement_snapshot::under(source.clone(), source_read).await {

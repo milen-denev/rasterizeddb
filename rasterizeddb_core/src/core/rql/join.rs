@@ -2821,12 +2821,72 @@ pub fn project(plan: &JoinPlan, combined: Joined<'_>) -> Result<Vec<Row>, String
 /// Where nothing sorts or merges the rows, an error leaves in `out` the rows
 /// before the one it was met at.
 pub fn project_serialized(plan: &JoinPlan, combined: &Joined<'_>, out: &mut Vec<u8>) -> Result<(), String> {
-    let mut projector = Projector::new(plan);
+    let mut pieces = Pieces::of(plan, combined)?;
+    while pieces.fill(combined, out, usize::MAX)? {}
+    Ok(())
+}
 
+/// The rows of [`project_serialized`], some at a time, for who hands them on
+/// (`row::row_stream`): joined tuples are a few bytes each, their rows are
+/// not.
+pub(crate) enum Pieces<'p> {
+    /// Nothing reorders or merges rows: each tuple is projected as it is
+    /// asked for, from `next` to `end`.
+    Projected { projector: Projector<'p>, next: usize, end: usize },
+    /// Every row, and those of the answer in its order.
+    Ordered { rows: Vec<u8>, starts: Vec<usize>, order: std::vec::IntoIter<u32> },
+}
+
+impl<'p> Pieces<'p> {
+    pub(crate) fn of(plan: &'p JoinPlan, combined: &Joined<'_>) -> Result<Pieces<'p>, String> {
+        let skip = plan.offset.map_or(0, |o| o as usize);
+        let take = plan.limit.map_or(usize::MAX, |l| l as usize);
+        // Only the page `OFFSET`/`LIMIT` keep is projected.
+        if !reorders(plan) {
+            let next = skip.min(combined.len());
+            return Ok(Pieces::Projected { projector: Projector::new(plan), next, end: next.saturating_add(take).min(combined.len()) });
+        }
+        let (rows, starts, mut order) = ordered_rows(plan, combined)?;
+        order.truncate(skip.saturating_add(take));
+        order.drain(..skip.min(order.len()));
+        Ok(Pieces::Ordered { rows, starts, order: order.into_iter() })
+    }
+
+    /// Adds rows to `out` until it holds `size` bytes; `false` once there are
+    /// no more. At a row that fails, those before it are in `out`.
+    pub(crate) fn fill(&mut self, combined: &Joined<'_>, out: &mut Vec<u8>, size: usize) -> Result<bool, String> {
+        match self {
+            Pieces::Projected { projector, next, end } => {
+                while *next < *end {
+                    if out.len() >= size {
+                        return Ok(true);
+                    }
+                    stop_if_cancelled(*next)?;
+                    let row = projector.row(combined.tuple(*next));
+                    projector.finish()?;
+                    row.extend_serialized(out);
+                    *next += 1;
+                }
+            }
+            Pieces::Ordered { rows, starts, order } => {
+                while out.len() < size {
+                    let Some(i) = order.next() else { return Ok(false) };
+                    let i = i as usize;
+                    let end = starts.get(i + 1).copied().unwrap_or(rows.len());
+                    out.extend_from_slice(&rows[starts[i]..end]);
+                }
+                return Ok(order.len() > 0);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// The columns a joined result is sorted by, by their positions in it.
+fn projected_sort_keys(plan: &JoinPlan) -> Vec<(usize, bool, DbType)> {
     // A key addresses a projected column by position, so it is resolved once
     // here rather than per comparison.
-    let sort_keys: Vec<(usize, bool, DbType)> = plan
-        .order_by
+    plan.order_by
         .iter()
         .filter_map(|(rel, field, descending)| {
             let idx = plan.items.iter().position(|i| {
@@ -2834,28 +2894,24 @@ pub fn project_serialized(plan: &JoinPlan, combined: &Joined<'_>, out: &mut Vec<
             })?;
             Some((idx, *descending, field.db_type.clone()))
         })
-        .collect();
-    let expression_sort = !plan.order_exprs.is_empty() && plan.order_layout.is_some();
-    let reorders = expression_sort
-        || (plan.order_exprs.is_empty() && !sort_keys.is_empty())
-        || plan.distinct;
+        .collect()
+}
 
-    // Nothing reorders or merges rows: straight into the result, projecting
-    // only the page `OFFSET`/`LIMIT` keep.
-    if !reorders {
-        let skip = plan.offset.map_or(0, |o| o as usize);
-        let take = plan.limit.map_or(usize::MAX, |l| l as usize);
-        for (t, tuple) in combined.iter().skip(skip).take(take).enumerate() {
-            stop_if_cancelled(t)?;
-            let row = projector.row(tuple);
-            if projector.expression_failure.is_some() {
-                break;
-            }
-            row.extend_serialized(out);
-        }
-        return projector.finish();
+/// Whether the rows of a joined result are not its tuples' in their order.
+fn reorders(plan: &JoinPlan) -> bool {
+    if plan.order_exprs.is_empty() {
+        plan.distinct || !projected_sort_keys(plan).is_empty()
+    } else {
+        plan.distinct || plan.order_layout.is_some()
     }
+}
 
+/// Every row of a joined result, where each starts, and which are its answer
+/// in which order, before `OFFSET` and `LIMIT`.
+#[allow(clippy::type_complexity)]
+fn ordered_rows(plan: &JoinPlan, combined: &Joined<'_>) -> Result<(Vec<u8>, Vec<usize>, Vec<u32>), String> {
+    let mut projector = Projector::new(plan);
+    let sort_keys = projected_sort_keys(plan);
     let mut rows: Vec<u8> = Vec::with_capacity(combined.len() * 32);
     let mut starts: Vec<usize> = Vec::with_capacity(combined.len());
     for (t, tuple) in combined.iter().enumerate() {
@@ -3005,12 +3061,7 @@ pub fn project_serialized(plan: &JoinPlan, combined: &Joined<'_>, out: &mut Vec<
         });
     }
 
-    let skip = plan.offset.map_or(0, |o| o as usize);
-    let take = plan.limit.map_or(usize::MAX, |l| l as usize);
-    for i in order.into_iter().skip(skip).take(take) {
-        out.extend_from_slice(row_at(i));
-    }
-    Ok(())
+    Ok((rows, starts, order))
 }
 
 /// Orders `order` by `cmp`, ties left in scan order — or, when a page without
@@ -5497,7 +5548,7 @@ pub fn plan(
                         nulls_first: term.nulls_first,
                     });
                 }
-                keyed.push(term);
+                keyed.push(sorted_under_its_collation(term, select_list, &relations, &schemas));
             }
             order_by = keyed;
         }
@@ -6896,7 +6947,8 @@ fn computed_argument_collation(
     schemas: &[SmallVec<[SchemaField; 20]>],
 ) -> Option<crate::core::rql::collation::Strength> {
     use crate::core::rql::collation;
-    if !schemas.iter().any(|s| collation::any(s)) {
+    let given = crate::core::sql_scan::contains_ignore_ascii_case(text, b"__rdb_ci_");
+    if !given && !schemas.iter().any(|s| collation::any(s)) {
         return None;
     }
     let mut schema: Vec<SchemaField> = Vec::new();
@@ -6921,7 +6973,7 @@ fn computed_argument_collation(
         synthetic.name = unique;
         schema.push(synthetic);
     }
-    if marks.is_empty() {
+    if marks.is_empty() && !given {
         return None;
     }
     // Longest first, so `a.bc` is not partly rewritten by a rule for `a.b`.
@@ -6933,6 +6985,50 @@ fn computed_argument_collation(
     marks.extend(schema);
     let parsed = crate::core::rql::expr::parse(&rewritten, &marks).ok()?;
     crate::core::rql::collated::grouped_under(&parsed, &marks)
+}
+
+/// `term` of a join's `ORDER BY`, a text made of a case-insensitive column
+/// (`a.n || 'x'`, or the name or number of such an item), by its key.
+fn sorted_under_its_collation(
+    term: crate::core::rql::order_by::SortTerm,
+    select_list: &str,
+    relations: &[RelationRef],
+    schemas: &[SmallVec<[SchemaField; 20]>],
+) -> crate::core::rql::order_by::SortTerm {
+    let token = term.token.trim();
+    let items = split_top_level(select_list);
+    let of_the_list = |item: &String| {
+        let (expr, alias) = split_expr_alias(item.trim());
+        alias.is_some_and(|alias| alias.trim_matches('"').eq_ignore_ascii_case(token.trim_matches('"'))).then(|| expr.trim().to_string())
+    };
+    let text = match token.parse::<usize>() {
+        Ok(number) => items.get(number.wrapping_sub(1)).map(|item| split_expr_alias(item.trim()).0.trim().to_string()),
+        Err(_) => items.iter().find_map(of_the_list),
+    };
+    let text = text.unwrap_or_else(|| token.to_string());
+    if !text.contains(['(', '|']) {
+        return term;
+    }
+    let resolve = |name: &str| -> Result<(usize, SchemaField), String> {
+        let (label, column) = match name.rsplit_once('.') {
+            Some((label, column)) => (Some(label.trim_matches('"')), column),
+            None => (None, name),
+        };
+        let column = column.trim_matches('"');
+        relations
+            .iter()
+            .zip(schemas)
+            .enumerate()
+            .filter(|(_, (relation, _))| label.is_none_or(|label| relation.label.trim_matches('"').eq_ignore_ascii_case(label)))
+            .find_map(|(at, (_, fields))| {
+                fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)).map(|f| (at, f.clone()))
+            })
+            .ok_or_else(|| format!("column '{name}' not found"))
+    };
+    match computed_argument_collation(&text, &resolve, schemas).and_then(|strength| strength.function()) {
+        Some(function) => crate::core::rql::order_by::SortTerm { token: format!("{function}({text})"), ..term },
+        None => term,
+    }
 }
 
 /// The least value of a group of `text`, whose key is that under `strength`.
@@ -7665,9 +7761,12 @@ fn build_aggregate_stage(
     fn join_order_key(
         text: &str,
         resolve: &dyn Fn(&str) -> Result<(usize, SchemaField), String>,
+        schemas: &[SmallVec<[SchemaField; 20]>],
         items: &mut Vec<JoinSelectItem>,
         expr_arguments: &mut Vec<String>,
     ) -> Result<(crate::core::rql::expr::Expr, Vec<SchemaField>), String> {
+        let keyed = grouping_key_text(text.trim(), computed_argument_collation(text, resolve, schemas));
+        let text: &str = &keyed;
         let f = match resolve(text.trim()) {
             Ok((rel, field)) => positional(rel, field, items),
             Err(e) if is_column_reference(text) => return Err(e),
@@ -7999,7 +8098,7 @@ fn build_aggregate_stage(
                 };
                 let (arg_text, second, order) = crate::core::rql::aggregate::split_call_arguments(inner)?;
                 let extras = crate::core::rql::aggregate::build_call(func, arg_text, second, order, distinct, &mut |key| {
-                    join_order_key(key, resolve, items, expr_arguments)
+                    join_order_key(key, resolve, schemas, items, expr_arguments)
                 })?;
 
                 let arg = if arg_text == "*" {
@@ -8096,7 +8195,7 @@ fn build_aggregate_stage(
                 return Err(format!("{}(DISTINCT *) is not valid", func_name.to_uppercase()));
             }
             let call = crate::core::rql::aggregate::build_call(func, arg_text, second, order, distinct, &mut |key| {
-                join_order_key(key, resolve, items, expr_arguments)
+                join_order_key(key, resolve, schemas, items, expr_arguments)
             })?;
 
             let arg = if arg_text == "*" {
@@ -8355,6 +8454,9 @@ fn build_aggregate_stage(
     {
         let strength_at = |arg: &Option<SchemaField>| -> Option<crate::core::rql::collation::Strength> {
             let item = items.get(arg.as_ref()?.write_order as usize)?;
+            if item.pending_expression {
+                return computed_argument_collation(&item.label, resolve, schemas);
+            }
             if !item.reads_column() {
                 return None;
             }
@@ -10967,6 +11069,16 @@ mod outer_join_reference {
                             let want = project_reference(&p, &joined);
                             let mut bytes = Vec::new();
                             project_serialized(&p, &joined, &mut bytes).expect("project");
+                            // And some at a time.
+                            let mut pieces = Pieces::of(&p, &joined).expect("pieces");
+                            let mut parts: Vec<u8> = Vec::new();
+                            loop {
+                                let size = parts.len() + 100;
+                                if !pieces.fill(&joined, &mut parts, size).expect("fill") {
+                                    break;
+                                }
+                            }
+                            assert!(parts == bytes);
                             let got = crate::core::row::row::vec_into_rows(&bytes).expect("rows");
                             assert_eq!(exact(&got), exact(&want), "round {}: {}", round, sql);
                             checked += 1;

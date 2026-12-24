@@ -28,7 +28,7 @@ pub(crate) fn for_each_row(database: &Database, sql: &str, at: usize) -> bool {
     let Some(verb) = verb_of(&toks, &level, main, own) else { return false };
     let between = |words: &[&str]| level.iter().take_while(before).any(|&i| i > verb && is(i, words));
     let pinned = || {
-        let query = spans[verb].start..spans[end - 1].end;
+        let query = spans[verb].start..spans[arm_end(&toks, &level, verb, end) - 1].end;
         !toks.iter().any(|t| is_kw(t, "WITH")) && one_by_key(database, &sql[query])
     };
     if is(verb, &["UPDATE", "DELETE"]) {
@@ -39,13 +39,73 @@ pub(crate) fn for_each_row(database: &Database, sql: &str, at: usize) -> bool {
         // Of several rows, the list of what is returned is asked for each.
         return returned && level.iter().take_while(|&&i| !is(i, &["RETURNING"])).any(|&i| i > verb && punct(i, ','));
     }
+    // What a set operation returns is of all its parts, not of the last.
+    if returned && level.iter().any(|&i| is(i, &SETS)) {
+        return true;
+    }
     let arm = level.iter().copied().find(|&i| i > verb && is(i, &SETS)).unwrap_or(end);
     let from = level.iter().copied().find(|&i| i > verb && i < arm && is(i, &["FROM"]) && !is(i - 1, &["DISTINCT"]));
     let Some(from) = from else { return false };
     if !returned && between(&["LIMIT", "OFFSET", "FETCH"]) {
         return false;
     }
+    // `SELECT f(1) FROM t LIMIT 1`: a list is worked out for the rows given,
+    // unless they are sorted by it. Not in a subquery, which may be run for
+    // each row of another.
+    const MORE: [&str; 8] = ["OFFSET", "DISTINCT", "GROUP", "HAVING", "UNION", "INTERSECT", "EXCEPT", "INSERT"];
+    let of_the_first = own < from
+        && level.first() == Some(&0)
+        && !sorted_by_item(&toks, &spans, sql, &level, verb, own, from)
+        && !level.iter().any(|&i| is(i, &MORE))
+        && level.iter().any(|&i| i > from && is(i, &["LIMIT"]) && whole_count(&toks, &spans, sql, i) == Some("1"));
+    if of_the_first {
+        return false;
+    }
     !of_one_row(&toks, &level, from, arm) && !pinned()
+}
+
+/// Whether the `ORDER BY` of the query whose `SELECT` is at `verb` may name the
+/// item of its list the call at `own` stands in: by its place, by its name or
+/// by a word of it.
+fn sorted_by_item(
+    toks: &[Tok<'_>],
+    spans: &[std::ops::Range<usize>],
+    sql: &str,
+    level: &[usize],
+    verb: usize,
+    own: usize,
+    from: usize,
+) -> bool {
+    let Some(order) = level.iter().copied().find(|&i| i > from && is_kw(&toks[i], "ORDER")) else { return false };
+    let comma = |i: &usize| toks[*i] == Tok::Punct(',');
+    let first = level.iter().copied().filter(|&i| i > verb && i < own).filter(comma).last().unwrap_or(verb) + 1;
+    let last = level.iter().copied().filter(|&i| i > own && i < from).find(comma).unwrap_or(from);
+    let word = |i: usize| sql[spans[i].clone()].trim_matches('"');
+    (order + 2..toks.len()).take_while(|&i| !is_kw(&toks[i], "LIMIT")).any(|i| match toks[i] {
+        Tok::Punct(_) => false,
+        Tok::Other => true,
+        _ => (first..last).any(|n| word(n).eq_ignore_ascii_case(word(i))),
+    })
+}
+
+/// The number after the `LIMIT` at `at`, where it is that alone.
+fn whole_count<'a>(toks: &[Tok<'_>], spans: &[std::ops::Range<usize>], sql: &'a str, at: usize) -> Option<&'a str> {
+    let ends = match toks.get(at + 2) {
+        None | Some(Tok::Punct(')' | ';')) => true,
+        Some(next) => ["OFFSET", "FOR", "ON", "RETURNING"].iter().any(|w| is_kw(next, w)),
+    };
+    (ends && toks.get(at + 1) == Some(&Tok::Other)).then(|| &sql[spans[at + 1].clone()])
+}
+
+/// Where the part of a query that begins at `verb` ends: before the next one
+/// of a set operation, and before the `ORDER BY` of all of them.
+fn arm_end(toks: &[Tok<'_>], level: &[usize], verb: usize, end: usize) -> usize {
+    let is = |i: usize, words: &[&str]| words.iter().any(|w| is_kw(&toks[i], w));
+    if !level.iter().any(|&i| is(i, &SETS)) {
+        return end;
+    }
+    const AFTER: [&str; 8] = ["UNION", "INTERSECT", "EXCEPT", "ORDER", "LIMIT", "OFFSET", "FETCH", "RETURNING"];
+    level.iter().copied().find(|&i| i > verb && is(i, &AFTER)).unwrap_or(end)
 }
 
 /// The innermost query around a call: its tokens but those in parentheses,
@@ -107,23 +167,135 @@ fn verb_of(toks: &[Tok<'_>], level: &[usize], main: usize, own: usize) -> Option
         .last()
 }
 
-/// A query that a key pins to one row, which may not be there: PostgreSQL
-/// then calls nothing for it.
-pub(crate) struct OneRow {
-    /// Reads whether the row is there.
-    pub(crate) asked: String,
-    /// The bytes of the query's condition.
-    pub(crate) condition: std::ops::Range<usize>,
+/// A query that may have no row to run a call for: PostgreSQL then calls
+/// nothing.
+pub(crate) struct ForNoRow {
+    /// Reads whether there is one; `None` where there is none by the text.
+    pub(crate) asked: Option<String>,
+    /// What makes the query find none, whatever is written meanwhile: texts
+    /// to put in at a byte of the statement.
+    pub(crate) edits: Vec<(usize, String)>,
 }
 
-/// The one row the call at byte `at` of `sql` is run for, where the query
-/// around it gives none without it; `calls` are the statement's calls, which
-/// are not run to ask.
-pub(crate) fn one_row(database: &Arc<Database>, sql: &str, at: usize, calls: &[std::ops::Range<usize>]) -> Option<OneRow> {
+/// How to tell whether there is a row to run the call at byte `at` of `sql`
+/// for; `calls` are the statement's calls, which are not run to ask. `None`
+/// where this cannot tell, or where there always is one.
+pub(crate) fn for_no_row(
+    database: &Arc<Database>,
+    sql: &str,
+    at: usize,
+    calls: &[std::ops::Range<usize>],
+    volatile: bool,
+) -> Option<ForNoRow> {
+    if beside_the_rows(sql, at) {
+        return None;
+    }
+    let listed = if volatile { rows_of_list(database, sql, at, calls) } else { None };
+    listed.or_else(|| one_row(database, sql, at, calls))
+}
+
+/// Whether the call at byte `at` is run whatever the part of the query before
+/// it gives: in a `LIMIT`, or in the `RETURNING` of a set operation.
+fn beside_the_rows(sql: &str, at: usize) -> bool {
+    let (toks, spans) = tokens_spanned(sql);
+    let Level { level, own, .. } = level_around(&toks, &spans, at);
+    let before = |words: &[&str]| level.iter().any(|&i| i < own && words.iter().any(|w| is_kw(&toks[i], w)));
+    match before(&["RETURNING"]) {
+        true => before(&SETS),
+        false => before(&["LIMIT", "OFFSET", "FETCH"]),
+    }
+}
+
+/// [`for_no_row`] of a call in the list of a `SELECT` that no other query is
+/// around, a set operation's among them, whose `FROM` and `WHERE` call
+/// nothing: they are asked for a row alone.
+fn rows_of_list(database: &Arc<Database>, sql: &str, at: usize, calls: &[std::ops::Range<usize>]) -> Option<ForNoRow> {
+    let (toks, spans) = tokens_spanned(sql);
+    let is = |i: usize, words: &[&str]| toks.get(i).is_some_and(|t| words.iter().any(|w| is_kw(t, w)));
+    let Level { level, own, end } = level_around(&toks, &spans, at);
+    let main = level.iter().copied().find(|&i| is(i, &["SELECT", "VALUES", "INSERT", "UPDATE", "DELETE", "MERGE"]))?;
+    let verb = verb_of(&toks, &level, main, own).filter(|&v| is(v, &["SELECT"]))?;
+    // Only parentheses that group the parts of a set operation stand around.
+    let mut open: Vec<usize> = Vec::new();
+    for i in 0..verb {
+        match toks[i] {
+            Tok::Punct('(') => open.push(i),
+            Tok::Punct(')') => {
+                open.pop();
+            }
+            _ => {}
+        }
+    }
+    let groups = |i: &usize| {
+        let Some(before) = i.checked_sub(1) else { return true };
+        toks[before] == Tok::Punct('(')
+            || is(before, &SETS)
+            || is(before, &["ALL", "DISTINCT"]) && before > 0 && is(before - 1, &SETS)
+    };
+    if !open.iter().all(groups) {
+        return None;
+    }
+    // What a `WITH` before it defines is defined for the question too.
+    let with = match is(0, &["WITH"]) {
+        false => "",
+        true if open.is_empty() => {
+            let with = &sql[..spans[main].start];
+            let writes = (0..main).any(|i| is(i, &["INSERT", "UPDATE", "DELETE", "MERGE"]));
+            if writes || !super::functions::called_routines(database, with).is_empty() || super::replicated_values::calls_volatile(with) {
+                return None;
+            }
+            with
+        }
+        true => return None,
+    };
+    if level.iter().any(|&i| i > verb && is(i, &["LIMIT"]) && whole_count(&toks, &spans, sql, i) == Some("0")) {
+        return Some(ForNoRow { asked: None, edits: Vec::new() });
+    }
+    let arm = arm_end(&toks, &level, verb, end);
+    let own_words = || level.iter().copied().filter(|&i| i > verb && i < arm);
+    // An aggregate gives a row over none, and so does a group of everything.
+    let everything = match own_words().find(|&i| is(i, &["GROUP"])) {
+        Some(group) => {
+            (group..arm).any(|i| is(i, &["GROUPING", "ROLLUP", "CUBE"]) || toks[i] == Tok::Punct('(') && toks.get(i + 1) == Some(&Tok::Punct(')')))
+        }
+        None => {
+            own_words().any(|i| is(i, &["HAVING"]))
+                || super::distinct_on::may_call_an_aggregate(&sql[spans[verb].start..spans[arm - 1].end])
+        }
+    };
+    if everything {
+        return None;
+    }
+    let from = own_words().find(|&i| is(i, &["FROM"]) && !is(i - 1, &["DISTINCT"]));
+    let within = own_words().find(|&i| i > from.unwrap_or(verb) && is(i, &["WHERE"]));
+    let after = from.or(within)?;
+    let ends = |i: usize| {
+        is(i, &["GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "RETURNING"]) || is(i, &["ON"]) && is(i + 1, &["CONFLICT"])
+    };
+    let last = own_words().find(|&i| i > after && ends(i)).unwrap_or(arm);
+    let read = spans[after].start..spans[last - 1].end;
+    let text = &sql[read.clone()];
+    if calls.iter().any(|c| c.start < read.end && read.start < c.end)
+        || !super::functions::called_routines(database, text).is_empty()
+        || super::replicated_values::calls_volatile(text)
+    {
+        return None;
+    }
+    let edits = match within {
+        Some(within) => vec![(spans[within].end, " (".to_string()), (read.end, "\n) AND FALSE ".to_string())],
+        None => vec![(read.end, " WHERE FALSE ".to_string())],
+    };
+    Some(ForNoRow { asked: Some(format!("{with}SELECT 1 {text}\nLIMIT 1")), edits })
+}
+
+/// [`for_no_row`] of a query that a key pins to one row, which may not be
+/// there.
+fn one_row(database: &Arc<Database>, sql: &str, at: usize, calls: &[std::ops::Range<usize>]) -> Option<ForNoRow> {
     let (toks, spans) = tokens_spanned(sql);
     let Level { level, own, end } = level_around(&toks, &spans, at);
     let main = level.iter().copied().find(|&i| ["SELECT", "INSERT", "UPDATE", "DELETE"].iter().any(|w| is_kw(&toks[i], w)))?;
     let verb = verb_of(&toks, &level, main, own)?;
+    let end = arm_end(&toks, &level, verb, end);
     // (`ON CONFLICT` is no end of a condition to `single_relation`.)
     if toks.iter().any(|t| is_kw(t, "WITH")) || toks[verb..end].iter().any(|t| ["ON", "HAVING"].iter().any(|w| is_kw(t, w))) {
         return None;
@@ -131,7 +303,7 @@ pub(crate) fn one_row(database: &Arc<Database>, sql: &str, at: usize, calls: &[s
     let start = spans[verb].start;
     let query = &sql[start..spans[end - 1].end];
     // An aggregate without a GROUP BY gives a row over none.
-    if super::distinct_on::calls_an_aggregate(query) || !one_by_key(database, query) {
+    if super::distinct_on::may_call_an_aggregate(query) || !one_by_key(database, query) {
         return None;
     }
     let one = single_relation(query)?;
@@ -157,7 +329,9 @@ pub(crate) fn one_row(database: &Arc<Database>, sql: &str, at: usize, calls: &[s
     };
     let alias = one.alias.as_deref().map(|alias| format!(" AS {alias}")).unwrap_or_default();
     let asked = format!("SELECT 1 FROM {}{alias} WHERE {asked_for}\n", &query[one.name_span.clone()]);
-    Some(OneRow { asked, condition })
+    // (On a line of its own: a comment may end the condition.)
+    let edits = vec![(condition.start, " (".to_string()), (condition.end, "\n) AND FALSE ".to_string())];
+    Some(ForNoRow { asked: Some(asked), edits })
 }
 
 /// Whether the `FROM` at `from` reads one query without a `FROM` of its own,

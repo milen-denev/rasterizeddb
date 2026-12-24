@@ -355,7 +355,7 @@ fn aggregate_order_key(
     text: &str,
     schema: &SmallVec<[SchemaField; 20]>,
 ) -> Result<(crate::core::rql::expr::Expr, Vec<SchemaField>), String> {
-    let parsed = crate::core::rql::expr::parse(text, schema)?;
+    let parsed = crate::core::rql::collated::sorted_by(crate::core::rql::expr::parse(text, schema)?, schema);
     let reads = expr_reads(&parsed, schema);
     Ok((parsed, reads))
 }
@@ -3088,7 +3088,7 @@ fn parse_select_query(
             let Some(position) = order_outputs.get(k).copied().flatten() else { continue };
             match &select_items[position] {
                 SelectItem::Column { field, .. } => term.token = format!("\"{}\"", field.name),
-                SelectItem::RowExpr { expr, .. } => output_exprs[k] = Some(expr.clone()),
+                SelectItem::RowExpr { expr, .. } => output_exprs[k] = Some(crate::core::rql::collated::sorted_by(expr.clone(), schema)),
                 SelectItem::Window { .. } => output_windows[k] = Some(position),
                 _ => {}
             }
@@ -3101,17 +3101,18 @@ fn parse_select_query(
     let order_terms =
         crate::core::rql::collation::plan_single(columns_part, schema, order_terms, &group_by, is_grouped, distinct)?;
     // A collation's key term goes in before the term it sorts (each term
-    // kept, in order): what each original term reads moves with it, and
-    // a key term reads its column. Indexed by the old positions, a key
+    // kept): what each original term reads moves with it, and a key term
+    // reads its column. Indexed by the old positions, a key
     // term took the next term's output, and the last ran past the end.
     if order_terms.len() != original.len() {
         let (mut exprs, mut windows) = (Vec::with_capacity(order_terms.len()), Vec::with_capacity(order_terms.len()));
-        let mut at = 0;
+        // (A column's own term comes after all the others.)
+        let mut left: Vec<usize> = (0..original.len()).collect();
         for term in &order_terms {
-            if original.get(at) == Some(&term.token) {
+            if let Some(k) = left.iter().position(|at| original[*at] == term.token) {
+                let at = left.remove(k);
                 exprs.push(output_exprs[at].take());
                 windows.push(output_windows[at]);
-                at += 1;
             } else {
                 exprs.push(None);
                 windows.push(None);

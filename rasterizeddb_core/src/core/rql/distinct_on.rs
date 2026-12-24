@@ -312,7 +312,7 @@ pub(super) fn has_word(text: &str, word: &str) -> bool {
     word_positions(text, word).next().is_some()
 }
 
-fn word_positions<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 'a {
+pub(super) fn word_positions<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 'a {
     let bytes = text.as_bytes();
     let mut quote: Option<u8> = None;
     let mut i = 0usize;
@@ -357,6 +357,30 @@ pub(crate) const AGGREGATES: &[&str] = &[
 pub(crate) fn calls_an_aggregate(text: &str) -> bool {
     AGGREGATES.iter().any(|name| {
         word_positions(text, name).any(|at| text[at + name.len()..].trim_start().starts_with('('))
+    })
+}
+
+/// [`calls_an_aggregate`], or a call of one of those it does not name, which
+/// other passes read (`corr`, `regr_slope`, `json_arrayagg`, `median`): for
+/// who must know that no call in `text` folds rows.
+pub(crate) fn may_call_an_aggregate(text: &str) -> bool {
+    use super::lock_set::{Tok, tokens_spanned};
+    const OTHERS: [&str; 12] = [
+        "corr", "median", "first", "last", "count_if", "arg_min", "arg_max", "min_by", "max_by", "histogram", "grouping", "product",
+    ];
+    if calls_an_aggregate(text) {
+        return true;
+    }
+    let toks = tokens_spanned(text).0;
+    toks.iter().zip(toks.iter().skip(1)).any(|(name, next)| match name {
+        Tok::Word { text, .. } if *next == Tok::Punct('(') => {
+            let name = text.to_ascii_lowercase();
+            OTHERS.contains(&name.as_str())
+                || name.ends_with("agg")
+                || name.contains("_agg_")
+                || ["regr_", "covar_", "quantile", "approx_"].iter().any(|of| name.starts_with(of))
+        }
+        _ => false,
     })
 }
 

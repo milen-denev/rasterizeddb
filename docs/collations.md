@@ -85,8 +85,9 @@ table with one, a foreign key whose action would write the child's key
 type that is not text, and giving an existing column one by `ALTER TABLE`.
 A regular expression or `SIMILAR TO` over one is refused as PostgreSQL
 refuses it. Comparing columns of two different nondeterministic
-collations, or one with a column compared by its bytes in a join key, is
-`42P22`.
+collations is `42P22`. A join of such a column with one compared by its bytes
+is under the collation, in `ON`, `USING` and `NATURAL`, over tables, derived
+tables and `WITH` items.
 
 Text made from such a column and compared in a `WHERE` or a join
 condition keeps the column's collation, as PostgreSQL carries it through:
@@ -104,6 +105,18 @@ what they look for without case too (`replace(name, 'BOB', 'x')`), as
 PostgreSQL 18 does. `starts_with` and the `regexp_…` functions over such a
 column are refused, as there (`0A000`). In a MySQL or SQL Server session
 these functions compare by the bytes.
+
+## A collation a statement gives
+
+`x COLLATE rdb_ci` gives any text the collation, since 1.2.10: in a
+comparison, `ORDER BY`, `GROUP BY` and `PARTITION BY`, in a call
+(`strpos(t COLLATE rdb_ci, 'a')`), in `min`, `max`, `count(DISTINCT …)` and
+the other aggregates, and as a column of a derived table, a `WITH` item, a
+view, a branch of a `UNION` or a `CREATE TABLE AS`, which then keeps it.
+
+Refused (`0A000`): in the list of a `SELECT DISTINCT` or of a query grouped by
+something else, in an item its own query sorts by, in `min` or `max` as a
+window function, and `x COLLATE rdb_ci` beside a comparison this cannot find.
 
 ## How it works
 

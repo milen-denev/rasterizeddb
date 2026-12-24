@@ -9,7 +9,9 @@
 //!
 //! Only the statement's own read may do that: one that runs for it (a
 //! subquery, a trigger, a function's body) has its rows used, not sent, and
-//! must fail whole ([`apart`]).
+//! must fail whole ([`apart`]). But where the statement gives one row for
+//! each row of a `WITH` item or a derived table, the rows before one that
+//! fails in there are its rows before the error too ([`stored`]).
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +22,73 @@ struct Watch {
     error: Mutex<Option<String>>,
     /// The scan under way gives the rows before one that fails ([`scans`]).
     scans: AtomicBool,
+    /// The error the rows of a relation the statement reads end at: met once
+    /// those before it are read, after any `error` at one of them.
+    after: Mutex<Option<String>>,
+    /// The text of the watched statement, until the pass that builds its
+    /// relations has it ([`own`]).
+    own: Mutex<Option<String>>,
+    /// The next read whose rows are held is this watch's ([`own_rows`]).
+    rows: AtomicBool,
+}
+
+impl Watch {
+    fn late(&self) -> Option<String> {
+        let take = |of: &Mutex<Option<String>>| of.lock().unwrap_or_else(PoisonError::into_inner).take();
+        take(&self.error).or_else(|| take(&self.after))
+    }
+}
+
+/// The watch in scope.
+fn watch() -> Option<Kept> {
+    KEPT.try_with(Clone::clone).ok().flatten()
+}
+
+/// Names the watched statement by the text the next pass over it is given: a
+/// pass over another one, run on the way, is not told that it is watched.
+pub(crate) fn own(sql: &str) {
+    if let Some(watch) = watch() {
+        *watch.own.lock().unwrap_or_else(PoisonError::into_inner) = Some(sql.to_string());
+    }
+}
+
+/// Whether `sql` was named by [`own`]; once.
+pub(crate) fn take_own(sql: &str) -> bool {
+    watch().is_some_and(|watch| {
+        let mut own = watch.own.lock().unwrap_or_else(PoisonError::into_inner);
+        own.take_if(|named| named == sql).is_some()
+    })
+}
+
+/// Says that the next read whose rows are held (`row_pieces::FiledRows`) may
+/// end at a row that fails.
+pub(crate) fn own_rows() {
+    if let Some(watch) = watch() {
+        watch.rows.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Whether the read about to run is the one [`own_rows`] meant.
+pub(crate) fn take_own_rows() -> bool {
+    watch().is_some_and(|watch| watch.rows.swap(false, Ordering::Relaxed))
+}
+
+/// Runs `fut`, which stores the rows of `sql` for the watched statement to
+/// give one by one: an error they end at is that statement's, after them.
+pub(crate) async fn stored<T, F>(sql: &str, fut: F) -> Result<T, String>
+where
+    F: Future<Output = Result<T, String>>,
+{
+    let kept: Kept = Arc::default();
+    *kept.own.lock().unwrap_or_else(PoisonError::into_inner) = Some(sql.to_string());
+    let out = KEPT.scope(Some(kept.clone()), fut).await;
+    if out.is_ok()
+        && let Some(error) = kept.late()
+        && let Some(outer) = watch()
+    {
+        *outer.after.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+    }
+    out
 }
 
 type Kept = Arc<Watch>;
@@ -41,7 +110,7 @@ pub(crate) fn in_turn<F: Future>(fut: F) -> impl Future<Output = F::Output> {
 pub(crate) async fn watching<F: Future>(fut: F) -> (F::Output, Option<String>) {
     let kept: Kept = Arc::default();
     let out = KEPT.scope(Some(kept.clone()), fut).await;
-    let late = kept.error.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let late = kept.late();
     (out, late)
 }
 
@@ -107,6 +176,34 @@ pub(crate) fn scans() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first error by the order of the rows is the statement's: its own at
+    /// a row that was stored, then that of the row after those.
+    #[tokio::test]
+    async fn an_error_of_stored_rows_comes_after_them() {
+        let store = |at_a_row: bool| async move {
+            own("SELECT q FROM s");
+            assert!(!take_own("SELECT 1"));
+            assert!(take_own("SELECT q FROM s") && !take_own("SELECT q FROM s"));
+            let rows = stored("SELECT 10 / v FROM t", async {
+                assert!(take_own("SELECT 10 / v FROM t") && !take_own_rows());
+                own_rows();
+                assert!(take_own_rows() && !take_own_rows());
+                assert!(keep("division by zero"));
+                Ok::<i32, String>(2)
+            })
+            .await;
+            assert_eq!(rows, Ok(2));
+            assert!(!met());
+            if at_a_row {
+                assert!(keep("integer out of range"));
+            }
+        };
+        assert_eq!(watching(store(false)).await.1.as_deref(), Some("division by zero"));
+        assert_eq!(watching(store(true)).await.1.as_deref(), Some("integer out of range"));
+        let failed = watching(stored("SELECT 1", async { Err::<i32, String>("no".to_string()) })).await;
+        assert_eq!(failed, (Err("no".to_string()), None));
+    }
 
     #[tokio::test]
     async fn only_the_watched_statements_own_error_is_kept() {

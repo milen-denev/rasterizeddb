@@ -70,8 +70,8 @@ pub(crate) struct FiledRows {
 
 impl FiledRows {
     /// Runs `read`, the read of the statement `text`: its answer, and the
-    /// rows it handed over before it. A read that sorts, groups or limits
-    /// hands none over, nor does a small one.
+    /// rows it handed over before it. A read of one table that sorts or
+    /// limits hands none over, nor does one that groups or a small one.
     pub(crate) async fn of<F>(database: &rclite::Arc<crate::core::database::Database>, text: String, read: F) -> (Vec<u8>, Option<FiledRows>)
     where
         F: std::future::Future<Output = Vec<u8>>,
@@ -93,9 +93,14 @@ impl FiledRows {
             }
         }));
         rows.wait_no_more();
-        // (Its rows are used, not sent: a read that fails gives none.)
+        // (Its rows are used, not sent: a read that fails gives none, but
+        // where they are the statement's own.)
+        let own = crate::core::row::late_error::take_own_rows();
         let read = async { rows.settle(read.await) };
-        let answer = rows.clone().over(crate::core::row::late_error::apart(read)).await;
+        let answer = match own {
+            true => rows.clone().over(read).await,
+            false => rows.clone().over(crate::core::row::late_error::apart(read)).await,
+        };
         let count = count.load(Ordering::Relaxed);
         (answer, (count > 0).then(|| FiledRows { rest, count, next: 0, chunk: Vec::new(), at: 0 }))
     }
