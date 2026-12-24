@@ -1207,6 +1207,44 @@ pub(crate) fn cte_at(items: &[CteItem], name: &str, at: usize) -> Option<usize> 
         .map(|(i, _)| i)
 }
 
+/// `sql` without the locking clauses that lock nothing: those, naming no
+/// relation, of a query that reads `WITH` items alone. PostgreSQL passes over
+/// such an item, whose rows are no table's. `None` when there is none.
+pub(crate) fn without_idle_locks(sql: &str) -> Option<String> {
+    use crate::core::sql_scan::contains_ignore_ascii_case;
+    if !contains_ignore_ascii_case(sql, b"WITH") || !contains_ignore_ascii_case(sql, b"FOR") {
+        return None;
+    }
+    let (toks, spans) = tokens_spanned(sql);
+    let items = cte_items(&toks);
+    if items.is_empty() {
+        return None;
+    }
+    let is = |i: usize, words: &[&str]| toks.get(i).is_some_and(|t| words.iter().any(|w| is_kw(t, w)));
+    let found = scan(&toks);
+    let mut out = sql.to_string();
+    for at in (0..toks.len()).rev().filter(|&at| is(at, &["FOR"]) && is(at + 1, &["UPDATE", "SHARE", "NO", "KEY"])) {
+        let mut end = at + 1;
+        while is(end, &["UPDATE", "SHARE", "NO", "KEY", "NOWAIT", "SKIP", "LOCKED"]) {
+            end += 1;
+        }
+        let query = query_around(&toks, at);
+        let own = |words: &[&str]| find_at_depth(&toks, query.start..at, |i| is(i, words));
+        let Some(from) = own(&["FROM"]) else { continue };
+        if is(end, &["OF"]) || own(&["UNION", "INTERSECT", "EXCEPT"]).is_some() || is(from - 1, &["DISTINCT"]) {
+            continue;
+        }
+        let list = from + 1..own(&["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"]).unwrap_or(at);
+        let mut read = found.iter().filter(|f| list.contains(&f.start)).peekable();
+        let of_items = read.peek().is_some() && read.all(|f| !f.function && f.next == f.start + 1 && cte_at(&items, &f.name, f.start).is_some());
+        // (What stands in parentheses there may be a derived table.)
+        if of_items && !toks[list].contains(&Tok::Punct('(')) {
+            out.replace_range(spans[at].start..spans[end - 1].end, "");
+        }
+    }
+    (out.len() != sql.len()).then_some(out)
+}
+
 /// What keeps `sql` from being one whole piece of text, in PostgreSQL's
 /// words: a parenthesis or bracket that closes nothing or stays open, a
 /// string, quoted name or comment left open. Text put inside other text must
@@ -1635,6 +1673,20 @@ fn is_create_table_as(toks: &[Tok<'_>]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_locking_clause_over_with_items_alone_locks_nothing() {
+        for (sql, left) in [
+            ("with q as (select 1 as id) select * from q for update", Some("with q as (select 1 as id) select * from q ")),
+            ("with q as (select id from a for share) select * from q x order by id for update skip locked", Some("with q as (select id from a for share) select * from q x order by id ")),
+            ("with q as (select 1 as id) select * from q, a for update", None),
+            ("with q as (select 1 as id) select * from q join (select id from a) d on true for update", None),
+            ("with q as (select 1 as id) select * from s.q for update", None),
+            ("with q as (select id from q) select id from a for update", None),
+        ] {
+            assert_eq!(without_idle_locks(sql).as_deref(), left, "{sql}");
+        }
+    }
 
     /// Each as PostgreSQL 18 asks UPDATE for it (a `WITH` item's name is told
     /// too, which is no table's).

@@ -4386,7 +4386,8 @@ pub fn plain_branch_parentheses(sql: &str) -> std::borrow::Cow<'_, str> {
         // What follows a branch's parenthesis is the whole's `ORDER BY` or
         // `LIMIT` (after the last branch) or nothing.
         let after = text[close + 1..end].trim();
-        if !after.is_empty() && !OWN_TAIL.iter().any(|kw| starts_with_keyword(after, kw)) {
+        let locks = is_locking_clause(after);
+        if !after.is_empty() && !locks && !OWN_TAIL[..4].iter().any(|kw| starts_with_keyword(after, kw)) {
             continue;
         }
         // Parentheses in parentheses group what the inner ones do, and the
@@ -4402,8 +4403,9 @@ pub fn plain_branch_parentheses(sql: &str) -> std::borrow::Cow<'_, str> {
         }
         let set_operation = operator(inner, 0).is_some();
         let own_tail = OWN_TAIL.iter().any(|kw| find_keyword(inner, kw, 0).is_some());
-        let replacement = if alone && (after.is_empty() || !own_tail) {
-            // The whole query: the same without them.
+        let replacement = if alone && (after.is_empty() || !own_tail || locks) {
+            // The whole query: the same without them. (A locking clause after
+            // them stands behind its own ORDER BY and LIMIT.)
             inner.to_string()
         } else if alone || own_tail {
             continue;
@@ -4425,6 +4427,66 @@ pub fn plain_branch_parentheses(sql: &str) -> std::borrow::Cow<'_, str> {
     }
     out.push_str(&text[copied..]);
     Cow::Owned(out)
+}
+
+/// Whether `text` begins with a locking clause: `FOR UPDATE`, `FOR NO KEY
+/// UPDATE`, `FOR SHARE` or `FOR KEY SHARE`, not the `FOR 2` of a `substring`.
+fn is_locking_clause(text: &str) -> bool {
+    starts_with_keyword(text, "FOR") && {
+        let next = text["FOR".len()..].trim_start();
+        ["UPDATE", "SHARE", "NO", "KEY"].iter().any(|kw| starts_with_keyword(next, kw))
+    }
+}
+
+/// `sql` with each locking clause that stands outside the parentheses of the
+/// query it locks written in that query: `((SELECT …) FOR UPDATE)` and
+/// `(SELECT … LIMIT 1) FOR UPDATE`, which are one query to PostgreSQL. What
+/// takes the locks, and what holds the rows to policies, looks for the clause
+/// in the query that reads the table. `None` when there is none.
+pub fn locks_inside(sql: &str) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    let words = |words: &[&str]| words.iter().any(|w| contains_ignore_ascii_case(sql, w.as_bytes()));
+    if !sql.contains('(') || !words(&["FOR"]) || !words(&["UPDATE", "SHARE"]) {
+        return None;
+    }
+    // `group`, what a pair of parentheses holds or the whole statement, when
+    // it is a query in parentheses and a locking clause.
+    let inside = |group: &str| -> Option<String> {
+        let head = group.trim_start();
+        let close = head.starts_with('(').then(|| matching_close(head, 0)).flatten()?;
+        let after = &head[close + 1..];
+        let mut from = 0;
+        while let Some(at) = find_keyword(after, "FOR", from) {
+            if is_locking_clause(&after[at..]) {
+                return match plain_branch_parentheses(group) {
+                    Cow::Owned(plain) if starts_with_keyword(&plain, "SELECT") => Some(plain),
+                    _ => None,
+                };
+            }
+            from = at + "FOR".len();
+        }
+        None
+    };
+    let mut out = inside(sql);
+    let mut i = 0usize;
+    loop {
+        let text = out.as_deref().unwrap_or(sql);
+        let bytes = text.as_bytes();
+        if i >= bytes.len() {
+            return out;
+        }
+        if bytes[i] != b'(' {
+            i = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)).map_or(i + 1, |end| end.max(i + 1));
+            continue;
+        }
+        if text[i + 1..].trim_start().starts_with('(')
+            && let Some(close) = matching_close(text, i)
+            && let Some(plain) = inside(&text[i + 1..close])
+        {
+            out = Some(format!("{}{plain}{}", &text[..=i], &text[close..]));
+        }
+        i += 1;
+    }
 }
 
 /// `text` without the parentheses around the whole of it, however many:
@@ -9392,6 +9454,28 @@ mod branch_parentheses_tests {
         assert_eq!(plain("(SELECT a FROM t ORDER BY a LIMIT 1)"), "SELECT a FROM t ORDER BY a LIMIT 1");
         assert_eq!(plain("(SELECT a FROM t) ORDER BY a LIMIT 1"), "SELECT a FROM t ORDER BY a LIMIT 1");
         assert_eq!(plain("(SELECT 1 UNION SELECT 2) ORDER BY 1"), "SELECT 1 UNION SELECT 2 ORDER BY 1");
+        assert_eq!(plain("((SELECT a FROM t ORDER BY a LIMIT 1)) FOR UPDATE"), "SELECT a FROM t ORDER BY a LIMIT 1 FOR UPDATE");
+    }
+
+    #[test]
+    fn a_locking_clause_outside_parentheses_goes_into_them() {
+        for (sql, inside) in [
+            ("(SELECT a FROM t LIMIT 1) FOR SHARE", "SELECT a FROM t LIMIT 1 FOR SHARE"),
+            ("((SELECT a FROM t) FOR UPDATE)", "(SELECT a FROM t FOR UPDATE)"),
+            ("WITH q AS ((SELECT a FROM t) FOR UPDATE) SELECT * FROM q", "WITH q AS (SELECT a FROM t FOR UPDATE) SELECT * FROM q"),
+            ("SELECT * FROM (((SELECT a FROM t)) ORDER BY a FOR NO KEY UPDATE) q", "SELECT * FROM (SELECT a FROM t ORDER BY a FOR NO KEY UPDATE) q"),
+        ] {
+            assert_eq!(locks_inside(sql).as_deref(), Some(inside), "{sql}");
+        }
+        for sql in [
+            "SELECT a FROM t WHERE (a = 1) FOR UPDATE",
+            "SELECT * FROM (SELECT a FROM t) q FOR UPDATE",
+            "SELECT substring((SELECT share FROM t) FOR 2)",
+            "SELECT '((SELECT 1) FOR UPDATE)'",
+            "INSERT INTO c (SELECT a FROM t) FOR UPDATE",
+        ] {
+            assert_eq!(locks_inside(sql), None, "{sql}");
+        }
     }
 
     #[test]

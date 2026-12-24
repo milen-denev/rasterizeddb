@@ -14723,6 +14723,11 @@ where
         crate::core::rql::prepared::note_rewritten();
     }
     let stmt = items_apart.as_deref().unwrap_or(stmt);
+    // `((SELECT …) FOR UPDATE)`, as the clause of the query in them.
+    let locks_inside = crate::core::sql_scan::locks_inside(stmt);
+    let stmt = locks_inside.as_deref().unwrap_or(stmt);
+    let idle_locks = crate::core::rql::lock_set::without_idle_locks(stmt);
+    let stmt = idle_locks.as_deref().unwrap_or(stmt);
 
     // A statement held to privileges, policies or a view's query locks what
     // it names before it reads any of them.

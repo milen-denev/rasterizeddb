@@ -132,3 +132,36 @@ async fn a_with_item_may_have_the_name_of_a_table_the_role_may_not_read() {
         assert!(e.contains("42501"), "{sql}: {e}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_locking_clause_outside_the_parentheses_holds_the_rows_to_the_update_policies() {
+    let (db, mut s) = with_roles().await;
+    for table in ["l1 (id INT PRIMARY KEY, v INT)", "l2 (id INT, v INT)"] {
+        let name = &table[..2];
+        all(
+            &db,
+            &mut s,
+            &[
+                &format!("CREATE TABLE {table}"),
+                &format!("INSERT INTO {name} VALUES (1, 1), (2, 2), (3, 3)"),
+                &format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY"),
+                &format!("CREATE POLICY s ON {name} FOR SELECT USING (true)"),
+                &format!("CREATE POLICY u ON {name} FOR UPDATE USING (id < 3)"),
+                &format!("GRANT ALL ON {name} TO ra"),
+            ],
+        )
+        .await;
+    }
+    act_as(&mut s, Some("ra"));
+    for (sql, answer) in [
+        ("((SELECT id FROM l1) FOR UPDATE)", vec!["1", "2"]),
+        ("((SELECT id FROM l1 ORDER BY id)) FOR UPDATE", vec!["1", "2"]),
+        ("(SELECT id FROM l1 ORDER BY id DESC LIMIT 1) FOR UPDATE", vec!["2"]),
+        ("WITH q AS ((SELECT * FROM l1) FOR UPDATE) SELECT id FROM q ORDER BY id", vec!["1", "2"]),
+        ("SELECT id FROM ((SELECT * FROM l1) FOR UPDATE) q ORDER BY id", vec!["1", "2"]),
+        ("(SELECT id FROM l2) FOR UPDATE", vec!["1", "2"]),
+        ("WITH q AS (SELECT id FROM l1) SELECT id FROM q ORDER BY id FOR UPDATE", vec!["1", "2", "3"]),
+    ] {
+        assert_eq!(column(&db, &mut s, sql).await, answer, "{sql}");
+    }
+}
