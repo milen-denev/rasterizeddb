@@ -839,12 +839,15 @@ or function that returns rows.
   `pg_relation_is_updatable` and `pg_column_is_updatable` tell what can be
   written.
 
-Refused (0A000) where PostgreSQL does it: in a `WITH`, or beside another write
-of the same statement, a write that a view's triggers do, and one through a view
-with a check option or to a table with row-level security when the statement
-writes a partitioned table; and a
-`MERGE` into a view when the table has both triggers and policies for the
-view's owner, and one of them leaves a row unwritten. (`WHERE CURRENT OF` on a
+A write that a view's triggers do may be a part of a `WITH`, beside parts that
+read or write other tables and views.
+
+Refused (0A000) where PostgreSQL does it: such a `WITH` when a part writes a
+partitioned table, two parts change rows of one table, a part has a `WITH` that
+writes of its own, or one locks rows (`FOR UPDATE`); and a write through a view
+with a check option or to a table with row-level security, in a `WITH` or beside
+another write of the same statement, when the statement writes a partitioned
+table. (`WHERE CURRENT OF` on a
 view is refused by PostgreSQL as well.) A violated check option is told without the row's values. In an
 `INSTEAD OF` trigger `NEW` is fitted to the length and the precision that the
 view's column has from the table; one that only a cast in the view's query gives

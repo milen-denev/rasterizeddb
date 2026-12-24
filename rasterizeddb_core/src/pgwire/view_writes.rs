@@ -10,6 +10,7 @@
 //! table goes with it as [`Through`].
 
 use super::*;
+use crate::core::rql::cte::CteDef;
 use crate::core::rql::lock_set::relation_references;
 use crate::core::rql::policies::{self, RowChecks};
 use crate::core::rql::view_marks::{Marks, Who};
@@ -103,6 +104,9 @@ pub(super) struct Rewritten {
     pub through: Option<StdArc<Through>>,
     /// The view `text` writes still, whose `INSTEAD OF` triggers do it.
     pub instead: Option<(Verb, String)>,
+    /// `text`, a `WITH`, as its definitions and the statement after them,
+    /// where one of these parts is a write that such triggers do.
+    pub parts: Option<(Vec<CteDef>, String)>,
 }
 
 /// Whether `stmt` may write a view: all that a statement which writes none
@@ -229,6 +233,23 @@ pub(super) async fn done_instead(database: &Arc<Database>, view: &str, tx: Optio
     }
     let all = triggers::load(database, Some(view), tx).await?;
     Ok(all.into_iter().filter(|t| t.timing == Timing::Instead).flat_map(|t| t.events).collect())
+}
+
+/// The view whose triggers do the write `text`, a statement or a part of a
+/// `WITH`: the one it names, or one under it that this one is written through
+/// to. `None` for a write that comes to a table.
+pub(super) async fn written_instead(database: &Arc<Database>, text: &str, tx: Option<TxId>) -> Result<Option<String>, Refusal> {
+    let Some(mut name) = written_view(database, text) else { return Ok(None) };
+    let Some((verb, _)) = view_targets::written_at(text, &name) else { return Ok(None) };
+    for _ in 0..DEEPEST {
+        let Some(view) = views::lookup(database, &name, tx).await.map_err(|e| ("XX000", e))? else { return Ok(None) };
+        if done_instead(database, &name, tx).await.map_err(|e| ("XX000", e))?.contains(&event_of(verb)) {
+            return Ok(Some(name));
+        }
+        let Ok((target, _)) = target(database, &view, None, tx).await? else { return Ok(None) };
+        name = target.relation;
+    }
+    Ok(None)
 }
 
 /// The view `text` writes, and what it is written through to; `None` when it
@@ -459,6 +480,12 @@ async fn through_views(
     }
     if let Some((_, view)) = &instead {
         if several || inside {
+            // (Not a write in a WITH of such a WITH's part: `view_parts`.)
+            if !trigger_exec::is_a_part()
+                && let Some(parts) = trigger_exec::written_with(crate::core::sql_scan::after_leading_comments(stmt).trim_start())
+            {
+                return Ok(Some(Rewritten { text: stmt.to_string(), through: None, instead: None, parts: Some(parts) }));
+            }
             let message = format!(
                 "a write of view \"{view}\", which its INSTEAD OF triggers do, is supported as the statement itself, not in a WITH or beside another write"
             );
@@ -530,7 +557,7 @@ async fn through_views(
         through.parts.push(held);
     }
     if through.parts.is_empty() {
-        return Ok(Some(Rewritten { text, through: None, instead }));
+        return Ok(Some(Rewritten { text, through: None, instead, parts: None }));
     }
     // The partitions of a table are written by statements of their own.
     if (several || inside)
@@ -543,7 +570,7 @@ async fn through_views(
         );
         return Err(("0A000", message));
     }
-    Ok(Some(Rewritten { text, through: Some(StdArc::new(through)), instead }))
+    Ok(Some(Rewritten { text, through: Some(StdArc::new(through)), instead, parts: None }))
 }
 
 /// Whose rights and policies what `view` reads is held to.
@@ -598,6 +625,40 @@ pub(super) async fn returned(database: &Arc<Database>, stmt: &str) -> Option<Str
     if !may_be(database, stmt) {
         return None;
     }
+    if let Some((mut defs, rest)) = trigger_exec::written_with(crate::core::sql_scan::after_leading_comments(stmt).trim_start())
+        && trigger_exec::writes_inside(stmt)
+    {
+        // A `WITH`: the parts such triggers write, each as that query.
+        let mut any = false;
+        for def in &mut defs {
+            if written_instead(database, &def.body, None).await.ok()?.is_some() {
+                any = true;
+                // (One that returns nothing is named by nothing.)
+                let through = Box::pin(described(database, &def.body)).await;
+                let columns = Box::pin(returned_alone(database, through.as_deref().unwrap_or(&def.body))).await;
+                def.body = columns.unwrap_or_else(|| "SELECT 1".to_string());
+            }
+        }
+        let rest = match written_instead(database, &rest, None).await.ok()? {
+            Some(_) => {
+                let through = Box::pin(described(database, &rest)).await;
+                any = true;
+                Box::pin(returned_alone(database, through.as_deref().unwrap_or(&rest))).await?
+            }
+            None => rest,
+        };
+        if !any {
+            return None;
+        }
+        let recursive = if defs.iter().any(|d| d.recursive) { "RECURSIVE " } else { "" };
+        let defs: Vec<String> = defs.iter().map(trigger_exec::with_definition).collect();
+        return Some(format!("WITH {recursive}{} {rest}", defs.join(", ")));
+    }
+    returned_alone(database, stmt).await
+}
+
+/// [`returned`] of a statement that is no such `WITH`.
+async fn returned_alone(database: &Arc<Database>, stmt: &str) -> Option<String> {
     let Some(Found::Instead(verb, view)) = layer(database, stmt, None).await.ok()? else { return None };
     let rows = whole_rows_of(database, stmt, None).await.ok()?;
     let stmt = rows.as_deref().unwrap_or(stmt);
@@ -650,10 +711,20 @@ pub(super) async fn table_under(
     Ok((under, set))
 }
 
-/// Whether a trigger of the table under the view `name` left a row as it is
-/// that a `MERGE` was to write: the row is not counted then. A policy of the
-/// table that does not let it be written makes an error of it.
-pub(super) async fn left_there(database: &Arc<Database>, state: &SessionState, name: &str) -> Result<(), Refusal> {
+/// The error for a row that a `MERGE` was to write through the view `name` and
+/// that was not there to be written: a policy of the table does not let it,
+/// or another session has changed it since.
+pub(super) async fn unwritten(database: &Arc<Database>, state: &SessionState, name: &str) -> Refusal {
+    match held_under(database, state, name).await {
+        Ok(Some(under)) => ("42501", format!("target row violates row-level security policy (USING expression) for table \"{under}\"")),
+        Ok(None) => ("40001", "could not serialize access due to concurrent update".to_string()),
+        Err(refusal) => refusal,
+    }
+}
+
+/// The table under the view `name` where its policies hold who writes through
+/// the view.
+async fn held_under(database: &Arc<Database>, state: &SessionState, name: &str) -> Result<Option<String>, Refusal> {
     let tx = state.current_tx();
     let session = Who { role: state.principal.name.clone(), superuser: !policy_paths::held_role(state) };
     let (mut under, mut who) = (name.to_string(), session.clone());
@@ -667,20 +738,7 @@ pub(super) async fn left_there(database: &Arc<Database>, state: &SessionState, n
     }
     let actor = policies::Actor { role: &who.role, superuser: who.superuser };
     let held = policies::context(database, &format!("SELECT 1 FROM {}", quote_ident(&under)), &actor, tx).await?.is_some();
-    // (A partition may have triggers of its own.)
-    let fires = triggers::may_have_triggers(database, &under).await || database.declared_partitions.contains(&under);
-    match (fires, held) {
-        (true, false) => Ok(()),
-        (false, true) => Err(("42501", format!("target row violates row-level security policy (USING expression) for table \"{under}\""))),
-        (true, true) => {
-            let message = format!(
-                "a row MERGE is to write through view \"{name}\" was left as it is by a trigger or a row-level security policy of table \
-                 \"{under}\", which has both: use MERGE on the table, or an UPDATE or DELETE of the view"
-            );
-            Err(("0A000", message))
-        }
-        (false, false) => Err(("40001", "could not serialize access due to concurrent update".to_string())),
-    }
+    Ok(held.then_some(under))
 }
 
 /// The checks of `through` beside those of the policies, `checks`, for the

@@ -34,7 +34,7 @@ use crate::core::rql::triggers::{self, Event, PlBlock, PlStmt, Timing, TriggerDe
 mod trigger_whole;
 pub(super) use trigger_whole::{
     alone as with_alone, clause as with_clause, close_mark, constant as with_constant, definition as with_definition, open_mark, parts_write_a_parent,
-    run_with_clause, with_before, OverWrites,
+    rows_left_out, run_with_clause, run_with_views, with_before, writes_inside, written_with, OverWrites,
 };
 #[path = "trigger_upsert.rs"]
 mod trigger_upsert;
@@ -2752,7 +2752,7 @@ async fn written_table(database: &Arc<Database>, state: &SessionState, stmt: &st
     if running(&table) {
         return None;
     }
-    may_fire(database, stmt, &table).await.then_some((event, table))
+    (trigger_whole::is_a_part() || may_fire(database, stmt, &table).await).then_some((event, table))
 }
 
 type Triggers = Vec<(TriggerDef, PlBlock)>;
@@ -2803,7 +2803,10 @@ async fn firing_alone(database: &Arc<Database>, state: &SessionState, stmt: &str
         return (!none).then_some(Firing::Truncate(all));
     }
     let triggers = triggers_for(database, state.current_tx(), &table, &trigger_upsert::events_of(event, stmt)).await;
-    if triggers.as_ref().is_ok_and(Vec::is_empty) && !trigger_whole::acts_on_triggers(database, &table, event, stmt).await {
+    if triggers.as_ref().is_ok_and(Vec::is_empty)
+        && !trigger_whole::is_a_part()
+        && !trigger_whole::acts_on_triggers(database, &table, event, stmt).await
+    {
         return None;
     }
     Some(Firing::Table { event, table, triggers })
@@ -3556,6 +3559,7 @@ async fn fire_write(
                 None => {}
                 Some(Some(row)) => new = row,
                 Some(None) => {
+                    fired.leave_out(times);
                     if let Some(old) = &old {
                         unwritten.remove(&held(old));
                     }

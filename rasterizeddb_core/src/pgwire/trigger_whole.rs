@@ -6,6 +6,10 @@
 use super::*;
 use crate::core::mvcc::Visibility;
 use crate::core::rql::cte::CteDef;
+
+#[path = "view_parts.rs"]
+mod view_parts;
+pub(in crate::pgwire) use view_parts::{is_a_part, run_with_views};
 use crate::core::rql::triggers::HeldAction;
 
 /// What one client's statement does once its rows are written, on every table
@@ -82,6 +86,8 @@ struct Whole {
     /// The table a `MERGE` writes, with the columns its clauses set: an
     /// `UPDATE OF` asks for one of all of them, whatever a row's clause sets.
     sets: Option<(String, Vec<String>)>,
+    /// The rows a `BEFORE` trigger left as they were (`RETURN NULL`).
+    left_out: usize,
     later: std::collections::VecDeque<Later>,
     /// The rows of the queue's [`Later::Rows`], in its order.
     rows: Option<HeldWire>,
@@ -185,6 +191,12 @@ pub(super) fn merge_sets(table: &str, columns: &[String]) -> bool {
         whole.sets.as_ref().is_some_and(|(t, set)| t == table && columns.iter().any(|c| set.iter().any(|s| s.eq_ignore_ascii_case(c))))
     });
     asked.unwrap_or(false)
+}
+
+/// How many rows `BEFORE` triggers have left as they were in the statement that
+/// is made of the one running ([`OverWrites`]).
+pub(in crate::pgwire) fn rows_left_out() -> usize {
+    RUN_FOR.try_with(|run| run.as_ref().map_or(0, |run| run.whole.lock().left_out)).unwrap_or(0)
 }
 
 /// What the writes of a `MERGE`, or of a `COPY` by batches, have in common:
@@ -511,6 +523,11 @@ impl StatementTriggers {
             return None;
         }
         transition_tables::of_write(&mut self.whole.lock().changed, table, event, all)
+    }
+
+    /// Notes that a `BEFORE` trigger left `rows` rows as they were.
+    pub(super) fn leave_out(&self, rows: usize) {
+        self.whole.lock().left_out += rows;
     }
 
     /// Puts off the actions a row's write held back.
@@ -951,7 +968,7 @@ async fn fire_truncate(
 /// The definitions of a `WITH` statement that may write, and the statement
 /// after them; `None` for any other statement, and for one that cannot be
 /// read, which who runs it refuses.
-pub(super) fn written_with(stmt: &str) -> Option<(Vec<CteDef>, String)> {
+pub(in crate::pgwire) fn written_with(stmt: &str) -> Option<(Vec<CteDef>, String)> {
     use crate::core::sql_scan::contains_ignore_ascii_case as contains;
     if !crate::core::rql::cte::has_with_clause(stmt) || ![&b"insert"[..], b"update", b"delete"].iter().any(|w| contains(stmt, w)) {
         return None;
@@ -1012,11 +1029,13 @@ where
     let mut out = Vec::new();
     // Its privileges were asked as it was written (`fire_in_block`).
     let held = Held::internal(state);
+    // (One that is itself a part reads what was there when the whole began.)
+    let whole_began = StatementTriggers::of_statement().began();
     let fired = StatementTriggers::of_several(Parts {
-        began,
         meet: meet(database, &shapes),
         shared: shared_tables(&shapes),
-        done: Default::default(),
+        done: parking_lot::Mutex::new(Done { any_table: whole_began.is_some(), ..Done::default() }),
+        began: whole_began.unwrap_or(began),
     });
     let mut ran = Box::pin(with_parts(
         database, &mut *held.state, &mut out, defs, rest, &shapes, result_formats, omit_description, checks, &fired, source.as_ref(),
@@ -1231,7 +1250,7 @@ fn shared_tables(shapes: &[Shape]) -> Vec<String> {
 
 /// Whether `stmt` has a statement that writes in brackets: a `WITH` whose
 /// parts all read is not taken apart to find that out.
-pub(super) fn writes_inside(stmt: &str) -> bool {
+pub(in crate::pgwire) fn writes_inside(stmt: &str) -> bool {
     let bytes = stmt.as_bytes();
     let mut from = 0;
     while let Some(open) = bytes[from..].iter().position(|b| *b == b'(').map(|n| from + n) {

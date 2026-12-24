@@ -1144,25 +1144,19 @@ impl Run<'_> {
             Ok(text) => self.with.before(text),
             Err(e) => return Ok(Err(e)),
         };
+        let left_before = super::trigger_exec::rows_left_out();
         let stored = match query(self.database, state, &text).await? {
             Ok(rows) => rows.rows,
             Err(e) => return Ok(Err(failure(e))),
         };
         // Not locked when they were read: written by another session since,
-        // or joined by a row of the same values.
-        // (A trigger is given the row whatever became of it since.)
-        if !keyed && self.into != MergeInto::Triggers && let (false, Some(row)) = (matches!(chosen.clause.action, Action::Insert { .. }), &chosen.target) && stored.len() != chosen.copies {
-            let left = match Box::pin(self.left_by_a_trigger(state, &self.named(row))).await? {
-                Ok(left) => left,
-                Err(e) => return Ok(Err(e)),
-            };
-            if stored.len() + left != chosen.copies {
-                return Ok(Err(changed_since()));
-            }
-            if self.into == MergeInto::View
-                && let Err((code, message)) = Box::pin(view_writes::left_there(self.database, state, &self.merge.target)).await
-            {
-                return Ok(Err((code.into(), message)));
+        // or joined by a row of the same values. A trigger's function that
+        // gives NULL leaves a row as it is, and it is not counted, as in
+        // PostgreSQL.
+        // (A view's trigger is given the row whatever became of it since.)
+        if !keyed && self.into != MergeInto::Triggers && let (false, Some(_)) = (matches!(chosen.clause.action, Action::Insert { .. }), &chosen.target) && stored.len() != chosen.copies {
+            if stored.len() + super::trigger_exec::rows_left_out().saturating_sub(left_before) != chosen.copies {
+                return Ok(Err(self.unwritten(state).await));
             }
         }
         for row in stored {
@@ -1181,19 +1175,14 @@ impl Run<'_> {
         Ok(Ok(()))
     }
 
-    /// How many rows still meet `named` after they were to be written: a
-    /// trigger's function that gives NULL leaves a row as it is, and it is
-    /// not counted, as in PostgreSQL. None where the table has no trigger.
-    async fn left_by_a_trigger(&self, state: &mut SessionState, named: &str) -> io::Result<Result<usize, Failure>> {
-        // (What is under a view may have some.)
-        if self.into == MergeInto::Table && !crate::core::rql::triggers::may_have_triggers(self.database, &self.merge.target).await {
-            return Ok(Ok(0));
+    /// The error for rows that were neither written nor left as they were by a
+    /// trigger's function that gives NULL.
+    async fn unwritten(&self, state: &SessionState) -> Failure {
+        if self.into != MergeInto::View {
+            return changed_since();
         }
-        let text = format!("SELECT count(*) FROM {} WHERE {named}", self.target);
-        Ok(match query(self.database, state, &text).await? {
-            Ok(rows) => Ok(rows.rows.first().and_then(|r| r.first()).cloned().flatten().and_then(|n| n.parse().ok()).unwrap_or(0)),
-            Err(e) => Err(failure(e)),
-        })
+        let (code, message) = Box::pin(view_writes::unwritten(self.database, state, &self.merge.target)).await;
+        (code.into(), message)
     }
 
     /// Counts the row `row` as written, and answers the `RETURNING` for it.
@@ -1310,32 +1299,16 @@ impl Run<'_> {
         let any: Vec<String> = names.iter().map(|n| format!("({n})")).collect();
         let any = any.join(" OR ");
         let text = format!("UPDATE {} SET {} WHERE {any} RETURNING *", self.target, items.join(", "));
+        let left_before = super::trigger_exec::rows_left_out();
         let stored = match query(self.database, state, &text).await? {
             Ok(rows) => rows.rows,
             Err(e) => return Ok(Err(failure(e))),
         };
         let asked = rest.iter().map(|c| c.copies).sum::<usize>();
         if stored.len() != asked {
-            let still = match Box::pin(self.left_by_a_trigger(state, &any)).await? {
-                Ok(still) => still,
-                Err(e) => return Ok(Err(e)),
-            };
-            // Among them the rows that were given another's values.
-            let was: std::collections::HashSet<_> = rest.iter().filter_map(|c| c.target.as_ref()).map(|row| self.held(row)).collect();
-            let given = stored
-                .iter()
-                .filter(|row| {
-                    let values: Values = self.fields.iter().map(|f| f.name.clone()).zip(row.iter().cloned()).collect();
-                    was.contains(&self.held(&values))
-                })
-                .count();
-            if stored.len() + still.saturating_sub(given) != asked {
-                return Ok(Err(changed_since()));
-            }
-            if self.into == MergeInto::View
-                && let Err((code, message)) = Box::pin(view_writes::left_there(self.database, state, &self.merge.target)).await
-            {
-                return Ok(Err((code.into(), message)));
+            let left = super::trigger_exec::rows_left_out().saturating_sub(left_before);
+            if stored.len() + left != asked {
+                return Ok(Err(self.unwritten(state).await));
             }
         }
         // Which row became which, by the values each was given.

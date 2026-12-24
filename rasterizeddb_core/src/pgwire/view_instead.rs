@@ -594,12 +594,14 @@ async fn write_rows(
         return Ok(Err(e));
     }
     if write.verb == Verb::Insert {
-        proposed = match Box::pin(tuples_of_insert(database, state, &insert, &fields, &with, None, true)).await? {
+        proposed = match Box::pin(tuples_of_insert(database, state, &insert, &fields, &with, fired.began(), true)).await? {
             Ok(tuples) => tuples,
             Err(e) => return Ok(Err(e)),
         };
     } else {
-        let read = match read_fresh_as_caller(database, state, &search).await? {
+        // (In a part of a `WITH`, as they were when that began.)
+        let read = Box::pin(read_fresh_as_caller(database, state, &search));
+        let read = match crate::core::rql::statement_snapshot::under(fired.began(), read).await? {
             Ok(read) => read,
             Err(e) => return Ok(Err(failure(e))),
         };

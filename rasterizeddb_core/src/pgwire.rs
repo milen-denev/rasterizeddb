@@ -15306,7 +15306,15 @@ where
     if view_writes::may_be(database, stmt) {
         match Box::pin(view_writes::rewrite(database, state, stmt, reader.as_deref(), &view_marks)).await {
             Ok(None) => {}
-            Ok(Some(view_writes::Rewritten { text, through, instead: Some((verb, view)) })) => {
+            Ok(Some(view_writes::Rewritten { parts: Some((defs, rest)), .. })) => {
+                crate::core::rql::prepared::note_rewritten();
+                if let Some(capture) = state.write_capture.as_mut() {
+                    *capture = learned_write::Capture::Spoiled;
+                }
+                crate::core::rql::statement_snapshot::rewind(snapshots_before);
+                return Box::pin(trigger_exec::run_with_views(database, state, stream, &defs, &rest, result_formats, omit_description)).await;
+            }
+            Ok(Some(view_writes::Rewritten { text, through, instead: Some((verb, view)), .. })) => {
                 crate::core::rql::prepared::note_rewritten();
                 if let Some(capture) = state.write_capture.as_mut() {
                     *capture = learned_write::Capture::Spoiled;
@@ -15315,7 +15323,7 @@ where
                 let write = trigger_exec::view_instead::Write { text: &text, verb, view: &view, through: through.as_deref() };
                 return Box::pin(trigger_exec::view_instead::run(database, state, stream, write, result_formats, omit_description)).await;
             }
-            Ok(Some(view_writes::Rewritten { text, through, instead: None })) => {
+            Ok(Some(view_writes::Rewritten { text, through, instead: None, .. })) => {
                 crate::core::rql::prepared::note_rewritten();
                 // No table is written by the name the statement gives.
                 if let Some(capture) = state.write_capture.as_mut() {
