@@ -1758,6 +1758,13 @@ where
             let list = if copy.columns.is_empty() {
                 "*".to_string()
             } else {
+                // In PostgreSQL's words: the query below names no relation
+                // in its own.
+                if database.relation(t).is_some()
+                    && let Err(refusal) = target_columns(database, t, &copy.columns)
+                {
+                    return Ok(Err(refusal));
+                }
                 copy.columns
                     .iter()
                     .map(|c| crate::core::rql::views::quote_ident(c))
@@ -2004,7 +2011,20 @@ where
     };
     match result {
         Ok(n) => send_command_complete(stream, &format!("COPY {n}")).await,
-        Err((code, message)) => fail_statement(state, stream, code, &message).await,
+        Err((code, message)) => {
+            // A name the query of a copy does not have is looked for in that
+            // query, and its position counted from the statement's start.
+            let query_at = copy.query.as_deref().and_then(|query| state.error_text.find(query));
+            let Some(at) = query_at else { return fail_statement(state, stream, code, &message).await };
+            let query = copy.query.unwrap_or_default();
+            let whole = std::mem::replace(&mut state.error_text, query);
+            let base = state.error_base;
+            state.error_base = base.map(|base| base + whole[..at].chars().count());
+            let told = fail_statement(state, stream, code, &message).await;
+            state.error_text = whole;
+            state.error_base = base;
+            told
+        }
     }
 }
 
