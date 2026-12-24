@@ -666,6 +666,21 @@ pub fn violation(message: &str) -> Option<String> {
     ))
 }
 
+/// [`violation`], where the table that `message` names says which column the
+/// check is of: cut at the first `__`, the check of a column `a__b` was
+/// reported as `b__pos_check`.
+pub(crate) fn violation_in(database: &Database, message: &str) -> Option<String> {
+    let name = crate::core::rql::user_types::broken_check(message, CONSTRAINT_PREFIX)?;
+    let (_, rest) = message.split_once("relation \"")?;
+    let (table, _) = rest.split_once('"')?;
+    let view = database.schema_view(table)?;
+    let is_named = |check: &str| check.strip_prefix(CONSTRAINT_PREFIX).is_some_and(|own| own == name);
+    let check = view.schema().checks.iter().find(|c| !c.is_deleted && is_named(&c.name))?;
+    let (domain, column) = constraint_parts(&check.name, &check.expression, &view.schema().fields)?;
+    let own = name.get(domain.len() + 2 + column.len()..)?.strip_prefix("__")?;
+    Some(format!("value for domain {} violates check constraint \"{own}\"", crate::core::rql::user_types::display_name(&domain)))
+}
+
 /// The column a not-null violation names, and its table: `null value in
 /// column "a" of relation "t" violates …`, `column "a" of relation "t"
 /// contains null values`.
@@ -687,9 +702,10 @@ pub(crate) async fn null_violation(database: &Arc<Database>, message: &str, sql:
         return None;
     }
     let declared = database.schema_view(table).and_then(|view| {
+        // (A domain with no check is kept by a marker that ends in the column.)
         view.schema().checks.iter().filter(|c| !c.is_deleted).find_map(|check| {
-            let (domain, rest) = check.name.strip_prefix(CONSTRAINT_PREFIX)?.split_once("__")?;
-            rest.strip_prefix(column)?.starts_with("__").then(|| domain.to_string())
+            let (domain, own) = constraint_parts(&check.name, &check.expression, &view.schema().fields)?;
+            (own == column).then_some(domain)
         })
     });
     let domain = declared.or_else(|| {

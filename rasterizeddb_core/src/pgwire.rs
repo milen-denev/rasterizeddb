@@ -9711,7 +9711,8 @@ where
     let domain_message;
     let (sqlstate, message) = match crate::core::rql::domains::violation(message) {
         Some(m) => {
-            domain_message = m;
+            let database = state.catalog.get(&state.database_name);
+            domain_message = database.and_then(|d| crate::core::rql::domains::violation_in(&d, message)).unwrap_or(m);
             ("23514", domain_message.as_str())
         }
         None => (sqlstate, message),
