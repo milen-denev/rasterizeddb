@@ -7340,6 +7340,24 @@ async fn check_written_foreign_keys(
     database: &Arc<Database>,
     table_name: &str,
     after: &KeysAfterWrite,
+    written: &crate::core::row::written_rows::WrittenRows,
+    tx: TxId,
+) -> Result<(), String> {
+    let mut place = crate::core::row::written_rows::Place::default();
+    loop {
+        let piece = written.next_piece(&mut place)?;
+        if piece.is_empty() {
+            return Ok(());
+        }
+        check_piece_of_foreign_keys(database, table_name, after, &piece, tx).await?;
+    }
+}
+
+/// [`check_written_foreign_keys`] of some of the rows.
+async fn check_piece_of_foreign_keys(
+    database: &Arc<Database>,
+    table_name: &str,
+    after: &KeysAfterWrite,
     written: &[crate::core::row::row::Row],
     tx: TxId,
 ) -> Result<(), String> {
@@ -31084,6 +31102,39 @@ fn returning_planned(sql: &str, schema: &[crate::core::row::schema::SchemaField]
     }
 }
 
+/// A write's answer: the `RETURNING` rows made of those it changed, some at
+/// a time; `None` when `sql` has no such list.
+#[allow(clippy::too_many_arguments)]
+async fn returning_answer<S: crate::core::storage_providers::traits::StorageIO>(
+    table: &crate::core::row::table::Table<S>,
+    sql: &str,
+    written: &crate::core::row::written_rows::WrittenRows,
+    updates: Option<&smallvec::SmallVec<[crate::core::row::row::ColumnWritePayload; 32]>>,
+    expressions: &[(u32, crate::core::rql::expr::Expr)],
+    database: &Arc<Database>,
+    tx: TxId,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut answer = vec![2u8];
+    let mut place = crate::core::row::written_rows::Place::default();
+    loop {
+        let piece = written.next_piece(&mut place)?;
+        // (With no row the list is read all the same.)
+        if piece.is_empty() && answer.len() > 1 {
+            return Ok(Some(answer));
+        }
+        let last = piece.is_empty();
+        let Some(rows) = returning_rows_for_write(table, sql, piece, updates, expressions, database, tx).await? else {
+            return Ok(None);
+        };
+        for row in &rows {
+            row.extend_serialized(&mut answer);
+        }
+        if last {
+            return Ok(Some(answer));
+        }
+    }
+}
+
 async fn returning_rows_for_write<S: crate::core::storage_providers::traits::StorageIO>(
     table: &crate::core::row::table::Table<S>,
     sql: &str,
@@ -35356,7 +35407,7 @@ async fn execute_with_need_inner(
                         })
                         .collect()
                 });
-            let mut before: Vec<crate::core::row::row::Row> = Vec::new();
+            let mut before = crate::core::row::written_rows::WrittenRows::of(&database);
             if let Some(e) = crate::core::cancel::out_of_memory() {
                 return ddl_error(e);
             }
@@ -35424,10 +35475,10 @@ async fn execute_with_need_inner(
                     }
                     note_write(&database, tx, depth, &query_sql(&query), Some(&table_name));
                     let returning = match returning_updates {
-                        Some(updates) => match returning_rows_for_write(
+                        Some(updates) => match returning_answer(
                             &table,
                             &query_sql(&query),
-                            before,
+                            &before,
                             Some(&updates),
                             &update_plan.expressions,
                             &database,
@@ -35445,12 +35496,8 @@ async fn execute_with_need_inner(
                         },
                         None => None,
                     };
-                    if let Some(rows) = returning {
-                        let mut result = vec![2u8];
-                        for row in &rows {
-                            row.extend_serialized(&mut result);
-                        }
-                        return result;
+                    if let Some(answer) = returning {
+                        return answer;
                     }
                     // Keep status=0 for backward compatibility, but also include rows-affected.
                     let mut result = vec![0u8];
@@ -35883,7 +35930,7 @@ async fn execute_with_need_inner(
                     return result;
                 }
             };
-            let mut before: Vec<crate::core::row::row::Row> = Vec::new();
+            let mut before = crate::core::row::written_rows::WrittenRows::of(&database);
 
             // As for an UPDATE: nothing after the write can fail it.
             // (Nor a column-only table's, whose row groups are dropped by a
@@ -35913,7 +35960,7 @@ async fn execute_with_need_inner(
                     }
                     note_write(&database, tx, depth, &query_sql(&query), Some(&table_name));
                     let returning = if returning_wanted {
-                        match returning_rows_for_write(&table, &query_sql(&query), before, None, &[], &database, tx).await {
+                        match returning_answer(&table, &query_sql(&query), &before, None, &[], &database, tx).await {
                             Ok(rows) => rows,
                             Err(e) => {
                                 error!("Cannot resolve RETURNING: {}", e);
@@ -35925,12 +35972,8 @@ async fn execute_with_need_inner(
                     } else {
                         None
                     };
-                    if let Some(rows) = returning {
-                        let mut result = vec![2u8];
-                        for row in &rows {
-                            row.extend_serialized(&mut result);
-                        }
-                        return result;
+                    if let Some(answer) = returning {
+                        return answer;
                     }
                     // Keep status=0 for backward compatibility, but also include rows-affected.
                     let mut result = vec![0u8];
@@ -36227,7 +36270,7 @@ async fn partitioned_write_reply(
     sql: &str,
     n: u64,
     returning: Option<(
-        Vec<crate::core::row::row::Row>,
+        crate::core::row::written_rows::WrittenRows,
         Option<&smallvec::SmallVec<[crate::core::row::row::ColumnWritePayload; 32]>>,
         &[(u32, crate::core::rql::expr::Expr)],
     )>,
@@ -36235,14 +36278,8 @@ async fn partitioned_write_reply(
     tx: TxId,
 ) -> Vec<u8> {
     if let Some((before, updates, expressions)) = returning {
-        match returning_rows_for_write(pt.shell(), sql, before, updates, expressions, database, tx).await {
-            Ok(Some(rows)) => {
-                let mut result = vec![2u8];
-                for row in &rows {
-                    row.extend_serialized(&mut result);
-                }
-                return result;
-            }
+        match returning_answer(pt.shell(), sql, &before, updates, expressions, database, tx).await {
+            Ok(Some(answer)) => return answer,
             Ok(None) => {}
             Err(e) => {
                 error!("Cannot resolve RETURNING: {}", e);
@@ -36355,7 +36392,7 @@ async fn execute_partitioned_update(
                 })
                 .collect()
         });
-    let mut before: Vec<crate::core::row::row::Row> = Vec::new();
+    let mut before = crate::core::row::written_rows::WrittenRows::of(database);
     if let Some(e) = crate::core::cancel::out_of_memory() {
         return ddl_error(e);
     }
@@ -36382,7 +36419,7 @@ async fn execute_partitioned_update(
             let (fetch, expressions, where_clause) = (query_row_fetch.clone(), &expressions[..], &where_clause);
             let moved = moved.clone();
             async move {
-                let mut before = Vec::new();
+                let mut before = crate::core::row::written_rows::WrittenRows::of(database);
                 let n = if moving {
                     let mut moves = Vec::new();
                     let n = part
@@ -36590,7 +36627,7 @@ async fn execute_partitioned_delete(
             }
         }
     }
-    let mut before: Vec<crate::core::row::row::Row> = Vec::new();
+    let mut before = crate::core::row::written_rows::WrittenRows::of(database);
     let outcome = crate::core::rql::row_source::write_partitions_as_of(
         &pt,
         &where_clause,
@@ -36602,7 +36639,7 @@ async fn execute_partitioned_delete(
         |part, visibility, collecting| {
             let (fetch, where_clause, written) = (query_row_fetch.clone(), &where_clause, written.as_ref());
             async move {
-                let mut before = Vec::new();
+                let mut before = crate::core::row::written_rows::WrittenRows::of(database);
                 let n = crate::core::row::table::delete_rows_routed(&part, where_clause, fetch, None, tx, visibility, collecting.then_some(&mut before), written)
                     .await?;
                 Ok((n, before))

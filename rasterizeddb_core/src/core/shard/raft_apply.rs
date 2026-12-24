@@ -879,7 +879,7 @@ async fn delete(db: &Arc<Database>, table: &str, img: &Image, tx: TxId) -> Resul
             let (fetch, filter) = (fetch.clone(), filter.clone());
             async move {
                 let n = part.delete_rows_as_of(&filter, fetch, Some(1), tx, vis, None).await?;
-                Ok((n, Vec::new()))
+                Ok((n, Default::default()))
             }
         })
         .await

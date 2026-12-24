@@ -62,3 +62,38 @@ async fn an_update_whose_rows_go_to_the_log_in_parts_is_one_statement() {
     assert_eq!(one(&db, &mut reader, "SELECT sum(v) FROM p").await, "4501500");
     ok(&db, &mut reader, "COMMIT").await;
 }
+
+/// The rows a `RETURNING` list is made of are held as few bytes, and past a
+/// size in a file; all of them come back, in the order they were written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_rows_a_large_write_returns_take_little_memory() {
+    use crate::core::row::written_rows::BLOCKS;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for kind in ["", " PARTITION BY RANGE (id)"] {
+        ok(&db, &mut s, &format!("CREATE TABLE r (id INT PRIMARY KEY, v BIGINT, t TEXT){kind}")).await;
+        if !kind.is_empty() {
+            ok(&db, &mut s, "CREATE TABLE r1 PARTITION OF r FOR VALUES FROM (0) TO (7000)").await;
+            ok(&db, &mut s, "CREATE TABLE r2 PARTITION OF r FOR VALUES FROM (7000) TO (90000)").await;
+        }
+        ok(&db, &mut s, "INSERT INTO r SELECT g, g, 'text ' || g FROM generate_series(1, 20000) g").await;
+        // Decoded, 4,000 rows alone took over 5 MB.
+        ok(&db, &mut s, "SET statement_memory = '3MB'").await;
+        let rows = pg_rows(&db, &mut s, "UPDATE r SET v = v + 1 WHERE id <= 4000 RETURNING id, v, t").await;
+        assert_eq!(rows.len(), 4000, "{kind}");
+        ok(&db, &mut s, "RESET statement_memory").await;
+        let blocks = BLOCKS.load(Ordering::Relaxed);
+        for (sql, more) in [("UPDATE r SET v = v + 1 RETURNING id, v - id, t", 1), ("DELETE FROM r RETURNING id, v - id, t", 1)] {
+            let rows = pg_rows(&db, &mut s, sql).await;
+            assert_eq!(rows.len(), 20_000, "{kind}: {sql}");
+            for (at, row) in rows.iter().enumerate() {
+                let id = at + 1;
+                let v = if id <= 4000 { more + 1 } else { more };
+                assert_eq!(*row, [Some(id.to_string()), Some(v.to_string()), Some(format!("text {id}"))], "{kind}: {sql}");
+            }
+        }
+        assert!(BLOCKS.load(Ordering::Relaxed) > blocks, "{kind}");
+        assert_eq!(one(&db, &mut s, "SELECT count(*) FROM r").await, "0");
+        ok(&db, &mut s, "DROP TABLE r").await;
+    }
+}

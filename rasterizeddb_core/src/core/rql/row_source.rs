@@ -671,7 +671,7 @@ impl FanOut {
 
 /// One partition's share of a partitioned `UPDATE` or `DELETE`: how many rows
 /// it changed, and their pre-images when the statement collects them.
-pub(crate) type PartWrite = io::Result<(u64, Vec<Row>)>;
+pub(crate) type PartWrite = io::Result<(u64, crate::core::row::written_rows::WrittenRows)>;
 
 /// A partitioned `UPDATE` or `DELETE` (§9): `write` runs on every routed,
 /// materialized partition, and the counts sum. `collect`, when given,
@@ -708,7 +708,7 @@ pub(crate) async fn write_partitions_as_of<F, Fut>(
     where_clause: &str,
     tx: TxId,
     statement: Option<Visibility>,
-    mut collect: Option<&mut Vec<Row>>,
+    mut collect: Option<&mut crate::core::row::written_rows::WrittenRows>,
     lone_is_last: bool,
     mut write: F,
 ) -> io::Result<u64>
@@ -739,7 +739,7 @@ where
         let (n, rows) = write(part, None, collecting).await?;
         drop(ahead);
         if let Some(c) = collect.as_deref_mut() {
-            c.extend(rows);
+            c.append(rows);
         }
         return Ok(n);
     }
@@ -753,7 +753,7 @@ where
             Ok((n, rows)) => {
                 applied = applied.saturating_add(n);
                 if let Some(c) = collect.as_deref_mut() {
-                    c.extend(rows);
+                    c.append(rows);
                 }
             }
             Err(e) if applied > 0 => return Err(without_retry_marker(e)),

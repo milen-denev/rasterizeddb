@@ -31,6 +31,7 @@ use crate::core::mvcc::TransactionManager;
 use crate::core::mvcc::Visibility;
 use crate::core::mvcc::transaction::{FROZEN_TX, NO_TX, TxId};
 use crate::core::row::row_pointer::ROW_POINTER_RECORD_LEN;
+use crate::core::row::written_rows::WrittenRows;
 
 /// [`Table::resident_estimate`]'s fixed part: an open table's providers,
 /// caches and empty structures.
@@ -650,7 +651,7 @@ pub async fn delete_rows_routed(
     limit: Option<u64>,
     deleted_by: TxId,
     visibility: Option<Visibility>,
-    collect: Option<&mut Vec<Row>>,
+    collect: Option<&mut WrittenRows>,
     written: Option<&(String, Option<String>)>,
 ) -> Result<u64> {
     #[cfg(feature = "columnar")]
@@ -758,7 +759,7 @@ pub async fn update_rows_routed(
     expressions: &[(u32, crate::core::rql::expr::Expr)],
     written_by: TxId,
     visibility: Option<Visibility>,
-    collect: Option<&mut Vec<Row>>,
+    collect: Option<&mut WrittenRows>,
     written: Option<&(String, Option<String>)>,
 ) -> Result<u64> {
     #[cfg(feature = "columnar")]
@@ -8211,7 +8212,7 @@ impl<S: StorageIO> Table<S> {
         limit: Option<u64>,
         deleted_by: TxId,
         visibility: Option<Visibility>,
-        collect: Option<&mut Vec<Row>>,
+        collect: Option<&mut WrittenRows>,
     ) -> Result<u64> {
         self.data()?;
         // A column-only table gives up all its rows or none: its row groups
@@ -8239,7 +8240,7 @@ impl<S: StorageIO> Table<S> {
         limit: Option<u64>,
         deleted_by: TxId,
         visibility: Option<Visibility>,
-        mut collect: Option<&mut Vec<Row>>,
+        mut collect: Option<&mut WrittenRows>,
     ) -> Result<u64> {
         self.data()?;
         // A statement naming its row by a unique key tries the point path
@@ -8301,7 +8302,7 @@ impl<S: StorageIO> Table<S> {
         deleted_by: TxId,
         visibility: Option<Visibility>,
         point: Option<usize>,
-        mut collect: Option<&mut Vec<Row>>,
+        mut collect: Option<&mut WrittenRows>,
         among: Option<&(dyn Fn(&RowPointer) -> bool + Send + Sync)>,
     ) -> Result<Option<u64>> {
         let d = self.data()?;
@@ -8544,8 +8545,7 @@ impl<S: StorageIO> Table<S> {
                 );
             }
             if let (Some(collect), Some(row)) = (collect.as_deref_mut(), before) {
-                holding += row.approx_bytes() as u64;
-                collect.push(row);
+                holding += collect.push(&row, versioned);
             }
 
             // Exact removal: clearing the slot's fingerprint bits *improves*
@@ -8709,7 +8709,7 @@ impl<S: StorageIO> Table<S> {
         limit: Option<u64>,
         written_by: TxId,
         visibility: Option<Visibility>,
-        collect: Option<&mut Vec<Row>>,
+        collect: Option<&mut WrittenRows>,
     ) -> Result<u64> {
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Update)?;
@@ -8740,7 +8740,7 @@ impl<S: StorageIO> Table<S> {
         expressions: &[(u32, crate::core::rql::expr::Expr)],
         written_by: TxId,
         visibility: Option<Visibility>,
-        collect: Option<&mut Vec<Row>>,
+        collect: Option<&mut WrittenRows>,
         moves: &mut Vec<Vec<ColumnWritePayload>>,
     ) -> Result<u64> {
         self.data()?;
@@ -8814,7 +8814,7 @@ impl<S: StorageIO> Table<S> {
         limit: Option<u64>,
         written_by: TxId,
         visibility: Option<Visibility>,
-        mut collect: Option<&mut Vec<Row>>,
+        mut collect: Option<&mut WrittenRows>,
         mut moves: Option<&mut Vec<Vec<ColumnWritePayload>>>,
         among: Option<&(dyn Fn(&RowPointer) -> bool + Send + Sync)>,
     ) -> Result<u64> {
@@ -8931,7 +8931,7 @@ impl<S: StorageIO> Table<S> {
         written_by: TxId,
         visibility: Option<Visibility>,
         point: Option<usize>,
-        mut collect: Option<&mut Vec<Row>>,
+        mut collect: Option<&mut WrittenRows>,
         mut moves: Option<&mut Vec<Vec<ColumnWritePayload>>>,
         among: Option<&(dyn Fn(&RowPointer) -> bool + Send + Sync)>,
     ) -> Result<Option<u64>> {
@@ -9414,7 +9414,7 @@ impl<S: StorageIO> Table<S> {
                         stamped.push(record_pos / ROW_POINTER_RECORD_LEN as u64);
                     }
                     if let Some(collect) = collect.as_deref_mut() {
-                        collect.push(returned_image.clone().unwrap_or_else(|| row.clone()));
+                        holding += collect.push(returned_image.as_ref().unwrap_or(&row), versioned);
                     }
                     // The old version leaves this partition; the caller's
                     // insert of the merged row is captured where it lands.
@@ -9608,9 +9608,7 @@ impl<S: StorageIO> Table<S> {
                     holding += OwnKeys::HELD;
                 }
                 if let Some(collect) = collect.as_deref_mut() {
-                    let row = returned_image.unwrap_or_else(|| row.clone());
-                    holding += row.approx_bytes() as u64;
-                    collect.push(row);
+                    holding += collect.push(returned_image.as_ref().unwrap_or(&row), versioned);
                 }
                 // The overwrites wait in the log's own list as well.
                 staged += STAGED_OVERWRITE;
@@ -9705,9 +9703,7 @@ impl<S: StorageIO> Table<S> {
                 holding += OwnKeys::HELD;
             }
             if let Some(collect) = collect.as_deref_mut() {
-                let row = returned_image.unwrap_or_else(|| row.clone());
-                holding += row.approx_bytes() as u64;
-                collect.push(row);
+                holding += collect.push(returned_image.as_ref().unwrap_or(&row), versioned);
             }
             // As in the DELETE.
             if updated_count % ROWS_BETWEEN_LOOKS == 0
