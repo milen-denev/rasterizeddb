@@ -137,6 +137,9 @@ fn calls_of(stmt: &str) -> Option<Result<Calls<'_>, Failure>> {
     Some(Ok((toks, spans, calls)))
 }
 
+/// The most calls of a statement the engine evaluates as it runs.
+const MOST_EVALUATED: usize = 64;
+
 /// `stmt`, which [`read`] refuses, for the engine to evaluate its calls as
 /// it runs, each written as `with` gives it (`signal_rows::rewritten`).
 fn evaluated(stmt: &str, partitioned: bool, with: &dyn Fn(usize, &Call) -> String) -> Result<String, Failure> {
@@ -149,6 +152,10 @@ fn evaluated(stmt: &str, partitioned: bool, with: &dyn Fn(usize, &Call) -> Strin
     // end may need.
     if calls.iter().any(|(_, call)| call.timeout.as_ref().is_some_and(|t| t.trim() != "0")) {
         return Err(refusal("with a timeout where the statement decides whether they are evaluated"));
+    }
+    // The statement is read once more for each.
+    if calls.len() > MOST_EVALUATED {
+        return Err(refusal("so many times where the statement decides whether they are evaluated"));
     }
     signal_rows::rewritten(stmt, &toks, &spans, &calls, partitioned, &|n| with(n, &calls[n].1))
 }
@@ -771,6 +778,9 @@ mod tests {
     #[test]
     fn a_call_is_written_where_its_rows_are_reached() {
         let written = |sql: &str| evaluated(sql, false, &|n, _| format!("f{n}"));
+        let many = |n: usize| written(&format!("SELECT CASE WHEN a THEN {} END FROM t", vec!["pg_cancel_backend(1)"; n].join(" AND ")));
+        assert!(many(64).is_ok());
+        assert_eq!(many(65).unwrap_err().0, "0A000");
         for (sql, want) in [
             ("SELECT CASE WHEN a THEN pg_cancel_backend(7) END FROM t", "SELECT CASE WHEN a THEN f0 END FROM t"),
             (
