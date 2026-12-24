@@ -834,17 +834,20 @@ impl ShardMachine {
         if c.ops.iter().any(|op| matches!(op, Op::Ddl { sql } if !crate::core::introspect::is_shard_statement(sql))) {
             db.prepared_yield_tables();
         }
-        if let Some(keys) = &foreign_keys {
-            // This node's own passed entries before this one commit first:
-            // this entry may build on their rows.
-            let mut waited = 0u32;
-            while super::certified::pending_own(index) {
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                waited += 1;
-                if waited % 5000 == 0 {
-                    log::warn!("certified replication: entry {index} still waits for this node's earlier commits");
-                }
+        // This node's own entries before this one commit first: this entry may
+        // build on their rows. And it writes its index into the applied table:
+        // that durable and an own commit before it not, a restart would take
+        // the own entry for applied. In leader mode only one that lost the
+        // lead inside a commit has any.
+        let mut waited = 0u32;
+        while !settled_through(index.saturating_sub(1)) {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            waited += 1;
+            if waited % 5000 == 0 {
+                log::warn!("raft apply: entry {index} still waits for this node's earlier commits");
             }
+        }
+        if let Some(keys) = &foreign_keys {
             // Local transactions it overlaps can never commit; their rows
             // would block it.
             let tables: Vec<&str> = c
