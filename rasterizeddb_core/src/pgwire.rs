@@ -24517,6 +24517,11 @@ where
     // A reply another statement reads (`internal_run`) keeps the code in the
     // message: that statement may pass the message on without its field.
     let message = if INTERNAL_RUN.try_with(|_| ()).is_ok() { message } else { without_code(message, sqlstate) };
+    // The names a field of its own tells are cut out at their quotes while
+    // they are as stored: a name that holds a quote ended there ("f""k" was
+    // CONSTRAINT NAME f).
+    let stored = message;
+    let shown = |name: &str| field_text(&crate::core::sql_scan::shown_spaces(name)).into_owned();
     // A name stored with its spaces stood in for, as the client wrote it.
     let message = crate::core::sql_scan::shown_spaces(message);
     let message = field_text(&message);
@@ -24565,7 +24570,8 @@ where
         payload.extend_from_slice(b"public");
         payload.push(0);
         payload.push(b't');
-        payload.extend_from_slice(f.table.as_bytes());
+        let table = foreign_key_fields(stored).map_or_else(|| f.table.clone(), |f| shown(&f.table));
+        payload.extend_from_slice(table.as_bytes());
         payload.push(0);
     }
 
@@ -24585,10 +24591,10 @@ where
     // Npgsql's `ConstraintName`).
     if sqlstate.starts_with("23")
         && raised.is_none()
-        && let Some(name) = quoted_constraint(message)
+        && let Some(name) = quoted_constraint(stored)
     {
         payload.push(b'n');
-        payload.extend_from_slice(name.as_bytes());
+        payload.extend_from_slice(shown(name).as_bytes());
         payload.push(0);
     }
 
