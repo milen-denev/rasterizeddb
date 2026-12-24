@@ -198,8 +198,8 @@ fn is_temp_table(t: &str) -> bool {
 }
 
 /// Whether a replica can find the rows an UPDATE or a DELETE of `schema`'s
-/// table changes: by a key, or by every column when each compares exactly
-/// as stored. Asked before the leader changes a row, so that a statement no
+/// table changes: by a key, or by every column as it is stored, which 1.2.9
+/// can only ask of values that compare exactly so. Asked before the leader changes a row, so that a statement no
 /// follower could apply fails there, alone; captured and sent, it halted
 /// every member of the group.
 pub fn addressable(schema: &crate::core::row::schema::TableSchema) -> Result<(), String> {
@@ -227,11 +227,16 @@ pub fn addressable(schema: &crate::core::row::schema::TableSchema) -> Result<(),
     if identifying_key(schema).is_some() || whole_row_key(schema).is_some() {
         return Ok(());
     }
-    Err(format!(
-        "0A000: UPDATE and DELETE on \"{name}\" are not supported in a Raft group: it has no PRIMARY KEY or UNIQUE \
-         constraint, and a column whose values a replica cannot match exactly (a float, JSON, an array, bytes); \
-         add a key to the table"
-    ))
+    // (What the leader let through is applied.)
+    if super::ownership::is_replica() {
+        return Ok(());
+    }
+    super::members::all_know().map_err(|why| {
+        format!(
+            "0A000: UPDATE and DELETE on \"{name}\" are not supported yet: it has no PRIMARY KEY or UNIQUE constraint, and a column \
+             whose values an older release cannot match exactly (a float, JSON, an array, bytes); {why}, or add a key to the table"
+        )
+    })
 }
 
 /// Whether `schema` has a unique key of any kind.
@@ -692,6 +697,20 @@ mod named_tests {
         let mut rows = table(false);
         rows.special = SpecialTable::None;
         assert!(super::super::certify::TableKeys::of(&rows).err().is_some_and(|e| e.starts_with("0A000")));
+    }
+
+    /// Breaks when a table without a key whose values a predicate cannot match
+    /// is refused where every member finds a row by how it is stored.
+    #[test]
+    fn a_table_without_a_key_is_written_whatever_its_values_are() {
+        use crate::core::db_type::DbType;
+        use crate::core::row::schema::{SchemaField, TableSchema};
+        for of in [DbType::F64, DbType::ARRAY, DbType::JSON, DbType::I32] {
+            let mut s = TableSchema::new("t".to_string(), false);
+            s.fields.push(SchemaField::new("a".into(), of.clone(), 0, 0, 0, false));
+            // (No group: nobody that could not.)
+            assert!(addressable(&s).is_ok(), "{of:?}");
+        }
     }
 
     /// Breaks when many small writes are taken for less than they are sent

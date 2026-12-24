@@ -256,6 +256,9 @@ pub struct TableKeys {
     pub columns: Vec<KeyColumn>,
     /// The labels of those among `uniques` in which a NULL equals a NULL.
     pub nulls_equal: Vec<String>,
+    /// Whether the first of `uniques` is what a row is named by on another
+    /// node.
+    pub identified: bool,
 }
 
 /// A column of a unique constraint: how its values are compared, and the
@@ -317,7 +320,17 @@ impl TableKeys {
                 columns.push(KeyColumn { field: field.clone(), null });
             }
         }
-        Ok(TableKeys { uniques, parents, columns, nulls_equal })
+        Ok(TableKeys { uniques, parents, columns, nulls_equal, identified: id.is_some() })
+    }
+
+    /// Whether `img` holds a NULL in the key its table's rows are named by, so
+    /// that nothing among its keys says it is this one that went.
+    fn is_nameless(&self, img: &Image) -> bool {
+        let Some((_, orders)) = self.uniques.first().filter(|_| self.identified) else { return false };
+        orders.iter().any(|wo| {
+            let column = self.columns.iter().find(|c| c.field.write_order == *wo);
+            cell(img, *wo).is_none_or(|bytes| is_null(column, img, bytes))
+        })
     }
 }
 
@@ -479,6 +492,12 @@ pub fn write_set(
         }
         let tk = &cache[table];
         if let Some(img) = old {
+            if tk.is_nameless(img) {
+                // As a column-only table's are: by what it holds.
+                let mut parts = vec![database.as_bytes(), table.as_bytes(), &b"#row"[..]];
+                parts.extend(img.iter().map(|(_, _, bytes)| bytes.as_slice()));
+                out.push(Key { kind: Kind::Excl, hash: hash(&parts) });
+            }
             row_keys(database, table, tk, img, &mut out);
         }
         if let Some(img) = new {
@@ -693,5 +712,25 @@ mod tests {
             assert!(!clash(row(1, b"", 1, 1.0), row(2, b"", 0, 2.0)), "{special:?}: '' is no NULL");
             assert!(clash(row(1, b"a", 0, 1.0), row(2, b"a", 0, 2.0)), "{special:?}");
         }
+    }
+
+    /// Breaks when two transactions that took one row pass both because the
+    /// key it would be named by holds a NULL.
+    #[test]
+    fn a_row_with_no_value_in_its_key_is_named_whole() {
+        use crate::core::db_type::DbType;
+        use crate::core::row::schema::{SchemaField, TableSchema};
+        let mut schema = TableSchema::new("t".to_string(), false);
+        schema.fields.push(SchemaField::new("id".into(), DbType::I32, 4, 0, 0, true));
+        schema.fields.push(SchemaField::new("__null_id".into(), DbType::BOOL, 1, 0, 1, false));
+        schema.fields.push(SchemaField::new("v".into(), DbType::I32, 4, 0, 2, false));
+        let gone = |null: u8, v: i32| -> Vec<Key> {
+            let old = vec![(0, 3, vec![0; 4]), (1, 1, vec![null]), (2, 3, v.to_le_bytes().to_vec())];
+            let set = write_set("d", &[Op::Delete { table: "t".into(), old }], |_| TableKeys::of(&schema)).unwrap();
+            set.into_iter().filter(|k| k.kind == Kind::Excl).collect()
+        };
+        assert!(fails_after(&gone(1, 7), &gone(1, 7)));
+        assert!(!fails_after(&gone(1, 7), &gone(1, 8)));
+        assert!(!fails_after(&gone(1, 7), &gone(0, 7)));
     }
 }
