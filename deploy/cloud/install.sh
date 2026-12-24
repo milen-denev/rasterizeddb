@@ -29,7 +29,9 @@
 #   /etc/systemd/system/rdb-<role>.service
 #
 # Run again, it updates the binary, the script and the unit, and keeps the
-# config, the certificates and the data (--force-config rewrites the config).
+# config, the certificates and the data (--force-config rewrites the config,
+# and keeps the one before as <config>.prev; a gateway's new one is checked
+# first, and not put in place when the new gateway refuses it).
 # The running service is then replaced by a hand-over, which refuses no
 # connection, where both versions can do it and only the binary changed;
 # otherwise it is restarted (--restart always does). A hand-over that fails
@@ -52,7 +54,7 @@ role=${1:-}
 case "$role" in
   shard|gateway) shift ;;
   kms) shift; exec "$(cd "$(dirname "$0")" && pwd)/install-kms.sh" "$@" ;;
-  -h|--help|"") sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -h|--help|"") sed -n '2,50p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
   *) echo "install.sh: the first argument is shard, gateway or kms, not $role" >&2; exit 2 ;;
 esac
 
@@ -169,6 +171,11 @@ started_with() {
   } | cksum
 }
 before=$(started_with)
+# A config is written beside the one in use, and takes its place with the
+# program. One this script did not finish with goes.
+conf=$etc/$role.conf
+rm -f "$conf.new"
+replaced_conf=0
 
 # This host's certificates and secrets, and nothing of any other host's.
 install -m 0644 "$bundle/ca.pem" "$etc/tls/ca.pem"
@@ -193,7 +200,7 @@ if [ "$role" = shard ]; then
     install -m 0600 "$s3_sk" "$etc/secrets/s3_secret_key"
   fi
   if [ ! -f "$etc/shard.conf" ] || [ "$force_config" = 1 ]; then
-    install -m 0640 "$kit/config/shard.conf" "$etc/shard.conf"
+    install -m 0640 "$kit/config/shard.conf" "$conf.new"
   fi
   cat > "$etc/shard.env" <<EOF
 # rdb-shard.service (install.sh). The start script reads these.
@@ -253,8 +260,8 @@ HOOK
     sed -e "s|@BIND@|$bind|g" -e "s|@API_BIND@|$api_bind|g" \
         -e "s|@CLIENT_CERT@|$client_cert|g" -e "s|@CLIENT_KEY@|$client_key|g" \
         -e "s|@NAME@|rdb-gateway-$(cat "$bundle/host" 2>/dev/null || hostname)|g" \
-        "$kit/config/gateway.conf.in" > "$etc/gateway.conf"
-    chmod 0640 "$etc/gateway.conf"
+        "$kit/config/gateway.conf.in" > "$conf.new"
+    chmod 0640 "$conf.new"
   fi
   cat > "$etc/gateway.env" <<EOF
 # rdb-gateway.service (install.sh). The start script reads these.
@@ -273,11 +280,24 @@ owner "$etc"
 # (A gateway that knows handover-link has --check-config; an older one would
 # take it for a key.)
 if [ "$role" = gateway ] && [ "$root" = / ] && [ -x "$installed" ] && "$kit/bin/$bin" --supports handover-link >/dev/null 2>&1; then
-  ( set -a; . "$etc/gateway.env"; set +a
+  ( set -a; . "$etc/gateway.env"
+    [ ! -f "$conf.new" ] || GATEWAY_CONFIG=$conf.new
+    set +a
     PATH="$kit/bin:$PATH" timeout 60 bash "$kit/scripts/gateway.sh" --check-config ) || {
     owner "$data"
+    if [ -f "$conf.new" ]; then
+      rm -f "$conf.new"
+      die "the new gateway does not accept the config this script made for it (above); neither the old gateway nor its config was replaced"
+    fi
     die "the new gateway does not accept this host's configuration (above); the old one was not replaced"
   }
+fi
+if [ -f "$conf.new" ]; then
+  if [ -f "$conf" ]; then
+    ln -f "$conf" "$conf.prev"
+    replaced_conf=1
+  fi
+  mv -f "$conf.new" "$conf"
 fi
 # Renamed into place: the running process keeps its own file, and the one
 # before stays beside it (.prev) for a hand-over that fails.
@@ -358,6 +378,7 @@ if [ "$start" = 1 ]; then
     journalctl --no-pager -n 20 -u "$unit" >&2 || true
     # A crash before the next try must start what served until now.
     mv -f "$installed.prev" "$installed"
+    [ "$replaced_conf" = 0 ] || mv -f "$conf.prev" "$conf"
     die "the hand-over failed; the old version serves on and is the installed one again (its log is above). With --restart this script stops it and starts the new one instead"
   fi
   if [ "$outcome" != 0 ]; then
