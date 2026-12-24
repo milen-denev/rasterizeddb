@@ -36205,6 +36205,12 @@ impl LockingRead {
         }
         let view = database.schema_view(table).ok_or_else(|| format!("relation '{table}' does not exist"))?;
         let schema = view.schema();
+        // Its rows are moved into row groups first, where a member of an
+        // older release does not have them.
+        #[cfg(feature = "sharding_raft")]
+        if crate::core::shard::capture::active() {
+            crate::core::shard::capture::addressable(schema)?;
+        }
         // What is no row of the table's is refused in PostgreSQL's words. (A
         // query the row parser does not read is asked below.)
         let purpose = recognize_query_purpose(plain);
