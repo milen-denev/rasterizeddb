@@ -2442,7 +2442,7 @@ mod tests {
         // Its `count(*)` stays in the subquery, whose row it counts.
         check(
             "SELECT row_to_json((SELECT d FROM (SELECT a.id, count(*) AS n) d)) FROM a",
-            "SELECT to_json((SELECT __rdb_record_json('id', d.id, 'n', d.n) FROM (SELECT a.id, count(*) AS n) d)) AS row_to_json FROM a",
+            "SELECT to_json((SELECT __rdb_record_json('id', d.id, 'n', d.n) AS \"d\" FROM (SELECT a.id, count(*) AS n) d)) AS row_to_json FROM a",
         );
         check(
             "SELECT json_build_object('a', a, 'k', 1) FROM a",
