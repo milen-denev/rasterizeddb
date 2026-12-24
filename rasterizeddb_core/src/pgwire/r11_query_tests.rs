@@ -295,3 +295,52 @@ async fn a_volatile_subquery_is_run_for_each_row() {
     ok(&db, &mut s, "UPDATE r1 SET v = (SELECT random() + r2.k FROM r2 WHERE r2.k = r1.k)").await;
     assert_eq!(cells(&db, &mut s, "SELECT count(DISTINCT v) FROM r1").await, ["20"]);
 }
+
+/// `VALUES` as an operand, `ARRAY(SELECT * …)`, and a column list after the
+/// alias of a `WITH` item or of a function's columns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queries_whose_columns_are_not_written_out() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE mt (id INT PRIMARY KEY, a INT, b INT)",
+        "CREATE TABLE one1 (x INT)",
+        "INSERT INTO mt VALUES (1, 1, 1), (2, 2, 2)",
+        "INSERT INTO one1 VALUES (1), (4)",
+        "MERGE INTO mt USING (VALUES (1, 5)) s(k, v) ON mt.id = s.k WHEN MATCHED THEN UPDATE SET (a, b) = (VALUES (10, 20))",
+        "MERGE INTO mt USING (VALUES (1, 5)) s(k, v) ON mt.id = s.k WHEN MATCHED THEN UPDATE SET (a, b) = (VALUES (s.v, 5))",
+        "MERGE INTO mt USING (VALUES (1, 5)) s(k, v) ON mt.id = s.k WHEN MATCHED THEN UPDATE SET a = (VALUES (s.v + 1))",
+        "UPDATE mt SET (a, b) = (VALUES (id, 7)) WHERE id = 2",
+        "UPDATE mt SET a = (VALUES (id + 3)) WHERE id = 2",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(cells(&db, &mut s, "SELECT * FROM mt ORDER BY id").await, ["1,6,5", "2,5,7"]);
+    refused(&db, &mut s, "UPDATE mt SET (a, b) = (VALUES (1, 2), (3, 4)) WHERE id = 2").await;
+    for (sql, rows) in [
+        ("SELECT * FROM mt ORDER BY id", &["1,6,5", "2,5,7"][..]),
+        ("SELECT ARRAY(SELECT * FROM (VALUES (1), (2)) v)", &["{1,2}"]),
+        ("SELECT ARRAY(SELECT * FROM one1 ORDER BY x DESC)", &["{4,1}"]),
+        ("SELECT ARRAY(SELECT * FROM one1 WHERE x < mt.id) FROM mt ORDER BY id", &["{}", "{1}"]),
+        ("SELECT ARRAY(SELECT o.* FROM one1 o)", &["{1,4}"]),
+        ("SELECT ARRAY(VALUES (1), (2))", &["{1,2}"]),
+        ("SELECT ARRAY(TABLE one1)", &["{1,4}"]),
+        ("SELECT ARRAY(SELECT DISTINCT a FROM mt ORDER BY a)", &["{5,6}"]),
+        ("SELECT id FROM mt WHERE id = ANY(ARRAY(SELECT * FROM one1))", &["1"]),
+        ("WITH g AS (SELECT id, a FROM mt) SELECT x.g1 FROM g AS x(g1) ORDER BY 1", &["1", "2"]),
+        ("WITH g AS (SELECT id, a FROM mt) SELECT g2 FROM g x(g1, g2) ORDER BY g1", &["6", "5"]),
+        ("WITH g(p, q) AS (SELECT id, a FROM mt) SELECT g1, q FROM g AS x(g1) ORDER BY 1", &["1,6", "2,5"]),
+        ("WITH g AS (SELECT id, a FROM mt) SELECT x.g1, y.h2 FROM g AS x(g1) JOIN g AS y(h1, h2) ON x.g1 = y.h1 ORDER BY 1", &["1,6", "2,5"]),
+        ("WITH g AS (SELECT * FROM generate_series(1, 2)) SELECT z.q FROM g AS z(q)", &["1", "2"]),
+        ("SELECT q FROM (SELECT * FROM generate_series(1, 2)) AS z(q)", &["1", "2"]),
+    ] {
+        assert_eq!(cells(&db, &mut s, sql).await, rows, "{sql}");
+    }
+    for (sql, code) in [
+        ("SELECT ARRAY(SELECT * FROM mt)", "42601"),
+        ("SELECT ARRAY(SELECT id, a FROM mt)", "42601"),
+        ("SELECT ARRAY(SELECT * FROM nosuch)", "42P01"),
+    ] {
+        assert_eq!(refused(&db, &mut s, sql).await, code, "{sql}");
+    }
+}

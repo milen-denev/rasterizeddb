@@ -4,13 +4,14 @@
 //! PostgreSQL renames the table's first columns, in their order, and keeps
 //! the rest. The engine read the list as a call and refused the statement
 //! ("syntax error at or near "x(a)"", "missing FROM-clause entry for table
-//! "x""). The columns come from the schema, so only a table that exists is
-//! rewritten. A CTE or a function in `FROM` is left alone, and so is a list
-//! longer than the table, which fails as before. A view expanded by then
-//! has become a derived table; `sql_scan::derived_column_lists` renames its
-//! list here, as it does for one written by hand.
+//! "x""). The columns come from the schema, or from the query of a `WITH`
+//! item, so only what is known is rewritten. A function in `FROM` is left
+//! alone, and so is a list longer than the table, which fails as before. A
+//! view expanded by then has become a derived table;
+//! `sql_scan::derived_column_lists` renames its list here, as it does for one
+//! written by hand.
 
-use crate::core::sql_scan::{is_identifier_byte, matching_close, quoted_end, split_top_level};
+use crate::core::sql_scan::{ARRAY_ALIAS, ARRAY_OF_ALL, is_identifier_byte, matching_close, quoted_end, split_top_level};
 
 /// `sql` with each table alias column list written out, `None` when it has
 /// none. `columns_of` gives a table's columns in order, `None` for no table.
@@ -23,18 +24,20 @@ pub(crate) fn rewrite(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>
         return None;
     }
     let ctes = crate::core::rql::views::cte_names(sql);
+    let with = WithItems::of(sql, &ctes, columns_of);
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     for r in crate::core::rql::lock_set::relation_references(sql) {
-        if r.mode != crate::core::mvcc::table_locks::TableMode::AccessShare || ctes.contains(&r.name.to_ascii_lowercase())
-        {
+        if r.mode != crate::core::mvcc::table_locks::TableMode::AccessShare {
             continue;
         }
+        let item = ctes.contains(&r.name.to_ascii_lowercase());
         let Some((alias, list_open, list_close)) = alias_with_list(sql, r.span.end) else { continue };
         let names: Vec<&str> = split_top_level(&sql[list_open + 1..list_close], b',').into_iter().map(str::trim).collect();
         if names.is_empty() || !names.iter().all(|n| plain_name(n)) {
             continue;
         }
-        let Some(columns) = columns_of(&r.name) else { continue };
+        let columns = if item { with.columns(&r.name, r.span.start) } else { columns_of(&r.name) };
+        let Some(columns) = columns else { continue };
         if names.len() > columns.len() {
             continue;
         }
@@ -75,7 +78,12 @@ pub(crate) fn rewrite(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>
         None => rewritten,
     };
     // One over a `*`: a function's query put in its place is often that.
-    let of_tables = |name: &str| if ctes.contains(&name.to_ascii_lowercase()) { None } else { columns_of(name) };
+    let of_tables = |name: &str| match ctes.contains(&name.to_ascii_lowercase()) {
+        // (Not one that is called as a table is, which its own query may read.)
+        true if columns_of(name).is_none() => with.only(name),
+        true => None,
+        false => columns_of(name),
+    };
     let mut rewritten = rewritten;
     for _ in 0..16 {
         match star_list(rewritten.as_deref().unwrap_or(sql), &of_tables) {
@@ -84,6 +92,64 @@ pub(crate) fn rewrite(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>
         }
     }
     rewritten
+}
+
+/// The `WITH` items a statement begins with, and where each is in scope.
+struct WithItems<'a> {
+    sql: &'a str,
+    columns: Vec<(String, Option<Vec<String>>)>,
+}
+
+impl<'a> WithItems<'a> {
+    fn of(sql: &'a str, names: &[String], columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Self {
+        let columns = if names.is_empty() { Vec::new() } else { super::outer_columns::with_columns(sql, columns_of) };
+        WithItems { sql, columns }
+    }
+
+    /// The columns of the one item called `name`.
+    fn only(&self, name: &str) -> Option<Vec<String>> {
+        let mut named = self.columns.iter().filter(|(item, _)| item.eq_ignore_ascii_case(name));
+        let (_, columns) = named.next()?;
+        // (An expression without a name is no column to be read by one.)
+        let columns = columns.clone().filter(|columns| !columns.iter().any(|c| c == "?column?"));
+        columns.filter(|_| named.next().is_none())
+    }
+
+    /// The columns of the item that `name`, written at byte `at`, reads.
+    fn columns(&self, name: &str, at: usize) -> Option<Vec<String>> {
+        use crate::core::rql::lock_set::{cte_at, cte_items, tokens_spanned};
+        let columns = self.only(name)?;
+        let (toks, spans) = tokens_spanned(self.sql);
+        let items = cte_items(&toks);
+        // An item of another clause may have the name too.
+        if items.iter().filter(|item| item.name.eq_ignore_ascii_case(name)).count() != 1 {
+            return None;
+        }
+        cte_at(&items, name, spans.partition_point(|span| span.start < at))?;
+        Some(columns)
+    }
+}
+
+/// Why the array of a query of `*` ([`crate::core::sql_scan::array_subqueries`])
+/// could not be read: it has more columns than one, or they are not known.
+pub(crate) fn unread_array(database: &crate::core::database::Database, sql: &str) -> Option<(&'static str, String)> {
+    let at = sql.find(ARRAY_OF_ALL)?;
+    let close = sql[..at].trim_end().len().checked_sub(1)?;
+    let open = (0..close).rev().find(|open| sql.as_bytes()[*open] == b'(' && matching_close(sql, *open) == Some(close))?;
+    let body_at = open + 1 + (sql[open + 1..].len() - sql[open + 1..].trim_start().len());
+    let known = super::outer_columns::output_columns(sql, body_at, close, &|name: &str| columns_in(database, name));
+    if known.as_ref().is_some_and(|columns| columns.len() > 1) {
+        return Some(("42601", "subquery must return only one column".to_string()));
+    }
+    // A relation that is not there is told of where it is read.
+    let ctes = crate::core::rql::views::cte_names(sql);
+    let missing = crate::core::rql::lock_set::relation_references(&sql[body_at..close]).iter().any(|r| {
+        let name = r.name.to_ascii_lowercase();
+        !name.starts_with("pg_") && !name.contains('.') && !ctes.contains(&name) && database.schema_view(&r.name).is_none()
+    });
+    (!missing).then(|| {
+        ("0A000", "ARRAY(SELECT * …) over this FROM list is not supported; name the column in place of *".to_string())
+    })
 }
 
 /// The first derived table with a column list and a `*` in its select list,
@@ -121,13 +187,14 @@ fn star_list(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Opt
         let body = &sql[body_at..close];
         if names.is_empty()
             || !names.iter().all(|n| plain_name(n))
-            || super::lateral::qualified_references(body).iter().any(|(q, _)| !super::lateral::binds_name(body, q))
+            || alias != ARRAY_ALIAS
+                && super::lateral::qualified_references(body).iter().any(|(q, _)| !super::lateral::binds_name(body, q))
         {
             continue;
         }
         let Some(columns) = super::outer_columns::output_columns(sql, body_at, close, columns_of) else { continue };
         let twice = columns.iter().enumerate().any(|(n, c)| columns[..n].contains(c));
-        if names.len() > columns.len() || twice {
+        if names.len() > columns.len() || twice || alias == ARRAY_ALIAS && columns.len() != 1 {
             continue;
         }
         let items: Vec<String> = columns
@@ -151,15 +218,17 @@ fn star_list(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Opt
 
 /// [`rewrite`] over `database`'s tables, their visible columns.
 pub(crate) fn rewrite_in(database: &crate::core::database::Database, sql: &str) -> Option<String> {
-    rewrite(sql, &|name: &str| {
-        database.schema_view(name).map(|view| {
-            view.schema()
-                .fields
-                .iter()
-                .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name))
-                .map(|f| f.name.clone())
-                .collect()
-        })
+    rewrite(sql, &|name: &str| columns_in(database, name))
+}
+
+fn columns_in(database: &crate::core::database::Database, name: &str) -> Option<Vec<String>> {
+    database.schema_view(name).map(|view| {
+        view.schema()
+            .fields
+            .iter()
+            .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name))
+            .map(|f| f.name.clone())
+            .collect()
     })
 }
 
@@ -270,6 +339,49 @@ mod tests {
         ] {
             assert_eq!(rewrite(kept, &columns), None, "{kept}");
         }
+    }
+
+    #[test]
+    fn a_list_over_a_with_item_or_a_function_names_its_columns() {
+        for (sql, there) in [
+            (
+                "WITH g AS (SELECT id, v FROM ga) SELECT x.a FROM g AS x(a)",
+                r#"WITH g AS (SELECT id, v FROM ga) SELECT x.a FROM (SELECT "id" AS a, "v" FROM g) AS x"#,
+            ),
+            (
+                "WITH g(p, q) AS (SELECT * FROM ga) SELECT * FROM g x(a)",
+                r#"WITH g(p, q) AS (SELECT * FROM ga) SELECT * FROM (SELECT "p" AS a, "q", "v" FROM g) AS x"#,
+            ),
+            (
+                "WITH g AS (VALUES (1, 2)) SELECT * FROM g AS x(a, b)",
+                r#"WITH g AS (VALUES (1, 2)) SELECT * FROM (SELECT "column1" AS a, "column2" AS b FROM g) AS x"#,
+            ),
+            (
+                "WITH g AS (SELECT * FROM generate_series(1, 2)) SELECT z.q FROM g AS z(q)",
+                r#"WITH g AS (SELECT * FROM generate_series(1, 2)) SELECT z.q FROM (SELECT "generate_series" AS q FROM g) AS z"#,
+            ),
+            (
+                "SELECT q FROM (SELECT * FROM generate_series(1, 2) s) AS z(q)",
+                r#"SELECT q FROM (SELECT "s" AS q FROM (SELECT * FROM generate_series(1, 2) s) AS __listed) AS z"#,
+            ),
+        ] {
+            assert_eq!(rewrite(sql, &columns).as_deref(), Some(there), "{sql}");
+        }
+        for kept in [
+            // The table, not the item its query is of; an item out of scope.
+            "WITH g AS (SELECT 1) SELECT * FROM g AS x(a)",
+            "SELECT * FROM (WITH g AS (SELECT id FROM ga) SELECT 1) y, g AS x(a)",
+            "SELECT q FROM (SELECT * FROM unnest(a, b)) AS z(q)",
+        ] {
+            assert_eq!(rewrite(kept, &columns), None, "{kept}");
+        }
+        let all = crate::core::sql_scan::array_subqueries("SELECT ARRAY(SELECT * FROM (SELECT id FROM ga) g)").into_owned();
+        assert_eq!(
+            rewrite(&all, &columns).as_deref(),
+            Some(r#"SELECT COALESCE((SELECT array_agg(__arr_v) FROM (SELECT "id" AS __arr_v FROM (SELECT * FROM (SELECT id FROM ga) g) AS __listed) AS __arr), '{}'::text[])"#)
+        );
+        let two = crate::core::sql_scan::array_subqueries("SELECT ARRAY(SELECT * FROM ga)").into_owned();
+        assert_eq!(rewrite(&two, &columns), None);
     }
 
     #[test]

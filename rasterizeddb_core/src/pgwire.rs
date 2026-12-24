@@ -13919,6 +13919,9 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Cow::Owned(text) = crate::core::sql_scan::array_subqueries(&stmt) {
         stmt = Cow::Owned(text);
     }
+    if crate::core::sql_scan::array_of_columns(&stmt) {
+        return Err(("42601", "subquery must return only one column".to_string()));
+    }
     // `FROM t, (SELECT …) x` as a CROSS JOIN (`subquery::comma_derived_tables`).
     let comma = crate::core::rql::subquery::comma_derived_tables(&stmt);
     take(&mut stmt, comma);
@@ -16400,6 +16403,13 @@ where
         }
         None => stmt,
     };
+    if let Some((code, message)) = crate::core::rql::table_column_lists::unread_array(database, stmt) {
+        if let Some(c) = &catalog {
+            crate::core::rql::cte::drop_temps(database, &c.temps, effective_tx).await;
+        }
+        fail_statement(state, stream, code, &message).await?;
+        return Ok(());
+    }
     // A correlated scalar subquery (`(SELECT max(v) FROM u WHERE u.k =
     // t.k)`), as the `LATERAL` join it means (`rql::correlated`), before the
     // passes that materialise such joins.
