@@ -2005,6 +2005,51 @@ fn catalogue_guard(state: &SessionState, stmt: &str) -> Option<(&'static str, St
     crate::core::rql::privileges::catalog_refusal(stmt)
 }
 
+/// [`session_values::with_user`], for `rql::read_as`.
+pub(crate) fn with_user(sql: &str, user: &str) -> Option<String> {
+    session_values::with_user(sql, user)
+}
+
+/// `query`, one a view or a function's body brings into a statement, with
+/// each `tableoid` in it as its value, and whether a partitioned table it
+/// reads has to bring the columns [`TABLEOID_COLUMNS`] along; `None` when it
+/// names none.
+pub(crate) async fn with_tableoids(
+    database: &Arc<Database>,
+    query: &str,
+    tx: Option<crate::core::mvcc::transaction::TxId>,
+) -> Result<Option<(String, bool)>, (&'static str, String)> {
+    let Some(text) = table_oids::rewrite(database, &[], query, tx, false).await? else { return Ok(None) };
+    let brings = text.contains(table_oids::READ_OID);
+    Ok(Some((text, brings)))
+}
+
+/// What the partitions of a table bring along for its `tableoid`.
+pub(crate) const TABLEOID_COLUMNS: [&str; 2] = [table_oids::READ_OID, table_oids::READ_NAME];
+
+/// `text` with every call in it as its body, that of a `SECURITY DEFINER`
+/// function to be read as its owner (`rql::read_as`), whose tables get marks
+/// of `marks`; `None` when there is no call. A session that administers may
+/// call any, and what such a function reads is asked of its owner here; for
+/// another role both were asked before (`definer_refusal`).
+async fn inline_as_owners(
+    database: &Arc<Database>,
+    state: &SessionState,
+    text: &str,
+    marks: &crate::core::rql::view_marks::Marks,
+) -> Result<Option<String>, (&'static str, String)> {
+    use crate::core::rql::{functions, read_as, view_marks::Who};
+    if !functions::has_functions(database) {
+        return Ok(None);
+    }
+    let who = Who { role: state.principal.name.clone(), superuser: !policy_paths::held_role(state) };
+    let reader = read_as::Reader { who, apart: false };
+    let ask = state.principal.may_administer() && state.role_rights() && !state.system_catalog && !state.system_statement;
+    let read = std::sync::atomic::AtomicUsize::new(0);
+    let bodies = read_as::Bodies { marks, reader: &reader, callers: false, ask, within: &[], read: &read };
+    functions::inline_calls_as(database, text, state.current_tx(), None, &bodies).await
+}
+
 /// `text`, a statement whose views are written out, with the calls their
 /// queries make put in; `None` when there are none. `reader`, a role that
 /// does not administer, must hold EXECUTE on each; `None` asks nothing.
@@ -2013,11 +2058,12 @@ async fn put_in_view_calls(
     state: &SessionState,
     text: &str,
     reader: Option<&str>,
+    marks: &crate::core::rql::view_marks::Marks,
 ) -> Result<Option<String>, (&'static str, String)> {
     use crate::core::rql::functions::inline_calls;
     let tx = state.current_tx();
     if reader.is_none() {
-        return inline_calls(database, text, tx, None, false).await;
+        return inline_as_owners(database, state, text, marks).await;
     }
     // As for the statement's own calls: the invoker's functions first, then
     // the SECURITY DEFINER ones, whose bodies are their owners'.
@@ -2026,7 +2072,7 @@ async fn put_in_view_calls(
     if let Some(refusal) = privilege_statements::definer_refusal(database, state, left).await {
         return Err(refusal);
     }
-    Ok(inline_calls(database, left, tx, None, false).await?.or(invokers))
+    Ok(inline_as_owners(database, state, left, marks).await?.or(invokers))
 }
 
 /// The refusal of `stmt` for a function that a view it reads calls and
@@ -2040,7 +2086,8 @@ async fn view_calls_refusal(
     reader?;
     // A failure of the expansion is reported where it is done.
     let expanded = crate::core::rql::views::expand(database, stmt, state.current_tx(), Default::default()).await.ok()??;
-    put_in_view_calls(database, state, &expanded, reader).await.err()
+    let marks = crate::core::rql::view_marks::Marks::new(database);
+    put_in_view_calls(database, state, &expanded, reader, &marks).await.err()
 }
 
 /// Runs `fut`, a statement run for another, outside the reply hold.
@@ -6442,7 +6489,13 @@ async fn held_to_policies(
         Ok(applied) => applied,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
-    let Some(text) = applied.text.take() else { return Ok(Ok(applied)) };
+    let Some(mut text) = applied.text.take() else { return Ok(Ok(applied)) };
+    if applied.bare {
+        text = match rewrite_statement_text(database, &text) {
+            Ok(again) => again.into_owned(),
+            Err((code, message)) => return Ok(Err((code.to_string(), message))),
+        };
+    }
     let text = if expand && crate::core::rql::declared_partitions::may_name_a_parent(database, &text).await {
         use declared_partition_statements::Rewrite;
         match Box::pin(declared_partition_statements::rewrite(database, state, &text, tx, source)).await? {
@@ -14724,8 +14777,16 @@ where
     // them so, and puts the functions in when a row needs them
     // (`rql::stored_calls`). Put in here all the same, for the role's
     // EXECUTE and the errors of a call that cannot be made.
+    // What they read is marked with who reads it, as what a view reads is:
+    // good until this statement ends, as a part of it may run as a statement
+    // of its own.
+    let view_marks = crate::core::rql::view_marks::Marks::new(database);
     let inlined_calls;
-    let stmt = match crate::core::rql::functions::inline_calls(database, stmt, state.current_tx(), sequence_role, sequence_role.is_some()).await {
+    let put_in = match sequence_role {
+        Some(role) => crate::core::rql::functions::inline_calls(database, stmt, state.current_tx(), Some(role), true).await,
+        None => inline_as_owners(database, state, stmt, &view_marks).await,
+    };
+    let stmt = match put_in {
         Ok(None) => stmt,
         Ok(Some(_)) if declares => stmt,
         Err(("0A000", message)) if declares && message.starts_with("PL/pgSQL function ") => {
@@ -14772,7 +14833,10 @@ where
     // views (`rql::privileges`).
     if crate::core::rql::views::table_ddl(stmt).is_none()
         && !state.partition_internal
-        && let Some((code, message)) = privilege_statements::check(database, state, stmt).await
+        && let Some((code, message)) = match privilege_statements::check(database, state, stmt).await {
+            None => privilege_statements::view_owners_refusal(database, state, stmt).await,
+            refusal => refusal,
+        }
     {
         fail_statement(state, stream, code, &message).await?;
         return Ok(());
@@ -14798,7 +14862,7 @@ where
             fail_statement(state, stream, code, &message).await?;
             return Ok(());
         }
-        match crate::core::rql::functions::inline_calls(database, stmt, state.current_tx(), None, false).await {
+        match inline_as_owners(database, state, stmt, &view_marks).await {
             Ok(None) => stmt,
             Ok(Some(_)) if declares => stmt,
             Ok(Some(text)) => match rewrite_statement_text(database, &text) {
@@ -14842,13 +14906,16 @@ where
     }
     let expanded_views;
     let mut stores_read = false;
-    // Good until this statement ends: a part of it may run as a statement of
-    // its own.
-    let view_marks = crate::core::rql::view_marks::Marks::new(database);
     let stmt = if database.has_table(crate::core::rql::views::VIEW_TABLE) {
+        let session = crate::core::rql::view_marks::Who {
+            role: state.principal.name.clone(),
+            superuser: !policy_paths::held_role(state),
+        };
         let options = crate::core::rql::views::ExpandOptions {
             writing_materialized: state.refreshing_materialized.as_deref(),
             marks: Some(&view_marks),
+            bare_for: Some(&session),
+            ..Default::default()
         };
         // A rollup's store is read only through its view: named in what a
         // function's body put in, it is refused before the views are.
@@ -14867,7 +14934,7 @@ where
                 // when the statement's own were put in. EXECUTE is asked of
                 // the role that reads the view, as in PostgreSQL, which asks
                 // the view's owner for the tables only.
-                let text = match put_in_view_calls(database, state, &text, reader.as_deref().filter(|_| !views_checked)).await {
+                let text = match put_in_view_calls(database, state, &text, reader.as_deref().filter(|_| !views_checked), &view_marks).await {
                     Ok(Some(inlined)) if stores(&inlined) > stores(&text) => {
                         let named = format!("permission denied: \"{}…\" is a system catalog", crate::core::rql::rollups::STORE);
                         return fail_statement(state, stream, "42501", &named).await;
@@ -14933,6 +15000,37 @@ where
             .iter()
             .any(|r| r.is_written() && database.declared_partitions.contains(&r.name))
         && (role_scoped || trigger_exec::firing(database, state, stmt).await.is_some());
+    // What a view reads of a partitioned table is held to its owner's
+    // policies, or to none, while the table still has its name: it is the
+    // table then that the partitions are listed for, with the WHERE that
+    // reaches some of them, and not a derived one around it.
+    let held_parents;
+    let mut held_already = false;
+    let stmt = if names_a_parent
+        && crate::core::rql::view_marks::may_be_in(stmt)
+        && ["SELECT", "WITH", "("].iter().any(|word| match *word {
+            "(" => stmt.trim_start().starts_with('('),
+            word => crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), word),
+        })
+        && !crate::core::rql::lock_set::relation_references(stmt).iter().any(|r| r.is_written())
+    {
+        match Box::pin(held_to_policies(database, state, stmt, &locked, false, &mut owned_tx, &mut source)).await? {
+            Ok(applied) => {
+                held_already = true;
+                match applied.text {
+                    Some(text) => {
+                        crate::core::rql::prepared::note_rewritten();
+                        held_parents = text;
+                        held_parents.as_str()
+                    }
+                    None => stmt,
+                }
+            }
+            Err((code, message)) => return fail_statement(state, stream, &code, &message).await,
+        }
+    } else {
+        stmt
+    };
     if names_a_parent {
         // The catalogue reads above (privileges, views, functions) took the
         // statement's snapshot in a block. It is taken anew once the parents
@@ -15028,7 +15126,7 @@ where
     let mut rls_checks: Vec<crate::core::rql::policies::RowChecks> = Vec::new();
     let mut policy_names = std::collections::HashSet::new();
     let mut policy_reads = std::collections::HashSet::new();
-    let stmt = if role_scoped || crate::core::rql::view_marks::may_be_in(stmt) {
+    let stmt = if !held_already && (role_scoped || crate::core::rql::view_marks::may_be_in(stmt)) {
         // A write still naming a partitioned parent reaches no partition: it
         // is held as it stands, and changes no row.
         let of_no_partition = database.has_table(crate::core::rql::declared_partitions::PART_TABLE)

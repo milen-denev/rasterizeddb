@@ -38,13 +38,23 @@ pub(super) async fn held_refusal(database: &Arc<Database>, state: &SessionState,
         }
         let mut text = read.clone();
         // A body that cannot be put in is run instead, and held as it runs.
-        if let Ok(Some(inlined)) = functions::inline_calls(database, &text, tx, None, false).await {
+        // What a `SECURITY DEFINER` one reads is its owner's to read, and that
+        // role's policies hold it: for a superuser, whom none does.
+        let put_in = match superuser {
+            true => super::inline_as_owners(database, state, &text, &marks).await,
+            false => functions::inline_calls(database, &text, tx, None, false).await,
+        };
+        if let Ok(Some(inlined)) = put_in {
             text = inlined;
         }
-        match views::expand(database, &text, tx, views::ExpandOptions { writing_materialized: None, marks: Some(&marks) }).await {
+        match views::expand(database, &text, tx, views::ExpandOptions { marks: Some(&marks), ..Default::default() }).await {
             Ok(None) => {}
             Ok(Some(expanded)) => {
-                text = match functions::inline_calls(database, &expanded, tx, None, false).await {
+                let put_in = match superuser {
+                    true => super::inline_as_owners(database, state, &expanded, &marks).await,
+                    false => functions::inline_calls(database, &expanded, tx, None, false).await,
+                };
+                text = match put_in {
                     Ok(Some(inlined)) => inlined,
                     _ => expanded,
                 };

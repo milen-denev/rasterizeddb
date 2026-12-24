@@ -1407,6 +1407,26 @@ pub struct ExpandOptions<'a> {
     /// Where to mark the tables with row-level security that the views read
     /// (`rql::view_marks`): for a text that is held to its policies next.
     pub marks: Option<&'a crate::core::rql::view_marks::Marks>,
+    /// Who `current_user` is in that text, if not the statement's role.
+    pub user: Option<&'a crate::core::rql::view_marks::Who>,
+    /// The statement's role, where the text is the statement's own
+    /// ([`Reads::bare_for`]).
+    pub bare_for: Option<&'a crate::core::rql::view_marks::Who>,
+    /// Refuse a view that is read as its reader: the text around it is read
+    /// as somebody else.
+    pub refuse_invokers: bool,
+}
+
+/// Whose policies hold what a query reads ([`with_marks`]).
+pub(crate) struct Reads<'a> {
+    pub owner: &'a crate::core::rql::view_marks::Who,
+    /// `view_marks::Read::user`.
+    pub user: Option<&'a crate::core::rql::view_marks::Who>,
+    /// The statement's role, for a query put into its own text: a table
+    /// whose policies hold neither it nor the owner is left as it is.
+    pub bare_for: Option<&'a crate::core::rql::view_marks::Who>,
+    /// What reads it, for a message.
+    pub by: &'a str,
 }
 
 /// `query`, the one of `view`, with a mark on each table in it that has
@@ -1419,11 +1439,15 @@ fn marked<'a>(
     view: &'a ViewDef,
     query: String,
     marks: &'a crate::core::rql::view_marks::Marks,
+    options: ExpandOptions<'a>,
     tx: Option<TxId>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, Refusal>> + Send + 'a>> {
-    use crate::core::rql::lock_set::{cte_at, cte_items, is_kw, relation_references, tokens_spanned};
     use crate::core::rql::{policies, privileges, view_marks};
     Box::pin(async move {
+        if view.invoker && options.refuse_invokers {
+            let message = format!("a row-level security policy held for a view's owner cannot read view \"{}\", which is read as its reader", view.name);
+            return Err(refusal("0A000", message));
+        }
         if view.invoker || !database.has_table(privileges::ACL_TABLE) {
             return Ok(query);
         }
@@ -1433,34 +1457,91 @@ fn marked<'a>(
         }
         // One with no owner is read by superusers alone.
         let Some(owner) = privileges::owner_of(&rows, &view.name) else { return Ok(query) };
-        let query = crate::core::sql_scan::spaced_identifiers(&query).unwrap_or(query);
-        let references = relation_references(&query);
-        let names: Vec<String> = references.iter().map(|r| r.name.clone()).collect();
-        let governed = policies::governed_among(database, &rows, &names, tx).await.map_err(|e| refusal("XX000", e))?;
-        if governed.is_empty() {
-            return Ok(query);
-        }
         let superuser = crate::auth::is_superuser(database, owner, tx).await;
-        let mut replaced: Vec<(std::ops::Range<usize>, String)> = Vec::new();
-        {
-            let (toks, spans) = tokens_spanned(&query);
-            let items = cte_items(&toks);
-            for r in references.iter().filter(|r| governed.contains(&r.name)) {
-                let Ok(at) = spans.binary_search_by_key(&r.span.start, |s| s.start) else {
-                    let message = format!("table {} with row-level security is read by view {} in a way that cannot be held to its policies", r.name, view.name);
-                    return Err(refusal("0A000", message));
-                };
-                if spans[at] == r.span && cte_at(&items, &r.name, at).is_some() {
-                    continue;
-                }
-                let start = if at > 0 && is_kw(&toks[at - 1], "ONLY") { spans[at - 1].start } else { r.span.start };
-                let mark = marks.of(view_marks::Read { relation: r.name.clone(), owner: owner.to_string(), superuser });
-                let read = format!("(SELECT * FROM {} AS {mark})", &query[start..r.span.end]);
-                replaced.push((start..r.span.end, if r.aliased { read } else { format!("{read} AS {}", quote_ident(&r.name)) }));
-            }
-        }
-        Ok(if replaced.is_empty() { query } else { crate::core::sql_scan::put_in(&query, replaced) })
+        let owner = view_marks::Who { role: owner.to_string(), superuser };
+        let by = format!("view {}", view.name);
+        let reads = Reads { owner: &owner, user: options.user, bare_for: options.bare_for, by: &by };
+        with_marks(database, query, &reads, marks, tx).await
     })
+}
+
+/// `query` with a mark, as `reads` says, on each table in it that has
+/// row-level security and no mark yet.
+pub(crate) async fn with_marks(
+    database: &Arc<Database>,
+    query: String,
+    reads: &Reads<'_>,
+    marks: &crate::core::rql::view_marks::Marks,
+    tx: Option<TxId>,
+) -> Result<String, Refusal> {
+    use crate::core::rql::lock_set::{Tok, column_key, cte_at, cte_items, is_kw, relation_references, reserved, tokens_spanned};
+    use crate::core::rql::{policies, privileges, view_marks};
+    let rows = privileges::load_shared(database, tx).await.map_err(|e| privileges::unreadable("privilege", &e.to_string()))?;
+    if !rows.iter().any(|r| r.privilege == policies::RLS) {
+        return Ok(query);
+    }
+    let query = crate::core::sql_scan::spaced_identifiers(&query).unwrap_or(query);
+    let names: Vec<String> = relation_references(&query).into_iter().map(|r| r.name).collect();
+    let governed = policies::governed_among(database, &rows, &names, tx).await.map_err(|e| refusal("XX000", e))?;
+    let held = match reads.bare_for {
+        Some(reader) => policies::held_among(database, &rows, governed, &[reader, reads.owner], tx).await.map_err(|e| refusal("XX000", e))?,
+        None => governed,
+    };
+    if held.is_empty() {
+        return Ok(query);
+    }
+    // A `tableoid` is read of the table here: a derived one has none.
+    let (query, brings) = match Box::pin(crate::pgwire::with_tableoids(database, &query, tx)).await? {
+        Some((text, brings)) => (text, brings),
+        None => (query, false),
+    };
+    let mut replaced: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    {
+        let references = relation_references(&query);
+        let (toks, spans) = tokens_spanned(&query);
+        let items = cte_items(&toks);
+        let alias_at = |next: usize| if toks.get(next).is_some_and(|t| is_kw(t, "AS")) { next + 1 } else { next };
+        for r in references.iter().filter(|r| held.contains(&r.name)) {
+            let Ok(at) = spans.binary_search_by_key(&r.span.start, |s| s.start) else {
+                let message = format!("table {} with row-level security is read by {} in a way that cannot be held to its policies", r.name, reads.by);
+                return Err(refusal("0A000", message));
+            };
+            if spans[at] == r.span && cte_at(&items, &r.name, at).is_some() {
+                continue;
+            }
+            let next = spans.partition_point(|s| s.start < r.span.end);
+            if let Some(Tok::Word { text, quoted }) = toks.get(alias_at(next))
+                && view_marks::read_of(database, &column_key(text, *quoted)).is_some()
+            {
+                continue;
+            }
+            let only = |i: usize| toks.get(i).is_some_and(|t| is_kw(t, "ONLY"));
+            // `ONLY t`, and `ONLY (t)`, whose alias stands after the `)`.
+            let (span, table, aliased) = if at > 1
+                && toks[at - 1] == Tok::Punct('(')
+                && only(at - 2)
+                && toks.get(next) == Some(&Tok::Punct(')'))
+            {
+                let aliased = match toks.get(next + 1) {
+                    Some(t @ Tok::Word { quoted, .. }) => *quoted || is_kw(t, "AS") || !reserved(t),
+                    _ => false,
+                };
+                (spans[at - 2].start..spans[next].end, format!("ONLY {}", &query[r.span.clone()]), aliased)
+            } else if at > 0 && only(at - 1) {
+                (spans[at - 1].start..r.span.end, query[spans[at - 1].start..r.span.end].to_string(), r.aliased)
+            } else {
+                (r.span.clone(), query[r.span.clone()].to_string(), r.aliased)
+            };
+            let mark = marks.of(view_marks::Read { relation: r.name.clone(), owner: reads.owner.clone(), user: reads.user.cloned() });
+            let columns = match brings && database.declared_partitions.contains(&r.name) {
+                true => format!("*, {}", crate::pgwire::TABLEOID_COLUMNS.join(", ")),
+                false => "*".to_string(),
+            };
+            let read = format!("(SELECT {columns} FROM {table} AS {mark})");
+            replaced.push((span, if aliased { read } else { format!("{read} AS {}", quote_ident(&r.name)) }));
+        }
+    }
+    Ok(if replaced.is_empty() { query } else { crate::core::sql_scan::put_in(&query, replaced) })
 }
 
 /// A view's stored `query` as this session reads it.
@@ -1614,7 +1695,7 @@ pub async fn expand(
                         continue 'pass;
                     }
                     let query = match options.marks {
-                        Some(marks) => marked(database, view, query, marks, tx).await?,
+                        Some(marks) => marked(database, view, query, marks, options, tx).await?,
                         None => query,
                     };
                     let derived = if r.aliased {

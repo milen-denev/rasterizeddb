@@ -1306,6 +1306,85 @@ fn rewrite_values(sql: &str, session: &Session) -> Result<Option<String>, (&'sta
     Ok(Some(out))
 }
 
+/// `sql`, which runs as `user` inside another role's statement (the body of
+/// a `SECURITY DEFINER` function, the policies of what it reads), with that
+/// role for `current_user`, and as the role a privilege function that names
+/// none asks about. `None` when it names neither. The session's other values
+/// are left for [`rewrite`].
+pub(crate) fn with_user(sql: &str, user: &str) -> Option<String> {
+    let names_the_user = ["current_user", "current_role", "user"].iter().any(|w| contains_ignore_ascii_case(sql, w.as_bytes()));
+    if !names_the_user && !names_privilege_function(sql) {
+        return None;
+    }
+    let bare_user = asks_for_user(sql);
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 32);
+    let mut copied = 0usize;
+    let mut opens: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if bytes[i] == b'(' {
+            opens.push(i);
+        } else if bytes[i] == b')' {
+            opens.pop();
+        }
+        let starts_word = is_identifier_byte(bytes[i])
+            && !bytes[i].is_ascii_digit()
+            && (i == 0 || !(is_identifier_byte(bytes[i - 1]) || bytes[i - 1] == b'.' || bytes[i - 1] == b'"' || bytes[i - 1] == b'$'));
+        if !starts_word {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < bytes.len() && is_identifier_byte(bytes[j]) {
+            j += 1;
+        }
+        let word = sql[i..j].to_ascii_lowercase();
+        let next = sql[j..].trim_start();
+        let before = previous_word(sql, i);
+        if next.starts_with('(') && PRIVILEGE_FUNCTIONS.contains(&word.as_str()) {
+            let open = sql.len() - next.len();
+            let named = if word == "has_column_privilege" { 4 } else { 3 };
+            let args = matching_close(sql, open).map(|close| crate::core::sql_scan::split_top_level(&sql[open + 1..close], b',').len());
+            if args == Some(named - 1) {
+                out.push_str(&sql[copied..=open]);
+                out.push_str(&format!("{}, ", literal(user)));
+                copied = open + 1;
+            }
+            i = j;
+            continue;
+        }
+        let is_the_user = match word.as_str() {
+            "current_user" | "current_role" => true,
+            // As [`rewrite_values`] tells it from a column.
+            "user" => {
+                bare_user
+                    && (sql[..i].trim_end().ends_with(|c: char| "(,=<>|".contains(c))
+                        || before.is_some_and(|w| w.eq_ignore_ascii_case("SELECT")))
+            }
+            _ => false,
+        };
+        if is_the_user && !next.starts_with(['.', '(']) && !before.is_some_and(|w| w.eq_ignore_ascii_case("AS")) {
+            out.push_str(&sql[copied..i]);
+            out.push_str(&literal(user));
+            if stands_alone_as_select_item(sql, opens.last().map_or(0, |p| p + 1), i, j, !opens.is_empty()) {
+                out.push_str(&format!(" AS \"{word}\""));
+            }
+            copied = j;
+        }
+        i = j;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&sql[copied..]);
+    Some(out)
+}
+
 /// Where the change stream stands, as `X/Y`: where customers share the
 /// server, their own database's.
 fn wal_position(session: &Session) -> String {

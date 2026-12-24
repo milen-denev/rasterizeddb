@@ -23,6 +23,7 @@ use rclite::Arc;
 
 use super::column_default::{ColumnDefault, declared_for};
 use super::lexer_s1::InsertRowData;
+use super::view_marks::Who;
 use crate::core::database::Database;
 use crate::core::db_type::DbType;
 use crate::core::mvcc::TxId;
@@ -306,26 +307,36 @@ pub(crate) fn allowed<'a>(
 async fn may_use(database: &Arc<Database>, default: &ColumnDefault, tx: TxId) -> Result<(), String> {
     use super::{functions, views};
     use crate::pgwire::privilege_statements;
-    let Some((role, false)) = crate::core::ledger_hooks::session() else { return Ok(()) };
+    let Some((role, superuser)) = crate::core::ledger_hooks::session() else { return Ok(()) };
     let tx = in_block(tx);
+    // A superuser may call and read anything. What a view reads, and a
+    // `SECURITY DEFINER` function, is held to its owner's policies all the same.
+    if superuser {
+        let rows = super::privileges::load_shared(database, tx).await.map_err(|e| said(super::privileges::unreadable("privilege", &e)))?;
+        if !rows.iter().any(|r| r.privilege == super::policies::RLS) {
+            return Ok(());
+        }
+    }
+    let asked = (!superuser).then_some(role.as_str());
     let written = default.written.as_deref().unwrap_or(&default.expression);
     let mut text = crate::core::sql_scan::fold_core_statement(&format!("SELECT {written}")).into_owned();
-    if let Some(put_in) = functions::inline_calls(database, &text, tx, Some(&role), true).await.map_err(said)? {
+    if let Some(put_in) = functions::inline_calls(database, &text, tx, asked, true).await.map_err(said)? {
         text = put_in;
     }
-    if !super::lock_set::relation_references(&text).is_empty()
+    if !superuser
+        && !super::lock_set::relation_references(&text).is_empty()
         && let Some(refusal) = privilege_statements::check_role(database, &role, tx, &text).await
     {
         return Err(said(refusal));
     }
-    if let Some(refusal) = privilege_statements::definer_refusal_of(database, &role, tx, &text).await {
+    if let Some(refusal) = privilege_statements::definer_refusal_of(database, asked, tx, &text).await {
         return Err(said(refusal));
     }
     // A function a view's query calls is the reader's to be allowed.
     if let Some(expanded) = views::expand(database, &text, tx, views::ExpandOptions::default()).await.map_err(said)? {
-        functions::inline_calls(database, &expanded, tx, Some(&role), true).await.map_err(said)?;
+        functions::inline_calls(database, &expanded, tx, asked, true).await.map_err(said)?;
     }
-    let mut held = is_held(database, &role, &text, tx).await?;
+    let mut held = is_held(database, Who { role: role.clone(), superuser }, &text, tx).await?;
     // What a `SECURITY DEFINER` function reads is held to its owner's
     // policies.
     let definers = functions::called_routines(database, &text);
@@ -334,12 +345,11 @@ async fn may_use(database: &Arc<Database>, default: &ColumnDefault, tx: TxId) ->
         for name in definers {
             // (One with no owner was refused above.)
             let Some(owner) = super::privileges::owner_of(&rows, &format!("@function:{name}")) else { continue };
-            if crate::auth::is_superuser(database, owner, tx).await {
-                continue;
-            }
+            // (A superuser is held to nothing, but a view it reads may be.)
+            let who = Who { role: owner.to_string(), superuser: crate::auth::is_superuser(database, owner, tx).await };
             for routine in functions::load(database, Some(&name), tx).await.map_err(|e| format!("XX000: {e}"))? {
-                let body = functions::body_to_read(database, &routine.body, tx, owner).await.map_err(said)?.unwrap_or(routine.body);
-                held |= is_held(database, owner, &body, tx).await?;
+                let body = functions::body_to_read(database, &routine.body, tx, (!who.superuser).then_some(owner)).await.map_err(said)?.unwrap_or(routine.body);
+                held |= is_held(database, who.clone(), &body, tx).await?;
             }
         }
     }
@@ -353,19 +363,29 @@ async fn may_use(database: &Arc<Database>, default: &ColumnDefault, tx: TxId) ->
     Ok(())
 }
 
-/// Whether a policy holds `role` on a table that `text` reads, the views in
-/// it written out.
-async fn is_held(database: &Arc<Database>, role: &str, text: &str, tx: Option<TxId>) -> Result<bool, String> {
-    use super::{functions, policies, views};
+/// Whether a policy holds a role on a table that `text`, which runs as `who`,
+/// reads: `who` itself, or the owner of a view or a function in it.
+async fn is_held(database: &Arc<Database>, who: Who, text: &str, tx: Option<TxId>) -> Result<bool, String> {
+    use super::{functions, policies, read_as, views};
     let marks = super::view_marks::Marks::new(database);
-    let options = views::ExpandOptions { marks: Some(&marks), ..Default::default() };
+    let options = views::ExpandOptions { marks: Some(&marks), bare_for: Some(&who), ..Default::default() };
     let expanded = match views::expand(database, text, tx, options).await.map_err(said)? {
-        Some(expanded) => functions::inline_calls(database, &expanded, tx, None, true).await.map_err(said)?.or(Some(expanded)),
+        Some(expanded) => {
+            let reader = read_as::Reader { who: who.clone(), apart: false };
+            let read = std::sync::atomic::AtomicUsize::new(0);
+            let bodies = read_as::Bodies { marks: &marks, reader: &reader, callers: false, ask: false, within: &[], read: &read };
+            match functions::inline_calls_as(database, &expanded, tx, None, &bodies).await {
+                Ok(inlined) => Some(inlined.unwrap_or(expanded)),
+                // What that function reads is not known here.
+                Err(("0A000", _)) => return Ok(true),
+                Err(refusal) => return Err(said(refusal)),
+            }
+        }
         None => None,
     };
     // A body's `TABLE t` as the SELECT it is.
     let read = crate::core::sql_scan::statement_shorthands(expanded.as_deref().unwrap_or(text));
-    let actor = policies::Actor { role, superuser: false };
+    let actor = policies::Actor { role: &who.role, superuser: who.superuser };
     Ok(policies::context(database, &read, &actor, tx).await.map_err(said)?.is_some())
 }
 

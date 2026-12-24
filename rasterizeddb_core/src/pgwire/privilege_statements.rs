@@ -1201,7 +1201,7 @@ async fn check_reading(
         // the owner must hold them on every relation under it, so revoking
         // them from the owner closes the view too.
         if let Some(view) = view
-            && let Some(refusal) = Box::pin(view_owner_refusal(database, &rows, tx, me, &view, privilege, 0)).await
+            && let Some(refusal) = Box::pin(view_owner_refusal(database, &rows, tx, Some(me), &view, privilege, 0)).await
         {
             return Some(refusal);
         }
@@ -1226,7 +1226,7 @@ async fn default_refusal(
         if let Err(("42501", message)) = crate::core::rql::functions::inline_calls(database, text, tx, Some(me), true).await {
             return Some(("42501", message));
         }
-        if let Some(refusal) = Box::pin(definer_refusal_of(database, me, tx, text)).await {
+        if let Some(refusal) = Box::pin(definer_refusal_of(database, Some(me), tx, text)).await {
             return Some(refusal);
         }
     }
@@ -1858,13 +1858,15 @@ const VIEW_DEPTH: usize = 32;
 /// The refusal when `view`'s owner lacks `privilege` on a relation its query
 /// reads, following views under it with their own owners' rights; `None`
 /// when the owner holds every one. `reader`'s rights are asked for what a view
-/// `WITH (security_invoker = true)` reads. An unowned view, a view nested past
-/// [`VIEW_DEPTH`], or a catalogue that cannot be read refuses.
+/// `WITH (security_invoker = true)` reads, `None` for a superuser's. An unowned
+/// view, a view nested past [`VIEW_DEPTH`], or a catalogue that cannot be read
+/// refuses. For a superuser only an owner with a role of its own is asked:
+/// what no role owns was made without one, and is read as before.
 fn view_owner_refusal<'a>(
     database: &'a Arc<Database>,
     rows: &'a [AclRow],
     tx: Option<TxId>,
-    reader: &'a str,
+    reader: Option<&'a str>,
     view: &'a crate::core::rql::views::ViewDef,
     privilege: &'a str,
     depth: usize,
@@ -1873,13 +1875,24 @@ fn view_owner_refusal<'a>(
         if depth >= VIEW_DEPTH {
             return Some(("42501", format!("permission denied for view {}: views nest too deeply to check", view.name)));
         }
+        // What is kept in a materialized view is read as it is.
+        if reader.is_none() && view.kind != crate::core::rql::views::ViewKind::View {
+            return None;
+        }
         let Some(owner) = privileges::owner_of(rows, &view.name) else {
+            if reader.is_none() {
+                return None;
+            }
             return Some(("42501", format!("permission denied for view {}: it has no owner", view.name)));
         };
         // One `WITH (security_invoker = true)` is read with its reader's
         // rights, also through a view that is not, as in PostgreSQL.
-        let owner = if view.invoker { reader } else { owner };
-        let superuser = crate::auth::is_superuser(database, owner, tx).await;
+        let (owner, superuser) = match (view.invoker, reader) {
+            (true, None) => (owner, true),
+            (true, Some(reader)) => (reader, crate::auth::is_superuser(database, reader, tx).await),
+            (false, Some(_)) => (owner, crate::auth::is_superuser(database, owner, tx).await),
+            (false, None) => (owner, !is_ordinary_role(database, owner, tx).await),
+        };
         // (A view under a superuser's may be one of those.)
         if superuser && (view.invoker || !crate::core::rql::views::may_name_a_view(database, &view.definition).await) {
             return None;
@@ -1914,6 +1927,43 @@ fn view_owner_refusal<'a>(
     })
 }
 
+/// Whether `name` is a role, and no superuser.
+pub(crate) async fn is_ordinary_role(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> bool {
+    crate::auth::lookup_role_in(database, name, tx).await.is_some_and(|role| !role.is_superuser)
+}
+
+/// The refusal of a superuser's statement that reads a view whose owner may
+/// not read what the view does: a view is read with its owner's privileges,
+/// whoever reads it. Nothing is asked of the engine's own statements.
+pub(super) async fn view_owners_refusal(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(&'static str, String)> {
+    use crate::core::rql::views;
+    if !state.principal.may_administer()
+        || !state.role_rights()
+        || state.system_catalog
+        || state.system_statement
+        || !views::may_name_a_view(database, stmt).await
+    {
+        return None;
+    }
+    let tx = state.current_tx();
+    let rows = privileges::load_shared(database, tx).await.ok()?;
+    let mut asked: Vec<String> = Vec::new();
+    for r in crate::core::rql::lock_set::relation_references(stmt) {
+        // The session's own views are read as it reads.
+        let others = privileges::owner_of(&rows, &r.name).is_some_and(|owner| owner != state.principal.name);
+        if !others || asked.contains(&r.name) {
+            continue;
+        }
+        if let Ok(Some(view)) = views::lookup(database, &r.name, tx).await
+            && let Some(refusal) = view_owner_refusal(database, &rows, tx, None, &view, "SELECT", 0).await
+        {
+            return Some(refusal);
+        }
+        asked.push(r.name);
+    }
+    None
+}
+
 /// The refusal of a lock on the rows of `names` by the session's role, which
 /// needs UPDATE on each, on one column at least; and the owner of a view needs
 /// it on what the view reads.
@@ -1937,7 +1987,7 @@ pub(super) async fn row_lock_refusal(database: &Arc<Database>, state: &SessionSt
             return Some(("42501", format!("permission denied for {noun} {name}")));
         }
         if let Some(view) = view
-            && let Some(refusal) = view_owner_refusal(database, &rows, tx, me, &view, "UPDATE", 0).await
+            && let Some(refusal) = view_owner_refusal(database, &rows, tx, Some(me), &view, "UPDATE", 0).await
         {
             return Some(refusal);
         }
@@ -1955,14 +2005,15 @@ pub(super) async fn definer_refusal(database: &Arc<Database>, state: &SessionSta
     if state.principal.may_administer() {
         return None;
     }
-    definer_refusal_of(database, state.principal.name.as_str(), state.current_tx(), stmt).await
+    definer_refusal_of(database, Some(state.principal.name.as_str()), state.current_tx(), stmt).await
 }
 
-/// [`definer_refusal`] for `me`, a role that does not administer: what a
-/// policy's expression is asked as well (`policies::context`).
+/// [`definer_refusal`] for `me`, a role that does not administer, or `None`
+/// for a superuser, who may call any: what a policy's expression is asked as
+/// well (`policies::context`).
 pub(crate) async fn definer_refusal_of(
     database: &Arc<Database>,
-    me: &str,
+    me: Option<&str>,
     tx: Option<crate::core::mvcc::transaction::TxId>,
     stmt: &str,
 ) -> Option<(&'static str, String)> {
@@ -1982,13 +2033,16 @@ pub(crate) async fn definer_refusal_of(
         if !privileges::is_definer(&rows, &key) {
             continue;
         }
-        if !privileges::may_execute(&rows, me, &key) {
+        if me.is_some_and(|me| !privileges::may_execute(&rows, me, &key)) {
             return Some(("42501", format!("permission denied for function {name}")));
         }
         let Some(owner) = privileges::owner_of(&rows, &key) else {
+            if me.is_none() {
+                continue;
+            }
             return Some(("42501", format!("permission denied for function {name}: a SECURITY DEFINER function with no owner")));
         };
-        if crate::auth::is_superuser(database, owner, tx).await {
+        if crate::auth::is_superuser(database, owner, tx).await || (me.is_none() && !is_ordinary_role(database, owner, tx).await) {
             continue;
         }
         let routines = match functions::load(database, Some(&name), tx).await {
@@ -1996,7 +2050,7 @@ pub(crate) async fn definer_refusal_of(
             Err(e) => return Some(crate::core::rql::privileges::unreadable("routine", &e.to_string())),
         };
         for routine in routines {
-            let body = match functions::body_to_read(database, &routine.body, tx, owner).await {
+            let body = match functions::body_to_read(database, &routine.body, tx, Some(owner)).await {
                 Ok(text) => text.unwrap_or(routine.body.clone()),
                 Err((code, message)) => return Some((code, message)),
             };
@@ -2018,7 +2072,7 @@ pub(crate) async fn definer_refusal_of(
                 }
                 match crate::core::rql::views::lookup(database, &r.name, tx).await {
                     Ok(Some(view)) => {
-                        if let Some(refusal) = view_owner_refusal(database, &rows, tx, owner, &view, "SELECT", 0).await {
+                        if let Some(refusal) = view_owner_refusal(database, &rows, tx, Some(owner), &view, "SELECT", 0).await {
                             return Some(refusal);
                         }
                     }

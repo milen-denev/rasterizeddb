@@ -2303,17 +2303,47 @@ pub async fn inline_calls(
     role: Option<&str>,
     invokers_only: bool,
 ) -> Result<Option<String>, Refusal> {
-    inline_calls_of(database, sql, tx, role, invokers_only, false).await
+    inline_calls_of(database, sql, tx, role, invokers_only, false, None).await
+}
+
+/// [`inline_calls`] of every call, each body read as the role it runs as
+/// (`rql::read_as`): its tables are marked, for a text that is held to its
+/// policies next.
+pub(crate) async fn inline_calls_as(
+    database: &Arc<Database>,
+    sql: &str,
+    tx: Option<TxId>,
+    role: Option<&str>,
+    bodies: &crate::core::rql::read_as::Bodies<'_>,
+) -> Result<Option<String>, Refusal> {
+    inline_calls_of(database, sql, tx, role, false, false, Some(bodies)).await
+}
+
+/// `routine` with a query for its body, and its parameters in that by
+/// position; `None` for one whose body is no query to put in a statement.
+pub(crate) fn by_position(routine: &Routine) -> Option<Routine> {
+    if routine.kind != RoutineKind::Function || routine.language == crate::core::js::LANGUAGE {
+        return None;
+    }
+    let body = body_of(routine).ok().filter(|body| !body.contains(';'))?;
+    let positions: Vec<String> = (1..=routine.arg_types.len()).map(|n| format!("${n}")).collect();
+    Some(Routine {
+        body: substitute(&body, routine, &positions).ok()?,
+        arg_names: vec![String::new(); routine.arg_types.len()],
+        language: "sql".to_string(),
+        ..routine.clone()
+    })
 }
 
 /// `body`, a routine's own text, with the calls in it as their bodies, to see
 /// what it reads and never to run it: its parameters stand in it by name, and
 /// are no columns to look for.
-pub(crate) async fn body_to_read(database: &Arc<Database>, body: &str, tx: Option<TxId>, role: &str) -> Result<Option<String>, Refusal> {
-    inline_calls_of(database, body, tx, Some(role), false, true).await
+pub(crate) async fn body_to_read(database: &Arc<Database>, body: &str, tx: Option<TxId>, role: Option<&str>) -> Result<Option<String>, Refusal> {
+    inline_calls_of(database, body, tx, role, false, true, None).await
 }
 
-/// [`inline_calls`]; `only_read` for [`body_to_read`].
+/// [`inline_calls`]; `only_read` for [`body_to_read`], `bodies` for
+/// [`inline_calls_as`].
 async fn inline_calls_of(
     database: &Arc<Database>,
     sql: &str,
@@ -2321,6 +2351,7 @@ async fn inline_calls_of(
     role: Option<&str>,
     invokers_only: bool,
     only_read: bool,
+    bodies: Option<&crate::core::rql::read_as::Bodies<'_>>,
 ) -> Result<Option<String>, Refusal> {
     // `COMMENT ON FUNCTION f(numeric)` names the function and calls nothing:
     // its body, with the type's name as an argument, was put there.
@@ -2328,7 +2359,7 @@ async fn inline_calls_of(
         return Ok(None);
     }
     let mut acl: Option<std::sync::Arc<Vec<crate::core::rql::privileges::AclRow>>> = None;
-    let mut cache: std::collections::HashMap<String, Vec<Routine>> = std::collections::HashMap::new();
+    let mut cache: std::collections::HashMap<(String, usize), Vec<Routine>> = std::collections::HashMap::new();
     // (Boxed: few statements have one, and all would carry its state.)
     let named = if sql.contains("=>") { Box::pin(named_calls(database, sql, tx)).await? } else { None };
     let mut changed = named.is_some();
@@ -2356,17 +2387,35 @@ async fn inline_calls_of(
         let names = call_scope::Text::new(&text);
         read_view_columns(database, names.relations(), tx, &mut views).await;
         for call in &calls {
-            if !cache.contains_key(&call.name) {
+            let kept = (call.name.clone(), call.args.len());
+            if !cache.contains_key(&kept) {
                 let mut found = load(database, Some(&call.name), tx).await.map_err(|e| ("XX000", e))?;
                 for routine in found.iter_mut().filter(|r| r.language == "plpgsql") {
                     if let Some(body) = super::plpgsql_types::written(database, &routine.body) {
                         routine.body = body;
                     }
                 }
+                if let Some(bodies) = bodies {
+                    let rows = match &acl {
+                        Some(rows) => rows.clone(),
+                        None => crate::core::rql::privileges::load_shared(database, tx).await.map_err(|e| ("XX000", e))?,
+                    };
+                    acl = Some(rows.clone());
+                    // One the role may not call is refused below.
+                    let key = format!("@function:{}", call.name);
+                    if role.is_none_or(|role| crate::core::rql::privileges::may_execute(&rows, role, &key)) {
+                        for routine in found.iter_mut().filter(|r| r.kind == RoutineKind::Function && r.arg_types.len() == call.args.len()) {
+                            let ready = crate::core::rql::read_as::body(database, routine, &rows, tx, bodies).await?;
+                            if let Some(ready) = ready {
+                                *routine = ready;
+                            }
+                        }
+                    }
+                }
                 most = most.saturating_add(found.iter().map(|r| r.body.len().saturating_mul(16)).sum());
-                cache.insert(call.name.clone(), found);
+                cache.insert(kept.clone(), found);
             }
-            let routines = &cache[&call.name];
+            let routines = &cache[&kept];
             let Some(routine) = routines
                 .iter()
                 .find(|r| r.kind == RoutineKind::Function && r.arg_types.len() == call.args.len())
