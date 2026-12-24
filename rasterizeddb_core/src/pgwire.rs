@@ -5916,7 +5916,9 @@ where
         }
     }
     // A `FETCH` is described as its cursor's query was, its fellows by nothing.
-    if let Some(fields) = cursors::portal_fetched(state, &sql) {
+    if let Some(portal) = cursors::portal_fetched(state, &sql)
+        && let Some(fields) = cursors::portal_columns(database, state, &portal).await?
+    {
         return send_row_description(stream, &fields, &result_formats).await;
     }
     match cursors::describe(state, &sql, &result_formats) {

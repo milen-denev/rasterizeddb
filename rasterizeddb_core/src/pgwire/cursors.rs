@@ -1085,14 +1085,41 @@ fn portal_fields(state: &SessionState, name: &str) -> Option<statement_intern::F
     Some(told.fields.clone())
 }
 
-/// What a `Describe` answers for a `FETCH` from a protocol portal: its
-/// columns. `None` for any other statement.
-pub(super) fn portal_fetched(state: &SessionState, sql: &str) -> Option<statement_intern::Fields> {
+/// The columns of portal `name`'s statement: those the client was told, or,
+/// of a portal that was bound and never described, those a `Describe` of it
+/// would tell. That the client was told nothing stays so: what it knows is
+/// what a later change of the table's shape is held against.
+/// (Its future's type is named, as [`run_query`]'s is.)
+pub(super) fn portal_columns<'a>(
+    database: &'a Arc<Database>,
+    state: &'a mut SessionState,
+    name: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Option<statement_intern::Fields>>> + Send + 'a>> {
+    Box::pin(async move {
+        if let Some(told) = portal_fields(state, name) {
+            return Ok(Some(told));
+        }
+        let Some((stmt_name, params)) = state.portals.get(name).map(|p| (p.stmt_name.clone(), p.params.clone())) else {
+            return Ok(None);
+        };
+        let Some(sql) = state.statements.get(&stmt_name).map(|s| s.sql.clone()) else { return Ok(None) };
+        let generation = database.schema_generation.load(std::sync::atomic::Ordering::Acquire);
+        let described = description_now(database, state, &stmt_name, b'P', &sql, &params, generation).await?;
+        Ok(match described {
+            Ok(Some((fields, true))) => Some(fields),
+            _ => None,
+        })
+    })
+}
+
+/// The protocol portal that `sql` is a `FETCH` from: a `Describe` of it
+/// answers with the portal's columns.
+pub(super) fn portal_fetched(state: &SessionState, sql: &str) -> Option<String> {
     match parse(sql)? {
         Ok(Statement::Fetch { name, moving: false, .. })
             if !state.cursors.open.contains_key(&name) && names_portal(state, &name) =>
         {
-            portal_fields(state, &name)
+            Some(name)
         }
         _ => None,
     }
@@ -1822,7 +1849,8 @@ async fn fetch_portal<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let fields = portal_fields(state, &name);
+    // (A `MOVE` sends no row, so asks for no column.)
+    let fields = if moving { None } else { portal_columns(database, state, &name).await? };
     if !moving {
         let bound = state.portals.get(&name).map(|p| p.result_formats.clone()).unwrap_or_default();
         let columns = fields.as_ref().map_or(0, |f| f.len());
