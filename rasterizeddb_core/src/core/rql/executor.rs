@@ -42,8 +42,8 @@ use crate::core::{
 /// chained data-modifying CTE — which materialises its rows inside the
 /// statement's transaction and then joins them — returned zero rows and
 /// reported success.
-/// Whether a join's page ordered by its first relation's unique key reads
-/// that relation a page at a time ([`driving_relation`]). On unless
+/// Whether a join's page, in no order or in that of its first relation's
+/// unique key, reads that relation a page at a time ([`driving_relation`]). On unless
 /// `RDB_JOIN_PAGES=0` at start (for A/B) or a test turns it off.
 static JOIN_PAGES_ON: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
 
@@ -68,6 +68,7 @@ struct JoinPage {
     take: u64,
     scanned: u64,
     limit: u64,
+    ordered: bool,
 }
 
 /// The first relation's rows a paged join asks for, at most; past it the
@@ -96,14 +97,17 @@ const JOIN_PAGE_CAP: u64 = 100_000;
 /// How many of the first relation's rows make a page is not known ahead:
 /// the join may drop some. The caller asks for a few times the page and
 /// widens while the page is short and the relation has more.
-fn driving_relation(plan: &crate::core::rql::join::JoinPlan, database: &Database) -> Option<(String, u64)> {
+///
+/// With no `ORDER BY` any rows of the join are the answer, so the first
+/// relation's come in no order (`None`), where a page is not likely to come
+/// out short ([`page_is_likely_full`]).
+fn driving_relation(plan: &crate::core::rql::join::JoinPlan, database: &Database) -> Option<(Option<String>, u64)> {
     use crate::core::rql::join::JoinKind;
     let limit = plan.limit.filter(|l| *l > 0)?;
     if plan.aggregate.is_some() || plan.distinct || !plan.order_exprs.is_empty() {
         return None;
     }
-    let (rel, field, descending) = plan.order_by.first()?;
-    if *rel != 0 {
+    if plan.order_by.first().is_some_and(|(rel, ..)| *rel != 0) {
         return None;
     }
     if plan.relations.iter().skip(1).any(|r| {
@@ -116,6 +120,10 @@ fn driving_relation(plan: &crate::core::rql::join::JoinPlan, database: &Database
         return None;
     }
     let view = database.schema_view(&first.table)?;
+    let needed = limit.saturating_add(plan.offset.unwrap_or(0));
+    let Some((_, field, descending)) = plan.order_by.first() else {
+        return (needed <= UNORDERED_PAGE && page_is_likely_full(plan, database)).then_some((None, needed));
+    };
     let fields = &view.schema().fields;
     let key = fields.iter().find(|f| !f.is_deleted && f.name == field.name)?;
     // Unique by itself: declared so on the column, or the one column of a
@@ -128,7 +136,48 @@ fn driving_relation(plan: &crate::core::rql::join::JoinPlan, database: &Database
         return None;
     }
     let spec = if *descending { format!("{} DESC", key.name) } else { key.name.clone() };
-    Some((spec, limit.saturating_add(plan.offset.unwrap_or(0))))
+    Some((Some(spec), needed))
+}
+
+/// The most rows a join in no order is asked for a page at a time; for more
+/// the relations are as well read whole.
+const UNORDERED_PAGE: u64 = 10_000;
+
+/// Whether the first rows of the join `plan`'s first relation make a page of
+/// it: no join drops one, or only for want of a row under its key, and the
+/// other relations are read by that key. A condition on another relation, or
+/// between two, may keep one row of millions: read from that relation, as the
+/// whole join is, such a statement takes milliseconds, and page after page of
+/// the first a hundred times that. Nor may a page that is made again have
+/// computed anything: a function would have been called twice for a row.
+fn page_is_likely_full(plan: &crate::core::rql::join::JoinPlan, database: &Database) -> bool {
+    use crate::core::rql::join::JoinKind;
+    let joined = || plan.relations.iter().skip(1).filter_map(|r| r.join.as_ref().map(|j| (r, j)));
+    // (A condition in the `ON` of a LEFT join drops no row of the first.)
+    let chooses = |r: &crate::core::rql::join::Relation| {
+        !r.predicate.trim().is_empty() || r.left_condition.is_some() || r.pair_condition.is_some()
+    };
+    if plan.post_join.is_some()
+        || joined().any(|(r, j)| r.require_unmatched || (!matches!(j.kind, JoinKind::Left) && chooses(r)))
+    {
+        return false;
+    }
+    let drops = joined().any(|(_, j)| matches!(j.kind, JoinKind::Inner));
+    !drops
+        || plan.items.iter().all(|item| item.reads_column())
+            && joined().all(|(relation, join)| {
+            let Some(view) = database.schema_view(&relation.table) else { return false };
+            let schema = view.schema();
+            join.keys.iter().any(|(_, column)| {
+                let names = |name: &String| name.eq_ignore_ascii_case(column);
+                let Some(field) = schema.fields.iter().find(|f| !f.is_deleted && names(&f.name)) else { return false };
+                field.is_unique
+                    || schema.unique_keys.iter().any(|k| !k.is_deleted && k.predicate.is_none() && k.columns.first().is_some_and(names))
+                    || schema.secondary_indexes.iter().any(|i| {
+                        !i.is_deleted && i.method == crate::core::index::Method::BTree && i.columns.first() == Some(&(field.write_order as u32))
+                    })
+            })
+        })
 }
 
 /// Whether rows ordered by `by` come one by one from the index of a key of
@@ -157,7 +206,8 @@ async fn execute_join(sql: &str, database: Arc<Database>, tx: TxId, own: bool) -
             // Not a statement to page (the answer is then the whole join's),
             // or one that failed: either way this is its answer.
             let Some(page) = page else { return answer };
-            if answer.first() != Some(&2) {
+            // (So is one that ends at a row that failed: the error is kept.)
+            if answer.first() != Some(&2) || crate::core::row::late_error::met() {
                 return answer;
             }
             let rows = crate::core::row::row::count_serialized_rows(&answer[1..]);
@@ -167,7 +217,8 @@ async fn execute_join(sql: &str, database: Arc<Database>, tx: TxId, own: bool) -
                 JOIN_PAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return answer;
             }
-            if page.take >= JOIN_PAGE_CAP {
+            // In no order a second short page says the join drops most rows.
+            if page.take >= JOIN_PAGE_CAP || (!page.ordered && factor > 4) {
                 break;
             }
             factor = factor.saturating_mul(8);
@@ -249,7 +300,7 @@ async fn execute_join_with(
     let mut statement_snapshot: Option<crate::core::mvcc::Visibility> = None;
     // The first relation's page, when the statement is answered from one:
     // its scan's order, how many rows it is asked for, the statement's LIMIT.
-    let driving: Option<(String, u64, u64)> = factor.and_then(|factor| {
+    let driving: Option<(Option<String>, u64, u64)> = factor.and_then(|factor| {
         driving_relation(&plan, &database).map(|(spec, needed)| {
             (spec, needed.saturating_mul(factor).clamp(64, JOIN_PAGE_CAP), plan.limit.unwrap_or(0))
         })
@@ -290,7 +341,7 @@ async fn execute_join_with(
         };
         let Some((index, key_term)) = next else { break };
         let (scan_limit, scan_order) = match &driving {
-            Some((spec, take, _)) if index == 0 => (Some(*take), Some(spec.clone())),
+            Some((spec, take, _)) if index == 0 => (Some(*take), spec.clone()),
             _ => (None, None),
         };
         let relation = &plan.relations[index];
@@ -520,8 +571,8 @@ async fn execute_join_with(
         };
         match set {
             Ok(set) => {
-                if let (Some((_, take, limit)), 0) = (&driving, index) {
-                    *page = Some(JoinPage { take: *take, scanned: set.len() as u64, limit: *limit });
+                if let (Some((spec, take, limit)), 0) = (&driving, index) {
+                    *page = Some(JoinPage { take: *take, scanned: set.len() as u64, limit: *limit, ordered: spec.is_some() });
                 }
                 sets[index] = Some(set)
             }
@@ -6801,6 +6852,7 @@ async fn column_values_as_of(
 
     let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
     let mut out = Vec::new();
+    let mut listed = 0u64;
     for row in &rows {
         if let Some(f) = &flag {
             let is_null = row
@@ -6819,7 +6871,13 @@ async fn column_values_as_of(
         if !seen.insert(bytes.to_vec()) {
             continue;
         }
-        out.push((bytes.to_vec(), key_literal(&field, bytes)?));
+        let literal = key_literal(&field, bytes)?;
+        listed += (3 * 24 + 32 + 2 * bytes.len() + literal.len()) as u64;
+        out.push((bytes.to_vec(), literal));
+        // The list stands until the statement's foreign keys are done with.
+        if out.len() % 1024 == 0 {
+            crate::core::cancel::charge(std::mem::take(&mut listed)).map_err(|e| e.as_str().to_string())?;
+        }
     }
     Ok(out)
 }
@@ -7300,6 +7358,24 @@ impl KeysAfterWrite {
 /// write ran under the statement's snapshot, so none was overwritten in
 /// place.
 async fn check_written_foreign_keys(
+    database: &Arc<Database>,
+    table_name: &str,
+    after: &KeysAfterWrite,
+    written: &crate::core::row::written_rows::WrittenRows,
+    tx: TxId,
+) -> Result<(), String> {
+    let mut place = crate::core::row::written_rows::Place::default();
+    loop {
+        let piece = written.next_piece(&mut place)?;
+        if piece.is_empty() {
+            return Ok(());
+        }
+        check_piece_of_foreign_keys(database, table_name, after, &piece, tx).await?;
+    }
+}
+
+/// [`check_written_foreign_keys`] of some of the rows.
+async fn check_piece_of_foreign_keys(
     database: &Arc<Database>,
     table_name: &str,
     after: &KeysAfterWrite,
@@ -14382,6 +14458,18 @@ fn may_fail(condition: &str) -> bool {
     crate::core::rql::replicated_values::calls_volatile(condition)
 }
 
+/// Whether `expr` does more than read or join up what a row holds, so that
+/// computing it can fail.
+fn computes(expr: &crate::core::rql::expr::Expr) -> bool {
+    use crate::core::rql::expr::Expr;
+    match expr {
+        Expr::Column(_) | Expr::Literal { .. } | Expr::Null => false,
+        Expr::Coalesce(of) => of.iter().any(computes),
+        Expr::Concat(a, b) => computes(a) || computes(b),
+        _ => true,
+    }
+}
+
 /// `condition` with each run of whitespace outside quotes as one space, and
 /// one between a bracket and an `AND` or `OR` it touches: the readers of a
 /// joined write's condition look for ` AND `.
@@ -14936,6 +15024,21 @@ mod per_row_error_tests {
         assert!(!per_row_error_is_final("column 'q.x' does not exist"));
     }
 
+    /// A statement keeps one for each row it writes, however long the key.
+    #[test]
+    fn a_key_an_upsert_has_seen_takes_few_bytes() {
+        let key = |n: u32, text: &str| super::upsert_key_of(&[n.to_le_bytes().to_vec(), text.as_bytes().to_vec()]);
+        let long = "x".repeat(200);
+        let mut pieces = super::InsertPieces::default();
+        pieces.learn((0..1000).map(|n| key(n, &long)).collect());
+        assert_eq!(pieces.seen.len(), 1000);
+        assert!(pieces.seen_bytes < 50_000, "{}", pieces.seen_bytes);
+        assert!(pieces.seen.contains(&key(7, &long)));
+        assert!(!pieces.seen.contains(&key(1000, &long)));
+        // Where a part ends is a part of the key.
+        assert_ne!(super::upsert_key_of(&[b"ab".to_vec(), b"c".to_vec()]), super::upsert_key_of(&[b"a".to_vec(), b"bc".to_vec()]));
+    }
+
     /// What computes in a RETURNING list, and so may fail after the write.
     #[test]
     fn returning_can_fail_reads_items_not_words() {
@@ -15090,12 +15193,26 @@ tokio::task_local! {
 /// one of several, and its own. Apart, as one that is run again wrote nothing.
 #[derive(Default)]
 struct Upserted {
-    before: std::collections::HashSet<Vec<Vec<u8>>>,
-    now: std::collections::HashSet<Vec<Vec<u8>>>,
+    before: std::collections::HashSet<UpsertKey>,
+    now: std::collections::HashSet<UpsertKey>,
 }
 
+/// A key a row was written under, as a hash of its parts: a statement keeps
+/// one for each row it writes. Of 128 bits, by secrets of this process, so
+/// that no two keys anybody chooses are taken for one.
+type UpsertKey = u128;
+
+fn upsert_key_of(parts: &[Vec<u8>]) -> UpsertKey {
+    use std::hash::{BuildHasher, RandomState};
+    static SECRETS: std::sync::LazyLock<(RandomState, RandomState)> = std::sync::LazyLock::new(Default::default);
+    u128::from(SECRETS.0.hash_one(parts)) << 64 | u128::from(SECRETS.1.hash_one(parts))
+}
+
+/// What one takes in a set, with the room that grows ahead.
+const UPSERT_KEY_BYTES: u64 = 2 * (std::mem::size_of::<UpsertKey>() as u64 + 1);
+
 /// Records the key of a row the statement wrote ([`UPSERTED`]).
-fn note_upserted(key: Option<Vec<Vec<u8>>>) {
+fn note_upserted(key: Option<UpsertKey>) {
     if let Some(key) = key {
         let _ = UPSERTED.try_with(|written| written.borrow_mut().now.insert(key));
     }
@@ -15109,7 +15226,7 @@ fn upsert_key(
     table_name: &str,
     spec: &crate::core::rql::lexer_s1::ConflictUpdate,
     values: &[(String, String)],
-) -> Option<Vec<Vec<u8>>> {
+) -> Option<UpsertKey> {
     UPSERTED.try_with(|_| ()).ok()?;
     let columns = upsert_key_columns(schema, table_name, spec)?;
     let nulls_meet = crate::core::rql::unique_key::nulls_meet(schema, &columns);
@@ -15133,7 +15250,8 @@ fn upsert_key(
                 _ => part,
             })
         })
-        .collect()
+        .collect::<Option<Vec<Vec<u8>>>>()
+        .map(|parts| upsert_key_of(&parts))
 }
 
 /// Whether a proposed row has a NULL in `column`: as `written`, or for want
@@ -15215,9 +15333,9 @@ async fn upserted_key_after(
     spec: &crate::core::rql::lexer_s1::ConflictUpdate,
     statement: &str,
     predicates: &[String],
-    key: &Option<Vec<Vec<u8>>>,
+    key: &Option<UpsertKey>,
     tx: TxId,
-) -> Result<Option<Vec<Vec<u8>>>, String> {
+) -> Result<Option<UpsertKey>, String> {
     let Some(columns) = upsert_key_columns(schema, table_name, spec).filter(|_| key.is_some()) else { return Ok(None) };
     let assigned = crate::core::rql::lexer_ur::assignments_of_update(statement).unwrap_or_default();
     let defaulted: Vec<(String, String)> = assigned.iter().filter(|(_, value)| value.trim().eq_ignore_ascii_case("DEFAULT")).cloned().collect();
@@ -15244,7 +15362,7 @@ async fn upserted_key_after(
         });
     }
     if !columns.iter().zip(&computed).any(|(c, computed)| computed.is_some() || set(c).is_some()) {
-        return Ok(key.clone());
+        return Ok(*key);
     }
     let items: Vec<String> = columns
         .iter()
@@ -15258,7 +15376,7 @@ async fn upserted_key_after(
         .collect();
     let read = format!("SELECT {} FROM {} WHERE {}", items.join(", "), table_name, predicates.join(" AND "));
     let rows = run_subquery(&read, database, tx).await?;
-    let Some(row) = rows.first() else { return Ok(key.clone()) };
+    let Some(row) = rows.first() else { return Ok(*key) };
     let values: Vec<(String, String)> = columns
         .iter()
         .enumerate()
@@ -19362,7 +19480,7 @@ pub(crate) struct InsertPieces {
     tables: Vec<String>,
     /// The arbiter keys of the rows written so far, and about what they
     /// take: a second row with one of them is refused (21000).
-    seen: std::collections::HashSet<Vec<Vec<u8>>>,
+    seen: std::collections::HashSet<UpsertKey>,
     seen_bytes: u64,
     /// The defaults that are one value for the whole statement.
     kept_defaults: crate::core::rql::table_defaults::Kept,
@@ -19383,10 +19501,9 @@ impl InsertPieces {
         InsertPieces { tables, kept_defaults, ..Default::default() }
     }
 
-    /// Adds the keys of the rows a piece wrote. (A key's hash, its lists and
-    /// what the allocator adds.)
-    fn learn(&mut self, keys: std::collections::HashSet<Vec<Vec<u8>>>) {
-        self.seen_bytes += keys.iter().map(|key| 64 + key.iter().map(|part| part.len() as u64 + 48).sum::<u64>()).sum::<u64>();
+    /// Adds the keys of the rows a piece wrote.
+    fn learn(&mut self, keys: std::collections::HashSet<UpsertKey>) {
+        self.seen_bytes += keys.len() as u64 * UPSERT_KEY_BYTES;
         if self.seen.is_empty() {
             self.seen = keys;
         } else {
@@ -31199,6 +31316,39 @@ fn returning_planned(sql: &str, schema: &[crate::core::row::schema::SchemaField]
     }
 }
 
+/// A write's answer: the `RETURNING` rows made of those it changed, some at
+/// a time; `None` when `sql` has no such list.
+#[allow(clippy::too_many_arguments)]
+async fn returning_answer<S: crate::core::storage_providers::traits::StorageIO>(
+    table: &crate::core::row::table::Table<S>,
+    sql: &str,
+    written: &crate::core::row::written_rows::WrittenRows,
+    updates: Option<&smallvec::SmallVec<[crate::core::row::row::ColumnWritePayload; 32]>>,
+    expressions: &[(u32, crate::core::rql::expr::Expr)],
+    database: &Arc<Database>,
+    tx: TxId,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut answer = vec![2u8];
+    let mut place = crate::core::row::written_rows::Place::default();
+    loop {
+        let piece = written.next_piece(&mut place)?;
+        // (With no row the list is read all the same.)
+        if piece.is_empty() && answer.len() > 1 {
+            return Ok(Some(answer));
+        }
+        let last = piece.is_empty();
+        let Some(rows) = returning_rows_for_write(table, sql, piece, updates, expressions, database, tx).await? else {
+            return Ok(None);
+        };
+        for row in &rows {
+            row.extend_serialized(&mut answer);
+        }
+        if last {
+            return Ok(Some(answer));
+        }
+    }
+}
+
 async fn returning_rows_for_write<S: crate::core::storage_providers::traits::StorageIO>(
     table: &crate::core::row::table::Table<S>,
     sql: &str,
@@ -35493,7 +35643,7 @@ async fn execute_with_need_inner(
                         })
                         .collect()
                 });
-            let mut before: Vec<crate::core::row::row::Row> = Vec::new();
+            let mut before = crate::core::row::written_rows::WrittenRows::of(&database);
             if let Some(e) = crate::core::cancel::out_of_memory() {
                 return ddl_error(e);
             }
@@ -35561,10 +35711,10 @@ async fn execute_with_need_inner(
                     }
                     note_write(&database, tx, depth, &query_sql(&query), Some(&table_name));
                     let returning = match returning_updates {
-                        Some(updates) => match returning_rows_for_write(
+                        Some(updates) => match returning_answer(
                             &table,
                             &query_sql(&query),
-                            before,
+                            &before,
                             Some(&updates),
                             &update_plan.expressions,
                             &database,
@@ -35582,12 +35732,8 @@ async fn execute_with_need_inner(
                         },
                         None => None,
                     };
-                    if let Some(rows) = returning {
-                        let mut result = vec![2u8];
-                        for row in &rows {
-                            row.extend_serialized(&mut result);
-                        }
-                        return result;
+                    if let Some(answer) = returning {
+                        return answer;
                     }
                     // Keep status=0 for backward compatibility, but also include rows-affected.
                     let mut result = vec![0u8];
@@ -36020,7 +36166,7 @@ async fn execute_with_need_inner(
                     return result;
                 }
             };
-            let mut before: Vec<crate::core::row::row::Row> = Vec::new();
+            let mut before = crate::core::row::written_rows::WrittenRows::of(&database);
 
             // As for an UPDATE: nothing after the write can fail it.
             // (Nor a column-only table's, whose row groups are dropped by a
@@ -36050,7 +36196,7 @@ async fn execute_with_need_inner(
                     }
                     note_write(&database, tx, depth, &query_sql(&query), Some(&table_name));
                     let returning = if returning_wanted {
-                        match returning_rows_for_write(&table, &query_sql(&query), before, None, &[], &database, tx).await {
+                        match returning_answer(&table, &query_sql(&query), &before, None, &[], &database, tx).await {
                             Ok(rows) => rows,
                             Err(e) => {
                                 error!("Cannot resolve RETURNING: {}", e);
@@ -36062,12 +36208,8 @@ async fn execute_with_need_inner(
                     } else {
                         None
                     };
-                    if let Some(rows) = returning {
-                        let mut result = vec![2u8];
-                        for row in &rows {
-                            row.extend_serialized(&mut result);
-                        }
-                        return result;
+                    if let Some(answer) = returning {
+                        return answer;
                     }
                     // Keep status=0 for backward compatibility, but also include rows-affected.
                     let mut result = vec![0u8];
@@ -36364,7 +36506,7 @@ async fn partitioned_write_reply(
     sql: &str,
     n: u64,
     returning: Option<(
-        Vec<crate::core::row::row::Row>,
+        crate::core::row::written_rows::WrittenRows,
         Option<&smallvec::SmallVec<[crate::core::row::row::ColumnWritePayload; 32]>>,
         &[(u32, crate::core::rql::expr::Expr)],
     )>,
@@ -36372,14 +36514,8 @@ async fn partitioned_write_reply(
     tx: TxId,
 ) -> Vec<u8> {
     if let Some((before, updates, expressions)) = returning {
-        match returning_rows_for_write(pt.shell(), sql, before, updates, expressions, database, tx).await {
-            Ok(Some(rows)) => {
-                let mut result = vec![2u8];
-                for row in &rows {
-                    row.extend_serialized(&mut result);
-                }
-                return result;
-            }
+        match returning_answer(pt.shell(), sql, &before, updates, expressions, database, tx).await {
+            Ok(Some(answer)) => return answer,
             Ok(None) => {}
             Err(e) => {
                 error!("Cannot resolve RETURNING: {}", e);
@@ -36454,7 +36590,10 @@ async fn execute_partitioned_update(
             return ddl_error(&e.to_string());
         }
     };
-    let moved: std::sync::Arc<parking_lot::Mutex<Vec<crate::core::row::row::RowWrite>>> = Default::default();
+    // (With what they take, on the statement's account.)
+    type Moved = (Vec<Vec<crate::core::row::row::ColumnWritePayload>>, crate::core::cancel::Holds);
+    let moved: std::sync::Arc<parking_lot::Mutex<Moved>> =
+        std::sync::Arc::new(parking_lot::Mutex::new((Vec::new(), crate::core::cancel::Holds::new())));
     // Foreign keys (phase 3 P4), as the plain arm runs them and in its
     // order: one snapshot for the statement when they need to know which
     // rows it changes, the child side's checks, the parent side's keys
@@ -36489,7 +36628,7 @@ async fn execute_partitioned_update(
                 })
                 .collect()
         });
-    let mut before: Vec<crate::core::row::row::Row> = Vec::new();
+    let mut before = crate::core::row::written_rows::WrittenRows::of(database);
     if let Some(e) = crate::core::cancel::out_of_memory() {
         return ddl_error(e);
     }
@@ -36516,7 +36655,7 @@ async fn execute_partitioned_update(
             let (fetch, expressions, where_clause) = (query_row_fetch.clone(), &expressions[..], &where_clause);
             let moved = moved.clone();
             async move {
-                let mut before = Vec::new();
+                let mut before = crate::core::row::written_rows::WrittenRows::of(database);
                 let n = if moving {
                     let mut moves = Vec::new();
                     let n = part
@@ -36531,7 +36670,10 @@ async fn execute_partitioned_update(
                             &mut moves,
                         )
                         .await?;
-                    moved.lock().extend(moves);
+                    let bytes = moves.iter().flatten().map(|c| (std::mem::size_of_val(c) + c.data.len()) as u64).sum();
+                    let mut moved = moved.lock();
+                    moved.0.extend(moves);
+                    moved.1.more(bytes)?;
                     n
                 } else {
                     part.update_rows_as_of(
@@ -36557,9 +36699,10 @@ async fn execute_partitioned_update(
     // retryable, since rows were already retired.
     let outcome = match outcome {
         Ok(n) if moving => {
-            let rows = std::mem::take(&mut *moved.lock());
+            let rows = std::mem::take(&mut moved.lock().0);
             let mut failed = None;
-            for row in rows {
+            for columns in rows {
+                let row = crate::core::row::row::RowWrite { columns_writing_data: smallvec::SmallVec::from_vec(columns) };
                 if let Err(e) = Box::pin(pt.insert_row_in_txn(row, tx)).await {
                     let text = e.to_string();
                     let text = text.strip_suffix(crate::core::row::table::Table::<crate::core::storage_providers::backend::DbStorageProvider>::CONFLICT_RETRYABLE).unwrap_or(&text);
@@ -36720,7 +36863,7 @@ async fn execute_partitioned_delete(
             }
         }
     }
-    let mut before: Vec<crate::core::row::row::Row> = Vec::new();
+    let mut before = crate::core::row::written_rows::WrittenRows::of(database);
     let outcome = crate::core::rql::row_source::write_partitions_as_of(
         &pt,
         &where_clause,
@@ -36732,7 +36875,7 @@ async fn execute_partitioned_delete(
         |part, visibility, collecting| {
             let (fetch, where_clause, written) = (query_row_fetch.clone(), &where_clause, written.as_ref());
             async move {
-                let mut before = Vec::new();
+                let mut before = crate::core::row::written_rows::WrittenRows::of(database);
                 let n = crate::core::row::table::delete_rows_routed(&part, where_clause, fetch, None, tx, visibility, collecting.then_some(&mut before), written)
                     .await?;
                 Ok((n, before))
@@ -37703,6 +37846,12 @@ async fn execute_query_rows_body(
         && crate::core::row::late_error::watched()
         && query_row.order_by.as_deref().is_none_or(|by| led_by_a_key(by, &schema))
         && !(distinct || has_distinct_on || has_windows || has_order_exprs || row_lock.is_some());
+    // A scan in no asked order then reads in the table's, by one worker: only
+    // where a row can fail at all.
+    let scan_ends_at_an_error = ends_at_an_error
+        && query_row.order_by.is_none()
+        && (value_slots.iter().any(|(_, slot, _)| matches!(slot, SlotValue::RowExpression(expr, ..) if computes(expr)))
+            || may_fail(&query_row.where_clause));
     // Nothing below is left to do to a row but what the scan was told to:
     // its rows are the client's as it makes them.
     // Those of several partitions have no shape: they are retyped and trimmed
@@ -37834,6 +37983,9 @@ async fn execute_query_rows_body(
     if let Some(stream) = &stream {
         stream.arm(scan_shape.is_some());
     }
+    if scan_ends_at_an_error {
+        crate::core::row::late_error::scan_ends_at_an_error(true);
+    }
     {
         let mut scanned = crate::core::vector::nearest_scope(nearest_keep, crate::core::row::shaped::scope(scan_shape, source
             .query_bytes_reporting(
@@ -37855,6 +38007,9 @@ async fn execute_query_rows_body(
                 tx,
             )))
             .await;
+        if scan_ends_at_an_error {
+            crate::core::row::late_error::scan_ends_at_an_error(false);
+        }
         if let Some(stream) = &stream {
             stream.disarm();
         }

@@ -13,6 +13,7 @@ pub mod row_stream;
 pub mod schema;
 pub mod shaped;
 pub mod table;
+pub mod written_rows;
 #[cfg(test)]
 mod write_path_tests;
 #[cfg(test)]

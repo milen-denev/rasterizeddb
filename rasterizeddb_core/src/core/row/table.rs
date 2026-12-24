@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use rclite::Arc;
 
 use super::schema::TableSchema;
-use crate::core::processor::concurrent_processor::ConcurrentProcessor;
+use crate::core::processor::concurrent_processor::{ConcurrentProcessor, MatchedPointers};
 use crate::core::rql::lexer_ct::CreateColumnData;
 
 use crate::core::{
@@ -31,6 +31,7 @@ use crate::core::mvcc::TransactionManager;
 use crate::core::mvcc::Visibility;
 use crate::core::mvcc::transaction::{FROZEN_TX, NO_TX, TxId};
 use crate::core::row::row_pointer::ROW_POINTER_RECORD_LEN;
+use crate::core::row::written_rows::WrittenRows;
 
 /// [`Table::resident_estimate`]'s fixed part: an open table's providers,
 /// caches and empty structures.
@@ -650,7 +651,7 @@ pub async fn delete_rows_routed(
     limit: Option<u64>,
     deleted_by: TxId,
     visibility: Option<Visibility>,
-    collect: Option<&mut Vec<Row>>,
+    collect: Option<&mut WrittenRows>,
     written: Option<&(String, Option<String>)>,
 ) -> Result<u64> {
     #[cfg(feature = "columnar")]
@@ -758,7 +759,7 @@ pub async fn update_rows_routed(
     expressions: &[(u32, crate::core::rql::expr::Expr)],
     written_by: TxId,
     visibility: Option<Visibility>,
-    collect: Option<&mut Vec<Row>>,
+    collect: Option<&mut WrittenRows>,
     written: Option<&(String, Option<String>)>,
 ) -> Result<u64> {
     #[cfg(feature = "columnar")]
@@ -1414,7 +1415,14 @@ pub(crate) struct OwnKeys {
     updated: std::collections::HashSet<u64>,
 }
 
+/// About what the log keeps in memory of a row overwritten in place, until
+/// the commit.
+const STAGED_OVERWRITE: u64 = 200;
+
 impl OwnKeys {
+    /// About what a row takes here.
+    const HELD: u64 = 128;
+
     /// A key as the check compares it: each value length-prefixed, a
     /// document in its canonical form (`same_unique_value` compares documents
     /// by value and everything else by bytes).
@@ -1475,8 +1483,88 @@ enum PendingFilterOp {
     /// for an in-place overwrite: the slot keeps its number and changes its
     /// value, so its old keys must go now that the new value is durable.
     /// `None` for a version written at a fresh slot, which has no old keys.
-    Insert(u64, RowWrite, Option<Vec<Option<crate::core::index::KeyBuf>>>),
+    Insert(u64, StagedCells, Option<Vec<Option<crate::core::index::KeyBuf>>>),
 }
+
+/// The values of a written row its filters and indexes read, each with its
+/// `write_order`. A [`RowWrite`] has room for 32 columns in itself, over a
+/// kilobyte whatever the row holds, and every row of a statement was kept as
+/// one until its commit.
+struct StagedCells(Box<[(u32, crate::memory_pool::MemoryBlock)]>);
+
+impl StagedCells {
+    /// `row`'s values of `columns`, or all of them.
+    fn of(row: RowWrite, columns: Option<&[u32]>) -> StagedCells {
+        StagedCells(
+            row.columns_writing_data
+                .into_iter()
+                .filter(|c| columns.is_none_or(|columns| columns.contains(&c.write_order)))
+                .map(|c| (c.write_order, c.data))
+                .collect(),
+        )
+    }
+
+    /// About what it holds in memory.
+    fn bytes(&self) -> usize {
+        self.0.iter().map(|(_, data)| std::mem::size_of_val(data) + 8 + data.len()).sum()
+    }
+
+    /// The row as filters and indexes take it: they go by a value's column
+    /// and its bytes alone.
+    fn into_row(self) -> RowWrite {
+        RowWrite {
+            columns_writing_data: self
+                .0
+                .into_vec()
+                .into_iter()
+                .map(|(write_order, data)| ColumnWritePayload {
+                    size: data.len() as u32,
+                    data,
+                    write_order,
+                    column_type: DbType::UNKNOWN,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// What waits for a statement's storage commit may take this much: past it
+/// the commit is made in parts, as it is when the log asks for that.
+const STAGED_AT_MOST: u64 = 16 << 20;
+
+fn staged_at_most() -> u64 {
+    #[cfg(test)]
+    match staged_test_hooks::AT_MOST.load(AtomicOrdering::Relaxed) {
+        0 => {}
+        bytes => return bytes,
+    }
+    STAGED_AT_MOST
+}
+
+#[cfg(test)]
+pub(crate) mod staged_test_hooks {
+    use super::AtomicU64;
+
+    /// In place of [`super::STAGED_AT_MOST`], for every statement of the
+    /// process; 0 is that one.
+    pub(crate) static AT_MOST: AtomicU64 = AtomicU64::new(0);
+    /// Commits made in parts for it.
+    pub(crate) static PARTS: AtomicU64 = AtomicU64::new(0);
+}
+
+/// An UPDATE of more rows than this writes new versions, also where it could
+/// overwrite the old ones: those are held until the statement's end, as
+/// nothing could take a part of them back.
+const OVERWRITTEN_AT_MOST: usize = 100_000;
+
+/// And one of more rows than this whose rows are collected: those may lie in
+/// a file once they are written. One that cannot be read back fails the
+/// statement, and an overwritten row could not be put back then.
+const COLLECTED_AT_MOST: usize = 4096;
+
+/// Rows written between two looks at the statement's memory and at whether
+/// it is to stop.
+const ROWS_BETWEEN_LOOKS: u64 = 256;
 
 impl<S: StorageIO> TableData<S> {
     /// Applies filter-index changes staged during a batch, now that the batch's
@@ -1495,7 +1583,8 @@ impl<S: StorageIO> TableData<S> {
                     // A secondary index keeps the slot: vacuum forgets it once
                     // nothing can reach the version, reading its key back then.
                 }
-                PendingFilterOp::Insert(slot, row_write, old_keys) => {
+                PendingFilterOp::Insert(slot, cells, old_keys) => {
+                    let row_write = cells.into_row();
                     if let Some(filters) = self.filters.as_ref() {
                         filters.on_insert(Proof::from(ticket), slot, &row_write);
                     }
@@ -1516,6 +1605,15 @@ impl<S: StorageIO> TableData<S> {
     #[inline]
     fn maintains_indexes(&self) -> bool {
         self.filters.is_some() || self.indexes.is_some()
+    }
+
+    /// The columns that maintenance reads, by `write_order`.
+    fn maintained_columns(&self) -> Vec<u32> {
+        let mut columns = self.indexes.as_ref().map(|i| i.columns()).unwrap_or_default();
+        columns.extend(self.filters.iter().flat_map(|f| f.columns_read()));
+        columns.sort_unstable();
+        columns.dedup();
+        columns
     }
 
     /// Registers this read with the epoch registry, so reclamation cannot hand
@@ -8119,7 +8217,7 @@ impl<S: StorageIO> Table<S> {
         limit: Option<u64>,
         deleted_by: TxId,
         visibility: Option<Visibility>,
-        collect: Option<&mut Vec<Row>>,
+        collect: Option<&mut WrittenRows>,
     ) -> Result<u64> {
         self.data()?;
         // A column-only table gives up all its rows or none: its row groups
@@ -8147,7 +8245,7 @@ impl<S: StorageIO> Table<S> {
         limit: Option<u64>,
         deleted_by: TxId,
         visibility: Option<Visibility>,
-        mut collect: Option<&mut Vec<Row>>,
+        mut collect: Option<&mut WrittenRows>,
     ) -> Result<u64> {
         self.data()?;
         // A statement naming its row by a unique key tries the point path
@@ -8209,7 +8307,7 @@ impl<S: StorageIO> Table<S> {
         deleted_by: TxId,
         visibility: Option<Visibility>,
         point: Option<usize>,
-        mut collect: Option<&mut Vec<Row>>,
+        mut collect: Option<&mut WrittenRows>,
         among: Option<&(dyn Fn(&RowPointer) -> bool + Send + Sync)>,
     ) -> Result<Option<u64>> {
         let d = self.data()?;
@@ -8336,7 +8434,12 @@ impl<S: StorageIO> Table<S> {
         // Applied only after each batch's commit — see `PendingFilterOp`.
         let mut pending_filters: Vec<PendingFilterOp> = Vec::new();
 
-        for pwo in matches.into_iter() {
+        // What the statement holds while it writes, on its account.
+        let MatchedPointers { chunks, mut held } = matches;
+        let versioned = deleted_by != NO_TX && deleted_by != FROZEN_TX;
+        let mut holding = 0u64;
+
+        for pwo in chunks.into_iter().flatten() {
             if pwo.pointer.deleted || among.is_some_and(|among| !among(&pwo.pointer)) {
                 continue;
             }
@@ -8447,7 +8550,7 @@ impl<S: StorageIO> Table<S> {
                 );
             }
             if let (Some(collect), Some(row)) = (collect.as_deref_mut(), before) {
-                collect.push(row);
+                holding += collect.push(&row, versioned);
             }
 
             // Exact removal: clearing the slot's fingerprint bits *improves*
@@ -8468,6 +8571,17 @@ impl<S: StorageIO> Table<S> {
             #[cfg(feature = "columnar")]
             if self.schema.special.is_columnar() {
                 stamped.push(record_pos / ROW_POINTER_RECORD_LEN as u64);
+            }
+
+            // Between two rows, so that a long statement can be ended, and
+            // is when it holds too much. One outside a transaction may have
+            // committed a part, and goes on.
+            if deleted_count % ROWS_BETWEEN_LOOKS == 0
+                && let Err(e) = held.more(std::mem::take(&mut holding))
+                && versioned
+            {
+                d.io_pointers.abort_txn(txn).await;
+                return Err(e.into());
             }
 
             // An open transaction blocks checkpointing, so a DELETE running over
@@ -8600,7 +8714,7 @@ impl<S: StorageIO> Table<S> {
         limit: Option<u64>,
         written_by: TxId,
         visibility: Option<Visibility>,
-        collect: Option<&mut Vec<Row>>,
+        collect: Option<&mut WrittenRows>,
     ) -> Result<u64> {
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Update)?;
@@ -8631,8 +8745,8 @@ impl<S: StorageIO> Table<S> {
         expressions: &[(u32, crate::core::rql::expr::Expr)],
         written_by: TxId,
         visibility: Option<Visibility>,
-        collect: Option<&mut Vec<Row>>,
-        moves: &mut Vec<RowWrite>,
+        collect: Option<&mut WrittenRows>,
+        moves: &mut Vec<Vec<ColumnWritePayload>>,
     ) -> Result<u64> {
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Update)?;
@@ -8705,8 +8819,8 @@ impl<S: StorageIO> Table<S> {
         limit: Option<u64>,
         written_by: TxId,
         visibility: Option<Visibility>,
-        mut collect: Option<&mut Vec<Row>>,
-        mut moves: Option<&mut Vec<RowWrite>>,
+        mut collect: Option<&mut WrittenRows>,
+        mut moves: Option<&mut Vec<Vec<ColumnWritePayload>>>,
         among: Option<&(dyn Fn(&RowPointer) -> bool + Send + Sync)>,
     ) -> Result<u64> {
         info!("Updating rows");
@@ -8822,8 +8936,8 @@ impl<S: StorageIO> Table<S> {
         written_by: TxId,
         visibility: Option<Visibility>,
         point: Option<usize>,
-        mut collect: Option<&mut Vec<Row>>,
-        mut moves: Option<&mut Vec<RowWrite>>,
+        mut collect: Option<&mut WrittenRows>,
+        mut moves: Option<&mut Vec<Vec<ColumnWritePayload>>>,
         among: Option<&(dyn Fn(&RowPointer) -> bool + Send + Sync)>,
     ) -> Result<Option<u64>> {
         let d = self.data()?;
@@ -9023,7 +9137,16 @@ impl<S: StorageIO> Table<S> {
         let row_checks =
             crate::core::rql::executor::UpdateRowChecks::compile(&self.schema, updates, expressions);
 
-        for pwo in matches.into_iter() {
+        // What the statement holds while it writes, on its account: what is
+        // staged goes with each part that is committed, the rest stays.
+        let count = matches.len();
+        let undone = versioned && (may_fail_after_write || (collect.is_some() && count > COLLECTED_AT_MOST));
+        let many = versioned && (undone || count > OVERWRITTEN_AT_MOST);
+        let maintained = (count > 64 && d.maintains_indexes()).then(|| d.maintained_columns());
+        let MatchedPointers { chunks, mut held } = matches;
+        let (mut staged, mut holding, mut charged) = (0u64, 0u64, 0u64);
+
+        for pwo in chunks.into_iter().flatten() {
             if pwo.pointer.deleted || among.is_some_and(|among| !among(&pwo.pointer)) {
                 continue;
             }
@@ -9305,7 +9428,7 @@ impl<S: StorageIO> Table<S> {
                         stamped.push(record_pos / ROW_POINTER_RECORD_LEN as u64);
                     }
                     if let Some(collect) = collect.as_deref_mut() {
-                        collect.push(returned_image.clone().unwrap_or_else(|| row.clone()));
+                        holding += collect.push(returned_image.as_ref().unwrap_or(&row), undone);
                     }
                     // The old version leaves this partition; the caller's
                     // insert of the merged row is captured where it lands.
@@ -9328,7 +9451,17 @@ impl<S: StorageIO> Table<S> {
                             },
                         );
                     }
-                    moves.push(row_write);
+                    // (As a list of its own size: see `StagedCells`.)
+                    let moved = row_write.columns_writing_data.into_vec();
+                    holding += moved.iter().map(|c| (std::mem::size_of_val(c) + c.data.len()) as u64).sum::<u64>();
+                    moves.push(moved);
+                    if updated_count % ROWS_BETWEEN_LOOKS == 0
+                        && let Err(e) = held.more(std::mem::take(&mut holding))
+                        && versioned
+                    {
+                        d.io_pointers.abort_txn(txn).await;
+                        return Err(e.into());
+                    }
                     continue;
                 }
                 let checked = before
@@ -9466,6 +9599,7 @@ impl<S: StorageIO> Table<S> {
             // which a versioned ledger's history is made of.
             if !updates.is_empty()
                 && !may_fail_after_write
+                && !many
                 && !assigns_key
                 && !self.schema.special.is_special()
                 // Nor on a columnar one, whose row groups find a change by
@@ -9477,19 +9611,27 @@ impl<S: StorageIO> Table<S> {
                     .await
             {
                 if d.maintains_indexes() {
-                    pending_filters.push(PendingFilterOp::Insert(
-                        record_pos / ROW_POINTER_RECORD_LEN as u64,
-                        row_write,
-                        old_keys,
-                    ));
+                    let cells = StagedCells::of(row_write, maintained.as_deref());
+                    staged += cells.bytes() as u64;
+                    pending_filters.push(PendingFilterOp::Insert(record_pos / ROW_POINTER_RECORD_LEN as u64, cells, old_keys));
                 }
                 updated_count = updated_count.saturating_add(1);
                 overwrote_in_place = true;
                 if checks_own_keys {
                     own_keys.updated.insert(row_id);
+                    holding += OwnKeys::HELD;
                 }
                 if let Some(collect) = collect.as_deref_mut() {
-                    collect.push(returned_image.clone().unwrap_or_else(|| row.clone()));
+                    holding += collect.push(returned_image.as_ref().unwrap_or(&row), undone);
+                }
+                // The overwrites wait in the log's own list as well.
+                staged += STAGED_OVERWRITE;
+                if updated_count % ROWS_BETWEEN_LOOKS == 0
+                    && let Err(e) = held.more(staged - std::mem::replace(&mut charged, staged) + std::mem::take(&mut holding))
+                    && versioned
+                {
+                    d.io_pointers.abort_txn(txn).await;
+                    return Err(e.into());
                 }
                 continue;
             }
@@ -9550,15 +9692,17 @@ impl<S: StorageIO> Table<S> {
                             if written_by == FROZEN_TX {
                                 pending_filters.push(PendingFilterOp::Delete(old_slot));
                             }
-                            pending_filters.push(PendingFilterOp::Insert(
-                                new_pos / ROW_POINTER_RECORD_LEN as u64,
-                                row_write,
-                                None,
-                            ));
+                            let cells = StagedCells::of(row_write, maintained.as_deref());
+                            staged += cells.bytes() as u64;
+                            pending_filters.push(PendingFilterOp::Insert(new_pos / ROW_POINTER_RECORD_LEN as u64, cells, None));
                         }
                         // Overwritten in place: same slot, new fingerprints,
                         // and the old index keys go.
-                        None => pending_filters.push(PendingFilterOp::Insert(old_slot, row_write, old_keys)),
+                        None => {
+                            let cells = StagedCells::of(row_write, maintained.as_deref());
+                            staged += cells.bytes() as u64;
+                            pending_filters.push(PendingFilterOp::Insert(old_slot, cells, old_keys));
+                        }
                     }
                 }
             }
@@ -9570,9 +9714,18 @@ impl<S: StorageIO> Table<S> {
             }
             if checks_own_keys {
                 own_keys.updated.insert(row_id);
+                holding += OwnKeys::HELD;
             }
             if let Some(collect) = collect.as_deref_mut() {
-                collect.push(returned_image.clone().unwrap_or_else(|| row.clone()));
+                holding += collect.push(returned_image.as_ref().unwrap_or(&row), undone);
+            }
+            // As in the DELETE.
+            if updated_count % ROWS_BETWEEN_LOOKS == 0
+                && let Err(e) = held.more(staged - std::mem::replace(&mut charged, staged) + std::mem::take(&mut holding))
+                && versioned
+            {
+                d.io_pointers.abort_txn(txn).await;
+                return Err(e.into());
             }
 
             // An open transaction blocks checkpointing, so a statement running
@@ -9581,9 +9734,19 @@ impl<S: StorageIO> Table<S> {
             // stays atomic, since every row written so far is a new version its
             // abort makes invisible, but not after an overwrite in place (see
             // `overwrote_in_place`).
-            if !overwrote_in_place && crate::core::wal::should_break_transaction(&*d.io_pointers) {
+            let full = staged > staged_at_most()
+                && versioned
+                && !overwrote_in_place
+                && crate::core::wal::may_break_transaction(&*d.io_pointers);
+            if full || (!overwrote_in_place && crate::core::wal::should_break_transaction(&*d.io_pointers)) {
                 d.io_pointers.commit_durable(txn).await?;
                 d.apply_pending_filters(&ticket, &mut pending_filters);
+                #[cfg(test)]
+                if full {
+                    staged_test_hooks::PARTS.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+                held.less(charged);
+                (staged, charged) = (0, 0);
                 txn = d.io_pointers.begin_txn();
             }
         }
