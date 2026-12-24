@@ -18006,6 +18006,8 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // The everyday functions' own errors (`rql::pg_functions`), with
     // PostgreSQL's codes. Early: they quote the argument text.
     if has("step size cannot equal zero")
+        || has("step size cannot be infinite")
+        || has("interval time zone")
         || has("field position must not be zero")
         || has("unrecognized encoding:")
         || has("invalid hexadecimal")
@@ -18470,6 +18472,9 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     } else if has("date/time field value out of range") || has("timestamp out of range")
         || has("cannot subtract infinite dates")
         || has("interval out of range")
+        || has("infinite interval to time")
+        || has("infinite interval from time")
+        || has("cannot be binned into infinite intervals")
     {
         // Before the generic "out of range": a date/time field is 22008,
         // and so is a timestamp past PostgreSQL's range.

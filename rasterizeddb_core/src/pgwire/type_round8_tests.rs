@@ -5,7 +5,7 @@
 
 use super::feature_round_tests::{db, ok, q};
 use super::owner_tests::session;
-use super::type_round_tests::{answers, once_in, storages};
+use super::type_round_tests::{answers, answers_in, once_in, storages};
 use super::wire_type_tests::{binary, simple};
 
 const PADDED: &[&str] = &[
@@ -454,4 +454,86 @@ async fn a_collation_is_dumped() {
     let columns = ok(&db, &mut s, &columns).await;
     let of = |at: usize| columns[at][2].clone();
     assert_eq!((of(0), of(1), of(3)), (some("0"), some(&collation), some("0")));
+}
+
+const ENDLESS: &[&str] = &[
+    "CREATE TABLE ii (id int PRIMARY KEY, i interval, t timestamp, z timestamptz){u}",
+    "INSERT INTO ii VALUES (1,'infinity','infinity','2024-01-01 00:00:00+00'),(2,'-infinity','2024-01-01','-infinity'),(3,'1 day','2024-01-01','2024-01-01 00:00:00+00'),(4,NULL,NULL,NULL)",
+];
+
+/// An infinite interval is stored, sorted, compared, summed and counted with,
+/// as PostgreSQL 17 and later do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_infinite_interval_is_a_value() {
+    answers(ENDLESS, &[
+        ("SELECT id, i FROM ii ORDER BY i, id", "2|-infinity / 3|1 day / 1|infinity / 4|NULL"),
+        ("SELECT id FROM ii WHERE i = 'infinity'", "1"),
+        ("SELECT id FROM ii WHERE i < 'infinity' ORDER BY id", "2 / 3"),
+        ("SELECT id FROM ii WHERE i > '1 hour' ORDER BY id", "1 / 3"),
+        ("SELECT max(i), min(i), count(i) FROM ii", "infinity|-infinity|3"),
+        ("SELECT sum(i), avg(i) FROM ii WHERE id <> 2", "infinity|infinity"),
+        ("SELECT sum(i), avg(i) FROM ii WHERE id <> 1", "-infinity|-infinity"),
+        ("SELECT sum(i) FROM ii", "!22008 interval out of range"),
+        ("SELECT i, count(*) FROM ii GROUP BY i ORDER BY i", "-infinity|1 / 1 day|1 / infinity|1 / NULL|1"),
+        ("SELECT id, -i, i * 2, i / -2 FROM ii ORDER BY id", "1|-infinity|infinity|-infinity / 2|infinity|-infinity|infinity / 3|-1 days|2 days|-12:00:00 / 4|NULL|NULL|NULL"),
+        ("SELECT id, z + i, z - i FROM ii ORDER BY id", "!22008 timestamp out of range"),
+        ("SELECT id, z + i, z - i FROM ii WHERE id <> 2 ORDER BY id", "1|infinity|-infinity / 3|2024-01-02 00:00:00+00|2023-12-31 00:00:00+00 / 4|NULL|NULL"),
+        ("SELECT id FROM ii WHERE '2024-01-01'::timestamp + i = 'infinity'", "1"),
+        ("SELECT id, t - '2024-01-01'::timestamp, '2024-01-01'::timestamp - t FROM ii ORDER BY id", "1|infinity|-infinity / 2|00:00:00|00:00:00 / 3|00:00:00|00:00:00 / 4|NULL|NULL"),
+        ("SELECT id FROM ii WHERE t - '2024-01-01'::timestamp > '1 day'::interval", "1"),
+        ("SELECT id FROM ii WHERE id = 1 AND t - t > '1 day'::interval", "!22008 interval out of range"),
+        ("SELECT id, age(t, '2024-01-01'::timestamp) FROM ii ORDER BY id", "1|infinity / 2|00:00:00 / 3|00:00:00 / 4|NULL"),
+        ("SELECT id, isfinite(i), i::text, to_char(i, 'DD') FROM ii ORDER BY id", "1|f|infinity|NULL / 2|f|-infinity|NULL / 3|t|1 day|01 / 4|NULL|NULL|NULL"),
+        ("SELECT id, date_part('epoch', i), date_part('hour', i), date_part('minute', i) FROM ii ORDER BY id", "1|Infinity|Infinity|NULL / 2|-Infinity|-Infinity|NULL / 3|86400|0|0 / 4|NULL|NULL|NULL"),
+        ("SELECT array_agg(i ORDER BY id), to_json(max(i)) FROM ii", "{infinity,-infinity,\"1 day\",NULL}|\"infinity\""),
+        ("SELECT id, sum(i) OVER (ORDER BY id ROWS 1 PRECEDING) FROM ii WHERE id <> 2 ORDER BY id", "1|infinity / 3|infinity / 4|1 day"),
+    ])
+    .await;
+}
+
+/// The same of constants, and what an infinity has no answer to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_infinite_interval_is_computed_with() {
+    answers_in(&[""], &[], &[
+        ("SELECT 'infinity'::interval, '-infinity'::interval, interval '+infinity', interval ' InfinitY ', interval '- infinity'", "infinity|-infinity|infinity|infinity|-infinity"),
+        ("SELECT interval 'inf'", "!22007 invalid input syntax for type interval: \"inf\""),
+        ("SELECT interval 'infinity ago'", "!22007 invalid input syntax for type interval: \"infinity ago\""),
+        ("SELECT interval 'infinity' day to hour, 'infinity'::interval(2)", "infinity|infinity"),
+        ("SELECT interval 'infinity' + interval '1 day', interval '1 day' - interval 'infinity', interval 'infinity' - interval '-infinity'", "infinity|-infinity|infinity"),
+        ("SELECT interval 'infinity' - interval 'infinity'", "!22008 interval out of range"),
+        ("SELECT interval 'infinity' + interval '-infinity'", "!22008 interval out of range"),
+        ("SELECT interval 'infinity' * -1, interval '1 day' * 'infinity'::float8, interval '1 day' / 'infinity'::float8", "-infinity|infinity|00:00:00"),
+        ("SELECT interval 'infinity' * 0", "!22008 interval out of range"),
+        ("SELECT interval 'infinity' / 0", "!22012 division by zero"),
+        ("SELECT interval '1 day' * 'nan'::float8", "!22008 interval out of range"),
+        ("SELECT make_interval(days => 2147483647) + interval '1 day'", "!22008 interval out of range"),
+        ("SELECT timestamp '2024-01-01' - interval 'infinity', date '2024-01-01' + interval 'infinity', now() + interval '-infinity'", "-infinity|infinity|-infinity"),
+        ("SELECT timestamp 'infinity' + interval '-infinity'", "!22008 timestamp out of range"),
+        ("SELECT date 'infinity' + interval '-infinity'", "!22008 timestamp out of range"),
+        ("SELECT date 'infinity' - interval '-infinity'", "infinity"),
+        ("SELECT timestamp 'infinity' - timestamp '-infinity', timestamptz 'infinity' - now(), date 'infinity' - timestamp '2024-01-01'", "infinity|infinity|infinity"),
+        ("SELECT timestamp 'infinity' - timestamp 'infinity'", "!22008 interval out of range"),
+        ("SELECT age(timestamp '-infinity'), age(date 'infinity', date '-infinity'), age(now(), timestamptz 'infinity')", "infinity|infinity|-infinity"),
+        ("SELECT age(timestamp 'infinity', timestamp 'infinity')", "!22008 interval out of range"),
+        ("SELECT time '01:00' + interval 'infinity'", "!22008 cannot add infinite interval to time"),
+        ("SELECT time '01:00' - interval 'infinity'", "!22008 cannot subtract infinite interval from time"),
+        ("SELECT 'infinity'::interval::time", "!22008 cannot convert infinite interval to time"),
+        ("SELECT interval '25:30'::time, '-1 hour'::interval::time", "01:30:00|23:00:00"),
+        ("SELECT interval 'infinity' > interval '1000 years', interval '1 day' < 'infinity', greatest(interval '1 day', 'infinity')", "t|t|infinity"),
+        ("SELECT date_part('year', timestamp 'infinity'), date_part('julian', timestamp '-infinity'), date_part('isoyear', date 'infinity'), date_part('day', date 'infinity')", "Infinity|-Infinity|Infinity|NULL"),
+        ("SELECT date_part('day', interval '-infinity'), date_part('century', interval 'infinity'), date_part('month', interval 'infinity'), date_part('julian', timestamp '2024-01-01')", "-Infinity|Infinity|NULL|2460311"),
+        ("SELECT extract(month FROM timestamp 'infinity'), extract(minute FROM interval 'infinity')", "NULL|NULL"),
+        // PostgreSQL says Infinity, which a NUMERIC does not hold here.
+        ("SELECT extract(year FROM timestamp 'infinity')", "!0A000 the year of an infinite date or timestamp is not supported"),
+        ("SELECT extract(epoch FROM interval '-infinity')", "!0A000 the epoch of an infinite interval is not supported"),
+        ("SELECT extract(julian FROM date 'infinity')", "!0A000 the julian of an infinite date or timestamp is not supported"),
+        ("SELECT date_trunc('day', interval 'infinity'), justify_hours(interval 'infinity'), justify_days(interval '-infinity'), justify_interval(interval 'infinity')", "infinity|infinity|-infinity|infinity"),
+        ("SELECT date_bin('infinity', timestamp '2024-01-01', timestamp '2024-01-01')", "!22008 timestamps cannot be binned into infinite intervals"),
+        ("SELECT date_add(timestamptz '2024-01-01', interval 'infinity'), date_subtract(timestamptz '2024-01-01', interval 'infinity')", "infinity|-infinity"),
+        ("SELECT date_add(timestamptz 'infinity', interval '-infinity')", "!22008 timestamp out of range"),
+        ("SELECT * FROM generate_series(timestamp '2024-01-01', timestamp '2024-01-02', interval 'infinity')", "!22023 step size cannot be infinite"),
+        ("SELECT now() AT TIME ZONE interval 'infinity'", "!22023 interval time zone \"infinity\" must be finite"),
+        ("SELECT ARRAY['infinity'::interval], '{infinity,1 day}'::interval[]", "{infinity}|{infinity,\"1 day\"}"),
+    ])
+    .await;
 }

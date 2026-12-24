@@ -36,7 +36,7 @@ pub(super) fn storages() -> Vec<&'static str> {
 /// Runs `cases` over tables made by `setup` (`{u}` is the storage) in each of
 /// `storages`, by the simple and the extended protocol. All that differ are
 /// reported, not the first alone.
-async fn answers_in(storages: &[&str], setup: &[&str], cases: &[(&str, &str)]) {
+pub(super) async fn answers_in(storages: &[&str], setup: &[&str], cases: &[(&str, &str)]) {
     let mut wrong = Vec::new();
     for using in storages {
         let db = db().await;

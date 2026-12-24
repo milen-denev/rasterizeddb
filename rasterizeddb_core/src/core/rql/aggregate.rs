@@ -941,6 +941,14 @@ pub enum ScalarFunc {
     Version,
 }
 
+/// A field of [`Acc::IntervalSum`] that an infinite interval has marked.
+const ENDLESS: i64 = i64::MAX;
+
+/// Two such fields as one: a mark stays.
+fn onward(a: i64, b: i64) -> i64 {
+    if a == ENDLESS || b == ENDLESS { ENDLESS } else { a.saturating_add(b) }
+}
+
 /// The last `uuidv7()` timestamp handed out, in nanoseconds since the epoch.
 static UUIDV7_LAST_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -1737,7 +1745,9 @@ pub(crate) enum Acc {
     /// `SUM`/`AVG` over intervals: months, days and microseconds summed
     /// apart, as PostgreSQL's `interval_pl` adds them. Over an interval the
     /// exact accumulator read the sixteen bytes as a number and the result
-    /// came back NULL.
+    /// came back NULL. An infinite one marks a field no finite sum brings
+    /// so far: `months` for the longest, `days` for the most negative
+    /// ([`ENDLESS`]), and there it stays.
     IntervalSum {
         months: i64,
         days: i64,
@@ -2378,10 +2388,16 @@ impl Acc {
                 let Some(iv) = bytes.and_then(crate::core::pg_types::decode_interval) else {
                     return;
                 };
-                *months += iv.months as i64;
-                *days += iv.days as i64;
-                *micros += iv.micros as i128;
                 *n += 1;
+                match iv.infinity() {
+                    Some(true) => *months = ENDLESS,
+                    Some(false) => *days = ENDLESS,
+                    None => {
+                        *months = onward(*months, iv.months as i64);
+                        *days = onward(*days, iv.days as i64);
+                        *micros += iv.micros as i128;
+                    }
+                }
             }
             Acc::FloatSum { total, n } => {
                 let (Some(b), Some(t)) = (bytes, ty) else {
@@ -2703,8 +2719,8 @@ impl Acc {
                 Acc::IntervalSum { months, days, micros, n },
                 Acc::IntervalSum { months: m2, days: d2, micros: u2, n: n2 },
             ) => {
-                *months += *m2;
-                *days += *d2;
+                *months = onward(*months, *m2);
+                *days = onward(*days, *d2);
                 *micros += *u2;
                 *n += *n2;
             }
@@ -3274,6 +3290,13 @@ impl Acc {
             }
             Acc::IntervalSum { months, days, micros, n } => {
                 let out_of_range = || "interval out of range".to_string();
+                if *months == ENDLESS || *days == ENDLESS {
+                    if months == days {
+                        return Err(out_of_range());
+                    }
+                    let last = *months == ENDLESS;
+                    return Ok(crate::core::pg_types::encode_interval(crate::core::pg_types::Interval::infinite(last)));
+                }
                 let sum = crate::core::pg_types::Interval {
                     months: i32::try_from(*months).map_err(|_| out_of_range())?,
                     days: i32::try_from(*days).map_err(|_| out_of_range())?,

@@ -931,7 +931,7 @@ fn call(t: &Text, at: usize, name: &str) -> Option<Edit> {
             if !field.trim().trim_matches('\'').eq_ignore_ascii_case("julian") {
                 return None;
             }
-            done(scalar, format!("__rdb_julian({})::float8", x.trim()))
+            done(scalar, format!("__rdb_julian({}, true)::float8", x.trim()))
         }
         _ => aggregate(t, at, close, name, inside),
     }

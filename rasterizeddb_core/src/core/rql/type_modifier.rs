@@ -847,6 +847,9 @@ pub fn round_time_bytes(db_type: &crate::core::db_type::DbType, bytes: &[u8], pr
         }
         DbType::INTERVAL if bytes.len() == 16 => {
             let mut iv = crate::core::pg_types::decode_interval(bytes)?;
+            if iv.infinity().is_some() {
+                return Some(bytes.to_vec());
+            }
             restrict_interval_fields(&mut iv, precision >> INTERVAL_FIELDS_SHIFT);
             iv.micros = round_micros(iv.micros, precision & PRECISION_DIGITS);
             Some(crate::core::pg_types::encode_interval(iv))

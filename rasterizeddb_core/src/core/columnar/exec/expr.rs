@@ -2246,7 +2246,11 @@ fn compare_cells(c: Cmp, l: BE, r: BE) -> Result<BE, String> {
         && r.db == DbType::INTERVAL
     {
         let iv = crate::core::pg_types::decode_interval(cell).ok_or("an interval that cannot be read")?;
-        let key = i64::try_from(crate::core::pg_types::interval_sort_key(iv)).map_err(|_| "22008: interval out of range")?;
+        // An infinity is past every interval that was computed.
+        let key = match iv.infinity() {
+            Some(last) => if last { i64::MAX } else { i64::MIN },
+            None => i64::try_from(crate::core::pg_types::interval_sort_key(iv)).map_err(|_| "22008: interval out of range")?,
+        };
         return Ok(BE::new(K::Cmp(c, Box::new(l), Box::new(BE::lit(Scalar::Int(key), Ty::Iv))), Ty::Bool).folded());
     }
     let db = if l.ty.only_shown() { l.db.clone() } else { r.db.clone() };

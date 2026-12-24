@@ -286,11 +286,13 @@ a typed literal and a value written for such a column: `'5'` is five hours in an
 `interval hour` column, where before 1.2.10 it was stored as none.
 
 A `date`, a `timestamp` and a `timestamptz` hold `infinity` and `-infinity`,
-the ends of their range as in PostgreSQL, on the wire too. An interval has no
-infinity here, and a `numeric` none, so `'infinity'::interval`, `age` and the
-difference of two infinite timestamps are refused, and `extract` of a field that
-only grows (`year`, `epoch`, `julian`) is too. Releases before 1.2.10 refused
-to store an infinity. The MySQL and SQL Server front ends have none: they refuse the
+the ends of their range as in PostgreSQL, on the wire too, and an `interval`
+holds them as PostgreSQL 17 does: `age` and the difference of two timestamps are
+infinite where one of them is. A `numeric` has no infinity here, so `extract` of
+a field that only grows (`year`, `epoch`, `julian`) of an infinite value is
+refused; `date_part`, whose answer is a `double precision`, gives `Infinity`.
+Releases before 1.2.10 refused to store an infinity, and one of them shows an
+infinite interval as `178956970 years 7 mons …`. The MySQL and SQL Server front ends have none: they refuse the
 word, and show one stored by a PostgreSQL client as the word.
 
 A `bit(n)` column takes bit strings of exactly `n` bits (22026) and a `bit
