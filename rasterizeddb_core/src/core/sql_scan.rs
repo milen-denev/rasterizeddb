@@ -1584,10 +1584,11 @@ pub fn row_assignments(sql: &str) -> Result<Option<String>, String> {
                     .iter()
                     .enumerate()
                     .map(|(n, item)| {
-                        let value = crate::core::rql::lexer_query::split_alias(item.trim()).0.trim();
+                        let (said, item) = distinct_and_item(item);
+                        let value = crate::core::rql::lexer_query::split_alias(item).0.trim();
                         // (Not `__rdb_…`: the role guard would take the
                         // name for a catalogue's.)
-                        format!("{value} AS __row_value{}", n + 1)
+                        format!("{said}{value} AS __row_value{}", n + 1)
                     })
                     .collect();
                 let named = named.join(", ");
@@ -1667,6 +1668,29 @@ pub(crate) fn may_answer_anew(text: &str) -> bool {
             })
 }
 
+/// A select item's `DISTINCT`, `DISTINCT ON (…)` or `ALL`, which the first
+/// may begin with, with the blanks after it, and the item. (`DISTINCT p` read as an
+/// item alone is a column named `DISTINCT` with an alias.)
+fn distinct_and_item(item: &str) -> (&str, &str) {
+    let item = item.trim();
+    if starts_with_keyword(item, "ALL") {
+        return ("", item[3..].trim_start());
+    }
+    if !starts_with_keyword(item, "DISTINCT") {
+        return ("", item);
+    }
+    let mut end = "DISTINCT".len();
+    let on = item[end..].trim_start();
+    if starts_with_keyword(on, "ON")
+        && let Some(open) = item[item.len() - on.len()..].find('(').map(|at| item.len() - on.len() + at)
+        && let Some(close) = matching_close(item, open)
+    {
+        end = close + 1;
+    }
+    let rest = item[end..].trim_start();
+    (&item[..item.len() - rest.len()], rest)
+}
+
 /// `tail` with each term of its `ORDER BY` that is the name of one of `items`
 /// as that item's place: the items lose their names in a derived table.
 fn order_by_places(items: &[&str], tail: &str) -> String {
@@ -1678,8 +1702,15 @@ fn order_by_places(items: &[&str], tail: &str) -> String {
         Some(quoted) => quoted.replace("\"\"", "\""),
         None => name.to_ascii_lowercase(),
     };
-    let names: Vec<Option<String>> =
-        items.iter().map(|item| crate::core::rql::lexer_query::split_alias(item.trim()).1.map(|name| plain(name.trim()))).collect();
+    // (The rows of a UNION are sorted by the names of its columns alone.)
+    let set = ["UNION", "INTERSECT", "EXCEPT"].iter().any(|w| find_keyword(tail, w, 0).is_some());
+    let names: Vec<Option<String>> = items
+        .iter()
+        .map(|item| match crate::core::rql::lexer_query::split_alias(distinct_and_item(item).1) {
+            (_, Some(name)) => Some(plain(name.trim())),
+            (value, None) => set.then(|| crate::core::rql::join::pg_column_name(value)),
+        })
+        .collect();
     let terms: Vec<String> = split_top_level(&tail[by..end], b',')
         .iter()
         .map(|term| {
@@ -8953,6 +8984,21 @@ mod row_assignment_tests {
         let calls: Vec<usize> = text.match_indices("nx()").map(|(at, _)| at).collect();
         assert_eq!(super::same_in_row_values(&text, &calls), [None, Some(0), None, Some(2)], "{text}");
         assert!(found[0].1.starts_with("SELECT __row_value1, __row_value2 FROM (SELECT p AS"));
+        for (query, row) in [
+            ("SELECT DISTINCT p, q AS z FROM e ORDER BY z", "SELECT DISTINCT p AS __row_value1, q AS __row_value2 FROM e ORDER BY 2 "),
+            (
+                "SELECT DISTINCT ON (k) p, q FROM e ORDER BY k, q DESC",
+                "SELECT DISTINCT ON (k) p AS __row_value1, q AS __row_value2 FROM e ORDER BY k, q DESC ",
+            ),
+            ("SELECT ALL p, nx() FROM e", "SELECT p AS __row_value1, nx() AS __row_value2 FROM e"),
+            (
+                "SELECT e.p, q FROM e UNION SELECT 1, 2 ORDER BY p DESC LIMIT 1",
+                "SELECT e.p AS __row_value1, q AS __row_value2 FROM e UNION SELECT 1, 2 ORDER BY 1 DESC LIMIT 1",
+            ),
+        ] {
+            let text = row_assignments(&format!("UPDATE d SET (a, b) = ({query})")).unwrap().unwrap();
+            assert!(text.contains(&format!("a = (SELECT __row_value1 FROM ({row}) AS __row_values)")), "{text}");
+        }
         assert!(super::next_row_value("SELECT ' AS __row_values (SELECT __row_value1 FROM (', (SELECT p FROM e)", 0).is_none());
         for (query, anew) in [
             ("SELECT nx(), 1", true),

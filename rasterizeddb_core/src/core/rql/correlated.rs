@@ -304,7 +304,7 @@ fn rewrite_select_inner(sql: &str) -> Result<String, String> {
         };
         values.push((text.clone(), value.clone()));
         let (body, label) = match &row_value {
-            Some((_, row)) => (row.clone(), "?column?".to_string()),
+            Some((_, row)) => (row_body(row).unwrap_or(row).to_string(), "?column?".to_string()),
             None => value_body(&sub.inner_sql)?,
         };
         // A whole select item with no alias of its own keeps the subquery's
@@ -363,6 +363,26 @@ fn rewrite_select_inner(sql: &str) -> Result<String, String> {
     let (head, tail) = current.split_at(end);
     let joined = format!("{} {} {}", head.trim_end(), joins.join(" "), tail.trim_start()).trim_end().to_string();
     group_by_values(joined, &per_group, in_select_expression)
+}
+
+/// The query inside the whole of a row's query (`sql_scan::row_assignments`),
+/// `SELECT … FROM (query) AS __row_values`, where it stands for that one: a
+/// join with it is read twice as fast as with a query around it. `None` for
+/// one whose reading a derived table changes or may change: an aggregate, a
+/// set operation, a `DISTINCT`, a call that answers anew.
+fn row_body(row: &str) -> Option<&str> {
+    let from = find_keyword(row, "FROM", 0)? + "FROM".len();
+    let open = from + row[from..].find('(')?;
+    let close = closing_paren(row, open)?;
+    let query = row[open + 1..close].trim();
+    let plain = row[close + 1..].trim_start().starts_with("AS __row_values")
+        && starts_with_word(query, "SELECT")
+        && !starts_with_word(query["SELECT".len()..].trim_start(), "DISTINCT")
+        && find_keyword(query, "FROM", 0).is_some()
+        && !["GROUP", "HAVING", "WINDOW", "UNION", "INTERSECT", "EXCEPT"].iter().any(|w| find_keyword(query, w, 0).is_some())
+        && !crate::core::sql_scan::contains_aggregate_call(query)
+        && same_answer(query);
+    plain.then_some(query)
 }
 
 /// A per-row subquery that several may share one join with: `SELECT agg(…)
@@ -1328,6 +1348,21 @@ fn rewrite_update_over(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rows_query_is_joined_as_it_is() {
+        let whole = |query: &str| format!("SELECT __row_value1, __row_value2 FROM ({query}) AS __row_values");
+        let plain = "SELECT p AS __row_value1, q AS __row_value2 FROM e WHERE e.k = d.k AND e.s <> ')' ORDER BY e.p DESC LIMIT 1";
+        assert_eq!(super::row_body(&whole(plain)), Some(plain));
+        for query in [
+            "SELECT max(p) AS __row_value1, 'z' AS __row_value2 FROM e WHERE e.k = d.k",
+            "SELECT DISTINCT p AS __row_value1, q AS __row_value2 FROM e WHERE e.k = d.k",
+            "SELECT p AS __row_value1, random() AS __row_value2 FROM e WHERE e.k = d.k LIMIT 1",
+            "SELECT p AS __row_value1, q AS __row_value2 FROM e UNION SELECT 1, 2",
+        ] {
+            assert_eq!(super::row_body(&whole(query)), None, "{query}");
+        }
+    }
 
     #[test]
     fn a_later_branch_without_a_where_before_it_is_rewritten() {

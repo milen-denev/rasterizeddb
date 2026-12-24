@@ -580,6 +580,10 @@ async fn a_row_assignment_runs_its_query_once() {
             ("UPDATE $t SET (x, y) = (SELECT p, q FROM src ORDER BY 2 DESC LIMIT 1 OFFSET 1)", "80,800"),
             ("UPDATE $t SET (x, y) = (SELECT DISTINCT p, q FROM src WHERE id = 7)", "70,700"),
             ("UPDATE $t SET (x, y) = (SELECT p, q FROM src WHERE id = 6 UNION SELECT 60, 600)", "60,600"),
+            ("UPDATE $t SET (x, y) = (SELECT DISTINCT ON (p > 50) p, q FROM src ORDER BY p > 50 DESC, q LIMIT 1)", "60,600"),
+            ("UPDATE $t SET (x, y) = (SELECT p, q FROM src WHERE id > 7 UNION SELECT 60, 600 ORDER BY p LIMIT 1)", "60,600"),
+            ("UPDATE $t SET (x, y) = (SELECT ALL p, q FROM src WHERE id > 7 ORDER BY p LIMIT 1)", "80,800"),
+            ("UPDATE $t SET (x, y) = (SELECT p, q FROM src WHERE src.id > $t.g ORDER BY p DESC LIMIT 1)", "90,900"),
             ("UPDATE $t SET (x, y) = (SELECT p, q FROM src WHERE id = 60 LIMIT 1)", "NULL,NULL"),
         ] {
             ok(&db, &mut s, &sql.replace("$t", t)).await;
