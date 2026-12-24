@@ -25,6 +25,7 @@
 //! statement as written.
 
 mod by_place;
+mod schema_text;
 
 /// What [`fold`] made of a statement.
 #[derive(Debug, PartialEq, Eq)]
@@ -104,29 +105,44 @@ pub async fn fold_write(sql: &str, database: &rclite::Arc<crate::core::database:
     }
 }
 
-/// [`fold_write`] of a statement given to `database`, where other nodes run
-/// its text again: every write's on a node that replicates, and a schema
-/// change's on a Raft shard, whose log has the rows of any other write as
-/// they are.
+/// `sql`, given to `database`, as the nodes that run its text again are to
+/// read it, and this one with them: every write's on a node that replicates
+/// ([`fold_write`]), and a schema change's on a Raft shard, whose log has the
+/// rows of any other write as they are. A schema change has the constants it
+/// declares written out first (`schema_text`).
+///
+/// What only the rows can tell, whether each of them would get a value of
+/// its own, the statement asks under its lock (`executor::repeated`).
 pub async fn fold_repeated(sql: &str, database: &rclite::Arc<crate::core::database::Database>) -> Fold {
-    if database.replication.is_active() {
-        return Box::pin(fold_write(sql, database)).await;
-    }
+    let replicated = database.replication.is_active();
     #[cfg(feature = "sharding_raft")]
-    if crate::core::shard::capture::active()
-        && !crate::core::shard::ownership::is_replica()
-        && first_word(sql).is_some_and(|w| w.eq_ignore_ascii_case("ALTER"))
-    {
-        return match Box::pin(fold_defaults(sql, database)).await {
-            Fold::Unchanged => fold(sql),
+    let logged = crate::core::shard::capture::active() && !crate::core::shard::ownership::is_replica();
+    #[cfg(not(feature = "sharding_raft"))]
+    let logged = false;
+    if !replicated && !logged {
+        return Fold::Unchanged;
+    }
+    let is = |word: &str| first_word(sql).is_some_and(|w| w.eq_ignore_ascii_case(word));
+    let alters = is("ALTER");
+    let resolved = if alters || is("CREATE") { schema_text::resolved(sql, database) } else { None };
+    let text = resolved.as_deref().unwrap_or(sql);
+    let folded = if replicated {
+        Box::pin(fold_write(text, database)).await
+    } else if alters {
+        match fold_add_column_default(text, database) {
             Fold::Rewritten(text) => match fold(&text) {
                 Fold::Unchanged => Fold::Rewritten(text),
                 other => other,
             },
-            refused => refused,
-        };
+            _ => fold(text),
+        }
+    } else {
+        Fold::Unchanged
+    };
+    match (folded, resolved) {
+        (Fold::Unchanged, Some(text)) => Fold::Rewritten(text),
+        (folded, _) => folded,
     }
-    Fold::Unchanged
 }
 
 /// See the module documentation. `sql` is one statement.
@@ -216,9 +232,9 @@ fn write_kind(sql: &str) -> Option<&'static str> {
         "MERGE" => Some("MERGE"),
         "CREATE" => {
             // CREATE TABLE … AS: its rows are computed here and shipped as
-            // the statement.
-            let rest = sql.trim_start()[first.len()..].to_ascii_uppercase();
-            rest.contains(" AS ").then_some("CREATE TABLE AS")
+            // the statement. (Not the `AS` of a column `GENERATED ALWAYS AS
+            // IDENTITY`: the DEFAULT beside it is of the rows to come.)
+            top_level_keyword(&sql.trim_start()[first.len()..], "AS").map(|_| "CREATE TABLE AS")
         }
         "WITH" => ["INSERT", "UPDATE", "DELETE", "MERGE"]
             .iter()
@@ -403,7 +419,7 @@ pub async fn fold_defaults(sql: &str, database: &crate::core::database::Database
     match first.as_deref() {
         Some("INSERT") => fold_insert_defaults(sql, database),
         Some("UPDATE") if lower.contains("default") => refuse_update_default(sql, database),
-        Some("ALTER") if lower.contains("default") || lower.contains("using") => fold_add_column_default(sql, database).await,
+        Some("ALTER") if lower.contains("default") || lower.contains("using") => fold_add_column_default(sql, database),
         _ => Fold::Unchanged,
     }
 }
@@ -725,14 +741,14 @@ fn refuse_update_default(sql: &str, database: &crate::core::database::Database) 
 ///   same statement then sets the declared one (`ADD COLUMN c … DEFAULT
 ///   '<instant>', ALTER COLUMN c SET DEFAULT now()`), so every node backfills
 ///   the same value and later rows still take `now()`;
-/// * a per-row one (`gen_random_uuid()`) is refused while the table may hold
-///   rows; on an empty table it fills nothing and runs as written;
+/// * a per-row one (`gen_random_uuid()`) is left as written: the statement
+///   refuses it once it holds the table, if that has rows;
 /// * `ADD COLUMN IF NOT EXISTS` for a column the table has does nothing, and
 ///   runs as written.
 ///
 /// The same for `ALTER COLUMN … TYPE … USING <varying>`, whose values are
 /// computed from it on each node.
-async fn fold_add_column_default(sql: &str, database: &crate::core::database::Database) -> Fold {
+fn fold_add_column_default(sql: &str, database: &crate::core::database::Database) -> Fold {
     let t = sql.trim().trim_end_matches(';').trim_end();
     let Some(rest) = strip_word(t, "ALTER").and_then(|r| strip_word(r, "TABLE")) else { return Fold::Unchanged };
     let rest = strip_word(rest, "IF").and_then(|r| strip_word(r, "EXISTS")).unwrap_or(rest);
@@ -767,13 +783,6 @@ async fn fold_add_column_default(sql: &str, database: &crate::core::database::Da
                     actions.push(format!("{}{}", &action[..at], &text[AS_A_WRITE.len()..]));
                     changed = true;
                 }
-                Fold::Refused(_) if table_may_have_rows(database, &table).await => {
-                    return Fold::Refused(format!(
-                        "USING{} would be evaluated again, to different values, on every node that makes this ALTER TABLE: the \
-                         statement is sent, not the rows. Change the type without it, then fill the column with an UPDATE",
-                        &action[at..]
-                    ));
-                }
                 _ => actions.push(action.to_string()),
             }
             continue;
@@ -799,27 +808,14 @@ async fn fold_add_column_default(sql: &str, database: &crate::core::database::Da
             continue;
         }
         if varies_per_row(expression) {
-            if table_may_have_rows(database, &table).await {
-                return refusal(
-                    &column,
-                    expression,
-                    "this ALTER TABLE (its backfill fills every existing row)",
-                    "Add the column without the DEFAULT (NULL allowed), fill the existing rows with values \
-                     computed in the client, then ALTER COLUMN … SET NOT NULL and SET DEFAULT, which fill no row. \
-                     On an empty table it runs as written",
-                );
-            }
             actions.push(action.to_string());
             continue;
         }
         // A clock default: one instant, as the backfill would take anyway.
+        // (One this cannot compute, the statement does.)
         let Some(instant) = evaluate_as_text(expression) else {
-            return refusal(
-                &column,
-                expression,
-                "this ALTER TABLE (its backfill fills every existing row)",
-                "Add the column with a constant DEFAULT, then ALTER COLUMN … SET DEFAULT",
-            );
+            actions.push(action.to_string());
+            continue;
         };
         let head = &after_add[..after_add.len() - after_column.len()];
         let keywords = if if_not_exists.is_some() { "IF NOT EXISTS " } else { "" };
@@ -882,22 +878,6 @@ pub(crate) fn with_filled_columns(sql: &str, filled: &[(String, String)]) -> Opt
     }
     actions.extend(appended);
     Some(format!("{} {}", t[..actions_at].trim_end(), actions.join(", ")))
-}
-
-/// Whether `table` may hold a row: a plain table with any pointer record
-/// (a deleted row's included); a partitioned one, always.
-pub(crate) async fn table_may_have_rows(database: &crate::core::database::Database, table: &str) -> bool {
-    use crate::core::storage_providers::traits::StorageIO;
-    match database.relation(table) {
-        Some(crate::core::database::relation::Relation::Plain(t)) => match t.data() {
-            // (A column-only table's rows are in its row groups.)
-            #[cfg(feature = "columnar")]
-            Ok(_) if t.schema.special.is_column_only() && crate::core::columnar::store::leave::any_group(&*t).await.unwrap_or(true) => true,
-            Ok(data) => data.io_pointers.get_len().await > 0,
-            Err(_) => true,
-        },
-        _ => true,
-    }
 }
 
 /// `text` past a leading `word` (any case) and the whitespace after it.
@@ -1100,10 +1080,14 @@ mod tests {
         ));
         let response = execute(recognize_query_purpose("INSERT INTO plain (id) VALUES (1)").unwrap(), db.clone()).await;
         assert_ne!(response.first(), Some(&3));
+        // With rows, the statement refuses it under its lock.
         assert!(matches!(
             fold_now("ALTER TABLE plain ADD COLUMN w UUID NOT NULL DEFAULT gen_random_uuid()").await,
-            Fold::Refused(_)
+            Fold::Unchanged
         ));
+        // The DEFAULT of a table made is of the rows to come.
+        let made = "CREATE TABLE gi (id INT GENERATED ALWAYS AS IDENTITY, at TIMESTAMPTZ DEFAULT now(), r FLOAT8 DEFAULT random())";
+        assert!(matches!(fold_now(made).await, Fold::Unchanged));
         // A clock default backfills one instant, then keeps now().
         let out = rewritten("ALTER TABLE plain ADD COLUMN IF NOT EXISTS at TIMESTAMPTZ NOT NULL DEFAULT now()").await;
         assert!(out.contains("DEFAULT '") && out.ends_with("ALTER COLUMN \"at\" SET DEFAULT now()") || out.ends_with("ALTER COLUMN at SET DEFAULT now()"), "{out}");

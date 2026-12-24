@@ -19907,7 +19907,7 @@ fn declared_in_this_zone(create_table: &mut crate::core::rql::lexer_ct::CreateTa
 }
 
 /// A default's expression as [`declared_in_this_zone`] keeps it.
-fn default_in_this_zone(expression: &str, instant: bool) -> String {
+pub(crate) fn default_in_this_zone(expression: &str, instant: bool) -> String {
     if crate::core::session_zone::current().is_utc() {
         return expression.to_string();
     }
@@ -19938,7 +19938,7 @@ fn default_with_offsets(expression: &str, instant: bool) -> String {
 }
 
 /// A check's expression as [`declared_in_this_zone`] keeps it.
-fn check_in_this_zone(expression: &str, kinds: &[(String, crate::core::db_type::DbType)]) -> String {
+pub(crate) fn check_in_this_zone(expression: &str, kinds: &[(String, crate::core::db_type::DbType)]) -> String {
     if crate::core::session_zone::current().is_utc() {
         return expression.to_string();
     }
@@ -19949,7 +19949,7 @@ fn check_in_this_zone(expression: &str, kinds: &[(String, crate::core::db_type::
 }
 
 /// Each live field's name and type, a `timestamp` told from a `timestamptz`.
-fn field_kinds(fields: &[crate::core::row::schema::SchemaField]) -> Vec<(String, crate::core::db_type::DbType)> {
+pub(crate) fn field_kinds(fields: &[crate::core::row::schema::SchemaField]) -> Vec<(String, crate::core::db_type::DbType)> {
     fields.iter().filter(|f| !f.is_deleted).map(|f| (f.name.clone(), f.literal_type())).collect()
 }
 
