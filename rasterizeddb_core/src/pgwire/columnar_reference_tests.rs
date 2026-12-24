@@ -240,6 +240,23 @@ async fn a_drain_and_a_partition_look_at_what_references_them() {
     assert_eq!(said(&db, &mut s, "EXPORT CRDB FROM dn INTO dn_file DRAIN").await, "EXPORT 50");
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM dn").await, "0");
 
+    // A foreign key that comes while the drain waits for the table is obeyed:
+    // the drain is refused, or run again as the DELETE it then is.
+    ok(&db, &mut s, "CREATE TABLE dl (id INT PRIMARY KEY, v INT) USING column_only").await;
+    ok(&db, &mut s, "INSERT INTO dl SELECT i, i FROM generate_series(1, 50) i").await;
+    move_now(&db, "dl").await;
+    ok(&db, &mut s, "CREATE TABLE dl_of (id INT)").await;
+    ok(&db, &mut s, "INSERT INTO dl_of VALUES (7)").await;
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "ALTER TABLE dl_of ADD FOREIGN KEY (id) REFERENCES dl").await;
+    let mut other = session(&db);
+    let (got, ()) = tokio::join!(said(&db, &mut other, "EXPORT CRDB FROM dl INTO dl_file DRAIN"), async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        ok(&db, &mut s, "COMMIT").await;
+    });
+    assert!(got.starts_with("23503") || got.starts_with("40001"), "{got}");
+    assert_eq!(line(&db, &mut s, "SELECT (SELECT count(*) FROM dl), (SELECT count(*) FROM dl_of)").await, "50|1");
+
     // An analytics table that is referenced may get column-only partitions.
     for sql in [
         "CREATE ANALYTICS TABLE ev (ts TIMESTAMPTZ NOT NULL, n INT NOT NULL, PRIMARY KEY (n, ts)) WITH (partition_interval = '1 month')",

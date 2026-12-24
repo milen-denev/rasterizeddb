@@ -33,9 +33,9 @@ pub enum Op {
     Ddl { sql: String },
     /// Rows of a column-only table that went, by what they held
     /// (`columnar::digest`): as many as the digest is there times. An
-    /// UPDATE's are these and an [`Op::Insert`] of each row it wrote. The
-    /// table has no key, so where in the entry they go matters to nobody,
-    /// short of a schema change.
+    /// UPDATE's are these and an [`Op::Insert`] of each row it wrote. Where in
+    /// the entry they go matters to nobody, short of a schema change: under a
+    /// key whoever applies it orders them (`column_rows`).
     DeleteRows { table: String, rows: Vec<RowDigest>, bounds: Vec<RowBound> },
 }
 
