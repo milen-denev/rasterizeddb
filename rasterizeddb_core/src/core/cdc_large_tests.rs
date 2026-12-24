@@ -75,6 +75,21 @@ impl Bench {
         q.cursor = None;
     }
 
+    /// The server starts again: what is on disk, and how the transactions
+    /// ended.
+    fn restart(&self) {
+        KEPT.retain(|(id, _), _| *id != self.id);
+        BUFFER.retain(|(id, _), _| *id != self.id);
+        cdc_large::clear(&self.dir).unwrap();
+        let spool = Spool::open(&self.dir).unwrap();
+        spool.drop_large(|root| self.transactions.recorded_outcome(root).unwrap() == TxOutcome::Aborted);
+        take_up_prepared(self.id, &self.transactions, &spool);
+        let limit = SPOOLS.get(&self.id).unwrap().record_limit();
+        SPOOLS.insert(self.id, Arc::new(spool));
+        set_spool_limits(self.id, SPILL_LEAST, limit);
+        self.behind();
+    }
+
     fn over(self) {
         drop_slot(self.id, &self.slot.name).unwrap();
     }
@@ -290,6 +305,116 @@ fn a_commit_that_failed_and_is_given_again_tells_every_change() {
             assert_eq!(b.told(), [(root as u32, (0..count).collect::<Vec<_>>())]);
             b.behind();
         }
+        b.over();
+    }
+}
+
+/// A prepared transaction's changes are on disk from its PREPARE to its
+/// outcome: told whole and once by the commit, after a restart and after a
+/// commit that failed, and after one that a crash cut off; gone with the
+/// rollback. In memory and spilled, in one record and past its limit.
+#[test]
+fn a_prepared_transactions_changes_wait_for_its_outcome() {
+    let whole = u64::from(cdc_spool::RECORD_LIMIT);
+    for (id, count, limit) in [(0xC0DE_100Bu64, 3usize, whole), (0xC0DE_100C, 2000, whole), (0xC0DE_100D, 2000, 10_000)] {
+        let b = Bench::new(id, limit);
+        let [waits, rolled_back, unchanged] = [(); 3].map(|()| b.transactions.begin());
+        let kept = b.transactions.begin_savepoint(waits);
+        let undone = b.transactions.begin_savepoint(waits);
+        b.transactions.rollback_savepoint(undone);
+        for n in 0..count {
+            b.insert([waits, kept][n % 2], n);
+            b.insert(rolled_back, n);
+        }
+        b.insert(undone, 9);
+        let members = [(waits, true), (kept, true), (undone, false)];
+        keep_prepared(b.id, waits, &members).unwrap();
+        keep_prepared(b.id, rolled_back, &[(rolled_back, true)]).unwrap();
+        keep_prepared(b.id, unchanged, &[(unchanged, true)]).unwrap();
+        assert_eq!((b.files(".changes"), b.files(".part"), b.files(".log")), (3, 0, 0));
+        assert!(BUFFER.iter().all(|e| e.key().0 != b.id), "held in memory too");
+
+        b.restart();
+        assert!([waits, rolled_back, unchanged].iter().all(|tx| was_kept(b.id, *tx)));
+        // Another commits meanwhile: this one holds nothing back.
+        let between = b.transactions.begin();
+        b.insert(between, 7);
+        b.commit(between, &[(between, true)]).release();
+        b.transactions.abort(rolled_back);
+        discard(b.id, rolled_back);
+        forget_prepared(b.id, rolled_back);
+        assert_eq!(b.files(".changes"), 2);
+        assert!(b.prepared(unchanged, &[(unchanged, true)]).unwrap().is_none());
+
+        // Its record is made, and the commit fails; then a crash comes there.
+        drop(b.prepared(waits, &members).unwrap().unwrap());
+        drop(b.prepared(waits, &members).unwrap().unwrap());
+        let segments = b.files(".log");
+        b.restart();
+        assert_eq!(b.files(".log"), segments - 1, "the record of a commit that did not happen stays");
+        assert_eq!(b.told(), [(between as u32, vec![7])]);
+        b.commit(waits, &members).release();
+        // The crash before its line is gone finds it committed.
+        assert_eq!(b.files(".changes"), 2);
+        let all = [(between as u32, vec![7]), (waits as u32, (0..count).collect::<Vec<_>>())];
+        assert_eq!(b.told(), all, "{count} rows, limit {limit}");
+        b.restart();
+        assert_eq!(b.told(), all, "after a restart: {count} rows, limit {limit}");
+        assert!(!was_kept(b.id, waits));
+        forget_prepared(b.id, waits);
+        forget_prepared(b.id, unchanged);
+        assert_eq!(b.files(".changes"), 0);
+        b.over();
+    }
+}
+
+/// With temporary slots alone nothing is written, and one that lost its
+/// durable slot is still told to the others.
+#[test]
+fn a_prepared_transaction_is_told_to_temporary_slots() {
+    let b = Bench::new(0xC0DE_100E, u64::from(cdc_spool::RECORD_LIMIT));
+    let temporary = create_slot("large_temporary", "test_decoding", b.id, "d", Some(b.transactions.clone()), None).unwrap();
+    let (first, second) = (b.transactions.begin(), b.transactions.begin());
+    b.insert(first, 1);
+    keep_prepared(b.id, first, &[(first, true)]).unwrap();
+    drop_slot(b.id, &b.slot.name).unwrap();
+    assert!(!b.dir.exists());
+    b.insert(second, 2);
+    keep_prepared(b.id, second, &[(second, true)]).unwrap();
+    for (tx, n) in [(first, 1), (second, 2)] {
+        b.commit(tx, &[(tx, true)]).release();
+        forget_prepared(b.id, tx);
+        assert_eq!(rows(temporary.pending(0, 10).unwrap().last().unwrap()).unwrap(), [n]);
+    }
+    assert_eq!(temporary.pending(0, 10).unwrap().len(), 2);
+    drop_slot(b.id, "large_temporary").unwrap();
+}
+
+/// One whose file is damaged is not committed as if it had changed nothing.
+#[test]
+fn a_prepared_transaction_with_damaged_changes_is_not_committed() {
+    for (id, limit) in [(0xC0DE_100Fu64, u64::from(cdc_spool::RECORD_LIMIT)), (0xC0DE_1010, 1_000)] {
+        let b = Bench::new(id, limit);
+        let root = b.transactions.begin();
+        for n in 0..50 {
+            b.insert(root, n);
+        }
+        keep_prepared(b.id, root, &[(root, true)]).unwrap();
+        let path = b.dir.join(cdc_large::kept_name(root));
+        let sound = std::fs::read(&path).unwrap();
+        for at in [20, sound.len() / 2] {
+            let mut bytes = sound.clone();
+            bytes[at] ^= 1;
+            std::fs::write(&path, &bytes).unwrap();
+            b.restart();
+            assert!(b.prepared(root, &[(root, true)]).is_err(), "byte {at}, limit {limit}");
+            assert_eq!((b.files(".log"), b.files(".part")), (0, 0));
+        }
+        std::fs::write(&path, &sound).unwrap();
+        b.restart();
+        b.commit(root, &[(root, true)]).release();
+        assert_eq!(b.told(), [(root as u32, (0..50).collect::<Vec<_>>())]);
+        forget_prepared(b.id, root);
         b.over();
     }
 }

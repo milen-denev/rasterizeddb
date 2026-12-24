@@ -140,6 +140,11 @@ static SLOTS: LazyLock<DashMap<(u64, String), Arc<Slot>>> = LazyLock::new(DashMa
 static SLOT_BUDGET: AtomicUsize = AtomicUsize::new(256 << 20);
 /// The spool of each database with a durable slot.
 static SPOOLS: LazyLock<DashMap<u64, Arc<Spool>>> = LazyLock::new(DashMap::new);
+/// What each transaction prepared for a second phase waits with, by database
+/// and first id: its changes in a file ([`keep_prepared`]), `Err` where a
+/// start could not read that, and `None` where they are in [`BUFFER`] still.
+static KEPT: LazyLock<DashMap<(u64, TxId), KeptChanges>> = LazyLock::new(DashMap::new);
+type KeptChanges = Option<Result<Stored, String>>;
 /// Per database, the highest position handed to its slots: every position
 /// at or below it is decided (handed over, or given up).
 static RELEASED: LazyLock<DashMap<u64, u64>> = LazyLock::new(DashMap::new);
@@ -849,6 +854,9 @@ fn drop_slot_among(customers: bool, database: u64, name: &str) -> Result<(), Str
     if !active() {
         BUFFER.clear();
     }
+    if !has_slot(found.database) {
+        KEPT.retain(|(database, _), _| *database != found.database);
+    }
     Ok(())
 }
 
@@ -864,6 +872,7 @@ pub fn drop_database(database: u64) {
     if let Some((_, spool)) = SPOOLS.remove(&database) {
         spool.retire();
     }
+    KEPT.retain(|(of, _), _| *of != database);
     RELEASED.remove(&database);
 }
 
@@ -913,6 +922,7 @@ pub fn recover(database: &crate::core::database::Database) {
     let stale: Vec<u64> = SPOOLS.iter().filter(|s| s.dir == dir && *s.key() != database.id).map(|s| *s.key()).collect();
     for old in stale {
         SPOOLS.remove(&old);
+        KEPT.retain(|(of, _), _| *of != old);
     }
     let spool = match cdc_large::clear(&dir).and_then(|()| Spool::open(&dir)) {
         Ok(s) => Arc::new(s),
@@ -925,6 +935,7 @@ pub fn recover(database: &crate::core::database::Database) {
     // Written and never committed. One whose end cannot be read stays: it is
     // asked again when a slot comes to it.
     spool.drop_large(|root| matches!(database.transactions.recorded_outcome(root), Ok(crate::core::mvcc::TxOutcome::Aborted)));
+    take_up_prepared(database.id, &database.transactions, &spool);
     SPOOLS.insert(database.id, spool);
     RELEASED.entry(database.id).and_modify(|r| *r = (*r).max(top)).or_insert(top);
     {
@@ -970,6 +981,34 @@ pub fn recover(database: &crate::core::database::Database) {
         SLOTS.insert((database.id, kept.name.clone()), slot.clone());
         slot.count(true);
         log::info!("change stream: replication slot \"{}\" of {} is open again at {}", kept.name, database.name, lsn_text(kept.confirmed));
+    }
+}
+
+/// The changes kept for transactions that are still prepared, for their
+/// second phase; those of one that has ended go. The segment of a commit
+/// that a crash cut off goes too: the next try makes another.
+fn take_up_prepared(database: u64, transactions: &crate::core::mvcc::TransactionManager, spool: &Spool) {
+    use crate::core::mvcc::TxOutcome;
+    let kept = match cdc_large::kept_in(&spool.dir) {
+        Ok(kept) => kept,
+        Err(e) => {
+            log::error!("change stream: the changes of prepared transactions in {} could not be listed: {e}", spool.dir.display());
+            return;
+        }
+    };
+    for (root, path) in kept {
+        match transactions.recorded_outcome(root) {
+            Ok(TxOutcome::InProgress) => {
+                let stored = Stored::kept(&path, root).map_err(|e| {
+                    log::error!("change stream: {} could not be read, and its transaction cannot be committed while there is a replication slot: {e}", path.display());
+                    format!("{}: {e}", path.display())
+                });
+                KEPT.insert((database, root), Some(stored));
+                spool.drop_large(|of| of == root);
+            }
+            Ok(_) => cdc_spool::delete(vec![path]),
+            Err(e) => log::warn!("change stream: {} stays: how its transaction ended could not be read: {e}", path.display()),
+        }
     }
 }
 
@@ -1053,13 +1092,107 @@ pub struct Prepared {
 /// `may_stop`: the statement's timeout or cancellation ends it, which it may
 /// only while nobody has been told of the commit yet.
 pub fn prepare(database: u64, root: TxId, members: &[(TxId, bool)], may_stop: bool) -> io::Result<Option<Prepared>> {
-    if BUFFER.is_empty() {
-        return Ok(None);
+    let kept = KEPT.get(&(database, root)).map(|k| k.value().clone());
+    match &kept {
+        Some(Some(stored)) if has_slot(database) => {
+            let stored = stored.as_ref().map_err(|e| {
+                io::Error::other(format!("58030: the prepared transaction's changes for the replication slots could not be read: {e}"))
+            })?;
+            return crate::core::wal::blocking_io(|| prepare_kept(database, root, stored, may_stop));
+        }
+        None if BUFFER.is_empty() => return Ok(None),
+        _ => {}
     }
     let mut taken = Taken::of(database, members);
-    let prepared = if has_slot(database) { prepare_taken(database, root, &mut taken.changes, may_stop)? } else { None };
+    let prepared =
+        if has_slot(database) { prepare_taken(database, root, &mut taken.changes, kept.is_some(), may_stop)? } else { None };
     taken.done = true;
     Ok(prepared)
+}
+
+/// Keeps what transaction `root` changed for its second phase, which may
+/// come after a restart: durable on return where the database has a durable
+/// slot, whose restart it is. `members` as for [`prepare`]. For PREPARE
+/// TRANSACTION, once the transaction writes nothing more and before the
+/// record that says it is prepared.
+///
+/// [`prepare`] then takes the changes from there, each time its commit is
+/// tried. [`forget_prepared`] frees them, once the outcome is durable or
+/// where the PREPARE failed: a crash in between finds a transaction that is
+/// still prepared, and its changes with it. On an error they are where they
+/// were, for the abort to free.
+pub fn keep_prepared(database: u64, root: TxId, members: &[(TxId, bool)]) -> io::Result<()> {
+    if !has_slot(database) {
+        return Ok(());
+    }
+    let mut taken = Taken::of(database, members);
+    all_there(&taken.changes)?;
+    let Some(spool) = spool_of(database) else {
+        // Its slots end with this run, as the memory the changes are in.
+        KEPT.insert((database, root), None);
+        return Ok(());
+    };
+    let path = spool.dir.join(cdc_large::kept_name(root));
+    // One that changed nothing has a file too: a start then knows that.
+    let stored = crate::core::wal::blocking_io(|| written(root, &spool, &mut taken.changes, now_micros(), true)?.keep(&path))?;
+    KEPT.insert((database, root), Some(Ok(stored)));
+    taken.done = true;
+    Ok(())
+}
+
+/// Whether the changes of prepared transaction `root` are here for its
+/// commit: without them, one prepared before a restart is told to no slot.
+pub fn was_kept(database: u64, root: TxId) -> bool {
+    KEPT.contains_key(&(database, root))
+}
+
+/// Frees what [`keep_prepared`] kept.
+pub fn forget_prepared(database: u64, root: TxId) {
+    KEPT.remove(&(database, root));
+    if let Some(spool) = SPOOLS.get(&database).map(|s| s.value().clone()) {
+        cdc_spool::delete(vec![spool.dir.join(cdc_large::kept_name(root))]);
+    }
+}
+
+/// [`prepare`] of a transaction whose changes were kept, which stay for the
+/// next try. It has a segment of its own, never a place among other records:
+/// that goes with a commit that fails ([`discard`]), or at the start after a
+/// crash, so none of its changes is told twice.
+fn prepare_kept(database: u64, root: TxId, stored: &Stored, may_stop: bool) -> io::Result<Option<Prepared>> {
+    if stored.count() == 0 {
+        return Ok(None);
+    }
+    let (xid, commit_micros) = (root as u32, now_micros());
+    let Some(spool) = spool_of(database) else {
+        // The durable slots are gone, and their files. The others read the
+        // one that is open.
+        let (seq, lsn) = place(database);
+        let transaction = Some(Transaction::stored(lsn, xid, commit_micros, stored.clone()));
+        return Ok(Some(Prepared { seq, database, transaction }));
+    };
+    // That of a try before this one, whose commit failed.
+    spool.drop_large(|of| of == root);
+    let rels = stored.rels();
+    let place_of: std::collections::HashMap<*const RelationDesc, u16> =
+        rels.iter().enumerate().map(|(i, r)| (Arc::as_ptr(r), i as u16)).collect();
+    let mut whole = Whole::new(&spool.dir, spool.record_limit(), root, xid, commit_micros, rels.to_vec())?;
+    let mut read = stored.read();
+    while let Some(block) = read.next_block()? {
+        if may_stop {
+            crate::core::cancel::go_on().map_err(io::Error::other)?;
+        }
+        for change in &block {
+            whole.put(place_of[&Arc::as_ptr(change.rel())], change)?;
+        }
+    }
+    adopted(database, &spool, whole, xid, commit_micros).map(Some)
+}
+
+/// The spool of `database`, looked for under the order's lock (see
+/// `create_slot`).
+fn spool_of(database: u64) -> Option<Arc<Spool>> {
+    let _o = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    SPOOLS.get(&database).map(|s| s.value().clone())
 }
 
 /// The changes of a transaction's ids, taken from [`BUFFER`] and put back
@@ -1105,20 +1238,17 @@ fn all_there(kept: &[Changes]) -> io::Result<()> {
     }
 }
 
-/// [`prepare`] of the changes `kept`, which are left as they are.
-fn prepare_taken(database: u64, root: TxId, kept: &mut [Changes], may_stop: bool) -> io::Result<Option<Prepared>> {
+/// [`prepare`] of the changes `kept`, which are left as they are. `apart`:
+/// in a segment of its own, as in [`prepare_kept`].
+fn prepare_taken(database: u64, root: TxId, kept: &mut [Changes], apart: bool, may_stop: bool) -> io::Result<Option<Prepared>> {
     all_there(kept)?;
     if kept.iter().all(Changes::is_empty) {
         return Ok(None);
     }
-    // Looked for under the order's lock (see `create_slot`).
-    let spool = {
-        let _o = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-        SPOOLS.get(&database).map(|s| s.value().clone())
-    };
+    let spool = spool_of(database);
     let spilled = kept.iter().any(Changes::spilled);
     if let Some(spool) = &spool
-        && (spilled || kept.iter().map(Changes::bytes).sum::<usize>() > spool.spill_at())
+        && (apart || spilled || kept.iter().map(Changes::bytes).sum::<usize>() > spool.spill_at())
     {
         return crate::core::wal::blocking_io(|| prepare_large(database, root, spool, kept, may_stop));
     }

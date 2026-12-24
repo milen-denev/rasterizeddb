@@ -17,6 +17,10 @@
 //!   otherwise: its count of changes says [`FOLLOWS`], and they come after
 //!   it, with a [`FOOTER`] that tells how many and their checksum. 1.2.9
 //!   takes that for a record it cannot read and says so; it does not skip it.
+//!
+//! PREPARE TRANSACTION writes the same record, without a position, to
+//! `prepared-<root>.changes`, where it is until the outcome is durable. The
+//! commit copies it to a segment; [`clear`] leaves it.
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
@@ -223,6 +227,25 @@ pub(crate) fn clear(dir: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The file a prepared transaction's changes wait in.
+pub(crate) fn kept_name(root: u64) -> String {
+    format!("prepared-{root}.changes")
+}
+
+/// Those there are, each with its transaction.
+pub(crate) fn kept_in(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
+    let mut kept = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let root = name.to_str().and_then(|n| n.strip_prefix("prepared-")?.strip_suffix(".changes")?.parse().ok());
+        if let Some(root) = root {
+            kept.push((root, entry.path()));
+        }
+    }
+    Ok(kept)
 }
 
 fn image_bytes(image: &Image) -> usize {
@@ -491,10 +514,6 @@ impl Whole {
         self.head.root
     }
 
-    pub(crate) fn count(&self) -> u64 {
-        self.count
-    }
-
     /// Writes what is left and makes the changes durable.
     pub(crate) fn finish(&mut self) -> io::Result<()> {
         self.write_block()?;
@@ -512,6 +531,20 @@ impl Whole {
             self.file.write_all_at(&footer, self.at)?;
         }
         self.file.sync_data()
+    }
+
+    /// Finishes it without a position, under the name `path`, durably: the
+    /// changes of a prepared transaction.
+    pub(crate) fn keep(mut self, path: &Path) -> io::Result<Stored> {
+        self.finish()?;
+        let stored = self.seal(0)?;
+        std::fs::rename(&self.path, path)?;
+        self.adopted = true;
+        if let Err(e) = path.parent().map_or(Ok(()), cdc_spool::sync_dir) {
+            cdc_spool::delete(vec![path.to_path_buf()]);
+            return Err(e);
+        }
+        Ok(stored)
     }
 
     /// Gives it its position, durably, and says what a slot is handed.
@@ -584,6 +617,36 @@ impl Stored {
             return Err(damaged("a transaction's changes are not whole"));
         }
         Ok(Stored { file, start, end, count, rels: head.rels.clone(), before: (0, 0), crc })
+    }
+
+    /// Those [`Whole::keep`] left at `path` for transaction `root`. What is
+    /// damaged among them is found as they are read.
+    pub(crate) fn kept(path: &Path, root: u64) -> io::Result<Stored> {
+        let file = Arc::new(File::open(path)?);
+        let len = file.metadata()?.len();
+        let mut from = BufReader::new(Span::new(file.clone(), 0, len));
+        let end = 8 + u64::from(u32::from_le_bytes(take_array(&mut from)?));
+        let crc = u32::from_le_bytes(take_array(&mut from)?);
+        let head = Head::read(&mut from)?;
+        let start = 8 + head.encode().len() as u64;
+        if end > len || start > end || head.root != root {
+            return Err(damaged("it is not the transaction's"));
+        }
+        if head.count != FOLLOWS {
+            return Stored::in_record(file, &head, 8, start, end, crc);
+        }
+        if cdc_spool::checksum(&file, 8, end)? != crc {
+            return Err(damaged("what is said of the changes"));
+        }
+        Stored::following(file, &head, start)
+    }
+
+    pub(crate) fn count(&self) -> u64 {
+        self.count
+    }
+
+    pub(crate) fn rels(&self) -> &[Arc<RelationDesc>] {
+        &self.rels
     }
 
     /// Reads them from the first one on.

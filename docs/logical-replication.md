@@ -71,6 +71,10 @@ A durable slot is kept in the database's directory, `rdb_cdc/`:
   position while it is open, and its files go when it ends without a commit
   or, after a crash, at the next start. From 1 GB on the log says how large
   an open transaction's file has become.
+- `prepared-*.changes`: what a transaction ended with `PREPARE TRANSACTION`
+  changed, durable before `PREPARE TRANSACTION` answers. `COMMIT PREPARED`
+  gives it to the slots from there, also after a restart; the file goes once
+  the outcome is on disk, that of a `ROLLBACK PREPARED` too.
 
 A consumer is given a transaction once its commit is on disk, also under
 `synchronous_commit = off`.

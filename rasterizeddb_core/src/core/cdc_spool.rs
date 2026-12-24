@@ -86,7 +86,8 @@ pub struct Segment {
     /// How far it is whole: a record cut short by the end of an earlier run
     /// is past this.
     whole: u64,
-    /// The root of the one large transaction this segment is.
+    /// The root of the one transaction this segment is, where it was written
+    /// as one (`adopt`) or has no other record.
     large: Option<u64>,
 }
 
@@ -144,16 +145,20 @@ impl Spool {
             let path = entry.path();
             let mut max_lsn = first_lsn;
             let mut records = Records::open(&path, 0, u64::MAX, true)?;
+            // The one record, and whether it says that it has the file alone.
             let mut only = None;
             let mut n = 0u64;
             while let Some(found) = records.next()? {
                 if let Some((lsn, root)) = found.place() {
                     max_lsn = max_lsn.max(lsn);
-                    only = matches!(found, Found::Long { .. }).then_some(root);
+                    only = Some((root, matches!(found, Found::Long { .. })));
                 }
                 n += 1;
             }
-            segments.push(Segment { first_lsn, max_lsn, path, whole: records.at, large: only.filter(|_| n == 1) });
+            // What is behind a short one may be a damaged record of others.
+            let alone = |long: bool| n == 1 && (long || records.at == records.end);
+            let large = only.filter(|(_, long)| alone(*long)).map(|(root, _)| root);
+            segments.push(Segment { first_lsn, max_lsn, path, whole: records.at, large });
         }
         segments.sort_by_key(|s| s.first_lsn);
         Ok(Spool {
@@ -417,7 +422,7 @@ impl Spool {
     }
 }
 
-fn delete(doomed: Vec<PathBuf>) {
+pub(crate) fn delete(doomed: Vec<PathBuf>) {
     for path in doomed {
         if let Err(e) = std::fs::remove_file(&path)
             && e.kind() != io::ErrorKind::NotFound
@@ -517,7 +522,7 @@ impl Records {
     }
 }
 
-fn checksum(file: &Arc<File>, from: u64, to: u64) -> io::Result<u32> {
+pub(crate) fn checksum(file: &Arc<File>, from: u64, to: u64) -> io::Result<u32> {
     let mut span = Span::new(file.clone(), from, to);
     let mut block = vec![0u8; 256 << 10];
     let mut sum = crc32fast::Hasher::new();
