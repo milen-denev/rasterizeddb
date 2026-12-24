@@ -3578,18 +3578,22 @@ async fn policy_is_first(
         return Ok(false);
     }
     // Asked beside the ended transaction, which is put back whatever ends
-    // this.
+    // this. The failure too: it is not that of the statements run here, which
+    // were each taken for a failed one.
     struct Beside<'a> {
         state: &'a mut SessionState,
         ended: Option<super::SessionTransaction>,
+        failed: (bool, Option<String>, Option<String>),
     }
     impl Drop for Beside<'_> {
         fn drop(&mut self) {
             self.state.transaction = self.ended.take();
+            (self.state.statement_failed, self.state.statement_error, self.state.statement_sqlstate) = std::mem::take(&mut self.failed);
         }
     }
     let ended = state.transaction.take();
-    let beside = Beside { state, ended };
+    let failed = (std::mem::take(&mut state.statement_failed), state.statement_error.take(), state.statement_sqlstate.take());
+    let beside = Beside { state, ended, failed };
     let mut row = new.clone();
     if event == Event::Insert {
         let (mut given, mut constants) = (assigned.to_vec(), std::collections::HashMap::new());

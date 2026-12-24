@@ -15663,7 +15663,7 @@ where
                 if !undo.is_empty() {
                     // The client has its failure: the undo's own outcome
                     // goes to the log, and the failure stays the statement's.
-                    let kept = (state.statement_failed, state.statement_error.take(), state.error_in_batch);
+                    let kept = (std::mem::take(&mut state.statement_failed), state.statement_error.take(), state.error_in_batch);
                     for u in &undo {
                         match Box::pin(view_statements::run_internal(database, state, u)).await? {
                             Ok(_) => {}
