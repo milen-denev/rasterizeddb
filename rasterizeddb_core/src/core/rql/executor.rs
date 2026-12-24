@@ -7284,7 +7284,7 @@ where
                             let part = table.partition_for_point(point).await.map_err(|e| e.to_string())?;
                             part.insert_version(row, version.xmin, version.xmax)
                                 .await
-                                .map_err(|e| format!("could not rewrite a row of '{}': {}", table_name, e))?;
+                                .map_err(|e| rewrite_refused(&table_name, &e))?;
                         }
                         fill_goes_on(0)?;
                         Ok(family_versions > 0)
@@ -7361,7 +7361,7 @@ where
                         table
                             .insert_version(row, version.xmin, version.xmax)
                             .await
-                            .map_err(|e| format!("could not rewrite a row of '{}': {}", table_name, e))?;
+                            .map_err(|e| rewrite_refused(&table_name, &e))?;
                         if n == 0 {
                             // After the first row: the fill is under way.
                             crate::core::database::rewrite::point(&database, "mid_fill")?;
@@ -14910,6 +14910,13 @@ fn special_create(
     let policy = crate::core::ledger_hooks::create_policy(split.kind, &split.name, &split.clauses)?;
     let written = sql.clone();
     Ok((QueryPurpose::CreateTable(split.create_sql), Some((split.kind, policy, written))))
+}
+
+/// The error of a rewrite's row that `table` did not take. A fence's refusal
+/// keeps its code in front: it says to try again.
+fn rewrite_refused(table: &str, e: &std::io::Error) -> String {
+    let e = e.to_string();
+    if e.starts_with("57P03: ") { e } else { format!("could not rewrite a row of '{table}': {e}") }
 }
 
 /// `TRUNCATE` (`rql::truncate`): every named table's rows deleted, as one
