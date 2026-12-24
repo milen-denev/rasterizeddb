@@ -15739,6 +15739,7 @@ where
     let expanded_views;
     let _kept_view_rows;
     let mut stores_read = false;
+    let mut view_locks_several = false;
     let stmt = if database.has_table(crate::core::rql::views::VIEW_TABLE) {
         let session = crate::core::rql::view_marks::Who {
             role: state.principal.name.clone(),
@@ -15762,10 +15763,16 @@ where
             Ok(None) => stmt,
             Ok(Some(text)) => {
                 crate::core::rql::prepared::note_rewritten();
-                if !view_locks::may_lock(stmt)
-                    && let Some(message) = view_locks::several_in_a_view(&text)
-                {
-                    return fail_statement(state, stream, "0A000", message).await;
+                if !view_locks::may_lock(stmt) && !view_locks::several_in_a_view(&text).is_empty() {
+                    // Run ahead of the statement, as what it locks is, where
+                    // no policies hold what it reads.
+                    let actor = crate::core::rql::policies::Actor { role: &session.role, superuser: session.superuser };
+                    let held = crate::core::rql::view_marks::may_be_in(&text)
+                        || !matches!(Box::pin(crate::core::rql::policies::context(database, &text, &actor, state.current_tx())).await, Ok(None));
+                    if held {
+                        return fail_statement(state, stream, "0A000", view_locks::SEVERAL_IN_A_VIEW).await;
+                    }
+                    view_locks_several = true;
                 }
                 // One in PL/pgSQL that gives rows for each row of the view's
                 // query: run for each, as the statement's own were. What it
@@ -15849,6 +15856,17 @@ where
     } else {
         stmt
     };
+    if view_locks_several {
+        if let Some((code, message)) = catalogue_guard(state, stmt) {
+            return fail_statement(state, stream, code, &message).await;
+        }
+        // (The roles' projection is put in below.)
+        if crate::core::rql::privileges::mask_role_catalog(stmt).is_some() {
+            return fail_statement(state, stream, "0A000", view_locks::SEVERAL_IN_A_VIEW).await;
+        }
+        crate::core::rql::statement_snapshot::rewind(snapshots_before);
+        return Box::pin(view_locks::run_of_views(database, state, stream, stmt, result_formats, omit_description)).await;
+    }
     // Read here: the role's name is borrowed from the session, which the
     // partition rewrite below takes whole.
     let role_scoped = sequence_role.is_some();

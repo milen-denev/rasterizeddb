@@ -758,12 +758,16 @@ pub(super) async fn unlocked_inside(database: &Arc<Database>, stmt: &str) -> Opt
     Some(text)
 }
 
-/// The refusal of `text`, a statement with its views written out, one of which
-/// locks the rows of several tables or of a derived one itself: the statement
-/// has no such clause, so nothing locked them ahead of it.
-pub(super) fn several_in_a_view(text: &str) -> Option<&'static str> {
+/// Why the queries [`several_in_a_view`] finds are not run.
+pub(super) const SEVERAL_IN_A_VIEW: &str = "a view whose own query has a locking clause over a join or a derived table is not supported here: \
+     lock the rows in the query that reads the view";
+
+/// The queries of `text`, a statement with its views written out, that lock
+/// the rows of several tables or of a derived one: the statement has no such
+/// clause, so nothing locked them ahead of it.
+pub(super) fn several_in_a_view(text: &str) -> Vec<Range<usize>> {
     if !may_lock(text) {
-        return None;
+        return Vec::new();
     }
     let several = |body: &str| {
         let Some(plain) = unlocked(body) else { return false };
@@ -774,10 +778,39 @@ pub(super) fn several_in_a_view(text: &str) -> Option<&'static str> {
             _ => false,
         }
     };
-    super::declared_partition_statements::queries_within(text)
-        .into_iter()
-        .any(|q| several(&text[q]))
-        .then_some("a view whose own query has a locking clause over a join or a derived table is not supported here: lock the rows in the query that reads the view")
+    let mut found: Vec<Range<usize>> = Vec::new();
+    for query in super::declared_partition_statements::queries_within(text) {
+        // (What is in one that is found is locked as that is run.)
+        if found.last().is_none_or(|last| query.start >= last.end) && several(&text[query.clone()]) {
+            found.push(query);
+        }
+    }
+    found
+}
+
+/// Runs `text`, a statement whose views are written out and whose rights were
+/// asked, with the queries [`several_in_a_view`] finds in it run first.
+pub(super) async fn run_of_views<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    text: &str,
+    result_formats: &[i16],
+    omit_description: bool,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let queries = several_in_a_view(text);
+    // One that reads the row beside it is not run without that.
+    if queries.is_empty() || queries.iter().any(|q| crate::core::rql::subquery::is_correlated(&text[q.clone()])) {
+        return fail_statement(state, stream, "0A000", SEVERAL_IN_A_VIEW).await;
+    }
+    // What a view reads is not asked of its reader, and its names are tables'
+    // own.
+    let asked = Asked::of(state);
+    asked.state.names_resolved = true;
+    Box::pin(run_first(database, &mut *asked.state, stream, text.to_string(), queries, true, result_formats, omit_description)).await
 }
 
 /// Runs `text`, in which [`inside`] found `queries`: each of them first, once,
@@ -796,6 +829,25 @@ pub(super) async fn run_inside<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    Box::pin(run_first(database, state, stream, text, queries, false, result_formats, omit_description)).await
+}
+
+/// [`run_inside`]; `of_views` where the queries are those of views, whose
+/// owners' rights were asked: they lock what no right of the reader's covers.
+#[allow(clippy::too_many_arguments)]
+async fn run_first<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    text: String,
+    queries: Vec<Range<usize>>,
+    of_views: bool,
+    result_formats: &[i16],
+    omit_description: bool,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // No one text to run it by the next time.
     crate::core::rql::prepared::note_rewritten();
     if let Some(capture) = state.write_capture.as_mut() {
@@ -808,18 +860,20 @@ where
             return fail_statement(state, stream, sqlstate_for(&e), &e).await;
         }
     }
-    let result = with_rows_inside(database, state, text, queries, resolved, result_formats, omit_description).await?;
+    let result = with_rows_inside(database, state, text, queries, resolved, of_views, result_formats, omit_description).await?;
     merge_exec::answer(database, state, stream, own_block, result.map(|reply| (reply, None))).await
 }
 
 /// What [`run_inside`] answers. (The box hides the future's type: a statement
 /// is run from inside one.)
+#[allow(clippy::too_many_arguments)]
 fn with_rows_inside<'a>(
     database: &'a Arc<Database>,
     state: &'a mut SessionState,
     text: String,
     queries: Vec<Range<usize>>,
     resolved: bool,
+    of_views: bool,
     result_formats: &'a [i16],
     omit_description: bool,
 ) -> std::pin::Pin<Box<dyn Future<Output = io::Result<Result<Vec<u8>, Failure>>> + Send + 'a>> {
@@ -831,7 +885,10 @@ fn with_rows_inside<'a>(
         let mut copied = 0;
         for query in queries {
             state.names_resolved = resolved;
-            let ran = super::trigger_exec::query_as_caller(database, state, &text[query.clone()], &[]).await;
+            let ran = match of_views {
+                true => super::trigger_exec::query_in(database, state, &text[query.clone()], &[]).await,
+                false => super::trigger_exec::query_as_caller(database, state, &text[query.clone()], &[]).await,
+            };
             state.names_resolved = false;
             let kept = match ran? {
                 Ok(rows) => kept_query(database, state.current_tx(), &rows, &mut temps).await,
