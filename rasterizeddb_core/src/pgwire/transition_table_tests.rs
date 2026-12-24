@@ -306,6 +306,35 @@ async fn a_merge_fires_its_statement_triggers_once() {
     }
 }
 
+/// A trigger is made once those who write its table have ended: what a
+/// statement or a block has begun fires the triggers there were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trigger_is_made_after_the_writes_under_way() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    all(
+        &db,
+        &mut s,
+        &[
+            "CREATE TABLE t (id int PRIMARY KEY)",
+            "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.id = NEW.id + 100; RETURN NEW; END $$",
+            "BEGIN",
+        ],
+    )
+    .await;
+    load(&db, &mut s, "COPY t FROM STDIN", "1\n2\n").await.unwrap();
+    let mut other = session(&db);
+    let (_, ended) = tokio::join!(ok(&db, &mut other, "CREATE TRIGGER x BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()"), async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        ok(&db, &mut s, "INSERT INTO t VALUES (3)").await;
+        ok(&db, &mut s, "COMMIT").await;
+    });
+    let () = ended;
+    ok(&db, &mut s, "INSERT INTO t VALUES (4)").await;
+    let rows = pg_rows(&db, &mut s, "SELECT string_agg(id::text, ',' ORDER BY id) FROM t").await;
+    assert_eq!(rows[0][0].as_deref(), Some("1,2,3,104"));
+}
+
 /// A foreign key's action joins the rows of a `MERGE` whose own clause changed
 /// none: a row trigger that names the other side of them reads its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

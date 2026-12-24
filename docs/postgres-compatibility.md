@@ -1242,8 +1242,8 @@ run again. The rows of a column-only table are locked by their values, so an
 triggers or policies waits for the other session and goes on from what it left, as
 in PostgreSQL. Under `REPEATABLE READ` it gets `40001`, as there. It also gets
 `40001` where its rows were changed and reading them again might choose others: a
-`LIMIT`, `random()` or a function of the database's own in a search that reads other
-tables too, or in what a `MERGE` reads. So does a part of a `WITH` that writes a
+function of the database's own in the statement, or a `LIMIT` or `random()` in a
+search that reads other tables too or in what a `MERGE` reads. So does a part of a `WITH` that writes a
 table another part writes.
 
 `INSERT … ON CONFLICT … DO UPDATE` fires the statement-level `UPDATE` triggers
@@ -1801,6 +1801,9 @@ all rows are stored. The rows that wait for their `AFTER` triggers do so in a
 file too. The same goes for a view with an `INSTEAD OF` trigger and for the
 triggers of a partitioned table's partitions, whose rows are written 500 at a
 time as they come.
+
+`CREATE TRIGGER` waits for the transactions that have written the table, and
+writes that come meanwhile wait for it, as in PostgreSQL. Reads do not.
 
 An `AFTER` trigger may name the rows of its statement: `REFERENCING OLD TABLE AS o NEW TABLE AS n`, for one
 event, without a column list, on a table. The body and what it runs by

@@ -5689,6 +5689,12 @@ where
             } else if let Err((code, message)) = triggers::parse_plpgsql(&routine.body) {
                 return fail_statement(state, stream, code, &format!("trigger function {}(): {message}", routine.name)).await;
             }
+            // Once those who write the table have ended, as in PostgreSQL: a
+            // COPY would fire it for its later batches alone.
+            let set = [(trigger.table.clone(), crate::core::mvcc::table_locks::TableMode::Exclusive)];
+            if let Err(e) = Box::pin(database.lock_names(&set, crate::core::mvcc::owner::ensure())).await {
+                return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+            }
             let existing = triggers::load(database, Some(&trigger.table), tx).await.unwrap_or_default();
             let exists = existing.iter().any(|t| t.name == trigger.name);
             if exists && !or_replace {

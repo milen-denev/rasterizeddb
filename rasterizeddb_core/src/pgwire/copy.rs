@@ -956,6 +956,14 @@ where
     if own_block && let Err(e) = super::view_statements::open_own_block(database, state).await? {
         failure = Some((sqlstate_for(&e), e));
     }
+    // Locked before its triggers are looked up: one made after this waits.
+    if failure.is_none()
+        && !into_view
+        && let Err(e) =
+            Box::pin(database.lock_table(&real, crate::core::mvcc::owner::ensure(), crate::core::mvcc::table_locks::TableMode::RowExclusive)).await
+    {
+        failure = Some((sqlstate_for(&e), e));
+    }
     // Those of a table whose triggers fire for them are one statement's.
     let copied = match failure.is_none() && !into_view {
         true => Box::pin(super::trigger_exec::Copied::into(database, state, &real, columns.iter().map(|(n, _)| n.clone()).collect())).await,
