@@ -93,8 +93,9 @@ fn now_ms() -> u64 {
 pub struct Registry {
     names: dashmap::DashMap<String, ()>,
     /// Those of `names` a plain table was made under in the block that
-    /// dropped the parent: a name still, until the block ends ([`remade`]).
-    remade: dashmap::DashMap<String, ()>,
+    /// dropped the parent, with that block's transaction: a name still,
+    /// until the block ends ([`remade`]).
+    remade: dashmap::DashMap<String, TxId>,
     loaded_at: AtomicU64,
     /// The names of the partitions, lowercased: every one there is, and
     /// some there were ([`is_no_partition`]). With each the parent it was
@@ -175,6 +176,7 @@ pub async fn may_name_a_parent(database: &Arc<Database>, sql: &str) -> bool {
             .remade
             .iter()
             .filter(|entry| crate::core::sql_scan::contains_ignore_ascii_case(sql, entry.key().as_bytes()))
+            .filter(|entry| !database.transactions.is_running(*entry.value()))
             .map(|entry| entry.key().clone())
             .collect();
         for name in named {
@@ -207,11 +209,11 @@ pub(crate) async fn remade(database: &Arc<Database>, name: &str, tx: Option<TxId
     if !registry.names.contains_key(&name) || is_listed(database, &name, tx).await? {
         return Ok(());
     }
-    // The drop may be this block's own, and rolled back with it.
-    if tx.is_some() && is_listed(database, &name, None).await? {
-        registry.remade.insert(name, ());
-    } else {
-        registry.names.remove(&name);
+    // The drop may be this block's own, and rolled back with it or to a
+    // savepoint, the parent the block's own too.
+    match tx {
+        Some(tx) => drop(registry.remade.insert(name, database.transactions.top_level(tx))),
+        None => drop(registry.names.remove(&name)),
     }
     Ok(())
 }

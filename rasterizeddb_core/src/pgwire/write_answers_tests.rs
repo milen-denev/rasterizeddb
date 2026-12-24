@@ -175,6 +175,7 @@ async fn a_conflict_target_means_the_index_its_predicate_implies() {
             "CREATE TABLE $t (id INT PRIMARY KEY, a INT, kind TEXT, n INT)",
             "CREATE UNIQUE INDEX $t1 ON $t (a) WHERE kind = 'x'",
             "CREATE UNIQUE INDEX $t2 ON $t (a) WHERE kind = 'y'",
+            "CREATE UNIQUE INDEX $t3 ON $t (a) WHERE n < 0",
             "INSERT INTO $t VALUES (1, 1, 'x', 0), (2, 1, 'y', 0)",
         ] {
             ok(&db, &mut s, &sql.replace("$t", t)).await;
@@ -187,6 +188,7 @@ async fn a_conflict_target_means_the_index_its_predicate_implies() {
             ("INSERT INTO $t VALUES (3, 1, 'x', 6) ON CONFLICT (a) WHERE kind = 'x' DO UPDATE SET n = excluded.n RETURNING *", "1,1,x,6"),
             ("INSERT INTO $t VALUES (3, 1, 'z', 6) ON CONFLICT (a) WHERE kind = 'y' DO UPDATE SET n = 9 RETURNING *", "3,1,z,6"),
             ("INSERT INTO $t VALUES (4, 1, 'y', 7) ON CONFLICT (a) WHERE $t.kind = 'y' AND n < 100 DO NOTHING RETURNING *", ""),
+            ("INSERT INTO $t VALUES (4, 1, 'x', 7) ON CONFLICT (a) WHERE kind = 'x' AND n < 0 DO NOTHING RETURNING *", ""),
             ("INSERT INTO $t VALUES (4, 1, 'y', 7) ON CONFLICT DO NOTHING RETURNING *", ""),
             ("INSERT INTO $t VALUES (1, 1, 'z', 7) ON CONFLICT (id) WHERE n > 5 DO NOTHING RETURNING *", ""),
         ] {
@@ -197,6 +199,8 @@ async fn a_conflict_target_means_the_index_its_predicate_implies() {
             // The other index's clash is the statement's.
             ("INSERT INTO $t VALUES (4, 1, 'x', 6) ON CONFLICT (a) WHERE kind = 'y' DO NOTHING", "23505"),
             ("INSERT INTO $t VALUES (4, 1, 'x', 6) ON CONFLICT (a) WHERE kind = 'y' DO UPDATE SET n = 9", "23505"),
+            // Two indexes at once, which PostgreSQL takes: refused.
+            ("INSERT INTO $t VALUES (4, 1, 'x', 7) ON CONFLICT (a) WHERE kind = 'x' AND n < 0 DO UPDATE SET n = 9", "0A000"),
             ("INSERT INTO $t VALUES (4, 1, 'y', 7) ON CONFLICT (a) DO NOTHING", "42P10"),
             ("INSERT INTO $t VALUES (4, 1, 'y', 7) ON CONFLICT (a) DO UPDATE SET n = 9", "42P10"),
             ("INSERT INTO $t VALUES (4, 1, 'y', 7) ON CONFLICT (a) WHERE kind = 'z' DO NOTHING", "42P10"),
@@ -785,6 +789,16 @@ async fn a_plain_table_after_a_partitioned_one() {
         assert_eq!(cells(&db, &mut s, sql).await, ["1"]);
         ok(&db, &mut s, "DROP TABLE p").await;
     }
+    // A parent the block itself made, back at a savepoint.
+    ok(&db, &mut s, "BEGIN").await;
+    make(&db, &mut s, "p", "id INT, v INT", " PARTITION BY RANGE (id)").await;
+    for sql in ["SAVEPOINT a", "DROP TABLE p", "CREATE TABLE p (id INT, v INT)", "INSERT INTO p VALUES (50, 5)", "ROLLBACK TO a"] {
+        ok(&db, &mut s, sql).await;
+    }
+    ok(&db, &mut s, "INSERT INTO p VALUES (1, 1), (11, 1)").await;
+    ok(&db, &mut s, "COMMIT").await;
+    assert_eq!(cells(&db, &mut s, "SELECT count(*) FROM p_2").await, ["1"]);
+    assert_eq!(cells(&db, &mut s, "SELECT id FROM p ORDER BY id").await, ["1", "11"]);
 }
 
 /// A statement on a partitioned table takes the table's own defaults, one on

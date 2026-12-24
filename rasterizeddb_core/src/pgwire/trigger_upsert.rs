@@ -71,6 +71,15 @@ pub(super) fn read<'a>(
     let update = match update {
         None => None,
         Some(update) => {
+            // The rows are inserted with `DO NOTHING`, which any index of
+            // several may stop; the row to update is looked up by one.
+            use crate::core::rql::conflict_arbiter::{full_key, partial_keys};
+            if !full_key(schema, &update.arbiter)
+                && partial_keys(schema, &update.arbiter, update.predicate.as_deref()).map_err(failure)?.len() > 1
+            {
+                let refused = "ON CONFLICT DO UPDATE with a WHERE that names several partial indexes is not supported";
+                return Err(("0A000".into(), refused.into()));
+            }
             // `SET (a, b) = (…)` as one assignment for each column.
             let whole = format!("UPDATE t SET {}", update.assignments);
             let whole = crate::core::sql_scan::row_assignments(&whole).map_err(failure)?.unwrap_or(whole);
