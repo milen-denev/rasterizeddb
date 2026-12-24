@@ -4452,7 +4452,10 @@ async fn run_each_of(
         let was_capturing = std::mem::replace(&mut state.native_capture, false);
         let kept_result = state.native_result.take();
         state.names_resolved = true;
-        state.through = statements.through.clone();
+        // Nor is it held to the views the client wrote through, and their
+        // owner's policies: the UPDATE of each partition was. Held to them,
+        // the copy was refused, or the row left where it was as well.
+        state.through = if own_count { statements.through.clone() } else { None };
         let one = internal_run(Box::pin(execute_single_statement(database, state, &mut sink, sql, result_formats, omit_description)));
         let ran = if !own_count && verb == "UPDATE" {
             // Moved as the statement left them, and no foreign key's business.
