@@ -68,6 +68,7 @@ struct JoinPage {
     take: u64,
     scanned: u64,
     limit: u64,
+    ordered: bool,
 }
 
 /// The first relation's rows a paged join asks for, at most; past it the
@@ -98,8 +99,8 @@ const JOIN_PAGE_CAP: u64 = 100_000;
 /// widens while the page is short and the relation has more.
 ///
 /// With no `ORDER BY` any rows of the join are the answer, so the first
-/// relation's come in no order (`None`), where a page that comes out short
-/// costs little to make again ([`cheap_to_widen`]).
+/// relation's come in no order (`None`), where a page is not likely to come
+/// out short ([`page_is_likely_full`]).
 fn driving_relation(plan: &crate::core::rql::join::JoinPlan, database: &Database) -> Option<(Option<String>, u64)> {
     use crate::core::rql::join::JoinKind;
     let limit = plan.limit.filter(|l| *l > 0)?;
@@ -121,7 +122,7 @@ fn driving_relation(plan: &crate::core::rql::join::JoinPlan, database: &Database
     let view = database.schema_view(&first.table)?;
     let needed = limit.saturating_add(plan.offset.unwrap_or(0));
     let Some((_, field, descending)) = plan.order_by.first() else {
-        return cheap_to_widen(plan, database).then_some((None, needed));
+        return (needed <= UNORDERED_PAGE && page_is_likely_full(plan, database)).then_some((None, needed));
     };
     let fields = &view.schema().fields;
     let key = fields.iter().find(|f| !f.is_deleted && f.name == field.name)?;
@@ -138,15 +139,33 @@ fn driving_relation(plan: &crate::core::rql::join::JoinPlan, database: &Database
     Some((Some(spec), needed))
 }
 
-/// Whether a page of the join `plan` never comes out short while its first
-/// relation has rows, or reads the other relations by a key each time: where
-/// it would scan one of them anew, the whole join is made once instead.
-fn cheap_to_widen(plan: &crate::core::rql::join::JoinPlan, database: &Database) -> bool {
+/// The most rows a join in no order is asked for a page at a time; for more
+/// the relations are as well read whole.
+const UNORDERED_PAGE: u64 = 10_000;
+
+/// Whether the first rows of the join `plan`'s first relation make a page of
+/// it: no join drops one, or only for want of a row under its key, and the
+/// other relations are read by that key. A condition on another relation, or
+/// between two, may keep one row of millions: read from that relation, as the
+/// whole join is, such a statement takes milliseconds, and page after page of
+/// the first a hundred times that. Nor may a page that is made again have
+/// computed anything: a function would have been called twice for a row.
+fn page_is_likely_full(plan: &crate::core::rql::join::JoinPlan, database: &Database) -> bool {
     use crate::core::rql::join::JoinKind;
     let joined = || plan.relations.iter().skip(1).filter_map(|r| r.join.as_ref().map(|j| (r, j)));
-    let drops = plan.post_join.is_some() || joined().any(|(r, j)| r.require_unmatched || matches!(j.kind, JoinKind::Inner));
+    // (A condition in the `ON` of a LEFT join drops no row of the first.)
+    let chooses = |r: &crate::core::rql::join::Relation| {
+        !r.predicate.trim().is_empty() || r.left_condition.is_some() || r.pair_condition.is_some()
+    };
+    if plan.post_join.is_some()
+        || joined().any(|(r, j)| r.require_unmatched || (!matches!(j.kind, JoinKind::Left) && chooses(r)))
+    {
+        return false;
+    }
+    let drops = joined().any(|(_, j)| matches!(j.kind, JoinKind::Inner));
     !drops
-        || joined().all(|(relation, join)| {
+        || plan.items.iter().all(|item| item.reads_column())
+            && joined().all(|(relation, join)| {
             let Some(view) = database.schema_view(&relation.table) else { return false };
             let schema = view.schema();
             join.keys.iter().any(|(_, column)| {
@@ -187,7 +206,8 @@ async fn execute_join(sql: &str, database: Arc<Database>, tx: TxId, own: bool) -
             // Not a statement to page (the answer is then the whole join's),
             // or one that failed: either way this is its answer.
             let Some(page) = page else { return answer };
-            if answer.first() != Some(&2) {
+            // (So is one that ends at a row that failed: the error is kept.)
+            if answer.first() != Some(&2) || crate::core::row::late_error::met() {
                 return answer;
             }
             let rows = crate::core::row::row::count_serialized_rows(&answer[1..]);
@@ -197,7 +217,8 @@ async fn execute_join(sql: &str, database: Arc<Database>, tx: TxId, own: bool) -
                 JOIN_PAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return answer;
             }
-            if page.take >= JOIN_PAGE_CAP {
+            // In no order a second short page says the join drops most rows.
+            if page.take >= JOIN_PAGE_CAP || (!page.ordered && factor > 4) {
                 break;
             }
             factor = factor.saturating_mul(8);
@@ -550,8 +571,8 @@ async fn execute_join_with(
         };
         match set {
             Ok(set) => {
-                if let (Some((_, take, limit)), 0) = (&driving, index) {
-                    *page = Some(JoinPage { take: *take, scanned: set.len() as u64, limit: *limit });
+                if let (Some((spec, take, limit)), 0) = (&driving, index) {
+                    *page = Some(JoinPage { take: *take, scanned: set.len() as u64, limit: *limit, ordered: spec.is_some() });
                 }
                 sets[index] = Some(set)
             }
@@ -14975,7 +14996,6 @@ mod per_row_error_tests {
         assert!(!per_row_error_is_final("column 'q.x' does not exist"));
     }
 
-    /// What computes in a RETURNING list, and so may fail after the write.
     /// A statement keeps one for each row it writes, however long the key.
     #[test]
     fn a_key_an_upsert_has_seen_takes_few_bytes() {
@@ -14991,6 +15011,7 @@ mod per_row_error_tests {
         assert_ne!(super::upsert_key_of(&[b"ab".to_vec(), b"c".to_vec()]), super::upsert_key_of(&[b"a".to_vec(), b"bc".to_vec()]));
     }
 
+    /// What computes in a RETURNING list, and so may fail after the write.
     #[test]
     fn returning_can_fail_reads_items_not_words() {
         use super::returning_can_fail as f;

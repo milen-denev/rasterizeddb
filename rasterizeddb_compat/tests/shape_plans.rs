@@ -1096,10 +1096,20 @@ async fn a_joins_page_reads_its_first_relation_a_page_at_a_time() {
     // In no order: any rows of the join, as many as are asked for.
     run(&mut conn, "CREATE TABLE jn (item BIGINT NOT NULL, note TEXT)").await;
     run(&mut conn, "INSERT INTO jn SELECT id, name FROM ji").await;
+    run(&mut conn, "CREATE TABLE jf (id BIGINT PRIMARY KEY, item BIGINT NOT NULL)").await;
+    run(&mut conn, "INSERT INTO jf SELECT id, 1000 + id FROM jo WHERE id <= 2990").await;
+    run(&mut conn, "INSERT INTO jf SELECT id, id - 2990 FROM jo WHERE id > 2990").await;
     for (join, limit, rows, paged) in [
         ("SELECT o.id, i.name FROM jo o JOIN ji i ON i.id = o.item", "LIMIT 10", 10, true),
-        ("SELECT o.id, i.kind FROM jo o JOIN ji i ON i.id = o.item WHERE i.kind = 7", "LIMIT 15 OFFSET 5", 15, true),
-        ("SELECT o.id, i.kind FROM jo o JOIN ji i ON i.id = o.item WHERE i.kind = 99", "LIMIT 5", 0, true),
+        ("SELECT o.id, i.kind FROM jo o JOIN ji i ON i.id = o.item WHERE o.amount = 3", "LIMIT 15 OFFSET 5", 15, true),
+        ("SELECT o.id, i.kind FROM jo o JOIN ji i ON i.id = o.item WHERE o.amount = 99", "LIMIT 5", 0, true),
+        // The condition on the other relation may keep one row of many: that
+        // relation is read first, as in the whole join.
+        ("SELECT o.id, i.kind FROM jo o JOIN ji i ON i.id = o.item WHERE i.kind = 7", "LIMIT 15 OFFSET 5", 15, false),
+        ("SELECT o.id, i.kind FROM jo o CROSS JOIN ji i WHERE i.kind = 99", "LIMIT 5", 0, false),
+        ("SELECT o.id, i.name || '!' AS n FROM jo o JOIN ji i ON i.id = o.item", "LIMIT 5", 5, false),
+        // Two pages find no partner, and the join is made whole.
+        ("SELECT f.id, i.name FROM jf f JOIN ji i ON i.id = f.item", "LIMIT 2", 2, false),
         ("SELECT o.id, n.note FROM jo o LEFT JOIN jn n ON n.item = o.item", "LIMIT 9", 9, true),
         ("SELECT o.id, n.note FROM jo o CROSS JOIN jn n WHERE o.id <= 50", "LIMIT 300", 300, true),
         // The other relation would be scanned again for each page.
