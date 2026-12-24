@@ -50,11 +50,18 @@ pub(crate) enum Value {
 }
 
 impl Value {
-    /// The value of a number written as `text`: digits, with a sign and a
-    /// point or without. Any other form stays a string.
+    /// The value of a number written as `text`: digits, with a sign, a point
+    /// and an exponent or without. Any other form stays a string.
     pub(crate) fn number(text: String) -> Value {
         if let Ok(n) = text.parse::<i64>() {
             return Value::Int(n);
+        }
+        // `1e-07`, as the engine writes a small DOUBLE.
+        let exponent = text.bytes().any(|b| matches!(b, b'e' | b'E'))
+            && text.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'e' | b'E' | b'.' | b'-' | b'+'))
+            && text.parse::<f64>().is_ok_and(f64::is_finite);
+        if exponent {
+            return Value::Num(text);
         }
         let digits = text.strip_prefix('-').unwrap_or(&text);
         let plain = digits.bytes().any(|b| b.is_ascii_digit())
@@ -1124,6 +1131,12 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
                     return Err(MyError::unsupported(
                         "assigning a user variable inside a statement",
                     ));
+                }
+                // One of a SELECT inside the statement: its own is taken out
+                // before (`routine::select_into`), and any other made a table
+                // named as the variable's value.
+                if out.last().is_some_and(|p| p.is_word("INTO")) {
+                    return Err(super::routine::misplaced_into());
                 }
                 let mut v = cx.env.user_variable(name).token();
                 v.space = t.space;

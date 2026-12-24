@@ -15,6 +15,7 @@ use sqlx::{Connection, Executor, Row};
 struct Servers {
     mysql_port: u16,
     pg_port: u16,
+    catalog: Arc<DatabaseCatalog>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -63,7 +64,7 @@ fn start(auth: MyAuth) -> Servers {
                 let server = rasterizeddb_core::mysql::serve(listener, catalog.clone()).await.unwrap();
                 let pg = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let pg_port = pg.local_addr().unwrap().port();
-                ports_tx.send((mysql_port, pg_port)).unwrap();
+                ports_tx.send((mysql_port, pg_port, catalog.clone())).unwrap();
                 let pg_auth = AuthConfig {
                     method: rasterizeddb_core::auth::AuthMethod::ScramSha256,
                     bootstrap_user: "rasterized".into(),
@@ -79,10 +80,11 @@ fn start(auth: MyAuth) -> Servers {
             rt.shutdown_timeout(std::time::Duration::from_secs(2));
         })
         .unwrap();
-    let (mysql_port, pg_port) = ports_rx.recv().unwrap();
+    let (mysql_port, pg_port, catalog) = ports_rx.recv().unwrap();
     Servers {
         mysql_port,
         pg_port,
+        catalog,
         shutdown: Some(shutdown_tx),
         handle: Some(handle),
     }
@@ -2533,6 +2535,12 @@ async fn mysql_decimals_of_a_procedure_are_numbers() {
             "DECLARE d DOUBLE; SELECT f INTO d FROM dc WHERE id = 1; IF d < 30 THEN SET @r = 'less'; ELSE SET @r = d; END IF;",
             "100.5",
         ),
+        (
+            "d_small",
+            "DECLARE d DOUBLE; SELECT f * 1e-9 INTO d FROM dc WHERE id = 1; IF d < 30 THEN SET @r = 'less'; ELSE SET @r = 'more'; END IF;",
+            "less",
+        ),
+        ("d_of_text", "DECLARE n INT; SELECT '100' INTO n; IF n < 30.5 THEN SET @r = 'less'; ELSE SET @r = n; END IF;", "100"),
         // A function of text reads it as it is written.
         ("d_text", "DECLARE c DECIMAL(6,2) DEFAULT 12.5; SET @r = CONCAT(LENGTH(c), ' ', UPPER(c), ' ', TRIM(c));", "5 12.50 12.50"),
         ("d_text_user", "DECLARE c DECIMAL(6,2) DEFAULT 12.5; SET @held = c; SET @r = CONCAT(LENGTH(@held), ' ', LEFT(@held, 5));", "5 12.50"),
@@ -2559,6 +2567,71 @@ async fn mysql_decimals_of_a_procedure_are_numbers() {
     }
     let e = c.execute("CALL d_set(100000000000)").await.unwrap_err();
     assert_eq!(code(&e).0, Some(1264), "{e}");
+}
+
+/// `SELECT … INTO @v` outside a procedure made a table named as the
+/// variable's value, and left the variable NULL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_select_into_sets_user_variables() {
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE si (id INT PRIMARY KEY, x INT, d DECIMAL(12,2), s VARCHAR(20), f DOUBLE)").await.unwrap();
+    c.execute("INSERT INTO si VALUES (1, 10, 100.00, '100', 1e20), (2, 20, 5.5, 'abc', 1e-7)").await.unwrap();
+    async fn held(c: &mut sqlx::MySqlConnection, expression: &str) -> Option<String> {
+        let sql = format!("SELECT CAST({expression} AS CHAR)");
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).fetch_one(c).await.unwrap()
+    }
+    for (sql, expression, expected) in [
+        ("SELECT x INTO @v FROM si WHERE id = 1", "@v", "10"),
+        ("SELECT x FROM si WHERE id = 2 INTO @V", "@v", "20"),
+        ("SELECT x INTO @v FROM si WHERE id = 1 FOR UPDATE", "@v", "10"),
+        ("SELECT x, d INTO @v, @w FROM si WHERE id = 1", "CONCAT(@v, ' ', @w)", "10 100.00"),
+        ("SELECT 3 UNION SELECT 3 INTO @v", "@v", "3"),
+        ("WITH q AS (SELECT 9 AS n) SELECT n INTO @v FROM q", "@v", "9"),
+        ("SELECT f INTO @f FROM si WHERE id = 2", "IF(@f < 30, 'less', 'more')", "less"),
+        ("SELECT f INTO @f FROM si WHERE id = 1", "IF(@f < 30, 'less', 'more')", "more"),
+        ("SELECT d INTO @d FROM si WHERE id = 1", "IF(@d < 30, 'less', 'more')", "more"),
+        ("SELECT COUNT(*) INTO @n FROM information_schema.columns WHERE table_name = 'si'", "@n", "5"),
+    ] {
+        c.execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(held(&mut c, expression).await.as_deref(), Some(expected), "{sql}");
+    }
+
+    // No row: a warning, and the variables as they were.
+    c.execute("SET @v = 7").await.unwrap();
+    c.execute("SELECT x INTO @v FROM si WHERE id = 99").await.unwrap();
+    let warning = sqlx::raw_sql("SHOW WARNINGS").fetch_one(&mut c).await.unwrap();
+    assert_eq!(cell(&warning, 1), "1329");
+    for (sql, number) in [
+        ("SELECT x INTO @v FROM si", 1172),
+        ("SELECT x, d INTO @v FROM si WHERE id = 1", 1222),
+        ("SELECT x INTO @v, @w FROM si WHERE id = 99", 1222),
+        ("SELECT x INTO v FROM si WHERE id = 1", 1327),
+        ("SELECT x INTO @v, FROM si WHERE id = 1", 1064),
+        ("SELECT x INTO @v FROM si UNION SELECT 3", 3954),
+        ("SELECT (SELECT x INTO @v FROM si WHERE id = 1)", 3954),
+    ] {
+        let e = c.execute(sql).await.unwrap_err();
+        assert_eq!(code(&e).0, Some(number), "{sql}: {e}");
+        assert_eq!(held(&mut c, "@v").await.as_deref(), Some("7"), "{sql}");
+    }
+    let tables = sqlx::raw_sql("SHOW TABLES").fetch_all(&mut c).await.unwrap();
+    assert_eq!(tables.len(), 1, "no table was made");
+
+    // Prepared, with a parameter; and a failure inside a transaction leaves
+    // what that did.
+    sqlx::query("SELECT x INTO @p FROM si WHERE id = ?").bind(2).execute(&mut c).await.unwrap();
+    assert_eq!(held(&mut c, "@p").await.as_deref(), Some("20"));
+    c.execute("CREATE PROCEDURE bad() BEGIN DECLARE n INT; DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET @r = 'handled'; SELECT nope INTO n FROM si; END")
+        .await
+        .unwrap();
+    c.execute("START TRANSACTION").await.unwrap();
+    c.execute("UPDATE si SET x = 11 WHERE id = 1").await.unwrap();
+    c.execute("SELECT nope INTO @v FROM si").await.unwrap_err();
+    c.execute("CALL bad()").await.unwrap();
+    c.execute("COMMIT").await.unwrap();
+    assert_eq!(held(&mut c, "@r").await.as_deref(), Some("handled"));
+    assert_eq!(held(&mut c, "(SELECT x FROM si WHERE id = 1)").await.as_deref(), Some("11"));
 }
 
 /// An error in a handler's own body is not that handler's to handle.
@@ -2600,4 +2673,171 @@ async fn mysql_handler_does_not_handle_itself() {
     c.execute("CALL further_out()").await.unwrap();
     let after: i64 = sqlx::query_scalar("SELECT @after").fetch_one(&mut c).await.unwrap();
     assert_eq!(after, 1);
+}
+
+/// The tables in `database` that hold temporary ones.
+fn temporaries(s: &Servers, database: &str) -> Vec<String> {
+    let mut names = s.catalog.get(database).unwrap().table_names();
+    names.retain(|n| n.starts_with("__rdb_tmp_"));
+    names
+}
+
+async fn temporaries_go(s: &Servers, database: &str, what: &str) {
+    let since = std::time::Instant::now();
+    while !temporaries(s, database).is_empty() {
+        assert!(since.elapsed() < std::time::Duration::from_secs(20), "{what}: left in {database}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// A connection's temporary tables go with it: cut off while its statement
+/// visits another database, made in two databases, held by another session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_temporary_tables_go_with_their_client() {
+    let wait = std::time::Duration::from_secs(20);
+    let s = start(MyAuth::Password);
+    let pg = postgres(&s).await;
+    let own = "my_temporaries";
+    pg.batch_execute(&format!("CREATE DATABASE {own}")).await.unwrap();
+    let mut maker = mysql_in(&s, own).await;
+    maker.execute("CREATE TABLE visited (a INT)").await.unwrap();
+    maker.execute("INSERT INTO visited VALUES (1)").await.unwrap();
+    maker.close().await.unwrap();
+
+    for killed in [true, false] {
+        let mut c = mysql(&s).await;
+        c.execute("CREATE TEMPORARY TABLE mine (a INT)").await.unwrap();
+        let id: i64 = sqlx::query_scalar("SELECT CONNECTION_ID()").fetch_one(&mut c).await.unwrap();
+        assert_eq!(temporaries(&s, "postgres").len(), 1);
+        let running = tokio::spawn(async move {
+            let _ = c.execute(sqlx::AssertSqlSafe(format!("SELECT pg_sleep(60), a FROM {own}.visited"))).await;
+        });
+        let since = std::time::Instant::now();
+        while sessions(&pg, own).await.is_empty() {
+            assert!(since.elapsed() < wait && !running.is_finished(), "it visits the other database");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        if killed {
+            mysql(&s).await.execute(sqlx::AssertSqlSafe(format!("KILL {id}"))).await.unwrap();
+            tokio::time::timeout(wait, running).await.expect("the killed client ends").unwrap();
+        } else {
+            running.abort();
+        }
+        temporaries_go(&s, "postgres", "a visiting client").await;
+        sessions_end(&pg, own, 0, "a visiting client").await;
+    }
+
+    // Each database has its own; a USE back finds them again.
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TEMPORARY TABLE mine (a INT)").await.unwrap();
+    c.execute("INSERT INTO mine VALUES (7)").await.unwrap();
+    c.execute(sqlx::AssertSqlSafe(format!("USE {own}"))).await.unwrap();
+    assert!(c.execute("SELECT * FROM mine").await.is_err(), "the other database's");
+    c.execute("CREATE TEMPORARY TABLE mine (a INT)").await.unwrap();
+    c.execute("USE postgres").await.unwrap();
+    let seven: i32 = sqlx::query_scalar("SELECT a FROM mine").fetch_one(&mut c).await.unwrap();
+    assert_eq!(seven, 7);
+    assert_eq!((temporaries(&s, "postgres").len(), temporaries(&s, own).len()), (1, 1));
+    c.close().await.unwrap();
+    temporaries_go(&s, "postgres", "a closed client").await;
+    temporaries_go(&s, own, "a closed client").await;
+
+    // Held by another session: the connection ends all the same, and the
+    // table goes once it is let go.
+    let mut c = mysql_in(&s, own).await;
+    c.execute("CREATE TEMPORARY TABLE mine (a INT)").await.unwrap();
+    let to = format!("host=127.0.0.1 port={} user=rasterized password={PASSWORD} dbname={own}", s.pg_port);
+    let (holder, conn) = tokio_postgres::connect(&to, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let table = temporaries(&s, own).remove(0);
+    holder.batch_execute(&format!("BEGIN; LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE")).await.unwrap();
+    c.close().await.unwrap();
+    // The holder's alone.
+    sessions_end(&pg, own, 1, "a client whose table is held").await;
+    assert_eq!(temporaries(&s, own), [table]);
+    holder.batch_execute("COMMIT").await.unwrap();
+    temporaries_go(&s, own, "a held table").await;
+}
+
+/// A client that stops reading is cut off after `net_write_timeout`, and
+/// what its transaction had locked is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_client_that_does_not_read_is_cut_off() {
+    use futures_util::StreamExt;
+    let wait = std::time::Duration::from_secs(30);
+    let s = start(MyAuth::Password);
+    let pg = postgres(&s).await;
+    // More than the sockets hold.
+    pg.batch_execute(
+        "CREATE TABLE wide (id INT PRIMARY KEY, t TEXT); \
+         INSERT INTO wide SELECT g, repeat('x', 1000) FROM generate_series(1, 60000) AS g; \
+         CREATE TABLE held (id INT PRIMARY KEY, n INT); INSERT INTO held VALUES (1, 0)",
+    )
+    .await
+    .unwrap();
+    let mut c = mysql(&s).await;
+    c.execute("SET net_write_timeout = 1").await.unwrap();
+    let shown: i64 = sqlx::query_scalar("SELECT @@net_write_timeout").fetch_one(&mut c).await.unwrap();
+    assert_eq!(shown, 1);
+    c.execute("START TRANSACTION").await.unwrap();
+    c.execute("UPDATE held SET n = 1").await.unwrap();
+    let mut rows = c.fetch("SELECT t FROM wide");
+    assert!(rows.next().await.unwrap().is_ok(), "it is answered");
+
+    let mut other = mysql(&s).await;
+    let update = other.execute("UPDATE held SET n = n + 2");
+    tokio::time::timeout(wait, update).await.expect("the row is let go").unwrap();
+    let n: i32 = sqlx::query_scalar("SELECT n FROM held").fetch_one(&mut other).await.unwrap();
+    assert_eq!(n, 2, "its transaction was rolled back");
+    let mut ended = false;
+    while let Some(row) = tokio::time::timeout(wait, rows.next()).await.expect("the answer ends") {
+        ended |= row.is_err();
+    }
+    assert!(ended, "the rest of its answer is not there");
+}
+
+/// `KILL` of another customer's session is refused, whoever asks in its own
+/// database and whatever the session's protocol; its own database's it takes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_kill_stays_in_its_database() {
+    let wait = std::time::Duration::from_secs(20);
+    let s = start(MyAuth::Password);
+    let pg = postgres(&s).await;
+    let open = |user: &str, database: &str| {
+        let url = format!("mysql://{user}:pw1234@127.0.0.1:{}/{database}?ssl-mode=required", s.mysql_port);
+        async move { sqlx::MySqlConnection::connect(&url).await.unwrap() }
+    };
+    for database in ["my_kill_a", "my_kill_b"] {
+        pg.batch_execute(&format!("CREATE DATABASE {database}")).await.unwrap();
+        let to = format!("host=127.0.0.1 port={} user=rasterized password={PASSWORD} dbname={database}", s.pg_port);
+        let (own, conn) = tokio_postgres::connect(&to, tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(conn);
+        own.batch_execute("CREATE ROLE boss LOGIN SUPERUSER PASSWORD 'pw1234'; CREATE ROLE clerk LOGIN PASSWORD 'pw1234'")
+            .await
+            .unwrap();
+    }
+    let mut a = open("boss", "my_kill_a").await;
+    let mut b = open("boss", "my_kill_b").await;
+    let to = format!("host=127.0.0.1 port={} user=boss password=pw1234 dbname=my_kill_a", s.pg_port);
+    let (other, conn) = tokio_postgres::connect(&to, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let id: i64 = sqlx::query_scalar("SELECT CONNECTION_ID()").fetch_one(&mut a).await.unwrap();
+    let pid: i32 = other.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
+    for target in [id, i64::from(pid)] {
+        for kill in ["KILL", "KILL QUERY"] {
+            let e = b.execute(sqlx::AssertSqlSafe(format!("{kill} {target}"))).await.unwrap_err();
+            assert!(matches!(code(&e).0, Some(1094 | 1095)), "{kill} {target}: {e}");
+        }
+        let listed = format!("SELECT id FROM information_schema.processlist WHERE id = {target}");
+        assert!(b.fetch_all(sqlx::AssertSqlSafe(listed)).await.unwrap().is_empty(), "nor is it listed");
+    }
+    let one: i32 = sqlx::query_scalar("SELECT 1").fetch_one(&mut a).await.unwrap();
+    assert_eq!(one, 1);
+    assert!(other.simple_query("SELECT 1").await.is_ok());
+
+    let mut clerk = open("clerk", "my_kill_a").await;
+    let id: i64 = sqlx::query_scalar("SELECT CONNECTION_ID()").fetch_one(&mut clerk).await.unwrap();
+    a.execute(sqlx::AssertSqlSafe(format!("KILL {id}"))).await.unwrap();
+    let next = tokio::time::timeout(wait, sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&mut clerk)).await;
+    assert!(next.expect("an answer").is_err(), "its own database's is closed");
 }

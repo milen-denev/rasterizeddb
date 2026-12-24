@@ -210,6 +210,8 @@ pub const KEYMAP_TABLE_NAME: &str = branch_merge::KEYMAP_TABLE;
 mod branch_tests;
 #[cfg(any(feature = "mysql_wire", feature = "mssql_wire", feature = "sharding"))]
 pub(crate) mod proxied;
+#[cfg(any(feature = "mysql_wire", feature = "mssql_wire"))]
+pub(crate) mod left_tables;
 
 /// Makes this server a front-end node (sharding-plan.md B4.7): its MySQL and
 /// SQL Server sessions run on the cluster behind `gateway` (`host:port` of
@@ -5165,6 +5167,12 @@ fn holds_no_statement(sql: &str) -> bool {
 /// and as its text, so that a large `INSERT` that could be sent is taken.
 const COUNTED_UNNAMED: usize = 64 << 10;
 
+/// The copy every session has of a statement's text that is not a long one
+/// (`core::kept::INTERNED`).
+pub(crate) fn shared_text(text: &str) -> StdArc<str> {
+    statement_intern::sql(text)
+}
+
 /// What a statement counts as.
 fn kept_bytes(text: usize, params: usize, named: bool) -> u64 {
     match named {
@@ -5476,11 +5484,14 @@ where
     state.copy_prepared |= crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(&query), "COPY");
     let named = !stmt_name.is_empty();
     // Shared with every other session that prepared the same text.
-    let sql = statement_intern::sql(&query);
+    let sql = match named {
+        true => state.kept.text(&state.database_name, &query),
+        false => statement_intern::sql(&query),
+    };
     let kept = match named || query.len() >= COUNTED_UNNAMED {
         true => {
             let bytes = kept_bytes(query.len(), param_oids.len(), named);
-            let shared = (named && statement_intern::shares(&sql)).then_some(&sql);
+            let shared = named.then_some(&sql);
             state.kept.keep_statement(&state.database_name, bytes, named, shared)
         }
         false => Ok(None),
@@ -10741,7 +10752,7 @@ where
     let nested = outer.is_some() && INTERNAL_RUN.try_with(|_| ()).is_ok();
     let cancel = {
         let executed = sql_prepare::executed(stmt).and_then(|name| state.sql_prepared.get(&name));
-        let writes = crate::core::cancel::writes(cursors::query_of(executed.map_or(stmt, |p| p.body.as_str())));
+        let writes = crate::core::cancel::writes(cursors::query_of(executed.map_or(stmt, |p| &*p.body)));
         let mut base = crate::core::cancel::StatementCancel::new(deadline)
             .within(outer)
             // One run for another ends with it (`within`), not for its client.
@@ -20281,7 +20292,8 @@ where
             }
             let text = body.len() + types.iter().map(String::len).sum::<usize>();
             let bytes = crate::core::kept::statement_bytes(text, types.len());
-            let kept = match state.kept.keep_statement(&state.database_name, bytes, true, None) {
+            let body = state.kept.text(&state.database_name, &body);
+            let kept = match state.kept.keep_statement(&state.database_name, bytes, true, Some(&body)) {
                 Ok(kept) => kept.map(StdArc::new),
                 Err(full) => return fail_statement(state, stream, crate::core::kept::Full::SQLSTATE, full.message()).await,
             };

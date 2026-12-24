@@ -416,9 +416,25 @@ pub(crate) fn render_text(tokens: &[Token]) -> String {
 pub(crate) const TEMP_PREFIX: &str = crate::core::tenant_quota::CLIENT_TEMP_PREFIX;
 
 pub(crate) fn temp_table_prefix(protocol: &str, connection: u64) -> String {
+    format!("{}{connection}_", boot_prefix(protocol))
+}
+
+/// What the names of this run's tables of `protocol` begin with.
+fn boot_prefix(protocol: &str) -> String {
     static BOOT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let boot = *BOOT.get_or_init(|| fastrand::u32(..));
-    format!("{TEMP_PREFIX}{protocol}_{boot:08x}_{connection}_")
+    format!("{TEMP_PREFIX}{protocol}_{boot:08x}_")
+}
+
+/// Whether `table` holds a temporary table of `protocol` that another run of
+/// this process made. A SQL Server `##table`'s name says no run
+/// (`__rdb_tmp_tds_global_…`): not one of these.
+pub(crate) fn of_another_run(protocol: &str, table: &str) -> bool {
+    let Some(rest) = table.strip_prefix(TEMP_PREFIX).and_then(|r| r.strip_prefix(protocol)?.strip_prefix('_')) else {
+        return false;
+    };
+    let run = rest.split('_').next().unwrap_or_default();
+    run.len() == 8 && run.bytes().all(|b| b.is_ascii_hexdigit()) && !table.starts_with(&boot_prefix(protocol))
 }
 
 /// A number for each connection of this process.

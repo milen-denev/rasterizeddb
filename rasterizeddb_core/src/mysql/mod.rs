@@ -300,6 +300,10 @@ pub async fn serve(listener: MyListener, catalog: Arc<DatabaseCatalog>) -> io::R
         questions: std::sync::atomic::AtomicU64::new(0),
         database_questions: Default::default(),
     });
+    crate::pgwire::left_tables::sweep(&shared.catalog, shared.stopping.subscribe(), |table| {
+        crate::sqlcompat::of_another_run("my", table)
+    })
+    .await;
     let serving = shared.clone();
     // The accepting ends with the process's stop, not when `drain` is
     // reached: a connection taken after that would only be cut.

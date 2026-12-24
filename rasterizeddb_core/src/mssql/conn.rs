@@ -25,6 +25,7 @@ use crate::pgwire::proxied::{
     BridgeOptions, Frame, OpenRefused, PgBridge, PgField, PgNotice, ProxiedLogin, data_row_cells,
     parse_row_description, tag_count,
 };
+use crate::pgwire::left_tables::{Later, MadeTables, end_session};
 use crate::sqlcompat::{Tok, Token, find_top, ident_sql, kw, split_commas};
 
 use super::catalog::{self, Extras};
@@ -442,7 +443,7 @@ struct ParamCtx {
 /// A prepared handle's statement.
 #[derive(Clone)]
 struct Prepared {
-    sql: String,
+    sql: StdArc<str>,
     decls: Vec<Decl>,
     /// Its place among what the session keeps, where that is counted.
     _kept: Option<StdArc<crate::core::kept::Kept>>,
@@ -568,9 +569,9 @@ struct Session {
     cursors: HashMap<String, Cursor>,
     fetch_status: i32,
     temp_seq: u64,
-    /// `#tables` made at batch level: they last until the connection is
-    /// reset or closed.
-    session_temps: Vec<String>,
+    /// The tables that hold `#tables` and table variables. What no scope
+    /// drops lasts until the connection is reset or closed.
+    made: MadeTables,
     /// The database's procedures (name, definition), read when a batch
     /// looks at the catalogue.
     routine_cache: Option<Vec<(String, String)>>,
@@ -750,7 +751,7 @@ pub(crate) async fn serve_connection(
         cursors: HashMap::new(),
         fetch_status: -1,
         temp_seq: 0,
-        session_temps: Vec::new(),
+        made: MadeTables::default(),
         routine_cache: None,
         rpc_outputs: Vec::new(),
         temp_prefix: crate::sqlcompat::temp_table_prefix("tds", conn_id),
@@ -840,16 +841,13 @@ pub(crate) async fn serve_connection(
         _ = end.overdue() => Ok(()),
     };
     session.wire.stop_listening();
-    session.drop_temps_at_close().await;
-    if let Some(bridge) = session.bridge.take() {
-        bridge.terminate().await;
-    }
-    let closing = session.wire.stream.shutdown();
-    if end.is_ended() {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), closing).await;
-    } else {
-        let _ = closing.await;
-    }
+    let clean = result.is_ok() && !end.is_ended();
+    let (bridge, made) = (session.bridge.take(), std::mem::take(&mut session.made));
+    let later = (!made.is_empty()).then(|| session.later());
+    Box::pin(end_session(bridge, made, clean, later)).await;
+    // (A client that does not read would keep its place.)
+    let wait = if end.is_ended() || result.is_err() { 1 } else { 10 };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(wait), session.wire.stream.shutdown()).await;
     let _ = peer;
     result
 }
@@ -1861,6 +1859,9 @@ impl Session {
                 super::applock::release_all(self.conn_id, Some(super::applock::Owner::Transaction));
             }
             self.tell_session_state(message.status & (tds::ST_RESET_CONNECTION | tds::ST_RESET_CONNECTION_SKIP_TRAN) != 0);
+            if self.wire.reply_len() > 64 * 1024 {
+                self.limit_writes();
+            }
             self.wire.send(tds::PT_REPLY).await?;
             // An attention sent while the request ran is answered after it.
             if self.wire.attention_buffered() {
@@ -1883,11 +1884,7 @@ impl Session {
         self.server_cursors.clear();
         self.context_info = None;
         self.fetch_status = -1;
-        for t in std::mem::take(&mut self.session_temps) {
-            let _ = self
-                .silent(&format!("DROP TABLE IF EXISTS {}", ident_sql(&t)))
-                .await;
-        }
+        self.drop_temps().await;
         self.nocount = false;
         self.xact_abort = false;
         self.implicit_transactions = false;
@@ -2008,10 +2005,15 @@ impl Session {
         if reset {
             self.state_told = (true, 0);
         }
+        if !self.made.is_empty()
+            && let Some(bridge) = &self.bridge
+        {
+            self.made.prune(bridge);
+        }
         let options = u8::from(self.nocount) | u8::from(self.xact_abort) << 1 | u8::from(self.implicit_transactions) << 2;
         let recoverable = self.trancount == 0
             && !self.bridge().in_block()
-            && self.session_temps.is_empty()
+            && self.made.is_empty()
             && self.cursors.is_empty()
             && !super::applock::holds_any(self.conn_id, super::applock::Owner::Session);
         if self.state_told == (recoverable, options) || !self.wire.reopen_last_done() {
@@ -2021,6 +2023,17 @@ impl Session {
         tds::session_state(self.wire.reply(), self.state_seq, recoverable, options);
         tds::done(self.wire.reply(), tds::TOKEN_DONE, 0, 0, 0);
         self.state_told = (recoverable, options);
+    }
+
+    /// Sends what is complete of the reply, to a client that reads it within
+    /// the time a statement has ([`PgBridge::longest_write`]).
+    async fn send_part(&mut self) -> io::Result<()> {
+        self.limit_writes();
+        self.wire.flush_partial(tds::PT_REPLY).await
+    }
+
+    fn limit_writes(&mut self) {
+        self.wire.write_limit = self.bridge.as_ref().and_then(|b| b.longest_write());
     }
 
     /// Ends a batch: its last DONE loses MORE, or a final one is added.
@@ -2398,7 +2411,8 @@ impl Session {
                         self.wire.commit(frame);
                     }
                     if self.wire.reply_len() > 64 * 1024 {
-                        self.wire.flush_partial(tds::PT_REPLY).await?;
+                        drop(cells);
+                        self.send_part().await?;
                         // Rows that never keep us waiting leave no other
                         // moment to hear a cancel.
                         if asks_to_stop(&mut self.wire).await {
@@ -2507,6 +2521,9 @@ impl Session {
                     break;
                 }
                 self.wire.commit(frame);
+                if self.wire.reply_len() > 64 * 1024 {
+                    self.send_part().await?;
+                }
             }
         }
         let started = columns.is_some() && !capture;
@@ -2907,7 +2924,6 @@ impl Session {
     // -----------------------------------------------------------------------
 
     async fn sql_batch(&mut self, message: &Message) -> io::Result<()> {
-        self.ensure_names().await;
         let mut r = Reader::new(&message.payload);
         if message.payload.len() >= 4 {
             let total = u32::from_le_bytes(message.payload[0..4].try_into().unwrap()) as usize;
@@ -2922,6 +2938,8 @@ impl Session {
         if whole {
             self.bridge().doing(text.as_bytes());
         }
+        // A part of it: a cancel that comes meanwhile stops the batch.
+        self.ensure_names().await;
         let ran = self.batch(&text, None).await;
         if whole {
             self.bridge().end_whole();
@@ -3193,6 +3211,10 @@ impl Session {
             if let Err(e) = self.step().await {
                 return Ok(Err(e));
             }
+            // What a loop says without a row (PRINT, its row counts) adds up.
+            if self.wire.reply_len() > 64 * 1024 {
+                self.send_part().await?;
+            }
             // Procedures that run each other add up.
             if crate::core::stack_limit::low_for_a_statement() {
                 return Ok(Err(TsqlError::too_deep()));
@@ -3460,6 +3482,11 @@ impl Session {
             "CREATE" | "ALTER" | "DROP" | "GRANT" | "REVOKE" | "DENY" => super::accounts::translate(tokens),
             _ => None,
         };
+        // Noted first: the connection may be cut off with the table made.
+        let noted = match (&made_temp, &self.bridge) {
+            (Some(table), Some(b)) => self.made.will_make(b, table),
+            _ => false,
+        };
         let r: Result<Flow, TsqlError> = match head.as_str() {
             _ if account.is_some() => match account.expect("checked just above") {
                 Ok(statements) => {
@@ -3715,8 +3742,20 @@ impl Session {
                 }
             }
         };
-        if let (Ok(_), Some(name)) = (&r, made_temp) {
-            self.note_temp(name);
+        if let Some(name) = made_temp {
+            if r.is_ok() {
+                self.note_temp(name);
+            } else if noted && let Some(b) = &self.bridge {
+                self.made.forget(b, &name);
+            }
+        } else if r.is_ok() && head == "DROP" && next == "TABLE" && !self.made.is_empty() {
+            for t in tokens {
+                if let (Tok::Quoted(q), Some(b)) = (&t.tok, &self.bridge)
+                    && q.starts_with(crate::sqlcompat::TEMP_PREFIX)
+                {
+                    self.made.forget(b, q);
+                }
+            }
         }
         // What an EXEC ran asked for its own.
         if self.extras_wants != wants {
@@ -4357,20 +4396,26 @@ impl Session {
 
     fn prepare_text(&mut self, sql: String, declarations: &str) -> Result<i64, TsqlError> {
         let decls = parse_declarations(declarations)?;
-        let kept = self.kept_statement(sql.len() + declarations.len(), decls.len())?;
+        let (sql, kept) = self.kept_statement(&sql, declarations.len(), decls.len())?;
         let handle = self.next_handle;
         self.next_handle += 1;
         self.prepared.insert(handle, Prepared { sql, decls, _kept: kept });
         Ok(i64::from(handle))
     }
 
-    /// The place of a prepared statement of `text` bytes among what the
-    /// session keeps, where that is counted.
-    fn kept_statement(&mut self, text: usize, params: usize) -> Result<Option<StdArc<crate::core::kept::Kept>>, TsqlError> {
+    /// A statement to prepare, as the sessions that prepared the same share
+    /// it, and its place among what the session keeps, where that is counted.
+    fn kept_statement(
+        &mut self,
+        sql: &str,
+        declarations: usize,
+        params: usize,
+    ) -> Result<(StdArc<str>, Option<StdArc<crate::core::kept::Kept>>), TsqlError> {
         let database = self.bridge().database_name.clone();
-        let bytes = crate::core::kept::statement_bytes(text, params);
-        match self.kept.keep_statement(&database, bytes, true, None) {
-            Ok(kept) => Ok(kept.map(StdArc::new)),
+        let bytes = crate::core::kept::statement_bytes(sql.len() + declarations, params);
+        let sql = self.kept.text(&database, sql);
+        match self.kept.keep_statement(&database, bytes, true, Some(&sql)) {
+            Ok(kept) => Ok((sql, kept.map(StdArc::new))),
             Err(full) => Err(TsqlError::new(701, full.message())),
         }
     }
@@ -4899,7 +4944,6 @@ impl Session {
     // -----------------------------------------------------------------------
 
     async fn rpc(&mut self, message: &Message) -> io::Result<()> {
-        self.ensure_names().await;
         let mut r = Reader::new(&message.payload);
         if message.payload.len() >= 4 {
             let total = u32::from_le_bytes(message.payload[0..4].try_into().unwrap()) as usize;
@@ -4954,6 +4998,7 @@ impl Session {
             if whole {
                 self.bridge().doing(format!("EXEC {proc_name}").as_bytes());
             }
+            self.ensure_names().await;
             let called = self.call(&proc_name, params).await;
             if whole {
                 self.bridge().end_whole();
@@ -5025,17 +5070,17 @@ impl Session {
                     self.prepared.remove(&old);
                 }
                 let read = parse_declarations(&decl).and_then(|decls| {
-                    let kept = self.kept_statement(sql.len() + decl.len(), decls.len())?;
-                    Ok((decls, kept))
+                    let (shared, kept) = self.kept_statement(&sql, decl.len(), decls.len())?;
+                    Ok((decls, shared, kept))
                 });
                 match read {
-                    Ok((decls, kept)) => {
+                    Ok((decls, shared, kept)) => {
                         let handle = self.next_handle;
                         self.next_handle += 1;
                         self.prepared.insert(
                             handle,
                             Prepared {
-                                sql: sql.clone(),
+                                sql: shared,
                                 decls: decls.clone(),
                                 _kept: kept,
                             },
@@ -5302,13 +5347,11 @@ impl Session {
         // `sp_executesql` that ran `SELECT … INTO ##t`, the next statement
         // found no table (Directus's column inspection over SQL Server, 208).
         let global = name.starts_with(&format!("{}tds_global_", crate::sqlcompat::TEMP_PREFIX));
-        match self.scopes.last_mut() {
-            Some(scope) if scope.owns_temps && !global => scope.drop.push(name),
-            _ => {
-                if !self.session_temps.contains(&name) {
-                    self.session_temps.push(name);
-                }
-            }
+        if let Some(scope) = self.scopes.last_mut()
+            && scope.owns_temps
+            && !global
+        {
+            scope.drop.push(name);
         }
     }
 
@@ -5326,16 +5369,15 @@ impl Session {
             let _ = self.bridge().over();
         }
         for t in scope.drop {
-            if let Err(e) = self
-                .silent_guarded(&format!("DROP TABLE IF EXISTS {}", ident_sql(&t)))
-                .await
-            {
-                log::debug!("dropping {t} at the end of its scope: {}", e.message);
+            match self.silent_guarded(&format!("DROP TABLE IF EXISTS {}", ident_sql(&t))).await {
+                Ok(_) => {
+                    if let Some(b) = &self.bridge {
+                        self.made.forget(b, &t);
+                    }
+                }
                 // A cancel came while it was dropped: it goes with the
                 // connection.
-                if !self.session_temps.contains(&t) {
-                    self.session_temps.push(t);
-                }
+                Err(e) => log::debug!("dropping {t} at the end of its scope: {}", e.message),
             }
         }
     }
@@ -5442,30 +5484,35 @@ impl Session {
         Ok(Flow::Next)
     }
 
-    /// A connection's `#tables` and table variables go with it.
-    async fn drop_temps_at_close(&mut self) {
-        if self.bridge.is_none() {
+    /// Drops the connection's `#tables` at its reset. One that another
+    /// session holds is dropped later, one in a transaction that goes on is
+    /// dropped again after it; their names are not this connection's any
+    /// more.
+    async fn drop_temps(&mut self) {
+        if self.made.is_empty() {
             return;
         }
-        let mut tables = std::mem::take(&mut self.session_temps);
-        for scope in std::mem::take(&mut self.scopes) {
-            tables.extend(scope.drop);
-        }
-        if tables.is_empty() {
+        let mut made = std::mem::take(&mut self.made);
+        let bridge = self.bridge();
+        made.drop_on(bridge).await;
+        if made.is_empty() {
             return;
         }
-        if self.bridge().session_gone() {
-            let catalog = self.shared.catalog.clone();
-            let tables = tables.iter().map(|t| ident_sql(t)).collect();
-            return Box::pin(self.bridge().drop_once_gone(&catalog, tables)).await;
+        if bridge.in_block() {
+            self.made = made;
+        } else {
+            drop(self.later().drop_all(made));
         }
-        if self.bridge().in_block() {
-            let _ = self.silent("ROLLBACK").await;
-        }
-        for t in tables {
-            let _ = self
-                .silent(&format!("DROP TABLE IF EXISTS {}", ident_sql(&t)))
-                .await;
+        self.temp_prefix = crate::sqlcompat::temp_table_prefix("tds", crate::sqlcompat::next_connection_id());
+    }
+
+    fn later(&self) -> Later {
+        Later {
+            catalog: self.shared.catalog.clone(),
+            login: self.login.clone(),
+            limits: self.shared.config.limits,
+            port: Some("tds"),
+            stopping: self.shared.stopping.subscribe(),
         }
     }
 
@@ -5582,7 +5629,13 @@ impl Session {
             Token::new(Tok::Quoted(table.clone())),
         ];
         create.extend(tokens[table_at + 1..].iter().cloned());
-        self.run_quietly(create).await?;
+        let noted = self.bridge.as_ref().is_some_and(|b| self.made.will_make(b, &table));
+        if let Err(e) = self.run_quietly(create).await {
+            if noted && let Some(b) = &self.bridge {
+                self.made.forget(b, &table);
+            }
+            return Err(e);
+        }
         let scope = self.scopes.last_mut().expect("a scope");
         scope.table_vars.insert(name, table.clone());
         scope.drop.push(table);

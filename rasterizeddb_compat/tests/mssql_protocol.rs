@@ -17,6 +17,7 @@ const PASSWORD: &str = "Tds-Pass#1";
 struct Servers {
     port: u16,
     pg_port: u16,
+    catalog: Arc<DatabaseCatalog>,
     socket: std::path::PathBuf,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -100,7 +101,7 @@ fn start_at(case_insensitive: bool, unique_index_error: i32, root: Option<std::p
                 let server = rasterizeddb_core::mssql::serve(listener, catalog.clone()).await.unwrap();
                 let pg = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let pg_port = pg.local_addr().unwrap().port();
-                ports_tx.send((port, pg_port)).unwrap();
+                ports_tx.send((port, pg_port, catalog.clone())).unwrap();
                 let auth = AuthConfig {
                     method: rasterizeddb_core::auth::AuthMethod::ScramSha256,
                     bootstrap_user: "rasterized".into(),
@@ -116,10 +117,11 @@ fn start_at(case_insensitive: bool, unique_index_error: i32, root: Option<std::p
             rt.shutdown_timeout(std::time::Duration::from_secs(2));
         })
         .unwrap();
-    let (port, pg_port) = ports_rx.recv().unwrap();
+    let (port, pg_port, catalog) = ports_rx.recv().unwrap();
     Servers {
         port,
         pg_port,
+        catalog,
         socket,
         shutdown: Some(shutdown_tx),
         handle: Some(handle),
@@ -5418,5 +5420,179 @@ async fn tiberius_client_ends_with_its_session() {
     for (sql, code) in [(format!("KILL {own_id}"), 6104), ("KILL 2000000000".to_string(), 6106)] {
         let e = batch(&mut killer, &sql).await.unwrap_err();
         assert_eq!(number(&e), Some(code), "{sql}: {e}");
+    }
+}
+
+async fn connect_as(s: &Servers, user: &str, password: &str, database: &str) -> Client<Compat<tokio::net::TcpStream>> {
+    let mut c = config(s, password, EncryptionLevel::Required);
+    c.authentication(AuthMethod::sql_server(user, password));
+    c.database(database);
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", s.port)).await.unwrap();
+    tcp.set_nodelay(true).unwrap();
+    Client::connect(c, tcp.compat_write()).await.expect("tds connect")
+}
+
+async fn spid(c: &mut Client<Compat<tokio::net::TcpStream>>) -> i16 {
+    batch(c, "SELECT CAST(@@SPID AS smallint)").await.unwrap()[0][0].get(0).unwrap()
+}
+
+/// `KILL` ends a batch wherever it is: waiting for a row, for an application
+/// lock, for a client that does not read. No statement after it runs, and
+/// what its transaction held is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_kill_ends_the_batch_in_every_wait() {
+    let wait = std::time::Duration::from_secs(20);
+    let s = start();
+    let pg = postgres(&s).await;
+    let own = "ms_kill_in_every_wait";
+    pg.batch_execute(&format!("CREATE DATABASE {own}")).await.unwrap();
+    let to = format!("host=127.0.0.1 port={} user=rasterized password={PASSWORD} dbname={own}", s.pg_port);
+    let (mut inside, conn) = tokio_postgres::connect(&to, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    // More than the sockets hold.
+    inside
+        .batch_execute(
+            "CREATE TABLE wide (id INT PRIMARY KEY, t TEXT); \
+             INSERT INTO wide SELECT g, repeat('x', 1000) FROM generate_series(1, 60000) AS g; \
+             CREATE TABLE held (id INT PRIMARY KEY, n INT); INSERT INTO held VALUES (1, 0), (2, 0); \
+             CREATE TABLE after_it (id INT)",
+        )
+        .await
+        .unwrap();
+    let mut killer = connect(&s).await;
+    let mut locker = connect_to(&s, own).await;
+    let lock = "EXEC sp_getapplock @Resource = 'r', @LockMode = 'Exclusive'";
+    batch(&mut locker, &format!("BEGIN TRAN; {lock}")).await.unwrap();
+    let blocker = inside.transaction().await.unwrap();
+    blocker.batch_execute("UPDATE held SET n = 1 WHERE id = 1").await.unwrap();
+    for sql in [
+        "UPDATE held SET n = 2 WHERE id = 1".to_string(),
+        format!("BEGIN TRAN; UPDATE held SET n = 2 WHERE id = 2; {lock}"),
+    ] {
+        let mut c = connect_to(&s, own).await;
+        let id = spid(&mut c).await;
+        let text = format!("{sql}; INSERT INTO after_it VALUES (1)");
+        let running = tokio::spawn(async move { batch(&mut c, &text).await.err() });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!running.is_finished(), "it waits: {sql}");
+        batch(&mut killer, &format!("KILL {id}")).await.unwrap();
+        let ended = tokio::time::timeout(wait, running).await.unwrap_or_else(|_| panic!("did not end: {sql}")).unwrap();
+        let e = ended.unwrap_or_else(|| panic!("ended without an error: {sql}"));
+        assert!(matches!(number(&e), Some(596) | None), "{sql}: {e}");
+    }
+
+    // Nobody reads its answer.
+    let mut c = connect_to(&s, own).await;
+    let id = spid(&mut c).await;
+    let unread = c
+        .simple_query("BEGIN TRAN; UPDATE held SET n = 3 WHERE id = 2; SELECT t FROM wide; INSERT INTO after_it VALUES (1)")
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    batch(&mut killer, &format!("KILL {id}")).await.unwrap();
+    let update = tokio::time::timeout(wait, blocker.batch_execute("UPDATE held SET n = n + 5 WHERE id = 2")).await;
+    update.expect("the row is let go").unwrap();
+    drop(unread);
+    blocker.commit().await.unwrap();
+    let row = inside.query_one("SELECT (SELECT n FROM held WHERE id = 2), (SELECT count(*) FROM after_it)", &[]).await;
+    let row = row.unwrap();
+    assert_eq!((row.get::<_, i32>(0), row.get::<_, i64>(1)), (5, 0), "nothing of the ended batches stays");
+}
+
+/// What a batch says without a row of an answer reaches the client as it
+/// runs: kept to the batch's end, a loop took memory without a limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_messages_are_sent_as_the_batch_runs() {
+    use tokio::io::AsyncReadExt;
+    let s = start();
+    let mut raw = Raw::open(&s).await;
+    raw.batch(
+        1,
+        "DECLARE @i int = 0; WHILE @i < 500 BEGIN PRINT REPLICATE('x', 1000); SET @i = @i + 1 END; WAITFOR DELAY '00:01:00'",
+    )
+    .await;
+    let mut some = vec![0u8; 64 * 1024];
+    let read = async {
+        let mut got = 0;
+        // Two bytes a character; the last packets may still wait.
+        while got < 800_000 {
+            got += raw.0.read(&mut some).await.unwrap();
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), read).await.expect("the messages arrive before the batch ends");
+}
+
+/// `KILL` of another customer's session is refused, whoever asks in its own
+/// database and whatever the session's protocol; its own database's it takes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_kill_stays_in_its_database() {
+    let wait = std::time::Duration::from_secs(20);
+    let s = start();
+    let pg = postgres(&s).await;
+    for database in ["ms_kill_a", "ms_kill_b"] {
+        pg.batch_execute(&format!("CREATE DATABASE {database}")).await.unwrap();
+        let to = format!("host=127.0.0.1 port={} user=rasterized password={PASSWORD} dbname={database}", s.pg_port);
+        let (own, conn) = tokio_postgres::connect(&to, tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(conn);
+        own.batch_execute("CREATE ROLE boss LOGIN SUPERUSER PASSWORD 'pw1234'; CREATE ROLE clerk LOGIN PASSWORD 'pw1234'")
+            .await
+            .unwrap();
+    }
+    let mut a = connect_as(&s, "boss", "pw1234", "ms_kill_a").await;
+    let mut b = connect_as(&s, "boss", "pw1234", "ms_kill_b").await;
+    let to = format!("host=127.0.0.1 port={} user=boss password=pw1234 dbname=ms_kill_a", s.pg_port);
+    let (other, conn) = tokio_postgres::connect(&to, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let pid: i32 = other.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
+    for target in [i32::from(spid(&mut a).await), pid] {
+        let e = batch(&mut b, &format!("KILL {target}")).await.unwrap_err();
+        assert!(matches!(number(&e), Some(6102 | 6106)), "{target}: {e}");
+    }
+    assert_eq!(batch(&mut a, "SELECT 1").await.unwrap()[0][0].get::<i32, _>(0), Some(1));
+    assert!(other.simple_query("SELECT 1").await.is_ok());
+
+    let mut clerk = connect_as(&s, "clerk", "pw1234", "ms_kill_a").await;
+    let id = spid(&mut clerk).await;
+    batch(&mut a, &format!("KILL {id}")).await.unwrap();
+    let next = tokio::time::timeout(wait, batch(&mut clerk, "SELECT 1")).await.expect("an answer");
+    assert!(next.is_err(), "its own database's is closed");
+}
+
+/// A connection's `#tables` go with it, in each database it made them in,
+/// and when another session holds one: later, without its close waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_temporary_tables_go_with_their_client() {
+    let s = start();
+    let pg = postgres(&s).await;
+    let own = "ms_temporaries";
+    pg.batch_execute(&format!("CREATE DATABASE {own}")).await.unwrap();
+    let left = |database: &str| {
+        let mut names = s.catalog.get(database).unwrap().table_names();
+        names.retain(|n| n.starts_with("__rdb_tmp_"));
+        names
+    };
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE #mine (a int)").await.unwrap();
+    batch(&mut c, &format!("USE {own}")).await.unwrap();
+    batch(&mut c, "SELECT 1 AS a INTO #second; DECLARE @t TABLE (a int); INSERT INTO @t VALUES (1)").await.unwrap();
+    assert_eq!((left("postgres").len(), left(own).len()), (1, 1), "the table variable went with its batch");
+    let to = format!("host=127.0.0.1 port={} user=rasterized password={PASSWORD} dbname={own}", s.pg_port);
+    let (holder, conn) = tokio_postgres::connect(&to, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let table = left(own).remove(0);
+    holder.batch_execute(&format!("BEGIN; LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE")).await.unwrap();
+    c.close().await.unwrap();
+    let since = std::time::Instant::now();
+    let limit = std::time::Duration::from_secs(20);
+    // The holder's alone.
+    while sessions(&pg, own).await.len() > 1 || !left("postgres").is_empty() {
+        assert!(since.elapsed() < limit, "the close waits for the held table");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(left(own), [table]);
+    holder.batch_execute("COMMIT").await.unwrap();
+    while !left(own).is_empty() {
+        assert!(since.elapsed() < limit, "a held table is left");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 }

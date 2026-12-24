@@ -28,6 +28,8 @@ use crate::pgwire::proxied::{
     parse_row_description, tag_count,
 };
 
+use crate::pgwire::left_tables::{Later, MadeTables, end_session};
+
 use super::admin::{self, Action, Assignment, Filter, Show, Target};
 use super::lex::{self, Mode, Tok, Token};
 use super::packet::{MyStream, Packets, Reader, put_lenenc_int};
@@ -166,7 +168,7 @@ struct Prepared {
     engine_name: Option<String>,
     kind: Kind,
     /// The original text, for statements run as text.
-    sql: Vec<u8>,
+    sql: StdArc<[u8]>,
     params: usize,
     /// The `?`s of an INSERT's AUTO_INCREMENT column
     /// (`translate::auto_increment_parameters`).
@@ -176,7 +178,7 @@ struct Prepared {
     param_oids: Vec<u32>,
     /// The engine statement's text, to prepare it again with the types the
     /// client's values carry (`retype_for_numbers`).
-    engine_sql: Option<String>,
+    engine_sql: Option<StdArc<str>>,
     /// How many times it was prepared again, for a fresh engine name.
     retyped: u32,
     /// The parameter types the client last bound.
@@ -231,7 +233,7 @@ pub(crate) struct Session {
     user_vars: HashMap<String, Value>,
     /// `PREPARE name FROM '…'`: the session's SQL-level prepared statements,
     /// by lowercased name, as their text.
-    sql_prepared: HashMap<String, (String, Option<crate::core::kept::Kept>)>,
+    sql_prepared: HashMap<String, (StdArc<str>, Option<crate::core::kept::Kept>)>,
     /// What its prepared statements and variables take, where that has a
     /// limit; and the variables' place in it.
     kept: crate::core::kept::Account,
@@ -260,6 +262,8 @@ pub(crate) struct Session {
     /// TEMPORARY tables: their name → the table that holds them (the engine
     /// has no temporary tables; see [`crate::sqlcompat::TEMP_PREFIX`]).
     temp_tables: HashMap<String, String>,
+    /// The tables themselves, in whatever database, for the end.
+    made: MadeTables,
     temp_prefix: String,
     /// Open cursors (an execute with CURSOR_TYPE_READ_ONLY), by statement:
     /// the columns and the rows not fetched yet.
@@ -426,6 +430,7 @@ pub(crate) async fn serve_connection(
         labels: Default::default(),
         origins: Default::default(),
         temp_tables: HashMap::new(),
+        made: MadeTables::default(),
         temp_prefix: crate::sqlcompat::temp_table_prefix(
             "my",
             crate::sqlcompat::next_connection_id(),
@@ -444,6 +449,7 @@ pub(crate) async fn serve_connection(
         questions: Default::default(),
         peer_watch: watch,
     };
+    session.limit_writes();
     let end = session.registered.end.clone();
     let serving = async {
         match session.open(&database).await {
@@ -466,16 +472,14 @@ pub(crate) async fn serve_connection(
         _ = end.overdue() => Ok(()),
     };
     super::registry().lock().remove(&conn_id);
-    session.drop_temp_tables().await;
-    if let Some(bridge) = session.bridge.take() {
-        bridge.terminate().await;
-    }
-    let closing = session.io.stream.shutdown();
-    if end.is_ended() {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), closing).await;
-    } else {
-        let _ = closing.await;
-    }
+    // Cut off, the session may be one of another database it was visiting.
+    let clean = result.is_ok() && !end.is_ended();
+    let (bridge, made) = (session.bridge.take(), std::mem::take(&mut session.made));
+    let later = (!made.is_empty()).then(|| session.later());
+    Box::pin(end_session(bridge, made, clean, later)).await;
+    // (A client that does not read would keep its place.)
+    let wait = if end.is_ended() || result.is_err() { 1 } else { 10 };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(wait), session.io.stream.shutdown()).await;
     result
 }
 
@@ -949,19 +953,10 @@ impl Session {
             && self.shared.catalog.get(name).is_some()
     }
 
-    /// Whether this session may see and end every connection: a superuser,
-    /// unless strict tenant mode reserves that to the operator.
-    fn administers_sessions(&self) -> bool {
-        self.login.superuser
-            && crate::core::policy_hooks::tenancy()
-                .may_use(&self.context(), crate::core::policy_hooks::ProcessSurface::Cancel)
-                .is_ok()
-    }
-
-    /// Whether `other` is this session's account. A role of one name in two
-    /// databases is two accounts (T5): the same user in the same database.
-    fn same_account(&self, other: &Registered) -> bool {
-        other.user == self.user && other.database.lock().as_str() == self.session_database()
+    /// Whether this session may see and end the MySQL connection `other`: by
+    /// the same rights as a session of any protocol.
+    fn reaches(&self, other: &Registered) -> bool {
+        crate::pgwire::proxied::reaches(&self.context(), &other.user, other.database.lock().as_str())
     }
 
     /// The databases this session is told of, MySQL's `information_schema`
@@ -978,11 +973,10 @@ impl Session {
     /// MySQL shows them without the PROCESS privilege. A statement's text
     /// holds its values, and every customer's are in here.
     fn connections_shown(&self) -> Vec<Vec<Option<String>>> {
-        let all = self.administers_sessions();
         let mut rows: Vec<Vec<Option<String>>> = super::registry()
             .lock()
             .iter()
-            .filter(|(_, r)| all || self.same_account(r))
+            .filter(|(_, r)| self.reaches(r))
             .map(|(id, r)| {
                 let query = r.query.lock().as_deref().map(|text| process_info(&r.database.lock(), text));
                 vec![
@@ -1414,6 +1408,18 @@ impl Session {
         }
     }
 
+    /// `net_write_timeout`: how long the client may leave a write waiting
+    /// before its connection ends, as MySQL's; and no longer than a statement
+    /// may take, whatever the client has set.
+    fn limit_writes(&mut self) {
+        let asked = match self.vars.get("net_write_timeout") {
+            Some(Value::Int(s)) => std::time::Duration::from_secs((*s).max(1) as u64),
+            _ => std::time::Duration::from_secs(60),
+        };
+        let most = self.bridge.as_ref().and_then(|b| b.longest_write());
+        self.io.write_limit = Some(most.map_or(asked, |m| m.min(asked)));
+    }
+
     fn ok(&mut self, affected: u64, insert_id: u64, info: &str) {
         let status = self.status(false);
         let warnings = self.warnings.len() as u16;
@@ -1471,6 +1477,7 @@ impl Session {
         let port = self.shown_port();
         let limit = self.shared.config.limits.max_connections;
         self.vars = admin::initial_variables(tls, port, limit);
+        self.limit_writes();
         self.user_vars.clear();
         self.vars_kept = None;
         self.sql_prepared.clear();
@@ -1507,7 +1514,9 @@ impl Session {
         }
         // Prepared statements belong to the old session.
         self.statements.clear();
-        match self.open(db).await {
+        let opened = self.open(db).await;
+        self.temp_tables_here();
+        match opened {
             Ok(()) => {
                 self.names.clear();
                 self.names_read = None;
@@ -1560,7 +1569,7 @@ impl Session {
         let Some(target) = target else {
             return self.kill_session(id, query_only);
         };
-        if !self.same_account(&target) && !self.administers_sessions() {
+        if !self.reaches(&target) {
             // A thread of a database this session is not told of is no
             // thread.
             let hidden = !crate::core::policy_hooks::tenancy()
@@ -1971,6 +1980,8 @@ impl Session {
                         }
                     }
                     if self.io.pending() > 64 * 1024 {
+                        drop(cells);
+                        self.limit_writes();
                         self.io.flush().await?;
                     }
                 }
@@ -2533,6 +2544,9 @@ impl Session {
                 Box::pin(self.explain(sql, tokens, more, rows_mode)).await
             }
             Action::Data => {
+                if let Some(into) = super::routine::select_into(&tokens) {
+                    return Ok(Box::pin(self.select_into_variables(sql, into, more)).await);
+                }
                 let tokens = if reports::sleeps(&tokens) {
                     match Box::pin(self.sleep(sql, tokens)).await {
                         Ok(t) => t,
@@ -2560,14 +2574,26 @@ impl Session {
                         if temp.created.is_some() || !temp.dropped.is_empty() {
                             forward.kind = Kind::Write;
                         }
+                        // Noted first: the connection may be cut off with
+                        // the table made.
+                        let noted = match (&temp.created, &self.bridge) {
+                            (Some((_, table)), Some(b)) => self.made.will_make(b, table),
+                            _ => false,
+                        };
                         let ok = self.forward(forward, more, rows_mode, None).await?;
                         if ok {
                             if let Some((name, table)) = temp.created {
                                 self.temp_tables.insert(name, table);
                             }
                             for name in temp.dropped {
-                                self.temp_tables.remove(&name);
+                                if let (Some(table), Some(b)) = (self.temp_tables.remove(&name), &self.bridge) {
+                                    self.made.forget(b, &table);
+                                }
                             }
+                        } else if noted
+                            && let (Some((_, table)), Some(b)) = (&temp.created, &self.bridge)
+                        {
+                            self.made.forget(b, table);
                         }
                         Ok(ok)
                     }
@@ -2748,6 +2774,102 @@ impl Session {
         }
     }
 
+    /// `SELECT … INTO @a, @b`; whether it succeeded. No row leaves the
+    /// variables as they are, with a warning.
+    async fn select_into_variables(
+        &mut self,
+        sql: &[u8],
+        into: Result<super::routine::SelectInto, MyError>,
+        more: bool,
+    ) -> bool {
+        let set: Result<bool, MyError> = async {
+            let (mut query, names) = into?;
+            if let Some(local) = names.iter().find(|n| !n.starts_with('@')) {
+                return Err(MyError::new(1327, "42000", format!("Undeclared variable: {local}")));
+            }
+            if reports::sleeps(&query) {
+                query = self.sleep(sql, query).await?;
+            }
+            let Some(row) = self.row_for(sql, query, names.len()).await? else { return Ok(false) };
+            for (name, value) in names.iter().zip(row) {
+                self.keep_user_var(name[1..].to_string(), value)?;
+            }
+            Ok(true)
+        }
+        .await;
+        match set {
+            Ok(found) => {
+                if !found {
+                    let none = no_data();
+                    self.warnings.push(("Warning".into(), none.code, none.message));
+                }
+                self.row_count = if found { 1 } else { -1 };
+                self.found_rows = u64::from(found);
+                let status = self.status(more);
+                let warnings = self.warnings.len() as u16;
+                results::write_ok(&mut self.io, u64::from(found), 0, status, warnings, "", false);
+                true
+            }
+            Err(e) => {
+                self.err(&e);
+                false
+            }
+        }
+    }
+
+    /// The one row a `SELECT … INTO` of `wanted` variables reads.
+    async fn row_for(&mut self, text: &[u8], query: Vec<Token>, wanted: usize) -> Result<Option<Vec<Value>>, MyError> {
+        let (columns, mut rows) = self.query_values(text, query).await?;
+        if columns != wanted {
+            return Err(MyError::new(1222, "21000", "The used SELECT statements have a different number of columns"));
+        }
+        if rows.len() > 1 {
+            return Err(MyError::new(1172, "42000", "Result consisted of more than one row"));
+        }
+        Ok(rows.pop())
+    }
+
+    /// How many columns a client's query has, and its rows, read here.
+    async fn query_values(&mut self, text: &[u8], tokens: Vec<Token>) -> Result<(usize, Vec<Vec<Value>>), MyError> {
+        self.own_database(&tokens)?;
+        self.load_names(&tokens).await;
+        self.load_columns_view(&tokens).await;
+        self.load_system_views(&tokens).await?;
+        let forward = self.translated(text, tokens, false)?;
+        let sql = forward.statements.last().cloned().unwrap_or_default();
+        let (fields, rows) = self.fetch_in_block(&sql).await.map_err(|e| results::error_from_engine(&e))?;
+        let value = |(k, cell): (usize, Option<String>)| value_of_cell(fields.get(k).map_or(25, |f| f.type_oid), cell);
+        let rows = rows.into_iter().map(|r| r.into_iter().enumerate().map(value).collect()).collect();
+        Ok((fields.len(), rows))
+    }
+
+    /// [`Self::fetch`] of a statement of the client's: in the transaction
+    /// that AUTOCOMMIT = 0 opens for it, and in an open one so that its
+    /// failure leaves what was done before (as [`Self::forward`]).
+    async fn fetch_in_block(&mut self, sql: &str) -> Result<(Vec<PgField>, Vec<Vec<Option<String>>>), PgNotice> {
+        if self.bridge().status == b'E' {
+            let _ = self.silent("ROLLBACK").await;
+        }
+        if !self.autocommit() && !self.bridge().in_block() {
+            let begin = self.begin_sql(None, None);
+            self.silent(&begin).await?;
+        }
+        if !self.bridge().in_block() {
+            return self.fetch(sql).await;
+        }
+        self.silent(&format!("SAVEPOINT {STATEMENT_SAVEPOINT}")).await?;
+        let read = self.fetch(sql).await;
+        if read.as_ref().is_err_and(|e| e.code == "40001" || e.code == "40P01") {
+            let _ = self.silent("ROLLBACK").await;
+            return read;
+        }
+        if read.is_err() {
+            let _ = self.silent(&format!("ROLLBACK TO SAVEPOINT {STATEMENT_SAVEPOINT}")).await;
+        }
+        let _ = self.silent(&format!("RELEASE SAVEPOINT {STATEMENT_SAVEPOINT}")).await;
+        read
+    }
+
     fn ok_more(&mut self, more: bool) {
         let status = self.status(more);
         let warnings = self.warnings.len() as u16;
@@ -2908,6 +3030,13 @@ impl Session {
                             check_charset(cs.split('_').next().unwrap_or(cs))?;
                         }
                         self.vars.insert(name, value);
+                    }
+                    "net_write_timeout" => {
+                        let seconds = value.text().and_then(|v| v.trim().parse::<i64>().ok());
+                        let seconds = seconds.ok_or_else(|| wrong_value(&name, &value))?;
+                        // MySQL's own range.
+                        self.vars.insert(name, Value::Int(seconds.clamp(1, 31_536_000)));
+                        self.limit_writes();
                     }
                     "time_zone" => {
                         let zone = value.text().unwrap_or_else(|| "SYSTEM".into());
@@ -4130,7 +4259,10 @@ impl Session {
             .filter(|t| matches!(t.tok, Tok::Param(_)))
             .count();
         let database = self.database_name().to_string();
-        let kept = match self.kept.keep_statement(&database, crate::core::kept::statement_bytes(sql.len(), params), true, None) {
+        // Shared with the other sessions that prepared the same.
+        let shared = std::str::from_utf8(sql).ok().map(|text| self.kept.text(&database, text));
+        let bytes = crate::core::kept::statement_bytes(sql.len(), params);
+        let kept = match self.kept.keep_statement(&database, bytes, true, shared.as_ref()) {
             Ok(kept) => kept,
             Err(full) => {
                 self.err(&MyError::new(1461, "42000", full.message()));
@@ -4143,7 +4275,7 @@ impl Session {
         let mut prepared = Prepared {
             engine_name: None,
             kind: Kind::Other,
-            sql: sql.to_vec(),
+            sql: shared.map_or_else(|| StdArc::from(sql), StdArc::from),
             params,
             id_params: Vec::new(),
             labels: Default::default(),
@@ -4160,7 +4292,10 @@ impl Session {
         // run as text at each execute, in the database it is then about.
         let elsewhere = match self.other_database(&tokens) {
             Ok(other) => {
-                other.is_some() || super::databases::filtered_by_parameter(&tokens) || reports::answered_here(&tokens)
+                other.is_some()
+                    || super::databases::filtered_by_parameter(&tokens)
+                    || reports::answered_here(&tokens)
+                    || super::routine::select_into(&tokens).is_some()
             }
             Err(e) => {
                 self.err(&e);
@@ -4255,7 +4390,7 @@ impl Session {
                     }
                     None => {
                         prepared.engine_name = Some(name);
-                        prepared.engine_sql = Some(forward.statements[0].clone());
+                        prepared.engine_sql = Some(self.kept.text(&database, &forward.statements[0]));
                         prepared.param_oids = oids;
                         if forward.kind == Kind::Query {
                             columns = self.describe_fields(&fields);
@@ -5074,7 +5209,18 @@ fn value_of_cell(oid: u32, text: Option<String>) -> Value {
             Value::Int(n) => Value::Num(n.to_string()),
             other => other,
         },
-        Some(v) => Value::Str(v),
+        // As the client is shown it: bytes that are text, a time without its
+        // zone. (A backslash is no plain byte to the engine that reads it back.)
+        Some(v) => {
+            let conv = match oid {
+                17 => results::Conv::Bytea,
+                1082 | 1114 => results::Conv::When,
+                1184 | 1266 => results::Conv::Zoned,
+                _ => return Value::Str(v),
+            };
+            let shown = String::from_utf8(results::text_value(conv, v.as_bytes()).into_owned());
+            Value::Str(shown.ok().filter(|s| !s.contains(['\\', '\0'])).unwrap_or(v))
+        }
     }
 }
 
@@ -5082,7 +5228,8 @@ fn truthy(v: &Value) -> bool {
     match v {
         Value::Null => false,
         Value::Int(n) => *n != 0,
-        Value::Num(n) => n.bytes().any(|b| matches!(b, b'1'..=b'9')),
+        // Its exponent makes no zero of it, and none of a zero.
+        Value::Num(n) => n.bytes().take_while(|b| !matches!(b, b'e' | b'E')).any(|b| matches!(b, b'1'..=b'9')),
         Value::Str(s) => {
             let t = s.trim();
             t.parse::<f64>()
@@ -5192,7 +5339,8 @@ impl Session {
             // The one it replaces is given back first.
             self.sql_prepared.remove(&name);
             let database = self.database_name().to_string();
-            match self.kept.keep_statement(&database, crate::core::kept::statement_bytes(text.len(), 0), true, None) {
+            let text = self.kept.text(&database, &text);
+            match self.kept.keep_statement(&database, crate::core::kept::statement_bytes(text.len(), 0), true, Some(&text)) {
                 Ok(kept) => self.sql_prepared.insert(name, (text, kept)),
                 Err(full) => {
                     self.err(&MyError::new(1461, "42000", full.message()));
@@ -5771,29 +5919,9 @@ impl Session {
         Ok(self.evaluate(&t).await?.unwrap_or(Value::Null))
     }
 
-    /// A query's rows, for the procedure (SELECT … INTO, a cursor).
-    async fn proc_query(
-        &mut self,
-        ctx: &ProcCtx,
-        tokens: &[Token],
-    ) -> Result<Vec<Vec<Value>>, MyError> {
-        let t = self.rename_temp_references(Self::subst(ctx, tokens));
-        self.own_database(&t)?;
-        let forward = self.translated(&ctx.text, t, false)?;
-        let sql = forward.statements.last().cloned().unwrap_or_default();
-        let (fields, rows) = self
-            .fetch(&sql)
-            .await
-            .map_err(|e| results::error_from_engine(&e))?;
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                r.into_iter()
-                    .enumerate()
-                    .map(|(k, c)| value_of_cell(fields.get(k).map(|f| f.type_oid).unwrap_or(25), c))
-                    .collect()
-            })
-            .collect())
+    /// A query of the procedure (SELECT … INTO's, a cursor's), as it is read.
+    fn proc_tokens(&self, ctx: &ProcCtx, tokens: &[Token]) -> Vec<Token> {
+        self.rename_temp_references(Self::subst(ctx, tokens))
     }
 
     fn assign_target(
@@ -5921,30 +6049,21 @@ impl Session {
             }
             match s {
                 S::Sql(tokens) => {
-                    if let Some((query, names)) = super::routine::select_into(tokens) {
-                        let rows = match self.proc_query(ctx, &query).await {
-                            Ok(r) => r,
+                    if let Some(into) = super::routine::select_into(tokens) {
+                        let (query, names) = match into {
+                            Ok(into) => into,
                             Err(e) => return self.raise(ctx, e, true).await,
                         };
-                        if rows.len() > 1 {
-                            return self
-                                .raise(
-                                    ctx,
-                                    MyError::new(
-                                        1172,
-                                        "42000",
-                                        "Result consisted of more than one row",
-                                    ),
-                                    true,
-                                )
-                                .await;
-                        }
-                        let Some(row) = rows.into_iter().next() else {
+                        let query = self.proc_tokens(ctx, &query);
+                        let row = match self.row_for(&ctx.text, query, names.len()).await {
+                            Ok(row) => row,
+                            Err(e) => return self.raise(ctx, e, true).await,
+                        };
+                        self.row_count = if row.is_some() { 1 } else { -1 };
+                        self.found_rows = u64::from(row.is_some());
+                        let Some(row) = row else {
                             return self.raise(ctx, no_data(), false).await;
                         };
-                        if row.len() != names.len() {
-                            return self.raise(ctx, MyError::new(1222, "21000", "The used SELECT statements have a different number of columns"), true).await;
-                        }
                         for (n, v) in names.iter().zip(row) {
                             if let Err(e) = self.assign_target(ctx, n, v) {
                                 return self.raise(ctx, e, true).await;
@@ -6165,8 +6284,9 @@ impl Session {
                             )
                             .await;
                     }
-                    let rows = match self.proc_query(ctx, &select).await {
-                        Ok(r) => r,
+                    let query = self.proc_tokens(ctx, &select);
+                    let rows = match self.query_values(&ctx.text, query).await {
+                        Ok((_, rows)) => rows,
                         Err(e) => return self.raise(ctx, e, true).await,
                     };
                     ctx.scopes[d]
@@ -6272,6 +6392,11 @@ impl Session {
     /// A statement of the body through the session, answering only with a
     /// result set: an OK is taken back, an error goes to the handlers.
     async fn inner_statement(&mut self, ctx: &mut ProcCtx, tokens: Vec<Token>) -> io::Result<Ctl> {
+        // A loop of result sets with no row in them adds up too.
+        if self.io.pending() > 64 * 1024 {
+            self.limit_writes();
+            self.io.flush().await?;
+        }
         let mark = self.io.mark();
         let text = ctx.text.clone();
         let ok = self.statement(&text, tokens, true, ctx.rows).await?;
@@ -6474,25 +6599,42 @@ impl Session {
         out
     }
 
+    /// Drops the connection's temporary tables. One that another session holds
+    /// is dropped later, and its name is not one of this connection's any
+    /// more.
     async fn drop_temp_tables(&mut self) {
-        if self.temp_tables.is_empty() || self.bridge.is_none() {
+        self.temp_tables.clear();
+        if self.made.is_empty() {
             return;
         }
-        if self.bridge().session_gone() {
-            let tables = std::mem::take(&mut self.temp_tables).into_values().map(|t| crate::sqlcompat::ident_sql(&t)).collect();
-            let catalog = self.shared.catalog.clone();
-            return Box::pin(self.bridge().drop_once_gone(&catalog, tables)).await;
+        let mut made = std::mem::take(&mut self.made);
+        made.drop_on(self.bridge()).await;
+        if !made.is_empty() {
+            drop(self.later().drop_all(made));
+            self.temp_prefix = crate::sqlcompat::temp_table_prefix("my", crate::sqlcompat::next_connection_id());
         }
-        if self.bridge().in_block() {
-            let _ = self.silent("ROLLBACK").await;
+    }
+
+    /// After a `USE`: the temporary tables are those made in the database
+    /// that is open now, as in MySQL.
+    fn temp_tables_here(&mut self) {
+        self.temp_tables.clear();
+        let Some(bridge) = &self.bridge else { return };
+        self.made.prune(bridge);
+        for table in self.made.of(&bridge.database_name) {
+            if let Some(name) = table.strip_prefix(&self.temp_prefix) {
+                self.temp_tables.insert(name.to_string(), table.clone());
+            }
         }
-        for (_, table) in std::mem::take(&mut self.temp_tables) {
-            let _ = self
-                .silent(&format!(
-                    "DROP TABLE IF EXISTS {}",
-                    crate::sqlcompat::ident_sql(&table)
-                ))
-                .await;
+    }
+
+    fn later(&self) -> Later {
+        Later {
+            catalog: self.shared.catalog.clone(),
+            login: self.login.clone(),
+            limits: self.shared.config.limits,
+            port: Some("mysql"),
+            stopping: self.shared.stopping.subscribe(),
         }
     }
 }

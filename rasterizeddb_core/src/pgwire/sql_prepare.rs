@@ -13,7 +13,7 @@ use crate::core::sql_scan::{is_identifier_byte, matching_close, skip_comment, sk
 #[derive(Debug, Clone)]
 pub(crate) struct Prepared {
     pub types: Vec<String>,
-    pub body: String,
+    pub body: std::sync::Arc<str>,
     /// Its place among what the session keeps, where that is counted.
     pub _kept: Option<std::sync::Arc<crate::core::kept::Kept>>,
 }

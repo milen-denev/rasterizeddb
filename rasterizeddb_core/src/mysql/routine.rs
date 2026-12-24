@@ -78,7 +78,13 @@ impl VarType {
     pub(crate) fn keep(self, name: &str, value: Value, strict: bool) -> Result<Value, MyError> {
         let (precision, scale, unsigned) = match self {
             VarType::Decimal { precision, scale, unsigned } => (precision, scale, unsigned),
-            VarType::Number => return Ok(value),
+            // A number's text is that number: `n < 30` compares it as one.
+            VarType::Number => {
+                return Ok(match value {
+                    Value::Str(s) if read_number(s.trim()).whole => Value::number(s.trim().to_string()),
+                    other => other,
+                });
+            }
             VarType::Other => {
                 return Ok(match value {
                     Value::Num(n) => Value::Str(n),
@@ -1010,35 +1016,53 @@ pub(crate) fn substitute(tokens: &[Token], value_of: &dyn Fn(&str) -> Option<Tok
     out
 }
 
+/// The query of a `SELECT … INTO`, and its variables, a user's with its `@`.
+pub(crate) type SelectInto = (Vec<Token>, Vec<String>);
+
 /// `SELECT … INTO a, b [FROM …]`: the query without its INTO, and the
-/// variables.
-pub(crate) fn select_into(tokens: &[Token]) -> Option<(Vec<Token>, Vec<String>)> {
-    if !kw(tokens, 0, "SELECT") {
+/// variables; an error when they are none.
+pub(crate) fn select_into(tokens: &[Token]) -> Option<Result<SelectInto, MyError>> {
+    if !kw(tokens, 0, "SELECT") && !kw(tokens, 0, "WITH") && !tokens.first()?.is_op("(") {
         return None;
     }
-    let into = crate::sqlcompat::find_top(tokens, 1, &["INTO"])?;
+    let into = crate::sqlcompat::find_top(tokens, 0, &["INTO"])?;
+    if kw(tokens, into + 1, "OUTFILE") || kw(tokens, into + 1, "DUMPFILE") {
+        return Some(Err(MyError::unsupported("SELECT … INTO a file on the server")));
+    }
     let end = crate::sqlcompat::find_top(
         tokens,
         into,
         &[
-            "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "FOR", "UNION",
+            "FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "FOR", "LOCK", "UNION", "EXCEPT", "INTERSECT",
         ],
     )
     .unwrap_or(tokens.len());
-    let names = split_commas(&tokens[into + 1..end])
+    if ["UNION", "EXCEPT", "INTERSECT"].iter().any(|w| kw(tokens, end, w)) {
+        return Some(Err(misplaced_into()));
+    }
+    let names: Option<Vec<String>> = split_commas(&tokens[into + 1..end])
         .iter()
-        .map(|p| match p.first().map(|t| &t.tok) {
-            Some(Tok::UserVar(u)) => format!("@{}", u.to_lowercase()),
-            _ => p
-                .first()
-                .and_then(|t| t.ident())
-                .unwrap_or("")
-                .to_lowercase(),
+        .map(|part| match part.as_slice() {
+            [Token { tok: Tok::UserVar(u), .. }] => Some(format!("@{}", u.to_lowercase())),
+            [name] => name.ident().map(str::to_lowercase),
+            _ => None,
         })
         .collect();
+    let Some(names) = names.filter(|n| !n.is_empty()) else {
+        return Some(Err(MyError::syntax("You have an error in your SQL syntax: INTO takes variables")));
+    };
     let mut query = tokens[..into].to_vec();
     query.extend(tokens[end..].iter().cloned());
-    Some((query, names))
+    Some(Ok((query, names)))
+}
+
+/// ER_MISPLACED_INTO.
+pub(crate) fn misplaced_into() -> MyError {
+    MyError::new(
+        3954,
+        "HY000",
+        "Misplaced INTO clause, INTO is not allowed inside subqueries, and must be placed at end of UNION clauses.",
+    )
 }
 
 #[cfg(test)]
@@ -1121,6 +1145,9 @@ mod tests {
         assert_eq!(money.keep("c", Value::Int(7), true).unwrap(), Value::Num("7.00".into()));
         assert_eq!(money.keep("c", Value::Null, true).unwrap(), Value::Null);
         assert_eq!(of("INT").keep("n", Value::Num("1.5".into()), true).unwrap(), Value::Num("1.5".into()));
+        let int = |v: &str| of("INT").keep("n", Value::Str(v.into()), true).unwrap();
+        assert_eq!((int("100"), int("100.50")), (Value::Int(100), Value::Num("100.50".into())));
+        assert_eq!(int("12x"), Value::Str("12x".into()));
         assert_eq!(of("TEXT").keep("s", Value::Num("1.5".into()), true).unwrap(), Value::Str("1.5".into()));
 
         // Both places a type is written.
@@ -1204,11 +1231,35 @@ mod tests {
             crate::sqlcompat::render_text(&out),
             "SELECT 7 AS p_id, t.p_id, p_id(1) FROM t WHERE id = 7"
         );
-        let (q, names) = select_into(&t("SELECT a, b INTO x, @y FROM t WHERE c = 1")).unwrap();
+        let (q, names) = select_into(&t("SELECT a, b INTO x, @y FROM t WHERE c = 1")).unwrap().unwrap();
         assert_eq!(
             crate::sqlcompat::render_text(&q),
             "SELECT a, b FROM t WHERE c = 1"
         );
         assert_eq!(names, ["x", "@y"]);
+
+        let read = |sql: &str| {
+            select_into(&t(sql)).map(|r| r.map(|(q, n)| (crate::sqlcompat::render_text(&q), n.join(","))).map_err(|e| e.code))
+        };
+        for (sql, query, variables) in [
+            ("SELECT a FROM t WHERE c = 1 INTO @V", "SELECT a FROM t WHERE c = 1", "@v"),
+            ("SELECT a INTO @v FROM t FOR UPDATE", "SELECT a FROM t FOR UPDATE", "@v"),
+            ("SELECT a FROM t LIMIT 1 INTO @v LOCK IN SHARE MODE", "SELECT a FROM t LIMIT 1 LOCK IN SHARE MODE", "@v"),
+            ("SELECT 1 UNION SELECT 2 INTO @v", "SELECT 1 UNION SELECT 2", "@v"),
+            ("WITH c AS (SELECT 1 AS n) SELECT n INTO @v FROM c", "WITH c AS (SELECT 1 AS n) SELECT n FROM c", "@v"),
+        ] {
+            assert_eq!(read(sql), Some(Ok((query.to_string(), variables.to_string()))), "{sql}");
+        }
+        for (sql, code) in [
+            ("SELECT a INTO @v, FROM t", 1064),
+            ("SELECT a INTO FROM t", 1064),
+            ("SELECT a INTO 5 FROM t", 1064),
+            ("SELECT a INTO @v UNION SELECT 2", 3954),
+            ("SELECT a INTO OUTFILE '/tmp/x' FROM t", 1235),
+        ] {
+            assert_eq!(read(sql), Some(Err(code)), "{sql}");
+        }
+        assert_eq!(read("INSERT INTO t SELECT a FROM u"), None);
+        assert_eq!(read("SELECT (SELECT a INTO @v FROM t)"), None);
     }
 }

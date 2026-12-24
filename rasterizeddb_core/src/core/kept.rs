@@ -11,10 +11,10 @@
 //! total a quarter of a megabyte at a time, so small statements never meet at
 //! the total.
 //!
-//! A text many sessions prepared is in memory once (`pgwire::statement_intern`)
-//! and is once in the database's total, for as long as one of them has it: a
-//! pool of any size counts little more than its largest member. Each session's
-//! own limit counts it whole.
+//! A text many sessions prepared is in memory once ([`Account::text`]) and is
+//! once in the database's total, for as long as one of them has it: a pool of
+//! any size counts little more than its largest member. Each session's own
+//! limit counts it whole.
 //!
 //! A session that holds next to nothing is not refused a statement because
 //! the others filled the total: it could close nothing to make room. What it
@@ -32,6 +32,10 @@ const STATEMENT_ITSELF: u64 = 1 << 10;
 /// From this length on a text sessions share is counted once. A shorter one
 /// is not worth the look at the database's texts.
 const SHARED_FROM: usize = 256;
+/// Up to this length `pgwire::statement_intern` has one copy of a text for
+/// every session. It keeps what no session holds until it sweeps, which a
+/// longer one is too large for: that is found among those counted.
+pub(crate) const INTERNED: usize = 16 << 10;
 /// The first statement of a session that holds nothing is taken up to this
 /// size, whatever the others hold.
 const FIRST: u64 = 1 << 20;
@@ -87,6 +91,9 @@ struct Pool {
     /// it counts. Whoever is counted here keeps it in place.
     texts: HashMap<usize, (u32, u64)>,
     texts_bytes: u64,
+    /// Those of [`Self::texts`] past [`INTERNED`], by the hash of what they
+    /// say, for the next session that prepares one.
+    long: HashMap<u64, Vec<Arc<str>>>,
     /// What sessions that held nothing were given though the total was taken.
     first: u64,
 }
@@ -160,28 +167,47 @@ fn claim_first(database: &str, was: u64, now: u64) -> Result<(), Full> {
 
 /// A shared text in one more statement. `few`: its session holds next to
 /// nothing, and has it also when the total is taken.
-fn hold_text(database: &str, text: usize, bytes: u64, few: bool) -> Result<(), Full> {
+fn hold_text(database: &str, text: &Arc<str>, bytes: u64, few: bool) -> Result<(), Full> {
+    let hash = long_hash(text);
     pool(database, |p| {
-        if let Some((holders, _)) = p.texts.get_mut(&text) {
+        if let Some((holders, _)) = p.texts.get_mut(&at(text)) {
             *holders += 1;
             return Ok(());
         }
         if !few && p.full(bytes) {
             return Err(Full::Database);
         }
-        p.texts.insert(text, (1, bytes));
+        p.texts.insert(at(text), (1, bytes));
         p.texts_bytes += bytes;
+        if let Some(hash) = hash {
+            p.long.entry(hash).or_default().push(text.clone());
+        }
         Ok(())
     })
 }
 
-fn let_go_of_text(database: &str, text: usize) {
+/// A long text's hash; `None` for one `statement_intern` has.
+fn long_hash(text: &str) -> Option<u64> {
+    static STATE: std::sync::OnceLock<ahash::RandomState> = std::sync::OnceLock::new();
+    (text.len() > INTERNED).then(|| STATE.get_or_init(ahash::RandomState::new).hash_one(text))
+}
+
+fn let_go_of_text(database: &str, text: &Arc<str>) {
+    let hash = long_hash(text);
     pool(database, |p| {
-        let Some((holders, bytes)) = p.texts.get_mut(&text) else { return };
+        let Some((holders, bytes)) = p.texts.get_mut(&at(text)) else { return };
         *holders -= 1;
         if *holders == 0 {
             p.texts_bytes -= *bytes;
-            p.texts.remove(&text);
+            p.texts.remove(&at(text));
+            if let Some(hash) = hash
+                && let Some(same) = p.long.get_mut(&hash)
+            {
+                same.retain(|t| !Arc::ptr_eq(t, text));
+                if same.is_empty() {
+                    p.long.remove(&hash);
+                }
+            }
         }
     });
 }
@@ -222,6 +248,19 @@ impl Account {
             return self.most;
         }
         crate::core::policy_hooks::installed().then_some(MOST)
+    }
+
+    /// `text` of a statement a session of `database` prepares, for
+    /// [`Self::keep_statement`]: the copy the other sessions that prepared
+    /// the same hold. A long one is looked for where it is counted.
+    pub(crate) fn text(&self, database: &str, text: &str) -> Arc<str> {
+        if text.len() <= INTERNED {
+            return crate::pgwire::shared_text(text);
+        }
+        let held = self.most().and_then(|_| long_hash(text)).and_then(|hash| {
+            pool(database, |p| p.long.get(&hash).and_then(|same| same.iter().find(|t| ***t == *text)).cloned())
+        });
+        held.unwrap_or_else(|| Arc::from(text))
     }
 
     /// Counts `bytes` for a session of `database` until what is returned is
@@ -274,7 +313,7 @@ impl Account {
         if let Some(text) = statement.flatten().filter(|t| t.len() >= SHARED_FROM) {
             let shared = once(text.len()).min(bytes);
             let few = lock(&kept.session.counted).bytes < STEP;
-            hold_text(&kept.session.database, at(text), shared, few)?;
+            hold_text(&kept.session.database, text, shared, few)?;
             // From here on its drop lets go of the text.
             kept.text = Some((text.clone(), shared));
         }
@@ -376,7 +415,7 @@ impl Drop for Kept {
     fn drop(&mut self) {
         let _ = self.resize(0);
         if let Some((text, _)) = self.text.take() {
-            let_go_of_text(&self.session.database, at(&text));
+            let_go_of_text(&self.session.database, &text);
         }
     }
 }
@@ -511,6 +550,31 @@ mod tests {
         let _one = account.keep_statement("kept_shared", bytes, true, Some(&texts[0])).unwrap();
         assert_eq!(account.keep_statement("kept_shared", bytes, true, Some(&texts[0])).err(), Some(Full::Session));
         assert_eq!(of("kept_shared"), self::once(4096));
+    }
+
+    /// Catches a long text each session has a copy of, and one kept when no
+    /// session holds it any more.
+    #[test]
+    fn a_long_text_is_shared_while_it_is_held() {
+        let long = "x".repeat(INTERNED + 1);
+        let bytes = statement_bytes(long.len(), 0);
+        let mut pool = Vec::new();
+        for _ in 0..50 {
+            let mut account = Account { most: Some(MOST), ..Default::default() };
+            let text = account.text("kept_long", &long);
+            let kept = account.keep_statement("kept_long", bytes, true, Some(&text)).unwrap();
+            pool.push((account, text, kept));
+        }
+        assert!(pool.iter().all(|(_, text, _)| Arc::ptr_eq(text, &pool[0].1)));
+        assert_eq!(of("kept_long"), once(long.len()));
+        let account = Account { most: Some(MOST), ..Default::default() };
+        assert!(!Arc::ptr_eq(&account.text("kept_long", &"y".repeat(INTERNED + 1)), &pool[0].1));
+        assert!(!Arc::ptr_eq(&account.text("kept_long_other", &long), &pool[0].1), "another database's");
+
+        let (_, text, _) = pool.pop().unwrap();
+        drop(pool);
+        assert_eq!(Arc::strong_count(&text), 1, "nothing else has it");
+        assert_eq!(of("kept_long"), 0);
     }
 
     /// What an ORM's pool keeps: 200 sessions, 100 statements of 4 KB each.
