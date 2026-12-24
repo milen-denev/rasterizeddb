@@ -781,6 +781,14 @@ impl MuxClient {
         self.shared.lock().up
     }
 
+    /// The number of the connection that is open now, another for each one
+    /// this client opens; `None` without one. What a server keeps for a
+    /// connection is gone once the number is not the one it was made under.
+    pub fn connection(&self) -> Option<u64> {
+        let state = self.shared.lock();
+        state.up.then_some(state.epoch)
+    }
+
     /// Sends a request and returns its response.
     ///
     /// Any number of these may be in flight at once, from any number of

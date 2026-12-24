@@ -354,6 +354,9 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
         ("is_superuser", "off"),
         ("session_authorization", role.as_str()),
         ("application_name", get("application_name").as_deref().unwrap_or("")),
+        // A refusal that says "try again" is one of a statement that did not
+        // run: a client may trust `57P03` (docs/gateway.md, Errors).
+        ("rdb.refusals", "exact"),
     ] {
         pg::parameter_status(&mut out, k, v);
     }

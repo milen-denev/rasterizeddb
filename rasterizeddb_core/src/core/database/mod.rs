@@ -7655,13 +7655,20 @@ pub(crate) fn gateway_native_connection(
 }
 
 /// One request of a gateway's native connection, and whether a block is
-/// open after it.
+/// open after it; with `asked`, what changed of what the connection holds
+/// (`pgwire::gateway_report`).
 #[cfg(feature = "sharding")]
-pub(crate) async fn serve_gateway_native(context: NativeContext, connection: StdArc<NativeConnection>, request: Vec<u8>) -> (Vec<u8>, bool) {
+pub(crate) async fn serve_gateway_native(
+    context: NativeContext,
+    connection: StdArc<NativeConnection>,
+    request: Vec<u8>,
+    asked: bool,
+) -> (Vec<u8>, bool, Vec<crate::pgwire::gateway_report::Report>) {
     let principal = connection.principal.clone();
     let answer = serve_native_request(context, principal, connection.clone(), request).await;
     let in_block = connection.in_block();
-    (answer, in_block)
+    let reports = connection.session.get().filter(|_| asked).map(|s| s.reports()).unwrap_or_default();
+    (answer, in_block, reports)
 }
 
 /// [`NativeServer::direct_endpoint`]: opens [`NativeDirect`] connections.

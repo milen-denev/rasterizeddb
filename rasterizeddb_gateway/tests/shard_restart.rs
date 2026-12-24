@@ -62,6 +62,11 @@ struct Cluster {
 
 impl Cluster {
     fn start(name: &str, core: PathBuf) -> Cluster {
+        Cluster::start_with(name, core, &[])
+    }
+
+    /// With `extra` arguments for the gateway.
+    fn start_with(name: &str, core: PathBuf, extra: &[&str]) -> Cluster {
         let dir = std::env::temp_dir().join(format!("rdb-gw-restart-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("data")).unwrap();
@@ -107,6 +112,7 @@ impl Cluster {
             .args(["--shard-cert", &p("gw.pem"), "--shard-key", &p("gw.key")])
             .args(["--shard-down-wait-secs", "60", "--shard-hold", "on"])
             .args(["--api-listen", &c.api.to_string(), "--api-token-file", &p("api.token"), "--config-dir", &p("store")])
+            .args(extra)
             .env_remove("NOTIFY_SOCKET")
             .env_remove("INVOCATION_ID")
             .stdout(Stdio::null())
@@ -138,6 +144,14 @@ impl Cluster {
     fn restart_shard(&mut self) {
         let mut child = self.shard.take().unwrap();
         assert!(Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap().success());
+        child.wait().unwrap();
+        self.start_shard();
+    }
+
+    /// SIGKILL, start again: what ran on it is cut off, not finished.
+    fn crash_shard(&mut self) {
+        let mut child = self.shard.take().unwrap();
+        child.kill().unwrap();
         child.wait().unwrap();
         self.start_shard();
     }
@@ -469,6 +483,7 @@ async fn ask(s: &mut tokio::net::TcpStream, bytes: &[u8], want: &str) -> Vec<Str
         s.read_exact(&mut body).await.unwrap();
         // Notices and settings may come at any time.
         if matches!(head[0], b'N' | b'S') {
+            assert!(!body.starts_with(b"rdb.session"), "between the shard and the gateway alone: {}", String::from_utf8_lossy(&body));
             continue;
         }
         if head[0] == b'D' {
@@ -609,4 +624,155 @@ async fn a_listen_is_in_force_when_it_is_answered() {
         b.simple_query(&format!("NOTIFY jobs, 'm{i}'")).await.unwrap();
     }
     ask(&mut a, &[], &"A".repeat(20)).await;
+}
+
+/// The session is told that what it had is gone, without asking for
+/// anything, and its connection ends.
+async fn told_of_its_loss(s: &mut tokio::net::TcpStream) {
+    use tokio::io::AsyncReadExt;
+    let mut rest = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(20), s.read_to_end(&mut rest)).await;
+    assert!(matches!(read, Ok(Ok(_))), "not ended: {read:?}");
+    let text = String::from_utf8_lossy(&rest);
+    assert!(rest.first() == Some(&b'E') && text.contains("57P01") && text.contains("temporary tables, advisory locks and open cursors are gone"), "{text}");
+}
+
+/// After a restart a session is what it was, or its client is told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_is_what_it_was_or_is_told_after_a_restart() {
+    let Some(core) = core_bin() else {
+        eprintln!("skipped: no rasterizeddb_core binary (set RDB_CORE_BIN)");
+        return;
+    };
+    let mut c = Cluster::start("truth", core);
+    let admin = c.client().await;
+    admin.simple_query("CREATE TABLE restart_t (id BIGINT PRIMARY KEY, who INT)").await.unwrap();
+    // Pooled connections, as a driver keeps them.
+    let mut pooled = Vec::new();
+    for _ in 0..8 {
+        let mut s = raw(&c).await;
+        ask(&mut s, &simple("SELECT 1"), "TDCZ").await;
+        pooled.push(s);
+    }
+    let mut set = raw(&c).await;
+    ask(&mut set, &simple("SELECT set_config('app.org', 'o''neil=7', false)"), "TDCZ").await;
+    ask(&mut set, &simple("BEGIN"), "CZ").await;
+    ask(&mut set, &simple("SET app.unit = 'kept'"), "CZ").await;
+    ask(&mut set, &simple("COMMIT"), "CZ").await;
+    ask(&mut set, &simple("PREPARE q (int) AS SELECT $1 + 1"), "CZ").await;
+    ask(&mut set, &simple("PREPARE gone AS SELECT 1"), "CZ").await;
+    ask(&mut set, &simple("DEALLOCATE gone"), "CZ").await;
+    let mut temp = raw(&c).await;
+    ask(&mut temp, &simple("CREATE TEMP TABLE tt (a INT)"), "CZ").await;
+    let mut lock = raw(&c).await;
+    ask(&mut lock, &simple("SELECT pg_advisory_lock(7)"), "TDCZ").await;
+    let mut cursor = raw(&c).await;
+    ask(&mut cursor, &simple("BEGIN"), "CZ").await;
+    ask(&mut cursor, &simple("DECLARE held CURSOR WITH HOLD FOR SELECT 1"), "CZ").await;
+    ask(&mut cursor, &simple("COMMIT"), "CZ").await;
+    // One that had such a thing and gave it back loses nothing.
+    let mut dropped = raw(&c).await;
+    ask(&mut dropped, &simple("CREATE TEMP TABLE td (a INT)"), "CZ").await;
+    ask(&mut dropped, &simple("DROP TABLE td"), "CZ").await;
+    ask(&mut dropped, &simple("SELECT pg_advisory_lock(8)"), "TDCZ").await;
+    ask(&mut dropped, &simple("SELECT pg_advisory_unlock(8)"), "TDCZ").await;
+
+    tokio::task::block_in_place(|| c.restart_shard());
+
+    for s in [&mut temp, &mut lock, &mut cursor] {
+        told_of_its_loss(s).await;
+    }
+    // What Npgsql sends for the next user of a pooled connection.
+    for (i, s) in pooled.iter_mut().enumerate() {
+        let both = [simple("DISCARD ALL"), simple(&format!("INSERT INTO restart_t (id, who) VALUES ({i}, 1)"))].concat();
+        ask(s, &both, "CZCZ").await;
+    }
+    assert_eq!(count(&admin).await, pooled.len(), "each row once");
+    assert_eq!(ask(&mut set, &simple("SELECT current_setting('app.org')"), "TDCZ").await, ["o'neil=7"]);
+    assert_eq!(ask(&mut set, &simple("SELECT current_setting('app.unit')"), "TDCZ").await, ["kept"]);
+    assert_eq!(ask(&mut set, &simple("EXECUTE q(41)"), "TDCZ").await, ["42"]);
+    ask(&mut set, &simple("EXECUTE gone"), "EZ").await;
+    assert_eq!(ask(&mut dropped, &simple("SELECT 5"), "TDCZ").await, ["5"]);
+    // Nothing of it outlives DISCARD ALL.
+    ask(&mut set, &simple("DISCARD ALL"), "CZ").await;
+    tokio::task::block_in_place(|| c.restart_shard());
+    ask(&mut set, &simple("EXECUTE q(41)"), "EZ").await;
+    assert_eq!(ask(&mut set, &simple("SELECT current_setting('app.org', true) IS NULL OR current_setting('app.org', true) = ''"), "TDCZ").await, ["t"]);
+}
+
+/// A COPY its shard went away under is answered once, and nothing of it is
+/// there; the connection goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_that_lost_its_shard_is_refused_once() {
+    let Some(core) = core_bin() else {
+        eprintln!("skipped: no rasterizeddb_core binary (set RDB_CORE_BIN)");
+        return;
+    };
+    let mut c = Cluster::start("copy", core);
+    let admin = c.client().await;
+    admin.simple_query("CREATE TABLE restart_t (id BIGINT PRIMARY KEY, who INT)").await.unwrap();
+    let mut s = raw(&c).await;
+    ask(&mut s, &simple("COPY restart_t FROM STDIN"), "G").await;
+    ask(&mut s, &msg(b'd', b"1\t1\n"), "").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::task::block_in_place(|| c.crash_shard());
+    ask(&mut s, &[msg(b'd', b"2\t1\n"), msg(b'd', b"3\t1\n"), msg(b'c', &[])].concat(), "EZ").await;
+    assert_eq!(ask(&mut s, &simple("SELECT 6"), "TDCZ").await, ["6"], "in step");
+    assert_eq!(count(&admin).await, 0);
+}
+
+/// `session_state_lost = keep`: the session goes on without what it had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_goes_on_without_its_state_when_told_to() {
+    let Some(core) = core_bin() else {
+        eprintln!("skipped: no rasterizeddb_core binary (set RDB_CORE_BIN)");
+        return;
+    };
+    let mut c = Cluster::start_with("keep", core, &["--session-state-lost", "keep"]);
+    let mut s = raw(&c).await;
+    ask(&mut s, &simple("CREATE TEMP TABLE tt (a INT)"), "CZ").await;
+    tokio::task::block_in_place(|| c.restart_shard());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(ask(&mut s, &simple("SELECT 7"), "TDCZ").await, ["7"]);
+    ask(&mut s, &simple("SELECT * FROM tt"), "EZ").await;
+}
+
+/// The native front end keeps to the same.
+#[cfg(feature = "native")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_native_session_is_what_it_was_or_ends_after_a_restart() {
+    let Some(core) = core_bin() else {
+        eprintln!("skipped: no rasterizeddb_core binary (set RDB_CORE_BIN)");
+        return;
+    };
+    let port = free_port();
+    let listen = format!("127.0.0.1:{port}");
+    let native = ["--auth", "trust", "--native-listen", &listen, "--native-role", "rasterized", "--native-database", "postgres"];
+    let mut c = Cluster::start_with("native", core, &native);
+    wait_port(port, "the native front end");
+    async fn connect(addr: &str) -> rastcp::client::TcpClient {
+        rastcp::client::TcpClientBuilder::new(addr)
+            .trust(rastcp::tls::Trust::AcceptAny)
+            .reconnect_when_idle_closed(false)
+            .timeout(Duration::from_secs(60))
+            .build()
+            .await
+            .expect("a native connection")
+    }
+    async fn run(s: &mut rastcp::client::TcpClient, sql: &str) -> String {
+        let answer = s.send(format!("\x01SIMPLE;{sql}").into_bytes()).await.expect("an answer");
+        assert_ne!(answer.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&answer));
+        String::from_utf8_lossy(&answer).into_owned()
+    }
+    let (mut set, mut temp) = (connect(&listen).await, connect(&listen).await);
+    run(&mut set, "SELECT set_config('app.org', 'org-4711', false)").await;
+    run(&mut temp, "CREATE TEMP TABLE tt (a INT)").await;
+    tokio::task::block_in_place(|| c.restart_shard());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(run(&mut set, "SELECT current_setting('app.org')").await.contains("org-4711"));
+    // Closed when idle; at the latest its next request says why.
+    if let Ok(answer) = temp.send(b"\x01SIMPLE;SELECT * FROM tt".to_vec()).await {
+        let text = String::from_utf8_lossy(&answer);
+        assert!(answer.first() == Some(&3) && text.contains("57P01"), "{text}");
+    }
 }
