@@ -1051,20 +1051,26 @@ impl Lane {
 }
 
 /// Encodes `loading` on every core and adds each table's row groups to it.
-async fn add_groups(loading: Vec<(Target, Loading)>, tx: TxId) -> Result<(), String> {
-    if loading.is_empty() {
-        return Ok(());
-    }
-    let encoded = off_the_reactor(|| run::par_map(loading, |(table, rows)| rows.encode().map(|g| (table, g))));
-    for group in encoded {
-        let (table, group) = group.map_err(|e| e.to_string())?;
-        if let Some(group) = group {
-            crate::core::columnar::store::append(&table, vec![group], tx).await.map_err(|e| e.to_string())?;
-            // (Many small loads make many small groups.)
-            crate::core::columnar::store::reclaim_soon(table);
+/// Its type is hidden: written out it is past the compiler's recursion limit.
+fn add_groups(
+    loading: Vec<(Target, Loading)>,
+    tx: TxId,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>> {
+    Box::pin(async move {
+        if loading.is_empty() {
+            return Ok(());
         }
-    }
-    Ok(())
+        let encoded = off_the_reactor(|| run::par_map(loading, |(table, rows)| rows.encode().map(|g| (table, g))));
+        for group in encoded {
+            let (table, group) = group.map_err(|e| e.to_string())?;
+            if let Some(group) = group {
+                crate::core::columnar::store::append(&table, vec![group], tx).await.map_err(|e| e.to_string())?;
+                // (Many small loads make many small groups.)
+                crate::core::columnar::store::reclaim_soon(table);
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Whether a partition stores its rows as its parent was read to.

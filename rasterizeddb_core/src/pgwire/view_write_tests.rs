@@ -1765,7 +1765,7 @@ async fn explain_names_the_table_under_a_view() {
     let of_update = format!(
         "Update on t;   Subquery Scan on v;     Filter: (k = 5);     {index_use};     Scan on t;       Filter: (a > 2);       {index_use}"
     );
-    let db = db().await;
+    let db = super::feature_round_tests::db().await;
     let mut s = session(&db);
     for sql in [
         "CREATE TABLE t (id INT PRIMARY KEY, a INT)",

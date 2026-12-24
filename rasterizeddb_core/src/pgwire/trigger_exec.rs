@@ -2014,6 +2014,8 @@ async fn run_do_body(database: &Arc<Database>, state: &mut SessionState, block: 
         when: String::new(),
         function: "inline_code_block".to_string(),
         args: Vec::new(),
+        old_table: None,
+        new_table: None,
     };
     let ctx = Context { trigger: &anonymous, event: Event::Insert, row_level: false, timing: Timing::After, fields: &[], function: false, volatile: true, returned: None };
     let mut vars = returned_rows::counters();

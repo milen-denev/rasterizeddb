@@ -153,8 +153,8 @@ pub(crate) async fn holds_a_row(database: &Arc<Database>, table: &str, tx: TxId)
         let _still = holder.compaction_gate.read().await;
         let seen = holder.visibility_now_for(tx);
         let pointers = holder.io_pointers().map_err(said)?.clone();
-        let mut pointers = crate::core::row::row_pointer::RowPointerIterator::new(pointers).await.map_err(said)?;
-        while let Some((_, p)) = pointers.next_row_pointer_with_offset().await.map_err(said)? {
+        let mut pointers = crate::core::row::row_pointer::RowPointerIterator::new(pointers).await.map_err(|e| e.to_string())?;
+        while let Some((_, p)) = pointers.next_row_pointer_with_offset().await.map_err(|e| e.to_string())? {
             if seen.visible(p.deleted, p.xmin, p.xmax) {
                 return Ok(true);
             }
