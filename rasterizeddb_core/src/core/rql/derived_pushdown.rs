@@ -370,7 +370,8 @@ fn quantified(text: &str) -> Option<&str> {
 
 /// The elements of a constant array, `'{1,2}'::int[]` or `ARRAY['a', 'b']`,
 /// as the inside of an `IN` list. A NULL among them equals nothing and is left
-/// out. `None` for elements that are not plainly numbers, uuids or words.
+/// out. `None` for elements that are not plainly numbers, uuids or words, and
+/// for those the array's cast makes others of (`ARRAY[1.6]::int[]` holds 2).
 fn literals_of_an_array(text: &str) -> Option<String> {
     let (value, cast) = match text.rsplit_once("::") {
         Some((value, cast)) if !cast.contains(['\'', '"']) => (value.trim(), Some(cast.trim().strip_suffix("[]")?.trim().to_ascii_lowercase())),
@@ -388,7 +389,12 @@ fn literals_of_an_array(text: &str) -> Option<String> {
     };
     if value.len() > 6 && value.as_bytes()[..5].eq_ignore_ascii_case(b"ARRAY") {
         let inside = value[5..].trim_start().strip_prefix('[')?.strip_suffix(']')?;
-        return (!inside.contains(['[', ']'])).then(|| inside.trim().to_string());
+        let as_cast = |e: &str| {
+            let quoted = e.len() > 1 && e.starts_with('\'') && crate::core::sql_scan::quoted_end(e.as_bytes(), 0, b'\'') == e.len();
+            if whole { is_whole(e) || (quoted && is_whole(&e[1..e.len() - 1])) } else { quoted }
+        };
+        let kept = cast.is_none() || crate::core::sql_scan::split_top_level(inside, b',').into_iter().all(|e| as_cast(e.trim()));
+        return (kept && !inside.contains(['[', ']'])).then(|| inside.trim().to_string());
     }
     let inside = value.strip_prefix("'{")?.strip_suffix("}'")?;
     let mut out = Vec::new();
@@ -891,7 +897,10 @@ fn with_literals(body: &str, column: &str, list: &str, wanted: Option<Kind>, dat
     if wanted.is_some_and(|w| column_kind(body, column, database) != Some(w)) {
         return None;
     }
-    with_condition(body, &[column.to_string()], true, &kind_of, database, &|column| format!("{} IN ({list})", column[0]))
+    // A quoted value has the type of what it is compared with, which over a
+    // set operation is the branches' together and not the one's it goes into.
+    let exact = wanted.is_some() || !list.contains('\'');
+    with_condition(body, &[column.to_string()], exact, &kind_of, database, &|column| format!("{} IN ({list})", column[0]))
 }
 
 /// The kind of the body's output `column`, where a predicate on it may go in
@@ -1321,14 +1330,21 @@ async fn values_of(
         // A relation built for this statement.
         format!("SELECT DISTINCT {name}::text FROM {relation} LIMIT {}", MAX_KEYS + 1)
     } else {
-        // A table, where the statement gives another column of it a value: its
-        // few rows of that value, read once more. (Rows that are locked are
+        // A table, where the statement gives an indexed column of it a value:
+        // its few rows of that value, read once more. (Rows that are locked are
         // read again when they are, and may have another value then.)
         if !crate::core::sql_scan::starts_with_keyword(statement.trim_start(), "SELECT") || find_keyword(statement, "FOR", 0).is_some() {
             return None;
         }
         let from = find_keyword(statement, "FROM", 0)?;
-        let given: Vec<String> = literal_predicates(statement, from, label, false)
+        let predicates = literal_predicates(statement, from, label, false);
+        {
+            let view = database.schema_view(relation.trim_matches('"'))?;
+            if !predicates.iter().any(|(column, _)| leads_an_index(view.schema(), column)) {
+                return None;
+            }
+        }
+        let given: Vec<String> = predicates
             .into_iter()
             .map(|(column, list)| format!("{} IN ({list})", crate::core::rql::collation::ident(&column)))
             .collect();
@@ -1361,6 +1377,16 @@ async fn values_of(
         }
     }
     Some(out)
+}
+
+/// Whether rows are found by a value of `column` without reading them all.
+fn leads_an_index(schema: &crate::core::row::schema::TableSchema, column: &str) -> bool {
+    let Some(field) = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)) else { return false };
+    let leads = |columns: &[String]| columns.first().is_some_and(|c| c.eq_ignore_ascii_case(&field.name));
+    field.is_unique
+        || crate::core::rql::unique_key::primary_key_of(schema).is_some_and(|k| leads(&k.columns))
+        || schema.unique_keys.iter().any(|k| !k.is_deleted && k.predicate.is_none() && leads(&k.columns))
+        || schema.secondary_indexes.iter().any(|i| !i.is_deleted && i.columns.first().is_some_and(|c| u64::from(*c) == field.write_order))
 }
 
 /// The parenthesis around `at` that is open at `text`'s own level, where no
@@ -1654,6 +1680,10 @@ async fn with_keys(
         }
         let current = out.as_deref().unwrap_or(body);
         let Some(kind) = column_kind(current, &column, database) else { continue };
+        // (As in `with_literals`.)
+        if is_a_set_operation(current) && sources.iter().any(|s| matches!(s, Source::Literals(l) if l.contains('\''))) {
+            continue;
+        }
         let items = items.get_or_insert_with(|| {
             let from_end = find_keyword(statement, "WHERE", end)
                 .into_iter()
@@ -1933,6 +1963,10 @@ mod tests {
             ("'{1,NULL,-2}'::oid[]", Some("1, -2")),
             ("'{a,b_c}'", Some("'a', 'b_c'")),
             ("ARRAY['a', 'b']::text[]", Some("'a', 'b'")),
+            ("ARRAY['1', -2]::int[]", Some("'1', -2")),
+            ("ARRAY[1.5, 2]", Some("1.5, 2")),
+            ("ARRAY[1.6, 9]::int[]", None),
+            ("ARRAY[1, 9]::text[]", None),
             ("'{}'::int[]", None),
             ("'{\"a b\"}'", None),
             ("'{{1},{2}}'::int[]", None),

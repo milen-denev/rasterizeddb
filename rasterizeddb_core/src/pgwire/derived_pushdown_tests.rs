@@ -409,6 +409,9 @@ async fn conditions_are_asked_while_the_table_is_built() {
         ("cq3", "conditions", "WHERE cq3.id < 3 AND cq3.n = 1", true),
         ("cq4", "where", "WHERE cq4.id = ANY ('{1,2}'::int[])", true),
         ("cq5", "keys", "JOIN dp_products q ON q.id = cq5.product_id AND q.grp > 0 WHERE q.id = 8 OR q.id = 9", false),
+        // By rows of another table that an index finds, not by a scan of it.
+        ("cq10", "keys", "JOIN dp_products q ON q.ref = cq10.product_id WHERE q.id = 8", true),
+        ("cq11", "keys", "JOIN dp_products q ON q.ref = cq11.product_id WHERE q.grp = 3", false),
         ("cq6", "conditions", "WHERE cq6.n = 1", false),
         ("cq7", "conditions", "WHERE cq7.color IS NULL", false),
     ] {

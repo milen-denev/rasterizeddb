@@ -107,6 +107,9 @@ const CONDITIONS_GO_INTO_A_DERIVED_TABLE_SETUP: &[&str] = &[
 const CONDITIONS_GO_INTO_A_DERIVED_TABLE: &[Answer] = &[
     ("SELECT x.id, x.c FROM (SELECT id, g, (SELECT count(*) FROM pw WHERE pw.k = pd.id) AS c FROM pd) x WHERE x.id = ANY ('{3,5}'::int[]) ORDER BY 1", "3|1 / 5|0"),
     ("SELECT x.id FROM (SELECT id, g, d FROM pd) x WHERE x.d >= '2026-02-26' OR x.id < 3 ORDER BY 1", "1 / 2 / 56 / 57 / 58 / 59 / 60"),
+    ("SELECT x.id FROM (SELECT id, g FROM pd) x WHERE x.id = ANY (ARRAY[1.6, 9]::int[]) ORDER BY 1", "2 / 9"),
+    ("SELECT x.a FROM (SELECT id AS a FROM pd UNION SELECT 1.5) x WHERE x.a = '1.5'", "1.5"),
+    ("SELECT x.a FROM (SELECT id AS a FROM pd UNION SELECT 1.5) x WHERE x.a = 1.5", "1.5"),
     ("SELECT count(*) FROM (SELECT id, g, d FROM pd) x WHERE NOT (x.g = 1 OR x.id > 10)", "8"),
     ("SELECT x.id FROM (SELECT * FROM pd) x WHERE x.s LIKE 's1%' AND x.id BETWEEN 10 AND 12 ORDER BY 1", "10 / 11 / 12"),
     ("SELECT x.id FROM (SELECT id, n FROM pd) x WHERE x.n > 87.5 ORDER BY 1", "59 / 60"),
