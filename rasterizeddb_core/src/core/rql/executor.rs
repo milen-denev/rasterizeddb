@@ -6739,6 +6739,8 @@ async fn check_foreign_keys_for_update(
     tx: TxId,
 ) -> Result<KeysAfterWrite, String> {
     let mut after = KeysAfterWrite::default();
+    // The rows the statement changes, read when a key's old value is asked.
+    let mut matched: Option<Vec<crate::core::row::row::Row>> = None;
     // Composite keys whose columns the statement assigns: checked on the
     // rows it writes, each row's new tuple whole (an unassigned column keeps
     // its value, which only the row knows). With the constant assignments to
@@ -6763,6 +6765,45 @@ async fn check_foreign_keys_for_update(
             if visibility.is_none() {
                 return Err("an assignment to a composite foreign key's column needs a statement snapshot".to_string());
             }
+            // Which of its tuples an expression only wrote again, asked before
+            // the write: after it the old value is gone. (One that answers
+            // anew each time is not asked twice.)
+            let mut kept = std::collections::HashSet::new();
+            let rewritten: Vec<u32> = plan
+                .expressions
+                .iter()
+                .filter(|(w, e)| orders.contains(w) && !matches!(e, crate::core::rql::expr::Expr::Column(of) if of.write_order as u32 == *w))
+                .map(|(w, _)| *w)
+                .collect();
+            let volatile = assignments
+                .iter()
+                .any(|(column, text)| fk.has_column(column) && crate::core::rql::generated::is_volatile(text));
+            if !rewritten.is_empty()
+                && !volatile
+                && let Some(visibility) = visibility
+            {
+                if matched.is_none() {
+                    matched = Some(rows_to_change(target, plan, visibility, tx).await?);
+                }
+                let mut given = std::collections::HashSet::new();
+                for row in matched.iter().flatten() {
+                    let mut tuple = Vec::with_capacity(fk.columns.len());
+                    let mut same = true;
+                    for column in &fk.columns {
+                        let (was, is) = key_before_and_after(plan, schema, row, column)?;
+                        same &= was == is;
+                        tuple.push(is.unwrap_or_else(|| "NULL".to_string()));
+                    }
+                    if same {
+                        kept.insert(tuple);
+                    } else {
+                        given.insert(tuple);
+                    }
+                }
+                kept.retain(|tuple| !given.contains(tuple));
+            }
+            after.rewritten.extend(rewritten);
+            after.kept.push(kept);
             after.composite.push(fk.clone());
             // An expression's column (and its NULL companion) holds a
             // placeholder in the plan's payloads until the write computes
@@ -6800,12 +6841,50 @@ async fn check_foreign_keys_for_update(
             })
     };
 
+    let keys = &target.schema().foreign_keys;
     let constants: Vec<(String, String)> = assignments
         .iter()
-        .filter(|(column, _)| expression_of(column).is_none())
+        .filter(|(column, _)| keys.iter().any(|fk| fk.has_column(column)) && expression_of(column).is_none())
         .cloned()
         .collect();
-    check_foreign_keys(database, table_name, &constants, tx).await?;
+    let mark = deferred_mark();
+    // A key checked at COMMIT is noted only when a row's value changes.
+    let at_commit = keys.iter().any(|fk| {
+        constants.iter().any(|(column, _)| fk.has_column(column))
+            && crate::core::rql::deferred_constraints::waits(database, tx, fk)
+    });
+    let asked = if constants.is_empty() {
+        Ok(())
+    } else if at_commit {
+        Err(String::new())
+    } else {
+        check_foreign_keys(database, table_name, &constants, tx).await
+    };
+    if asked.is_err() || deferred_mark() != mark {
+        // No parent has the key. As PostgreSQL, only a row whose key changes
+        // is held to that: one that is written with the key it has, or none
+        // at all, may go on.
+        take_back_deferred(mark);
+        let Some(visibility) = visibility else {
+            return Ok(KeysAfterWrite { needs_the_rows: true, ..KeysAfterWrite::default() });
+        };
+        if matched.is_none() {
+            matched = Some(rows_to_change(target, plan, visibility, tx).await?);
+        }
+        let mut changed: Vec<(String, String)> = Vec::new();
+        for (column, value) in &constants {
+            for row in matched.iter().flatten() {
+                let (was, is) = key_before_and_after(plan, schema, row, column)?;
+                if was != is {
+                    changed.push((column.clone(), value.clone()));
+                    break;
+                }
+            }
+        }
+        if !changed.is_empty() {
+            check_foreign_keys(database, table_name, &changed, tx).await?;
+        }
+    }
 
     let mut by_expression: Vec<_> = target
         .schema()
@@ -6841,17 +6920,10 @@ async fn check_foreign_keys_for_update(
     if by_expression.is_empty() {
         return Ok(after);
     }
-    let full = crate::core::row::table::Table::<crate::core::storage_providers::backend::DbStorageProvider>::build_full_row_fetch(schema);
-    let rows = relation_rows_as_of(
-        target,
-        &plan.where_clause,
-        &schema.to_vec(),
-        plan.query_row_fetch.clone(),
-        full,
-        visibility,
-        tx,
-    )
-    .await?;
+    let rows = match matched {
+        Some(rows) => rows,
+        None => rows_to_change(target, plan, visibility, tx).await?,
+    };
     for (column, field, expr) in by_expression {
         let mut seen = std::collections::HashSet::new();
         for row in &rows {
@@ -6869,12 +6941,58 @@ async fn check_foreign_keys_for_update(
                     }
                 }
             };
+            // The key it has already: its parent may be gone.
+            if !seen.contains(&literal) && key_before_and_after(plan, schema, row, &column)?.0.as_ref() == Some(&literal) {
+                continue;
+            }
             if seen.insert(literal.clone()) {
                 check_foreign_keys(database, table_name, &[(column.clone(), literal)], tx).await?;
             }
         }
     }
     Ok(after)
+}
+
+/// The rows the `UPDATE` `plan` of `target` changes under `visibility`, as
+/// they are before it.
+async fn rows_to_change(
+    target: &crate::core::database::Relation,
+    plan: &crate::core::rql::lexer_ur::UpdateRow,
+    visibility: &crate::core::mvcc::Visibility,
+    tx: TxId,
+) -> Result<Vec<crate::core::row::row::Row>, String> {
+    let schema = &target.schema().fields;
+    let full = crate::core::row::table::Table::<crate::core::storage_providers::backend::DbStorageProvider>::build_full_row_fetch(schema);
+    relation_rows_as_of(target, &plan.where_clause, &schema.to_vec(), plan.query_row_fetch.clone(), full, visibility, tx).await
+}
+
+/// The value of `column` in `row` and the one the `UPDATE` `plan` gives it,
+/// as literals; `None` for NULL.
+fn key_before_and_after(
+    plan: &crate::core::rql::lexer_ur::UpdateRow,
+    schema: &[crate::core::row::schema::SchemaField],
+    row: &crate::core::row::row::Row,
+    column: &str,
+) -> Result<(Option<String>, Option<String>), String> {
+    let missing = || format!("column \"{column}\" is missing from a row read for its foreign key");
+    let field = schema.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)).ok_or_else(missing)?;
+    let flag = crate::core::rql::nullable::flag_field(&field.name, schema);
+    let cell = |write_order: u64| row.columns.iter().find(|c| u64::from(c.schema_id) == write_order);
+    let old = cell(field.write_order).ok_or_else(missing)?;
+    let was_null = old.column_type == crate::core::db_type::DbType::NULL
+        || flag
+            .and_then(|f| cell(f.write_order))
+            .is_some_and(|c| crate::core::rql::nullable::flag_is_set(c.data.into_slice()));
+    let was = if was_null { None } else { Some(key_literal(field, old.data.into_slice())?) };
+    let assigned = |f: &crate::core::row::schema::SchemaField| {
+        let of = f.write_order as u32;
+        plan.updates.iter().any(|u| u.write_order == of) || plan.expressions.iter().any(|(w, _)| *w == of)
+    };
+    if !assigned(field) && !flag.is_some_and(assigned) {
+        return Ok((was.clone(), was));
+    }
+    let is = updated_key_literal(plan, schema, row, field, flag, old.data.into_slice())?;
+    Ok((was, is))
 }
 
 /// What an `UPDATE`'s foreign keys check once its rows are written
@@ -6887,6 +7005,16 @@ pub(crate) struct KeysAfterWrite {
     composite: Vec<crate::core::rql::foreign_key::ForeignKey>,
     /// The constant assignments to those keys' columns and NULL companions.
     constants: Vec<crate::core::row::row::ColumnWritePayload>,
+    /// The columns of those keys that get an expression's value, but for one
+    /// that is the column itself: what they held is not in a written row.
+    rewritten: Vec<u32>,
+    /// Of each of those keys the tuples only rows that had them already are
+    /// given, where an expression computes one of its columns.
+    kept: Vec<std::collections::HashSet<Vec<String>>>,
+    /// A constant has no parent row, and there was no snapshot to ask under
+    /// whether a row's key changes to it: to be asked again with one, which
+    /// the write then uses too. Nothing else is set.
+    needs_the_rows: bool,
 }
 
 impl KeysAfterWrite {
@@ -6910,7 +7038,7 @@ async fn check_written_foreign_keys(
     tx: TxId,
 ) -> Result<(), String> {
     if !after.composite.is_empty() {
-        fk_composite::check_written_rows(database, table_name, &after.composite, &after.constants, written, tx).await?;
+        fk_composite::check_written_rows(database, table_name, after, written, tx).await?;
     }
     for field in &after.columns {
         let mut seen = std::collections::HashSet::new();
@@ -33959,10 +34087,11 @@ async fn execute_with_need_inner(
             // The key columns whose check waits for the write: see
             // `check_foreign_keys_for_update`.
             let mut keys_after_write = KeysAfterWrite::default();
+            let mut read_for_a_constant = None;
             if let Some(assignments) =
                 crate::core::rql::lexer_ur::assignments_of_update(&query_sql(&query))
             {
-                match check_foreign_keys_for_update(
+                let mut asked = check_foreign_keys_for_update(
                     &database,
                     &target,
                     &table_name,
@@ -33971,8 +34100,25 @@ async fn execute_with_need_inner(
                     foreign_key_visibility,
                     tx,
                 )
-                .await
-                {
+                .await;
+                if matches!(&asked, Ok(keys) if keys.needs_the_rows) {
+                    let now = statement_visibility
+                        .clone()
+                        .or_else(|| statement_snapshot_for(depth, || table.statement_visibility(tx)))
+                        .unwrap_or_else(|| table.visibility_for(tx));
+                    asked = Box::pin(check_foreign_keys_for_update(
+                        &database,
+                        &target,
+                        &table_name,
+                        &update_plan,
+                        &assignments,
+                        Some(&now),
+                        tx,
+                    ))
+                    .await;
+                    read_for_a_constant = Some(now);
+                }
+                match asked {
                     Ok(columns) => keys_after_write = columns,
                     Err(e) => {
                         error!("{}", e);
@@ -34057,6 +34203,7 @@ async fn execute_with_need_inner(
             // may be logged ahead of the write's sync (`mvcc::commit_ahead`).
             let _ahead = (depth == 0
                 && !foreign_keys_read
+                && read_for_a_constant.is_none()
                 && !returning_wanted
                 && keys_after_write.is_empty()
                 && key_changes.is_none())
@@ -34071,7 +34218,7 @@ async fn execute_with_need_inner(
                     &update_plan.expressions,
                     None,
                     tx,
-                    statement_visibility,
+                    read_for_a_constant.or(statement_visibility),
                     (returning_wanted || !keys_after_write.is_empty()).then_some(&mut before),
                 ),
             )
@@ -35164,9 +35311,8 @@ async fn partitioned_update_foreign_keys(
 > {
     let schema = &pt.shell().schema;
     let foreign_keys_read = update_needs_statement_snapshot(database, schema, table_name, plan);
-    let statement_visibility = statement_snapshot_for(depth, || pt.statement_visibility(tx))
+    let mut statement_visibility = statement_snapshot_for(depth, || pt.statement_visibility(tx))
         .or_else(|| foreign_keys_read.then(|| pt.visibility_for(tx)));
-    let foreign_key_visibility = statement_visibility.as_ref().filter(|_| foreign_keys_read);
     let target = crate::core::database::Relation::Partitioned(pt.clone());
     let mut keys_after_write = KeysAfterWrite::default();
     if let Some(assignments) = crate::core::rql::lexer_ur::assignments_of_update(sql) {
@@ -35176,11 +35322,18 @@ async fn partitioned_update_foreign_keys(
             table_name,
             plan,
             &assignments,
-            foreign_key_visibility,
+            statement_visibility.as_ref().filter(|_| foreign_keys_read),
             tx,
         )
         .await?;
+        if keys_after_write.needs_the_rows {
+            let now = statement_visibility.take().unwrap_or_else(|| pt.visibility_for(tx));
+            let asked = check_foreign_keys_for_update(database, &target, table_name, plan, &assignments, Some(&now), tx);
+            keys_after_write = Box::pin(asked).await?;
+            statement_visibility = Some(now);
+        }
     }
+    let foreign_key_visibility = statement_visibility.as_ref().filter(|_| foreign_keys_read);
     let key_changes = match foreign_key_visibility {
         None => None,
         Some(visibility) => keys_about_to_change(database, &target, table_name, plan, visibility, tx).await?,

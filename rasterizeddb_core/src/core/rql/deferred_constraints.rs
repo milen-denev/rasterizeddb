@@ -104,6 +104,13 @@ fn is_deferred(block: &Block, fk: &ForeignKey) -> bool {
     block.all.unwrap_or(fk.deferral.initially_deferred())
 }
 
+/// Whether a check of `fk` made now in `tx` would wait for COMMIT.
+pub fn waits(database: &Database, tx: TxId, fk: &ForeignKey) -> bool {
+    enabled()
+        && fk.deferral.deferrable()
+        && BLOCKS.lock().get(&key(database, tx)).is_some_and(|block| is_deferred(block, fk))
+}
+
 /// A check of `fk` (declared on `table`, the child) would refuse a write of
 /// `tx`. `true` when the key is deferred in an open block: the check is
 /// skipped, and the key is validated at COMMIT. `false` otherwise: the caller

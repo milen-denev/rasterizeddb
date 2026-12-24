@@ -207,3 +207,86 @@ async fn a_foreign_key_onto_a_partitioned_table_looks_in_every_partition() {
         assert_eq!(code_or_rows(&db, &mut s, sql).await, answer, "{sql}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_without_a_parent_may_be_written_with_the_key_it_has() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE p (id int PRIMARY KEY)").await;
+    ok(&db, &mut s, "CREATE TABLE p2 (a int, b int, PRIMARY KEY (a, b))").await;
+    ok(&db, &mut s, "INSERT INTO p VALUES (1)").await;
+    ok(&db, &mut s, "INSERT INTO p2 VALUES (1, 1), (1, 2)").await;
+    for stored in STORED {
+        ok(&db, &mut s, &format!("CREATE TABLE c (id int PRIMARY KEY, pid int, a int, b int, v text){stored}")).await;
+        ok(&db, &mut s, "INSERT INTO c VALUES (1, 9, 9, 9, 'orphan'), (2, 1, 1, 1, 'child'), (3, NULL, NULL, 5, 'none')").await;
+        ok(&db, &mut s, "ALTER TABLE c ADD CONSTRAINT c_p FOREIGN KEY (pid) REFERENCES p NOT VALID").await;
+        ok(&db, &mut s, "ALTER TABLE c ADD CONSTRAINT c_p2 FOREIGN KEY (a, b) REFERENCES p2 NOT VALID").await;
+        for (sql, answer) in [
+            ("UPDATE c SET pid = pid", ""),
+            ("UPDATE c SET pid = 9 WHERE id = 1", ""),
+            ("UPDATE c SET pid = 9", "23503"),
+            ("UPDATE c SET pid = 8 WHERE id = 1", "23503"),
+            ("UPDATE c SET pid = pid + 0", ""),
+            ("UPDATE c SET pid = pid + 1 WHERE id = 1", "23503"),
+            // No row, no key to look for.
+            ("UPDATE c SET pid = 77 WHERE id = 100", ""),
+            ("UPDATE c SET a = a, b = b", ""),
+            ("UPDATE c SET a = 9 WHERE id = 1", ""),
+            ("UPDATE c SET a = 9, b = 9 WHERE id = 1", ""),
+            ("UPDATE c SET a = 9, b = 9 WHERE id < 3", "23503"),
+            ("UPDATE c SET a = a + 0, b = 9 WHERE id = 1", ""),
+            ("UPDATE c SET b = b + 1 WHERE id = 2", ""),
+            ("UPDATE c SET b = b + 1 WHERE id = 2", "23503"),
+            ("UPDATE c SET b = 8 WHERE id = 1", "23503"),
+            ("UPDATE c SET pid = NULL WHERE id = 2", ""),
+            ("UPDATE c SET pid = 9 WHERE id IN (1, 2)", "23503"),
+            ("UPDATE c SET pid = o.pid FROM (SELECT 1 AS id, 9 AS pid) o WHERE o.id = c.id", ""),
+            ("UPDATE c SET pid = o.pid FROM (SELECT 1 AS id, 7 AS pid) o WHERE o.id = c.id", "23503"),
+            ("UPDATE c SET pid = (SELECT 9) WHERE id = 1", ""),
+            ("INSERT INTO c VALUES (1, 9, 1, 1, 'n') ON CONFLICT (id) DO UPDATE SET pid = EXCLUDED.pid", ""),
+            ("INSERT INTO c VALUES (1, 8, 1, 1, 'n') ON CONFLICT (id) DO UPDATE SET pid = EXCLUDED.pid", "23503"),
+            ("UPDATE c SET pid = 9, v = 'same' WHERE id = 1 RETURNING id, v", "1|same"),
+            ("SELECT id, pid, a, b, v FROM c ORDER BY id", "1|9|9|9|same;2|NULL|1|2|child;3|NULL|NULL|5|none"),
+            ("DROP TABLE c", ""),
+        ] {
+            assert_eq!(code_or_rows(&db, &mut s, sql).await, answer, "{sql}{stored}");
+        }
+    }
+    for sql in [
+        "CREATE TABLE sr (id int PRIMARY KEY, up int, v text)",
+        "INSERT INTO sr VALUES (1, 5, 'a'), (2, 1, 'b')",
+        "ALTER TABLE sr ADD CONSTRAINT sr_up FOREIGN KEY (up) REFERENCES sr NOT VALID",
+        "CREATE TABLE dg (id int PRIMARY KEY, pid int, a int, b int)",
+        "INSERT INTO dg VALUES (1, 9, 9, 9)",
+        "ALTER TABLE dg ADD CONSTRAINT dg_p FOREIGN KEY (pid) REFERENCES p DEFERRABLE INITIALLY DEFERRED NOT VALID",
+        "ALTER TABLE dg ADD CONSTRAINT dg_p2 FOREIGN KEY (a, b) REFERENCES p2 DEFERRABLE INITIALLY DEFERRED NOT VALID",
+        "CREATE TABLE cp (id int, k int, pid int) PARTITION BY RANGE (k)",
+        "CREATE TABLE cp1 PARTITION OF cp FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE cp2 PARTITION OF cp FOR VALUES FROM (10) TO (20)",
+        "INSERT INTO cp VALUES (1, 1, 9), (2, 11, 9), (3, 12, NULL)",
+        "ALTER TABLE cp ADD CONSTRAINT cp_p FOREIGN KEY (pid) REFERENCES p NOT VALID",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, answer) in [
+        ("UPDATE sr SET up = up", ""),
+        ("UPDATE sr SET up = 5 WHERE id = 1", ""),
+        ("UPDATE sr SET up = 6 WHERE id = 1", "23503"),
+        ("UPDATE sr SET up = 5 WHERE id = 2", "23503"),
+        ("UPDATE dg SET pid = 9, a = 9, b = b", ""),
+        ("UPDATE dg SET pid = 8", "23503"),
+        ("BEGIN", ""),
+        ("UPDATE dg SET pid = 9, a = 9, b = b", ""),
+        ("COMMIT", ""),
+        ("BEGIN", ""),
+        ("UPDATE dg SET pid = 8", ""),
+        ("COMMIT", "23503"),
+        ("UPDATE cp SET pid = 9 WHERE id < 3", ""),
+        ("UPDATE cp SET pid = pid", ""),
+        ("UPDATE cp SET pid = 9", "23503"),
+        ("UPDATE cp1 SET pid = 9", ""),
+        ("SELECT id, k, pid FROM cp ORDER BY id", "1|1|9;2|11|9;3|12|NULL"),
+    ] {
+        assert_eq!(code_or_rows(&db, &mut s, sql).await, answer, "{sql}");
+    }
+}
