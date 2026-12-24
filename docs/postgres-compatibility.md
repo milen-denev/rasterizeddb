@@ -814,8 +814,9 @@ or function that returns rows.
   written.
 
 Refused (0A000) where PostgreSQL does it: in a `WITH`, or beside another write
-of the same statement, a write through a view with a check option, with
-triggers, or to a table with row-level security; `WHERE CURRENT OF` on a view;
+of the same statement, a write that a view's triggers do, and one through a view
+with a check option or to a table with row-level security when the statement
+writes a partitioned table; `WHERE CURRENT OF` on a view;
 `RETURNING WITH (OLD AS …)`; the view's row named whole (`RETURNING v`); and a
 `MERGE` into a view when a trigger or a policy of the table leaves a row
 unwritten. A violated check option is told without the row's values. In an

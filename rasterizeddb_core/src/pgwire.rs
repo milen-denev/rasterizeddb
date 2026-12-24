@@ -6474,7 +6474,7 @@ async fn hold_locks(
         let text = temp_tables::rewrite(&state.temp_tables, &text).unwrap_or(text);
         // A partitioned parent holds no rows to lock.
         let of_parent = lock_set::relation_references(&text).first().is_some_and(|r| database.declared_partitions.contains(&r.name));
-        let held = match Box::pin(held_to_policies(database, state, &text, &[], None, !of_parent, tx, source)).await? {
+        let held = match Box::pin(held_to_policies(database, state, &text, &[], &[], !of_parent, tx, source)).await? {
             Ok(applied) => applied.text,
             Err(e) => return Ok(Err(e)),
         };
@@ -6508,7 +6508,7 @@ async fn held_to_policies(
     state: &mut SessionState,
     stmt: &str,
     locked: &[(String, String)],
-    writer: Option<&crate::core::rql::policies::Writer>,
+    writers: &[crate::core::rql::policies::Writer],
     expand: bool,
     tx: &mut OwnedStatementTx<'_>,
     source: &mut Option<crate::core::mvcc::Visibility>,
@@ -6518,7 +6518,7 @@ async fn held_to_policies(
     // A superuser's statement comes here for the views it reads, which their
     // owners' policies hold.
     let actor = policies::Actor { role: &role, superuser: !policy_paths::held_role(state) };
-    let context = match policies::written_context(database, stmt, &actor, writer, state.current_tx()).await {
+    let context = match policies::written_context(database, stmt, &actor, writers, state.current_tx()).await {
         Ok(Some(mut context)) => {
             context.locks_read = state.locks_read;
             context
@@ -15330,7 +15330,7 @@ where
         })
         && !crate::core::rql::lock_set::relation_references(stmt).iter().any(|r| r.is_written())
     {
-        match Box::pin(held_to_policies(database, state, stmt, &locked, None, false, &mut owned_tx, &mut source)).await? {
+        match Box::pin(held_to_policies(database, state, stmt, &locked, &[], false, &mut owned_tx, &mut source)).await? {
             Ok(applied) => {
                 held_already = true;
                 match applied.text {
@@ -15443,7 +15443,7 @@ where
     let mut rls_checks: Vec<crate::core::rql::policies::RowChecks> = Vec::new();
     let mut policy_names = std::collections::HashSet::new();
     let mut policy_reads = std::collections::HashSet::new();
-    let writer = through.as_ref().and_then(|t| t.writer.as_ref());
+    let writers = through.as_ref().map(|t| t.writers()).unwrap_or_default();
     let mut of_no_partition = false;
     let stmt = if !held_already && (role_scoped || through.is_some() || crate::core::rql::view_marks::may_be_in(stmt)) {
         // A write still naming a partitioned parent reaches no partition: it
@@ -15454,7 +15454,7 @@ where
                 .iter()
                 .find(|r| r.is_written())
                 .is_some_and(|r| database.declared_partitions.contains(&r.name));
-        match Box::pin(held_to_policies(database, state, stmt, &locked, writer, !of_no_partition && !reads_later, &mut owned_tx, &mut source)).await? {
+        match Box::pin(held_to_policies(database, state, stmt, &locked, &writers, !of_no_partition && !reads_later, &mut owned_tx, &mut source)).await? {
             Ok(applied) => {
                 if !of_no_partition {
                     rls_checks = applied.checks;
@@ -15476,7 +15476,9 @@ where
         stmt
     };
     if let Some(through) = through.as_ref().filter(|_| !of_no_partition) {
-        view_writes::with_checks(database, through, stmt, &mut rls_checks);
+        if let Err((code, message)) = view_writes::with_checks(database, through, stmt, &mut rls_checks) {
+            return fail_statement(state, stream, code, &message).await;
+        }
     }
     if !rls_checks.is_empty() {
         let hidden = take_temporaries(state, &policy_names);

@@ -121,10 +121,57 @@ fn qualifier_key(qualifier: &str) -> String {
     }
 }
 
+/// A write, for whether its rows have to be read apart.
+pub(crate) struct Asking<'a> {
+    pub table: &'a str,
+    /// What it reads: its table and what is joined to it.
+    pub from: &'a str,
+    pub joined: bool,
+    /// Its `SET` list, or nothing.
+    pub set: &'a str,
+    /// Its whole condition, and what the client wrote of it.
+    pub condition: &'a str,
+    pub client: &'a str,
+    /// Whether it may read the items of a `WITH`.
+    pub beside_items: bool,
+}
+
+/// Whether something the client wrote may be asked of a row before what holds
+/// it is: a subquery that is joined first, or a condition that a join or the
+/// row groups of a columnar table take before one that has a subquery.
+pub(crate) fn asked_too_soon(database: &Database, write: &Asking<'_>) -> bool {
+    let holds = |text: &str| crate::core::sql_scan::contains_ignore_ascii_case(text, b"SELECT");
+    // (The columns of an item are not known here.)
+    if write.beside_items && (holds(write.set) || holds(write.condition)) {
+        return true;
+    }
+    let columnar = || database.schema_view(write.table).is_some_and(|view| view.schema().special.is_columnar());
+    if !compares_only(write.client) && (write.joined || columnar()) {
+        return true;
+    }
+    worked_out_ahead(database, write.from, write.set, write.condition)
+}
+
+/// Whether `condition` does no more than compare columns and values, which
+/// fails for no row.
+fn compares_only(condition: &str) -> bool {
+    let toks = tokens_spanned(condition).0;
+    let works = |t: &Tok<'_>| {
+        ["SELECT", "CASE", "CAST", "LIKE", "ILIKE", "SIMILAR", "ESCAPE", "COLLATE", "AT", "ANY", "ALL", "SOME", "ARRAY", "ROW"]
+            .iter()
+            .any(|word| is_kw(t, word))
+    };
+    toks.iter().enumerate().all(|(i, t)| match t {
+        Tok::Punct('(') => i == 0 || toks[i - 1] == Tok::Punct('(') || ["AND", "OR", "NOT", "IN"].iter().any(|word| is_kw(&toks[i - 1], word)),
+        Tok::Punct(c) => matches!(c, ')' | '=' | '<' | '>' | '.' | ',' | ';'),
+        t => !works(t),
+    })
+}
+
 /// Whether a part of what a write asks or computes is worked out as a join
 /// beside its table, ahead of its `WHERE`: `from` is what it reads, `values`
 /// what it sets and `condition` its whole `WHERE`.
-pub(crate) fn worked_out_ahead(database: &Database, from: &str, set: &str, condition: &str) -> bool {
+fn worked_out_ahead(database: &Database, from: &str, set: &str, condition: &str) -> bool {
     let holds = |text: &str| crate::core::sql_scan::contains_ignore_ascii_case(text, b"SELECT");
     if !holds(set) && !holds(condition) {
         return false;
@@ -190,6 +237,16 @@ mod tests {
         assert_eq!(of("(x.id >= 3) AND v = 1 AND (id <> 5 AND f(id) = 2)", "x"), "(SELECT * FROM \"t\" WHERE \"id\" >= 3 AND \"id\" <> 5 AND (team = 'a')) AS x");
         for other in ["id = 3 OR v = 1", "y.id = 3", "NOT id = 3", "id = '3'", "id = 3 + v", "id = v", "id::text = 3", "id = 3.5"] {
             assert_eq!(of(other, "t"), "(SELECT * FROM \"t\" WHERE (team = 'a')) AS t", "{other}");
+        }
+    }
+
+    #[test]
+    fn what_only_compares_is_told_from_what_works_a_value_out() {
+        for plain in ["", "id = 3", "k = t.id AND (a <> 'x' OR NOT (b IS NULL))", "id IN (1, 2) AND a >= 2.5"] {
+            assert!(compares_only(plain), "{plain}");
+        }
+        for other in ["10 / v > 0", "f(v) = 1", "note::int = 1", "a LIKE b", "id IN (SELECT 1)", "a || b = 'x'", "CASE WHEN a THEN b END", "a = -b"] {
+            assert!(!compares_only(other), "{other}");
         }
     }
 

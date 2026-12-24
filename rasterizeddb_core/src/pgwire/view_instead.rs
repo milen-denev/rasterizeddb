@@ -518,7 +518,7 @@ async fn write_rows(
         };
         count += 1;
         if let Some(new) = &made {
-            for held in write.through.iter().flat_map(|t| &t.checks) {
+            for held in write.through.iter().flat_map(|t| t.checks()) {
                 match Box::pin(row_passes(database, state, &held.label, &fields, new, &held.condition, None, false)).await? {
                     Ok(true) => {}
                     Ok(false) => {

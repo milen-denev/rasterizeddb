@@ -1110,6 +1110,152 @@ async fn copy_into_a_view_needs_its_trigger() {
     assert_eq!(said(&db, &mut s, "SELECT count(*) FROM t").await, "0; SELECT 1");
 }
 
+/// Each write of a statement is held to its own view and its own owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writes_of_a_with_are_held_to_their_views() {
+    check(
+        &[
+            "CREATE ROLE own LOGIN PASSWORD 'pw'",
+            "CREATE ROLE wr LOGIN PASSWORD 'pw'",
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT)",
+            "INSERT INTO t VALUES (1, 10), (2, 0), (3, 30)",
+            "CREATE VIEW c AS SELECT id, a FROM t WHERE a < 50 WITH CHECK OPTION",
+            "CREATE VIEW b WITH (security_barrier = true) AS SELECT id, a FROM t WHERE id <> 2",
+            "CREATE VIEW f AS SELECT id, a FROM t WHERE a > 5",
+            "CREATE TABLE r (id INT PRIMARY KEY, a INT, who TEXT DEFAULT 'own')",
+            "INSERT INTO r VALUES (1, 1, 'own'), (2, 2, 'wr'), (3, 3, 'own')",
+            "CREATE TABLE log (id INT, what TEXT)",
+            "ALTER TABLE r OWNER TO own",
+            "ALTER TABLE r ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE r FORCE ROW LEVEL SECURITY",
+            "CREATE POLICY p ON r TO own USING (who = 'own')",
+            "CREATE POLICY q ON r TO wr USING (who = 'wr')",
+            "CREATE VIEW ro AS SELECT id, a FROM r",
+            "ALTER VIEW ro OWNER TO own",
+            "CREATE VIEW ri WITH (security_invoker = true) AS SELECT id, a, who FROM r",
+            "GRANT ALL ON t, r, log, c, b, f, ro, ri TO wr",
+        ],
+        &[
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "WITH w AS (INSERT INTO c VALUES (4, 1) RETURNING id, a) SELECT * FROM w", "4|1; SELECT 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "WITH w AS (INSERT INTO c VALUES (4, 70) RETURNING id) SELECT * FROM w",
+                "44000 new row violates check option for view \"c\"",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "WITH w AS (UPDATE c SET a = a + 1 WHERE id < 3 RETURNING id, a) SELECT * FROM w ORDER BY id", "1|11; 2|1; SELECT 2"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "WITH w AS (UPDATE c SET a = a + 45 RETURNING id) INSERT INTO log SELECT id, 'x' FROM w",
+                "44000 new row violates check option for view \"c\"",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "WITH w AS (UPDATE c SET a = 7 WHERE id = 1 RETURNING id, a) INSERT INTO log SELECT id, 'x' || a FROM w RETURNING *",
+                "1|x7; INSERT 0 1",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "WITH w AS (SELECT 5 AS k) INSERT INTO c SELECT k, k * 2 FROM w RETURNING id, a", "5|10; INSERT 0 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "WITH w AS (SELECT 5 AS k) INSERT INTO c SELECT k, k * 20 FROM w", "44000 new row violates check option for view \"c\""),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "WITH w AS (DELETE FROM log RETURNING id) UPDATE c SET a = 60 WHERE id = 1",
+                "44000 new row violates check option for view \"c\"",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "WITH w AS (INSERT INTO f VALUES (1, 6) ON CONFLICT (id) DO UPDATE SET a = excluded.a RETURNING id, a) SELECT * FROM w",
+                "1|6; SELECT 1",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "WITH w AS (INSERT INTO f VALUES (2, 6) ON CONFLICT (id) DO UPDATE SET a = excluded.a RETURNING id, a) SELECT * FROM w",
+                "55000 conflicting row is not visible through view \"f\"",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "WITH w AS (UPDATE b SET a = 100 / a RETURNING id, a) SELECT * FROM w ORDER BY id", "1|10; 3|3; SELECT 2"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "WITH w AS (UPDATE b SET a = 5 WHERE (SELECT 100 / b.a) > 3 RETURNING id, a) SELECT * FROM w ORDER BY id",
+                "1|5; SELECT 1",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "WITH w AS (DELETE FROM b WHERE 100 / a > 1 RETURNING id) SELECT * FROM w ORDER BY id", "1; 3; SELECT 2"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "WITH w AS (UPDATE ro SET a = 7 RETURNING id) UPDATE ri SET a = 8 RETURNING id, a", "2|8; UPDATE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "WITH w AS (UPDATE ri SET a = 7 RETURNING id) UPDATE ro SET a = 8 RETURNING id, a", "1|8; 3|8; UPDATE 2"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "WITH w AS (UPDATE ri SET a = 7 RETURNING id), x AS (UPDATE ro SET a = 8 RETURNING id) SELECT (SELECT count(*) FROM w), (SELECT count(*) FROM x)",
+                "1|2; SELECT 1",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "WITH w AS (UPDATE ri SET a = 7 RETURNING id), x AS (DELETE FROM ro RETURNING id) SELECT w.id, x.id FROM w, x ORDER BY 1, 2",
+                "2|1; 2|3; SELECT 2",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "WITH w AS (DELETE FROM ro RETURNING id) INSERT INTO ri SELECT id + 10, id, 'wr' FROM w RETURNING id, a, who",
+                "11|1|wr; 13|3|wr; INSERT 0 2",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "WITH w AS (DELETE FROM ro RETURNING id) INSERT INTO ri SELECT id + 10, id, 'own' FROM w",
+                "42501 new row violates row-level security policy for table \"r\"",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "WITH w AS (INSERT INTO ro VALUES (9, 9) RETURNING id) INSERT INTO log SELECT id, 'n' FROM w RETURNING *",
+                "9|n; INSERT 0 1",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "WITH w AS (UPDATE t SET a = 1 WHERE id = 1 RETURNING id) UPDATE c SET a = 2 WHERE id = 3 RETURNING id, a",
+                "3|2; UPDATE 1",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+        ],
+    )
+    .await;
+}
+
 /// What PostgreSQL does and this engine refuses, each leaving its rows as
 /// they were.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1133,11 +1279,7 @@ async fn writes_that_cannot_be_held_to_their_view_are_refused() {
         ok(&db, &mut s, sql).await;
     }
     for sql in [
-        "WITH w AS (INSERT INTO c VALUES (3, 1) RETURNING id) SELECT * FROM w",
         "WITH w AS (DELETE FROM g RETURNING a) SELECT * FROM w",
-        // Two writers in one statement, in either order.
-        "WITH w AS (UPDATE ro SET a = 7 WHERE id = 1 RETURNING id) UPDATE ri SET a = 8 WHERE id = 2",
-        "WITH w AS (UPDATE ri SET a = 7 WHERE id = 1 RETURNING id) UPDATE ro SET a = 8 WHERE id = 2",
     ] {
         let got = said(&db, &mut s, sql).await;
         assert!(got.starts_with("0A000 "), "{sql}: {got}");

@@ -818,10 +818,12 @@ impl RowChecks {
     }
 }
 
-/// Who a statement writes its table as, where that is a view's owner, and
-/// whether the statement reads the table too.
+/// Who a write writes its table as, where that is a view's owner, and
+/// whether it reads the table too.
 #[derive(Debug, Clone)]
 pub(crate) struct Writer {
+    /// Which write of the statement, as in [`RowChecks::part`].
+    pub part: Option<usize>,
     pub who: Who,
     pub reads: bool,
 }
@@ -835,8 +837,9 @@ pub struct Context {
     /// Every role something is read as: the statement's first, then the
     /// owners of the views it reads (`view_marks`).
     seats: Vec<Seat>,
-    /// The seat of the statement's [`Writer`], and whether it reads.
-    writes_as: Option<(usize, bool)>,
+    /// The seat of each [`Writer`] of the statement, and whether it reads, by
+    /// the write it is of.
+    writes_as: Vec<(Option<usize>, usize, bool)>,
     /// Whether a policy holds one of them on something.
     holds: bool,
     /// The marks of the views the policies read, good while this is there.
@@ -971,13 +974,16 @@ impl Context {
         let references = crate::core::rql::lock_set::relation_references(text);
         let marks = marks_in(&self.database, &self.parents, text, &references);
         for (n, r) in references.iter().enumerate() {
-            let seat = match marks.get(n).and_then(Option::as_ref) {
+            let mut seats = vec![match marks.get(n).and_then(Option::as_ref) {
                 Some(marked) => self.seat_of(&marked.read.owner, marked.read.user.as_ref(), policies),
-                None if r.is_written() => self.writes_as.map_or(seat, |(seat, _)| seat),
                 None => seat,
-            };
+            }];
+            // (Which of the writes it is, [`rewrite`] tells.)
+            if r.is_written() {
+                seats.extend(self.writes_as.iter().map(|(_, seat, _)| *seat));
+            }
             // Some callers ask before the statement's names are folded.
-            for name in [r.name.clone(), r.name.to_ascii_lowercase()] {
+            for (seat, name) in seats.iter().flat_map(|seat| [(*seat, r.name.clone()), (*seat, r.name.to_ascii_lowercase())]) {
                 for g in self.holding(&self.actor(seat), &name) {
                     if !tables.iter().any(|(s, t)| *s == seat && *t == g) {
                         tables.push((seat, g));
@@ -1194,23 +1200,23 @@ pub(crate) async fn marked_context(
     actor: &Actor<'_>,
     tx: Option<TxId>,
 ) -> Result<Option<Context>, Refusal> {
-    written_context(database, stmt, actor, None, tx).await
+    written_context(database, stmt, actor, &[], tx).await
 }
 
-/// [`marked_context`] of a statement that writes its table as `writer`.
+/// [`marked_context`] of a statement whose writes are done as `writers`.
 pub(crate) async fn written_context(
     database: &Arc<Database>,
     stmt: &str,
     actor: &Actor<'_>,
-    writer: Option<&Writer>,
+    writers: &[Writer],
     tx: Option<TxId>,
 ) -> Result<Option<Context>, Refusal> {
     let marked = crate::core::rql::view_marks::may_be_in(stmt);
-    if actor.superuser && !marked && writer.is_none() {
+    if actor.superuser && !marked && writers.is_empty() {
         return Ok(None);
     }
     let rows = privileges::load_shared(database, tx).await.map_err(|e| crate::core::rql::privileges::unreadable("privilege", &e.to_string()))?;
-    if !marked && (!rows.iter().any(|r| r.privilege == RLS) || writer.is_none() && bypasses(&rows, actor.role)) {
+    if !marked && (!rows.iter().any(|r| r.privilege == RLS) || writers.is_empty() && bypasses(&rows, actor.role)) {
         return Ok(None);
     }
     let references = crate::core::rql::lock_set::relation_references(stmt);
@@ -1222,7 +1228,7 @@ pub(crate) async fn written_context(
         locks_read: false,
         rows,
         seats: Vec::new(),
-        writes_as: None,
+        writes_as: Vec::new(),
         holds: false,
         marks: crate::core::rql::view_marks::Marks::new(database),
         parents,
@@ -1230,9 +1236,9 @@ pub(crate) async fn written_context(
     };
     let mut tables: Vec<(usize, String)> = Vec::new();
     ctx.seat_of(&Who { role: actor.role.to_string(), superuser: actor.superuser }, None, &[]);
-    if let Some(writer) = writer {
+    for writer in writers {
         let seat = ctx.seat_of(&writer.who, None, &[]);
-        ctx.writes_as = Some((seat, writer.reads));
+        ctx.writes_as.push((writer.part, seat, writer.reads));
     }
     ctx.note_reads(0, stmt, &[], &mut tables);
     if tables.is_empty() {
@@ -1500,6 +1506,28 @@ fn write_place(
     Some(WritePlace { toks: around, part: Some(part) })
 }
 
+/// Which write of `stmt` writes `relation`, the first that does, as in
+/// [`RowChecks::part`]; `None` where that is one [`write_place`] does not read.
+pub(crate) fn write_part(stmt: &str, relation: &str) -> Option<Option<usize>> {
+    use crate::core::rql::lock_set::{cte_items, relation_references, tokens_spanned};
+    let (toks, spans) = tokens_spanned(stmt);
+    let written = relation_references(stmt).into_iter().find(|r| r.is_written() && r.name == relation)?;
+    let at = token_at(&spans, written.span.start)?;
+    write_place(&toks, &cte_items(&toks), at).map(|place| place.part)
+}
+
+/// The write `part` of `stmt`, and the table it writes.
+pub(crate) fn write_of(stmt: &str, part: Option<usize>) -> Option<(&str, String)> {
+    use crate::core::rql::lock_set::{cte_items, relation_references, tokens_spanned};
+    let (toks, spans) = tokens_spanned(stmt);
+    let items = cte_items(&toks);
+    relation_references(stmt).into_iter().filter(|r| r.is_written()).find_map(|r| {
+        let place = write_place(&toks, &items, token_at(&spans, r.span.start)?).filter(|place| place.part == part)?;
+        let end = spans.get(place.toks.end).map_or(stmt.len(), |s| s.start);
+        Some((stmt.get(spans.get(place.toks.start)?.start..end)?, r.name))
+    })
+}
+
 /// What an `INSERT`'s `ON CONFLICT` clause, if it has one among the tokens
 /// `query`, asks: whether it names the key or constraint (which reads the
 /// table, as PostgreSQL has it), and whether it may change a row.
@@ -1554,7 +1582,7 @@ fn rewrite_within(
         return Err(("42601", "syntax error in the WITH clause".to_string()));
     }
     // What a policy reads is read as its own seat.
-    let writes_as = ctx.writes_as.filter(|_| within.is_empty());
+    let writers: &[(Option<usize>, usize, bool)] = if within.is_empty() { &ctx.writes_as } else { &[] };
     let mut policy = |seat: usize, governed: &[String], relation: &str, command: &str, check: bool| -> Result<String, Refusal> {
         policies_on(ctx, seat, substitute, within, governed, relation, command, check)
     };
@@ -1658,7 +1686,14 @@ fn rewrite_within(
             }
             continue;
         }
-        let writes_as = writes_as.filter(|_| r.is_written());
+        let writes_as = if writers.is_empty() || !r.is_written() {
+            None
+        } else {
+            let place = token_at(&spans, r.span.start).and_then(|at| write_place(&toks, &items, at)).ok_or_else(|| {
+                ("0A000", format!("a write to table {} through a view is not supported under a WITH of its own", r.name))
+            })?;
+            writers.iter().find(|(part, ..)| *part == place.part).map(|(_, seat, reads)| (*seat, *reads))
+        };
         let seat = writes_as.map_or(seat, |(seat, _)| seat);
         let governed = ctx.holding(&ctx.actor(seat), &r.name);
         if governed.is_empty() {
@@ -1794,13 +1829,20 @@ fn rewrite_within(
         };
         let condition = find_at_depth(&toks, write.start..returning.unwrap_or(write.end), |i| is_kw(&toks[i], "WHERE"));
         if let Some(target) = &target {
-            use crate::core::rql::held_rows::{worked_out_ahead, HeldRows, UNHELD};
+            use crate::core::rql::held_rows::{asked_too_soon, Asking, HeldRows, UNHELD};
             let from = target.joined.map_or_else(|| target.text.clone(), |list| format!("{}, {list}", target.text));
-            let whole = match condition {
-                Some(at) => format!("{pred} AND ({})", &stmt[spans[at].end..end]),
-                None => pred.clone(),
+            let client = condition.map_or("", |at| &stmt[spans[at].end..end]);
+            let whole = if condition.is_some() { format!("{pred} AND ({client})") } else { pred.clone() };
+            let write = Asking {
+                table: &r.name,
+                from: &from,
+                joined: target.joined.is_some(),
+                set: target.set,
+                condition: &whole,
+                client,
+                beside_items: !items.is_empty(),
             };
-            if worked_out_ahead(&ctx.database, &from, target.set, &whole) {
+            if asked_too_soon(&ctx.database, &write) {
                 let rows = Some(HeldRows { conditions: vec![(r.name.clone(), own)], written: Some(pred.clone()) });
                 match checks.last_mut().filter(|_| head == "UPDATE") {
                     Some(check) => check.rows = rows,

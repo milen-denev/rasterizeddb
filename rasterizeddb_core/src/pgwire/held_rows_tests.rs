@@ -288,3 +288,91 @@ async fn a_columnar_table_is_asked_only_of_the_rows_a_policy_shows() {
 async fn a_column_only_table_is_asked_only_of_the_rows_a_policy_shows() {
     ask(" USING column_only", false).await;
 }
+
+/// The same of a view with `security_barrier` that has the policy's condition
+/// for its own, `{v}`.
+const ASKED_OF_VIEWS: &[(&str, &str, May)] = &[
+    ("SELECT n FROM {v} s WHERE 10 / x > 0 ORDER BY n", "1; 2; 5; SELECT 3", Never),
+    ("SELECT n FROM {v} s WHERE 10 / y > 0 ORDER BY n", "1; 2; 5; SELECT 3", Never),
+    ("SELECT n FROM {v} s WHERE nt::int > 0 ORDER BY n", "1; 2; 5; SELECT 3", Never),
+    ("SELECT n FROM {v} s WHERE f_div(x) > 0 ORDER BY n", "1; 2; 5; SELECT 3", Never),
+    ("SELECT n, k FROM {v} s JOIN aux ON k = n AND w / x > 0 ORDER BY n", "1|1; 2|2; 5|5; SELECT 3", Never),
+    ("SELECT n, k FROM aux JOIN {v} s ON k = 10 / x ORDER BY n", "2|5; 5|2; SELECT 2", Never),
+    (
+        "SELECT k, n FROM aux LEFT JOIN {v} s ON k = n AND 10 / y > 0 ORDER BY k",
+        "1|1; 2|2; 3|NULL; 4|NULL; 5|5; 6|NULL; SELECT 6",
+        Never,
+    ),
+    ("SELECT n FROM {v} s WHERE (SELECT w / s.x FROM aux WHERE k = s.n) > 0 ORDER BY n", "1; 2; 5; SELECT 3", Never),
+    ("SELECT n FROM {v} s WHERE EXISTS (SELECT 1 FROM aux WHERE w > 10 / s.x) ORDER BY n", "1; 2; 5; SELECT 3", Never),
+    ("SELECT n FROM {v} s WHERE x IN (10 / x, 2) ORDER BY n", "2; SELECT 1", Never),
+    ("SELECT n FROM {v} s ORDER BY 10 / x, n LIMIT 1", "5; SELECT 1", Never),
+    ("SELECT count(*) FILTER (WHERE 10 / x > 4), sum(10 / y) FROM {v} s", "2|17; SELECT 1", Never),
+    ("SELECT tm, max(nt::int) FROM {v} s GROUP BY tm", "a|50; SELECT 1", Never),
+    ("SELECT n FROM (SELECT * FROM {v} s WHERE 10 / x > 0) z WHERE nt::int > 10 ORDER BY n", "2; 5; SELECT 2", Never),
+    ("SELECT k FROM aux WHERE k IN (SELECT 10 / x FROM {v} s) ORDER BY k", "2; 5; SELECT 2", Never),
+    ("SELECT n FROM {v} s WHERE n = 3 AND 10 / x > 0", "SELECT 0", Never),
+    ("SELECT n FROM {v} s WHERE n > 2 AND nt::int > 0 ORDER BY n", "5; SELECT 1", Never),
+    ("SELECT n, k FROM {v} s, aux WHERE k = n AND w / x > 0 AND 10 / y > 1 ORDER BY n", "1|1; 2|2; 5|5; SELECT 3", Never),
+    ("UPDATE {v} SET x = 3 WHERE 10 / x > 0", "UPDATE 3", Beside),
+    ("UPDATE {v} SET x = (SELECT w / {v}.x FROM aux WHERE k = {v}.n) RETURNING n, x", "1|10; 2|10; 5|10; UPDATE 3", Beside),
+    ("UPDATE {v} SET nt = 'q' FROM aux WHERE k = n AND w / x > 0", "UPDATE 3", Beside),
+    ("DELETE FROM {v} WHERE (SELECT w / {v}.x FROM aux WHERE k = {v}.n) > 0", "DELETE 3", Beside),
+    ("DELETE FROM {v} USING aux WHERE k = n AND w / x > 0", "DELETE 3", Beside),
+    ("MERGE INTO {v} USING aux ON k = n AND w / x > 0 WHEN MATCHED THEN UPDATE SET nt = 'm'", "MERGE 3", Beside),
+    ("MERGE INTO {v} USING aux ON k = n WHEN MATCHED AND w / x > 0 THEN DELETE", "MERGE 3", Beside),
+];
+
+async fn ask_views(kind: &str) {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in MADE {
+        ok(&db, &mut s, sql).await;
+    }
+    for sql in [
+        format!("CREATE TABLE t (id int primary key, team text, v int, note text, lvl int){kind}"),
+        "INSERT INTO t VALUES (1,'a',1,'10',1),(2,'a',2,'20',2),(3,'b',0,'x3',5),(4,'b',4,'40',6),(5,'a',5,'50',3)".to_string(),
+    ] {
+        ok(&db, &mut s, &sql).await;
+    }
+    for (n, policy) in POLICIES.iter().enumerate() {
+        let shown = policy.replace("{t}", "t");
+        let view = format!(
+            "CREATE VIEW v{n} WITH (security_barrier = true) AS SELECT id AS n, v AS x, v + 0 AS y, note AS nt, team AS tm FROM t WHERE {shown}"
+        );
+        ok(&db, &mut s, &view).await;
+        ok(&db, &mut s, &format!("GRANT ALL ON v{n} TO held")).await;
+    }
+    act_as(&mut s, Some("held"));
+    said(&db, &mut s, "SELECT set_config('app.t', 'a', false)").await;
+    let mut wrong = Vec::new();
+    for (n, policy) in POLICIES.iter().enumerate() {
+        for (sql, wanted, may) in ASKED_OF_VIEWS {
+            let sql = sql.replace("{v}", &format!("v{n}"));
+            let writes = !sql.starts_with("SELECT");
+            if writes {
+                said(&db, &mut s, "BEGIN").await;
+            }
+            let got = said(&db, &mut s, &sql).await;
+            if writes {
+                said(&db, &mut s, "ROLLBACK").await;
+            }
+            let refused = *may == Beside && policy.contains("m.lvl > ") && got.starts_with("0A000");
+            if got != *wanted && !refused {
+                wrong.push(format!("[{policy}] {sql}\n   got    {got}\n   wanted {wanted}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_barrier_view_is_asked_only_of_the_rows_it_shows() {
+    ask_views("").await;
+}
+
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_barrier_view_of_a_columnar_table_is_asked_only_of_the_rows_it_shows() {
+    ask_views(" USING columnar").await;
+}
