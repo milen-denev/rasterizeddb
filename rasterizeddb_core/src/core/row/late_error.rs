@@ -67,6 +67,16 @@ pub(crate) fn met() -> bool {
         .unwrap_or(false)
 }
 
+/// Takes back what was kept: the rows asked for are all before the one that
+/// failed.
+pub(crate) fn forget() {
+    let _ = KEPT.try_with(|kept| {
+        if let Some(kept) = kept {
+            kept.error.lock().unwrap_or_else(PoisonError::into_inner).take();
+        }
+    });
+}
+
 /// Tells the scans run until this is called with `false` that a row of theirs
 /// may fail and that the rows before it are wanted: they read in the table's
 /// order, since "before" means nothing to workers side by side.

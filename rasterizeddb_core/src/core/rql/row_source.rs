@@ -483,6 +483,10 @@ impl RowSource {
             // Each partition stopped at `k`; the concatenation may hold more.
             let rest = crate::core::row::row::skip_serialized_rows(&out, k)?.len();
             out.truncate(out.len() - rest);
+            // A row past the limit failed: the statement never comes to it.
+            if in_turn && crate::core::row::late_error::met() && crate::core::row::row::count_serialized_rows(&out) >= k {
+                crate::core::row::late_error::forget();
+            }
         }
         Ok((out, overfetched))
     }

@@ -645,6 +645,13 @@ async fn a_condition_that_fails_at_a_late_row_gives_the_rows_before_it() {
             // Asked for whole, it fails whole.
             assert_eq!(send_frames(&db, &mut s, read).await.as_deref(), Some("22012"), "{kind}: {read}");
         }
+        // The limit is reached first: there is no error to come to.
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, "DECLARE c CURSOR FOR SELECT id FROM lw WHERE 60000 / (15001 - id) <> 7 LIMIT 13000").await;
+        assert_eq!(tag(&db, &mut s, "MOVE 12999 FROM c").await, "MOVE 12999", "{kind}");
+        assert_eq!(ids(&ok(&db, &mut s, "FETCH 5 FROM c").await), "14071", "{kind}");
+        assert_eq!(tag(&db, &mut s, "FETCH 1 FROM c").await, "FETCH 0", "{kind}");
+        ok(&db, &mut s, "COMMIT").await;
     }
 }
 

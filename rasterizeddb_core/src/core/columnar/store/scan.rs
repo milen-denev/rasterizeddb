@@ -614,6 +614,12 @@ pub(crate) async fn bytes<S: StorageIO>(
         account.after(before, out.capacity() as u64)?;
         // A row failed: no row after it is wanted.
         if crate::core::row::late_error::scans() && crate::core::row::late_error::met() {
+            // Nor the error, where the limit is reached before that row.
+            if let Some(k) = limit.filter(|k| found >= *k) {
+                let rest = row::skip_serialized_rows(&out, k)?.len();
+                out.truncate(out.len() - rest);
+                crate::core::row::late_error::forget();
+            }
             return Ok((out, more));
         }
     }
