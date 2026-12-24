@@ -69,11 +69,11 @@ fn a_table_of_row_groups_stores_its_documents_whole() {
     for t in ["ev", "ew"] {
         c.ok(&format!("INSERT INTO {t} VALUES ('2026-01-06 10:00:00+00', '{{\"n\": 1}}'), ('2026-02-06 10:00:00+00', '{{\"n\": 2}}')"));
         assert_eq!(kinds(&server, t), WHOLE, "{t}");
-        let partitions = c.ok(&format!("SELECT inhrelid::regclass::text FROM pg_inherits WHERE inhparent = '{t}'::regclass")).rows;
-        assert_eq!(partitions.len(), 2, "{t}");
+        // (`pg_inherits` lists no partition: docs/declarative-partitioning.md.)
+        let partitions: Vec<String> = server.db.table_names().into_iter().filter(|n| n.starts_with(&format!("{t}_p"))).collect();
+        assert_eq!(partitions.len(), 2, "{t}: {partitions:?}");
         for p in partitions {
-            let p = p[0].clone().expect("a name");
-            assert_eq!(kinds(&server, p.trim_matches('"')), WHOLE, "{p}");
+            assert_eq!(kinds(&server, &p), WHOLE, "{p}");
         }
         assert_eq!(one(&mut c, &format!("SELECT sum((j->>'n')::int) FROM {t}")), "3", "{t}");
     }
