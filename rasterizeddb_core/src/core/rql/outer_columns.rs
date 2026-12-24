@@ -626,12 +626,12 @@ impl Ctx<'_, '_> {
         let lateral = starts_word(text, "LATERAL");
         if lateral {
             let rest = text["LATERAL".len()..].trim_start();
-            // A function's arguments are `lateral::qualify_outer_columns`'.
-            if !rest.starts_with('(') {
-                return None;
-            }
             text_at += text.len() - rest.len();
             text = rest;
+            if !text.starts_with('(') {
+                self.arguments(text, text_at, outers, before);
+                return None;
+            }
         }
         if starts_word(text, "ONLY") {
             let rest = text[4..].trim_start();
@@ -682,6 +682,7 @@ impl Ctx<'_, '_> {
                 }
             }
             if i == 0 || text[i..].trim_start().starts_with('(') {
+                self.arguments(text, text_at, outers, before);
                 return None;
             }
             let name = &text[..i];
@@ -695,6 +696,16 @@ impl Ctx<'_, '_> {
         };
         let alias = alias_of(after)?;
         self.aliased(columns, after, &alias)
+    }
+
+    /// Qualifies what the arguments of the function `text`, an item of a
+    /// `FROM` list, read of the levels around its query. (What they read of
+    /// the items before it is `lateral::qualify_outer_columns`'.)
+    fn arguments(&mut self, text: &str, text_at: usize, outers: &[&Scope], before: &Scope) {
+        let Some(open) = text.find('(').filter(|_| !outers.is_empty()) else { return };
+        if let Some(close) = matching_close(text, open) {
+            self.walk(text_at + open + 1, text_at + close, before, outers);
+        }
     }
 
     /// Names each item of a `LATERAL` body's select list that is an outer
@@ -1085,6 +1096,11 @@ mod tests {
         assert_eq!(
             run("SELECT name, (SELECT count(*) FROM ord o WHERE o.customer_id = id) FROM cu c").as_deref(),
             Some("SELECT name, (SELECT count(*) FROM ord o WHERE o.customer_id = c.id) FROM cu c")
+        );
+        // In a function's arguments, beside another item of the list.
+        assert_eq!(
+            run("SELECT (SELECT g FROM (SELECT 1 AS q) z, generate_series(CAST((id) AS int), q) g LIMIT 1) FROM cu").as_deref(),
+            Some("SELECT (SELECT g FROM (SELECT 1 AS q) z, generate_series(CAST((cu.id) AS int), q) g LIMIT 1) FROM cu")
         );
         // Two levels out, past one that does not have it.
         assert_eq!(

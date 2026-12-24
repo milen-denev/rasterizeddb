@@ -350,6 +350,7 @@ async fn a_function_gives_the_row_of_a_table() {
         ("SELECT * FROM gs(2)", "2"),
         ("SELECT * FROM mx(1)", "2"),
         ("SELECT id, gs(id) FROM t7 ORDER BY 1", "1|1 / 2|2 / 3|3"),
+        ("SELECT id, (SELECT unnest(ARRAY[id, 4]) LIMIT 1) FROM t7 ORDER BY 1", "1|1 / 2|2 / 3|3"),
         ("SELECT * FROM f1(1)", "x"),
         ("SELECT * FROM f2(9)", "NULL"),
         ("SELECT * FROM fc()", "3"),
