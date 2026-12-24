@@ -1547,6 +1547,9 @@ enum FromGroup {
     Column(usize),
     /// Whether that column's value is NULL.
     IsNull(usize),
+    /// The key a column with a collation of its own is compared by, made
+    /// from that column's value: a group does not hold it.
+    Key(usize, crate::core::rql::collation::Strength),
     /// Nothing: a dropped column, one the engine keeps for itself.
     Nothing,
 }
@@ -1560,8 +1563,13 @@ struct RowShape {
 
 impl RowShape {
     fn of(fields: &[SchemaField]) -> RowShape {
-        use crate::core::rql::nullable;
+        use crate::core::rql::{collation, nullable};
         let live = group_fields(fields);
+        // The live column a name is of, itself or as its collation key.
+        let of = |name: &str| {
+            let name = collation::companion_of(name).map_or(name, |(base, _)| base);
+            live.iter().position(|(l, _)| l.name.eq_ignore_ascii_case(name))
+        };
         let mut all: Vec<SchemaField> = fields.to_vec();
         all.sort_by_key(|f| f.write_order);
         let all = all
@@ -1573,8 +1581,9 @@ impl RowShape {
                     // (First: a user's column may be named like a flag.)
                     FromGroup::Column(at)
                 } else if nullable::is_flag(&f.name) {
-                    let of = &f.name[nullable::NULL_FLAG_PREFIX.len()..];
-                    live.iter().position(|(l, _)| l.name.eq_ignore_ascii_case(of)).map_or(FromGroup::Nothing, FromGroup::IsNull)
+                    of(&f.name[nullable::NULL_FLAG_PREFIX.len()..]).map_or(FromGroup::Nothing, FromGroup::IsNull)
+                } else if let Some((base, strength)) = collation::companion_of(&f.name) {
+                    of(base).map_or(FromGroup::Nothing, |at| FromGroup::Key(at, strength))
                 } else {
                     FromGroup::Nothing
                 };
@@ -1621,6 +1630,15 @@ impl RowShape {
                     cell.clear();
                     match &columns[*at] {
                         Some(column) if chunk_cell(self.live[*at].1, column, i, cell) => block(cell.as_slice()),
+                        _ => zero(),
+                    }
+                }
+                FromGroup::Key(at, strength) => {
+                    cell.clear();
+                    match &columns[*at] {
+                        Some(column) if chunk_cell(self.live[*at].1, column, i, cell) => {
+                            block(&crate::core::rql::collation::key_bytes(cell, *strength))
+                        }
                         _ => zero(),
                     }
                 }

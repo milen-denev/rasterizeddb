@@ -440,3 +440,37 @@ async fn rows_are_changed_with_delete_marks_off() {
     let mut s = session(&db);
     assert_eq!(line(&db, &mut s, sums).await, "199|199|19589");
 }
+
+/// A column whose collation calls other bytes equal is compared by it in row
+/// groups too, and in the row files once its rows are there again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_case_insensitive_column_is_compared_by_its_collation() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for (t, using) in [("h", ""), ("k", " USING columnar"), ("c", " USING column_only"), ("w", " USING column_only")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT, n TEXT COLLATE rdb_ci, m TEXT){using}")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} SELECT i, 'Name' || i % 5, 'M' || i FROM generate_series(1, 20) i")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (21, NULL, 'x'), (22, 'NAME1', 'y'), (23, '', 'z')")).await;
+        if t == "k" {
+            crate::core::columnar::store::freeze(&*super::columnar_marks_tests::stored(&db, t), true).await.unwrap();
+        } else if t == "c" {
+            move_now(&db, t).await;
+        }
+        for (sql, want) in [
+            ("SELECT count(*) FROM {t} WHERE n = 'NAME1'", "5 SELECT 1"),
+            ("SELECT id FROM {t} WHERE n IN ('name2', 'NAME1') AND id > 15", "16;17;22 SELECT 3"),
+            ("SELECT n FROM {t} WHERE id = 22", "NAME1 SELECT 1"),
+            ("UPDATE {t} SET m = 'u' WHERE n = 'nAME1' RETURNING id", "1;11;16;22;6 UPDATE 5"),
+            ("UPDATE {t} SET n = 'Other' WHERE id = 3", "UPDATE 1"),
+            ("DELETE FROM {t} WHERE n = 'NAME2'", "DELETE 4"),
+            ("SELECT count(*) FROM {t} WHERE n = 'OTHER' OR n = 'name1' OR n = 'name2'", "6 SELECT 1"),
+            ("ALTER TABLE {t} SET ACCESS METHOD heap", ""),
+            ("SELECT count(*) FROM {t} WHERE n = 'OTHER' OR n = 'name1' OR n = 'name2'", "6 SELECT 1"),
+            ("SELECT count(*), count(n) FROM {t}", "19,18 SELECT 1"),
+        ] {
+            let sql = sql.replace("{t}", t);
+            let got = said(&db, &mut s, &sql).await;
+            assert!(if want.is_empty() { got.starts_with("ALTER") } else { got == want }, "{t}: {sql}: {got}");
+        }
+    }
+}
