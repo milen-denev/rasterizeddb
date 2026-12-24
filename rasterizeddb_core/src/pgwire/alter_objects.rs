@@ -281,7 +281,7 @@ async fn alter_routine(
     // A view keeps its query as text, and so does a policy: the call in it
     // would no longer be found.
     let calls = |sql: &str| functions::called_routines(database, sql).iter().any(|f| f == name);
-    let views = crate::core::rql::views::load(database, None, tx).await.map_err(|e| internal(e.to_string()))?;
+    let views = crate::core::rql::views::load_every(database, tx).await.map_err(|e| internal(e.to_string()))?;
     if let Some(view) = views.iter().find(|v| calls(&v.definition)) {
         return Err(("0A000", format!("cannot rename function {name}: view {} calls it by name", view.name)));
     }

@@ -915,7 +915,7 @@ pub(super) async fn check(database: &Arc<Database>, state: &SessionState, stmt: 
     }
     // What this session made for itself is its own, though the catalogue has
     // no owner for it.
-    let own: Vec<&str> = state.own_tables.iter().chain(state.temp_tables.iter().map(|t| &t.real)).map(String::as_str).collect();
+    let own: Vec<&str> = state.own_tables.iter().chain(state.temp_tables.iter().filter(|t| !t.view).map(|t| &t.real)).map(String::as_str).collect();
     let merged = state.merge_target.as_deref();
     let asks = Asks { asked: &state.policy_reads, own: &own, engines: !state.role_rights(), reader: None, merged };
     let refused = check_reading(database, state.principal.name.as_str(), state.current_tx(), stmt, &asks).await;
@@ -1014,7 +1014,7 @@ pub(super) async fn merge_refusal(
     of: &MergeUse,
 ) -> Result<bool, (&'static str, String)> {
     let me = state.principal.name.as_str();
-    if state.principal.may_administer() || !state.role_rights() || state.own_tables.iter().any(|t| t == target) || state.temp_tables.iter().any(|t| t.real == target) {
+    if state.principal.may_administer() || !state.role_rights() || state.own_tables.iter().any(|t| t == target) || state.temp_tables.iter().any(|t| !t.view && t.real == target) {
         return Ok(false);
     }
     let tx = state.current_tx();
@@ -1090,7 +1090,7 @@ pub(super) async fn lock_refusal(database: &Arc<Database>, state: &SessionState,
     for name in &lock.tables {
         // What this session made for itself is its own, though the catalogue
         // has no owner for it.
-        let own = state.own_tables.iter().any(|t| t == name) || state.temp_tables.iter().any(|t| t.real == *name);
+        let own = state.own_tables.iter().any(|t| t == name) || state.temp_tables.iter().any(|t| !t.view && t.real == *name);
         if own {
             continue;
         }
@@ -1137,6 +1137,16 @@ fn create_refusal(database: &Arc<Database>, rows: &[AclRow], me: &str, stmt: &st
     None
 }
 
+/// Whether `words`, a statement's in capitals, make a temporary view, which
+/// has the name the engine gave it by now.
+fn makes_temp_view(words: &[String]) -> bool {
+    let name = words.iter().position(|w| w == "VIEW").and_then(|at| words.get(at + 1));
+    // (The whole form of it: a view that is kept may begin the same way. The
+    // rest of the name may be behind a space.)
+    name.and_then(|name| name.strip_prefix('"'))
+        .is_some_and(|name| crate::core::rql::temp_views::shown_name(&format!("{}_", name.to_ascii_lowercase())).is_some())
+}
+
 /// Whether `stmt` creates a temporary table, view or sequence.
 fn creates_temp_object(stmt: &str) -> bool {
     let words: Vec<String> = stmt.split_whitespace().take(6).map(str::to_ascii_uppercase).collect();
@@ -1150,7 +1160,7 @@ fn creates_temp_object(stmt: &str) -> bool {
     if matches!(rest.first().map(String::as_str), Some("GLOBAL" | "LOCAL")) {
         rest = &rest[1..];
     }
-    matches!(rest.first().map(String::as_str), Some("TEMP" | "TEMPORARY"))
+    matches!(rest.first().map(String::as_str), Some("TEMP" | "TEMPORARY")) || makes_temp_view(rest)
 }
 
 /// Whether `stmt` creates an object of the schema: a table (not a temporary
@@ -1166,7 +1176,7 @@ fn creates_schema_object(stmt: &str) -> bool {
     if rest.first().map(String::as_str) == Some("OR") {
         rest = rest.get(2..).unwrap_or(&[]);
     }
-    if matches!(rest.first().map(String::as_str), Some("TEMP" | "TEMPORARY")) {
+    if matches!(rest.first().map(String::as_str), Some("TEMP" | "TEMPORARY")) || makes_temp_view(rest) {
         return false;
     }
     while matches!(rest.first().map(String::as_str), Some("UNLOGGED" | "GLOBAL" | "LOCAL" | "RECURSIVE" | "MATERIALIZED" | "LEDGER" | "FOREIGN")) {
@@ -1479,7 +1489,7 @@ async fn default_refusal(
         if let Err(("42501", message)) = crate::core::rql::functions::inline_calls(database, text, tx, Some(me), true).await {
             return Some(("42501", message));
         }
-        if let Some(refusal) = Box::pin(definer_refusal_of(database, Some(me), tx, text)).await {
+        if let Some(refusal) = Box::pin(definer_refusal_of(database, Some(me), tx, text, crate::core::rql::read_as::Temporaries::Unseen)).await {
             return Some(refusal);
         }
     }
@@ -1760,7 +1770,7 @@ async fn reads_of(database: &Arc<Database>, tx: Option<TxId>, table: &str, stmt:
     let stmt = &*crate::core::sql_scan::shown_capitals(stmt);
     // A view's columns, which the catalogue keeps with its query.
     let mut views: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
-    if database.has_table(crate::core::rql::views::VIEW_TABLE) {
+    if crate::core::rql::views::has_any(database) {
         for r in crate::core::rql::lock_set::relation_references(stmt) {
             if !database.has_table(&r.name)
                 && !views.contains_key(&r.name)
@@ -2314,9 +2324,10 @@ fn view_owner_refusal<'a>(
             false => Vec::new(),
         };
         for r in crate::core::rql::lock_set::relation_references(definition) {
-            // (A view of a session's temporary table was made by who had it.)
+            // (A view of a session's temporary table was made by who had it;
+            // a temporary view has an owner.)
             if privileges::engine_relation(rows, &r.name)
-                || r.name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX)
+                || (r.name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX) && !database.views.temporary.holds(&r.name))
                 || !relation_exists(database, &r.name, tx).await
             {
                 continue;
@@ -2424,6 +2435,10 @@ pub(super) async fn row_lock_refusal(database: &Arc<Database>, state: &SessionSt
     };
     let me = (!state.principal.may_administer()).then_some(state.principal.name.as_str());
     for name in names {
+        // (A temporary table is its session's own, and has no owner written.)
+        if state.temp_tables.iter().any(|t| !t.view && t.real == *name) {
+            continue;
+        }
         if privileges::engine_relation(&rows, name) || !relation_exists(database, name, tx).await {
             continue;
         }
@@ -2458,17 +2473,18 @@ pub(super) async fn definer_refusal(database: &Arc<Database>, state: &SessionSta
     if state.principal.may_administer() {
         return None;
     }
-    definer_refusal_of(database, Some(state.principal.name.as_str()), state.current_tx(), stmt).await
+    definer_refusal_of(database, Some(state.principal.name.as_str()), state.current_tx(), stmt, temporaries_of(state)).await
 }
 
 /// [`definer_refusal`] for `me`, a role that does not administer, or `None`
 /// for a superuser, who may call any: what a policy's expression is asked as
-/// well (`policies::context`).
+/// well (`policies::context`). `temporaries` as of `rql::read_as::Bodies`.
 pub(crate) async fn definer_refusal_of(
     database: &Arc<Database>,
     me: Option<&str>,
     tx: Option<crate::core::mvcc::transaction::TxId>,
     stmt: &str,
+    temporaries: crate::core::rql::read_as::Temporaries,
 ) -> Option<(&'static str, String)> {
     use crate::core::rql::functions;
     if !functions::may_call_a_routine(database, stmt).await {
@@ -2511,6 +2527,11 @@ pub(crate) async fn definer_refusal_of(
             let body = crate::core::sql_scan::statement_shorthands(&body);
             let spaced = crate::core::sql_scan::spaced_identifiers(&body);
             let body: &str = spaced.as_deref().unwrap_or(&body);
+            let own = match temporaries {
+                crate::core::rql::read_as::Temporaries::Unseen => None,
+                _ => temp_views::in_a_body(database, body),
+            };
+            let body: &str = own.as_deref().unwrap_or(body);
             for r in crate::core::rql::lock_set::relation_references(body) {
                 if privileges::engine_relation(&rows, &r.name) || !relation_exists(database, &r.name, tx).await {
                     continue;

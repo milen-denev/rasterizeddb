@@ -365,6 +365,7 @@ pub(super) async fn rewrite(
         statement_snapshot::under(now, Box::pin(through_views(database, state, stmt, reader, marks)))
     };
     let mut read_at = Settled::mark_of(database, views::VIEW_TABLE);
+    let mut temporary_at = database.views.temporary.generation();
     let mut found = written().await?;
     // (A block that failed waits for nobody.)
     if state.transaction.as_ref().is_some_and(|t| t.failed) {
@@ -375,10 +376,11 @@ pub(super) async fn rewrite(
         let tables = crate::core::rql::lock_set::statement_lock_set(&write.text);
         let locked = database.tables_for(&tables, crate::core::mvcc::owner::ensure()).await;
         locked.map_err(|e| (sqlstate_for(&e), e))?;
-        if read_at.still(database) {
+        if read_at.still(database) && database.views.temporary.generation() == temporary_at {
             break;
         }
         read_at = Settled::mark_of(database, views::VIEW_TABLE);
+        temporary_at = database.views.temporary.generation();
         let again = written().await?;
         let same = again.as_ref().map(|w| &w.text) == Some(&write.text);
         found = again;

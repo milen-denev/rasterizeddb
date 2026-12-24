@@ -63,6 +63,8 @@ pub mod broker_outbox;
 pub(crate) mod explain;
 mod table_oids;
 mod temp_tables;
+mod temp_views;
+pub(crate) use temp_views::{in_a_body, of_a_caller};
 mod known_settings;
 #[cfg(feature = "sharding")]
 pub(crate) mod one_shard;
@@ -305,6 +307,8 @@ mod r14_stream_tests;
 mod r13_forms_tests;
 #[cfg(test)]
 mod r14_names_tests;
+#[cfg(test)]
+mod r15_tempview_tests;
 mod fixed_rows;
 mod native_session;
 #[cfg(test)]
@@ -2180,8 +2184,14 @@ async fn inline_as_owners(
         Ask::Nobody
     };
     let read = std::sync::atomic::AtomicUsize::new(0);
-    let bodies = read_as::Bodies { marks, reader: &reader, callers: false, ask, within: &[], read: &read };
+    let bodies = read_as::Bodies { marks, reader: &reader, callers: false, ask, temporaries: temporaries_of(state), within: &[], read: &read };
     functions::inline_calls_as(database, text, state.current_tx(), None, &bodies).await
+}
+
+/// Whose temporary views the functions a statement calls read.
+fn temporaries_of(state: &SessionState) -> crate::core::rql::read_as::Temporaries {
+    use crate::core::rql::read_as::Temporaries;
+    if state.definer_caller.is_some() { Temporaries::Definers } else { Temporaries::Seen }
 }
 
 /// `text`, a statement whose views are written out, with the calls their
@@ -2205,7 +2215,7 @@ async fn put_in_view_calls(
     }
     let reader = read_as::Reader { who: Who { role: role.to_string(), superuser: false }, apart: false };
     let read = std::sync::atomic::AtomicUsize::new(0);
-    let bodies = read_as::Bodies { marks, reader: &reader, callers: true, ask: read_as::Ask::Each, within: &[], read: &read };
+    let bodies = read_as::Bodies { marks, reader: &reader, callers: true, ask: read_as::Ask::Each, temporaries: temporaries_of(state), within: &[], read: &read };
     functions::inline_calls_as(database, text, state.current_tx(), Some(role), &bodies).await
 }
 
@@ -4445,8 +4455,20 @@ struct SessionState {
     /// the block undoes: the statement's table locks are then the block's,
     /// kept to its end, as for the block's own DDL.
     kept_ddl_locks: bool,
-    /// This session's temporary tables (`temp_tables`).
+    /// This session's temporary tables (`temp_tables`), and its temporary
+    /// views as [`temp_views::sync`] last listed them.
     temp_tables: Vec<temp_tables::TempTable>,
+    /// Keeps the session's temporary views while it lasts; `None` until it
+    /// makes one.
+    temp_views: Option<StdArc<crate::core::rql::temp_views::Hold>>,
+    /// What [`temp_views::sync`] listed them as of.
+    temp_views_seen: Option<Option<u64>>,
+    /// The names a policy that is being read means permanent tables by
+    /// (`take_temporaries`).
+    temp_hidden: Vec<String>,
+    /// What was found out about a statement's temporary view before anything
+    /// could be said of it (`temp_views::say`).
+    temp_view_notices: Vec<temp_views::Notice>,
     /// While a write held to row security runs a row at a time: the
     /// relations its policies read, on which the role's own privileges are
     /// not asked again (`policies::Applied::reads`).
@@ -5136,6 +5158,10 @@ impl SessionState {
             triggers_suppressed: Vec::new(),
             kept_ddl_locks: false,
             temp_tables: Vec::new(),
+            temp_views: None,
+            temp_views_seen: None,
+            temp_hidden: Vec::new(),
+            temp_view_notices: Vec::new(),
             policy_reads: std::collections::HashSet::new(),
             locks_read: false,
             temp_session: fastrand::u64(..),
@@ -5864,6 +5890,7 @@ where
 {
     // Parse message payload:
     // cstring stmt_name, cstring query, i16 param_count, [i32 param_oid]...
+    temp_views::sync(database, state);
     let (stmt_name, i) = read_cstring_owned(payload, 0)?;
     let (query, i) = read_cstring_owned(payload, i)?;
     let (param_count, mut i) = read_count_from(payload, i)?;
@@ -5984,6 +6011,7 @@ async fn handle_bind<S>(
 where
     S: AsyncWrite + Unpin,
 {
+    temp_views::sync(database, state);
     let payload = message.as_slice();
     // Bind message payload:
     // cstring portal, cstring stmt, i16 fmt_count, [i16 fmt]...
@@ -6143,6 +6171,8 @@ where
                 let (began, sql) = (std::time::Instant::now(), info.sql.clone());
                 let signal = long_text_signal(state, &sql);
                 let query = cursors::query_of(&sql);
+                let named = temp_views::named(&state.temp_tables, query);
+                let query = named.as_deref().unwrap_or(query);
                 let rows = Box::pin(returned_rows(database, &state.temp_tables, query, state.current_tx())).await;
                 let query = rows.as_deref().unwrap_or(query);
                 let through_view = Box::pin(view_writes::described(database, query)).await;
@@ -6440,6 +6470,7 @@ async fn handle_describe<S>(
 where
     S: AsyncWrite + Unpin,
 {
+    temp_views::sync(database, state);
     // Describe payload: byte ('S'|'P'), cstring name
     let began = std::time::Instant::now();
     if payload.is_empty() {
@@ -6541,6 +6572,8 @@ where
         // Only a statement with an undeclared parameter has one to infer.
         // (A `DECLARE`'s parameters are its query's.)
         let read = cursors::query_of(&sql);
+        let named = temp_views::named(&state.temp_tables, read);
+        let read = named.as_deref().unwrap_or(read);
         let scratch = if (param_oids.is_empty() || param_oids.contains(&0)) && has_placeholder(read) {
             match param_scratch_relations(database, state, read).await? {
                 Ok(found) => found,
@@ -7022,7 +7055,7 @@ async fn hold_locks(
     };
     let me = state.principal.name.as_str();
     for (name, _) in &locked {
-        if state.temp_tables.iter().any(|t| t.name == *name) || !database.has_table(name) {
+        if state.temp_tables.iter().any(|t| !t.view && t.name == *name) || !database.has_table(name) {
             continue;
         }
         // On one column is enough, as PostgreSQL asks of a row lock.
@@ -7160,16 +7193,35 @@ fn with_session_values(
 
 /// The session's temporary tables that have one of `names`, taken out of
 /// it: the names a policy writes are permanent tables', and a write run a row
-/// at a time reads its text again. For the caller to put back.
-fn take_temporaries(state: &mut SessionState, names: &std::collections::HashSet<String>) -> Vec<temp_tables::TempTable> {
-    if names.is_empty() || state.temp_tables.is_empty() {
-        return Vec::new();
+/// at a time reads its text again. For [`put_temporaries_back`].
+fn take_temporaries(state: &mut SessionState, names: &std::collections::HashSet<String>) -> HiddenTemporaries {
+    let were = state.temp_hidden.len();
+    if names.is_empty() {
+        return HiddenTemporaries { tables: Vec::new(), were };
     }
     let (taken, kept) = std::mem::take(&mut state.temp_tables)
         .into_iter()
         .partition(|t| names.contains(&t.name.to_ascii_lowercase()));
     state.temp_tables = kept;
-    taken
+    // (A view that is made meanwhile is not listed either.)
+    state.temp_hidden.extend(names.iter().cloned());
+    HiddenTemporaries { tables: taken, were }
+}
+
+/// What [`take_temporaries`] took, and how many names were hidden before.
+#[derive(Default)]
+struct HiddenTemporaries {
+    tables: Vec<temp_tables::TempTable>,
+    were: usize,
+}
+
+fn put_temporaries_back(state: &mut SessionState, hidden: HiddenTemporaries) {
+    state.temp_tables.extend(hidden.tables);
+    if state.temp_hidden.len() > hidden.were {
+        state.temp_hidden.truncate(hidden.were);
+        // (Its views are listed anew.)
+        state.temp_views_seen = None;
+    }
 }
 
 /// Whether `stmt` is `ALTER TABLE [IF EXISTS] ONLY …`.
@@ -10851,6 +10903,9 @@ where
         Some(message) => ("0A000", message.as_str()),
         None => (sqlstate, message),
     };
+    // A temporary view by the name its session gave it.
+    let shown = crate::core::rql::temp_views::as_shown(message);
+    let message = shown.as_deref().unwrap_or(message);
     // A name that is no column or function, which the engine's readers word
     // their own way: PostgreSQL's 42703 or 42883 (`undefined_names`).
     let diagnosed = undefined_names::subject(message).filter(|_| !raised).and_then(|function| {
@@ -11948,6 +12003,33 @@ where
         }
         Some(Err((code, message))) => return fail_statement(state, stream, code, &message).await,
     };
+    // What the session's temporary views, and `pg_temp`, make of it: a
+    // `CREATE TEMP VIEW` is the `CREATE VIEW` of its real name from here on.
+    let as_given = stmt;
+    let meant_text;
+    let mut is_meant = false;
+    let stmt = if prepared.is_some() || !state.role_rights() {
+        stmt
+    } else {
+        temp_views::sync(database, state);
+        match temp_views::as_meant(database, state, stmt) {
+            temp_views::Meant::Itself => stmt,
+            temp_views::Meant::Text(text) => {
+                is_meant = true;
+                meant_text = text;
+                meant_text.as_str()
+            }
+            temp_views::Meant::Refused(code, message) => return fail_statement(state, stream, code, &message).await,
+            temp_views::Meant::Done(tag) => {
+                let traced = state.partition_trace;
+                return crate::core::notice::collect_with(traced, async {
+                    temp_views::say(state);
+                    send_command_complete(stream, tag).await
+                })
+                .await;
+            }
+        }
+    };
     // `SUMMARIZE t`, `SHOW PARTITIONS FROM t`: the queries they are.
     let as_query;
     let stmt = match crate::core::rql::analytics::as_query(database, stmt) {
@@ -11986,7 +12068,7 @@ where
     // and partition rows a DROP takes along) found the permanent table of
     // that name, and `DROP TABLE t` of a temporary `t` dropped the
     // partitions of the permanent one.
-    let written = stmt;
+    let written = if is_meant { as_given } else { stmt };
     let temp_named = temp_tables::rewrite_ddl(&state.temp_tables, stmt);
     let stmt = temp_named.as_deref().unwrap_or(stmt);
     // A table's DDL under the name it is kept by (`stored_ddl`): the guards
@@ -12004,7 +12086,7 @@ where
     let stmt = widened_drop.as_deref().unwrap_or(stmt);
     state.error_text.push_str(match &without_comments {
         Some(_) => commented,
-        None if temp_named.is_some() || stored.is_some() => written,
+        None if temp_named.is_some() || stored.is_some() || is_meant => written,
         None => stmt,
     });
     // No client statement reaches the engine's catalogues, on any path a
@@ -13011,6 +13093,7 @@ where
 {
     use crate::core::rql::prepared as pr;
 
+    temp_views::sync(database, state);
     let generation = database
         .schema_generation
         .load(std::sync::atomic::Ordering::Acquire);
@@ -13820,6 +13903,8 @@ async fn run_statement_plain<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let named = if prepared.is_none() { temp_views::named(&state.temp_tables, stmt) } else { None };
+    let stmt = named.as_deref().unwrap_or(stmt);
     // Before the statement has a snapshot: what it locks it may wait for.
     if prepared.is_none()
         && view_locks::may_lock(stmt)
@@ -13947,6 +14032,9 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     use crate::core::rql::statement_snapshot;
+    temp_views::sync(database, state);
+    let named = if state.names_resolved { None } else { temp_views::named(&state.temp_tables, stmt) };
+    let stmt = named.as_deref().unwrap_or(stmt);
     if view_locks::may_lock(stmt)
         && let Some((text, queries)) = Box::pin(view_locks::inside(database, stmt, state.current_tx())).await
     {
@@ -14908,7 +14996,7 @@ where
         fail_statement(state, stream, code, &message).await?;
         return Ok(true);
     }
-    if database.has_table(crate::core::rql::views::VIEW_TABLE)
+    if crate::core::rql::views::has_any(database)
         && view_statements::guard_table_ddl(database, state, stream, stmt, ddl.clone()).await?
     {
         return Ok(true);
@@ -15190,6 +15278,35 @@ where
     // Whether its names are tables' own already, for this statement alone:
     // one it runs is written by someone else.
     let resolved = std::mem::take(&mut state.names_resolved);
+    temp_views::say(state);
+    temp_views::sync(database, state);
+    // (A statement of a function's body, or of a `DO`, is read here first.)
+    let meant_text;
+    let stmt = if resolved || !state.role_rights() {
+        stmt
+    } else {
+        match temp_views::as_meant(database, state, stmt) {
+            temp_views::Meant::Itself => stmt,
+            temp_views::Meant::Text(text) => {
+                meant_text = text;
+                meant_text.as_str()
+            }
+            temp_views::Meant::Refused(code, message) => return fail_statement(state, stream, code, &message).await,
+            temp_views::Meant::Done(tag) => {
+                temp_views::say(state);
+                return send_command_complete(stream, tag).await;
+            }
+        }
+    };
+    temp_views::say(state);
+    let named = if resolved { None } else { temp_views::named(&state.temp_tables, stmt) };
+    let stmt = named.as_deref().unwrap_or(stmt);
+    if state.definer_caller.is_some()
+        && !resolved
+        && let Some((code, message)) = Box::pin(temp_views::of_a_caller(database, stmt, &state.principal.name, state.current_tx())).await
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
     // What it does to a temporary table is done to no permanent one of the
     // same name (`after_table_ddl`, below). Read now: a dropped one is
     // forgotten by then.
@@ -16680,6 +16797,11 @@ where
                 Err((code, message)) => return fail_statement(state, stream, code, &message).await,
             };
             let text = temp_tables::rewrite(&temps, &text).unwrap_or(text);
+            if state.definer_caller.is_some()
+                && let Some((code, message)) = Box::pin(temp_views::of_a_caller(database, &text, &state.principal.name, state.current_tx())).await
+            {
+                return fail_statement(state, stream, code, &message).await;
+            }
             let text = match with_values_of_bodies(database, state, text).await {
                 Ok(text) => text,
                 Err((code, message)) => return fail_statement(state, stream, code, &message).await,
@@ -16718,7 +16840,7 @@ where
     }
     // Only whether there is one from here on, and its name apart: what is
     // below takes the session whole.
-    let reader = sequence_role.filter(|_| database.has_table(crate::core::rql::views::VIEW_TABLE)).map(str::to_string);
+    let reader = sequence_role.filter(|_| crate::core::rql::views::has_any(database)).map(str::to_string);
     let sequence_role = sequence_role.map(|_| ());
     // The rows of a query into a columnar table, written as a COPY's are.
     #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
@@ -16867,7 +16989,7 @@ where
     let _kept_view_rows;
     let mut stores_read = false;
     let mut view_locks_several = false;
-    let stmt = if database.has_table(crate::core::rql::views::VIEW_TABLE) {
+    let stmt = if crate::core::rql::views::has_any(database) {
         let session = crate::core::rql::view_marks::Who {
             role: state.principal.name.clone(),
             superuser: !policy_paths::held_role(state),
@@ -17261,7 +17383,7 @@ where
         .await;
         state.partition_internal = was_partition;
         state.policy_reads = around;
-        state.temp_tables.extend(hidden);
+        put_temporaries_back(state, hidden);
         return ran;
     }
     // A write to a table with triggers runs a row at a time
@@ -17275,7 +17397,7 @@ where
             trigger_exec::run_triggered_write(database, state, stream, stmt, firing, result_formats, omit_description, source).await;
         state.partition_internal = was_partition;
         state.policy_reads = around;
-        state.temp_tables.extend(hidden);
+        put_temporaries_back(state, hidden);
         return ran;
     }
     // Neither: the parents it reads are written out after all.
@@ -22067,6 +22189,11 @@ where
             fail_statement(state, stream, "0A000", &message).await?;
             return Ok(Some(true));
         }
+        // Whose outcome comes after its session, with which the view goes.
+        if database.views.temporary.changed_by(tx.id) {
+            fail_statement(state, stream, "0A000", "cannot PREPARE a transaction that has operated on temporary objects").await?;
+            return Ok(Some(true));
+        }
         if state.cursors.holds_of(tx.id) {
             fail_statement(state, stream, "0A000", "cannot PREPARE a transaction that has created a cursor WITH HOLD").await?;
             return Ok(Some(true));
@@ -22804,6 +22931,7 @@ where
                         restore = Some(settings.clone());
                         let target = t.savepoints[index].id;
                         database.transactions.rollback_savepoint(target);
+                        database.views.temporary.rolled_back_to(t.id, target);
                         let advisory = t.savepoints[index].advisory;
                         state.advisory.rollback_to(advisory);
                         let cursors = t.savepoints[index].cursors;
@@ -23280,7 +23408,7 @@ fn relation_named(database: &Database, state: &SessionState, acl: &[crate::core:
         return Named::Table(fields.into_iter().map(|f| f.name).collect());
     }
     let there = database.has_table(real)
-        || database.views.contains(name)
+        || database.views.contains(real)
         // Every relation made here has an owner.
         || acl.iter().any(|r| r.relation == name)
         || alter_objects::table_of_index(database, name).is_some()

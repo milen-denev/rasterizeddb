@@ -1216,6 +1216,18 @@ fn id_of(row: &AclRow) -> String {
 /// check that only reads them takes. Every statement of a role that is no
 /// superuser reads the ACL, and [`load`] copied all of it each time.
 pub async fn load_shared(database: &Arc<Database>, tx: Option<TxId>) -> Result<std::sync::Arc<Vec<AclRow>>, String> {
+    let rows = load_kept(database, tx).await?;
+    // (Those of the temporary views are written nowhere.)
+    Ok(database.views.temporary.with_rights(database, rows, tx))
+}
+
+/// Whether anything has an owner or a grant.
+pub(crate) fn has_any(database: &Database) -> bool {
+    database.has_table(ACL_TABLE) || database.views.temporary.any()
+}
+
+/// [`load_shared`] of the catalogue table.
+async fn load_kept(database: &Arc<Database>, tx: Option<TxId>) -> Result<std::sync::Arc<Vec<AclRow>>, String> {
     if !database.has_table(ACL_TABLE) {
         return Ok(std::sync::Arc::new(Vec::new()));
     }
@@ -1253,13 +1265,14 @@ pub fn unreadable(what: &str, e: &str) -> (&'static str, String) {
 /// trigger's function, for each row): while no transaction is writing the
 /// rows, the committed ones, cached, are what `tx` sees too.
 pub async fn load_settled(database: &Arc<Database>, tx: Option<TxId>) -> Result<std::sync::Arc<Vec<AclRow>>, String> {
-    let tx = if cache::settled(database).is_some() { None } else { tx };
-    load_shared(database, tx).await
+    let settled = if cache::settled(database).is_some() { None } else { tx };
+    let rows = load_kept(database, settled).await?;
+    Ok(database.views.temporary.with_rights(database, rows, tx))
 }
 
 /// Every row `tx` sees.
 pub async fn load(database: &Arc<Database>, tx: Option<TxId>) -> Result<Vec<AclRow>, String> {
-    if !database.has_table(ACL_TABLE) {
+    if !has_any(database) {
         return Ok(Vec::new());
     }
     load_shared(database, tx).await.map(|rows| (*rows).clone())
@@ -1291,6 +1304,9 @@ async fn load_uncached(database: &Arc<Database>, tx: Option<TxId>) -> Result<Vec
 /// Writes `row`, replacing one with its relation, grantee and privilege.
 pub async fn put(database: &Arc<Database>, row: &AclRow, tx: Option<TxId>) -> Result<(), String> {
     use crate::auth::quote;
+    if database.views.temporary.holds(&row.relation) {
+        return database.views.temporary.put_right(database, row, tx);
+    }
     if !database.has_table(ACL_TABLE) {
         run(database, ACL_TABLE_DDL, None).await?;
     }
@@ -1314,6 +1330,13 @@ pub async fn put(database: &Arc<Database>, row: &AclRow, tx: Option<TxId>) -> Re
 
 /// Deletes the rows `filter` (an SQL condition over the table) picks.
 pub async fn delete_where(database: &Arc<Database>, filter: &str, tx: Option<TxId>) -> Result<(), String> {
+    if database.views.temporary.any() {
+        database.views.temporary.delete_rights(database, filter, tx)?;
+        let of_one = filter.strip_prefix("relation = '").and_then(|f| f.split('\'').next());
+        if of_one.is_some_and(crate::core::rql::views::is_temporary) {
+            return Ok(());
+        }
+    }
     if !database.has_table(ACL_TABLE) {
         return Ok(());
     }
@@ -1388,6 +1411,10 @@ pub async fn rename_role(database: &Arc<Database>, from: &str, to: &str, tx: Opt
 /// Every row of `relation`, renamed to `to` (a renamed table keeps its
 /// owner and grants, and its comments).
 pub async fn rename(database: &Arc<Database>, relation: &str, to: &str, tx: Option<TxId>) -> Result<(), String> {
+    if database.views.temporary.holds(relation) {
+        // Moved with the view (`TemporaryViews::rename`).
+        return Ok(());
+    }
     crate::core::rql::comments::rename(database, relation, to, tx).await?;
     move_rows(database, relation, to, tx).await?;
     // (Last: a column that cannot be written does not keep the owner and the

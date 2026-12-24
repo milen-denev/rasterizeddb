@@ -2137,7 +2137,7 @@ async fn drop_role_privileges(
     tx: Option<crate::core::mvcc::TxId>,
 ) -> Result<(), String> {
     use crate::core::rql::privileges;
-    if !database.has_table(privileges::ACL_TABLE) {
+    if !privileges::has_any(database) {
         return Ok(());
     }
     let mut names = vec![name.to_string()];
@@ -2160,7 +2160,7 @@ async fn drop_role_privileges(
             .take(10)
             .map(|o| match o.strip_prefix('@').and_then(|k| k.split_once(':')) {
                 Some((kind, object)) => format!("{kind} {object}"),
-                None => o.to_string(),
+                None => crate::core::rql::temp_views::shown_name(o).unwrap_or(o).to_string(),
             })
             .collect();
         listed.sort_unstable();

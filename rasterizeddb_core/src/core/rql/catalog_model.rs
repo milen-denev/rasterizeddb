@@ -927,6 +927,8 @@ pub(crate) struct Model {
     /// The session's own temporary tables, listed in a schema of theirs
     /// ([`Model::list_temporaries`]).
     pub temporaries: Vec<Rel>,
+    /// The real name of each of those, by its oid.
+    pub real_names: Vec<(i64, String)>,
     pub roles: Vec<RoleRow>,
     /// `ALTER DATABASE … SET` values, `param=value`.
     pub database_config: Vec<String>,
@@ -994,6 +996,34 @@ impl Model {
         }
     }
 
+    /// The name `rel` is kept under in what is read by a relation's name.
+    fn name_kept<'m>(&'m self, rel: &'m Rel) -> &'m str {
+        self.real_names.iter().find(|(oid, _)| *oid == rel.oid).map_or(rel.name.as_str(), |(_, real)| real)
+    }
+
+    /// The schema and the name that `name`, a relation as it is kept, is
+    /// listed by.
+    fn name_listed<'m>(&'m self, name: &'m str) -> (&'static str, &'m str) {
+        let own = self.real_names.iter().find(|(_, real)| real == name);
+        match own.and_then(|(oid, _)| self.temporaries.iter().find(|r| r.oid == *oid)) {
+            Some(rel) => (crate::core::rql::own_temporaries::SCHEMA, rel.name.as_str()),
+            None => ("public", name),
+        }
+    }
+
+    /// Lists the session's temporary views, (the name it writes, the real
+    /// one), which the model was built with under their real names, as its
+    /// temporary tables are listed.
+    pub(crate) fn list_temporary_views(&mut self, own: &[(String, String)]) {
+        for (name, real) in own {
+            let Some(at) = self.rels.iter().position(|r| r.name == *real) else { continue };
+            let mut rel = self.rels.remove(at);
+            rel.name = name.clone();
+            self.real_names.push((rel.oid, real.clone()));
+            self.temporaries.push(rel);
+        }
+    }
+
     /// Lists the session's temporary tables, (the name it writes, the real
     /// one), under the names it writes. The oids are the real names', which
     /// no permanent table's is.
@@ -1017,6 +1047,7 @@ impl Model {
                 written(&mut constraint.definition);
             }
             let (bytes, tuples, index_bytes) = sizes.get(real).copied().unwrap_or((0, -1, 0));
+            self.real_names.push((oid_of(real), real.clone()));
             self.temporaries.push(Rel {
                 oid: oid_of(real),
                 name: name.clone(),
@@ -1975,7 +2006,7 @@ pub(crate) async fn build_model(
     ready_of: &(dyn Fn(&Relation) -> bool + Sync),
     sizes: &HashMap<String, (i64, i64, i64)>,
 ) -> Model {
-    let mut acl = if database.has_table(crate::core::rql::privileges::ACL_TABLE) {
+    let mut acl = if crate::core::rql::privileges::has_any(database) {
         crate::core::rql::privileges::load(database, tx)
             .await
             .unwrap_or_default()
@@ -2340,6 +2371,7 @@ pub(crate) async fn build_model(
         database: database.name.clone(),
         rels,
         temporaries: Vec::new(),
+        real_names: Vec::new(),
         roles,
         database_config,
         memberships,
@@ -2608,7 +2640,7 @@ pub(crate) fn publish(database: u64, model: StdArc<Model>) {
         true => model,
         false => {
             crate::core::rql::own_temporaries::keep_model(model.clone());
-            StdArc::new(Model { temporaries: Vec::new(), ..Model::clone(&model) })
+            StdArc::new(Model { temporaries: Vec::new(), real_names: Vec::new(), ..Model::clone(&model) })
         }
     };
     let mut guard = MODELS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2982,8 +3014,8 @@ pub fn dictionary_name(oid: i64) -> String {
 /// up as `1 << CmdType`; 0 for what is no relation.
 pub fn relation_is_updatable(oid: i64, triggers: bool) -> i32 {
     let Some(model) = lookup() else { return 0 };
-    let Some(rel) = model.rels.iter().find(|r| r.oid == oid && matches!(r.kind, "r" | "p" | "v")) else { return 0 };
-    model.writable.events(&rel.name, triggers, None) as i32
+    let Some(rel) = model.listed().find(|r| r.oid == oid && matches!(r.kind, "r" | "p" | "v")) else { return 0 };
+    model.writable.events(model.name_kept(rel), triggers, None) as i32
 }
 
 /// `pg_column_is_updatable(oid, attnum, triggers)`.
@@ -2991,8 +3023,8 @@ pub fn column_is_updatable(oid: i64, attnum: i64, triggers: bool) -> bool {
     use crate::pgwire::view_catalogue::updatable;
     let Ok(position) = usize::try_from(attnum - 1) else { return false };
     let Some(model) = lookup() else { return false };
-    let rel = model.rels.iter().find(|r| r.oid == oid && matches!(r.kind, "r" | "p" | "v"));
-    rel.is_some_and(|r| updatable(model.writable.column_events(&r.name, triggers, position)))
+    let rel = model.listed().find(|r| r.oid == oid && matches!(r.kind, "r" | "p" | "v"));
+    rel.is_some_and(|r| updatable(model.writable.column_events(model.name_kept(r), triggers, position)))
 }
 
 /// `pg_relation_is_publishable(oid)`: the oid names an ordinary or a
@@ -3774,7 +3806,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         t(&c.compression),
                         V::B(c.len > 0 && c.len <= 8),
                         t(alignment(c.len)),
-                        if column_grants { array_or_null(model.column_acl(&rel.name, &c.name)) } else { V::N },
+                        if column_grants { array_or_null(model.column_acl(model.name_kept(rel), &c.name)) } else { V::N },
                         V::N,
                         V::N,
                         V::N,
@@ -3789,7 +3821,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                 rel.columns.iter().filter_map(move |c| {
                     c.default.as_ref().map(|d| {
                         vec![
-                            V::I(oid_of(&format!("{}.{}.def", rel.name, c.name))),
+                            V::I(oid_of(&format!("{}.{}.def", model.name_kept(rel), c.name))),
                             V::I(rel.oid),
                             V::I(c.attnum),
                             t(d),
@@ -3803,12 +3835,13 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             .iter()
             .filter(|g| g.kind == "TABLE")
             .map(|g| {
+                let (schema, name) = model.name_listed(&g.object);
                 vec![
                     t(&g.grantor),
                     t(&g.grantee),
                     t(&model.database),
-                    t("public"),
-                    t(&g.object),
+                    t(schema),
+                    t(name),
                     t(&g.privilege),
                     t(if g.grantable { "YES" } else { "NO" }),
                     t(if g.privilege == "SELECT" { "YES" } else { "NO" }),
@@ -3819,12 +3852,13 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             .column_grants
             .iter()
             .map(|(g, column)| {
+                let (schema, name) = model.name_listed(&g.object);
                 vec![
                     t(&g.grantor),
                     t(&g.grantee),
                     t(&model.database),
-                    t("public"),
-                    t(&g.object),
+                    t(schema),
+                    t(name),
                     t(column),
                     t(&g.privilege),
                     t(if g.grantable { "YES" } else { "NO" }),
@@ -4250,7 +4284,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     V::N,
                     V::B(!rel.indexes.is_empty()),
                     V::B(false),
-                    V::B(model.triggers.iter().any(|t| t.table == rel.name)),
+                    V::B(model.triggers.iter().any(|t| t.table == model.name_kept(rel))),
                     V::B(rel.rls.0),
                 ]
             })
@@ -4281,7 +4315,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     V::I(rel.columns.len() as i64),
                     V::I(rel.constraints.iter().filter(|c| c.contype == "c").count() as i64),
                     V::B(false),
-                    V::B(model.triggers.iter().any(|t| t.table == rel.name)),
+                    V::B(model.triggers.iter().any(|t| t.table == model.name_kept(rel))),
                     V::B(false),
                     V::B(rel.rls.0),
                     V::B(rel.rls.1),
@@ -4710,6 +4744,7 @@ mod tests {
             database: "shop".to_string(),
             rels: vec![table, rel("big_orders", "v"), rel("ticket_no", "S")],
             temporaries: Vec::new(),
+            real_names: Vec::new(),
             roles: vec![RoleRow {
                 oid: BOOTSTRAP_ROLE,
                 name: "postgres".to_string(),

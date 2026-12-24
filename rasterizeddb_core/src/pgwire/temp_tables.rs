@@ -10,6 +10,9 @@
 //! first on PostgreSQL's search path. `ON COMMIT DELETE ROWS` and `ON COMMIT
 //! DROP` act when the transaction that holds them ends; `DISCARD TEMP` and
 //! `DISCARD ALL` drop them all.
+//!
+//! The session's temporary views are named here too (`temp_views`): what is
+//! written of a reference to a table is written of one to a view.
 
 use super::*;
 use crate::core::rql::lock_set::{self, Tok};
@@ -33,6 +36,8 @@ pub(crate) struct TempTable {
     /// The table's real name.
     pub(super) real: String,
     pub(super) on_commit: OnCommit,
+    /// A view, which no table has the real name of (`temp_views`).
+    pub(super) view: bool,
 }
 
 fn ident(word: &str) -> String {
@@ -65,8 +70,8 @@ struct CreateTemp {
 
 /// `CREATE TABLE pg_temp.t` as the `CREATE TEMP TABLE t` it is: the schema
 /// makes a table temporary without the word. (It made a permanent `t`.)
-/// `None` for any other statement; an `UNLOGGED` one is refused, and a view
-/// or a sequence, as with the word.
+/// `None` for any other statement (a view's is `temp_views::as_meant`); an
+/// `UNLOGGED` one is refused, and a sequence, as with the word.
 pub(super) fn as_temporary(stmt: &str) -> Option<Result<String, (&'static str, String)>> {
     if !crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "CREATE")
         || !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"pg_temp")
@@ -87,8 +92,8 @@ pub(super) fn as_temporary(stmt: &str) -> Option<Result<String, (&'static str, S
     if kw(at, "OR") && kw(at + 1, "REPLACE") {
         at += 2;
     }
-    let other = ["VIEW", "SEQUENCE"].into_iter().find(|w| kw(at, *w));
-    if !kw(at, "TABLE") && other.is_none() {
+    let sequence = kw(at, "SEQUENCE");
+    if !kw(at, "TABLE") && !sequence {
         return None;
     }
     let table = at;
@@ -106,8 +111,8 @@ pub(super) fn as_temporary(stmt: &str) -> Option<Result<String, (&'static str, S
     if !theirs || toks.get(at + 1) != Some(&Tok::Punct('.')) {
         return None;
     }
-    if let Some(what) = other {
-        return Some(Err(("0A000", format!("CREATE TEMPORARY {what} is not supported yet"))));
+    if sequence {
+        return Some(Err(("0A000", "CREATE TEMPORARY SEQUENCE is not supported yet".to_string())));
     }
     if unlogged {
         return Some(Err(("42P16", "only temporary relations may be created in temporary schemas".to_string())));
@@ -199,7 +204,7 @@ pub(super) fn names_dropped(temps: &[TempTable], stmt: &str, dropped: &[String])
 /// Forgets the temporary tables whose real table is gone (a rolled-back
 /// create, a committed drop).
 fn prune(database: &Database, state: &mut SessionState) {
-    state.temp_tables.retain(|t| database.has_table(&t.real));
+    state.temp_tables.retain(|t| t.view || database.has_table(&t.real));
 }
 
 /// The session's temporary tables, for the catalogues `stmt` may read
@@ -343,7 +348,7 @@ where
     match ran {
         Ok(tag) => {
             state.temp_tables.retain(|t| t.real != real);
-            state.temp_tables.push(TempTable { name: create.name, real, on_commit: create.on_commit });
+            state.temp_tables.push(TempTable { name: create.name, real, on_commit: create.on_commit, view: false });
             let tag = if tag.starts_with("SELECT") { tag } else { "CREATE TABLE".to_string() };
             send_command_complete(stream, &tag).await?;
         }
@@ -360,7 +365,7 @@ where
 /// `IMPORT CRDB INTO t FROM p`, `ALTER TABLE t`, `CREATE INDEX … ON t`, and
 /// what a foreign key of those two `REFERENCES` or an `ALTER` attaches.
 /// `None` for any other.
-fn placed(toks: &[Tok<'_>]) -> Option<Vec<usize>> {
+pub(super) fn placed(toks: &[Tok<'_>]) -> Option<Vec<usize>> {
     let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
     let after = |w: &str, from: usize| (from..toks.len()).find(|&i| kw(i, w)).map(|i| i + 1);
     let first = if kw(0, "COPY") {
@@ -420,8 +425,135 @@ pub(super) fn follow_rename(database: &Database, state: &mut SessionState, ddl: 
     if !database.has_table(to) || state.temp_tables.iter().any(|t| t.real == *to) {
         return;
     }
-    let renamed = TempTable { name: new.to_string(), real: to.clone(), on_commit: was.on_commit };
+    let renamed = TempTable { name: new.to_string(), real: to.clone(), on_commit: was.on_commit, view: was.view };
     state.temp_tables.push(renamed);
+}
+
+/// The tokens that name each relation in a statement about relations as
+/// objects: `DROP VIEW v, w`, `ALTER VIEW v`, `COMMENT ON VIEW v`, `COMMENT ON
+/// COLUMN v.c`, `GRANT … ON v, w TO …`, `REVOKE`, and a trigger's or a
+/// policy's `… ON v`. `None` for any other.
+pub(super) fn places_of_objects(toks: &[Tok<'_>]) -> Option<Vec<std::ops::Range<usize>>> {
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    let one = |at: usize| lock_set::relation_span_at(toks, at).map(|(_, first, next)| first..next);
+    let list = |mut at: usize| {
+        let mut out = Vec::new();
+        while let Some(name) = one(at) {
+            at = name.end + 1;
+            out.push(name);
+            if toks.get(at - 1) != Some(&Tok::Punct(',')) {
+                break;
+            }
+        }
+        out
+    };
+    let on = |from: usize| (from..toks.len()).find(|&i| kw(i, "ON")).map(|i| i + 1);
+    if (kw(0, "DROP") || kw(0, "ALTER")) && kw(1, "VIEW") {
+        let at = if kw(2, "IF") && kw(3, "EXISTS") { 4 } else { 2 };
+        return Some(if kw(0, "DROP") { list(at) } else { one(at).into_iter().collect() });
+    }
+    if kw(0, "COMMENT") && kw(1, "ON") {
+        if kw(2, "VIEW") || kw(2, "TABLE") {
+            return Some(one(3).into_iter().collect());
+        }
+        // (The last of the names is the column's.)
+        let named = if kw(2, "COLUMN") { one(3)? } else { return None };
+        return (named.len() >= 3).then(|| vec![named.start..named.end - 2]);
+    }
+    if kw(0, "GRANT") || kw(0, "REVOKE") {
+        let mut at = on(1)?;
+        if kw(at, "TABLE") {
+            at += 1;
+        } else if toks.get(at + 1).is_some_and(|t| matches!(t, Tok::Word { .. }) && !(lock_set::is_kw(t, "TO") || lock_set::is_kw(t, "FROM"))) {
+            // `ON SCHEMA s`, `ON ALL TABLES IN SCHEMA s`.
+            return None;
+        }
+        return Some(list(at));
+    }
+    let what = (1..5).find(|&i| kw(i, "TRIGGER") || kw(i, "POLICY"))?;
+    let made = kw(0, "CREATE") && (what == 1 || kw(1, "OR") || kw(1, "CONSTRAINT"));
+    let changed = (kw(0, "DROP") || kw(0, "ALTER")) && what == 1;
+    if !(made || changed) {
+        return None;
+    }
+    one(on(what + 1)?).map(|name| vec![name])
+}
+
+/// The one of `temps` that `written`, a relation's name in a statement,
+/// means: by its name, or as `pg_temp`'s. `public.t` is the permanent table.
+pub(super) fn meant_by<'t>(temps: &'t [TempTable], written: &str) -> Option<&'t TempTable> {
+    let (toks, _) = lock_set::tokens_spanned(written);
+    let (name, first, next) = lock_set::relation_span_at(&toks, 0)?;
+    if next - first > 1 && !is_own_schema(toks.get(first)?) {
+        return None;
+    }
+    temps.iter().find(|t| t.name == name)
+}
+
+/// Whether `word` is the schema of the session's own.
+fn is_own_schema(word: &Tok<'_>) -> bool {
+    let Tok::Word { text, quoted } = word else { return false };
+    let name = lock_set::column_key(text, *quoted);
+    name == "pg_temp" || name == crate::core::rql::own_temporaries::SCHEMA
+}
+
+/// The queries of a `WITH` in `sql`: each its name, and where in `sql` a
+/// relation of that name is it, and no table. In `WITH t AS (SELECT * FROM t)
+/// SELECT * FROM t` the first is the table.
+fn with_items(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>]) -> Vec<(String, std::ops::Range<usize>)> {
+    let mut out = Vec::new();
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"with") {
+        return out;
+    }
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    let punct = |i: usize, c: char| toks.get(i) == Some(&Tok::Punct(c));
+    // The name of the item at `at` and where its query's parentheses open.
+    let item = |mut at: usize| {
+        let Some(Tok::Word { text, quoted }) = toks.get(at) else { return None };
+        let name = lock_set::column_key(text, *quoted);
+        at += 1;
+        if punct(at, '(') {
+            at = lock_set::past_parens(toks, at);
+        }
+        if !kw(at, "AS") {
+            return None;
+        }
+        at += 1;
+        while kw(at, "NOT") || kw(at, "MATERIALIZED") {
+            at += 1;
+        }
+        punct(at, '(').then_some((name, at))
+    };
+    for with in (0..toks.len()).filter(|&i| kw(i, "WITH")) {
+        let recursive = kw(with + 1, "RECURSIVE");
+        let mut next = item(if recursive { with + 2 } else { with + 1 });
+        if next.is_none() {
+            continue;
+        }
+        // The statement ends with the parentheses it stands in.
+        let mut depth = 0usize;
+        let end = (with..toks.len()).find(|&i| {
+            match toks[i] {
+                Tok::Punct('(') => depth += 1,
+                Tok::Punct(')') if depth == 0 => return true,
+                Tok::Punct(')') => depth -= 1,
+                _ => {}
+            }
+            false
+        });
+        let end = end.map_or(sql.len(), |i| spans.get(i).map_or(sql.len(), |s| s.start));
+        while let Some((name, open)) = next {
+            let past = lock_set::past_parens(toks, open);
+            let from = if recursive { with } else { past };
+            out.push((name, spans.get(from).map_or(end, |s| s.start)..end));
+            // (`SEARCH … SET a`, `CYCLE …` may stand between two of them.)
+            next = (past..toks.len())
+                .take_while(|&i| !(punct(i, '(') || ["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "VALUES", "TABLE"].iter().any(|w| kw(i, w))))
+                .filter(|&i| punct(i, ','))
+                .find_map(|i| item(i + 1));
+        }
+    }
+    out
 }
 
 /// [`rewrite`] of a statement that changes or drops a table; `None` for any
@@ -437,8 +569,9 @@ pub(super) fn rewrite_ddl(temps: &[TempTable], sql: &str) -> Option<String> {
     let first = words.next()?.to_ascii_uppercase();
     let second = words.next().unwrap_or_default().to_ascii_uppercase();
     let ddl = match first.as_str() {
-        "DROP" | "ALTER" => second == "TABLE",
+        "DROP" | "ALTER" => matches!(second.as_str(), "TABLE" | "VIEW"),
         "CREATE" => matches!(second.as_str(), "INDEX" | "UNIQUE"),
+        "COMMENT" | "GRANT" | "REVOKE" => temps.iter().any(|t| t.view),
         "TRUNCATE" => true,
         _ => false,
     };
@@ -499,18 +632,33 @@ pub(super) fn rewrite(temps: &[TempTable], sql: &str) -> Option<String> {
     // Names by position, none with an alias: read as a query's these had
     // one written after them, or were missed and the permanent table taken.
     let (toks, spans) = lock_set::tokens_spanned(sql);
+    if temps.iter().any(|t| t.view)
+        && let Some(places) = places_of_objects(&toks)
+    {
+        for at in places {
+            let (Some(first), Some(last)) = (spans.get(at.start), spans.get(at.end - 1)) else { continue };
+            let span = first.start..last.end;
+            if let Some(view) = meant_by(temps, &sql[span.clone()]).filter(|t| t.view) {
+                edits.push((span, crate::core::rql::views::quote_ident(&view.real)));
+            }
+        }
+        if !edits.is_empty() || !lock_set::is_kw(&toks[0], "CREATE") {
+            return written_with(sql, edits);
+        }
+    }
     if let Some(places) = placed(&toks) {
         for at in places {
             let Some((name, start, next)) = lock_set::relation_span_at(&toks, at) else { continue };
             let (Some(first), Some(last), Some(real)) = (spans.get(start), spans.get(next - 1), real_of(&name)) else { continue };
             let span = first.start..last.end;
-            let written = &sql[span.clone()];
-            if next - start > 1 && !written.to_ascii_lowercase().starts_with("pg_temp.") {
+            if next - start > 1 && !is_own_schema(&toks[start]) {
                 continue;
             }
             edits.push((span, crate::core::rql::views::quote_ident(real)));
-            // Renamed, it stays the session's own (`follow_rename`).
-            if let Some((to, new)) = renamed_to(sql, &toks, &spans, next)
+            // Renamed, a table stays the session's own (`follow_rename`); a
+            // view is given its new real name where it is renamed.
+            if !temps.iter().any(|t| t.view && t.real == real)
+                && let Some((to, new)) = renamed_to(sql, &toks, &spans, next)
                 && let Some(new) = beside(real, &name, &new)
             {
                 edits.push((to, crate::core::rql::views::quote_ident(&new)));
@@ -525,12 +673,17 @@ pub(super) fn rewrite(temps: &[TempTable], sql: &str) -> Option<String> {
             .iter()
             .any(|w| w.qualifier && w.name == name)
     };
+    let items = with_items(sql, &toks, &spans);
     for r in crate::core::rql::lock_set::relation_references(sql) {
         let Some(real) = real_of(&r.name) else { continue };
         // `public.t` names the permanent table; `pg_temp.t` or `t` the
         // temporary one.
         let written = &sql[r.span.clone()];
-        if written.contains('.') && !written.to_ascii_lowercase().starts_with("pg_temp.") {
+        if written.contains('.') && meant_by(temps, written).is_none() {
+            continue;
+        }
+        // The rows of a WITH, which is nearer than any table.
+        if !r.is_written() && !written.contains('.') && items.iter().any(|(name, of)| *name == r.name && of.contains(&r.span.start)) {
             continue;
         }
         let quoted = crate::core::rql::views::quote_ident(real);
@@ -587,8 +740,10 @@ pub(super) fn rewrite(temps: &[TempTable], sql: &str) -> Option<String> {
                     };
                     let mut span_start = start;
                     // `pg_temp.t`.
-                    if start >= 8 && bytes[start - 8..start].eq_ignore_ascii_case(b"pg_temp.") {
-                        span_start = start - 8;
+                    for schema in ["pg_temp.", "pg_temp_3."] {
+                        if start >= schema.len() && sql.get(start - schema.len()..start).is_some_and(|s| s.eq_ignore_ascii_case(schema)) {
+                            span_start = start - schema.len();
+                        }
                     }
                     let after_dot = span_start == start && start > 0 && bytes[start - 1] == b'.';
                     if !after_dot && bytes.get(end) != Some(&b'.') {
@@ -710,7 +865,12 @@ fn merge_target(sql: &str, at: usize) -> Option<(std::ops::Range<usize>, String,
 async fn drop_where(database: &Arc<Database>, state: &mut SessionState, which: impl Fn(&TempTable) -> bool) {
     let (dropped, kept): (Vec<TempTable>, Vec<TempTable>) = std::mem::take(&mut state.temp_tables).into_iter().partition(|t| which(t));
     state.temp_tables = kept;
-    for t in dropped {
+    // The views over them first. (No transaction holds either.)
+    let gone: Vec<String> = dropped.iter().filter(|t| !t.view).map(|t| t.real.clone()).collect();
+    if !gone.is_empty() {
+        database.views.temporary.drop_readers(&gone);
+    }
+    for t in dropped.into_iter().filter(|t| !t.view) {
         let sql = format!("DROP TABLE IF EXISTS {}", crate::core::rql::views::quote_ident(&t.real));
         if let Err(e) = crate::core::rql::executor::run_statement(&sql, database, crate::core::mvcc::transaction::FROZEN_TX).await {
             log::warn!("temporary table {} could not be dropped: {e}", t.name);
@@ -721,6 +881,11 @@ async fn drop_where(database: &Arc<Database>, state: &mut SessionState, which: i
 /// Every one of the session's temporary tables, dropped: at its end, and for
 /// `DISCARD TEMP` and `DISCARD ALL`.
 pub(super) async fn drop_all(database: &Arc<Database>, state: &mut SessionState) {
+    if let Some(hold) = state.temp_views.take() {
+        hold.clear();
+        state.temp_views_seen = None;
+        state.temp_tables.retain(|t| !t.view);
+    }
     if !state.temp_tables.is_empty() {
         drop_where(database, state, |_| true).await;
     }
@@ -747,7 +912,7 @@ mod tests {
 
     #[test]
     fn the_rows_of_a_trigger_are_read_and_not_written() {
-        let temps = vec![TempTable { name: "n".into(), real: "__cte_n".into(), on_commit: OnCommit::Transition }];
+        let temps = vec![TempTable { name: "n".into(), real: "__cte_n".into(), on_commit: OnCommit::Transition, view: false }];
         assert_eq!(rewrite(&temps, "INSERT INTO log SELECT id FROM n").as_deref(), Some("INSERT INTO log SELECT id FROM \"__cte_n\" AS n"));
         for ddl in ["DROP TABLE n", "TRUNCATE n", "ALTER TABLE n ADD COLUMN a int", "CREATE INDEX i ON n (id)"] {
             assert_eq!(rewrite(&temps, ddl), None, "{ddl}");
@@ -773,8 +938,8 @@ mod tests {
             assert_eq!(of(sql), Some(Ok(expected.to_string())), "{sql}");
         }
         assert_eq!(of("CREATE UNLOGGED TABLE pg_temp.t (a INT)"), Some(Err("42P16")));
-        assert_eq!(of("CREATE OR REPLACE VIEW pg_temp.v AS SELECT 1"), Some(Err("0A000")));
-        for sql in ["CREATE TABLE pg_temp (a INT)", "CREATE TABLE t (a text DEFAULT 'pg_temp.t')", "SELECT 1 FROM pg_temp.t"] {
+        assert_eq!(of("CREATE SEQUENCE pg_temp.s"), Some(Err("0A000")));
+        for sql in ["CREATE OR REPLACE VIEW pg_temp.v AS SELECT 1", "CREATE TABLE pg_temp (a INT)", "CREATE TABLE t (a text DEFAULT 'pg_temp.t')", "SELECT 1 FROM pg_temp.t"] {
             assert_eq!(of(sql), None, "{sql}");
         }
     }
@@ -792,7 +957,7 @@ mod tests {
 
     #[test]
     fn references_are_written_as_the_real_name() {
-        let temps = vec![TempTable { name: "t".into(), real: "__cte_tmp_1_t".into(), on_commit: OnCommit::PreserveRows }];
+        let temps = vec![TempTable { name: "t".into(), real: "__cte_tmp_1_t".into(), on_commit: OnCommit::PreserveRows, view: false }];
         assert_eq!(
             rewrite(&temps, "SELECT t.a FROM t JOIN u ON u.a = t.a").as_deref(),
             Some("SELECT t.a FROM \"__cte_tmp_1_t\" AS t JOIN u ON u.a = t.a")
@@ -855,6 +1020,38 @@ mod tests {
             ("ALTER TABLE t RENAME a TO b", "ALTER TABLE \"__cte_tmp_1_t\" RENAME a TO b"),
         ] {
             assert_eq!(rewrite(&temps, sql).as_deref(), Some(expected), "{sql}");
+        }
+        // The rows of a WITH are nearer than a table.
+        for (sql, expected) in [
+            ("WITH t AS (SELECT 9 AS a) SELECT * FROM t", None),
+            ("WITH t AS (SELECT a FROM t) SELECT * FROM t", Some(format!("WITH t AS (SELECT a FROM {real} AS t) SELECT * FROM t"))),
+            ("WITH RECURSIVE t AS (SELECT 1 AS a UNION SELECT a + 1 FROM t WHERE a < 3) SELECT * FROM t", None),
+            ("SELECT * FROM (WITH t AS (SELECT 1 AS a) SELECT * FROM t) x, t", Some(format!("SELECT * FROM (WITH t AS (SELECT 1 AS a) SELECT * FROM t) x, {real} AS t"))),
+            ("WITH t AS (SELECT 1 AS a), u AS (SELECT * FROM t) SELECT * FROM u", None),
+            ("WITH t AS (SELECT 1 AS a) INSERT INTO t SELECT a FROM t", Some(format!("WITH t AS (SELECT 1 AS a) INSERT INTO {real} SELECT a FROM t"))),
+            ("SELECT * FROM pg_temp_3.t", Some(format!("SELECT * FROM {real} AS t"))),
+        ] {
+            assert_eq!(rewrite(&temps, sql), expected, "{sql}");
+        }
+        // Statements about a view, which a table's name is not taken for.
+        let view = |name: &str| TempTable { name: name.into(), real: format!("__cte_tmp_1_{name}"), on_commit: OnCommit::PreserveRows, view: true };
+        let both = vec![temps[0].clone(), view("v"), view("w")];
+        let (v, w) = ("\"__cte_tmp_1_v\"", "\"__cte_tmp_1_w\"");
+        for (sql, expected) in [
+            ("DROP VIEW IF EXISTS v, u, pg_temp.w CASCADE", Some(format!("DROP VIEW IF EXISTS {v}, u, {w} CASCADE"))),
+            ("ALTER VIEW v RENAME TO w", Some(format!("ALTER VIEW {v} RENAME TO w"))),
+            ("ALTER TABLE v RENAME COLUMN v TO w", Some(format!("ALTER TABLE {v} RENAME COLUMN v TO w"))),
+            ("COMMENT ON VIEW v IS 'w'", Some(format!("COMMENT ON VIEW {v} IS 'w'"))),
+            ("COMMENT ON COLUMN pg_temp.v.w IS 'v'", Some(format!("COMMENT ON COLUMN {v}.w IS 'v'"))),
+            ("COMMENT ON COLUMN u.v IS 'v'", None),
+            ("GRANT SELECT (v) ON TABLE v, w TO v", Some(format!("GRANT SELECT (v) ON TABLE {v}, {w} TO v"))),
+            ("REVOKE ALL ON v FROM w", Some(format!("REVOKE ALL ON {v} FROM w"))),
+            ("GRANT USAGE ON SCHEMA v TO w", None),
+            ("DROP VIEW public.v", None),
+            ("DROP TABLE v", Some(format!("DROP TABLE {v}"))),
+            ("SELECT * FROM v FOR UPDATE", Some(format!("SELECT * FROM {v} AS v FOR UPDATE"))),
+        ] {
+            assert_eq!(rewrite(&both, sql), expected, "{sql}");
         }
     }
 }

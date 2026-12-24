@@ -855,8 +855,9 @@ pub(super) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             for (name, reads) in &model.view_reads {
                 for read in reads {
                     let Some(rel) = model.rels.iter().find(|r| r.name.eq_ignore_ascii_case(read)) else { continue };
-                    if model.owned_by_viewer(&rel.name) && model.rels.iter().any(|r| r.name == *name && r.kind == "v") {
-                        rows.push(vec![database(), public(), t(name), database(), public(), t(&rel.name)]);
+                    let (schema, shown) = model.name_listed(name);
+                    if model.owned_by_viewer(&rel.name) && model.listed().any(|r| r.kind == "v" && model.name_kept(r) == *name) {
+                        rows.push(vec![database(), t(schema), t(shown), database(), public(), t(&rel.name)]);
                     }
                 }
             }

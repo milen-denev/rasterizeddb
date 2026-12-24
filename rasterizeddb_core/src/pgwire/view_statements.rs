@@ -609,12 +609,16 @@ where
     // Every relation the query names must exist, and must not be the view.
     let deps = views::query_deps(&query);
     // A temporary table (its own name by now) is its session's and goes with
-    // it; a view is kept, for every session and on every node.
-    if let Some(dep) = deps.iter().find(|d| d.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX)) {
+    // it; a view is kept, for every session and on every node, unless it is
+    // temporary too (`temp_views::as_meant`).
+    let temporary = views::is_temporary(&name);
+    if !(temporary && kind == ViewKind::View)
+        && let Some(dep) = deps.iter().find(|d| d.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX))
+    {
         let message = match kind {
             ViewKind::View => {
                 let own = state.temp_tables.iter().find(|t| t.real.eq_ignore_ascii_case(dep)).map_or("a temporary table", |t| t.name.as_str());
-                format!("view \"{name}\" over the temporary table \"{own}\" would be a temporary view, which is not supported here: use a WITH clause, or a table that is not temporary")
+                format!("view \"{name}\" over the temporary relation \"{own}\" would be a temporary view, which is not supported here")
             }
             _ => "materialized views must not use temporary tables or views".to_string(),
         };
@@ -825,6 +829,10 @@ where
     if let Err(e) = views::store(database, &view, existing.is_some(), tx).await {
         return fail_statement(state, stream, sqlstate_for(&e), &e).await;
     }
+    // (Whichever way the statement came here.)
+    if temporary && existing.is_none() {
+        Box::pin(privilege_statements::record_owner(database, state, &view.name)).await;
+    }
     // A materialized view reports its rows as `SELECT n`, as PostgreSQL's.
     let tag = if kind == ViewKind::View || tag.starts_with("SELECT") { tag } else { "SELECT 0".to_string() };
     send_command_complete(stream, &tag).await
@@ -841,7 +849,7 @@ pub(super) async fn drop_order(
     cascade: bool,
     tx: Option<TxId>,
 ) -> Result<Vec<ViewDef>, views::Refusal> {
-    let all = views::load(database, None, tx).await.map_err(|e| ("XX000", e))?;
+    let all = views::load_every(database, tx).await.map_err(|e| ("XX000", e))?;
     let mut targets: Vec<ViewDef> = Vec::new();
     for name in names {
         match all.iter().find(|v| v.name == *name) {
@@ -1096,7 +1104,11 @@ where
     {
         return fail_statement(state, stream, "42809", &format!("\"{from}\" is not a {}", kind.noun())).await;
     }
-    if database.has_table(to) && !(view.kind == ViewKind::Materialized && to == from)
+    // One that is temporary stays so, under a name beside its own.
+    let own = views::is_temporary(from).then(|| crate::core::rql::temp_views::beside(from, to)).flatten();
+    let to = own.as_deref().unwrap_or(to);
+    if own.is_some() && state.temp_tables.iter().any(|t| t.real == to)
+        || database.has_table(to) && !(view.kind == ViewKind::Materialized && to == from)
         || matches!(views::lookup(database, to, tx).await, Ok(Some(_)))
     {
         return fail_statement(state, stream, "42P07", &format!("relation \"{to}\" already exists")).await;
@@ -1114,7 +1126,9 @@ where
         return fail_statement(state, stream, sqlstate_for(&e), &e).await;
     }
     #[cfg(feature = "columnar")]
-    if let Err(e) = super::declared_partition_statements::settling::view_renamed(database, tx, from, to).await {
+    if own.is_none()
+        && let Err(e) = super::declared_partition_statements::settling::view_renamed(database, tx, from, to).await
+    {
         return fail_statement(state, stream, sqlstate_for(&e), &e).await;
     }
     send_command_complete(stream, verb).await
@@ -1189,13 +1203,13 @@ pub(super) async fn column_change(
     use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
     let holds = |word: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(stmt, word);
     let Some(table) = tables.first().copied() else { return ColumnChange::Unseen };
-    if !(holds(b"RENAME") || holds(b"DROP") || holds(b"TYPE") || holds(b"EXPRESSION")) || !database.has_table(views::VIEW_TABLE) {
+    if !(holds(b"RENAME") || holds(b"DROP") || holds(b"TYPE") || holds(b"EXPRESSION")) || !views::has_any(database) {
         return ColumnChange::Unseen;
     }
     // (What does not parse is the engine's to refuse.)
     let text = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
     let Ok(actions) = parse_alter_table_actions(&crate::core::sql_scan::fold_core_statement(&text)) else { return ColumnChange::Unseen };
-    let all = match views::load(database, None, tx).await {
+    let all = match views::load_every(database, tx).await {
         Ok(all) => all,
         Err(e) => return ColumnChange::Refused("XX000", e),
     };
@@ -1353,6 +1367,7 @@ async fn expand_and_lock(
         statement_snapshot::under(now, views::expand(database, stmt, tx, options))
     };
     let mut read_at = Settled::mark_of(database, views::VIEW_TABLE);
+    let mut temporary_at = database.views.temporary.generation();
     let mut expanded = expand().await?;
     // (A block that failed answers nothing, and waits for nobody.)
     if expanded.is_none() || state.transaction.as_ref().is_some_and(|t| t.failed) {
@@ -1362,10 +1377,11 @@ async fn expand_and_lock(
         let Some(text) = expanded.as_deref() else { break };
         let locked = crate::core::rql::executor::lock_statement_set(database, text).await;
         locked.map_err(|e| (sqlstate_for(&e), e))?;
-        if read_at.still(database) {
+        if read_at.still(database) && database.views.temporary.generation() == temporary_at {
             break;
         }
         read_at = Settled::mark_of(database, views::VIEW_TABLE);
+        temporary_at = database.views.temporary.generation();
         let again = expand().await?;
         if again == expanded {
             break;
@@ -1582,7 +1598,7 @@ where
                 return Ok(false);
             }
             // The views reading the tables, which go first with CASCADE.
-            let all = views::load(database, None, tx).await.unwrap_or_default();
+            let all = views::load_every(database, tx).await.unwrap_or_default();
             let readers: Vec<String> = all
                 .iter()
                 .filter(|v| v.deps.iter().any(|d| tables.iter().any(|t| t.eq_ignore_ascii_case(d))))

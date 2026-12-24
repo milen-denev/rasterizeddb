@@ -526,6 +526,12 @@ impl Objects {
         name: &str,
         tx: Option<TxId>,
     ) -> Result<(String, Option<Vec<String>>), (&'static str, String)> {
+        if database.views.temporary.holds(name) {
+            let view = crate::core::rql::views::lookup(database, name, tx).await.map_err(unread)?;
+            if let Some(view) = view {
+                return Ok((view.name, Some(view.columns)));
+            }
+        }
         if self.relations.is_none() {
             let gone = self.gone(database, tx);
             let mut names: Vec<String> =
@@ -818,6 +824,15 @@ pub async fn store(database: &Arc<Database>, comment: &Comment, tx: Option<TxId>
         return Err(refusal);
     }
     let internal = |e: String| ("XX000", e);
+    // A temporary view's is written nowhere.
+    let of_a_view = match &target {
+        Target::Relation(name) => Some((name, None)),
+        Target::Column { table, column } => Some((table, Some(column.as_str()))),
+        _ => None,
+    };
+    if let Some((name, column)) = of_a_view.filter(|(name, _)| database.views.temporary.holds(name)) {
+        return database.views.temporary.comment(database, name, column, comment.body.as_deref(), tx).map_err(|e| ("40001", e));
+    }
     if !database.has_table(COMMENT_TABLE) {
         if comment.body.is_none() {
             return Ok(());
@@ -957,6 +972,17 @@ pub fn load(database: &Arc<Database>, tx: Option<TxId>) -> Boxed<'_, Vec<Stored>
                 out.push(stored);
             }
         }
+        // Those on the session's temporary views.
+        let own = crate::core::rql::own_temporaries::all().filter(|_| database.views.temporary.any());
+        for (_, real) in own.iter().flat_map(|own| own.iter()) {
+            for (column, body) in database.views.temporary.comments(database, real, tx) {
+                let target = match column {
+                    Some(column) => Target::Column { table: real.clone(), column },
+                    None => Target::Relation(real.clone()),
+                };
+                out.push(Stored { target, body });
+            }
+        }
         out
     })
 }
@@ -1067,6 +1093,10 @@ pub(crate) fn rename_column<'a>(
     to: &str,
     tx: Option<TxId>,
 ) -> Boxed<'a, Result<(), String>> {
+    if database.views.temporary.holds(table) {
+        let done = database.views.temporary.rename_commented(database, table, from, to, tx);
+        return Box::pin(async move { done });
+    }
     let (table, from, to) = (table.to_string(), from.to_string(), to.to_string());
     follow(database, tx, move |target| match target {
         Target::Column { table: t, column } if t.eq_ignore_ascii_case(&table) && column.eq_ignore_ascii_case(&from) => {
@@ -1100,6 +1130,9 @@ fn follow<'a>(
 
 /// A column's `attnum`, as `pg_attribute` numbers it.
 fn attnum(database: &Arc<Database>, table: &str, column: &str) -> Option<i64> {
+    if database.views.temporary.holds(table) {
+        return database.views.temporary.column_at(table, column);
+    }
     let view = database.schema_view(table)?;
     let mut fields: Vec<_> = view
         .schema()

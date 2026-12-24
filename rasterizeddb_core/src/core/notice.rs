@@ -218,7 +218,10 @@ pub fn push(severity: &'static str, sqlstate: &'static str, message: impl Into<S
 }
 
 /// [`push`], of a notice with its fields.
-pub fn push_notice(notice: Notice) -> bool {
+pub fn push_notice(mut notice: Notice) -> bool {
+    if let Some(shown) = crate::core::rql::temp_views::as_shown(&notice.message) {
+        notice.message = shown;
+    }
     let mut notice = Some(notice);
     let collected = NOTICES
         .try_with(|n| n.borrow_mut().notices.push(notice.take().expect("taken once")))

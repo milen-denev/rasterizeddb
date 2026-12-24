@@ -2038,7 +2038,7 @@ async fn relation_oid(
     }
     let own = format!("_{name}");
     let temporary = database.relation_names().iter().any(|n| n.starts_with("__cte_tmp_") && n.ends_with(&own));
-    temporary.then(|| catalog_model::oid_of(name))
+    (temporary || database.views.temporary.any_called(name)).then(|| catalog_model::oid_of(name))
 }
 
 /// The oid of the session's temporary table `name`, or of an index of one, as
@@ -2046,7 +2046,7 @@ async fn relation_oid(
 /// result's columns name their table by.
 fn temporary_oid(database: &Database, own: &[(String, String)], name: &str) -> Option<i64> {
     use crate::core::rql::{catalog_model, own_temporaries};
-    if let Some((_, real)) = own.iter().find(|(n, real)| n == name && database.has_table(real)) {
+    if let Some((_, real)) = own.iter().find(|(n, real)| n == name && (database.has_table(real) || database.views.temporary.holds(real))) {
         return Some(catalog_model::oid_of(real));
     }
     own.iter().find_map(|(n, real)| {
