@@ -494,7 +494,7 @@ impl<'a> Reader<'a> {
     }
 
     fn query_columns_now(&self, lo: usize, hi: usize) -> Option<Vec<Column>> {
-        let (_, main) = self.main(lo, hi)?;
+        let main = if self.is(lo, "MERGE") { lo } else { self.main(lo, hi)?.1 };
         if self.paren(main) {
             return self.query_columns(main + 1, self.t[main].mate);
         }
@@ -514,7 +514,13 @@ impl<'a> Reader<'a> {
         if from >= to {
             return None;
         }
-        let relations = self.relations(lo, hi, from)?;
+        let relations = match self.is(main, "MERGE") {
+            true => self.merged(main)?,
+            false => self.relations(lo, hi, from)?,
+        };
+        // The branches of a set operation agree on a type that no one of them
+        // tells.
+        let of_one = self.find(main, hi, &["UNION", "INTERSECT", "EXCEPT"]).is_none();
         let mut out: Vec<Column> = Vec::new();
         let mut unnamed = 0;
         for (l, h) in self.split(from, to) {
@@ -550,7 +556,13 @@ impl<'a> Reader<'a> {
                 Some(name) if name.eq_ignore_ascii_case(item) && crate::core::rql::join::pg_column_name(item) == "?column?" => {
                     out.push(Column { key: "?column?".to_string(), ..Column::new(&name, false) });
                 }
-                Some(name) => out.push(Column { row: self.row_item(l, h), ..Column::new(&name, false) }),
+                Some(name) => {
+                    let (ty, row) = match self.fields {
+                        true => self.item_type(l, h, &relations, of_one),
+                        false => (None, None),
+                    };
+                    out.push(Column { ty, row, ..Column::new(&name, false) });
+                }
                 // As `cte::select_labels` numbers them.
                 None => {
                     unnamed += 1;
@@ -585,6 +597,177 @@ impl<'a> Reader<'a> {
         Some(RowOf { table: r.table, columns: r.columns? })
     }
 
+    /// The source and the target of the `MERGE` at `main`, in the order `*`
+    /// gives them after its `RETURNING`.
+    fn merged(&self, main: usize) -> Option<Vec<Relation>> {
+        let mut target = Vec::new();
+        self.target.set(true);
+        let next = self.item(main + if self.is(main + 1, "INTO") { 2 } else { 1 }, &mut target, true);
+        self.target.set(false);
+        let using = Some(next?).filter(|&n| self.is(n, "USING"))?;
+        let mut all = Vec::new();
+        let next = self.item(using + 1, &mut all, true)?;
+        if !self.is(next, "ON") {
+            return None;
+        }
+        all.extend(target);
+        Some(all)
+    }
+
+    /// The type of the select item in `l..h`, whose query reads `relations`,
+    /// and what it is a whole row of. `of_one`: of no set operation.
+    fn item_type(&self, l: usize, h: usize, relations: &[Relation], of_one: bool) -> (Option<String>, Option<RowOf>) {
+        let mut row = self.row_item(l, h);
+        // (A MERGE's relations are no FROM list's.)
+        let end = self.item_end(l, h);
+        if row.is_none() && end == l + 1 && !relations.is_empty() {
+            row = self.row_of_merge(l, relations);
+        }
+        if !of_one {
+            return (None, row);
+        }
+        if row.is_none() {
+            row = self.written_out(l, end, relations);
+        }
+        (if row.is_none() { self.value_type(l, end, relations) } else { None }, row)
+    }
+
+    /// Where the item in `l..h` ends without its alias.
+    fn item_end(&self, l: usize, h: usize) -> usize {
+        let named = matches!(self.kind(h - 1), Some(Kind::Word | Kind::Quoted));
+        match h - l {
+            _ if h - l > 2 && self.is(h - 2, "AS") => h - 2,
+            // `t x`, `q.r x`, `ROW(1) x`.
+            2 if named && self.kind(h - 2) != Some(Kind::Dot) => h - 1,
+            4 if named && self.kind(h - 3) == Some(Kind::Dot) => h - 1,
+            n if n > 2 && named && self.kind(h - 2) == Some(Kind::Close) => h - 1,
+            _ => h,
+        }
+    }
+
+    /// The row that the name at `at` in the `RETURNING` of a `MERGE` is: one of
+    /// `relations`, or `old` and `new` of the last of them, its target.
+    fn row_of_merge(&self, at: usize, relations: &[Relation]) -> Option<RowOf> {
+        let merges = self.levels(at).first().is_some_and(|&(lo, _, _)| self.is(lo, "MERGE"));
+        let name = self.name(at).filter(|_| merges)?;
+        if relations.iter().any(|r| r.columns.as_ref().is_none_or(|columns| columns.iter().any(|c| c.name == name))) {
+            return None;
+        }
+        let written = || relations.last().filter(|_| name == "old" || name == "new");
+        let r = relations.iter().find(|r| r.alias == name).or_else(written)?;
+        Some(RowOf { table: r.table.clone(), columns: r.columns.clone()? })
+    }
+
+    /// What the row written out in `lo..hi` has for fields, by their places:
+    /// `ROW(1, 'a')`, `(1, 'a')`, and the call either has become.
+    fn written_out(&self, lo: usize, hi: usize, relations: &[Relation]) -> Option<RowOf> {
+        crate::core::stack_limit::must();
+        let call = self.is(lo, "__rdb_record");
+        let open = if call || self.is(lo, "ROW") { lo + 1 } else { lo };
+        if lo >= hi || !self.paren(open) || self.t[open].mate + 1 != hi || self.opens_query(open + 1) {
+            return None;
+        }
+        let items = self.split(open + 1, self.t[open].mate);
+        if open == lo && items.len() < 2 {
+            return self.written_out(lo + 1, hi - 1, relations);
+        }
+        let mut columns = Vec::with_capacity(items.len());
+        let mut names = items.iter().step_by(2).map(|&(l, h)| self.span(l, h));
+        let values: Vec<(usize, usize)> = if call { items.iter().skip(1).step_by(2).copied().collect() } else { items.clone() };
+        for (l, h) in values {
+            if l >= h {
+                return None;
+            }
+            // (`ROW(t.*)` has more fields than are written.)
+            if self.kind(h - 1) == Some(Kind::Star) {
+                return None;
+            }
+            let name = match call {
+                true => names.next()?.strip_prefix('\'')?.strip_suffix('\'')?.replace("''", "'"),
+                false => format!("f{}", columns.len() + 1),
+            };
+            let row = self.written_out(l, h, relations);
+            let ty = if row.is_none() { self.value_type(l, h, relations) } else { None };
+            columns.push(Column { ty, row, ..Column::new(&name, false) });
+        }
+        Some(RowOf { table: None, columns })
+    }
+
+    /// The type of the value in `lo..hi`, where its text tells it: a constant,
+    /// a cast, or a column of `relations`.
+    fn value_type(&self, lo: usize, hi: usize, relations: &[Relation]) -> Option<String> {
+        if lo >= hi {
+            return None;
+        }
+        if self.is(lo, "CAST") && self.paren(lo + 1) && self.t[lo + 1].mate + 1 == hi {
+            let at = self.find(lo + 2, hi - 1, &["AS"])?;
+            return Some(self.span(at + 1, hi - 1).to_string());
+        }
+        // `x::t`, `(…)::t`, `f(…)::t`: what a cast is of ends before it.
+        let mut end = lo;
+        if self.paren(end) {
+            end = self.t[end].mate + 1;
+        } else {
+            while end + 2 < hi && self.kind(end + 1) == Some(Kind::Dot) {
+                end += 2;
+            }
+            end += 1;
+            if end < hi && self.paren(end) {
+                end = self.t[end].mate + 1;
+            }
+        }
+        let mut cast = None;
+        while end + 2 < hi && self.text(end) == ":" && self.text(end + 1) == ":" {
+            let from = end + 2;
+            end = from + 1;
+            while end < hi
+                && (matches!(self.kind(end), Some(Kind::Dot | Kind::Open))
+                    || self.kind(end - 1) == Some(Kind::Dot)
+                    || self.is_any(end, &["VARYING", "PRECISION", "WITH", "WITHOUT", "TIME", "ZONE"]))
+            {
+                end = self.next(end);
+            }
+            cast = Some(self.span(from, end).to_string());
+        }
+        if cast.is_some() {
+            return cast.filter(|_| end == hi);
+        }
+        let text = self.span(lo, hi);
+        if text.starts_with('\'') {
+            return (crate::core::sql_scan::quoted_end(text.as_bytes(), 0, b'\'') == text.len()).then(|| "text".to_string());
+        }
+        let digits = text.strip_prefix('-').unwrap_or(text);
+        if digits.starts_with(|c: char| c.is_ascii_digit()) {
+            let whole = digits.bytes().all(|b| b.is_ascii_digit());
+            let decimal = digits.bytes().all(|b| b.is_ascii_digit() || b == b'.') && digits.matches('.').count() == 1;
+            return match (whole, text.parse::<i64>()) {
+                (true, Ok(n)) if i32::try_from(n).is_ok() => Some("integer".into()),
+                (true, Ok(_)) => Some("bigint".into()),
+                (true, Err(_)) => Some("numeric".into()),
+                _ => decimal.then(|| "numeric".into()),
+            };
+        }
+        if self.is_any(lo, &["TRUE", "FALSE"]) && hi == lo + 1 {
+            return Some("boolean".into());
+        }
+        let (label, name) = match hi - lo {
+            1 => (None, self.name(lo)?),
+            3 if self.kind(lo + 1) == Some(Kind::Dot) => (Some(self.name(lo)?), self.name(lo + 2)?),
+            _ => return None,
+        };
+        let mut found = None;
+        for r in relations.iter().filter(|r| label.as_ref().is_none_or(|label| r.alias == *label)) {
+            // One whose columns are not known may have it.
+            if let Some(column) = r.columns.as_ref()?.iter().find(|c| c.name == name) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(column.ty.clone()?);
+            }
+        }
+        found
+    }
+
     /// What the column `c` or `q.c` in `lo..hi` is a whole row of.
     fn row_column(&self, lo: usize, hi: usize) -> Option<RowOf> {
         if !self.fields {
@@ -612,7 +795,13 @@ impl<'a> Reader<'a> {
     /// their places, each of its column's type.
     fn field_of_column(&self, open: usize, close: usize, row: &RowOf) -> Option<Edit> {
         let value = self.span(open + 1, close);
-        let field = |n: usize, c: &Column| Some(format!("CAST(__rdb_record_field({value}, {}) AS {})", n + 1, c.ty.as_ref()?));
+        let field = |n: usize, c: &Column| {
+            let Some(ty) = &c.ty else {
+                refuse("0A000", format!("the type of the field \"{}\" is not known here: write a cast where the row is made", c.name));
+                return None;
+            };
+            Some(format!("CAST(__rdb_record_field({value}, {}) AS {ty})", n + 1))
+        };
         let last = close + 2;
         if self.kind(last) == Some(Kind::Star) {
             // An item of the select list, which each field is then.
@@ -2854,6 +3043,51 @@ mod tests {
         super::take_refused();
         assert!(rewrite("WITH w AS (DELETE FROM a RETURNING a AS r) SELECT (r).zz FROM w", &columns).is_some());
         assert_eq!(super::take_refused(), Some(("42703", "column \"zz\" not found in data type a".to_string())));
+    }
+
+    /// The type of a field is told by the constant, the cast or the column it
+    /// is made of.
+    #[test]
+    fn a_field_of_a_row_written_out() {
+        let field = |of: &str, n: usize, ty: &str| format!("CAST(__rdb_record_field({of}, {n}) AS {ty})");
+        let fields = |sql: &str| {
+            super::take_refused();
+            let out = rewrite(sql, &columns).unwrap_or_default();
+            (out, super::take_refused().map(|(code, _)| code))
+        };
+        for (sql, expected) in [
+            ("SELECT (r).f1 FROM (SELECT ROW(1, 'b') AS r) q", field("r", 1, "integer")),
+            ("SELECT (r).f2 FROM (SELECT ROW(1, 'b') r) q", field("r", 2, "text")),
+            ("SELECT (r).f1 + 1 FROM (SELECT ROW(id::int, name) AS r FROM a) q", field("r", 1, "int")),
+            ("SELECT (q.r).f2 FROM (SELECT ROW(id, a.name) AS r FROM a) q", field("q.r", 2, "text")),
+            ("SELECT (r).f1 FROM (SELECT ROW(CAST(id AS numeric(4, 1)), 2) AS r FROM a) q", field("r", 1, "numeric(4, 1)")),
+            ("SELECT (r).f2 FROM (SELECT ROW(-1.5, 5000000000) AS r) q", field("r", 2, "bigint")),
+            ("SELECT (r).f1 FROM (SELECT ROW(-1.5, 5000000000) AS r) q", field("r", 1, "numeric")),
+            ("SELECT (d).n FROM (SELECT x AS d FROM (SELECT id, 1 AS n FROM a) x) q", field("d", 2, "integer")),
+            ("WITH w AS (UPDATE a SET id = 1 RETURNING ROW(id, true) AS r) SELECT (r).f2 FROM w", field("r", 2, "boolean")),
+            (
+                "WITH w AS (MERGE INTO a t USING b s ON t.id = s.id WHEN MATCHED THEN DELETE RETURNING t AS r, merge_action()) SELECT (r).name FROM w",
+                field("r", 2, "text"),
+            ),
+            (
+                "WITH w AS (MERGE INTO a USING b ON a.id = b.id WHEN MATCHED THEN DELETE RETURNING old, b) SELECT (b).label, (old).id FROM w",
+                field("b", 3, "text"),
+            ),
+        ] {
+            let (out, refused) = fields(sql);
+            assert!(out.contains(&expected) && refused.is_none(), "{sql}: {out} {refused:?}");
+        }
+        for (sql, code) in [
+            ("SELECT (r).f3 FROM (SELECT ROW(1, 'b') AS r) q", "42703"),
+            // Nothing says what these are.
+            ("SELECT (r).f1 FROM (SELECT ROW(id + 1, name) AS r FROM a) q", "0A000"),
+            ("SELECT (r).f1 FROM (SELECT ROW(id::int + 1, name) AS r FROM a) q", "0A000"),
+        ] {
+            assert_eq!(fields(sql).1, Some(code), "{sql}");
+        }
+        // The branches agree on a type that neither tells.
+        let (out, _) = fields("SELECT (x).n FROM (SELECT x FROM (SELECT 1 AS n UNION ALL SELECT 2.5) x) q");
+        assert!(!out.contains("AS integer"), "{out}");
     }
 
     #[test]
