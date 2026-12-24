@@ -13771,6 +13771,10 @@ where
     } else {
         privilege_statements::about_to_create(database, state, stmt).await
     };
+    let ungranted = match privilege_statements::may_ungrant(database, stmt) {
+        true => Box::pin(privilege_statements::ungranted_by(database, state, stmt)).await,
+        false => Vec::new(),
+    };
     let scope = crate::core::rql::sequence::session::Scope {
         database: database.id,
         values: state.sequence_values.clone(),
@@ -13811,6 +13815,12 @@ where
         && !state.statement_failed
         && let Some(ddl) = crate::core::rql::views::table_ddl(temp_named.as_deref().unwrap_or(stmt))
     {
+        // (Before the grants on a renamed column take its new name.)
+        if !ungranted.is_empty()
+            && let Err(e) = Box::pin(crate::core::rql::privileges::forget_grants(database, &ungranted, state.current_tx())).await
+        {
+            log::error!("the grants on the columns that `{stmt}` dropped were not removed: {e}");
+        }
         // The policies that name a renamed column follow it. A temporary
         // table has none, and hides the table of its name. Before
         // the hooks below, which drop an index over a column that is gone.

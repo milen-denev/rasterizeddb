@@ -330,6 +330,7 @@ async fn dependents(
 /// Drops `dropping`, in the block open for it.
 async fn drop_all(database: &Arc<Database>, state: &mut SessionState, dropping: &Dropping) -> io::Result<Result<(), (String, String)>> {
     use crate::core::rql::domains;
+    use crate::core::rql::privileges;
     use crate::core::rql::views::quote_ident;
     use view_statements::ColumnChange;
     let tx = state.current_tx();
@@ -356,11 +357,18 @@ async fn drop_all(database: &Arc<Database>, state: &mut SessionState, dropping: 
         if let ColumnChange::Refused(code, message) = change {
             return coded(code, message);
         }
+        let ungranted = match privileges::grants_without_column(database, table, std::slice::from_ref(column), tx).await {
+            Ok(grants) => grants,
+            Err(e) => return coded(sqlstate_for(&e), e),
+        };
         crate::core::notice::push("NOTICE", "00000", format!("drop cascades to column {column} of table {table}"));
         if let Err(refusal) = view_statements::before_columns_change(database, state, &change).await? {
             return Ok(Err(refusal));
         }
         if let Err(e) = view_statements::run_internal_ddl(database, state, &sql).await? {
+            return coded(sqlstate_for(&e), e);
+        }
+        if let Err(e) = privileges::forget_grants(database, &ungranted, tx).await {
             return coded(sqlstate_for(&e), e);
         }
     }

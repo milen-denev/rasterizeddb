@@ -192,6 +192,36 @@ async fn a_views_columns_are_granted_one_by_one() {
     refused(&db, &mut s, "SELECT a FROM gv").await;
 }
 
+/// A column's grants go with it: one added under its name has none. Those on
+/// the other columns stay, and so do all when nothing was dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_columns_grants_go_with_it() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["dr"]).await;
+    ok(&db, &mut s, "CREATE TABLE gt (a INT, b INT, c INT)").await;
+    ok(&db, &mut s, "GRANT SELECT (a, b, c) ON gt TO dr").await;
+    ok(&db, &mut s, "GRANT UPDATE (b) ON gt TO dr").await;
+    let asked = "SELECT concat(has_column_privilege('dr', 'gt', 'a', 'select'), has_column_privilege('dr', 'gt', 'b', 'select'), \
+                 has_column_privilege('dr', 'gt', 'b', 'update'), has_column_privilege('dr', 'gt', 'c', 'select'))";
+    refused(&db, &mut s, "ALTER TABLE gt DROP COLUMN nosuch").await;
+    assert_eq!(first_cell(&db, &mut s, asked).await.as_deref(), Some("tttt"));
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "ALTER TABLE gt DROP COLUMN b").await;
+    ok(&db, &mut s, "ROLLBACK").await;
+    assert_eq!(first_cell(&db, &mut s, asked).await.as_deref(), Some("tttt"));
+    ok(&db, &mut s, "ALTER TABLE gt DROP COLUMN b").await;
+    ok(&db, &mut s, "ALTER TABLE gt ADD COLUMN b INT").await;
+    assert_eq!(first_cell(&db, &mut s, asked).await.as_deref(), Some("tfft"));
+    ok(&db, &mut s, "ALTER TABLE gt DROP COLUMN c, ADD COLUMN d INT").await;
+    ok(&db, &mut s, "ALTER TABLE gt RENAME COLUMN a TO c").await;
+    let asked = "SELECT concat(has_column_privilege('dr', 'gt', 'c', 'select'), has_column_privilege('dr', 'gt', 'd', 'select'))";
+    assert_eq!(first_cell(&db, &mut s, asked).await.as_deref(), Some("tf"));
+    act_as(&mut s, Some("dr"));
+    assert_eq!(ok(&db, &mut s, "SELECT c FROM gt").await, 0);
+    refused(&db, &mut s, "SELECT b FROM gt").await;
+}
+
 /// `… WITH GRANT OPTION` asks who may grant the privilege, of a column by the
 /// column's own grant too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
