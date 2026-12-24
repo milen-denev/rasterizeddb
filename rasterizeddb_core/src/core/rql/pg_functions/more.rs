@@ -152,6 +152,7 @@ pub static MORE: &[More] = &[
     }),
     f("UNISTR", (1, 1), text_, |a| unistr(&text_of(&a[0])).map(text_value)),
     nullable("__RDB_CI_SPELL", (3, 3), text_, spelled_as),
+    nullable("__RDB_CI_SPELL_ARRAY", (3, 3), array_, spelled_elements),
     f("__RDB_CI_KEYS", (2, 2), array_, keys_of),
     // A text under a collation the statement gives it (`collated::GIVEN`).
     f("__RDB_CI_TEXT", (1, 1), as_first, |a| Ok(a[0].clone())),
@@ -2624,6 +2625,24 @@ fn spelled_as(a: &[Value]) -> Result<Value, String> {
         return Ok(a[0].clone());
     }
     Ok(text_value(crate::core::rql::collation::spelled(&text_of(&a[0]), &text_of(&a[1]), strength_said(&a[2]))))
+}
+
+/// `__rdb_ci_spell_array(array, value, accents)`: `array` with each element
+/// that is `value` under a case-insensitive collation written as `value` is
+/// (`collated::searched_array`).
+fn spelled_elements(a: &[Value]) -> Result<Value, String> {
+    let (false, false, Ok((oid, dims, elements))) = (a[0].is_null(), a[1].is_null(), array_of(&a[0])) else {
+        return Ok(a[0].clone());
+    };
+    let strength = strength_said(&a[2]);
+    let value = element_text(&a[1]).into_bytes();
+    let key = crate::core::rql::collation::key_bytes(&value, strength);
+    let is_it = |e: &[u8]| e != value.as_slice() && crate::core::rql::collation::key_bytes(e, strength) == key;
+    if !elements.iter().flatten().any(|e| is_it(*e)) {
+        return Ok(a[0].clone());
+    }
+    let spelled = elements.iter().map(|e| e.map(|e| if is_it(e) { value.as_slice() } else { e }));
+    Ok(placed_as(codec::build_array_dims(oid, &dims, spelled), &a[0]))
 }
 
 fn strength_said(tag: &Value) -> crate::core::rql::collation::Strength {

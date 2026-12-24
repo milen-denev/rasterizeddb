@@ -261,6 +261,8 @@ pub struct WindowSpec {
     pub delimiter: Option<String>,
     /// The values `json_agg` collects are whole rows ([`WHOLE_ROWS`]).
     pub whole_rows: bool,
+    /// What `min` and `max` of a text compare by, when it is not its bytes.
+    pub collation: Option<crate::core::rql::collation::Strength>,
     pub label: String,
     /// An expression around the window call — `revenue - LAG(revenue) OVER
     /// (…)`, `ROW_NUMBER() OVER () + 100` — evaluated per row once the
@@ -730,6 +732,9 @@ pub fn parse(item: &str, schema: &[SchemaField]) -> Option<Result<WindowSpec, St
         }
     };
 
+    let collation = argument.as_ref().filter(|_| matches!(func, WindowFunc::Min | WindowFunc::Max)).and_then(|field| {
+        Some(crate::core::rql::collation::order_of(&field.name, schema)).filter(|strength| !strength.is_binary())
+    });
     let body = after_over[window_open + 1..window_close].trim();
     Some(build(func, argument, offset, default, body, alias, name, schema).map(|mut spec| {
         spec.filter = filter;
@@ -737,6 +742,7 @@ pub fn parse(item: &str, schema: &[SchemaField]) -> Option<Result<WindowSpec, St
         spec.default_expr = default_expr;
         spec.delimiter = delimiter;
         spec.whole_rows = whole_rows;
+        spec.collation = collation;
         spec
     }))
 }
@@ -937,6 +943,7 @@ fn build(
         filter: None,
         delimiter: None,
         whole_rows: false,
+        collation: None,
         label: alias.unwrap_or_else(|| name.to_ascii_lowercase()),
         around: None,
     })
@@ -1030,6 +1037,11 @@ fn around_calls(
     rewritten.push_str(&expr[cursor..]);
     let mut around_schema = schema.to_vec();
     around_schema.extend(specs.iter().map(|(_, slot)| slot.clone()));
+    // A text out of a case-insensitive column compares as the column does.
+    around_schema.extend(specs.iter().filter(|(_, slot)| slot.db_type == DbType::STRING).filter_map(|(spec, slot)| {
+        let strength = crate::core::rql::collation::of(&spec.argument.as_ref()?.name, schema);
+        crate::core::rql::collated::mark(&slot.name, strength)
+    }));
     // (A condition, `max(n) OVER () > 3`, is the boolean it makes.)
     let parsed = match crate::core::rql::expr::parse(&rewritten, &around_schema) {
         Ok(parsed) => parsed,
@@ -1698,6 +1710,8 @@ struct Sliding<'a> {
     /// `MIN`/`MAX`: the cells of the frame no later one is better than, best
     /// first.
     best: std::collections::VecDeque<usize>,
+    /// Their keys, under a collation that is not the bytes'.
+    best_keys: std::collections::VecDeque<Vec<u8>>,
     /// `SUM`/`AVG`: the fold of `cells[turn..to]`, and for an exact type the
     /// folds of `cells[i..turn]` for each `i` from `tails_from` to `turn`. A
     /// frame is the merge of one of each, which is exact whatever the order;
@@ -1751,6 +1765,7 @@ impl<'a> Sliding<'a> {
             from: 0,
             to: 0,
             best: Default::default(),
+            best_keys: Default::default(),
             sum,
             fresh,
             turn: 0,
@@ -1797,12 +1812,25 @@ impl<'a> Sliding<'a> {
         let Some(field) = self.spec.argument.as_ref() else { return Ok(None) };
         if from < self.from || to < self.to || from > self.to {
             self.best.clear();
+            self.best_keys.clear();
             self.to = from;
         }
         let wanted = if self.spec.func.takes_least() { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
         for at in self.to..to {
             crate::core::rql::join::stop_if_cancelled(at)?;
             let Some(new) = self.cells[at] else { continue };
+            // Of texts equal but for their case the last is given, as in
+            // PostgreSQL.
+            if let Some(strength) = self.spec.collation {
+                let key = crate::core::rql::collation::key_bytes(new, strength);
+                while self.best_keys.back().is_some_and(|old| *old == key || key.cmp(old) == wanted) {
+                    self.best.pop_back();
+                    self.best_keys.pop_back();
+                }
+                self.best.push_back(at);
+                self.best_keys.push_back(key);
+                continue;
+            }
             // Of equal values the first stays ahead: they may be written
             // differently (1.5, 1.50).
             while let Some(old) = self.best.back().and_then(|b| self.cells[*b])
@@ -1815,6 +1843,7 @@ impl<'a> Sliding<'a> {
         (self.from, self.to) = (from, to);
         while self.best.front().is_some_and(|b| *b < from) {
             self.best.pop_front();
+            self.best_keys.pop_front();
         }
         Ok(self.best.front().and_then(|b| self.cells[*b]).map(<[u8]>::to_vec))
     }
@@ -2135,6 +2164,17 @@ fn evaluate_over(
             let Some(field) = spec.argument.as_ref() else {
                 return Ok(None);
             };
+            if let Some(strength) = spec.collation {
+                let wanted = if spec.func.takes_least() { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
+                let mut best: Option<(Vec<u8>, &[u8])> = None;
+                for cell in frame.iter().filter_map(|index| argument_cell(rows, *index, spec)) {
+                    let key = crate::core::rql::collation::key_bytes(cell, strength);
+                    if best.as_ref().is_none_or(|(old, _)| *old == key || key.cmp(old) == wanted) {
+                        best = Some((key, cell));
+                    }
+                }
+                return Ok(best.map(|(_, cell)| cell.to_vec()));
+            }
             let mut best: Option<Vec<u8>> = None;
             for index in frame {
                 let Some(bytes) = argument_bytes(rows, *index, spec) else {

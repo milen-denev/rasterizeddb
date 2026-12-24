@@ -5474,6 +5474,16 @@ pub fn plan(
     let mut group_by_clause = group_by_clause;
     let mut select_list = select_list;
     let mut order_by = order_by;
+    // `SELECT DISTINCT a.name || 'x', b.y`, and `a.t COLLATE rdb_ci`.
+    let ci_texts: String;
+    if distinct && group_by_clause.is_none() {
+        let labels: Vec<&str> = relations.iter().map(|relation| relation.label.as_str()).collect();
+        if let Some(keys) = distinct_texts(select_list, &labels, &schemas) {
+            ci_texts = keys;
+            group_by_clause = Some(&ci_texts);
+            distinct = false;
+        }
+    }
     if schemas.iter().any(|s| crate::core::rql::collation::any_order(s)) {
         let labelled: Vec<(String, SmallVec<[SchemaField; 20]>)> =
             relations.iter().zip(&schemas).map(|(r, s)| (r.label.clone(), s.clone())).collect();
@@ -6987,6 +6997,36 @@ fn computed_argument_collation(
     crate::core::rql::collated::grouped_under(&parsed, &marks)
 }
 
+/// The nondeterministic collation of the text `text` over `relations`, each
+/// its label and its columns.
+pub(crate) fn strength_over(text: &str, relations: &[(&str, &[SchemaField])]) -> Option<crate::core::rql::collation::Strength> {
+    let given = crate::core::sql_scan::contains_ignore_ascii_case(text, b"__rdb_ci_");
+    if !given && !relations.iter().any(|(_, fields)| crate::core::rql::collation::any(fields)) {
+        return None;
+    }
+    let schemas: Vec<SmallVec<[SchemaField; 20]>> = relations.iter().map(|(_, fields)| fields.iter().cloned().collect()).collect();
+    let labels: Vec<&str> = relations.iter().map(|(label, _)| *label).collect();
+    computed_argument_collation(text, &|name| column_among(name, &labels, &schemas), &schemas)
+}
+
+/// The column `name`, qualified or not, of the relations `labels`.
+fn column_among(name: &str, labels: &[&str], schemas: &[SmallVec<[SchemaField; 20]>]) -> Result<(usize, SchemaField), String> {
+    let (label, column) = match name.rsplit_once('.') {
+        Some((label, column)) => (Some(label.trim_matches('"')), column),
+        None => (None, name),
+    };
+    let column = column.trim_matches('"');
+    labels
+        .iter()
+        .zip(schemas)
+        .enumerate()
+        .filter(|(_, (own, _))| label.is_none_or(|label| own.trim_matches('"').eq_ignore_ascii_case(label)))
+        .find_map(|(at, (_, fields))| {
+            fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)).map(|f| (at, f.clone()))
+        })
+        .ok_or_else(|| format!("column '{name}' not found"))
+}
+
 /// `term` of a join's `ORDER BY`, a text made of a case-insensitive column
 /// (`a.n || 'x'`, or the name or number of such an item), by its key.
 fn sorted_under_its_collation(
@@ -7006,29 +7046,45 @@ fn sorted_under_its_collation(
         Err(_) => items.iter().find_map(of_the_list),
     };
     let text = text.unwrap_or_else(|| token.to_string());
-    if !text.contains(['(', '|']) {
+    if !text.contains(['(', '|']) && !crate::core::sql_scan::starts_with_keyword(&text, "CASE") {
         return term;
     }
-    let resolve = |name: &str| -> Result<(usize, SchemaField), String> {
-        let (label, column) = match name.rsplit_once('.') {
-            Some((label, column)) => (Some(label.trim_matches('"')), column),
-            None => (None, name),
-        };
-        let column = column.trim_matches('"');
-        relations
-            .iter()
-            .zip(schemas)
-            .enumerate()
-            .filter(|(_, (relation, _))| label.is_none_or(|label| relation.label.trim_matches('"').eq_ignore_ascii_case(label)))
-            .find_map(|(at, (_, fields))| {
-                fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)).map(|f| (at, f.clone()))
-            })
-            .ok_or_else(|| format!("column '{name}' not found"))
-    };
+    let labels: Vec<&str> = relations.iter().map(|relation| relation.label.as_str()).collect();
+    let resolve = |name: &str| column_among(name, &labels, schemas);
     match computed_argument_collation(&text, &resolve, schemas).and_then(|strength| strength.function()) {
         Some(function) => crate::core::rql::order_by::SortTerm { token: format!("{function}({text})"), ..term },
         None => term,
     }
+}
+
+/// What a `SELECT DISTINCT` of `list` groups by, where one of its items is a
+/// text made of a case-insensitive column (`a.n || 'x'`), or given such a
+/// collation: each item but the constants. `None` where there is none, or an
+/// item is an aggregate, a window or a `*`.
+fn distinct_texts(list: &str, labels: &[&str], schemas: &[SmallVec<[SchemaField; 20]>]) -> Option<String> {
+    let items = split_top_level(list);
+    let texts: Vec<&str> = items.iter().map(|item| split_expr_alias(item.trim()).0.trim()).collect();
+    let resolve = |name: &str| column_among(name, labels, schemas);
+    let made = |text: &&str| !is_column_reference(text) && computed_argument_collation(text, &resolve, schemas).is_some();
+    if !texts.iter().any(made) {
+        return None;
+    }
+    let is_grouped_by = |text: &&str| {
+        *text != "*"
+            && !text.ends_with(".*")
+            && find_keyword(text, "OVER", 0).is_none()
+            && crate::core::rql::lexer_query::find_aggregate_calls(text).is_empty()
+    };
+    if !texts.iter().all(is_grouped_by) {
+        return None;
+    }
+    // (A number in a `GROUP BY` is a place in the list.)
+    let is_constant = |text: &&str| {
+        text.parse::<f64>().is_ok()
+            || text.starts_with('\'') && crate::core::sql_scan::skip_quoted(text.as_bytes(), 0) == Some(text.len())
+            || ["null", "true", "false"].iter().any(|word| text.eq_ignore_ascii_case(word))
+    };
+    Some(texts.into_iter().filter(|text| !is_constant(text)).collect::<Vec<_>>().join(", "))
 }
 
 /// The least value of a group of `text`, whose key is that under `strength`.

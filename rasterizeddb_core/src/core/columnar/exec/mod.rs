@@ -177,7 +177,7 @@ pub fn wants(database: &Database, sql: &str) -> bool {
 /// columnar table is among them, or the query says something only this
 /// engine knows.
 fn takes(database: &Database, sql: &str, q: &Query, names: &HashSet<String>) -> bool {
-    if without_case::compares(database, q, names) {
+    if without_case::compares(database, q, names) || without_case::given(sql) {
         return false;
     }
     let mut columnar = false;

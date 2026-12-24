@@ -862,25 +862,22 @@ fn compared_on_keys(database: &Database, mut merge: Merge, defs: &[CteDef]) -> M
     let source = merge.source.trim();
     let found = crate::core::rql::join_write::source_relations(source).into_iter().next();
     let names = found.as_ref().map(|f| f.columns.clone()).unwrap_or_default();
-    let (relation, names) = match source.starts_with('(') {
+    let relation = match source.starts_with('(') {
         true => match crate::core::sql_scan::matching_close(source, 0) {
-            Some(close) => (source[..=close].to_string(), names),
+            Some(close) => source[..=close].to_string(),
             None => return merge,
         },
         false => {
             let Some(table) = found.and_then(|f| f.table) else { return merge };
-            match defs.iter().find(|d| d.name.eq_ignore_ascii_case(&table)) {
-                Some(def) if names.is_empty() => (format!("({})", def.body.trim()), def.columns.clone().unwrap_or_default()),
-                Some(def) => (format!("({})", def.body.trim()), names),
-                None => (table, names),
-            }
+            table
         }
     };
+    let with: Vec<_> = defs.iter().map(|d| (d.name.clone(), d.body.clone(), d.columns.clone().unwrap_or_default())).collect();
     let source = (merge.source_alias.clone(), relation, names);
     let target = |alias: &str| (alias.to_string(), merge.target.clone(), Vec::new());
     let own = vec![(merge.target_alias.clone(), merge.target.clone())];
-    let on = PutIn::of(std::slice::from_ref(&source), own, database).and_then(|keys| keys.on_keys(&merge.on, true));
-    let both = PutIn::of(&[source, target(&merge.target_alias), target("old"), target("new")], Vec::new(), database);
+    let on = PutIn::of(std::slice::from_ref(&source), own, &with, database).and_then(|keys| keys.on_keys(&merge.on, true));
+    let both = PutIn::of(&[source, target(&merge.target_alias), target("old"), target("new")], Vec::new(), &with, database);
     if let Some(on) = on {
         merge.on = on;
     }

@@ -13,6 +13,8 @@ use std::ops::Range;
 use super::collation::{self, Strength};
 use super::join::find_keyword;
 use crate::core::database::Database;
+use crate::core::db_type::DbType;
+use crate::core::row::schema::SchemaField;
 use crate::core::sql_scan::{
     contains_ignore_ascii_case, is_identifier_byte, matching_close, operand_end, operand_start, put_in, skip_quoted,
     split_top_level, starts_with_keyword,
@@ -31,6 +33,14 @@ const TEXT_CALLS: &[&str] = &[
 const SEARCHES: &[&str] = &["strpos", "replace", "split_part", "string_to_array"];
 
 const QUANTIFIERS: [&str; 3] = ["ANY", "SOME", "ALL"];
+
+/// Calls that give an array back, with those of its elements that are one
+/// value taken out or written as another.
+const OF_ELEMENTS: &[&str] = &["array_remove", "array_replace"];
+
+/// What writes an array's elements that are a value as the value is
+/// (`collated::searched_array`).
+const SPELLED_ARRAY: &str = "__rdb_ci_spell_array";
 
 /// The key function of an array's elements (`collated::on_keys_of_array`).
 const KEYS_OF_ARRAY: &str = "__rdb_ci_keys";
@@ -116,6 +126,10 @@ fn clause_at(sql: &str, at: usize) -> (&'static str, bool) {
                 }
                 let word = &sql[start..i];
                 if start > 0 && bytes[start - 1] == b'.' {
+                    continue;
+                }
+                // (`DISTINCT ON (…)` is of the list.)
+                if word.eq_ignore_ascii_case("ON") && word_before(sql, start).1.eq_ignore_ascii_case("DISTINCT") {
                     continue;
                 }
                 if let Some(clause) = CLAUSES.iter().copied().find(|c| c.eq_ignore_ascii_case(word)) {
@@ -396,6 +410,9 @@ fn as_a_condition(sql: &str, at: usize, written: &str, joins: bool) -> String {
 /// `inner`, a subquery, with each of its columns that has a collation in
 /// `strengths` as its key.
 fn keyed_subquery(inner: &str, strengths: &[Option<Strength>]) -> String {
+    if let Some(keyed) = keyed_in_place(inner, strengths) {
+        return keyed;
+    }
     let names: Vec<String> = (1..=strengths.len()).map(|n| format!("__v{n}")).collect();
     let items: Vec<String> = names
         .iter()
@@ -408,15 +425,57 @@ fn keyed_subquery(inner: &str, strengths: &[Option<Strength>]) -> String {
     format!("SELECT {} FROM ({}) AS __k({})", items.join(", "), inner.trim(), names.join(", "))
 }
 
+/// [`keyed_subquery`] of a query whose rows are those its `WHERE` keeps, by
+/// its own list: a correlated one reads the outer row where it did.
+fn keyed_in_place(inner: &str, strengths: &[Option<Strength>]) -> Option<String> {
+    const OTHERS: [&str; 10] = ["GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT"];
+    let inner = inner.trim();
+    let list_at = past(inner, 0, "SELECT")?;
+    let from = find_keyword(inner, "FROM", list_at)?;
+    if ["DISTINCT", "ALL"].iter().any(|w| past(inner, list_at, w).is_some()) || OTHERS.iter().any(|w| find_keyword(inner, w, from).is_some()) {
+        return None;
+    }
+    let items = split_top_level(&inner[list_at..from], b',');
+    if items.len() != strengths.len() {
+        return None;
+    }
+    let mut keyed = Vec::with_capacity(items.len());
+    for (item, strength) in items.iter().zip(strengths) {
+        keyed.push(match strength.and_then(Strength::function) {
+            Some(function) if is_name(item) && !item.contains('*') => format!("{function}({})", item.trim()),
+            Some(_) => return None,
+            None if item.contains('*') => return None,
+            None => item.trim().to_string(),
+        });
+    }
+    Some(format!("SELECT {} {}", keyed.join(", "), &inner[from..]))
+}
+
 /// The keys of the elements of `array`, which is no subquery.
 fn keys_of_array(array: &str, strength: Strength) -> String {
+    let accents = if strength == Strength::CaseAccentInsensitive { "accents" } else { "" };
+    format!("{KEYS_OF_ARRAY}({}, '{accents}')", typed_array(array))
+}
+
+/// `array`, with its type where it is a constant alone, which says none.
+fn typed_array(array: &str) -> String {
     let array = array.trim();
-    // A constant alone says no type.
     let untyped = array.starts_with('\'') && skip_quoted(array.as_bytes(), 0) == Some(array.len())
         || array.eq_ignore_ascii_case("null")
         || array.strip_prefix('$').is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
-    let accents = if strength == Strength::CaseAccentInsensitive { "accents" } else { "" };
-    format!("{KEYS_OF_ARRAY}({array}{}, '{accents}')", if untyped { "::text[]" } else { "" })
+    format!("{array}{}", if untyped { "::text[]" } else { "" })
+}
+
+/// `part`, a piece of `sql`, without the `COLLATE` of the text at `span`.
+fn without_given(sql: &str, span: &Range<usize>, part: &str) -> String {
+    let from = part.as_ptr() as usize - sql.as_ptr() as usize;
+    match super::collated::nondeterministic(&sql[span.clone()], span.len()) {
+        Some((at, to, _)) if from <= span.start && span.end <= from + part.len() => {
+            let (at, to) = (span.start + at - from, span.start + to - from);
+            format!("{}{}", part[..at].trim_end(), &part[to..])
+        }
+        _ => part.to_string(),
+    }
 }
 
 /// `ANY (…)`, `SOME (…)` or `ALL (…)` at `from`, of keys: its text, where it
@@ -505,7 +564,8 @@ fn spelled_out(sql: &str, span: Range<usize>, strength: Strength, own: &dyn Fn(&
         };
         if name.eq_ignore_ascii_case("POSITION") {
             let from = find_keyword(inside, "IN", 0)?;
-            return put(at, close + 1, &searched(inside[from + 2..].trim(), inside[..from].trim(), "", "strpos"));
+            let (text, wanted) = (without_given(sql, &span, inside[from + 2..].trim()), without_given(sql, &span, inside[..from].trim()));
+            return put(at, close + 1, &searched(&text, &wanted, "", "strpos"));
         }
         if is_one_of(name, SEARCHES) {
             let args = split_top_level(inside, b',');
@@ -513,7 +573,16 @@ fn spelled_out(sql: &str, span: Range<usize>, strength: Strength, own: &dyn Fn(&
             let first_two = args.iter().take(2).map(|a| a.as_ptr() as usize + a.len()).max().unwrap_or(0) - sql.as_ptr() as usize;
             if args.len() > 1 && span.start < first_two && !args[0].starts_with("__rdb_ci_spell(") {
                 let rest: String = args[2..].iter().map(|a| format!(", {a}")).collect();
-                return put(at, close + 1, &searched(args[0], args[1], &rest, name));
+                let (text, wanted) = (without_given(sql, &span, args[0]), without_given(sql, &span, args[1]));
+                return put(at, close + 1, &searched(&text, &wanted, &rest, name));
+            }
+        }
+        if is_one_of(name, OF_ELEMENTS) {
+            let args: Vec<String> = split_top_level(inside, b',').iter().map(|a| without_given(sql, &span, a.trim())).collect();
+            if args.len() > 1 && !args[0].starts_with(SPELLED_ARRAY) {
+                let label = if is_an_item(sql, at, close + 1) { format!(" AS {}", name.to_ascii_lowercase()) } else { String::new() };
+                let spelled = format!("{SPELLED_ARRAY}({}, {}, '{accents}')", typed_array(&args[0]), args[1]);
+                return put(at, close + 1, &format!("{name}({spelled}, {}){label}", args[1..].join(", ")));
             }
         }
     }
@@ -1056,23 +1125,28 @@ pub(crate) fn outer_column_on_keys(
     // (A column whose collation is not told, a derived table's, is compared by
     // its key too: that of a key is the key.)
     let own = |other: &str| matches!(column_strength(other, &items, database), Some(Some(_)));
-    let of = |qualifier: &str, name: &str| {
+    let of = |_: &str, _: usize, qualifier: &str, name: &str| {
         (qualifier.eq_ignore_ascii_case(alias) && name.eq_ignore_ascii_case(column.trim_matches('"'))).then_some(strength)
     };
     compared_on_keys(body, &of, &own)
 }
 
-/// `text` with each comparison of a column that `of` (its qualifier and its
-/// name) gives a collation made of keys, but for one with a value that `own`
-/// says is compared by its column's. `None` when there is none.
-fn compared_on_keys(text: &str, of: &dyn Fn(&str, &str) -> Option<Strength>, own: &dyn Fn(&str) -> bool) -> Option<String> {
+/// `text` with each comparison of a column that `of` (the text, where the
+/// column stands in it, its qualifier and its name) gives a collation made of
+/// keys, but for one with a value that `own` says is compared by its column's.
+/// `None` when there is none.
+fn compared_on_keys(
+    text: &str,
+    of: &dyn Fn(&str, usize, &str, &str) -> Option<Strength>,
+    own: &dyn Fn(&str) -> bool,
+) -> Option<String> {
     let mut text = text.to_string();
     let mut changed = false;
     let mut from = 0usize;
     for _ in 0..MOST {
         let Some((span, qualifier, name)) = next_reference(&text, from) else { break };
         from = span.end;
-        let Some(strength) = of(&qualifier, &name) else { continue };
+        let Some(strength) = of(&text, span.start, &qualifier, &name) else { continue };
         let Some(function) = strength.function() else { continue };
         if in_a_call(&text, span.start, function) || in_a_call(&text, span.start, KEYS_OF_ARRAY) {
             continue;
@@ -1088,6 +1162,113 @@ fn compared_on_keys(text: &str, of: &dyn Fn(&str, &str) -> Option<Strength>, own
     changed.then_some(text)
 }
 
+/// Whether the column at `at` belongs to a relation of a subquery it stands
+/// in: one that has its qualifier for a name, or a column of a bare name.
+fn is_of_a_subquery(sql: &str, at: usize, qualifier: &str, name: &str, database: &Database) -> bool {
+    let mut at = at;
+    while let Some(open) = enclosing(sql, at) {
+        at = open;
+        if !starts_with_keyword(sql[open + 1..].trim_start(), "SELECT") {
+            continue;
+        }
+        let Some(close) = matching_close(sql, open) else { continue };
+        let items = items_of(sql[open + 1..close].trim());
+        let is_its = match qualifier.is_empty() {
+            true => column_strength(name, &items, database).is_some(),
+            false => items.iter().any(|(alias, _)| alias.trim_matches('"').eq_ignore_ascii_case(qualifier)),
+        };
+        if is_its {
+            return true;
+        }
+    }
+    false
+}
+
+/// A `WITH` item: its name, its query, and the names its columns are given.
+pub(crate) type Item = (String, String, Vec<String>);
+
+/// Relations a statement gives a name, with their columns; `None` for one
+/// whose columns are not known.
+type Known = Vec<(String, Option<Vec<SchemaField>>)>;
+
+/// The columns of `with`, items that read the ones before them.
+fn known(with: &[Item], before: &[(String, Option<Vec<SchemaField>>)], database: &Database) -> Known {
+    let mut known = before.to_vec();
+    for (name, query, names) in with {
+        let columns = output_columns(query, &known, database);
+        let fields = (!columns.is_empty()).then(|| fields_of(columns, names));
+        known.push((name.trim_matches('"').to_string(), fields));
+    }
+    known
+}
+
+/// `columns` as fields, by `names` where it gives them some, each beside the
+/// mark of its collation (`collated::mark`).
+fn fields_of(columns: Vec<(String, Option<Strength>)>, names: &[String]) -> Vec<SchemaField> {
+    let mut fields = Vec::with_capacity(columns.len());
+    let mut marks = Vec::new();
+    for (at, (name, strength)) in columns.into_iter().enumerate() {
+        let name = names.get(at).cloned().unwrap_or(name).trim_matches('"').to_string();
+        marks.extend(strength.and_then(|strength| super::collated::mark(&name, strength)));
+        fields.push(SchemaField::new(name, DbType::STRING, DbType::STRING.get_size(), 0, at as u64, false));
+    }
+    fields.extend(marks);
+    fields
+}
+
+/// The columns of `relation`: one of `known`, a table, or a query in
+/// parentheses. Of what is no table their names and collations alone hold.
+fn relation_fields(relation: &str, known: &[(String, Option<Vec<SchemaField>>)], database: &Database) -> Option<Vec<SchemaField>> {
+    let relation = relation.trim();
+    if let Some(query) = relation.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+        let columns = output_columns(query, known, database);
+        return (!columns.is_empty()).then(|| fields_of(columns, &[]));
+    }
+    let name = relation.trim_matches('"');
+    match known.iter().rev().find(|(item, _)| item.eq_ignore_ascii_case(name)) {
+        Some((_, fields)) => fields.clone(),
+        None => Some(database.schema_view(name)?.schema().fields.to_vec()),
+    }
+}
+
+/// The columns of the relations `query` reads by itself, by alias; those
+/// whose columns are not known are left out.
+pub(crate) fn fields_read(query: &str, database: &Database) -> Vec<(String, Vec<SchemaField>)> {
+    items_of(query)
+        .into_iter()
+        .filter_map(|(alias, relation)| Some((alias.trim_matches('"').to_string(), relation_fields(&relation, &[], database)?)))
+        .collect()
+}
+
+/// The columns `query` gives, each with its nondeterministic collation; empty
+/// when none has one, or they are not known.
+fn output_columns(query: &str, known: &[(String, Option<Vec<SchemaField>>)], database: &Database) -> Vec<(String, Option<Strength>)> {
+    let query = query.trim();
+    let reads_one = super::collated::may_compare_in(query, &[])
+        || super::row_version::relations_named(query).iter().any(|name| {
+            match known.iter().rev().find(|(item, _)| item.eq_ignore_ascii_case(name)) {
+                Some((_, fields)) => fields.as_ref().is_some_and(|fields| collation::any(fields)),
+                None => database.schema_view(name).is_some_and(|v| collation::any(&v.schema().fields)),
+            }
+        });
+    if !reads_one {
+        return Vec::new();
+    }
+    if starts_with_keyword(query, "WITH") {
+        let Ok(Some((defs, rest))) = super::cte::split_with(query) else { return Vec::new() };
+        let items: Vec<Item> = defs.into_iter().map(|d| (d.name, d.body, d.columns.unwrap_or_default())).collect();
+        return output_columns(&rest, &self::known(&items, known, database), database);
+    }
+    let fields = |relation: &str| relation_fields(relation, known, database);
+    let columns = match super::join::split_union(query) {
+        Some(Ok(parts)) => collation::set_op_columns(&parts.branches, &fields),
+        Some(Err(_)) => return Vec::new(),
+        None => collation::set_op_columns(&[query.to_string()], &fields),
+    };
+    let columns = columns.unwrap_or_default();
+    if columns.iter().any(|(_, strength)| strength.is_some()) { columns } else { Vec::new() }
+}
+
 /// The columns whose values a write puts in as text of a row (`UPDATE …
 /// FROM`, `DELETE … USING`, `MERGE`), which says no collation.
 pub(crate) struct PutIn<'a> {
@@ -1099,32 +1280,23 @@ pub(crate) struct PutIn<'a> {
 }
 
 impl<'a> PutIn<'a> {
-    /// `values` are relations by alias, each a table or a query in
-    /// parentheses, with the names its columns are given (`AS s (a, b)`).
-    /// `None` when no column of theirs has a nondeterministic collation.
-    pub fn of(values: &[(String, String, Vec<String>)], tables: Vec<(String, String)>, database: &'a Database) -> Option<Self> {
+    /// `values` are relations by alias, each a table, one of the items `with`
+    /// or a query in parentheses, with the names its columns are given
+    /// (`AS s (a, b)`). `None` when no column of theirs has a
+    /// nondeterministic collation.
+    pub fn of(
+        values: &[(String, String, Vec<String>)],
+        tables: Vec<(String, String)>,
+        with: &[Item],
+        database: &'a Database,
+    ) -> Option<Self> {
+        let known = known(with, &[], database);
         let columns = |relation: &str| -> Vec<(String, Option<Strength>)> {
-            if let Some(query) = relation.trim().strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
-                let strengths = output_strengths(query.trim(), database);
-                let names = super::cte::output_names(query.trim());
-                return strengths
-                    .into_iter()
-                    .enumerate()
-                    .map(|(at, strength)| {
-                        let name = names.get(at).cloned().flatten().unwrap_or_default();
-                        (name.trim_matches('"').to_string(), strength)
-                    })
-                    .collect();
-            }
-            let Some(view) = database.schema_view(relation.trim().trim_matches('"')) else { return Vec::new() };
-            let fields = &view.schema().fields;
-            if !collation::any(fields) {
-                return Vec::new();
-            }
+            let fields = relation_fields(relation, &known, database).filter(|fields| collation::any(fields)).unwrap_or_default();
             fields
                 .iter()
                 .filter(|f| !f.is_deleted && !super::nullable::is_hidden(&f.name))
-                .map(|f| (f.name.clone(), Some(collation::of(&f.name, fields)).filter(|s| !s.is_binary())))
+                .map(|f| (f.name.clone(), Some(collation::of(&f.name, &fields)).filter(|s| !s.is_binary())))
                 .collect()
         };
         let values: Vec<(String, Vec<(String, Option<Strength>)>)> = values
@@ -1141,22 +1313,37 @@ impl<'a> PutIn<'a> {
         any.then_some(PutIn { values, tables, database })
     }
 
+    /// Whether `alias` is one of the relations' whose values are put in.
+    fn has(&self, alias: &str) -> bool {
+        self.values.iter().any(|(own, _)| own.trim_matches('"').eq_ignore_ascii_case(alias.trim_matches('"')))
+    }
+
     /// `text`, a value the write computes, or with `condition` a condition of
     /// it, with what it compares with those values made of keys.
     pub fn on_keys(&self, text: &str, condition: bool) -> Option<String> {
         const CLAUSE: &str = "WHERE ";
-        let of = |qualifier: &str, name: &str| {
+        let of = |text: &str, at: usize, qualifier: &str, name: &str| {
             // A name alone is a table's first.
             if qualifier.is_empty() && column_strength(name, &self.tables, self.database).is_some() {
                 return None;
             }
-            self.values
+            let strength = self
+                .values
                 .iter()
                 .filter(|(alias, _)| qualifier.is_empty() || alias.eq_ignore_ascii_case(qualifier))
                 .find_map(|(_, columns)| columns.iter().find(|(column, _)| column.eq_ignore_ascii_case(name)))
-                .and_then(|(_, strength)| *strength)
+                .and_then(|(_, strength)| *strength)?;
+            (!is_of_a_subquery(text, at, qualifier, name, self.database)).then_some(strength)
         };
-        let own = |other: &str| matches!(column_strength(other, &self.tables, self.database), Some(Some(_)));
+        // (One of a subquery's own tables is left to its column's index.)
+        let own_items: Vec<(String, String)> = match contains_ignore_ascii_case(text, b"select") {
+            true => every_item_of(text).into_iter().filter(|(alias, _)| !self.has(alias)).collect(),
+            false => Vec::new(),
+        };
+        let own = |other: &str| {
+            matches!(column_strength(other, &self.tables, self.database), Some(Some(_)))
+                || !own_items.is_empty() && other.contains('.') && matches!(column_strength(other, &own_items, self.database), Some(Some(_)))
+        };
         if !condition {
             return compared_on_keys(text, &of, &own);
         }
@@ -1224,20 +1411,12 @@ fn next_reference(sql: &str, from: usize) -> Option<(Range<usize>, String, Strin
 /// The nondeterministic collation of each column `query` gives; empty when
 /// none has one.
 pub(crate) fn output_strengths(query: &str, database: &Database) -> Vec<Option<Strength>> {
-    let fields = |name: &str| database.schema_view(name).map(|v| v.schema().fields.to_vec());
-    let reads_one = super::row_version::relations_named(query)
-        .iter()
-        .any(|name| database.schema_view(name).is_some_and(|v| collation::any(&v.schema().fields)));
-    if !reads_one && !super::collated::may_compare_in(query, &[]) {
-        return Vec::new();
-    }
-    let strengths = match super::join::split_union(query) {
-        Some(Ok(parts)) => collation::set_op_collations(&parts.branches, &fields),
-        Some(Err(_)) => return Vec::new(),
-        None => collation::set_op_collations(&[query.to_string()], &fields),
-    };
-    let strengths = strengths.unwrap_or_default();
-    if strengths.iter().any(Option::is_some) { strengths } else { Vec::new() }
+    output_columns(query, &[], database).into_iter().map(|(_, strength)| strength).collect()
+}
+
+/// The nondeterministic collation of the column `name` that `query` gives.
+pub(crate) fn output_strength(query: &str, name: &str, database: &Database) -> Option<Strength> {
+    output_columns(query, &[], database).into_iter().find(|(own, _)| own.eq_ignore_ascii_case(name)).and_then(|(_, strength)| strength)
 }
 
 /// `x [NOT] IN (SELECT n …)`, whose `n` has a nondeterministic collation and
@@ -1407,7 +1586,7 @@ fn written_through(sql: &str, is_read: bool) -> Result<Option<String>, String> {
             next
         } else if let Some(next) = listed(&text, &bare, from..to, at..name_end, strength) {
             next
-        } else if ["__rdb_ci_spell", "__rdb_ci_greatest", "__rdb_ci_least"].into_iter().any(within) {
+        } else if ["__rdb_ci_spell", SPELLED_ARRAY, "__rdb_ci_greatest", "__rdb_ci_least"].into_iter().any(within) {
             bare
         } else {
             return Err(refused());
@@ -1436,15 +1615,22 @@ fn aggregated(sql: &str, span: Range<usize>, strength: Strength, is_read: bool) 
     if let Some(filter) = past(sql, after, "FILTER") {
         after = matching_close(sql, sql.len() - sql[filter..].trim_start().len())? + 1;
     }
-    if past(sql, after, "OVER").is_some() {
-        return Some(None);
+    // A window's: the call goes on to the end of its window.
+    let mut end = close + 1;
+    if let Some(over) = past(sql, after, "OVER") {
+        let at = sql.len() - sql[over..].trim_start().len();
+        end = match sql.as_bytes().get(at) {
+            Some(b'(') => matching_close(sql, at)? + 1,
+            Some(b'"') => crate::core::sql_scan::quoted_end(sql.as_bytes(), at, b'"'),
+            _ => at + sql[at..].bytes().take_while(|b| is_identifier_byte(*b)).count(),
+        };
     }
     let value = super::collated::given_text(&sql[span.clone()], strength)?;
     let marked = format!("{}{value}{}", &sql[..span.start], &sql[span.end..]);
     if !is_one_of(name, &["min", "max"]) {
         return Some(Some(marked));
     }
-    let call = named..close + 1 + marked.len() - sql.len();
+    let call = named..end + marked.len() - sql.len();
     if let Some(next) = on_keys(&marked, call.clone(), strength, &|_| false) {
         return Some(Some(next));
     }
@@ -1452,7 +1638,9 @@ fn aggregated(sql: &str, span: Range<usize>, strength: Strength, is_read: bool) 
         return Some(listed(&marked, &marked, call.clone(), call.end..call.end, strength));
     }
     let is_an_item = clause_at(&marked, call.start) == ("SELECT", false);
-    if is_an_item && let Some(next) = column_given(&marked, call.clone(), strength, is_read) {
+    // (The `DISTINCT` of the outermost groups by no aggregate.)
+    let is_grouped = !is_read && enclosing(&marked, call.start).is_none() && find_keyword(&marked, "DISTINCT", 0).is_some();
+    if is_an_item && !is_grouped && let Some(next) = column_given(&marked, call.clone(), strength, is_read) {
         return Some(Some(next));
     }
     // (Of the statement's own list, which nothing reads.)
@@ -1476,9 +1664,12 @@ fn column_given(sql: &str, span: Range<usize>, strength: Strength, is_read: bool
     }
     let has = |words: &[&str]| words.iter().any(|w| find_keyword(query, w, 0).is_some());
     let combined = has(&SET_OPERATIONS);
-    if from == 0 && !is_read && !combined || has(&["DISTINCT", "GROUP"]) {
+    // (A `DISTINCT` compares what it gives, the outermost too.)
+    let distinct = has(&["DISTINCT"]);
+    if from == 0 && !is_read && !combined && !distinct || has(&["GROUP"]) {
         return None;
     }
+    let grouped = distinct && !combined && !is_distinct_on(query);
     let (before, after) = (sql[from..span.start].trim_end(), sql[span.end..to].trim_start());
     let named = starts_with_keyword(after, "AS");
     let ends = after.is_empty()
@@ -1490,12 +1681,41 @@ fn column_given(sql: &str, span: Range<usize>, strength: Strength, is_read: bool
     }
     let value = &sql[span.clone()];
     let label = super::join::pg_column_name(value);
-    if !combined && is_sorted_by(query, span.start - from, if named { after["AS".len()..].trim_start() } else { &label }) {
+    if !combined && !grouped && is_sorted_by(query, span.start - from, if named { after["AS".len()..].trim_start() } else { &label }) {
         return None;
     }
     let given = super::collated::given_text(value, strength)?;
     let name = if named { String::new() } else { format!(" AS {}", collation::ident(&label)) };
     Some(format!("{}{given}{name}{}", &sql[..span.start], &sql[span.end..]))
+}
+
+/// Whether `query` is a `SELECT DISTINCT ON (…)`.
+fn is_distinct_on(query: &str) -> bool {
+    find_keyword(query, "DISTINCT", 0).is_some_and(|at| past(query, at + "DISTINCT".len(), "ON").is_some())
+}
+
+/// The place in the list of the query `sql`, a `SELECT DISTINCT`, of the item
+/// that is `value` under `strength`, as it was or as [`column_given`] writes
+/// it: what such a query is sorted by is one of its items.
+fn distinct_item(sql: &str, value: &str, strength: Strength) -> Option<usize> {
+    let list_at = past(sql, find_keyword(sql, "SELECT", 0)? + "SELECT".len(), "DISTINCT")?;
+    if is_distinct_on(sql) {
+        return None;
+    }
+    let from = find_keyword(sql, "FROM", list_at)?;
+    let same = |text: &str| text.split_whitespace().collect::<String>().to_ascii_lowercase();
+    let given = same(&super::collated::given_text(value, strength)?);
+    let plain = same(value);
+    split_top_level(&sql[list_at..from], b',').iter().position(|item| {
+        let item = item.trim();
+        let (expr, _) = super::join::split_expr_alias(item);
+        // (Its alias, if any, after the collation's name.)
+        let as_written = super::collated::nondeterministic(item, item.len()).is_some_and(|(at, end, own)| {
+            let rest = item[end..].trim();
+            own == strength && (rest.is_empty() || is_name(rest) || starts_with_keyword(rest, "AS")) && same(&item[..at]) == plain
+        });
+        as_written || same(expr) == given
+    }).map(|at| at + 1)
 }
 
 /// Whether the `ORDER BY` of `query` may sort by the item of its list at `at`,
@@ -1538,7 +1758,18 @@ fn listed(sql: &str, bare: &str, span: Range<usize>, named: Range<usize>, streng
     if in_a_case {
         return None;
     }
-    if matches!(clause, "ORDER" | "GROUP" | "PARTITION") {
+    // The key of a `DISTINCT ON (…)`.
+    let is_a_key = enclosing(bare, span.start).is_some_and(|open| {
+        let (at, word) = word_before(bare, open);
+        word.eq_ignore_ascii_case("ON") && word_before(bare, at).1.eq_ignore_ascii_case("DISTINCT")
+    });
+    if clause == "ORDER"
+        && enclosing(bare, span.start).is_none()
+        && let Some(place) = distinct_item(sql, value, strength)
+    {
+        return Some(format!("{}{place}{}", &bare[..span.start], &bare[span.end..]));
+    }
+    if matches!(clause, "ORDER" | "GROUP" | "PARTITION") || is_a_key {
         return Some(format!("{}{}({value}){}", &bare[..span.start], strength.function()?, &bare[span.end..]));
     }
     if clause != "SELECT" || enclosing(bare, span.start).is_some() || !starts_with_keyword(bare.trim_start(), "SELECT") {
@@ -1651,15 +1882,30 @@ mod tests {
         for sql in ["SELECT id FROM p WHERE t COLLATE \"C\" = 'a'", "SELECT 'x COLLATE rdb_ci'", "CREATE TABLE x (t TEXT COLLATE rdb_ci)"] {
             assert_eq!(given(sql), Ok(None), "{sql}");
         }
-        for sql in ["SELECT DISTINCT t COLLATE rdb_ci FROM p", "SELECT max(t COLLATE rdb_ci) OVER () FROM p"] {
-            assert!(given(sql).is_err(), "{sql}");
-        }
     }
 
     #[test]
     fn a_text_keeps_the_collation_it_is_given() {
         for (sql, expected) in [
             ("SELECT max(t COLLATE rdb_ci) FROM p", "SELECT max(__rdb_ci_text(t)) FROM p"),
+            ("SELECT DISTINCT t COLLATE rdb_ci FROM p", "SELECT DISTINCT __rdb_ci_text(t) AS t FROM p"),
+            (
+                "SELECT DISTINCT t COLLATE rdb_ci AS v, id FROM p ORDER BY t COLLATE rdb_ci DESC, id",
+                "SELECT DISTINCT __rdb_ci_text(t) AS v, id FROM p ORDER BY 1 DESC, id",
+            ),
+            (
+                "SELECT DISTINCT ON (t COLLATE rdb_ci) id FROM p ORDER BY t COLLATE rdb_ci, id",
+                "SELECT DISTINCT ON (__rdb_ci_key(t)) id FROM p ORDER BY __rdb_ci_key(t), id",
+            ),
+            ("SELECT max(t COLLATE rdb_ci) OVER () FROM p", "SELECT max(__rdb_ci_text(t)) OVER () FROM p"),
+            (
+                "SELECT max(t COLLATE rdb_ci) OVER (ORDER BY id) = 'A' FROM p",
+                "SELECT __rdb_ci_key(max(__rdb_ci_text(t)) OVER (ORDER BY id)) = __rdb_ci_key('A') FROM p",
+            ),
+            (
+                "SELECT array_remove(a, 'x' COLLATE rdb_ci) FROM p",
+                "SELECT array_remove(__rdb_ci_spell_array(a, 'x', ''), 'x') AS array_remove FROM p",
+            ),
             ("SELECT count(DISTINCT t COLLATE rdb_ci_ai) FROM p", "SELECT count(DISTINCT __rdb_ci_ai_text(t)) FROM p"),
             (
                 "SELECT string_agg(t, ',' ORDER BY t COLLATE rdb_ci) FROM p",
@@ -1711,7 +1957,11 @@ mod tests {
             ("SELECT 'X' <> (o.n) FROM b", Some("SELECT __rdb_ci_key('X') <> __rdb_ci_key((o.n)) FROM b")),
             (
                 "SELECT o.n IN (SELECT b.t FROM b) FROM c",
-                Some("SELECT __rdb_ci_key(o.n) IN (SELECT __rdb_ci_key(__k.__v1) FROM (SELECT b.t FROM b) AS __k(__v1)) FROM c"),
+                Some("SELECT __rdb_ci_key(o.n) IN (SELECT __rdb_ci_key(b.t) FROM b) FROM c"),
+            ),
+            (
+                "SELECT o.n IN (SELECT DISTINCT b.t FROM b) FROM c",
+                Some("SELECT __rdb_ci_key(o.n) IN (SELECT __rdb_ci_key(__k.__v1) FROM (SELECT DISTINCT b.t FROM b) AS __k(__v1)) FROM c"),
             ),
             ("SELECT b.t IN ('q', o.n) FROM b", Some("SELECT __rdb_ci_key(b.t) IN (__rdb_ci_key('q'), __rdb_ci_key(o.n)) FROM b")),
             (
@@ -1725,6 +1975,10 @@ mod tests {
             (
                 "SELECT nullif(o.n, 'X') FROM b",
                 Some("SELECT (CASE WHEN __rdb_ci_key(o.n) = __rdb_ci_key('X') THEN NULL ELSE o.n END) AS nullif FROM b"),
+            ),
+            (
+                "SELECT id FROM b WHERE cardinality(array_replace(b.a, o.n, 'z')) = 1",
+                None,
             ),
             ("SELECT b.t LIKE o.n || '%' FROM b", Some("SELECT __rdb_ci_key(b.t) LIKE __rdb_ci_key(o.n || '%') FROM b")),
             (

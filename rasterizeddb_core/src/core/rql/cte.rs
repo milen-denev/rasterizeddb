@@ -3615,9 +3615,15 @@ fn made_collations(query: &str, mut collations: Vec<Option<&'static str>>, datab
         return collations;
     }
     let source = source_relation_fields(query, database).unwrap_or_default();
-    if !collated::may_compare_in(query, &source) {
+    // (The relations of a join.)
+    let joined = match source.is_empty() && collations.iter().any(Option::is_none) {
+        true => crate::core::rql::collation_given::fields_read(query, database),
+        false => Vec::new(),
+    };
+    if !collated::may_compare_in(query, &source) && !joined.iter().any(|(_, fields)| collation::any(fields)) {
         return collations;
     }
+    let labelled: Vec<(&str, &[SchemaField])> = joined.iter().map(|(alias, fields)| (alias.as_str(), fields.as_slice())).collect();
     let Some(list) = select_list_of(query) else { return collations };
     let list = crate::core::rql::lexer_query::leading_word(list.trim(), "DISTINCT").unwrap_or(list);
     let items = crate::core::sql_scan::split_top_level(list, b',');
@@ -3629,9 +3635,8 @@ fn made_collations(query: &str, mut collations: Vec<Option<&'static str>>, datab
     let aliases: Vec<&str> = aliases.iter().map(String::as_str).collect();
     for (item, own) in items.iter().zip(collations.iter_mut()).filter(|(_, own)| own.is_none()) {
         let (expr, _) = crate::core::rql::join::split_expr_alias(item);
-        // (A join's columns are not told apart here.)
         let of = match source.is_empty() {
-            true => collated::strength_given(expr),
+            true => collated::strength_given(expr).or_else(|| crate::core::rql::join::strength_over(expr, &labelled)),
             false => collated::strength_of_text(&crate::core::sql_scan::strip_qualifiers(expr, &aliases), &source)
                 .or_else(|| collated::strength_given(expr)),
         };
