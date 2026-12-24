@@ -888,6 +888,10 @@ async fn what_a_write_reads_is_asked_of_every_front_end() {
         ok(&db, &mut s, upsert).await;
     })
     .await;
-    // A PostgreSQL client is asked for the id too.
-    refused(&db, &mut s, "INSERT INTO sec (a) VALUES (3) RETURNING id").await;
+    // A PostgreSQL client is asked for the id too, which wo may read by now
+    // and co may not.
+    ok(&db, &mut s, "INSERT INTO sec (a) VALUES (3) RETURNING id").await;
+    act_as(&mut s, Some("co"));
+    let e = refused(&db, &mut s, "INSERT INTO sec (a) VALUES (3) RETURNING id").await;
+    assert!(e.contains("permission denied for table sec"), "{e}");
 }

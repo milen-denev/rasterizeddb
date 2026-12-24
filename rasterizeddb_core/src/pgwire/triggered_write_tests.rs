@@ -690,8 +690,11 @@ async fn a_write_as_it_may_be_spelled() {
         cells(&db, &mut s, r#"UPDATE "t" SET "v" = "s"."x" FROM (SELECT 1 AS id, 3 AS x) "s" WHERE "s"."id" = "t"."id" RETURNING "t"."id""#).await,
         ["1"]
     );
-    let e = send(&db, &mut s, "UPDATE t SET v = s.x FROM (SELECT 1 AS id, 3 AS x) s WHERE s.id = t.id RETURNING s.x").await.expect_err("s is not t");
-    assert!(e.contains("0A000"), "{e}");
+    // The other relation's columns too, as PostgreSQL gives them.
+    assert_eq!(
+        cells(&db, &mut s, "UPDATE t SET v = s.x FROM (SELECT 1 AS id, 3 AS x) s WHERE s.id = t.id RETURNING s.x").await,
+        ["3"]
+    );
     ok(&db, &mut s, "UPDATE t SET v = DEFAULT, status = DEFAULT, on_ = DEFAULT, q = DEFAULT").await;
     assert_eq!(cells(&db, &mut s, "SELECT id, v, status, on_ FROM t ORDER BY id").await, ["1|7|new|t", "2|7|new|t"]);
     assert_eq!(cells(&db, &mut s, "SELECT q FROM t ORDER BY q").await, ["100", "101"], "each row draws its own");
