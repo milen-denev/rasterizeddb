@@ -326,3 +326,62 @@ async fn a_committed_drop_waits_for_the_table_to_open() {
     assert!(held(&db).is_empty());
     close(&[&dir], db);
 }
+
+/// A table in a location that waits for the operator holds the horizon too,
+/// though nothing of it is looked at; taken out with its location, it lets
+/// go, and stays out.
+///
+/// Mutations: no `not_open.hold` where the backend is not openable;
+/// `drop_location` leaves the catalogue as it is.
+#[cfg(feature = "storage_pools")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_table_in_an_unconfirmed_location_holds_until_the_location_is_dropped() {
+    let base = tempfile::tempdir().unwrap();
+    let (dir, disk) = (base.path().join("db"), base.path().join("disk"));
+    std::fs::create_dir(&disk).unwrap();
+    let db = open(&dir).await;
+    db.storage.add_location(&path_str(&disk), crate::core::storage::LocationRole::Primary, 1, true).unwrap();
+    db.storage.pin("far", &path_str(&disk)).unwrap();
+    exec(&db, "CREATE TABLE far (id BIGINT)").await;
+    let x = fill(&db, "far").await;
+    close(&[&dir, &disk], db);
+
+    // As a server its customers share records what nobody has confirmed.
+    let file = dir.join("db_storage.cfg");
+    let at = path_str(&disk);
+    let mut marked = 0;
+    let text: String = std::fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let waits = line.split('\t').any(|field| field == at);
+            marked += usize::from(waits);
+            format!("{}{line}\n", if waits { "unconfirmed\t" } else { "" })
+        })
+        .collect();
+    assert_eq!(marked, 2, "{text}");
+    std::fs::write(&file, text).unwrap();
+
+    let db = open(&dir).await;
+    assert!(db.storage.is_waiting("far") && !db.has_table("far"));
+    assert_eq!(held(&db), ["far"]);
+    let forgotten = forget(&db).await;
+    assert!(forgotten <= x, "forgotten below {forgotten}, past the aborted {x} of a table that waits");
+
+    let drop = format!("STORAGE DROP LOCATION '{at}'");
+    let said = crate::core::storage::sql::execute(&drop, &db).await.unwrap_err();
+    assert!(said.contains("FORCE"), "{said}");
+    assert_eq!(held(&db), ["far"]);
+    let said = crate::core::storage::sql::execute(&format!("{drop} FORCE"), &db).await.unwrap().join("; ");
+    assert!(said.contains("no longer: far"), "{said}");
+    assert!(held(&db).is_empty());
+    assert!(forget(&db).await > x);
+    assert!(disk.join("far_schema.db").exists() && disk.join("far_pointers.db").exists(), "a file there was deleted");
+    close(&[&dir], db);
+
+    let db = open(&dir).await;
+    assert!(held(&db).is_empty(), "the next start looked for the table again");
+    exec(&db, "CREATE TABLE far (id BIGINT)").await;
+    assert!(ids(&db, "far").await.is_empty());
+    close(&[&dir], db);
+}

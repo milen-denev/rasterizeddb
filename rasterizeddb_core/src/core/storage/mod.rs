@@ -1132,7 +1132,7 @@ impl StorageManager {
             return Err(format!(
                 "{} still holds {} table(s): {}. Move them with \
                  STORAGE MOVE TABLE <name> TO '<path>' first, or DISABLE the location \
-                 to stop new tables landing there",
+                 to stop new tables landing there; one whose files are lost goes with DROP TABLE <name> FORCE",
                 path,
                 names.len(),
                 names.join(", ")

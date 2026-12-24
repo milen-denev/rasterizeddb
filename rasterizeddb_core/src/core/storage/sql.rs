@@ -405,7 +405,7 @@ pub async fn execute(sql: &str, database: &Arc<Database>) -> Result<Vec<String>,
         "DROP" | "REMOVE" if noun == "STORE" => super::kv_sql::drop_store(&tokens, database),
         "ALTER" if noun == "STORE" => super::kv_sql::alter_store(statement, &tokens, database),
         "ADD" => add_location(statement, &tokens, database),
-        "DROP" | "REMOVE" => drop_location(&tokens, database),
+        "DROP" | "REMOVE" => drop_location(&tokens, database).await,
         "ENABLE" => set_enabled(&tokens, database, true),
         "DISABLE" => set_enabled(&tokens, database, false),
         "ALTER" => alter_location(statement, &tokens, database),
@@ -500,16 +500,52 @@ fn add_location(
 }
 
 /// `STORAGE DROP LOCATION '<path>' [FORCE]`
-fn drop_location(tokens: &[String], database: &Arc<Database>) -> Result<Vec<String>, String> {
+async fn drop_location(tokens: &[String], database: &Arc<Database>) -> Result<Vec<String>, String> {
     let path = location_argument(tokens, 2)?;
     let force = tokens.last().is_some_and(|word| word.eq_ignore_ascii_case("FORCE")) && tokens.len() > 3;
     let pool = pool(database)?;
     let (removed, let_go) = pool.drop_location_as(&pool.as_named(&path), force)?;
     let mut lines = vec![format!("{} is no longer a storage location", removed)];
-    if force && !let_go.is_empty() {
+    // One whose files are in the database's own directory opens from there
+    // with the next start. The rest are in no place the database knows: left
+    // in the catalogue, each was looked for at every start and held the
+    // forgetting of old transactions back for good.
+    let root = pool.root().unwrap_or_default();
+    let (here, gone): (Vec<String>, Vec<String>) =
+        let_go.into_iter().partition(|table| super::operator_locations::in_own_directory(root, table));
+    if !here.is_empty() {
+        lines.push(format!(
+            "table(s) recorded there open from the database's own directory with the next start: {}",
+            here.join(", ")
+        ));
+    }
+    if gone.is_empty() {
+        return Ok(lines);
+    }
+    if !force {
+        lines.push(format!(
+            "table(s) recorded there are not open and have no files here: {}. DROP TABLE <name> FORCE takes one out of \
+             the database",
+            gone.join(", ")
+        ));
+        return Ok(lines);
+    }
+    let mut dropped = Vec::new();
+    for table in gone {
+        let exclusive = [(table.clone(), crate::core::mvcc::table_locks::TableMode::AccessExclusive)];
+        let done = match database.lock_names(&exclusive, crate::core::mvcc::owner::ensure()).await {
+            Ok(()) => database.drop_unopened(&table, true).await.map_err(|e| e.to_string()),
+            Err(e) => Err(e),
+        };
+        match done {
+            Ok(_) => dropped.push(table),
+            Err(e) => lines.push(format!("table {table} is still in the catalogue ({e}); DROP TABLE <name> FORCE takes it out")),
+        }
+    }
+    if !dropped.is_empty() {
         lines.push(format!(
             "table(s) recorded there are this database's no longer: {}. No file was deleted",
-            let_go.join(", ")
+            dropped.join(", ")
         ));
     }
     Ok(lines)
