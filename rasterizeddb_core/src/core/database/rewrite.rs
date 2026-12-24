@@ -479,6 +479,12 @@ impl Database {
             let kept = (old.schema.special, policy);
             // How far its `SERIAL` counters got, which its rows do not say.
             let serials = old.carry_serials();
+            // A column-only table's row groups are its rows: `fill` reads
+            // them, and drops them as its transaction.
+            let gone: Vec<&str> = match kept.0.is_column_only() {
+                true => FileSet::Whole.suffixes(),
+                false => RENAMED_SUFFIXES.to_vec(),
+            };
             let (mut create, plan) = read(old).await?;
             if kept.0.is_special() {
                 create.special = kept.0;
@@ -499,7 +505,7 @@ impl Database {
             let mut opened: Option<Arc<DbTable>> = None;
             let changed: Result<T, String> = crate::core::stack_limit::caught(async {
                 let seed = self.seed_of(table_name).await;
-                if !discard_files_in(&seed, &self.storage, self.location.as_deref(), table_name, RENAMED_SUFFIXES)
+                if !discard_files_in(&seed, &self.storage, self.location.as_deref(), table_name, &gone)
                     .await
                 {
                     return Err(format!("the old files of \"{table_name}\" could not be released"));

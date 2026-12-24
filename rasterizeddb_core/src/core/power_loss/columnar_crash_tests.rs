@@ -10,7 +10,7 @@ use crate::pgwire::declared_partition_statements::analytics;
 use parking_lot::Mutex;
 use std::sync::Arc as StdArc;
 
-const READ: &str = "SELECT id, n, s FROM os";
+const READ: &str = "SELECT * FROM os";
 
 /// `M` moves the waiting rows into groups, `P` tidies the groups up, `R`
 /// deletes rows in a transaction that is rolled back; anything else is a
@@ -93,6 +93,29 @@ const MARK_STEPS: &[&str] = &[
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cut_inside_a_delete_from_row_groups_keeps_the_step_whole() {
     cut_each("CREATE TABLE os (id BIGINT NOT NULL, n BIGINT, s TEXT) USING column_only", MARK_STEPS).await;
+}
+
+/// Columns given a value in the rows there are, by a note and by writing every
+/// group again, over deleted rows and rows that wait.
+const ALTER_STEPS: &[&str] = &[
+    "ALTER TABLE os ADD COLUMN z INT NOT NULL DEFAULT 5",
+    "INSERT INTO os (id, n, s) VALUES (100, 1, 'single'), (101, 2, NULL)",
+    "DELETE FROM os WHERE id < 3",
+    "ALTER TABLE os ALTER COLUMN n TYPE INT USING n * 2",
+    "INSERT INTO os (id, n, s) VALUES (102, 3, 'after the type')",
+    "ALTER TABLE os ADD COLUMN r FLOAT8 DEFAULT random()",
+    "ALTER TABLE os ADD COLUMN g BIGINT GENERATED ALWAYS AS (id * 2) STORED",
+    "INSERT INTO os (id, n, s) VALUES (103, 4, 'after the column')",
+    "M",
+    "ALTER TABLE os ADD COLUMN y TEXT DEFAULT 'noted'",
+    "VACUUM FULL os",
+    "ALTER TABLE os DROP COLUMN y",
+    "ALTER TABLE os ADD COLUMN y INT DEFAULT 7",
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_inside_an_alter_that_gives_values_keeps_the_table_whole() {
+    cut_each("CREATE TABLE os (id BIGINT NOT NULL, n BIGINT, s TEXT) USING column_only", ALTER_STEPS).await;
 }
 
 /// Deletes and compactions over a row table, cut the same way: what a

@@ -1139,6 +1139,34 @@ pub(crate) async fn move_back(database: &Arc<Database>, table: &str) -> Result<u
     }
 }
 
+/// Runs `sql`, an `ALTER TABLE` of a column-only table that no block of its
+/// session holds, in a block of the server's own that commits: a failure or
+/// a crash puts the table's schema back with its rows. Under the locks of the
+/// statement it is run for (`owner::adopt_block`), which goes on to its
+/// peers as itself.
+///
+/// Named, not `async`, as [`Own::run`] is: the statement it runs is one that
+/// may have asked for it.
+#[cfg(feature = "columnar")]
+pub(crate) fn alter_in_own_block<'a>(database: &'a Arc<Database>, sql: &'a str) -> Boxed<'a, Result<(), Failure>> {
+    use crate::pgwire::view_statements::{open_own_block, run_resolved_ddl};
+    Box::pin(crate::replication::Replication::local_only(async move {
+        let mut own = Own::new(database, "rdb_analytics");
+        open_own_block(database, &mut own.state).await.map_err(|e| engine(e.to_string()))?.map_err(engine)?;
+        let ran = Box::pin(run_resolved_ddl(database, &mut own.state, sql)).await;
+        let failure = match ran {
+            Ok(Ok(_)) => None,
+            Ok(Err(e)) => Some(e),
+            Err(e) => Some(e.to_string()),
+        };
+        let ended = Box::pin(crate::pgwire::end_own_block(database, &mut own.state, failure.is_none())).await;
+        match failure {
+            Some(e) => Err(engine(e)),
+            None => ended.map_err(|(code, e)| (code.to_string(), e)),
+        }
+    }))
+}
+
 /// Moves the rows that wait in column-only `table`'s row files into its row
 /// groups, in the background and one move at a time for a table: a
 /// transaction of the server's own, committed like any other. Asked for by

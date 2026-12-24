@@ -144,9 +144,6 @@ async fn a_column_only_table_refuses_what_finds_a_row_by_its_place() {
     copy_of(&db, &mut s, "ro", "rr", "column_only").await;
     for sql in [
         "CREATE INDEX ro_k ON ro (k)",
-        "ALTER TABLE ro ADD COLUMN z INT NOT NULL DEFAULT 4",
-        "ALTER TABLE ro ADD COLUMN z INT DEFAULT 4",
-        "ALTER TABLE ro ALTER COLUMN note TYPE BIGINT USING length(note)",
         "CREATE TABLE ro_bad (id BIGINT PRIMARY KEY) USING column_only",
         "CREATE TABLE ro_bad (id BIGINT UNIQUE) USING column_only",
     ] {
@@ -312,7 +309,7 @@ async fn a_column_only_table_takes_a_nullable_column() {
         ok(&db, &mut s, &format!("ALTER TABLE {t} ADD COLUMN w TEXT")).await;
     }
     assert_eq!(one(&db, &mut s, &AM.replace("{t}", "ao")).await, "column_only");
-    assert!(failed(&db, &mut s, "ALTER TABLE ao ADD COLUMN y BIGINT DEFAULT 1").await.contains("not supported"));
+    assert!(failed(&db, &mut s, "ALTER TABLE ao ADD UNIQUE (id)").await.contains("not supported"));
     for t in ["ar", "ao"] {
         ok(&db, &mut s, &format!("UPDATE {t} SET z = 1 WHERE id = 5")).await;
     }

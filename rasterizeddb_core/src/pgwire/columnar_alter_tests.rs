@@ -5,6 +5,9 @@ use super::correlated_subquery_tests::pg_rows;
 use super::owner_tests::{Session, ok, send, session};
 use super::*;
 
+#[path = "columnar_rewrite_tests.rs"]
+mod rewrites;
+
 async fn failed(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
     send(db, s, sql).await.expect_err(sql)
 }
@@ -228,7 +231,7 @@ async fn a_message_reaches_the_client_without_its_code_in_front() {
     // Refused by the table, and by a partition of the table named.
     ok(&db, &mut s, "CREATE ANALYTICS TABLE oc (ts TIMESTAMPTZ NOT NULL, v BIGINT) WITH (partition_interval = '1 month', column_only_after = '0')").await;
     ok(&db, &mut s, "INSERT INTO oc VALUES ('2026-01-06 00:00:00+00', 5)").await;
-    for sql in ["CREATE INDEX dz_v ON dz (v)", "CREATE INDEX oc_v ON oc (v)", "ALTER TABLE dz ADD COLUMN u INT DEFAULT 5"] {
+    for sql in ["CREATE INDEX dz_v ON dz (v)", "CREATE INDEX oc_v ON oc (v)", "ALTER TABLE dz ADD UNIQUE (v)"] {
         let (code, message) = code_and_message(&failed(&db, &mut s, sql).await);
         assert_eq!(code, "0A000", "{sql}: {message}");
         assert!(!message.starts_with("0A000"), "{sql}: {message}");
@@ -464,10 +467,8 @@ async fn a_column_only_table_takes_what_leaves_its_rows_as_they_are() {
         let all = format!("SELECT id, v, coalesce(length(w), 0) FROM {t} ORDER BY id");
         assert_eq!(read(&db, &mut s, &all).await, rows, "{t}");
         for what in [
-            "ALTER COLUMN v TYPE BIGINT",
-            "ADD COLUMN z INT DEFAULT 4",
-            "ADD COLUMN z INT NOT NULL",
-            "ADD COLUMN z INT GENERATED ALWAYS AS (v + 1) STORED",
+            // (Done to a row table with a word in the log.)
+            "ALTER COLUMN v DROP EXPRESSION",
             "ADD UNIQUE (id)",
             "ADD PRIMARY KEY (id)",
             "DROP COLUMN w, ADD UNIQUE (id)",
@@ -862,14 +863,14 @@ async fn a_column_only_table_is_given_a_json_column() {
             declared_partition_statements::analytics::move_waiting(&db, &t).await.map_err(|e| e.1.clone()).unwrap();
         }
         ok(&db, &mut s, &format!("INSERT INTO {t} (id, j) VALUES (6, '[]')")).await;
-        assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} ADD COLUMN m JSONB DEFAULT '[]'")).await, "0A000", "{t}");
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ADD COLUMN m JSONB DEFAULT '[]'")).await;
     }
     for restarted in [false, true] {
         for lie in LIES {
             let t = name(lie);
             assert_eq!(
-                read(&db, &mut s, &format!("SELECT id, v, j, k FROM {t} ORDER BY id")).await,
-                "1|10||;2|20||;3|30||;4|40||;5|50|{\"a\": [1, 2], \"b\": 1}|{\"b\":  1};6||[]|",
+                read(&db, &mut s, &format!("SELECT id, v, j, k, m FROM {t} ORDER BY id")).await,
+                "1|10|||[];2|20|||[];3|30|||[];4|40|||[];5|50|{\"a\": [1, 2], \"b\": 1}|{\"b\":  1}|[];6||[]||[]",
                 "{t}, restarted: {restarted}"
             );
             assert_eq!(read(&db, &mut s, &format!("SELECT id FROM {t} WHERE j->>'b' = '1'")).await, "5", "{t}");

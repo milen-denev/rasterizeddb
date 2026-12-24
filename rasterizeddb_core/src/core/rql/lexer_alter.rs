@@ -289,6 +289,7 @@ impl AlterAction {
                     ["SET" | "RESET", options, ..] if options.starts_with('(') => "ALTER COLUMN SETTING",
                     ["SET", "NOT", "NULL"] => "SET NOT NULL",
                     ["DROP", "NOT", "NULL"] => "DROP NOT NULL",
+                    ["TYPE", ..] => "ALTER COLUMN TYPE",
                     _ => "ALTER COLUMN",
                 }
             }
@@ -1834,7 +1835,8 @@ mod tests {
             ("ALTER COLUMN v SET STATISTICS 100", "ALTER COLUMN SETTING"),
             ("ALTER COLUMN v SET (n_distinct = 5)", "ALTER COLUMN SETTING"),
             ("ALTER COLUMN v ADD GENERATED ALWAYS AS IDENTITY", "ALTER COLUMN IDENTITY"),
-            ("ALTER COLUMN v TYPE BIGINT", "ALTER COLUMN"),
+            ("ALTER COLUMN v TYPE BIGINT", "ALTER COLUMN TYPE"),
+            ("ALTER COLUMN v SET DATA TYPE BIGINT", "ALTER COLUMN TYPE"),
             ("ALTER COLUMN v DROP EXPRESSION", "ALTER COLUMN"),
             ("ADD CHECK (v > 0)", "ADD CHECK"),
             ("ADD CONSTRAINT \"my check\" CHECK (v > 0)", "ADD CHECK"),
