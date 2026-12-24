@@ -22,13 +22,17 @@ use crate::core::database::{Database, Relation};
 use crate::core::row::late_error;
 use crate::core::row::row::{count_serialized_rows, serialized_rows};
 use crate::core::row::row_stream::{CHUNK, Offered, RowStream, Statement};
+use crate::core::row::table::Table;
+use crate::core::storage_providers::backend::DbStorageProvider;
 use crate::pgwire::result_rest::Rest;
 
 /// Bytes of rows joined at once, or as many as the other relations hold: they
 /// are hashed again for each part.
 const PART: usize = 8 << 20;
+/// But no more than this: the rows of a part are addressed by 32 bits.
+const MOST_PART: usize = 1 << 30;
 /// A relation with fewer rows is read whole.
-static FROM_ROWS: AtomicU64 = AtomicU64::new(20_000);
+const FROM_ROWS: u64 = 20_000;
 /// Kept rows are charged to the statement by so many bytes.
 const STEP: usize = 1 << 20;
 
@@ -36,10 +40,16 @@ const STEP: usize = 1 << 20;
 pub static JOINS: AtomicU64 = AtomicU64::new(0);
 pub static PARTS: AtomicU64 = AtomicU64::new(0);
 
-/// For tests.
-#[cfg(test)]
-pub(crate) fn set_from_rows(rows: u64) {
-    FROM_ROWS.store(rows, Ordering::Relaxed);
+/// Bytes of a part beside `others` bytes of the other relations, for a
+/// statement that may hold `budget` (0: no bound) and was charged `charged`.
+/// Under a budget a part takes a share of what is left of it.
+fn part_size(others: usize, budget: u64, charged: u64) -> usize {
+    let size = others.clamp(PART, MOST_PART) as u64;
+    let size = match budget {
+        0 => size,
+        _ => size.min((budget.saturating_sub(charged) / 4).max(budget / 8)),
+    };
+    (size as usize).max(CHUNK)
 }
 
 /// Whether the rows of `plan` are those of the parts of its relation `at`,
@@ -63,23 +73,30 @@ pub(crate) async fn read_in_parts(plan: &JoinPlan, database: &rclite::Arc<Databa
         rows.push(rows_about(database, &relation.table).await);
     }
     let (at, most) = rows.iter().copied().enumerate().filter(|(at, _)| may_be_read_in_parts(plan, *at)).max_by_key(|(_, n)| *n)?;
-    (most >= FROM_ROWS.load(Ordering::Relaxed)).then(|| (at, rows.iter().all(|n| *n <= most)))
+    (most >= FROM_ROWS).then(|| (at, rows.iter().all(|n| *n <= most)))
 }
 
-/// How many rows a table has, those deleted lately among them.
+/// How many rows one table's files have, those deleted lately among them.
+async fn rows_in(table: &Table<DbStorageProvider>) -> u64 {
+    let slots = table.row_slots().await.unwrap_or(0);
+    #[cfg(feature = "columnar")]
+    if table.schema.special.is_column_only() {
+        return slots.saturating_add(crate::core::columnar::store::grouped_rows(table).await.unwrap_or(0));
+    }
+    slots
+}
+
+/// How many rows a relation has.
 async fn rows_about(database: &rclite::Arc<Database>, table: &str) -> u64 {
     match database.relation(table) {
-        Some(Relation::Plain(t)) => {
-            let grouped = crate::core::rql::catalog_views::grouped_rows(database, table).await.max(0) as u64;
-            t.row_slots().await.unwrap_or(0).saturating_add(grouped)
-        }
+        Some(Relation::Plain(t)) => rows_in(&t).await,
         // Of the partitions open now, as if the others were like them: a
         // statement that reads one is not to look at the files of all.
         Some(Relation::Partitioned(t)) => {
             let open = t.open_partitions_now();
             let mut rows = 0u64;
             for (_, part) in &open {
-                rows = rows.saturating_add(part.row_slots().await.unwrap_or(0));
+                rows = rows.saturating_add(rows_in(part).await);
             }
             let all = t.materialized_pids().map_or(0, |pids| pids.len()) as u64;
             rows / (open.len() as u64).max(1) * all.max(open.len() as u64)
@@ -165,12 +182,8 @@ impl<'a> Parts<'a> {
     /// `sets`: what was read of each relation; of `at` nothing was.
     pub(crate) fn new(plan: &'a JoinPlan, sets: Vec<Option<RowSet>>, at: usize, to: &'a Arc<RowStream>) -> Parts<'a> {
         let sets: Vec<RowSet> = sets.into_iter().map(|s| s.unwrap_or(RowSet::Rows(Vec::new()))).collect();
-        // Under a budget a part takes a small share of it.
-        let part = match crate::core::cancel::current().map_or(0, |c| c.memory_budget()) {
-            0 => PART,
-            budget => PART.min((budget / 8) as usize).max(CHUNK),
-        };
-        let size = part.max(sets.iter().map(RowSet::held_bytes).sum());
+        let (budget, charged) = crate::core::cancel::current().map_or((0, 0), |c| (c.memory_budget(), c.charged()));
+        let size = part_size(sets.iter().map(RowSet::held_bytes).sum(), budget, charged);
         JOINS.fetch_add(1, Ordering::Relaxed);
         Parts { plan, sets, at, given: Given::new(true, Some(to)), next: Vec::new(), size, held: Holds::new(), charged: 0 }
     }
@@ -409,5 +422,21 @@ where
                 Err(e) => Side::Set(Err(e)),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_part_is_as_large_as_the_others_and_fits_the_budget() {
+        const MB: usize = 1 << 20;
+        assert_eq!(part_size(0, 0, 0), PART);
+        assert_eq!(part_size(100 * MB, 0, 0), 100 * MB);
+        assert_eq!(part_size(usize::MAX, 0, 0), MOST_PART);
+        assert_eq!(part_size(60 * MB, 100 * MB as u64, 60 * MB as u64), 100 * MB / 8);
+        assert_eq!(part_size(60 * MB, 1000 * MB as u64, 60 * MB as u64), 60 * MB);
+        assert_eq!(part_size(0, MB as u64, 2 * MB as u64), CHUNK);
     }
 }

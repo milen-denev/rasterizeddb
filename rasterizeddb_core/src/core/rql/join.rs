@@ -9712,7 +9712,6 @@ mod tests {
         }
     }
 
-    /// users(id, name, domain_id) joined to domain(id, name).
     /// A relation whose rows each make their own rows of the result may be
     /// joined in parts; one an outer join fills with NULLs is asked whole.
     #[test]
@@ -9734,6 +9733,7 @@ mod tests {
         assert!(!has_own_share(""));
     }
 
+    /// users(id, name, domain_id) joined to domain(id, name).
     fn two_relation_plan(kind: JoinKind) -> JoinPlan {
         let u_id = field("id", DbType::STRING, 0);
         let u_name = field("name", DbType::STRING, 1);
