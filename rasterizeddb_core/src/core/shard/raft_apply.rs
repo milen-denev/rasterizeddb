@@ -569,6 +569,18 @@ async fn exec(db: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Vec<u8>
     Ok(out)
 }
 
+/// [`exec`] of a schema change as its session's node captured it: a client's
+/// own text, read and run in that session's zone and as its front end's
+/// (`session_zone::marked`), as a replicated statement is.
+async fn exec_marked(db: &Arc<Database>, marked: &str, tx: TxId) -> Result<Vec<u8>, String> {
+    let (sql, clock) = crate::core::session_zone::to_run_again(marked);
+    let run = exec(db, sql, Some(tx));
+    match clock {
+        None => run.await,
+        Some(clock) => crate::core::statement_clock::scope(clock, run).await,
+    }
+}
+
 /// The highest index applied to `db` (0 for none); makes the table.
 async fn applied_of(db: &Arc<Database>) -> Result<u64, String> {
     // IF NOT EXISTS, and read back either way: at a restart the table can be
@@ -854,7 +866,7 @@ impl ShardMachine {
                             crate::core::introspect::replay_shard_statement(&db, sql).await?;
                         }
                         Op::Ddl { sql } => {
-                            exec(&db, sql, Some(tx)).await?;
+                            exec_marked(&db, sql, tx).await?;
                         }
                     }
                 }
@@ -1001,5 +1013,36 @@ impl StateMachine for ShardMachine {
             self.checkpoints.push_back((meta.index, point));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod marked_tests {
+    use super::*;
+    use crate::core::session_zone::{self, SessionZone};
+
+    /// A client's own text is read here as in the session that ran it: a
+    /// front end's, in its zone, or neither.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_captured_statement_is_read_as_where_it_ran() {
+        let db = crate::replication::test_support::in_memory_database().await;
+        exec(&db, "CREATE TABLE t (id INTEGER, note VARCHAR, d DATE)", None).await.unwrap();
+        exec(&db, "INSERT INTO t (id, note, d) VALUES (1, 'x', '2024-01-02')", None).await.unwrap();
+        let sql = "UPDATE t SET note = coalesce(d, '') WHERE id = 1";
+        let sofia = session_zone::parse("Europe/Sofia").unwrap().0;
+        for (front_end, zone) in [(true, SessionZone::Utc), (true, sofia), (false, SessionZone::Utc), (false, sofia)] {
+            let sent = crate::core::statement_clock::session(
+                front_end,
+                session_zone::connection(async {
+                    session_zone::set_session(zone);
+                    session_zone::marked(sql).into_owned()
+                }),
+            )
+            .await;
+            let tx = db.transactions.begin();
+            let ran = exec_marked(&db, &sent, tx).await;
+            assert_eq!(ran.is_ok(), front_end, "{sent}: {ran:?}");
+            db.abort_transaction(tx);
+        }
     }
 }

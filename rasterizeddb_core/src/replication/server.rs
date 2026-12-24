@@ -1057,7 +1057,7 @@ async fn apply_one(
         // The file being passed over: this node took the same one itself.
         let mut taken: Option<String> = None;
         for (at, statement) in record.statements.iter().enumerate() {
-            let (statement, zone) = crate::core::session_zone::unmarked(statement);
+            let (statement, clock) = crate::core::session_zone::to_run_again(statement);
             if made_here.has(at) {
                 continue;
             }
@@ -1101,7 +1101,9 @@ async fn apply_one(
                     }
                 }
             }
-            let Some(purpose) = recognize_query_purpose(statement) else {
+            // Read and run in the zone of the session that ran it, and as a
+            // MySQL or SQL Server client's where it was one's.
+            let Some(purpose) = crate::core::statement_clock::on_thread(clock, || recognize_query_purpose(statement)) else {
                 failure = Some(format!("could not parse `{}`", truncate(statement)));
                 break;
             };
@@ -1114,12 +1116,9 @@ async fn apply_one(
                 crate::core::mvcc::owner::OwnerKind::Replication,
                 execute_in_txn(purpose, database.clone(), tx),
             ));
-            // In the zone of the session that ran it, for the whole of it.
-            let response = if zone.is_utc() {
-                run.await
-            } else {
-                let clock = crate::core::statement_clock::StatementClock { zone, ..crate::core::statement_clock::StatementClock::starting(None) };
-                crate::core::statement_clock::scope(clock, run).await
+            let response = match clock {
+                None => run.await,
+                Some(clock) => crate::core::statement_clock::scope(clock, run).await,
             };
             if response.first() == Some(&3) {
                 let message = String::from_utf8_lossy(&response[1..]).to_string();
