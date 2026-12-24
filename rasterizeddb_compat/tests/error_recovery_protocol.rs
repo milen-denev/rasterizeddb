@@ -245,7 +245,7 @@ async fn a_refused_statement_drops_the_rest_of_its_batch() {
         ("", &["ROLLBACK TO SAVEPOINT q", "SELECT 'x'"], "12E(25P01)ZI"),
         ("BEGIN", &["RELEASE SAVEPOINT q", "SELECT 'x'"], "12E(3B001)ZE"),
         ("BEGIN", &["ROLLBACK TO SAVEPOINT q", "SELECT 'x'"], "12E(3B001)ZE"),
-        ("", &["SETTLE TABLE nosuch", "SELECT 'x'"], "12E(42809)ZI"),
+        ("", &["SETTLE TABLE nosuch", "SELECT 'x'"], "12E(25001)ZI"),
         // One that cannot be read fails the block it is in, implicit or not:
         // the row before it is not kept without the one after it.
         ("", &["INSERT INTO refused_batch VALUES (1)", "SET TRANSACTION ISOLATION LEVEL FOO", "INSERT INTO refused_batch VALUES (2)"], "12C12E(42601)ZI"),
