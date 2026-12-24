@@ -141,14 +141,19 @@ async fn the_types_of_the_catalogues_are_described_and_sent_as_themselves() {
     let mut s = session(&db);
     ok(&db, &mut s, "CREATE TABLE rx (id int PRIMARY KEY, b bigint)").await;
     ok(&db, &mut s, "INSERT INTO rx VALUES (1, 5000000000)").await;
+    ok(&db, &mut s, "CREATE SEQUENCE rsq").await;
+    ok(&db, &mut s, "CREATE TABLE ry (id serial)").await;
     let mut wrong = Vec::new();
     let table = format!("{:08x}", crate::core::rql::catalog_model::regclass_oid("rx"));
     let index = format!("{:08x}", crate::core::rql::catalog_model::index_oid("rx", "rx_pkey"));
+    let of = |name: &str| format!("{:08x}", crate::core::rql::catalog_model::regclass_oid(name));
+    let sequences = format!("{} {}", of("rsq"), of("ry_id_seq"));
     let array = format!("0000000100000000000008 9d0000000100000001000000 04{table}").replace(' ', "");
     for (sql, described, bytes) in [
         ("SELECT '5'::xid, '7'::cid, '9'::xid8", "xid 28, cid 29, xid8 5069", "00000005 00000007 0000000000000009".to_string()),
         ("SELECT 'rx'::regclass, 'pg_class'::regclass AS c", "regclass 2205, c 2205", format!("{table} 000004eb")),
         ("SELECT 'rx_pkey'::regclass", "regclass 2205", index),
+        ("SELECT 'rsq'::regclass, 'ry_id_seq'::regclass AS o", "regclass 2205, o 2205", sequences),
         ("SELECT '{rx}'::regclass[]", "regclass 2210", array),
         ("SELECT 'public'::regnamespace", "regnamespace 4089", "00000898".to_string()),
         ("SELECT b::oid FROM rx", "ERROR", String::new()),

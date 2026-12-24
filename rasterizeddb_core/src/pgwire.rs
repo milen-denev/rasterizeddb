@@ -23064,7 +23064,9 @@ fn relation_shown(name: &str) -> Option<u32> {
     let relation = catalog_model::catalogue_relation_oid(&name).is_some()
         || database.schema_view(&name).is_some()
         || database.is_partitioned(&name)
-        || database.views.contains(&name);
+        || database.views.contains(&name)
+        || crate::core::rql::sequence::explicit(database.id, &name).is_some()
+        || crate::core::rql::sequence_catalog::owned_sequences(&database).iter().any(|(sequence, _, _)| *sequence == name);
     let oid = if relation {
         catalog_model::regclass_oid(&name)
     } else {
