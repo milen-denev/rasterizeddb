@@ -4,7 +4,8 @@
 //! name of a dropped one. And it said `OK` of a versioned ledger table whose
 //! history an `ALTER TABLE … ADD COLUMN` had dropped.
 
-use rasterizeddb_embedded::{Builder, Client, Embedded, Options, SimpleSession};
+use rasterizeddb_embedded::client::SimpleSession;
+use rasterizeddb_embedded::{Builder, Client, Embedded, Options};
 
 async fn lines(c: &Client, sql: &str) -> Vec<String> {
     let rows = c.query(sql, &[]).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
