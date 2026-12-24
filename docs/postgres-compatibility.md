@@ -2004,8 +2004,9 @@ statement (`id IN (SELECT … FOR UPDATE SKIP LOCKED)`, a `WITH` query) that is
 done first. As in PostgreSQL a view that is a `UNION` leaving out equal rows
 gives its rows and locks none; one that is a `UNION ALL` locks the rows of its
 tables here, and none in PostgreSQL. A `UNION ALL` written in the statement is
-refused as in PostgreSQL. Refused (0A000) here alone: a view or a partitioned
-table over a table with row-level security.
+refused as in PostgreSQL. Row-level security holds such a lock as it does in
+PostgreSQL: the rows that are given and locked are those that the policies FOR
+SELECT and FOR UPDATE both show, the view's owner's for what a view reads.
 
 A table without a key has nothing to name one row by, so it is locked whole:
 in EXCLUSIVE mode, or in SHARE mode for `FOR SHARE` and `FOR KEY SHARE`. No row

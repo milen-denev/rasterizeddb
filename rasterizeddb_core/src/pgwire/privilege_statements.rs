@@ -2061,14 +2061,14 @@ pub(super) async fn view_owners_refusal(database: &Arc<Database>, state: &Sessio
 
 /// The refusal of a lock on the rows of `names` by the session's role, which
 /// needs UPDATE on each, on one column at least; and the owner of a view needs
-/// it on what the view reads.
+/// it on what the view reads, whoever reads it.
 pub(super) async fn row_lock_refusal(database: &Arc<Database>, state: &SessionState, names: &[String]) -> Option<(&'static str, String)> {
     let tx = state.current_tx();
     let rows = match privileges::load_shared(database, tx).await {
         Ok(rows) => rows,
         Err(e) => return Some(privileges::unreadable("privilege", &e)),
     };
-    let me = state.principal.name.as_str();
+    let me = (!state.principal.may_administer()).then_some(state.principal.name.as_str());
     for name in names {
         if name.starts_with("__") || !relation_exists(database, name, tx).await {
             continue;
@@ -2077,12 +2077,15 @@ pub(super) async fn row_lock_refusal(database: &Arc<Database>, state: &SessionSt
             Ok(view) => view,
             Err(e) => return Some(privileges::unreadable("view", &e)),
         };
-        if !privileges::allows(&rows, me, name, "UPDATE") && privileges::granted_columns(&rows, me, name, "UPDATE").is_empty() {
+        if let Some(me) = me
+            && !privileges::allows(&rows, me, name, "UPDATE")
+            && privileges::granted_columns(&rows, me, name, "UPDATE").is_empty()
+        {
             let noun = if view.is_some() { "view" } else { "table" };
             return Some(("42501", format!("permission denied for {noun} {name}")));
         }
         if let Some(view) = view
-            && let Some(refusal) = view_owner_refusal(database, &rows, tx, Some(me), &view, "UPDATE", 0).await
+            && let Some(refusal) = view_owner_refusal(database, &rows, tx, me, &view, "UPDATE", 0).await
         {
             return Some(refusal);
         }

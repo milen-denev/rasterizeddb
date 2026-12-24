@@ -40,6 +40,8 @@ pub struct Read {
     /// body of a `SECURITY DEFINER` function. The functions a policy calls
     /// run as that role.
     pub user: Option<Who>,
+    /// Its rows are locked: they are held to the UPDATE policies as well.
+    pub locks: bool,
 }
 
 #[derive(Debug)]

@@ -1680,10 +1680,12 @@ fn rewrite_within(
             }
             let condition = match governed.is_empty() {
                 true => String::new(),
+                false if read.locks && !ctx.locks_read => format!(" WHERE {} AND {}", held("SELECT")?, held("UPDATE")?),
                 false => format!(" WHERE {}", held("SELECT")?),
             };
             let alone = matches!(toks.get(marked.label + 1), None | Some(crate::core::rql::lock_set::Tok::Punct(')')));
-            replaced.push(match marked.own && alone {
+            // (One whose rows are locked is asked for its key by the mark.)
+            replaced.push(match marked.own && alone && !read.locks {
                 // All of `(SELECT * FROM t AS mark)`.
                 true => (r.span.start..spans[marked.label].end, format!("{quoted}{condition}")),
                 false => {

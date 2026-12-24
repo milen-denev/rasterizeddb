@@ -891,6 +891,17 @@ struct Locks<'a> {
     keys: Vec<Key>,
     /// The tables without a key, each locked whole.
     whole: std::collections::BTreeSet<String>,
+    /// Where a policy holds the session's role or a view's owner.
+    held: Option<UnderPolicies<'a>>,
+}
+
+/// What a query is read with where policies hold what it reads: each table is
+/// marked as read by whom (`rql::view_marks`), one whose rows are locked by a
+/// mark of its own, and each text that is run gets its policies ([`read_text`]).
+struct UnderPolicies<'a> {
+    marks: &'a crate::core::rql::view_marks::Marks,
+    /// The session's role.
+    reader: crate::core::rql::view_marks::Who,
 }
 
 /// One `SELECT` that gives the keys of what it reads: its parts, the views in
@@ -1065,14 +1076,35 @@ async fn export_one(
                             return Err(not_here("a view that reads a table with the name of a WITH item around it"));
                         }
                         of_view = true;
+                        let query = match &locks.held {
+                            Some(held) => {
+                                let options =
+                                    views::ExpandOptions { marks: Some(held.marks), invokers: Some(&held.reader), ..Default::default() };
+                                let marked = views::marked(locks.database, &view, query, held.marks, options, locks.tx).await;
+                                marked.map_err(|(code, e)| (code.to_string(), e))?
+                            }
+                            None => query,
+                        };
                         (query, view.columns, ctes.clone())
                     }
                     Some(view) => {
                         return Err(("42809".into(), format!("cannot lock rows in materialized view \"{}\"", view.name)));
                     }
                     None => {
+                        // Its rows are held to the UPDATE policies too, those
+                        // of the same table read elsewhere are not.
+                        let mut label = item.label.clone();
+                        if let Some(held) = &locks.held
+                            && let Some(read) = crate::core::rql::view_marks::read_of(locks.database, &item.label)
+                            && let Some(at) = text[item.span.end..].find(&item.label).map(|at| item.span.end + at)
+                        {
+                            label = held.marks.of(crate::core::rql::view_marks::Read { locks: true, ..read });
+                            from.push_str(&text[copied..at]);
+                            from.push_str(&label);
+                            copied = at + item.label.len();
+                        }
                         for (n, column) in base(locks, name).await?.into_iter().enumerate() {
-                            let read = column.map(|column| format!("{}.{}", bare(&item.label), quote_ident(&column)));
+                            let read = column.map(|column| format!("{}.{}", bare(&label), quote_ident(&column)));
                             keys.push((first + n, read.unwrap_or_else(|| "1".to_string())));
                         }
                         continue;
@@ -1248,6 +1280,44 @@ async fn base(locks: &mut Locks<'_>, name: &str) -> Result<Vec<Option<String>>, 
     Ok(names)
 }
 
+/// What [`run`] is told where a policy holds what the query reads.
+const HELD: &str = "a policy holds what this query reads";
+
+/// `text`, a query of the engine's own over what `locks` reads, with the
+/// policies in it that hold the session's role and the views' owners.
+async fn read_text(state: &SessionState, locks: &Locks<'_>, text: String) -> Result<String, Failure> {
+    use crate::core::rql::policies;
+    let Some(held) = &locks.held else { return Ok(text) };
+    let database = locks.database;
+    let said = |(code, message): (&'static str, String)| -> Failure { (code.to_string(), message) };
+    let mut text = text;
+    // The views its conditions and lists read, and the functions called: a
+    // body that cannot be put in is run instead, and held as it runs.
+    for expands in [false, true] {
+        if expands {
+            let options = views::ExpandOptions { marks: Some(held.marks), invokers: Some(&held.reader), ..Default::default() };
+            match views::expand(database, &text, locks.tx, options).await.map_err(said)? {
+                Some(expanded) => text = expanded,
+                None => break,
+            }
+        }
+        match super::inline_as_owners(database, state, &text, held.marks).await {
+            Ok(Some(inlined)) => text = inlined,
+            Ok(None) | Err(("0A000", _)) => {}
+            Err(refusal) => return Err(said(refusal)),
+        }
+    }
+    let text = crate::core::sql_scan::statement_shorthands(&text).into_owned();
+    let actor = policies::Actor { role: &held.reader.role, superuser: held.reader.superuser };
+    let Some(mut context) = policies::marked_context(database, &text, &actor, locks.tx).await.map_err(said)? else { return Ok(text) };
+    context.locks_read = state.locks_read;
+    let substitute = |pred: &str| super::with_session_values(database, state, pred);
+    let applied = policies::rewrite(&context, &text, &actor, &substitute).map_err(said)?;
+    let Some(under) = applied.text else { return Ok(text) };
+    let joined = policies::comma_joins(&under, &text).map_err(|e| -> Failure { ("0A000".into(), e) })?;
+    Ok(joined.unwrap_or(under))
+}
+
 /// Runs `stmt`, for which [`concerns`] holds, and answers it. `reader` is a
 /// role that must hold EXECUTE on what the views call, as for any read.
 pub(super) async fn run<S>(
@@ -1282,15 +1352,15 @@ where
     }
     let wanted = wanted_of(stmt);
     if state.role_rights()
-        && !state.principal.may_administer()
         && let Some((code, message)) = Box::pin(privilege_statements::row_lock_refusal(database, state, &locked_names(&plain, wanted.as_deref()))).await
     {
         return fail_statement(state, stream, code, &message).await;
     }
-    let refused = "a row lock over a view, a derived table or several partitions that reads a table with row-level security is not supported here";
-    if let Some((code, message)) = Box::pin(policy_paths::held_refusal(database, state, &[plain.clone()], refused)).await {
-        return fail_statement(state, stream, code, &message).await;
-    }
+    let held = match Box::pin(policy_paths::held_refusal(database, state, &[plain.clone()], HELD)).await {
+        None => false,
+        Some(("0A000", message)) if message == HELD => true,
+        Some((code, message)) => return fail_statement(state, stream, code, &message).await,
+    };
     // A `WITH` item of the client's is not the table of its name that a view
     // reads.
     let plain = match Box::pin(views::items_apart(database, &plain, state.current_tx())).await {
@@ -1303,8 +1373,37 @@ where
             return send_error_response(stream, sqlstate_for(&e), &e).await;
         }
     }
-    let result = Box::pin(locked_rows(database, state, &plain, wanted.as_deref(), lock, result_formats, omit_description)).await?;
+    let marks = crate::core::rql::view_marks::Marks::new(database);
+    let reader = crate::core::rql::view_marks::Who { role: state.principal.name.clone(), superuser: !policy_paths::held_role(state) };
+    let held = held.then_some(UnderPolicies { marks: &marks, reader });
+    let result = {
+        let asked = Asked::of(state);
+        let ran = Box::pin(locked_rows(database, &mut *asked.state, &plain, wanted.as_deref(), lock, held, result_formats, omit_description)).await;
+        ran?
+    };
     merge_exec::answer(database, state, stream, own_block, result).await
+}
+
+/// The session while the engine's own text is run for a statement whose
+/// privileges were asked: what a view reads is not asked of its reader. A
+/// routine's body is asked for its own (`policy_paths::enter_body`). Put back
+/// when this is dropped, also when the statement is given up.
+struct Asked<'a> {
+    state: &'a mut SessionState,
+    was: bool,
+}
+
+impl<'a> Asked<'a> {
+    fn of(state: &'a mut SessionState) -> Asked<'a> {
+        let was = std::mem::replace(&mut state.partition_internal, true);
+        Asked { state, was }
+    }
+}
+
+impl Drop for Asked<'_> {
+    fn drop(&mut self) {
+        self.state.partition_internal = self.was;
+    }
 }
 
 /// The relations of `plain`'s `FROM` whose rows are locked: those the client
@@ -1335,17 +1434,27 @@ type Tuple = Vec<Option<String>>;
 type Held = Vec<HashMap<Tuple, usize>>;
 
 /// The rows of `plain`, locked, as messages, and the command tag.
+#[allow(clippy::too_many_arguments)]
 async fn locked_rows(
     database: &Arc<Database>,
     state: &mut SessionState,
     plain: &str,
     wanted: Option<&[String]>,
     lock: RowLock,
+    held: Option<UnderPolicies<'_>>,
     result_formats: &[i16],
     omit_description: bool,
 ) -> io::Result<Result<(Vec<u8>, Option<String>), Failure>> {
-    let mut locks = Locks { database, tx: state.current_tx(), lock, bases: Vec::new(), keys: Vec::new(), whole: Default::default() };
-    let query = match Box::pin(export_one(&mut locks, plain, wanted, &[], 0, false)).await {
+    let mut locks = Locks { database, tx: state.current_tx(), lock, bases: Vec::new(), keys: Vec::new(), whole: Default::default(), held };
+    let mut plain = std::borrow::Cow::Borrowed(plain);
+    if let Some(held) = &locks.held {
+        let reads = views::Reads { owner: &held.reader, user: None, bare_for: None, by: "this query" };
+        match views::with_marks(database, plain.to_string(), &reads, held.marks, locks.tx).await {
+            Ok(marked) => plain = marked.into(),
+            Err((code, e)) => return Ok(Err((code.to_string(), e))),
+        }
+    }
+    let query = match Box::pin(export_one(&mut locks, &plain, wanted, &[], 0, false)).await {
         Ok(query) => query,
         Err(e) => return Ok(Err(e)),
     };
@@ -1396,6 +1505,10 @@ async fn read_again(
     }
     let only = if locks.bases.is_empty() { String::new() } else { holds(locks, query, taken) };
     let text = query.query(&query.list, &only, true, &query.cut);
+    let text = match read_text(state, locks, text).await {
+        Ok(text) => text,
+        Err(e) => return Ok(Err(e)),
+    };
     let rows = match query_resolved_in(locks.database, state, &text, result_formats).await? {
         Ok(rows) => rows,
         Err(e) => return Ok(Err(failure(e))),
@@ -1459,6 +1572,10 @@ async fn picked(
     if let [one] = result_formats {
         // One format is every column's, and the keys are read as text.
         let text = query.query(&query.list, "", false, "LIMIT 0");
+        let text = match read_text(state, locks, text).await {
+            Ok(text) => text,
+            Err(e) => return Ok(Err(e)),
+        };
         let described = match query_resolved(locks.database, state, &text).await? {
             Ok(rows) => rows.names.len(),
             Err(e) => return Ok(Err(failure(e))),
@@ -1469,6 +1586,10 @@ async fn picked(
         formats.resize(formats.len() + count, 0);
     }
     let text = query.query(&format!("{}, {}", query.list, keys.join(", ")), "", true, "");
+    let text = match read_text(state, locks, text).await {
+        Ok(text) => text,
+        Err(e) => return Ok(Err(e)),
+    };
     let wire = match super::trigger_exec::wire_resolved(locks.database, state, &text, &formats).await? {
         Ok(wire) => wire,
         Err(e) => return Ok(Err(failure(e))),
@@ -1571,6 +1692,10 @@ async fn take(state: &mut SessionState, locks: &Locks<'_>, query: &Exported, cou
             Some(page) => query.query(&format!("{}, {keys}", query.list), "", true, &format!("LIMIT {page}")),
             None => query.query(&keys, "", false, ""),
         };
+        let text = match read_text(state, locks, text).await {
+            Ok(text) => text,
+            Err(e) => return Ok(Err(e)),
+        };
         let rows: Vec<Tuple> = match query_resolved(locks.database, state, &text).await? {
             Ok(rows) => rows.rows.into_iter().map(|mut row| row.split_off(row.len().saturating_sub(all.len()))).collect(),
             Err(e) => return Ok(Err(failure(e))),
@@ -1604,6 +1729,10 @@ async fn take(state: &mut SessionState, locks: &Locks<'_>, query: &Exported, cou
                 // and another row is taken in its place.
                 if enough.is_some() && !got.is_empty() {
                     let text = query.query(&keys, &holds(locks, query, &got), false, "");
+                    let text = match read_text(state, locks, text).await {
+                        Ok(text) => text,
+                        Err(e) => return Ok(Err(e)),
+                    };
                     let still: HashSet<Tuple> = match query_resolved(locks.database, state, &text).await? {
                         Ok(rows) => rows.rows.into_iter().collect(),
                         Err(e) => return Ok(Err(failure(e))),
@@ -1663,6 +1792,10 @@ async fn rows_wanted(state: &mut SessionState, locks: &Locks<'_>, cut: &str) -> 
         return Ok(Ok(Cut { limit: None, offset: 0, ties }));
     }
     let text = format!("SELECT ({})::bigint, ({})::bigint", limit.as_deref().unwrap_or("NULL"), offset.as_deref().unwrap_or("0"));
+    let text = match read_text(state, locks, text).await {
+        Ok(text) => text,
+        Err(e) => return Ok(Err(e)),
+    };
     let row = match query_resolved(locks.database, state, &text).await? {
         Ok(rows) => rows.rows.into_iter().next().unwrap_or_default(),
         Err(e) => return Ok(Err(failure(e))),

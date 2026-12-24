@@ -473,8 +473,10 @@ async fn a_view_of_a_partitioned_table_reads_under_its_owners_policies() {
         (None, "SELECT id FROM mv", "13"),
         (None, "CREATE TABLE ct AS SELECT id FROM vp", ""),
         (None, "SELECT count(*) FROM ct", "1"),
-        // Row locks do not go through it.
-        (None, "SELECT id FROM vp FOR UPDATE", "0A000"),
+        // A row lock through it needs UPDATE of its owner.
+        (None, "SELECT id FROM vp FOR UPDATE", "42501"),
+        (None, "GRANT UPDATE ON pd TO rb", ""),
+        (None, "SELECT id FROM vp FOR UPDATE", "13"),
     ])
     .await;
 }
@@ -1094,6 +1096,81 @@ async fn a_view_that_locks_its_rows_locks_them_in_the_table() {
         }
         ok(&db, &mut s, "ROLLBACK").await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_over_a_view_takes_the_rows_the_policies_show() {
+    let db = db().await;
+    let mut s = session(&db);
+    let mut other = session(&db);
+    held_table(&db, &mut s).await;
+    asked_as(&db, &mut s, &[
+        (BOSS, "CREATE TABLE lw (id int PRIMARY KEY, a int, w int)", ""),
+        (BOSS, "INSERT INTO lw VALUES (1, 1, 100), (2, 2, 200), (3, 3, 0)", ""),
+        (BOSS, "GRANT SELECT, UPDATE ON lw TO mgr", ""),
+        (MGR, "CREATE VIEW v1 AS SELECT id FROM f", ""),
+        (MGR, "CREATE VIEW vj AS SELECT f.id, lw.w FROM f JOIN lw ON lw.a = f.id", ""),
+        (MGR, "GRANT SELECT, UPDATE ON v1, vj TO boss, rd", ""),
+    ])
+    .await;
+    for reader in [RD, MGR, BOSS] {
+        asked_as(&db, &mut s, &[
+            (reader, "SELECT * FROM v1 ORDER BY id FOR UPDATE", "1;3"),
+            (reader, "SELECT * FROM vj ORDER BY id FOR UPDATE", "1|100;3|0"),
+            (reader, "SELECT * FROM vj WHERE id = 1 FOR SHARE", "1|100"),
+            (reader, "SELECT * FROM v1 JOIN vj USING (id) ORDER BY id FOR UPDATE OF v1", "1|100;3|0"),
+            (reader, "SELECT q.id FROM (SELECT id FROM v1 WHERE id > 1) q FOR UPDATE", "3"),
+            // The row a policy hides has the value this fails on.
+            (reader, "SELECT * FROM v1 WHERE 10 / (id - 2) < 100 ORDER BY id FOR UPDATE", "1;3"),
+        ])
+        .await;
+    }
+    // What a lock takes: no row that is hidden, and none of what is not named.
+    for (sql, locked, free) in [
+        ("SELECT * FROM v1 FOR UPDATE", &[1, 3][..], &[2][..]),
+        ("SELECT * FROM vj WHERE id = 1 FOR UPDATE", &[1][..], &[2, 3][..]),
+    ] {
+        asked_as(&db, &mut s, &[(RD, "BEGIN", "")]).await;
+        act_as(&mut s, RD);
+        ok(&db, &mut s, sql).await;
+        act_as(&mut other, None);
+        for (ids, taken) in [(locked, true), (free, false)] {
+            for id in ids {
+                let probe = format!("SELECT id FROM f WHERE id = {id} FOR UPDATE NOWAIT");
+                let answer = if taken { "55P03".to_string() } else { id.to_string() };
+                assert_eq!(code_or_rows(&db, &mut other, &probe).await, answer, "{sql}: {probe}");
+            }
+        }
+        ok(&db, &mut s, "ROLLBACK").await;
+    }
+    // Its reader needs no right to what the view reads, and one to the view.
+    asked_as(&db, &mut s, &[
+        (BOSS, "REVOKE ALL ON f FROM rd", ""),
+        (RD, "SELECT * FROM v1 ORDER BY id FOR UPDATE", "1;3"),
+        (RD, "SELECT * FROM vj ORDER BY id FOR UPDATE", "1|100;3|0"),
+        (RD, "SELECT id FROM f FOR UPDATE", "42501"),
+        (RD, "SELECT * FROM v1 WHERE id IN (SELECT id FROM f) FOR UPDATE", "42501"),
+        (NO, "SELECT * FROM v1 FOR UPDATE", "42501"),
+        (MGR, "GRANT SELECT ON v1 TO no", ""),
+        (NO, "SELECT * FROM v1 FOR UPDATE", "42501"),
+    ])
+    .await;
+    // The policies FOR UPDATE hold what is locked, and not what is read beside.
+    asked_as(&db, &mut s, &[
+        (BOSS, "DROP POLICY w ON f", ""),
+        (BOSS, "CREATE POLICY r ON f FOR SELECT USING (who = 'mgr')", ""),
+        (RD, "SELECT * FROM v1 ORDER BY id", "1;3"),
+        (RD, "SELECT * FROM v1 ORDER BY id FOR UPDATE", ""),
+        (BOSS, "CREATE POLICY u ON f FOR UPDATE USING (id < 3)", ""),
+        (RD, "SELECT * FROM v1 ORDER BY id FOR UPDATE", "1"),
+        (RD, "SELECT * FROM vj ORDER BY id FOR SHARE", "1|100"),
+        (RD, "SELECT * FROM vj WHERE id < (SELECT count(*) + 1 FROM v1) ORDER BY id FOR UPDATE", "1|100"),
+        (MGR, "SELECT q.id FROM (SELECT id FROM f) q ORDER BY 1 FOR UPDATE", "1"),
+        (MGR, "SELECT id FROM v1 ORDER BY id LIMIT 1 FOR UPDATE", "1"),
+        (BOSS, "SELECT * FROM v1 ORDER BY id FOR UPDATE", "1"),
+        (RD, "SELECT * FROM v1 ORDER BY id", "1;3"),
+    ])
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

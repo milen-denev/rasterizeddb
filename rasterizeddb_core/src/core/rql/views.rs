@@ -1505,7 +1505,7 @@ pub(crate) struct Reads<'a> {
 /// `WITH (security_invoker = true)` reads as its reader does and has none.
 ///
 /// Boxed: the executor comes to this module again (see [`run`]).
-fn marked<'a>(
+pub(crate) fn marked<'a>(
     database: &'a Arc<Database>,
     view: &'a ViewDef,
     query: String,
@@ -1603,7 +1603,7 @@ pub(crate) async fn with_marks(
             } else {
                 (r.span.clone(), query[r.span.clone()].to_string(), r.aliased)
             };
-            let mark = marks.of(view_marks::Read { relation: r.name.clone(), owner: reads.owner.clone(), user: reads.user.cloned() });
+            let mark = marks.of(view_marks::Read { relation: r.name.clone(), owner: reads.owner.clone(), user: reads.user.cloned(), locks: false });
             let columns = match brings && database.declared_partitions.contains(&r.name) {
                 true => format!("*, {}", crate::pgwire::TABLEOID_COLUMNS.join(", ")),
                 false => "*".to_string(),
