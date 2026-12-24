@@ -349,6 +349,37 @@ async fn actions_of_a_case_insensitive_key() {
     }
 }
 
+/// What follows `ON DELETE SET DEFAULT` in an `ALTER TABLE` was read as a
+/// column's default. PostgreSQL 18's answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_added_with_set_default_and_more_after_it() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE sp (id INT PRIMARY KEY)").await;
+    ok(&db, &mut s, "INSERT INTO sp VALUES (1), (2), (3)").await;
+    for (n, (made, key)) in [
+        ("a INT DEFAULT 1", "ADD FOREIGN KEY (a) REFERENCES sp (id) ON DELETE SET DEFAULT ON UPDATE CASCADE"),
+        ("a INT DEFAULT 1", "ADD CONSTRAINT q FOREIGN KEY (a) REFERENCES sp ON DELETE SET DEFAULT (a) ON UPDATE CASCADE"),
+        ("a INT DEFAULT 1", "ADD CONSTRAINT q FOREIGN KEY (a) REFERENCES sp ON UPDATE CASCADE ON DELETE SET DEFAULT NOT VALID"),
+        ("b INT", "ADD COLUMN a INT DEFAULT 1 REFERENCES sp ON DELETE SET DEFAULT ON UPDATE CASCADE"),
+        ("b INT", "ADD COLUMN a INT REFERENCES sp ON DELETE SET DEFAULT ON UPDATE CASCADE"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let t = format!("sc{n}");
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT PRIMARY KEY, {made})")).await;
+        ok(&db, &mut s, &format!("ALTER TABLE {t} {key}")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} (id, a) VALUES (1, 2), (2, 3)")).await;
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, "DELETE FROM sp WHERE id = 2").await;
+        ok(&db, &mut s, "UPDATE sp SET id = 30 WHERE id = 3").await;
+        let gone = if n == 4 { "1,NULL" } else { "1,1" };
+        assert_eq!(cells(&db, &mut s, &format!("SELECT id, a FROM {t} ORDER BY id")).await, [gone, "2,30"], "{key}");
+        ok(&db, &mut s, "ROLLBACK").await;
+    }
+}
+
 /// A query inside a write of a partitioned table that reads nothing of the
 /// row is worked out once, not once for each partition.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

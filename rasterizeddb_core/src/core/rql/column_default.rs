@@ -865,7 +865,7 @@ fn format_time_of(micros: i64, db_type: &DbType) -> String {
 /// `DEFAULT 0 NOT NULL` keeps the two apart.
 pub fn split_clause(definition: &str) -> (String, Option<String>) {
     let upper = definition.to_ascii_uppercase();
-    let Some(at) = find_keyword(&upper, "DEFAULT") else {
+    let Some(at) = default_clause(&upper) else {
         return (definition.to_string(), None);
     };
 
@@ -929,6 +929,25 @@ pub fn split_clause(definition: &str) -> (String, Option<String>) {
         (definition.to_string(), None)
     } else {
         (remainder.trim().to_string(), Some(expression))
+    }
+}
+
+/// Where the `DEFAULT` clause of a definition begins. Not a foreign key's
+/// action: `ON DELETE SET DEFAULT ON UPDATE CASCADE` was read as a default
+/// `ON UPDATE CASCADE`, and the key was left with `ON DELETE SET`.
+fn default_clause(upper: &str) -> Option<usize> {
+    let mut from = 0;
+    loop {
+        let at = from + find_keyword(&upper[from..], "DEFAULT")?;
+        // (`ALTER COLUMN c SET DEFAULT 5` is the clause.)
+        let mut before = upper[..at].split_whitespace().rev();
+        let an_action = before.next() == Some("SET")
+            && matches!(before.next(), Some("DELETE" | "UPDATE"))
+            && before.next().is_some_and(|w| w.ends_with("ON"));
+        if !an_action {
+            return Some(at);
+        }
+        from = at + "DEFAULT".len();
     }
 }
 
@@ -1054,6 +1073,26 @@ mod tests {
         let (rest, default) = split_clause("plain TEXT");
         assert_eq!(default, None);
         assert_eq!(rest, "plain TEXT");
+    }
+
+    /// Mutation: the action of a key, or the `SET DEFAULT` of an `ALTER
+    /// COLUMN`, taken for the other.
+    #[test]
+    fn a_keys_set_default_is_no_default_clause() {
+        for key in [
+            "b INT REFERENCES p ON DELETE SET DEFAULT ON UPDATE CASCADE",
+            "ADD CONSTRAINT q FOREIGN KEY (a) REFERENCES p (id)on delete set default (a) DEFERRABLE",
+            "ADD FOREIGN KEY (a) REFERENCES p ON UPDATE SET DEFAULT ON DELETE SET DEFAULT NOT VALID",
+        ] {
+            assert_eq!(split_clause(key), (key.to_string(), None));
+        }
+        assert_eq!(
+            split_clause("b INT REFERENCES p ON DELETE SET DEFAULT DEFAULT 5 NOT NULL"),
+            ("b INT REFERENCES p ON DELETE SET DEFAULT NOT NULL".to_string(), Some("5".to_string())),
+        );
+        for (alter, rest) in [("ALTER COLUMN c SET DEFAULT 5", "ALTER COLUMN c SET"), ("ALTER update SET DEFAULT 5", "ALTER update SET")] {
+            assert_eq!(split_clause(alter), (rest.to_string(), Some("5".to_string())));
+        }
     }
 
     /// A default that is itself a function call keeps its parentheses.
