@@ -523,9 +523,12 @@ fn is_a_reference(t: &Text<'_>, i: usize) -> bool {
         return false;
     }
     // `OVER ("W" …)`, `WINDOW w AS ("W" …)`, `COLUMNS ("A" int …)`; what a
-    // window's `BY` is followed by is a column.
+    // window's `BY` is followed by is a column, and `WITH c AS (SELECT "A" …)`
+    // is a statement like any other.
     let up = t.t[i].up;
-    !(t.kind(up) == Some(Kind::Open) && up > 0 && t.is_any(up - 1, &["OVER", "AS", "COLUMNS"]) && t.find(up + 1, i, &["BY"]).is_none())
+    let names = t.kind(up) == Some(Kind::Open) && up > 0 && t.is_any(up - 1, &["OVER", "AS", "COLUMNS"]);
+    let statement = names && t.is_any(up + 1, &["SELECT", "WITH", "VALUES", "INSERT", "UPDATE", "DELETE", "MERGE"]);
+    !names || statement || t.find(up + 1, i, &["BY"]).is_some()
 }
 
 enum Judged {
@@ -704,6 +707,8 @@ mod tests {
             r#"SELECT id FROM ct WHERE EXISTS (SELECT 1 FROM lo WHERE "A" = id)"#,
             r#"SELECT id FROM lo, ct WHERE EXISTS (SELECT 1 FROM ct WHERE "A" = id)"#,
             r#"WITH s AS (SELECT a FROM lo) SELECT "A" FROM s"#,
+            r#"WITH s AS (SELECT "A" FROM lo) SELECT 1 FROM s"#,
+            r#"WITH s AS (SELECT a FROM lo ORDER BY a, "A") SELECT 1 FROM s"#,
             r#"UPDATE lo SET a = 1 WHERE "A" = 5"#,
             r#"UPDATE lo SET a = "A" + 1"#,
             r#"DELETE FROM lo WHERE "A" = 5"#,
