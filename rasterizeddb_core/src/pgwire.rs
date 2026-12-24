@@ -8138,6 +8138,7 @@ async fn describe_query_text(
     };
     let flat = crate::core::sql_scan::flatten_whitespace(&uncommented).into_owned();
     let flat = crate::core::rql::literal_spellings::rewrite(&flat).ok().flatten().unwrap_or(flat);
+    let flat = crate::core::rql::at_local::rewrite(&flat).unwrap_or(flat);
     // A quoted name's spaces, as `rewrite_statement_text` stores them.
     let flat = crate::core::sql_scan::spaced_identifiers(&flat).unwrap_or(flat);
     let flat = crate::core::rql::case_marks::rewrite_in(database, &flat).ok().flatten().unwrap_or(flat);
@@ -13381,6 +13382,9 @@ pub(crate) fn rewrite_statement_text<'a>(
     // `0x1F`, `1_000`, `U&'\0041'`, `','ORDER BY`: the spelling every reader
     // below knows (`rql::literal_spellings`).
     if let Some(text) = crate::core::rql::literal_spellings::rewrite(&stmt).map_err(|e| ("42601", e))? {
+        stmt = Cow::Owned(text);
+    }
+    if let Some(text) = crate::core::rql::at_local::rewrite(&stmt) {
         stmt = Cow::Owned(text);
     }
     // `"Report Id"`: a quoted name's spaces as the stand-in every reader

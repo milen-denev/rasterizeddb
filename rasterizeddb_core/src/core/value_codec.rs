@@ -5361,6 +5361,17 @@ pub fn truncate_timestamp_us(us: i64, unit: &str) -> Option<i64> {
         }
         // Months, quarters and years vary in length, so they are floored on the
         // calendar rather than by arithmetic.
+        // A century and a millennium begin with the year 1, as PostgreSQL
+        // counts them, and a decade with a year that ends in 0.
+        "decade" | "decades" | "century" | "centuries" | "millennium" | "millennia" => {
+            let (y, _, _) = civil_from_days(us.div_euclid(DAY));
+            let year = match unit {
+                "decade" | "decades" => y.div_euclid(10) * 10,
+                "century" | "centuries" => (y - 1).div_euclid(100) * 100 + 1,
+                _ => (y - 1).div_euclid(1000) * 1000 + 1,
+            };
+            return Some(days_from_civil(year, 1, 1) * DAY);
+        }
         "month" | "months" | "quarter" | "quarters" | "year" | "years" => {
             let days = us.div_euclid(1_000_000).div_euclid(86_400);
             let (y, m, _) = civil_from_days(days);
@@ -5396,6 +5407,9 @@ mod truncate_tests {
             ("month", "2026-08-01 00:00:00"),
             ("quarter", "2026-07-01 00:00:00"),
             ("year", "2026-01-01 00:00:00"),
+            ("decade", "2020-01-01 00:00:00"),
+            ("century", "2001-01-01 00:00:00"),
+            ("millennium", "2001-01-01 00:00:00"),
         ] {
             let got = truncate_timestamp_us(t, unit).unwrap_or_else(|| panic!("{}", unit));
             assert_eq!(format_timestamp_us(got), expected, "unit {}", unit);

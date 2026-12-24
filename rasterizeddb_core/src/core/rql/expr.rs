@@ -962,6 +962,33 @@ pub(crate) fn no_such_type(target: &str) -> Option<String> {
     Some(format!("type \"{schema}{folded}\" does not exist"))
 }
 
+fn is_text_constant(e: &Expr) -> bool {
+    matches!(e, Expr::Literal { db_type: DbType::STRING, .. })
+}
+
+/// The constant `e` as an array of elements of the type `of`, text for none;
+/// anything else as it is.
+fn array_constant(e: Expr, of: Option<u8>) -> Result<Expr, String> {
+    if !is_text_constant(&e) {
+        return Ok(e);
+    }
+    let tag = Expr::Literal { bytes: of.into_iter().collect(), db_type: DbType::STRING };
+    Ok(Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::ArrayCast), vec![e, tag]))
+}
+
+/// `lhs || rhs`. A constant that reads as an array beside one of numbers or
+/// dates is an array of those: `a || '{x}'` over an `int[]` is refused.
+fn joined(lhs: Expr, rhs: Expr) -> Result<Expr, String> {
+    let braced = |e: &Expr| matches!(e, Expr::Literal { bytes, db_type: DbType::STRING } if bytes.trim_ascii_start().starts_with(b"{"));
+    let of = match (braced(&lhs), braced(&rhs)) {
+        (true, false) if static_type(&rhs) == DbType::ARRAY => typed_array_element(&rhs),
+        (false, true) if static_type(&lhs) == DbType::ARRAY => typed_array_element(&lhs),
+        _ => None,
+    };
+    let (lhs, rhs) = if of.is_some() { (array_constant(lhs, of)?, array_constant(rhs, of)?) } else { (lhs, rhs) };
+    Ok(Expr::Concat(Box::new(lhs), Box::new(rhs)))
+}
+
 fn cast_to(inner: Expr, target: &str) -> Result<Expr, String> {
     // `double` alone names no type in PostgreSQL (`double precision` does).
     if target.trim().eq_ignore_ascii_case("double") {
@@ -2120,7 +2147,7 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                 let lhs = text[..concat_at].trim();
                 let rhs = text[concat_at + 2..].trim();
                 if !lhs.is_empty() && !rhs.is_empty() {
-                    return Ok(Expr::Concat(Box::new(parse(lhs, schema)?), Box::new(parse(rhs, schema)?)));
+                    return joined(parse(lhs, schema)?, parse(rhs, schema)?);
                 }
             }
         }
@@ -2194,10 +2221,7 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
         let lhs = text[..at].trim();
         let rhs = text[at + 2..].trim();
         if !lhs.is_empty() && !rhs.is_empty() {
-            return Ok(Expr::Concat(
-                Box::new(parse(lhs, schema)?),
-                Box::new(parse(rhs, schema)?),
-            ));
+            return joined(parse(lhs, schema)?, parse(rhs, schema)?);
         }
     }
 
@@ -2842,6 +2866,30 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                     Ok(Expr::Call(TextFunc::CurrentSchema, Vec::new()))
                 }
                 "DATE_TRUNC" => {
+                    let mut args = args;
+                    if let [_, at, _] = args.as_slice() {
+                        // On the wall clock of a zone: of an instant, which a
+                        // timestamp and a date are cast to.
+                        let source = static_type(at);
+                        if matches!(source, DbType::TIMETZ | DbType::TIME | DbType::INTERVAL)
+                            || (integer_typed(at) && certain_type(at))
+                        {
+                            return Err(format!(
+                                "function date_trunc(unknown, {}, unknown) does not exist",
+                                match source {
+                                    DbType::TIMETZ => "time with time zone",
+                                    ref other => crate::core::value_codec::pg_input_type_name(other),
+                                }
+                            ));
+                        }
+                        if source == DbType::DATE || source == DbType::STRING || yields_timestamp(at) {
+                            args[1] = cast_to(args[1].clone(), "timestamptz")?;
+                        }
+                        return match crate::core::rql::pg_functions::lookup("__RDB_DATE_TRUNC_ZONE", 3) {
+                            Some(found) => Ok(Expr::Call(TextFunc::Pg(found?), args)),
+                            None => Err("date_trunc takes a unit and a timestamp".to_string()),
+                        };
+                    }
                     if args.len() != 2 {
                         return Err("date_trunc takes a unit and a timestamp".to_string());
                     }
@@ -3176,6 +3224,15 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                         other => crate::core::value_codec::pg_input_type_name(&other),
                     };
                     Ok(Expr::Literal { bytes: name.as_bytes().to_vec(), db_type: DbType::STRING })
+                }
+                // `array_cat(a, '{9}')`: the constant is an array of the
+                // other's type, and two of them are arrays of text.
+                "ARRAY_CAT" if args.len() == 2 && args.iter().any(is_text_constant) => {
+                    let mut it = args.into_iter();
+                    let (a, b) = (it.next().expect("checked"), it.next().expect("checked"));
+                    let of = [&a, &b].into_iter().find_map(typed_array_element);
+                    let args = vec![array_constant(a, of)?, array_constant(b, of)?];
+                    Ok(Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::ArrayCat), args))
                 }
                 _ => {
                     if let Some(found) = crate::core::rql::pg_functions::lookup(&upper_name, args.len()) {
@@ -6379,7 +6436,8 @@ pub(crate) fn call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, S
             let Some(truncated) = truncated else {
                 return Err(format!(
                     "date_trunc does not know the unit '{}'; it takes microseconds, \
-                     milliseconds, second, minute, hour, day, week, month, quarter or year",
+                     milliseconds, second, minute, hour, day, week, month, quarter, year, \
+                     decade, century or millennium",
                     unit
                 ));
             };

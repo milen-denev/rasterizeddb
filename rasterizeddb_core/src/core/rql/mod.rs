@@ -64,6 +64,7 @@ pub(crate) mod type_names;
 pub(crate) mod grouping_sets;
 pub(crate) mod grouped_select;
 pub(crate) mod assignment;
+pub(crate) mod at_local;
 pub(crate) mod output_names;
 pub(crate) mod whole_rows;
 pub(crate) mod records;

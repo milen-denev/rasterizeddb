@@ -44,6 +44,10 @@ const TYPE_OID_OR_NULL: &str = "__pg_reg_type_oid_or_null";
 const TYPE_TEXT_OR_NULL: &str = "__pg_reg_type_text_or_null";
 /// `'f'::regproc::oid`.
 const ROUTINE_OID: &str = "__pg_reg_routine_oid";
+/// `'1299'::regproc`, shown: the name of the function that has the oid, and
+/// `'1299'::regprocedure`.
+const ROUTINE_NAME: &str = "__pg_reg_routine_name";
+const ROUTINE_SIGNATURE: &str = "__pg_reg_routine_signature";
 /// `'r'::regrole`, and shown.
 const ROLE_OID: &str = "__pg_reg_role_oid";
 const ROLE_TEXT: &str = "__pg_reg_role_text";
@@ -207,6 +211,40 @@ fn pg_catalog_function(name: &str) -> bool {
         .get_or_init(|| include_str!("../../pgwire/pg17_function_names.txt").lines().collect())
         .binary_search(&name)
         .is_ok()
+}
+
+/// The name listed for `oid` in `text`, whose lines are an oid and a name, in
+/// the order of the oids. Read by halves: it is asked for one constant.
+fn listed(text: &'static str, oid: i64) -> Option<&'static str> {
+    let mut rest = text;
+    while !rest.is_empty() {
+        let middle = rest.as_bytes()[..rest.len() / 2].iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1);
+        let end = rest[middle..].find('\n').map_or(rest.len(), |at| middle + at);
+        let (number, name) = rest[middle..end].split_once(' ')?;
+        match number.parse::<i64>().ok()?.cmp(&oid) {
+            std::cmp::Ordering::Equal => return Some(name.trim_end()),
+            std::cmp::Ordering::Less => rest = rest.get(end + 1..).unwrap_or(""),
+            std::cmp::Ordering::Greater => rest = &rest[..middle],
+        }
+    }
+    None
+}
+
+/// The name `regproc` prints for the built-in function with the oid `oid`, as
+/// PostgreSQL 18 numbers them: `now`, and `pg_catalog.abs` for one of several.
+fn pg_catalog_function_of(oid: i64) -> Option<&'static str> {
+    listed(include_str!("../../pgwire/pg18_function_oids.txt"), oid)
+}
+
+/// The same for the catalogues and their indexes, `pg_class` for 1259.
+fn pg_catalog_relation_of(oid: i64) -> Option<&'static str> {
+    listed(include_str!("../../pgwire/pg18_relation_oids.txt"), oid)
+}
+
+/// Whether `initdb` gives out `oid` itself, to the views and functions of the
+/// information schema among others: what has it is not known here.
+fn given_by_initdb(oid: i64) -> bool {
+    (12_000..16_384).contains(&oid)
 }
 
 /// An enum's or a domain's name as `regtype` reads it, `mood`, `public.mood`
@@ -925,7 +963,7 @@ fn column_regtype_casts(sql: &str) -> Result<Option<String>, (&'static str, Stri
     Ok(Some(out))
 }
 
-/// `sql` with each bare integer cast to `regtype` or `regclass` quoted
+/// `sql` with each bare integer cast to `regtype`, `regclass` or `regproc` quoted
 /// (`23::regtype` as `'23'::regtype`), `None` when it has none.
 fn quote_numeric_operands(sql: &str) -> Option<String> {
     let bytes = sql.as_bytes();
@@ -942,7 +980,7 @@ fn quote_numeric_operands(sql: &str) -> Option<String> {
             continue;
         }
         let end = i + bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count();
-        let names_reg = |c: &str| ["regtype", "regclass"].iter().any(|word| crate::core::sql_scan::starts_with_keyword(c, word));
+        let names_reg = |c: &str| ["regtype", "regclass", "regprocedure", "regproc"].iter().any(|word| crate::core::sql_scan::starts_with_keyword(c, word));
         let after = sql[end..].trim_start();
         // `23::regtype`, or `CAST(23 AS regtype)`.
         let reg = after.strip_prefix("::").map(str::trim_start).is_some_and(names_reg)
@@ -1174,7 +1212,10 @@ fn rewrite_literals(
                 None => continue,
             };
             if let Ok(n) = text.trim().parse::<i64>() {
-                n.to_string()
+                if shown && runs { format!("{TEXT_OF}('{n}')") } else { n.to_string() }
+            } else if text.trim() == "-" {
+                // No relation, which has the oid 0.
+                if shown { "'-'".to_string() } else { "0".to_string() }
             } else if runs && !known(&name) {
                 // An index, a sequence, a catalogue view, or no relation at
                 // all, which is refused. It was a hash of the text.
@@ -1215,16 +1256,25 @@ fn rewrite_literals(
             let wants_oid = cast_on || compared_with_an_oid(sql, span_start, end);
             // No function, which is oid 0 and prints as `-`.
             let none = matches!(text.trim(), "-" | "0");
-            if !none && text.trim().parse::<i64>().is_ok() {
-                // An oid; what it names is `pg_proc`'s to say.
-                continue;
+            let number = text.trim().parse::<i64>().ok().filter(|n| !none && *n >= 0);
+            if number.is_some_and(|n| u32::try_from(n).is_err()) {
+                return Err(("22003", format!("value \"{text}\" is out of range for type oid")));
             }
             let name = function_name(&text).unwrap_or_default();
-            if !none && !pg_catalog_function(&name) && !user_function(&name) {
+            if !none && number.is_none() && !pg_catalog_function(&name) && !user_function(&name) {
                 return Err(("42883", format!("function \"{}\" does not exist", text.trim())));
             }
             if none {
                 if wants_oid { "0".to_string() } else { "'-'".to_string() }
+            } else if let Some(number) = number {
+                match (wants_oid, runs) {
+                    (true, _) => number.to_string(),
+                    (false, true) => {
+                        let shows = if kind == "regprocedure" { ROUTINE_SIGNATURE } else { ROUTINE_NAME };
+                        format!("{shows}('{number}')")
+                    }
+                    (false, false) => format!("'{number}'"),
+                }
             } else if wants_oid && !cast_on && !user_function(&name) {
                 // `aggfnoid = 'sum'::regproc`: no row here holds the oid of
                 // a built-in function.
@@ -1333,6 +1383,20 @@ pub(crate) async fn resolve(
                 }
                 None => return Err(("42883", format!("function \"{}\" does not exist", text.trim()))),
             }
+        } else if call == ROUTINE_NAME || call == ROUTINE_SIGNATURE {
+            let number = text.trim().parse::<i64>().unwrap_or_default();
+            let named = pg_catalog_function_of(number).is_some() || given_by_initdb(number);
+            let routines = match named {
+                true => Vec::new(),
+                false => Box::pin(crate::core::rql::functions::load(database, None, tx)).await.map_err(|e| ("XX000", e))?,
+            };
+            let own = routines.iter().find(|r| crate::core::rql::catalog_model::routine_oid(&r.name, &r.arg_types) == number);
+            match (pg_catalog_function_of(number), own) {
+                (Some(name), _) if call == ROUTINE_NAME => sql_literal(name),
+                (_, Some(own)) if call == ROUTINE_NAME => sql_literal(&regclass_text(&own.name)),
+                (None, None) if !named => sql_literal(&number.to_string()),
+                _ => return Err(("0A000", format!("the function with the oid {number} cannot be shown as a {}", if call == ROUTINE_NAME { "regproc" } else { "regprocedure" }))),
+            }
         } else if call == ROLE_OID || call == ROLE_TEXT {
             let roles = Box::pin(crate::core::rql::catalog_model::role_oids(database)).await;
             let (name, number) = (split_name(text.trim()), text.trim().parse::<i64>().ok());
@@ -1358,6 +1422,22 @@ pub(crate) async fn resolve(
                     }
                 }
                 _ => "NULL".to_string(),
+            }
+        } else if call == TEXT_OF
+            && let Ok(number) = text.parse::<i64>()
+        {
+            // The relation's name by its oid, or the number for one no
+            // relation has.
+            if number == 0 {
+                "'-'".to_string()
+            } else if let Some(name) = pg_catalog_relation_of(number) {
+                sql_literal(name)
+            } else if given_by_initdb(number) {
+                return Err(("0A000", format!("the relation with the oid {number} is not known here")));
+            } else {
+                let tx = tx.unwrap_or(crate::core::mvcc::transaction::FROZEN_TX);
+                let model = Box::pin(crate::core::rql::catalog_views::model_for(database, tx)).await.map_err(|e| ("XX000", e))?;
+                sql_literal(&model.relation_name(number).map_or_else(|| number.to_string(), |name| regclass_text(&name)))
             }
         } else {
             let found = match relation_name(&text) {
@@ -1869,6 +1949,13 @@ mod tests {
         assert_eq!(ok("SELECT ('add_vat'::regproc::bigint)::text"), "SELECT (__pg_reg_routine_oid('add_vat')::bigint)::text");
         assert_eq!(ok("SELECT 1 WHERE p.oid = 'add_vat'::regproc"), "SELECT 1 WHERE p.oid = __pg_reg_routine_oid('add_vat')");
         assert_eq!(run("SELECT 'nosuch'::regproc").unwrap_err().0, "42883");
+        // An oid: the name of what has it, asked for where it is shown.
+        assert_eq!(ok("SELECT '5'::regproc, 5::regproc::oid"), "SELECT __pg_reg_routine_name('5') AS regproc, 5 AS oid");
+        assert_eq!(ok("SELECT 1259::regclass, '-'::regclass"), "SELECT __pg_reg_text('1259') AS regclass, '-' AS regclass");
+        assert_eq!(super::pg_catalog_function_of(1299), Some("now"));
+        assert_eq!(super::pg_catalog_function_of(3), Some("heap_tableam_handler"));
+        assert_eq!((super::pg_catalog_function_of(5), super::pg_catalog_function_of(0), super::pg_catalog_function_of(99_999)), (None, None, None));
+        assert_eq!(super::pg_catalog_relation_of(1259), Some("pg_class"));
         // No function, which was refused as one called `-`.
         assert_eq!(ok("SELECT 1 WHERE oprcode <> '-'::regproc"), "SELECT 1 WHERE oprcode <> '-'");
         assert_eq!(ok("SELECT '-'::regproc::oid"), "SELECT 0 AS oid");

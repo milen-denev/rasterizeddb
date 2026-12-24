@@ -380,3 +380,104 @@ async fn two_kinds_of_sets_stand_side_by_side() {
     ])
     .await;
 }
+
+/// `AT LOCAL`, and `date_trunc` on the wall clock of a zone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_time_is_read_and_cut_in_a_zone() {
+    answers(&[
+        "CREATE TABLE z (id int, ts timestamptz, tw timestamp){u}",
+        "SET timezone = 'UTC'",
+        "INSERT INTO z VALUES (1, '2024-01-01 12:00+00', '2024-01-01 12:00'), (2, NULL, NULL)",
+        "SET timezone = 'America/New_York'",
+    ], &[
+        ("SELECT id, ts AT LOCAL, tw AT LOCAL FROM z ORDER BY 1", "1|2024-01-01 07:00:00|2024-01-01 12:00:00-05 / 2|NULL|NULL"),
+        ("SELECT id FROM z WHERE ts AT LOCAL = '2024-01-01 07:00'", "1"),
+        ("SELECT date_trunc('day', '2024-01-01 02:00+00'::timestamptz, 'Australia/Sydney')", "2023-12-31 08:00:00-05"),
+        (
+            "SELECT id, date_trunc('hour', ts, 'Asia/Kolkata'), date_trunc('minute', ts, '+05:30') FROM z ORDER BY 1",
+            "1|2024-01-01 06:30:00-05|2024-01-01 07:00:00-05 / 2|NULL|NULL",
+        ),
+        ("SELECT date_trunc('day', '2024-01-01 02:00'::timestamp, 'Australia/Sydney')", "2023-12-31 08:00:00-05"),
+        (
+            "SELECT date_trunc('hour', '2024-11-03 06:30+00'::timestamptz, 'America/New_York'), date_trunc('hour', '2024-11-03 05:30+00'::timestamptz, 'America/New_York'), date_trunc('day', '2024-11-03 12:30+00'::timestamptz, 'America/New_York')",
+            "2024-11-03 01:00:00-05|2024-11-03 01:00:00-04|2024-11-03 00:00:00-04",
+        ),
+        (
+            "SELECT date_trunc('week', ts, 'Asia/Kolkata'), date_trunc('century', ts, 'Asia/Kolkata') FROM z WHERE id = 1",
+            "2023-12-31 13:30:00-05|2000-12-31 13:30:00-05",
+        ),
+        (
+            "SELECT date_trunc('day', 'infinity'::timestamptz, 'UTC'), date_trunc('day', NULL::timestamptz, 'UTC'), date_trunc(NULL, ts, 'UTC') FROM z WHERE id = 1",
+            "infinity|NULL|NULL",
+        ),
+        ("SELECT date_trunc('day', ts, 'Nowhere/X') FROM z WHERE id = 1", "!22023 time zone \"Nowhere/X\" not recognized"),
+        (
+            "SELECT date_trunc('nope', ts, 'UTC') FROM z WHERE id = 1",
+            "!22023 unit \"nope\" not recognized for type timestamp with time zone",
+        ),
+        (
+            "SELECT date_trunc('day', '1 day'::interval, 'UTC')",
+            "!42883 function date_trunc(unknown, interval, unknown) does not exist",
+        ),
+        (
+            "SELECT date_trunc('decade', tw), date_trunc('century', '2000-05-05'::timestamp), date_trunc('millennium', '2000-05-05'::timestamp), date_trunc('decade', '0012-01-01 BC'::timestamp) FROM z WHERE id = 1",
+            "2020-01-01 00:00:00|1901-01-01 00:00:00|1001-01-01 00:00:00|0021-01-01 00:00:00 BC",
+        ),
+    ])
+    .await;
+}
+
+/// A constant beside an array is one of its type, and an oid where a
+/// function's or a relation's name is meant is shown as that name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn constants_are_arrays_and_oids() {
+    answers(&[
+        "CREATE TABLE r (id int, a int[], t text[], d date[]){u}",
+        "INSERT INTO r VALUES (1, '{1,2}', '{x,y}', '{2024-01-01}'), (2, NULL, NULL, NULL)",
+    ], &[
+        (
+            "SELECT id, array_cat(a, '{9}'), array_cat('{9}', a), array_cat(t, '{9}'), array_cat(d, '{2024-05-05}') FROM r ORDER BY 1",
+            "1|{1,2,9}|{9,1,2}|{x,y,9}|{2024-01-01,2024-05-05} / 2|{9}|{9}|{9}|{2024-05-05}",
+        ),
+        ("SELECT array_cat('{1}', '{2}'), array_cat(ARRAY[1, 2], '{9}'), array_cat(NULL, '{1}')", "{1,2}|{1,2,9}|{1}"),
+        (
+            "SELECT id, a || '{9}', '{9}' || a, d || '{2024-05-05}' FROM r ORDER BY 1",
+            "1|{1,2,9}|{9,1,2}|{2024-01-01,2024-05-05} / 2|{9}|{9}|{2024-05-05}",
+        ),
+        ("SELECT array_cat(a, '9') FROM r WHERE id = 1", "!22P02 malformed array literal: \"9\""),
+        ("SELECT array_cat(a, '{x}') FROM r WHERE id = 1", "!22P02 invalid input syntax for type integer: \"x\""),
+        ("SELECT a || '{x}' FROM r WHERE id = 1", "!22P02 invalid input syntax for type integer: \"x\""),
+        (
+            "SELECT cast('{1,2}' AS oid[]), CAST(a AS oid[]), CAST('{3}' AS pg_catalog.oid[ ]) FROM r WHERE id = 1",
+            "{1,2}|{1,2}|{3}",
+        ),
+        ("SELECT '5'::regproc, 1299::regproc, '1397'::regproc::text, 5::regproc::oid", "5|now|pg_catalog.abs|5"),
+        ("SELECT '1259'::regclass, 1259::regclass::oid, '-'::regclass, '999999'::regclass", "pg_class|1259|-|999999"),
+        ("SELECT 'nosuch'::regproc", "!42883 function \"nosuch\" does not exist"),
+        ("SELECT '99999999999'::regproc", "!22003 value \"99999999999\" is out of range for type oid"),
+    ])
+    .await;
+}
+
+/// `INSERT INTO t SELECT` of a set with no `FROM`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_rows_of_a_set_are_inserted() {
+    answers(&[
+        "CREATE TABLE ins (i int, j text){u}",
+        "CREATE TABLE src (id int, a int[], t text[]){u}",
+        "INSERT INTO src VALUES (1, '{1,2}', '{x,y}'), (2, NULL, NULL)",
+    ], &[
+        ("INSERT INTO ins SELECT generate_series(1, 3) RETURNING i", "1 / 2 / 3"),
+        ("INSERT INTO ins SELECT generate_series(1, 2), 'k' RETURNING *", "1|k / 2|k"),
+        ("INSERT INTO ins(i) SELECT unnest(ARRAY[7, 8]) RETURNING *", "7|NULL / 8|NULL"),
+        ("INSERT INTO ins(j, i) SELECT 'z', generate_series(4, 5) RETURNING *", "4|z / 5|z"),
+        ("INSERT INTO ins(j) SELECT jsonb_array_elements_text('[\"p\", \"q\"]') RETURNING j", "p / q"),
+        ("INSERT INTO ins SELECT generate_series(1, 3) LIMIT 1 RETURNING i", "1"),
+        ("INSERT INTO ins (SELECT generate_series(1, 2)) RETURNING i", "1 / 2"),
+        ("INSERT INTO ins(i, j) SELECT id, unnest(t) FROM src RETURNING *", "1|x / 1|y"),
+        ("WITH w AS (INSERT INTO ins(i) SELECT generate_series(77, 78) RETURNING i) SELECT * FROM w", "77 / 78"),
+        ("INSERT INTO ins SELECT generate_series(1, 2), 'a', 3", "!42601 INSERT has more expressions than target columns"),
+        ("INSERT INTO ins(i) SELECT unnest(a) FROM src RETURNING i", "1 / 2"),
+    ])
+    .await;
+}

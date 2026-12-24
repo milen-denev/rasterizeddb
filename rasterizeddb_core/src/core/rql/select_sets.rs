@@ -313,6 +313,11 @@ impl<'t, 's> Query<'t, 's> {
     /// Whether the query is one the passes for `unnest` and a lone call read
     /// themselves.
     fn left_as_it_is(&self, outermost: &[Found], items: &[(usize, usize)]) -> bool {
+        // An `INSERT` reads its query's rows, which those passes answer a
+        // client with.
+        if (0..self.select).any(|i| self.t.is(i, "INSERT")) {
+            return false;
+        }
         let unnests = outermost.iter().all(|c| matches!(c.name.as_str(), "unnest" | "generate_subscripts"));
         if self.from.is_some() {
             return unnests && !self.groups_by_a_call(outermost);

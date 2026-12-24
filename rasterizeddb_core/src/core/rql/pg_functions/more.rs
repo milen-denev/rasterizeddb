@@ -166,6 +166,8 @@ pub static MORE: &[More] = &[
     f("MAKE_TIME", (3, 3), time_, make_time),
     f("MAKE_TIMESTAMPTZ", (6, 7), stamp_, make_timestamptz),
     f("__RDB_DATE_SHIFT", (3, 4), stamp_, date_shift),
+    // `date_trunc(unit, at, zone)`, `at` an instant.
+    f("__RDB_DATE_TRUNC_ZONE", (3, 3), stamp_, date_trunc_zone),
     // TimescaleDB's: the start of the `width`-long bucket `at` falls in,
     // counted from 2000-01-03, a Monday, or for months from 2000-01-01.
     f("TIME_BUCKET", (2, 3), as_second, time_bucket),
@@ -1362,6 +1364,35 @@ fn date_shift(a: &[Value]) -> Result<Value, String> {
             let moved = pg_types::shift_timestamp(local, Interval { micros: 0, ..iv }).ok_or_else(out_of_range)?;
             shift_zone(moved, &zone, false)?.checked_add(iv.micros).ok_or_else(out_of_range)?
         }
+    };
+    Ok(data(us.to_le_bytes().to_vec(), DbType::DATETIME))
+}
+
+/// The instant `at` truncated to a unit of the wall clock of a zone.
+fn date_trunc_zone(a: &[Value]) -> Result<Value, String> {
+    let unit = text_of(&a[0]).trim().to_ascii_lowercase();
+    let truncated = |us: i64| {
+        codec::truncate_timestamp_us(us, &unit).ok_or_else(|| {
+            format!("unit \"{unit}\" not recognized for type timestamp with time zone")
+        })
+    };
+    truncated(0)?;
+    let zone = zone_of(&a[2])?;
+    if let Value::Data { bytes, .. } = &a[1]
+        && is_infinite(&a[1])
+    {
+        return Ok(data(bytes.clone(), DbType::DATETIME));
+    }
+    let at = timestamp_of(&a[1])?;
+    let local = shift_zone(at, &zone, true)?;
+    let start = truncated(local)?;
+    // Below a day the offset stays: an hour the clock repeats is truncated
+    // to itself, not to the other one.
+    let below_a_day = ["microsecond", "millisecond", "second", "minute", "hour"].contains(&unit.trim_end_matches('s'));
+    let us = if below_a_day {
+        at.checked_sub(local - start).ok_or("timestamp out of range")?
+    } else {
+        shift_zone(start, &zone, false)?
     };
     Ok(data(us.to_le_bytes().to_vec(), DbType::DATETIME))
 }
