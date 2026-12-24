@@ -9076,18 +9076,14 @@ async fn run_native_query_body(query: &str, database: Arc<Database>) -> Vec<u8> 
     // A replicating node's peers run the text again, so a write carries the
     // values of its `now()`, `random()` and `gen_random_uuid()`.
     let deterministic;
-    let stmt = if database.replication.is_active() {
-        match crate::core::rql::replicated_values::fold_write(stmt, &database).await {
-            crate::core::rql::replicated_values::Fold::Unchanged => stmt,
-            crate::core::rql::replicated_values::Fold::Rewritten(text) => {
-                crate::core::rql::prepared::note_rewritten();
-                deterministic = text;
-                deterministic.as_str()
-            }
-            crate::core::rql::replicated_values::Fold::Refused(message) => return error_response(&message),
+    let stmt = match crate::core::rql::replicated_values::fold_repeated(stmt, &database).await {
+        crate::core::rql::replicated_values::Fold::Unchanged => stmt,
+        crate::core::rql::replicated_values::Fold::Rewritten(text) => {
+            crate::core::rql::prepared::note_rewritten();
+            deterministic = text;
+            deterministic.as_str()
         }
-    } else {
-        stmt
+        crate::core::rql::replicated_values::Fold::Refused(message) => return error_response(&message),
     };
 
     // `WHERE created_at < NOW()`: the constant parts evaluated once, before

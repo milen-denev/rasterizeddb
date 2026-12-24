@@ -104,6 +104,31 @@ pub async fn fold_write(sql: &str, database: &rclite::Arc<crate::core::database:
     }
 }
 
+/// [`fold_write`] of a statement given to `database`, where other nodes run
+/// its text again: every write's on a node that replicates, and a schema
+/// change's on a Raft shard, whose log has the rows of any other write as
+/// they are.
+pub async fn fold_repeated(sql: &str, database: &rclite::Arc<crate::core::database::Database>) -> Fold {
+    if database.replication.is_active() {
+        return Box::pin(fold_write(sql, database)).await;
+    }
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::capture::active()
+        && !crate::core::shard::ownership::is_replica()
+        && first_word(sql).is_some_and(|w| w.eq_ignore_ascii_case("ALTER"))
+    {
+        return match Box::pin(fold_defaults(sql, database)).await {
+            Fold::Unchanged => fold(sql),
+            Fold::Rewritten(text) => match fold(&text) {
+                Fold::Unchanged => Fold::Rewritten(text),
+                other => other,
+            },
+            refused => refused,
+        };
+    }
+    Fold::Unchanged
+}
+
 /// See the module documentation. `sql` is one statement.
 pub fn fold(sql: &str) -> Fold {
     // `'now'::timestamptz` is the clock's too.
@@ -378,7 +403,7 @@ pub async fn fold_defaults(sql: &str, database: &crate::core::database::Database
     match first.as_deref() {
         Some("INSERT") => fold_insert_defaults(sql, database),
         Some("UPDATE") if lower.contains("default") => refuse_update_default(sql, database),
-        Some("ALTER") if lower.contains("default") => fold_add_column_default(sql, database).await,
+        Some("ALTER") if lower.contains("default") || lower.contains("using") => fold_add_column_default(sql, database).await,
         _ => Fold::Unchanged,
     }
 }
@@ -704,6 +729,9 @@ fn refuse_update_default(sql: &str, database: &crate::core::database::Database) 
 ///   rows; on an empty table it fills nothing and runs as written;
 /// * `ADD COLUMN IF NOT EXISTS` for a column the table has does nothing, and
 ///   runs as written.
+///
+/// The same for `ALTER COLUMN … TYPE … USING <varying>`, whose values are
+/// computed from it on each node.
 async fn fold_add_column_default(sql: &str, database: &crate::core::database::Database) -> Fold {
     let t = sql.trim().trim_end_matches(';').trim_end();
     let Some(rest) = strip_word(t, "ALTER").and_then(|r| strip_word(r, "TABLE")) else { return Fold::Unchanged };
@@ -728,7 +756,26 @@ async fn fold_add_column_default(sql: &str, database: &crate::core::database::Da
     for action in split_top_commas(actions_text) {
         let action = action.trim();
         let Some(after_add) = strip_word(action, "ADD") else {
-            actions.push(action.to_string());
+            let using = strip_word(action, "ALTER").and_then(|_| crate::core::rql::join::find_keyword(action, "USING", 0));
+            let Some(at) = using.map(|at| at + "USING".len()).filter(|at| varies(&action[*at..])) else {
+                actions.push(action.to_string());
+                continue;
+            };
+            const AS_A_WRITE: &str = "UPDATE t SET c =";
+            match fold_calls(&format!("{AS_A_WRITE}{}", &action[at..])) {
+                Fold::Rewritten(text) => {
+                    actions.push(format!("{}{}", &action[..at], &text[AS_A_WRITE.len()..]));
+                    changed = true;
+                }
+                Fold::Refused(_) if table_may_have_rows(database, &table).await => {
+                    return Fold::Refused(format!(
+                        "USING{} would be evaluated again, to different values, on every node that makes this ALTER TABLE: the \
+                         statement is sent, not the rows. Change the type without it, then fill the column with an UPDATE",
+                        &action[at..]
+                    ));
+                }
+                _ => actions.push(action.to_string()),
+            }
             continue;
         };
         let after_column = strip_word(after_add, "COLUMN").unwrap_or(after_add);
@@ -1066,6 +1113,9 @@ mod tests {
             Fold::Unchanged
         ));
         assert!(matches!(fold_now("ALTER TABLE dv ADD COLUMN z INTEGER DEFAULT 7").await, Fold::Unchanged));
+        let out = rewritten("ALTER TABLE plain ALTER COLUMN at TYPE TIMESTAMPTZ USING now() - interval '1 day', ADD k int").await;
+        assert!(out.starts_with("ALTER TABLE plain ALTER COLUMN at TYPE TIMESTAMPTZ USING '"), "{out}");
+        assert!(out.ends_with(" - interval '1 day', ADD k int"), "{out}");
         // A table without one, and a write that names the column: as written.
         assert!(matches!(fold_now("INSERT INTO plain (id) VALUES (1)").await, Fold::Unchanged));
         assert!(matches!(

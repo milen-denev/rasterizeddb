@@ -741,7 +741,12 @@ fn a_schema_change_of_an_emptied_table_does_not_ask_for_dead_rows() {
     .into_iter()
     .enumerate()
     {
+        // (A DEFAULT for each row is asked about before the table is locked,
+        // and goes by the leader's dead rows.)
         for full in [true, false] {
+            if !full && alter.contains("gen_random_uuid") {
+                continue;
+            }
             let table = format!("x{n}{full}");
             let alter = alter.replace(" x ", &format!(" {table} "));
             group.run(&format!("CREATE TABLE {table} (a INT, b INT) USING column_only"));
@@ -754,6 +759,35 @@ fn a_schema_change_of_an_emptied_table_does_not_ask_for_dead_rows() {
             group.run(&format!("INSERT INTO {table} (a, {column}) VALUES (1, NULL)"));
             group.agree(&table, &alter);
         }
+    }
+}
+
+/// What the clock or a random call gives the rows there are is the leader's
+/// on every member, of a row table too, or the change is refused.
+#[test]
+fn a_default_of_the_clock_is_one_instant_on_every_member() {
+    let mut group = Group::of(2);
+    for (n, kind) in ["", " USING column_only"].into_iter().enumerate() {
+        let table = format!("c{n}");
+        group.run(&format!("CREATE TABLE {table} (a INT){kind}"));
+        group.run(&format!("INSERT INTO {table} SELECT i FROM generate_series(1, 5) i"));
+        std::thread::sleep(Duration::from_millis(20));
+        for alter in [
+            "ADD COLUMN t TIMESTAMPTZ DEFAULT now()",
+            "ADD COLUMN u TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP",
+            "ALTER COLUMN u TYPE TEXT USING now()::text",
+        ] {
+            group.run(&format!("ALTER TABLE {table} {alter}"));
+            let rows = group.nodes[0].read(&table);
+            assert!(rows.iter().all(|row| row.last().unwrap().is_some()), "{alter}{kind}: {rows:?}");
+            assert!(group.nodes[1].read(&table) == rows, "{alter}{kind}");
+        }
+        for alter in ["ADD COLUMN r FLOAT8 DEFAULT random()", "ALTER COLUMN a TYPE FLOAT8 USING random()"] {
+            let e = group.nodes[0].client().simple(&format!("ALTER TABLE {table} {alter}")).unwrap_err();
+            assert_eq!(e.code, "0A000", "{alter}{kind}: {e}");
+        }
+        group.run(&format!("INSERT INTO {table} (a) VALUES (6)"));
+        assert!(group.nodes[1].read(&table) == group.nodes[0].read(&table));
     }
 }
 
