@@ -2,10 +2,30 @@
 //! types, and forms of a statement PostgreSQL answers that were refused.
 //! Every answer is PostgreSQL 18's, written as in `type_round_tests`.
 
-use super::feature_round_tests::{db, ok};
+use super::feature_round_tests::{db, ok, q};
 use super::owner_tests::{send, session};
-use super::type_round_tests::{answers, answers_in};
+use super::type_round_tests::{answers, answers_in, said, storages};
 use super::wire_type_tests::binary;
+
+/// [`answers`] for statements that change what they answer: each runs once,
+/// by the simple protocol.
+async fn answers_once(setup: &[&str], cases: &[(&str, &str)]) {
+    let mut wrong = Vec::new();
+    for using in storages() {
+        let db = db().await;
+        let mut s = session(&db);
+        for sql in setup {
+            ok(&db, &mut s, &sql.replace("{u}", using)).await;
+        }
+        for (sql, expected) in cases {
+            let got = said(q(&db, &mut s, sql).await);
+            if got != *expected {
+                wrong.push(format!("[{using}] {sql}\n  expected {expected}\n  got      {got}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
 
 /// A `character(n)` with no length of its own is given whole to what makes a
 /// document, a row or an array of it.
@@ -183,7 +203,7 @@ async fn a_subquery_s_bigint_is_one_in_a_join_and_in_a_group() {
 /// its table is renamed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_table_s_sequence_follows_its_name_and_its_options_are_not_passed_over() {
-    answers(&[
+    answers_once(&[
         "CREATE TABLE ii (i int GENERATED ALWAYS AS IDENTITY, v int)",
         "CREATE SEQUENCE r_id_seq INCREMENT BY 5",
         "CREATE TABLE r (id int DEFAULT nextval('r_id_seq') NOT NULL, v int)",
@@ -302,7 +322,7 @@ async fn a_built_in_collation_is_dumped() {
 /// over an expression reads: the key is asked, and the index follows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_generated_column_with_a_key_on_it_takes_another_expression() {
-    answers(&[
+    answers_once(&[
         "CREATE TABLE p (k int PRIMARY KEY)",
         "INSERT INTO p VALUES (2), (4), (6), (3)",
         "CREATE TABLE c (v int, g int GENERATED ALWAYS AS (v * 2) STORED REFERENCES p (k), t text GENERATED ALWAYS AS ('a' || v) STORED)",
@@ -416,6 +436,14 @@ async fn a_match_is_taken_over_the_array_of_a_row() {
         ("select id from la where s like any (n)", "!42809 op ANY/ALL (array) requires array on right side"),
         ("select id from la where s ~ any (string_to_array('[', ','))", "!2201B invalid regular expression: brackets [] not balanced"),
         ("with u as (update la set n = 9 where s like any (l) returning id) select * from u", "1"),
+    ])
+    .await;
+    answers_once(&[
+        "CREATE TABLE la (id int, s text, l text[], n int)",
+        "INSERT INTO la VALUES (1, 'abc', '{a%,z%}', 5), (2, 'xyz', '{a%,NULL}', 7), (3, 'q', '{}', 1)",
+        "CREATE TABLE lb (p text, k int)",
+        "INSERT INTO lb VALUES ('a%', 5), ('q', 1)",
+    ], &[
         ("update la set n = 9 where s like any (l) returning id", "1"),
         ("delete from la where s like any (l) returning id", "1"),
         ("delete from la where s like any (select p from lb) returning id", "3"),
@@ -500,4 +528,69 @@ async fn a_list_of_columns_of_other_number_types_is_compared() {
         ("SELECT a FROM t WHERE bb IN (s, a, c) ORDER BY 1", "0 / 1"),
     ])
     .await;
+}
+
+/// A dropped column's type is not that of the one added under its name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_column_made_again_as_a_boolean_is_a_condition() {
+    answers(&[
+        "CREATE TABLE dz (id int, flag int, n text)",
+        "INSERT INTO dz VALUES (1, 1, 'x')",
+        "ALTER TABLE dz DROP COLUMN flag",
+        "ALTER TABLE dz ADD COLUMN flag boolean DEFAULT true",
+        "ALTER TABLE dz DROP COLUMN n",
+        "ALTER TABLE dz ADD COLUMN n numeric DEFAULT 1",
+    ], &[
+        ("SELECT id FROM dz WHERE flag", "1"),
+        ("SELECT id FROM dz WHERE NOT flag", ""),
+        ("SELECT id FROM dz WHERE flag IS TRUE AND n IN (id, 7)", "1"),
+    ])
+    .await;
+}
+
+/// A key between an integer and a `numeric` is of numbers, not of their texts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computed_key_is_compared_as_a_number() {
+    answers_once(&[
+        "CREATE TABLE np (k numeric(6,2) PRIMARY KEY)",
+        "INSERT INTO np VALUES (2), (3), (4)",
+        "CREATE TABLE nc (v int, g int GENERATED ALWAYS AS (v * 2) STORED REFERENCES np (k))",
+        "INSERT INTO nc (v) VALUES (1)",
+    ], &[
+        ("ALTER TABLE nc ALTER COLUMN g SET EXPRESSION AS (v * 3)", ""),
+        ("SELECT v, g FROM nc", "1|3"),
+        ("ALTER TABLE nc ALTER COLUMN g SET EXPRESSION AS (v * 5)", "!23503 insert or update on table \"nc\" violates foreign key constraint \"nc_g_fkey\""),
+    ])
+    .await;
+}
+
+/// `TRUNCATE … RESTART IDENTITY` tells of a sequence it leaves as it is, also
+/// where the table was renamed since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sequence_that_is_not_restarted_is_told() {
+    use tokio::io::AsyncReadExt;
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE SEQUENCE r_id_seq",
+        "CREATE SEQUENCE apart",
+        "CREATE TABLE r (id int DEFAULT nextval('r_id_seq') NOT NULL, a int DEFAULT nextval('apart'))",
+        "ALTER SEQUENCE r_id_seq OWNED BY r.id",
+        "ALTER TABLE r RENAME TO r2",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    Box::pin(super::handle_simple_query(&db, &mut s.state, &mut s.server, "TRUNCATE r2 RESTART IDENTITY")).await.unwrap();
+    let mut told = Vec::new();
+    loop {
+        let kind = s.client.read_u8().await.unwrap();
+        let mut body = vec![0u8; s.client.read_i32().await.unwrap() as usize - 4];
+        s.client.read_exact(&mut body).await.unwrap();
+        match kind {
+            b'N' | b'E' => told.push(String::from_utf8_lossy(&body).into_owned()),
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    assert!(told.len() == 1 && told[0].contains("sequence \"r_id_seq\" was not restarted"), "{told:?}");
 }

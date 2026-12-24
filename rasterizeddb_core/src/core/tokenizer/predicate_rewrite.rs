@@ -1357,7 +1357,7 @@ impl NotParser<'_> {
 /// The type of the column `col`, where it is none a condition can be. The
 /// MySQL and SQL Server front ends have a rule of their own.
 fn not_a_truth_value(col: &str, schema: &[SchemaField]) -> Option<&'static str> {
-    let field = schema.iter().find(|f| f.name == col)?;
+    let field = schema.iter().find(|f| f.name == col && !f.is_deleted)?;
     (field.db_type != crate::core::db_type::DbType::BOOL && !crate::core::statement_clock::front_end())
         .then(|| crate::core::value_codec::pg_input_type_name(&field.db_type))
 }
@@ -9982,7 +9982,7 @@ fn expand_expression_in_lists(clause: &str, schema: &SmallVec<[SchemaField; 20]>
             && !b.windows(3).any(|w| w[0].is_ascii_digit() && w[1] == b'.' && w[2].is_ascii_digit())
             && !b.windows(2).any(|w| w[0] == b'.' && w[1].is_ascii_digit())
     };
-    let type_of = |name: &str| resolve_column(name, schema).and_then(|c| schema.iter().find(|f| f.name == c)).map(|f| &f.db_type);
+    let type_of = |name: &str| resolve_column(name, schema).and_then(|c| schema.iter().find(|f| f.name == c && !f.is_deleted)).map(|f| &f.db_type);
     let exact = |t: &DbType| {
         matches!(t, DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::U8 | DbType::U16 | DbType::U32 | DbType::DECIMAL)
     };
@@ -10370,7 +10370,7 @@ fn rewrite_where_in(clause: &str, schema: &SmallVec<[SchemaField; 20]>, scan: bo
                             f.name == col && f.db_type == crate::core::db_type::DbType::BOOL
                         });
                         if !is_bool {
-                            let said = schema.iter().find(|f| f.name == col).map_or("text", |f| crate::core::value_codec::pg_input_type_name(&f.db_type));
+                            let said = schema.iter().find(|f| f.name == col && !f.is_deleted).map_or("text", |f| crate::core::value_codec::pg_input_type_name(&f.db_type));
                             return Err(format!(
                                 "argument of IS {}{} must be type boolean, not type {said}",
                                 if negated { "NOT " } else { "" },
