@@ -4066,6 +4066,8 @@ async fn rows_to_store(
 ) -> Result<(HeldRows, Option<Vec<u32>>), String> {
     let read = crate::core::rql::executor::run_query_rows_held(query, database, tx);
     if crate::core::row::late_error::watched() && crate::core::rql::executor::may_fail(statement) {
+        // (Apart: an error of the item's own ends the statement, not its rows.)
+        let read = crate::core::row::late_error::apart(read);
         return Box::pin(crate::core::row::late_error::in_turn(read)).await;
     }
     read.await
