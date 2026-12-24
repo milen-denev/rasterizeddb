@@ -358,7 +358,7 @@ pub(crate) fn of_call(name: &str, types: &[Option<usize>]) -> Option<usize> {
         "coalesce" | "greatest" | "least" => common(types.iter().copied()),
         // Compared as text, a `varchar` is one.
         "nullif" => argument(0).filter(|ty| *ty != UNKNOWN && oid(*ty) != VARCHAR),
-        "max" | "min" => argument(0).filter(|ty| *ty & ARRAY == 0 && oid(*ty) == OID),
+        "max" | "min" => argument(0).filter(|ty| *ty & ARRAY == 0 && matches!(oid(*ty), OID | BPCHAR)).map(bare),
         "first_value" | "last_value" | "nth_value" | "any_value" => argument(0).map(bare),
         "lag" | "lead" if types.len() == 3 => common([argument(0), argument(2)]).map(bare),
         "lag" | "lead" => argument(0).map(bare),

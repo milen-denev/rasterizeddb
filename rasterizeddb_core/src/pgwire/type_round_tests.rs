@@ -302,6 +302,32 @@ async fn a_char_keeps_its_blanks_through_groups_and_queries() {
     .await;
 }
 
+/// So it does out of a grouping set, of a call that answers the value it is
+/// given, and of a query that groups or renames it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_char_keeps_its_blanks_out_of_sets_calls_and_named_columns() {
+    answers(CHARS, &[
+        ("SELECT coalesce(c, 'zz') AS x, count(*) FROM ch GROUP BY ROLLUP (x) ORDER BY 1", "x   |1 / y   |1 / zz|1 / NULL|3"),
+        ("SELECT coalesce(c, d), count(*) FROM ch GROUP BY CUBE (1) ORDER BY 1, 2", "x   |1 / y   |1 / NULL|1 / NULL|3"),
+        ("SELECT c, v, sum(id) FROM ch WHERE id < 3 GROUP BY GROUPING SETS ((c, v), (v), ()) ORDER BY 1, 2", "x   |ab|1 / y   |cd|2 / NULL|ab|1 / NULL|cd|2 / NULL|NULL|3"),
+        ("SELECT id, coalesce(max(c), 'zz') FROM ch GROUP BY id ORDER BY 1", "1|x    / 2|y    / 3|zz"),
+        ("SELECT max(coalesce(c, d)), max(c), coalesce(max(c), 'zz') || '|' FROM ch", "y   |y   |y|"),
+        ("SELECT CASE WHEN count(*) > 5 THEN 'q' ELSE max(d) END FROM ch", "cd    "),
+        ("SELECT id, first_value(c) OVER (ORDER BY id), lag(c, 1, 'q') OVER (ORDER BY id) FROM ch ORDER BY id", "1|x   |q / 2|x   |x    / 3|x   |y   "),
+        ("SELECT any_value(c), array_agg(d ORDER BY id) FROM ci", "x   |{\"x     \"}"),
+        ("SELECT x, count(*) FROM (SELECT coalesce(c, 'zz') AS x FROM ch) s GROUP BY x ORDER BY x", "x   |1 / y   |1 / zz|1"),
+        ("SELECT x AS y, count(*) FROM (SELECT coalesce(c, 'zz') AS x FROM ch) s GROUP BY y ORDER BY 1", "x   |1 / y   |1 / zz|1"),
+        ("SELECT DISTINCT x FROM (SELECT coalesce(c, 'zz') AS x FROM ch) s ORDER BY x DESC", "zz / y    / x   "),
+        ("SELECT x FROM (SELECT coalesce(c, 'zz') FROM ch) s (x) ORDER BY x", "x    / y    / zz"),
+        ("SELECT * FROM (SELECT id, coalesce(c, 'zz') FROM ch) s (n, x) ORDER BY n", "1|x    / 2|y    / 3|zz"),
+        ("SELECT x FROM (SELECT DISTINCT coalesce(c, 'zz') AS x FROM ch) s ORDER BY x", "x    / y    / zz"),
+        ("SELECT x, n FROM (SELECT coalesce(c, 'zz') AS x, count(*) AS n FROM ch GROUP BY 1) s ORDER BY x", "x   |1 / y   |1 / zz|1"),
+        ("WITH w (x) AS (SELECT coalesce(c, 'zz') FROM ch) SELECT x FROM w ORDER BY x", "x    / y    / zz"),
+        ("SELECT id FROM (SELECT id, coalesce(c, 'zz') FROM ch) s (id, x) WHERE x = 'x'", "1"),
+    ])
+    .await;
+}
+
 /// So it does out of a prepared statement, a cursor, a `COPY` and a
 /// temporary table.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -309,6 +335,8 @@ async fn a_char_keeps_its_blanks_out_of_a_cursor_and_a_prepared_statement() {
     once_in(&storages(), CHARS, &[
         ("PREPARE p AS SELECT coalesce(c, 'zz') FROM ch WHERE id = $1", ""),
         ("EXECUTE p(1)", "x   "),
+        ("PREPARE pg AS SELECT coalesce(c, 'zz') AS x, count(*) FROM ch GROUP BY x ORDER BY x LIMIT $1", ""),
+        ("EXECUTE pg(2)", "x   |1 / y   |1"),
         ("BEGIN", ""),
         ("DECLARE cu CURSOR FOR SELECT coalesce(c, 'zz') x FROM ch ORDER BY id", ""),
         ("FETCH ALL FROM cu", "x    / y    / zz"),
