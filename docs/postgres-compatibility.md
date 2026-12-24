@@ -1059,6 +1059,11 @@ may be of any length, and a cycle ends where its rows do. A child's row that a
 `BEFORE` trigger keeps (`RETURN NULL`), or whose key it puts back, stays as it
 is, without a parent.
 
+A table without a primary key takes row triggers and policies too. Its rows are
+found by all their values, each with a read of the table, and cannot be locked:
+when another session writes one meanwhile the statement fails with `40001`, to be
+run again.
+
 `INSERT … ON CONFLICT … DO UPDATE` fires the statement-level `UPDATE` triggers
 whether or not a row conflicts, and the row-level ones for each row it
 changes.
