@@ -338,6 +338,9 @@ fn take_apart(text: &str, alone: bool) -> Option<Parts<'_>> {
     let day_before = |date: &[&str]| {
         matches!(date, [day] if to_a_zone && text.starts_with(*day) && day.contains(['-', '/']) && whole_date(date))
     };
+    // `2024-183 1000 Europe/Sofia`: a year and its day, not twenty past eight
+    // with an offset.
+    let day_of_year = |parts: &Parts<'_>, word: &str| alone && parts.date.is_empty() && parts.clock.is_none() && day_before(&[word]);
     for word in text.split(|c: char| c.is_ascii_whitespace() || c == ',').filter(|w| !w.is_empty()) {
         // `2024-01-01t10:00`: the date, and the rest is a word of its own.
         let mut rest = word;
@@ -359,6 +362,10 @@ fn take_apart(text: &str, alone: bool) -> Option<Parts<'_>> {
             let dated = |parts: &Parts<'_>| {
                 if alone { parts.day.is_none() && (parts.date.is_empty() || day_before(&parts.date)) } else { parts.day.is_some() || whole_date(&parts.date) }
             };
+            if day_of_year(&parts, word) {
+                parts.date.push(word);
+                continue;
+            }
             if rest.contains(':') && !matches!(rest.as_bytes().get(digits), Some(b'+' | b'-')) {
                 // A time of day, with what is written against it (`3:04pm`,
                 // `10:00+02`).
@@ -391,7 +398,8 @@ fn take_apart(text: &str, alone: bool) -> Option<Parts<'_>> {
             }
             rest = after;
         }
-        if rest.is_empty() || is_weekday(rest) {
+        // A day's name stands in no time of day.
+        if rest.is_empty() || (!alone && is_weekday(rest)) {
             continue;
         }
         if let Some(offset_of_today) = day_word(rest) {
