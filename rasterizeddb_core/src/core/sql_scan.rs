@@ -4386,6 +4386,8 @@ pub fn plain_branch_parentheses(sql: &str) -> std::borrow::Cow<'_, str> {
         // What follows a branch's parenthesis is the whole's `ORDER BY` or
         // `LIMIT` (after the last branch) or nothing.
         let after = text[close + 1..end].trim();
+        // (Two LIMITs are refused, as PostgreSQL refuses them.)
+        let limits = |text: &str| OWN_TAIL[1..4].iter().any(|kw| find_keyword(text, kw, 0).is_some());
         let locks = is_locking_clause(after);
         if !after.is_empty() && !locks && !OWN_TAIL[..4].iter().any(|kw| starts_with_keyword(after, kw)) {
             continue;
@@ -4403,7 +4405,7 @@ pub fn plain_branch_parentheses(sql: &str) -> std::borrow::Cow<'_, str> {
         }
         let set_operation = operator(inner, 0).is_some();
         let own_tail = OWN_TAIL.iter().any(|kw| find_keyword(inner, kw, 0).is_some());
-        let replacement = if alone && (after.is_empty() || !own_tail || locks) {
+        let replacement = if alone && (after.is_empty() || !own_tail || locks && !(limits(inner) && limits(after))) {
             // The whole query: the same without them. (A locking clause after
             // them stands behind its own ORDER BY and LIMIT.)
             inner.to_string()
@@ -9471,6 +9473,7 @@ mod branch_parentheses_tests {
             "SELECT a FROM t WHERE (a = 1) FOR UPDATE",
             "SELECT * FROM (SELECT a FROM t) q FOR UPDATE",
             "SELECT substring((SELECT share FROM t) FOR 2)",
+            "(SELECT a FROM t LIMIT 5) FOR UPDATE LIMIT 1",
             "SELECT '((SELECT 1) FOR UPDATE)'",
             "INSERT INTO c (SELECT a FROM t) FOR UPDATE",
         ] {

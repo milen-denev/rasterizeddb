@@ -1230,7 +1230,14 @@ pub(crate) fn without_idle_locks(sql: &str) -> Option<String> {
         }
         let query = query_around(&toks, at);
         let own = |words: &[&str]| find_at_depth(&toks, query.start..at, |i| is(i, words));
-        let Some(from) = own(&["FROM"]) else { continue };
+        let (Some(select), Some(from)) = (own(&["SELECT"]), own(&["FROM"])) else { continue };
+        // One whose rows are not the item's is refused, as over a table.
+        if is(select + 1, &["DISTINCT"])
+            || own(&["GROUP", "HAVING", "OVER"]).is_some()
+            || select < from && crate::core::sql_scan::contains_aggregate_call(&sql[spans[select].start..spans[from].start])
+        {
+            continue;
+        }
         if is(end, &["OF"]) || own(&["UNION", "INTERSECT", "EXCEPT"]).is_some() || is(from - 1, &["DISTINCT"]) {
             continue;
         }
@@ -1683,6 +1690,9 @@ mod tests {
             ("with q as (select 1 as id) select * from q join (select id from a) d on true for update", None),
             ("with q as (select 1 as id) select * from s.q for update", None),
             ("with q as (select id from q) select id from a for update", None),
+            ("with q as (select 1 as id) select count(*) from q for update", None),
+            ("with q as (select 1 as id) select distinct id from q for update", None),
+            ("with q as (select 1 as id) select id from q group by id for update", None),
         ] {
             assert_eq!(without_idle_locks(sql).as_deref(), left, "{sql}");
         }
