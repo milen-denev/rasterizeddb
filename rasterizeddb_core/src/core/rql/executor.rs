@@ -24611,7 +24611,7 @@ async fn text_type_change(
             return Ok(Vec::new());
         }
         if wanted.is_some() && row_count > 0 {
-            let column = format!(""{}"", field.name.replace('"', """"));
+            let column = format!("\"{}\"", field.name.replace('"', "\"\""));
             let probe = format!("SELECT 1 FROM {table_name} WHERE {column} < 0 OR {column} > 4294967295 LIMIT 1");
             if !run_subquery(&probe, database, tx).await?.is_empty() {
                 return Err("OID out of range".to_string());
