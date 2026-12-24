@@ -8569,6 +8569,13 @@ async fn describe_query_text(
             let Some((start, end, inner, alias)) = crate::core::rql::cte::next_derived_table(&rewritten) else {
                 break;
             };
+            // `x(a, b)` over a `*`, as the executor names its columns.
+            if let Ok(Some(listed)) =
+                Box::pin(crate::core::rql::cte::with_columns_listed(&rewritten, start, end, &inner, &alias, database)).await
+            {
+                rewritten = listed;
+                continue;
+            }
             let Some((columns, _)) = Box::pin(describe_query(database, &inner)).await? else {
                 break;
             };

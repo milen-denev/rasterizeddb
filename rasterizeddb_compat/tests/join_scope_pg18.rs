@@ -314,10 +314,10 @@ async fn a_view_before_a_comma_is_joined_with_what_follows() {
     .await;
 }
 
-/// Rows counted behind an alias that names columns, however it is spaced: the
-/// list was taken for a part of the alias, or was a syntax error.
+/// A `*` behind an alias that names columns, however it is spaced: the list was
+/// a part of the alias, a syntax error, or left the columns their old names.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_count_passes_the_column_list_of_an_alias() {
+async fn a_star_behind_an_alias_with_a_column_list() {
     let setup = format!("{SETUP}; CREATE VIEW va AS SELECT id, p FROM ua");
     check(
         &setup,
@@ -332,12 +332,21 @@ async fn a_count_passes_the_column_list_of_an_alias() {
             ("SELECT count(*) FROM (SELECT ua.* FROM ua JOIN ub ON true) x(a)", &["4"]),
             ("SELECT count(*) FROM (SELECT * FROM va) x(a)", &["2"]),
             ("SELECT count(*) FROM (SELECT * FROM ua) x(a), ub", &["4"]),
+            // The list's names are the columns', not those inside.
+            ("SELECT * FROM (SELECT * FROM ua) x(p, id) WHERE id = 2", &["1|2"]),
+            ("SELECT * FROM (SELECT * FROM ua) x (p, id), ub WHERE x.id = 2 AND ub.id = 1", &["1|2|1|10"]),
+            ("SELECT * FROM (SELECT * FROM ua) x(p, id), ub WHERE x.id = 2 AND ub.id = 1", &["1|2|1|10"]),
+            ("SELECT count(*) FROM (SELECT * FROM ua) x(p, id) JOIN ub ON ub.id = x.id", &["1"]),
+            ("SELECT count(*) FROM (SELECT * FROM ua LIMIT 5) x (p, id) WHERE id = 4", &["1"]),
+            ("SELECT k, p FROM (SELECT * FROM ua) AS \"x\"(k) WHERE p = 2", &["1|2"]),
+            ("SELECT sum(1) FROM (SELECT * FROM ua) x(a)", &["2"]),
+            ("SELECT n FROM (SELECT * FROM generate_series(1,3)) x(n) WHERE n > 1 ORDER BY 1", &["2", "3"]),
         ],
     )
     .await;
     let (_server, client) = connected().await;
     client.batch_execute(SETUP).await.expect("setup");
-    for sql in ["SELECT count(*) FROM (SELECT * FROM ua) x(a, b, c)", "SELECT count(*) FROM (SELECT * FROM ua WHERE id > 9) x (a, b, c)"] {
+    for sql in ["SELECT count(*) FROM (SELECT * FROM ua) x(a, b, c)", "SELECT count(*) FROM (SELECT * FROM ua WHERE id > 9) x (a, b, c)", "SELECT * FROM (SELECT * FROM ua) x(a, b, c)"] {
         let refused = client.simple_query(sql).await.expect_err(sql);
         let refused = refused.as_db_error().expect("a database error");
         assert_eq!(refused.code().code(), "42P10", "{sql}: {refused:?}");

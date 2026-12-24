@@ -3919,6 +3919,56 @@ async fn materialize_query_inner(
     result
 }
 
+/// PostgreSQL's 42P10 for an alias's column list longer than its columns.
+fn too_many_names(alias: &str, columns: usize, names: usize) -> String {
+    format!(
+        "table \"{}\" has {columns} columns available but {names} columns specified",
+        crate::core::sql_scan::bare_name(alias)
+    )
+}
+
+/// `sql` with the column list after the derived table at `start..end`
+/// ([`next_derived_table`]) written out: `(SELECT * FROM t) x(p, id)` is
+/// `(SELECT "id" AS p, "p" AS id FROM (SELECT * FROM t) AS __listed) AS x`.
+/// The list was passed by, so that `x.id` read the column so named inside.
+/// Only one over a `*` comes here (`sql_scan::derived_column_lists`). `None`
+/// without a list, and where the columns are not known or share a name.
+pub(crate) async fn with_columns_listed(
+    sql: &str,
+    start: usize,
+    end: usize,
+    inner: &str,
+    alias: &str,
+    database: &Arc<Database>,
+) -> Result<Option<String>, String> {
+    let (names, after) = crate::core::rql::count_over_derived::past_column_list(&sql[end..]);
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let Some(mut columns) = select_labels(inner, database).await else { return Ok(None) };
+    columns.retain(|column| !crate::core::rql::nullable::is_hidden(column));
+    if names.len() > columns.len() {
+        return Err(too_many_names(alias, columns.len(), names.len()));
+    }
+    if columns.iter().enumerate().any(|(n, column)| columns[..n].contains(column)) {
+        return Ok(None);
+    }
+    Ok(Some(columns_named(&sql[..start], inner, &columns, &names, alias, after)))
+}
+
+/// The text [`with_columns_listed`] gives, between `before` and `after`.
+fn columns_named(before: &str, inner: &str, columns: &[String], names: &[&str], alias: &str, after: &str) -> String {
+    let items: Vec<String> = columns
+        .iter()
+        .enumerate()
+        .map(|(n, column)| {
+            let column = crate::core::rql::views::quote_ident(column);
+            names.get(n).map_or_else(|| column.clone(), |name| format!("{column} AS {name}"))
+        })
+        .collect();
+    format!("{before}(SELECT {} FROM ({inner}) AS __listed) AS {alias} {after}", items.join(", "))
+}
+
 /// A relation holding how many rows `query` gives, and `statement` (which
 /// counts them, `count_over_derived::counts_all_of`) reading it from there.
 /// `names` is how many columns the list after `alias` names, 0 without one.
@@ -3942,10 +3992,7 @@ async fn count_rows_of(
     if let Some(labels) = labels {
         let columns = labels.iter().filter(|label| !crate::core::rql::nullable::is_hidden(label)).count();
         if names > columns {
-            return Err(format!(
-                "table \"{}\" has {columns} columns available but {names} columns specified",
-                crate::core::sql_scan::bare_name(alias)
-            ));
+            return Err(too_many_names(alias, columns, names));
         }
     }
     let (rows, _) = counted.map_err(|e| {
@@ -4830,10 +4877,19 @@ async fn materialize_derived_inner(
     // strictly decreases. The cap is a backstop against a rewrite that fails to
     // shrink rather than a real limit on how many a statement may have.
     for index in 0..16usize {
-        let Some((start, end, inner, alias)) = next_derived_table(&current) else {
+        let Some((mut start, mut end, mut inner, mut alias)) = next_derived_table(&current) else {
             break;
         };
         found_any = true;
+        // `(SELECT * …) x(a, b)`: its columns by the list's names. (A count
+        // of its rows reads none.)
+        if !crate::core::rql::count_over_derived::counts_all_of(&current, start, end)
+            && let Some(listed) = with_columns_listed(&current, start, end, &inner, &alias, database).await?
+        {
+            current = listed;
+            let Some(again) = next_derived_table(&current) else { break };
+            (start, end, inner, alias) = again;
+        }
         crate::owner_probe!(crate::core::mvcc::owner::probe::Site::Derived, tx, database);
 
         // Built for the rows the statement can use: the keys of a relation
@@ -4848,7 +4904,7 @@ async fn materialize_derived_inner(
         // `SELECT count(*) FROM (…) q`: its rows are counted, not kept.
         if crate::core::rql::count_over_derived::counts_all_of(&current, start, end) {
             let (names, _) = crate::core::rql::count_over_derived::past_column_list(&current[end..]);
-            let (temp, rewritten) = count_rows_of(&inner, &alias, names, &current, start, database, tx)
+            let (temp, rewritten) = count_rows_of(&inner, &alias, names.len(), &current, start, database, tx)
                 .await
                 .map_err(|e| crate::core::rql::count_over_derived::unknown_column_error(e, unknown_column.as_deref()))?;
             temps.push(temp);
@@ -5102,6 +5158,22 @@ mod derived_tests {
         for none in ["(SELECT 1 AS a)", "(SELECT 1 AS a);", "(SELECT 1 AS a), t s", "(SELECT 1 AS a) \"\"", "(SELECT 1 AS a) \"x", "(SELECT 1 AS a) 1x"] {
             assert!(next_derived_table(&format!("SELECT * FROM {none}")).is_none(), "{none}");
         }
+    }
+
+    #[test]
+    fn a_column_list_over_a_star_names_the_columns_it_gives() {
+        let sql = "SELECT x.id FROM (SELECT * FROM t) \"x\"(p, \"I d\"), s WHERE p = 1";
+        let (start, end, inner, alias) = next_derived_table(sql).expect("found");
+        let (names, after) = crate::core::rql::count_over_derived::past_column_list(&sql[end..]);
+        let columns = ["id", "p", "n"].map(String::from);
+        let listed = columns_named(&sql[..start], &inner, &columns, &names, &alias, after);
+        assert_eq!(
+            listed,
+            "SELECT x.id FROM (SELECT \"id\" AS p, \"p\" AS \"I d\", \"n\" FROM (SELECT * FROM t) AS __listed) AS x , s WHERE p = 1"
+        );
+        // Read again it is one derived table, with no list left.
+        let (_, end, _, alias) = next_derived_table(&listed).expect("found");
+        assert_eq!((alias.as_str(), &listed[end..]), ("x", " , s WHERE p = 1"));
     }
 
     #[test]

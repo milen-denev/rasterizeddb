@@ -95,21 +95,19 @@ fn count_prefix(prefix: &str) -> Option<&str> {
 }
 
 /// The column list a derived table's alias may have, `rest` being what
-/// follows the alias (`x(a, b)`): how many names it holds, 0 for none, and
-/// what stands behind it. A count reads no column, so it can pass the list,
-/// which the statement could not be run with over a `*`: that is left as
-/// written (`sql_scan::derived_column_lists`).
-pub(crate) fn past_column_list(rest: &str) -> (usize, &str) {
+/// follows the alias (`x(a, b)`): its names as written, none without one, and
+/// what stands behind it. A count reads no column, so it passes the list by.
+pub(crate) fn past_column_list(rest: &str) -> (Vec<&str>, &str) {
     let rest = rest.trim_start();
     if !rest.starts_with('(') {
-        return (0, rest);
+        return (Vec::new(), rest);
     }
-    let Some(close) = crate::core::sql_scan::matching_close(rest, 0) else { return (0, rest) };
-    let names = crate::core::sql_scan::split_top_level(&rest[1..close], b',');
-    if names.is_empty() || !names.iter().all(|name| crate::core::rql::table_column_lists::plain_name(name.trim())) {
-        return (0, rest);
+    let Some(close) = crate::core::sql_scan::matching_close(rest, 0) else { return (Vec::new(), rest) };
+    let names: Vec<&str> = crate::core::sql_scan::split_top_level(&rest[1..close], b',').into_iter().map(str::trim).collect();
+    if names.is_empty() || !names.iter().all(|name| crate::core::rql::table_column_lists::plain_name(name)) {
+        return (Vec::new(), rest);
     }
-    (names.len(), rest[close + 1..].trim_start())
+    (names, rest[close + 1..].trim_start())
 }
 
 /// Whether what follows the alias is a column list at most.
@@ -187,7 +185,7 @@ pub(crate) fn rewrite_known(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<S
     let counted = rewrite(sql)?;
     let (_, end, inner, _) = crate::core::rql::cte::next_derived_table(sql)?;
     let (names, _) = past_column_list(&sql[end..]);
-    if names > 0 && !has_columns(&inner, names, columns_of) {
+    if !names.is_empty() && !has_columns(&inner, names.len(), columns_of) {
         return None;
     }
     Some(match unknown_column(&inner, columns_of) {
