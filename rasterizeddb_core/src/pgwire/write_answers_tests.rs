@@ -538,11 +538,26 @@ async fn a_write_by_the_bytes_of_a_case_insensitive_column() {
         (r#"SELECT id FROM wo WHERE EXISTS (SELECT 1 FROM wo b WHERE b.id = 1 AND b.n = wo.n COLLATE "C") ORDER BY id"#, "1"),
         (r#"SELECT id FROM wo WHERE NOT EXISTS (SELECT 1 FROM wo b WHERE b.id = 1 AND b.n = wo.n COLLATE "C") ORDER BY id"#, "2;3;4;5"),
         (r#"SELECT id FROM wo WHERE (SELECT count(*) FROM wo b WHERE b.n = wo.n COLLATE "C") = 1 ORDER BY id"#, "1;2;3;4"),
+        // Each row's own value, though two are equal as the column compares.
+        ("SELECT id FROM wo WHERE (SELECT count(*) FROM wo b WHERE b.n = wo.n) = 2 ORDER BY id", "1;2;3;4"),
+        ("SELECT (SELECT wo.n || b.id FROM wo b WHERE b.id = 1) FROM wo WHERE id < 5 ORDER BY id", "x1;X1;y1;Y1"),
+        ("SELECT a.id FROM wo a JOIN wo b ON a.id = b.id WHERE (SELECT count(*) FROM wo c WHERE c.n = a.n AND c.id >= b.id) = 2 ORDER BY a.id", "1;3"),
         (r#"SELECT a.id FROM wo a JOIN wo b ON a.id = b.id AND a.n = 'X' COLLATE "C""#, "2"),
         (r#"SELECT a.id FROM wo a JOIN wo b ON a.id = b.id WHERE b.n = 'X' COLLATE "C""#, "2"),
         (r#"SELECT count(*) FROM wo WHERE n = 'X' COLLATE "C""#, "1"),
     ] {
         assert_eq!(cells(&db, &mut s, query).await.join(";"), ids, "{query}");
+    }
+
+    for (write, ids) in [
+        (r#"UPDATE wo SET id = id + 10 WHERE EXISTS (SELECT 1 FROM wo b WHERE b.id = 1 AND b.n = wo.n COLLATE "C")"#, "11"),
+        (r#"DELETE FROM wo WHERE NOT EXISTS (SELECT 1 FROM wo b WHERE b.id = 1 AND b.n = wo.n COLLATE "C")"#, "2;3;4;5"),
+        ("DELETE FROM wo WHERE NOT EXISTS (SELECT 1 FROM wo b WHERE b.id = 1 AND b.n = wo.n)", "3;4;5"),
+    ] {
+        ok(&db, &mut s, "BEGIN").await;
+        let found = cells(&db, &mut s, &format!("WITH w AS ({write} RETURNING id) SELECT id FROM w ORDER BY id")).await;
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert_eq!(found.join(";"), ids, "{write}");
     }
 
     // By the primary key, in a join and in a function's body.
@@ -562,6 +577,30 @@ async fn a_write_by_the_bytes_of_a_case_insensitive_column() {
     .await;
     ok(&db, &mut s, "SELECT wf()").await;
     assert_eq!(cells(&db, &mut s, "SELECT id FROM wb_h ORDER BY id").await, ["1", "2", "3"]);
+}
+
+/// A joined write of a table without a key names its rows by their values:
+/// two that are equal as the column compares, and written otherwise, are two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_joined_write_without_a_key_tells_rows_by_their_spelling() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE kf (n TEXT COLLATE rdb_ci, d NUMERIC, t TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO kf VALUES ('x', 1.0, ''), ('X', 1.0, ''), ('y', 2.0, ''), ('y', 2.00, '')").await;
+    ok(&db, &mut s, "CREATE TABLE ks (n TEXT, v INT)").await;
+    ok(&db, &mut s, "INSERT INTO ks VALUES ('x', 1), ('X', 2), ('y', 3)").await;
+    for (write, left) in [
+        ("UPDATE kf SET t = kf.n || kf.d || s.v FROM ks s WHERE s.v = 3", "X X1.03;x x1.03;y y2.003;y y2.03"),
+        (r#"UPDATE kf SET t = s.v FROM ks s WHERE kf.n COLLATE "C" = s.n"#, "X 2;x 1;y 3;y 3"),
+        (r#"DELETE FROM kf USING ks s WHERE kf.n COLLATE "C" = s.n AND s.v = 1"#, "X ;y ;y "),
+        ("DELETE FROM kf USING ks s WHERE kf.d::text = '2.00' AND s.v = 1", "X ;x ;y "),
+    ] {
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, write).await;
+        let rows = cells(&db, &mut s, r#"SELECT n || ' ' || t FROM kf ORDER BY n COLLATE "C", t"#).await;
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert_eq!(rows.join(";"), left, "{write}");
+    }
 }
 
 /// `SET (a, b) = (SELECT …)` takes its columns from one run of the query for

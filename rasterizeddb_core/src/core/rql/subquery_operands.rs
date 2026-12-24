@@ -324,32 +324,30 @@ fn own_relation(body: &str, name: &str) -> Option<String> {
         return None;
     }
     let own = format!("__own_{name}");
+    // What is replaced here, told from an alias `own` that is there already:
+    // `own_alias` gave it, or an earlier turn of this.
+    let mark = format!("__was_{name}");
     // Under a row that has the name already, only what a query further in
     // gives it to is replaced.
     let around = format!("SELECT 1 FROM __none AS {name} WHERE (");
-    let replaced = super::cte::replace_relation_references(&format!("{around}{body})"), name, &own);
+    let replaced = super::cte::replace_relation_references(&format!("{around}{body})"), name, &mark);
     let replaced = replaced.strip_prefix(&around)?.strip_suffix(')')?;
-    if !replaced.contains(&own) || !named(replaced) {
+    if !replaced.contains(&mark) || !named(replaced) {
         return None;
     }
     // A relation is `t AS __own_t` where it goes by its name, and `t x` where
     // it has another.
     let mut out = String::with_capacity(replaced.len() + 16);
     let mut copied = 0usize;
-    let mut relation_end: Option<usize> = None;
-    for (at, _) in replaced.match_indices(&own) {
-        let end = at + own.len();
+    for (at, _) in replaced.match_indices(&mark) {
+        let end = at + mark.len();
         let after = &replaced[end..];
-        if after.starts_with('.') {
-            continue;
-        }
-        // The alias this gave it before: a statement comes here again once a
-        // part of it is written otherwise.
-        if relation_end.is_some_and(|last| replaced[last..at].trim().eq_ignore_ascii_case("AS")) {
-            continue;
-        }
-        relation_end = Some(end);
         out.push_str(&replaced[copied..at]);
+        copied = end;
+        if after.starts_with('.') {
+            out.push_str(&own);
+            continue;
+        }
         out.push_str(name);
         let next = after.trim_start();
         let word = &next[..next.bytes().take_while(|b| is_identifier_byte(*b)).count()];
@@ -360,7 +358,6 @@ fn own_relation(body: &str, name: &str) -> Option<String> {
             out.push_str(" AS ");
             out.push_str(&own);
         }
-        copied = end;
     }
     out.push_str(&replaced[copied..]);
     (out != body).then_some(out)
@@ -912,6 +909,22 @@ pub(crate) fn joined_values(sql: &str) -> Option<String> {
     changed.then(|| current.trim_end().to_string())
 }
 
+/// A `FROM` list without the values [`joined_values`] put at its end.
+pub(super) fn without_joined_values(list: &str) -> &str {
+    let Some(at) = find_phrase(list, &["LEFT", "JOIN", "LATERAL"], 0) else { return list };
+    let mut rest = list[at..].trim();
+    while !rest.is_empty() {
+        let next = rest.strip_prefix("LEFT JOIN LATERAL ").and_then(|join| {
+            let close = matching_paren(join, 0)?;
+            let alias = join[close + 1..].trim_start().strip_prefix(ALIAS_PREFIX)?.strip_prefix('o')?;
+            alias.trim_start_matches(|c: char| c.is_ascii_digit()).strip_prefix(" ON true")
+        });
+        let Some(next) = next else { return list };
+        rest = next.trim_start();
+    }
+    &list[..at]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -958,6 +971,16 @@ mod tests {
                  WHERE v - __cso0.__v IN (SELECT c.k FROM c WHERE c.id = a.id)"
             )
         );
+        // The statement's one relation is still its one, whose the bare `v` is.
+        let joined = joined_values("SELECT id FROM a WHERE v - (SELECT max(b.k) FROM b WHERE b.g = a.g) IN (SELECT c.k FROM c WHERE c.id = a.id)").unwrap();
+        assert_eq!(
+            crate::core::rql::executor::correlated_in_as_exists(&joined).as_deref(),
+            Some(
+                "SELECT id FROM a LEFT JOIN LATERAL (SELECT max(b.k) AS __v FROM b WHERE b.g = a.g) __cso0 ON true \
+                 WHERE EXISTS (SELECT 1 FROM c WHERE (c.id = a.id) AND ((c.k) = (a.v - __cso0.__v)))"
+            )
+        );
+        assert_eq!(without_joined_values(" a LEFT JOIN LATERAL (SELECT 1) b ON true "), " a LEFT JOIN LATERAL (SELECT 1) b ON true ");
         // A CASE and a call may not read it.
         assert_eq!(value_in("CASE WHEN a THEN (SELECT 1) END"), None);
         assert_eq!(value_in("coalesce(a, (SELECT 1))"), None);
@@ -1010,6 +1033,13 @@ mod tests {
             Some(
                 "SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM b WHERE b.i = t.id AND EXISTS \
                  (SELECT 1 FROM b AS __own_t WHERE __own_t.i = b.i AND __own_t.k > 8))"
+            )
+        );
+        assert_eq!(
+            rewrite("SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM b WHERE b.i = t.id AND EXISTS (SELECT 1 FROM b t WHERE t.i = b.i AND t.k > 8))").as_deref(),
+            Some(
+                "SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM b WHERE b.i = t.id AND EXISTS \
+                 (SELECT 1 FROM b __own_t WHERE __own_t.i = b.i AND __own_t.k > 8))"
             )
         );
         assert_eq!(rewrite("SELECT t.id FROM t WHERE t.k IN (SELECT t.k FROM b t WHERE t.id = 2)"), None);

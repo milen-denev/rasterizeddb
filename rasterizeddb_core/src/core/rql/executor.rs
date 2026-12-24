@@ -2962,8 +2962,11 @@ pub(crate) fn correlated_in_as_exists(sql: &str) -> Option<String> {
         // or one per column of a row on the left (`(a, b) IN (SELECT x, y …)`).
         let items = inner["SELECT".len()..from_at].trim();
         let items = crate::core::rql::lexer_query::leading_word(items, "DISTINCT").unwrap_or(items).trim();
-        let item_list: Vec<String> =
-            crate::core::sql_scan::split_top_level(items, b',').into_iter().map(|i| i.trim().to_string()).collect();
+        // (Without its name, which an expression has no place for: `(a AS x) = 2`.)
+        let item_list: Vec<String> = crate::core::sql_scan::split_top_level(items, b',')
+            .into_iter()
+            .map(|i| crate::core::rql::lexer_query::split_alias(i.trim()).0.trim().to_string())
+            .collect();
         if items.is_empty() || item_list.iter().any(|i| i.is_empty() || i == "*") {
             continue;
         }
@@ -3410,7 +3413,9 @@ fn decides_the_where(sql: &str, at: usize, end: usize) -> bool {
 /// The one relation a statement reads, by the name its columns are
 /// qualified with (its alias, or its table's last part): `SELECT … FROM t
 /// [AS] a`, `DELETE FROM t [a]`, `UPDATE t [AS] a SET` with no FROM. `None`
-/// for more than one, or a FROM list it cannot read.
+/// for more than one, or a FROM list it cannot read. The values an operand's
+/// subqueries were joined as (`subquery_operands::joined_values`) are no
+/// relation of the statement: no bare name is a column of theirs.
 fn single_outer_alias(sql: &str) -> Option<String> {
     use crate::core::rql::join::find_keyword;
     let trimmed = sql.trim_start();
@@ -3429,6 +3434,7 @@ fn single_outer_alias(sql: &str) -> Option<String> {
             .unwrap_or(sql.len());
         sql[from..end].to_string()
     };
+    let list = crate::core::rql::subquery_operands::without_joined_values(&list).to_string();
     // One query under a name, which a partitioned table is by now.
     let written = list.trim();
     if written.starts_with('(') {
@@ -11671,10 +11677,18 @@ async fn execute_union_inner(
     }
 
     // Rows none of which is left out, sorted or counted go to the client as
-    // they are read (`union_stream`).
+    // they are read (`union_stream`). Read in parts and under a limit they
+    // stay here, and those before one that fails are the answer's
+    // (`row::late_error`).
+    let passes_on = combined.passes_on();
     let mut onward = stream
-        .filter(|_| parts.distinct_prefix == 0 && combined.passes_on())
-        .map(crate::core::rql::union_stream::Onward::new);
+        .filter(|_| {
+            parts.distinct_prefix == 0 && (passes_on || combined.is_unsorted() && crate::core::row::late_error::watched())
+        })
+        .map(match passes_on {
+            true => crate::core::rql::union_stream::Onward::new,
+            false => crate::core::rql::union_stream::Onward::kept,
+        });
     // Each branch's rows stay serialized from the subquery response to the
     // result: no `Vec<Row>` (1.5 KB a row).
     for (at, branch) in parts.branches.iter().enumerate() {
@@ -11685,7 +11699,22 @@ async fn execute_union_inner(
             break;
         }
         let moved = |rows: Vec<u8>| branch_rows_as(rows, kinds.get(at));
-        let as_it_is = combined.leaves(at) && kinds.get(at).is_none_or(|k| k.iter().all(|m| *m == BranchColumn::AsItIs));
+        let as_it_is = passes_on && combined.leaves(at) && kinds.get(at).is_none_or(|k| k.iter().all(|m| *m == BranchColumn::AsItIs));
+        // Of no branch are more rows wanted than of all.
+        let first_of_it;
+        let branch = match parts.limit {
+            Some(n)
+                if onward.is_some()
+                    && crate::core::sql_scan::starts_with_keyword(branch.trim_start(), "SELECT")
+                    && !["ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"]
+                        .iter()
+                        .any(|w| crate::core::rql::join::find_keyword(branch, w, 0).is_some()) =>
+            {
+                first_of_it = format!("{} LIMIT {}", branch.trim_end(), n.saturating_add(parts.offset));
+                &first_of_it
+            }
+            _ => branch,
+        };
         let to = match &mut onward {
             Some(onward) => {
                 Some(crate::core::rql::union_stream::Branch { onward, combined: &mut combined, moved: &moved, as_it_is, at })
@@ -11712,6 +11741,10 @@ async fn execute_union_inner(
         if onward.is_some() && crate::core::row::late_error::met() {
             break;
         }
+    }
+    // The limit is reached before the row that failed.
+    if onward.is_some() && combined.is_full() {
+        crate::core::row::late_error::forget();
     }
     match combined.finish() {
         Ok(result) => result,
@@ -14407,7 +14440,7 @@ fn source_parts(term: &str, target_alias: &str, target_columns: &[String], parts
 /// Whether computing `condition` can raise an error, or answers anew each
 /// time: anything with a cast, arithmetic, a call or a pattern that is no
 /// constant in it, by its text.
-fn may_fail(condition: &str) -> bool {
+pub(crate) fn may_fail(condition: &str) -> bool {
     // A constant pattern or zone is wrong for every row or none.
     const PATTERNS: [&str; 5] = ["LIKE", "ILIKE", "TO", "ZONE", "ESCAPE"];
     let constant = |after: usize| condition[after..].trim_start().starts_with('\'');
@@ -17571,13 +17604,18 @@ fn fold_constants_in_predicate_into(text: &str, refused: &mut Option<String>, pe
             return operand.to_string();
         };
         // `'q' COLLATE "C"`, as `pgwire::byte_collations` writes it: its value
-        // alone would be compared under the column's collation.
+        // alone would be compared under the column's collation. Text is folded
+        // in that form below, but where its type or its last spaces matter.
+        let folds = by_its_bytes
+            && matches!(&value, crate::core::rql::expr::Value::Data { bytes, db_type: crate::core::db_type::DbType::STRING }
+                if bytes.last() != Some(&b' '));
         let by_the_bytes = || {
             let mut words = trimmed.trim_start_matches(['(', ' ']).split_ascii_whitespace();
             ["CASE", "WHEN", "TRUE", "THEN"].iter().all(|w| words.next().is_some_and(|x| x.eq_ignore_ascii_case(w)))
         };
         use crate::core::db_type::DbType;
         if matches!(&value, crate::core::rql::expr::Value::Data { db_type: DbType::STRING | DbType::CHAR | DbType::BPCHAR(_), .. })
+            && !folds
             && by_the_bytes()
         {
             return operand.to_string();
@@ -31671,6 +31709,23 @@ async fn returning_rows_for_write<S: crate::core::storage_providers::traits::Sto
     Ok(Some(rows))
 }
 
+/// What names the value `literal` of `column` among those equal to it, by how
+/// it is written, as a further term ([`IdentifyingKey::spelled`]).
+fn spelled_as(column: &str, literal: &str, cell: &crate::core::row::row::Column) -> String {
+    match cell.column_type {
+        // Of its own scale: a cell without one is written at the column's.
+        crate::core::db_type::DbType::DECIMAL
+            if !literal.starts_with('\'')
+                && !matches!(crate::core::value_codec::split_decimal_cell(cell.data.into_slice()), Some((_, None))) =>
+        {
+            format!(" AND CAST({column} AS text) = '{literal}'")
+        }
+        // As `COLLATE "C"` is written (`pgwire::byte_collations`).
+        crate::core::db_type::DbType::STRING => format!(" AND (CASE WHEN TRUE THEN {column} END) = {literal}"),
+        _ => String::new(),
+    }
+}
+
 impl IdentifyingKey {
     /// The key's columns of `alias`, as the row's cells are read: of a whole
     /// row, one that does not compare as stored by its text.
@@ -31699,7 +31754,8 @@ impl IdentifyingKey {
             .iter()
             .zip(&literals)
             .zip(cells)
-            .map(|((field, literal), cell)| {
+            .enumerate()
+            .map(|(at, ((field, literal), cell))| {
                 if self.whole_row && cell.column_type == crate::core::db_type::DbType::NULL {
                     format!("{} IS NULL", field.name)
                 } else if self.whole_row
@@ -31708,6 +31764,8 @@ impl IdentifyingKey {
                 {
                     // Read as its text (`projection`).
                     format!("CAST({} AS text) = {}", field.name, literal)
+                } else if self.spelled.get(at) == Some(&true) {
+                    format!("{} = {}{}", field.name, literal, spelled_as(&field.name, literal, cell))
                 } else {
                     format!("{} = {}", field.name, literal)
                 }
@@ -37240,7 +37298,8 @@ impl LockingRead {
             }
         };
         let width = self.key.fields.len();
-        let mut key = IdentifyingKey { fields: self.key.fields.clone(), scales: self.key.scales.clone(), whole_row: true };
+        let mut key =
+            IdentifyingKey { fields: self.key.fields.clone(), scales: self.key.scales.clone(), whole_row: true, spelled: Vec::new() };
         if let Some(visible) = rows.first().and_then(|row| row.columns.len().checked_sub(width))
             && let Some(scales) = scales.as_ref().filter(|s| s.len() >= visible + width)
         {

@@ -1046,6 +1046,21 @@ fn key_of(text: Option<&str>) -> String {
     }
 }
 
+/// An outer column in the list of the distinct values an item is run for:
+/// its text, told apart by its bytes, as the rows are joined back. By a
+/// nondeterministic collation `x` and `X` were one value, and the rows of the
+/// other had no item.
+fn distinct_key(database: &Arc<Database>, relation: &str, alias: &str, column: &str) -> String {
+    let collated = database.schema_view(relation.trim().trim_matches('"')).is_some_and(|view| {
+        !crate::core::rql::collation::of(column.trim_matches('"'), &view.schema().fields).is_binary()
+    });
+    match collated {
+        // (As `COLLATE "C"` is written: `rql::collated`.)
+        true => format!("(CASE WHEN TRUE THEN {alias}.{column}::text END)"),
+        false => format!("{alias}.{column}::text"),
+    }
+}
+
 /// The SQL type a column of `relation` has, as a cast can name it.
 /// The most outer values an item is asked for at once ([`batched_body`]): an
 /// `IN` list of them.
@@ -2204,7 +2219,7 @@ pub(crate) async fn materialize(
                 // what the keys are.
                 let key_query = format!(
                     "SELECT DISTINCT {} FROM {relation} {alias}",
-                    columns.iter().map(|c| format!("{alias}.{c}::text")).collect::<Vec<_>>().join(", ")
+                    columns.iter().map(|c| distinct_key(database, relation, alias, c)).collect::<Vec<_>>().join(", ")
                 );
                 // A statement whose filter holds a subquery (an EXISTS) is
                 // cut to the rows it keeps before anything is probed
@@ -2660,7 +2675,11 @@ async fn over_several(
         outers.iter().flat_map(|(alias, _, columns)| columns.iter().map(move |c| (alias.as_str(), c.as_str()))).collect();
     let key_query = format!(
         "SELECT DISTINCT {} FROM {source}",
-        keyed.iter().map(|(alias, column)| format!("{alias}.{column}::text")).collect::<Vec<_>>().join(", ")
+        outers
+            .iter()
+            .flat_map(|(alias, relation, columns)| columns.iter().map(move |c| distinct_key(database, relation, alias, c)))
+            .collect::<Vec<_>>()
+            .join(", ")
     );
     // Only of the rows the statement's own conditions keep.
     let kept = kept_rows_before(current, item, database).filter(|kept| !kept.terms.is_empty());
@@ -3558,9 +3577,10 @@ async fn values_of_the_join(
         if kept.terms.is_empty() && left && !super::kept_rows::asks(&item.body) {
             return Ok(None);
         }
+        let relation = kept.items.iter().find(|(name, _)| same_name(name, alias)).map_or("", |(_, relation)| relation.as_str());
         let mut query = format!(
             "SELECT DISTINCT {} FROM {}",
-            columns.iter().map(|c| format!("{alias}.{c}::text")).collect::<Vec<_>>().join(", "),
+            columns.iter().map(|c| distinct_key(database, relation, alias, c)).collect::<Vec<_>>().join(", "),
             kept.list
         );
         if !kept.terms.is_empty() {
