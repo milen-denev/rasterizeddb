@@ -6,7 +6,7 @@
 use std::ops::Range;
 
 use crate::core::rql::lock_set::{Tok, tokens_spanned};
-use crate::core::sql_scan::{contains_ignore_ascii_case, put_in};
+use crate::core::sql_scan::{is_identifier_byte, put_in};
 
 /// Brackets deeper than this are left as they are.
 const MAX_DEPTH: usize = 60;
@@ -28,12 +28,12 @@ pub(crate) fn compares_a_test(sql: &str) -> bool {
     (may_hold_one(sql) || beside_a_group(sql)) && read(sql).is_some_and(|read| read.compared || !read.edits.is_empty())
 }
 
-/// The cheap test before the tokens are read.
+/// The cheap test before the tokens are read: a comparison, and the word of a
+/// test, whole (`INTO` and `like_count` are none).
 fn may_hold_one(sql: &str) -> bool {
-    sql.contains(['=', '<', '>'])
-        && [&b" in"[..], b")in", b"\nin", b"\tin", b"between", b"like", b"similar", b"null", b" is "]
-            .iter()
-            .any(|word| contains_ignore_ascii_case(sql, word))
+    const WORDS: [&[u8]; 6] = [b"in", b"is", b"between", b"like", b"ilike", b"similar"];
+    let mut words = sql.as_bytes().split(|b| !is_identifier_byte(*b));
+    sql.contains(['=', '<', '>']) && words.any(|word| WORDS.iter().any(|w| w.eq_ignore_ascii_case(word)))
 }
 
 /// Whether a comparison stands beside a bracket.
@@ -197,7 +197,7 @@ impl Reader<'_> {
             self.compared |= operand.condition;
             return;
         };
-        let tested = if self.is(test - 1, "not") { test - 1 } else { test };
+        let tested = if test > 0 && self.is(test - 1, "not") { test - 1 } else { test };
         // A word that is no test here: `x = in`.
         if tested <= operand.start || test + 1 >= end {
             return;
@@ -382,6 +382,8 @@ mod tests {
             "SELECT 'x IN (1) = true' FROM t WHERE id IS NULL AND id = 1",
             "SELECT id IN (SELECT id FROM u WHERE k = 1) FROM t",
             "SELECT t.like = 1 FROM t",
+            "in (1) = true",
+            "INSERT INTO t (like_count, note) VALUES (1, 'a = b')",
         ] {
             assert_eq!(rewrite(sql), None, "{sql}");
         }

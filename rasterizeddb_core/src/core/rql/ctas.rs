@@ -46,6 +46,9 @@ tokio::task_local! {
 /// The query of the `CREATE TABLE … AS` in `sql`, with the `WITH` clause an
 /// earlier pass moved to the front of the statement.
 pub(crate) fn whole_query(sql: &str) -> Option<String> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"create") {
+        return None;
+    }
     if let Some(made) = parse(sql) {
         return Some(made.query);
     }

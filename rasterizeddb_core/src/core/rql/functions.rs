@@ -2165,8 +2165,8 @@ fn under_declared_names(routine: &Routine, body: String, args: &[String]) -> Res
 
 /// `body`, the query of a function that returns single values, with its column
 /// called `name`: the function's alias, or its own name. Under the query's own
-/// name, `SELECT g FROM f(1) g` was a row and not the value. `None` where the
-/// query reads its column's own name further on, or is no plain `SELECT`.
+/// name, `SELECT g FROM f(1) g` was a row and not the value. `None` where it
+/// is called so already, or the query is no plain `SELECT` of one column.
 fn value_named(body: &str, name: &str) -> Option<String> {
     use crate::core::rql::join::{find_keyword, pg_column_name};
     if !crate::core::sql_scan::starts_with_keyword(body, "SELECT") {
@@ -2179,8 +2179,15 @@ fn value_named(body: &str, name: &str) -> Option<String> {
         .unwrap_or(body.len());
     let items = super::outer_columns::select_items(&body["SELECT".len()..end])?;
     let [(own, expression)] = items.as_slice() else { return None };
-    if pg_column_name(expression) != *own && crate::core::sql_scan::contains_ignore_ascii_case(&body[end..], own.as_bytes()) {
+    if own == name {
         return None;
+    }
+    // Renamed where it stands, but not where the query reads either name
+    // further on: `ORDER BY id` would then sort by the value called `id`.
+    let read = |name: &str| crate::core::sql_scan::contains_ignore_ascii_case(&body[end..], name.as_bytes());
+    if pg_column_name(expression) != *own && read(own) || read(name) {
+        let (own, name) = (crate::core::rql::views::quote_ident(own), crate::core::rql::views::quote_ident(name));
+        return Some(format!("SELECT {own} AS {name} FROM ({body}) AS __rows"));
     }
     let (before, after) = ("SELECT * FROM (", ") AS __rows");
     let listed = format!("{before}{body}{after}({})", crate::core::rql::views::quote_ident(name));
