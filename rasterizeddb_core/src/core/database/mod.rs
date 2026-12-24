@@ -9290,6 +9290,11 @@ async fn run_native_statement(query: &str, database: Arc<Database>) -> Vec<u8> {
         .as_bytes()
         .get(..6)
         .is_some_and(|w| w.eq_ignore_ascii_case(b"UPDATE") || w.eq_ignore_ascii_case(b"DELETE"));
+    // Nor in a DEFAULT, a CHECK or any other expression a table keeps: refused,
+    // as pgwire refuses it.
+    if let Some((code, message)) = crate::core::rql::table_defaults::written_query_refusal(query) {
+        return error_response(&format!("{message} (SQLSTATE {code})"));
+    }
     let flattened;
     let query = if !write
         && (crate::core::rql::subquery::find_in_subquery(query).is_some()

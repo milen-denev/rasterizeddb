@@ -2618,3 +2618,23 @@ async fn an_alter_of_several_changes_is_undone_whole_over_native() {
     assert_ne!(done.first(), Some(&3), "{}", text(&done));
     assert_eq!(rows(&c, "SELECT b FROM sc WHERE c = 1 AND d IS NULL").await.len(), 3);
 }
+
+/// A query in an expression a table keeps is refused, as over pgwire: its
+/// value of the moment was what every later row was held to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_query_in_a_declaration_is_refused_over_native() {
+    let (_dir, db) = database().await;
+    let c = context(&db, false);
+    ok(&c, "CREATE TABLE qs (v INT)").await;
+    ok(&c, "INSERT INTO qs (v) VALUES (1)").await;
+    for (sql, place) in [
+        ("CREATE TABLE qt (v INT CHECK (v > (SELECT max(v) FROM qs)))", "check constraint"),
+        ("CREATE TABLE qt (v INT DEFAULT (SELECT max(v) FROM qs))", "DEFAULT expression"),
+        ("CREATE TABLE qt (v INT, w INT GENERATED ALWAYS AS (v + (SELECT 1)) STORED)", "column generation expression"),
+        ("ALTER TABLE qs ADD CHECK (v > (SELECT 0))", "check constraint"),
+    ] {
+        let e = refused(&c, sql).await;
+        assert_eq!(e, format!("cannot use subquery in {place} (SQLSTATE 0A000)"), "{sql}");
+    }
+    ok(&c, "CREATE TABLE qt (v INT DEFAULT 1 CHECK (v > 0))").await;
+}
