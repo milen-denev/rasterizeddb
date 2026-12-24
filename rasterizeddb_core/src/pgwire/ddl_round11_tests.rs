@@ -128,6 +128,9 @@ async fn a_default_that_reads_a_column_is_refused() {
         ("ALTER TABLE q1 ADD v int DEFAULT 'zz'", "!22P02 invalid input syntax for type integer: \"zz\""),
         ("ALTER TABLE q1 ALTER id SET DEFAULT id", "!0A000 cannot use column reference in DEFAULT expression"),
         ("ALTER TABLE q1 ALTER id SET DEFAULT 'zz'", "!22P02 invalid input syntax for type integer: \"zz\""),
+        ("ALTER TABLE q1 ADD t text", ""),
+        ("ALTER TABLE q1 ALTER id SET DEFAULT t", "!0A000 cannot use column reference in DEFAULT expression"),
+        ("ALTER TABLE q1 ALTER id SET DEFAULT 'a'::text", "!42804 column \"id\" is of type integer but default expression is of type text"),
     ])
     .await;
 }

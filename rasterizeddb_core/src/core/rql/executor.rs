@@ -29837,7 +29837,11 @@ async fn execute_alter_table_action(
                     return ddl_error(&message);
                 }
                 let text = written.as_deref().unwrap_or(&stored);
-                if let Some((from, to)) = set_expression::mistyped(database, &plan.table_name, &name, text) {
+                // (One that reads a column is refused below, for that.)
+                let names: Vec<String> = schema.fields.iter().filter(|f| !f.is_deleted).map(|f| f.name.clone()).collect();
+                if crate::core::rql::check::columns_read(text, &names).is_empty()
+                    && let Some((from, to)) = set_expression::mistyped(database, &plan.table_name, &name, text)
+                {
                     return ddl_error(&format!("42804: column \"{name}\" is of type {to} but default expression is of type {from}"));
                 }
                 if let Err(e) =
