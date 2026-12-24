@@ -4337,8 +4337,8 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     V::A(columns),
                     t(args),
                     if trigger.when.is_empty() { V::N } else { t(format!("({})", trigger.when)) },
-                    V::N,
-                    V::N,
+                    trigger.old_table.as_ref().map_or(V::N, |name| t(name)),
+                    trigger.new_table.as_ref().map_or(V::N, |name| t(name)),
                 ])
             })
             .collect(),
@@ -4569,6 +4569,8 @@ mod tests {
                 when: "NEW.note > 0".to_string(),
                 function: "touch".to_string(),
                 args: vec!["it's".to_string()],
+                old_table: None,
+                new_table: None,
             }],
             policies: vec![crate::core::rql::policies::Policy {
                 table: "orders".to_string(),

@@ -214,6 +214,8 @@ mod wide_numeric_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod triggered_write_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
+mod transition_table_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
 mod write_answers_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod policy_rules_tests;
@@ -14769,6 +14771,9 @@ where
             }
             _ => {}
         }
+    }
+    if !resolved && let Some(message) = temp_tables::written_transition(&state.temp_tables, stmt) {
+        return fail_statement(state, stream, "0A000", &message).await;
     }
     let temp_rewritten;
     // (Not of a statement written for tables by their own names: a

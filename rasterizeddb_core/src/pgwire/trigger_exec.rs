@@ -34,12 +34,14 @@ use crate::core::rql::triggers::{self, Event, PlBlock, PlStmt, Timing, TriggerDe
 mod trigger_whole;
 pub(super) use trigger_whole::{
     alone as with_alone, clause as with_clause, close_mark, constant as with_constant, definition as with_definition, open_mark, parts_write_a_parent,
-    run_with_clause, with_before,
+    run_with_clause, with_before, OverClauses,
 };
 #[path = "trigger_upsert.rs"]
 mod trigger_upsert;
 #[path = "trigger_records.rs"]
 mod trigger_records;
+#[path = "transition_tables.rs"]
+mod transition_tables;
 #[path = "returned_rows.rs"]
 mod returned_rows;
 #[path = "set_calls.rs"]
@@ -2062,6 +2064,8 @@ pub(super) async fn run_function(
         when: String::new(),
         function: routine.name.clone(),
         args: Vec::new(),
+        old_table: None,
+        new_table: None,
     };
     let returned = rows
         .filter(|rows| rows.shape != crate::core::rql::functions::RowsShape::Value)
@@ -2105,7 +2109,10 @@ pub(super) async fn run_function(
     };
     vars.extend(returned.iter().flat_map(|returned| returned.variables()));
     let around = policy_paths::enter_body(state);
-    let ran = trigger_whole::apart(run_function_body(database, state, routine, &ctx, &block, vars, depth)).await;
+    // (The rows a trigger's body names are not this one's to read.)
+    let named = transition_tables::Naming::of(state, Vec::new());
+    let ran = trigger_whole::apart(run_function_body(database, &mut *named.state, routine, &ctx, &block, vars, depth)).await;
+    drop(named);
     policy_paths::leave_body(state, around);
     policy_paths::leave_definer(state, before);
     let Some(returned) = returned else { return ran };
@@ -2340,7 +2347,9 @@ where
 
 /// Runs `trigger`'s function over a row: the `NEW` it returns (`None` to
 /// skip the row), or for an `AFTER` or statement trigger nothing that
-/// matters.
+/// matters. Its body reads `tables` by their names, the rows its `REFERENCING`
+/// asks for.
+#[allow(clippy::too_many_arguments)]
 async fn fire_one(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -2350,6 +2359,7 @@ async fn fire_one(
     fields: &[crate::core::row::schema::SchemaField],
     new: Option<Values>,
     old: Option<Values>,
+    tables: Vec<super::temp_tables::TempTable>,
 ) -> io::Result<Result<Option<Values>, Failure>> {
     if let [PlStmt::JavaScript { function, body }] = block.body.as_slice() {
         return Ok(fire_javascript(trigger, function, body, event, fields, new, old));
@@ -2367,8 +2377,10 @@ async fn fire_one(
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
     let around = policy_paths::enter_body(state);
-    let fired = trigger_whole::apart(fire_body(database, state, trigger, block, event, fields, new, old));
+    let named = transition_tables::Naming::of(state, tables);
+    let fired = trigger_whole::apart(fire_body(database, &mut *named.state, trigger, block, event, fields, new, old));
     let ran = FUNCTION_DEPTH.scope((depth.0, depth.1 + 1), Box::pin(fired)).await;
+    drop(named);
     policy_paths::leave_body(state, around);
     policy_paths::leave_definer(state, before);
     ran
@@ -2590,6 +2602,7 @@ async fn applies(
     if event == Event::Update
         && !trigger.update_columns.is_empty()
         && !trigger.update_columns.iter().any(|c| assigned.iter().any(|a| a.eq_ignore_ascii_case(c)))
+        && !trigger_whole::merge_sets(&trigger.table, &trigger.update_columns)
     {
         return Ok(Ok(false));
     }
@@ -3203,7 +3216,8 @@ async fn fire_write(
     // an audit trigger FOR EACH STATEMENT refused every DELETE. So is one
     // with no trigger of its own, come here for the triggers its foreign
     // keys' actions fire: an `INSERT` for those its `ON CONFLICT … DO UPDATE`
-    // sets off. An `ON CONFLICT` that no row trigger sees is the engine's.
+    // sets off. An `ON CONFLICT` that no row trigger sees is the engine's. Rows
+    // that a trigger reads by a name are kept as each is written.
     //
     // A part of a `WITH` that meets another in this table is written a row at
     // a time, whatever its triggers: which rows the other wrote is asked of
@@ -3212,6 +3226,7 @@ async fn fire_write(
     let apart = began.is_some() || (events.last().is_some_and(|(e, _)| *e != Event::Insert) && fired.shares(table));
     let as_it_stands = rls_check.is_none()
         && !apart
+        && all.iter().all(|(t, _)| !t.has_tables())
         && match event {
             Event::Insert => {
                 all.is_empty()
@@ -3480,7 +3495,10 @@ async fn fire_write(
         .collect();
     let after_fields = std::sync::Arc::new(if after_rows.is_empty() { Vec::new() } else { fields.to_vec() });
     // The actions of one row's keys wait for its triggers' turn.
-    let hold_all = (!after_rows.is_empty() && work.len() + proposed.left() > 1) || fired.holds();
+    let hold_all = (!after_rows.is_empty() && (work.len() + proposed.left() > 1 || fired.is_made_of_writes())) || fired.holds();
+    // Where the rows are kept that triggers read by a name, for each event.
+    let changed: Vec<(Event, Option<transition_tables::SharedRows>)> =
+        events.iter().map(|(event, _)| (*event, fired.changed(table, *event, all))).collect();
     // The rows an upsert has written, which it may not write again.
     // (Taken: a statement of a trigger's function is no piece of this one.)
     let mut pieces_upserted = state.pieces_upserted.take();
@@ -3829,6 +3847,12 @@ async fn fire_write(
                 Event::Delete => (None, Some(after.clone())),
                 _ => (Some(after.clone()), old.clone()),
             };
+            let changed = changed.iter().find(|(of, _)| *of == event).and_then(|(_, rows)| rows.as_ref());
+            if let Some(changed) = changed
+                && let Err(e) = changed.lock().add(database, after_old.as_ref(), after_new.as_ref())
+            {
+                return Ok(Err(e));
+            }
             let mut firing = Vec::new();
             for trigger in after_rows.iter().filter(|t| t.0.events.contains(&event)) {
                 match Box::pin(applies(database, state, &trigger.0, event, &assigned, fields, after_new.as_ref(), after_old.as_ref())).await? {
@@ -3838,7 +3862,7 @@ async fn fire_write(
                 }
             }
             if !firing.is_empty() {
-                if let Err(e) = fired.row(database, firing, event, &after_fields, after_new.as_ref(), after_old.as_ref()) {
+                if let Err(e) = fired.row(database, firing, event, &after_fields, after_new.as_ref(), after_old.as_ref(), changed) {
                     return Ok(Err(e));
                 }
             }
@@ -4138,7 +4162,7 @@ async fn fire_before(
             Err(e) => return Ok(Err(e)),
         }
         let input = if event == Event::Delete { None } else { new.clone() };
-        match fresh(Box::pin(fire_one(database, state, trigger, block, event, fields, input, old.cloned()))).await? {
+        match fresh(Box::pin(fire_one(database, state, trigger, block, event, fields, input, old.cloned(), Vec::new()))).await? {
             Ok(Some(row)) => {
                 if event != Event::Delete {
                     new = Some(row);
@@ -5357,6 +5381,29 @@ tokio::task_local! {
     static COPIED: std::cell::RefCell<Option<Tuples>>;
 }
 
+/// Gives `trigger` the names of its `REFERENCING` clause, or says why it takes
+/// none there.
+async fn names_rows_of(
+    database: &Arc<Database>,
+    trigger: &mut TriggerDef,
+    referencing: &[triggers::Referencing],
+    tx: Option<TxId>,
+) -> Result<(), triggers::Refusal> {
+    if referencing.iter().all(|named| named.table) {
+        if !database.has_table(&trigger.table) {
+            let message = format!("\"{}\" is a view (DETAIL: Triggers on views cannot have transition tables.)", trigger.table);
+            return Err(("42809", message));
+        }
+        if trigger.row_level {
+            let parent = crate::core::rql::declared_partitions::parent_of(database, &trigger.table, tx).await.map_err(|e| ("XX000", e))?;
+            if parent.is_some() {
+                return Err(("0A000", "ROW triggers with transition tables are not supported on partitions".to_string()));
+            }
+        }
+    }
+    trigger.take_tables(referencing)
+}
+
 /// `CREATE TRIGGER` and `DROP TRIGGER`.
 pub(super) async fn handle_trigger_statement<S>(
     database: &Arc<Database>,
@@ -5374,12 +5421,17 @@ where
     let read_only = state.transaction.as_ref().map(|t| t.read_only).unwrap_or(state.default_read_only);
     let tx = state.current_tx();
     match statement {
-        TriggerStatement::Create { mut trigger, or_replace } => {
+        TriggerStatement::Create { mut trigger, or_replace, referencing } => {
             if read_only {
                 return fail_statement(state, stream, "25006", &read_only_message("CREATE TRIGGER")).await;
             }
             if let Some((code, message)) = view_instead::unfit(database, &trigger, tx).await {
                 return fail_statement(state, stream, code, &message).await;
+            }
+            if !referencing.is_empty() {
+                if let Err((code, message)) = Box::pin(names_rows_of(database, &mut trigger, &referencing, tx)).await {
+                    return fail_statement(state, stream, code, &message).await;
+                }
             }
             let routine = crate::core::rql::functions::load(database, Some(&trigger.function), tx)
                 .await

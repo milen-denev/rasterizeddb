@@ -920,6 +920,19 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             if let Some(e) = owner_refusal(database, state, &name).await {
                 return Ok(Err(e));
             }
+            if crate::core::rql::triggers::may_have_triggers(database, &name).await {
+                let all = step!(crate::core::rql::triggers::load(database, Some(&name), state.current_tx()).await.map_err(engine));
+                if let Some(trigger) = all.iter().find(|t| t.row_level && t.has_tables()) {
+                    return Ok(Err(refuse(
+                        "0A000",
+                        format!(
+                            "trigger \"{}\" prevents table \"{name}\" from becoming a partition \
+                             (DETAIL: ROW triggers with transition tables are not supported on partitions.)",
+                            trigger.name
+                        ),
+                    )));
+                }
+            }
             // No row goes in between the count of its rows and the bound.
             if database.has_table(&name) {
                 step!(lock_parent(database, &name, TableMode::AccessExclusive).await);

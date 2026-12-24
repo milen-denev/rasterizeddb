@@ -18,7 +18,8 @@
 //!    primary key for an `UPDATE` or `DELETE`, so the target's triggers fire
 //!    as for any write. What its values read by a query is worked out before
 //!    the first of them (`Run::compute`). `RETURNING` reports each written row,
-//!    `merge_action()` as its action.
+//!    `merge_action()` as its action. The target's statement triggers fire once
+//!    around all of them (`trigger_exec::OverClauses`).
 //!
 //! Row-level security holds each of these statements as it holds a client's
 //! own. A target row the role may read and not write fails the `MERGE`, as in
@@ -724,7 +725,7 @@ where
     }
     let mut out = Vec::<u8>::new();
     let result = match Box::pin(with_of(database, state, &merge, &defs)).await? {
-        Ok(with) => Box::pin(merge_rows(database, state, &mut out, &merge, &with, &schema, into, result_formats, omit_description)).await?,
+        Ok(with) => Box::pin(merge_with_triggers(database, state, &mut out, &merge, &with, &schema, into, result_formats, omit_description)).await?,
         Err(e) => Err(e),
     };
     let result = result.map(|count| (out, Some(format!("MERGE {count}"))));
@@ -1435,6 +1436,59 @@ async fn source_columns(
         names.iter().enumerate().filter(|(at, _)| written.contains(&format!("\u{1}{at}\u{1}"))).map(|(_, name)| quote_ident(name)).collect();
     // (None named: any right to a column will do.)
     Ok(Ok(if named.is_empty() { "1".to_string() } else { named.join(", ") }))
+}
+
+/// [`merge_rows`], with the triggers that fire once for all the rows.
+#[allow(clippy::too_many_arguments)]
+async fn merge_with_triggers(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    out: &mut Vec<u8>,
+    merge: &Merge,
+    with: &With,
+    schema: &crate::core::row::schema::TableSchema,
+    into: MergeInto,
+    result_formats: &[i16],
+    omit_description: bool,
+) -> io::Result<Result<u64, Failure>> {
+    let mut set: Vec<String> = Vec::new();
+    for clause in &merge.clauses {
+        let Action::Update(assigned) = &clause.action else { continue };
+        for (column, _) in assigned {
+            // `(a, b) = (…)` sets each of them.
+            for name in column.trim().trim_start_matches('(').trim_end_matches(')').split(',') {
+                let name = name.trim().trim_matches('"').to_string();
+                if !set.contains(&name) {
+                    set.push(name);
+                }
+            }
+        }
+    }
+    let triggers = database.has_table(crate::core::rql::triggers::TRIGGER_TABLE);
+    let mut table = state.temp_tables.iter().find(|t| t.name == merge.target).map_or_else(|| merge.target.clone(), |t| t.real.clone());
+    if triggers && into == MergeInto::View
+        && let Ok(Some(view)) = crate::core::rql::views::lookup(database, &merge.target, state.current_tx()).await
+    {
+        (table, set) = match Box::pin(view_writes::table_under(database, &view, &set, state.current_tx())).await {
+            Ok(under) => under,
+            Err((code, message)) => return Ok(Err((code.to_string(), message))),
+        };
+    }
+    let events = verbs_of(merge).into_iter().map(|verb| {
+        let set = if verb == crate::core::rql::view_targets::Verb::Update { set.clone() } else { Vec::new() };
+        (view_writes::event_of(verb), set)
+    });
+    let events = if triggers { events.collect() } else { Vec::new() };
+    let fired = match Box::pin(super::trigger_exec::OverClauses::begin(database, state, table, events)).await? {
+        Ok(fired) => fired,
+        Err(e) => return Ok(Err(e)),
+    };
+    let rows = Box::pin(merge_rows(database, &mut *state, out, merge, with, schema, into, result_formats, omit_description));
+    let count = match fired.within(rows).await? {
+        Ok(count) => count,
+        Err(e) => return Ok(Err(e)),
+    };
+    Ok(fired.end(database, state).await?.map(|()| count))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -705,8 +705,18 @@ pub(crate) fn trigger_definition(t: &TriggerDef, pretty: bool, qualified: bool) 
             }
         })
         .collect();
+    // As PostgreSQL writes them, the old rows first.
+    let mut referencing = String::new();
+    for (which, name) in [("OLD", &t.old_table), ("NEW", &t.new_table)] {
+        if let Some(name) = name {
+            referencing.push_str(&format!(" {which} TABLE AS {}", quote_ident(name)));
+        }
+    }
+    if !referencing.is_empty() {
+        referencing.insert_str(0, " REFERENCING");
+    }
     format!(
-        "CREATE TRIGGER {} {} {} ON {}{} FOR EACH {}{} {}",
+        "CREATE TRIGGER {} {} {} ON {}{}{referencing} FOR EACH {}{} {}",
         quote_ident(&t.name),
         timing_word(t),
         events.join(" OR "),

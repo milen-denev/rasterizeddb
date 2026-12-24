@@ -1221,7 +1221,8 @@ The embedded library's own statement interface runs a `WITH` the same way.
 A foreign key's action (`CASCADE`, `SET NULL`, `SET DEFAULT`) fires the
 triggers of the table it writes. A table's statement-level triggers fire once
 for a client's statement, whatever number of rows, keys and `WITH` parts reach
-it: `BEFORE` when the first does, `AFTER` at the end. As in PostgreSQL a
+it: `BEFORE` when the first does, `AFTER` at the end. A `MERGE` fires those of
+each event its clauses may do, whether or not a row takes one. As in PostgreSQL a
 statement's actions and its `AFTER` triggers wait in one queue until its rows
 are written, and what an action writes joins the end of it: a chain of actions
 may be of any length, and a cycle ends where its rows do. A child's row that a
@@ -1788,7 +1789,16 @@ statement triggers fire once, and the `AFTER … FOR EACH ROW` triggers fire whe
 all rows are stored. The rows that wait for their `AFTER` triggers do so in a
 file too. Two kinds of target are still written 500 rows at a time, each a
 statement to the triggers: a partitioned table, and a view with an `INSTEAD OF`
-trigger. Transition tables (`REFERENCING`) are refused (`0A000`).
+trigger.
+
+An `AFTER` trigger may name the rows of its statement: `REFERENCING OLD TABLE AS o NEW TABLE AS n`, for one
+event, without a column list, on a table. The body and what it runs by
+`EXECUTE` read them as tables, with the columns and types of the trigger's; a
+function the body calls does not, as in PostgreSQL. They are kept from the
+write to the triggers (past 1 MiB in a file), are made into a relation when
+the first of these triggers fires, and count as the statement's memory then. A
+partition may have such a trigger `FOR EACH STATEMENT`, not `FOR EACH ROW`, and
+a table with one of these cannot be attached as a partition.
 
 ## Authentication and encrypted transport
 

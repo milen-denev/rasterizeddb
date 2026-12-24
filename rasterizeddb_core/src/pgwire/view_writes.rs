@@ -629,6 +629,27 @@ pub(super) async fn merges(database: &Arc<Database>, view: &ViewDef, verbs: &[Ve
     }
 }
 
+/// The table that a write through `view` writes, and its names of the columns
+/// `set` of the view.
+pub(super) async fn table_under(
+    database: &Arc<Database>,
+    view: &ViewDef,
+    set: &[String],
+    tx: Option<TxId>,
+) -> Result<(String, Vec<String>), Refusal> {
+    let (mut under, mut set) = (view.name.clone(), set.to_vec());
+    for _ in 0..DEEPEST {
+        let Some(view) = views::lookup(database, &under, tx).await.map_err(|e| ("XX000", e))? else { break };
+        let Ok((target, _)) = target(database, &view, None, tx).await? else { break };
+        set = set
+            .iter()
+            .filter_map(|c| target.outputs.iter().find(|o| o.name.eq_ignore_ascii_case(c)).and_then(|o| o.column()).map(str::to_string))
+            .collect();
+        under = target.relation;
+    }
+    Ok((under, set))
+}
+
 /// Whether a trigger of the table under the view `name` left a row as it is
 /// that a `MERGE` was to write: the row is not counted then. A policy of the
 /// table that does not let it be written makes an error of it.
