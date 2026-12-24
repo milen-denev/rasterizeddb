@@ -9737,11 +9737,10 @@ where
     };
     // `WHERE CURRENT OF c` with no cursor open was read as a column `c`.
     let no_cursor = matches!(sqlstate, "42703" | "42601")
-        .then(|| cursors::current_of(&state.error_text))
-        .flatten()
-        .map(|name| format!("cursor \"{name}\" does not exist"));
+        .then(|| cursors::no_cursor(state, &state.error_text))
+        .flatten();
     let (sqlstate, message) = match &no_cursor {
-        Some(message) => ("34000", message.as_str()),
+        Some((code, message)) => (*code, message.as_str()),
         None => (sqlstate, message),
     };
     if let RowColumns::Written(read) = state.row_columns

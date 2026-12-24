@@ -359,7 +359,7 @@ pub(super) fn query_of(stmt: &str) -> &str {
 }
 
 /// The cursor an `UPDATE` or `DELETE … WHERE CURRENT OF` names.
-pub(super) fn current_of(stmt: &str) -> Option<String> {
+fn current_of(stmt: &str) -> Option<String> {
     use crate::core::rql::join::find_keyword;
     let text = after_leading_comments(stmt);
     if !(starts_with_keyword(text, "UPDATE") || starts_with_keyword(text, "DELETE") || starts_with_keyword(text, "WITH")) {
@@ -370,6 +370,18 @@ pub(super) fn current_of(stmt: &str) -> Option<String> {
         return None;
     }
     rest.name().ok()
+}
+
+/// What is said of a write `WHERE CURRENT OF` that was read as one of a column
+/// `current`: that no cursor has the name, or that the condition has more to
+/// it. `None` where a cursor has it: the error is another.
+pub(super) fn no_cursor(state: &SessionState, stmt: &str) -> Option<Refusal> {
+    let name = match current_row::place(stmt) {
+        Some(Err(message)) => return Some(("42601", message)),
+        Some(Ok(place)) => place.cursor,
+        None => current_of(stmt)?,
+    };
+    (!state.cursors.open.contains_key(&name)).then(|| ("34000", format!("cursor \"{name}\" does not exist")))
 }
 
 // ------------------------------------------------------------ where it goes
