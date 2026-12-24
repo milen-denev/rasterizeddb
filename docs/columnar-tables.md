@@ -232,14 +232,16 @@ and opens the rest of the directory. Run `VACUUM FULL` on the table before going
 into the row groups.
 
 A `REPEATABLE READ` or `SERIALIZABLE` transaction whose snapshot is older than an `ADD COLUMN`,
-`ALTER COLUMN … TYPE`, `SET NOT NULL` or `DROP NOT NULL` gets `40001` when it reads the table afterwards, if another transaction made the change. Run the
-transaction again.
+`ALTER COLUMN … TYPE`, `SET NOT NULL` or `DROP NOT NULL` gets `40001` when it reads the table afterwards, if
+another transaction made the change. Run the transaction again.
 
 Such a transaction can change the table itself, also when another session wrote rows after its snapshot. The
 change is made to those rows too. After a clause that computes nothing for each row (`ADD COLUMN`, with a
 constant `DEFAULT` or none, `SET NOT NULL`, `DROP NOT NULL`) the transaction goes on reading the rows of its
 snapshot. After one that writes every row again (`TYPE`, a generated column, a `DEFAULT` that differs from row
-to row) it reads all rows that are committed. Both are as in PostgreSQL.
+to row) it reads all rows that are committed. Both are as in PostgreSQL. `SET NOT NULL` and `ADD PRIMARY KEY`
+get `40001` when a row of the snapshot holds a NULL in the column and another session has deleted or changed
+that row since. Run the transaction again.
 
 Do not add a column whose name begins with two underscores to a column-only table that has rows: a
 statement that reads it, `SELECT *` among them, is refused (`0A000`). Name such a column in
