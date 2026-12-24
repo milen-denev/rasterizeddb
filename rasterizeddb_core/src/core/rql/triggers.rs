@@ -1605,9 +1605,20 @@ fn raise(item: &str) -> Result<PlStmt, Refusal> {
 /// names rows outside it too, one of them perhaps hidden by a policy, and a
 /// NULL in a key names none. Nor does the hidden column of a key on an
 /// expression, which no row read here holds.
+///
+/// None of a column-only table's, whose rows are locked by all their values.
 pub(crate) fn key_columns(schema: &crate::core::row::schema::TableSchema) -> Option<Vec<String>> {
+    if schema.special.is_column_only() {
+        return None;
+    }
+    naming_columns(schema)
+}
+
+/// [`key_columns`], of a column-only table too: for a condition that names
+/// rows by them and takes no lock by them.
+pub(crate) fn naming_columns(schema: &crate::core::row::schema::TableSchema) -> Option<Vec<String>> {
     let columns: Vec<String> =
-        crate::core::row::identifying_key::identifying_key(schema)?.fields.into_iter().map(|f| f.name).collect();
+        crate::core::row::identifying_key::declared_key(schema)?.fields.into_iter().map(|f| f.name).collect();
     let primary = crate::core::rql::unique_key::primary_key_of(schema).is_some_and(|key| {
         key.columns.len() == columns.len() && key.columns.iter().zip(&columns).all(|(a, b)| a.eq_ignore_ascii_case(b))
     });

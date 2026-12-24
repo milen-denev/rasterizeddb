@@ -113,6 +113,13 @@ impl Template {
         Some(out)
     }
 
+    /// Whether a query in it calls something it reads `name`, as SQL writes
+    /// the name.
+    pub(crate) fn calls_something(&self, name: &str) -> bool {
+        let name = name.trim_matches('"').to_lowercase();
+        self.labels.iter().any(|label| *label == name)
+    }
+
     /// A name that none of its queries gives to what it reads.
     pub(crate) fn free_label(&self) -> String {
         free("view_row", &self.labels.iter().cloned().collect())
@@ -1272,6 +1279,14 @@ mod tests {
         assert_eq!(condition.written(Some("x")), before.replace("FROM s", "FROM (SELECT * FROM s) AS s"));
         assert!(!condition.read_back("VALUES (1)"));
         assert!(read("SELECT id FROM t WHERE a > 1", &["id"]).unwrap().condition.unwrap().probe().is_none());
+    }
+
+    #[test]
+    fn a_name_its_queries_use_is_told() {
+        let target = read("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM s m WHERE m.id = t.id)", &["id"]).unwrap();
+        let condition = target.condition.unwrap();
+        assert_eq!(condition.written(Some("x")), "EXISTS (SELECT 1 FROM s m WHERE m.id = x.\"id\")");
+        assert!(condition.calls_something("m") && condition.calls_something("\"M\"") && !condition.calls_something("x"));
     }
 
     #[test]

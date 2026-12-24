@@ -672,11 +672,34 @@ fn aliased_rows(ctx: &Context, r: &crate::core::rql::lock_set::RelationRef, alia
     Ok(requalified(pred, &r.name, alias))
 }
 
+/// `pred`, the policies of the table `r` names, as a condition on the rows of
+/// a write under `qualifier` that is joined to other relations, whose columns
+/// the policy's own names could be too. The rows are named by their key; those
+/// of a table without one that names a row are held to the policy itself, its
+/// columns written by the qualifier.
+fn joined_rows(ctx: &Context, r: &crate::core::rql::lock_set::RelationRef, qualifier: &str, pred: &str) -> Result<String, Refusal> {
+    use crate::core::rql::{triggers::key_columns, view_targets::target_of, whole_rows::Column};
+    if !ctx.database.schema_view(&r.name).is_some_and(|view| key_columns(view.schema()).is_some()) {
+        let columns_of = |name: &str| -> Option<Vec<Column>> {
+            let view = ctx.database.schema_view(name)?;
+            Some(crate::core::rql::nullable::visible_fields(&view.schema().fields).iter().map(|f| Column::new(&f.name, false)).collect())
+        };
+        // Read as the condition of a view of the table is.
+        let query = format!("SELECT 1 AS x FROM {} WHERE {pred}", crate::core::rql::views::quote_ident(&r.name));
+        if let Some(condition) = target_of(&query, &["x".to_string()], &columns_of).ok().and_then(|target| target.condition)
+            && !condition.calls_something(qualifier)
+        {
+            return Ok(condition.written(Some(qualifier)));
+        }
+    }
+    key_in_policy(ctx, r, qualifier, pred)
+}
+
 /// The rows of the table `r` names that `pred` admits, by their key, as a
 /// condition on the relation `qualifier`.
 fn key_in_policy(ctx: &Context, r: &crate::core::rql::lock_set::RelationRef, qualifier: &str, pred: &str) -> Result<String, Refusal> {
     let view = ctx.database.schema_view(&r.name);
-    let key = view.as_ref().and_then(|view| crate::core::rql::triggers::key_columns(view.schema())).ok_or_else(|| {
+    let key = view.as_ref().and_then(|view| crate::core::rql::triggers::naming_columns(view.schema())).ok_or_else(|| {
         ("0A000", format!("table \"{}\" needs a primary key for this statement under row-level security", r.name))
     })?;
     let quote = crate::core::rql::views::quote_ident;
@@ -1832,11 +1855,12 @@ fn rewrite_within(
             pred = format!("{pred} AND {}", policy(seat, &governed, &r.name, "SELECT", false)?);
         }
         // Beside another relation the policy's own column names would be
-        // ambiguous: its rows are named by their key instead. Under an
-        // alias they are written by it.
+        // ambiguous: its rows are named by their key instead, or they are
+        // written by its qualifier ([`joined_rows`]). Under an alias they
+        // are written by it.
         let own = pred.clone();
         let pred = match &target {
-            Some(target) if target.joined.is_some() => key_in_policy(ctx, r, &target.qualifier, &pred)?,
+            Some(target) if target.joined.is_some() => joined_rows(ctx, r, &target.qualifier, &pred)?,
             Some(target) if r.aliased => aliased_rows(ctx, r, &target.qualifier, pred)?,
             _ => pred,
         };
@@ -1970,7 +1994,7 @@ fn grouped_whole(
     }
     let end = find_at_depth(toks, group..query.end, |i| ENDS.iter().any(|kw| is(i, kw))).unwrap_or(query.end);
     let view = ctx.database.schema_view(name)?;
-    let key = crate::core::rql::triggers::key_columns(view.schema())?;
+    let key = crate::core::rql::triggers::naming_columns(view.schema())?;
     let columns: Vec<String> = crate::core::rql::nullable::visible_fields(&view.schema().fields).iter().map(|f| f.name.clone()).collect();
     let label = label_of(toks, next, name);
     let word = |i: usize| match toks.get(i) {
