@@ -306,6 +306,8 @@ async fn a_committed_drop_waits_for_the_table_to_open() {
     let tx = db.transactions.begin();
     db.transactions.mark_wrote(tx);
     db.transactions.commit(tx);
+    // Into the log, as COMMIT puts it there before the drop runs.
+    db.transactions.flush_deferred().unwrap();
     close(&[&dir], db);
     // As `block_ddl::encode` writes it.
     let body = format!("{tx}\ndropcommit\tfar\t{incarnation:032x}");
