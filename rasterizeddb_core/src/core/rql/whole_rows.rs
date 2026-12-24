@@ -2481,6 +2481,14 @@ fn stands_alone(b: &[u8], at: usize, end: usize) -> bool {
     let name = &b[at + quotes..(end - quotes).max(at + quotes)];
     let Some(&first) = name.first() else { return false };
     let part = |c: Option<&u8>| c.is_some_and(|c| is_identifier_byte(*c) || *c >= 0x80);
+    // `SELECT t r FROM …`: the word after the name is the item's own name.
+    let ends_an_item = |end: usize| {
+        let next = end + b[end..].iter().take_while(|c| c.is_ascii_whitespace()).count();
+        match b.get(next) {
+            None | Some(b',' | b')' | b';') => true,
+            Some(_) => b[next..name_end(b, next)].eq_ignore_ascii_case(b"from"),
+        }
+    };
     memchr::memchr2_iter(first.to_ascii_lowercase(), first.to_ascii_uppercase(), b).any(|k| {
         if k == at + quotes
             || !b.get(k..k + name.len()).is_some_and(|w| w.eq_ignore_ascii_case(name))
@@ -2503,8 +2511,8 @@ fn stands_alone(b: &[u8], at: usize, end: usize) -> bool {
             // `t.*`, a call's argument.
             Some(b'.') => b.get(after + 1) == Some(&b'*') && matches!(before.checked_sub(1).map(|p| b[p]), Some(b'(')),
             Some(_) => {
-                let word = &b[after..name_end(b, after)];
-                AFTER.iter().any(|w| w.eq_ignore_ascii_case(word))
+                let end = name_end(b, after);
+                AFTER.iter().any(|w| w.eq_ignore_ascii_case(&b[after..end])) || (end > after && ends_an_item(end))
             }
         };
         follows
@@ -3037,6 +3045,10 @@ mod tests {
                 let row = "__rdb_record('id', x.id, 'name', x.name)";
                 format!("SELECT {} AS \"name\" FROM (SELECT {row} r FROM a x) q", field("r", 2))
             }),
+            ("WITH w AS (SELECT 1, a \"r\" FROM a) SELECT (w.r).id FROM w", {
+                format!("WITH w AS (SELECT 1, {A} \"r\" FROM a) SELECT {} AS \"id\" FROM w", field("w.r", 1))
+            }),
+            ("DELETE FROM a RETURNING a r", format!("DELETE FROM a RETURNING {A} r")),
         ] {
             check(sql, &expected);
         }

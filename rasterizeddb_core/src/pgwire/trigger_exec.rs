@@ -2387,7 +2387,10 @@ async fn called_for_no_row(
                 Some((_, none)) => *none,
                 None => {
                     // (What the question fails with, the statement will.)
-                    let none = query_as_caller(database, state, &asked, &[]).await?.is_ok_and(|rows| rows.rows.is_empty());
+                    // Under a snapshot of its own: the statement's is taken once
+                    // the functions have written.
+                    let answer = Box::pin(query_as_caller(database, state, &asked, &[]));
+                    let none = crate::core::rql::statement_snapshot::apart(answer).await?.is_ok_and(|rows| rows.rows.is_empty());
                     answered.push((asked, none));
                     none
                 }

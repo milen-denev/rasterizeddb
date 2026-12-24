@@ -56,7 +56,7 @@ pub(crate) fn asks_the_session(expression: &str) -> bool {
     const CALLS: &[&str] = &[
         "current_database", "current_setting", "pg_backend_pid", "txid_current", "pg_current_xact_id", "inet_client_addr", "inet_client_port",
     ];
-    if !["current_", "user", "backend_pid", "inet_client_"].iter().any(|part| contains(expression, part.as_bytes())) {
+    if !["current_", "user", "backend_pid", "inet_client_", "txid_current"].iter().any(|part| contains(expression, part.as_bytes())) {
         return false;
     }
     // (`user` is a column's name in a query, as `session_values` reads it.)

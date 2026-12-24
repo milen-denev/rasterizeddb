@@ -330,7 +330,7 @@ fn constant_text(argument: &str) -> Option<String> {
 /// session's own names (`current_user`, `session_user`, `current_database()`).
 /// `None` for anything else, such as an oid column of a catalogue query.
 fn name_argument(argument: &str, session: &Session) -> Option<String> {
-    let a = argument.split("::").next().unwrap_or(argument).trim();
+    let a = uncast(argument);
     match a.to_ascii_lowercase().as_str() {
         "current_user" | "current_role" | "user" => return Some(session.user.to_string()),
         "session_user" => return Some(session.session_user.to_string()),
@@ -340,7 +340,58 @@ fn name_argument(argument: &str, session: &Session) -> Option<String> {
         }
         _ => {}
     }
-    constant_text(a)
+    // One constant, not `'a' || 'b'`.
+    if !a.starts_with('\'') || crate::core::sql_scan::string_literal_end(a.as_bytes(), 0, false) != a.len() {
+        return None;
+    }
+    a.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')).map(|x| x.replace("''", "'"))
+}
+
+/// `argument` without the parentheses and the casts around it: a function's
+/// body has its arguments as `CAST(('t') AS text)`.
+fn uncast(argument: &str) -> &str {
+    use crate::core::rql::column_default::peel_enclosing_parens;
+    let mut a = peel_enclosing_parens(argument);
+    loop {
+        // (Types alone follow a cast of the whole: not `'a'::text || b`.)
+        let of_type = |b: u8| is_identifier_byte(b) || b.is_ascii_whitespace() || b".:\"(),[]".contains(&b);
+        let cast = a.split_once("::").filter(|(_, ty)| ty.bytes().all(of_type)).map(|(x, _)| x);
+        let inner = text_cast(a).or(cast).map_or(a, peel_enclosing_parens);
+        if inner.len() == a.len() {
+            return a;
+        }
+        a = inner;
+    }
+}
+
+/// What is cast in `CAST(x AS text)`, `None` for any other expression.
+fn text_cast(a: &str) -> Option<&str> {
+    if !crate::core::sql_scan::starts_with_keyword(a, "CAST") {
+        return None;
+    }
+    let open = a.len() - a["CAST".len()..].trim_start().len();
+    if !a[open..].starts_with('(') || matching_close(a, open)? + 1 != a.len() {
+        return None;
+    }
+    let inner = &a[open + 1..a.len() - 1];
+    let at = find_keyword(inner, "AS", 0)?;
+    is_text_type(&inner[at + "AS".len()..]).then(|| inner[..at].trim())
+}
+
+fn is_text_type(ty: &str) -> bool {
+    ["text", "varchar", "character varying", "name"].iter().any(|t| ty.trim().eq_ignore_ascii_case(t))
+}
+
+/// Whether an expression gives a relation's name and not its oid: one cast to
+/// text, one put together (`schemaname || '.' || tablename`), or a column
+/// called so (`relname`, `tablename`).
+fn gives_a_name(expression: &str) -> bool {
+    let e = crate::core::rql::column_default::peel_enclosing_parens(expression);
+    let last = e.rsplit('.').next().unwrap_or(e).trim_matches('"');
+    text_cast(e).is_some()
+        || e.rsplit_once("::").is_some_and(|(_, ty)| is_text_type(ty))
+        || crate::core::sql_scan::split_top_level(e, b'|').len() > 1
+        || (last.bytes().all(is_identifier_byte) && last.to_ascii_lowercase().ends_with("name"))
 }
 
 /// `SELECT WITH GRANT OPTION` as the privilege, and whether the option to
@@ -473,13 +524,22 @@ fn answer_of(function: &str, args: &str, session: &Session) -> Option<String> {
                 return answer(true);
             }
             // Every owned relation the role holds one of the privileges on,
-            // by the oid the catalogue gives its name.
-            let mut oids: Vec<i64> = acl
+            // by its name or by the oid the catalogue gives that.
+            let held = acl
                 .iter()
                 .filter(|r| r.privilege == "OWNER" && !r.relation.starts_with('@'))
-                .filter(|r| wanted.iter().any(|w| holds(&r.relation, w)))
-                .map(|r| crate::core::rql::catalog_model::oid_of(&r.relation))
-                .collect();
+                .filter(|r| wanted.iter().any(|w| holds(&r.relation, w)));
+            if gives_a_name(expression) {
+                let mut names: Vec<String> =
+                    held.flat_map(|r| [literal(&r.relation), literal(&format!("public.{}", r.relation))]).collect();
+                names.sort();
+                names.dedup();
+                return match names.is_empty() {
+                    true => answer(false),
+                    false => Some(format!("(({expression}) IN ({}))", names.join(", "))),
+                };
+            }
+            let mut oids: Vec<i64> = held.map(|r| crate::core::rql::catalog_model::oid_of(&r.relation)).collect();
             oids.sort_unstable();
             oids.dedup();
             if oids.is_empty() {
@@ -1868,6 +1928,45 @@ mod tests {
         assert!(!sees("alice", false, "login") && !sees("team", false, "alice"));
         assert!(sees("eve", false, "login") && sees("root", true, "login"));
         assert!(names_sessions("SHOW SESSIONS") && names_sessions("select * from PG_STAT_ACTIVITY"));
+    }
+
+    /// An argument out of a function's body is under a cast; a name is asked
+    /// for among names, an oid among oids.
+    #[test]
+    fn a_relation_is_asked_for_by_name_or_by_oid() {
+        use crate::core::rql::privileges::AclRow;
+        let row = |grantee: &str, privilege: &str| AclRow {
+            relation: "cu".into(),
+            grantee: grantee.into(),
+            privilege: privilege.into(),
+            grantor: String::new(),
+            grantable: false,
+        };
+        let acl = [row("root", "OWNER"), row("alice", "SELECT")];
+        let session = Session {
+            user: "alice",
+            session_user: "alice",
+            superuser: false,
+            acl: Some(&acl),
+            database: "shop",
+            backend_pid: 42,
+            xact: 7,
+            setting: &|_| None,
+            cursors: &|| Vec::new(),
+        };
+        let asked = |args: &str| privilege_answer("has_table_privilege", args, &session);
+        for named in ["'cu'", "('cu')", "'cu'::text", "CAST(('cu') AS text)", "cast('cu'::name as varchar)", "'cu'::regclass"] {
+            assert_eq!(asked(&format!("{named}, 'SELECT'")).as_deref(), Some("TRUE"), "{named}");
+            assert_eq!(asked(&format!("{named}, CAST(('INSERT') AS text)")).as_deref(), Some("FALSE"), "{named}");
+        }
+        let put_together = ["'c' || 'u'", "CAST(('c' || 'u') AS text)", "'public.'::text || relname", "s.nspname || '.' || c.relname"];
+        for name in ["CAST((x) AS text)", "x::text", "c.relname", "\"tablename\""].into_iter().chain(put_together) {
+            assert_eq!(asked(&format!("{name}, 'SELECT'")), Some(format!("(({name}) IN ('cu', 'public.cu'))")));
+        }
+        let oid = crate::core::rql::catalog_model::oid_of("cu");
+        for by_oid in ["c.oid", "CAST(x AS oid)", "x::text::oid"] {
+            assert_eq!(asked(&format!("{by_oid}, 'SELECT'")), Some(format!("(({by_oid}) IN ({oid}))")));
+        }
     }
 
     fn run(sql: &str) -> Result<Option<String>, (&'static str, String)> {

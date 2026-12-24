@@ -1573,7 +1573,7 @@ fn distinct_apart(list: &str) -> (String, &str) {
 /// operand, as the `SELECT` it means; one row where a condition or an item of
 /// a select list stands (`WHERE (VALUES (true))`), as that row. `None` where
 /// there is none.
-fn values_operands(sql: &str) -> Option<String> {
+pub(crate) fn values_operands(sql: &str) -> Option<String> {
     if !contains_ignore_ascii_case(sql, b"values") {
         return None;
     }
@@ -3107,9 +3107,6 @@ fn quantifiers_apart(sql: &str) -> Option<String> {
 pub fn statement_shorthands(sql: &str) -> Cow<'_, str> {
     let mut text = Cow::Borrowed(sql);
     if let Some(t) = quantifiers_apart(&text) {
-        text = Cow::Owned(t);
-    }
-    if let Some(t) = values_operands(&text) {
         text = Cow::Owned(t);
     }
     // Before the casts go: the constant is read as the array's type.

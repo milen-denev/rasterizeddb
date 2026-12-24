@@ -1244,8 +1244,11 @@ mod tests {
 
     #[test]
     fn an_expression_that_cannot_be_understood_is_refused() {
-        let e = evaluate("some_function(a, b)", &DbType::I32, NO_DB).unwrap_err();
+        let e = evaluate("some_function(1, 2)", &DbType::I32, NO_DB).unwrap_err();
         assert!(e.contains("not supported"), "{}", e);
+        // PostgreSQL reads the arguments before it looks for the function.
+        let e = evaluate("some_function(a, b)", &DbType::I32, NO_DB).unwrap_err();
+        assert_eq!(e, "0A000: cannot use column reference in DEFAULT expression");
     }
 
     #[test]

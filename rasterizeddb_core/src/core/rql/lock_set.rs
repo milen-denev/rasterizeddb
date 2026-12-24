@@ -1699,7 +1699,7 @@ mod tests {
     }
 
     /// Each as PostgreSQL 18 asks UPDATE for it (a `WITH` item's name is told
-    /// too, which is no table's).
+    /// too, which is no table's), in the order they are written.
     #[test]
     fn whose_rows_a_locking_clause_locks() {
         for (sql, locked) in [
@@ -1723,7 +1723,7 @@ mod tests {
             ("select id from b where id in ((select id from a) for update)", &["a"]),
             ("select id from b where id in (((select id from a))) for update", &["b"]),
             ("select * from (((select id from a)) order by id for update) q", &["a"]),
-            ("select id from ((select id from b) q cross join a) for update", &["a", "b"]),
+            ("select id from ((select id from b) q cross join a) for update", &["b", "a"]),
             ("create table c as (select id from a) for update", &["a"]),
             ("with q as materialized (select id from b) select a.id from a, q for update", &["a", "q"]),
             ("with q as (select id from b) select a.id from a, q for update of a", &["a"]),

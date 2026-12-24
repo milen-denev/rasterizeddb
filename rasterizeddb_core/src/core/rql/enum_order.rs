@@ -922,12 +922,6 @@ impl<'a> Pass<'a> {
                         }
                     }
                     for (a, b) in first.list.iter_mut().zip(&branch.list) {
-                        if self.checks
-                            && placed
-                            && let Some(message) = wire_types::arrays_of_two_kinds(self.text(operators[n - 1]), a.ty, b.ty)
-                        {
-                            return Err(Stop::Refused(refusal("42846", message)));
-                        }
                         a.ty = self.either(a.ty, b.ty);
                     }
                 }

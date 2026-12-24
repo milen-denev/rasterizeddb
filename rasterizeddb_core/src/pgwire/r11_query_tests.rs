@@ -336,7 +336,7 @@ async fn queries_whose_columns_are_not_written_out() {
         "MERGE INTO mt USING (VALUES (1, 5)) s(k, v) ON mt.id = s.k WHEN MATCHED THEN UPDATE SET (a, b) = (VALUES (s.v, 5))",
         "MERGE INTO mt USING (VALUES (1, 5)) s(k, v) ON mt.id = s.k WHEN MATCHED THEN UPDATE SET a = (VALUES (s.v + 1))",
         "UPDATE mt SET (a, b) = (VALUES (id, 7)) WHERE id = 2",
-        "UPDATE mt SET a = (VALUES (id + 3)) WHERE id = 2",
+        "UPDATE mt SET a = (VALUES (id + 3)) WHERE id = 2 AND b = (VALUES (id + 5))",
     ] {
         ok(&db, &mut s, sql).await;
     }
