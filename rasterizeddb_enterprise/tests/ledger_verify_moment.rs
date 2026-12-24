@@ -4,7 +4,7 @@
 //! name of a dropped one. And it said `OK` of a versioned ledger table whose
 //! history an `ALTER TABLE … ADD COLUMN` had dropped.
 
-use rasterizeddb_embedded::{Builder, Client, Embedded, Options};
+use rasterizeddb_embedded::{Builder, Client, Embedded, Options, SimpleSession};
 
 async fn lines(c: &Client, sql: &str) -> Vec<String> {
     let rows = c.query(sql, &[]).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -15,6 +15,11 @@ async fn run(c: &Client, sql: &str) {
     c.execute(sql, &[]).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
 }
 
+/// On a connection of its own, where a transaction may be opened by its text.
+async fn say(s: &SimpleSession, sql: &str) {
+    s.query(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
 /// `VERIFY LEDGER` finds nothing: neither tampering nor versions gone.
 async fn intact(c: &Client, when: &str) {
     let said = lines(c, "VERIFY LEDGER").await;
@@ -23,7 +28,9 @@ async fn intact(c: &Client, when: &str) {
 }
 
 async fn open(data: &std::path::Path) -> Embedded {
-    rasterizeddb_enterprise::install_always().unwrap();
+    // Once for a process, which runs every test here.
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| rasterizeddb_enterprise::install_always().unwrap());
     Builder::open(data).worker_threads(4).password("admin", "adminpw").start().await.unwrap()
 }
 
@@ -39,25 +46,25 @@ async fn beside_writers_and_an_open_transaction() {
     run(&admin, "CREATE LEDGER TABLE m (id BIGINT NOT NULL, v TEXT) VERSIONED NO DELETE UNTIL 0 SECONDS AFTER INSERT").await;
     run(&admin, "INSERT INTO m (id, v) VALUES (0, 'first')").await;
     // One that runs across every check.
-    let open_one = db.connect().await.unwrap();
+    let open_one = db.connect().await.unwrap().simple_session().await.unwrap();
     for sql in ["BEGIN", "INSERT INTO m (id, v) VALUES (-1, 'open')", "UPDATE m SET v = 'later' WHERE id = 0"] {
-        run(&open_one, sql).await;
+        say(&open_one, sql).await;
     }
     let mut writers = Vec::new();
     for w in 1..4i64 {
-        let c = db.connect().await.unwrap();
+        let c = db.connect().await.unwrap().simple_session().await.unwrap();
         writers.push(tokio::spawn(async move {
             for n in 0..150 {
                 let id = w * 1000 + n;
-                run(&c, "BEGIN").await;
-                run(&c, &format!("INSERT INTO m (id, v) VALUES ({id}, 'a')")).await;
-                run(&c, "SAVEPOINT s").await;
-                run(&c, &format!("UPDATE m SET v = 'b' WHERE id = {id}")).await;
-                run(&c, if n % 2 == 0 { "RELEASE SAVEPOINT s" } else { "ROLLBACK TO SAVEPOINT s" }).await;
+                say(&c, "BEGIN").await;
+                say(&c, &format!("INSERT INTO m (id, v) VALUES ({id}, 'a')")).await;
+                say(&c, "SAVEPOINT s").await;
+                say(&c, &format!("UPDATE m SET v = 'b' WHERE id = {id}")).await;
+                say(&c, if n % 2 == 0 { "RELEASE SAVEPOINT s" } else { "ROLLBACK TO SAVEPOINT s" }).await;
                 if n % 3 == 2 {
-                    run(&c, &format!("DELETE FROM m WHERE id = {}", id - 1)).await;
+                    say(&c, &format!("DELETE FROM m WHERE id = {}", id - 1)).await;
                 }
-                run(&c, if n % 7 == 6 { "ROLLBACK" } else { "COMMIT" }).await;
+                say(&c, if n % 7 == 6 { "ROLLBACK" } else { "COMMIT" }).await;
             }
         }));
     }
@@ -67,7 +74,7 @@ async fn beside_writers_and_an_open_transaction() {
     for w in writers {
         w.await.unwrap();
     }
-    run(&open_one, "COMMIT").await;
+    say(&open_one, "COMMIT").await;
     intact(&admin, "once they are done").await;
     drop((admin, open_one));
     db.shutdown().await.unwrap();
@@ -111,9 +118,11 @@ async fn a_column_added_keeps_the_history() {
     run(&admin, "CREATE LEDGER TABLE h (id BIGINT NOT NULL, v TEXT) VERSIONED NO DELETE UNTIL 0 SECONDS AFTER INSERT").await;
     run(&admin, "INSERT INTO h (id, v) VALUES (1, 'one'), (2, 'gone')").await;
     run(&admin, "UPDATE h SET v = 'two' WHERE id = 1").await;
-    run(&admin, "BEGIN").await;
-    run(&admin, "UPDATE h SET v = 'never' WHERE id = 1").await;
-    run(&admin, "ROLLBACK").await;
+    let block = admin.simple_session().await.unwrap();
+    for sql in ["BEGIN", "UPDATE h SET v = 'never' WHERE id = 1", "ROLLBACK"] {
+        say(&block, sql).await;
+    }
+    drop(block);
     run(&admin, "DELETE FROM h WHERE id = 2").await;
     intact(&admin, "before").await;
     run(&admin, "ALTER TABLE h ADD COLUMN extra TEXT").await;
