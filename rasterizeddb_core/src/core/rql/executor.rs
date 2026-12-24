@@ -17022,13 +17022,26 @@ fn inserted_null(field: &crate::core::row::schema::SchemaField, schema: &crate::
 /// `NOT NULL` column, its defaults among it. Nothing where it cannot be made.
 #[cold]
 fn note_inserted_null(message: &str, table: &str, schema: &crate::core::row::schema::TableSchema, assignments: &[(String, String)], database: u64) {
-    use crate::core::rql::{lexer_ir, nullable};
+    note_inserted_nulls(message, table, schema, assignments, None, database);
+}
+
+/// [`note_inserted_null`], where the default of `defaulted` came to NULL.
+#[cold]
+fn note_inserted_nulls(
+    message: &str,
+    table: &str,
+    schema: &crate::core::row::schema::TableSchema,
+    assignments: &[(String, String)],
+    defaulted: Option<&str>,
+    database: u64,
+) {
+    use crate::core::rql::{generated, lexer_ir, nullable, replicated_values};
     let given = |name: &str| assignments.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str());
     let nulls: Vec<&str> = schema
         .fields
         .iter()
         .filter(|f| !f.is_deleted && !nullable::is_hidden(&f.name) && nullable::flag_field(&f.name, &schema.fields).is_none())
-        .filter(|f| inserted_null(f, schema, given(&f.name)))
+        .filter(|f| defaulted.is_some_and(|d| d.eq_ignore_ascii_case(&f.name)) || inserted_null(f, schema, given(&f.name)))
         .map(|f| f.name.as_str())
         .collect();
     let (columns, values): (Vec<&str>, Vec<&str>) = assignments
@@ -17036,7 +17049,18 @@ fn note_inserted_null(message: &str, table: &str, schema: &crate::core::row::sch
         .filter(|(name, _)| !nulls.iter().any(|null| null.eq_ignore_ascii_case(name)))
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .unzip();
-    let row = lexer_ir::insert_row_parts(&columns, &values, &[], &schema.fields, &schema.defaults, &schema.type_modifiers, database);
+    // The defaults were evaluated once already: one that would answer anew, or
+    // move its sequence again, is not asked for the DETAIL.
+    let defaults: Vec<crate::core::rql::column_default::ColumnDefault> = match defaulted {
+        None => schema.defaults.to_vec(),
+        Some(_) => {
+            if schema.defaults.iter().any(|d| replicated_values::calls_volatile(&d.expression) || generated::moves_a_sequence(&d.expression)) {
+                return;
+            }
+            schema.defaults.iter().filter(|d| !nulls.iter().any(|null| null.eq_ignore_ascii_case(&d.column))).cloned().collect()
+        }
+    };
+    let row = lexer_ir::insert_row_parts(&columns, &values, &[], &schema.fields, &defaults, &schema.type_modifiers, database);
     // The statement's error is `message`, whatever this one says.
     let _ = lexer_ir::take_refusal();
     if let Some(row) = row {
@@ -17044,8 +17068,8 @@ fn note_inserted_null(message: &str, table: &str, schema: &crate::core::row::sch
     }
 }
 
-/// Keeps the first row an `UPDATE` whose `assignments` are constants was
-/// refused for with `message`, a NULL in a `NOT NULL` column.
+/// Keeps the first row an `UPDATE` was refused for with `message`, a NULL in a
+/// `NOT NULL` column. Nothing where an assigned value may not be asked twice.
 #[cold]
 async fn note_updated_null(
     message: &str,
@@ -17058,10 +17082,26 @@ async fn note_updated_null(
 ) {
     use crate::core::db_type::DbType;
     use crate::core::rql::{failing_row, lexer_ir, nullable, views::quote_ident};
-    if schema.generated.iter().any(|g| !g.is_deleted) {
-        return;
-    }
     let fields = nullable::visible_fields(&schema.fields);
+    let generated = |field: &crate::core::row::schema::SchemaField| {
+        crate::core::rql::generated::expression_for(&field.name, &schema.generated).map(str::to_string)
+    };
+    // `value` as `field` stores it.
+    let cast = |value: &str, field: &crate::core::row::schema::SchemaField| match (&field.db_type, field.scale) {
+        (DbType::DECIMAL, Some(scale)) => format!("CAST(CAST(({value}) AS NUMERIC(38, {scale})) AS text)"),
+        (DbType::DECIMAL, None) => format!("CAST(CAST(({value}) AS NUMERIC) AS text)"),
+        _ => format!("CAST(({value}) AS {})", crate::core::rql::functions::column_type_name(field, schema)),
+    };
+    let cell_text = |field: &crate::core::row::schema::SchemaField, cell: &crate::core::row::row::Column| -> Option<Option<String>> {
+        if cell.column_type == DbType::NULL {
+            return Some(None);
+        }
+        if field.db_type == DbType::DECIMAL {
+            return Some(Some(String::from_utf8_lossy(cell.data.into_slice()).into_owned()));
+        }
+        failing_row::text_of(field, cell.data.into_slice()).map(Some)
+    };
+    let mut computed: Vec<Option<String>> = vec![None; fields.len()];
     let mut assigned: Vec<Option<Option<String>>> = Vec::with_capacity(fields.len());
     for field in &fields {
         let value = assignments.iter().find(|(name, _)| name.eq_ignore_ascii_case(&field.name)).map(|(_, value)| value.as_str());
@@ -17076,13 +17116,22 @@ async fn note_updated_null(
                     None => return,
                 }
             }
+            Some(value) if crate::core::sql_scan::find_keyword(value, "SELECT", 0).is_none() && !crate::core::sql_scan::may_answer_anew(value) => {
+                computed[assigned.len()] = Some(cast(value, field));
+                None
+            }
             Some(_) => return,
         });
     }
     // (A number by its text, which has the column's own scale.)
     let list: Vec<String> = fields
         .iter()
-        .map(|f| if f.db_type == DbType::DECIMAL { format!("CAST({} AS text)", quote_ident(&f.name)) } else { quote_ident(&f.name) })
+        .zip(&computed)
+        .map(|(f, computed)| match computed {
+            Some(value) => value.clone(),
+            None if f.db_type == DbType::DECIMAL => format!("CAST({} AS text)", quote_ident(&f.name)),
+            None => quote_ident(&f.name),
+        })
         .collect();
     let mut sql = format!("SELECT {} FROM {}", list.join(", "), quote_ident(table));
     if !condition.trim().is_empty() {
@@ -17092,17 +17141,36 @@ async fn note_updated_null(
     let Ok(rows) = run_subquery(&sql, database, tx).await else { return };
     let Some(row) = rows.first().filter(|row| row.columns.len() == fields.len()) else { return };
     let mut columns = Vec::with_capacity(fields.len());
-    for ((field, assigned), cell) in fields.iter().zip(assigned).zip(row.columns.iter()) {
-        let value = match assigned {
-            Some(value) => value,
-            None if cell.column_type == DbType::NULL => None,
-            None if field.db_type == DbType::DECIMAL => Some(String::from_utf8_lossy(cell.data.into_slice()).into_owned()),
-            None => match failing_row::text_of(field, cell.data.into_slice()) {
-                Some(text) => Some(text),
-                None => return,
-            },
-        };
+    for (((field, assigned), computed), cell) in fields.iter().zip(assigned).zip(&computed).zip(row.columns.iter()) {
+        // (A computed value that is not of the column's type is not shown.)
+        if computed.is_some() && field.db_type != DbType::DECIMAL && cell.column_type != DbType::NULL && cell.column_type != field.db_type {
+            return;
+        }
+        let Some(value) = assigned.or_else(|| cell_text(field, cell)) else { return };
         columns.push((field.name.clone(), value));
+    }
+    // A generated column is computed from the row that was to be.
+    let made: Vec<(usize, String)> =
+        fields.iter().enumerate().filter_map(|(at, field)| Some((at, cast(&generated(field)?, field)))).collect();
+    if !made.is_empty() {
+        let given: Vec<String> = fields
+            .iter()
+            .zip(&columns)
+            .filter(|(field, _)| generated(field).is_none())
+            .map(|(field, (_, value))| {
+                let value = value.as_ref().map_or_else(|| "NULL".to_string(), |v| format!("'{}'", v.replace('\'', "''")));
+                let ty = crate::core::rql::functions::column_type_name(field, schema);
+                format!("CAST({value} AS {ty}) AS {}", quote_ident(&field.name))
+            })
+            .collect();
+        let list: Vec<&str> = made.iter().map(|(_, value)| value.as_str()).collect();
+        let sql = format!("SELECT {} FROM (SELECT {}) AS {}", list.join(", "), given.join(", "), quote_ident(table));
+        let Ok(rows) = run_subquery(&sql, database, tx).await else { return };
+        let Some(row) = rows.first().filter(|row| row.columns.len() == made.len()) else { return };
+        for ((at, _), cell) in made.iter().zip(row.columns.iter()) {
+            let Some(value) = cell_text(&fields[*at], cell) else { return };
+            columns[*at].1 = value;
+        }
     }
     failing_row::note_texts(message, table, columns);
 }
@@ -34365,7 +34433,9 @@ async fn insert_row_resolved(
                 && let Some(column) = reason.strip_suffix(" violates not-null constraint")
                 && !column.contains("\" of relation \"")
             {
+                let named = column["null value in column \"".len()..].trim_end_matches('"').to_string();
                 reason = format!("{column} of relation \"{table_name}\" violates not-null constraint");
+                note_inserted_nulls(&reason, table_name, schema, insert_assignments, Some(&named), database.id);
             }
             let mut result = vec![3u8];
             result.extend_from_slice(reason.as_bytes());

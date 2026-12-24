@@ -201,3 +201,53 @@ async fn an_alias_may_be_a_name_in_the_policy_of_a_table_without_a_key() {
     act_as(&mut s, None);
     assert_eq!(column(&db, &mut s, "SELECT id FROM nk").await, ["3"]);
 }
+
+/// The fields `kinds` of the error that `sql` is refused with, `-` for one it
+/// has not.
+async fn told(db: &Arc<Database>, s: &mut Session, sql: &str, kinds: &str) -> String {
+    let error = match super::feature_round_tests::q(db, s, sql).await {
+        Ok(rows) => panic!("{sql}: {rows:?}"),
+        Err(error) => error,
+    };
+    let field = |kind: char| error.split('\0').find_map(|f| f.strip_prefix(kind)).unwrap_or("-").to_string();
+    kinds.chars().map(field).collect::<Vec<_>>().join("|")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_row_of_a_null_is_told_with_its_computed_values() {
+    let (db, mut s) = with_roles().await;
+    all(
+        &db,
+        &mut s,
+        &[
+            "CREATE TABLE n1 (id INT PRIMARY KEY, a INT NOT NULL, b TEXT, c INT, d NUMERIC(6,2))",
+            "INSERT INTO n1 VALUES (1, 1, 'q', 5, 1.5)",
+            "CREATE TABLE n2 (id INT PRIMARY KEY, a INT NOT NULL, g INT GENERATED ALWAYS AS (id * 2) STORED)",
+            "INSERT INTO n2 VALUES (1, 1)",
+            "CREATE TABLE n3 (id INT, a INT NOT NULL DEFAULT nullif(1, 1), b TEXT DEFAULT 'd')",
+            "CREATE TABLE n5 (id INT PRIMARY KEY, a INT NOT NULL)",
+            "INSERT INTO n5 VALUES (1, 1)",
+            "CREATE TABLE n6 (id INT, k INT, a INT NOT NULL) PARTITION BY LIST (k)",
+            "CREATE TABLE n61 PARTITION OF n6 FOR VALUES IN (1)",
+            "INSERT INTO n6 VALUES (1, 1, 3)",
+            "GRANT SELECT (id), UPDATE (a, b) ON n1 TO ra",
+        ],
+    )
+    .await;
+    for (sql, detail) in [
+        ("UPDATE n1 SET a = NULL, b = b || 'z'", "(1, null, qz, 5, 1.50)"),
+        ("UPDATE n1 SET c = c + 1, a = NULL, d = d + 1.005 WHERE id = 1", "(1, null, q, 6, 2.51)"),
+        ("UPDATE n1 SET a = NULL, b = 'it''s'", "(1, null, it's, 5, 1.50)"),
+        ("UPDATE n2 SET a = NULL", "(1, null, 2)"),
+        ("UPDATE n2 SET a = NULL, id = id + 1", "(2, null, 4)"),
+        ("INSERT INTO n3 (id, b) VALUES (1, 'x')", "(1, null, x)"),
+        ("INSERT INTO n3 DEFAULT VALUES", "(null, null, d)"),
+        ("INSERT INTO n5 VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET a = NULL, id = n5.id + 0", "(1, null)"),
+        ("UPDATE n6 SET a = NULL, id = id + 1", "(2, 1, null)"),
+    ] {
+        assert_eq!(told(&db, &mut s, sql, "CD").await, format!("23502|Failing row contains {detail}."), "{sql}");
+    }
+    act_as(&mut s, Some("ra"));
+    let detail = told(&db, &mut s, "UPDATE n1 SET a = NULL, b = 'k' WHERE id = 1", "CD").await;
+    assert_eq!(detail, "23502|Failing row contains (id, a, b) = (1, null, k).");
+}
