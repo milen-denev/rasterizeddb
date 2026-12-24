@@ -51,6 +51,7 @@ use crate::core::storage_providers::traits::StorageIO;
 use crate::core::torn_tail::{sidecar_name, SidecarWrites};
 
 pub mod rewrite;
+pub(crate) mod scan;
 pub mod stored;
 
 pub use rewrite::reclaim_soon;
@@ -769,6 +770,8 @@ pub async fn view<S: StorageIO>(
     };
     let tail = slots.saturating_sub(frozen);
     let most = if columnar { LOOSE_MOST } else { ROWS_MOST };
+    #[cfg(test)]
+    let most = scan::for_tests::loose_most(&table.schema.name).unwrap_or(most);
     // (A column-only table's slots are mostly those of rows moved out of
     // them: the rows this snapshot sees are counted below.)
     let only = table.schema.special.is_column_only();
@@ -809,14 +812,10 @@ pub async fn view<S: StorageIO>(
         let n = (slots - at).min(16 << 10);
         seen.extend(pointers(table, at, n as usize).await?.into_iter().filter(|p| visibility.visible(p.deleted, p.xmin, p.xmax)));
         at += n;
-    }
-    if only && seen.len() as u64 > most {
-        // No other executor reads it.
-        return Err(io::Error::other(format!(
-            "{} rows of column-only table \"{}\" wait in its row files, more than a query reads; they are being moved into its row groups",
-            seen.len(),
-            table.schema.name
-        )));
+        // The row executor's, which scans them where they are ([`scan`]).
+        if only && seen.len() as u64 > most {
+            return Ok(None);
+        }
     }
     let mut loose = Vec::new();
     let io_rows = table.io_rows()?.clone();
@@ -1739,39 +1738,14 @@ impl RowShape {
     }
 }
 
-/// Brings rows of column-only `table`'s row groups into its row files, as
-/// `tx`: those `written` (the condition of an `UPDATE` or a `DELETE`, and the
-/// alias the table goes by in it) is true for, of the groups `visibility`
-/// (the statement's snapshot) sees; every row for `None`. How many.
-///
-/// They are deleted from the groups and written as rows by one transaction,
-/// so a snapshot sees each row once, whoever looks. What the statement does
-/// to them after that, it does as to rows of a row table: they are the
-/// transaction's own by then. Another transaction that wants one of them
-/// waits for this one to end.
-///
-/// A condition the columnar engine does not compute is asked of each row the
-/// way the row executor asks it ([`rows_matching`], by `by_row`). One that
-/// may answer anew each time it is asked (`random()`) is not, for the row
-/// files are asked it again: it brings every row, for a table of as many
-/// rows as the row executor is given copies of (`exec::fallback`), and is
-/// refused for a larger one.
-///
-/// A change stream is not told: no row has changed yet.
-pub async fn take_out(
-    table: &Arc<Table<crate::core::storage_providers::backend::DbStorageProvider>>,
-    written: Option<(&str, Option<&str>)>,
-    by_row: Option<ByRow<'_>>,
-    visibility: &Visibility,
-    tx: u64,
-) -> io::Result<u64> {
-    let mut taken = mark_out(table, written, by_row, visibility, tx).await?;
-    taken.write(&**table, tx, u64::MAX).await
-}
-
 /// Rows that are deleted from the row groups they are in ([`mark_out`]) and
 /// are still to be written as rows of the row files, by the same transaction.
 pub struct Taken {
+    /// Whether a condition that may answer anew each time it is asked
+    /// ([`answers_anew`]) has chosen these rows. The caller asks such a one of
+    /// the rows of the row files before any of these is written there, and
+    /// takes each of these as it is.
+    pub chosen: bool,
     hits: std::vec::IntoIter<super::exec::Hits>,
     shape: RowShape,
     /// Keeps the groups' bytes where they are.
@@ -1803,15 +1777,36 @@ impl Taken {
     }
 }
 
-/// The first half of [`take_out`]: the rows are found and deleted from their
-/// groups, and what is still to be written is given back. Every conflict with
-/// another transaction over a row of a group is met here.
+/// Brings rows of column-only `table`'s row groups into its row files, as
+/// `tx`: those `written` (the condition of an `UPDATE` or a `DELETE`, and the
+/// alias the table goes by in it) is true for, of the groups `visibility`
+/// (the statement's snapshot) sees; every row for `None`.
+///
+/// They are deleted from the groups and written as rows by one transaction,
+/// so a snapshot sees each row once, whoever looks. What the statement does
+/// to them after that, it does as to rows of a row table: they are the
+/// transaction's own by then. Another transaction that wants one of them
+/// waits for this one to end.
+///
+/// A condition the columnar engine does not compute is asked of each row the
+/// way the row executor asks it ([`rows_matching`], by `by_row`). One that
+/// cannot be asked so brings every row, for a table of up to
+/// [`BROUGHT_MOST`], and is refused for a larger one.
+///
+/// With `named` they are the rows those keys name instead, and none when a key
+/// has no row here nor in the row files ([`waiting_named`], asked before).
+///
+/// Here the rows are found and deleted from their groups, and what is still
+/// to be written is given back ([`Taken::write`]). Every conflict with
+/// another transaction over a row of a group is met here. A change stream is
+/// not told: no row has changed yet.
 pub async fn mark_out(
     table: &Arc<Table<crate::core::storage_providers::backend::DbStorageProvider>>,
     written: Option<(&str, Option<&str>)>,
     by_row: Option<ByRow<'_>>,
     visibility: &Visibility,
     tx: u64,
+    named: Option<&mut Named>,
 ) -> io::Result<Taken> {
     if !table.schema.special.is_column_only() {
         return Err(io::Error::other(format!("{} is not a column-only table", table.schema.name)));
@@ -1833,12 +1828,14 @@ pub async fn mark_out(
         state.load(&**table).await?;
         refuse_moved(&**table, &mut state, visibility)?;
     }
-    let hits = match written {
-        None => every_row(seen(&**table, visibility).await?),
-        Some((condition, alias)) => match super::exec::matching_rows(table.clone(), condition, alias, visibility).await {
+    let mut chosen = written.is_some_and(|(condition, _)| answers_anew(condition));
+    let hits = match (written, named) {
+        (_, Some(named)) => rows_named(&**table, named, visibility).await?,
+        (None, None) => every_row(seen(&**table, visibility).await?),
+        (Some((condition, alias)), None) => match super::exec::matching_rows(table.clone(), condition, alias, visibility).await {
             Ok(hits) => hits,
             Err(e) if e.starts_with("0A000") => {
-                let asked = match by_row.filter(|_| !answers_anew(condition)) {
+                let asked = match by_row {
                     Some(by_row) => rows_matching(&**table, by_row, visibility).await?,
                     None => None,
                 };
@@ -1847,9 +1844,10 @@ pub async fn mark_out(
                     None => {
                         let all = every_row(seen(&**table, visibility).await?);
                         let rows: u64 = all.iter().map(|(_, hit, _)| hit.iter().filter(|h| **h).count() as u64).sum();
-                        if rows > super::exec::fallback::most_rows() {
+                        if rows > BROUGHT_MOST || super::exec::fallback::most_rows() == 0 {
                             return Err(io::Error::new(io::ErrorKind::Unsupported, e));
                         }
+                        chosen = false;
                         all
                     }
                 }
@@ -1872,8 +1870,174 @@ pub async fn mark_out(
         #[cfg(not(feature = "logical_replication"))]
         work.await?;
     }
-    Ok(Taken { hits: hits.into_iter(), shape: RowShape::of(&table.schema.fields), _segment: segment })
+    Ok(Taken { chosen, hits: hits.into_iter(), shape: RowShape::of(&table.schema.fields), _segment: segment })
 }
+
+/// Rows to find by the values they hold in some columns, each of which
+/// compares as it is stored (`identifying_key::compares_as_stored`): one look
+/// at every row finds them all, however many they are.
+pub(crate) struct Named {
+    fields: Vec<SchemaField>,
+    scales: Vec<u32>,
+    /// Whether a row of each key was found.
+    keys: HashMap<Vec<u8>, bool>,
+    found: usize,
+}
+
+impl Named {
+    /// By the columns `fields`, whose NUMERIC cells in the table have the
+    /// places `scales`.
+    pub(crate) fn by(fields: Vec<SchemaField>, scales: Vec<u32>) -> Named {
+        Named { fields, scales, keys: HashMap::new(), found: 0 }
+    }
+
+    /// Names the rows with the values `cells`, whose NUMERIC cells have the
+    /// places `scales`; how many bytes that takes, 0 for a key it has.
+    pub(crate) fn add(&mut self, cells: &[&crate::core::row::row::Column], scales: &[u32]) -> u64 {
+        let mut key = Vec::new();
+        for ((field, scale), cell) in self.fields.iter().zip(scales).zip(cells) {
+            let null = cell.column_type == DbType::NULL;
+            Self::put(&mut key, field, *scale, (!null).then(|| cell.data.into_slice()));
+        }
+        let bytes = key.len() as u64 + 64;
+        if self.keys.insert(key, false).is_some() { 0 } else { bytes }
+    }
+
+    /// Whether some keys have no row yet.
+    pub(crate) fn missing(&self) -> bool {
+        self.found < self.keys.len()
+    }
+
+    /// One value of a key, framed: a NULL is none of any type, a NUMERIC is
+    /// the same however many places it is written with, and a `character(n)`
+    /// has no blanks behind it.
+    fn put(out: &mut Vec<u8>, field: &SchemaField, scale: u32, cell: Option<&[u8]>) {
+        use crate::core::rql::type_modifier::TextTypmod;
+        let Some(mut bytes) = cell else { return out.extend_from_slice(&u32::MAX.to_le_bytes()) };
+        let written;
+        if field.db_type == DbType::DECIMAL {
+            written = match crate::core::value_codec::split_decimal_cell(bytes) {
+                Some((mut v, own)) => {
+                    let mut scale = own.unwrap_or(scale);
+                    while scale > 0 && v % 10 == 0 {
+                        (v, scale) = (v / 10, scale - 1);
+                    }
+                    let mut value = v.to_le_bytes().to_vec();
+                    value.push(scale as u8);
+                    value
+                }
+                None => crate::core::rql::wide_numeric::canonical_wide_cell(bytes).unwrap_or_else(|| bytes.to_vec()),
+            };
+            bytes = &written;
+        } else if matches!(field.text_typmod(), Some(TextTypmod::Bpchar(_))) {
+            bytes = bytes.trim_ascii_end();
+        }
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(bytes);
+    }
+
+    /// Whether the row whose key is in `key` is one of them.
+    fn holds(&mut self, key: &[u8]) -> bool {
+        let Some(was) = self.keys.get_mut(key) else { return false };
+        if !std::mem::replace(was, true) {
+            self.found += 1;
+        }
+        true
+    }
+}
+
+/// The rows of column-only `table`'s row groups, as `visibility` sees them,
+/// that `named` names.
+async fn rows_named<S: StorageIO>(table: &Table<S>, named: &mut Named, visibility: &Visibility) -> io::Result<Vec<super::exec::Hits>> {
+    let mut shape = RowShape::of(&table.schema.fields);
+    shape.all.retain(|(f, _)| named.fields.iter().any(|k| k.write_order == f.write_order));
+    // Where each of its columns is among a group's.
+    let mut places = Vec::with_capacity(named.fields.len());
+    for f in &named.fields {
+        let at = shape.live.iter().position(|(l, _)| l.write_order == f.write_order);
+        places.push(at.ok_or_else(|| io::Error::other(format!("{}: no row group has column {}", table.schema.name, f.name)))?);
+    }
+    let mut found = Vec::new();
+    let (mut key, mut cell) = (Vec::new(), Vec::new());
+    for (g, gone) in seen(table, visibility).await? {
+        let bytes = read_group(&table.io_schema, &g).await?;
+        let columns = shape.columns(&bytes, &g)?;
+        drop(bytes);
+        let mut hit = vec![false; g.rows as usize];
+        for (i, hit) in hit.iter_mut().enumerate() {
+            if i % ASKED_AT_ONCE == 0 {
+                crate::core::cancel::step().await.map_err(|e| io::Error::other(e.as_str()))?;
+            }
+            if gone.as_ref().is_some_and(|bits| marks::bit(bits, i)) {
+                continue;
+            }
+            key.clear();
+            for ((f, scale), at) in named.fields.iter().zip(&named.scales).zip(&places) {
+                cell.clear();
+                let held = columns[*at].as_ref().is_some_and(|c| chunk_cell(shape.live[*at].1, c, i, &mut cell));
+                Named::put(&mut key, f, *scale, held.then_some(cell.as_slice()));
+            }
+            *hit = named.holds(&key);
+        }
+        if hit.contains(&true) {
+            found.push((g, hit, gone));
+        }
+    }
+    // One is in the way of all: the rows are read again before any is taken.
+    if named.missing() {
+        found.clear();
+    }
+    Ok(found)
+}
+
+/// The rows of column-only `table`'s row files, as `visibility` sees them,
+/// that `named` names: each version's row id and the transaction that wrote
+/// it, which stay its own wherever a compaction puts it.
+pub(crate) async fn waiting_named<S: StorageIO>(
+    table: &Table<S>,
+    named: &mut Named,
+    visibility: &Visibility,
+) -> io::Result<std::collections::HashSet<(u64, u64)>> {
+    let _gate = table.compaction_gate.read().await;
+    let _reading = table.reading()?;
+    let id = |f: &SchemaField| crate::core::row::row::schema_id_of(f.write_order);
+    let fields = &table.schema.fields;
+    let flags: Vec<Option<SchemaField>> =
+        named.fields.iter().map(|f| crate::core::rql::nullable::flag_field(&f.name, fields).cloned()).collect();
+    let read: Vec<SchemaField> = named.fields.iter().cloned().chain(flags.iter().flatten().cloned()).collect();
+    let fetch = crate::core::rql::join::fetch_for(&read, fields);
+    let io_rows = table.io_rows()?.clone();
+    let slots = table.io_pointers()?.get_len().await / ROW_POINTER_RECORD_LEN as u64;
+    let mut found = std::collections::HashSet::new();
+    let mut key = Vec::new();
+    let mut at = 0;
+    while at < slots {
+        crate::core::cancel::step().await.map_err(|e| io::Error::other(e.as_str()))?;
+        let n = (slots - at).min(ASKED_AT_ONCE as u64);
+        for p in pointers(table, at, n as usize).await? {
+            if !visibility.visible(p.deleted, p.xmin, p.xmax) {
+                continue;
+            }
+            let row = p.fetch_row(io_rows.clone(), &fetch).await.map_err(io::Error::from)?;
+            let cell = |f: &SchemaField| row.columns.iter().find(|c| c.schema_id == id(f));
+            key.clear();
+            for ((f, scale), flag) in named.fields.iter().zip(&named.scales).zip(&flags) {
+                let null = flag.as_ref().and_then(&cell).is_some_and(|c| crate::core::rql::nullable::flag_is_set(c.data.into_slice()));
+                let held = cell(f).filter(|c| !null && c.column_type != DbType::NULL);
+                Named::put(&mut key, f, *scale, held.map(|c| c.data.into_slice()));
+            }
+            if named.holds(&key) {
+                found.insert((p.row_id(), p.xmin));
+            }
+        }
+        at += n;
+    }
+    Ok(found)
+}
+
+/// The most rows that are all brought out for a condition nobody can ask of
+/// a row group.
+const BROUGHT_MOST: u64 = 5_000_000;
 
 /// The rows an `UPDATE` brings out of the row groups and changes at a time:
 /// what it writes lies in the row files until [`gather`] has put it into
@@ -1888,8 +2052,8 @@ pub fn taken_at_once_for_tests() -> &'static std::sync::Mutex<HashMap<String, u6
 }
 
 /// How many rows an `UPDATE` of `table` where `condition` changes at a time.
-/// All for a condition that may answer otherwise the next time: a waiting row
-/// is asked it each time.
+/// All for a condition that may answer otherwise the next time and has not
+/// chosen its rows ([`Taken::chosen`]): a waiting row is asked it each time.
 pub fn taken_at_once<S: StorageIO>(table: &Table<S>, condition: Option<&str>) -> u64 {
     if condition.is_some_and(answers_anew) {
         return u64::MAX;

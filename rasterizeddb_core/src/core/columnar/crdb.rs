@@ -93,6 +93,73 @@ impl FileGroup {
         }
         (bytes, metas)
     }
+
+    /// About what its rows take written out one by one, a repeated value
+    /// every time it comes.
+    pub fn written_out(&self) -> Result<u64, String> {
+        let mut bytes = self.rows as u64 * self.chunks.len() as u64 * CELL;
+        for c in &self.chunks {
+            bytes += (c.bytes.len() as u64).max(chunk::repeated_bytes(&c.bytes)?).max(chunk::symbol_bytes(&c.bytes)?);
+        }
+        Ok(bytes)
+    }
+
+    /// The group as groups of `rows` rows each, the last of what is left. One
+    /// column is taken apart at a time, and of one that says each value once
+    /// the rows of one part.
+    pub fn cut(&self, rows: u32) -> Result<Vec<FileGroup>, String> {
+        let rows = rows.max(1);
+        let mut parts: Vec<FileGroup> = (0..self.rows)
+            .step_by(rows as usize)
+            .map(|from| FileGroup { rows: rows.min(self.rows - from), chunks: Vec::with_capacity(self.chunks.len()) })
+            .collect();
+        for c in &self.chunks {
+            let class = chunk::header(&c.bytes)?.class;
+            let coded = chunk::DictReader::open(&c.bytes, true)?;
+            let whole = if coded.is_none() { Some(chunk::decode(&c.bytes)?) } else { None };
+            let mut from = 0;
+            for part in &mut parts {
+                let n = part.rows as usize;
+                let column = match (&coded, &whole) {
+                    (Some((values, codes)), _) => {
+                        let mut column = chunk::ColumnBuilder::new(class, n);
+                        for (i, code) in codes.range(from, n)?.into_iter().enumerate() {
+                            let valid = codes.validity().is_none_or(|v| v.is_valid(from + i));
+                            column.push(valid.then(|| values.bytes(code as usize)))?;
+                        }
+                        column.finish()
+                    }
+                    (None, Some(whole)) => rows_of(whole, from, n),
+                    (None, None) => return Err("a column was not read".into()),
+                };
+                let made = chunk::encode(class, &column)?;
+                part.chunks.push(FileChunk { column: c.column, encoding: made.encoding, stats: made.stats, bytes: made.bytes });
+                from += n;
+            }
+        }
+        Ok(parts)
+    }
+}
+
+/// What a cell takes in a row beside its value, about.
+const CELL: u64 = 16;
+
+/// The rows `from..from + n` of `column`.
+fn rows_of(column: &chunk::Column, from: usize, n: usize) -> chunk::Column {
+    use chunk::Data;
+    let validity = column.validity.as_ref().map(|v| super::bits::Validity::from_bools((from..from + n).map(|i| v.is_valid(i))));
+    let data = match &column.data {
+        Data::Int(v) => Data::Int(v[from..from + n].to_vec()),
+        Data::Fixed { width, bytes } => {
+            let w = *width as usize;
+            Data::Fixed { width: *width, bytes: bytes[from * w..(from + n) * w].to_vec() }
+        }
+        Data::Var { offsets, bytes } => {
+            let (first, last) = (offsets[from], offsets[from + n]);
+            Data::Var { offsets: offsets[from..=from + n].iter().map(|o| o - first).collect(), bytes: bytes[first as usize..last as usize].to_vec() }
+        }
+    };
+    chunk::Column { rows: n, validity: validity.filter(|v| v.null_count() > 0), data }
 }
 
 fn put_str(b: &mut Vec<u8>, s: &str) -> Result<(), String> {
@@ -629,6 +696,52 @@ mod tests {
         }
         // The same rows twice give the same bytes: a file's hash names it.
         assert_eq!(file, written(&header, &groups));
+    }
+
+    /// A group cut into parts has its rows, in their order; what a repeated
+    /// value takes is counted for every row.
+    #[test]
+    fn a_group_is_cut_into_parts() {
+        let int = Class::Int { width: 4, signed: true, big_endian: false };
+        let columns: Vec<(Class, Vec<Option<Vec<u8>>>)> = vec![
+            (int, (0..1000).map(|i: i32| (i % 13 != 0).then(|| (i * i).to_le_bytes().to_vec())).collect()),
+            (int, vec![Some(vec![7, 0, 0, 0]); 1000]),
+            (Class::Var, (0..1000).map(|i| (i % 5 != 0).then(|| format!("one of a few {}", i % 3).into_bytes())).collect()),
+            (Class::Var, (0..1000).map(|i| Some(format!("{i} of its own {}", i * 7919).into_bytes())).collect()),
+            (Class::Var, vec![Some(vec![b'x'; 5000]); 1000]),
+            (Class::Fixed(16), (0..1000).map(|i| (i < 500).then(|| vec![(i % 4) as u8; 16])).collect()),
+            (Class::Fixed(16), vec![None; 1000]),
+        ];
+        let chunks = columns
+            .iter()
+            .enumerate()
+            .map(|(column, (class, cells))| {
+                let (encoding, stats, bytes) = chunk_of(*class, cells);
+                FileChunk { column: column as u16, encoding, stats, bytes }
+            })
+            .collect();
+        let group = FileGroup { rows: 1000, chunks };
+        let size = group.written_out().unwrap();
+        assert!((5_000_000..6_000_000).contains(&size), "{size}");
+        for rows in [1000, 999, 333, 64, 1] {
+            let parts = group.cut(rows).unwrap();
+            assert_eq!(parts.len(), 1000usize.div_ceil(rows as usize));
+            assert_eq!(parts.iter().map(|p| p.rows).sum::<u32>(), 1000);
+            for (at, (class, cells)) in columns.iter().enumerate() {
+                let mut read = Vec::new();
+                for part in &parts {
+                    let c = &part.chunks[at];
+                    assert_eq!(c.column as usize, at);
+                    let column = chunk::decode(&c.bytes).unwrap();
+                    assert_eq!((column.rows as u32, c.stats.nulls as usize), (part.rows, column.null_count()));
+                    for i in 0..column.rows {
+                        let mut cell = Vec::new();
+                        read.push(chunk::cell_bytes(*class, &column, i, &mut cell).then_some(cell));
+                    }
+                }
+                assert_eq!(&read, cells, "column {at}, {rows} rows a part");
+            }
+        }
     }
 
     #[test]

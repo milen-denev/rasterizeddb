@@ -1,16 +1,15 @@
 //! A statement the columnar engine does not run, over a column-only table:
-//! run by the row executor over a copy of the columns it reads.
+//! run by the row executor, which scans the table some rows of a row group at
+//! a time (`store::scan`).
 //!
-//! The row executor reads no column-only table. A statement the engine
-//! declines (a function it does not compute, a construct it does not plan)
-//! is given a WITH item named like each column-only table it reads,
-//! `WITH t AS (SELECT <columns it names> FROM t) <statement>`. The item's
-//! body is one the engine answers, and the row executor then runs the
-//! statement over the copy, with PostgreSQL's errors.
+//! A scan takes the named columns of each group out of their encoding again.
+//! A small table ([`most_rows`]) is copied first instead, for a statement
+//! that may scan it once for each row of another: the statement is given a
+//! WITH item named like it, `WITH t AS (SELECT <columns it names> FROM t)
+//! <statement>`, whose body is one the engine answers.
 //!
-//! A copy holds the table's rows, so a table of more rows than
-//! [`most_rows`] keeps the refusal (`RDB_COLUMN_ONLY_FALLBACK_ROWS`; `0`
-//! turns the fallback off).
+//! `RDB_COLUMN_ONLY_FALLBACK_ROWS=0` turns both off, and such a statement is
+//! refused.
 
 use crate::core::database::Database;
 use std::collections::HashSet;
@@ -31,11 +30,12 @@ static MOST: AtomicU64 = AtomicU64::new(u64::MAX);
 pub static NARROWED: AtomicU64 = AtomicU64::new(0);
 
 /// The most rows a table is copied with (`RDB_COLUMN_ONLY_FALLBACK_ROWS`,
-/// default five million).
+/// default two hundred thousand); 0 when the row executor is to read no
+/// column-only table.
 pub fn most_rows() -> u64 {
     match MOST.load(Ordering::Relaxed) {
         u64::MAX => {
-            let n = std::env::var("RDB_COLUMN_ONLY_FALLBACK_ROWS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(5_000_000);
+            let n = std::env::var("RDB_COLUMN_ONLY_FALLBACK_ROWS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(200_000);
             MOST.store(n, Ordering::Relaxed);
             n
         }
@@ -43,9 +43,26 @@ pub fn most_rows() -> u64 {
     }
 }
 
-/// Tables whose statements a test wants the engine itself to answer: no
-/// copy is made of them (a per-table [`set_most_rows`]`(0)`, so tests that
-/// run beside it keep theirs).
+/// Whether the row executor may scan column-only `table`.
+pub fn scans(table: &str) -> bool {
+    #[cfg(test)]
+    if refused_for_tests().lock().unwrap().contains(table) {
+        return false;
+    }
+    let _ = table;
+    most_rows() != 0
+}
+
+/// Tables a test wants scanned however few rows they have.
+#[cfg(test)]
+pub fn scanned_for_tests() -> &'static std::sync::Mutex<HashSet<String>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+    T.get_or_init(Default::default)
+}
+
+/// Tables whose statements a test wants the engine itself to answer: the row
+/// executor does not read them (a per-table [`set_most_rows`]`(0)`, so tests
+/// that run beside it keep theirs).
 #[cfg(test)]
 pub fn refused_for_tests() -> &'static std::sync::Mutex<HashSet<String>> {
     static T: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> = std::sync::OnceLock::new();
@@ -140,7 +157,7 @@ async fn partitions(database: &Arc<Database>, name: &str) -> Option<Vec<String>>
 
 /// Whether `name` is column-only, or a parent with a column-only partition
 /// (an analytics table's).
-async fn column_only(database: &Arc<Database>, name: &str) -> bool {
+pub(crate) async fn column_only(database: &Arc<Database>, name: &str) -> bool {
     let only = |n: &str| database.schema_view(n).is_some_and(|v| v.schema().special.is_column_only());
     only(name) || partitions(database, name).await.is_some_and(|p| p.iter().any(|p| only(p)))
 }
@@ -337,8 +354,9 @@ fn strip_prefix_refs(text: &str, prefix: &str) -> String {
 }
 
 /// `sql` with a copy of each column-only table it reads, for the row
-/// executor; `None` when it reads none, or one the fallback does not take
-/// (`Some(Err)`: a table of too many rows, with the reason).
+/// executor; `None` when it reads none, or the row executor is to scan the
+/// tables themselves ([`scans`]): one has too many rows to copy, or the
+/// statement is not one a copy can stand in. (`Some(Err)` is a test's.)
 pub async fn rewritten(database: &Arc<Database>, sql: &str, why: &str) -> Option<Result<String, String>> {
     // A query only: a statement that writes would write the copy.
     if !super::may_answer(sql) {
@@ -398,13 +416,15 @@ pub async fn rewritten(database: &Arc<Database>, sql: &str, why: &str) -> Option
         if defined.contains(t) {
             return None;
         }
-        let rows = rows_of(database, t).await?;
+        if !scans(t) {
+            return Some(Err(format!("{REFUSAL}: the columnar engine does not run it ({why})")));
+        }
+        if rows_of(database, t).await? > most {
+            return None;
+        }
         #[cfg(test)]
-        let most = if refused_for_tests().lock().unwrap().contains(t) { 0 } else { most };
-        if rows > most {
-            return Some(Err(format!(
-                "{REFUSAL}: the columnar engine does not run it ({why}), and {t} holds {rows} rows, more than the {most} the row executor is given a copy of (RDB_COLUMN_ONLY_FALLBACK_ROWS)"
-            )));
+        if scanned_for_tests().lock().unwrap().contains(t) {
+            return None;
         }
         let labels = crate::core::rql::cte::relation_labels(t, database)?;
         let mut cols: Vec<&String> = if star { labels.iter().collect() } else { labels.iter().filter(|l| words.contains(&l.to_lowercase()) || words.contains(l.as_str())).collect() };

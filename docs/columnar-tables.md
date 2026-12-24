@@ -122,9 +122,8 @@ all the changed rows are held in memory, as on a row table.
 - A condition the columnar engine does not compute, such as one on a value inside a JSON document or
   on a case-insensitive column, is asked of the rows one by one. That is slower, and only the rows it
   holds for are taken out.
-- A condition that answers anew each time it is asked, such as `random() < 0.1`, takes every row of the
-  table out of the groups, except in a `DELETE` without `RETURNING`. That is done for tables of up to
-  `RDB_COLUMN_ONLY_FALLBACK_ROWS` rows, and refused with `0A000` over that.
+- A condition that answers anew each time it is asked, such as `random() < 0.1`, is asked of each row
+  once, one by one too.
 - An `UPDATE` of a foreign key's column by an expression is checked once the rows are written; the
   statement fails and changes nothing if a new value has no parent.
 
@@ -138,9 +137,13 @@ transaction's own. It differs from a row table, and from PostgreSQL, in this:
 - A `REPEATABLE READ` transaction that writes a row another has locked since its snapshot gets
   `40001`, also when the other changed nothing.
 - With `RDB_COLUMN_ONLY_DELETE_MARKS=0`, or `analytics.delete_marks` off, whole groups are locked.
-- It is refused (`0A000`) in a join, through a view, and through a partitioned table when more than one
-  column-only partition can hold the rows. `SKIP LOCKED` is refused too in a query that names the table
-  twice. Inside a subquery a lock needs a `BEGIN … COMMIT` block over the native protocol.
+- In a join, through a view and through a partitioned table, the query is read once to find the rows,
+  they are locked by their values, and the query is read again. When more than 500 rows are locked and
+  one column has a different value in each of them, that column alone names them.
+- `SKIP LOCKED` in a join, through a view or through a parent is refused (`0A000`) while another transaction
+  holds a row that is equal to one it would take. It is refused in a query of one table that names it twice. So is a lock in a join
+  inside a subquery that reads the statement around it. Inside a subquery a lock needs a
+  `BEGIN … COMMIT` block over the native protocol.
 
 ### Changing the table
 
@@ -209,17 +212,20 @@ dropped, or export them with `EXPORT CRDB … DRAIN` ([crdb-files.md](crdb-files
 ### Queries
 
 The columnar engine runs most queries itself. A `SELECT` it does not run, for example one with
-`array_agg`, `jsonb_agg` or `string_agg(… ORDER BY …)`, is run by the row executor over a copy
-of the columns the query names, with the row executor's answers and errors. So are `ORDER BY`,
+`array_agg`, `jsonb_agg` or `string_agg(… ORDER BY …)`, is run by the row executor,
+with its answers and errors. So are `ORDER BY`,
 `GROUP BY`, `DISTINCT` and joins by an array, `JSONB`, range, bit string, `INTERVAL` or `TIMETZ` column.
 The engine itself runs a comparison of such a column with a value.
 
-- The copy is made for tables of up to `RDB_COLUMN_ONLY_FALLBACK_ROWS` rows (default five
-  million). Over that, the query is refused with `0A000`, and the message says why. The rows of
-  the **whole table** count, all partitions together, also when the query's `WHERE` names a few.
-- The copy is made only for a plain `SELECT`. `INSERT … SELECT` and `CREATE TABLE … AS` from a
-  column-only table are refused when the engine does not run the query, and so is a query that joins
-  such a table with a `WITH RECURSIVE` item, inside the item or outside it.
+- The row executor reads the table one column group after another. It reads only the columns the
+  query names, and skips a group when a condition on a whole number, a date or a timestamp, or an
+  `IS NULL`, rules out all of its rows. It holds one group's named columns and about 16 MB of rows
+  at a time, besides what the query itself keeps, such as its sorted rows. This is slower than the
+  columnar engine.
+- A table of up to `RDB_COLUMN_ONLY_FALLBACK_ROWS` rows (default 200,000) is copied into memory first
+  for a plain `SELECT`, because such a query may read the table many times. The rows of the whole
+  table count, all partitions together. A larger table is read as above. `0` turns off both, and a
+  query the columnar engine does not run is then refused with `0A000`.
 - `array_agg` without an `ORDER BY` inside it gives the values in no fixed order. Write
   `array_agg(x ORDER BY y)`.
 
@@ -432,7 +438,7 @@ None is needed in normal use. The variables are read from the environment at sta
 | `RDB_COLUMNAR_RECLAIM=0` | on | Space freed by a delete is not given back by itself, but at the next load into the table or by the periodic sweep. This also turns off what `RDB_COLUMNAR_MERGE=0` does. |
 | `RDB_COLUMNAR_MERGE=0` | on | Small column groups are not put together, and those that lost many rows are not written again without them. |
 | `RDB_COLUMN_ONLY_DELETE_MARKS=0` | on | An `UPDATE` or a `DELETE … WHERE` writes every group that holds a matching row again, as before 1.2.10. |
-| `RDB_COLUMN_ONLY_FALLBACK_ROWS` | 5,000,000 | The most rows a column-only table may have for a query the columnar engine does not run to be answered from a copy, and for an `UPDATE`, or a `DELETE` with `RETURNING`, whose condition answers anew each time (`random()`); `0` refuses both. |
+| `RDB_COLUMN_ONLY_FALLBACK_ROWS` | 200,000 | The most rows a column-only table may have to be copied into memory for a query the columnar engine does not run; the row executor reads a larger one group by group. `0` refuses such queries. |
 | `RDB_COLUMNAR_CRC=always` | first read | A column's checksum is verified at every read, not only the first time the server reads it. |
 
 Some have a setting that works without a restart and is kept over one. A superuser sets it in the

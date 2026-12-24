@@ -174,6 +174,8 @@ mod columnar_marks_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_update_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+mod columnar_scan_tests;
+#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_storage_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_alter_tests;
@@ -4191,6 +4193,10 @@ struct SessionState {
     /// that statement, so what it runs in turn (a trigger's body) is read as
     /// ever.
     names_resolved: bool,
+    /// The reply of the statement running now is held whole by the one it is
+    /// run for: that statement's signal, and the bytes charged to it while
+    /// the reply came (`trigger_exec::reply_begins`).
+    reply_held: Option<(u64, u64)>,
     /// The next statement this session runs is one of a simple query, as its
     /// client wrote it: no bound value stands in it. Taken by that statement.
     as_written: bool,
@@ -4821,6 +4827,7 @@ impl SessionState {
             client_text: false,
             partition_internal: false,
             names_resolved: false,
+            reply_held: None,
             as_written: false,
             row_columns: RowColumns::Final,
             plpgsql_values: None,
@@ -15538,7 +15545,13 @@ where
                     answer = Some(Err(at_a_row.take().unwrap_or(too_big)));
                     stmt
                 }
-                None => stmt,
+                // No copy: the row executor scans the table itself.
+                None => {
+                    if crate::core::columnar::exec::fallback::most_rows() != 0 {
+                        answer = None;
+                    }
+                    stmt
+                }
             }
         }
         None => stmt,

@@ -18,6 +18,11 @@
 //! enough: one that was locked elsewhere, or that no longer belongs, is
 //! followed by the next. That is what a job queue behind a view asks for.
 //!
+//! A column-only table has no key. Its rows are named by their values in every
+//! column that compares as it is stored, and one that says there is a row
+//! ([`Base::by_values`]): so are those of a join it is read in, whose rows
+//! another table's are locked by key.
+//!
 //! Inside another statement such a query is run first, once, and stands there
 //! as the rows it gave ([`inside`]).
 //!
@@ -41,6 +46,10 @@ const MAX_DEPTH: usize = 32;
 /// were locked are picked out of all it reads.
 const KEYS_AT_ONCE: usize = 500;
 const MOST_NAMED: usize = if cfg!(test) { 1_000 } else { 50_000 };
+
+/// As many, where one column tells the rows of a table without a key apart:
+/// each statement looks through the whole table.
+const DECIDED_AT_ONCE: usize = 50_000;
 
 /// What stands in a `FROM`.
 #[derive(Debug, Clone, PartialEq)]
@@ -451,8 +460,8 @@ pub(super) fn named(stmt: &str) -> Option<Failure> {
 
 /// Whether a locking clause anywhere in `stmt` locks rows of a column-only
 /// table. They are locked by writing them (`executor::lock_columns`), in the
-/// statement's transaction: it has to have one. An error for a join, whose
-/// rows are locked by the keys of its tables, and such a table has none: they
+/// statement's transaction: it has to have one. A join is [`run`]'s; an error
+/// for one inside a statement that [`inside`] does not run apart, whose rows
 /// were read and not locked.
 #[cfg(feature = "columnar")]
 pub(super) fn by_column(database: &Database, stmt: &str) -> Result<bool, Failure> {
@@ -471,6 +480,7 @@ pub(super) fn by_column(database: &Database, stmt: &str) -> Result<bool, Failure
         let Some((clause, past)) = clause_at(&toks, at) else { continue };
         let of = names_of(&toks, past).map(|(names, _)| names);
         let query = lock_set::query_around(&toks, at);
+        let whole = query.start == 0 && (is(0, "SELECT") || is(0, "WITH"));
         let Some(from) = lock_set::find_at_depth(&toks, query.start..at, |i| is(i, "FROM") && i > 0 && !is(i - 1, "DISTINCT")) else {
             continue;
         };
@@ -480,7 +490,7 @@ pub(super) fn by_column(database: &Database, stmt: &str) -> Result<bool, Failure
         let Some(items) = items else {
             return Err(("0A000".into(), format!("{clause} of this join is not supported beside column-only tables")));
         };
-        if items.len() < 2 {
+        if items.len() < 2 || whole {
             continue;
         }
         let locked = items.iter().find_map(|item| match &item.source {
@@ -490,23 +500,42 @@ pub(super) fn by_column(database: &Database, stmt: &str) -> Result<bool, Failure
         if let Some(name) = locked {
             return Err((
                 "0A000".into(),
-                format!("{clause} of column-only table \"{name}\" is not supported in a join: lock its rows by a query of that table alone"),
+                format!("{clause} of column-only table \"{name}\" is not supported in a join that reads the statement around it: lock its rows by a query of that table alone"),
             ));
         }
     }
     Ok(true)
 }
 
+/// Whether a locking clause of `stmt` locks rows of a column-only table.
+fn locks_columns(database: &Database, stmt: &str) -> bool {
+    #[cfg(feature = "columnar")]
+    return crate::core::columnar::exec::any_columnar()
+        && lock_set::locked_relations(stmt).iter().any(|(name, _)| is_column_only(database, name));
+    #[cfg(not(feature = "columnar"))]
+    {
+        let _ = (database, stmt);
+        false
+    }
+}
+
+fn is_column_only(database: &Database, name: &str) -> bool {
+    database.schema_view(name).is_some_and(|v| v.schema().special.is_column_only())
+}
+
 /// Whether `stmt` ends in a locking clause over a `FROM` with a view, a
-/// derived table or several partitions of a table: [`run`] runs it.
+/// derived table or several partitions of a table, or over a join that locks
+/// the rows of a column-only table: [`run`] runs it.
 pub(super) async fn concerns(database: &Arc<Database>, stmt: &str, tx: Option<TxId>) -> bool {
     if !may_lock(stmt) {
         return false;
     }
-    let Ok((plain, Some(_))) = split_locking_clause(&fold_core_statement(stmt)) else { return false };
+    let folded = fold_core_statement(stmt);
+    let Ok((plain, Some(_))) = split_locking_clause(&folded) else { return false };
+    let columns = locks_columns(database, &folded);
     let views = views::may_name_a_view(database, &plain).await && views::names_a_known_view(database, &plain);
     let parents = crate::core::rql::declared_partitions::may_name_a_parent(database, &plain).await;
-    if !views && !parents && !plain.contains('(') {
+    if !views && !parents && !columns && !plain.contains('(') {
         return false;
     }
     let (toks, spans) = lock_set::tokens_spanned(&plain);
@@ -519,8 +548,18 @@ pub(super) async fn concerns(database: &Arc<Database>, stmt: &str, tx: Option<Tx
     let end = lock_set::find_at_depth(&toks, from + 1..toks.len(), |i| TAIL.iter().any(|w| is(i, w))).unwrap_or(toks.len());
     let Some(items) = items(&toks, &spans, from + 1..end) else { return false };
     let ctes = lock_set::cte_items(&toks);
+    let locked: Vec<String> = lock_set::locked_relations(&folded).into_iter().map(|(_, label)| label).collect();
     let known = items.iter().any(|item| match &item.source {
         Source::Query(_) => true,
+        Source::Relation(name)
+            if columns
+                && items.len() > 1
+                && locked.contains(&item.label)
+                && lock_set::cte_at(&ctes, name, from).is_none()
+                && is_column_only(database, name) =>
+        {
+            true
+        }
         Source::Relation(name) => {
             views
                 && lock_set::cte_at(&ctes, name, from).is_none()
@@ -531,6 +570,7 @@ pub(super) async fn concerns(database: &Arc<Database>, stmt: &str, tx: Option<Tx
     if known || !parents {
         return known;
     }
+    let joined = items.len() > 1;
     let partitioned: Vec<String> = items
         .iter()
         .filter_map(|item| match &item.source {
@@ -544,6 +584,12 @@ pub(super) async fn concerns(database: &Arc<Database>, stmt: &str, tx: Option<Tx
         if Box::pin(super::declared_partition_statements::reads_several(database, &plain, &name, tx)).await {
             return true;
         }
+        // (The one partition of a parent, column-only: no key joins it.)
+        #[cfg(feature = "columnar")]
+        if joined && crate::core::columnar::exec::any_columnar() && Box::pin(crate::core::columnar::exec::fallback::column_only(database, &name)).await {
+            return true;
+        }
+        let _ = joined;
     }
     false
 }
@@ -565,7 +611,7 @@ pub(super) async fn inside(database: &Arc<Database>, stmt: &str, tx: Option<TxId
     }
     let text = fold_core_statement(stmt).to_string();
     let views = views::may_name_a_view(database, &text).await && views::names_a_known_view(database, &text);
-    if !views && !crate::core::rql::declared_partitions::may_name_a_parent(database, &text).await {
+    if !views && !locks_columns(database, &text) && !crate::core::rql::declared_partitions::may_name_a_parent(database, &text).await {
         return None;
     }
     let mut within = queries_within(&text);
@@ -723,6 +769,27 @@ struct Base {
     /// Its key's columns, and where they are among [`Locks::keys`].
     columns: Vec<SchemaField>,
     first: usize,
+    /// It has no key: `columns` are those its rows are told apart by, any of
+    /// which may be NULL, and before them stands one that is NULL where there
+    /// is no row.
+    by_values: bool,
+}
+
+impl Base {
+    /// Where its key is among [`Locks::keys`].
+    fn own(&self) -> Range<usize> {
+        self.first..self.first + usize::from(self.by_values) + self.columns.len()
+    }
+
+    /// Whether `key`, its part of a tuple, is of no row.
+    fn absent(&self, key: &[Option<String>]) -> bool {
+        if self.by_values { key[0].is_none() } else { key.iter().any(Option::is_none) }
+    }
+
+    /// The values of its columns in `key`.
+    fn values<'k>(&self, key: &'k [Option<String>]) -> &'k [Option<String>] {
+        &key[usize::from(self.by_values)..]
+    }
 }
 
 /// One column of a key, read beside the rows.
@@ -919,7 +986,8 @@ async fn export_one(
                     }
                     None => {
                         for (n, column) in base(locks, name).await?.into_iter().enumerate() {
-                            keys.push((first + n, format!("{}.{}", bare(&item.label), quote_ident(&column))));
+                            let read = column.map(|column| format!("{}.{}", bare(&item.label), quote_ident(&column)));
+                            keys.push((first + n, read.unwrap_or_else(|| "1".to_string())));
                         }
                         continue;
                     }
@@ -1034,15 +1102,28 @@ fn visible_list(list: &str, parts: &Parts, anew: &HashMap<String, Vec<String>>, 
     Ok(out.join(", "))
 }
 
-/// Notes the table `name` as one to lock; its key's columns.
-async fn base(locks: &mut Locks<'_>, name: &str) -> Result<Vec<String>, Failure> {
+/// Notes the table `name` as one to lock; its key's columns, `None` for the
+/// one that says there is a row ([`Base::by_values`]).
+async fn base(locks: &mut Locks<'_>, name: &str) -> Result<Vec<Option<String>>, Failure> {
     let Some(view) = locks.database.schema_view(name) else {
         return Err(("42P01".into(), format!("relation \"{name}\" does not exist")));
     };
     let fields = visible_fields(view.schema());
     let key = crate::core::rql::unique_key::primary_key_of_named(view.schema(), name);
+    #[cfg(feature = "columnar")]
+    let values = crate::core::row::identifying_key::exact_columns_key(view.schema()).map(|key| key.fields);
     drop(view);
     let columns: Option<Vec<SchemaField>> = key.and_then(|key| key.columns.iter().map(|c| field(&fields, c).cloned()).collect());
+    let by_values = false;
+    #[cfg(feature = "columnar")]
+    let (columns, by_values) = match columns {
+        None if crate::core::columnar::exec::any_columnar()
+            && Box::pin(crate::core::columnar::exec::fallback::column_only(locks.database, name)).await =>
+        {
+            (values, true)
+        }
+        columns => (columns, by_values),
+    };
     let Some(columns) = columns.filter(|c| !c.is_empty()) else {
         return Err(("0A000".into(), format!("FOR UPDATE needs a unique column on '{name}' to identify the rows it locks")));
     };
@@ -1051,12 +1132,16 @@ async fn base(locks: &mut Locks<'_>, name: &str) -> Result<Vec<String>, Failure>
     } else {
         Vec::new()
     };
-    let names = columns.iter().map(|f| f.name.clone()).collect();
+    let mut names: Vec<Option<String>> = columns.iter().map(|f| Some(f.name.clone())).collect();
     let (n, first) = (locks.bases.len(), locks.keys.len());
+    if by_values {
+        names.insert(0, None);
+        locks.keys.push(Key { name: format!("locked_row_{n}"), cast: Some("integer") });
+    }
     for (c, column) in columns.iter().enumerate() {
         locks.keys.push(Key { name: format!("locked_key_{n}_{c}"), cast: cast_of(column) });
     }
-    locks.bases.push(Base { table: name.to_string(), partitions, columns, first });
+    locks.bases.push(Base { table: name.to_string(), partitions, columns, first, by_values });
     Ok(names)
 }
 
@@ -1138,8 +1223,17 @@ fn locked_names(plain: &str, wanted: Option<&[String]>) -> Vec<String> {
     out
 }
 
+/// What [`lock_rows`] fails with when the rows are to be read again, and how
+/// many times they are.
+const AGAIN: &str = "\0again";
+const MOST_AGAIN: usize = 100;
+
 /// The key of one row, a value for each of [`Locks::keys`].
 type Tuple = Vec<Option<String>>;
+
+/// How many rows of each table without a key are locked, by their values as
+/// they are read.
+type Held = Vec<HashMap<Tuple, usize>>;
 
 /// The rows of `plain`, locked, as messages, and the command tag.
 async fn locked_rows(
@@ -1156,16 +1250,51 @@ async fn locked_rows(
         Ok(query) => query,
         Err(e) => return Ok(Err(e)),
     };
-    let taken = match Box::pin(take(state, &locks, &query)).await? {
-        Ok(taken) => taken,
-        Err(e) => return Ok(Err(e)),
-    };
-    if taken.len() > MOST_NAMED {
-        return Box::pin(picked(state, &locks, &query, &taken, result_formats, omit_description)).await;
+    let by_values = locks.bases.iter().any(|base| base.by_values);
+    let mut held: Held = vec![HashMap::new(); locks.bases.len()];
+    let mut rounds = 0;
+    loop {
+        let ran = match Box::pin(take(state, &locks, &query, &mut held)).await? {
+            Ok(taken) => {
+                let read = Box::pin(read_again(state, &locks, &query, &taken, &held, result_formats, omit_description));
+                // The rows are counted and read as they are at one moment.
+                if by_values { crate::core::rql::statement_snapshot::scope(read).await? } else { read.await? }
+            }
+            Err(e) => Err(e),
+        };
+        match ran {
+            // (Each round waited for another transaction to end, or saw what
+            // one wrote.)
+            Err((code, _)) if code == AGAIN && rounds < MOST_AGAIN => rounds += 1,
+            Err((code, e)) if code == AGAIN => return Ok(Err(("40001".into(), e))),
+            ran => return Ok(ran),
+        }
     }
-    let only = if locks.bases.is_empty() { String::new() } else { holds(&locks, &query, &taken) };
+}
+
+/// The rows of `query` that `taken` names, which are locked: those `held`
+/// counts.
+async fn read_again(
+    state: &mut SessionState,
+    locks: &Locks<'_>,
+    query: &Exported,
+    taken: &[Tuple],
+    held: &Held,
+    result_formats: &[i16],
+    omit_description: bool,
+) -> io::Result<Result<(Vec<u8>, Option<String>), Failure>> {
+    let by_values = locks.bases.iter().any(|base| base.by_values);
+    if by_values && let Err(e) = Box::pin(all_held(state, locks, taken, held)).await? {
+        return Ok(Err(e));
+    }
+    // (Rows without a key are named by many values each.)
+    let most = if by_values { KEYS_AT_ONCE } else { MOST_NAMED };
+    if taken.len() > most {
+        return Box::pin(picked(state, locks, query, taken, result_formats, omit_description)).await;
+    }
+    let only = if locks.bases.is_empty() { String::new() } else { holds(locks, query, taken) };
     let text = query.query(&query.list, &only, true, &query.cut);
-    let rows = match query_resolved_in(database, state, &text, result_formats).await? {
+    let rows = match query_resolved_in(locks.database, state, &text, result_formats).await? {
         Ok(rows) => rows,
         Err(e) => return Ok(Err(failure(e))),
     };
@@ -1192,15 +1321,15 @@ async fn picked(
         Err(e) => return Ok(Err(e)),
     };
     if cut.ties {
-        let message = format!("a row lock over more than {MOST_NAMED} rows does not take WITH TIES here");
+        let message = format!("a row lock over {} rows does not take WITH TIES here", taken.len());
         return Ok(Err(("54000".into(), message)));
     }
     let count = locks.keys.len();
     // Each table's keys, and whether a row may be of none of its rows.
     let mut own: Vec<(Range<usize>, HashSet<&[Option<String>]>, bool)> = Vec::with_capacity(locks.bases.len());
     for base in &locks.bases {
-        let at = base.first..base.first + base.columns.len();
-        let (absent, named): (Vec<_>, Vec<_>) = taken.iter().map(|key| &key[at.clone()]).partition(|key| key.iter().any(Option::is_none));
+        let at = base.own();
+        let (absent, named): (Vec<_>, Vec<_>) = taken.iter().map(|key| &key[at.clone()]).partition(|key| base.absent(key));
         own.push((at, named.into_iter().collect(), !absent.is_empty()));
     }
     let keys: Vec<String> = (0..count).map(|n| format!("{} AS {}", query.key(n).unwrap_or("NULL"), locks.keys[n].name)).collect();
@@ -1233,9 +1362,9 @@ async fn picked(
             continue;
         }
         let Some((row, key)) = without_last_values(message, count) else { continue };
-        let belongs = own.iter().all(|(at, named, absent)| {
+        let belongs = own.iter().zip(&locks.bases).all(|((at, named, absent), base)| {
             let key = &key[at.clone()];
-            if key.iter().any(Option::is_none) { *absent } else { named.contains(key) }
+            if base.absent(key) { *absent } else { named.contains(key) }
         });
         if !belongs {
             continue;
@@ -1295,7 +1424,7 @@ fn without_last_values(message: &[u8], n: usize) -> Option<(Vec<u8>, Tuple)> {
 
 /// Locks the rows `query` reads, in its order, as many as its `LIMIT` takes;
 /// their keys.
-async fn take(state: &mut SessionState, locks: &Locks<'_>, query: &Exported) -> io::Result<Result<Vec<Tuple>, Failure>> {
+async fn take(state: &mut SessionState, locks: &Locks<'_>, query: &Exported, counts: &mut Held) -> io::Result<Result<Vec<Tuple>, Failure>> {
     let mut taken: Vec<Tuple> = Vec::new();
     if locks.bases.is_empty() {
         return Ok(Ok(taken));
@@ -1312,6 +1441,8 @@ async fn take(state: &mut SessionState, locks: &Locks<'_>, query: &Exported) -> 
     // What became of each key: whether its rows are locked and still belong.
     let mut known: HashMap<Tuple, bool> = HashMap::new();
     let mut page = enough.map(|n| n.saturating_add(64));
+    let by_values = locks.bases.iter().any(|base| base.by_values);
+    let at_once = if by_values { DECIDED_AT_ONCE } else { KEYS_AT_ONCE };
     loop {
         let text = match page {
             // An order may name an item of the list, or its place there.
@@ -1322,8 +1453,9 @@ async fn take(state: &mut SessionState, locks: &Locks<'_>, query: &Exported) -> 
             Ok(rows) => rows.rows.into_iter().map(|mut row| row.split_off(row.len().saturating_sub(all.len()))).collect(),
             Err(e) => return Ok(Err(failure(e))),
         };
-        // (Each key is kept twice more below.)
-        held += rows.iter().flatten().map(|v| 3 * (48 + v.as_ref().map_or(0, String::len) as u64)).sum::<u64>();
+        // (Each key is kept twice more below, and in `counts` and `all_held`.)
+        let times = if by_values { 5 } else { 3 };
+        held += rows.iter().flatten().map(|v| times * (48 + v.as_ref().map_or(0, String::len) as u64)).sum::<u64>();
         if let Err(e) = room.reach(held) {
             return Ok(Err(failure(e)));
         }
@@ -1333,7 +1465,7 @@ async fn take(state: &mut SessionState, locks: &Locks<'_>, query: &Exported) -> 
             if let Err(e) = crate::core::cancel::go_on() {
                 return Ok(Err(failure(e)));
             }
-            let window = &rows[at..rows.len().min(at + enough.map_or(KEYS_AT_ONCE, |n| (n - have).clamp(1, KEYS_AT_ONCE)))];
+            let window = &rows[at..rows.len().min(at + enough.map_or(at_once, |n| (n - have).clamp(1, KEYS_AT_ONCE)))];
             let mut new: Vec<Tuple> = Vec::new();
             for row in window {
                 if !known.contains_key(row) {
@@ -1342,7 +1474,7 @@ async fn take(state: &mut SessionState, locks: &Locks<'_>, query: &Exported) -> 
                 }
             }
             if !new.is_empty() {
-                let mut got = match Box::pin(lock_rows(state, locks, new)).await? {
+                let mut got = match Box::pin(lock_rows(state, locks, new, counts)).await? {
                     Ok(got) => got,
                     Err(e) => return Ok(Err(e)),
                 };
@@ -1424,26 +1556,74 @@ async fn rows_wanted(state: &mut SessionState, locks: &Locks<'_>, cut: &str) -> 
     Ok(Ok(Cut { limit: number(0).map(|n| n as usize), offset: number(1).unwrap_or(0) as usize, ties }))
 }
 
+/// A key as text, without the blanks a `character(n)` is shown with.
+fn same(key: &[Option<String>]) -> Tuple {
+    key.iter().map(|v| v.as_ref().map(|v| v.trim_end_matches(' ').to_string())).collect()
+}
+
+/// Refuses rows of a table without a key when more of them are there than are
+/// locked: an equal one that came since, or, with `SKIP LOCKED`, that another
+/// transaction holds. Which of them the query would give is not known.
+async fn all_held(state: &mut SessionState, locks: &Locks<'_>, taken: &[Tuple], held: &Held) -> io::Result<Result<(), Failure>> {
+    for (base, held) in locks.bases.iter().zip(held).filter(|(base, _)| base.by_values) {
+        let own = base.own();
+        let mut seen: HashSet<&[Option<String>]> = HashSet::new();
+        let mut named: Vec<Tuple> = Vec::new();
+        for key in taken {
+            let key = &key[own.clone()];
+            if !base.absent(key) && seen.insert(base.values(key)) {
+                named.push(base.values(key).to_vec());
+            }
+        }
+        let wanted: HashSet<Tuple> = named.iter().map(|key| same(key)).collect();
+        let columns: Vec<String> = base.columns.iter().map(|f| quote_ident(&f.name)).collect();
+        let casts: Vec<Option<&'static str>> = base.columns.iter().map(cast_of).collect();
+        let decides = if named.len() > KEYS_AT_ONCE { deciding(&named) } else { None };
+        for some in named.chunks(if decides.is_some() { DECIDED_AT_ONCE } else { KEYS_AT_ONCE }) {
+            let only = chosen(&columns, &casts, some, decides);
+            let text = format!("SELECT {} FROM {} WHERE {only}", columns.join(", "), quote_ident(&base.table));
+            let rows = match query_resolved(locks.database, state, &text).await? {
+                Ok(rows) => rows.rows,
+                Err(e) => return Ok(Err(failure(e))),
+            };
+            let mut there: HashMap<Tuple, usize> = HashMap::new();
+            for row in rows {
+                *there.entry(row).or_default() += 1;
+            }
+            if there.iter().all(|(row, n)| held.get(row).is_some_and(|held| held >= n) || !wanted.contains(&same(row))) {
+                continue;
+            }
+            if locks.lock.behaviour != LockWait::Skip {
+                return Ok(Err((AGAIN.into(), "could not serialize access due to concurrent update".into())));
+            }
+            let message = format!(
+                "SKIP LOCKED is not supported here while another transaction holds a row of column-only table \"{}\" that is equal to one it does not hold",
+                base.table
+            );
+            return Ok(Err(("0A000".into(), message)));
+        }
+    }
+    Ok(Ok(()))
+}
+
 /// Locks the rows of every table that `keys` name; those whose rows are all
 /// locked, or gone.
-async fn lock_rows(state: &mut SessionState, locks: &Locks<'_>, keys: Vec<Tuple>) -> io::Result<Result<Vec<Tuple>, Failure>> {
+async fn lock_rows(state: &mut SessionState, locks: &Locks<'_>, keys: Vec<Tuple>, held: &mut Held) -> io::Result<Result<Vec<Tuple>, Failure>> {
     let skips = locks.lock.behaviour == LockWait::Skip;
     let wait = match locks.lock.behaviour {
         LockWait::Wait => "",
         LockWait::NoWait => " NOWAIT",
         LockWait::Skip => " SKIP LOCKED",
     };
-    // (A key as text, without the blanks a `character(n)` is shown with.)
-    let same = |key: &[Option<String>]| -> Tuple { key.iter().map(|v| v.as_ref().map(|v| v.trim_end_matches(' ').to_string())).collect() };
     let mut keys = keys;
-    for base in &locks.bases {
-        let own = base.first..base.first + base.columns.len();
+    for (n, base) in locks.bases.iter().enumerate() {
+        let own = base.own();
         let mut named: Vec<Tuple> = Vec::new();
         let mut seen: HashSet<Tuple> = HashSet::new();
         for key in &keys {
-            let key = key[own.clone()].to_vec();
-            if key.iter().all(Option::is_some) && seen.insert(key.clone()) {
-                named.push(key);
+            let key = &key[own.clone()];
+            if !base.absent(key) && seen.insert(base.values(key).to_vec()) {
+                named.push(base.values(key).to_vec());
             }
         }
         if named.is_empty() {
@@ -1457,20 +1637,32 @@ async fn lock_rows(state: &mut SessionState, locks: &Locks<'_>, keys: Vec<Tuple>
         // A row that another session moves meanwhile may come to a partition
         // that was asked before it did: those not found are asked for again.
         let count = tables.len();
-        let rounds = if base.partitions.len() > 1 && !skips { 2 } else { 1 };
-        for some in named.chunks(KEYS_AT_ONCE) {
+        let rounds = if base.partitions.len() > 1 && !skips && !base.by_values { 2 } else { 1 };
+        let mut counted: HashMap<Tuple, usize> = HashMap::new();
+        // Without a key every statement reads the whole table: one asks for
+        // them all by a column that tells them apart, where there is one.
+        let decides = if base.by_values && named.len() > KEYS_AT_ONCE { deciding(&named) } else { None };
+        for some in named.chunks(if decides.is_some() { DECIDED_AT_ONCE } else { KEYS_AT_ONCE }) {
             let mut left: Vec<Tuple> = some.to_vec();
             for at in (0..rounds).flat_map(|_| 0..count) {
                 if left.is_empty() {
                     break;
                 }
-                let only = among(&columns, &casts, &left);
+                let only = chosen(&columns, &casts, &left, decides);
                 let text = format!("SELECT {} FROM {} WHERE {only} {}{wait}", columns.join(", "), quote_ident(tables[at]), locks.lock.clause);
-                let found: HashSet<Tuple> = match query_resolved(locks.database, state, &text).await? {
-                    Ok(rows) => rows.rows.iter().map(|row| same(row)).collect(),
+                let rows = match query_resolved(locks.database, state, &text).await? {
+                    Ok(rows) => rows.rows,
                     Err(e) => return Ok(Err(failure(e))),
                 };
-                if found.is_empty() {
+                if rows.is_empty() {
+                    continue;
+                }
+                let found: HashSet<Tuple> = rows.iter().map(|row| same(row)).collect();
+                if base.by_values {
+                    // Equal rows may be in several partitions: each is asked
+                    // for all of them.
+                    rows.into_iter().for_each(|row| *counted.entry(row).or_default() += 1);
+                    got.extend(found);
                     continue;
                 }
                 // A key is in one partition, and the next keys are most
@@ -1480,22 +1672,54 @@ async fn lock_rows(state: &mut SessionState, locks: &Locks<'_>, keys: Vec<Tuple>
                 tables[..=at].rotate_right(1);
             }
         }
+        // (A row locked before is counted again, not twice.)
+        held[n].extend(counted);
+        // A row named by its values that was changed before it was locked has
+        // others now, and may still belong: PostgreSQL looks at it again.
+        if base.by_values && !skips && named.iter().any(|key| !got.contains(&same(key))) {
+            return Ok(Err((AGAIN.into(), "could not serialize access due to concurrent update".into())));
+        }
         // One no partition has now is not read again without its lock.
         if skips || !base.partitions.is_empty() {
-            keys.retain(|key| key[own.clone()].iter().any(Option::is_none) || got.contains(&same(&key[own.clone()])));
+            keys.retain(|key| base.absent(&key[own.clone()]) || got.contains(&same(base.values(&key[own.clone()]))));
         }
     }
     Ok(Ok(keys))
 }
 
-/// The condition that `columns` are one of `keys`.
+/// The condition for the rows `keys` name, by the column `decides` alone if
+/// there is one.
+fn chosen(columns: &[String], casts: &[Option<&'static str>], keys: &[Tuple], decides: Option<usize>) -> String {
+    let Some(c) = decides else { return among(columns, casts, keys) };
+    let values: Vec<Tuple> = keys.iter().map(|key| vec![key[c].clone()]).collect();
+    among(&columns[c..=c], &casts[c..=c], &values)
+}
+
+/// The column that has another value, and never NULL, in each of `keys`.
+fn deciding(keys: &[Tuple]) -> Option<usize> {
+    (0..keys.first()?.len()).find(|&c| {
+        let mut seen: HashSet<&str> = HashSet::with_capacity(keys.len());
+        // (Texts that differ in blanks at their end alone may be equal.)
+        keys.iter().all(|key| key[c].as_deref().is_some_and(|v| seen.insert(v.trim_end_matches(' '))))
+    })
+}
+
+/// The condition that `columns` are one of `keys`, a NULL in one the same as a
+/// NULL.
 fn among(columns: &[String], casts: &[Option<&'static str>], keys: &[Tuple]) -> String {
-    if let ([column], [cast]) = (columns, casts) {
+    if let ([column], [cast]) = (columns, casts)
+        && keys.iter().all(|key| key[0].is_some())
+    {
         let values: Vec<String> = keys.iter().map(|key| literal(&key[0], *cast)).collect();
         return format!("{column} IN ({})", values.join(", "));
     }
     let one = |key: &Tuple| {
-        let parts: Vec<String> = columns.iter().zip(casts).zip(key).map(|((c, cast), v)| format!("{c} = {}", literal(v, *cast))).collect();
+        let parts: Vec<String> = columns
+            .iter()
+            .zip(casts)
+            .zip(key)
+            .map(|((c, cast), v)| if v.is_none() { format!("{c} IS NULL") } else { format!("{c} = {}", literal(v, *cast)) })
+            .collect();
         format!("({})", parts.join(" AND "))
     };
     format!("({})", keys.iter().map(one).collect::<Vec<_>>().join(" OR "))
@@ -1511,27 +1735,28 @@ fn holds(locks: &Locks<'_>, query: &Exported, taken: &[Tuple]) -> String {
     }
     let mut all = Vec::with_capacity(locks.bases.len());
     for base in &locks.bases {
-        let own = base.first..base.first + base.columns.len();
-        let columns: Vec<String> = own.clone().map(|n| query.key(n).unwrap_or("NULL").to_string()).collect();
+        let own = base.own();
+        let read: Vec<String> = own.clone().map(|n| query.key(n).unwrap_or("NULL").to_string()).collect();
+        let columns = &read[usize::from(base.by_values)..];
         let casts: Vec<Option<&'static str>> = base.columns.iter().map(cast_of).collect();
         let mut seen: HashSet<&[Option<String>]> = HashSet::new();
         let mut keys: Vec<Tuple> = Vec::new();
         let mut absent = false;
         for key in taken {
             let key = &key[own.clone()];
-            if key.iter().any(Option::is_none) {
+            if base.absent(key) {
                 absent = true;
             } else if seen.insert(key) {
-                keys.push(key.to_vec());
+                keys.push(base.values(key).to_vec());
             }
         }
         // The other part of a UNION ALL has none.
         let mut any = Vec::with_capacity(2);
         if !keys.is_empty() {
-            any.push(among(&columns, &casts, &keys));
+            any.push(among(columns, &casts, &keys));
         }
         if absent {
-            any.push(format!("{} IS NULL", columns[0]));
+            any.push(format!("{} IS NULL", read[0]));
         }
         all.push(format!("({})", any.join(" OR ")));
     }

@@ -1044,6 +1044,7 @@ impl Lane {
         if rest.is_empty() {
             return Ok(());
         }
+        crate::core::cancel::go_on()?;
         let tx = state.current_tx().ok_or("the load's transaction ended before its rows were written")?;
         owner::under(&database.transactions, tx, OwnerKind::Block, add_groups(rest, tx)).await
     }
