@@ -77,6 +77,133 @@ async fn fields_of_view(database: &Arc<Database>, def: &ViewDef, tx: Option<TxId
     Ok(Some(scratch_fields(&columns).into_iter().collect()))
 }
 
+/// How a value is fitted to a column that has a length or a precision.
+#[derive(Debug, PartialEq)]
+enum Fit {
+    /// A text's length in characters, and the type as a message names it. More
+    /// of it than that is refused, but blanks.
+    Characters(usize, String),
+    /// Of a bit string: the one length it has, or the longest.
+    Bits { length: usize, fixed: bool },
+    /// Rounded to the type by a cast, which refuses what does not go in.
+    Cast(String),
+}
+
+/// The [`Fit`] of a column whose type `pg_attribute` gives as `oid` with
+/// `typmod`; `None` for one without a length or a precision.
+fn fit_of(oid: i64, typmod: i64) -> Option<Fit> {
+    let named = || crate::core::rql::catalog_model::format_type(oid, Some(typmod));
+    match oid {
+        1042 | 1043 if typmod >= 4 => Some(Fit::Characters(usize::try_from(typmod - 4).ok()?, named()?)),
+        1560 | 1562 if typmod >= 0 => Some(Fit::Bits { length: usize::try_from(typmod).ok()?, fixed: oid == 1560 }),
+        1700 if typmod >= 4 => named().map(Fit::Cast),
+        1083 | 1114 | 1184 | 1186 | 1266 if (0..6).contains(&typmod) => named().map(Fit::Cast),
+        _ => None,
+    }
+}
+
+/// How the values of each column of the view `def` that has a length or a
+/// precision are fitted, by the column's place: a trigger's `NEW` holds what
+/// such a column would.
+async fn fits_of(database: &Arc<Database>, def: &ViewDef, fields: &[SchemaField], tx: Option<TxId>) -> Result<Vec<(usize, Fit)>, String> {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::catalog_model;
+    // The views under it, which its columns may be those of, and whether any
+    // table there has such a column.
+    let mut defs: Vec<ViewDef> = vec![def.clone()];
+    let mut any = false;
+    let mut at = 0;
+    while at < defs.len() {
+        let read = crate::core::rql::lock_set::relation_references(&defs[at].definition);
+        at += 1;
+        for name in read.into_iter().map(|r| r.name) {
+            if defs.iter().any(|d| d.name == name) {
+                continue;
+            }
+            any |= database
+                .schema_view(&name)
+                .is_some_and(|t| t.schema().fields.iter().any(|f| f.db_type == DbType::DECIMAL || f.text_typmod().is_some()));
+            if let Some(under) = views::lookup(database, &name, tx).await? {
+                defs.push(under);
+            }
+        }
+    }
+    if !any {
+        return Ok(Vec::new());
+    }
+    let types = catalog_model::UserTypes::load(database, tx).await;
+    let columns = catalog_model::view_columns_in(database, &defs, &types, tx).await;
+    let own = columns.into_iter().find(|(name, _)| *name == def.name).map(|(_, columns)| columns).unwrap_or_default();
+    if own.len() != fields.len() {
+        return Ok(Vec::new());
+    }
+    Ok(own.iter().enumerate().filter_map(|(i, column)| Some((i, fit_of(column.type_oid, column.typmod)?))).collect())
+}
+
+impl Fit {
+    /// `value` as the column holds it, or the refusal; `None` for a
+    /// [`Fit::Cast`], which is run.
+    fn text(&self, value: &str) -> Option<Result<String, Failure>> {
+        let length = value.chars().count();
+        match self {
+            Fit::Characters(most, _) if length <= *most => Some(Ok(value.to_string())),
+            Fit::Characters(most, _) if value.chars().skip(*most).all(|c| c == ' ') => Some(Ok(value.chars().take(*most).collect())),
+            Fit::Characters(_, named) => Some(Err(("22001".into(), format!("value too long for type {named}")))),
+            Fit::Bits { length: n, fixed: true } if length != *n => {
+                Some(Err(("22026".into(), format!("bit string length {length} does not match type bit({n})"))))
+            }
+            Fit::Bits { length: n, fixed: false } if length > *n => {
+                Some(Err(("22001".into(), format!("bit string too long for type bit varying({n})"))))
+            }
+            Fit::Bits { .. } => Some(Ok(value.to_string())),
+            Fit::Cast(_) => None,
+        }
+    }
+}
+
+/// Fits the values of `new` in the columns `fits` names to them; of an
+/// `UPDATE`, only those it assigns, `assigned`.
+async fn fit(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    fits: &[(usize, Fit)],
+    assigned: Option<&[String]>,
+    new: &mut Values,
+) -> io::Result<Result<(), Failure>> {
+    let (mut casts, mut places) = (Vec::new(), Vec::new());
+    for (i, fit) in fits {
+        let Some((column, cell)) = new.get_mut(*i) else { continue };
+        if assigned.is_some_and(|names| !names.contains(column)) {
+            continue;
+        }
+        let Some(value) = cell.as_deref() else { continue };
+        match (fit.text(value), fit) {
+            (Some(Ok(fitted)), _) => *cell = Some(fitted),
+            (Some(Err(refusal)), _) => return Ok(Err(refusal)),
+            (None, Fit::Cast(named)) => {
+                casts.push(literal(cell, Some(named.as_str())));
+                places.push(*i);
+            }
+            (None, _) => {}
+        }
+    }
+    if casts.is_empty() {
+        return Ok(Ok(()));
+    }
+    let rows = match Box::pin(query_as_caller(database, state, &format!("SELECT {}", casts.join(", ")), &[])).await? {
+        Ok(rows) => rows.rows,
+        Err(e) => return Ok(Err(failure(e))),
+    };
+    let row = rows.into_iter().next().unwrap_or_default();
+    if row.len() != places.len() {
+        return Ok(Err(("XX000".into(), "the values of a view's row could not be fitted to its columns".into())));
+    }
+    for (at, value) in places.into_iter().zip(row) {
+        new[at].1 = value;
+    }
+    Ok(Ok(()))
+}
+
 /// `def` as the schema of a table without a key: what is asked of a relation's
 /// columns alone.
 pub(in crate::pgwire) async fn schema_of(
@@ -378,6 +505,14 @@ async fn write_rows(
     if instead.is_empty() {
         return Ok(Err(("55000".into(), format!("view \"{view}\" has no INSTEAD OF {} trigger", event.word()))));
     }
+    let fits = if write.verb == Verb::Delete {
+        Vec::new()
+    } else {
+        match Box::pin(fits_of(database, &def, &fields, tx)).await {
+            Ok(fits) => fits,
+            Err(e) => return Ok(Err(failure(e))),
+        }
+    };
     // The view's own default of a column, or NULL.
     let default_of = |f: &SchemaField| -> String {
         let own = def.settings.defaults.iter().find(|(c, _)| privilege_statements::stored_name(c) == f.name);
@@ -492,7 +627,7 @@ async fn write_rows(
         if let Err(e) = crate::core::cancel::step().await {
             return Ok(Err(failure(e.to_string())));
         }
-        let Row { old, new, beside: joined_row } = match work.pop_front() {
+        let Row { old, mut new, beside: joined_row } = match work.pop_front() {
             Some(next) => next,
             None => {
                 let Some(tuple) = proposed.next() else { break };
@@ -511,6 +646,12 @@ async fn write_rows(
                 Row { old: None, new: Some(new), beside: Vec::new() }
             }
         };
+        if !fits.is_empty()
+            && let Some(new) = &mut new
+            && let Err(e) = fit(database, state, &fits, (write.verb == Verb::Update).then_some(assigned.as_slice()), new).await?
+        {
+            return Ok(Err(e));
+        }
         let made = match Box::pin(fire_before(database, state, &instead, event, &assigned, &fields, new, old.as_ref())).await? {
             Ok(Some(made)) => made,
             Ok(None) => continue,
@@ -577,7 +718,26 @@ async fn write_rows(
 
 #[cfg(test)]
 mod tests {
-    use super::{listed, without_conflict};
+    use super::{fit_of, listed, without_conflict, Fit};
+
+    #[test]
+    fn a_value_is_fitted_to_its_columns_length() {
+        let of = |oid, typmod, value: &str| {
+            let fitted = fit_of(oid, typmod).unwrap().text(value).unwrap();
+            fitted.map_err(|(code, message)| format!("{code} {message}"))
+        };
+        assert_eq!(of(1043, 7, "abc   ").as_deref(), Ok("abc"));
+        assert_eq!(of(1043, 7, "\u{e9}\u{e9}\u{e9}").as_deref(), Ok("\u{e9}\u{e9}\u{e9}"));
+        assert_eq!(of(1043, 7, "abcd").unwrap_err(), "22001 value too long for type character varying(3)");
+        assert_eq!(of(1042, 8, "abcde").unwrap_err(), "22001 value too long for type character(4)");
+        assert_eq!(of(1560, 4, "101").unwrap_err(), "22026 bit string length 3 does not match type bit(4)");
+        assert_eq!(of(1562, 2, "101").unwrap_err(), "22001 bit string too long for type bit varying(2)");
+        assert_eq!(fit_of(1700, 327686), Some(Fit::Cast("numeric(5,2)".to_string())));
+        assert_eq!(fit_of(1114, 0), Some(Fit::Cast("timestamp(0) without time zone".to_string())));
+        for (oid, typmod) in [(1043, -1), (1700, -1), (1114, -1), (23, -1), (1560, -1)] {
+            assert_eq!(fit_of(oid, typmod), None);
+        }
+    }
 
     #[test]
     fn an_insert_is_given_the_columns_it_does_not_list() {

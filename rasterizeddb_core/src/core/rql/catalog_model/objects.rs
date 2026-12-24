@@ -279,11 +279,29 @@ pub(crate) fn typed_columns(schema: &TableSchema, types: &UserTypes) -> Vec<Colu
 /// `varchar(80)` read through a view was `text`, a `numeric(10,2)` one
 /// `numeric`.
 pub(crate) async fn view_columns(database: &Arc<Database>, views: &[ViewDef], types: &UserTypes) -> Vec<(String, Vec<Column>)> {
+    view_columns_in(database, views, types, None).await
+}
+
+/// [`view_columns`] as the transaction `tx` sees the views, which may have
+/// made them.
+pub(crate) async fn view_columns_in(
+    database: &Arc<Database>,
+    views: &[ViewDef],
+    types: &UserTypes,
+    tx: Option<crate::core::mvcc::transaction::TxId>,
+) -> Vec<(String, Vec<Column>)> {
     let mut out: Vec<(String, Vec<Column>)> = Vec::new();
     for view in views.iter().filter(|v| v.kind != ViewKind::Materialized) {
-        let select = format!("SELECT * FROM {}", quote_ident(&view.name));
+        let mut select = format!("SELECT * FROM {}", quote_ident(&view.name));
+        // A description sees what is committed alone: a view of the
+        // transaction's own is written out for it.
+        if tx.is_some()
+            && let Ok(Some(expanded)) = Box::pin(crate::core::rql::views::expand(database, &select, tx, Default::default())).await
+        {
+            select = expanded;
+        }
         let fields = match Box::pin(crate::pgwire::describe_query(database, &select)).await {
-            Ok(Some((fields, true))) => fields,
+            Ok(Some((fields, exact))) if exact || tx.is_some() => fields,
             _ => Vec::new(),
         };
         let columns = fields

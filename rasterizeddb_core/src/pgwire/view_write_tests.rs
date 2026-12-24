@@ -1542,6 +1542,42 @@ async fn a_query_with_two_columns_of_one_name_fills_a_view() {
     .await;
 }
 
+/// A view's column has the length and the precision of the table's it shows, one
+/// that is computed has none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_triggers_new_row_fits_the_columns_of_the_view() {
+    check(
+        &[
+            "CREATE TABLE t (id INT PRIMARY KEY, n NUMERIC(5,2), v VARCHAR(3), c CHAR(4), ts TIMESTAMP(0), g NUMERIC, b BIT(4))",
+            "INSERT INTO t VALUES (1, 1.5, 'abc', 'ab', '2024-01-01 10:00:00', 1.234, B'1010')",
+            "CREATE VIEW low AS SELECT id, n, v, c, ts, g, b FROM t",
+            "CREATE VIEW v AS SELECT id, n AS m, v, c, ts, g, b, n + 1 AS n1, '' AS seen FROM low",
+            "CREATE FUNCTION itf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN new.seen := coalesce(new.m::text, '-') || ' ' || coalesce(new.v, '-') || ' ' || coalesce(new.g::text, '-'); RETURN new; END $$",
+            "CREATE TRIGGER tr INSTEAD OF INSERT OR UPDATE ON v FOR EACH ROW EXECUTE FUNCTION itf()",
+        ],
+        &[
+            (
+                "",
+                "INSERT INTO v (id, m, g, n1) VALUES (2, 1.23456, 1.23456, 1.23456) RETURNING m, g, n1, seen",
+                "1.23|1.23456|1.23456|1.23 - 1.23456; INSERT 0 1",
+            ),
+            ("", "INSERT INTO v (id, m) SELECT id, 2.345 FROM t RETURNING m, seen", "2.35|2.35 - -; INSERT 0 1"),
+            ("", "INSERT INTO v (id, v) VALUES (2, 'abc   ') RETURNING v, seen", "abc|- abc -; INSERT 0 1"),
+            ("", "INSERT INTO v (id, v) VALUES (2, 'abcd')", "22001 value too long for type character varying(3)"),
+            ("", "INSERT INTO v (id, c) VALUES (2, 'abcde')", "22001 value too long for type character(4)"),
+            ("", "INSERT INTO v (id, m) VALUES (2, 12345.6)", "22003 numeric field overflow"),
+            ("", "INSERT INTO v (id, ts) VALUES (2, '2024-01-01 10:00:00.7') RETURNING ts", "2024-01-01 10:00:01; INSERT 0 1"),
+            ("", "INSERT INTO v (id, b) VALUES (2, B'101')", "22026 bit string length 3 does not match type bit(4)"),
+            ("", "UPDATE v SET m = 9.999, n1 = 9.999 RETURNING m, n1, v, seen", "10.00|9.999|abc|10.00 abc 1.234; UPDATE 1"),
+            ("", "UPDATE v SET v = 'abcd'", "22001 value too long for type character varying(3)"),
+            ("", "UPDATE v SET m = 1000", "22003 numeric field overflow"),
+            ("", "ALTER VIEW v ALTER COLUMN m SET DEFAULT 7.777", "ALTER VIEW"),
+            ("", "INSERT INTO v (id) VALUES (9) RETURNING m, seen", "7.78|7.78 - -; INSERT 0 1"),
+        ],
+    )
+    .await;
+}
+
 /// What PostgreSQL does and this engine refuses, each leaving its rows as
 /// they were.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

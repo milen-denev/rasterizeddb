@@ -825,8 +825,9 @@ writes a partitioned table; and a
 `MERGE` into a view when the table has both triggers and policies for the
 view's owner, and one of them leaves a row unwritten. (`WHERE CURRENT OF` on a
 view is refused by PostgreSQL as well.) A violated check option is told without the row's values. In an
-`INSTEAD OF` trigger `NEW` has the values as they were written, not yet rounded
-or cut to a length the view's column declares. Version 1.2.9 opens a database
+`INSTEAD OF` trigger `NEW` is fitted to the length and the precision that the
+view's column has from the table; one that only a cast in the view's query gives
+(`n::numeric(4,1)`), or that an array's elements have, is not applied. Version 1.2.9 opens a database
 with such views, reads them as before, refuses writes of them and does not fire
 their triggers.
 
