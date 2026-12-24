@@ -48,8 +48,10 @@ pub(crate) fn may_ask_the_session() -> bool {
 pub(crate) fn asks_the_session(expression: &str) -> bool {
     use crate::core::sql_scan::contains_ignore_ascii_case as contains;
     const WORDS: &[&str] = &["current_user", "current_role", "session_user", "current_catalog"];
-    const CALLS: &[&str] = &["current_database", "current_setting", "pg_backend_pid", "txid_current", "pg_current_xact_id"];
-    if !["current_", "user", "backend_pid"].iter().any(|part| contains(expression, part.as_bytes())) {
+    const CALLS: &[&str] = &[
+        "current_database", "current_setting", "pg_backend_pid", "txid_current", "pg_current_xact_id", "inet_client_addr", "inet_client_port",
+    ];
+    if !["current_", "user", "backend_pid", "inet_client_"].iter().any(|part| contains(expression, part.as_bytes())) {
         return false;
     }
     // (`user` is a column's name in a query, as `session_values` reads it.)
@@ -245,6 +247,56 @@ pub(crate) fn validate(
     answerable(database, expression)
 }
 
+/// PostgreSQL's 42804 for a `DEFAULT` that is a value of the session, for the
+/// column `column`, whose type does not take one: a text there is no number.
+pub(crate) fn mistyped(expression: &str, column: &str, db_type: &DbType) -> Option<String> {
+    let from = session_type(expression)?;
+    let to = match db_type {
+        DbType::I16 => "smallint",
+        DbType::I32 => "integer",
+        DbType::I64 => "bigint",
+        DbType::F32 => "real",
+        DbType::F64 => "double precision",
+        DbType::DECIMAL => "numeric",
+        DbType::BOOL => "boolean",
+        DbType::DATE => "date",
+        DbType::TIME => "time without time zone",
+        DbType::TIMETZ => "time with time zone",
+        DbType::TIMESTAMP => "timestamp without time zone",
+        DbType::DATETIME => "timestamp with time zone",
+        DbType::INTERVAL => "interval",
+        DbType::UUID => "uuid",
+        DbType::BYTEA => "bytea",
+        DbType::JSONB => "jsonb",
+        DbType::JSONTEXT => "json",
+        _ => return None,
+    };
+    let numbers = matches!(from, "integer" | "bigint")
+        && matches!(db_type, DbType::I16 | DbType::I32 | DbType::I64 | DbType::F32 | DbType::F64 | DbType::DECIMAL);
+    (!numbers).then(|| format!("42804: column \"{column}\" is of type {to} but default expression is of type {from}"))
+}
+
+/// The type of `expression` where the whole of it is one value of the session.
+fn session_type(expression: &str) -> Option<&'static str> {
+    let text = super::column_default::peel_enclosing_parens(expression);
+    let word = text.split('(').next().unwrap_or(text).trim().to_ascii_lowercase();
+    if word.len() < text.len() {
+        let open = text.find('(')?;
+        if crate::core::sql_scan::matching_close(text, open)? + 1 != text.len() {
+            return None;
+        }
+        return Some(match word.as_str() {
+            "current_database" => "name",
+            "current_setting" => "text",
+            "pg_backend_pid" | "inet_client_port" => "integer",
+            "txid_current" => "bigint",
+            "inet_client_addr" => "inet",
+            _ => return None,
+        });
+    }
+    matches!(word.as_str(), "current_user" | "current_role" | "session_user" | "user" | "current_catalog").then_some("name")
+}
+
 /// Refuses what [`compute`] cannot run.
 fn answerable(database: &Database, expression: &str) -> Result<(), String> {
     if opens(expression, &["WITH"]) {
@@ -357,10 +409,20 @@ async fn compute(
             .await
             .map_err(|e| e.strip_prefix("subquery failed: ").map(str::to_string).unwrap_or(e))?;
         let constant = constant.trim_start().strip_prefix("SELECT ").unwrap_or(&constant);
+        let constant = without_a_name(constant);
         let literal = super::column_default::evaluate(constant, &field.db_type, database.id)?;
         Ok::<_, String>((as_written(literal, &field.db_type), same))
     })
     .await
+}
+
+/// `item`, a select item, without the name a rewrite gave it: a function's
+/// call is answered under the function's.
+fn without_a_name(item: &str) -> &str {
+    match super::join::find_keyword(item, "AS", 0) {
+        Some(at) => item[..at].trim_end(),
+        None => item,
+    }
 }
 
 /// `query`, that of `default`, with what it asks of the session in it.

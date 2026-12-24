@@ -431,7 +431,31 @@ fn unread_day(expression: &str, db_type: &DbType) -> Option<String> {
 /// only wants to know whether an expression is acceptable calls [`validate`],
 /// which consumes nothing.
 pub fn evaluate(expression: &str, db_type: &DbType, database: u64) -> Result<String, String> {
-    evaluate_in(expression, db_type, Some(database))
+    let literal = evaluate_in(expression, db_type, Some(database))?;
+    match out_of_range(&literal, db_type) {
+        Some(refusal) => Err(refusal),
+        None => Ok(literal),
+    }
+}
+
+/// PostgreSQL's refusal of the bare number `literal` where the integer type
+/// `db_type` cannot hold it. A declaration takes such a constant; the row it
+/// is given to is refused.
+pub(crate) fn out_of_range(literal: &str, db_type: &DbType) -> Option<String> {
+    let (named, least, most) = match db_type {
+        DbType::I16 => ("smallint", i64::from(i16::MIN), i64::from(i16::MAX)),
+        DbType::I32 => ("integer", i64::from(i32::MIN), i64::from(i32::MAX)),
+        DbType::I64 => ("bigint", i64::MIN, i64::MAX),
+        _ => return None,
+    };
+    let text = peel_enclosing_parens(literal);
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // (All digits: one that does not parse is too long.)
+    let fits = text.parse::<i64>().is_ok_and(|n| (least..=most).contains(&n));
+    (!fits).then(|| format!("{named} out of range"))
 }
 
 /// The literal `default` gives a row being written. Its error refuses the
@@ -498,7 +522,8 @@ pub fn validate(expression: &str, db_type: &DbType, own_scale: bool) -> Result<(
             | DbType::F64
             | DbType::DECIMAL
     );
-    if number && !literal.is_empty() && !literal.eq_ignore_ascii_case("NULL") {
+    // (One past an integer column's range is each row's to refuse.)
+    if number && !literal.is_empty() && !literal.eq_ignore_ascii_case("NULL") && out_of_range(&literal, db_type).is_none() {
         let size = if own_scale && *db_type == DbType::DECIMAL {
             crate::core::value_codec::NUMERIC_OWN_SCALE_SIZE
         } else {
@@ -798,9 +823,17 @@ fn general_default(text: &str, db_type: &DbType, database: Option<u64>) -> Resul
     {
         return Ok(format!("'{}'", crate::core::value_codec::format_timestamp_us(i64::from_le_bytes(us))));
     }
+    let value_type = made.clone();
     let text = match crate::core::rql::expr::coerce_to_public(value, &DbType::STRING) {
         crate::core::rql::expr::Value::Data { bytes, .. } => String::from_utf8_lossy(&bytes).into_owned(),
         crate::core::rql::expr::Value::Null => return Ok("NULL".to_string()),
+    };
+    // An address given to a text column names its whole mask, as its cast does.
+    let text = match &value_type {
+        DbType::INET if matches!(db_type, DbType::STRING | DbType::CHAR) && !text.contains('/') => {
+            format!("{text}/{}", if text.contains(':') { 128 } else { 32 })
+        }
+        _ => text,
     };
     Ok(if is_integer_type(db_type) || matches!(db_type, DbType::F32 | DbType::F64 | DbType::DECIMAL | DbType::BOOL) {
         text

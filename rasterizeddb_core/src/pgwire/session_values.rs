@@ -1,7 +1,8 @@
 //! What a statement reads of its session, as the literals they are for it:
 //! `current_user`, `session_user`, `current_role`, `current_catalog`,
 //! `current_database()`, `current_schemas(…)`, `pg_backend_pid()`,
-//! `pg_is_in_recovery()` and `current_setting(…)`.
+//! `pg_is_in_recovery()`, `inet_client_addr()`, `inet_client_port()` and
+//! `current_setting(…)`.
 //!
 //! Each was "column \"current_user\" does not exist" or "function … is not
 //! supported yet": the row evaluator has no session to read. An ORM and a
@@ -636,6 +637,7 @@ static SESSION_WORDS: std::sync::LazyLock<aho_corasick::AhoCorasick> = std::sync
             "now",
             "pg_backend_pid",
             // rewrite_values
+            "inet_client_",
             "pg_is_in_recovery",
             "_wal_",
             "txid_current",
@@ -651,6 +653,7 @@ static SESSION_WORDS: std::sync::LazyLock<aho_corasick::AhoCorasick> = std::sync
 /// What [`rewrite_values`] looks for before it reads a statement.
 const VALUE_WORDS: &[&str] = &[
     "current_", "session_user", "pg_backend_pid", "pg_is_in_recovery", "_privilege", "pg_has_role", "_wal_", "txid_current",
+    "inet_client_",
 ];
 
 /// The run-time parameters `pg_settings` lists: the ones `SHOW` answers.
@@ -1352,7 +1355,7 @@ fn rewrite_values(sql: &str, session: &Session) -> Result<Option<String>, (&'sta
             (
                 "current_database" | "pg_backend_pid" | "pg_is_in_recovery" | "current_schemas" | "current_setting" | "pg_current_wal_lsn"
                 | "pg_current_wal_flush_lsn" | "pg_current_wal_insert_lsn" | "pg_last_wal_receive_lsn" | "pg_last_wal_replay_lsn"
-                | "txid_current" | "pg_current_xact_id",
+                | "txid_current" | "pg_current_xact_id" | "inet_client_addr" | "inet_client_port",
                 true,
             ) => {
                 let open = j + gap;
@@ -1364,6 +1367,15 @@ fn rewrite_values(sql: &str, session: &Session) -> Result<Option<String>, (&'sta
                 let value = match word.as_str() {
                     "current_database" if args.is_empty() => Some(literal(session.database)),
                     "pg_backend_pid" if args.is_empty() => Some(session.backend_pid.to_string()),
+                    "inet_client_addr" if args.is_empty() => Some(match crate::core::cancel::client_of(session.backend_pid) {
+                        // (Not `::inet`, which a text column's default drops.)
+                        Some((ip, _)) => format!("CAST('{ip}' AS inet)"),
+                        None => "NULL::inet".to_string(),
+                    }),
+                    "inet_client_port" if args.is_empty() => Some(match crate::core::cancel::client_of(session.backend_pid) {
+                        Some((_, port)) => port.to_string(),
+                        None => "NULL::integer".to_string(),
+                    }),
                     // No server here replays another's log as a hot
                     // standby: a replica applies its peer's commits as
                     // ordinary transactions. `pg_dump` asks this first.

@@ -1363,6 +1363,14 @@ pub fn activities() -> Vec<(i32, Activity)> {
     out
 }
 
+/// Where the client of the session `pid` speaks from: `None` when it is not
+/// over TCP, and for no session.
+pub(crate) fn client_of(pid: i32) -> Option<(std::net::IpAddr, u16)> {
+    let session = registry().lock().unwrap_or_else(|e| e.into_inner()).get(&pid).cloned()?;
+    let activity = session.activity.lock().unwrap_or_else(|e| e.into_inner());
+    Some((activity.client_addr?.to_canonical(), activity.client_port?))
+}
+
 /// See [`SessionCancel::fold`].
 #[cfg(feature = "sharding")]
 #[derive(Debug, Default)]

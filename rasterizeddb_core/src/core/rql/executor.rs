@@ -20663,6 +20663,18 @@ async fn declare_calls(
     tx: TxId,
 ) -> Result<(), String> {
     crate::core::rql::stored_calls::declare_table(database, create_table, tx).await?;
+    // (An entry of a Raft group's log was judged by its leader, which may be
+    // of a release that takes more.)
+    let judged = repeated::applies_an_entry(database, tx);
+    if !judged {
+        let columns: Vec<(String, crate::core::db_type::DbType)> =
+            create_table.columns.iter().map(|c| (c.name.clone(), c.data_type.clone())).collect();
+        let kept = create_table.defaults.iter().filter(|d| d.identity.is_none()).map(|d| &d.expression);
+        let kept = kept.chain(create_table.checks.iter().map(|c| &c.expression));
+        for expression in kept.chain(create_table.generated.iter().map(|g| &g.expression)) {
+            known_functions(database, &columns, expression)?;
+        }
+    }
     for default in create_table.defaults.iter().filter(|d| d.identity.is_none()) {
         // One that calls no function was judged as the statement was read.
         if default.written.is_none() && !crate::core::rql::functions::calls_an_unknown_function(&default.expression) {
@@ -20671,6 +20683,11 @@ async fn declare_calls(
         let Some(column) = create_table.columns.iter().find(|c| c.name.eq_ignore_ascii_case(&default.column)) else {
             continue;
         };
+        if !judged
+            && let Some(message) = crate::core::rql::table_defaults::mistyped(&default.expression, &column.name, &column.data_type)
+        {
+            return Err(message);
+        }
         let own_scale = column.data_type == crate::core::db_type::DbType::DECIMAL
             && !create_table
                 .type_modifiers
@@ -20685,6 +20702,37 @@ async fn declare_calls(
         )?;
     }
     Ok(())
+}
+
+/// Refuses `expression`, one a table with `columns` keeps, where it calls a
+/// function there is none of (42883).
+fn known_functions(database: &Database, columns: &[(String, crate::core::db_type::DbType)], expression: &str) -> Result<(), String> {
+    use crate::core::db_type::DbType;
+    if !crate::core::rql::functions::calls_an_unknown_function(expression) {
+        return Ok(());
+    }
+    let named = |t: &DbType| match t {
+        DbType::STRING => "text",
+        DbType::CHAR => "character",
+        DbType::I16 => "smallint",
+        DbType::I32 => "integer",
+        DbType::I64 => "bigint",
+        DbType::F32 => "real",
+        DbType::F64 => "double precision",
+        DbType::DECIMAL => "numeric",
+        DbType::BOOL => "boolean",
+        DbType::UUID => "uuid",
+        DbType::DATE => "date",
+        DbType::TIMESTAMP => "timestamp without time zone",
+        DbType::DATETIME => "timestamp with time zone",
+        DbType::INTERVAL => "interval",
+        DbType::JSONB => "jsonb",
+        DbType::JSONTEXT => "json",
+        DbType::BYTEA => "bytea",
+        _ => "unknown",
+    };
+    let columns: Vec<(String, String)> = columns.iter().map(|(n, t)| (n.clone(), named(t).to_string())).collect();
+    crate::pgwire::undefined_function(database, &columns, expression).map_or(Ok(()), Err)
 }
 
 /// PostgreSQL's refusals of a `CREATE TABLE`'s generation expressions; see
@@ -24895,11 +24943,27 @@ fn compile_check_lowered(
     // where the rewriter cannot negate the expression (a bare `CASE`),
     // `(check) IS FALSE`, which is the same question.
     let mut lowered = Err(String::new());
+    // Names resolve among the columns a client sees; the companions are read
+    // only when the row is.
+    let visible = crate::core::rql::nullable::visible_fields(fields_sv);
+    // Whether `question` has an operand a query's scan leaves to the
+    // evaluator. A check's plan has none of those: it read `(n + 1)::text` as
+    // the number it casts, and compared that with a text.
+    let evaluated = |question: &str| {
+        use crate::core::tokenizer::predicate_rewrite::{LIFTED_OPEN, rewrite_scan_where};
+        !expression.contains(crate::core::rql::check::CHECK_REGEXP_LIKE)
+            && rewrite_scan_where(question, fields_sv).is_ok_and(|text| text.as_bytes().contains(&LIFTED_OPEN))
+    };
     for question in [format!("NOT ({})", expression), format!("({}) IS FALSE", expression)] {
         let attempt = crate::core::tokenizer::predicate_rewrite::rewrite_where(&question, fields_sv);
         if let Ok(text) = &attempt {
             if let Ok(condition) = crate::core::rql::expr::parse_cond(text, fields) {
                 return Ok(CompiledCheck::Violation(condition));
+            }
+            if evaluated(&question)
+                && let Ok(condition) = crate::core::rql::expr::parse_cond(expression, &visible)
+            {
+                return Ok(CompiledCheck::Direct(condition));
             }
             // The scan's predicate engine reads more than the condition
             // evaluator: run it.
@@ -24924,9 +24988,6 @@ fn compile_check_lowered(
             lowered = attempt;
         }
     }
-    // Names resolve among the columns a client sees; the companions are read
-    // only when the row is.
-    let visible = crate::core::rql::nullable::visible_fields(fields_sv);
     // A regular expression's `(f(…) = TRUE)` is what the rewriter reads; the
     // condition reader takes the call itself, which a comparison or a NOT
     // around it then reads (`(s ~ 'a') = false`, `NOT (s ~ 'x')`).
@@ -27520,6 +27581,11 @@ async fn add_check_constraint(
     if let Err(e) = Box::pin(crate::core::rql::stored_calls::declare(database, &mut expression, &mut written, tx)).await {
         return ddl_error(&e);
     }
+    if !repeated::applies_an_entry(database, tx)
+        && let Err(e) = known_functions(database, &field_kinds(&schema.fields), &expression)
+    {
+        return ddl_error(&e);
+    }
 
     // It must compile, or it would be stored and then skipped on every write.
     let unenforced = match compile_check(&expression, &schema.fields) {
@@ -28612,6 +28678,21 @@ async fn execute_alter_table_action(
             // wrote. The rows are rewritten under the new layout instead.
             // A default is validated before anything is written, so a bad
             // expression fails the statement rather than half of it.
+            if !repeated::applies_an_entry(database, tx)
+                && let Some(kept) = default.as_deref().or(generated.as_deref())
+            {
+                if let Err(e) = known_functions(database, &field_kinds(&schema.fields), kept) {
+                    return ddl_error(&e);
+                }
+                if default.is_some() {
+                    let refusal = crate::core::rql::table_defaults::mistyped(kept, &name, &db_type)
+                        // Its value is every row's, those there are to come too.
+                        .or_else(|| crate::core::rql::column_default::out_of_range(kept, &db_type));
+                    if let Some(message) = refusal {
+                        return ddl_error(&message);
+                    }
+                }
+            }
             if let Some(expression) = default.as_deref() {
                 let own_scale = db_type == crate::core::db_type::DbType::DECIMAL
                     && crate::core::rql::type_modifier::numeric_keeps_own_scale(modifier);
@@ -29833,6 +29914,12 @@ async fn execute_alter_table_action(
             {
                 let own_scale = field.db_type == crate::core::db_type::DbType::DECIMAL
                     && !schema.type_modifiers.iter().any(|m| !m.is_deleted && m.column.eq_ignore_ascii_case(&name));
+                if let Err(e) = known_functions(database, &[], &stored) {
+                    return ddl_error(&e);
+                }
+                if let Some(message) = crate::core::rql::table_defaults::mistyped(&stored, &field.name, &field.literal_type()) {
+                    return ddl_error(&message);
+                }
                 if let Some(message) = crate::core::rql::user_types::refused_default(&schema, &name, &stored) {
                     return ddl_error(&message);
                 }
