@@ -1796,7 +1796,12 @@ impl LocalStorageProvider {
     /// Cuts what a failed append left back off the file, which ended at `at`.
     fn cut_failed_append(&self, file: &std::fs::File, at: u64, what: &str, why: &io::Error) {
         match self.inplace.cut_back(at, || cut_append_file(file, &self.file_str, at)) {
-            Ok(true) => {}
+            // A checkpoint may have sampled the length with the bytes in it.
+            Ok(true) => {
+                if let Err(e) = crate::core::wal::lower_floor_for(&self.location, Path::new(&self.file_str), at) {
+                    error!("{}: could not lower its durable floor after a cut: {}", self.file_str, e);
+                }
+            }
             Ok(false) => error!(
                 "{what} {} failed ({why}) and was not cut back: another write made the file longer",
                 self.file_str
