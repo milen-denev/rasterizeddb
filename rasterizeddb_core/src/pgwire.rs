@@ -4290,7 +4290,7 @@ struct SessionState {
     /// The values of a statement's PL/pgSQL calls, run in the transaction that
     /// is open for them, and the statement's text: taken by that statement as
     /// it runs (`trigger_exec::rest_in_own_block`).
-    plpgsql_values: Option<(String, Vec<Option<String>>)>,
+    plpgsql_values: Option<(String, trigger_exec::RanValues)>,
     /// The tables the statement running now made for itself
     /// (`declared_partition_statements::crdb`): the session's role may do
     /// anything with them, though no catalogue says they are its own.

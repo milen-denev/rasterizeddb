@@ -214,3 +214,40 @@ async fn an_upsert_of_many_rows_of_a_columnar_table() {
     ])
     .await;
 }
+
+/// A function that writes is run for the rows there are, and for none in a
+/// branch, a condition or a `LIMIT 0` that gives none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_is_not_run_for_no_row() {
+    agree(&[
+        ("!create table fl (id serial, v int)", &[]),
+        ("!create table ft (id int primary key, a int)", &[]),
+        ("!insert into ft values (1,1),(2,2)", &[]),
+        ("!create function fw(x int) returns int language plpgsql as $$ begin insert into fl(v) values (x); return x; end $$", &[]),
+        ("select fw(5) from ft where id = 9 union all select 3", &["3"]),
+        ("select string_agg(v::text, ' ' order by id) from fl", &["NULL"]),
+        ("select fw(6) from ft where id = 1 and a = 7 union all select 3", &["3"]),
+        ("select string_agg(v::text, ' ' order by id) from fl", &["NULL"]),
+        ("select fw(7) from ft where id = 1 limit 0", &[]),
+        ("select fw(8) from ft where id = 1 offset 1", &[]),
+        ("select fw(9) where false", &[]),
+        ("select fw(10) where false union all select 1", &["1"]),
+        ("select fw(11) from ft where false", &[]),
+        ("select fw(12) from ft where id = 9", &[]),
+        ("select fw(13) from ft where id = 1 union all select 3 limit 1", &["13"]),
+        ("select fw(14) from ft where a = 7 union all select fw(15) from ft where id = 2", &["15"]),
+        ("select 1 union all select fw(17) from ft where id = 9", &["1"]),
+        ("select string_agg(v::text, ' ' order by id) from fl", &["8 13 15"]),
+        ("select fw(18) from ft order by id limit 1", &["18"]),
+        ("select fw(19) limit 0", &[]),
+        ("select string_agg(v::text, ' ' order by id) from fl", &["8 13 15 18"]),
+        ("with q as (select id from ft where id > 5) select fw(20) from q union all select 4", &["4"]),
+        ("select fw(21), a from ft where a = 7 group by a", &[]),
+        ("select count(*), fw(22) from ft where id = 9", &["0,22"]),
+        ("!insert into ft select 7, fw(23) from ft where a = 9 returning fw(24)", &[]),
+        ("select fw(25) from ft where id = 1 union all select 3 order by 1", &["3", "25"]),
+        ("(select fw(26) from ft where a = 9) union all (select fw(27) from ft where id = 2)", &["27"]),
+        ("select string_agg(v::text, ' ' order by id) from fl", &["8 13 15 18 22 25 27"]),
+    ])
+    .await;
+}
