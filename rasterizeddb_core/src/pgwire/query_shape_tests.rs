@@ -598,6 +598,20 @@ const PLPGSQL_ROWS_FOR_EACH_ROW_AROUND_THE_CALL: &[Answer] = &[
 ];
 const PLPGSQL_ROWS_FOR_EACH_ROW_AROUND_THE_CALL_REFUSED: &[Refusal] = &[];
 
+/// A `character(n)` beside a query in a COALESCE keeps its blanks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_padded_value_beside_a_query_in_a_coalesce() {
+    let setup = ["CREATE TABLE t (id int, c char(4), v text)", "INSERT INTO t VALUES (1, 'a', 'a'), (2, 'b', 'b')"];
+    let cases: &[Answer] = &[
+        ("SELECT coalesce((SELECT 'a'::char(3)), max(c)) FROM t", "a  "),
+        ("SELECT coalesce((SELECT c FROM t WHERE id = 9), max(c)) FROM t", "b   "),
+        ("SELECT coalesce((SELECT c FROM t WHERE id = 9), max(v), 'zz ') FROM t", "b"),
+        ("SELECT coalesce((SELECT v FROM t WHERE id = 9), max(c)) FROM t", "b"),
+        ("SELECT coalesce(max(c), (SELECT 'a'::char(3))) FROM t", "b   "),
+    ];
+    check("a_padded_value_beside_a_query_in_a_coalesce", &setup, cases, &[]).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn plpgsql_rows_for_each_row_around_the_call() {
     check("plpgsql_rows_for_each_row_around_the_call", PLPGSQL_ROWS_FOR_EACH_ROW_AROUND_THE_CALL_SETUP, PLPGSQL_ROWS_FOR_EACH_ROW_AROUND_THE_CALL, PLPGSQL_ROWS_FOR_EACH_ROW_AROUND_THE_CALL_REFUSED).await;
