@@ -127,16 +127,29 @@ fn driving_relation(plan: &crate::core::rql::join::JoinPlan, database: &Database
     Some((spec, limit.saturating_add(plan.offset.unwrap_or(0))))
 }
 
+/// Whether rows ordered by `by` come one by one from the index of a key of
+/// the table, and so are computed one by one, as PostgreSQL does. Any other
+/// order sorts rows that are computed already, and meets the error of one
+/// before it gives the first.
+fn led_by_a_key(by: &str, schema: &crate::core::row::schema::TableSchema) -> bool {
+    let first = by.split([',', ' ']).next().unwrap_or("").trim_matches('"');
+    let leads = |key: &str| key.split(',').next().is_some_and(|c| c.trim().trim_matches('"').eq_ignore_ascii_case(first));
+    schema.primary_key.as_deref().is_some_and(leads)
+        || schema.unique_keys.iter().any(|k| !k.is_deleted && k.predicate.is_none() && k.columns.first().is_some_and(|c| leads(c)))
+}
+
 /// A join statement: read a page of its first relation at a time when its
 /// page allows ([`driving_relation`]), whole otherwise.
-async fn execute_join(sql: &str, database: Arc<Database>, tx: TxId) -> Vec<u8> {
+///
+/// `own`: its rows are the client's, and not another statement's to use.
+async fn execute_join(sql: &str, database: Arc<Database>, tx: TxId, own: bool) -> Vec<u8> {
     if join_pages_switch().load(std::sync::atomic::Ordering::Relaxed) {
         // The first relation's rows asked for, as a multiple of the rows the
         // statement needs.
         let mut factor = 4u64;
         loop {
             let mut page = None;
-            let answer = Box::pin(execute_join_with(sql, database.clone(), tx, Some(factor), &mut page)).await;
+            let answer = Box::pin(execute_join_with(sql, database.clone(), tx, own, Some(factor), &mut page)).await;
             // Not a statement to page (the answer is then the whole join's),
             // or one that failed: either way this is its answer.
             let Some(page) = page else { return answer };
@@ -157,7 +170,7 @@ async fn execute_join(sql: &str, database: Arc<Database>, tx: TxId) -> Vec<u8> {
         }
     }
     let mut page = None;
-    Box::pin(execute_join_with(sql, database, tx, None, &mut page)).await
+    Box::pin(execute_join_with(sql, database, tx, own, None, &mut page)).await
 }
 
 /// [`execute_join`]'s one attempt. With `factor`, and a statement
@@ -169,6 +182,7 @@ async fn execute_join_with(
     sql: &str,
     database: Arc<Database>,
     tx: TxId,
+    own: bool,
     factor: Option<u64>,
     page: &mut Option<JoinPage>,
 ) -> Vec<u8> {
@@ -549,6 +563,9 @@ async fn execute_join_with(
                 let mut result = vec![2u8];
                 match crate::core::rql::join::project_serialized(&plan, &combined, &mut result) {
                     Ok(()) => result,
+                    // Read in parts: the rows before the one that fails are
+                    // given first (`row::late_error`).
+                    Err(e) if own && result.len() > 1 && crate::core::row::late_error::keep(&e) => result,
                     Err(e) => {
                         error!("Join projection failed: {}", e);
                         error(&e)
@@ -11488,7 +11505,7 @@ async fn execute_union_inner(
             Err(e) if onward.is_some() && crate::core::row::late_error::keep(e.strip_prefix("subquery failed: ").unwrap_or(&e)) => break,
             Err(e) => {
                 error!("UNION branch failed: {}", e);
-                return ddl_error(&e);
+                return ddl_error(e.strip_prefix("subquery failed: ").unwrap_or(&e));
             }
         };
         let put = match &mut onward {
@@ -35661,7 +35678,13 @@ async fn execute_with_need_inner(
             // A joined SELECT has one schema and one RowFetch per relation, so
             // it takes its own path rather than the single-table plan.
             if crate::core::rql::join::statement_has_join(&query_rows.query) {
-                return Box::pin(execute_join(&query_rows.query, database, tx)).await;
+                if depth == 0 && need == SubqueryNeed::All {
+                    crate::core::row::row_stream::claim(
+                        |of| matches!(of, crate::core::row::row_stream::Statement::Text(text) if *text == query_rows.query),
+                    );
+                }
+                let own = crate::core::row::row_stream::take_claimed().is_some();
+                return Box::pin(execute_join(&query_rows.query, database, tx, own)).await;
             }
 
             // Handle query rows
@@ -37223,7 +37246,7 @@ async fn execute_query_rows_body(
     // (`row::late_error`): not where a row is only known with the others.
     let ends_at_an_error = stream.is_some()
         && crate::core::row::late_error::watched()
-        && query_row.order_by.is_none()
+        && query_row.order_by.as_deref().is_none_or(|by| led_by_a_key(by, &schema))
         && !(distinct || has_distinct_on || has_windows || has_order_exprs || row_lock.is_some());
     // Nothing below is left to do to a row but what the scan was told to:
     // its rows are the client's as it makes them.

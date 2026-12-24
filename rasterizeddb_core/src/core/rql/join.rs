@@ -2817,6 +2817,9 @@ pub fn project(plan: &JoinPlan, combined: Joined<'_>) -> Result<Vec<Row>, String
 /// 1.5 KB elements. `ORDER BY` sorts row indices, not rows (an expression sort
 /// used to move a 1584-byte `(keys, Row)` element per swap), and `DISTINCT`
 /// keeps a hash table of row indices rather than a byte copy of every row.
+///
+/// Where nothing sorts or merges the rows, an error leaves in `out` the rows
+/// before the one it was met at.
 pub fn project_serialized(plan: &JoinPlan, combined: &Joined<'_>, out: &mut Vec<u8>) -> Result<(), String> {
     let mut projector = Projector::new(plan);
 
@@ -2844,7 +2847,11 @@ pub fn project_serialized(plan: &JoinPlan, combined: &Joined<'_>, out: &mut Vec<
         let take = plan.limit.map_or(usize::MAX, |l| l as usize);
         for (t, tuple) in combined.iter().skip(skip).take(take).enumerate() {
             stop_if_cancelled(t)?;
-            projector.row(tuple).extend_serialized(out);
+            let row = projector.row(tuple);
+            if projector.expression_failure.is_some() {
+                break;
+            }
+            row.extend_serialized(out);
         }
         return projector.finish();
     }

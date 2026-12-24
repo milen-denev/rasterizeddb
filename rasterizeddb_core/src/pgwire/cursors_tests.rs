@@ -608,6 +608,39 @@ async fn a_read_that_fails_at_a_late_row_gives_the_rows_before_it() {
     }
 }
 
+/// The same over a join, over a `UNION ALL`, and in the order of a key; what
+/// is sorted or made distinct first fails before its first row, as in
+/// PostgreSQL 18.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_join_that_fails_at_a_late_row_gives_the_rows_before_it() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE la (a int PRIMARY KEY, x int)").await;
+    ok(&db, &mut s, "CREATE TABLE lb (b int PRIMARY KEY, y int)").await;
+    ok(&db, &mut s, "INSERT INTO la SELECT g, g FROM generate_series(1, 8) g").await;
+    ok(&db, &mut s, "INSERT INTO lb SELECT g, g FROM generate_series(1, 8) g").await;
+    for (query, before) in [
+        ("SELECT a, 60 / (6 - y) FROM la JOIN lb ON a = b", 5),
+        ("SELECT a, 60 / (6 - x) FROM la ORDER BY a", 5),
+        ("SELECT a, 60 / (3 - x) FROM la ORDER BY a DESC", 5),
+        ("SELECT a, x FROM la UNION ALL SELECT b, 60 / (6 - y) FROM lb", 13),
+        ("SELECT a, 60 / (6 - x) FROM la ORDER BY x", 0),
+        ("SELECT a, 60 / (6 - x) FROM la UNION SELECT b, y FROM lb", 0),
+        ("SELECT DISTINCT a, 60 / (6 - y) FROM la JOIN lb ON a = b", 0),
+        // Another statement's rows fail it whole.
+        ("SELECT q FROM (SELECT 60 / (6 - y) AS q FROM la JOIN lb ON a = b ORDER BY y OFFSET 0) s", 0),
+    ] {
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &format!("DECLARE c CURSOR FOR {query}")).await;
+        if before > 0 {
+            assert_eq!(ok(&db, &mut s, &format!("FETCH {before} FROM c")).await.len(), before, "{query}");
+        }
+        refused(&db, &mut s, "FETCH 1 FROM c", "22012").await;
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert_eq!(send_frames(&db, &mut s, query).await.as_deref(), Some("22012"), "{query}");
+    }
+}
+
 /// Runs a statement, and the code of its error, if it has one.
 async fn send_frames(db: &Arc<Database>, s: &mut Session, sql: &str) -> Option<String> {
     super::owner_tests::send(db, s, sql).await.err().map(|e| code(&e).to_string())

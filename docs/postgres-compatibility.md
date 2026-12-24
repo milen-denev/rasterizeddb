@@ -610,8 +610,9 @@ What differs from PostgreSQL:
   `FOR UPDATE` locks every row at once. The first row does not come sooner than
   without a cursor, but the client reads the result in parts. A select-list
   expression that fails at a late row (a division by zero) fails the `FETCH`, or
-  the `Execute` with a row limit, that reaches that row, as in PostgreSQL. An
-  error at a row in a `WHERE`, a sort, `DISTINCT`, an aggregate or a window is
+  the `Execute` with a row limit, that reaches that row, as in PostgreSQL: in a
+  read of one table, a join or a `UNION ALL`, unsorted or, of one table, in the
+  order of a key. An error at a row in a `WHERE`, a sort, `DISTINCT`, an aggregate or a window is
   the first `FETCH`'s that asks for a row (or the first `Execute`'s), where
   PostgreSQL gives the rows a `WHERE` passed before it. It is the `DECLARE`'s
   for a `WITH HOLD` cursor, which PostgreSQL fails at the `COMMIT`, and for a
