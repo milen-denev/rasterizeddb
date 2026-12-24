@@ -8,7 +8,8 @@
 //! without one the tests say so and pass. Build it with `sharding_2pc`, as
 //! the releases are: writes of a reference table through a gateway are only
 //! tested on such a one. `RDB_GATEWAY_BIN` runs another gateway (an older
-//! one, against a newer shard).
+//! one, against a newer shard: one before 1.2.10 does not tell the shard that
+//! its client named it, and DDL over a spread table's rows is refused then).
 //!
 //! And what every shard runs on its own rows alone: DDL, VACUUM, TRUNCATE.
 
@@ -494,6 +495,87 @@ async fn every_shard_runs_a_schema_change_on_its_own_rows() {
             let got = simple(&r.ddl[i], sql).await;
             r.check(&format!("{sql}, connection {i}"), got.chars().take(11).collect(), "ERROR RDB02");
         }
+    }
+
+    // Nor does one that a gateway sends to a shard of its own choice, as a
+    // DO block, a function call or several statements in one Query: done there
+    // alone, the other shard would keep its rows, or its schema.
+    r.ddl("CREATE FUNCTION empty_part() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN TRUNCATE part; RETURN 1; END $$").await;
+    let before = simple(&reader, "SELECT * FROM part ORDER BY id").await;
+    let unasked = [
+        "BEGIN; TRUNCATE part; COMMIT",
+        "BEGIN; ALTER TABLE part ALTER COLUMN n SET NOT NULL; COMMIT",
+        "DO $$ BEGIN TRUNCATE part; END $$",
+        "SELECT empty_part()",
+        "DO $$ BEGIN ALTER TABLE part ADD COLUMN x TEXT DEFAULT 'x'; END $$",
+        "DO $$ BEGIN ALTER TABLE part ALTER COLUMN n TYPE BIGINT; END $$",
+        "DO $$ BEGIN ALTER TABLE part ADD CONSTRAINT more CHECK (v > 1); END $$",
+        "DO $$ BEGIN CREATE UNIQUE INDEX part_twice ON part (id, v, n); END $$",
+    ];
+    let refused = |got: String| got.starts_with("ERROR RDB02").then(|| "RDB02".to_string()).unwrap_or(got);
+    for sql in unasked {
+        let got = refused(simple(&reader, sql).await);
+        let _ = reader.simple_query("ROLLBACK").await;
+        r.check(&format!("{sql}, through a gateway"), got, "RDB02");
+    }
+    for sql in ["DO $$ BEGIN TRUNCATE part; END $$", "SELECT empty_part()"] {
+        let got = match reader.execute(sql, &[]).await {
+            Err(e) => refused(format!("ERROR {}", text(&e))),
+            Ok(n) => format!("{n} rows"),
+        };
+        r.check(&format!("{sql}, prepared, through a gateway"), got, "RDB02");
+    }
+    let got = simple(&reader, "SELECT * FROM part ORDER BY id").await;
+    r.check("the rows after what was refused", got, &before);
+
+    // A client that names the shard gets it there, for as long as it does,
+    // and the next client of its pooled session does not.
+    let key = |shard: usize| keys.iter().find(|k| shard_of(**k) == shard).unwrap();
+    let there = |shard: usize| keys.iter().filter(|k| shard_of(**k) == shard).count().to_string();
+    r.ddl("CREATE TABLE named (id BIGINT PRIMARY KEY) PARTITION BY HASH (id)").await;
+    for k in &keys {
+        reader.simple_query(&format!("INSERT INTO named (id) VALUES ({k})")).await.unwrap();
+    }
+    let empty = "DO $$ BEGIN TRUNCATE named; END $$";
+    for round in ["first", "second"] {
+        let c = connect(r.cluster.gateways[0]).await;
+        let got = refused(simple(&c, empty).await);
+        r.check(&format!("{round} client, no route key"), got, "RDB02");
+        c.simple_query(&format!("SET rdb.route_key = {}", key(1))).await.unwrap();
+        let got = simple(&c, empty).await;
+        r.check(&format!("{round} client, a route key"), got, "");
+        c.simple_query(&format!("SET rdb.route_key = {}", key(0))).await.unwrap();
+        c.simple_query("BEGIN").await.unwrap();
+        let got = simple(&c, empty).await;
+        r.check(&format!("{round} client, another route key, in a block"), got, "");
+        c.simple_query("ROLLBACK").await.unwrap();
+        c.simple_query("RESET rdb.route_key").await.unwrap();
+        let got = refused(simple(&c, empty).await);
+        r.check(&format!("{round} client, the route key gone"), got, "RDB02");
+        c.simple_query("BEGIN").await.unwrap();
+        c.simple_query(&format!("SET LOCAL rdb.route_key = {}", key(0))).await.unwrap();
+        let got = simple(&c, empty).await;
+        r.check(&format!("{round} client, a route key for one block"), got, "");
+        c.simple_query("ROLLBACK").await.unwrap();
+        let got = refused(simple(&c, empty).await);
+        r.check(&format!("{round} client, after that block"), got, "RDB02");
+        c.simple_query(&format!("SET rdb.route_key = {}", key(0))).await.unwrap();
+        c.simple_query("SELECT 1").await.unwrap();
+        drop(c);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    let got = simple(&reader, "SELECT count(*) FROM named").await;
+    r.check("only the shard that was named is empty", got, &there(0));
+
+    // A migration run again finds its column there and does nothing.
+    r.ddl("CREATE TABLE again (id BIGINT PRIMARY KEY, w INT) PARTITION BY HASH (id)").await;
+    for i in 0..2 {
+        let got = simple(&r.ddl[i], "ALTER TABLE again ADD COLUMN IF NOT EXISTS w SERIAL").await;
+        r.check(&format!("a SERIAL column that is there, connection {i}"), got, "");
+        let got = simple(&r.ddl[i], "SELECT to_regclass('again_w_seq') IS NULL").await;
+        r.check(&format!("no sequence for a column that is there, connection {i}"), got, "t");
+        let got = simple(&r.ddl[i], "ALTER TABLE again ADD COLUMN IF NOT EXISTS z SERIAL").await;
+        r.check(&format!("a new SERIAL column, connection {i}"), got.chars().take(11).collect(), "ERROR 0A000");
     }
 
     // Emptied on one shard, the other's rows stay until it is asked too.
