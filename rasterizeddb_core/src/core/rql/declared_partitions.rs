@@ -1910,8 +1910,13 @@ impl RowBound {
         if self.rule.takes(values) {
             return Ok(());
         }
-        Err(format!("new row for relation \"{}\" violates partition constraint", self.table))
+        Err(outside_its_partition(&self.table))
     }
+}
+
+/// PostgreSQL's refusal of a row the partition `table` does not take.
+pub(crate) fn outside_its_partition(table: &str) -> String {
+    format!("new row for relation \"{table}\" violates partition constraint")
 }
 
 /// Whether `name` is certainly no partition of a declared parent: asked by

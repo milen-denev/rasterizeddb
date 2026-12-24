@@ -776,6 +776,8 @@ and `WHERE n > 5` names none (42P10). Of several partial indexes over the same
 columns, only those are the arbiter's; a clash on another is raised (23505). A
 `DO UPDATE` whose `WHERE` names more than one of them is refused with 0A000.
 
+An `ON CONFLICT DO UPDATE` that would give a row another partition's key is
+refused with `0A000`, `invalid ON UPDATE specification`, as in PostgreSQL.
 Two rows of one `INSERT … ON CONFLICT DO UPDATE` with the same arbiter key
 refuse the statement with 21000, as in PostgreSQL, the keys compared as each
 column stores them: `5.0` and `5.00`, `'A0EE…'` and `'a0ee…'`, `'2020-01-01'`

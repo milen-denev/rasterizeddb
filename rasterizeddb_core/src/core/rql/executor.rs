@@ -15617,6 +15617,12 @@ async fn apply_conflict_update(
     let response = CONFLICT_UPDATE_DEPTH
         .scope(depth, execute_with_context_boxed(purpose, database.clone(), depth, tx))
         .await;
+    if response.first() == Some(&3)
+        && let Some(entry) = target.as_ref()
+        && response[1..].starts_with(crate::core::rql::declared_partitions::outside_its_partition(&entry.schema.name).as_bytes())
+    {
+        return ddl_error(CONFLICT_MOVE_REFUSAL);
+    }
     let wrote = match response.first() {
         Some(0) => affected_by(&response).is_some_and(|n| n > 0),
         Some(2) => response.len() > 1,
@@ -15748,9 +15754,9 @@ tokio::task_local! {
 }
 
 /// PostgreSQL's refusal of an `ON CONFLICT DO UPDATE` whose `SET` moves the
-/// row to another partition; "not supported" makes it 0A000, as there.
-pub(crate) const CONFLICT_MOVE_REFUSAL: &str = "invalid ON UPDATE specification: the result tuple would appear in a \
-     different partition than the original tuple (moving a row by ON CONFLICT DO UPDATE is not supported)";
+/// row to another partition.
+pub(crate) const CONFLICT_MOVE_REFUSAL: &str = "0A000: invalid ON UPDATE specification \
+     (DETAIL: The result tuple would appear in a different partition than the original tuple.)";
 
 /// Whether the uniqueness violation `error` is one an `ON CONFLICT` naming
 /// `columns` or `constraint` absorbs: any, when it names neither; otherwise

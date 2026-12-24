@@ -3686,6 +3686,13 @@ async fn fire_write(
         let stored = match written? {
             Ok(rows) => rows,
             Err(e) => {
+                // An upsert moves no row to another partition.
+                if event == Event::Update
+                    && upsert.is_some()
+                    && e.starts_with(crate::core::rql::declared_partitions::outside_its_partition(table).as_str())
+                {
+                    return Ok(Err(failure(crate::core::rql::executor::CONFLICT_MOVE_REFUSAL.to_string())));
+                }
                 let e = failure(e);
                 // An upsert's new row was asked for above.
                 if let (Some(checks), Some(new)) = (rls_check.filter(|_| event != Event::Insert || upsert.is_none()), &new)
