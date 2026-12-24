@@ -63,7 +63,7 @@ enum Shape {
 
 /// The columns of the table or view `name`, as the session sees it.
 async fn columns_of(database: &Arc<Database>, state: &mut SessionState, name: &str) -> io::Result<Option<Vec<(String, String)>>> {
-    let real = state.temp_tables.iter().rev().find(|t| t.name == name).map(|t| t.real.clone());
+    let real = state.temp_tables.iter().find(|t| t.name == name).map(|t| t.real.clone());
     if let Some(columns) = plpgsql_types::table_columns(database, real.as_deref().unwrap_or(name)) {
         return Ok(Some(columns));
     }

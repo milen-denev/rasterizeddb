@@ -1603,10 +1603,10 @@ async fn a_moved_row_is_asked_again_after_the_triggers_where_it_goes() {
     assert_eq!(column(&db, &mut s, "SELECT count(*) FROM p1").await, ["0"]);
 }
 
-/// An `UPDATE` returns its rows before they move: one that moves a row past a
-/// trigger that may change it is refused, whole, and no other is.
+/// A row that an `UPDATE` moves past a trigger that changes it is returned as
+/// the trigger left it: PostgreSQL 18's answers.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_row_a_trigger_may_change_as_it_moves_is_not_returned() {
+async fn a_row_a_trigger_changes_as_it_moves_is_returned_so() {
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
     for sql in [
@@ -1621,18 +1621,20 @@ async fn a_row_a_trigger_may_change_as_it_moves_is_not_returned() {
     ] {
         ok(&db, &mut s, sql).await;
     }
-    for sql in [
-        "UPDATE p SET k = 2 WHERE id = 1 RETURNING v",
-        "UPDATE p SET k = id RETURNING v",
-        "UPDATE w SET k = 2 WHERE id = 1 RETURNING v",
+    for (sql, returned) in [
+        ("UPDATE p SET k = 2 WHERE id = 1 RETURNING v", vec!["50"]),
+        ("UPDATE p SET k = id RETURNING v", vec!["1", "50"]),
+        ("UPDATE w SET k = 2 WHERE id = 1 RETURNING v", vec!["50"]),
         // (Its value is worked out by a function that is run first.)
-        "UPDATE p SET k = abs(-2) WHERE id = 1 RETURNING v",
-        "MERGE INTO p USING (SELECT 1 AS i) s ON p.id = s.i WHEN MATCHED THEN UPDATE SET k = 2 RETURNING p.v",
+        ("UPDATE p SET k = abs(-2) WHERE id = 1 RETURNING v", vec!["50"]),
+        ("MERGE INTO p USING (SELECT 1 AS i) s ON p.id = s.i WHEN MATCHED THEN UPDATE SET k = 2 RETURNING p.v", vec!["50"]),
     ] {
-        let e = refused(&db, &mut s, sql).await;
-        assert!(e.contains("0A000") && e.contains("RETURNING"), "{sql}: {e}");
-        assert_eq!(column(&db, &mut s, "SELECT v FROM p1 ORDER BY id").await, ["1", "2"], "{sql}");
+        let mut got = column(&db, &mut s, sql).await;
+        got.sort();
+        assert_eq!(got, returned, "{sql}");
         assert_eq!(column(&db, &mut s, "SELECT count(*) FROM p").await, ["2"], "{sql}");
+        ok(&db, &mut s, "DELETE FROM p").await;
+        ok(&db, &mut s, "INSERT INTO p VALUES (1, 1, 1), (2, 1, 2)").await;
     }
     // It stays, it goes where no trigger is, or nothing of it is returned.
     assert_eq!(column(&db, &mut s, "UPDATE p SET k = 1, v = 7 WHERE id = 1 RETURNING v").await, ["7"]);

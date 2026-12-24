@@ -413,6 +413,37 @@ pub(crate) fn label_literals(schema: &crate::core::row::schema::TableSchema, col
     })
 }
 
+/// The string literal `text` begins with, in parentheses or not, where nothing
+/// but a word (a column's next constraint) follows it.
+fn literal_first(text: &str) -> Option<String> {
+    let mut rest = text.trim_start();
+    let mut depth = 0usize;
+    while let Some(inner) = rest.strip_prefix('(') {
+        (rest, depth) = (inner.trim_start(), depth + 1);
+    }
+    if !rest.starts_with('\'') {
+        return None;
+    }
+    let end = skip_quoted(rest.as_bytes(), 0)?;
+    let value = literal(rest.get(..end)?)?;
+    let mut after = rest[end..].trim_start();
+    for _ in 0..depth {
+        after = after.strip_prefix(')')?.trim_start();
+    }
+    (after.is_empty() || after.as_bytes()[0].is_ascii_alphabetic()).then_some(value)
+}
+
+/// Why `expression` is no default of `column`: a string that is no label of
+/// the column's enum type.
+pub(crate) fn refused_default(schema: &crate::core::row::schema::TableSchema, column: &str, expression: &str) -> Option<String> {
+    let value = literal_first(expression)?;
+    schema.checks.iter().filter(|c| !c.is_deleted && !c.expression.contains("cardinality(")).find_map(|c| {
+        let (ty, own) = constraint_parts(&c.name, &c.expression)?;
+        (own.eq_ignore_ascii_case(column) && !constraint_labels(&c.expression).contains(&value))
+            .then(|| format!("invalid input value for enum {}: \"{value}\"", display_name(&ty)))
+    })
+}
+
 /// Whether one of `literals` stands where `labels` says a label has to, and
 /// is none.
 pub(crate) fn breaks_a_label(labels: &[(usize, Vec<String>)], literals: &[impl AsRef<str>]) -> bool {
@@ -1183,6 +1214,29 @@ struct CastSite<'d> {
     label: Option<(usize, usize, String)>,
 }
 
+/// The string literal alone in the parentheses `operand` ends with, `('ok')`
+/// or `(('ok'))`: where it is, and its text. Not a call's argument.
+fn literal_in_parentheses(operand: &str) -> Option<(usize, usize, String)> {
+    let mut inner = operand;
+    let mut depth = 0usize;
+    while let Some(rest) = inner.strip_suffix(')') {
+        (inner, depth) = (rest.trim_end(), depth + 1);
+    }
+    if depth == 0 || !inner.ends_with('\'') {
+        return None;
+    }
+    let open = inner[..inner.len() - 1].rfind('\'')?;
+    let value = literal(&inner[open..])?;
+    let mut before = &inner[..open];
+    for _ in 0..depth {
+        before = before.trim_end().strip_suffix('(')?;
+    }
+    let before = before.trim_end();
+    let word = before.bytes().rposition(|b| !is_identifier_byte(b)).map_or(before, |p| &before[p + 1..]);
+    let opens = ["SELECT", "DISTINCT", "ALL", "WHERE", "AND", "OR", "NOT", "WHEN", "THEN", "ELSE", "BY", "RETURNING", "BETWEEN", "HAVING", "ON"];
+    (!before.ends_with(['"', '\'']) && (word.is_empty() || opens.iter().any(|o| word.eq_ignore_ascii_case(o)))).then_some((open, inner.len(), value))
+}
+
 /// Every `x::mood` and `CAST(x AS mood)` of `sql`, in order.
 fn cast_sites<'d>(sql: &str, defs: &'d [EnumType]) -> Vec<CastSite<'d>> {
     let bytes = sql.as_bytes();
@@ -1214,7 +1268,7 @@ fn cast_sites<'d>(sql: &str, defs: &'d [EnumType]) -> Vec<CastSite<'d>> {
                 }
                 if let Some((def, array, end)) = type_at(sql, at, defs) {
                     let operand = sql[..i].trim_end();
-                    let mut label = None;
+                    let mut label = if array { None } else { literal_in_parentheses(operand) };
                     if !array && operand.ends_with('\'') {
                         let open = operand[..operand.len() - 1].rfind('\'').unwrap_or(0);
                         label = literal(&operand[open..])
@@ -1242,7 +1296,7 @@ fn cast_sites<'d>(sql: &str, defs: &'d [EnumType]) -> Vec<CastSite<'d>> {
                 {
                     // `CAST('ok' AS mood)`: the literal alone in it.
                     let operand = sql[..i].trim_end();
-                    let mut label = None;
+                    let mut label = if array { None } else { literal_in_parentheses(operand) };
                     if !array && operand.ends_with('\'') {
                         let open = operand[..operand.len() - 1].rfind('\'').unwrap_or(0);
                         label = literal(&operand[open..])
@@ -1372,6 +1426,15 @@ fn column_types(sql: &str, defs: &[EnumType], edits: &mut Vec<(usize, usize, Str
     for (start, end) in definitions {
         let Some((column, type_start)) = column_name_and_type(sql, start, end) else { continue };
         if let Some((def, array, type_end)) = type_at(sql, type_start, defs) {
+            // Its default is judged now, as PostgreSQL does.
+            if !array
+                && let Some(rest) = sql.get(type_end..end)
+                && let Some(at) = crate::core::rql::join::find_keyword(rest, "DEFAULT", 0)
+                && let Some(value) = literal_first(&rest[at + 7..])
+                && !def.labels.contains(&value)
+            {
+                return Err(refusal("22P02", format!("invalid input value for enum {}: \"{value}\"", display_name(&def.name))));
+            }
             edits.push((
                 type_start,
                 type_end,
@@ -1504,6 +1567,20 @@ mod tests {
         );
         assert_eq!(rewrite_with("SELECT enum_first('glad'::mood)", &d, &[]).unwrap_err().0, "22P02");
         assert_eq!(r("SELECT enum_first(x)"), None);
+    }
+
+    #[test]
+    fn a_literal_in_parentheses_is_judged_as_one() {
+        let d = mood();
+        for refused in ["SELECT ('glad')::mood", "SELECT CAST(('glad') AS mood)", "SELECT 1, (( 'glad' ))::mood"] {
+            assert_eq!(rewrite_with(refused, &d, &[]).unwrap_err().0, "22P02", "{refused}");
+        }
+        assert_eq!(rewrite_with("CREATE TABLE t (m mood NOT NULL DEFAULT 'glad', n int)", &d, &[]).unwrap_err().0, "22P02");
+        assert_eq!(rewrite_with("CREATE TABLE t (m mood DEFAULT ('glad') NOT NULL)", &d, &[]).unwrap_err().0, "22P02");
+        assert!(rewrite_with("CREATE TABLE t (m mood DEFAULT 'ok' NOT NULL, n text DEFAULT 'glad')", &d, &[]).is_ok());
+        assert_eq!(rewrite_with("SELECT ('ok')::mood", &d, &[]).unwrap().as_deref(), Some("SELECT ('ok')::text"));
+        assert_eq!(rewrite_with("SELECT lower('OK')::mood", &d, &[]).unwrap().as_deref(), Some("SELECT lower('OK')::text"));
+        assert_eq!(rewrite_with("SELECT CAST(lower ('OK') AS mood)", &d, &[]).unwrap().as_deref(), Some("SELECT CAST(lower ('OK') AS text)"));
     }
 
     #[test]

@@ -266,6 +266,64 @@ pub(crate) fn equality_key(raw: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Field `n` (from 1) of a record as its text: of the record itself, or of the
+/// text a row out of a `WITH` item's write is held as. NULL where there is none.
+pub(crate) fn field_text(record: &Value, n: usize) -> Result<Value, String> {
+    let held = |text: Option<String>| {
+        text.map_or(Value::Null, |text| Value::Data { bytes: text.into_bytes(), db_type: DbType::STRING })
+    };
+    match record {
+        Value::Null => Ok(Value::Null),
+        Value::Data { bytes, db_type: DbType::RECORD } => {
+            let fields = read(bytes)?;
+            let Some(field) = n.checked_sub(1).and_then(|n| fields.get(n)) else { return Ok(Value::Null) };
+            let Some(value) = field.value else { return Ok(Value::Null) };
+            Ok(held(Some(match field.db_type {
+                DbType::RECORD => text(value)?,
+                _ => crate::pgwire::format_column_text_scaled(field.db_type.clone(), value, None)
+                    .ok_or_else(|| "a record's field could not be read".to_string())?,
+            })))
+        }
+        Value::Data { bytes, .. } => {
+            let text = String::from_utf8_lossy(bytes);
+            let fields = split(&text).ok_or_else(|| format!("malformed record literal: \"{text}\""))?;
+            Ok(held(n.checked_sub(1).and_then(|n| fields.into_iter().nth(n)).flatten()))
+        }
+    }
+}
+
+/// The fields of a record's [`text`], as PostgreSQL's `record_in` reads them.
+fn split(text: &str) -> Option<Vec<Option<String>>> {
+    let inner = text.trim().strip_prefix('(')?;
+    let mut out = Vec::new();
+    let (mut field, mut there, mut quoted) = (String::new(), false, false);
+    let mut chars = inner.chars().peekable();
+    loop {
+        match chars.next()? {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                chars.next();
+                field.push('"');
+            }
+            '"' => (quoted, there) = (!quoted, true),
+            '\\' => {
+                field.push(chars.next()?);
+                there = true;
+            }
+            c @ (',' | ')') if !quoted => {
+                let field = std::mem::take(&mut field);
+                out.push(std::mem::take(&mut there).then_some(field));
+                if c == ')' {
+                    return chars.next().is_none().then_some(out);
+                }
+            }
+            c => {
+                field.push(c);
+                there = true;
+            }
+        }
+    }
+}
+
 /// The record as a text that reads back as it ([`read_held`]): what an
 /// array's element and a constant the engine writes are.
 pub(crate) fn held(raw: &[u8]) -> String {
@@ -360,6 +418,26 @@ mod tests {
         assert_eq!(text(&of(&[])).unwrap(), "()");
         let inner = Value::Data { bytes: of(&[("f1", int(2)), ("f2", int(3))]), db_type: DbType::RECORD };
         assert_eq!(text(&of(&[("f1", int(1)), ("f2", inner)])).unwrap(), "(1,\"(2,3)\")");
+    }
+
+    #[test]
+    fn a_field_is_read_of_a_record_and_of_its_text() {
+        let raw = of(&[("a", int(1)), ("b", string("x, \"y\" \\")), ("c", Value::Null), ("d", string(""))]);
+        let shown = string(&text(&raw).unwrap());
+        let record = Value::Data { bytes: raw, db_type: DbType::RECORD };
+        for from in [&record, &shown] {
+            let field = |n: usize| match field_text(from, n).unwrap() {
+                Value::Null => None,
+                Value::Data { bytes, .. } => Some(String::from_utf8(bytes).unwrap()),
+            };
+            assert_eq!(field(1).as_deref(), Some("1"));
+            assert_eq!(field(2).as_deref(), Some("x, \"y\" \\"));
+            assert_eq!(field(3), None);
+            assert_eq!(field(4).as_deref(), Some(""));
+            assert_eq!(field(5), None);
+        }
+        assert!(field_text(&string("(1,2"), 1).is_err());
+        assert!(matches!(field_text(&Value::Null, 1), Ok(Value::Null)));
     }
 
     #[test]

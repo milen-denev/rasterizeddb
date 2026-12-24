@@ -178,10 +178,9 @@ tokio::task_local! {
 }
 
 /// Runs `body`, a function's: what it runs are statements of their
-/// own, whatever statement fired or called it. The rows they put into a
-/// partition are not those an `UPDATE` moves there.
+/// own, whatever statement fired or called it.
 pub(super) fn apart<F: std::future::Future>(body: F) -> impl std::future::Future<Output = F::Output> {
-    RUN_FOR.scope(None, HELD_TO.scope(Default::default(), body))
+    RUN_FOR.scope(None, body)
 }
 
 /// Whether the `MERGE` that is running sets one of `columns` of `table`.
@@ -925,7 +924,11 @@ where
             return fail_statement(state, stream, sqlstate_for(&e), &e).await;
         }
     }
+    // What its triggers raise is sent with the reply, and not lost with a
+    // statement run in between (`notice::hold`).
+    let notices = crate::core::notice::hold();
     let ran = Box::pin(truncate_all(database, state, stmt, &all)).await?;
+    drop(notices);
     answer(database, state, stream, own_block, &[], ran.map(|()| Some("TRUNCATE TABLE".to_string()))).await
 }
 
@@ -1028,6 +1031,9 @@ where
         let e = ("XX000".to_string(), "the parts of a WITH were run outside a transaction".to_string());
         return answer(database, state, stream, own_block, &[], Err(e)).await;
     };
+    // What its triggers raise is sent with the reply, and not lost with a
+    // statement run in between (`notice::hold`).
+    let notices = crate::core::notice::hold();
     let mut out = Vec::new();
     // Its privileges were asked as it was written (`fire_in_block`).
     let held = Held::internal(state);
@@ -1052,6 +1058,7 @@ where
     }
     drop(held);
     close_mark(database, state, mark, matches!(ran, Ok(Ok(_))));
+    drop(notices);
     answer(database, state, stream, own_block, &out, ran?).await
 }
 

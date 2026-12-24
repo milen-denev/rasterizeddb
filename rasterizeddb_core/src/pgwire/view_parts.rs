@@ -117,6 +117,8 @@ where
     });
     // Its privileges were asked as it was written (`fire_in_block`).
     let held = Held::internal(state);
+    // (Said with the reply, not lost between two parts: `notice::hold`.)
+    let notices = crate::core::notice::hold();
     let parts = parts(database, &mut *held.state, defs, &texts, &shapes, &targets, &fired, result_formats);
     let mut ran = Box::pin(parts).await;
     if matches!(ran, Ok(Ok(_))) {
@@ -128,6 +130,7 @@ where
     }
     drop(held);
     close_mark(database, state, mark, matches!(ran, Ok(Ok(_))));
+    drop(notices);
     let (out, result): (Vec<u8>, _) = match ran? {
         Ok(reply) if omit_description => {
             let kept = messages(&reply).into_iter().filter(|(kind, _)| *kind != b'T');

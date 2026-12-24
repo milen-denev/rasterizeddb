@@ -1336,7 +1336,7 @@ async fn read_text(state: &SessionState, locks: &Locks<'_>, text: String) -> Res
     let actor = policies::Actor { role: &held.reader.role, superuser: held.reader.superuser };
     let Some(mut context) = policies::marked_context(database, &text, &actor, locks.tx).await.map_err(said)? else { return Ok(text) };
     context.locks_read = state.locks_read;
-    let substitute = |pred: &str| super::with_session_values(database, state, pred);
+    let substitute = |pred: &str| super::with_session_values(database, state, context.acl(), pred);
     let applied = policies::rewrite(&context, &text, &actor, &substitute).map_err(said)?;
     let Some(under) = applied.text else { return Ok(text) };
     let joined = policies::comma_joins(&under, &text).map_err(|e| -> Failure { ("0A000".into(), e) })?;

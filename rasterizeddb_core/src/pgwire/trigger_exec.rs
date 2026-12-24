@@ -36,6 +36,8 @@ pub(super) use trigger_whole::{
     alone as with_alone, clause as with_clause, close_mark, constant as with_constant, definition as with_definition, is_a_part, open_mark,
     parts_write_a_parent, rows_left_out, run_with_clause, run_with_views, with_before, writes_inside, written_with, OverWrites,
 };
+#[path = "moved_rows.rs"]
+mod moved_rows;
 #[path = "trigger_upsert.rs"]
 mod trigger_upsert;
 #[path = "trigger_records.rs"]
@@ -2785,7 +2787,10 @@ async fn written_table(database: &Arc<Database>, state: &SessionState, stmt: &st
     if running(&table) {
         return None;
     }
-    (trigger_whole::is_a_part() || may_fire(database, stmt, &table).await).then_some((event, table))
+    let fires = trigger_whole::is_a_part()
+        || may_fire(database, stmt, &table).await
+        || event == Event::Update && moved_rows::may_fire(database, state, &table).await;
+    fires.then_some((event, table))
 }
 
 type Triggers = Vec<(TriggerDef, PlBlock)>;
@@ -2801,18 +2806,6 @@ pub(super) enum Firing {
     /// A `WITH` with a write that fires, in it or after it, or whose parts
     /// meet in a table one of them writes.
     With { defs: Vec<crate::core::rql::cte::CteDef>, rest: String },
-}
-
-impl Firing {
-    /// Whether a trigger is asked for each new row before it is stored.
-    pub(super) fn changes_new_rows(&self) -> bool {
-        match self {
-            Firing::Table { triggers: Ok(all), .. } => {
-                all.iter().any(|(t, _)| t.row_level && t.timing == triggers::Timing::Before && t.events.contains(&Event::Insert))
-            }
-            _ => false,
-        }
-    }
 }
 
 /// [`triggered_write`], when the table has a trigger for what `stmt` does.
@@ -2851,6 +2844,7 @@ async fn firing_alone(database: &Arc<Database>, state: &SessionState, stmt: &str
     if triggers.as_ref().is_ok_and(Vec::is_empty)
         && !trigger_whole::is_a_part()
         && !trigger_whole::acts_on_triggers(database, &table, event, stmt).await
+        && !(event == Event::Update && moved_rows::may_fire(database, state, &table).await)
     {
         return None;
     }
@@ -2961,6 +2955,9 @@ where
     }
     let mut out = HeldWire::new(database);
     let fired = trigger_whole::StatementTriggers::of_statement();
+    // What its triggers raise is sent with the reply, and not lost with a
+    // statement run in between (`notice::hold`).
+    let notices = crate::core::notice::hold();
     let mut result = Box::pin(fire_in_block(
         database,
         state,
@@ -2982,6 +2979,7 @@ where
     {
         result = Err(e);
     }
+    drop(notices);
     answer_held(database, state, stream, own_block, out, result).await
 }
 
@@ -2998,7 +2996,9 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     if own_block {
+        let notices = crate::core::notice::hold();
         let ended = Box::pin(super::end_own_block(database, state, result.is_ok())).await;
+        drop(notices);
         if result.is_ok() && let Err((code, message)) = ended {
             return fail_statement(state, stream, code, &message).await;
         }
@@ -3031,13 +3031,18 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     if own_block {
+        let notices = crate::core::notice::hold();
         let ended = Box::pin(super::end_own_block(database, state, result.is_ok())).await;
+        drop(notices);
         if result.is_ok() && let Err((code, message)) = ended {
             return fail_statement(state, stream, code, &message).await;
         }
     }
     match result {
         Ok(tag) => {
+            if tag.is_none() {
+                super::send_notices(stream).await?;
+            }
             stream.write_all(out).await?;
             match tag {
                 Some(tag) => send_command_complete(stream, &tag).await,
@@ -3115,6 +3120,8 @@ struct RowWrite {
     copies: Option<usize>,
     /// Its `BEFORE` triggers have run: it was put off for another row.
     fired: bool,
+    /// The partition it goes to once it is written ([`moved_rows`]).
+    moved: Option<usize>,
     /// What `RETURNING` reads of the rows it is joined to ([`Beside`]).
     beside: Vec<Option<String>>,
 }
@@ -3317,20 +3324,13 @@ async fn fire_write(
             fired.done(table, *event, fields, all, assigned);
         }
     };
-    if event == Event::Update
-        && let Some(checks) = rls_check
-        && crate::core::rql::declared_partitions::may_move_from(table)
-    {
-        let to = (table.to_string(), checks.new.clone(), checks.views.clone(), checks.named().to_string());
-        let _ = HELD_TO.try_with(|held| held.borrow_mut().push(to));
-    }
-    let held_again: Vec<HeldTo> = if event == Event::Insert
-        && !row_triggers(Timing::Before, event).is_empty()
-        && crate::core::rql::declared_partitions::is_moving(database, table)
-    {
-        HELD_TO.try_with(|held| held.borrow().clone()).unwrap_or_default()
-    } else {
-        Vec::new()
+    // The rows it moves to another partition, where a trigger may fire for one.
+    let mut moves = match event {
+        Event::Update => match Box::pin(moved_rows::Moves::of(database, state, table)).await {
+            Ok(moves) => moves,
+            Err(e) => return Ok(Err(e)),
+        },
+        _ => None,
     };
     let quoted = quote_ident(table);
     let stmt = stmt.trim().trim_end_matches(';').trim_end();
@@ -3353,6 +3353,7 @@ async fn fire_write(
     let began = fired.began();
     let apart = began.is_some() || (events.last().is_some_and(|(e, _)| *e != Event::Insert) && fired.shares(table));
     let as_it_stands = rls_check.is_none()
+        && moves.is_none()
         && !apart
         && all.iter().all(|(t, _)| !t.has_tables())
         && match event {
@@ -3624,7 +3625,7 @@ async fn fire_write(
                 if let Err(e) = charge_rows(Some(&old), new.as_ref()) {
                     return Ok(Err(e));
                 }
-                work.push_back(RowWrite { event, old: Some(old), new, assigned: assigned.clone(), copies, fired: false, beside });
+                work.push_back(RowWrite { event, old: Some(old), new, assigned: assigned.clone(), copies, fired: false, moved: None, beside });
             }
         }
     }
@@ -3684,10 +3685,12 @@ async fn fire_write(
                 {
                     return Ok(Err(e));
                 }
-                RowWrite { event, old: None, new: Some(new), assigned, copies: None, fired: false, beside: Vec::new() }
+                RowWrite { event, old: None, new: Some(new), assigned, copies: None, fired: false, moved: None, beside: Vec::new() }
             }
         };
-        let RowWrite { event, old, mut new, assigned, copies, fired: before_ran, beside: joined_row } = next;
+        let RowWrite { mut event, old, mut new, assigned, copies, fired: before_ran, mut moved, beside: joined_row } = next;
+        // Moved, and not taken where it was to go.
+        let mut out_of_table = false;
         // BEFORE row triggers, in name order, each over the last one's NEW;
         // for each of several equal rows.
         if !before_ran {
@@ -3719,6 +3722,28 @@ async fn fire_write(
                     continue;
                 }
             }
+            if let (Some(moves), Some(was), Some(now)) = (&mut moves, &old, &mut new) {
+                let times = copies.unwrap_or(1);
+                match Box::pin(moves.ask(database, state, was, now, &assigned, times)).await? {
+                    Ok(moved_rows::Goes::Stays) => {}
+                    Ok(moved_rows::Goes::To(to)) => moved = Some(to),
+                    Ok(moved_rows::Goes::Kept) => {
+                        fired.leave_out(times);
+                        unwritten.remove(&held(was));
+                        put_off = 0;
+                        continue;
+                    }
+                    Ok(moved_rows::Goes::Out) => {
+                        fired.leave_out(times);
+                        unwritten.remove(&held(was));
+                        out_of_table = true;
+                    }
+                    Err(e) => return Ok(Err(e)),
+                }
+            }
+            if out_of_table {
+                (event, new) = (Event::Delete, None);
+            }
         }
         if !lockable && event == Event::Update && let (Some(was), Some(now)) = (&old, &new) {
             let was = held(was);
@@ -3733,7 +3758,7 @@ async fn fire_write(
                     )));
                 }
                 unwritten.insert(was);
-                work.push_back(RowWrite { event, old, new, assigned, copies, fired: true, beside: joined_row });
+                work.push_back(RowWrite { event, old, new, assigned, copies, fired: true, moved, beside: joined_row });
                 continue;
             }
             put_off = 0;
@@ -3750,7 +3775,10 @@ async fn fire_write(
             };
             match Box::pin(row_passes(database, state, table, fields, &whole, &checks.new, began.as_ref(), true)).await? {
                 Ok(true) => {}
-                Ok(false) => return Ok(Err(violates(checks.named()))),
+                Ok(false) => {
+                    let policy = Box::pin(refused_by(database, state, table, fields, &whole, &checks.new_steps, began.as_ref(), true)).await?;
+                    return Ok(Err(violates(checks.named(), policy)));
+                }
                 Err(e) => return Ok(Err(e)),
             }
         }
@@ -3840,12 +3868,16 @@ async fn fire_write(
                 {
                     return Ok(Err(failure(crate::core::rql::executor::CONFLICT_MOVE_REFUSAL.to_string())));
                 }
-                let e = failure(e);
+                let e = match (&moves, moved) {
+                    (Some(moves), Some(to)) => moves.told(database, state, to, failure(e)),
+                    _ => failure(e),
+                };
                 // An upsert's new row was asked for above.
                 if let (Some(checks), Some(new)) = (rls_check.filter(|_| event != Event::Insert || upsert.is_none()), &new)
-                    && Box::pin(policy_is_first(database, state, table, schema, fields, new, &assigned, checks, event, &e)).await?
+                    && let Some(policy) =
+                        Box::pin(policy_is_first(database, state, table, schema, fields, new, &assigned, checks, event, &e)).await?
                 {
-                    return Ok(Err(violates(checks.named())));
+                    return Ok(Err(violates(checks.named(), policy)));
                 }
                 return Ok(Err(e));
             }
@@ -3872,6 +3904,7 @@ async fn fire_write(
                         assigned,
                         copies: None,
                         fired: true,
+                        moved: None,
                         beside: Vec::new(),
                     });
                     continue;
@@ -3904,8 +3937,11 @@ async fn fire_write(
                 match Box::pin(row_passes(database, state, table, fields, &old, &checks.there, began.as_ref(), false)).await? {
                     Ok(true) => {}
                     Ok(false) => {
+                        let steps = &checks.there_steps;
+                        let policy = Box::pin(refused_by(database, state, table, fields, &old, steps, began.as_ref(), false)).await?;
+                        let policy = policy_named(policy);
                         let named = rls_check.map_or(table, RowChecks::named);
-                        let message = format!("new row violates row-level security policy (USING expression) for table \"{named}\"");
+                        let message = format!("new row violates row-level security policy{policy} (USING expression) for table \"{named}\"");
                         return Ok(Err(("42501".into(), message)));
                     }
                     Err(e) => return Ok(Err(e)),
@@ -3937,6 +3973,7 @@ async fn fire_write(
                     assigned: update.list.columns(),
                     copies: (!lockable).then_some(1),
                     fired: false,
+                    moved: None,
                     beside: Vec::new(),
                 }),
                 Ok(None) => {}
@@ -3950,12 +3987,26 @@ async fn fire_write(
             return Ok(Err(("40001".into(), "could not serialize access due to concurrent update".into())));
         }
         // The foreign keys' actions on tables with triggers for them, before
-        // this row's AFTER triggers, as PostgreSQL's come first by name.
-        fired.act(actions);
+        // this row's AFTER triggers, as PostgreSQL's come first by name. Those
+        // of a row that moves are the parent's, after the partitions' own.
+        let mut actions = Some(actions);
+        if moved.is_none()
+            && let Some(actions) = actions.take()
+        {
+            fired.act(actions);
+        }
         if apart && !stored.rows.is_empty() && let Some(old) = &old {
             fired.wrote_row(table, key_match(schema, fields, old));
         }
         for row in stored.rows {
+            if out_of_table {
+                if let (Some(moves), Some(old)) = (&moves, &old)
+                    && let Err(e) = Box::pin(moves.tell(database, state, fired, None, old, None)).await?
+                {
+                    return Ok(Err(e));
+                }
+                continue;
+            }
             count += 1;
             // A column is told to a client with the space its name has; here
             // it goes by the name the table keeps.
@@ -3973,30 +4024,19 @@ async fn fire_write(
             if apart && event != Event::Delete && key_columns(schema).is_some() {
                 fired.wrote_row(table, key_match(schema, fields, &after));
             }
-            for (label, policies, views, named) in &held_again {
-                match Box::pin(row_passes(database, state, label, fields, &after, policies, None, false)).await? {
-                    Ok(true) => {}
-                    Ok(false) => return Ok(Err(violates(named))),
-                    Err(e) => return Ok(Err(e)),
-                }
-                for held in views {
-                    match Box::pin(row_passes(database, state, &held.label, fields, &after, &held.condition, None, false)).await? {
-                        Ok(true) => {}
-                        Ok(false) => return Ok(Err(("44000".into(), format!("new row violates check option for view \"{}\"", held.view)))),
-                        Err(e) => return Ok(Err(e)),
-                    }
-                }
-            }
             // Row-level security: the row as stored, defaults filled.
             if let Some(checks) = rls_check {
                 // The row an `ON CONFLICT` changed, as an `UPDATE`'s.
-                let check = match &checks.conflict {
-                    Some(conflict) if event == Event::Update => &conflict.updated,
-                    _ => &checks.new,
+                let (check, steps) = match &checks.conflict {
+                    Some(conflict) if event == Event::Update => (&conflict.updated, &conflict.updated_steps),
+                    _ => (&checks.new, &checks.new_steps),
                 };
                 match Box::pin(row_passes(database, state, table, fields, &after, check, began.as_ref(), false)).await? {
                     Ok(true) => {}
-                    Ok(false) => return Ok(Err(violates(checks.named()))),
+                    Ok(false) => {
+                        let policy = Box::pin(refused_by(database, state, table, fields, &after, steps, began.as_ref(), false)).await?;
+                        return Ok(Err(violates(checks.named(), policy)));
+                    }
                     Err(e) => return Ok(Err(e)),
                 }
                 for held in checks.views.iter().filter(|_| event != Event::Delete) {
@@ -4027,7 +4067,12 @@ async fn fire_write(
                 return Ok(Err(e));
             }
             let mut firing = Vec::new();
-            for trigger in after_rows.iter().filter(|t| t.0.events.contains(&event)) {
+            if let (Some(moves), Some(to), Some(old)) = (&moves, moved, &old)
+                && let Err(e) = Box::pin(moves.tell(database, state, fired, Some(to), old, after_new.as_ref())).await?
+            {
+                return Ok(Err(e));
+            }
+            for trigger in after_rows.iter().filter(|t| moved.is_none() && t.0.events.contains(&event)) {
                 match Box::pin(applies(database, state, &trigger.0, event, &assigned, fields, after_new.as_ref(), after_old.as_ref())).await? {
                     Ok(true) => firing.push(trigger.clone()),
                     Ok(false) => {}
@@ -4068,6 +4113,9 @@ async fn fire_write(
                     }
                 }
             }
+        }
+        if let Some(actions) = actions {
+            fired.act(actions);
         }
     }
     done();
@@ -4145,14 +4193,45 @@ pub(super) async fn act_on_held(
 /// rows only the views they are written through ask something of.
 pub(super) const UNHELD: &str = crate::core::rql::held_rows::UNHELD;
 
-/// The refusal of a row the policies of `table` do not let be stored.
-fn violates(table: &str) -> Failure {
-    ("42501".into(), format!("new row violates row-level security policy for table \"{table}\""))
+/// The refusal of a row the policies of `table` do not let be stored, for the
+/// restrictive one `policy` or for want of a permissive one.
+fn violates(table: &str, policy: Option<String>) -> Failure {
+    ("42501".into(), format!("new row violates row-level security policy{} for table \"{table}\"", policy_named(policy)))
+}
+
+/// A policy's name where a refusal has it.
+pub(super) fn policy_named(policy: Option<String>) -> String {
+    policy.map_or_else(String::new, |policy| format!(" \"{policy}\""))
+}
+
+/// Of the conditions `steps` of `table`'s policies, that refuse `row`
+/// together, the policy of the first to do so, if it has a name.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn refused_by(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    table: &str,
+    fields: &[crate::core::row::schema::SchemaField],
+    row: &Values,
+    steps: &[crate::core::rql::policies::Step],
+    began: Option<&crate::core::mvcc::Visibility>,
+    proposed: bool,
+) -> io::Result<Option<String>> {
+    for (policy, condition) in steps {
+        match Box::pin(row_passes(database, state, table, fields, row, condition, began, proposed)).await? {
+            Ok(true) => {}
+            Ok(false) => return Ok(policy.clone()),
+            // (The row is refused all the same, without a name.)
+            Err(_) => return Ok(None),
+        }
+    }
+    Ok(None)
 }
 
 /// Whether the policies refuse the row `new` too, whose write failed with
-/// `error`: PostgreSQL asks them before a constraint of the table, and so
-/// reports them. Only a write that failed pays for it.
+/// `error`, and the one that does if it is named: PostgreSQL asks them before a
+/// constraint of the table, and so reports them. Only a write that failed pays
+/// for it.
 #[allow(clippy::too_many_arguments)]
 async fn policy_is_first(
     database: &Arc<Database>,
@@ -4165,10 +4244,10 @@ async fn policy_is_first(
     checks: &RowChecks,
     event: Event,
     error: &Failure,
-) -> io::Result<bool> {
+) -> io::Result<Option<Option<String>>> {
     let (code, message) = error;
     if checks.new == UNHELD && checks.conflict.is_none() {
-        return Ok(false);
+        return Ok(None);
     }
     // A domain's or an enum's constraint is the value's own, asked before.
     let of_the_table = match code.as_str() {
@@ -4182,7 +4261,7 @@ async fn policy_is_first(
         }
         _ => false,
     };
-    let Some(transaction) = state.transaction.as_mut().filter(|_| of_the_table) else { return Ok(false) };
+    let Some(transaction) = state.transaction.as_mut().filter(|_| of_the_table) else { return Ok(None) };
     // Asked beside the transaction that ended at the error, its locks with
     // it. Under a savepoint it goes on, and is asked in it: a query beside it
     // could wait for it. Either is put back whatever ends this. The failure
@@ -4218,18 +4297,21 @@ async fn policy_is_first(
         let (mut given, mut constants) = (assigned.to_vec(), std::collections::HashMap::new());
         let filled = Box::pin(fill_defaults(database, &mut *beside.state, schema, fields, &mut row, &mut given, &mut constants));
         if filled.await?.is_err() {
-            return Ok(false);
+            return Ok(None);
         }
     }
-    let check = match &checks.conflict {
-        Some(conflict) if event == Event::Update => &conflict.updated,
-        _ => &checks.new,
+    let (check, steps) = match &checks.conflict {
+        Some(conflict) if event == Event::Update => (&conflict.updated, &conflict.updated_steps),
+        _ => (&checks.new, &checks.new_steps),
     };
     let Ok(row) = Box::pin(trigger_upsert::with_generated(database, &mut *beside.state, schema, fields, row, check)).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     // One that cannot be worked out here leaves the error there was.
-    Ok(matches!(Box::pin(row_passes(database, &mut *beside.state, table, fields, &row, check, None, true)).await?, Ok(false)))
+    if !matches!(Box::pin(row_passes(database, &mut *beside.state, table, fields, &row, check, None, true)).await?, Ok(false)) {
+        return Ok(None);
+    }
+    Ok(Some(Box::pin(refused_by(database, &mut *beside.state, table, fields, &row, steps, None, true)).await?))
 }
 
 /// Whether the condition `check` of `table`'s policies is true of the row
@@ -4822,25 +4904,6 @@ const SEARCH_ROUNDS: usize = 8;
 /// What a part of a `WITH` fails with (27000) when a trigger another part
 /// fired has written its row.
 const WRITTEN_BY_A_TRIGGER: &str = "tuple to be updated was already modified by an operation triggered by the current command";
-
-/// What the rows an `UPDATE` changes in one partition are held to: the name
-/// they go by, the policies' condition, the views', and the table a refusal
-/// names.
-type HeldTo = (String, String, Vec<crate::core::rql::view_targets::ViewCheck>, String);
-
-tokio::task_local! {
-    /// Of the `UPDATE` whose rows may move to another partition
-    /// ([`moving_rows`]).
-    static HELD_TO: std::cell::RefCell<Vec<HeldTo>>;
-}
-
-/// Runs `work`, an `UPDATE` of a parent's partitions and then the moves of
-/// the rows it put outside theirs. A `BEFORE INSERT` trigger of the new
-/// partition may change such a row, which is held to the policies and the
-/// views the `UPDATE` is held to again then, as in PostgreSQL.
-pub(super) fn moving_rows<F: std::future::Future>(work: F) -> impl std::future::Future<Output = F::Output> {
-    HELD_TO.scope(Default::default(), work)
-}
 
 /// The rows of `select` (`SELECT … FROM t`, no `WHERE` yet) under
 /// `where_clause`, locked, after the types of their columns. A subquery that

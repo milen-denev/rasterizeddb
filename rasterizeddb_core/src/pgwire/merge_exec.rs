@@ -721,6 +721,9 @@ where
             return fail_statement(state, stream, sqlstate_for(&e), &e).await;
         }
     }
+    // What its triggers raise is sent with the reply, and not lost with a
+    // statement run in between (`notice::hold`).
+    let notices = crate::core::notice::hold();
     let result = match Box::pin(run_definitions(database, state, &defs, &rest)).await? {
         Ok((known, _)) => {
             let text = with_before(&with_clause(&known, &rest), &rest);
@@ -734,12 +737,14 @@ where
                     Box::pin(super::view_statements::run_as_caller(database, state, &made)).await?
                 };
                 let result = ran.map(|tag| (Vec::new(), Some(tag))).map_err(failure);
+                drop(notices);
                 return answer(database, state, stream, own_block, result).await;
             }
             Box::pin(run_as_caller(database, state, &text, result_formats, omit_description)).await?.map(|reply| (reply, None))
         }
         Err(e) => Err(e),
     };
+    drop(notices);
     answer(database, state, stream, own_block, result).await
 }
 
@@ -835,12 +840,16 @@ where
             return fail_statement(state, stream, sqlstate_for(&e), &e).await;
         }
     }
+    // What its triggers raise is sent with the reply, and not lost with a
+    // statement run in between (`notice::hold`).
+    let notices = crate::core::notice::hold();
     let mut out = Vec::<u8>::new();
     let result = match Box::pin(with_of(database, state, &merge, &defs)).await? {
         Ok(with) => Box::pin(merge_with_triggers(database, state, &mut out, &merge, &with, &schema, into, result_formats, omit_description)).await?,
         Err(e) => Err(e),
     };
     let result = result.map(|count| (out, Some(format!("MERGE {count}"))));
+    drop(notices);
     answer(database, state, stream, own_block, result).await
 }
 
@@ -857,13 +866,18 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     if own_block {
+        let notices = crate::core::notice::hold();
         let ended = Box::pin(super::end_own_block(database, state, result.is_ok())).await;
+        drop(notices);
         if result.is_ok() && let Err((code, message)) = ended {
             return fail_statement(state, stream, code, &message).await;
         }
     }
     match result {
         Ok((reply, tag)) => {
+            if tag.is_none() {
+                super::send_notices(stream).await?;
+            }
             stream.write_all(&reply).await?;
             match tag {
                 Some(tag) => send_command_complete(stream, &tag).await,
@@ -1321,14 +1335,6 @@ impl Run<'_> {
         Ok(Ok(()))
     }
 
-    /// Before an `UPDATE`: it returns the rows it wrote, which the client does
-    /// not see unless the `MERGE` has a `RETURNING` (`moved_rows`).
-    fn rows_unseen(&self, state: &mut SessionState) {
-        if self.merge.returning.is_none() && !self.database.declared_partitions.is_empty() {
-            state.moved = Some(StdArc::new(super::moved_rows::Moved::unseen()));
-        }
-    }
-
     /// Writes what `chosen` says, and answers its `RETURNING`. Without a key,
     /// `unwritten` are the values of the rows still to be written.
     async fn write(
@@ -1355,9 +1361,6 @@ impl Run<'_> {
             Ok(text) => self.with.before(text),
             Err(e) => return Ok(Err(e)),
         };
-        if matches!(chosen.clause.action, Action::Update(_)) {
-            self.rows_unseen(state);
-        }
         let left_before = super::trigger_exec::rows_left_out();
         let stored = match query_step(self.database, state, &text, self.asked).await? {
             Ok(rows) => rows.rows,
@@ -1513,7 +1516,6 @@ impl Run<'_> {
         let any: Vec<String> = names.iter().map(|n| format!("({n})")).collect();
         let any = any.join(" OR ");
         let text = format!("UPDATE {} SET {} WHERE {any} RETURNING *", self.target, items.join(", "));
-        self.rows_unseen(state);
         let left_before = super::trigger_exec::rows_left_out();
         let stored = match query_step(self.database, state, &text, self.asked).await? {
             Ok(rows) => rows.rows,
@@ -1887,9 +1889,10 @@ async fn merge_rows(
         };
         if let (Some(may), Some(row)) = (may, &row) {
             match Box::pin(policy_paths::row_meets(database, state, &table, &fields, row, may)).await? {
-                Ok(true) => {}
-                Ok(false) => {
-                    let message = format!("target row violates row-level security policy (USING expression) for table \"{}\"", merge.target);
+                Ok(None) => {}
+                Ok(Some(policy)) => {
+                    let policy = super::trigger_exec::policy_named(policy);
+                    let message = format!("target row violates row-level security policy{policy} (USING expression) for table \"{}\"", merge.target);
                     return Ok(Err(("42501".into(), message)));
                 }
                 Err(e) => return Ok(Err(e)),

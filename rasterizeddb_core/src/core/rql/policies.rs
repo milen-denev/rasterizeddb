@@ -611,6 +611,58 @@ fn names_bound(
     out
 }
 
+/// The condition `pred` with another label for what its queries call `alias`
+/// (as SQL writes it): written there, the columns of the row under that alias
+/// would be theirs. `None` where a word may be the label or a column's name.
+fn relabelled(pred: &str, alias: &str) -> Option<String> {
+    use crate::core::rql::lock_set::{column_key, function_references, is_kw, label_of, relation_references, tokens_spanned, Tok};
+    let name = column_key(alias.trim_matches('"'), alias.starts_with('"'));
+    let (toks, spans) = tokens_spanned(pred);
+    let bound = names_bound(pred, &toks, &spans, &name);
+    if bound.is_empty() {
+        return Some(pred.to_string());
+    }
+    let label = (0..).map(|n| format!("policy_row_{n}")).find(|label| !pred.contains(label.as_str()) && *label != name)?;
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    // The tokens that name a relation, or are a label.
+    let mut told: Vec<usize> = Vec::new();
+    for r in relation_references(pred).iter().chain(&function_references(pred)) {
+        let at = token_at(&spans, r.span.start)?;
+        let next = spans.partition_point(|s| s.start < r.span.end);
+        told.extend(at..next);
+        if label_of(&toks, next, &r.name) != name {
+            continue;
+        }
+        let own = next + usize::from(toks.get(next).is_some_and(|t| is_kw(t, "AS")));
+        match toks.get(own) {
+            Some(Tok::Word { text, quoted }) if r.aliased && column_key(text, *quoted) == name => {
+                told.push(own);
+                edits.push((spans[own].clone(), label.clone()));
+            }
+            _ => edits.push((r.span.end..r.span.end, format!(" AS {label}"))),
+        }
+    }
+    for i in 0..toks.len() {
+        let Tok::Word { text, quoted } = &toks[i] else { continue };
+        let of_another = i > 0 && toks[i - 1] == Tok::Punct('.');
+        if told.contains(&i) || of_another || column_key(text, *quoted) != name || !bound.iter().any(|query| query.contains(&i)) {
+            continue;
+        }
+        let closes = |at: usize| toks.get(at) == Some(&Tok::Punct(')'));
+        let of_derived = i > 1 && (closes(i - 1) || is_kw(&toks[i - 1], "AS") && closes(i - 2));
+        if !of_derived && toks.get(i + 1) != Some(&Tok::Punct('.')) {
+            return None;
+        }
+        edits.push((spans[i].clone(), label.clone()));
+    }
+    edits.sort_by(|(a, _), (b, _)| b.start.cmp(&a.start));
+    let mut out = pred.to_string();
+    for (span, text) in edits {
+        out.replace_range(span, &text);
+    }
+    Some(out)
+}
+
 /// Whether the expression `expr` reads a column by the name `name` that is
 /// not the name of a relation in a subquery of its own: `s.x`, but not in
 /// `EXISTS (SELECT 1 FROM s WHERE s.x = 1)`.
@@ -666,6 +718,11 @@ fn aliased_rows(ctx: &Context, r: &crate::core::rql::lock_set::RelationRef, alia
     if crate::core::sql_scan::contains_ignore_ascii_case(&pred, b"SELECT") {
         let own = names(alias);
         if names(&pred).iter().any(|n| own.iter().any(|a| a.eq_ignore_ascii_case(n))) {
+            let view = ctx.database.schema_view(&r.name);
+            let named = view.is_some_and(|view| crate::core::rql::triggers::naming_columns(view.schema()).is_some());
+            if !named && let Some(apart) = relabelled(&pred, alias) {
+                return Ok(requalified(apart, &r.name, alias));
+            }
             return key_in_policy(ctx, r, alias, &pred);
         }
     }
@@ -684,7 +741,10 @@ fn joined_rows(ctx: &Context, r: &crate::core::rql::lock_set::RelationRef, quali
             let view = ctx.database.schema_view(name)?;
             Some(crate::core::rql::nullable::visible_fields(&view.schema().fields).iter().map(|f| Column::new(&f.name, false)).collect())
         };
-        // Read as the condition of a view of the table is.
+        // Read as the condition of a view of the table is, no query in it
+        // giving the qualifier to what it reads.
+        let apart = relabelled(pred, qualifier);
+        let pred = apart.as_deref().unwrap_or(pred);
         let query = format!("SELECT 1 AS x FROM {} WHERE {pred}", crate::core::rql::views::quote_ident(&r.name));
         if let Some(condition) = target_of(&query, &["x".to_string()], &columns_of).ok().and_then(|target| target.condition)
             && !condition.calls_something(qualifier)
@@ -800,6 +860,8 @@ pub struct Applied {
     /// A table a view reads stands in the text by itself again: what the
     /// rewrites of a statement's text do for a table they have still to do.
     pub bare: bool,
+    /// What [`row_condition`] is made of.
+    pub steps: Vec<Step>,
 }
 
 /// The policies the rows one write stores are held to.
@@ -813,6 +875,8 @@ pub struct RowChecks {
     pub held_by: Vec<String>,
     /// What a new row must pass, or a changed one of an `UPDATE`.
     pub new: String,
+    /// What `new` is made of, asked of a row it refuses.
+    pub new_steps: Vec<Step>,
     /// An `INSERT … ON CONFLICT DO UPDATE`'s two more.
     pub conflict: Option<ConflictChecks>,
     /// The conditions of the views it was written through that ask it
@@ -834,6 +898,9 @@ pub struct ConflictChecks {
     pub there: String,
     /// What it must pass once changed.
     pub updated: String,
+    /// What each is made of, as in [`RowChecks::new_steps`].
+    pub there_steps: Vec<Step>,
+    pub updated_steps: Vec<Step>,
 }
 
 impl RowChecks {
@@ -972,6 +1039,11 @@ fn marks_in(
 }
 
 impl Context {
+    /// The privileges as they were when the policies were read.
+    pub(crate) fn acl(&self) -> &[AclRow] {
+        &self.rows
+    }
+
     fn seat(&self, who: &Who, user: Option<&Who>) -> Option<usize> {
         self.seats.iter().position(|s| s.who == *who && s.user.as_ref() == user)
     }
@@ -1432,10 +1504,14 @@ pub fn row_condition(
     if governed.is_empty() {
         return Ok(None);
     }
-    let text = policies_on(ctx, ctx.own_seat(actor)?, substitute, &mut Vec::new(), &governed, table, command, false)?;
+    let seat = ctx.own_seat(actor)?;
+    let mut policy =
+        |command: &str, check: bool, only: Only<'_>| policies_on(ctx, seat, substitute, &mut Vec::new(), &governed, table, command, check, only);
+    let text = policy(command, false, Only::All)?;
+    let steps = steps_of(ctx, seat, &governed, &[(command, false)], &mut policy)?;
     let names = names_written(std::iter::once(text.as_str()));
     let reads = relations_read(std::iter::once(text.as_str()));
-    Ok(Some(Applied { text: Some(text), names, reads, ..Applied::default() }))
+    Ok(Some(Applied { text: Some(text), names, reads, steps, ..Applied::default() }))
 }
 
 /// Every name `texts` write, lowercased.
@@ -1457,6 +1533,53 @@ fn read_by(pred: String, user: &Who) -> String {
     }
 }
 
+/// Which policies' condition is asked for.
+#[derive(Clone, Copy)]
+enum Only<'a> {
+    All,
+    Permissive,
+    /// The restrictive one of this name.
+    Restrictive(&'a str),
+}
+
+/// A condition a row must pass and the policy a refusal names for it: a
+/// restrictive one's name, none for what the permissive ones make together.
+pub type Step = (Option<String>, String);
+
+/// The conditions of `commands`, each with whether its WITH CHECK is asked, one
+/// by one as PostgreSQL asks them: the permissive policies of a command, then
+/// its restrictive ones by name. Empty where no policy could be named.
+fn steps_of(
+    ctx: &Context,
+    seat: usize,
+    governed: &[String],
+    commands: &[(&str, bool)],
+    policy: &mut dyn FnMut(&str, bool, Only<'_>) -> Result<String, Refusal>,
+) -> Result<Vec<Step>, Refusal> {
+    let mut named = Vec::with_capacity(commands.len());
+    for (command, _) in commands {
+        let mut names = std::collections::BTreeSet::new();
+        for table in governed {
+            names.extend(ctx.policies_for(table, seat, command)?.into_iter().filter(|p| !p.permissive).map(|p| p.name));
+        }
+        named.push(names);
+    }
+    if named.iter().all(|names| names.is_empty()) {
+        return Ok(Vec::new());
+    }
+    let mut steps = Vec::new();
+    for ((command, check), names) in commands.iter().zip(named) {
+        steps.push((None, policy(command, *check, Only::Permissive)?));
+        for name in names {
+            let condition = policy(command, *check, Only::Restrictive(&name))?;
+            if !condition.is_empty() {
+                steps.push((Some(name), condition));
+            }
+        }
+    }
+    Ok(steps)
+}
+
 /// The policies of `command` on the tables `governed`, `relation` being the
 /// one they hold, with the session's values in them and their own reads held.
 #[allow(clippy::too_many_arguments)]
@@ -1469,10 +1592,25 @@ fn policies_on(
     relation: &str,
     command: &str,
     check: bool,
+    only: Only<'_>,
 ) -> Result<String, Refusal> {
     let mut all = Vec::with_capacity(governed.len());
     for table in governed {
-        let pred = predicate(&ctx.policies_for(table, seat, command)?, &ctx.rows, &ctx.actor(seat), command, check);
+        let mut policies = ctx.policies_for(table, seat, command)?;
+        let pred = match only {
+            Only::All => predicate(&policies, &ctx.rows, &ctx.actor(seat), command, check),
+            Only::Permissive => {
+                policies.retain(|p| p.permissive);
+                predicate(&policies, &ctx.rows, &ctx.actor(seat), command, check)
+            }
+            Only::Restrictive(name) => {
+                let found = policies.iter().find(|p| !p.permissive && p.name == name);
+                match found.and_then(|p| if check { p.check.as_ref().or(p.using.as_ref()) } else { p.using.as_ref() }) {
+                    Some(expression) => format!("({expression})"),
+                    None => continue,
+                }
+            }
+        };
         let pred = requalified(pred, table, &crate::core::rql::views::quote_ident(relation));
         let pred = match &ctx.seats[seat].user {
             Some(user) => read_by(pred, user),
@@ -1631,8 +1769,8 @@ fn rewrite_within(
     }
     // What a policy reads is read as its own seat.
     let writers: &[(Option<usize>, usize, bool)] = if within.is_empty() { &ctx.writes_as } else { &[] };
-    let mut policy = |seat: usize, governed: &[String], relation: &str, command: &str, check: bool| -> Result<String, Refusal> {
-        policies_on(ctx, seat, substitute, within, governed, relation, command, check)
+    let mut policy = |seat: usize, governed: &[String], relation: &str, command: &str, check: bool, only: Only<'_>| -> Result<String, Refusal> {
+        policies_on(ctx, seat, substitute, within, governed, relation, command, check, only)
     };
     let marks = marks_in(&ctx.database, &ctx.parents, stmt, &references);
     // Where the views' tables stand: no `WITH` item of the reader's is read
@@ -1675,7 +1813,7 @@ fn rewrite_within(
                 let seat = seat.ok_or_else(|| {
                     ("0A000", format!("the row-level security policies of table \"{}\" were not read for role \"{}\"", r.name, read.owner.role))
                 })?;
-                policy(seat, &governed, &r.name, command, false)
+                policy(seat, &governed, &r.name, command, false, Only::All)
             };
             if !governed.is_empty()
                 && let Some(whole) = &whole
@@ -1778,9 +1916,9 @@ fn rewrite_within(
                 ));
             };
             lockable_alone(ctx, stmt, &toks, &spans, whole_query, &r.name)?;
-            let mut pred = policy(seat, &governed, &r.name, "SELECT", false)?;
+            let mut pred = policy(seat, &governed, &r.name, "SELECT", false, Only::All)?;
             if !ctx.locks_read {
-                pred = format!("{pred} AND {}", policy(seat, &governed, &r.name, "UPDATE", false)?);
+                pred = format!("{pred} AND {}", policy(seat, &governed, &r.name, "UPDATE", false, Only::All)?);
             }
             let pred = own_rows(ctx, r, &alias, pred)?;
             match condition {
@@ -1793,7 +1931,7 @@ fn rewrite_within(
             continue;
         }
         if !r.is_written() {
-            let mut pred = policy(seat, &governed, &r.name, "SELECT", false)?;
+            let mut pred = policy(seat, &governed, &r.name, "SELECT", false, Only::All)?;
             // By its label where the table is read more than once; a
             // partition by its parent's name, whose label it lost.
             let alone = references.iter().filter(|x| x.name == r.name).count() == 1;
@@ -1801,7 +1939,7 @@ fn rewrite_within(
                 (*name == r.name && (alone || *of == label)) || governed.iter().any(|g| g == name && *g != r.name)
             });
             if was_locked && !ctx.locks_read {
-                pred = format!("{pred} AND {}", policy(seat, &governed, &r.name, "UPDATE", false)?);
+                pred = format!("{pred} AND {}", policy(seat, &governed, &r.name, "UPDATE", false, Only::All)?);
             }
             let quoted = quote_ident(&r.name);
             let derived = format!("(SELECT * FROM {quoted} WHERE {pred})");
@@ -1845,28 +1983,43 @@ fn rewrite_within(
         // The key it looks for is read, and the row a DO UPDATE changes.
         reads |= named || updates;
         let mut held = |command: &str, check: bool| -> Result<String, Refusal> {
-            let mut pred = policy(seat, &governed, &r.name, command, check)?;
+            let mut pred = policy(seat, &governed, &r.name, command, check, Only::All)?;
             if reads {
-                pred = format!("{pred} AND {}", policy(seat, &governed, &r.name, "SELECT", false)?);
+                pred = format!("{pred} AND {}", policy(seat, &governed, &r.name, "SELECT", false, Only::All)?);
             }
             Ok(pred)
         };
         if head == "INSERT" {
             let new = held("INSERT", true)?;
-            let conflict = match updates {
-                true => Some(ConflictChecks { there: held("UPDATE", false)?, updated: held("UPDATE", true)? }),
+            let updated = match updates {
+                true => Some((held("UPDATE", false)?, held("UPDATE", true)?)),
                 false => None,
             };
-            checks.push(RowChecks { part, table: r.name.clone(), held_by: governed.clone(), new, conflict, views: Vec::new(), shown: Vec::new(), rows: None });
+            let mut steps = |command: &str, check: bool| {
+                let commands = [(command, check), ("SELECT", false)];
+                let mut policy = |command: &str, check: bool, only: Only<'_>| policy(seat, &governed, &r.name, command, check, only);
+                steps_of(ctx, seat, &governed, &commands[..1 + usize::from(reads)], &mut policy)
+            };
+            let new_steps = steps("INSERT", true)?;
+            let conflict = match updated {
+                Some((there, updated)) => {
+                    Some(ConflictChecks { there, updated, there_steps: steps("UPDATE", false)?, updated_steps: steps("UPDATE", true)? })
+                }
+                None => None,
+            };
+            checks.push(RowChecks { part, table: r.name.clone(), held_by: governed.clone(), new, new_steps, conflict, views: Vec::new(), shown: Vec::new(), rows: None });
             continue;
         }
         if head == "UPDATE" {
-            checks.push(RowChecks { part, table: r.name.clone(), held_by: governed.clone(), new: held("UPDATE", true)?, conflict: None, views: Vec::new(), shown: Vec::new(), rows: None });
+            let new = held("UPDATE", true)?;
+            let mut policy = |command: &str, check: bool, only: Only<'_>| policy(seat, &governed, &r.name, command, check, only);
+            let new_steps = steps_of(ctx, seat, &governed, &[("UPDATE", true), ("SELECT", false)][..1 + usize::from(reads)], &mut policy)?;
+            checks.push(RowChecks { part, table: r.name.clone(), held_by: governed.clone(), new, new_steps, conflict: None, views: Vec::new(), shown: Vec::new(), rows: None });
         }
-        let mut pred = policy(seat, &governed, &r.name, head, false)?;
+        let mut pred = policy(seat, &governed, &r.name, head, false, Only::All)?;
         if reads {
             // The rows it changes are rows it can see.
-            pred = format!("{pred} AND {}", policy(seat, &governed, &r.name, "SELECT", false)?);
+            pred = format!("{pred} AND {}", policy(seat, &governed, &r.name, "SELECT", false, Only::All)?);
         }
         // Beside another relation the policy's own column names would be
         // ambiguous: its rows are named by their key instead, or they are
@@ -1899,7 +2052,7 @@ fn rewrite_within(
                     Some(check) => check.rows = rows,
                     None => {
                         let new = UNHELD.to_string();
-                        checks.push(RowChecks { part, table: r.name.clone(), held_by: governed.clone(), new, conflict: None, views: Vec::new(), shown: Vec::new(), rows });
+                        checks.push(RowChecks { part, table: r.name.clone(), held_by: governed.clone(), new, new_steps: Vec::new(), conflict: None, views: Vec::new(), shown: Vec::new(), rows });
                     }
                 }
             }
@@ -1941,7 +2094,7 @@ fn rewrite_within(
     for (span, value) in replaced {
         text.replace_range(span, &value);
     }
-    Ok(Applied { text: Some(text.trim_end().to_string()), checks, names, reads, bare })
+    Ok(Applied { text: Some(text.trim_end().to_string()), checks, names, reads, bare, steps: Vec::new() })
 }
 
 /// All of a `(SELECT * FROM t AS mark)`.
@@ -2140,6 +2293,34 @@ fn renamed_items(
         }
     }
     out
+}
+
+/// `stmt` with another name for each `WITH` item that has the name of a
+/// relation (`is_relation`), `None` when none has. The right to that relation
+/// is not asked for a reference to the item, and by the other name nothing
+/// can read the relation in its place.
+pub(crate) fn items_apart(stmt: &str, is_relation: &dyn Fn(&str) -> bool) -> Option<String> {
+    use crate::core::rql::lock_set::{cte_items, relation_references, tokens_spanned};
+    if !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"WITH") {
+        return None;
+    }
+    // `TABLE t` takes no alias: as the SELECT it is.
+    let written = crate::core::sql_scan::statement_shorthands(stmt);
+    let stmt = written.as_ref();
+    let (toks, spans) = tokens_spanned(stmt);
+    let items = cte_items(&toks);
+    let names: std::collections::HashSet<String> =
+        items.iter().filter(|item| is_relation(&item.name)).map(|item| item.name.to_ascii_lowercase()).collect();
+    if names.is_empty() {
+        return None;
+    }
+    let mut edits = renamed_items(stmt, &toks, &spans, &relation_references(stmt), &items, &names, &[], &[]);
+    edits.sort_by(|(a, _), (b, _)| b.start.cmp(&a.start));
+    let mut text = stmt.to_string();
+    for (span, value) in edits {
+        text.replace_range(span, &value);
+    }
+    Some(text)
 }
 
 /// Whether the write `stmt` of the table `r` names reads a column of it: in
@@ -2411,6 +2592,21 @@ mod tests {
         assert!(matches!(parse_policy_statement("CREATE POLICY p ON t FOR INSERT USING (true)"), Some(Err(_))));
         assert!(matches!(parse_policy_statement("CREATE POLICY p ON t FOR SELECT WITH CHECK (true)"), Some(Err(_))));
         assert!(parse_policy_statement("ALTER TABLE t ADD COLUMN x INT").is_none());
+    }
+
+    #[test]
+    fn a_label_of_a_policys_query_gives_way_to_the_alias_of_the_row() {
+        for (pred, alias, apart) in [
+            ("EXISTS (SELECT 1 FROM al a WHERE a.id = nk.id)", "a", Some("EXISTS (SELECT 1 FROM al policy_row_0 WHERE policy_row_0.id = nk.id)")),
+            ("EXISTS (SELECT 1 FROM al AS a WHERE a.a = nk.id)", "A", Some("EXISTS (SELECT 1 FROM al AS policy_row_0 WHERE policy_row_0.a = nk.id)")),
+            ("id IN (SELECT o.id FROM o)", "o", Some("id IN (SELECT policy_row_0.id FROM o AS policy_row_0)")),
+            ("id IN (SELECT a.id FROM (SELECT id FROM o) a)", "a", Some("id IN (SELECT policy_row_0.id FROM (SELECT id FROM o) policy_row_0)")),
+            ("id IN (SELECT x.id FROM a x)", "a", Some("id IN (SELECT x.id FROM a x)")),
+            // The label's row, or a column.
+            ("EXISTS (SELECT 1 FROM al a WHERE a IS NULL)", "a", None),
+        ] {
+            assert_eq!(relabelled(pred, alias).as_deref(), apart, "{pred}");
+        }
     }
 
     fn policy(command: &str, permissive: bool, using: &str) -> Policy {

@@ -77,7 +77,6 @@ mod cursors;
 mod current_row;
 mod policy_paths;
 mod rights_in_force;
-mod moved_rows;
 pub(crate) mod privilege_statements;
 mod ssi_hint;
 #[cfg(test)]
@@ -227,6 +226,8 @@ mod policy_rules_tests;
 mod policy_paths_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod rights_in_force_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
+mod r11_rights_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod view_write_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
@@ -4258,9 +4259,6 @@ struct SessionState {
     /// What the next statement this session runs is held to as the write of a
     /// view it was made of. Taken by that statement.
     through: Option<StdArc<view_writes::Through>>,
-    /// The next statement takes the rows an `UPDATE` moves to another
-    /// partition, or is that `UPDATE` (`moved_rows`). Taken by that statement.
-    moved: Option<StdArc<moved_rows::Moved>>,
     /// The target of the `MERGE` this statement is a step of, whose rights
     /// were asked of the `MERGE` whole (`merge_exec::AskedTarget`).
     merge_target: Option<String>,
@@ -4915,7 +4913,6 @@ impl SessionState {
             pieces_upserted: None,
             names_resolved: false,
             through: None,
-            moved: None,
             merge_target: None,
             reply_held: None,
             as_written: false,
@@ -6615,7 +6612,7 @@ async fn held_to_policies(
         };
         let applied = {
             let session: &SessionState = state;
-            let substitute = |pred: &str| -> String { with_session_values(database, session, pred) };
+            let substitute = |pred: &str| -> String { with_session_values(database, session, context.acl(), pred) };
             policies::rewrite_locked(&context, stmt, &actor, &substitute, locked)
         };
         let applied = match applied {
@@ -6665,10 +6662,16 @@ async fn held_to_policies(
     Ok(Ok(applied))
 }
 
-/// `pred`, a policy's expression, with the session's values in it.
-fn with_session_values(database: &Database, state: &SessionState, pred: &str) -> String {
+/// `pred`, a policy's expression, with the session's values in it, and what
+/// `pg_has_role` and `has_…_privilege` answer by `acl`.
+fn with_session_values(
+    database: &Database,
+    state: &SessionState,
+    acl: &[crate::core::rql::privileges::AclRow],
+    pred: &str,
+) -> String {
     let probe = format!("SELECT {pred}");
-    match session_rewrite(state, &probe, None, database) {
+    match session_rewrite(state, &probe, Some(acl), database) {
         Ok(Some(text)) => text.strip_prefix("SELECT ").map(str::to_string).unwrap_or(text),
         _ => pred.to_string(),
     }
@@ -8427,7 +8430,8 @@ async fn describe_query_text(
     let inlined_calls;
     let stmt = match crate::core::rql::functions::inline_calls(database, stmt, None, None, false).await {
         Ok(Some(text)) => {
-            inlined_calls = text;
+            // What the bodies read of the session, as its types.
+            inlined_calls = session_values::stand_ins(&text).unwrap_or(text);
             inlined_calls.as_str()
         }
         _ => stmt,
@@ -14362,7 +14366,6 @@ where
 {
     let resolved = std::mem::take(&mut state.names_resolved);
     let through = state.through.take();
-    let moved = state.moved.take();
     let as_written = std::mem::take(&mut state.as_written);
     // This statement's alone: one it runs reports its own errors.
     let row_columns = std::mem::replace(&mut state.row_columns, RowColumns::Final);
@@ -14589,7 +14592,6 @@ where
         Some(Ok((answer, _held))) => {
             crate::core::rql::prepared::note_rewritten();
             state.through = through;
-            state.moved = moved;
             return Box::pin(execute_single_statement_unscoped(database, state, stream, &answer, result_formats, omit_description)).await;
         }
         Some(Err((code, message))) => return fail_statement(state, stream, &code, &message).await,
@@ -14601,7 +14603,6 @@ where
         Some(Ok(answer)) => {
             crate::core::rql::prepared::note_rewritten();
             state.through = through;
-            state.moved = moved;
             return Box::pin(execute_single_statement_unscoped(database, state, stream, &answer, result_formats, omit_description)).await;
         }
         Some(Err(message)) => return fail_statement(state, stream, sqlstate_for(&message), &message).await,
@@ -14707,6 +14708,19 @@ where
         };
     }
 
+    // A WITH item named like a relation, for a role that is asked for its
+    // rights by the names a statement reads.
+    let items_apart = policy_paths::items_apart(database, state, stmt);
+    if items_apart.is_some() {
+        crate::core::rql::prepared::note_rewritten();
+    }
+    let stmt = items_apart.as_deref().unwrap_or(stmt);
+    // `((SELECT …) FOR UPDATE)`, as the clause of the query in them.
+    let locks_inside = crate::core::sql_scan::locks_inside(stmt);
+    let stmt = locks_inside.as_deref().unwrap_or(stmt);
+    let idle_locks = crate::core::rql::lock_set::without_idle_locks(stmt);
+    let stmt = idle_locks.as_deref().unwrap_or(stmt);
+
     // A statement held to privileges, policies or a view's query locks what
     // it names before it reads any of them.
     if let Err(e) = rights_in_force::hold_named(database, state, stmt, resolved).await {
@@ -14771,7 +14785,6 @@ where
             }
             state.names_resolved = resolved;
             state.through = through;
-            state.moved = moved;
             return Box::pin(trigger_exec::rest_in_own_block(database, state, stream, given, result_formats, omit_description)).await;
         }
         Ok(locks) => locks,
@@ -15133,7 +15146,6 @@ where
                 Ok(trigger_exec::RanCalls::Wrote) => {
                     state.names_resolved = resolved;
                     state.through = through;
-                    state.moved = moved;
                     return Box::pin(trigger_exec::rest_in_own_block(database, state, stream, given, result_formats, omit_description)).await;
                 }
                 Ok(trigger_exec::RanCalls::Text(text)) => {
@@ -15350,7 +15362,6 @@ where
         Ok(trigger_exec::RanCalls::Wrote) => {
             state.names_resolved = resolved;
             state.through = through;
-            state.moved = moved;
             return Box::pin(trigger_exec::rest_in_own_block(database, state, stream, given, result_formats, omit_description)).await;
         }
         Ok(trigger_exec::RanCalls::Text(text)) => {
@@ -15430,6 +15441,11 @@ where
         && crate::core::rql::functions::has_functions(database)
         && crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(stmt).trim_start(), "CREATE")
         && matches!(crate::core::rql::views::table_ddl(stmt), Some(crate::core::rql::views::TableDdl::Create { .. }));
+    let over_temporaries = match makes_table && !resolved {
+        true => Box::pin(temp_tables::with_bodies_over(database, state, stmt)).await,
+        false => None,
+    };
+    let stmt = over_temporaries.as_deref().unwrap_or(stmt);
     let put_in = match sequence_role {
         Some(role) if makes_table => put_in_view_calls(database, state, stmt, Some(role), &view_marks).await,
         Some(role) => crate::core::rql::functions::inline_calls(database, stmt, state.current_tx(), Some(role), true).await,
@@ -15459,6 +15475,10 @@ where
                 Err((code, message)) => return fail_statement(state, stream, code, &message).await,
             };
             let text = temp_tables::rewrite(&temps, &text).unwrap_or(text);
+            let text = match with_values_of_bodies(database, state, text).await {
+                Ok(text) => text,
+                Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+            };
             match rewrite_statement_text(database, &text) {
                 Ok(again) => {
                     inlined_calls = again.into_owned();
@@ -15515,7 +15535,10 @@ where
         match inline_as_owners(database, state, stmt, &view_marks).await {
             Ok(None) => stmt,
             Ok(Some(_)) if declares => stmt,
-            Ok(Some(text)) => match rewrite_statement_text(database, &text) {
+            Ok(Some(text)) => match with_values_of_bodies(database, state, text)
+                .await
+                .and_then(|text| rewrite_statement_text(database, &text).map(std::borrow::Cow::into_owned))
+            {
                 Ok(again) => {
                     crate::core::rql::prepared::note_rewritten();
                     // The views the statement itself reads are asked for
@@ -15526,7 +15549,7 @@ where
                         return Ok(());
                     }
                     views_checked = true;
-                    inlined_definers = again.into_owned();
+                    inlined_definers = again;
                     inlined_definers.as_str()
                 }
                 Err((code, message)) => {
@@ -15592,7 +15615,6 @@ where
                 let was_partition = std::mem::replace(&mut state.partition_internal, true);
                 state.names_resolved = true;
                 state.through = through;
-                state.moved = moved;
                 // A role is told of a row that breaks a check what it wrote,
                 // by the columns of the table (`told_keys::with_its_row`).
                 let around = policy_paths::held_role(state).then(|| state.body_text.replace(text.clone()));
@@ -15602,7 +15624,6 @@ where
                 }
                 state.names_resolved = false;
                 state.through = None;
-                state.moved = None;
                 state.partition_internal = was_partition;
                 return ran;
             }
@@ -15805,7 +15826,6 @@ where
                     return fail_statement(state, stream, code, &message).await;
                 }
                 statements.through = through;
-                statements.moved = moved;
                 return Box::pin(declared_partition_statements::run_many(
                     database,
                     state,
@@ -15908,11 +15928,6 @@ where
             return fail_statement(state, stream, code, &message).await;
         }
     }
-    if let Some(moved) = moved.as_ref().filter(|_| !of_no_partition) {
-        if let Err((code, message)) = Box::pin(moved.hold(database, state, stmt, &mut rls_checks)).await {
-            return fail_statement(state, stream, &code, &message).await;
-        }
-    }
     // A `RETURNING` that names the row as it was: written a row at a time,
     // with nothing asked of it.
     if !of_no_partition {
@@ -15923,6 +15938,7 @@ where
                     table,
                     held_by: Vec::new(),
                     new: crate::core::rql::held_rows::UNHELD.to_string(),
+                    new_steps: Vec::new(),
                     conflict: None,
                     views: Vec::new(),
                     shown: Vec::new(),
@@ -21752,6 +21768,21 @@ fn asks_for_rights(state: &SessionState, sql: &str) -> bool {
     session_values::names_privilege_function(sql) || (!state.principal.may_administer() && session_values::names_sessions(sql))
 }
 
+/// `text`, a statement the bodies of functions were put into, with the
+/// values of the session they read: those of whoever calls them. (One that
+/// runs as its owner has that role in it by now, `rql::read_as`.)
+async fn with_values_of_bodies(
+    database: &Arc<Database>,
+    state: &SessionState,
+    text: String,
+) -> Result<String, (&'static str, String)> {
+    let acl = match asks_for_rights(state, &text) {
+        true => crate::core::rql::privileges::load_shared(database, state.current_tx()).await.ok(),
+        false => None,
+    };
+    Ok(session_rewrite(state, &text, acl.as_deref().map(Vec::as_slice), database)?.unwrap_or(text))
+}
+
 /// `sql` with this session's values in it (`session_values::rewrite`).
 fn session_rewrite(
     state: &SessionState,
@@ -25580,15 +25611,24 @@ where
     stream.flush().await
 }
 
+/// Sends what was raised for the statement so far.
+async fn send_notices<S>(stream: &mut S) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    for notice in crate::core::notice::drain() {
+        send_engine_notice(stream, &notice).await?;
+    }
+    Ok(())
+}
+
 async fn send_command_complete<S>(stream: &mut S, tag: &str) -> io::Result<()>
 where
     S: AsyncWrite + Unpin,
 {
     // Whatever the engine raised for this statement goes first, as
     // PostgreSQL orders it: notices, then the completion they belong to.
-    for notice in crate::core::notice::drain() {
-        send_engine_notice(stream, &notice).await?;
-    }
+    send_notices(stream).await?;
     let mut payload = Vec::with_capacity(tag.len() + 1);
     payload.extend_from_slice(tag.as_bytes());
     payload.push(0);

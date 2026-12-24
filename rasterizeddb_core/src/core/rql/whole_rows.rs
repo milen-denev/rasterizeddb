@@ -56,6 +56,18 @@ pub(crate) struct Column {
     /// A `json` column of a columnar table, which the columnar engine answers
     /// as text: cast back, so that it is a document in the row.
     json: bool,
+    /// A stored column's type, as a cast names it, where a field of a row is
+    /// asked for.
+    ty: Option<String>,
+    /// What it is a whole row of.
+    row: Option<RowOf>,
+}
+
+/// The table or view a row is of, if it is one's, and its columns.
+#[derive(Clone, Debug, PartialEq)]
+struct RowOf {
+    table: Option<String>,
+    columns: Vec<Column>,
 }
 
 impl Column {
@@ -63,7 +75,7 @@ impl Column {
         // (`rql::item_names` numbers the unnamed columns of a relation.)
         let unnamed = name.strip_prefix("?column?").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
         let key = if unnamed { "?column?" } else { name };
-        Column { name: name.to_string(), key: key.to_string(), not_null, json: false }
+        Column { name: name.to_string(), key: key.to_string(), not_null, json: false, ty: None, row: None }
     }
 
     /// The column of `relation`, a name as a statement writes it.
@@ -392,6 +404,8 @@ pub(super) struct Reader<'a> {
     target: std::cell::Cell<bool>,
     /// How deep the query being named is.
     depth: std::cell::Cell<u32>,
+    /// Whether the text asks a field of something: `(…).a`.
+    fields: bool,
     /// The queries named so far, by their bounds: each is asked for wherever
     /// its name is read. One being named holds `None`, for it may name itself.
     known: std::cell::RefCell<std::collections::HashMap<(usize, usize), Option<Vec<Column>>>>,
@@ -406,8 +420,10 @@ impl<'a> std::ops::Deref for Reader<'a> {
 
 impl<'a> Reader<'a> {
     pub(super) fn new(text: Text<'a>, columns_of: ColumnsOf<'a>) -> Self {
+        let fields = text.t.windows(2).any(|pair| pair[0].kind == Kind::Close && pair[1].kind == Kind::Dot);
         Reader {
             text,
+            fields,
             columns_of,
             names: Default::default(),
             stored: Default::default(),
@@ -534,7 +550,7 @@ impl<'a> Reader<'a> {
                 Some(name) if name.eq_ignore_ascii_case(item) && crate::core::rql::join::pg_column_name(item) == "?column?" => {
                     out.push(Column { key: "?column?".to_string(), ..Column::new(&name, false) });
                 }
-                Some(name) => out.push(Column::new(&name, false)),
+                Some(name) => out.push(Column { row: self.row_item(l, h), ..Column::new(&name, false) }),
                 // As `cte::select_labels` numbers them.
                 None => {
                     unnamed += 1;
@@ -544,6 +560,81 @@ impl<'a> Reader<'a> {
             }
         }
         Some(out)
+    }
+
+    /// What the select item in `l..h` is a whole row of: a relation of its
+    /// query, or a column that is one.
+    fn row_item(&self, l: usize, h: usize) -> Option<RowOf> {
+        if !self.fields {
+            return None;
+        }
+        let named = matches!(self.kind(h - 1), Some(Kind::Word | Kind::Quoted));
+        let end = match h - l {
+            _ if h - l > 2 && self.is(h - 2, "AS") => h - 2,
+            // `t x`, `q.r x`.
+            2 | 4 if named && self.kind(h - 2) != Some(Kind::Dot) => h - 1,
+            _ => h,
+        };
+        if let Some(row) = self.row_column(l, end) {
+            return Some(row);
+        }
+        if end != l + 1 {
+            return None;
+        }
+        let r = self.whole_relation(l, end)?;
+        Some(RowOf { table: r.table, columns: r.columns? })
+    }
+
+    /// What the column `c` or `q.c` in `lo..hi` is a whole row of.
+    fn row_column(&self, lo: usize, hi: usize) -> Option<RowOf> {
+        if !self.fields {
+            return None;
+        }
+        let (label, name) = match hi.checked_sub(lo)? {
+            1 => (None, self.name(lo)?),
+            3 if self.kind(lo + 1) == Some(Kind::Dot) => (Some(self.name(lo)?), self.name(lo + 2)?),
+            _ => return None,
+        };
+        for (l, h, here) in self.levels(lo) {
+            let Some(relations) = self.relations(l, h, here) else { continue };
+            for r in relations.iter().filter(|r| label.as_ref().is_none_or(|label| r.alias == *label)) {
+                match r.columns.as_ref()?.iter().find(|c| c.name == name) {
+                    Some(column) => return column.row.clone(),
+                    None if label.is_some() => return None,
+                    None => {}
+                }
+            }
+        }
+        None
+    }
+
+    /// `(r).c` and `(r).*` of a column `r` that is a whole row: its fields by
+    /// their places, each of its column's type.
+    fn field_of_column(&self, open: usize, close: usize, row: &RowOf) -> Option<Edit> {
+        let value = self.span(open + 1, close);
+        let field = |n: usize, c: &Column| Some(format!("CAST(__rdb_record_field({value}, {}) AS {})", n + 1, c.ty.as_ref()?));
+        let last = close + 2;
+        if self.kind(last) == Some(Kind::Star) {
+            // An item of the select list, which each field is then.
+            self.label_place(open, last)?;
+            let list = row.columns.iter().enumerate().map(|(n, c)| Some(format!("{} AS {}", field(n, c)?, quote_ident(&c.name))));
+            return Some(self.replaced(open, last + 1, list.collect::<Option<Vec<_>>>()?.join(", ")));
+        }
+        let name = self.name(last)?;
+        let Some((n, column)) = row.columns.iter().enumerate().find(|(_, c)| c.name == name) else {
+            let message = match &row.table {
+                Some(table) => format!("column \"{name}\" not found in data type {}", identifier(table)),
+                None => format!("could not identify column \"{name}\" in record data type"),
+            };
+            refuse("42703", message);
+            return None;
+        };
+        let value = field(n, column)?;
+        Some(match self.label_place(open, last) {
+            // (A cast of it keeps its name.)
+            Some(at) => (self.t[open].start, at, format!("{value}{} AS {}", &self.sql[self.t[last].end..at], quote_ident(&name))),
+            None => self.replaced(open, last + 1, value),
+        })
     }
 
     /// What `*` gives of the `FROM` list in `lo..hi`: of each join the columns
@@ -1774,6 +1865,9 @@ impl<'a> Reader<'a> {
                 _ => self.replaced(open, close + 3, value),
             });
         }
+        if let Some(row) = self.row_column(lo, hi) {
+            return self.field_of_column(open, close, &row);
+        }
         let r = self.whole_relation(lo, hi)?;
         let field = if all {
             "*".to_string()
@@ -2455,6 +2549,7 @@ pub(crate) fn take_written() -> bool {
 /// [`rewrite`] over the database's tables.
 pub(crate) fn rewrite_in(database: &Database, sql: &str) -> Option<String> {
     REFUSED.take();
+    let fields_asked = memchr::memmem::find(sql.as_bytes(), b").").is_some();
     let columns_of = |name: &str| -> Option<Vec<Column>> {
         if is_temporary(name) {
             return None;
@@ -2462,11 +2557,22 @@ pub(crate) fn rewrite_in(database: &Database, sql: &str) -> Option<String> {
         let view = database.schema_view(name)?;
         let fields = &view.schema().fields;
         let columnar = view.schema().special.is_columnar();
+        let types = match fields_asked {
+            true => crate::core::rql::catalog_model::columns_with_modifiers(database, name).unwrap_or_default(),
+            false => Vec::new(),
+        };
+        // (Only a type of characters or bits reads otherwise without its length.)
+        let ty = |column: &str| {
+            let (_, oid, modifier) = types.iter().find(|(name, _, _)| name.eq_ignore_ascii_case(column))?;
+            let modifier = matches!(oid, 1042 | 1560).then_some(i64::from(*modifier));
+            crate::core::rql::catalog_model::format_type(i64::from(*oid), modifier)
+        };
         Some(
             crate::core::rql::nullable::visible_fields(fields)
                 .iter()
                 .map(|f| Column {
                     json: columnar && f.json_text,
+                    ty: ty(&f.name),
                     ..Column::new(&f.name, !crate::core::rql::nullable::is_nullable(&f.name, fields))
                 })
                 .collect(),
@@ -2490,7 +2596,7 @@ mod tests {
             "q" => &["order", "Up"],
             _ => return None,
         };
-        Some(names.iter().map(|n| Column::new(n, *n == "id")).collect())
+        Some(names.iter().map(|n| Column { ty: Some("text".into()), ..Column::new(n, *n == "id") }).collect())
     }
 
     #[track_caller]
@@ -2714,6 +2820,40 @@ mod tests {
         ] {
             check(sql, &expected);
         }
+    }
+
+    #[test]
+    fn a_field_of_a_column_that_is_a_row() {
+        const A: &str = "__rdb_record('id', a.id, 'name', a.name)";
+        let field = |of: &str, n: usize| format!("CAST(__rdb_record_field({of}, {n}) AS text)");
+        for (sql, expected) in [
+            (
+                "WITH w AS (UPDATE a SET id = 1 RETURNING a AS r) SELECT (r).id, (w.r).name || '!' FROM w WHERE (r).id > 1",
+                format!(
+                    "WITH w AS (UPDATE a SET id = 1 RETURNING {A} AS r) SELECT {} AS \"id\", {} || '!' FROM w WHERE {} > 1",
+                    field("r", 1),
+                    field("w.r", 2),
+                    field("r", 1)
+                ),
+            ),
+            (
+                "WITH w AS (DELETE FROM a RETURNING a) SELECT (a).* FROM w",
+                format!("WITH w AS (DELETE FROM a RETURNING {A} AS \"a\") SELECT {} AS \"id\", {} AS \"name\" FROM w", field("a", 1), field("a", 2)),
+            ),
+            (
+                "WITH w(q) AS (SELECT a FROM a), v AS (SELECT q FROM w) SELECT (q).id::int FROM v",
+                format!("WITH w(q) AS (SELECT {A} AS \"a\" FROM a), v AS (SELECT q FROM w) SELECT {}::int AS \"id\" FROM v", field("q", 1)),
+            ),
+            ("SELECT (r).name FROM (SELECT x r FROM a x) q", {
+                let row = "__rdb_record('id', x.id, 'name', x.name)";
+                format!("SELECT {} AS \"name\" FROM (SELECT {row} r FROM a x) q", field("r", 2))
+            }),
+        ] {
+            check(sql, &expected);
+        }
+        super::take_refused();
+        assert!(rewrite("WITH w AS (DELETE FROM a RETURNING a AS r) SELECT (r).zz FROM w", &columns).is_some());
+        assert_eq!(super::take_refused(), Some(("42703", "column \"zz\" not found in data type a".to_string())));
     }
 
     #[test]

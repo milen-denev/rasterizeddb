@@ -204,6 +204,24 @@ pub(super) async fn kept_values_refusal(database: &Arc<Database>, state: &Sessio
     None
 }
 
+/// `stmt` with its `WITH` items that have the name of a relation by another
+/// ([`policies::items_apart`]), for a role that is asked for its rights;
+/// `None` for a text that is kept (a view's), which its readers see.
+pub(super) fn items_apart(database: &Database, state: &SessionState, stmt: &str) -> Option<String> {
+    use crate::core::sql_scan::{after_leading_comments, contains_ignore_ascii_case, starts_with_keyword};
+    if state.principal.may_administer() || !contains_ignore_ascii_case(stmt, b"WITH") {
+        return None;
+    }
+    let head = after_leading_comments(stmt).trim_start();
+    let runs = head.starts_with('(')
+        || ["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE", "VALUES", "COPY", "EXPLAIN"].iter().any(|verb| starts_with_keyword(head, verb))
+        || matches!(views::table_ddl(head), Some(views::TableDdl::Create { .. }));
+    if !runs {
+        return None;
+    }
+    policies::items_apart(stmt, &|name| database.has_table(name) || database.views.contains(name))
+}
+
 /// The policies of `table` for `command` (their `USING`) as a condition on
 /// one row of it ([`policies::row_condition`]); `None` when none holds the
 /// session's role.
@@ -219,7 +237,7 @@ pub(super) async fn row_condition(
     let actor = policies::Actor { role: &state.principal.name, superuser: false };
     let read = format!("SELECT 1 FROM {}", views::quote_ident(table));
     let Some(context) = policies::context(database, &read, &actor, state.current_tx()).await? else { return Ok(None) };
-    policies::row_condition(&context, table, &actor, &|pred: &str| with_session_values(database, state, pred), command)
+    policies::row_condition(&context, table, &actor, &|pred: &str| with_session_values(database, state, context.acl(), pred), command)
 }
 
 /// The session as the rows of a table are read for its policies, put back
@@ -239,8 +257,8 @@ impl Drop for ForPolicies<'_> {
     }
 }
 
-/// Whether `condition`, made by [`row_condition`], is true of the row `row`
-/// of `table`.
+/// `None` where `condition`, made by [`row_condition`], is true of the row
+/// `row` of `table`; else the policy that refuses it, if a refusal names it.
 pub(super) async fn row_meets(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -248,8 +266,8 @@ pub(super) async fn row_meets(
     fields: &[crate::core::row::schema::SchemaField],
     row: &trigger_exec::Values,
     condition: &policies::Applied,
-) -> io::Result<Result<bool, trigger_exec::Failure>> {
-    let Some(text) = &condition.text else { return Ok(Ok(true)) };
+) -> io::Result<Result<Option<Option<String>>, trigger_exec::Failure>> {
+    let Some(text) = &condition.text else { return Ok(Ok(None)) };
     // What the policies read was asked for as they were read.
     let held = ForPolicies {
         hidden: take_temporaries(state, &condition.names),
@@ -258,8 +276,15 @@ pub(super) async fn row_meets(
         state,
     };
     let passes = Box::pin(trigger_exec::row_passes(database, &mut *held.state, table, fields, row, text, None, false)).await;
+    let refused = match &passes {
+        Ok(Ok(false)) => {
+            let steps = &condition.steps;
+            Some(Box::pin(trigger_exec::refused_by(database, &mut *held.state, table, fields, row, steps, None, false)).await?)
+        }
+        _ => None,
+    };
     drop(held);
-    passes
+    Ok(passes?.map(|_| refused))
 }
 
 /// The session while a locking read of its own rows only reads: `MERGE`
