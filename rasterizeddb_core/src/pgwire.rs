@@ -15731,6 +15731,11 @@ where
         crate::core::rql::prepared::note_rewritten();
     }
 
+    let told = match (materialized.is_some() || derived.is_some()).then(|| crate::core::rql::ctas::whole_query(stmt)).flatten() {
+        Some(query) => Box::pin(crate::core::rql::wire_types::all_lengths(database, &query, Some(effective_tx))).await,
+        None => Vec::new(),
+    };
+
     // The outer statement runs in the same transaction as its CTE bodies.
     let restore_tx = state.statement_tx;
     if let Some((tx, owned)) = cte_tx {
@@ -15749,6 +15754,7 @@ where
         omit_description,
         unique_index,
     )));
+    let ran = crate::core::rql::ctas::TOLD.scope(told, ran);
     let result = crate::core::rql::statement_snapshot::with_source(source, ran).await;
 
     state.statement_tx = restore_tx;

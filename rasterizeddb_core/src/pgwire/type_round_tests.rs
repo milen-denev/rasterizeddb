@@ -747,6 +747,19 @@ async fn a_table_made_of_a_query_keeps_lengths() {
         ("CREATE TABLE z3 AS SELECT q.v, q.c, q.n FROM (SELECT v, c, n FROM lt) q WHERE false", ""),
         ("SELECT string_agg(format_type(atttypid, atttypmod), ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'z3'::regclass \
           AND attnum > 0", "character varying(4),character(4),numeric(5,1)"),
+        // Through a derived table and a CTE, each of which runs first.
+        ("CREATE TABLE z4 AS SELECT * FROM (SELECT n, id::numeric(7,3) AS m, max(n) OVER () AS w FROM lt) q", ""),
+        ("SELECT string_agg(format_type(atttypid, atttypmod), ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'z4'::regclass \
+          AND attnum > 0", "numeric(5,1),numeric(7,3),numeric"),
+        ("CREATE TABLE z5 AS WITH q AS (SELECT n, v FROM lt) SELECT n, v, max(n) OVER () AS w FROM q", ""),
+        ("SELECT string_agg(format_type(atttypid, atttypmod), ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'z5'::regclass \
+          AND attnum > 0", "numeric(5,1),character varying(4),numeric"),
+        // A value of no declared precision gives its column none.
+        ("CREATE TABLE z6 AS SELECT max(n) AS a, sum(n) AS b FROM lt", ""),
+        ("SELECT string_agg(format_type(atttypid, atttypmod), ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'z6'::regclass \
+          AND attnum > 0", "numeric,numeric"),
+        ("INSERT INTO z6 VALUES (1.25, 2.375)", ""),
+        ("SELECT * FROM z6 ORDER BY a", "1.25|2.375 / 1.3|1.3"),
         ("INSERT INTO z2 (a) VALUES ('abc')", "!22001 value too long for type character varying(2)"),
     ])
     .await;

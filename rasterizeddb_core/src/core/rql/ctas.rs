@@ -36,6 +36,24 @@ pub(crate) struct CreateTableAs {
     pub with_data: bool,
 }
 
+tokio::task_local! {
+    /// What the statement's own text says of its query's columns, taken before
+    /// a CTE or a derived table of it becomes a relation, which has an engine's
+    /// types and not the text's. Empty when the text runs as it was written.
+    pub(crate) static TOLD: Vec<Option<(i32, i32)>>;
+}
+
+/// The query of the `CREATE TABLE … AS` in `sql`, with the `WITH` clause an
+/// earlier pass moved to the front of the statement.
+pub(crate) fn whole_query(sql: &str) -> Option<String> {
+    if let Some(made) = parse(sql) {
+        return Some(made.query);
+    }
+    let (_, rest) = crate::core::rql::cte::split_with(sql).ok()??;
+    let with = sql.trim_end().strip_suffix(rest.trim_end())?;
+    Some(format!("{with}{}", parse(&rest)?.query))
+}
+
 /// Between a column's name and its type, in the list `output_types` writes.
 pub(crate) const TYPE_MARK: char = '\u{1}';
 
