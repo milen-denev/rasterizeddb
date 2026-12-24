@@ -88,8 +88,8 @@ fn may_hold_one(sql: &str) -> bool {
     ]
     .iter()
     .any(|w| has(w))
-        // An array or a subquery as an item, where something is padded.
-        || ((has(b"array") || has(b"(select") || has(b"( select") || has(b"__rdb_record"))
+        // An array or a subquery as an item, or a list of rows, where something is padded.
+        || ((has(b"array") || has(b"values") || has(b"(select") || has(b"( select") || has(b"__rdb_record") || has(b"concat") || has(b"format"))
             && (super::type_modifier::has_padded_columns() || has(b"char")))
 }
 
@@ -288,6 +288,14 @@ fn add(edits: &mut Edits, more: Edits) {
 
 /// The calls that answer their first argument, or gather it.
 const KEEPS: &[&str] = &["max", "min", "any_value", "array_agg", "first_value", "last_value", "nth_value", "lag", "lead"];
+
+/// The calls that are given a `character(n)` as it is, its blanks in it, where
+/// others are given a text without them.
+const SEE_BLANKS: &[&str] = &[
+    "to_json", "to_jsonb", "json_build_object", "jsonb_build_object", "json_build_array", "jsonb_build_array", "json_agg",
+    "jsonb_agg", "json_object_agg", "jsonb_object_agg", "concat", "concat_ws", "format", "octet_length", "__rdb_record_json",
+    "__rdb_record_json_of", "__rdb_record", "__rdb_record_of",
+];
 
 impl One<'_> {
     /// `sql` with the items written that a group, or a query in the `FROM`
@@ -570,6 +578,8 @@ impl One<'_> {
         for (n, &item) in items.iter().enumerate() {
             if let Some(value) = self.of_group(&items, n, at, group, hi, edits) {
                 self.put(item, value, edits);
+            } else if !self.of_a_row(item) {
+                self.calls(item.0, item.1, at, hi, true, edits, 0);
             }
         }
         Some(())
@@ -737,6 +747,60 @@ impl One<'_> {
                     None => self.inside(a, b, at, hi, edits, depth + 1),
                 }
             }
+        } else {
+            self.calls(l, h, at, hi, false, edits, depth);
+        }
+    }
+
+    /// Writes the arguments of the calls in `l..h` that are given a
+    /// `character(n)` whole ([`SEE_BLANKS`]). `grouped`: those an aggregate
+    /// reads or gives alone, as any other has to stay the group's key.
+    #[allow(clippy::too_many_arguments)]
+    fn calls(&self, l: usize, h: usize, at: usize, hi: usize, grouped: bool, edits: &mut Edits, depth: usize) {
+        let t = self.t;
+        if depth >= DEEPEST {
+            return;
+        }
+        let mut i = l;
+        while i < h {
+            // A subquery reads what is its own.
+            if t.paren(i) && t.is_any(i + 1, &["SELECT", "WITH", "VALUES"]) {
+                i = t.next(i);
+                continue;
+            }
+            let call = t.is_any(i, SEE_BLANKS)
+                && t.paren(i + 1)
+                && t.t[i + 1].mate < h
+                && !(i > 0 && t.kind(i - 1) == Some(Kind::Dot));
+            if !call {
+                i += 1;
+                continue;
+            }
+            let close = t.t[i + 1].mate;
+            // A table's own column is filled where a row or a document is made.
+            let plain = t.is_any(i, &["concat", "concat_ws", "format"]);
+            let of_a_group = grouped && !t.is_any(i, AGGREGATES);
+            let given = t.split(i + 2, close);
+            // Each reads the text again.
+            if given.len().saturating_mul(t.t.len()) > MOST_READ {
+                return;
+            }
+            for (a, b) in given {
+                let b = t.find(a, b, &["ORDER"]).unwrap_or(b);
+                if b <= a || t.is(a, "DISTINCT") || (of_a_group && self.of_a_row((a, b, b))) {
+                    continue;
+                }
+                let mut more = Vec::new();
+                match self.kept(a, b, at, hi, plain, &mut more, depth + 1) {
+                    Some(value) => {
+                        add(edits, more);
+                        edits.push((t.t[a].start, t.t[b - 1].end, value));
+                    }
+                    None if of_a_group => self.calls(a, b, at, hi, true, edits, depth + 1),
+                    None => self.inside(a, b, at, hi, edits, depth + 1),
+                }
+            }
+            i = close + 1;
         }
     }
 
@@ -746,10 +810,28 @@ impl One<'_> {
         let Some(select) = self.alone(lo, hi) else { return };
         let list = items(t, select, hi);
         let &[item] = &list[..] else { return };
-        if is_star(t, item) || !matches!(self.shape(select, hi), Some(Shape::Rows)) {
+        if is_star(t, item) {
             return;
         }
         let mut more = Vec::new();
+        match self.shape(select, hi) {
+            Some(Shape::Rows) => {}
+            Some(Shape::Groups(group)) => {
+                let value = match as_column(t, item.0, item.1) {
+                    // A table's own, which is a key here or an error.
+                    Some((table, name)) if self.through(table.as_deref(), &name, select, hi, depth) => {
+                        Some(format!("max({})", with_blanks(t.span(item.0, item.1))))
+                    }
+                    _ => self.of_group(&list, 0, select, group, hi, &mut more),
+                };
+                if let Some(value) = value {
+                    add(edits, more);
+                    self.put(item, value, edits);
+                }
+                return;
+            }
+            _ => return,
+        }
         match self.kept(item.0, item.1, select, hi, true, &mut more, depth) {
             Some(value) => {
                 add(edits, more);
@@ -951,21 +1033,67 @@ impl One<'_> {
         if let Some(select) = self.alone(source.lo, source.hi) {
             return Some(items(self.t, select, source.hi));
         }
-        Some(self.branches(source)?.1.swap_remove(0))
+        if self.t.is(source.lo, "VALUES") {
+            return Some(self.lists(source)?.swap_remove(0).1);
+        }
+        self.branches(source).map(|(_, mut lists, _)| lists.swap_remove(0)).or_else(|| self.taken_from(source).map(|mut lists| lists.swap_remove(0)))
+    }
+
+    /// The rows of `source`, a `VALUES` list: the token that closes each and
+    /// its values.
+    fn lists(&self, source: &Source) -> Option<Vec<(usize, Vec<Item>)>> {
+        let t = self.t;
+        let mut out: Vec<(usize, Vec<Item>)> = Vec::new();
+        for (l, h) in t.split(source.lo + 1, source.hi) {
+            if !t.paren(l) || t.t[l].mate + 1 != h {
+                return None;
+            }
+            let row: Vec<Item> = t.split(l + 1, h - 1).into_iter().map(|(a, b)| (a, b, b)).collect();
+            if row.is_empty() || row.iter().any(|&(a, b, _)| b <= a) || out.first().is_some_and(|(_, first)| first.len() != row.len()) {
+                return None;
+            }
+            out.push((h - 1, row));
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// The items of the branches of `source`, whose rows are all some of the
+    /// first one's: `SELECT … EXCEPT SELECT …`, `SELECT … INTERSECT SELECT …`.
+    /// A branch after it that is no plain `SELECT` has none.
+    fn taken_from(&self, source: &Source) -> Option<Vec<Vec<Item>>> {
+        let t = self.t;
+        let (lo, hi) = (source.lo, source.hi);
+        if !t.is(lo, "SELECT") || t.find(lo, hi, &["INTO", "UNION", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"]).is_some() {
+            return None;
+        }
+        let end = t.find(lo, hi, &["INTERSECT", "EXCEPT"])?;
+        if !matches!(self.shape(lo, end)?, Shape::Rows) {
+            return None;
+        }
+        let mut lists = vec![items(t, lo, end)];
+        let mut at = end;
+        while at < hi {
+            let from = at + 1 + usize::from(t.is_any(at + 1, &["ALL", "DISTINCT"]));
+            let end = t.find(from, hi, &["INTERSECT", "EXCEPT"]).unwrap_or(hi);
+            lists.push(if t.is(from, "SELECT") { items(t, from, end) } else { Vec::new() });
+            at = end;
+        }
+        (!lists[0].iter().any(|i| is_star(t, *i))).then_some(lists)
     }
 
     /// The branches of `source`, each the token of its `SELECT`, where it
     /// ends and its items, when it is `SELECT … UNION [ALL] SELECT …` with
-    /// one of the two throughout; and whether it keeps every row.
+    /// either between any two; and how many of the first are made distinct:
+    /// `UNION` drops the same rows of all that is before it.
     #[allow(clippy::type_complexity)]
-    fn branches(&self, source: &Source) -> Option<(Vec<(usize, usize)>, Vec<Vec<Item>>, bool)> {
+    fn branches(&self, source: &Source) -> Option<(Vec<(usize, usize)>, Vec<Vec<Item>>, usize)> {
         let t = self.t;
         let (lo, hi) = (source.lo, source.hi);
         if t.find(lo, hi, &["INTO", "INTERSECT", "EXCEPT", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"]).is_some() {
             return None;
         }
         let mut spans = Vec::new();
-        let mut all: Option<bool> = None;
+        let mut distinct = 0;
         let mut at = lo;
         loop {
             let end = t.find(at, hi, &["UNION"]).unwrap_or(hi);
@@ -977,27 +1105,29 @@ impl One<'_> {
                 break;
             }
             let keeps = t.is(end + 1, "ALL");
-            if all.is_some_and(|all| all != keeps) {
-                return None;
+            if !keeps {
+                distinct = spans.len() + 1;
             }
-            all = Some(keeps);
-            at = end + 1 + usize::from(keeps);
+            at = end + 1 + usize::from(keeps || t.is(end + 1, "DISTINCT"));
         }
-        let all = all?;
+        if spans.len() < 2 {
+            return None;
+        }
         let lists: Vec<Vec<Item>> = spans.iter().map(|&(at, end)| items(t, at, end)).collect();
         let width = lists[0].len();
         let whole = lists.iter().all(|list| list.len() == width && !list.iter().any(|i| is_star(t, *i)));
         let small = width.saturating_mul(t.t.len()) <= MOST_READ;
-        (width > 0 && whole && small).then_some((spans, lists, all))
+        (width > 0 && whole && small).then_some((spans, lists, distinct))
     }
 
     /// Gives every `character(n)` column of `source`, a union, its column
     /// more, and says whether column `n` has one. A union of all rows has the
-    /// value beside the others; one of distinct rows is written as the groups
-    /// of all rows, as the blanks are no part of what tells them apart.
+    /// value beside the others; the branches whose rows are made distinct are
+    /// written as the groups of all of theirs, as the blanks are no part of
+    /// what tells them apart.
     fn of_union(&self, source: &Source, n: usize, edits: &mut Edits, depth: usize) -> Option<()> {
         let t = self.t;
-        let (spans, lists, all) = self.branches(source)?;
+        let (spans, lists, distinct) = self.branches(source)?;
         let names = self.names(source, &lists[0])?;
         let own: Vec<String> = lists[0].iter().map(|i| output_name(t, *i)).collect::<Option<_>>()?;
         if own.iter().enumerate().any(|(k, name)| name == "?column?" || own[..k].contains(name) || name.starts_with("__shown_")) {
@@ -1050,15 +1180,70 @@ impl One<'_> {
         if !found {
             return None;
         }
-        if !all {
-            for &(_, end) in &spans[..spans.len() - 1] {
-                more.push((t.t[end].end, t.t[end].end, " ALL".to_string()));
+        if distinct > 0 {
+            for &(_, end) in &spans[..distinct - 1] {
+                match t.is(end + 1, "DISTINCT") {
+                    true => more.push((t.t[end + 1].start, t.t[end + 1].end, "ALL".to_string())),
+                    false if !t.is(end + 1, "ALL") => more.push((t.t[end].end, t.t[end].end, " ALL".to_string())),
+                    false => {}
+                }
             }
             let keys = own.iter().map(|name| identifier(name)).collect::<Vec<_>>().join(", ");
             let most = shown.iter().map(|hidden| format!(", max({hidden}) AS {hidden}")).collect::<String>();
-            let (start, end) = (t.t[source.lo].start, t.t[source.hi - 1].end);
+            let (start, end) = (t.t[source.lo].start, t.t[spans[distinct - 1].1 - 1].end);
             more.push((start, start, format!("SELECT {keys}{most} FROM (")));
             more.push((end, end, format!(") __shown_all GROUP BY {keys}")));
+        }
+        add(edits, more);
+        Some(())
+    }
+
+    /// Gives every `character(n)` column of `source`, a `VALUES` list, its
+    /// column more where its values have no one length, and says whether
+    /// column `n` has one.
+    fn of_lists(&self, source: &Source, n: usize, edits: &mut Edits) -> Option<()> {
+        let t = self.t;
+        let rows = self.lists(source)?;
+        let names = self.names(source, &rows[0].1)?;
+        if rows.len().saturating_mul(names.len()) > MOST_READ {
+            return None;
+        }
+        let mut more = Vec::new();
+        let mut shown = Vec::new();
+        let mut found = false;
+        for k in 0..names.len() {
+            let given: Vec<Gives> = rows.iter().map(|(_, row)| gives(t, row[k].0, row[k].1, &[])).collect();
+            let first = given.iter().find(|g| !matches!(g, Gives::Null | Gives::Constant));
+            let same = |g: &Gives| Some(g) == first || *g == Gives::Null;
+            match first {
+                Some(Gives::Char(_)) if given.iter().all(same) => continue,
+                Some(Gives::Char(_) | Gives::Mixed) => {}
+                _ => continue,
+            }
+            found |= k == n;
+            shown.push(identifier(&format!("__shown_{}", names[k])));
+            for ((close, row), g) in rows.iter().zip(&given) {
+                let value = t.span(row[k].0, row[k].1);
+                let value = match g {
+                    Gives::Char(_) | Gives::Mixed => with_blanks(value),
+                    _ => format!("({value})::text"),
+                };
+                more.push((t.t[*close].start, t.t[*close].start, format!(", {value}")));
+            }
+        }
+        if !found {
+            return None;
+        }
+        match &source.names {
+            Some((_, close)) => {
+                let close = t.t[*close].start;
+                more.push((close, close, format!(", {}", shown.join(", "))));
+            }
+            None => {
+                let end = t.t[source.named].end;
+                let all: Vec<String> = names.iter().map(|name| identifier(name)).chain(shown).collect();
+                more.push((end, end, format!("({})", all.join(", "))));
+            }
         }
         add(edits, more);
         Some(())
@@ -1099,7 +1284,12 @@ impl One<'_> {
     /// when they are not all known.
     fn names(&self, source: &Source, inner: &[Item]) -> Option<Vec<String>> {
         let t = self.t;
-        let mut names = inner.iter().map(|i| if is_star(t, *i) { None } else { output_name(t, *i) }).collect::<Option<Vec<String>>>()?;
+        let named = |(n, i): (usize, &Item)| match t.is(source.lo, "VALUES") {
+            true => Some(format!("column{}", n + 1)),
+            false if is_star(t, *i) => None,
+            false => output_name(t, *i),
+        };
+        let mut names = inner.iter().enumerate().map(named).collect::<Option<Vec<String>>>()?;
         if let Some((given, _)) = &source.names {
             for (name, given) in names.iter_mut().zip(given) {
                 name.clone_from(given);
@@ -1143,7 +1333,22 @@ impl One<'_> {
         }
         let hidden = identifier(&format!("__shown_{name}"));
         let Some(select) = self.alone(source.lo, source.hi) else {
-            self.of_union(source, n, edits, depth)?;
+            if t.is(source.lo, "VALUES") {
+                self.of_lists(source, n, edits)?;
+            } else if self.branches(source).is_some() {
+                self.of_union(source, n, edits, depth)?;
+            } else {
+                // A row of the first branch: its length fills it, where the
+                // column has not that length itself.
+                let own = gives(t, inner[n].0, inner[n].1, self.columns);
+                let Gives::Char(length) = own else { return None };
+                let same = |list: &Vec<Item>| list.get(n).is_some_and(|i| matches!(gives(t, i.0, i.1, self.columns), g if g == own || g == Gives::Null));
+                if self.taken_from(source)?.iter().all(same) {
+                    return None;
+                }
+                let value = format!("({}.{})::char({length})", identifier(&source.alias), identifier(name));
+                return Some(with_blanks(&value));
+            }
             return Some(format!("{}.{hidden}", identifier(&source.alias)));
         };
         let mut more = Vec::new();
@@ -1194,7 +1399,7 @@ impl One<'_> {
             let mut shared = None;
             let found = if !begins {
                 None
-            } else if t.paren(i) && t.is(i + 1, "SELECT") {
+            } else if t.paren(i) && t.is_any(i + 1, &["SELECT", "VALUES"]) {
                 Some((None, i + 1, t.t[i].mate, None))
             } else {
                 t.name(i).and_then(|name| {
@@ -1449,6 +1654,62 @@ mod tests {
     }
 
     #[test]
+    fn a_union_some_of_whose_rows_are_distinct_keeps_the_others() {
+        check(
+            "SELECT x FROM (SELECT c FROM t UNION SELECT d FROM t UNION ALL SELECT 'q') s (x)",
+            "SELECT s.__shown_x AS x FROM (SELECT c, max(__shown_x) AS __shown_x FROM (SELECT c, ~c~ AS __shown_x FROM t \
+             UNION ALL SELECT d, ~d~ AS __shown_x FROM t) __shown_all GROUP BY c UNION ALL SELECT 'q', ('q')::text AS __shown_x) s (x, __shown_x)",
+        );
+        check(
+            "SELECT x FROM (SELECT c FROM t UNION ALL SELECT d FROM t UNION SELECT 'q') s (x)",
+            "SELECT s.__shown_x AS x FROM (SELECT c, max(__shown_x) AS __shown_x FROM (SELECT c, ~c~ AS __shown_x FROM t \
+             UNION ALL SELECT d, ~d~ AS __shown_x FROM t UNION ALL SELECT 'q', ('q')::text AS __shown_x) __shown_all GROUP BY c) s (x, __shown_x)",
+        );
+    }
+
+    #[test]
+    fn a_row_of_the_first_branch_has_its_length() {
+        check("SELECT x FROM (SELECT c FROM t EXCEPT SELECT 'q') s (x)", "SELECT ~(s.x)::char(4)~ AS x FROM (SELECT c FROM t EXCEPT SELECT 'q') s (x)");
+        check(
+            "SELECT * FROM (SELECT id, c FROM t INTERSECT SELECT id, d FROM t) s",
+            "SELECT s.id AS id, ~(s.c)::char(4)~ AS c FROM (SELECT id, c FROM t INTERSECT SELECT id, d FROM t) s",
+        );
+    }
+
+    #[test]
+    fn a_list_of_values_puts_out_one_column_more() {
+        check(
+            "SELECT x FROM (VALUES (1, 'a'::char(3)), (2, 'b '), (3, NULL)) s (n, x)",
+            "SELECT s.__shown_x AS x FROM (VALUES (1, 'a'::char(3), ~'a'::char(3)~), (2, 'b ', ('b ')::text), (3, NULL, (NULL)::text)) s (n, x, __shown_x)",
+        );
+        check(
+            "SELECT * FROM (VALUES ('a'::char(3)), ('b'::char(2))) AS s",
+            "SELECT s.__shown_column1 AS column1 FROM (VALUES ('a'::char(3), ~'a'::char(3)~), ('b'::char(2), ~'b'::char(2)~)) AS s(column1, __shown_column1)",
+        );
+    }
+
+    #[test]
+    fn a_call_is_given_the_blanks_of_a_value() {
+        check("SELECT to_json(coalesce(c, d)) FROM t", "SELECT to_json(~coalesce(c, d)~) FROM t");
+        check(
+            "SELECT lower(concat(c, '|', v, 1)), json_agg(coalesce(c, d) ORDER BY id) FILTER (WHERE id > 1) FROM t",
+            "SELECT lower(concat(~c~, '|', v, 1)), json_agg(~coalesce(c, d)~ ORDER BY id) FILTER (WHERE id > 1) FROM t",
+        );
+        check(
+            "SELECT json_build_object('a', ARRAY[c], 'b', x) FROM (SELECT c, coalesce(c, d) AS x FROM t) s",
+            "SELECT json_build_object('a', ARRAY[~c~], 'b', s.__shown_x) FROM (SELECT c, coalesce(c, d) AS x, ~coalesce(c, d)~ AS __shown_x FROM t) s",
+        );
+        check(
+            "SELECT id, to_json(max(coalesce(c, d))), json_agg(coalesce(c, d)) FROM t GROUP BY id",
+            "SELECT id, to_json(max( ~coalesce(c, d)~ )), json_agg(~coalesce(c, d)~) FROM t GROUP BY id",
+        );
+        check(
+            "SELECT (SELECT c FROM t GROUP BY c LIMIT 1)",
+            "SELECT (SELECT max(~c~) AS c FROM t GROUP BY c LIMIT 1)",
+        );
+    }
+
+    #[test]
     fn beside_a_star_a_natural_join_and_another_reader() {
         check(
             "WITH w AS (SELECT coalesce(c, 'zz') AS x FROM t) SELECT a.x FROM w a, w b",
@@ -1495,7 +1756,12 @@ mod tests {
             "SELECT x FROM (SELECT coalesce(v, 'zz') AS x FROM t) s",
             "SELECT x FROM (SELECT c FROM t UNION SELECT c FROM t) s (x)",
             "SELECT x FROM (SELECT v FROM t UNION SELECT c FROM t) s (x)",
-            "SELECT x FROM (SELECT c FROM t INTERSECT SELECT d FROM t) s (x)",
+            "SELECT x FROM (SELECT c FROM t INTERSECT SELECT c FROM t EXCEPT SELECT NULL) s (x)",
+            "SELECT x FROM (SELECT v FROM t INTERSECT SELECT c FROM t) s (x)",
+            "SELECT x FROM (VALUES ('a'::char(3)), (NULL), ('b'::char(3))) s (x)",
+            "SELECT x FROM (VALUES ('a'), ('b '::text), ('b'::char(3))) s (x)",
+            "SELECT to_json(c), octet_length(c), to_json(v), concat(v, 'a') FROM t",
+            "SELECT to_json(x), count(*) FROM (SELECT coalesce(c, d) AS x FROM t) s GROUP BY x",
             "SELECT ARRAY[v, c], ARRAY['a'], (SELECT v FROM t) FROM t",
             "WITH w AS (SELECT coalesce(c, 'zz') AS x FROM t) SELECT a.x, (SELECT count(*) FROM (SELECT * FROM w) q) FROM w a",
             "SELECT coalesce((SELECT 'a'::char(3)), max(c)) FROM t",

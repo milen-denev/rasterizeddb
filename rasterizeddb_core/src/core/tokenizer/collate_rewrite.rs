@@ -1266,7 +1266,7 @@ fn comparison(toks: &[Tok], schema: &dyn Columns, touched: &Cell<bool>) -> Resul
     // A regular expression over such a column, as `lower_regex_operators`
     // spelled it.
     for (i, t) in toks.iter().enumerate() {
-        if t.is_keyword("regexp_like")
+        if (t.is_keyword("regexp_like") || t.is_keyword(crate::core::rql::check::REGEXP_OPERATOR))
             && matches!(toks.get(i + 1), Some(Tok::LPar))
             && let Some(close) = closing(toks, i + 1)
             && reads_ci(&toks[i + 2..close], schema)
@@ -1648,6 +1648,7 @@ mod tests {
         // `name ~ 'b'` arrives as the `regexp_like` comparison
         // `check::lower_regex_operators` makes of it.
         assert!(rewrite("regexp_like(name, 'b') = TRUE", &s).unwrap_err().contains("regular expressions"));
+        assert!(rewrite("(__rdb_regexp(name, 'b') = TRUE)", &s).unwrap_err().contains("regular expressions"));
         assert!(rewrite("name IN (SELECT a, b FROM t)", &s).unwrap_err().contains("IN (SELECT"));
         assert_eq!(
             rewrite("name NOT IN (SELECT DISTINCT u.n AS x FROM t u WHERE u.k = 1)", &s).unwrap(),

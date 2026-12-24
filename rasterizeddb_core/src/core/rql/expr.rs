@@ -1297,7 +1297,7 @@ pub const FUNCTIONS: &[&str] = &[
     "COALESCE", "NULLIF", "LEAST", "GREATEST", "QUOTE_IDENT", "LOWER", "UPPER", "LENGTH", "CHAR_LENGTH",
     "CHARACTER_LENGTH", "OCTET_LENGTH", "DATE_TRUNC", "REPLACE", "ARRAY_LENGTH", "ARRAY_NDIMS",
     "UUID_EXTRACT_TIMESTAMP", "UUID_EXTRACT_VERSION", "ABS", "ROUND", "TRUNC", "__RDB_ROUND_KEPT", "__RDB_TRUNC_KEPT", "__RDB_BUCKET", "DATE_PART", "MOD", "BTRIM", "LTRIM", "RTRIM", "RPAD", "LPAD", "JSONB_TYPEOF",
-    "REGEXP_LIKE", "SIMILAR_TO_ESCAPE", "__CHECK_REGEXP_LIKE", "__CHECK_REGEXP_UNCERTAIN",
+    "REGEXP_LIKE", "__RDB_REGEXP", "SIMILAR_TO_ESCAPE", "__CHECK_REGEXP_LIKE", "__CHECK_REGEXP_UNCERTAIN",
     "TO_TSVECTOR", "TO_TSQUERY", "PLAINTO_TSQUERY", "PHRASETO_TSQUERY", "WEBSEARCH_TO_TSQUERY", "TS_MATCH_VQ",
     "TS_MATCH_TQ", "TS_MATCH_TT", "TS_RANK",
     "JSONB_EXTRACT_PATH", "JSONB_EXTRACT_PATH_TEXT", "JSON_EXTRACT_PATH", "JSON_EXTRACT_PATH_TEXT",
@@ -3153,13 +3153,17 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                     }
                     Ok(Expr::Call(TextFunc::JsonbTypeof, args))
                 }
-                "REGEXP_LIKE" | "__CHECK_REGEXP_LIKE" | "__CHECK_REGEXP_UNCERTAIN" => {
+                "REGEXP_LIKE" | "__RDB_REGEXP" | "__CHECK_REGEXP_LIKE" | "__CHECK_REGEXP_UNCERTAIN" => {
                     if !(2..=3).contains(&args.len()) {
                         return Err("regexp_like takes a text, a pattern and optionally flags".to_string());
                     }
-                    let args = crate::core::rql::collated::searched(&upper_name, args, schema)?;
+                    let operator = upper_name == "__RDB_REGEXP";
+                    let mut args = crate::core::rql::collated::searched(if operator { "REGEXP_LIKE" } else { &upper_name }, args, schema)?;
+                    if operator && bpchar_width(&args[0]).is_some() && !crate::core::statement_clock::front_end() {
+                        args[0] = with_blanks(&args[0]);
+                    }
                     let func = match upper_name.as_str() {
-                        "REGEXP_LIKE" => TextFunc::RegexpLike,
+                        "REGEXP_LIKE" | "__RDB_REGEXP" => TextFunc::RegexpLike,
                         "__CHECK_REGEXP_LIKE" => TextFunc::CheckRegexpLike,
                         _ => TextFunc::CheckRegexpUncertain,
                     };
@@ -3234,6 +3238,7 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                     let args = vec![array_constant(a, of)?, array_constant(b, of)?];
                     Ok(Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::ArrayCat), args))
                 }
+                "__RDB_MATCHES" if args.len() == 3 => matches_over_array(args, schema),
                 _ => {
                     if let Some(found) = crate::core::rql::pg_functions::lookup(&upper_name, args.len()) {
                         let args = crate::core::rql::collated::searched(&upper_name, args, schema)?;
@@ -3501,7 +3506,7 @@ pub fn parse_cond(text: &str, schema: &[SchemaField]) -> Result<Cond, String> {
     // WHERE lowers them; the condition grammar reads no `~`.
     let lowered;
     let text = if text.contains('~') {
-        lowered = crate::core::rql::check::lower_regex_operators(text, "regexp_like");
+        lowered = crate::core::rql::check::lower_regex_operators(text, crate::core::rql::check::REGEXP_OPERATOR);
         lowered.as_str()
     } else {
         text
@@ -4067,7 +4072,8 @@ fn like_condition(text: &str, schema: &[SchemaField]) -> Result<Option<Cond>, St
             if func == TextFunc::ILike { "~~*" } else { "~~" }
         ));
     }
-    let mut left = left;
+    // A `character(n)` is matched with its blanks, as a `WHERE` does.
+    let mut left = if bpchar_width(&left).is_some() { with_blanks(&left) } else { left };
     crate::core::rql::collated::on_keys(&mut left, &mut pattern, schema)?;
     let call = Expr::Call(func, vec![left, pattern]);
     let cond = Cond::Cmp(Condition {
@@ -4077,6 +4083,55 @@ fn like_condition(text: &str, schema: &[SchemaField]) -> Result<Option<Cond>, St
         wide: Default::default(),
     });
     Ok(Some(if negated { Cond::Not(Box::new(cond)) } else { cond }))
+}
+
+/// `__rdb_matches(value, array, operator)`, which `pattern_arrays` writes for
+/// `value LIKE ANY (array)` and its kin: the types PostgreSQL has a match for,
+/// and the value with the blanks of its `character(n)`.
+fn matches_over_array(mut args: Vec<Expr>, schema: &[SchemaField]) -> Result<Expr, String> {
+    let tag = match &args[2] {
+        Expr::Literal { bytes, db_type: DbType::STRING } => String::from_utf8_lossy(bytes).into_owned(),
+        _ => String::new(),
+    };
+    let sign = match tag.rsplit_once(' ').map_or("", |(sign, _)| sign) {
+        "LIKE" => "~~",
+        "ILIKE" => "~~*",
+        "NOT LIKE" => "!~~",
+        "NOT ILIKE" => "!~~*",
+        sign => sign,
+    };
+    if is_text_constant(&args[1]) {
+        let array = std::mem::replace(&mut args[1], Expr::Null);
+        args[1] = array_constant(array, None)?;
+    }
+    if !matches!(args[1], Expr::Null) && static_type(&args[1]) != DbType::ARRAY {
+        return Err("op ANY/ALL (array) requires array on right side".to_string());
+    }
+    let text = |e: &Expr| {
+        matches!(e, Expr::Null)
+            || !yields_json_text(e) && matches!(static_type(e), DbType::STRING | DbType::CHAR | DbType::BPCHAR(_) | DbType::NULL)
+    };
+    let element = typed_array_element(&args[1])
+        .map(DbType::from_byte)
+        .filter(|t| !matches!(t, DbType::STRING | DbType::CHAR | DbType::BPCHAR(_)));
+    if !text(&args[0]) || element.is_some() {
+        let element = element.map_or("text", |t| crate::core::value_codec::pg_input_type_name(&t));
+        return Err(format!("operator does not exist: {} {sign} {element}", pg_operand_type_name(&args[0])));
+    }
+    // As the operators over one pattern: `LIKE` by the collation's keys, the
+    // others not at all.
+    if sign.ends_with("~~") {
+        let (value, array) = args.split_at_mut(1);
+        crate::core::rql::collated::on_keys_of_array(&mut value[0], &mut array[0], schema)?;
+    } else if crate::core::rql::collated::strength_of(&args[0], schema).is_some() {
+        let of = if sign.contains("~~") { "ILIKE" } else { "regular expressions" };
+        return Err(format!("nondeterministic collations are not supported for {of}"));
+    }
+    if bpchar_width(&args[0]).is_some() {
+        args[0] = with_blanks(&args[0]);
+    }
+    let func = crate::core::rql::pg_functions::lookup("__RDB_MATCHES", 3).expect("a known function")?;
+    Ok(Expr::Call(TextFunc::Pg(func), args))
 }
 
 /// `a IS [NOT] DISTINCT FROM b`: the comparison that treats two NULLs as

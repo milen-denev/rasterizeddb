@@ -252,6 +252,8 @@ mod type_round8_tests;
 #[cfg(test)]
 mod type_round9_tests;
 #[cfg(test)]
+mod type_round10_tests;
+#[cfg(test)]
 mod error_detail_tests;
 #[cfg(test)]
 mod wire_type_tests;
@@ -10124,7 +10126,7 @@ where
     let told_message = match state.catalog.get(&state.database_name) {
         Some(_) if settled => None,
         Some(database) if matches!(sqlstate, "23505" | "23503" | "23001") => Box::pin(told_keys::shortened(&database, state, message)).await,
-        Some(database) if matches!(sqlstate, "23514" | "44000") => Box::pin(told_keys::with_its_row(&database, state, without_code(message, sqlstate))).await,
+        Some(database) if matches!(sqlstate, "23502" | "23514" | "44000") => Box::pin(told_keys::with_its_row(&database, state, without_code(message, sqlstate))).await,
         _ => None,
     };
     let message = told_message.as_deref().unwrap_or(message);
@@ -10298,6 +10300,8 @@ pub(crate) fn refine_syntax_sqlstate<'a>(sqlstate: &'a str, message: &str) -> &'
     } else if message.starts_with("could not identify an ") && message.ends_with(" operator for type json") {
         // `json` compared or sorted: undefined_function, as PostgreSQL.
         "42883"
+    } else if message.contains(" must be type boolean, not type ") {
+        "42804"
     } else if message.contains(" types ") && message.ends_with(" cannot be matched") {
         // `CASE types integer and text cannot be matched` — PostgreSQL's
         // datatype_mismatch.
@@ -14075,9 +14079,8 @@ where
         fail_statement(state, stream, code, &message).await?;
         return Ok(true);
     }
-    if database.has_table(crate::core::rql::sequence_catalog::SEQUENCE_TABLE)
-        && sequence_statements::guard_table_ddl(database, state, stream, stmt, &ddl).await?
-    {
+    if let Some((code, message)) = drop_table_refusal(database, state, &ddl) {
+        fail_statement(state, stream, code, &message).await?;
         return Ok(true);
     }
     if database.has_table(crate::core::rql::views::VIEW_TABLE)
@@ -14093,6 +14096,11 @@ where
         && let Err((code, message)) = Box::pin(declared_partition_statements::lock_dropped(database, state, names, *cascade)).await?
     {
         fail_statement(state, stream, &code, &message).await?;
+        return Ok(true);
+    }
+    if database.has_table(crate::core::rql::sequence_catalog::SEQUENCE_TABLE)
+        && sequence_statements::guard_table_ddl(database, state, stream, stmt, &ddl).await?
+    {
         return Ok(true);
     }
     // A dropped relation's owner and grants go with it, in its transaction:
@@ -14138,6 +14146,44 @@ where
         }
     }
     Ok(false)
+}
+
+/// Why the `DROP TABLE` `ddl` of a statement of its own is refused, asked before
+/// what belongs to the tables goes: outside a block each part of that is
+/// committed by itself. In a block all of it is undone.
+fn drop_table_refusal(
+    database: &Database,
+    state: &SessionState,
+    ddl: &crate::core::rql::views::TableDdl,
+) -> Option<(&'static str, String)> {
+    let crate::core::rql::views::TableDdl::Drop { names, if_exists, cascade } = ddl else { return None };
+    if state.current_tx().is_some() {
+        return None;
+    }
+    let there = |name: &String| database.has_table(name) || database.is_partitioned(name);
+    if names.len() > 1
+        && !if_exists
+        && let Some(missing) = names.iter().find(|n| {
+            !there(n) && !database.views.contains(n) && crate::core::rql::sequence::explicit(database.id, n).is_none()
+        })
+    {
+        return Some(("42P01", format!("table \"{missing}\" does not exist")));
+    }
+    if *cascade {
+        return None;
+    }
+    let listed = |table: &str| names.iter().any(|n| n.eq_ignore_ascii_case(table));
+    names.iter().filter(|n| there(n)).find_map(|table| {
+        let (child, key) = database.referencing_keys(table).into_iter().find(|(child, fk)| !fk.is_deleted && !listed(child))?;
+        Some((
+            "2BP01",
+            format!(
+                "cannot drop table {table} because other objects depend on it: constraint {} on table {child} depends on table \
+                 {table} (HINT: use DROP ... CASCADE to drop the dependent objects too)",
+                key.name
+            ),
+        ))
+    })
 }
 
 /// Whether other nodes run `stmt` from its text (`replicated_values`), so it
@@ -14232,6 +14278,11 @@ where
             && let Err((_, e)) = crate::core::rql::policies::rename_column(database, &table, &from, &to, state.current_tx(), true).await
         {
             log::error!("the policies that name column {from} of {table}, now {to}, were not changed: {e}");
+        }
+        if let Err(e) =
+            Box::pin(crate::core::rql::sequence_catalog::columns_changed(database, temp_named.as_deref().unwrap_or(stmt), state.current_tx())).await
+        {
+            crate::core::notice::push("WARNING", "01000", format!("the sequences of the columns did not follow them: {e}"));
         }
         trigger_exec::after_table_ddl(database, state.current_tx(), &ddl).await;
         declared_partition_statements::after_table_ddl(database, state.current_tx(), &ddl).await;
@@ -18778,6 +18829,15 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if has("could not determine which collation to use") {
         return "42P22";
     }
+    if has(" must be type boolean, not type ") {
+        return "42804";
+    }
+    if has("op ANY/ALL (array) requires array on right side") {
+        return "42809";
+    }
+    if has("LIKE pattern must not end with escape character") {
+        return "22025";
+    }
     if has("collations are not supported by type") || has("collations are not supported by the type") {
         return "42804";
     }
@@ -19963,23 +20023,30 @@ fn alters_column_only(database: &Arc<Database>, sql: &str) -> bool {
     leaves || (only || becomes) && !actions.iter().all(|a| plain(&a.action))
 }
 
+/// The table of `sql`, where that is an `ALTER TABLE` of more than one change
+/// that a block may hold.
+pub(crate) fn several_changes(sql: &str) -> Option<String> {
+    if !crate::core::sql_scan::starts_with_keyword(sql.trim_start(), "ALTER")
+        || crate::core::partition::reshape::restructure_verb(sql).is_some()
+    {
+        return None;
+    }
+    let actions = crate::core::rql::lexer_alter::parse_alter_table_actions_tagged(sql).ok()?;
+    if actions.iter().filter(|(_, inline)| !inline).count() < 2 {
+        return None;
+    }
+    actions.into_iter().next().map(|(first, _)| first.table_name)
+}
+
 /// Whether `sql` is an `ALTER TABLE` of more than one change that the other
 /// members of a Raft group are sent. (A column added with constraints of its
 /// own is one: what fails there takes the column back.)
 #[cfg(feature = "sharding_raft")]
 fn alters_in_steps(database: &Arc<Database>, sql: &str) -> bool {
-    if !crate::core::shard::capture::active()
-        || !crate::core::sql_scan::starts_with_keyword(sql.trim_start(), "ALTER")
-        || crate::core::partition::reshape::restructure_verb(sql).is_some()
-    {
+    if !crate::core::shard::capture::active() {
         return false;
     }
-    let Ok(actions) = crate::core::rql::lexer_alter::parse_alter_table_actions_tagged(sql) else { return false };
-    let Some((first, _)) = actions.first() else { return false };
-    if actions.iter().filter(|(_, inline)| !inline).count() < 2 {
-        return false;
-    }
-    let name = database.resolve_key(&first.table_name);
+    let name = several_changes(sql).and_then(|table| database.resolve_key(&table));
     name.is_some_and(|name| crate::core::shard::capture::sends(database.id, crate::core::mvcc::transaction::NO_TX, &name))
 }
 
@@ -23719,14 +23786,35 @@ fn write_as_told(
         }
         return Ok(());
     }
-    crate::core::rql::wire_types::write_as(oid, frame, at, &relation_shown).map_err(unsent)
+    crate::core::rql::wire_types::write_as(oid, frame, at, &oid_shown).map_err(unsent)
 }
 
 fn unsent((code, message): crate::core::rql::wire_types::Unsent) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, CellDecodeError(message, code))
 }
 
-/// The oid of the relation `regclass` printed as `name`, for its binary form.
+/// The oid of what the type `ty`, `regclass` or another such, printed as
+/// `name`, for its binary form.
+fn oid_shown(ty: i32, name: &str) -> Option<u32> {
+    use crate::core::rql::{catalog_model, reg_casts, routine_names};
+    let database = || DESCRIBED.try_with(|d| d.database.clone()).ok();
+    match ty {
+        // `regproc` and `regprocedure`.
+        24 | 2202 => {
+            let database = database()?;
+            routine_names::oid_shown(name, &|name| database.functions.oids_of(name))
+        }
+        4096 => u32::try_from(catalog_model::role_oid_read(&database()?, &reg_casts::split_name(name)?.pop()?)?).ok(),
+        3734 => {
+            let of = crate::core::text_search::Config::all().into_iter().find(|(_, known)| *known == name);
+            of.and_then(|(oid, _)| u32::try_from(oid).ok())
+        }
+        2205 => relation_shown(name),
+        _ => None,
+    }
+}
+
+/// The oid of the relation `regclass` printed as `name`.
 fn relation_shown(name: &str) -> Option<u32> {
     use crate::core::rql::catalog_model;
     let name = crate::core::rql::reg_casts::relation_name(name)?;

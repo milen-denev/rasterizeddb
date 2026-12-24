@@ -518,6 +518,68 @@ pub async fn store(database: &Arc<Database>, def: &SequenceDef, previous: Option
     Ok(())
 }
 
+/// The sequences `OWNED BY` a column of table `from`, which is now named
+/// `to`, follow it.
+pub async fn owner_renamed(database: &Arc<Database>, from: &str, to: &str, tx: Option<TxId>) -> Result<(), String> {
+    for mut def in load(database, None, tx).await? {
+        let Some(column) = def.owned_by.strip_prefix(from).and_then(|rest| rest.strip_prefix('.')) else { continue };
+        def.owned_by = format!("{to}.{column}");
+        let sql = format!(
+            "UPDATE {SEQUENCE_TABLE} SET owned_by = {} WHERE name = {}",
+            crate::auth::quote(&def.owned_by),
+            crate::auth::quote(&def.name)
+        );
+        run(database, &sql, tx).await?;
+    }
+    Ok(())
+}
+
+/// After the `ALTER TABLE` `stmt`: a sequence `OWNED BY` a renamed column
+/// follows it, and one of a dropped column goes with it, unless another
+/// column's default still reads it.
+pub async fn columns_changed(database: &Arc<Database>, stmt: &str, tx: Option<TxId>) -> Result<(), String> {
+    use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
+    if !database.has_table(SEQUENCE_TABLE) {
+        return Ok(());
+    }
+    let text = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
+    if !crate::core::sql_scan::starts_with_keyword(text.trim_start(), "ALTER") {
+        return Ok(());
+    }
+    let Ok(actions) = parse_alter_table_actions(&crate::core::sql_scan::fold_core_statement(&text)) else { return Ok(()) };
+    let changed: Vec<(String, Option<String>)> = actions
+        .iter()
+        .filter_map(|a| match &a.action {
+            AlterAction::DropColumn { name, .. } => Some((format!("{}.{name}", a.table_name), None)),
+            AlterAction::RenameColumn { from, to } => Some((format!("{}.{from}", a.table_name), Some(format!("{}.{to}", a.table_name)))),
+            _ => None,
+        })
+        .collect();
+    if changed.is_empty() {
+        return Ok(());
+    }
+    for def in load(database, None, tx).await? {
+        let Some((_, owner)) = changed.iter().find(|(column, _)| *column == def.owned_by) else { continue };
+        if owner.is_none() && !implicit_sequences(database).iter().any(|(name, ..)| *name == def.name) {
+            remove(database, &def.name, tx).await?;
+            let filter = format!("relation = {}", crate::auth::quote(&def.name));
+            crate::core::rql::privileges::delete_where(database, &filter, tx).await?;
+            // (In a block it may come back.)
+            if tx.is_none() {
+                sequence::forget_explicit(database.id, &def.name);
+            }
+            continue;
+        }
+        let sql = format!(
+            "UPDATE {SEQUENCE_TABLE} SET owned_by = {} WHERE name = {}",
+            crate::auth::quote(owner.as_deref().unwrap_or("")),
+            crate::auth::quote(&def.name)
+        );
+        run(database, &sql, tx).await?;
+    }
+    Ok(())
+}
+
 /// Deletes the sequence `name`'s row.
 pub async fn remove(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<(), String> {
     let sql = format!("DELETE FROM {SEQUENCE_TABLE} WHERE name = {}", crate::auth::quote(name));

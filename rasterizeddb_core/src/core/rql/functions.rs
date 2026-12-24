@@ -155,6 +155,9 @@ pub enum RoutineStatement {
 pub struct FunctionRegistry {
     /// Whether a call of the name may give more than one plain value.
     names: dashmap::DashMap<String, bool>,
+    /// The oids the functions of a name have or had, for `regproc` in the
+    /// binary form.
+    oids: dashmap::DashMap<String, Vec<i64>>,
     loaded_at: AtomicU64,
     /// Counts the writes of the catalogue, so a load that raced one is not
     /// kept for what the write made of it.
@@ -168,6 +171,20 @@ impl FunctionRegistry {
     fn add(&self, routine: &Routine) {
         let rows = routine.may_give_rows();
         self.names.entry(routine.name.clone()).and_modify(|r| *r |= rows).or_insert(rows);
+        // (As they are read again from the catalogue, without their lengths.)
+        let js = routine.language == crate::core::js::LANGUAGE;
+        let types: Vec<String> = routine.arg_types.iter().map(|ty| if js { ty.clone() } else { without_lengths(ty) }).collect();
+        let oid = crate::core::rql::catalog_model::routine_oid(&routine.name, &types);
+        let mut oids = self.oids.entry(routine.name.clone()).or_default();
+        if !oids.contains(&oid) {
+            oids.push(oid);
+        }
+    }
+
+    /// The oids of the functions called `name`, by what was read last; more
+    /// than there are where one was dropped since.
+    pub(crate) fn oids_of(&self, name: &str) -> Vec<i64> {
+        self.oids.get(name).map(|oids| oids.value().clone()).unwrap_or_default()
     }
 
     /// Notes a write of the catalogue by `tx`, or by a transaction of its
@@ -752,6 +769,17 @@ pub async fn load(database: &Arc<Database>, name: Option<&str>, tx: Option<TxId>
     Ok(routines)
 }
 
+/// The routines `name` as a call puts them in: an SQL body without its
+/// comments, for one that ends in `-- …` would take what the statement has
+/// after the call for its own.
+pub async fn load_to_call(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<Vec<Routine>, String> {
+    let mut found = load(database, Some(name), tx).await?;
+    for routine in found.iter_mut().filter(|r| r.language == "sql" && (r.body.contains("--") || r.body.contains("/*"))) {
+        routine.body = crate::core::rql::triggers::without_comments(&routine.body);
+    }
+    Ok(found)
+}
+
 /// Reads the enum types and domains `routines` are declared with, as `tx`
 /// sees them ([`Routine::types`]).
 async fn read_types(database: &Arc<Database>, routines: &mut [Routine], tx: Option<TxId>) -> Result<(), String> {
@@ -980,6 +1008,14 @@ async fn refresh(database: &Arc<Database>) {
         registry.loaded_at.store(0, Ordering::Release);
         return;
     }
+    // Those of the names there are, without the ones dropped since.
+    let mut oids: std::collections::HashMap<&str, Vec<i64>> = Default::default();
+    for routine in &all {
+        oids.entry(&routine.name).or_default().push(crate::core::rql::catalog_model::routine_oid(&routine.name, &routine.arg_types));
+    }
+    for (name, oids) in oids {
+        registry.oids.insert(name.to_string(), oids);
+    }
     super::stored_calls::install(database, all);
     if first {
         registry.loaded_at.store(now, Ordering::Release);
@@ -1034,7 +1070,7 @@ pub(crate) fn ready<'a>(
 /// statement. Any other is kept as it is.
 pub(super) fn spelled_for_the_engine(database: &Database, routine: &Routine) -> Routine {
     let body = match routine.language.as_str() {
-        "sql" => Some(routine.body.clone()),
+        "sql" => Some(crate::core::rql::triggers::without_comments(&routine.body)),
         "plpgsql" => plpgsql_return_expression(&routine.body)
             .or_else(|| crate::core::rql::plpgsql_inline::as_expression(&routine.body, &routine.return_type))
             .map(|expression| format!("SELECT {expression}")),
@@ -1453,7 +1489,7 @@ pub async fn plpgsql_calls_to_run(
         if alters && !in_a_using(sql, call.span.start) {
             continue;
         }
-        let routines = load(database, Some(&call.name), tx).await.map_err(|e| ("XX000", e))?;
+        let routines = load_to_call(database, &call.name, tx).await.map_err(|e| ("XX000", e))?;
         let Some(mut routine) = routines
             .iter()
             .find(|r| r.kind == RoutineKind::Function && r.arg_types.len() == call.args.len())
@@ -1786,7 +1822,7 @@ async fn sets_moved(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Re
         if gives.iter().any(|(known, _)| *known == key) {
             continue;
         }
-        let routines = load(database, Some(&call.name), tx).await.map_err(|e| ("XX000", e))?;
+        let routines = load_to_call(database, &call.name, tx).await.map_err(|e| ("XX000", e))?;
         let Some(routine) = routines.iter().find(|r| r.kind == RoutineKind::Function && r.arg_types.len() == call.args.len())
         else {
             continue;
@@ -2621,7 +2657,7 @@ async fn inline_calls_of(
         for call in &calls {
             let kept = (call.name.clone(), call.args.len());
             if !cache.contains_key(&kept) {
-                let mut found = load(database, Some(&call.name), tx).await.map_err(|e| ("XX000", e))?;
+                let mut found = load_to_call(database, &call.name, tx).await.map_err(|e| ("XX000", e))?;
                 for routine in found.iter_mut().filter(|r| r.language == "plpgsql") {
                     if let Some(body) = super::plpgsql_types::written(database, &routine.body) {
                         routine.body = body;

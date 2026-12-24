@@ -208,6 +208,8 @@ const BUILTIN_TYPES: &[BuiltinType] = &[
     BuiltinType(1700, "numeric", -1, 'b', 'N', 1231, 0),
     BuiltinType(1790, "refcursor", -1, 'b', 'U', 2201, 0),
     BuiltinType(2202, "regprocedure", 4, 'b', 'N', 2207, 0),
+    BuiltinType(2203, "regoper", 4, 'b', 'N', 2208, 0),
+    BuiltinType(2204, "regoperator", 4, 'b', 'N', 2209, 0),
     BuiltinType(2205, "regclass", 4, 'b', 'N', 2210, 0),
     BuiltinType(2206, "regtype", 4, 'b', 'N', 2211, 0),
     BuiltinType(2249, "record", -1, 'p', 'P', 2287, 0),
@@ -222,6 +224,9 @@ const BUILTIN_TYPES: &[BuiltinType] = &[
     BuiltinType(3614, "tsvector", -1, 'b', 'U', 3643, 0),
     BuiltinType(3615, "tsquery", -1, 'b', 'U', 3645, 0),
     BuiltinType(3802, "jsonb", -1, 'b', 'U', 3807, 0),
+    BuiltinType(3734, "regconfig", 4, 'b', 'N', 3735, 0),
+    BuiltinType(3769, "regdictionary", 4, 'b', 'N', 3770, 0),
+    BuiltinType(4191, "regcollation", 4, 'b', 'N', 4192, 0),
     BuiltinType(4072, "jsonpath", -1, 'b', 'U', 4073, 0),
     BuiltinType(4089, "regnamespace", 4, 'b', 'N', 4090, 0),
     BuiltinType(4096, "regrole", 4, 'b', 'N', 4097, 0),
@@ -2353,6 +2358,18 @@ fn memberships(acl: &[crate::core::rql::privileges::AclRow], roles: &[RoleRow]) 
         .collect()
 }
 
+/// The role that has [`BOOTSTRAP_ROLE`] in each database, by its last read.
+static FIRST_ROLES: std::sync::LazyLock<std::sync::Mutex<HashMap<u64, String>>> = std::sync::LazyLock::new(Default::default);
+
+/// The oid of the role `name`, one that was read just now and is there: for
+/// `regrole` in the binary form, which cannot wait for a read. `None` before
+/// any read.
+pub(crate) fn role_oid_read(database: &Database, name: &str) -> Option<i64> {
+    let known = FIRST_ROLES.lock().ok()?;
+    let first = known.get(&database.id)?;
+    Some(if first == name { BOOTSTRAP_ROLE } else { oid_of(name) })
+}
+
 /// The roles `rdb_roles` holds, with the bootstrap superuser's oid given to
 /// the first superuser; one `postgres` superuser when there is no catalogue
 /// (a server without authentication).
@@ -2419,6 +2436,11 @@ async fn roles(database: &Arc<Database>, acl: &[crate::core::rql::privileges::Ac
                 bypass_rls: true,
             },
         ),
+    }
+    if let (Some(first), Ok(mut known)) = (out.iter().find(|r| r.oid == BOOTSTRAP_ROLE), FIRST_ROLES.lock())
+        && known.get(&database.id) != Some(&first.name)
+    {
+        known.insert(database.id, first.name.clone());
     }
     // The attributes kept beside the role catalogue (`auth::RoleAttrs`).
     for a in acl.iter().filter(|a| a.relation == crate::auth::ROLE_ATTR_RELATION) {
@@ -2779,6 +2801,29 @@ pub fn regclass_name(oid: i64) -> String {
         .and_then(|m| m.relation_name(oid))
         .map(|name| crate::core::rql::reg_casts::regclass_text(&name))
         .unwrap_or_else(|| oid.to_string())
+}
+
+/// `oid::regproc` as text: the function's name, `-` for 0 and the number for
+/// an oid no function has. `with_arguments`: as `regprocedure` prints it.
+pub fn routine_name(oid: i64, with_arguments: bool) -> Result<String, String> {
+    use crate::core::rql::{reg_casts, routine_names};
+    if oid == 0 {
+        return Ok("-".to_string());
+    }
+    let built_in = if with_arguments { routine_names::signature_of(oid) } else { reg_casts::pg_catalog_function_of(oid) };
+    if let Some(name) = built_in {
+        return Ok(name.to_string());
+    }
+    let model = lookup().ok_or_else(|| "the functions could not be read".to_string())?;
+    let name = |p: &ProcRow| {
+        let name = reg_casts::regclass_text(&p.name);
+        if !with_arguments {
+            return name;
+        }
+        let of = |oid: &i64| format_type(*oid, None).or_else(|| model.types.display(*oid)).unwrap_or_else(|| oid.to_string());
+        format!("{name}({})", p.arg_oids.iter().map(of).collect::<Vec<_>>().join(","))
+    };
+    Ok(model.procs.iter().find(|p| p.oid == oid).map_or_else(|| oid.to_string(), name))
 }
 
 /// `pg_relation_is_updatable(oid, triggers)`: the writes it takes, counted
@@ -3443,14 +3488,18 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         'e' => "enum_in".to_string(),
                         'd' => "domain_in".to_string(),
                         'c' => "record_in".to_string(),
-                        _ => format!("{}in", r.name),
+                        'r' => "range_in".to_string(),
+                        'm' => "multirange_in".to_string(),
+                        _ => crate::core::rql::routine_names::of_type(&r.name, "in"),
                     }),
                     t(match r.typtype {
                         _ if array => "array_out".to_string(),
                         'e' => "enum_out".to_string(),
                         'd' => "domain_out".to_string(),
                         'c' => "record_out".to_string(),
-                        _ => format!("{}out", r.name),
+                        'r' => "range_out".to_string(),
+                        'm' => "multirange_out".to_string(),
+                        _ => crate::core::rql::routine_names::of_type(&r.name, "out"),
                     }),
                     V::I(r.receive),
                     V::I(0),

@@ -211,18 +211,18 @@ fn row_function(name: &str, n: usize) -> Option<(crate::core::rql::expr::TextFun
         "POWER" | "POW" | "SQRT" | "CBRT" | "EXP" | "LN" | "SIN" | "COS" | "TAN" | "COT" | "ASIN" | "ACOS" | "ATAN" | "ATAN2"
         | "SINH" | "COSH" | "TANH" | "ASINH" | "ACOSH" | "ATANH" | "DEGREES" | "RADIANS" | "PI" => Ty::F64,
         "LOG" if n == 1 => Ty::F64,
-        "REGEXP_LIKE" => Ty::Bool,
+        "REGEXP_LIKE" | "__RDB_REGEXP" => Ty::Bool,
         "MAKE_DATE" => Ty::Date,
         _ => return None,
     };
     let f = match name {
-        "REGEXP_LIKE" if (2..=3).contains(&n) => TextFunc::RegexpLike,
+        "REGEXP_LIKE" | "__RDB_REGEXP" if (2..=3).contains(&n) => TextFunc::RegexpLike,
         "LPAD" if (2..=3).contains(&n) => TextFunc::Lpad,
         "RPAD" if (2..=3).contains(&n) => TextFunc::Rpad,
         "SIMILAR_TO_ESCAPE" if (1..=2).contains(&n) => TextFunc::SimilarToEscape,
         "__RDB_CI_KEY" if n == 1 => TextFunc::CiKey,
         "__RDB_CI_AI_KEY" if n == 1 => TextFunc::CiAiKey,
-        "REGEXP_LIKE" | "LPAD" | "RPAD" | "SIMILAR_TO_ESCAPE" | "__RDB_CI_KEY" | "__RDB_CI_AI_KEY" => return None,
+        "REGEXP_LIKE" | "__RDB_REGEXP" | "LPAD" | "RPAD" | "SIMILAR_TO_ESCAPE" | "__RDB_CI_KEY" | "__RDB_CI_AI_KEY" => return None,
         _ => TextFunc::Pg(crate::core::rql::pg_functions::lookup(name, n)?.ok()?),
     };
     Some((f, ty))
@@ -1085,7 +1085,8 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                     // These show each argument as it is, a `character(n)`
                     // with its blanks; to the rest it is a text.
                     let shows = matches!(n, "CONCAT_WS" | "FORMAT" | "JSON_BUILD_OBJECT" | "JSON_BUILD_ARRAY");
-                    bound = bound.into_iter().map(if shows { filled } else { as_text }).collect();
+                    let matched = n == "__RDB_REGEXP";
+                    bound = bound.into_iter().enumerate().map(|(i, b)| if shows || matched && i == 0 { filled(b) } else { as_text(b) }).collect();
                     if !shows && n != "TO_CHAR" {
                         let double = |b: BE| if is_real(&b) { cast_to(b, Ty::F64, DbType::F64) } else { Ok(b) };
                         bound = bound.into_iter().map(double).collect::<Result<_, _>>()?;

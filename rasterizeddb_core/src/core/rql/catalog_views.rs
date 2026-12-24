@@ -411,13 +411,13 @@ fn words_of(sql: &str) -> Words {
 /// ([`needs_qualifier`]), so a statement holding neither `pg_` nor
 /// `information_schema.`, in any case, names none. One pass, where
 /// [`names_relation`] lowercases the whole statement once per view.
-fn may_name_a_view(sql: &str) -> bool {
+pub(crate) fn may_name_a_view(sql: &str) -> bool {
     let b = sql.as_bytes();
     let at = |word: &[u8]| {
         memchr::memchr2_iter(word[0], word[0].to_ascii_uppercase(), b)
             .any(|i| b.len() - i >= word.len() && b[i..i + word.len()].eq_ignore_ascii_case(word))
     };
-    at(b"pg_") || at(b"__regclass_name") || at(b"information_schema.") || at(b"information_schema\"")
+    at(b"pg_") || at(b"__regclass_name") || at(b"__regproc") || at(b"information_schema.") || at(b"information_schema\"")
 }
 
 /// A schema equivalent to the one the materialised view will have, for
@@ -653,6 +653,9 @@ const READS_MODEL: &[&str] = &[
     "pg_stat_get_live_tuples",
     // What `relation::regclass` over `pg_locks` is written as.
     "__regclass_name",
+    // `oid::regproc` and `oid::regprocedure`.
+    "__regproc_name",
+    "__regprocedure_name",
 ];
 
 /// The system columns a statement asks a catalogue relation for. PostgreSQL

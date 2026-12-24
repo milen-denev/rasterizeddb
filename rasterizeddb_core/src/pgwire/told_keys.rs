@@ -189,7 +189,7 @@ pub(super) fn table_of(database: &Arc<Database>, state: &SessionState, message: 
     Some(temporary.unwrap_or(table))
 }
 
-/// `message`, a broken check's, with the row it is about as its DETAIL, as
+/// `message`, a broken check's or a refused NULL's, with the row it is about as its DETAIL, as
 /// much of it as the session's role is told; `None` where there is nothing to
 /// tell.
 pub(super) async fn with_its_row(database: &Arc<Database>, state: &mut SessionState, message: &str) -> Option<String> {

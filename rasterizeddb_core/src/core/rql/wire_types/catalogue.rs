@@ -2,9 +2,9 @@
 //! engine keeps as `bigint` or `text`.
 //!
 //! A column is written with a letter for its type: `o` for `oid`, `n` for
-//! `name`, `c` for `"char"`, and `O`, `N` and `C` for their arrays; `v` for
-//! `character varying` and `y` for `character varying(3)`, which
-//! `information_schema` has. The rest have the type `catalog_views` gives
+//! `name`, `c` for `"char"`, and `O`, `N` and `C` for their arrays; `p` for
+//! `regproc`; `v` for `character varying` and `y` for `character varying(3)`,
+//! which `information_schema` has. The rest have the type `catalog_views` gives
 //! them. As PostgreSQL 18's `pg_attribute` says it.
 
 /// The type a column's letter stands for, with its modifier.
@@ -13,6 +13,7 @@ fn lettered(letter: &str) -> Option<(i32, i32)> {
         "o" => (26, -1),
         "n" => (19, -1),
         "c" => (18, -1),
+        "p" => (24, -1),
         "O" => (1028, -1),
         "N" => (1003, -1),
         "C" => (1002, -1),
@@ -211,14 +212,18 @@ const CATALOGUE: &[(&str, &str)] = &[
         "table_catalog:n table_schema:n table_name:n view_definition:v check_option:v is_updatable:y \
          is_insertable_into:y is_trigger_updatable:y is_trigger_deletable:y is_trigger_insertable_into:y",
     ),
-    ("pg_aggregate", "aggkind:c aggfinalmodify:c aggmfinalmodify:c aggsortop:o aggtranstype:o aggmtranstype:o"),
-    ("pg_am", "oid:o amname:n amtype:c"),
+    (
+        "pg_aggregate",
+        "aggkind:c aggtransfn:p aggfinalfn:p aggcombinefn:p aggserialfn:p aggdeserialfn:p aggmtransfn:p \
+         aggminvtransfn:p aggmfinalfn:p aggfinalmodify:c aggmfinalmodify:c aggsortop:o aggtranstype:o aggmtranstype:o",
+    ),
+    ("pg_am", "oid:o amname:n amhandler:p amtype:c"),
     (
         "pg_amop",
         "oid:o amopfamily:o amoplefttype:o amoprighttype:o amoppurpose:c amopopr:o amopmethod:o \
          amopsortfamily:o",
     ),
-    ("pg_amproc", "oid:o amprocfamily:o amproclefttype:o amprocrighttype:o"),
+    ("pg_amproc", "oid:o amprocfamily:o amproclefttype:o amprocrighttype:o amproc:p"),
     ("pg_attrdef", "oid:o adrelid:o"),
     (
         "pg_attribute",
@@ -241,7 +246,7 @@ const CATALOGUE: &[(&str, &str)] = &[
         "oid:o conname:n connamespace:o contype:c conrelid:o contypid:o conindid:o conparentid:o confrelid:o \
          confupdtype:c confdeltype:c confmatchtype:c conpfeqop:O conppeqop:O conffeqop:O conexclop:O",
     ),
-    ("pg_conversion", "oid:o conname:n connamespace:o conowner:o"),
+    ("pg_conversion", "oid:o conname:n connamespace:o conowner:o conproc:p"),
     ("pg_database", "oid:o datname:n datdba:o datlocprovider:c dattablespace:o"),
     ("pg_db_role_setting", "setdatabase:o setrole:o"),
     ("pg_default_acl", "oid:o defaclrole:o defaclnamespace:o defaclobjtype:c"),
@@ -269,7 +274,7 @@ const CATALOGUE: &[(&str, &str)] = &[
     (
         "pg_operator",
         "oid:o oprname:n oprnamespace:o oprowner:o oprkind:c oprleft:o oprright:o oprresult:o oprcom:o \
-         oprnegate:o",
+         oprnegate:o oprcode:p oprrest:p oprjoin:p",
     ),
     ("pg_opfamily", "oid:o opfmethod:o opfname:n opfnamespace:o opfowner:o"),
     ("pg_parameter_acl", "oid:o"),
@@ -280,13 +285,13 @@ const CATALOGUE: &[(&str, &str)] = &[
     (
         "pg_proc",
         "oid:o proname:n pronamespace:o proowner:o prolang:o prokind:c prorettype:o provolatile:c \
-         provariadic:o proparallel:c proallargtypes:O proargmodes:C protrftypes:O",
+         provariadic:o prosupport:p proparallel:c proallargtypes:O proargmodes:C protrftypes:O",
     ),
     ("pg_publication", "oid:o pubname:n pubowner:o"),
     ("pg_publication_namespace", "oid:o pnpubid:o pnnspid:o"),
     ("pg_publication_rel", "oid:o prpubid:o prrelid:o"),
     ("pg_publication_tables", "pubname:n schemaname:n tablename:n"),
-    ("pg_range", "rngtypid:o rngsubtype:o rngmultitypid:o rngcollation:o rngsubopc:o"),
+    ("pg_range", "rngtypid:o rngsubtype:o rngmultitypid:o rngcollation:o rngsubopc:o rngcanonical:p rngsubdiff:p"),
     ("pg_replication_origin", "roident:o"),
     ("pg_replication_slots", "slot_name:n plugin:n datoid:o database:n"),
     ("pg_rewrite", "oid:o rulename:n ev_class:o ev_type:c ev_enabled:c"),
@@ -327,7 +332,7 @@ const CATALOGUE: &[(&str, &str)] = &[
     ("pg_subscription_rel", "srsubid:o srrelid:o srsubstate:c"),
     ("pg_tables", "schemaname:n tablename:n tableowner:n tablespace:n"),
     ("pg_tablespace", "oid:o spcname:n spcowner:o"),
-    ("pg_transform", "oid:o trftype:o trflang:o"),
+    ("pg_transform", "oid:o trftype:o trflang:o trffromsql:p trftosql:p"),
     (
         "pg_trigger",
         "oid:o tgrelid:o tgparentid:o tgname:n tgfoid:o tgenabled:c tgconstraint:o tgconstrrelid:o \
@@ -336,12 +341,16 @@ const CATALOGUE: &[(&str, &str)] = &[
     ("pg_ts_config", "oid:o cfgname:n cfgnamespace:o cfgowner:o cfgparser:o"),
     ("pg_ts_config_map", "mapcfg:o mapdict:o"),
     ("pg_ts_dict", "oid:o dictname:n dictnamespace:o dictowner:o dicttemplate:o"),
-    ("pg_ts_parser", "oid:o prsname:n prsnamespace:o"),
-    ("pg_ts_template", "oid:o tmplname:n tmplnamespace:o"),
+    (
+        "pg_ts_parser",
+        "oid:o prsname:n prsnamespace:o prsstart:p prstoken:p prsend:p prsheadline:p prslextype:p",
+    ),
+    ("pg_ts_template", "oid:o tmplname:n tmplnamespace:o tmplinit:p tmpllexize:p"),
     (
         "pg_type",
         "oid:o typname:n typnamespace:o typowner:o typtype:c typcategory:c typdelim:c typrelid:o typelem:o \
-         typarray:o typalign:c typstorage:c typbasetype:o typcollation:o",
+         typarray:o typinput:p typoutput:p typmodin:p typmodout:p typanalyze:p typsubscript:p typalign:c \
+         typstorage:c typbasetype:o typcollation:o",
     ),
     ("pg_user", "usename:n usesysid:o"),
     ("pg_user_mapping", "oid:o umuser:o umserver:o"),

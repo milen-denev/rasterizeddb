@@ -770,7 +770,7 @@ impl Parser {
                 esc.push(self.concat()?);
             }
             let regex = Expr::Function { name: "SIMILAR_TO_ESCAPE".into(), args: esc, distinct: false, star: false };
-            let call = Expr::Function { name: "REGEXP_LIKE".into(), args: vec![l, regex], distinct: false, star: false };
+            let call = Expr::Function { name: "__RDB_REGEXP".into(), args: vec![l, regex], distinct: false, star: false };
             return Ok(if negated { Expr::Unary { op: UnOp::Not, expr: call.boxed() } } else { call });
         }
         if negated {
@@ -784,7 +784,8 @@ impl Parser {
                 return Ok(Expr::Function { name: name.into(), args: vec![l, r], distinct: false, star: false });
             }
         }
-        // POSIX regular expressions: the row executor's `regexp_like`.
+        // POSIX regular expressions: the row executor's `regexp_like`,
+        // over a `character(n)` with its blanks.
         for (sym, flags, not) in [("~", false, false), ("~*", true, false), ("!~", false, true), ("!~*", true, true)] {
             if self.peek().is_some_and(|t| t.is_sym(sym)) {
                 self.at += 1;
@@ -793,7 +794,7 @@ impl Parser {
                 if flags {
                     args.push(Expr::Literal(Literal::Str("i".into())));
                 }
-                let call = Expr::Function { name: "REGEXP_LIKE".into(), args, distinct: false, star: false };
+                let call = Expr::Function { name: "__RDB_REGEXP".into(), args, distinct: false, star: false };
                 return Ok(if not { Expr::Unary { op: UnOp::Not, expr: call.boxed() } } else { call });
             }
         }

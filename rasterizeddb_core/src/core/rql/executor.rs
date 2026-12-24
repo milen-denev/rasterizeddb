@@ -8609,19 +8609,36 @@ impl AddedGenerated {
         old: &[crate::core::row::schema::SchemaField],
         before: &[crate::core::rql::generated::GeneratedColumn],
     ) -> Self {
-        let changed: Vec<String> = definition
+        let mut changed: Vec<String> = definition
             .generated
             .iter()
             .filter(|g| !g.is_deleted && before.iter().any(|b| b.column.eq_ignore_ascii_case(&g.column) && b != *g))
             .map(|g| g.column.clone())
             .collect();
-        let columns: Vec<_> = definition
+        // And the keys of the indexes over an expression that reads one.
+        if !changed.is_empty() {
+            let names: Vec<String> = old.iter().map(|f| f.name.clone()).collect();
+            let reads = |text: &str| {
+                crate::core::rql::check::columns_read(text, &names).iter().any(|c| changed.iter().any(|of| of.eq_ignore_ascii_case(c)))
+            };
+            let follow: Vec<String> = definition
+                .generated
+                .iter()
+                .filter(|g| !g.is_deleted && crate::core::rql::expression_key::is_column(&g.column))
+                .filter(|g| !changed.contains(&g.column) && g.either(reads))
+                .map(|g| g.column.clone())
+                .collect();
+            changed.extend(follow);
+        }
+        let mut columns: Vec<_> = definition
             .generated
             .iter()
             .filter(|g| !g.is_deleted && Self::computes(&g.column))
             .filter(|g| changed.contains(&g.column) || !old.iter().any(|f| f.name.eq_ignore_ascii_case(&g.column)))
             .cloned()
             .collect();
+        // After the columns they read (`fill`).
+        columns.sort_by_key(|g| crate::core::rql::expression_key::is_column(&g.column));
         let modifiers = if columns.is_empty() { Vec::new() } else { definition.type_modifiers.clone() };
         AddedGenerated { columns, modifiers, changed }
     }
@@ -8720,6 +8737,17 @@ impl AddedGenerated {
             put(field.write_order, &bytes);
             if let Some(flag) = flag {
                 put(flag.write_order, &crate::core::rql::nullable::flag_bytes(is_null));
+            }
+            // An index's expression after it may read this one.
+            if computed.last().is_some_and(|(last, _)| last.name != field.name && crate::core::rql::expression_key::is_column(&last.name)) {
+                for write_order in std::iter::once(field.write_order).chain(flag.map(|f| f.write_order)) {
+                    let id = crate::core::row::row::schema_id_of(write_order);
+                    if let Some(slot) = row.columns_writing_data.iter().find(|c| c.write_order as u64 == write_order)
+                        && let Some(cell) = read.columns.iter_mut().find(|c| c.schema_id == id)
+                    {
+                        cell.data = slot.data.clone();
+                    }
+                }
             }
         }
         Ok(())
@@ -16648,6 +16676,9 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
     }
     if statement.restart_identity {
         settle_restarts(database);
+        if let Err(e) = Box::pin(crate::core::rql::sequence_catalog::ensure_loaded(database)).await {
+            return ddl_error(&e);
+        }
         for table in &tables {
             let Some(view) = database.schema_view(table) else { continue };
             for default in view.schema().defaults.iter().filter(|d| !d.is_deleted) {
@@ -16658,6 +16689,28 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
                 // those its columns own: one shared with another table would
                 // hand that table values it already holds.
                 let name = name.to_ascii_lowercase();
+                // One that is an object of its own has no restart that a
+                // rollback takes back. (It keeps its name when the table is
+                // renamed: who owns it is what its row says.)
+                if crate::core::rql::sequence::explicit(database.id, &name).is_some() {
+                    let there = Box::pin(crate::core::rql::sequence_catalog::load(
+                        database,
+                        Some(std::slice::from_ref(&name)),
+                        (tx != crate::core::mvcc::transaction::NO_TX).then_some(tx),
+                    ));
+                    let owned = match there.await {
+                        Ok(there) => there.iter().any(|d| d.owned_by.rsplit_once('.').is_some_and(|(of, _)| of.eq_ignore_ascii_case(table))),
+                        Err(e) => return ddl_error(&e),
+                    };
+                    if owned {
+                        crate::core::notice::push(
+                            "WARNING",
+                            "01000",
+                            format!("sequence \"{name}\" was not restarted: use ALTER SEQUENCE … RESTART"),
+                        );
+                    }
+                    continue;
+                }
                 // A `PARTITION BY` table's numbers its partitions' rows too,
                 // which went before it (`declared_partition_statements`).
                 let parent = (partitioned.contains(table) || database.declared_partitions.contains(table))
@@ -16803,6 +16856,104 @@ fn check_not_null(
         }
     }
     Ok(())
+}
+
+/// Whether what an `INSERT` gives `field`, or leaves it, is NULL.
+fn inserted_null(field: &crate::core::row::schema::SchemaField, schema: &crate::core::row::schema::TableSchema, value: Option<&str>) -> bool {
+    match value {
+        Some(value) if !value.trim().eq_ignore_ascii_case("DEFAULT") => crate::core::rql::lexer_ir::written_null(value),
+        _ => crate::core::rql::column_default::expression_for(&field.name, &schema.defaults)
+            .is_none_or(|e| e.trim().eq_ignore_ascii_case("NULL")),
+    }
+}
+
+/// Keeps the row an `INSERT` was refused for with `message`, a NULL in a
+/// `NOT NULL` column, its defaults among it. Nothing where it cannot be made.
+#[cold]
+fn note_inserted_null(message: &str, table: &str, schema: &crate::core::row::schema::TableSchema, assignments: &[(String, String)], database: u64) {
+    use crate::core::rql::{lexer_ir, nullable};
+    let given = |name: &str| assignments.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str());
+    let nulls: Vec<&str> = schema
+        .fields
+        .iter()
+        .filter(|f| !f.is_deleted && !nullable::is_hidden(&f.name) && nullable::flag_field(&f.name, &schema.fields).is_none())
+        .filter(|f| inserted_null(f, schema, given(&f.name)))
+        .map(|f| f.name.as_str())
+        .collect();
+    let (columns, values): (Vec<&str>, Vec<&str>) = assignments
+        .iter()
+        .filter(|(name, _)| !nulls.iter().any(|null| null.eq_ignore_ascii_case(name)))
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .unzip();
+    let row = lexer_ir::insert_row_parts(&columns, &values, &[], &schema.fields, &schema.defaults, &schema.type_modifiers, database);
+    // The statement's error is `message`, whatever this one says.
+    let _ = lexer_ir::take_refusal();
+    if let Some(row) = row {
+        crate::core::rql::failing_row::note_with_nulls(message, table, &schema.fields, &row.columns_writing_data, &nulls);
+    }
+}
+
+/// Keeps the first row an `UPDATE` whose `assignments` are constants was
+/// refused for with `message`, a NULL in a `NOT NULL` column.
+#[cold]
+async fn note_updated_null(
+    message: &str,
+    table: &str,
+    schema: &crate::core::row::schema::TableSchema,
+    assignments: &[(String, String)],
+    condition: &str,
+    database: &Arc<Database>,
+    tx: TxId,
+) {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::{failing_row, lexer_ir, nullable, views::quote_ident};
+    if schema.generated.iter().any(|g| !g.is_deleted) {
+        return;
+    }
+    let fields = nullable::visible_fields(&schema.fields);
+    let mut assigned: Vec<Option<Option<String>>> = Vec::with_capacity(fields.len());
+    for field in &fields {
+        let value = assignments.iter().find(|(name, _)| name.eq_ignore_ascii_case(&field.name)).map(|(_, value)| value.as_str());
+        assigned.push(match value {
+            None => None,
+            Some(value) if inserted_null(field, schema, Some(value)) => Some(None),
+            Some(value) if lexer_ir::plain_literal(value) => {
+                let cell = lexer_ir::encode_column_value(value, field, &schema.type_modifiers);
+                let _ = lexer_ir::take_refusal();
+                match cell.and_then(|cell| failing_row::text_of(field, cell.into_slice())) {
+                    Some(text) => Some(Some(text)),
+                    None => return,
+                }
+            }
+            Some(_) => return,
+        });
+    }
+    // (A number by its text, which has the column's own scale.)
+    let list: Vec<String> = fields
+        .iter()
+        .map(|f| if f.db_type == DbType::DECIMAL { format!("CAST({} AS text)", quote_ident(&f.name)) } else { quote_ident(&f.name) })
+        .collect();
+    let mut sql = format!("SELECT {} FROM {}", list.join(", "), quote_ident(table));
+    if !condition.trim().is_empty() {
+        sql.push_str(&format!(" WHERE {condition}"));
+    }
+    sql.push_str(" LIMIT 1");
+    let Ok(rows) = run_subquery(&sql, database, tx).await else { return };
+    let Some(row) = rows.first().filter(|row| row.columns.len() == fields.len()) else { return };
+    let mut columns = Vec::with_capacity(fields.len());
+    for ((field, assigned), cell) in fields.iter().zip(assigned).zip(row.columns.iter()) {
+        let value = match assigned {
+            Some(value) => value,
+            None if cell.column_type == DbType::NULL => None,
+            None if field.db_type == DbType::DECIMAL => Some(String::from_utf8_lossy(cell.data.into_slice()).into_owned()),
+            None => match failing_row::text_of(field, cell.data.into_slice()) {
+                Some(text) => Some(text),
+                None => return,
+            },
+        };
+        columns.push((field.name.clone(), value));
+    }
+    failing_row::note_texts(message, table, columns);
 }
 
 /// Refuses a write to a row another transaction holds `FOR UPDATE`.
@@ -28477,12 +28628,14 @@ async fn execute_alter_table_action(
             // Its `SERIAL` sequences follow it, as `<new>_<column>_seq`. Left
             // reading the old name, a new table created under the old name
             // generated the same one and the two tables shared a counter.
-            let followed = crate::core::rql::sequence::follow_rename(
-                &plan.table_name,
-                &to,
-                &schema.defaults,
-                &sequences_named_elsewhere(database, &plan.table_name),
-            );
+            // (One that is an object of its own, as a restored dump makes it,
+            // keeps its name: a default moved to another would count anew.)
+            if let Err(e) = Box::pin(crate::core::rql::sequence_catalog::ensure_loaded(database)).await {
+                return ddl_error(&e);
+            }
+            let mut staying = sequences_named_elsewhere(database, &plan.table_name);
+            staying.extend(crate::core::rql::sequence::explicit_all(database.id).into_iter().map(|(name, _)| name));
+            let followed = crate::core::rql::sequence::follow_rename(&plan.table_name, &to, &schema.defaults, &staying);
             if let Err(e) = database.rename_table(&plan.table_name, &to).await {
                 return ddl_error(&format!(
                     "could not rename {} to {}: {}",
@@ -29451,8 +29604,13 @@ async fn execute_alter_table_action(
             }
             // The other identity forms are not built: refused, where they
             // were ignored as above.
-            if upper.contains("IDENTITY") || first == "RESTART" {
-                return ddl_error(&format!("ALTER COLUMN … {detail} is not supported yet"));
+            let of_a_sequence = first == "SET"
+                && words.get(1).is_some_and(|w| ["INCREMENT", "START", "MINVALUE", "MAXVALUE", "NO", "CACHE", "CYCLE", "SEQUENCE"].contains(w));
+            if of_a_sequence && crate::core::rql::column_default::identity_of(&name, &schema.defaults).is_none() {
+                return ddl_error(&format!("55000: column \"{}\" of relation \"{}\" is not an identity column", name, plan.table_name));
+            }
+            if of_a_sequence || upper.contains("IDENTITY") || first == "RESTART" {
+                return ddl_error(&format!("0A000: ALTER COLUMN … {detail} is not supported yet"));
             }
 
             if upper.contains("NOT NULL") {
@@ -31924,6 +32082,23 @@ pub(crate) fn alter_lock_set(
                     .collect()
             })
             .unwrap_or_default(),
+        // The other sides of the column's foreign keys, read for the values
+        // it will have (`set_expression::keys_hold`).
+        AlterAction::AlterColumn { name, detail } if set_expression::clause(detail).is_some() => {
+            let mut set: Vec<(String, TableMode)> = database
+                .fk_children_on(table, Some(&[name.as_str()]))
+                .into_iter()
+                .filter(|child| !child.eq_ignore_ascii_case(table))
+                .map(|child| (child, TableMode::Share))
+                .collect();
+            if let Some(view) = database.schema_view(table) {
+                let of = |fk: &&crate::core::rql::foreign_key::ForeignKey| {
+                    !fk.is_deleted && fk.has_column(name) && !fk.parent_table.eq_ignore_ascii_case(table)
+                };
+                set.extend(view.schema().foreign_keys.iter().filter(of).map(|fk| (fk.parent_table.clone(), TableMode::Share)));
+            }
+            set
+        }
         AlterAction::ConstraintClause { drop: true, description } => {
             let Some(name) = dropped_constraint_name(description) else {
                 return Vec::new();
@@ -33634,6 +33809,7 @@ async fn insert_row_resolved(
         true,
     ) {
         error!("{}", e);
+        note_inserted_null(&e, &row_data.table_name, schema, insert_assignments, database.id);
         return ddl_error(&e);
     }
     let statement = match rewrite_json_values(
@@ -34991,6 +35167,9 @@ async fn execute_with_need_inner(
                                 let mut result = vec![0u8];
                                 result.extend_from_slice(&0u64.to_le_bytes());
                                 return result;
+                            }
+                            if plain || condition.trim().is_empty() {
+                                Box::pin(note_updated_null(&e, &name, &table.schema, &assignments, &condition, database, tx)).await;
                             }
                             error!("{}", e);
                             return ddl_error(&e);

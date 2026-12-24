@@ -153,7 +153,8 @@ pub fn on_keys(e: &mut Expr, columns: &Folded) -> Result<(), String> {
         Expr::Function { name, args, .. }
             if matches!(
                 name.as_str(),
-                "NULLIF" | "GREATEST" | "LEAST" | "STRPOS" | "STARTS_WITH" | "REPLACE" | "SPLIT_PART" | "REGEXP_LIKE" | "REGEXP_REPLACE"
+                "NULLIF" | "GREATEST" | "LEAST" | "STRPOS" | "STARTS_WITH" | "REPLACE" | "SPLIT_PART" | "REGEXP_LIKE" | "__RDB_REGEXP"
+                    | "REGEXP_REPLACE"
                     | "REGEXP_COUNT" | "REGEXP_SUBSTR"
             ) =>
         {

@@ -11,8 +11,10 @@
 //!   on each element, and the one outside stays the array's.
 //! - A match over an array whose elements are written out is the `OR` (`ANY`)
 //!   or `AND` (`ALL`) of one match an element, as
-//!   `sql_scan::like_quantified_arrays` writes constant patterns. One over a
-//!   column or a subquery is left as written, and refused where it is read.
+//!   `sql_scan::like_quantified_arrays` writes constant patterns.
+//! - One over any other array (a column, a call, a subquery's rows) is
+//!   `__rdb_matches(x, array, '~~ ANY')`, which reads the array of each row.
+//!   Compared with TRUE, so that the item is still named `?column?`.
 //! - `x ~~ 'a%'` is `x LIKE 'a%'`.
 
 use super::whole_rows::{Kind, Text};
@@ -32,27 +34,47 @@ pub(crate) fn rewrite(sql: &str) -> Option<String> {
     if ["CREATE", "ALTER"].iter().any(|w| starts_with_keyword(head, w)) && contains_ignore_ascii_case(sql, b"CHECK") {
         return None;
     }
+    // What a table, an index or a policy keeps is read by others than a query.
+    let calls = !starts_with_keyword(head, "ALTER")
+        && (!starts_with_keyword(head, "CREATE")
+            || ["VIEW", "TABLE"].iter().any(|w| contains_ignore_ascii_case(sql, w.as_bytes()))
+                && !["GENERATED", "INDEX", "POLICY", "TRIGGER", "RULE", "FUNCTION", "PROCEDURE"]
+                    .iter()
+                    .any(|w| contains_ignore_ascii_case(sql, w.as_bytes())));
     let most = crate::core::stack_limit::most_text(sql.len());
     let mut out: Option<String> = None;
     let mut from = 0;
     // From the front, each read anew: one may stand in another's operand.
     loop {
         let current = out.as_deref().unwrap_or(sql);
-        let Some((start, end, text)) = next(current, from, most) else { break };
+        let Some(Change { start, end, text, read }) = next(current, from, most, calls) else { break };
         crate::core::cancel::text_read(current.len());
         let mut whole = String::with_capacity(current.len() + text.len());
         whole.push_str(&current[..start]);
         whole.push_str(&text);
         whole.push_str(&current[end..]);
         crate::core::stack_limit::must_fit_text(most, whole.len());
-        from = start + text.len();
+        from = start + read;
         out = Some(whole);
     }
     out
 }
 
-/// The first change that ends after `from`: its span and what stands there.
-fn next(sql: &str, from: usize, most: usize) -> Option<(usize, usize, String)> {
+/// `start..end` of the statement written as `text`, whose first `read` bytes
+/// hold nothing more to change.
+struct Change {
+    start: usize,
+    end: usize,
+    text: String,
+    read: usize,
+}
+
+fn change(start: usize, end: usize, text: String) -> Option<Change> {
+    Some(Change { start, end, read: text.len(), text })
+}
+
+/// The first change after `from`.
+fn next(sql: &str, from: usize, most: usize, calls: bool) -> Option<Change> {
     let t = Text::new(sql)?;
     for i in 1..t.t.len() {
         if t.t[i].start < from {
@@ -60,14 +82,14 @@ fn next(sql: &str, from: usize, most: usize) -> Option<(usize, usize, String)> {
         }
         if t.is_any(i, &["ANY", "ALL", "SOME"]) && t.paren(i + 1) {
             let close = t.t[i + 1].mate;
-            if let Some(hit) = matched(&t, i, close, most) {
+            if let Some(hit) = matched(&t, i, close, most, calls) {
                 return Some(hit);
             }
             // (`WHERE x > ALL ((SELECT …))` has no array.)
             if compared(&t, i)
                 && let Some(array) = without_parentheses(&t, i + 2, close)
             {
-                return Some((t.t[i + 2].start, t.t[close - 1].end, array));
+                return change(t.t[i + 2].start, t.t[close - 1].end, array);
             }
             continue;
         }
@@ -76,7 +98,7 @@ fn next(sql: &str, from: usize, most: usize) -> Option<(usize, usize, String)> {
             && let Some(like) = like_of(word)
             && one_value(&t, i + 1)
         {
-            return Some((t.t[first].start, t.t[i].end, format!(" {like} ")));
+            return change(t.t[first].start, t.t[i].end, format!(" {like} "));
         }
         // `~~*`, whose last sign is a token of another kind.
         if t.kind(i) == Some(Kind::Star)
@@ -85,7 +107,7 @@ fn next(sql: &str, from: usize, most: usize) -> Option<(usize, usize, String)> {
             && let Some(like) = like_of(word)
             && one_value(&t, i + 1)
         {
-            return Some((t.t[first].start, t.t[i].end, format!(" {like} ")));
+            return change(t.t[first].start, t.t[i].end, format!(" {like} "));
         }
     }
     None
@@ -151,9 +173,8 @@ fn compared(t: &Text<'_>, i: usize) -> bool {
         || t.is_any(i - 1, &["LIKE", "ILIKE"])
 }
 
-/// A match over the array `i + 2 .. close`, where its elements are written
-/// out.
-fn matched(t: &Text<'_>, i: usize, close: usize, most: usize) -> Option<(usize, usize, String)> {
+/// A match over the array `i + 2 .. close`.
+fn matched(t: &Text<'_>, i: usize, close: usize, most: usize, calls: bool) -> Option<Change> {
     let (first, operator) = if t.is_any(i - 1, &["LIKE", "ILIKE"]) {
         let like = if t.is(i - 1, "ILIKE") { "ILIKE" } else { "LIKE" };
         let negated = i > 1 && t.is(i - 2, "NOT");
@@ -164,13 +185,23 @@ fn matched(t: &Text<'_>, i: usize, close: usize, most: usize) -> Option<(usize, 
     };
     let start = operand_start(t.sql, t.t[first].start)?;
     let operand = t.sql[start..t.t[first].start].trim();
-    // Written once an element: its calls have to answer the same each time.
-    if operand.is_empty() || !super::correlated::same_answer(operand) || contains_ignore_ascii_case(operand, b"SELECT") {
+    if operand.is_empty() {
         return None;
     }
-    let elements = elements_of(t, i + 2, close)?;
     let every = t.is(i, "ALL");
     let end = t.t[close].end;
+    // Written once an element: its calls have to answer the same each time.
+    let again = super::correlated::same_answer(operand) && !contains_ignore_ascii_case(operand, b"SELECT");
+    let Some(elements) = again.then(|| elements_of(t, i + 2, close)).flatten() else {
+        let array = if calls { array_read(t, i + 2, close)? } else { return None };
+        let opening = format!("(__rdb_matches({operand}, ");
+        let quantifier = if every { "ALL" } else { "ANY" };
+        // The array may be a query with matches of its own.
+        let read = opening.len();
+        let text = format!("{opening}{array}, '{operator} {quantifier}') = true)");
+        crate::core::stack_limit::must_fit_text(most, t.sql.len().saturating_add(text.len()));
+        return Some(Change { start, end, text, read });
+    };
     let text = match elements {
         None => format!("({operand} {operator} NULL::text)"),
         Some(list) if list.is_empty() => (if every { "(1 = 1)" } else { "(1 = 0)" }).to_string(),
@@ -181,7 +212,32 @@ fn matched(t: &Text<'_>, i: usize, close: usize, most: usize) -> Option<(usize, 
             format!("({})", parts.join(if every { " AND " } else { " OR " }))
         }
     };
-    Some((start, end, text))
+    change(start, end, text)
+}
+
+/// The array `lo..hi` as one value: a query's rows as an array of them.
+/// `None` for a parameter that has no value yet.
+fn array_read(t: &Text<'_>, lo: usize, hi: usize) -> Option<String> {
+    let (mut from, mut to) = (lo, hi);
+    while t.paren(from) && t.t[from].mate + 1 == to {
+        (from, to) = (from + 1, to - 1);
+    }
+    if from >= to {
+        return None;
+    }
+    if t.is_any(from, &["SELECT", "WITH"]) {
+        return Some(format!("ARRAY({})", t.span(from, to)));
+    }
+    if t.is(from, "VALUES") {
+        return Some(format!("ARRAY(SELECT * FROM ({}) AS __rdb_v)", t.span(from, to)));
+    }
+    let text = t.span(from, to);
+    if text.starts_with('$') {
+        return None;
+    }
+    // An untyped constant is an array of texts.
+    let constant = text.starts_with('\'') && crate::core::sql_scan::quoted_end(text.as_bytes(), 0, b'\'') == text.len();
+    Some(if constant { format!("{text}::text[]") } else { text.to_string() })
 }
 
 /// The elements of the array `lo..hi`, each as SQL: `Some(None)` for a NULL
@@ -287,6 +343,32 @@ mod tests {
     }
 
     #[test]
+    fn a_match_over_the_array_of_a_row_is_a_call() {
+        for (from, to) in [
+            ("SELECT s LIKE ANY (t.list) FROM t", "SELECT (__rdb_matches(s, t.list, 'LIKE ANY') = true) FROM t"),
+            ("SELECT 1 FROM t WHERE NOT s !~* ALL ((list))", "SELECT 1 FROM t WHERE NOT (__rdb_matches(s, list, '!~* ALL') = true)"),
+            (
+                "SELECT 1 FROM t WHERE s NOT LIKE SOME (SELECT p FROM u WHERE p ~ ANY (q))",
+                "SELECT 1 FROM t WHERE (__rdb_matches(s, ARRAY(SELECT p FROM u WHERE (__rdb_matches(p, q, '~ ANY') = true)), 'NOT LIKE ANY') = true)",
+            ),
+            (
+                "SELECT 1 FROM t WHERE s ~~ ANY (VALUES ('a'), ('b'))",
+                "SELECT 1 FROM t WHERE (__rdb_matches(s, ARRAY(SELECT * FROM (VALUES ('a'), ('b')) AS __rdb_v), 'LIKE ANY') = true)",
+            ),
+            (
+                "SELECT 1 FROM t WHERE random()::text ~ ANY ('{1,2}')",
+                "SELECT 1 FROM t WHERE (__rdb_matches(random()::text, '{1,2}'::text[], '~ ANY') = true)",
+            ),
+            (
+                "SELECT 1 FROM t WHERE s ~ ANY ((SELECT l FROM u)::text[])",
+                "SELECT 1 FROM t WHERE (__rdb_matches(s, (SELECT l FROM u)::text[], '~ ANY') = true)",
+            ),
+        ] {
+            assert_eq!(rewrite(from).as_deref(), Some(to), "{from}");
+        }
+    }
+
+    #[test]
     fn an_array_s_own_parentheses_are_taken_off() {
         for (from, to) in [
             ("SELECT 1 FROM t WHERE a = ANY ((ARRAY[1, 9])::int[])", "SELECT 1 FROM t WHERE a = ANY (ARRAY[1, 9]::int[])"),
@@ -304,11 +386,10 @@ mod tests {
     #[test]
     fn what_is_another_is_left() {
         for sql in [
-            "SELECT 1 FROM t WHERE s ~ ANY (list)",
-            "SELECT 1 FROM t WHERE s ~ ANY (SELECT p FROM u)",
+            "SELECT 1 FROM t WHERE s ~ ANY ($1)",
+            "CREATE INDEX i ON t (a) WHERE s ~ ANY (list)",
             "SELECT 1 FROM t WHERE a = ANY ((SELECT ARRAY[1]))",
             "SELECT 1 FROM t WHERE a = ANY (ARRAY[1, 2])",
-            "SELECT 1 FROM t WHERE random()::text ~ ANY ('{1,2}')",
             "SELECT 'x ~ ANY (''{a}'')', 'a ~~ b' FROM t",
             "SELECT 1 FROM t WHERE s ~~ 'a' || '%'",
             "CREATE TABLE t (s text CHECK (s ~~ 'a%'))",

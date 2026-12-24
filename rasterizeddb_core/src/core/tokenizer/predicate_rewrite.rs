@@ -1354,6 +1354,28 @@ impl NotParser<'_> {
     }
 }
 
+/// The type of the column `col`, where it is none a condition can be. The
+/// MySQL and SQL Server front ends have a rule of their own.
+fn not_a_truth_value(col: &str, schema: &[SchemaField]) -> Option<&'static str> {
+    let field = schema.iter().find(|f| f.name == col && !f.is_deleted)?;
+    (field.db_type != crate::core::db_type::DbType::BOOL && !crate::core::statement_clock::front_end())
+        .then(|| crate::core::value_codec::pg_input_type_name(&field.db_type))
+}
+
+/// What the term at token `i` is an argument of, as PostgreSQL names it.
+fn clause_around(toks: &[Tok], i: usize) -> &'static str {
+    let after = toks[i + 1..].iter().find(|t| !matches!(t, Tok::RPar));
+    let before = toks[..i].iter().rev().find(|t| !matches!(t, Tok::LPar));
+    let beside = |word: &str| [before, after].into_iter().flatten().any(|t| t.is_keyword(word));
+    if beside("and") {
+        "AND"
+    } else if beside("or") {
+        "OR"
+    } else {
+        "WHERE"
+    }
+}
+
 /// The comparison that holds exactly where `toks` is false — not where it is
 /// NULL.
 ///
@@ -1368,7 +1390,14 @@ impl NotParser<'_> {
 ///   before that one comparison, with the NULL guards of the columns it reads
 ///   placed outside the `NOT`, where they keep a NULL row out.
 fn negate_atom(toks: &[Tok], schema: &SmallVec<[SchemaField; 20]>) -> Result<String, String> {
-    let refuse = || format!("NOT over '{}' is not supported", render_tokens(toks));
+    let refuse = || {
+        if let [Tok::Word(w)] = toks
+            && let Some(said) = resolve_column(w, schema).and_then(|c| not_a_truth_value(&c, schema))
+        {
+            return format!("argument of NOT must be type boolean, not type {said}");
+        }
+        format!("NOT over '{}' is not supported", render_tokens(toks))
+    };
     if let [Tok::Word(w)] = toks {
         if w.eq_ignore_ascii_case("true") {
             return Ok(CONSTANT_FALSE.to_string());
@@ -3654,7 +3683,7 @@ pub fn rewrite_scan_where(
     // they mean, which the evaluator answers.
     let clause = &date_columns_against_stamp_constants(clause, schema);
     let lowered = normalize_where_shapes(clause, schema);
-    let lowered = crate::core::rql::check::lower_regex_operators(&lowered, "regexp_like");
+    let lowered = crate::core::rql::check::lower_regex_operators(&lowered, crate::core::rql::check::REGEXP_OPERATOR);
     let lowered = crate::core::rql::check::lower_text_match(&lowered);
     // Before the lift, so an operand folded through the key function is
     // lifted with the rest (`collate_rewrite`).
@@ -9926,6 +9955,10 @@ fn folded_constant_list(name: &str, items: &[&str], schema: &SmallVec<[SchemaFie
 /// for integers the two agree. Anything else is left as written, to the
 /// operand lifting that reads it.
 ///
+/// So is `x IN (a, 2.5)` over numbers, where a column of the list is of another
+/// type than `x`: the scan reads a list's columns by the width of `x`, and
+/// failed on it. Not with a float in the list, whose common type may round.
+///
 /// Before that, arithmetic of constants is the number it makes: `k IN (5.5,
 /// 1 + 1)` is `k IN (5.5, 2)`, a list still, which a key's index answers.
 fn expand_expression_in_lists(clause: &str, schema: &SmallVec<[SchemaField; 20]>) -> String {
@@ -9948,6 +9981,23 @@ fn expand_expression_in_lists(clause: &str, schema: &SmallVec<[SchemaField; 20]>
             // A decimal point between digits is a numeric, not a qualifier.
             && !b.windows(3).any(|w| w[0].is_ascii_digit() && w[1] == b'.' && w[2].is_ascii_digit())
             && !b.windows(2).any(|w| w[0] == b'.' && w[1].is_ascii_digit())
+    };
+    let type_of = |name: &str| resolve_column(name, schema).and_then(|c| schema.iter().find(|f| f.name == c && !f.is_deleted)).map(|f| &f.db_type);
+    let exact = |t: &DbType| {
+        matches!(t, DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::U8 | DbType::U16 | DbType::U32 | DbType::DECIMAL)
+    };
+    let numbers_of_other_types = |name: &str, items: &[&str]| {
+        let Some(own) = type_of(name).filter(|t| exact(*t) || **t == DbType::F64) else { return false };
+        let mut other = false;
+        items.iter().all(|item| {
+            let Some(item) = bracketed_item(item) else { return false };
+            if !is_lone_name(item) || is_literal_item(item) {
+                return item.eq_ignore_ascii_case("NULL") || item.trim_start_matches(['-', '+']).starts_with(|c: char| c.is_ascii_digit() || c == '.');
+            }
+            let ty = type_of(item);
+            other |= ty != Some(own);
+            ty.is_some_and(exact)
+        }) && other
     };
     let bytes = clause.as_bytes();
     let mut out = String::with_capacity(clause.len());
@@ -10011,10 +10061,12 @@ fn expand_expression_in_lists(clause: &str, schema: &SmallVec<[SchemaField; 20]>
                     i = close + 1;
                     continue;
                 }
-                if !is_lone_name(name)
-                    || name_start < copied
-                    || !integer_column(name)
-                    || !items.iter().all(|item| integer_arithmetic(item))
+                let mixed = is_lone_name(name) && name_start >= copied && numbers_of_other_types(name, &items);
+                if !mixed
+                    && (!is_lone_name(name)
+                        || name_start < copied
+                        || !integer_column(name)
+                        || !items.iter().all(|item| integer_arithmetic(item)))
                 {
                     // `k IN ((-2), '1')`: a bracketed constant is the
                     // constant. Its parenthesis read as a subquery's.
@@ -10035,6 +10087,7 @@ fn expand_expression_in_lists(clause: &str, schema: &SmallVec<[SchemaField; 20]>
                 }
                 let terms: Vec<String> = items
                     .iter()
+                    .map(|item| if mixed { bracketed_item(item).unwrap_or(*item) } else { *item })
                     .map(|item| format!("{name} {} {}", if negated { "<>" } else { "=" }, item.trim()))
                     .collect();
                 out.push_str(&clause[copied..name_start]);
@@ -10065,7 +10118,7 @@ fn rewrite_where_in(clause: &str, schema: &SmallVec<[SchemaField; 20]>, scan: bo
 
     // The regular-expression operators as `regexp_like` (a no-op once
     // `rewrite_scan_where` has done it).
-    let clause = &crate::core::rql::check::lower_regex_operators(clause, "regexp_like");
+    let clause = &crate::core::rql::check::lower_regex_operators(clause, crate::core::rql::check::REGEXP_OPERATOR);
     let clause = &crate::core::rql::check::lower_text_match(clause);
     // A comparison under a nondeterministic collation reads the column's
     // key companion (`collate_rewrite`).
@@ -10317,10 +10370,11 @@ fn rewrite_where_in(clause: &str, schema: &SmallVec<[SchemaField; 20]>, scan: bo
                             f.name == col && f.db_type == crate::core::db_type::DbType::BOOL
                         });
                         if !is_bool {
+                            let said = schema.iter().find(|f| f.name == col && !f.is_deleted).map_or("text", |f| crate::core::value_codec::pg_input_type_name(&f.db_type));
                             return Err(format!(
-                                "argument of IS {} must be type boolean, not the column '{}'",
+                                "argument of IS {}{} must be type boolean, not type {said}",
+                                if negated { "NOT " } else { "" },
                                 truth.to_ascii_uppercase(),
-                                col
                             ));
                         }
                         out.push(truth_test(&col, None, truth, negated, schema));
@@ -10682,6 +10736,11 @@ fn rewrite_where_in(clause: &str, schema: &SmallVec<[SchemaField; 20]>, scan: bo
                 if !followed_by_operator {
                     // `NOT flag` was emitted as a pending negation; consume it.
                     let negate = out.last().map(|s| s == "\u{1}NOT").unwrap_or(false);
+                    // Compared with 1, an integer answered for a truth value.
+                    if let Some(said) = not_a_truth_value(&col, schema) {
+                        let clause = if negate { "NOT" } else { clause_around(&toks, i) };
+                        return Err(format!("argument of {clause} must be type boolean, not type {said}"));
+                    }
                     let fragment = if negate {
                         out.pop();
                         format!("{} = 0", col)

@@ -712,6 +712,10 @@ pub fn regex_uncertainty_predicate(normalized: &str) -> Option<String> {
 /// unjudged for that row (`expr::TextFunc::CheckRegexpLike`).
 pub const CHECK_REGEXP_LIKE: &str = "__check_regexp_like";
 
+/// What `a ~ b` outside a check is evaluated by: `regexp_like`, but that a
+/// `character(n)` is matched with its blanks, which the function is not given.
+pub(crate) const REGEXP_OPERATOR: &str = "__rdb_regexp";
+
 /// `COLLATE <name>` dropped: the engine compares text by its bytes whatever
 /// the collation, and a regular expression's locale-dependent classes are
 /// judged for ASCII values only (`pg_regex`), where collations agree.
