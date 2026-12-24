@@ -45,6 +45,8 @@ pub mod held_rows;
 pub(crate) mod run_once;
 pub mod column_default;
 pub(crate) mod table_defaults;
+/// What may not stand in an expression a table keeps, by the client's text.
+pub(crate) mod declared_text;
 /// Conflict retries waiting on the transaction they met (slice B6).
 pub(crate) mod conflict_wait;
 /// A joined write's lost rows, locked before its next attempt.

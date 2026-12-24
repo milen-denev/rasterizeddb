@@ -24342,7 +24342,7 @@ fn warn_unenforced_check(name: &str, table: &str, why: &str) {
 /// `None` when every pattern written as a constant is inside it (or invalid
 /// as PostgreSQL finds it invalid, which is then answered as PostgreSQL
 /// answers it: 2201B for each value).
-fn unsupported_check_pattern(expression: &str) -> Option<String> {
+pub(crate) fn unsupported_check_pattern(expression: &str) -> Option<String> {
     let name = crate::core::rql::check::CHECK_REGEXP_LIKE;
     let mut from = 0;
     while let Some(at) = expression[from..].find(name).map(|a| a + from) {

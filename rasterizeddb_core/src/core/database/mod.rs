@@ -8492,6 +8492,12 @@ async fn process_native_request_plain(
         return Box::pin(native_index_checkpoint(&context.database, name)).await;
     }
 
+    // What may not stand in an expression a table keeps, as on pgwire: by the
+    // client's own text, before a function's body is put in it.
+    if let Some((code, message)) = crate::core::rql::declared_text::refusal(&context.database, &query) {
+        return error_response(&format!("{message} (SQLSTATE {code})"));
+    }
+
     // A statement naming one of the engine's catalogues (`rdb_roles`,
     // `__rdb_*`): pgwire's path refuses it, or reads `rdb_roles` through its
     // masked projection (`privileges::catalog_refusal`, `mask_role_catalog`).

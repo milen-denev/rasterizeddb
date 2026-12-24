@@ -256,6 +256,8 @@ mod type_round9_tests;
 #[cfg(test)]
 mod type_round10_tests;
 #[cfg(test)]
+mod ddl_round11_tests;
+#[cfg(test)]
 mod error_detail_tests;
 #[cfg(test)]
 mod wire_type_tests;
@@ -11230,6 +11232,12 @@ where
             Err((code, message)) => return fail_statement(state, stream, code, &message).await,
         }
     };
+    // Before any pass puts a function's body, or a query's value, in it.
+    if !(state.view_internal || state.partition_internal || state.system_catalog || state.system_statement)
+        && let Some((code, message)) = crate::core::rql::declared_text::refusal(database, stmt)
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
     // A client's own collations, by the engine's names (`rql::collations`).
     let with_collations = match !state.system_catalog && crate::core::rql::collations::may_use_one(database, stmt) {
         false => None,
