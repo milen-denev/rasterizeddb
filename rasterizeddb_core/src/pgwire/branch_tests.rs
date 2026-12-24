@@ -1384,3 +1384,33 @@ async fn ddl_by_do_execute_types_and_domains_is_merged() {
     assert_eq!(prod.try_exec("INSERT INTO graded (id, g, q) VALUES (3, 'low', 0)").await.expect_err("domain").0, "23514");
     assert!(admin.rows("SHOW BRANCH DIFF dev").await.is_empty());
 }
+
+/// Rows deleted from the row groups of a column-only table are gone in a
+/// branch of it as well, and what either side deletes after that is its own.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_branch_reads_the_rows_that_are_left_in_row_groups() {
+    let mut fx = seeded("marks").await;
+    let sums = "SELECT count(*), count(DISTINCT id), sum(v) FROM cm";
+    let mut admin = fx.client("postgres");
+    let mut prod = fx.client("prod");
+    prod.exec("CREATE TABLE cm (id INT, v INT) USING column_only").await;
+    prod.exec("INSERT INTO cm SELECT i, i FROM generate_series(1, 1000) i").await;
+    let db = fx.catalog.get("prod").expect("prod");
+    declared_partition_statements::analytics::move_waiting(&db, "cm").await.unwrap_or_else(|(_, e)| panic!("{e}"));
+    drop(db);
+    prod.exec("DELETE FROM cm WHERE id % 10 = 0").await;
+    prod.exec("UPDATE cm SET v = 0 WHERE id = 1").await;
+    assert_eq!(prod.rows(sums).await, [["900", "900", "449999"]]);
+    admin.exec("CREATE BRANCH dev FROM prod").await;
+    let mut dev = fx.client("dev");
+    assert_eq!(dev.rows(sums).await, [["900", "900", "449999"]]);
+    dev.exec("DELETE FROM cm WHERE id <= 100").await;
+    prod.exec("DELETE FROM cm WHERE id > 900").await;
+    assert_eq!(dev.rows(sums).await, [["810", "810", "445500"]]);
+    assert_eq!(prod.rows(sums).await, [["810", "810", "364499"]]);
+    drop((admin, prod, dev));
+    fx.reopen().await;
+    assert_eq!(fx.client("dev").rows(sums).await, [["810", "810", "445500"]]);
+    assert_eq!(fx.client("prod").rows(sums).await, [["810", "810", "364499"]]);
+}

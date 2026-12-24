@@ -115,6 +115,129 @@ async fn a_cut_inside_a_row_tables_compaction_keeps_the_step_whole() {
     cut_each("CREATE TABLE os (id BIGINT NOT NULL, n BIGINT, s TEXT)", ROW_STEPS).await;
 }
 
+/// Rows are deleted, changed and added by commits that do not wait for the
+/// log, and the groups they were in are written again at once. A cut at any
+/// sync of that, or after it, leaves the table as one of the commits left it:
+/// never a later one without an earlier, and no row lost or twice for the
+/// groups having changed places.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_after_commits_that_did_not_wait_keeps_their_order() {
+    use crate::core::columnar::store;
+    use crate::core::power_loss::phase1_tests::exec_sync;
+    let seeds = env_count("RDB_POWER_LOSS_SEEDS", 5, 1024).max(5);
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("db");
+    let db = open(&dir, "col_cut").await.unwrap();
+    exec(&db, "CREATE TABLE os (id BIGINT NOT NULL, n BIGINT, s TEXT) USING column_only").await.unwrap();
+    for g in 0..4 {
+        let load = format!("INSERT INTO os (id, n, s) SELECT g, g % 7, 'load ' || g FROM generate_series({}, {}) g", g * 100, g * 100 + 99);
+        exec(&db, &load).await.unwrap();
+        analytics::move_waiting(&db, "os").await.map_err(|e| e.1.clone()).unwrap();
+    }
+    db.sync_durable().unwrap();
+    let groups = async || {
+        let Some(crate::core::database::relation::Relation::Plain(table)) = db.relation("os") else { panic!("no table") };
+        store::manifest(&table.io_schema).await.unwrap().live().count()
+    };
+    assert_eq!(groups().await, 4);
+    let mut states = vec![sorted(&db).await.unwrap()];
+
+    let rec = Recorder::start(&dir);
+    let sink: StdArc<Mutex<Vec<Result<CrashPoint, String>>>> = StdArc::new(Mutex::new(Vec::new()));
+    let guards: Vec<_> = ["wal.log", "file.data", "wal.checkpoint.data_file", "wal.truncate"]
+        .iter()
+        .flat_map(|tag| (1..=40u64).map(move |nth| (*tag, nth)))
+        .map(|(tag, nth)| failpoint::arm(&format!("sync:{tag}"), &dir, nth, rec.cut_action(format!("{tag},{nth}"), sink.clone())))
+        .collect();
+    // (A cut beside a sync of the log writer's is no cut: made again.)
+    let cut = |label: &str| {
+        let made = (0..20).find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            rec.cut_quiescent(label).ok()
+        });
+        sink.lock().push(made.ok_or_else(|| format!("{label}: disturbed")));
+    };
+    for sql in [
+        "DELETE FROM os WHERE id % 2 = 0",
+        "UPDATE os SET n = n + 100 WHERE id % 3 = 0",
+        "INSERT INTO os (id, n, s) VALUES (900, 1, 'single'), (901, 2, NULL)",
+    ] {
+        exec_sync(&db, sql, false).await.unwrap();
+        states.push(sorted(&db).await.unwrap());
+        cut(sql);
+    }
+    for _ in 0..80 {
+        step(&db, "P").await.unwrap();
+        if groups().await < 4 {
+            break;
+        }
+        // (Another test's merge may be running.)
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(groups().await < 4, "nothing was merged");
+    cut("the merge");
+    step(&db, "M").await.unwrap();
+    cut("the move");
+    assert_eq!(&sorted(&db).await.unwrap(), states.last().unwrap());
+    drop(guards);
+    close(&dir, db);
+    drop(rec);
+
+    let points: Vec<CrashPoint> = sink.lock().drain(..).filter_map(|p| p.map_err(|why| eprintln!("{why}")).ok()).collect();
+    assert!(points.len() >= 4, "too few cuts: {}", points.len());
+    let img = base.path().join("image");
+    let mut problems = Vec::new();
+    let mut met = vec![0usize; states.len()];
+    for point in &points {
+        for seed in 0..seeds {
+            // (As in `cut_each`.)
+            if point.label.starts_with("wal.truncate") && seed % 5 >= 3 {
+                continue;
+            }
+            point.write_image(seed, &img);
+            let label = format!("{} seed {seed}", point.label);
+            match open(&img, "col_cut").await {
+                Err(e) => problems.push(format!("{label}: does not open: {e}")),
+                Ok(db) => {
+                    let had = match sorted(&db).await {
+                        Ok(got) => {
+                            match states.iter().position(|s| *s == got) {
+                                Some(at) => met[at] += 1,
+                                None => problems.push(format!(
+                                    "{label}: {} rows, as no commit left them: {}",
+                                    got.len(),
+                                    strangers(&got, &states[0], states.last().unwrap())
+                                )),
+                            }
+                            got.len()
+                        }
+                        Err(e) => {
+                            problems.push(format!("{label}: the table does not read: {e}"));
+                            0
+                        }
+                    };
+                    let after = async {
+                        exec(&db, "INSERT INTO os (id, n, s) VALUES (9000, 0, 'after the cut')").await?;
+                        step(&db, "M").await?;
+                        step(&db, "P").await?;
+                        sorted(&db).await
+                    };
+                    match after.await {
+                        Ok(got) if got.len() == had + 1 => {}
+                        Ok(got) => problems.push(format!("{label}: {} rows after one more, from {had}", got.len())),
+                        Err(e) => problems.push(format!("{label}: a write after the open failed: {e}")),
+                    }
+                    close(&img, db);
+                }
+            }
+            let _ = std::fs::remove_dir_all(&img);
+        }
+    }
+    eprintln!("{} cuts; images that hold each commit's rows: {met:?}", points.len());
+    assert!(problems.is_empty(), "{} problems:\n{}", problems.len(), problems.join("\n"));
+    assert!(met.last().is_some_and(|n| *n > 0), "no image has every commit: {met:?}");
+}
+
 async fn cut_each(ddl: &str, steps: &[&str]) {
     let seeds = env_count("RDB_POWER_LOSS_SEEDS", 4, 1024);
     let base = tempfile::tempdir().unwrap();
