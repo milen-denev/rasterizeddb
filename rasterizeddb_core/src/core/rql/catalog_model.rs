@@ -912,7 +912,7 @@ fn referenced_key<'m>(model: &'m Model, fk: &Constraint) -> Option<&'m Constrain
 }
 
 /// What one statement's catalogue relations are built from.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Model {
     /// The database's name: the `…_catalog` columns of `information_schema`.
     pub database: String,
@@ -2570,6 +2570,14 @@ pub(crate) fn type_oid_by_name(name: &str) -> i64 {
 static MODELS: Mutex<Option<HashMap<u64, StdArc<Model>>>> = Mutex::new(None);
 
 pub(crate) fn publish(database: u64, model: StdArc<Model>) {
+    // A session's temporary tables are listed to that session only.
+    let model = match model.temporaries.is_empty() {
+        true => model,
+        false => {
+            crate::core::rql::own_temporaries::keep_model(model.clone());
+            StdArc::new(Model { temporaries: Vec::new(), ..Model::clone(&model) })
+        }
+    };
     let mut guard = MODELS.lock().unwrap_or_else(|e| e.into_inner());
     guard
         .get_or_insert_with(HashMap::new)
@@ -2579,6 +2587,9 @@ pub(crate) fn publish(database: u64, model: StdArc<Model>) {
 /// The model of the statement's database (`sequence::session::database`),
 /// or of the only database that has one.
 fn lookup() -> Option<StdArc<Model>> {
+    if let Some(own) = crate::core::rql::own_temporaries::kept_model() {
+        return Some(own);
+    }
     let guard = MODELS.lock().unwrap_or_else(|e| e.into_inner());
     let models = guard.as_ref()?;
     match crate::core::rql::sequence::session::database() {
@@ -4558,6 +4569,24 @@ mod tests {
         assert_eq!(format_type(20, Some(-1)).as_deref(), Some("bigint"));
         assert_eq!(format_type(3802, None).as_deref(), Some("jsonb"));
         assert_eq!(format_type(424242, None), None);
+    }
+
+    /// A session's temporary tables are in no model other sessions read.
+    #[tokio::test]
+    async fn temporaries_are_published_to_their_session_alone() {
+        use crate::core::rql::own_temporaries;
+        let mut model = full_model();
+        model.temporaries = vec![Rel { name: "mine".to_string(), oid: 77_777, ..model.rels[0].clone() }];
+        let database = 0xdead_beef_7777;
+        let own: own_temporaries::Own = std::sync::Arc::from(vec![("mine".to_string(), "real".to_string())]);
+        own_temporaries::listing(Some(own), async {
+            publish(database, StdArc::new(model));
+            assert_eq!(named_oid("mine"), Some(77_777));
+        })
+        .await;
+        assert!(own_temporaries::kept_model().is_none());
+        let others = MODELS.lock().unwrap().as_mut().unwrap().remove(&database).unwrap();
+        assert!(others.temporaries.is_empty() && others.rels.len() == 3);
     }
 
     /// A model holding one of each object.

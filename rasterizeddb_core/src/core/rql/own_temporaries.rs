@@ -6,7 +6,9 @@
 //! lists them, in a schema `pg_temp_…`; another session's are listed to
 //! nobody, where PostgreSQL shows their names.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+use crate::core::rql::catalog_model::Model;
 
 /// The schema they are listed in, and its oid.
 pub(crate) const SCHEMA: &str = "pg_temp_3";
@@ -17,12 +19,14 @@ pub(crate) type Own = Arc<[(String, String)]>;
 
 tokio::task_local! {
     static OWN: Own;
+    /// The catalogue's model of the running statement, when it lists them.
+    static MODEL: Mutex<Option<Arc<Model>>>;
 }
 
 /// Runs `run` with `own` for [`all`]; `None` leaves what there is.
 pub(crate) async fn listing<F: std::future::Future>(own: Option<Own>, run: F) -> F::Output {
     match own {
-        Some(own) => OWN.scope(own, run).await,
+        Some(own) => OWN.scope(own, MODEL.scope(Mutex::new(None), run)).await,
         None => run.await,
     }
 }
@@ -31,6 +35,17 @@ pub(crate) async fn listing<F: std::future::Future>(own: Option<Own>, run: F) ->
 /// where nothing says whose the statement is.
 pub(crate) fn all() -> Option<Own> {
     OWN.try_with(Clone::clone).ok()
+}
+
+/// Keeps `model`, which lists them, for the functions of this statement
+/// alone: the model published for the database is read by every session.
+pub(crate) fn keep_model(model: Arc<Model>) {
+    let _ = MODEL.try_with(|kept| *kept.lock().unwrap_or_else(|e| e.into_inner()) = Some(model));
+}
+
+/// The model [`keep_model`] kept.
+pub(crate) fn kept_model() -> Option<Arc<Model>> {
+    MODEL.try_with(|kept| kept.lock().unwrap_or_else(|e| e.into_inner()).clone()).ok().flatten()
 }
 
 /// Whether `name` is one of them.
