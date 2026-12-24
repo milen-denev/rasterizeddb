@@ -2066,7 +2066,7 @@ pub(crate) fn with_user(sql: &str, user: &str) -> Option<String> {
 }
 
 /// [`session_values::put_in`], for `rql::table_defaults`.
-pub(crate) fn with_session_values(sql: &str, xact: u64) -> Option<Result<String, (&'static str, String)>> {
+pub(crate) fn session_values_put_in(sql: &str, xact: u64) -> Option<Result<String, (&'static str, String)>> {
     session_values::put_in(sql, xact)
 }
 
