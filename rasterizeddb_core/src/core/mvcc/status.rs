@@ -22,7 +22,7 @@ use cacheguard::CacheGuard;
 
 use parking_lot::Mutex;
 
-use super::transaction::{TxId, TxOutcome};
+use super::transaction::{FROZEN_TX, TxId, TxOutcome};
 use crate::core::wal::{Held, LateWrites, Wal};
 
 /// Bit patterns. `InProgress` is zero so a freshly extended file reads as
@@ -1692,9 +1692,9 @@ impl Chunk {
 /// horizon is further held at or below the oldest live snapshot's `xmin` — see
 /// `TransactionManager::settle_bound` — though outcomes do not need that.
 ///
-/// The 2-bit codes are kept exactly — an id still marked in progress by a run
-/// that crashed answers `InProgress` as it did before — so settling changes no
-/// answer at all, only where it comes from.
+/// The 2-bit codes are kept exactly. Settling changes one answer only: an id
+/// still marked in progress by a run that crashed answers `Aborted`
+/// (`settled_outcome`).
 #[derive(Clone, Debug)]
 struct Settled {
     /// A multiple of [`BLOCK_IDS`].
@@ -1783,12 +1783,12 @@ impl Settled {
         let within = tx & (BLOCK_IDS - 1);
         if block.dense {
             let byte = chunk.dense[block.start as usize + (within / ENTRIES_PER_BYTE) as usize];
-            return decode(byte >> ((within % ENTRIES_PER_BYTE) * 2));
+            return settled_outcome(tx, byte >> ((within % ENTRIES_PER_BYTE) * 2));
         }
         let range = block.start as usize..block.start as usize + block.len as usize;
         match chunk.offsets[range.clone()].binary_search(&(within as u16)) {
             Err(_) => TxOutcome::Committed,
-            Ok(i) => decode(chunk.codes[range.start + i]),
+            Ok(i) => settled_outcome(tx, chunk.codes[range.start + i]),
         }
     }
 
@@ -1835,6 +1835,19 @@ impl Settled {
     fn heap_bytes(&self) -> usize {
         self.chunks.capacity() * 8 + self.chunks.iter().map(|c| c.heap_bytes()).sum::<usize>()
     }
+}
+
+/// The outcome of an id below the settled horizon, where every one is final: a
+/// transaction still marked in progress there was running when the server
+/// stopped hard, and is over without a commit. Taken for a running one, every
+/// write to a row it had touched waited for it without end, restarts included.
+/// A prepared one has a code of its own.
+#[inline]
+fn settled_outcome(tx: TxId, code: u8) -> TxOutcome {
+    if tx > FROZEN_TX && code & 0b11 == BITS_IN_PROGRESS {
+        return TxOutcome::Aborted;
+    }
+    decode(code)
 }
 
 #[inline]
@@ -2813,11 +2826,48 @@ mod tests {
         (0..upto).map(|id| log.outcome(id)).collect()
     }
 
+    /// What `plain`, a log that settles nothing, says of `id`, as one settled
+    /// below `below` says it: a crashed transaction there is over.
+    fn as_settled(plain: &StatusLog, id: TxId, below: TxId) -> TxOutcome {
+        match plain.outcome(id) {
+            TxOutcome::InProgress if id > FROZEN_TX && id < below => TxOutcome::Aborted,
+            outcome => outcome,
+        }
+    }
+
+    fn answers_settled(plain: &StatusLog, upto: TxId, below: TxId) -> Vec<TxOutcome> {
+        (0..upto).map(|id| as_settled(plain, id, below)).collect()
+    }
+
+    /// A server stopped hard while a transaction was open and more than a
+    /// block of ids had passed it: the transaction is over, also for a
+    /// sidecar an older version wrote.
+    #[test]
+    fn a_transaction_cut_off_by_a_crash_is_over_once_settled() {
+        use crate::core::mvcc::transaction::TransactionManager;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tx.status");
+        let m = TransactionManager::new(StatusLog::open_with(&path, true).unwrap());
+        let cut_off = m.begin();
+        for _ in 0..BLOCK_IDS + 10 {
+            let tx = m.begin();
+            m.commit(tx);
+        }
+        m.flush().unwrap();
+        drop(m);
+        for _ in 0..2 {
+            let m = TransactionManager::new(StatusLog::open_with(&path, true).unwrap());
+            assert_eq!(m.outcome(cut_off), TxOutcome::Aborted);
+            assert!(!m.unfinished(cut_off));
+        }
+    }
+
     fn first_difference(a: &[TxOutcome], b: &[TxOutcome]) -> Option<(usize, TxOutcome, TxOutcome)> {
         a.iter().zip(b.iter()).enumerate().find(|(_, (x, y))| x != y).map(|(i, (x, y))| (i, *x, *y))
     }
 
-    /// Settling changes where an answer comes from and never the answer:
+    /// Settling changes where an answer comes from and never the answer (but
+    /// `as_settled`):
     /// across random histories, runs that crash with ids in progress, and
     /// settle-on and settle-off opens interleaved on one file, every outcome
     /// and every resumed id counter agrees with the plain bitmap.
@@ -2840,7 +2890,7 @@ mod tests {
                 }
                 let upto = next_id + 64;
                 assert_eq!(
-                    first_difference(&answers(&log, upto), &answers(&plain, upto)),
+                    first_difference(&answers(&log, upto), &answers_settled(&plain, upto, log.settled_below())),
                     None,
                     "round {} run {} settle {} below {}",
                     round,
@@ -2863,7 +2913,7 @@ mod tests {
                     // Up to what was recorded: past it the live map has grown
                     // in whole chunks and the file has not, which is not
                     // settling's doing.
-                    first_difference(&answers(&log, next_id), &answers(&plain, next_id)),
+                    first_difference(&answers(&log, next_id), &answers_settled(&plain, next_id, log.settled_below())),
                     None,
                     "after run {} (settle {}, below {})",
                     run,
@@ -2928,13 +2978,13 @@ mod tests {
         let path = dir.path().join("tx.status");
         let mut rng = 7u64;
         let end = random_run(&StatusLog::open_with(&path, false).unwrap(), 2, 9_000, &mut rng, true);
-        let expected = answers(&StatusLog::open_with(&path, false).unwrap(), end + 8);
+        let plain = StatusLog::open_with(&path, false).unwrap();
 
         // A stray temporary from a conversion that died before its rename.
         std::fs::write(sidecar_path(&path).with_extension("settled.tmp"), b"RDBSETL1garbage").unwrap();
         let log = StatusLog::open_with(&path, true).unwrap();
         assert!(log.settled_below() > 0);
-        assert_eq!(answers(&log, end + 8), expected);
+        assert_eq!(answers(&log, end + 8), answers_settled(&plain, end + 8, log.settled_below()));
         drop(log);
 
         // A sidecar torn mid-write, and one with a flipped byte.
@@ -2949,7 +2999,7 @@ mod tests {
             let mut f = File::open(&path).unwrap();
             assert!(read_sidecar(&path, &mut f).is_none());
             let log = StatusLog::open_with(&path, true).unwrap();
-            assert_eq!(answers(&log, end + 8), expected);
+            assert_eq!(answers(&log, end + 8), answers_settled(&plain, end + 8, log.settled_below()));
         }
 
         // A sidecar beside a different status file — restored, replaced — is
@@ -2981,7 +3031,7 @@ mod tests {
         let path = dir.path().join("tx.status");
         let mut rng = 11u64;
         let end = random_run(&StatusLog::open_with(&path, false).unwrap(), 2, 9_000, &mut rng, false);
-        let expected = answers(&StatusLog::open_with(&path, false).unwrap(), end + 8);
+        let plain = StatusLog::open_with(&path, false).unwrap();
         let settled = StatusLog::open_with(&path, true).unwrap();
         let below = settled.settled_below();
         assert!(below > 400);
@@ -3000,7 +3050,7 @@ mod tests {
 
         let log = StatusLog::open_with(&path, true).unwrap();
         assert_eq!(log.settled_below(), below);
-        assert_eq!(answers(&log, end + 8), expected);
+        assert_eq!(answers(&log, end + 8), answers_settled(&plain, end + 8, log.settled_below()));
     }
 
     /// The format a future build may rewrite the file in is refused, with or
@@ -3384,7 +3434,7 @@ mod tests {
                     .map(|_| xorshift(&mut rng) % (next + 64))
                     .chain(on.settled_below().saturating_sub(4)..on.settled_below() + 4);
                 for id in probe {
-                    assert_eq!(on.outcome(id), off.outcome(id), "round {} step {} id {}", round, step, id);
+                    assert_eq!(on.outcome(id), as_settled(&off, id, on.settled_below()), "round {} step {} id {}", round, step, id);
                 }
                 // Now and then, a crash: whatever was not flushed is gone, open
                 // transactions with it, and both reopen from their files.
@@ -3397,7 +3447,7 @@ mod tests {
                     next = on.highest_recorded().max(1) + 1;
                     open.clear();
                     for id in 0..next + 64 {
-                        assert_eq!(on.outcome(id), off.outcome(id), "after a crash, id {}", id);
+                        assert_eq!(on.outcome(id), as_settled(&off, id, on.settled_below()), "after a crash, id {}", id);
                     }
                 }
             }
