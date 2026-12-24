@@ -1189,8 +1189,10 @@ What is refused with 0A000:
 - an `UPDATE` of several rows by an embedded program that runs without a
   session. Name one row by its key, or use a connection.
 
-A function is called even where PostgreSQL would not come to it, as in the
-second half of `a IS NULL OR f(a) > 0`: one that fails there fails the write.
+A function that `AND`, `OR`, `CASE` or `COALESCE` passes over, as in the second
+half of `a IS NULL OR f(a) > 0`, is not called for a row being written. Where
+an `ALTER TABLE` asks for the rows that are there, it may be called; an error
+it raises counts only where a row comes to it.
 
 #### Regular expressions in a CHECK
 

@@ -28239,9 +28239,11 @@ async fn rows_keep_check(
         return Ok(());
     }
     let what = format!("check constraint \"{name}\"");
-    let (text, _asked) = asked::for_rows(database, table_name, &what, asks, false, tx).await?.unwrap_or_else(|| (expression.to_string(), Vec::new()));
+    let (text, given) = asked::for_rows(database, table_name, &what, asks, false, tx).await?.unwrap_or_else(|| (expression.to_string(), Vec::new()));
     let text = asked::in_this_session(database, &what, text, tx)?;
-    existing_rows_keep_check(database, table_name, schema, name, &text, tx).await
+    let kept = existing_rows_keep_check(database, table_name, schema, name, &text, tx).await;
+    // What its function raised for a row is said as the function said it.
+    kept.map_err(|e| given.iter().find_map(|kept| kept.raised(&e)).unwrap_or(e))
 }
 
 /// Tests the rows stored in `table_name` against a check, for `ADD CHECK`

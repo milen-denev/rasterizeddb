@@ -12,7 +12,14 @@ use std::sync::LazyLock;
 
 type Answers = HashMap<String, Option<String>>;
 
-static KEPT: LazyLock<dashmap::DashMap<String, Answers>> = LazyLock::new(dashmap::DashMap::new);
+/// What a call gave for each set of arguments, and the error it raised for
+/// others: one for whoever asks for it, and none where nobody does.
+struct Given {
+    answers: Answers,
+    errors: HashMap<String, String>,
+}
+
+static KEPT: LazyLock<dashmap::DashMap<String, Given>> = LazyLock::new(dashmap::DashMap::new);
 
 /// The answers of one call, forgotten when this is dropped.
 pub(crate) struct Kept {
@@ -23,11 +30,21 @@ pub(crate) struct Kept {
 
 impl Kept {
     pub(crate) fn new(answers: Answers) -> Self {
+        Self::with_errors(answers, HashMap::new())
+    }
+
+    /// [`Kept::new`], with the error the call raised for each other set.
+    pub(crate) fn with_errors(answers: Answers, errors: HashMap<String, String>) -> Self {
         let mut bytes = [0u8; 16];
         crate::auth::fill_random(&mut bytes);
         let key: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        KEPT.insert(key.clone(), answers);
+        KEPT.insert(key.clone(), Given { answers, errors });
         Kept { key }
+    }
+
+    /// The error of the call that `message`, a statement's, speaks of.
+    pub(crate) fn raised(&self, message: &str) -> Option<String> {
+        KEPT.get(&self.key)?.errors.values().find(|e| message.contains(e.as_str())).cloned()
     }
 }
 
@@ -67,15 +84,45 @@ pub(super) fn asking_for_none(sql: &str) -> std::borrow::Cow<'_, str> {
     text
 }
 
+/// The key of a call that was not run yet ([`not_run`]). No kept one has it.
+const NOT_RUN: &str = "unasked";
+
+thread_local! {
+    /// The first call an evaluation came to that was not run.
+    static CAME_TO: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// What stands for the call `at` of an expression while it is not run.
+pub(super) fn not_run(at: usize) -> String {
+    format!("{CALL}'{NOT_RUN}', {at})")
+}
+
+/// `evaluate`, and the first call it came to that was not run: what it gives
+/// then says nothing.
+pub(super) fn coming_to<R>(evaluate: impl FnOnce() -> R) -> (R, Option<usize>) {
+    CAME_TO.with(|c| c.set(None));
+    let given = evaluate();
+    (given, CAME_TO.with(|c| c.take()))
+}
+
 /// `__rdb_kept_rows('<key>', a, …)`.
 pub(super) fn find(args: &[Value]) -> Result<Value, String> {
     let texts: Vec<Option<String>> =
         args.iter().map(|v| if v.is_null() { None } else { Some(super::pg_functions::text_of(v)) }).collect();
     let Some((Some(key), given)) = texts.split_first() else { return Ok(Value::Null) };
-    let Some(answers) = KEPT.get(key.as_str()) else {
+    if key == NOT_RUN {
+        let at = given.first().and_then(|at| at.as_deref()?.parse().ok());
+        CAME_TO.with(|c| c.set(c.get().or(at)));
+        return Err("55000: this function was not run".to_string());
+    }
+    let Some(kept) = KEPT.get(key.as_str()) else {
         return Err("55000: the rows of this function are no longer kept".to_string());
     };
-    match answers.get(&arguments(given.iter().map(Option::as_deref))) {
+    let arguments = arguments(given.iter().map(Option::as_deref));
+    if let Some(error) = kept.errors.get(&arguments) {
+        return Err(error.clone());
+    }
+    match kept.answers.get(&arguments) {
         Some(Some(text)) => Ok(Value::Data { bytes: text.clone().into_bytes(), db_type: crate::core::db_type::DbType::STRING }),
         Some(None) => Ok(Value::Null),
         // The function was run for the rows there were when it was asked.
@@ -101,6 +148,32 @@ mod tests {
         assert!(find(&[key.clone(), text("2"), Value::Null]).unwrap_err().starts_with("40001: "));
         drop(kept);
         assert!(find(&[key, text("1"), Value::Null]).unwrap_err().starts_with("55000: "));
+    }
+
+    #[test]
+    fn an_error_is_for_who_asks() {
+        let text = |s: &str| Value::Data { bytes: s.as_bytes().to_vec(), db_type: DbType::STRING };
+        let of = |n: &str| arguments([Some(n)].into_iter());
+        let kept = Kept::with_errors(HashMap::from([(of("1"), None)]), HashMap::from([(of("0"), "P0001: boom".to_string())]));
+        assert!(matches!(find(&[text(&kept.key), text("1")]), Ok(Value::Null)));
+        assert_eq!(find(&[text(&kept.key), text("0")]).unwrap_err(), "P0001: boom");
+        assert_eq!(kept.raised("could not check: P0001: boom").as_deref(), Some("P0001: boom"));
+        assert_eq!(kept.raised("division by zero"), None);
+    }
+
+    #[test]
+    fn an_evaluation_says_which_call_it_came_to() {
+        let came = |sql: &str| {
+            coming_to(|| {
+                let expr = crate::core::rql::expr::parse(sql, &[]).unwrap();
+                crate::core::rql::expr::eval_output(&expr, &crate::core::row::row::Row::default(), &[]).is_ok()
+            })
+        };
+        let call = |at| format!("CAST({} AS integer) > 1", not_run(at));
+        assert_eq!(came(&format!("(1 = 1 OR {})", call(0))), (true, None));
+        assert_eq!(came(&format!("(1 = 2 AND {})", call(0))), (true, None));
+        assert_eq!(came(&format!("(1 = 2 OR {} OR {})", call(3), call(4))), (false, Some(3)));
+        assert_eq!(came(&format!("(CASE WHEN 1 = 2 THEN {} ELSE {} END)", call(0), call(1))), (false, Some(1)));
     }
 
     #[test]
