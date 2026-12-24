@@ -574,3 +574,28 @@ async fn a_row_assignment_runs_its_query_once() {
         assert_eq!(cells(&db, &mut s, sql).await, ["t"], "{sql}");
     }
 }
+
+/// Under a row trigger, a row of a table without a key is told from one with
+/// equal values written otherwise.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_without_a_key_is_told_by_how_its_values_are_written() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE FUNCTION pass() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; RETURN NEW; END $$",
+        "CREATE TABLE a (id INT, n NUMERIC, f FLOAT8, r REAL, s NUMERIC(10,3), t TEXT COLLATE rdb_ci, x INT)",
+        "CREATE TRIGGER g BEFORE UPDATE OR DELETE ON a FOR EACH ROW EXECUTE FUNCTION pass()",
+        "INSERT INTO a VALUES (1, 1.0, 1, 1, 1, 'x', 0), (1, 1.00, 1, 1, 1, 'x', 0), (2, 2, 0, 1, 1, 'x', 0), (2, 2, '-0', 1, 1, 'x', 0), \
+         (3, 3, 1, 0, 1, 'x', 0), (3, 3, 1, '-0', 1, 'x', 0), (4, 4, 1, 1, 1, 'x', 0), (4, 4, 1, 1, 1, 'X', 0), \
+         (5, 5, 1, 1, 1.5, 'x', 0), (5, 5, 1, 1, 1.5, 'x', 0)",
+        "UPDATE a SET x = id",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(cells(&db, &mut s, "SELECT count(*) FROM a WHERE x = id").await, ["10"]);
+    ok(&db, &mut s, r#"DELETE FROM a WHERE n::text = '1.0' OR f::text = '-0' OR r::text = '-0' OR t COLLATE "C" = 'X'"#).await;
+    assert_eq!(
+        cells(&db, &mut s, "SELECT * FROM a ORDER BY id").await,
+        ["1,1.00,1,1,1.000,x,1", "2,2,0,1,1.000,x,2", "3,3,1,0,1.000,x,3", "4,4,1,1,1.000,x,4", "5,5,1,1,1.500,x,5", "5,5,1,1,1.500,x,5"]
+    );
+}

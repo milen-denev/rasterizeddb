@@ -4424,7 +4424,9 @@ fn compared(f: &crate::core::row::schema::SchemaField, value: &Option<String>) -
 /// `column = value AND …` over every column of the row `old`: what names a
 /// row, and stands in for the lock on it, where no key does. A document or an
 /// array, which `=` compares otherwise or not at all, is compared as text; so
-/// is a column of a collation that takes other spellings for equal. `stored`
+/// is a number that has equals written otherwise (`1.0` and `1.00`, `0` and
+/// `-0`): taken for this row, they were a second one. A column of a collation
+/// that takes other spellings for equal is compared by its bytes. `stored`
 /// are the table's fields, those that say its collations among them.
 fn row_match(
     stored: &[crate::core::row::schema::SchemaField],
@@ -4436,9 +4438,20 @@ fn row_match(
         .filter_map(|(c, was)| {
             let f = field(fields, c)?;
             let column = format!("{qualifier}{}", quote_ident(c));
+            let text = was.as_deref().unwrap_or_default();
+            // A declared scale writes every number alike.
+            let written_otherwise = match f.db_type {
+                crate::core::db_type::DbType::DECIMAL => f.scale.is_none(),
+                crate::core::db_type::DbType::F32 | crate::core::db_type::DbType::F64 => matches!(text, "0" | "-0"),
+                _ => false,
+            };
+            let spelling = written_otherwise.then(|| format!(" AND CAST({column} AS text) = {}", literal(was, None)));
             let was = compared(f, was);
             Some(match (&was, cast_of(f)) {
                 (None, _) => format!("{column} IS NULL"),
+                (Some(_), Some("text")) if !crate::core::rql::collation::of(&f.name, stored).is_binary() => {
+                    format!("{column} COLLATE \"C\" = {}", literal(&was, None))
+                }
                 // As an address: its cast to text shows a host's netmask,
                 // which the value as printed does not.
                 (Some(_), _) if matches!(f.db_type, crate::core::db_type::DbType::INET) => {
@@ -4447,7 +4460,7 @@ fn row_match(
                 (Some(_), Some(cast))
                     if cast != "json" && cast != "jsonb" && crate::core::rql::collation::of(&f.name, stored).is_binary() =>
                 {
-                    format!("{column} = {}", literal(&was, Some(cast)))
+                    format!("{column} = {}{}", literal(&was, Some(cast)), spelling.unwrap_or_default())
                 }
                 (Some(_), _) => format!("CAST({column} AS text) = {}", literal(&was, None)),
             })
