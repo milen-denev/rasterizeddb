@@ -160,11 +160,28 @@ fn answerable(database: &Database, expression: &str) -> Result<(), String> {
 /// What one statement has worked out so far.
 #[derive(Default)]
 pub(crate) struct Kept {
-    /// The columns whose default is one value for the whole statement, and
-    /// that value.
-    values: Vec<(String, String)>,
-    /// The columns whose default the role was found to be allowed.
-    allowed: Vec<String>,
+    /// The other tables the statement writes: a partitioned table and its
+    /// partitions, each of which may be written by a statement of its own.
+    tables: Vec<String>,
+    /// The columns whose default is one value for the whole statement, that
+    /// default ([`text_of`]: a partition may have one of its own) and the
+    /// value.
+    values: Vec<(String, String, String)>,
+    /// The columns whose default the role was found to be allowed, and that
+    /// default.
+    allowed: Vec<(String, String)>,
+}
+
+impl Kept {
+    /// For a statement that writes all of `tables`.
+    pub(crate) fn of(tables: Vec<String>) -> Self {
+        Kept { tables, ..Default::default() }
+    }
+}
+
+/// A default as its client wrote it.
+fn text_of(default: &ColumnDefault) -> &str {
+    default.written.as_deref().unwrap_or(&default.expression)
 }
 
 /// The value of `default`, which [`reads`] a table, for `field` of the table
@@ -181,16 +198,17 @@ pub(crate) fn value<'a>(
     tx: TxId,
 ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
     Box::pin(async move {
-        if let Some((_, literal)) = kept.values.iter().find(|(column, _)| *column == default.column) {
+        let text = text_of(default);
+        if let Some((_, _, literal)) = kept.values.iter().find(|(column, of, _)| *column == default.column && of == text) {
             return Ok(literal.clone());
         }
-        if !kept.allowed.contains(&default.column) {
+        if !kept.allowed.iter().any(|(column, of)| *column == default.column && of == text) {
             allowed(database, default, tx).await?;
-            kept.allowed.push(default.column.clone());
+            kept.allowed.push((default.column.clone(), text.to_string()));
         }
-        let (literal, same) = compute(database, target, default, field, tx).await?;
+        let (literal, same) = compute(database, target, &kept.tables, default, field, tx).await?;
         if same {
-            kept.values.push((default.column.clone(), literal.clone()));
+            kept.values.push((default.column.clone(), text.to_string(), literal.clone()));
         }
         Ok(literal)
     })
@@ -201,6 +219,7 @@ pub(crate) fn value<'a>(
 async fn compute(
     database: &Arc<Database>,
     target: &str,
+    beside: &[String],
     default: &ColumnDefault,
     field: &SchemaField,
     tx: TxId,
@@ -211,7 +230,7 @@ async fn compute(
         let expression = default.current(database.id)?;
         let query = with_views(database, format!("SELECT ({})", expression.trim()), tx).await?;
         answerable(database, query.strip_prefix("SELECT ").unwrap_or(&query))?;
-        let same = same_for_every_row(database, target, default, &query);
+        let same = same_for_every_row(database, target, beside, default, &query);
         let constant = super::executor::substitute_in_subqueries(&query, database, tx)
             .await
             .map_err(|e| e.strip_prefix("subquery failed: ").map(str::to_string).unwrap_or(e))?;
@@ -236,8 +255,8 @@ async fn with_views(database: &Arc<Database>, query: String, tx: TxId) -> Result
 }
 
 /// Whether `default`, whose queries are `query`, has one value for every row
-/// a statement writes to `target`.
-fn same_for_every_row(database: &Database, target: &str, default: &ColumnDefault, query: &str) -> bool {
+/// a statement writes to `target` and to the tables `beside` it.
+fn same_for_every_row(database: &Database, target: &str, beside: &[String], default: &ColumnDefault, query: &str) -> bool {
     use crate::core::sql_scan::contains_ignore_ascii_case;
     let draws = super::replicated_values::calls_volatile(query)
         || query.contains(crate::core::js::CALL_FUNCTION)
@@ -247,9 +266,9 @@ fn same_for_every_row(database: &Database, target: &str, default: &ColumnDefault
     if draws {
         return false;
     }
-    let written = default.written.as_deref().unwrap_or(&default.expression);
-    !super::stored_calls::calls_volatile(database.id, written)
-        || !super::lock_set::relation_references(query).iter().any(|r| r.name.eq_ignore_ascii_case(target))
+    let is_written = |name: &str| name.eq_ignore_ascii_case(target) || beside.iter().any(|t| t.eq_ignore_ascii_case(name));
+    !super::stored_calls::calls_volatile(database.id, text_of(default))
+        || !super::lock_set::relation_references(query).iter().any(|r| is_written(&r.name))
 }
 
 /// A default's value as any statement may write it.
@@ -476,7 +495,7 @@ pub(crate) fn for_update<'a>(
                 continue;
             }
             allowed(database, default, tx).await?;
-            let (literal, same) = compute(database, &schema.name, default, field, tx).await?;
+            let (literal, same) = compute(database, &schema.name, &[], default, field, tx).await?;
             if !same && !super::executor::writes_at_most_one_row(database, sql) {
                 return Err(format!(
                     "0A000: SET {} = DEFAULT over more than one row is not supported: its function may give each row \
@@ -514,7 +533,7 @@ pub(crate) fn for_existing_rows<'a>(
         allowed(database, default, tx).await?;
         // The table is no target: no row of it is written before the last has
         // its value, so a function that reads it finds the same for each.
-        let (literal, same) = compute(database, "", default, field, tx).await?;
+        let (literal, same) = compute(database, "", &[], default, field, tx).await?;
         if !same {
             return Err(format!(
                 "0A000: adding column \"{}\" to a table with rows is not supported: the function of its DEFAULT may give \

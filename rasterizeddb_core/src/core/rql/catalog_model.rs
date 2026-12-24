@@ -1351,7 +1351,7 @@ pub(crate) fn column_types(database: &Database, name: &str) -> Option<Vec<(Strin
 }
 
 /// [`column_types`] with each type's modifier.
-pub(crate) fn typed_columns(database: &Database, name: &str) -> Option<Vec<(String, i32, i32)>> {
+pub(crate) fn columns_with_modifiers(database: &Database, name: &str) -> Option<Vec<(String, i32, i32)>> {
     let relation = database.relation(name)?;
     let schema = relation.schema();
     Some(origin_columns(&schema).into_iter().map(|c| (c.name, c.type_oid as i32, c.typmod as i32)).collect())

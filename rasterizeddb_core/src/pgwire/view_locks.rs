@@ -693,7 +693,7 @@ where
     };
     if state.role_rights()
         && !state.principal.may_administer()
-        && let Some((code, message)) = Box::pin(privilege_statements::lock_refusal(database, state, &locked_names(&plain, wanted.as_deref()))).await
+        && let Some((code, message)) = Box::pin(privilege_statements::row_lock_refusal(database, state, &locked_names(&plain, wanted.as_deref()))).await
     {
         return fail_statement(state, stream, code, &message).await;
     }

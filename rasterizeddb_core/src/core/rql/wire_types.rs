@@ -544,7 +544,7 @@ fn relation(database: &Database, name: &str) -> Option<Columns> {
     if let Some(columns) = catalogue::of_session(name) {
         return Some(columns.into_iter().map(|(column, ty)| (column.to_string(), ty.and_then(|(oid, typmod)| typed(oid, typmod)))).collect());
     }
-    let columns = catalog_model::typed_columns(database, name)?;
+    let columns = catalog_model::columns_with_modifiers(database, name)?;
     Some(columns.into_iter().map(|(column, oid, typmod)| (column, typed(oid, typmod))).collect())
 }
 
