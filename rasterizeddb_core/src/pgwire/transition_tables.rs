@@ -253,9 +253,9 @@ impl<'a> Naming<'a> {
         if given.is_empty() && !state.temp_tables.iter().any(own) {
             return Naming { state, hidden: Vec::new(), changed: false };
         }
-        // A name of these goes before a temporary table's.
-        let (hidden, kept): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut state.temp_tables).into_iter().partition(|t| own(t) || given.iter().any(|g| g.name == t.name));
+        // A name of these goes before a temporary table's, which a function
+        // the body calls still reads by it: the first of a name is meant.
+        let (hidden, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut state.temp_tables).into_iter().partition(own);
         state.temp_tables = given;
         state.temp_tables.extend(kept);
         Naming { state, hidden, changed: true }
@@ -266,8 +266,8 @@ impl Drop for Naming<'_> {
     fn drop(&mut self) {
         if self.changed {
             // (A temporary table the body made is the session's from now on.)
-            self.state.temp_tables.retain(|t| t.on_commit != OnCommit::Transition);
-            self.state.temp_tables.append(&mut self.hidden);
+            let kept = std::mem::replace(&mut self.state.temp_tables, std::mem::take(&mut self.hidden));
+            self.state.temp_tables.extend(kept.into_iter().filter(|t| t.on_commit != OnCommit::Transition));
         }
     }
 }
@@ -311,14 +311,14 @@ mod tests {
         s.state.temp_tables = vec![table("n", "own", OnCommit::PreserveRows), table("m", "other", OnCommit::PreserveRows)];
         {
             let outer = Naming::of(&mut s.state, vec![table("n", "rows", OnCommit::Transition)]);
-            assert_eq!(names(outer.state), ["rows", "other"]);
+            assert_eq!(names(outer.state), ["rows", "own", "other"]);
             {
                 let inner = Naming::of(&mut *outer.state, Vec::new());
-                assert_eq!(names(inner.state), ["other"]);
+                assert_eq!(names(inner.state), ["own", "other"]);
                 inner.state.temp_tables.push(table("made", "made", OnCommit::PreserveRows));
             }
-            assert_eq!(names(outer.state), ["other", "made", "rows"]);
+            assert_eq!(names(outer.state), ["rows", "own", "other", "made"]);
         }
-        assert_eq!(names(&s.state), ["other", "made", "own"]);
+        assert_eq!(names(&s.state), ["own", "other", "made"]);
     }
 }

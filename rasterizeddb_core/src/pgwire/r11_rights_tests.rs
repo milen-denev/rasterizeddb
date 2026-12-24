@@ -428,3 +428,70 @@ async fn a_refusal_names_the_restrictive_policy() {
         assert_eq!(told(&db, &mut s, sql, "CM").await, format!("42501|{says}"), "{sql}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_default_of_an_enum_column_is_a_label() {
+    let (db, mut s) = with_roles().await;
+    all(
+        &db,
+        &mut s,
+        &["CREATE TYPE ymood AS ENUM ('a', 'b')", "CREATE TABLE ye (id INT, m ymood)", "CREATE VIEW yev AS SELECT * FROM ye"],
+    )
+    .await;
+    for sql in [
+        "ALTER VIEW yev ALTER m SET DEFAULT 'zz'",
+        "ALTER VIEW yev ALTER m SET DEFAULT ('zz')",
+        "ALTER TABLE ye ALTER m SET DEFAULT 'zz'",
+        "CREATE TABLE ye2 (id INT, m ymood DEFAULT 'zz')",
+        "SELECT ('zz')::ymood",
+    ] {
+        assert_eq!(told(&db, &mut s, sql, "CM").await, "22P02|invalid input value for enum ymood: \"zz\"", "{sql}");
+    }
+    all(&db, &mut s, &["ALTER VIEW yev ALTER m SET DEFAULT 'b'", "ALTER TABLE ye ALTER m SET DEFAULT 'a'", "INSERT INTO yev (id) VALUES (1)"]).await;
+    let rows = super::feature_round_tests::q(&db, &mut s, "SELECT m FROM ye").await.unwrap();
+    assert_eq!(rows, [[Some("b".to_string())]]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_called_function_reads_the_temporary_table_a_trigger_hides() {
+    let (db, mut s) = with_roles().await;
+    all(
+        &db,
+        &mut s,
+        &[
+            "CREATE TEMP TABLE ynr (x TEXT)",
+            "INSERT INTO ynr VALUES ('temp')",
+            "CREATE TABLE ytr (id INT)",
+            "CREATE TABLE yout (inner_n BIGINT, sql_n BIGINT, own_n BIGINT)",
+            "CREATE FUNCTION yp() RETURNS bigint LANGUAGE plpgsql AS $$ DECLARE c bigint; BEGIN SELECT count(*) INTO c FROM ynr; RETURN c; END $$",
+            "CREATE FUNCTION yq() RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) FROM ynr $$",
+            "CREATE FUNCTION ytf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             INSERT INTO yout VALUES (yp(), yq(), (SELECT count(*) FROM ynr)); RETURN NULL; END $$",
+            "CREATE TRIGGER s AFTER INSERT ON ytr REFERENCING NEW TABLE AS ynr FOR EACH STATEMENT EXECUTE FUNCTION ytf()",
+            "INSERT INTO ytr VALUES (1), (2), (3)",
+        ],
+    )
+    .await;
+    let rows = super::feature_round_tests::q(&db, &mut s, "SELECT * FROM yout").await.unwrap();
+    assert_eq!(rows, [["1", "1", "3"].map(|v| Some(v.to_string()))]);
+    let rows = super::feature_round_tests::q(&db, &mut s, "SELECT x FROM ynr").await.unwrap();
+    assert_eq!(rows, [[Some("temp".to_string())]], "the session's own again");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_field_of_a_row_a_with_item_returns() {
+    let (db, mut s) = with_roles().await;
+    all(&db, &mut s, &["CREATE TABLE yw (a INT, b TEXT)", "INSERT INTO yw VALUES (1, 'x y')"]).await;
+    let some = |row: &[&str]| vec![row.iter().map(|v| Some(v.to_string())).collect::<Vec<_>>()];
+    for (sql, row) in [
+        ("WITH w AS (UPDATE yw SET a = 7 RETURNING yw) SELECT (yw).a, (yw).* FROM w", &["7", "7", "x y"][..]),
+        ("WITH w AS (UPDATE yw SET a = 8 RETURNING yw AS r) SELECT (w.r).a, (w.r).b || '!' FROM w WHERE (r).a > 1", &["8", "x y!"]),
+        ("WITH w AS (UPDATE yw SET a = 9 RETURNING old, new) SELECT (old).a, (new).a + 1 FROM w", &["8", "10"]),
+        ("WITH w AS (SELECT yw AS r FROM yw) SELECT (r).b FROM w", &["x y"]),
+        ("SELECT (r).a FROM (SELECT yw AS r FROM yw) q", &["9"]),
+    ] {
+        assert_eq!(super::feature_round_tests::q(&db, &mut s, sql).await.unwrap(), some(row), "{sql}");
+    }
+    let sql = "WITH w AS (DELETE FROM yw RETURNING yw AS r) SELECT (r).zz FROM w";
+    assert_eq!(told(&db, &mut s, sql, "CM").await, "42703|column \"zz\" not found in data type yw");
+}
