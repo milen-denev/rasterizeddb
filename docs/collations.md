@@ -66,7 +66,8 @@ dropped. Nor of an index or a view that writes `COLLATE name` itself.
   collation, then by the value, so values that compare equal still come
   back in one order;
 - `ALTER TABLE … ADD COLUMN c text COLLATE …` (the rows already there get
-  their keys) and `ALTER COLUMN c TYPE` to another text type.
+  their keys) and `ALTER COLUMN c TYPE` to another text type;
+- `CREATE TABLE … (LIKE t)`, since 1.2.10.
 
 The order is by code point of the folded text (lowercased, canonically
 decomposed, accents removed for `rdb_ci_ai`), the engine's `C` order of it,
@@ -94,7 +95,8 @@ a concatenation (`name || '!' = 'BOB!'`) and `COALESCE`, `NULLIF`,
 `left`, `right` and `replace` over it (`upper(name) = 'bob'`,
 `COALESCE(name, '') LIKE '%OB'`). So do a comparison in a select list, a
 `CASE`, a `SET`, a `FILTER`, `NULLIF`, `GREATEST` and `LEAST`, and `= ANY`
-or `<> ALL` over an array (the array's elements are keyed too); an explicit
+or `<> ALL` over an array (the array's elements are keyed too), and since 1.2.10 a
+`GROUP BY`, a `DISTINCT` and a `count(DISTINCT …)` of such text; an explicit
 `COLLATE "C"` compares by the bytes.
 
 `strpos`, `position`, `replace`, `split_part` and `string_to_array` find
