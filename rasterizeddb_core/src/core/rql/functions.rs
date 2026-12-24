@@ -1337,7 +1337,13 @@ pub async fn plpgsql_calls_to_run(
     let mut out = Vec::new();
     let mut from_items: Option<Vec<crate::core::rql::lock_set::RelationRef>> = None;
     let mut acl: Option<std::sync::Arc<Vec<crate::core::rql::privileges::AclRow>>> = None;
+    let alters = crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(sql).trim_start(), "ALTER");
     for call in outermost {
+        // A `DEFAULT` or a `CHECK` beside a `USING` is evaluated again for
+        // each row: its call stays.
+        if alters && !in_a_using(sql, call.span.start) {
+            continue;
+        }
         let routines = load(database, Some(&call.name), tx).await.map_err(|e| ("XX000", e))?;
         let Some(mut routine) = routines
             .iter()
@@ -1351,7 +1357,7 @@ pub async fn plpgsql_calls_to_run(
         // Put into the statement, it was held to the caller's.
         // One in an `ALTER … USING` too, whoever's it is, that is the same for
         // every row: the scan that works the values out asks no policy.
-        let kept = routine.volatility != 'v' && in_a_using(sql, call.span.start);
+        let kept = alters && routine.volatility != 'v';
         if (role.is_some() || kept)
             && call.args.iter().all(|a| is_constant(a))
             && let Some(body) = one_query_body(database, &routine)

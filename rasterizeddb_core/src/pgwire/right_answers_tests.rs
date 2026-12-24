@@ -1328,6 +1328,13 @@ async fn a_value_a_table_keeps_is_worked_out_with_the_rights_of_who_reads() {
             (MGR, format!("SELECT * FROM {table}").as_str(), "1|10"),
             (None, format!("ALTER TABLE {table} ALTER COLUMN j TYPE integer USING steps(3) + j").as_str(), ""),
             (MGR, format!("SELECT * FROM {table}").as_str(), "1|16"),
+            // Not worked out once: a DEFAULT is asked for each row.
+            (
+                None,
+                format!("ALTER TABLE {table} ALTER COLUMN j TYPE bigint USING j + 1, ALTER COLUMN id SET DEFAULT steps(4)").as_str(),
+                "0A000",
+            ),
+            (MGR, format!("SELECT * FROM {table}").as_str(), "1|16"),
         ])
         .await;
     }
