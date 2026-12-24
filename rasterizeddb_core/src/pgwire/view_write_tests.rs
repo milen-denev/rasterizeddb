@@ -1518,6 +1518,30 @@ async fn a_view_is_not_written_where_a_cursor_is() {
     }
 }
 
+/// The view has a default of its own for what the query does not give.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_with_two_columns_of_one_name_fills_a_view() {
+    check(
+        &[
+            "CREATE TABLE s (id INT, w INT)",
+            "INSERT INTO s VALUES (1, 10), (2, 20)",
+            "CREATE TABLE t (id INT, a INT, b TEXT, c TEXT DEFAULT 'tc')",
+            "CREATE VIEW v AS SELECT id AS k, a AS x, b, c FROM t",
+            "ALTER VIEW v ALTER b SET DEFAULT 'vb'",
+        ],
+        &[
+            ("", "INSERT INTO v (k, x) SELECT id, id FROM s RETURNING *", "1|1|vb|tc; 2|2|vb|tc; INSERT 0 2"),
+            ("", "INSERT INTO v SELECT count(*), count(*) FROM s", "INSERT 0 1"),
+            ("", "INSERT INTO v (k, x) SELECT w, w FROM s ORDER BY id DESC LIMIT 1", "INSERT 0 1"),
+            ("", "INSERT INTO v (x, k, c) SELECT i.id, j.id, 'z' FROM s i JOIN s j ON i.id < j.id", "INSERT 0 1"),
+            ("", "INSERT INTO v (k, x) SELECT id, id, id FROM s", "42601 INSERT has more expressions than target columns"),
+            ("", "INSERT INTO v (k) SELECT id, id FROM s", "42601 INSERT has more expressions than target columns"),
+            ("", "SELECT * FROM t ORDER BY id, a, b, c", "1|1|vb|tc; 2|1|vb|z; 2|2|vb|tc; 2|2|vb|tc; 20|20|vb|tc; SELECT 5"),
+        ],
+    )
+    .await;
+}
+
 /// What PostgreSQL does and this engine refuses, each leaving its rows as
 /// they were.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

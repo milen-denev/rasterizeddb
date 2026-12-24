@@ -1192,7 +1192,16 @@ impl Write<'_, '_> {
                 self.edits.push((r.t[k].start, r.t[k + 1].end, format!("VALUES ({values})")));
             } else if rows.is_empty() {
                 self.edits.push((r.t[k].start, r.t[k].start, format!("SELECT view_source.*, {values} FROM (")));
-                self.edits.push((r.t[end - 1].end, r.t[end - 1].end, ") AS view_source".to_string()));
+                // Two columns of one name (`SELECT id, id`) get names that tell
+                // them apart.
+                let given = r.query_columns(k, end).unwrap_or_default();
+                let mut seen = std::collections::HashSet::new();
+                let named = if given.iter().all(|c| seen.insert(c.name.as_str())) {
+                    String::new()
+                } else {
+                    format!("({})", (1..=given.len()).map(|n| format!("view_column{n}")).collect::<Vec<_>>().join(", "))
+                };
+                self.edits.push((r.t[end - 1].end, r.t[end - 1].end, format!(") AS view_source{named}")));
             } else {
                 for &(_, h) in &rows {
                     self.edits.push((r.t[h - 1].start, r.t[h - 1].start, format!(", {values}")));
@@ -1386,6 +1395,10 @@ mod tests {
         assert_eq!(
             of("INSERT INTO v (id) SELECT q FROM s"),
             "INSERT INTO \"t\" (\"id\", \"b\") SELECT view_source.*, ('vb') FROM (SELECT q FROM s) AS view_source"
+        );
+        assert_eq!(
+            of("INSERT INTO v (id, aa) SELECT q, q FROM s"),
+            "INSERT INTO \"t\" (\"id\", \"a\", \"b\") SELECT view_source.*, ('vb') FROM (SELECT q, q FROM s) AS view_source(view_column1, view_column2)"
         );
         assert_eq!(of("UPDATE v SET b = DEFAULT"), "UPDATE \"t\" SET \"b\" = ('vb') WHERE \"id\" < 3");
     }
