@@ -2778,7 +2778,7 @@ fn read_only_refusal(body: &str, outer: &str) -> Option<String> {
 /// Whether `text` gives a row, or none, for each row of the one relation in
 /// its `FROM`, as that is read.
 fn reads_one_by_one(text: &str) -> bool {
-    use crate::core::rql::distinct_on::{calls_an_aggregate, has_word, word_positions};
+    use crate::core::rql::distinct_on::{has_word, word_positions};
     // Joined, sorted, grouped or counted, its rows are known with the others.
     const TOGETHER: [&str; 15] = [
         "JOIN", "ORDER", "GROUP", "HAVING", "DISTINCT", "LIMIT", "OFFSET", "FETCH", "WINDOW", "OVER", "UNION", "INTERSECT",
@@ -2791,7 +2791,10 @@ fn reads_one_by_one(text: &str) -> bool {
     let mut from = word_positions(text, "FROM");
     let (Some(at), None) = (from.next(), from.next()) else { return false };
     let source = &text[at + 4..word_positions(text, "WHERE").next().filter(|w| *w > at).unwrap_or(text.len())];
-    !source.contains([',', '(']) && !TOGETHER.iter().any(|w| has_word(text, w)) && !calls_an_aggregate(text)
+    // (A call this does not know may fold the rows, or use them otherwise.)
+    !source.contains([',', '('])
+        && !TOGETHER.iter().any(|w| has_word(text, w))
+        && crate::core::rql::executor::calls_answer_alike(text)
 }
 
 /// Whether the rows of the definition at `at` are read by one query alone and
@@ -2799,7 +2802,16 @@ fn reads_one_by_one(text: &str) -> bool {
 /// definitions between.
 fn read_one_by_one(defs: &[CteDef], at: usize, statement: &str) -> bool {
     let name = &defs[at].name;
-    let may_name = |text: &str| crate::core::sql_scan::contains_ignore_ascii_case(text, name.as_bytes());
+    // As a word of its own, in quotes or not: more than names it.
+    let may_name = |text: &str| {
+        let ident = |b: Option<&u8>| b.is_some_and(|b| crate::core::sql_scan::is_identifier_byte(*b));
+        let (text, name) = (text.as_bytes(), name.as_bytes());
+        name.is_empty()
+            || name.contains(&b'"')
+            || text.windows(name.len()).enumerate().any(|(i, w)| {
+                w.eq_ignore_ascii_case(name) && !ident(i.checked_sub(1).and_then(|i| text.get(i))) && !ident(text.get(i + name.len()))
+            })
+    };
     let by = |text: &str| reads_one_by_one(text) && replace_relation_references(text, name, "__rdb_with_item") != text;
     let writes = |def: &CteDef| def.recursive || !crate::core::sql_scan::starts_with_keyword(def.body.trim_start(), "SELECT");
     if defs.iter().any(writes) {
@@ -3536,7 +3548,7 @@ fn made_collations(query: &str, mut collations: Vec<Option<&'static str>>, datab
     let fields = |name: &str| database.schema_view(name).map(|v| v.schema().fields.to_vec());
     let named = |strength: Option<collation::Strength>| strength.filter(|s| !s.is_binary()).map(|s| s.name());
     if ["UNION", "INTERSECT", "EXCEPT"].iter().any(|w| crate::core::rql::join::find_keyword(query, w, 0).is_some()) {
-        let reads_one = collated::may_compare(&[])
+        let reads_one = collated::may_compare_in(query, &[])
             || crate::core::rql::row_version::relations_named(query)
                 .iter()
                 .any(|name| database.schema_view(name).is_some_and(|v| collation::any(&v.schema().fields)));
@@ -3551,7 +3563,7 @@ fn made_collations(query: &str, mut collations: Vec<Option<&'static str>>, datab
         return collations;
     }
     let source = source_relation_fields(query, database).unwrap_or_default();
-    if !collated::may_compare(&source) {
+    if !collated::may_compare_in(query, &source) {
         return collations;
     }
     let Some(list) = select_list_of(query) else { return collations };
@@ -5402,6 +5414,8 @@ mod derived_tests {
         assert!(read("WITH l AS (SELECT 1 / v AS q FROM t), m AS (SELECT q + 1 AS r FROM l) SELECT r FROM m"));
         for whole in [
             "WITH l AS (SELECT 1 / v AS q FROM t) SELECT sum(q) FROM l",
+            "WITH l AS (SELECT 1 / v AS q FROM t) SELECT corr(q, q) FROM l",
+            "WITH l AS (SELECT 1 / v AS q FROM t) SELECT json_arrayagg(q) FROM l",
             "WITH l AS (SELECT 1 / v AS q FROM t) SELECT q FROM l ORDER BY q",
             "WITH l AS (SELECT 1 / v AS q FROM t) SELECT q FROM l LIMIT 2",
             "WITH l AS (SELECT 1 / v AS q FROM t) SELECT DISTINCT q FROM l",

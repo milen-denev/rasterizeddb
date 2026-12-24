@@ -15490,8 +15490,9 @@ const HELD_UPSERTS: usize = 64;
 const HELD_UPSERT_BYTES: usize = 1 << 18;
 
 impl HeldUpserts {
-    /// `None` where the rows are to be written one by one: a later row's insert or a key could depend on an earlier one's update,
-    /// or a value may be another at each call.
+    /// `None` where the rows are to be written one by one: a later row's
+    /// insert or a key could depend on an earlier one's update, or a value may
+    /// be another at each call.
     fn of(
         row_data: &crate::core::rql::lexer_s1::InsertRowData,
         target: Option<&crate::core::database::Relation>,
@@ -15791,7 +15792,7 @@ async fn rows_there(table: &str, filter: &str, database: &Arc<Database>, tx: TxI
 
 /// Whether what `text` calls answers the same at each call in one statement.
 /// A user's own function is not known to.
-fn calls_answer_alike(text: &str) -> bool {
+pub(crate) fn calls_answer_alike(text: &str) -> bool {
     use crate::core::rql::lock_set::{Tok, tokens_spanned};
     const NO_CALLS: &[&str] = &["IN", "AND", "OR", "NOT", "CAST", "CASE", "WHEN", "THEN", "ELSE", "NOW"];
     let tokens = tokens_spanned(text).0;

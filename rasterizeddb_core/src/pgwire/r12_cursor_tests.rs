@@ -248,6 +248,15 @@ async fn a_function_is_not_run_for_no_row() {
         ("select fw(25) from ft where id = 1 union all select 3 order by 1", &["3", "25"]),
         ("(select fw(26) from ft where a = 9) union all (select fw(27) from ft where id = 2)", &["27"]),
         ("select string_agg(v::text, ' ' order by id) from fl", &["8 13 15 18 22 25 27"]),
+        ("select corr(id, a), fw(28) from ft where id = 9", &["NULL,28"]),
+        ("select string_agg(v::text, ' ' order by id) from fl", &["8 13 15 18 22 25 27 28"]),
+        // Refused here, where PostgreSQL runs it for each row: those sorted
+        // by it, and those of every part of a set operation.
+        ("select fw(29) as x from ft order by x limit 1", &["!0A000"]),
+        ("select fw(30) from ft order by 1 limit 1", &["!0A000"]),
+        ("insert into ft select g, g from generate_series(20, 22) g union all select id, a from ft where id = 9 returning fw(31)", &["!0A000"]),
+        ("select string_agg(v::text, ' ' order by id) from fl", &["8 13 15 18 22 25 27 28"]),
+        ("select count(*) from ft", &["2"]),
     ])
     .await;
 }
@@ -304,6 +313,7 @@ async fn a_with_item_that_fails_late_gives_the_rows_before() {
             ("WITH l AS (SELECT id, 10 / v AS q FROM wt) SELECT 4 / (id - 2) FROM l", &["-4"], "!22012"),
             // Not where all of its rows are needed for the first.
             ("WITH l AS (SELECT id, 10 / v AS q FROM wt) SELECT sum(q) FROM l", &[], "!22012"),
+            ("WITH l AS (SELECT id, 10 / v AS q FROM wt) SELECT corr(id, q) FROM l", &[], "!22012"),
             ("WITH l AS (SELECT id, 10 / v AS q FROM wt) SELECT q FROM l ORDER BY q", &[], "!22012"),
         ],
     )
