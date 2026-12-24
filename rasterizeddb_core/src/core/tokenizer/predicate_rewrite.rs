@@ -9955,6 +9955,10 @@ fn folded_constant_list(name: &str, items: &[&str], schema: &SmallVec<[SchemaFie
 /// for integers the two agree. Anything else is left as written, to the
 /// operand lifting that reads it.
 ///
+/// So is `x IN (a, 2.5)` over numbers, where a column of the list is of another
+/// type than `x`: the scan reads a list's columns by the width of `x`, and
+/// failed on it. Not with a float in the list, whose common type may round.
+///
 /// Before that, arithmetic of constants is the number it makes: `k IN (5.5,
 /// 1 + 1)` is `k IN (5.5, 2)`, a list still, which a key's index answers.
 fn expand_expression_in_lists(clause: &str, schema: &SmallVec<[SchemaField; 20]>) -> String {
@@ -9977,6 +9981,23 @@ fn expand_expression_in_lists(clause: &str, schema: &SmallVec<[SchemaField; 20]>
             // A decimal point between digits is a numeric, not a qualifier.
             && !b.windows(3).any(|w| w[0].is_ascii_digit() && w[1] == b'.' && w[2].is_ascii_digit())
             && !b.windows(2).any(|w| w[0] == b'.' && w[1].is_ascii_digit())
+    };
+    let type_of = |name: &str| resolve_column(name, schema).and_then(|c| schema.iter().find(|f| f.name == c)).map(|f| &f.db_type);
+    let exact = |t: &DbType| {
+        matches!(t, DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::U8 | DbType::U16 | DbType::U32 | DbType::DECIMAL)
+    };
+    let numbers_of_other_types = |name: &str, items: &[&str]| {
+        let Some(own) = type_of(name).filter(|t| exact(*t) || **t == DbType::F64) else { return false };
+        let mut other = false;
+        items.iter().all(|item| {
+            let Some(item) = bracketed_item(item) else { return false };
+            if !is_lone_name(item) || is_literal_item(item) {
+                return item.eq_ignore_ascii_case("NULL") || item.trim_start_matches(['-', '+']).starts_with(|c: char| c.is_ascii_digit() || c == '.');
+            }
+            let ty = type_of(item);
+            other |= ty != Some(own);
+            ty.is_some_and(exact)
+        }) && other
     };
     let bytes = clause.as_bytes();
     let mut out = String::with_capacity(clause.len());
@@ -10040,10 +10061,12 @@ fn expand_expression_in_lists(clause: &str, schema: &SmallVec<[SchemaField; 20]>
                     i = close + 1;
                     continue;
                 }
-                if !is_lone_name(name)
-                    || name_start < copied
-                    || !integer_column(name)
-                    || !items.iter().all(|item| integer_arithmetic(item))
+                let mixed = is_lone_name(name) && name_start >= copied && numbers_of_other_types(name, &items);
+                if !mixed
+                    && (!is_lone_name(name)
+                        || name_start < copied
+                        || !integer_column(name)
+                        || !items.iter().all(|item| integer_arithmetic(item)))
                 {
                     // `k IN ((-2), '1')`: a bracketed constant is the
                     // constant. Its parenthesis read as a subquery's.
@@ -10064,6 +10087,7 @@ fn expand_expression_in_lists(clause: &str, schema: &SmallVec<[SchemaField; 20]>
                 }
                 let terms: Vec<String> = items
                     .iter()
+                    .map(|item| if mixed { bracketed_item(item).unwrap_or(*item) } else { *item })
                     .map(|item| format!("{name} {} {}", if negated { "<>" } else { "=" }, item.trim()))
                     .collect();
                 out.push_str(&clause[copied..name_start]);

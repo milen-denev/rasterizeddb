@@ -477,3 +477,27 @@ async fn a_condition_is_a_boolean() {
     ])
     .await;
 }
+
+/// `x IN (a, b)` where the columns of the list are numbers of another type than
+/// `x`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_list_of_columns_of_other_number_types_is_compared() {
+    answers(&[
+        "CREATE TABLE t (a int, c numeric, bb bigint, f float8, s smallint)",
+        "INSERT INTO t VALUES (1, 1, 1, 1, 7), (2, 2.5, 0, 2.5, 7), (0, 2.5, 0, 0, 7), (NULL, 2.5, 3, NULL, 7)",
+    ], &[
+        ("SELECT a FROM t WHERE c IN (a) ORDER BY 1", "1"),
+        ("SELECT a FROM t WHERE c IN ((a)) ORDER BY 1", "1"),
+        ("SELECT a FROM t WHERE c IN (a, bb) ORDER BY 1", "1"),
+        ("SELECT a FROM t WHERE c NOT IN ((a), (bb)) ORDER BY 1", "0 / 2"),
+        ("SELECT a FROM t WHERE NOT (c IN (a, bb)) ORDER BY 1", "0 / 2"),
+        ("SELECT a FROM t WHERE f IN ((c)) ORDER BY 1", "1 / 2"),
+        ("SELECT a FROM t WHERE c IN ((a), 2.5) ORDER BY 1", "0 / 1 / 2 / NULL"),
+        ("SELECT a FROM t WHERE c IN (a, -2.5) ORDER BY 1", "1"),
+        ("SELECT a FROM t WHERE c IN (a, NULL) ORDER BY 1", "1"),
+        ("SELECT a FROM t WHERE c NOT IN (a, 7) AND f > 0 ORDER BY 1", "2"),
+        ("SELECT x.a, y.a FROM t x JOIN t y ON x.c IN (y.a, y.bb) ORDER BY 1, 2", "1|1"),
+        ("SELECT a FROM t WHERE bb IN (s, a, c) ORDER BY 1", "0 / 1"),
+    ])
+    .await;
+}
