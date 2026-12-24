@@ -1835,11 +1835,11 @@ const MAX_FUNCTION_DEPTH: u32 = 64;
 
 /// Whether one more call or firing inside `depth` of them is refused. The
 /// firings are counted with the calls where customers share the server;
-/// elsewhere a chain of triggers goes as deep as the stack does, which
-/// `run_statements` asks.
+/// elsewhere a chain of triggers goes as deep as the stack does.
 fn too_deep((calls, firings): (u32, u32)) -> bool {
     calls >= MAX_FUNCTION_DEPTH
         || (calls + firings >= MAX_FUNCTION_DEPTH && crate::core::policy_hooks::installed())
+        || !crate::core::stack_limit::room_for_a_statement()
 }
 
 /// Runs a PL/pgSQL function called from a statement with `args`, SQL
