@@ -707,7 +707,8 @@ mod unix {
         let _ = offer.link.set_read_timeout(Some(START));
         let until = Instant::now() + START + KEYS;
         loop {
-            let line = if speaks(&offer.link, until) { read_line(&mut offer.link) } else { Err(String::new()) };
+            let spoke = speaks(&offer.link, until);
+            let line = if spoke { read_line(&mut offer.link) } else { Err(String::new()) };
             if line.as_deref() == Ok("S") {
                 return match keys_refuse(&offer.keys) {
                     None => Ok(offer),
@@ -721,7 +722,15 @@ mod unix {
                 offer.keys.push(key);
                 continue;
             }
-            let ended = offer.child.try_wait().ok().flatten();
+            let mut ended = offer.child.try_wait().ok().flatten();
+            // The link closes a moment before the process is gone.
+            for _ in 0..40 {
+                if ended.is_some() || !spoke || crate::shutdown::leaving() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+                ended = offer.child.try_wait().ok().flatten();
+            }
             offer.withdraw();
             return Err(Kept::Now(match ended {
                 _ if crate::shutdown::leaving() => LEAVING.into(),

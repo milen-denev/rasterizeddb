@@ -16,11 +16,26 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+/// A port for a server this test starts, given once. Not one the system picks
+/// (`bind` to port 0): between that and the server's own bind the system may
+/// give the number again, to a test beside this one or to an outgoing
+/// connection. So below the numbers it gives, from a place of this process's
+/// own.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    static GIVEN: AtomicUsize = AtomicUsize::new(0);
+    const FIRST: usize = 10_000;
+    let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap_or_default();
+    let end = range.split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or(32_768).max(FIRST + 5_000);
+    loop {
+        let n = std::process::id() as usize * 97 + GIVEN.fetch_add(1, Ordering::Relaxed);
+        let port = (FIRST + n % (end - FIRST)) as u16;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 fn kill(pid: u32, signal: i32) {
@@ -145,8 +160,15 @@ impl Server {
             // Its own group, so nothing of it outlives the test.
             .process_group(0);
         let first = c.spawn().unwrap();
-        let s = Server { dir, first, pg: p("pgwire").parse().unwrap(), ports };
-        s.wait("the server", |s| Pg::connect(s.pg).is_ok());
+        let mut s = Server { dir, first, pg: p("pgwire").parse().unwrap(), ports };
+        // Every listener, not the first that answers: a server that cannot
+        // have one of its ports serves on the others for a moment, then ends.
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !ready_is(&s, "200") {
+            assert!(s.first.try_wait().unwrap().is_none(), "the server did not start\n{}", s.log());
+            assert!(Instant::now() < deadline, "the server: not in time\n{}", s.log());
+            std::thread::sleep(Duration::from_millis(20));
+        }
         s
     }
 
@@ -397,6 +419,80 @@ fn a_program_that_cannot_take_over_leaves_the_server_serving() {
     assert_eq!(c.query("SELECT count(*) FROM t").unwrap()[0][0], "2");
 }
 
+/// The sockets a server listens on: the port or the path, the socket's own
+/// number (another socket on the same address has another), and how many
+/// connections wait to be accepted.
+#[cfg(target_os = "linux")]
+fn listeners(s: &Server) -> Vec<(String, u64, u64)> {
+    let mut all = Vec::new();
+    for line in std::fs::read_to_string("/proc/net/tcp").unwrap().lines().skip(1) {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let port = u16::from_str_radix(f[1].rsplit(':').next().unwrap(), 16).unwrap();
+        // 0A: it listens. Its receive queue is the connections waiting.
+        if f[3] == "0A" && let Some((name, _)) = s.ports.iter().find(|(_, p)| *p == port) {
+            let waiting = u64::from_str_radix(f[4].split(':').nth(1).unwrap(), 16).unwrap();
+            all.push((name.to_string(), f[9].parse().unwrap(), waiting));
+        }
+    }
+    let dir = s.dir.path().to_str().unwrap();
+    for line in std::fs::read_to_string("/proc/net/unix").unwrap().lines().skip(1) {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        // Flag 10000: it listens.
+        if f[3] == "00010000" && let Some(path) = f.get(7).filter(|p| p.starts_with(dir)) {
+            all.push((path.to_string(), f[6].parse().unwrap(), 0));
+        }
+    }
+    all.sort();
+    all
+}
+
+/// Through a new process that fails late, by its end and by its silence, no
+/// listener is given up: each is the same socket after, no connection is
+/// refused meanwhile, and what waited in the queues is accepted.
+#[cfg(target_os = "linux")]
+#[test]
+fn no_listener_is_given_up_for_a_new_process_that_fails_late() {
+    let s = Server::start(&["--handover-open-secs", "2"]);
+    let sockets = |s: &Server| listeners(s).into_iter().map(|(name, id, _)| (name, id)).collect::<Vec<_>>();
+    let before = sockets(&s);
+    assert_eq!(before.iter().filter(|(name, _)| !name.starts_with('/')).count(), s.ports.len(), "{before:?}");
+    assert!(before.iter().any(|(name, _)| name.contains(".s.PGSQL.")), "{before:?}");
+    let stop = Arc::new(AtomicBool::new(false));
+    let probes: Vec<_> = s
+        .ports
+        .iter()
+        .map(|&(name, port)| {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut refused = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    refused += TcpStream::connect(("127.0.0.1", port)).is_err() as u64;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                (name, refused)
+            })
+        })
+        .collect();
+    for (n, last) in ["exit 3\n", "exec sleep 600\n"].into_iter().enumerate() {
+        s.replace_program(&format!("{FAILS_LATE}{last}"));
+        kill(s.first.id(), libc::SIGUSR2);
+        s.wait("the old server's return", |s| s.log().matches("FAILED, the server before it is starting again").count() == n + 1);
+        s.wait("the old server's word", |s| s.log().matches("the server before the update serves again").count() == n + 1);
+        assert_eq!(sockets(&s), before, "{}", s.log());
+    }
+    stop.store(true, Ordering::Relaxed);
+    for p in probes {
+        let (name, refused) = p.join().unwrap();
+        assert_eq!(refused, 0, "{name}");
+    }
+    s.wait("the queues", |s| listeners(s).iter().all(|(_, _, waiting)| *waiting == 0));
+    std::os::unix::net::UnixStream::connect(s.dir.path().join(format!(".s.PGSQL.{}", s.pg))).expect("the unix socket");
+    assert!(alive(s.first.id()));
+}
+
+/// Says it is ready, is given the directory, and then does what follows.
+const FAILS_LATE: &str = "#!/bin/bash\n[ \"$1\" = --supports ] && exit 0\nl=${RDB_SERVER_HANDOVER%%;*}\necho S >&$l\nread k <&$l\n";
+
 /// A new process that fails once the old one has closed: the old binary
 /// serves again, on the same sockets, and says so.
 #[test]
@@ -404,11 +500,9 @@ fn a_new_process_that_fails_late_brings_the_old_server_back() {
     let s = Server::start(&["--handover-open-secs", "3"]);
     let mut c = Pg::connect(s.pg).unwrap();
     c.query("CREATE TABLE t (id BIGINT)").unwrap();
-    // Says it is ready, is given the directory, and ends, or hangs.
-    let take = "#!/bin/bash\n[ \"$1\" = --supports ] && exit 0\nl=${RDB_SERVER_HANDOVER%%;*}\necho S >&$l\nread k <&$l\n";
     for (n, (last, why)) in [("exit 3\n", "ended while it opened"), ("exec sleep 600\n", "was not serving within")].into_iter().enumerate() {
         c.query(&format!("INSERT INTO t VALUES ({n})")).unwrap();
-        s.replace_program(&format!("{take}{last}"));
+        s.replace_program(&format!("{FAILS_LATE}{last}"));
         kill(s.first.id(), libc::SIGUSR2);
         s.wait("the old server's return", |s| s.log().matches("FAILED, the server before it is starting again").count() == n + 1);
         assert!(s.log().contains(why), "{}", s.log());
