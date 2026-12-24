@@ -11620,8 +11620,13 @@ pub fn check_branch_types<'a>(
     // The first typed branch: its type, whether it is `json`, and whether it
     // was written as text.
     let mut first: Option<(DbType, bool, bool)> = None;
-    // The first array whose elements are certain: its type, and theirs.
-    let mut array: Option<(DbType, u8)> = None;
+    // The first array whose elements are certain: its type, and theirs, and
+    // the name of one of a `varchar` or a `character`.
+    let mut array: Option<(DbType, u8, Option<&'static str>)> = None;
+    let own_name = |e: &Expr| match e {
+        Expr::Column(f) => crate::core::rql::type_modifier::text_array_name(f.text_typmod()),
+        _ => None,
+    };
     let is_array = |t: &DbType| matches!(t, DbType::ARRAY | DbType::ARRAYOF(_));
     // The untyped literals, and the type they are read as once it is known.
     let mut literals: Vec<&[u8]> = Vec::new();
@@ -11646,13 +11651,15 @@ pub fn check_branch_types<'a>(
             // Arrays of two kinds of element (the types of a pair of arrays
             // are told by their elements, below).
             Some((f, ..)) if is_array(f) && is_array(&ty) => {
-                if let (Some((one, a)), Some(DbType::ARRAYOF(b))) = (&array, certain_array(e)) {
+                if let (Some((one, a, name)), Some(DbType::ARRAYOF(b))) = (&array, certain_array(e)) {
                     use crate::core::rql::set_ops::{element_family, type_display};
                     if let (Some(x), Some(y)) = (element_family(*a), element_family(b))
                         && x != y
                     {
                         let construct = if construct == "CASE" { "CASE/WHEN" } else { construct };
-                        return Err(format!("{construct} could not convert type {} to {}", type_display(&DbType::ARRAYOF(b)), type_display(one)));
+                        let given = own_name(e).map_or_else(|| type_display(&DbType::ARRAYOF(b)), str::to_string);
+                        let wanted = name.map_or_else(|| type_display(one), str::to_string);
+                        return Err(format!("{construct} could not convert type {given} to {wanted}"));
                     }
                 }
             }
@@ -11667,14 +11674,14 @@ pub fn check_branch_types<'a>(
             Some((DbType::JSONB, ..)) if json => return Err(format!("{construct} could not convert type json to jsonb")),
             Some((_, true, _)) if ty == DbType::JSONB => return Err(format!("{construct} could not convert type jsonb to json")),
             Some((f, ..)) => {
-                let named = |t: &DbType, array: Option<DbType>| match is_array(t) {
-                    true => crate::core::rql::set_ops::type_display(array.as_ref().unwrap_or(t)),
+                let named = |t: &DbType, array: Option<DbType>, name: Option<&'static str>| match is_array(t) {
+                    true => name.map_or_else(|| crate::core::rql::set_ops::type_display(array.as_ref().unwrap_or(t)), str::to_string),
                     false => crate::core::value_codec::pg_input_type_name(t).to_string(),
                 };
                 return Err(format!(
                     "{construct} types {} and {} cannot be matched",
-                    named(f, array.map(|(t, _)| t)),
-                    named(&ty, certain_array(e))
+                    named(f, array.as_ref().map(|(t, ..)| t.clone()), array.as_ref().and_then(|a| a.2)),
+                    named(&ty, certain_array(e), own_name(e))
                 ));
             }
         }
@@ -11682,7 +11689,7 @@ pub fn check_branch_types<'a>(
             && let Some(t) = certain_array(e)
             && let DbType::ARRAYOF(code) = t
         {
-            array = Some((t, code));
+            array = Some((t, code, own_name(e)));
         }
     }
     if let Some(target) = read_as {

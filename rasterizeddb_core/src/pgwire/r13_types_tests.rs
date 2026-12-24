@@ -103,3 +103,25 @@ async fn a_character_is_shown_with_its_blanks_out_of_a_choice() {
     ])
     .await;
 }
+
+/// Also inside a derived table and a `WITH` query, where the refusal is the
+/// set operation's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn arrays_of_two_kinds_are_named_as_declared() {
+    answers(&[
+        "create table va(i int[], v varchar(9)[], t text[], c char(3)[], n numeric(5,2)[]){u}",
+        "insert into va values ('{1}', '{a}', '{b}', '{c}', '{1.5}')",
+    ], &[
+        ("select v from va except select i from va", "!42846 EXCEPT could not convert type integer[] to character varying[]"),
+        ("select i from va union select v from va", "!42846 UNION could not convert type character varying[] to integer[]"),
+        ("select c from va union select i from va", "!42846 UNION could not convert type integer[] to character[]"),
+        ("select v from va union select t from va order by 1", "{a} / {b}"),
+        ("select * from (select i from va union select t from va) q", "!42846 UNION could not convert type text[] to integer[]"),
+        ("with w as (select i from va union select v from va) select * from w", "!42846 UNION could not convert type character varying[] to integer[]"),
+        ("select * from (select t from va union select 1 from va) q", "!42804 UNION types text[] and integer cannot be matched"),
+        ("select case when true then v else i end from va", "!42846 CASE/WHEN could not convert type character varying[] to integer[]"),
+        ("select coalesce(c, i) from va", "!42846 COALESCE could not convert type integer[] to character[]"),
+        ("select coalesce(i, v) from va", "!42846 COALESCE could not convert type character varying[] to integer[]"),
+    ])
+    .await;
+}

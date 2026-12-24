@@ -10177,6 +10177,9 @@ where
         "division by zero" => ("22012", of_a_subquery),
         // (A constraint's own words, which name its key, table and column.)
         _ if sqlstate.starts_with("23") => (sqlstate, of_a_subquery),
+        // (Of two types in one column of its own set operation.)
+        _ if of_a_subquery.len() < message.len() && of_a_subquery.contains(" could not convert type ") => ("42846", of_a_subquery),
+        _ if of_a_subquery.len() < message.len() && of_a_subquery.ends_with(" cannot be matched") => ("42804", of_a_subquery),
         _ => (sqlstate, message),
     };
     // A value no label of its enum type, which the column's constraint
