@@ -4179,6 +4179,20 @@ pub async fn substitute_in_subqueries(
                 // `(SELECT v …)[1]` reads an element of the value.
                 Some(name) if current[found.end..].trim_start().starts_with('[') => format!("({literal}::{name})"),
                 Some(name) => format!("{literal}::{name}"),
+                // A bare `5` is an integer: `CASE … THEN (SELECT max(b) …)`
+                // over a bigint was described by the size of what it held.
+                None if listed && place == subquery::ValuePlace::Inside && !crate::core::statement_clock::front_end() => {
+                    let width = match cell.column_type {
+                        crate::core::db_type::DbType::I64 => Some("bigint"),
+                        crate::core::db_type::DbType::I16 => Some("smallint"),
+                        _ => None,
+                    };
+                    match width {
+                        Some(width) if literal.starts_with('-') => format!("({literal})::{width}"),
+                        Some(width) => format!("{literal}::{width}"),
+                        None => select_list_typed_literal(literal, Some(&cell.column_type), zoned_item),
+                    }
+                }
                 None => select_list_typed_literal(literal, Some(&cell.column_type), zoned_item),
             }
         } else if boolean

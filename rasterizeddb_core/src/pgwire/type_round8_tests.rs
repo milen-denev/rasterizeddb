@@ -179,3 +179,34 @@ async fn the_types_of_the_catalogues_are_described_and_sent_as_themselves() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// A subquery's value read by an expression keeps its type, whatever its
+/// size: `CASE … THEN (SELECT max(b) …)` over a bigint was an integer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subquery_s_value_is_described_by_its_column() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE dt (id int, b bigint, s smallint)").await;
+    ok(&db, &mut s, "INSERT INTO dt VALUES (1, 5, 2)").await;
+    ok(&db, &mut s, "CREATE TABLE dn (b bigint)").await;
+    ok(&db, &mut s, "INSERT INTO dn VALUES (-5)").await;
+    let mut wrong = Vec::new();
+    for (sql, described, bytes) in [
+        ("SELECT CASE WHEN true THEN (SELECT max(b) FROM dt) END", "case 20", "0000000000000005"),
+        ("SELECT CASE WHEN true THEN (SELECT b FROM dt) ELSE 0 END AS x", "x 20", "0000000000000005"),
+        ("SELECT CASE WHEN true THEN (SELECT count(*) FROM dt) ELSE 0 END", "case 20", "0000000000000001"),
+        ("SELECT CASE WHEN true THEN (SELECT s FROM dt) END", "case 21", "0002"),
+        ("SELECT CASE WHEN id = 1 THEN (SELECT max(b) FROM dt) END FROM dt", "case 20", "0000000000000005"),
+        ("SELECT coalesce((SELECT max(b) FROM dt), 0), greatest((SELECT max(b) FROM dt), 1)", "coalesce 20, greatest 20", "0000000000000005 0000000000000005"),
+        ("SELECT (SELECT max(b) FROM dt) + 1, 7-(SELECT b FROM dn)", "?column? 20, ?column? 20", "0000000000000006 000000000000000c"),
+        ("SELECT CASE WHEN true THEN (SELECT max(id) FROM dt) END", "case 23", "00000001"),
+    ] {
+        for what in [b'S', b'P'] {
+            let got = binary(&db, &mut s, sql, what).await;
+            if got != (described.to_string(), bytes.to_string()) {
+                wrong.push(format!("[{}] {sql}\n  expected {described} {bytes}\n  got      {} {}", what as char, got.0, got.1));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
