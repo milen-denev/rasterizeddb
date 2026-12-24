@@ -569,8 +569,10 @@ impl<'t, 's> Query<'t, 's> {
             }
             edits.push((t.t[lo].start - base, t.t[hi - 1].end - base, value));
         }
+        // (One as it is written keeps its name.)
+        let changed = !edits.is_empty();
         let mut text = with_edits(written, edits);
-        if field.as_deref() != Some("*") && self.alias(item).is_none() {
+        if changed && field.as_deref() != Some("*") && self.alias(item).is_none() {
             let name = field.unwrap_or_else(|| crate::core::rql::join::pg_column_name(written));
             if name != "?column?" {
                 text.push_str(&format!(" AS {}", identifier(&name)));
@@ -1137,7 +1139,7 @@ pub(crate) fn arguments_query(
     // Where the call is in a query of the statement's own, what it reads of
     // the queries around that one is read with theirs.
     let mut read = t.span(from, end).to_string();
-    let beside: Vec<String> = (from..end).filter_map(|i| t.name(i)).collect();
+    let (beside, items_read_around) = names_of_items(&t, from, end);
     let reads_around = |text: &str| {
         Text::new(text).is_none_or(|t| {
             (0..t.t.len()).any(|i| {
@@ -1147,7 +1149,7 @@ pub(crate) fn arguments_query(
             })
         })
     };
-    if nested && (end == from || arguments.iter().any(|a| reads_around(a)) || terms.iter().any(|term| reads_around(term))) {
+    if nested && (end == from || items_read_around || arguments.iter().any(|a| reads_around(a)) || terms.iter().any(|term| reads_around(term))) {
         // (An aggregate of theirs is over their groups.)
         if arguments.iter().any(|a| crate::core::rql::distinct_on::calls_an_aggregate(a)) {
             return None;
@@ -1201,6 +1203,51 @@ pub(crate) fn arguments_query(
     let list: Vec<String> = arguments.iter().enumerate().map(|(n, a)| format!("{a} AS __rdb_a{}", n + 1)).collect();
     let query = format!("{with}SELECT DISTINCT {} FROM {}{filter} LIMIT {most}", list.join(", "), read);
     Some((query, levels.len() == 1))
+}
+
+/// The names the items `from..end` of a `FROM` list may go by (a table with an
+/// alias by the alias alone), and whether one of their calls reads a relation
+/// that is none of them.
+fn names_of_items(t: &Text<'_>, from: usize, end: usize) -> (Vec<String>, bool) {
+    const AFTER_ITEM: &[&str] =
+        &["JOIN", "INNER", "CROSS", "LEFT", "RIGHT", "FULL", "NATURAL", "ON", "USING", "LATERAL", "TABLESAMPLE", "WITH"];
+    let mut names = Vec::new();
+    let mut read = Vec::new();
+    // The end of the call the token is in.
+    let mut call = from;
+    let mut i = from;
+    while i < end {
+        if t.paren(i) {
+            // A derived table's names are its own, but a `LATERAL` one's calls
+            // may read those around it: any qualifier but its relations'.
+            if t.opens_query(i + 1) {
+                let inside = i + 1..t.t[i].mate;
+                let own: Vec<String> = inside.clone().filter(|&i| t.kind(i + 1) != Some(Kind::Dot)).filter_map(|i| t.name(i)).collect();
+                read.extend(inside.filter_map(|i| qualifier(t, i)).filter(|name| !own.contains(name)));
+                i = t.next(i);
+                continue;
+            }
+            if i > from && t.name(i - 1).is_some() && !t.is_any(i - 1, AFTER_ITEM) {
+                call = call.max(t.t[i].mate);
+            }
+        } else if i < call {
+            read.extend(qualifier(t, i));
+        } else if let Some(name) = t.name(i)
+            && t.kind(i + 1) != Some(Kind::Dot)
+            && !t.is(i + 1, "AS")
+            && (t.name(i + 1).is_none() || t.is_any(i + 1, AFTER_ITEM))
+        {
+            names.push(name);
+        }
+        i += 1;
+    }
+    let around = read.iter().any(|name| !names.contains(name));
+    (names, around)
+}
+
+/// The name at token `i` where it qualifies another: `t` of `t.a`.
+fn qualifier(t: &Text<'_>, i: usize) -> Option<String> {
+    (t.kind(i + 1) == Some(Kind::Dot) && (i == 0 || t.kind(i - 1) != Some(Kind::Dot))).then(|| t.name(i)).flatten()
 }
 
 /// Of the query in `lo..hi` whose token `holder` is, or holds, a query of its
@@ -1320,6 +1367,19 @@ mod tests {
             (
                 "SELECT * FROM st, LATERAL (SELECT max(a) FROM sv, f(st.n) x WHERE sv.id = st.id) l WHERE st.id = 1",
                 Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st, sv WHERE (sv.id = st.id) LIMIT 9"),
+            ),
+            // A table that goes by its alias is not the one around it.
+            (
+                "SELECT (SELECT count(*) FROM st q, f(st.n) x WHERE q.id = st.id) FROM st",
+                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st, st q WHERE (q.id = st.id) LIMIT 9"),
+            ),
+            (
+                "SELECT (SELECT count(*) FROM g(st.id) AS y, f(st.n) x) FROM st",
+                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st, g(st.id) AS y LIMIT 9"),
+            ),
+            (
+                "SELECT (SELECT count(*) FROM (sv JOIN st ON st.id = sv.id), f(st.n) x WHERE sv.id > 1) FROM su",
+                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM (sv JOIN st ON st.id = sv.id) WHERE (sv.id > 1) LIMIT 9"),
             ),
             ("SELECT * FROM st JOIN su ON su.id IN (SELECT a FROM f(st.n) x)", None),
             ("SELECT * FROM su RIGHT JOIN f(st.n) x ON true", None),

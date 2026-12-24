@@ -602,7 +602,8 @@ fn quote(name: &str) -> String {
 /// `text` with every column reference replaced by the inner query's name for
 /// it (`__wN`), adding new ones to `refs` as `label.column`. `None` for a
 /// bare name two relations share (PostgreSQL's 42702, left to the native
-/// path), or an unknown qualifier.
+/// path), or an unknown qualifier. Of two that differ by case (`a` and `"A"`)
+/// the one spelled so is meant.
 pub(crate) fn replace_references(text: &str, known: &[(String, Vec<String>)], refs: &mut Vec<String>) -> Option<String> {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len() + 16);
@@ -682,7 +683,14 @@ pub(crate) fn replace_references(text: &str, known: &[(String, Vec<String>)], re
                         match owners.as_slice() {
                             [] => continue,
                             [(label, column)] => format!("{label}.{column}"),
-                            _ => return None,
+                            _ => {
+                                let spelled = if bytes[start] == b'"' { first.clone() } else { first.to_ascii_lowercase() };
+                                let mut exact = owners.iter().filter(|(_, column)| **column == spelled);
+                                match (exact.next(), exact.next()) {
+                                    (Some((label, column)), None) => format!("{label}.{column}"),
+                                    _ => return None,
+                                }
+                            }
                         }
                     }
                 };
@@ -752,6 +760,12 @@ mod tests {
             got,
             "SELECT __w0 AS \"g\", sum(__w1) OVER (PARTITION BY __w0 ORDER BY __w1 ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)::int AS s \
              FROM (SELECT a.g AS __w0, b.w AS __w1 FROM a, b WHERE a.id = b.id) __w LIMIT 3"
+        );
+        // Two columns that differ by case, each by its own spelling.
+        let by_case = |table: &str| Some(if table == "a" { vec!["k".to_string()] } else { vec!["K".to_string()] });
+        assert_eq!(
+            rewrite_statement("SELECT k, rank() OVER (ORDER BY k, \"K\") FROM a, b", &by_case).as_deref(),
+            Some("SELECT __w0 AS \"k\", rank() OVER (ORDER BY __w0, __w1) AS \"rank\" FROM (SELECT a.k AS __w0, b.K AS __w1 FROM a, b) __w")
         );
         // `NULLS FIRST` is not the column `first`.
         let got = rewrite_statement(
