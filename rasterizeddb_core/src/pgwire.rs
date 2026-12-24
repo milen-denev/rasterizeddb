@@ -17454,6 +17454,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if has("cannot subtract inet values")
         || has("cannot and inet values of different sizes")
         || has("cannot or inet values of different sizes")
+        || has("unrecognized parameter ")
     {
         return "22023";
     }

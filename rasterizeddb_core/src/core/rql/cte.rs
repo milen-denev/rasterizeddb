@@ -4186,7 +4186,8 @@ async fn build_table_as(
             None => format!("{} {}", quote_ident(name), column.sql_type),
         })
         .collect();
-    let mut create = format!("CREATE TABLE {} ({})", statement.name, definitions.join(", "));
+    let storage = if statement.storage.is_empty() { String::new() } else { format!(" {}", statement.storage) };
+    let mut create = format!("CREATE TABLE {} ({}){storage}", statement.name, definitions.join(", "));
     if own_types.iter().any(Option::is_some) {
         // The types' stored forms and constraints, as the front ends write
         // them into a `CREATE TABLE` that names one.

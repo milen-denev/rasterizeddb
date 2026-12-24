@@ -821,3 +821,48 @@ async fn a_check_added_not_valid_leaves_the_rows() {
     ])
     .await;
 }
+
+/// How the table of `CREATE TABLE … AS` is kept: `USING` and `WITH` before
+/// `AS` were a syntax error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_table_made_of_a_query_is_kept_as_asked() {
+    let setup = &["CREATE TABLE cs (id int, s text, n numeric(8,2))", "INSERT INTO cs VALUES (1, 'a', 1.5), (2, 'b', 2.5)"];
+    let kept = "SELECT amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE relname = 'c1'";
+    for using in storages() {
+        let method = using.trim().strip_prefix("USING ").unwrap_or("heap");
+        let made = format!("CREATE TABLE c1 USING {method} AS SELECT id, s, n FROM cs");
+        let listed = format!("CREATE TABLE c2 (z) USING {method} AS SELECT id, s FROM cs WITH NO DATA");
+        once_in(&[""], setup, &[
+            (&made, ""),
+            ("SELECT * FROM c1 ORDER BY id", "1|a|1.50 / 2|b|2.50"),
+            (kept, method),
+            ("SELECT string_agg(format_type(atttypid, atttypmod), ',' ORDER BY attnum) FROM pg_attribute \
+              WHERE attrelid = 'c1'::regclass AND attnum > 0", "integer,text,numeric(8,2)"),
+            (&listed, ""),
+            ("INSERT INTO c2 VALUES (3, 'c')", ""),
+            ("SELECT z, s FROM c2", "3|c"),
+        ])
+        .await;
+    }
+    once_in(&[""], setup, &[
+        ("CREATE TABLE c1 (z) WITH (fillfactor = 70) AS SELECT id, s FROM cs", ""),
+        ("SELECT z, s FROM c1 ORDER BY z", "1|a / 2|b"),
+        ("CREATE TABLE IF NOT EXISTS c1 USING heap AS SELECT 1", ""),
+        ("CREATE TABLE c3 WITHOUT OIDS TABLESPACE pg_default AS VALUES (1, 2)", ""),
+        ("SELECT * FROM c3", "1|2"),
+        ("CREATE TABLE c4 WITH (nope = 5) AS SELECT id FROM cs", "!22023 unrecognized parameter \"nope\""),
+        ("CREATE TABLE c4 USING nope AS SELECT id FROM cs", "!42704 access method \"nope\" does not exist"),
+        ("SELECT * FROM c4", "!42P01 relation \"c4\" does not exist"),
+        ("CREATE TEMP TABLE c5 USING heap AS SELECT s FROM cs", ""),
+        ("SELECT * FROM c5 ORDER BY s", "a / b"),
+    ])
+    .await;
+    if storages().len() > 1 {
+        once_in(&[""], setup, &[
+            ("SET default_table_access_method = columnar", ""),
+            ("CREATE TABLE c1 AS SELECT id FROM cs", ""),
+            (kept, "columnar"),
+        ])
+        .await;
+    }
+}
