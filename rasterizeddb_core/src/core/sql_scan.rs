@@ -3846,6 +3846,50 @@ pub fn after_leading_comments(sql: &str) -> &str {
     }
 }
 
+/// A `CREATE`, `ALTER` or `DROP` without its comments; `None` for any other
+/// statement and for one that holds none.
+///
+/// What a schema change is and which tables it names is asked of its words in
+/// many places (a block's undo and its deferred drops, a group's log): one
+/// behind a comment was no schema change to them, and stayed when its block
+/// was rolled back. A block comment ends at its first `*/`, as in
+/// [`after_leading_comments`].
+pub(crate) fn schema_change_without_comments(sql: &str) -> Option<String> {
+    let head = after_leading_comments(sql);
+    if !["CREATE", "ALTER", "DROP"].iter().any(|verb| starts_with_keyword(head, verb)) {
+        return None;
+    }
+    let bytes = head.as_bytes();
+    let mut out = String::new();
+    let (mut i, mut kept) = (0, 0);
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        let end = match (bytes[i], bytes.get(i + 1)) {
+            // Its newline stays.
+            (b'-', Some(b'-')) => memchr::memchr(b'\n', &bytes[i..]).map(|p| i + p),
+            (b'/', Some(b'*')) => memchr::memmem::find(&bytes[i + 2..], b"*/").map(|p| i + p + 4),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        out.push_str(&head[kept..i]);
+        out.push(' ');
+        i = end.unwrap_or(bytes.len());
+        kept = i;
+    }
+    if kept == 0 {
+        // None but before its first word.
+        return (head.len() != sql.trim_start().len()).then(|| head.to_string());
+    }
+    out.push_str(&head[kept..]);
+    out.truncate(out.trim_end().len());
+    Some(out)
+}
+
 /// If a comment opens at `i`, the index just past it (a line comment ends
 /// before its newline).
 #[inline]
@@ -6565,7 +6609,8 @@ mod upsert_xmax_tests {
 /// Whether `sql` is an `ALTER TABLE` with more than one action (a comma at
 /// its top level): one statement that must apply all of them or none.
 pub(crate) fn is_multi_action_alter(sql: &str) -> bool {
-    let t = sql.trim_start();
+    let plain = schema_change_without_comments(sql);
+    let t = plain.as_deref().unwrap_or(sql).trim_start();
     t.get(..5).is_some_and(|w| w.eq_ignore_ascii_case("ALTER"))
         && t[5..].trim_start().get(..5).is_some_and(|w| w.eq_ignore_ascii_case("TABLE"))
         && crate::core::rql::join::split_top_level_commas(t).len() > 1

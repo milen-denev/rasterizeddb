@@ -11252,6 +11252,11 @@ where
     state.error_text.clear();
     state.failing_row = None;
     state.key_settled = None;
+    // A schema change is known by its words from here on. An error's place is
+    // still told in what the client wrote.
+    let commented = stmt;
+    let without_comments = crate::core::sql_scan::schema_change_without_comments(stmt);
+    let stmt = without_comments.as_deref().unwrap_or(stmt);
     // The internal call of a JavaScript function, before any pass that
     // writes one: in a client's own text it is refused, and read as the
     // function's name in a dump (`stored_calls::client_text`). A statement
@@ -11362,7 +11367,11 @@ where
         }
     };
     let stmt = widened_drop.as_deref().unwrap_or(stmt);
-    state.error_text.push_str(if temp_named.is_some() { written } else { stmt });
+    state.error_text.push_str(match (&without_comments, &temp_named) {
+        (Some(_), _) => commented,
+        (None, Some(_)) => written,
+        (None, None) => stmt,
+    });
     // No client statement reaches the engine's catalogues, on any path a
     // statement takes from here (a block's deferred DROP included).
     if let Some((code, message)) = catalogue_guard(state, stmt) {
@@ -19879,8 +19888,7 @@ fn open_implicit_block(database: &Arc<Database>, state: &mut SessionState) {
 /// statement, as before.
 fn opens_an_implicit_block(sql: &str) -> bool {
     // Asked at every `Execute` outside a block, so it allocates nothing.
-    let mut words = sql
-        .trim_start()
+    let mut words = crate::core::sql_scan::after_leading_comments(sql)
         .trim_start_matches('(')
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .filter(|w| !w.is_empty());
@@ -20219,6 +20227,8 @@ fn alters_column_only(database: &Arc<Database>, sql: &str) -> bool {
 /// The table of `sql`, where that is an `ALTER TABLE` of more than one change
 /// that a block may hold.
 pub(crate) fn several_changes(sql: &str) -> Option<String> {
+    let plain = crate::core::sql_scan::schema_change_without_comments(sql);
+    let sql = plain.as_deref().unwrap_or(sql);
     if !crate::core::sql_scan::starts_with_keyword(sql.trim_start(), "ALTER")
         || crate::core::partition::reshape::restructure_verb(sql).is_some()
     {

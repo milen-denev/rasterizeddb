@@ -594,7 +594,8 @@ pub fn decode(bytes: &[u8]) -> Result<Command, String> {
 
 /// Whether `sql` changes the schema (it travels as an [`Op::Ddl`]).
 pub fn is_ddl(sql: &str) -> bool {
-    let first = sql.trim_start().split(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("");
+    let first = crate::core::sql_scan::after_leading_comments(sql);
+    let first = first.split(|c: char| c.is_whitespace() || c == '(' || c == '/' || c == '-').next().unwrap_or("");
     ["CREATE", "ALTER", "DROP", "TRUNCATE", "COMMENT", "RENAME"].iter().any(|k| first.eq_ignore_ascii_case(k))
 }
 
