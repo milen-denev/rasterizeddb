@@ -1253,6 +1253,8 @@ mod tests {
                 "SELECT a FROM t WHERE c = (SELECT 1 UNION SELECT 1)",
                 "@v",
             ),
+            // A column of that name.
+            ("SELECT u.union INTO @v FROM u WHERE u.union = 5", "SELECT u.union FROM u WHERE u.union = 5", "@v"),
             ("WITH c AS (SELECT 1 AS n) SELECT n INTO @v FROM c", "WITH c AS (SELECT 1 AS n) SELECT n FROM c", "@v"),
         ] {
             assert_eq!(read(sql), Some(Ok((query.to_string(), variables.to_string()))), "{sql}");

@@ -455,7 +455,8 @@ pub(crate) fn kw(tokens: &[Token], i: usize, word: &str) -> bool {
     tokens.get(i).is_some_and(|t| t.is_word(word))
 }
 
-/// The index of the next depth-0 word among `words`, from `from`.
+/// The index of the next depth-0 word among `words`, from `from`. A word
+/// after a dot is a column's or a table's name (`u.union`).
 pub(crate) fn find_top(tokens: &[Token], from: usize, words: &[&str]) -> Option<usize> {
     let mut depth = 0i32;
     for (i, t) in tokens.iter().enumerate().skip(from) {
@@ -463,7 +464,7 @@ pub(crate) fn find_top(tokens: &[Token], from: usize, words: &[&str]) -> Option<
             depth += 1;
         } else if t.is_op(")") {
             depth -= 1;
-        } else if depth == 0 && words.iter().any(|w| t.is_word(w)) {
+        } else if depth == 0 && words.iter().any(|w| t.is_word(w)) && !(i > 0 && tokens[i - 1].is_op(".")) {
             return Some(i);
         }
     }
