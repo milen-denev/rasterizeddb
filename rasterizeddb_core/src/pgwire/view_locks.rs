@@ -1470,13 +1470,13 @@ where
 /// privileges were asked: what a view reads is not asked of its reader. A
 /// routine's body is asked for its own (`policy_paths::enter_body`). Put back
 /// when this is dropped, also when the statement is given up.
-struct Asked<'a> {
-    state: &'a mut SessionState,
+pub(super) struct Asked<'a> {
+    pub(super) state: &'a mut SessionState,
     was: bool,
 }
 
 impl<'a> Asked<'a> {
-    fn of(state: &'a mut SessionState) -> Asked<'a> {
+    pub(super) fn of(state: &'a mut SessionState) -> Asked<'a> {
         let was = std::mem::replace(&mut state.partition_internal, true);
         Asked { state, was }
     }

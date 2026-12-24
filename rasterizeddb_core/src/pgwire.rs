@@ -15457,7 +15457,7 @@ where
     let run_by_row;
     let _kept_rows;
     let stmt = if !declares && crate::core::rql::functions::may_call_for_rows(database, stmt) {
-        match Box::pin(trigger_exec::run_by_row(database, state, stmt)).await? {
+        match Box::pin(trigger_exec::run_by_row(database, state, stmt, None)).await? {
             Ok(None) => stmt,
             Ok(Some((text, rows))) => {
                 crate::core::rql::prepared::note_rewritten();
@@ -15776,9 +15776,17 @@ where
                 }
                 // One in PL/pgSQL that gives rows for each row of the view's
                 // query: run for each, as the statement's own were. What it
-                // is beside is read as the session, so for one that may read
-                // all; another role's is refused below, as it was.
-                let text = if reader.is_none() && crate::core::rql::functions::may_call_for_rows(database, &text) {
+                // is beside is read as the view is, with its owner's rights,
+                // where those were asked above; any other is refused below.
+                let of_views = match (reader.as_deref(), asked) {
+                    (Some(reader), Some(asked)) if !views_checked => {
+                        Some(trigger_exec::OfViews { asked, rights_at, reader, marks: &view_marks })
+                    }
+                    _ => None,
+                };
+                let text = if (reader.is_none() || of_views.is_some())
+                    && crate::core::rql::functions::may_call_for_rows(database, &text)
+                {
                     let text = match rewrite_statement_text(database, &text) {
                         Ok(again) => again.into_owned(),
                         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
@@ -15787,7 +15795,7 @@ where
                         Ok(moved) => moved.unwrap_or(text),
                         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
                     };
-                    match Box::pin(trigger_exec::run_by_row(database, state, &text)).await? {
+                    match Box::pin(trigger_exec::run_by_row(database, state, &text, of_views.as_ref())).await? {
                         Ok(None) => text,
                         Ok(Some((with_rows, rows))) => {
                             crate::core::rql::statement_snapshot::rewind(snapshots_before);

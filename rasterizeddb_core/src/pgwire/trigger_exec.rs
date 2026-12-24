@@ -50,7 +50,7 @@ mod returned_rows;
 mod set_calls;
 #[path = "view_instead.rs"]
 pub(super) mod view_instead;
-pub(super) use set_calls::run_by_row;
+pub(super) use set_calls::{OfViews, run_by_row};
 pub(super) use trigger_records::unknown_type;
 
 pub(super) type Values = Vec<(String, Option<String>)>;
