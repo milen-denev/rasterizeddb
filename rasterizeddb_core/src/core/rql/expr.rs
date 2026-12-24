@@ -3673,15 +3673,12 @@ fn quantified_condition(text: &str, schema: &[SchemaField]) -> Result<Option<Con
         // An array the row computes (`5 = ANY(tags)`): compared element by
         // element as each row is read (`PgFunc::QuantifiedCmp`). Refused as
         // "unsupported keyword 'ANY'" before.
-        let array = parse(inner, schema)?;
+        let mut array = parse(inner, schema)?;
         if static_type(&array) != DbType::ARRAY {
             return Ok(None);
         }
-        let left = parse(left, schema)?;
-        // Its elements are compared by their bytes.
-        if crate::core::rql::collated::strength_of(&left, schema).is_some() {
-            return Err("ANY or ALL of an array under a case-insensitive collation is not supported yet".to_string());
-        }
+        let mut left = parse(left, schema)?;
+        crate::core::rql::collated::on_keys_of_array(&mut left, &mut array, schema)?;
         return Ok(Some(compared_with_array(left, op, array, kw == "ALL")));
     };
     let any = kw != "ALL";

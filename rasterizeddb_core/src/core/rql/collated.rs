@@ -174,16 +174,49 @@ pub(crate) fn searched(name: &str, mut args: Vec<Expr>, schema: &[SchemaField]) 
     if !searches {
         return Err(format!("nondeterministic collations are not supported for {refused}"));
     }
-    let accents: &[u8] = if strength == Strength::CaseAccentInsensitive { b"accents" } else { b"" };
-    let tag = Expr::Literal { bytes: accents.to_vec(), db_type: DbType::STRING };
+    let tag = tag_of(strength);
     let Some(Ok(spell)) = super::pg_functions::lookup("__RDB_CI_SPELL", 3) else { return Ok(args) };
     let text = std::mem::replace(&mut args[0], Expr::Null);
     args[0] = Expr::Call(TextFunc::Pg(spell), vec![text, args[1].clone(), tag]);
     Ok(args)
 }
 
+/// Puts `left op ANY (array)` on keys, the array's elements too. An array
+/// column has no collation, one made of texts has theirs.
+pub(crate) fn on_keys_of_array(left: &mut Expr, array: &mut Expr, schema: &[SchemaField]) -> Result<(), String> {
+    if !collation::any(schema) {
+        return Ok(());
+    }
+    let elements = match &*array {
+        Expr::Call(_, args) => of_all(args.iter(), schema)?,
+        _ => By::Either,
+    };
+    let strength = match (by(left, schema)?, elements) {
+        (By::Bytes, _) | (_, By::Bytes) | (By::Either, By::Either) => return Ok(()),
+        (By::Key(a), By::Key(b)) if a != b => return Err(undecided()),
+        (By::Key(a), _) | (_, By::Key(a)) => a,
+    };
+    if !(matches!(left, Expr::Null) || is_text(&static_type(left))) {
+        return Ok(());
+    }
+    let Some(Ok(keys)) = super::pg_functions::lookup("__RDB_CI_KEYS", 2) else {
+        return Err("ANY or ALL of an array under a case-insensitive collation is not supported yet".to_string());
+    };
+    let value = std::mem::replace(left, Expr::Null);
+    *left = key_of(value, strength);
+    let value = std::mem::replace(array, Expr::Null);
+    *array = Expr::Call(TextFunc::Pg(keys), vec![value, tag_of(strength)]);
+    Ok(())
+}
+
+/// What tells the `__rdb_ci_…` functions the collation.
+fn tag_of(strength: Strength) -> Expr {
+    let accents: &[u8] = if strength == Strength::CaseAccentInsensitive { b"accents" } else { b"" };
+    Expr::Literal { bytes: accents.to_vec(), db_type: DbType::STRING }
+}
+
 /// The most values of a `GREATEST` or `LEAST` written out as a `CASE`: each
-/// is compared with every other.
+/// is compared with every other. More of them are a call.
 const MOST_COMPARED: usize = 16;
 
 /// `GREATEST(…)` or `LEAST(…)` under a nondeterministic collation: the first
@@ -199,9 +232,13 @@ pub(crate) fn extreme(args: &[Expr], greatest: bool, schema: &[SchemaField]) -> 
         return Ok(None);
     }
     if args.len() > MOST_COMPARED {
-        return Err(format!(
-            "GREATEST or LEAST of more than {MOST_COMPARED} values under a case-insensitive collation is not supported yet"
-        ));
+        let name = if greatest { "__RDB_CI_GREATEST" } else { "__RDB_CI_LEAST" };
+        let Some(Ok(call)) = super::pg_functions::lookup(name, args.len() + 1) else {
+            return Err("GREATEST or LEAST of so many values is not supported under a case-insensitive collation".to_string());
+        };
+        let mut values = args.to_vec();
+        values.push(tag_of(strength));
+        return Ok(Some(Expr::Call(TextFunc::Pg(call), values)));
     }
     let null = |e: &Expr, cmp: Cmp| {
         Cond::Cmp(Condition { left: Box::new(e.clone()), cmp, right: None, wide: Default::default() })

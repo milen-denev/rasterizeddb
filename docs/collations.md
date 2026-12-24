@@ -73,7 +73,8 @@ a concatenation (`name || '!' = 'BOB!'`) and `COALESCE`, `NULLIF`,
 `upper`, `lower`, `trim`/`ltrim`/`rtrim`/`btrim`, `substring`/`substr`,
 `left`, `right` and `replace` over it (`upper(name) = 'bob'`,
 `COALESCE(name, '') LIKE '%OB'`). So do a comparison in a select list, a
-`CASE`, a `SET`, a `FILTER`, `NULLIF`, `GREATEST` and `LEAST`; an explicit
+`CASE`, a `SET`, a `FILTER`, `NULLIF`, `GREATEST` and `LEAST`, and `= ANY`
+or `<> ALL` over an array (the array's elements are keyed too); an explicit
 `COLLATE "C"` compares by the bytes.
 
 `strpos`, `position`, `replace`, `split_part` and `string_to_array` find

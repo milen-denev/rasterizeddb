@@ -71,6 +71,20 @@ async fn a_case_insensitive_column_compares_without_case_everywhere() {
                 "SELECT regexp_replace(a, 'q', 'x') FROM ci",
                 "0A000 nondeterministic collations are not supported for regular expressions",
             ),
+            // An array's elements are compared as the column is.
+            ("SELECT id FROM ci WHERE a = ANY(ARRAY['Q', 'y']) ORDER BY id", "1;2"),
+            ("SELECT id FROM ci WHERE a <> ALL('{Q,y}'::text[]) AND b = ANY(ARRAY['Z', 'x'])", "3"),
+            ("SELECT id FROM ci WHERE NOT (id = 1 OR a >= SOME(ARRAY['R', 'zz'])) ORDER BY id", "2"),
+            ("SELECT id FROM ci WHERE a = ANY(string_to_array('Q,' || b, ',')) ORDER BY id", "1;2;3"),
+            (
+                "SELECT id, a = ANY(string_to_array(b || ',Q', ',')), a <> ALL(ARRAY['y', 'Z']), 'Q' = ANY(string_to_array(a || ',w', ',')) FROM ci ORDER BY id",
+                "1|t|t|t;2|t|t|t;3|t|f|f;4|NULL|NULL|NULL",
+            ),
+            (
+                "SELECT id, GREATEST(a, 'a', 'B', 'c', 'D', 'e', 'F', 'g', 'H', 'i', 'J', 'k', 'L', 'm', 'N', 'o', 'P'), \
+                 LEAST(a, 'r', 'S', 't', 'U', 'v', 'W', 'x', 'Y', 'z', 'R', 's', 'T', 'u', 'V', 'w', 'X') FROM ci ORDER BY id",
+                "1|Q|Q;2|q|q;3|z|r;4|P|r",
+            ),
             // Shown, it is as it was written.
             ("SELECT id, a FROM ci WHERE id < 3 ORDER BY id", "1|Q;2|q"),
             // An explicit collation outranks the column's.
