@@ -77,37 +77,23 @@ fn opens(text: &str, words: &[&str]) -> bool {
 const NO_SUBQUERY: &str = "cannot use subquery in DEFAULT expression";
 
 /// The refusal of the declaration `sql` when a `DEFAULT`, a `CHECK`, a
-/// generation expression, an index or a column's new type in it holds a query
-/// of its own. Asked before the subqueries of a statement are run and their
-/// values put in it: the value of that moment was the default of every row,
-/// and what every later row was checked against.
+/// generation expression or an index's expression in it holds a query of its
+/// own. Asked before the subqueries of a statement are run and their values
+/// put in it: the value of that moment was the default of every row, and what
+/// every later row was checked against. (Not `ALTER … USING` nor an index's
+/// predicate: the calls in those are put in by now, and a function may read a
+/// table.)
 pub(crate) fn written_query_refusal(sql: &str) -> Option<(&'static str, &'static str)> {
     use crate::core::sql_scan::{
         after_leading_comments, is_identifier_byte, matching_close, skip_comment, skip_quoted, starts_with_keyword,
     };
-    // Asked of every statement: most are read no further.
+    if !super::stored_calls::is_declaration(sql) {
+        return None;
+    }
     let sql = after_leading_comments(sql);
-    let alters = starts_with_keyword(sql, "ALTER");
-    if !alters && !starts_with_keyword(sql, "CREATE") {
-        return None;
-    }
-    let mut words = sql.split_whitespace().skip(1);
-    let second = words.next().unwrap_or_default();
-    let of_a_table = alters && second.eq_ignore_ascii_case("TABLE");
-    let third = words.next().unwrap_or_default();
-    if !alters
-        && (second.eq_ignore_ascii_case("INDEX")
-            || (second.eq_ignore_ascii_case("UNIQUE") && third.eq_ignore_ascii_case("INDEX")))
-    {
-        let (keys, predicate) = sql.split_at(super::join::find_keyword(sql, "WHERE", 0).unwrap_or(sql.len()));
-        return if holds_a_query(predicate) {
-            Some(("0A000", "cannot use subquery in index predicate"))
-        } else {
-            holds_a_query(keys).then_some(("0A000", "cannot use subquery in index expression"))
-        };
-    }
-    if !of_a_table && !super::stored_calls::is_declaration(sql) {
-        return None;
+    let second = sql.split_whitespace().nth(1).unwrap_or_default();
+    if starts_with_keyword(sql, "CREATE") && (second.eq_ignore_ascii_case("INDEX") || second.eq_ignore_ascii_case("UNIQUE")) {
+        return holds_a_query(sql).then_some(("0A000", "cannot use subquery in index expression"));
     }
     let bytes = sql.as_bytes();
     let mut at = 0;
@@ -147,8 +133,7 @@ pub(crate) fn written_query_refusal(sql: &str) -> Option<(&'static str, &'static
             at += word;
             continue;
         }
-        let retypes = of_a_table && this.eq_ignore_ascii_case(b"USING");
-        if !retypes && !this.eq_ignore_ascii_case(b"DEFAULT") {
+        if !this.eq_ignore_ascii_case(b"DEFAULT") {
             at += word;
             continue;
         }
@@ -167,13 +152,6 @@ pub(crate) fn written_query_refusal(sql: &str) -> Option<(&'static str, &'static
                 _ => {}
             }
             end += 1;
-        }
-        if retypes {
-            if holds_a_query(&sql[at..end]) {
-                return Some(("0A000", "cannot use subquery in transform expression"));
-            }
-            at += word;
-            continue;
         }
         // (Its constraints, a `CHECK` among them, are not the default.)
         let (_, expression) = super::column_default::split_clause(&sql[at..end]);
@@ -718,9 +696,8 @@ mod tests {
             ("CREATE TABLE t (v int, w int GENERATED ALWAYS AS (v + (VALUES (1))) STORED)", "column generation expression"),
             ("ALTER TABLE t ADD w int GENERATED ALWAYS AS ((select 1)) STORED", "column generation expression"),
             ("ALTER TABLE t ALTER COLUMN w SET EXPRESSION AS ((SELECT 1))", "column generation expression"),
-            ("ALTER TABLE t ALTER v TYPE bigint USING v + (SELECT 1), ADD w int", "transform expression"),
             ("CREATE INDEX ON t ((v + (SELECT 1)))", "index expression"),
-            ("CREATE UNIQUE INDEX i ON t (v) WHERE v > (SELECT 1)", "index predicate"),
+            ("CREATE UNIQUE INDEX i ON t ((v + (SELECT 1)))", "index expression"),
         ] {
             let said = written_query_refusal(sql).map(|(_, message)| message);
             assert_eq!(said, Some(format!("cannot use subquery in {place}").as_str()), "{sql}");
@@ -729,7 +706,8 @@ mod tests {
             "CREATE TABLE t (v int DEFAULT f(1), w text DEFAULT '(SELECT 1)')",
             "CREATE TABLE t (v int DEFAULT 1 CHECK (v > 1), w text CHECK (w <> '(SELECT 1)'))",
             "ALTER TABLE t ADD CHECK (values > 1)",
-            "ALTER TABLE t ALTER v TYPE bigint USING v::bigint",
+            // (As a call of a function that reads a table stands here.)
+            "ALTER TABLE t ALTER v TYPE bigint USING v + (SELECT max(w) FROM s)",
             "CREATE INDEX ON t (values)",
             "CREATE TABLE t AS SELECT v FROM s WHERE v > (SELECT 1)",
             "CREATE TABLE t (p int DEFAULT 1 REFERENCES s ON DELETE SET DEFAULT, \"default\" int)",
