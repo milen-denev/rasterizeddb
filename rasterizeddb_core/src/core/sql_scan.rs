@@ -3486,7 +3486,8 @@ pub fn typed_literals_as_casts(sql: &str) -> Option<String> {
         // `AS OF TIMESTAMP '…'` names a point (`CREATE BRANCH … AS OF
         // TIMESTAMP`, a temporal `FOR SYSTEM_TIME AS OF`), not a value: its
         // reader takes the prefix form, and a cast there is a syntax error.
-        let found = found.filter(|_| !after_as_of(&sql[..i]));
+        // So does `AT TIME '…'` (`RESTORE DATABASE`, `VERIFY BACKUP`).
+        let found = found.filter(|_| !before_a_point(&sql[..i]));
         match found {
             Some((quote, close, cast, modifier, written)) => {
                 let o = out.get_or_insert_with(|| String::with_capacity(sql.len() + 16));
@@ -3601,10 +3602,16 @@ fn date_add_once(sql: &str) -> Option<String> {
     None
 }
 
-/// Whether `before` ends with the words `AS OF` (any case, any spacing).
-fn after_as_of(before: &str) -> bool {
+/// Whether `before` ends with the words `AS OF` or with `AT` (any case, any
+/// spacing). No expression ends in a bare `AT`: `AT TIME ZONE` has the word
+/// `ZONE` before its string, and is no typed literal.
+fn before_a_point(before: &str) -> bool {
     let mut words = before.split_ascii_whitespace().rev();
-    matches!((words.next(), words.next()), (Some(of), Some(r#as)) if of.eq_ignore_ascii_case("OF") && r#as.eq_ignore_ascii_case("AS"))
+    match words.next() {
+        Some(word) if word.eq_ignore_ascii_case("AT") => true,
+        Some(word) if word.eq_ignore_ascii_case("OF") => words.next().is_some_and(|w| w.eq_ignore_ascii_case("AS")),
+        _ => false,
+    }
 }
 
 /// `x = ANY (SELECT …)` and `x = SOME (SELECT …)` as `x IN (SELECT …)`,
@@ -8280,6 +8287,21 @@ mod tests {
             typed_literals_as_casts("SELECT DATE '2024-01-02' AS of_day").as_deref(),
             Some("SELECT '2024-01-02'::date AS of_day")
         );
+    }
+
+    /// Rewritten as a cast, the point of a restore was refused ("AT needs a
+    /// value").
+    #[test]
+    fn typed_literals_after_at_are_points() {
+        for s in [
+            "RESTORE DATABASE TO '/tmp/x' AT TIME '2026-08-20 10:00:00'",
+            "/* a */ RESTORE DATABASE shop TO '/tmp/x' at\n timestamp '2026-08-20T10:00:00Z' WITH (a)",
+            "VERIFY BACKUP AT TIME '2026-08-20T10:00:00Z'",
+            "SELECT t AT TIME ZONE 'UTC' FROM a",
+        ] {
+            assert_eq!(typed_literals_as_casts(s), None, "{s}");
+        }
+        assert_eq!(typed_literals_as_casts("SELECT at, TIME '10:00'").as_deref(), Some("SELECT at, '10:00'::time"));
     }
 
     #[test]
