@@ -1633,5 +1633,10 @@ fn a_crash_inside_a_replay_that_cut_a_file_opens() {
     let mut want = whole[..(10 * stride) as usize].to_vec();
     want.extend_from_slice(&vec![8; 5 * stride as usize]);
     assert!(std::fs::read(&file).unwrap() == want, "the replay did not finish the cut and what follows it");
-    assert_eq!(stored_floor(&file), 10 * stride);
+    assert_eq!(stored_floor(&file), 15 * stride, "the floor of what the replay synced");
+
+    // With the log empty, a loss of any of it is one, not a torn append.
+    File::options().write(true).open(&file).unwrap().set_len(12 * stride + 5).unwrap();
+    let refused = open_and_recover(&path_str(dir.path())).map(|_| ()).expect_err("replayed records are gone");
+    assert!(refused.to_string().contains("durable floor"), "{refused}");
 }

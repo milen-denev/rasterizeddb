@@ -83,7 +83,8 @@
 //! since what was appended after the cut may not be synced. Each open clamps
 //! every floor to its file's length after the cut and forgets files that are
 //! gone, so a floor never outlives the run that could not lower it; and again
-//! after the replay, which cuts files too, before the log is emptied. A crash
+//! after the replay, which cuts files too, before the log is emptied; the files
+//! it wrote and synced take their whole length as their floor there. A crash
 //! inside that replay leaves the floors as they were: a refused file is
 //! checked once more against the lowest cut the log itself holds for it, past
 //! which every byte is in the log.

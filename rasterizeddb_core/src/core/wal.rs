@@ -3521,7 +3521,7 @@ impl Wal {
         resolve: impl Fn(u64) -> Option<PathBuf>,
         upto: Option<u64>,
     ) -> io::Result<RecoveryStats> {
-        Self::replay_log(path.as_ref(), resolve, upto, None, None, None)
+        Self::replay_log(path.as_ref(), resolve, upto, None, None, None, &mut Vec::new())
     }
 
     /// [`Wal::recover_upto`] over files restored from a copy taken when the
@@ -3548,7 +3548,7 @@ impl Wal {
         upto: Option<u64>,
         copied_at: u64,
     ) -> io::Result<RecoveryStats> {
-        Self::replay_log(path.as_ref(), resolve, upto, Some(copied_at), None, None)
+        Self::replay_log(path.as_ref(), resolve, upto, Some(copied_at), None, None, &mut Vec::new())
     }
 
     /// [`Wal::recover_restoring`] over only the records `span` selects
@@ -3561,7 +3561,7 @@ impl Wal {
         copied_at: u64,
         span: &ReplaySpan,
     ) -> io::Result<RecoveryStats> {
-        Self::replay_log(path.as_ref(), resolve, upto, Some(copied_at), Some(span), None)
+        Self::replay_log(path.as_ref(), resolve, upto, Some(copied_at), Some(span), None, &mut Vec::new())
     }
 
     /// [`Wal::recover_span`] that also leaves out every commit stamped after
@@ -3577,7 +3577,7 @@ impl Wal {
         span: &ReplaySpan,
         until: Option<TimeCut>,
     ) -> io::Result<RecoveryStats> {
-        Self::replay_log(path.as_ref(), resolve, upto, Some(copied_at), Some(span), until)
+        Self::replay_log(path.as_ref(), resolve, upto, Some(copied_at), Some(span), until, &mut Vec::new())
     }
 
     /// [`Wal::recover_upto`] with [`Wal::recover_span_until`]'s time cut.
@@ -3587,10 +3587,13 @@ impl Wal {
         upto: Option<u64>,
         until: Option<TimeCut>,
     ) -> io::Result<RecoveryStats> {
-        Self::replay_log(path.as_ref(), resolve, upto, None, None, until)
+        Self::replay_log(path.as_ref(), resolve, upto, None, None, until, &mut Vec::new())
     }
 
     /// [`Wal::recover_upto`], and with `copied_at`, [`Wal::recover_restoring`].
+    /// `synced` takes the ids of the files it wrote, all durable when it
+    /// returns `Ok`.
+    #[allow(clippy::too_many_arguments)]
     fn replay_log(
         path: &Path,
         resolve: impl Fn(u64) -> Option<PathBuf>,
@@ -3598,6 +3601,7 @@ impl Wal {
         copied_at: Option<u64>,
         span: Option<&ReplaySpan>,
         until: Option<TimeCut>,
+        synced: &mut Vec<u64>,
     ) -> io::Result<RecoveryStats> {
         let inside = |ordinal: u64| span.is_none_or(|s| s.contains(ordinal));
         let mut stats = RecoveryStats::default();
@@ -3804,9 +3808,11 @@ impl Wal {
         }
 
         // Recovery is only complete once what it wrote is itself durable.
-        for target in open_files.values_mut().flatten() {
+        for (file_id, target) in &open_files {
+            let Some(target) = target else { continue };
             let _synced = crate::core::sync_audit::note_file("wal.recover.data_file", target);
             target.sync_data()?;
+            synced.push(*file_id);
         }
 
         Ok(stats)
@@ -4493,7 +4499,8 @@ pub fn open_and_recover(dir: &str) -> io::Result<(Arc<Wal>, RecoveryStats)> {
     cut_torn_tails_before_replay(dir, &wal)?;
 
     let files = wal.clone();
-    let stats = Wal::recover(&wal_path, move |id| files.resolve_for_replay(id))?;
+    let mut synced = Vec::new();
+    let stats = Wal::replay_log(&wal_path, move |id| files.resolve_for_replay(id), None, None, None, None, &mut synced)?;
 
     // Resume the commit sequence where the previous run left off, so it stays
     // monotonic across restarts and can serve as a durable point-in-time token.
@@ -4523,7 +4530,7 @@ pub fn open_and_recover(dir: &str) -> io::Result<(Arc<Wal>, RecoveryStats)> {
         );
         // The replay may have cut files below their floors, and once the log is
         // gone nothing says so.
-        settle_floors_after_replay(dir, &wal)?;
+        settle_floors_after_replay(dir, &wal, &synced)?;
         #[cfg(test)]
         test_hooks::BEFORE_REPLAYED_LOG_DROPPED.with(|hook| {
             if let Some(f) = hook.borrow_mut().as_mut() {
@@ -4619,16 +4626,30 @@ fn committed_cuts(path: &Path) -> io::Result<HashMap<u64, u64>> {
     Ok(lowest)
 }
 
-/// Clamps the floors to the files a replay left, and stores them before its
+/// Takes the lengths a replay left as the floors, and stores them before its
 /// log is emptied. A crash before the store replays the same log again.
+///
+/// Raised as well as lowered for the files it wrote, `synced`: they are
+/// durable to their ends, and with the log goes the only other copy. Left at a
+/// cut the file has since grown past, the floor would let a later loss of
+/// those records pass for a torn append.
 ///
 /// Where they cannot be stored, the file on disk goes instead: without it the
 /// next open checks nothing, while one naming a floor above a file it was
 /// rightly cut below would refuse the database after its next torn append.
-fn settle_floors_after_replay(dir: &str, wal: &Wal) -> io::Result<()> {
-    use crate::core::torn_tail::Floors;
+fn settle_floors_after_replay(dir: &str, wal: &Wal, synced: &[u64]) -> io::Result<()> {
+    use crate::core::torn_tail::{FileIdentity, Floors, classify_path};
     let mut floors = wal.floors.lock();
     let at = Floors::path_for(&wal.path);
+    for &file_id in synced {
+        if let Some(path) = wal.resolve_for_replay(file_id)
+            && let Some(kind) = classify_path(&path)
+            && let Ok(meta) = std::fs::metadata(&path)
+        {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            floors.set(FileIdentity::of(&path, &meta), &name, kind.whole(meta.len()));
+        }
+    }
     floors.reconcile(Path::new(dir));
     // Compared with the disk's: the store before the replay may have failed.
     if Floors::load(&at) == *floors {
