@@ -134,6 +134,8 @@ those, the server keeps a small filter in memory, about two bytes a row, made wh
   that key, also for random ids. This is done for integer, text and uuid columns.
 - **An `UPDATE` that shifts a key**, such as `SET id = id + 1`, may fail with `23505` on a row it has not
   come to yet, as in PostgreSQL.
+- `INSERT … ON CONFLICT … DO UPDATE` waits for a session that is changing the row, and goes on from what
+  it left, also on a table with triggers or row-level security.
 - `UNIQUE NULLS NOT DISTINCT` is refused, as on every table.
 - Row locks go by all the values of a row, with a key as without one. See [Locking rows](#locking-rows).
 

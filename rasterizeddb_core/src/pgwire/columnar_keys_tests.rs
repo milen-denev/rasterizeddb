@@ -559,6 +559,88 @@ async fn a_key_is_kept_with_row_security() {
     }
 }
 
+/// Upserts of the same rows from several sessions, with a trigger and with
+/// a policy: each waits for the row and counts on from what it finds there,
+/// as in a row table and in PostgreSQL. In REPEATABLE READ one that comes
+/// second is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn upserts_with_triggers_or_policies_wait_for_the_row() {
+    let _on = SWITCH.read().await;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE ROLE up_w").await;
+    ok(&db, &mut s, "CREATE FUNCTION up_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.seen = NEW.seen + 1; RETURN NEW; END $$").await;
+    for (kind, using) in [("heap", ""), ("only", " USING column_only")] {
+        for with in ["trigger", "policy"] {
+            let t = format!("up_{kind}_{with}");
+            ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT PRIMARY KEY, n INT, seen INT){using}")).await;
+            ok(&db, &mut s, &format!("INSERT INTO {t} SELECT i, 0, 0 FROM generate_series(1, 200) i")).await;
+            if kind == "only" {
+                move_now(&db, &t).await;
+            }
+            if with == "trigger" {
+                ok(&db, &mut s, &format!("CREATE TRIGGER up BEFORE UPDATE ON {t} FOR EACH ROW EXECUTE FUNCTION up_f()")).await;
+            } else {
+                ok(&db, &mut s, &format!("GRANT ALL ON {t} TO up_w")).await;
+                ok(&db, &mut s, &format!("ALTER TABLE {t} ENABLE ROW LEVEL SECURITY")).await;
+                ok(&db, &mut s, &format!("CREATE POLICY up ON {t} USING (id > 0) WITH CHECK (id > 0)")).await;
+            }
+            let as_writer = |s: &mut Session| {
+                if with == "policy" {
+                    s.state.principal = Principal { name: "up_w".to_string(), superuser: false, authenticated: true };
+                }
+            };
+            let mut writers = Vec::new();
+            for w in 0..4 {
+                let (db, t) = (db.clone(), t.clone());
+                let mut s = session(&db);
+                as_writer(&mut s);
+                writers.push(tokio::spawn(async move {
+                    for i in 0..30 {
+                        // Two rows that are there and one that the first makes.
+                        let id = [1, 2, 500][(i + w) % 3];
+                        let sql = format!("INSERT INTO {t} AS x VALUES ({id}, 1, 0) ON CONFLICT (id) DO UPDATE SET n = x.n + excluded.n");
+                        assert_eq!(said(&db, &mut s, &sql).await, "INSERT 0 1", "{sql}");
+                    }
+                }));
+            }
+            for w in writers {
+                w.await.unwrap();
+            }
+            let sum = format!("SELECT sum(n), sum(seen), count(*) FROM {t}");
+            // (The one insert fires no `UPDATE` trigger.)
+            let want = if with == "trigger" { "120|119|201" } else { "120|0|201" };
+            assert_eq!(line(&db, &mut s, &sum).await, want, "{t}");
+
+            // One that has changed the row and not ended.
+            let mut b = session(&db);
+            as_writer(&mut b);
+            for (level, end, want) in [
+                ("READ COMMITTED", "COMMIT", "INSERT 0 1"),
+                ("READ COMMITTED", "ROLLBACK", "INSERT 0 1"),
+                ("REPEATABLE READ", "COMMIT", "40001"),
+            ] {
+                ok(&db, &mut b, &format!("BEGIN ISOLATION LEVEL {level}")).await;
+                ok(&db, &mut b, &format!("SELECT count(*) FROM {t}")).await;
+                ok(&db, &mut s, "BEGIN").await;
+                ok(&db, &mut s, &format!("UPDATE {t} SET n = 1000 WHERE id = 7")).await;
+                let sql = format!("INSERT INTO {t} AS x VALUES (7, 1, 0) ON CONFLICT (id) DO UPDATE SET n = x.n + excluded.n");
+                let begun = std::time::Instant::now();
+                let (got, ()) = tokio::join!(said(&db, &mut b, &sql), async {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    ok(&db, &mut s, end).await;
+                });
+                let case = format!("{t}, {level}, {end}: {got}");
+                assert!(begun.elapsed() >= Duration::from_millis(200), "{case}: did not wait");
+                assert!(got.starts_with(want), "{case}");
+                ok(&db, &mut b, if want == "40001" { "ROLLBACK" } else { "COMMIT" }).await;
+                let n = one(&db, &mut s, &format!("SELECT n FROM {t} WHERE id = 7")).await;
+                assert_eq!(n, if want == "40001" { "1000" } else if end == "COMMIT" { "1001" } else { "1002" }, "{case}");
+            }
+        }
+    }
+}
+
 /// A key over a column that was added with a `DEFAULT`: the row groups there
 /// before have its value in memory alone, and hold their keys as others do.
 #[tokio::test(flavor = "multi_thread")]

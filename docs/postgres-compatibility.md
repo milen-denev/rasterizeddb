@@ -1190,7 +1190,8 @@ is, without a parent.
 A table without a primary key takes row triggers and policies too. Its rows are
 found by all their values, each with a read of the table, and cannot be locked:
 when another session writes one meanwhile the statement fails with `40001`, to be
-run again.
+run again. The same goes for an `UPDATE`, `DELETE` or `MERGE` of a column-only table
+with row triggers or policies; its `INSERT … ON CONFLICT … DO UPDATE` waits.
 
 `INSERT … ON CONFLICT … DO UPDATE` fires the statement-level `UPDATE` triggers
 whether or not a row conflicts, and the row-level ones for each row it

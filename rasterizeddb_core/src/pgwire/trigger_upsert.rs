@@ -227,7 +227,7 @@ impl DoUpdate<'_> {
         with_generated(database, state, schema, fields, row, &read).await
     }
 
-    /// The row `proposed` conflicts with, locked where a key names it;
+    /// The row `proposed` conflicts with, locked where it can be;
     /// `None` when it is there no more.
     pub(super) async fn conflicting(
         &self,
@@ -238,7 +238,10 @@ impl DoUpdate<'_> {
         fields: &[SchemaField],
         proposed: &Values,
     ) -> io::Result<Result<Option<Values>, Failure>> {
-        let lock = if key_columns(schema).is_some() { " FOR UPDATE" } else { "" };
+        // (A column-only table's rows are locked by their values: the row
+        // read here is written by all of them.)
+        let lockable = key_columns(schema).is_some() || schema.special.is_column_only();
+        let lock = if lockable { " FOR UPDATE" } else { "" };
         let columns = fields.iter().map(|f| quote_ident(&f.name)).collect::<Vec<_>>().join(", ");
         for (key, predicate) in &self.arbiters {
             // An index over an expression keeps it in a column no client
@@ -332,7 +335,7 @@ impl DoUpdate<'_> {
             Ok(rows) => (rows.types, rows.rows.into_iter().next()),
             Err(e) => return Ok(Err(failure(e))),
         };
-        // Only a row no key names, and so not locked, can have changed.
+        // Only a row that was not locked can have changed.
         let Some(row) = row else {
             return Ok(Err(("40001".into(), "could not serialize access due to concurrent update".into())));
         };
