@@ -866,6 +866,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_value_goes_without_the_name_a_rewrite_gave_it() {
+        assert_eq!(without_a_name("(SELECT sum(v) AS x FROM s) AS \"sum\""), "(SELECT sum(v) AS x FROM s)");
+        assert_eq!(without_a_name("CAST(20 AS bigint)"), "CAST(20 AS bigint)");
+    }
+
+    #[test]
+    fn a_text_of_the_session_is_no_number() {
+        let said = mistyped("current_user", "a", &DbType::I32).unwrap();
+        assert_eq!(said, "42804: column \"a\" is of type integer but default expression is of type name");
+        assert_eq!(mistyped("current_user", "a", &DbType::STRING), None);
+        assert_eq!(mistyped("pg_backend_pid()", "a", &DbType::I64), None);
+        assert_eq!(mistyped("7", "a", &DbType::I32), None);
+    }
+
+    #[test]
     fn a_query_in_parentheses_is_told_from_its_words() {
         for text in ["CAST((SELECT v FROM s) AS int)", "f(( /* a */ select 1))", "EXISTS (SELECT 1 FROM s)", "(WITH x AS (SELECT 1) TABLE x)"] {
             assert!(holds_a_query(text), "{text}");

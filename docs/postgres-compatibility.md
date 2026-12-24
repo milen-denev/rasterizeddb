@@ -1130,6 +1130,36 @@ here can read is refused where it is declared, always with 0A000, rather than
 stored unenforced. Not yet supported: a `CASE` whose branches are themselves
 conditions (`CASE WHEN a THEN b > 0 ELSE true END`).
 
+#### Functions that read a table
+
+A `CHECK`, a `GENERATED ALWAYS AS (…) STORED` column and the expression of a
+unique index may call a function that reads a table, and a `CHECK` may name
+the session (`CHECK (owner = current_user)`). The function is run for each row
+that is written, with the rights and the row security of the role that writes,
+in the transaction of the write. In a generated column and an index it must be
+`IMMUTABLE` (42P17). An `UPDATE` asks such a check again whichever column it
+sets, as PostgreSQL does. `ALTER TABLE … ALTER COLUMN … TYPE … USING f(a)`
+may call one too; it is run once for each different set of arguments. A
+replica and the members of a Raft group get the values, not the call.
+
+What is refused with 0A000:
+- in a table whose partitions the engine keeps itself (`PARTITION BY` with a
+  number of partitions; a table with `PARTITION OF` partitions takes them);
+- a function that is `STABLE` or `IMMUTABLE` and reads the table being
+  written: declare it `VOLATILE`;
+- a function whose body has a `WITH`, or is PL/pgSQL that cannot be written as
+  one query;
+- while the table is replicated and has rows: such an `ALTER … USING`, `ADD
+  COLUMN … GENERATED` and `SET EXPRESSION`. Add a plain column and fill it
+  with an `UPDATE`;
+- more than 100,000 different sets of arguments in one `ALTER TABLE`;
+- the `WHERE` of a unique index;
+- an `UPDATE` of several rows by an embedded program that runs without a
+  session. Name one row by its key, or use a connection.
+
+A function is called even where PostgreSQL would not come to it, as in the
+second half of `a IS NULL OR f(a) > 0`: one that fails there fails the write.
+
 #### Regular expressions in a CHECK
 
 A pattern is translated from PostgreSQL's dialect (its ARE) into one this
@@ -1962,9 +1992,8 @@ the native protocol, and the MySQL and SQL Server front ends.
     `trust` server before its first `CREATE ROLE`, is not asked.
   - A column `DEFAULT` whose function reads a table is worked out with the
     policies that hold the writer, or the owner of a view or a `SECURITY
-    DEFINER` function it goes through. One whose policy asks a setting of the
-    session (`current_setting`) is refused (0A000), and so is one that a
-    partitioned table's own statements work out. An index over `f()` when `f`
+    DEFINER` function it goes through. One that a partitioned table's own
+    statements work out is refused (0A000). An index over `f()` when `f`
     reads such a table is refused, and `ALTER TABLE … ALTER COLUMN … TYPE …
     USING f(a)`; with constant arguments and a function declared `STABLE` or
     `IMMUTABLE` the `ALTER` works. There a PL/pgSQL body of several statements

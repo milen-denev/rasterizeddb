@@ -1034,6 +1034,16 @@ mod tests {
     /// on a sequence nothing else reads.
     const NO_DB: u64 = u64::MAX;
 
+    #[test]
+    fn a_bare_number_no_integer_column_holds_is_told() {
+        assert_eq!(out_of_range("99999999999", &DbType::I32).as_deref(), Some("integer out of range"));
+        assert_eq!(out_of_range("(-40000)", &DbType::I16).as_deref(), Some("smallint out of range"));
+        assert_eq!(out_of_range("99999999999999999999", &DbType::I64).as_deref(), Some("bigint out of range"));
+        for (text, db_type) in [("-32768", DbType::I16), ("99999999999", DbType::I64), ("1e30", DbType::I32), ("99999999999", DbType::F64), ("", DbType::I32)] {
+            assert_eq!(out_of_range(text, &db_type), None, "{text}");
+        }
+    }
+
     /// Checking a `DEFAULT nextval('…')` takes no value from the sequence:
     /// it used to, so a table declared with one wrote 2 into its first row.
     #[test]
