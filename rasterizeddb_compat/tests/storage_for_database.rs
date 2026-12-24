@@ -169,6 +169,9 @@ async fn a_move_for_another_database_gives_its_lock_back() {
     run(&admin, &format!("STORAGE MOVE TABLE mv TO '{disk}' FOR DATABASE q3")).await;
     assert_eq!(rows(&q3, "SELECT count(*) FROM mv").await, vec!["100"]);
     run(&q3, "INSERT INTO mv VALUES (1000, 'after')").await;
+    // Its lock is on the whole table: it waited until a restart in 1.2.9.
+    run(&q3, "CREATE INDEX mv_v ON mv (v)").await;
+    assert_eq!(rows(&q3, "SELECT id FROM mv WHERE v = 'after'").await, vec!["1000"]);
 
     run(&admin, &format!("STORAGE MOVE PARTITION parts FOR (id = 1) TO '{disk}' FOR DATABASE q3")).await;
     run(&q3, "INSERT INTO parts VALUES (1000)").await;
