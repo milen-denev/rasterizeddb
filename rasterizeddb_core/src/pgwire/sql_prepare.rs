@@ -42,7 +42,8 @@ fn name(text: &str) -> Option<(String, &str)> {
         let end = text[1..].find('"')? + 1;
         return Some((text[1..end].to_string(), &text[end + 1..]));
     }
-    let len = text.bytes().take_while(|b| is_identifier_byte(*b)).count();
+    // `p$1` is one name; `$1` alone is none.
+    let len = text.bytes().enumerate().take_while(|(i, b)| is_identifier_byte(*b) || (*i > 0 && *b == b'$')).count();
     (len > 0).then(|| (text[..len].to_ascii_lowercase(), &text[len..]))
 }
 
@@ -233,6 +234,16 @@ mod tests {
         assert_eq!(parse("EXECUTE p").unwrap().unwrap(), SqlPrepare::Execute { name: "p".into(), args: vec![] });
         assert_eq!(parse("DEALLOCATE PREPARE p").unwrap().unwrap(), SqlPrepare::Deallocate { name: Some("p".into()) });
         assert_eq!(parse("DEALLOCATE ALL").unwrap().unwrap(), SqlPrepare::Deallocate { name: None });
+        // A `$` inside a bare name is a part of it, as in a quoted one.
+        assert_eq!(
+            parse("PREPARE P$1 (int) AS SELECT $1").unwrap().unwrap(),
+            SqlPrepare::Prepare { name: "p$1".into(), types: vec!["int".into()], body: "SELECT $1".into() }
+        );
+        assert_eq!(parse("EXECUTE p$1(5)").unwrap().unwrap(), SqlPrepare::Execute { name: "p$1".into(), args: vec!["5".into()] });
+        assert_eq!(parse("EXECUTE \"p$1\"").unwrap().unwrap(), SqlPrepare::Execute { name: "p$1".into(), args: vec![] });
+        assert_eq!(parse("DEALLOCATE p$1").unwrap().unwrap(), SqlPrepare::Deallocate { name: Some("p$1".into()) });
+        assert!(parse("EXECUTE $1").unwrap().is_err());
+        assert_eq!(executed("EXECUTE p$1"), Some("p$1".into()));
         assert_eq!(parse("PREPARE TRANSACTION 'x'"), None);
         assert_eq!(parse("SELECT 1"), None);
     }
