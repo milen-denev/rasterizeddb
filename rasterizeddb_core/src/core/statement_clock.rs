@@ -51,15 +51,50 @@ impl StatementClock {
     }
 }
 
-tokio::task_local! {
-    static CLOCK: Option<StatementClock>;
-    /// Set for the whole of a MySQL or SQL Server session.
-    static FRONT_END: ();
+/// Whose session it is, as [`front_end`] tells it.
+#[derive(Default)]
+struct Session {
+    /// The client came to this server's own MySQL or SQL Server port.
+    own: bool,
+    /// The session says it runs for such a client ([`FRONT_END_PARAMETER`]).
+    asked: std::cell::Cell<bool>,
 }
 
-/// Runs `f`, a session of the MySQL or SQL Server protocol.
-pub fn for_front_end<F: Future>(f: F) -> impl Future<Output = F::Output> {
-    FRONT_END.scope((), f)
+tokio::task_local! {
+    static CLOCK: Option<StatementClock>;
+    /// Set for the whole of a session, of any protocol.
+    static SESSION: Session;
+}
+
+/// The session parameter that says the session runs for a client of the
+/// MySQL or SQL Server protocol: a front-end node's sessions run on the
+/// cluster, where no task-local of that node reaches. Any client may set it.
+/// It chooses how that client's own statements are read, and must never
+/// decide what a role may do.
+pub(crate) const FRONT_END_PARAMETER: &str = "rdb.front_end";
+
+/// Runs `f`, a session; `front_end` for one of the MySQL or SQL Server
+/// protocol.
+pub fn session<F: Future>(front_end: bool, f: F) -> impl Future<Output = F::Output> {
+    SESSION.scope(Session { own: front_end, ..Default::default() }, f)
+}
+
+/// The session's [`FRONT_END_PARAMETER`], from here on. Nothing outside
+/// [`session`].
+pub(crate) fn ask_front_end(on: bool) {
+    let _ = SESSION.try_with(|s| s.asked.set(on));
+}
+
+/// Whether the session, whatever statement it is in, is a MySQL or SQL
+/// Server client's.
+pub(crate) fn session_front_end() -> bool {
+    SESSION.try_with(|s| s.own || s.asked.get()).unwrap_or(false)
+}
+
+/// `f`, the engine's own work, whatever client's session it is done in: no
+/// statement's clock, no zone and no front end.
+pub(crate) fn for_no_client<R>(f: impl FnOnce() -> R) -> R {
+    SESSION.sync_scope(Session::default(), || on_thread(None, || crate::core::session_zone::in_utc(f)))
 }
 
 /// Whether this runs for a MySQL or SQL Server client, whose statements keep
@@ -67,7 +102,7 @@ pub fn for_front_end<F: Future>(f: F) -> impl Future<Output = F::Output> {
 /// the statement's clock too, which a worker has and the session's mark it
 /// has not.
 pub fn front_end() -> bool {
-    FRONT_END.try_with(|_| ()).is_ok() || current().is_some_and(|c| c.front_end)
+    session_front_end() || current().is_some_and(|c| c.front_end)
 }
 
 /// Whether a literal may say `now` or `today` here (`date_input`).
@@ -118,9 +153,11 @@ pub fn on_thread<R>(clock: Option<StatementClock>, f: impl FnOnce() -> R) -> R {
 /// The statement's sequences go with it (`sequence::session::inherit`): a
 /// worker evaluating `nextval('s')` for its rows draws from them. So does its
 /// cancel signal (`cancel::inherit`): an expression a worker computes, and
-/// what one row can take long over (`core::js`), ends with the statement.
+/// what one row can take long over (`core::js`), ends with the statement. And
+/// so does whose session it is, for what runs with no clock set.
 pub fn inherit<F: Future>(f: F) -> impl Future<Output = F::Output> {
-    CLOCK.scope(current(), crate::core::cancel::inherit(crate::core::rql::sequence::session::inherit(f)))
+    let f = crate::core::cancel::inherit(crate::core::rql::sequence::session::inherit(f));
+    session(front_end(), CLOCK.scope(current(), f))
 }
 
 #[cfg(test)]
@@ -142,6 +179,33 @@ mod tests {
         // Outside a statement: the wall clock.
         assert!(transaction_us() > 1_600_000_000_000_000);
         assert_eq!(current(), None);
+    }
+
+    #[tokio::test]
+    async fn a_front_ends_session_is_known_with_and_without_a_clock() {
+        assert!(!front_end());
+        session(false, async {
+            assert!(!front_end(), "a PostgreSQL client's");
+            ask_front_end(true);
+            assert!(front_end(), "until it says otherwise");
+            assert!(tokio::spawn(inherit(async { front_end() })).await.unwrap(), "a worker has it before a clock is set");
+            assert!(!for_no_client(front_end));
+            assert!(front_end());
+            ask_front_end(false);
+            assert!(!front_end());
+        })
+        .await;
+        session(true, async {
+            ask_front_end(false);
+            assert!(front_end(), "its own port decides");
+            let clock = StatementClock::starting(None);
+            assert!(clock.front_end);
+            // A thread has the clock alone.
+            assert!(std::thread::scope(|s| s.spawn(|| on_thread(Some(clock), front_end)).join().unwrap()));
+        })
+        .await;
+        ask_front_end(true);
+        assert!(!front_end(), "outside a session there is nothing to tell");
     }
 
     #[test]

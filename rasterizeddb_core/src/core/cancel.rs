@@ -1335,6 +1335,11 @@ pub struct SessionCancel {
     /// so every shard's part of one fan-out answers for one epoch's ranges.
     #[cfg(feature = "sharding")]
     pub part_owned: std::sync::Mutex<Option<std::sync::Arc<crate::core::shard::ownership::Ownership>>>,
+    /// The session's zone, and whether it is a MySQL or SQL Server client's
+    /// (`statement_clock::front_end`): what its statements' parts on the
+    /// other shards are read by.
+    #[cfg(feature = "sharding")]
+    pub read_by: std::sync::Mutex<(crate::core::session_zone::SessionZone, bool)>,
     /// What the session has to tell its gateway, sent with its next answer
     /// (`pgwire::gateway_report`); `None` for one whose gateway did not ask.
     #[cfg(feature = "sharding")]
@@ -1405,6 +1410,8 @@ impl SessionCancel {
             fan_out_part: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "sharding")]
             part_owned: std::sync::Mutex::new(None),
+            #[cfg(feature = "sharding")]
+            read_by: std::sync::Mutex::new(Default::default()),
             #[cfg(feature = "sharding")]
             reports: std::sync::Mutex::new(None),
         }
