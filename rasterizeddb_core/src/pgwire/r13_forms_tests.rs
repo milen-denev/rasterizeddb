@@ -108,6 +108,11 @@ async fn a_lock_after_the_parentheses_is_taken() {
         ok(&db, &mut s, "ROLLBACK").await;
         assert_eq!(cells(&db, &mut other, "SELECT id FROM rt WHERE id = 1 FOR SHARE NOWAIT").await, ["1"], "{sql}");
     }
+    // A write in the WITH happens once or not at all.
+    let writes = "WITH d AS (INSERT INTO nk VALUES (9, 9) RETURNING a) SELECT rt.id FROM rt, d WHERE rt.id = 1 FOR UPDATE";
+    let (code, message) = refused(&db, &mut s, writes).await;
+    assert_eq!(code, "0A000", "{message}");
+    assert_eq!(cells(&db, &mut s, "SELECT count(*) FROM nk WHERE a = 9").await, ["0"]);
 }
 
 /// Wherever the clause is written, a role is given the rows that the policies
@@ -188,6 +193,8 @@ async fn a_subquery_reads_the_rows_around_it() {
         ("SELECT id FROM rt WHERE EXISTS (SELECT id INTERSECT SELECT 2) ORDER BY id", &["2"]),
         ("SELECT id FROM rt WHERE NOT EXISTS (SELECT rid FROM ru WHERE rid = rt.id EXCEPT SELECT 1) ORDER BY id", &["1", "2", "4", "5"]),
         ("SELECT id, EXISTS (SELECT rid FROM ru WHERE rid = rt.id EXCEPT SELECT 1) FROM rt ORDER BY id", &["1,f", "2,f", "3,t", "4,f", "5,f"]),
+        ("SELECT EXISTS (SELECT 1, 1 EXCEPT SELECT 1, 1), EXISTS (SELECT id, id FROM rt EXCEPT SELECT 1, 1)", &["f,t"]),
+        ("SELECT id FROM rt WHERE EXISTS (SELECT rt.id, rt.id INTERSECT SELECT rid, rid FROM ru) ORDER BY id", &["1", "3"]),
     ];
     all_answer(&db, &mut s, cases).await;
     // A table without a key, whose rows the values are read for one by one.

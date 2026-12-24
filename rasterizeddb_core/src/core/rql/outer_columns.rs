@@ -488,7 +488,8 @@ impl Ctx<'_, '_> {
             self.walk(list_end, end, &scope, outers);
             return;
         };
-        if !outers.is_empty() {
+        // (What is written while a `*` is read is dropped.)
+        if !outers.is_empty() && self.within_stars == 0 {
             self.name_a_star(select_list_at, start + from, start, end, outers);
         }
         let from_end = AFTER_FROM.iter().filter_map(|kw| find_keyword(body, kw, from + 4)).min().unwrap_or(body.len());

@@ -1357,7 +1357,7 @@ pub fn from_less_exists(sql: &str) -> Option<String> {
             if whole {
                 let inner = from_less_exists(inner).map_or(Cow::Borrowed(inner), Cow::Owned);
                 out.push_str(&sql[copied..open]);
-                out.push_str(&format!("(SELECT 1 FROM ({inner}) AS __set)"));
+                out.push_str(&format!("({})", rows_of_a_set(&inner)));
                 copied = close + 1;
                 i = close + 1;
                 continue;
@@ -1390,6 +1390,37 @@ pub fn from_less_exists(sql: &str) -> Option<String> {
     }
     out.push_str(&sql[copied..]);
     Some(out)
+}
+
+/// For [`from_less_exists`]: a row for each of the set operation `inner`. Two
+/// columns of one name (`SELECT 1, 1 EXCEPT …`), which no derived table may
+/// have, are given names of their own.
+fn rows_of_a_set(inner: &str) -> String {
+    use crate::core::rql::join::find_keyword;
+    let plain = format!("SELECT 1 FROM ({inner}) AS __set");
+    // (An `ORDER BY` reads the names it has.)
+    if !starts_with_keyword(inner, "SELECT") || find_keyword(inner, "ORDER", 0).is_some() {
+        return plain;
+    }
+    let list_at = "SELECT".len();
+    let list_end = ["FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "UNION", "INTERSECT", "EXCEPT"]
+        .iter()
+        .filter_map(|kw| find_keyword(inner, kw, list_at))
+        .min()
+        .unwrap_or(inner.len());
+    let list = &inner[list_at..list_end];
+    let width = split_top_level(list, b',').len();
+    if width < 2 {
+        return plain;
+    }
+    if let Some(items) = crate::core::rql::outer_columns::select_items(list) {
+        let names: std::collections::HashSet<&str> = items.iter().map(|(name, _)| name.as_str()).collect();
+        if names.len() == items.len() {
+            return plain;
+        }
+    }
+    let names: Vec<String> = (1..=width).map(|n| format!("__c{n}")).collect();
+    derived_column_lists(&format!("{plain}({})", names.join(", "))).unwrap_or(plain)
 }
 
 /// For [`from_less_exists`]: `Some(None)` when `inner` is a `SELECT` with
@@ -5089,8 +5120,9 @@ pub fn nested_branch_parentheses(sql: &str) -> std::borrow::Cow<'_, str> {
     // may have a clause after its own: `IN ((SELECT … LIMIT 3) ORDER BY 1)`.
     let branches = ["UNION", "INTERSECT", "EXCEPT"].iter().any(|kw| contains_ignore_ascii_case(sql, kw.as_bytes()));
     let goes_on = |text: &str, open: usize| {
+        // (So many parentheses and no more: each of a long run is asked.)
         let first = text[open + 1..].trim_start();
-        let query = first.trim_start_matches(|c: char| c == '(' || c.is_ascii_whitespace());
+        let query = &first[first.bytes().take(64).take_while(|b| *b == b'(' || b.is_ascii_whitespace()).count()..];
         first.starts_with('(')
             && ["SELECT", "WITH", "TABLE"].iter().any(|kw| starts_with_keyword(query, kw))
             && matching_close(first, 0).is_some_and(|close| OUTER_CLAUSES.iter().any(|kw| starts_with_keyword(first[close + 1..].trim_start(), kw)))
@@ -10368,6 +10400,15 @@ mod from_less_exists_tests {
             Some("SELECT a FROM t WHERE EXISTS (SELECT 1 FROM (SELECT t.a EXCEPT SELECT b FROM u) AS __set)")
         );
         assert_eq!(from_less_exists("SELECT EXISTS (SELECT 1 FROM (SELECT 1 INTERSECT SELECT 2) q)"), None);
+        // Two columns of one name have names of their own there.
+        assert_eq!(
+            from_less_exists("SELECT EXISTS (SELECT 1, 1 EXCEPT SELECT a, a FROM t)").as_deref(),
+            Some("SELECT EXISTS (SELECT 1 FROM (SELECT 1 AS __c1, 1 AS __c2 EXCEPT SELECT a, a FROM t) AS __set)")
+        );
+        assert_eq!(
+            from_less_exists("SELECT EXISTS (SELECT a, b FROM t EXCEPT SELECT 1, 2 ORDER BY a)").as_deref(),
+            Some("SELECT EXISTS (SELECT 1 FROM (SELECT a, b FROM t EXCEPT SELECT 1, 2 ORDER BY a) AS __set)")
+        );
     }
 }
 

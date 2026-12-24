@@ -271,7 +271,9 @@ pub(crate) fn distinct_queries(sql: &str) -> Result<Option<String>, String> {
             let last = if a_branch { after(&["ORDER", "LIMIT", "OFFSET", "FETCH"]) } else { None };
             let closed = (at..t.t.len()).find(|&i| t.kind(i) == Some(Kind::Close) && t.t[i].mate < at);
             let conflict = after(&["CONFLICT"]).filter(|&i| t.is(i - 1, "ON")).map(|i| i - 1);
-            let end = [after(SETS), last, after(&["RETURNING"]), conflict, closed].into_iter().flatten().map(|i| t.t[i].start).min();
+            // `CREATE TABLE … AS … WITH [NO] DATA`.
+            let data = after(&["WITH"]).filter(|&i| t.is_any(i + 1, &["NO", "DATA"]));
+            let end = [after(SETS), last, after(&["RETURNING"]), conflict, data, closed].into_iter().flatten().map(|i| t.t[i].start).min();
             let end = end.unwrap_or_else(|| current.trim_end().trim_end_matches(';').len());
             let start = t.t[at].start;
             // Asked only whether a row is there, or a value among them.
@@ -1182,6 +1184,10 @@ mod tests {
                 "SELECT x.v FROM (SELECT DISTINCT max(a) AS v FROM t GROUP BY g) x JOIN u ON u.id = x.v",
                 r#"SELECT x.v FROM (SELECT DISTINCT __d0 AS "v" FROM (SELECT max(a) AS __d0 FROM t GROUP BY g) __distinct ) x JOIN u ON u.id = x.v"#,
             ),
+            (
+                "CREATE TABLE c AS SELECT DISTINCT count(*) AS n FROM t GROUP BY g WITH NO DATA",
+                r#"CREATE TABLE c AS SELECT DISTINCT __d0 AS "n" FROM (SELECT count(*) AS __d0 FROM t GROUP BY g) __distinct WITH NO DATA"#,
+            ),
             // Sorted by an item's expression.
             ("SELECT DISTINCT a+1 AS v FROM t WHERE a > 1 ORDER BY a + 1 DESC LIMIT 3", "SELECT DISTINCT a+1 AS v FROM t WHERE a > 1 ORDER BY 1 DESC LIMIT 3"),
             ("SELECT DISTINCT b, lower(s) FROM t ORDER BY lower(s), b", "SELECT DISTINCT b, lower(s) FROM t ORDER BY 2, b"),
@@ -1195,6 +1201,7 @@ mod tests {
         for kept in [
             "SELECT DISTINCT g, count(*) FROM t GROUP BY g ORDER BY count(*)",
             "SELECT DISTINCT a FROM t ORDER BY a",
+            "CREATE TABLE c AS SELECT DISTINCT g FROM t GROUP BY g WITH NO DATA",
             "SELECT DISTINCT t.a AS v FROM t ORDER BY a",
             "SELECT DISTINCT a+1 AS v FROM t ORDER BY v",
             "SELECT DISTINCT * FROM t ORDER BY a+1",

@@ -21,7 +21,8 @@ pub(crate) fn refused(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>
         let inner = sql.as_bytes()[open + 1..].trim_ascii_start();
         inner.len() > 6 && inner[..6].eq_ignore_ascii_case(b"SELECT")
     });
-    if !nests || !["max", "min", "sum", "avg", "count", "_agg"].iter().any(|name| contains_ignore_ascii_case(sql, name.as_bytes())) {
+    const PARTS: &[&str] = &["max", "min", "sum", "avg", "count", "_agg", "bool_", "bit_", "every", "stddev", "var", "any_value"];
+    if !nests || !PARTS.iter().any(|name| contains_ignore_ascii_case(sql, name.as_bytes())) {
         return None;
     }
     // A bare name is qualified where it is an outer column's.
@@ -41,8 +42,11 @@ pub(crate) fn refused(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>
             continue;
         }
         let past = past_parens(&toks, i + 1);
-        // A window function is the query's it stands in.
-        if toks.get(past).is_some_and(|t| is_kw(t, "OVER") || is_kw(t, "FILTER") || is_kw(t, "WITHIN")) {
+        // A `FILTER` is read with the argument. A window function is the
+        // query's it stands in.
+        let filter = toks.get(past).is_some_and(|t| is_kw(t, "FILTER")) && toks.get(past + 1) == Some(&Tok::Punct('('));
+        let end = if filter { past_parens(&toks, past + 1) } else { past };
+        if toks.get(end).is_some_and(|t| is_kw(t, "OVER") || is_kw(t, "WITHIN")) {
             continue;
         }
         let query = query_around(&toks, i);
@@ -50,9 +54,13 @@ pub(crate) fn refused(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>
         if query.start == 0 || !is_kw(&toks[query.start], "SELECT") || find_at_depth(&toks, query.clone(), |t| is_kw(&toks[t], "FROM")).is_none() {
             continue;
         }
-        let Some(of) = qualifiers(&toks, i + 2..past.saturating_sub(1)) else { continue };
+        let Some(mut of) = qualifiers(&toks, i + 2..past.saturating_sub(1)) else { continue };
+        if filter {
+            let Some(more) = qualifiers(&toks, past + 2..end.saturating_sub(1)) else { continue };
+            of.extend(more);
+        }
         let own = text(&query);
-        if of.is_empty() || of.iter().any(|q| binds_name(own, q)) {
+        if of.is_empty() || of.iter().any(|q| binds(own, q)) {
             continue;
         }
         // The nearest query around it that has them all.
@@ -60,17 +68,27 @@ pub(crate) fn refused(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>
         let mut outer = false;
         while around.start > 0 && !outer {
             around = query_around(&toks, around.start - 1);
-            outer = of.iter().all(|q| binds_name(text(&around), q));
+            outer = of.iter().all(|q| binds(text(&around), q));
         }
         if outer {
             return Some(format!(
                 "{} in a subquery is an aggregate of the outer query, whose columns alone it reads, which is not supported here; \
                  compute it in the outer query",
-                text(&(i..past))
+                text(&(i..end))
             ));
         }
     }
     None
+}
+
+/// [`binds_name`], and of a name in quotes (`FROM "t"`), which that passes
+/// over.
+fn binds(body: &str, name: &str) -> bool {
+    let quoted = format!("\"{name}\"");
+    let bytes = body.as_bytes();
+    binds_name(body, name)
+        || memchr::memmem::find_iter(bytes, quoted.as_bytes())
+            .any(|at| bytes.get(at + quoted.len()) != Some(&b'.') && (at == 0 || bytes[at - 1] != b'.'))
 }
 
 /// The qualifiers of the columns `toks[range]` names; `None` where a name
@@ -133,6 +151,9 @@ mod tests {
             "SELECT id FROM t WHERE id = (SELECT max(t.id::bigint) FROM u)",
             "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u HAVING max(t.id) > 3)",
             "SELECT (SELECT (SELECT max(t.id) FROM u) FROM u z) FROM t",
+            "SELECT (SELECT max(t.id) FILTER (WHERE t.n > 1) FROM u) FROM t",
+            "SELECT (SELECT bool_and(t.id > 0) FROM u) FROM t",
+            "SELECT (SELECT max(\"T\".id) FROM u) FROM \"T\"",
         ] {
             assert!(run(sql), "{sql}");
         }
@@ -148,6 +169,9 @@ mod tests {
             "SELECT (SELECT count(t.n)) FROM t",
             "SELECT (SELECT max(t.id) OVER () FROM u LIMIT 1) FROM t",
             "SELECT (SELECT max(t.id) FROM t) FROM t",
+            "SELECT (SELECT max(\"t\".id) FROM \"t\") FROM t",
+            "SELECT (SELECT max(t.id) FILTER (WHERE u.k > 1) FROM u) FROM t",
+            "SELECT (SELECT max(t.id) FILTER (WHERE t.n > 1) OVER () FROM u LIMIT 1) FROM t",
             "SELECT (SELECT max(v.x) FROM (SELECT t.id AS x) v) FROM t",
             "SELECT max(t.id) FROM t WHERE id IN (SELECT k FROM u)",
             "SELECT id, ARRAY(SELECT t.id FROM u) FROM t",
