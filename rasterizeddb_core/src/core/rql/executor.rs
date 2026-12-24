@@ -19,6 +19,8 @@ fn owner() -> Option<crate::core::mvcc::owner::StatementOwner> {
 mod fk_composite;
 #[path = "set_expression.rs"]
 pub(crate) mod set_expression;
+#[path = "repeated_alter.rs"]
+pub(crate) mod repeated;
 #[cfg(feature = "columnar")]
 #[path = "column_only_rewrite.rs"]
 mod column_only_rewrite;
@@ -8070,6 +8072,11 @@ async fn read_rewrite_versions(
         } else {
             pointer.xmax
         };
+        if xmax != crate::core::mvcc::transaction::NO_TX
+            && read_db.transactions.outcome(xmax) == crate::core::mvcc::TxOutcome::InProgress
+        {
+            versions.undecided(xmax);
+        }
         let row = pointer
             .fetch_row(io_rows.clone(), &fetch)
             .await
@@ -8282,6 +8289,32 @@ where
     rewrite_rows_filling(database, table_name, reader, None, reshape).await
 }
 
+/// [`rewrite_payload`] of `version`. One that was deleted is kept for the
+/// snapshots that may still read it, and the statement is not of it: a
+/// default that has to be worked out is not (a sequence would move, by as
+/// many as this node still has), nor may it fail the statement.
+fn rewritten_payload(
+    table_name: &str,
+    schema: &[crate::core::row::schema::SchemaField],
+    defaults: &[crate::core::rql::column_default::ColumnDefault],
+    version: &RewrittenVersion,
+    database: &Database,
+) -> Result<crate::core::row::row::RowWrite, String> {
+    let database_id = database.id;
+    // (Its own transaction's, not ended, may come back as a row.)
+    if version.xmax == crate::core::mvcc::transaction::NO_TX
+        || database.transactions.outcome(version.xmax) != crate::core::mvcc::TxOutcome::Committed
+    {
+        return rewrite_payload(table_name, schema, defaults, &version.values, database_id);
+    }
+    let missing = |d: &crate::core::rql::column_default::ColumnDefault| {
+        !version.values.iter().any(|(name, _, _)| name.eq_ignore_ascii_case(&d.column)) && constant_default(d)
+    };
+    let constants: Vec<_> = defaults.iter().filter(|d| missing(d)).cloned().collect();
+    rewrite_payload(table_name, schema, &constants, &version.values, database_id)
+        .or_else(|_| rewrite_payload(table_name, schema, &[], &version.values, database_id))
+}
+
 /// `defaults` with `filled` in place of its column's: what a row that
 /// predates the column takes.
 fn defaults_for_rows(
@@ -8377,9 +8410,7 @@ where
                         schema.iter().map(|f| (f.write_order, f.name.clone())).collect();
                     let mut versions = RewrittenVersions::default();
                     for part in &parts {
-                        for version in read_rewrite_versions(part, &fetch, &name_of, &read_db).await? {
-                            versions.push(version)?;
-                        }
+                        versions.append(read_rewrite_versions(part, &fetch, &name_of, &read_db).await?)?;
                     }
                     let (mut definition, carried_indexes, carried_path_indexes) = rewrite_definition(&shell.schema, &ordered);
                     let versions = reshape(&mut definition, versions)?;
@@ -8400,7 +8431,7 @@ where
                         let mut family_versions = 0u64;
                         for (n, version) in plan.versions.into_iter().enumerate() {
                             fill_goes_on(n)?;
-                            let mut row = rewrite_payload(&table_name, &schema, &plan.defaults, &version.values, database_id)?;
+                            let mut row = rewritten_payload(&table_name, &schema, &plan.defaults, &version, &database)?;
                             plan.added.fill(&computed, &table_name, &schema, &mut row, version.xmax)?;
                             if let Some(judged) = &mut judged {
                                 judged.row(&row, version.xmax, database_id)?;
@@ -8478,7 +8509,7 @@ where
                     let mut family_versions = 0u64;
                     for (n, version) in plan.versions.into_iter().enumerate() {
                         fill_goes_on(n)?;
-                        let mut row = rewrite_payload(&table_name, &schema, &plan.defaults, &version.values, database_id)?;
+                        let mut row = rewritten_payload(&table_name, &schema, &plan.defaults, &version, &database)?;
                         plan.added.fill(&computed, &table_name, &schema, &mut row, version.xmax)?;
                         if let Some(judged) = &mut judged {
                             judged.row(&row, version.xmax, database_id)?;
@@ -24998,13 +25029,20 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
         plans.insert(at, extra);
     }
 
-    // Outside UTC the values a new type gives depend on the zone.
+    // Outside UTC the values a new type gives may depend on the zone.
     #[cfg(feature = "sharding_raft")]
-    if let Some((plan, _)) = plans.iter().find(|(plan, _)| {
-        matches!(&plan.action, lexer_alter::AlterAction::AlterColumn { detail, .. }
-            if crate::core::sql_scan::starts_with_keyword(detail.trim_start(), "TYPE"))
-    }) && !crate::core::session_zone::current().is_utc()
-        && !crate::core::shard::raft_apply::is_applying(database.id, tx)
+    if !crate::core::session_zone::current().is_utc()
+        && !repeated::applies_an_entry(database, tx)
+        && let Some((plan, _)) = plans.iter().find(|(plan, _)| {
+            matches!(&plan.action, lexer_alter::AlterAction::AlterColumn { name, detail }
+                if crate::core::sql_scan::starts_with_keyword(detail.trim_start(), "TYPE")
+                    && repeated::repeats(database, &plan.table_name, tx)
+                    && database.schema_view(&plan.table_name).is_none_or(|view| {
+                        let fields = &view.schema().fields;
+                        let field = fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name));
+                        field.is_some_and(|field| repeated::zone_decides(fields, field, detail))
+                    }))
+        })
         && let Err(e) = crate::core::shard::members::may_change_type_in_a_zone(&plan.table_name)
     {
         return ddl_error(&e);
@@ -26705,6 +26743,11 @@ async fn existing_rows_keep_check(
     expression: &str,
     tx: TxId,
 ) -> Result<(), String> {
+    // The leader has asked them: a CHECK that calls `random()` could be
+    // refused here.
+    if repeated::applies_an_entry(database, tx) {
+        return Ok(());
+    }
     let violated = format!("check constraint \"{name}\" of relation \"{table_name}\" is violated by some row");
     // A column-only table's rows are judged one by one, as a write is: a
     // query over them may be declined, and may read what a write is judged
@@ -26747,7 +26790,7 @@ async fn existing_rows_keep_check(
         (Some(u), false) => format!("SELECT 1 FROM {table_name} WHERE NOT ({normalized}) AND NOT ({u}) LIMIT 1"),
         _ => format!("SELECT 1 FROM {table_name} WHERE NOT ({normalized}) LIMIT 1"),
     };
-    let result = run_subquery(&probe, database, tx).await;
+    let result = repeated::as_of_now(database, tx, Box::pin(run_subquery(&probe, database, tx))).await;
     if let (Ok(rows), Some(u)) = (&result, &uncertain) {
         if rows.is_empty() {
             if let Ok(found) = run_subquery(&format!("SELECT count(*) FROM {table_name} WHERE {u}"), database, tx).await {
@@ -27253,7 +27296,11 @@ async fn execute_alter_table_action(
     use crate::core::rql::lexer_alter::AlterAction;
     use crate::core::rql::nullable;
 
-    let (schema, io_schema, row_count) = {
+    // `row_count` says whether there are rows for the statement to change or
+    // to ask of; `slots`, how much the table's files hold, deleted rows that
+    // an older snapshot may still read among it, which nothing may read by
+    // another layout than they were written in.
+    let (schema, io_schema, row_count, slots) = {
         // ACCESS EXCLUSIVE before the schema is read (§7): every reader and
         // writer of the table has finished, and none starts until this
         // statement ends.
@@ -27269,9 +27316,25 @@ async fn execute_alter_table_action(
         };
         // A partitioned table's rows are in its partitions: its length is
         // theirs, and its schema its shell's (docs/partitioning.md §11).
-        let row_count = match database.rows_len_held(&plan.table_name).await {
+        let slots = match database.rows_len_held(&plan.table_name).await {
             Ok(len) => len,
             Err(e) => return ddl_error(&e.to_string()),
+        };
+        let asks_rows = match &plan.action {
+            AlterAction::AddColumn { .. } => true,
+            AlterAction::AlterColumn { detail, .. } => {
+                let detail = detail.trim_start();
+                ["TYPE", "SET"].iter().any(|word| crate::core::sql_scan::starts_with_keyword(detail, word))
+            }
+            _ => false,
+        };
+        let row_count = if slots > 0 && asks_rows && !table.schema.special.is_column_only() {
+            match Box::pin(repeated::holds_a_row(database, &plan.table_name, tx)).await {
+                Ok(there) => u64::from(there),
+                Err(e) => return ddl_error(&e),
+            }
+        } else {
+            slots
         };
         // A column-only table's rows are in its row groups, which its row
         // files know nothing of: counted there, and the few that wait in the
@@ -27288,7 +27351,7 @@ async fn execute_alter_table_action(
         };
         // A schema change is written to storage and the table handle rebuilt
         // from it, because `Table` owns its schema by value.
-        (table.schema.clone(), table.io_schema.clone(), row_count)
+        (table.schema.clone(), table.io_schema.clone(), row_count, slots)
     };
     // A ledger table or vault takes only the ALTERs its policy admits
     // (`ledger_hooks`), before anything is locked or written.
@@ -27752,6 +27815,51 @@ async fn execute_alter_table_action(
                 .unwrap_or(false)
                 || generated.is_some();
 
+            let is_row_table = !schema.special.is_column_only();
+            // What decides is the same on every member of a Raft group: the
+            // rows there are and the schema, not how many deleted rows a
+            // member's files keep.
+            let numbered_anew = is_row_table
+                && repeated::has_a_gap(&schema.fields)
+                && repeated::as_every_member(database, &plan.table_name, tx);
+            if is_row_table && row_count == 0 {
+                let what = if repeated::has_a_gap(&schema.fields) {
+                    Some("ADD COLUMN behind a dropped column of")
+                } else if !is_nullable && !fills_existing {
+                    Some("ADD COLUMN … NOT NULL without a DEFAULT to")
+                } else {
+                    None
+                };
+                if let Some(what) = what
+                    && let Err(e) = repeated::members_agree(database, &plan.table_name, what, tx)
+                {
+                    return ddl_error(&e);
+                }
+            }
+            // A value for the rows there are that other nodes would work out
+            // anew, before anything is written.
+            let mut one_value = None;
+            if is_row_table
+                && row_count > 0
+                && !json
+                && let Some(expression) = &default
+                && repeated::repeats(database, &plan.table_name, tx)
+            {
+                let declared = crate::core::rql::column_default::ColumnDefault {
+                    column: name.clone(),
+                    expression: expression.clone(),
+                    written: default_written.clone(),
+                    is_deleted: false,
+                    identity: None,
+                };
+                let field =
+                    crate::core::row::schema::SchemaField::new(name.clone(), db_type.clone(), db_type.get_size(), 0, u64::MAX, false);
+                one_value = match repeated::one_for_all(database, &plan.table_name, &declared, &field) {
+                    Ok(one) => one,
+                    Err(e) => return ddl_error(&e),
+                };
+            }
+
             // A declaration still filed under the name — a dead column's, from
             // before drops retired theirs — is retired first. Left, the new
             // column inherited it: the old DEFAULT, generation expression or
@@ -27774,7 +27882,7 @@ async fn execute_alter_table_action(
                         }
                     }
                     // The rewrite below reads the open table's declarations.
-                    if wrote && row_count > 0 {
+                    if wrote && (row_count > 0 || slots > 0 || numbered_anew) {
                         if let Err(e) = database.reload_table(&plan.table_name).await {
                             return ddl_error(&e.to_string());
                         }
@@ -27808,6 +27916,7 @@ async fn execute_alter_table_action(
             let row_count = if column_only && row_count > 0 && !(is_nullable && !fills_existing) && generated.is_none() {
                 match Box::pin(column_only_rewrite::one_value(
                     database,
+                    &plan.table_name,
                     &name,
                     &db_type,
                     default.as_deref(),
@@ -27826,8 +27935,10 @@ async fn execute_alter_table_action(
             } else {
                 row_count
             };
-            if row_count > 0 {
-                if !is_nullable && !fills_existing {
+            // (Deleted rows are written again too, for the snapshots that
+            // may still read them.)
+            if row_count > 0 || is_row_table && (slots > 0 || numbered_anew) {
+                if row_count > 0 && !is_nullable && !fills_existing {
                     // The existing rows have no value to put there:
                     // PostgreSQL's 23502, as its rewrite finds the NULLs.
                     return ddl_error(&format!(
@@ -27838,8 +27949,8 @@ async fn execute_alter_table_action(
 
                 // A default that reads a table: one value for every row
                 // there, and the peers are sent it.
-                let mut filled = None;
-                if let Some(expression) = default.as_deref().filter(|_| default_written.is_some()) {
+                let mut filled = one_value;
+                if let Some(expression) = default.as_deref().filter(|_| default_written.is_some() && filled.is_none() && row_count > 0) {
                     let declared = crate::core::rql::column_default::ColumnDefault {
                         column: name.clone(),
                         expression: expression.to_string(),
@@ -27860,9 +27971,9 @@ async fn execute_alter_table_action(
                         Ok(filled) => filled,
                         Err(e) => return ddl_error(&e),
                     };
-                    if let Some(filled) = &filled {
-                        let _ = FILLED_COLUMNS.try_with(|f| f.borrow_mut().push((filled.column.clone(), filled.expression.clone())));
-                    }
+                }
+                if let Some(filled) = &filled {
+                    let _ = FILLED_COLUMNS.try_with(|f| f.borrow_mut().push((filled.column.clone(), filled.expression.clone())));
                 }
 
                 let mut added = vec![crate::core::rql::lexer_ct::CreateColumnData {
@@ -28927,6 +29038,11 @@ async fn execute_alter_table_action(
                     if using.is_empty() {
                         return ddl_error("syntax error at end of input: USING needs an expression");
                     }
+                    if row_count > 0
+                        && let Err(e) = Box::pin(repeated::same_everywhere(database, &plan.table_name, &name, using, tx)).await
+                    {
+                        return ddl_error(&e);
+                    }
                     return match crate::core::rql::lexer_alter::parse_column_type(&type_tokens) {
                         // An array column to another array type, `USING` the
                         // column itself (`c::integer[]`): every element read
@@ -29333,10 +29449,23 @@ async fn execute_alter_table_action(
                     // every companion filled from its row: added as metadata
                     // alone, every existing row would read the column as
                     // NULL. Read under the ACCESS EXCLUSIVE the arm holds.
-                    if schema_alone
-                        || database.is_partitioned(&plan.table_name)
-                            && database.rows_len_held(&plan.table_name).await.is_ok_and(|len| len == 0)
-                    {
+                    // (Where a rewrite would number the columns otherwise, a
+                    // member of a Raft group goes by the schema.)
+                    let gap = !schema_alone && database.is_partitioned(&plan.table_name) && repeated::has_a_gap(&schema.fields);
+                    if gap && repeated::repeats(database, &plan.table_name, tx) {
+                        match Box::pin(repeated::holds_a_row(database, &plan.table_name, tx)).await {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                let what = "ALTER COLUMN … DROP NOT NULL behind a dropped column of";
+                                if let Err(e) = repeated::members_agree(database, &plan.table_name, what, tx) {
+                                    return ddl_error(&e);
+                                }
+                            }
+                            Err(e) => return ddl_error(&e),
+                        }
+                    }
+                    let anew = gap && repeated::as_every_member(database, &plan.table_name, tx);
+                    if schema_alone || database.is_partitioned(&plan.table_name) && slots == 0 && !anew {
                         let flag = nullable::flag_column_name(&name);
                         return match database
                             .reload_atomic(&plan.table_name, |old| async move {
@@ -29445,7 +29574,7 @@ async fn execute_alter_table_action(
                         "SELECT {} FROM {} WHERE {} IS NULL",
                         name, plan.table_name, name
                     );
-                    match run_subquery(&probe, database, tx).await {
+                    match repeated::as_of_now(database, tx, Box::pin(run_subquery(&probe, database, tx))).await {
                         Ok(rows) if !rows.is_empty() => {
                             return ddl_error(&format!(
                                 "column \"{}\" of relation \"{}\" contains null values",

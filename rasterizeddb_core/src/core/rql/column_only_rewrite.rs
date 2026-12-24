@@ -12,6 +12,7 @@
 //! (`database::block_ddl`), a client's or one of the statement's own
 //! ([`takes_a_block`]): the schema goes back with the groups.
 
+use super::repeated::{applies_an_entry, differs_by_row, draws, repeats};
 use super::*;
 use crate::core::columnar::store;
 use crate::core::rql::column_default::ColumnDefault;
@@ -23,32 +24,6 @@ type DbTable = crate::core::row::table::Table<DbStorageProvider>;
 
 /// The rows reshaped at a time.
 const BATCH: usize = 4096;
-
-/// Whether `expression`, a default as a client wrote it, may give another
-/// value on another node or for another row.
-fn draws(database: &Database, expression: &str) -> bool {
-    crate::core::rql::generated::is_volatile(expression) || differs_by_row(database, expression)
-}
-
-/// Whether it may give another row of the statement another value: `now()`
-/// gives all of them one.
-fn differs_by_row(database: &Database, expression: &str) -> bool {
-    crate::core::rql::generated::differs_by_row(expression)
-        || crate::core::rql::generated::moves_a_sequence(expression)
-        || crate::core::rql::replicated_values::calls_volatile(expression)
-        // (Asked of a call alone: where the functions are not known, any may.)
-        || expression.contains('(') && crate::core::rql::stored_calls::calls_volatile(database.id, expression)
-}
-
-/// Whether other nodes make this statement's change by running it again, or
-/// by keeping what it writes in a shard's log.
-fn is_repeated(database: &Database) -> bool {
-    #[cfg(feature = "sharding_raft")]
-    let logged = crate::core::shard::capture::active();
-    #[cfg(not(feature = "sharding_raft"))]
-    let logged = false;
-    logged || database.replication.is_active()
-}
 
 fn says_null(expression: Option<&str>) -> bool {
     expression.is_none_or(|e| e.trim().eq_ignore_ascii_case("NULL"))
@@ -168,17 +143,6 @@ pub(super) async fn write_back(database: &Arc<Database>, table_name: &str, tx: T
     store::carried::carried(store::leave::write_back(&*table, tx)).await.map(|_| ()).map_err(|e| e.to_string())
 }
 
-/// Whether `tx` applies an entry of a Raft group's log.
-fn applies_an_entry(database: &Database, tx: TxId) -> bool {
-    #[cfg(feature = "sharding_raft")]
-    return crate::core::shard::raft_apply::is_applying(database.id, tx);
-    #[cfg(not(feature = "sharding_raft"))]
-    {
-        let _ = (database, tx);
-        false
-    }
-}
-
 /// Runs `sql` in a block of its own, which commits when it succeeds.
 ///
 /// `None` where `tx` applies an entry of a Raft group's log: it is the block
@@ -245,10 +209,10 @@ pub(super) async fn begin(database: &Arc<Database>, plan: &AlterTable, table: &A
             }
             let there = seen(table, slots, tx).await?;
             if there > 0
-                && asked
-                && is_repeated(database)
-                && expression.is_some_and(|e| draws(database, e))
+                && repeats(database, name, tx)
+                && expression.is_some_and(|e| differs_by_row(database, e))
             {
+                // (What the clock gives is one value: `one_value`.)
                 return Err(format!(
                     "0A000: adding column \"{column}\" with a DEFAULT that gives each row another value is not supported on column-only \
                      table \"{name}\" while it is replicated: every node would compute its own. Add it without the DEFAULT, fill it with \
@@ -267,15 +231,15 @@ pub(super) async fn begin(database: &Arc<Database>, plan: &AlterTable, table: &A
             if is_null { Ok(0) } else { in_groups(table, tx).await }
         }
         AlterAction::AlterColumn { detail, .. } if retypes(detail).is_some() => {
+            let there = seen(table, slots, tx).await?;
             // `USING random()`, computed by each node for itself.
             let using = crate::core::rql::join::find_keyword(detail, "USING", 0).map(|at| &detail[at..]);
-            if asked && is_repeated(database) && using.is_some_and(|e| draws(database, e)) {
+            if there > 0 && repeats(database, name, tx) && using.is_some_and(|e| draws(database, e)) {
                 return Err(format!(
                     "0A000: ALTER COLUMN … TYPE … USING an expression that gives each row another value is not supported on column-only \
                      table \"{name}\" while it is replicated: every node would compute its own"
                 ));
             }
-            let there = seen(table, slots, tx).await?;
             if there == 0 {
                 // Changed in place then, and an older snapshot may still see
                 // rows of the old type.
@@ -295,6 +259,16 @@ async fn seen(table: &DbTable, slots: u64, tx: TxId) -> Result<u64, String> {
     Ok(in_groups(table, tx).await? + u64::from(waits))
 }
 
+/// Whether column-only table `name` has a row that `tx` sees; the caller
+/// holds ACCESS EXCLUSIVE.
+pub(super) async fn has_rows(database: &Arc<Database>, name: &str, tx: TxId) -> Result<bool, String> {
+    let slots = database.rows_len_held(name).await.map_err(|e| e.to_string())?;
+    match database.relation(name) {
+        Some(crate::core::database::relation::Relation::Plain(table)) => Ok(seen(&table, slots, tx).await? > 0),
+        _ => Err(format!("relation \"{name}\" does not exist")),
+    }
+}
+
 fn not_in_a_group(table: &str) -> String {
     format!(
         "0A000: rewriting the rows of column-only table \"{table}\" is not supported yet: they wait in its row \
@@ -308,6 +282,7 @@ fn not_in_a_group(table: &str) -> String {
 /// written again.
 pub(super) async fn one_value(
     database: &Arc<Database>,
+    table: &str,
     column: &str,
     db_type: &crate::core::db_type::DbType,
     default: Option<&str>,
@@ -323,7 +298,11 @@ pub(super) async fn one_value(
         identity: None,
     };
     let field = crate::core::row::schema::SchemaField::new(column.to_string(), db_type.clone(), db_type.get_size(), 0, u64::MAX, false);
-    let filled = crate::core::rql::table_defaults::for_existing_rows(database, &declared, &field, tx).await?;
+    let mut filled = crate::core::rql::table_defaults::for_existing_rows(database, &declared, &field, tx).await?;
+    // A function may read the clock, which the peers are not to ask again.
+    if filled.is_none() && repeats(database, table, tx) {
+        filled = super::repeated::one_for_all(database, table, &declared, &field)?;
+    }
     if filled.is_none() && (differs_by_row(database, expression) || written.is_some_and(|w| differs_by_row(database, w))) {
         return Ok(None);
     }

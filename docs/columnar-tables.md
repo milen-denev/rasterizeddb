@@ -213,8 +213,8 @@ These compute a value for every row and write all row groups again, in one trans
 The memory such a statement needs is that of a row group or two, whatever the size of the table. The disk
 holds the old groups and the new ones until the transaction has ended and no older snapshot needs the old
 ones: have as much free space as the table takes. A rollback or a crash leaves the table as it was. Under
-statement replication a `DEFAULT` or `USING` that gives each row another value is refused (`0A000`), because
-every node would compute its own. `DEFAULT now()` is one instant, the same on every node. The same holds in a
+statement replication a `DEFAULT` or `USING` that gives each row another value is refused (`0A000`) while the
+table has rows, because every node would compute its own. `DEFAULT now()` is one instant, the same on every node. The same holds in a
 Raft group. Under statement replication, a transaction that has already changed the table's rows also cannot run
 such a statement, or an `ADD COLUMN` with a `DEFAULT` or `SET ACCESS METHOD`, on it (`0A000`): use a transaction
 of its own.

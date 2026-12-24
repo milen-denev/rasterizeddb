@@ -47,8 +47,8 @@ tokio::task_local! {
     static MARKED: ();
 }
 
-/// Whether the entry being applied was chosen by the rows ([`marked`]). One
-/// of an older leader went by that node's files, which nobody else knows.
+/// Whether the entry being applied has the mark of [`marked`]: its leader
+/// chose by the rows and the schema.
 pub fn by_the_rows() -> bool {
     MARKED.try_with(|_| ()).is_ok()
 }
