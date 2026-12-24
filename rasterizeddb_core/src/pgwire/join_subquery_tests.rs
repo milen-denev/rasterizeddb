@@ -325,9 +325,17 @@ async fn a_lone_wide_numeric_is_read_from_column_tables() {
         ("SELECT id, w FROM b8 ORDER BY id", format!("1|{wide} / 2|1.00000000000000000000")),
         ("SELECT w FROM b8 WHERE id = 1", wide.to_string()),
         ("SELECT id, w FROM sw_all ORDER BY id", format!("1|{wide} / 9|1.00000000000000000000")),
+        ("SELECT count(*) FROM b8a WHERE id = 1 AND w > 1", "1".to_string()),
+        ("SELECT w FROM b8a WHERE id = 1 UNION ALL SELECT w FROM b8b WHERE id = 7", wide.to_string()),
     ] {
         assert_eq!(q(&db, &mut s, sql).await.map(shown), Ok(want), "{sql}");
     }
+    // A write that reads one, by a condition on its key.
+    run(&db, &mut s, &["CREATE TABLE b9 (id INT, w NUMERIC(60,20))", "INSERT INTO b9 SELECT id, w FROM b8 WHERE id = 1"]).await;
+    assert_eq!(q(&db, &mut s, "SELECT id, w FROM b9").await.map(shown), Ok(format!("1|{wide}")));
+    // A column the table has not is named, and not a refusal of the engine.
+    let e = q(&db, &mut s, "WITH x AS (SELECT nosuch FROM b8a) SELECT * FROM x").await.expect_err("no such column");
+    assert!(e.contains("nosuch") && !e.contains("column-only"), "{e}");
 }
 
 /// A correlated aggregate keyed on a date or a timestamp is one grouped

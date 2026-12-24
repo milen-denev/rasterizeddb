@@ -658,9 +658,20 @@ fn plain_read(q: &Query) -> bool {
         })
 }
 
-/// Whether the statement `sql` is a [`plain_read`].
-pub(crate) fn reads_plainly(sql: &str) -> bool {
-    super::sql::parse_query(sql).is_ok_and(|q| plain_read(&q))
+/// Whether the statement `sql` is a [`plain_read`] of columns its table has.
+/// (One it has not is for the row executor to name.)
+pub(crate) fn reads_plainly(database: &Arc<Database>, sql: &str) -> bool {
+    let Ok(q) = super::sql::parse_query(sql) else { return false };
+    let SetExpr::Select(s) = &q.body else { return false };
+    let [TableRef::Table { name, .. }] = s.from.as_slice() else { return false };
+    let Some(labels) = crate::core::rql::cte::relation_labels(&name.folded(), database) else { return false };
+    plain_read(&q)
+        && s.items.iter().all(|i| match i {
+            SelectItem::Expr { expr: Expr::Column { name, .. }, .. } => {
+                labels.iter().any(|l| if name.quoted { *l == name.text } else { l.eq_ignore_ascii_case(&name.text) })
+            }
+            _ => true,
+        })
 }
 
 /// A table's fields as the engine computes in them, and the stored ones of
