@@ -2674,6 +2674,45 @@ pub fn hoist_insert_with(sql: &str) -> Option<String> {
     Some(format!("WITH {recursive}{} {} {}{}", clauses.join(", "), head.trim_end(), rest, tail))
 }
 
+/// The definitions of `defs` that nothing reads, by place: neither the
+/// statement `rest`, nor a part that writes, nor a definition one of these
+/// reads. PostgreSQL does not run such a query; a part that writes is always
+/// run. A name that may be read counts as read.
+pub(crate) fn unread_items(defs: &[CteDef], rest: &str) -> Vec<usize> {
+    use crate::core::sql_scan::{after_leading_comments, contains_ignore_ascii_case, starts_with_keyword};
+    let reads = |text: &str, name: &str| {
+        contains_ignore_ascii_case(text, name.as_bytes())
+            && (names_itself(text, name)
+                || contains_ignore_ascii_case(text, b"table")
+                || super::lock_set::relation_references(text).iter().any(|r| !r.is_written() && r.name.eq_ignore_ascii_case(name)))
+    };
+    let queries = |def: &CteDef| {
+        let body = after_leading_comments(&def.body).trim_start();
+        starts_with_keyword(body, "SELECT") || starts_with_keyword(body, "VALUES")
+    };
+    let mut unread: Vec<usize> = (0..defs.len()).filter(|&k| queries(&defs[k])).collect();
+    // A name in quotes in quotes, or given twice: left to its reader.
+    if unread.iter().any(|&k| defs[k].name.contains('"') || defs.iter().filter(|d| d.name.eq_ignore_ascii_case(&defs[k].name)).count() > 1) {
+        return Vec::new();
+    }
+    let mut run: Vec<&str> = std::iter::once(rest)
+        .chain(defs.iter().filter(|d| !queries(d)).map(|d| d.body.as_str()))
+        .collect();
+    while let Some(text) = run.pop() {
+        if unread.is_empty() {
+            break;
+        }
+        unread.retain(|&k| {
+            let read = reads(text, &defs[k].name);
+            if read {
+                run.push(defs[k].body.as_str());
+            }
+            !read
+        });
+    }
+    unread
+}
+
 pub async fn materialize(
     sql: &str,
     database: &Arc<Database>,
@@ -2735,7 +2774,7 @@ async fn materialize_inner(
     temps: &mut Vec<String>,
     tx: crate::core::mvcc::transaction::TxId,
 ) -> Result<Option<Materialized>, String> {
-    let Some((defs, rest)) = split_with(sql)? else {
+    let Some((mut defs, rest)) = split_with(sql)? else {
         return Ok(None);
     };
     if rest.trim().is_empty() {
@@ -2744,6 +2783,15 @@ async fn materialize_inner(
     // Before any of them runs.
     if let Some(refusal) = defs.iter().find_map(|def| read_only_refusal(&def.body, &rest)) {
         return Err(refusal);
+    }
+    let unread = unread_items(&defs, &rest);
+    if !unread.is_empty() {
+        let unread = crate::pgwire::sound_items(database, &defs, unread).await;
+        let mut place = 0usize;
+        defs.retain(|_| {
+            place += 1;
+            !unread.contains(&(place - 1))
+        });
     }
     crate::owner_probe!(crate::core::mvcc::owner::probe::Site::Cte, tx, database);
 
@@ -5160,6 +5208,30 @@ mod derived_tests {
         );
         assert_eq!((defs[1].body.as_str(), rest.as_str()), ("SELECT 2, 3", "SELECT 6"));
         assert!(split_with(r#"WITH "" AS (SELECT 1) SELECT 1"#).is_err());
+    }
+
+    /// What no part that runs reads.
+    #[test]
+    fn the_items_nothing_reads() {
+        let unread = |sql: &str| {
+            let (defs, rest) = split_with(sql).expect("split").expect("a WITH");
+            unread_items(&defs, &rest)
+        };
+        assert_eq!(unread("WITH a AS (SELECT 1) SELECT 2"), [0]);
+        assert_eq!(unread("WITH a AS (SELECT 1), b AS (SELECT * FROM a) SELECT 2"), [0, 1]);
+        assert_eq!(unread("WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r) SELECT 7"), [0]);
+        assert_eq!(unread("WITH a AS (SELECT 1), w AS (DELETE FROM t RETURNING id) SELECT 2"), [0]);
+        assert_eq!(unread("WITH a AS (SELECT 1 AS id), b AS (SELECT 2) INSERT INTO b SELECT id FROM t"), [0, 1]);
+        for read in [
+            "WITH a AS (SELECT 1), b AS (SELECT * FROM a) SELECT * FROM b",
+            "WITH a AS (SELECT 1 AS id), w AS (DELETE FROM t USING a WHERE t.id = a.id) SELECT 2",
+            "WITH a AS (SELECT 1 AS id) SELECT (SELECT max(id) FROM A)",
+            "WITH a AS (SELECT 1 AS id) SELECT * FROM t, a",
+            "WITH a AS (SELECT 1 AS id) TABLE a",
+            "WITH a AS (SELECT 1 AS id) UPDATE t SET v = 1 FROM a WHERE t.id = a.id",
+        ] {
+            assert!(unread(read).is_empty(), "{read}");
+        }
     }
 
     /// A client's items go by bare names, but where the name is not a

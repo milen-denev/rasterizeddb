@@ -55,27 +55,43 @@ pub(super) fn read<'a>(
         let clause = before.get(before.len().saturating_sub(2)..).is_some_and(|w| w.eq_ignore_ascii_case("ON"));
         return if clause { Err(("42601".into(), "this INSERT's ON CONFLICT clause could not be read".into())) } else { Ok(None) };
     }
-    let (columns, constraint) = match &update {
-        Some(update) => (&update.arbiter, &update.constraint),
-        None => (&target.columns, &target.constraint),
+    let (columns, constraint, predicate) = match &update {
+        Some(update) => (&update.arbiter, &update.constraint, &update.predicate),
+        None => (&target.columns, &target.constraint, &target.predicate),
     };
+    // Which partial index is meant (`rql::conflict_arbiter`).
+    let predicate = predicate.as_ref().map_or_else(String::new, |p| format!(" WHERE {p}"));
     let kept = |c: &String| field(fields, c).map_or_else(|| quote_ident(c), |f| quote_ident(&f.name));
     let named = match constraint {
         Some(name) => format!(" ON CONSTRAINT {}", quote_ident(name)),
         None if columns.is_empty() => String::new(),
-        None => format!(" ({})", columns.iter().map(kept).collect::<Vec<_>>().join(", ")),
+        None => format!(" ({}){predicate}", columns.iter().map(kept).collect::<Vec<_>>().join(", ")),
     };
     let clause = format!(" ON CONFLICT{named} DO NOTHING");
     let update = match update {
         None => None,
         Some(update) => {
+            // The rows are inserted with `DO NOTHING`, which any index of
+            // several may stop; the row to update is looked up by one.
+            use crate::core::rql::conflict_arbiter::{full_key, partial_keys};
+            if !full_key(schema, &update.arbiter)
+                && partial_keys(schema, &update.arbiter, update.predicate.as_deref()).map_err(failure)?.len() > 1
+            {
+                let refused = "ON CONFLICT DO UPDATE with a WHERE that names several partial indexes is not supported";
+                return Err(("0A000".into(), refused.into()));
+            }
             // `SET (a, b) = (…)` as one assignment for each column.
             let whole = format!("UPDATE t SET {}", update.assignments);
             let whole = crate::core::sql_scan::row_assignments(&whole).map_err(failure)?.unwrap_or(whole);
             let list = read_set(schema, fields, table, &whole)?;
             let text = format!("{} {}", update.assignments, update.where_clause.as_deref().unwrap_or(""));
-            let arbiters =
-                crate::core::rql::executor::conflict_arbiters(schema, table, &update.arbiter, update.constraint.as_deref());
+            let arbiters = crate::core::rql::executor::conflict_arbiters(
+                schema,
+                table,
+                &update.arbiter,
+                update.constraint.as_deref(),
+                update.predicate.as_deref(),
+            );
             Some(DoUpdate { list, arbiters, condition: update.where_clause, text })
         }
     };

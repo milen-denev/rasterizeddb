@@ -267,14 +267,6 @@ fn row_assignment(columns: &str, row: &str) -> Result<Vec<(String, String)>, Ref
 /// `(a, b) = (SELECT x, y FROM …)`: each column with a query of its own value,
 /// as an `UPDATE`'s are written (`sql_scan::row_assignments`).
 fn query_assignment(columns: &[String], query: &str) -> Result<Vec<(String, String)>, Refusal> {
-    use crate::core::rql::{generated::moves_a_sequence, replicated_values::calls_volatile};
-    // Each query has to give the same row, which one that answers anew does
-    // not, and one item of it is not a query of every other kind.
-    let whole = ["UNION", "INTERSECT", "EXCEPT", "DISTINCT"].iter().any(|w| find_keyword(&query[1..query.len() - 1], w, 0).is_some());
-    if whole || calls_volatile(query) || moves_a_sequence(query) {
-        let message = "MERGE UPDATE SET (a, b) = (SELECT …) takes no volatile function, DISTINCT or set operation here";
-        return Err(("0A000", message.to_string()));
-    }
     let names: Vec<String> = (1..=columns.len()).map(|n| format!("c{n}")).collect();
     let text = crate::core::sql_scan::row_assignments(&format!("UPDATE t SET ({}) = {query}", names.join(", "))).map_err(|e| ("42601", e))?;
     let unread = || ("0A000", "a query of MERGE UPDATE SET (a, b) = (SELECT …) cannot be read here".to_string());

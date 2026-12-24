@@ -26,6 +26,13 @@
 //! Inside another statement such a query is run first, once, and stands there
 //! as the rows it gave ([`inside`]).
 //!
+//! A table without a key has nothing to name one row by. It is locked as a
+//! whole instead (`LOCK TABLE`, in SHARE mode for a shared clause and in
+//! EXCLUSIVE for the others) before anything is read: no row is left unlocked,
+//! and rows that were not read are held too. So a query of one, alone or in a
+//! join, is run here as well, and a join of tables with keys of several
+//! columns or with `SKIP LOCKED`.
+//!
 //! Also here: a name after `OF` that the `FROM` does not have ([`named`]).
 
 use super::trigger_exec::{Failure, cast_of, failure, field, literal, query_resolved, query_resolved_in, visible_fields};
@@ -523,19 +530,61 @@ fn is_column_only(database: &Database, name: &str) -> bool {
     database.schema_view(name).is_some_and(|v| v.schema().special.is_column_only())
 }
 
+/// The names after `OF` in the locking clause that ends `stmt`.
+fn wanted_of(stmt: &str) -> Option<Vec<String>> {
+    let (toks, _) = lock_set::tokens_spanned(stmt);
+    lock_set::find_at_depth(&toks, 0..toks.len(), |i| clause_at(&toks, i).is_some())
+        .and_then(|at| clause_at(&toks, at))
+        .and_then(|(_, past)| names_of(&toks, past))
+        .map(|(names, _)| names)
+}
+
+/// Whether the engine can name each row of the table `name` to lock it by. A
+/// column-only table's are locked by writing them (`executor::lock_columns`);
+/// what is no table here is left to those who refuse it.
+fn names_its_rows(database: &Database, name: &str) -> bool {
+    database.schema_view(name).is_none_or(|view| {
+        let schema = view.schema();
+        schema.special.is_column_only() || crate::core::row::identifying_key::identifying_key(schema).is_some()
+    })
+}
+
+/// Whether `text`, a query with or without its clause, reads one table alone
+/// whose rows the engine can name: told from its words, as every claim of a
+/// row by its key is asked.
+fn of_one_keyed(database: &Database, text: &str) -> bool {
+    use crate::core::sql_scan::contains_ignore_ascii_case as has;
+    let Some(from) = crate::core::rql::join::find_keyword(text, "FROM", 0) else { return false };
+    let rest = text[from + 4..].trim_start();
+    if rest.contains([',', '(', '"']) || has(rest, b"join") {
+        return false;
+    }
+    let name = rest.split(char::is_whitespace).next().unwrap_or_default();
+    database.schema_view(name).is_some() && names_its_rows(database, name)
+}
+
+/// Whether a locking clause in `stmt` is over a table whose rows the engine
+/// cannot name: the native protocol hands such a statement to this module.
+pub(super) fn of_unkeyed(database: &Database, stmt: &str) -> bool {
+    may_lock(stmt)
+        && !of_one_keyed(database, stmt)
+        && lock_set::locked_relations(&fold_core_statement(stmt)).iter().any(|(name, _)| !names_its_rows(database, name))
+}
+
 /// Whether `stmt` ends in a locking clause over a `FROM` with a view, a
-/// derived table or several partitions of a table, or over a join that locks
-/// the rows of a column-only table: [`run`] runs it.
+/// derived table, several partitions of a table, a table without a key, or a
+/// join whose tables cannot each be locked by one column, a column-only one
+/// among them: [`run`] runs it.
 pub(super) async fn concerns(database: &Arc<Database>, stmt: &str, tx: Option<TxId>) -> bool {
     if !may_lock(stmt) {
         return false;
     }
     let folded = fold_core_statement(stmt);
-    let Ok((plain, Some(_))) = split_locking_clause(&folded) else { return false };
+    let Ok((plain, Some(lock))) = split_locking_clause(&folded) else { return false };
     let columns = locks_columns(database, &folded);
     let views = views::may_name_a_view(database, &plain).await && views::names_a_known_view(database, &plain);
     let parents = crate::core::rql::declared_partitions::may_name_a_parent(database, &plain).await;
-    if !views && !parents && !columns && !plain.contains('(') {
+    if !views && !parents && of_one_keyed(database, &plain) {
         return false;
     }
     let (toks, spans) = lock_set::tokens_spanned(&plain);
@@ -567,8 +616,29 @@ pub(super) async fn concerns(database: &Arc<Database>, stmt: &str, tx: Option<Tx
         }
         Source::Function => false,
     });
-    if known || !parents {
-        return known;
+    if known {
+        return true;
+    }
+    {
+        let wanted = wanted_of(&folded);
+        let locked = items.iter().filter(|item| wanted.as_ref().is_none_or(|w| w.contains(&item.label))).filter_map(|item| match &item.source {
+            Source::Relation(name) if lock_set::cte_at(&ctes, name, from).is_none() && database.has_table(name) => Some(name.as_str()),
+            _ => None,
+        });
+        let one_column = |name: &str| {
+            let Some(view) = database.schema_view(name) else { return true };
+            let key = crate::core::rql::unique_key::primary_key_of_named(view.schema(), name);
+            view.schema().special.is_column_only() || key.is_some_and(|key| key.columns.len() == 1)
+        };
+        let joined = items.len() > 1;
+        let skips = joined && lock.behaviour == LockWait::Skip;
+        let mut locked = locked.peekable();
+        if skips && locked.peek().is_some() || locked.any(|name| !names_its_rows(database, name) || joined && !one_column(name)) {
+            return true;
+        }
+    }
+    if !parents {
+        return false;
     }
     let joined = items.len() > 1;
     let partitioned: Vec<String> = items
@@ -610,16 +680,19 @@ pub(super) async fn inside(database: &Arc<Database>, stmt: &str, tx: Option<TxId
         return None;
     }
     let text = fold_core_statement(stmt).to_string();
-    let views = views::may_name_a_view(database, &text).await && views::names_a_known_view(database, &text);
-    if !views && !locks_columns(database, &text) && !crate::core::rql::declared_partitions::may_name_a_parent(database, &text).await {
-        return None;
-    }
     let mut within = queries_within(&text);
     if let Some(source) = insert_query(&text).filter(|_| inserts) {
         within.insert(0, source);
     }
     within.retain(|q| may_lock(&text[q.clone()]));
     if within.is_empty() {
+        return None;
+    }
+    let views = views::may_name_a_view(database, &text).await && views::names_a_known_view(database, &text);
+    if !views
+        && !crate::core::rql::declared_partitions::may_name_a_parent(database, &text).await
+        && within.iter().all(|q| of_one_keyed(database, &text[q.clone()]))
+    {
         return None;
     }
     let ctes: Vec<String> = {
@@ -635,7 +708,17 @@ pub(super) async fn inside(database: &Arc<Database>, stmt: &str, tx: Option<TxId
             continue;
         }
         let body = &text[query.clone()];
-        if lock_set::relation_references(body).iter().any(|r| ctes.contains(&r.name)) || !Box::pin(concerns(database, body, tx)).await {
+        if lock_set::relation_references(body).iter().any(|r| ctes.contains(&r.name)) {
+            continue;
+        }
+        // The engine locks no join, which stands alone or in a FROM where its
+        // tables' rows can be locked first (`join_lock_split`).
+        let joins = || {
+            let before = text[..query.start].trim_end().trim_end_matches('(').trim_end();
+            let in_from = before.ends_with(',') || ["FROM", "JOIN"].iter().any(|w| before.len() >= 4 && before.get(before.len() - 4..).is_some_and(|b| b.eq_ignore_ascii_case(w)));
+            !in_from && crate::core::rql::join::statement_has_join(body) && unlocked(body).is_some()
+        };
+        if !joins() && !Box::pin(concerns(database, body, tx)).await {
             continue;
         }
         found.push(query);
@@ -806,6 +889,8 @@ struct Locks<'a> {
     lock: RowLock,
     bases: Vec<Base>,
     keys: Vec<Key>,
+    /// The tables without a key, each locked whole.
+    whole: std::collections::BTreeSet<String>,
 }
 
 /// One `SELECT` that gives the keys of what it reads: its parts, the views in
@@ -855,10 +940,11 @@ fn export<'f>(locks: &'f mut Locks<'_>, text: String, ctes: Vec<String>, depth: 
             while let Some(at) =
                 lock_set::find_at_depth(&toks, from..toks.len(), |i| ["UNION", "INTERSECT", "EXCEPT"].iter().any(|w| is(i, w)))
             {
+                // (A view's is locked under it; one the client wrote is not.)
+                if !in_view {
+                    return Err(("0A000".into(), locks.lock.not_allowed_with("UNION/INTERSECT/EXCEPT")));
+                }
                 if !is(at, "UNION") || !is(at + 1, "ALL") || at + 2 >= toks.len() {
-                    if !in_view {
-                        return Err(("0A000".into(), locks.lock.not_allowed_with("UNION/INTERSECT/EXCEPT")));
-                    }
                     leaves_out = true;
                     break;
                 }
@@ -1109,11 +1195,17 @@ async fn base(locks: &mut Locks<'_>, name: &str) -> Result<Vec<Option<String>>, 
         return Err(("42P01".into(), format!("relation \"{name}\" does not exist")));
     };
     let fields = visible_fields(view.schema());
-    let key = crate::core::rql::unique_key::primary_key_of_named(view.schema(), name);
+    let key = crate::core::rql::unique_key::primary_key_of_named(view.schema(), name).map(|key| key.columns);
+    // Without a primary key, a unique one that holds no NULL.
+    let key = key.or_else(|| {
+        let of = crate::core::row::identifying_key::identifying_key(view.schema())?;
+        let nullable = of.names().any(|c| crate::core::rql::nullable::is_nullable(c, &view.schema().fields));
+        (!nullable).then(|| of.names().map(str::to_string).collect())
+    });
     #[cfg(feature = "columnar")]
     let values = crate::core::row::identifying_key::exact_columns_key(view.schema()).map(|key| key.fields);
     drop(view);
-    let columns: Option<Vec<SchemaField>> = key.and_then(|key| key.columns.iter().map(|c| field(&fields, c).cloned()).collect());
+    let columns: Option<Vec<SchemaField>> = key.and_then(|key| key.iter().map(|c| field(&fields, c).cloned()).collect());
     let by_values = false;
     #[cfg(feature = "columnar")]
     let (columns, by_values) = match columns {
@@ -1125,7 +1217,18 @@ async fn base(locks: &mut Locks<'_>, name: &str) -> Result<Vec<Option<String>>, 
         columns => (columns, by_values),
     };
     let Some(columns) = columns.filter(|c| !c.is_empty()) else {
-        return Err(("0A000".into(), format!("FOR UPDATE needs a unique column on '{name}' to identify the rows it locks")));
+        let clause = locks.lock.clause;
+        if locks.lock.behaviour == LockWait::Skip {
+            let message = format!("{clause} SKIP LOCKED needs a unique column on '{name}' to identify the rows it locks: its rows are locked together");
+            return Err(("0A000".into(), message));
+        }
+        // A row changed since the snapshot could not be told.
+        if locks.tx.is_some_and(|tx| locks.database.transactions.has_pinned_snapshot(locks.database.row_locks.txn_of(tx))) {
+            let message = format!("{clause} under REPEATABLE READ or SERIALIZABLE needs a unique column on '{name}' to identify the rows it locks");
+            return Err(("0A000".into(), message));
+        }
+        locks.whole.insert(name.to_string());
+        return Ok(Vec::new());
     };
     let partitions = if locks.database.declared_partitions.contains(name) {
         crate::core::rql::declared_partitions::partition_names(locks.database, name, locks.tx).await.map_err(failure)?
@@ -1159,6 +1262,8 @@ pub(super) async fn run<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // What is run below is not the statement to run it by the next time.
+    crate::core::rql::prepared::note_rewritten();
     let folded = fold_core_statement(stmt);
     let stmt: &str = &folded;
     let (plain, lock) = match split_locking_clause(stmt) {
@@ -1175,13 +1280,7 @@ where
     if let Some((code, message)) = Box::pin(view_calls_refusal(database, state, &plain, reader)).await {
         return fail_statement(state, stream, code, &message).await;
     }
-    let wanted = {
-        let (toks, _) = lock_set::tokens_spanned(stmt);
-        lock_set::find_at_depth(&toks, 0..toks.len(), |i| clause_at(&toks, i).is_some())
-            .and_then(|at| clause_at(&toks, at))
-            .and_then(|(_, past)| names_of(&toks, past))
-            .map(|(names, _)| names)
-    };
+    let wanted = wanted_of(stmt);
     if state.role_rights()
         && !state.principal.may_administer()
         && let Some((code, message)) = Box::pin(privilege_statements::row_lock_refusal(database, state, &locked_names(&plain, wanted.as_deref()))).await
@@ -1245,11 +1344,14 @@ async fn locked_rows(
     result_formats: &[i16],
     omit_description: bool,
 ) -> io::Result<Result<(Vec<u8>, Option<String>), Failure>> {
-    let mut locks = Locks { database, tx: state.current_tx(), lock, bases: Vec::new(), keys: Vec::new() };
+    let mut locks = Locks { database, tx: state.current_tx(), lock, bases: Vec::new(), keys: Vec::new(), whole: Default::default() };
     let query = match Box::pin(export_one(&mut locks, plain, wanted, &[], 0, false)).await {
         Ok(query) => query,
         Err(e) => return Ok(Err(e)),
     };
+    if let Err(e) = lock_whole(&locks).await {
+        return Ok(Err(e));
+    }
     let by_values = locks.bases.iter().any(|base| base.by_values);
     let mut held: Held = vec![HashMap::new(); locks.bases.len()];
     let mut rounds = 0;
@@ -1304,6 +1406,26 @@ async fn read_again(
     }
     rows.data.iter().for_each(|message| out.extend_from_slice(message));
     Ok(Ok((out, Some(format!("SELECT {}", rows.data.len())))))
+}
+
+/// Locks the tables without a key, before anything is read of them.
+async fn lock_whole(locks: &Locks<'_>) -> Result<(), Failure> {
+    use crate::core::mvcc::table_locks::PgLockMode;
+    use crate::core::rql::row_lock::{LockStrength, LockTable};
+    if locks.whole.is_empty() {
+        return Ok(());
+    }
+    let Some(tx) = locks.tx else { return Err(("XX000".into(), "a row lock was asked for outside a transaction".into())) };
+    let mode = if locks.lock.strength == LockStrength::Share { PgLockMode::Share } else { PgLockMode::Exclusive };
+    let tables: Vec<String> = locks.whole.iter().cloned().collect();
+    let only = vec![false; tables.len()];
+    let statement = LockTable { tables, only, mode, nowait: locks.lock.behaviour == LockWait::NoWait };
+    let purpose = crate::core::rql::lexer_s1::QueryPurpose::LockTable(Ok(statement));
+    let response = Box::pin(crate::core::rql::executor::execute_in_txn(purpose, locks.database.clone(), tx)).await;
+    if response.first() == Some(&3) {
+        return Err(failure(String::from_utf8_lossy(&response[1..]).into_owned()));
+    }
+    Ok(())
 }
 
 /// The rows of `query` that the keys `taken` name, picked out of all of them:

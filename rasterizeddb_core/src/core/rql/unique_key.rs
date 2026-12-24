@@ -413,7 +413,7 @@ pub fn written_row(payloads: &[crate::core::row::row::ColumnWritePayload]) -> cr
 }
 
 /// `text` without parentheses that enclose all of it.
-fn strip_outer_parens(text: &str) -> &str {
+pub(crate) fn strip_outer_parens(text: &str) -> &str {
     let mut text = text.trim();
     while text.starts_with('(') && text.ends_with(')') {
         // Only when the first parenthesis closes at the very end: `(a) OR

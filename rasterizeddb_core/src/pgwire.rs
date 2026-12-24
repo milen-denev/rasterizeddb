@@ -4187,6 +4187,10 @@ struct SessionState {
     /// for the parent itself: not carried to the partitions again, and not
     /// asked for the privilege the statement it stands for was asked for.
     partition_internal: bool,
+    /// While the statements one `INSERT` into a partitioned table became are
+    /// run: by partition, the rows those with triggers have written, which
+    /// its `ON CONFLICT DO UPDATE` may not meet again.
+    pieces_upserted: Option<std::collections::HashMap<String, std::collections::HashSet<String>>>,
     /// The next statement this session runs was written by the engine for
     /// tables by their own names (`view_statements::run_resolved`): none in
     /// it is a temporary table's by the name the session writes. Taken by
@@ -4826,6 +4830,7 @@ impl SessionState {
             view_internal: false,
             client_text: false,
             partition_internal: false,
+            pieces_upserted: None,
             names_resolved: false,
             reply_held: None,
             as_written: false,
@@ -6629,25 +6634,13 @@ fn top_level_join_lock_split(database: &Database, stmt: &str) -> Option<(Vec<Str
         None => relations.iter().map(|r| r.label.to_ascii_lowercase()).collect(),
     };
     let mut locks = Vec::new();
-    let named = of_list.is_some();
     for alias in wanted {
         let relation = relations.iter().find(|r| r.label.eq_ignore_ascii_case(&alias))?;
         let view = database.schema_view(&relation.table)?;
-        // A bare `FOR UPDATE` locks every relation of the join; one with no
-        // key to name its rows by is passed over (named in an OF list it
-        // still refuses).
-        let Some(key) = crate::core::rql::unique_key::primary_key_of_named(view.schema(), &relation.table) else {
-            if named {
-                return None;
-            }
-            continue;
-        };
-        let [column] = key.columns.as_slice() else {
-            if named {
-                return None;
-            }
-            continue;
-        };
+        // One whose rows no single column names is locked another way
+        // (`view_locks`).
+        let key = crate::core::rql::unique_key::primary_key_of_named(view.schema(), &relation.table)?;
+        let [column] = key.columns.as_slice() else { return None };
         let column = crate::core::rql::ctas::quote_ident(column);
         locks.push(format!(
             "SELECT 1 FROM {table} WHERE {column} IN (SELECT {label}.{column} FROM {reads}) FOR {strength}{wait}",
@@ -8831,7 +8824,8 @@ async fn cte_relations(
                 values_anchor = crate::core::rql::cte::values_as_select(anchor);
                 values_anchor.as_deref().unwrap_or(anchor)
             }
-            Some(Err(e)) => return Err(std::io::Error::other(e)),
+            // Refused when it is run; an error here ended the connection.
+            Some(Err(_)) => break,
             None => def.body.as_str(),
         };
         let joined = using_over_described(database, body, &relations);
@@ -8864,7 +8858,7 @@ async fn cte_relations(
             // list renames what it describes, as it renames the relation.
             Some((columns, _)) => {
                 let columns = widen_union_fields(database, body, &relations, columns).await?;
-                let columns = crate::core::rql::cte::described_names(def, columns).map_err(std::io::Error::other)?;
+                let Ok(columns) = crate::core::rql::cte::described_names(def, columns) else { break };
                 relations.push((def.name.clone(), scratch_fields(&columns)));
             }
             // A body of named constants has no relation to resolve; it is
@@ -8873,7 +8867,7 @@ async fn cte_relations(
                 Some(constants) => {
                     let columns: Vec<(String, DbType)> =
                         constants.into_iter().map(|c| (c.label, c.db_type)).collect();
-                    let columns = crate::core::rql::cte::described_names(def, columns).map_err(std::io::Error::other)?;
+                    let Ok(columns) = crate::core::rql::cte::described_names(def, columns) else { break };
                     relations.push((def.name.clone(), scratch_fields(&columns)));
                 }
                 // A body this cannot resolve leaves the rest unresolvable
@@ -9819,25 +9813,7 @@ async fn undefined_when_prepared(
     }
     // Reads the routines' names again when they are due.
     crate::core::rql::functions::may_call_a_routine(database, text).await;
-    // In a block of its own: none of it is held over the await below.
-    let foreseen = {
-        let columns_of = |table: &str| columns_by_name(database, table);
-        let relation = |name: &str| {
-            database.schema_view(name).is_some()
-                || database.relation(name).is_some()
-                || crate::core::rql::catalog_views::columns_of(name).is_some()
-                || ["pg_", "rdb_", "sql_"].iter().any(|p| name.starts_with(p))
-                || name == "dual"
-        };
-        let function = |name: &str| {
-            crate::core::rql::expr::is_function(name) || database.functions.may_hold(name) || name.starts_with("rdb_")
-        };
-        undefined_names::foresee(
-            text,
-            &undefined_names::Known { columns_of: &columns_of, relation: &relation, function: &function },
-        )
-    };
-    let (code, message) = foreseen?;
+    let (code, message) = foreseen_in(database, text, &[])?;
     if code == "42P01"
         && let Some(name) = message.strip_prefix("relation \"").and_then(|m| m.strip_suffix("\" does not exist"))
         && crate::core::rql::sequence_catalog::exists(database, name, state.current_tx()).await
@@ -9845,6 +9821,80 @@ async fn undefined_when_prepared(
         return None;
     }
     Some((code, message))
+}
+
+/// The undefined name in `text` (`undefined_names::foresee`), which may read
+/// the `items` of a `WITH` before it.
+fn foreseen_in(
+    database: &Arc<Database>,
+    text: &str,
+    items: &[crate::core::rql::cte::CteDef],
+) -> Option<(&'static str, String)> {
+    let item = |name: &str| items.iter().any(|d| d.name.eq_ignore_ascii_case(name));
+    let columns_of = |table: &str| if item(table) { None } else { columns_by_name(database, table) };
+    let relation = |name: &str| {
+        item(name)
+            || database.schema_view(name).is_some()
+            || database.relation(name).is_some()
+            || crate::core::rql::catalog_views::columns_of(name).is_some()
+            || ["pg_", "rdb_", "sql_"].iter().any(|p| name.starts_with(p))
+            || name == "dual"
+    };
+    let function = |name: &str| {
+        crate::core::rql::expr::is_function(name) || database.functions.may_hold(name) || name.starts_with("rdb_")
+    };
+    undefined_names::foresee(text, &undefined_names::Known { columns_of: &columns_of, relation: &relation, function: &function })
+}
+
+/// Those of the definitions `unread` that name nothing undefined and can be
+/// described: PostgreSQL reads one it does not run, and refuses its mistakes.
+/// The others are run, for their error. Boxed, its type hidden: describing
+/// may come back to a `WITH`.
+pub(crate) fn sound_items<'a>(
+    database: &'a Arc<Database>,
+    defs: &'a [crate::core::rql::cte::CteDef],
+    unread: Vec<usize>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<usize>> + Send + 'a>> {
+    Box::pin(async move {
+        let recursive = if defs.iter().any(|d| d.recursive) { "RECURSIVE " } else { "" };
+        let mut sound = Vec::with_capacity(unread.len());
+        for k in unread {
+            crate::core::rql::functions::may_call_a_routine(database, &defs[k].body).await;
+            if foreseen_in(database, &defs[k].body, &defs[..=k]).is_some() {
+                continue;
+            }
+            // With the definitions before it, which it may read.
+            let clauses: Vec<String> = defs[..=k].iter().map(|d| format!("{} AS ({})", d.head(), d.body)).collect();
+            let name = crate::core::rql::cte::written_name(&defs[k].name);
+            let text = format!("WITH {recursive}{} SELECT * FROM {name}", clauses.join(", "));
+            if matches!(describe_query(database, &text).await, Ok(Some((_, true)))) {
+                sound.push(k);
+            }
+        }
+        sound
+    })
+}
+
+/// `stmt`, a `WITH`, without its queries nothing reads
+/// (`cte::unread_items`); `None` when it has none.
+async fn without_unread_items(database: &Arc<Database>, stmt: &str) -> Option<String> {
+    use crate::core::rql::cte::{split_with, unread_items};
+    let (defs, rest) = split_with(stmt).ok()??;
+    let unread = unread_items(&defs, &rest);
+    if unread.is_empty() || rest.trim().is_empty() {
+        return None;
+    }
+    let unread = sound_items(database, &defs, unread).await;
+    if unread.is_empty() {
+        return None;
+    }
+    let kept: Vec<_> = defs.iter().enumerate().filter(|(k, _)| !unread.contains(k)).map(|(_, d)| d).collect();
+    if kept.is_empty() {
+        return Some(rest);
+    }
+    let recursive = if kept.iter().any(|d| d.recursive) { "RECURSIVE " } else { "" };
+    let clauses: Vec<String> = kept.iter().map(|d| format!("{} AS ({})", d.head(), d.body)).collect();
+    Some(format!("WITH {recursive}{} {rest}", clauses.join(", ")))
 }
 
 /// Reports a statement failure and poisons an open transaction block.
@@ -14684,6 +14734,19 @@ where
     if (!state.view_internal || policy_paths::body_table_ddl(state, stmt)) && catalog_guards(database, state, stream, stmt).await? {
         return Ok(());
     }
+    // A query of the `WITH` that nothing reads is not run, nor what it calls.
+    let without_unread;
+    let stmt = match crate::core::rql::cte::has_with_clause(stmt) {
+        true => match without_unread_items(database, stmt).await {
+            Some(text) => {
+                crate::core::rql::prepared::note_rewritten();
+                without_unread = text;
+                without_unread.as_str()
+            }
+            None => stmt,
+        },
+        false => stmt,
+    };
     let without_bodies = stmt;
     // A function's arguments given by name, in their places.
     let named_calls;
@@ -17865,7 +17928,9 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if has(" needs a unique column on ") && has(" to identify the rows it locks") {
         return "0A000";
     }
-    if has("more than one row returned by a subquery used as an expression") {
+    if has("more than one row returned by a subquery used as an expression")
+        || (has("a subquery used as a value returned ") && has(" rows, but must return at most one"))
+    {
         return "21000";
     }
     // `untranslatable_character`: `convert_to` of a character the target

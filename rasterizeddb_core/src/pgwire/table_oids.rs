@@ -136,6 +136,7 @@ async fn read(
         return Ok(None);
     }
     let text = fold_core_statement(&stripped);
+    let text = of_named_rows(&text).map_or(text, std::borrow::Cow::Owned);
     let mut parents: HashMap<String, Option<ByKey>> = HashMap::new();
     let writes = ["MERGE", "UPDATE"].iter().any(|w| contains_ignore_ascii_case(&text, w.as_bytes()));
     if !described && crate::core::rql::declared_partitions::may_name_a_parent(database, &text).await {
@@ -171,6 +172,42 @@ async fn read(
     }
     let _ = crate::core::rql::views::may_name_a_view(database, &text).await;
     written(database, temps, &text, &parents, described)
+}
+
+/// `text` with each `(t).tableoid`, of a relation's row, as `t.tableoid`;
+/// `None` where there is none.
+fn of_named_rows(text: &str) -> Option<String> {
+    let (toks, spans) = lock_set::tokens_spanned(text);
+    let column = |t: &Tok<'_>| match t {
+        Tok::Word { text, quoted: true } => *text == NAME,
+        Tok::Word { text, quoted: false } => text.eq_ignore_ascii_case(NAME),
+        _ => false,
+    };
+    let rows: Vec<usize> = (4..toks.len())
+        .filter(|&i| {
+            column(&toks[i])
+                && toks[i - 4] == Tok::Punct('(')
+                && matches!(toks[i - 3], Tok::Word { .. })
+                && toks[i - 2] == Tok::Punct(')')
+                && toks[i - 1] == Tok::Punct('.')
+        })
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for i in rows {
+        out.push_str(&text[copied..spans[i - 4].start]);
+        // (`SELECT(t).tableoid`.)
+        if out.ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '"') {
+            out.push(' ');
+        }
+        out.push_str(&text[spans[i - 3].clone()]);
+        copied = spans[i - 2].end;
+    }
+    out.push_str(&text[copied..]);
+    Some(out)
 }
 
 /// [`rewrite`] of text that a view or a function brought into a statement.
@@ -1300,6 +1337,17 @@ mod tests {
         );
         assert_eq!(of_table("RETURNING __target_tableoid", (READ_OID, READ_NAME), "p1"), "RETURNING __target_tableoid");
         assert_eq!(name_text("O'x"), "'\"O''x\"'::text");
+    }
+
+    #[test]
+    fn a_rows_tableoid_is_its_relations() {
+        for (sql, read) in [
+            ("SELECT (t).tableoid, ( x ) . tableoid FROM t, x", Some("SELECT t.tableoid, x . tableoid FROM t, x")),
+            ("SELECT(\"T\").tableoid FROM \"T\"", Some("SELECT \"T\".tableoid FROM \"T\"")),
+            ("SELECT t.tableoid, (t).id, '(t).tableoid' FROM t", None),
+        ] {
+            assert_eq!(of_named_rows(sql).as_deref(), read);
+        }
     }
 
     #[test]

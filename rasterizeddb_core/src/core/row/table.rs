@@ -1341,6 +1341,9 @@ pub struct UniqueViolation {
     /// Each clashing key's columns, as declared: one column for a `UNIQUE`
     /// column or a single-column primary key.
     pub keys: Vec<Vec<String>>,
+    /// The name of each, empty for a column's own: two partial indexes may
+    /// be over the same columns.
+    pub names: Vec<String>,
     message: String,
 }
 
@@ -1363,13 +1366,15 @@ impl std::error::Error for UniqueViolation {}
 #[derive(Default)]
 struct UniqueViolations {
     keys: Vec<Vec<String>>,
+    names: Vec<String>,
     first_message: Option<String>,
 }
 
 impl UniqueViolations {
-    fn push(&mut self, key: Vec<String>, message: String) {
+    fn push(&mut self, key: Vec<String>, name: &str, message: String) {
         self.first_message.get_or_insert(message);
         self.keys.push(key);
+        self.names.push(name.to_string());
     }
 
     fn into_result(self) -> Result<()> {
@@ -1377,7 +1382,7 @@ impl UniqueViolations {
             None => Ok(()),
             Some(message) => Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
-                UniqueViolation { keys: self.keys, message },
+                UniqueViolation { keys: self.keys, names: self.names, message },
             )),
         }
     }
@@ -4382,6 +4387,7 @@ impl<S: StorageIO> Table<S> {
                 let updated = exclude_id.map(|id| format!("; the row being updated is {}", id)).unwrap_or_default();
                 violations.push(
                     vec![field.name.clone()],
+                    "",
                     format!(
                         "duplicate key value violates unique constraint \"{}\" (row {} already holds it): {} = {}{}",
                         self.column_constraint_name(&field.name),
@@ -4398,6 +4404,7 @@ impl<S: StorageIO> Table<S> {
             {
                 violations.push(
                     vec![field.name.clone()],
+                    "",
                     format!(
                         "duplicate key value violates unique constraint \"{}\" (an earlier row of this statement holds it)",
                         self.column_constraint_name(&field.name)
@@ -4521,6 +4528,7 @@ impl<S: StorageIO> Table<S> {
                 let updated = exclude_id.map(|id| format!("; the row being updated is {}", id)).unwrap_or_default();
                 violations.push(
                     key.columns.clone(),
+                    &key.name,
                     format!(
                         "duplicate key value violates unique constraint \"{}\" (row {} already holds it): {}{}",
                         self.shown_key_name(key),
@@ -4536,6 +4544,7 @@ impl<S: StorageIO> Table<S> {
             {
                 violations.push(
                     key.columns.clone(),
+                    &key.name,
                     format!(
                         "duplicate key value violates unique constraint \"{}\" (an earlier row of this statement holds it)",
                         self.shown_key_name(key)

@@ -718,6 +718,11 @@ The arbiter may name the expressions of a unique index: `ON CONFLICT
 (lower(email))`, `ON CONFLICT (org, lower(name)) WHERE deleted_at IS NULL`. An
 expression is the index's when it reads as the same one, and one that is no
 index's is refused with 42P10, as is a partial index without its predicate.
+A partial index is the clause's when the clause's `WHERE` implies the index's
+own predicate, as in PostgreSQL: `WHERE n > 15` names an index `WHERE n > 10`,
+and `WHERE n > 5` names none (42P10). Of several partial indexes over the same
+columns, only those are the arbiter's; a clash on another is raised (23505). A
+`DO UPDATE` whose `WHERE` names more than one of them is refused with 0A000.
 
 Two rows of one `INSERT … ON CONFLICT DO UPDATE` with the same arbiter key
 refuse the statement with 21000, as in PostgreSQL, the keys compared as each
@@ -1915,8 +1920,16 @@ reads are locked, at every depth, by their primary keys; inside another
 statement (`id IN (SELECT … FOR UPDATE SKIP LOCKED)`, a `WITH` query) that is
 done first. As in PostgreSQL a view that is a `UNION` leaving out equal rows
 gives its rows and locks none; one that is a `UNION ALL` locks the rows of its
-tables here, and none in PostgreSQL. Refused (0A000): a view or a partitioned
-table over a table without a key, or one with row-level security.
+tables here, and none in PostgreSQL. A `UNION ALL` written in the statement is
+refused as in PostgreSQL. Refused (0A000) here alone: a view or a partitioned
+table over a table with row-level security.
+
+A table without a key has nothing to name one row by, so it is locked whole:
+in EXCLUSIVE mode, or in SHARE mode for `FOR SHARE` and `FOR KEY SHARE`. No row
+that was read is left unlocked, but others are held too: a writer of any row of
+that table waits. `SKIP LOCKED` of such a table is refused, as is a row lock of
+it under `REPEATABLE READ` or `SERIALIZABLE`. Give the table a primary key to
+lock its rows one by one.
 
 A locking read takes each row's lock and waits (bounded) for a holder. A
 writer honours them, but how it meets one depends on timing:
@@ -2067,15 +2080,13 @@ source) all run now and are no longer gaps. What is still missing:
   have it, `TABLESAMPLE … REPEATABLE` (0A000: the sample is drawn anew on
   every run; `TABLESAMPLE BERNOULLI|SYSTEM (p)` itself works, `SYSTEM`
   sampling rows rather than pages),
-  the `SEARCH`/`CYCLE` clauses of a recursive CTE, `FOR UPDATE`
-  on a table with no unique column, and a `WINDOW` clause inside a subquery
+  the `SEARCH`/`CYCLE` clauses of a recursive CTE, and a `WINDOW` clause inside a subquery
   (the outermost one works).
 - **`MERGE`** may stand after a `WITH` or be an item of one, and its target
   needs no key. Rows without a key are named by all their values and cannot be
   locked: when another session writes one while the `MERGE` runs, the `MERGE`
   fails with `40001`, to be run again, where PostgreSQL would wait and go on.
-  Refused: a view as the target, as for every write (`55000`), and `SET (a, b)
-  = (SELECT …)` with a volatile function, `DISTINCT` or a set operation.
+  Refused: a view as the target, as for every write (`55000`).
 - **Functions**: `pg_get_viewdef` answers the view's query as it was
   written (what `pg_views.definition` shows), where PostgreSQL prints its own
   layout of it, one select item to a line; the pretty flag and the wrap

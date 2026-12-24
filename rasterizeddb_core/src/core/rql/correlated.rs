@@ -270,8 +270,11 @@ fn rewrite_select_inner(sql: &str) -> Result<String, String> {
         let Some(from) = find_keyword(&current, "FROM", 0) else {
             return refuse("no FROM");
         };
-        let text = sub.inner_sql.trim().to_string();
-        let reused = same_answer(&text)
+        // The columns a row query sets read one join, whatever it calls
+        // (`sql_scan::row_assignments`).
+        let row_value = crate::core::sql_scan::row_value_at(&sub.inner_sql);
+        let text = row_value.as_ref().map_or_else(|| sub.inner_sql.trim().to_string(), |(_, row)| row.clone());
+        let reused = (row_value.is_some() || same_answer(&text))
             .then(|| joined.iter().find(|(t, _)| *t == text).map(|(_, a)| a.clone()))
             .flatten();
         let reused_value = reused.as_ref().and_then(|_| values.iter().find(|(t, _)| *t == text).map(|(_, v)| v.clone()));
@@ -295,11 +298,15 @@ fn rewrite_select_inner(sql: &str) -> Result<String, String> {
         };
         let value = match (into, &reused_value) {
             (Some(at), _) => format!("{VALUE}{}", merged[at].3.len() + 1),
+            _ if row_value.is_some() => format!("__row_value{}", row_value.as_ref().map_or(1, |(column, _)| *column)),
             (None, Some(v)) => v.clone(),
             (None, None) => VALUE.to_string(),
         };
         values.push((text.clone(), value.clone()));
-        let (body, label) = value_body(&sub.inner_sql)?;
+        let (body, label) = match &row_value {
+            Some((_, row)) => (row_body(row).unwrap_or(row).to_string(), "?column?".to_string()),
+            None => value_body(&sub.inner_sql)?,
+        };
         // A whole select item with no alias of its own keeps the subquery's
         // name for its column, as PostgreSQL names it (`max`).
         let before = current[..sub.start].trim_end();
@@ -356,6 +363,26 @@ fn rewrite_select_inner(sql: &str) -> Result<String, String> {
     let (head, tail) = current.split_at(end);
     let joined = format!("{} {} {}", head.trim_end(), joins.join(" "), tail.trim_start()).trim_end().to_string();
     group_by_values(joined, &per_group, in_select_expression)
+}
+
+/// The query inside the whole of a row's query (`sql_scan::row_assignments`),
+/// `SELECT … FROM (query) AS __row_values`, where it stands for that one: a
+/// join with it is read twice as fast as with a query around it. `None` for
+/// one whose reading a derived table changes or may change: an aggregate, a
+/// set operation, a `DISTINCT`, a call that answers anew.
+fn row_body(row: &str) -> Option<&str> {
+    let from = find_keyword(row, "FROM", 0)? + "FROM".len();
+    let open = from + row[from..].find('(')?;
+    let close = closing_paren(row, open)?;
+    let query = row[open + 1..close].trim();
+    let plain = row[close + 1..].trim_start().starts_with("AS __row_values")
+        && starts_with_word(query, "SELECT")
+        && !starts_with_word(query["SELECT".len()..].trim_start(), "DISTINCT")
+        && find_keyword(query, "FROM", 0).is_some()
+        && !["GROUP", "HAVING", "WINDOW", "UNION", "INTERSECT", "EXCEPT"].iter().any(|w| find_keyword(query, w, 0).is_some())
+        && !crate::core::sql_scan::contains_aggregate_call(query)
+        && same_answer(query);
+    plain.then_some(query)
 }
 
 /// A per-row subquery that several may share one join with: `SELECT agg(…)
@@ -1002,11 +1029,67 @@ pub(super) fn value_body(inner: &str) -> Result<(String, String), String> {
     Ok((body, label))
 }
 
+/// What tells the rows of a written table apart.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum RowKey {
+    /// The columns of its identifying key.
+    Columns(Vec<String>),
+    /// All its columns, of a table without one, compared as the text of the
+    /// whole row: rows alike in every column read the same in a subquery.
+    Whole(Vec<String>),
+}
+
+impl RowKey {
+    /// That of a table with these fields and this key.
+    pub(crate) fn of(fields: &[crate::core::row::schema::SchemaField], key: Option<Vec<String>>) -> RowKey {
+        match key {
+            Some(key) if !key.is_empty() => RowKey::Columns(key),
+            _ => RowKey::Whole(
+                fields
+                    .iter()
+                    .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name))
+                    .map(|f| f.name.clone())
+                    .collect(),
+            ),
+        }
+    }
+
+    /// Its parts for the row `alias`.
+    fn parts(&self, alias: &str) -> Vec<String> {
+        let named = |columns: &[String]| columns.iter().map(|c| format!("{alias}.{}", ident(c))).collect::<Vec<_>>();
+        match self {
+            RowKey::Columns(columns) => named(columns),
+            RowKey::Whole(columns) => vec![format!("CAST(ROW({}) AS text)", named(columns).join(", "))],
+        }
+    }
+
+    /// `SELECT` for the relation of the rows' values: equal rows are one.
+    fn select(&self) -> &'static str {
+        match self {
+            RowKey::Columns(_) => "SELECT",
+            RowKey::Whole(_) => "SELECT DISTINCT",
+        }
+    }
+
+    /// Refuses `subquery` where equal rows would have to share the answer of
+    /// one that gives each row its own.
+    fn allows(&self, subquery: &str) -> Result<(), String> {
+        match self {
+            RowKey::Whole(_) if crate::core::sql_scan::may_answer_anew(subquery) => Err(
+                "a correlated subquery that calls a volatile function is not supported in a write to a table without a primary key \
+                 or a unique column to name each row by"
+                    .to_string(),
+            ),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// `UPDATE t [alias] SET … WHERE …` whose SET reads correlated scalar
 /// subqueries, as `UPDATE … FROM` over a SELECT computing each new value per
 /// row, keyed by `key` (the target's identifying key's columns). `None` when
 /// it reads none.
-pub(crate) fn rewrite_update(sql: &str, key: &[String]) -> Option<Result<String, String>> {
+pub(crate) fn rewrite_update(sql: &str, key: &RowKey) -> Option<Result<String, String>> {
     crate::core::rql::subquery::find_correlated_scalar_subquery(sql)?;
     Some(rewrite_update_inner(sql, key))
 }
@@ -1026,9 +1109,9 @@ pub(crate) fn rewrite_update(sql: &str, key: &[String]) -> Option<Result<String,
 /// The values are read before any row is written, under the statement's
 /// snapshot, so a subquery over the table being written sees it as it was,
 /// as PostgreSQL's does. `None` when the `WHERE` holds no correlated
-/// subquery; refused when the `SET` holds one too, or the statement already
-/// names a second relation.
-pub(crate) fn rewrite_write_where(sql: &str, key: &[String], delete: bool) -> Option<Result<String, String>> {
+/// subquery, or the statement already names a second relation. One in the
+/// `SET` too is run for the rows the `WHERE` lets through alone.
+pub(crate) fn rewrite_write_where(sql: &str, key: &RowKey, delete: bool) -> Option<Result<String, String>> {
     let sql = sql.trim().trim_end_matches(';').trim_end();
     let where_at = find_keyword(sql, "WHERE", 0)?;
     let (body_end, returning) = match find_keyword(sql, "RETURNING", where_at) {
@@ -1067,7 +1150,7 @@ pub(crate) fn rewrite_write_where(sql: &str, key: &[String], delete: bool) -> Op
 #[allow(clippy::too_many_arguments)]
 fn rewrite_write_where_inner(
     sql: &str,
-    key: &[String],
+    key: &RowKey,
     delete: bool,
     head_end: usize,
     where_at: usize,
@@ -1076,21 +1159,7 @@ fn rewrite_write_where_inner(
     table: &str,
     alias: &str,
 ) -> Result<String, String> {
-    if key.is_empty() {
-        return Err(format!(
-            "a correlated subquery in the WHERE of an {} needs a primary key or a unique column on the table to \
-             name each row by",
-            if delete { "DELETE" } else { "UPDATE" }
-        ));
-    }
-    if !delete {
-        let assignments = &sql[head_end + 3..where_at];
-        if crate::core::rql::subquery::find_correlated_scalar_subquery(assignments).is_some() {
-            return Err(
-                "an UPDATE with a correlated subquery in both its SET and its WHERE is not supported yet".to_string(),
-            );
-        }
-    }
+    let written = condition;
     // Each correlated subquery of the condition, out to the derived table,
     // and its place taken by the column holding its value.
     let prefix = format!("SELECT 1 FROM {table} {alias} WHERE ");
@@ -1101,16 +1170,12 @@ fn rewrite_write_where_inner(
         if n == 32 {
             return Err("more than 32 correlated subqueries in one WHERE".to_string());
         }
+        key.allows(&probe[sub.start..sub.end])?;
         values.push(format!("{} AS __w{n}", &probe[sub.start..sub.end]));
         probe = format!("{}(__cw.__w{n}){}", &probe[..sub.start], &probe[sub.end..]);
     }
     let condition = &probe[prefix.len()..];
-    let keys = key
-        .iter()
-        .enumerate()
-        .map(|(n, k)| format!("{alias}.{} AS __k{n}", ident(k)))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let keys = key.parts(alias).iter().enumerate().map(|(n, k)| format!("{k} AS __k{n}")).collect::<Vec<_>>().join(", ");
     // The terms of the condition that read the row alone narrow the rows
     // the subqueries are evaluated for: a row they refuse is not written,
     // so its subquery's value is never read. Evaluated for every row, a
@@ -1137,21 +1202,29 @@ fn rewrite_write_where_inner(
             !term.trim().is_empty() && !term.contains("__cw.") && !calls
         })
         .collect();
+    let returning = returning.map(|r| format!(" {r}")).unwrap_or_default();
+    if !delete && correlated_value(&sql[head_end + 3..where_at], table, alias) {
+        // Its subqueries read the rows the WHERE has let through, out of a
+        // relation of them.
+        let through = format!("SELECT {alias}.* FROM {table} {alias} WHERE {written}");
+        let through = match rewrite_select(&through) {
+            Some(rewritten) => rewritten?,
+            None => through,
+        };
+        let rows = format!("({through}) {alias}");
+        let again = (!own_terms.is_empty()).then(|| own_terms.join(" AND "));
+        let rewritten = rewrite_update_over(sql, head_end, where_at, table, alias, &rows, "", again.as_deref(), key)?;
+        return Ok(format!("{rewritten}{returning}"));
+    }
     let narrowed = if own_terms.is_empty() { String::new() } else { format!(" WHERE {}", own_terms.join(" AND ")) };
-    let select = format!("SELECT {keys}, {} FROM {table} {alias}{narrowed}", values.join(", "));
+    let select = format!("{} {keys}, {} FROM {table} {alias}{narrowed}", key.select(), values.join(", "));
     let select = match rewrite_select(&select) {
         Some(Ok(s)) => s,
         Some(Err(e)) => return Err(e),
         None => select,
     };
-    let join = key
-        .iter()
-        .enumerate()
-        .map(|(n, k)| format!("{alias}.{} = __cw.__k{n}", ident(k)))
-        .collect::<Vec<_>>()
-        .join(" AND ");
+    let join = key.parts(alias).iter().enumerate().map(|(n, k)| format!("{k} = __cw.__k{n}")).collect::<Vec<_>>().join(" AND ");
     let alias_clause = if alias == table { String::new() } else { format!(" {alias}") };
-    let returning = returning.map(|r| format!(" {r}")).unwrap_or_default();
     Ok(if delete {
         format!("DELETE FROM {table}{alias_clause} USING ({select}) __cw WHERE {join} AND ({condition}){returning}")
     } else {
@@ -1160,7 +1233,18 @@ fn rewrite_write_where_inner(
     })
 }
 
-fn rewrite_update_inner(sql: &str, key: &[String]) -> Result<String, String> {
+/// Whether a value of the assignments holds a subquery that reads the row
+/// `alias` of `table`.
+fn correlated_value(assignments: &str, table: &str, alias: &str) -> bool {
+    use crate::core::rql::subquery::find_correlated_scalar_subquery;
+    crate::core::sql_scan::split_top_level(assignments, b',').into_iter().any(|assignment| {
+        let value = assignment.split_once('=').map_or("", |(_, value)| value.trim());
+        find_correlated_scalar_subquery(value).is_some()
+            || find_correlated_scalar_subquery(&format!("SELECT {value} FROM {table} {alias}")).is_some()
+    })
+}
+
+fn rewrite_update_inner(sql: &str, key: &RowKey) -> Result<String, String> {
     let sql = sql.trim().trim_end_matches(';').trim_end();
     let set_at = find_keyword(sql, "SET", 0).ok_or_else(|| "UPDATE without SET".to_string())?;
     if find_keyword(sql, "FROM", set_at).is_some() {
@@ -1181,14 +1265,7 @@ fn rewrite_update_inner(sql: &str, key: &[String]) -> Result<String, String> {
     })
 }
 
-fn rewrite_update_body(sql: &str, set_at: usize, key: &[String]) -> Result<String, String> {
-    if key.is_empty() {
-        return Err(
-            "a correlated subquery in UPDATE needs a primary key or a unique column on the table to name each \
-             row by; write it as UPDATE … FROM"
-                .to_string(),
-        );
-    }
+fn rewrite_update_body(sql: &str, set_at: usize, key: &RowKey) -> Result<String, String> {
     // `UPDATE t [AS] a`: the name the subqueries qualify the row with.
     let target = sql[6..set_at].trim();
     let mut words = target.split_whitespace();
@@ -1199,8 +1276,30 @@ fn rewrite_update_body(sql: &str, set_at: usize, key: &[String]) -> Result<Strin
         _ => table.clone(),
     };
     let where_at = find_keyword(sql, "WHERE", set_at);
-    let assignments_text = &sql[set_at + 3..where_at.unwrap_or(sql.len())];
     let condition = where_at.map(|w| sql[w + 5..].trim());
+    // The values for the rows the UPDATE writes: filtered as it is, so a
+    // subquery runs only for the outer values those rows hold.
+    let filter = condition.map(|c| format!(" WHERE {c}")).unwrap_or_default();
+    let rows = format!("{table} {alias}");
+    rewrite_update_over(sql, set_at, where_at.unwrap_or(sql.len()), &table, &alias, &rows, &filter, condition, key)
+}
+
+/// The `UPDATE … FROM` of [`rewrite_update`]: its values are computed over
+/// `rows`, which go by `alias`, narrowed by `filter`; `condition` is asked of
+/// the row written again.
+#[allow(clippy::too_many_arguments)]
+fn rewrite_update_over(
+    sql: &str,
+    set_at: usize,
+    set_end: usize,
+    table: &str,
+    alias: &str,
+    rows: &str,
+    filter: &str,
+    condition: Option<&str>,
+    key: &RowKey,
+) -> Result<String, String> {
+    let assignments_text = &sql[set_at + 3..set_end];
     let mut values: Vec<String> = Vec::new();
     let mut sets: Vec<String> = Vec::new();
     for (i, assignment) in crate::core::sql_scan::split_top_level(assignments_text, b',').into_iter().enumerate() {
@@ -1213,33 +1312,31 @@ fn rewrite_update_body(sql: &str, set_at: usize, key: &[String]) -> Result<Strin
             || crate::core::rql::subquery::find_correlated_scalar_subquery(&format!("SELECT {value} FROM {table} {alias}"))
                 .is_some()
         {
+            // One that may answer otherwise each time is run for every row,
+            // not for the values it reads of them alone, which two rows may
+            // share: with the key it reads what no other row has.
+            key.allows(value)?;
+            let own = match crate::core::sql_scan::row_value_at(value.strip_prefix('(').and_then(|v| v.strip_suffix(')')).unwrap_or("")) {
+                Some((_, row)) if crate::core::sql_scan::may_answer_anew(&row) => {
+                    Some(format!("{} WHERE {} IS NOT NULL)", &value[..value.len() - 1], key.parts(alias)[0]))
+                }
+                _ => None,
+            };
+            let value = own.as_deref().unwrap_or(value);
             values.push(format!("{value} AS __c{i}"));
             sets.push(format!("{column} = __cu.__c{i}"));
         } else {
             sets.push(format!("{column} = {value}"));
         }
     }
-    let keys = key
-        .iter()
-        .enumerate()
-        .map(|(n, k)| format!("{alias}.{} AS __k{n}", ident(k)))
-        .collect::<Vec<_>>()
-        .join(", ");
-    // The values for the rows the UPDATE writes: filtered as it is, so a
-    // subquery runs only for the outer values those rows hold.
-    let filter = condition.map(|c| format!(" WHERE {c}")).unwrap_or_default();
-    let select = format!("SELECT {keys}, {} FROM {table} {alias}{filter}", values.join(", "));
+    let keys = key.parts(alias).iter().enumerate().map(|(n, k)| format!("{k} AS __k{n}")).collect::<Vec<_>>().join(", ");
+    let select = format!("{} {keys}, {} FROM {rows}{filter}", key.select(), values.join(", "));
     let select = match rewrite_select(&select) {
         Some(Ok(s)) => s,
         Some(Err(e)) => return Err(e),
         None => select,
     };
-    let join = key
-        .iter()
-        .enumerate()
-        .map(|(n, k)| format!("{alias}.{} = __cu.__k{n}", ident(k)))
-        .collect::<Vec<_>>()
-        .join(" AND ");
+    let join = key.parts(alias).iter().enumerate().map(|(n, k)| format!("{k} = __cu.__k{n}")).collect::<Vec<_>>().join(" AND ");
     let alias_clause = if alias == table { String::new() } else { format!(" {alias}") };
     Ok(format!(
         "UPDATE {table}{alias_clause} SET {} FROM ({select}) __cu WHERE {join}{}",
@@ -1251,6 +1348,21 @@ fn rewrite_update_body(sql: &str, set_at: usize, key: &[String]) -> Result<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rows_query_is_joined_as_it_is() {
+        let whole = |query: &str| format!("SELECT __row_value1, __row_value2 FROM ({query}) AS __row_values");
+        let plain = "SELECT p AS __row_value1, q AS __row_value2 FROM e WHERE e.k = d.k AND e.s <> ')' ORDER BY e.p DESC LIMIT 1";
+        assert_eq!(super::row_body(&whole(plain)), Some(plain));
+        for query in [
+            "SELECT max(p) AS __row_value1, 'z' AS __row_value2 FROM e WHERE e.k = d.k",
+            "SELECT DISTINCT p AS __row_value1, q AS __row_value2 FROM e WHERE e.k = d.k",
+            "SELECT p AS __row_value1, random() AS __row_value2 FROM e WHERE e.k = d.k LIMIT 1",
+            "SELECT p AS __row_value1, q AS __row_value2 FROM e UNION SELECT 1, 2",
+        ] {
+            assert_eq!(super::row_body(&whole(query)), None, "{query}");
+        }
+    }
 
     #[test]
     fn a_later_branch_without_a_where_before_it_is_rewritten() {

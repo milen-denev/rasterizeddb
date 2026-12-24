@@ -2034,7 +2034,7 @@ pub(super) async fn run_function(
     };
     vars.extend(returned.iter().flat_map(|returned| returned.variables()));
     let around = policy_paths::enter_body(state);
-    let ran = run_function_body(database, state, routine, &ctx, &block, vars, depth).await;
+    let ran = trigger_whole::apart(run_function_body(database, state, routine, &ctx, &block, vars, depth)).await;
     policy_paths::leave_body(state, around);
     policy_paths::leave_definer(state, before);
     let Some(returned) = returned else { return ran };
@@ -2117,8 +2117,17 @@ pub(super) async fn run_plpgsql_calls(
             if let Some(t) = state.transaction.as_mut() {
                 t.queried = true;
             }
-            let mut values = Vec::with_capacity(calls.len());
-            for call in &calls {
+            let mut values: Vec<Option<String>> = Vec::with_capacity(calls.len());
+            // A row query's calls are run once for all its columns
+            // (`sql_scan::row_assignments`).
+            let starts: Vec<usize> = calls.iter().map(|call| call.span.start).collect();
+            let same = crate::core::sql_scan::same_in_row_values(stmt, &starts);
+            for (n, call) in calls.iter().enumerate() {
+                if let Some(first) = same[n] {
+                    let value = values[first].clone();
+                    values.push(value);
+                    continue;
+                }
                 match Box::pin(run_function(database, state, &call.routine, &call.args, call.rows.as_ref())).await? {
                     Ok(v) => values.push(v),
                     Err(e) => {
@@ -3319,7 +3328,10 @@ async fn fire_write(
     // The actions of one row's keys wait for its triggers' turn.
     let hold_all = (!after_rows.is_empty() && work.len() + proposed.left > 1) || fired.holds();
     // The rows an upsert has written, which it may not write again.
-    let mut upserted: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // (Taken: a statement of a trigger's function is no piece of this one.)
+    let mut pieces_upserted = state.pieces_upserted.take();
+    let mut upserted: std::collections::HashSet<String> =
+        pieces_upserted.as_mut().and_then(|pieces| pieces.remove(table)).unwrap_or_default();
     // How often the row a proposed one conflicts with was gone when looked for.
     let mut missed = 0usize;
     // `excluded` is the row with its defaults, as a trigger sees it.
@@ -3699,12 +3711,36 @@ async fn fire_write(
             }
         }
     }
+    if let Some(mut pieces) = pieces_upserted {
+        pieces.insert(table.to_string(), upserted);
+        state.pieces_upserted = Some(pieces);
+    }
     Ok(Ok(match event {
         Event::Insert => format!("INSERT 0 {count}"),
         Event::Update => format!("UPDATE {count}"),
         Event::Delete => format!("DELETE {count}"),
         Event::Truncate => "TRUNCATE TABLE".to_string(),
     }))
+}
+
+/// What an `UPDATE` or `DELETE` run on one partition after another does once
+/// all of its rows are written: the `AFTER` triggers and the foreign keys'
+/// actions of every one of them.
+pub(super) struct OverPartitions(trigger_whole::StatementTriggers);
+
+impl OverPartitions {
+    pub(super) fn new() -> OverPartitions {
+        OverPartitions(trigger_whole::StatementTriggers::of_partitions())
+    }
+
+    /// Runs `writes`, the partitions' statements.
+    pub(super) fn within<F: std::future::Future>(&self, writes: F) -> impl std::future::Future<Output = F::Output> + use<F> {
+        self.0.within(writes)
+    }
+
+    pub(super) async fn end(&self, database: &Arc<Database>, state: &mut SessionState) -> io::Result<Result<(), Failure>> {
+        Box::pin(self.0.end(database, state)).await
+    }
 }
 
 /// Does what the foreign keys of a write held back, with the triggers of the
@@ -4149,6 +4185,73 @@ fn joined_labels(joined: &str) -> Option<Vec<String>> {
     }
 }
 
+/// The columns a join gives once.
+#[derive(Debug, PartialEq)]
+enum Merged {
+    None,
+    /// `USING (…)`.
+    Listed(Vec<String>),
+    /// `NATURAL`: those of one name.
+    Alike,
+    /// In a list that is more than one inner or left join of two relations.
+    Unread,
+}
+
+fn merged_by(joined: &str) -> Merged {
+    use crate::core::rql::lock_set::{Tok, column_key, depth_at, is_kw, tokens_spanned};
+    let toks = tokens_spanned(joined).0;
+    let mut depth = 0usize;
+    let mut merged = Merged::None;
+    let (mut joins, mut other) = (0, false);
+    for (i, t) in toks.iter().enumerate() {
+        match t {
+            Tok::Punct('(') => depth += 1,
+            Tok::Punct(')') => depth = depth.saturating_sub(1),
+            _ if depth > 0 => {}
+            Tok::Punct(',') => other = true,
+            t if is_kw(t, "JOIN") => joins += 1,
+            t if ["RIGHT", "FULL"].iter().any(|w| is_kw(t, w)) => other = true,
+            t if is_kw(t, "NATURAL") => merged = Merged::Alike,
+            t if is_kw(t, "USING") => {
+                let names = toks[i + 1..].iter().take_while(|t| **t != Tok::Punct(')')).filter_map(|t| match t {
+                    Tok::Word { text, quoted } => Some(column_key(text, *quoted)),
+                    _ => None,
+                });
+                merged = Merged::Listed(names.collect());
+                // `USING (x) AS j`.
+                other |= toks.last() != Some(&Tok::Punct(')')) || (i + 2..toks.len()).any(|k| depth_at(&toks, k) == 0);
+            }
+            _ => {}
+        }
+    }
+    if merged != Merged::None && (other || joins != 1) { Merged::Unread } else { merged }
+}
+
+/// `beside`, the two relations of a join, with the columns it merges first
+/// and once, as `*` has them: they are the left one's, for an inner and a
+/// left join. `None` where the two sides' are not of one type.
+fn merged_once(mut beside: Vec<Beside>, merged: Merged) -> Option<Vec<Beside>> {
+    let [left, right] = beside.as_mut_slice() else { return None };
+    let names = match merged {
+        Merged::Listed(names) => names,
+        _ => left.columns.iter().map(|(c, _)| c.clone()).filter(|c| right.columns.iter().any(|(r, _)| r == c)).collect(),
+    };
+    let mut first = Vec::with_capacity(left.columns.len());
+    for name in names {
+        let ours = left.columns.iter().position(|(c, _)| *c == name)?;
+        let theirs = right.columns.iter().position(|(c, _)| *c == name)?;
+        let (ours, theirs) = (left.columns.remove(ours), right.columns.remove(theirs));
+        if ours.1.is_none() || ours.1 != theirs.1 {
+            return None;
+        }
+        first.push(ours);
+    }
+    first.append(&mut left.columns);
+    left.columns = first;
+    beside.retain(|b| !b.columns.is_empty());
+    Some(beside)
+}
+
 /// The relations of `joined`, the list the write reads beside its target,
 /// that the `RETURNING` `list` names, with the columns it may read of each.
 /// `None` when they cannot be told apart. `from` is the whole `FROM` list,
@@ -4164,7 +4267,7 @@ async fn returned_beside(
     target: &str,
     fields: &[crate::core::row::schema::SchemaField],
 ) -> io::Result<Result<Option<Vec<Beside>>, Failure>> {
-    use crate::core::rql::lock_set::{Tok, column_key, is_kw, tokens_spanned};
+    use crate::core::rql::lock_set::{Tok, column_key, tokens_spanned};
     let toks = tokens_spanned(list).0;
     let word = |i: usize| match toks.get(i) {
         Some(Tok::Word { text, quoted }) => Some(column_key(text, *quoted)),
@@ -4186,17 +4289,11 @@ async fn returned_beside(
     if labels.iter().any(|l| l.eq_ignore_ascii_case(target) || l == "old" || l == "new") {
         return Ok(Ok(None));
     }
-    if every {
-        // `*` has a merged column once.
-        let mut depth = 0usize;
-        for t in &tokens_spanned(joined).0 {
-            match t {
-                Tok::Punct('(') => depth += 1,
-                Tok::Punct(')') => depth = depth.saturating_sub(1),
-                t if depth == 0 && (is_kw(t, "USING") || is_kw(t, "NATURAL")) => return Ok(Ok(None)),
-                _ => {}
-            }
-        }
+    // `*` has a merged column once.
+    let merged = if every { merged_by(joined) } else { Merged::None };
+    let named = |label: &String| (0..toks.len()).any(|i| qualifies(label, i));
+    if merged == Merged::Unread || (merged != Merged::None && (!alone.is_empty() || labels.iter().any(named))) {
+        return Ok(Ok(None));
     }
     let mut out: Vec<Beside> = Vec::new();
     for label in labels {
@@ -4233,6 +4330,9 @@ async fn returned_beside(
             }
             return Ok(Err(("42703".into(), format!("column {label}.{name} does not exist"))));
         }
+    }
+    if merged != Merged::None {
+        return Ok(Ok(merged_once(out, merged)));
     }
     Ok(Ok(Some(out)))
 }
@@ -4520,7 +4620,9 @@ fn compared(f: &crate::core::row::schema::SchemaField, value: &Option<String>) -
 /// `column = value AND …` over every column of the row `old`: what names a
 /// row, and stands in for the lock on it, where no key does. A document or an
 /// array, which `=` compares otherwise or not at all, is compared as text; so
-/// is a column of a collation that takes other spellings for equal. `stored`
+/// is a number that has equals written otherwise (`1.0` and `1.00`, `0` and
+/// `-0`): taken for this row, they were a second one. A column of a collation
+/// that takes other spellings for equal is compared by its bytes. `stored`
 /// are the table's fields, those that say its collations among them.
 fn row_match(
     stored: &[crate::core::row::schema::SchemaField],
@@ -4532,9 +4634,20 @@ fn row_match(
         .filter_map(|(c, was)| {
             let f = field(fields, c)?;
             let column = format!("{qualifier}{}", quote_ident(c));
+            let text = was.as_deref().unwrap_or_default();
+            // A declared scale writes every number alike.
+            let written_otherwise = match f.db_type {
+                crate::core::db_type::DbType::DECIMAL => f.scale.is_none(),
+                crate::core::db_type::DbType::F32 | crate::core::db_type::DbType::F64 => matches!(text, "0" | "-0"),
+                _ => false,
+            };
+            let spelling = written_otherwise.then(|| format!(" AND CAST({column} AS text) = {}", literal(was, None)));
             let was = compared(f, was);
             Some(match (&was, cast_of(f)) {
                 (None, _) => format!("{column} IS NULL"),
+                (Some(_), Some("text")) if !crate::core::rql::collation::of(&f.name, stored).is_binary() => {
+                    format!("{column} COLLATE \"C\" = {}", literal(&was, None))
+                }
                 // As an address: its cast to text shows a host's netmask,
                 // which the value as printed does not.
                 (Some(_), _) if matches!(f.db_type, crate::core::db_type::DbType::INET) => {
@@ -4543,7 +4656,7 @@ fn row_match(
                 (Some(_), Some(cast))
                     if cast != "json" && cast != "jsonb" && crate::core::rql::collation::of(&f.name, stored).is_binary() =>
                 {
-                    format!("{column} = {}", literal(&was, Some(cast)))
+                    format!("{column} = {}{}", literal(&was, Some(cast)), spelling.unwrap_or_default())
                 }
                 (Some(_), _) => format!("CAST({column} AS text) = {}", literal(&was, None)),
             })

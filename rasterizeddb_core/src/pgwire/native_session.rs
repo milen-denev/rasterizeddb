@@ -1246,6 +1246,10 @@ impl NativeSession {
         if super::view_locks::named(stmt).is_some() {
             return true;
         }
+        // One of a table without a key, which is locked as a whole there.
+        if super::view_locks::of_unkeyed(database, stmt) {
+            return true;
+        }
         // One of a column-only table: run in a transaction there.
         #[cfg(feature = "columnar")]
         if !matches!(super::view_locks::by_column(database, stmt), Ok(false)) {

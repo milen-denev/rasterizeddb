@@ -3655,8 +3655,12 @@ fn correlated_write_where(sql: &str, database: &Arc<Database>, delete: bool) -> 
     let target = if delete { counted_sql.split_whitespace().nth(2) } else { counted_sql.split_whitespace().nth(1) }?
         .trim_matches('"')
         .to_string();
-    let key: Vec<String> = match database.schema_view(&target) {
-        Some(view) => identifying_key(view.schema()).map(|k| k.fields.iter().map(|f| f.name.clone()).collect()).unwrap_or_default(),
+    let key = match database.schema_view(&target) {
+        Some(view) => {
+            let schema = view.schema();
+            let named = identifying_key(schema).map(|k| k.fields.iter().map(|f| f.name.clone()).collect());
+            crate::core::rql::correlated::RowKey::of(&schema.fields, named)
+        }
         None => return None,
     };
     match crate::core::rql::correlated::rewrite_write_where(counted_sql, &key, delete) {
@@ -3749,6 +3753,44 @@ pub async fn substitute_in_subqueries(
     }
 
     let mut current = sql.to_string();
+    // What stands for a value of `row_values`, and its place there.
+    const ROW_VALUE: &str = "__row_run";
+    // The columns a row query sets are one row's (`SET (a, b) = (SELECT …)`,
+    // `sql_scan::row_assignments`): it is run once, before anything in the
+    // copies of its text is run for one of them alone, and each copy names
+    // the value it stands for.
+    let mut row_values: Vec<(String, Vec<crate::core::row::row::Row>)> = Vec::new();
+    {
+        let mut runs: Vec<(String, Vec<crate::core::row::row::Row>)> = Vec::new();
+        let mut from = 0usize;
+        while let Some(found) = crate::core::sql_scan::next_row_value(&current, from) {
+            let inner_sql = current[found.start + 1..found.end - 1].trim().to_string();
+            from = found.start + 1;
+            // One that reads an outer row is joined to it (`rql::correlated`).
+            if subquery::find_scalar_subquery(&format!("SELECT ({inner_sql})")).map_or(true, |own| own.start != 7) {
+                continue;
+            }
+            let at = match runs.iter().position(|(row, _)| *row == found.row) {
+                Some(at) => at,
+                None => {
+                    let (rows, _) = Box::pin(run_subquery_scaled(&found.row, database, tx, SubqueryNeed::Scalar, true)).await?;
+                    runs.push((found.row.clone(), rows));
+                    runs.len() - 1
+                }
+            };
+            let mut rows = runs[at].1.clone();
+            for row in &mut rows {
+                let cell = row.columns.get(found.column - 1).cloned();
+                row.columns = cell.into_iter().collect();
+            }
+            let mut told = ToldCells::default();
+            cells_as_declared(&mut rows, &inner_sql, database, &mut told).await;
+            cells_of_kinds_told(&mut rows, &inner_sql, database, &mut told).await?;
+            let named = format!("(SELECT {ROW_VALUE}{})", row_values.len());
+            row_values.push((inner_sql, rows));
+            current = format!("{}{named}{}", &current[..found.start], &current[found.end..]);
+        }
+    }
     let write_statement = {
         let head = sql.trim_start();
         let word = head.get(..6).map(str::to_ascii_uppercase).unwrap_or_default();
@@ -3950,11 +3992,21 @@ pub async fn substitute_in_subqueries(
     // list then treats exactly like a written literal.
     let mut scalars_replaced = false;
     for _ in 0..MAX_SUBQUERIES {
-        let Some(found) = subquery::find_scalar_subquery(&current) else {
+        let Some(mut found) = subquery::find_scalar_subquery(&current) else {
             break;
         };
         // Two rows are enough to raise "more than one row".
-        let rows = run_subquery_for(&found.inner_sql, database, tx, SubqueryNeed::Scalar).await?;
+        let known = match found.inner_sql.strip_prefix("SELECT ").and_then(|v| v.strip_prefix(ROW_VALUE)) {
+            Some(n) if !row_values.is_empty() => n.parse::<usize>().ok().and_then(|n| row_values.get(n).cloned()),
+            _ => None,
+        };
+        let rows = match known {
+            Some((inner_sql, rows)) => {
+                found.inner_sql = inner_sql;
+                rows
+            }
+            None => run_subquery_for(&found.inner_sql, database, tx, SubqueryNeed::Scalar).await?,
+        };
         let document = crate::core::rql::cte::document_columns(&found.inner_sql, database)
             .first()
             .copied()
@@ -14784,16 +14836,7 @@ fn outside_arbiter(
         return false;
     }
     let Some(columns) = upsert_key_columns(schema, table_name, spec) else { return false };
-    let Some(predicate) = arbiter_predicate(schema, &columns) else { return false };
-    schema
-        .unique_keys
-        .iter()
-        .find(|k| {
-            !k.is_deleted
-                && k.predicate.as_deref() == Some(predicate)
-                && k.columns.len() == columns.len()
-                && k.columns.iter().all(|c| columns.iter().any(|other| other.eq_ignore_ascii_case(c)))
-        })
+    arbiter_index(schema, &columns, spec.constraint.as_deref(), spec.predicate.as_deref())
         .is_some_and(|k| matches!(crate::core::rql::unique_key::partial_check(k, &schema.fields, row), Ok(None)))
 }
 
@@ -14806,7 +14849,10 @@ fn upsert_key_columns(
     if spec.arbiter.is_empty() && spec.constraint.is_none() {
         return None;
     }
-    conflict_arbiters(schema, table_name, &spec.arbiter, spec.constraint.as_deref()).into_iter().next().map(|(columns, _)| columns)
+    conflict_arbiters(schema, table_name, &spec.arbiter, spec.constraint.as_deref(), spec.predicate.as_deref())
+        .into_iter()
+        .next()
+        .map(|(columns, _)| columns)
 }
 
 /// Whether the `ON CONFLICT` clause `spec` has to be told what a proposed row
@@ -15047,7 +15093,8 @@ async fn apply_conflict_update(
     // have rewritten all of them. An ordinary key over the same columns
     // admits one row per value, so its presence makes the predicate moot.
     if let Some(entry) = target.clone()
-        && let Some(predicate) = arbiter_predicate(&entry.schema, &keys)
+        && let Some(predicate) = arbiter_index(&entry.schema, &keys, spec.constraint.as_deref(), spec.predicate.as_deref())
+            .and_then(|k| k.predicate.as_deref())
     {
         predicates.push(format!("({})", predicate));
     }
@@ -15419,6 +15466,7 @@ fn conflict_is_on_arbiter(
     error: &std::io::Error,
     columns: &[String],
     constraint: Option<&str>,
+    predicate: Option<&str>,
 ) -> bool {
     if columns.is_empty() && constraint.is_none() {
         return true;
@@ -15451,7 +15499,20 @@ fn conflict_is_on_arbiter(
             None => return true,
         }
     };
-    violation.keys.iter().any(|key| normalized(key) == arbiter)
+    let of_columns = violation.keys.iter().zip(&violation.names).filter(|(key, _)| normalized(key) == arbiter);
+    let clashed: Vec<&String> = of_columns.map(|(_, name)| name).collect();
+    // Another index over the same columns, with a predicate the clause does
+    // not mean, is another key.
+    let Some(view) = database.schema_view(table_name) else { return !clashed.is_empty() };
+    let schema = view.schema();
+    clashed.into_iter().any(|name| {
+        let partial = schema.unique_keys.iter().find(|k| !k.is_deleted && k.predicate.is_some() && k.name == *name);
+        partial.is_none_or(|of| match constraint {
+            Some(name) => of.name.eq_ignore_ascii_case(name.trim_matches('"')),
+            None => crate::core::rql::conflict_arbiter::partial_keys(schema, columns, predicate)
+                .is_ok_and(|named| named.iter().any(|k| k.name == of.name)),
+        })
+    })
 }
 
 /// The columns of the constraint an `ON CONFLICT ON CONSTRAINT name` names on
@@ -15501,25 +15562,28 @@ fn constraint_columns(
         .map(|f| vec![f.name.clone()])
 }
 
-/// The predicate of the partial unique index over exactly `keys`; `None` when
-/// a key over the whole table has those columns.
-fn arbiter_predicate<'a>(schema: &'a crate::core::row::schema::TableSchema, keys: &[String]) -> Option<&'a str> {
-    let same_columns = |columns: &[String]| {
-        columns.len() == keys.len()
-            && columns.iter().all(|c| keys.iter().any(|k| k.eq_ignore_ascii_case(c)))
-    };
-    let full_key = schema.unique_keys.iter().any(|k| {
-        !k.is_deleted && k.predicate.is_none() && same_columns(&k.columns)
-    }) || (keys.len() == 1
-        && (schema.primary_key.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&keys[0]))
-            || schema
-                .fields
-                .iter()
-                .any(|f| f.is_unique && !f.is_deleted && f.name.eq_ignore_ascii_case(&keys[0]))));
-    if full_key {
+/// The partial unique index over exactly `keys` that a conflict target means:
+/// the one the constraint's name is, or whose predicate the target's
+/// `predicate` implies (`conflict_arbiter`). `None` when a key over the whole
+/// table has those columns.
+fn arbiter_index<'a>(
+    schema: &'a crate::core::row::schema::TableSchema,
+    keys: &[String],
+    constraint: Option<&str>,
+    predicate: Option<&str>,
+) -> Option<&'a crate::core::rql::unique_key::UniqueKey> {
+    use crate::core::rql::conflict_arbiter;
+    if schema.unique_keys.iter().all(|k| k.is_deleted || k.predicate.is_none()) {
         return None;
     }
-    schema.unique_keys.iter().find(|k| !k.is_deleted && same_columns(&k.columns)).and_then(|k| k.predicate.as_deref())
+    if let Some(name) = constraint {
+        return schema.unique_keys.iter().find(|k| !k.is_deleted && k.name.eq_ignore_ascii_case(name)).filter(|k| k.predicate.is_some());
+    }
+    if conflict_arbiter::full_key(schema, keys) {
+        return None;
+    }
+    // (Refused before anything is written where it names none.)
+    conflict_arbiter::partial_keys(schema, keys, predicate).ok()?.into_iter().next()
 }
 
 /// The keys a row an `INSERT … ON CONFLICT` did not write may have
@@ -15531,20 +15595,24 @@ pub(crate) fn conflict_arbiters(
     table_name: &str,
     arbiter: &[String],
     constraint: Option<&str>,
+    predicate: Option<&str>,
 ) -> Vec<(Vec<String>, Option<String>)> {
-    let keys: Vec<Vec<String>> = if !arbiter.is_empty() {
-        vec![arbiter.to_vec()]
+    let named = |columns: Vec<String>| {
+        let of = arbiter_index(schema, &columns, constraint, predicate).and_then(|k| k.predicate.clone());
+        (columns, of)
+    };
+    let keys: Vec<(Vec<String>, Option<String>)> = if !arbiter.is_empty() {
+        vec![named(arbiter.to_vec())]
     } else if let Some(name) = constraint {
-        constraint_columns(schema, table_name, name).into_iter().collect()
+        constraint_columns(schema, table_name, name).into_iter().map(named).collect()
     } else {
-        let primary = crate::core::rql::unique_key::primary_key_of_named(schema, table_name).map(|key| key.columns);
-        let inline = schema.fields.iter().filter(|f| f.is_unique && !f.is_deleted).map(|f| vec![f.name.clone()]);
-        let declared = schema.unique_keys.iter().filter(|k| !k.is_deleted).map(|k| k.columns.clone());
+        let primary = crate::core::rql::unique_key::primary_key_of_named(schema, table_name).map(|key| (key.columns, None));
+        let inline = schema.fields.iter().filter(|f| f.is_unique && !f.is_deleted).map(|f| (vec![f.name.clone()], None));
+        let declared = schema.unique_keys.iter().filter(|k| !k.is_deleted).map(|k| (k.columns.clone(), k.predicate.clone()));
         primary.into_iter().chain(inline).chain(declared).collect()
     };
     keys.into_iter()
-        .map(|columns| {
-            let predicate = arbiter_predicate(schema, &columns).map(str::to_string);
+        .map(|(columns, predicate)| {
             // A collation keeps its key in a companion of the column.
             let own = |c: String| crate::core::rql::collation::companion_of(&c).map_or_else(|| c.clone(), |(of, _)| of.to_string());
             (columns.into_iter().map(own).collect::<Vec<String>>(), predicate)
@@ -16906,6 +16974,11 @@ fn fold_constants_in_predicate_into(text: &str, refused: &mut Option<String>, pe
                 return operand.to_string();
             }
         };
+        // `'x' COLLATE "C"` over a table with a case-insensitive column
+        // (`pgwire::byte_collations`): its text stays under that collation.
+        // As the bare literal it was compared with the column's key, and a
+        // `DELETE … WHERE n = 'X' COLLATE "C"` took the row of 'x' too.
+        let by_its_bytes = trimmed.contains("(CASE WHEN TRUE THEN ");
         let empty = crate::core::row::row::Row {
             position: 0,
             length: 0,
@@ -16987,6 +17060,9 @@ fn fold_constants_in_predicate_into(text: &str, refused: &mut Option<String>, pe
             }
             crate::core::rql::expr::Value::Data { bytes, db_type } => {
                 match crate::core::rql::subquery::value_to_literal(&db_type, &bytes) {
+                    Some(literal) if by_its_bytes && db_type == crate::core::db_type::DbType::STRING => {
+                        wrap(format!("(CASE WHEN TRUE THEN {literal} END)"))
+                    }
                     // A computed string is typed text (`CAST(… AS TEXT)`,
                     // `lower(…)`, `'a' || ' '`, `NULLIF`, `COALESCE`), which
                     // a `character(n)` value compares with exactly. Folded to
@@ -20926,14 +21002,19 @@ fn partitioned_ddl_message(e: &std::io::Error) -> String {
 /// A target that is only part of a key was taken as the key: `ON CONFLICT
 /// (tenant_id) DO UPDATE` over a key on `(tenant_id, grp, id)` rewrote to an
 /// UPDATE matching every row of the tenant, and updated them all. A target
-/// that is a superset of a key is not a key either, so it is refused too.
+/// that is a superset of a key is not a key either, so it is refused too, and
+/// a partial index only a target whose own `WHERE` implies its predicate names
+/// (`conflict_arbiter`).
 fn check_conflict_target_infers_a_key(
     database: &Database,
     row_data: &crate::core::rql::lexer_s1::InsertRowData,
 ) -> Result<(), String> {
-    let target: &[String] = match &row_data.on_conflict_update {
-        Some(spec) => &spec.arbiter,
-        None if row_data.on_conflict_do_nothing => &row_data.on_conflict_target.columns,
+    use crate::core::rql::conflict_arbiter;
+    let (target, predicate): (&[String], Option<&str>) = match &row_data.on_conflict_update {
+        Some(spec) => (&spec.arbiter, spec.predicate.as_deref()),
+        None if row_data.on_conflict_do_nothing => {
+            (&row_data.on_conflict_target.columns, row_data.on_conflict_target.predicate.as_deref())
+        }
         None => return Ok(()),
     };
     if target.is_empty() {
@@ -20947,23 +21028,29 @@ fn check_conflict_target_infers_a_key(
             None => return Ok(()),
         },
     };
-    let mut wanted: Vec<String> = target.iter().map(|c| c.trim_matches('"').to_ascii_lowercase()).collect();
-    wanted.sort();
-    wanted.dedup();
-    let same = |columns: &[String]| {
-        // A key on a collation's companion is a key on its column.
-        let mut have: Vec<String> = columns
-            .iter()
-            .map(|c| crate::core::rql::collation::companion_of(c).map_or(c.as_str(), |(base, _)| base).to_ascii_lowercase())
-            .collect();
-        have.sort();
-        have.dedup();
-        have == wanted
+    if let Some(predicate) = predicate {
+        let known = crate::core::sql_scan::relation_qualifiers(&row_data.table_name, insert_alias(&row_data.query).as_deref());
+        let known: Vec<&str> = known.iter().map(String::as_str).collect();
+        if let Some(unknown) = crate::core::sql_scan::unknown_qualifier(predicate, &known) {
+            return Err(crate::core::sql_scan::missing_from_entry(&unknown));
+        }
+    }
+    let full = conflict_arbiter::full_key(&schema, target);
+    // The columns a predicate names are the table's, whichever key it is.
+    if full
+        && let Some(predicate) = predicate
+        && let Err(e) = conflict_arbiter::compiled(predicate, &schema.fields)
+        && crate::pgwire::sqlstate_for(&e) == "42703"
+    {
+        return Err(e);
+    }
+    let inferred = full || {
+        let named = conflict_arbiter::partial_keys(&schema, target, predicate)?;
+        if named.len() > 1 && row_data.on_conflict_update.is_some() {
+            return Err("ON CONFLICT DO UPDATE with a WHERE that names several partial indexes is not supported".to_string());
+        }
+        !named.is_empty()
     };
-    let single = |name: &str| wanted.len() == 1 && wanted[0].eq_ignore_ascii_case(name);
-    let inferred = schema.unique_keys.iter().any(|k| !k.is_deleted && same(&k.columns))
-        || schema.primary_key.as_deref().is_some_and(single)
-        || schema.fields.iter().any(|f| f.is_unique && !f.is_deleted && single(&f.name));
     if inferred {
         Ok(())
     } else {
@@ -33061,7 +33148,7 @@ async fn insert_row_resolved(
         } else if let Some(spec) = row_data.on_conflict_update.as_ref()
             && outcome.as_ref().err().is_some_and(|e| {
                 is_uniqueness_violation(e)
-                    && conflict_is_on_arbiter(&database, table_name, e, &spec.arbiter, spec.constraint.as_deref())
+                    && conflict_is_on_arbiter(&database, table_name, e, &spec.arbiter, spec.constraint.as_deref(), spec.predicate.as_deref())
             })
         {
             // `ON CONFLICT … DO UPDATE`: the row is already there, so
@@ -33085,7 +33172,7 @@ async fn insert_row_resolved(
             && outcome.as_ref().err().is_some_and(|e| {
                 let target = &row_data.on_conflict_target;
                 is_uniqueness_violation(e)
-                    && conflict_is_on_arbiter(&database, table_name, e, &target.columns, target.constraint.as_deref())
+                    && conflict_is_on_arbiter(&database, table_name, e, &target.columns, target.constraint.as_deref(), target.predicate.as_deref())
             })
         {
             // `ON CONFLICT DO NOTHING`: the duplicate is the statement
@@ -34104,10 +34191,12 @@ async fn execute_with_need_inner(
                 if crate::core::rql::subquery::find_correlated_scalar_subquery(sql).is_some()
                 {
                     let target = sql.split_whitespace().nth(1).unwrap_or("").trim_matches('"').to_string();
-                    let key: Vec<String> = match database.schema_view(&target) {
-                        Some(view) => identifying_key(view.schema())
-                            .map(|k| k.fields.iter().map(|f| f.name.clone()).collect())
-                            .unwrap_or_default(),
+                    let key = match database.schema_view(&target) {
+                        Some(view) => {
+                            let schema = view.schema();
+                            let named = identifying_key(schema).map(|k| k.fields.iter().map(|f| f.name.clone()).collect());
+                            crate::core::rql::correlated::RowKey::of(&schema.fields, named)
+                        }
                         None => return ddl_error(&format!("relation \"{target}\" does not exist")),
                     };
                     return match crate::core::rql::correlated::rewrite_update(sql, &key) {
@@ -38001,6 +38090,16 @@ mod predicate_folding_tests {
         // Not one group, and not a comparison's own parentheses.
         assert_eq!(fold_where_constants("SELECT id FROM t WHERE (a) < (b)"), "SELECT id FROM t WHERE (a) < (b)");
         assert_eq!(fold_where_constants("SELECT id FROM t WHERE (a = ')')"), "SELECT id FROM t WHERE (a = ')')");
+    }
+
+    #[test]
+    fn a_folded_constant_keeps_its_explicit_collation() {
+        let f = |clause: &str| fold_where_constants(&format!("SELECT id FROM t WHERE {clause}"));
+        assert_eq!(f("n = (CASE WHEN TRUE THEN 'X'  END) AND id = 1"), "SELECT id FROM t WHERE n = (CASE WHEN TRUE THEN 'X' END) AND id = 1");
+        assert_eq!(f("n LIKE upper((CASE WHEN TRUE THEN 'x%' END))"), "SELECT id FROM t WHERE n LIKE (CASE WHEN TRUE THEN 'X%' END)");
+        // A number has no collation, and other text keeps none.
+        assert_eq!(f("id = length((CASE WHEN TRUE THEN 'xyz' END))"), "SELECT id FROM t WHERE id = 3");
+        assert_eq!(f("n = upper('x')"), "SELECT id FROM t WHERE n = 'X'");
     }
 
     #[test]
