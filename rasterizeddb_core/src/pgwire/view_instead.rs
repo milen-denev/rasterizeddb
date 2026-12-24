@@ -495,7 +495,11 @@ async fn write_rows(
         let Row { old, new, beside: joined_row } = match work.pop_front() {
             Some(next) => next,
             None => {
-                let Some(tuple) = proposed.next() else { break };
+                let tuple = match proposed.next() {
+                    Ok(Some(tuple)) => tuple,
+                    Ok(None) => break,
+                    Err(e) => return Ok(Err(e)),
+                };
                 let mut new: Values = Vec::with_capacity(fields.len());
                 for f in &fields {
                     let value = match tuple.iter().find(|(c, _)| c.eq_ignore_ascii_case(&f.name)) {

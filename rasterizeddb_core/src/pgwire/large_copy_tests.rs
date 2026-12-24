@@ -370,3 +370,99 @@ async fn a_group_of_long_rows_is_imported_in_parts() {
         assert_eq!(rows(&db, &mut s, &format!("SELECT count(*) FROM {c}")).await, ["0"], "{kind}");
     }
 }
+
+/// `sql`, a `COPY … FROM STDIN`, of the text `data`.
+async fn load(db: &Arc<Database>, s: &mut Session, sql: &str, data: &str) -> Result<String, String> {
+    use tokio::io::AsyncWriteExt;
+    // (What the client sends waits in the pipe until it is read.)
+    for piece in data.as_bytes().chunks(4000) {
+        s.client.write_u8(b'd').await.unwrap();
+        s.client.write_i32(piece.len() as i32 + 4).await.unwrap();
+        s.client.write_all(piece).await.unwrap();
+    }
+    s.client.write_u8(b'c').await.unwrap();
+    s.client.write_i32(4).await.unwrap();
+    copied(db, s, sql).await.1
+}
+
+/// A COPY is one statement to its table's triggers, whatever the rows were
+/// read in: statement triggers fire once, and row triggers behind all rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_fires_its_triggers_as_one_statement() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    all(
+        &db,
+        &mut s,
+        &[
+            "CREATE TABLE cl (id serial, w text)",
+            "CREATE TABLE ct (id int GENERATED ALWAYS AS IDENTITY, a int CHECK (a <> 1111), b boolean, c text DEFAULT 'dflt')",
+            "CREATE FUNCTION cs() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             INSERT INTO cl(w) SELECT TG_WHEN || ' ' || count(*) FROM ct; RETURN NULL; END $$",
+            "CREATE FUNCTION cb() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             IF NEW.a = 7 THEN RETURN NULL; END IF; NEW.c := NEW.c || '/' || NEW.b::text; RETURN NEW; END $$",
+            "CREATE FUNCTION ca() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             IF NEW.a % 300 = 0 THEN INSERT INTO cl(w) SELECT 'row ' || NEW.a || ' of ' || count(*) FROM ct; END IF; RETURN NULL; END $$",
+            "CREATE TRIGGER t1 BEFORE INSERT ON ct FOR EACH STATEMENT EXECUTE FUNCTION cs()",
+            "CREATE TRIGGER t2 AFTER INSERT ON ct FOR EACH STATEMENT EXECUTE FUNCTION cs()",
+            "CREATE TRIGGER t3 BEFORE INSERT ON ct FOR EACH ROW EXECUTE FUNCTION cb()",
+            "CREATE TRIGGER t4 AFTER INSERT ON ct FOR EACH ROW EXECUTE FUNCTION ca()",
+        ],
+    )
+    .await;
+    let lines = |from: usize, to: usize, b: &str| (from..=to).map(|a| format!("{a}\t{b}\n")).collect::<String>();
+    let into = "COPY ct (a, b) FROM STDIN";
+    assert_eq!(load(&db, &mut s, into, &lines(1, 620, "yes")).await.as_deref(), Ok("COPY 619"));
+    let told = ["BEFORE 0", "row 300 of 619", "row 600 of 619", "AFTER 619"];
+    assert_eq!(rows(&db, &mut s, "SELECT w FROM cl ORDER BY id").await, told);
+    assert_eq!(rows(&db, &mut s, "SELECT count(*), sum(a), min(c), max(c) FROM ct").await, ["619|192503|dflt/true|dflt/true"]);
+    // A row that fails leaves nothing of the others, nor of their triggers.
+    let e = load(&db, &mut s, into, &lines(1110, 1112, "yes")).await.unwrap_err();
+    assert!(e.contains("23514"), "{e}");
+    let e = load(&db, &mut s, into, &lines(1300, 1301, "maybe")).await.unwrap_err();
+    assert!(e.contains("22P02"), "{e}");
+    assert_eq!(rows(&db, &mut s, "SELECT w FROM cl ORDER BY id").await, told);
+    // An identity's value is the file's; and no row at all is a statement.
+    assert_eq!(load(&db, &mut s, "COPY ct (id, a, b) FROM STDIN (FORMAT csv)", "5000,1200,f\n").await.as_deref(), Ok("COPY 1"));
+    assert_eq!(rows(&db, &mut s, "SELECT a, b, c FROM ct WHERE id = 5000").await, ["1200|f|dflt/false"]);
+    assert_eq!(load(&db, &mut s, into, "").await.as_deref(), Ok("COPY 0"));
+    let after = "SELECT w FROM cl ORDER BY id OFFSET 4";
+    assert_eq!(rows(&db, &mut s, after).await, ["BEFORE 619", "row 1200 of 620", "AFTER 620", "BEFORE 620", "AFTER 620"]);
+}
+
+/// The rows a query gives a statement that stores them wait in a file, the
+/// table's own among them: none is lost, and none is read again.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_rows_wait_in_a_file_to_be_stored() {
+    use std::sync::atomic::Ordering;
+    let filed = || super::result_rest::FILED.load(Ordering::Relaxed);
+    crate::core::row::row_stream::set_threshold(1);
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    all(
+        &db,
+        &mut s,
+        &[
+            "CREATE TABLE wide (a int, n numeric(10,2), pad text)",
+            "INSERT INTO wide SELECT g, g * 1.25, CASE WHEN g % 10 <> 0 THEN repeat('w', 1000) END FROM generate_series(1, 20000) g",
+            "CREATE TABLE copy_of (a int, n numeric(10,2), pad text)",
+        ],
+    )
+    .await;
+    let what = |t: &str| format!("SELECT count(*), sum(a), sum(n), count(pad), sum(length(pad)) FROM {t}");
+    let once = ["20000|200010000|250012500.00|18000|18000000"];
+    for (sql, table, rows_now) in [
+        ("INSERT INTO copy_of SELECT a, n, pad FROM wide", "copy_of", once),
+        ("CREATE TABLE made AS SELECT a, n, pad FROM wide WHERE a > 0", "made", once),
+        ("INSERT INTO wide SELECT a, n, pad FROM wide", "wide", ["40000|400020000|500025000.00|36000|36000000"]),
+    ] {
+        let before = filed();
+        ok(&db, &mut s, sql).await;
+        assert!(filed() > before, "no row of it waited in a file: {sql}");
+        assert_eq!(rows(&db, &mut s, &what(table)).await, rows_now, "{sql}");
+    }
+    // One that fails midway stores none.
+    let e = failed(&db, &mut s, "INSERT INTO copy_of SELECT a, 1 / (a - 19999), pad FROM made").await;
+    assert!(e.contains("22012"), "{e}");
+    assert_eq!(rows(&db, &mut s, &what("copy_of")).await, once);
+}

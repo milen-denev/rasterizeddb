@@ -5,10 +5,15 @@
 //! rows before they write the first (PostgreSQL does too: the query may read
 //! the table that is written). A decoded row takes over a kilobyte whatever
 //! is in it, and a million of them more memory than many servers have. As
-//! serialized, a row of three numbers takes some seventy bytes.
+//! serialized, a row of three numbers takes some seventy bytes; and those of
+//! a plain read go to a file while it runs, past its first ([`FiledRows`]).
 
 use std::borrow::Cow;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::core::row::row_stream::{self, RowStream, Statement};
+use crate::pgwire::result_rest::Rest;
 use crate::core::db_type::DbType;
 use crate::core::large_memory::Growth;
 use crate::core::row::row::{Row, count_serialized_rows, serialized_cells, serialized_rows};
@@ -53,8 +58,73 @@ pub(crate) fn piece_rows() -> usize {
     PIECE_ROWS
 }
 
+/// The rows a read gave before those of its answer, in a file without a name.
+pub(crate) struct FiledRows {
+    rest: Arc<Rest>,
+    count: u64,
+    /// The chunk to read next, the one being read, and how far that is.
+    next: usize,
+    chunk: Vec<u8>,
+    at: usize,
+}
+
+impl FiledRows {
+    /// Runs `read`, the read of the statement `text`: its answer, and the
+    /// rows it handed over before it. A read that sorts, groups or limits
+    /// hands none over, nor does a small one.
+    pub(crate) async fn of<F>(database: &rclite::Arc<crate::core::database::Database>, text: String, read: F) -> (Vec<u8>, Option<FiledRows>)
+    where
+        F: std::future::Future<Output = Vec<u8>>,
+    {
+        if !row_stream::enabled() {
+            return (read.await, None);
+        }
+        let rest = Arc::new(Rest::new(database));
+        let count = Arc::new(AtomicU64::new(0));
+        let (rows, _nobody) = RowStream::new(Statement::Text(text));
+        rows.rest_to(Box::new({
+            let (rest, count) = (rest.clone(), count.clone());
+            move |chunk: &[u8]| {
+                let taken = rest.put(chunk);
+                if taken {
+                    count.fetch_add(count_serialized_rows(chunk), Ordering::Relaxed);
+                }
+                taken
+            }
+        }));
+        rows.wait_no_more();
+        let answer = rows.over(read).await;
+        let count = count.load(Ordering::Relaxed);
+        (answer, (count > 0).then(|| FiledRows { rest, count, next: 0, chunk: Vec::new(), at: 0 }))
+    }
+
+    fn is_done(&self) -> bool {
+        self.at >= self.chunk.len() && self.next >= self.rest.len()
+    }
+
+    fn next_row(&mut self) -> Result<Option<Row>, String> {
+        while self.at >= self.chunk.len() {
+            let Some(chunk) = self.rest.chunk(self.next) else { return Ok(None) };
+            self.chunk = chunk?;
+            self.next += 1;
+            self.at = 0;
+        }
+        next_row_of(&self.chunk, &mut self.at)
+    }
+}
+
+/// The row of `bytes` at `at`, which is moved past it.
+fn next_row_of(bytes: &[u8], at: &mut usize) -> Result<Option<Row>, String> {
+    let Some(row) = serialized_rows(bytes.get(*at..).unwrap_or_default()).next() else { return Ok(None) };
+    let row = row.map_err(unread)?;
+    *at += row.len();
+    Row::decode(row).map(Some).map_err(unread)
+}
+
 /// The rows of one answer, read once from the first to the last.
 pub(crate) struct HeldRows {
+    /// What comes before `rows`.
+    filed: Option<FiledRows>,
     rows: Held,
     /// The memory the statement has asked for: for these rows, and for what
     /// it makes of them ([`Self::reach`]).
@@ -76,13 +146,18 @@ impl HeldRows {
     /// The rows of `answer`, a result set with its tag; `53200` when the
     /// server has no room to keep them.
     pub(crate) fn of_answer(answer: Vec<u8>) -> Result<Self, String> {
-        let mut held = HeldRows { rows: Held::Answer { bytes: answer, at: 1 }, room: Growth::default() };
+        Self::of_filed(None, answer)
+    }
+
+    /// [`Self::of_answer`] with the rows that were handed over before it.
+    pub(crate) fn of_filed(filed: Option<FiledRows>, answer: Vec<u8>) -> Result<Self, String> {
+        let mut held = HeldRows { filed, rows: Held::Answer { bytes: answer, at: 1 }, room: Growth::default() };
         held.reach(0)?;
         Ok(held)
     }
 
     pub(crate) fn of_rows(rows: Vec<Row>) -> Self {
-        HeldRows { rows: Held::Rows { rows, at: 0 }, room: Growth::default() }
+        HeldRows { filed: None, rows: Held::Rows { rows, at: 0 }, room: Growth::default() }
     }
 
     /// Asked with the bytes the statement holds beside the rows, before they
@@ -92,12 +167,13 @@ impl HeldRows {
             Held::Answer { bytes, .. } => bytes.len(),
             Held::Rows { rows, .. } => rows.len() * std::mem::size_of::<Row>(),
         };
-        self.room.reach(rows as u64 + beside)
+        let filed = self.filed.as_ref().map_or(0, |f| f.chunk.len());
+        self.room.reach((rows + filed) as u64 + beside)
     }
 
     /// Whether every row was read.
     pub(crate) fn is_done(&self) -> bool {
-        match &self.rows {
+        self.filed.as_ref().is_none_or(FiledRows::is_done) && match &self.rows {
             Held::Answer { bytes, at } => *at >= bytes.len(),
             Held::Rows { rows, at } => *at >= rows.len(),
         }
@@ -105,7 +181,7 @@ impl HeldRows {
 
     /// How many rows there are, those read included.
     pub(crate) fn count(&self) -> u64 {
-        match &self.rows {
+        self.filed.as_ref().map_or(0, |f| f.count) + match &self.rows {
             Held::Answer { bytes, .. } => count_serialized_rows(bytes.get(1..).unwrap_or_default()),
             Held::Rows { rows, .. } => rows.len() as u64,
         }
@@ -113,13 +189,14 @@ impl HeldRows {
 
     /// The next row.
     pub(crate) fn next_row(&mut self) -> Result<Option<Row>, String> {
-        match &mut self.rows {
-            Held::Answer { bytes, at } => {
-                let Some(row) = serialized_rows(bytes.get(*at..).unwrap_or_default()).next() else { return Ok(None) };
-                let row = row.map_err(unread)?;
-                *at += row.len();
-                Row::decode(row).map(Some).map_err(unread)
+        if let Some(filed) = &mut self.filed {
+            if let Some(row) = filed.next_row()? {
+                return Ok(Some(row));
             }
+            self.filed = None;
+        }
+        match &mut self.rows {
+            Held::Answer { bytes, at } => next_row_of(bytes, at),
             Held::Rows { rows, at } => {
                 let row = rows.get_mut(*at).map(std::mem::take);
                 *at += usize::from(row.is_some());
@@ -153,32 +230,44 @@ impl HeldRows {
         };
         let mut told: Vec<Vec<(u8, i32)>> = vec![Vec::new(); width];
         let mut out = Vec::new();
-        for (n, row) in serialized_rows(bytes.get(1..).unwrap_or_default()).enumerate() {
-            if n % 4096 == 4095
-                && let Some(reason) = crate::core::cancel::tripped()
-            {
-                return Err(reason.eval_error().as_str().to_string());
-            }
-            let row = row.map_err(unread)?;
-            // (The first row says how many columns there are.)
-            let mut tells = out.is_empty();
-            for (cell, told) in serialized_cells(row).map_err(unread)?.zip(told.iter_mut()) {
-                let cell = cell.map_err(unread)?;
-                if cell.column_type == DbType::NULL {
-                    continue;
-                }
-                let kind = (cell.column_type.to_byte(), told_by(&cell.column_type, cell.data));
-                if !told.contains(&kind) {
-                    told.push(kind);
-                    tells = true;
-                }
-            }
-            if tells {
-                out.push(Row::decode(row).map_err(unread)?);
+        if let Some(filed) = &self.filed {
+            for i in 0..filed.rest.len() {
+                let chunk = filed.rest.chunk(i).unwrap_or_else(|| Err("a part of a temporary file is missing".to_string()))?;
+                telling_of(&chunk, &mut told, &mut out)?;
             }
         }
+        telling_of(bytes.get(1..).unwrap_or_default(), &mut told, &mut out)?;
         Ok(Cow::Owned(out))
     }
+}
+
+/// Adds to `out` the rows of `bytes` that tell something not in `told` yet.
+fn telling_of(bytes: &[u8], told: &mut [Vec<(u8, i32)>], out: &mut Vec<Row>) -> Result<(), String> {
+    for (n, row) in serialized_rows(bytes).enumerate() {
+        if n % 4096 == 4095
+            && let Some(reason) = crate::core::cancel::tripped()
+        {
+            return Err(reason.eval_error().as_str().to_string());
+        }
+        let row = row.map_err(unread)?;
+        // (The first row says how many columns there are.)
+        let mut tells = out.is_empty();
+        for (cell, told) in serialized_cells(row).map_err(unread)?.zip(told.iter_mut()) {
+            let cell = cell.map_err(unread)?;
+            if cell.column_type == DbType::NULL {
+                continue;
+            }
+            let kind = (cell.column_type.to_byte(), told_by(&cell.column_type, cell.data));
+            if !told.contains(&kind) {
+                told.push(kind);
+                tells = true;
+            }
+        }
+        if tells {
+            out.push(Row::decode(row).map_err(unread)?);
+        }
+    }
+    Ok(())
 }
 
 /// What a value tells of its column beside its type.

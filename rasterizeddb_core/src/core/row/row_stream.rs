@@ -157,7 +157,8 @@ impl RowStream {
         rest(chunk)
     }
 
-    #[cfg(test)]
+    /// Every chunk goes to the [`Rest`] from the first on: nobody reads them
+    /// while the scan runs.
     pub(crate) fn wait_no_more(&self) {
         self.gathering.store(true, Ordering::Relaxed);
     }

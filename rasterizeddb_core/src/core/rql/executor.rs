@@ -1248,7 +1248,7 @@ async fn run_subquery_scaled(
     need: SubqueryNeed,
     normalize: bool,
 ) -> Result<(Vec<crate::core::row::row::Row>, Option<Vec<u32>>), String> {
-    let (answer, scales) = run_subquery_answer(sql, database, tx, need).await?;
+    let (answer, scales) = run_subquery_answer(sql, database, tx, need, None).await?;
     let mut rows = match answer {
         SubqueryAnswer::Rows(rows) => rows,
         SubqueryAnswer::Tagged(response) => crate::core::row::row::vec_into_rows(&response[1..])
@@ -1269,12 +1269,14 @@ enum SubqueryAnswer {
 }
 
 /// [`run_subquery_scaled`] with the rows as they were answered, and their
-/// decimals at the scales returned.
+/// decimals at the scales returned. `filed`: many rows may go to a file, and
+/// are there then, before those of the answer.
 async fn run_subquery_answer(
     sql: &str,
     database: &Arc<Database>,
     tx: TxId,
     need: SubqueryNeed,
+    filed: Option<&mut Option<crate::core::rql::row_pieces::FiledRows>>,
 ) -> Result<(SubqueryAnswer, Option<Vec<u32>>), String> {
     crate::core::stack_limit::check()?;
     crate::core::cancel::step().await.map_err(|e| e.as_str().to_string())?;
@@ -1299,12 +1301,12 @@ async fn run_subquery_answer(
         || crate::core::rql::set_branches::may_be_one(sql)
     {
         if let Some(materialized) = Box::pin(crate::core::rql::cte::materialize_derived(sql, database, tx)).await? {
-            let result = run_subquery_scaled_boxed(&materialized.rewritten, database, tx, need).await;
+            let result = run_subquery_scaled_boxed(&materialized.rewritten, database, tx, need, filed).await;
             crate::core::rql::cte::drop_temps(database, &materialized.temps, tx).await;
             return result;
         }
     }
-    run_subquery_scaled_boxed(sql, database, tx, need).await
+    run_subquery_scaled_boxed(sql, database, tx, need, filed).await
 }
 
 /// [`run_subquery_scaled_body`], boxed and of an erased type: a statement
@@ -1315,8 +1317,9 @@ fn run_subquery_scaled_boxed<'a>(
     database: &'a Arc<Database>,
     tx: TxId,
     need: SubqueryNeed,
+    filed: Option<&'a mut Option<crate::core::rql::row_pieces::FiledRows>>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(SubqueryAnswer, Option<Vec<u32>>), String>> + Send + 'a>> {
-    Box::pin(run_subquery_scaled_body(sql, database, tx, need))
+    Box::pin(run_subquery_scaled_body(sql, database, tx, need, filed))
 }
 
 /// For a query that holds an aggregate left to the columnar engine
@@ -1354,6 +1357,7 @@ async fn run_subquery_scaled_body(
     database: &Arc<Database>,
     tx: TxId,
     need: SubqueryNeed,
+    filed: Option<&mut Option<crate::core::rql::row_pieces::FiledRows>>,
 ) -> Result<(SubqueryAnswer, Option<Vec<u32>>), String> {
     // The inner query is executed exactly once, with no outer row in scope. A
     // correlated subquery would reference an outer column, which the inner
@@ -1415,18 +1419,25 @@ async fn run_subquery_scaled_body(
     }
     let purpose =
         recognize_query_purpose(sql).ok_or_else(|| format!("cannot parse subquery {}", sql_literal(sql)))?;
-    if !matches!(purpose, QueryPurpose::QueryRows(_)) {
+    let QueryPurpose::QueryRows(query) = &purpose else {
         return Err("only a SELECT may appear as a subquery".to_string());
-    }
+    };
 
     // Runs in the caller's transaction. Under `execute` it opened its own, so a
     // subquery could not see rows the statement had just written — a CTE
     // materialised into a temporary table read back as empty, and an empty
     // scalar subquery becomes `''`, which then failed to compare against a
     // typed column.
-    let response = match answered {
-        Some(response) => response,
-        None => execute_with_need_boxed(purpose, database.clone(), 0, tx, need).await,
+    let response = match (answered, filed) {
+        (Some(response), _) => response,
+        (None, Some(filed)) => {
+            let text = query.query.clone();
+            let read = execute_with_need_boxed(purpose, database.clone(), 0, tx, need);
+            let (response, rows) = crate::core::rql::row_pieces::FiledRows::of(database, text, read).await;
+            *filed = rows;
+            response
+        }
+        (None, None) => execute_with_need_boxed(purpose, database.clone(), 0, tx, need).await,
     };
     match response.first() {
         Some(2) => {}
@@ -1814,9 +1825,10 @@ pub(crate) async fn run_query_rows_held(
     tx: TxId,
 ) -> Result<(crate::core::rql::row_pieces::HeldRows, Option<Vec<u32>>), String> {
     use crate::core::rql::row_pieces::HeldRows;
-    let (answer, scales) = run_subquery_answer(sql, database, tx, SubqueryNeed::All).await?;
+    let mut filed = None;
+    let (answer, scales) = run_subquery_answer(sql, database, tx, SubqueryNeed::All, Some(&mut filed)).await?;
     let held = match answer {
-        SubqueryAnswer::Tagged(response) => HeldRows::of_answer(response)?,
+        SubqueryAnswer::Tagged(response) => HeldRows::of_filed(filed, response)?,
         SubqueryAnswer::Rows(rows) => HeldRows::of_rows(rows),
     };
     Ok((held, scales))
@@ -36581,7 +36593,7 @@ impl LockingRead {
             Some(crate::core::database::Relation::Plain(table)) if skip => Some(table.writer_mark().clone()),
             _ => None,
         };
-        let reading = run_subquery_answer(&self.select, database, own, SubqueryNeed::All);
+        let reading = run_subquery_answer(&self.select, database, own, SubqueryNeed::All, None);
         let (answer, scales) = statement_snapshot::under(Some(seen.clone()), statement_snapshot::passing_over(over, reading))
             .await
             .map_err(|e| e.strip_prefix("subquery failed: ").map(str::to_string).unwrap_or(e))?;

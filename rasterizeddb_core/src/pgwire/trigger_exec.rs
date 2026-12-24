@@ -26,6 +26,7 @@
 //! and `ON CONFLICT` in `trigger_upsert`.
 
 use super::*;
+use super::held_wire::{HeldWire, row_message};
 use crate::core::rql::policies::RowChecks;
 use crate::core::rql::triggers::{self, Event, PlBlock, PlStmt, Timing, TriggerDef, TriggerStatement};
 
@@ -297,10 +298,23 @@ pub(super) async fn wire_onward_as_caller(
     result_formats: &[i16],
     to: tokio::io::DuplexStream,
 ) -> io::Result<Result<(), String>> {
-    if let Some((_, message)) = Box::pin(policy_paths::ddl_refusal(database, state, sql)).await {
+    wire_onward(database, state, sql, result_formats, true, to).await
+}
+
+/// [`wire_onward_as_caller`], or without `as_caller` for the engine's own
+/// text, as [`wire_resolved`] runs it.
+pub(super) async fn wire_onward(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    sql: &str,
+    result_formats: &[i16],
+    as_caller: bool,
+    to: tokio::io::DuplexStream,
+) -> io::Result<Result<(), String>> {
+    if as_caller && let Some((_, message)) = Box::pin(policy_paths::ddl_refusal(database, state, sql)).await {
         return Ok(Err(message));
     }
-    let client_text = state.role_rights();
+    let client_text = as_caller && state.role_rights();
     let mut sink = super::native_session::NativeSink::onward(to);
     let names_resolved = std::mem::replace(&mut state.names_resolved, true);
     let was_internal = std::mem::replace(&mut state.view_internal, true);
@@ -331,25 +345,13 @@ pub(super) fn reply_begins(state: &mut SessionState) -> Option<(u64, u64)> {
 }
 
 /// A reply read whole is its caller's: what was charged for it as it came is
-/// given back. One that keeps many rows charges them ([`charge_reply`]); the
+/// given back. One that keeps many rows charges them ([`HeldWire`]); the
 /// replies a function reads one after the other are not added up.
 pub(super) fn reply_came(state: &mut SessionState, was_held: Option<(u64, u64)>) {
     let charged = std::mem::replace(&mut state.reply_held, was_held).map_or(0, |(_, charged)| charged);
     if let Some(statement) = crate::core::cancel::current() {
         statement.give_back(charged);
     }
-}
-
-/// What the running statement has charged so far.
-pub(super) fn charged() -> u64 {
-    crate::core::cancel::current().map_or(0, |statement| statement.charged())
-}
-
-/// Charges a reply of `held` bytes that stays in memory to the statement.
-/// What reading it charged since `before` (the rows of a scan) counts for it.
-pub(super) fn charge_reply(before: u64, held: usize) -> Result<(), String> {
-    let counted = charged().saturating_sub(before);
-    crate::core::cancel::charge((held as u64).saturating_sub(counted)).map_err(|e| e.as_str().to_string())
 }
 
 /// About what a row's values take.
@@ -364,49 +366,45 @@ fn charge_rows(old: Option<&Values>, new: Option<&Values>) -> Result<(), Failure
 }
 
 /// The rows an `INSERT` writes, given one at a time. A query's stay the
-/// messages they came as until then: taken apart, all of them were several
-/// times their size.
+/// messages they came as until then, past the first of them in a file
+/// ([`HeldWire`]).
 struct Tuples {
     ready: std::vec::IntoIter<Values>,
-    /// A query's reply, how far it is read, and what holds its room.
-    wire: Vec<u8>,
-    at: usize,
-    _room: crate::core::large_memory::Growth,
-    /// The columns the query's values are for.
+    /// A query's rows, or a `COPY`'s.
+    held: Option<HeldWire>,
+    /// The columns the values of `held` are for.
     columns: Vec<String>,
-    /// How many rows are to come.
-    left: usize,
 }
 
 impl Tuples {
     fn ready(rows: Vec<Values>) -> Self {
-        Self { left: rows.len(), ready: rows.into_iter(), wire: Vec::new(), at: 0, _room: Default::default(), columns: Vec::new() }
+        Self { ready: rows.into_iter(), held: None, columns: Vec::new() }
     }
 
-    fn of_query(wire: Vec<u8>, columns: Vec<String>, room: crate::core::large_memory::Growth) -> Self {
-        let left = each_message(&wire).filter(|(kind, _)| *kind == b'D').count();
-        Self { ready: Vec::new().into_iter(), wire, at: 0, _room: room, columns, left }
+    fn of_held(held: HeldWire, mut columns: Vec<String>) -> Self {
+        // Fewer values than columns: the first ones are given.
+        columns.truncate(held.width().unwrap_or(0));
+        Self { ready: Vec::new().into_iter(), held: Some(held), columns }
     }
 
-    fn next(&mut self) -> Option<Values> {
+    /// How many rows are to come.
+    fn left(&self) -> usize {
+        self.ready.len() + self.held.as_ref().map_or(0, HeldWire::left)
+    }
+
+    fn next(&mut self) -> Result<Option<Values>, Failure> {
         if let Some(row) = self.ready.next() {
-            self.left = self.left.saturating_sub(1);
-            return Some(row);
+            return Ok(Some(row));
         }
-        while let Some((kind, message)) = each_message(&self.wire[self.at..]).next() {
-            let len = message.len();
-            let row = (kind == b'D').then(|| {
-                let values = super::copy::data_row_fields(message).into_iter().map(|v| v.map(|v| String::from_utf8_lossy(v).into_owned()));
-                self.columns.iter().cloned().zip(values).collect::<Values>()
-            });
-            self.at += len;
-            if let Some(mut row) = row {
-                row.retain(|(c, _)| !c.is_empty());
-                self.left = self.left.saturating_sub(1);
-                return Some(row);
-            }
-        }
-        None
+        let Some(message) = (match &mut self.held {
+            Some(held) => held.next().map_err(failure)?,
+            None => None,
+        }) else {
+            return Ok(None);
+        };
+        let values = super::copy::data_row_fields(message).into_iter().map(|v| v.map(|v| String::from_utf8_lossy(v).into_owned()));
+        // (A column with no name is one whose value is dropped.)
+        Ok(Some(self.columns.iter().cloned().zip(values).filter(|(c, _)| !c.is_empty()).collect()))
     }
 }
 
@@ -3112,6 +3110,7 @@ async fn fire_write(
     fired: &trigger_whole::StatementTriggers,
     read_under: Option<crate::core::mvcc::Visibility>,
 ) -> io::Result<Result<String, Failure>> {
+    let copied = COPIED.try_with(|rows| rows.borrow_mut().take()).ok().flatten();
     let row_triggers = |timing: Timing, event: Event| -> Vec<&(TriggerDef, PlBlock)> {
         all.iter().filter(|(t, _)| t.row_level && t.timing == timing && t.events.contains(&event)).collect()
     };
@@ -3219,7 +3218,7 @@ async fn fire_write(
                 }
                 Err(e) => return Ok(Err(e)),
             };
-            proposed = match Box::pin(insert_rows(database, state, &source, schema, fields, with, began.clone().or(read_under))).await? {
+            proposed = match Box::pin(insert_rows(database, state, &source, schema, fields, with, began.clone().or(read_under), copied)).await? {
                 Ok(tuples) => tuples,
                 Err(e) => return Ok(Err(e)),
             };
@@ -3408,7 +3407,7 @@ async fn fire_write(
         .collect();
     let after_fields = std::sync::Arc::new(if after_rows.is_empty() { Vec::new() } else { fields.to_vec() });
     // The actions of one row's keys wait for its triggers' turn.
-    let hold_all = (!after_rows.is_empty() && work.len() + proposed.left > 1) || fired.holds();
+    let hold_all = (!after_rows.is_empty() && work.len() + proposed.left() > 1) || fired.holds();
     // The rows an upsert has written, which it may not write again.
     // (Taken: a statement of a trigger's function is no piece of this one.)
     let mut pieces_upserted = state.pieces_upserted.take();
@@ -3422,7 +3421,11 @@ async fn fire_write(
         let next = match work.pop_front() {
             Some(next) => next,
             None => {
-                let Some(tuple) = proposed.next() else { break };
+                let tuple = match proposed.next() {
+                    Ok(Some(tuple)) => tuple,
+                    Ok(None) => break,
+                    Err(e) => return Ok(Err(e)),
+                };
                 let mut assigned = tuple.iter().map(|(c, _)| c.clone()).collect();
                 // Every column, the ones written given, the rest NULL: filled
                 // below for a BEFORE trigger, else by the engine as it stores
@@ -3752,10 +3755,9 @@ async fn fire_write(
                 }
             }
             if !firing.is_empty() {
-                if let Err(e) = charge_rows(after_old.as_ref(), after_new.as_ref()) {
+                if let Err(e) = fired.row(database, firing, event, &after_fields, after_new.as_ref(), after_old.as_ref()) {
                     return Ok(Err(e));
                 }
-                fired.row(firing, event, &after_fields, after_new.clone(), after_old.clone());
             }
             // The statement's own RETURNING, computed over the stored row.
             if let Some(list) = &returning_list {
@@ -4989,6 +4991,8 @@ fn project(list: &str, row: &ReturningRow<'_>, fields: &[crate::core::row::schem
 /// the statement's `with` clause. A value for a column the table fills by
 /// itself is refused or dropped here, as `OVERRIDING` says: the row is
 /// written with that column's own value, which nothing could tell apart.
+/// `copied`: the rows are there already, those of a `COPY`.
+#[allow(clippy::too_many_arguments)]
 async fn insert_rows(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -4997,6 +5001,7 @@ async fn insert_rows(
     fields: &[crate::core::row::schema::SchemaField],
     with: &str,
     read_under: Option<crate::core::mvcc::Visibility>,
+    copied: Option<Tuples>,
 ) -> io::Result<Result<Tuples, Failure>> {
     use crate::core::rql::column_default::identity_of;
     use crate::core::rql::lexer_ir::Overriding;
@@ -5004,9 +5009,12 @@ async fn insert_rows(
         Ok(split) => split,
         Err(e) => return Ok(Err(("42601".into(), e))),
     };
-    let mut rows = match tuples_of_insert(database, state, &head, fields, with, read_under, false).await? {
-        Ok(rows) => rows,
-        Err(e) => return Ok(Err(e)),
+    let mut rows = match copied {
+        Some(rows) => rows,
+        None => match tuples_of_insert(database, state, &head, fields, with, read_under, false).await? {
+            Ok(rows) => rows,
+            Err(e) => return Ok(Err(e)),
+        },
     };
     let refused = |c: &str| -> Option<Failure> {
         let why = if is_generated(schema, c) {
@@ -5028,7 +5036,7 @@ async fn insert_rows(
     }
     rows.ready = ready.into_iter();
     // A query's rows all have the same columns; one dropped has no name.
-    if rows.left > 0 {
+    if rows.left() > 0 {
         for column in &mut rows.columns {
             if own(column.as_str()) {
                 column.clear();
@@ -5152,26 +5160,102 @@ async fn tuples_of_insert(
     } else {
         trigger_whole::with_before(with, source)
     };
-    let before = charged();
-    let read = Box::pin(async {
-        match as_caller {
-            true => wire_resolved_as_caller(database, state, &query_text, &[]).await,
-            false => wire_resolved(database, state, &query_text, &[]).await,
+    let read = Box::pin(HeldWire::of_query(database, state, &query_text, as_caller));
+    Ok(match crate::core::rql::statement_snapshot::under(read_under, read).await? {
+        Ok(held) => Ok(Tuples::of_held(held, columns)),
+        Err(e) => Err(failure(e)),
+    })
+}
+
+/// The rows of a `COPY … FROM` into a table with triggers for them, kept
+/// until all have come: its triggers fire as those of the one statement it
+/// is, over all of its rows.
+pub(super) struct Copied {
+    table: String,
+    all: Triggers,
+    columns: Vec<String>,
+    rows: HeldWire,
+}
+
+impl Copied {
+    /// For a `COPY` of `columns` into `table`; `None` where no trigger fires
+    /// for it.
+    pub(super) async fn into(database: &Arc<Database>, state: &SessionState, table: &str, columns: Vec<String>) -> Option<Copied> {
+        // (A partitioned table's rows go to its partitions a batch at a time.)
+        if !triggers::may_have_triggers(database, table).await || database.declared_partitions.contains(table) {
+            return None;
         }
-    });
-    let wire = match crate::core::rql::statement_snapshot::under(read_under, read).await? {
-        Ok(wire) => wire,
-        Err(e) => return Ok(Err(failure(e))),
-    };
-    let mut room = crate::core::large_memory::Growth::default();
-    if let Err(e) = charge_reply(before, wire.len()).and_then(|()| room.reach(wire.len() as u64)) {
-        return Ok(Err(failure(e)));
+        let probe = format!("INSERT INTO {} DEFAULT VALUES", quote_ident(table));
+        match firing(database, state, &probe).await {
+            Some(Firing::Table { event: Event::Insert, table, triggers: Ok(all) }) if !all.is_empty() => {
+                Some(Copied { table, all, columns, rows: HeldWire::new(database) })
+            }
+            _ => None,
+        }
     }
-    let mut columns = columns;
-    // Fewer values than columns: the first ones are given.
-    let given = each_message(&wire).find(|(kind, _)| *kind == b'D').map(|(_, message)| super::copy::data_row_fields(message).len());
-    columns.truncate(given.unwrap_or(0));
-    Ok(Ok(Tuples::of_query(wire, columns, room)))
+
+    /// Adds the rows of `insert`, an `INSERT` of tuples: each value as a
+    /// column of its type gives it, or the error of one it does not take.
+    pub(super) async fn keep(&mut self, database: &Arc<Database>, state: &mut SessionState, insert: &str) -> io::Result<Result<(), Failure>> {
+        let Some(fields) = database.schema_view(&self.table).map(|view| visible_fields(view.schema())) else {
+            return Ok(Err(("42P01".into(), format!("relation \"{}\" does not exist", self.table))));
+        };
+        let insert = match crate::core::rql::lexer_ir::split_overriding(insert) {
+            Ok((insert, _)) => insert,
+            Err(e) => return Ok(Err(("42601".into(), e))),
+        };
+        let mut tuples = match Box::pin(tuples_of_insert(database, state, &insert, &fields, "", None, false)).await? {
+            Ok(tuples) => tuples,
+            Err(e) => return Ok(Err(e)),
+        };
+        loop {
+            let row = match tuples.next() {
+                Ok(Some(row)) => row,
+                Ok(None) => return Ok(Ok(())),
+                Err(e) => return Ok(Err(e)),
+            };
+            if let Err(e) = self.rows.push(&row_message(row.iter().map(|(_, v)| v.as_deref()))) {
+                return Ok(Err(failure(e)));
+            }
+        }
+    }
+
+    /// Writes the rows, in the transaction open, by a statement that begins
+    /// with `head` (`INSERT INTO t (…) VALUES `): how many were written.
+    pub(super) async fn write(self, database: &Arc<Database>, state: &mut SessionState, head: &str) -> io::Result<Result<u64, Failure>> {
+        let Copied { table, all, columns, rows } = self;
+        // (Read for what it says of the statement, not for its values.)
+        let stmt = format!("{head}({})", vec!["NULL"; columns.len()].join(", "));
+        let was_internal = std::mem::replace(&mut state.view_internal, true);
+        let was_client = std::mem::replace(&mut state.client_text, false);
+        let was_capturing = std::mem::replace(&mut state.native_capture, false);
+        let kept_result = state.native_result.take();
+        let fired = trigger_whole::StatementTriggers::of_statement();
+        let mut out = Vec::new();
+        let ran = async {
+            let proposed = Tuples::of_held(rows, columns);
+            let wrote = COPIED.scope(std::cell::RefCell::new(Some(proposed)), Box::pin(fire_in_block(
+                database, state, &mut out, &stmt, Event::Insert, &table, &all, &[], true, None, "", &fired, None,
+            )));
+            let tag = match wrote.await? {
+                Ok(tag) => tag,
+                Err(e) => return Ok(Err(e)),
+            };
+            Ok(Box::pin(fired.end(database, state)).await?.map(|()| tag))
+        };
+        let ran: io::Result<Result<String, Failure>> = internal_run(Box::pin(ran)).await;
+        state.native_capture = was_capturing;
+        state.native_result = kept_result;
+        state.view_internal = was_internal;
+        state.client_text = was_client;
+        Ok(ran?.map(|tag| tag.strip_prefix("INSERT 0 ").and_then(|n| n.trim().parse().ok()).unwrap_or(0)))
+    }
+}
+
+tokio::task_local! {
+    /// The rows of the `COPY` a statement is run for ([`Copied::write`]),
+    /// taken by it before any trigger of it fires.
+    static COPIED: std::cell::RefCell<Option<Tuples>>;
 }
 
 /// `CREATE TRIGGER` and `DROP TRIGGER`.

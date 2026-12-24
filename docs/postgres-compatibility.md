@@ -1730,6 +1730,24 @@ Things to know:
 - **To turn it off,** start the server with `RDB_RESULT_STREAMING=0` in its
   environment. This turns off both ways.
 
+## Statements that store many rows
+
+`INSERT … SELECT`, `CREATE TABLE … AS`, a `WITH` item and a derived table that
+is written to a table of its own read all of their rows before they store the
+first, because the query may read the table that is written. The rows of a plain
+read (the reads that are sent while they run, above) wait in a temporary file
+past their first 4 MiB. Those of a query that sorts, groups, joins or limits
+are held in memory. Into a table with triggers or row-level security, or into a
+columnar table, the rows of every query wait in a file.
+
+`COPY … FROM` into a table with triggers for an `INSERT` is one statement to
+them, as in PostgreSQL: its rows wait until the client has sent the last, the
+statement triggers fire once, and the `AFTER … FOR EACH ROW` triggers fire when
+all rows are stored. The rows that wait for their `AFTER` triggers do so in a
+file too. Two kinds of target are still written 500 rows at a time, each a
+statement to the triggers: a partitioned table, and a view with an `INSTEAD OF`
+trigger. Transition tables (`REFERENCING`) are refused (`0A000`).
+
 ## Authentication and encrypted transport
 
 ```

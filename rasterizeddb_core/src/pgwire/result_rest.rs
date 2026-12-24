@@ -15,7 +15,7 @@ use crate::core::database::Database;
 use crate::core::temp_files::OnFiles;
 
 /// See the module docs.
-pub(super) struct Rest {
+pub(crate) struct Rest {
     of: Option<Arc<Database>>,
     /// Made with the first chunk; `None` where that failed.
     file: OnceLock<Option<Kept>>,
@@ -31,18 +31,18 @@ struct Kept {
 }
 
 impl Rest {
-    pub(super) fn new(database: &Arc<Database>) -> Rest {
+    pub(crate) fn new(database: &Arc<Database>) -> Rest {
         Rest { of: Some(database.clone()), file: OnceLock::new(), chunks: Mutex::default() }
     }
 
     /// Whether every chunk went to the client as it was made.
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.file.get().is_none()
     }
 
     /// Takes `chunk`; `false` when there is no file for it, or no room in one:
     /// it stays in memory then, and is counted there.
-    pub(super) fn put(&self, chunk: &[u8]) -> bool {
+    pub(crate) fn put(&self, chunk: &[u8]) -> bool {
         let kept = self.file.get_or_init(|| {
             use crate::core::policy_hooks;
             let of = self.of.as_ref().and_then(|d| d.location.as_ref()).map(PathBuf::from);
@@ -80,8 +80,12 @@ impl Rest {
         true
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.chunks.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
     /// Chunk `i`, counted from 0; `None` past the last.
-    pub(super) fn chunk(&self, i: usize) -> Option<Result<Vec<u8>, String>> {
+    pub(crate) fn chunk(&self, i: usize) -> Option<Result<Vec<u8>, String>> {
         let (at, len) = *self.chunks.lock().unwrap_or_else(PoisonError::into_inner).get(i)?;
         let kept = self.file.get()?.as_ref()?;
         let mut bytes = vec![0u8; len];
