@@ -150,16 +150,16 @@ fn if_not_exists(rest: &str) -> (&'static str, &str) {
 
 fn ledger(rest: &str) -> Result<SpecialCreate, String> {
     let (ine, rest) = if_not_exists(rest);
-    let name_len = identifier_len(rest).ok_or("CREATE LEDGER TABLE needs a table name")?;
+    let name_len = identifier_len(rest).ok_or("42601: CREATE LEDGER TABLE needs a table name")?;
     let name = &rest[..name_len];
     let body = rest[name_len..].trim_start();
     if !body.starts_with('(') {
-        return Err("CREATE LEDGER TABLE needs a column list".to_string());
+        return Err("42601: CREATE LEDGER TABLE needs a column list".to_string());
     }
-    let end = closing_paren(body).ok_or("CREATE LEDGER TABLE: the column list is not closed")?;
+    let end = closing_paren(body).ok_or("42601: CREATE LEDGER TABLE: the column list is not closed")?;
     let clauses = body[end..].trim();
     if clauses.is_empty() {
-        return Err("CREATE LEDGER TABLE needs NO DELETE UNTIL … AFTER INSERT: a ledger table's retention".to_string());
+        return Err("42601: CREATE LEDGER TABLE needs NO DELETE UNTIL … AFTER INSERT: a ledger table's retention".to_string());
     }
     // The hidden insert time, last: stamped by the engine on every insert
     // (`ledger_hooks::LEDGER_TS`); the default only makes every insert path
@@ -178,11 +178,11 @@ fn ledger(rest: &str) -> Result<SpecialCreate, String> {
 
 fn vault(rest: &str) -> Result<SpecialCreate, String> {
     let (ine, rest) = if_not_exists(rest);
-    let name_len = identifier_len(rest).ok_or("CREATE VAULT needs a name")?;
+    let name_len = identifier_len(rest).ok_or("42601: CREATE VAULT needs a name")?;
     let name = &rest[..name_len];
     let clauses = rest[name_len..].trim();
     if clauses.starts_with('(') {
-        return Err("a vault's columns are fixed: CREATE VAULT takes no column list".to_string());
+        return Err("42601: a vault's columns are fixed: CREATE VAULT takes no column list".to_string());
     }
     Ok(SpecialCreate {
         kind: SpecialTable::Vault,
