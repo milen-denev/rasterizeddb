@@ -518,6 +518,22 @@ pub async fn store(database: &Arc<Database>, def: &SequenceDef, previous: Option
     Ok(())
 }
 
+/// The sequences `OWNED BY` a column of table `from`, which is now named
+/// `to`, follow it.
+pub async fn owner_renamed(database: &Arc<Database>, from: &str, to: &str, tx: Option<TxId>) -> Result<(), String> {
+    for mut def in load(database, None, tx).await? {
+        let Some(column) = def.owned_by.strip_prefix(from).and_then(|rest| rest.strip_prefix('.')) else { continue };
+        def.owned_by = format!("{to}.{column}");
+        let sql = format!(
+            "UPDATE {SEQUENCE_TABLE} SET owned_by = {} WHERE name = {}",
+            crate::auth::quote(&def.owned_by),
+            crate::auth::quote(&def.name)
+        );
+        run(database, &sql, tx).await?;
+    }
+    Ok(())
+}
+
 /// Deletes the sequence `name`'s row.
 pub async fn remove(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<(), String> {
     let sql = format!("DELETE FROM {SEQUENCE_TABLE} WHERE name = {}", crate::auth::quote(name));

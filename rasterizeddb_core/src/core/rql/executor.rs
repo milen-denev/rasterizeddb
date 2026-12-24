@@ -16652,6 +16652,18 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
                 // those its columns own: one shared with another table would
                 // hand that table values it already holds.
                 let name = name.to_ascii_lowercase();
+                // One that is an object of its own has no restart that a
+                // rollback takes back.
+                if name == crate::core::rql::sequence::sequence_name(table, &default.column)
+                    && crate::core::rql::sequence::explicit(database.id, &name).is_some()
+                {
+                    crate::core::notice::push(
+                        "WARNING",
+                        "01000",
+                        format!("sequence \"{name}\" was not restarted: use ALTER SEQUENCE … RESTART"),
+                    );
+                    continue;
+                }
                 // A `PARTITION BY` table's numbers its partitions' rows too,
                 // which went before it (`declared_partition_statements`).
                 let parent = (partitioned.contains(table) || database.declared_partitions.contains(table))
@@ -28471,12 +28483,14 @@ async fn execute_alter_table_action(
             // Its `SERIAL` sequences follow it, as `<new>_<column>_seq`. Left
             // reading the old name, a new table created under the old name
             // generated the same one and the two tables shared a counter.
-            let followed = crate::core::rql::sequence::follow_rename(
-                &plan.table_name,
-                &to,
-                &schema.defaults,
-                &sequences_named_elsewhere(database, &plan.table_name),
-            );
+            // (One that is an object of its own, as a restored dump makes it,
+            // keeps its name: a default moved to another would count anew.)
+            if let Err(e) = Box::pin(crate::core::rql::sequence_catalog::ensure_loaded(database)).await {
+                return ddl_error(&e);
+            }
+            let mut staying = sequences_named_elsewhere(database, &plan.table_name);
+            staying.extend(crate::core::rql::sequence::explicit_all(database.id).into_iter().map(|(name, _)| name));
+            let followed = crate::core::rql::sequence::follow_rename(&plan.table_name, &to, &schema.defaults, &staying);
             if let Err(e) = database.rename_table(&plan.table_name, &to).await {
                 return ddl_error(&format!(
                     "could not rename {} to {}: {}",
@@ -29445,8 +29459,13 @@ async fn execute_alter_table_action(
             }
             // The other identity forms are not built: refused, where they
             // were ignored as above.
-            if upper.contains("IDENTITY") || first == "RESTART" {
-                return ddl_error(&format!("ALTER COLUMN … {detail} is not supported yet"));
+            let of_a_sequence = first == "SET"
+                && words.get(1).is_some_and(|w| ["INCREMENT", "START", "MINVALUE", "MAXVALUE", "NO", "CACHE", "CYCLE", "SEQUENCE"].contains(w));
+            if of_a_sequence && crate::core::rql::column_default::identity_of(&name, &schema.defaults).is_none() {
+                return ddl_error(&format!("55000: column \"{}\" of relation \"{}\" is not an identity column", name, plan.table_name));
+            }
+            if of_a_sequence || upper.contains("IDENTITY") || first == "RESTART" {
+                return ddl_error(&format!("0A000: ALTER COLUMN … {detail} is not supported yet"));
             }
 
             if upper.contains("NOT NULL") {

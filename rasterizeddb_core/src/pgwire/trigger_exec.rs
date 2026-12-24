@@ -5490,6 +5490,9 @@ pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, 
         && !database.has_table(name)
     {
         let _ = crate::core::rql::privileges::rename(database, name, to, tx).await;
+        if let Err(e) = crate::core::rql::sequence_catalog::owner_renamed(database, name, to, tx).await {
+            crate::core::notice::push("WARNING", "01000", format!("the sequences of the table did not follow it: {e}"));
+        }
         // Its policies follow it: left behind, RLS stayed on (the marker
         // moved with the grants) with no policy, and every row was hidden.
         for mut policy in crate::core::rql::policies::load(database, Some(name), tx).await.unwrap_or_default() {

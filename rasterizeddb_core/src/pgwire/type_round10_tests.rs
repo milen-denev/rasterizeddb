@@ -177,3 +177,28 @@ async fn a_subquery_s_bigint_is_one_in_a_join_and_in_a_group() {
         }
     }
 }
+
+/// The sequence options of an identity column that are not built are refused, not
+/// passed over; a sequence that is an object of its own goes on under its name when
+/// its table is renamed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_table_s_sequence_follows_its_name_and_its_options_are_not_passed_over() {
+    answers(&[
+        "CREATE TABLE ii (i int GENERATED ALWAYS AS IDENTITY, v int)",
+        "CREATE SEQUENCE r_id_seq INCREMENT BY 5",
+        "CREATE TABLE r (id int DEFAULT nextval('r_id_seq') NOT NULL, v int)",
+        "ALTER SEQUENCE r_id_seq OWNED BY r.id",
+        "INSERT INTO r (v) VALUES (1)",
+        "ALTER TABLE r RENAME TO r2",
+    ], &[
+        ("ALTER TABLE ii ALTER COLUMN i SET INCREMENT BY 3", "!0A000 ALTER COLUMN … SET INCREMENT BY 3 is not supported yet"),
+        ("ALTER TABLE ii ALTER COLUMN i SET START WITH 30", "!0A000 ALTER COLUMN … SET START WITH 30 is not supported yet"),
+        ("ALTER TABLE ii ALTER COLUMN v SET MAXVALUE 2", "!55000 column \"v\" of relation \"ii\" is not an identity column"),
+        ("INSERT INTO ii (v) VALUES (1), (2) RETURNING i", "1 / 2"),
+        ("SELECT pg_get_serial_sequence('r2', 'id')", "public.r_id_seq"),
+        ("INSERT INTO r2 (v) VALUES (2) RETURNING id > 1", "t"),
+        ("DROP TABLE r2", ""),
+        ("SELECT nextval('r_id_seq')", "!42P01 relation \"r_id_seq\" does not exist"),
+    ])
+    .await;
+}
