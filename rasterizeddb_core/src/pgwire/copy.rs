@@ -1140,8 +1140,13 @@ where
     }
     // A columnar table's committed rows frozen into row groups now, so the
     // load is read column by column at once (`core::columnar::store`).
-    if failure.is_none() && state.transaction.is_none() {
-        settle(database, &real).await;
+    // In an implicit block, once that has committed (`close_implicit_block`).
+    if failure.is_none() {
+        if state.transaction.is_none() {
+            settle(database, &real).await;
+        } else if state.transaction.as_ref().is_some_and(|t| t.implicit) && !state.copied.contains(&real) {
+            state.copied.push(real);
+        }
     }
     Ok(match failure {
         None => Ok(written),
@@ -1150,7 +1155,7 @@ where
 }
 
 /// What was loaded into `table`, if it is columnar, written into row groups.
-async fn settle(database: &Arc<Database>, table: &str) {
+pub(super) async fn settle(database: &Arc<Database>, table: &str) {
     #[cfg(feature = "columnar")]
     {
         let mut names = vec![table.to_string()];
@@ -1474,6 +1479,7 @@ where
             if own_block && state.transaction.is_some() {
                 let _ = Box::pin(super::end_own_block(database, state, false)).await;
             }
+            super::abort_implicit_block(state).await;
         }
         // The client's messages, to its CopyDone or CopyFail.
         let tag = incoming.tag(stream, &mut failure).await?;
@@ -2147,6 +2153,7 @@ where
             incoming.let_go();
             crdb::copy_abandon(state, file);
             let _ = crdb::copy_end(database, state, own, false).await?;
+            super::abort_implicit_block(state).await;
         }
         let tag = incoming.tag(stream, &mut failure).await?;
         let len = read_frame_len(stream, tag).await?;
@@ -2226,6 +2233,24 @@ where
     } else {
         Box::pin(copy_to(database, state, stream, &copy)).await?
     };
+    // An `Execute`'s: what follows the data is read before the answer goes,
+    // so that no client reads of a success not committed yet. Alone before
+    // its Sync, the copy is committed here, and a commit that fails is its
+    // error; otherwise it is one transaction with the statements that follow.
+    if result.is_ok()
+        && let Some(mut ahead) = state.copy_ahead.take()
+    {
+        let next = Box::pin(super::read_ahead(stream, &mut ahead.0, &mut ahead.1)).await?;
+        state.copy_ahead = Some(ahead);
+        let alone = !matches!(next, Some(b'E' | b'H') | None)
+            && state.transaction.as_ref().is_some_and(|t| t.implicit && t.ran == 0);
+        if alone
+            && let Err((code, message)) = Box::pin(super::end_own_block(database, state, true)).await
+        {
+            state.copied.clear();
+            return fail_statement(state, stream, code, &message).await;
+        }
+    }
     match result {
         Ok(n) => send_command_complete(stream, &format!("COPY {n}")).await,
         Err((code, message)) => {

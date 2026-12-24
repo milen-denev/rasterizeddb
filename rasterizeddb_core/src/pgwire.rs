@@ -3738,8 +3738,11 @@ where
                 // Never before a `COPY … FROM STDIN`: what follows it is its
                 // data, which a client may send without waiting for the
                 // `CopyInResponse`. Read here, the copy waited for it forever.
-                let batch = !(state.copy_prepared && copies_in(state, &payload))
-                    && matches!(read_ahead(stream, &mut pending, &mut unread).await?, Some(b'E' | b'H') | None);
+                // It starts a block, and reads what follows after its last
+                // row: alone, it is committed then (`copy::run_copy`).
+                let copies = state.copy_prepared && copies_in(state, &payload);
+                let batch =
+                    copies || matches!(read_ahead(stream, &mut pending, &mut unread).await?, Some(b'E' | b'H') | None);
                 if state.transaction.is_none()
                     && !state.error_in_batch
                     && portal_sql(state, &payload).is_some_and(|sql| {
@@ -3760,9 +3763,17 @@ where
                 {
                     open_implicit_block(database, state);
                 }
+                if copies {
+                    state.copy_ahead = Some(Box::new((std::mem::take(&mut pending), unread.take())));
+                }
                 handle_execute(database, state, stream, &payload).await?;
                 note_ran_in_implicit_block(state);
+                if let Some(ahead) = state.copy_ahead.take() {
+                    (pending, unread) = *ahead;
+                }
+                // (What such a copy read ahead was sent after its data.)
                 if std::mem::take(&mut state.copy_in_ran)
+                    && !copies
                     && let Some(at) = pending.iter().position(|(tag, _)| *tag == b'S')
                 {
                     pending.remove(at);
@@ -4107,6 +4118,12 @@ struct SessionState {
     /// second `ReadyForQuery` the client did not expect, and the connection
     /// broke on its next statement.
     copy_in_ran: bool,
+    /// While an `Execute` runs a `COPY … FROM STDIN`: the message loop's
+    /// frames read ahead, which the copy adds to once its data has ended.
+    copy_ahead: Option<Box<(std::collections::VecDeque<(u8, Vec<u8>)>, Option<(u8, usize)>)>>,
+    /// The tables a `COPY` of an implicit block wrote, whose rows are settled
+    /// (`copy::settle`) once the block has committed.
+    copied: Vec<String>,
     /// The run-time parameters nothing here acts on (`application_name`,
     /// `search_path`, a custom `myapp.x`), as `SET` gave them: `SHOW` and
     /// `current_setting` read back what was set, as in PostgreSQL. They were
@@ -4749,6 +4766,8 @@ impl SessionState {
             policy_reads: std::collections::HashSet::new(),
             temp_session: fastrand::u64(..),
             copy_in_ran: false,
+            copy_ahead: None,
+            copied: Vec::new(),
             settings: HashMap::new(),
             settings_scope: false,
             settings_undo: None,
@@ -19001,6 +19020,10 @@ where
     S: AsyncWrite + Unpin,
 {
     if !state.transaction.as_ref().is_some_and(|t| t.implicit) {
+        // (A `COPY` alone in its batch has committed already.)
+        if state.transaction.is_none() {
+            settle_copied(database, state).await;
+        }
         return Ok(());
     }
     let Some(t) = state.transaction.take() else {
@@ -19008,6 +19031,7 @@ where
     };
     state.end_block_settings(&t);
     if t.failed {
+        state.copied.clear();
         database.block_ddl_abort(t.id).await;
         t.abort_unless_aborted(database);
         t.owner.release();
@@ -19016,9 +19040,30 @@ where
     }
     if let Err((code, message)) = commit_block(database, state, t).await {
         state.statement_failed = false;
+        state.copied.clear();
         send_error_response(stream, code, &message).await?;
     }
+    settle_copied(database, state).await;
     Ok(())
+}
+
+/// Settles what the `COPY`s of a block that has ended wrote.
+async fn settle_copied(database: &Arc<Database>, state: &mut SessionState) {
+    for table in std::mem::take(&mut state.copied) {
+        Box::pin(copy::settle(database, &table)).await;
+    }
+}
+
+/// Ends the open implicit block at a failure not reported yet: a `COPY`
+/// reads its client's data to the end first, and keeps no locks meanwhile.
+async fn abort_implicit_block(state: &mut SessionState) {
+    if let Some(t) = state.transaction.as_mut().filter(|t| t.implicit) {
+        t.failed = true;
+        let database = t.database.clone();
+        Box::pin(database.block_ddl_abort(t.id)).await;
+        t.abort_now();
+        state.advisory.end_block();
+    }
 }
 
 /// The string literal `t` holds first, and what follows it.
@@ -26538,6 +26583,27 @@ mod index_store_wire_tests {
         assert_eq!(told(&frames(&mut client).await), "Z");
         send_query(&mut client, "SELECT id FROM t").await;
         assert_eq!(told(&frames(&mut client).await), "TDDCZ");
+        // One transaction with the statements after it, the first of a batch too.
+        for (data, insert, expected, rows) in [
+            ("8\n9\n", "INSERT INTO t VALUES (8)", "12GC12E23505NZ", "TDDCZ"),
+            ("8\n5\n", "INSERT INTO t VALUES (9)", "12GE23505Z", "TDDCZ"),
+            ("8\n", "INSERT INTO t VALUES (9)", "12GC12CZ", "TDDDDCZ"),
+        ] {
+            let copy = [parse("", "COPY t FROM STDIN"), bind("", ""), run(""), frame(b'd', data.as_bytes()), frame(b'c', b"")];
+            let bytes = [copy.concat(), parse("", insert), bind("", ""), run(""), sync()].concat();
+            client.write_all(&bytes).await.unwrap();
+            let got = tokio::time::timeout(Duration::from_secs(20), frames(&mut client)).await.expect("the COPY hung");
+            assert_eq!(told(&got), expected, "{data:?}");
+            send_query(&mut client, "SELECT id FROM t").await;
+            assert_eq!(told(&frames(&mut client).await), rows, "{data:?}");
+        }
+        // Alone, with a Sync behind its Execute, which the copy ignores.
+        let copy = [parse("", "COPY t FROM STDIN"), bind("", ""), run(""), sync(), frame(b'd', b"10\n"), frame(b'c', b""), sync()];
+        client.write_all(&copy.concat()).await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(20), frames(&mut client)).await.expect("the COPY hung");
+        assert_eq!(told(&got), "12GCZ");
+        send_query(&mut client, "SELECT id FROM t").await;
+        assert_eq!(told(&frames(&mut client).await), "TDDDDDCZ");
 
         drop(client);
         let _ = tokio::time::timeout(Duration::from_secs(5), session).await;
