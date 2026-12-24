@@ -105,11 +105,12 @@ fn make(db_type: &DbType, lo: &Bound, hi: &Bound) -> Option<Vec<u8>> {
     let mut lo_inc = lo.inclusive && lo_value.is_some();
     let mut hi_inc = hi.inclusive && hi_value.is_some();
     if crate::core::pg_types::range_is_discrete(db_type) {
-        if !lo_inc && let Some(v) = &lo_value {
+        let infinite = |v: &[u8]| crate::core::pg_types::infinite_day(&element, v);
+        if !lo_inc && let Some(v) = &lo_value && !infinite(v) {
             lo_value = Some(crate::core::pg_types::step_element(&element, v, 1)?);
             lo_inc = true;
         }
-        if hi_inc && let Some(v) = &hi_value {
+        if hi_inc && let Some(v) = &hi_value && !infinite(v) {
             hi_value = Some(crate::core::pg_types::step_element(&element, v, 1)?);
             hi_inc = false;
         }

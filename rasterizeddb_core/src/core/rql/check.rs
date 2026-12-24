@@ -29,8 +29,18 @@ use crate::core::storage_providers::traits::StorageIO;
 /// and a tombstone. Fixed-stride, so the file reads as an array.
 pub const CHECK_SIZE: u64 = 129 + 513 + 1;
 
-/// Longest check expression that can be stored.
-pub const MAX_EXPRESSION_LEN: usize = 512;
+/// Longest check expression that can be stored. One past [`FIELD_LEN`], as
+/// that of an enum type of many labels, takes several records ([`Pieces`]).
+pub const MAX_EXPRESSION_LEN: usize = 16 * 1024;
+
+/// The bytes of an expression one record holds, and one more that stays NUL.
+const FIELD_LEN: usize = 512;
+/// In that last byte: this record is a piece of the expression of the next
+/// one that is none.
+const PIECE: u8 = b'P';
+/// One past the NUL of an empty expression: the expression is in the pieces
+/// before this record, its length in the four bytes that follow.
+const IN_PIECES: u8 = b'L';
 
 /// A table's check constraint, as written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,8 +52,15 @@ pub struct CheckConstraint {
     /// The client's own text, where a call of a `CREATE FUNCTION` function was
     /// put in to make `expression` (`stored_calls`).
     pub written: Option<String>,
+    /// Added `NOT VALID` and not validated since: a row written is held to
+    /// it, those stored before it were not.
+    pub not_valid: bool,
     pub is_deleted: bool,
 }
+
+/// In the last byte of the name, which no name reaches: the rows were not
+/// tested. A release that does not know it reads the check all the same.
+const NOT_VALID: u8 = b'N';
 
 impl CheckConstraint {
     pub fn into_vec(&self) -> Vec<u8> {
@@ -59,8 +76,16 @@ impl CheckConstraint {
             name_len -= 1;
         }
         out[..name_len].copy_from_slice(&name[..name_len]);
+        if self.not_valid && name_len < 128 {
+            out[128] = NOT_VALID;
+        }
 
-        out[129..129 + 513].copy_from_slice(&super::stored_calls::encode(&self.expression, self.written.as_deref(), 513));
+        if !self.is_long() {
+            out[129..129 + 513].copy_from_slice(&super::stored_calls::encode(&self.expression, self.written.as_deref(), 513));
+        } else if !self.is_deleted {
+            out[130] = IN_PIECES;
+            out[131..135].copy_from_slice(&(self.long_text().len() as u32).to_le_bytes());
+        }
 
         out[129 + 513] = u8::from(self.is_deleted);
         out
@@ -75,6 +100,47 @@ impl CheckConstraint {
             ));
         }
 
+        if is_piece(raw) || is_in_pieces(raw) {
+            return Err("a check-constraint record without the others its expression is in".to_string());
+        }
+        Self::read(raw, &raw[129..129 + 513])
+    }
+
+    /// Whether the expression is too long for one record.
+    fn is_long(&self) -> bool {
+        super::stored_calls::stored_len(&self.expression, self.written.as_deref()) > FIELD_LEN
+    }
+
+    /// What the pieces of a long expression hold, one after another.
+    fn long_text(&self) -> Vec<u8> {
+        let mut text = super::stored_calls::encode(&self.expression, self.written.as_deref(), MAX_EXPRESSION_LEN + 1);
+        text.truncate(text.iter().rposition(|&b| b != 0).map_or(0, |last| last + 1));
+        text
+    }
+
+    /// The records that stand before this one's own in the file: none, but
+    /// for an expression too long for one record. A dropped constraint needs
+    /// no expression.
+    pub(crate) fn pieces(&self) -> Vec<Vec<u8>> {
+        if self.is_deleted || !self.is_long() {
+            return Vec::new();
+        }
+        self.long_text()
+            .chunks(FIELD_LEN)
+            .map(|chunk| {
+                let mut out = vec![0u8; CHECK_SIZE as usize];
+                // No constraint is without a name, so a record that lost its
+                // mark is still none.
+                out[0] = 1;
+                out[129..129 + chunk.len()].copy_from_slice(chunk);
+                out[129 + FIELD_LEN] = PIECE;
+                out
+            })
+            .collect()
+    }
+
+    /// The record `raw`, whose expression's field is `field`.
+    fn read(raw: &[u8], field: &[u8]) -> Result<Self, String> {
         let read = |at: usize, len: usize| -> Result<String, String> {
             let end = raw[at..at + len]
                 .iter()
@@ -85,14 +151,52 @@ impl CheckConstraint {
                 .map_err(|e| format!("invalid UTF-8 in check-constraint record: {}", e))
         };
 
-        let (expression, written) = super::stored_calls::decode(&raw[129..129 + 513])
+        let (expression, written) = super::stored_calls::decode(field)
             .map_err(|e| format!("invalid UTF-8 in check-constraint record: {}", e))?;
         Ok(CheckConstraint {
             name: super::user_types::type_check_name(read(0, 129)?, &expression),
             expression,
             written,
+            not_valid: raw[127] == 0 && raw[128] == NOT_VALID,
             is_deleted: raw[129 + 513] != 0,
         })
+    }
+}
+
+fn is_piece(raw: &[u8]) -> bool {
+    raw[0] == 1 && raw[1] == 0 && raw[129 + FIELD_LEN] == PIECE
+}
+
+fn is_in_pieces(raw: &[u8]) -> bool {
+    raw[129] == 0 && raw[130] == IN_PIECES
+}
+
+/// Reads the records of the file one after another, and puts together an
+/// expression that takes several.
+#[derive(Default)]
+pub(crate) struct Pieces(Vec<u8>);
+
+impl Pieces {
+    /// The constraint of the next record; `None` for a piece of a later one.
+    pub(crate) fn read(&mut self, raw: &[u8]) -> Option<Result<CheckConstraint, String>> {
+        if raw.len() != CHECK_SIZE as usize {
+            return Some(CheckConstraint::from_vec(raw));
+        }
+        if is_piece(raw) {
+            self.0.extend_from_slice(&raw[129..129 + FIELD_LEN]);
+            return None;
+        }
+        let before = std::mem::take(&mut self.0);
+        if !is_in_pieces(raw) {
+            return Some(CheckConstraint::from_vec(raw));
+        }
+        let len = u32::from_le_bytes([raw[131], raw[132], raw[133], raw[134]]) as usize;
+        let Some(from) = before.len().checked_sub(len.div_ceil(FIELD_LEN) * FIELD_LEN) else {
+            return Some(Err("a part of a long check expression is missing".to_string()));
+        };
+        let mut field = before[from..from + len].to_vec();
+        field.push(0);
+        Some(CheckConstraint::read(raw, &field))
     }
 }
 
@@ -167,6 +271,7 @@ pub async fn load<S: StorageIO>(schema_io: Arc<S>) -> std::io::Result<Vec<CheckC
     }
 
     let mut buffer = vec![0u8; CHECK_SIZE as usize];
+    let mut pieces = Pieces::default();
     for i in 0..(len / CHECK_SIZE) {
         let mut position = i * CHECK_SIZE;
         if !crate::core::torn_tail::read_record(&io, &mut position, &mut buffer).await? {
@@ -177,7 +282,8 @@ pub async fn load<S: StorageIO>(schema_io: Arc<S>) -> std::io::Result<Vec<CheckC
         if crate::core::torn_tail::is_unwritten(&buffer) {
             continue;
         }
-        match CheckConstraint::from_vec(&buffer) {
+        let Some(entry) = pieces.read(&buffer) else { continue };
+        match entry {
             Ok(entry) => {
                 out.retain(|e| !e.name.eq_ignore_ascii_case(&entry.name));
                 if !entry.is_deleted {
@@ -216,7 +322,11 @@ pub fn stage<S: StorageIO>(
         ));
     }
 
-    writes.add(crate::core::torn_tail::sidecar_name(schema_io, "CHK.db"), &entry.into_vec());
+    let file = crate::core::torn_tail::sidecar_name(schema_io, "CHK.db");
+    for piece in entry.pieces() {
+        writes.add(file.clone(), &piece);
+    }
+    writes.add(file, &entry.into_vec());
     Ok(())
 }
 
@@ -1302,6 +1412,39 @@ fn find_keyword(upper: &str, keyword: &str) -> Option<usize> {
 mod tests {
     use super::*;
 
+    /// An expression longer than a record's field stands in several records,
+    /// and one whose first piece is gone is no constraint.
+    #[test]
+    fn a_long_expression_takes_several_records() {
+        let made = |name: &str, n: usize, written: Option<&str>| CheckConstraint {
+            name: name.to_string(),
+            expression: format!("m IN ('{}')", "\u{e9}".repeat(n)),
+            written: written.map(str::to_string),
+            not_valid: false,
+            is_deleted: false,
+        };
+        let call = format!("f(m, '{}')", "x".repeat(700));
+        let all = [made("a", 3, Some("f(m)")), made("b", 600, None), made("d", 5000, Some(&call)), made("e", 253, None)];
+        let mut records: Vec<Vec<u8>> = Vec::new();
+        for c in &all {
+            records.extend(c.pieces());
+            records.push(c.into_vec());
+        }
+        assert!(records.iter().all(|r| r.len() == CHECK_SIZE as usize));
+        let read = |records: &[Vec<u8>]| -> Vec<Result<CheckConstraint, String>> {
+            let mut pieces = Pieces::default();
+            records.iter().filter_map(|r| pieces.read(r)).collect()
+        };
+        let kept: Vec<CheckConstraint> = read(&records).into_iter().map(Result::unwrap).collect();
+        assert_eq!(kept, all);
+        assert!(read(&records[2..])[0].is_err());
+        // A dropped one needs no pieces.
+        let dropped = CheckConstraint { is_deleted: true, ..all[1].clone() };
+        assert!(dropped.pieces().is_empty());
+        let dropped = CheckConstraint::from_vec(&dropped.into_vec()).unwrap();
+        assert!(dropped.is_deleted && dropped.name == "b");
+    }
+
     /// The scanners walk bytes: a multi-byte character before the word they
     /// look for (the SQL Server front end's `․` in a dotted table name, an
     /// accented name) must not panic, which closed the client's connection.
@@ -1374,8 +1517,11 @@ mod tests {
             name: "orders_status_check".to_string(),
             expression: "order_status BETWEEN 1 AND 10".to_string(),
             written: None,
+            not_valid: false,
             is_deleted: false,
         };
+        assert_eq!(CheckConstraint::from_vec(&entry.into_vec()).unwrap(), entry);
+        let entry = CheckConstraint { not_valid: true, ..entry };
         assert_eq!(CheckConstraint::from_vec(&entry.into_vec()).unwrap(), entry);
     }
 
@@ -1388,6 +1534,7 @@ mod tests {
                 name: name.to_string(),
                 expression: expression.to_string(),
                 written: None,
+                not_valid: false,
                 is_deleted: false,
             };
             CheckConstraint::from_vec(&entry.into_vec()).unwrap().name

@@ -5175,6 +5175,11 @@ pub(crate) fn declared_type(
     schema: &crate::core::row::schema::TableSchema,
 ) -> String {
     use crate::core::rql::type_modifier::TextTypmod;
+    match crate::core::rql::type_modifier::catalogue_type_of(field) {
+        Some(26) => return "OID".to_string(),
+        Some(_) => return "NAME".to_string(),
+        None => {}
+    }
     // `literal_type`: a `timestamp` column is named as one.
     let base = field.literal_type();
     match (&base, field.text_typmod()) {

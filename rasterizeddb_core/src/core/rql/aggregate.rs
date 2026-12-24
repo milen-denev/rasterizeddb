@@ -415,6 +415,37 @@ pub struct ArgExpression {
     pub schema: Vec<SchemaField>,
 }
 
+/// The delimiter that says each value `string_agg` collects has its own with
+/// it ([`with_delimiter`]).
+pub(crate) const OWN_DELIMITERS: &str = "__rdb\u{1}own";
+
+/// Where the delimiter of a value is NULL. It sorts behind every text, as a
+/// NULL does.
+const NO_DELIMITER: &str = "\u{10FFFF}\0";
+
+/// A value for `string_agg` with the delimiter that goes before it, in one
+/// text: the value, a zero byte, which no text holds, and the delimiter. They
+/// sort as the pair does, and a DISTINCT tells pairs apart by both.
+pub(crate) fn with_delimiter(value: &str, delimiter: Option<&str>) -> String {
+    format!("{value}\0{}", delimiter.unwrap_or(NO_DELIMITER))
+}
+
+/// The same of a `bytea`, which may hold any byte: the value's length first.
+pub(crate) fn bytes_with_delimiter(value: &[u8], delimiter: &[u8]) -> Vec<u8> {
+    [&(value.len() as u64).to_be_bytes()[..], value, delimiter].concat()
+}
+
+/// The value and the delimiter of [`with_delimiter`].
+fn own_delimiter(held: &[u8], bytes: bool) -> Option<(&[u8], &[u8])> {
+    if bytes {
+        let len = usize::try_from(u64::from_be_bytes(held.get(..8)?.try_into().ok()?)).ok()?;
+        return held[8..].split_at_checked(len);
+    }
+    let at = held.iter().position(|b| *b == 0)?;
+    let delimiter = &held[at + 1..];
+    Some((&held[..at], if delimiter == NO_DELIMITER.as_bytes() { b"" } else { delimiter }))
+}
+
 /// What an aggregate call holds besides its argument and FILTER: a second
 /// argument and an `ORDER BY` written inside the parentheses.
 #[derive(Debug, Clone, Default)]
@@ -546,7 +577,10 @@ pub(crate) fn build_call(
                 .unwrap_or(text);
             if text.eq_ignore_ascii_case("NULL") {
                 None
-            } else if text.len() >= 2 && text.starts_with('\'') && text.ends_with('\'') {
+            } else if text.len() >= 2
+                && text.starts_with('\'')
+                && crate::core::rql::expr::closing_quote(text) == Some(text.len() - 1)
+            {
                 Some(crate::core::value_codec::unquote_sql(text).into_owned())
             } else {
                 return Err(format!(
@@ -2873,6 +2907,19 @@ impl Acc {
                     return Ok(None);
                 }
                 let sep = delimiter.as_deref().unwrap_or("");
+                let bytes = matches!(elem.as_ref().map(|f| &f.db_type), Some(DbType::BYTEA));
+                if sep == OWN_DELIMITERS
+                    && let Some(pairs) = present.iter().map(|v| own_delimiter(v, bytes)).collect::<Option<Vec<_>>>()
+                {
+                    let mut out = Vec::new();
+                    for (i, (value, own)) in pairs.into_iter().enumerate() {
+                        if i > 0 {
+                            out.extend_from_slice(own);
+                        }
+                        out.extend_from_slice(value);
+                    }
+                    return Ok(Some(out));
+                }
                 // Bytes are joined by bytes: `'\x00'` is one of them.
                 let sep = match elem.as_ref().map(|f| &f.db_type) {
                     Some(DbType::BYTEA) => std::borrow::Cow::Owned(
@@ -5867,12 +5914,15 @@ fn evaluated_argument(argument: &ArgExpression, declared: &SchemaField, row: &Ro
 /// `array_agg` over arrays, as PostgreSQL's `accumArrayResultArr`: every one
 /// of the same dimensions, none empty and none NULL.
 fn collected_arrays<'a>(values: impl Iterator<Item = Option<&'a [u8]>>) -> Result<Vec<u8>, String> {
-    use crate::core::value_codec::{build_array_dims, decode_array_dims};
+    use crate::core::value_codec::{array_lower, build_array_dims, decode_array_dims, with_array_lower};
     let mut shape: Option<(i32, Vec<usize>)> = None;
+    // Where the first of them starts in each dimension, as the answer does.
+    let mut lower = vec![1i32];
     let mut elements: Vec<Option<&[u8]>> = Vec::new();
     let mut count = 0usize;
     for value in values {
-        let (oid, dims, items) = decode_array_dims(value.ok_or("cannot accumulate null arrays")?).ok_or("could not read the array")?;
+        let value = value.ok_or("cannot accumulate null arrays")?;
+        let (oid, dims, items) = decode_array_dims(value).ok_or("could not read the array")?;
         if dims.is_empty() {
             return Err("cannot accumulate empty arrays".to_string());
         }
@@ -5882,6 +5932,7 @@ fn collected_arrays<'a>(values: impl Iterator<Item = Option<&'a [u8]>>) -> Resul
                     return Err("number of array dimensions (7) exceeds the maximum allowed (6)".to_string());
                 }
                 shape = Some((oid, dims));
+                lower.extend(array_lower(value));
             }
             Some((_, first)) if *first != dims => {
                 return Err("cannot accumulate arrays of different dimensionality".to_string());
@@ -5895,7 +5946,7 @@ fn collected_arrays<'a>(values: impl Iterator<Item = Option<&'a [u8]>>) -> Resul
     }
     let (oid, inner) = shape.ok_or("array_agg over no arrays")?;
     let dims: Vec<usize> = std::iter::once(count).chain(inner).collect();
-    Ok(build_array_dims(oid, &dims, elements.into_iter()))
+    Ok(with_array_lower(build_array_dims(oid, &dims, elements.into_iter()), &lower))
 }
 
 /// One element of an array's text as PostgreSQL's `array_out` writes it:

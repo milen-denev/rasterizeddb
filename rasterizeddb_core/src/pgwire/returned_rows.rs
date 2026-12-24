@@ -46,6 +46,85 @@ pub(super) fn note_tag(vars: &mut Vars, text: &str, tag: &str, dynamic: bool) {
     note(vars, Some(rows), sets.then_some(rows > 0));
 }
 
+/// What an item of `GET DIAGNOSTICS` that no variable of the body holds is
+/// read as: `expr` itself where it is no such item. A `STACKED` one is told by
+/// the error a handler was entered with, and there is none outside of one.
+pub(super) async fn diagnosed<'e>(
+    database: &Arc<Database>,
+    ctx: &Context<'_>,
+    expr: &'e str,
+    vars: &Vars,
+) -> Result<std::borrow::Cow<'e, str>, Failure> {
+    use std::borrow::Cow;
+    if !expr.starts_with("__rdb_") {
+        return Ok(Cow::Borrowed(expr));
+    }
+    let held = |wanted: &str| vars.iter().rev().find(|(name, _, _)| name == wanted).and_then(|(_, _, value)| value.as_deref());
+    if expr == triggers::ROUTINE_OID {
+        return Ok(match held(expr) {
+            Some(oid) => Cow::Owned(oid.to_string()),
+            None if ctx.trigger.function == "inline_code_block" => Cow::Borrowed("0"),
+            None => Cow::Owned(crate::core::rql::catalog_model::routine_oid(&ctx.trigger.function, &[]).to_string()),
+        });
+    }
+    let Some(place) = triggers::STACKED.iter().position(|(_, name)| *name == expr) else { return Ok(Cow::Borrowed(expr)) };
+    let (Some(code), Some(message)) = (held(triggers::STACKED[0].1), held(triggers::STACKED[1].1)) else {
+        return Err(("0Z002".into(), "GET STACKED DIAGNOSTICS cannot be used outside an exception handler".into()));
+    };
+    let value = match triggers::STACKED[place].0 {
+        "RETURNED_SQLSTATE" => code.to_string(),
+        item => error_item(database, code, message, item).await,
+    };
+    Ok(Cow::Owned(literal(&Some(value), Some("text"))))
+}
+
+/// What a client would read in the field `item` of an error, empty where the
+/// error does not say it.
+async fn error_item(database: &Arc<Database>, code: &str, message: &str, item: &str) -> String {
+    let message = without_code(message, code);
+    let key = matches!(code, "23503" | "23001").then(|| foreign_key_fields(message)).flatten();
+    let overflow = (code == "22003").then(|| message.strip_prefix("numeric field overflow: a field with ")).flatten();
+    let of_violated = |field: u8| {
+        let named = if matches!(code, "23502" | "23514") { violated(message) } else { Vec::new() };
+        named.into_iter().find(|(of, _)| *of == field).map(|(_, name)| name)
+    };
+    let of_index = || (code == "23505").then(|| quoted_constraint(message)).flatten().map(str::to_string);
+    let found = match item {
+        "MESSAGE_TEXT" => match (&key, overflow) {
+            (Some(key), _) => Some(key.message.to_string()),
+            (None, Some(_)) => Some("numeric field overflow".to_string()),
+            (None, None) => Some(message.to_string()),
+        },
+        "PG_EXCEPTION_DETAIL" => key.and_then(|k| k.detail).or_else(|| overflow.map(|rest| format!("A field with {}.", rest.trim_end_matches('.')))),
+        "CONSTRAINT_NAME" => code.starts_with("23").then(|| quoted_constraint(message)).flatten().map(str::to_string),
+        "COLUMN_NAME" => of_violated(b'c'),
+        "PG_DATATYPE_NAME" => of_violated(b'd'),
+        "TABLE_NAME" | "SCHEMA_NAME" => {
+            let field = if item == "TABLE_NAME" { b't' } else { b's' };
+            let table = match key {
+                Some(key) => Some(key.table),
+                // The error names the index alone.
+                None => match of_index() {
+                    Some(index) => crate::core::rql::catalog_model::table_index_names(database, None)
+                        .await
+                        .into_iter()
+                        .find(|(_, name)| *name == index)
+                        .map(|(table, _)| table),
+                    None => None,
+                },
+            };
+            match (table, field) {
+                (Some(_), b's') => Some("public".to_string()),
+                (Some(table), _) => Some(table),
+                (None, _) => of_violated(field),
+            }
+        }
+        // (No error of the engine's has a hint of its own.)
+        _ => None,
+    };
+    found.unwrap_or_default()
+}
+
 /// The rows a body has made so far, as the text of a JSON array: one literal,
 /// whatever their number, that the statement around the call reads.
 pub(super) struct ReturnedRows<'a> {
@@ -319,19 +398,25 @@ pub(super) async fn query_rows(
     if found.names.len() != columns.len() {
         return mismatch();
     }
-    // A cast by text would drop a time or an offset without a word; any
-    // other value that does not fit is refused by the cast.
-    let told = |ty: &str| match ty.to_ascii_lowercase().as_str() {
-        "date" => Some("date"),
-        "timestamptz" => Some("timestamptz"),
-        t if t.starts_with("timestamp") => Some(if t.contains("with time zone") { "timestamptz" } else { "timestamp" }),
-        _ => None,
-    };
-    for (oid, (_, ty)) in found.types.iter().zip(columns) {
+    for (k, (oid, (_, ty))) in found.types.iter().zip(columns).enumerate() {
         let from = trigger_records::type_of_oid(*oid);
-        if let (Some(from), Some(to)) = (told(&from), told(ty))
-            && from != to
-        {
+        let (tx, count) = (state.current_tx(), columns.len());
+        if may_be_returned(&from, ty, sql) {
+            // An integer that is written as it is reads as a bigint, which it
+            // is none of.
+            if known_type(&from) == Some(("bigint", false))
+                && known_type(ty) == Some(("bigint", false))
+                && lists_a_number(sql)
+                && Box::pin(crate::core::rql::wire_types::is_an_integer(database, sql, tx, k, count)).await
+            {
+                return mismatch();
+            }
+            continue;
+        }
+        // What the engine cannot tell the type of is described as a text too
+        // (`(SELECT max(a) FROM t)` beside a column): that is left to the cast.
+        let a_text = known_type(&from).is_some_and(|(name, _)| name == "text");
+        if !a_text || Box::pin(crate::core::rql::wire_types::is_text(database, sql, tx, k, count)).await {
             return mismatch();
         }
     }
@@ -350,9 +435,98 @@ pub(super) async fn query_rows(
     Ok(Ok(rows))
 }
 
+/// Whether a column described as `from` may be one of the declared type `to`:
+/// PostgreSQL asks for the same type, and casts none. A type the engine
+/// describes as another (an enum, a domain, `oid`) is left to the cast.
+fn may_be_returned(from: &str, to: &str, sql: &str) -> bool {
+    let (Some(from), Some(to)) = (known_type(from), known_type(to)) else { return true };
+    if from == to {
+        return true;
+    }
+    match (from.0, to.0) {
+        // An integer written as it is reads as a bigint in a query of its own.
+        ("bigint", "integer") if !from.1 && !to.1 => lists_a_number(sql),
+        // A new id is described as text.
+        ("text", "uuid") if !from.1 && !to.1 => crate::core::sql_scan::contains_ignore_ascii_case(sql, b"uuid"),
+        _ => false,
+    }
+}
+
+/// The type `ty` is under any of its names and without a length, and whether
+/// it is an array of it; `None` for one the engine may describe as another.
+/// (The character types are one: a description does not tell them apart.)
+fn known_type(ty: &str) -> Option<(&'static str, bool)> {
+    let ty = ty.trim().to_ascii_lowercase();
+    let (ty, array) = match ty.find('[') {
+        Some(at) => (ty[..at].trim_end(), true),
+        None => (ty.as_str(), false),
+    };
+    let zoned = ty.contains("with time zone");
+    let name = ty.split('(').next().unwrap_or(ty).trim_end();
+    let known = match name {
+        "bool" | "boolean" => "boolean",
+        "smallint" | "int2" => "smallint",
+        "int" | "integer" | "int4" => "integer",
+        "bigint" | "int8" => "bigint",
+        "real" | "float4" => "real",
+        "double precision" | "float8" | "float" => "double precision",
+        "numeric" | "decimal" => "numeric",
+        "text" | "varchar" | "character varying" | "char" | "character" | "bpchar" | "name" => "text",
+        "date" => "date",
+        "timestamptz" => "timestamptz",
+        _ if name.starts_with("timestamp") => if zoned { "timestamptz" } else { "timestamp" },
+        "interval" => "interval",
+        "uuid" => "uuid",
+        "jsonb" => "jsonb",
+        "bytea" => "bytea",
+        _ => return None,
+    };
+    Some((known, array))
+}
+
+/// Whether a number that stands alone may be a column of `sql`: `SELECT 1`,
+/// `VALUES (1, 2)`.
+fn lists_a_number(sql: &str) -> bool {
+    let (_, spans) = crate::core::rql::lock_set::tokens_spanned(sql);
+    let beside = |n: Option<usize>, words: &[&str], signs: &[&str]| {
+        n.and_then(|n| spans.get(n)).is_none_or(|span| {
+            let text = &sql[span.clone()];
+            words.iter().any(|w| text.eq_ignore_ascii_case(w)) || signs.contains(&text)
+        })
+    };
+    spans.iter().enumerate().any(|(n, span)| {
+        sql[span.clone()].bytes().all(|b| b.is_ascii_digit())
+            && beside(n.checked_sub(1), &["SELECT", "ALL", "DISTINCT", "THEN", "ELSE"], &[",", "(", "-"])
+            && beside(n.checked_add(1), &["FROM", "UNION", "EXCEPT", "INTERSECT", "AS", "WHERE", "ORDER", "LIMIT", "WHEN", "END"], &[",", ")", ";"])
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_column_is_returned_as_the_type_it_has() {
+        for (from, to, sql, may) in [
+            ("integer", "int", "SELECT a FROM t", true),
+            ("bigint", "integer", "SELECT count(*) FROM t", false),
+            ("bigint", "integer", "SELECT 1", true),
+            ("bigint", "integer", "SELECT 1 FROM t WHERE a = 2", true),
+            ("bigint", "integer", "VALUES (1), (2)", true),
+            ("bigint", "integer", "SELECT l FROM t WHERE a = 2", false),
+            ("integer", "bigint", "SELECT a FROM t", false),
+            ("integer", "text", "SELECT a FROM t", false),
+            ("text", "varchar(5)", "SELECT b FROM t", true),
+            ("numeric", "numeric(5,1)", "SELECT 1.25", true),
+            ("integer[]", "int[]", "SELECT x FROM t", true),
+            ("integer[]", "int", "SELECT x FROM t", false),
+            ("timestamptz", "timestamp(3) with time zone", "SELECT z FROM t", true),
+            ("timestamp", "date", "SELECT z FROM t", false),
+            ("text", "mood", "SELECT m FROM t", true),
+        ] {
+            assert_eq!(may_be_returned(from, to, sql), may, "{from} as {to}: {sql}");
+        }
+    }
 
     #[test]
     fn a_tag_tells_the_rows_of_a_statement() {

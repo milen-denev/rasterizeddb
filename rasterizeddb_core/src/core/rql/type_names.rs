@@ -8,6 +8,8 @@
 //! left alone; a view's is read here when the view is.
 
 use super::lock_set::{Tok, find_at_depth, is_kw, tokens_spanned};
+use crate::core::db_type::DbType;
+use crate::core::pg_types;
 use crate::core::sql_scan::{contains_ignore_ascii_case, is_identifier_byte, skip_quoted, starts_with_keyword};
 
 /// `sql` with each such cast in one word; `None` when it has none.
@@ -41,13 +43,16 @@ pub(crate) fn one_word(sql: &str) -> Option<String> {
                 i = copied;
                 continue;
             }
-            // `'3'::interval hour` is three hours: a number alone is of the
-            // last field named.
+            // `'3'::interval hour` is three hours, `'1 2'::interval day to
+            // hour` a day and two: the last field named is that of a number
+            // without a unit.
             if let Some((start, end)) = literal
                 && sql[end..i].trim().is_empty()
                 && start >= copied
-                && let Some((first, last)) = interval_fields(&sql[at..])
-                && let Some(value) = with_field(&sql[start + 1..end - 1], first, last)
+                && end >= start + 2
+                && let Some(fields) = past_words(&sql[at..], &["INTERVAL"]).map(|past| at + past + blanks(&sql[at + past..]))
+                && let Some((_, last, past)) = interval_fields(&sql[fields..])
+                && let Some(value) = with_field(&sql[start + 1..end - 1], last, &sql[fields..fields + past])
             {
                 out.push_str(&sql[copied..start]);
                 out.push_str(&format!("'{value}'"));
@@ -147,33 +152,63 @@ fn in_one_word(text: &str) -> Option<(String, usize)> {
     None
 }
 
-/// The first and last field of the `interval hour`, `interval day to second`
-/// that `text` starts with.
-fn interval_fields(text: &str) -> Option<(&'static str, &'static str)> {
+/// The first and last field of the `hour`, `day to second` that `text` starts
+/// with, and how much of it they are.
+fn interval_fields(text: &str) -> Option<(&'static str, &'static str, usize)> {
     const FIELDS: [&str; 6] = ["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"];
-    let at = past_words(text, &["INTERVAL"])?;
     let field = |from: usize| FIELDS.iter().find_map(|f| past_words(&text[from..], &[*f]).map(|past| (*f, from + past)));
-    let (first, past) = field(at)?;
-    let last = past_words(&text[past..], &["TO"]).and_then(|more| field(past + more)).map_or(first, |(last, _)| last);
-    Some((first, last))
+    let (first, past) = field(0)?;
+    Some(match past_words(&text[past..], &["TO"]).and_then(|more| field(past + more)) {
+        Some((last, end)) => (first, last, end),
+        None => (first, first, past),
+    })
 }
 
-/// `value` with `last` as its unit, when it is a number alone; `3:04` of
-/// minutes to seconds with its hours.
-fn with_field(value: &str, first: &str, last: &str) -> Option<String> {
-    let number = value.trim();
-    if first == "MINUTE"
-        && last == "SECOND"
-        && let Some((minutes, seconds)) = number.split_once(':')
-        && [minutes, seconds].iter().all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
-    {
-        return Some(format!("0:{number}"));
+/// The modifier of `interval <fields>`, as `type_modifier` numbers it.
+fn interval_modifier(fields: &str) -> Option<u32> {
+    match super::type_modifier::parse_time_precision(&format!("interval {fields}"))? {
+        Ok(super::type_modifier::TextTypmod::Precision(p)) => Some(p),
+        _ => None,
     }
+}
+
+/// `INTERVAL '1 2' DAY TO HOUR`: the interval `value` is, with the units it
+/// is short of and cut to the fields `words` starts with, and how much of
+/// `words` those are. `None` when it is none.
+pub(crate) fn interval_of_fields(value: &str, words: &str) -> Option<(String, usize)> {
+    let (_, last, mut end) = interval_fields(words)?;
+    if last == "SECOND" {
+        let open = end + blanks(&words[end..]);
+        if let Some((digits, _)) = words[open..].strip_prefix('(').and_then(|rest| rest.split_once(')'))
+            && !digits.trim().is_empty()
+            && digits.trim().bytes().all(|b| b.is_ascii_digit())
+        {
+            end = open + digits.len() + 2;
+        }
+    }
+    let modifier = interval_modifier(&words[..end])?;
+    let read = pg_types::parse_interval_in(value, modifier >> super::type_modifier::INTERVAL_FIELDS_SHIFT).ok()?;
+    let cut = super::type_modifier::round_time_bytes(&DbType::INTERVAL, &pg_types::encode_interval(read), modifier)?;
+    Some((pg_types::format_interval(&cut)?, end))
+}
+
+/// `value` as `interval <fields>` reads it, with the units it is short of:
+/// `last` for a number alone. `None` when it says them all.
+fn with_field(value: &str, last: &str, fields: &str) -> Option<String> {
+    let number = value.trim();
     let digits = number.strip_prefix(['-', '+']).unwrap_or(number);
     let plain = digits.bytes().any(|b| b.is_ascii_digit())
         && digits.bytes().all(|b| b.is_ascii_digit() || b == b'.')
         && digits.bytes().filter(|b| *b == b'.').count() <= 1;
-    plain.then(|| format!("{number} {}", last.to_ascii_lowercase()))
+    if plain {
+        return Some(format!("{number} {}", last.to_ascii_lowercase()));
+    }
+    let range = interval_modifier(fields)? >> super::type_modifier::INTERVAL_FIELDS_SHIFT;
+    let read = pg_types::parse_interval_in(number, range).ok()?;
+    if pg_types::parse_interval(number) == Some(read) {
+        return None;
+    }
+    pg_types::format_interval(&pg_types::encode_interval(read))
 }
 
 /// Whether `text` ends in a cast to a type of one word, `x::float8`: a word
@@ -200,7 +235,8 @@ mod tests {
             ("SELECT s::national character varying(2), s::national char(2)", "SELECT s::varchar(2), s::char(2)"),
             ("SELECT b::bit varying (5)", "SELECT b::varbit(5)"),
             ("SELECT '3'::interval hour, '-1.5'::interval day to minute", "SELECT '3 hour'::interval hour, '-1.5 minute'::interval day to minute"),
-            ("SELECT '3:04'::interval minute to second", "SELECT '0:3:04'::interval minute to second"),
+            ("SELECT '3:04'::interval minute to second", "SELECT '00:03:04'::interval minute to second"),
+            ("SELECT '1 2'::interval day to hour", "SELECT '1 day 02:00:00'::interval day to hour"),
             ("CREATE TABLE a AS SELECT 1::double precision", "CREATE TABLE a AS SELECT 1::float8"),
         ] {
             assert_eq!(one_word(sql).as_deref(), Some(expected), "{sql}");
@@ -211,6 +247,7 @@ mod tests {
             "SELECT CAST(w AS double precision)",
             "SELECT t::time zone FROM t",
             "SELECT '1 day'::interval day to second, '3'::interval",
+            "SELECT '1-2'::interval year to month, '1 2:03'::interval day to minute, 'x y'::interval day to hour",
             "SELECT s::character(3), s::text varying_name",
             "CREATE VIEW v AS SELECT w::double precision FROM t",
             "CREATE TABLE t (w float8 DEFAULT 1::double precision)",

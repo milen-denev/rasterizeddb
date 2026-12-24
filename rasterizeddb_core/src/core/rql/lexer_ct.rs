@@ -309,6 +309,7 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                         name: constraint_name(col_def).unwrap_or_default(),
                         expression,
                         written: None,
+                        not_valid: false,
                         is_deleted: false,
                     });
                     continue;
@@ -488,6 +489,7 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
             match crate::core::rql::type_modifier::parse_text_typmod(&full_type)
                 .or_else(|| crate::core::rql::type_modifier::parse_time_precision(&full_type))
                 .or_else(|| crate::core::rql::type_modifier::parse_bit_typmod(&full_type))
+                .or_else(|| crate::core::rql::type_modifier::parse_catalogue_type(&full_type).map(Ok))
                 .or_else(|| crate::core::rql::type_modifier::parse_array_element(&full_type).map(Ok))
             {
                 Some(Ok(typmod)) => type_modifiers.push(typmod.marker(&name)),
@@ -662,6 +664,7 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                     name: check_name.unwrap_or_default(),
                     expression,
                     written: None,
+                    not_valid: false,
                     is_deleted: false,
                 });
             }
@@ -903,10 +906,10 @@ fn top_level_pieces(sql: &str) -> (Vec<TopLevel>, bool) {
 }
 
 /// `sql` with `USING <method>` after its column list, when it is a plain
-/// `CREATE TABLE name (…)` that names no access method: the session's
-/// `default_table_access_method`. `None` leaves it as written (another
-/// statement, `CREATE TABLE … AS`, one that names a method or takes
-/// options after its column list).
+/// `CREATE TABLE name (…)` or a `CREATE TABLE … AS` that names no access
+/// method: the session's `default_table_access_method`. `None` leaves it as
+/// written (another statement, one that names a method or takes options
+/// after its column list).
 pub(crate) fn with_access_method(sql: &str, method: &str) -> Option<String> {
     let body = sql.trim().trim_end_matches(';').trim_end();
     let mut words = body.split_ascii_whitespace();
@@ -915,7 +918,15 @@ pub(crate) fn with_access_method(sql: &str, method: &str) -> Option<String> {
     }
     let next = words.next()?;
     let table = if next.eq_ignore_ascii_case("unlogged") { words.next()? } else { next };
-    if !table.eq_ignore_ascii_case("table") || !body.ends_with(')') {
+    if !table.eq_ignore_ascii_case("table") {
+        return None;
+    }
+    let plain_name = method.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if plain_name && let Some(made) = crate::core::rql::ctas::parse(body) {
+        let own = made.storage.get(..5).is_some_and(|w| w.eq_ignore_ascii_case("USING"));
+        return (!own).then(|| format!("{} USING {method}{}", &body[..made.storage_at], &body[made.storage_at..]));
+    }
+    if !body.ends_with(')') {
         return None;
     }
     let (pieces, balanced) = top_level_spans(body);
@@ -930,7 +941,7 @@ pub(crate) fn with_access_method(sql: &str, method: &str) -> Option<String> {
     if pieces.iter().any(|(p, _)| matches!(p, TopLevel::Word(w) if w == "USING" || w == "AS")) {
         return None;
     }
-    if !method.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+    if !plain_name {
         return None;
     }
     Some(format!("{body} USING {method}"))

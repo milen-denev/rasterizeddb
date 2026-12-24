@@ -185,11 +185,11 @@ pub static MORE: &[More] = &[
     f("ARRAY_SORT", (1, 3), array_, array_sort),
     f("ARRAY_TO_JSON", (1, 2), json_, |a| Ok(data(array_json(&a[0])?.into_bytes(), DbType::JSONTEXT))),
     nullable("__RDB_ARRAY_NESTED", (1, ANY), array_, array_nested),
-    // An `UPDATE`'s `a[1] = v` and `a[1:2] = v` (`rql::subscript_assignments`):
-    // the column, the value, then the subscripts, or for each bound of the
-    // slice whether it is written, and it.
+    // An `UPDATE`'s or an `INSERT`'s `a[1] = v` and `a[1:2] = v`
+    // (`rql::subscript_assignments`): the column, the value, then the
+    // subscripts, or for each bound of the slice whether it is written, and it.
     nullable("__RDB_ARRAY_ASSIGN", (3, ANY), array_, array_assign),
-    nullable("__RDB_ARRAY_ASSIGN_SLICE", (6, 6), array_, array_assign_slice),
+    nullable("__RDB_ARRAY_ASSIGN_SLICE", (6, ANY), array_, array_assign_slice),
     // `x IN (SELECT …)` over a long list (`rql::key_set`).
     f("__RDB_IN_KEYS", (2, 2), bool_, |a| {
         let (key, id) = (int_of(&a[0], "the value")?, int_of(&a[1], "the list")?);
@@ -351,6 +351,9 @@ pub static MORE: &[More] = &[
     }),
     // One text for every row value `=` calls equal (`count(DISTINCT (a, b))`).
     nullable("__RDB_ROW_KEY", (0, ANY), text_, row_key),
+    nullable("__RDB_WITH_DELIMITER", (3, 3), as_first, with_delimiter),
+    // The rows a PL/pgSQL function returned for these arguments.
+    More { name: "__RDB_KEPT_ROWS", args: (1, ANY), strict: false, answers: text_, eval: crate::core::rql::kept_rows::find, fixed: false },
     // The first argument, evaluated in the zone the second names
     // (`expr::in_its_own_zone`).
     nullable("__RDB_IN_ZONE", (2, 2), as_first, |a| Ok(a[0].clone())),
@@ -1192,6 +1195,36 @@ fn regexp_replace_from(a: &[Value]) -> Result<Value, String> {
     Ok(text_value(out))
 }
 
+/// `__rdb_with_delimiter(value, delimiter, distinct)`: what `string_agg`
+/// collects where each value has a delimiter of its own.
+fn with_delimiter(a: &[Value]) -> Result<Value, String> {
+    use crate::core::rql::aggregate;
+    let Value::Data { bytes, db_type } = &a[0] else { return Ok(Value::Null) };
+    let of_kind = |v: &Value| match v {
+        Value::Null => true,
+        Value::Data { db_type: t, .. } => (*db_type == DbType::BYTEA) == (*t == DbType::BYTEA) && matches!(t, DbType::STRING | DbType::CHAR | DbType::BYTEA),
+    };
+    if !of_kind(&a[0]) || !of_kind(&a[1]) {
+        let named = |v: &Value| match v {
+            Value::Data { db_type, .. } => codec::pg_input_type_name(db_type),
+            Value::Null => "unknown",
+        };
+        return Err(format!("function string_agg({}, {}) does not exist", named(&a[0]), named(&a[1])));
+    }
+    if *db_type == DbType::BYTEA {
+        if matches!(&a[2], Value::Data { bytes, .. } if bytes.first().is_some_and(|b| *b != 0)) {
+            return Err("0A000: string_agg(DISTINCT …) of bytea with a delimiter that is not a constant is not supported".to_string());
+        }
+        let own = match &a[1] {
+            Value::Data { bytes, .. } => bytes.as_slice(),
+            Value::Null => &[],
+        };
+        return Ok(data(aggregate::bytes_with_delimiter(bytes, own), DbType::BYTEA));
+    }
+    let own = (!a[1].is_null()).then(|| text_of(&a[1]));
+    Ok(text_value(aggregate::with_delimiter(&text_of(&a[0]), own.as_deref())))
+}
+
 // ---------------------------------------------------------------------------
 // dates and times
 
@@ -1215,6 +1248,12 @@ fn stamp_like(us: i64, like: &Value) -> Value {
     }
 }
 
+/// Whether `v` is `infinity` or `-infinity`, which stays itself whatever is
+/// added to it.
+fn is_infinite(v: &Value) -> bool {
+    matches!(v, Value::Data { bytes, db_type } if crate::core::date_input::infinity_of(db_type, bytes).is_some())
+}
+
 /// `at` brought down to a multiple of `stride` from `origin`.
 fn bin(stride: &Value, at: &Value, origin: i64) -> Result<Value, String> {
     let iv = interval_of(stride)?;
@@ -1224,6 +1263,9 @@ fn bin(stride: &Value, at: &Value, origin: i64) -> Result<Value, String> {
     let width = iv.days as i64 * 86_400_000_000 + iv.micros;
     if width <= 0 {
         return Err("stride must be greater than zero".to_string());
+    }
+    if is_infinite(at) {
+        return Ok(at.clone());
     }
     let us = timestamp_of(at)?;
     let moved = us.checked_sub(origin).ok_or("interval out of range")?.div_euclid(width) * width + origin;
@@ -1297,6 +1339,9 @@ fn make_timestamptz(a: &[Value]) -> Result<Value, String> {
 /// `date_subtract`: the days and months counted on the zone's clock.
 fn date_shift(a: &[Value]) -> Result<Value, String> {
     let sign = int_of(&a[0], "the direction")?;
+    if is_infinite(&a[1]) {
+        return crate::core::rql::expr::cast(a[1].clone(), &DbType::DATETIME);
+    }
     let at = timestamp_of(&a[1])?;
     let iv = interval_of(&a[2])?;
     let iv = Interval { months: iv.months * sign as i32, days: iv.days * sign as i32, micros: iv.micros * sign };
@@ -1395,6 +1440,19 @@ fn array_of(v: &Value) -> Result<Parts<'_>, String> {
     }
 }
 
+/// Where each dimension of `v` starts; nothing for one that is no array.
+fn array_lower_of(v: &Value) -> Vec<i32> {
+    match v {
+        Value::Data { bytes, db_type: DbType::ARRAY } => codec::array_lower(bytes),
+        _ => Vec::new(),
+    }
+}
+
+/// `built`, an array of the dimensions of `like`, starting where that does.
+fn placed_as(built: Vec<u8>, like: &Value) -> Value {
+    data(codec::with_array_lower(built, &array_lower_of(like)), DbType::ARRAY)
+}
+
 fn labels_at(a: &[Value]) -> Result<Value, String> {
     let (_, _, labels) = array_of(&a[1])?;
     let (_, dims, elements) = array_of(&a[2])?;
@@ -1414,9 +1472,9 @@ fn labels_at(a: &[Value]) -> Result<Value, String> {
             },
         });
     }
-    Ok(data(
+    Ok(placed_as(
         codec::build_array_dims(23, if found.is_empty() { &[] } else { &dims }, found.iter().map(|f| f.as_ref().map(|f| f.as_bytes()))),
-        DbType::ARRAY,
+        &a[2],
     ))
 }
 
@@ -1436,7 +1494,7 @@ fn labels_of(a: &[Value]) -> Result<Value, String> {
                 .flatten(),
         });
     }
-    Ok(data(codec::build_array_dims(oid, if found.is_empty() { &[] } else { &dims }, found.iter().copied()), DbType::ARRAY))
+    Ok(placed_as(codec::build_array_dims(oid, if found.is_empty() { &[] } else { &dims }, found.iter().copied()), &a[1]))
 }
 
 fn array_positions(a: &[Value]) -> Result<Value, String> {
@@ -1448,6 +1506,7 @@ fn array_positions(a: &[Value]) -> Result<Value, String> {
         return Err("searching for elements in multidimensional arrays is not supported".to_string());
     }
     let wanted = (!a[1].is_null()).then(|| element_text(&a[1]).into_bytes());
+    let first = array_lower_of(&a[0]).first().map_or(1, |lo| i64::from(*lo));
     let found: Vec<String> = elements
         .iter()
         .enumerate()
@@ -1456,7 +1515,7 @@ fn array_positions(a: &[Value]) -> Result<Value, String> {
             (Some(e), Some(w)) => codec::array_elements_equal(oid, e, w),
             _ => false,
         })
-        .map(|(i, _)| (i + 1).to_string())
+        .map(|(i, _)| (first + i as i64).to_string())
         .collect();
     let dims = [found.len()];
     Ok(data(
@@ -1482,27 +1541,32 @@ fn subscript(v: &Value) -> Result<i64, String> {
     crate::core::rql::expr::as_i64(v).ok_or_else(|| "array subscript must have type integer".to_string())
 }
 
-/// `at`, a subscript of an array of `count` elements, as one that may be
-/// assigned: every array here starts at 1, where PostgreSQL would make one
-/// that starts elsewhere.
-fn assignable(at: i64, count: usize) -> Result<usize, String> {
-    if at < 1 || (count == 0 && at != 1) {
-        return Err(format!("assigning element {at} of an array that does not start there is not supported: arrays start at 1"));
+/// What an array of one dimension of `count` elements that starts at `first`
+/// is once it also takes in the subscripts `lo` to `hi`: how many elements it
+/// gains before its first, and how many it has then.
+fn widened(first: i64, count: usize, lo: i64, hi: i64) -> Result<(usize, usize), String> {
+    let end = first + count as i64;
+    let (from, to) = (lo.min(first), hi.saturating_add(1).max(end));
+    // A subscript is an integer, and so is one past the last.
+    let kept = i64::from(i32::MIN)..=i64::from(i32::MAX);
+    if !kept.contains(&from) || !kept.contains(&to) {
+        return Err("array subscript out of range".to_string());
     }
-    if at - 1 - count as i64 > MOST_ADDED {
+    if to - from - count as i64 > MOST_ADDED {
         return Err(format!("array size exceeds the maximum allowed ({MOST_ADDED})"));
     }
-    Ok(at as usize - 1)
+    Ok(((first - from) as usize, (to - from) as usize))
 }
 
 /// `array[i][j] = value`: the array with the element, longer where `i` is
-/// past the end of one with one dimension.
+/// past either end of one with one dimension.
 fn array_assign(a: &[Value]) -> Result<Value, String> {
     let at: Vec<i64> = a[2..].iter().map(subscript).collect::<Result<_, _>>()?;
     if at.len() > 6 {
         return Err(format!("number of array dimensions ({}) exceeds the maximum allowed (6)", at.len()));
     }
     let (oid, dims, elements) = if a[0].is_null() { (0, Vec::new(), Vec::new()) } else { array_of(&a[0])? };
+    let mut lower = array_lower_of(&a[0]);
     // The value as an array of one has it: its text, and its type.
     let one = call(PgFunc::ArrayCtor, std::slice::from_ref(&a[1]))?;
     let Value::Data { bytes: mut one, .. } = one else { return Err("could not read the value assigned".to_string()) };
@@ -1515,10 +1579,13 @@ fn array_assign(a: &[Value]) -> Result<Value, String> {
     let (own, _, values) = codec::decode_array_dims(&one).ok_or("could not read the value assigned")?;
     let value = values.first().copied().flatten();
     if elements.is_empty() {
+        // One element, at the place it is assigned to.
         for i in &at {
-            assignable(*i, 0)?;
+            widened(*i, 0, *i, *i)?;
         }
-        return Ok(data(codec::build_array_dims(own, &vec![1usize; at.len()], std::iter::once(value)), DbType::ARRAY));
+        let lower: Vec<i32> = at.iter().map(|i| *i as i32).collect();
+        let built = codec::build_array_dims(own, &vec![1usize; at.len()], std::iter::once(value));
+        return Ok(data(codec::with_array_lower(built, &lower), DbType::ARRAY));
     }
     if at.len() != dims.len() {
         return Err("wrong number of array subscripts".to_string());
@@ -1526,62 +1593,128 @@ fn array_assign(a: &[Value]) -> Result<Value, String> {
     let mut elements = elements;
     let mut dims = dims;
     if let [i] = at[..] {
-        let i = assignable(i, elements.len())?;
-        if i >= elements.len() {
-            elements.resize(i + 1, None);
-            dims[0] = i + 1;
+        let first = i64::from(lower[0]);
+        let (before, count) = widened(first, elements.len(), i, i)?;
+        if before > 0 {
+            drop(elements.splice(0..0, std::iter::repeat_n(None, before)));
         }
-        elements[i] = value;
+        elements.resize(count, None);
+        dims[0] = count;
+        lower[0] = i.min(first) as i32;
+        elements[(i - i64::from(lower[0])) as usize] = value;
     } else {
         let mut flat = 0usize;
-        for (i, d) in at.iter().zip(&dims) {
-            if *i < 1 || *i as u64 > *d as u64 {
+        for ((i, d), lo) in at.iter().zip(&dims).zip(&lower) {
+            let i = i.saturating_sub(i64::from(*lo));
+            if i < 0 || i as u64 >= *d as u64 {
                 return Err("array subscript out of range".to_string());
             }
-            flat = flat * d + (*i as usize - 1);
+            flat = flat * d + i as usize;
         }
         elements[flat] = value;
     }
-    Ok(data(codec::build_array_dims(oid, &dims, elements.into_iter()), DbType::ARRAY))
+    Ok(data(codec::with_array_lower(codec::build_array_dims(oid, &dims, elements.into_iter()), &lower), DbType::ARRAY))
 }
 
-/// `array[lo:hi] = value`, an array.
+/// `array[lo:hi][lo:hi]… = value`, an array: for each dimension whether its
+/// lower bound is written, that bound, and the same of its upper one.
 fn array_assign_slice(a: &[Value]) -> Result<Value, String> {
-    let (low, high) = (bool_argument(&a[2])?, bool_argument(&a[4])?);
-    let (lo, hi) = (subscript(&a[3])?, subscript(&a[5])?);
+    let mut bounds: Vec<(Option<i64>, Option<i64>)> = Vec::with_capacity(a.len() / 4);
+    for given in a[2..].chunks_exact(4) {
+        let bound = |written: &Value, at: &Value| -> Result<Option<i64>, String> {
+            if bool_argument(written)? { subscript(at).map(Some) } else { Ok(None) }
+        };
+        bounds.push((bound(&given[0], &given[1])?, bound(&given[2], &given[3])?));
+    }
+    if bounds.len() > 6 {
+        return Err(format!("number of array dimensions ({}) exceeds the maximum allowed (6)", bounds.len()));
+    }
     // As PostgreSQL has it: no array is assigned nowhere.
     if a[1].is_null() {
         return Ok(a[0].clone());
     }
     let (oid, dims, mut elements) = if a[0].is_null() { (0, Vec::new(), Vec::new()) } else { array_of(&a[0])? };
+    let mut lower = array_lower_of(&a[0]);
     let (own, _, values) = array_of(&a[1])?;
-    if dims.len() > 1 {
-        return Err("assigning to a slice of a multidimensional array is not supported".to_string());
-    }
-    if elements.is_empty() && !(low && high) {
-        return Err("array slice subscript must provide both boundaries".to_string());
-    }
-    let (lo, hi) = (if low { lo } else { 1 }, if high { hi } else { elements.len() as i64 });
-    if lo > hi {
-        return Err("upper bound cannot be less than lower bound".to_string());
-    }
-    let first = assignable(lo, elements.len())?;
-    if hi - lo >= values.len() as i64 {
-        return Err("source array too small".to_string());
-    }
-    let count = (hi - lo + 1) as usize;
-    if elements.len() < first + count {
-        elements.resize(first + count, None);
-    }
-    elements[first..first + count].copy_from_slice(&values[..count]);
     let oid = if oid == 0 { own } else { oid };
-    Ok(data(codec::build_array_dims(oid, &[elements.len()], elements.into_iter()), DbType::ARRAY))
+    let crossed = || "upper bound cannot be less than lower bound".to_string();
+    let short = || "source array too small".to_string();
+    if elements.is_empty() {
+        // An array of its own, which starts where the slice does.
+        let mut dims = Vec::with_capacity(bounds.len());
+        let mut lower = Vec::with_capacity(bounds.len());
+        for bound in &bounds {
+            let (Some(lo), Some(hi)) = *bound else {
+                return Err("array slice subscript must provide both boundaries".to_string());
+            };
+            if lo > hi {
+                return Err(crossed());
+            }
+            widened(lo, 0, lo, hi)?;
+            dims.push((hi - lo + 1) as usize);
+            lower.push(lo as i32);
+        }
+        let count = dims.iter().try_fold(1usize, |all, d| all.checked_mul(*d)).ok_or_else(short)?;
+        if count > values.len() {
+            return Err(short());
+        }
+        let built = codec::build_array_dims(oid, &dims, values[..count].iter().copied());
+        return Ok(data(codec::with_array_lower(built, &lower), DbType::ARRAY));
+    }
+    if bounds.len() > dims.len() {
+        return Err("wrong number of array subscripts".to_string());
+    }
+    if dims.len() == 1 {
+        let first = i64::from(lower[0]);
+        let last = first + elements.len() as i64 - 1;
+        let (lo, hi) = (bounds[0].0.unwrap_or(first), bounds[0].1.unwrap_or(last));
+        if lo > hi {
+            return Err(crossed());
+        }
+        let (before, count) = widened(first, elements.len(), lo, hi)?;
+        let wanted = (hi - lo + 1) as usize;
+        if wanted > values.len() {
+            return Err(short());
+        }
+        if before > 0 {
+            drop(elements.splice(0..0, std::iter::repeat_n(None, before)));
+        }
+        elements.resize(count, None);
+        lower[0] = lo.min(first) as i32;
+        let at = (lo - i64::from(lower[0])) as usize;
+        elements[at..at + wanted].copy_from_slice(&values[..wanted]);
+        let built = codec::build_array_dims(oid, &[count], elements.into_iter());
+        return Ok(data(codec::with_array_lower(built, &lower), DbType::ARRAY));
+    }
+    // One of several dimensions keeps its shape.
+    let mut ranges = Vec::with_capacity(dims.len());
+    for (n, (len, first)) in dims.iter().zip(&lower).enumerate() {
+        let first = i64::from(*first);
+        let last = first + *len as i64 - 1;
+        let (lo, hi) = bounds.get(n).copied().unwrap_or((None, None));
+        let (lo, hi) = (lo.unwrap_or(first), hi.unwrap_or(last));
+        if lo > hi {
+            return Err(crossed());
+        }
+        if lo < first || hi > last {
+            return Err("array subscript out of range".to_string());
+        }
+        ranges.push((lo - first) as usize..(hi - first + 1) as usize);
+    }
+    let places = codec::slice_places(&dims, &ranges);
+    if places.len() > values.len() {
+        return Err(short());
+    }
+    for (at, value) in places.into_iter().zip(&values) {
+        elements[at] = *value;
+    }
+    Ok(data(codec::with_array_lower(codec::build_array_dims(oid, &dims, elements.into_iter()), &lower), DbType::ARRAY))
 }
 
 fn array_reverse(a: &[Value]) -> Result<Value, String> {
     let (oid, dims, elements) = array_of(&a[0])?;
     let turned: Vec<Option<&[u8]>> = slices(&dims, &elements).into_iter().rev().flatten().copied().collect();
-    Ok(data(codec::build_array_dims(oid, &dims, turned.into_iter()), DbType::ARRAY))
+    Ok(placed_as(codec::build_array_dims(oid, &dims, turned.into_iter()), &a[0]))
 }
 
 fn array_sort(a: &[Value]) -> Result<Value, String> {
@@ -1607,7 +1740,7 @@ fn array_sort(a: &[Value]) -> Result<Value, String> {
         std::cmp::Ordering::Equal
     });
     let sorted: Vec<Option<&[u8]>> = parts.into_iter().flatten().copied().collect();
-    Ok(data(codec::build_array_dims(oid, &dims, sorted.into_iter()), DbType::ARRAY))
+    Ok(placed_as(codec::build_array_dims(oid, &dims, sorted.into_iter()), &a[0]))
 }
 
 /// One element of an array of `oid`s as JSON.
@@ -1664,7 +1797,8 @@ fn array_nested(a: &[Value]) -> Result<Value, String> {
     let mismatch = || "multidimensional arrays must have array expressions with matching dimensions".to_string();
     let parts = a.iter().map(|v| if v.is_null() { Err(mismatch()) } else { array_of(v) }).collect::<Result<Vec<_>, _>>()?;
     let (oid, inner, _) = &parts[0];
-    if parts.iter().any(|(_, dims, _)| dims != inner) {
+    let mut lower = array_lower_of(&a[0]);
+    if parts.iter().any(|(_, dims, _)| dims != inner) || a.iter().any(|v| array_lower_of(v) != lower) {
         return Err(mismatch());
     }
     if inner.len() >= 6 {
@@ -1677,7 +1811,8 @@ fn array_nested(a: &[Value]) -> Result<Value, String> {
     let mut dims = vec![parts.len()];
     dims.extend(inner);
     let elements: Vec<Option<&[u8]>> = parts.iter().flat_map(|(_, _, e)| e.iter().copied()).collect();
-    Ok(data(codec::build_array_dims(oid, &dims, elements.into_iter()), DbType::ARRAY))
+    lower.insert(0, 1);
+    Ok(data(codec::with_array_lower(codec::build_array_dims(oid, &dims, elements.into_iter()), &lower), DbType::ARRAY))
 }
 
 // ---------------------------------------------------------------------------

@@ -588,7 +588,12 @@ impl PackedTypmod {
         let (kind, n) = match t {
             TextTypmod::Bpchar(n) => (0u32, n),
             TextTypmod::Varchar(n) => (1, n),
-            TextTypmod::Precision(p) => (2, p),
+            TextTypmod::Precision(p) => {
+                if p & CATALOGUE_TYPE != 0 {
+                    CATALOGUE_COLUMNS.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                (2, p)
+            }
             TextTypmod::Element(b) => (3, b),
             TextTypmod::Bits(n) => (2, n | BIT_LENGTH),
         };
@@ -767,6 +772,9 @@ pub fn assign_bytes(field: &crate::core::row::schema::SchemaField, bytes: &[u8])
         return crate::core::value_codec::hold_array_elements_to(bytes, &element, element_modifier(code), false);
     }
     if let TextTypmod::Precision(p) = typmod {
+        if p & CATALOGUE_TYPE != 0 {
+            return if catalogue_type_of(field) == Some(26) { oid_bytes(bytes) } else { Ok(None) };
+        }
         // A time value assigned to a column of declared precision is rounded
         // to it, as PostgreSQL's assignment does.
         let rounded = round_time_bytes(&field.db_type, bytes, p);
@@ -816,6 +824,10 @@ pub fn round_time_bytes(db_type: &crate::core::db_type::DbType, bytes: &[u8], pr
         // `timestamp(0)[]` elements are typed so; a column is `DATETIME`).
         DbType::DATETIME | DbType::TIMESTAMP => {
             let raw = <[u8; 8]>::try_from(bytes).ok()?;
+            // An infinity has no digits to round.
+            if crate::core::session_zone::is_infinite(i64::from_le_bytes(raw)) {
+                return Some(raw.to_vec());
+            }
             let offset = crate::core::value_codec::PG_EPOCH_OFFSET_US;
             let pg = i64::from_le_bytes(raw).wrapping_sub(offset);
             let rounded = round_sqlserver_micros(pg, precision).unwrap_or_else(|| round_micros(pg, precision & PRECISION_DIGITS));
@@ -856,6 +868,62 @@ pub const SQLSERVER_DATETIME: u32 = 1 << 16;
 /// SQL Server's `smalldatetime` (`timestamp(smalldatetime)`): rounded to the
 /// minute, up from 29.999 seconds. Its digits are 0.
 pub const SQLSERVER_SMALLDATETIME: u32 = 2 << 16;
+/// A [`TextTypmod::Precision`] flag of a `bigint` or a text column: declared
+/// as one of the catalogues' types, whose oid the low bits are.
+const CATALOGUE_TYPE: u32 = 1 << 28;
+
+/// Set once a column of such a type is met. Asked before a statement is read
+/// for one, as few databases have any.
+static CATALOGUE_COLUMNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether some table may have a column declared `oid` or `name`.
+pub(crate) fn has_catalogue_columns() -> bool {
+    CATALOGUE_COLUMNS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The mark of a column declared `oid`, held in a `bigint`, or `name`, held
+/// in a text: by it the column is described as what it was declared.
+/// `None` for any other type.
+pub(crate) fn parse_catalogue_type(declared: &str) -> Option<TextTypmod> {
+    let text = declared.trim();
+    let bare = match text.get(..11) {
+        Some(schema) if schema.eq_ignore_ascii_case("pg_catalog.") => &text[11..],
+        _ => text,
+    };
+    let oid = match bare {
+        t if t.eq_ignore_ascii_case("oid") => 26,
+        t if t.eq_ignore_ascii_case("name") => 19,
+        _ => return None,
+    };
+    Some(TextTypmod::Precision(CATALOGUE_TYPE | oid))
+}
+
+/// The oid of the type `field` was declared as, when that is `oid` or `name`.
+pub(crate) fn catalogue_type_of(field: &crate::core::row::schema::SchemaField) -> Option<u32> {
+    use crate::core::db_type::DbType;
+    match field.text_typmod() {
+        Some(TextTypmod::Precision(p)) if p & CATALOGUE_TYPE != 0 => match (&field.db_type, p & !CATALOGUE_TYPE) {
+            (DbType::I64, 26) => Some(26),
+            (DbType::STRING, 19) => Some(19),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The eight bytes of a value for a column declared `oid`: PostgreSQL counts
+/// one below zero from the top of 32 bits, and has none past them.
+fn oid_bytes(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let Ok(raw) = <[u8; 8]>::try_from(bytes) else { return Ok(None) };
+    let value = i64::from_le_bytes(raw);
+    if u32::try_from(value).is_ok() {
+        return Ok(None);
+    }
+    match i32::try_from(value) {
+        Ok(below) => Ok(Some(i64::from(below as u32).to_le_bytes().to_vec())),
+        Err(_) => Err("OID out of range".to_string()),
+    }
+}
 
 /// A timestamp's microseconds (on any epoch a whole minute apart from the
 /// Unix one) as SQL Server's `datetime` or `smalldatetime` keeps them, per
@@ -919,6 +987,31 @@ fn parse_interval_fields(text: &str) -> Option<Result<TextTypmod, String>> {
         Some(Err(_)) => return Some(Err(format!("invalid type modifier '{}'", digits.unwrap_or_default()))),
     };
     Some(Ok(TextTypmod::Precision(precision | (range << INTERVAL_FIELDS_SHIFT))))
+}
+
+/// `value`, a literal written for `field`, with the units an `interval
+/// <fields>` column gives it: `'5'` is five hours in an `interval hour` one.
+/// It was read as five seconds and cut to none.
+pub(crate) fn in_declared_fields<'a>(value: &'a str, field: &crate::core::row::schema::SchemaField) -> std::borrow::Cow<'a, str> {
+    use crate::core::pg_types::{encode_interval, format_interval, parse_interval, parse_interval_in};
+    use std::borrow::Cow;
+    let written = value.trim();
+    if field.db_type != crate::core::db_type::DbType::INTERVAL || !(written.starts_with('\'') && written.ends_with('\'')) {
+        return Cow::Borrowed(value);
+    }
+    let Some(TextTypmod::Precision(p)) = field.text_typmod() else { return Cow::Borrowed(value) };
+    let range = p >> INTERVAL_FIELDS_SHIFT;
+    if range == 0 {
+        return Cow::Borrowed(value);
+    }
+    let text = crate::core::value_codec::unquote_sql(written);
+    match parse_interval_in(&text, range) {
+        Ok(read) if parse_interval(&text) != Some(read) => match format_interval(&encode_interval(read)) {
+            Some(said) => Cow::Owned(format!("'{said}'")),
+            None => Cow::Borrowed(value),
+        },
+        _ => Cow::Borrowed(value),
+    }
 }
 
 /// `iv` cut to the fields `range` keeps, as PostgreSQL's assignment to

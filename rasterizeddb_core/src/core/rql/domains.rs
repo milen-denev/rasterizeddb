@@ -224,7 +224,7 @@ fn after_word<'a>(text: &'a str, word: &str) -> &'a str {
 }
 
 /// A name at the front of `text` (`d`, `"D"`, `public.d`), folded, and the rest.
-fn name_at(text: &str) -> Option<(String, &str)> {
+pub(crate) fn name_at(text: &str) -> Option<(String, &str)> {
     let t = text.trim_start();
     let bytes = t.as_bytes();
     let mut end = if bytes.first() == Some(&b'"') {
@@ -538,8 +538,90 @@ pub async fn ensure_loaded(database: &Arc<Database>) {
     database.domains.loaded.store(true, Ordering::Release);
 }
 
-/// The domains `tx` sees whose names are in `names`, or all of them.
+/// How many domains may stand over one another.
+const MOST_OVER: usize = 32;
+
+/// The domains `tx` sees whose names are in `names`, or all of them. One over
+/// another domain is what the two are together: the base type of the inner
+/// one, its checks first and its `NOT NULL`.
 pub async fn load(database: &Arc<Database>, names: Option<&[String]>, tx: Option<TxId>) -> Result<Vec<Domain>, String> {
+    let mut found = load_own(database, names, tx).await?;
+    for domain in &mut found {
+        for _ in 0..MOST_OVER {
+            let Some(base) = domain.base_name().filter(|base| *base != domain.name && database.domains.contains(base)) else { break };
+            let Some(inner) = load_own(database, Some(&[base]), tx).await?.pop() else { break };
+            *domain = over(domain, inner);
+        }
+    }
+    Ok(found)
+}
+
+/// `domain`, whose base type is the domain `inner`, as a domain over what
+/// `inner` is over.
+fn over(domain: &Domain, inner: Domain) -> Domain {
+    Domain {
+        name: domain.name.clone(),
+        base: inner.base,
+        not_null: domain.not_null || inner.not_null,
+        default: domain.default.clone(),
+        checks: inner.checks.into_iter().chain(domain.checks.iter().cloned()).collect(),
+        not_valid: inner.not_valid.into_iter().chain(domain.not_valid.iter().cloned()).collect(),
+    }
+}
+
+/// Of `every`, as [`load_own`] gives them, those over one of `names`, over
+/// such a one and so on, each with what it is over.
+pub(crate) fn standing_over(every: &[Domain], names: &[String]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    loop {
+        let known = |name: &String| names.contains(name) || out.iter().any(|(domain, _)| domain == name);
+        let next: Vec<(String, String)> = every
+            .iter()
+            .filter(|d| !known(&d.name))
+            .filter_map(|d| Some((d.name.clone(), d.base_name().filter(|base| known(base))?)))
+            .collect();
+        if next.is_empty() {
+            return out;
+        }
+        out.extend(next);
+    }
+}
+
+/// Whether the domain `name` of `every`, or one it is over, is `NOT NULL`,
+/// `but` that one left out.
+pub(crate) fn asks_not_null(every: &[Domain], name: &str, but: &str) -> bool {
+    let mut at = Some(name.to_string());
+    for _ in 0..MOST_OVER {
+        let Some(domain) = at.and_then(|name| every.iter().find(|d| d.name == name)) else { return false };
+        if domain.not_null && domain.name != but {
+            return true;
+        }
+        at = domain.base_name();
+    }
+    false
+}
+
+/// Whether a domain the domain `name` of `every` is over, or one of `outer`,
+/// has a check called `check`. A column's constraint is named by its domain
+/// and the check, so two of one name would be one.
+pub(crate) fn has_check_beside(every: &[Domain], name: &str, outer: &[(String, String)], check: &str) -> bool {
+    let has = |d: &Domain| d.checks.iter().any(|(c, _)| c == check);
+    if outer.iter().any(|(o, _)| every.iter().any(|d| d.name == *o && has(d))) {
+        return true;
+    }
+    let mut at = every.iter().find(|d| d.name == name).and_then(Domain::base_name);
+    for _ in 0..MOST_OVER {
+        let Some(domain) = at.and_then(|name| every.iter().find(|d| d.name == name)) else { return false };
+        if has(domain) {
+            return true;
+        }
+        at = domain.base_name();
+    }
+    false
+}
+
+/// [`load`], each as it was declared.
+pub(crate) async fn load_own(database: &Arc<Database>, names: Option<&[String]>, tx: Option<TxId>) -> Result<Vec<Domain>, String> {
     if !database.has_table(DOMAIN_TABLE) {
         return Ok(Vec::new());
     }

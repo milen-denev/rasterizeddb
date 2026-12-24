@@ -1644,7 +1644,7 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                         ("conname", s(&c.name)),
                         ("consrc", s(&c.definition)),
                         ("conislocal", flag(true)),
-                        ("convalidated", flag(true)),
+                        ("convalidated", flag(c.validated())),
                     ]);
                 }
             }

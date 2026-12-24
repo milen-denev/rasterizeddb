@@ -1213,6 +1213,7 @@ impl NativeSession {
                 || crate::core::rql::merge::parse_merge(stmt).is_some()
                 || crate::core::rql::user_types::parse_type_statement(stmt).is_some()
                 || crate::core::rql::domains::parse_domain_statement(stmt).is_some()
+                || crate::core::rql::collations::parse(stmt).is_some()
                 || crate::core::rql::privileges::parse_privilege_statement(stmt).is_some()
                 // `COMMENT ON TABLE | COLUMN …`: stored by pgwire's path
                 // (`rql::comments`); the engine has no statement of that name.
@@ -1248,6 +1249,10 @@ impl NativeSession {
         // One of a column-only table: run in a transaction there.
         #[cfg(feature = "columnar")]
         if !matches!(super::view_locks::by_column(database, stmt), Ok(false)) {
+            return true;
+        }
+        // A client's own collation (`rql::collations`).
+        if crate::core::rql::collations::may_use_one(database, stmt) {
             return true;
         }
         // The oid of a row's table, which pgwire's path writes in.

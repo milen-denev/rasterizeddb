@@ -279,6 +279,8 @@ struct TypeRow {
     base_typmod: i64,
     not_null: bool,
     default: Option<String>,
+    /// The table or view a row type is of.
+    relation: i64,
 }
 
 impl Default for TypeRow {
@@ -298,6 +300,7 @@ impl Default for TypeRow {
             base_typmod: -1,
             not_null: false,
             default: None,
+            relation: 0,
         }
     }
 }
@@ -412,6 +415,37 @@ fn type_rows_with(types: &UserTypes) -> Vec<TypeRow> {
     out
 }
 
+/// The oid of the type of a row of `rel`, zero for a relation that has none.
+fn row_type(rel: &Rel) -> i64 {
+    if matches!(rel.kind, "r" | "p" | "v" | "m") { crate::core::rql::user_types::oid_of(&rel.name) } else { 0 }
+}
+
+/// [`type_rows_with`], and the row type of each table and view with its array.
+fn type_rows_of(model: &Model) -> Vec<TypeRow> {
+    let mut out = type_rows_with(&model.types);
+    // Two names may come to one number: the type there keeps it.
+    let mut taken: ahash::HashSet<i64> = out.iter().map(|r| r.oid).collect();
+    for rel in &model.rels {
+        let oid = row_type(rel);
+        if oid == 0 || !taken.insert(oid) {
+            continue;
+        }
+        out.push(TypeRow {
+            oid,
+            name: rel.name.clone(),
+            typtype: 'c',
+            category: 'C',
+            array: oid + 1,
+            receive: 2402,
+            namespace: NS_PUBLIC,
+            relation: rel.oid,
+            ..TypeRow::default()
+        });
+        out.push(TypeRow { oid: oid + 1, name: format!("_{}", rel.name), elem: oid, namespace: NS_PUBLIC, ..TypeRow::default() });
+    }
+    out
+}
+
 /// A type's name by its oid, as `format_type` writes it, without a modifier.
 fn type_display(oid: i64) -> Option<String> {
     let rows = BUILTIN_TYPES;
@@ -451,7 +485,17 @@ fn user_type_display(oid: i64) -> Option<String> {
     if !(900_000_000..1_000_000_000).contains(&oid) {
         return None;
     }
-    lookup()?.types.display(oid)
+    let model = lookup()?;
+    model.types.display(oid).or_else(|| {
+        let of = |rel: &&Rel| matches!(oid - row_type(rel), 0 | 1);
+        let name = crate::core::rql::user_types::display_name(&model.rels.iter().find(of)?.name);
+        Some(if oid % 2 == 0 { name } else { format!("{name}[]") })
+    })
+}
+
+/// Whether `oid` is the type of a table's row, or of an array of them.
+pub(crate) fn is_row_type(oid: i64) -> bool {
+    (900_000_000..1_000_000_000).contains(&oid) && lookup().is_none_or(|model| model.types.display(oid).is_none())
 }
 
 /// `format_type(oid, typmod)`: the type's SQL name with its modifier, as
@@ -587,6 +631,14 @@ pub(crate) struct Constraint {
     pub delete_columns: Vec<i64>,
     /// A foreign key's `DEFERRABLE` / `INITIALLY DEFERRED`.
     pub deferral: crate::core::rql::foreign_key::Deferral,
+}
+
+impl Constraint {
+    /// Whether the rows stored before it are known to keep it. (A foreign
+    /// key's `NOT VALID` is not recorded.)
+    pub(crate) fn validated(&self) -> bool {
+        self.contype != "c" || !self.definition.ends_with(" NOT VALID")
+    }
 }
 
 /// `pg_am.oid` of the `columnar` table access method (`USING columnar`),
@@ -1150,6 +1202,9 @@ fn column_type(field: &SchemaField, schema: &TableSchema) -> (i64, i64, i64) {
     use crate::core::rql::type_modifier::TextTypmod;
     if crate::core::rql::json_map::shadow_for(&field.name, &schema.json_columns).is_some() {
         return (3802, -1, -1);
+    }
+    if let Some(oid) = crate::core::rql::type_modifier::catalogue_type_of(field) {
+        return (i64::from(oid), -1, if oid == 26 { 4 } else { 64 });
     }
     let ty = field.literal_type();
     let typmod = field.text_typmod();
@@ -1746,7 +1801,7 @@ fn table_indexes(
             on_delete: "a",
             match_type: " ",
             foreign_columns: Vec::new(),
-            definition: format!("CHECK (({}))", written.trim()),
+            definition: format!("CHECK (({})){}", written.trim(), if check.not_valid { " NOT VALID" } else { "" }),
             expression: Some(format!("({})", written.trim())),
             delete_columns: Vec::new(),
             deferral: Default::default(),
@@ -3291,7 +3346,7 @@ fn am_oid(method: &str) -> i64 {
 /// The rows of a relation this module builds, `None` for one it does not.
 pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
     Some(match view {
-        "pg_type" => type_rows_with(&model.types)
+        "pg_type" => type_rows_of(model)
             .into_iter()
             .map(|r| {
                 let array = r.elem != 0 && r.name.starts_with('_');
@@ -3308,7 +3363,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     V::B(matches!(r.oid, 16 | 25 | 701 | 1184 | 1186 | 869)),
                     V::B(true),
                     t(if r.oid == 603 { ";" } else { "," }),
-                    V::I(0),
+                    V::I(r.relation),
                     V::I(r.elem),
                     V::I(r.array),
                     // An array type's are `array_in` / `array_out`, as in
@@ -3318,12 +3373,14 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         _ if array => "array_in".to_string(),
                         'e' => "enum_in".to_string(),
                         'd' => "domain_in".to_string(),
+                        'c' => "record_in".to_string(),
                         _ => format!("{}in", r.name),
                     }),
                     t(match r.typtype {
                         _ if array => "array_out".to_string(),
                         'e' => "enum_out".to_string(),
                         'd' => "domain_out".to_string(),
+                        'c' => "record_out".to_string(),
                         _ => format!("{}out", r.name),
                     }),
                     V::I(r.receive),
@@ -3701,7 +3758,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         t(c.contype),
                         V::B(c.deferral.deferrable()),
                         V::B(c.deferral.initially_deferred()),
-                        V::B(true),
+                        V::B(c.validated()),
                         V::I(rel.oid),
                         V::I(0),
                         V::I(c.index),
@@ -3887,6 +3944,22 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     V::N,
                 ]
             })
+            .chain(model.types.collations.iter().map(|c| {
+                vec![
+                    V::I(crate::core::rql::user_types::oid_of(&format!("collation {}", c.name))),
+                    t(&c.name),
+                    V::I(NS_PUBLIC),
+                    V::I(BOOTSTRAP_ROLE),
+                    t(c.provider),
+                    V::B(c.strength.is_binary()),
+                    V::I(-1),
+                    V::N,
+                    V::N,
+                    t(&c.locale),
+                    V::N,
+                    V::N,
+                ]
+            }))
             .collect(),
         "pg_tablespace" => vec![
             vec![V::I(1663), t("pg_default"), V::I(BOOTSTRAP_ROLE), V::N, V::N],
@@ -3942,7 +4015,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     t(rel.kind),
                     V::I(rel.bytes),
                     V::I(rel.tuples),
-                    V::I(0),
+                    V::I(row_type(rel)),
                     V::I(0),
                     V::I(rel.owner),
                     V::I(if rel.column_only { COLUMN_ONLY_AM } else if rel.columnar { COLUMNAR_AM } else if matches!(rel.kind, "r" | "m") { 2 } else { 0 }),
@@ -4387,6 +4460,7 @@ mod tests {
                     checks: vec![("email_check".to_string(), "VALUE LIKE '%@%'".to_string())],
                     not_valid: Vec::new(),
                 }],
+                collations: Vec::new(),
             },
             procs: vec![ProcRow {
                 oid: routine_oid("add_vat", &["numeric".to_string()]),

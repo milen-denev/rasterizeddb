@@ -247,7 +247,6 @@ engine, each of these is stored as a zero and the statement reports success:
 | `numeric '1e40'` | `0` |
 | `uuid 'not-a-uuid'` | the nil UUID |
 | `inet 'garbage'` | all zeroes |
-| `timestamp 'infinity'` | the epoch |
 | `timestamp '0001-01-01 BC'` | the epoch |
 
 An import that turned a balance of `0.1234567891` into `0` and reported

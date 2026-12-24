@@ -788,9 +788,7 @@ impl KeyNumber {
         match self {
             KeyNumber::Instant { wall } => {
                 let us = match ty {
-                    DbType::DATE => (i64::from(i32::from_be_bytes(bytes.try_into().ok()?))
-                        + i64::from(crate::core::pg_types::PG_EPOCH_DAYS))
-                    .checked_mul(86_400_000_000)?,
+                    DbType::DATE => crate::core::date_input::day_start_us(i32::from_be_bytes(bytes.try_into().ok()?)),
                     DbType::DATETIME | DbType::TIMESTAMP => i64::from_le_bytes(bytes.try_into().ok()?),
                     _ => return None,
                 };

@@ -1484,19 +1484,24 @@ fn parse_subscript(text: &str, schema: &[SchemaField]) -> Result<Option<Expr>, S
         })
     };
     if groups.iter().any(|g| colon_of(g).is_some()) {
-        if groups.len() > 1 {
-            return Err("slicing a multidimensional array is not supported yet".to_string());
+        // A NULL bound is a NULL slice; an omitted one is open.
+        let open = || Expr::Literal { bytes: crate::core::rql::pg_functions::OPEN_BOUND.to_vec(), db_type: DbType::STRING };
+        let bound = |t: &str| -> Result<Expr, String> { if t.trim().is_empty() { Ok(open()) } else { parse(t.trim(), schema) } };
+        let mut args = vec![base];
+        for inside in groups {
+            match colon_of(inside) {
+                Some(at) => {
+                    args.push(bound(&inside[..at])?);
+                    args.push(bound(&inside[at + 1..])?);
+                }
+                // Beside a slice, `[n]` is `[1:n]`.
+                None => {
+                    args.push(Expr::Literal { bytes: 1i32.to_le_bytes().to_vec(), db_type: DbType::I32 });
+                    args.push(parse(inside, schema)?);
+                }
+            }
         }
-        let inside = groups[0];
-        let at = colon_of(inside).expect("found");
-        let bound = |t: &str| -> Result<Expr, String> { if t.trim().is_empty() { Ok(Expr::Null) } else { parse(t.trim(), schema) } };
-        let (lo, hi) = (bound(&inside[..at])?, bound(&inside[at + 1..])?);
-        // A written NULL bound is a NULL slice; an omitted one is open.
-        let written_null = |t: &str| t.trim().eq_ignore_ascii_case("NULL");
-        if written_null(&inside[..at]) || written_null(&inside[at + 1..]) {
-            return Ok(Some(Expr::Null));
-        }
-        return Ok(Some(Expr::Call(TextFunc::Pg(PgFunc::ArraySlice), vec![base, lo, hi])));
+        return Ok(Some(Expr::Call(TextFunc::Pg(PgFunc::ArraySlice), args)));
     }
     let tag = match subscript_element(&base) {
         Some(t) => vec![t.to_byte()],
@@ -4322,6 +4327,7 @@ pub(crate) fn is_input_error(message: &str) -> bool {
         || (message.starts_with("value \"") && message.contains("\" is out of range for type "))
         || (message.starts_with('"') && message.contains("\" is out of range for type "))
         || message.starts_with("date/time field value out of range")
+        || message.starts_with("interval field value out of range")
 }
 
 /// Why the quoted literal `bytes` is no value of `target`, a date, a time, a
@@ -4359,10 +4365,8 @@ fn unreadable_literal(target: &DbType, bytes: &[u8]) -> Option<String> {
 
 /// `infinity` and `-infinity` among the branches of a `CASE`, `COALESCE`,
 /// `NULLIF`, `GREATEST` or `LEAST` over dates or timestamps, as the values
-/// they are. No reader takes them, no column storing one, and as text
-/// `coalesce(d, 'infinity')` showed the day its first bytes spell. The
-/// result is only shown or compared: an assignment refuses it
-/// ([`from_engine_scale`]).
+/// they are: as text `coalesce(d, 'infinity')` showed the day its first bytes
+/// spell.
 fn infinite_literals(branches: &mut [&mut Expr]) {
     let typed = branches.iter().map(|e| static_type(e));
     let Some(target) = typed.filter(|t| matches!(t, DbType::DATE | DbType::DATETIME)).max_by_key(|t| *t == DbType::DATETIME) else {
@@ -8573,13 +8577,6 @@ pub(crate) fn to_engine_scale(value: Value, field: &SchemaField) -> Result<Value
 /// from zero, as its `numeric → int` cast does.
 pub(crate) fn from_engine_scale(mut value: Value, field: &SchemaField) -> Result<Value, String> {
     use crate::core::value_codec::DECIMAL_SCALE;
-    // No column stores an infinity: refused as its literal is.
-    if let Value::Data { bytes, db_type } = &value
-        && let Some(last) = crate::core::date_input::infinity_of(db_type, bytes)
-        && matches!(field.db_type, DbType::DATE | DbType::DATETIME | DbType::TIMESTAMP)
-    {
-        return Err(crate::core::value_codec::refusal_message(&field.db_type, if last { "infinity" } else { "-infinity" }));
-    }
     // A NUMERIC past 38 digits: stored whole where the column keeps each
     // value's own scale, rounded where it declares one, and as an integer or
     // a float what PostgreSQL's assignment cast makes of it.

@@ -4115,6 +4115,10 @@ struct SessionState {
     /// `statement_error`: a statement run inside another (a partition's
     /// part of a parent's) reports it as its own.
     statement_sqlstate: Option<String>,
+    /// Set while a cursor's query runs at its `DECLARE`: an error at a row of
+    /// it is kept here, with its code, and neither reported nor the block's
+    /// yet. It is the first `FETCH`'s (`cursors::may_wait`).
+    cursor_failure: Option<Option<(&'static str, String)>>,
     /// A statement this session runs for a view statement of its own (a
     /// materialized view's table DDL, a rename's): the view guards on table
     /// DDL let it through (`rql::views`).
@@ -4133,6 +4137,9 @@ struct SessionState {
     /// that statement, so what it runs in turn (a trigger's body) is read as
     /// ever.
     names_resolved: bool,
+    /// The next statement this session runs is one of a simple query, as its
+    /// client wrote it: no bound value stands in it. Taken by that statement.
+    as_written: bool,
     /// Whether the statement running now wrote a whole row as its columns.
     row_columns: RowColumns,
     /// The values of a statement's PL/pgSQL calls, run in the transaction that
@@ -4755,10 +4762,12 @@ impl SessionState {
             message_us: crate::core::statement_clock::wall_us(),
             statement_error: None,
             statement_sqlstate: None,
+            cursor_failure: None,
             view_internal: false,
             client_text: false,
             partition_internal: false,
             names_resolved: false,
+            as_written: false,
             row_columns: RowColumns::Final,
             plpgsql_values: None,
             own_tables: Vec::new(),
@@ -5406,6 +5415,7 @@ where
     // standard strings they mean, so describing, inlining and executing it all
     // read one kind of literal; see `sql_scan`.
     let signal = long_text_signal(state, query.len());
+    let temps = &state.temp_tables;
     let read = reading(signal, || {
         let (query, failed) = match crate::core::sql_scan::normalize_string_literals(&query) {
             Ok(std::borrow::Cow::Borrowed(_)) => (query, None),
@@ -5422,6 +5432,10 @@ where
         // await for every refusal: this future sits inside the connection's,
         // whose type is at the compiler's recursion limit.
         let failed = failed.or_else(|| insert_arity_refusal_of(database, &query).map(|r| ("42601", r.to_string())));
+        // `b = 1`, `max(b)` with a boolean `b`, before a bound value, whose
+        // text may be `1`, stands in it.
+        let real = |name: &str| temps.iter().find(|t| t.name == name).map(|t| t.real.clone());
+        let failed = failed.or_else(|| crate::core::rql::wire_types::refusal(database, &query, &real));
         (query, failed)
     });
     let (query, failed) = match read {
@@ -7994,6 +8008,11 @@ async fn describe_query_text(
     if let Some(text) = set_config::described(stmt) {
         return Box::pin(describe_query(database, &text)).await;
     }
+    let with_collations = match crate::core::rql::collations::may_use_one(database, stmt) {
+        true => Box::pin(crate::core::rql::collations::described(database, stmt)).await,
+        false => None,
+    };
+    let stmt = with_collations.as_deref().unwrap_or(stmt);
     // `SUMMARIZE t`, `SHOW PARTITIONS FROM t`: the queries that run.
     if let Some(Ok(text)) = crate::core::rql::analytics::as_query(database, stmt) {
         return Box::pin(describe_query(database, &text)).await;
@@ -8091,6 +8110,7 @@ async fn describe_query_text(
         crate::core::rql::type_names::one_word,
         crate::core::rql::select_aliases::written,
         crate::core::sql_scan::constant_order_terms,
+        crate::core::rql::select_sets::rewritten,
         crate::core::sql_scan::expand_array_calls,
         crate::core::sql_scan::vector_subscripts,
         crate::core::sql_scan::vector_outputs,
@@ -8130,6 +8150,12 @@ async fn describe_query_text(
     // A function's arguments given by name, in their places.
     if shorthands.contains("=>")
         && let Ok(Some(text)) = Box::pin(crate::core::rql::functions::named_calls(database, &shorthands, None)).await
+    {
+        shorthands = text;
+    }
+    // One that returns a set, called in a select list, in the FROM list.
+    if crate::core::rql::functions::has_functions(database)
+        && let Ok(Some(text)) = Box::pin(crate::core::rql::functions::set_calls(database, &shorthands, None)).await
     {
         shorthands = text;
     }
@@ -8194,6 +8220,8 @@ async fn describe_query_text(
             }
             // A view's row, whose columns its query now says.
             expanded_views = crate::core::rql::whole_rows::rewrite_in(database, &expanded_views).unwrap_or(expanded_views);
+            // One made by an older release may have a set in its list.
+            expanded_views = crate::core::rql::select_sets::rewritten(&expanded_views).unwrap_or(expanded_views);
             expanded_views = crate::core::rql::type_names::one_word(&expanded_views).unwrap_or(expanded_views);
             expanded_views.as_str()
         }
@@ -9830,6 +9858,15 @@ where
         Some((code, message)) => (*code, message.as_str()),
         None => (sqlstate, message),
     };
+    if let Some(kept) = &mut state.cursor_failure {
+        if kept.is_none() {
+            *kept = cursors::may_wait(sqlstate, message);
+        }
+        if kept.is_some() {
+            state.statement_failed = true;
+            return Ok(());
+        }
+    }
     if let RowColumns::Written(read) = state.row_columns
         && refine_syntax_sqlstate(sqlstate, message) == "42703"
     {
@@ -10798,6 +10835,15 @@ where
             Err((code, message)) => return fail_statement(state, stream, code, &message).await,
         }
     };
+    // A client's own collations, by the engine's names (`rql::collations`).
+    let with_collations = match !state.system_catalog && crate::core::rql::collations::may_use_one(database, stmt) {
+        false => None,
+        true => match Box::pin(crate::core::rql::collations::rewrite(database, stmt, state.current_tx())).await {
+            Ok(text) => text,
+            Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+        },
+    };
+    let stmt = with_collations.as_deref().unwrap_or(stmt);
     // `CREATE ANALYTICS TABLE` is the CREATE TABLE it stands for from here
     // on (`rql::analytics`).
     let expanded;
@@ -11522,12 +11568,16 @@ where
         true => text_template(stmt),
         false => None,
     };
-    match template {
+    state.as_written = true;
+    let ran = match template {
         Some((template, literals)) => {
             Box::pin(execute_watched(database, state, stream, Watched::Text(template.into()), stmt, Some(literals), &[], false)).await
         }
         None => execute_recorded(database, state, stream, stmt, &[], false, None).await,
-    }
+    };
+    // A learned parse does not take it.
+    state.as_written = false;
+    ran
 }
 
 /// Whether a value's literal is a number with a fraction (`5.5`, `1.`): a
@@ -13222,6 +13272,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::sql_scan::constant_order_terms(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // `SELECT id, generate_series(1, n) FROM t` (`rql::select_sets`).
+    if let Some(text) = crate::core::rql::select_sets::rewrite(&stmt)? {
+        stmt = Cow::Owned(text);
+    }
     // `(information_schema._pg_expandarray(a)).n` (`sql_scan::expand_array_calls`).
     if let Some(text) = crate::core::sql_scan::expand_array_calls(&stmt) {
         stmt = Cow::Owned(text);
@@ -13699,6 +13753,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let resolved = std::mem::take(&mut state.names_resolved);
+    let as_written = std::mem::take(&mut state.as_written);
     // This statement's alone: one it runs reports its own errors.
     let row_columns = std::mem::replace(&mut state.row_columns, RowColumns::Final);
     let given = stmt;
@@ -13719,6 +13774,14 @@ where
         .or_else(|| catalogue_guard(state, stmt))
     {
         return fail_statement(state, stream, code, &message).await;
+    }
+    // `b = 1`, `max(b)` with a boolean `b` (`wire_types::refusal`).
+    if as_written && !new_text {
+        let temps = &state.temp_tables;
+        let real = |name: &str| temps.iter().find(|t| t.name == name).map(|t| t.real.clone());
+        if let Some((code, message)) = crate::core::rql::wire_types::refusal(database, stmt, &real) {
+            return fail_statement(state, stream, code, &message).await;
+        }
     }
     // The operator's deny-list and the features off for this database
     // (licensed hook; nothing is checked by default), before anything else
@@ -14473,6 +14536,9 @@ where
     if let Some(parsed) = crate::core::rql::domains::parse_domain_statement(stmt) {
         return Box::pin(type_statements::handle_domain_statement(database, state, stream, parsed)).await;
     }
+    if let Some(parsed) = crate::core::rql::collations::parse(stmt) {
+        return Box::pin(type_statements::handle_collation_statement(database, state, stream, parsed)).await;
+    }
     if let Some(parsed) = crate::core::rql::functions::parse_routine_statement(stmt) {
         return routine_statements::handle_routine_statement(database, state, stream, parsed).await;
     }
@@ -14563,6 +14629,23 @@ where
         }
         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     };
+    // A function of the database that returns a set, called in a select list,
+    // in the FROM list its rows are read from.
+    let set_calls;
+    let moved = if crate::core::rql::functions::has_functions(database) {
+        Box::pin(crate::core::rql::functions::set_calls(database, stmt, state.current_tx())).await
+    } else {
+        Ok(None)
+    };
+    let stmt = match moved {
+        Ok(None) => stmt,
+        Ok(Some(text)) => {
+            crate::core::rql::prepared::note_rewritten();
+            set_calls = text;
+            set_calls.as_str()
+        }
+        Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+    };
     // A PL/pgSQL function with more to its body than a RETURN, called with
     // constant arguments: run first, its value in the call's place.
     // Not one in a declaration, which every row evaluates again: run here,
@@ -14585,6 +14668,24 @@ where
             fail_statement(state, stream, &code, &message).await?;
             return Ok(());
         }
+    };
+    // One that gives rows for each row beside it: run for each, its rows kept
+    // while the statement runs.
+    let run_by_row;
+    let _kept_rows;
+    let stmt = if !declares && crate::core::rql::functions::may_call_for_rows(database, stmt) {
+        match Box::pin(trigger_exec::run_by_row(database, state, stmt)).await? {
+            Ok(None) => stmt,
+            Ok(Some((text, rows))) => {
+                crate::core::rql::prepared::note_rewritten();
+                run_by_row = text;
+                _kept_rows = rows;
+                run_by_row.as_str()
+            }
+            Err((code, message)) => return fail_statement(state, stream, &code, &message).await,
+        }
+    } else {
+        stmt
     };
     let prepared_sequences;
     // Checked as the session's role, unless it administers or this is the
@@ -17602,6 +17703,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if has("cannot subtract inet values")
         || has("cannot and inet values of different sizes")
         || has("cannot or inet values of different sizes")
+        || has("unrecognized parameter ")
     {
         return "22023";
     }
@@ -18210,6 +18312,8 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         // A value past a declared `character(n)` / `character varying(n)`
         // length (`type_modifier::TextTypmod::assign`).
         "22001"
+    } else if has("interval field value out of range") {
+        "22015"
     } else if has("date/time field value out of range") || has("timestamp out of range")
         || has("cannot subtract infinite dates")
         || has("interval out of range")
@@ -22748,20 +22852,20 @@ fn format_of(result_formats: &[i16], i: usize) -> i16 {
 
 /// The types the client was told for the rows about to be sent, where some
 /// column goes out in a binary form that is not the engine's own: an `oid` is
-/// four bytes and a `bigint` eight. As text they are the same.
+/// four bytes and a `bigint` eight. As text they are the same, but that an
+/// `oid` has no sign.
 ///
 /// By the `RowDescription` sent with the rows, or else by the `Describe` that
 /// this `Execute` follows.
 fn told_in_binary(result_formats: &[i16]) -> Option<crate::core::rql::wire_types::Told> {
-    if !result_formats.contains(&1) {
-        return None;
-    }
+    let binary = result_formats.contains(&1);
     let sent = DESCRIBED.try_with(|d| d.sent.lock().ok().and_then(|sent| sent.clone())).ok().flatten();
     let told = match sent {
         Some(told) => told,
         None => SHAPE_CHECK.try_with(|check| check.told.wire.clone()).ok().flatten(),
     }?;
-    told.iter().flatten().any(|(oid, _)| crate::core::rql::wire_types::differs_in_binary(*oid)).then_some(told)
+    use crate::core::rql::wire_types::{differs_in_binary, unsigned_text};
+    told.iter().flatten().any(|(oid, _)| unsigned_text(*oid) || (binary && differs_in_binary(*oid))).then_some(told)
 }
 
 /// Makes the cell of the column `i`, written at `at` of `frame`, one of the
@@ -22773,9 +22877,15 @@ fn write_as_told(
     told: &crate::core::rql::wire_types::Told,
     result_formats: &[i16],
 ) -> io::Result<()> {
-    let Some((oid, _)) = told.get(i).copied().flatten().filter(|_| format_of(result_formats, i) == 1) else {
+    let Some((oid, _)) = told.get(i).copied().flatten() else {
         return Ok(());
     };
+    if format_of(result_formats, i) != 1 {
+        if crate::core::rql::wire_types::unsigned_text(oid) {
+            crate::core::rql::wire_types::write_oid_text(frame, at);
+        }
+        return Ok(());
+    }
     if crate::core::rql::wire_types::write_as(oid, frame, at) {
         return Ok(());
     }
@@ -23217,7 +23327,10 @@ pub(crate) fn typed_array_binary(bytes: &[u8], code: u8) -> Vec<u8> {
             }
         }
     }
-    crate::core::value_codec::build_array_dims(element.pg_oid() as i32, &dims, binary.iter().map(|e| e.as_deref()))
+    crate::core::value_codec::with_array_lower(
+        crate::core::value_codec::build_array_dims(element.pg_oid() as i32, &dims, binary.iter().map(|e| e.as_deref())),
+        &crate::core::value_codec::array_lower(bytes),
+    )
 }
 
 /// A `numeric` element's cell at the places its text shows (`1.50` at two),
@@ -24782,6 +24895,27 @@ where
         Some((database, sql, tx)) => Box::pin(crate::core::rql::wire_types::told(database, sql, *tx, fields)).await,
         None => None,
     };
+    let casts = match &statement {
+        Some((database, sql, tx))
+            if fields.iter().any(|(name, _)| crate::core::rql::wire_types::named_by_the_engine(name.as_ref()))
+                && crate::core::rql::wire_types::may_name_a_cast(sql) =>
+        {
+            Box::pin(crate::core::rql::wire_types::cast_names(database, sql, *tx, fields)).await
+        }
+        _ => None,
+    };
+    // A column declared `oid` or `name` is held as another type too.
+    // (Not for a front end, as in `may_have_wire_types`.)
+    let own = PROXIED_SESSION.try_with(|_| ()).is_err();
+    let declared = |o: &Option<crate::core::rql::catalog_model::ColumnOrigin>| {
+        o.filter(|o| own && matches!(o.type_oid, 19 | 26)).map(|o| (o.type_oid, -1))
+    };
+    let told = match &origins {
+        Some(origins) if origins.iter().any(|o| declared(o).is_some()) => Some(
+            origins.iter().enumerate().map(|(i, o)| declared(o).or_else(|| told.as_ref().and_then(|t| t[i]).filter(|_| o.is_none()))).collect(),
+        ),
+        _ => told,
+    };
     let _ = DESCRIBED.try_with(|d| {
         if let Ok(mut sent) = d.sent.lock() {
             *sent = Some(told.clone());
@@ -24793,7 +24927,13 @@ where
         let name: &str = name.as_ref();
         // (A relation numbers its unnamed columns, `rql::item_names`.)
         let unnamed = name.strip_prefix("?column?").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
-        let shown = if unnamed { std::borrow::Cow::Borrowed("?column?") } else { crate::core::sql_scan::shown_spaces(name) };
+        let shown = match casts.as_ref().and_then(|c| c[i]) {
+            Some(cast) => std::borrow::Cow::Borrowed(cast),
+            None if unnamed => std::borrow::Cow::Borrowed("?column?"),
+            // A row's version is read as the column `xmin`.
+            None if name == crate::core::rql::row_version::COLUMN => std::borrow::Cow::Borrowed("xmin"),
+            None => crate::core::sql_scan::shown_spaces(name),
+        };
         payload.extend_from_slice(shown.as_bytes());
         payload.push(0);
 
@@ -24806,7 +24946,7 @@ where
             Some(o) if oid == 25 && matches!(o.type_oid, 1043) => (o.type_oid, o.typmod),
             _ => (oid as i32, db_type.pg_typmod()),
         };
-        let told = told.as_ref().and_then(|t| t[i]).filter(|_| origin.is_none());
+        let told = told.as_ref().and_then(|t| t[i]).filter(|_| declared(&origin).is_some() || origin.is_none());
         let (type_oid, typmod) = told.unwrap_or((type_oid, typmod));
         // An unsigned byte keeps its mark whatever the catalogue's column
         // says (`db_type::U8_TYPMOD`): a SQL Server client reads a tinyint.

@@ -1843,8 +1843,8 @@ pub fn coerce_scalar(s: &Scalar, from: Ty, to: Ty) -> Result<Scalar, String> {
         (Scalar::Dec(v), Ty::F64) => Scalar::F64(num_f64(num_of(*v, places(from)))),
         (Scalar::Dec(v), Ty::Int) => Scalar::Int(i64::try_from(div_round(*v, DEC_ONE)).map_err(|_| "22003: bigint out of range")?),
         (Scalar::F64(v), Ty::Int) => Scalar::Int(f64_int(*v)?),
-        (Scalar::Int(d), Ty::Ts) if from == Ty::Date => Scalar::Int((d + PG_EPOCH_DAYS) * DAY_US),
-        (Scalar::Int(t), Ty::Date) if from == Ty::Ts => Scalar::Int(t.div_euclid(DAY_US) - PG_EPOCH_DAYS),
+        (Scalar::Int(d), Ty::Ts) if from == Ty::Date => Scalar::Int(day_start(*d)),
+        (Scalar::Int(t), Ty::Date) if from == Ty::Ts => Scalar::Int(day_on(*t)),
         (s, Ty::Str) => Scalar::Str(scalar_text(s, from, from.db()).into_bytes()),
         _ => return Err(format!("{from:?} constant as {to:?}")),
     })
@@ -1869,6 +1869,14 @@ fn f64_int(v: f64) -> Result<i64, String> {
     if v >= -(2f64.powi(63)) && v < 2f64.powi(63) { Ok(v as i64) } else { Err("22003: bigint out of range".into()) }
 }
 
+/// A date as its text, from the days the engine counts.
+pub(super) fn day_text(day: i64) -> String {
+    match i32::try_from(day).ok().and_then(|day| crate::core::pg_types::format_date(&day.to_be_bytes())) {
+        Some(text) => text,
+        None => crate::core::value_codec::format_day(day + PG_EPOCH_DAYS),
+    }
+}
+
 /// A value's PostgreSQL text (`db` tells a timestamptz, shown with its
 /// `+00`, from a timestamp).
 fn scalar_text(s: &Scalar, ty: Ty, db: DbType) -> String {
@@ -1882,7 +1890,7 @@ fn scalar_text(s: &Scalar, ty: Ty, db: DbType) -> String {
         (Scalar::Int(v), Ty::Ts) => {
             if db == DbType::DATETIME { vc::show_timestamptz_us(*v) } else { vc::format_timestamp_us(*v) }
         }
-        (Scalar::Int(v), Ty::Date) => vc::format_day(*v + PG_EPOCH_DAYS),
+        (Scalar::Int(v), Ty::Date) => day_text(*v),
         (Scalar::Dec(v), _) => num_of(*v, places(ty)).to_text(),
         (Scalar::Num(v), _) => v.to_text(),
         (Scalar::F64(v), _) if db == DbType::F32 => vc::pg_float4_text(*v as f32),
@@ -2125,8 +2133,8 @@ pub fn compare(c: Cmp, l: BE, r: BE) -> Result<BE, String> {
     let (c, l, r) = if l.is_const() && !r.is_const() { (c.flip(), r, l) } else { (c, l, r) };
     if l.ty == Ty::Date && r.ty == Ty::Ts {
         if let K::Lit(Scalar::Int(t)) = r.k {
-            let day = t.div_euclid(DAY_US) - PG_EPOCH_DAYS;
-            let exact = t.rem_euclid(DAY_US) == 0;
+            let day = day_on(t);
+            let exact = crate::core::date_input::begins_a_day(t);
             let (c, bound) = match c {
                 Cmp::Lt | Cmp::Ge if !exact => (c, day + 1),
                 // Never equal, and unknown for a NULL date.
@@ -2648,12 +2656,14 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
         K::Shift { e: x, months, days, micros } => {
             let c = eval_col(x, b)?;
             let Data::I64(v) = &c.data else { return Err("shift of a non-date".into()) };
+            finite(v, e.ty)?;
             let out: Vec<i64> = v.iter().map(|t| shift_value(*t, e.ty, *months, *days, *micros)).collect();
             V::Col(Col { ty: e.ty, db: e.db.clone(), data: Data::I64(out), nulls: c.nulls.clone() })
         }
         K::Extract(f, x) => {
             let c = eval_col(x, b)?;
             let Data::I64(v) = &c.data else { return Err("EXTRACT of a non-date".into()) };
+            finite(v, c.ty)?;
             let is_ts = c.ty == Ty::Ts;
             // Seconds have their fraction: both count microseconds.
             let unit = if e.ty == Ty::Dec(6) { DEC_ONE / 1_000_000 } else { DEC_ONE };
@@ -2768,6 +2778,9 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
         K::Func(f @ (Func::ToWall(_) | Func::ToInstant(_) | Func::TruncOnWall(..)), args) => {
             let c = eval_col(&args[0], b)?.into_owned();
             let Data::I64(v) = &c.data else { return Err("the time zone of a non-timestamp".into()) };
+            if matches!(f, Func::TruncOnWall(..)) {
+                finite(v, Ty::Ts)?;
+            }
             let out: Vec<i64> = match *f {
                 Func::ToWall(zone) => v.iter().map(|t| zone.to_local(*t)).collect(),
                 Func::ToInstant(zone) => v.iter().map(|t| zone.to_utc(*t)).collect(),
@@ -2786,6 +2799,7 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
         K::Func(Func::Trunc(unit), args) => {
             let c = eval_col(&args[0], b)?.into_owned();
             let Data::I64(v) = &c.data else { return Err("DATE_TRUNC of a non-timestamp".into()) };
+            finite(v, Ty::Ts)?;
             let out: Vec<i64> = match unit {
                 Unit::Micros(u) => binned(v, *u, 0),
                 Unit::Bin { width, origin } => binned(v, *width, *origin),
@@ -3120,6 +3134,41 @@ fn date_bin(args: &[Expr], env: &mut dyn Env) -> Result<BE, String> {
     let x = cast(x, Ty::Ts)?;
     let db = x.db.clone();
     Ok(BE { k: K::Func(Func::Trunc(Unit::Bin { width, origin }), vec![x]), ty: Ty::Ts, db })
+}
+
+/// Why a statement that computes with an infinite date or timestamp is the
+/// row executor's: it has PostgreSQL's answers for one, and the arithmetic
+/// here would take the end of the range for a time.
+pub const INFINITE_TIME: &str = "an infinite date or timestamp";
+
+/// Refuses `v`, of type `ty`, when it holds an infinity.
+fn finite(v: &[i64], ty: Ty) -> Result<(), String> {
+    let (least, most) = match ty {
+        Ty::Date => (i64::from(i32::MIN), i64::from(i32::MAX)),
+        Ty::Ts => (i64::MIN, i64::MAX),
+        _ => return Ok(()),
+    };
+    // (Every value looked at, so that the loop is one of vector compares.)
+    let found = v.iter().fold(false, |found, t| found | (*t == least) | (*t == most));
+    if found { Err(INFINITE_TIME.into()) } else { Ok(()) }
+}
+
+/// The midnight that begins a day, both as the engine counts them; an
+/// infinity stays one.
+fn day_start(day: i64) -> i64 {
+    match i32::try_from(day) {
+        Ok(day) => crate::core::date_input::day_start_us(day),
+        Err(_) => (day + PG_EPOCH_DAYS).saturating_mul(DAY_US),
+    }
+}
+
+/// The day a timestamp is on; an infinity stays one.
+fn day_on(t: i64) -> i64 {
+    match t {
+        i64::MAX => i64::from(i32::MAX),
+        i64::MIN => i64::from(i32::MIN),
+        _ => t.div_euclid(DAY_US) - PG_EPOCH_DAYS,
+    }
 }
 
 fn truncate(t: i64, unit: Unit) -> i64 {
@@ -3626,6 +3675,20 @@ fn eval_arith<'a>(op: Arith, l: &BE, r: &BE, ty: Ty, b: &'a Batch) -> Result<V, 
     let n = b.rows;
     let lv = operand(l, b)?;
     let rv = operand(r, b)?;
+    // One time less another.
+    for (side, held) in [(l, &lv), (r, &rv)] {
+        if matches!(side.ty, Ty::Date | Ty::Ts) {
+            match held {
+                Opnd::Const(Scalar::Int(t), ..) => finite(&[*t], side.ty)?,
+                Opnd::Col(c) => {
+                    if let Data::I64(v) = &c.data {
+                        finite(v, side.ty)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     if let (Opnd::Const(x, _, _), Opnd::Const(y, _, _)) = (&lv, &rv) {
         return Ok(V::Const(arith_scalar(op, x, y, ty)?, ty, ty.db()));
     }
@@ -3832,8 +3895,8 @@ pub fn cast_col(c: Col, to: Ty) -> Result<Col, String> {
         (Data::F64(v), Ty::F64, Ty::Int) => {
             Data::I64(v.iter().enumerate().map(|(i, x)| if held(i) { f64_int(*x) } else { Ok(0) }).collect::<Result<_, _>>()?)
         }
-        (Data::I64(v), Ty::Date, Ty::Ts) => Data::I64(v.iter().map(|d| (d + PG_EPOCH_DAYS) * DAY_US).collect()),
-        (Data::I64(v), Ty::Ts, Ty::Date) => Data::I64(v.iter().map(|t| t.div_euclid(DAY_US) - PG_EPOCH_DAYS).collect()),
+        (Data::I64(v), Ty::Date, Ty::Ts) => Data::I64(v.iter().map(|d| day_start(*d)).collect()),
+        (Data::I64(v), Ty::Ts, Ty::Date) => Data::I64(v.iter().map(|t| day_on(*t)).collect()),
         // The same bytes, shown another way.
         (Data::Str(v), Ty::Raw(Raw::Cidr), Ty::Raw(Raw::Inet)) => Data::Str(v.clone()),
         // PostgreSQL's `byteain`: `\x` and hex pairs, or escapes.

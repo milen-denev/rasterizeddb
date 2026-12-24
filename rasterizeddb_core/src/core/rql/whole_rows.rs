@@ -123,7 +123,7 @@ const CLAUSES: &[&str] = &[
     "INTO",
 ];
 
-const NO_ALIAS: &[&str] = &[
+pub(super) const NO_ALIAS: &[&str] = &[
     "JOIN", "LEFT", "RIGHT", "FULL", "INNER", "OUTER", "CROSS", "NATURAL", "USING", "ON", "WHERE", "GROUP", "HAVING", "WINDOW",
     "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT", "RETURNING", "SET", "TABLESAMPLE", "WITH", "AS",
     "LATERAL",

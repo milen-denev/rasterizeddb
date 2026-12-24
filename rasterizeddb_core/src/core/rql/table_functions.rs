@@ -260,21 +260,20 @@ fn item_at(sql: &str, at: usize, limit: usize) -> Option<Item> {
                     Kind::Together(args.iter().map(|a| item_at(a, 0, a.len())).collect::<Option<Vec<_>>>()?)
                 }
                 // `generate_subscripts(a, dim [, reverse])`: the subscripts
-                // of that dimension, which for the one-based arrays this
-                // engine holds are 1 to its length; none for a NULL or an
-                // empty array. It was "relation 'generate_subscripts(…' does
-                // not exist".
+                // of that dimension; none for a NULL or an empty array. It
+                // was "relation 'generate_subscripts(…' does not exist".
                 None if name == "GENERATE_SUBSCRIPTS" => {
                     let (array, dimension) = match args.as_slice() {
                         [array, dimension] | [array, dimension, _] => (array, dimension),
                         _ => return None,
                     };
-                    let length = format!("coalesce(array_length({array}, {dimension}), 0)");
+                    let first = format!("coalesce(array_lower({array}, {dimension}), 1)");
+                    let last = format!("coalesce(array_upper({array}, {dimension}), 0)");
                     let reverse = args.get(2).is_some_and(|r| r.eq_ignore_ascii_case("true"));
                     Kind::GenerateSeries(if reverse {
-                        vec![length, "1".to_string(), "-1".to_string()]
+                        vec![last, first, "-1".to_string()]
                     } else {
-                        vec!["1".to_string(), length]
+                        vec![first, last]
                     })
                 }
                 None => Kind::GenerateSeries(args),
@@ -682,7 +681,7 @@ fn generate_series(args: &[String], alias: &str) -> Result<Computed, String> {
             match v {
                 Value::Data { bytes, db_type: DbType::DATE } => {
                     let days = i32::from_be_bytes(bytes.as_slice().try_into().map_err(|_| "a date could not be read")?);
-                    let us = (days as i64 + crate::core::pg_types::PG_EPOCH_DAYS as i64) * 86_400_000_000;
+                    let us = crate::core::date_input::day_start_us(days);
                     let us = zone.to_utc(us);
                     Ok(Value::Data { bytes: us.to_le_bytes().to_vec(), db_type: DbType::DATETIME })
                 }

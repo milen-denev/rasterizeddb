@@ -1,4 +1,5 @@
-//! `CREATE TABLE [IF NOT EXISTS] name [(column, …)] AS query [WITH [NO] DATA]`.
+//! `CREATE TABLE [IF NOT EXISTS] name [(column, …)] [USING method] [WITH (…)]
+//! [TABLESPACE t] AS query [WITH [NO] DATA]`.
 //!
 //! The query runs once, inside the statement's transaction, through the same
 //! materialisation a CTE body takes (`cte::create_table_as`): its rows are
@@ -24,6 +25,11 @@ pub(crate) struct CreateTableAs {
     /// The enum type or domain of each of the query's columns, and whether
     /// an array of it, as `output_types` writes them behind the names.
     pub types: Vec<Option<(String, bool)>>,
+    /// What stands between the names and `AS`, as written: how the table is
+    /// kept. It goes behind the columns of the `CREATE TABLE` made.
+    pub storage: String,
+    /// Where `storage` is, or would be.
+    pub storage_at: usize,
     pub query: String,
     /// Where `query` is in the statement, for a rewrite around it.
     pub query_span: std::ops::Range<usize>,
@@ -50,6 +56,27 @@ fn keyword(s: &[u8], at: usize, word: &str) -> Option<usize> {
     match s.get(end) {
         Some(b) if b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$' => None,
         _ => Some(end),
+    }
+}
+
+/// Past the storage clauses at `at`: `USING method`, `WITH (…)`, `WITHOUT
+/// OIDS`, `TABLESPACE name`. `None` for one that is not whole.
+fn past_storage(sql: &str, mut at: usize) -> Option<usize> {
+    let s = sql.as_bytes();
+    loop {
+        if let Some(end) = keyword(s, at, "USING").or_else(|| keyword(s, at, "TABLESPACE")) {
+            at = skip_ws(s, identifier(sql, skip_ws(s, end))?.0);
+        } else if let Some(end) = keyword(s, at, "WITHOUT") {
+            at = skip_ws(s, keyword(s, skip_ws(s, end), "OIDS")?);
+        } else if let Some(end) = keyword(s, at, "WITH") {
+            let open = skip_ws(s, end);
+            if s.get(open) != Some(&b'(') {
+                return None;
+            }
+            at = skip_ws(s, crate::core::sql_scan::matching_close(sql, open)? + 1);
+        } else {
+            return Some(at);
+        }
     }
 }
 
@@ -150,6 +177,9 @@ pub(crate) fn parse(sql: &str) -> Option<CreateTableAs> {
             }
         }
     }
+    let storage_at = sql[..at].trim_end().len();
+    at = past_storage(sql, at)?;
+    let storage = sql[storage_at..at].trim().to_string();
     let after_as = keyword(s, at, "AS")?;
     let after_as = after_as + (sql[after_as..].len() - sql[after_as..].trim_start().len());
     let mut query = sql[after_as..].trim();
@@ -168,7 +198,7 @@ pub(crate) fn parse(sql: &str) -> Option<CreateTableAs> {
         return None;
     }
     let query_span = after_as..after_as + query.len();
-    Some(CreateTableAs { name, if_not_exists, columns, types, query: query.to_string(), query_span, with_data })
+    Some(CreateTableAs { name, if_not_exists, columns, types, storage, storage_at, query: query.to_string(), query_span, with_data })
 }
 
 /// `text` without the trailing whitespace-separated `words`, matched
@@ -277,6 +307,14 @@ mod tests {
         assert_eq!(c.name, "\"Odd\"\"Name\"");
         assert_eq!(c.query, "WITH w AS (SELECT 1) SELECT * FROM w");
         assert!(c.with_data);
+        let sql = "CREATE TABLE t (z) USING \"columnar\" WITH (a = ')', b) TABLESPACE x AS (SELECT 1) WITH NO DATA";
+        let c = p(sql).unwrap();
+        assert_eq!((c.storage.as_str(), c.query.as_str(), c.with_data), ("USING \"columnar\" WITH (a = ')', b) TABLESPACE x", "(SELECT 1)", false));
+        assert_eq!(&sql[..c.storage_at], "CREATE TABLE t (z)");
+        let c = p("CREATE TABLE t WITHOUT OIDS AS SELECT 1").unwrap();
+        assert_eq!((c.name.as_str(), c.storage.as_str()), ("t", "WITHOUT OIDS"));
+        assert!(p("CREATE TABLE t WITH (a = 1) (a INT)").is_none());
+        assert!(p("CREATE TABLE t (a INT) USING heap").is_none());
         // A literal or alias that merely contains the words is the query's.
         let c = p("CREATE TABLE t AS SELECT 'WITH NO DATA'").unwrap();
         assert_eq!(c.query, "SELECT 'WITH NO DATA'");

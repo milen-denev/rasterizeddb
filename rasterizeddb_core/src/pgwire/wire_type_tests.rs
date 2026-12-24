@@ -219,6 +219,8 @@ async fn a_binary_value_is_of_the_type_described() {
         ("SELECT oid, typname, typtype FROM pg_type WHERE typname = 'int4'", "00000017 696e7434 62"),
         ("SELECT array_agg(oid ORDER BY oid) AS os, array_agg(typname ORDER BY oid) AS ns, array_agg(typtype ORDER BY oid) AS ts FROM pg_type WHERE oid IN (20, 23)", "00000001000000000000001a000000020000000100000004000000140000000400000017 000000010000000000000013000000020000000100000004696e743800000004696e7434 000000010000000000000012000000020000000100000001620000000162"),
         ("SELECT 23::oid AS a, ARRAY[23::oid, NULL] AS b, 'x'::name AS c, NULL::oid AS d, 'a'::varchar(3) AS e", "00000017 00000001000000010000001a00000002000000010000000400000017ffffffff 78 NULL 61"),
+        // An infinity is the end of its type's range.
+        ("SELECT 'infinity'::date AS a, '-infinity'::timestamp AS b, 'infinity'::timestamptz AS c", "7fffffff 8000000000000000 7fffffffffffffff"),
         ("SELECT v, n, ARRAY[v] AS l FROM (SELECT * FROM wt) q", "61 000200000000000300011388 00000001000000000000041300000001000000010000000161"),
     ] {
         for what in [b'S', b'P'] {
@@ -232,4 +234,50 @@ async fn a_binary_value_is_of_the_type_described() {
     // As text they are written as before.
     let (described, got) = simple(&db, &mut s, "SELECT 23::oid AS a, 'r'::\"char\" AS b, 'x'::name AS c").await;
     assert_eq!((described.as_str(), got.as_str()), ("a 26, b 18, c 19", "3233 72 78"));
+}
+
+/// A cast names what has no name of its own after its type, which is not the
+/// one the engine holds it as.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cast_to_a_type_of_the_catalogues_names_its_column() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE ot (id int, o oid, n name, ts timestamp(0))").await;
+    ok(&db, &mut s, "INSERT INTO ot VALUES (5, 23, 'x', '2020-01-01')").await;
+    let mut wrong = Vec::new();
+    for (sql, expected) in [
+        ("SELECT 5::oid, 'x'::name, 'r'::\"char\", CAST(5 AS oid), (5 + 1)::oid, 5::oid::text, 5::text::oid", "oid 26, name 19, char 18, oid 26, oid 26, text 25, oid 26"),
+        ("SELECT pg_typeof(1), 'int4'::regtype, pg_typeof(id) AS t FROM ot", "pg_typeof 2206, regtype 2206, t 2206"),
+        ("SELECT id::oid, max(id)::oid, 5::oid AS x, CASE WHEN true THEN 1 END::oid FROM ot GROUP BY id", "id 26, max 26, x 26, oid 26"),
+        ("SELECT now()::timestamp(0), '10:00'::time(3), now()::timestamp(2) with time zone AS z, '1'::numeric(5,1), 'a'::varchar(3)", "now 1114:0, time 1083:3, z 1184:2, numeric 1700:327685, varchar 1043:7"),
+        ("SELECT o, n, ts FROM ot", "o 26, n 19, ts 1114:0"),
+        ("SELECT q.o, q.n, max(q.o), q.ts FROM (SELECT o, n, ts FROM ot) q GROUP BY 1, 2, 4", "o 26, n 19, max 26, ts 1114:0"),
+    ] {
+        for got in [simple(&db, &mut s, sql).await.0, binary(&db, &mut s, sql, b'S').await.0] {
+            if got != expected {
+                wrong.push(format!("{sql}\n  expected {expected}\n  got      {got}"));
+            }
+        }
+    }
+    for (sql, expected) in [
+        ("SELECT o, n FROM ot", "00000017 78"),
+        ("SELECT q.o FROM (SELECT o FROM ot) q", "00000017"),
+        ("SELECT pg_typeof(id), 'text'::regtype FROM ot", "00000017 00000019"),
+    ] {
+        for what in [b'S', b'P'] {
+            let (described, got) = binary(&db, &mut s, sql, what).await;
+            if got != expected {
+                wrong.push(format!("[{}] {sql} ({described})\n  expected {expected}\n  got      {got}", what as char));
+            }
+        }
+    }
+    let (_, got) = simple(&db, &mut s, "SELECT (id - 7)::oid FROM ot").await;
+    if got != "34323934393637323934" {
+        wrong.push(got);
+    }
+    let (described, _) = simple(&db, &mut s, "SELECT xmin FROM ot").await;
+    if described != "xmin 20" {
+        wrong.push(described);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

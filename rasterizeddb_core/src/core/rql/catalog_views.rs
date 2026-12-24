@@ -1701,6 +1701,11 @@ fn column_info(field: &crate::core::row::schema::SchemaField, schema: &crate::co
     if crate::core::rql::json_map::shadow_for(&field.name, &schema.json_columns).is_some() {
         return info("jsonb", "jsonb");
     }
+    match crate::core::rql::type_modifier::catalogue_type_of(field) {
+        Some(26) => return info("oid", "oid"),
+        Some(_) => return info("name", "name"),
+        None => {}
+    }
     let bits = match typmod {
         Some(TextTypmod::Bits(n)) => Some(n),
         _ => None,

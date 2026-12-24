@@ -148,6 +148,50 @@ async fn r2r3_column_privileges_allow_only_the_granted_columns() {
     assert_eq!(ok(&db, &mut s, "SELECT count(*) FROM ct").await, 1);
 }
 
+/// A view's columns are granted as a table's are, and a column's grant is
+/// what `has_column_privilege` tells.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_views_columns_are_granted_one_by_one() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["vr"]).await;
+    ok(&db, &mut s, "CREATE TABLE gt (a INT PRIMARY KEY, \"B\" INT, c TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO gt VALUES (1, 2, 'x')").await;
+    ok(&db, &mut s, "CREATE VIEW gv AS SELECT a, \"B\", c AS \"my c\" FROM gt").await;
+    for missing in ["nope", "c", "\"A\""] {
+        let e = refused(&db, &mut s, &format!("GRANT SELECT ({missing}) ON gv TO vr")).await;
+        assert!(e.contains(&format!("column \"{}\" of relation \"gv\" does not exist", missing.trim_matches('"'))), "{e}");
+    }
+    ok(&db, &mut s, "GRANT SELECT (\"a\") ON gv TO vr").await;
+    ok(&db, &mut s, "GRANT SELECT (\"B\") ON gt TO vr").await;
+    for (asked, want) in [
+        ("has_column_privilege('vr', 'gv', 'a', 'select')", "t"),
+        ("has_column_privilege('vr', 'gv', 'B', 'select')", "f"),
+        ("has_column_privilege('vr', 'gv', 'a', 'update')", "f"),
+        ("has_table_privilege('vr', 'gv', 'select')", "f"),
+        ("has_column_privilege('vr', 'gt', 'B', 'select')", "t"),
+        ("has_column_privilege('vr', 'gt', 'a', 'select')", "f"),
+    ] {
+        assert_eq!(first_cell(&db, &mut s, &format!("SELECT {asked}")).await.as_deref(), Some(want), "{asked}");
+    }
+    act_as(&mut s, Some("vr"));
+    assert_eq!(ok(&db, &mut s, "SELECT a FROM gv WHERE a = 1").await, 1);
+    assert_eq!(ok(&db, &mut s, "SELECT count(*) FROM gv").await, 1);
+    for sql in ["SELECT * FROM gv", "SELECT gv FROM gv", "SELECT a FROM gv WHERE \"B\" = 2", "SELECT \"my c\" FROM gv", "DELETE FROM gv"] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("permission denied for view gv"), "{sql}: {e}");
+    }
+    act_as(&mut s, None);
+    ok(&db, &mut s, "GRANT SELECT (\"B\", \"my c\") ON gv TO vr").await;
+    act_as(&mut s, Some("vr"));
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM gv").await, 1);
+    act_as(&mut s, None);
+    ok(&db, &mut s, "REVOKE SELECT (\"a\") ON gv FROM vr").await;
+    act_as(&mut s, Some("vr"));
+    assert_eq!(ok(&db, &mut s, "SELECT \"B\" FROM gv").await, 1);
+    refused(&db, &mut s, "SELECT a FROM gv").await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r2r3_sequence_calls_need_their_privileges() {
     let db = db().await;

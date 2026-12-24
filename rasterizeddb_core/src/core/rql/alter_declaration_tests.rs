@@ -264,6 +264,7 @@ async fn leftover_constraints_naming_a_free_name_are_retired_when_it_is_taken() 
                 name: format!("{table}_g_check"),
                 expression: "g > 0".into(),
                 written: None,
+                not_valid: false,
                 is_deleted: false,
             },
         )

@@ -1545,7 +1545,7 @@ fn push_text_param_literal(out: &mut String, oid: i32, text: &str) {
         // column dropped the `+02` of a `timestamptz` value (PostgreSQL
         // converts it, 08:00 for 10:00+02), and a `timestamptz` column
         // applied the zone of a `timestamp` value (PostgreSQL drops it).
-        // Text that is not a timestamp (`infinity`) is left to the reader.
+        // Text that is not a timestamp is left to the reader.
         OID_TIMESTAMPTZ | OID_TIMESTAMP => {
             let us = if oid == OID_TIMESTAMPTZ {
                 crate::core::value_codec::parse_timestamp_us(text)
@@ -1616,20 +1616,16 @@ fn binary_param_literal(oid: i32, raw: &[u8]) -> Result<String, String> {
         }
         // As a text one: with its offset, or a `timestamp`'s bare.
         OID_TIMESTAMP | OID_TIMESTAMPTZ => {
-            // Checked: a value near the type's end (PostgreSQL's infinity)
-            // would wrap to an unrelated instant and be stored as it.
-            let us = be_i64(raw)?.checked_add(PG_EPOCH_OFFSET_US).ok_or("timestamp out of range")?;
+            // Checked: a value near the type's end would wrap to an unrelated
+            // instant and be stored as it.
+            let us = crate::core::value_codec::timestamp_of_wire(be_i64(raw)?).ok_or("timestamp out of range")?;
             // (A bare one under UTC, where both readings are the same.)
             let zoned = oid == OID_TIMESTAMPTZ && !crate::core::session_zone::current().is_utc();
             Ok(quote_literal(&if zoned { crate::core::value_codec::show_timestamptz_us(us) } else { format_timestamp_us(us) }))
         }
         OID_DATE => {
             // Days since 2000-01-01.
-            let days = be_i32(raw)? as i64;
-            let us = days
-                .checked_mul(86_400_000_000)
-                .and_then(|us| us.checked_add(PG_EPOCH_OFFSET_US))
-                .ok_or("date out of range")?;
+            let us = crate::core::date_input::day_start_us(be_i32(raw)?);
             Ok(quote_literal(&format_timestamp_us(us)))
         }
         OID_TIME => {
@@ -1865,11 +1861,8 @@ fn binary_array_literal(element_oid: i32, raw: &[u8]) -> Result<String, String> 
     if dimensions == 0 {
         return Ok("'{}'".to_string());
     }
-    if dimensions != 1 {
-        return Err(format!(
-            "binary array parameter has {} dimensions; this engine stores one",
-            dimensions
-        ));
+    if !(1..=6).contains(&dimensions) {
+        return Err(format!("binary array parameter has {dimensions} dimensions; an array has at most six"));
     }
 
     // The header's element OID is authoritative; the array OID only told us
@@ -1878,19 +1871,33 @@ fn binary_array_literal(element_oid: i32, raw: &[u8]) -> Result<String, String> 
     let element_oid = if stated != 0 { stated } else { element_oid };
 
     let mut at = 12;
-    if raw.len() < at + 8 {
-        return Err("binary array parameter is missing its dimension".to_string());
+    // Each dimension's length, and where it starts.
+    let mut lengths: Vec<usize> = Vec::with_capacity(dimensions as usize);
+    let mut bounds = String::new();
+    let mut from_one = true;
+    for _ in 0..dimensions {
+        if raw.len() < at + 8 {
+            return Err("binary array parameter is missing its dimension".to_string());
+        }
+        let length = i32::from_be_bytes(raw[at..at + 4].try_into().expect("4 bytes")).max(0);
+        let lower = i32::from_be_bytes(raw[at + 4..at + 8].try_into().expect("4 bytes"));
+        at += 8;
+        lengths.push(length as usize);
+        bounds.push_str(&format!("[{lower}:{}]", i64::from(lower) + i64::from(length) - 1));
+        from_one &= lower == 1;
     }
-    let count = i32::from_be_bytes(raw[at..at + 4].try_into().expect("4 bytes"));
-    at += 8; // length and lower bound
+    let count = lengths.iter().try_fold(1usize, |all, n| all.checked_mul(*n)).unwrap_or(usize::MAX);
+    if count == 0 {
+        return Ok("'{}'".to_string());
+    }
 
     // Every element takes at least its 4-byte length, so the bytes left bound
     // the count: a claimed 2^31 elements must not size the reservation.
-    if count.max(0) as usize > (raw.len() - at) / 4 {
+    if count > (raw.len() - at) / 4 {
         return Err("binary array parameter ends inside an element".to_string());
     }
-    let mut parts: Vec<String> = Vec::with_capacity(count.max(0) as usize);
-    for _ in 0..count.max(0) {
+    let mut parts: Vec<String> = Vec::with_capacity(count);
+    for _ in 0..count {
         if raw.len() < at + 4 {
             return Err("binary array parameter ends inside an element".to_string());
         }
@@ -1930,7 +1937,12 @@ fn binary_array_literal(element_oid: i32, raw: &[u8]) -> Result<String, String> 
         parts.push(quoted);
     }
 
-    Ok(quote_literal(&format!("{{{}}}", parts.join(","))))
+    // Each dimension's elements in braces, the innermost first.
+    for length in lengths[1..].iter().rev() {
+        parts = parts.chunks(*length).map(|row| format!("{{{}}}", row.join(","))).collect();
+    }
+    let shown = if from_one { String::new() } else { format!("{bounds}=") };
+    Ok(quote_literal(&format!("{shown}{{{}}}", parts.join(","))))
 }
 
 /// Strips one layer of SQL quoting, collapsing doubled quotes.

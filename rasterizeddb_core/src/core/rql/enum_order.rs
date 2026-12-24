@@ -70,6 +70,8 @@ struct Rel {
     name: Option<String>,
     /// `None` when its columns are not known.
     columns: Option<Columns>,
+    /// The table or view it is, whose row has a type of its own.
+    table: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -97,6 +99,8 @@ struct Output {
     window: bool,
     /// The value is folded to a position (`max(m)`).
     fold: bool,
+    /// Its name is a cast's type ([`Prim::cast`]).
+    cast: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -141,6 +145,9 @@ struct Prim {
     /// Written as another call, which does not give its name.
     renamed: bool,
     name: Option<String>,
+    /// The type of the catalogues it is cast to, whose name it has where
+    /// what is cast has none (`1::oid`).
+    cast: Option<&'static str>,
     window: bool,
     /// `any`, `all` or `some` over a query: that query's only output.
     quantified: Option<Output>,
@@ -164,6 +171,7 @@ impl Prim {
             foreign: false,
             renamed: false,
             name: None,
+            cast: None,
             window: false,
             quantified: None,
             array: None,
@@ -203,6 +211,9 @@ struct Pass<'a> {
     domains: bool,
     /// The types are PostgreSQL's own ([`wire_columns`]), with `domains`.
     wire: bool,
+    /// Every expression is read, and one PostgreSQL has no operator or
+    /// aggregate for is refused ([`refusal`]), with `wire`.
+    checks: bool,
     /// Where the argument of each `pg_typeof` ends, with its type.
     calls: Vec<(usize, usize)>,
     /// The table that the statement makes of a query.
@@ -263,14 +274,30 @@ pub(crate) fn types_in(sql: &str, defs: &[EnumType], table: &dyn Fn(&str) -> Opt
 }
 
 /// The columns the query `sql` puts out, each of the type `wire_types` finds
-/// for it, and whether a `*` is among its items. `None` when not all are known.
-pub(crate) fn wire_columns(sql: &str, table: &dyn Fn(&str) -> Option<Columns>) -> Option<(Columns, bool)> {
+/// for it, whether a `*` is among its items, and the names casts give. `None`
+/// when not all are known.
+pub(crate) fn wire_columns(sql: &str, table: &dyn Fn(&str) -> Option<Columns>) -> Option<(Columns, bool, Vec<Option<&'static str>>)> {
     let mut pass = Pass::new(sql, &[], table)?;
     pass.domains = true;
     pass.wire = true;
     let (lo, hi) = pass.body()?;
     let outputs = pass.statement(lo, hi, &Scope { rels: &[], outer: None, ctes: &[] }).ok()?;
-    Some((outputs.columns()?, outputs.starred))
+    let casts = outputs.list.iter().map(|o| o.cast).collect();
+    Some((outputs.columns()?, outputs.starred, casts))
+}
+
+/// What PostgreSQL refuses `sql` for: an operator or an aggregate it has not
+/// for the types of the operands (`wire_types::no_operator`).
+pub(crate) fn refusal_of(sql: &str, table: &dyn Fn(&str) -> Option<Columns>) -> Option<Refusal> {
+    let mut pass = Pass::new(sql, &[], table)?;
+    pass.domains = true;
+    pass.wire = true;
+    pass.checks = true;
+    let (lo, hi) = pass.body()?;
+    match pass.statement(lo, hi, &Scope { rels: &[], outer: None, ctes: &[] }) {
+        Err(Stop::Refused(refusal)) => Some(refusal),
+        _ => None,
+    }
 }
 
 /// `sql[range]` with `edits` made. At one place, what closes comes before
@@ -344,7 +371,7 @@ impl<'a> Pass<'a> {
                 _ => {}
             }
         }
-        open.is_empty().then_some(Pass { sql, toks, spans, close, defs, table, edits: Vec::new(), depth: 0, domains: false, wire: false, calls: Vec::new(), table_as: None })
+        open.is_empty().then_some(Pass { sql, toks, spans, close, defs, table, edits: Vec::new(), depth: 0, domains: false, wire: false, checks: false, calls: Vec::new(), table_as: None })
     }
 
     // --- tokens ---------------------------------------------------------
@@ -679,6 +706,13 @@ impl<'a> Pass<'a> {
                     }
                 }
             }
+            if self.checks
+                && end < tail
+                && !self.is(end + 1, "all")
+                && let Some(first) = &outputs
+            {
+                first.list.iter().try_for_each(|o| refused(wire_types::not_told_apart(o.ty)))?;
+            }
             from = end + 1;
             while self.is(from, "all") || self.is(from, "distinct") {
                 from += 1;
@@ -721,7 +755,7 @@ impl<'a> Pass<'a> {
                     self.finish(items);
                     if first {
                         let name = Some(format!("column{}", n + 1));
-                        outputs.list.push(Output { name, ty, source: Source::Unknown, window: false, fold: false });
+                        outputs.list.push(Output { name, ty, source: Source::Unknown, window: false, fold: false, cast: None });
                     } else if let Some(output) = outputs.list.get_mut(n) {
                         output.ty = self.either(output.ty, ty);
                     }
@@ -777,7 +811,25 @@ impl<'a> Pass<'a> {
                 i = self.after(i);
             }
         }
-        outputs.grouped = self.find(rest, tail, "group", Some("by")).is_some();
+        let group = self.find(rest, tail, "group", Some("by"));
+        outputs.grouped = group.is_some();
+        if self.checks {
+            if let Some(group) = group {
+                let end = self.first_of(group + 2, tail, &[("having", None), ("window", None)]);
+                for (a, b) in self.commas(group + 2, end) {
+                    if a >= b {
+                        return Err(Stop::Unread);
+                    }
+                    // A name is a column's before it is an item's.
+                    let named = self.output_named(a, b, &outputs).and_then(|k| outputs.list[k].ty);
+                    let ty = if self.toks[a] == Tok::Other { named } else { self.value_type(a, b, &scope)?.or(named) };
+                    refused(wire_types::not_told_apart(ty))?;
+                }
+            }
+            if distinct {
+                outputs.list.iter().try_for_each(|o| refused(wire_types::not_told_apart(o.ty)))?;
+            }
+        }
         self.tail(lo, tail, hi, &outputs, distinct, distinct_on.is_some(), &scope)?;
         outputs.distinct = distinct;
         Ok(outputs)
@@ -788,6 +840,9 @@ impl<'a> Pass<'a> {
     /// operation).
     #[allow(clippy::too_many_arguments)]
     fn tail(&mut self, lo: usize, tail: usize, hi: usize, outputs: &Outputs, whole: bool, distinct_on: bool, scope: &Scope<'_>) -> Read<()> {
+        if self.checks && tail < hi {
+            return self.check_tail(tail, hi, outputs, scope);
+        }
         if tail >= hi || self.wire {
             return Ok(());
         }
@@ -798,6 +853,34 @@ impl<'a> Pass<'a> {
             self.order_by(lo, tail, end, hi, outputs, whole, distinct_on || locks, scope)?;
         }
         self.expressions(end, hi, scope)
+    }
+
+    /// The `ORDER BY` at `tail` and what follows it, read for [`refusal_of`].
+    fn check_tail(&mut self, tail: usize, hi: usize, outputs: &Outputs, scope: &Scope<'_>) -> Read<()> {
+        let mut end = tail;
+        if self.is(tail, "order") {
+            end = self.order_end(tail, hi);
+            for (a, b) in self.commas(tail + 2, end) {
+                let stop = self.sort_tail(a, b);
+                if a >= stop {
+                    return Err(Stop::Unread);
+                }
+                let ty = match self.output_named(a, stop, outputs) {
+                    Some(k) => outputs.list[k].ty,
+                    None => self.value_type(a, stop, scope)?,
+                };
+                refused(wire_types::not_sorted(ty))?;
+            }
+        }
+        self.expressions(end, hi, scope)
+    }
+
+    /// The type of the expression `lo..hi`, which is read.
+    fn value_type(&mut self, lo: usize, hi: usize, scope: &Scope<'_>) -> Read<Option<usize>> {
+        let items = self.items(lo, hi, scope)?;
+        let ty = single(&items).and_then(|p| p.ty);
+        self.finish(items);
+        Ok(ty)
     }
 
     /// Where the `ORDER BY` at `order` ends.
@@ -1019,6 +1102,14 @@ impl<'a> Pass<'a> {
     /// The items of an `ORDER BY` in a window or an aggregate.
     fn sort_items(&mut self, lo: usize, hi: usize, scope: &Scope<'_>) -> Read<Vec<Option<usize>>> {
         let mut types = Vec::new();
+        if self.checks {
+            for (a, b) in self.commas(lo, hi) {
+                let stop = self.sort_tail(a, b);
+                if a < stop {
+                    refused(wire_types::not_sorted(self.value_type(a, stop, scope)?))?;
+                }
+            }
+        }
         if self.wire {
             return Ok(types);
         }
@@ -1097,12 +1188,12 @@ impl<'a> Pass<'a> {
                             continue;
                         };
                         i = next;
-                        rels.push(Rel { name: Some(name), columns: rename(outputs_of(&inner).columns(), &renamed) });
+                        rels.push(Rel { name: Some(name), columns: rename(outputs_of(&inner).columns(), &renamed), table: None });
                         continue;
                     };
                     let (name, renamed, next) = self.alias(i, hi).map_or((None, Vec::new(), i), |(n, r, at)| (Some(n), r, at));
                     i = next;
-                    rels.push(Rel { name, columns: rename(columns, &renamed) });
+                    rels.push(Rel { name, columns: rename(columns, &renamed), table: None });
                     continue;
                 }
                 let (mut rel, next) = self.relation(i, outer);
@@ -1190,7 +1281,7 @@ impl<'a> Pass<'a> {
         if self.is(i, "only") && matches!(self.toks.get(i + 1), Some(Tok::Word { .. })) {
             i += 1;
         }
-        let Some(mut name) = self.ident(i) else { return (Rel { name: None, columns: None }, start) };
+        let Some(mut name) = self.ident(i) else { return (Rel { name: None, columns: None, table: None }, start) };
         i += 1;
         let mut qualified = false;
         let mut in_schema = String::new();
@@ -1207,7 +1298,8 @@ impl<'a> Pass<'a> {
             None if self.wire && in_schema == "information_schema" => (self.table)(&format!("{in_schema}.{name}")),
             None => (self.table)(&name),
         };
-        (Rel { name: Some(name), columns }, i)
+        let table = (self.wire && cte.is_none() && columns.is_some() && in_schema != "information_schema").then(|| name.clone());
+        (Rel { name: Some(name), columns, table }, i)
     }
 
     /// `[AS] name [(a, b)]` at `i`: the name, its columns' names, what
@@ -1263,7 +1355,8 @@ impl<'a> Pass<'a> {
         let (target, _) = self.target(lo + 1, set, scope)?;
         let returning = self.find(set, hi, "returning", None).unwrap_or(hi);
         let rest = self.first_of(set, returning, &[("from", None), ("where", None)]);
-        self.write(target, set + 1, rest, "from", returning, hi, scope)
+        // (With its `SET`, which says that a `=` there compares nothing.)
+        self.write(target, if self.checks { set } else { set + 1 }, rest, "from", returning, hi, scope)
     }
 
     fn delete(&mut self, lo: usize, hi: usize, scope: &Scope<'_>) -> Read<Outputs> {
@@ -1315,7 +1408,7 @@ impl<'a> Pass<'a> {
         if i < conflict {
             self.statement(i, conflict, scope)?;
         }
-        let excluded = Rel { name: Some("excluded".to_string()), columns: target.columns.clone() };
+        let excluded = Rel { name: Some("excluded".to_string()), columns: target.columns.clone(), table: None };
         let rels = [target, excluded];
         self.expressions(conflict, returning, &Scope { rels: &rels, outer: Some(scope), ctes: scope.ctes })?;
         self.returning(returning, hi, &Scope { rels: &rels[..1], outer: Some(scope), ctes: scope.ctes })
@@ -1372,7 +1465,8 @@ impl<'a> Pass<'a> {
                 // The label is read out of an array now, and named by that.
                 self.edits.push(Edit::After(p.span.end, format!(" AS {}", quote_ident(name).trim_matches('"'))));
             }
-            outputs.list.push(Output { name: alias.or(name), ty, source: Source::Expr(a, end), window, fold });
+            let cast = one.as_ref().filter(|_| alias.is_none()).and_then(|p| p.cast);
+            outputs.list.push(Output { name: alias.or(name), ty, source: Source::Expr(a, end), window, fold, cast });
         }
         Ok(outputs)
     }
@@ -1411,7 +1505,7 @@ impl<'a> Pass<'a> {
 
     /// Reads the expressions `lo..hi`, whatever separates them.
     fn expressions(&mut self, lo: usize, hi: usize, scope: &Scope<'_>) -> Read<()> {
-        if lo < hi && !self.wire {
+        if lo < hi && (!self.wire || self.checks) {
             let items = self.items(lo, hi, scope)?;
             self.finish(items);
         }
@@ -1467,6 +1561,10 @@ impl<'a> Pass<'a> {
                 && matches!(sign.as_str(), "-" | "+")
                 && !matches!(before.last(), Some(Item::Prim(_)))
             {
+                // `-1::oid` is `-(1::oid)`, and an `oid` has no sign.
+                if self.checks && prim.ty.is_some_and(wire_types::is_oid) {
+                    return Err(Stop::Refused(("42883", format!("operator does not exist: {sign} oid"))));
+                }
                 prim.ty = wire_types::signed(prim.ty);
                 out.pop();
             }
@@ -1511,12 +1609,14 @@ impl<'a> Pass<'a> {
                     if let [only] = outputs.list.as_slice() {
                         prim.ty = only.ty.map(wire_types::settled);
                         prim.name = only.name.clone();
+                        prim.cast = only.cast;
                     }
                 } else {
                     let items = self.items(i + 1, c, scope)?;
                     if let Some(inner) = single(&items) {
                         prim.ty = inner.ty;
                         prim.name = inner.name.clone();
+                        prim.cast = inner.cast;
                         prim.window = inner.window;
                         prim.kind = inner.kind.clone();
                         prim.foreign = inner.foreign;
@@ -1555,6 +1655,11 @@ impl<'a> Pass<'a> {
                     "null" => {
                         prim.kind = Kind::Null;
                         prim.ty = self.wire.then_some(wire_types::UNKNOWN);
+                        return Ok((prim, i + 1));
+                    }
+                    "true" | "false" if self.wire && !self.punct(i + 1, '.') => {
+                        prim.ty = Some(wire_types::TRUTH);
+                        prim.name = Some("bool".to_string());
                         return Ok((prim, i + 1));
                     }
                     "case" => return self.case(i, hi, scope),
@@ -1600,6 +1705,9 @@ impl<'a> Pass<'a> {
                 prim.ty = resolve(scope, parts.last().map(String::as_str), &column);
                 if self.wire && prim.ty.is_none() {
                     prim.ty = wire_types::of_word(&column, !quoted && parts.is_empty());
+                    if prim.ty.is_none() && parts.is_empty() {
+                        prim.ty = row_of(scope, &column).and_then(wire_types::of_row);
+                    }
                 }
                 prim.name = Some(column);
                 Ok((prim, j))
@@ -1639,6 +1747,9 @@ impl<'a> Pass<'a> {
                     && b == "then"
                 {
                     self.is_label(p, ty)?;
+                    if self.checks {
+                        refused(wire_types::no_operator(operand.ty, "=", p.ty))?;
+                    }
                 }
             }
         }
@@ -1694,6 +1805,8 @@ impl<'a> Pass<'a> {
         if let Some(inner) = single(&items) {
             prim.kind = cast_kind(&inner.kind, ty);
             prim.name = inner.name.clone();
+            prim.cast = self.cast_name(inner, ty);
+            self.is_an_oid(inner, ty)?;
             if ty.is_some_and(is_array) {
                 prim.elements = inner.elements.clone();
                 prim.elements_end = 0;
@@ -1703,6 +1816,26 @@ impl<'a> Pass<'a> {
         prim.ty = ty;
         self.finish(items);
         Ok((prim, c + 1))
+    }
+
+    /// The name a cast of `prim` to `ty` gives, when that is a type of the
+    /// catalogues: only what has no name of its own takes one of a cast.
+    fn cast_name(&self, prim: &Prim, ty: Option<usize>) -> Option<&'static str> {
+        let unnamed = prim.name.as_deref().is_none_or(|name| name == "case");
+        ty.filter(|_| self.wire && unnamed).and_then(wire_types::cast_name)
+    }
+
+    /// Refuses a constant cast to `oid`, the type `ty`, that is none.
+    fn is_an_oid(&self, prim: &Prim, ty: Option<usize>) -> Read<()> {
+        if !self.checks || !ty.is_some_and(wire_types::is_oid) {
+            return Ok(());
+        }
+        let refusal = match &prim.kind {
+            Kind::Literal(text) if prim.ty == Some(wire_types::UNKNOWN) => wire_types::no_oid(text, true),
+            Kind::Other if prim.ty.is_some() => wire_types::no_oid(&self.sql[prim.span.clone()], false),
+            _ => None,
+        };
+        refusal.map_or(Ok(()), |refusal| Err(Stop::Refused(refusal)))
     }
 
     /// The type named at `i`, when it is an enum, and what follows it.
@@ -1725,6 +1858,9 @@ impl<'a> Pass<'a> {
             i = self.close[i] + 1;
         }
         if (name == "timestamp" || name == "time") && i + 2 < hi + 1 && (self.is(i, "with") || self.is(i, "without")) && self.is(i + 1, "time") {
+            if self.wire && self.is(i, "with") {
+                name.push_str("tz");
+            }
             i += 3;
         }
         let mut array = false;
@@ -1745,6 +1881,8 @@ impl<'a> Pass<'a> {
             if self.punct(i, ':') && self.punct(i + 1, ':') {
                 let (ty, next) = self.type_name(i + 2, hi);
                 self.as_label(&mut prim);
+                self.is_an_oid(&prim, ty)?;
+                prim.cast = self.cast_name(&prim, ty);
                 prim = Prim { kind: cast_kind(&prim.kind, ty), ty, done: false, fold: false, renamed: false, foreign: ty.is_none(), ..prim };
                 i = next;
             } else if self.punct(i, '[') {
@@ -1826,6 +1964,14 @@ impl<'a> Pass<'a> {
         match name.as_str() {
             _ if self.wire => {
                 let types: Vec<Option<usize>> = arguments.iter().map(|a| single(a).and_then(|p| p.ty)).collect();
+                if self.checks {
+                    match (name.as_str(), types.as_slice()) {
+                        ("max" | "min", [ty]) => refused(wire_types::no_extreme(&name, *ty))?,
+                        ("nullif", [a, b]) => refused(wire_types::no_operator(*a, "=", *b))?,
+                        (_, [ty]) if distinct => refused(wire_types::not_told_apart(*ty))?,
+                        _ => {}
+                    }
+                }
                 prim.ty = wire_types::of_call(&name, &types);
             }
             _ if self.domains => prim.ty = self.domain_of_call(&name, &arguments),
@@ -1947,6 +2093,9 @@ impl<'a> Pass<'a> {
 
     /// Writes the comparisons among `items` that order enum values.
     fn compare(&mut self, items: &mut [Item]) -> Read<()> {
+        if self.checks {
+            return self.check_operators(items);
+        }
         if self.domains {
             return Ok(());
         }
@@ -2031,18 +2180,107 @@ impl<'a> Pass<'a> {
         Ok(())
     }
 
-    /// `value BETWEEN low AND high` as its two comparisons, for a `value` that
-    /// is a column and may be written twice; `None` for any other.
+    /// Refuses the comparisons among `items` that PostgreSQL has no operator
+    /// for ([`refusal_of`]).
+    fn check_operators(&self, items: &[Item]) -> Read<()> {
+        let prim = |at: usize| match items.get(at) {
+            Some(Item::Prim(p)) => Some(p),
+            _ => None,
+        };
+        let word = |at: usize, w: &str| matches!(items.get(at), Some(Item::Word(word)) if word == w);
+        // In a `SET` list, where a `=` after a column assigns.
+        let mut assigns = false;
+        for k in 1..items.len() {
+            assigns = match &items[k - 1] {
+                Item::Word(w) if w == "set" => true,
+                Item::Word(w) if matches!(w.as_str(), "where" | "from" | "when" | "returning") => false,
+                _ => assigns,
+            };
+            // The operands: the left one, and each it is compared with.
+            let (left, op, right): (usize, &str, Vec<&Prim>) = match &items[k] {
+                Item::Op(op) if matches!(op.as_str(), "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=") => {
+                    let target = k == 1 || word(k - 2, "set") || matches!(items[k - 2], Item::Comma);
+                    if assigns && op == "=" && target {
+                        continue;
+                    }
+                    let Some(right) = prim(k + 1) else { continue };
+                    (k - 1, if op == "!=" { "<>" } else { op.as_str() }, vec![right])
+                }
+                Item::Word(w) if w == "in" => {
+                    let negated = word(k - 1, "not");
+                    let Some(list) = prim(k + 1) else { continue };
+                    let values = if list.row.is_empty() { vec![list] } else { list.row.iter().collect() };
+                    (k.wrapping_sub(1 + usize::from(negated)), if negated { "<>" } else { "=" }, values)
+                }
+                Item::Word(w) if w == "between" => {
+                    let negated = word(k - 1, "not");
+                    let sided = word(k + 1, "symmetric") || word(k + 1, "asymmetric");
+                    let low = k + 1 + usize::from(sided);
+                    let (Some(from), Some(_), true) = (prim(low), prim(low + 2), word(low + 1, "and")) else { continue };
+                    (k.wrapping_sub(1 + usize::from(negated)), if negated { "<" } else { ">=" }, vec![from])
+                }
+                Item::Word(w) if w == "from" && k > 2 && word(k - 1, "distinct") => {
+                    let is = if word(k - 2, "not") { k - 3 } else { k - 2 };
+                    let (Some(right), true) = (prim(k + 1), word(is, "is")) else { continue };
+                    (is.wrapping_sub(1), "=", vec![right])
+                }
+                _ => continue,
+            };
+            let Some(first) = prim(left) else { continue };
+            // An operand of another operator is not compared itself.
+            let bound = |at: usize| matches!(items.get(at), Some(Item::Op(_) | Item::Prim(_)));
+            // Nor one of a word that binds closer: `x IN (1) = true`,
+            // `b = x BETWEEN 1 AND 3`.
+            let any_word = |at: usize, of: &[&str]| matches!(items.get(at), Some(Item::Word(word)) if of.contains(&word.as_str()));
+            const BEFORE: &[&str] = &["in", "between", "symmetric", "asymmetric", "like", "ilike", "to", "escape", "collate"];
+            const AFTER: &[&str] = &["in", "between", "like", "ilike", "similar", "not", "collate"];
+            let ends_a_range = left > 0 && word(left - 1, "and") && {
+                let low = (0..left - 1).rev().find(|&at| !bound(at));
+                low.is_some_and(|at| any_word(at, &["between", "symmetric", "asymmetric"]))
+            };
+            if (left > 0 && any_word(left - 1, BEFORE)) || ends_a_range || any_word(k + 2, AFTER) {
+                continue;
+            }
+            if (left > 0 && bound(left - 1)) || bound(k + 2) {
+                continue;
+            }
+            for second in right {
+                refused(wire_types::no_operator(first.ty, op, second.ty))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the value in `span` may be written twice: a column, or what
+    /// the functions of arrays make of columns and constants. One that a
+    /// function of the client's or a query gives may be another the second
+    /// time; one this pass has written into would lose that.
+    fn repeats(&self, span: &Range<usize>) -> bool {
+        const PURE: &[&str] = &[
+            "array", "array_append", "array_prepend", "array_cat", "array_remove", "array_replace", "array_reverse", "trim_array",
+            "coalesce", "nullif",
+        ];
+        let from = self.spans.partition_point(|s| s.start < span.start);
+        let to = self.spans.partition_point(|s| s.start < span.end);
+        let called = |i: usize| self.punct(i + 1, '(') && !self.word(i).is_some_and(|w| PURE.contains(&w.as_str()));
+        !(from..to).any(|i| self.is(i, "select") || (matches!(self.toks[i], Tok::Word { .. }) && called(i)))
+            && !self.edits.iter().any(|edit| match edit {
+                Edit::Before(at, _) | Edit::After(at, _) => span.start < *at && *at < span.end,
+                Edit::Replace(range, _) => range.start < span.end && span.start < range.end,
+            })
+    }
+
+    /// `value BETWEEN low AND high` as its two comparisons, for a `value`
+    /// that [`repeats`](Self::repeats); `None` for any other.
     fn two_bounds(&self, value: &Prim, low: &Prim, high: &Prim, ty: usize) -> Option<Vec<Edit>> {
         let text = &self.sql[value.span.clone()];
-        let column = text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'"') || b >= 0x80);
         let between = self.sql[value.span.end..low.span.start].to_ascii_lowercase();
         let negated = match between.split_ascii_whitespace().collect::<Vec<_>>().as_slice() {
             ["between"] => false,
             ["not", "between"] => true,
             _ => return None,
         };
-        if !column || low.kind == Kind::Null || high.kind == Kind::Null {
+        if !self.repeats(&value.span) || low.kind == Kind::Null || high.kind == Kind::Null {
             return None;
         }
         let again = self.placed(ty, text);
@@ -2296,6 +2534,13 @@ fn labels_end(ty: usize) -> &'static str {
     if is_array(ty) { ")" } else { "]" }
 }
 
+fn refused(message: Option<String>) -> Read<()> {
+    match message {
+        Some(message) => Err(Stop::Refused(refusal("42883", message))),
+        None => Ok(()),
+    }
+}
+
 fn no_label(def: &EnumType, value: &str) -> Refusal {
     refusal("22P02", format!("invalid input value for enum {}: \"{value}\"", display_name(&def.name)))
 }
@@ -2389,6 +2634,24 @@ fn resolve(scope: &Scope<'_>, qualifier: Option<&str>, name: &str) -> Option<usi
     None
 }
 
+/// The table or view whose whole row `name` is, no column having the name.
+fn row_of<'s>(scope: &'s Scope<'_>, name: &str) -> Option<&'s str> {
+    let mut at = Some(scope);
+    while let Some(here) = at {
+        if here.rels.iter().any(|r| r.columns.as_ref().is_some_and(|columns| columns.iter().any(|(c, _)| c == name))) {
+            return None;
+        }
+        if let Some(rel) = here.rels.iter().find(|r| r.name.as_deref() == Some(name)) {
+            return rel.table.as_deref();
+        }
+        if here.rels.iter().any(|r| r.columns.is_none()) {
+            return None;
+        }
+        at = here.outer;
+    }
+    None
+}
+
 /// `columns` under the names a column list gives them.
 fn rename(columns: Option<Columns>, names: &[String]) -> Option<Columns> {
     let mut columns = columns?;
@@ -2411,7 +2674,7 @@ fn outputs_of(rels: &[Rel]) -> Outputs {
                 Some(rel) => Source::Column(format!("{}.{}", quote_ident(rel), quote_ident(name))),
                 None => Source::Column(quote_ident(name)),
             };
-            outputs.list.push(Output { name: Some(name.clone()), ty: *ty, source, window: false, fold: false });
+            outputs.list.push(Output { name: Some(name.clone()), ty: *ty, source, window: false, fold: false, cast: None });
         }
     }
     outputs
@@ -2552,6 +2815,10 @@ mod tests {
         check_array(
             "SELECT id FROM t WHERE ms NOT BETWEEN '{sad}' AND '{ok}' AND id > 1",
             "SELECT id FROM t WHERE NOT (~ms~ >= ARRAY[1] AND ~ms~ <= ARRAY[2]) AND id > 1",
+        );
+        check_array(
+            "SELECT id FROM t WHERE array_append(ms, 'ok') BETWEEN '{sad}' AND '{ok}'",
+            "SELECT id FROM t WHERE (~array_append(ms, 'ok')~ >= ARRAY[1] AND ~array_append(ms, 'ok')~ <= ARRAY[2])",
         );
         // One that cannot be taken apart here is when the statement runs.
         check_array("SELECT id FROM t WHERE ms > '[0:0]={ok}'", "SELECT id FROM t WHERE ~ms~ > ~'[0:0]={ok}'~");

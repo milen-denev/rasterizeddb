@@ -309,7 +309,7 @@ fn days_in_month(year: i64, month: u32) -> u32 {
 }
 
 /// `YYYY-MM-DD[( |T)HH:MM[:SS[.ffffff]]][Z|(+|-)HH[[:]MM]]` as microseconds
-/// since the epoch; `None` for anything else (`infinity`, a `BC` year, a
+/// since the epoch, or `infinity`; `None` for anything else (a `BC` year, a
 /// month's name), which the engine is then asked to compute.
 fn parse_instant(text: &str, kind: Kind) -> Option<i64> {
     let b = text.trim().as_bytes();
@@ -321,7 +321,11 @@ fn parse_instant(text: &str, kind: Kind) -> Option<i64> {
         std::str::from_utf8(part).ok()?.parse().ok()
     };
     if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
-        return None;
+        return match text.trim() {
+            t if t.eq_ignore_ascii_case("infinity") => Some(i64::MAX),
+            t if t.eq_ignore_ascii_case("-infinity") => Some(i64::MIN),
+            _ => None,
+        };
     }
     let (year, month, day) = (digits(0, 4)?, digits(5, 2)? as u32, digits(8, 2)? as u32);
     if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
@@ -1805,7 +1809,7 @@ impl StoredKey {
             Kind::Date => bytes
                 .try_into()
                 .ok()
-                .map(|b| Scalar::Instant((i32::from_be_bytes(b) as i64 + days_from_civil(2000, 1, 1)).saturating_mul(86_400_000_000))),
+                .map(|b| Scalar::Instant(crate::core::date_input::day_start_us(i32::from_be_bytes(b)))),
             Kind::Timestamp | Kind::TimestampTz => bytes.try_into().ok().map(|b| Scalar::Instant(i64::from_le_bytes(b))),
             Kind::Text | Kind::Padded => std::str::from_utf8(bytes).ok().and_then(|t| Scalar::parse(self.kind, t)),
             Kind::Uuid => (bytes.len() == 16).then(|| Scalar::Text(crate::core::value_codec::format_uuid(bytes).to_ascii_lowercase())),
@@ -2769,7 +2773,7 @@ mod tests {
         assert_eq!(Scalar::parse(Kind::Timestamp, "1970-01-02 02:00:00+02"), Some(Scalar::Instant(day + 2 * 3_600_000_000)));
         assert_eq!(Scalar::parse(Kind::TimestampTz, "1970-01-01T00:00:00.5Z"), Some(Scalar::Instant(500_000)));
         assert_eq!(Scalar::parse(Kind::TimestampTz, "2026-02-30"), None);
-        assert_eq!(Scalar::parse(Kind::TimestampTz, "infinity"), None);
+        assert_eq!(Scalar::parse(Kind::TimestampTz, "infinity"), Some(Scalar::Instant(i64::MAX)));
         assert_eq!(Scalar::parse(Kind::Int, "-12"), Some(Scalar::Int(-12)));
         assert_eq!(Scalar::parse(Kind::Int, "1e3"), None);
         assert_eq!(Scalar::parse(Kind::Padded, " ab  "), Some(Scalar::Text(" ab".into())));

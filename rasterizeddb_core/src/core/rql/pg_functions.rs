@@ -570,7 +570,7 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "ARRAY_LOWER" => (ArrayLower, &[2]),
         "ARRAY_DIMS" => (ArrayDims, &[1]),
         "TRIM_ARRAY" => (TrimArray, &[2]),
-        "ARRAY_FILL" => (ArrayFill, &[2]),
+        "ARRAY_FILL" => (ArrayFill, &[2, 3]),
         "SCALE" => (Scale, &[1]),
         "MIN_SCALE" => (MinScale, &[1]),
         "TRIM_SCALE" => (TrimScale, &[1]),
@@ -2451,31 +2451,57 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 _ => int_value(i64::from(scale)),
             }
         }
-        // `array_fill(value, ARRAY[n])`: one dimension of `n` copies.
+        // `array_fill(value, ARRAY[n, m] [, ARRAY[lo, lo]])`: `n` times `m`
+        // copies, each dimension starting where the third argument says.
         // Its value may be NULL (`{NULL,NULL}`); its dimensions may not.
         ArrayFill => {
-            if args[1].is_null() {
-                return Err("dimension array or low bound array cannot be null".to_string());
+            let whole = |v: &Value| -> Result<Vec<i32>, String> {
+                let Value::Data { bytes, db_type: DbType::ARRAY } = v else {
+                    return Err(if v.is_null() {
+                        "dimension array or low bound array cannot be null".to_string()
+                    } else {
+                        "array_fill needs its dimensions as an integer array".to_string()
+                    });
+                };
+                let (_, dims, elements) = crate::core::value_codec::decode_array_dims(bytes).ok_or("could not read the array")?;
+                if dims.len() > 1 {
+                    return Err("wrong number of array subscripts".to_string());
+                }
+                elements
+                    .into_iter()
+                    .map(|e| {
+                        let text = std::str::from_utf8(e.ok_or("dimension values cannot be null")?).unwrap_or("");
+                        text.trim().parse::<i32>().map_err(|_| "array_fill needs a whole number of elements".to_string())
+                    })
+                    .collect()
+            };
+            let lengths = whole(&args[1])?;
+            let lower = args.get(2).map(&whole).transpose()?;
+            if lengths.len() > 6 {
+                return Err(format!("number of array dimensions ({}) exceeds the maximum allowed (6)", lengths.len()));
             }
-            let Value::Data { bytes: dims_raw, db_type: DbType::ARRAY } = &args[1] else {
-                return Err("array_fill needs its dimensions as an integer array".to_string());
-            };
-            let dims = array_elements(&text_of(&data(dims_raw.clone(), DbType::ARRAY)))?;
-            let [Some(n)] = dims.as_slice() else {
-                return Err("array_fill over more than one dimension is not supported yet".to_string());
-            };
-            let n: usize = n.trim().parse().map_err(|_| "array_fill needs a whole number of elements".to_string())?;
+            if lower.as_ref().is_some_and(|l| l.len() != lengths.len()) {
+                return Err("wrong number of array subscripts".to_string());
+            }
+            let too_large = || "array size exceeds the maximum allowed".to_string();
+            let dims = lengths.iter().map(|n| usize::try_from(*n).map_err(|_| too_large())).collect::<Result<Vec<usize>, _>>()?;
+            let n = if dims.is_empty() { 0 } else { dims.iter().try_fold(1usize, |all, d| all.checked_mul(*d)).ok_or_else(too_large)? };
             if n > 1_000_000 {
-                return Err("array size exceeds the maximum allowed".to_string());
+                return Err(too_large());
             }
             let _room = room_for_pieces(n, n * text_of(&args[0]).len())?;
             let copies: Vec<Value> = std::iter::repeat_n(args[0].clone(), n).collect();
-            if copies.is_empty() {
-                let empty: Vec<Value> = Vec::new();
-                call(ArrayCtor, &empty)?
-            } else {
-                call(ArrayCtor, &copies)?
-            }
+            let filled = call(ArrayCtor, &copies)?;
+            let flat = n == 0 || (dims.len() < 2 && lower.is_none());
+            let shaped = match &filled {
+                Value::Data { bytes, .. } if !flat => {
+                    let (oid, _, elements) = crate::core::value_codec::decode_array_dims(bytes).ok_or("could not read the array")?;
+                    let built = crate::core::value_codec::build_array_dims(oid, &dims, elements.into_iter());
+                    Some(crate::core::value_codec::with_array_lower(built, &lower.unwrap_or_default()))
+                }
+                _ => None,
+            };
+            shaped.map_or(filled, |raw| data(raw, DbType::ARRAY))
         }
         ArrayPosition | ArrayRemove | ArrayReplace | ArrayUpper | ArrayLower | ArrayDims | TrimArray => array_call(func, args)?,
         Ceil | Floor => {
@@ -2753,6 +2779,8 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         ToChar if matches!(&args[0], Value::Data { db_type: DbType::INTERVAL, .. }) => {
             text_value(more::to_char_interval(&args[0], &s(1))?)
         }
+        // An infinite time has no text of a template: NULL there.
+        ToChar if matches!(&args[0], Value::Data { bytes, db_type } if crate::core::date_input::infinity_of(db_type, bytes).is_some()) => Value::Null,
         ToChar => text_value(to_char(&args[0], &s(1))?),
         Age => {
             let later = match args.len() {
@@ -2950,10 +2978,13 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                     };
                     cast.push((!converted.is_null()).then(|| text_of(&converted).into_bytes()));
                 }
-                raw = crate::core::value_codec::build_array_dims(
-                    crate::core::value_codec::OID_TEXT,
-                    &dims,
-                    cast.iter().map(|e| e.as_deref()),
+                raw = crate::core::value_codec::with_array_lower(
+                    crate::core::value_codec::build_array_dims(
+                        crate::core::value_codec::OID_TEXT,
+                        &dims,
+                        cast.iter().map(|e| e.as_deref()),
+                    ),
+                    &crate::core::value_codec::array_lower(bytes),
                 );
             }
             match tag {
@@ -2977,6 +3008,10 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             // which is a row of the array when the values are arrays.
             let element = if indexes == [FIRST_COLLECTED] {
                 crate::core::value_codec::array_first(bytes)
+            } else if let [at] = indexes[..]
+                && at >= COUNTED
+            {
+                crate::core::value_codec::array_element_counted(bytes, at - COUNTED)
             } else {
                 crate::core::value_codec::array_element_at_all(bytes, &indexes)
             };
@@ -3057,29 +3092,33 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 return Ok(Value::Null);
             }
             let Value::Data { bytes, .. } = &args[0] else { return Ok(Value::Null) };
-            let bound = |v: &Value, open: i64| -> Result<Option<i64>, String> {
+            // An omitted bound is the array's own; a NULL one makes the
+            // slice NULL.
+            if args[1..].iter().any(Value::is_null) {
+                return Ok(Value::Null);
+            }
+            let bound = |v: &Value| -> Result<Option<i64>, String> {
                 match v {
-                    Value::Null => Ok(Some(open)),
+                    Value::Data { bytes, db_type: DbType::STRING } if bytes == OPEN_BOUND => Ok(None),
                     v => crate::core::rql::expr::as_i64(v)
                         .map(Some)
                         .ok_or_else(|| "array subscript must have type integer".to_string()),
                 }
             };
-            // An omitted bound is the array's own; a NULL one makes the
-            // slice NULL (`expr::parse` passes an omitted one as NULL and a
-            // written one as itself, so a written NULL arrives typed).
-            let (Some(lo), Some(hi)) = (bound(&args[1], i64::MIN)?, bound(&args[2], i64::MAX)?) else {
-                return Ok(Value::Null);
-            };
-            match crate::core::value_codec::array_slice(bytes, lo, hi) {
+            let bounds = args[1..]
+                .chunks(2)
+                .map(|pair| Ok((bound(&pair[0])?, pair.get(1).map(&bound).transpose()?.flatten())))
+                .collect::<Result<Vec<_>, String>>()?;
+            match crate::core::value_codec::array_slice(bytes, &bounds) {
                 Some(b) => data(b, DbType::ARRAY),
-                None => return Err("slicing a multidimensional array is not supported yet".to_string()),
+                None => return Err("cannot subscript a value that is not an array".to_string()),
             }
         }
         // `ARRAY[ARRAY[1,2], ARRAY[3,4]]`: the inner arrays, all of one
         // shape, as the rows of one more dimension.
         ArrayCtor if args.iter().any(|a| matches!(a, Value::Data { db_type: DbType::ARRAY, .. })) => {
             let mut dims: Option<Vec<usize>> = None;
+            let mut lower: Vec<i32> = Vec::new();
             let mut oid = 0i32;
             let mut elements: Vec<Option<Vec<u8>>> = Vec::new();
             for a in args {
@@ -3089,12 +3128,13 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 let (o, d, e) = crate::core::value_codec::decode_array_dims(bytes)
                     .ok_or_else(|| "could not read an inner array".to_string())?;
                 match &dims {
-                    Some(have) if *have != d => {
+                    Some(have) if *have != d || lower != crate::core::value_codec::array_lower(bytes) => {
                         return Err("multidimensional arrays must have array expressions with matching dimensions".to_string())
                     }
                     Some(_) => {}
                     None => {
                         dims = Some(d.clone());
+                        lower = crate::core::value_codec::array_lower(bytes);
                         oid = o;
                     }
                 }
@@ -3106,8 +3146,12 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             }
             let mut all = vec![args.len()];
             all.extend(inner);
+            lower.insert(0, 1);
             data(
-                crate::core::value_codec::build_array_dims(if oid == 0 { 25 } else { oid }, &all, elements.iter().map(|e| e.as_deref())),
+                crate::core::value_codec::with_array_lower(
+                    crate::core::value_codec::build_array_dims(if oid == 0 { 25 } else { oid }, &all, elements.iter().map(|e| e.as_deref())),
+                    &lower,
+                ),
                 DbType::ARRAY,
             )
         }
@@ -3181,7 +3225,12 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             let shown: Vec<String> = elements.into_iter().filter_map(|e| e.or_else(|| null_as.clone())).collect();
             text_value(shown.join(&between))
         }
-        Cardinality => int_value(array_elements(&s(0))?.len() as i64),
+        Cardinality => match &args[0] {
+            Value::Data { bytes, db_type: DbType::ARRAY } => {
+                int_value(crate::core::value_codec::decode_array_dims(bytes).ok_or("could not read the array")?.2.len() as i64)
+            }
+            _ => int_value(array_elements(&s(0))?.len() as i64),
+        },
         JsonbSet => {
             let create = args.get(3).map_or(Ok(true), bool_argument)?;
             data(crate::core::jsonb::set_path(&jsonb_of(&args[0])?, &json_path_of(&args[1])?, &jsonb_of(&args[2])?, create)?, DbType::JSONB)
@@ -3420,10 +3469,17 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 ArrayPrepend => b.as_deref().map_or(Ok(()), crate::core::value_codec::takes_an_element)?,
                 _ => {}
             }
+            // An array an element is put before starts where it did.
+            let lower = match (func, &b) {
+                (ArrayPrepend, Some(b)) => crate::core::value_codec::array_lower(b),
+                _ => Vec::new(),
+            };
             match (a, b) {
                 (None, None) => Value::Null,
                 (Some(only), None) | (None, Some(only)) => data(only, DbType::ARRAY),
-                (Some(a), Some(b)) => data(crate::core::value_codec::array_cat(&a, &b)?, DbType::ARRAY),
+                (Some(a), Some(b)) => {
+                    data(crate::core::value_codec::with_array_lower(crate::core::value_codec::array_cat(&a, &b)?, &lower), DbType::ARRAY)
+                }
             }
         }
         // Answered by `range_call` above.
@@ -3732,6 +3788,8 @@ fn array_call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         return Err("the first argument must be an array".to_string());
     };
     let (oid, dims, elements) = crate::core::value_codec::decode_array_dims(raw).ok_or("could not read the array")?;
+    let lower = crate::core::value_codec::array_lower(raw);
+    let first = lower.first().map_or(1, |lo| i64::from(*lo));
     let multi = dims.len() > 1;
     // An element argument as the array's elements are held: its text.
     let probe = |v: &Value| -> Option<Vec<u8>> { (!v.is_null()).then(|| element_text(v).into_bytes()) };
@@ -3742,14 +3800,15 @@ fn array_call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
     };
     let rebuilt = |items: Vec<Option<&[u8]>>| {
         let dims: Vec<usize> = if items.is_empty() { Vec::new() } else { vec![items.len()] };
-        data(crate::core::value_codec::build_array_dims(oid, &dims, items.into_iter()), DbType::ARRAY)
+        let built = crate::core::value_codec::build_array_dims(oid, &dims, items.into_iter());
+        data(if func == TrimArray { built } else { crate::core::value_codec::with_array_lower(built, &lower) }, DbType::ARRAY)
     };
     Ok(match func {
         ArrayUpper | ArrayLower => {
             let dim = int_of(&args[1], "the dimension")?;
-            match usize::try_from(dim).ok().filter(|d| *d >= 1).and_then(|d| dims.get(d - 1)) {
-                Some(len) if func == ArrayUpper => int_value(*len as i64),
-                Some(_) => int_value(1),
+            match usize::try_from(dim).ok().filter(|d| *d >= 1).and_then(|d| dims.get(d - 1).zip(lower.get(d - 1))) {
+                Some((len, lo)) if func == ArrayUpper => int_value(i64::from(*lo) + *len as i64 - 1),
+                Some((_, lo)) => int_value(i64::from(*lo)),
                 None => Value::Null,
             }
         }
@@ -3757,15 +3816,15 @@ fn array_call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             if dims.is_empty() {
                 Value::Null
             } else {
-                text_value(dims.iter().map(|d| format!("[1:{d}]")).collect())
+                text_value(dims.iter().zip(&lower).map(|(d, lo)| format!("[{lo}:{}]", i64::from(*lo) + *d as i64 - 1)).collect())
             }
         }
         _ if multi => return Err("searching for elements in multidimensional arrays is not supported".to_string()),
         ArrayPosition => {
             let p = probe(&args[1]);
-            let from = args.get(2).map(|a| int_of(a, "the start")).transpose()?.unwrap_or(1).max(1) as usize;
-            match elements.iter().enumerate().skip(from - 1).find(|(_, e)| same(**e, &p)) {
-                Some((i, _)) => int_value(i as i64 + 1),
+            let from = args.get(2).map(|a| int_of(a, "the start")).transpose()?.unwrap_or(first).saturating_sub(first).max(0) as usize;
+            match elements.iter().enumerate().skip(from).find(|(_, e)| same(**e, &p)) {
+                Some((i, _)) => int_value(first + i as i64),
                 None => Value::Null,
             }
         }
@@ -3787,6 +3846,15 @@ fn array_call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         }
     })
 }
+
+/// What is added to a subscript that counts an array's elements from 1,
+/// through every dimension, as `unnest` in a select list reads them
+/// (`sql_scan::expand_array_calls`). No subscript a statement writes is as
+/// large: PostgreSQL's are integers.
+pub(crate) const COUNTED: i64 = 1 << 61;
+
+/// A slice's bound that is not written, which no value a bound computes to is.
+pub(crate) const OPEN_BOUND: &[u8] = b":";
 
 /// The subscript that asks for the first value an `array_agg` collected,
 /// one array of it when they are arrays. PostgreSQL answers NULL for such a

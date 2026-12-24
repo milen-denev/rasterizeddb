@@ -160,6 +160,8 @@ fn encode_assignment(
         .flatten()
         .map(|text| crate::core::value_codec::quote_sql(&text));
     let trimmed = address.as_deref().unwrap_or(trimmed);
+    let in_fields = crate::core::rql::type_modifier::in_declared_fields(trimmed, field);
+    let trimmed = in_fields.as_ref();
     // An unconstrained NUMERIC that keeps each value's own scale takes the
     // number as written, every digit and its display scale.
     if crate::core::value_codec::keeps_own_scale(field) && !trimmed.eq_ignore_ascii_case("NULL") {

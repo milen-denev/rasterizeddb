@@ -260,6 +260,9 @@ fn catalog_qualifiers(sql: &str) -> Cow<'_, str> {
                 ty_at += 11;
             }
             if let Some(ty) = catalogue_type(sql, ty_at) {
+                if ty.name == "oid" {
+                    without_sign(&mut out);
+                }
                 out.push_str("::");
                 out.push_str(ty.here);
                 i = ty_at + ty.name.len();
@@ -294,6 +297,40 @@ fn catalog_qualifiers(sql: &str) -> Cow<'_, str> {
 struct CatalogueType {
     name: &'static str,
     here: &'static str,
+}
+
+/// `out`, which ends in a constant that is cast to `oid`, with one below zero
+/// as the number PostgreSQL makes of it: `(-1)::oid` and `'-1'::oid` are
+/// 4294967295.
+fn without_sign(out: &mut String) {
+    let text = out.trim_end();
+    let (open, inner) = match text.strip_suffix(')') {
+        Some(inner) => ('(', inner),
+        None => match text.strip_suffix('\'') {
+            Some(inner) => ('\'', inner),
+            None => return,
+        },
+    };
+    let digits = inner.len() - inner.bytes().rev().take_while(u8::is_ascii_digit).count();
+    let Some(before) = inner[..digits].strip_suffix('-').and_then(|before| before.strip_suffix(open)) else { return };
+    // Not a call's argument, nor the end of a longer string.
+    if before.ends_with(|c: char| c == '\'' || c == '"' || c.is_alphanumeric() || c == '_') {
+        return;
+    }
+    // A name with a space after it calls a function too: `abs (-1)::oid`.
+    const BEFORE: [&str; 19] = [
+        "select", "distinct", "all", "and", "or", "not", "in", "between", "when", "then", "else", "case", "by", "where", "on", "having",
+        "from", "returning", "limit",
+    ];
+    let word = before.trim_end().rsplit(|c: char| !(c.is_alphanumeric() || c == '_' || c == '"')).next().unwrap_or_default();
+    if open == '(' && !word.is_empty() && !word.starts_with(|c: char| c.is_ascii_digit()) && !BEFORE.iter().any(|w| word.eq_ignore_ascii_case(w)) {
+        return;
+    }
+    if let Ok(below) = inner[digits - 1..].parse::<i32>() {
+        let at = before.len();
+        out.truncate(at);
+        out.push_str(&format!("({})", below as u32));
+    }
 }
 
 /// The one of them named at `at`.
@@ -3474,7 +3511,7 @@ pub fn typed_literals_as_casts(sql: &str) -> Option<String> {
                     // in a select list it became the column's alias and the
                     // number was read as seconds, so `d - INTERVAL '90' DAY`
                     // answered `d`. A body with its own units, or a range
-                    // (`'1-2' YEAR TO MONTH`), is still left alone.
+                    // (`'1 2' DAY TO HOUR`), is the interval it says.
                     let body = &sql[quote + 1..close - 1];
                     let digits = body.strip_prefix(['-', '+']).unwrap_or(body);
                     let whole = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
@@ -3482,7 +3519,13 @@ pub fn typed_literals_as_casts(sql: &str) -> Option<String> {
                     let range = rest.get(..2).is_some_and(|w| w.eq_ignore_ascii_case("TO"))
                         && rest.as_bytes().get(2).is_none_or(|b| !is_identifier_byte(*b));
                     if !whole || range {
-                        return None;
+                        // MySQL's `INTERVAL '1.5' DAY` is read by its own
+                        // rules.
+                        if crate::core::statement_clock::front_end() {
+                            return None;
+                        }
+                        let (said, used) = crate::core::rql::type_names::interval_of_fields(body, after)?;
+                        return Some((quote, close + skipped + used, *cast, modifier, Some(format!("'{said}'"))));
                     }
                     let end = close + skipped + next.len();
                     return Some((quote, end, *cast, modifier, Some(format!("'{body} {}'", field.to_ascii_lowercase()))));
@@ -5364,9 +5407,10 @@ pub(crate) fn expand_array_calls(sql: &str) -> Option<String> {
             ),
             ("n", true) => format!("{alias}.__ean"),
             ("n", false) => format!("{alias}.__ean AS n"),
-            _ => format!("({array})[{alias}.__ean]"),
+            // Counted through every dimension, wherever each starts.
+            _ => format!("({array})[{alias}.__ean + {}]", crate::core::rql::pg_functions::COUNTED),
         };
-        let length = format!("array_length({array}, 1)");
+        let length = if field == "n" { format!("array_length({array}, 1)") } else { format!("cardinality({array})") };
         let (from_list, join) = match known {
             // The same array again (`.x` beside `.n`): its series as it is.
             Some((_, bound)) if text[bound.clone()].contains(&length) => (text[outer_close + 3..list_end].to_string(), " ".to_string()),
@@ -6233,10 +6277,15 @@ fn unnest_items(sql: &str) -> Option<String> {
                         let column = array.rsplit('.').next().unwrap_or(array).trim_matches('"');
                         let vector = ["indkey", "indclass", "indoption", "indcollation"].iter().any(|v| column.eq_ignore_ascii_case(v));
                         out.push_str(&sql[copied..i]);
+                        let n = format!("(information_schema._pg_expandarray({array})).n");
                         out.push_str(&if vector {
-                            format!("((information_schema._pg_expandarray({array})).n - 1)")
+                            format!("({n} - 1)")
+                        } else if contains_ignore_ascii_case(sql, b"unnest") {
+                            // (More elements than subscripts of the first
+                            // dimension, where it is not the only one.)
+                            format!("(CASE WHEN {n} <= array_length({array}, 1) THEN {n} + coalesce(array_lower({array}, 1), 1) - 1 END)")
                         } else {
-                            format!("((information_schema._pg_expandarray({array})).n + 0)")
+                            format!("({n} + coalesce(array_lower({array}, 1), 1) - 1)")
                         });
                         if whole(i, close + 1) {
                             out.push_str(" AS generate_subscripts");
@@ -8177,13 +8226,17 @@ mod tests {
             Some("SELECT d - '90 day'::interval AS x FROM t WHERE d < '1995-01-01'::date + '3 month'::interval")
         );
         assert_eq!(t("SELECT interval '-1' year").as_deref(), Some("SELECT '-1 year'::interval"));
+        // A range, a fraction and units of its own, cut to the fields named.
+        assert_eq!(
+            t("SELECT INTERVAL '1-2' YEAR TO MONTH, INTERVAL '1 2:03:04.567' DAY TO SECOND(1) s, INTERVAL '1.5' DAY").as_deref(),
+            Some("SELECT '1 year 2 mons'::interval, '1 day 02:03:04.6'::interval s, '1 day'::interval")
+        );
         assert_eq!(
             t("SELECT bit '101', bit(3) '1010', bit varying (2)'11', numeric(5, 2) '1.234', char 'a' FROM t").as_deref(),
             Some("SELECT '101'::\"bit\", '1010'::bit(3), '11'::varbit(2), '1.234'::numeric(5, 2), 'a'::bpchar FROM t")
         );
         // Left alone: no typed literal, a type word in a string, a column
-        // named like a type, AT TIME ZONE, an interval field qualifier on
-        // anything but a whole number, an
+        // named like a type, AT TIME ZONE, an interval that is none, an
         // escape string, a cast already, a comment, a quoted identifier.
         for sql in [
             "SELECT a FROM t",
@@ -8192,9 +8245,8 @@ mod tests {
             "SELECT count(1) 'x', char(k) 'y', numeric(5, 2), 'z'",
             "SELECT ts AT TIME ZONE 'UTC' FROM t",
             "SET TIME ZONE 'UTC'",
-            "SELECT INTERVAL '1 day' DAY",
-            "SELECT INTERVAL '1.5' DAY",
-            "SELECT INTERVAL '1-2' YEAR TO MONTH",
+            "SELECT INTERVAL 'x' DAY",
+            "SELECT INTERVAL '1-13' YEAR TO MONTH",
             "SELECT DATE E'2024-01-02'",
             "SELECT '1'::int, x::date",
             "SELECT 1 -- DATE '2024'\n",
@@ -9400,35 +9452,35 @@ mod tool_spelling_tests {
         let read = |sql: &str| expand_array_calls(sql).unwrap();
         assert_eq!(
             read("SELECT id, unnest(a) FROM t"),
-            "SELECT id, (a)[__ea1.__ean] AS unnest FROM t CROSS JOIN LATERAL generate_series(1, array_length(a, 1)) AS __ea1(__ean) "
+            "SELECT id, (a)[__ea1.__ean + 2305843009213693952] AS unnest FROM t CROSS JOIN LATERAL generate_series(1, cardinality(a)) AS __ea1(__ean) "
         );
         assert_eq!(
             read("SELECT unnest(a) AS x, unnest(b) AS y FROM t WHERE id = 1"),
-            "SELECT (a)[__ea1.__ean] AS x, (b)[__ea1.__ean] AS y FROM t CROSS JOIN LATERAL \
-             generate_series(1, greatest(array_length(a, 1), array_length(b, 1))) AS __ea1(__ean) WHERE id = 1"
+            "SELECT (a)[__ea1.__ean + 2305843009213693952] AS x, (b)[__ea1.__ean + 2305843009213693952] AS y FROM t CROSS JOIN LATERAL \
+             generate_series(1, greatest(cardinality(a), cardinality(b))) AS __ea1(__ean) WHERE id = 1"
         );
         // The subscripts of an index's columns count from 0.
         assert_eq!(
             read("SELECT unnest(i.indkey) AS n, generate_subscripts(i.indkey, 1) AS ord FROM pg_index i"),
-            "SELECT (i.indkey)[__ea1.__ean] AS n, (__ea1.__ean - 1) AS ord FROM pg_index i CROSS JOIN LATERAL \
-             generate_series(1, array_length(i.indkey, 1)) AS __ea1(__ean) "
+            "SELECT (i.indkey)[__ea1.__ean + 2305843009213693952] AS n, (__ea1.__ean - 1) AS ord FROM pg_index i CROSS JOIN LATERAL \
+             generate_series(1, greatest(cardinality(i.indkey), array_length(i.indkey, 1))) AS __ea1(__ean) "
         );
         // With no FROM, and as the first item of a DISTINCT.
         assert_eq!(
             read("SELECT unnest(ARRAY[1, 2]) AS a, unnest(ARRAY[3]) AS b ORDER BY 1"),
-            "SELECT (ARRAY[1, 2])[__ea1.__ean] AS a, (ARRAY[3])[__ea1.__ean] AS b FROM (SELECT 1 AS __one) AS __eo CROSS JOIN LATERAL \
-             generate_series(1, greatest(array_length(ARRAY[1, 2], 1), array_length(ARRAY[3], 1))) AS __ea1(__ean) ORDER BY 1"
+            "SELECT (ARRAY[1, 2])[__ea1.__ean + 2305843009213693952] AS a, (ARRAY[3])[__ea1.__ean + 2305843009213693952] AS b FROM (SELECT 1 AS __one) AS __eo CROSS JOIN LATERAL \
+             generate_series(1, greatest(cardinality(ARRAY[1, 2]), cardinality(ARRAY[3]))) AS __ea1(__ean) ORDER BY 1"
         );
         assert_eq!(expand_array_calls("SELECT unnest(ARRAY[1, 2])"), None);
         assert_eq!(
             read("SELECT generate_subscripts(ARRAY[4, 5], 1)"),
-            "SELECT (__ea1.__ean + 0) AS generate_subscripts FROM (SELECT 1 AS __one) AS __eo CROSS JOIN LATERAL \
+            "SELECT (__ea1.__ean + coalesce(array_lower(ARRAY[4, 5], 1), 1) - 1) AS generate_subscripts FROM (SELECT 1 AS __one) AS __eo CROSS JOIN LATERAL \
              generate_series(1, array_length(ARRAY[4, 5], 1)) AS __ea1(__ean) "
         );
         // The FROM list is the subquery's own.
         assert_eq!(
             read("SELECT x FROM (SELECT generate_subscripts(a, 1) AS x FROM t) q WHERE x > 1"),
-            "SELECT x FROM (SELECT (__ea1.__ean + 0) AS x FROM t CROSS JOIN LATERAL \
+            "SELECT x FROM (SELECT (__ea1.__ean + coalesce(array_lower(a, 1), 1) - 1) AS x FROM t CROSS JOIN LATERAL \
              generate_series(1, array_length(a, 1)) AS __ea1(__ean) ) q WHERE x > 1"
         );
         assert!(read("SELECT DISTINCT unnest(a) FROM t").contains("AS unnest FROM t"));

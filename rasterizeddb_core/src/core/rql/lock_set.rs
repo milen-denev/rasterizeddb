@@ -1280,6 +1280,13 @@ pub fn named_words(sql: &str) -> Vec<NamedWord> {
     out
 }
 
+/// Whether the `USING` at `at` is that of `CREATE TABLE t USING heap AS …`.
+fn names_a_method(toks: &[Tok<'_>], at: usize) -> bool {
+    let Some(table) = toks[..at].iter().rposition(|t| is_kw(t, "TABLE")).filter(|&table| table > 0) else { return false };
+    ["CREATE", "TEMP", "TEMPORARY", "UNLOGGED"].iter().any(|kw| is_kw(&toks[table - 1], kw))
+        && !toks[table..at].iter().any(|t| is_kw(t, "AS"))
+}
+
 /// The relations the tokens of a statement that is not DDL name; see
 /// [`statement_lock_set`].
 fn scan(toks: &[Tok<'_>]) -> Vec<Found> {
@@ -1360,7 +1367,7 @@ fn scan(toks: &[Tok<'_>]) -> Vec<Found> {
         // target's own list (still open, ROW EXCLUSIVE), so its first item
         // may be a subquery; a join's `USING (id)` names columns.
         let deletes_using = depth!().list == Some(TableMode::RowExclusive);
-        if is_kw(t, "USING") && !in_call && (deletes_using || toks.get(i + 1) != Some(&Tok::Punct('('))) {
+        if is_kw(t, "USING") && !in_call && (deletes_using || toks.get(i + 1) != Some(&Tok::Punct('('))) && !names_a_method(toks, i) {
             depth!().list = Some(TableMode::AccessShare);
             i = list_from(toks, i + 1, TableMode::AccessShare, &mut out, &mut item_paren);
             continue;
@@ -1776,6 +1783,8 @@ mod tests {
         assert_eq!(set("CREATE TABLE n AS SELECT * FROM t"), s(&[("t", AS)]));
         assert_eq!(set("CREATE TABLE n (a, b) AS SELECT a, b FROM t JOIN u ON t.id = u.id"), s(&[("t", AS), ("u", AS)]));
         assert_eq!(set("CREATE TEMP TABLE n AS (SELECT * FROM t WHERE x > 1)"), s(&[("t", AS)]));
+        assert_eq!(set("CREATE TABLE n USING heap AS SELECT a, b FROM t"), s(&[("t", AS)]));
+        assert_eq!(set("CREATE TABLE n (z) USING u WITH (c = 1) AS SELECT a, b FROM t"), s(&[("t", AS)]));
     }
 }
 

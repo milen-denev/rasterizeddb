@@ -1618,6 +1618,8 @@ pub(crate) fn encode_column_value(
         value
     };
 
+    let in_fields = crate::core::rql::type_modifier::in_declared_fields(value, schema_field);
+    let value = in_fields.as_ref();
     let encoded = value_to_mb_scaled(
         value,
         // A `timestamp` column's literal keeps its wall-clock time.
@@ -2053,7 +2055,7 @@ pub(crate) fn insert_row_parts(
                 // filler below: `INT DEFAULT 1.5` stored 0, reported as an
                 // insert.
                 Some(literal) => match value_to_mb_scaled(
-                    &literal,
+                    &crate::core::rql::type_modifier::in_declared_fields(&literal, field),
                     &literal_type_for(&literal, field),
                     declared_scale(&field.name, modifiers),
                     crate::core::rql::type_modifier::precision_of(&field.name, modifiers),

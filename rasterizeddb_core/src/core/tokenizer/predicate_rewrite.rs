@@ -8721,7 +8721,7 @@ fn date_columns_against_stamp_constants<'a>(
                 } else {
                     crate::core::value_codec::parse_timestamp_local_us(&text)?
                 };
-                (us.rem_euclid(86_400_000_000) != 0).then(|| us.div_euclid(86_400_000_000))
+                (!crate::core::date_input::begins_a_day(us)).then(|| us.div_euclid(86_400_000_000))
             });
             match (cast, off_midnight) {
                 (Some(at), Some(day)) => {

@@ -1,8 +1,7 @@
 //! Expressions and query shapes in every place a statement takes one: over
 //! no table, over each kind of table and over a join. Every answer and every
-//! refusal here is PostgreSQL 18's, but for two descriptions in `ROW_TYPES`: a
-//! table's whole row is a `record` here, and an array of them a `record[]`,
-//! where PostgreSQL names the table's own types.
+//! refusal here is PostgreSQL 18's. (A table's whole row is described with the
+//! table's own type, `type_round_tests`.)
 
 use super::correlated_subquery_tests::pg_rows;
 use super::owner_tests::{Session, ok, send, session};
@@ -753,8 +752,8 @@ const ROWS_REFUSED: &[Refusal] = &[
     ("SELECT ROW() = ROW()", "0A000", "cannot compare rows of zero length"),
 ];
 const ROW_TYPES: &[Types] = &[
-    ("SELECT ROW(1, 'a'), (a, b), t, t::text FROM t", &[2249, 2249, 2249, 25]),
-    ("SELECT array_agg(u), json_agg(DISTINCT u), max(u), count(u) FROM u", &[2287, 114, 2249, 20]),
+    ("SELECT ROW(1, 'a'), (a, b), t::text FROM t", &[2249, 2249, 25]),
+    ("SELECT json_agg(DISTINCT u), max(u), count(u) FROM u", &[114, 2249, 20]),
     ("SELECT x.r FROM (SELECT ROW(a, b) AS r FROM t) x", &[2249]),
     ("SELECT ARRAY[ROW(1, 2)], (ROW(1, 2)).f1", &[2287, 23]),
     ("SELECT v + NULL, NULL * v, v::smallint - NULL, v::real / NULL FROM u", &[23, 23, 21, 700]),

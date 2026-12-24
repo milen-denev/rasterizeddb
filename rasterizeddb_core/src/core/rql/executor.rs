@@ -4196,7 +4196,7 @@ pub async fn substitute_in_subqueries(
                     && <[u8; 8]>::try_from(c.data.into_slice()).is_ok_and(|b| {
                         // (An instant in a zone other than UTC is one at any
                         // hour: `subquery::compared_subquery_literal`.)
-                        i64::from_le_bytes(b).rem_euclid(86_400_000_000) != 0
+                        !crate::core::date_input::begins_a_day(i64::from_le_bytes(b))
                             || c.column_type == crate::core::db_type::DbType::DATETIME
                                 && !crate::core::session_zone::current().is_utc()
                     })
@@ -9874,7 +9874,7 @@ async fn retype_by_cast(
                 None => None,
             }
         }
-        _ => None,
+        _ => type_modifier::parse_catalogue_type(declared),
     };
     rewrite_rows(database, table_name, tx, move |definition, mut versions| {
         let Some(declared_column) = definition.columns.iter_mut().find(|c| c.name.eq_ignore_ascii_case(&column)) else {
@@ -9905,7 +9905,11 @@ async fn retype_by_cast(
                 let records = type_modifier::text_typmod_records(&column, time_typmod, &definition.type_modifiers);
                 definition.type_modifiers.extend(records);
             }
-            _ => {}
+            // A mark its former type left says nothing of the new one.
+            _ => {
+                let records = type_modifier::text_typmod_records(&column, None, &definition.type_modifiers);
+                definition.type_modifiers.extend(records);
+            }
         }
         let companion = nullable::flag_column_name(&column);
         versions.change(|version| {
@@ -10130,7 +10134,7 @@ async fn retype_using(
                 None => None,
             }
         }
-        _ => None,
+        _ => type_modifier::parse_catalogue_type(declared),
     };
     rewrite_rows(database, table_name, tx, move |definition, mut versions| {
         let Some(declared_column) = definition.columns.iter_mut().find(|c| c.name.eq_ignore_ascii_case(&column)) else {
@@ -10159,7 +10163,11 @@ async fn retype_using(
                 let records = type_modifier::text_typmod_records(&column, time_typmod, &definition.type_modifiers);
                 definition.type_modifiers.extend(records);
             }
-            _ => {}
+            // A mark its former type left says nothing of the new one.
+            _ => {
+                let records = type_modifier::text_typmod_records(&column, None, &definition.type_modifiers);
+                definition.type_modifiers.extend(records);
+            }
         }
         let companion = nullable::flag_column_name(&column);
         versions.change(|version| {
@@ -11095,7 +11103,7 @@ fn branch_rows_as(rows: Vec<u8>, columns: Option<&Vec<BranchColumn>>) -> Result<
                     .map_err(|e| unreadable(&e))?,
                 DbType::DATE => {
                     let days = <[u8; 4]>::try_from(cell.data.into_slice()).map(i32::from_be_bytes).map_err(|e| unreadable(&e))?;
-                    (i64::from(days) + i64::from(crate::core::pg_types::PG_EPOCH_DAYS)) * 86_400_000_000
+                    crate::core::date_input::day_start_us(days)
                 }
                 _ => continue,
             };
@@ -16977,7 +16985,7 @@ fn fold_constants_in_predicate_into(text: &str, refused: &mut Option<String>, pe
                 let wall = db_type == crate::core::db_type::DbType::TIMESTAMP || crate::core::rql::zoned::is_wall(&expr);
                 wrap(if !wall {
                     format!("{}::timestamptz", quote_sql(&show_timestamptz_us(us)))
-                } else if us.rem_euclid(86_400_000_000) == 0 {
+                } else if crate::core::date_input::begins_a_day(us) {
                     quote_sql(&format_timestamp_us(us))
                 } else {
                     format!("{}::timestamp", quote_sql(&format_timestamp_us(us)))
@@ -17020,7 +17028,7 @@ fn fold_constants_in_predicate_into(text: &str, refused: &mut Option<String>, pe
                 bytes,
                 db_type: db_type @ (crate::core::db_type::DbType::TIMESTAMP | crate::core::db_type::DbType::DATETIME),
             } if <[u8; 8]>::try_from(bytes.as_slice())
-                .is_ok_and(|b| i64::from_le_bytes(b).rem_euclid(86_400_000_000) != 0) =>
+                .is_ok_and(|b| !crate::core::date_input::begins_a_day(i64::from_le_bytes(b))) =>
             {
                 match crate::core::rql::subquery::value_to_literal(&db_type, &bytes) {
                     Some(literal) => wrap(format!(
@@ -25144,13 +25152,28 @@ async fn text_type_change(
         // A table with rows is converted by `retype_array` before this.
         return Ok(type_modifier::text_typmod_records(&field.name, wanted, &schema.type_modifiers));
     }
+    // `bigint` to `oid`, or back: its values as the new type counts them.
+    if field.db_type == DbType::I64 {
+        let wanted = type_modifier::parse_catalogue_type(declared);
+        if wanted == field.text_typmod() {
+            return Ok(Vec::new());
+        }
+        if wanted.is_some() && row_count > 0 {
+            let column = format!("\"{}\"", field.name.replace('"', "\"\""));
+            let probe = format!("SELECT 1 FROM {table_name} WHERE {column} < 0 OR {column} > 4294967295 LIMIT 1");
+            if !run_subquery(&probe, database, tx).await?.is_empty() {
+                return Err("OID out of range".to_string());
+            }
+        }
+        return Ok(type_modifier::text_typmod_records(&field.name, wanted, &schema.type_modifiers));
+    }
     if field.db_type != DbType::STRING {
         return Ok(Vec::new());
     }
     let wanted = match type_modifier::parse_text_typmod(declared) {
         Some(Ok(t)) => Some(t),
         Some(Err(e)) => return Err(e),
-        None => None,
+        None => type_modifier::parse_catalogue_type(declared),
     };
     let had = field.text_typmod();
     let legacy = type_modifier::is_legacy_bpchar(&field.name, &schema.type_modifiers);
@@ -25574,7 +25597,7 @@ async fn retype_numeric(
     let mut check_reading: Option<String> = None;
     if let NumericForm::Scaled { precision, scale } | NumericForm::Declared { precision, scale } = to {
         let cast = format!("::numeric({precision},{scale})");
-        for check in schema.checks.iter().filter(|c| !c.is_deleted && c.either(reads_column)) {
+        for check in schema.checks.iter().filter(|c| !c.is_deleted && !c.not_valid && c.either(reads_column)) {
             let normalized = crate::core::rql::check::normalize_expression(&check.said_here(Some(database.id), &schema.fields)?);
             let judged = crate::core::rql::check::suffix_columns(&normalized, std::slice::from_ref(&field.name), &cast);
             let probe = format!("SELECT 1 FROM {table_name} WHERE NOT ({judged}) LIMIT 1");
@@ -26039,9 +26062,9 @@ async fn held_column_only(
 }
 
 /// Whether a row of column-only `table_name` breaks a check, each judged as
-/// a write of it would be. The rows are all that are committed now, and
-/// `tx`'s own, whatever snapshot it has pinned: the check is to hold for
-/// every one.
+/// a write of it would be: the refusal of the first that does. The rows are
+/// all that are committed now, and `tx`'s own, whatever snapshot it has
+/// pinned: the check is to hold for every one.
 #[cfg(feature = "columnar")]
 async fn breaks_check(
     database: &Arc<Database>,
@@ -26050,7 +26073,7 @@ async fn breaks_check(
     name: &str,
     expression: &str,
     tx: TxId,
-) -> Result<bool, String> {
+) -> Result<Option<String>, String> {
     use crate::core::rql::nullable;
     let table = held_column_only(database, table_name).await?;
     let (read, scans) = {
@@ -26074,18 +26097,24 @@ async fn breaks_check(
             field.name
         ));
     }
+    // That of a column that becomes one of an enum names the value.
+    let labels = crate::core::rql::user_types::EnumCheck::of(name, expression, &schema.fields);
+    let mut refusal = None;
     let seen = table.visibility_now_for(tx);
-    crate::core::columnar::store::stored::each_row(&*table, &seen, &read, |rows| {
+    let broken = crate::core::columnar::store::stored::each_row(&*table, &seen, &read, |rows| {
         let compiled = compile_check_cached(expression, &schema.fields)?;
         for row in rows {
             if compiled.violated(row, &schema.fields, table_name, name)? {
+                refusal = labels.as_ref().and_then(|labels| labels.refused(row));
                 return Ok(true);
             }
         }
         Ok(false)
     })
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    let violated = || format!("check constraint \"{name}\" of relation \"{table_name}\" is violated by some row");
+    Ok(broken.then(|| refusal.unwrap_or_else(violated)))
 }
 
 /// `ALTER TABLE … ADD [CONSTRAINT name] CHECK (expression)`.
@@ -26158,41 +26187,113 @@ async fn add_check_constraint(
         Ok(_) => false,
     };
 
+    // `NOT VALID`: a row written from now on is held to it, those stored are
+    // not. A check kept unenforced judges no row, the stored ones included.
+    let not_valid = strip_not_valid(description).1;
+    let of_a_domain = name.starts_with(crate::core::rql::domains::CONSTRAINT_PREFIX);
+    if !unenforced
+        && !not_valid
+        && let Err(refusal) = Box::pin(existing_rows_keep_check(database, table_name, schema, &name, &expression, tx)).await
+    {
+        return ddl_error(&refusal);
+    }
+
+    let entry = crate::core::rql::check::CheckConstraint {
+        name,
+        expression,
+        written,
+        // A domain's is noted with the domain.
+        not_valid: not_valid && !of_a_domain,
+        is_deleted: false,
+    };
+    // §7 step 3: the reload's work, after the rows were checked under the
+    // same ACCESS EXCLUSIVE.
+    match database
+        .reload_with(table_name, |old| async move {
+            crate::core::rql::check::append(old.io_schema.clone(), &entry)
+                .await
+                .map_err(|e| e.to_string())
+        })
+        .await
+    {
+        Ok(()) => ddl_ok(0),
+        Err(failure) => reload_failed(failure, ""),
+    }
+}
+
+/// `VALIDATE CONSTRAINT` of a check added `NOT VALID`.
+async fn validate_check(
+    database: &Arc<Database>,
+    table_name: &str,
+    schema: &crate::core::row::schema::TableSchema,
+    check: crate::core::rql::check::CheckConstraint,
+    tx: TxId,
+) -> Vec<u8> {
+    // Its functions are the ones that exist now, as for a write.
+    let expression = match check.said_here(Some(database.id), &schema.fields) {
+        Ok(expression) => expression.into_owned(),
+        Err(e) => return ddl_error(&e),
+    };
+    match compile_check(&expression, &schema.fields) {
+        Err(reason) => {
+            return ddl_error(&format!("check constraint \"{}\" cannot be compiled: {}", check.name, reason));
+        }
+        // Judges no row written, so none that is stored either.
+        Ok(CompiledCheck::Unenforced(_)) => {}
+        Ok(_) => {
+            if let Err(refusal) = existing_rows_keep_check(database, table_name, schema, &check.name, &expression, tx).await {
+                return ddl_error(&refusal);
+            }
+        }
+    }
+    let entry = crate::core::rql::check::CheckConstraint { not_valid: false, ..check };
+    match database
+        .reload_with(table_name, |old| async move {
+            crate::core::rql::check::append(old.io_schema.clone(), &entry)
+                .await
+                .map_err(|e| e.to_string())
+        })
+        .await
+    {
+        Ok(()) => ddl_ok(0),
+        Err(failure) => reload_failed(failure, ""),
+    }
+}
+
+/// Tests the rows stored in `table_name` against a check, for `ADD CHECK`
+/// and `VALIDATE CONSTRAINT`: the refusal where one breaks it.
+async fn existing_rows_keep_check(
+    database: &Arc<Database>,
+    table_name: &str,
+    schema: &crate::core::row::schema::TableSchema,
+    name: &str,
+    expression: &str,
+    tx: TxId,
+) -> Result<(), String> {
+    let violated = format!("check constraint \"{name}\" of relation \"{table_name}\" is violated by some row");
     // A column-only table's rows are judged one by one, as a write is: a
     // query over them may be declined, and may read what a write is judged
     // by otherwise. (A row the check could not judge is said there too.)
     #[cfg(feature = "columnar")]
-    let judged = schema.special.is_column_only();
-    #[cfg(not(feature = "columnar"))]
-    let judged = false;
-    // A domain's check added `NOT VALID`: a row written from now on is held
-    // to it, those stored are not (`domains`).
-    let unvalidated = name.starts_with(crate::core::rql::domains::CONSTRAINT_PREFIX) && strip_not_valid(description).1;
-    #[cfg(feature = "columnar")]
-    if judged && !unenforced && !unvalidated {
+    if schema.special.is_column_only() {
         // What a function's body has bare is read in this session's zone.
-        let said = check_in_this_zone(&expression, &field_kinds(&schema.fields));
-        match Box::pin(breaks_check(database, table_name, schema, &name, &said, tx)).await {
-            Ok(false) => {}
-            Ok(true) => {
-                return ddl_error(&format!(
-                    "check constraint \"{}\" of relation \"{}\" is violated by some row",
-                    name, table_name
-                ));
-            }
-            Err(e) => return ddl_error(&format!("could not check the existing rows against \"{}\": {}", name, e)),
-        }
+        let said = check_in_this_zone(expression, &field_kinds(&schema.fields));
+        return match Box::pin(breaks_check(database, table_name, schema, name, &said, tx)).await {
+            Ok(None) => Ok(()),
+            Ok(Some(refusal)) => Err(refusal),
+            Err(e) => Err(format!("could not check the existing rows against \"{name}\": {e}")),
+        };
     }
-    let unenforced = unenforced || judged || unvalidated;
+    #[cfg(not(feature = "columnar"))]
+    let _ = schema;
 
     // A row for which it is false (NULL is not false) refuses the statement.
-    // A check kept unenforced judges no row, the stored ones included.
     // A stored row whose regex answer depends on the locale (non-ASCII text
     // under a locale class) is judged as a write judges it: a check where
     // that answer cannot change the result (`regex_calls_are_monotone`) is
     // judged with it UNKNOWN, any other is not judged for the row; either
     // way the rows not judged are said, once, as a WARNING (they were not).
-    let normalized = crate::core::rql::check::normalize_expression(&expression);
+    let normalized = crate::core::rql::check::normalize_expression(expression);
     // A check that is a CASE as a whole, as the row checks read it
     // (`case_as_logic`): in a WHERE as written it was "'m IS NULL' is
     // neither a column nor a value".
@@ -26211,8 +26312,8 @@ async fn add_check_constraint(
         (Some(u), false) => format!("SELECT 1 FROM {table_name} WHERE NOT ({normalized}) AND NOT ({u}) LIMIT 1"),
         _ => format!("SELECT 1 FROM {table_name} WHERE NOT ({normalized}) LIMIT 1"),
     };
-    let result = if unenforced { Ok(Vec::new()) } else { run_subquery(&probe, database, tx).await };
-    if let (Ok(rows), Some(u), false) = (&result, &uncertain, unenforced) {
+    let result = run_subquery(&probe, database, tx).await;
+    if let (Ok(rows), Some(u)) = (&result, &uncertain) {
         if rows.is_empty() {
             if let Ok(found) = run_subquery(&format!("SELECT count(*) FROM {table_name} WHERE {u}"), database, tx).await {
                 let n = found
@@ -26235,34 +26336,9 @@ async fn add_check_constraint(
         }
     }
     match result {
-        Ok(rows) if rows.is_empty() => {}
-        Ok(_) => {
-            return ddl_error(&format!(
-                "check constraint \"{}\" of relation \"{}\" is violated by some row",
-                name, table_name
-            ));
-        }
-        Err(e) => return ddl_error(&format!("could not check the existing rows against \"{}\": {}", name, e)),
-    }
-
-    let entry = crate::core::rql::check::CheckConstraint {
-        name,
-        expression,
-        written,
-        is_deleted: false,
-    };
-    // §7 step 3: the reload's work, after the rows were checked under the
-    // same ACCESS EXCLUSIVE.
-    match database
-        .reload_with(table_name, |old| async move {
-            crate::core::rql::check::append(old.io_schema.clone(), &entry)
-                .await
-                .map_err(|e| e.to_string())
-        })
-        .await
-    {
-        Ok(()) => ddl_ok(0),
-        Err(failure) => reload_failed(failure, ""),
+        Ok(rows) if rows.is_empty() => Ok(()),
+        Ok(_) => Err(violated),
+        Err(e) => Err(format!("could not check the existing rows against \"{name}\": {e}")),
     }
 }
 
@@ -26878,7 +26954,8 @@ async fn execute_alter_table_action(
         // A foreign key's rows checked now, as `ADD` would have checked
         // them without `NOT VALID` (23503 for the first orphan, nothing
         // written either way: no record says "not valid", so validating an
-        // already-valid key checks again and passes). A CHECK, UNIQUE or
+        // already-valid key checks again and passes). A CHECK added `NOT
+        // VALID` has its rows checked, and its record says so. A UNIQUE or
         // primary key was checked when it was added: a no-op. A name no
         // constraint has is 42704, as in PostgreSQL (P4 round 3): reported as
         // done, a migration validating the wrong name (an older binary's
@@ -26886,6 +26963,10 @@ async fn execute_alter_table_action(
         AlterAction::ValidateConstraint { name } => {
             let fk = schema.foreign_keys.iter().find(|fk| !fk.is_deleted && fk.name.eq_ignore_ascii_case(&name)).cloned();
             let Some(fk) = fk else {
+                let check = schema.checks.iter().find(|c| !c.is_deleted && c.not_valid && c.name.eq_ignore_ascii_case(&name)).cloned();
+                if let Some(check) = check {
+                    return Box::pin(validate_check(database, &plan.table_name, &schema, check, tx)).await;
+                }
                 if constraint_name_taken(&schema, &plan.table_name, &name) {
                     info!("ALTER TABLE {}: VALIDATE CONSTRAINT {name}: checked when it was added", plan.table_name);
                     return ddl_ok(0);

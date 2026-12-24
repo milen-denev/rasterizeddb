@@ -155,6 +155,8 @@ fn privilege_answer(function: &str, args: &str, session: &Session) -> Option<Str
         return None;
     }
     let superuser = session.superuser && role == session.user;
+    // The column, which may have a grant of its own.
+    let column = if base == 3 { name_argument(rest[1], session) } else { None };
     let holds = |object: &str, privilege: &str| -> bool {
         let (privilege, with_grant) = match privilege.strip_suffix(" WITH GRANT OPTION") {
             Some(base) => (base.trim(), true),
@@ -169,6 +171,7 @@ fn privilege_answer(function: &str, args: &str, session: &Session) -> Option<Str
                     p::may_grant(acl, &role, object, privilege)
                 } else {
                     p::allows(acl, &role, object, privilege)
+                        || column.as_ref().is_some_and(|c| p::granted_columns(acl, &role, object, privilege).contains(c))
                 }
             }
             "has_any_column_privilege" => {
@@ -193,6 +196,11 @@ fn privilege_answer(function: &str, args: &str, session: &Session) -> Option<Str
     if let Some(named) = name_argument(rest[0], session) {
         let object = crate::core::rql::sequence::sequence_name_of(named.split('(').next().unwrap_or(&named).trim());
         let yes = wanted.iter().any(|w| holds(&object, w));
+        // Which column is not known here (its number, an expression), and
+        // some have grants of their own.
+        if !yes && base == 3 && column.is_none() && wanted.iter().any(|w| !p::granted_columns(acl, &role, &object, w).is_empty()) {
+            return None;
+        }
         // Another role may be a superuser, which its memberships do not say.
         if !yes && function == "pg_has_role" && role != session.user {
             return Some(is_superuser(&role));

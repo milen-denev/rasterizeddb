@@ -445,6 +445,7 @@ const ENGINE_CATALOGUE_TABLES: &[&str] = &[
     // statement whether or not one was ever made.
     "__rdb_mysql_names",
     "__rdb_tds_names",
+    crate::core::rql::collations::COLLATION_TABLE,
 ];
 
 const _: () = assert!(ENGINE_CATALOGUE_TABLES.len() <= 32);

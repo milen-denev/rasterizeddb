@@ -612,3 +612,56 @@ async fn a_read_that_fails_at_a_late_row_gives_the_rows_before_it() {
 async fn send_frames(db: &Arc<Database>, s: &mut Session, sql: &str) -> Option<String> {
     super::owner_tests::send(db, s, sql).await.err().map(|e| code(&e).to_string())
 }
+
+/// PostgreSQL makes a cursor's rows when they are fetched, and an error at
+/// one of them is the first `FETCH`'s; what needs no row fails the `DECLARE`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_error_at_a_row_is_the_first_fetchs() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE kt (id INT PRIMARY KEY, v INT, s TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO kt VALUES (1, 0, 'x'), (2, 5, '7')").await;
+    for (query, want) in [
+        ("SELECT id FROM kt WHERE 10 / v > 1", "22012"),
+        ("SELECT id FROM kt WHERE v / 0 = 1", "22012"),
+        ("SELECT id FROM kt WHERE s::int = 1", "22P02"),
+        ("SELECT sum(10 / v) FROM kt", "22012"),
+        ("SELECT id FROM kt ORDER BY 10 / v", "22012"),
+        ("SELECT DISTINCT 10 / v FROM kt", "22012"),
+        ("SELECT row_number() OVER (ORDER BY 10 / v) FROM kt", "22012"),
+        ("SELECT id FROM kt WHERE id = (SELECT id FROM kt)", "21000"),
+        ("WITH w AS (SELECT 10 / v AS q FROM kt) SELECT sum(q) FROM w", "22012"),
+    ] {
+        let declare = format!("DECLARE c CURSOR FOR {query}");
+        for steps in [&["FETCH c"][..], &["MOVE c"], &["FETCH 0 FROM c", "FETCH ALL FROM c"]] {
+            ok(&db, &mut s, "BEGIN").await;
+            assert_eq!(tag(&db, &mut s, &declare).await, "DECLARE CURSOR", "{query}");
+            let (last, before) = steps.split_last().unwrap();
+            for sql in before {
+                assert!(ok(&db, &mut s, sql).await.is_empty(), "{query}: {sql}");
+            }
+            refused(&db, &mut s, last, want).await;
+            refused(&db, &mut s, "SELECT 1", "25P02").await;
+            ok(&db, &mut s, "ROLLBACK").await;
+        }
+        // Not read, it fails nothing.
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &declare).await;
+        ok(&db, &mut s, "INSERT INTO kt VALUES (3, 1, '1')").await;
+        ok(&db, &mut s, "CLOSE c").await;
+        ok(&db, &mut s, "COMMIT").await;
+        ok(&db, &mut s, "DELETE FROM kt WHERE id = 3").await;
+    }
+    for (query, want) in [
+        ("SELECT 1/0", "22012"),
+        ("SELECT id FROM kt WHERE 1/0 = 1", "22012"),
+        ("SELECT id FROM kt WHERE id = 'abc'", "22P02"),
+        ("SELECT id FROM kt WHERE nope = 1", "42703"),
+        ("SELECT id FROM nosuch WHERE 10 / id > 1", "42P01"),
+    ] {
+        ok(&db, &mut s, "BEGIN").await;
+        refused(&db, &mut s, &format!("DECLARE c CURSOR FOR {query}"), want).await;
+        refused(&db, &mut s, "SELECT 1", "25P02").await;
+        ok(&db, &mut s, "ROLLBACK").await;
+    }
+}

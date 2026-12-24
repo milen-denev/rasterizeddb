@@ -78,6 +78,7 @@ pub(crate) mod outer_columns;
 pub(crate) mod table_column_lists;
 pub(crate) mod reg_casts;
 pub(crate) mod domains;
+pub(crate) mod collations;
 pub mod user_types;
 pub mod truncate;
 pub(crate) mod case_marks;
@@ -128,6 +129,8 @@ pub(crate) mod shadow_lock;
 pub mod set_ops;
 /// A select item's alias written without `AS`.
 pub(crate) mod select_aliases;
+pub(crate) mod select_sets;
+pub(crate) mod kept_rows;
 /// The branches of a set operation, one at a time.
 pub(crate) mod set_branches;
 pub mod statement_snapshot;

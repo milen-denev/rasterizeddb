@@ -63,9 +63,12 @@ pub(crate) fn of_query(database: &Database, sql: &str, real: &dyn Fn(&str) -> Op
 fn may_hold_one(sql: &str) -> bool {
     let head = sql.trim_start();
     (starts_with_keyword(head, "SELECT") || starts_with_keyword(head, "WITH"))
-        && [&b"union"[..], b"intersect", b"except", b"coalesce", b"case", b"greatest", b"least", b"bpchar"]
-            .iter()
-            .any(|w| contains_ignore_ascii_case(sql, w))
+        && [
+            &b"union"[..], b"intersect", b"except", b"coalesce", b"case", b"greatest", b"least", b"bpchar", b"rollup", b"cube",
+            b"grouping", b"_value", b"lag", b"lead", b"array_agg",
+        ]
+        .iter()
+        .any(|w| contains_ignore_ascii_case(sql, w))
 }
 
 const SET_OPERATORS: &[&str] = &["UNION", "INTERSECT", "EXCEPT"];
@@ -116,10 +119,8 @@ fn rewrite(sql: &str, chars: &dyn Fn(&str) -> Option<Vec<(String, u32)>>) -> Opt
     if selects.is_empty() || operators + 1 != selects.len() {
         return None;
     }
-    if let [at] = selects[..]
-        && let Some(done) = (One { t, columns: &columns, others: &others, chars }).written(sql, at)
-    {
-        return Some(done);
+    if let [at] = selects[..] {
+        return (One { t, columns: &columns, others: &others, chars }).written(sql, at);
     }
     let mut branches = Vec::with_capacity(selects.len());
     for &at in &selects {
@@ -141,35 +142,27 @@ fn rewrite(sql: &str, chars: &dyn Fn(&str) -> Option<Vec<(String, u32)>>) -> Opt
         }
         edits.push((t.t[l].start, t.t[h - 1].end, out));
     };
-    if let [items] = &branches[..] {
-        for &(l, h, end) in items {
-            if gives(t, l, h, &columns) == Gives::Mixed {
-                write((l, h, end), false);
-            }
-        }
-    } else {
-        let width = branches[0].len();
-        let star = |&(l, h, _): &Item| h <= l || t.kind(h - 1) == Some(Kind::Star);
-        if branches.iter().any(|b| b.len() != width) || branches.iter().flatten().any(star) {
-            return None;
-        }
-        for at in 0..width {
-            let given: Vec<Gives> = branches.iter().map(|b| gives(t, b[at].0, b[at].1, &columns)).collect();
-            // The first that has a type says whether the column is `bpchar`.
-            let first = given.iter().find(|g| !matches!(g, Gives::Null | Gives::Constant)).copied();
-            let char_first = match first {
-                // Of one length, which the column then has.
-                Some(own @ Gives::Char(_)) if given.iter().all(|g| *g == own || *g == Gives::Null) && given[0] == own => continue,
-                Some(Gives::Char(_)) => true,
-                Some(Gives::Mixed) => false,
-                _ => continue,
-            };
-            for (branch, g) in branches.iter().zip(&given) {
-                match g {
-                    Gives::Char(_) | Gives::Mixed => write(branch[at], false),
-                    _ if char_first => write(branch[at], true),
-                    _ => {}
-                }
+    let width = branches[0].len();
+    let star = |&(l, h, _): &Item| h <= l || t.kind(h - 1) == Some(Kind::Star);
+    if branches.iter().any(|b| b.len() != width) || branches.iter().flatten().any(star) {
+        return None;
+    }
+    for at in 0..width {
+        let given: Vec<Gives> = branches.iter().map(|b| gives(t, b[at].0, b[at].1, &columns)).collect();
+        // The first that has a type says whether the column is `bpchar`.
+        let first = given.iter().find(|g| !matches!(g, Gives::Null | Gives::Constant)).copied();
+        let char_first = match first {
+            // Of one length, which the column then has.
+            Some(own @ Gives::Char(_)) if given.iter().all(|g| *g == own || *g == Gives::Null) && given[0] == own => continue,
+            Some(Gives::Char(_)) => true,
+            Some(Gives::Mixed) => false,
+            _ => continue,
+        };
+        for (branch, g) in branches.iter().zip(&given) {
+            match g {
+                Gives::Char(_) | Gives::Mixed => write(branch[at], false),
+                _ if char_first => write(branch[at], true),
+                _ => {}
             }
         }
     }
@@ -226,6 +219,21 @@ struct Source {
     alias: String,
     lo: usize,
     hi: usize,
+    /// The names a list gives its columns, and the token that closes it.
+    names: Option<(Vec<String>, usize)>,
+    /// The token in the `FROM` clause that gives it its alias.
+    named: usize,
+}
+
+/// What a query makes of the rows it reads.
+#[derive(Clone, Copy)]
+enum Shape {
+    /// One row of each, or one of all.
+    Rows,
+    /// `SELECT DISTINCT`.
+    Distinct,
+    /// The `GROUP` at this token.
+    Groups(usize),
 }
 
 /// The query of a statement that is no set operation.
@@ -238,6 +246,21 @@ struct One<'a> {
     chars: &'a dyn Fn(&str) -> Option<Vec<(String, u32)>>,
 }
 
+type Edits = Vec<(usize, usize, String)>;
+
+/// Adds those of `more` that `edits` has not: two items may read one column
+/// of a query.
+fn add(edits: &mut Edits, more: Edits) {
+    for edit in more {
+        if !edits.contains(&edit) {
+            edits.push(edit);
+        }
+    }
+}
+
+/// The calls that answer their first argument, or gather it.
+const KEEPS: &[&str] = &["max", "min", "any_value", "array_agg", "first_value", "last_value", "nth_value", "lag", "lead"];
+
 impl One<'_> {
     /// `sql` with the items written that a group, or a query in the `FROM`
     /// clause of the `SELECT` at `at`, has; `None` when it has none.
@@ -247,13 +270,23 @@ impl One<'_> {
         while hi > at && t.text(hi - 1) == ";" {
             hi -= 1;
         }
-        let edits = match (t.is(at + 1, "DISTINCT"), t.find(at, hi, &["GROUP"])) {
-            (true, Some(_)) => return None,
-            (true, None) => self.distinct(at, hi)?,
-            (false, Some(group)) => self.grouped(at, group, hi)?,
-            (false, None) => self.from_queries(at, hi)?,
-        };
-        Some(with_edits(sql, edits))
+        let mut edits = Vec::new();
+        match self.shape(at, hi)? {
+            Shape::Distinct => self.distinct(at, hi, &mut edits)?,
+            Shape::Groups(group) => self.grouped(at, group, hi, &mut edits)?,
+            Shape::Rows => self.rows(at, hi, &mut edits)?,
+        }
+        (!edits.is_empty()).then(|| with_edits(sql, edits))
+    }
+
+    fn shape(&self, at: usize, hi: usize) -> Option<Shape> {
+        let t = self.t;
+        let distinct = t.is(at + 1, "DISTINCT");
+        match t.find(at, hi, &["GROUP"]) {
+            None if distinct => (!t.is(at + 2, "ON")).then_some(Shape::Distinct),
+            None => Some(Shape::Rows),
+            Some(group) => (!distinct && t.is(group + 1, "BY")).then_some(Shape::Groups(group)),
+        }
     }
 
     fn mixed(&self, (l, h, _): Item) -> bool {
@@ -266,52 +299,252 @@ impl One<'_> {
         !(l..h).any(|i| t.is_any(i, &["OVER", "SELECT"]) || (t.is_any(i, AGGREGATES) && t.paren(i + 1)))
     }
 
-    /// One value of a group's, with its blanks. They are no part of the value
-    /// the group is told by: any of them stands for it.
-    fn of_group(&self, item: Item) -> (usize, usize, String) {
-        let t = self.t;
-        let (l, h, end) = item;
-        let mut out = format!("max({})", with_blanks(t.span(l, h)));
-        if h == end {
-            out.push_str(&format!(" AS {}", identifier(&output_name(t, item).unwrap_or_default())));
-        }
-        (t.t[l].start, t.t[h - 1].end, out)
+    /// Whether the column `name` is a `character(n)` of every table of the
+    /// statement that has one of the name.
+    fn is_char(&self, name: &str) -> bool {
+        self.columns.iter().any(|(c, _)| c.eq_ignore_ascii_case(name)) && !self.others.iter().any(|c| c.eq_ignore_ascii_case(name))
     }
 
-    fn grouped(&self, at: usize, group: usize, hi: usize) -> Option<Vec<(usize, usize, String)>> {
+    /// Puts `text`, the value of `item` with its blanks, in the item's place.
+    fn put(&self, item: Item, text: String, edits: &mut Edits) {
         let t = self.t;
-        let items = items(t, at, hi);
-        if !items.iter().any(|i| self.mixed(*i)) || items.iter().any(|i| is_star(t, *i)) || !t.is(group + 1, "BY") {
+        let (l, h, end) = item;
+        let alias = if h == end { format!(" AS {}", identifier(&output_name(t, item).unwrap_or_default())) } else { String::new() };
+        edits.push((t.t[l].start, t.t[h - 1].end, text + &alias));
+    }
+
+    /// The text of the expression `l..h` of the `SELECT` at `at`, a value
+    /// with its blanks in it: a `character(n)`, what keeps one, and a column
+    /// that a query of the `FROM` clause puts out as one, for which `edits`
+    /// is given that query's column more. `plain`: also of a column, whose
+    /// own length fills it where it is shown as it is.
+    #[allow(clippy::too_many_arguments)]
+    fn kept(&self, l: usize, h: usize, at: usize, hi: usize, plain: bool, edits: &mut Edits, depth: usize) -> Option<String> {
+        let t = self.t;
+        if h <= l || depth >= DEEPEST || t.is_any(l, &["SELECT", "WITH", "VALUES"]) {
             return None;
         }
-        let end = t.find(group + 2, hi, AFTER_GROUP).unwrap_or(hi);
-        let terms = t.split(group + 2, end);
-        // `ROLLUP`, `CUBE` and `GROUPING SETS` leave a key out of some groups.
-        let sets = |&(l, h): &(usize, usize)| h <= l || t.paren(l) || t.is_any(l, &["ALL", "DISTINCT", "ROLLUP", "CUBE", "GROUPING"]);
-        if terms.iter().any(sets) {
+        if let Some((table, name)) = as_column(t, l, h) {
+            let read = self.column(table.as_deref(), &name, at, hi, edits, depth + 1);
+            return read.or_else(|| (plain && self.through(table.as_deref(), &name, at, hi, depth + 1)).then(|| with_blanks(t.span(l, h))));
+        }
+        if t.paren(l) && t.t[l].mate == h - 1 {
+            return self.kept(l + 1, h - 1, at, hi, plain, edits, depth + 1).map(|inner| format!("({inner})"));
+        }
+        if t.is_any(l, KEEPS) && t.paren(l + 1) {
+            return self.kept_by_call(l, h, at, hi, plain, edits, depth);
+        }
+        if self.of_a_row((l, h, h)) && self.mixed((l, h, h)) {
+            return Some(with_blanks(t.span(l, h)));
+        }
+        // The values it may come from, the one that has the type first.
+        let from = if t.is_any(l, &["COALESCE", "GREATEST", "LEAST"]) && t.paren(l + 1) && t.t[l + 1].mate == h - 1 {
+            t.split(l + 2, h - 1)
+        } else if t.is(l, "CASE") && t.is(h - 1, "END") {
+            self.results(l, h - 1)
+        } else if plain && matches!(gives(t, l, h, &[]), Gives::Char(_)) {
+            return Some(with_blanks(t.span(l, h)));
+        } else {
+            return None;
+        };
+        let typed = |&&(a, b): &&(usize, usize)| !matches!(gives(t, a, b, &[]), Gives::Null | Gives::Constant);
+        let first = *from.iter().find(typed)?;
+        let mut parts = Vec::new();
+        for &(a, b) in &from {
+            match self.kept(a, b, at, hi, true, edits, depth + 1) {
+                Some(part) => parts.push((a, b, part)),
+                None if (a, b) == first => return None,
+                None => {}
+            }
+        }
+        parts.sort_by_key(|p| p.0);
+        let mut out = String::new();
+        let mut from = l;
+        for (a, b, part) in parts {
+            out.push_str(&format!("{} {part} ", t.span(from, a)));
+            from = b;
+        }
+        out.push_str(t.span(from, h));
+        Some(out)
+    }
+
+    /// `max(coalesce(c, 'zz')) FILTER (…) OVER (…)`: the call of the value
+    /// with its blanks.
+    #[allow(clippy::too_many_arguments)]
+    fn kept_by_call(&self, l: usize, h: usize, at: usize, hi: usize, plain: bool, edits: &mut Edits, depth: usize) -> Option<String> {
+        let t = self.t;
+        let close = t.t[l + 1].mate;
+        // Nothing but what belongs to the call after it.
+        let mut i = close + 1;
+        while i < h {
+            i = match () {
+                _ if t.is(i, "FILTER") && t.paren(i + 1) => t.next(i + 1),
+                _ if t.is(i, "OVER") => t.next(i + 1),
+                _ => return None,
+            };
+        }
+        let distinct = t.is(l + 2, "DISTINCT");
+        let from = l + 2 + usize::from(distinct);
+        let (_, to) = *t.split(from, close).first()?;
+        let to = t.find(from, to, &["ORDER"]).unwrap_or(to);
+        // Values that differ in their blanks alone are one, and a sort has
+        // to be by what is told apart.
+        if distinct && (as_column(t, from, to).is_none() || t.find(from, close, &["ORDER"]).is_some()) {
             return None;
         }
-        let mut edits = Vec::new();
-        for (n, &item) in items.iter().enumerate() {
-            if !self.mixed(item) {
+        // The greatest of a column's values is one of that column.
+        let own = t.is_any(l, &["MAX", "MIN"]) && !t.is(close + 1, "OVER") && as_column(t, from, to).is_some();
+        let value = self.kept(from, to, at, hi, plain || !own, edits, depth + 1)?;
+        Some(format!("{} {value} {}", t.span(l, from), t.span(to, h)))
+    }
+
+    /// The results of the `CASE` in `l..end`, that of its `ELSE` first, as
+    /// PostgreSQL has them for their type.
+    fn results(&self, l: usize, end: usize) -> Vec<(usize, usize)> {
+        let t = self.t;
+        let mut out = Vec::new();
+        let mut i = l + 1;
+        let mut nested = 0;
+        while i < end {
+            if t.is(i, "CASE") {
+                nested += 1;
+            } else if t.is(i, "END") && nested > 0 {
+                nested -= 1;
+            } else if nested == 0 && t.is_any(i, &["THEN", "ELSE"]) {
+                let (from, mut to, mut inner) = (i + 1, i + 1, 0);
+                while to < end && !(inner == 0 && t.is_any(to, &["WHEN", "ELSE"])) {
+                    inner += usize::from(t.is(to, "CASE"));
+                    inner -= usize::from(inner > 0 && t.is(to, "END"));
+                    to = t.next(to);
+                }
+                if t.is(i, "ELSE") {
+                    out.insert(0, (from, to));
+                } else {
+                    out.push((from, to));
+                }
+                i = to;
                 continue;
             }
-            if !self.of_a_row(item) {
-                return None;
-            }
-            edits.push(self.of_group(item));
-            // A term that names the item is its expression from here on: what
-            // the item gives is no key any more.
-            let alias = output_name(t, item);
-            for &(l, h) in terms.iter().filter(|(l, h)| *h == *l + 1) {
-                let ordinal = t.text(l).parse::<usize>() == Ok(n + 1);
-                let named = alias.is_some() && t.name(l) == alias;
-                if ordinal || (named && !self.is_input(&t.name(l)?, at, hi)?) {
-                    edits.push((t.t[l].start, t.t[h - 1].end, t.span(item.0, item.1).to_string()));
+            i = t.next(i);
+        }
+        out
+    }
+
+    /// Whether a column of the `SELECT` at `at` is a table's `character(n)`,
+    /// through any queries of the `FROM` clause.
+    fn through(&self, table: Option<&str>, name: &str, at: usize, hi: usize, depth: usize) -> bool {
+        if depth >= DEEPEST {
+            return false;
+        }
+        let Some((sources, alone)) = self.sources(at, hi) else { return self.is_char(name) };
+        let source = match table {
+            Some(table) => sources.iter().find(|s| s.alias == table),
+            None if alone => sources.first(),
+            None => None,
+        };
+        let Some(source) = source else { return self.is_char(name) };
+        let Some(select) = self.alone(source.lo, source.hi) else { return false };
+        let inner = items(self.t, select, source.hi);
+        let Some(n) = self.numbered(source, &inner, name) else { return false };
+        match as_column(self.t, inner[n].0, inner[n].1) {
+            Some((table, own)) => self.through(table.as_deref(), &own, select, source.hi, depth + 1),
+            None => false,
+        }
+    }
+
+    /// The keys of a `GROUP BY` in `lo..hi`, also those in a `ROLLUP`, a
+    /// `CUBE`, a `GROUPING SETS` or a set of them, and whether one is.
+    fn keys(&self, lo: usize, hi: usize, out: &mut Vec<(usize, usize)>, depth: usize) -> Option<bool> {
+        let t = self.t;
+        let mut sets = false;
+        for (l, h) in t.split(lo, hi) {
+            let l = if t.is_any(l, &["ALL", "DISTINCT"]) { l + 1 } else { l };
+            let inner = match () {
+                // An empty set.
+                _ if h <= l => continue,
+                _ if t.is_any(l, &["ROLLUP", "CUBE"]) && t.paren(l + 1) => Some(l + 1),
+                _ if t.is(l, "GROUPING") && t.is(l + 1, "SETS") && t.paren(l + 2) => Some(l + 2),
+                _ if t.paren(l) && t.t[l].mate == h - 1 => Some(l),
+                _ => None,
+            };
+            match inner {
+                Some(open) if depth < DEEPEST => {
+                    sets |= open > l;
+                    sets |= self.keys(open + 1, t.t[open].mate, out, depth + 1)?;
                 }
+                Some(_) => return None,
+                None => out.push((l, h)),
             }
         }
-        Some(edits)
+        Some(sets)
+    }
+
+    /// Whether `a` and `b` are the same tokens.
+    fn same(&self, a: (usize, usize), b: (usize, usize)) -> bool {
+        let t = self.t;
+        a.1 - a.0 == b.1 - b.0
+            && (0..a.1 - a.0).all(|k| {
+                let (x, y) = (t.text(a.0 + k), t.text(b.0 + k));
+                if t.kind(a.0 + k) == Some(Kind::Word) { x.eq_ignore_ascii_case(y) } else { x == y }
+            })
+    }
+
+    /// The value of an item of the `SELECT` at `at`, whose groups the `GROUP`
+    /// at `group` makes, with its blanks. They are no part of the value a
+    /// group is told by: any of the group's stands for it. The keys that name
+    /// the item by its place or its alias are its expression from here on,
+    /// as what it gives is no key any more.
+    fn of_group(&self, items: &[Item], n: usize, at: usize, group: usize, hi: usize, edits: &mut Edits) -> Option<String> {
+        let t = self.t;
+        let item = items[n];
+        let (l, h, _) = item;
+        let mut keys = Vec::new();
+        let end = t.find(group + 2, hi, AFTER_GROUP).unwrap_or(hi);
+        let sets = self.keys(group + 2, end, &mut keys, 0)?;
+        if !self.of_a_row(item) {
+            return self.kept(l, h, at, hi, sets, edits, 0);
+        }
+        let mut more = Vec::new();
+        let value = self.kept(l, h, at, hi, sets, &mut more, 0)?;
+        let alias = output_name(t, item);
+        let column = as_column(t, l, h).map(|(_, name)| name);
+        let mut is_key = false;
+        for &(a, b) in &keys {
+            let ordinal = b == a + 1 && t.text(a).parse::<usize>() == Ok(n + 1);
+            let named = b == a + 1 && t.name(a).is_some() && t.name(a) == alias;
+            // An input column's name is that column's in a `GROUP BY`.
+            if ordinal || (named && t.name(a) != column && !self.is_input(&t.name(a)?, at, hi)?) {
+                is_key = true;
+                more.push((t.t[a].start, t.t[b - 1].end, t.span(l, h).to_string()));
+            } else {
+                let own = as_column(t, a, b).map(|(_, name)| name);
+                is_key |= self.same((a, b), (l, h)) || (column.is_some() && own == column);
+            }
+        }
+        // A set without the key shows NULL; what is computed from several
+        // keys, or from one, is not told.
+        if sets && !is_key {
+            return None;
+        }
+        add(edits, more);
+        Some(match sets {
+            true => format!("CASE WHEN grouping({}) = 0 THEN max({value}) END", t.span(l, h)),
+            false => format!("max({value})"),
+        })
+    }
+
+    fn grouped(&self, at: usize, group: usize, hi: usize, edits: &mut Edits) -> Option<()> {
+        let t = self.t;
+        let items = items(t, at, hi);
+        if items.iter().any(|i| is_star(t, *i)) || items.len().saturating_mul(t.t.len()) > MOST_READ {
+            return None;
+        }
+        for (n, &item) in items.iter().enumerate() {
+            if let Some(value) = self.of_group(&items, n, at, group, hi, edits) {
+                self.put(item, value, edits);
+            }
+        }
+        Some(())
     }
 
     /// Whether `name` is a column of what the query reads, which a `GROUP BY`
@@ -320,43 +553,74 @@ impl One<'_> {
         let t = self.t;
         let from = t.find(at, hi, &["FROM"])?;
         let end = t.find(from + 1, hi, AFTER_FROM).unwrap_or(hi);
+        let (sources, alone) = self.sources(at, hi)?;
+        if alone {
+            let source = sources.first()?;
+            let inner = items(t, self.alone(source.lo, source.hi)?, source.hi);
+            if inner.iter().any(|i| is_star(t, *i)) {
+                return None;
+            }
+            return Some(self.numbered(source, &inner, name).is_some());
+        }
+        let mut found = false;
         for (l, h) in t.split(from + 1, end) {
             // A table with or without a name of its own, and no join.
             let plain = h == l + 1 || h == l + 2 || (h == l + 3 && t.is(l + 1, "AS"));
-            if !plain || (self.chars)(&t.name(l)?).is_none() {
+            if !plain {
                 return None;
             }
+            found |= (self.chars)(&t.name(l)?)?.iter().any(|(c, _)| c.eq_ignore_ascii_case(name));
         }
-        let is = |c: &str| c.eq_ignore_ascii_case(name);
-        Some(self.columns.iter().any(|(c, _)| is(c)) || self.others.iter().any(|c| is(c)))
+        Some(found)
     }
 
     /// `SELECT DISTINCT a, coalesce(c, 'zz')` as the groups of those values.
-    fn distinct(&self, at: usize, hi: usize) -> Option<Vec<(usize, usize, String)>> {
+    fn distinct(&self, at: usize, hi: usize, edits: &mut Edits) -> Option<()> {
         let t = self.t;
         let items = items(t, at, hi);
-        if t.is(at + 2, "ON") || !items.iter().any(|i| self.mixed(*i)) {
+        let mut made = Vec::new();
+        let mut shown = Vec::new();
+        for &item in &items {
+            if self.of_a_row(item)
+                && let Some(value) = self.kept(item.0, item.1, at, hi, false, &mut made, 0)
+            {
+                shown.push((item, value));
+            }
+        }
+        if shown.is_empty() || !self.as_groups(at, hi, &items, &mut made) {
             return None;
         }
-        let from = t.find(at, hi, &["FROM"])?;
+        add(edits, made);
+        for (item, value) in shown {
+            self.put(item, format!("max({value})"), edits);
+        }
+        Some(())
+    }
+
+    /// Writes the `SELECT DISTINCT` at `at` as one of groups.
+    fn as_groups(&self, at: usize, hi: usize, items: &[Item], edits: &mut Edits) -> bool {
+        let t = self.t;
+        let Some(from) = t.find(at, hi, &["FROM"]) else { return false };
         if t.find(from, hi, &["HAVING", "WINDOW", "FOR"]).is_some() {
-            return None;
+            return false;
         }
         let mut keys: Vec<&str> = Vec::new();
-        for &item in &items {
+        for &item in items {
             let (l, h, _) = item;
-            let text = t.span(l, h);
             // A constant is the same in every group.
             let constant = h == l + 1 && (t.is_any(l, &["NULL", "TRUE", "FALSE"]) || (t.name(l).is_none() && !is_star(t, item)));
             if constant {
                 continue;
             }
             if !(as_column(t, l, h).is_some() || (self.mixed(item) && self.of_a_row(item))) {
-                return None;
+                return false;
             }
-            keys.push(text);
+            keys.push(t.span(l, h));
         }
         let end = t.find(from, hi, &["ORDER", "LIMIT", "OFFSET", "FETCH"]).unwrap_or(hi);
+        if keys.is_empty() || end <= from + 1 {
+            return false;
+        }
         if t.is(end, "ORDER") {
             let to = t.find(end, hi, &["LIMIT", "OFFSET", "FETCH"]).unwrap_or(hi);
             for (l, h) in t.split(end + 2, to) {
@@ -364,51 +628,40 @@ impl One<'_> {
                 let term = t.span(l, h);
                 let listed = |i: &Item| t.span(i.0, i.1) == term || (h == l + 1 && t.name(l).is_some() && t.name(l) == output_name(t, *i));
                 if term.parse::<usize>().is_err() && !items.iter().any(listed) {
-                    return None;
+                    return false;
                 }
             }
         }
-        let mut edits: Vec<_> = items.iter().filter(|i| self.mixed(**i)).map(|i| self.of_group(*i)).collect();
         edits.push((t.t[at + 1].start, t.t[at + 1].end, String::new()));
         let last = t.t[end - 1].end;
         edits.push((last, last, format!(" GROUP BY {}", keys.join(", "))));
-        Some(edits)
+        true
     }
 
-    /// The items that are such columns of the queries in the `FROM` clause.
-    fn from_queries(&self, at: usize, hi: usize) -> Option<Vec<(usize, usize, String)>> {
+    /// The items of a query that gives a row for each it reads, or one.
+    fn rows(&self, at: usize, hi: usize, edits: &mut Edits) -> Option<()> {
         let t = self.t;
-        let from = t.find(at, hi, &["FROM"])?;
-        // Neither a query in brackets nor one of a `WITH`.
-        if !t.is(0, "WITH") && !(from..hi).any(|i| t.paren(i) && t.is(i + 1, "SELECT")) {
-            return None;
-        }
         let items = items(t, at, hi);
         // Each item reads the text again.
         if items.len().saturating_mul(t.t.len()) > MOST_READ {
             return None;
         }
-        let mut edits = Vec::new();
         for &item in &items {
-            let (l, h, end) = item;
+            let (l, h, _) = item;
             if is_star(t, item) {
-                self.star(item, at, hi, &mut edits);
-            } else if let Some((table, name)) = as_column(t, l, h) {
-                if let Some(read) = self.column(table.as_deref(), &name, at, hi, &mut edits, 0) {
-                    let alias = if h == end { format!(" AS {}", identifier(&name)) } else { String::new() };
-                    edits.push((t.t[l].start, t.t[h - 1].end, read + &alias));
-                }
-            } else if self.mixed(item) {
-                let alias = if h == end { format!(" AS {}", identifier(&output_name(t, item)?)) } else { String::new() };
-                edits.push((t.t[l].start, t.t[h - 1].end, format!("__rdb_shown({}){alias}", t.span(l, h))));
+                self.star(item, at, hi, edits);
+            } else if self.of_a_row(item) && self.mixed(item) {
+                self.put(item, format!("__rdb_shown({})", t.span(l, h)), edits);
+            } else if let Some(value) = self.kept(l, h, at, hi, false, edits, 0) {
+                self.put(item, value, edits);
             }
         }
-        (!edits.is_empty()).then_some(edits)
+        Some(())
     }
 
     /// Writes a `*` over one such query as its columns; not when it has no
     /// such column, or a name twice.
-    fn star(&self, (l, h, _): Item, at: usize, hi: usize, edits: &mut Vec<(usize, usize, String)>) {
+    fn star(&self, (l, h, _): Item, at: usize, hi: usize, edits: &mut Edits) {
         let t = self.t;
         let Some((sources, true)) = self.sources(at, hi) else { return };
         let [source] = &sources[..] else { return };
@@ -416,15 +669,9 @@ impl One<'_> {
         if h != l + 1 && !(h == l + 3 && t.name(l).as_ref() == Some(&source.alias)) {
             return;
         }
-        let Some(select) = self.plain(source.lo, source.hi) else { return };
+        let Some(select) = self.alone(source.lo, source.hi) else { return };
         let inner = items(t, select, source.hi);
-        let names: Option<Vec<String>> = inner.iter().map(|i| if is_star(t, *i) { None } else { output_name(t, *i) }).collect();
-        let Some(names) = names else { return };
-        if names.len().saturating_mul(t.t.len()) > MOST_READ
-            || names.iter().enumerate().any(|(n, name)| name == "?column?" || names[..n].contains(name))
-        {
-            return;
-        }
+        let Some(names) = self.expanded(source, &inner) else { return };
         let read: Vec<Option<String>> = names.iter().map(|name| self.column(None, name, at, hi, edits, 0)).collect();
         if read.iter().all(Option::is_none) {
             return;
@@ -438,18 +685,68 @@ impl One<'_> {
         edits.push((t.t[l].start, t.t[h - 1].end, written.join(", ")));
     }
 
+    /// What [`star`](Self::star) writes a `*` over `source` as, `None` where
+    /// it leaves the `*`.
+    fn expanded(&self, source: &Source, inner: &[Item]) -> Option<Vec<String>> {
+        let names = self.names(source, inner)?;
+        let fits = names.len().saturating_mul(self.t.t.len()) <= MOST_READ
+            && !names.iter().enumerate().any(|(n, name)| name == "?column?" || names[..n].contains(name));
+        fits.then_some(names)
+    }
+
+    /// Whether the `SELECT` at `at` would show a column more of `source`, or
+    /// join by it: by a `*` that is left as it is, its whole row (`SELECT s`,
+    /// `count(s.*)`), or a `NATURAL JOIN`.
+    fn shows_all(&self, source: &Source, inner: &[Item], alone: bool, at: usize, hi: usize) -> bool {
+        let t = self.t;
+        if t.find(at, hi, &["NATURAL"]).is_some() {
+            return true;
+        }
+        let of_it = |i: usize| t.name(i).as_ref() == Some(&source.alias);
+        // The stars of the list that are of it.
+        let mut stars: Vec<usize> = Vec::new();
+        for (l, h, _) in items(t, at, hi).into_iter().filter(|i| is_star(t, *i)) {
+            if h == l + 1 || (h == l + 3 && of_it(l)) {
+                stars.push(h - 1);
+            }
+        }
+        if !stars.is_empty() && !(alone && self.expanded(source, inner).is_some()) {
+            return true;
+        }
+        (at..hi).any(|k| {
+            of_it(k)
+                && k != source.named
+                && !(source.lo..source.hi).contains(&k)
+                && !(k > 0 && (t.kind(k - 1) == Some(Kind::Dot) || t.is(k - 1, "AS")))
+                && (t.kind(k + 1) != Some(Kind::Dot) || (t.kind(k + 2) == Some(Kind::Star) && !stars.contains(&(k + 2))))
+        })
+    }
+
+    /// The names of the columns `inner` of `source`, a list's first; `None`
+    /// when they are not all known.
+    fn names(&self, source: &Source, inner: &[Item]) -> Option<Vec<String>> {
+        let t = self.t;
+        let mut names = inner.iter().map(|i| if is_star(t, *i) { None } else { output_name(t, *i) }).collect::<Option<Vec<String>>>()?;
+        if let Some((given, _)) = &source.names {
+            for (name, given) in names.iter_mut().zip(given) {
+                name.clone_from(given);
+            }
+        }
+        Some(names)
+    }
+
+    /// Which of the columns `inner` of `source` is the one called `name`.
+    fn numbered(&self, source: &Source, inner: &[Item], name: &str) -> Option<usize> {
+        let names = self.names(source, inner)?;
+        let mut same = (0..names.len()).filter(|&n| names[n] == name);
+        let found = same.next()?;
+        same.next().is_none().then_some(found)
+    }
+
     /// What reads the column `name` of the `SELECT` at `at` with its blanks,
     /// when it is such a value in a query of the `FROM` clause; `edits` is
     /// given the column that query puts it out in.
-    fn column(
-        &self,
-        table: Option<&str>,
-        name: &str,
-        at: usize,
-        hi: usize,
-        edits: &mut Vec<(usize, usize, String)>,
-        depth: usize,
-    ) -> Option<String> {
+    fn column(&self, table: Option<&str>, name: &str, at: usize, hi: usize, edits: &mut Edits, depth: usize) -> Option<String> {
         if depth >= DEEPEST {
             return None;
         }
@@ -460,37 +757,48 @@ impl One<'_> {
             None if alone => sources.first()?,
             None => return None,
         };
-        let select = self.plain(source.lo, source.hi)?;
+        let select = self.alone(source.lo, source.hi)?;
         let inner = items(t, select, source.hi);
-        if inner.iter().any(|i| is_star(t, *i)) {
+        let n = self.numbered(source, &inner, name)?;
+        // The list takes a name for each column, the one more too.
+        if source.names.as_ref().is_some_and(|(given, _)| given.len() != inner.len()) {
             return None;
         }
-        let mut same = inner.iter().filter(|i| output_name(t, **i).as_deref() == Some(name));
-        let (item, None) = (*same.next()?, same.next()) else { return None };
-        let read = match as_column(t, item.0, item.1) {
-            Some((table, own)) => self.column(table.as_deref(), &own, select, source.hi, edits, depth + 1)?,
-            None if self.mixed(item) && self.of_a_row(item) => with_blanks(t.span(item.0, item.1)),
-            None => return None,
+        if self.shows_all(source, &inner, alone, at, hi) {
+            return None;
+        }
+        let mut more = Vec::new();
+        let (l, h, _) = inner[n];
+        let read = match self.shape(select, source.hi)? {
+            Shape::Rows => self.kept(l, h, select, source.hi, false, &mut more, depth + 1)?,
+            Shape::Groups(group) => self.of_group(&inner, n, select, group, source.hi, &mut more)?,
+            Shape::Distinct => {
+                if !self.of_a_row(inner[n]) {
+                    return None;
+                }
+                let value = self.kept(l, h, select, source.hi, false, &mut more, depth + 1)?;
+                if !self.as_groups(select, source.hi, &inner, &mut more) {
+                    return None;
+                }
+                format!("max({value})")
+            }
         };
         let hidden = identifier(&format!("__shown_{name}"));
         // Behind the last item, once for all that read it.
         let end = t.t[inner.last()?.2 - 1].end;
-        let put = format!(", {read} AS {hidden}");
-        if !edits.iter().any(|(lo, _, text)| *lo == end && *text == put) {
-            edits.push((end, end, put));
+        more.push((end, end, format!(", {read} AS {hidden}")));
+        if let Some((_, close)) = &source.names {
+            let close = t.t[*close].start;
+            more.push((close, close, format!(", {hidden}")));
         }
+        add(edits, more);
         Some(format!("{}.{hidden}", identifier(&source.alias)))
     }
 
-    /// The `SELECT` of the query in `lo..hi`, when it is one that a column
-    /// more changes nothing of.
-    fn plain(&self, lo: usize, hi: usize) -> Option<usize> {
+    /// The `SELECT` of the query in `lo..hi`, when it is one of its own.
+    fn alone(&self, lo: usize, hi: usize) -> Option<usize> {
         let t = self.t;
-        let alone = t.is(lo, "SELECT")
-            && !t.is(lo + 1, "DISTINCT")
-            && t.find(lo, hi, SET_OPERATORS).is_none()
-            && t.find(lo, hi, &["GROUP", "INTO"]).is_none();
-        alone.then_some(lo)
+        (t.is(lo, "SELECT") && t.find(lo, hi, SET_OPERATORS).is_none() && t.find(lo, hi, &["INTO"]).is_none()).then_some(lo)
     }
 
     /// The queries in the `FROM` clause of the `SELECT` at `at`, and whether
@@ -508,32 +816,47 @@ impl One<'_> {
             let found = if !begins {
                 None
             } else if t.paren(i) && t.is(i + 1, "SELECT") {
-                Some((None, i + 1, t.t[i].mate))
+                Some((None, i + 1, t.t[i].mate, None))
             } else {
                 t.name(i).and_then(|name| {
                     let w = with.iter().find(|w| w.name == name)?;
-                    // Read once, and under its own names: a column more is
-                    // in the way of nothing else.
+                    // Read once: a column more is in the way of nothing else.
                     let uses = (0..t.t.len())
                         .filter(|&k| t.name(k).as_ref() == Some(&name) && t.kind(k + 1) != Some(Kind::Dot))
                         .count();
-                    let once = !w.recursive && w.names.is_none() && uses == 2;
-                    once.then_some((Some(name), w.lo, w.hi))
+                    if w.recursive || uses != 2 {
+                        return None;
+                    }
+                    let names = match &w.names {
+                        // `w (x) AS NOT MATERIALIZED (…)`.
+                        Some(names) => {
+                            let closes = (0..w.lo.checked_sub(1)?).rev().find(|&k| t.kind(k) == Some(Kind::Close))?;
+                            Some((names.clone(), closes))
+                        }
+                        None => None,
+                    };
+                    Some((Some(name), w.lo, w.hi, names))
                 })
             };
             let next = t.next(i);
-            if let Some((own, lo, inner)) = found {
+            if let Some((own, lo, inner, mut names)) = found {
                 let mut k = if t.is(next, "AS") { next + 1 } else { next };
                 let word = k < end && !t.is_any(k, NOT_AN_ALIAS);
                 let alias = if word { t.name(k) } else { None };
+                let named = if alias.is_some() { k } else { i };
                 if alias.is_some() {
                     k += 1;
                 }
-                // A list of names after it would have one too few.
-                if !(k < end && t.paren(k))
-                    && let Some(alias) = alias.or(own)
-                {
-                    out.push(Source { alias, lo, hi: inner });
+                let mut read = true;
+                if k < end && t.paren(k) {
+                    let given: Option<Vec<String>> = t.split(k + 1, t.t[k].mate).into_iter().map(|(l, _)| t.name(l)).collect();
+                    // One list more than the query's own is not followed.
+                    read = names.is_none() && given.is_some();
+                    names = given.map(|given| (given, t.t[k].mate));
+                    k = t.next(k);
+                }
+                if read && let Some(alias) = alias.or(own) {
+                    out.push(Source { alias, lo, hi: inner, names, named });
                     alone = i == from + 1 && k == end;
                 }
             }
@@ -655,11 +978,57 @@ mod tests {
             "WITH w AS (SELECT coalesce(c, d) AS x, id FROM t) SELECT * FROM w",
             "WITH w AS (SELECT coalesce(c, d) AS x, id, ~coalesce(c, d)~ AS __shown_x FROM t) SELECT w.__shown_x AS x, w.id AS id FROM w",
         );
+        check(
+            "SELECT u.*, s.x FROM (SELECT coalesce(c, d) AS x FROM t) AS s, u ORDER BY s.x",
+            "SELECT u.*, s.__shown_x AS x FROM (SELECT coalesce(c, d) AS x, ~coalesce(c, d)~ AS __shown_x FROM t) AS s, u ORDER BY s.x",
+        );
         // Through two, beside a table, and read twice.
         check(
             "SELECT s.x, s.x AS y FROM t JOIN (SELECT x FROM (SELECT coalesce(c, d) AS x FROM t) q) s ON true",
             "SELECT s.__shown_x AS x, s.__shown_x AS y FROM t JOIN (SELECT x, q.__shown_x AS __shown_x \
              FROM (SELECT coalesce(c, d) AS x, ~coalesce(c, d)~ AS __shown_x FROM t) q) s ON true",
+        );
+    }
+
+    #[test]
+    fn a_grouping_set_shows_it_where_it_has_the_key() {
+        check(
+            "SELECT coalesce(c, d), count(*) FROM t GROUP BY ROLLUP (1)",
+            "SELECT CASE WHEN grouping(coalesce(c, d)) = 0 THEN max(~coalesce(c, d)~) END AS coalesce, count(*) \
+             FROM t GROUP BY ROLLUP (coalesce(c, d))",
+        );
+        check(
+            "SELECT c, v, count(*) FROM t GROUP BY GROUPING SETS ((c, v), ())",
+            "SELECT CASE WHEN grouping(c) = 0 THEN max(~c~) END AS c, v, count(*) FROM t GROUP BY GROUPING SETS ((c, v), ())",
+        );
+    }
+
+    #[test]
+    fn a_call_that_keeps_a_value_keeps_its_blanks() {
+        check("SELECT id, coalesce(max(c), 'zz') AS x FROM t GROUP BY id", "SELECT id, coalesce( max( ~c~ ) , 'zz') AS x FROM t GROUP BY id");
+        check(
+            "SELECT lag(c, 1) OVER (ORDER BY id) AS x, max(c) AS m FROM t",
+            "SELECT lag( ~c~ , 1) OVER (ORDER BY id) AS x, max(c) AS m FROM t",
+        );
+    }
+
+    #[test]
+    fn a_column_of_a_query_is_grouped_and_renamed() {
+        check(
+            "SELECT x, count(*) FROM (SELECT coalesce(c, d) AS x FROM t) s GROUP BY x",
+            "SELECT max(s.__shown_x) AS x, count(*) FROM (SELECT coalesce(c, d) AS x, ~coalesce(c, d)~ AS __shown_x FROM t) s GROUP BY x",
+        );
+        check(
+            "SELECT DISTINCT x FROM (SELECT coalesce(c, d) FROM t) s (x)",
+            "SELECT  max(s.__shown_x) AS x FROM (SELECT coalesce(c, d), ~coalesce(c, d)~ AS __shown_x FROM t) s (x, __shown_x) GROUP BY x",
+        );
+        check(
+            "WITH w (x) AS (SELECT coalesce(c, d) FROM t) SELECT x FROM w",
+            "WITH w (x, __shown_x) AS (SELECT coalesce(c, d), ~coalesce(c, d)~ AS __shown_x FROM t) SELECT w.__shown_x AS x FROM w",
+        );
+        check(
+            "SELECT x FROM (SELECT DISTINCT coalesce(c, d) AS x FROM t) s",
+            "SELECT s.__shown_x AS x FROM (SELECT  coalesce(c, d) AS x, max(~coalesce(c, d)~) AS __shown_x FROM t GROUP BY coalesce(c, d)) s",
         );
     }
 
@@ -675,16 +1044,24 @@ mod tests {
             "SELECT DISTINCT ON (id) coalesce(c, 'zz') FROM t",
             "SELECT DISTINCT coalesce(c, 'zz'), max(c) OVER () FROM t",
             "SELECT DISTINCT coalesce(c, 'zz') FROM t ORDER BY lower(c)",
-            "SELECT coalesce(c, 'zz') FROM t GROUP BY ROLLUP (1)",
+            // What a set without `c` shows is not told by the key.
+            "SELECT coalesce(c, 'zz') FROM t GROUP BY ROLLUP (c)",
             // Which of the two `z` a column is not told.
             "SELECT coalesce(c, 'zz') AS z FROM t, u GROUP BY z",
             "SELECT x FROM (SELECT coalesce(v, 'zz') AS x FROM t) s",
-            "SELECT x FROM (SELECT coalesce(c, 'zz') AS x FROM t) s (x)",
-            "SELECT x FROM (SELECT DISTINCT coalesce(c, 'zz') AS x FROM t) s",
+            "SELECT x FROM (SELECT c FROM t UNION SELECT d FROM t) s (x)",
+            "SELECT coalesce((SELECT 'a'::char(3)), max(c)) FROM t",
             "SELECT * FROM (SELECT c, v FROM t) s",
             "WITH w AS (SELECT coalesce(c, 'zz') AS x FROM t) SELECT a.x FROM w a, w b",
-            "WITH w (x) AS (SELECT coalesce(c, 'zz') FROM t) SELECT x FROM w",
             "SELECT coalesce(c, 'zz') INTO v FROM t",
+            // The column more would be seen.
+            "SELECT *, s.x FROM (SELECT coalesce(c, d) AS x FROM t) s JOIN u ON true",
+            "SELECT s.*, u.id, s.x FROM (SELECT coalesce(c, d) AS x FROM t) s, u",
+            "SELECT *, x FROM (SELECT coalesce(c, d) AS x, 1, 2 FROM t) s",
+            "SELECT row_to_json(s), s.x FROM (SELECT coalesce(c, d) AS x FROM t) s",
+            "SELECT s, x FROM (SELECT coalesce(c, d) AS x FROM t) AS s",
+            "SELECT x, count(s.*) OVER () FROM (SELECT coalesce(c, d) AS x FROM t) s",
+            "SELECT s.x FROM (SELECT coalesce(c, d) AS x FROM t) s NATURAL JOIN (SELECT coalesce(c, d) AS x FROM t) q",
         ] {
             assert_eq!(rewrite(sql, &chars), None, "{sql}");
         }

@@ -187,6 +187,8 @@ A `varchar(n)`, a `numeric(p,s)` and a `char(n)` are described with their
 length or precision, as in PostgreSQL, also when the column is read through a
 derived table, `LATERAL`, a `WITH`, a set operation, a view, a scalar subquery
 or a temporary table, or comes out of a cast, `coalesce`, `CASE` or an array.
+So are the digits of a `timestamp(p)` and a `time(p)`. `CREATE TABLE ... AS`
+declares its columns with them.
 
 The catalogues' columns are `oid`, `name`, `"char"` and arrays of these on the
 wire, those of `information_schema` `name` and `varchar`; `x::oid`, `x::name`
@@ -195,10 +197,16 @@ driver reads them as from PostgreSQL: tokio-postgres takes a `u32` for an `oid`
 and an `i8` for a `"char"`, asyncpg gives a `"char"` as `bytes`. Underneath they
 are `bigint` and `text`, so:
 
-- a column that a user's table declares `oid` or `name` is `bigint` or `text`;
-- `(-1)::oid` prints `-1` in the text form, and `99999999999::oid` is not
-  refused there (in the binary form it is, XX001);
-- `x::oid` with no alias is a column named `int8`;
+- a column that a table declares `oid` or `name` is described as one, and an
+  `oid` takes what fits 32 bits (`-1` is 4294967295 there, a larger number is
+  22003); one declared before 1.2.10 stays `bigint` or `text` until `ALTER
+  COLUMN ... TYPE oid`. A `name` is not cut at 63 bytes, and a column cannot be
+  declared `"char"`;
+- a constant that is no `oid` is refused (22003, 22P02), as is a sign before
+  one (`-1::oid`, 42883; `(-1)::oid` is 4294967295), but a computed value
+  past 32 bits is not in the text form (in the binary form it is, XX001);
+- `x::regclass` and the other `reg` types but `regtype` are described as
+  `text`, and `xmin` is a `bigint`: a row's version here has more than 32 bits;
 - a cursor's `FETCH` is described as `bigint` and `text`, as are a function's
   results; an enum is `text`, below.
 
@@ -250,17 +258,32 @@ derived table, `CASE`, `COALESCE`, `NULLIF`, `GREATEST`/`LEAST`, and a
 resolves that column to `bpchar`, so `'ab'` and `'ab  '` are one row).
 Where such a column has no length of its own (`COALESCE(c, 'zz')`, a `CASE`
 over two lengths, a `UNION` of `char(4)` and `char(6)`), each value a client
-is sent has the blanks of its own length, also out of a group, a derived
-table, a `WITH` query, a cursor or a `COPY`. Its blanks are lost where it was
+is sent has the blanks of its own length, also out of a group, a `ROLLUP`, an
+aggregate or window function that answers it, a derived table, a `WITH` query,
+a cursor, a prepared statement or a `COPY`. Its blanks are lost where it was
 stored in a `bpchar` column without a length (`CREATE TABLE … AS` makes one of
-it), and where the list groups by it through a set operation, a `ROLLUP` or
-another derived table with a `DISTINCT` or a `GROUP BY` of its own.
+it), and where it is read out of a set operation in a `FROM` clause, a view or
+a `WITH` query that is read more than once.
 
 A `timestamp(p)`, `timestamptz(p)`, `time(p)`, `timetz(p)` or `interval(p)`
 column rounds what is written to it to `p` fractional digits, on every write
 path, and `ALTER COLUMN … TYPE` to a narrower precision rounds the stored
 values. A timestamp written with more than six fractional digits is rounded
 to the microsecond, ties to even, as PostgreSQL rounds it (it was cut).
+
+An interval is read in PostgreSQL's forms: units, the SQL standard's (`'1-2'`,
+`'3 4:05:06'`, `INTERVAL '1 2' DAY TO HOUR`) and ISO 8601's, with and without
+its letters. `interval <fields>` says what a number without a unit is, in a cast,
+a typed literal and a value written for such a column: `'5'` is five hours in an
+`interval hour` column, where before 1.2.10 it was stored as none.
+
+A `date`, a `timestamp` and a `timestamptz` hold `infinity` and `-infinity`,
+the ends of their range as in PostgreSQL, on the wire too. An interval has no
+infinity here, and a `numeric` none, so `'infinity'::interval`, `age` and the
+difference of two infinite timestamps are refused, and `extract` of a field that
+only grows (`year`, `epoch`, `julian`) is too. Releases before 1.2.10 refused
+to store an infinity. The MySQL and SQL Server front ends have none: they refuse the
+word, and show one stored by a PostgreSQL client as the word.
 
 A `bit(n)` column takes bit strings of exactly `n` bits (22026) and a `bit
 varying(n)` one up to `n` (22001), on every write path; the length is in
@@ -490,8 +513,8 @@ its elements in the same way. A value keeps its
 type through a derived table, a `WITH` query, a view, `coalesce`, `CASE` and
 the like, `CREATE TABLE … AS` makes its columns of the type its query gives
 them, and `pg_typeof` names it. `ALTER COLUMN … TYPE mood USING c::mood`
-changes a column to the type (not one of a table that is `USING
-column_only`), and `TYPE text` changes it back. `enum_first`, `enum_last` and `enum_range` (one
+changes a column to the type, and `TYPE text` changes it back (of a table
+that is `USING column_only`, a text column by its own value alone). `enum_first`, `enum_last` and `enum_range` (one
 or two arguments) answer from the labels. A constant or a parameter compared
 with a value of the type that is no label is refused, as is one written to a
 column (22P02, `invalid input value for enum mood: "glad"`). A column holds the label as `text`, kept to the labels by a hidden
@@ -505,8 +528,9 @@ Where it differs from PostgreSQL:
 - A view made by 1.2.9 or earlier says `text` where its query named the type,
   until it is dropped and created again.
 - A row's column is typed `text` on the wire.
-- The labels of a type a column has are kept in a constraint of at most 512
-  characters: a column of a type with more is refused.
+- The labels of a type a column has are kept in a constraint of at most 16 KiB,
+  as is every CHECK: a column of a type with more is refused. Releases before
+  1.2.10 do not read one of more than 512 bytes.
 
 ### Domains
 
@@ -538,7 +562,11 @@ SCHEMA public`, which `pg_dump` writes, change nothing.
 
 Where it differs from PostgreSQL:
 
-- An array of a domain is one of its base type in a column.
+- An array of a domain is one of its base type in a column, and a domain over
+  such an array is refused (0A000).
+- A domain over a domain asks what both ask, and `ALTER DOMAIN` of the inner
+  one changes the columns of the outer. The catalogues name the innermost base
+  type as `typbasetype`, and list the inner one's checks at the outer one too.
 - `ALTER DOMAIN … SET SCHEMA` another schema is refused (0A000). A column
   whose own default is written the same as the domain's follows `SET
   DEFAULT` as if it had none.
@@ -571,8 +599,12 @@ What differs from PostgreSQL:
   without a cursor, but the client reads the result in parts. A select-list
   expression that fails at a late row (a division by zero) fails the `FETCH`, or
   the `Execute` with a row limit, that reaches that row, as in PostgreSQL. An
-  error in a `WHERE`, a sort, `DISTINCT`, an aggregate or a window, and any error
-  of a `WITH HOLD` cursor, is the `DECLARE`'s (or the first `Execute`'s).
+  error at a row in a `WHERE`, a sort, `DISTINCT`, an aggregate or a window is
+  the first `FETCH`'s that asks for a row (or the first `Execute`'s), where
+  PostgreSQL gives the rows a `WHERE` passed before it. It is the `DECLARE`'s
+  for a `WITH HOLD` cursor, which PostgreSQL fails at the `COMMIT`, and for a
+  query that calls a function made with `CREATE FUNCTION`, or that reads a
+  view in a database that has such functions.
 - **Memory.** A cursor holds up to 1 MB of rows in memory, and the cursors of a
   session 8 MB. The rest goes to a temporary file in the database's directory
   (`RDB_SPILL_DIR` names another), which may take half of the free disk space
@@ -947,7 +979,9 @@ What a database written by an older binary holds, read by this one:
 A check refuses a row only when it is FALSE, as in PostgreSQL: a NULL result
 passes, so `CHECK (x > 0)` and `CHECK (x IS NULL OR x > 0)` both take a NULL
 `x`. It is judged on `INSERT`, on `UPDATE` (against the row as it will be
-stored) and over the stored rows by `ALTER TABLE … ADD CONSTRAINT … CHECK`,
+stored) and over the stored rows by `ALTER TABLE … ADD CONSTRAINT … CHECK`
+(with `NOT VALID` they are left for `VALIDATE CONSTRAINT`, and
+`pg_constraint.convalidated` is false until then),
 all three the same way: a row violates the check when `NOT (check)` holds,
 evaluated as a `WHERE` clause would be. An `UPDATE` is judged on the rows it
 writes, so one that matches no row breaks no check. A row that breaks several
@@ -1694,7 +1728,7 @@ the native protocol, and the MySQL and SQL Server front ends.
     `PROCEDURE` and `ROUTINE`, with `WITH GRANT OPTION` and
     `REVOKE … CASCADE`. A REVOKE that would leave dependent grants is
     refused unless it says `CASCADE`.
-  - Column privileges (`GRANT SELECT (a, b) ON t`) are checked by the
+  - Column privileges (`GRANT SELECT (a, b) ON t`, a table or a view) are checked by the
     columns a statement reads, in a query and in what an INSERT, UPDATE or
     DELETE reads (`WHERE`, a `SET` value, `ON CONFLICT`, `RETURNING`). A
     role that may write a table but not read it needs SELECT on those
@@ -1981,7 +2015,7 @@ sequences, views, triggers, `MERGE`, `DO` blocks, `PREPARE`/`EXECUTE`,
 alias (`FROM t AS x(a, b)`), `^@`, `OVERLAPS`, a literal's `::regclass` /
 `::regtype` (a name, a name with a modifier, an oid written as a number, an
 enum's or a domain's name; 42704 for a name no type has), `to_regclass`
-and `to_regtype`, `CREATE TABLE … AS` over a `SELECT`, `TABLE`, `VALUES` or a parenthesised
+and `to_regtype`, `CREATE TABLE … [USING method] [WITH (…)] AS` over a `SELECT`, `TABLE`, `VALUES` or a parenthesised
 query, `pg_get_viewdef`, and a set operation whose branches are in
 parentheses (with correlated subqueries or `EXISTS` in them, as a group
 `(a UNION b) INTERSECT c`, as a CTE's body, a derived table or an `INSERT`'s
@@ -2000,10 +2034,12 @@ source) all run now and are no longer gaps. What is still missing:
 - **DDL**: `UNIQUE NULLS NOT DISTINCT`.
   `PARTITION BY RANGE`/`LIST` is built with limits (key columns only, no
   sub-partitioning): `docs/declarative-partitioning.md`.
-- **Subscripts**: `UPDATE … SET js['k'][0] = …, a[2] = …, a[1:2] = …` is
-  supported. An array here starts at 1, so an assignment that would make one
-  start elsewhere is refused (0A000), as is a slice of a multidimensional
-  array; a subscript in an `INSERT`'s column list is not supported.
+- **Subscripts**: `UPDATE … SET js['k'][0] = …, a[2] = …, a[1:2] = …`,
+  `INSERT INTO t (id, a[1], a[2]) …`, slices of arrays of any number of
+  dimensions and arrays that do not start at 1 (`'[2:4]={1,2,3}'`) are
+  supported. An `INSERT` of elements from a query needs the query's columns
+  written out: from a `SELECT *` it is refused (0A000). `FOREACH … SLICE n`
+  is not supported.
 - **Queries**: a set operation of a `date` column and a `timestamp` column
   is refused (0A000; cast the date, `d::timestamp`), where PostgreSQL makes
   the date a timestamp; values of different type
@@ -2033,19 +2069,37 @@ source) all run now and are no longer gaps. What is still missing:
   column change nothing. A row, `ROW(a, b)`, `(a, b)` or a table's whole row
   (`SELECT t FROM t`), is a value of type `record`: shown, sent and copied as
   PostgreSQL's, compared, sorted, grouped, and taken by `array_agg`,
-  `json_agg` and `to_json`. A table's row is described as `record` too, where
-  PostgreSQL names the table's own type, and no column may be of one
-  (`CREATE TABLE … AS SELECT t FROM t` is refused, 42P16). `NEW`, `OLD`
+  `json_agg` and `to_json`. A table's or a view's row is described with the
+  type of its name, which `pg_type` lists (`typtype` `c`) and
+  `pg_class.reltype` names; the row of a temporary table, of a catalogue and
+  what a function gives in a select list are described as `record`. No column
+  of a table may be of either (`CREATE TABLE … AS SELECT t FROM t` is refused,
+  42P16, where PostgreSQL makes it), and none of a view may be a record; a
+  view may have a table's row. `NEW`, `OLD`
   and row variables in PL/pgSQL (`record`, `t%ROWTYPE`, or a table's name as
   the type) are values too, and are assigned a row, `NULL` or `ROW(a, b)`; a
   subquery as a whole row (`r := (SELECT u FROM u)`) is refused, where
   `SELECT … INTO r` gives the same. `EXECUTE` runs several statements in one
   text, with `INTO [STRICT]` and `USING`. PL/pgSQL has `FOUND`, `GET [STACKED]
-  DIAGNOSTICS` with `ROW_COUNT`, `RETURNED_SQLSTATE` and `MESSAGE_TEXT` (no
-  other item), `RETURN NEXT` and `RETURN QUERY [EXECUTE]`. A function that
-  returns a set or a table's row is called in a `FROM` list, with constant
-  arguments; its rows are made before the statement runs and are held in
-  memory, at most 64 MB of them (4 MB where customers share the server).
+  DIAGNOSTICS` with every item but `PG_CONTEXT` and `PG_EXCEPTION_CONTEXT`
+  (`PG_EXCEPTION_DETAIL` is empty where the server sends no detail with the
+  error, as for a duplicate key, and `PG_EXCEPTION_HINT` always is),
+  `RETURN NEXT` and `RETURN QUERY [EXECUTE]`, whose columns must have the
+  types the function returns. A function that
+  returns a set is called in a `FROM` list, or in a select list, as
+  `generate_series` and the engine's others are; one that returns `record`
+  needs its column definition list (`f(1) AS r(a int, b text)`). A PL/pgSQL
+  function's rows are made before the statement runs and are held in
+  memory, at most 64 MB for a call (4 MB where customers share the server).
+  Where its arguments read the items before it, it is run once for each
+  different set of them, at most 100000, and its body may not write and may
+  not call `random()`, `nextval()` or the like (0A000); such a call is
+  refused in a view, in a `CREATE TABLE … AS` and in a query that reads a
+  table of the query around it.
+  Refused (0A000) in one select list: more than two calls where one is of a
+  `CREATE FUNCTION` function, or two where an argument reads a column; and
+  in a query with a `GROUP BY` or an aggregate, a set beside `*`, `DISTINCT
+  ON` or `FOR UPDATE`, or an expression over both a column and the set.
   Missing: `range_agg`, the XML functions,
   `NESTED PATH` and `PASSING` in `JSON_TABLE`, `WITH UNIQUE KEYS` in
   `JSON_OBJECT`, `JSON_ARRAY(SELECT …)` and the weights argument of

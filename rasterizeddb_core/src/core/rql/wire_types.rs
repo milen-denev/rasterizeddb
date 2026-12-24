@@ -35,6 +35,11 @@ mod catalogue;
 /// stands beside, and text where it stands alone.
 pub(crate) const UNKNOWN: usize = 1 << (usize::BITS - 2);
 
+/// The type of `true` and `false`.
+pub(crate) const TRUTH: usize = BOOL as usize;
+
+const BOOL: i32 = 16;
+const JSON: i32 = 114;
 const CHAR: i32 = 18;
 const NAME: i32 = 19;
 const INT8: i32 = 20;
@@ -42,6 +47,7 @@ const INT2: i32 = 21;
 const INT4: i32 = 23;
 const TEXT: i32 = 25;
 const OID: i32 = 26;
+const REGTYPE: i32 = 2206;
 const BPCHAR: i32 = 1042;
 const VARCHAR: i32 = 1043;
 const NUMERIC: i32 = 1700;
@@ -58,6 +64,7 @@ const ARRAYS: &[(i32, i32)] = &[
     (1014, BPCHAR),
     (1015, VARCHAR),
     (1231, NUMERIC),
+    (199, JSON),
 ];
 
 // --- a type as a number ---------------------------------------------------
@@ -78,8 +85,24 @@ fn parts(ty: usize) -> Option<(i32, i32)> {
     let (oid, typmod) = ((bits & 0xFFFF_FFFF) as i32, (bits >> 32) as i32 - 1);
     match ty & ARRAY {
         0 => Some((oid, typmod)),
+        // The array type is made with the row's, next to it.
+        _ if is_row(oid) => Some((oid + 1, typmod)),
         _ => ARRAYS.iter().find(|(_, element)| *element == oid).map(|(array, _)| (*array, typmod)),
     }
+}
+
+/// Whether `oid` may be the type of a table's row (or an enum's, or a
+/// domain's), or of an array of them.
+fn is_row(oid: i32) -> bool {
+    oid >= user_types::FIRST_OID as i32
+}
+
+/// The type of a whole row of the table or view `name`. The engine's own
+/// relations have none, and neither has a session's temporary table, which
+/// the catalogues do not list by the name it is kept under.
+pub(crate) fn of_row(name: &str) -> Option<usize> {
+    let none = name.starts_with("__") || name.starts_with("rdb_") || catalog_views::is_catalog_view(name);
+    if none { None } else { typed(i32::try_from(user_types::oid_of(name)).ok()?, -1) }
 }
 
 /// `ty` without its modifier.
@@ -177,6 +200,36 @@ pub(crate) fn of_word(word: &str, alone: bool) -> Option<usize> {
     }
 }
 
+/// The name of `ty`, a type of the catalogues, for a column that has only a
+/// cast's.
+pub(crate) fn cast_name(ty: usize) -> Option<&'static str> {
+    match (ty & ARRAY, oid(ty)) {
+        (0, OID) => Some("oid"),
+        (0, NAME) => Some("name"),
+        (0, CHAR) => Some("char"),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_oid(ty: usize) -> bool {
+    ty != UNKNOWN && ty & ARRAY == 0 && oid(ty) == OID
+}
+
+/// What PostgreSQL refuses the constant `text` for as an `oid`, a string
+/// (`quoted`) or a number.
+pub(crate) fn no_oid(text: &str, quoted: bool) -> Option<user_types::Refusal> {
+    let bare = if quoted { text.trim() } else { text.trim_matches(['(', ')', ' ']) };
+    let digits = if quoted { bare.trim_start_matches(['-', '+']) } else { bare };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        // (A `0x1F` is one too, in a string.)
+        let none = quoted && !digits.starts_with(|c: char| c.is_ascii_digit());
+        return none.then(|| user_types::refusal("22P02", format!("invalid input syntax for type oid: \"{text}\"")));
+    }
+    let fits = bare.parse::<i64>().is_ok_and(|n| u32::try_from(n).is_ok() || i32::try_from(n).is_ok());
+    let message = if quoted { format!("value \"{text}\" is out of range for type oid") } else { "OID out of range".to_string() };
+    (!fits).then(|| user_types::refusal("22003", message))
+}
+
 /// The type a cast names. `varying` and `modifier` are what follows the name.
 pub(crate) fn named(name: &str, quoted: bool, varying: bool, modifier: &str) -> Option<usize> {
     let length = || match modifier.trim() {
@@ -187,8 +240,16 @@ pub(crate) fn named(name: &str, quoted: bool, varying: bool, modifier: &str) -> 
         "char" if quoted => typed(CHAR, -1),
         "name" => typed(NAME, -1),
         "oid" => typed(OID, -1),
+        "regtype" => typed(REGTYPE, -1),
         "text" => typed(TEXT, -1),
         "varchar" => typed(VARCHAR, length()?),
+        "timestamp" | "timestamptz" | "time" | "timetz" => {
+            let digits = match modifier.trim() {
+                "" => -1,
+                n => n.parse::<i32>().ok().filter(|n| *n >= 0)?.min(6),
+            };
+            typed(TIMES.iter().find(|(known, _)| *known == name)?.1, digits)
+        }
         "char" | "character" | "nchar" if varying => typed(VARCHAR, length()?),
         "char" | "character" | "nchar" if modifier.trim().is_empty() => typed(BPCHAR, 5),
         "char" | "character" | "nchar" | "bpchar" => typed(BPCHAR, length()?),
@@ -206,8 +267,168 @@ pub(crate) fn named(name: &str, quoted: bool, varying: bool, modifier: &str) -> 
             }
             typed(NUMERIC, (precision << 16 | scale) + 4)
         }
-        _ => None,
+        _ => typed(UNSIZED.iter().find(|(known, _)| *known == name)?.1, -1),
     }
+}
+
+/// The types a cast names with a number of digits.
+const TIMES: &[(&str, i32)] = &[("timestamp", 1114), ("timestamptz", 1184), ("time", 1083), ("timetz", 1266)];
+
+/// Other types a cast names, by which an operand is told from one of another
+/// kind.
+const UNSIZED: &[(&str, i32)] = &[
+    ("bool", BOOL),
+    ("boolean", BOOL),
+    ("json", JSON),
+    ("jsonb", 3802),
+    ("uuid", 2950),
+    ("float4", 700),
+    ("real", 700),
+    ("float8", 701),
+    ("date", 1082),
+    ("bytea", 17),
+    ("inet", 869),
+    ("cidr", 650),
+    ("macaddr", 829),
+    ("macaddr8", 774),
+    ("point", 600),
+    ("lseg", 601),
+    ("path", 602),
+    ("box", 603),
+    ("polygon", 604),
+    ("line", 628),
+    ("circle", 718),
+    ("int4range", 3904),
+    ("numrange", 3906),
+    ("tsrange", 3908),
+    ("tstzrange", 3910),
+    ("daterange", 3912),
+    ("int8range", 3926),
+    ("tsvector", 3614),
+    ("tsquery", 3615),
+];
+
+// --- what PostgreSQL has no operator for -----------------------------------
+
+/// The types `max` and `min` do not take. The engine folds them itself where
+/// a group shows a column, so only a client's own call is refused.
+const NO_EXTREME: &[i32] = &[
+    BOOL, JSON, 3802, 2950, 1560, 1562, 829, 774, 600, 601, 602, 603, 604, 628, 718, 3904, 3906, 3908, 3910, 3912, 3926, 3614, 3615,
+];
+
+fn shown(ty: usize) -> Option<String> {
+    if ty == UNKNOWN {
+        return Some("unknown".to_string());
+    }
+    let name = catalog_model::format_type(i64::from(oid(ty & !ARRAY)), None)?;
+    Some(if ty & ARRAY != 0 { format!("{name}[]") } else { name })
+}
+
+/// PostgreSQL's words for `a op b` between a boolean and a value of another
+/// type, or of a `json`, which it compares with nothing; `None` for any other
+/// pair.
+pub(crate) fn no_operator(a: Option<usize>, op: &str, b: Option<usize>) -> Option<String> {
+    let (a, b) = (a?, b?);
+    let is = |ty: usize, wanted: i32| ty != UNKNOWN && ty & ARRAY == 0 && oid(ty) == wanted;
+    let documents = |ty: usize| ty != UNKNOWN && ty & ARRAY != 0 && oid(ty) == JSON;
+    if (documents(a) && (documents(b) || b == UNKNOWN)) || (documents(b) && a == UNKNOWN) {
+        return Some(match op {
+            "=" | "<>" => "could not identify an equality operator for type json".to_string(),
+            _ => "could not identify a comparison function for type json".to_string(),
+        });
+    }
+    let boolean = is(a, BOOL) != is(b, BOOL) && a != UNKNOWN && b != UNKNOWN;
+    if !boolean && !is(a, JSON) && !is(b, JSON) {
+        return None;
+    }
+    Some(format!("operator does not exist: {} {op} {}", shown(a)?, shown(b)?))
+}
+
+/// PostgreSQL's words for a `DISTINCT`, a `GROUP BY` or a `UNION` of a value
+/// of `ty`, when it is a `json` or an array of them.
+pub(crate) fn not_told_apart(ty: Option<usize>) -> Option<String> {
+    let ty = ty.filter(|ty| *ty != UNKNOWN && oid(*ty & !ARRAY) == JSON)?;
+    Some(format!("could not identify an equality operator for type {}", shown(ty)?))
+}
+
+/// The same for an `ORDER BY`.
+pub(crate) fn not_sorted(ty: Option<usize>) -> Option<String> {
+    let ty = ty.filter(|ty| *ty != UNKNOWN && oid(*ty & !ARRAY) == JSON)?;
+    Some(format!("could not identify an ordering operator for type {}", shown(ty)?))
+}
+
+/// The same for the call `name(…)` of `max` or `min`.
+pub(crate) fn no_extreme(name: &str, ty: Option<usize>) -> Option<String> {
+    let ty = ty.filter(|ty| *ty != UNKNOWN && *ty & ARRAY == 0 && NO_EXTREME.contains(&oid(*ty)))?;
+    Some(format!("function {name}({}) does not exist", shown(ty)?))
+}
+
+/// What PostgreSQL refuses `sql`, as its client wrote it, for: `b = 1` with a
+/// boolean `b`, a comparison of `json` values, `max(b)`. The engine compared
+/// what it stores. `real` gives the name a session's temporary table is kept
+/// under.
+///
+/// Not of a text with bound values in it, where a boolean's is `1`. MySQL and
+/// SQL Server compare such values.
+pub(crate) fn refusal(database: &Database, sql: &str, real: &dyn Fn(&str) -> Option<String>) -> Option<user_types::Refusal> {
+    if sql.len() > LONGEST || crate::core::statement_clock::front_end() || !may_be_refused(database, sql, real) {
+        return None;
+    }
+    let spaced = crate::core::sql_scan::spaced_identifiers(sql);
+    enum_order::refusal_of(spaced.as_deref().unwrap_or(sql), &|name| relation(database, real(name).as_deref().unwrap_or(name)))
+}
+
+/// The cheap test before [`refusal`]: a word that makes such a value, or the
+/// name of a column that holds one.
+fn may_be_refused(database: &Database, sql: &str, real: &dyn Fn(&str) -> Option<String>) -> bool {
+    let has = |word: &str| contains_ignore_ascii_case(sql, word.as_bytes());
+    let head = crate::core::sql_scan::after_leading_comments(sql).trim_start();
+    let extreme = has("max") || has("min");
+    if casts_a_constant_to_oid(sql) || has(" as oid") {
+        return true;
+    }
+    if !sql.contains(['=', '<', '>'])
+        && !extreme
+        && !["distinct", "case", "between", "nullif", "order", "group", "union", " in"].into_iter().any(has)
+    {
+        return false;
+    }
+    // The rows of an `INSERT` compare nothing.
+    if crate::core::sql_scan::starts_with_keyword(head, "INSERT") && !has("select") && !has("conflict") {
+        return false;
+    }
+    if has("true") || has("false") || has("json") || (extreme && (has("::") || has("cast"))) {
+        return true;
+    }
+    super::lock_set::relation_references(sql).iter().any(|r| {
+        let relation = database.relation(real(&r.name).as_deref().unwrap_or(&r.name));
+        relation.is_some_and(|relation| {
+            relation.schema().fields.iter().any(|f| {
+                let oid = f.db_type.pg_oid() as i32;
+                !f.is_deleted && (f.json_text || oid == 199 || NO_EXTREME.contains(&oid)) && has(&f.name)
+            })
+        })
+    })
+}
+
+/// Whether a constant is cast to `oid` in `sql`, one of more digits than
+/// each number fits, of others than digits or behind a sign.
+fn casts_a_constant_to_oid(sql: &str) -> bool {
+    let mut rest = sql;
+    while let Some(at) = rest.find("::") {
+        let (before, after) = (rest[..at].trim_end(), rest[at + 2..].trim_start());
+        rest = &rest[at + 2..];
+        let after = after.strip_prefix("pg_catalog.").unwrap_or(after);
+        if !after.get(..3).is_some_and(|word| word.eq_ignore_ascii_case("oid")) {
+            continue;
+        }
+        let constant = before.strip_suffix('\'').unwrap_or(before);
+        let digits = constant.bytes().rev().take_while(u8::is_ascii_digit).count();
+        if digits > 9 || constant[..constant.len() - digits].trim_end().ends_with(['-', '+']) || (constant.len() < before.len() && (digits == 0 || !constant[..constant.len() - digits].ends_with('\''))) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The type a call of `name` with arguments of `types` gives.
@@ -218,7 +439,8 @@ pub(crate) fn of_call(name: &str, types: &[Option<usize>]) -> Option<usize> {
         "coalesce" | "greatest" | "least" => common(types.iter().copied()),
         // Compared as text, a `varchar` is one.
         "nullif" => argument(0).filter(|ty| *ty != UNKNOWN && oid(*ty) != VARCHAR),
-        "max" | "min" => argument(0).filter(|ty| *ty & ARRAY == 0 && oid(*ty) == OID),
+        // (Of a table's rows they give a record.)
+        "max" | "min" => argument(0).filter(|ty| *ty & ARRAY == 0 && matches!(oid(*ty), OID | BPCHAR)).map(bare),
         "first_value" | "last_value" | "nth_value" | "any_value" => argument(0).map(bare),
         "lag" | "lead" if types.len() == 3 => common([argument(0), argument(2)]).map(bare),
         "lag" | "lead" => argument(0).map(bare),
@@ -231,6 +453,7 @@ pub(crate) fn of_call(name: &str, types: &[Option<usize>]) -> Option<usize> {
         | "pg_get_userbyid" | "pg_client_encoding" | "getdatabaseencoding" | "pg_encoding_to_char" => typed(NAME, -1),
         "current_schemas" => array_of(typed(NAME, -1)),
         "pg_my_temp_schema" | "pg_relation_filenode" => typed(OID, -1),
+        "pg_typeof" => typed(REGTYPE, -1),
         _ => None,
     }
 }
@@ -251,7 +474,7 @@ pub(crate) fn may_say_more<N>(database: &Database, sql: &str, fields: &[(N, DbTy
     /// What keeps the type of a value it is given, or names one.
     const KEEP: &[&[u8]] = &[
         b"coalesce", b"nullif", b"case", b"greatest", b"least", b"::", b"cast", b"array", b"unnest", b"_value", b"lag", b"lead",
-        b"current_", b"_user", b"userbyid", b"encoding", b"select ", b"select(",
+        b"current_", b"_user", b"userbyid", b"encoding", b"select ", b"select(", b"pg_typeof",
     ];
     let mut head = crate::core::sql_scan::after_leading_comments(sql).trim_start();
     head = head.trim_start_matches(|c: char| c == '(' || c.is_whitespace());
@@ -267,8 +490,13 @@ pub(crate) fn may_say_more<N>(database: &Database, sql: &str, fields: &[(N, DbTy
     };
     // (`SELECT` itself is no subquery.)
     let rest = head.get(7..).unwrap_or(head);
+    // A record may be a table's row, which has a type.
+    if open(&[2249, 2287]) {
+        return true;
+    }
     let kept = || KEEP.iter().any(|word| contains_ignore_ascii_case(rest, word));
-    (open(&[25, 1009, 1042, 1231, 1700]) && ((origins.is_none() && (has(b"from") || has(b"user"))) || kept()))
+    (open(&[25, 1009, 1042, 1231, 1700, 1083, 1114, 1184, 1266]) && ((origins.is_none() && (has(b"from") || has(b"user"))) || kept()))
+        || (open(&[20, 25]) && super::type_modifier::has_catalogue_columns())
         || (open(&[20, 23, 1007, 1016]) && (has(b"oid") || has(b"pg_") || !views::names_no_view(database, sql)))
 }
 
@@ -290,13 +518,86 @@ pub(crate) async fn told<N: AsRef<str>>(database: &Arc<Database>, sql: &str, tx:
     types.iter().any(Option::is_some).then(|| types.into())
 }
 
+/// Whether column `k` of the `count` columns of `sql` is certainly a text, or
+/// a constant that stands beside nothing.
+pub(crate) async fn is_text(database: &Arc<Database>, sql: &str, tx: Option<TxId>, k: usize, count: usize) -> bool {
+    let ty = certain(database, sql, tx, k, count).await;
+    ty.is_some_and(|ty| ty == UNKNOWN || matches!(oid(ty), TEXT | CHAR | NAME | BPCHAR | VARCHAR))
+}
+
+/// Whether that column is certainly an `integer`.
+pub(crate) async fn is_an_integer(database: &Arc<Database>, sql: &str, tx: Option<TxId>, k: usize, count: usize) -> bool {
+    certain(database, sql, tx, k, count).await.is_some_and(|ty| ty != UNKNOWN && ty & ARRAY == 0 && oid(ty) == INT4)
+}
+
+async fn certain(database: &Arc<Database>, sql: &str, tx: Option<TxId>, k: usize, count: usize) -> Option<usize> {
+    if sql.len() > LONGEST {
+        return None;
+    }
+    let found = columns(database, sql, tx).await.filter(|found| found.0.len() == count)?;
+    found.0.get(k).and_then(|(_, ty)| *ty)
+}
+
+/// The types of `sql`'s `count` columns for the table made of it, as
+/// PostgreSQL's oid and modifier; nothing where they are not all known.
+pub(crate) async fn declared_lengths(database: &Arc<Database>, sql: &str, tx: TxId, count: usize) -> Vec<Option<(i32, i32)>> {
+    if sql.len() > LONGEST {
+        return Vec::new();
+    }
+    match columns(database, sql, Some(tx)).await {
+        Some(found) if found.0.len() == count => found.0.iter().map(|(_, ty)| ty.and_then(parts)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// `sql_type`, what a new table's column would be declared as, with what the
+/// type `ty` says more; `None` when it says nothing more.
+pub(crate) fn with_length(sql_type: &str, (oid, typmod): (i32, i32)) -> Option<String> {
+    let length = typmod - 4;
+    Some(match (oid, sql_type) {
+        (VARCHAR, "TEXT") if typmod < 0 => "VARCHAR".to_string(),
+        (VARCHAR, "TEXT" | "VARCHAR") if length > 0 => format!("VARCHAR({length})"),
+        (BPCHAR, "TEXT" | "BPCHAR") if length > 0 => format!("CHAR({length})"),
+        (OID, "BIGINT") => "OID".to_string(),
+        (NAME, "TEXT") => "NAME".to_string(),
+        (NUMERIC, _) if length > 0 && length >> 16 <= 38 && sql_type.starts_with("NUMERIC") => {
+            format!("NUMERIC({},{})", length >> 16, length & 0xFFFF)
+        }
+        (1114, "TIMESTAMP") | (1083, "TIME") if (0..6).contains(&typmod) => format!("{sql_type}({typmod})"),
+        (1184, "TIMESTAMPTZ") | (1266, "TIMETZ") if (0..6).contains(&typmod) => format!("{sql_type}({typmod})"),
+        _ => return None,
+    })
+}
+
+/// Whether a column may have `name` for want of another, the engine's own
+/// for a cast's.
+pub(crate) fn named_by_the_engine(name: &str) -> bool {
+    matches!(name, "int8" | "varchar" | "text") || name.starts_with("?column?")
+}
+
+/// Whether [`cast_names`] may find a name in `sql`: one of the types
+/// [`cast_name`] has a name for is written in it.
+pub(crate) fn may_name_a_cast(sql: &str) -> bool {
+    sql.len() <= LONGEST && ["oid", "name", "char"].iter().any(|word| contains_ignore_ascii_case(sql, word.as_bytes()))
+}
+
+/// The names of `fields` that casts to a type of the catalogues give
+/// (`1::oid` is `oid`), where the engine names them after its own type.
+pub(crate) async fn cast_names<N: AsRef<str>>(database: &Arc<Database>, sql: &str, tx: Option<TxId>, fields: &[(N, DbType)]) -> Option<Vec<Option<&'static str>>> {
+    let found = columns(database, sql, tx).await?;
+    (found.2.len() == fields.len() && found.2.iter().any(Option::is_some))
+        .then(|| found.2.iter().zip(fields).map(|(cast, (name, _))| cast.filter(|_| named_by_the_engine(name.as_ref()))).collect())
+}
+
 /// `ty` as what a value the engine has as `own` is described with; `None`
 /// when it says nothing more, or is another kind of value.
 fn accepted(own: &DbType, ty: (i32, i32)) -> Option<(i32, i32)> {
     let stands = match (own.pg_oid(), ty.0) {
-        (25, CHAR | NAME | BPCHAR | VARCHAR) | (20 | 23, OID) => *own != DbType::U8,
+        (25, CHAR | NAME | BPCHAR | VARCHAR | REGTYPE) | (20 | 23, OID) => *own != DbType::U8,
         (1009, 1002 | 1003 | 1014 | 1015) | (1007 | 1016, 1028) => true,
+        (1114, 1114) | (1184, 1184) | (1083, 1083) | (1266, 1266) => ty.1 != own.pg_typmod(),
         (1042, BPCHAR) | (1700, NUMERIC) | (1231, 1231) => ty.1 != own.pg_typmod(),
+        (2249 | 2287, oid) => is_row(oid),
         _ => false,
     };
     stands.then_some(ty)
@@ -307,14 +608,14 @@ pub(crate) fn size(oid: i32, own: &DbType) -> i16 {
     match oid {
         CHAR => 1,
         NAME => 64,
-        OID => 4,
+        OID | REGTYPE => 4,
         _ => own.pg_type_size(),
     }
 }
 
 /// What a statement's text gives, by the text: what a schema made of it lasts
 /// until the schema changes.
-type Found = Option<StdArc<(Columns, bool)>>;
+type Found = Option<StdArc<(Columns, bool, Vec<Option<&'static str>>)>>;
 
 static FOUND: LazyLock<Mutex<HashMap<String, (u64, u64, Found)>>> = LazyLock::new(Mutex::default);
 
@@ -375,7 +676,7 @@ fn of_views(database: &Database, views: &[ViewDef]) -> HashMap<String, Columns> 
         for view in ready {
             let read = enum_order::wire_columns(&view.definition, &|name| out.get(name).cloned().or_else(|| relation(database, name)));
             let columns = match read {
-                Some((read, _)) if read.len() == view.columns.len() => {
+                Some((read, ..)) if read.len() == view.columns.len() => {
                     view.columns.iter().cloned().zip(read.into_iter().map(|(_, ty)| ty)).collect()
                 }
                 _ => view.columns.iter().map(|c| (c.clone(), None)).collect(),
@@ -413,7 +714,28 @@ fn relation(database: &Database, name: &str) -> Option<Columns> {
 /// Whether a value described as `oid` differs, in the binary form, from what
 /// the engine writes for its own type.
 pub(crate) fn differs_in_binary(oid: i32) -> bool {
-    matches!(oid, CHAR | OID | 1002 | 1003 | 1014 | 1015 | 1028)
+    matches!(oid, CHAR | OID | REGTYPE | 1002 | 1003 | 1014 | 1015 | 1028) || is_row(oid)
+}
+
+/// Makes the cell at `at` of `frame`, the text of a value described as an
+/// `oid`, one: below zero it is counted from the top, as `oid` has no sign.
+pub(crate) fn write_oid_text(frame: &mut Vec<u8>, at: usize) {
+    let data = at + 4;
+    if frame.get(data) != Some(&b'-') {
+        return;
+    }
+    let below = std::str::from_utf8(&frame[data..]).ok().and_then(|text| text.parse::<i32>().ok());
+    if let Some(below) = below {
+        let text = (below as u32).to_string();
+        frame.truncate(data);
+        frame.extend_from_slice(text.as_bytes());
+        frame[at..data].copy_from_slice(&(text.len() as i32).to_be_bytes());
+    }
+}
+
+/// Whether `oid` is the type `oid`, whose text may differ from a `bigint`'s.
+pub(crate) fn unsigned_text(oid: i32) -> bool {
+    oid == OID
 }
 
 /// Makes the cell at `at` of `frame`, its length and its value in the binary
@@ -434,6 +756,11 @@ pub(crate) fn write_as(oid: i32, frame: &mut Vec<u8>, at: usize) -> bool {
             }
             None => return false,
         },
+        REGTYPE => {
+            let ty = String::from_utf8_lossy(&frame[data..]).into_owned();
+            frame.truncate(data);
+            frame.extend_from_slice(&type_named(&ty).to_be_bytes());
+        }
         // One byte, a zero for the empty one.
         CHAR => {
             frame.truncate(data + 1);
@@ -452,11 +779,36 @@ pub(crate) fn write_as(oid: i32, frame: &mut Vec<u8>, at: usize) -> bool {
             let element = ARRAYS.iter().find(|(array, _)| *array == oid).map_or(TEXT, |(_, element)| *element);
             frame[data + 8..data + 12].copy_from_slice(&element.to_be_bytes());
         }
+        // An array of a table's rows; a row itself says no type of its own.
+        array if is_row(array) && array % 2 != 0 && element_oid(frame, data) == Some(2249) => {
+            frame[data + 8..data + 12].copy_from_slice(&(array - 1).to_be_bytes());
+        }
         _ => {}
     }
     let length = i32::try_from(frame.len() - data).unwrap_or(i32::MAX);
     frame[at..data].copy_from_slice(&length.to_be_bytes());
     true
+}
+
+/// The oid of the type `regtype` prints as `name`.
+fn type_named(name: &str) -> u32 {
+    let known = match name {
+        "record" => 2249,
+        "void" => 2278,
+        "unknown" => 705,
+        "\"char\"" => CHAR.into(),
+        "bit varying" => 1562,
+        "bit varying[]" => 1563,
+        "regtype" => REGTYPE.into(),
+        "regclass" => 2205,
+        _ => name.parse::<i64>().unwrap_or_else(|_| catalog_model::type_oid_by_name(name)),
+    };
+    if known != 0 {
+        return known as u32;
+    }
+    let (element, array) = name.strip_suffix("[]").map_or((name, 0), |element| (element, 1));
+    let plain = element.strip_prefix('"').and_then(|n| n.strip_suffix('"')).map(|n| n.replace("\"\"", "\""));
+    (user_types::oid_of(plain.as_deref().unwrap_or(element)) + array) as u32
 }
 
 /// An `int8` as the four bytes of an `oid`; one below zero is what it is in
@@ -519,7 +871,7 @@ mod tests {
                 .to_vec()
             })
         };
-        let Some((columns, _)) = enum_order::wire_columns(sql, &table) else { return "unread".to_string() };
+        let Some((columns, ..)) = enum_order::wire_columns(sql, &table) else { return "unread".to_string() };
         let shown = |ty: Option<usize>| match ty.and_then(parts) {
             Some((oid, -1)) => oid.to_string(),
             Some((oid, typmod)) => format!("{oid}:{typmod}"),

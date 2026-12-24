@@ -327,6 +327,7 @@ impl Kind {
                     name: "ck2".into(),
                     expression: "b > 0".into(),
                     written: None,
+                    not_valid: false,
                     is_deleted: false,
                 },
             )
@@ -1031,7 +1032,7 @@ impl Sidecar {
                 foreign_key::append(io, &fk).await
             }
             Sidecar::Chk => {
-                check::append(io, &check::CheckConstraint { name, expression: format!("v > {i}"), written: None, is_deleted: false }).await
+                check::append(io, &check::CheckConstraint { name, expression: format!("v > {i}"), written: None, not_valid: false, is_deleted: false }).await
             }
             Sidecar::Uk => {
                 let key = unique_key::UniqueKey {
@@ -1104,7 +1105,7 @@ impl Sidecar {
                 },
             ),
             Sidecar::Chk => {
-                check::stage(io, writes, &check::CheckConstraint { name, expression: format!("v > {i}"), written: None, is_deleted: false })
+                check::stage(io, writes, &check::CheckConstraint { name, expression: format!("v > {i}"), written: None, not_valid: false, is_deleted: false })
             }
             Sidecar::Uk => unique_key::stage(
                 io,
