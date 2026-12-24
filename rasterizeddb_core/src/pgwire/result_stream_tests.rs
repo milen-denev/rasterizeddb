@@ -344,3 +344,47 @@ async fn partitions_give_the_parents_columns() {
         assert_eq!(got, want, "{sql}");
     }
 }
+
+/// Rows that waited for their client in a file when the read failed at a
+/// later one: who takes the rows in parts has them all before the error.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_error_comes_after_the_rows_in_the_file() {
+    use crate::core::row::late_error;
+    use crate::core::row::row::{Column, Row, RowColumns};
+    use row_stream::{Offered, RowStream, Statement};
+
+    let row = |n: i32| {
+        let mut data = crate::memory_pool::MEMORY_POOL.acquire(4);
+        data.into_slice_mut().copy_from_slice(&n.to_le_bytes());
+        let mut columns = RowColumns::new();
+        columns.push(Column { schema_id: 0, data, column_type: DbType::I32 });
+        let mut out = Vec::new();
+        Row { position: 0, columns, length: 0 }.extend_serialized(&mut out);
+        out
+    };
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let (rows, chunks) = RowStream::new(Statement::Learned);
+    rows.wait_no_more();
+    let scan = rows.clone();
+    let read = async {
+        for n in 1..=3 {
+            assert!(matches!(scan.offer(row(n)).await, Offered::Sent));
+        }
+        [&[3u8], &b"division by zero"[..]].concat()
+    };
+    let under = result_stream::Description { fields: None, scales: None, of: None };
+    let mut client = std::io::Cursor::new(Vec::new());
+    let sent = result_stream::run(&db, &mut s.state, &mut client, "SELECT 1", (rows, chunks), read, under, &[], false);
+    let (sent, late) = late_error::watching(sent).await;
+    assert!(matches!(sent.unwrap(), result_stream::Ended::Answered));
+    assert_eq!(late.as_deref(), Some("division by zero"));
+    let said = client.into_inner();
+    let mut kinds = Vec::new();
+    let mut at = 0;
+    while at < said.len() {
+        kinds.push(said[at] as char);
+        at += 1 + u32::from_be_bytes(said[at + 1..at + 5].try_into().unwrap()) as usize;
+    }
+    assert_eq!(kinds, ['T', 'D', 'D', 'D', 'C']);
+}

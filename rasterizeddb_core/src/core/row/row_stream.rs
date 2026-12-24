@@ -24,7 +24,9 @@
 //! not keep a scan under way. A chunk the client has not made room for in
 //! [`STALL`], or that a compaction is waiting behind, ends the streaming:
 //! the rest goes to a file, sent when the scan is over ([`Rest`]), or is
-//! gathered in memory, as all of it was before, where there is none.
+//! gathered in memory, as all of it was before, where there is none. The
+//! answer's rows are sent after those: once a chunk is kept for the answer,
+//! all after it are.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -103,6 +105,10 @@ pub struct RowStream {
     gathering: AtomicBool,
     /// Where its chunks go then; to memory where this is not set.
     rest: OnceLock<Rest>,
+    /// The scan has kept a chunk that is to come before any after it.
+    keeps: AtomicBool,
+    /// The error of a row [`Finish`] failed at: the scan ends there.
+    failed: OnceLock<String>,
     out: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
 }
 
@@ -121,6 +127,8 @@ impl RowStream {
             gathered: AtomicU64::new(0),
             gathering: AtomicBool::new(false),
             rest: OnceLock::new(),
+            keeps: AtomicBool::new(false),
+            failed: OnceLock::new(),
             out: Mutex::new(Some(tx)),
         };
         (Arc::new(stream), rx)
@@ -152,9 +160,38 @@ impl RowStream {
     /// Puts `chunk` by for a scan of another stream that may not wait
     /// ([`Rest`]): once rows go out at all, and then those after it too.
     pub(crate) fn put_aside(&self, chunk: &[u8]) -> bool {
-        let Some(rest) = self.rest.get().filter(|_| self.gathered(0)) else { return false };
+        let Some(rest) = self.rest.get().filter(|_| self.gathered(0) && !self.keeps.load(Ordering::Relaxed)) else {
+            return false;
+        };
         self.gathering.store(true, Ordering::Relaxed);
-        rest(chunk)
+        let taken = rest(chunk);
+        self.keeps.fetch_or(!taken, Ordering::Relaxed);
+        taken
+    }
+
+    /// Whether a row failed on its way out: no row after it is wanted.
+    pub(crate) fn has_failed(&self) -> bool {
+        self.failed.get().is_some()
+    }
+
+    /// `chunk`, at a row of which the client's rows end. The executor meets
+    /// the error in it again, gives the rows before that, and reports it.
+    fn fails(&self, chunk: Vec<u8>, error: String) -> Offered {
+        let _ = self.failed.set(error);
+        self.keeps.store(true, Ordering::Relaxed);
+        self.gathering.store(true, Ordering::Relaxed);
+        Offered::Kept(chunk)
+    }
+
+    /// `answer`, that of the read this stream was in scope for. If a row
+    /// failed and the executor did not meet that again (a volatile function
+    /// gave another value), the rows are not all there: the error is the
+    /// answer.
+    pub(crate) fn settle(&self, answer: Vec<u8>) -> Vec<u8> {
+        match self.failed.get() {
+            Some(error) if answer.first() == Some(&2) && !super::late_error::met() => [&[3u8], error.as_bytes()].concat(),
+            _ => answer,
+        }
     }
 
     /// Every chunk goes to the [`Rest`] from the first on: nobody reads them
@@ -168,13 +205,19 @@ impl RowStream {
         let Some(rest) = self.rest.get() else {
             return Offered::Kept(chunk);
         };
+        if self.keeps.load(Ordering::Relaxed) {
+            return Offered::Kept(chunk);
+        }
         let taken = match self.finish.get().map(|finish| finish(&chunk)) {
             None => rest(&chunk),
             Some(Ok(finished)) => rest(&finished),
-            // (The executor meets the error in the rows it is given back.)
-            Some(Err(_)) => false,
+            Some(Err(e)) => return self.fails(chunk, e),
         };
-        if taken { Offered::Sent } else { Offered::Kept(chunk) }
+        if taken {
+            return Offered::Sent;
+        }
+        self.keeps.store(true, Ordering::Relaxed);
+        Offered::Kept(chunk)
     }
 
     pub(crate) fn disarm(&self) {
@@ -219,12 +262,7 @@ impl RowStream {
                     let chunk = match self.finish.get().map(|finish| finish(&chunk)) {
                         None => chunk,
                         Some(Ok(finished)) => finished,
-                        // The executor meets the same error in the rows it
-                        // is given back, and reports it.
-                        Some(Err(_)) => {
-                            self.gathering.store(true, Ordering::Relaxed);
-                            return Offered::Kept(chunk);
-                        }
+                        Some(Err(e)) => return self.fails(chunk, e),
                     };
                     room.send(chunk);
                     STREAMED.fetch_add(1, Ordering::Relaxed);
@@ -375,6 +413,47 @@ mod tests {
         assert!(matches!(s.offer(vec![1]).await, Offered::Sent));
         assert!(matches!(s.offer(vec![2]).await, Offered::Kept(chunk) if chunk == [2]));
         assert_eq!(*taken.lock().unwrap(), [[101], [102]]);
+    }
+
+    /// The answer's rows are sent after the rest: with a chunk kept for it,
+    /// no later one goes before that. One kept at a row that failed ends the
+    /// scan, and its error is not lost if the row does not fail again.
+    #[tokio::test]
+    async fn no_chunk_overtakes_one_that_was_kept() {
+        for fails in [true, false] {
+            let (s, _rx) = RowStream::new(Statement::Learned);
+            s.gathered(threshold());
+            let taken = Arc::new(Mutex::new(Vec::new()));
+            s.finish_with(Box::new(move |chunk: &[u8]| match chunk {
+                [2] if fails => Err("division by zero".to_string()),
+                _ => Ok(chunk.to_vec()),
+            }));
+            s.rest_to(Box::new({
+                let taken = taken.clone();
+                move |chunk: &[u8]| {
+                    let fits = chunk != [2];
+                    if fits {
+                        taken.lock().unwrap().push(chunk.to_vec());
+                    }
+                    fits
+                }
+            }));
+            s.wait_no_more();
+            assert!(matches!(s.offer(vec![1]).await, Offered::Sent));
+            assert!(kept(s.offer(vec![2]).await));
+            assert!(kept(s.offer(vec![3]).await));
+            assert!(!s.put_aside(&[4]));
+            assert_eq!(*taken.lock().unwrap(), [[1]]);
+            assert_eq!(s.has_failed(), fails);
+            let settled = s.settle(vec![2, 9]);
+            assert_eq!(settled, if fails { [&[3u8], &b"division by zero"[..]].concat() } else { vec![2, 9] });
+            let (settled, _) = super::super::late_error::watching(async {
+                super::super::late_error::keep("division by zero");
+                s.settle(vec![2, 9])
+            })
+            .await;
+            assert_eq!(settled, [2, 9], "the rows before the error are the answer");
+        }
     }
 
     #[tokio::test]

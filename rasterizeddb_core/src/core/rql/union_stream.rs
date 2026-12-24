@@ -83,7 +83,8 @@ impl Branch<'_> {
             }
             Ok::<(), String>(())
         };
-        let (answer, put) = tokio::join!(rows.over(read), put);
+        let read = async { rows.settle(read.await) };
+        let (answer, put) = tokio::join!(rows.clone().over(read), put);
         put?;
         Ok(answer)
     }

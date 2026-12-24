@@ -81,11 +81,14 @@ where
         let rest = rest.clone();
         move |chunk: &[u8]| rest.put(chunk)
     }));
-    // Known before the chunks end: they end when the read has returned.
-    let ended_well = std::sync::atomic::AtomicBool::new(false);
+    // Whether the rest is the client's. Known before the chunks end: they end
+    // when the read has returned. A read that failed has given it the rows
+    // before the error, and who takes them in parts is to have them all.
+    let wanted = std::sync::atomic::AtomicBool::new(false);
     let read = async {
-        let answer = read.await;
-        ended_well.store(answer.first() == Some(&2), std::sync::atomic::Ordering::Relaxed);
+        let answer = rows.settle(read.await);
+        let failed_late = answer.first() == Some(&3) && crate::core::row::late_error::watched();
+        wanted.store(answer.first() == Some(&2) || failed_late, std::sync::atomic::Ordering::Relaxed);
         answer
     };
     // Polled together with the read, never in turn: a client slow to take a
@@ -97,7 +100,7 @@ where
             let chunk = match resting {
                 None => match chunks.recv().await {
                     Some(chunk) => chunk,
-                    None if !rest.is_empty() && ended_well.load(std::sync::atomic::Ordering::Relaxed) => {
+                    None if !rest.is_empty() && wanted.load(std::sync::atomic::Ordering::Relaxed) => {
                         resting = Some(0);
                         continue;
                     }
@@ -155,7 +158,7 @@ where
         }
         None
     };
-    let (answer, stopped) = tokio::join!(rows.over(read), send);
+    let (answer, stopped) = tokio::join!(rows.clone().over(read), send);
     let failure = match stopped {
         Some(Stopped::Io(e)) => return Err(e),
         Some(Stopped::Shape) => Some(("0A000", CACHED_PLAN_CHANGED.to_string())),
