@@ -3337,7 +3337,7 @@ impl ConcurrentProcessor {
         // Only rows that are the client's as they leave a worker, all of
         // them: a limit's are counted once the scan is over.
         let stream = crate::core::row::row_stream::armed(shape.is_some())
-            .filter(|_| limit.is_none() && (shape.is_some() || !overfetched));
+            .filter(|stream| limit.is_none() && (shape.is_some() || !overfetched || stream.finishes()));
 
         log::info!(
             "Preperation for bytes-mode query completed in {:.2?}",

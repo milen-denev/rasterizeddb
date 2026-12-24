@@ -1730,6 +1730,8 @@ async fn run_subquery_serialized(
     sql: &str,
     database: &Arc<Database>,
     tx: TxId,
+    // A branch whose rows go on as they are read.
+    onward: Option<crate::core::rql::union_stream::Branch<'_>>,
 ) -> Result<Vec<u8>, String> {
     crate::core::stack_limit::check()?;
     crate::core::cancel::step().await.map_err(|e| e.as_str().to_string())?;
@@ -1765,12 +1767,16 @@ async fn run_subquery_serialized(
     }
     let purpose =
         recognize_query_purpose(sql).ok_or_else(|| format!("cannot parse subquery {}", sql_literal(sql)))?;
-    if !matches!(purpose, QueryPurpose::QueryRows(_)) {
+    let QueryPurpose::QueryRows(rows) = &purpose else {
         return Err("only a SELECT may appear as a subquery".to_string());
-    }
-    let mut response = match answered {
-        Some(response) => response,
-        None => execute_with_need_boxed(purpose, database.clone(), 0, tx, SubqueryNeed::All).await,
+    };
+    let mut response = match (answered, onward) {
+        (Some(response), _) => response,
+        (None, Some(onward)) => {
+            let text = rows.query.clone();
+            onward.over(text, execute_with_need_boxed(purpose, database.clone(), 0, tx, SubqueryNeed::All)).await?
+        }
+        (None, None) => execute_with_need_boxed(purpose, database.clone(), 0, tx, SubqueryNeed::All).await,
     };
     match response.first() {
         Some(2) => {
@@ -10998,7 +11004,14 @@ fn constant_condition_holds(condition: &str) -> Result<bool, String> {
 ///
 /// Kept out of `execute_with_context`'s own frame: that function is one large
 /// match and its future is the sum of every arm's locals.
-async fn execute_union(sql: &str, database: &Arc<Database>, tx: TxId) -> Vec<u8> {
+///
+/// `stream` is the client's, when the rows are the statement's own.
+async fn execute_union(
+    sql: &str,
+    database: &Arc<Database>,
+    tx: TxId,
+    stream: Option<std::sync::Arc<crate::core::row::row_stream::RowStream>>,
+) -> Vec<u8> {
     // A NUMERIC column beside a branch whose type or scale is not known here
     // (an expression over a derived table, a join a correlated subquery
     // became, a window) was refused before anything ran ("UNION column 2 is
@@ -11014,7 +11027,7 @@ async fn execute_union(sql: &str, database: &Arc<Database>, tx: TxId) -> Vec<u8>
         }
         match Box::pin(crate::core::rql::cte::materialize_derived(&wrapped, database, tx)).await {
             Ok(Some(materialized)) => {
-                let result = Box::pin(execute_union_inner(&materialized.rewritten, database, tx)).await;
+                let result = Box::pin(execute_union_inner(&materialized.rewritten, database, tx, stream)).await;
                 crate::core::rql::cte::drop_temps(database, &materialized.temps, tx).await;
                 return result;
             }
@@ -11022,7 +11035,7 @@ async fn execute_union(sql: &str, database: &Arc<Database>, tx: TxId) -> Vec<u8>
             Err(e) => return ddl_error(&e),
         }
     }
-    Box::pin(execute_union_inner(sql, database, tx)).await
+    Box::pin(execute_union_inner(sql, database, tx, stream)).await
 }
 
 /// The branches of a set operation `sql`, by index with their byte range in
@@ -11237,7 +11250,12 @@ fn branch_rows_as(rows: Vec<u8>, columns: Option<&Vec<BranchColumn>>) -> Result<
     Ok(out)
 }
 
-async fn execute_union_inner(sql: &str, database: &Arc<Database>, tx: TxId) -> Vec<u8> {
+async fn execute_union_inner(
+    sql: &str,
+    database: &Arc<Database>,
+    tx: TxId,
+    stream: Option<std::sync::Arc<crate::core::row::row_stream::RowStream>>,
+) -> Vec<u8> {
     let mut parts = match crate::core::rql::join::split_union(sql) {
         Some(Ok(parts)) => parts,
         Some(Err(e)) => return ddl_error(&e),
@@ -11415,7 +11433,7 @@ async fn execute_union_inner(sql: &str, database: &Arc<Database>, tx: TxId) -> V
             if branch.trim().is_empty() {
                 return ddl_error("a set operation's branch is empty");
             }
-            match run_subquery_serialized(branch, database, tx).await.and_then(|rows| branch_rows_as(rows, kinds.get(at))) {
+            match run_subquery_serialized(branch, database, tx, None).await.and_then(|rows| branch_rows_as(rows, kinds.get(at))) {
                 Ok(bytes) => leaves.push(bytes),
                 Err(e) => return ddl_error(&e),
             }
@@ -11429,6 +11447,11 @@ async fn execute_union_inner(sql: &str, database: &Arc<Database>, tx: TxId) -> V
         };
     }
 
+    // Rows none of which is left out, sorted or counted go to the client as
+    // they are read (`union_stream`).
+    let mut onward = stream
+        .filter(|_| parts.distinct_prefix == 0 && combined.passes_on())
+        .map(crate::core::rql::union_stream::Onward::new);
     // Each branch's rows stay serialized from the subquery response to the
     // result: no `Vec<Row>` (1.5 KB a row).
     for (at, branch) in parts.branches.iter().enumerate() {
@@ -11438,15 +11461,33 @@ async fn execute_union_inner(sql: &str, database: &Arc<Database>, tx: TxId) -> V
         if combined.is_full() {
             break;
         }
-        let branch_bytes = match run_subquery_serialized(branch, database, tx).await.and_then(|rows| branch_rows_as(rows, kinds.get(at))) {
+        let moved = |rows: Vec<u8>| branch_rows_as(rows, kinds.get(at));
+        let as_it_is = combined.leaves(at) && kinds.get(at).is_none_or(|k| k.iter().all(|m| *m == BranchColumn::AsItIs));
+        let to = match &mut onward {
+            Some(onward) => {
+                Some(crate::core::rql::union_stream::Branch { onward, combined: &mut combined, moved: &moved, as_it_is, at })
+            }
+            None => None,
+        };
+        let branch_bytes = match run_subquery_serialized(branch, database, tx, to).await.and_then(&moved) {
             Ok(bytes) => bytes,
+            // Read in parts: the branches before it have their rows read
+            // first (`row::late_error`).
+            Err(e) if onward.is_some() && crate::core::row::late_error::keep(e.strip_prefix("subquery failed: ").unwrap_or(&e)) => break,
             Err(e) => {
                 error!("UNION branch failed: {}", e);
                 return ddl_error(&e);
             }
         };
-        if let Err(e) = combined.push(&branch_bytes, at < parts.distinct_prefix, at) {
+        let put = match &mut onward {
+            Some(onward) => onward.put(&mut combined, &branch_bytes, at).await,
+            None => combined.push(&branch_bytes, at < parts.distinct_prefix, at),
+        };
+        if let Err(e) = put {
             return ddl_error(&e);
+        }
+        if onward.is_some() && crate::core::row::late_error::met() {
+            break;
         }
     }
     match combined.finish() {
@@ -33060,6 +33101,9 @@ async fn execute_prepared_rows(
     }
     if let Some(crate::core::database::Relation::Partitioned(pt)) = relation.clone() {
         let mut query_row = prepared.query_row;
+        if need == SubqueryNeed::All {
+            crate::core::row::row_stream::claim(|of| *of == crate::core::row::row_stream::Statement::Learned);
+        }
         apply_subquery_need(&mut query_row, need);
         return match partitioned_source(&query_row, pt, prepared.key.as_ref(), tx) {
             Ok(source) => execute_query_rows(query_row, source, &database, tx).await,
@@ -35561,7 +35605,13 @@ async fn execute_with_need_inner(
             // `A UNION [ALL] B` is run branch by branch and the rows combined.
             // Kept out of this frame — see `execute_union`.
             if crate::core::rql::join::split_union(&query_rows.query).is_some() {
-                return Box::pin(execute_union(&query_rows.query, &database, tx)).await;
+                if depth == 0 && need == SubqueryNeed::All {
+                    crate::core::row::row_stream::claim(
+                        |of| matches!(of, crate::core::row::row_stream::Statement::Text(text) if *text == query_rows.query),
+                    );
+                }
+                let stream = crate::core::row::row_stream::take_claimed();
+                return Box::pin(execute_union(&query_rows.query, &database, tx, stream)).await;
             }
 
             // An uncorrelated `IN (SELECT …)` is run first and folded into the
@@ -35689,8 +35739,6 @@ async fn execute_partitioned_select(
     let name = pt.name().to_string();
     #[cfg(test)]
     crate::core::rql::prepared::test_counters::note_parse(&name);
-    // Several partitions' rows are not streamed: claimed to say whose read
-    // this is, for one that is taken in parts (`row::late_error`).
     if need == SubqueryNeed::All {
         crate::core::row::row_stream::claim(|of| {
             matches!((of, query), (crate::core::row::row_stream::Statement::Text(text), QueryPurpose::QueryRows(q)) if *text == q.query)
@@ -37167,8 +37215,11 @@ async fn execute_query_rows_body(
         && !(distinct || has_distinct_on || has_windows || has_order_exprs || row_lock.is_some());
     // Nothing below is left to do to a row but what the scan was told to:
     // its rows are the client's as it makes them.
+    // Those of several partitions have no shape: they are retyped and trimmed
+    // on their way out, and are not sent early to who takes them in parts.
+    let retrims = !source.is_single() && !has_literals && (trim_sort_key || has_nullable || predicate_needs_extra_columns);
     let stream = stream.filter(|_| {
-        source.is_single()
+        (source.is_single() || !crate::core::row::late_error::watched())
             && query_row.limit.is_none()
             && written_limit.is_none()
             && query_row.order_by.is_none()
@@ -37181,8 +37232,20 @@ async fn execute_query_rows_body(
                     || lock_fetch.is_some()
                     || has_windows
                     || has_order_exprs
-                    || !has_literals && (trim_sort_key || has_nullable || predicate_needs_extra_columns)))
+                    || !has_literals && !retrims && (trim_sort_key || has_nullable || predicate_needs_extra_columns)))
     });
+    if let Some(stream) = stream.as_ref().filter(|_| retrims) {
+        let null_flags = null_flags.clone();
+        let always_trim = trim_sort_key || has_nullable;
+        stream.finish_with(Box::new(move |rows: &[u8]| {
+            let mut out = Vec::with_capacity(rows.len());
+            for row in crate::core::row::row::serialized_rows(rows) {
+                row.and_then(|row| crate::core::row::row::extend_retyped(row, &null_flags, visible_columns, always_trim, &mut out))
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(out)
+        }));
+    }
     if let Some(stream) = stream.as_ref().filter(|_| has_literals) {
         let computed = ComputedColumns {
             slots: value_slots.clone(),

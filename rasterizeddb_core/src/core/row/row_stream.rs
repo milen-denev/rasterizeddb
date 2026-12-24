@@ -91,8 +91,9 @@ pub struct RowStream {
     /// Its rows are the client's only as a shape leaves them
     /// (`row::shaped`): a scan with no shape in hand may not stream them.
     needs_shape: AtomicBool,
-    /// The compaction gate the scan holds.
-    gate: OnceLock<Arc<RwLock<()>>>,
+    /// The compaction gates its scans hold: one, or one for each partition
+    /// being read.
+    gates: Mutex<Vec<Arc<RwLock<()>>>>,
     /// What is left to do to each row. The rows a chunk is kept with, and
     /// those of the answer, are as scanned: the executor finishes them.
     finish: OnceLock<Finish>,
@@ -115,7 +116,7 @@ impl RowStream {
             claimed: AtomicBool::new(false),
             armed: AtomicBool::new(false),
             needs_shape: AtomicBool::new(false),
-            gate: OnceLock::new(),
+            gates: Mutex::default(),
             finish: OnceLock::new(),
             gathered: AtomicU64::new(0),
             gathering: AtomicBool::new(false),
@@ -148,6 +149,19 @@ impl RowStream {
         let _ = self.rest.set(rest);
     }
 
+    /// Puts `chunk` by for a scan of another stream that may not wait
+    /// ([`Rest`]): once rows go out at all, and then those after it too.
+    pub(crate) fn put_aside(&self, chunk: &[u8]) -> bool {
+        let Some(rest) = self.rest.get().filter(|_| self.gathered(0)) else { return false };
+        self.gathering.store(true, Ordering::Relaxed);
+        rest(chunk)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_no_more(&self) {
+        self.gathering.store(true, Ordering::Relaxed);
+    }
+
     /// `chunk`, which is not to wait for the client.
     fn put_by(&self, chunk: Vec<u8>) -> Offered {
         let Some(rest) = self.rest.get() else {
@@ -166,9 +180,15 @@ impl RowStream {
         self.armed.store(false, Ordering::Relaxed);
     }
 
-    /// The gate the armed scan holds while it runs.
+    /// A gate an armed scan holds while it runs.
     pub(crate) fn held_by(&self, gate: &Arc<RwLock<()>>) {
-        let _ = self.gate.set(gate.clone());
+        self.gates.lock().unwrap().push(gate.clone());
+    }
+
+    /// Whether what [`Self::offer`] sends is finished on its way out, so
+    /// that a scan may give more columns than the client is sent.
+    pub(crate) fn finishes(&self) -> bool {
+        self.finish.get().is_some()
     }
 
     /// Counts `bytes` more of rows made; whether there are enough to start
@@ -177,10 +197,10 @@ impl RowStream {
         self.gathered.fetch_add(bytes, Ordering::Relaxed) + bytes >= threshold()
     }
 
-    /// Whether a writer waits for the gate the scan holds: it has taken the
+    /// Whether a writer waits for a gate a scan holds: it has taken the
     /// permits left, so not even a reader gets one.
     fn holds_up_a_compaction(&self) -> bool {
-        self.gate.get().is_some_and(|gate| gate.try_read().is_err())
+        self.gates.lock().unwrap().iter().any(|gate| gate.try_read().is_err())
     }
 
     /// Hands `chunk` to the client, waiting for room as the module docs say.
@@ -248,13 +268,48 @@ pub(crate) fn armed(shaped: bool) -> Option<Arc<RowStream>> {
         .flatten()
 }
 
-/// Tells the stream in scope, if armed, which gate its scan holds.
-pub(crate) fn scan_holds(gate: &Arc<RwLock<()>>) {
-    let _ = STREAM.try_with(|s| {
-        if s.armed.load(Ordering::Relaxed) {
-            s.held_by(gate);
+/// Tells the stream in scope, if armed, which gate its scan holds, until
+/// what is returned is dropped.
+#[must_use]
+pub(crate) fn scan_holds(gate: &Arc<RwLock<()>>) -> Option<Holds> {
+    STREAM
+        .try_with(|s| {
+            s.armed.load(Ordering::Relaxed).then(|| {
+                s.held_by(gate);
+                Holds { stream: s.clone(), gate: gate.clone() }
+            })
+        })
+        .ok()
+        .flatten()
+}
+
+/// See [`scan_holds`].
+pub(crate) struct Holds {
+    stream: Arc<RowStream>,
+    gate: Arc<RwLock<()>>,
+}
+
+impl Drop for Holds {
+    fn drop(&mut self) {
+        let mut gates = self.stream.gates.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(at) = gates.iter().position(|gate| Arc::ptr_eq(gate, &self.gate)) {
+            gates.swap_remove(at);
         }
-    });
+    }
+}
+
+/// The rows one of several scans ends with, given to the client when enough
+/// have been made; what is returned stays in the answer.
+pub(crate) async fn offer_rest(rows: Vec<u8>) -> Vec<u8> {
+    let Some(stream) = armed(false).filter(|_| !rows.is_empty()) else { return rows };
+    if !stream.gathered(rows.len() as u64) {
+        return rows;
+    }
+    match stream.offer(rows).await {
+        Offered::Kept(rows) => rows,
+        // (Of one that is gone nobody reads the answer.)
+        Offered::Sent | Offered::Gone => Vec::new(),
+    }
 }
 
 static ON: OnceLock<AtomicBool> = OnceLock::new();
@@ -338,6 +393,33 @@ mod tests {
         assert!(kept(s.offer(vec![2]).await));
         drop(reading);
         writer.await.unwrap();
+    }
+
+    /// Of several scans under way each one's gate counts while it is held,
+    /// and what the last rows of one are goes out once enough were made.
+    #[tokio::test]
+    async fn each_of_several_scans_has_its_gate_and_its_last_rows() {
+        let (s, mut rx) = RowStream::new(Statement::Learned);
+        let (one, other) = (Arc::new(RwLock::new(())), Arc::new(RwLock::new(())));
+        s.clone()
+            .over(async {
+                assert!(scan_holds(&one).is_none(), "not armed");
+                assert_eq!(offer_rest(vec![1]).await, [1]);
+                s.arm(false);
+                let first = scan_holds(&one);
+                let second = scan_holds(&other);
+                assert!(!s.holds_up_a_compaction());
+                let writing = other.write().await;
+                assert!(s.holds_up_a_compaction());
+                drop(second);
+                assert!(!s.holds_up_a_compaction());
+                drop((writing, first));
+                assert!(s.gathered(threshold()));
+                assert!(offer_rest(vec![2]).await.is_empty());
+            })
+            .await;
+        assert_eq!(rx.recv().await, Some(vec![2]));
+        assert_eq!(rx.recv().await, None);
     }
 
     #[tokio::test]

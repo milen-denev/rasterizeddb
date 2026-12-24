@@ -132,6 +132,7 @@ pub mod sequence;
 pub(crate) mod shadow_lock;
 /// Combining the branches of a `UNION`.
 pub mod set_ops;
+pub(crate) mod union_stream;
 /// A select item's alias written without `AS`.
 pub(crate) mod select_aliases;
 pub(crate) mod select_sets;

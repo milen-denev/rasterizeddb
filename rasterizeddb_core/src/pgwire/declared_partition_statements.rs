@@ -27,6 +27,7 @@ use crate::core::rql::lock_set::{self, Tok};
 pub(crate) mod analytics;
 #[cfg(feature = "columnar")]
 pub(crate) mod crdb;
+mod each_alone;
 pub(super) mod rollups;
 #[cfg(feature = "columnar")]
 pub(crate) mod settling;
@@ -2705,7 +2706,7 @@ async fn rewrite_once(
         if parents.is_empty() {
             return Ok(Ok(Rewrite::Unchanged));
         }
-        let Some(planned) = tri!(plan(state, stmt, &refs, &parents)) else {
+        let Some(planned) = tri!(plan(database, state, stmt, &refs, &parents)) else {
             let target = refs.iter().find(|r| r.is_written()).expect("an INSERT has a target");
             let loaded = parents.iter().find(|l| l.parent.name.eq_ignore_ascii_case(&target.name)).expect("a target is loaded");
             if after_with(stmt) > 0 {
@@ -2724,10 +2725,10 @@ async fn rewrite_once(
         };
         if let Some(before) = &before {
             if before.uses == planned.uses {
-                return Ok(Ok(planned.rewrite));
+                return Ok(Ok(Box::pin(each_alone::chosen(database, state, planned)).await));
             }
             if plans >= PLANS {
-                return Ok(Ok(planned.rewrite));
+                return Ok(Ok(Box::pin(each_alone::chosen(database, state, planned)).await));
             }
         }
         // Every relation it reads or writes, before the snapshot.
@@ -2751,7 +2752,7 @@ async fn rewrite_once(
         if widened {
             // The partitions made since the list the snapshot was taken by,
             // and all of that list.
-            return Ok(Ok(planned.rewrite));
+            return Ok(Ok(Box::pin(each_alone::chosen(database, state, planned)).await));
         }
         if before.is_some() {
             statement_snapshot::rewind(snapshot_at.unwrap_or(mark));
@@ -2773,7 +2774,7 @@ async fn rewrite_once(
             }
         }
         if settled.still(database) {
-            return Ok(Ok(planned.rewrite));
+            return Ok(Ok(Box::pin(each_alone::chosen(database, state, planned)).await));
         }
         before = Some(planned);
     }
@@ -2800,16 +2801,29 @@ struct Planned {
     rewrite: Rewrite,
     /// The partitions it reads and writes, in name order.
     uses: Vec<(String, TableMode)>,
+    /// The same read, a partition at a time, where it can be one
+    /// (`each_alone::text`).
+    alone: Option<(String, String)>,
 }
 
 /// `stmt` for the partitions `parents` have; `None` for an `INSERT` into
 /// one, which is routed ([`route_insert`]).
-fn plan(state: &SessionState, stmt: &str, refs: &[lock_set::RelationRef], parents: &[Loaded]) -> Result<Option<Planned>, Failure> {
+fn plan(
+    database: &Database,
+    state: &SessionState,
+    stmt: &str,
+    refs: &[lock_set::RelationRef],
+    parents: &[Loaded],
+) -> Result<Option<Planned>, Failure> {
     let mut uses: Vec<(String, TableMode)> = Vec::new();
     let rewrite = plan_into(state, stmt, refs, parents, &mut uses)?;
     uses.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     uses.dedup();
-    Ok(rewrite.map(|rewrite| Planned { rewrite, uses }))
+    let alone = match (&rewrite, refs, parents) {
+        (Some(Rewrite::Text(_)), [_], [loaded]) => each_alone::text(database, stmt, loaded),
+        _ => None,
+    };
+    Ok(rewrite.map(|rewrite| Planned { rewrite, uses, alone }))
 }
 
 fn plan_into(

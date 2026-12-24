@@ -1400,6 +1400,38 @@ impl Combined {
         self.rescale = rescale;
     }
 
+    /// Whether its rows are the union's as they come: none is sorted, left
+    /// out or counted.
+    pub(crate) fn passes_on(&self) -> bool {
+        self.sort.is_empty() && self.limit.is_none() && self.offset == 0
+    }
+
+    /// Whether the rows of branch `branch` are kept as they are given.
+    pub(crate) fn leaves(&self, branch: usize) -> bool {
+        !self.widen.iter().any(Option::is_some) && self.rescale.as_ref().and_then(|r| r.get(branch)).is_none()
+    }
+
+    /// Bytes it holds.
+    pub(crate) fn held(&self) -> usize {
+        self.out.len()
+    }
+
+    /// The rows kept so far, which go another way: only where it
+    /// [`Self::passes_on`] them.
+    pub(crate) fn take_rows(&mut self) -> Vec<u8> {
+        let from = self.starts.first().copied().unwrap_or(self.out.len());
+        self.starts.clear();
+        self.out.split_off(from)
+    }
+
+    /// Those rows again, before any is added.
+    pub(crate) fn give_back(&mut self, rows: Vec<u8>) {
+        if !rows.is_empty() {
+            self.starts.push(self.out.len());
+            self.out.extend_from_slice(&rows);
+        }
+    }
+
     /// Adds one branch's serialized rows. `distinct` drops each row equal to
     /// one already kept; the branches for which it is set must come first.
     /// `branch` is its position among the UNION's branches.
