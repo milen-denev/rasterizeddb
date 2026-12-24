@@ -1436,7 +1436,34 @@ pub fn has_functions(database: &Database) -> bool {
 
 /// Whether `sql` may call a function that gives rows, by the names read last.
 pub fn may_call_for_rows(database: &Database, sql: &str) -> bool {
-    database.functions.names.iter().any(|e| *e.value() && crate::core::sql_scan::contains_ignore_ascii_case(sql, e.key().as_bytes()))
+    let names = &database.functions.names;
+    !names.is_empty() && a_call_may_be_of(sql, &|name| names.get(name).is_some_and(|rows| *rows))
+}
+
+/// Whether a word before a `(` of `sql` is one of `names`. One walk of the
+/// text, however many functions there are. A quoted name and a comment before
+/// a `(` are not read: they may be any.
+fn a_call_may_be_of(sql: &str, names: &dyn Fn(&str) -> bool) -> bool {
+    let bytes = sql.as_bytes();
+    memchr::memchr_iter(b'(', bytes).any(|open| {
+        let before = bytes[..open].trim_ascii_end();
+        let skipped = &bytes[before.len()..open];
+        if before.ends_with(b"\"") || before.ends_with(b"*/") {
+            return true;
+        }
+        // The line before this one may end in a comment.
+        if skipped.contains(&b'\n') || skipped.contains(&b'\r') {
+            let line = before.iter().rposition(|b| matches!(b, b'\n' | b'\r')).map_or(0, |at| at + 1);
+            if memchr::memmem::find(&before[line..], b"--").is_some() {
+                return true;
+            }
+        }
+        let part = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | 0x80..);
+        let start = before.iter().rposition(|b| !part(b)).map_or(0, |at| at + 1);
+        // A name starts with no digit (`calls_in`).
+        let start = start + before[start..].iter().take_while(|b| b.is_ascii_digit() || **b == b'$').count();
+        start < before.len() && names(&String::from_utf8_lossy(&before[start..]).to_ascii_lowercase())
+    })
 }
 
 /// A PL/pgSQL function called in a `FROM` list with arguments that read the
@@ -2645,6 +2672,17 @@ mod tests {
             ("42883", "procedure p(integer, a => integer, c => unknown) does not exist".into())
         );
         assert_eq!(call(&["3000000000", "1.5"]).unwrap_err().1, "procedure p(bigint, numeric) does not exist");
+    }
+
+    #[test]
+    fn a_call_is_looked_for_before_a_parenthesis() {
+        let called = |sql: &str| a_call_may_be_of(sql, &|name| name == "f");
+        for sql in ["SELECT f(1)", "SELECT * FROM public.F (2)", "SELECT 1+f\n(1)", "SELECT \"f\"(1)", "SELECT f /* x */ (1)", "SELECT f -- x\n(1)", "f()"] {
+            assert!(called(sql), "{sql}");
+        }
+        for sql in ["", "(", "SELECT f", "SELECT f + (1)", "SELECT ff(1), f1(2), _f(3), a$f(4)", "INSERT INTO t VALUES (1), (2)", "SELECT f\n+ (1)"] {
+            assert!(!called(sql), "{sql}");
+        }
     }
 
     #[test]

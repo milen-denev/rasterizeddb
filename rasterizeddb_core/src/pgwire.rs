@@ -24699,7 +24699,10 @@ where
         None => None,
     };
     let casts = match &statement {
-        Some((database, sql, tx)) if fields.iter().any(|(name, _)| crate::core::rql::wire_types::named_by_the_engine(name.as_ref())) => {
+        Some((database, sql, tx))
+            if fields.iter().any(|(name, _)| crate::core::rql::wire_types::named_by_the_engine(name.as_ref()))
+                && crate::core::rql::wire_types::may_name_a_cast(sql) =>
+        {
             Box::pin(crate::core::rql::wire_types::cast_names(database, sql, *tx, fields)).await
         }
         _ => None,

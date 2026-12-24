@@ -575,6 +575,12 @@ pub(crate) fn named_by_the_engine(name: &str) -> bool {
     matches!(name, "int8" | "varchar" | "text") || name.starts_with("?column?")
 }
 
+/// Whether [`cast_names`] may find a name in `sql`: one of the types
+/// [`cast_name`] has a name for is written in it.
+pub(crate) fn may_name_a_cast(sql: &str) -> bool {
+    sql.len() <= LONGEST && ["oid", "name", "char"].iter().any(|word| contains_ignore_ascii_case(sql, word.as_bytes()))
+}
+
 /// The names of `fields` that casts to a type of the catalogues give
 /// (`1::oid` is `oid`), where the engine names them after its own type.
 pub(crate) async fn cast_names<N: AsRef<str>>(database: &Arc<Database>, sql: &str, tx: Option<TxId>, fields: &[(N, DbType)]) -> Option<Vec<Option<&'static str>>> {

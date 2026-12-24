@@ -64,7 +64,7 @@ fn may_call_one(sql: &str) -> bool {
 /// `sql` with the calls of the engine's own functions moved, `None` where it
 /// has none to move.
 pub(crate) fn rewrite(sql: &str) -> Result<Option<String>, Refusal> {
-    if !may_call_one(sql) || !contains_ignore_ascii_case(sql, b"select") {
+    if !contains_ignore_ascii_case(sql, b"select") || !may_call_one(sql) {
         return Ok(None);
     }
     rewrite_with(sql, &|_, _| None)

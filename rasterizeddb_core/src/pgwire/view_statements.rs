@@ -311,7 +311,6 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 /// The first of a view's columns `fields` that is a record, or an array of
 /// them, which is no column's type: where it is, and the type's name. The
 /// row of a table has a type and may be one, but in a view that keeps rows
@@ -345,6 +344,7 @@ async fn pseudo_typed(
     records.into_iter().find(|(at, _)| told.as_ref().and_then(|t| t.get(*at)).is_none_or(Option::is_none))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn create_view<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
