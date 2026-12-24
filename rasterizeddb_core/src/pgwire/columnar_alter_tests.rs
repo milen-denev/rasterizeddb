@@ -599,7 +599,7 @@ async fn a_generated_column_is_given_another_expression() {
 }
 
 /// What reads the column, or is held by it, is not left behind: a partial
-/// index takes in other rows, and a foreign key refuses the statement here.
+/// index takes in other rows, and a foreign key has to hold.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_hangs_on_a_generated_column_is_looked_at() {
     let db = crate::replication::test_support::in_memory_database().await;
@@ -621,7 +621,7 @@ async fn what_hangs_on_a_generated_column_is_looked_at() {
     ok(&db, &mut s, "CREATE TABLE gc (g INT REFERENCES gp (g))").await;
     ok(&db, &mut s, "INSERT INTO gp VALUES (1), (2)").await;
     ok(&db, &mut s, "INSERT INTO gc VALUES (4)").await;
-    assert_eq!(code_of(&db, &mut s, "ALTER TABLE gp ALTER COLUMN g SET EXPRESSION AS (id * 3)").await, "0A000");
+    assert_eq!(code_of(&db, &mut s, "ALTER TABLE gp ALTER COLUMN g SET EXPRESSION AS (id * 3)").await, "23503");
     assert_eq!(read(&db, &mut s, "SELECT * FROM gp ORDER BY id").await, "1|2;2|4");
     ok(&db, &mut s, "DROP TABLE gc").await;
     ok(&db, &mut s, "ALTER TABLE gp ALTER COLUMN g SET EXPRESSION AS (id * 3)").await;

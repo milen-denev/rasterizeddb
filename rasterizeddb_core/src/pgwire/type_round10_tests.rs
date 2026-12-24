@@ -297,3 +297,59 @@ async fn a_built_in_collation_is_dumped() {
     assert_eq!(of, [ci.clone(), Some((some("rdb_ci_ai"), some("11"))), None, ci]);
     assert_eq!(columns[2][2], some("0"));
 }
+
+/// `SET EXPRESSION` of a column that is a side of a foreign key, or that an index
+/// over an expression reads: the key is asked, and the index follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_generated_column_with_a_key_on_it_takes_another_expression() {
+    answers(&[
+        "CREATE TABLE p (k int PRIMARY KEY)",
+        "INSERT INTO p VALUES (2), (4), (6), (3)",
+        "CREATE TABLE c (v int, g int GENERATED ALWAYS AS (v * 2) STORED REFERENCES p (k), t text GENERATED ALWAYS AS ('a' || v) STORED)",
+        "INSERT INTO c (v) VALUES (1), (2), (3), (NULL)",
+        "CREATE UNIQUE INDEX cx ON c ((g + 1))",
+        "CREATE UNIQUE INDEX cl ON c ((lower(t)))",
+        "CREATE TABLE p2 (id int, k int GENERATED ALWAYS AS (id * 2) STORED UNIQUE)",
+        "INSERT INTO p2 (id) VALUES (1), (2)",
+        "CREATE TABLE c2 (k int REFERENCES p2 (k))",
+        "INSERT INTO c2 VALUES (4)",
+    ], &[
+        ("ALTER TABLE c ALTER COLUMN g SET EXPRESSION AS (v * 3)", "!23503 insert or update on table \"c\" violates foreign key constraint \"c_g_fkey\""),
+        ("SELECT * FROM c ORDER BY v", "1|2|a1 / 2|4|a2 / 3|6|a3 / NULL|NULL|NULL"),
+        ("DELETE FROM c WHERE v IN (2, 3)", ""),
+        ("ALTER TABLE c ALTER COLUMN g SET EXPRESSION AS (v * 3)", ""),
+        ("SELECT * FROM c ORDER BY v", "1|3|a1 / NULL|NULL|NULL"),
+        ("INSERT INTO c (v) VALUES (1)", "!23505 duplicate key value violates unique constraint \"cl\""),
+        ("INSERT INTO c (v) VALUES (5)", "!23503 insert or update on table \"c\" violates foreign key constraint \"c_g_fkey\""),
+        ("INSERT INTO c (v) VALUES (2)", ""),
+        ("SELECT v FROM c WHERE g + 1 = 4", "1"),
+        ("ALTER TABLE c ALTER COLUMN t SET EXPRESSION AS ('B' || v)", ""),
+        ("SELECT v, t FROM c WHERE lower(t) = 'b2'", "2|B2"),
+        ("ALTER TABLE p2 ALTER COLUMN k SET EXPRESSION AS (id * 3)", "!23503 insert or update on table \"c2\" violates foreign key constraint \"c2_k_fkey\""),
+        ("SELECT * FROM p2 ORDER BY id", "1|2 / 2|4"),
+        ("ALTER TABLE p2 ALTER COLUMN k SET EXPRESSION AS (id * 4)", ""),
+        ("SELECT * FROM p2 ORDER BY id", "1|4 / 2|8"),
+        ("DELETE FROM p2 WHERE id = 2", ""),
+        ("DELETE FROM p2 WHERE id = 1", "!23503 update or delete on table \"p2\" violates foreign key constraint \"c2_k_fkey\" on table \"c2\""),
+    ])
+    .await;
+}
+
+/// Two rows whose key in an index over an expression would be one after `SET
+/// EXPRESSION` refuse it, and nothing is changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_index_over_an_expression_is_asked_before_the_column_changes() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE c (v int, t text GENERATED ALWAYS AS ('a' || v) STORED)",
+        "INSERT INTO c (v) VALUES (1), (2)",
+        "CREATE UNIQUE INDEX cl ON c ((lower(t)))",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let told = send(&db, &mut s, "ALTER TABLE c ALTER COLUMN t SET EXPRESSION AS (repeat('b', v - v + 1))").await.expect_err("two rows of one key");
+    assert!(told.contains("23505") && !told.contains("__ux_"), "{told}");
+    let rows = ok(&db, &mut s, "SELECT t FROM c ORDER BY v").await;
+    assert_eq!(rows, vec![vec![Some("a1".to_string())], vec![Some("a2".to_string())]]);
+}

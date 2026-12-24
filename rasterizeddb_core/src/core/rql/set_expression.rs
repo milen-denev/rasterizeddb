@@ -75,6 +75,7 @@ pub(super) async fn run(
     if *before == entry {
         return Ok(());
     }
+    Box::pin(keys_hold(database, table, schema, field, &entry.expression, tx)).await?;
     Box::pin(rewrite_rows(database, table, tx, move |definition, versions| {
         if let Some(g) = definition.generated.iter_mut().find(|g| !g.is_deleted && g.column.eq_ignore_ascii_case(&entry.column)) {
             *g = entry.clone();
@@ -82,6 +83,77 @@ pub(super) async fn run(
         Ok(versions)
     }))
     .await
+}
+
+/// Asks of each foreign key that `field` of `table` is a side of whether it
+/// holds once the column is computed from `text`: 23503 before a row is
+/// written. The statement holds the other table against writes
+/// (`alter_lock_set`).
+async fn keys_hold(
+    database: &Arc<Database>,
+    table: &str,
+    schema: &TableSchema,
+    field: &SchemaField,
+    text: &str,
+    tx: TxId,
+) -> Result<(), String> {
+    use crate::core::rql::{catalog_model, foreign_key::ForeignKey, views::quote_ident};
+    let column = field.name.as_str();
+    let name = database.resolve_key(table).unwrap_or_else(|| table.to_string());
+    let mut keys: Vec<(String, ForeignKey)> =
+        schema.foreign_keys.iter().filter(|fk| fk.has_column(column)).map(|fk| (name.clone(), fk.clone())).collect();
+    for (child, fk) in database.referencing_keys(&name) {
+        if fk.has_parent_column(column) && !keys.iter().any(|(c, k)| c.eq_ignore_ascii_case(&child) && k.name == fk.name) {
+            keys.push((child, fk));
+        }
+    }
+    // (One added `NOT VALID` is not asked of the rows there are.)
+    keys.retain(|(_, fk)| !fk.is_deleted && !fk.not_valid);
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let value = if field.db_type == crate::core::db_type::DbType::STRING {
+        format!("({text})")
+    } else {
+        let declared = catalog_model::columns_with_modifiers(database, &name)
+            .and_then(|columns| columns.into_iter().find(|(n, ..)| n.eq_ignore_ascii_case(column)))
+            .and_then(|(_, oid, typmod)| catalog_model::format_type(i64::from(oid), Some(i64::from(typmod))));
+        let Some(declared) = declared else {
+            return Err(format!("0A000: ALTER COLUMN {column} SET EXPRESSION is not supported on \"{table}\": a foreign key is on it"));
+        };
+        format!("CAST(({text}) AS {declared})")
+    };
+    // The values of a side of a key, each as its text.
+    let read = |of: &str, side: &str| {
+        let value = if of.eq_ignore_ascii_case(&name) && side.eq_ignore_ascii_case(column) { value.clone() } else { quote_ident(side) };
+        format!("SELECT {value}::text FROM {} WHERE {value} IS NOT NULL", quote_ident(of))
+    };
+    for (child, fk) in keys {
+        // (`held_by` refused a key of several columns.)
+        let Some((own, parent)) = fk.single() else { continue };
+        let mut sides = Vec::with_capacity(2);
+        for sql in [read(&fk.parent_table, parent), read(&child, own)] {
+            let rows = repeated::as_of_now(database, tx, Box::pin(run_subquery(&sql, database, tx))).await?;
+            let mut texts = Vec::with_capacity(rows.len());
+            for row in &rows {
+                let Some(cell) = row.columns.first() else { continue };
+                let text = String::from_utf8_lossy(cell.data.into_slice()).into_owned();
+                // Equal numbers of other scales are one key.
+                let key = if field.db_type == crate::core::db_type::DbType::DECIMAL { converted_numeric_text(&text, None)?.1 } else { text.clone() };
+                texts.push((key, text));
+            }
+            sides.push(texts);
+        }
+        let held: std::collections::HashSet<&str> = sides[0].iter().map(|(key, _)| key.as_str()).collect();
+        if let Some((_, shown)) = sides[1].iter().find(|(key, _)| !held.contains(key.as_str())) {
+            return Err(format!(
+                "insert or update on table \"{child}\" violates foreign key constraint \"{}\": key ({own})=({shown}) is not present in \
+                 table \"{}\"",
+                fk.name, fk.parent_table
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// PostgreSQL's refusals of the generation expression `text`, as the client
@@ -105,22 +177,29 @@ pub(super) fn refused(text: &str, schema: &TableSchema) -> Result<(), String> {
 fn held_by(database: &Database, table: &str, schema: &TableSchema, column: &str) -> Option<String> {
     let names: Vec<String> = schema.fields.iter().filter(|f| !f.is_deleted).map(|f| f.name.clone()).collect();
     let reads = |text: &str| crate::core::rql::check::columns_read(text, &names).iter().any(|c| c.eq_ignore_ascii_case(column));
-    // The key a collation, a search or an index over an expression keeps in a
-    // column beside it.
+    // The key a collation or a search keeps in a column beside it; an index's
+    // expression is computed with it, but for a table kept by column.
+    let follows = |g: &GeneratedColumn| crate::core::rql::expression_key::is_column(&g.column) && !schema.special.is_column_only();
     if nullable::is_hidden(column)
-        || schema.generated.iter().any(|g| !g.is_deleted && !g.column.eq_ignore_ascii_case(column) && g.either(reads))
+        || schema.generated.iter().any(|g| !g.is_deleted && !g.column.eq_ignore_ascii_case(column) && !follows(g) && g.either(reads))
     {
         return Some("another column, or an index over an expression, is computed from it".to_string());
     }
+    // One of a type whose equal values have several texts is not looked at
+    // (`keys_hold`).
+    let by_text = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)).is_some_and(|f| {
+        use crate::core::db_type::DbType;
+        matches!(f.db_type, DbType::I16 | DbType::I32 | DbType::I64 | DbType::DECIMAL | DbType::STRING | DbType::UUID) && f.text_typmod().is_none()
+    });
     let own = schema.foreign_keys.iter().find(|fk| !fk.is_deleted && fk.has_column(column));
-    if let Some(fk) = own {
+    if let Some(fk) = own.filter(|fk| !by_text || fk.is_composite()) {
         return Some(format!("foreign key \"{}\" is on it", fk.name));
     }
     let name = database.resolve_key(table);
     if let Some((child, fk)) = database
         .referencing_keys(name.as_deref().unwrap_or(table))
         .into_iter()
-        .find(|(_, fk)| !fk.is_deleted && fk.has_parent_column(column))
+        .find(|(_, fk)| !fk.is_deleted && fk.has_parent_column(column) && (!by_text || fk.is_composite()))
     {
         return Some(format!("foreign key \"{}\" of \"{child}\" references it", fk.name));
     }
@@ -222,7 +301,7 @@ impl Judged {
             let Some(value) = key_of(&key.fields, key.nulls_equal, &self.schema.fields, &row.columns_writing_data) else { continue };
             if !key.seen.insert(value) {
                 let columns: Vec<String> = key.fields.iter().map(|f| f.name.clone()).collect();
-                return Err(held_twice(table, &columns));
+                return Err(crate::core::rql::expression_key::shown_in(&held_twice(table, &columns), &self.schema.generated));
             }
         }
         Ok(())

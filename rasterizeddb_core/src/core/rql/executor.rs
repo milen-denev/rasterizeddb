@@ -8609,19 +8609,36 @@ impl AddedGenerated {
         old: &[crate::core::row::schema::SchemaField],
         before: &[crate::core::rql::generated::GeneratedColumn],
     ) -> Self {
-        let changed: Vec<String> = definition
+        let mut changed: Vec<String> = definition
             .generated
             .iter()
             .filter(|g| !g.is_deleted && before.iter().any(|b| b.column.eq_ignore_ascii_case(&g.column) && b != *g))
             .map(|g| g.column.clone())
             .collect();
-        let columns: Vec<_> = definition
+        // And the keys of the indexes over an expression that reads one.
+        if !changed.is_empty() {
+            let names: Vec<String> = old.iter().map(|f| f.name.clone()).collect();
+            let reads = |text: &str| {
+                crate::core::rql::check::columns_read(text, &names).iter().any(|c| changed.iter().any(|of| of.eq_ignore_ascii_case(c)))
+            };
+            let follow: Vec<String> = definition
+                .generated
+                .iter()
+                .filter(|g| !g.is_deleted && crate::core::rql::expression_key::is_column(&g.column))
+                .filter(|g| !changed.contains(&g.column) && g.either(reads))
+                .map(|g| g.column.clone())
+                .collect();
+            changed.extend(follow);
+        }
+        let mut columns: Vec<_> = definition
             .generated
             .iter()
             .filter(|g| !g.is_deleted && Self::computes(&g.column))
             .filter(|g| changed.contains(&g.column) || !old.iter().any(|f| f.name.eq_ignore_ascii_case(&g.column)))
             .cloned()
             .collect();
+        // After the columns they read (`fill`).
+        columns.sort_by_key(|g| crate::core::rql::expression_key::is_column(&g.column));
         let modifiers = if columns.is_empty() { Vec::new() } else { definition.type_modifiers.clone() };
         AddedGenerated { columns, modifiers, changed }
     }
@@ -8720,6 +8737,17 @@ impl AddedGenerated {
             put(field.write_order, &bytes);
             if let Some(flag) = flag {
                 put(flag.write_order, &crate::core::rql::nullable::flag_bytes(is_null));
+            }
+            // An index's expression after it may read this one.
+            if computed.last().is_some_and(|(last, _)| last.name != field.name && crate::core::rql::expression_key::is_column(&last.name)) {
+                for write_order in std::iter::once(field.write_order).chain(flag.map(|f| f.write_order)) {
+                    let id = crate::core::row::row::schema_id_of(write_order);
+                    if let Some(slot) = row.columns_writing_data.iter().find(|c| c.write_order as u64 == write_order)
+                        && let Some(cell) = read.columns.iter_mut().find(|c| c.schema_id == id)
+                    {
+                        cell.data = slot.data.clone();
+                    }
+                }
             }
         }
         Ok(())
@@ -32035,6 +32063,23 @@ pub(crate) fn alter_lock_set(
                     .collect()
             })
             .unwrap_or_default(),
+        // The other sides of the column's foreign keys, read for the values
+        // it will have (`set_expression::keys_hold`).
+        AlterAction::AlterColumn { name, detail } if set_expression::clause(detail).is_some() => {
+            let mut set: Vec<(String, TableMode)> = database
+                .fk_children_on(table, Some(&[name.as_str()]))
+                .into_iter()
+                .filter(|child| !child.eq_ignore_ascii_case(table))
+                .map(|child| (child, TableMode::Share))
+                .collect();
+            if let Some(view) = database.schema_view(table) {
+                let of = |fk: &&crate::core::rql::foreign_key::ForeignKey| {
+                    !fk.is_deleted && fk.has_column(name) && !fk.parent_table.eq_ignore_ascii_case(table)
+                };
+                set.extend(view.schema().foreign_keys.iter().filter(of).map(|fk| (fk.parent_table.clone(), TableMode::Share)));
+            }
+            set
+        }
         AlterAction::ConstraintClause { drop: true, description } => {
             let Some(name) = dropped_constraint_name(description) else {
                 return Vec::new();
