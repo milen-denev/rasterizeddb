@@ -595,6 +595,12 @@ const ROUTINES: &[&str] = &[
     "COMMENT ON TABLE notes IS 'What was said'",
     "COMMENT ON COLUMN notes.mail IS 'Who said it'",
     "INSERT INTO notes (id, mail, work, state) VALUES (1, 'a@x.org', NULL, 'ok'), (2, 'b@x.org', 'c@x.org', NULL)",
+    "CREATE VIEW nv WITH (security_barrier = true, security_invoker = true) AS \
+     SELECT id, note FROM notes WHERE id < 100 WITH LOCAL CHECK OPTION",
+    "ALTER VIEW nv ALTER COLUMN note SET DEFAULT 'by the view'",
+    "CREATE VIEW nc AS SELECT count(*) AS n FROM notes",
+    "CREATE FUNCTION kept() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$",
+    "CREATE TRIGGER nc_kept INSTEAD OF INSERT OR DELETE ON nc FOR EACH ROW EXECUTE FUNCTION kept()",
 ];
 
 /// What the catalogues say of [`ROUTINES`]: the same before and after.
@@ -613,6 +619,10 @@ const ROUTINE_READS: &[&str] = &[
     // at each round.
     "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'email_check'",
     "SELECT * FROM notes ORDER BY id",
+    "SELECT relname, reloptions FROM pg_class WHERE relname IN ('nv', 'nc') ORDER BY relname",
+    "SELECT adnum, pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'nv'::regclass",
+    "SELECT table_name, check_option, is_updatable, is_insertable_into, is_trigger_deletable FROM information_schema.views \
+     WHERE table_name IN ('nv', 'nc') ORDER BY table_name",
 ];
 
 /// A dump carries the functions, the procedure, the trigger, the domains, the
@@ -657,6 +667,8 @@ fn real_pg_dump_round_trips_routines_triggers_domains_and_comments() {
     at("CREATE POLICY seen ON public.notes FOR SELECT USING (id > 0);");
     at("ALTER TABLE public.notes ENABLE ROW LEVEL SECURITY;");
     at("ALTER TABLE ONLY public.notes FORCE ROW LEVEL SECURITY;");
+    at("WITH LOCAL CHECK OPTION;");
+    at("CREATE TRIGGER nc_kept INSTEAD OF INSERT OR DELETE ON public.nc FOR EACH ROW EXECUTE FUNCTION public.kept();");
     // Found by PostgreSQL only by its schema, as a dump empties `search_path`.
     at("CHECK (public.is_mail(VALUE))");
     // The function its check calls comes first, or the restore stops there.
