@@ -20,6 +20,7 @@ use crate::core::{
     storage_providers::traits::StorageIO,
 };
 
+use crate::core::row::gate_turns::GateTurns;
 use crate::core::row::row::{ColumnFetchingData, ColumnWritePayload};
 use crate::core::tokenizer::query_tokenizer::Token;
 
@@ -1958,6 +1959,7 @@ impl<S: StorageIO> Table<S> {
         let filters_ready = StdArc::new(CacheGuard::new(AtomicBool::new(true)));
         let free_space = StdArc::new(FreeSpace::new(crate::vacuum_enabled()));
         let readers = StdArc::new(ReaderRegistry::new());
+        let compaction_gate = StdArc::new(tokio::sync::RwLock::new(()));
 
         // Secondary indexes are built from the table on a task of their own,
         // like the filter backfill: `Table::new` returns at once, writes
@@ -2013,6 +2015,7 @@ impl<S: StorageIO> Table<S> {
             let io_rows_task = io_rows.clone();
             let fields = schema.fields.clone();
             let readers_task = readers.clone();
+            let compactions = compaction_gate.clone();
             let alive = maintenance_alive.clone();
             starts.push(Box::new(move || {
                 // A load's barrier is raised here, before the start returns,
@@ -2062,7 +2065,15 @@ impl<S: StorageIO> Table<S> {
                     };
                     let build = gate::build_token();
                     load::open_indexes(&build, opened, plan, |from| {
-                        build_indexes(&indexes, &io_pointers_task, &io_rows_task, &fields, Some(&readers_task), from)
+                        build_indexes(
+                            &indexes,
+                            &io_pointers_task,
+                            &io_rows_task,
+                            &fields,
+                            Some(&readers_task),
+                            Some(&compactions),
+                            from,
+                        )
                     })
                     .await;
                 });
@@ -2104,6 +2115,7 @@ impl<S: StorageIO> Table<S> {
             // another row's bytes would not fail — it would silently build a
             // filter that prunes rows that do match.
             let readers_task = readers.clone();
+            let compactions = compaction_gate.clone();
             // Read now, before any compaction can start. One that runs after
             // this demotes the filter, and only its own rebuild, or the next
             // open's backfill, may report it ready again.
@@ -2120,6 +2132,7 @@ impl<S: StorageIO> Table<S> {
                         &fields,
                         resume,
                         Some(&readers_task),
+                        Some(&compactions),
                         Some(&versions_task),
                     )
                     .await
@@ -2162,7 +2175,6 @@ impl<S: StorageIO> Table<S> {
         let cache_generation = StdArc::new(CacheGuard::new(AtomicU64::new(cache_instance)));
         let cache_scope = instance_scope(&cache_scope, cache_instance);
         let write_lock = StdArc::new(tokio::sync::RwLock::new(()));
-        let compaction_gate = StdArc::new(tokio::sync::RwLock::new(()));
         let forget = StdArc::new(std::sync::OnceLock::new());
         let maintenance_tick = StdArc::new(tokio::sync::Mutex::new(()));
 
@@ -2262,6 +2274,7 @@ impl<S: StorageIO> Table<S> {
                 seal: seal.clone(),
                 fields: schema.fields.clone(),
                 readers: readers.clone(),
+                compactions: compaction_gate.clone(),
                 alive: maintenance_alive.clone(),
                 cache_generation: cache_generation.clone(),
             };
@@ -3242,9 +3255,10 @@ impl<S: StorageIO> Table<S> {
         // under the new numbering completes; a failed compaction leaves them
         // demoted (no snapshot is sealed while demoted, so a reopened table
         // rebuilds both).
-        // Phase 1 is included because the open-time build and backfill read
-        // rows by pointer without this gate: their epoch check is what stops
-        // anything they read while rows moved from being published.
+        // Phase 1 is included because the open-time build and backfill hold
+        // this gate only a few rows at a time (`gate_turns`): their epoch
+        // check is what stops anything they read before rows moved from being
+        // published, and them from reading on in files that were cut.
         //
         // A snapshot on disk describes a slot layout that is about to stop
         // existing: the ticket taken above made `DIRTY` durable and
@@ -3661,7 +3675,7 @@ impl<S: StorageIO> Table<S> {
         // prefix untrusted, so no seal can capture it, rather than reporting
         // ready over planes that still hold the old numbering.
         if d.filters.is_some() {
-            match self.backfill_filters_from(0).await {
+            match self.backfill_filters_under(None, 0).await {
                 Ok(_) => self.filters_ready.store(true, AtomicOrdering::Release),
                 Err(e) => error!("Compaction could not rebuild the filter; it stays unused: {}", e),
             }
@@ -3684,6 +3698,8 @@ impl<S: StorageIO> Table<S> {
                 &d.io_rows,
                 &self.schema.fields,
                 d.free_space.is_enabled().then_some(&d.readers),
+                // Held exclusively by the compaction this rebuilds for.
+                None,
                 0,
             )
             .await
@@ -5274,6 +5290,17 @@ impl<S: StorageIO> Table<S> {
     /// frontier makes reopening cost work proportional to what was written
     /// since, not to the size of the table.
     pub async fn backfill_filters_from(&self, start_slot: u64) -> Result<u64> {
+        self.data()?;
+        self.backfill_filters_under(Some(&self.compaction_gate), start_slot).await
+    }
+
+    /// [`Self::backfill_filters_from`], taking turns with compactions on
+    /// `compactions`; `None` for the compaction itself.
+    async fn backfill_filters_under(
+        &self,
+        compactions: Option<&tokio::sync::RwLock<()>>,
+        start_slot: u64,
+    ) -> Result<u64> {
         let d = self.data()?;
         let Some(filters) = d.filters.as_ref() else {
             return Ok(0);
@@ -5285,6 +5312,7 @@ impl<S: StorageIO> Table<S> {
             &self.schema.fields,
             start_slot,
             d.free_space.is_enabled().then_some(&d.readers),
+            compactions,
             Some(&self.versions),
         )
         .await
@@ -7607,6 +7635,7 @@ impl<S: StorageIO> Table<S> {
     /// reclaimed.
     pub async fn ledger_versions(&self, ts: i64) -> Result<Vec<(u64, u64, Vec<(u32, Vec<u8>)>)>> {
         let d = self.data()?;
+        let _gate = self.compaction_gate.read().await;
         let ts_order = self.ledger_ts_field()?.write_order as u32;
         let fetch = Self::build_full_row_fetch(&self.schema.fields);
         let mut iterator = RowPointerIterator::new(d.io_pointers.clone()).await?;
@@ -7636,6 +7665,7 @@ impl<S: StorageIO> Table<S> {
     /// cells by write order, for `VERIFY LEDGER` (`ledger_hooks`).
     pub async fn ledger_rows(&self) -> Result<Vec<(i64, Vec<(u32, Vec<u8>)>)>> {
         let d = self.data()?;
+        let _gate = self.compaction_gate.read().await;
         let ts_order = self.ledger_ts_field()?.write_order as u32;
         let visibility = self.visibility_now_for(FROZEN_TX);
         let fetch = Self::build_full_row_fetch(&self.schema.fields);
@@ -9286,6 +9316,9 @@ async fn backfill_into<S: StorageIO>(
     // Epoch registry to register against, or `None` when reclamation is off and
     // nothing can move under the scan.
     readers: Option<&StdArc<ReaderRegistry>>,
+    // The table's compaction gate, held a few rows at a time (`gate_turns`),
+    // or `None` for a caller that holds it.
+    compactions: Option<&tokio::sync::RwLock<()>>,
     // The table's transaction manager, once versioning is on: a row that
     // cannot be read whose deleter committed is an old version whose bytes
     // reclamation reused (below).
@@ -9303,13 +9336,13 @@ async fn backfill_into<S: StorageIO>(
     let _watch = filters.watch_writers(Proof::from(&build));
 
     // Read before the first slot: a batch is written, and the prefix cleared,
-    // only if no renumbering (`Table::compact`, which this does not wait for)
-    // began or ended since, or rows read under one numbering would be indexed
-    // under another.
+    // only if no renumbering (`Table::compact`, which runs between two turns
+    // at its gate) began or ended since, or rows read under one numbering
+    // would be indexed under another.
     let epoch = filters.renumber_epoch();
     let renumbered = || std::io::Error::other("slots were renumbered under the filter backfill");
-    // Read while a renumbering runs (this does not wait for one): every batch
-    // and the prefix clear would be refused anyway, and a scan now reads rows
+    // Read while a renumbering runs (not worth waiting for): every batch and
+    // the prefix clear would be refused anyway, and a scan now reads rows
     // while they move. The renumbering's own rebuild, or the next open's
     // backfill, indexes the table instead.
     if crate::core::filter::renumbering(epoch) {
@@ -9324,6 +9357,13 @@ async fn backfill_into<S: StorageIO>(
         return Ok(0);
     }
 
+    // From here on nothing is read, not even the iterator's mapped chunk,
+    // unless the epoch still stands at the start of the turn: a compaction
+    // that ran between two has cut the files.
+    let mut turns = GateTurns::start(compactions).await;
+    if filters.renumber_epoch() != epoch {
+        return Err(renumbered());
+    }
     let mut iterator = RowPointerIterator::new(io_pointers.clone())
         .await
         .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
@@ -9358,6 +9398,9 @@ async fn backfill_into<S: StorageIO>(
         Vec::with_capacity(BACKFILL_BATCH);
 
     loop {
+        if turns.next().await && filters.renumber_epoch() != epoch {
+            return Err(renumbered());
+        }
         let next = iterator
             .next_row_pointer_with_offset()
             .await
@@ -9435,6 +9478,9 @@ async fn backfill_into<S: StorageIO>(
         }
         indexed += 1;
     }
+    // Nothing is read below.
+    drop(iterator);
+    drop(turns);
     #[cfg(test)]
     backfill_test_hooks::before_last_batch(io_rows.get_location()).await;
     if !filters.backfill_batch_at(Proof::from(&build), epoch, &pending) {
@@ -9512,12 +9558,18 @@ async fn settle_unreadable(
 /// Writers maintain the indexes while this runs, so a version written after
 /// the scan passed its slot is indexed by its writer. One the scan reaches
 /// as well is simply added twice, which a set ignores.
+///
+/// Stops where a compaction ran between two turns at its gate: the files it
+/// was reading were cut. What it indexed is of no use then, and the caller's
+/// `set_ready_at` refuses it by the epoch.
 async fn build_indexes<S: StorageIO>(
     indexes: &crate::core::index::TableIndexes,
     io_pointers: &Arc<S>,
     io_rows: &Arc<S>,
     fields: &SmallVec<[SchemaField; 20]>,
     readers: Option<&StdArc<ReaderRegistry>>,
+    // As in `backfill_into`.
+    compactions: Option<&tokio::sync::RwLock<()>>,
     // The first slot to index: 0 for a build, a crash delta's base after a
     // snapshot load (`index_store::load::open_indexes`).
     from_slot: u64,
@@ -9528,6 +9580,8 @@ async fn build_indexes<S: StorageIO>(
     };
     let build = gate::build_token();
     let fetch = Table::<S>::build_fetch_for(fields, &indexes.columns());
+    let mut turns = GateTurns::start(compactions).await;
+    let epoch = indexes.epoch();
     let mut iterator = RowPointerIterator::new(io_pointers.clone())
         .await
         .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
@@ -9540,6 +9594,9 @@ async fn build_indexes<S: StorageIO>(
     let mut row = Row::default();
     let mut built = 0u64;
     loop {
+        if turns.next().await && indexes.epoch() != epoch {
+            return Ok(built);
+        }
         let next = iterator
             .next_row_pointer_with_offset()
             .await
