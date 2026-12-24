@@ -139,6 +139,9 @@ pub(crate) mod zoned;
 pub mod privileges;
 
 #[cfg(test)]
+mod catalogue_mark_tests;
+
+#[cfg(test)]
 mod rename_column_tests;
 
 #[cfg(test)]

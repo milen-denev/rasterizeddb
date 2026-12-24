@@ -160,6 +160,14 @@ pub fn inherit<F: Future>(f: F) -> impl Future<Output = F::Output> {
     session(front_end(), CLOCK.scope(current(), f))
 }
 
+/// `f`, a statement of its own that the session's asked for, to be spawned:
+/// the clock and whose session it is go with it, and with them the mark its
+/// text has on another node (`session_zone::marked`). Not the statement's
+/// sequences and cancel signal, as [`inherit`]: it is not part of it.
+pub(crate) fn as_the_session<F: Future>(f: F) -> impl Future<Output = F::Output> {
+    session(front_end(), CLOCK.scope(current(), Box::pin(f)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,6 +214,21 @@ mod tests {
         .await;
         ask_front_end(true);
         assert!(!front_end(), "outside a session there is nothing to tell");
+    }
+
+    /// A statement that a session's own runs on a task of its own is the
+    /// session's too.
+    #[tokio::test]
+    async fn a_statement_on_its_own_task_is_still_the_sessions() {
+        session(true, async {
+            assert!(!tokio::spawn(async { front_end() }).await.unwrap());
+            assert!(tokio::spawn(as_the_session(async { front_end() })).await.unwrap());
+            let clock = StatementClock { transaction_us: 5, ..Default::default() };
+            let read = scope(clock, async { tokio::spawn(as_the_session(async { transaction_us() })).await.unwrap() });
+            assert_eq!(read.await, 5);
+        })
+        .await;
+        assert!(!tokio::spawn(as_the_session(async { front_end() })).await.unwrap());
     }
 
     #[test]
