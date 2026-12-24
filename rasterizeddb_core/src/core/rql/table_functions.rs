@@ -1659,6 +1659,81 @@ pub fn columns_of(item: &Item) -> Result<Vec<(String, DbType)>, String> {
     Ok(declared(item)?.into_iter().map(|(n, t, _)| (n, t)).collect())
 }
 
+/// `SELECT * FROM unnest(a, b)` with its columns written out: each is headed
+/// `unnest`, as PostgreSQL heads it, though the second is `unnest_1` here
+/// ([`finished`]). `None` for any other statement; the refusal is of the name
+/// `unnest` alone, which is neither of them.
+pub(crate) fn unnest_heads(sql: &str) -> Result<Option<String>, (&'static str, String)> {
+    use crate::core::rql::join::find_keyword;
+    use crate::core::sql_scan::{contains_ignore_ascii_case, is_identifier_byte, skip_quoted, split_top_level, starts_with_keyword};
+    // (What this wrote names the second column.)
+    if !contains_ignore_ascii_case(sql, b"unnest") || contains_ignore_ascii_case(sql, b"unnest_1") {
+        return Ok(None);
+    }
+    let head = sql.trim_start();
+    if !starts_with_keyword(head, "SELECT") && !starts_with_keyword(head, "CREATE") {
+        return Ok(None);
+    }
+    let Some(select) = find_keyword(sql, "SELECT", 0) else { return Ok(None) };
+    let Some(from) = find_keyword(sql, "FROM", select) else { return Ok(None) };
+    let end = CLAUSE_ENDS.iter().chain(&["FETCH"]).filter_map(|k| find_keyword(sql, k, from + 4)).min().unwrap_or(sql.len());
+    let Some(item) = next_item(&sql[select..]) else { return Ok(None) };
+    // It alone, of two arrays or more, with no list of names.
+    let alone = sql[from + 4..select + item.start].trim().is_empty() && sql[(select + item.end).min(end)..end].trim().trim_end_matches(';').is_empty();
+    let arrays = match &item.kind {
+        Kind::Unnest(arrays) if arrays.len() > 1 && item.columns.is_empty() && alone => arrays.len(),
+        _ => return Ok(None),
+    };
+    let bytes = sql.as_bytes();
+    let mut at = select;
+    while at < bytes.len() {
+        if at == select + item.start {
+            at = select + item.end;
+            continue;
+        }
+        if let Some(past) = skip_quoted(bytes, at) {
+            at = past.max(at + 1);
+            continue;
+        }
+        if !is_identifier_byte(bytes[at]) {
+            at += 1;
+            continue;
+        }
+        let past = at + bytes[at..].iter().take_while(|b| is_identifier_byte(**b)).count();
+        let before = sql[select..at].trim_end();
+        let word = before.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
+        let operand = match word {
+            "" => !before.ends_with([')', '"', '\'']),
+            word => ["SELECT", "DISTINCT", "ALL", "BY", "WHERE", "HAVING", "AND", "OR", "NOT", "WHEN", "THEN", "ELSE", "CASE", "IN", "LIKE", "BETWEEN"]
+                .iter()
+                .any(|k| word.eq_ignore_ascii_case(k)),
+        };
+        if operand && sql[at..past].eq_ignore_ascii_case("unnest") && !sql[past..].trim_start().starts_with('(') {
+            let sorts = word.eq_ignore_ascii_case("BY") && before[..before.len() - 2].trim_end().to_ascii_uppercase().ends_with("ORDER");
+            let said = if sorts { "ORDER BY \"unnest\" is ambiguous" } else { "column reference \"unnest\" is ambiguous" };
+            return Err(("42702", said.to_string()));
+        }
+        at = past;
+    }
+    let mut columns: Vec<String> = (0..arrays).map(|n| if n == 0 { "unnest AS unnest".to_string() } else { format!("unnest_{n} AS unnest") }).collect();
+    if item.ordinality {
+        columns.push("ordinality".to_string());
+    }
+    let list = &sql[select + 6..from];
+    let whole = |one: &str| match one.strip_suffix('*').map(str::trim_end) {
+        Some("") => true,
+        Some(of) => of.strip_suffix('.').is_some_and(|of| of.trim().trim_matches('"').eq_ignore_ascii_case(&item.alias)),
+        None => false,
+    };
+    let items = split_top_level(list, b',');
+    if !items.iter().any(|one| whole(one.trim())) {
+        return Ok(None);
+    }
+    let columns = columns.join(", ");
+    let items: Vec<&str> = items.into_iter().map(|one| if whole(one.trim()) { columns.as_str() } else { one.trim() }).collect();
+    Ok(Some(format!("{} {} {}", &sql[..select + 6], items.join(", "), &sql[from..])))
+}
+
 /// `SELECT generate_series(…) [AS name]` or `SELECT unnest(…) [AS name]`,
 /// alone in a select list with no `FROM`: the `FROM` form it means.
 /// `None` for anything else.
@@ -1744,6 +1819,30 @@ mod tests {
         assert_eq!((item.alias.as_str(), item.columns.clone()), ("v", vec!["x".to_string()]));
         assert!(next_item("SELECT generate_series(1, 3)").is_none());
         assert!(next_item("SELECT a FROM t WHERE b IN (1, 2)").is_none());
+    }
+
+    #[test]
+    fn the_columns_of_several_arrays_are_headed_alike() {
+        let of = |sql: &str| unnest_heads(sql).unwrap();
+        assert_eq!(
+            of("SELECT * FROM unnest(ARRAY[1], ARRAY[2]) WITH ORDINALITY ORDER BY 3").as_deref(),
+            Some("SELECT unnest AS unnest, unnest_1 AS unnest, ordinality FROM unnest(ARRAY[1], ARRAY[2]) WITH ORDINALITY ORDER BY 3")
+        );
+        assert_eq!(
+            of("SELECT z.*, 1 FROM unnest(ARRAY[1], ARRAY[2]) AS z").as_deref(),
+            Some("SELECT unnest AS unnest, unnest_1 AS unnest, 1 FROM unnest(ARRAY[1], ARRAY[2]) AS z")
+        );
+        for other in [
+            "SELECT * FROM unnest(ARRAY[1, 2])",
+            "SELECT * FROM unnest(ARRAY[1], ARRAY[2]) AS z(a, b)",
+            "SELECT * FROM unnest(ARRAY[1], ARRAY[2]), t",
+            "SELECT * FROM t WHERE a = 'unnest(b, c)'",
+            "SELECT unnest AS unnest, unnest_1 AS unnest FROM unnest(ARRAY[1], ARRAY[2])",
+        ] {
+            assert_eq!(of(other), None, "{other}");
+        }
+        assert_eq!(unnest_heads("SELECT unnest FROM unnest(ARRAY[1], ARRAY[2])").unwrap_err().0, "42702");
+        assert_eq!(unnest_heads("SELECT * FROM unnest(ARRAY[1], ARRAY[2]) ORDER BY unnest").unwrap_err().0, "42702");
     }
 
     #[test]

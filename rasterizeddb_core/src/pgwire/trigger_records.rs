@@ -185,7 +185,7 @@ pub(in crate::pgwire) async fn unknown_type(
 }
 
 /// The value of one expression a client wrote, and the type it has.
-async fn typed_value(database: &Arc<Database>, state: &mut SessionState, expr: &str) -> io::Result<Result<(Option<String>, String), Failure>> {
+pub(super) async fn typed_value(database: &Arc<Database>, state: &mut SessionState, expr: &str) -> io::Result<Result<(Option<String>, String), Failure>> {
     Ok(match Box::pin(query_as_caller(database, state, &format!("SELECT {expr}"), &[])).await? {
         Ok(rows) => {
             let ty = rows.types.first().copied().map(type_of_oid).unwrap_or_default();
@@ -326,6 +326,20 @@ fn set(vars: &mut Vars, at: usize, value: Option<String>) {
     }
 }
 
+/// `value` as `NEW` keeps it in `column`: the number of an object's name in
+/// one of `regclass` or its kin.
+async fn kept_in_new(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    ctx: &Context<'_>,
+    column: &str,
+    value: Option<String>,
+) -> io::Result<Result<Option<String>, Failure>> {
+    let ty = field(ctx.fields, column.trim_matches('"')).and_then(crate::core::rql::type_modifier::reg_type_of);
+    let (Some(ty), Some(name)) = (ty, value.as_deref()) else { return Ok(Ok(value)) };
+    Ok(Box::pin(reg_variables::number_of(database, state, ty, name)).await?.map(Some))
+}
+
 /// `NEW.column := value`.
 fn set_new(ctx: &Context<'_>, new: &mut Option<Values>, column: &str, value: Option<String>) -> Result<(), Failure> {
     let column = column.trim_matches('"');
@@ -377,7 +391,11 @@ pub(super) async fn assign(
             Ok(text) => text,
             Err(e) => return Ok(Err(e)),
         };
-        return Ok(match Box::pin(value_of(database, state, &text)).await? {
+        let value = match Box::pin(value_of(database, state, &text)).await? {
+            Ok(value) => value,
+            Err(e) => return Ok(Err(e)),
+        };
+        return Ok(match kept_in_new(database, state, ctx, column, value).await? {
             Ok(value) => set_new(ctx, new, column, value),
             Err(e) => Err(e),
         });
@@ -475,7 +493,9 @@ fn row_named(word: &str, ctx: &Context<'_>, new: Option<&Values>, old: Option<&V
     }
     let row = if word == "new" { new } else { old };
     let typed = |(name, value): &(String, Option<String>)| {
-        let ty = field(ctx.fields, name).and_then(read_cast_of).unwrap_or_default();
+        let f = field(ctx.fields, name);
+        // (One of `regclass` has its number here, which `fit` names.)
+        let ty = f.and_then(crate::core::rql::type_modifier::reg_type_of).or_else(|| f.and_then(read_cast_of)).unwrap_or_default();
         (name.clone(), ty.to_string(), value.clone())
     };
     Some(row.map(|row| row.iter().map(typed).collect()))
@@ -607,7 +627,12 @@ pub(super) async fn place_row(
     types: &[u32],
     row: Option<Vec<Option<String>>>,
 ) -> io::Result<Result<(), Failure>> {
-    let row = row.map(|row| reg_variables::names_in(database, types, row));
+    let row = match row {
+        Some(row) if types.iter().any(|oid| reg_variables::type_of(*oid).is_some()) => {
+            Some(Box::pin(reg_variables::names_in(database, state, types, row)).await?)
+        }
+        row => row,
+    };
     if let [target] = targets
         && is_row(vars, target)
     {
@@ -623,6 +648,10 @@ pub(super) async fn place_row(
         let value = values.next().flatten();
         let of_a_row = target.split_once('.').is_some_and(|(row, _)| is_row(vars, row));
         if !ctx.function && !of_a_row && let Some(column) = target.strip_prefix("new.") {
+            let value = match kept_in_new(database, state, ctx, column, value).await? {
+                Ok(value) => value,
+                Err(e) => return Ok(Err(e)),
+            };
             if let Err(e) = set_new(ctx, new, column, value) {
                 return Ok(Err(e));
             }
@@ -684,7 +713,14 @@ pub(super) async fn returned_row(
         let message = "returned row structure does not match the structure of the triggering table";
         return Ok(Some(Err(("42804".into(), message.into()))));
     }
-    Ok(Some(Ok(Some(like.iter().zip(row).map(|((name, _), (_, _, value))| (name.clone(), value)).collect()))))
+    let mut returned: Values = Vec::with_capacity(row.len());
+    for ((name, _), (_, _, value)) in like.iter().zip(row) {
+        match kept_in_new(database, state, ctx, name, value).await? {
+            Ok(value) => returned.push((name.clone(), value)),
+            Err(e) => return Ok(Some(Err(e))),
+        }
+    }
+    Ok(Some(Ok(Some(returned))))
 }
 
 /// The statements of an `EXECUTE`, and where what the last of them gives goes.

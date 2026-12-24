@@ -11,13 +11,20 @@
 //!
 //! The oid of an object the database's own is made of its name here, where
 //! PostgreSQL's stays: so [`renamed`] writes the new one where the old was.
+//!
+//! A `DEFAULT 't'::regclass` is that oid too, worked out as it is declared
+//! ([`named_constant`]), with the name kept beside it for who asks to see it
+//! (`stored_calls`): an older binary reads the number. It follows a rename as
+//! a column's values do ([`defaults_to_follow`]).
 
 use std::cell::Cell;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rclite::Arc;
 
 use super::enum_order::{self, Columns};
-use super::type_modifier::{has_reg_columns, reg_type_of};
+use super::type_modifier::{REG_COLUMN_TYPES, TextTypmod, has_reg_columns, reg_type_in, reg_type_of};
 use super::wire_types;
 use crate::core::database::Database;
 use crate::core::mvcc::transaction::TxId;
@@ -141,6 +148,148 @@ pub(crate) fn read_as_a_text(expression: &str, fields: &[crate::core::row::schem
     }
 }
 
+/// Set once a `DEFAULT` that is such a constant is met.
+static DEFAULTS: AtomicBool = AtomicBool::new(false);
+
+/// What a rename of a transaction, by its database, leaves to be run: the
+/// `ALTER TABLE`s of the defaults that hold the object.
+static TO_FOLLOW: Mutex<Vec<(u64, TxId, String)>> = Mutex::new(Vec::new());
+
+/// Whether some column may have such a `DEFAULT`.
+#[inline]
+pub(crate) fn has_defaults() -> bool {
+    DEFAULTS.load(Ordering::Relaxed)
+}
+
+/// Notes a `DEFAULT` read from a table's files, as its client wrote it.
+pub(super) fn note_default(written: &str) {
+    if !has_defaults() && constant(written).is_some() {
+        DEFAULTS.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The literal and the type of an expression that is `'t'::regclass`, or
+/// `CAST('t' AS regclass)`, and nothing else.
+pub(super) fn constant(expression: &str) -> Option<(&str, &'static str)> {
+    let text = super::column_default::peel_enclosing_parens(expression.trim()).trim();
+    let (literal, ty) = match text.get(..4) {
+        Some(word) if word.eq_ignore_ascii_case("cast") => {
+            let inner = text[4..].trim().strip_prefix('(')?.strip_suffix(')')?;
+            let at = super::join::find_keyword(inner, "AS", 0)?;
+            (&inner[..at], &inner[at + 2..])
+        }
+        _ => {
+            let at = text.rfind("::")?;
+            (&text[..at], &text[at + 2..])
+        }
+    };
+    let (literal, ty) = (literal.trim(), ty.trim());
+    let ty = match ty.get(..11) {
+        Some(schema) if schema.eq_ignore_ascii_case("pg_catalog.") => &ty[11..],
+        _ => ty,
+    };
+    let (name, _) = REG_COLUMN_TYPES.iter().find(|(name, _)| ty.eq_ignore_ascii_case(name))?;
+    super::expr::is_one_literal(literal).then_some((literal, *name))
+}
+
+/// Whether `expression` is such a constant for a column of `db_type`: one of
+/// these types, an `oid` or a `bigint`.
+pub(super) fn is_kept(expression: &str, db_type: &crate::core::db_type::DbType) -> bool {
+    *db_type == crate::core::db_type::DbType::I64 && constant(expression).is_some()
+}
+
+/// The `DEFAULT` of a column declared with `typmod`: a plain string is of the
+/// column's type.
+pub(super) fn default_of(expression: String, typmod: Option<TextTypmod>) -> String {
+    let literal = super::column_default::peel_enclosing_parens(expression.trim()).trim();
+    match reg_type_in(typmod) {
+        Some(ty) if super::expr::is_one_literal(literal) => format!("{literal}::{ty}"),
+        _ => expression,
+    }
+}
+
+/// The oid `literal` stands for as a `ty`, and the constant as it is shown:
+/// `'public.t'` is `'t'::regclass`. The type is hidden: the names are read by
+/// statements.
+pub(super) fn named_constant<'a>(
+    database: &'a Arc<Database>,
+    literal: &'a str,
+    ty: &'static str,
+    tx: TxId,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(String, String), String>> + Send + 'a>> {
+    Box::pin(async move {
+        let tx = Some(tx).filter(|t| *t > crate::core::mvcc::transaction::FROZEN_TX);
+        let mut read = Vec::with_capacity(2);
+        for to in ["oid", "text"] {
+            let asked = format!("SELECT {literal}::{ty}::{to}");
+            let said = |(code, message): Refusal| format!("{code}: {message}");
+            let casts = {
+                let temporary = super::own_temporaries::holds;
+                super::reg_casts::rewrite_with_functions(
+                    &asked,
+                    &|name: &str| !temporary(name) && (database.schema_view(name).is_some() || database.views.contains(name)),
+                    &|name: &str| database.types.contains(name) || database.domains.contains(name),
+                    &|name: &str| database.functions.may_hold(name),
+                )
+            };
+            let text = casts.map_err(said)?.unwrap_or(asked);
+            let named = super::statement_snapshot::apart(super::reg_casts::resolve(database, &text, tx)).await.map_err(said)?;
+            read.push(named.unwrap_or(text));
+        }
+        let value = |text: &str| text.get("SELECT".len()..).unwrap_or_default().trim().to_string();
+        let (number, shown) = (value(&read[0]), value(&read[1]));
+        let oid: String = number.bytes().take_while(u8::is_ascii_digit).map(char::from).collect();
+        if oid.is_empty() {
+            return Err(format!("0A000: {literal}::{ty} is not supported in a DEFAULT expression"));
+        }
+        let name = match shown.starts_with('\'') {
+            true => crate::core::sql_scan::skip_quoted(shown.as_bytes(), 0).and_then(|end| shown.get(..end)).unwrap_or(literal),
+            false => literal,
+        };
+        DEFAULTS.store(true, Ordering::Relaxed);
+        Ok((oid, format!("{name}::{ty}")))
+    })
+}
+
+/// The expression that gives a row the name its `column`, of the type `ty`,
+/// stands for (`ALTER COLUMN … TYPE text`), and the catalogue it is read by
+/// (`own_temporaries::reading`).
+pub(super) fn as_a_text<'a>(
+    database: &'a Arc<Database>,
+    column: &'a str,
+    ty: &'a str,
+    tx: TxId,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(String, std::sync::Arc<super::catalog_model::Model>), String>> + Send + 'a>> {
+    Box::pin(async move {
+        let model = super::statement_snapshot::apart(super::catalog_views::model_for(database, tx)).await?;
+        Ok((format!("__{ty}_name({})", super::views::quote_ident(column)), std::sync::Arc::new(model)))
+    })
+}
+
+/// Whether `sql` is a rename that columns or defaults of these types may have
+/// to follow: it runs in a transaction with what follows it.
+pub(crate) fn follows_a_rename(sql: &str) -> bool {
+    (has_reg_columns() || has_defaults())
+        && starts_with_keyword(after_leading_comments(sql).trim_start(), "ALTER")
+        && contains_ignore_ascii_case(sql, b"RENAME")
+}
+
+/// The statements that write the new name into the defaults that held what
+/// `tx` has renamed. Each is given once.
+pub(crate) fn defaults_to_follow(database: u64, tx: Option<TxId>) -> Vec<String> {
+    let Some(tx) = tx.filter(|_| has_defaults()) else { return Vec::new() };
+    let mut left = TO_FOLLOW.lock().unwrap_or_else(|e| e.into_inner());
+    let mut own = Vec::new();
+    left.retain_mut(|(of, by, sql)| {
+        let is_own = (*of, *by) == (database, tx);
+        if is_own {
+            own.push(std::mem::take(sql));
+        }
+        !is_own
+    });
+    own
+}
+
 /// The type of the table `key` is of in the privileges' catalogue, and its
 /// name: `@type:mood`, `@function:f`, or a relation's own.
 fn renamed_type(key: &str) -> Option<(&'static str, &str)> {
@@ -157,22 +306,24 @@ fn renamed_type(key: &str) -> Option<(&'static str, &str)> {
 /// Follows a rename in the columns that hold the object's oid, in the same
 /// transaction. `from` and `to` are the privileges' keys of it.
 pub(crate) async fn renamed(database: &Arc<Database>, from: &str, to: &str, tx: Option<TxId>) -> Result<(), String> {
-    if !has_reg_columns() {
+    if !has_reg_columns() && !has_defaults() {
         return Ok(());
     }
     let (Some((ty, from)), Some((_, to))) = (renamed_type(from), renamed_type(to)) else { return Ok(()) };
     use super::catalog_model::{index_oid, oid_of, table_parts};
     // A type, and a table's row, with the array of it.
-    let types = || -> Vec<(i64, i64)> {
+    let types = || -> [(i64, i64, Option<String>); 2] {
+        let name = super::reg_casts::regclass_text(to);
         let (from, to) = (super::user_types::oid_of(from), super::user_types::oid_of(to));
-        vec![(from, to), (from + 1, to + 1)]
+        let array = format!("{name}[]");
+        [(from, to, Some(name)), (from + 1, to + 1, Some(array))]
     };
     if ty == "regtype" {
-        return swap(database, ty, &types(), tx).await;
+        return swap_named(database, ty, &types(), tx).await;
     }
     let mut pairs = vec![(oid_of(from), oid_of(to))];
     if ty == "regclass" {
-        swap(database, "regtype", &types(), tx).await?;
+        swap_named(database, "regtype", &types(), tx).await?;
         // An index's oid is made of its table's name too.
         let indexes = table_parts(database, to).map(|(_, indexes, _)| indexes).unwrap_or_default();
         pairs.extend(indexes.iter().map(|i| (index_oid(from, &i.name), index_oid(to, &i.name))));
@@ -191,7 +342,7 @@ pub(crate) async fn renamed(database: &Arc<Database>, from: &str, to: &str, tx: 
 pub(crate) async fn index_renamed(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<(), String> {
     use super::catalog_model::index_oid;
     use super::lexer_alter::{AlterAction, parse_alter_table_actions};
-    if !has_reg_columns() {
+    if !has_reg_columns() && !has_defaults() {
         return Ok(());
     }
     for alter in parse_alter_table_actions(sql).unwrap_or_default() {
@@ -205,11 +356,38 @@ pub(crate) async fn index_renamed(database: &Arc<Database>, sql: &str, tx: Optio
 /// Writes each second oid of `pairs` where a column of the type `ty` has the
 /// first.
 pub(crate) async fn swap(database: &Arc<Database>, ty: &str, pairs: &[(i64, i64)], tx: Option<TxId>) -> Result<(), String> {
-    if !has_reg_columns() {
+    if !has_reg_columns() && !has_defaults() {
         return Ok(());
     }
+    let pairs: Vec<(i64, i64, Option<String>)> = pairs.iter().map(|(from, to)| (*from, *to, None)).collect();
+    swap_named(database, ty, &pairs, tx).await
+}
+
+/// [`swap`], each pair with the second's name where its number would not be
+/// shown as one.
+async fn swap_named(database: &Arc<Database>, ty: &str, pairs: &[(i64, i64, Option<String>)], tx: Option<TxId>) -> Result<(), String> {
     let mut writes = Vec::new();
+    let mut defaults = Vec::new();
     for table in database.table_names() {
+        if has_defaults()
+            && let Some(view) = database.schema_view(&table)
+        {
+            for default in view.schema().defaults.iter().filter(|d| !d.is_deleted) {
+                if default.written.as_deref().and_then(constant).is_none_or(|(_, of)| of != ty) {
+                    continue;
+                }
+                let Some((_, to, name)) = pairs.iter().find(|(from, to, _)| from != to && default.expression == from.to_string()) else {
+                    continue;
+                };
+                let name = name.clone().unwrap_or_else(|| to.to_string());
+                defaults.push(format!(
+                    "ALTER TABLE {} ALTER COLUMN {} SET DEFAULT {}::{ty}",
+                    super::views::quote_ident(&table),
+                    super::views::quote_ident(&default.column),
+                    crate::auth::quote(&name)
+                ));
+            }
+        }
         // (A parent's rows are its partitions'.)
         if database.declared_partitions.contains(&table) {
             continue;
@@ -217,13 +395,18 @@ pub(crate) async fn swap(database: &Arc<Database>, ty: &str, pairs: &[(i64, i64)
         let Some(view) = database.schema_view(&table) else { continue };
         for field in view.schema().fields.iter().filter(|f| !f.is_deleted && reg_type_of(f) == Some(ty)) {
             let column = super::views::quote_ident(&field.name);
-            for (from, to) in pairs {
+            for (from, to, _) in pairs {
                 writes.push(format!("UPDATE {} SET {column} = {to} WHERE {column} = {from}", super::views::quote_ident(&table)));
             }
         }
     }
     for sql in writes {
         super::privileges::run(database, &sql, tx).await?;
+    }
+    if !defaults.is_empty() {
+        let tx = tx.ok_or("a DEFAULT that holds the object cannot follow its new name outside a transaction")?;
+        let mut left = TO_FOLLOW.lock().unwrap_or_else(|e| e.into_inner());
+        left.extend(defaults.into_iter().map(|sql| (database.id, tx, sql)));
     }
     Ok(())
 }
@@ -309,6 +492,28 @@ mod tests {
         ] {
             assert_eq!(read(sql), wanted, "{sql}");
         }
+    }
+
+    #[test]
+    fn a_default_that_is_a_name() {
+        for (text, wanted) in [
+            ("'t'::regclass", Some(("'t'", "regclass"))),
+            ("('a::b' :: pg_catalog.RegType)", Some(("'a::b'", "regtype"))),
+            ("CAST('f' AS regproc)", Some(("'f'", "regproc"))),
+            ("nextval('s'::regclass)", None),
+            ("'t'::regclass::oid", None),
+            ("'t::regclass'", None),
+            ("'t'::text", None),
+            ("c::regclass", None),
+            ("7", None),
+        ] {
+            assert_eq!(constant(text), wanted, "{text}");
+        }
+        let of = |ty: &str| super::super::type_modifier::parse_catalogue_type(ty);
+        assert_eq!(default_of("'t'".to_string(), of("regclass")), "'t'::regclass");
+        assert_eq!(default_of("'t'".to_string(), of("oid")), "'t'");
+        assert_eq!(default_of("7".to_string(), of("regclass")), "7");
+        assert_eq!(default_of("'t'".to_string(), None), "'t'");
     }
 
     #[test]

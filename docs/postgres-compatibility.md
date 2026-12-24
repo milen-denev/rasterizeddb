@@ -220,14 +220,19 @@ are `bigint` and `text`, so:
   name. Limits:
   - an oid here is made of the object's name. The columns follow a rename of a
     table, a view, an index, a type, a function or a role; an object that is
-    dropped and made again under the same name is the same one to them;
-  - `ALTER COLUMN ... TYPE text` of such a column is refused (0A000), as is one
-    that is read as a text by a CHECK, a generated column or a `USING`;
+    dropped and made again under the same name is the same one to them, and a
+    `DEFAULT` that holds one does not keep it from being dropped;
+  - a `DEFAULT 't'::regclass` holds the oid too and follows a rename, in a
+    column of these types, of `oid` or of `bigint`. In a text column it is the
+    text as it was written;
+  - `ALTER COLUMN ... TYPE text` gives the names. With a `DEFAULT` on the column
+    it is refused (0A000): drop that first. A CHECK, a generated column or a
+    `USING` that reads such a column as a text is refused too;
   - a whole row of a derived table that has one (`SELECT q FROM (...) q`) is
     refused (0A000), as is a set operation over one whose columns are not each
     named once;
-  - PL/pgSQL variables, a trigger's `NEW` and logical replication have the
-    number, not the name;
+  - logical replication and a trigger written in JavaScript have the number,
+    not the name;
   - there are no columns of `regoper`, `regoperator`, `regcollation`,
     `regconfig` or `regdictionary`, nor of an array of any of these types;
   - a server before 1.2.10 reads such a column as a `bigint`;
@@ -425,7 +430,10 @@ nothing at all, and point lookups improve ~18x.
   including lexicographic ordering of strings;
   `AND`/`OR` with parentheses; `IN`, `NOT IN`, `BETWEEN`, `NOT BETWEEN`, `LIKE`,
   `NOT` before a boolean column; boolean literals. `ILIKE` matches
-  case-insensitively over ASCII.
+  case-insensitively over ASCII. A number is no condition (`WHERE 1`, 42804),
+  and a `0` or `1` written in a statement is no value for a boolean column
+  (42804): write `true`, `false`, `'0'` or `'1'`. A bound boolean is one. An
+  `INSERT`, `UPDATE` or `MERGE` after a `WITH` still takes the number.
 - **Ordering and paging** — `ORDER BY` with `ASC`/`DESC`, including a sort key
   that is not selected; `LIMIT`; `OFFSET`.
 - **Joins** — `INNER JOIN` and `LEFT JOIN`, any number of relations, with
@@ -730,9 +738,10 @@ their table, and stand in the list of an `UPDATE … FROM` or a `DELETE … USIN
 It may be the first item of a subquery's `FROM`.
 
 An aggregate in a subquery that reads outer columns alone (`(SELECT max(t.id)
-FROM u)`) is one of the outer query in PostgreSQL. It is refused here
-(`0A000`): compute it in the outer query. An aggregate that reads a column of
-its own query, or none, is answered.
+FROM u)`) is one of the outer query, and is computed over its rows. It is
+refused (`0A000`) where that query is itself a correlated subquery, or has
+`GROUPING SETS`. A view that holds one keeps it as a query over a derived
+table, and `pg_get_viewdef` shows it so.
 
 `x op ANY (SELECT …)` and `x op ALL (SELECT …)` take a correlated subquery of
 one column too. A correlated subquery of `IN`, `ANY`, `ALL` or `EXISTS` may
@@ -2217,8 +2226,12 @@ SELECT and FOR UPDATE both show, the view's owner's for what a view reads.
 The clause may stand after a query in parentheses, with an `ORDER BY`, `LIMIT`
 or `OFFSET` there, and after a `WITH`: `(SELECT … LIMIT 5) ORDER BY id FOR
 UPDATE` sorts first and then takes five, as in PostgreSQL. Of two locks of one
-table (`FOR SHARE FOR UPDATE`) the stronger is taken. A join with a `LIMIT`
-locks every row the join gives, not only those within the limit.
+table (`FOR SHARE FOR UPDATE`) the stronger is taken, and each of several
+clauses is of the tables it names (`FOR UPDATE OF a FOR SHARE OF b`). A join
+with a `LIMIT` locks the rows it gives and no others, as in PostgreSQL. A clause
+over `DISTINCT`, groups, aggregates, window functions, a set of rows in the
+select list or the side of an outer join that may have no row is refused
+(0A000), as in PostgreSQL.
 A view whose own query has the clause over a join or a derived table locks all
 the rows of its query, also when the statement that reads it has a `LIMIT`. The
 view's owner needs UPDATE on those tables. Refused (0A000) here alone: reading
@@ -2382,7 +2395,8 @@ source) all run now and are no longer gaps. What is still missing:
   temporary table is refused (0A000): write the columns out. `FOREACH …
   SLICE n` gives the parts of an array over its last `n` dimensions.
 - **Views**: `CREATE TEMP VIEW` is refused (`0A000`). Use a view, a temporary
-  table or a `WITH`.
+  table or a `WITH`. A `CREATE VIEW` over a temporary table, which PostgreSQL
+  makes a temporary view, is refused too, as is a materialized view over one.
 - **Queries**: a set operation of a `date` column and a `timestamp` column
   is refused (0A000; cast the date, `d::timestamp`), where PostgreSQL makes
   the date a timestamp; values of different type

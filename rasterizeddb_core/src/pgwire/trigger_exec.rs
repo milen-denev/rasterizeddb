@@ -602,7 +602,8 @@ fn substitute(
             .iter()
             .find(|(name, _)| same_column(name, column))
             .ok_or_else(|| ("42703".to_string(), format!("record \"{which}\" has no field \"{column}\"")))?;
-        Ok(literal(value, field(ctx.fields, name).and_then(read_cast_of)))
+        let f = field(ctx.fields, name);
+        Ok(f.and_then(|f| reg_variables::of_column(f, value)).unwrap_or_else(|| literal(value, f.and_then(read_cast_of))))
     };
     while i < bytes.len() {
         let b = bytes[i];
@@ -797,11 +798,14 @@ fn held_record(
         let Some(row) = (if word == "new" { new } else { old }) else { return Some(None) };
         let columns = row.iter().map(|(name, value)| {
             let f = field(ctx.fields, name);
+            let named = f.and_then(|f| reg_variables::of_column(f, value));
             HeldColumn {
                 name: name.clone(),
                 value: value.clone(),
-                read: literal(value, f.and_then(read_cast_of)),
-                shown: literal(value, f.and_then(|f| shown_cast_of(f, value)).as_deref()),
+                shown: named
+                    .as_ref()
+                    .map_or_else(|| literal(value, f.and_then(|f| shown_cast_of(f, value)).as_deref()), |named| format!("{named}::text")),
+                read: named.unwrap_or_else(|| literal(value, f.and_then(read_cast_of))),
             }
         });
         return Some(Some(columns.collect()));
@@ -821,7 +825,7 @@ fn held_record(
             // A `character(n)` came with its padding, which a document shows
             // and a cast to a type of no length takes off.
             let shown = match value {
-                Some(_) if reg_variables::is_shown_as_text(ty) => literal(value, Some("text")),
+                Some(_) if reg_variables::is_shown_as_text(ty) => reg_variables::shown(ty, value),
                 Some(v) if ty == "bpchar" && !v.is_empty() => literal(value, Some(&format!("character({})", v.chars().count()))),
                 _ => read.clone(),
             };
@@ -1022,9 +1026,8 @@ enum Returned {
 /// of their own, named `record.field`, set when a row is assigned to it.
 const RECORD: &str = "record";
 
-/// A variable's value as a literal of its type. An object-identifier type
-/// that is no `regclass`, `regtype` or `oid` (`reg_variables`) is read as the
-/// name it prints.
+/// A variable's value as a literal of its type. An object identifier that
+/// `reg_variables` does not write is read as the name it prints.
 fn variable_literal(database: &Database, ty: &str, value: &Option<String>) -> String {
     if let Some(written) = reg_variables::written(database, ty, value) {
         return written;
@@ -1261,8 +1264,11 @@ async fn run_statements(
                         Ok(text) => text,
                         Err(e) => return Ok(Err(e)),
                     };
-                    match Box::pin(value_of(database, state, &text)).await? {
-                        Ok(v) => values.push(v.unwrap_or_else(|| "<NULL>".to_string())),
+                    match Box::pin(trigger_records::typed_value(database, state, &text)).await? {
+                        Ok((v, ty)) => {
+                            let v = reg_variables::as_shown(database, state, &ty, v).await?;
+                            values.push(v.unwrap_or_else(|| "<NULL>".to_string()));
+                        }
                         Err(e) => return Ok(Err(e)),
                     }
                 }
@@ -6014,16 +6020,22 @@ where
 }
 
 /// Table DDL that bears on triggers: a dropped table's triggers go with it,
-/// a renamed table's follow it.
-pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, ddl: &crate::core::rql::views::TableDdl) {
+/// a renamed table's follow it. The error is of what names the table by its
+/// oid (`rql::reg_columns`) and did not follow it.
+pub(super) async fn after_table_ddl(
+    database: &Arc<Database>,
+    tx: Option<TxId>,
+    ddl: &crate::core::rql::views::TableDdl,
+) -> Result<(), String> {
     use crate::core::rql::views::TableDdl;
+    let mut followed = Ok(());
     // A renamed table keeps its owner and grants.
     if let TableDdl::Alter { name, rename_to: Some(to) } = ddl
         && database.has_table(to)
         && !database.has_table(name)
     {
         if let Err(e) = crate::core::rql::privileges::rename(database, name, to, tx).await {
-            crate::core::notice::push("WARNING", "01000", format!("not all that names the table followed it: {e}"));
+            followed = Err(format!("not all that names the table followed it: {e}"));
         }
         if let Err(e) = crate::core::rql::sequence_catalog::owner_renamed(database, name, to, tx).await {
             crate::core::notice::push("WARNING", "01000", format!("the sequences of the table did not follow it: {e}"));
@@ -6038,10 +6050,10 @@ pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, 
     }
     // Its partial and expression indexes go with it and follow it.
     if let Err(e) = crate::core::rql::declared_indexes::after_table_ddl(database, tx, ddl).await {
-        crate::core::notice::push("WARNING", "01000", format!("the partial and expression indexes did not follow the statement: {e}"));
+        followed = followed.and(Err(format!("the partial and expression indexes did not follow the statement: {e}")));
     }
     if !database.has_table(triggers::TRIGGER_TABLE) {
-        return;
+        return followed;
     }
     match ddl {
         TableDdl::Drop { names, .. } => {
@@ -6060,6 +6072,7 @@ pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, 
         }
         _ => {}
     }
+    followed
 }
 
 #[cfg(test)]

@@ -1570,24 +1570,33 @@ fn distinct_apart(list: &str) -> (String, &str) {
 }
 
 /// `(a, b) = (VALUES (1, 2))`, `v > (VALUES (3))`: a `VALUES` that is an
-/// operand, as the `SELECT` it means; one row where a condition or an item of
-/// a select list stands (`WHERE (VALUES (true))`), as that row. `None` where
-/// there is none.
+/// operand, as the `SELECT` it means; one row where a condition, an item of
+/// a select list or an argument stands (`WHERE (VALUES (true))`), as that row;
+/// and the rows a test reads (`x IN (VALUES (1), (2))`, `EXISTS (VALUES (1))`)
+/// as those of a query. `None` where there is none.
 pub(crate) fn values_operands(sql: &str) -> Option<String> {
     if !contains_ignore_ascii_case(sql, b"values") {
         return None;
     }
-    // After these an expression stands. (Not after `IN`, `EXISTS`, `ANY`,
-    // `FROM` and a set operator, whose `VALUES` is a list of rows.)
+    // After these an expression stands. (Not after `FROM` and a set
+    // operator, whose `VALUES` is a list of rows.)
     const CONDITION: &[&str] = &["WHERE", "AND", "OR", "NOT", "ON", "HAVING", "WHEN", "THEN", "ELSE", "SELECT"];
+    // What stands before a parenthesis and is no function's name.
+    const NO_CALL: &[&str] = &[
+        "IN", "EXISTS", "ANY", "SOME", "ALL", "AS", "FROM", "JOIN", "LATERAL", "USING", "VALUES", "INTO", "WITH", "BY", "UNION",
+        "INTERSECT", "EXCEPT", "SETS", "CHECK", "DISTINCT", "OVER", "FILTER", "MATERIALIZED", "LIMIT", "OFFSET",
+    ];
     const ENDS_A_LIST: &[&str] = &["FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT", "INTO"];
     let bytes = sql.as_bytes();
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     let mut before = 0u8;
-    // The word before, where nothing but blanks follows it; and for each
-    // parenthesis open, whether a select list is read in it.
+    // The word before, where nothing but blanks follows it, and what stands
+    // before that; and for each parenthesis open, whether a select list is
+    // read in it, and whether it holds a call's arguments.
     let mut word: &str = "";
+    let mut before_word = 0u8;
     let mut listing = vec![false];
+    let mut calls = vec![false];
     let mut i = 0;
     while i < bytes.len() {
         if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
@@ -1598,6 +1607,7 @@ pub(crate) fn values_operands(sql: &str) -> Option<String> {
         }
         if is_identifier_byte(bytes[i]) {
             let end = i + bytes[i..].iter().take_while(|b| is_identifier_byte(**b)).count();
+            before_word = before;
             word = if before == b'.' { "" } else { &sql[i..end] };
             if let Some(list) = listing.last_mut() {
                 *list = word.eq_ignore_ascii_case("SELECT") || *list && !ENDS_A_LIST.iter().any(|w| word.eq_ignore_ascii_case(w));
@@ -1606,43 +1616,56 @@ pub(crate) fn values_operands(sql: &str) -> Option<String> {
             i = end;
             continue;
         }
-        let compared = b"=<>+-*/|%".contains(&before);
-        let in_list = listing.last() == Some(&true) && (before == b',' || word.eq_ignore_ascii_case("SELECT"));
-        let operand = bytes[i] == b'(' && (compared || in_list || CONDITION.iter().any(|w| word.eq_ignore_ascii_case(w)));
-        if operand
-            && starts_with_keyword(sql[i + 1..].trim_start(), "VALUES")
-            && let Some(close) = matching_close(sql, i)
-        {
-            let rows = sql[i + 1..close].trim()["VALUES".len()..].trim();
-            if let Some(end) = matching_close(rows, 0).filter(|_| rows.starts_with('(')) {
-                let row = rows[1..end].trim();
-                let width = split_top_level(row, b',').len();
-                let alone = rows[end + 1..].trim().is_empty();
-                let mut query = if !alone {
-                    let names: Vec<String> = (1..=width).map(|n| format!("column{n}")).collect();
-                    format!("(SELECT {} FROM (VALUES {rows}) AS __values)", names.join(", "))
-                } else if compared || in_list && width != 1 {
-                    format!("(SELECT {row})")
-                } else {
-                    format!("({row})")
-                };
-                // An item with no name of its own has the row's.
-                let after = sql[close + 1..].trim_start();
-                let ends = after.is_empty() || after.starts_with([',', ')', ';']) || ENDS_A_LIST.iter().any(|w| starts_with_keyword(after, w));
-                if in_list && width == 1 && ends {
-                    query.push_str(" AS column1");
+        let is = |words: &[&str]| words.iter().any(|w| word.eq_ignore_ascii_case(w));
+        // Asked where a `VALUES` is opened alone: an `INSERT` of many rows
+        // comes by here with each byte of them.
+        if bytes[i] == b'(' && starts_with_keyword(sql[i + 1..].trim_start(), "VALUES") {
+            let compared = b"=<>+-*/|%".contains(&before);
+            let in_list = listing.last() == Some(&true) && (before == b',' || is(&["SELECT"]));
+            let argument = calls.last() == Some(&true) && (before == b',' || before == b'(');
+            let counted = is(&["LIMIT", "OFFSET"]);
+            let exists = is(&["EXISTS"]);
+            let tested = is(&["IN"]) || is(&["ANY", "SOME", "ALL"]) && b"=<>".contains(&before_word);
+            let operand = compared || in_list || argument || counted || exists || tested || is(CONDITION);
+            let close = if operand { matching_close(sql, i) } else { None };
+            if let Some(close) = close {
+                let rows = sql[i + 1..close].trim()["VALUES".len()..].trim();
+                if let Some(end) = matching_close(rows, 0).filter(|_| rows.starts_with('(')) {
+                    let row = rows[1..end].trim();
+                    let width = split_top_level(row, b',').len();
+                    let alone = rows[end + 1..].trim().is_empty();
+                    let mut query = if exists {
+                        format!("(SELECT 1 FROM (VALUES {rows}) AS __values)")
+                    } else if !alone || tested {
+                        let names: Vec<String> = (1..=width).map(|n| format!("column{n}")).collect();
+                        format!("(SELECT {} FROM (VALUES {rows}) AS __values)", names.join(", "))
+                    } else if compared || counted || in_list && width != 1 {
+                        format!("(SELECT {row})")
+                    } else {
+                        format!("({row})")
+                    };
+                    // An item with no name of its own has the row's.
+                    let after = sql[close + 1..].trim_start();
+                    let ends = after.is_empty() || after.starts_with([',', ')', ';']) || ENDS_A_LIST.iter().any(|w| starts_with_keyword(after, w));
+                    if in_list && width == 1 && ends {
+                        query.push_str(" AS column1");
+                    }
+                    edits.push((i..close + 1, query));
+                    i = close + 1;
+                    before = b')';
+                    word = "";
+                    continue;
                 }
-                edits.push((i..close + 1, query));
-                i = close + 1;
-                before = b')';
-                word = "";
-                continue;
             }
         }
         match bytes[i] {
-            b'(' => listing.push(false),
+            b'(' => {
+                listing.push(false);
+                calls.push(!word.is_empty() && !is(NO_CALL) && !is(CONDITION));
+            }
             b')' if listing.len() > 1 => {
                 listing.pop();
+                calls.pop();
             }
             _ => {}
         }
@@ -4929,6 +4952,22 @@ impl LockingClause {
         Some(format!("FOR {}{}", LOCK_STRENGTHS[strength], LOCK_WAITS[wait]))
     }
 
+    /// [`of_relation`](Self::of_relation), as the lock it is.
+    pub(crate) fn lock_of(clauses: &[LockingClause], label: &str) -> Option<crate::core::rql::row_lock::RowLock> {
+        let clause = Self::of_relation(clauses, label)?;
+        crate::core::rql::row_lock::split_locking_clause(&format!("SELECT 1 FROM t {clause}")).ok()?.1
+    }
+
+    /// A relation it is asked of, or nothing where it is of all.
+    pub(crate) fn a_name(&self) -> &str {
+        self.of.as_ref().and_then(|names| names.first()).map_or("", String::as_str)
+    }
+
+    /// Whether one of `clauses` passes over the rows others hold.
+    pub(crate) fn skips(clauses: &[LockingClause]) -> bool {
+        clauses.iter().any(|c| c.wait == 1)
+    }
+
     /// Whether `other` asks nothing that this one does not.
     fn covers(&self, other: &LockingClause) -> bool {
         let names = match (&self.of, &other.of) {
@@ -5037,6 +5076,17 @@ fn is_locking_clause(text: &str) -> bool {
         let next = text["FOR".len()..].trim_start();
         ["UPDATE", "SHARE", "NO", "KEY"].iter().any(|kw| starts_with_keyword(next, kw))
     }
+}
+
+/// Whether a locking clause is written anywhere in `sql`, or what reads as
+/// one in a literal.
+pub(crate) fn names_a_locking_clause(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    memchr::memchr2_iter(b'F', b'f', bytes).any(|at| {
+        bytes.get(at..at + 3).is_some_and(|w| w.eq_ignore_ascii_case(b"FOR"))
+            && (at == 0 || !is_identifier_byte(bytes[at - 1]))
+            && is_locking_clause(&sql[at..])
+    })
 }
 
 /// `sql` with each locking clause that stands outside the parentheses of the
@@ -9673,7 +9723,13 @@ mod tests {
                  WHERE v > (SELECT column1 FROM (VALUES (1), (2)) AS __values)"
             )
         );
-        for kept in ["INSERT INTO t (VALUES (1))", "SELECT 1 FROM (VALUES (1)) v WHERE x IN (VALUES (1))", "SELECT '= (VALUES (1))'", "SELECT 1 = ANY (VALUES (1))"] {
+        for kept in [
+            "INSERT INTO t (VALUES (1))",
+            "SELECT 1 FROM (VALUES (1)) v WHERE x IN (1)",
+            "SELECT '= (VALUES (1))'",
+            "SELECT 1 UNION ALL (VALUES (1))",
+            "WITH q(a) AS (VALUES (1)) SELECT 1 FROM q JOIN (VALUES (2)) w(b) ON true",
+        ] {
             assert_eq!(s(kept), None, "{kept}");
         }
         for (sql, plain) in [
@@ -9681,6 +9737,12 @@ mod tests {
             ("SELECT a FROM t WHERE a = 1 AND NOT (VALUES (b > 2))", "SELECT a FROM t WHERE a = 1 AND NOT (b > 2)"),
             ("SELECT 1, (VALUES (a)) FROM t", "SELECT 1, (a) AS column1 FROM t"),
             ("SELECT (VALUES (a)) AS x, f(1, 2) FROM t", "SELECT (a) AS x, f(1, 2) FROM t"),
+            ("SELECT coalesce((VALUES (1)), 2)", "SELECT coalesce((1), 2)"),
+            ("SELECT f(2, (VALUES (1), (2)))", "SELECT f(2, (SELECT column1 FROM (VALUES (1), (2)) AS __values))"),
+            ("SELECT a FROM t LIMIT (VALUES (2)) OFFSET (VALUES (1))", "SELECT a FROM t LIMIT (SELECT 2) OFFSET (SELECT 1)"),
+            ("SELECT EXISTS (VALUES (1))", "SELECT EXISTS (SELECT 1 FROM (VALUES (1)) AS __values)"),
+            ("SELECT 1 WHERE a IN (VALUES (1))", "SELECT 1 WHERE a IN (SELECT column1 FROM (VALUES (1)) AS __values)"),
+            ("SELECT 1 WHERE a <> ALL (VALUES (1), (2))", "SELECT 1 WHERE a <> ALL (SELECT column1 FROM (VALUES (1), (2)) AS __values)"),
         ] {
             assert_eq!(s(sql).as_deref(), Some(plain));
         }

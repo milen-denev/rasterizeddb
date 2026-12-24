@@ -292,6 +292,8 @@ mod r12_cursor_tests;
 mod r14_stream_tests;
 #[cfg(test)]
 mod r13_forms_tests;
+#[cfg(test)]
+mod r14_names_tests;
 mod fixed_rows;
 mod native_session;
 #[cfg(test)]
@@ -10329,6 +10331,15 @@ where
         Some((code, worded)) => (*code, worded.as_str()),
         None => (sqlstate, message),
     };
+    // A number as a condition, which each reader words its own way (42804).
+    let numbered = match sqlstate {
+        "42601" | "42703" | "0A000" | "XX000" => crate::core::rql::boolean_constants::number_as_condition(&state.error_text, message),
+        _ => None,
+    };
+    let (sqlstate, message) = match &numbered {
+        Some(worded) => ("42804", worded.as_str()),
+        None => (sqlstate, message),
+    };
     // `'(1,x)'::t`: a table's row type is one, though nothing casts to it
     // yet; the cast's reader does not know the tables.
     let row_type = message
@@ -13923,6 +13934,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::sql_scan::one_locking_clause(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // `SELECT * FROM unnest(a, b)`, both headed `unnest`.
+    if let Some(text) = crate::core::rql::table_functions::unnest_heads(&stmt)? {
+        stmt = Cow::Owned(text);
+    }
     // `(SELECT … FROM LATERAL (…) x)` (`sql_scan::first_laterals`).
     if let Some(text) = crate::core::sql_scan::first_laterals(&stmt) {
         stmt = Cow::Owned(text);
@@ -14576,15 +14591,34 @@ where
         {
             crate::core::notice::push("WARNING", "01000", format!("the sequences of the columns did not follow them: {e}"));
         }
-        trigger_exec::after_table_ddl(database, state.current_tx(), &ddl).await;
-        if crate::core::rql::type_modifier::has_reg_columns()
-            && let Err(e) =
-                Box::pin(crate::core::rql::reg_columns::index_renamed(database, temp_named.as_deref().unwrap_or(stmt), state.current_tx())).await
-        {
-            crate::core::notice::push("WARNING", "01000", format!("the columns that hold the index did not follow it: {e}"));
+        let named = trigger_exec::after_table_ddl(database, state.current_tx(), &ddl).await;
+        let named = match named {
+            Ok(()) => Box::pin(crate::core::rql::reg_columns::index_renamed(database, temp_named.as_deref().unwrap_or(stmt), state.current_tx()))
+                .await
+                .map_err(|e| format!("the columns that hold the index did not follow it: {e}")),
+            failed => failed,
+        };
+        if let Err(e) = named {
+            // In a block, its own too (`certified_ddl`), the rename is undone
+            // with what did not follow it.
+            if state.transaction.is_some() && crate::core::rql::reg_columns::follows_a_rename(stmt) {
+                return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+            }
+            crate::core::notice::push("WARNING", "01000", e);
         }
         declared_partition_statements::after_table_ddl(database, state.current_tx(), &ddl).await;
         Box::pin(declared_partition_statements::counters_follow_rename(database, state, &ddl)).await;
+    }
+    if crate::core::rql::reg_columns::has_defaults() {
+        let defaults = crate::core::rql::reg_columns::defaults_to_follow(database.id, state.current_tx());
+        if ran.is_ok() && !state.statement_failed {
+            for sql in defaults {
+                if let Err(e) = Box::pin(view_statements::run_resolved_ddl(database, state, &sql)).await? {
+                    let message = format!("a DEFAULT that holds the renamed object did not follow it: {e}");
+                    return fail_statement(state, stream, sqlstate_for(&e), &message).await;
+                }
+            }
+        }
     }
     ran
 }
@@ -14633,6 +14667,11 @@ where
         let real = |name: &str| temps.iter().find(|t| t.name == name).map(|t| t.real.clone());
         if let Some((code, message)) = crate::core::rql::wire_types::refusal(database, stmt, &real) {
             return fail_statement(state, stream, code, &message).await;
+        }
+        if let Some(message) = crate::core::rql::assignment::number_for_boolean(database, stmt, &real)
+            && !converts_on_assignment(state)
+        {
+            return fail_statement(state, stream, "42804", &message).await;
         }
     }
     // The operator's deny-list and the features off for this database
@@ -14793,7 +14832,7 @@ where
                 if refusal.is_none()
                     && let Err(e) = Box::pin(crate::core::rql::reg_columns::index_renamed(database, &as_the_tables, state.current_tx())).await
                 {
-                    crate::core::notice::push("WARNING", "01000", format!("the columns that hold the index did not follow it: {e}"));
+                    refusal = Some((sqlstate_for(&e), format!("the columns that hold the index did not follow it: {e}")));
                 }
                 return match refusal {
                     Some((code, message)) => fail_statement(state, stream, code, &message).await,
@@ -14812,7 +14851,8 @@ where
         return match Box::pin(view_statements::run_internal_ddl(database, state, &rename)).await? {
             Ok(_) => {
                 if let Err(e) = Box::pin(crate::core::rql::reg_columns::index_renamed(database, &rename, state.current_tx())).await {
-                    crate::core::notice::push("WARNING", "01000", format!("the columns that hold the index did not follow it: {e}"));
+                    let message = format!("the columns that hold the index did not follow it: {e}");
+                    return fail_statement(state, stream, sqlstate_for(&e), &message).await;
                 }
                 send_command_complete(stream, "ALTER INDEX").await
             }
@@ -15026,6 +15066,8 @@ where
     }
     let one_lock = crate::core::sql_scan::one_locking_clause(stmt);
     let stmt = one_lock.as_deref().unwrap_or(stmt);
+    let no_rows = view_locks::without_rows(stmt);
+    let stmt = no_rows.as_deref().unwrap_or(stmt);
     // The rows of a column-only table are locked by writing them, so the
     // statement runs in a transaction whose end lets go of them.
     #[cfg(feature = "columnar")]
@@ -15042,8 +15084,12 @@ where
         Err((code, message)) => return fail_statement(state, stream, &code, &message).await,
     };
     let locks_a_view = view_locks::may_lock(stmt) && Box::pin(view_locks::concerns(database, stmt, state.current_tx())).await;
-    // A role held to policies has them held by the split, where no view is read.
-    let split = !locks_a_view || policy_paths::held_role(state) && !crate::core::rql::views::names_a_known_view(database, stmt);
+    // A role held to policies has them held by the split, where no view is
+    // read: not of a query with a LIMIT, which locks the rows it gives.
+    let split = !locks_a_view
+        || policy_paths::held_role(state)
+            && !crate::core::rql::views::names_a_known_view(database, stmt)
+            && !view_locks::limited(stmt);
     let mut join_locked = if split { join_lock_split(database, stmt) } else { None };
     let locks_a_view = locks_a_view && join_locked.is_none();
     // The relations it locked, for a role held to policies.
@@ -15127,12 +15173,20 @@ where
     }
     let stmt = spared.as_deref().unwrap_or(stmt);
     // `(SELECT max(t.id) FROM u)` over `t` (`rql::outer_aggregates`).
-    if !resolved
-        && !state.view_internal
-        && let Some(message) = crate::core::rql::outer_aggregates::refused_in(database, stmt)
-    {
-        return fail_statement(state, stream, "0A000", &message).await;
+    let of_groups = if resolved || state.view_internal {
+        None
+    } else {
+        let temps = &state.temp_tables;
+        let real = |name: &str| temps.iter().find(|t| t.name == name).map(|t| t.real.clone());
+        match crate::core::rql::outer_aggregates::rewrite_in(database, stmt, &real) {
+            Ok(text) => text,
+            Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+        }
+    };
+    if of_groups.is_some() {
+        crate::core::rql::prepared::note_rewritten();
     }
+    let stmt = of_groups.as_deref().unwrap_or(stmt);
     // The text-only rewrites, shared with the native protocol
     // (`rewrite_statement_text`).
     let search_width = show_parameter(state, "hnsw.ef_search")
@@ -20124,7 +20178,13 @@ fn open_block(
 /// own under certified replication: its commit can fail certification (or
 /// find no leader), and only a block undoes a schema change that does not
 /// commit (`block_ddl`). Autocommitted, it stayed on this node alone.
+///
+/// And whether it is a rename that a column or a default of `regclass` may
+/// have to follow, by writes that are to be one transaction with it.
 pub(crate) fn certified_ddl(sql: &str) -> bool {
+    if crate::core::rql::reg_columns::follows_a_rename(sql) {
+        return true;
+    }
     #[cfg(feature = "sharding_raft")]
     {
         crate::core::shard::certified::enabled() && crate::core::shard::capture::is_ddl(sql)

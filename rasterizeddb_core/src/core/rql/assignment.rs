@@ -93,7 +93,12 @@ pub(crate) fn refusal(database: &Database, stmt: &str) -> Option<String> {
         return None;
     }
     let without_returning = crate::core::rql::lexer_ir::returning_split(head).map_or(head, |(h, _)| h);
-    let (prefix, source) = crate::core::rql::lexer_ir::insert_select_source(without_returning)?;
+    selected_refusal(database, without_returning).or_else(|| conflict_refusal(database, without_returning))
+}
+
+/// [`refusal`] of the values an `INSERT … SELECT` gives.
+fn selected_refusal(database: &Database, insert: &str) -> Option<String> {
+    let (prefix, source) = crate::core::rql::lexer_ir::insert_select_source(insert)?;
     let source = match crate::core::rql::join::find_phrase(source, &["ON", "CONFLICT"], 0) {
         Some(at) => &source[..at],
         None => source,
@@ -102,8 +107,127 @@ pub(crate) fn refusal(database: &Database, stmt: &str) -> Option<String> {
     let kinds = select_kinds(database, source)?;
     kinds.iter().zip(&targets).find_map(|(from, (name, to))| {
         let Typed::Known(from) = *from else { return None };
-        (!assignable(from, *to)).then(|| mismatch(name, *to, from))
+        (!takes(from, *to)).then(|| mismatch(name, *to, from))
     })
+}
+
+/// [`refusal`] of what `ON CONFLICT … DO UPDATE SET` assigns: values of the
+/// row that stands and of the one that was to be inserted.
+fn conflict_refusal(database: &Database, insert: &str) -> Option<String> {
+    use crate::core::rql::join::{find_keyword, find_phrase};
+    if !insert.contains('=') {
+        return None;
+    }
+    let conflict = find_phrase(insert, &["ON", "CONFLICT"], 0)?;
+    let update = find_phrase(insert, &["DO", "UPDATE"], conflict)?;
+    let set = find_keyword(insert, "SET", update)? + 3;
+    let end = find_keyword(insert, "WHERE", set).unwrap_or(insert.len());
+    // `t`, `t AS x`: what stands before the columns or the rows.
+    let named = insert.get("INSERT INTO".len()..conflict)?.trim_start();
+    let stop = ["VALUES", "SELECT", "WITH", "OVERRIDING", "DEFAULT", "TABLE"].iter().filter_map(|k| find_keyword(named, k, 0)).chain(named.find('(')).min()?;
+    let target = named[..stop].trim();
+    let table = target.split_whitespace().next()?;
+    assigned_refusal(database, table.trim_matches('"'), &format!("{target}, {table} AS excluded"), &insert[set..end])
+}
+
+/// PostgreSQL's 42804 for a number a client writes for a boolean column, in
+/// an `INSERT`, an `UPDATE` or a `MERGE`. Of a client's own text alone: a
+/// bound boolean stands in a statement as such a number. `real` gives the
+/// name a session's temporary table is kept under.
+pub(crate) fn number_for_boolean(database: &Database, stmt: &str, real: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    let head = crate::core::sql_scan::after_leading_comments(stmt).trim_start();
+    let is = |word: &str| crate::core::sql_scan::starts_with_keyword(head, word);
+    let (insert, update) = (is("INSERT"), is("UPDATE"));
+    if !(insert || update || is("MERGE")) || crate::core::statement_clock::front_end() || IMPLICIT_ASSIGNMENT.try_with(|on| *on).unwrap_or(false) {
+        return None;
+    }
+    let mut words = head.split(|c: char| c.is_whitespace() || c == '(').filter(|w| !w.is_empty()).skip(if update { 1 } else { 2 });
+    let table = words.next().map(|w| if update && w.eq_ignore_ascii_case("ONLY") { words.next().unwrap_or(w) } else { w })?;
+    let table = crate::core::sql_scan::last_name_segment(table).trim_matches('"');
+    let kept = real(table);
+    let kept = kept.as_deref().unwrap_or(table);
+    // The one look most statements pay.
+    if !database.relation(kept)?.schema().fields.iter().any(|f| !f.is_deleted && f.db_type == crate::core::db_type::DbType::BOOL) {
+        return None;
+    }
+    let columns = crate::core::rql::catalog_model::column_types(database, kept)?;
+    let found = |name: &str| {
+        let name = crate::core::sql_scan::last_name_segment(name.trim()).trim();
+        let bare = name.trim_matches('"');
+        columns.iter().find(|(n, _)| if name.starts_with('"') { n == bare } else { n.eq_ignore_ascii_case(bare) })
+    };
+    let judged = |column: Option<&(String, i64)>, value: &str| {
+        let (name, to) = column.filter(|(_, to)| *to == 16)?;
+        written_number(value).map(|from| mismatch(name, *to, from))
+    };
+    let assigned = |list: &str| crate::core::sql_scan::split_top_level(list, b',').into_iter().find_map(|one| {
+        let (name, value) = one.split_once('=')?;
+        judged(found(name), value)
+    });
+    let row = |names: Option<&[&str]>, values: &[&str]| {
+        values.iter().enumerate().find_map(|(at, value)| {
+            let column = match names {
+                Some(names) => names.get(at).and_then(|name| found(name)),
+                None => columns.get(at),
+            };
+            judged(column, value)
+        })
+    };
+    let head = crate::core::rql::lexer_ir::returning_split(head).map_or(head, |(h, _)| h).trim_end().trim_end_matches(';');
+    if update {
+        let set = find_keyword(head, "SET", 0)? + 3;
+        let end = ["FROM", "WHERE"].iter().filter_map(|k| find_keyword(head, k, set)).min().unwrap_or(head.len());
+        return assigned(&head[set..end]);
+    }
+    if !insert {
+        let Some(Ok(merge)) = crate::core::rql::merge::parse_merge(head) else { return None };
+        return merge.clauses.iter().find_map(|clause| match &clause.action {
+            crate::core::rql::merge::Action::Update(list) => list.iter().find_map(|(name, value)| {
+                judged(columns.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)), value)
+            }),
+            crate::core::rql::merge::Action::Insert { columns: names, values: Some(values) } => {
+                let names: Option<Vec<&str>> = names.as_ref().map(|names| names.iter().map(String::as_str).collect());
+                row(names.as_deref(), &values.iter().map(String::as_str).collect::<Vec<_>>())
+            }
+            _ => None,
+        });
+    }
+    let conflict = crate::core::rql::join::find_phrase(head, &["ON", "CONFLICT"], 0);
+    let rows = &head[..conflict.unwrap_or(head.len())];
+    let of_rows = match find_keyword(rows, "VALUES", 0) {
+        Some(at) => {
+            let names = rows[..at].find('(').and_then(|open| Some(&rows[open + 1..crate::core::rql::expr::matching_paren(rows, open)?]));
+            let names: Option<Vec<&str>> = names.map(|names| crate::core::sql_scan::split_top_level(names, b','));
+            crate::core::sql_scan::split_top_level(&rows[at + 6..], b',').into_iter().find_map(|one| {
+                let inner = one.trim().strip_prefix('(')?.strip_suffix(')')?;
+                row(names.as_deref(), &crate::core::sql_scan::split_top_level(inner, b','))
+            })
+        }
+        None => crate::core::rql::lexer_ir::insert_select_source(rows).and_then(|(prefix, source)| {
+            let names = prefix.find('(').and_then(|open| Some(&prefix[open + 1..crate::core::rql::expr::matching_paren(prefix, open)?]));
+            let names: Option<Vec<&str>> = names.map(|names| crate::core::sql_scan::split_top_level(names, b','));
+            row(names.as_deref(), &select_items(source)?.0)
+        }),
+    };
+    of_rows.or_else(|| {
+        let update = crate::core::rql::join::find_phrase(head, &["DO", "UPDATE"], conflict?)?;
+        let set = find_keyword(head, "SET", update)? + 3;
+        assigned(&head[set..find_keyword(head, "WHERE", set).unwrap_or(head.len())])
+    })
+}
+
+/// The type of `value` where it is a number and nothing more, in parentheses
+/// or not.
+fn written_number(value: &str) -> Option<i64> {
+    let value = value.trim();
+    if !value.starts_with(|c: char| c.is_ascii_digit() || "(-+.".contains(c)) {
+        return None;
+    }
+    match in_parentheses(value) {
+        Some(inner) => written_number(inner),
+        None => number_type(value),
+    }
 }
 
 /// What is known of a value's type before a row is read.
@@ -527,9 +651,15 @@ fn update_refusal(database: &Database, head: &str) -> Option<String> {
         _ => target.to_string(),
     };
     let table = target.split_whitespace().next()?.trim_matches('"');
+    assigned_refusal(database, table, &sources, &rest[..end])
+}
+
+/// The first of `list`, the assignments to columns of `table`, whose value,
+/// read among the columns of `sources`, its column does not take.
+fn assigned_refusal(database: &Database, table: &str, sources: &str, list: &str) -> Option<String> {
     let columns = crate::core::rql::catalog_model::column_types(database, table)?;
     let mut judged: Vec<(&(String, i64), String)> = Vec::new();
-    for assignment in crate::core::rql::lexer_ct::split_definitions(&rest[..end]) {
+    for assignment in crate::core::rql::lexer_ct::split_definitions(list) {
         let Some((left, value)) = assignment.split_once('=') else { continue };
         let (left, value) = (left.trim(), value.trim());
         let exact = left.starts_with('"');
@@ -538,14 +668,14 @@ fn update_refusal(database: &Database, head: &str) -> Option<String> {
             judged.push((column, value.to_string()));
         }
     }
-    let scope = Scope { database, sources: Some(&sources), seen: Default::default() };
+    let scope = Scope { database, sources: Some(sources), seen: Default::default() };
     judged.iter().find_map(|((name, to), value)| {
         let from = match scope.kind(value) {
             Typed::Known(from) => from,
             _ if joins_strings(value) && takes_no_joined(*to) => 25,
             _ => return None,
         };
-        (!assignable(from, *to)).then(|| mismatch(name, *to, from))
+        (!takes(from, *to)).then(|| mismatch(name, *to, from))
     })
 }
 

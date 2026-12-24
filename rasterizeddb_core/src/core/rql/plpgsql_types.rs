@@ -25,6 +25,9 @@ fn declared(field: &SchemaField, schema: &TableSchema) -> String {
     if field.db_type == DbType::ARRAY {
         return super::functions::column_type_name(field, schema);
     }
+    if let Some(ty) = super::type_modifier::reg_type_of(field) {
+        return ty.to_string();
+    }
     let name = crate::core::introspect::declared_type(field, schema);
     match super::expr::cast_target(&name) {
         // The engine's own one-byte integer computes as `smallint`.

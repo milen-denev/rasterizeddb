@@ -621,6 +621,10 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                 let expression = crate::core::date_input::freeze_words(&expression, Some(&data_type), &|_| None)
                     .filter(|e| e.len() <= crate::core::rql::column_default::MAX_EXPRESSION_LEN)
                     .unwrap_or(expression);
+                let expression = crate::core::rql::reg_columns::default_of(
+                    expression,
+                    crate::core::rql::type_modifier::text_typmod_of(&name, &type_modifiers),
+                );
                 if let Err(reason) =
                     crate::core::rql::column_default::validate_as_read(
                         &expression,

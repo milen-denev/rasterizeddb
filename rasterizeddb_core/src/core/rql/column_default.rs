@@ -25,7 +25,8 @@ pub struct ColumnDefault {
     pub column: String,
     pub expression: String,
     /// The client's own text, where a call of a `CREATE FUNCTION` function was
-    /// put in to make `expression` (`stored_calls`).
+    /// put in to make `expression` (`stored_calls`), or a name was read as its
+    /// oid (`reg_columns`).
     pub written: Option<String>,
     pub is_deleted: bool,
     /// `GENERATED … AS IDENTITY`: the expression is the `nextval` of the
@@ -547,6 +548,7 @@ pub fn validate(expression: &str, db_type: &DbType, own_scale: bool) -> Result<(
 /// validates what it became.
 pub fn validate_as_read(expression: &str, db_type: &DbType, own_scale: bool) -> Result<(), String> {
     match validate(expression, db_type, own_scale) {
+        Err(_) if super::reg_columns::is_kept(expression, db_type) => Ok(()),
         Err(_) if super::functions::calls_an_unknown_function(expression) || super::table_defaults::asks_the_session(expression) => Ok(()),
         other => other,
     }

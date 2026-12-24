@@ -1,5 +1,8 @@
 //! A PL/pgSQL variable or a record's field that is an object identifier: a
-//! `regclass` or a `regtype`, held as the name it is shown as, and an `oid`.
+//! `regclass` or a `regtype`, held as the name it is shown as, one of their
+//! kin (`regproc`, `regrole`, …), held as its number, for a function's name
+//! may be another's too, and an `oid`. A column of `NEW` and `OLD` has the
+//! number its table keeps.
 //!
 //! Each is written into a statement as a constant of its type, which is the
 //! oid where it is compared and the name where it is shown or joined to a
@@ -8,16 +11,14 @@
 
 use super::*;
 
-const REGCLASS: u32 = 2205;
-const REGTYPE: u32 = 2206;
-
 /// The type a value described as `oid` is held as, for those kept here.
 pub(super) fn type_of(oid: u32) -> Option<&'static str> {
-    match oid {
-        REGCLASS => Some("regclass"),
-        REGTYPE => Some("regtype"),
-        _ => None,
-    }
+    crate::core::rql::type_modifier::reg_name(oid)
+}
+
+/// Whether a value of `ty` is held as its number.
+fn is_numbered(ty: &str) -> bool {
+    matches!(ty, "regproc" | "regprocedure" | "regrole" | "regnamespace")
 }
 
 fn is_number(value: &str) -> bool {
@@ -52,13 +53,30 @@ pub(super) fn written(database: &Database, ty: &str, value: &Option<String>) -> 
     match ty {
         "regclass" | "regtype" if is_found(database, ty, value) => Some(format!("'{}'::{ty}", value.replace('\'', "''"))),
         "oid" if is_number(value) => Some(value.to_string()),
+        _ if is_numbered(ty) && is_number(value) => Some(format!("'{value}'::{ty}")),
         _ => None,
+    }
+}
+
+/// The constant a row's column `field` with the number `value` is read as,
+/// when it is an object identifier.
+pub(super) fn of_column(field: &crate::core::row::schema::SchemaField, value: &Option<String>) -> Option<String> {
+    let ty = crate::core::rql::type_modifier::reg_type_of(field)?;
+    let value = value.as_deref().filter(|v| is_number(v))?;
+    Some(format!("'{value}'::{ty}"))
+}
+
+/// A value of `ty` as a document and a row show it: its name.
+pub(super) fn shown(ty: &str, value: &Option<String>) -> String {
+    match value.as_deref() {
+        Some(v) if is_numbered(ty) && is_number(v) => format!("'{v}'::{ty}::text"),
+        _ => literal(value, Some("text")),
     }
 }
 
 /// Whether a value of `ty` is a text in a document and a row.
 pub(super) fn is_shown_as_text(ty: &str) -> bool {
-    matches!(ty, "regclass" | "regtype" | "oid")
+    matches!(ty, "regclass" | "regtype" | "oid") || is_numbered(ty)
 }
 
 /// `value`, of type `ty`, as the name it is shown as: the engine may give the
@@ -81,14 +99,59 @@ pub(super) fn named(database: &Database, ty: &str, value: Option<String>) -> Opt
     }
 }
 
-/// A row a query gave, its object identifiers by name.
-pub(super) fn names_in(database: &Database, types: &[u32], mut row: Vec<Option<String>>) -> Vec<Option<String>> {
+/// A row a query gave, its object identifiers as they are held here.
+pub(super) async fn names_in(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    types: &[u32],
+    mut row: Vec<Option<String>>,
+) -> io::Result<Vec<Option<String>>> {
     for (value, oid) in row.iter_mut().zip(types) {
-        if let Some(ty) = type_of(*oid) {
-            *value = named(database, ty, value.take());
+        let Some(ty) = type_of(*oid) else { continue };
+        if is_numbered(ty)
+            && let Some(name) = value.as_deref()
+        {
+            // (A name two functions have stays one.)
+            if let Ok(number) = Box::pin(number_of(database, state, ty, name)).await? {
+                *value = Some(number);
+            }
+            continue;
         }
+        *value = named(database, ty, value.take());
     }
-    row
+    Ok(row)
+}
+
+/// `value`, of type `ty`, as a message shows it: a query of a table's column
+/// gives the number it keeps.
+pub(super) async fn as_shown(database: &Arc<Database>, state: &mut SessionState, ty: &str, value: Option<String>) -> io::Result<Option<String>> {
+    if !(matches!(ty, "regclass" | "regtype") || is_numbered(ty)) {
+        return Ok(value);
+    }
+    let Some(number) = value.as_deref().filter(|v| is_number(v)) else { return Ok(value) };
+    let read = format!("'{number}'::{ty}::text");
+    Ok(Box::pin(value_of(database, state, &read)).await?.unwrap_or(value))
+}
+
+/// The number of `value`, a name of the type `ty` or its number already.
+pub(super) async fn number_of(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    ty: &str,
+    value: &str,
+) -> io::Result<Result<String, Failure>> {
+    if is_number(value) {
+        return Ok(Ok(value.to_string()));
+    }
+    if value == "-" {
+        return Ok(Ok("0".to_string()));
+    }
+    let read = format!("'{}'::{ty}::oid", value.replace('\'', "''"));
+    Ok(match Box::pin(value_of(database, state, &read)).await? {
+        Ok(Some(number)) => Ok(number),
+        Ok(None) => Ok("0".to_string()),
+        Err(e) => Err(e),
+    })
 }
 
 /// `value`, of type `from`, for a variable of the type `ty`: the name, held
@@ -109,8 +172,19 @@ pub(super) async fn assigned(
                 return Ok(Some(Ok(named(database, ty, Some(value.to_string())))));
             }
         }
-        "oid" | "bigint" | "int8" if !is_number(value) && matches!(from, "regclass" | "regtype") => format!("{}::{from}::oid", quoted()),
+        _ if is_numbered(ty) => {
+            return Ok(Some(match Box::pin(number_of(database, state, ty, value)).await? {
+                Ok(number) => Ok(Some(number)),
+                // A name that two functions have, of a value that is one.
+                Err((code, _)) if code == "42725" && from == ty => Ok(Some(value.to_string())),
+                Err(e) => Err(e),
+            }));
+        }
+        "oid" | "bigint" | "int8" if !is_number(value) && (matches!(from, "regclass" | "regtype") || is_numbered(from)) => {
+            format!("{}::{from}::oid", quoted())
+        }
         "oid" if !is_number(value) => format!("CAST({} AS oid)", quoted()),
+        "text" | "varchar" | "character varying" | "name" if is_numbered(from) && is_number(value) => format!("{}::{from}::text", quoted()),
         _ => return Ok(None),
     };
     Ok(Some(Box::pin(value_of(database, state, &read)).await?))

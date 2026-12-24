@@ -189,9 +189,187 @@ fn before_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
     whole.then(|| &text[..at])
 }
 
+/// What the readers of a condition say of a number that stands as one, each in
+/// its own words.
+const OF_A_NUMBER: &[&str] = &[
+    "Unexpected end of token stream",
+    "expected comparison operator, got",
+    "is not a comparison",
+    "NOT over '",
+    "tests no aggregate, and the query has no GROUP BY",
+    "uses CASE WHEN, which is not supported",
+    "function 'not' is not supported",
+    "unknown column or unsupported keyword 'values'",
+    "' not found in schema",
+    "\" does not exist",
+];
+
+/// PostgreSQL's message (42804) for `sql`, which failed with `message`, where
+/// a number stands in it as a condition: `WHERE 3`, `a AND (0)`, `NOT (SELECT
+/// 1)`. Asked of a statement that failed alone: no reader takes a number for
+/// a truth value.
+pub(crate) fn number_as_condition(sql: &str, message: &str) -> Option<String> {
+    if !OF_A_NUMBER.iter().any(|m| message.contains(m)) || starts_with(sql, "CREATE") || starts_with(sql, "ALTER") {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if !bytes[i].is_ascii_digit() {
+            // (The digits of a name are its own.)
+            let name = if is_identifier_byte(bytes[i]) { bytes[i..].iter().take_while(|b| is_identifier_byte(**b)).count() } else { 1 };
+            i += name.max(1);
+            continue;
+        }
+        let end = i + bytes[i..].iter().take_while(|b| b.is_ascii_digit() || **b == b'.').count();
+        if let Some(clause) = condition_around(sql, i, end) {
+            let digits = &sql[i..end];
+            let said = match digits.parse::<i64>() {
+                Ok(n) if n <= i64::from(i32::MAX) => "integer",
+                Ok(_) => "bigint",
+                Err(_) => "numeric",
+            };
+            return Some(format!("argument of {clause} must be type boolean, not type {said}"));
+        }
+        i = end;
+    }
+    None
+}
+
+/// The clause that has the number at `start..end` for a condition, as
+/// PostgreSQL names it; `None` where it is part of something else.
+fn condition_around(sql: &str, start: usize, end: usize) -> Option<&'static str> {
+    let (mut before, mut after) = (sql[..start].trim_end(), sql[end..].trim_start());
+    if let Some(unsigned) = before.strip_suffix(['-', '+']) {
+        before = unsigned.trim_end();
+    }
+    // Out of the parentheses around it, and of a query of it alone.
+    while let (Some(outer), Some(rest)) = (before.strip_suffix('('), after.strip_prefix(')')) {
+        (before, after) = (outer.trim_end(), rest.trim_start());
+    }
+    for word in ["SELECT", "VALUES"] {
+        if let Some(outer) = before_word(before, word).and_then(|b| b.trim_end().strip_suffix('('))
+            && let Some(rest) = after.strip_prefix(')')
+        {
+            (before, after) = (outer.trim_end(), rest.trim_start());
+            while let (Some(outer), Some(rest)) = (before.strip_suffix('('), after.strip_prefix(')')) {
+                (before, after) = (outer.trim_end(), rest.trim_start());
+            }
+        }
+    }
+    let is_before = |word: &str| before_word(before, word).is_some();
+    if is_before("NOT") {
+        return closes_operand(after).then_some("NOT");
+    }
+    let opens = before.ends_with(['(', ',']) || ["WHERE", "HAVING", "ON", "AND", "OR", "SELECT"].iter().any(|w| is_before(w)) || opens_a_case(before);
+    if !opens || !closes_operand(after) {
+        return None;
+    }
+    let connected = |word: &str| is_before(word) || after_word(after, word).is_some();
+    if connected("AND") && !is_bound(before, after) {
+        return Some("AND");
+    }
+    if connected("OR") {
+        return Some("OR");
+    }
+    if let Some(outer) = before_word(before, "WHERE") {
+        let filter = outer.trim_end().strip_suffix('(').is_some_and(|b| before_word(b.trim_end(), "FILTER").is_some());
+        return Some(if filter { "FILTER" } else { "WHERE" });
+    }
+    if is_before("HAVING") {
+        return Some("HAVING");
+    }
+    // (Of a `DISTINCT ON`, an index or a trigger there are parentheses or a
+    // name behind it.)
+    if is_before("ON") {
+        return Some("JOIN/ON");
+    }
+    opens_a_case(before).then_some("CASE/WHEN")
+}
+
+/// Whether the `AND` beside a number is that of a `BETWEEN`: one stands
+/// before it with no `AND` of its own yet.
+fn is_bound(before: &str, after: &str) -> bool {
+    let words = |text: &str| -> Vec<String> {
+        text.split(|c: char| !is_word(c)).filter(|w| !w.is_empty()).map(str::to_ascii_uppercase).collect()
+    };
+    let words = words(before);
+    let Some(between) = words.iter().rposition(|w| w == "BETWEEN") else { return false };
+    let ands = words[between..].iter().filter(|w| *w == "AND").count();
+    // `x BETWEEN 1 AND 3`: the 1 has it after it, the 3 before.
+    ands == 0 && after_word(after, "AND").is_some() || ands == 1 && before_word(before, "AND").is_some()
+}
+
+/// Whether a condition of a `CASE` that has no value of its own is what
+/// follows `before`.
+fn opens_a_case(before: &str) -> bool {
+    let Some(head) = before_word(before, "WHEN") else { return false };
+    // The `CASE` it is of: one that no `END` has closed since.
+    let mut closed = 0usize;
+    let mut rest = head;
+    loop {
+        rest = rest.trim_end_matches(|c: char| !is_word(c));
+        let word = &rest[rest.trim_end_matches(is_word).len()..];
+        if word.eq_ignore_ascii_case("END") {
+            closed += 1;
+        } else if word.eq_ignore_ascii_case("CASE") {
+            if closed == 0 {
+                let own = head[rest.len()..].trim_start();
+                return own.is_empty() || after_word(own, "WHEN").is_some();
+            }
+            closed -= 1;
+        } else if word.is_empty() {
+            return false;
+        }
+        rest = &rest[..rest.len() - word.len()];
+    }
+}
+
+fn is_word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_number_that_stands_as_a_condition_is_told() {
+        let said = |sql: &str| number_as_condition(sql, "Unexpected end of token stream");
+        for (sql, clause, ty) in [
+            ("SELECT id FROM t WHERE 3", "WHERE", "integer"),
+            ("SELECT id FROM t WHERE ((3))", "WHERE", "integer"),
+            ("SELECT id FROM t WHERE (VALUES (3)) ORDER BY 1", "WHERE", "integer"),
+            ("SELECT id FROM t WHERE (SELECT 3)", "WHERE", "integer"),
+            ("SELECT id FROM t WHERE 1.5", "WHERE", "numeric"),
+            ("SELECT id FROM t WHERE -3000000000", "WHERE", "bigint"),
+            ("SELECT id FROM t WHERE v BETWEEN 1 AND 2 AND (3)", "AND", "integer"),
+            ("SELECT id FROM t WHERE v = 10 OR 0", "OR", "integer"),
+            ("SELECT id FROM t WHERE 1 AND v = 10", "AND", "integer"),
+            ("SELECT id FROM t WHERE a = 'WHERE 3' AND NOT (0)", "NOT", "integer"),
+            ("SELECT count(*) FROM t2 HAVING 3", "HAVING", "integer"),
+            ("SELECT count(*) FILTER (WHERE 1) FROM t", "FILTER", "integer"),
+            ("SELECT 1 FROM t JOIN u ON 1", "JOIN/ON", "integer"),
+            ("SELECT CASE WHEN b THEN CASE v WHEN 7 THEN 1 END WHEN 1 THEN 2 END", "CASE/WHEN", "integer"),
+        ] {
+            assert_eq!(said(sql), Some(format!("argument of {clause} must be type boolean, not type {ty}")), "{sql}");
+        }
+        for sql in [
+            "SELECT id FROM t WHERE v = 3 AND w = 4",
+            "SELECT id FROM t WHERE v BETWEEN 1 AND 3",
+            "SELECT id FROM t3 WHERE v IN (3, 4) LIMIT 1",
+            "SELECT CASE v WHEN 1 THEN 2 ELSE 3 END, 5 FROM t",
+            "SELECT 3 + 4 WHERE v > (SELECT 3)",
+            "SELECT 1, f(2), (3) FROM t",
+        ] {
+            assert_eq!(said(sql), None, "{sql}");
+        }
+        assert_eq!(number_as_condition("SELECT 1 WHERE 3", "division by zero"), None);
+    }
 
     #[test]
     fn a_constant_beside_a_boolean_is_one() {

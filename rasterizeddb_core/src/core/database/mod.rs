@@ -9032,9 +9032,11 @@ async fn run_native_query_body(query: &str, database: Arc<Database>) -> Vec<u8> 
     }
     let spared = crate::core::rql::exact_names::spared(&database, query, &|_| None);
     let query = spared.as_deref().unwrap_or(query);
-    if let Some(message) = crate::core::rql::outer_aggregates::refused_in(&database, query) {
-        return error_response(&message);
-    }
+    let of_groups = match crate::core::rql::outer_aggregates::rewrite_in(&database, query, &|_| None) {
+        Ok(text) => text,
+        Err((_, message)) => return error_response(&message),
+    };
+    let query = of_groups.as_deref().unwrap_or(query);
     // `b = 1`, `max(b)` with a boolean `b` (`wire_types::refusal`).
     if let Some((_, message)) = crate::core::rql::wire_types::refusal(&database, query, &|_| None) {
         return error_response(&message);

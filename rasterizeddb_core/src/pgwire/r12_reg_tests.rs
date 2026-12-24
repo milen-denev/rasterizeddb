@@ -292,7 +292,6 @@ async fn what_a_column_of_a_reg_type_does_not_do_is_refused() {
         "create table a (c regoper)",
         "create table a (c regclass, check (c::text <> 'x'))",
         "create table a (c regclass, t text generated always as (c::text) stored)",
-        "alter table s alter column c type text",
         "alter table s alter column w type text using c || w",
         "insert into s (id, w) select id + 1, x.* from (select c from s) x",
     ] {
