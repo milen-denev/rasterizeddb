@@ -35,13 +35,26 @@ pub(in crate::pgwire) async fn run_by_row(
     let role = (!state.principal.may_administer() && state.role_rights()).then(|| state.principal.name.clone());
     let mut text: Option<String> = None;
     let mut kept: Vec<Kept> = Vec::new();
-    for _ in 0..functions::MOST_CALLS_BY_ROW {
+    let mut named = false;
+    for _ in 0..=functions::MOST_CALLS_BY_ROW {
         let current = text.as_deref().unwrap_or(stmt);
         let call = match functions::call_by_row(database, current, state.current_tx(), role.as_deref()).await {
             Ok(Some(call)) => call,
             Ok(None) => break,
             Err((code, message)) => return Ok(Err((code.to_string(), message))),
         };
+        // A column named bare beside the call, or in a query around it, by
+        // its relation: what the call is run for is read by a query over
+        // them all.
+        if !std::mem::replace(&mut named, true)
+            && let Some(rows) = call.rows()
+        {
+            let columns: Vec<String> = rows.columns.iter().map(|(name, _)| name.to_ascii_lowercase()).collect();
+            if let Some(qualified) = crate::core::rql::outer_columns::qualify_conditions_in(database, current, &columns) {
+                text = Some(qualified);
+                continue;
+            }
+        }
         let rows = match Box::pin(answers_of(database, state, current, &call)).await? {
             Ok(answers) => Kept::new(answers),
             Err(e) => return Ok(Err(e)),
@@ -53,7 +66,7 @@ pub(in crate::pgwire) async fn run_by_row(
         kept.push(rows);
         text = Some(next);
     }
-    Ok(Ok(text.map(|text| (text, kept))))
+    Ok(Ok(text.filter(|_| !kept.is_empty()).map(|text| (text, kept))))
 }
 
 fn refused(call: &CallByRow, why: &str) -> Failure {
