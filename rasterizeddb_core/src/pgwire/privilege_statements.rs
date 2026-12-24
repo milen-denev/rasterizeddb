@@ -442,7 +442,7 @@ where
                                 return Err(fail("42501", format!("permission denied for {label} {shown}")));
                             }
                             for column in columns {
-                                if !column_exists(database, table, column) {
+                                if !column_exists(database, table, column, tx).await {
                                     return Err(fail("42703", format!("column \"{column}\" of relation \"{shown}\" does not exist")));
                                 }
                                 for grantee in &grantees {
@@ -1179,7 +1179,7 @@ async fn check_reading(
                         && !reads_suffice(database, &rows, tx, me, &r.name, stmt, privilege).await)
             }
         } else {
-            view.is_some() || !columns_suffice(database, &rows, tx, me, &r, privilege, stmt, reads_asked).await
+            !columns_suffice(database, &rows, tx, me, &r, privilege, stmt, reads_asked).await
         };
         if refused {
             let noun = if view.is_some() { "view" } else { "table" };
@@ -1376,11 +1376,23 @@ fn left_by_set(list: &str, left: &mut Vec<String>) {
     }
 }
 
-/// Whether `table` has a live column `column`.
-fn column_exists(database: &Arc<Database>, table: &str, column: &str) -> bool {
-    database
-        .schema_view(table)
-        .is_some_and(|v| v.schema().fields.iter().any(|f| !f.is_deleted && f.name == column))
+/// Whether the table or view `table` has a live column `column`.
+async fn column_exists(database: &Arc<Database>, table: &str, column: &str, tx: Option<TxId>) -> bool {
+    let of_a_table =
+        database.schema_view(table).map(|v| v.schema().fields.iter().any(|f| !f.is_deleted && f.name == column));
+    if let Some(found) = of_a_table {
+        return found;
+    }
+    match crate::core::rql::views::lookup(database, table, tx).await {
+        Ok(Some(view)) => view.columns.iter().any(|c| stored_name(c) == column),
+        _ => false,
+    }
+}
+
+/// A view's column, whose name the catalogue keeps as it was written, as a
+/// table's would be stored (`sql_scan::spaced_identifiers`).
+fn stored_name(column: &str) -> String {
+    crate::core::sql_scan::shown_capitals(column).replace(' ', crate::core::sql_scan::SPACE_IN_NAME)
 }
 
 /// Whether `role`'s column grants on the table `r` names cover what `stmt`
@@ -1483,9 +1495,8 @@ async fn reads_of(database: &Arc<Database>, tx: Option<TxId>, table: &str, stmt:
         if let Some(view) = database.schema_view(name) {
             return Some(view.schema().fields.iter().filter(|f| !f.is_deleted).map(|f| Column::new(&f.name, false)).collect());
         }
-        // (A name's spaces as the statement has them, `spaced_identifiers`.)
-        let stored = |c: &String| Column::new(&crate::core::sql_scan::shown_capitals(c).replace(' ', crate::core::sql_scan::SPACE_IN_NAME), false);
-        views.get(name).map(|columns| columns.iter().map(stored).collect())
+        // (A name's spaces as the statement has them.)
+        views.get(name).map(|columns| columns.iter().map(|c| Column::new(&stored_name(c), false)).collect())
     };
     match reads(stmt, table, &columns_of) {
         Reads::Columns(columns) => Some(columns.into_iter().collect()),
@@ -1494,7 +1505,7 @@ async fn reads_of(database: &Arc<Database>, tx: Option<TxId>, table: &str, stmt:
                 let fields = &view.schema().fields;
                 return Some(crate::core::rql::nullable::visible_fields(fields).into_iter().map(|f| f.name).collect());
             }
-            views.remove(table)
+            views.remove(table).map(|columns| columns.iter().map(|c| stored_name(c)).collect())
         }
     }
 }

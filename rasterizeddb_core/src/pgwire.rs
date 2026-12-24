@@ -4106,6 +4106,10 @@ struct SessionState {
     /// `statement_error`: a statement run inside another (a partition's
     /// part of a parent's) reports it as its own.
     statement_sqlstate: Option<String>,
+    /// Set while a cursor's query runs at its `DECLARE`: an error at a row of
+    /// it is kept here, with its code, and neither reported nor the block's
+    /// yet. It is the first `FETCH`'s (`cursors::may_wait`).
+    cursor_failure: Option<Option<(&'static str, String)>>,
     /// A statement this session runs for a view statement of its own (a
     /// materialized view's table DDL, a rename's): the view guards on table
     /// DDL let it through (`rql::views`).
@@ -4749,6 +4753,7 @@ impl SessionState {
             message_us: crate::core::statement_clock::wall_us(),
             statement_error: None,
             statement_sqlstate: None,
+            cursor_failure: None,
             view_internal: false,
             client_text: false,
             partition_internal: false,
@@ -9766,6 +9771,15 @@ where
         Some(message) => ("34000", message.as_str()),
         None => (sqlstate, message),
     };
+    if let Some(kept) = &mut state.cursor_failure {
+        if kept.is_none() {
+            *kept = cursors::may_wait(sqlstate, message);
+        }
+        if kept.is_some() {
+            state.statement_failed = true;
+            return Ok(());
+        }
+    }
     if let RowColumns::Written(read) = state.row_columns
         && refine_syntax_sqlstate(sqlstate, message) == "42703"
     {

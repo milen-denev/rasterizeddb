@@ -591,8 +591,11 @@ What differs from PostgreSQL:
   without a cursor, but the client reads the result in parts. A select-list
   expression that fails at a late row (a division by zero) fails the `FETCH`, or
   the `Execute` with a row limit, that reaches that row, as in PostgreSQL. An
-  error in a `WHERE`, a sort, `DISTINCT`, an aggregate or a window, and any error
-  of a `WITH HOLD` cursor, is the `DECLARE`'s (or the first `Execute`'s).
+  error at a row in a `WHERE`, a sort, `DISTINCT`, an aggregate or a window is
+  the first `FETCH`'s that asks for a row (or the first `Execute`'s), where
+  PostgreSQL gives the rows a `WHERE` passed before it. It is the `DECLARE`'s
+  for a `WITH HOLD` cursor, which PostgreSQL fails at the `COMMIT`, and for a
+  query that calls a function made with `CREATE FUNCTION`.
 - **Memory.** A cursor holds up to 1 MB of rows in memory, and the cursors of a
   session 8 MB. The rest goes to a temporary file in the database's directory
   (`RDB_SPILL_DIR` names another), which may take half of the free disk space
@@ -1700,7 +1703,7 @@ the native protocol, and the MySQL and SQL Server front ends.
     `PROCEDURE` and `ROUTINE`, with `WITH GRANT OPTION` and
     `REVOKE … CASCADE`. A REVOKE that would leave dependent grants is
     refused unless it says `CASCADE`.
-  - Column privileges (`GRANT SELECT (a, b) ON t`) are checked by the
+  - Column privileges (`GRANT SELECT (a, b) ON t`, a table or a view) are checked by the
     columns a statement reads, in a query and in what an INSERT, UPDATE or
     DELETE reads (`WHERE`, a `SET` value, `ON CONFLICT`, `RETURNING`). A
     role that may write a table but not read it needs SELECT on those

@@ -1480,6 +1480,68 @@ where
     }
 }
 
+/// `message` with its code where it is the fault of a row (a division by
+/// zero, a text that is no number, a subquery of two rows): PostgreSQL makes
+/// a cursor's rows when they are fetched, and reports it then.
+pub(super) fn may_wait(code: &str, message: &str) -> Option<Refusal> {
+    if !(code.starts_with("22") || code == "21000") || cancel::tripped().is_some() {
+        return None;
+    }
+    let own = sqlstate_for(message);
+    (own == code).then(|| (own, message.to_string()))
+}
+
+/// Whether `message` may be the fault of a row `query` reads. PostgreSQL
+/// computes what no row is needed for (`1/0`, `'x'::int`) at the `DECLARE`.
+fn of_a_row(query: &str, message: &str) -> bool {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(query, b"from") {
+        return false;
+    }
+    // A constant of the query is named as it is written there.
+    if let Some(value) = message.split_once(": \"").and_then(|(_, rest)| rest.strip_suffix('"'))
+        && query.contains(&format!("'{}'", value.replace('\'', "''")))
+    {
+        return false;
+    }
+    !divides_a_constant_by_zero(query)
+}
+
+/// Whether `1 / 0` or `1 % 0` is written in `query`.
+fn divides_a_constant_by_zero(query: &str) -> bool {
+    if !query.contains(['/', '%']) {
+        return false;
+    }
+    let mut from = Reader { text: query, at: 0 };
+    let zero = |text: &str| text.bytes().all(|b| matches!(b, b'0' | b'.'));
+    let mut operand = false;
+    loop {
+        let (kind, text) = from.take();
+        match kind {
+            Kind::End => return false,
+            // (Not of `v * 1 / 0`, whose left side is a row's.)
+            Kind::Number if !operand => {
+                let at = from.at;
+                if matches!(from.take().1, "/" | "%") && matches!(from.take(), (Kind::Number, by) if zero(by)) {
+                    return true;
+                }
+                from.at = at;
+            }
+            _ => {}
+        }
+        operand = matches!(text, "*" | "/" | "%" | "^");
+    }
+}
+
+/// The columns of a cursor over `query`, and their `RowDescription`, without
+/// a run of it; `None` when they are not known.
+async fn columns_alone(database: &Arc<Database>, query: &str, tx: Option<TxId>) -> Option<(Vec<(String, DbType)>, Vec<u8>)> {
+    let Ok(Some((fields, true))) = describe_query(database, query).await else { return None };
+    let mut sink = std::io::Cursor::new(Vec::<u8>::new());
+    let sent = internal_run(describing(database, query, tx, send_row_description(&mut sink, &fields, &[]))).await;
+    let said = sink.into_inner();
+    (sent.is_ok() && !fields.is_empty() && said.first() == Some(&b'T')).then(|| (fields, said[5..].to_vec()))
+}
+
 /// Runs a cursor's query, its rows to [`FILL`]. Its future's type is named:
 /// a statement running a statement is a circle the compiler otherwise walks
 /// in the connection's type until its limit (E0275).
@@ -1541,16 +1603,25 @@ where
     let mut sink = std::io::Cursor::new(Vec::<u8>::new());
     // Its rows are the client's.
     let query = query.as_deref().unwrap_or(what.query);
+    // An error at a row waits for the `FETCH`, but for a cursor that is kept
+    // past its block, and where a function may have written before it: that
+    // is undone with the block alone.
+    let waits = !what.hold
+        && (!crate::core::rql::functions::has_functions(database)
+            || crate::core::rql::views::names_no_view(database, what.query)
+                && !crate::core::rql::functions::may_call_a_routine(database, what.query).await);
     let with_blanks = crate::core::rql::char_blanks::of_query(database, query, &|name| {
         state.temp_tables.iter().find(|t| t.name == name).map(|t| t.real.clone())
     });
     let query = with_blanks.as_deref().unwrap_or(query);
+    state.cursor_failure = waits.then_some(None);
     let (ran, late) = FILL
         .scope(
             fill.clone(),
             internal_run(crate::core::row::late_error::watching(run_query(database, state, &mut sink, query))),
         )
         .await;
+    let early = std::mem::take(&mut state.cursor_failure).flatten();
     state.native_capture = was_capturing;
     state.native_result = kept_result;
     state.error_text = whole;
@@ -1562,9 +1633,27 @@ where
         };
     }
 
+    if let Some((code, message)) = early {
+        state.statement_failed = false;
+        let columns = match of_a_row(what.query, &message) {
+            true => {
+                // (A temporary table is described under its real name.)
+                let named = temp_tables::rewrite(&state.temp_tables, what.query);
+                Box::pin(columns_alone(database, named.as_deref().unwrap_or(what.query), state.current_tx())).await
+            }
+            false => None,
+        };
+        let Some((fields, description)) = columns else {
+            return fail_statement(state, stream, code, &message).await;
+        };
+        let kept = Kept { fields, description, failure: Some((code, message)), ..Kept::default() };
+        open(state, stmt, what, block, kept, rows_of);
+        return send_command_complete(stream, "DECLARE CURSOR").await;
+    }
+
     let failure = late.map(|message| (sqlstate_in(&message, what.query), message));
     // Its rows outlive the block, which an error at one of them must fail.
-    if let Some((code, message)) = failure.as_ref().filter(|_| what.hold) {
+    if let Some((code, message)) = failure.as_ref().filter(|(_, message)| what.hold || !of_a_row(what.query, message)) {
         return fail_statement(state, stream, code, message).await;
     }
 
@@ -1635,6 +1724,12 @@ where
             rows_of = RowsOf::Unknown(NOT_READ);
         }
     }
+    open(state, stmt, what, block, kept, rows_of);
+    send_command_complete(stream, "DECLARE CURSOR").await
+}
+
+/// Opens the cursor `what` says, over the rows `kept`.
+fn open(state: &mut SessionState, stmt: &str, what: Declare<'_>, block: Option<TxId>, kept: Kept, rows_of: RowsOf) {
     state.cursors.made += 1;
     let cursor = Cursor {
         statement: stmt.trim_end_matches(|c: char| c == ';' || c.is_whitespace()).to_string(),
@@ -1651,7 +1746,6 @@ where
         renamed: Default::default(),
     };
     state.cursors.open.insert(what.name, cursor);
-    send_command_complete(stream, "DECLARE CURSOR").await
 }
 
 /// Keeps the rows a session's own answer (`SELECT version()`, `SHOW`) sent as
