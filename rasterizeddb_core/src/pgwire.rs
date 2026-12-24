@@ -11396,6 +11396,13 @@ where
     if let Some((code, message)) = catalogue_guard(state, stmt) {
         return fail_statement(state, stream, code, &message).await;
     }
+    // A DEFAULT its column does not take, by the types alone.
+    if !(state.view_internal || state.partition_internal || state.system_catalog || state.system_statement)
+        && let Some(message) = crate::core::rql::default_types::refusal(database, stmt)
+        && !converts_on_assignment(state)
+    {
+        return fail_statement(state, stream, "42804", &message).await;
+    }
     // Encrypted columns (`column_crypto`): the client's text, before any
     // pass rewrites it, may not compute on one.
     if let Err(e) = crate::core::column_crypto::guard(database, stmt) {
@@ -11499,7 +11506,7 @@ where
         transaction_us: state.transaction.as_ref().map_or(state.message_us, |t| t.started_us),
         statement_us: state.message_us,
         zone: state.zone,
-        front_end: crate::core::statement_clock::front_end(),
+        front_end: crate::core::statement_clock::front_end() || converts_on_assignment(state),
         shipped: ships_its_text(database, stmt),
     };
     let result = crate::core::statement_clock::scope(clock, crate::core::cancel::STATEMENT_CANCEL
@@ -15161,7 +15168,7 @@ where
     // from the types (`rql::assignment`).
     if !state.view_internal
         && let Some(message) = crate::core::rql::assignment::refusal(database, stmt)
-        && !show_parameter(state, crate::core::rql::assignment::IMPLICIT_PARAMETER).is_some_and(|v| v.trim_matches('\'') == "on")
+        && !converts_on_assignment(state)
     {
         return fail_statement(state, stream, "42804", &message).await;
     }
@@ -23502,6 +23509,12 @@ fn sees_listen_port(state: &SessionState) -> bool {
             protocol: "pgwire",
             superuser: state.principal.superuser,
         })
+}
+
+/// Whether the session is a front-end node's, for a MySQL or SQL Server client
+/// of its own (`assignment::IMPLICIT_PARAMETER`).
+fn converts_on_assignment(state: &SessionState) -> bool {
+    state.settings.get(crate::core::rql::assignment::IMPLICIT_PARAMETER).is_some_and(|v| v.trim_matches('\'') == "on")
 }
 
 /// The value of a run-time parameter as `SHOW` reports it, or `None` for one

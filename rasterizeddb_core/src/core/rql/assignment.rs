@@ -13,10 +13,11 @@
 //! always the type PostgreSQL gives it, and a statement that is right must
 //! not be refused for that.
 //!
-//! A string, a number or TRUE written in the statement decides nothing: a
-//! bound parameter, a function's argument and a PL/pgSQL variable are in the
-//! text as such a constant, and their type is not. `CASE id WHEN $1 THEN
-//! $2::date … END` reads as a `CASE` of strings here and is a date.
+//! A string or a number written in the statement decides nothing: a bound
+//! parameter, a function's argument and a PL/pgSQL variable are in the text
+//! as such a constant, and their type is not. `CASE id WHEN $1 THEN $2::date
+//! … END` reads as a `CASE` of strings here and is a date. TRUE and a
+//! condition are booleans, whoever wrote them.
 //!
 //! The MySQL and SQL Server front ends convert text and numbers into each
 //! other on assignment, as those servers do, and are not asked.
@@ -75,8 +76,8 @@ fn assignable(from: i64, to: i64) -> bool {
 
 /// PostgreSQL's 42804 for `stmt`, an `INSERT … SELECT` one of whose items is
 /// a column of a type its target column does not take, or an `UPDATE` that
-/// assigns such a column. `None` for every other
-/// statement.
+/// assigns such a column, or an `ALTER TABLE` that gives a column a type its
+/// default does not have. `None` for every other statement.
 pub(crate) fn refusal(database: &Database, stmt: &str) -> Option<String> {
     let head = stmt.trim_start();
     if IMPLICIT_ASSIGNMENT.try_with(|on| *on).unwrap_or(false) {
@@ -84,6 +85,9 @@ pub(crate) fn refusal(database: &Database, stmt: &str) -> Option<String> {
     }
     if crate::core::sql_scan::starts_with_keyword(head, "UPDATE") {
         return update_refusal(database, head);
+    }
+    if crate::core::sql_scan::starts_with_keyword(head, "ALTER") {
+        return super::default_types::retyped(database, head);
     }
     if !crate::core::sql_scan::starts_with_keyword(head, "INSERT") {
         return None;
@@ -234,11 +238,39 @@ pub(crate) fn known_type(database: &Database, sources: Option<&str>, value: &str
 /// boolean, as a condition is.
 pub(crate) fn declared_type(database: &Database, sources: Option<&str>, value: &str) -> Option<i64> {
     let value = crate::core::sql_scan::without_outer_parentheses(value).trim();
-    let truth = || {
-        ["TRUE", "FALSE"].iter().any(|w| value.eq_ignore_ascii_case(w)) || crate::core::rql::expr::is_predicate(value)
-    };
     let implicit = IMPLICIT_ASSIGNMENT.try_with(|on| *on).unwrap_or(false);
-    known_type(database, sources, value).or_else(|| (!implicit && truth()).then_some(16))
+    known_type(database, sources, value).or_else(|| if implicit { None } else { number_type(value) })
+}
+
+/// The type of `value`, a number as PostgreSQL reads one written: the
+/// narrowest of integer, bigint and numeric that holds it.
+fn number_type(value: &str) -> Option<i64> {
+    let digits = value.strip_prefix(['-', '+']).unwrap_or(value).trim_start();
+    if !digits.starts_with(|c: char| c.is_ascii_digit() || c == '.') || digits.parse::<f64>().is_err() {
+        return None;
+    }
+    Some(match digits.parse::<i64>() {
+        Ok(n) if n <= i64::from(i32::MAX) => 23,
+        Ok(_) => 20,
+        Err(_) => 1700,
+    })
+}
+
+/// Whether `value` is TRUE, FALSE or a condition.
+fn is_truth(value: &str) -> bool {
+    ["TRUE", "FALSE"].iter().any(|w| value.eq_ignore_ascii_case(w)) || crate::core::rql::expr::is_predicate(value)
+}
+
+/// What stands in the parentheses around the whole of `value`, when it is one
+/// value and no query.
+fn in_parentheses(value: &str) -> Option<&str> {
+    let inner = value.strip_prefix('(')?;
+    if crate::core::rql::expr::matching_paren(value, 0) != Some(value.len() - 1) {
+        return None;
+    }
+    let inner = inner[..inner.len() - 1].trim();
+    let query = ["SELECT", "WITH", "VALUES", "TABLE"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(inner, w));
+    (!query && !inner.is_empty() && crate::core::sql_scan::split_top_level(inner, b',').len() == 1).then_some(inner)
 }
 
 /// The type of each result column of `query`, where it is certain.
@@ -323,6 +355,12 @@ impl Scope<'_> {
         }
         if let Some(oid) = spelled_type(value) {
             return Typed::Known(oid);
+        }
+        if let Some(inner) = in_parentheses(value) {
+            return self.kind(inner);
+        }
+        if is_truth(value) {
+            return Typed::Known(16);
         }
         if let Some(parts) = concatenated(value) {
             // Each a string, a text column or a value cast to text, and not
@@ -591,6 +629,18 @@ mod tests {
         assert_eq!(case_results("CASE WHEN a THEN 'x' WHEN b THEN f(c, d) ELSE NULL END"), Some(vec!["'x'", "f(c, d)", "NULL"]));
         assert_eq!(case_results("CASE WHEN a THEN CASE WHEN b THEN 1 END END"), None);
         assert_eq!(settled(&[Typed::Literal, Typed::Literal]), Typed::Uncertain);
+        for v in ["true", "FALSE", "a > 1", "a IS NULL", "NOT b", "x IN (1, 2)"] {
+            assert!(is_truth(v), "{v}");
+        }
+        for v in ["'true'", "a", "CASE WHEN a > 1 THEN 2 END", "f(a > 1)", "a + 1", "d -> 'k'"] {
+            assert!(!is_truth(v), "{v}");
+        }
+        assert_eq!(in_parentheses("( true )"), Some("true"));
+        for v in ["(a) + (b)", "(1, 2)", "(SELECT 1)", "f(a)", "()"] {
+            assert_eq!(in_parentheses(v), None, "{v}");
+        }
+        assert_eq!(["1", "-1", "3000000000", "1.5", "1e3"].map(number_type), [Some(23), Some(23), Some(20), Some(1700), Some(1700)]);
+        assert_eq!(["a1", "'1'", "", "1 + 1", "infinity"].map(number_type), [None; 5]);
         assert_eq!(settled(&[Typed::Literal, Typed::Known(23)]), Typed::Known(23));
         assert_eq!(settled(&[Typed::Known(20), Typed::Known(23)]), Typed::Known(20));
         assert_eq!(settled(&[Typed::Known(25), Typed::Known(23)]), Typed::Uncertain);

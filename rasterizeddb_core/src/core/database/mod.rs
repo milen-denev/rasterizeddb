@@ -8503,6 +8503,9 @@ async fn process_native_request_plain(
     {
         return error_response(&format!("{message} (SQLSTATE {code})"));
     }
+    if let Some(message) = crate::core::rql::default_types::refusal(&context.database, &query) {
+        return error_response(&format!("{message} (SQLSTATE 42804)"));
+    }
 
     // A statement naming one of the engine's catalogues (`rdb_roles`,
     // `__rdb_*`): pgwire's path refuses it, or reads `rdb_roles` through its

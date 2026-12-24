@@ -138,8 +138,51 @@ pub fn take_refusal() -> Option<String> {
     REFUSAL.with(|r| r.borrow_mut().take())
 }
 
+/// PostgreSQL's 42804 for `value`, a constant no string, where its own type
+/// has no assignment to the column's: `true` for an integer, `5` for a date.
+/// (`None` for a MySQL or SQL Server client, whose servers convert.)
+fn constant_mismatch(field: &SchemaField, value: &str) -> Option<String> {
+    let value = value.trim();
+    let number = value.strip_prefix(['-', '+']).unwrap_or(value);
+    let from = if value.eq_ignore_ascii_case("TRUE") || value.eq_ignore_ascii_case("FALSE") {
+        "boolean"
+    } else if !number.starts_with(|c: char| c.is_ascii_digit()) || number.parse::<f64>().is_err() {
+        return None;
+    } else {
+        match number.parse::<i64>() {
+            Ok(n) if n <= i64::from(i32::MAX) => "integer",
+            Ok(_) => "bigint",
+            Err(_) => "numeric",
+        }
+    };
+    let takes = match field.db_type {
+        DbType::BOOL => from == "boolean",
+        DbType::DATE | DbType::DATETIME | DbType::TIME | DbType::TIMETZ | DbType::INTERVAL | DbType::UUID | DbType::BYTEA => false,
+        _ => !is_number(&field.db_type) || from != "boolean",
+    };
+    (!takes && !crate::core::statement_clock::front_end()).then(|| of_type(field, from))
+}
+
+fn of_type(field: &SchemaField, from: &str) -> String {
+    let to = match field.literal_type() {
+        DbType::DATETIME => "timestamp with time zone",
+        DbType::TIMESTAMP => "timestamp without time zone",
+        DbType::TIME => "time without time zone",
+        other => crate::core::value_codec::pg_input_type_name(&other),
+    };
+    format!("column \"{}\" is of type {to} but expression is of type {from}", field.name)
+}
+
+fn is_number(db_type: &DbType) -> bool {
+    matches!(
+        db_type,
+        DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::I128 | DbType::U8 | DbType::U16 | DbType::U32
+            | DbType::U64 | DbType::U128 | DbType::F32 | DbType::F64 | DbType::DECIMAL
+    )
+}
+
 fn note_refusal(field: &SchemaField, value: &str) {
-    let message = crate::core::value_codec::refusal_for_column(field, value);
+    let message = constant_mismatch(field, value).unwrap_or_else(|| crate::core::value_codec::refusal_for_column(field, value));
     REFUSAL.with(|r| *r.borrow_mut() = Some(message));
 }
 
@@ -1541,6 +1584,15 @@ pub(crate) fn encode_column_value(
             REFUSAL.with(|r| *r.borrow_mut() = Some(e));
         };
         let expr = crate::core::rql::expr::parse(value, &[]).map_err(refuse).ok()?;
+        // `(true)`, `(a > b)`: no number takes a boolean, which was counted
+        // as 1. (A MySQL client's is.)
+        if is_number(&schema_field.db_type)
+            && crate::core::rql::expr::static_type(&expr) == DbType::BOOL
+            && !crate::core::statement_clock::front_end()
+        {
+            refuse(of_type(schema_field, "boolean"));
+            return None;
+        }
         let empty = crate::core::row::row::Row {
             position: 0,
             length: 0,

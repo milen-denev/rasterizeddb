@@ -28674,10 +28674,14 @@ async fn execute_alter_table_action(
                 .iter()
                 .any(|f| f.name.eq_ignore_ascii_case(&name) && !f.is_deleted);
             if exists {
+                let message = format!("column \"{name}\" of relation \"{}\" already exists", plan.table_name);
                 return if if_not_exists {
+                    if !companion {
+                        crate::core::notice::push("NOTICE", "42701", format!("{message}, skipping"));
+                    }
                     ddl_ok(0)
                 } else {
-                    ddl_error(&format!("column '{}' already exists", name))
+                    ddl_error(&format!("42701: {message}"))
                 };
             }
 
@@ -29341,7 +29345,7 @@ async fn execute_alter_table_action(
                 .iter()
                 .any(|f| f.name.eq_ignore_ascii_case(&to) && !f.is_deleted)
             {
-                return ddl_error(&format!("column '{}' already exists", to));
+                return ddl_error(&format!("42701: column \"{to}\" of relation \"{}\" already exists", plan.table_name));
             }
 
             // One transaction: the field and its NULL companion, the column's

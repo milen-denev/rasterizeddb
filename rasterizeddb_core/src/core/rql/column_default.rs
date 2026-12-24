@@ -778,7 +778,13 @@ fn general_default(text: &str, db_type: &DbType, database: Option<u64>) -> Resul
         });
         spelled = said;
     }
-    let expr = crate::core::rql::expr::parse(&spelled, &[]).map_err(|e| refused(&e))?;
+    // A condition (`DEFAULT (1 = 1)`) is read as a value in its parentheses.
+    let expr = crate::core::rql::expr::parse(&spelled, &[])
+        .or_else(|e| match crate::core::rql::expr::is_predicate(&spelled) {
+            true => crate::core::rql::expr::parse(&format!("({spelled})"), &[]),
+            false => Err(e),
+        })
+        .map_err(|e| refused(&e))?;
     // Declared, not yet inserted: the expression reads, and that is all a
     // declaration asks (a constant's range is checked by `validate`'s caller
     // when the value is known).
@@ -797,6 +803,12 @@ fn general_default(text: &str, db_type: &DbType, database: Option<u64>) -> Resul
         && let Ok(us) = <[u8; 8]>::try_from(bytes.as_slice())
     {
         return Ok(format!("'{}'", crate::core::value_codec::format_timestamp_us(i64::from_le_bytes(us))));
+    }
+    // (`INT DEFAULT (1 = 1)` of a MySQL client, as its `DEFAULT TRUE` is.)
+    let counted = *made == DbType::BOOL
+        && (is_integer_type(db_type) || matches!(db_type, DbType::F32 | DbType::F64 | DbType::DECIMAL));
+    if counted {
+        return Ok(if bytes.first().is_some_and(|b| *b != 0) { "1" } else { "0" }.to_string());
     }
     let text = match crate::core::rql::expr::coerce_to_public(value, &DbType::STRING) {
         crate::core::rql::expr::Value::Data { bytes, .. } => String::from_utf8_lossy(&bytes).into_owned(),

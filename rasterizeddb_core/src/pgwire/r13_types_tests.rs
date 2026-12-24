@@ -157,3 +157,101 @@ async fn an_object_identifier_in_a_body_is_its_name_and_its_oid() {
     ])
     .await;
 }
+
+/// A `DEFAULT` or a generation expression no assignment converts to the column's type is refused as the column is declared, with its own type in the message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_default_is_of_a_type_its_column_takes() {
+    in_order(&[""], &[
+        ("create table bad(k int, a int default true)", "!42804 column \"a\" is of type integer but default expression is of type boolean"),
+        ("create table bad(k int, a int default (true))", "!42804 column \"a\" is of type integer but default expression is of type boolean"),
+        ("create table bad(k int, a numeric(8,2) default false, b int)", "!42804 column \"a\" is of type numeric but default expression is of type boolean"),
+        ("create table bad(k int, b boolean default 1)", "!42804 column \"b\" is of type boolean but default expression is of type integer"),
+        ("create table bad(k int, b boolean default 1.5)", "!42804 column \"b\" is of type boolean but default expression is of type numeric"),
+        ("create table bad(k int, d date default 5)", "!42804 column \"d\" is of type date but default expression is of type integer"),
+        ("create table bad(k int, a int default (1 = 1))", "!42804 column \"a\" is of type integer but default expression is of type boolean"),
+        ("create table bad(k int, a int default current_date)", "!42804 column \"a\" is of type integer but default expression is of type date"),
+        ("create table bad(k int, g int generated always as (k > 1) stored)", "!42804 column \"g\" is of type integer but default expression is of type boolean"),
+        ("create table bad(k int, u uuid default md5('a'))", "!42804 column \"u\" is of type uuid but default expression is of type text"),
+        ("create table bad(k int, a int[] default 1)", "!42804 column \"a\" is of type integer[] but default expression is of type integer"),
+        ("create table d1(k int, a int default 5, t text default true, n numeric default 1, w timestamp default now(), v varchar(5) default 12)", ""),
+        ("insert into d1(k) values (1)", ""),
+        ("select a, t, n, v from d1", "5|true|1|12"),
+        ("alter table d1 add column x int default true", "!42804 column \"x\" is of type integer but default expression is of type boolean"),
+        ("alter table d1 add column x boolean default 0", "!42804 column \"x\" is of type boolean but default expression is of type integer"),
+        ("alter table d1 add column x int default 3, add column y smallint default false", "!42804 column \"y\" is of type smallint but default expression is of type boolean"),
+        ("alter table d1 add column a int", "!42701 column \"a\" of relation \"d1\" already exists"),
+        ("alter table d1 add column if not exists a int default true", ""),
+        ("alter table d1 add column if not exists a text", ""),
+        ("alter table d1 rename column a to t", "!42701 column \"t\" of relation \"d1\" already exists"),
+        ("alter table d1 alter column a set default true", "!42804 column \"a\" is of type integer but default expression is of type boolean"),
+        ("alter table d1 alter column a set default 9", ""),
+        ("insert into d1(k) values (2)", ""),
+        ("select k, a from d1 order by k", "1|5 / 2|9"),
+    ])
+    .await;
+}
+
+/// `DEFAULT (1 = 1)`: TRUE, FALSE or NULL of a boolean column, its text of a text column.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_condition_is_a_default() {
+    in_order(&storages(), &[
+        ("create table c1(k int, b boolean default (1 = 1), t text default (1 = 1), n boolean default (null = 1), l boolean default ('a' like 'b%'), d boolean default 1 = 2, y boolean default (current_date > '2020-01-01'), i boolean default ('a' in ('b', 'a')) not null){u}", ""),
+        ("insert into c1(k) values (1)", ""),
+        ("alter table c1 alter column b set default (1 > 2)", ""),
+        ("alter table c1 alter column t set default (2 is null)", ""),
+        ("insert into c1(k) values (2)", ""),
+        ("alter table c1 add column z boolean default (1 = 1), add column zt text default ('a' = 'b')", ""),
+        ("insert into c1(k, b, z) values (3, default, default)", ""),
+        ("select k, b, t, n is null, l, d, y, i, z, zt from c1 order by k", "1|t|true|t|f|f|t|t|t|false / 2|f|false|t|f|f|t|t|t|false / 3|f|false|t|f|f|t|t|t|false"),
+    ])
+    .await;
+}
+
+/// The value of an `INSERT` or an `UPDATE` keeps its type: TRUE and a condition go into no number.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_boolean_is_no_number_and_a_number_no_date() {
+    in_order(&storages(), &[
+        ("create table u1(k int, a int, n numeric(8,2), b boolean, d date, t text){u}", ""),
+        ("insert into u1 values (1, 1, 1, true, '2024-01-01', 'x')", ""),
+        ("update u1 set a = true", "!42804 column \"a\" is of type integer but expression is of type boolean"),
+        ("update u1 set a = (true)", "!42804 column \"a\" is of type integer but expression is of type boolean"),
+        ("update u1 set a = (1 = 1)", "!42804 column \"a\" is of type integer but expression is of type boolean"),
+        ("update u1 set n = (k > 0)", "!42804 column \"n\" is of type numeric but expression is of type boolean"),
+        ("update u1 set a = case when k = 1 then true else false end", "!42804 column \"a\" is of type integer but expression is of type boolean"),
+        ("update u1 set a = b", "!42804 column \"a\" is of type integer but expression is of type boolean"),
+        ("update u1 set b = (k > 0), t = (k > 0)", ""),
+        ("update u1 set b = ((k > 5)), a = (k + 1)", ""),
+        ("insert into u1(k, a) values (2, true)", "!42804 column \"a\" is of type integer but expression is of type boolean"),
+        ("insert into u1(k, a) values (2, (true))", "!42804 column \"a\" is of type integer but expression is of type boolean"),
+        ("insert into u1(k, a) values (2, (1 = 1))", "!42804 column \"a\" is of type integer but expression is of type boolean"),
+        ("insert into u1(k, n) values (2, false)", "!42804 column \"n\" is of type numeric but expression is of type boolean"),
+        ("insert into u1(k, d) values (2, 5)", "!42804 column \"d\" is of type date but expression is of type integer"),
+        ("insert into u1(k, a) select 2, true", "!42804 column \"a\" is of type integer but expression is of type boolean"),
+        ("insert into u1(k, a) select 2, k > 0 from u1", "!42804 column \"a\" is of type integer but expression is of type boolean"),
+        ("insert into u1(k, a) values (2, 'true')", "!22P02 invalid input syntax for type integer: \"true\""),
+        ("insert into u1(k, b, t) values (2, (1 = 1), (1 = 2)), (3, 'yes', true)", ""),
+        ("insert into u1(k, b) select 4, k > 0 from u1 where k = 1", ""),
+        ("select k, a, n, b, d, t from u1 order by k", "1|2|1.00|f|2024-01-01|true / 2|NULL|NULL|t|NULL|false / 3|NULL|NULL|t|NULL|true / 4|NULL|NULL|t|NULL|NULL"),
+    ])
+    .await;
+}
+
+/// `ALTER COLUMN … TYPE` over a `DEFAULT` that is not converted: 42804 before a row is read, a `USING` or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_default_keeps_a_column_from_a_type_it_is_not_of() {
+    in_order(&[""], &[
+        ("create table y1(k int, t text default 'x', n int default 5, j text default '{}', e numeric default 1.5, z text default null)", ""),
+        ("insert into y1(k) values (1)", ""),
+        ("alter table y1 alter column t type int using k", "!42804 default for column \"t\" cannot be cast automatically to type integer"),
+        ("alter table y1 alter t set data type int using length(t), alter k type bigint", "!42804 default for column \"t\" cannot be cast automatically to type integer"),
+        ("alter table y1 alter column n type boolean using n > 1", "!42804 default for column \"n\" cannot be cast automatically to type boolean"),
+        ("alter table y1 alter column j type jsonb using j::jsonb", "!42804 default for column \"j\" cannot be cast automatically to type jsonb"),
+        ("alter table y1 alter column n type bigint", ""),
+        ("alter table y1 alter column e type int", ""),
+        ("alter table y1 alter column z type int using z::int", ""),
+        ("alter table y1 alter column t drop default, alter column t type int using length(t), alter column t set default 7", ""),
+        ("insert into y1(k) values (2)", ""),
+        ("select k, t, n, j, e, z from y1 order by k", "1|1|5|{}|2|NULL / 2|7|5|{}|2|NULL"),
+    ])
+    .await;
+}

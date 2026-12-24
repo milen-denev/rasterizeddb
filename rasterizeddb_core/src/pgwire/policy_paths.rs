@@ -442,6 +442,9 @@ pub(super) async fn run_client_statement(
     if refused.is_none() && declared_text::is_index(sql) {
         refused = Box::pin(declared_text::changing_function(database, sql, state.current_tx())).await;
     }
+    if refused.is_none() && !converts_on_assignment(state) {
+        refused = crate::core::rql::default_types::refusal(database, sql).map(|message| ("42804", message));
+    }
     if let Some((code, message)) = refused {
         state.statement_error = Some(message.clone());
         state.statement_sqlstate = Some(code.to_string());
