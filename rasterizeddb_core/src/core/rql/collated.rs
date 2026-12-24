@@ -354,7 +354,8 @@ fn one_given(sql: &str) -> Option<String> {
         let other = sql[left..left_end].trim_end();
         return Some(format!("{}{function}({other}) {op} {function}({value}){}", &sql[..left], &sql[end..]));
     }
-    // A whole item, shown as it is where nothing sorts or groups by it.
+    // A whole item, shown as it is where nothing sorts, groups or tells rows
+    // apart by it.
     let bytes = sql.as_bytes();
     let (mut depth, mut i) = (0usize, 0usize);
     while i < start {
@@ -369,7 +370,8 @@ fn one_given(sql: &str) -> Option<String> {
         }
         i += 1;
     }
-    let read_again = || ["ORDER", "GROUP", "UNION", "INTERSECT", "EXCEPT"].iter().any(|word| find_keyword(sql, word, end).is_some());
+    let read_again =
+        || ["DISTINCT", "ORDER", "GROUP", "UNION", "INTERSECT", "EXCEPT"].iter().any(|word| find_keyword(sql, word, 0).is_some());
     ((before.ends_with(',') || after_a_word("SELECT")) && depth == 0 && !read_again()).then(|| format!("{}{value}{}", &sql[..start], &sql[end..]))
 }
 
@@ -508,7 +510,7 @@ mod tests {
         ] {
             assert_eq!(given_in_the_list(sql).as_deref(), Some(written), "{sql}");
         }
-        for sql in ["SELECT 'a' COLLATE \"C\" = 'A'", "SELECT id FROM t WHERE a COLLATE rdb_ci = 'A'", "SELECT upper('a' COLLATE rdb_ci) = 'a'", "SELECT strpos('ab', 'B' COLLATE rdb_ci)", "SELECT a COLLATE rdb_ci FROM t ORDER BY 1", "SELECT 'x COLLATE rdb_ci'"] {
+        for sql in ["SELECT 'a' COLLATE \"C\" = 'A'", "SELECT id FROM t WHERE a COLLATE rdb_ci = 'A'", "SELECT upper('a' COLLATE rdb_ci) = 'a'", "SELECT strpos('ab', 'B' COLLATE rdb_ci)", "SELECT a COLLATE rdb_ci FROM t ORDER BY 1", "SELECT DISTINCT id, a COLLATE rdb_ci FROM t", "SELECT 'a' UNION SELECT 'A' COLLATE rdb_ci", "SELECT 'x COLLATE rdb_ci'"] {
             assert_eq!(given_in_the_list(sql), None, "{sql}");
         }
     }
