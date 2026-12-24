@@ -916,7 +916,8 @@ rasterizeddb_core --location /var/lib/rasterized \
 
 `--restore-replace` renames the existing directory aside rather than deleting
 it. See [docs/s3-backup.md](docs/s3-backup.md) for the design, the full flag
-list, and what it costs in API requests.
+list, and what it costs in API requests. To look for damaged rows in a data
+directory, see [docs/checking-a-data-directory.md](docs/checking-a-data-directory.md).
 
 ### Database branches
 

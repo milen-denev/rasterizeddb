@@ -107,3 +107,6 @@ restore it from a backup.
 `rdb_scrub_repaired_rows_total` and `rdb_scrub_repair_failed_rows_total` count
 both. The cost is a read of the table on the peer, and one here, for each table
 with damage.
+
+For a table made without checksums, and for what to do with damage no peer can
+mend, see [Checking a data directory](checking-a-data-directory.md).
