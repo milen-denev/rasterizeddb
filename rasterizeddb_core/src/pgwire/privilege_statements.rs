@@ -1170,19 +1170,24 @@ async fn check_reading(
             Ok(view) => view,
             Err(e) => return Some(crate::core::rql::privileges::unreadable("view", &e.to_string())),
         };
-        // Another front end's INSERT reads its row back for what that server
-        // tells its client (the last id): what a write reads is asked of a
-        // PostgreSQL client only.
-        let reads_asked = !engines && !asked.contains(&r.name) && !crate::core::statement_clock::front_end();
+        let reads_asked = !engines && !asked.contains(&r.name);
+        // Another front end's INSERT reads back the id its row was given, for
+        // what that server tells its client (the last id): the role's own
+        // row, so a client that passed for one learns nothing by it. Anything
+        // else a write reads is asked of every client.
+        let own_id = match privilege == "INSERT" && crate::core::statement_clock::front_end() {
+            true => drawn_column(database, &r.name),
+            false => None,
+        };
         let refused = if privileges::allows(&rows, me, &r.name, privilege) {
             privilege != "SELECT" && reads_asked && {
                 let after = stmt.get(r.span.end..).unwrap_or("");
                 (privilege == "INSERT" && !may_update_on_conflict(&rows, me, &r.name, after))
                     || (!privileges::allows(&rows, me, &r.name, "SELECT")
-                        && !reads_suffice(database, &rows, tx, me, &r.name, stmt, privilege).await)
+                        && !reads_suffice(database, &rows, tx, me, &r.name, stmt, privilege, own_id.as_deref()).await)
             }
         } else {
-            !columns_suffice(database, &rows, tx, me, &r, privilege, stmt, reads_asked).await
+            !columns_suffice(database, &rows, tx, me, &r, privilege, stmt, reads_asked, own_id.as_deref()).await
         };
         if refused {
             let noun = if view.is_some() { "view" } else { "table" };
@@ -1415,6 +1420,7 @@ async fn columns_suffice(
     privilege: &str,
     stmt: &str,
     reads_asked: bool,
+    own_id: Option<&str>,
 ) -> bool {
     let table = r.name.as_str();
     let granted = privileges::granted_columns(rows, role, table, privilege);
@@ -1442,11 +1448,23 @@ async fn columns_suffice(
             let selectable = privileges::granted_columns(rows, role, table, "SELECT");
             read.iter().all(|c| {
                 selectable.contains(c)
+                    || own_id == Some(c.as_str())
                     || (privilege != "SELECT" && (crate::core::rql::nullable::is_hidden(c) || (!reads_asked && granted.contains(c))))
             })
         }
         None => false,
     }
+}
+
+/// The column of `table` that a sequence numbers, which a MySQL or SQL Server
+/// client is told of after an INSERT (`auto_increment_column`,
+/// `identity_column`).
+fn drawn_column(database: &Database, table: &str) -> Option<String> {
+    let view = database.schema_view(table)?;
+    let drawn = |d: &&crate::core::rql::column_default::ColumnDefault| {
+        !d.is_deleted && d.expression.trim_start().get(..8).is_some_and(|w| w.eq_ignore_ascii_case("nextval("))
+    };
+    view.schema().defaults.iter().find(drawn).map(|d| d.column.clone())
 }
 
 /// Whether `role`, without SELECT on the whole of `table`, may read what
@@ -1461,6 +1479,7 @@ async fn reads_suffice(
     table: &str,
     stmt: &str,
     privilege: &str,
+    own_id: Option<&str>,
 ) -> bool {
     let Some(read) = reads_of(database, tx, table, stmt).await else {
         return false;
@@ -1470,7 +1489,11 @@ async fn reads_suffice(
     }
     let granted = privileges::granted_columns(rows, role, table, "SELECT");
     !(granted.is_empty() && privilege == "SELECT")
-        && read.iter().all(|c| granted.contains(c) || (privilege != "SELECT" && crate::core::rql::nullable::is_hidden(c)))
+        && read.iter().all(|c| {
+            granted.contains(c)
+                || own_id == Some(c.as_str())
+                || (privilege != "SELECT" && crate::core::rql::nullable::is_hidden(c))
+        })
 }
 
 /// The columns `stmt` reads of `table` (`rql::column_reads`), every one of
@@ -1892,7 +1915,7 @@ fn view_owner_refusal<'a>(
             }
             if !superuser
                 && !privileges::allows(rows, owner, &r.name, privilege)
-                && !(privilege == "SELECT" && reads_suffice(database, rows, tx, owner, &r.name, definition, privilege).await)
+                && !(privilege == "SELECT" && reads_suffice(database, rows, tx, owner, &r.name, definition, privilege, None).await)
             {
                 let message = match view.invoker {
                     true => format!("permission denied for table {}", r.name),
@@ -2009,7 +2032,7 @@ pub(crate) async fn definer_refusal_of(
                     continue;
                 }
                 if !privileges::allows(&rows, owner, &r.name, "SELECT")
-                    && !reads_suffice(database, &rows, tx, owner, &r.name, body, "SELECT").await
+                    && !reads_suffice(database, &rows, tx, owner, &r.name, body, "SELECT", None).await
                 {
                     return Some((
                         "42501",

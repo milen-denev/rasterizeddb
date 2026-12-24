@@ -840,3 +840,46 @@ async fn a_sequence_is_its_owners_to_change() {
     refused(&db, &mut s, "DROP SEQUENCE own").await;
     ok(&db, &mut s, "DROP SEQUENCE moved").await;
 }
+
+/// A MySQL or SQL Server client's write returned any column of a table its
+/// role may not read (`OUTPUT`). Only the id its own INSERT was given is told
+/// without the right to read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_write_reads_is_asked_of_every_front_end() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["wo", "co"]).await;
+    ok(&db, &mut s, "CREATE TABLE sec (id SERIAL PRIMARY KEY, a INT, secret TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO sec (a, secret) VALUES (1, 'x'), (2, 'y')").await;
+    ok(&db, &mut s, "GRANT INSERT, UPDATE, DELETE ON sec TO wo").await;
+    ok(&db, &mut s, "GRANT USAGE ON SEQUENCE sec_id_seq TO wo, co").await;
+    ok(&db, &mut s, "GRANT INSERT (a, secret) ON sec TO co").await;
+    crate::core::statement_clock::for_front_end(async {
+        for role in ["wo", "co"] {
+            act_as(&mut s, Some(role));
+            ok(&db, &mut s, "INSERT INTO sec (a) VALUES (3) RETURNING id").await;
+            for sql in [
+                "INSERT INTO sec (a, secret) VALUES (3, 'z') RETURNING secret",
+                "INSERT INTO sec (a) VALUES (3) RETURNING *",
+                "INSERT INTO sec (a) SELECT id FROM sec",
+                "UPDATE sec SET a = a WHERE id > 0 RETURNING id, secret",
+                "UPDATE sec SET a = length(secret)",
+                "UPDATE sec SET a = 1 WHERE secret LIKE 'x%'",
+                "DELETE FROM sec WHERE id = 1 RETURNING secret",
+                "DELETE FROM sec WHERE secret LIKE 'x%'",
+            ] {
+                let e = refused(&db, &mut s, sql).await;
+                assert!(e.contains("permission denied for table sec"), "{role}: {sql}: {e}");
+            }
+        }
+        // `ON DUPLICATE KEY UPDATE` changes a row, which INSERT alone may not.
+        let e = refused(&db, &mut s, "INSERT INTO sec (a) VALUES (3) ON CONFLICT (id) DO UPDATE SET a = 9").await;
+        assert!(e.contains("permission denied"), "{e}");
+        act_as(&mut s, Some("wo"));
+        ok(&db, &mut s, "UPDATE sec SET a = 1").await;
+        ok(&db, &mut s, "INSERT INTO sec (id, a) VALUES (1, 3) ON CONFLICT (id) DO UPDATE SET a = 9 RETURNING id").await;
+    })
+    .await;
+    // A PostgreSQL client is asked for the id too.
+    refused(&db, &mut s, "INSERT INTO sec (a) VALUES (3) RETURNING id").await;
+}
