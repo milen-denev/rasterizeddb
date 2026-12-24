@@ -438,7 +438,11 @@ fn predicate_group(toks: &[Tok], open: usize, close: usize) -> bool {
     const WORDS: &[&str] = &["LIKE", "ILIKE", "IN", "BETWEEN", "IS", "AND", "OR", "NOT", "SIMILAR", "EXISTS"];
     // Through a group that is all its parent holds: an integer IN list is
     // already `((a = b OR a = 5))` here (`expand_expression_in_lists`).
-    if close > open + 2 && matches!(toks[open + 1], Tok::LPar) && toks_open_at(toks, close - 1) == Some(open + 1) {
+    // (Not `((a + 1) = 2)`, whose first group is an operand.)
+    if close > open + 2
+        && matches!((&toks[open + 1], &toks[close - 1]), (Tok::LPar, Tok::RPar))
+        && toks_open_at(toks, close - 1) == Some(open + 1)
+    {
         return predicate_group(toks, open + 1, close - 1);
     }
     let mut depth = 0i32;
@@ -6569,6 +6573,8 @@ fn lift_term(
         // onto the comparison below still leaves an unknown row out.
         let case = format!("CASE WHEN ({body}) THEN true WHEN NOT ({body}) THEN false END");
         format!("{} = true", lift_operand(&case, schema, true)?)
+    } else if let Some(lifted) = condition_beside_truth(body, schema, depth)? {
+        lifted
     } else if plain && !tests_arithmetic_for_null(body) {
         // Let through for a `DISTINCT FROM` the sugar rewrite reads itself.
         return Ok(term.to_string());
@@ -6576,6 +6582,30 @@ fn lift_term(
         lift_comparison(body, schema, depth)?
     };
     Ok(format!("{lead}{nots}{lifted}{tail}"))
+}
+
+/// `((id + 1) IN (2)) = true`, either way round: what the condition computes
+/// is lifted inside it, and `expand_truth_tests` reads it as one. `None` for
+/// any other comparison.
+fn condition_beside_truth(body: &str, schema: &SmallVec<[SchemaField; 20]>, depth: usize) -> Result<Option<String>, String> {
+    let Some((at, end, false)) = comparison_operator(body) else { return Ok(None) };
+    let op = body[at..end].trim();
+    if !matches!(op, "=" | "<>" | "!=") {
+        return Ok(None);
+    }
+    let constant = |t: &str| t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("false");
+    fn inside(t: &str) -> Option<&str> {
+        let grouped = t.starts_with('(') && matching_paren_at(t, 0) == Some(t.len() - 1);
+        grouped.then(|| &t[1..t.len() - 1]).filter(|inner| holds_condition(inner))
+    }
+    let (left, right) = (body[..at].trim(), body[end..].trim());
+    if constant(right) && let Some(inner) = inside(left) {
+        return Ok(Some(format!("({}) {op} {right}", lift_condition(inner, schema, depth + 1)?)));
+    }
+    if constant(left) && let Some(inner) = inside(right) {
+        return Ok(Some(format!("{left} {op} ({})", lift_condition(inner, schema, depth + 1)?)));
+    }
+    Ok(None)
 }
 
 /// Whether `body` compares a date the row computes (`ts::date`, `d + 1`) with
@@ -7360,22 +7390,7 @@ fn lift_comparison(
                     (None, None) => (left.into(), right.into()),
                 },
             };
-        // `((id + 1) IN (2)) = true`: what is computed is lifted inside the
-        // condition, which `expand_truth_tests` reads as one.
-        if matches!(body[at..op_end].trim(), "=" | "<>" | "!=") {
-            let constant = |t: &str| t.trim().eq_ignore_ascii_case("true") || t.trim().eq_ignore_ascii_case("false");
-            let inside = |t: &str| -> Option<String> {
-                let t = t.trim();
-                let grouped = t.starts_with('(') && matching_paren_at(t, 0) == Some(t.len() - 1);
-                grouped.then(|| t[1..t.len() - 1].to_string()).filter(|inner| holds_condition(inner) && evaluated(inner, schema))
-            };
-            if constant(&right) && let Some(inner) = inside(&left) {
-                return Ok(format!("({}) {}{right}", lift_condition(&inner, schema, depth + 1)?, &body[at..op_end]));
-            }
-            if constant(&left) && let Some(inner) = inside(&right) {
-                return Ok(format!("{left}{} ({})", &body[at..op_end], lift_condition(&inner, schema, depth + 1)?));
-            }
-        }
+
         // `d < (doc->>'k')::date`: the side that names no `date` column is
         // lifted for the one that does.
         let dated = date_arithmetic(body, schema);
@@ -12660,6 +12675,16 @@ mod lifted_operand_tests {
         assert_eq!(out, format!("(({m} = 0 OR {m} = 2)) = true"));
         let out = lift_evaluated_operands("false <> (age % 3 = 2)", &schema()).unwrap();
         assert_eq!(out, format!("false <> ({m} = 2)"));
+        // Arithmetic is lifted for its list alone.
+        let test = "age + 1 IN (7)";
+        let listed = lifted(&format!("CASE WHEN ({test}) THEN true WHEN NOT ({test}) THEN false END"));
+        let out = lift_evaluated_operands("(age + 1 IN (7)) = false", &schema()).unwrap();
+        assert_eq!(out, format!("({listed} = true) = false"));
+        // A group whose first operand is one of its own is a condition.
+        let out = expand_truth_tests("true = ((age + 1) = 2)", &schema(), true).unwrap();
+        assert_eq!(out, "( ( age + 1 ) = 2 )");
+        let out = expand_truth_tests("((age + 1) = 2) = false", &schema(), true).unwrap();
+        assert_eq!(out, "( NOT ( ( age + 1 ) = 2 ) )");
         let out = lift_evaluated_operands("age % 3 NOT BETWEEN 1 AND 2", &schema()).unwrap();
         assert_eq!(out, format!("({m} < 1 OR {m} > 2)"));
         let out = lift_evaluated_operands("age % 3 IS NOT NULL", &schema()).unwrap();
