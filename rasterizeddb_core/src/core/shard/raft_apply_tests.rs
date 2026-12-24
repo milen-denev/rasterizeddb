@@ -1,0 +1,72 @@
+//! What an entry of another leader does to the transactions prepared here
+//! while this node led. No group runs: the machine is handed the entries, as
+//! a follower's is. Over three real members:
+//! `tools/certified/cluster_test.py --only leader-prepared`.
+
+use super::*;
+use crate::core::mvcc::TxOutcome;
+
+const DATABASE: &str = "postgres";
+
+/// `(id, n)` of `t` as an entry carries it.
+fn row(db: &Arc<Database>, id: i32, n: i32) -> Image {
+    let relation = db.relation("t").unwrap();
+    let cell = |name: &str| if name == "id" { id } else { n };
+    let fields = relation.schema().fields.iter().filter(|f| ["id", "n"].contains(&f.name.as_str()));
+    fields.map(|f| (f.write_order as u32, f.db_type.to_byte(), cell(&f.name).to_le_bytes().to_vec())).collect()
+}
+
+/// Node 2's transaction `origin_tx`, as this node's log has it.
+fn entry(origin_tx: u64, op: Op) -> Vec<u8> {
+    capture::encode(&Command { origin_node: 2, origin_tx, database: DATABASE.to_string(), ops: vec![op], cert: None, clock: 0 })
+}
+
+async fn value(db: &Arc<Database>, id: i32) -> Option<i32> {
+    let out = exec(db, &format!("SELECT n FROM t WHERE id = {id}"), None).await.unwrap();
+    let rows = crate::core::row::row::vec_into_rows(&out[1..]).unwrap();
+    rows.first().map(|r| i32::from_le_bytes(r.columns[0].data.into_slice().try_into().unwrap()))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transaction_prepared_here_gives_way_to_another_leaders_entry() {
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+    let guard = catalog.connect(DATABASE).unwrap();
+    let db = guard.database().clone();
+    exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)", None).await.unwrap();
+    exec(&db, "INSERT INTO t (id, n) VALUES (1, 0), (2, 0), (4, 0)", None).await.unwrap();
+    let mut machine = ShardMachine::new(catalog.clone(), 1, 0).unwrap();
+
+    let prepare = async |gid: &str, sql: &str| {
+        let tx = db.transactions.begin();
+        exec(&db, sql, Some(tx)).await.unwrap();
+        db.prepare_transaction(tx, gid, || Ok(())).unwrap();
+        tx
+    };
+    // A row it wrote, a row it only locked, a key it is writing; and one no
+    // entry meets.
+    let wrote = prepare("wrote", "UPDATE t SET n = 10 WHERE id = 1").await;
+    let locked = prepare("locked", "SELECT id FROM t WHERE id = 2 FOR UPDATE").await;
+    assert!(db.row_locks.txn_holds_rows(locked));
+    let key = prepare("key", "INSERT INTO t (id, n) VALUES (3, 10)").await;
+    let apart = prepare("apart", "UPDATE t SET n = 10 WHERE id = 4").await;
+
+    let table = || "t".to_string();
+    machine.apply(1, &entry(900, Op::Update { table: table(), old: row(&db, 1, 0), new: row(&db, 1, 20) })).unwrap();
+    machine.apply(2, &entry(901, Op::Update { table: table(), old: row(&db, 2, 0), new: row(&db, 2, 20) })).unwrap();
+    machine.apply(3, &entry(902, Op::Insert { table: table(), row: row(&db, 3, 20) })).unwrap();
+    for (tx, gid) in [(wrote, "wrote"), (locked, "locked"), (key, "key")] {
+        assert_eq!(db.transactions.outcome(tx), TxOutcome::Aborted, "{gid}");
+        assert!(!db.row_locks.txn_holds_rows(tx) && !db.row_locks.owner_holds_tables(tx), "{gid}");
+        let e = db.finish_prepared(gid, true, None, || {}).unwrap_err();
+        assert!(e.starts_with("40001"), "{gid}: {e}");
+        db.finish_prepared(gid, false, None, || {}).unwrap();
+    }
+    assert_eq!(db.transactions.outcome(apart), TxOutcome::InProgress, "nothing met it");
+    db.finish_prepared("apart", true, None, || {}).unwrap();
+    for (id, n) in [(1, 20), (2, 20), (3, 20), (4, 10)] {
+        assert_eq!(value(&db, id).await, Some(n), "row {id}");
+    }
+}

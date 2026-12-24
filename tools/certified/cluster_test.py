@@ -40,6 +40,9 @@ Leader mode (a shard's Raft group, only the leader serving):
   leader-names   what the leader made last (a partitioned table, a view, a
                  trigger) is known to the member that takes over from its
                  first write.
+  leader-prepared  transactions prepared on a leader that is then replaced:
+                 one whose rows the next leader writes gives way and does not
+                 halt the old leader; one apart commits when it leads again.
   witness-failover  primary + standby + witness: the preferred primary
                  leads and alone is ready (/readyz), the witness takes no
                  session; the primary dies, the standby takes over; the
@@ -817,6 +820,61 @@ def leader_names(c):
                 f"node {n.nid}: {table} has {n.sql(f'SELECT count(*) FROM {table};', check=False)!r}"
 
 
+def leader_prepared(c):
+    """Transactions are prepared on the leader, which then stands still while
+    another is elected and writes the rows they wrote or locked. Back, the
+    old leader applies those writes: the prepared ones in their way are
+    rolled back, where they halted it for good (a restart met the same entry
+    again), and the one apart can still be committed there."""
+    old = c.leader()
+    old.sql("CREATE TABLE lp (id INT PRIMARY KEY, n INT NOT NULL);")
+    old.sql("INSERT INTO lp VALUES (1, 0), (2, 0), (4, 0);")
+    for gid, work in (("wrote", "UPDATE lp SET n = 10 WHERE id = 1"), ("locked", "SELECT n FROM lp WHERE id = 2 FOR UPDATE"),
+                      ("key", "INSERT INTO lp VALUES (3, 10)"), ("apart", "UPDATE lp SET n = 10 WHERE id = 4")):
+        old.sql(f"BEGIN; {work}; PREPARE TRANSACTION '{gid}';")
+
+    def replace(node):
+        """Another member leads while `node` stands still; that member."""
+        os.killpg(node.proc.pid, signal.SIGSTOP)
+        try:
+            found = []
+
+            def led():
+                for n in c.nodes:
+                    if n is not node and not n.sql("CREATE TABLE IF NOT EXISTS __probe (id INT PRIMARY KEY);", check=False).startswith("ERROR"):
+                        found.append(n)
+                        return True
+                return False
+
+            assert wait_for(led, 60), f"no new leader while node {node.nid} stood still"
+            return found[0]
+        finally:
+            if node is not old:
+                os.killpg(node.proc.pid, signal.SIGCONT)
+
+    try:
+        new = replace(old)
+        new.sql("UPDATE lp SET n = 20 WHERE id = 1; UPDATE lp SET n = 20 WHERE id = 2; INSERT INTO lp VALUES (3, 20);")
+    finally:
+        os.killpg(old.proc.pid, signal.SIGCONT)
+    want = "1|20\n2|20\n3|20\n4|0\n"
+    query = "SELECT id, n FROM lp ORDER BY id;"
+    assert wait_for(lambda: old.sql(query, check=False) == want, 60), f"the old leader: {old.sql(query, check=False)!r}"
+    # It leads again, sooner or later, and answers for what it prepared.
+    lead = new
+    for _ in range(20):
+        if lead is old:
+            break
+        lead = replace(lead)
+    assert lead is old, "the old leader was not elected again"
+    for gid in ("wrote", "locked", "key"):
+        said = old.sql(f"COMMIT PREPARED '{gid}';", check=False)
+        assert "was rolled back" in said, f"{gid}: {said!r}"
+        old.sql(f"ROLLBACK PREPARED '{gid}';")
+    old.sql("COMMIT PREPARED 'apart';")
+    assert c.same(query) == want.replace("4|0", "4|10")
+
+
 def witness_failover(c):
     """Primary + standby + witness (leader mode): node 1 preferred, node 3
     a witness. The primary leads and alone reports ready; the witness takes
@@ -906,7 +964,7 @@ def snapshot_catch_up(c):
             f"node {n.nid} after a full restart: {n.sql('SELECT count(*), sum(n) FROM sc;', check=False)!r} vs {want!r}"
 
 
-LEADER_SCENARIOS = {"leader-replicates", "leader-columnar", "leader-failover", "leader-names", "witness-failover", "leader-snapshot"}
+LEADER_SCENARIOS = {"leader-replicates", "leader-columnar", "leader-failover", "leader-names", "leader-prepared", "witness-failover", "leader-snapshot"}
 CLUSTER_OPTIONS = {
     "witness-failover": {"witnesses": (3,), "preferred": 1},
     "leader-snapshot": {"extra": ("--raft-log-keep", "50")},
@@ -918,6 +976,7 @@ SCENARIOS = [("converge", converge), ("overlap", overlap), ("no-lost-update", no
              ("crash-under-load", crash_under_load), ("planned-stop", planned_stop),
              ("leader-replicates", leader_replicates), ("leader-columnar", leader_columnar),
              ("leader-failover", leader_failover), ("leader-names", leader_names),
+             ("leader-prepared", leader_prepared),
              ("witness-failover", witness_failover),
              ("leader-snapshot", snapshot_catch_up), ("certified-snapshot", snapshot_catch_up)]
 

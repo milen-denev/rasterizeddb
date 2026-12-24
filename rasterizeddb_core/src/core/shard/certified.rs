@@ -201,6 +201,15 @@ pub fn is_doomed(db: u64, tx: TxId) -> bool {
     !DOOMED.is_empty() && DOOMED.contains(&(db, tx))
 }
 
+/// In the error of [`propose_commit`] when the group refused the entry: the
+/// transaction can never commit, nor can an earlier entry of the same writes.
+const REFUSED_BY: &str = "(replication entry";
+
+/// Whether `error` is a commit's refusal by the group.
+pub fn is_refusal(error: &str) -> bool {
+    error.contains(REFUSED_BY)
+}
+
 pub fn doom_error() -> std::io::Error {
     std::io::Error::other(
         "40001: could not serialize access: a transaction committed on another node wrote the same rows; retry",
@@ -403,7 +412,7 @@ pub fn propose_commit(
             FAILED.fetch_add(1, Ordering::Relaxed);
             Err(std::io::Error::other(format!(
                 "40001: could not serialize access: a concurrent transaction committed on another node \
-                 (replication entry {with}) wrote the same rows; retry"
+                 {REFUSED_BY} {with}) wrote the same rows; retry"
             )))
         }
         (Ok(index), None) => {

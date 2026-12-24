@@ -587,6 +587,9 @@ impl Runner {
             if let Err(e) = self.drive().await {
                 log::error!("raft group {} halted: {e}", self.node.id());
                 self.halted = Some(e.clone());
+                // Before the answers: who gets one must not find this node
+                // still leading (`Database::finish_prepared`).
+                self.publish_view();
                 for (_, w) in std::mem::take(&mut self.waiting) {
                     let _ = w.answer.send(Err(GroupError::Halted(e.clone())));
                 }

@@ -82,6 +82,10 @@ impl Finishing {
     }
 }
 
+fn finishing_key(file: &Path, gid: &str) -> String {
+    format!("{}\0{gid}", file.display())
+}
+
 impl Drop for Finishing {
     fn drop(&mut self) {
         FINISHING.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| *k != self.0);
@@ -99,13 +103,53 @@ type Ids = std::sync::Mutex<Option<HashSet<(u64, TxId)>>>;
 static COMMITTED: Ids = std::sync::Mutex::new(None);
 
 /// Those proposed to the Raft group with no answer that says whether it has
-/// them. Proposed again while the first may still be applied, the changes
-/// would be made twice.
+/// them. Until that is known ([`raft_settled`]) such a one is neither
+/// proposed again, which could make its changes twice, nor rolled back,
+/// which the group could still contradict.
 #[cfg(feature = "sharding_raft")]
 static UNKNOWN: Ids = std::sync::Mutex::new(None);
 
 fn in_set<R>(set: &Ids, f: impl FnOnce(&mut HashSet<(u64, TxId)>) -> R) -> R {
     f(set.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new))
+}
+
+/// Whether every entry an earlier leader of this node's Raft group proposed,
+/// this node included, has been applied here or never will be: this node
+/// leads, and has applied what was committed before it did.
+#[cfg(feature = "sharding_raft")]
+fn raft_settled() -> bool {
+    crate::core::shard::raft_apply::group().is_none_or(|(g, _)| g.reads().serves() && g.reads().caught_up())
+}
+
+/// What stands in the way of an outcome in a Raft group
+/// ([`Database::proposal_settled`]).
+#[cfg(feature = "sharding_raft")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    Nothing,
+    /// An attempt before this one was proposed, and its answer was lost.
+    Lost,
+    /// The log of the group is not applied here yet.
+    Log,
+}
+
+/// `commit`: the outcome asked for; `lost`: the transaction is in
+/// [`UNKNOWN`]; `earlier_run`: it was prepared before this start.
+#[cfg(feature = "sharding_raft")]
+fn what_to_wait_for(certified: bool, settled: bool, commit: bool, lost: bool, earlier_run: bool) -> Wait {
+    match (certified, settled) {
+        // The group refuses a second entry of the same writes, which overlaps
+        // the first and has seen no more than it: a second COMMIT PREPARED
+        // is what tells how the first one ended.
+        (true, _) if lost && !commit => Wait::Lost,
+        (true, _) | (false, true) => Wait::Nothing,
+        (false, false) if lost => Wait::Lost,
+        // A commit waits for the log in any case: an entry still to be
+        // applied may write the same rows, and the transaction then gives
+        // way to it ([`Database::prepared_gives_way`]).
+        (false, false) if commit || earlier_run => Wait::Log,
+        (false, false) => Wait::Nothing,
+    }
 }
 
 /// A prepared transaction, as its line has it.
@@ -386,28 +430,35 @@ impl Database {
         Ok(())
     }
 
-    /// Before a COMMIT PREPARED in a Raft group: `t`'s changes where the
-    /// commit takes them from (an attempt before this one took them), or why
-    /// it must not be proposed now. Committed without them, its rows would
-    /// be on this member alone.
+    /// Before an outcome of the running `tx` in a Raft group: `Err` while an
+    /// entry of it, proposed by an attempt before this one or before a
+    /// restart, may still be applied. The caller asks [`COMMITTED`] again
+    /// after an `Ok`: that entry may just have been.
     #[cfg(feature = "sharding_raft")]
-    fn changes_ready(&self, gid: &str, t: &Prepared) -> Result<(), String> {
-        use crate::core::shard::{capture, certified, raft_apply};
+    fn proposal_settled(&self, gid: &str, tx: TxId, commit: bool) -> Result<(), String> {
+        use crate::core::shard::{capture, certified};
         if !capture::active() {
             return Ok(());
         }
-        // A certified group refuses a second entry of the same writes, which
-        // overlaps the first and has seen no more than it.
-        if !certified::enabled() {
-            if in_set(&UNKNOWN, |u| u.contains(&(self.id, t.tx))) {
-                return Err(unknown(gid, "it was proposed before"));
+        let lost = in_set(&UNKNOWN, |u| u.contains(&(self.id, tx)));
+        match what_to_wait_for(certified::enabled(), raft_settled(), commit, lost, tx < self.transactions.opened_at()) {
+            Wait::Nothing => Ok(()),
+            Wait::Lost => Err(unknown(gid, "it was proposed before")),
+            Wait::Log => {
+                Err("57P03: this shard replica does not lead its Raft group, or still applies its log; retry".to_string())
             }
-            // An entry this node proposed before it restarted is applied by
-            // the time it leads and has caught up, or never will be.
-            let settled = || raft_apply::group().is_none_or(|(g, _)| g.reads().serves() && g.reads().caught_up());
-            if t.tx < self.transactions.opened_at() && !settled() {
-                return Err("57P03: this shard replica does not lead its Raft group, or still applies its log; retry".to_string());
-            }
+        }
+    }
+
+    /// Before a COMMIT PREPARED in a Raft group: `t`'s changes where the
+    /// commit takes them from (an attempt before this one took them), or why
+    /// there are none. Committed without them, its rows would be on this
+    /// member alone.
+    #[cfg(feature = "sharding_raft")]
+    fn changes_ready(&self, gid: &str, t: &Prepared) -> Result<(), String> {
+        use crate::core::shard::capture;
+        if !capture::active() {
+            return Ok(());
         }
         if capture::holds_any(self.id, &self.members_of(t.tx)) {
             return Ok(());
@@ -434,6 +485,31 @@ impl Database {
             return;
         }
         in_set(&COMMITTED, |c| c.insert((self.id, tx)));
+        self.abort_transaction(tx);
+        self.release_prepared(tx);
+    }
+
+    /// An entry the Raft group has committed met `blocker`, a transaction of
+    /// this node's. If that is one prepared here, it is rolled back and its
+    /// locks go: it was prepared while this node led, the entry is of a
+    /// leader since, and the row it wrote or locked has been written
+    /// elsewhere. Kept, it would halt this member, which no session could
+    /// repair. Its COMMIT PREPARED answers 40001. One that is being ended
+    /// this moment is left to that: its own entry may have been committed.
+    #[cfg(feature = "sharding_raft")]
+    pub(crate) fn prepared_gives_way(&self, blocker: TxId) {
+        let tx = self.transactions.top_level(blocker);
+        let Some(gid) = self.prepared().ok().and_then(|all| all.into_iter().find(|(_, t)| *t == tx)).map(|(gid, _)| gid) else {
+            return;
+        };
+        let Some(_claim) = self.prepared_path().ok().and_then(|path| Finishing::claim(finishing_key(&path, &gid))) else { return };
+        if self.transactions.outcome(tx) != TxOutcome::InProgress {
+            return;
+        }
+        log::warn!(
+            "prepared transaction \"{gid}\" is rolled back: the Raft group committed a write to a row it wrote or locked, under \
+             another leader; ROLLBACK PREPARED ends it"
+        );
         self.abort_transaction(tx);
         self.release_prepared(tx);
     }
@@ -466,7 +542,7 @@ impl Database {
         ended: impl FnOnce(),
     ) -> Result<TxId, String> {
         let missing = || format!("42704: prepared transaction with identifier \"{gid}\" does not exist");
-        let _claim = Finishing::claim(format!("{}\0{gid}", self.prepared_path()?.display()))
+        let _claim = Finishing::claim(finishing_key(&self.prepared_path()?, gid))
             .ok_or_else(|| format!("55000: prepared transaction \"{gid}\" is being finished by another session"))?;
         let t = {
             let _file = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -487,8 +563,11 @@ impl Database {
             }
         }
         #[cfg(feature = "sharding_raft")]
-        if commit && running() && !committed() {
-            self.changes_ready(gid, &t)?;
+        if running() && !committed() {
+            self.proposal_settled(gid, tx, commit)?;
+            if commit && !committed() {
+                self.changes_ready(gid, &t)?;
+            }
         }
         if commit && !committed() {
             let gone = || {
@@ -501,13 +580,24 @@ impl Database {
                 return Err(gone());
             }
             crate::core::shard::clock::note_decided(self.id, tx, at);
-            let family = self.commit_written_transaction(tx).map_err(|e| self.not_committed(gid, tx, e))?;
-            // One aborted since the check above stays aborted.
-            if self.transactions.outcome(tx) != TxOutcome::Committed {
-                return Err(gone());
+            match self.commit_written_transaction(tx) {
+                Ok(family) => {
+                    // One aborted since the check above stays aborted.
+                    if self.transactions.outcome(tx) != TxOutcome::Committed {
+                        return Err(gone());
+                    }
+                    in_set(&COMMITTED, |c| c.insert((self.id, tx)));
+                    drop(family);
+                }
+                Err(e) => {
+                    let said = self.not_committed(gid, tx, e);
+                    // Unless the entry of an attempt before this one was
+                    // applied meanwhile ([`Self::prepared_went_through`]).
+                    if !committed() {
+                        return Err(said);
+                    }
+                }
             }
-            in_set(&COMMITTED, |c| c.insert((self.id, tx)));
-            drop(family);
             if tx < self.transactions.opened_at() {
                 self.note_unsent(gid);
             }
@@ -548,9 +638,19 @@ impl Database {
     fn not_committed(&self, gid: &str, tx: TxId, e: std::io::Error) -> String {
         let said = e.to_string();
         #[cfg(feature = "sharding_raft")]
-        if said.contains(crate::core::shard::raft_apply::OUTCOME_UNKNOWN) {
-            in_set(&UNKNOWN, |u| u.insert((self.id, tx)));
-            return unknown(gid, &said);
+        {
+            use crate::core::shard::{certified, raft_apply};
+            if said.contains(raft_apply::OUTCOME_UNKNOWN) || (certified::enabled() && said.starts_with("08007")) {
+                in_set(&UNKNOWN, |u| u.insert((self.id, tx)));
+                return unknown(gid, &said);
+            }
+            if certified::is_refusal(&said) {
+                in_set(&UNKNOWN, |u| u.remove(&(self.id, tx)));
+                return format!(
+                    "40001: prepared transaction \"{gid}\" cannot be committed: a transaction committed on another node wrote \
+                     the same rows; ROLLBACK PREPARED ends it"
+                );
+            }
         }
         let _ = (gid, tx);
         said
@@ -575,10 +675,12 @@ impl Database {
 
 #[cfg(feature = "sharding_raft")]
 fn unknown(gid: &str, why: &str) -> String {
-    format!(
-        "08007: whether the Raft group has prepared transaction \"{gid}\" is not known ({why}); once the group has applied it, \
-         COMMIT PREPARED answers. If the group never does, it can be committed again after a restart of this server"
-    )
+    let then = if crate::core::shard::certified::enabled() {
+        "run COMMIT PREPARED again: the group does not take the same writes twice"
+    } else {
+        "COMMIT PREPARED and ROLLBACK PREPARED answer once this server leads the group again and has applied its log"
+    };
+    format!("08007: whether the Raft group has committed prepared transaction \"{gid}\" is not known ({why}); {then}")
 }
 
 #[cfg(test)]
