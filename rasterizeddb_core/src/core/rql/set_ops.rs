@@ -1056,6 +1056,73 @@ pub fn refuse_mismatched_columns(parts: &UnionParts, database: &Arc<Database>) -
     Ok(())
 }
 
+/// Whether the declared types of the branches have a `json` or an array in a
+/// column that another type of the kind stands in too: what
+/// [`refuse_unlike_kinds`] judges.
+fn holds_unlike_kinds(t: &DbType) -> bool {
+    matches!(t, DbType::JSONTEXT | DbType::JSON | DbType::JSONB | DbType::ARRAYOF(_))
+}
+
+/// The branches with a column of no known type (`None` in `declared`) in the
+/// place of another branch's `json`, `jsonb` or array.
+pub(crate) fn branches_beside_a_kind(declared: &[Vec<Option<DbType>>]) -> Vec<usize> {
+    let width = declared.iter().map(Vec::len).max().unwrap_or(0);
+    let judged: Vec<usize> = (0..width)
+        .filter(|&at| declared.iter().any(|d| d.get(at).is_some_and(|t| t.as_ref().is_some_and(holds_unlike_kinds))))
+        .collect();
+    if judged.is_empty() {
+        return Vec::new();
+    }
+    (0..declared.len()).filter(|&b| judged.iter().any(|&at| declared[b].get(at).is_none_or(Option::is_none))).collect()
+}
+
+/// Refuses a `json` beside a `jsonb`, and arrays whose elements are of two
+/// families: PostgreSQL's 42846, `UNION could not convert type jsonb to
+/// json`. Their cells are one kind of bytes to [`Combined::same_families`],
+/// and a `jsonb` came out as its stored bytes under `json`.
+pub(crate) fn refuse_unlike_kinds(parts: &UnionParts, declared: &[Vec<Option<DbType>>]) -> Result<(), String> {
+    // (A `NULL::json` declares nothing.)
+    let written = |b: &String| crate::core::sql_scan::contains_ignore_ascii_case(b, b"json") || b.contains("[]");
+    if !declared.iter().flatten().flatten().any(holds_unlike_kinds) && !parts.branches.iter().any(written) {
+        return Ok(());
+    }
+    let ops: Vec<crate::core::rql::join::SetKind> = parts.ops.iter().map(|op| op.kind).collect();
+    let sides: Vec<Vec<Side>> = parts.branches.iter().zip(declared).map(|(b, t)| branch_sides(b, t)).collect();
+    // What each is read as here: a json, a jsonb, or an array of a family.
+    let kind = |t: &DbType| match t {
+        DbType::JSONTEXT => Some((0, 0)),
+        DbType::JSON | DbType::JSONB => Some((1, 0)),
+        DbType::ARRAYOF(code) => match DbType::from_byte(*code) {
+            DbType::JSONTEXT => Some((2, 100)),
+            // A date and a timestamp are one family.
+            element => Some((2, type_family(&element, false)?)).map(|(k, f)| (k, if f == 5 { 4 } else { f })),
+        },
+        _ => None,
+    };
+    for at in 0..sides.iter().map(Vec::len).max().unwrap_or(0) {
+        let mut held: Option<((u8, u8), &DbType)> = None;
+        for (branch, own) in sides.iter().enumerate() {
+            let Some(Side::Of(t)) = own.get(at) else { continue };
+            let Some(kind) = kind(t) else { continue };
+            match held {
+                None => held = Some((kind, t)),
+                Some((first, _)) if first == kind => {}
+                // (A document beside an array is of two families.)
+                Some((first, _)) if (first.0 == 2) != (kind.0 == 2) => {}
+                Some((_, first)) => {
+                    return Err(format!(
+                        "{} could not convert type {} to {}",
+                        operator_name(&ops, branch),
+                        type_display(t),
+                        type_display(first)
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A type's name as PostgreSQL writes it in "types … cannot be matched".
 pub(crate) fn type_display(t: &DbType) -> String {
     crate::core::rql::catalog_model::format_type(i64::from(t.pg_oid()), None).unwrap_or_else(|| format!("{t}"))

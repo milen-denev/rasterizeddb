@@ -213,3 +213,81 @@ async fn only_the_owner_numbers_a_table() {
     ok(&db, &mut s, "ALTER TABLE ow ADD s serial").await;
     ok(&db, &mut s, "ALTER TABLE ow ADD CONSTRAINT ow_k UNIQUE USING INDEX ow_i").await;
 }
+
+/// A `json` and a `jsonb` have no type in common, and arrays only where their
+/// elements do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_json_and_a_jsonb_are_no_one_column() {
+    let rows = &[
+        "CREATE TABLE jj (a json, b jsonb, t text){u}",
+        r#"INSERT INTO jj VALUES ('{"a":1}', '{"a":2}', 'x')"#,
+        "CREATE TABLE arrs (i int[], n numeric[], t text[]){u}",
+        "INSERT INTO arrs VALUES ('{1}', '{2.5}', '{x}')",
+    ];
+    let to_json = "!42846 UNION could not convert type jsonb to json";
+    let to_jsonb = "!42846 UNION could not convert type json to jsonb";
+    answers(rows, &[
+        ("SELECT NULL::json UNION ALL SELECT NULL::jsonb", to_json),
+        ("SELECT '1'::json UNION ALL SELECT NULL::jsonb", to_json),
+        ("SELECT NULL::json UNION ALL SELECT '1'::json", "NULL / 1"),
+        ("SELECT a FROM jj UNION ALL SELECT b FROM jj", to_json),
+        ("SELECT b FROM jj UNION ALL SELECT a FROM jj", to_jsonb),
+        ("SELECT a FROM jj UNION ALL SELECT NULL::jsonb", to_json),
+        ("SELECT b FROM jj UNION ALL SELECT NULL::json", to_jsonb),
+        ("SELECT '{}'::json UNION ALL SELECT '{}'::jsonb", to_json),
+        ("SELECT b FROM jj UNION ALL SELECT '3'::json", to_jsonb),
+        ("SELECT json_agg(a) FROM jj UNION ALL SELECT jsonb_agg(b) FROM jj", to_json),
+        ("SELECT a FROM jj UNION ALL SELECT (SELECT b FROM jj)", to_json),
+        ("SELECT a FROM jj UNION ALL SELECT '3'", "{\"a\":1} / 3"),
+        ("SELECT a FROM jj UNION ALL SELECT to_json(1)", "{\"a\":1} / 1"),
+        ("SELECT b FROM jj UNION ALL SELECT b->'a' FROM jj", "{\"a\": 2} / 2"),
+        ("SELECT b FROM jj UNION ALL SELECT NULL::jsonb", "{\"a\": 2} / NULL"),
+        ("SELECT i FROM arrs UNION ALL SELECT t FROM arrs", "!42846 UNION could not convert type text[] to integer[]"),
+        ("SELECT i FROM arrs UNION ALL SELECT NULL::text[]", "!42846 UNION could not convert type text[] to integer[]"),
+        ("SELECT t FROM arrs UNION ALL SELECT '{y}'::varchar[]", "{x} / {y}"),
+    ])
+    .await;
+}
+
+/// A function's rows have the names it gives them, never those of its query.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_names_of_a_function_s_query_are_its_own() {
+    let functions = &[
+        "CREATE TABLE i5t (id int, v text){u}",
+        "INSERT INTO i5t VALUES (1, 'a'), (2, 'b')",
+        "CREATE TABLE one (w text){u}",
+        "INSERT INTO one VALUES ('p'), ('q')",
+        "CREATE FUNCTION sqs(int) RETURNS SETOF text LANGUAGE sql AS $$ SELECT v FROM i5t WHERE id = $1 $$",
+        "CREATE FUNCTION sqt(a int) RETURNS TABLE (x text, y int) LANGUAGE sql AS $$ SELECT v, id FROM i5t WHERE id >= a ORDER BY id DESC $$",
+        "CREATE FUNCTION sc(int) RETURNS SETOF text LANGUAGE sql AS $$ SELECT v::text FROM i5t WHERE id = $1 $$",
+        "CREATE FUNCTION sst() RETURNS SETOF text LANGUAGE sql AS $$ SELECT * FROM one ORDER BY w $$",
+        "CREATE FUNCTION sv() RETURNS SETOF int LANGUAGE sql AS $$ VALUES (1), (2) $$",
+        "CREATE FUNCTION su() RETURNS SETOF text LANGUAGE sql AS $$ SELECT w FROM one UNION ALL SELECT v FROM i5t $$",
+        "CREATE FUNCTION sq1(int) RETURNS text LANGUAGE sql AS $$ SELECT v FROM i5t WHERE id = $1 $$",
+    ];
+    let no_v = "!42703 column \"v\" does not exist";
+    answers(functions, &[
+        ("SELECT v FROM sqs(1)", no_v),
+        ("SELECT sqs FROM sqs(1)", "a"),
+        ("SELECT count(v) FROM sqs(1)", no_v),
+        ("SELECT * FROM sqs(1) WHERE v = 'a'", no_v),
+        ("SELECT * FROM sqs(1) WHERE sqs = 'a'", "a"),
+        ("SELECT v FROM sqt(1)", no_v),
+        ("SELECT x, y FROM sqt(1) ORDER BY y", "a|1 / b|2"),
+        ("SELECT v FROM sq1(1)", no_v),
+        ("SELECT v FROM sc(1)", no_v),
+        ("SELECT sc FROM sc(1)", "a"),
+        ("SELECT w FROM sst()", "!42703 column \"w\" does not exist"),
+        ("SELECT sst FROM sst() ORDER BY 1", "p / q"),
+        ("SELECT column1 FROM sv()", "!42703 column \"column1\" does not exist"),
+        ("SELECT sv FROM sv() ORDER BY 1", "1 / 2"),
+        ("SELECT w FROM su()", "!42703 column \"w\" does not exist"),
+        ("SELECT su FROM su() ORDER BY 1", "a / b / p / q"),
+        // `v` is the table's, the function has none.
+        ("SELECT t.id, v FROM i5t t, sqs(t.id) ORDER BY 1", "1|a / 2|b"),
+        ("SELECT t.id, x, y FROM i5t t, sqt(t.id) ORDER BY 1, 3", "1|a|1 / 1|b|2 / 2|b|2"),
+        ("SELECT t.id, f.x, f.y FROM i5t t, sqt(t.id) f ORDER BY 1, 3", "1|a|1 / 1|b|2 / 2|b|2"),
+        ("SELECT t.id, f.* FROM i5t t, sqt(t.id) f ORDER BY 1, 3", "1|a|1 / 1|b|2 / 2|b|2"),
+    ])
+    .await;
+}

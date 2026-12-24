@@ -2185,7 +2185,8 @@ fn call_text_of(
     let body = substitute(&body, routine, args)?;
     if in_from {
         let body = under_declared_names(routine, body, args)?;
-        let body = from.value.as_ref().and_then(|name| value_named(&body, name)).unwrap_or(body);
+        let body = from.value.as_ref().and_then(|name| value_named(&body, name, from.own.as_deref())).unwrap_or(body);
+        let body = from.row.as_ref().and_then(|names| super::body_names::in_place(&body, names)).unwrap_or(body);
         // Aliased by the statement (`f(1) AS x`), or by its own name.
         return Ok(if alias.is_empty() {
             format!("({body})")
@@ -2222,13 +2223,18 @@ fn call_text_of(
 }
 
 /// `body`, the query of a call in a `FROM` list, with its columns under the
-/// names `RETURNS TABLE (…)` gives them. Not where an argument reads a row
-/// beside the call: the query then keeps its own names, one level from it.
+/// names `RETURNS TABLE (…)` gives them. Where an argument reads a row beside
+/// the call the query stays one level from it, its items renamed where they
+/// stand.
 fn under_declared_names(routine: &Routine, body: String, args: &[String]) -> Result<String, Refusal> {
     let Some(columns) = routine.table_columns()? else { return Ok(body) };
     let selects = ["SELECT", "VALUES"].iter().any(|word| crate::core::sql_scan::starts_with_keyword(&body, word));
-    if !selects || !args.iter().all(|a| is_constant(a)) {
+    if !selects {
         return Ok(body);
+    }
+    if !args.iter().all(|a| is_constant(a)) {
+        let names: Vec<String> = columns.iter().map(|(name, _)| name.clone()).collect();
+        return Ok(super::body_names::in_place(&body, &names).unwrap_or(body));
     }
     let own = call_scope::output_columns(&body, &|_: &str| None);
     if own.is_some_and(|own| own.iter().eq(columns.iter().map(|(name, _)| name))) {
@@ -2244,18 +2250,21 @@ fn under_declared_names(routine: &Routine, body: String, args: &[String]) -> Res
 /// `body`, the query of a function that returns single values, with its column
 /// called `name`: the function's alias, or its own name. Under the query's own
 /// name, `SELECT g FROM f(1) g` was a row and not the value. `None` where it
-/// is called so already, or the query is no plain `SELECT` of one column.
-fn value_named(body: &str, name: &str) -> Option<String> {
+/// is called so already, or the query's column is not known. `own_columns`
+/// are the query's where its text alone does not tell them.
+fn value_named(body: &str, name: &str, own_columns: Option<&[String]>) -> Option<String> {
     use crate::core::rql::join::{find_keyword, pg_column_name};
     if !crate::core::sql_scan::starts_with_keyword(body, "SELECT") {
-        return None;
+        return super::body_names::one_value(body, name, own_columns);
     }
     let end = ["FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT"]
         .iter()
         .filter_map(|word| find_keyword(body, word, 0))
         .min()
         .unwrap_or(body.len());
-    let items = super::outer_columns::select_items(&body["SELECT".len()..end])?;
+    let Some(items) = super::outer_columns::select_items(&body["SELECT".len()..end]) else {
+        return super::body_names::one_value(body, name, own_columns);
+    };
     let [(own, expression)] = items.as_slice() else { return None };
     if own == name {
         return None;
@@ -2282,6 +2291,11 @@ pub(super) struct FromCall {
     name: String,
     /// The name of the one column of a function that returns single values.
     value: Option<String>,
+    /// The columns of its query, where its text does not tell them (a `*`, a
+    /// `VALUES` list, a `WITH`).
+    own: Option<Vec<String>>,
+    /// The columns of the table whose rows it returns.
+    row: Option<Vec<String>>,
     table_columns: Option<Vec<(String, String)>>,
 }
 
@@ -2666,10 +2680,23 @@ async fn inline_calls_of(
                     }
                     let name = if unnamed { call.name.clone() } else { alias_after(&text, call.span.end) };
                     if !name.is_empty()
+                        && routine.language != crate::core::js::LANGUAGE
                         && let Some(rows) = rows_of(database, routine, Some(name))?
-                        && matches!(rows.shape, RowsShape::Values | RowsShape::Value)
                     {
-                        written.value = rows.columns.into_iter().next().map(|(name, _)| name);
+                        match rows.shape {
+                            RowsShape::Values | RowsShape::Value => {
+                                written.value = rows.columns.into_iter().next().map(|(name, _)| name);
+                                let body = placed.body.clone().or_else(|| body_of(routine).ok()).unwrap_or_default();
+                                if body.contains('*') || !crate::core::sql_scan::starts_with_keyword(&body, "SELECT") {
+                                    read_view_columns(database, call_scope::Text::new(&body).relations(), tx, &mut views).await;
+                                    written.own = call_scope::output_columns(&body, &|n: &str| columns_of(database, &views, n));
+                                }
+                            }
+                            RowsShape::Rows | RowsShape::Row => {
+                                written.row = Some(rows.columns.into_iter().map(|(name, _)| name).collect());
+                            }
+                            RowsShape::Table => {}
+                        }
                     }
                     let relation = call_text_of(routine, placed.body, &placed.args, true, alias, &written)?;
                     // A function in a FROM list sees the items before it, and

@@ -73,6 +73,7 @@ pub(crate) mod create_like;
 pub mod derived_pushdown;
 pub(crate) mod lateral;
 pub(crate) mod correlated;
+mod body_names;
 pub(crate) mod boolean_constants;
 pub(crate) mod char_blanks;
 pub(crate) mod enum_order;

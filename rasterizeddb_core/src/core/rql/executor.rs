@@ -11338,6 +11338,33 @@ async fn execute_union_inner(sql: &str, database: &Arc<Database>, tx: TxId) -> V
         .enumerate()
         .map(|(at, b)| crate::core::rql::set_ops::branch_types(b, database, &[], at > 0))
         .collect();
+    // A json beside a jsonb (`set_ops::refuse_unlike_kinds`): what a branch's
+    // text leaves open its description tells.
+    {
+        let beside = crate::core::rql::set_ops::branches_beside_a_kind(&declared);
+        let mut told = std::borrow::Cow::Borrowed(&declared);
+        for branch in beside {
+            let whole = crate::core::sql_scan::without_outer_parentheses(&parts.branches[branch]);
+            // (Describing answers the subqueries in the text, and draws from a
+            // sequence they read.)
+            if holds_a_subquery(whole) && crate::core::sql_scan::contains_ignore_ascii_case(whole, b"nextval") {
+                continue;
+            }
+            let columns = described_columns(whole, database).await;
+            let own = &mut told.to_mut()[branch];
+            if own.len() < columns.len() {
+                own.resize(columns.len(), None);
+            }
+            for (held, (_, t)) in own.iter_mut().zip(columns) {
+                if held.is_none() && t != crate::core::db_type::DbType::NULL {
+                    *held = Some(t);
+                }
+            }
+        }
+        if let Err(e) = crate::core::rql::set_ops::refuse_unlike_kinds(&parts, &told) {
+            return ddl_error(&e);
+        }
+    }
     // Rows told apart or sorted: by each column's type, which a stored cell
     // does not always say (`set_ops::Combined::set_types`). What the branches'
     // texts leave open (a `*`, a join) a branch's description tells.
