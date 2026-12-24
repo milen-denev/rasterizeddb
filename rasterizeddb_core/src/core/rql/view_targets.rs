@@ -1300,6 +1300,11 @@ mod tests {
     #[test]
     fn a_collation_is_no_column() {
         let target = read("SELECT a AS c, b FROM t", &["c", "b"]).unwrap();
+        // (This view's own columns.)
+        let columns = |name: &str| match name {
+            "v" => Some(["c", "b"].iter().map(|n| Column::new(n, false)).collect()),
+            _ => columns(name),
+        };
         let of = |sql: &str| rewrite(sql, "v", &target, &names(&["id", "a", "b", "hid"]), &[], None, &columns).map(|w| w.text);
         assert_eq!(
             of("UPDATE v SET c = 1 WHERE b COLLATE \"C\" < 'x' AND c = 2").unwrap(),

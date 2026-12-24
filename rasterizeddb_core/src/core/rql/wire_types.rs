@@ -1062,7 +1062,7 @@ mod tests {
             ("SELECT NULL UNION ALL SELECT o FROM t", "26"),
             ("SELECT coalesce(v, 'a'), coalesce(v, w), coalesce(v, v), coalesce(m, v), coalesce(c, v) FROM t", "1043 1043 1043:11 25 1042"),
             ("SELECT coalesce(o, 0), coalesce(o, -1), coalesce(b, o), coalesce(n, 0), coalesce(a, 'x'), coalesce(o, b + 1) FROM t", "26 26 26 1700 19 -"),
-            ("SELECT nullif(v, 'x'), nullif(n, 1), nullif(o, 0), max(o), max(v), max(n) FROM t", "- 1700:524295 26 26 - -"),
+            ("SELECT nullif(v, 'x'), nullif(n, 1), nullif(o, 0), max(o), max(v), max(n) FROM t", "- 1700:524295 26 26 - 1700"),
             ("SELECT CASE WHEN true THEN v END, CASE WHEN true THEN v ELSE v END, CASE WHEN true THEN v ELSE m END FROM t", "1043 1043:11 25"),
             ("SELECT CASE k WHEN 'r' THEN 'table' ELSE 'x' END, CASE WHEN true THEN o ELSE NULL END FROM t", "25 26"),
             ("SELECT array_agg(o), array_agg(DISTINCT v ORDER BY v), ARRAY[a], ARRAY(SELECT v FROM t), os[1], os[1:2] FROM t", "1028 1015 1003 1015:11 26 1028"),

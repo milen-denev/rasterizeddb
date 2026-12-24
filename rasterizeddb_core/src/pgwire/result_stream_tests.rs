@@ -62,12 +62,18 @@ async fn ask(db: &Arc<Database>, s: &mut Session, sql: &str, pause: std::time::D
 }
 
 async fn filled() -> (Arc<Database>, Session) {
-    row_stream::set_threshold(1);
     let db = crate::replication::test_support::in_memory_database().await;
-    let mut s = session(&db);
-    ok(&db, &mut s, "CREATE TABLE big (id INT NOT NULL PRIMARY KEY, note TEXT, pad TEXT NOT NULL, kind INT NOT NULL)").await;
+    let s = filled_in(&db).await;
+    (db, s)
+}
+
+/// The table `big`, made in `db`.
+async fn filled_in(db: &Arc<Database>) -> Session {
+    row_stream::set_threshold(1);
+    let mut s = session(db);
+    ok(db, &mut s, "CREATE TABLE big (id INT NOT NULL PRIMARY KEY, note TEXT, pad TEXT NOT NULL, kind INT NOT NULL)").await;
     ok(
-        &db,
+        db,
         &mut s,
         &format!(
             "INSERT INTO big (id, note, pad, kind) SELECT n, CASE WHEN n % 3 = 0 THEN NULL ELSE 'n' || n END, \
@@ -75,7 +81,7 @@ async fn filled() -> (Arc<Database>, Session) {
         ),
     )
     .await;
-    (db, s)
+    s
 }
 
 fn check(reply: &Reply, ids: impl Iterator<Item = i64>) {
@@ -263,10 +269,13 @@ fn sorted(reply: Reply) -> Vec<Vec<Option<String>>> {
 }
 
 /// A partitioned table's rows go out as its partitions are read: every row
-/// once, retyped, trimmed and computed as a plain table's are.
+/// once, retyped, trimmed and computed as a plain table's are. (On disk: hash
+/// partitions are refused in memory.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_partitioned_table_is_streamed() {
-    let (db, mut s) = filled().await;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::new_named(&dir.path().to_string_lossy(), false, "streamed_parts").await);
+    let mut s = filled_in(&db).await;
     ok(&db, &mut s, "CREATE TABLE hashed (id INT PRIMARY KEY, note TEXT, pad TEXT NOT NULL, kind INT NOT NULL) PARTITION BY HASH (id) PARTITIONS 6").await;
     ok(&db, &mut s, "CREATE TABLE ranged (id INT, note TEXT, pad TEXT NOT NULL, kind INT NOT NULL) PARTITION BY RANGE (id)").await;
     for (n, (from, to)) in [(0, 10_000), (10_000, 20_000), (20_000, 40_000)].into_iter().enumerate() {
@@ -307,8 +316,9 @@ async fn a_partitioned_table_is_streamed() {
     }
 }
 
-/// A partition attached with its columns in another order, and values that
-/// are only right with their type or scale: as PostgreSQL 18 gives them.
+/// A partition attached with its columns in other places, for the ones it
+/// lost, and values that are only right with their type or scale: as
+/// PostgreSQL 18 gives them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn partitions_give_the_parents_columns() {
     let db = crate::replication::test_support::in_memory_database().await;
@@ -316,7 +326,9 @@ async fn partitions_give_the_parents_columns() {
     for sql in [
         "CREATE TABLE m (k int, n numeric(8,2), c char(4), b bigint, t timestamptz) PARTITION BY RANGE (k)",
         "CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (0) TO (10)",
-        "CREATE TABLE m2 (t timestamptz, b bigint, c char(4), n numeric(8,2), k int)",
+        "CREATE TABLE m2 (x int, k int, n numeric(8,2), gone text, c char(4), b bigint, t timestamptz)",
+        "ALTER TABLE m2 DROP COLUMN x",
+        "ALTER TABLE m2 DROP COLUMN gone",
         "ALTER TABLE m ATTACH PARTITION m2 FOR VALUES FROM (10) TO (20)",
         "INSERT INTO m VALUES (1, 1.5, 'ab', 9000000000, '2026-01-02 03:04:05+00'), (11, 20, 'c', NULL, NULL), (12, NULL, NULL, 7, NULL)",
     ] {

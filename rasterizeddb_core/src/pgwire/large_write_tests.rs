@@ -84,7 +84,9 @@ async fn an_update_that_returns_many_rows_overwrites_none() {
 }
 
 /// The rows a `RETURNING` list is made of are held as few bytes, and past a
-/// size in a file; all of them come back, in the order they were written.
+/// size in a file; all of them come back, in the order they were written:
+/// rows lie where they were written last, so the rows the first `UPDATE`
+/// changed come after those it left, in each partition, as in PostgreSQL 18.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_rows_a_large_write_returns_take_little_memory() {
     use crate::core::row::written_rows::BLOCKS;
@@ -106,8 +108,12 @@ async fn the_rows_a_large_write_returns_take_little_memory() {
         for (sql, more) in [("UPDATE r SET v = v + 1 RETURNING id, v - id, t", 1), ("DELETE FROM r RETURNING id, v - id, t", 1)] {
             let rows = pg_rows(&db, &mut s, sql).await;
             assert_eq!(rows.len(), 20_000, "{kind}: {sql}");
-            for (at, row) in rows.iter().enumerate() {
-                let id = at + 1;
+            let ids: Vec<usize> = if kind.is_empty() {
+                (4001..=20_000).chain(1..=4000).collect()
+            } else {
+                (4001..7000).chain(1..=4000).chain(7000..=20_000).collect()
+            };
+            for (id, row) in ids.into_iter().zip(&rows) {
                 let v = if id <= 4000 { more + 1 } else { more };
                 assert_eq!(*row, [Some(id.to_string()), Some(v.to_string()), Some(format!("text {id}"))], "{kind}: {sql}");
             }

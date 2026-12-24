@@ -1867,7 +1867,7 @@ mod tests {
             ("ALTER COLUMN v SET EXPRESSION AS (id + 1)", "SET EXPRESSION"),
             ("ADD CONSTRAINT i UNIQUE (v) AS INDEX", "UNIQUE INDEX"),
             ("ADD CONSTRAINT i UNIQUE (v) AS INDEX WHERE v > 0", "UNIQUE INDEX"),
-            ("ADD CONSTRAINT i UNIQUE (v)", "CONSTRAINT"),
+            ("ADD CONSTRAINT i UNIQUE (v)", "ADD KEY"),
             ("ADD CHECK (v > 0)", "ADD CHECK"),
             ("ADD CONSTRAINT \"my check\" CHECK (v > 0)", "ADD CHECK"),
             ("ADD CONSTRAINT \"check\" UNIQUE (v)", "ADD KEY"),
