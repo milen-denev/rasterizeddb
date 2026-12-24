@@ -25514,9 +25514,9 @@ async fn held_column_only(
 }
 
 /// Whether a row of column-only `table_name` breaks a check, each judged as
-/// a write of it would be. The rows are all that are committed now, and
-/// `tx`'s own, whatever snapshot it has pinned: the check is to hold for
-/// every one.
+/// a write of it would be: the refusal of the first that does. The rows are
+/// all that are committed now, and `tx`'s own, whatever snapshot it has
+/// pinned: the check is to hold for every one.
 #[cfg(feature = "columnar")]
 async fn breaks_check(
     database: &Arc<Database>,
@@ -25525,7 +25525,7 @@ async fn breaks_check(
     name: &str,
     expression: &str,
     tx: TxId,
-) -> Result<bool, String> {
+) -> Result<Option<String>, String> {
     use crate::core::rql::nullable;
     let table = held_column_only(database, table_name).await?;
     let (read, scans) = {
@@ -25549,18 +25549,24 @@ async fn breaks_check(
             field.name
         ));
     }
+    // That of a column that becomes one of an enum names the value.
+    let labels = crate::core::rql::user_types::EnumCheck::of(name, expression, &schema.fields);
+    let mut refusal = None;
     let seen = table.visibility_now_for(tx);
-    crate::core::columnar::store::stored::each_row(&*table, &seen, &read, |rows| {
+    let broken = crate::core::columnar::store::stored::each_row(&*table, &seen, &read, |rows| {
         let compiled = compile_check_cached(expression, &schema.fields)?;
         for row in rows {
             if compiled.violated(row, &schema.fields, table_name, name)? {
+                refusal = labels.as_ref().and_then(|labels| labels.refused(row));
                 return Ok(true);
             }
         }
         Ok(false)
     })
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    let violated = || format!("check constraint \"{name}\" of relation \"{table_name}\" is violated by some row");
+    Ok(broken.then(|| refusal.unwrap_or_else(violated)))
 }
 
 /// `ALTER TABLE … ADD [CONSTRAINT name] CHECK (expression)`.
@@ -25725,8 +25731,8 @@ async fn existing_rows_keep_check(
         // What a function's body has bare is read in this session's zone.
         let said = check_in_this_zone(expression, &field_kinds(&schema.fields));
         return match Box::pin(breaks_check(database, table_name, schema, name, &said, tx)).await {
-            Ok(false) => Ok(()),
-            Ok(true) => Err(violated),
+            Ok(None) => Ok(()),
+            Ok(Some(refusal)) => Err(refusal),
             Err(e) => Err(format!("could not check the existing rows against \"{name}\": {e}")),
         };
     }

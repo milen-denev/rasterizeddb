@@ -870,3 +870,23 @@ async fn a_table_made_of_a_query_is_kept_as_asked() {
         .await;
     }
 }
+
+/// A text column of a table of the columnar store alone becomes one of an
+/// enum, and text again: what is stored stays as it is. It was refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_column_kept_by_columns_alone_becomes_one_of_an_enum() {
+    let Some(alone) = storages().into_iter().find(|using| using.ends_with("column_only")) else { return };
+    once_in(&[alone], OWN_TYPES, &[
+        ("DROP VIEW tv", ""),
+        ("ALTER TABLE tt ALTER COLUMN t TYPE mood", "!42804 column \"t\" cannot be cast automatically to type mood"),
+        ("ALTER TABLE tt ALTER COLUMN f TYPE mood USING f::mood", "!22P02 invalid input value for enum mood: \"x\""),
+        ("ALTER TABLE tt ALTER COLUMN t TYPE mood USING t::mood", ""),
+        ("INSERT INTO tt (id, t) VALUES (3, 'happy')", ""),
+        ("INSERT INTO tt (id, t) VALUES (4, 'zz')", "!22P02 invalid input value for enum mood: \"zz\""),
+        ("SELECT id, t, pg_typeof(t) FROM tt ORDER BY t, id", "2|sad|mood / 1|ok|mood / 3|happy|mood"),
+        ("ALTER TABLE tt ALTER t TYPE text", ""),
+        ("INSERT INTO tt (id, t) VALUES (4, 'zz')", ""),
+        ("SELECT id, t, pg_typeof(t) FROM tt ORDER BY t, id", "3|happy|text / 1|ok|text / 2|sad|text / 4|zz|text"),
+    ])
+    .await;
+}

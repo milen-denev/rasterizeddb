@@ -491,8 +491,8 @@ its elements in the same way. A value keeps its
 type through a derived table, a `WITH` query, a view, `coalesce`, `CASE` and
 the like, `CREATE TABLE … AS` makes its columns of the type its query gives
 them, and `pg_typeof` names it. `ALTER COLUMN … TYPE mood USING c::mood`
-changes a column to the type (not one of a table that is `USING
-column_only`), and `TYPE text` changes it back. `enum_first`, `enum_last` and `enum_range` (one
+changes a column to the type, and `TYPE text` changes it back (of a table
+that is `USING column_only`, a text column by its own value alone). `enum_first`, `enum_last` and `enum_range` (one
 or two arguments) answer from the labels. A constant or a parameter compared
 with a value of the type that is no label is refused, as is one written to a
 column (22P02, `invalid input value for enum mood: "glad"`). A column holds the label as `text`, kept to the labels by a hidden

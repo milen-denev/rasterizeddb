@@ -22,6 +22,7 @@ use super::user_types::{self, EnumType, Refusal, refusal};
 use super::views::quote_ident;
 use super::whole_rows::{Kind, Text, with_edits};
 use crate::core::database::Database;
+use crate::core::db_type::DbType;
 use crate::core::mvcc::TxId;
 use crate::core::row::schema::TableSchema;
 use crate::core::sql_scan::{after_leading_comments, contains_ignore_ascii_case, starts_with_keyword};
@@ -267,7 +268,18 @@ impl Change<'_> {
             },
             (None, None) => t.span(self.ty, self.hi).to_string(),
         };
-        out.push(format!("ALTER COLUMN {token} TYPE {retyped}"));
+        // The rows of a column-only table are not written again, and need not
+        // be: a label is kept as the text it was.
+        let as_kept = schema.is_some_and(|s| s.special.is_column_only())
+            && field.is_some_and(|f| f.db_type == DbType::STRING && f.text_typmod().is_none())
+            && match self.to.label {
+                Some((_, array)) => !array,
+                None => retyped.trim().eq_ignore_ascii_case("text"),
+            }
+            && self.using.is_none_or(|u| self.is_itself(t.span(u + 1, self.hi)));
+        if !as_kept {
+            out.push(format!("ALTER COLUMN {token} TYPE {retyped}"));
+        }
         if let Some((def, array)) = self.to.label {
             out.push(format!("ADD {}", user_types::column_constraint(def, &name, array)));
         }
@@ -293,6 +305,20 @@ impl Change<'_> {
             }
         }
         Ok(Some(out))
+    }
+
+    /// Whether `value` is the column's own, cast at most to `text` and to the
+    /// type it becomes: as text it is what is stored.
+    fn is_itself(&self, value: &str) -> bool {
+        let shown = self.t.span(self.ty, self.using.unwrap_or(self.hi)).trim();
+        let mut value = value.trim();
+        while let Some((of, ty)) = value.rsplit_once("::") {
+            if !ty.trim().eq_ignore_ascii_case("text") && ty.trim() != shown {
+                return false;
+            }
+            value = of.trim();
+        }
+        value.strip_prefix('(').and_then(|v| v.strip_suffix(')')).map_or(value, str::trim) == self.token
     }
 
     /// PostgreSQL casts nothing to an enum by itself, its own values apart:
