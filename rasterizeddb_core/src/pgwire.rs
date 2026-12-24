@@ -15659,6 +15659,30 @@ where
         }
     };
     let stmt = with_viewdefs.as_deref().unwrap_or(stmt);
+    // A WITH that writes a partitioned table some policy holds this role on:
+    // its partitions are written by statements of their own, so each part is
+    // run as one that the policies are put in for itself.
+    if sequence_role.is_some()
+        && asks_rights
+        && database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
+        && let Some((defs, rest)) = trigger_exec::parts_write_a_parent(database, stmt)
+        && !trigger_exec::is_a_part()
+    {
+        let actor = crate::core::rql::policies::Actor { role: &state.principal.name, superuser: !policy_paths::held_role(state) };
+        let held = Box::pin(crate::core::rql::policies::context(database, stmt, &actor, state.current_tx())).await.map(|ctx| ctx.is_some());
+        match held {
+            Ok(false) => {}
+            Ok(true) => {
+                crate::core::rql::prepared::note_rewritten();
+                if let Some(capture) = state.write_capture.as_mut() {
+                    *capture = learned_write::Capture::Spoiled;
+                }
+                crate::core::rql::statement_snapshot::rewind(snapshots_before);
+                return Box::pin(trigger_exec::run_with_views(database, state, stream, &defs, &rest, result_formats, omit_description)).await;
+            }
+            Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+        }
+    }
     // A write of a view, as the write of the table under it.
     if view_writes::may_be(database, stmt) {
         match Box::pin(view_writes::rewrite(database, state, stmt, reader.as_deref(), &view_marks)).await {

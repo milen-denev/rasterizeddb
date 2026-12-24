@@ -951,6 +951,8 @@ pub struct Context {
     holds: bool,
     /// The marks of the views the policies read, good while this is there.
     marks: crate::core::rql::view_marks::Marks,
+    /// The relations the policies that may apply name.
+    pub(crate) policies_read: Vec<String>,
     /// Each partition, by its lowercase name, to its parent (see
     /// [`governing`]).
     parents: std::collections::HashMap<String, String>,
@@ -1344,6 +1346,7 @@ pub(crate) async fn written_context(
         writes_as: Vec::new(),
         holds: false,
         marks: crate::core::rql::view_marks::Marks::new(database),
+        policies_read: Vec::new(),
         parents,
         database: database.clone(),
     };
@@ -1378,6 +1381,7 @@ pub(crate) async fn written_context(
                 match Box::pin(resolved(database, &who, &reader, tx, &table, &expr, &ctx.marks)).await {
                     Ok(expr) => {
                         ctx.note_reads(seat, &expr, &policies, &mut tables);
+                        ctx.policies_read.extend(crate::core::rql::lock_set::relation_references(&expr).into_iter().map(|r| r.name));
                         if !roles_read && let Some(roles) = crate::pgwire::roles_asked_of(database, tx, &expr, &ctx.rows).await {
                             (ctx.rights.roles, roles_read) = (Some(roles), true);
                         }

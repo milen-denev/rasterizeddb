@@ -402,6 +402,15 @@ async fn through_views(
     // engine's own.
     let asks = state.role_rights() && !state.system_catalog && !state.system_statement;
     let several = relation_references(stmt).iter().filter(|r| r.is_written()).count() > 1;
+    // Its definitions and the statement after them, each to be run as a
+    // statement of its own (`view_parts`), unless this is one of them.
+    let taken_apart = || {
+        let parts = match trigger_exec::is_a_part() {
+            true => None,
+            false => trigger_exec::written_with(crate::core::sql_scan::after_leading_comments(stmt).trim_start()),
+        };
+        parts.map(|parts| Rewritten { text: stmt.to_string(), through: None, instead: None, parts: Some(parts) })
+    };
     let mut text = stmt.to_string();
     let mut writes: Vec<Writing> = Vec::new();
     let (mut inside, mut depth) = (false, 0);
@@ -512,11 +521,8 @@ async fn through_views(
     }
     if let Some((_, view)) = &instead {
         if several || inside {
-            // (Not a write in a WITH of such a WITH's part: `view_parts`.)
-            if !trigger_exec::is_a_part()
-                && let Some(parts) = trigger_exec::written_with(crate::core::sql_scan::after_leading_comments(stmt).trim_start())
-            {
-                return Ok(Some(Rewritten { text: stmt.to_string(), through: None, instead: None, parts: Some(parts) }));
+            if let Some(parts) = taken_apart() {
+                return Ok(Some(parts));
             }
             let message = format!(
                 "a write of view \"{view}\", which its INSTEAD OF triggers do, is supported as the statement itself, not in a WITH or beside another write"
@@ -589,13 +595,23 @@ async fn through_views(
         }
         through.parts.push(held);
     }
+    // The partitions of a table are written by statements of their own, which
+    // one text of the whole does not hold to its conditions.
+    let parent = match several || inside {
+        true => relation_references(&text).into_iter().find(|r| r.is_written() && database.declared_partitions.contains(&r.name)),
+        false => None,
+    };
+    if let Some(parent) = &parent
+        && instead.is_none()
+        && (!through.parts.is_empty() || asks && !session.superuser && policies::governed(database, &rows, &parent.name, tx).await)
+        && let Some(parts) = taken_apart()
+    {
+        return Ok(Some(parts));
+    }
     if through.parts.is_empty() {
         return Ok(Some(Rewritten { text, through: None, instead, parts: None }));
     }
-    // The partitions of a table are written by statements of their own.
-    if (several || inside)
-        && let Some(parent) = relation_references(&text).into_iter().find(|r| r.is_written() && database.declared_partitions.contains(&r.name))
-    {
+    if let Some(parent) = parent {
         let message = format!(
             "a write through a view with a check option, an ON CONFLICT DO UPDATE through a view with a condition, or a write to a table with \
              row-level security, is not supported in a WITH or beside another write that writes a partitioned table (\"{}\")",
