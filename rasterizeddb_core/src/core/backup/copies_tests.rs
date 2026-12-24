@@ -435,7 +435,11 @@ async fn a_copy_resumes_verifies_follows_retention_and_restores() {
     assert_eq!((again.copied, again.verified, again.removed), (0, 0, 0));
     assert!(!site.service.copy_is_behind().await);
 
-    // Retention reaches the copy with the next one.
+    // Retention reaches the copy with the next one, whatever is read from a
+    // bucket of the same name and prefix at another store.
+    let mut elsewhere = copied.clone();
+    elsewhere.endpoint.port ^= 1;
+    let _read_there = super::PinnedSnapshot::new(&elsewhere, "snap-of-another-store");
     site.note(3).await;
     site.service.rollover_now().await.unwrap();
     assert!(site.service.copy_is_behind().await);
