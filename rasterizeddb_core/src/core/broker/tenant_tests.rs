@@ -8,7 +8,7 @@ use rasterizeddb_mq::wire::{self, F_ERROR, F_REPLY, Reader, TopicConfig, op};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::core::listen::{Served, test_served};
+use crate::core::listen::{Served, test_served, test_served_in};
 
 /// A minimal `rdbmq/1` client: one request, one reply.
 struct Native {
@@ -143,6 +143,64 @@ async fn tenants_native_unknown_database_reads_as_a_wrong_password() {
     assert_eq!(elsewhere, wrong_password);
 }
 
+/// Drops `acme` by force while a client consumes `sub` of it: at once, with
+/// nothing left that holds the subscription, and so its files, open.
+async fn dropped_under_a_consumer(served: &Served, dir: &std::path::Path, sub: std::sync::Weak<super::sub::Subscription>) {
+    assert_eq!(sub.upgrade().map(|s| s.member_count()), Some(1), "it consumes");
+    let at = std::time::Instant::now();
+    served.catalog.as_ref().unwrap().drop_database_force("acme", &served.default.name).await.unwrap();
+    // The DROP waits five seconds for files that stay open.
+    assert!(at.elapsed() < Duration::from_millis(4500), "{:?}", at.elapsed());
+    for _ in 0..200 {
+        if sub.strong_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(sub.strong_count(), 0, "its dispatcher has ended");
+    #[cfg(target_os = "linux")]
+    {
+        let dir = std::fs::canonicalize(dir).unwrap();
+        // (Set aside under another name before it is removed.)
+        let open: Vec<_> = std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .flatten()
+            .filter_map(|e| std::fs::read_link(e.path()).ok())
+            .filter(|t| t.starts_with(&dir) && t.to_string_lossy().contains("acme"))
+            .filter(|t| t.to_string_lossy().contains("/broker/"))
+            .collect();
+        assert!(open.is_empty(), "{open:?}");
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = dir;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forced_drop_lets_a_native_consumers_subscription_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let served = test_served_in(dir.path().to_str()).await;
+    let port = native_port(served.clone()).await;
+    let mut c = Native::connect(port).await;
+    c.auth("root@acme", "rootpw").await.unwrap();
+    c.create_topic("jobs").await;
+    let topic = served.catalog.as_ref().unwrap().get("acme").unwrap().broker.get().unwrap().topic("jobs").unwrap();
+    let request = wire::Subscribe {
+        topic: topic.id,
+        name: "workers".into(),
+        config: wire::SubConfig::default(),
+        credits: 10,
+        options: 0,
+    };
+    let (flags, body) = c.call(op::SUBSCRIBE, |w| request.encode(w)).await;
+    assert_eq!(flags & F_ERROR, 0, "{}", String::from_utf8_lossy(&body));
+    let sub = std::sync::Arc::downgrade(&topic.subscription("workers").unwrap());
+    drop(topic);
+    dropped_under_a_consumer(&served, dir.path(), sub).await;
+    let mut rest = Vec::new();
+    let closed = tokio::time::timeout(Duration::from_secs(10), c.sock.read_to_end(&mut rest)).await;
+    assert!(closed.is_ok(), "its connection is closed");
+}
+
 #[cfg(feature = "broker_mqtt")]
 mod mqtt {
     use super::*;
@@ -172,11 +230,7 @@ mod mqtt {
         (sock, ack[3])
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn tenants_mqtt_user_role_at_database_selects_its_sessions() {
-        let served = test_served().await;
-        let acme = served.catalog.as_ref().unwrap().get("acme").unwrap();
-        let default = served.default.clone();
+    async fn mqtt_port(served: Served) -> u16 {
         let config = crate::core::broker::mqtt::MqttConfig {
             addr: "127.0.0.1".into(),
             port: Some(0),
@@ -190,6 +244,35 @@ mod mqtt {
         let listeners = crate::core::broker::mqtt::bind(&config).await.unwrap();
         let port = listeners.tcp_port().unwrap();
         tokio::spawn(crate::core::broker::mqtt::serve(listeners, served, config));
+        port
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_forced_drop_lets_an_mqtt_sessions_queue_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let served = test_served_in(dir.path().to_str()).await;
+        let port = mqtt_port(served.clone()).await;
+        let (mut c, rc) = connect(port, "sensor-1", "root@acme", "rootpw").await;
+        assert_eq!(rc, 0);
+        // SUBSCRIBE to `a/#`, packet 1, at most once.
+        c.write_all(&[0x82, 8, 0, 1, 0, 3, b'a', b'/', b'#', 0]).await.unwrap();
+        let mut ack = [0u8; 5];
+        tokio::time::timeout(Duration::from_secs(10), c.read_exact(&mut ack)).await.expect("a SUBACK").unwrap();
+        assert_eq!(ack, [0x90, 3, 0, 1, 0]);
+        let sub = {
+            let acme = served.catalog.as_ref().unwrap().get("acme").unwrap();
+            let (_, sub) = acme.broker.get().unwrap().queue("$mqtt.s.sensor-1").unwrap();
+            std::sync::Arc::downgrade(&sub)
+        };
+        dropped_under_a_consumer(&served, dir.path(), sub).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tenants_mqtt_user_role_at_database_selects_its_sessions() {
+        let served = test_served().await;
+        let acme = served.catalog.as_ref().unwrap().get("acme").unwrap();
+        let default = served.default.clone();
+        let port = mqtt_port(served).await;
 
         // One client id in two databases: two sessions, neither taking the
         // other over.

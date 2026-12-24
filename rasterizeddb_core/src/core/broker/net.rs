@@ -171,7 +171,7 @@ pub async fn serve(listeners: Listeners, served: impl Into<listen::Served>, conf
             if conn.authed {
                 listen::logged_in();
             }
-            if let Err(e) = conn.run(socket).await {
+            if let Some(Err(e)) = listen::until_ended(conn.run(socket)).await {
                 if !matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof) {
                     log::warn!("broker: connection from {peer} ended: {e}");
                 }

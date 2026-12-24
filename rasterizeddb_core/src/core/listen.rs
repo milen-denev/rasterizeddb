@@ -68,7 +68,7 @@ impl Drop for Listed {
 
 /// Ends the connections of these ports that are logged in to the database
 /// `id`, as `DROP DATABASE … WITH (FORCE)` ends its SQL sessions: each stops
-/// where it waits and is closed. How many there were.
+/// where it waits ([`until_ended`]) and is closed. How many there were.
 pub(crate) fn end_sessions_of(id: u64) -> usize {
     let ends: Vec<_> = ATTACHED.lock().range((id, 0)..=(id, u64::MAX)).map(|(_, end)| end.clone()).collect();
     for end in &ends {
@@ -78,22 +78,15 @@ pub(crate) fn end_sessions_of(id: u64) -> usize {
     ends.len()
 }
 
-/// `connection` of `peer`, counted among its address's connections that have
-/// not logged in until it has ([`logged_in`]) or ends; `None` when the
-/// address has as many as it may. It answers `None` when it was ended by the
-/// server ([`end_sessions_of`]).
-pub(crate) fn arriving<F: std::future::Future>(
-    peer: &str,
-    port: &'static str,
-    connection: F,
-) -> Option<impl std::future::Future<Output = Option<F::Output>> + use<F>> {
-    let from = crate::core::arrivals::address_of(peer);
-    let arrival = crate::core::arrivals::arrive(from, port)?;
-    let connection = ARRIVAL.scope(std::cell::RefCell::new(Some(arrival)), connection);
-    let end = std::sync::Arc::new(ConnectionEnd::default());
-    let mut connection = Box::pin(CONNECTION_END.scope(end.clone(), crate::core::arrivals::FROM.scope(from, connection)));
-    Some(std::future::poll_fn(move |cx| {
-        if let std::task::Poll::Ready(out) = connection.as_mut().poll(cx) {
+/// What the running connection does for its client, stopped where it waits
+/// once the server ends the connection ([`end_sessions_of`]): `None`. Only
+/// this is stopped, not the connection, which then leaves its subscriptions
+/// and queues as it does when its client goes.
+pub(crate) async fn until_ended<F: std::future::Future>(serving: F) -> Option<F::Output> {
+    let end = CONNECTION_END.try_with(|end| end.clone()).unwrap_or_default();
+    let mut serving = std::pin::pin!(serving);
+    std::future::poll_fn(|cx| {
+        if let std::task::Poll::Ready(out) = serving.as_mut().poll(cx) {
             return std::task::Poll::Ready(Some(out));
         }
         // Before the flag is read: an end between the two wakes it.
@@ -102,7 +95,23 @@ pub(crate) fn arriving<F: std::future::Future>(
             true => std::task::Poll::Ready(None),
             false => std::task::Poll::Pending,
         }
-    }))
+    })
+    .await
+}
+
+/// `connection` of `peer`, counted among its address's connections that have
+/// not logged in until it has ([`logged_in`]) or ends; `None` when the
+/// address has as many as it may.
+pub(crate) fn arriving<F: std::future::Future>(
+    peer: &str,
+    port: &'static str,
+    connection: F,
+) -> Option<impl std::future::Future<Output = F::Output> + use<F>> {
+    let from = crate::core::arrivals::address_of(peer);
+    let arrival = crate::core::arrivals::arrive(from, port)?;
+    let connection = ARRIVAL.scope(std::cell::RefCell::new(Some(arrival)), connection);
+    let connection = CONNECTION_END.scope(Default::default(), connection);
+    Some(crate::core::arrivals::FROM.scope(from, connection))
 }
 
 /// The running connection has logged in, or its port asks for no login.
@@ -748,11 +757,17 @@ impl<T> PerDatabase<T> {
 /// plain role of `acme` only.
 #[cfg(test)]
 pub(crate) async fn test_served() -> Served {
+    test_served_in(None).await
+}
+
+/// [`test_served`], its databases in the directory `root`.
+#[cfg(test)]
+pub(crate) async fn test_served_in(root: Option<&str>) -> Served {
     use crate::core::database::catalog::DatabaseCatalog;
     use crate::core::rql::{executor, lexer_s1::recognize_query_purpose};
     let _ = crate::MAX_PERMITS_THREADS.set(4);
     let _ = crate::BATCH_SIZE.set(10_000);
-    let catalog = DatabaseCatalog::open(None, crate::core::database::DEFAULT_DATABASE_NAME).await.expect("a catalogue");
+    let catalog = DatabaseCatalog::open(root, crate::core::database::DEFAULT_DATABASE_NAME).await.expect("a catalogue");
     let default = catalog.get(catalog.default_name()).expect("the default database");
     crate::auth::ensure_role_catalogue(&default, "root", Some("rootpw"), crate::auth::AuthMethod::ScramSha256)
         .await
@@ -810,7 +825,7 @@ mod tests {
             assert!(!waiting());
             7
         });
-        assert_eq!(connection.expect("this machine may have many").await, Some(7));
+        assert_eq!(connection.expect("this machine may have many").await, 7);
     }
 
     /// A forced `DROP DATABASE` ends the connections logged in to that
@@ -822,9 +837,15 @@ mod tests {
         let connection = |user: &'static str, password: &'static str| {
             let (served, main) = (served.clone(), tokio::runtime::Handle::current());
             let connection = arriving("127.0.0.1:1", "test", async move {
-                let _in = login(&served, &main, user, password, "test", None).await.expect(user);
-                // As one that waits for its client's next command.
-                std::future::pending::<()>().await
+                let mut session = Attached::default();
+                let ended = until_ended(async {
+                    session = login(&served, &main, user, password, "test", None).await.expect(user).session;
+                    // As one that waits for its client's next command.
+                    std::future::pending::<()>().await
+                });
+                let ended = ended.await;
+                assert!(session._session.is_some() || user == "root", "attached until it has cleaned up");
+                ended
             });
             tokio::spawn(connection.expect("this machine may have many"))
         };
