@@ -359,7 +359,8 @@ nothing at all, and point lookups improve ~18x.
   `"users"."name"`) and quoted names, arithmetic. An unquoted name is found in
   any case. A quoted one is the column it spells: `"A"` is no column of a table
   that has `a` (42703), in `MERGE`, `CREATE INDEX`, `ALTER TABLE`, `COPY` and
-  `GRANT` too. The keys and checks inside a `CREATE TABLE` still find `a`.
+  `GRANT` and in the keys and checks of a `CREATE TABLE` too. A `MERGE` after
+  a `WITH` and a generated column's expression still find `a`.
 - **Filtering** — `=`, `!=`, `<`, `<=`, `>`, `>=` on every scalar type,
   including lexicographic ordering of strings;
   `AND`/`OR` with parentheses; `IN`, `NOT IN`, `BETWEEN`, `NOT BETWEEN`, `LIKE`,
