@@ -1211,6 +1211,12 @@ fn stamp_like(us: i64, like: &Value) -> Value {
     }
 }
 
+/// Whether `v` is `infinity` or `-infinity`, which stays itself whatever is
+/// added to it.
+fn is_infinite(v: &Value) -> bool {
+    matches!(v, Value::Data { bytes, db_type } if crate::core::date_input::infinity_of(db_type, bytes).is_some())
+}
+
 /// `at` brought down to a multiple of `stride` from `origin`.
 fn bin(stride: &Value, at: &Value, origin: i64) -> Result<Value, String> {
     let iv = interval_of(stride)?;
@@ -1220,6 +1226,9 @@ fn bin(stride: &Value, at: &Value, origin: i64) -> Result<Value, String> {
     let width = iv.days as i64 * 86_400_000_000 + iv.micros;
     if width <= 0 {
         return Err("stride must be greater than zero".to_string());
+    }
+    if is_infinite(at) {
+        return Ok(at.clone());
     }
     let us = timestamp_of(at)?;
     let moved = us.checked_sub(origin).ok_or("interval out of range")?.div_euclid(width) * width + origin;
@@ -1293,6 +1302,9 @@ fn make_timestamptz(a: &[Value]) -> Result<Value, String> {
 /// `date_subtract`: the days and months counted on the zone's clock.
 fn date_shift(a: &[Value]) -> Result<Value, String> {
     let sign = int_of(&a[0], "the direction")?;
+    if is_infinite(&a[1]) {
+        return crate::core::rql::expr::cast(a[1].clone(), &DbType::DATETIME);
+    }
     let at = timestamp_of(&a[1])?;
     let iv = interval_of(&a[2])?;
     let iv = Interval { months: iv.months * sign as i32, days: iv.days * sign as i32, micros: iv.micros * sign };

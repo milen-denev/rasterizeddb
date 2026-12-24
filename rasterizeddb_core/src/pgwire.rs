@@ -18080,6 +18080,8 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         // A value past a declared `character(n)` / `character varying(n)`
         // length (`type_modifier::TextTypmod::assign`).
         "22001"
+    } else if has("interval field value out of range") {
+        "22015"
     } else if has("date/time field value out of range") || has("timestamp out of range")
         || has("cannot subtract infinite dates")
         || has("interval out of range")

@@ -456,7 +456,8 @@ fn element_key_of(element: &DbType, as_text: &DbType, actual: &DbType, bytes: &[
             if !matches!(actual, DbType::DATETIME) {
                 return None;
             }
-            raw - crate::core::value_codec::PG_EPOCH_OFFSET_US as i128
+            // (An infinity is the end of the range on both.)
+            i64::try_from(raw).map_or(raw, |us| i128::from(crate::core::value_codec::timestamp_wire_us(us)))
         }
         DbType::DATE => {
             if !matches!(actual, DbType::DATE) {

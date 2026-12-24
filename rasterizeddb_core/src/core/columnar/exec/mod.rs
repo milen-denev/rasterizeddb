@@ -610,6 +610,7 @@ async fn answer_taken(
             Err(e) if e.contains(crate::core::rql::expr::PAST_38_DIGITS) => {
                 return declined(only, &sql_owned, fallback::PAST_38);
             }
+            Err(e) if e.contains(expr::INFINITE_TIME) => return declined(only, &sql_owned, expr::INFINITE_TIME),
             Err(e) => return Some(Err(e)),
         }
         let rows = out.finish().and_then(|a| if chunks && a.in_file() { Ok(Rows::Chunks(a)) } else { a.whole().map(Rows::Whole) });
@@ -1003,7 +1004,7 @@ fn to_literal(s: &Scalar, ty: Ty, db: &DbType) -> Expr {
         (Scalar::Null, _) => Literal::Null,
         (Scalar::Bool(b), _) => Literal::Bool(*b),
         (Scalar::Int(v), Ty::Date) => {
-            Literal::Date(crate::core::value_codec::format_day(*v + 10_957))
+            Literal::Date(expr::day_text(*v))
         }
         (Scalar::Int(v), Ty::Ts) => Literal::Timestamp(crate::core::value_codec::format_timestamp_us(*v)),
         (Scalar::Int(v), _) => Literal::Int(*v as i128),
@@ -1137,7 +1138,7 @@ async fn matching_rows_as(
             return Ok(Vec::new());
         }
         run::matching(&plan, &ctx).map_err(|e| {
-            if e.contains(crate::core::rql::expr::PAST_38_DIGITS) || e.starts_with("its condition") {
+            if e.contains(crate::core::rql::expr::PAST_38_DIGITS) || e.contains(expr::INFINITE_TIME) || e.starts_with("its condition") {
                 refused(&e)
             } else {
                 e

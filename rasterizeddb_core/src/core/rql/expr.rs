@@ -4268,6 +4268,7 @@ pub(crate) fn is_input_error(message: &str) -> bool {
         || (message.starts_with("value \"") && message.contains("\" is out of range for type "))
         || (message.starts_with('"') && message.contains("\" is out of range for type "))
         || message.starts_with("date/time field value out of range")
+        || message.starts_with("interval field value out of range")
 }
 
 /// Why the quoted literal `bytes` is no value of `target`, a date, a time, a
@@ -4305,10 +4306,8 @@ fn unreadable_literal(target: &DbType, bytes: &[u8]) -> Option<String> {
 
 /// `infinity` and `-infinity` among the branches of a `CASE`, `COALESCE`,
 /// `NULLIF`, `GREATEST` or `LEAST` over dates or timestamps, as the values
-/// they are. No reader takes them, no column storing one, and as text
-/// `coalesce(d, 'infinity')` showed the day its first bytes spell. The
-/// result is only shown or compared: an assignment refuses it
-/// ([`from_engine_scale`]).
+/// they are: as text `coalesce(d, 'infinity')` showed the day its first bytes
+/// spell.
 fn infinite_literals(branches: &mut [&mut Expr]) {
     let typed = branches.iter().map(|e| static_type(e));
     let Some(target) = typed.filter(|t| matches!(t, DbType::DATE | DbType::DATETIME)).max_by_key(|t| *t == DbType::DATETIME) else {
@@ -8512,13 +8511,6 @@ pub(crate) fn to_engine_scale(value: Value, field: &SchemaField) -> Result<Value
 /// from zero, as its `numeric → int` cast does.
 pub(crate) fn from_engine_scale(mut value: Value, field: &SchemaField) -> Result<Value, String> {
     use crate::core::value_codec::DECIMAL_SCALE;
-    // No column stores an infinity: refused as its literal is.
-    if let Value::Data { bytes, db_type } = &value
-        && let Some(last) = crate::core::date_input::infinity_of(db_type, bytes)
-        && matches!(field.db_type, DbType::DATE | DbType::DATETIME | DbType::TIMESTAMP)
-    {
-        return Err(crate::core::value_codec::refusal_message(&field.db_type, if last { "infinity" } else { "-infinity" }));
-    }
     // A NUMERIC past 38 digits: stored whole where the column keeps each
     // value's own scale, rounded where it declares one, and as an integer or
     // a float what PostgreSQL's assignment cast makes of it.

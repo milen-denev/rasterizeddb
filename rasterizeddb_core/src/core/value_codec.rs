@@ -830,6 +830,11 @@ pub fn timestamp_wire_us(us: i64) -> i64 {
     if us == i64::MAX || us == i64::MIN { us } else { us.wrapping_sub(PG_EPOCH_OFFSET_US) }
 }
 
+/// [`timestamp_wire_us`]'s other direction; `None` for a time past the range.
+pub fn timestamp_of_wire(pg: i64) -> Option<i64> {
+    if pg == i64::MAX || pg == i64::MIN { Some(pg) } else { pg.checked_add(PG_EPOCH_OFFSET_US) }
+}
+
 #[cfg(test)]
 fn format_timestamp_us_legacy(us: i64) -> String {
     let secs = us.div_euclid(1_000_000);
@@ -4161,6 +4166,12 @@ pub fn refusal_message(db_type: &crate::core::db_type::DbType, literal: &str) ->
             } else {
                 syntax()
             }
+        }
+        // `'1-13'`, `'1:60'`: an interval with a field past its range.
+        DbType::INTERVAL
+            if crate::core::pg_types::parse_interval_in(text, 0) == Err(crate::core::pg_types::IntervalFault::OutOfRange) =>
+        {
+            format!("interval field value out of range: {}", double_quoted(text))
         }
         // `[5,1)`: PostgreSQL's 22000, where the reader once stored `empty`.
         DbType::INT4RANGE | DbType::INT8RANGE | DbType::NUMRANGE | DbType::TSRANGE | DbType::TSTZRANGE | DbType::DATERANGE

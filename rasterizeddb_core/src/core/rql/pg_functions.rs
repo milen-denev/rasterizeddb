@@ -2749,6 +2749,8 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         ToChar if matches!(&args[0], Value::Data { db_type: DbType::INTERVAL, .. }) => {
             text_value(more::to_char_interval(&args[0], &s(1))?)
         }
+        // An infinite time has no text of a template: NULL there.
+        ToChar if matches!(&args[0], Value::Data { bytes, db_type } if crate::core::date_input::infinity_of(db_type, bytes).is_some()) => Value::Null,
         ToChar => text_value(to_char(&args[0], &s(1))?),
         Age => {
             let later = match args.len() {

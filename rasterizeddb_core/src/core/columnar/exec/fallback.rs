@@ -416,7 +416,7 @@ pub async fn rewritten(database: &Arc<Database>, sql: &str, why: &str) -> Option
         // Narrowed by the statement's own conditions on the table, when the
         // engine plans the narrowed read: a copy of the rows it can use.
         let mut planned = Vec::new();
-        let conds = if why == PAST_38 { Vec::new() } else { narrowing(database, sql, t, &labels).unwrap_or_default() };
+        let conds = if why == PAST_38 || why == super::expr::INFINITE_TIME { Vec::new() } else { narrowing(database, sql, t, &labels).unwrap_or_default() };
         for cond in conds {
             if super::describe(database, &format!("{body} WHERE {cond}")).await.is_some() {
                 planned.push(cond);

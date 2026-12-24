@@ -1545,7 +1545,7 @@ fn push_text_param_literal(out: &mut String, oid: i32, text: &str) {
         // column dropped the `+02` of a `timestamptz` value (PostgreSQL
         // converts it, 08:00 for 10:00+02), and a `timestamptz` column
         // applied the zone of a `timestamp` value (PostgreSQL drops it).
-        // Text that is not a timestamp (`infinity`) is left to the reader.
+        // Text that is not a timestamp is left to the reader.
         OID_TIMESTAMPTZ | OID_TIMESTAMP => {
             let us = if oid == OID_TIMESTAMPTZ {
                 crate::core::value_codec::parse_timestamp_us(text)
@@ -1616,20 +1616,16 @@ fn binary_param_literal(oid: i32, raw: &[u8]) -> Result<String, String> {
         }
         // As a text one: with its offset, or a `timestamp`'s bare.
         OID_TIMESTAMP | OID_TIMESTAMPTZ => {
-            // Checked: a value near the type's end (PostgreSQL's infinity)
-            // would wrap to an unrelated instant and be stored as it.
-            let us = be_i64(raw)?.checked_add(PG_EPOCH_OFFSET_US).ok_or("timestamp out of range")?;
+            // Checked: a value near the type's end would wrap to an unrelated
+            // instant and be stored as it.
+            let us = crate::core::value_codec::timestamp_of_wire(be_i64(raw)?).ok_or("timestamp out of range")?;
             // (A bare one under UTC, where both readings are the same.)
             let zoned = oid == OID_TIMESTAMPTZ && !crate::core::session_zone::current().is_utc();
             Ok(quote_literal(&if zoned { crate::core::value_codec::show_timestamptz_us(us) } else { format_timestamp_us(us) }))
         }
         OID_DATE => {
             // Days since 2000-01-01.
-            let days = be_i32(raw)? as i64;
-            let us = days
-                .checked_mul(86_400_000_000)
-                .and_then(|us| us.checked_add(PG_EPOCH_OFFSET_US))
-                .ok_or("date out of range")?;
+            let us = crate::core::date_input::day_start_us(be_i32(raw)?);
             Ok(quote_literal(&format_timestamp_us(us)))
         }
         OID_TIME => {

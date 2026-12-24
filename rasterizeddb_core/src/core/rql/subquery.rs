@@ -2554,7 +2554,7 @@ pub fn compared_subquery_literal(db_type: &DbType, bytes: &[u8], exact_text: boo
     let literal = subquery_literal(db_type, bytes, exact_text)?;
     Some(
         if matches!(db_type, DbType::TIMESTAMP | DbType::DATETIME)
-            && <[u8; 8]>::try_from(bytes).is_ok_and(|b| i64::from_le_bytes(b).rem_euclid(86_400_000_000) != 0)
+            && <[u8; 8]>::try_from(bytes).is_ok_and(|b| !crate::core::date_input::begins_a_day(i64::from_le_bytes(b)))
         {
             format!("{literal}::{}", if *db_type == DbType::TIMESTAMP { "timestamp" } else { "timestamptz" })
         } else {

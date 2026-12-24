@@ -3,9 +3,8 @@
 //! `AM`/`PM`, a time zone by its name or abbreviation, a day's name.
 //!
 //! `value_codec::parse_timestamp_us` and `pg_types::parse_date` read ISO text
-//! first and ask here only for what that refuses. The infinities are not read
-//! here: no column stores one. An expression that only computes with one takes
-//! it from [`infinite`].
+//! first and ask here only for what that refuses. An infinity is the end of its
+//! type's range, as PostgreSQL keeps it ([`infinite`]).
 
 use crate::core::db_type::DbType;
 use crate::core::rql::pg_functions::{Zone, shift_zone};
@@ -37,6 +36,9 @@ enum Moment {
 /// when `apply_zone`, otherwise of a `timestamp`, whose zone is read and
 /// dropped.
 pub fn read_timestamp(text: &str, apply_zone: bool) -> Option<i64> {
+    if let Some(last) = infinity_named(text) {
+        return Some(if last { i64::MAX } else { i64::MIN });
+    }
     let us = match read(text)? {
         Moment::Instant(us) if apply_zone => us,
         Moment::Instant(us) => wall_of(us),
@@ -55,6 +57,9 @@ pub fn read_timestamp(text: &str, apply_zone: bool) -> Option<i64> {
 /// The text as a date, in days since PostgreSQL's epoch. A time and a zone
 /// after it are read and dropped.
 pub fn read_date(text: &str) -> Option<i32> {
+    if let Some(last) = infinity_named(text) {
+        return Some(if last { i32::MAX } else { i32::MIN });
+    }
     let days = match read(text)? {
         Moment::Instant(us) => wall_of(us).div_euclid(DAY_US),
         Moment::Wall { days, .. } => days,
@@ -426,13 +431,35 @@ fn read(text: &str) -> Option<Moment> {
 /// The value of `infinity`, `+infinity` or `-infinity` as a `target`, a date
 /// or a timestamp: the end of its range, as PostgreSQL holds it.
 pub fn infinite(target: &DbType, text: &str) -> Option<Vec<u8>> {
-    let text = text.trim().to_ascii_lowercase();
-    let last = match text.as_str() {
-        "infinity" | "+infinity" => true,
-        "-infinity" => false,
-        _ => return None,
+    infinite_value(target, infinity_named(text)?)
+}
+
+/// Whether `text` says `infinity` (`true`) or `-infinity`. MySQL and SQL
+/// Server have neither, and refuse the word.
+fn infinity_named(text: &str) -> Option<bool> {
+    let text = text.trim();
+    let (last, word) = match text.as_bytes().first()? {
+        b'-' => (false, &text[1..]),
+        b'+' => (true, &text[1..]),
+        _ => (true, text),
     };
-    infinite_value(target, last)
+    (word.eq_ignore_ascii_case("infinity") && !statement_clock::front_end()).then_some(last)
+}
+
+/// The microseconds since 1970 of the midnight that begins a date, `days`
+/// from 2000-01-01. An infinite date is that infinity.
+pub fn day_start_us(days: i32) -> i64 {
+    match days {
+        i32::MAX => i64::MAX,
+        i32::MIN => i64::MIN,
+        _ => (i64::from(days) + i64::from(crate::core::pg_types::PG_EPOCH_DAYS)).saturating_mul(DAY_US),
+    }
+}
+
+/// Whether a timestamp begins its day, so that a date compares with it as
+/// the day it is on. An infinity does: there is an infinite date too.
+pub fn begins_a_day(us: i64) -> bool {
+    us.rem_euclid(DAY_US) == 0 || crate::core::session_zone::is_infinite(us)
 }
 
 /// The later (`last`) or the earlier infinity of a date or a timestamp.
@@ -678,7 +705,7 @@ mod tests {
                 assert_eq!(tz(text).as_deref(), Some(instant), "{text}");
             }
             assert_eq!(ts("today EST").as_deref(), Some("2023-11-14 00:00:00"));
-            for text in ["now 10:00", "epoch 10:00", "now EST", "today tomorrow", "infinity", "today 25:00", "10:00"] {
+            for text in ["now 10:00", "epoch 10:00", "now EST", "today tomorrow", "infinity 10:00", "today 25:00", "10:00"] {
                 assert_eq!((tz(text), date(text)), (None, None), "{text}");
             }
         })

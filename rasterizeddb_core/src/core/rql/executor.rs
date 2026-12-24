@@ -4116,7 +4116,7 @@ pub async fn substitute_in_subqueries(
                     && <[u8; 8]>::try_from(c.data.into_slice()).is_ok_and(|b| {
                         // (An instant in a zone other than UTC is one at any
                         // hour: `subquery::compared_subquery_literal`.)
-                        i64::from_le_bytes(b).rem_euclid(86_400_000_000) != 0
+                        !crate::core::date_input::begins_a_day(i64::from_le_bytes(b))
                             || c.column_type == crate::core::db_type::DbType::DATETIME
                                 && !crate::core::session_zone::current().is_utc()
                     })
@@ -10697,7 +10697,7 @@ fn branch_rows_as(rows: Vec<u8>, columns: Option<&Vec<BranchColumn>>) -> Result<
                     .map_err(|e| unreadable(&e))?,
                 DbType::DATE => {
                     let days = <[u8; 4]>::try_from(cell.data.into_slice()).map(i32::from_be_bytes).map_err(|e| unreadable(&e))?;
-                    (i64::from(days) + i64::from(crate::core::pg_types::PG_EPOCH_DAYS)) * 86_400_000_000
+                    crate::core::date_input::day_start_us(days)
                 }
                 _ => continue,
             };
@@ -16448,7 +16448,7 @@ fn fold_constants_in_predicate_into(text: &str, refused: &mut Option<String>, pe
                 let wall = db_type == crate::core::db_type::DbType::TIMESTAMP || crate::core::rql::zoned::is_wall(&expr);
                 wrap(if !wall {
                     format!("{}::timestamptz", quote_sql(&show_timestamptz_us(us)))
-                } else if us.rem_euclid(86_400_000_000) == 0 {
+                } else if crate::core::date_input::begins_a_day(us) {
                     quote_sql(&format_timestamp_us(us))
                 } else {
                     format!("{}::timestamp", quote_sql(&format_timestamp_us(us)))
@@ -16491,7 +16491,7 @@ fn fold_constants_in_predicate_into(text: &str, refused: &mut Option<String>, pe
                 bytes,
                 db_type: db_type @ (crate::core::db_type::DbType::TIMESTAMP | crate::core::db_type::DbType::DATETIME),
             } if <[u8; 8]>::try_from(bytes.as_slice())
-                .is_ok_and(|b| i64::from_le_bytes(b).rem_euclid(86_400_000_000) != 0) =>
+                .is_ok_and(|b| !crate::core::date_input::begins_a_day(i64::from_le_bytes(b))) =>
             {
                 match crate::core::rql::subquery::value_to_literal(&db_type, &bytes) {
                     Some(literal) => wrap(format!(

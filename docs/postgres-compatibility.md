@@ -270,6 +270,20 @@ path, and `ALTER COLUMN … TYPE` to a narrower precision rounds the stored
 values. A timestamp written with more than six fractional digits is rounded
 to the microsecond, ties to even, as PostgreSQL rounds it (it was cut).
 
+An interval is read in PostgreSQL's forms: units, the SQL standard's (`'1-2'`,
+`'3 4:05:06'`, `INTERVAL '1 2' DAY TO HOUR`) and ISO 8601's, with and without
+its letters. `interval <fields>` says what a number without a unit is, in a cast,
+a typed literal and a value written for such a column: `'5'` is five hours in an
+`interval hour` column, where before 1.2.10 it was stored as none.
+
+A `date`, a `timestamp` and a `timestamptz` hold `infinity` and `-infinity`,
+the ends of their range as in PostgreSQL, on the wire too. An interval has no
+infinity here, and a `numeric` none, so `'infinity'::interval`, `age` and the
+difference of two infinite timestamps are refused, and `extract` of a field that
+only grows (`year`, `epoch`, `julian`) is too. Releases before 1.2.10 refused
+to store an infinity. The MySQL and SQL Server front ends have none: they refuse the
+word, and show one stored by a PostgreSQL client as the word.
+
 A `bit(n)` column takes bit strings of exactly `n` bits (22026) and a `bit
 varying(n)` one up to `n` (22001), on every write path; the length is in
 `format_type`, `information_schema` and a dump. A bare `bit` is `bit(1)` in

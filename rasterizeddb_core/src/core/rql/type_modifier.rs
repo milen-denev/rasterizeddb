@@ -828,6 +828,10 @@ pub fn round_time_bytes(db_type: &crate::core::db_type::DbType, bytes: &[u8], pr
         // `timestamp(0)[]` elements are typed so; a column is `DATETIME`).
         DbType::DATETIME | DbType::TIMESTAMP => {
             let raw = <[u8; 8]>::try_from(bytes).ok()?;
+            // An infinity has no digits to round.
+            if crate::core::session_zone::is_infinite(i64::from_le_bytes(raw)) {
+                return Some(raw.to_vec());
+            }
             let offset = crate::core::value_codec::PG_EPOCH_OFFSET_US;
             let pg = i64::from_le_bytes(raw).wrapping_sub(offset);
             let rounded = round_sqlserver_micros(pg, precision).unwrap_or_else(|| round_micros(pg, precision & PRECISION_DIGITS));
@@ -987,6 +991,31 @@ fn parse_interval_fields(text: &str) -> Option<Result<TextTypmod, String>> {
         Some(Err(_)) => return Some(Err(format!("invalid type modifier '{}'", digits.unwrap_or_default()))),
     };
     Some(Ok(TextTypmod::Precision(precision | (range << INTERVAL_FIELDS_SHIFT))))
+}
+
+/// `value`, a literal written for `field`, with the units an `interval
+/// <fields>` column gives it: `'5'` is five hours in an `interval hour` one.
+/// It was read as five seconds and cut to none.
+pub(crate) fn in_declared_fields<'a>(value: &'a str, field: &crate::core::row::schema::SchemaField) -> std::borrow::Cow<'a, str> {
+    use crate::core::pg_types::{encode_interval, format_interval, parse_interval, parse_interval_in};
+    use std::borrow::Cow;
+    let written = value.trim();
+    if field.db_type != crate::core::db_type::DbType::INTERVAL || !(written.starts_with('\'') && written.ends_with('\'')) {
+        return Cow::Borrowed(value);
+    }
+    let Some(TextTypmod::Precision(p)) = field.text_typmod() else { return Cow::Borrowed(value) };
+    let range = p >> INTERVAL_FIELDS_SHIFT;
+    if range == 0 {
+        return Cow::Borrowed(value);
+    }
+    let text = crate::core::value_codec::unquote_sql(written);
+    match parse_interval_in(&text, range) {
+        Ok(read) if parse_interval(&text) != Some(read) => match format_interval(&encode_interval(read)) {
+            Some(said) => Cow::Owned(format!("'{said}'")),
+            None => Cow::Borrowed(value),
+        },
+        _ => Cow::Borrowed(value),
+    }
 }
 
 /// `iv` cut to the fields `range` keeps, as PostgreSQL's assignment to

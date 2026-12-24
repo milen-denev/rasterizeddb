@@ -3384,7 +3384,7 @@ pub fn typed_literals_as_casts(sql: &str) -> Option<String> {
                     // in a select list it became the column's alias and the
                     // number was read as seconds, so `d - INTERVAL '90' DAY`
                     // answered `d`. A body with its own units, or a range
-                    // (`'1-2' YEAR TO MONTH`), is still left alone.
+                    // (`'1 2' DAY TO HOUR`), is the interval it says.
                     let body = &sql[quote + 1..close - 1];
                     let digits = body.strip_prefix(['-', '+']).unwrap_or(body);
                     let whole = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
@@ -3392,7 +3392,13 @@ pub fn typed_literals_as_casts(sql: &str) -> Option<String> {
                     let range = rest.get(..2).is_some_and(|w| w.eq_ignore_ascii_case("TO"))
                         && rest.as_bytes().get(2).is_none_or(|b| !is_identifier_byte(*b));
                     if !whole || range {
-                        return None;
+                        // MySQL's `INTERVAL '1.5' DAY` is read by its own
+                        // rules.
+                        if crate::core::statement_clock::front_end() {
+                            return None;
+                        }
+                        let (said, used) = crate::core::rql::type_names::interval_of_fields(body, after)?;
+                        return Some((quote, close + skipped + used, *cast, modifier, Some(format!("'{said}'"))));
                     }
                     let end = close + skipped + next.len();
                     return Some((quote, end, *cast, modifier, Some(format!("'{body} {}'", field.to_ascii_lowercase()))));
@@ -8066,13 +8072,17 @@ mod tests {
             Some("SELECT d - '90 day'::interval AS x FROM t WHERE d < '1995-01-01'::date + '3 month'::interval")
         );
         assert_eq!(t("SELECT interval '-1' year").as_deref(), Some("SELECT '-1 year'::interval"));
+        // A range, a fraction and units of its own, cut to the fields named.
+        assert_eq!(
+            t("SELECT INTERVAL '1-2' YEAR TO MONTH, INTERVAL '1 2:03:04.567' DAY TO SECOND(1) s, INTERVAL '1.5' DAY").as_deref(),
+            Some("SELECT '1 year 2 mons'::interval, '1 day 02:03:04.6'::interval s, '1 day'::interval")
+        );
         assert_eq!(
             t("SELECT bit '101', bit(3) '1010', bit varying (2)'11', numeric(5, 2) '1.234', char 'a' FROM t").as_deref(),
             Some("SELECT '101'::\"bit\", '1010'::bit(3), '11'::varbit(2), '1.234'::numeric(5, 2), 'a'::bpchar FROM t")
         );
         // Left alone: no typed literal, a type word in a string, a column
-        // named like a type, AT TIME ZONE, an interval field qualifier on
-        // anything but a whole number, an
+        // named like a type, AT TIME ZONE, an interval that is none, an
         // escape string, a cast already, a comment, a quoted identifier.
         for sql in [
             "SELECT a FROM t",
@@ -8081,9 +8091,8 @@ mod tests {
             "SELECT count(1) 'x', char(k) 'y', numeric(5, 2), 'z'",
             "SELECT ts AT TIME ZONE 'UTC' FROM t",
             "SET TIME ZONE 'UTC'",
-            "SELECT INTERVAL '1 day' DAY",
-            "SELECT INTERVAL '1.5' DAY",
-            "SELECT INTERVAL '1-2' YEAR TO MONTH",
+            "SELECT INTERVAL 'x' DAY",
+            "SELECT INTERVAL '1-13' YEAR TO MONTH",
             "SELECT DATE E'2024-01-02'",
             "SELECT '1'::int, x::date",
             "SELECT 1 -- DATE '2024'\n",

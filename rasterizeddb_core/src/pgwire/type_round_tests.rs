@@ -924,3 +924,134 @@ async fn a_collation_is_made_used_and_dropped() {
     ])
     .await;
 }
+
+/// An interval in the SQL standard's forms, a number read by the fields its
+/// type names, and the same of a value written for such a column.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interval_is_read_in_the_standards_forms() {
+    answers(&["CREATE TABLE iv (id int, s interval, t text){u}", "INSERT INTO iv VALUES (1, '1-2', '1-2'), (2, '3 4:05:06', '2 1:00')"], &[
+        ("SELECT id, s, t::interval FROM iv ORDER BY id", "1|1 year 2 mons|1 year 2 mons / 2|3 days 04:05:06|2 days 01:00:00"),
+        ("SELECT id FROM iv WHERE s = '1-2'", "1"),
+        ("SELECT id FROM iv WHERE s = INTERVAL '1-2' YEAR TO MONTH", "1"),
+        ("SELECT '1 2'::interval day to hour, '1 2:03'::interval day to minute", "1 day 02:00:00|1 day 02:03:00"),
+        ("SELECT INTERVAL '1 2' DAY TO HOUR AS a, INTERVAL '2:03' MINUTE TO SECOND b", "1 day 02:00:00|00:02:03"),
+        ("SELECT INTERVAL '1.5' DAY, INTERVAL '1 day 2 hours' DAY, INTERVAL '3.126' SECOND(2)", "1 day|1 day|00:00:03.13"),
+        ("SELECT '1-2'::interval year, '1 day 2:03'::interval hour", "1 year|1 day 02:00:00"),
+        ("SELECT date '2024-01-31' + INTERVAL '1-1' YEAR TO MONTH", "2025-02-28 00:00:00"),
+        ("SELECT id FROM iv WHERE s < INTERVAL '4 0' DAY TO HOUR", "2"),
+        ("SELECT '1 2'::interval", "!22007 invalid input syntax for type interval: \"1 2\""),
+        ("SELECT '1-13'::interval", "!22015 interval field value out of range: \"1-13\""),
+        ("SELECT id FROM iv WHERE s = '1:60'", "!22015 interval field value out of range: \"1:60\""),
+    ])
+    .await;
+    once_in(
+        &storages(),
+        &["CREATE TABLE ivf (h interval hour, ms interval minute to second, ym interval year to month, dh interval day to hour DEFAULT '5 6'){u}"],
+        &[
+            ("INSERT INTO ivf VALUES ('5', '2:03', '1-2', '1 2')", ""),
+            ("INSERT INTO ivf (h) VALUES ('5'::interval), ('1 day 2:03')", ""),
+            (
+                "SELECT * FROM ivf ORDER BY dh, h",
+                "05:00:00|00:02:03|1 year 2 mons|1 day 02:00:00 / 00:00:00|NULL|NULL|5 days 06:00:00 / 1 day 02:00:00|NULL|NULL|5 days 06:00:00",
+            ),
+        ],
+    )
+    .await;
+}
+
+const INFINITE: &[&str] = &[
+    "CREATE TABLE inf (id int, d date, t timestamp, z timestamptz){u}",
+    "INSERT INTO inf VALUES (1, 'infinity', 'infinity', 'infinity'), (2, '-infinity', '-infinity', '-infinity'), \
+     (3, '2024-01-01', '2024-01-01', '2024-01-01'), (4, NULL, NULL, NULL)",
+];
+
+/// An infinite date or timestamp is a value like another: stored, sorted,
+/// compared, cast, and itself whatever is added to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_infinite_date_or_timestamp_is_a_value() {
+    answers(INFINITE, &[
+        (
+            "SELECT * FROM inf ORDER BY d, id",
+            "2|-infinity|-infinity|-infinity / 3|2024-01-01|2024-01-01 00:00:00|2024-01-01 00:00:00+00 / 1|infinity|infinity|infinity / \
+             4|NULL|NULL|NULL",
+        ),
+        ("SELECT id FROM inf ORDER BY t DESC NULLS LAST", "1 / 3 / 2 / 4"),
+        ("SELECT id FROM inf WHERE d = 'infinity'", "1"),
+        ("SELECT id FROM inf WHERE t < 'infinity' ORDER BY id", "2 / 3"),
+        ("SELECT id FROM inf WHERE z >= 'infinity'::timestamptz ORDER BY id", "1"),
+        ("SELECT id FROM inf WHERE d > '-infinity'::date ORDER BY id", "1 / 3"),
+        ("SELECT id FROM inf WHERE d = t ORDER BY id", "1 / 2 / 3"),
+        ("SELECT id FROM inf WHERE d BETWEEN '-infinity' AND '2024-01-01' ORDER BY id", "2 / 3"),
+        ("SELECT id FROM inf WHERE d IN ('infinity', '2024-01-01') ORDER BY id", "1 / 3"),
+        ("SELECT id FROM inf WHERE t = 'infinity'::timestamp - interval '1 day' ORDER BY id", "1"),
+        ("SELECT count(*) FROM inf WHERE d <> '-infinity'", "2"),
+        ("SELECT id, isfinite(d), isfinite(t), isfinite(z) FROM inf ORDER BY id", "1|f|f|f / 2|f|f|f / 3|t|t|t / 4|NULL|NULL|NULL"),
+        (
+            "SELECT id, d + 1, d - 1, t + interval '1 day', z - interval '1 mon' FROM inf ORDER BY id",
+            "1|infinity|infinity|infinity|infinity / 2|-infinity|-infinity|-infinity|-infinity / \
+             3|2024-01-02|2023-12-31|2024-01-02 00:00:00|2023-12-01 00:00:00+00 / 4|NULL|NULL|NULL|NULL",
+        ),
+        ("SELECT id, d::timestamp, t::date, z::timestamp, d::text FROM inf WHERE id < 3 ORDER BY id", "1|infinity|infinity|infinity|infinity / 2|-infinity|-infinity|-infinity|-infinity"),
+        ("SELECT id, date_trunc('day', t), date_part('hour', t) FROM inf ORDER BY id", "1|infinity|NULL / 2|-infinity|NULL / 3|2024-01-01 00:00:00|0 / 4|NULL|NULL"),
+        ("SELECT id, extract(day from d), extract(month from t) FROM inf ORDER BY id", "1|NULL|NULL / 2|NULL|NULL / 3|1|1 / 4|NULL|NULL"),
+        ("SELECT id, to_char(t, 'YYYY-MM-DD') FROM inf ORDER BY id", "1|NULL / 2|NULL / 3|2024-01-01 / 4|NULL"),
+        ("SELECT min(d), max(d), min(t), max(z) FROM inf", "-infinity|infinity|-infinity|infinity"),
+        ("SELECT d, count(*) FROM inf GROUP BY d ORDER BY d", "-infinity|1 / 2024-01-01|1 / infinity|1 / NULL|1"),
+        ("SELECT DISTINCT t FROM inf ORDER BY t", "-infinity / 2024-01-01 00:00:00 / infinity / NULL"),
+        ("SELECT a.id FROM inf a JOIN inf b ON a.d = b.t ORDER BY a.id", "1 / 2 / 3"),
+        ("SELECT to_json(d), to_jsonb(t) FROM inf WHERE id = 1", "\"infinity\"|\"infinity\""),
+        ("SELECT array_agg(d ORDER BY id) FROM inf", "{infinity,-infinity,2024-01-01,NULL}"),
+        ("SELECT d FROM inf WHERE id = 1 UNION ALL SELECT t::date FROM inf WHERE id = 2", "infinity / -infinity"),
+    ])
+    .await;
+}
+
+/// The same of constants, ranges and arrays, and what has no answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_infinite_constant_is_read_and_shown() {
+    answers_in(&[""], &[], &[
+        ("SELECT DATE 'infinity', TIMESTAMP '-infinity', TIMESTAMPTZ 'infinity'", "infinity|-infinity|infinity"),
+        ("SELECT ' InFinity '::date, '+infinity'::timestamp, 'infinity'::timestamp(0)", "infinity|infinity|infinity"),
+        ("SELECT 'infinity'::date + interval '1 day', 'infinity'::date + time '10:00'", "infinity|infinity"),
+        ("SELECT 'infinity'::date = 'infinity'::timestamp, 'infinity'::timestamptz = 'infinity'::date", "t|t"),
+        ("SELECT now() < 'infinity', current_date > '-infinity'", "t|t"),
+        ("SELECT greatest('infinity'::date, '2024-01-01'), 'infinity'::timestamptz AT TIME ZONE 'Europe/Sofia'", "infinity|infinity"),
+        ("SELECT date_bin('1 day', 'infinity'::timestamp, '2024-01-01'::timestamp)", "infinity"),
+        ("SELECT daterange('2024-01-01', 'infinity')", "[2024-01-01,infinity)"),
+        ("SELECT daterange('2024-01-01', 'infinity') @> 'infinity'::date, daterange('2024-01-01', 'infinity', '[]') @> 'infinity'::date", "f|t"),
+        ("SELECT '{infinity,2024-01-01}'::date[], ARRAY['-infinity'::timestamp]", "{infinity,2024-01-01}|{-infinity}"),
+        ("SELECT 'infinity'::date - '2024-01-01'::date", "!22008 cannot subtract infinite dates"),
+        ("SELECT 'inf'::date", "!22007 invalid input syntax for type date: \"inf\""),
+        ("SELECT 'infinity'::time", "!22007 invalid input syntax for type time: \"infinity\""),
+    ])
+    .await;
+}
+
+/// A partition whose bound is an infinite date, and an infinity bound to a
+/// parameter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_infinite_date_goes_to_its_partition() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE ip (id int, d date) PARTITION BY RANGE (d)",
+        "CREATE TABLE ip_1 PARTITION OF ip FOR VALUES FROM (MINVALUE) TO ('2024-01-01')",
+        "CREATE TABLE ip_2 PARTITION OF ip FOR VALUES FROM ('2024-01-01') TO ('infinity')",
+        "CREATE TABLE ip_3 PARTITION OF ip FOR VALUES FROM ('infinity') TO (MAXVALUE)",
+        "INSERT INTO ip VALUES (1, 'infinity'), (2, '-infinity'), (3, '2024-05-05')",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, values, expected) in [
+        ("SELECT id FROM ip_1", &[][..], "2"),
+        ("SELECT id FROM ip_2", &[], "3"),
+        ("SELECT id FROM ip_3", &[], "1"),
+        ("SELECT id FROM ip WHERE d = 'infinity'", &[], "1"),
+        ("SELECT id FROM ip WHERE d < 'infinity' ORDER BY id", &[], "2 / 3"),
+        ("SELECT id FROM ip WHERE d = $1", &["infinity"], "1"),
+        ("SELECT id FROM ip WHERE d <= $1", &["-infinity"], "2"),
+        ("SELECT max(d) FROM ip", &[], "infinity"),
+    ] {
+        assert_eq!(said(bound(&db, &mut s, sql, values).await), expected, "{sql}");
+    }
+}

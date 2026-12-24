@@ -120,140 +120,429 @@ pub struct Interval {
     pub micros: i64,
 }
 
-/// Parses a PostgreSQL interval literal.
-///
-/// Three input styles are accepted, which between them cover what a client or a
-/// dump actually emits:
-///
-/// * unit form — `'1 year 2 mons 3 days 04:05:06'`, `'-2 days'`, `'1.5 hours'`
-/// * ISO 8601 — `'P1Y2M3DT4H5M6S'`
-/// * bare clock — `'04:05:06.5'`, `'-04:05:06'`
-pub fn parse_interval(text: &str) -> Option<Interval> {
-    let text = text.trim();
-    if text.is_empty() {
-        return None;
-    }
-    if text.starts_with('P') || text.starts_with('p') {
-        return parse_iso_interval(text);
+/// Why a text is no interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntervalFault {
+    /// Not written as one.
+    Syntax,
+    /// Written as one, with a field past what it can hold: `'1-13'` has
+    /// thirteen months, `'1:60'` sixty minutes.
+    OutOfRange,
+}
+
+/// The units an interval's fields are written in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unit {
+    Microsecond,
+    Millisecond,
+    Second,
+    Minute,
+    Hour,
+    Day,
+    Week,
+    Month,
+    Year,
+    Decade,
+    Century,
+    Millennium,
+}
+
+impl Unit {
+    fn named(word: &str) -> Option<Unit> {
+        let word = word.to_ascii_lowercase();
+        Some(match word.as_str() {
+            "us" | "usec" | "usecs" | "usecond" | "useconds" | "microsecond" | "microseconds" => Unit::Microsecond,
+            "ms" | "msec" | "msecs" | "msecond" | "mseconds" | "millisecond" | "milliseconds" => Unit::Millisecond,
+            "s" | "sec" | "secs" | "second" | "seconds" => Unit::Second,
+            "m" | "mm" | "min" | "mins" | "minute" | "minutes" => Unit::Minute,
+            "h" | "hr" | "hrs" | "hour" | "hours" => Unit::Hour,
+            "d" | "day" | "days" => Unit::Day,
+            "w" | "week" | "weeks" => Unit::Week,
+            "mo" | "mos" | "mon" | "mons" | "month" | "months" => Unit::Month,
+            "y" | "yr" | "yrs" | "year" | "years" => Unit::Year,
+            "dec" | "decs" | "decade" | "decades" => Unit::Decade,
+            "c" | "cent" | "century" | "centuries" => Unit::Century,
+            "mil" | "mils" | "millennium" | "millenniums" | "millennia" | "millenium" | "milleniums" => Unit::Millennium,
+            _ => return None,
+        })
     }
 
-    let mut out = Interval::default();
-    let mut seen_any = false;
-    // `ago` reverses the whole interval, which is how PostgreSQL prints a
-    // negative one in the `postgres` datestyle.
-    let mut negate_all = false;
+    /// The bits of the fields a number of this unit fills. A field is given
+    /// once: `'1 day 2 days'` is no interval. Seconds with a fraction fill
+    /// the milliseconds and microseconds too.
+    fn fills(self, fraction: bool) -> u32 {
+        match self {
+            Unit::Second if fraction => CLOCK_SECONDS,
+            unit => 1 << unit as u32,
+        }
+    }
+}
 
-    let mut tokens = text.split_whitespace().peekable();
-    while let Some(token) = tokens.next() {
-        if token.eq_ignore_ascii_case("ago") {
-            negate_all = true;
+const CLOCK_SECONDS: u32 = 1 << Unit::Microsecond as u32 | 1 << Unit::Millisecond as u32 | 1 << Unit::Second as u32;
+const CLOCK: u32 = CLOCK_SECONDS | 1 << Unit::Minute as u32 | 1 << Unit::Hour as u32;
+const DAY_US: f64 = 86_400_000_000.0;
+
+/// `fraction` of `scale` microseconds added, a half rounded toward zero.
+fn add_part_of_micros(out: &mut Interval, fraction: f64, scale: f64) -> Option<()> {
+    let part = fraction * scale;
+    let mut micros = part as i64;
+    let rest = part - micros as f64;
+    if rest > 0.5 {
+        micros += 1;
+    } else if rest < -0.5 {
+        micros -= 1;
+    }
+    out.micros = out.micros.checked_add(micros)?;
+    Some(())
+}
+
+/// `whole` and `fraction` of one unit added, as PostgreSQL spreads them: a
+/// part of a year is whole months, one of a month is days of thirty to the
+/// month, one of a day is time. `None` past what an interval holds.
+fn add_units(out: &mut Interval, whole: i64, fraction: f64, unit: Unit) -> Option<()> {
+    let days = |out: &mut Interval, n: i64| -> Option<()> {
+        out.days = out.days.checked_add(i32::try_from(n).ok()?)?;
+        Some(())
+    };
+    let part_of_days = |out: &mut Interval, scale: f64| -> Option<()> {
+        let part = fraction * scale;
+        days(out, part.trunc() as i64)?;
+        add_part_of_micros(out, part - part.trunc(), DAY_US)
+    };
+    let years = |out: &mut Interval, scale: i64| -> Option<()> {
+        let months = whole.checked_mul(scale * 12)?.checked_add((fraction * (scale * 12) as f64).round_ties_even() as i64)?;
+        out.months = out.months.checked_add(i32::try_from(months).ok()?)?;
+        Some(())
+    };
+    let micros = |out: &mut Interval, scale: i64| -> Option<()> {
+        out.micros = out.micros.checked_add(whole.checked_mul(scale)?)?;
+        add_part_of_micros(out, fraction, scale as f64)
+    };
+    match unit {
+        Unit::Microsecond => micros(out, 1),
+        Unit::Millisecond => micros(out, 1_000),
+        Unit::Second => micros(out, 1_000_000),
+        Unit::Minute => micros(out, 60_000_000),
+        Unit::Hour => micros(out, 3_600_000_000),
+        Unit::Day => {
+            days(out, whole)?;
+            add_part_of_micros(out, fraction, DAY_US)
+        }
+        Unit::Week => {
+            days(out, whole.checked_mul(7)?)?;
+            part_of_days(out, 7.0)
+        }
+        Unit::Month => {
+            out.months = out.months.checked_add(i32::try_from(whole).ok()?)?;
+            part_of_days(out, 30.0)
+        }
+        Unit::Year => years(out, 1),
+        Unit::Decade => years(out, 10),
+        Unit::Century => years(out, 100),
+        Unit::Millennium => years(out, 1_000),
+    }
+}
+
+/// One word of an interval's text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IntervalToken<'a> {
+    /// A number, a clock or a `years-months`, with its sign apart.
+    Number { negative: bool, text: &'a str },
+    Word(&'a str),
+}
+
+/// The words of an interval's text: `1day` is two, a sign may stand off its
+/// number, and punctuation that is part of neither is passed over.
+fn interval_tokens(text: &str) -> Option<Vec<IntervalToken<'_>>> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let run = |from: usize, keep: fn(&u8) -> bool| from + bytes[from..].iter().take_while(|b| keep(b)).count();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() {
+            let end = run(i, u8::is_ascii_alphabetic);
+            // `1y2mon` is read there and `1year2mons` is not: only the short
+            // units may be followed by a number at once.
+            let short = ["d", "dec", "h", "m", "mm", "mon", "s", "y"].iter().any(|u| text[i..end].eq_ignore_ascii_case(u));
+            match bytes.get(end) {
+                Some(b'-' | b'/' | b'.') => return None,
+                Some(b'+' | b'0'..=b'9') if !short => return None,
+                _ => {}
+            }
+            out.push(IntervalToken::Word(&text[i..end]));
+            i = end;
             continue;
         }
-        // A clock component stands alone: `04:05:06` carries its own units.
-        if token.contains(':') {
-            let (micros, _) = parse_clock(token)?;
-            out.micros = out.micros.checked_add(micros)?;
-            seen_any = true;
+        let signed = matches!(b, b'+' | b'-');
+        let start = if signed { run(i + 1, u8::is_ascii_whitespace) } else { i };
+        if bytes.get(start).is_some_and(|b| b.is_ascii_digit() || *b == b'.') {
+            let end = run(start, |b| b.is_ascii_digit() || matches!(b, b':' | b'.' | b'-' | b'/'));
+            out.push(IntervalToken::Number { negative: b == b'-', text: &text[start..end] });
+            i = end;
             continue;
         }
-        // `1year` with no space, as well as `1 year`.
-        let split_at = token
-            .char_indices()
-            .find(|(i, c)| c.is_ascii_alphabetic() && *i > 0)
-            .map(|(i, _)| i);
-        let (number, inline_unit) = match split_at {
-            Some(i) => (&token[..i], Some(&token[i..])),
-            None => (token, None),
-        };
-        let value: f64 = number.parse().ok()?;
-        // A number with nothing after it is seconds, as PostgreSQL reads
-        // `'0'`, `'5'` or `'1 day 5'`; it was refused as invalid input.
-        let unit = match inline_unit {
-            Some(u) => u.to_string(),
-            None => tokens.next().unwrap_or("seconds").to_string(),
-        };
-        apply_unit(&mut out, value, unit.trim_end_matches(','))?;
-        seen_any = true;
-    }
-
-    if !seen_any {
-        return None;
-    }
-    if negate_all {
-        out.months = out.months.checked_neg()?;
-        out.days = out.days.checked_neg()?;
-        out.micros = out.micros.checked_neg()?;
+        if signed || !(b.is_ascii_whitespace() || b.is_ascii_punctuation()) {
+            return None;
+        }
+        i += 1;
     }
     Some(out)
 }
 
-/// Adds `value` of one named unit to an interval.
-///
-/// A fractional larger unit spills downward exactly as PostgreSQL spills it:
-/// `1.5 months` is one month plus fifteen days, because a month is defined as
-/// thirty days for this purpose alone.
-fn apply_unit(out: &mut Interval, value: f64, unit: &str) -> Option<()> {
-    let unit = unit.trim().to_ascii_lowercase();
-    // The unit as written first, then its plural with one `s` taken off.
-    // Every trailing `s` was taken off, so `ms` read as `m` (`'5 ms'` was
-    // five minutes, not five milliseconds) and `s` and `us` as nothing.
-    let unit = match unit.as_str() {
-        "s" | "ms" | "us" | "msec" | "msecs" | "usec" | "usecs" => unit.as_str(),
-        u => u.strip_suffix('s').filter(|t| !t.is_empty()).unwrap_or(u),
+/// A clock of an interval, in microseconds. Of two fields, `2:03` is hours
+/// and minutes; with a fraction, or where the type is `interval minute to
+/// second`, minutes and seconds.
+fn interval_clock(text: &str, range: u32) -> Result<i64, IntervalFault> {
+    use IntervalFault::{OutOfRange, Syntax};
+    let whole = |t: &str| -> Result<i64, IntervalFault> {
+        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Syntax);
+        }
+        t.parse().map_err(|_| OutOfRange)
     };
-    let unit = match unit {
-        "msecs" => "msec",
-        "usecs" => "usec",
-        u => u,
+    let (clock, fraction) = match text.split_once('.') {
+        Some((clock, digits)) => (clock, Some(digits)),
+        None => (text, None),
     };
-    let (months_per, days_per, micros_per) = match unit {
-        // With PostgreSQL's abbreviations: `mil`, `c` and `cent`, `dec`, and
-        // `mm` for a minute below.
-        "millennium" | "millennia" | "millenium" | "mil" => (12_000.0, 0.0, 0.0),
-        "century" | "centurie" | "cent" | "c" => (1_200.0, 0.0, 0.0),
-        "decade" | "decade_" | "dec" => (120.0, 0.0, 0.0),
-        "year" | "yr" | "y" => (12.0, 0.0, 0.0),
-        "month" | "mon" | "mo" => (1.0, 0.0, 0.0),
-        "week" | "w" => (0.0, 7.0, 0.0),
-        "day" | "d" => (0.0, 1.0, 0.0),
-        "hour" | "hr" | "h" => (0.0, 0.0, 3_600_000_000.0),
-        "minute" | "min" | "m" | "mm" => (0.0, 0.0, 60_000_000.0),
-        "second" | "sec" | "s" => (0.0, 0.0, 1_000_000.0),
-        "millisecond" | "msec" | "ms" => (0.0, 0.0, 1_000.0),
-        "microsecond" | "usec" | "us" => (0.0, 0.0, 1.0),
-        _ => return None,
+    let micros = match fraction {
+        None | Some("") => 0,
+        Some(digits) => {
+            whole(&digits[..digits.len().min(18)])?;
+            if !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(Syntax);
+            }
+            (format!("0.{digits}").parse::<f64>().map_err(|_| Syntax)? * 1e6).round_ties_even() as i64
+        }
     };
-
-    if months_per > 0.0 {
-        let total = value * months_per;
-        let whole = total.trunc();
-        out.months = out.months.checked_add(whole as i32)?;
-        // The remainder of a month is thirty days, then the remainder of a day
-        // is twenty-four hours.
-        let rest_days = (total - whole) * 30.0;
-        spill_days(out, rest_days)?;
-    } else if days_per > 0.0 {
-        let total = value * days_per;
-        let whole = total.trunc();
-        out.days = out.days.checked_add(whole as i32)?;
-        out.micros = out
-            .micros
-            .checked_add(((total - whole) * 86_400_000_000.0).round() as i64)?;
-    } else {
-        out.micros = out
-            .micros
-            .checked_add((value * micros_per).round() as i64)?;
+    let parts: Vec<&str> = clock.split(':').collect();
+    let (hours, minutes, seconds) = match parts.as_slice() {
+        [m, s] if range == INTERVAL_MINUTE_TO_SECOND || fraction.is_some() => (0, whole(m)?, whole(s)?),
+        [h, m] => (whole(h)?, if m.is_empty() { 0 } else { whole(m)? }, 0),
+        [h, m, s] => (whole(h)?, if m.is_empty() { 0 } else { whole(m)? }, whole(s)?),
+        _ => return Err(Syntax),
+    };
+    if minutes > 59 || seconds > 60 {
+        return Err(OutOfRange);
     }
-    Some(())
+    hours
+        .checked_mul(3_600_000_000)
+        .and_then(|us| us.checked_add(minutes * 60_000_000 + seconds * 1_000_000 + micros))
+        .ok_or(OutOfRange)
 }
 
-fn spill_days(out: &mut Interval, days: f64) -> Option<()> {
-    let whole = days.trunc();
-    out.days = out.days.checked_add(whole as i32)?;
-    out.micros = out
-        .micros
-        .checked_add(((days - whole) * 86_400_000_000.0).round() as i64)?;
-    Some(())
+/// `interval minute to second`, as `type_modifier` numbers the ranges.
+const INTERVAL_MINUTE_TO_SECOND: u32 = 13;
+
+/// The whole part and the fraction of a number, without its sign.
+fn interval_number(text: &str) -> Result<(i64, f64), IntervalFault> {
+    let (whole, digits) = text.split_once('.').unwrap_or((text, ""));
+    if whole.is_empty() && digits.is_empty() || !whole.bytes().chain(digits.bytes()).all(|b| b.is_ascii_digit()) {
+        return Err(IntervalFault::Syntax);
+    }
+    let value = if whole.is_empty() { 0 } else { whole.parse().map_err(|_| IntervalFault::OutOfRange)? };
+    let fraction = if digits.is_empty() { 0.0 } else { format!("0.{digits}").parse().map_err(|_| IntervalFault::Syntax)? };
+    Ok((value, fraction))
+}
+
+/// Parses a PostgreSQL interval literal.
+///
+/// What a client or a dump writes: units (`'1 year 2 mons 3 days 04:05:06'`,
+/// `'1.5 hours'`), the SQL standard's (`'1-2'`, `'3 4:05:06'`), a clock
+/// alone, and ISO 8601 (`'P1Y2M3DT4H5M6S'`).
+pub fn parse_interval(text: &str) -> Option<Interval> {
+    parse_interval_in(text, 0).ok()
+}
+
+/// [`parse_interval`] of a text for `interval <fields>`, `range` numbering
+/// the fields as `type_modifier` does, 0 for none. The last field names what
+/// a number without a unit is: `'1 2'` is a day and two hours as `day to
+/// hour`, and nothing alone.
+///
+/// Read from its end, as PostgreSQL's `DecodeInterval` reads it: a unit is
+/// met before its number, and after a clock or hours the next number is days.
+pub fn parse_interval_in(text: &str, range: u32) -> Result<Interval, IntervalFault> {
+    use IntervalFault::{OutOfRange, Syntax};
+    let text = text.trim();
+    if text.starts_with(['P', 'p']) {
+        return parse_iso_interval(text);
+    }
+    let tokens = interval_tokens(text).ok_or(Syntax)?;
+    let mut out = Interval::default();
+    // The unit of the next number: the word read last, or what follows from
+    // the number read last.
+    let mut unit: Option<Unit> = None;
+    let mut awaits_its_number = false;
+    let mut ago = false;
+    let mut filled = 0u32;
+    for (at, token) in tokens.iter().enumerate().rev() {
+        let fills = match *token {
+            IntervalToken::Word(word) => {
+                if awaits_its_number {
+                    return Err(Syntax);
+                }
+                if word.eq_ignore_ascii_case("ago") {
+                    // It turns the whole around, and stands at the end.
+                    if at + 1 != tokens.len() || at == 0 {
+                        return Err(Syntax);
+                    }
+                    // `'5 ago'` has no unit, `'1:00 ago'` needs none.
+                    if let Some(IntervalToken::Number { text, .. }) = tokens.get(at - 1)
+                        && !text.contains([':', '-'])
+                    {
+                        return Err(Syntax);
+                    }
+                    ago = true;
+                    continue;
+                }
+                unit = Some(Unit::named(word).ok_or(Syntax)?);
+                awaits_its_number = true;
+                continue;
+            }
+            IntervalToken::Number { negative, text } if text.contains(':') => {
+                // `'2:00 days'` is no number of days.
+                if awaits_its_number {
+                    return Err(Syntax);
+                }
+                let micros = interval_clock(text, range)?;
+                out.micros = out.micros.checked_add(if negative { -micros } else { micros }).ok_or(OutOfRange)?;
+                unit = Some(Unit::Day);
+                CLOCK
+            }
+            IntervalToken::Number { negative, text } => {
+                let sign = if negative { -1 } else { 1 };
+                awaits_its_number = false;
+                if let Some((years, months)) = text.split_once('-') {
+                    let number = |t: &str| -> Result<i64, IntervalFault> {
+                        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+                            return Err(Syntax);
+                        }
+                        t.parse().map_err(|_| OutOfRange)
+                    };
+                    let (years, months) = (number(years)?, number(months)?);
+                    if months >= 12 {
+                        return Err(OutOfRange);
+                    }
+                    let whole = years.checked_mul(12).and_then(|y| y.checked_add(months)).ok_or(OutOfRange)?;
+                    add_units(&mut out, sign * whole, 0.0, Unit::Month).ok_or(OutOfRange)?;
+                    unit = Some(Unit::Month);
+                    Unit::Month.fills(false)
+                } else {
+                    // `'-.5 days'` is refused there: a sign is followed by a
+                    // digit.
+                    if negative && text.starts_with('.') {
+                        return Err(Syntax);
+                    }
+                    let (whole, fraction) = interval_number(text)?;
+                    let of = unit.unwrap_or(match range {
+                        1 => Unit::Year,
+                        2 | 7 => Unit::Month,
+                        3 => Unit::Day,
+                        4 | 8 => Unit::Hour,
+                        5 | 9 | 11 => Unit::Minute,
+                        _ => Unit::Second,
+                    });
+                    add_units(&mut out, sign * whole, sign as f64 * fraction, of).ok_or(OutOfRange)?;
+                    unit = Some(if of == Unit::Hour { Unit::Day } else { of });
+                    of.fills(fraction != 0.0)
+                }
+            }
+        };
+        if filled & fills != 0 {
+            return Err(Syntax);
+        }
+        filled |= fills;
+    }
+    if filled == 0 || awaits_its_number {
+        return Err(Syntax);
+    }
+    if ago {
+        out.months = out.months.checked_neg().ok_or(OutOfRange)?;
+        out.days = out.days.checked_neg().ok_or(OutOfRange)?;
+        out.micros = out.micros.checked_neg().ok_or(OutOfRange)?;
+    }
+    Ok(out)
+}
+
+/// The number an ISO 8601 interval has at `text`, and what is after it.
+fn iso_number(text: &str) -> Result<(i64, f64, &str), IntervalFault> {
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let end = digits.bytes().take_while(|b| b.is_ascii_digit() || *b == b'.').count();
+    let (whole, fraction) = interval_number(&digits[..end])?;
+    let sign = if text.starts_with('-') { -1 } else { 1 };
+    Ok((sign * whole, sign as f64 * fraction, &digits[end..]))
+}
+
+/// ISO 8601: `P1Y2M3DT4H5M6S` with its units, the week form `P3W`, and the
+/// two without: `P0001-02-03T04:05:06` and `P00010203T040506`.
+fn parse_iso_interval(text: &str) -> Result<Interval, IntervalFault> {
+    use IntervalFault::{OutOfRange, Syntax};
+    // How many digits the number at `text` has before its point.
+    let width = |text: &str| text.trim_start_matches('-').bytes().take_while(u8::is_ascii_digit).count();
+    let mut out = Interval::default();
+    let mut rest = &text[1..];
+    if rest.is_empty() {
+        return Err(Syntax);
+    }
+    let (mut in_time, mut seen) = (false, false);
+    while !rest.is_empty() {
+        if let Some(time) = rest.strip_prefix(['T', 't']) {
+            (in_time, seen, rest) = (true, false, time);
+            continue;
+        }
+        let digits = width(rest);
+        let (whole, fraction, after) = iso_number(rest)?;
+        let mut add = |whole: i64, fraction: f64, unit: Unit| add_units(&mut out, whole, fraction, unit).ok_or(OutOfRange);
+        let marker = after.bytes().next().map(|b| b.to_ascii_uppercase());
+        let unit = match (marker, in_time) {
+            (Some(b'Y'), false) => Unit::Year,
+            (Some(b'M'), false) => Unit::Month,
+            (Some(b'W'), false) => Unit::Week,
+            (Some(b'D'), false) => Unit::Day,
+            (Some(b'H'), true) => Unit::Hour,
+            (Some(b'M'), true) => Unit::Minute,
+            (Some(b'S'), true) => Unit::Second,
+            // `YYYYMMDD`, `HHMMSS`, and years or hours alone.
+            (None, _) | (Some(b'T'), false) if !seen => {
+                if !in_time && digits == 8 {
+                    add(whole / 10_000, 0.0, Unit::Year)?;
+                    add(whole / 100 % 100, 0.0, Unit::Month)?;
+                    add(whole % 100, fraction, Unit::Day)?;
+                } else if in_time && digits == 6 {
+                    add(whole / 10_000, 0.0, Unit::Hour)?;
+                    add(whole / 100 % 100, 0.0, Unit::Minute)?;
+                    add(whole % 100, fraction, Unit::Second)?;
+                } else {
+                    add(whole, fraction, if in_time { Unit::Hour } else { Unit::Year })?;
+                }
+                rest = after;
+                continue;
+            }
+            // `Y-M-D` and `H:M:S`, each as far as it is written.
+            (Some(b'-'), false) | (Some(b':'), true) if !seen => {
+                let (mark, units) =
+                    if in_time { (':', [Unit::Hour, Unit::Minute, Unit::Second]) } else { ('-', [Unit::Year, Unit::Month, Unit::Day]) };
+                add(whole, fraction, units[0])?;
+                let mut after = after;
+                for unit in &units[1..] {
+                    let Some(next) = after.strip_prefix(mark) else { break };
+                    let (whole, fraction, left) = iso_number(next)?;
+                    add(whole, fraction, *unit)?;
+                    after = left;
+                }
+                if !(after.is_empty() || !in_time && after.starts_with(['T', 't'])) {
+                    return Err(Syntax);
+                }
+                rest = after;
+                continue;
+            }
+            _ => return Err(Syntax),
+        };
+        add(whole, fraction, unit)?;
+        seen = true;
+        rest = &after[1..];
+    }
+    Ok(out)
 }
 
 /// `HH:MM[:SS[.ffffff]]`, returning microseconds and whether it was negative.
@@ -278,45 +567,6 @@ fn parse_clock(token: &str) -> Option<(i64, bool)> {
         // microsecond.
         + (seconds * 1_000_000.0).round_ties_even() as i64;
     Some((if negative { -micros } else { micros }, negative))
-}
-
-/// `P1Y2M3DT4H5M6S`, including the week form `P3W`.
-fn parse_iso_interval(text: &str) -> Option<Interval> {
-    let body = &text[1..];
-    let mut out = Interval::default();
-    let mut number = String::new();
-    let mut in_time = false;
-    let mut seen_any = false;
-
-    for c in body.chars() {
-        match c {
-            'T' | 't' => {
-                in_time = true;
-                number.clear();
-            }
-            '0'..='9' | '.' | '-' | '+' => number.push(c),
-            _ => {
-                let value: f64 = number.parse().ok()?;
-                number.clear();
-                seen_any = true;
-                let unit = match (c.to_ascii_uppercase(), in_time) {
-                    ('Y', _) => "year",
-                    ('W', _) => "week",
-                    ('D', _) => "day",
-                    ('M', false) => "month",
-                    ('M', true) => "minute",
-                    ('H', true) => "hour",
-                    ('S', true) => "second",
-                    _ => return None,
-                };
-                apply_unit(&mut out, value, unit)?;
-            }
-        }
-    }
-    if !number.is_empty() || !seen_any {
-        return None;
-    }
-    Some(out)
 }
 
 /// `timestamp - timestamp`, as PostgreSQL's `timestamp_mi` answers it: the
@@ -1422,11 +1672,7 @@ pub(crate) fn encode_range_element(element: &DbType, text: &str) -> Option<Vec<u
             } else {
                 crate::core::value_codec::parse_timestamp_us(text)?
             };
-            Some(
-                (us - crate::core::value_codec::PG_EPOCH_OFFSET_US)
-                    .to_be_bytes()
-                    .to_vec(),
-            )
+            Some(crate::core::value_codec::timestamp_wire_us(us).to_be_bytes().to_vec())
         }
         DbType::DATE => Some(parse_date(text)?.to_be_bytes().to_vec()),
         _ => None,
@@ -1439,11 +1685,11 @@ pub(crate) fn format_range_element(element: &DbType, bytes: &[u8]) -> Option<Str
         DbType::I64 => Some(be_i64(bytes, 0)?.to_string()),
         DbType::DECIMAL => decode_pg_numeric(bytes),
         DbType::DATETIME if !crate::core::session_zone::current().is_utc() => {
-            let us = be_i64(bytes, 0)? + crate::core::value_codec::PG_EPOCH_OFFSET_US;
+            let us = crate::core::value_codec::timestamp_of_wire(be_i64(bytes, 0)?)?;
             Some(format!("\"{}\"", crate::core::value_codec::show_timestamptz_us(us)))
         }
         DbType::DATETIME | DbType::TIMESTAMP => {
-            let us = be_i64(bytes, 0)? + crate::core::value_codec::PG_EPOCH_OFFSET_US;
+            let us = crate::core::value_codec::timestamp_of_wire(be_i64(bytes, 0)?)?;
             Some(format!(
                 "\"{}\"",
                 crate::core::value_codec::format_timestamp_us(us)
@@ -1621,13 +1867,13 @@ pub fn parse_range(db_type: &DbType, text: &str) -> Option<Vec<u8>> {
     // values become the same bytes.
     if range_is_discrete(db_type) {
         if !lower_inclusive {
-            if let Some(bytes) = &lower {
+            if let Some(bytes) = lower.as_ref().filter(|b| !infinite_day(&element, b)) {
                 lower = Some(step_element(&element, bytes, 1)?);
                 lower_inclusive = true;
             }
         }
         if upper_inclusive {
-            if let Some(bytes) = &upper {
+            if let Some(bytes) = upper.as_ref().filter(|b| !infinite_day(&element, b)) {
                 upper = Some(step_element(&element, bytes, 1)?);
                 upper_inclusive = false;
             }
@@ -1670,6 +1916,12 @@ pub fn parse_range(db_type: &DbType, text: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+/// Whether a bound is an infinite date, which stays as it is written: `[` or
+/// `(`, there is no day beside it.
+pub(crate) fn infinite_day(element: &DbType, bytes: &[u8]) -> bool {
+    *element == DbType::DATE && matches!(be_i32(bytes, 0), Some(i32::MAX | i32::MIN))
 }
 
 pub(crate) fn step_element(element: &DbType, bytes: &[u8], by: i64) -> Option<Vec<u8>> {
@@ -2053,6 +2305,78 @@ mod interval_unit_tests {
         assert_eq!(micros("1 m"), Some((0, 0, 60_000_000)));
         assert_eq!(micros("3 mons 2 days"), Some((3, 2, 0)));
         assert_eq!(micros("1 centuries"), Some((1_200, 0, 0)));
+    }
+
+    /// Each text and what PostgreSQL 18 shows for it; `!` where it is no
+    /// interval, `>` where a field is past its range.
+    #[test]
+    fn every_form_is_read_as_postgresql_reads_it() {
+        use super::{IntervalFault, encode_interval, format_interval, parse_interval_in};
+        for (text, range, shown) in [
+            ("1-2", 0, "1 year 2 mons"),
+            ("-1-2", 0, "-1 years -2 mons"),
+            ("+1-2", 0, "1 year 2 mons"),
+            ("1-2 3 4:05:06", 0, "1 year 2 mons 3 days 04:05:06"),
+            ("-1-2 +3 -4:05:06", 0, "-1 years -2 mons +3 days -04:05:06"),
+            ("1 2", 8, "1 day 02:00:00"),
+            ("1 2:03", 9, "1 day 02:03:00"),
+            ("1 2:03:04", 0, "1 day 02:03:04"),
+            ("2:03", 11, "02:03:00"),
+            ("2:03", 13, "00:02:03"),
+            ("02:03.5", 0, "00:02:03.5"),
+            ("3", 1, "3 years"),
+            ("1.3 years", 0, "1 year 4 mons"),
+            ("0.1 years", 0, "1 mon"),
+            ("1.7 decades", 0, "17 years"),
+            ("1.5 weeks", 0, "10 days 12:00:00"),
+            ("1.3 months", 0, "1 mon 9 days"),
+            ("-1.5 mons", 0, "-1 mons -15 days"),
+            ("0.1 hours", 0, "00:06:00"),
+            ("1.5 us", 0, "00:00:00.000001"),
+            ("2.5 us", 0, "00:00:00.000002"),
+            ("1.2345678 s", 0, "00:00:01.234568"),
+            ("1 day 5", 0, "1 day 00:00:05"),
+            ("1 5:00", 0, "1 day 05:00:00"),
+            ("1 -2:03", 0, "1 day -02:03:00"),
+            ("1.5 2:03", 0, "1 day 14:03:00"),
+            ("1 year 2-3", 0, "3 years 3 mons"),
+            ("1 mon 2 days ago", 0, "-1 mons -2 days"),
+            ("1:00 ago", 0, "-01:00:00"),
+            ("- 1 day", 0, "-1 days"),
+            (".5 days", 0, "12:00:00"),
+            ("1. days", 0, "1 day"),
+            ("@ 1 year, 2 mons", 0, "1 year 2 mons"),
+            ("1y2mon 3d4h5m6s", 0, "1 year 2 mons 3 days 04:05:06"),
+            ("1 hr 2 min 3 sec 4 msec 5 usec", 0, "01:02:03.004005"),
+            ("1:02:60", 0, "01:03:00"),
+            ("-100:02:03", 0, "-100:02:03"),
+            ("1 mil", 0, "1000 years"),
+            ("P1Y2M3DT4H5M6S", 0, "1 year 2 mons 3 days 04:05:06"),
+            ("P0001-02-03T04:05:06", 0, "1 year 2 mons 3 days 04:05:06"),
+            ("P00010203T040506", 0, "1 year 2 mons 3 days 04:05:06"),
+            ("P1-2", 0, "1 year 2 mons"),
+            ("P1", 0, "1 year"),
+            ("PT1:2", 0, "01:02:00"),
+            ("PT0102", 0, "102:00:00"),
+            ("P-1Y-2M", 0, "-1 years -2 mons"),
+            ("P1.5D", 0, "1 day 12:00:00"),
+            ("PT1.5H", 0, "01:30:00"),
+            ("PT", 0, "00:00:00"),
+        ] {
+            let read = parse_interval_in(text, range).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+            assert_eq!(format_interval(&encode_interval(read)).as_deref(), Some(shown), "{text}");
+        }
+        for (text, range) in [
+            ("1 2", 0), ("1 1", 12), ("1 2", 11), ("1 2", 13), ("1 2 3", 9), ("2 30", 0), ("1 day ago 2 hours", 0), ("ago 1 day", 0),
+            ("ago", 0), ("5 ago", 0), ("1 day 1 day", 0), ("1 hour 2:00", 0), ("1.5 seconds 2 ms", 0), ("1year2mons", 0), ("1 foo", 0),
+            ("1 quarter", 0), ("2:03:04:05", 0), ("1/2", 0), ("-.5 days", 0), ("1e2 days", 0), ("day", 0), ("1 day day", 0), ("x", 0),
+            ("", 0), ("P", 0), ("P1M2", 0), ("P1H", 0), ("é", 0), ("1 é", 0), ("infinity", 0),
+        ] {
+            assert_eq!(parse_interval_in(text, range), Err(IntervalFault::Syntax), "{text}");
+        }
+        for text in ["1-13", "1:60", "1:02:61", "4000000000 days", "99999999999999999999 s", "3000000000 mons"] {
+            assert_eq!(parse_interval_in(text, 0), Err(IntervalFault::OutOfRange), "{text}");
+        }
     }
 }
 

@@ -908,6 +908,9 @@ pub struct Held {
 /// The stretch of the new partition for a row at `at`, which none of `held`
 /// takes: one step of the grid, cut where a neighbour begins or ends.
 pub fn place(options: &Options, kind: Kind, held: &[Held], at: i64) -> Result<(i64, i64), Refusal> {
+    if crate::core::session_zone::is_infinite(at) {
+        return Err(refusal("0A000", "no partition is made for an infinite time: create one that takes it"));
+    }
     let step = match &options.partition_interval {
         Some(text) => {
             let step = Step::of(age("partition_interval", text)?)?;

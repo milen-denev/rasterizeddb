@@ -1408,7 +1408,7 @@ impl Parser<'_, '_> {
                 }
                 Raw::Lit { text, quoted: true } if name.starts_with("timestamp") => {
                     let day = crate::core::value_codec::parse_timestamp_us(&text)
-                        .is_some_and(|us| us.rem_euclid(86_400_000_000) == 0);
+                        .is_some_and(crate::core::date_input::begins_a_day);
                     self.stamp |= !day || !crate::core::session_zone::current().is_utc();
                     Raw::Lit { text, quoted: true }
                 }

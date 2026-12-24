@@ -682,7 +682,7 @@ fn generate_series(args: &[String], alias: &str) -> Result<Computed, String> {
             match v {
                 Value::Data { bytes, db_type: DbType::DATE } => {
                     let days = i32::from_be_bytes(bytes.as_slice().try_into().map_err(|_| "a date could not be read")?);
-                    let us = (days as i64 + crate::core::pg_types::PG_EPOCH_DAYS as i64) * 86_400_000_000;
+                    let us = crate::core::date_input::day_start_us(days);
                     let us = zone.to_utc(us);
                     Ok(Value::Data { bytes: us.to_le_bytes().to_vec(), db_type: DbType::DATETIME })
                 }

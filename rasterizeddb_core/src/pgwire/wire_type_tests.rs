@@ -219,6 +219,8 @@ async fn a_binary_value_is_of_the_type_described() {
         ("SELECT oid, typname, typtype FROM pg_type WHERE typname = 'int4'", "00000017 696e7434 62"),
         ("SELECT array_agg(oid ORDER BY oid) AS os, array_agg(typname ORDER BY oid) AS ns, array_agg(typtype ORDER BY oid) AS ts FROM pg_type WHERE oid IN (20, 23)", "00000001000000000000001a000000020000000100000004000000140000000400000017 000000010000000000000013000000020000000100000004696e743800000004696e7434 000000010000000000000012000000020000000100000001620000000162"),
         ("SELECT 23::oid AS a, ARRAY[23::oid, NULL] AS b, 'x'::name AS c, NULL::oid AS d, 'a'::varchar(3) AS e", "00000017 00000001000000010000001a00000002000000010000000400000017ffffffff 78 NULL 61"),
+        // An infinity is the end of its type's range.
+        ("SELECT 'infinity'::date AS a, '-infinity'::timestamp AS b, 'infinity'::timestamptz AS c", "7fffffff 8000000000000000 7fffffffffffffff"),
         ("SELECT v, n, ARRAY[v] AS l FROM (SELECT * FROM wt) q", "61 000200000000000300011388 00000001000000000000041300000001000000010000000161"),
     ] {
         for what in [b'S', b'P'] {
