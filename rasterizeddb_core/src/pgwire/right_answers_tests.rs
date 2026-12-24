@@ -1386,6 +1386,15 @@ async fn a_value_a_table_keeps_is_worked_out_with_the_rights_of_who_reads() {
         ),
         (MGR, "CREATE FUNCTION mgr_f() RETURNS int LANGUAGE sql STABLE SECURITY DEFINER AS 'SELECT count(*)::int FROM f'", ""),
         (None, "CREATE FUNCTION calls_mgr() RETURNS int LANGUAGE sql STABLE SECURITY DEFINER AS 'SELECT mgr_f()'", ""),
+        (MGR, "CREATE TABLE notes (n int)", ""),
+        (MGR, "CREATE SEQUENCE drawn_from", ""),
+        (MGR, "CREATE FUNCTION noted(k int) RETURNS int LANGUAGE plpgsql AS 'BEGIN INSERT INTO notes VALUES (k); RETURN k; END'", ""),
+        (
+            MGR,
+            "CREATE FUNCTION drawn(k int) RETURNS int LANGUAGE plpgsql AS \
+             'DECLARE n int; BEGIN FOR i IN 1..k LOOP n := nextval(''drawn_from''); END LOOP; RETURN n; END'",
+            "",
+        ),
         (MGR, "CREATE TABLE mine (id int, j int)", ""),
         (MGR, "INSERT INTO mine VALUES (1, 1)", ""),
         (MGR, "CREATE TABLE parts (id int, j int) PARTITION BY RANGE (id)", ""),
@@ -1409,6 +1418,10 @@ async fn a_value_a_table_keeps_is_worked_out_with_the_rights_of_who_reads() {
             (MGR, format!("SELECT * FROM {table}").as_str(), "1|10"),
             (None, format!("ALTER TABLE {table} ALTER COLUMN j TYPE integer USING steps(3) + j").as_str(), ""),
             (MGR, format!("SELECT * FROM {table}").as_str(), "1|16"),
+            // Not a body that writes, or that another row finds changed.
+            (MGR, format!("ALTER TABLE {table} ALTER COLUMN j TYPE bigint USING noted(4)").as_str(), "0A000"),
+            (MGR, format!("ALTER TABLE {table} ALTER COLUMN j TYPE bigint USING drawn(4)").as_str(), "0A000"),
+            (MGR, "SELECT count(*) FROM notes", "0"),
             // Not worked out once: a DEFAULT is asked for each row.
             (
                 None,

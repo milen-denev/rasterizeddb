@@ -2145,6 +2145,25 @@ pub(super) async fn run_plpgsql_calls(
         Some((of, values)) if of == stmt && values.len() == calls.len() => values,
         Some(_) => return Ok(Err(("XX000".into(), "the functions of a statement were run for another text of it".into()))),
         None => {
+            // In an `ALTER … USING` one value is stored for every row: a body
+            // that PostgreSQL would find another answer by for the next row,
+            // or that writes for each, is refused.
+            let stored = crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(stmt).trim_start(), "ALTER");
+            let by_row = |call: &functions::RunCall| -> Failure {
+                let message = format!(
+                    "PL/pgSQL function {}: a body that writes or gives another answer each time it is run is not supported in \
+                     ALTER TABLE ... USING",
+                    call.routine.name
+                );
+                ("0A000".into(), message)
+            };
+            if stored {
+                for call in &calls {
+                    if functions::unsteady(database, &call.routine.body, state.current_tx()).await {
+                        return Ok(Err(by_row(call)));
+                    }
+                }
+            }
             let own_block = state.transaction.is_none()
                 && calls.iter().all(|c| triggers::parse_plpgsql(&c.routine.body).is_ok_and(|b| fits_a_block(&b.body)));
             if own_block && let Err(e) = Box::pin(super::view_statements::open_own_block(database, state)).await? {
@@ -2165,9 +2184,18 @@ pub(super) async fn run_plpgsql_calls(
                     values.push(value);
                     continue;
                 }
-                match Box::pin(run_function(database, state, &call.routine, &call.args, call.rows.as_ref())).await? {
+                let was = match state.transaction.as_mut().filter(|_| stored) {
+                    Some(t) => Some(std::mem::replace(&mut t.read_only, true)),
+                    None => None,
+                };
+                let ran = Box::pin(run_function(database, state, &call.routine, &call.args, call.rows.as_ref())).await;
+                if let (Some(t), Some(was)) = (state.transaction.as_mut(), was) {
+                    t.read_only = was;
+                }
+                match ran? {
                     Ok(v) => values.push(v),
                     Err(e) => {
+                        let e = if e.0 == "25006" && was == Some(false) { by_row(call) } else { e };
                         if own_block {
                             let _ = Box::pin(super::end_own_block(database, state, false)).await;
                         }
