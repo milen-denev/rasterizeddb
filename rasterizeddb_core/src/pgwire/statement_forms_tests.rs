@@ -469,9 +469,9 @@ async fn a_merge_beside_a_with_query_of_its_targets_name_and_one_that_fills_a_ta
     }
     let sql = "MERGE INTO a1 t USING sw s ON s.id = t.id AND t.id = 1 WHEN MATCHED THEN UPDATE SET v = 1 \
                RETURNING (t.v), ((s.n)), (t.v)::text, t.v AS \"cast\", (t.v) + 1";
-    let rows = ok(&db, &mut s, sql).await;
-    assert_eq!(rows.names, ["v", "n", "v", "cast", "?column?"]);
-    assert_eq!(text_of(&rows), "1|2|1|1|2");
+    let (_, columns) = described(&db, &mut s, sql).await.unwrap();
+    assert_eq!(columns.unwrap().into_iter().map(|c| c.0).collect::<Vec<_>>(), ["v", "n", "v", "cast", "?column?"]);
+    assert_eq!(said(&db, &mut s, sql).await, "1|2|1|1|2");
 
     let merge = |then: &str| format!("WITH m AS (MERGE INTO a1 USING sw ON a1.id = sw.id WHEN MATCHED THEN {then} RETURNING a1.id, a1.v)");
     ok(&db, &mut s, &format!("{} SELECT id, v INTO made FROM m", merge("UPDATE SET v = 7"))).await;
