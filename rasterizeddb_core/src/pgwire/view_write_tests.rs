@@ -6,7 +6,7 @@ use super::owner_tests::{Session, ok, session};
 use super::*;
 
 /// Acts as `role` (not a superuser) from now on; `None` is the superuser.
-fn act_as(s: &mut Session, role: Option<&str>) {
+pub(super) fn act_as(s: &mut Session, role: Option<&str>) {
     s.state.session_user = None;
     s.state.principal = match role {
         Some(name) => Principal { name: name.to_string(), superuser: false, authenticated: true },
@@ -23,7 +23,7 @@ fn field(body: &[u8], letter: u8) -> String {
 /// What `sql` is answered with: its rows, a column apart by `|`, and its
 /// tag, or an error's code and message. The
 /// rows of a write are sorted: it gives them in no order.
-async fn said(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
+pub(super) async fn said(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
     use tokio::io::AsyncReadExt;
     // A `COPY … FROM STDIN` that is not refused would wait for its rows.
     let ran = tokio::time::timeout(
@@ -854,6 +854,70 @@ async fn a_barrier_views_hidden_rows_are_not_asked() {
     .await;
 }
 
+/// The rows of a write stand behind the view whatever the write computes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_barrier_views_rows_are_read_before_a_query_is_asked_of_them() {
+    check(
+        &[
+            "CREATE ROLE own LOGIN PASSWORD 'pw'",
+            "CREATE ROLE wr LOGIN PASSWORD 'pw'",
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT DEFAULT 'tb')",
+            "INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z'), (4, 0, 'hidden')",
+            "CREATE TABLE u (k INT PRIMARY KEY, w INT)",
+            "INSERT INTO u VALUES (1, 100), (2, 200), (3, 300), (4, 400)",
+            "CREATE VIEW v WITH (security_barrier = true) AS SELECT id, a AS x FROM t WHERE b <> 'hidden'",
+            "CREATE VIEW vs WITH (security_barrier = true) AS SELECT id, a AS x FROM t WHERE (SELECT w FROM u WHERE k = id) < 400",
+            "CREATE VIEW vv AS SELECT id AS n, x FROM v WHERE id <> 3",
+            "CREATE VIEW vo WITH (security_barrier = true) AS SELECT id, a AS x FROM t WHERE b <> 'hidden' WITH CHECK OPTION",
+            "GRANT ALL ON v, vs, vv, vo, u TO wr",
+        ],
+        &[
+            ("wr", "SELECT id FROM v WHERE (SELECT w / v.x FROM u WHERE k = v.id) > 0 ORDER BY id", "1; 2; 3; SELECT 3"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE v SET x = x WHERE (SELECT w / v.x FROM u WHERE k = v.id) > 0", "UPDATE 3"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE v SET x = x WHERE EXISTS (SELECT 1 FROM u WHERE w / v.x > 9)", "UPDATE 3"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE v SET x = (SELECT w / v.x FROM u WHERE k = v.id) RETURNING id, x", "1|10; 2|10; 3|10; UPDATE 3"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE v SET x = (SELECT w / v.x FROM u WHERE k = v.id) WHERE id = 1 RETURNING id, x", "1|10; UPDATE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE vs SET x = x + 1 WHERE 10 / x >= 0", "UPDATE 3"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE vs SET x = (SELECT w / vs.x FROM u WHERE k = vs.id) RETURNING id, x", "1|10; 2|10; 3|10; UPDATE 3"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE vv SET x = 5 WHERE (SELECT w / vv.x FROM u WHERE k = vv.n) > 0 RETURNING n, x", "1|5; 2|5; UPDATE 2"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "UPDATE vo SET x = 7 WHERE (SELECT w / vo.x FROM u WHERE k = vo.id) > 0 RETURNING id, x", "1|7; 2|7; 3|7; UPDATE 3"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "UPDATE v SET x = 5 FROM u WHERE k = id AND (SELECT o.w / v.x FROM u o WHERE o.k = v.id) > 0 RETURNING id, x",
+                "1|5; 2|5; 3|5; UPDATE 3",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "DELETE FROM v WHERE (SELECT w / v.x FROM u WHERE k = v.id) > 0 RETURNING id", "1; 2; 3; DELETE 3"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "DELETE FROM vs WHERE (SELECT w / vs.x FROM u WHERE k = vs.id) > 0 RETURNING id", "1; 2; 3; DELETE 3"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "DELETE FROM vv WHERE EXISTS (SELECT 1 FROM u WHERE w / vv.x > 9) RETURNING n", "1; 2; DELETE 2"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+        ],
+    )
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_catalogue_tells_what_can_be_written() {
     check(
@@ -1071,7 +1135,6 @@ async fn writes_that_cannot_be_held_to_their_view_are_refused() {
     for sql in [
         "WITH w AS (INSERT INTO c VALUES (3, 1) RETURNING id) SELECT * FROM w",
         "WITH w AS (DELETE FROM g RETURNING a) SELECT * FROM w",
-        "UPDATE b SET a = 1 WHERE 10 / (SELECT u.a FROM t u WHERE u.id = b.id) > 0",
         // Two writers in one statement, in either order.
         "WITH w AS (UPDATE ro SET a = 7 WHERE id = 1 RETURNING id) UPDATE ri SET a = 8 WHERE id = 2",
         "WITH w AS (UPDATE ri SET a = 7 WHERE id = 1 RETURNING id) UPDATE ro SET a = 8 WHERE id = 2",

@@ -800,9 +800,8 @@ or function that returns rows.
   own, which goes before the table's.
 - `WITH [LOCAL | CASCADED] CHECK OPTION`, also as the option `check_option`,
   refuses a new row that the view would not show (44000).
-- `WITH (security_barrier = true)` is kept and honoured. A write of such a view
-  whose condition, or the view's, has a query for a value (`a = (SELECT …)`)
-  is refused (0A000); write it with `IN` or `EXISTS`.
+- `WITH (security_barrier = true)` is kept and honoured, in reads and in writes
+  of the view.
 - The writer needs the privilege on the view, and the view's owner on the
   table; with `security_invoker` the writer needs both. The policies of the
   table are those of the same role.

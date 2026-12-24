@@ -216,6 +216,8 @@ mod policy_rules_tests;
 mod policy_paths_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod view_write_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
+mod held_rows_tests;
 #[cfg(test)]
 mod plpgsql_foreach_tests;
 #[cfg(test)]
@@ -15474,7 +15476,7 @@ where
         stmt
     };
     if let Some(through) = through.as_ref().filter(|_| !of_no_partition) {
-        view_writes::with_checks(through, stmt, &mut rls_checks);
+        view_writes::with_checks(database, through, stmt, &mut rls_checks);
     }
     if !rls_checks.is_empty() {
         let hidden = take_temporaries(state, &policy_names);

@@ -41,6 +41,7 @@ pub mod agg_program;
 pub mod aggregate;
 /// `HAVING` parsing and evaluation, shared by the single-table and join planners.
 pub mod having;
+pub mod held_rows;
 pub mod column_default;
 pub(crate) mod table_defaults;
 /// Conflict retries waiting on the transaction they met (slice B6).

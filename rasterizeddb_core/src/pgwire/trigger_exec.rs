@@ -2955,6 +2955,32 @@ struct RowWrite {
     beside: Vec<Option<String>>,
 }
 
+/// The `FROM` list and the `WHERE` a write finds its rows by, where they are
+/// read out of `held` first.
+fn read_held(
+    held: &crate::core::rql::held_rows::HeldRows,
+    table: &str,
+    fields: &[crate::core::row::schema::SchemaField],
+    target: &crate::core::rql::policies::WriteTarget<'_>,
+    where_clause: &str,
+) -> Result<(String, String), String> {
+    use crate::core::db_type::DbType as D;
+    use crate::core::rql::held_rows::Literal;
+    // Compared as they are stored, with no text of a row to read first.
+    let plain = |column: &str, value: Literal| {
+        field(fields, column).is_some_and(|f| match value {
+            Literal::Whole => matches!(f.db_type, D::I16 | D::I32 | D::I64),
+            Literal::Text => matches!(f.db_type, D::STRING | D::UUID),
+        })
+    };
+    let (rows, rest) = held.relation(table, &target.qualifier, where_clause, &plain);
+    let Some(joined) = target.joined else { return Ok((rows, rest)) };
+    // Beside a derived table a comma is a join.
+    let list = format!("SELECT 1 FROM {rows}, {joined}");
+    let list = crate::core::rql::policies::comma_joins(&list, "")?.unwrap_or(list);
+    Ok((list.strip_prefix("SELECT 1 FROM ").unwrap_or(&list).to_string(), rest))
+}
+
 /// A `SET` list: each column with its expression, those set to their default,
 /// which is no expression a SELECT can hold, and those whose default the
 /// engine computes, which its `UPDATE` is given by the word.
@@ -3231,11 +3257,20 @@ async fn fire_write(
             for (i, (label, column)) in named.enumerate() {
                 select.push_str(&format!(", {}.{} AS __beside_{i}", quote_ident(label), quote_ident(column)));
             }
-            let from = match target.joined {
+            let mut from = match target.joined {
                 Some(list) => format!("{}, {list}", target.text),
                 None => target.text.clone(),
             };
+            let held_rows = rls_check.and_then(|checks| checks.rows.as_ref());
+            let mut where_clause = where_clause;
+            if let Some(held) = held_rows {
+                (from, where_clause) = match read_held(held, table, fields, &target, &where_clause) {
+                    Ok(read) => read,
+                    Err(message) => return Ok(Err(("0A000".into(), message))),
+                };
+            }
             let nested = target.joined.is_some()
+                || held_rows.is_some()
                 || !with.is_empty()
                 || crate::core::sql_scan::contains_ignore_ascii_case(&select[list_at..], b"select")
                 || crate::core::sql_scan::contains_ignore_ascii_case(&where_clause, b"select");
@@ -3822,7 +3857,7 @@ pub(super) async fn act_on_held(
 
 /// The policies' condition ([`RowChecks::new`]) of a table that has none, whose
 /// rows only the views they are written through ask something of.
-pub(super) const UNHELD: &str = "TRUE";
+pub(super) const UNHELD: &str = crate::core::rql::held_rows::UNHELD;
 
 /// The refusal of a row the policies of `table` do not let be stored.
 fn violates(table: &str) -> Failure {
