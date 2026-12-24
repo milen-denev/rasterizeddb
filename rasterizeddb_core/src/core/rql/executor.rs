@@ -14394,16 +14394,40 @@ async fn upserted_key_after(
 ) -> Result<Option<Vec<Vec<u8>>>, String> {
     let Some(columns) = upsert_key_columns(schema, table_name, spec).filter(|_| key.is_some()) else { return Ok(None) };
     let assigned = crate::core::rql::lexer_ur::assignments_of_update(statement).unwrap_or_default();
+    let defaulted: Vec<(String, String)> = assigned.iter().filter(|(_, value)| value.trim().eq_ignore_ascii_case("DEFAULT")).cloned().collect();
     let set = |column: &String| assigned.iter().find(|(name, _)| name.eq_ignore_ascii_case(column)).map(|(_, value)| value.trim());
-    if !columns.iter().any(|c| set(c).is_some()) {
+    // A generated part of the key (an index on `lower(a)` keeps one) changes
+    // with the columns it is computed from: its expression over what the
+    // `SET` list gives them.
+    let mut computed: Vec<Option<String>> = Vec::with_capacity(columns.len());
+    for column in &columns {
+        let expression = crate::core::rql::generated::expression_for(column, &schema.generated).filter(|_| set(column).is_none());
+        computed.push(match expression {
+            Some(expression) => {
+                let text = substitute_columns(expression, &assigned)?;
+                if text == expression {
+                    None
+                } else if substitute_columns(expression, &defaulted)? != expression {
+                    // What a default gives is not known here.
+                    return Ok(None);
+                } else {
+                    Some(format!("({text})"))
+                }
+            }
+            None => None,
+        });
+    }
+    if !columns.iter().zip(&computed).any(|(c, computed)| computed.is_some() || set(c).is_some()) {
         return Ok(key.clone());
     }
     let items: Vec<String> = columns
         .iter()
-        .map(|c| match set(c) {
-            Some(value) if value.eq_ignore_ascii_case("DEFAULT") => "NULL".to_string(),
-            Some(value) => value.to_string(),
-            None => crate::core::rql::ctas::quote_ident(c),
+        .zip(&computed)
+        .map(|(c, computed)| match (set(c), computed) {
+            (Some(value), _) if value.eq_ignore_ascii_case("DEFAULT") => "NULL".to_string(),
+            (Some(value), _) => value.to_string(),
+            (None, Some(text)) => text.clone(),
+            (None, None) => crate::core::rql::ctas::quote_ident(c),
         })
         .collect();
     let read = format!("SELECT {} FROM {} WHERE {}", items.join(", "), table_name, predicates.join(" AND "));
@@ -15047,7 +15071,7 @@ fn arbiter_predicate<'a>(schema: &'a crate::core::row::schema::TableSchema, keys
 /// The keys a row an `INSERT … ON CONFLICT` did not write may have
 /// conflicted on, each as its columns and a partial index's predicate: the
 /// one the clause names, or every one of the table. A key over an expression
-/// has no column a client's row holds, and is left out.
+/// has the hidden column the expression is kept in.
 pub(crate) fn conflict_arbiters(
     schema: &crate::core::row::schema::TableSchema,
     table_name: &str,
@@ -15071,7 +15095,9 @@ pub(crate) fn conflict_arbiters(
             let own = |c: String| crate::core::rql::collation::companion_of(&c).map_or_else(|| c.clone(), |(of, _)| of.to_string());
             (columns.into_iter().map(own).collect::<Vec<String>>(), predicate)
         })
-        .filter(|(columns, _)| !columns.iter().any(|c| crate::core::rql::nullable::is_hidden(c)))
+        .filter(|(columns, _)| {
+            !columns.iter().any(|c| crate::core::rql::nullable::is_hidden(c) && !crate::core::rql::expression_key::is_column(c))
+        })
         .collect()
 }
 

@@ -297,9 +297,169 @@ pub fn plan(database: &Database, sql: &str) -> Result<Option<Plan>, String> {
     Ok(Some(Plan { adds, statement: format!("{}{}{}", parts.head, items.join(", "), parts.tail) }))
 }
 
+/// `INSERT … ON CONFLICT (org, lower(name))` with each expression of the
+/// target as the hidden column the index over it keeps it in, wherever in
+/// `sql` the clause is. `None` when there is none, and for a target no
+/// unique index of the table has: the statement's own check refuses that.
+///
+/// An expression is the index's when it is spelled as the index's is
+/// ([`column_name`]), or reads as the same one (`lower("name")`).
+pub fn conflict_target(database: &Database, sql: &str) -> Option<String> {
+    use crate::core::rql::lock_set::{is_kw, relation_span_at, tokens_spanned, Tok};
+    let lists = expression_targets(sql);
+    if lists.is_empty() {
+        return None;
+    }
+    let (toks, spans) = tokens_spanned(sql);
+    let mut out = String::new();
+    let mut copied = 0usize;
+    for list in lists {
+        // The word itself, which a literal may hold too.
+        let Ok(at) = spans.binary_search_by_key(&list.word, |span| span.start) else { continue };
+        if !is_kw(&toks[at], "CONFLICT") {
+            continue;
+        }
+        // The `INSERT INTO` the clause ends, in the same parentheses.
+        let mut depth = 0usize;
+        let mut into = None;
+        for i in (1..at).rev() {
+            match &toks[i] {
+                Tok::Punct(')') => depth += 1,
+                Tok::Punct('(') if depth == 0 => break,
+                Tok::Punct('(') => depth -= 1,
+                Tok::Punct(';') if depth == 0 => break,
+                t if depth == 0 && is_kw(t, "INTO") && is_kw(&toks[i - 1], "INSERT") => {
+                    into = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some((table, last, _)) = into.and_then(|i| relation_span_at(&toks, i + 1)) else { continue };
+        let quoted = matches!(toks.get(last), Some(Tok::Word { quoted: true, .. }));
+        let table = if quoted { table } else { table.to_ascii_lowercase() };
+        let Some(columns) = target_columns(database, &table, &sql[list.open + 1..list.close], &sql[list.close + 1..]) else {
+            continue;
+        };
+        out.push_str(&sql[copied..=list.open]);
+        out.push_str(&columns);
+        copied = list.close;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&sql[copied..]);
+    Some(out)
+}
+
+/// An `ON CONFLICT (…)` list: where its `CONFLICT`, its `(` and its `)` are.
+struct TargetList {
+    word: usize,
+    open: usize,
+    close: usize,
+}
+
+/// The `ON CONFLICT (…)` lists of `sql` that hold an expression. Reads only
+/// the text, and little of it: every `INSERT` asks.
+fn expression_targets(sql: &str) -> Vec<TargetList> {
+    const WORD: &[u8] = b"conflict";
+    let bytes = sql.as_bytes();
+    let mut lists = Vec::new();
+    for at in memchr::memchr2_iter(b'c', b'C', bytes) {
+        if !bytes.get(at..at + WORD.len()).is_some_and(|w| w.eq_ignore_ascii_case(WORD)) {
+            continue;
+        }
+        let before = bytes[..at].trim_ascii_end();
+        if before.len() == at || !before.get(before.len().saturating_sub(2)..).is_some_and(|w| w.eq_ignore_ascii_case(b"on")) {
+            continue;
+        }
+        let mut open = at + WORD.len();
+        while bytes.get(open).is_some_and(u8::is_ascii_whitespace) {
+            open += 1;
+        }
+        if bytes.get(open) != Some(&b'(') {
+            continue;
+        }
+        let Some(close) = crate::core::rql::unique_key::list_close(&sql[open..]).map(|c| open + c) else { continue };
+        if crate::core::rql::unique_key::split_items(&sql[open + 1..close]).iter().any(|i| is_expression(i)) {
+            lists.push(TargetList { word: at, open, close });
+        }
+    }
+    lists
+}
+
+/// The key columns of `table` that `list`, a conflict target with an
+/// expression, stands for; `after` is what follows it. `None` when no unique
+/// index has them, or only a partial one and the clause has no predicate.
+fn target_columns(database: &Database, table: &str, list: &str, after: &str) -> Option<String> {
+    let schema = match database.schema_view(table) {
+        Some(view) => view.schema().clone(),
+        None => database.partitioned_table(table)?.shell().schema.clone(),
+    };
+    let fields: Vec<crate::core::row::schema::SchemaField> = schema.fields.iter().filter(|f| !f.is_deleted).cloned().collect();
+    // What an expression reads as, with the functions it calls put in.
+    let read = |text: &str| {
+        crate::core::rql::generated::parse_expression(text, &fields).ok().map(|expr| format!("{expr:?}"))
+    };
+    let mut names: Vec<String> = Vec::new();
+    let mut shown: Vec<String> = Vec::new();
+    for item in crate::core::rql::unique_key::split_items(list) {
+        if !is_expression(item) {
+            names.push(crate::core::rql::unique_key::key_column(item).ok()?.to_ascii_lowercase());
+            shown.push(item.trim().to_string());
+            continue;
+        }
+        let expression = unwrapped(without_modifiers(item));
+        let mut kept = schema.generated.iter().filter(|g| !g.is_deleted && is_column(&g.column));
+        let hashed = column_name(expression);
+        let column = match kept.clone().find(|g| g.column.eq_ignore_ascii_case(&hashed)) {
+            Some(g) => g.column.clone(),
+            None => {
+                let resolved = crate::core::rql::stored_calls::current(Some(database.id), expression, Some(expression)).ok()?;
+                let wanted = read(&resolved)?;
+                kept.find(|g| {
+                    g.current(Some(database.id)).ok().and_then(|text| read(&text)).is_some_and(|have| have == wanted)
+                })?
+                .column
+                .clone()
+            }
+        };
+        names.push(column.to_ascii_lowercase());
+        shown.push(column);
+    }
+    names.sort();
+    names.dedup();
+    let predicate = crate::core::sql_scan::starts_with_keyword(after.trim_start(), "WHERE");
+    let found = schema.unique_keys.iter().filter(|k| !k.is_deleted && (predicate || k.predicate.is_none())).any(|k| {
+        // A key on a collation's companion is a key on its column.
+        let mut columns: Vec<String> = k
+            .columns
+            .iter()
+            .map(|c| crate::core::rql::collation::companion_of(c).map_or(c.as_str(), |(base, _)| base).to_ascii_lowercase())
+            .collect();
+        columns.sort();
+        columns.dedup();
+        columns == names
+    });
+    found.then(|| shown.join(", "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_conflict_target_with_an_expression_is_found() {
+        let found = |sql: &str| {
+            expression_targets(sql).iter().map(|l| sql[l.open + 1..l.close].to_string()).collect::<Vec<String>>()
+        };
+        assert_eq!(found("INSERT INTO t VALUES (1) ON CONFLICT (org, lower(name)) DO NOTHING"), ["org, lower(name)"]);
+        assert_eq!(found("insert into t values (1) on\nconflict((a + 1))where a > 0 do nothing"), ["(a + 1)"]);
+        assert!(found("INSERT INTO t VALUES (1) ON CONFLICT (org, name DESC) DO NOTHING").is_empty());
+        assert!(found("INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING").is_empty());
+        assert!(found("SELECT conflict (lower(a)) FROM t").is_empty());
+        assert!(found("SELECT 'on conflict (").is_empty());
+    }
 
     #[test]
     fn an_expression_in_the_key_is_told_from_a_column() {

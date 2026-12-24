@@ -674,6 +674,11 @@ second key's violation was reported as 0 rows. `DO UPDATE` follows the same
 rule, and finds the conflicting row by its arbiter key as the column stores it
 (`1.254` into a `NUMERIC(10,2)` key is `1.25`).
 
+The arbiter may name the expressions of a unique index: `ON CONFLICT
+(lower(email))`, `ON CONFLICT (org, lower(name)) WHERE deleted_at IS NULL`. An
+expression is the index's when it reads as the same one, and one that is no
+index's is refused with 42P10, as is a partial index without its predicate.
+
 Two rows of one `INSERT … ON CONFLICT DO UPDATE` with the same arbiter key
 refuse the statement with 21000, as in PostgreSQL, the keys compared as each
 column stores them: `5.0` and `5.00`, `'A0EE…'` and `'a0ee…'`, `'2020-01-01'`

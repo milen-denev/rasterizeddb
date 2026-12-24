@@ -13351,6 +13351,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     // moved to the front, where everything below expects a `WITH` to be.
     let hoisted = crate::core::rql::cte::hoist_insert_with(&stmt);
     take(&mut stmt, hoisted);
+    // `ON CONFLICT (lower(name))` as the key the index over it is
+    // (`core::rql::expression_key`).
+    let target = crate::core::rql::expression_key::conflict_target(database, &stmt);
+    take(&mut stmt, target);
     Ok(stmt)
 }
 

@@ -942,3 +942,111 @@ async fn a_partitioned_tables_tableoid_is_the_partitions() {
     let (_, columns) = described(&db, &mut s, "SELECT tableoid::regclass, * FROM pt WHERE k = $1").await.unwrap();
     assert_eq!(columns.unwrap().into_iter().map(|c| c.0).collect::<Vec<_>>(), ["tableoid", "id", "k"]);
 }
+
+#[tokio::test]
+async fn an_upsert_names_the_expression_of_a_unique_index() {
+    let db = db().await;
+    let mut s = session(&db);
+    #[allow(unused_mut)]
+    let mut kinds = vec![""];
+    #[cfg(feature = "columnar")]
+    kinds.push(" USING columnar");
+    for kind in kinds {
+        for sql in [
+            format!("CREATE TABLE oc (id int PRIMARY KEY, a text, v int){kind}"),
+            "CREATE UNIQUE INDEX oc_l ON oc (lower(a))".to_string(),
+            "INSERT INTO oc VALUES (1, 'Ab', 1)".to_string(),
+        ] {
+            ok(&db, &mut s, &sql).await;
+        }
+        for (sql, answer) in [
+            ("INSERT INTO oc VALUES (2, 'aB', 2) ON CONFLICT (lower(a)) DO UPDATE SET v = oc.v + excluded.v RETURNING *", "1|Ab|3"),
+            ("INSERT INTO oc VALUES (2, 'aB', 2), (3, 'n', 3), (4, 'N', 4) ON CONFLICT (LOWER( \"a\" )) DO NOTHING RETURNING *", "3|n|3"),
+            ("INSERT INTO oc SELECT 9, 'AB', 100 ON CONFLICT (lower(a)) DO UPDATE SET a = 'ab2', v = excluded.v WHERE oc.id = 1 RETURNING id, a, v", "1|ab2|100"),
+            (
+                "WITH x AS (INSERT INTO oc VALUES (5, 'N', 2), (6, 'r', 1) ON CONFLICT (lower(a)) DO UPDATE SET v = oc.v + 1 \
+                 RETURNING *) SELECT * FROM x ORDER BY id",
+                "3|n|4;6|r|1",
+            ),
+            ("SELECT * FROM oc ORDER BY id", "1|ab2|100;3|n|4;6|r|1"),
+        ] {
+            assert_eq!(said(&db, &mut s, sql).await, answer, "{kind}: {sql}");
+        }
+        for (sql, code) in [
+            // Two rows of one key, one of them written by this statement.
+            ("INSERT INTO oc VALUES (7, 'x', 2), (8, 'X', 2) ON CONFLICT (lower(a)) DO UPDATE SET v = 0", "21000"),
+            // The row the first made `z`, met by the second.
+            ("INSERT INTO oc VALUES (7, 'R', 2), (8, 'Z', 2) ON CONFLICT (lower(a)) DO UPDATE SET a = 'z'", "21000"),
+            // A clash on another key is not the clause's.
+            ("INSERT INTO oc VALUES (1, 'zz', 2) ON CONFLICT (lower(a)) DO NOTHING", "23505"),
+            ("INSERT INTO oc VALUES (9, 'n', 2) ON CONFLICT (upper(a)) DO NOTHING", "42P10"),
+            ("INSERT INTO oc VALUES (9, 'n', 2) ON CONFLICT (id, lower(a)) DO NOTHING", "42P10"),
+        ] {
+            let answer = said(&db, &mut s, sql).await;
+            assert!(answer.starts_with(code), "{kind}: {sql}: {answer}");
+        }
+        assert_eq!(said(&db, &mut s, "SELECT * FROM oc ORDER BY id").await, "1|ab2|100;3|n|4;6|r|1");
+        ok(&db, &mut s, "DROP TABLE oc").await;
+    }
+}
+
+#[tokio::test]
+async fn an_upsert_names_a_partial_index_over_an_expression() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE op (id int PRIMARY KEY, a text, v int)",
+        "CREATE UNIQUE INDEX op_p ON op (upper(a), v) WHERE v > 5",
+        "INSERT INTO op VALUES (1, 'q', 7), (2, 'q', 1)",
+        "CREATE TABLE od (id int, a text, v int) PARTITION BY RANGE (id)",
+        "CREATE TABLE od1 PARTITION OF od FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE od2 PARTITION OF od FOR VALUES FROM (10) TO (20)",
+        "CREATE UNIQUE INDEX od_l ON od (id, lower(a))",
+        "INSERT INTO od VALUES (1, 'Q', 1), (11, 'R', 1)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, answer) in [
+        ("INSERT INTO op VALUES (3, 'Q', 7), (4, 'Q', 1) ON CONFLICT (upper(a), v) WHERE v > 5 DO NOTHING RETURNING *", "4|Q|1"),
+        ("INSERT INTO op VALUES (5, 'Q', 7) ON CONFLICT (upper(a), v) WHERE v > 5 DO UPDATE SET v = 101, a = 'w' RETURNING *", "1|w|101"),
+        (
+            "INSERT INTO od VALUES (1, 'q', 2), (11, 'r', 3), (12, 'q', 4) ON CONFLICT (id, lower(a)) DO UPDATE SET v = od.v + excluded.v \
+             RETURNING id, a, v",
+            "1|Q|3;11|R|4;12|q|4",
+        ),
+        ("INSERT INTO od VALUES (1, 'q', 2), (13, 'n', 3) ON CONFLICT (id, lower(a)) DO NOTHING RETURNING id, a, v", "13|n|3"),
+        ("SELECT id, a, v FROM od ORDER BY id", "1|Q|3;11|R|4;12|q|4;13|n|3"),
+    ] {
+        assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}");
+    }
+    for (sql, code) in [
+        // Without its predicate the clause names no index.
+        ("INSERT INTO op VALUES (6, 'W', 101) ON CONFLICT (upper(a), v) DO NOTHING", "42P10"),
+        ("INSERT INTO od VALUES (14, 'q', 2), (14, 'Q', 3) ON CONFLICT (id, lower(a)) DO UPDATE SET v = 0", "21000"),
+    ] {
+        let answer = said(&db, &mut s, sql).await;
+        assert!(answer.starts_with(code), "{sql}: {answer}");
+    }
+}
+
+#[tokio::test]
+async fn an_upsert_by_an_expression_beside_triggers() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE ot (id int PRIMARY KEY, a text, v int)",
+        "CREATE UNIQUE INDEX ot_l ON ot (lower(a))",
+        "INSERT INTO ot VALUES (1, 'w', 101)",
+        "CREATE FUNCTION ot_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v = NEW.v + 1; RETURN NEW; END $$",
+        "CREATE TRIGGER ot_t BEFORE INSERT OR UPDATE ON ot FOR EACH ROW EXECUTE FUNCTION ot_f()",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, answer) in [
+        ("INSERT INTO ot VALUES (20, 'W', 5) ON CONFLICT (lower(a)) DO UPDATE SET v = ot.v + excluded.v RETURNING *", "1|w|108"),
+        ("INSERT INTO ot VALUES (20, 'W', 5), (21, 'new', 1) ON CONFLICT (lower(a)) DO NOTHING RETURNING *", "21|new|2"),
+        ("SELECT * FROM ot ORDER BY id", "1|w|108;21|new|2"),
+    ] {
+        assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}");
+    }
+}
