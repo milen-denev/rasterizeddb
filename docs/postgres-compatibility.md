@@ -2333,6 +2333,8 @@ Refused by name rather than run in part:
   aggregates of a grouped `SELECT`, and with a timeout where it is not known
   beforehand which rows they are made for. In a `WHERE` they reach only rows the other
   conditions take, whatever the order they are written in.
+- **`EXPLAIN` of a view** gives the plan of the view's query under a `Subquery
+  Scan` on the view, and names the table that a write of a view goes to.
 - **`EXPLAIN (FORMAT JSON)` and `(FORMAT XML)`**: the steps the text form
   prints, as a tree of `Plan` objects with `Node Type`, `Relation Name`,
   `Filter` and the like. A step is named by what this engine does (`Scan`), not

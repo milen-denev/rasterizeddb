@@ -1578,6 +1578,44 @@ async fn a_triggers_new_row_fits_the_columns_of_the_view() {
     .await;
 }
 
+/// A view is planned as what it reads, which stands under it here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explain_names_the_table_under_a_view() {
+    let index_use = "Index use: decided as the scan runs, from the filter and the indexes' state";
+    let of_view = format!("Subquery Scan on v;   Filter: (k = 5);   {index_use};   Scan on t;     Filter: (a > 2);     {index_use}");
+    let of_update = format!(
+        "Update on t;   Subquery Scan on v;     Filter: (k = 5);     {index_use};     Scan on t;       Filter: (a > 2);       {index_use}"
+    );
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT)",
+        "INSERT INTO t VALUES (5, 5)",
+        "CREATE VIEW v AS SELECT id AS k, a FROM t WHERE a > 2",
+        "CREATE VIEW vv AS SELECT k FROM v",
+    ] {
+        said(&db, &mut s, sql).await;
+    }
+    // (The rows of what is no SELECT are sorted by `said`: as a set here.)
+    let set = |text: &str| {
+        let mut lines: Vec<String> = text.split(";").map(|l| l.trim().to_string()).collect();
+        lines.sort();
+        lines
+    };
+    for (sql, lines) in [
+        ("EXPLAIN SELECT * FROM v WHERE k = 5", of_view.as_str()),
+        ("EXPLAIN UPDATE v SET a = 5 WHERE k = 5", of_update.as_str()),
+        ("EXPLAIN INSERT INTO vv VALUES (1)", "Insert on t; Values"),
+        ("EXPLAIN WITH v AS (SELECT 1 AS k) SELECT k FROM v", "Materialize each CTE first, in order, as a relation; Scan on v"),
+    ] {
+        assert_eq!(set(&said(&db, &mut s, sql).await), set(&format!("{lines}; EXPLAIN")), "{sql}");
+    }
+    let over = said(&db, &mut s, "EXPLAIN SELECT * FROM vv").await;
+    assert!(over.contains("Subquery Scan on vv") && over.contains("Subquery Scan on v;") && over.contains("Scan on t"), "{over}");
+    let json = said(&db, &mut s, "EXPLAIN (FORMAT JSON) SELECT * FROM v").await;
+    assert!(json.contains("\"Relation Name\": \"t\"") && json.contains("\"Alias\": \"v\""), "{json}");
+}
+
 /// What PostgreSQL does and this engine refuses, each leaving its rows as
 /// they were.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
