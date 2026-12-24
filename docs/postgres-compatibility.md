@@ -2034,9 +2034,13 @@ source) all run now and are no longer gaps. What is still missing:
   column change nothing. A row, `ROW(a, b)`, `(a, b)` or a table's whole row
   (`SELECT t FROM t`), is a value of type `record`: shown, sent and copied as
   PostgreSQL's, compared, sorted, grouped, and taken by `array_agg`,
-  `json_agg` and `to_json`. A table's row is described as `record` too, where
-  PostgreSQL names the table's own type, and no column may be of one
-  (`CREATE TABLE … AS SELECT t FROM t` is refused, 42P16). `NEW`, `OLD`
+  `json_agg` and `to_json`. A table's or a view's row is described with the
+  type of its name, which `pg_type` lists (`typtype` `c`) and
+  `pg_class.reltype` names; the row of a temporary table, of a catalogue and
+  what a function gives in a select list are described as `record`. No column
+  of a table may be of either (`CREATE TABLE … AS SELECT t FROM t` is refused,
+  42P16, where PostgreSQL makes it), and none of a view may be a record; a
+  view may have a table's row. `NEW`, `OLD`
   and row variables in PL/pgSQL (`record`, `t%ROWTYPE`, or a table's name as
   the type) are values too, and are assigned a row, `NULL` or `ROW(a, b)`; a
   subquery as a whole row (`r := (SELECT u FROM u)`) is refused, where

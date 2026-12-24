@@ -179,7 +179,7 @@ async fn run_for_view_described(
     database: &Arc<Database>,
     state: &mut SessionState,
     sql: &str,
-) -> io::Result<Result<Vec<String>, String>> {
+) -> io::Result<Result<Vec<(String, DbType)>, String>> {
     let mut sink = std::io::Cursor::new(Vec::<u8>::new());
     let client_text = state.role_rights();
     let was_internal = std::mem::replace(&mut state.view_internal, true);
@@ -196,11 +196,13 @@ async fn run_for_view_described(
     if state.statement_failed {
         return Ok(Err(state.statement_error.clone().unwrap_or_else(|| "statement failed".to_string())));
     }
-    Ok(Ok(row_description_names(sink.get_ref())))
+    Ok(Ok(row_description_columns(sink.get_ref())))
 }
 
-/// The column names of the first `RowDescription` in a run's output.
-fn row_description_names(bytes: &[u8]) -> Vec<String> {
+/// The columns of the first `RowDescription` in a run's output: their names,
+/// and whether each is a record or an array of them (any other is a text
+/// here).
+fn row_description_columns(bytes: &[u8]) -> Vec<(String, DbType)> {
     let mut at = 0;
     while at + 5 <= bytes.len() {
         let kind = bytes[at];
@@ -208,17 +210,21 @@ fn row_description_names(bytes: &[u8]) -> Vec<String> {
         let end = (at + 1 + len).min(bytes.len());
         if kind == b'T' && at + 7 <= end {
             let count = u16::from_be_bytes([bytes[at + 5], bytes[at + 6]]) as usize;
-            let mut names = Vec::with_capacity(count);
+            let mut columns = Vec::with_capacity(count);
             let mut i = at + 7;
             for _ in 0..count {
                 let Some(nul) = bytes[i..end].iter().position(|b| *b == 0) else {
                     break;
                 };
-                names.push(String::from_utf8_lossy(&bytes[i..i + nul]).into_owned());
+                let name = String::from_utf8_lossy(&bytes[i..i + nul]).into_owned();
+                // The type's number stands after the table's and the column's.
+                let oid = bytes.get(i + nul + 7..i + nul + 11).map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+                let ty = [DbType::RECORD, DbType::ARRAYOF(DbType::RECORD.to_byte())].into_iter().find(|ty| ty.pg_oid() == oid);
+                columns.push((name, ty.unwrap_or(DbType::STRING)));
                 // The name, its NUL, and 18 bytes of type information.
                 i += nul + 1 + 18;
             }
-            return names;
+            return columns;
         }
         at = end.max(at + 5);
     }
@@ -306,6 +312,39 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The first of a view's columns `fields` that is a record, or an array of
+/// them, which is no column's type: where it is, and the type's name. The
+/// row of a table has a type and may be one, but in a view that keeps rows
+/// (a table here, whose columns have no such type).
+async fn pseudo_typed(
+    database: &Arc<Database>,
+    kind: ViewKind,
+    query: &str,
+    tx: Option<TxId>,
+    fields: &[(String, DbType)],
+) -> Option<(usize, &'static str)> {
+    let records: Vec<(usize, &'static str)> = fields
+        .iter()
+        .enumerate()
+        .filter_map(|(at, (_, ty))| match ty.pg_oid() {
+            2249 => Some((at, "record")),
+            2287 => Some((at, "record[]")),
+            _ => None,
+        })
+        .collect();
+    let first = *records.first()?;
+    if kind != ViewKind::View {
+        return Some(first);
+    }
+    // A function may give a table's row, and a temporary table's row is
+    // described as a record: neither is known here to be one.
+    if query.contains(crate::core::rql::cte::SESSION_TABLE_PREFIX) || crate::core::rql::functions::may_call_a_routine(database, query).await {
+        return None;
+    }
+    let told = crate::core::rql::wire_types::told(database, query, tx, fields).await;
+    records.into_iter().find(|(at, _)| told.as_ref().and_then(|t| t.get(*at)).is_none_or(Option::is_none))
+}
+
 async fn create_view<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -399,8 +438,8 @@ where
         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     };
     let expanded = if kind == ViewKind::Rollup { crate::core::rql::rollups::counted(&expanded) } else { expanded };
-    let described: Vec<String> = match Box::pin(describe_query(database, &expanded)).await {
-        Ok(Some((fields, true))) if !fields.is_empty() => fields.into_iter().map(|(n, _)| n).collect(),
+    let described: Vec<(String, DbType)> = match Box::pin(describe_query(database, &expanded)).await {
+        Ok(Some((fields, true))) if !fields.is_empty() => fields,
         Ok(_) => {
             // Not describable without running: run it for no rows, which
             // reports the query's own error, or its columns.
@@ -435,7 +474,7 @@ where
     };
     // (Two that differ only by case are told apart by stand-ins until here,
     // `rql::case_marks`.)
-    let inner: Vec<String> = described.iter().map(|n| crate::core::sql_scan::shown_capitals(n).into_owned()).collect();
+    let inner: Vec<String> = described.iter().map(|(n, _)| crate::core::sql_scan::shown_capitals(n).into_owned()).collect();
     let mut names = inner.clone();
     if let Some(list) = &columns {
         if list.len() > names.len() {
@@ -457,6 +496,10 @@ where
             return fail_statement(state, stream, "42701", &format!("column \"{n}\" specified more than once")).await;
         }
         seen.push(n);
+    }
+    if let Some((at, ty)) = Box::pin(pseudo_typed(database, kind, &query, tx, &described)).await {
+        let name = names.get(at).map_or("?", String::as_str);
+        return fail_statement(state, stream, "42P16", &format!("column \"{name}\" has pseudo-type {ty}")).await;
     }
     // A column list renames positionally: an outer select over the query,
     // reading each inner column by the name it is described with.

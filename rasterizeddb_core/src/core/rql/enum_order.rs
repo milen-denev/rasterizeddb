@@ -70,6 +70,8 @@ struct Rel {
     name: Option<String>,
     /// `None` when its columns are not known.
     columns: Option<Columns>,
+    /// The table or view it is, whose row has a type of its own.
+    table: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -1186,12 +1188,12 @@ impl<'a> Pass<'a> {
                             continue;
                         };
                         i = next;
-                        rels.push(Rel { name: Some(name), columns: rename(outputs_of(&inner).columns(), &renamed) });
+                        rels.push(Rel { name: Some(name), columns: rename(outputs_of(&inner).columns(), &renamed), table: None });
                         continue;
                     };
                     let (name, renamed, next) = self.alias(i, hi).map_or((None, Vec::new(), i), |(n, r, at)| (Some(n), r, at));
                     i = next;
-                    rels.push(Rel { name, columns: rename(columns, &renamed) });
+                    rels.push(Rel { name, columns: rename(columns, &renamed), table: None });
                     continue;
                 }
                 let (mut rel, next) = self.relation(i, outer);
@@ -1279,7 +1281,7 @@ impl<'a> Pass<'a> {
         if self.is(i, "only") && matches!(self.toks.get(i + 1), Some(Tok::Word { .. })) {
             i += 1;
         }
-        let Some(mut name) = self.ident(i) else { return (Rel { name: None, columns: None }, start) };
+        let Some(mut name) = self.ident(i) else { return (Rel { name: None, columns: None, table: None }, start) };
         i += 1;
         let mut qualified = false;
         let mut in_schema = String::new();
@@ -1296,7 +1298,8 @@ impl<'a> Pass<'a> {
             None if self.wire && in_schema == "information_schema" => (self.table)(&format!("{in_schema}.{name}")),
             None => (self.table)(&name),
         };
-        (Rel { name: Some(name), columns }, i)
+        let table = (self.wire && cte.is_none() && columns.is_some() && in_schema != "information_schema").then(|| name.clone());
+        (Rel { name: Some(name), columns, table }, i)
     }
 
     /// `[AS] name [(a, b)]` at `i`: the name, its columns' names, what
@@ -1401,7 +1404,7 @@ impl<'a> Pass<'a> {
         if i < conflict {
             self.statement(i, conflict, scope)?;
         }
-        let excluded = Rel { name: Some("excluded".to_string()), columns: target.columns.clone() };
+        let excluded = Rel { name: Some("excluded".to_string()), columns: target.columns.clone(), table: None };
         let rels = [target, excluded];
         self.expressions(conflict, returning, &Scope { rels: &rels, outer: Some(scope), ctes: scope.ctes })?;
         self.returning(returning, hi, &Scope { rels: &rels[..1], outer: Some(scope), ctes: scope.ctes })
@@ -1694,6 +1697,9 @@ impl<'a> Pass<'a> {
                 prim.ty = resolve(scope, parts.last().map(String::as_str), &column);
                 if self.wire && prim.ty.is_none() {
                     prim.ty = wire_types::of_word(&column, !quoted && parts.is_empty());
+                    if prim.ty.is_none() && parts.is_empty() {
+                        prim.ty = row_of(scope, &column).and_then(wire_types::of_row);
+                    }
                 }
                 prim.name = Some(column);
                 Ok((prim, j))
@@ -2600,6 +2606,24 @@ fn resolve(scope: &Scope<'_>, qualifier: Option<&str>, name: &str) -> Option<usi
             if here.rels.iter().any(|r| r.columns.is_none()) {
                 return None;
             }
+        }
+        at = here.outer;
+    }
+    None
+}
+
+/// The table or view whose whole row `name` is, no column having the name.
+fn row_of<'s>(scope: &'s Scope<'_>, name: &str) -> Option<&'s str> {
+    let mut at = Some(scope);
+    while let Some(here) = at {
+        if here.rels.iter().any(|r| r.columns.as_ref().is_some_and(|columns| columns.iter().any(|(c, _)| c == name))) {
+            return None;
+        }
+        if let Some(rel) = here.rels.iter().find(|r| r.name.as_deref() == Some(name)) {
+            return rel.table.as_deref();
+        }
+        if here.rels.iter().any(|r| r.columns.is_none()) {
+            return None;
         }
         at = here.outer;
     }

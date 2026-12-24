@@ -24,6 +24,10 @@ const NULL_ROW: &str = "null row";
 
 /// The type a value described as `oid` is cast to; empty where it stays text.
 pub(super) fn type_of_oid(oid: u32) -> String {
+    // A table's row is a record to a body.
+    if crate::core::rql::catalog_model::is_row_type(i64::from(oid)) {
+        return String::new();
+    }
     let named = || {
         crate::core::rql::catalog_model::format_type(i64::from(oid), None)
             .filter(|t| !t.starts_with(RECORD) && (t.ends_with("[]") || cast_target(t).is_some()))

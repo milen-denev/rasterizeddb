@@ -1393,3 +1393,84 @@ const SETS: &[&str] = &[
     "CREATE FUNCTION rec1() RETURNS record LANGUAGE sql AS $$ SELECT 1, 'a'::text $$",
     "CREATE FUNCTION plscalar(k int) RETURNS int LANGUAGE plpgsql AS $$ DECLARE x int; BEGIN SELECT count(*) INTO x FROM su WHERE st_id = k; RETURN x; END $$",
 ];
+
+const WHOLE_ROWS: &[&str] = &[
+    "CREATE TABLE wt (a int, b text){u}",
+    "INSERT INTO wt VALUES (1, 'x'), (2, NULL)",
+    "CREATE VIEW wv AS SELECT a FROM wt",
+    "CREATE VIEW wr AS SELECT wt FROM wt",
+];
+
+/// The row of a table or a view has a type of its own, which the catalogues
+/// list; what only looks like one is a record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tables_whole_row_is_described_with_the_tables_type() {
+    let of = |name: &str| i32::try_from(crate::core::rql::user_types::oid_of(name)).unwrap();
+    let (wt, wv) = (of("wt"), of("wv"));
+    for using in storages() {
+        let db = db().await;
+        let mut s = session(&db);
+        for sql in WHOLE_ROWS {
+            ok(&db, &mut s, &sql.replace("{u}", using)).await;
+        }
+        for (sql, want) in [
+            ("SELECT wt, a FROM wt", &[wt, 23][..]),
+            ("SELECT x, x::text FROM wt AS x", &[wt, 25]),
+            ("SELECT array_agg(wt), max(wt), count(wt) FROM wt", &[wt + 1, 2249, 20]),
+            ("SELECT coalesce(wt, NULL), CASE WHEN a = 1 THEN wt END FROM wt", &[wt, wt]),
+            ("SELECT s.wt FROM (SELECT wt FROM wt) s", &[wt]),
+            ("SELECT wv FROM wv", &[wv]),
+            ("SELECT * FROM wr", &[wt]),
+            ("INSERT INTO wt VALUES (3, 'z') RETURNING wt", &[wt]),
+            ("SELECT x FROM (SELECT a FROM wt) x", &[2249]),
+            ("WITH c AS (SELECT a FROM wt) SELECT c FROM c", &[2249]),
+            ("SELECT ROW(a, b), array_agg(ROW(a, b)) FROM wt GROUP BY a, b", &[2249, 2287]),
+        ] {
+            let (_, columns) = super::param_type_tests::described(&db, &mut s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let got: Vec<i32> = columns.unwrap_or_default().iter().map(|c| c.1).collect();
+            assert_eq!(got, want, "[{using}] {sql}");
+        }
+    }
+    answers(WHOLE_ROWS, &[
+        ("SELECT wt FROM wt ORDER BY a", "(1,x) / (2,)"),
+        ("SELECT * FROM wr ORDER BY 1", "(1,x) / (2,)"),
+        ("SELECT array_agg(wt ORDER BY a) FROM wt", "{\"(1,x)\",\"(2,)\"}"),
+        (
+            "SELECT typname, typtype, typcategory, typlen, typrelid = 'wt'::regclass::oid FROM pg_type WHERE typname IN ('wt', 'wv') ORDER BY 1",
+            "wt|c|C|-1|t / wv|c|C|-1|f",
+        ),
+        (
+            "SELECT e.typname, a.typname, a.typcategory FROM pg_type e JOIN pg_type a ON a.oid = e.typarray WHERE e.typname = 'wt'",
+            "wt|_wt|A",
+        ),
+        (
+            "SELECT t.typname FROM pg_class c JOIN pg_type t ON t.oid = c.reltype WHERE c.relname IN ('wt', 'wv') ORDER BY 1",
+            "wt / wv",
+        ),
+        ("SELECT format_type(reltype, NULL) FROM pg_class WHERE relname = 'wt'", "wt"),
+    ])
+    .await;
+}
+
+/// A record is no column's type, a view's neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_view_has_no_column_that_is_a_record() {
+    once_in(&storages(), WHOLE_ROWS, &[
+        ("CREATE VIEW x1 AS SELECT ROW(1, 2) AS r", "!42P16 column \"r\" has pseudo-type record"),
+        ("CREATE VIEW x1 AS SELECT a, (a, b) AS r FROM wt", "!42P16 column \"r\" has pseudo-type record"),
+        ("CREATE VIEW x1 AS SELECT x FROM (SELECT a FROM wt) x", "!42P16 column \"x\" has pseudo-type record"),
+        ("CREATE VIEW x1 AS WITH c AS (SELECT a FROM wt) SELECT c FROM c", "!42P16 column \"c\" has pseudo-type record"),
+        ("CREATE VIEW x1 AS SELECT max(wt) AS m FROM wt", "!42P16 column \"m\" has pseudo-type record"),
+        ("CREATE VIEW x1 (z) AS SELECT ROW(1, 2)", "!42P16 column \"z\" has pseudo-type record"),
+        ("CREATE OR REPLACE VIEW x1 AS SELECT ROW(1, 2)", "!42P16 column \"row\" has pseudo-type record"),
+        ("CREATE VIEW x1 AS SELECT array_agg(ROW(a, b)) AS r FROM wt", "!42P16 column \"r\" has pseudo-type record[]"),
+        ("CREATE MATERIALIZED VIEW x1 AS SELECT ROW(1, 2) AS r", "!42P16 column \"r\" has pseudo-type record"),
+        ("CREATE VIEW x2 AS SELECT array_agg(wt ORDER BY a) AS x, count(wt) FROM wt", ""),
+        ("SELECT * FROM x2", "{\"(1,x)\",\"(2,)\"}|2"),
+        ("CREATE VIEW x3 AS SELECT wv FROM wv", ""),
+        ("SELECT * FROM x3 ORDER BY 1", "(1) / (2)"),
+        ("CREATE VIEW x4 AS SELECT ROW(1, 2) = ROW(1, 2) AS same, (ROW(1, 2)).f1", ""),
+        ("SELECT * FROM x4", "t|1"),
+    ])
+    .await;
+}

@@ -73,13 +73,17 @@ impl EnumType {
     }
 }
 
+/// Where the types a client makes are numbered from; the array of one is next
+/// to it. A table's row has a type by the table's name.
+pub(crate) const FIRST_OID: i64 = 900_000_000;
+
 pub fn oid_of(name: &str) -> i64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in name.bytes() {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
-    900_000_000 + ((h % 50_000_000) as i64) * 2
+    FIRST_OID + ((h % 50_000_000) as i64) * 2
 }
 
 /// The names of the types a database has had: a superset of those any

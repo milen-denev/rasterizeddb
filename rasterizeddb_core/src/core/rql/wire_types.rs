@@ -85,8 +85,24 @@ fn parts(ty: usize) -> Option<(i32, i32)> {
     let (oid, typmod) = ((bits & 0xFFFF_FFFF) as i32, (bits >> 32) as i32 - 1);
     match ty & ARRAY {
         0 => Some((oid, typmod)),
+        // The array type is made with the row's, next to it.
+        _ if is_row(oid) => Some((oid + 1, typmod)),
         _ => ARRAYS.iter().find(|(_, element)| *element == oid).map(|(array, _)| (*array, typmod)),
     }
+}
+
+/// Whether `oid` may be the type of a table's row (or an enum's, or a
+/// domain's), or of an array of them.
+fn is_row(oid: i32) -> bool {
+    oid >= user_types::FIRST_OID as i32
+}
+
+/// The type of a whole row of the table or view `name`. The engine's own
+/// relations have none, and neither has a session's temporary table, which
+/// the catalogues do not list by the name it is kept under.
+pub(crate) fn of_row(name: &str) -> Option<usize> {
+    let none = name.starts_with("__") || name.starts_with("rdb_") || catalog_views::is_catalog_view(name);
+    if none { None } else { typed(i32::try_from(user_types::oid_of(name)).ok()?, -1) }
 }
 
 /// `ty` without its modifier.
@@ -423,6 +439,7 @@ pub(crate) fn of_call(name: &str, types: &[Option<usize>]) -> Option<usize> {
         "coalesce" | "greatest" | "least" => common(types.iter().copied()),
         // Compared as text, a `varchar` is one.
         "nullif" => argument(0).filter(|ty| *ty != UNKNOWN && oid(*ty) != VARCHAR),
+        // (Of a table's rows they give a record.)
         "max" | "min" => argument(0).filter(|ty| *ty & ARRAY == 0 && matches!(oid(*ty), OID | BPCHAR)).map(bare),
         "first_value" | "last_value" | "nth_value" | "any_value" => argument(0).map(bare),
         "lag" | "lead" if types.len() == 3 => common([argument(0), argument(2)]).map(bare),
@@ -473,6 +490,10 @@ pub(crate) fn may_say_more<N>(database: &Database, sql: &str, fields: &[(N, DbTy
     };
     // (`SELECT` itself is no subquery.)
     let rest = head.get(7..).unwrap_or(head);
+    // A record may be a table's row, which has a type.
+    if open(&[2249, 2287]) {
+        return true;
+    }
     let kept = || KEEP.iter().any(|word| contains_ignore_ascii_case(rest, word));
     (open(&[25, 1009, 1042, 1231, 1700, 1083, 1114, 1184, 1266]) && ((origins.is_none() && (has(b"from") || has(b"user"))) || kept()))
         || (open(&[20, 25]) && super::type_modifier::has_catalogue_columns())
@@ -550,6 +571,7 @@ fn accepted(own: &DbType, ty: (i32, i32)) -> Option<(i32, i32)> {
         (1009, 1002 | 1003 | 1014 | 1015) | (1007 | 1016, 1028) => true,
         (1114, 1114) | (1184, 1184) | (1083, 1083) | (1266, 1266) => ty.1 != own.pg_typmod(),
         (1042, BPCHAR) | (1700, NUMERIC) | (1231, 1231) => ty.1 != own.pg_typmod(),
+        (2249 | 2287, oid) => is_row(oid),
         _ => false,
     };
     stands.then_some(ty)
@@ -666,7 +688,7 @@ fn relation(database: &Database, name: &str) -> Option<Columns> {
 /// Whether a value described as `oid` differs, in the binary form, from what
 /// the engine writes for its own type.
 pub(crate) fn differs_in_binary(oid: i32) -> bool {
-    matches!(oid, CHAR | OID | REGTYPE | 1002 | 1003 | 1014 | 1015 | 1028)
+    matches!(oid, CHAR | OID | REGTYPE | 1002 | 1003 | 1014 | 1015 | 1028) || is_row(oid)
 }
 
 /// Makes the cell at `at` of `frame`, the text of a value described as an
@@ -730,6 +752,10 @@ pub(crate) fn write_as(oid: i32, frame: &mut Vec<u8>, at: usize) -> bool {
         1002 | 1003 | 1014 | 1015 | 1028 if element_oid(frame, data).is_some() => {
             let element = ARRAYS.iter().find(|(array, _)| *array == oid).map_or(TEXT, |(_, element)| *element);
             frame[data + 8..data + 12].copy_from_slice(&element.to_be_bytes());
+        }
+        // An array of a table's rows; a row itself says no type of its own.
+        array if is_row(array) && array % 2 != 0 && element_oid(frame, data) == Some(2249) => {
+            frame[data + 8..data + 12].copy_from_slice(&(array - 1).to_be_bytes());
         }
         _ => {}
     }
