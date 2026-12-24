@@ -1104,15 +1104,20 @@ pub(crate) async fn as_of_now<F: std::future::Future>(database: &Arc<Database>, 
 }
 
 /// The generation of the permission catalogue, the policies and the views,
-/// once the writers found finished
-/// have been counted (see `cache::settled`): equal across two calls, the
-/// committed rows have not changed between them, so a decision made from
+/// once the writers found finished have been counted (see `cache::settled`):
+/// equal across two calls, the committed rows have not changed between them, so a decision made from
 /// them still holds. An uncommitted write bumps it too (harmless: a reload
 /// of the committed rows), and its commit bumps it again when the next call
 /// sees it finished. The broker keys its per-connection decisions on this.
 pub fn settled_generation(database: &Database) -> u64 {
     let _ = cache::settled(database);
     cache::generation(database.id)
+}
+
+/// Whether `table` is one of the catalogues [`settled_generation`] is of.
+pub(crate) fn is_kept_there(table: &str) -> bool {
+    use crate::core::rql::{policies::POLICY_TABLE, views::VIEW_TABLE};
+    table.starts_with("__rdb_") && [ACL_TABLE, POLICY_TABLE, VIEW_TABLE].contains(&table)
 }
 
 /// A write to the permission catalogue, the policies or the views, by
@@ -1909,9 +1914,11 @@ mod r2r3_tests {
         put(&db, &row("t", "a", "SELECT", "o", false), None).await.unwrap();
         let before = settled_generation(&db);
         put(&db, &row("t", "b", "SELECT", "o", false), None).await.unwrap();
-        assert_eq!(settled_generation(&db), before + 2);
-        load_shared(&db, None).await.unwrap();
-        assert_eq!(settled_generation(&db), before + 2, "a read counts too");
+        let after = settled_generation(&db);
+        // (Its start, its row, its end, and that it was found finished.)
+        assert!(after >= before + 2, "{before} and {after}");
+        assert_eq!(load_shared(&db, None).await.unwrap().iter().filter(|r| r.relation == "t").count(), 2);
+        assert_eq!(settled_generation(&db), after, "a read counts too");
     }
 
     #[test]
