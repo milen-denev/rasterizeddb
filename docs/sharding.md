@@ -588,9 +588,20 @@ today:
   is not there. A file that cannot be read ends nothing.
 - `COMMIT PREPARED` of a transaction that was rolled back is `40001`, and
   `ROLLBACK PREPARED` of one that was committed is `55000`.
+- In a Raft group with one leader, an entry of another leader that meets a row
+  written or locked by a transaction prepared here rolls that one back
+  (`Database::prepared_gives_way`): the group has decided, and this member must
+  apply it. Tested by `tools/certified/cluster_test.py --only leader-prepared`.
+- When the answer to a proposed commit is lost, both outcomes are `08007` until
+  the entry has been applied here or never will be: this member leads, and has
+  applied what was committed before it did. A certified group finds out by a
+  second `COMMIT PREPARED`, whose entry it refuses if it has the first; until
+  then `ROLLBACK PREPARED` is refused.
 
 Known limits: in a Raft group the leader alone holds a prepared transaction, so
-a failover loses it. A row written to a ledger table by a transaction that is
+a failover loses it: the next leader does not know it, and does not know its
+locks either. In a certified group, a `ROLLBACK PREPARED` after a restart cannot
+tell whether a commit was proposed before it. A row written to a ledger table by a transaction that is
 prepared over a restart has no chain entry. Captured statements for statement
 replication do not outlive a restart either.
 

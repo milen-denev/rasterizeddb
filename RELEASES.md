@@ -309,6 +309,8 @@ All of these are off unless set.
 - **`PREPARE TRANSACTION` is refused in a block that changed the schema** (`0A000`), and the block is rolled back. `ROLLBACK PREPARED` could not undo the change. Through a gateway with `two_phase = on` this is the answer to the `COMMIT` of a block that wrote on several shards and has such a change. Temporary tables may be made and dropped.
 - **`PREPARE TRANSACTION` checks deferred foreign keys and serialization conflicts**, as `COMMIT` does. `COMMIT PREPARED` could commit a row without its parent.
 - **A crash during `PREPARE TRANSACTION` leaves nothing behind that cannot be ended.** `COMMIT PREPARED` of a transaction that was rolled back is an error (`40001`), and so is `ROLLBACK PREPARED` of one that was committed (`55000`).
+- **A transaction prepared on a shard's leader that is then replaced no longer stops that member.** When the next leader writes a row it wrote or locked, it is rolled back there and says so (`COMMIT PREPARED`: `40001`). The member halted before, and again after each restart. While it is not known whether the group has a transaction's commit, `ROLLBACK PREPARED` is refused as `COMMIT PREPARED` is (`08007`), and both answer once that member leads again.
+- **`rdb-shard resolve` goes on past what it cannot end**, a shard that does not answer included, and ends with a list of it and an exit code that is not zero. It stopped at the first error, and what came after stayed prepared.
 
 ### Tenants
 
@@ -378,7 +380,7 @@ The same happens, whatever its length, to a `DEFAULT` whose function reads a tab
 
 Before you go back, drop declarations that call a function with a long body, or make the function short, and drop each `DEFAULT` whose function reads a table. Set again on 1.2.9, such a default has the value of that moment.
 
-**End prepared transactions before you go back.** While one with a savepoint is left, 1.2.9 refuses `PREPARE TRANSACTION`, `COMMIT PREPARED` and `ROLLBACK PREPARED` ("a malformed id"), and it holds none of their locks.
+**End prepared transactions before you go back.** While one with a savepoint is left, 1.2.9 refuses `PREPARE TRANSACTION`, `COMMIT PREPARED`, `ROLLBACK PREPARED` and `SHOW PREPARED TRANSACTIONS` in that database ("a malformed id"), and it holds none of their locks. Where a transaction with advisory locks was ever prepared, it refuses `pg_advisory_lock` and the like there too, which many migration tools take when they start. To get out of it, start 1.2.10 again and end the transaction.
 
 **A 1.2.9 gateway does not start with a setting it does not know**: take the new ones out of its configuration file and its stored settings first.
 
