@@ -839,6 +839,9 @@ struct Inner {
     database: String,
     multiplexed: bool,
     phase: tokio::sync::Mutex<Phase>,
+    /// The session its login opened has run nothing yet: another can stand in
+    /// for it when its shard has restarted since.
+    unused: AtomicBool,
     /// Requests forwarded and not answered yet.
     inflight: AtomicUsize,
     /// The pinned session holds an open block (counted in its route).
@@ -1451,7 +1454,8 @@ impl Inner {
         }
         // Kept to send again when the shard dropped this session with a
         // restart: outside a block nothing was lost with it.
-        let spare = (!self.shared.cfg.shard_down_wait.is_zero() && !in_block).then(|| req.clone());
+        let again = !self.shared.cfg.shard_down_wait.is_zero() || self.unused.load(Ordering::Acquire);
+        let spare = (again && !in_block).then(|| req.clone());
         let answer = match self.request_once(req).await {
             Ok(a) => a,
             Err(gone) => match spare {
@@ -1563,6 +1567,7 @@ impl Inner {
             }
         };
         let map_epoch = self.shared.map.epoch();
+        let asks_notices = req == NOTICES;
         let native = Request::Native { session, map_epoch, bytes: req }.encode();
         // Nobody reads the client's socket while its request runs. For one
         // that left the session is closed there, which ends a query at once
@@ -1636,6 +1641,10 @@ impl Inner {
         };
         let answer = match answered {
             Ok(Response::NativeReply { bytes, in_block, .. }) => {
+                // (The request for notices is made again on a new session.)
+                if !asks_notices {
+                    self.unused.store(false, Ordering::Release);
+                }
                 if self.in_block.swap(in_block, Ordering::AcqRel) != in_block
                     && let Some(w) = self.route.get()
                 {
@@ -1818,6 +1827,7 @@ pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, listener: Op
                 database,
                 multiplexed: info.multiplexed,
                 phase: tokio::sync::Mutex::new(phase),
+                unused: AtomicBool::new(settles),
                 inflight: AtomicUsize::new(0),
                 in_block: AtomicBool::new(false),
                 notices: AtomicBool::new(false),
@@ -2114,6 +2124,21 @@ mod tests {
         open(1, "with the login").await;
         client.simple_query("SELECT 1").await.expect("it runs");
         assert_eq!(shard.open.load(Ordering::SeqCst), 1, "in the session of the login");
+        drop(client);
+        open(0, "closed with its connection").await;
+
+        // Its shard restarts before the first request, which runs in another
+        // session; one that has run something is told, once.
+        assert!(shared.cfg.shard_down_wait.is_zero());
+        let client = enter().await.expect("let in");
+        open(1, "with the login").await;
+        shard.forget_sessions();
+        client.simple_query("SELECT 1").await.expect("in a new session");
+        assert_eq!(shard.open.load(Ordering::SeqCst), 1);
+        shard.forget_sessions();
+        let text = client.simple_query("SELECT 1").await.err().expect("its session is gone").to_string();
+        assert!(text.contains("is gone"), "{text}");
+        client.simple_query("SELECT 1").await.expect("in a new session");
         drop(client);
         open(0, "closed with its connection").await;
 
