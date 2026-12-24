@@ -4154,6 +4154,33 @@ pub async fn substitute_in_subqueries(
         } else {
             literal
         };
+        // An array of no rows (`array_agg` over none, as `ARRAY(SELECT …)` is
+        // written), or no array: a NULL of its own array type in a select
+        // list, which the bare word left `text[]` to a client, and to the
+        // column of a `CREATE TABLE … AS`.
+        let literal = if literal == "NULL"
+            && (listed
+                || crate::core::sql_scan::starts_with_keyword(current.trim_start(), "CREATE")
+                    && crate::core::rql::join::find_keyword(&current, "SELECT", 0)
+                        .is_some_and(|at| at < found.start && in_select_list(&current[at..], found.start - at)))
+            && (crate::core::sql_scan::contains_ignore_ascii_case(&found.inner_sql, b"array")
+                || crate::core::rql::cte::declared_item_types(&found.inner_sql, database).first() == Some(&Some(crate::core::db_type::DbType::ARRAY)))
+        {
+            let name = match described_columns(&found.inner_sql, database).await.first() {
+                Some((_, crate::core::db_type::DbType::ARRAY)) => Some("TEXT[]".to_string()),
+                Some((_, ty @ crate::core::db_type::DbType::ARRAYOF(_))) => {
+                    Some(crate::core::rql::table_functions::values_sql_type(ty, None))
+                }
+                _ => None,
+            };
+            match name {
+                Some(name) if current[found.end..].trim_start().starts_with('[') => format!("(CAST(NULL AS {name}))"),
+                Some(name) => format!("CAST(NULL AS {name})"),
+                None => literal,
+            }
+        } else {
+            literal
+        };
         let literal = match scalar_subquery_label(&current, found.start, found.end, &found.inner_sql) {
             Some(label) => format!("{} AS \"{}\"", typed(literal), label.replace('"', "\"\"")),
             None if aliased_select_item(&current, found.start, found.end) => typed(literal),
@@ -11910,7 +11937,7 @@ async fn delete_using_join(
             .ok_or_else(|| format!("relation '{}' does not exist", table))?;
         let named = identifying_key(&handle.schema);
         keyed &= named.is_some();
-        named.or_else(|| crate::core::row::identifying_key::whole_row_key(&handle.schema)).ok_or_else(|| {
+        named.or_else(|| crate::core::row::identifying_key::whole_row_key_by_text(&handle.schema)).ok_or_else(|| {
             format!(
                 "DELETE … USING needs a unique column on '{}' to name each row by",
                 table
@@ -11938,7 +11965,7 @@ async fn delete_using_join(
         .filter(|t| !t.is_empty())
         .map(|terms| pad_varying_beside_padded(terms, table, target_alias, source_clause, database));
     let (recheck_text, recheck_refs) = recheck_of(recheck, target_alias, &target_columns, source_clause, database);
-    let mut projection: Vec<String> = key.names().map(|k| format!("{}.{}", target_alias, k)).collect();
+    let mut projection = key.projection(target_alias);
     projection.extend(recheck_refs.iter().map(|r| r.value.clone()));
     let joined_returning = returning.and_then(|r| JoinedReturning::of(r.trim(), source_clause, database));
     let returning_at = projection.len();
@@ -12090,7 +12117,7 @@ async fn update_from_join(
         // The guard is a shard read lock; it ends here, before any await.
         let named = identifying_key(&handle.schema);
         keyed &= named.is_some();
-        named.or_else(|| crate::core::row::identifying_key::whole_row_key(&handle.schema)).ok_or_else(|| {
+        named.or_else(|| crate::core::row::identifying_key::whole_row_key_by_text(&handle.schema)).ok_or_else(|| {
             format!(
                 "UPDATE … FROM needs a unique column on '{}' to write each row back by",
                 table
@@ -12178,7 +12205,7 @@ async fn update_from_join(
         (handle.schema.fields.to_vec(), handle.schema.type_modifiers.clone(), default_reads_table)
     };
 
-    let mut projection: Vec<String> = key.names().map(|k| format!("{}.{}", target_alias, k)).collect();
+    let mut projection = key.projection(target_alias);
     // For each assignment: either the output slot its value occupies, or the
     // expression to evaluate and the slots its columns landed in.
     let mut sources: Vec<AssignedValue> = Vec::with_capacity(assignments.len());
@@ -12532,12 +12559,37 @@ async fn update_from_join(
     // So does a `DEFAULT` that reads a table: it may be another value for
     // each row.
     let batching = returning.is_none() && !default_reads_table && !join_write_per_row_only(table);
-    for chunk in prepared.chunks(JOIN_WRITE_BATCH) {
-        let batch = if batching && chunk.len() > 1 {
+    let chunks = if keyed { Vec::new() } else { chunks_apart(&key, &columns, &mut prepared) };
+    let chunks: Vec<(&[JoinedWrite], bool)> = if keyed {
+        prepared.chunks(JOIN_WRITE_BATCH).map(|chunk| (chunk, false)).collect()
+    } else {
+        chunks.into_iter().map(|(rows, together)| (&prepared[rows], together)).collect()
+    };
+    for (chunk, together) in chunks {
+        let batch = if (batching || together) && chunk.len() > 1 {
             batch_update_sql(table, &columns, chunk, shared.as_deref(), &key, &target_schema, &target_modifiers)
         } else {
             None
         };
+        if together {
+            // Row by row, one would be given the values another is yet to be
+            // found by, and be written again as that one.
+            let Some(sql) = batch.filter(|_| joined_returning.is_none() && !default_reads_table) else {
+                return Err(format!(
+                    "0A000: UPDATE … FROM needs a primary key on '{table}' to give rows without one values that others of them hold"
+                ));
+            };
+            let sql = format!("{sql}{returning_text}");
+            let response = run_per_row_write(sql.clone(), sql, as_joined, database, depth, tx).await?;
+            if response.first() == Some(&3u8) {
+                return Err(String::from_utf8_lossy(&response[1..]).to_string());
+            }
+            if returning.is_some() && response.first() == Some(&2u8) {
+                returned.extend_from_slice(&response[1..]);
+            }
+            written += affected_by(&response).unwrap_or(0);
+            continue;
+        }
         let Some(sql) = batch else {
             written += update_each(
                 table, &columns, chunk, shared.as_deref(), &returning_text, returning.is_some(), &mut returned, as_joined, database, depth, tx,
@@ -13072,6 +13124,52 @@ async fn delete_each(
     Ok(deleted)
 }
 
+/// Puts the rows of a target without a key, each named by all its values
+/// `key`, in an order to be written in, and gives the statements: which rows
+/// each writes, and whether they have to be written by one. Rows that differ
+/// in no column but the assigned `columns` do: written one after another,
+/// `v = v + 1` made 2 of 1 and then 3 of both. Any others stay apart by a
+/// column that keeps its value.
+fn chunks_apart(key: &IdentifyingKey, columns: &[String], prepared: &mut Vec<JoinedWrite>) -> Vec<(std::ops::Range<usize>, bool)> {
+    let kept: Vec<(usize, bool)> = key
+        .fields
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| !columns.iter().any(|c| c.eq_ignore_ascii_case(&f.name)))
+        .map(|(at, f)| (at, f.db_type == crate::core::db_type::DbType::DECIMAL))
+        .collect();
+    let mut at: ahash::HashMap<Vec<String>, usize> = Default::default();
+    let mut groups: Vec<Vec<JoinedWrite>> = Vec::new();
+    for write in prepared.drain(..) {
+        let values: Vec<String> = kept
+            .iter()
+            .map(|&(i, decimal)| {
+                let value = write.key_literals.get(i).map_or("", String::as_str);
+                // 1.0 and 1.00 are equal.
+                let of_scale = decimal && value.contains('.');
+                let value = if of_scale { value.trim_end_matches('0').trim_end_matches('.') } else { value };
+                value.to_string()
+            })
+            .collect();
+        let group = *at.entry(values).or_insert(groups.len());
+        match groups.get_mut(group) {
+            Some(group) => group.push(write),
+            None => groups.push(vec![write]),
+        }
+    }
+    let mut chunks: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+    for group in groups {
+        let start = prepared.len();
+        let together = group.len() > 1;
+        prepared.extend(group);
+        match chunks.last_mut() {
+            Some((rows, false)) if !together && rows.len() < JOIN_WRITE_BATCH => rows.end = prepared.len(),
+            _ => chunks.push((start..prepared.len(), together)),
+        }
+    }
+    chunks
+}
+
 /// The rows of `chunk`, each by its key and, where the join is rechecked,
 /// its recheck: `id IN (…) AND ((id = 1 AND (…)) OR …)` for a one-column key,
 /// whose `IN` list the scan answers from the key's index, or
@@ -13085,7 +13183,8 @@ fn batch_key_filter(key: &IdentifyingKey, chunk: &[JoinedWrite], shared: Option<
         None => format!("({})", w.named),
     };
     let filter = match key.fields.as_slice() {
-        [only] => {
+        // (A whole row of one column may be NULL, or named by its text.)
+        [only] if !key.whole_row => {
             let listed: Vec<&str> = chunk.iter().filter_map(|w| w.key_literals.first().map(String::as_str)).collect();
             let mut filter = format!("{} IN ({})", only.name, listed.join(", "));
             if rechecked {
@@ -29991,6 +30090,19 @@ async fn returning_rows_for_write<S: crate::core::storage_providers::traits::Sto
 }
 
 impl IdentifyingKey {
+    /// The key's columns of `alias`, as the row's cells are read: of a whole
+    /// row, one that does not compare as stored by its text.
+    fn projection(&self, alias: &str) -> Vec<String> {
+        let read = |f: &crate::core::row::schema::SchemaField| {
+            if self.whole_row && !crate::core::row::identifying_key::compares_as_stored(f) {
+                format!("CAST({}.{} AS text)", alias, f.name)
+            } else {
+                format!("{}.{}", alias, f.name)
+            }
+        };
+        self.fields.iter().map(read).collect()
+    }
+
     /// `a = 1 AND b = 'x'`: the predicate that names the one row these key
     /// cells (in [`Self::fields`] order) belong to. On a partitioned table it
     /// pins every partition-key column, so the write it guards is routed to
@@ -30008,6 +30120,12 @@ impl IdentifyingKey {
             .map(|((field, literal), cell)| {
                 if self.whole_row && cell.column_type == crate::core::db_type::DbType::NULL {
                     format!("{} IS NULL", field.name)
+                } else if self.whole_row
+                    && cell.column_type == crate::core::db_type::DbType::STRING
+                    && !crate::core::row::identifying_key::compares_as_stored(field)
+                {
+                    // Read as its text (`projection`).
+                    format!("CAST({} AS text) = {}", field.name, literal)
                 } else {
                     format!("{} = {}", field.name, literal)
                 }

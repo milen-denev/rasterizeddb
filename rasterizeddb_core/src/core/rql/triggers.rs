@@ -729,8 +729,13 @@ pub fn parse_plpgsql(body: &str) -> Result<PlBlock, Refusal> {
     if head(&text) != "BEGIN" {
         return Err(("42601", "a PL/pgSQL body is BEGIN … END".to_string()));
     }
-    let mut flat: Vec<String> = statements(&text).into_iter().map(|s| s.trim().to_string()).collect();
-    flat.retain(|s| !s.is_empty());
+    let mut flat: Vec<String> = Vec::new();
+    for item in statements(&text) {
+        let item = item.trim();
+        if !item.is_empty() {
+            with_empty_bodies(item, &mut flat);
+        }
+    }
     let mut at = 1;
     let PlStmt::Block { body, handlers } = nested_block(&flat[0], &flat, &mut at)? else {
         return Err(("42601", "a PL/pgSQL body is BEGIN … END".to_string()));
@@ -742,6 +747,31 @@ pub fn parse_plpgsql(body: &str) -> Result<PlBlock, Refusal> {
     // an `EXCEPTION` section is the block that owns them.
     let body = if handlers.is_empty() { body } else { vec![PlStmt::Block { body, handlers }] };
     Ok(PlBlock { declarations, body })
+}
+
+/// `item`, a text up to a `;`, cut where a list of statements in it has none:
+/// `BEGIN END`, `IF a THEN ELSE b := 1`, `LOOP END LOOP`. The word that ends
+/// an empty list is an item of its own, as it is after a statement's `;`.
+fn with_empty_bodies(item: &str, out: &mut Vec<String>) {
+    let (mut start, mut at) = (0, 0);
+    loop {
+        let rest = &item[at..];
+        let opened = match head(rest).as_str() {
+            "BEGIN" => Some(5),
+            "LOOP" | "ELSE" => Some(4),
+            "WHILE" | "FOR" | "FOREACH" => keyword_at(rest, "LOOP").map(|k| k + 4),
+            "IF" | "ELSIF" | "ELSEIF" | "CASE" | "WHEN" | "EXCEPTION" => keyword_at(rest, "THEN").map(|k| k + 4),
+            _ => None,
+        };
+        let Some(opened) = opened else { break };
+        let list = &rest[opened..];
+        at += opened + (list.len() - list.trim_start().len());
+        if ["END", "ELSE", "ELSIF", "ELSEIF", "WHEN", "EXCEPTION"].contains(&head(&item[at..]).as_str()) {
+            out.push(item[start..at].trim_end().to_string());
+            start = at;
+        }
+    }
+    out.push(item[start..].to_string());
 }
 
 /// `t.c%TYPE` or `t%ROWTYPE`, its words in lowercase but for a quoted name.
@@ -1429,6 +1459,35 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_list_of_statements_may_be_empty() {
+        let body = |text: &str| parse_plpgsql(text).unwrap().body;
+        assert_eq!(body("BEGIN END"), vec![]);
+        assert_eq!(body("DECLARE a int; BEGIN BEGIN END; END;"), vec![PlStmt::Block { body: vec![], handlers: vec![] }]);
+        assert_eq!(
+            body("BEGIN IF a THEN ELSIF b THEN ELSE c := 1; END IF; FOR i IN 1..2 LOOP END LOOP; END"),
+            vec![
+                PlStmt::If {
+                    branches: vec![("a".into(), vec![]), ("b".into(), vec![])],
+                    otherwise: vec![PlStmt::Assign { target: "c".into(), expr: "1".into() }],
+                },
+                PlStmt::ForRange { var: "i".into(), from: "1".into(), to: "2".into(), step: None, reverse: false, body: vec![] },
+            ]
+        );
+        assert_eq!(
+            body("BEGIN BEGIN a := 1; EXCEPTION WHEN no_data_found THEN WHEN others THEN END; END"),
+            vec![PlStmt::Block {
+                body: vec![PlStmt::Assign { target: "a".into(), expr: "1".into() }],
+                handlers: vec![(vec!["no_data_found".into()], vec![]), (vec!["others".into()], vec![])],
+            }]
+        );
+        // The words of an expression stay in it.
+        assert_eq!(
+            body("BEGIN a := CASE WHEN b THEN begin END; END"),
+            vec![PlStmt::Assign { target: "a".into(), expr: "CASE WHEN b THEN begin END".into() }]
+        );
+    }
 
     #[test]
     fn utility_statements_and_variables_of_their_names() {

@@ -2943,8 +2943,6 @@ async fn fire_write(
             Event::Truncate => false,
         };
 
-    let unnamed = !triggers::names_rows(schema) && (!apart || all.iter().any(|(t, _)| t.row_level));
-
     // What the statement does to which rows.
     let mut work: std::collections::VecDeque<RowWrite> = std::collections::VecDeque::new();
     let mut lockable = true;
@@ -2988,12 +2986,6 @@ async fn fire_write(
                 Ok(None) => std::borrow::Cow::Borrowed(head),
                 Ok(Some((source, read))) => {
                     if let Some(update) = &read.update {
-                        if unnamed {
-                            return Ok(Err((
-                                "0A000".into(),
-                                format!("table \"{table}\" needs a primary key for its triggers or row-level security to address each row an ON CONFLICT DO UPDATE writes"),
-                            )));
-                        }
                         lockable = key_columns(schema).is_some();
                         by_word = update.list.by_word.clone();
                     }
@@ -3040,12 +3032,6 @@ async fn fire_write(
                         "RETURNING * or a joined relation's column is not supported for UPDATE … FROM and DELETE … USING on table \"{table}\", \
                          which has triggers or row-level security: name the table's own columns"
                     ),
-                )));
-            }
-            if unnamed {
-                return Ok(Err((
-                    "0A000".into(),
-                    format!("table \"{table}\" needs a primary key for its triggers or row-level security to address each row an UPDATE or DELETE writes"),
                 )));
             }
             let list = if event == Event::Update {
@@ -3592,18 +3578,22 @@ async fn policy_is_first(
         return Ok(false);
     }
     // Asked beside the ended transaction, which is put back whatever ends
-    // this.
+    // this. The failure too: it is not that of the statements run here, which
+    // were each taken for a failed one.
     struct Beside<'a> {
         state: &'a mut SessionState,
         ended: Option<super::SessionTransaction>,
+        failed: (bool, Option<String>, Option<String>),
     }
     impl Drop for Beside<'_> {
         fn drop(&mut self) {
             self.state.transaction = self.ended.take();
+            (self.state.statement_failed, self.state.statement_error, self.state.statement_sqlstate) = std::mem::take(&mut self.failed);
         }
     }
     let ended = state.transaction.take();
-    let beside = Beside { state, ended };
+    let failed = (std::mem::take(&mut state.statement_failed), state.statement_error.take(), state.statement_sqlstate.take());
+    let beside = Beside { state, ended, failed };
     let mut row = new.clone();
     if event == Event::Insert {
         let (mut given, mut constants) = (assigned.to_vec(), std::collections::HashMap::new());
@@ -4617,20 +4607,6 @@ where
                     &format!("trigger \"{}\" for relation \"{}\" already exists", trigger.name, trigger.table),
                 )
                 .await;
-            }
-            if trigger.events.contains(&Event::Update) || trigger.events.contains(&Event::Delete) {
-                if trigger.row_level && database.schema_view(&trigger.table).is_some_and(|v| !triggers::names_rows(v.schema())) {
-                    return fail_statement(
-                        state,
-                        stream,
-                        "0A000",
-                        &format!(
-                            "table \"{}\" needs a primary key for an UPDATE or DELETE row trigger to address each row",
-                            trigger.table
-                        ),
-                    )
-                    .await;
-                }
             }
             // Under UTC it stays as written: a bare constant kept is UTC's.
             if !trigger.when.is_empty() && !crate::core::session_zone::current().is_utc() {

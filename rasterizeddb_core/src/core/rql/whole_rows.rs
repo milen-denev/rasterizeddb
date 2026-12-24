@@ -1616,6 +1616,27 @@ impl<'a> Reader<'a> {
         self.paren(lo) || (self.is(lo, "ROW") && self.paren(lo + 1))
     }
 
+    /// Refuses two written rows that do not have as many values as each other,
+    /// and two of none where an operator `compares` them.
+    fn same_length(&self, left: (usize, usize), right: (usize, usize), compares: bool) {
+        let values = |(lo, hi): (usize, usize)| {
+            let fields = self.split(if self.paren(lo) { lo + 1 } else { lo + 2 }, hi - 1);
+            // (`ROW(t.*)` has more than are written.)
+            let known = fields.iter().all(|&(l, h)| l < h && self.kind(h - 1) != Some(Kind::Star));
+            known.then_some(fields.len())
+        };
+        // (`SET c = 1, (a, b) = (1, 2)` assigns.)
+        if self.clause_of(left.0).is_some_and(|c| self.is(c, "SET")) {
+            return;
+        }
+        let (Some(left), Some(right)) = (values(left), values(right)) else { return };
+        if left != right {
+            refuse("42601", UNEQUAL_ROWS.to_string());
+        } else if left == 0 && compares {
+            refuse("0A000", "cannot compare rows of zero length".to_string());
+        }
+    }
+
     /// `t = u`, the operator at `i`: records, whose fields are alike when both
     /// are NULL. Two written rows are compared as such, elsewhere.
     fn compared_rows(&self, i: usize, named: &std::collections::HashSet<String>, edits: &mut Vec<Edit>) {
@@ -1626,6 +1647,7 @@ impl<'a> Reader<'a> {
         let right = if operator(i + 1) { i + 2 } else { i + 1 };
         let (Some(left), Some(right)) = (self.row_before(i), self.row_after(right)) else { return };
         if self.is_written(left.0) && self.is_written(right.0) {
+            self.same_length(left, right, true);
             return;
         }
         self.as_records(left, right, named, edits);
@@ -1638,6 +1660,9 @@ impl<'a> Reader<'a> {
             return;
         }
         let (Some(left), Some(right)) = (self.row_before(i), self.row_after(at + 2)) else { return };
+        if self.is_written(left.0) && self.is_written(right.0) {
+            self.same_length(left, right, false);
+        }
         self.as_records(left, right, named, edits);
     }
 
@@ -1683,7 +1708,10 @@ impl<'a> Reader<'a> {
                 return Some(self.replaced(open, close + 3, list.join(", ")));
             }
             let name = self.name(close + 2)?;
-            let n: usize = name.strip_prefix('f')?.parse().ok().filter(|n| (1..=fields.len()).contains(n))?;
+            let Some(n) = name.strip_prefix('f').and_then(|n| n.parse::<usize>().ok()).filter(|n| (1..=fields.len()).contains(n)) else {
+                refuse("42703", format!("could not identify column \"{name}\" in record data type"));
+                return None;
+            };
             let value = format!("({})", self.span(fields[n - 1].0, fields[n - 1].1));
             return Some(match self.label_place(open, close + 2) {
                 Some(at) if at == self.t[close + 2].end => (self.t[open].start, at, format!("{value} AS {name}")),
@@ -1694,7 +1722,17 @@ impl<'a> Reader<'a> {
         let field = if all {
             "*".to_string()
         } else {
-            identifier(&self.name(close + 2)?)
+            let name = self.name(close + 2)?;
+            // (A system column is no column of the list.)
+            let known = |columns: &Vec<Column>| {
+                columns.iter().any(|c| c.name.eq_ignore_ascii_case(&name))
+                    || ["tableoid", "ctid", "xmin", "xmax", "cmin", "cmax"].contains(&name.as_str())
+            };
+            if r.columns.as_ref().is_some_and(|columns| !known(columns)) {
+                refuse("42703", format!("column {}.{name} does not exist", r.alias));
+                return None;
+            }
+            identifier(&name)
         };
         Some(self.replaced(open, close + 3, format!("{}.{field}", identifier(&r.alias))))
     }
@@ -2289,7 +2327,25 @@ pub(crate) fn rewrite(sql: &str, columns_of: ColumnsOf<'_>) -> Option<String> {
     out
 }
 
+/// What two rows of different lengths are refused with.
+pub(crate) const UNEQUAL_ROWS: &str = "unequal number of entries in row expressions";
+
+/// Keeps the statement's first refusal for [`take_refused`].
+fn refuse(code: &'static str, message: String) {
+    REFUSED.with_borrow_mut(|refused| {
+        refused.get_or_insert((code, message));
+    });
+}
+
+/// Why the statement [`rewrite_in`] was last given on this thread is refused:
+/// a row in it that is none.
+pub(crate) fn take_refused() -> Option<(&'static str, String)> {
+    REFUSED.take()
+}
+
 thread_local! {
+    /// The refusal of the statement being read ([`take_refused`]).
+    static REFUSED: std::cell::RefCell<Option<(&'static str, String)>> = const { std::cell::RefCell::new(None) };
     /// Whether a row has been written as its columns ([`take_written`]).
     static WRITTEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The names of the session's temporary tables while its statement is
@@ -2323,6 +2379,7 @@ pub(crate) fn take_written() -> bool {
 
 /// [`rewrite`] over the database's tables.
 pub(crate) fn rewrite_in(database: &Database, sql: &str) -> Option<String> {
+    REFUSED.take();
     let columns_of = |name: &str| -> Option<Vec<Column>> {
         if is_temporary(name) {
             return None;
@@ -2442,7 +2499,7 @@ mod tests {
         // Its `count(*)` stays in the subquery, whose row it counts.
         check(
             "SELECT row_to_json((SELECT d FROM (SELECT a.id, count(*) AS n) d)) FROM a",
-            "SELECT to_json((SELECT __rdb_record_json('id', d.id, 'n', d.n) FROM (SELECT a.id, count(*) AS n) d)) AS row_to_json FROM a",
+            "SELECT to_json((SELECT __rdb_record_json('id', d.id, 'n', d.n) AS \"d\" FROM (SELECT a.id, count(*) AS n) d)) AS row_to_json FROM a",
         );
         check(
             "SELECT json_build_object('a', a, 'k', 1) FROM a",

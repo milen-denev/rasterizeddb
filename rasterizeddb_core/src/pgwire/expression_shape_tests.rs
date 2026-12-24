@@ -427,6 +427,42 @@ async fn an_update_assigns_elements_of_documents_and_arrays() {
     refusals(&db, &mut s, ASSIGNED_REFUSED).await;
 }
 
+/// A table without a key: its rows are named by all their values, whatever
+/// their types, and none is written twice for the values another left it.
+const UNKEYED: &[Answer] = &[
+    ("INSERT INTO y1 VALUES (1), (2), (3), (3), (NULL)", ""),
+    ("INSERT INTO y2 VALUES (1, '{\"a\": 1}')", ""),
+    ("UPDATE y1 SET v = y1.v + 1 FROM y2 WHERE y2.k = 1 RETURNING y1.v", "2 / 3 / 4 / 4 / NULL"),
+    ("SELECT v FROM y1 ORDER BY v", "2 / 3 / 4 / 4 / NULL"),
+    ("UPDATE y1 SET v = 0 FROM y2 WHERE y2.k = 1 AND y1.v IS NULL", ""),
+    ("SELECT v FROM y1 ORDER BY v", "0 / 2 / 3 / 4 / 4"),
+    ("INSERT INTO y3 VALUES ('{\"k\": 1}', 0.1, '{1,NULL}', '10.0.0.1', 1), ('{\"k\": 1}', 0, '{}', '::1/64', 1), (NULL, NULL, NULL, NULL, 2)", ""),
+    ("UPDATE y3 SET n = y3.n + y2.k, js = y2.js FROM y2 WHERE y2.k = 1", ""),
+    ("SELECT * FROM y3 ORDER BY n, f", r#"{"a": 1}|0|{}|::1/64|2 / {"a": 1}|0.1|{1,NULL}|10.0.0.1|2 / {"a": 1}|NULL|NULL|NULL|3"#),
+    ("DELETE FROM y3 USING y2 WHERE y3.js = y2.js AND y3.f > 0", ""),
+    ("SELECT f, n FROM y3 ORDER BY n, f", "0|2 / NULL|3"),
+    ("INSERT INTO y4 SELECT g FROM generate_series(1, 300) g", ""),
+    ("UPDATE y4 SET v = y4.v + y2.k FROM y2 WHERE y2.k = 1", ""),
+    ("SELECT count(*), count(DISTINCT v), min(v), max(v) FROM y4", "300|300|2|301"),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joined_write_names_the_rows_of_a_table_without_a_key() {
+    let mut kinds = vec![""];
+    if cfg!(all(feature = "columnar", not(feature = "enable_long_row"))) {
+        kinds.push(" USING columnar");
+    }
+    for kind in kinds {
+        let db = crate::replication::test_support::in_memory_database().await;
+        let mut s = session(&db);
+        ok(&db, &mut s, "CREATE TABLE y2 (k int, js jsonb)").await;
+        for table in ["y1 (v int)", "y3 (js jsonb, f float8, a int[], ip inet, n int)", "y4 (v int)"] {
+            ok(&db, &mut s, &format!("CREATE TABLE {table}{kind}")).await;
+        }
+        answers(&db, &mut s, UNKEYED).await;
+    }
+}
+
 const TESTED: &[Answer] = &[
     ("SELECT id FROM t WHERE id = ANY (SELECT max(u.id) FROM u WHERE u.tid = t.id GROUP BY u.tid) ORDER BY 1", ""),
     ("SELECT id FROM t WHERE a > ALL (SELECT sum(u.v) FROM u WHERE u.tid = t.id GROUP BY u.w) ORDER BY 1", "1 / 2 / 3 / 4"),
@@ -503,6 +539,8 @@ async fn a_write_tests_a_correlated_subquery_that_groups() {
     answers(&db, &mut s, &[("SELECT id, w FROM u ORDER BY id", "1|p / 2|z / 3|z / 4|z")]).await;
     ok(&db, &mut s, "DELETE FROM u WHERE id IN (SELECT k.id FROM u k WHERE k.tid = u.tid ORDER BY k.v DESC LIMIT 1)").await;
     answers(&db, &mut s, &[("SELECT id FROM u ORDER BY id", "1")]).await;
+    ok(&db, &mut s, "UPDATE u SET w = 'h' WHERE EXISTS (SELECT max(k.id) FROM u k WHERE k.tid = u.tid HAVING count(*) = 1)").await;
+    answers(&db, &mut s, &[("SELECT id, w FROM u ORDER BY id", "1|h")]).await;
 }
 
 const COLLECTED: &[Answer] = &[
@@ -554,6 +592,7 @@ const COLLECTED_REFUSED: &[Refusal] = &[
 const WINDOW_TYPES: &[Types] = &[
     ("SELECT array_agg(v) OVER (), json_agg(u) OVER (), jsonb_agg(v) OVER (), string_agg(w, ',') OVER () FROM u", &[1007, 114, 3802, 25]),
     ("SELECT ARRAY(SELECT id FROM u ORDER BY id), ARRAY(SELECT w FROM u), ARRAY(SELECT id FROM u WHERE id > 99)", &[1007, 1009, 1007]),
+    ("SELECT (SELECT array_agg(id) FROM u WHERE id > 99), (SELECT array_agg(w) FROM u WHERE id > 99)", &[1007, 1009]),
     ("SELECT stddev(v) OVER (), bit_or(v) OVER (), any_value(w) OVER (), array_agg(n) OVER () FROM u, t", &[1700, 23, 25, 1231]),
 ];
 
@@ -672,6 +711,7 @@ const ROW_USES: &[Answer] = &[
     ("SELECT count(u) OVER () FROM u", "4 / 4 / 4 / 4"),
     ("SELECT to_json(ARRAY[ROW(1, 2), ROW(3, NULL)])", r#"[{"f1":1,"f2":2},{"f1":3,"f2":null}]"#),
     ("SELECT (array_agg(ROW(a, b) ORDER BY id))[1] FROM t", "(10,x)"),
+    ("SELECT (array_agg(a ORDER BY id))[1] + 1, (ARRAY[1, 2] || 5)[3] + 1, (coalesce(ARRAY[1.5], '{}'))[1] * 2 FROM t", "11|6|3.0"),
     ("SELECT x FROM (SELECT array_agg(ROW(a, ok) ORDER BY id) AS x FROM t) s", r#"{"(10,t)","(20,f)","(,)","(10,t)"}"#),
     ("WITH c AS MATERIALIZED (SELECT array_agg(u ORDER BY id) AS x FROM u) SELECT x, to_json(x) FROM c", r#"{"(1,1,5,p)","(2,1,6,q)","(3,2,7,r)","(4,9,8,s)"}|[{"id":1,"tid":1,"v":5,"w":"p"},{"id":2,"tid":1,"v":6,"w":"q"},{"id":3,"tid":2,"v":7,"w":"r"},{"id":4,"tid":9,"v":8,"w":"s"}]"#),
     ("WITH c AS MATERIALIZED (SELECT id, u FROM u) SELECT u, to_json(c.u) FROM c ORDER BY id", r#"(1,1,5,p)|{"id":1,"tid":1,"v":5,"w":"p"} / (2,1,6,q)|{"id":2,"tid":1,"v":6,"w":"q"} / (3,2,7,r)|{"id":3,"tid":2,"v":7,"w":"r"} / (4,9,8,s)|{"id":4,"tid":9,"v":8,"w":"s"}"#),
@@ -689,8 +729,13 @@ const ROW_USES: &[Answer] = &[
     ("SELECT v.x FROM (VALUES (ROW(1, 2)), (ROW(3, 4))) AS v(x)", "(1,2) / (3,4)"),
     ("SELECT (1, 2)::text = '(1,2)'", "t"),
     ("SELECT (ROW(1, 2)).*", "1|2"),
+    ("SELECT ROW() IS DISTINCT FROM ROW()", "f"),
     ("SELECT u.id FROM u WHERE u IS DISTINCT FROM ROW(1, 1, 5, 'p'::text) ORDER BY 1", "2 / 3 / 4"),
     ("SELECT count(*) FROM u WHERE u = ROW(1, 1, 5, 'p'::text)", "1"),
+    ("SELECT id FROM u WHERE u > ROW(2, 1, 5, 'p'::text) AND id < 9 ORDER BY id", "2 / 3 / 4"),
+    ("SELECT id FROM u WHERE (u = ROW(1, 1, 5, 'p'::text)) IS TRUE", "1"),
+    ("SELECT id FROM u WHERE NOT u = ROW(1, 1, 5, 'p'::text) OR id = 1 AND u = u ORDER BY id", "1 / 2 / 3 / 4"),
+    ("SELECT id FROM u GROUP BY id, u HAVING u <> ROW(1, 1, 5, 'p'::text) ORDER BY id", "2 / 3 / 4"),
     ("SELECT ROW(id, w) FROM u WHERE id = 1 UNION SELECT ROW(1, 'p'::text) UNION SELECT ROW(2, 'z'::text) ORDER BY 1", "(1,p) / (2,z)"),
 ];
 const ROWS_REFUSED: &[Refusal] = &[
@@ -701,12 +746,18 @@ const ROWS_REFUSED: &[Refusal] = &[
     ("SELECT DISTINCT ROW(js::json) FROM t", "42883", "could not identify"),
     ("SELECT ROW(1, 2) = ROW(1, 2, 3)", "42601", "unequal number of entries in row expressions"),
     ("SELECT (u).nope FROM u", "42703", "column u.nope does not exist"),
+    ("SELECT (1, 2) IS DISTINCT FROM (1, 2, 3)", "42601", "unequal number of entries in row expressions"),
+    ("SELECT id FROM u WHERE (id, 2) = (1, 2, 3)", "42601", "unequal number of entries in row expressions"),
+    ("SELECT id FROM u WHERE (id, 2) IN ((1, 2, 3))", "42601", "unequal number of entries in row expressions"),
+    ("SELECT (ROW(1, 2)).f3", "42703", r#"could not identify column "f3" in record data type"#),
+    ("SELECT ROW() = ROW()", "0A000", "cannot compare rows of zero length"),
 ];
 const ROW_TYPES: &[Types] = &[
     ("SELECT ROW(1, 'a'), (a, b), t, t::text FROM t", &[2249, 2249, 2249, 25]),
     ("SELECT array_agg(u), json_agg(DISTINCT u), max(u), count(u) FROM u", &[2287, 114, 2249, 20]),
     ("SELECT x.r FROM (SELECT ROW(a, b) AS r FROM t) x", &[2249]),
     ("SELECT ARRAY[ROW(1, 2)], (ROW(1, 2)).f1", &[2287, 23]),
+    ("SELECT v + NULL, NULL * v, v::smallint - NULL, v::real / NULL FROM u", &[23, 23, 21, 700]),
 ];
 
 #[tokio::test(flavor = "multi_thread")]

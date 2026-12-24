@@ -8200,6 +8200,11 @@ async fn describe_query_text(
     if let Some(fields) = Box::pin(crate::core::columnar::exec::describe(database, stmt)).await {
         return Ok(Some((fields, true)));
     }
+    // A correlated test of more than a plain subquery as the scalar one it
+    // runs as, before the passes below read it: `EXISTS (SELECT … GROUP BY v)`
+    // in a select list was described as no columns.
+    let tested_early = crate::core::rql::tested_subqueries::rewrite_in(database, stmt);
+    let stmt = tested_early.as_deref().unwrap_or(stmt);
     // An outer column a subquery names bare, qualified by its relation
     // (`rql::outer_columns`), so the correlated passes below find it.
     let qualified_outer;
@@ -13232,6 +13237,9 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::rql::whole_rows::rewrite_in(database, &stmt) {
         stmt = Cow::Owned(text);
     }
+    if let Some(refusal) = crate::core::rql::whole_rows::take_refused() {
+        return Err(refusal);
+    }
     // `x IS JSON`, `corr(y, x)`, `ARRAY[[1, 2]]` and the rest of
     // `more_syntax`, before the ordered calls it may write.
     if let Some(text) = crate::core::rql::more_syntax::rewrite_in(database, &stmt) {
@@ -14248,7 +14256,11 @@ where
         Some(text) => {
             crate::core::rql::prepared::note_rewritten();
             // Its row as JSON, now that its columns are known.
-            temp_rewritten = match crate::core::rql::whole_rows::rewrite_in(database, &text) {
+            let rows = crate::core::rql::whole_rows::rewrite_in(database, &text);
+            if let Some((code, message)) = crate::core::rql::whole_rows::take_refused() {
+                return fail_statement(state, stream, code, &message).await;
+            }
+            temp_rewritten = match rows {
                 Some(rows) => match rewrite_statement_text(database, &rows) {
                     Ok(again) => again.into_owned(),
                     Err((code, message)) => return fail_statement(state, stream, code, &message).await,
@@ -15715,7 +15727,7 @@ where
                 if !undo.is_empty() {
                     // The client has its failure: the undo's own outcome
                     // goes to the log, and the failure stays the statement's.
-                    let kept = (state.statement_failed, state.statement_error.take(), state.error_in_batch);
+                    let kept = (std::mem::take(&mut state.statement_failed), state.statement_error.take(), state.error_in_batch);
                     for u in &undo {
                         match Box::pin(view_statements::run_internal(database, state, u)).await? {
                             Ok(_) => {}
@@ -17454,6 +17466,9 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     }
     if has("row expressions can have at most") {
         return "54011";
+    }
+    if has(crate::core::rql::whole_rows::UNEQUAL_ROWS) {
+        return "42601";
     }
     // Before anything the message may be wrapped in.
     if has(crate::core::stack_limit::MESSAGE) {

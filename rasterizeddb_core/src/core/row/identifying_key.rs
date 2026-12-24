@@ -188,23 +188,33 @@ pub(crate) fn identifying_key(schema: &crate::core::row::schema::TableSchema) ->
 /// column's values do not compare exactly as stored (a float, JSON, an
 /// array): a predicate over them could miss the row, silently.
 pub(crate) fn whole_row_key(schema: &crate::core::row::schema::TableSchema) -> Option<IdentifyingKey> {
+    whole_row_key_by_text(schema).filter(|key| key.fields.iter().all(compares_as_stored))
+}
+
+/// Whether `f`'s values compare exactly as stored: a float, a document, an
+/// array or an address does not.
+pub(crate) fn compares_as_stored(f: &crate::core::row::schema::SchemaField) -> bool {
     use crate::core::db_type::DbType;
+    !f.json_text
+        && matches!(
+            f.db_type,
+            DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::I128 | DbType::U8 | DbType::U16 | DbType::U32
+                | DbType::U64 | DbType::U128 | DbType::DECIMAL | DbType::STRING | DbType::BOOL | DbType::DATE
+                | DbType::TIMESTAMP | DbType::DATETIME | DbType::UUID
+        )
+}
+
+/// [`whole_row_key`] of any columns. A row's cell of one that does not
+/// compare as stored ([`compares_as_stored`]) is to be its text, `CAST(c AS
+/// text)`, by which [`IdentifyingKey::predicate`] then names it.
+pub(crate) fn whole_row_key_by_text(schema: &crate::core::row::schema::TableSchema) -> Option<IdentifyingKey> {
     let fields: Vec<crate::core::row::schema::SchemaField> = schema
         .fields
         .iter()
         .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name))
         .cloned()
         .collect();
-    let exact = |f: &crate::core::row::schema::SchemaField| {
-        !f.json_text
-            && matches!(
-                f.db_type,
-                DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::I128 | DbType::U8 | DbType::U16 | DbType::U32
-                    | DbType::U64 | DbType::U128 | DbType::DECIMAL | DbType::STRING | DbType::BOOL | DbType::DATE
-                    | DbType::TIMESTAMP | DbType::DATETIME | DbType::UUID
-            )
-    };
-    if fields.is_empty() || !fields.iter().all(exact) {
+    if fields.is_empty() {
         return None;
     }
     let scales = fields
