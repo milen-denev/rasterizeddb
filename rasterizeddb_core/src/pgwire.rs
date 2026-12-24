@@ -58,6 +58,7 @@ pub mod broker_outbox;
 mod explain;
 mod table_oids;
 mod temp_tables;
+mod known_settings;
 mod session_values;
 mod set_config;
 mod advisory;
@@ -22204,7 +22205,7 @@ fn show_parameter(state: &SessionState, key: &str) -> Option<String> {
             .root_path()
             .map(|p| p.display().to_string())
             .unwrap_or_default(),
-        _ => return None,
+        _ => known_settings::value(key)?.to_string(),
     };
     Some(value)
 }
