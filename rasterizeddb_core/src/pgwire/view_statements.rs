@@ -128,8 +128,14 @@ pub(super) async fn open_own_block(database: &Arc<Database>, state: &mut Session
 /// `ROLLBACK` takes it back. Run as a plain internal statement, a
 /// materialized view's table, a temporary table or a rename survived the
 /// block's ROLLBACK.
-pub(super) async fn run_internal_ddl(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> io::Result<Result<String, String>> {
+pub(super) fn run_internal_ddl<'a>(
+    database: &'a Arc<Database>,
+    state: &'a mut SessionState,
+    sql: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Result<String, String>>> + Send + 'a>> {
+    Box::pin(async move {
     run_ddl_held(database, state, sql, false).await
+    })
 }
 
 /// [`run_internal_ddl`] for DDL that carries a query a client wrote (a

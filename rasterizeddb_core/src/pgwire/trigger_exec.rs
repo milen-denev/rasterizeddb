@@ -5631,7 +5631,13 @@ impl Copied {
 
     /// Adds the rows of `insert`, an `INSERT` of tuples: each value as a
     /// column of its type gives it, or the error of one it does not take.
-    pub(super) async fn keep(&mut self, database: &Arc<Database>, state: &mut SessionState, insert: &str) -> io::Result<Result<(), Failure>> {
+    pub(super) fn keep<'a>(
+        &'a mut self,
+        database: &'a Arc<Database>,
+        state: &'a mut SessionState,
+        insert: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Result<(), Failure>>> + Send + 'a>> {
+        Box::pin(async move {
         let Some(fields) = database.schema_view(&self.table).map(|view| visible_fields(view.schema())) else {
             return Ok(Err(("42P01".into(), format!("relation \"{}\" does not exist", self.table))));
         };
@@ -5653,11 +5659,19 @@ impl Copied {
                 return Ok(Err(failure(e)));
             }
         }
+        })
     }
 
     /// Writes the rows, in the transaction open, by a statement that begins
     /// with `head` (`INSERT INTO t (…) VALUES `): how many were written.
-    pub(super) async fn write(self, database: &Arc<Database>, state: &mut SessionState, head: &str) -> io::Result<Result<u64, Failure>> {
+    pub(super) fn write<'a>(
+        self,
+        database: &'a Arc<Database>,
+        state: &'a mut SessionState,
+        head: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Result<u64, Failure>>> + Send + 'a>> {
+        // Hidden: with its statements inside, the type is past the compiler's limit.
+        Box::pin(async move {
         let Copied { table, columns, rows } = self;
         // Read again: the client may have taken long to send the rows, and
         // no lock kept a trigger from being made or dropped meanwhile.
@@ -5695,6 +5709,7 @@ impl Copied {
         state.view_internal = was_internal;
         state.client_text = was_client;
         Ok(ran?.map(|tag| tag.strip_prefix("INSERT 0 ").and_then(|n| n.trim().parse().ok()).unwrap_or(0)))
+        })
     }
 }
 
