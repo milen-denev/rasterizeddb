@@ -8173,6 +8173,7 @@ async fn describe_query_text(
     }
     for pass in [
         crate::core::sql_scan::having_without_group as fn(&str) -> Option<String>,
+        crate::core::rql::grouped_select::having_as_filter,
         crate::core::sql_scan::scalar_subqueries_in_join_conditions,
         crate::core::sql_scan::keyword_spellings,
         crate::core::rql::named_arguments::rewrite,
@@ -13304,6 +13305,11 @@ pub(crate) fn rewrite_statement_text<'a>(
     // `SELECT 'a', 'b' FROM t WHERE … HAVING count(*) = 0`: the HAVING over
     // the filtered table as one group (`sql_scan::having_without_group`).
     if let Some(text) = crate::core::sql_scan::having_without_group(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // Any other HAVING the fold does not read, over the groups
+    // (`grouped_select::having_as_filter`).
+    if let Some(text) = crate::core::rql::grouped_select::having_as_filter(&stmt) {
         stmt = Cow::Owned(text);
     }
     // A scalar subquery in a join's ON, as a lateral join before it

@@ -16689,7 +16689,7 @@ fn fold_where_constants_into(sql: &str, refused: &mut Option<String>) -> String 
     while let Some(at) = find_keyword(&sql[cursor..], "WHERE", 0) {
         let body_start = cursor + at + "WHERE".len();
         let body = &sql[body_start..];
-        let clause_end = ["GROUP BY", "ORDER BY", "LIMIT", "OFFSET", "RETURNING", "FETCH"]
+        let clause_end = ["GROUP BY", "HAVING", "ORDER BY", "LIMIT", "OFFSET", "RETURNING", "FETCH"]
             .iter()
             .chain(LOCKING_CLAUSES)
             .filter_map(|k| find_keyword(body, k, 0))
@@ -16729,6 +16729,7 @@ fn fold_on_clauses(sql: &str, refused: &mut Option<String>) -> String {
             "JOIN",
             "WHERE",
             "GROUP",
+            "HAVING",
             "ORDER",
             "LIMIT",
             "OFFSET",

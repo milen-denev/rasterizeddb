@@ -413,7 +413,9 @@ nothing at all, and point lookups improve ~18x.
 - **Aggregates** — `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, with `GROUP BY`,
   `HAVING`, and ordering or paging over the grouped output, over a single table
   or over a join. `SUM` and `AVG` over an exact type stay exact rather than
-  falling back to floating point, so a money column keeps its cents.
+  falling back to floating point, so a money column keeps its cents. A
+  `HAVING` with no `GROUP BY` tests the whole table as one group, and one may
+  be any condition, a `CASE` too.
 
   `GROUP BY`, `DISTINCT`, `DISTINCT ON` and `count(DISTINCT …)` treat values
   that `=` calls equal as one: the intervals `1 day` and `24 hours`, the arrays

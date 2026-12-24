@@ -1251,14 +1251,20 @@ fn simple(item: &str) -> Result<PlStmt, Refusal> {
         "INSERT" | "UPDATE" | "DELETE" | "SELECT" | "WITH" => {
             // `SELECT a, b INTO x, y FROM …`: the query without its `INTO`,
             // whose targets end at the clause that follows them.
-            if first == "SELECT"
-                && let Some(into) = keyword_at(item, "INTO")
+            // After a `WITH`, the statement it is for.
+            let main = match first.as_str() {
+                "WITH" => ["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE"].iter().filter_map(|k| Some((keyword_at(item, k)?, *k))).min(),
+                word => Some((0, word)),
+            };
+            let (main_at, main) = main.unwrap_or((0, ""));
+            if main == "SELECT"
+                && let Some(into) = keyword_at(&item[main_at..], "INTO").map(|at| at + main_at)
             {
                 return into_variables(item, into);
             }
             // `INSERT … RETURNING a, b INTO x, y`: the write without its
             // `INTO`, whose targets end the statement.
-            if matches!(first.as_str(), "INSERT" | "UPDATE" | "DELETE")
+            if matches!(main, "INSERT" | "UPDATE" | "DELETE")
                 && let Some(returning) = keyword_at(item, "RETURNING")
                 && let Some(into) = keyword_at(&item[returning..], "INTO").map(|at| at + returning)
             {
@@ -1676,6 +1682,12 @@ mod tests {
             PlStmt::While { cond: None, body: vec![PlStmt::Leave { exit: true, when: Some("n > 9".into()) }] },
         ]);
 
+        // After a `WITH` too, whose own queries keep what they have.
+        let with = parse_plpgsql("BEGIN WITH q AS (SELECT 1 AS a) SELECT a INTO v FROM q; WITH q AS (SELECT 1) INSERT INTO t SELECT 1; END").unwrap();
+        assert_eq!(with.body, vec![
+            PlStmt::SelectInto { targets: vec!["v".into()], query: "WITH q AS (SELECT 1 AS a) SELECT a FROM q".into(), strict: false },
+            PlStmt::Sql("WITH q AS (SELECT 1) INSERT INTO t SELECT 1".into()),
+        ]);
         // `SELECT … INTO` is the query without its targets.
         let block = parse_plpgsql("BEGIN SELECT sum(v), max(g) INTO STRICT total, label FROM src WHERE v > 0; END").unwrap();
         assert_eq!(block.body, vec![PlStmt::SelectInto {

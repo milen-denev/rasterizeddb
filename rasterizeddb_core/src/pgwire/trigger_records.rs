@@ -876,9 +876,62 @@ pub(super) fn is_value(text: &str, at: usize, end: usize) -> bool {
     }
 }
 
+/// Whether the name at `text[at..end]`, a variable's too, is a column that is
+/// written or a name that is given: `UPDATE t SET v = v + 1`, `INSERT INTO t
+/// (v) VALUES (v)`, `RETURNING a AS v`.
+pub(super) fn names_a_column(text: &str, at: usize, end: usize) -> bool {
+    let (before, after) = (text[..at].trim_end(), text[end..].trim_start());
+    let word_before = |word: &str| {
+        before.len() >= word.len()
+            && before.as_bytes()[before.len() - word.len()..].eq_ignore_ascii_case(word.as_bytes())
+            && !before.as_bytes()[..before.len() - word.len()].last().is_some_and(|b| is_identifier_byte(*b) || *b == b'.')
+    };
+    if word_before("AS") || word_before("SET") && after.starts_with('=') {
+        return true;
+    }
+    let listed = before.ends_with(',') && after.starts_with('=') || before.ends_with([',', '(']) && after.starts_with([',', ')']);
+    // `SET (a, b) = (1, v)`: the values.
+    let mut depth = 0usize;
+    let open = before.bytes().rposition(|b| match b {
+        b')' => {
+            depth += 1;
+            false
+        }
+        b'(' if depth == 0 => true,
+        b'(' => {
+            depth -= 1;
+            false
+        }
+        _ => false,
+    });
+    let assigned = open.is_some_and(|open| before[..open].trim_end().ends_with('='));
+    // (`EXECUTE 'x' USING (v)` gives a value.)
+    listed && !assigned && !crate::core::sql_scan::starts_with_keyword(text.trim_start(), "EXECUTE") && !is_value(text, at, end)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{has_its_digits, is_value, with_values};
+    use super::{has_its_digits, is_value, names_a_column, with_values};
+
+    #[test]
+    fn a_column_written_is_no_variable() {
+        let column = |text: &str| {
+            let at = text.find("v").expect("names it");
+            names_a_column(text, at, at + 1)
+        };
+        for text in [
+            "UPDATE t SET v = 1", "UPDATE t SET a = 1, v = 2", "INSERT INTO t (a, v) SELECT 1", "INSERT INTO t (v, a) SELECT 1",
+            "UPDATE t SET (a, v) = (1, 2)", "SELECT a AS v FROM t", "INSERT INTO t (a) SELECT 1 ON CONFLICT (v) DO NOTHING",
+        ] {
+            assert!(column(text), "{text}");
+        }
+        for text in [
+            "UPDATE t SET a = v", "SELECT v", "SELECT f(a, v) FROM t", "SELECT 1 FROM t WHERE a IN (1, v)", "SELECT 1 FROM f(v)",
+            "SELECT 1 FROM t LIMIT v", "UPDATE t SET (a, b) = (1, v)", "SELECT f(a, v = 1)", "EXECUTE 'x' USING (v)",
+        ] {
+            assert!(!column(text), "{text}");
+        }
+    }
 
     #[test]
     fn a_rows_name_is_told_from_a_tables_and_a_columns() {

@@ -274,3 +274,66 @@ async fn long_series_are_read_in_parts() {
     check("long_series_are_read_in_parts", LONG_SERIES_ARE_READ_IN_PARTS_SETUP, LONG_SERIES_ARE_READ_IN_PARTS, LONG_SERIES_ARE_READ_IN_PARTS_REFUSED).await;
 }
 
+/// A `HAVING` with no `GROUP BY` or with a `CASE`, a query into variables after a `WITH`, and a function of one value in a `FROM` list.
+const HAVING_AND_FUNCTIONS_AS_RELATIONS_SETUP: &[&str] = &[
+    "CREATE TABLE h (id int, g int, v int, n text)",
+    "INSERT INTO h VALUES (1, 1, 10, 'a'), (2, 1, 20, 'b'), (3, 2, 5, 'c'), (4, 2, NULL, 'd')",
+    "CREATE SEQUENCE hs",
+    "CREATE SEQUENCE hs2",
+    "CREATE SEQUENCE hs3",
+    "CREATE SEQUENCE hs4",
+    "CREATE FUNCTION cp_into(k int) RETURNS text LANGUAGE plpgsql AS $$ DECLARE v int; w text; BEGIN WITH q AS (SELECT * FROM h WHERE id = k) SELECT q.v, q.n INTO v, w FROM q; RETURN v || w; END $$",
+    "CREATE FUNCTION cp_into2(k int) RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN WITH q AS (SELECT * FROM h WHERE id = k), z AS (SELECT count(*) AS c FROM q) SELECT * INTO r FROM q, z; RETURN r.n || r.c; END $$",
+    "CREATE FUNCTION cp_into3(k int) RETURNS text LANGUAGE plpgsql AS $$ DECLARE v int; BEGIN WITH q AS (UPDATE h SET v = h.v + 0 WHERE id = k RETURNING h.v) SELECT q.v INTO STRICT v FROM q; RETURN v; END $$",
+    "CREATE FUNCTION cp_into4(k int) RETURNS text LANGUAGE plpgsql AS $$ DECLARE v int; BEGIN WITH q AS (SELECT 5 AS x) SELECT x + k INTO v FROM q; IF FOUND THEN RETURN v; END IF; RETURN 'none'; END $$",
+    "CREATE TABLE hn (id int, v int)",
+    "CREATE FUNCTION cp_named(k int) RETURNS text LANGUAGE plpgsql AS $$ DECLARE v int := 77; w int; BEGIN INSERT INTO hn (id, v) VALUES (k, v); UPDATE hn SET id = id + 0, v = hn.v + 1 WHERE id = k RETURNING hn.v AS v INTO w; RETURN v || '|' || w; END $$",
+];
+const HAVING_AND_FUNCTIONS_AS_RELATIONS: &[Answer] = &[
+    ("SELECT count(*) FROM h HAVING count(*) > 3", "4"),
+    ("SELECT count(*) FROM h HAVING count(*) > 4", ""),
+    ("SELECT sum(v), max(n) FROM h WHERE g = 1 HAVING min(v) = 10", "30|b"),
+    ("SELECT 1 AS one FROM h HAVING count(*) > 1", "1"),
+    ("SELECT 'x' AS one FROM h HAVING true", "x"),
+    ("SELECT 'x' AS one FROM h HAVING false", ""),
+    ("SELECT 1 AS one HAVING true", "1"),
+    ("SELECT 1 AS one HAVING 1 > 2", ""),
+    ("SELECT count(*) FROM h WHERE false HAVING count(*) = 0", "0"),
+    ("SELECT count(*) + 1 AS c FROM h HAVING sum(v) IS NOT NULL AND max(id) = 4", "5"),
+    ("SELECT count(*) AS c FROM h HAVING (SELECT max(id) FROM h) = max(id)", "4"),
+    ("SELECT count(*) AS c FROM h a JOIN h b ON a.id = b.id HAVING count(b.v) = 3", "4"),
+    ("SELECT g, count(*) FROM h GROUP BY g HAVING CASE WHEN g = 1 AND count(*) = 2 THEN true ELSE false END ORDER BY g", "1|2"),
+    ("SELECT g FROM h GROUP BY g HAVING CASE WHEN g > 0 AND g < 2 THEN sum(v) ELSE 0 END > 5 ORDER BY g", "1"),
+    ("SELECT g FROM h GROUP BY g HAVING CASE WHEN g > 0 AND g < 2 THEN sum(v) ELSE 0 END > 5 AND count(*) = 2 OR g = 2 ORDER BY g", "1 / 2"),
+    ("SELECT g FROM h GROUP BY g HAVING sum(v) BETWEEN 1 AND 6 AND count(*) = 2 ORDER BY g", "2"),
+    ("SELECT count(*) AS c FROM h HAVING CASE WHEN count(*) > 1 AND max(id) = 4 THEN true END", "4"),
+    ("SELECT cp_into(1)", "10a"),
+    ("SELECT cp_into2(2)", "b1"),
+    ("SELECT cp_into3(3)", "5"),
+    ("SELECT cp_into4(4)", "9"),
+    ("SELECT cp_named(50)", "77|78"),
+    ("SELECT h.id, x FROM h, nextval('hs') x ORDER BY h.id", "1|1 / 2|1 / 3|1 / 4|1"),
+    ("SELECT x FROM nextval('hs2') x", "1"),
+    ("SELECT x.x + 1 AS y, n.n FROM nextval('hs3') AS x, currval('hs3') n", "2|1"),
+    ("SELECT h.id, s.v FROM h LEFT JOIN nextval('hs4') AS s(v) ON h.id = s.v ORDER BY h.id", "1|1 / 2|NULL / 3|NULL / 4|NULL"),
+    ("SELECT count(*) FROM h WHERE EXISTS (SELECT 1 FROM h b HAVING count(*) > 3)", "4"),
+    ("SELECT id FROM h WHERE v = (SELECT max(v) FROM h HAVING count(*) > 1)", "2"),
+    ("SELECT id FROM h a WHERE 2 = (SELECT count(*) FROM h b WHERE b.g = a.g HAVING sum(b.v) > 10) ORDER BY id", "1 / 2"),
+    ("SELECT * FROM (SELECT count(*) AS c FROM h HAVING count(*) > 1) q", "4"),
+    ("SELECT count(*) FROM h HAVING count(*) > 1 UNION ALL SELECT 7", "4 / 7"),
+    ("SELECT nextval('hs2') FROM h HAVING count(*) > 1", "2"),
+    ("SELECT * FROM nextval('hs2') WITH ORDINALITY AS s(v, n)", "3|1"),
+    ("SELECT x + 1 AS y FROM setval('hs', 7) x", "8"),
+    ("SELECT h.id, x FROM h, upper(h.n) x ORDER BY h.id", "1|A / 2|B / 3|C / 4|D"),
+];
+const HAVING_AND_FUNCTIONS_AS_RELATIONS_REFUSED: &[Refusal] = &[
+    ("SELECT id FROM h HAVING count(*) > 1", "42803", "must appear in the GROUP BY clause"),
+    ("SELECT 1 FROM h HAVING id > 1", "42803", "must appear in the GROUP BY clause"),
+    ("SELECT g FROM h GROUP BY g HAVING CASE WHEN v > 1 AND g > 0 THEN true END", "42803", "must appear in the GROUP BY clause"),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn having_and_functions_as_relations() {
+    check("having_and_functions_as_relations", HAVING_AND_FUNCTIONS_AS_RELATIONS_SETUP, HAVING_AND_FUNCTIONS_AS_RELATIONS, HAVING_AND_FUNCTIONS_AS_RELATIONS_REFUSED).await;
+}
+
