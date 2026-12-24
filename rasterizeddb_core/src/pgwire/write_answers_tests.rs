@@ -727,3 +727,116 @@ async fn a_with_query_nothing_reads_is_not_run() {
         assert_eq!(refused(&db, &mut s, sql).await.0, code, "{sql}");
     }
 }
+
+/// A plain table made under the name of a partitioned one that was dropped is
+/// a plain one, also when both happen in one block, and the partitioned one
+/// is still there after that block is rolled back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plain_table_after_a_partitioned_one() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE lg (id INT)").await;
+    for block in [false, true] {
+        make(&db, &mut s, "p", "id INT, v INT", " PARTITION BY RANGE (id)").await;
+        ok(&db, &mut s, "INSERT INTO p VALUES (1, 1), (11, 1)").await;
+        let again = "CREATE TABLE p (id INT PRIMARY KEY, v INT)";
+        if block {
+            for sql in ["BEGIN", "DROP TABLE p", again, "INSERT INTO p VALUES (50, 5)", "ROLLBACK"] {
+                ok(&db, &mut s, sql).await;
+            }
+            assert_eq!(cells(&db, &mut s, "SELECT id FROM p ORDER BY id").await, ["1", "11"]);
+            ok(&db, &mut s, "INSERT INTO p VALUES (12, 1)").await;
+            assert_eq!(cells(&db, &mut s, "SELECT count(*) FROM p_2").await, ["2"]);
+            assert_eq!(refused(&db, &mut s, "TRUNCATE ONLY p").await.0, "42809");
+            for sql in ["BEGIN", "DROP TABLE p", again, "COMMIT"] {
+                ok(&db, &mut s, sql).await;
+            }
+        } else {
+            ok(&db, &mut s, "DROP TABLE p").await;
+            ok(&db, &mut s, again).await;
+        }
+        ok(&db, &mut s, "INSERT INTO p VALUES (1, 1), (50, 2)").await;
+        ok(&db, &mut s, "TRUNCATE ONLY p").await;
+        ok(&db, &mut s, "INSERT INTO p VALUES (1, 1), (50, 2)").await;
+        let sql = "WITH a AS (UPDATE p SET v = 9 WHERE id = 1 RETURNING id), b AS (INSERT INTO lg SELECT id FROM a RETURNING id) \
+                   SELECT * FROM b";
+        assert_eq!(cells(&db, &mut s, sql).await, ["1"]);
+        ok(&db, &mut s, "DROP TABLE p").await;
+    }
+}
+
+/// A statement on a partitioned table takes the table's own defaults, one on
+/// a partition the partition's; and a sequence numbers the rows in their
+/// order, whatever partitions they go to. Every answer is PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_parents_defaults_and_numbers() {
+    let db = db().await;
+    let mut s = session(&db);
+    make(&db, &mut s, "d", "id INT PRIMARY KEY, v INT DEFAULT 1, w TEXT DEFAULT 'parent', x INT", " PARTITION BY RANGE (id)").await;
+    for sql in [
+        "ALTER TABLE d_1 ALTER v SET DEFAULT 11",
+        "ALTER TABLE d_1 ALTER w DROP DEFAULT",
+        "ALTER TABLE d_2 ALTER x SET DEFAULT 22",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, answer) in [
+        ("INSERT INTO d (id) VALUES (1), (11) RETURNING *", "1,1,parent,NULL;11,1,parent,NULL"),
+        ("INSERT INTO d VALUES (2, DEFAULT, DEFAULT), (12, DEFAULT, 'x') RETURNING *", "2,1,parent,NULL;12,1,x,NULL"),
+        ("INSERT INTO d VALUES (3) RETURNING *", "3,1,parent,NULL"),
+        ("INSERT INTO d (id) SELECT 4 RETURNING *", "4,1,parent,NULL"),
+        ("INSERT INTO d_1 (id) VALUES (5) RETURNING *", "5,11,NULL,NULL"),
+        ("INSERT INTO d_2 (id) VALUES (15) RETURNING *", "15,1,parent,22"),
+        ("UPDATE d SET v = DEFAULT, x = DEFAULT WHERE id IN (5, 15) RETURNING *", "5,1,NULL,NULL;15,1,parent,NULL"),
+        ("UPDATE d_1 SET (v, w) = (DEFAULT, 'q') WHERE id = 5 RETURNING *", "5,11,q,NULL"),
+        ("UPDATE d SET (w, v) = (DEFAULT, 0) WHERE id = 5 RETURNING *", "5,0,parent,NULL"),
+        (
+            "INSERT INTO d (id) VALUES (5), (15) ON CONFLICT (id) DO UPDATE SET v = DEFAULT, x = 7 RETURNING *",
+            "5,1,parent,7;15,1,parent,7",
+        ),
+    ] {
+        assert_eq!(cells(&db, &mut s, sql).await.join(";"), answer, "{sql}");
+    }
+    let columns = "id INT, n INT GENERATED ALWAYS AS IDENTITY, s SERIAL, v TEXT";
+    make(&db, &mut s, "g", columns, " PARTITION BY RANGE (id)").await;
+    for (sql, answer) in [
+        ("INSERT INTO g (id, v) VALUES (11, 'a'), (1, 'b'), (12, 'c'), (2, 'd') RETURNING *", "11,1,1,a;1,2,2,b;12,3,3,c;2,4,4,d"),
+        ("INSERT INTO g (id, v) SELECT x, 'e' FROM (VALUES (13), (3), (14)) q(x) RETURNING *", "13,5,5,e;3,6,6,e;14,7,7,e"),
+        ("INSERT INTO g VALUES (15, DEFAULT, DEFAULT, 'f'), (5, DEFAULT, DEFAULT, 'g') RETURNING *", "15,8,8,f;5,9,9,g"),
+        ("INSERT INTO g VALUES (16), (6) RETURNING *", "16,10,10,NULL;6,11,11,NULL"),
+    ] {
+        assert_eq!(cells(&db, &mut s, sql).await.join(";"), answer, "{sql}");
+    }
+    assert_eq!(refused(&db, &mut s, "INSERT INTO g VALUES (17, 5), (7, DEFAULT)").await.0, "428C9");
+}
+
+/// One `INSERT … ON CONFLICT DO UPDATE` meets a row once, however many
+/// statements its rows are written by, where partitions have triggers too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upsert_of_partitions_with_triggers_meets_a_row_once() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := NEW.v + 1; RETURN NEW; END $$").await;
+    // With a trigger on the first partition alone, then on both.
+    for triggers in 1..=2 {
+        make(&db, &mut s, "q", "id INT, k INT, v INT, PRIMARY KEY (id, k)", " PARTITION BY RANGE (k)").await;
+        for n in 1..=triggers {
+            ok(&db, &mut s, &format!("CREATE TRIGGER t BEFORE INSERT OR UPDATE ON q_{n} FOR EACH ROW EXECUTE FUNCTION tf()")).await;
+        }
+        // The same row first and last of 300 for one partition.
+        let upsert = |at: i32, twice: bool| {
+            format!(
+                "INSERT INTO q SELECT CASE WHEN {twice} AND g IN ({at}, {at} + 598) THEN 7 ELSE g + 100 END, 1 + (g % 2) * 10, g \
+                 FROM generate_series(1, 600) g ON CONFLICT (id, k) DO UPDATE SET v = excluded.v"
+            )
+        };
+        for at in [1, 2] {
+            assert_eq!(refused(&db, &mut s, &upsert(at, true)).await.0, "21000", "{triggers} {at}");
+            assert_eq!(cells(&db, &mut s, "SELECT count(*) FROM q").await, ["0"]);
+        }
+        ok(&db, &mut s, &upsert(1, false)).await;
+        ok(&db, &mut s, &upsert(1, false)).await;
+        assert_eq!(cells(&db, &mut s, "SELECT count(*) FROM q").await, ["600"]);
+        ok(&db, &mut s, "DROP TABLE q").await;
+    }
+}

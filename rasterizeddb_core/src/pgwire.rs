@@ -4185,6 +4185,10 @@ struct SessionState {
     /// for the parent itself: not carried to the partitions again, and not
     /// asked for the privilege the statement it stands for was asked for.
     partition_internal: bool,
+    /// While the statements one `INSERT` into a partitioned table became are
+    /// run: by partition, the rows those with triggers have written, which
+    /// its `ON CONFLICT DO UPDATE` may not meet again.
+    pieces_upserted: Option<std::collections::HashMap<String, std::collections::HashSet<String>>>,
     /// The next statement this session runs was written by the engine for
     /// tables by their own names (`view_statements::run_resolved`): none in
     /// it is a temporary table's by the name the session writes. Taken by
@@ -4820,6 +4824,7 @@ impl SessionState {
             view_internal: false,
             client_text: false,
             partition_internal: false,
+            pieces_upserted: None,
             names_resolved: false,
             as_written: false,
             row_columns: RowColumns::Final,

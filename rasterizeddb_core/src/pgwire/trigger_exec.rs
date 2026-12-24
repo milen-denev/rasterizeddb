@@ -3253,7 +3253,10 @@ async fn fire_write(
     // The actions of one row's keys wait for its triggers' turn.
     let hold_all = (!after_rows.is_empty() && work.len() > 1) || fired.holds();
     // The rows an upsert has written, which it may not write again.
-    let mut upserted: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // (Taken: a statement of a trigger's function is no piece of this one.)
+    let mut pieces_upserted = state.pieces_upserted.take();
+    let mut upserted: std::collections::HashSet<String> =
+        pieces_upserted.as_mut().and_then(|pieces| pieces.remove(table)).unwrap_or_default();
     // How often the row a proposed one conflicts with was gone when looked for.
     let mut missed = 0usize;
     while let Some(RowWrite { event, old, mut new, assigned, copies, fired: before_ran, beside: joined_row }) = work.pop_front() {
@@ -3602,6 +3605,10 @@ async fn fire_write(
                 }
             }
         }
+    }
+    if let Some(mut pieces) = pieces_upserted {
+        pieces.insert(table.to_string(), upserted);
+        state.pieces_upserted = Some(pieces);
     }
     Ok(Ok(match event {
         Event::Insert => format!("INSERT 0 {count}"),

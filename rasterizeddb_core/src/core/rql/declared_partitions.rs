@@ -92,6 +92,9 @@ fn now_ms() -> u64 {
 #[derive(Default)]
 pub struct Registry {
     names: dashmap::DashMap<String, ()>,
+    /// Those of `names` a plain table was made under in the block that
+    /// dropped the parent: a name still, until the block ends ([`remade`]).
+    remade: dashmap::DashMap<String, ()>,
     loaded_at: AtomicU64,
     /// The names of the partitions, lowercased: every one there is, and
     /// some there were ([`is_no_partition`]). With each the parent it was
@@ -121,6 +124,12 @@ impl Registry {
 
     fn note(&self, name: &str) {
         self.names.insert(name.to_ascii_lowercase(), ());
+    }
+
+    /// The name is a parent this process has just made.
+    fn note_made(&self, name: &str) {
+        self.remade.remove(&name.to_ascii_lowercase());
+        self.note(name);
     }
 
     /// The catalogue row of the partition `name` was written by this process.
@@ -161,7 +170,50 @@ pub async fn may_name_a_parent(database: &Arc<Database>, sql: &str) -> bool {
             warn_of_generated_keys(database).await;
         }
     }
+    if !registry.remade.is_empty() {
+        let named: Vec<String> = registry
+            .remade
+            .iter()
+            .filter(|entry| crate::core::sql_scan::contains_ignore_ascii_case(sql, entry.key().as_bytes()))
+            .map(|entry| entry.key().clone())
+            .collect();
+        for name in named {
+            if let Ok(false) = is_listed(database, &name, None).await {
+                // Under the mark's lock: a parent made since takes it first.
+                registry.remade.remove_if(&name, |name, _| {
+                    registry.names.remove(name);
+                    true
+                });
+            }
+        }
+    }
     registry.mentioned_in(sql)
+}
+
+/// Whether the catalogue has a row of the table `name`, as `tx` sees it; as
+/// it is committed for `None`.
+async fn is_listed(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<bool, String> {
+    let sql = format!("SELECT name FROM {PART_TABLE} WHERE name = {}", crate::auth::quote(name));
+    crate::core::rql::statement_snapshot::apart(rows(database, &sql, tx)).await.map(|found| !found.is_empty())
+}
+
+/// A table was made, or renamed, to `name`: when it is a plain one and a
+/// partitioned table had the name before it, statements that name it are no
+/// longer taken for that one's. They were, until the server was started
+/// again: a `WITH` that writes it or `TRUNCATE ONLY` was refused.
+pub(crate) async fn remade(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<(), String> {
+    let registry = &database.declared_partitions;
+    let name = name.to_ascii_lowercase();
+    if !registry.names.contains_key(&name) || is_listed(database, &name, tx).await? {
+        return Ok(());
+    }
+    // The drop may be this block's own, and rolled back with it.
+    if tx.is_some() && is_listed(database, &name, None).await? {
+        registry.remade.insert(name, ());
+    } else {
+        registry.names.remove(&name);
+    }
+    Ok(())
 }
 
 async fn add_parents(database: &Arc<Database>, tx: Option<TxId>) -> Result<(), String> {
@@ -2484,7 +2536,7 @@ pub async fn store_parent(
         quote(&recipe)
     );
     run(database, &sql, tx).await?;
-    database.declared_partitions.note(name);
+    database.declared_partitions.note_made(name);
     Ok(())
 }
 
@@ -2631,7 +2683,7 @@ pub async fn rename(database: &Arc<Database>, from: &str, to: &str, tx: Option<T
             tx,
         )
         .await?;
-        database.declared_partitions.note(to);
+        database.declared_partitions.note_made(to);
         for mut partition in database.declared_partitions.partitions.iter_mut() {
             if *partition.value() == from_key {
                 *partition.value_mut() = to_key.clone();
