@@ -38,6 +38,9 @@ mod trigger_upsert;
 mod trigger_records;
 #[path = "returned_rows.rs"]
 mod returned_rows;
+#[path = "set_calls.rs"]
+mod set_calls;
+pub(super) use set_calls::run_by_row;
 pub(super) use trigger_records::unknown_type;
 
 pub(super) type Values = Vec<(String, Option<String>)>;
@@ -2043,6 +2046,9 @@ pub(super) async fn run_plpgsql_calls(
     let mut text = stmt.to_string();
     for (call, value) in calls.into_iter().zip(values).rev() {
         if let Some(rows) = &call.rows {
+            if let Some(list) = &call.list {
+                text.replace_range(list.clone(), "");
+            }
             match call.relation(rows, Some(&value)) {
                 Ok(relation) => text.replace_range(call.span.clone(), &relation),
                 Err((code, message)) => return Ok(Err((code.to_string(), message))),

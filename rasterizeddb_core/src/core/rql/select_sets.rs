@@ -1,0 +1,1142 @@
+//! Functions that return rows, called in a select list: `SELECT id,
+//! generate_series(1, n) FROM t`, `SELECT (jsonb_each(j)).key FROM t`.
+//!
+//! PostgreSQL makes a row of the answer for each row such a call returns, and
+//! runs several calls side by side, the shorter ones ended with NULLs. The
+//! engine reads such functions in a `FROM` list, so the call is moved there,
+//! after the items that are there already, whose columns it may read:
+//!
+//! ```sql
+//! SELECT id, __srf1.__srf1c1 AS generate_series
+//! FROM t, generate_series(1, n) AS __srf1(__srf1c1)
+//! ```
+//!
+//! Several calls are one `ROWS FROM (…)`. PostgreSQL makes these rows after it
+//! groups and after its window functions, so a query that has either becomes a
+//! derived table first, unless what it groups by is the call itself.
+//!
+//! What cannot be written so is refused (0A000), as PostgreSQL refuses a call
+//! in a `CASE`, a `COALESCE` or an aggregate.
+
+use super::whole_rows::{Kind, Text, after_quantifier, identifier, with_edits};
+use crate::core::sql_scan::contains_ignore_ascii_case;
+
+type Refusal = (&'static str, String);
+
+/// What a call of a function that returns a set gives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Gives {
+    /// The columns of its rows, `None` where a row is one value.
+    pub(crate) columns: Option<Vec<String>>,
+}
+
+/// What tells what a call of the function by this name and with this many
+/// arguments gives, `None` for one that returns no set.
+pub(crate) type Known<'a> = &'a dyn Fn(&str, usize) -> Option<Gives>;
+
+/// The engine's own functions that return a set. (Those of a column
+/// definition list stand in no select list.)
+const VALUES: &[&str] = &[
+    "generate_series", "generate_subscripts", "unnest", "jsonb_array_elements", "jsonb_array_elements_text", "json_array_elements",
+    "json_array_elements_text", "jsonb_object_keys", "json_object_keys", "regexp_split_to_table", "string_to_table", "regexp_matches",
+    "jsonb_path_query",
+];
+const PAIRS: &[&str] = &["jsonb_each", "jsonb_each_text", "json_each", "json_each_text"];
+
+/// What names a relation this module writes.
+const ALIAS: &str = "__srf";
+
+/// What a call of one of the engine's own gives.
+pub(crate) fn built_in(name: &str) -> Option<Gives> {
+    if PAIRS.contains(&name) {
+        return Some(Gives { columns: Some(vec!["key".to_string(), "value".to_string()]) });
+    }
+    VALUES.contains(&name).then_some(Gives { columns: None })
+}
+
+/// Whether the text may call one of the engine's own at all.
+fn may_call_one(sql: &str) -> bool {
+    ["generate_s", "unnest", "_elements", "_object_keys", "_to_table", "regexp_matches", "_path_query", "_each"]
+        .iter()
+        .any(|w| contains_ignore_ascii_case(sql, w.as_bytes()))
+}
+
+/// `sql` with the calls of the engine's own functions moved, `None` where it
+/// has none to move.
+pub(crate) fn rewrite(sql: &str) -> Result<Option<String>, Refusal> {
+    if !may_call_one(sql) || !contains_ignore_ascii_case(sql, b"select") {
+        return Ok(None);
+    }
+    rewrite_with(sql, &|_, _| None)
+}
+
+/// [`rewrite`] for a pass that reports nothing: what is refused is left as it
+/// is written, and fails where it is run.
+pub(crate) fn rewritten(sql: &str) -> Option<String> {
+    rewrite(sql).ok().flatten()
+}
+
+/// [`rewrite`], the functions `known` tells of included.
+pub(crate) fn rewrite_with(sql: &str, known: Known<'_>) -> Result<Option<String>, Refusal> {
+    let mut text: Option<String> = None;
+    let mut taken = 0;
+    // A query inside another is written in a round of its own.
+    for _ in 0..64 {
+        let current = text.as_deref().unwrap_or(sql);
+        let Some(t) = Text::new(current) else { break };
+        let mut edits = Vec::new();
+        for i in 0..t.t.len() {
+            if t.is(i, "SELECT")
+                && (i == 0 || t.kind(i - 1) != Some(Kind::Dot))
+                && let Some(query) = Query::at(&t, i, known)
+            {
+                edits.extend(query.moved(known, &mut taken)?);
+            }
+        }
+        if edits.is_empty() {
+            break;
+        }
+        let next = with_edits(current, edits);
+        crate::core::stack_limit::fits_text(crate::core::stack_limit::most_text(sql.len()), next.len())?;
+        text = Some(next);
+    }
+    Ok(text)
+}
+
+/// A call found in a select list.
+#[derive(Clone)]
+struct Found {
+    /// Its name's token, and the parenthesis that closes it.
+    at: usize,
+    close: usize,
+    name: String,
+    gives: Gives,
+}
+
+/// A `SELECT` and its clauses, by their tokens.
+struct Query<'t, 's> {
+    t: &'t Text<'s>,
+    select: usize,
+    /// The select list.
+    list: (usize, usize),
+    /// The `FROM` list, without the word.
+    from: Option<(usize, usize)>,
+    /// Where what follows the `FROM` list starts, and the query ends.
+    rest: usize,
+    end: usize,
+    /// One of the queries of a `UNION`: the `ORDER BY` after it is not its own.
+    branch: bool,
+}
+
+const ENDS: &[&str] = &[
+    "FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT", "RETURNING",
+];
+
+impl<'t, 's> Query<'t, 's> {
+    /// The query of the `SELECT` at token `select`, `None` where its list has
+    /// no call to move.
+    fn at(t: &'t Text<'s>, select: usize, known: Known<'_>) -> Option<Self> {
+        let level = t.levels(select)[0];
+        let sets = ["UNION", "INTERSECT", "EXCEPT"];
+        let after = t.find(select + 1, level.1, &sets);
+        let mut end = after.unwrap_or(level.1);
+        let branch = after.is_some() || t.find(level.0, select, &sets).is_some();
+        // `INSERT … SELECT … ON CONFLICT …`, `… RETURNING …`, and the end of
+        // the statement.
+        let mut i = select;
+        while i < end {
+            if t.text(i) == ";" || t.is(i, "RETURNING") || (t.is(i, "ON") && t.is(i + 1, "CONFLICT")) {
+                end = i;
+                break;
+            }
+            i = t.next(i);
+        }
+        let first = after_quantifier(t, select + 1);
+        let list_end = t.find(first, end, ENDS).unwrap_or(end);
+        // `SELECT … INTO t FROM …` is another statement.
+        if t.find(first, list_end, &["INTO"]).is_some() {
+            return None;
+        }
+        let from = (list_end < end && t.is(list_end, "FROM")).then(|| {
+            let rest = t.find(list_end + 1, end, &ENDS[1..]).unwrap_or(end);
+            (list_end + 1, rest)
+        });
+        let rest = from.map_or(list_end, |(_, rest)| rest);
+        let query = Query { t, select, list: (first, list_end), from, rest, end, branch };
+        (!query.calls(query.list, known).is_empty()).then_some(query)
+    }
+
+    /// The tokens of `lo..hi` that stand in no subquery.
+    fn outside_subqueries(&self, (lo, hi): (usize, usize)) -> Vec<usize> {
+        let t = self.t;
+        let mut out = Vec::with_capacity(hi.saturating_sub(lo));
+        let mut i = lo;
+        while i < hi {
+            if t.paren(i) && t.is_any(i + 1, &["SELECT", "WITH", "VALUES"]) {
+                i = t.t[i].mate + 1;
+                continue;
+            }
+            out.push(i);
+            i += 1;
+        }
+        out
+    }
+
+    /// Whether the token `i` names an aggregate that is called.
+    fn is_aggregate(&self, i: usize) -> bool {
+        let t = self.t;
+        t.kind(i) == Some(Kind::Word)
+            && t.paren(i + 1)
+            && crate::core::rql::lexer_query::find_aggregate_calls(t.span(i, t.t[i + 1].mate + 1))
+                .first()
+                .is_some_and(|(start, _)| *start == 0)
+    }
+
+    /// The calls in `lo..hi` of functions that return rows, those in another's
+    /// arguments included, but none of a subquery.
+    fn calls(&self, (lo, hi): (usize, usize), known: Known<'_>) -> Vec<Found> {
+        let t = self.t;
+        let mut out = Vec::new();
+        for i in self.outside_subqueries((lo, hi)) {
+            if t.paren(i + 1)
+                && i + 1 < hi
+                && !(i > 0 && (t.kind(i - 1) == Some(Kind::Dot) || t.is(i - 1, "AS")))
+                && let Some(name) = t.name(i)
+            {
+                let close = t.t[i + 1].mate;
+                let arguments = if close == i + 2 { 0 } else { t.split(i + 2, close).len() };
+                let own = if t.kind(i) == Some(Kind::Word) { built_in(&name) } else { None };
+                if let Some(gives) = known(&name, arguments).or(own) {
+                    out.push(Found { at: i, close, name, gives });
+                }
+            }
+        }
+        out
+    }
+
+    /// What `(f(x))` is: the parentheses that hold the call and nothing else.
+    fn around(&self, call: &Found) -> (usize, usize) {
+        let (mut lo, mut hi) = (call.at, call.close + 1);
+        while lo > self.list.0 && self.t.paren(lo - 1) && self.t.t[lo - 1].mate == hi {
+            lo -= 1;
+            hi += 1;
+        }
+        (lo, hi)
+    }
+
+    /// Whether `item` is named by an alias of its own, and what of it is the
+    /// expression.
+    fn alias(&self, (lo, hi): (usize, usize)) -> Option<(usize, String)> {
+        let t = self.t;
+        if let Some(at) = t.find(lo, hi, &["AS"]) {
+            return Some((at, t.name(at + 1)?));
+        }
+        // `f(x) y`: a word after what ends a value.
+        let last = hi.checked_sub(1).filter(|last| *last > lo)?;
+        let ends = matches!(t.kind(last - 1), Some(Kind::Close | Kind::Word | Kind::Quoted | Kind::Star))
+            || t.kind(last - 1) == Some(Kind::Other) && !is_operator(t.text(last - 1));
+        let a_name = t.kind(last) == Some(Kind::Quoted) || t.kind(last) == Some(Kind::Word) && !t.is_any(last, &["END", "NULL", "TRUE", "FALSE"]);
+        let another = t.is_any(last - 1, &["IS", "NOT", "AND", "OR", "LIKE", "COLLATE", "ZONE"])
+            || t.is_any(last, &["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"]);
+        if ends && a_name && !another { t.name(last).map(|name| (last, name)) } else { None }
+    }
+
+    /// The refusal of a call where PostgreSQL takes none.
+    fn misplaced(&self, call: &Found, item: (usize, usize)) -> Option<Refusal> {
+        let t = self.t;
+        let refuse = |place: &str| Some(("0A000", format!("set-returning functions are not allowed in {place}")));
+        let mut at = call.at;
+        loop {
+            let up = t.t[at].up;
+            // Between the bracket around it, or the item's start, and the call.
+            let start = if up == usize::MAX || up < item.0 { item.0 } else { up + 1 };
+            let mut cases = 0i32;
+            let mut i = start;
+            while i < at {
+                if t.is(i, "CASE") {
+                    cases += 1;
+                } else if t.is(i, "END") {
+                    cases -= 1;
+                }
+                i = t.next(i);
+            }
+            if cases > 0 {
+                return refuse("CASE");
+            }
+            if start == item.0 {
+                return None;
+            }
+            if up > item.0 && t.kind(up - 1) == Some(Kind::Word) {
+                if t.is(up - 1, "COALESCE") {
+                    return refuse("COALESCE");
+                }
+                let close = t.t[up].mate;
+                if t.is(close + 1, "OVER") {
+                    return Some(("0A000", "window function calls cannot contain set-returning function calls".to_string()));
+                }
+                if self.is_aggregate(up - 1) {
+                    return Some(("0A000", "aggregate function calls cannot contain set-returning function calls".to_string()));
+                }
+            }
+            at = up;
+        }
+    }
+
+    /// Whether the query is one the passes for `unnest` and a lone call read
+    /// themselves.
+    fn left_as_it_is(&self, outermost: &[Found], items: &[(usize, usize)]) -> bool {
+        let unnests = outermost.iter().all(|c| matches!(c.name.as_str(), "unnest" | "generate_subscripts"));
+        if self.from.is_some() {
+            return unnests && !self.groups_by_a_call(outermost);
+        }
+        if self.rest != self.end || self.list.0 != self.select + 1 || written_on(self.t, self.end) {
+            return false;
+        }
+        let whole = |c: &Found, item: (usize, usize)| {
+            let expression = self.alias(item).map_or(item.1, |(at, _)| at);
+            c.at == item.0 && c.close + 1 == expression
+        };
+        let bare = outermost.len() == items.len() && outermost.iter().zip(items).all(|(c, item)| whole(c, *item));
+        let alone = ["generate_series", "unnest", "regexp_matches", "jsonb_path_query"];
+        bare && (unnests && !outermost.iter().any(|c| c.name == "generate_subscripts")
+            || items.len() == 1
+                && (alone.contains(&outermost[0].name.as_str())
+                    || outermost[0].name.ends_with("_elements")
+                    || outermost[0].name.ends_with("_elements_text")
+                    || outermost[0].name.ends_with("_object_keys")))
+    }
+
+    /// Whether a call of the list is written in the `GROUP BY` again.
+    fn groups_by_a_call(&self, calls: &[Found]) -> bool {
+        let Some((lo, hi)) = self.clause("GROUP") else { return false };
+        self.outside_subqueries((lo, hi)).into_iter().any(|i| calls.iter().any(|c| self.same(c, i)))
+    }
+
+    /// Whether the call at token `i` is `call` as it is written.
+    fn same(&self, call: &Found, i: usize) -> bool {
+        let t = self.t;
+        t.name(i).as_deref() == Some(call.name.as_str())
+            && t.paren(i + 1)
+            && t.span(i + 1, t.t[i + 1].mate + 1) == t.span(call.at + 1, call.close + 1)
+    }
+
+    /// The terms after `GROUP BY` or `ORDER BY`, or the condition of a
+    /// `HAVING`.
+    fn clause(&self, word: &str) -> Option<(usize, usize)> {
+        let at = self.t.find(self.rest, self.end, &[word])?;
+        let from = if self.t.is(at + 1, "BY") { at + 2 } else { at + 1 };
+        Some((from, self.t.find(from, self.end, &ENDS[2..]).unwrap_or(self.end)))
+    }
+
+    /// The edits that move the calls. `number` is the last one given to a
+    /// relation.
+    fn moved(&self, known: Known<'_>, number: &mut usize) -> Result<Vec<(usize, usize, String)>, Refusal> {
+        let t = self.t;
+        let calls = self.calls(self.list, known);
+        let outermost: Vec<Found> =
+            calls.iter().filter(|c| !calls.iter().any(|o| o.at < c.at && c.close < o.close)).cloned().collect();
+        let nested: Vec<Found> = calls.iter().filter(|c| calls.iter().any(|o| o.at < c.at && c.close < o.close)).cloned().collect();
+        let items = t.split(self.list.0, self.list.1);
+        if nested.is_empty() && self.left_as_it_is(&outermost, &items) {
+            return Ok(Vec::new());
+        }
+        let item_of = |c: &Found| items.iter().position(|(lo, hi)| (*lo..*hi).contains(&c.at)).unwrap_or(0);
+        for call in &outermost {
+            if let Some(refusal) = self.misplaced(call, items[item_of(call)]) {
+                return Err(refusal);
+            }
+        }
+        // What an earlier round moved is in the FROM list: a call beside it
+        // would run once for each of its rows.
+        if (self.list.0..self.list.1).any(|i| t.kind(i) == Some(Kind::Word) && is_ours(t.text(i))) {
+            return Err(beside());
+        }
+
+        // The relations' names, unlike any in the statement.
+        let mut fresh = || {
+            loop {
+                *number += 1;
+                let name = format!("{ALIAS}{number}");
+                if !contains_ignore_ascii_case(t.sql, name.as_bytes()) {
+                    return name;
+                }
+            }
+        };
+        let sources = self.sources(&outermost, &nested, &mut fresh)?;
+
+        let grouped = self.clause("GROUP").is_some()
+            || self.clause("HAVING").is_some()
+            || self.outside_subqueries(self.list).into_iter().any(|i| t.is(i, "OVER") || self.is_aggregate(i));
+        match grouped && !self.grouped_by_them(&outermost, &items, known)? {
+            true => self.over_a_query(&outermost, &nested, &items, &sources, &mut fresh),
+            false => self.beside_the_from(&outermost, &items, &sources, grouped),
+        }
+    }
+
+    /// What the calls are in a `FROM` list.
+    fn sources(&self, outermost: &[Found], nested: &[Found], fresh: &mut dyn FnMut() -> String) -> Result<Sources, Refusal> {
+        let t = self.t;
+        let width = |gives: &Gives| gives.columns.as_ref().map_or(1, Vec::len);
+        let columns = |alias: &str, gives: &[&Gives]| -> Vec<String> {
+            (1..=gives.iter().map(|g| width(g)).sum::<usize>()).map(|n| format!("{alias}c{n}")).collect()
+        };
+        let mut out = Sources { list: Vec::new(), of: Vec::new(), inner: None };
+        // The same call written twice returns the same rows side by side.
+        let mut distinct: Vec<&Found> = Vec::new();
+        for call in outermost {
+            if !distinct.iter().any(|d| self.same(d, call.at)) {
+                distinct.push(call);
+            }
+        }
+        if !nested.is_empty() {
+            // `unnest(regexp_matches(…))`: the inner one's rows first.
+            let [inner] = nested else { return Err(beside()) };
+            if distinct.len() != 1 || inner.gives.columns.is_some() {
+                return Err(beside());
+            }
+            let alias = fresh();
+            let names = columns(&alias, &[&inner.gives]);
+            out.list.push(Source { call: t.span(inner.at, inner.close + 1).to_string(), alias: alias.clone(), columns: names.clone() });
+            out.inner = Some((inner.at, inner.close, format!("{alias}.{}", names[0])));
+        }
+        let mut together: Option<(String, Vec<String>)> = None;
+        if distinct.len() > 1 {
+            let alias = fresh();
+            let gives: Vec<&Gives> = distinct.iter().map(|c| &c.gives).collect();
+            let names = columns(&alias, &gives);
+            let texts: Vec<&str> = distinct.iter().map(|c| t.span(c.at, c.close + 1)).collect();
+            let call = if distinct.iter().all(|c| built_in(&c.name).as_ref() == Some(&c.gives)) {
+                format!("__rdb_rows_from({})", texts.join(", "))
+            } else {
+                side_by_side(&distinct, &texts, &names)?
+            };
+            out.list.push(Source { call, alias: alias.clone(), columns: names.clone() });
+            together = Some((alias, names));
+        }
+        let mut place = 0;
+        let mut of: Vec<(usize, Vec<String>)> = Vec::new();
+        for call in &distinct {
+            let wide = width(&call.gives);
+            let names: Vec<String> = match &together {
+                Some((alias, names)) => {
+                    let own: Vec<String> = names[place..place + wide].iter().map(|n| format!("{alias}.{n}")).collect();
+                    place += wide;
+                    own
+                }
+                None => {
+                    let alias = fresh();
+                    let names = columns(&alias, &[&call.gives]);
+                    let mut text = t.span(call.at, call.close + 1).to_string();
+                    if let Some((at, close, value)) = &out.inner {
+                        let from = t.t[call.at].start;
+                        text.replace_range(t.t[*at].start - from..t.t[*close].end - from, value);
+                    }
+                    out.list.push(Source { call: text, alias: alias.clone(), columns: names.clone() });
+                    names.iter().map(|n| format!("{alias}.{n}")).collect()
+                }
+            };
+            of.push((call.at, names));
+        }
+        for call in outermost {
+            let found = of.iter().find(|(at, _)| {
+                distinct.iter().any(|d| d.at == *at && self.same(d, call.at))
+            });
+            out.of.push(found.map(|(_, names)| names.clone()).unwrap_or_default());
+        }
+        // Side by side, a row that is not there is no row of NULLs.
+        if distinct.len() > 1 && outermost.iter().any(|c| c.gives.columns.is_some() && self.field(c).is_none()) {
+            return Err(beside());
+        }
+        Ok(out)
+    }
+
+    /// `(f(x)).a` or `(f(x)).*`: where it starts and ends, and the field, `*`
+    /// for all of them.
+    fn field(&self, call: &Found) -> Option<(usize, usize, String)> {
+        let t = self.t;
+        let (lo, hi) = self.around(call);
+        if lo == call.at || t.kind(hi) != Some(Kind::Dot) {
+            return None;
+        }
+        let name = if t.kind(hi + 1) == Some(Kind::Star) { "*".to_string() } else { t.name(hi + 1)? };
+        Some((lo, hi + 2, name))
+    }
+
+    /// What stands where `call` is: its tokens, and the value.
+    fn value(&self, call: &Found, columns: &[String], item: (usize, usize)) -> Result<(usize, usize, String), Refusal> {
+        let Some(names) = &call.gives.columns else {
+            return Ok((call.at, call.close + 1, columns.first().cloned().unwrap_or_default()));
+        };
+        let Some((lo, hi, field)) = self.field(call) else {
+            let fields: Vec<String> =
+                names.iter().zip(columns).map(|(name, column)| format!("{}, {column}", crate::auth::quote(name))).collect();
+            return Ok((call.at, call.close + 1, format!("__rdb_record({})", fields.join(", "))));
+        };
+        if field == "*" {
+            if (lo, hi) != item {
+                return Err(("0A000", "row expansion via \"*\" is not supported here".to_string()));
+            }
+            let list: Vec<String> = names.iter().zip(columns).map(|(name, column)| format!("{column} AS {}", identifier(name))).collect();
+            return Ok((lo, hi, list.join(", ")));
+        }
+        match names.iter().position(|name| *name == field) {
+            Some(n) => Ok((lo, hi, columns[n].clone())),
+            None => Err(("42703", format!("could not identify column \"{field}\" in record data type"))),
+        }
+    }
+
+    /// The item with its calls as the values they are, and its name written
+    /// where PostgreSQL's would be lost.
+    fn item(&self, item: (usize, usize), outermost: &[Found], sources: &Sources) -> Result<String, Refusal> {
+        let t = self.t;
+        let base = t.t[item.0].start;
+        let written = t.span(item.0, item.1);
+        let mut edits = Vec::new();
+        // `(f(x)).a` is named by its field.
+        let mut field = None;
+        for (call, columns) in outermost.iter().zip(&sources.of) {
+            if !(item.0..item.1).contains(&call.at) {
+                continue;
+            }
+            let (lo, hi, value) = self.value(call, columns, item)?;
+            if (lo, hi) == item {
+                field = self.field(call).map(|(_, _, name)| name);
+            }
+            edits.push((t.t[lo].start - base, t.t[hi - 1].end - base, value));
+        }
+        let mut text = with_edits(written, edits);
+        if field.as_deref() != Some("*") && self.alias(item).is_none() {
+            let name = field.unwrap_or_else(|| crate::core::rql::join::pg_column_name(written));
+            if name != "?column?" {
+                text.push_str(&format!(" AS {}", identifier(&name)));
+            }
+        }
+        Ok(text)
+    }
+
+    /// Whether each of the calls is what the query is grouped by: then it is
+    /// made before the groups are.
+    fn grouped_by_them(&self, outermost: &[Found], items: &[(usize, usize)], known: Known<'_>) -> Result<bool, Refusal> {
+        let t = self.t;
+        let Some((lo, hi)) = self.clause("GROUP") else { return Ok(false) };
+        let with_call: Vec<usize> =
+            (0..items.len()).filter(|n| outermost.iter().any(|c| (items[*n].0..items[*n].1).contains(&c.at))).collect();
+        let mut grouped = 0;
+        for &n in &with_call {
+            let alias = self.alias(items[n]);
+            let expression = t.span(items[n].0, alias.as_ref().map_or(items[n].1, |(at, _)| *at));
+            let name = alias.map_or_else(|| crate::core::rql::join::pg_column_name(expression), |(_, name)| name);
+            let by_it = t.split(lo, hi).into_iter().any(|(l, h)| {
+                let term = t.span(l, h);
+                term == (n + 1).to_string() || term == expression || h == l + 1 && t.name(l).as_ref() == Some(&name)
+            });
+            grouped += usize::from(by_it);
+        }
+        match grouped {
+            0 if self.calls((lo, hi), known).is_empty() => Ok(false),
+            n if n == with_call.len() => Ok(true),
+            _ => Err(("0A000", "grouping by some of the set-returning functions of a select list is not supported yet".to_string())),
+        }
+    }
+
+    /// The query with the calls after its `FROM` list.
+    fn beside_the_from(
+        &self,
+        outermost: &[Found],
+        items: &[(usize, usize)],
+        sources: &Sources,
+        grouped: bool,
+    ) -> Result<Vec<(usize, usize, String)>, Refusal> {
+        let t = self.t;
+        let mut list = Vec::with_capacity(items.len());
+        for &item in items {
+            // Every column of the FROM list, and none of the calls'.
+            if item.1 == item.0 + 1 && t.kind(item.0) == Some(Kind::Star) {
+                let names = self.relations().ok_or_else(|| {
+                    ("0A000", "* beside a set-returning function is not supported yet over this FROM list; name the columns".to_string())
+                })?;
+                list.push(names.iter().map(|name| format!("{}.*", identifier(name))).collect::<Vec<_>>().join(", "));
+                continue;
+            }
+            list.push(self.item(item, outermost, sources)?);
+        }
+        let mut edits = vec![(t.t[self.list.0].start, t.t[self.list.1 - 1].end, list.join(", "))];
+        let more: Vec<String> = sources.list.iter().map(Source::written).collect();
+        match self.from {
+            Some((_, rest)) => {
+                let at = t.t[rest - 1].end;
+                edits.push((at, at, format!(", {}", more.join(", "))));
+            }
+            None => edits[0].2.push_str(&format!(" FROM {}", more.join(", "))),
+        }
+        // A call written again in `DISTINCT ON (…)`, `GROUP BY` or `ORDER BY`
+        // is the same one.
+        let own_order = if self.branch { None } else { self.clause("ORDER") };
+        for place in [Some((self.select + 1, self.list.0)), self.clause("GROUP"), own_order].into_iter().flatten() {
+            for i in self.outside_subqueries(place) {
+                if let Some((_, columns)) = outermost.iter().zip(&sources.of).find(|(call, _)| self.same(call, i) && call.gives.columns.is_none()) {
+                    edits.push((t.t[i].start, t.t[t.t[i + 1].mate].end, columns[0].clone()));
+                }
+            }
+        }
+        // A place in the list counts the columns of `*` and of `(f(x)).*`.
+        let widened = items.iter().any(|item| item.1 == item.0 + 1 && t.kind(item.0) == Some(Kind::Star))
+            || outermost.iter().any(|c| self.field(c).is_some_and(|(_, _, field)| field == "*"));
+        if grouped && widened {
+            return Err(("0A000", "* beside a set-returning function in a grouped query is not supported yet".to_string()));
+        }
+        Ok(edits)
+    }
+
+    /// The query as a derived table, the calls beside it: they are made for
+    /// each of the rows it answers.
+    fn over_a_query(
+        &self,
+        outermost: &[Found],
+        nested: &[Found],
+        items: &[(usize, usize)],
+        sources: &Sources,
+        fresh: &mut dyn FnMut() -> String,
+    ) -> Result<Vec<(usize, usize, String)>, Refusal> {
+        let t = self.t;
+        let unsupported = |what: &str| Err(("0A000", format!("{what} is not supported yet beside a set-returning function in a grouped query")));
+        if self.list.0 > self.select + 2 {
+            return unsupported("DISTINCT ON");
+        }
+        if !nested.is_empty() {
+            return unsupported("a call in another's arguments");
+        }
+        let query = fresh();
+        let mut inner: Vec<String> = Vec::new();
+        let mut list: Vec<String> = Vec::new();
+        // The places the items have in the derived table.
+        let mut places: Vec<Option<usize>> = Vec::new();
+        let mut own: Vec<String> = Vec::new();
+        for &item in items {
+            if (item.0..item.1).any(|i| t.kind(i) == Some(Kind::Star) && (i == item.0 || t.kind(i - 1) == Some(Kind::Dot)) && t.t[i].up == t.t[self.select].up)
+                && !outermost.iter().any(|c| (item.0..item.1).contains(&c.at))
+            {
+                return unsupported("*");
+            }
+            if !outermost.iter().any(|c| (item.0..item.1).contains(&c.at)) {
+                let (expression, name) = match self.alias(item) {
+                    Some((at, name)) => (t.span(item.0, at), name),
+                    None => (t.span(item.0, item.1), crate::core::rql::join::pg_column_name(t.span(item.0, item.1))),
+                };
+                // Under its own name where it has one, which the GROUP BY may
+                // read.
+                let column = match self.alias(item) {
+                    Some((_, name)) if !own.contains(&name) => {
+                        own.push(name.clone());
+                        identifier(&name)
+                    }
+                    _ => format!("{query}a{}", inner.len() + 1),
+                };
+                inner.push(format!("{expression} AS {column}"));
+                places.push(Some(inner.len()));
+                list.push(match name.as_str() {
+                    "?column?" => format!("{query}.{column} AS \"?column?\""),
+                    name => format!("{query}.{column} AS {}", identifier(name)),
+                });
+                continue;
+            }
+            places.push(None);
+            // What is beside the call is read from the groups, which only the
+            // derived table has.
+            let calls: Vec<&Found> = outermost.iter().filter(|c| (item.0..item.1).contains(&c.at)).collect();
+            let end = self.alias(item).map_or(item.1, |(at, _)| at);
+            let mut i = item.0;
+            while i < end {
+                if let Some(call) = calls.iter().find(|c| self.field(c).map_or(c.at, |f| f.0) == i) {
+                    i = self.field(call).map_or(call.close + 1, |f| f.1);
+                    continue;
+                }
+                let is_type = i > item.0 && t.text(i - 1) == ":";
+                if matches!(t.kind(i), Some(Kind::Word | Kind::Quoted)) && !t.paren(i + 1) && !is_type && !t.is_any(i, &["NULL", "TRUE", "FALSE", "AND", "OR", "NOT", "IS", "INTERVAL", "DATE"]) {
+                    return unsupported("an expression over a column and the call");
+                }
+                i += 1;
+            }
+            if (item.0..end).any(|i| self.is_aggregate(i) && !calls.iter().any(|c| (c.at..c.close).contains(&i))) {
+                return unsupported("an expression over an aggregate and the call");
+            }
+            list.push(self.item(item, outermost, sources)?);
+        }
+        // The arguments are read there too.
+        let mut calls = Vec::with_capacity(sources.list.len());
+        for source in &sources.list {
+            let Some(call) = outermost.iter().find(|c| t.span(c.at, c.close + 1) == source.call) else {
+                // Several, side by side.
+                calls.push(source.written());
+                continue;
+            };
+            let mut arguments = Vec::new();
+            for (lo, hi) in t.split(call.at + 2, call.close) {
+                if hi == lo + 1 && t.kind(lo) == Some(Kind::Other) {
+                    arguments.push(t.span(lo, hi).to_string());
+                    continue;
+                }
+                let column = format!("{query}a{}", inner.len() + 1);
+                inner.push(format!("{} AS {column}", t.span(lo, hi)));
+                arguments.push(format!("{query}.{column}"));
+            }
+            let call = format!("{}({})", t.text(call.at), arguments.join(", "));
+            calls.push(Source { call, alias: source.alias.clone(), columns: source.columns.clone() }.written());
+        }
+        let several = outermost.len() > 1;
+        if several && !outermost.iter().all(|c| super::functions::is_constant(t.span(c.at, c.close + 1))) {
+            return unsupported("a column in the arguments of several calls");
+        }
+        if inner.is_empty() {
+            // `SELECT generate_series(1, 2) FROM t HAVING …`.
+            inner.push(format!("1 AS {query}a1"));
+        }
+
+        // The clauses: those up to the windows are the derived table's.
+        let order = t.find(self.rest, self.end, &["ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"]).unwrap_or(self.end);
+        if t.find(order, self.end, &["FOR"]).is_some() {
+            return unsupported("FOR UPDATE");
+        }
+        let mut grouping = self.rest_with_items(order, items, &places)?;
+        if !grouping.is_empty() {
+            grouping.insert(0, ' ');
+        }
+        let from = self.from.map(|(lo, hi)| format!(" FROM {}", t.span(lo, hi))).unwrap_or_default();
+        let ordered = self.order_of_items(order, items, outermost, sources)?;
+        let quantifier = t.span(self.select + 1, self.list.0);
+        let whole = format!(
+            "SELECT {quantifier}{}{} FROM (SELECT {}{from}{grouping}) AS {query}, {}{ordered}",
+            if quantifier.is_empty() { "" } else { " " },
+            list.join(", "),
+            inner.join(", "),
+            calls.join(", "),
+        );
+        Ok(vec![(t.t[self.select].start, t.t[self.end - 1].end, whole)])
+    }
+
+    /// `WHERE … GROUP BY …` up to token `to`, a term that is an item's place
+    /// as the place it has now.
+    fn rest_with_items(&self, to: usize, items: &[(usize, usize)], places: &[Option<usize>]) -> Result<String, Refusal> {
+        let t = self.t;
+        if self.rest >= to {
+            return Ok(String::new());
+        }
+        let base = t.t[self.rest].start;
+        let mut edits = Vec::new();
+        if let Some((lo, hi)) = self.clause("GROUP") {
+            for (l, h) in t.split(lo, hi.min(to)) {
+                if h != l + 1 {
+                    continue;
+                }
+                let Ok(place) = t.text(l).parse::<usize>() else { continue };
+                if place == 0 || place > items.len() {
+                    return Err(("42P10", format!("GROUP BY position {place} is not in select list")));
+                }
+                if let Some(now) = places[place - 1] {
+                    edits.push((t.t[l].start - base, t.t[h - 1].end - base, now.to_string()));
+                }
+            }
+        }
+        Ok(with_edits(t.span(self.rest, to), edits))
+    }
+
+    /// `ORDER BY … LIMIT …` from token `from`, over the items' names and
+    /// places alone.
+    fn order_of_items(&self, from: usize, items: &[(usize, usize)], outermost: &[Found], sources: &Sources) -> Result<String, Refusal> {
+        let t = self.t;
+        if from >= self.end {
+            return Ok(String::new());
+        }
+        let text = t.span(from, self.end);
+        if self.branch || !t.is(from, "ORDER") {
+            return Ok(format!(" {text}"));
+        }
+        let base = t.t[from].start;
+        let (lo, hi) = self.clause("ORDER").unwrap_or((from, from));
+        let mut edits = Vec::new();
+        for (l, h) in t.split(lo, hi) {
+            let end = t.find(l, h, &["ASC", "DESC", "NULLS", "USING"]).unwrap_or(h);
+            let term = t.span(l, end);
+            if term.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let place = (0..items.len()).find(|n| {
+                let alias = self.alias(items[*n]);
+                let expression = t.span(items[*n].0, alias.as_ref().map_or(items[*n].1, |(at, _)| *at));
+                let name = alias.map_or_else(|| crate::core::rql::join::pg_column_name(expression), |(_, name)| name);
+                end == l + 1 && t.name(l).as_ref() == Some(&name) || term == expression
+            });
+            let call = outermost.iter().zip(&sources.of).find(|(c, _)| self.same(c, l) && c.close - c.at == end - 1 - l && c.gives.columns.is_none());
+            let widened = outermost.iter().any(|c| self.field(c).is_some_and(|(_, _, field)| field == "*"));
+            let value = match (place.filter(|_| !widened), call) {
+                (Some(n), _) => (n + 1).to_string(),
+                (None, Some((_, columns))) => columns[0].clone(),
+                (None, None) => {
+                    let message = format!("ORDER BY {term} is not supported yet beside a set-returning function in a grouped query; sort by an item of the select list");
+                    return Err(("0A000", message));
+                }
+            };
+            edits.push((t.t[l].start - base, t.t[end - 1].end - base, value));
+        }
+        Ok(format!(" {}", with_edits(text, edits)))
+    }
+
+    /// The names the relations of the `FROM` list go by, in its order; `None`
+    /// where `*` is not simply all of each.
+    fn relations(&self) -> Option<Vec<String>> {
+        const NEVER: &[&str] = &[
+            "JOIN", "LEFT", "RIGHT", "FULL", "INNER", "OUTER", "CROSS", "NATURAL", "USING", "ON", "TABLESAMPLE", "WITH", "LATERAL",
+        ];
+        let t = self.t;
+        let (lo, hi) = self.from?;
+        if t.find(lo, hi, &["NATURAL", "USING", "TABLESAMPLE"]).is_some() {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut i = lo;
+        loop {
+            while t.is_any(i, &["LATERAL", "ONLY"]) {
+                i += 1;
+            }
+            let mut name = None;
+            if t.paren(i) {
+                if !t.is_any(i + 1, &["SELECT", "VALUES", "WITH"]) {
+                    return None;
+                }
+                i = t.t[i].mate + 1;
+            } else {
+                name = Some(t.name(i)?);
+                i += 1;
+                while t.kind(i) == Some(Kind::Dot) {
+                    name = Some(t.name(i + 1)?);
+                    i += 2;
+                }
+                if t.paren(i) {
+                    i = t.t[i].mate + 1;
+                }
+                if t.is(i, "WITH") && t.is(i + 1, "ORDINALITY") {
+                    i += 2;
+                }
+            }
+            if t.is(i, "AS") {
+                name = Some(t.name(i + 1)?);
+                i += 2;
+            } else if i < hi && matches!(t.kind(i), Some(Kind::Word | Kind::Quoted)) && !t.is_any(i, NEVER) {
+                name = Some(t.name(i)?);
+                i += 1;
+            }
+            out.push(name?);
+            // On to the next comma or JOIN.
+            while i < hi && t.kind(i) != Some(Kind::Comma) && !t.is(i, "JOIN") {
+                i = t.next(i);
+            }
+            if i >= hi {
+                return Some(out);
+            }
+            i += 1;
+        }
+    }
+}
+
+/// A call as an item of a `FROM` list.
+struct Source {
+    call: String,
+    alias: String,
+    columns: Vec<String>,
+}
+
+impl Source {
+    fn written(&self) -> String {
+        format!("{} AS {}({})", self.call, self.alias, self.columns.join(", "))
+    }
+}
+
+struct Sources {
+    list: Vec<Source>,
+    /// The columns each of the outermost calls is read as.
+    of: Vec<Vec<String>>,
+    /// A call in another's arguments: its tokens, and the column it is.
+    inner: Option<(usize, usize, String)>,
+}
+
+/// Two calls side by side, one of them a function the database holds: joined
+/// by the number of each row. Their arguments are read in no row.
+fn side_by_side(sets: &[&Found], texts: &[&str], names: &[String]) -> Result<String, Refusal> {
+    let [first, _] = sets else { return Err(beside()) };
+    if !texts.iter().all(|text| super::functions::is_constant(text)) {
+        return Err(beside());
+    }
+    let wide = |c: &Found| c.gives.columns.as_ref().map_or(1, Vec::len);
+    let (left, right) = names.split_at(wide(first));
+    let numbered = |text: &str, columns: &[String], alias: &str, n: &str| {
+        let columns = columns.join(", ");
+        format!("(SELECT {columns}, row_number() OVER () AS {n} FROM {text} AS {alias}r({columns})) AS {alias}")
+    };
+    let (a, b) = (format!("{}l", names[0]), format!("{}r", names[0]));
+    let all: Vec<String> = left.iter().map(|c| format!("{a}.{c}")).chain(right.iter().map(|c| format!("{b}.{c}"))).collect();
+    Ok(format!(
+        "(SELECT {} FROM {} FULL JOIN {} ON {a}.{a}n = {b}.{b}n ORDER BY coalesce({a}.{a}n, {b}.{b}n))",
+        all.join(", "),
+        numbered(texts[0], left, &a, &format!("{a}n")),
+        numbered(texts[1], right, &b, &format!("{b}n")),
+    ))
+}
+
+fn beside() -> Refusal {
+    ("0A000", "these set-returning functions are not supported yet in one select list; call them in the FROM list".to_string())
+}
+
+/// The query of the different arguments the call at the bytes `call` of a
+/// `FROM` list is made with, `arguments` as they are written: over the items
+/// before it, and the terms of the `WHERE` that hold for them alone. `columns`
+/// are those of its rows. Whether the call is in the statement's outermost
+/// query comes with it. `None` where the items cannot be read by themselves.
+pub(crate) fn arguments_query(
+    sql: &str,
+    call: &std::ops::Range<usize>,
+    arguments: &[String],
+    columns: &[String],
+    most: usize,
+) -> Option<(String, bool)> {
+    let t = Text::new(sql)?;
+    let at = t.t.iter().position(|token| token.start == call.start)?;
+    let past = t.t.iter().position(|token| token.start >= call.end).unwrap_or(t.t.len());
+    let levels = t.levels(at);
+    let (lo, hi, _) = *levels.first()?;
+    let mut from = None;
+    let mut i = lo;
+    while i < at {
+        if t.is(i, "SELECT") {
+            from = None;
+        } else if t.is(i, "FROM") && !t.is(i.wrapping_sub(1), "DISTINCT") {
+            from = Some(i + 1);
+        }
+        i = t.next(i);
+    }
+    let from = from?;
+    let mut end = at;
+    while end > from && t.is_any(end - 1, &["LATERAL", "JOIN", "INNER", "CROSS", "LEFT", "OUTER"]) {
+        end -= 1;
+    }
+    if end > from && t.kind(end - 1) == Some(Kind::Comma) {
+        end -= 1;
+    }
+    if end == from || t.is_any(end - 1, &["RIGHT", "FULL", "NATURAL"]) {
+        return None;
+    }
+
+    // What the call's rows and the items after it go by.
+    let next = t.find(past, hi, &ENDS[1..]).unwrap_or(hi);
+    let mut named = past;
+    named += usize::from(t.is(named, "AS"));
+    named += usize::from(t.name(named).is_some());
+    if t.paren(named) {
+        named = t.t[named].mate + 1;
+    }
+    let alone = named >= next || t.is(named, "ON") && t.find(named, next, &["JOIN"]).is_none() && t.split(named, next).len() == 1;
+    let function = (at..past).take_while(|&i| !t.paren(i)).last();
+    let own: Vec<String> = function.into_iter().chain(past..next).filter_map(|i| t.name(i)).chain(columns.iter().cloned()).collect();
+    let own_name = |i: usize| t.name(i).is_some_and(|name| own.contains(&name));
+    const WORDS: &[&str] = &[
+        "AND", "OR", "NOT", "IS", "NULL", "TRUE", "FALSE", "IN", "ANY", "ALL", "SOME", "BETWEEN", "LIKE", "ILIKE", "DISTINCT", "FROM",
+    ];
+    // Of an item before the call: named by none of the others, and where there
+    // are others, by its relation.
+    let holds_before = |lo: usize, hi: usize| {
+        (lo..hi).all(|i| {
+            let part = t.kind(i + 1) == Some(Kind::Dot) || i > lo && t.kind(i - 1) == Some(Kind::Dot);
+            let word = matches!(t.kind(i), Some(Kind::Word | Kind::Quoted));
+            !word || !own_name(i) && (alone || part || t.paren(i + 1) || t.is_any(i, WORDS))
+        }) && !(lo..hi).any(|i| t.is_any(i, &["SELECT"]))
+    };
+    let mut terms: Vec<&str> = Vec::new();
+    if t.is(next, "WHERE") {
+        let mut end = t.find(next + 1, hi, &ENDS[2..]).unwrap_or(hi);
+        while end > next + 1 && t.text(end - 1) == ";" {
+            end -= 1;
+        }
+        let conflict = (next + 1..end).find(|&i| t.is(i, "ON") && t.is(i + 1, "CONFLICT"));
+        for (lo, hi) in and_terms(&t, next + 1, conflict.unwrap_or(end)) {
+            if holds_before(lo, hi) {
+                terms.push(t.span(lo, hi));
+            }
+        }
+    }
+
+    // The `WITH` queries it may name.
+    let mut with: Vec<String> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    let mut recursive = false;
+    for (lo, hi, holder) in levels.iter().rev() {
+        let Some((queries, _)) = t.main(*lo, *hi) else { continue };
+        for query in queries {
+            if query.lo > *holder {
+                break;
+            }
+            if names.contains(&query.name) {
+                return None;
+            }
+            recursive |= query.recursive;
+            let list = query.names.as_ref().map(|n| n.iter().map(|n| identifier(n)).collect::<Vec<_>>().join(", "));
+            let list = list.map(|list| format!(" ({list})")).unwrap_or_default();
+            with.push(format!("{}{list} AS ({})", identifier(&query.name), t.span(query.lo, query.hi)));
+            names.push(query.name);
+        }
+    }
+    let with = match (with.is_empty(), recursive) {
+        (true, _) => String::new(),
+        (false, true) => format!("WITH RECURSIVE {} ", with.join(", ")),
+        (false, false) => format!("WITH {} ", with.join(", ")),
+    };
+    let filter = match terms.is_empty() {
+        true => String::new(),
+        false => format!(" WHERE ({})", terms.join(") AND (")),
+    };
+    let list: Vec<String> = arguments.iter().enumerate().map(|(n, a)| format!("{a} AS __rdb_a{}", n + 1)).collect();
+    let query = format!("{with}SELECT DISTINCT {} FROM {}{filter} LIMIT {most}", list.join(", "), t.span(from, end));
+    Some((query, levels.len() == 1))
+}
+
+/// The terms of a condition that an `AND` joins; the whole of one with an `OR`
+/// beside them.
+fn and_terms(t: &Text<'_>, lo: usize, hi: usize) -> Vec<(usize, usize)> {
+    if t.find(lo, hi, &["OR"]).is_some() {
+        return vec![(lo, hi)];
+    }
+    let mut out = Vec::new();
+    let (mut start, mut i, mut cases, mut between) = (lo, lo, 0usize, false);
+    while i < hi {
+        if t.is(i, "CASE") {
+            cases += 1;
+        } else if t.is(i, "END") {
+            cases = cases.saturating_sub(1);
+        } else if t.is(i, "BETWEEN") && cases == 0 {
+            between = true;
+        } else if t.is(i, "AND") && cases == 0 && !std::mem::take(&mut between) {
+            out.push((start, i));
+            start = i + 1;
+        }
+        i = t.next(i);
+    }
+    out.push((start, hi));
+    out.retain(|(lo, hi)| lo < hi);
+    out
+}
+
+/// A name this module, or the pass for `unnest`, gave a relation.
+pub(super) fn is_ours(word: &str) -> bool {
+    word.starts_with(ALIAS) || word.starts_with("__ea")
+}
+
+/// Whether an `ON CONFLICT` or a `RETURNING` follows the query.
+fn written_on(t: &Text<'_>, end: usize) -> bool {
+    t.is_any(end, &["ON", "RETURNING"])
+}
+
+fn is_operator(text: &str) -> bool {
+    text.len() == 1 && b"+-*/%<>=!~&|^#@:?".contains(&text.as_bytes()[0])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn moved(sql: &str) -> String {
+        rewrite(sql).unwrap().unwrap_or_else(|| "as written".to_string())
+    }
+
+    #[test]
+    fn the_arguments_of_a_call_are_read_from_the_items_before_it() {
+        for (sql, want) in [
+            ("SELECT * FROM st, f(st.n) x WHERE st.id = 1 AND x.a > 2", Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st WHERE (st.id = 1) LIMIT 9")),
+            (
+                "SELECT * FROM st LEFT JOIN LATERAL f(st.n) AS x(p, q) ON p = 1 WHERE q = 1 AND id BETWEEN 1 AND 2",
+                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st WHERE (id BETWEEN 1 AND 2) LIMIT 9"),
+            ),
+            (
+                "WITH w AS (SELECT 1 AS n) SELECT * FROM w JOIN st ON st.id = n CROSS JOIN f(st.n) WHERE st.id = 1 OR w.n = 2 ORDER BY 1",
+                Some("WITH w AS (SELECT 1 AS n) SELECT DISTINCT st.n AS __rdb_a1 FROM w JOIN st ON st.id = n WHERE (st.id = 1 OR w.n = 2) LIMIT 9"),
+            ),
+            (
+                "SELECT * FROM st, f(st.n) x, su WHERE su.id = st.id AND v = 'x' AND st.id = 3",
+                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st WHERE (st.id = 3) LIMIT 9"),
+            ),
+            ("SELECT (SELECT max(a) FROM f(st.n) x) FROM st", None),
+            ("SELECT * FROM su RIGHT JOIN f(st.n) x ON true", None),
+        ] {
+            let start = sql.find("f(st.n)").unwrap();
+            let found = arguments_query(sql, &(start..start + 7), &["st.n".to_string()], &["a".to_string()], 9);
+            assert_eq!(found.as_ref().map(|(text, _)| text.as_str()), want, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_call_is_moved_into_the_from_list() {
+        for (sql, want) in [
+            (
+                "SELECT n, generate_series(a, b) FROM sr ORDER BY 1, 2",
+                "SELECT n, __srf1.__srf1c1 AS generate_series FROM sr, generate_series(a, b) AS __srf1(__srf1c1) ORDER BY 1, 2",
+            ),
+            (
+                "SELECT generate_series(1, 3) + 1 AS g, 'x'",
+                "SELECT __srf1.__srf1c1 + 1 AS g, 'x' FROM generate_series(1, 3) AS __srf1(__srf1c1)",
+            ),
+            (
+                "SELECT (jsonb_each(j)).key FROM t WHERE id = 1",
+                "SELECT __srf1.__srf1c1 AS key FROM t, jsonb_each(j) AS __srf1(__srf1c1, __srf1c2) WHERE id = 1",
+            ),
+            (
+                "SELECT generate_series(1, 2), generate_series(1, 3)",
+                "SELECT __srf1.__srf1c1 AS generate_series, __srf1.__srf1c2 AS generate_series FROM \
+                 __rdb_rows_from(generate_series(1, 2), generate_series(1, 3)) AS __srf1(__srf1c1, __srf1c2)",
+            ),
+            (
+                "SELECT *, generate_series(1, 2) FROM a x, b ORDER BY generate_series(1, 2)",
+                "SELECT x.*, b.*, __srf1.__srf1c1 AS generate_series FROM a x, b, generate_series(1, 2) AS __srf1(__srf1c1) \
+                 ORDER BY __srf1.__srf1c1",
+            ),
+            (
+                "SELECT unnest(regexp_matches(s, 'x', 'g')) FROM t",
+                "SELECT __srf2.__srf2c1 AS unnest FROM t, regexp_matches(s, 'x', 'g') AS __srf1(__srf1c1), \
+                 unnest(__srf1.__srf1c1) AS __srf2(__srf2c1)",
+            ),
+            (
+                "SELECT string_to_table(s, ' ') AS w, count(*) FROM t GROUP BY w",
+                "SELECT __srf1.__srf1c1 AS w, count(*) FROM t, string_to_table(s, ' ') AS __srf1(__srf1c1) GROUP BY w",
+            ),
+            (
+                "SELECT count(*), generate_series(1, max(a)) FROM t WHERE b ORDER BY 1 LIMIT 2",
+                "SELECT __srf2.__srf2a1 AS count, __srf1.__srf1c1 AS generate_series FROM (SELECT count(*) AS __srf2a1, \
+                 max(a) AS __srf2a2 FROM t WHERE b) AS __srf2, generate_series(1, __srf2.__srf2a2) AS __srf1(__srf1c1) ORDER BY 1 LIMIT 2",
+            ),
+        ] {
+            assert_eq!(moved(sql), want, "{sql}");
+        }
+    }
+
+    #[test]
+    fn what_other_passes_read_is_left() {
+        for sql in [
+            "SELECT generate_series(1, 3)",
+            "SELECT generate_series(1, 3) AS g",
+            "SELECT g FROM generate_series(1, 3) g",
+            "SELECT unnest(a), id FROM t",
+            "SELECT unnest(ARRAY[1]) AS a, unnest(ARRAY[2]) b",
+            "SELECT x FROM t WHERE x IN (SELECT unnest(ARRAY[1, 2]))",
+            "SELECT 'generate_series(1, 2)', a FROM t",
+        ] {
+            assert_eq!(moved(sql), "as written", "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_call_is_refused_where_there_can_be_none() {
+        for (sql, want) in [
+            ("SELECT CASE WHEN a THEN generate_series(1, 2) END FROM t", "set-returning functions are not allowed in CASE"),
+            ("SELECT coalesce(string_to_table(a, ','), 'x') FROM t", "set-returning functions are not allowed in COALESCE"),
+            ("SELECT sum(generate_series(1, 2))", "aggregate function calls cannot contain set-returning function calls"),
+        ] {
+            assert_eq!(rewrite(sql), Err(("0A000", want.to_string())), "{sql}");
+        }
+    }
+}

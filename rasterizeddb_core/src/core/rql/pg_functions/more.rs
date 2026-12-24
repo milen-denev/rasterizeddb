@@ -348,6 +348,8 @@ pub static MORE: &[More] = &[
     // One text for every row value `=` calls equal (`count(DISTINCT (a, b))`).
     nullable("__RDB_ROW_KEY", (0, ANY), text_, row_key),
     nullable("__RDB_WITH_DELIMITER", (3, 3), as_first, with_delimiter),
+    // The rows a PL/pgSQL function returned for these arguments.
+    More { name: "__RDB_KEPT_ROWS", args: (1, ANY), strict: false, answers: text_, eval: crate::core::rql::kept_rows::find, fixed: false },
     // The first argument, evaluated in the zone the second names
     // (`expr::in_its_own_zone`).
     nullable("__RDB_IN_ZONE", (2, 2), as_first, |a| Ok(a[0].clone())),

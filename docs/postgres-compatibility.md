@@ -2047,9 +2047,20 @@ source) all run now and are no longer gaps. What is still missing:
   error, as for a duplicate key, and `PG_EXCEPTION_HINT` always is),
   `RETURN NEXT` and `RETURN QUERY [EXECUTE]`, whose columns must have the
   types the function returns. A function that
-  returns a set or a table's row is called in a `FROM` list, with constant
-  arguments; its rows are made before the statement runs and are held in
-  memory, at most 64 MB of them (4 MB where customers share the server).
+  returns a set is called in a `FROM` list, or in a select list, as
+  `generate_series` and the engine's others are; one that returns `record`
+  needs its column definition list (`f(1) AS r(a int, b text)`). A PL/pgSQL
+  function's rows are made before the statement runs and are held in
+  memory, at most 64 MB for a call (4 MB where customers share the server).
+  Where its arguments read the items before it, it is run once for each
+  different set of them, at most 100000, and its body may not write and may
+  not call `random()`, `nextval()` or the like (0A000); such a call is
+  refused in a view, in a `CREATE TABLE … AS` and in a query that reads a
+  table of the query around it.
+  Refused (0A000) in one select list: more than two calls where one is of a
+  `CREATE FUNCTION` function, or two where an argument reads a column; and
+  in a query with a `GROUP BY` or an aggregate, a set beside `*`, `DISTINCT
+  ON` or `FOR UPDATE`, or an expression over both a column and the set.
   Missing: `range_agg`, the XML functions,
   `NESTED PATH` and `PASSING` in `JSON_TABLE`, `WITH UNIQUE KEYS` in
   `JSON_OBJECT`, `JSON_ARRAY(SELECT …)` and the weights argument of

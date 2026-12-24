@@ -1261,3 +1261,135 @@ async fn a_function_of_no_set_returns_no_rows() {
     ])
     .await;
 }
+
+/// A set-returning function of the engine's in a select list, with other items and other sets beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_set_is_made_in_the_select_list() {
+    answers(SETS, &[
+        ("SELECT generate_series(1,2), generate_series(1,3)", "1|1 / 2|2 / NULL|3"),
+        (
+            "SELECT id, generate_series(1,n) * 2 AS d, generate_series(1,2) FROM st ORDER BY 1,3",
+            "1|2|1 / 1|4|2 / 2|NULL|1 / 2|NULL|2 / 3|2|1 / 3|NULL|2",
+        ),
+        ("SELECT unnest(ARRAY[1,2]) + 1", "2 / 3"),
+        ("SELECT id, jsonb_object_keys(j) FROM st ORDER BY 1,2", "1|k / 1|m"),
+        ("SELECT id, jsonb_each(j) FROM st ORDER BY 1,2", "1|(k,1) / 1|(m,2)"),
+        ("SELECT id, (jsonb_each(j)).key FROM st ORDER BY 1,2", "1|k / 1|m"),
+        ("SELECT id, (jsonb_each_text(j)).* FROM st ORDER BY 1,2", "1|k|1 / 1|m|2"),
+        ("SELECT id, string_to_table(s, ',') FROM st ORDER BY 1,2", "1|a / 1|b / 2|c"),
+        ("SELECT count(*), generate_series(1,2) FROM st", "3|1 / 3|2"),
+        (
+            "SELECT id, count(*), generate_series(1,2) FROM st GROUP BY id ORDER BY 1,3",
+            "1|1|1 / 1|1|2 / 2|1|1 / 2|1|2 / 3|1|1 / 3|1|2",
+        ),
+        ("SELECT generate_series(1, count(*)) FROM st", "1 / 2 / 3"),
+        ("SELECT DISTINCT generate_series(1,2) FROM st ORDER BY 1", "1 / 2"),
+        ("SELECT generate_series(1,5) LIMIT 2", "1 / 2"),
+        ("SELECT abs(generate_series(-2,0))", "2 / 1 / 0"),
+        ("SELECT '2024-01-01'::date + generate_series(0,2) AS d", "2024-01-01 / 2024-01-02 / 2024-01-03"),
+        ("SELECT generate_series(1,2) FROM st WHERE id = 1 ORDER BY generate_series(1,2) DESC", "2 / 1"),
+        (
+            "SELECT id, row_number() OVER (ORDER BY id), generate_series(1,2) FROM st WHERE id < 3 ORDER BY 1,3",
+            "1|1|1 / 1|1|2 / 2|2|1 / 2|2|2",
+        ),
+        ("SELECT CASE WHEN true THEN generate_series(1,2) END", "!0A000 set-returning functions are not allowed in CASE"),
+        ("SELECT sum(generate_series(1,2))", "!0A000 aggregate function calls cannot contain set-returning function calls"),
+        ("SELECT (jsonb_each(j)).nokey FROM st", "!42703 could not identify column \"nokey\" in record data type"),
+    ])
+    .await;
+}
+
+/// The same of functions a client made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_function_of_the_database_gives_its_set_in_the_select_list() {
+    answers(SETS, &[
+        ("SELECT sqs(1)", "x / y"),
+        ("SELECT id, sqs(id) FROM st ORDER BY 1,2", "1|x / 1|y / 3|z"),
+        ("SELECT id, upper(sqs(id)) AS u FROM st ORDER BY 1,2", "1|X / 1|Y / 3|Z"),
+        ("SELECT sqt(1)", "(1,x) / (2,y)"),
+        ("SELECT id, sqt(id) FROM st ORDER BY 1,2", "1|(1,x) / 1|(2,y) / 3|(3,z)"),
+        ("SELECT (sqt(1)).q", "x / y"),
+        ("SELECT (sqt(1)).*", "1|x / 2|y"),
+        ("SELECT id, (SELECT sqs(id) LIMIT 1) FROM st ORDER BY 1", "1|x / 2|NULL / 3|z"),
+        ("SELECT rec(1)", "(1,x) / (2,y)"),
+        ("SELECT count(*) FROM (SELECT sqs(id) FROM st) q", "3"),
+        ("SELECT sqs(1), sqt(1) IS NULL", "x|f / y|f"),
+        ("SELECT pls(3)", "10 / 20 / 30"),
+        ("SELECT id, pls(n) FROM st ORDER BY 1,2", "1|10 / 1|20 / 3|10"),
+        ("SELECT id, plt(id) FROM st ORDER BY 1,2", "1|(1,x) / 1|(2,y) / 3|(3,z)"),
+        ("SELECT id, (plt(id)).* FROM st ORDER BY 1,2", "1|1|x / 1|2|y / 3|3|z"),
+        ("SELECT plr(1)", "(1,1,x) / (2,1,y)"),
+        ("SELECT (plr(1)).v", "x / y"),
+        ("SELECT sqs(1), pls(3)", "x|10 / y|20 / NULL|30"),
+    ])
+    .await;
+}
+
+/// A PL/pgSQL function in a FROM list whose arguments are columns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_body_is_run_for_each_row_beside_it() {
+    answers(SETS, &[
+        ("SELECT st.id, f.* FROM st, pls(st.n) f ORDER BY 1,2", "1|10 / 1|20 / 3|10"),
+        ("SELECT id, f FROM st, pls(n) f WHERE id < 3 AND f > 10", "1|20"),
+        ("SELECT st.id, f.* FROM st CROSS JOIN LATERAL plt(st.id) f ORDER BY 1,2", "1|1|x / 1|2|y / 3|3|z"),
+        ("SELECT st.id, f.q FROM st LEFT JOIN LATERAL plt(st.id) f ON true ORDER BY 1,2", "1|x / 1|y / 2|NULL / 3|z"),
+        (
+            "SELECT st.id, f.* FROM st LEFT JOIN plt(st.id) AS f(aa, bb) ON true ORDER BY 1,2",
+            "1|1|x / 1|2|y / 2|NULL|NULL / 3|3|z",
+        ),
+        ("WITH w AS (SELECT id AS k FROM st WHERE id > 1) SELECT k, v FROM w, plr(w.k) ORDER BY 1", "3|z"),
+        ("SELECT a.id, b, c FROM st a, pls(a.n) b, pls(a.id) c WHERE a.id = 1 ORDER BY 1,2,3", "1|10|10 / 1|20|10"),
+        ("SELECT max(f) FROM st, pls(st.n) f", "20"),
+        (
+            "INSERT INTO su SELECT st.id + 10, f, 'n' FROM st, pls(st.n) f WHERE st.id = 1 RETURNING *",
+            "11|10|n / 11|20|n",
+        ),
+        ("SELECT st.id, f.b FROM st, recp(st.id) AS f(a int, b text) ORDER BY 1,2", "1|x / 1|y / 3|z"),
+    ])
+    .await;
+}
+
+/// `RETURNS SETOF record` and the list after the call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_has_the_columns_its_definition_list_says() {
+    answers(SETS, &[
+        ("SELECT * FROM rec(1) AS r(a int, b text)", "1|x / 2|y"),
+        ("SELECT r.b FROM recp(1) AS r(a int, b text)", "x / y"),
+        ("SELECT * FROM recp(1) AS (a int, b text)", "1|x / 2|y"),
+        ("SELECT rec.b FROM rec(1) AS (a int, b text)", "x / y"),
+        ("SELECT * FROM rec1() AS r(a int, b text)", "1|a"),
+        ("SELECT st.id, r.* FROM st, rec(st.id) AS r(a int, b text) ORDER BY 1,2", "1|1|x / 1|2|y / 3|3|z"),
+        ("SELECT * FROM rec(1) AS r(a bigint, b varchar(5))", "1|x / 2|y"),
+        ("SELECT * FROM rec(1)", "!42601 a column definition list is required for functions returning \"record\""),
+        ("SELECT * FROM recp(1) r", "!42601 a column definition list is required for functions returning \"record\""),
+        ("SELECT * FROM rec(1) AS r(a int)", "!42P13 return type mismatch in function declared to return record"),
+        ("SELECT * FROM rec(1) AS r(a int, b int)", "!42P13 return type mismatch in function declared to return record"),
+        ("SELECT * FROM recp(1) AS r(a int, b int)", "!42804 structure of query does not match function result type"),
+        ("SELECT * FROM recp(1) AS r(a int)", "!42804 structure of query does not match function result type"),
+        (
+            "SELECT * FROM sqs(1) AS r(a text)",
+            "!42601 a column definition list is only allowed for functions returning \"record\"",
+        ),
+        (
+            "SELECT * FROM pls(1) AS r(a int, b text)",
+            "!42601 a column definition list is only allowed for functions returning \"record\"",
+        ),
+    ])
+    .await;
+}
+
+const SETS: &[&str] = &[
+    "CREATE TABLE st (id int, n int, a int[], j jsonb, s text){u}",
+    "INSERT INTO st VALUES (1, 2, '{5,6}', '{\"k\":1,\"m\":2}', 'a,b'), (2, 0, '{}', '{}', 'c'), (3, 1, NULL, NULL, NULL)",
+    "CREATE TABLE su (id int, st_id int, v text){u}",
+    "INSERT INTO su VALUES (1, 1, 'x'), (2, 1, 'y'), (3, 3, 'z')",
+    "CREATE FUNCTION sqs(k int) RETURNS SETOF text LANGUAGE sql AS $$ SELECT v FROM su WHERE st_id = k ORDER BY id $$",
+    "CREATE FUNCTION sqt(k int) RETURNS TABLE (p int, q text) LANGUAGE sql AS $$ SELECT id, v FROM su WHERE st_id = k ORDER BY id $$",
+    "CREATE FUNCTION pls(k int) RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN FOR i IN 1..k LOOP RETURN NEXT i * 10; END LOOP; RETURN; END $$",
+    "CREATE FUNCTION plt(k int) RETURNS TABLE (p int, q text) LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT id, v FROM su WHERE st_id = k ORDER BY id; END $$",
+    "CREATE FUNCTION plr(k int) RETURNS SETOF su LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT * FROM su WHERE st_id = k ORDER BY id; END $$",
+    "CREATE FUNCTION rec(k int) RETURNS SETOF record LANGUAGE sql AS $$ SELECT id, v FROM su WHERE st_id = k ORDER BY id $$",
+    "CREATE FUNCTION recp(k int) RETURNS SETOF record LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT id, v FROM su WHERE st_id = k ORDER BY id; END $$",
+    "CREATE FUNCTION rec1() RETURNS record LANGUAGE sql AS $$ SELECT 1, 'a'::text $$",
+    "CREATE FUNCTION plscalar(k int) RETURNS int LANGUAGE plpgsql AS $$ DECLARE x int; BEGIN SELECT count(*) INTO x FROM su WHERE st_id = k; RETURN x; END $$",
+];

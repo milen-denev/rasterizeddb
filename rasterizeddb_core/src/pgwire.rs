@@ -8038,6 +8038,7 @@ async fn describe_query_text(
         crate::core::rql::type_names::one_word,
         crate::core::rql::select_aliases::written,
         crate::core::sql_scan::constant_order_terms,
+        crate::core::rql::select_sets::rewritten,
         crate::core::sql_scan::expand_array_calls,
         crate::core::sql_scan::vector_subscripts,
         crate::core::sql_scan::vector_outputs,
@@ -8077,6 +8078,12 @@ async fn describe_query_text(
     // A function's arguments given by name, in their places.
     if shorthands.contains("=>")
         && let Ok(Some(text)) = Box::pin(crate::core::rql::functions::named_calls(database, &shorthands, None)).await
+    {
+        shorthands = text;
+    }
+    // One that returns a set, called in a select list, in the FROM list.
+    if crate::core::rql::functions::has_functions(database)
+        && let Ok(Some(text)) = Box::pin(crate::core::rql::functions::set_calls(database, &shorthands, None)).await
     {
         shorthands = text;
     }
@@ -8141,6 +8148,8 @@ async fn describe_query_text(
             }
             // A view's row, whose columns its query now says.
             expanded_views = crate::core::rql::whole_rows::rewrite_in(database, &expanded_views).unwrap_or(expanded_views);
+            // One made by an older release may have a set in its list.
+            expanded_views = crate::core::rql::select_sets::rewritten(&expanded_views).unwrap_or(expanded_views);
             expanded_views = crate::core::rql::type_names::one_word(&expanded_views).unwrap_or(expanded_views);
             expanded_views.as_str()
         }
@@ -13140,6 +13149,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::sql_scan::constant_order_terms(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // `SELECT id, generate_series(1, n) FROM t` (`rql::select_sets`).
+    if let Some(text) = crate::core::rql::select_sets::rewrite(&stmt)? {
+        stmt = Cow::Owned(text);
+    }
     // `(information_schema._pg_expandarray(a)).n` (`sql_scan::expand_array_calls`).
     if let Some(text) = crate::core::sql_scan::expand_array_calls(&stmt) {
         stmt = Cow::Owned(text);
@@ -14455,6 +14468,23 @@ where
         }
         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     };
+    // A function of the database that returns a set, called in a select list,
+    // in the FROM list its rows are read from.
+    let set_calls;
+    let moved = if crate::core::rql::functions::has_functions(database) {
+        Box::pin(crate::core::rql::functions::set_calls(database, stmt, state.current_tx())).await
+    } else {
+        Ok(None)
+    };
+    let stmt = match moved {
+        Ok(None) => stmt,
+        Ok(Some(text)) => {
+            crate::core::rql::prepared::note_rewritten();
+            set_calls = text;
+            set_calls.as_str()
+        }
+        Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+    };
     // A PL/pgSQL function with more to its body than a RETURN, called with
     // constant arguments: run first, its value in the call's place.
     // Not one in a declaration, which every row evaluates again: run here,
@@ -14477,6 +14507,24 @@ where
             fail_statement(state, stream, &code, &message).await?;
             return Ok(());
         }
+    };
+    // One that gives rows for each row beside it: run for each, its rows kept
+    // while the statement runs.
+    let run_by_row;
+    let _kept_rows;
+    let stmt = if !declares && crate::core::rql::functions::may_call_for_rows(database, stmt) {
+        match Box::pin(trigger_exec::run_by_row(database, state, stmt)).await? {
+            Ok(None) => stmt,
+            Ok(Some((text, rows))) => {
+                crate::core::rql::prepared::note_rewritten();
+                run_by_row = text;
+                _kept_rows = rows;
+                run_by_row.as_str()
+            }
+            Err((code, message)) => return fail_statement(state, stream, &code, &message).await,
+        }
+    } else {
+        stmt
     };
     let prepared_sequences;
     // Checked as the session's role, unless it administers or this is the
