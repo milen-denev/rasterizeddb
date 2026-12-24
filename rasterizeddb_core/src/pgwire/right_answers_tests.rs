@@ -675,3 +675,56 @@ async fn a_name_is_the_column_it_spells() {
         ok(&db, &mut s, "DROP TABLE cx, ct, lo").await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_reads_its_own_tables_beside_a_with_clause() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE picked (sid int PRIMARY KEY)",
+        "INSERT INTO picked VALUES (1)",
+        "CREATE TABLE things (id int PRIMARY KEY, t text)",
+        "INSERT INTO things VALUES (1, 'one'), (2, 'two')",
+        "CREATE VIEW vs AS SELECT id, t FROM things WHERE id IN (SELECT sid FROM picked)",
+        "CREATE VIEW vi AS SELECT id AS q FROM vs",
+        "CREATE VIEW vc AS WITH picked AS (SELECT 2 AS sid) SELECT vs.id, sid FROM vs, picked",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, answer) in [
+        ("WITH picked AS (SELECT 1 AS sid UNION ALL SELECT 2) SELECT * FROM vs ORDER BY 1", "1|one"),
+        ("WITH picked AS (SELECT 2 AS sid) SELECT vi.q, picked.sid FROM vi JOIN picked ON picked.sid <> vi.q", "1|2"),
+        ("WITH vs AS (SELECT 77 AS id) SELECT vi.q, vs.id FROM vi JOIN vs ON vs.id > vi.q", "1|77"),
+        ("WITH things AS (SELECT 5 AS id, 'x' AS t) SELECT id, t FROM vs UNION ALL SELECT id, t FROM things ORDER BY 1", "1|one;5|x"),
+        ("SELECT q FROM (WITH picked AS (SELECT 2 AS sid) SELECT vi.q FROM vi) z", "1"),
+        ("SELECT id, sid FROM vc", "1|2"),
+        ("WITH picked AS (SELECT 1 AS sid UNION ALL SELECT 2) SELECT * FROM vs ORDER BY 1 FOR UPDATE", "1|one"),
+        ("WITH picked AS (SELECT 1 AS sid UNION ALL SELECT 2) SELECT * FROM vi ORDER BY 1 FOR UPDATE", "1"),
+    ] {
+        assert_eq!(code_or_rows(&db, &mut s, sql).await, answer, "{sql}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_under_a_superusers_asks_its_readers_rights() {
+    let db = db().await;
+    let mut s = session(&db);
+    let rd = Some("rd");
+    for sql in [
+        "CREATE ROLE rd LOGIN PASSWORD 'pw'",
+        "CREATE TABLE kept (id int PRIMARY KEY)",
+        "INSERT INTO kept VALUES (1)",
+        "CREATE VIEW v_under WITH (security_invoker) AS SELECT id FROM kept",
+        "CREATE VIEW v_top AS SELECT id FROM v_under",
+        "GRANT SELECT ON v_top, v_under TO rd",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    asked_as(&db, &mut s, &[
+        (rd, "SELECT id FROM v_top", "42501"),
+        (rd, "SELECT id FROM v_under", "42501"),
+        (None, "GRANT SELECT ON kept TO rd", ""),
+        (rd, "SELECT id FROM v_top", "1"),
+    ])
+    .await;
+}

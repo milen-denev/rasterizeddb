@@ -59,8 +59,6 @@ const MAX_DEPTH: usize = 32;
 #[derive(Default)]
 pub struct ViewRegistry {
     names: dashmap::DashMap<String, ()>,
-    /// Whether one of them is `WITH (security_invoker = true)`, or was.
-    invokers: std::sync::atomic::AtomicBool,
     /// When the names were last read from the catalogue table, in
     /// milliseconds since the Unix epoch; 0 before the first read.
     loaded_at: AtomicU64,
@@ -86,16 +84,8 @@ impl ViewRegistry {
         self.names.contains_key(name)
     }
 
-    fn note(&self, view: &ViewDef) {
-        self.names.insert(view.name.clone(), ());
-        if view.invoker {
-            self.invokers.store(true, Ordering::Release);
-        }
-    }
-
-    /// Whether a view here may be read with its reader's rights.
-    pub(crate) fn has_invokers(&self) -> bool {
-        self.invokers.load(Ordering::Acquire)
+    fn note(&self, name: &str) {
+        self.names.insert(name.to_string(), ());
     }
 
     /// Whether `sql` may name a view: one of the names appears in it.
@@ -983,7 +973,7 @@ pub async fn store(database: &Arc<Database>, view: &ViewDef, replace: bool, tx: 
         )
     };
     run(database, &sql, tx).await?;
-    database.views.note(view);
+    database.views.note(&view.name);
     Ok(())
 }
 
@@ -999,7 +989,7 @@ pub async fn rename(database: &Arc<Database>, from: &str, to: &str, tx: Option<T
     use crate::auth::quote;
     let sql = format!("UPDATE {VIEW_TABLE} SET name = {} WHERE name = {}", quote(to), quote(from));
     run(database, &sql, tx).await?;
-    database.views.names.insert(to.to_string(), ());
+    database.views.note(to);
     retarget_dependents(database, from, to, tx).await
 }
 
@@ -1348,7 +1338,7 @@ pub async fn may_name_a_view(database: &Arc<Database>, sql: &str) -> bool {
 /// (`rql::applied_names`).
 pub(crate) async fn add_names(database: &Arc<Database>, tx: Option<TxId>) -> Result<(), String> {
     for view in load(database, None, tx).await? {
-        database.views.note(&view);
+        database.views.note(&view.name);
     }
     Ok(())
 }
@@ -1453,6 +1443,41 @@ pub(crate) async fn as_read(database: &Arc<Database>, query: &str, tx: Option<Tx
     Box::pin(constants_with_offsets(database, &query, true, tx)).await.map_err(|e| refusal("XX000", e))
 }
 
+/// `sql` with another name for each of its `WITH` items that has the name of
+/// a table a view it reads reads, at any depth: for a text the views are
+/// written into other than by [`expand`]. `None` when no item has.
+pub(crate) async fn items_apart(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Option<String>, String> {
+    use crate::core::rql::call_scope::{Text, without_hiding};
+    if cte_names(sql).is_empty() {
+        return Ok(None);
+    }
+    let mut text = sql.to_string();
+    let mut changed = false;
+    'again: loop {
+        for r in crate::core::rql::lock_set::relation_references(&text) {
+            let mut read = vec![r.name.clone()];
+            let mut at = 0;
+            while at < read.len() {
+                let view = if database.views.names.contains_key(&read[at]) { lookup(database, &read[at], tx).await? } else { None };
+                at += 1;
+                let Some(view) = view.filter(|v| v.kind == ViewKind::View) else { continue };
+                let renamed = without_hiding(&Text::new(&text), r.span.start, &view.definition);
+                if let Some(renamed) = renamed {
+                    text = renamed;
+                    changed = true;
+                    continue 'again;
+                }
+                for name in Text::new(&view.definition).relations() {
+                    if !read.contains(&name) {
+                        read.push(name);
+                    }
+                }
+            }
+        }
+        return Ok(changed.then_some(text));
+    }
+}
+
 /// `sql` with every view it reads written as the derived table it stands for,
 /// recursively; `Ok(None)` when it names no view. A write to a view, and to a
 /// materialized view other than by `REFRESH`, is refused.
@@ -1472,7 +1497,8 @@ pub async fn expand(
     // A view that reads another twice, read twice by the next …: a short text
     // doubles at each level. What the views hold themselves is theirs.
     let mut most = crate::core::stack_limit::most_text(sql.len());
-    for _ in 0..MAX_DEPTH {
+    let mut depth = 0;
+    'pass: while depth < MAX_DEPTH {
         let ctes = cte_names(&text);
         let refs: Vec<RelationRef> = crate::core::rql::lock_set::relation_references(&text)
             .into_iter()
@@ -1505,6 +1531,7 @@ pub async fn expand(
         }
         let mut replaced: Vec<(std::ops::Range<usize>, String)> = Vec::new();
         let mut written = text.len();
+        let names = (!ctes.is_empty()).then(|| crate::core::rql::call_scope::Text::new(&text));
         for r in &refs {
             let Some(Some(view)) = cache.get(&r.name) else {
                 continue;
@@ -1547,6 +1574,14 @@ pub async fn expand(
                     };
                     let query = computed.as_ref().unwrap_or(&view.definition);
                     let query = as_read(database, query, tx).await?;
+                    // A `WITH` item of the statement is not the table of its
+                    // name that the view reads: the item gets another name.
+                    if let Some(names) = &names
+                        && let Some(renamed) = crate::core::rql::call_scope::without_hiding(names, r.span.start, &query)
+                    {
+                        text = renamed;
+                        continue 'pass;
+                    }
                     let query = match options.marks {
                         Some(marks) => marked(database, view, query, marks, tx).await?,
                         None => query,
@@ -1567,6 +1602,7 @@ pub async fn expand(
         }
         text = crate::core::sql_scan::put_in(&text, replaced);
         changed = true;
+        depth += 1;
     }
     Err(refusal("42P17", "infinite recursion detected in the views this statement reads"))
 }

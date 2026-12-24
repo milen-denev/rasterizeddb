@@ -1843,7 +1843,8 @@ fn view_owner_refusal<'a>(
         // rights, also through a view that is not, as in PostgreSQL.
         let owner = if view.invoker { reader } else { owner };
         let superuser = crate::auth::lookup_role_in(database, owner, tx).await.is_some_and(|r| r.is_superuser);
-        if superuser && (view.invoker || !database.views.has_invokers()) {
+        // (A view under a superuser's may be one of those.)
+        if superuser && (view.invoker || !crate::core::rql::views::may_name_a_view(database, &view.definition).await) {
             return None;
         }
         let spaced = crate::core::sql_scan::spaced_identifiers(&view.definition);

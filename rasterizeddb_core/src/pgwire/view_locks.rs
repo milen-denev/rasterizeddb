@@ -554,7 +554,13 @@ async fn export_one(
                 match views::lookup(locks.database, name, locks.tx).await.map_err(failure)? {
                     Some(view) if view.kind == ViewKind::View => {
                         let query = views::as_read(locks.database, &view.definition, locks.tx).await.map_err(|(code, e)| (code.to_string(), e))?;
-                        (query, view.columns, Vec::new())
+                        // An item of the statement's has another name by now
+                        // (`views::items_apart`): this is one of a view around it.
+                        let read = crate::core::rql::call_scope::Text::new(&query).relations();
+                        if read.iter().any(|name| ctes.contains(&name.to_ascii_lowercase())) {
+                            return Err(not_here("a view that reads a table with the name of a WITH item around it"));
+                        }
+                        (query, view.columns, ctes.clone())
                     }
                     Some(view) => {
                         return Err(("42809".into(), format!("cannot lock rows in materialized view \"{}\"", view.name)));
@@ -701,6 +707,12 @@ where
     if let Some((code, message)) = Box::pin(policy_paths::held_refusal(database, state, &[plain.clone()], refused)).await {
         return fail_statement(state, stream, code, &message).await;
     }
+    // A `WITH` item of the client's is not the table of its name that a view
+    // reads.
+    let plain = match Box::pin(views::items_apart(database, &plain, state.current_tx())).await {
+        Ok(renamed) => renamed.unwrap_or(plain),
+        Err(e) => return fail_statement(state, stream, "XX000", &e).await,
+    };
     let own_block = state.transaction.is_none();
     if own_block {
         if let Err(e) = super::view_statements::open_own_block(database, state).await? {
