@@ -440,3 +440,40 @@ async fn a_character_is_matched_with_its_blanks_in_a_select_list() {
     ])
     .await;
 }
+
+/// A column of another type than boolean is no condition: `WHERE n` is refused,
+/// in a `DELETE` too, and not read as `n = 1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_condition_is_a_boolean() {
+    answers(&[
+        "CREATE TABLE t (a int, b text, c numeric, d date, e bool, j jsonb, bb bigint, s smallint)",
+        "INSERT INTO t VALUES (1, 'x', 1, '2024-01-01', true, 'true', 1, 1), (2, 't', 2.5, '2024-01-02', false, '{}', 0, 0), (0, '1', 2.5, '2024-01-02', NULL, '{}', 0, 0)",
+    ], &[
+        ("select a from t where e", "1"),
+        ("select a from t where not e or a is null", "2"),
+        ("select a from t where t.a", "!42804 argument of WHERE must be type boolean, not type integer"),
+        ("select a from t where (a)", "!42804 argument of WHERE must be type boolean, not type integer"),
+        ("select a from t where (a) and a > 0", "!42804 argument of AND must be type boolean, not type integer"),
+        ("select a from t where a or e", "!42804 argument of OR must be type boolean, not type integer"),
+        ("select a from t where a > 0 and s", "!42804 argument of AND must be type boolean, not type smallint"),
+        ("select a from t where bb", "!42804 argument of WHERE must be type boolean, not type bigint"),
+        ("select a from t where c", "!42804 argument of WHERE must be type boolean, not type numeric"),
+        ("select a from t where d", "!42804 argument of WHERE must be type boolean, not type date"),
+        ("select a from t where j", "!42804 argument of WHERE must be type boolean, not type jsonb"),
+        ("select a from t where b and e", "!42804 argument of AND must be type boolean, not type text"),
+        ("select a from t where not (a)", "!42804 argument of NOT must be type boolean, not type integer"),
+        ("select a from t where not a and e", "!42804 argument of NOT must be type boolean, not type integer"),
+        ("select x.a from t x join t y on x.a = y.a and x.s order by 1", "!42804 argument of AND must be type boolean, not type smallint"),
+        ("select x.a from t x join t y on x.a = y.a where x.s order by 1", "!42804 argument of WHERE must be type boolean, not type smallint"),
+        ("select x.a from t x, t y where x.a = y.a and x.s order by 1", "!42804 argument of AND must be type boolean, not type smallint"),
+        ("select a from t where exists (select 1 from t y where y.a and y.a = t.a)", "!42804 argument of AND must be type boolean, not type integer"),
+        ("select count(*) from t where a", "!42804 argument of WHERE must be type boolean, not type integer"),
+        ("update t set b = 'q' where s", "!42804 argument of WHERE must be type boolean, not type smallint"),
+        ("delete from t where bb", "!42804 argument of WHERE must be type boolean, not type bigint"),
+        ("select a from t order by a", "0 / 1 / 2"),
+        ("select a from t where bb is not true", "!42804 argument of IS NOT TRUE must be type boolean, not type bigint"),
+        ("select a from t where e is not true order by 1", "0 / 2"),
+        ("select a from t where a is true", "!42804 argument of IS TRUE must be type boolean, not type integer"),
+    ])
+    .await;
+}

@@ -10257,6 +10257,8 @@ pub(crate) fn refine_syntax_sqlstate<'a>(sqlstate: &'a str, message: &str) -> &'
     } else if message.starts_with("could not identify an ") && message.ends_with(" operator for type json") {
         // `json` compared or sorted: undefined_function, as PostgreSQL.
         "42883"
+    } else if message.contains(" must be type boolean, not type ") {
+        "42804"
     } else if message.contains(" types ") && message.ends_with(" cannot be matched") {
         // `CASE types integer and text cannot be matched` — PostgreSQL's
         // datatype_mismatch.
@@ -18587,6 +18589,9 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     }
     if has("could not determine which collation to use") {
         return "42P22";
+    }
+    if has(" must be type boolean, not type ") {
+        return "42804";
     }
     if has("op ANY/ALL (array) requires array on right side") {
         return "42809";

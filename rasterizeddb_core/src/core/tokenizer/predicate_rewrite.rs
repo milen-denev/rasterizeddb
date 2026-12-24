@@ -1354,6 +1354,28 @@ impl NotParser<'_> {
     }
 }
 
+/// The type of the column `col`, where it is none a condition can be. The
+/// MySQL and SQL Server front ends have a rule of their own.
+fn not_a_truth_value(col: &str, schema: &[SchemaField]) -> Option<&'static str> {
+    let field = schema.iter().find(|f| f.name == col)?;
+    (field.db_type != crate::core::db_type::DbType::BOOL && !crate::core::statement_clock::front_end())
+        .then(|| crate::core::value_codec::pg_input_type_name(&field.db_type))
+}
+
+/// What the term at token `i` is an argument of, as PostgreSQL names it.
+fn clause_around(toks: &[Tok], i: usize) -> &'static str {
+    let after = toks[i + 1..].iter().find(|t| !matches!(t, Tok::RPar));
+    let before = toks[..i].iter().rev().find(|t| !matches!(t, Tok::LPar));
+    let beside = |word: &str| [before, after].into_iter().flatten().any(|t| t.is_keyword(word));
+    if beside("and") {
+        "AND"
+    } else if beside("or") {
+        "OR"
+    } else {
+        "WHERE"
+    }
+}
+
 /// The comparison that holds exactly where `toks` is false — not where it is
 /// NULL.
 ///
@@ -1368,7 +1390,14 @@ impl NotParser<'_> {
 ///   before that one comparison, with the NULL guards of the columns it reads
 ///   placed outside the `NOT`, where they keep a NULL row out.
 fn negate_atom(toks: &[Tok], schema: &SmallVec<[SchemaField; 20]>) -> Result<String, String> {
-    let refuse = || format!("NOT over '{}' is not supported", render_tokens(toks));
+    let refuse = || {
+        if let [Tok::Word(w)] = toks
+            && let Some(said) = resolve_column(w, schema).and_then(|c| not_a_truth_value(&c, schema))
+        {
+            return format!("argument of NOT must be type boolean, not type {said}");
+        }
+        format!("NOT over '{}' is not supported", render_tokens(toks))
+    };
     if let [Tok::Word(w)] = toks {
         if w.eq_ignore_ascii_case("true") {
             return Ok(CONSTANT_FALSE.to_string());
@@ -10317,10 +10346,11 @@ fn rewrite_where_in(clause: &str, schema: &SmallVec<[SchemaField; 20]>, scan: bo
                             f.name == col && f.db_type == crate::core::db_type::DbType::BOOL
                         });
                         if !is_bool {
+                            let said = schema.iter().find(|f| f.name == col).map_or("text", |f| crate::core::value_codec::pg_input_type_name(&f.db_type));
                             return Err(format!(
-                                "argument of IS {} must be type boolean, not the column '{}'",
+                                "argument of IS {}{} must be type boolean, not type {said}",
+                                if negated { "NOT " } else { "" },
                                 truth.to_ascii_uppercase(),
-                                col
                             ));
                         }
                         out.push(truth_test(&col, None, truth, negated, schema));
@@ -10682,6 +10712,11 @@ fn rewrite_where_in(clause: &str, schema: &SmallVec<[SchemaField; 20]>, scan: bo
                 if !followed_by_operator {
                     // `NOT flag` was emitted as a pending negation; consume it.
                     let negate = out.last().map(|s| s == "\u{1}NOT").unwrap_or(false);
+                    // Compared with 1, an integer answered for a truth value.
+                    if let Some(said) = not_a_truth_value(&col, schema) {
+                        let clause = if negate { "NOT" } else { clause_around(&toks, i) };
+                        return Err(format!("argument of {clause} must be type boolean, not type {said}"));
+                    }
                     let fragment = if negate {
                         out.pop();
                         format!("{} = 0", col)
