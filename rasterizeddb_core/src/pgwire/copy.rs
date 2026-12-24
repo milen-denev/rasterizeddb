@@ -19,6 +19,7 @@ use rclite::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 // (A COPY names its tables by their own names by now: `temp_tables::rewrite`.)
+use super::policy_paths::Unheld;
 use super::trigger_exec::wire_onward_as_caller;
 use super::view_statements::run_resolved as run_internal;
 use super::{
@@ -914,13 +915,13 @@ where
     };
     // The rows go to the table in batches of the engine's own, which no
     // policy's WITH CHECK is asked of: refused, as PostgreSQL refuses it.
-    let probe = format!("INSERT INTO {} DEFAULT VALUES", crate::core::rql::views::quote_ident(&real));
-    if !into_view
-        && let Some(refusal) =
-        Box::pin(super::policy_paths::held_refusal(database, state, &[probe], "COPY FROM not supported with row-level security")).await
-    {
-        return Ok(Err(refusal));
-    }
+    let unheld = match into_view {
+        true => None,
+        false => match Box::pin(Unheld::begin(database, state, &real, "COPY FROM not supported with row-level security")).await {
+            Ok(unheld) => unheld,
+            Err(refusal) => return Ok(Err(refusal)),
+        },
+    };
     let binary = copy.format == Format::Binary;
     // CopyInResponse: the overall format and each column's.
     let mut response = vec![u8::from(binary)];
@@ -965,7 +966,7 @@ where
     // a later batch, and PostgreSQL checks the whole COPY at its end.
     // Read to the client's end even after a failure, as the protocol asks.
     // Only in a database with a key onto itself (`may_reference_itself`).
-    let rows = Box::pin(copy_rows(database, state, stream, copy, &columns, &insert_head, &real, copied, failure));
+    let rows = Box::pin(copy_rows(database, state, stream, copy, &columns, &insert_head, &real, copied, unheld.as_ref(), failure));
     let (rows, deferred) = if database.may_reference_itself() {
         match crate::core::rql::executor::statement_foreign_keys_scope(rows).await {
             Ok((rows, deferred)) => (rows, Some(deferred)),
@@ -981,6 +982,12 @@ where
         && let Err(e) = crate::core::rql::executor::check_deferred_self_references_in_txn(database, deferred, tx).await
     {
         failure = Some((sqlstate_for(&e), e));
+    }
+    if failure.is_none()
+        && let Some(unheld) = &unheld
+        && let Err(e) = Box::pin(unheld.still(database)).await
+    {
+        failure = Some(e);
     }
     if own_block && state.transaction.is_some() {
         if let Err(e) = Box::pin(super::end_own_block(database, state, failure.is_none())).await
@@ -1106,10 +1113,7 @@ where
         return Ok(None);
     }
     // Rows the role's policies must check go by the statement path.
-    let probe = format!("INSERT INTO {} DEFAULT VALUES", crate::core::rql::views::quote_ident(&real));
-    if Box::pin(super::policy_paths::held_refusal(database, state, &[probe], "")).await.is_some() {
-        return Ok(None);
-    }
+    let Ok(unheld) = Box::pin(Unheld::begin(database, state, &real, "")).await else { return Ok(None) };
     let query = stmt[spans[at].start..].trim_end().trim_end_matches(';');
     let Ok(mut columns) = target_columns(database, &real, &named) else { return Ok(None) };
     let Ok(Some((given, _))) = Box::pin(super::describe_query(database, query)).await else { return Ok(None) };
@@ -1143,7 +1147,13 @@ where
         result = Err((sqlstate_for(&e), e));
     }
     if result.is_ok() {
-        result = Box::pin(select_into(database, state, query, &copy, &columns, &head, &real)).await?;
+        result = Box::pin(select_into(database, state, query, &copy, &columns, &head, &real, unheld.as_ref())).await?;
+    }
+    if result.is_ok()
+        && let Some(unheld) = &unheld
+        && let Err(e) = Box::pin(unheld.still(database)).await
+    {
+        result = Err(e);
     }
     if own_block && state.transaction.is_some() {
         if let Err(e) = Box::pin(super::end_own_block(database, state, result.is_ok())).await
@@ -1166,6 +1176,7 @@ where
 
 /// The rows of `query` written into `table`, in the session's transaction.
 #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+#[allow(clippy::too_many_arguments)]
 async fn select_into(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -1174,6 +1185,7 @@ async fn select_into(
     columns: &[(String, i64)],
     head: &str,
     table: &str,
+    unheld: Option<&Unheld>,
 ) -> io::Result<Result<u64, Refusal>> {
     // The rows as the wire has them, every value as text. All are read before
     // the first is written: the query may read this table.
@@ -1192,6 +1204,7 @@ async fn select_into(
         ended: false,
         noting: None,
         copied: None,
+        unheld,
     };
     let mut lane: Option<bulk::Lane> = None;
     let mut asked = false;
@@ -1250,6 +1263,7 @@ async fn select_into(
 /// The rows of a `COPY … FROM STDIN`, read off the client to its CopyDone
 /// or CopyFail and inserted in batches: how many were written, and why the
 /// copy failed when it did.
+#[allow(clippy::too_many_arguments)]
 async fn copy_rows<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -1259,6 +1273,7 @@ async fn copy_rows<S>(
     insert_head: &str,
     #[cfg_attr(not(feature = "columnar"), allow(unused_variables))] table: &str,
     copied: Option<super::trigger_exec::Copied>,
+    unheld: Option<&Unheld>,
     mut failure: Option<Refusal>,
 ) -> io::Result<(u64, Option<Refusal>)>
 where
@@ -1276,6 +1291,7 @@ where
         ended: false,
         noting: None,
         copied,
+        unheld,
     };
     // The lane of a large load into a columnar table, asked for once, when
     // the first rows are in.
@@ -1417,6 +1433,11 @@ async fn lane_blocks(
         let refusal = crate::core::tenant_quota::refusal(database);
         return Ok(Err(("53100", refusal.trim_start_matches("53100: ").to_string())));
     }
+    if let Some(unheld) = writer.unheld
+        && let Err(e) = Box::pin(unheld.still(database)).await
+    {
+        return Ok(Err(e));
+    }
     let (loaded, ended) = Box::pin(lane.load(database, state, buf, &ends, done)).await?;
     for block in loaded {
         match block {
@@ -1477,6 +1498,8 @@ struct Writer<'a> {
     noting: Option<String>,
     /// Where the rows of a table with triggers for them wait for the last.
     copied: Option<super::trigger_exec::Copied>,
+    /// Asked as the rows are written, whose client may be slow.
+    unheld: Option<&'a Unheld>,
 }
 
 impl Writer<'_> {
@@ -1556,6 +1579,11 @@ impl Writer<'_> {
                 crate::core::rql::executor::note_fill(database, tx, &sql, table);
             }
             return Ok(Ok(()));
+        }
+        if let Some(unheld) = self.unheld
+            && let Err(e) = Box::pin(unheld.still(database)).await
+        {
+            return Ok(Err(e));
         }
         if let Some(copied) = &mut self.copied {
             let sql = format!("{}{}", self.head, self.pending.join(", "));
@@ -1853,6 +1881,8 @@ where
         Ok(own) => own,
         Err(failure) => return Ok(Err(refusal(failure))),
     };
+    // (A role a policy holds already is refused by `copy_in`.)
+    let unheld = Box::pin(Unheld::begin(database, state, table, "COPY FROM not supported with row-level security")).await;
     let mut file = match crdb::copy_in(database, state, table, &copy.columns, options).await? {
         Ok(file) => file,
         Err(failure) => {
@@ -1894,7 +1924,17 @@ where
         let _ = crdb::copy_end(database, state, own, false).await?;
         return Ok(Err(failure));
     }
-    let done = crdb::copy_done(database, state, file).await?.map_err(refusal);
+    let mut done = crdb::copy_done(database, state, file).await?.map_err(refusal);
+    if done.is_ok() {
+        let still = match unheld {
+            Ok(Some(unheld)) => Box::pin(unheld.still(database)).await,
+            Ok(None) => Ok(()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = still {
+            done = Err(e);
+        }
+    }
     match crdb::copy_end(database, state, own, done.is_ok()).await? {
         Err(failure) if done.is_ok() => Ok(Err(refusal(failure))),
         _ => Ok(done),
