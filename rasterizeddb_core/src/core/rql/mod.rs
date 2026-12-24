@@ -99,6 +99,7 @@ pub(crate) mod subscript_assignments;
 pub mod literal_spellings;
 pub mod more_syntax;
 pub mod named_arguments;
+pub(crate) mod named_types;
 pub mod pg_functions;
 pub mod table_functions;
 pub(crate) mod long_series;

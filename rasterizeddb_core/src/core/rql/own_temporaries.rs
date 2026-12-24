@@ -38,6 +38,11 @@ pub(crate) fn holds(name: &str) -> bool {
     OWN.try_with(|own| own.iter().any(|(n, _)| n == name)).unwrap_or(false)
 }
 
+/// The real name of the one the session calls `name`.
+pub(crate) fn real_name(name: &str) -> Option<String> {
+    OWN.try_with(|own| own.iter().find(|(n, _)| n == name).map(|(_, real)| real.clone())).ok().flatten()
+}
+
 /// `text` with the real name `real` as the session wrote it: the names the
 /// table's indexes and constraints were given after it, and what they say.
 pub(crate) fn as_written(text: &str, name: &str, real: &str) -> String {

@@ -394,13 +394,35 @@ fn rewrite_as(
 /// statement of a function's body (`WHERE oid = r.c` over its record).
 fn put_out(sql: &str, start: usize, end: usize) -> bool {
     if crate::core::sql_scan::whole_select_item(sql, start, end) {
-        return true;
+        return !in_a_compared_query(sql, start);
     }
     let Some(named_end) = past_a_name(sql, end) else { return false };
     if crate::pgwire::runs_for_another() || !crate::core::sql_scan::whole_select_item(sql, start, named_end) || !starts_its_query(sql, start) {
         return false;
     }
     !["UNION", "INTERSECT", "EXCEPT"].iter().any(|word| crate::core::rql::join::find_keyword(sql, word, named_end).is_some())
+}
+
+/// Whether `at` is in a subquery something is compared with, as the oid it
+/// is: `oid = (SELECT 't'::regclass FROM …)`, `oid IN (SELECT …)`.
+fn in_a_compared_query(sql: &str, at: usize) -> bool {
+    let bytes = sql.as_bytes();
+    let mut open: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < at {
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => open.push(i),
+            b')' => drop(open.pop()),
+            _ => {}
+        }
+        i += 1;
+    }
+    let Some(before) = open.last().map(|open| sql[..*open].trim_end()) else { return false };
+    before.ends_with(['=', '<', '>']) || ["IN", "ANY", "SOME", "ALL"].iter().any(|word| strip_word(before, word).is_some())
 }
 
 /// Where the ` AS name` that follows `at` ends.
@@ -2211,6 +2233,8 @@ mod tests {
         assert_eq!(r("SELECT '{23}'::bigint[]::regtype[]").as_deref(), Some("SELECT ARRAY['integer'] AS regtype"));
         assert_eq!(r("SELECT ARRAY['items'::regclass, 'items'::regclass, 'items'::regclass], 1").as_deref(), Some("SELECT ARRAY['items', 'items', 'items'], 1"));
         assert_eq!(r("SELECT CAST('{}' AS regclass[])").as_deref(), Some("SELECT ARRAY[]::text[] AS regclass"));
+        let read = format!("SELECT 1 FROM c WHERE oid IN (SELECT {items} AS regclass FROM t)");
+        assert_eq!(r("SELECT 1 FROM c WHERE oid IN (SELECT 'items'::regclass FROM t)").as_deref(), Some(read.as_str()));
         // Under a name, as `item_names` writes one; a subquery's is an oid.
         assert_eq!(r("SELECT '{items}'::regclass[] AS \"regclass\", 'items'::regclass AS c").as_deref(), Some("SELECT ARRAY['items'] AS \"regclass\", 'items' AS c"));
         let read = format!("SELECT 1 FROM (SELECT {items} AS c) s WHERE c = {items}");

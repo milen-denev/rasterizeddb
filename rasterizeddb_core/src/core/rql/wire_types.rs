@@ -400,6 +400,24 @@ pub(crate) fn shown(ty: usize) -> Option<String> {
     Some(if ty & ARRAY != 0 { format!("{name}[]") } else { name })
 }
 
+/// The name of `ty` where the engine keeps its values as another type's, and
+/// so does not know it of them.
+pub(crate) fn own_name(ty: usize) -> Option<String> {
+    let kept_as_another = matches!(oid(ty & !ARRAY), CHAR | NAME | OID | XID | CID | XID8 | BPCHAR | VARCHAR) || shows_a_name(oid(ty & !ARRAY));
+    (ty != UNKNOWN && kept_as_another).then(|| shown(ty)).flatten()
+}
+
+/// The function that gives the name a value of `ty` is shown as, for the
+/// types whose worked out values are the oid here.
+pub(crate) fn shown_by(ty: usize) -> Option<&'static str> {
+    match oid(ty) {
+        _ if ty == UNKNOWN || ty & ARRAY != 0 => None,
+        REGCLASS => Some("__regclass_name"),
+        REGTYPE => Some("__regtype_name"),
+        _ => None,
+    }
+}
+
 /// PostgreSQL's words for `a op b` of types that have no such operator.
 pub(crate) fn not_of_type(a: usize, op: &str, b: usize) -> Option<String> {
     Some(format!("operator does not exist: {} {op} {}", shown(a)?, shown(b)?))
@@ -793,6 +811,23 @@ fn of_views(database: &Database, views: &[ViewDef]) -> HashMap<String, Columns> 
         left = waiting;
     }
     out
+}
+
+/// [`relation`], for what is read before a session's temporary tables have
+/// their real names. A view is not one, and a domain's column has no type
+/// here: the domain is.
+pub(crate) fn table(database: &Database, name: &str) -> Option<Columns> {
+    let real = super::own_temporaries::real_name(name);
+    let name = real.as_deref().unwrap_or(name);
+    let mut columns = relation(database, name)?;
+    if let Some(view) = database.schema_view(name) {
+        for (column, ty) in &mut columns {
+            if ty.is_some() && super::type_changes::domain_of(view.schema(), column).is_some() {
+                *ty = None;
+            }
+        }
+    }
+    Some(columns)
 }
 
 /// The columns of the table or the catalogue relation `name`, which has its

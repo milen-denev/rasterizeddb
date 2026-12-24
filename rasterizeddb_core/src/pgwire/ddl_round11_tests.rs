@@ -335,3 +335,42 @@ async fn a_temporary_table_is_in_the_catalogues() {
     ])
     .await;
 }
+
+/// A type the engine keeps as a text or a number is known to `pg_typeof` through
+/// a derived table, and a `regclass` that is worked out shows its name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn types_of_the_catalogues_through_a_query() {
+    in_order(&[""], &[
+        ("create table rt(id int, nm name, v text)", ""),
+        ("create table ru(id int)", ""),
+        ("insert into rt values (1,'b','x'),(2,'a','y')", ""),
+        ("with x as (select nm from rt) select pg_typeof(nm) from x limit 1", "name"),
+        ("select pg_typeof(n) from (select 'a'::name as n) q", "name"),
+        ("select pg_typeof(n) from (select v::name as n from rt) q limit 1", "name"),
+        ("select pg_typeof(v::name), pg_typeof(nm), pg_typeof(id) from rt limit 1", "name|name|integer"),
+        ("select pg_typeof(n) from (select 5::oid as n) q", "oid"),
+        ("select pg_typeof(n) from (select 'a'::varchar as n) q", "character varying"),
+        ("select pg_typeof(n) from (select 'a'::\"char\" as n) q", "\"char\""),
+        ("select pg_typeof(n) from (select 'rt'::regclass as n) q", "regclass"),
+        ("select pg_typeof('rt'::regclass)", "regclass"),
+        ("select 'rt'::regclass union select 'rt'::regclass", "rt"),
+        ("select distinct 'rt'::regclass", "rt"),
+        ("select distinct 'rt'::regclass, 1 from rt", "rt|1"),
+        ("select c from (select 'rt'::regclass as c) q", "rt"),
+        ("select * from (select 'rt'::regclass as c, 1 as k) q", "rt|1"),
+        ("with q as (select 'rt'::regclass as n) select n, n as m from q", "rt|rt"),
+        ("select case when true then 'rt'::regclass else 'ru'::regclass end", "rt"),
+        ("select case when id = 1 then 'rt'::regclass else 'ru'::regclass end from rt order by id", "rt / ru"),
+        ("select ('rt'::regclass)", "rt"),
+        ("select (select 'rt'::regclass)", "rt"),
+        ("select distinct 'int4'::regtype", "integer"),
+        ("select case when true then 'int4'::regtype end", "integer"),
+        ("select c from (select oid::regclass as c from pg_class where relname = 'rt') q", "rt"),
+        ("select count(*) from (select 'rt'::regclass as c) q join pg_class p on p.oid = q.c", "1"),
+        ("select count(*) from pg_class where oid = (select 'rt'::regclass from ru union all select 'rt'::regclass)", "1"),
+        ("select count(*) from pg_class where oid in (select 'rt'::regclass from rt)", "1"),
+        ("select count(*) from pg_class where oid = (select 'rt'::regclass from rt limit 1)", "1"),
+        ("select 'pg_type'::regclass::oid = c from (select 'pg_type'::regclass as c) q", "t"),
+    ])
+    .await;
+}

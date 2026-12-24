@@ -8360,6 +8360,9 @@ async fn describe_query_text(
             catalog = text;
         }
     }
+    if let Some(text) = crate::core::rql::named_types::rewrite(database, &catalog) {
+        catalog = text;
+    }
     // `'t'::regclass` and the like, as `rewrite_statement_text` reads them.
     if let Ok(Some(text)) = crate::core::rql::reg_casts::rewrite(
         &catalog,
@@ -13913,6 +13916,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     };
     let tree = crate::core::rql::reg_casts::partition_tree(&stmt, &relation_exists)?;
     take(&mut stmt, tree);
+    // What the casts say of a column's type, while they do
+    // (`rql::named_types`).
+    let named = crate::core::rql::named_types::rewrite(database, &stmt);
+    take(&mut stmt, named);
     // `'t'::regclass`, `'int4'::regtype` and `to_regclass('t')` as the name
     // or oid they stand for (`rql::reg_casts`).
     // (One of the session's temporary tables is looked up when it runs.)
