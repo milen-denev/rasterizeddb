@@ -18,7 +18,7 @@
 // exactly, so a one-line change to any statement path stopped the crate
 // compiling (E0275, "overflow evaluating the requirement … Send"). A
 // compile-time limit only; nothing at run time depends on it.
-#![recursion_limit = "256"]
+#![recursion_limit = "512"]
 
 use cacheguard::CacheGuard;
 use std::sync::OnceLock;
