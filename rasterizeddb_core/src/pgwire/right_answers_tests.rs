@@ -92,6 +92,7 @@ async fn a_case_insensitive_column_compares_without_case_everywhere() {
             (r#"SELECT id FROM ci WHERE a = 'q' COLLATE "C" OR b = 'x' ORDER BY id"#, "1;2"),
             (r#"SELECT id FROM ci WHERE a IN ('q' COLLATE "C", 'w') ORDER BY id"#, "2"),
             (r#"SELECT id FROM ci WHERE lower(a) = 'q' COLLATE "C" ORDER BY id"#, "1;2"),
+            (r#"SELECT id FROM ci WHERE a = chr(113) COLLATE "C" ORDER BY id"#, "2"),
             (r#"SELECT id FROM ci ORDER BY a COLLATE "C" NULLS FIRST"#, "4;1;2;3"),
             (
                 r#"SELECT a COLLATE "C", count(*) FROM ci GROUP BY a COLLATE "C" ORDER BY 2, 1 NULLS LAST"#,
@@ -718,6 +719,8 @@ async fn a_name_is_the_column_it_spells() {
             (r#"SELECT "A", "B" FROM (SELECT a AS "A", "B" FROM lo) s WHERE "A" = 5"#, "5|6"),
             (r#"SELECT a "A" FROM lo UNION SELECT id FROM ct ORDER BY "A""#, "2;5"),
             (r#"SELECT "A".a FROM lo "A" WHERE "A"."B" = 6"#, "5"),
+            (r#"WITH s AS (SELECT "A" FROM lo) SELECT * FROM s"#, "42703 column \"A\" does not exist"),
+            ("SELECT w % 3 AS w, w % 3 + 1 FROM ct GROUP BY w % 3", "2|3"),
             // A key's name in the answer is not the column it hides.
             (
                 "SELECT w % 2 AS w, w * 10 FROM ct GROUP BY w % 2",
