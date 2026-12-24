@@ -402,6 +402,15 @@ async fn through_views(
     // engine's own.
     let asks = state.role_rights() && !state.system_catalog && !state.system_statement;
     let several = relation_references(stmt).iter().filter(|r| r.is_written()).count() > 1;
+    // Its definitions and the statement after them, each to be run as a
+    // statement of its own (`view_parts`), unless this is one of them.
+    let taken_apart = || {
+        let parts = match trigger_exec::is_a_part() {
+            true => None,
+            false => trigger_exec::written_with(crate::core::sql_scan::after_leading_comments(stmt).trim_start()),
+        };
+        parts.map(|parts| Rewritten { text: stmt.to_string(), through: None, instead: None, parts: Some(parts) })
+    };
     let mut text = stmt.to_string();
     let mut writes: Vec<Writing> = Vec::new();
     let (mut inside, mut depth) = (false, 0);
@@ -512,11 +521,8 @@ async fn through_views(
     }
     if let Some((_, view)) = &instead {
         if several || inside {
-            // (Not a write in a WITH of such a WITH's part: `view_parts`.)
-            if !trigger_exec::is_a_part()
-                && let Some(parts) = trigger_exec::written_with(crate::core::sql_scan::after_leading_comments(stmt).trim_start())
-            {
-                return Ok(Some(Rewritten { text: stmt.to_string(), through: None, instead: None, parts: Some(parts) }));
+            if let Some(parts) = taken_apart() {
+                return Ok(Some(parts));
             }
             let message = format!(
                 "a write of view \"{view}\", which its INSTEAD OF triggers do, is supported as the statement itself, not in a WITH or beside another write"
@@ -589,13 +595,23 @@ async fn through_views(
         }
         through.parts.push(held);
     }
+    // The partitions of a table are written by statements of their own, which
+    // one text of the whole does not hold to its conditions.
+    let parent = match several || inside {
+        true => relation_references(&text).into_iter().find(|r| r.is_written() && database.declared_partitions.contains(&r.name)),
+        false => None,
+    };
+    if let Some(parent) = &parent
+        && instead.is_none()
+        && (!through.parts.is_empty() || asks && !session.superuser && policies::governed(database, &rows, &parent.name, tx).await)
+        && let Some(parts) = taken_apart()
+    {
+        return Ok(Some(parts));
+    }
     if through.parts.is_empty() {
         return Ok(Some(Rewritten { text, through: None, instead, parts: None }));
     }
-    // The partitions of a table are written by statements of their own.
-    if (several || inside)
-        && let Some(parent) = relation_references(&text).into_iter().find(|r| r.is_written() && database.declared_partitions.contains(&r.name))
-    {
+    if let Some(parent) = parent {
         let message = format!(
             "a write through a view with a check option, an ON CONFLICT DO UPDATE through a view with a condition, or a write to a table with \
              row-level security, is not supported in a WITH or beside another write that writes a partitioned table (\"{}\")",
@@ -747,31 +763,110 @@ pub(super) async fn table_under(
 /// The error for a row that a `MERGE` was to write through the view `name` and
 /// that was not there to be written: a policy of the table does not let it,
 /// or another session has changed it since.
-pub(super) async fn unwritten(database: &Arc<Database>, state: &SessionState, name: &str) -> Refusal {
+///
+/// `rows` are those that were to be written, by the view's columns, each with
+/// the command: the policy that refuses the first of them is named.
+pub(super) async fn unwritten(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    name: &str,
+    rows: &[(&trigger_exec::Values, &'static str)],
+) -> Refusal {
     match held_under(database, state, name).await {
-        Ok(Some(under)) => ("42501", format!("target row violates row-level security policy (USING expression) for table \"{under}\"")),
+        Ok(Some(under)) => {
+            let mut policy = None;
+            for (row, command) in rows {
+                if let Some(refused) = Box::pin(refusing(database, state, &under, row, command)).await {
+                    policy = refused;
+                    break;
+                }
+            }
+            let policy = trigger_exec::policy_named(policy);
+            ("42501", format!("target row violates row-level security policy{policy} (USING expression) for table \"{}\"", under.table))
+        }
         Ok(None) => ("40001", "could not serialize access due to concurrent update".to_string()),
         Err(refusal) => refusal,
     }
 }
 
+/// The policy of `under` for `command` that refuses its row shown as `row`, if
+/// a refusal names it; `None` when none does or when that cannot be told: more
+/// than one row is shown so, or a partition holds it.
+async fn refusing(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    under: &Under,
+    row: &trigger_exec::Values,
+    command: &str,
+) -> Option<Option<String>> {
+    let table = &under.table;
+    let condition = {
+        let session: &SessionState = state;
+        let actor = policies::Actor { role: &under.who.role, superuser: under.who.superuser };
+        let read = format!("SELECT 1 FROM {}", quote_ident(table));
+        let context = Box::pin(policies::context(database, &read, &actor, session.current_tx())).await.ok()??;
+        let substitute = |pred: &str| with_session_values(database, session, context.rights(), pred);
+        policies::row_condition(&context, table, &actor, &substitute, command).ok()??
+    };
+    if condition.steps.is_empty() || database.declared_partitions.contains(table) {
+        return None;
+    }
+    let (stored, fields) = {
+        let view = database.schema_view(table)?;
+        (view.schema().fields.iter().cloned().collect::<Vec<_>>(), trigger_exec::visible_fields(view.schema()))
+    };
+    let shown: trigger_exec::Values =
+        under.shown.iter().filter_map(|(of_view, column)| Some((column.clone(), row.iter().find(|(c, _)| c == of_view)?.1.clone()))).collect();
+    let matched = trigger_exec::row_match(&stored, &fields, &shown, "");
+    if matched.is_empty() {
+        return None;
+    }
+    let columns: Vec<String> = fields.iter().map(|f| quote_ident(&f.name)).collect();
+    let text = format!("SELECT {} FROM {} WHERE {matched} LIMIT 2", columns.join(", "), quote_ident(table));
+    // The engine's own read: what it finds is told to the policies alone.
+    let was = std::mem::replace(&mut state.partition_internal, true);
+    let found = Box::pin(trigger_exec::query_resolved(database, state, &text)).await;
+    state.partition_internal = was;
+    let mut found = found.ok()?.ok()?.rows;
+    let whole = found.pop().filter(|_| found.is_empty())?;
+    let whole: trigger_exec::Values = fields.iter().map(|f| f.name.clone()).zip(whole).collect();
+    Box::pin(policy_paths::row_meets(database, state, table, &fields, &whole, &condition)).await.ok()?.ok()?
+}
+
+/// A table under a view, for a write that came through it.
+struct Under {
+    table: String,
+    /// Whose policies hold the rows.
+    who: Who,
+    /// The view's columns that are the table's, with what they are there.
+    shown: Vec<(String, String)>,
+}
+
 /// The table under the view `name` where its policies hold who writes through
 /// the view.
-async fn held_under(database: &Arc<Database>, state: &SessionState, name: &str) -> Result<Option<String>, Refusal> {
+async fn held_under(database: &Arc<Database>, state: &SessionState, name: &str) -> Result<Option<Under>, Refusal> {
     let tx = state.current_tx();
     let session = Who { role: state.principal.name.clone(), superuser: !policy_paths::held_role(state) };
     let (mut under, mut who) = (name.to_string(), session.clone());
+    let mut shown: Option<Vec<(String, String)>> = None;
     for _ in 0..DEEPEST {
         let Some(view) = views::lookup(database, &under, tx).await.map_err(|e| ("XX000", e))? else { break };
         who = reads_as(database, &view, &session, tx).await?;
         match target(database, &view, None, tx).await? {
-            Ok((target, _)) => under = target.relation,
+            Ok((target, _)) => {
+                let of = |name: &str| target.outputs.iter().find(|o| o.name == name).and_then(|o| o.column()).map(str::to_string);
+                shown = Some(match shown {
+                    None => target.outputs.iter().filter_map(|o| Some((o.name.clone(), o.column()?.to_string()))).collect(),
+                    Some(above) => above.into_iter().filter_map(|(first, name)| Some((first, of(&name)?))).collect(),
+                });
+                under = target.relation;
+            }
             Err(why) => return Err(view_targets::not_updatable(Verb::Update, &view.name, why, true)),
         }
     }
     let actor = policies::Actor { role: &who.role, superuser: who.superuser };
     let held = policies::context(database, &format!("SELECT 1 FROM {}", quote_ident(&under)), &actor, tx).await?.is_some();
-    Ok(held.then_some(under))
+    Ok(held.then(|| Under { table: under, who, shown: shown.unwrap_or_default() }))
 }
 
 /// The checks of `through` beside those of the policies, `checks`, for the
@@ -877,6 +972,12 @@ pub(super) async fn default_refusal(
         && let Some((from, to)) = crate::core::rql::executor::set_expression::mistyped(database, table, own, value)
     {
         return refuse("42804", &format!("column \"{column}\" is of type {to} but default expression is of type {from}"));
+    }
+    if let Some((table, own)) = &own
+        && let Some(base) = database.schema_view(table)
+        && let Some(message) = crate::core::rql::user_types::refused_default(base.schema(), own, value)
+    {
+        return refuse("22P02", &message);
     }
     // A constant alone is read as the column's type now, as PostgreSQL reads
     // it, and not by the first INSERT that takes it.

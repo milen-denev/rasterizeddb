@@ -52,7 +52,7 @@ mod reg_variables;
 mod set_calls;
 #[path = "view_instead.rs"]
 pub(super) mod view_instead;
-pub(super) use set_calls::run_by_row;
+pub(super) use set_calls::{OfViews, run_by_row};
 pub(super) use trigger_records::unknown_type;
 
 pub(super) type Values = Vec<(String, Option<String>)>;
@@ -2875,11 +2875,13 @@ pub(super) enum Firing {
 pub(super) async fn firing(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<Firing> {
     let triggered = database.has_table(triggers::TRIGGER_TABLE) || crate::core::rql::asked::any_declared();
     let stmt = crate::core::sql_scan::after_leading_comments(stmt).trim_start();
-    if !triggered && !crate::core::rql::cte::has_with_clause(stmt) || !may_write(stmt) {
+    // (A part of a `WITH` is written a row at a time whatever has triggers: by
+    // the statement as it stands it read what the parts before it wrote.)
+    if !triggered && !crate::core::rql::cte::has_with_clause(stmt) && !trigger_whole::is_a_part() || !may_write(stmt) {
         return None;
     }
     let writes_inside = crate::core::rql::cte::has_with_clause(stmt) && trigger_whole::writes_inside(stmt);
-    if !triggered && !writes_inside {
+    if !triggered && !writes_inside && !trigger_whole::is_a_part() {
         return None;
     }
     if let Some((defs, rest)) = trigger_whole::written_with(stmt) {
@@ -5318,7 +5320,7 @@ fn compared(f: &crate::core::row::schema::SchemaField, value: &Option<String>) -
 /// `-0`): taken for this row, they were a second one. A column of a collation
 /// that takes other spellings for equal is compared by its bytes. `stored`
 /// are the table's fields, those that say its collations among them.
-fn row_match(
+pub(super) fn row_match(
     stored: &[crate::core::row::schema::SchemaField],
     fields: &[crate::core::row::schema::SchemaField],
     old: &Values,

@@ -1426,7 +1426,7 @@ impl Run<'_> {
         // (A view's trigger is given the row whatever became of it since.)
         if !keyed && self.into != MergeInto::Triggers && let (false, Some(_)) = (matches!(chosen.clause.action, Action::Insert { .. }), &chosen.target) && stored.len() != chosen.copies {
             if stored.len() + super::trigger_exec::rows_left_out().saturating_sub(left_before) != chosen.copies {
-                return Ok(Err(self.unwritten(state).await));
+                return Ok(Err(self.unwritten(state, std::slice::from_ref(chosen)).await));
             }
         }
         for row in stored {
@@ -1446,12 +1446,20 @@ impl Run<'_> {
     }
 
     /// The error for rows that were neither written nor left as they were by a
-    /// trigger's function that gives NULL.
-    async fn unwritten(&self, state: &SessionState) -> Failure {
+    /// trigger's function that gives NULL: some of `chosen`.
+    async fn unwritten(&self, state: &mut SessionState, chosen: &[Chosen<'_>]) -> Failure {
         if self.into != MergeInto::View {
             return changed_since();
         }
-        let (code, message) = Box::pin(view_writes::unwritten(self.database, state, &self.merge.target)).await;
+        let rows: Vec<(&Values, &'static str)> = chosen
+            .iter()
+            .filter_map(|c| match c.clause.action {
+                Action::Update(_) => Some((c.target.as_ref()?, "UPDATE")),
+                Action::Delete => Some((c.target.as_ref()?, "DELETE")),
+                _ => None,
+            })
+            .collect();
+        let (code, message) = Box::pin(view_writes::unwritten(self.database, state, &self.merge.target, &rows)).await;
         (code.into(), message)
     }
 
@@ -1578,7 +1586,7 @@ impl Run<'_> {
         if stored.len() != asked {
             let left = super::trigger_exec::rows_left_out().saturating_sub(left_before);
             if stored.len() + left != asked {
-                return Ok(Err(self.unwritten(state).await));
+                return Ok(Err(self.unwritten(state, rest).await));
             }
         }
         // Which row became which, by the values each was given.

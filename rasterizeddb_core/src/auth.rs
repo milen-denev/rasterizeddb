@@ -913,6 +913,35 @@ pub async fn all_roles(database: &rclite::Arc<crate::core::database::Database>) 
         .collect()
 }
 
+/// The name of every role transaction `tx` sees, and whether it is a
+/// superuser; `None` when the catalogue could not be read.
+pub(crate) fn roles_in(
+    database: &rclite::Arc<crate::core::database::Database>,
+    tx: Option<crate::core::mvcc::TxId>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<std::collections::HashMap<String, bool>>> + Send>> {
+    use crate::core::rql::{executor, lexer_s1::recognize_query_purpose};
+    let database = database.clone();
+    Box::pin(async move {
+        if !database.has_table(ROLE_TABLE) {
+            return None;
+        }
+        let purpose = recognize_query_purpose(&format!("SELECT name, is_superuser FROM {ROLE_TABLE}"))?;
+        let response = match tx {
+            Some(tx) => executor::execute_in_txn(purpose, database, tx).await,
+            None => executor::execute_as(crate::core::mvcc::owner::OwnerKind::Auth, purpose, database).await,
+        };
+        if response.first() != Some(&2) {
+            return None;
+        }
+        let rows = crate::core::row::row::vec_into_rows(&response[1..]).ok()?;
+        let roles = rows.iter().filter_map(|row| {
+            let name = std::str::from_utf8(row.columns.first()?.data.into_slice()).ok()?.to_string();
+            Some((name, row.columns.get(1).is_some_and(|c| c.data.into_slice().first().copied().unwrap_or(0) != 0)))
+        });
+        Some(roles.collect())
+    })
+}
+
 /// What every login with an md5 verifier is told and logged (RD3): md5 is
 /// still accepted where it is configured, but a stolen verifier logs in as
 /// the role (it is the password's equivalent), and SCRAM is the default for

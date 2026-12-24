@@ -939,6 +939,8 @@ pub struct Context {
     /// too: `MERGE` locks the rows it matches and asks those itself.
     pub locks_read: bool,
     rows: std::sync::Arc<Vec<AclRow>>,
+    /// What the privilege functions the policies call are answered from.
+    rights: crate::pgwire::Rights,
     /// Every role something is read as: the statement's first, then the
     /// owners of the views it reads (`view_marks`).
     seats: Vec<Seat>,
@@ -949,6 +951,8 @@ pub struct Context {
     holds: bool,
     /// The marks of the views the policies read, good while this is there.
     marks: crate::core::rql::view_marks::Marks,
+    /// The relations the policies that may apply name.
+    pub(crate) policies_read: Vec<String>,
     /// Each partition, by its lowercase name, to its parent (see
     /// [`governing`]).
     parents: std::collections::HashMap<String, String>,
@@ -1040,8 +1044,8 @@ fn marks_in(
 
 impl Context {
     /// The privileges as they were when the policies were read.
-    pub(crate) fn acl(&self) -> &[AclRow] {
-        &self.rows
+    pub(crate) fn rights(&self) -> &crate::pgwire::Rights {
+        &self.rights
     }
 
     fn seat(&self, who: &Who, user: Option<&Who>) -> Option<usize> {
@@ -1336,11 +1340,13 @@ pub(crate) async fn written_context(
     let parents = parents_of(database, tx, references.iter().map(|r| r.name.as_str())).await.map_err(|e| ("XX000", e))?;
     let mut ctx = Context {
         locks_read: false,
+        rights: crate::pgwire::Rights { acl: rows.clone(), roles: None },
         rows,
         seats: Vec::new(),
         writes_as: Vec::new(),
         holds: false,
         marks: crate::core::rql::view_marks::Marks::new(database),
+        policies_read: Vec::new(),
         parents,
         database: database.clone(),
     };
@@ -1359,6 +1365,7 @@ pub(crate) async fn written_context(
     ctx.seats.iter_mut().for_each(|seat| seat.policies = policies.clone());
     // Each policy that may apply, and those of what it reads in turn.
     let mut at = 0;
+    let mut roles_read = false;
     while at < tables.len() {
         let (seat, table) = tables[at].clone();
         at += 1;
@@ -1374,6 +1381,10 @@ pub(crate) async fn written_context(
                 match Box::pin(resolved(database, &who, &reader, tx, &table, &expr, &ctx.marks)).await {
                     Ok(expr) => {
                         ctx.note_reads(seat, &expr, &policies, &mut tables);
+                        ctx.policies_read.extend(crate::core::rql::lock_set::relation_references(&expr).into_iter().map(|r| r.name));
+                        if !roles_read && let Some(roles) = crate::pgwire::roles_asked_of(database, tx, &expr, &ctx.rows).await {
+                            (ctx.rights.roles, roles_read) = (Some(roles), true);
+                        }
                         if check {
                             ctx.seats[seat].policies[n].check = Some(expr);
                         } else {

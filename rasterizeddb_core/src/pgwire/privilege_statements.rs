@@ -2134,9 +2134,22 @@ fn view_owner_refusal<'a>(
         }
         let spaced = crate::core::sql_scan::spaced_identifiers(&view.definition);
         let definition = spaced.as_deref().unwrap_or(&view.definition);
+        // Whose rows the view's own clause locks: UPDATE besides, on one
+        // column at least, as for a statement that locks them.
+        let locked = match privilege == "SELECT" && locking_read(definition) {
+            true => crate::core::rql::lock_set::locked_starts(definition),
+            false => Vec::new(),
+        };
         for r in crate::core::rql::lock_set::relation_references(definition) {
             if r.name.starts_with("__") || !relation_exists(database, &r.name, tx).await {
                 continue;
+            }
+            if !superuser
+                && locked.contains(&r.span.start)
+                && !privileges::allows(rows, owner, &r.name, "UPDATE")
+                && privileges::granted_columns(rows, owner, &r.name, "UPDATE").is_empty()
+            {
+                return Some(denied(database, &r.name, tx).await);
             }
             if !superuser
                 && !privileges::allows(rows, owner, &r.name, privilege)

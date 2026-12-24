@@ -233,6 +233,8 @@ mod r11_rights_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod r12_fnread_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
+mod r13_rights_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
 mod view_write_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod held_rows_tests;
@@ -2074,6 +2076,8 @@ fn catalogue_guard(state: &SessionState, stmt: &str) -> Option<(&'static str, St
     }
     crate::core::rql::privileges::catalog_refusal(stmt)
 }
+
+pub(crate) use session_values::Rights;
 
 /// [`session_values::with_user`], for `rql::read_as`.
 pub(crate) fn with_user(sql: &str, user: &str) -> Option<String> {
@@ -6390,11 +6394,8 @@ async fn describe_in_session(
 ) -> io::Result<Option<(Vec<(String, DbType)>, bool)>> {
     // The session's values as it runs them (`session_values`); one that
     // fails is left for `Execute` to report.
-    let acl = match asks_for_rights(state, query) {
-        true => crate::core::rql::privileges::load_shared(database, state.current_tx()).await.ok(),
-        false => None,
-    };
-    let with_session = session_rewrite(state, query, acl.as_deref().map(Vec::as_slice), database).ok().flatten();
+    let rights = rights_asked(database, state, query).await;
+    let with_session = session_rewrite(state, query, rights.as_ref(), database).ok().flatten();
     let query = with_session.as_deref().unwrap_or(query);
     // `EXECUTE p(…)` is described as the statement it runs.
     let bound = match sql_prepare::parse(query) {
@@ -6656,7 +6657,7 @@ async fn held_to_policies(
         };
         let applied = {
             let session: &SessionState = state;
-            let substitute = |pred: &str| -> String { with_session_values(database, session, context.acl(), pred) };
+            let substitute = |pred: &str| -> String { with_session_values(database, session, context.rights(), pred) };
             policies::rewrite_locked(&context, stmt, &actor, &substitute, locked)
         };
         let applied = match applied {
@@ -6707,15 +6708,15 @@ async fn held_to_policies(
 }
 
 /// `pred`, a policy's expression, with the session's values in it, and what
-/// `pg_has_role` and `has_…_privilege` answer by `acl`.
+/// `pg_has_role` and `has_…_privilege` answer by `rights`.
 fn with_session_values(
     database: &Database,
     state: &SessionState,
-    acl: &[crate::core::rql::privileges::AclRow],
+    rights: &session_values::Rights,
     pred: &str,
 ) -> String {
     let probe = format!("SELECT {pred}");
-    match session_rewrite(state, &probe, Some(acl), database) {
+    match session_rewrite(state, &probe, Some(rights), database) {
         Ok(Some(text)) => text.strip_prefix("SELECT ").map(str::to_string).unwrap_or(text),
         _ => pred.to_string(),
     }
@@ -15143,11 +15144,8 @@ where
     // `current_user`, `current_setting(…)` and the other values of this
     // session, as literals (`session_values`).
     // The ACL only for a statement that asks about privileges.
-    let acl = match asks_for_rights(state, stmt) {
-        true => crate::core::rql::privileges::load_shared(database, state.current_tx()).await.ok(),
-        false => None,
-    };
-    let with_session = match session_rewrite(state, stmt, acl.as_deref().map(Vec::as_slice), database) {
+    let rights = rights_asked(database, state, stmt).await;
+    let with_session = match session_rewrite(state, stmt, rights.as_ref(), database) {
         Ok(text) => text,
         Err((code, message)) => {
             fail_statement(state, stream, code, &message).await?;
@@ -15156,7 +15154,7 @@ where
     };
     // A privilege answer is baked in as TRUE or FALSE, and a GRANT changes
     // it: no parse of this text is learned for the original's sake.
-    if acl.is_some() && with_session.is_some() {
+    if rights.is_some() && with_session.is_some() {
         crate::core::rql::prepared::note_rewritten();
     }
     let stmt = with_session.as_deref().unwrap_or(stmt);
@@ -15626,7 +15624,7 @@ where
     let run_by_row;
     let _kept_rows;
     let stmt = if !declares && crate::core::rql::functions::may_call_for_rows(database, stmt) {
-        match Box::pin(trigger_exec::run_by_row(database, state, stmt)).await? {
+        match Box::pin(trigger_exec::run_by_row(database, state, stmt, None)).await? {
             Ok(None) => stmt,
             Ok(Some((text, rows))) => {
                 crate::core::rql::prepared::note_rewritten();
@@ -15828,6 +15826,30 @@ where
         }
     };
     let stmt = with_viewdefs.as_deref().unwrap_or(stmt);
+    // A WITH that writes a partitioned table some policy holds this role on:
+    // its partitions are written by statements of their own, so each part is
+    // run as one that the policies are put in for itself.
+    if sequence_role.is_some()
+        && asks_rights
+        && database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
+        && let Some((defs, rest)) = trigger_exec::parts_write_a_parent(database, stmt)
+        && !trigger_exec::is_a_part()
+    {
+        let actor = crate::core::rql::policies::Actor { role: &state.principal.name, superuser: !policy_paths::held_role(state) };
+        let held = Box::pin(crate::core::rql::policies::context(database, stmt, &actor, state.current_tx())).await.map(|ctx| ctx.is_some());
+        match held {
+            Ok(false) => {}
+            Ok(true) => {
+                crate::core::rql::prepared::note_rewritten();
+                if let Some(capture) = state.write_capture.as_mut() {
+                    *capture = learned_write::Capture::Spoiled;
+                }
+                crate::core::rql::statement_snapshot::rewind(snapshots_before);
+                return Box::pin(trigger_exec::run_with_views(database, state, stream, &defs, &rest, result_formats, omit_description)).await;
+            }
+            Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+        }
+    }
     // A write of a view, as the write of the table under it.
     if view_writes::may_be(database, stmt) {
         match Box::pin(view_writes::rewrite(database, state, stmt, reader.as_deref(), &view_marks)).await {
@@ -15884,6 +15906,7 @@ where
     let expanded_views;
     let _kept_view_rows;
     let mut stores_read = false;
+    let mut view_locks_several = false;
     let stmt = if database.has_table(crate::core::rql::views::VIEW_TABLE) {
         let session = crate::core::rql::view_marks::Who {
             role: state.principal.name.clone(),
@@ -15907,16 +15930,30 @@ where
             Ok(None) => stmt,
             Ok(Some(text)) => {
                 crate::core::rql::prepared::note_rewritten();
-                if !view_locks::may_lock(stmt)
-                    && let Some(message) = view_locks::several_in_a_view(&text)
-                {
-                    return fail_statement(state, stream, "0A000", message).await;
+                if !view_locks::may_lock(stmt) && !view_locks::several_in_a_view(&text).is_empty() {
+                    // Run ahead of the statement, as what it locks is, where
+                    // no policies hold what it reads.
+                    let actor = crate::core::rql::policies::Actor { role: &session.role, superuser: session.superuser };
+                    let held = crate::core::rql::view_marks::may_be_in(&text)
+                        || !matches!(Box::pin(crate::core::rql::policies::context(database, &text, &actor, state.current_tx())).await, Ok(None));
+                    if held {
+                        return fail_statement(state, stream, "0A000", view_locks::SEVERAL_IN_A_VIEW).await;
+                    }
+                    view_locks_several = true;
                 }
                 // One in PL/pgSQL that gives rows for each row of the view's
                 // query: run for each, as the statement's own were. What it
-                // is beside is read as the session, so for one that may read
-                // all; another role's is refused below, as it was.
-                let text = if reader.is_none() && crate::core::rql::functions::may_call_for_rows(database, &text) {
+                // is beside is read as the view is, with its owner's rights,
+                // where those were asked above; any other is refused below.
+                let of_views = match (reader.as_deref(), asked) {
+                    (Some(reader), Some(asked)) if !views_checked => {
+                        Some(trigger_exec::OfViews { asked, rights_at, reader, marks: &view_marks })
+                    }
+                    _ => None,
+                };
+                let text = if (reader.is_none() || of_views.is_some())
+                    && crate::core::rql::functions::may_call_for_rows(database, &text)
+                {
                     let text = match rewrite_statement_text(database, &text) {
                         Ok(again) => again.into_owned(),
                         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
@@ -15925,7 +15962,7 @@ where
                         Ok(moved) => moved.unwrap_or(text),
                         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
                     };
-                    match Box::pin(trigger_exec::run_by_row(database, state, &text)).await? {
+                    match Box::pin(trigger_exec::run_by_row(database, state, &text, of_views.as_ref())).await? {
                         Ok(None) => text,
                         Ok(Some((with_rows, rows))) => {
                             crate::core::rql::statement_snapshot::rewind(snapshots_before);
@@ -15957,11 +15994,8 @@ where
                 // `current_user` and the session's other values in a view's
                 // query, which are its reader's, as in PostgreSQL: the
                 // statement's own were put in before the view's text came.
-                let acl = match asks_for_rights(state, &text) {
-                    true => crate::core::rql::privileges::load_shared(database, state.current_tx()).await.ok(),
-                    false => None,
-                };
-                let text = match session_rewrite(state, &text, acl.as_deref().map(Vec::as_slice), database) {
+                let rights = rights_asked(database, state, &text).await;
+                let text = match session_rewrite(state, &text, rights.as_ref(), database) {
                     Ok(with_values) => with_values.unwrap_or(text),
                     Err((code, message)) => return fail_statement(state, stream, code, &message).await,
                 };
@@ -15997,6 +16031,23 @@ where
     } else {
         stmt
     };
+    if view_locks_several {
+        if let Some((code, message)) = catalogue_guard(state, stmt) {
+            return fail_statement(state, stream, code, &message).await;
+        }
+        // (The roles' projection is put in below.)
+        if crate::core::rql::privileges::mask_role_catalog(stmt).is_some() {
+            return fail_statement(state, stream, "0A000", view_locks::SEVERAL_IN_A_VIEW).await;
+        }
+        // (The views and what they read may have been waited for.)
+        if let Some(asked) = asked
+            && let Some((code, message)) = rights_in_force::refused_since(database, state, asked, &mut rights_at).await
+        {
+            return fail_statement(state, stream, code, &message).await;
+        }
+        crate::core::rql::statement_snapshot::rewind(snapshots_before);
+        return Box::pin(view_locks::run_of_views(database, state, stream, stmt, result_formats, omit_description)).await;
+    }
     // Read here: the role's name is borrowed from the session, which the
     // partition rewrite below takes whole.
     let role_scoped = sequence_role.is_some();
@@ -22081,6 +22132,50 @@ fn asks_for_rights(state: &SessionState, sql: &str) -> bool {
     session_values::names_privilege_function(sql) || (!state.principal.may_administer() && session_values::names_sessions(sql))
 }
 
+/// What the privilege functions of `sql` are answered from; `None` for one
+/// that asks for no rights ([`asks_for_rights`]).
+async fn rights_asked(database: &Arc<Database>, state: &SessionState, sql: &str) -> Option<session_values::Rights> {
+    if !asks_for_rights(state, sql) {
+        return None;
+    }
+    let tx = state.current_tx();
+    let acl = crate::core::rql::privileges::load_shared(database, tx).await.ok()?;
+    let roles = roles_asked_of(database, tx, sql, &acl).await;
+    Some(session_values::Rights { acl, roles })
+}
+
+/// Every role, and whether it is a superuser, where a privilege function of
+/// `sql` names one that `acl` does not tell enough of.
+pub(crate) async fn roles_asked_of(
+    database: &Arc<Database>,
+    tx: Option<crate::core::mvcc::TxId>,
+    sql: &str,
+    acl: &[crate::core::rql::privileges::AclRow],
+) -> Option<std::sync::Arc<std::collections::HashMap<String, bool>>> {
+    if !session_values::names_privilege_function(sql) || !session_values::asks_of_a_named_role(sql, acl) {
+        return None;
+    }
+    crate::core::rql::privileges::as_of_now(database, tx, crate::auth::roles_in(database, tx)).await.map(std::sync::Arc::new)
+}
+
+/// What the privilege functions of a session find by the name of a relation.
+fn relation_named(database: &Database, state: &SessionState, acl: &[crate::core::rql::privileges::AclRow], name: &str) -> session_values::Named {
+    use session_values::Named;
+    let real = state.temp_tables.iter().find(|t| t.name == name).map_or(name, |t| t.real.as_str());
+    if let Some(view) = database.schema_view(real) {
+        let fields = crate::core::rql::nullable::visible_fields(&view.schema().fields);
+        return Named::Table(fields.into_iter().map(|f| f.name).collect());
+    }
+    let there = database.has_table(real)
+        || database.views.contains(name)
+        // Every relation made here has an owner.
+        || acl.iter().any(|r| r.relation == name)
+        || alter_objects::table_of_index(database, name).is_some()
+        || crate::core::rql::sequence::explicit(database.id, name).is_some()
+        || crate::core::rql::sequence_catalog::implicit_sequences(database).iter().any(|(sequence, ..)| sequence == name);
+    if there { Named::Other } else { Named::Missing }
+}
+
 /// `text`, a statement the bodies of functions were put into, with the
 /// values of the session they read: those of whoever calls them. (One that
 /// runs as its owner has that role in it by now, `rql::read_as`.)
@@ -22089,18 +22184,15 @@ async fn with_values_of_bodies(
     state: &SessionState,
     text: String,
 ) -> Result<String, (&'static str, String)> {
-    let acl = match asks_for_rights(state, &text) {
-        true => crate::core::rql::privileges::load_shared(database, state.current_tx()).await.ok(),
-        false => None,
-    };
-    Ok(session_rewrite(state, &text, acl.as_deref().map(Vec::as_slice), database)?.unwrap_or(text))
+    let rights = rights_asked(database, state, &text).await;
+    Ok(session_rewrite(state, &text, rights.as_ref(), database)?.unwrap_or(text))
 }
 
 /// `sql` with this session's values in it (`session_values::rewrite`).
 fn session_rewrite(
     state: &SessionState,
     sql: &str,
-    acl: Option<&[crate::core::rql::privileges::AclRow]>,
+    rights: Option<&session_values::Rights>,
     database: &Database,
 ) -> Result<Option<String>, (&'static str, String)> {
     let setting = |key: &str| show_parameter(state, key);
@@ -22117,7 +22209,12 @@ fn session_rewrite(
             user: &state.principal.name,
             session_user: state.session_user.as_ref().map_or(&state.principal.name, |s| &s.name),
             superuser: state.principal.may_administer(),
-            acl,
+            acl: rights.map(|rights| rights.acl.as_slice()),
+            roles: rights.and_then(|rights| rights.roles.as_deref()),
+            relation: &|name| match rights {
+                Some(rights) => relation_named(database, state, &rights.acl, name),
+                None => session_values::Named::Other,
+            },
             database: &state.database_name,
             backend_pid: state.backend_pid,
             xact: state.current_tx().map_or_else(|| database.transactions.next_id(), |tx| database.transactions.top_level(tx)),

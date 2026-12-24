@@ -12,6 +12,19 @@ use crate::core::rql::functions::{self, CallByRow, RowsOf};
 use crate::core::rql::kept_rows::{self, Kept};
 use std::collections::HashMap;
 
+/// What a statement whose views are written out says of a role that does not
+/// administer. Such a view is read with its owner's rights and policies: the
+/// rights were asked of the statement as it named the view, and the policies
+/// go by `marks`, which its text carries.
+pub(in crate::pgwire) struct OfViews<'a> {
+    /// The statement before its views were written out, and as of when its
+    /// rights were asked.
+    pub(in crate::pgwire) asked: &'a str,
+    pub(in crate::pgwire) rights_at: u64,
+    pub(in crate::pgwire) reader: &'a str,
+    pub(in crate::pgwire) marks: &'a crate::core::rql::view_marks::Marks,
+}
+
 type Answers = HashMap<String, Option<String>>;
 
 /// The most different arguments one call is run for, and the most their rows
@@ -21,10 +34,12 @@ const MOST_BYTES: usize = 256 << 20;
 
 /// `stmt` with such calls run and their rows in their places, which are kept
 /// until the second part of the answer is dropped; `None` when it has none.
+/// `of_views` where a role that does not administer reads it through views.
 pub(in crate::pgwire) async fn run_by_row(
     database: &Arc<Database>,
     state: &mut SessionState,
     stmt: &str,
+    of_views: Option<&OfViews<'_>>,
 ) -> io::Result<Result<Option<(String, Vec<Kept>)>, Failure>> {
     let head = crate::core::sql_scan::after_leading_comments(stmt).trim_start_matches(|c: char| c.is_whitespace() || c == '(');
     // (A `CREATE TABLE … AS`: any other declaration is not asked here.)
@@ -55,7 +70,7 @@ pub(in crate::pgwire) async fn run_by_row(
                 continue;
             }
         }
-        let rows = match Box::pin(answers_of(database, state, current, &call)).await? {
+        let rows = match Box::pin(answers_of(database, state, current, &call, of_views)).await? {
             Ok(answers) => Kept::new(answers),
             Err(e) => return Ok(Err(e)),
         };
@@ -75,7 +90,13 @@ fn refused(call: &CallByRow, why: &str) -> Failure {
 }
 
 /// The rows of `call`, one of `sql`'s, by its arguments.
-async fn answers_of(database: &Arc<Database>, state: &mut SessionState, sql: &str, call: &CallByRow) -> io::Result<Result<Answers, Failure>> {
+async fn answers_of(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    sql: &str,
+    call: &CallByRow,
+    of_views: Option<&OfViews<'_>>,
+) -> io::Result<Result<Answers, Failure>> {
     let Some(rows) = call.rows() else { return Ok(Ok(Answers::new())) };
     if functions::unsteady(database, &call.call.routine.body, state.current_tx()).await {
         return Ok(Err(refused(call, "its body gives another answer each time it is run")));
@@ -117,7 +138,7 @@ async fn answers_of(database: &Arc<Database>, state: &mut SessionState, sql: &st
         t.queried = true;
         std::mem::replace(&mut t.read_only, true)
     });
-    let ran = Box::pin(run_each(database, state, call, rows, &query, outermost)).await;
+    let ran = Box::pin(run_each(database, state, call, rows, &query, outermost, of_views)).await;
     if let (Some(t), Some(was)) = (state.transaction.as_mut(), was) {
         t.read_only = was;
     }
@@ -141,8 +162,16 @@ async fn run_each(
     rows: &RowsOf,
     query: &str,
     outermost: bool,
+    of_views: Option<&OfViews<'_>>,
 ) -> io::Result<Result<Answers, Failure>> {
-    let found = match Box::pin(query_resolved_as_caller(database, state, query, &[])).await? {
+    let read = match of_views {
+        None => Box::pin(query_resolved_as_caller(database, state, query, &[])).await?,
+        Some(views) => match Box::pin(read_of_views(database, state, query, views)).await? {
+            Ok(read) => read,
+            Err(refusal) => return Ok(Err(refusal)),
+        },
+    };
+    let found = match read {
         Ok(found) => found,
         Err(message) => {
             let e = failure(message);
@@ -174,4 +203,33 @@ async fn run_each(
         answers.insert(key, answer);
     }
     Ok(Ok(answers))
+}
+
+/// `query`, cut out of a statement whose views are written out, for a role
+/// that does not administer. Nothing is asked for the tables it names, which
+/// was done; a table with a mark is held to the policies of its view's owner
+/// and any other to the role's. The functions it calls are put in as the
+/// statement's own will be, EXECUTE and what they read asked of the role.
+/// Only this query runs so: the body it is for asks its own rights.
+async fn read_of_views(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    query: &str,
+    views: &OfViews<'_>,
+) -> io::Result<Result<Result<Rows, String>, Failure>> {
+    let put_in = match crate::pgwire::put_in_view_calls(database, state, query, Some(views.reader), views.marks).await {
+        Ok(text) => text,
+        Err((code, message)) => return Ok(Err((code.to_string(), message))),
+    };
+    let asked = crate::pgwire::view_locks::Asked::of(state);
+    let query = put_in.as_deref().unwrap_or(query);
+    let ran = Box::pin(query_resolved_as_caller(database, &mut *asked.state, query, &[])).await;
+    drop(asked);
+    let ran = ran?;
+    // A REVOKE that was waited for: no body is given what was read.
+    let mut seen = views.rights_at;
+    if let Some((code, message)) = crate::pgwire::rights_in_force::refused_since(database, state, views.asked, &mut seen).await {
+        return Ok(Err((code.to_string(), message)));
+    }
+    Ok(Ok(ran))
 }

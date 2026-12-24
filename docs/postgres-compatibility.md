@@ -873,14 +873,17 @@ or function that returns rows.
   written.
 
 A write that a view's triggers do may be a part of a `WITH`, beside parts that
-read or write other tables and views.
+read or write other tables and views. So may a write through a view with a check
+option, or of a table with row-level security, also where a part writes a
+partitioned table: each part is held to its own policies and check.
 
-Refused (0A000) where PostgreSQL does it: such a `WITH` when a part writes a
-partitioned table, two parts change rows of one table, a part has a `WITH` that
-writes of its own, or one locks rows (`FOR UPDATE`); and a write through a view
-with a check option or to a table with row-level security, in a `WITH` or beside
-another write of the same statement, when the statement writes a partitioned
-table. (`WHERE CURRENT OF` on a
+Refused (0A000) where PostgreSQL does it: a `WITH` with a write by a view's
+triggers when a part writes a partitioned table, two parts change rows of one
+table, a part has a `WITH` that writes of its own, or one locks rows (`FOR
+UPDATE`). The same holds for a `WITH` that writes a partitioned table and has a
+write held to policies or to a check option; there a `MERGE` is refused too, and
+a part that reads or changes the partitioned table's rows after another part
+wrote them. (`WHERE CURRENT OF` on a
 view is refused by PostgreSQL as well.) A violated check option is told without the row's values. In an
 `INSTEAD OF` trigger `NEW` is fitted to the length and the precision that the
 view's column has from the table; one that only a cast in the view's query gives
@@ -1278,7 +1281,7 @@ those before it wrote.) What differs:
   the table are joined by `USING` or `NATURAL`; their columns by name are not.
 - An `UPDATE` or `DELETE` of a table made with `PARTITION BY`, or an `INSERT`
   into one, may be any part, unless it reads or changes what another part of
-  the same `WITH` writes, or is held to row-level security policies (0A000).
+  the same `WITH` writes (0A000).
 
 The embedded library's own statement interface runs a `WITH` the same way.
 
@@ -2053,6 +2056,8 @@ the native protocol, and the MySQL and SQL Server front ends.
     `has_sequence_privilege`, `has_function_privilege`,
     `has_column_privilege` (answered at table level),
     `has_schema_privilege`, `has_database_privilege` and `pg_has_role`.
+    An unknown role (42704), table (42P01), column (42703) or privilege word
+    (22023) is an error, as in PostgreSQL.
     The role may be a constant or `current_user`; the object a name, or
     for a table, a schema or a role the oid column of a catalogue query
     (`has_table_privilege(current_user, c.oid, 'SELECT')` over `pg_class`).
@@ -2187,8 +2192,12 @@ or `OFFSET` there, and after a `WITH`: `(SELECT … LIMIT 5) ORDER BY id FOR
 UPDATE` sorts first and then takes five, as in PostgreSQL. Of two locks of one
 table (`FOR SHARE FOR UPDATE`) the stronger is taken. A join with a `LIMIT`
 locks every row the join gives, not only those within the limit.
-Refused (0A000) here alone: reading a view whose own query has the clause over
-a join or a derived table. Put the clause in the query that reads the view.
+A view whose own query has the clause over a join or a derived table locks all
+the rows of its query, also when the statement that reads it has a `LIMIT`. The
+view's owner needs UPDATE on those tables. Refused (0A000) here alone: reading
+such a view in a `CREATE TABLE … AS` or inside a subquery that reads the
+statement around it, or where row-level security holds what is read. Put the
+clause in the query that reads the view there.
 Also refused here alone: the clause over a view, a derived table or a join
 beside a `WITH` query that writes. Write first, then lock.
 
@@ -2381,7 +2390,11 @@ source) all run now and are no longer gaps. What is still missing:
   what a function gives in a select list are described as `record`. No column
   of a table may be of either (`CREATE TABLE … AS SELECT t FROM t` is refused,
   42P16, where PostgreSQL makes it), and none of a view may be a record; a
-  view may have a table's row. `NEW`, `OLD`
+  view may have a table's row. A field of a row, `(r).a` or `(r).*`, is read
+  from a table's row, a derived table's, one that a `RETURNING` gives (a
+  `MERGE`'s too), and `ROW(…)` where each field asked for is a column, a
+  constant or a cast; of any other expression it is refused (0A000) until a
+  cast is written where the row is made. `NEW`, `OLD`
   and row variables in PL/pgSQL (`record`, `t%ROWTYPE`, or a table's name as
   the type) are values too, and are assigned a row, `NULL` or `ROW(a, b)`; a
   subquery as a whole row (`r := (SELECT u FROM u)`) is refused, where
@@ -2399,8 +2412,9 @@ source) all run now and are no longer gaps. What is still missing:
   memory, at most 64 MB for a call (4 MB where customers share the server).
   Where its arguments read the items before it, it is run once for each
   different set of them, at most 100000, and its body may not write and may
-  not call `random()`, `nextval()` or the like (0A000); such a call is
-  refused in a view.
+  not call `random()`, `nextval()` or the like (0A000). In a view the
+  arguments are read with the rights and the policies of the view's owner, and
+  the body runs as the role that reads the view, as in PostgreSQL.
   Refused (0A000) in one select list: several calls where one is of a
   `CREATE FUNCTION` function and an argument reads a column; and
   in a query with a `GROUP BY` or an aggregate, a set beside `*`, `DISTINCT

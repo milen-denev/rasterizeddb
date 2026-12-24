@@ -477,7 +477,9 @@ pub(super) async fn run(
     }
     // The sessions as they are before any is signalled.
     let acl = crate::core::rql::privileges::load_shared(database, state.current_tx()).await.unwrap_or_default();
-    let frozen = match session_rewrite(state, &plain, Some(acl.as_slice()), database) {
+    let roles = super::roles_asked_of(database, state.current_tx(), &plain, &acl).await;
+    let rights = super::session_values::Rights { acl: acl.clone(), roles };
+    let frozen = match session_rewrite(state, &plain, Some(&rights), database) {
         Ok(text) => text.unwrap_or(plain),
         Err((code, message)) => return Ok(Some(Err((code.to_string(), message)))),
     };
