@@ -949,8 +949,8 @@ async fn add_check_judges_every_kind_of_condition() {
 }
 
 /// A block that keeps its first snapshot still answers for the rows that
-/// were committed since: it finds the bad one, and adds no column over rows
-/// it would leave behind in the old layout.
+/// were committed since: it finds the bad one, and a column added is one of
+/// theirs too (`r12_snap_tests` has what the block reads then).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_kept_snapshot_hides_no_row_from_an_alter() {
     let db = crate::replication::test_support::in_memory_database().await;
@@ -960,12 +960,16 @@ async fn a_kept_snapshot_hides_no_row_from_an_alter() {
     for (row, what, code) in [
         ("(3, NULL, 3)", "ALTER COLUMN v SET NOT NULL", "23502"),
         ("(4, -4, 4)", "ADD CHECK (v >= 0)", "23514"),
-        ("(5, 50, 5)", "ADD COLUMN u INT", "40001"),
+        ("(5, 50, 5)", "ADD COLUMN u INT", ""),
     ] {
         ok(&db, &mut a, "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
         ok(&db, &mut a, "SELECT 1").await;
         ok(&db, &mut b, &format!("INSERT INTO ks VALUES {row}")).await;
-        assert_eq!(code_of(&db, &mut a, &format!("ALTER TABLE ks {what}")).await, code, "{what}");
+        let alter = format!("ALTER TABLE ks {what}");
+        match code {
+            "" => _ = ok(&db, &mut a, &alter).await,
+            code => assert_eq!(code_of(&db, &mut a, &alter).await, code, "{what}"),
+        }
         ok(&db, &mut a, "ROLLBACK").await;
     }
     // A change that computes nothing by the snapshot is of the rows committed
