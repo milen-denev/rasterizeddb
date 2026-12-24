@@ -1104,7 +1104,7 @@ pub(crate) async fn rows_of(
     // to read, and a superuser's.
     if let Some(at) = columns_of(view).and_then(|columns| columns.iter().position(|(name, _)| *name == "last_error"))
         && out.iter().any(|row| !matches!(row[at], V::N))
-        && let Some(who) = crate::core::cancel::viewer().filter(|who| !who.superuser)
+        && let Some(who) = crate::core::cancel::reader().filter(|who| !who.superuser)
     {
         let rights = crate::core::rql::privileges::load_shared(database, tx).await?;
         for row in &mut out {

@@ -43,6 +43,24 @@ pub(crate) struct Session<'a> {
     pub cursors: &'a dyn Fn() -> Vec<super::cursors::Listed>,
 }
 
+impl Session<'_> {
+    /// Whether `user` may see what the sessions of a role do, as PostgreSQL
+    /// asks: of its own, and of those whose rights it has.
+    fn sees(&self) -> impl Fn(&str) -> bool + use<> {
+        let mine = (!self.superuser).then(|| match self.acl {
+            Some(acl) => crate::core::rql::privileges::roles_of(acl, self.user),
+            None => vec![self.user.to_string()],
+        });
+        move |of| mine.as_ref().is_none_or(|mine| mine.iter().any(|r| r == of || r == "pg_read_all_stats" || r == "pg_monitor"))
+    }
+}
+
+/// Whether `sql` may name a relation of the sessions, where whose rights the
+/// role has decides what is shown ([`Session::sees`]).
+pub(crate) fn names_sessions(sql: &str) -> bool {
+    ["pg_stat_activity", "pg_stat_gssapi", "sessions"].iter().any(|name| contains_ignore_ascii_case(sql, name.as_bytes()))
+}
+
 /// Whether `sql` names a session value that [`rewrite`] would put in it, or
 /// asks `current_setting` for a parameter: what the native protocol hands to
 /// a pgwire session rather than run without one (`NativeSession::
@@ -793,12 +811,13 @@ fn sessions_relation(session: &Session) -> String {
     let now = std::time::SystemTime::now();
     let ms = |t: std::time::SystemTime| format!("{:.3}", now.duration_since(t).unwrap_or_default().as_secs_f64() * 1000.0);
     let null = || "NULL".to_string();
+    let sees = session.sees();
     let rows = crate::core::cancel::activities()
         .into_iter()
         .filter(|(_, a)| a.state != "starting")
         .filter(|(_, a)| session.superuser || a.database == session.database)
         .map(|(pid, a)| {
-            let shown = session.superuser || a.user == session.user || a.user == session.session_user;
+            let shown = sees(&a.user);
             let active = a.state == "active";
             let client = match (a.client_addr, a.client_port) {
                 (Some(ip), Some(port)) => format!("{ip}:{port}"),
@@ -940,12 +959,13 @@ fn statistics_relation(name: &str, session: &Session) -> Option<String> {
                 ("backend_xmin", "bigint"), ("query_id", "bigint"), ("query", "text"), ("backend_type", "text"),
             ];
             let null = || "NULL".to_string();
+            let sees = session.sees();
             let rows = crate::core::cancel::activities()
                 .into_iter()
                 .filter(|(_, a)| a.state != "starting")
                 .filter(|(_, a)| session.superuser || a.database == session.database)
                 .map(|(pid, a)| {
-                    let shown = session.superuser || a.user == session.user || a.user == session.session_user;
+                    let shown = sees(&a.user);
                     let at = |t: Option<std::time::SystemTime>| if shown { t.map_or_else(null, timestamp_sql) } else { null() };
                     vec![
                         crate::core::rql::catalog_model::oid_of(&a.database).to_string(),
@@ -983,12 +1003,13 @@ fn statistics_relation(name: &str, session: &Session) -> Option<String> {
             typed_relation(&columns, rows)
         }
         "pg_stat_gssapi" => {
+            let sees = session.sees();
             let rows = crate::core::cancel::activities()
                 .into_iter()
                 .filter(|(_, a)| a.state != "starting")
                 .filter(|(_, a)| session.superuser || a.database == session.database)
                 .map(|(pid, a)| {
-                    let shown = session.superuser || a.user == session.user || a.user == session.session_user;
+                    let shown = sees(&a.user);
                     let no = if shown { "false" } else { "NULL" }.to_string();
                     vec![pid.to_string(), no.clone(), "NULL".to_string(), no.clone(), no]
                 })
@@ -1511,6 +1532,41 @@ mod tests {
         assert!(sql.contains("AS \"rdb_sessions\"") && sql.ends_with("ORDER BY pid"), "{sql}");
         // A table of the user's called sessions is left alone.
         assert_eq!(run("SELECT * FROM sessions").unwrap(), None);
+    }
+
+    /// PostgreSQL's: a role sees what its own sessions do and those of a role
+    /// whose rights it has, and after a `SET ROLE` not what it logged in as.
+    #[test]
+    fn whose_sessions_a_role_sees() {
+        use crate::core::rql::privileges::AclRow;
+        let acl: Vec<AclRow> = [("team", "alice"), ("pg_read_all_stats", "eve")]
+            .iter()
+            .map(|(of, member)| AclRow {
+                relation: format!("@role:{of}"),
+                grantee: member.to_string(),
+                privilege: "MEMBER".into(),
+                grantor: String::new(),
+                grantable: false,
+            })
+            .collect();
+        let sees = |user: &str, superuser: bool, of: &str| {
+            let session = Session {
+                user,
+                session_user: "login",
+                superuser,
+                acl: Some(&acl),
+                database: "shop",
+                backend_pid: 42,
+                xact: 7,
+                setting: &|_| None,
+                cursors: &|| Vec::new(),
+            };
+            session.sees()(of)
+        };
+        assert!(sees("alice", false, "alice") && sees("alice", false, "team"));
+        assert!(!sees("alice", false, "login") && !sees("team", false, "alice"));
+        assert!(sees("eve", false, "login") && sees("root", true, "login"));
+        assert!(names_sessions("SHOW SESSIONS") && names_sessions("select * from PG_STAT_ACTIVITY"));
     }
 
     fn run(sql: &str) -> Result<Option<String>, (&'static str, String)> {

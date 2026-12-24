@@ -2617,7 +2617,7 @@ async fn measure_databases(
     database: &Arc<Database>,
     catalog: Option<&Arc<crate::core::database::catalog::DatabaseCatalog>>,
 ) -> Result<(), String> {
-    let everyone = crate::core::cancel::viewer().is_some_and(|v| v.superuser);
+    let everyone = crate::core::cancel::reader().is_some_and(|v| v.superuser);
     let mut databases = vec![database.clone()];
     if everyone && let Some(catalog) = catalog {
         for name in catalog.names() {

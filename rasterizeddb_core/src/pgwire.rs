@@ -6324,7 +6324,7 @@ async fn describe_in_session(
 ) -> io::Result<Option<(Vec<(String, DbType)>, bool)>> {
     // The session's values as it runs them (`session_values`); one that
     // fails is left for `Execute` to report.
-    let acl = match session_values::names_privilege_function(query) {
+    let acl = match asks_for_rights(state, query) {
         true => crate::core::rql::privileges::load_shared(database, state.current_tx()).await.ok(),
         false => None,
     };
@@ -12994,6 +12994,26 @@ async fn run_statement<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // What it may see of others' work goes by the role it runs as.
+    if let Some(reader) = crate::core::cancel::other_reader(&state.principal.name, state.principal.superuser) {
+        let run = Box::pin(run_statement_hinted(database, state, stream, stmt, result_formats, omit_description, prepared));
+        return crate::core::cancel::reading_as(Some(reader), run).await;
+    }
+    run_statement_hinted(database, state, stream, stmt, result_formats, omit_description, prepared).await
+}
+
+async fn run_statement_hinted<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+    result_formats: &[i16],
+    omit_description: bool,
+    prepared: Option<PreparedRun>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     if state.transaction.as_ref().is_some_and(|t| t.level == IsolationLevel::Serializable && !t.failed)
         && ssi_hint::recorded_statement(stmt)
     {
@@ -13152,7 +13172,9 @@ where
     {
         return Box::pin(view_locks::run_inside(database, state, stream, text, queries, result_formats, omit_description)).await;
     }
+    let reader = crate::core::cancel::other_reader(&state.principal.name, state.principal.superuser);
     let run = Box::pin(execute_single_statement(database, state, stream, stmt, result_formats, omit_description));
+    let run = crate::core::cancel::reading_as(reader, run);
     if database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
         && !statement_snapshot::in_scope()
         && statement_snapshot::is_read_only(stmt)
@@ -14710,7 +14732,7 @@ where
     // `current_user`, `current_setting(…)` and the other values of this
     // session, as literals (`session_values`).
     // The ACL only for a statement that asks about privileges.
-    let acl = match session_values::names_privilege_function(stmt) {
+    let acl = match asks_for_rights(state, stmt) {
         true => crate::core::rql::privileges::load_shared(database, state.current_tx()).await.ok(),
         false => None,
     };
@@ -15447,7 +15469,7 @@ where
                 // `current_user` and the session's other values in a view's
                 // query, which are its reader's, as in PostgreSQL: the
                 // statement's own were put in before the view's text came.
-                let acl = match session_values::names_privilege_function(&text) {
+                let acl = match asks_for_rights(state, &text) {
                     true => crate::core::rql::privileges::load_shared(database, state.current_tx()).await.ok(),
                     false => None,
                 };
@@ -21494,6 +21516,12 @@ pub(super) fn schema_verb(stmt: &str) -> bool {
     ["CREATE", "ALTER", "DROP", "COMMENT"].iter().any(|v| verb.eq_ignore_ascii_case(v))
 }
 
+/// Whether what `sql` reads of the session depends on the roles its role is a
+/// member of: the ACL is loaded only then.
+fn asks_for_rights(state: &SessionState, sql: &str) -> bool {
+    session_values::names_privilege_function(sql) || (!state.principal.may_administer() && session_values::names_sessions(sql))
+}
+
 /// `sql` with this session's values in it (`session_values::rewrite`).
 fn session_rewrite(
     state: &SessionState,
@@ -22624,7 +22652,9 @@ where
             }
         };
         if let Some(database) = state.catalog.get(&state.database_name) {
-            if let Err((code, message)) = crate::core::rql::comments::store(&database, &comment, state.current_tx()).await {
+            let reader = crate::core::cancel::other_reader(&state.principal.name, state.principal.superuser);
+            let store = Box::pin(crate::core::rql::comments::store(&database, &comment, state.current_tx()));
+            if let Err((code, message)) = crate::core::cancel::reading_as(reader, store).await {
                 fail_statement(state, stream, code, &message).await?;
                 return Ok(true);
             }
