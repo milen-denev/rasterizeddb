@@ -1439,6 +1439,10 @@ fn from_less_condition(inner: &str) -> Option<Option<&str>> {
 /// scalar subquery it is correlated where it reads the outer row, which the
 /// correlated pass then joins. It was "a subquery used as a value returned 2
 /// rows".
+///
+/// The column of a `*` is not known here: it is given a name by a column list
+/// ([`ARRAY_OF_ALL`]), which is written out where tables are known
+/// (`rql::table_column_lists`).
 pub fn array_subqueries(sql: &str) -> Cow<'_, str> {
     if !contains_ignore_ascii_case(sql, b"array") {
         return Cow::Borrowed(sql);
@@ -1455,8 +1459,30 @@ pub fn array_subqueries(sql: &str) -> Cow<'_, str> {
     if changed { Cow::Owned(text) } else { Cow::Borrowed(sql) }
 }
 
+/// The derived table an `ARRAY(…)` subquery is aggregated from.
+pub(crate) const ARRAY_ALIAS: &str = "__arr";
+/// What follows one whose select list is a `*`.
+pub(crate) const ARRAY_OF_ALL: &str = "AS __arr(__arr_v)";
+
+/// Whether an `ARRAY(SELECT …)` left by [`array_subqueries`] selects other
+/// than one column.
+pub(crate) fn array_of_columns(sql: &str) -> bool {
+    contains_ignore_ascii_case(sql, b"array")
+        && first_array_subquery(sql).is_some_and(|(at, close)| {
+            let inner = sql[at + "ARRAY".len()..close].trim_start().trim_start_matches('(').trim();
+            array_aggregate(inner).is_none()
+        })
+}
+
 fn rewrite_first_array_subquery(sql: &str) -> Option<String> {
-    use crate::core::rql::join::find_keyword;
+    let (at, close) = first_array_subquery(sql)?;
+    let inner = sql[at + "ARRAY".len()..close].trim_start().trim_start_matches('(').trim();
+    let replacement = array_aggregate(inner)?;
+    Some(format!("{}{}{}", &sql[..at], replacement, &sql[close + 1..]))
+}
+
+/// The first `ARRAY(SELECT …)`: where its word is, and where it closes.
+fn first_array_subquery(sql: &str) -> Option<(usize, usize)> {
     let bytes = sql.as_bytes();
     let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let mut i = 0usize;
@@ -1471,21 +1497,111 @@ fn rewrite_first_array_subquery(sql: &str) -> Option<String> {
             let open = i + 5 + (after.len() - after.trim_start().len());
             if bytes.get(open) == Some(&b'(') && let Some(close) = matching_paren_at(bytes, open) {
                 let inner = sql[open + 1..close].trim();
-                if starts_with_keyword(inner, "SELECT") {
-                    let replacement = array_aggregate(inner)?;
-                    return Some(format!("{}{}{}", &sql[..i], replacement, &sql[close + 1..]));
+                if ["SELECT", "VALUES", "TABLE"].iter().any(|w| starts_with_keyword(inner, w)) {
+                    return Some((i, close));
                 }
             }
         }
         i += 1;
     }
-    let _ = find_keyword;
     None
+}
+
+/// A select list's `DISTINCT` or `DISTINCT ON (…)`, with a space after it, and
+/// what is selected.
+fn distinct_apart(list: &str) -> (String, &str) {
+    if !starts_with_keyword(list, "DISTINCT") {
+        return (String::new(), list);
+    }
+    let mut rest = list["DISTINCT".len()..].trim_start();
+    if starts_with_keyword(rest, "ON") {
+        let open = rest.len() - rest["ON".len()..].trim_start().len();
+        if let Some(close) = matching_close(rest, open).filter(|_| rest[open..].starts_with('(')) {
+            rest = rest[close + 1..].trim_start();
+        }
+    }
+    (list[..list.len() - rest.len()].trim_end().to_string() + " ", rest)
+}
+
+/// `(a, b) = (VALUES (1, 2))`, `v > (VALUES (3))`: a `VALUES` that is an
+/// operand, as the `SELECT` it means. `None` where there is none.
+fn values_operands(sql: &str) -> Option<String> {
+    if !contains_ignore_ascii_case(sql, b"values") {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let mut before = 0u8;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            before = 0;
+            continue;
+        }
+        let operand = bytes[i] == b'(' && b"=<>+-*/|%".contains(&before);
+        if operand
+            && starts_with_keyword(sql[i + 1..].trim_start(), "VALUES")
+            && let Some(close) = matching_close(sql, i)
+        {
+            let rows = sql[i + 1..close].trim()["VALUES".len()..].trim();
+            if let Some(end) = matching_close(rows, 0).filter(|_| rows.starts_with('(')) {
+                let row = rows[1..end].trim();
+                let query = match rows[end + 1..].trim().is_empty() {
+                    true => format!("(SELECT {row})"),
+                    false => {
+                        let names: Vec<String> = (1..=split_top_level(row, b',').len()).map(|n| format!("column{n}")).collect();
+                        format!("(SELECT {} FROM (VALUES {rows}) AS __values)", names.join(", "))
+                    }
+                };
+                edits.push((i..close + 1, query));
+                i = close + 1;
+                before = b')';
+                continue;
+            }
+        }
+        if !bytes[i].is_ascii_whitespace() {
+            before = bytes[i];
+        }
+        i += 1;
+    }
+    (!edits.is_empty()).then(|| put_in(sql, edits))
+}
+
+/// What the one item of an `ARRAY(…)` subquery is called where it has no name
+/// that matters.
+const ARRAY_ITEM: &str = "__arr_v";
+
+/// The name the one item `expr` of `query` goes by in the derived table it is
+/// aggregated from: its own where the `ORDER BY` may sort by that, which it
+/// does by an alias, and in a set operation by the column.
+fn array_item_name(query: &str, expr: &str, alias: Option<String>, is_set_operation: bool) -> String {
+    use crate::core::rql::join::find_keyword;
+    let Some(order) = find_keyword(query, "ORDER", 0) else { return ARRAY_ITEM.to_string() };
+    let plain = |name: &str| !name.is_empty() && !name.as_bytes()[0].is_ascii_digit() && name.bytes().all(is_identifier_byte);
+    let column = || is_set_operation.then(|| last_name_segment(expr).to_string()).filter(|_| expr.split('.').all(plain));
+    let sorts_by = |name: &str| {
+        split_top_level(&query[order + "ORDER".len()..], b',').iter().enumerate().any(|(n, key)| {
+            let key = key.trim();
+            let key = if n == 0 && starts_with_keyword(key, "BY") { key["BY".len()..].trim_start() } else { key };
+            starts_with_keyword(key, name)
+        })
+    };
+    alias.or_else(column).filter(|name| plain(name) && sorts_by(name)).unwrap_or_else(|| ARRAY_ITEM.to_string())
 }
 
 /// The aggregate an `ARRAY(…)` subquery is.
 fn array_aggregate(query: &str) -> Option<String> {
     use crate::core::rql::join::find_keyword;
+    let whole = |query: &str| {
+        Some(format!("COALESCE((SELECT array_agg(__arr_v) FROM ({query}) {ARRAY_OF_ALL}), '{{}}'::text[])"))
+    };
+    if starts_with_keyword(query, "VALUES") {
+        return whole(&format!("SELECT * FROM ({query}) AS __values"));
+    }
+    if starts_with_keyword(query, "TABLE") {
+        return whole(&format!("SELECT * FROM {}", query["TABLE".len()..].trim()));
+    }
     // Where the first branch of a set operation ends, if there is one.
     let set_at = ["UNION", "INTERSECT", "EXCEPT"].iter().filter_map(|k| find_keyword(query, k, 0)).min();
     let from = match find_keyword(query, "FROM", 0).filter(|f| set_at.is_none_or(|s| *f < s)) {
@@ -1502,28 +1618,35 @@ fn array_aggregate(query: &str) -> Option<String> {
                 .chain(set_at)
                 .min()
                 .unwrap_or(query.len());
-            let list = query[6..end].trim();
+            let (distinct, list) = distinct_apart(query[6..end].trim());
             let items = split_top_level(list, b',');
-            if items.len() != 1 || list.get(..8).is_some_and(|w| w.eq_ignore_ascii_case("DISTINCT")) {
+            if items.len() != 1 {
                 return None;
             }
-            let (expr, _) = crate::core::rql::lexer_query::split_alias(items[0].trim());
-            let aliased = format!("SELECT {} AS __arr_v {}", expr.trim(), &query[end..]);
-            return Some(format!("COALESCE((SELECT array_agg(__arr_v) FROM ({aliased}) __arr), '{{}}'::text[])"));
+            let (expr, alias) = crate::core::rql::lexer_query::split_alias(items[0].trim());
+            let name = array_item_name(query, expr.trim(), alias, set_at.is_some());
+            let aliased = format!("SELECT {distinct}{} AS {name} {}", expr.trim(), &query[end..]);
+            return Some(format!("COALESCE((SELECT array_agg({name}) FROM ({aliased}) __arr), '{{}}'::text[])"));
         }
     };
-    let list = query[6..from].trim();
+    let (distinct, list) = distinct_apart(query[6..from].trim());
     let items = split_top_level(list, b',');
-    if items.len() != 1 || list.get(..8).is_some_and(|w| w.eq_ignore_ascii_case("DISTINCT")) {
+    if items.len() != 1 {
         return None;
     }
-    let (expr, _) = crate::core::rql::lexer_query::split_alias(items[0].trim());
-    let complex = ["LIMIT", "OFFSET", "FETCH", "GROUP", "HAVING", "UNION", "INTERSECT", "EXCEPT", "DISTINCT", "WINDOW"]
+    if items[0].trim() == "*" || items[0].trim().ends_with(".*") {
+        return whole(query);
+    }
+    let (expr, alias) = crate::core::rql::lexer_query::split_alias(items[0].trim());
+    let name = array_item_name(query, expr.trim(), alias, set_at.is_some());
+    // (One sorted by the item's own name is, too: an aggregate knows no such
+    // name.)
+    let complex = name != ARRAY_ITEM || ["LIMIT", "OFFSET", "FETCH", "GROUP", "HAVING", "UNION", "INTERSECT", "EXCEPT", "DISTINCT", "WINDOW"]
         .iter()
         .any(|k| find_keyword(query, k, 0).is_some());
     if complex {
-        let aliased = format!("SELECT {} AS __arr_v {}", expr.trim(), &query[from..]);
-        return Some(format!("COALESCE((SELECT array_agg(__arr_v) FROM ({aliased}) __arr), '{{}}'::text[])"));
+        let aliased = format!("SELECT {distinct}{} AS {name} {}", expr.trim(), &query[from..]);
+        return Some(format!("COALESCE((SELECT array_agg({name}) FROM ({aliased}) __arr), '{{}}'::text[])"));
     }
     let body = &query[from..];
     let (rest, order) = match find_keyword(body, "ORDER BY", 0) {
@@ -2893,6 +3016,9 @@ fn quantifiers_apart(sql: &str) -> Option<String> {
 pub fn statement_shorthands(sql: &str) -> Cow<'_, str> {
     let mut text = Cow::Borrowed(sql);
     if let Some(t) = quantifiers_apart(&text) {
+        text = Cow::Owned(t);
+    }
+    if let Some(t) = values_operands(&text) {
         text = Cow::Owned(t);
     }
     // Before the casts go: the constant is read as the array's type.
@@ -9031,6 +9157,21 @@ mod tests {
     }
 
     #[test]
+    fn a_values_operand_is_a_query() {
+        let s = |sql: &str| super::values_operands(sql);
+        assert_eq!(
+            s("UPDATE t SET (a, b) = (VALUES (id, 7)), c = ( values (f(1, 2)) ) WHERE v > (VALUES (1), (2))").as_deref(),
+            Some(
+                "UPDATE t SET (a, b) = (SELECT id, 7), c = (SELECT f(1, 2)) \
+                 WHERE v > (SELECT column1 FROM (VALUES (1), (2)) AS __values)"
+            )
+        );
+        for kept in ["INSERT INTO t (VALUES (1))", "SELECT 1 FROM (VALUES (1)) v WHERE x IN (VALUES (1))", "SELECT '= (VALUES (1))'", "SELECT 1 = ANY (VALUES (1))"] {
+            assert_eq!(s(kept), None, "{kept}");
+        }
+    }
+
+    #[test]
     fn array_subqueries_become_aggregates() {
         use super::array_subqueries;
         assert_eq!(
@@ -9041,6 +9182,30 @@ mod tests {
             array_subqueries("SELECT ARRAY(SELECT w FROM sb LIMIT 2)"),
             "SELECT COALESCE((SELECT array_agg(__arr_v) FROM (SELECT w AS __arr_v FROM sb LIMIT 2) __arr), '{}'::text[])"
         );
+        assert_eq!(
+            array_subqueries("SELECT ARRAY(SELECT DISTINCT ON (k) w FROM sb ORDER BY k)"),
+            "SELECT COALESCE((SELECT array_agg(__arr_v) FROM (SELECT DISTINCT ON (k) w AS __arr_v FROM sb ORDER BY k) __arr), '{}'::text[])"
+        );
+        assert_eq!(
+            array_subqueries("SELECT ARRAY(SELECT o.* FROM sb o ORDER BY 1), ARRAY(TABLE sb)"),
+            "SELECT COALESCE((SELECT array_agg(__arr_v) FROM (SELECT o.* FROM sb o ORDER BY 1) AS __arr(__arr_v)), '{}'::text[]), \
+             COALESCE((SELECT array_agg(__arr_v) FROM (SELECT * FROM sb) AS __arr(__arr_v)), '{}'::text[])"
+        );
+        // Sorted by the item's own name.
+        assert_eq!(
+            array_subqueries("SELECT ARRAY(SELECT w + 1 AS q FROM sb ORDER BY q DESC)"),
+            "SELECT COALESCE((SELECT array_agg(q) FROM (SELECT w + 1 AS q FROM sb ORDER BY q DESC) __arr), '{}'::text[])"
+        );
+        assert_eq!(
+            array_subqueries("SELECT ARRAY(SELECT w FROM sb UNION SELECT 5 ORDER BY w)"),
+            "SELECT COALESCE((SELECT array_agg(w) FROM (SELECT w AS w FROM sb UNION SELECT 5 ORDER BY w) __arr), '{}'::text[])"
+        );
+        // Of two columns there is no array.
+        for two in ["SELECT ARRAY(SELECT a, b FROM sb)", "SELECT ARRAY(SELECT DISTINCT a, b FROM sb)", "SELECT ARRAY(SELECT 1, 2)"] {
+            assert_eq!(array_subqueries(two), two);
+            assert!(super::array_of_columns(two), "{two}");
+        }
+        assert!(!super::array_of_columns("SELECT ARRAY[1, 2]"));
         // The constructor over elements, and a column named like it: untouched.
         assert_eq!(array_subqueries("SELECT ARRAY[1, 2], my_array(x), 'ARRAY(SELECT 1)'"), "SELECT ARRAY[1, 2], my_array(x), 'ARRAY(SELECT 1)'");
     }
@@ -9382,6 +9547,8 @@ mod multibyte_text_tests {
             ("catalog_syntax", |s| drop(catalog_syntax(s))),
             ("array_subqueries", |s| drop(array_subqueries(s))),
             ("row_assignments", |s| drop(row_assignments(s))),
+            ("values_operands", |s| drop(super::values_operands(s))),
+            ("array_of_columns", |s| { let _ = super::array_of_columns(s); }),
             ("named_windows", |s| drop(named_windows(s))),
             ("derived_column_lists", |s| drop(derived_column_lists(s))),
             ("statement_shorthands", |s| drop(statement_shorthands(s))),

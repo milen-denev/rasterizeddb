@@ -565,6 +565,8 @@ const PLPGSQL_ROWS_FOR_EACH_ROW_AROUND_THE_CALL_SETUP: &[&str] = &[
     "CREATE TABLE pc AS SELECT id, x FROM pt, pf(pt.n) x",
     "CREATE TABLE pc2 AS SELECT id, pf(n) AS y FROM pt",
     "CREATE VIEW pv AS SELECT id, x FROM pt, pf(pt.n) x",
+    "CREATE VIEW pv2 AS SELECT id, pf(n) AS y FROM pt",
+    "CREATE VIEW pv3 AS SELECT id, x FROM pv WHERE x > 10",
 ];
 const PLPGSQL_ROWS_FOR_EACH_ROW_AROUND_THE_CALL: &[Answer] = &[
     ("SELECT id, x FROM pt, pf(pt.n) x ORDER BY id, x", "1|10 / 1|20 / 2|10"),
@@ -580,9 +582,12 @@ const PLPGSQL_ROWS_FOR_EACH_ROW_AROUND_THE_CALL: &[Answer] = &[
     ("SELECT id, (SELECT count(*) FROM pf(pt.n) x, pf(pt.id) y WHERE x < y) AS s FROM pt ORDER BY id", "1|0 / 2|1 / 3|0 / 4|0"),
     ("SELECT id FROM pt WHERE id > 1 AND (SELECT max(x) FROM pf(pt.id) x) = 30", "3"),
     ("SELECT id, x FROM pc WHERE x = 5", ""),
+    ("SELECT id, x FROM pv ORDER BY id, x", "1|10 / 1|20 / 2|10"),
+    ("SELECT id, y FROM pv2 ORDER BY id, y", "1|10 / 1|20 / 2|10"),
+    ("SELECT id, x FROM pv3", "1|20"),
+    ("SELECT pt.id, (SELECT count(*) FROM pv WHERE pv.id = pt.id) AS c FROM pt ORDER BY id", "1|2 / 2|1 / 3|0 / 4|0"),
 ];
-const PLPGSQL_ROWS_FOR_EACH_ROW_AROUND_THE_CALL_REFUSED: &[Refusal] =
-    &[("SELECT id, x FROM pv", "0A000", "a call whose arguments read a column is not supported")];
+const PLPGSQL_ROWS_FOR_EACH_ROW_AROUND_THE_CALL_REFUSED: &[Refusal] = &[];
 
 #[tokio::test(flavor = "multi_thread")]
 async fn plpgsql_rows_for_each_row_around_the_call() {

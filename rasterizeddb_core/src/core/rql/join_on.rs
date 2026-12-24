@@ -28,6 +28,12 @@
 use crate::core::rql::join::{JoinKind, RelationRef, find_keyword, parse_from_clause, split_conjuncts};
 use crate::core::rql::window_join::{is_bare_reference, matching_paren, replace_references};
 
+/// The columns of a table, by its name.
+type ColumnsOf<'a> = &'a dyn Fn(&str) -> Option<Vec<String>>;
+
+/// The nondeterministic collation of a table's column, when it has one.
+type StrengthOf<'a> = &'a dyn Fn(&str, &str) -> Option<crate::core::rql::collation::Strength>;
+
 const CLAUSE_ENDS: &[&str] = &[
     "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "WINDOW", "UNION", "INTERSECT", "EXCEPT",
 ];
@@ -37,6 +43,13 @@ const JOIN_WORDS: &[&str] = &["LEFT", "RIGHT", "FULL", "INNER", "CROSS", "OUTER"
 /// The rewritten statement, or `None` when `sql` has no join operand to
 /// compute or cannot be rewritten faithfully.
 pub(crate) fn rewrite_statement(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
+    rewrite_with(sql, columns_of, &|_, _| None)
+}
+
+/// [`rewrite_statement`], where a join on a column with a nondeterministic
+/// collation and one compared otherwise is on the keys (or the bytes) of both
+/// (`collation_given::joined_sides`). `strength_of` tells a table's column.
+pub(crate) fn rewrite_with(sql: &str, columns_of: ColumnsOf<'_>, strength_of: StrengthOf<'_>) -> Option<String> {
     if !sql.to_ascii_uppercase().contains("JOIN") {
         return None;
     }
@@ -44,7 +57,7 @@ pub(crate) fn rewrite_statement(sql: &str, columns_of: &dyn Fn(&str) -> Option<V
     if crate::core::rql::cte::has_with_clause(trimmed) {
         return None;
     }
-    rewrite_select(trimmed, columns_of)
+    rewrite_select(trimmed, columns_of, strength_of)
 }
 
 fn starts_with_word(text: &str, word: &str) -> bool {
@@ -53,7 +66,7 @@ fn starts_with_word(text: &str, word: &str) -> bool {
         && !t[word.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn rewrite_select(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
+fn rewrite_select(sql: &str, columns_of: ColumnsOf<'_>, strength_of: StrengthOf<'_>) -> Option<String> {
     crate::core::stack_limit::must();
     if !starts_with_word(sql, "SELECT") {
         return None;
@@ -78,7 +91,7 @@ fn rewrite_select(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -
         }
         let open = source.len() - t.len();
         let close = matching_paren(source, open)?;
-        let inner = rewrite_select(&source[open + 1..close], columns_of)?;
+        let inner = rewrite_select(&source[open + 1..close], columns_of, strength_of)?;
         return Some(format!(
             "{}{}{}{}",
             &sql[..source_at],
@@ -104,7 +117,7 @@ fn rewrite_select(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -
         }
         let crossed = pieces.iter().map(|p| p.trim()).collect::<Vec<_>>().join(" CROSS JOIN ");
         let respelled = format!("{} {} {}", &sql[..source_at], crossed, &sql[source_end..]);
-        return rewrite_select(&respelled, columns_of);
+        return rewrite_select(&respelled, columns_of, strength_of);
     }
 
     // The relations, in order, and where each one's text and `ON` are.
@@ -137,6 +150,16 @@ fn rewrite_select(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -
                 continue;
             };
             let sides = [term[..eq].trim(), term[eq + 1..].trim()];
+            let alike = crate::core::rql::collation_given::joined_sides(sides, &|side| {
+                let (label, column) = is_bare_reference(side).then(|| side.rsplit_once('.')).flatten()?;
+                let label = label.trim_matches('"');
+                let relation = relations.iter().find(|r| r.label.trim_matches('"').eq_ignore_ascii_case(label))?;
+                strength_of(&relation.table, column.trim_matches('"'))
+            });
+            let sides = match &alike {
+                Some([left, right]) => [left.as_str(), right.as_str()],
+                None => sides,
+            };
             // `x = ANY (b.arr)` is a quantified comparison, not an equality
             // with an operand to compute: as `b.__j0 = ANY (b.arr)` its
             // derived table failed ("function 'ANY' is not supported yet").

@@ -26,6 +26,15 @@ type Kept = Arc<Watch>;
 
 tokio::task_local! {
     static KEPT: Option<Kept>;
+    /// Set while a relation's rows are gathered in their order ([`in_turn`]).
+    static IN_TURN: ();
+}
+
+/// Runs a read whose rows are stored, for a statement that is watched to read
+/// them again: its scans read in the table's order, or "the rows before" one
+/// that fails would be others. An error of its own still fails it whole.
+pub(crate) fn in_turn<F: Future>(fut: F) -> impl Future<Output = F::Output> {
+    IN_TURN.scope((), fut)
 }
 
 /// Runs `fut`; its output, and the error its rows end at, if they do.
@@ -88,9 +97,11 @@ pub(crate) fn scan_ends_at_an_error(on: bool) {
     });
 }
 
-/// Whether the scan that asks was told so ([`scan_ends_at_an_error`]).
+/// Whether the scan that asks was told so ([`scan_ends_at_an_error`]), or its
+/// rows are gathered in their order ([`in_turn`]).
 pub(crate) fn scans() -> bool {
-    KEPT.try_with(|kept| kept.as_ref().is_some_and(|kept| kept.scans.load(Ordering::Relaxed))).unwrap_or(false)
+    IN_TURN.try_with(|()| ()).is_ok()
+        || KEPT.try_with(|kept| kept.as_ref().is_some_and(|kept| kept.scans.load(Ordering::Relaxed))).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -105,6 +116,11 @@ mod tests {
         assert_eq!(late.as_deref(), Some("division by zero"));
         let (kept, late) = watching(apart(async { keep("division by zero") })).await;
         assert!(!kept);
+        assert_eq!(late, None);
+        // A relation gathered in order keeps no error.
+        assert!(!scans());
+        let (kept, late) = watching(in_turn(apart(async { scans() && !keep("division by zero") }))).await;
+        assert!(kept);
         assert_eq!(late, None);
         let (kept, late) = watching(async { keep("57014: canceling statement due to user request") }).await;
         assert!(!kept);

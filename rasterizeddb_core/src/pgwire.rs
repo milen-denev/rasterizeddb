@@ -268,6 +268,8 @@ mod query_shape_tests;
 mod statement_forms_tests;
 #[cfg(test)]
 mod right_answers_tests;
+#[cfg(test)]
+mod r11_query_tests;
 mod fixed_rows;
 mod native_session;
 #[cfg(test)]
@@ -8194,6 +8196,15 @@ fn relation_column_names_carried(database: &Database, name: &str) -> Option<Vec<
     Some(names)
 }
 
+/// `join_on` over the tables of `database`.
+fn joined_operands(database: &Database, sql: &str) -> Option<String> {
+    use crate::core::rql::collation;
+    crate::core::rql::join_on::rewrite_with(sql, &|name| relation_column_names_carried(database, name), &|table, column| {
+        let view = database.schema_view(table.trim_matches('"'))?;
+        Some(collation::of(column, &view.schema().fields)).filter(|strength| !strength.is_binary())
+    })
+}
+
 /// The box hides the future's type, as `executor::execute_attempt`'s does: a
 /// describe reads views and subqueries down to a table's counters, and
 /// spelled out that nests past the compiler's recursion limit where a
@@ -8269,6 +8280,7 @@ async fn describe_query_text(
     let flat = crate::core::search::sql::rewrite_query(database, &flat).unwrap_or(flat);
     let flat = byte_collations::written_out(database, &flat).unwrap_or(flat);
     let flat = crate::core::rql::collated::given_in_the_list(&flat).unwrap_or(flat);
+    let flat = crate::core::rql::collation_given::given(&flat).ok().flatten().unwrap_or(flat);
     let mut catalog = crate::core::sql_scan::catalog_syntax(&flat).into_owned();
     if let std::borrow::Cow::Owned(text) = crate::core::sql_scan::plain_branch_parentheses(&catalog) {
         catalog = text;
@@ -8448,6 +8460,14 @@ async fn describe_query_text(
     let mut expanded_views;
     let stmt = match crate::core::rql::views::expand(database, stmt, None, Default::default()).await {
         Ok(Some(text)) => {
+            // One run for each row of the view's query, as its rows.
+            let text = if crate::core::rql::functions::may_call_for_rows(database, &text) {
+                let moved = Box::pin(crate::core::rql::functions::set_calls(database, &text, None)).await;
+                let text = moved.ok().flatten().unwrap_or(text);
+                crate::core::rql::functions::described_calls(database, &text).await.unwrap_or(text)
+            } else {
+                text
+            };
             // A function a view's query calls, as the execute path puts it in.
             expanded_views = match crate::core::rql::functions::inline_calls(database, &text, None, None, false).await {
                 Ok(Some(inlined)) => inlined,
@@ -8600,7 +8620,7 @@ async fn describe_query_text(
         each(stmt, &|sql| crate::core::rql::nested_join::rewrite_statement(sql, &|name| relation_column_names(database, name)));
     let stmt = nested_join.as_deref().unwrap_or(stmt);
     let join_on =
-        each(stmt, &|sql| crate::core::rql::join_on::rewrite_statement(sql, &|name| relation_column_names_carried(database, name)));
+        each(stmt, &|sql| joined_operands(database, sql));
     let stmt = join_on.as_deref().unwrap_or(stmt);
     let distinct_on = each(stmt, &crate::core::rql::distinct_on::rewrite_statement);
     let stmt = distinct_on.as_deref().unwrap_or(stmt);
@@ -13711,6 +13731,11 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::rql::collated::given_in_the_list(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // The same of a condition, an `ORDER BY` or a `GROUP BY`
+    // (`rql::collation_given`).
+    if let Some(text) = crate::core::rql::collation_given::given(&stmt).map_err(|e| ("0A000", e))? {
+        stmt = Cow::Owned(text);
+    }
     // `pg_catalog.` qualifiers, `OPERATOR(pg_catalog.~)`, a byte-order
     // `COLLATE` and the visibility tests, as `psql` and drivers write them
     // (`sql_scan::catalog_syntax`).
@@ -13906,6 +13931,9 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Cow::Owned(text) = crate::core::sql_scan::array_subqueries(&stmt) {
         stmt = Cow::Owned(text);
     }
+    if crate::core::sql_scan::array_of_columns(&stmt) {
+        return Err(("42601", "subquery must return only one column".to_string()));
+    }
     // `FROM t, (SELECT …) x` as a CROSS JOIN (`subquery::comma_derived_tables`).
     let comma = crate::core::rql::subquery::comma_derived_tables(&stmt);
     take(&mut stmt, comma);
@@ -14085,7 +14113,7 @@ fn relational_rewrites(sql: &str, database: &Database) -> Result<Option<String>,
         each(&stmt, &|sql| crate::core::rql::nested_join::rewrite_statement(sql, &|name| relation_column_names(database, name)));
     take(&mut stmt, nested_join);
     let join_on =
-        each(&stmt, &|sql| crate::core::rql::join_on::rewrite_statement(sql, &|name| relation_column_names_carried(database, name)));
+        each(&stmt, &|sql| joined_operands(database, sql));
     take(&mut stmt, join_on);
     // `DISTINCT ON` over a join or with an aggregate or a window: the same
     // statement over a derived table, before anything reads its table set
@@ -15635,6 +15663,7 @@ where
         return Box::pin(view_locks::run(database, state, stream, stmt, reader, result_formats, omit_description)).await;
     }
     let expanded_views;
+    let _kept_view_rows;
     let mut stores_read = false;
     let stmt = if database.has_table(crate::core::rql::views::VIEW_TABLE) {
         let session = crate::core::rql::view_marks::Who {
@@ -15664,6 +15693,31 @@ where
                 {
                     return fail_statement(state, stream, "0A000", message).await;
                 }
+                // One in PL/pgSQL that gives rows for each row of the view's
+                // query: run for each, as the statement's own were. What it
+                // is beside is read as the session, so for one that may read
+                // all; another role's is refused below, as it was.
+                let text = if reader.is_none() && crate::core::rql::functions::may_call_for_rows(database, &text) {
+                    let text = match rewrite_statement_text(database, &text) {
+                        Ok(again) => again.into_owned(),
+                        Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+                    };
+                    let text = match Box::pin(crate::core::rql::functions::set_calls(database, &text, state.current_tx())).await {
+                        Ok(moved) => moved.unwrap_or(text),
+                        Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+                    };
+                    match Box::pin(trigger_exec::run_by_row(database, state, &text)).await? {
+                        Ok(None) => text,
+                        Ok(Some((with_rows, rows))) => {
+                            crate::core::rql::statement_snapshot::rewind(snapshots_before);
+                            _kept_view_rows = rows;
+                            with_rows
+                        }
+                        Err((code, message)) => return fail_statement(state, stream, &code, &message).await,
+                    }
+                } else {
+                    text
+                };
                 // A function a view's query calls is put in here: the view's
                 // text is new to this statement, and its calls were not there
                 // when the statement's own were put in. EXECUTE is asked of
@@ -16399,6 +16453,13 @@ where
         }
         None => stmt,
     };
+    if let Some((code, message)) = crate::core::rql::table_column_lists::unread_array(database, stmt) {
+        if let Some(c) = &catalog {
+            crate::core::rql::cte::drop_temps(database, &c.temps, effective_tx).await;
+        }
+        fail_statement(state, stream, code, &message).await?;
+        return Ok(());
+    }
     // A correlated scalar subquery (`(SELECT max(v) FROM u WHERE u.k =
     // t.k)`), as the `LATERAL` join it means (`rql::correlated`), before the
     // passes that materialise such joins.

@@ -631,6 +631,9 @@ async fn a_condition_that_fails_at_a_late_row_gives_the_rows_before_it() {
             ("SELECT id FROM lw WHERE 60000 / (15001 - id) <> 7", 13920, "14992,14993,14994,14995,14996", 4),
             ("SELECT id FROM lw WHERE 60000 / (15001 - id) <> 7 LIMIT 14000", 13920, "14992,14993,14994,14995,14996", 4),
             ("SELECT id, 60000 / (15001 - id) FROM lw WHERE id > 10", 14985, "14996,14997,14998,14999,15000", 0),
+            // The rows of an item, which are stored first, keep their order.
+            ("WITH l AS (SELECT id FROM lw) SELECT id FROM l WHERE 60000 / (15001 - id) <> 7", 13920, "14992,14993,14994,14995,14996", 4),
+            ("SELECT id FROM (SELECT id FROM lw) l WHERE 60000 / (15001 - id) <> 7", 13920, "14992,14993,14994,14995,14996", 4),
             ("SELECT id, 60000 / (15002 - id) FROM lw WHERE 60000 / (15001 - id) <> 7", 13920, "14992,14993,14994,14995,14996", 4),
         ] {
             ok(&db, &mut s, "BEGIN").await;

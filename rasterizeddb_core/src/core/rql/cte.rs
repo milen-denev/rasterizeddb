@@ -3018,7 +3018,7 @@ async fn materialize_inner(
                 .await
                 .map(|rows| (rows, scales))
         } else {
-            crate::core::rql::executor::run_query_rows_held(body, database, tx).await
+            rows_to_store(body, sql, database, tx).await
         }
         .map_err(|e| format!("the WITH clause '{}' failed: {}", def.name, e))?;
 
@@ -4055,6 +4055,24 @@ async fn count_rows_of(
     Ok((temp, rewritten))
 }
 
+/// The rows of `query`, a relation of `statement`: in their tables' order
+/// where the statement's own are read in parts and one of them may fail
+/// (`row::late_error`).
+async fn rows_to_store(
+    query: &str,
+    statement: &str,
+    database: &Arc<Database>,
+    tx: crate::core::mvcc::transaction::TxId,
+) -> Result<(HeldRows, Option<Vec<u32>>), String> {
+    let read = crate::core::rql::executor::run_query_rows_held(query, database, tx);
+    if crate::core::row::late_error::watched() && crate::core::rql::executor::may_fail(statement) {
+        // (Apart: an error of the item's own ends the statement, not its rows.)
+        let read = crate::core::row::late_error::apart(read);
+        return Box::pin(crate::core::row::late_error::in_turn(read)).await;
+    }
+    read.await
+}
+
 /// [`materialize_query`] for a query that reads relations only.
 async fn build_derived(
     query: &str,
@@ -4063,7 +4081,7 @@ async fn build_derived(
     database: &Arc<Database>,
     tx: crate::core::mvcc::transaction::TxId,
 ) -> Result<String, String> {
-    let (rows, scales) = crate::core::rql::executor::run_query_rows_held(query, database, tx)
+    let (rows, scales) = rows_to_store(query, statement, database, tx)
         .await
         .map_err(|e| {
             // A value's input error is PostgreSQL's own words, unwrapped:

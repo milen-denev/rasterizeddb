@@ -80,7 +80,7 @@ pub(crate) fn qualify(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>
     }
     let lead = sql.len() - head.len();
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    let mut ctx = Ctx { sql, columns_of, edits: &mut edits, ctes: Vec::new(), within_stars: 0 };
+    let mut ctx = Ctx { sql, columns_of, edits: &mut edits, ctes: Vec::new(), within_stars: 0, functions: false };
     if with {
         ctx.with_statement(lead)?;
     } else if starts_word(head, "SELECT") {
@@ -115,7 +115,42 @@ pub(crate) fn qualify(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>
 /// read as the columns of its relations; `None` where they are not all known.
 pub(super) fn output_columns(sql: &str, start: usize, end: usize, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<Vec<String>> {
     let mut edits = Vec::new();
-    Ctx { sql, columns_of, edits: &mut edits, ctes: Vec::new(), within_stars: 0 }.output_of(start, end, &[])
+    Ctx { sql, columns_of, edits: &mut edits, ctes: Vec::new(), within_stars: 0, functions: true }.output_of(start, end, &[])
+}
+
+/// Each query of the `WITH` clause `sql` begins with, and its columns where
+/// they are known.
+pub(super) fn with_columns(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Vec<(String, Option<Vec<String>>)> {
+    let head = sql.trim_start();
+    if !starts_word(head, "WITH") {
+        return Vec::new();
+    }
+    let mut edits = Vec::new();
+    let mut ctx = Ctx { sql, columns_of, edits: &mut edits, ctes: Vec::new(), within_stars: 0, functions: true };
+    match ctx.with_statement(sql.len() - head.len()) {
+        Some(()) => ctx.ctes,
+        None => Vec::new(),
+    }
+}
+
+/// The columns of the call `text` of a function that gives rows, under the
+/// name `alias`; `None` for one not known here.
+fn function_columns(text: &str, open: usize, alias: &str) -> Option<Vec<String>> {
+    // One column, which goes by the relation's name.
+    const NAMED: &[&str] =
+        &["generate_series", "generate_subscripts", "unnest", "regexp_split_to_table", "string_to_table", "json_object_keys", "jsonb_object_keys"];
+    const VALUE: &[&str] = &["json_array_elements", "jsonb_array_elements", "json_array_elements_text", "jsonb_array_elements_text"];
+    const EACH: &[&str] = &["json_each", "jsonb_each", "json_each_text", "jsonb_each_text"];
+    let name = text[..open].trim().to_ascii_lowercase();
+    let is = |names: &[&str]| names.contains(&name.as_str());
+    if is(NAMED) {
+        let several = name == "unnest" && split_top_level(&text[open + 1..matching_close(text, open)?], b',').len() > 1;
+        return (!several).then(|| vec![folded(alias)]);
+    }
+    if is(VALUE) {
+        return Some(vec!["value".to_string()]);
+    }
+    is(EACH).then(|| vec!["key".to_string(), "value".to_string()])
 }
 
 /// [`without_only`] over `database`'s partitioned tables, for the pass that
@@ -357,6 +392,8 @@ struct Ctx<'a, 'e> {
     ctes: Vec<(String, Option<Vec<String>>)>,
     /// How many `*` are being read within each other ([`Ctx::output_of`]).
     within_stars: u8,
+    /// Whether the columns of the functions in a `FROM` list are asked for.
+    functions: bool,
 }
 
 /// `*` within `*` read this deep and no deeper: each level reads its query
@@ -457,6 +494,10 @@ impl Ctx<'_, '_> {
             if body_at < close && starts_word(&sql[body_at..close], "SELECT") {
                 self.query(body_at, close, &[], false);
                 columns = self.output_of(body_at, close, &[]);
+            } else if self.functions && starts_word(&sql[body_at..close], "VALUES") {
+                let row = past(body_at + "VALUES".len());
+                let end = matching_close(sql, row).filter(|_| sql[row..].starts_with('('));
+                columns = end.map(|end| (1..=split_top_level(&sql[row + 1..end], b',').len()).map(|n| format!("column{n}")).collect());
             }
             if recursive {
                 self.ctes.pop();
@@ -683,7 +724,16 @@ impl Ctx<'_, '_> {
             }
             if i == 0 || text[i..].trim_start().starts_with('(') {
                 self.arguments(text, text_at, outers, before);
-                return None;
+                if i == 0 || !self.functions {
+                    return None;
+                }
+                let open = i + (text[i..].len() - text[i..].trim_start().len());
+                let after = text[matching_close(text, open)? + 1..].trim_start();
+                if starts_word(after, "WITH") {
+                    return None;
+                }
+                let alias = alias_of(after).unwrap_or_else(|| text[..i].to_string());
+                return self.aliased(function_columns(text, open, &alias), after, &alias);
             }
             let name = &text[..i];
             let last = name.rsplit('.').next().unwrap_or(name);
