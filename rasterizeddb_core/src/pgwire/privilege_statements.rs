@@ -1198,7 +1198,7 @@ async fn check_reading(
         // the owner must hold them on every relation under it, so revoking
         // them from the owner closes the view too.
         if let Some(view) = view
-            && let Some(refusal) = Box::pin(view_owner_refusal(database, &rows, tx, &view, privilege, 0)).await
+            && let Some(refusal) = Box::pin(view_owner_refusal(database, &rows, tx, me, &view, privilege, 0)).await
         {
             return Some(refusal);
         }
@@ -1820,12 +1820,14 @@ const VIEW_DEPTH: usize = 32;
 
 /// The refusal when `view`'s owner lacks `privilege` on a relation its query
 /// reads, following views under it with their own owners' rights; `None`
-/// when the owner holds every one. An unowned view, a view nested past
+/// when the owner holds every one. `reader`'s rights are asked for what a view
+/// `WITH (security_invoker = true)` reads. An unowned view, a view nested past
 /// [`VIEW_DEPTH`], or a catalogue that cannot be read refuses.
 fn view_owner_refusal<'a>(
     database: &'a Arc<Database>,
     rows: &'a [AclRow],
     tx: Option<TxId>,
+    reader: &'a str,
     view: &'a crate::core::rql::views::ViewDef,
     privilege: &'a str,
     depth: usize,
@@ -1837,7 +1839,11 @@ fn view_owner_refusal<'a>(
         let Some(owner) = privileges::owner_of(rows, &view.name) else {
             return Some(("42501", format!("permission denied for view {}: it has no owner", view.name)));
         };
-        if crate::auth::lookup_role_in(database, owner, tx).await.is_some_and(|r| r.is_superuser) {
+        // One `WITH (security_invoker = true)` is read with its reader's
+        // rights, also through a view that is not, as in PostgreSQL.
+        let owner = if view.invoker { reader } else { owner };
+        let superuser = crate::auth::lookup_role_in(database, owner, tx).await.is_some_and(|r| r.is_superuser);
+        if superuser && (view.invoker || !database.views.has_invokers()) {
             return None;
         }
         let spaced = crate::core::sql_scan::spaced_identifiers(&view.definition);
@@ -1846,17 +1852,19 @@ fn view_owner_refusal<'a>(
             if r.name.starts_with("__") || !relation_exists(database, &r.name, tx).await {
                 continue;
             }
-            if !privileges::allows(rows, owner, &r.name, privilege)
+            if !superuser
+                && !privileges::allows(rows, owner, &r.name, privilege)
                 && !(privilege == "SELECT" && reads_suffice(database, rows, tx, owner, &r.name, definition, privilege).await)
             {
-                return Some((
-                    "42501",
-                    format!("permission denied for table {}: the owner of view {} does not hold {privilege} on it", r.name, view.name),
-                ));
+                let message = match view.invoker {
+                    true => format!("permission denied for table {}", r.name),
+                    false => format!("permission denied for table {}: the owner of view {} does not hold {privilege} on it", r.name, view.name),
+                };
+                return Some(("42501", message));
             }
             match crate::core::rql::views::lookup(database, &r.name, tx).await {
                 Ok(Some(inner)) => {
-                    if let Some(refusal) = view_owner_refusal(database, rows, tx, &inner, privilege, depth + 1).await {
+                    if let Some(refusal) = view_owner_refusal(database, rows, tx, reader, &inner, privilege, depth + 1).await {
                         return Some(refusal);
                     }
                 }
@@ -1891,7 +1899,7 @@ pub(super) async fn row_lock_refusal(database: &Arc<Database>, state: &SessionSt
             return Some(("42501", format!("permission denied for {noun} {name}")));
         }
         if let Some(view) = view
-            && let Some(refusal) = view_owner_refusal(database, &rows, tx, &view, "UPDATE", 0).await
+            && let Some(refusal) = view_owner_refusal(database, &rows, tx, me, &view, "UPDATE", 0).await
         {
             return Some(refusal);
         }
@@ -1972,7 +1980,7 @@ pub(crate) async fn definer_refusal_of(
                 }
                 match crate::core::rql::views::lookup(database, &r.name, tx).await {
                     Ok(Some(view)) => {
-                        if let Some(refusal) = view_owner_refusal(database, &rows, tx, &view, "SELECT", 0).await {
+                        if let Some(refusal) = view_owner_refusal(database, &rows, tx, owner, &view, "SELECT", 0).await {
                             return Some(refusal);
                         }
                     }

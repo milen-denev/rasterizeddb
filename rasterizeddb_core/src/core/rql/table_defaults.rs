@@ -357,7 +357,9 @@ async fn may_use(database: &Arc<Database>, default: &ColumnDefault, tx: TxId) ->
 /// it written out.
 async fn is_held(database: &Arc<Database>, role: &str, text: &str, tx: Option<TxId>) -> Result<bool, String> {
     use super::{functions, policies, views};
-    let expanded = match views::expand(database, text, tx, views::ExpandOptions::default()).await.map_err(said)? {
+    let marks = super::view_marks::Marks::new(database);
+    let options = views::ExpandOptions { marks: Some(&marks), ..Default::default() };
+    let expanded = match views::expand(database, text, tx, options).await.map_err(said)? {
         Some(expanded) => functions::inline_calls(database, &expanded, tx, None, true).await.map_err(said)?.or(Some(expanded)),
         None => None,
     };

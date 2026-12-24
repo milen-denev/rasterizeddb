@@ -290,3 +290,160 @@ async fn a_row_without_a_parent_may_be_written_with_the_key_it_has() {
         assert_eq!(code_or_rows(&db, &mut s, sql).await, answer, "{sql}");
     }
 }
+
+/// Acts as `role`, no superuser, from now on; `None` is the superuser.
+fn act_as(s: &mut Session, role: Option<&str>) {
+    s.state.session_user = None;
+    s.state.principal = match role {
+        Some(name) => Principal { name: name.to_string(), superuser: false, authenticated: true },
+        None => Principal { name: "rasterized".to_string(), superuser: true, authenticated: false },
+    };
+}
+
+/// Each of `asked`: the role, the statement, and its rows or its error.
+async fn asked_as(db: &Arc<Database>, s: &mut Session, asked: &[(Option<&str>, &str, &str)]) {
+    for (role, sql, answer) in asked {
+        act_as(s, *role);
+        assert_eq!(code_or_rows(db, s, sql).await, *answer, "as {role:?}: {sql}");
+    }
+    act_as(s, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_reads_under_its_owners_policies() {
+    let db = db().await;
+    let mut s = session(&db);
+    let (own, mgr, rd, by) = (Some("own"), Some("mgr"), Some("rd"), Some("by"));
+    for sql in [
+        "CREATE ROLE own LOGIN PASSWORD 'pw'",
+        "CREATE ROLE mgr LOGIN PASSWORD 'pw'",
+        "CREATE ROLE rd LOGIN PASSWORD 'pw'",
+        "CREATE ROLE by LOGIN PASSWORD 'pw' BYPASSRLS",
+        "GRANT CREATE ON SCHEMA public TO own, mgr, by",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    asked_as(&db, &mut s, &[
+        (own, "CREATE TABLE docs (id int PRIMARY KEY, who text)", ""),
+        (own, "INSERT INTO docs VALUES (1, 'rd'), (2, 'mgr'), (3, 'x')", ""),
+        (own, "ALTER TABLE docs ENABLE ROW LEVEL SECURITY", ""),
+        (own, "CREATE POLICY own_rows ON docs USING (who = current_user)", ""),
+        (own, "CREATE POLICY of_mgr ON docs TO mgr USING (id >= 3)", ""),
+        (own, "GRANT SELECT ON docs TO mgr, rd, by", ""),
+        (own, "CREATE VIEW v_own AS SELECT * FROM docs", ""),
+        (own, "CREATE VIEW v_inv WITH (security_invoker = true) AS SELECT * FROM docs", ""),
+        (own, "GRANT SELECT ON v_own, v_inv TO mgr, rd, by", ""),
+        (mgr, "CREATE VIEW v_mgr AS SELECT * FROM docs", ""),
+        (mgr, "CREATE VIEW v_nest AS SELECT * FROM v_own", ""),
+        (mgr, "CREATE VIEW v_nest_inv AS SELECT * FROM v_inv", ""),
+        (mgr, "CREATE VIEW v_two AS SELECT d.id, (SELECT count(*) FROM docs) AS n FROM docs d", ""),
+        (mgr, "CREATE FUNCTION cnt() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM docs'", ""),
+        (mgr, "CREATE VIEW v_fn AS SELECT cnt() AS n", ""),
+        (mgr, "GRANT SELECT ON v_mgr, v_nest, v_nest_inv, v_two, v_fn TO rd", ""),
+        (by, "CREATE VIEW v_by AS SELECT * FROM docs", ""),
+        (by, "GRANT SELECT ON v_by TO rd", ""),
+    ])
+    .await;
+    asked_as(&db, &mut s, &[
+        (rd, "SELECT id FROM docs ORDER BY 1", "1"),
+        (rd, "SELECT id FROM v_own ORDER BY 1", "1;2;3"),
+        (rd, "SELECT id FROM v_inv ORDER BY 1", "1"),
+        // `current_user` in a policy is the reader, whoever's policy it is.
+        (rd, "SELECT id FROM v_mgr ORDER BY 1", "1;3"),
+        (mgr, "SELECT id FROM v_mgr ORDER BY 1", "2;3"),
+        (rd, "SELECT id FROM v_nest ORDER BY 1", "1;2;3"),
+        (rd, "SELECT id FROM v_nest_inv ORDER BY 1", "1"),
+        (rd, "SELECT id, n FROM v_two ORDER BY 1", "1|2;3|2"),
+        // A function a view calls reads as who calls it.
+        (rd, "SELECT n FROM v_fn", "1"),
+        (rd, "SELECT id FROM v_by ORDER BY 1", "1;2;3"),
+        // Beside the view the reader reads as itself.
+        (rd, "SELECT d.id, m.id FROM docs d RIGHT JOIN v_mgr m ON m.id = d.id ORDER BY 2", "1|1;NULL|3"),
+        (rd, "SELECT id, (SELECT count(*) FROM docs) FROM v_mgr ORDER BY 1", "1|1;3|1"),
+        (rd, "SELECT id FROM v_mgr WHERE id IN (SELECT id + 2 FROM docs)", "3"),
+        (rd, "SELECT count(*) FROM (SELECT id FROM docs) view_reads_0_0", "1"),
+        // The owner's policies hold a superuser too.
+        (None, "SELECT id FROM v_mgr ORDER BY 1", "3"),
+        (None, "SELECT id FROM v_inv ORDER BY 1", "1;2;3"),
+        (None, "SELECT id FROM v_nest_inv ORDER BY 1", "1;2;3"),
+        (None, "SELECT count(*) FROM docs", "3"),
+        (mgr, "GRANT SELECT ON v_mgr TO own", ""),
+        (own, "SELECT id FROM v_mgr", "3"),
+        (own, "ALTER TABLE docs FORCE ROW LEVEL SECURITY", ""),
+        (rd, "SELECT id FROM v_own", "1"),
+        (None, "SELECT count(*) FROM v_own", "0"),
+        (own, "ALTER TABLE docs NO FORCE ROW LEVEL SECURITY", ""),
+        // A policy that reads a view reads it as its owner does.
+        (None, "CREATE TABLE other (id int, d int)", ""),
+        (None, "INSERT INTO other VALUES (1, 1), (2, 2), (3, 3)", ""),
+        (None, "GRANT SELECT ON other TO rd", ""),
+        (None, "ALTER TABLE other ENABLE ROW LEVEL SECURITY", ""),
+        (None, "CREATE POLICY o ON other USING (d IN (SELECT id FROM v_mgr))", ""),
+        (rd, "SELECT id FROM other ORDER BY 1", "1;3"),
+        // Rights: those of the owner, or of the reader.
+        (own, "REVOKE SELECT ON docs FROM rd", ""),
+        (rd, "SELECT id FROM v_mgr ORDER BY 1", "1;3"),
+        (rd, "SELECT id FROM v_inv", "42501"),
+        (rd, "SELECT id FROM v_nest_inv", "42501"),
+        (own, "ALTER VIEW v_inv SET (security_invoker = false)", ""),
+        (rd, "SELECT id FROM v_inv ORDER BY 1", "1;2;3"),
+        (rd, "ALTER VIEW v_inv SET (security_invoker = true)", "42501"),
+        (own, "ALTER VIEW v_own SET (security_invoker)", ""),
+        (rd, "SELECT id FROM v_own", "42501"),
+        (own, "SELECT array_to_string(reloptions, ',') FROM pg_class WHERE relname = 'v_own'", "security_invoker=true"),
+        (own, "ALTER VIEW v_own RESET (security_invoker)", ""),
+        (own, "SELECT count(*) FROM pg_class WHERE relname = 'v_own' AND reloptions IS NULL", "1"),
+        (rd, "SELECT count(*) FROM v_own", "3"),
+        (own, "CREATE VIEW v_no WITH (nope = 1) AS SELECT 1 AS a", "22023"),
+        (own, "CREATE VIEW v_no WITH (security_invoker = 7) AS SELECT 1 AS a", "22023"),
+        (own, "ALTER VIEW v_own SET (nope = 1)", "22023"),
+    ])
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_of_a_partitioned_table_reads_under_its_owners_policies() {
+    let db = db().await;
+    let mut s = session(&db);
+    let (ra, rb) = (Some("ra"), Some("rb"));
+    for sql in [
+        "CREATE ROLE ra LOGIN PASSWORD 'pw'",
+        "CREATE ROLE rb LOGIN PASSWORD 'pw'",
+        "CREATE TABLE pd (id int, who text) PARTITION BY RANGE (id)",
+        "CREATE TABLE pd1 PARTITION OF pd FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE pd2 PARTITION OF pd FOR VALUES FROM (10) TO (20)",
+        "INSERT INTO pd VALUES (1, 'ra'), (2, 'rb'), (11, 'ra'), (12, 'rb'), (13, 'x')",
+        "ALTER TABLE pd ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY own ON pd USING (who = current_user)",
+        "CREATE POLICY big ON pd TO rb USING (id > 12)",
+        "GRANT SELECT ON pd TO ra, rb",
+        "CREATE VIEW vp AS SELECT id, who FROM pd",
+        "ALTER VIEW vp OWNER TO rb",
+        "GRANT SELECT ON vp TO ra",
+        "CREATE TABLE sink (id int) PARTITION BY RANGE (id)",
+        "CREATE TABLE s1 PARTITION OF sink FOR VALUES FROM (0) TO (12)",
+        "CREATE TABLE s2 PARTITION OF sink FOR VALUES FROM (12) TO (100)",
+        "GRANT ALL ON sink TO ra",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    asked_as(&db, &mut s, &[
+        (ra, "SELECT id FROM vp ORDER BY id", "1;11;13"),
+        (ra, "SELECT id FROM vp WHERE id > 5 ORDER BY id", "11;13"),
+        (ra, "SELECT p.id, v.id FROM pd p JOIN vp v ON v.id = p.id ORDER BY 1", "1|1;11|11"),
+        // A WITH item is not the table a view names.
+        (ra, "WITH pd AS (SELECT 99 AS id) SELECT id FROM vp UNION ALL SELECT id FROM pd ORDER BY 1", "1;11;13;99"),
+        (ra, "INSERT INTO sink SELECT id FROM vp", ""),
+        (ra, "SELECT id FROM sink ORDER BY id", "1;11;13"),
+        (None, "SELECT id FROM vp ORDER BY 1", "13"),
+        (None, "CREATE MATERIALIZED VIEW mv AS SELECT id FROM vp", ""),
+        (None, "SELECT id FROM mv", "13"),
+        (None, "REFRESH MATERIALIZED VIEW mv", ""),
+        (None, "SELECT id FROM mv", "13"),
+        (None, "CREATE TABLE ct AS SELECT id FROM vp", ""),
+        (None, "SELECT count(*) FROM ct", "1"),
+        // Row locks do not go through it.
+        (None, "SELECT id FROM vp FOR UPDATE", "0A000"),
+    ])
+    .await;
+}

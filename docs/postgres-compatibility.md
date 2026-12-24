@@ -1702,6 +1702,12 @@ the native protocol, and the MySQL and SQL Server front ends.
     itself. The rows it adds or changes are written a row at a time.
   - `MERGE` matches the rows the `SELECT` policies show. An `UPDATE` or a
     `DELETE` of one the role may read and not write is an error (42501).
+  - What a view reads is held to the policies of the view's owner, a
+    superuser's read of the view too; `current_user` in a policy is still the
+    reader. A view made `WITH (security_invoker = true)`, or changed with
+    `ALTER VIEW … SET (security_invoker = true)`, reads with its reader's
+    policies and privileges, through another view as well. `security_barrier`
+    and `check_option` are refused.
 - **Introspection:**
   - `pg_roles`, `pg_authid`, `pg_auth_members`, `pg_class.relacl` and
     `relrowsecurity`, `pg_policy` and `pg_default_acl`, so psql's `\du`,

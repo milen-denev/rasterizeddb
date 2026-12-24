@@ -46,6 +46,10 @@ pub const VIEW_TABLE: &str = "__rdb_views";
 const VIEW_TABLE_DDL: &str = "CREATE TABLE __rdb_views (name TEXT PRIMARY KEY, kind TEXT NOT NULL, \
      definition TEXT NOT NULL, columns TEXT NOT NULL, deps TEXT NOT NULL)";
 
+/// The `kind` of a view `WITH (security_invoker = true)`. A version that does
+/// not know it reads its first letter, a view's.
+const INVOKER: &str = "vi";
+
 /// How deep views may be nested in one another before expansion stops: a
 /// cycle (which `CREATE` refuses, but a rename could make) ends here rather
 /// than looping.
@@ -55,6 +59,8 @@ const MAX_DEPTH: usize = 32;
 #[derive(Default)]
 pub struct ViewRegistry {
     names: dashmap::DashMap<String, ()>,
+    /// Whether one of them is `WITH (security_invoker = true)`, or was.
+    invokers: std::sync::atomic::AtomicBool,
     /// When the names were last read from the catalogue table, in
     /// milliseconds since the Unix epoch; 0 before the first read.
     loaded_at: AtomicU64,
@@ -80,8 +86,16 @@ impl ViewRegistry {
         self.names.contains_key(name)
     }
 
-    fn note(&self, name: &str) {
-        self.names.insert(name.to_string(), ());
+    fn note(&self, view: &ViewDef) {
+        self.names.insert(view.name.clone(), ());
+        if view.invoker {
+            self.invokers.store(true, Ordering::Release);
+        }
+    }
+
+    /// Whether a view here may be read with its reader's rights.
+    pub(crate) fn has_invokers(&self) -> bool {
+        self.invokers.load(Ordering::Acquire)
     }
 
     /// Whether `sql` may name a view: one of the names appears in it.
@@ -146,6 +160,9 @@ pub struct ViewDef {
     pub deps: Vec<String>,
     /// What a [`ViewKind::Rollup`] keeps and how it is read.
     pub rollup: Option<Box<crate::core::rql::rollups::Rollup>>,
+    /// `WITH (security_invoker = true)`: what it reads is read with its
+    /// reader's rights and policies, not its owner's.
+    pub invoker: bool,
 }
 
 /// A view statement, parsed.
@@ -162,7 +179,11 @@ pub enum ViewStatement {
         with_data: bool,
         /// How often a [`ViewKind::Rollup`] is refreshed, when it was said.
         every: Option<String>,
+        /// `WITH (security_invoker = true)`.
+        invoker: bool,
     },
+    /// `ALTER VIEW v SET (security_invoker = …)`, or `RESET`.
+    Invoker { name: String, if_exists: bool, invoker: Option<bool> },
     Drop {
         names: Vec<String>,
         kind: ViewKind,
@@ -367,9 +388,16 @@ pub fn parse_view_statement(sql: &str) -> Option<Result<ViewStatement, Refusal>>
             };
             return Some(Ok(ViewStatement::Rename { from, to, kind, if_exists }));
         }
+        let sets = kind == ViewKind::View && c.eat("SET");
+        if sets || kind == ViewKind::View && c.eat("RESET") {
+            c.skip_ws();
+            if c.rest().starts_with('(') {
+                return Some(view_options(&mut c, "ALTER VIEW", !sets).map(|invoker| ViewStatement::Invoker { name: from, if_exists, invoker }));
+            }
+        }
         return Some(Err(refusal(
             "0A000",
-            format!("ALTER {} supports only RENAME TO here", kind.noun().to_ascii_uppercase()),
+            format!("ALTER {} supports only RENAME TO{} here", kind.noun().to_ascii_uppercase(), if materialized { "" } else { " and SET (security_invoker)" }),
         )));
     }
     None
@@ -426,9 +454,12 @@ fn parse_create(
         }
         c.at = close + 1;
     }
+    let mut invoker = false;
     if c.eat("WITH") {
-        // `WITH (security_barrier, check_option = …)`: storage options.
-        return Err(refusal("0A000", format!("{} options (WITH (…)) are not supported", kind.noun())));
+        if materialized {
+            return Err(refusal("0A000", format!("{} options (WITH (…)) are not supported", kind.noun())));
+        }
+        invoker = view_options(&mut c, "CREATE VIEW", false)?.unwrap_or(false);
     }
     if c.eat("USING") || c.eat("TABLESPACE") {
         return Err(refusal("0A000", format!("{} storage clauses are not supported", kind.noun())));
@@ -477,7 +508,62 @@ fn parse_create(
     };
     let query = over_derived.as_deref().unwrap_or(query);
     let query = crate::core::rql::ctas::table_as_select(query).unwrap_or_else(|| query.to_string());
-    Ok(ViewStatement::Create { name, columns, query, or_replace, kind, if_not_exists, with_data, every })
+    Ok(ViewStatement::Create { name, columns, query, or_replace, kind, if_not_exists, with_data, every, invoker })
+}
+
+/// The options in parentheses after `WITH`, `SET` or `RESET`: what they say of
+/// `security_invoker`, `None` for nothing. `security_barrier = false`, the
+/// default, says nothing; the others are refused.
+fn view_options(c: &mut Cursor<'_>, verb: &str, names_only: bool) -> Result<Option<bool>, Refusal> {
+    c.skip_ws();
+    let open = c.at;
+    let close = (c.rest().starts_with('(')).then(|| crate::core::sql_scan::matching_close(c.text, open)).flatten();
+    let Some(close) = close else {
+        return Err(refusal("42601", format!("syntax error in {verb}: expected the options in parentheses")));
+    };
+    let mut invoker = None;
+    for option in crate::core::sql_scan::split_top_level(&c.text[open + 1..close], b',') {
+        let (name, value) = match option.split_once('=') {
+            Some((name, value)) => (name.trim(), Some(value.trim().trim_matches('\''))),
+            None => (option.trim(), None),
+        };
+        let name = name.trim_matches('"').to_ascii_lowercase();
+        if !matches!(name.as_str(), "security_invoker" | "security_barrier" | "check_option") {
+            return Err(refusal("22023", format!("unrecognized parameter \"{name}\"")));
+        }
+        if name == "check_option" {
+            if names_only {
+                continue;
+            }
+            return Err(refusal(
+                "0A000",
+                "check_option is not supported: views here are read-only, so there is nothing for it to check",
+            ));
+        }
+        if names_only {
+            if value.is_some() {
+                return Err(refusal("42601", "RESET must not include values for parameters"));
+            }
+            if name == "security_invoker" {
+                invoker = Some(false);
+            }
+            continue;
+        }
+        let on = match value.map(str::to_ascii_lowercase).as_deref() {
+            None | Some("true" | "on" | "yes" | "1" | "t" | "y") => true,
+            Some("false" | "off" | "no" | "0" | "f" | "n") => false,
+            Some(other) => {
+                return Err(refusal("22023", format!("invalid value for boolean option \"{name}\": {other}")));
+            }
+        };
+        if name == "security_invoker" {
+            invoker = Some(on);
+        } else if on {
+            return Err(refusal("0A000", "security_barrier is not supported: a view here is written into the query that reads it"));
+        }
+    }
+    c.at = close + 1;
+    Ok(invoker)
 }
 
 /// `text` without the trailing whitespace-separated `words`, ignoring case;
@@ -580,6 +666,7 @@ pub async fn load(
         out.push(ViewDef {
             name: text(0),
             kind,
+            invoker: kind == ViewKind::View && code == INVOKER,
             rollup,
             definition: text(2),
             columns: lines(&text(3)),
@@ -870,7 +957,11 @@ pub async fn store(database: &Arc<Database>, view: &ViewDef, replace: bool, tx: 
         run(database, VIEW_TABLE_DDL, None).await?;
     }
     let columns = view.columns.join("\n");
-    let code = view.rollup.as_ref().map_or_else(|| view.kind.code().to_string(), |r| format!("{}{}", view.kind.code(), r.encode()));
+    let code = match &view.rollup {
+        Some(r) => format!("{}{}", view.kind.code(), r.encode()),
+        None if view.invoker => INVOKER.to_string(),
+        None => view.kind.code().to_string(),
+    };
     let deps = view.deps.join("\n");
     let sql = if replace {
         format!(
@@ -892,7 +983,7 @@ pub async fn store(database: &Arc<Database>, view: &ViewDef, replace: bool, tx: 
         )
     };
     run(database, &sql, tx).await?;
-    database.views.note(&view.name);
+    database.views.note(view);
     Ok(())
 }
 
@@ -908,7 +999,7 @@ pub async fn rename(database: &Arc<Database>, from: &str, to: &str, tx: Option<T
     use crate::auth::quote;
     let sql = format!("UPDATE {VIEW_TABLE} SET name = {} WHERE name = {}", quote(to), quote(from));
     run(database, &sql, tx).await?;
-    database.views.note(to);
+    database.views.names.insert(to.to_string(), ());
     retarget_dependents(database, from, to, tx).await
 }
 
@@ -1257,7 +1348,7 @@ pub async fn may_name_a_view(database: &Arc<Database>, sql: &str) -> bool {
 /// (`rql::applied_names`).
 pub(crate) async fn add_names(database: &Arc<Database>, tx: Option<TxId>) -> Result<(), String> {
     for view in load(database, None, tx).await? {
-        database.views.note(&view.name);
+        database.views.note(&view);
     }
     Ok(())
 }
@@ -1292,6 +1383,63 @@ pub fn names_a_known_view(database: &Database, sql: &str) -> bool {
 pub struct ExpandOptions<'a> {
     /// The materialized view a `REFRESH` is writing.
     pub writing_materialized: Option<&'a str>,
+    /// Where to mark the tables with row-level security that the views read
+    /// (`rql::view_marks`): for a text that is held to its policies next.
+    pub marks: Option<&'a crate::core::rql::view_marks::Marks>,
+}
+
+/// `query`, the one of `view`, with a mark on each table in it that has
+/// row-level security: whose policies hold what is read there. A view
+/// `WITH (security_invoker = true)` reads as its reader does and has none.
+///
+/// Boxed: the executor comes to this module again (see [`run`]).
+fn marked<'a>(
+    database: &'a Arc<Database>,
+    view: &'a ViewDef,
+    query: String,
+    marks: &'a crate::core::rql::view_marks::Marks,
+    tx: Option<TxId>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, Refusal>> + Send + 'a>> {
+    use crate::core::rql::lock_set::{cte_at, cte_items, is_kw, relation_references, tokens_spanned};
+    use crate::core::rql::{policies, privileges, view_marks};
+    Box::pin(async move {
+        if view.invoker || !database.has_table(privileges::ACL_TABLE) {
+            return Ok(query);
+        }
+        let rows = privileges::load_shared(database, tx).await.map_err(|e| privileges::unreadable("privilege", &e.to_string()))?;
+        if !rows.iter().any(|r| r.privilege == policies::RLS) {
+            return Ok(query);
+        }
+        // One with no owner is read by superusers alone.
+        let Some(owner) = privileges::owner_of(&rows, &view.name) else { return Ok(query) };
+        let query = crate::core::sql_scan::spaced_identifiers(&query).unwrap_or(query);
+        let references = relation_references(&query);
+        let names: Vec<String> = references.iter().map(|r| r.name.clone()).collect();
+        let governed = policies::governed_among(database, &rows, &names, tx).await.map_err(|e| refusal("XX000", e))?;
+        if governed.is_empty() {
+            return Ok(query);
+        }
+        let superuser = crate::auth::lookup_role_in(database, owner, tx).await.is_some_and(|role| role.is_superuser);
+        let mut replaced: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+        {
+            let (toks, spans) = tokens_spanned(&query);
+            let items = cte_items(&toks);
+            for r in references.iter().filter(|r| governed.contains(&r.name)) {
+                let Ok(at) = spans.binary_search_by_key(&r.span.start, |s| s.start) else {
+                    let message = format!("table {} with row-level security is read by view {} in a way that cannot be held to its policies", r.name, view.name);
+                    return Err(refusal("0A000", message));
+                };
+                if spans[at] == r.span && cte_at(&items, &r.name, at).is_some() {
+                    continue;
+                }
+                let start = if at > 0 && is_kw(&toks[at - 1], "ONLY") { spans[at - 1].start } else { r.span.start };
+                let mark = marks.of(view_marks::Read { relation: r.name.clone(), owner: owner.to_string(), superuser });
+                let read = format!("(SELECT * FROM {} AS {mark})", &query[start..r.span.end]);
+                replaced.push((start..r.span.end, if r.aliased { read } else { format!("{read} AS {}", quote_ident(&r.name)) }));
+            }
+        }
+        Ok(if replaced.is_empty() { query } else { crate::core::sql_scan::put_in(&query, replaced) })
+    })
 }
 
 /// A view's stored `query` as this session reads it.
@@ -1394,6 +1542,10 @@ pub async fn expand(
                     };
                     let query = computed.as_ref().unwrap_or(&view.definition);
                     let query = as_read(database, query, tx).await?;
+                    let query = match options.marks {
+                        Some(marks) => marked(database, view, query, marks, tx).await?,
+                        None => query,
+                    };
                     let derived = if r.aliased {
                         format!("({query})")
                     } else {
@@ -1596,6 +1748,7 @@ mod tests {
                 if_not_exists: false,
                 with_data: true,
                 every: None,
+                invoker: false,
             }
         );
         assert_eq!(
@@ -1609,6 +1762,7 @@ mod tests {
                 if_not_exists: true,
                 with_data: false,
                 every: None,
+                invoker: false,
             }
         );
         assert_eq!(
@@ -1622,6 +1776,7 @@ mod tests {
                 if_not_exists: false,
                 with_data: true,
                 every: None,
+                invoker: false,
             }
         );
         assert_eq!(

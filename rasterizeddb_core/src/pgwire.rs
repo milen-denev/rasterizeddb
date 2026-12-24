@@ -6400,8 +6400,10 @@ async fn held_to_policies(
 ) -> io::Result<Result<crate::core::rql::policies::Applied, (String, String)>> {
     use crate::core::rql::policies;
     let role = state.principal.name.clone();
-    let actor = policies::Actor { role: &role, superuser: false };
-    let context = match policies::context(database, stmt, &actor, state.current_tx()).await {
+    // A superuser's statement comes here for the views it reads, which their
+    // owners' policies hold.
+    let actor = policies::Actor { role: &role, superuser: !policy_paths::held_role(state) };
+    let context = match policies::marked_context(database, stmt, &actor, state.current_tx()).await {
         Ok(Some(mut context)) => {
             context.locks_read = state.locks_read;
             context
@@ -14603,9 +14605,13 @@ where
     }
     let expanded_views;
     let mut stores_read = false;
+    // Good until this statement ends: a part of it may run as a statement of
+    // its own.
+    let view_marks = crate::core::rql::view_marks::Marks::new(database);
     let stmt = if database.has_table(crate::core::rql::views::VIEW_TABLE) {
         let options = crate::core::rql::views::ExpandOptions {
             writing_materialized: state.refreshing_materialized.as_deref(),
+            marks: Some(&view_marks),
         };
         // A rollup's store is read only through its view: named in what a
         // function's body put in, it is refused before the views are.
@@ -14771,7 +14777,7 @@ where
     let mut rls_checks: Vec<crate::core::rql::policies::RowChecks> = Vec::new();
     let mut policy_names = std::collections::HashSet::new();
     let mut policy_reads = std::collections::HashSet::new();
-    let stmt = if role_scoped {
+    let stmt = if role_scoped || crate::core::rql::view_marks::may_be_in(stmt) {
         // A write still naming a partitioned parent reaches no partition: it
         // is held as it stands, and changes no row.
         let of_no_partition = database.has_table(crate::core::rql::declared_partitions::PART_TABLE)

@@ -143,6 +143,7 @@ pub mod type_modifier;
 pub mod unique_key;
 pub mod window;
 pub mod views;
+pub mod view_marks;
 pub mod vector_sql;
 pub mod analytics;
 pub(crate) mod applied_names;

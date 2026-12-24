@@ -270,6 +270,7 @@ where
         ViewStatement::Refresh { .. } => "REFRESH MATERIALIZED VIEW",
         ViewStatement::Rename { kind: ViewKind::View, .. } => "ALTER VIEW",
         ViewStatement::Rename { .. } => "ALTER MATERIALIZED VIEW",
+        ViewStatement::Invoker { .. } => "ALTER VIEW",
     };
     if read_only(state) {
         return fail_statement(state, stream, "25006", &read_only_message(verb)).await;
@@ -284,6 +285,7 @@ where
             ViewStatement::Drop { names, .. } => names.clone(),
             ViewStatement::Refresh { name, .. } => vec![name.clone()],
             ViewStatement::Rename { from, .. } => vec![from.clone()],
+            ViewStatement::Invoker { name, .. } => vec![name.clone()],
             ViewStatement::Create { name, or_replace: true, .. } => vec![name.clone()],
             ViewStatement::Create { .. } => Vec::new(),
         };
@@ -292,8 +294,8 @@ where
         }
     }
     match statement {
-        ViewStatement::Create { name, columns, query, or_replace, kind, if_not_exists, with_data, every } => {
-            create_view(database, state, stream, name, columns, query, or_replace, kind, if_not_exists, with_data, every).await
+        ViewStatement::Create { name, columns, query, or_replace, kind, if_not_exists, with_data, every, invoker } => {
+            create_view(database, state, stream, name, columns, query, or_replace, kind, if_not_exists, with_data, every, invoker).await
         }
         ViewStatement::Drop { names, kind, if_exists, cascade } => {
             drop_views(database, state, stream, names, kind, if_exists, cascade, verb).await
@@ -302,7 +304,45 @@ where
         ViewStatement::Rename { from, to, kind, if_exists } => {
             rename_view(database, state, stream, &from, &to, Some(kind), if_exists, verb).await
         }
+        ViewStatement::Invoker { name, if_exists, invoker } => set_invoker(database, state, stream, &name, if_exists, invoker).await,
     }
+}
+
+/// `ALTER VIEW v SET (security_invoker = …)`; `None` changes nothing.
+async fn set_invoker<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    name: &str,
+    if_exists: bool,
+    invoker: Option<bool>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let tx = state.current_tx();
+    let mut view = match views::lookup(database, name, tx).await {
+        Ok(Some(view)) => view,
+        Ok(None) if database.has_table(name) => {
+            return fail_statement(state, stream, "42809", &format!("\"{name}\" is not a view")).await;
+        }
+        Ok(None) if if_exists => {
+            crate::core::notice::push("NOTICE", "42P01", format!("relation \"{name}\" does not exist, skipping"));
+            return send_command_complete(stream, "ALTER VIEW").await;
+        }
+        Ok(None) => return fail_statement(state, stream, "42P01", &format!("relation \"{name}\" does not exist")).await,
+        Err(e) => return fail_statement(state, stream, "XX000", &e).await,
+    };
+    if view.kind != ViewKind::View {
+        return fail_statement(state, stream, "42809", &format!("\"{name}\" is not a view")).await;
+    }
+    if let Some(invoker) = invoker.filter(|on| *on != view.invoker) {
+        view.invoker = invoker;
+        if let Err(e) = views::store(database, &view, true, tx).await {
+            return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+        }
+    }
+    send_command_complete(stream, "ALTER VIEW").await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -318,6 +358,7 @@ async fn create_view<S>(
     if_not_exists: bool,
     with_data: bool,
     every: Option<String>,
+    invoker: bool,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -394,7 +435,11 @@ where
         Ok(text) => text.unwrap_or_else(|| query.clone()),
         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     };
-    let expanded = match views::expand(database, &typed, tx, Default::default()).await {
+    // (What a materialized view reads through another is that one's owner's to
+    // read. The marks are good while its table is filled below.)
+    let marks = crate::core::rql::view_marks::Marks::new(database);
+    let options = views::ExpandOptions { marks: Some(&marks), ..Default::default() };
+    let expanded = match views::expand(database, &typed, tx, options).await {
         Ok(text) => text.unwrap_or(typed),
         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     };
@@ -507,13 +552,13 @@ where
     }
 
     if kind == ViewKind::Rollup {
-        let view = ViewDef { name, kind, definition, columns: names, deps, rollup: None };
+        let view = ViewDef { name, kind, definition, columns: names, deps, rollup: None, invoker: false };
         return match super::declared_partition_statements::rollups::create(database, state, view, &query, every, with_data).await? {
             Ok(()) => send_command_complete(stream, "CREATE MATERIALIZED VIEW").await,
             Err((code, message)) => fail_statement(state, stream, &code, &message).await,
         };
     }
-    let view = ViewDef { name: name.clone(), kind, definition: definition.clone(), columns: names.clone(), deps, rollup: None };
+    let view = ViewDef { name: name.clone(), kind, definition: definition.clone(), columns: names.clone(), deps, rollup: None, invoker };
     let tag = if kind == ViewKind::Materialized {
         // The table, filled by the query (expanded, so a view it reads is
         // read as one), then its row.
