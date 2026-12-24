@@ -6254,6 +6254,21 @@ mod tests {
         // An assignment is held to the column's type; its WHERE is not.
         let got = tr(&e, "UPDATE nstr SET id = '5abc', d = 'x' WHERE id = '5abc'");
         assert!(got.contains("'5abc'") && got.contains("'x'") && got.matches("5abc").count() == 1, "{got}");
+        for (sql, kept) in [
+            ("WITH c AS (SELECT 1 AS a) UPDATE nstr SET id = '5abc' WHERE id IN (SELECT a FROM c)", 1),
+            ("INSERT INTO nstr (id) SELECT id FROM nstr WHERE id = '5abc' ON DUPLICATE KEY UPDATE id = '5abc'", 1),
+            // A text column of a relation that is not known, or another's.
+            ("SELECT * FROM (SELECT s AS id FROM nstr) x WHERE id = '5abc'", 1),
+            ("SELECT * FROM nosuch WHERE d = '5abc' AND x IN (SELECT id FROM nstr)", 1),
+            ("SELECT s AS d, COUNT(*) FROM nstr GROUP BY s HAVING d = '5abc'", 1),
+            ("SELECT id FROM nstr WHERE id IN (SELECT id FROM nstr WHERE s IN ('5abc'))", 1),
+            // Not the string alone is compared with the number.
+            ("SELECT id FROM nstr WHERE s = '5abc' = 0", 1),
+            ("SELECT id FROM nstr WHERE s BETWEEN 'a' AND '5abc' = 0", 1),
+        ] {
+            let got = tr(&e, sql);
+            assert_eq!(got.matches("5abc").count(), kept, "{got}");
+        }
     }
 
     #[test]
