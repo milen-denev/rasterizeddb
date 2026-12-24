@@ -150,7 +150,7 @@ pub(crate) struct ClientEnd {
 /// How long an ended connection has to say so to its client and give back
 /// what it holds, before it is cut: a client that does not read would keep it.
 /// Well within the five seconds `DROP DATABASE … FORCE` waits for it.
-const ENDING: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const ENDING: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl ClientEnd {
     /// Ends the connection, and with it its sessions.
@@ -1428,6 +1428,12 @@ impl PgBridge {
         self.status != b'I'
     }
 
+    /// Whether the session is on the cluster (a front-end node's).
+    #[cfg(any(feature = "mysql_wire", feature = "mssql_wire"))]
+    pub(crate) fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
     /// Whether the session is gone with its ended connection: it answers no
     /// more statements. (A front-end node's is on the cluster, and ends when
     /// this side closes it.)
@@ -1435,26 +1441,32 @@ impl PgBridge {
         self.is_ended() && self.remote.is_none()
     }
 
-    /// Drops the temporary `tables` a front end made for a connection that
-    /// was ended, whose session is gone and which opens no other: once that
-    /// has put back its open transaction, straight on its database. Their
-    /// names are given as SQL writes them.
-    pub(crate) async fn drop_once_gone(&mut self, catalog: &Arc<DatabaseCatalog>, tables: Vec<String>) {
-        // The database is not dropped meanwhile. One that is gone took them
-        // with it.
-        let Some(guard) = catalog.connect(&self.database_name) else {
-            return;
-        };
-        let database = guard.database().clone();
-        let gone = async { while self.next().await.is_ok() {} };
-        let _ = tokio::time::timeout(ENDING, gone).await;
-        for table in tables {
-            let sql = format!("DROP TABLE IF EXISTS {table}");
-            let dropped = crate::core::rql::executor::run_statement(&sql, &database, crate::core::mvcc::transaction::FROZEN_TX);
-            if let Err(e) = Box::pin(dropped).await {
-                log::warn!("temporary table {table} of an ended connection could not be dropped: {e}");
+    /// Runs `sql` for its effect, its answer read to the end.
+    #[cfg(any(feature = "mysql_wire", feature = "mssql_wire"))]
+    pub(crate) async fn quietly(&mut self, sql: &str) -> Result<(), PgNotice> {
+        self.query(sql);
+        let mut failed = None;
+        loop {
+            match self.next().await {
+                Ok(f) if f.tag == b'Z' => break,
+                Ok(f) if f.tag == b'E' && failed.is_none() => failed = Some(PgNotice::parse(f.body)),
+                Ok(_) => {}
+                Err(e) => {
+                    let lost = PgNotice { code: "08006".into(), message: e.to_string(), ..Default::default() };
+                    return Err(failed.unwrap_or(lost));
+                }
             }
         }
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// Tells the session to go, whatever it was cut off in, and waits
+    /// ([`ENDING`] at most) until it has: its open transaction is put back.
+    #[cfg(any(feature = "mysql_wire", feature = "mssql_wire"))]
+    pub(crate) async fn leave(&mut self) {
+        self.message(b'X', |_| {});
+        let gone = async { while self.next().await.is_ok() {} };
+        let _ = tokio::time::timeout(ENDING, gone).await;
     }
 
     /// Ends the session: Terminate, then the pipe is closed.

@@ -28,6 +28,8 @@ use crate::pgwire::proxied::{
     parse_row_description, tag_count,
 };
 
+use crate::pgwire::left_tables::{Later, MadeTables, end_session};
+
 use super::admin::{self, Action, Assignment, Filter, Show, Target};
 use super::lex::{self, Mode, Tok, Token};
 use super::packet::{MyStream, Packets, Reader, put_lenenc_int};
@@ -260,6 +262,8 @@ pub(crate) struct Session {
     /// TEMPORARY tables: their name → the table that holds them (the engine
     /// has no temporary tables; see [`crate::sqlcompat::TEMP_PREFIX`]).
     temp_tables: HashMap<String, String>,
+    /// The tables themselves, in whatever database, for the end.
+    made: MadeTables,
     temp_prefix: String,
     /// Open cursors (an execute with CURSOR_TYPE_READ_ONLY), by statement:
     /// the columns and the rows not fetched yet.
@@ -426,6 +430,7 @@ pub(crate) async fn serve_connection(
         labels: Default::default(),
         origins: Default::default(),
         temp_tables: HashMap::new(),
+        made: MadeTables::default(),
         temp_prefix: crate::sqlcompat::temp_table_prefix(
             "my",
             crate::sqlcompat::next_connection_id(),
@@ -466,10 +471,11 @@ pub(crate) async fn serve_connection(
         _ = end.overdue() => Ok(()),
     };
     super::registry().lock().remove(&conn_id);
-    session.drop_temp_tables().await;
-    if let Some(bridge) = session.bridge.take() {
-        bridge.terminate().await;
-    }
+    // Cut off, the session may be one of another database it was visiting.
+    let clean = result.is_ok() && !end.is_ended();
+    let (bridge, made) = (session.bridge.take(), std::mem::take(&mut session.made));
+    let later = (!made.is_empty()).then(|| session.later());
+    Box::pin(end_session(bridge, made, clean, later)).await;
     let closing = session.io.stream.shutdown();
     if end.is_ended() {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(1), closing).await;
@@ -1507,7 +1513,9 @@ impl Session {
         }
         // Prepared statements belong to the old session.
         self.statements.clear();
-        match self.open(db).await {
+        let opened = self.open(db).await;
+        self.temp_tables_here();
+        match opened {
             Ok(()) => {
                 self.names.clear();
                 self.names_read = None;
@@ -2563,14 +2571,26 @@ impl Session {
                         if temp.created.is_some() || !temp.dropped.is_empty() {
                             forward.kind = Kind::Write;
                         }
+                        // Noted first: the connection may be cut off with
+                        // the table made.
+                        let noted = match (&temp.created, &self.bridge) {
+                            (Some((_, table)), Some(b)) => self.made.will_make(b, table),
+                            _ => false,
+                        };
                         let ok = self.forward(forward, more, rows_mode, None).await?;
                         if ok {
                             if let Some((name, table)) = temp.created {
                                 self.temp_tables.insert(name, table);
                             }
                             for name in temp.dropped {
-                                self.temp_tables.remove(&name);
+                                if let (Some(table), Some(b)) = (self.temp_tables.remove(&name), &self.bridge) {
+                                    self.made.forget(b, &table);
+                                }
                             }
+                        } else if noted
+                            && let (Some((_, table)), Some(b)) = (&temp.created, &self.bridge)
+                        {
+                            self.made.forget(b, table);
                         }
                         Ok(ok)
                     }
@@ -6564,25 +6584,42 @@ impl Session {
         out
     }
 
+    /// Drops the connection's temporary tables. One that another session holds
+    /// is dropped later, and its name is not one of this connection's any
+    /// more.
     async fn drop_temp_tables(&mut self) {
-        if self.temp_tables.is_empty() || self.bridge.is_none() {
+        self.temp_tables.clear();
+        if self.made.is_empty() {
             return;
         }
-        if self.bridge().session_gone() {
-            let tables = std::mem::take(&mut self.temp_tables).into_values().map(|t| crate::sqlcompat::ident_sql(&t)).collect();
-            let catalog = self.shared.catalog.clone();
-            return Box::pin(self.bridge().drop_once_gone(&catalog, tables)).await;
+        let mut made = std::mem::take(&mut self.made);
+        made.drop_on(self.bridge()).await;
+        if !made.is_empty() {
+            drop(self.later().drop_all(made));
+            self.temp_prefix = crate::sqlcompat::temp_table_prefix("my", crate::sqlcompat::next_connection_id());
         }
-        if self.bridge().in_block() {
-            let _ = self.silent("ROLLBACK").await;
+    }
+
+    /// After a `USE`: the temporary tables are those made in the database
+    /// that is open now, as in MySQL.
+    fn temp_tables_here(&mut self) {
+        self.temp_tables.clear();
+        let Some(bridge) = &self.bridge else { return };
+        self.made.prune(bridge);
+        for table in self.made.of(&bridge.database_name) {
+            if let Some(name) = table.strip_prefix(&self.temp_prefix) {
+                self.temp_tables.insert(name.to_string(), table.clone());
+            }
         }
-        for (_, table) in std::mem::take(&mut self.temp_tables) {
-            let _ = self
-                .silent(&format!(
-                    "DROP TABLE IF EXISTS {}",
-                    crate::sqlcompat::ident_sql(&table)
-                ))
-                .await;
+    }
+
+    fn later(&self) -> Later {
+        Later {
+            catalog: self.shared.catalog.clone(),
+            login: self.login.clone(),
+            limits: self.shared.config.limits,
+            port: Some("mysql"),
+            stopping: self.shared.stopping.subscribe(),
         }
     }
 }

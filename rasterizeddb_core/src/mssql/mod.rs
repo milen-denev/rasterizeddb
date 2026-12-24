@@ -249,6 +249,15 @@ pub async fn serve(listener: MsListener, catalog: Arc<DatabaseCatalog>) -> io::R
         stopping,
         database_names: parking_lot::Mutex::new(None),
     });
+    // A `##table`'s name says no run: one that is there before the first
+    // connection of this process is an earlier one's.
+    static SERVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let first = !SERVED.swap(true, Ordering::AcqRel);
+    let global = format!("{}tds_global_", crate::sqlcompat::TEMP_PREFIX);
+    crate::pgwire::left_tables::sweep(&shared.catalog, shared.stopping.subscribe(), |table| {
+        crate::sqlcompat::of_another_run("tds", table) || (first && table.starts_with(&global))
+    })
+    .await;
     let serving = shared.clone();
     // The accepting ends with the process's stop, not when `drain` is
     // reached: a connection taken after that would only be cut.

@@ -210,6 +210,8 @@ pub const KEYMAP_TABLE_NAME: &str = branch_merge::KEYMAP_TABLE;
 mod branch_tests;
 #[cfg(any(feature = "mysql_wire", feature = "mssql_wire", feature = "sharding"))]
 pub(crate) mod proxied;
+#[cfg(any(feature = "mysql_wire", feature = "mssql_wire"))]
+pub(crate) mod left_tables;
 
 /// Makes this server a front-end node (sharding-plan.md B4.7): its MySQL and
 /// SQL Server sessions run on the cluster behind `gateway` (`host:port` of
