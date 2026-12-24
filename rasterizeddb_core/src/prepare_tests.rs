@@ -418,3 +418,41 @@ async fn writers_go_on_through_a_prepare() {
     model.check(&db, &touched, "after the writers").await;
     close(d, db);
 }
+
+/// A block may hold the locks of many tables: a prepare and a stop wait for
+/// all of them together no longer than their limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_that_holds_many_tables_does_not_outlast_the_limit() {
+    use crate::core::mvcc::row_locks::Acquired;
+    use crate::core::mvcc::table_locks::{LockOwner, TableMode};
+    const TABLES: usize = 40;
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let _snap = storage_override::set(d, IndexStorage::Snapshot);
+    let db = open(d).await;
+    let model = Model::create(&db, 500).await;
+    let holder = LockOwner::block(db.transactions.begin_owner()).unwrap();
+    for i in 0..TABLES {
+        exec(&db, &format!("CREATE TABLE held_{i} (id BIGINT PRIMARY KEY)")).await;
+        let got = db.row_locks.acquire_table(&format!("held_{i}"), holder.id(), TableMode::AccessExclusive);
+        assert_eq!(got, Acquired::Yes, "held_{i}");
+    }
+
+    // One name after another, the prepare would wait 40 s and the stop 200 s.
+    let within = Duration::from_secs(3);
+    let at = Instant::now();
+    let summary = prepare(vec![db.clone()], within, STANDS).await;
+    assert!(at.elapsed() < within + Duration::from_secs(10), "{:?}: {summary}", at.elapsed());
+    let at = Instant::now();
+    db.seal_for_shutdown(within).await;
+    assert!(at.elapsed() < within + Duration::from_secs(10), "the stop took {:?}", at.elapsed());
+
+    db.row_locks.release_owner(holder);
+    db.transactions.end_owner(holder.id());
+    close(d, db);
+    scoped::give_up(d);
+    let db = open(d).await;
+    settled(&table(&db)).await;
+    model.check(&db, &[], "after the held tables").await;
+    close(d, db);
+}

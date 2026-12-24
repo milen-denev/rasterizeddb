@@ -1159,10 +1159,11 @@ mod tests {
     }
 
     /// Delivers in order, on a task per member; a member cut off gets and
-    /// sends nothing.
+    /// sends nothing, and a muted one's appends are lost.
     struct Wire {
         from: NodeId,
         cut: Arc<Vec<AtomicBool>>,
+        mute: Arc<Vec<AtomicBool>>,
         to: Arc<OnceLock<Vec<mpsc::UnboundedSender<Message>>>>,
     }
 
@@ -1170,6 +1171,10 @@ mod tests {
         fn send(&self, to: NodeId, message: Message) {
             let cut = |id: NodeId| self.cut[id as usize - 1].load(Ordering::SeqCst);
             if cut(self.from) || cut(to) {
+                return;
+            }
+            let mute = self.mute[self.from as usize - 1].load(Ordering::SeqCst);
+            if mute && matches!(message, Message::Append { .. }) {
                 return;
             }
             if let Some(all) = self.to.get() {
@@ -1182,11 +1187,18 @@ mod tests {
         groups: Vec<Group>,
         applied: Vec<Arc<AtomicU64>>,
         cut: Arc<Vec<AtomicBool>>,
+        mute: Arc<Vec<AtomicBool>>,
         _dirs: Vec<tempfile::TempDir>,
     }
 
     fn three() -> Three {
+        three_timed([10; 3])
+    }
+
+    /// Each member with its own election timeout, in ticks.
+    fn three_timed(election: [u32; 3]) -> Three {
         let cut = Arc::new((0..3).map(|_| AtomicBool::new(false)).collect::<Vec<_>>());
+        let mute = Arc::new((0..3).map(|_| AtomicBool::new(false)).collect::<Vec<_>>());
         let wires = Arc::new(OnceLock::new());
         let (mut groups, mut applied, mut dirs, mut senders) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for id in 1..=3u64 {
@@ -1198,9 +1210,9 @@ mod tests {
                 store,
                 restored,
                 Config::new([1, 2, 3]),
-                Timing::default(),
+                Timing { election: election[id as usize - 1], ..Default::default() },
                 Box::new(Counts(count.clone())),
-                Arc::new(Wire { from: id, cut: cut.clone(), to: wires.clone() }),
+                Arc::new(Wire { from: id, cut: cut.clone(), mute: mute.clone(), to: wires.clone() }),
                 Options::default(),
             );
             let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
@@ -1216,7 +1228,7 @@ mod tests {
             dirs.push(dir);
         }
         assert!(wires.set(senders).is_ok());
-        Three { groups, applied, cut, _dirs: dirs }
+        Three { groups, applied, cut, mute, _dirs: dirs }
     }
 
     impl Three {
@@ -1299,6 +1311,52 @@ mod tests {
         }
         // It may find by itself that it lost its quorum; bounded either way.
         within("stepping down", 6, three.groups[first].step_down(Duration::from_secs(3))).await;
+    }
+
+    /// A leader appends what a follower proposed, says so, and is gone before
+    /// anyone has the entries. The next leader's log is shorter, so nothing
+    /// comes to the places of most of them: the follower, which stays one,
+    /// must still answer every proposer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_forwarded_proposal_the_next_leader_never_had_is_lost_and_does_not_hang() {
+        // The third member campaigns later than the others, so that it
+        // follows both leaders.
+        let three = three_timed([10, 10, 25]);
+        let first = three.leader().await;
+        let asks = if first == 2 { 0 } else { 2 };
+        let asker = &three.groups[asks];
+        let settled = within("a proposal", 10, asker.propose_any(b"one".to_vec())).await.unwrap();
+
+        const LOST: u64 = 6;
+        three.mute[first].store(true, Ordering::SeqCst);
+        let waiting: Vec<_> = (0..LOST)
+            .map(|_| {
+                let g = asker.clone();
+                tokio::spawn(async move { g.propose_any(b"lost".to_vec()).await })
+            })
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while three.groups[first].status().last_index < settled + LOST {
+            assert!(Instant::now() < deadline, "the leader never took the proposals");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Its answers reach the follower; its entries do not.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        three.cut[first].store(true, Ordering::SeqCst);
+        for w in waiting {
+            let answer = within("a proposal of the old leader's", 30, w).await.unwrap();
+            assert!(matches!(answer, Err(GroupError::Lost)), "{answer:?}");
+        }
+
+        // And the group goes on.
+        three.leader().await;
+        within("a later proposal", 20, async {
+            while let Err(e) = asker.propose_any(b"two".to_vec()).await {
+                assert!(matches!(e, GroupError::NotLeader { .. }), "{e:?}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
     }
 
     #[test]
