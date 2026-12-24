@@ -14,7 +14,7 @@ use crate::core::database::Database;
 use crate::core::mvcc::TxId;
 use crate::core::sql_scan::{contains_ignore_ascii_case, is_identifier_byte, starts_with_keyword};
 use std::borrow::Cow;
-use std::sync::Arc;
+use rclite::Arc;
 
 /// The relation of a call in an expression: one that is no row at all is
 /// NULL there, where the same call in a `FROM` list is a row of NULLs.

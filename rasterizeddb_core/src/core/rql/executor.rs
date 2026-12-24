@@ -35332,7 +35332,7 @@ async fn execute_with_need_inner(
                                 return result;
                             }
                             if plain || condition.trim().is_empty() {
-                                Box::pin(note_updated_null(&e, &name, &table.schema, &assignments, &condition, database, tx)).await;
+                                Box::pin(note_updated_null(&e, &name, &table.schema, &assignments, &condition, &database, tx)).await;
                             }
                             error!("{}", e);
                             return ddl_error(&e);

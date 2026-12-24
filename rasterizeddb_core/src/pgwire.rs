@@ -23806,7 +23806,7 @@ fn oid_shown(ty: i32, name: &str) -> Option<u32> {
             let database = database()?;
             routine_names::oid_shown(name, &|name| database.functions.oids_of(name))
         }
-        4096 => u32::try_from(catalog_model::role_oid_read(&database()?, &reg_casts::split_name(name)?.pop()?)?).ok(),
+        4096 => u32::try_from(catalog_model::role_oid_read(&*database()?, &reg_casts::split_name(name)?.pop()?)?).ok(),
         3734 => {
             let of = crate::core::text_search::Config::all().into_iter().find(|(_, known)| *known == name);
             of.and_then(|(oid, _)| u32::try_from(oid).ok())
