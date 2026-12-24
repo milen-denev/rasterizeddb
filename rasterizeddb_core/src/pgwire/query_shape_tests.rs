@@ -175,6 +175,9 @@ const MATCHES_OVER_ARRAYS: &[Answer] = &[
     ("SELECT id FROM q3 WHERE a > ANY ((ARRAY[1, 6])::int[]) ORDER BY 1", "2 / 4"),
     ("SELECT id FROM q3 WHERE (s)::text = ANY ((ARRAY['abc'::character varying, 'xyz'::character varying])::text[]) ORDER BY 1", "1 / 2"),
     ("SELECT id FROM q3 WHERE a = ANY (('{1,5}')::int[]) ORDER BY 1", "1 / 2"),
+    // The planner has decided these before it reads the pattern.
+    ("SELECT id FROM q3 WHERE '*' = '*' OR s ~ '*' ORDER BY 1", "1 / 2 / 3 / 4"),
+    ("SELECT id FROM q3 WHERE id < 3 AND ('' <> '' OR a = 1 OR (1 = 0 AND s ~ '*')) ORDER BY 1", "1"),
     ("SELECT id FROM q3 WHERE a = ANY ((ci)) ORDER BY 1", "1"),
     ("SELECT id, s ~ ANY ('{^a}') AS m, s !~~ ALL ('{a%}') AS n FROM q3 ORDER BY 1", "1|t|f / 2|f|t / 3|f|t / 4|NULL|NULL"),
     ("SELECT id FROM q3 WHERE s ~ ANY ('{}') ORDER BY 1", ""),
