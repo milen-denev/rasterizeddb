@@ -218,7 +218,7 @@ fn folded(name: &str) -> String {
 /// Whether the name at `start` follows an operand with no operator
 /// between them, which only an alias written without `AS` does
 /// (`max(total) id`, `x::int id`).
-fn is_bare_alias(sql: &str, start: usize) -> bool {
+pub(super) fn is_bare_alias(sql: &str, start: usize) -> bool {
     const OPERAND_ENDS: &[&str] = &[
         "BIGINT", "BOOLEAN", "BYTEA", "CHAR", "CHARACTER", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP",
         "CURRENT_USER", "DATE", "DECIMAL", "END", "FALSE", "FLOAT", "INT", "INTEGER", "INTERVAL", "JSON", "JSONB",

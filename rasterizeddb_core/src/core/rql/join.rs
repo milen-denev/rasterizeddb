@@ -3498,6 +3498,63 @@ fn qualify_on_clauses(mut relations: Vec<RelationRef>, schemas: &[SmallVec<[Sche
     relations
 }
 
+/// The column names, in lower case, that two of `schemas` have in spellings
+/// that differ only by case.
+fn names_apart_by_case(schemas: &[SmallVec<[SchemaField; 20]>]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (i, schema) in schemas.iter().enumerate() {
+        for field in schema.iter().filter(|f| !f.is_deleted && f.name.bytes().any(|b| b.is_ascii_uppercase())) {
+            let apart = schemas.iter().enumerate().any(|(j, other)| {
+                j != i && other.iter().any(|f| !f.is_deleted && f.name != field.name && f.name.eq_ignore_ascii_case(&field.name))
+            });
+            if apart {
+                out.push(field.name.to_ascii_lowercase());
+            }
+        }
+    }
+    out
+}
+
+/// `text` with each bare name of `names` qualified by the one relation that
+/// has a column spelled so; `None` when there is none. A name written with a
+/// capital and no quotes is left: whether it lost its quotes on the way here
+/// is not known.
+fn qualify_by_case(
+    text: &str,
+    relations: &[RelationRef],
+    schemas: &[SmallVec<[SchemaField; 20]>],
+    names: &[String],
+) -> Option<String> {
+    use crate::core::rql::whole_rows::{Kind, Text};
+    if crate::core::sql_scan::contains_ignore_ascii_case(text, b"select") {
+        return None;
+    }
+    let t = Text::new(text)?;
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for i in 0..t.t.len() {
+        let name = match t.kind(i) {
+            Some(Kind::Word) => t.text(i).to_string(),
+            Some(Kind::Quoted) => t.name(i)?,
+            _ => continue,
+        };
+        let start = t.t[i].start;
+        let beside = (i > 0 && t.text(i - 1) == ".") || t.text(i + 1) == "." || t.paren(i + 1);
+        if beside
+            || !names.iter().any(|n| n.eq_ignore_ascii_case(&name))
+            || (i > 1 && t.text(i - 1) == ":" && t.text(i - 2) == ":")
+            || follows_as(&text[..start])
+            || crate::core::rql::outer_columns::is_bare_alias(text, start)
+        {
+            continue;
+        }
+        let mut owners = (0..relations.len()).filter(|&r| schemas[r].iter().any(|f| !f.is_deleted && f.name == name));
+        if let (Some(owner), None) = (owners.next(), owners.next()) {
+            edits.push((start, start, format!("{}.", relations[owner].label)));
+        }
+    }
+    (!edits.is_empty()).then(|| crate::core::rql::whole_rows::with_edits(text, edits))
+}
+
 /// Whether the text before a word ends in the keyword `AS`: the word is then
 /// a type (`CAST(x AS text)`) or an alias, never a column.
 fn follows_as(before: &str) -> bool {
@@ -5279,6 +5336,53 @@ pub fn plan(
             schema_of(&r.table).ok_or_else(|| format!("relation '{}' does not exist", r.table))
         })
         .collect::<Result<_, _>>()?;
+    // `id` of one relation and `"Id"` of another are two names, which nothing
+    // below tells apart unless each is qualified.
+    let mut relations = relations;
+    let mut order_by = order_by;
+    let by_case = names_apart_by_case(&schemas);
+    let told = |text: &str| (!by_case.is_empty()).then(|| qualify_by_case(text, &relations, &schemas, &by_case)).flatten();
+    let told_list = told(select_list);
+    let told_where = told(where_clause);
+    let told_group = group_by_clause.and_then(told);
+    let told_having = having_clause.and_then(told);
+    if !by_case.is_empty() {
+        // One that an item of the select list is called is that item.
+        if let Some(items) = crate::core::rql::outer_columns::select_items(select_list) {
+            for term in order_by.iter_mut() {
+                let own = term.token.trim();
+                let own = own.strip_prefix('"').and_then(|t| t.strip_suffix('"')).unwrap_or(own);
+                if items.iter().any(|(name, _)| name == own) {
+                    continue;
+                }
+                if let Some(text) = told(&term.token) {
+                    term.token = text;
+                }
+            }
+        }
+        let ons: Vec<Option<[Option<String>; 2]>> = relations
+            .iter()
+            .map(|r| r.join.as_ref().map(|raw| [told(&raw.left_qualified), told(&raw.right_qualified)]))
+            .collect();
+        let extras: Vec<Vec<Option<String>>> = relations
+            .iter()
+            .map(|r| r.join.as_ref().map(|raw| raw.extra.iter().map(|t| told(t)).collect()).unwrap_or_default())
+            .collect();
+        for ((relation, on), extra) in relations.iter_mut().zip(ons).zip(extras) {
+            let (Some(raw), Some([left, right])) = (relation.join.as_mut(), on) else { continue };
+            raw.left_qualified = left.unwrap_or_else(|| std::mem::take(&mut raw.left_qualified));
+            raw.right_qualified = right.unwrap_or_else(|| std::mem::take(&mut raw.right_qualified));
+            for (term, text) in raw.extra.iter_mut().zip(extra) {
+                if let Some(text) = text {
+                    *term = text;
+                }
+            }
+        }
+    }
+    let select_list = told_list.as_deref().unwrap_or(select_list);
+    let where_clause = told_where.as_deref().unwrap_or(where_clause);
+    let group_by_clause = told_group.as_deref().or(group_by_clause);
+    let having_clause = told_having.as_deref().or(having_clause);
     // A caller may hand the select list with its `DISTINCT` (`parse_join`):
     // a DISTINCT over a column with a nondeterministic collation is a
     // grouping (below); any other is reported in `JoinPlan::distinct`.

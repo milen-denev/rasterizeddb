@@ -465,3 +465,46 @@ async fn conditions_that_narrow_what_a_subquery_or_with_reads() {
     check("conditions_that_narrow_what_a_subquery_or_with_reads", CONDITIONS_THAT_NARROW_WHAT_A_SUBQUERY_OR_WITH_READS_SETUP, CONDITIONS_THAT_NARROW_WHAT_A_SUBQUERY_OR_WITH_READS, CONDITIONS_THAT_NARROW_WHAT_A_SUBQUERY_OR_WITH_READS_REFUSED).await;
 }
 
+/// A bare name is the column of the join spelled so, where another relation has one that differs by case.
+const COLUMNS_THAT_DIFFER_ONLY_BY_CASE_SETUP: &[&str] = &[
+    "CREATE TABLE cx (id int, a int)",
+    "INSERT INTO cx VALUES (1, 10), (2, 20)",
+    "CREATE TABLE ct (\"Id\" int, b int)",
+    "INSERT INTO ct VALUES (1, 100), (5, 200)",
+    "CREATE TABLE cy (id int, \"A\" int)",
+    "INSERT INTO cy VALUES (1, 7), (3, 8)",
+];
+const COLUMNS_THAT_DIFFER_ONLY_BY_CASE: &[Answer] = &[
+    ("SELECT id FROM cx, ct ORDER BY id", "1 / 1 / 2 / 2"),
+    ("SELECT id, b FROM cx JOIN ct ON true ORDER BY id, b", "1|100 / 1|200 / 2|100 / 2|200"),
+    ("SELECT a FROM cx, cy ORDER BY a", "10 / 10 / 20 / 20"),
+    ("SELECT \"A\" FROM cx, cy ORDER BY 1", "7 / 7 / 8 / 8"),
+    ("SELECT a + 1 AS n, \"A\" * 2 AS m FROM cx, cy ORDER BY 1, 2", "11|14 / 11|16 / 21|14 / 21|16"),
+    ("SELECT * FROM cx, ct ORDER BY id, b", "1|10|1|100 / 1|10|5|200 / 2|20|1|100 / 2|20|5|200"),
+    ("SELECT * FROM cx JOIN cy USING (id) ORDER BY id", "1|10|7"),
+    ("SELECT * FROM cx NATURAL JOIN cy ORDER BY id", "1|10|7"),
+    ("SELECT * FROM cx NATURAL JOIN ct ORDER BY id, b", "1|10|1|100 / 1|10|5|200 / 2|20|1|100 / 2|20|5|200"),
+    ("SELECT id, a, \"A\" FROM cx JOIN cy USING (id) ORDER BY id", "1|10|7"),
+    ("SELECT id, count(*) FROM cx, ct GROUP BY id ORDER BY id", "1|2 / 2|2"),
+    ("SELECT \"Id\", sum(a) FROM cx, ct GROUP BY \"Id\" ORDER BY \"Id\"", "1|30 / 5|30"),
+    ("SELECT id FROM cx, ct WHERE id = 1 AND \"Id\" = 5", "1"),
+    ("SELECT id, \"Id\" FROM cx JOIN ct ON \"Id\" = id", "1|1"),
+    ("SELECT max(id), min(\"Id\") FROM cx, ct", "2|1"),
+    ("SELECT max(a), min(\"A\") FROM cx JOIN cy USING (id)", "10|7"),
+    ("SELECT cx.* FROM cx, ct WHERE b = 100 ORDER BY id", "1|10 / 2|20"),
+    ("SELECT id FROM (SELECT id FROM cx) p, (SELECT \"Id\" FROM ct) q ORDER BY id", "1 / 1 / 2 / 2"),
+    ("WITH p AS (SELECT * FROM cx), q AS (SELECT * FROM ct) SELECT id, b FROM p, q WHERE a = 10 ORDER BY b", "1|100 / 1|200"),
+    ("SELECT id, (SELECT max(b) FROM ct WHERE \"Id\" = id) AS m FROM cx ORDER BY id", "1|100 / 2|NULL"),
+    ("SELECT a FROM cx LEFT JOIN cy USING (id) ORDER BY a DESC", "20 / 10"),
+    ("SELECT a, rank() OVER (ORDER BY a) FROM cx, cy WHERE \"A\" = 7 ORDER BY a", "10|1 / 20|2"),
+];
+const COLUMNS_THAT_DIFFER_ONLY_BY_CASE_REFUSED: &[Refusal] = &[
+    ("SELECT * FROM cx JOIN ct USING (id)", "42703", "column \"id\" specified in USING clause does not exist in right table"),
+    ("SELECT id FROM cx, cy", "42702", "column reference \"id\" is ambiguous"),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn columns_that_differ_only_by_case() {
+    check("columns_that_differ_only_by_case", COLUMNS_THAT_DIFFER_ONLY_BY_CASE_SETUP, COLUMNS_THAT_DIFFER_ONLY_BY_CASE, COLUMNS_THAT_DIFFER_ONLY_BY_CASE_REFUSED).await;
+}
+
