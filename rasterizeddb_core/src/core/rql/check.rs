@@ -950,6 +950,41 @@ pub(crate) fn lower_regex_operators(text: &str, function: &str) -> String {
     out
 }
 
+/// [`lower_regex_operators`] for a `WHERE`. A constant that is no pattern
+/// fails the statement whichever rows it has, as PostgreSQL's planner reads
+/// it: left to the rows, `s ~ '(' OR s ~ 'a'` was answered where another
+/// term decided each. (A `CASE` may keep a match from being read.)
+pub(crate) fn matches_of_a_where(text: &str) -> Result<String, String> {
+    let lowered = lower_regex_operators(text, REGEXP_OPERATOR);
+    if lowered == text || crate::core::sql_scan::contains_ignore_ascii_case(text, b"case") {
+        return Ok(lowered);
+    }
+    let mut from = 0;
+    while let Some(at) = lowered[from..].find(REGEXP_OPERATOR).map(|a| a + from) {
+        from = at + REGEXP_OPERATOR.len();
+        if lowered.as_bytes().get(from) != Some(&b'(') {
+            continue;
+        }
+        let Some(close) = crate::core::sql_scan::matching_close(&lowered, from) else { continue };
+        let args = crate::core::sql_scan::split_top_level(&lowered[from + 1..close], b',');
+        let constant = args.get(1).and_then(|pattern| crate::core::rql::expr::parse(pattern.trim(), &[]).ok());
+        let Some(constant) = constant else { continue };
+        let Ok(crate::core::rql::expr::Value::Data { bytes, .. }) =
+            crate::core::rql::expr::eval(&constant, &crate::core::row::row::Row::default(), &[])
+        else {
+            continue;
+        };
+        let Ok(pattern) = String::from_utf8(bytes) else { continue };
+        let flags = if args.len() > 2 { "i" } else { "" };
+        if let Err(e @ crate::core::rql::pg_regex::PgRegexError::Invalid(_)) =
+            crate::core::rql::pg_regex::compile_cached(&pattern, flags)
+        {
+            return Err(e.message());
+        }
+    }
+    Ok(lowered)
+}
+
 /// `a @@ b` (outside quotes) as the comparison `(ts_match_xx(a, b) =
 /// TRUE)` the evaluator answers, `xx` from what each operand is as written
 /// (`expr::text_match`'s reading): a `to_tsvector(…)` call a vector, a

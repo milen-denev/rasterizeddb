@@ -192,6 +192,9 @@ const MATCHES_OVER_ARRAYS: &[Answer] = &[
 ];
 const MATCHES_OVER_ARRAYS_REFUSED: &[Refusal] = &[
     ("SELECT id FROM q3 WHERE s ~ ANY (ARRAY['(', 'a'])", "2201B", "invalid regular expression: parentheses () not balanced"),
+    // Whichever term decides a row, and with no row that reads it.
+    ("SELECT id FROM q3 WHERE s ~ 'a' OR s ~ '('", "2201B", "invalid regular expression: parentheses () not balanced"),
+    ("SELECT id FROM q3 WHERE id < 0 AND s ~ '('", "2201B", "invalid regular expression: parentheses () not balanced"),
 ];
 
 #[tokio::test(flavor = "multi_thread")]
@@ -426,6 +429,8 @@ const CORRELATED_SUBQUERIES_BESIDE_GROUPS_AND_WINDOWS: &[Answer] = &[
     ("SELECT id FROM cu WHERE EXISTS (SELECT 1 FROM od WHERE od.cid = cu.id AND EXISTS (SELECT 1 FROM od cu WHERE cu.cid = od.cid AND cu.a > 8)) ORDER BY id", "2"),
     ("SELECT id, (SELECT sum(x.a) FROM (SELECT a FROM od cu WHERE cu.a > 7) x) AS n FROM cu ORDER BY id", "1|17 / 2|17 / 3|17 / 4|17"),
     ("SELECT id FROM cu c WHERE (SELECT count(*) FROM od JOIN (SELECT id AS k FROM nt c) q ON q.k = od.cid WHERE od.cid = c.id) > 0 ORDER BY id", "1"),
+    ("SELECT id FROM cu WHERE 7 IN (SELECT a AS y FROM od WHERE od.cid = cu.id) ORDER BY id", "1"),
+    ("SELECT id FROM cu WHERE v - 3 IN (SELECT a AS y FROM od WHERE od.cid = cu.id) ORDER BY id", "1"),
 ];
 const CORRELATED_SUBQUERIES_BESIDE_GROUPS_AND_WINDOWS_REFUSED: &[Refusal] = &[
     (
