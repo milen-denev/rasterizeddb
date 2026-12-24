@@ -550,8 +550,17 @@ fn compaction_gate() -> &'static RwLock<()> {
 /// Held shared, so any number of tables compact at once; a snapshot takes it
 /// exclusively and they wait. Cheap when no backup is configured: an uncontended
 /// read lock is one atomic.
+///
+/// Never waited for with a table's lock held: the table would be stopped for
+/// the rest of the upload. See [`crate::core::vacuum::CompactionPermit`].
 pub async fn compaction_permit() -> tokio::sync::RwLockReadGuard<'static, ()> {
     compaction_gate().read().await
+}
+
+/// [`compaction_permit`], or `None` while a snapshot or a branch copy holds
+/// the gate or waits for it.
+pub(crate) fn try_compaction_permit() -> Option<tokio::sync::RwLockReadGuard<'static, ()>> {
+    compaction_gate().try_read().ok()
 }
 
 /// Keeps a log barrier and the deletion it announces on one side of the

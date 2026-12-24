@@ -1259,6 +1259,69 @@ pub struct CompactReport {
     pub truncation_skipped: Option<&'static str>,
 }
 
+/// What an automatic compaction answers while a snapshot or a branch copy
+/// holds, or waits for, the gate it needs. It is tried again later.
+pub const FILES_BEING_COPIED: &str = "a snapshot or a branch copy is reading the files";
+
+/// Leave to compact: no snapshot and no branch copy reads the files while one
+/// is held, since a truncation has no redo record that would mend the copy.
+///
+/// The order, for every caller: **never wait for it with a table's lock held,
+/// and never wait for a table's lock while holding it.**
+///
+/// * With the lock held, the table is stopped for the rest of an upload.
+/// * Holding it, a wait for the lock closes a circle: a snapshot has the
+///   relocation gate and waits for this one, a `RENAME` or a rewrite has the
+///   table's lock and waits for the relocation gate.
+///
+/// So wait until it is free ([`Self::free`]) with nothing held, take the
+/// lock, and take this without waiting ([`Self::try_now`]); if a copy began
+/// in between, let the lock go and start again.
+pub struct CompactionPermit {
+    #[cfg(feature = "s3_backup")]
+    _gate: tokio::sync::RwLockReadGuard<'static, ()>,
+}
+
+impl CompactionPermit {
+    /// The permit if it can be had at once.
+    pub fn try_now() -> Option<Self> {
+        #[cfg(feature = "s3_backup")]
+        return crate::core::backup::try_compaction_permit().map(|gate| Self { _gate: gate });
+        #[cfg(not(feature = "s3_backup"))]
+        Some(Self {})
+    }
+
+    /// Waits for the permit, for a caller that holds no table lock (or could
+    /// not let it go). Ends with an error when the statement is asked to stop.
+    pub async fn wait() -> std::io::Result<Self> {
+        #[cfg(feature = "s3_backup")]
+        loop {
+            if let Some(why) = asked_to_stop() {
+                return Err(why);
+            }
+            let turn = std::time::Duration::from_millis(100);
+            if let Ok(gate) = tokio::time::timeout(turn, crate::core::backup::compaction_permit()).await {
+                return Ok(Self { _gate: gate });
+            }
+        }
+        #[cfg(not(feature = "s3_backup"))]
+        Ok(Self {})
+    }
+
+    /// Waits until the permit could be had, and does not keep it.
+    pub async fn free() -> std::io::Result<()> {
+        Self::wait().await.map(drop)
+    }
+}
+
+/// Why the statement this compaction runs for is to stop (its time is up, a
+/// cancel request, a client that has gone), as the `Interrupted` error a
+/// compaction ends with. Asked only where the table is valid.
+pub(crate) fn asked_to_stop() -> Option<std::io::Error> {
+    crate::core::cancel::tripped()
+        .map(|reason| std::io::Error::new(std::io::ErrorKind::Interrupted, reason.eval_error().as_str().to_string()))
+}
+
 /// One live row's pointer, and where its record sits.
 #[derive(Debug, Clone)]
 pub struct LiveRecord {
@@ -1282,7 +1345,7 @@ pub async fn collect_live<S: StorageIO>(
     let mut dead = 0u64;
     let mut outside = None;
 
-    sweep_pointers(io_pointers, |pointer| {
+    let stopped = sweep_pointers_until(io_pointers, SCAN_RECORDS_PER_CHUNK, &|| asked_to_stop().is_some(), None, |pointer| {
         // Compaction *discards* what it does not collect, so a version still
         // visible to an open snapshot has to be carried across even though it is
         // invisible to newer ones. Same predicate as the sweep, for the same
@@ -1308,6 +1371,9 @@ pub async fn collect_live<S: StorageIO>(
         slot += 1;
     })
     .await?;
+    if stopped {
+        return Err(asked_to_stop().unwrap_or_else(|| std::io::ErrorKind::Interrupted.into()));
+    }
     if let Some((slot, position, length)) = outside {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,

@@ -281,6 +281,52 @@ async fn plain_vacuum_runs_beside_a_writer_and_vacuum_full_waits() {
     assert_eq!(ok(&db, &mut s, "SELECT id FROM t").await, 2);
 }
 
+/// VACUUM FULL waits for a snapshot's (or a branch copy's) reading of the
+/// files with the table free: rows are read and written meanwhile, and it
+/// runs once the copy is done. A copy that begins while it waits for the
+/// table's lock is waited for the same way.
+///
+/// Mutation: `vacuum_full_lock` takes the lock first and then waits for the
+/// permit (the INSERT waits for the copy).
+#[cfg(feature = "s3_backup")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vacuum_full_leaves_the_table_free_while_a_copy_reads_the_files() {
+    let db = db().await;
+    let mut s = setup(&db, &["CREATE TABLE t (id INT PRIMARY KEY)", "INSERT INTO t (id) VALUES (1)"]).await;
+    let mut w = session(&db);
+    let hold = || async {
+        tokio::time::timeout(BOUND, crate::core::backup::hold_compaction_gate()).await.expect("the gate is held elsewhere")
+    };
+    for (id, copy_first) in [(2, true), (3, false)] {
+        let (copying, full) = if copy_first {
+            let copying = hold().await;
+            (copying, spawn(&db, session(&db), "VACUUM FULL t"))
+        } else {
+            // Behind a block's write first; the copy begins during that wait.
+            ok(&db, &mut w, "BEGIN").await;
+            ok(&db, &mut w, "INSERT INTO t (id) VALUES (100)").await;
+            let full = spawn(&db, session(&db), "VACUUM FULL t");
+            tokio::time::sleep(SETTLE).await;
+            let copying = hold().await;
+            ok(&db, &mut w, "COMMIT").await;
+            (copying, full)
+        };
+        tokio::time::sleep(SETTLE).await;
+        let written = tokio::time::timeout(BOUND, async {
+            ok(&db, &mut s, &format!("INSERT INTO t (id) VALUES ({id})")).await;
+            ok(&db, &mut s, "SELECT id FROM t").await
+        })
+        .await;
+        let waited = !full.is_finished();
+        drop(copying);
+        assert!(written.expect("the table was stopped while a copy read the files") >= 2);
+        assert!(waited, "VACUUM FULL ran beside a copy");
+        let (_, out, _) = finish("VACUUM FULL after the copy", full).await;
+        out.expect("VACUUM FULL after the copy");
+    }
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM t").await, 4);
+}
+
 /// A bare VACUUM takes each table under an owner of its own and gives it
 /// back when it moves on: while it waits on the last table (held by a
 /// block), the tables it has done are free, so another session takes ACCESS
