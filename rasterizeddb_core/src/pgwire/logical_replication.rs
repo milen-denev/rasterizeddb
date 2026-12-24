@@ -181,14 +181,10 @@ where
             return Ok(Err(("0A000", "only logical replication slots are supported".to_string())));
         }
         let plugin = word(at + 1).to_string();
-        let slot = match cdc::create_slot(&name, &plugin, database.id, &database.name, Some(database.transactions.clone()), durable_dir(database, temporary)) {
+        let slot = match make_slot(database, state, text, &name, &plugin, temporary).await {
             Ok(slot) => slot,
-            Err(e) => {
-                let code = if e.contains("already exists") { "42710" } else { "42602" };
-                return Ok(Err((code, e)));
-            }
+            Err(refusal) => return Ok(Err(refusal)),
         };
-        cdc::earlier_decided(&slot).await;
         let row = vec![Some(slot.name.clone()), Some(cdc::lsn_text(slot.created_at)), None, Some(slot.plugin.clone())];
         text_rows(stream, &["slot_name", "consistent_point", "snapshot_name", "output_plugin"], &[row]).await?;
         send_command_complete(stream, "CREATE_REPLICATION_SLOT").await?;
@@ -238,7 +234,118 @@ where
         return stream_slot(database, state, stream, &name, from, &options).await;
     }
     // The slot functions.
-    slot_function(database, stream, text).await
+    slot_function(database, state, stream, text).await
+}
+
+/// A slot that is there while another is made, and goes with this.
+struct Meanwhile(std::sync::Arc<cdc::Slot>);
+
+impl Meanwhile {
+    /// Nobody reads it, and nobody else drops it.
+    fn new(database: &Arc<Database>, name: &str, plugin: &str) -> Result<Self, String> {
+        let slot = cdc::create_slot(name, plugin, database.id, &database.name, Some(database.transactions.clone()), None)?;
+        slot.streaming.store(true, std::sync::atomic::Ordering::Release);
+        Ok(Meanwhile(slot))
+    }
+}
+
+impl Drop for Meanwhile {
+    fn drop(&mut self) {
+        self.0.streaming.store(false, std::sync::atomic::Ordering::Release);
+        let _ = cdc::drop_slot(self.0.database, &self.0.name);
+    }
+}
+
+/// Creates a slot once every transaction that had written before is over, as
+/// PostgreSQL does. What one wrote while the database had no slot was kept
+/// nowhere: committed after the slot was there, it was not streamed, nor was
+/// it in the tables a consumer had copied by then.
+///
+/// While it waits, a temporary slot of that name has the changes gathered of
+/// whoever writes from now on. The slot itself begins after the wait, so it is
+/// given no transaction in part, and a durable one is not left behind half
+/// made.
+async fn make_slot(
+    database: &Arc<Database>,
+    state: &SessionState,
+    text: &str,
+    name: &str,
+    plugin: &str,
+    temporary: bool,
+) -> Result<std::sync::Arc<cdc::Slot>, Refusal> {
+    // It would wait for itself.
+    if state.transaction.as_ref().is_some_and(|t| database.transactions.wrote_family(t.id)) {
+        return Err(("25001", "cannot create logical replication slot in transaction that has performed writes".to_string()));
+    }
+    let refused = |e: String| (if e.contains("already exists") { "42710" } else { "42602" }, e);
+    let first = Meanwhile::new(database, name, plugin).map_err(refused)?;
+    writers_ended(database, state, text).await?;
+    // From one slot to the other the gathering must not stop.
+    static BETWEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let _between = loop {
+        let n = BETWEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match Meanwhile::new(database, &format!("rdb_slot_in_making_{n}"), plugin) {
+            Ok(slot) => break slot,
+            Err(e) if e.contains("already exists") => {}
+            Err(e) => return Err(refused(e)),
+        }
+    };
+    drop(first);
+    let transactions = Some(database.transactions.clone());
+    let slot = cdc::create_slot(name, plugin, database.id, &database.name, transactions, durable_dir(database, temporary)).map_err(refused)?;
+    cdc::earlier_decided(&slot).await;
+    Ok(slot)
+}
+
+/// Waits until every transaction of `database` that has written is over, a
+/// prepared one included; a cancel, `statement_timeout`, `lock_timeout` or the
+/// client's leaving ends the wait.
+async fn writers_ended(database: &Arc<Database>, state: &SessionState, text: &str) -> Result<(), Refusal> {
+    use crate::core::cancel::{STATEMENT_CANCEL, StatementCancel, tripped};
+    let transactions = &database.transactions;
+    let writers = transactions.open_writers();
+    if writers.is_empty() {
+        return Ok(());
+    }
+    let mut signal = StatementCancel::new(super::statement_deadline(state));
+    if let Some(watch) = super::PEER_WATCH.try_with(|w| w.clone()).ok().flatten() {
+        signal = signal.watching(Box::new(move || watch.gone()));
+    }
+    let signal = std::sync::Arc::new(signal);
+    let _published = super::SESSION_CANCEL
+        .try_with(|session| {
+            session.statement_started(text);
+            session.publish(signal.clone())
+        })
+        .ok();
+    let limit = state.lock_timeout_ms.filter(|ms| *ms > 0).map(Duration::from_millis);
+    let since = Instant::now();
+    let ended = STATEMENT_CANCEL.scope(signal, async {
+        let watch = transactions.watch_ends();
+        for writer in writers {
+            loop {
+                let notified = watch.notified();
+                tokio::pin!(notified);
+                // Before the question, so an end in between is not missed.
+                notified.as_mut().enable();
+                if !transactions.unfinished(writer) {
+                    break;
+                }
+                if let Some(reason) = tripped() {
+                    return Err(reason.eval_error().as_str().to_string());
+                }
+                if limit.is_some_and(|limit| since.elapsed() >= limit) {
+                    return Err(format!("canceling statement due to lock timeout (waiting for transaction {writer} to end)"));
+                }
+                tokio::select! {
+                    _ = &mut notified => {}
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        }
+        Ok(())
+    });
+    ended.await.map_err(|e| (super::sqlstate_for(&e), e))
 }
 
 /// Where a durable slot of `database` keeps itself; `None` for a temporary
@@ -276,7 +383,7 @@ fn call_arguments(text: &str, function: &str) -> Option<Vec<String>> {
     Some(words(&rest[..end?]).into_iter().filter(|w| w != ",").collect())
 }
 
-async fn slot_function<S>(database: &Arc<Database>, stream: &mut S, text: &str) -> io::Result<Result<(), Refusal>>
+async fn slot_function<S>(database: &Arc<Database>, state: &SessionState, stream: &mut S, text: &str) -> io::Result<Result<(), Refusal>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -285,15 +392,14 @@ where
             return Ok(Err(("42883", "pg_create_logical_replication_slot(slot_name, plugin [, temporary])".to_string())));
         };
         let temporary = args.get(2).is_some_and(|t| matches!(t.to_ascii_lowercase().as_str(), "true" | "t" | "on" | "yes" | "1"));
-        return Ok(match cdc::create_slot(name, plugin, database.id, &database.name, Some(database.transactions.clone()), durable_dir(database, temporary)) {
+        return Ok(match make_slot(database, state, text, name, plugin, temporary).await {
             Ok(slot) => {
-                cdc::earlier_decided(&slot).await;
                 let row = vec![Some(slot.name.clone()), Some(cdc::lsn_text(slot.created_at))];
                 text_rows(stream, &["slot_name", "lsn"], &[row]).await?;
                 send_command_complete(stream, "SELECT 1").await?;
                 Ok(())
             }
-            Err(e) => Err((if e.contains("already exists") { "42710" } else { "42602" }, e)),
+            Err(refusal) => Err(refusal),
         });
     }
     if let Some(args) = call_arguments(text, "pg_drop_replication_slot") {
