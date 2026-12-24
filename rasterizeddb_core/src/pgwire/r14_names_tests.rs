@@ -325,3 +325,61 @@ async fn an_aggregate_of_the_outer_query() {
     )
     .await;
 }
+
+/// The notices of `sql`, a body that raises them.
+async fn notices(db: &Arc<Database>, s: &mut Session, sql: &str) -> Vec<String> {
+    Box::pin(super::handle_simple_query(db, &mut s.state, &mut s.server, sql)).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let message = |body: &[u8]| {
+        let text = String::from_utf8_lossy(body).to_string();
+        text.split('\0').find_map(|f| f.strip_prefix('M')).unwrap_or("").to_string()
+    };
+    super::param_type_tests::frames(s, b"Z")
+        .await
+        .iter()
+        .filter_map(|(kind, body)| match kind {
+            b'N' => Some(message(body)),
+            b'E' => Some(format!("!{}", message(body))),
+            _ => None,
+        })
+        .collect()
+}
+
+/// An object identifier in a body is shown as its name and compared as its
+/// oid, out of a table's column, a variable or a trigger's row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn object_identifiers_in_a_body() {
+    for storage in storages() {
+        let (db, mut s) = with_tables(storage).await;
+        ok(&db, &mut s, &format!("CREATE TABLE rc (id INT PRIMARY KEY, c REGCLASS, t REGTYPE, p REGPROC, pr REGPROCEDURE, n REGNAMESPACE){storage}")).await;
+        ok(&db, &mut s, "INSERT INTO rc VALUES (1, 'rt', 'integer', 'now', 'now()', 'public')").await;
+        ok(&db, &mut s, "CREATE TABLE lg (m TEXT)").await;
+        for (body, said) in [
+            ("DECLARE v REGCLASS; BEGIN SELECT c INTO v FROM rc; RAISE NOTICE '% %', v, v = 'rt'::regclass; END", "rt t"),
+            ("DECLARE v REGTYPE; BEGIN SELECT t INTO v FROM rc; RAISE NOTICE '%', v; END", "integer"),
+            ("DECLARE v REGPROC; BEGIN SELECT p INTO v FROM rc; RAISE NOTICE '% %', v, v = 1299; END", "now t"),
+            ("DECLARE v REGPROC := 'now'; BEGIN RAISE NOTICE '% %', v, v::oid; END", "now 1299"),
+            ("DECLARE v REGPROCEDURE; BEGIN SELECT pr INTO v FROM rc; RAISE NOTICE '%', v; END", "now()"),
+            ("DECLARE v REGNAMESPACE := 'public'; BEGIN RAISE NOTICE '% %', v, v || 'x'; END", "public publicx"),
+            ("DECLARE r RECORD; BEGIN SELECT * INTO r FROM rc; RAISE NOTICE '% % % % %', r.c, r.t, r.p, r.pr, r.n; END", "rt integer now now() public"),
+            ("DECLARE r rc%ROWTYPE; BEGIN SELECT * INTO r FROM rc; RAISE NOTICE '% % % % %', r.c, r.t, r.p, r.pr, r.n; END", "rt integer now now() public"),
+            ("DECLARE v rc.c%TYPE; BEGIN SELECT c INTO v FROM rc; RAISE NOTICE '%', v; END", "rt"),
+            ("DECLARE v TEXT; BEGIN SELECT p INTO v FROM rc; RAISE NOTICE '%', v; END", "now"),
+            ("DECLARE v REGCLASS; BEGIN SELECT c INTO v FROM rc; INSERT INTO rc (id, c) VALUES (2, v); RAISE NOTICE '%', (SELECT c FROM rc WHERE id = 2); END", "rt"),
+        ] {
+            assert_eq!(notices(&db, &mut s, &format!("DO $$ {body} $$")).await, [said], "{body}{storage}");
+        }
+        for sql in [
+            "CREATE FUNCTION tf() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN INSERT INTO lg VALUES (NEW.c::text || ' ' || NEW.p); \
+             RAISE NOTICE '% % % %', NEW.c, NEW.t, NEW.p, NEW.c = 'rt'::regclass; RETURN NEW; END $$",
+            "CREATE FUNCTION tg() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE '%', OLD.c; NEW.c := 'ru'; RETURN NEW; END $$",
+            "CREATE TRIGGER ta BEFORE INSERT ON rc FOR EACH ROW EXECUTE FUNCTION tf()",
+            "CREATE TRIGGER tb BEFORE UPDATE ON rc FOR EACH ROW EXECUTE FUNCTION tg()",
+        ] {
+            ok(&db, &mut s, sql).await;
+        }
+        assert_eq!(notices(&db, &mut s, "INSERT INTO rc (id, c, t, p) VALUES (3, 'rt', 'text', 'now')").await, ["rt text now t"], "{storage}");
+        assert_eq!(cells(&db, &mut s, "SELECT m FROM lg").await, ["rt now"], "{storage}");
+        assert_eq!(notices(&db, &mut s, "UPDATE rc SET n = 'public' WHERE id = 3").await, ["rt"], "{storage}");
+        assert_eq!(cells(&db, &mut s, "SELECT id, c, c = 'ru'::regclass FROM rc ORDER BY id").await, ["1,rt,f", "2,rt,f", "3,ru,t"], "{storage}");
+    }
+}

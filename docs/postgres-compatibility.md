@@ -226,8 +226,8 @@ are `bigint` and `text`, so:
   - a whole row of a derived table that has one (`SELECT q FROM (...) q`) is
     refused (0A000), as is a set operation over one whose columns are not each
     named once;
-  - PL/pgSQL variables, a trigger's `NEW` and logical replication have the
-    number, not the name;
+  - logical replication and a trigger written in JavaScript have the number,
+    not the name;
   - there are no columns of `regoper`, `regoperator`, `regcollation`,
     `regconfig` or `regdictionary`, nor of an array of any of these types;
   - a server before 1.2.10 reads such a column as a `bigint`;
