@@ -786,6 +786,36 @@ pub fn leave_apply(db: u64, savepoint: TxId) {
     }
 }
 
+/// After an entry of `ops` is committed here: the leader that made it handed
+/// out the ids in it, so this member's counters read their tables again
+/// before their next use. One that led before, or had only read a sequence,
+/// went on from its own count when it took over.
+fn counters_changed(db: &Database, ops: &[Op]) {
+    use crate::core::rql::{sequence, sequence_catalog};
+    let mut seen: Vec<&str> = Vec::new();
+    for op in ops {
+        let table = match op {
+            Op::Insert { table, .. } | Op::Update { table, .. } | Op::Delete { table, .. } => table.as_str(),
+            // A TRUNCATE restarts them.
+            Op::Ddl { .. } => sequence_catalog::SEQUENCE_TABLE,
+        };
+        if seen.contains(&table) {
+            continue;
+        }
+        seen.push(table);
+        if table == sequence_catalog::SEQUENCE_TABLE {
+            sequence_catalog::changed_elsewhere(db.id);
+        } else if let Some(view) = db.schema_view(table) {
+            for name in sequence::named_by(&view.schema().defaults) {
+                sequence::forget_floor(db.id, &name, table);
+                if let Some(crate::core::database::Relation::Partitioned(pt)) = db.relation(table) {
+                    pt.serial_written_elsewhere(&name);
+                }
+            }
+        }
+    }
+}
+
 pub struct ShardMachine {
     catalog: Arc<DatabaseCatalog>,
     node: u64,
@@ -947,6 +977,35 @@ fn key_predicate(schema: &crate::core::row::schema::TableSchema, img: &Image) ->
         .collect::<Result<_, _>>()?;
     let refs: Vec<&crate::core::row::row::Column> = cells.iter().collect();
     key.predicate(&refs)
+}
+
+/// Raises this member's counters of the serial columns of `table` to the ids
+/// in `img`, which the leader took. The rows are then written as one's own
+/// are, and what the table records of its counters covers them: a member that
+/// took over after they were deleted gave the same ids out again.
+fn count_ids(db: &Database, table: &str, img: &Image) {
+    use crate::core::rql::{column_default, sequence};
+    let Some(view) = db.schema_view(table) else { return };
+    let schema = view.schema();
+    for default in schema.defaults.iter().filter(|d| !d.is_deleted) {
+        let Some(name) = column_default::expression_for(&default.column, &schema.defaults).and_then(sequence::parse_nextval) else {
+            continue;
+        };
+        // (One with a row of its own says there how far it got.)
+        if sequence::explicit(db.id, &name).is_some() {
+            continue;
+        }
+        let id = schema
+            .fields
+            .iter()
+            .find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&default.column))
+            .and_then(|f| img.iter().find(|(order, _, _)| u64::from(*order) == f.write_order).map(|(_, _, cell)| (cell, f)))
+            .and_then(|(cell, f)| sequence::value_in(cell, &f.db_type))
+            .and_then(sequence::count_of);
+        if let Some(id) = id {
+            sequence::seed(db.id, &name, id);
+        }
+    }
 }
 
 async fn insert(db: &Arc<Database>, table: &str, img: &Image, tx: TxId) -> Result<(), String> {
@@ -1190,7 +1249,12 @@ impl ShardMachine {
             let (result, met) = crate::core::rql::conflict_wait::capture(super::ownership::as_replica(async {
                 for op in &c.ops {
                     match op {
-                        Op::Insert { table, row } => insert(&db, table, row, tx).await?,
+                        Op::Insert { table, row } => {
+                            if c.cert.is_none() {
+                                count_ids(&db, table, row);
+                            }
+                            insert(&db, table, row, tx).await?
+                        }
                         Op::Delete { table, old } => delete(&db, table, old, tx).await?,
                         Op::Update { table, old, new } => {
                             delete(&db, table, old, tx).await?;
@@ -1245,6 +1309,9 @@ impl ShardMachine {
             .await;
             let Err(e) = result else {
                 APPLYING.remove(&(db.id, tx));
+                if c.cert.is_none() {
+                    counters_changed(&db, &c.ops);
+                }
                 break (tx, owner);
             };
             db.abort_transaction(tx);
