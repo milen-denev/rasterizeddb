@@ -291,7 +291,11 @@ async fn execute(db: &Arc<Database>, s: &mut Session, portal: &str, rows: i32) -
 fn values(said: &[(u8, Vec<u8>)]) -> Vec<String> {
     said.iter()
         .filter_map(|(kind, body)| match kind {
-            b'D' => Some(String::from_utf8_lossy(&body[6..]).into_owned()),
+            b'D' => {
+                // (The columns' number, and then each value behind its length.)
+                let length = i32::from_be_bytes(body[2..6].try_into().unwrap()) as usize;
+                Some(String::from_utf8_lossy(&body[6..6 + length]).into_owned())
+            }
             b'C' => Some(String::from_utf8_lossy(&body[..body.len() - 1]).into_owned()),
             b'E' => Some(error_of(body)),
             _ => None,
@@ -356,6 +360,38 @@ async fn a_portal_that_was_never_described_is_fetched_from() {
     assert_eq!(columns, Some(vec![("g".to_string(), 23), ("d".to_string(), 23)]));
     assert_eq!(execute(&db, &mut s, "p5", 1).await, ["1"]);
     assert_eq!(simple_until_ready(&db, &mut s, "FETCH ALL FROM p5").await.len(), 9);
+}
+
+/// asyncpg reads a `FETCH` in binary: an `oid` of a cursor came in the eight
+/// bytes the engine keeps it in, and one of a portal was described as a
+/// `bigint`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fetch_sends_an_oid_as_one() {
+    let db = db().await;
+    let mut s = session(&db);
+    let query = "SELECT g::oid AS o, '{1,2}'::oid[] AS a, 'b'::name AS n FROM generate_series(7, 9) AS g(g)";
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, &format!("DECLARE k CURSOR FOR {query}")).await;
+    let parse = [&b"q1\0"[..], query.as_bytes(), &b"\0\0\0"[..]].concat();
+    handle_parse(&db, &mut s.state, &mut s.server, &parse).await.unwrap();
+    frames(&mut s, b"1").await;
+    handle_bind(&db, &mut s.state, &mut s.server, b"p8\0q1\0\0\0\0\0\0\x01\0\x01".to_vec()).await.unwrap();
+    frames(&mut s, b"2").await;
+    let row = b"\0\x03\0\0\0\x04\0\0\0\x07\
+                \0\0\0\x24\0\0\0\x01\0\0\0\0\0\0\0\x1a\0\0\0\x02\0\0\0\x01\0\0\0\x04\0\0\0\x01\0\0\0\x04\0\0\0\x02\
+                \0\0\0\x01b";
+    let (_, columns) = described(&db, &mut s, "SELECT '{1}'::oid[], '{a}'::name[], 'b'::name").await.unwrap();
+    assert_eq!(columns.unwrap(), [("oid".to_string(), 1028), ("name".to_string(), 1003), ("name".to_string(), 19)]);
+    for name in ["k", "p8"] {
+        let (_, columns) = described(&db, &mut s, &format!("FETCH 1 FROM {name}")).await.unwrap();
+        assert_eq!(columns.unwrap().iter().map(|(_, oid)| *oid).collect::<Vec<_>>(), [26, 1028, 19], "{name}");
+        handle_bind(&db, &mut s.state, &mut s.server, b"\0\0\0\0\0\0\0\x01\0\x01".to_vec()).await.unwrap();
+        frames(&mut s, b"2").await;
+        Box::pin(handle_execute(&db, &mut s.state, &mut s.server, b"\0\0\0\0\0")).await.unwrap();
+        let said = frames(&mut s, b"CE").await;
+        let sent = said.iter().find(|(kind, _)| *kind == b'D').unwrap_or_else(|| panic!("{name}: no row"));
+        assert_eq!(sent.1, row, "{name}");
+    }
 }
 
 /// [`simple`], and the `ReadyForQuery` after it.

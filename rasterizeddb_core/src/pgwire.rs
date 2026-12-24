@@ -5993,7 +5993,7 @@ where
     if let Some(portal) = cursors::portal_fetched(state, &sql)
         && let Some(fields) = cursors::portal_columns(database, state, &portal).await?
     {
-        return send_row_description(stream, &fields, &result_formats).await;
+        return Box::pin(cursors::send_portal_description(database, state, stream, &portal, &fields, &result_formats)).await;
     }
     match cursors::describe(state, &sql, &result_formats) {
         None => {}
@@ -22992,8 +22992,14 @@ fn told_in_binary(result_formats: &[i16]) -> Option<crate::core::rql::wire_types
         Some(told) => told,
         None => SHAPE_CHECK.try_with(|check| check.told.wire.clone()).ok().flatten(),
     }?;
+    written_otherwise(&told, binary).then_some(told)
+}
+
+/// Whether a value of one of the types `told` is written in other bytes than
+/// the engine's own type is.
+fn written_otherwise(told: &crate::core::rql::wire_types::Told, binary: bool) -> bool {
     use crate::core::rql::wire_types::{differs_in_binary, unsigned_text};
-    told.iter().flatten().any(|(oid, _)| unsigned_text(*oid) || (binary && differs_in_binary(*oid))).then_some(told)
+    told.iter().flatten().any(|(oid, _)| unsigned_text(*oid) || (binary && differs_in_binary(*oid)))
 }
 
 /// Makes the cell of the column `i`, written at `at` of `frame`, one of the
@@ -23198,8 +23204,22 @@ where
     {
         return kept;
     }
+    send_rows_as_told(stream, col_meta, scales, rows_bytes, result_formats, told_in_binary(result_formats)).await
+}
+
+/// The DataRows, each value one of the type `told` says of its column.
+async fn send_rows_as_told<S>(
+    stream: &mut S,
+    col_meta: &[(String, DbType)],
+    scales: Option<&[u32]>,
+    rows_bytes: &[u8],
+    result_formats: &[i16],
+    told: Option<crate::core::rql::wire_types::Told>,
+) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
     let invalid = |e: io::Error| io::Error::new(io::ErrorKind::InvalidData, e.to_string());
-    let told = told_in_binary(result_formats);
     // Planned from the first row; every row is still checked against it.
     let fixed_shape = crate::core::row::row::serialized_rows(rows_bytes)
         .next()

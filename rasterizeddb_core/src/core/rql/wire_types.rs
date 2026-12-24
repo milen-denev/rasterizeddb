@@ -201,12 +201,12 @@ pub(crate) fn of_word(word: &str, alone: bool) -> Option<usize> {
 }
 
 /// The name of `ty`, a type of the catalogues, for a column that has only a
-/// cast's.
+/// cast's (an array's is its elements').
 pub(crate) fn cast_name(ty: usize) -> Option<&'static str> {
-    match (ty & ARRAY, oid(ty)) {
-        (0, OID) => Some("oid"),
-        (0, NAME) => Some("name"),
-        (0, CHAR) => Some("char"),
+    match oid(ty) {
+        OID => Some("oid"),
+        NAME => Some("name"),
+        CHAR => Some("char"),
         _ => None,
     }
 }

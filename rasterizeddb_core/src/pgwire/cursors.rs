@@ -556,6 +556,15 @@ impl Kept {
         read.rows.into_iter().next().ok_or_else(|| "a cursor's rows are missing".to_string())
     }
 
+    /// The columns' types as they are described, where a value of one is
+    /// written in other bytes than the engine's own (an `oid` in binary).
+    fn told(&self, formats: &[i16]) -> Option<crate::core::rql::wire_types::Told> {
+        let number = |at: usize| self.description.get(at..at + 4).and_then(|b| b.try_into().ok()).map(i32::from_be_bytes);
+        let told: crate::core::rql::wire_types::Told =
+            columns_at(&self.description).into_iter().map(|at| number(at + 6).zip(number(at + 12))).collect();
+        written_otherwise(&told, formats.contains(&1)).then_some(told)
+    }
+
     /// The description for a reader that asked for `formats`.
     fn described(&self, formats: &[i16]) -> Vec<u8> {
         let mut out = self.description.clone();
@@ -1122,6 +1131,28 @@ pub(super) fn portal_columns<'a>(
             _ => None,
         })
     })
+}
+
+/// Sends the `RowDescription` of `fields`, the columns of the portal `name`:
+/// its rows are of the types its own statement says (`oid`, `name`), not of
+/// the engine's.
+pub(super) async fn send_portal_description<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    name: &str,
+    fields: &statement_intern::Fields,
+    formats: &[i16],
+) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    let sql = state.portals.get(name).and_then(|p| state.statements.get(&p.stmt_name)).map(|s| s.sql.clone());
+    let Some(sql) = sql else { return send_row_description(stream, fields, formats).await };
+    // (A temporary table is described under its real name.)
+    let named = temp_tables::rewrite(&state.temp_tables, &sql);
+    let read = named.as_deref().unwrap_or(&sql);
+    describing(database, read, state.current_tx(), send_row_description(stream, fields, formats)).await
 }
 
 /// The protocol portal that `sql` is a `FETCH` from: a `Describe` of it
@@ -2015,7 +2046,7 @@ where
     let rows = step.hi - step.lo;
     if !moving {
         if let Some(fields) = fields.as_ref().filter(|_| !omit_description) {
-            send_row_description(stream, fields, result_formats).await?;
+            Box::pin(send_portal_description(database, state, stream, &name, fields, result_formats)).await?;
         }
         let taken = messages(&left.bytes).filter(|(tag, _)| *tag == b'D').skip((step.lo - 1) as usize).take(rows as usize);
         for (_, row) in taken {
@@ -2048,10 +2079,11 @@ where
     if !omit_description {
         send_message(stream, b'T', &kept.described(formats)).await.map_err(Stopped::Io)?;
     }
+    let told = kept.told(formats);
     while step.lo < step.hi {
         let rows = kept.next(&mut step)?;
         let (fields, rows) = kept.shown(rows)?;
-        if let Err(e) = send_serialized_rows(stream, fields, kept.scales.as_deref(), &rows, formats).await {
+        if let Err(e) = send_rows_as_told(stream, fields, kept.scales.as_deref(), &rows, formats, told.clone()).await {
             return Err(match CellDecodeError::of(&e) {
                 Some(bad) => Stopped::Said("XX001", bad.to_string()),
                 None => Stopped::Io(e),
