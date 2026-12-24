@@ -1003,7 +1003,7 @@ fn numbers_as_text(name: &str, inner: &[Token], cx: &Cx) -> Option<Vec<Token>> {
     out
 }
 
-const COMPARISONS: &[&str] = &["=", "<", ">", "<=", ">=", "<>", "!=", "<=>"];
+pub(super) const COMPARISONS: &[&str] = &["=", "<", ">", "<=", ">=", "<>", "!=", "<=>"];
 
 /// Whether a value between `before` (already rewritten) and `after` (still
 /// to come) is compared with a number literal on either side.
@@ -5772,6 +5772,7 @@ pub(crate) fn translate(
     let tokens = aggregate_order_dropped(tokens);
     let tokens = if env.mysql_system_view("tables").is_some() { tokens } else { with_mysql_table_columns(tokens) };
     let tokens = with_mysql_catalog_views(tokens, env);
+    let tokens = super::typed::strings_as_numbers(tokens, env);
     let tokens = super::typed::typed_expressions(tokens, env);
     let tokens = string_number_comparisons(tokens, env);
     let tokens = signed_numbers(tokens);
@@ -6024,8 +6025,12 @@ mod tests {
                 _ => None,
             }
         }
-        fn user_variable(&self, _name: &str) -> Value {
-            Value::Null
+        fn user_variable(&self, name: &str) -> Value {
+            match name {
+                "text_100_5" => Value::Str("100.5".into()),
+                "number_100_5" => Value::Num("100.5".into()),
+                _ => Value::Null,
+            }
         }
         fn database(&self) -> &Arc<Database> {
             &self.database
@@ -6207,6 +6212,48 @@ mod tests {
         // Numbers compared with numbers are left alone.
         let got = tr(&e, "SELECT fileid, qty FROM sn_n WHERE fileid = 5");
         assert!(!got.contains("rdb_mysql_number"), "{got}");
+    }
+
+    /// A string, written or in a user variable, compared with a number is
+    /// its leading number, as the engine reads the string by the column's
+    /// type: `id > '100.5'` was "invalid input syntax for type integer".
+    #[test]
+    fn a_string_compared_with_a_number_is_its_leading_number() {
+        let e = env();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let sql = "CREATE TABLE nstr (id INT PRIMARY KEY, d NUMERIC, s TEXT)";
+        let purpose = crate::core::rql::lexer_s1::recognize_query_purpose(sql).unwrap();
+        let reply = rt.block_on(crate::core::rql::executor::execute(purpose, e.database.clone()));
+        assert_ne!(reply.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&reply));
+        for (written, read) in [
+            ("id > @text_100_5", "id > 100.5"),
+            ("@text_100_5 > nstr.id", "100.5 > nstr.id"),
+            ("id = '100.5'", "id = 100.5"),
+            ("id = 'abc'", "id = 0"),
+            ("id >= ' 12abc'", "id >= 12"),
+            ("id < '99999999999'", "id < 99999999999"),
+            ("d > '6abc'", "d > 6"),
+            ("5 > '3.5'", "5 > 3.5"),
+            ("'3.5' > -5", "3.5 > -5"),
+            ("id IN (@text_100_5, '100', 7)", "id IN (100.5, '100', 7)"),
+            ("id NOT IN ('x')", "id NOT IN (0)"),
+            ("id BETWEEN '0' AND @text_100_5", "id BETWEEN '0' AND 100.5"),
+            ("id NOT BETWEEN '0.5' AND 7", "id NOT BETWEEN 0.5 AND 7"),
+        ] {
+            let of = |condition: &str| tr(&e, &format!("SELECT id FROM nstr WHERE {condition}"));
+            assert_eq!(of(written), of(read), "{written}");
+        }
+        assert!(tr(&e, "SELECT id FROM nstr WHERE id < '-.5x'").ends_with("-0.5"));
+        // Read as it is: the column's own numbers, other columns, a text.
+        for condition in ["id = '100'", "id = ' 7 '", "d = '100.5'", "s = '100.5'", "id IN ('1', '2')", "'5' = 5"] {
+            let got = tr(&e, &format!("SELECT id FROM nstr WHERE {condition}"));
+            assert!(got.contains('\''), "{got}");
+        }
+        assert!(tr(&e, "SELECT id FROM nstr WHERE s = @text_100_5").contains("'100.5'"));
+        assert!(tr(&e, "SELECT id FROM nstr WHERE s = @number_100_5").contains("rdb_mysql_number( s )"));
+        // An assignment is held to the column's type; its WHERE is not.
+        let got = tr(&e, "UPDATE nstr SET id = '5abc', d = 'x' WHERE id = '5abc'");
+        assert!(got.contains("'5abc'") && got.contains("'x'") && got.matches("5abc").count() == 1, "{got}");
     }
 
     #[test]

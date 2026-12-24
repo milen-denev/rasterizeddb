@@ -5,7 +5,7 @@
 //! A statement with none of the words below pays one look at its tokens.
 
 use super::lex::{Tok, Token, matching_paren};
-use super::translate::Env;
+use super::translate::{COMPARISONS, Env, Value};
 use crate::core::db_type::DbType;
 use crate::sqlcompat::ident_sql;
 
@@ -170,6 +170,165 @@ fn condition_starts(tokens: &[Token], pipes: bool) -> Vec<bool> {
         }
     }
     out
+}
+
+/// The number a string token holds as MySQL compares it with a number: its
+/// leading one, 0 for none (`'12abc'`, `'abc'`), written or in a user
+/// variable. `None` for one the engine reads by the type `of` itself, which
+/// keeps its quotes, and for a token that is no string.
+fn string_as_number(t: &Token, of: &DbType, env: &dyn Env) -> Option<String> {
+    let text = match &t.tok {
+        Tok::Str(s) => String::from_utf8_lossy(s).into_owned(),
+        Tok::UserVar(name) => match env.user_variable(name) {
+            Value::Str(s) => s,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let plain = text.trim_ascii();
+    let read = match of {
+        DbType::I8 | DbType::U8 => plain.parse::<i8>().is_ok(),
+        DbType::I16 | DbType::U16 => plain.parse::<i16>().is_ok(),
+        DbType::I32 | DbType::U32 => plain.parse::<i32>().is_ok(),
+        DbType::I64 | DbType::U64 => plain.parse::<i64>().is_ok(),
+        _ => !matches!(Value::number(plain.to_string()), Value::Str(_)),
+    };
+    if read {
+        return None;
+    }
+    // `.5` and `5.` as every reader takes them.
+    let number = crate::core::rql::pg_functions::leading_number_text(&text);
+    let (sign, digits) = match number.strip_prefix('-') {
+        Some(digits) => ("-", digits),
+        None => ("", number.strip_prefix('+').unwrap_or(number)),
+    };
+    let at = digits.find(['e', 'E']).unwrap_or(digits.len());
+    let (whole, exponent) = digits.split_at(at);
+    let whole = whole.strip_suffix('.').unwrap_or(whole);
+    let zero = if whole.is_empty() || whole.starts_with('.') { "0" } else { "" };
+    Some(format!("{sign}{zero}{whole}{exponent}"))
+}
+
+/// Each string compared with a numeric column or a number (`id > @a`,
+/// `id IN ('1.5')`, `5 > '3.5'`) as the number MySQL compares: the engine
+/// reads the string by the number's type and refuses one that is not of it.
+/// And a user variable's number as that number, for the passes after this.
+pub(super) fn strings_as_numbers(mut tokens: Vec<Token>, env: &dyn Env) -> Vec<Token> {
+    let compares = |t: &Token| COMPARISONS.iter().any(|c| t.is_op(c));
+    let value = |t: &Token| matches!(t.tok, Tok::Str(_) | Tok::UserVar(_));
+    let compared = |i: usize| {
+        (compares(&tokens[i]) && i > 0 && (value(&tokens[i - 1]) || tokens.get(i + 1).is_some_and(value)))
+            || tokens[i].is_word("IN")
+            || tokens[i].is_word("BETWEEN")
+    };
+    if !tokens.iter().any(value) || !(0..tokens.len()).any(compared) {
+        return tokens;
+    }
+    let head = tokens.first().and_then(|t| t.upper()).unwrap_or_default();
+    let assigns = matches!(head.as_str(), "UPDATE" | "INSERT" | "REPLACE");
+    let scope = Scope { tokens: &tokens, env, relations: std::cell::OnceCell::new() };
+    let number = |t: &DbType| is_number(t) || matches!(t, DbType::U8 | DbType::U16 | DbType::U32 | DbType::U64);
+    // What a number written at `i` is read by: PostgreSQL's integer, or a
+    // number of any size.
+    let written = |i: usize| -> Option<DbType> {
+        let kept = match &tokens.get(i)?.tok {
+            Tok::Num(n) => Value::number(n.clone()),
+            Tok::UserVar(name) => env.user_variable(name),
+            _ => return None,
+        };
+        match kept {
+            Value::Int(n) => Some(if i32::try_from(n).is_ok() { DbType::I32 } else { DbType::I64 }),
+            Value::Num(_) => Some(DbType::DECIMAL),
+            Value::Null | Value::Str(_) => None,
+        }
+    };
+    let column = |c: Option<Column>| c.filter(|c| number(&c.ty)).map(|c| c.ty);
+    let mut edits: Vec<(usize, String)> = Vec::new();
+    // `DATE '…'` and `_utf8'…'` are no plain string, nor is one with more
+    // of an expression after it.
+    let alone = |i: usize| {
+        !(i > 0 && matches!(&tokens[i - 1].tok, Tok::Word(w) if w.starts_with('_') || ["DATE", "TIME", "TIMESTAMP"].iter().any(|t| w.eq_ignore_ascii_case(t))))
+            && !tokens.get(i + 1).is_some_and(|n| matches!(n.tok, Tok::Str(_)) || n.is_word("COLLATE"))
+    };
+    let mut depth = 0i32;
+    let mut read = false;
+    for k in 0..tokens.len() {
+        let t = &tokens[k];
+        if t.is_op("(") {
+            depth += 1;
+        } else if t.is_op(")") {
+            depth -= 1;
+        } else if depth == 0 && t.is_word("WHERE") {
+            read = true;
+        }
+        if k == 0 {
+            continue;
+        }
+        if compares(t) {
+            let left = scope.column_ending(k);
+            // `SET id = '5abc'` stores the string: the column says what it takes.
+            if assigns
+                && !read
+                && depth == 0
+                && t.is_op("=")
+                && left.as_ref().is_none_or(|c| {
+                    let before = c.from.checked_sub(1).map(|b| &tokens[b]);
+                    before.is_some_and(|b| b.is_op(",") || b.is_word("SET") || b.is_word("UPDATE"))
+                })
+            {
+                continue;
+            }
+            for side in [k - 1, k + 1] {
+                if written(side).is_some()
+                    && let Some(Tok::UserVar(name)) = tokens.get(side).map(|t| &t.tok)
+                    && let Some(text) = env.user_variable(name).text()
+                {
+                    edits.push((side, text));
+                }
+            }
+            if let Some(of) = column(left).or_else(|| written(k - 1))
+                && let Some(value) = tokens.get(k + 1)
+                && alone(k + 1)
+                && let Some(text) = string_as_number(value, &of, env)
+            {
+                edits.push((k + 1, text));
+            }
+            let negative = tokens.get(k + 1).is_some_and(|m| m.is_op("-"));
+            if let Some(of) = column(scope.column(k + 1)).or_else(|| written(k + 1 + usize::from(negative)))
+                && alone(k - 1)
+                && let Some(text) = string_as_number(&tokens[k - 1], &of, env)
+            {
+                edits.push((k - 1, text));
+            }
+            continue;
+        }
+        let (within, between) = (t.is_word("IN"), t.is_word("BETWEEN"));
+        if !within && !between {
+            continue;
+        }
+        let end = if tokens[k - 1].is_word("NOT") { k - 1 } else { k };
+        let Some(of) = column(scope.column_ending(end)) else { continue };
+        let values: Vec<usize> = if between {
+            let and = (k + 2..k + 4).find(|&a| tokens.get(a).is_some_and(|t| t.is_word("AND")));
+            std::iter::once(k + 1).chain(and.map(|a| a + 1)).collect()
+        } else {
+            let Some(close) = tokens.get(k + 1).filter(|t| t.is_op("(")).and_then(|_| matching_paren(&tokens, k + 1)) else { continue };
+            let ends = |t: &Token| t.is_op(",") || t.is_op("(") || t.is_op(")");
+            (k + 2..close).filter(|&i| ends(&tokens[i - 1]) && ends(&tokens[i + 1])).collect()
+        };
+        for i in values {
+            if let Some(value) = tokens.get(i)
+                && alone(i)
+                && let Some(text) = string_as_number(value, &of, env)
+            {
+                edits.push((i, text));
+            }
+        }
+    }
+    for (i, text) in edits {
+        tokens[i].tok = Tok::Num(text);
+    }
+    tokens
 }
 
 /// Rewrites the expressions above; see the module's text.

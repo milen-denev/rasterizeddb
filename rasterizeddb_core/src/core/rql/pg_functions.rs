@@ -1578,6 +1578,11 @@ fn regtype_display(name: &str) -> String {
 /// A string compared with a number, as MySQL reads it: its leading number
 /// (`'36-rasterizeddb'` is 36, `'x'` is 0), never an error.
 fn mysql_leading_number(text: &str) -> f64 {
+    leading_number_text(text).parse::<f64>().unwrap_or(0.0)
+}
+
+/// The part of `text` that [`mysql_leading_number`] reads, empty for none.
+pub(crate) fn leading_number_text(text: &str) -> &str {
     let t = text.trim_start();
     let b = t.as_bytes();
     let mut end = 0usize;
@@ -1602,7 +1607,7 @@ fn mysql_leading_number(text: &str) -> f64 {
             stop = exp_end;
         }
     }
-    t[..stop].parse::<f64>().unwrap_or(0.0)
+    &t[..stop]
 }
 
 /// A vector argument's numbers written over `out`: a `vector`'s, a
