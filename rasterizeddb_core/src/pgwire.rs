@@ -13527,6 +13527,15 @@ pub(crate) fn rewrite_statement_text<'a>(
     #[cfg(not(feature = "columnar"))]
     let whole = false;
     if !whole {
+        // A grouping set's arms are told apart no more once they are written
+        // out, so its `character(n)` keys are shown with their blanks before
+        // (`rql::char_blanks`). The engine's own queries read them as held.
+        if ["rollup", "cube", "grouping"].iter().any(|w| crate::core::sql_scan::contains_ignore_ascii_case(&stmt, w.as_bytes()))
+            && INTERNAL_RUN.try_with(|_| ()).is_err()
+        {
+            let with_blanks = crate::core::rql::char_blanks::rewrite_in(database, &stmt, &|_| None);
+            take(&mut stmt, with_blanks);
+        }
         let relational = relational_rewrites(&stmt, database)?;
         take(&mut stmt, relational);
     }

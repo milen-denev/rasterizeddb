@@ -63,6 +63,8 @@ pub(crate) fn of_query(database: &Database, sql: &str, real: &dyn Fn(&str) -> Op
 fn may_hold_one(sql: &str) -> bool {
     let head = sql.trim_start();
     (starts_with_keyword(head, "SELECT") || starts_with_keyword(head, "WITH"))
+        // Written so already, where its grouping sets were.
+        && !contains_ignore_ascii_case(sql, b"__rdb_shown(")
         && [
             &b"union"[..], b"intersect", b"except", b"coalesce", b"case", b"greatest", b"least", b"bpchar", b"rollup", b"cube",
             b"grouping", b"_value", b"lag", b"lead", b"array_agg",
