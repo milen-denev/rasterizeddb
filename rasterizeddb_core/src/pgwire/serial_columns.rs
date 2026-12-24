@@ -298,11 +298,15 @@ async fn run(
             .schema_view(&table)
             .is_some_and(|view| view.schema().fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)))
     };
-    let repeated = is_repeated(database);
+    // (A temporary table is this node's alone.)
+    let repeated = is_repeated(database) && !table.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX);
     if repeated && added.actions.iter().any(|a| matches!(a, Action::Numbered(n) if !(n.if_not_exists && has_column(&n.column)))) {
         // One snapshot for the block may be older than a row there is.
         let unseen = state.transaction.as_ref().is_some_and(|t| t.level.pins_snapshot())
-            && crate::core::rql::replicated_values::table_may_have_rows(database, &table).await;
+            && match Box::pin(crate::core::rql::executor::repeated::table_has_rows(database, &table, tx.unwrap_or(crate::core::mvcc::transaction::FROZEN_TX))).await {
+                Ok(there) => there,
+                Err(e) => return Ok(Err(engine(e))),
+            };
         match run_internal(database, state, &format!("SELECT 1 FROM {} LIMIT 1", added.table)).await? {
             Ok(tag) if tag == "SELECT 0" && !unseen => {}
             Ok(_) => {

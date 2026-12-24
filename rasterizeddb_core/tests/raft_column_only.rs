@@ -741,12 +741,7 @@ fn a_schema_change_of_an_emptied_table_does_not_ask_for_dead_rows() {
     .into_iter()
     .enumerate()
     {
-        // (A DEFAULT for each row is asked about before the table is locked,
-        // and goes by the leader's dead rows.)
         for full in [true, false] {
-            if !full && alter.contains("gen_random_uuid") {
-                continue;
-            }
             let table = format!("x{n}{full}");
             let alter = alter.replace(" x ", &format!(" {table} "));
             group.run(&format!("CREATE TABLE {table} (a INT, b INT) USING column_only"));
@@ -789,6 +784,267 @@ fn a_default_of_the_clock_is_one_instant_on_every_member() {
         group.run(&format!("INSERT INTO {table} (a) VALUES (6)"));
         assert!(group.nodes[1].read(&table) == group.nodes[0].read(&table));
     }
+}
+
+/// A row table's schema change goes by the rows there are, on every member:
+/// not by the deleted ones a member's files still have, whichever has them.
+#[test]
+fn rows_that_are_gone_decide_nothing_about_a_row_table() {
+    let mut group = Group::of(2);
+    for (n, part) in ["", " PARTITION BY HASH (a) PARTITIONS 4"].into_iter().enumerate() {
+        for tidy in [0, 1] {
+            let table = format!("e{n}{tidy}");
+            group.run(&format!("CREATE TABLE {table} (a INT NOT NULL, b INT NOT NULL, d INT NOT NULL, s TEXT){part}"));
+            group.run(&format!("INSERT INTO {table} SELECT i, i, i, 'x' FROM generate_series(1, 10) i"));
+            group.run(&format!("DELETE FROM {table}"));
+            group.nodes[tidy].client().ok(&format!("VACUUM FULL {table}"));
+            for alter in [
+                "ADD COLUMN c INT NOT NULL",
+                "DROP COLUMN d",
+                "ALTER COLUMN b DROP NOT NULL",
+                "ADD COLUMN e INT",
+                "ALTER COLUMN s TYPE INT USING s::int",
+                "ALTER COLUMN s SET NOT NULL",
+            ] {
+                group.run(&format!("ALTER TABLE {table} {alter}"));
+            }
+            group.run(&format!("INSERT INTO {table} (a, b, c, e, s) VALUES (1, NULL, 3, 4, 5), (2, 3, 4, NULL, 6)"));
+            group.run(&format!("UPDATE {table} SET e = 7 WHERE a = 2"));
+            let rows = group.nodes[0].read(&table);
+            assert_eq!(rows.len(), 2, "{table}: {rows:?}");
+            let one = group.nodes[1].client().ok(&format!("SELECT a, b, c, e, s FROM {table} ORDER BY a")).rows;
+            let text = |s: &str| Some(s.to_string());
+            assert_eq!(one[0], vec![text("1"), None, text("3"), text("4"), text("5")], "{table}");
+            assert_eq!(one[1], vec![text("2"), text("3"), text("4"), text("7"), text("6")], "{table}");
+            assert!(group.nodes[1].read(&table) == rows, "{table}");
+        }
+    }
+}
+
+/// Columns added to an empty table behind a dropped one are numbered as the
+/// leader numbered them: anew for an entry of this release, and after the
+/// largest number for one that does not say how it was decided.
+#[test]
+fn an_added_column_has_the_number_the_leader_gave_it() {
+    let mut group = Group::of(2);
+    let number = |node: &Node, table: &str| {
+        let of = node.db().table_for_tests(table).unwrap();
+        of.schema.fields.iter().find(|f| !f.is_deleted && f.name == "c").unwrap().write_order
+    };
+    for (table, marked) in [("g0", true), ("g1", false)] {
+        group.run(&format!("CREATE TABLE {table} (a INT NOT NULL, d INT NOT NULL)"));
+        group.run(&format!("ALTER TABLE {table} DROP COLUMN d"));
+        let alter = format!("ALTER TABLE {table} ADD COLUMN c INT NOT NULL");
+        if marked {
+            group.run(&alter);
+            assert_eq!(number(&group.nodes[0], table), 1);
+            assert_eq!(number(&group.nodes[1], table), 1);
+            continue;
+        }
+        let entry = group.nodes[0].entry(1 << 40, vec![Op::Ddl { sql: alter.clone() }]);
+        group.log.push(entry);
+        group.catch_up(&alter);
+        assert_eq!(number(&group.nodes[1], table), 2);
+    }
+}
+
+/// What a schema change declares is the same text on every member, whenever
+/// each applies it: `'now'` and a time without an offset are read by the
+/// leader's session.
+#[test]
+fn a_declared_constant_is_the_leaders_on_every_member() {
+    let mut group = Group::of(2);
+    let mut client = group.nodes[0].client();
+    client.ok("SET TIME ZONE 'Asia/Tokyo'");
+    for sql in [
+        "CREATE TABLE q (a INT, m TIMESTAMPTZ DEFAULT 'now', z TIMESTAMPTZ DEFAULT '2026-01-01 09:00', CHECK (z > '2020-01-01 09:00'))",
+        "INSERT INTO q (a) VALUES (1)",
+        "ALTER TABLE q ADD COLUMN n TIMESTAMPTZ DEFAULT 'now'",
+        "ALTER TABLE q ADD COLUMN y TIMESTAMPTZ DEFAULT '2026-01-01 09:00'",
+        "ALTER TABLE q ALTER COLUMN z SET DEFAULT 'now'",
+        "ALTER TABLE q ADD CONSTRAINT later CHECK (y > '2021-01-01 09:00')",
+        "CREATE INDEX q_a ON q (a) WHERE y > '2022-01-01 09:00'",
+    ] {
+        client.ok(sql);
+        std::thread::sleep(Duration::from_millis(20));
+        group.pass_on(sql);
+    }
+    for asked in [
+        "SELECT column_name, column_default FROM information_schema.columns WHERE table_name = 'q' ORDER BY 1",
+        "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'q'::regclass ORDER BY 1",
+        "SELECT indexdef FROM pg_indexes WHERE tablename = 'q' ORDER BY 1",
+        "SELECT * FROM q",
+    ] {
+        let said = group.nodes[0].client().ok(asked).rows;
+        assert!(!said.is_empty(), "{asked}");
+        assert_eq!(group.nodes[1].client().ok(asked).rows, said, "{asked}");
+    }
+    let y = group.nodes[1].client().ok("SELECT y = '2026-01-01 00:00+00' FROM q").rows;
+    assert_eq!(y, vec![vec![Some("t".to_string())]]);
+}
+
+/// A DEFAULT that gives each row a value of its own is refused while there
+/// are rows, whatever makes it so, and runs when there are none; one value of
+/// a function that reads the clock is the leader's.
+#[test]
+fn a_default_for_each_row_waits_for_an_empty_table() {
+    let mut group = Group::of(2);
+    group.run("CREATE SEQUENCE numbers");
+    group.run("CREATE FUNCTION drawn() RETURNS FLOAT8 LANGUAGE SQL VOLATILE AS 'SELECT random()'");
+    group.run("CREATE FUNCTION began() RETURNS TIMESTAMPTZ LANGUAGE SQL STABLE AS 'SELECT now()'");
+    for (n, kind) in ["", " USING column_only"].into_iter().enumerate() {
+        let table = format!("v{n}");
+        group.run(&format!("CREATE TABLE {table} (a INT){kind}"));
+        group.run(&format!("INSERT INTO {table} SELECT i FROM generate_series(1, 5) i"));
+
+        let sql = format!("ALTER TABLE {table} ADD COLUMN t TIMESTAMPTZ DEFAULT began()");
+        group.nodes[0].client().ok(&sql);
+        std::thread::sleep(Duration::from_millis(20));
+        group.pass_on(&sql);
+        let rows = group.nodes[0].read(&table);
+        assert!(rows.iter().all(|row| row[1].is_some() && row[1] == rows[0][1]), "{kind}: {rows:?}");
+        assert!(group.nodes[1].read(&table) == rows, "{kind}");
+
+        let each = ["FLOAT8 DEFAULT random()", "FLOAT8 DEFAULT random_normal()", "FLOAT8 DEFAULT drawn()", "BIGINT DEFAULT nextval('numbers')"];
+        for column in each {
+            let e = group.nodes[0].client().simple(&format!("ALTER TABLE {table} ADD COLUMN r {column}")).unwrap_err();
+            assert_eq!(e.code, "0A000", "{column}{kind}: {e}");
+        }
+        assert!(group.nodes[0].read(&table) == rows, "{kind}: a refused change left something");
+        // (The deleted ones are still in the files.)
+        group.run(&format!("DELETE FROM {table}"));
+        for (i, column) in each.into_iter().enumerate() {
+            group.run(&format!("ALTER TABLE {table} ADD COLUMN r{i} {column}"));
+        }
+        group.run(&format!("INSERT INTO {table} (a) VALUES (6), (7)"));
+        let rows = group.nodes[0].read(&table);
+        assert!(rows.len() == 2 && rows.iter().flatten().all(|v| v.is_some()), "{kind}: {rows:?}");
+        assert!(group.nodes[1].read(&table) == rows, "{kind}");
+    }
+}
+
+/// A change of a column's type is of every row there is, one committed after
+/// the snapshot of its REPEATABLE READ block among them: the leader refuses
+/// it for such a row, or changes that row, as every member does.
+#[test]
+fn a_block_with_a_snapshot_changes_the_rows_it_does_not_see() {
+    let mut group = Group::of(2);
+    for (n, part) in ["", " PARTITION BY HASH (a) PARTITIONS 4"].into_iter().enumerate() {
+        let table = format!("s{n}");
+        group.run(&format!("CREATE TABLE {table} (a INT NOT NULL PRIMARY KEY, t TEXT, i BIGINT CHECK (i > 0)){part}"));
+        group.run(&format!("INSERT INTO {table} VALUES (1, 'ab', 1)"));
+        let mut client = group.nodes[0].client();
+        let mut change = |group: &mut Group, row: &str, alter: &str| {
+            client.ok("BEGIN ISOLATION LEVEL REPEATABLE READ");
+            client.ok(&format!("SELECT * FROM {table}"));
+            group.run(&format!("INSERT INTO {table} VALUES {row}"));
+            let sql = format!("ALTER TABLE {table} ALTER COLUMN {alter}");
+            let refused = client.simple(&sql).err().map(|e| e.code);
+            client.ok(if refused.is_some() { "ROLLBACK" } else { "COMMIT" });
+            group.pass_on(&sql);
+            refused
+        };
+        assert_eq!(change(&mut group, "(2, 'abcdef', 2)", "t TYPE VARCHAR(3)").as_deref(), Some("22001"), "{table}");
+        assert_eq!(change(&mut group, "(3, 'c   ', 3)", "t TYPE CHAR(8)"), None, "{table}");
+        assert_eq!(change(&mut group, "(4, 'd', 4)", "i TYPE NUMERIC(6,2)"), None, "{table}");
+        let asked = format!("SELECT a, t, length(t), i FROM {table} ORDER BY a");
+        let rows = group.nodes[0].client().ok(&asked).rows;
+        assert!(rows.len() == 4 && rows[2][2].as_deref() == Some("1"), "{table}: {rows:?}");
+        assert_eq!(group.nodes[1].client().ok(&asked).rows, rows, "{table}");
+    }
+}
+
+/// The rows a block has deleted are none for its ALTER TABLE, on any member,
+/// and are there again after a ROLLBACK.
+#[test]
+fn rows_a_block_deleted_do_not_fail_its_schema_change() {
+    let mut group = Group::of(2);
+    group.run("CREATE TABLE most (n INT)");
+    group.run("INSERT INTO most VALUES (7)");
+    group.run("CREATE FUNCTION over_most(x INT) RETURNS INT LANGUAGE SQL STABLE AS 'SELECT max(n) + x FROM most'");
+    for (n, part) in ["", " PARTITION BY HASH (a) PARTITIONS 4"].into_iter().enumerate() {
+        let table = format!("o{n}");
+        group.run(&format!("CREATE TABLE {table} (a INT NOT NULL PRIMARY KEY, s TEXT){part}"));
+        group.run(&format!("INSERT INTO {table} VALUES (1, '1'), (2, 'x')"));
+        for (delete, alter) in [
+            ("WHERE s = 'x'", "ALTER COLUMN s TYPE INT USING s::int"),
+            ("", "ADD COLUMN c INT NOT NULL DEFAULT over_most(2)"),
+        ] {
+            let block = format!("BEGIN; DELETE FROM {table} {delete}; ALTER TABLE {table} {alter}");
+            let before = group.nodes[0].read(&table);
+            group.run(&format!("{block}; ROLLBACK"));
+            assert_eq!(group.nodes[0].read(&table), before, "{table}: {alter}, rolled back");
+            group.run(&format!("{block}; COMMIT"));
+            let rows = group.nodes[0].read(&table);
+            assert_eq!(rows.len(), usize::from(!delete.is_empty()), "{table}: {alter}");
+            assert_eq!(group.nodes[1].read(&table), rows, "{table}: {alter}");
+        }
+        group.run(&format!("INSERT INTO {table} (a, s) VALUES (5, 6)"));
+        let rows = group.nodes[1].read(&table);
+        assert_eq!(rows, vec![vec![Some("5".to_string()), Some("6".to_string()), Some("9".to_string())]], "{table}");
+    }
+}
+
+/// An ALTER TABLE of several changes that fails at a later one leaves none:
+/// nobody else is told of the statement.
+#[test]
+fn a_change_that_fails_after_another_leaves_nothing() {
+    let mut group = Group::of(2);
+    group.run("CREATE TABLE m (a INT NOT NULL PRIMARY KEY, s TEXT)");
+    group.run("INSERT INTO m VALUES (1, 'x')");
+    for later in ["ALTER COLUMN s TYPE INT USING s::int", "ADD COLUMN r FLOAT8 DEFAULT random()"] {
+        let sql = format!("ALTER TABLE m ADD COLUMN b INT, {later}");
+        assert!(group.nodes[0].client().simple(&sql).is_err(), "{later}");
+        group.pass_on(&sql);
+        assert_eq!(group.nodes[0].read("m")[0].len(), 2, "{later}");
+    }
+    group.run("ALTER TABLE m ADD COLUMN b INT, ALTER COLUMN s SET DEFAULT 'y'");
+    group.run("INSERT INTO m (a, b) VALUES (2, 3)");
+    let rows = group.nodes[0].read("m");
+    assert_eq!(rows[1], ["2", "y", "3"].map(|v| Some(v.to_string())).to_vec());
+    assert_eq!(group.nodes[1].read("m"), rows);
+}
+
+/// A function is VOLATILE where nothing is said: what it does decides, not
+/// that.
+#[test]
+fn a_function_that_gives_one_value_may_be_a_default() {
+    let mut group = Group::of(2);
+    group.run("CREATE FUNCTION twice(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x * 2'");
+    group.run("CREATE TABLE f (a INT NOT NULL PRIMARY KEY)");
+    group.run("INSERT INTO f VALUES (1), (2)");
+    group.run("ALTER TABLE f ADD COLUMN b INT DEFAULT twice(4)");
+    group.run("ALTER TABLE f ALTER COLUMN b TYPE BIGINT USING twice(b)");
+    let rows = group.nodes[0].read("f");
+    assert!(rows.iter().all(|row| row[1].as_deref() == Some("16")), "{rows:?}");
+    assert_eq!(group.nodes[1].read("f"), rows);
+}
+
+/// A temporary table is the session's alone: its values are nobody else's to
+/// compute, and nothing of it is sent.
+#[test]
+fn a_temporary_table_is_changed_as_its_session_likes() {
+    let mut group = Group::of(2);
+    let mut client = group.nodes[0].client();
+    client.ok("CREATE TEMP TABLE mine (a INT)");
+    client.ok("INSERT INTO mine SELECT i FROM generate_series(1, 5) i");
+    client.ok("ALTER TABLE mine ADD COLUMN r FLOAT8 DEFAULT random()");
+    client.ok("ALTER TABLE mine ALTER COLUMN a TYPE FLOAT8 USING random()");
+    let rows = client.ok("SELECT count(DISTINCT r), count(DISTINCT a) FROM mine").rows;
+    assert_eq!(rows, vec![vec![Some("5".to_string()), Some("5".to_string())]]);
+    assert!(group.nodes[0].recorded().is_none());
+    group.run("CREATE TABLE after_it (a INT)");
+}
+
+/// The words of a statement are not looked for in the texts it holds.
+#[test]
+fn a_default_that_says_partition_is_a_text() {
+    let mut group = Group::of(2);
+    group.run("CREATE TABLE w (a INT) USING column_only");
+    group.run("INSERT INTO w SELECT i FROM generate_series(1, 5) i");
+    group.run("ALTER TABLE w ADD COLUMN t TEXT DEFAULT 'a PARTITION b RENAME TO c'");
+    group.run("ALTER TABLE w ALTER COLUMN a TYPE TEXT USING a::text || ' PARTITION '");
+    group.agree("w", "texts");
 }
 
 /// A time without an offset is another instant in another zone: a member

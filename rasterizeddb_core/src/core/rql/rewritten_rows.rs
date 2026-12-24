@@ -24,6 +24,9 @@ pub(super) struct RewrittenVersions {
     chunks: Vec<Vec<u8>>,
     names: Vec<String>,
     types: Vec<DbType>,
+    /// Deleters that have not ended: the statement's own transaction, which
+    /// may yet roll back and bring its rows back.
+    undecided: Vec<u64>,
     held: u64,
     room: Growth,
 }
@@ -93,7 +96,29 @@ impl RewrittenVersions {
         Ok(())
     }
 
-    /// Changes every version, in their order.
+    /// Notes that `deleter`, of a version in here, has not ended.
+    pub(super) fn undecided(&mut self, deleter: u64) {
+        if !self.undecided.contains(&deleter) {
+            self.undecided.push(deleter);
+        }
+    }
+
+    /// Adds the versions of `other`.
+    pub(super) fn append(&mut self, other: Self) -> Result<(), String> {
+        for deleter in &other.undecided {
+            self.undecided(*deleter);
+        }
+        for version in other {
+            self.push(version)?;
+        }
+        Ok(())
+    }
+
+    /// Changes every version, in their order. A deleted one that `change`
+    /// fails for is left out, as PostgreSQL's rewrite leaves it out: the
+    /// statement is of the rows there are, and how many deleted ones a table
+    /// still has differs from node to node. One whose deleter has not ended
+    /// may come back, and fails the statement as any row does.
     pub(super) fn change(&mut self, mut change: impl FnMut(&mut RewrittenVersion) -> Result<(), String>) -> Result<(), String> {
         self.held = 0;
         for chunk in std::mem::take(&mut self.chunks) {
@@ -101,8 +126,11 @@ impl RewrittenVersions {
             let mut at = 0;
             while at < chunk.len() {
                 let mut version = unpack(&self.names, &self.types, &chunk, &mut at);
-                change(&mut version)?;
-                self.push(version)?;
+                match change(&mut version) {
+                    Ok(()) => self.push(version)?,
+                    Err(_) if version.xmax != crate::core::mvcc::transaction::NO_TX && !self.undecided.contains(&version.xmax) => {}
+                    Err(e) => return Err(e),
+                }
             }
         }
         Ok(())
@@ -189,8 +217,27 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let changed: Vec<_> = versions.into_iter().map(|v| shown(&v)).collect();
+        let changed: Vec<_> = versions.iter().map(|v| shown(&v)).collect();
         assert_eq!(changed[1], (11, 2, vec![("a".into(), 8, DbType::I64)]));
         assert_eq!(changed[3], (13, 4, vec![("e".into(), 0, DbType::STRING)]));
+
+        // (Every one has a deleter now.) One that cannot be changed goes, and
+        // a row that is there fails the statement.
+        versions.change(|v| if v.xmin == 11 { Err("no".into()) } else { Ok(()) }).unwrap();
+        assert_eq!(versions.iter().map(|v| v.xmin).collect::<Vec<_>>(), [10, 12, 13, 14]);
+        // One whose deleter may yet roll back does not go.
+        versions.undecided(3);
+        assert!(versions.change(|v| if v.xmax == 3 { Err("no".into()) } else { Ok(()) }).is_err());
+        let mut versions = RewrittenVersions::default();
+        for n in 0..5u64 {
+            versions.push(RewrittenVersion { xmin: n + 10, xmax: n, values: Vec::new() }).unwrap();
+        }
+        versions
+            .change(|v| {
+                v.xmax = crate::core::mvcc::transaction::NO_TX;
+                Ok(())
+            })
+            .unwrap();
+        assert!(versions.change(|v| if v.xmin == 12 { Err("no".into()) } else { Ok(()) }).is_err());
     }
 }

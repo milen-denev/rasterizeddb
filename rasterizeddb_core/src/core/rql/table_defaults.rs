@@ -284,7 +284,7 @@ fn same_for_every_row(database: &Database, target: &str, beside: &[String], defa
 }
 
 /// A default's value as any statement may write it.
-fn as_written(literal: String, db_type: &DbType) -> String {
+pub(crate) fn as_written(literal: String, db_type: &DbType) -> String {
     if literal.eq_ignore_ascii_case("NULL") {
         return "NULL".to_string();
     }

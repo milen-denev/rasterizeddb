@@ -113,6 +113,12 @@ pub fn records_rows(database: u64, tx: TxId, table: &str) -> bool {
     active() && !is_temp_table(table) && !stays_here(database, tx) && !is_truncating()
 }
 
+/// Whether the other members are sent what `tx` of `database` does to the
+/// schema of `table`, a table's own name.
+pub fn sends(database: u64, tx: TxId, table: &str) -> bool {
+    active() && !is_temp_table(table) && !stays_here(database, tx)
+}
+
 /// Whether what `tx` writes in this task is this node's alone.
 fn stays_here(database: u64, tx: TxId) -> bool {
     super::raft_apply::is_applying(database, tx)

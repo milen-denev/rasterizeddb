@@ -279,6 +279,29 @@ pub(crate) fn rename_target(sql: &str) -> Option<(String, String)> {
     Some((unquote(words[i])?, unquote(words[i + 3])?))
 }
 
+/// `sql` with nothing left between its quotes: of its texts, or with `names`
+/// of its quoted names too. What is said there is no word of the statement.
+fn emptied_quotes(sql: &str, names: bool) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let (mut copied, mut i) = (0, 0);
+    while i < bytes.len() {
+        let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i).map(|end| end.min(bytes.len())) else {
+            i += 1;
+            continue;
+        };
+        let text = bytes[i] != b'"';
+        if text || names {
+            out.push_str(&sql[copied..i]);
+            out.push_str(if text { "''" } else { "\"\"" });
+            copied = end;
+        }
+        i = end.max(i + 1);
+    }
+    out.push_str(&sql[copied..]);
+    out
+}
+
 /// The tables a block DDL statement changes, as `(existing, created)`, or
 /// `None` for a statement phase 1 does not make transactional. Each existing
 /// table comes with the files the statement can change: all of them for an
@@ -286,7 +309,8 @@ pub(crate) fn rename_target(sql: &str) -> Option<(String, String)> {
 /// declares (an index). A partitioned table's are always its schema files
 /// ([`Database::block_ddl_prepare`]).
 pub(crate) fn targets(database: &Database, sql: &str) -> Option<(Vec<(String, FileSet)>, Vec<String>)> {
-    let words: Vec<&str> = sql.split_whitespace().collect();
+    let emptied = emptied_quotes(sql, false);
+    let words: Vec<&str> = emptied.split_whitespace().collect();
     let upper = |i: usize| words.get(i).map(|w| w.to_ascii_uppercase()).unwrap_or_default();
     let name_at = |i: usize| -> Option<String> {
         let raw = words.get(i)?.trim_end_matches([';', '(']);
@@ -345,7 +369,7 @@ pub(crate) fn targets(database: &Database, sql: &str) -> Option<(Vec<(String, Fi
                 return None;
             }
             // `USING partition` is a conversion, which moves every row.
-            if sql.to_ascii_uppercase().contains(" USING PARTITION") {
+            if emptied.to_ascii_uppercase().contains(" USING PARTITION") {
                 return None;
             }
             let on = words.iter().position(|w| w.eq_ignore_ascii_case("ON"))?;
@@ -401,7 +425,7 @@ pub(crate) fn targets(database: &Database, sql: &str) -> Option<(Vec<(String, Fi
             }
             let name = name_at(i)?;
             // `RENAME TO` changes the name the undo would restore under.
-            let up = sql.to_ascii_uppercase();
+            let up = emptied_quotes(&emptied, true).to_ascii_uppercase();
             // A column-only table may become a row table, and its row groups
             // go.
             let leaves = up.contains("ACCESS")
@@ -662,6 +686,18 @@ impl Database {
                 matches!(&s.undo, Undo::Restore { table: t, set: FileSet::Whole | FileSet::All, .. } if t.eq_ignore_ascii_case(table))
             })
         })
+    }
+
+    /// [`Self::block_holds_rows`], also of a partitioned table: the files its
+    /// rows are in stay as they are to the block's end, and a rewrite makes
+    /// new ones (`Database::rewrite_partitioned`).
+    pub(crate) fn block_keeps_rows(&self, table: &str) -> bool {
+        let name = self.resolve_key(table);
+        let name = name.as_deref().unwrap_or(table);
+        if self.is_partitioned(name) {
+            return self.block_holding(name, &self.schema_files_stem(name)).is_some();
+        }
+        self.block_holds_rows(name)
     }
 
     /// Whether a block holds a copy of column-only `table`'s row groups as
@@ -1641,6 +1677,27 @@ pub(crate) mod swap_back_hooks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Breaks when a text or a quoted name that reads as words of the
+    /// statement leaves it without an undo.
+    #[tokio::test]
+    async fn a_text_has_no_words_of_the_statement() {
+        let db = crate::replication::test_support::in_memory_database().await;
+        for sql in [
+            "ALTER TABLE t ADD COLUMN c TEXT DEFAULT 'a PARTITION b'",
+            "ALTER TABLE t ADD COLUMN c TEXT DEFAULT ' it''s RENAME TO  SET TABLESPACE'",
+            "ALTER TABLE t ADD COLUMN \"a PARTITION b\" INT",
+            "ALTER TABLE t ADD COLUMN c TEXT DEFAULT $x$ PARTITION REFERENCES other $x$",
+        ] {
+            let (existing, created) = targets(&db, sql).unwrap_or_else(|| panic!("{sql}"));
+            assert_eq!(existing.into_iter().map(|(t, _)| t).collect::<Vec<_>>(), ["t"], "{sql}");
+            assert!(created.is_empty());
+        }
+        for sql in ["ALTER TABLE t RENAME TO u", "ALTER TABLE t MERGE PARTITION a"] {
+            assert!(targets(&db, sql).is_none(), "{sql}");
+        }
+        assert_eq!(emptied_quotes("é 'a' \"b\" $1 $$c$$ d", false), "é '' \"b\" $1 '' d");
+    }
 
     #[test]
     fn an_intent_round_trips_and_a_torn_one_does_not_parse() {

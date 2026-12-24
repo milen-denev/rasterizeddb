@@ -208,6 +208,24 @@ impl SnapshotRegistry {
     }
 }
 
+/// [`TransactionManager::unpinned`]: puts the snapshots back when it goes.
+pub(crate) struct Unpinned {
+    manager: Arc<TransactionManager>,
+    held: Vec<(TxId, Snapshot)>,
+}
+
+impl Drop for Unpinned {
+    fn drop(&mut self) {
+        let mut inner = self.manager.inner_write();
+        for (id, snapshot) in self.held.drain(..) {
+            // (One that ended meanwhile has no snapshot any more.)
+            if inner.running.contains(&id) {
+                inner.pinned.insert(id, snapshot);
+            }
+        }
+    }
+}
+
 /// Keeps reclamation to the oldest snapshot's bound while it lives, the
 /// precise rule off ([`TransactionManager::hold_blind`]).
 #[derive(Debug)]
@@ -2283,6 +2301,29 @@ impl TransactionManager {
         inner.pinned.insert(tx, snapshot);
     }
 
+    /// Has `tx`, and each transaction it is a savepoint of, read as of now
+    /// while the result lives, for a statement that changes every row there
+    /// is (`ALTER TABLE`): one committed after the pinned snapshot is one of
+    /// them. `None` when nothing is pinned.
+    ///
+    /// The snapshots are held meanwhile, so that what they see is kept.
+    pub(crate) fn unpinned(self: &Arc<Self>, tx: TxId) -> Option<Unpinned> {
+        if !self.has_pinned_snapshot(tx) {
+            return None;
+        }
+        let mut inner = self.inner_write();
+        let mut held = Vec::new();
+        let mut next = Some(tx);
+        while let Some(id) = next {
+            if let Some(snapshot) = inner.pinned.remove(&id) {
+                held.push((id, snapshot));
+            }
+            next = inner.parent.get(&id).copied();
+        }
+        drop(inner);
+        Some(Unpinned { manager: Arc::clone(self), held })
+    }
+
     /// Keeps every version the oldest live snapshot's bound keeps, while
     /// the result lives: a snapshot about to be taken with committed
     /// transactions left out ([`Self::repin_without`]) sees versions the
@@ -3670,6 +3711,31 @@ mod savepoint_bookkeeping {
         assert!(snap.sees(sub, NO_TX, &outcome), "a row the savepoint wrote");
         assert!(snap.sees(t, NO_TX, &outcome), "a row written before the savepoint");
         assert!(!snap.sees(t, sub, &outcome), "a row the savepoint deleted");
+    }
+
+    /// Breaks when a statement over every row still reads by the snapshot of
+    /// its block, or the block reads otherwise after it.
+    #[test]
+    fn a_pinned_snapshot_is_put_aside_and_back() {
+        let m = std::sync::Arc::new(TransactionManager::in_memory());
+        let t = m.begin();
+        assert!(m.unpinned(t).is_none());
+        m.pin_snapshot(t);
+        let sub = m.begin_savepoint(t);
+        let later = m.begin();
+        m.commit(later);
+        let sees = |id: TxId| m.snapshot(id).sees(later, NO_TX, &|id: TxId| m.outcome(id));
+        assert!(!sees(t) && !sees(sub));
+        {
+            let _now = m.unpinned(sub);
+            assert!(sees(t) && sees(sub) && sees(m.begin_savepoint(sub)));
+        }
+        assert!(!sees(t) && !sees(sub));
+        // One that ends meanwhile leaves nothing behind.
+        let now = m.unpinned(sub);
+        m.commit(t);
+        drop(now);
+        assert_eq!(m.bookkeeping_entries(), 0);
     }
 
     /// An autocommit transaction is statement-scoped from the instant it is
