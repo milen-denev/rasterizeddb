@@ -1765,8 +1765,56 @@ pub async fn take_out(
     visibility: &Visibility,
     tx: u64,
 ) -> io::Result<u64> {
+    let mut taken = mark_out(table, written, by_row, visibility, tx).await?;
+    taken.write(&**table, tx, u64::MAX).await
+}
+
+/// Rows that are deleted from the row groups they are in ([`mark_out`]) and
+/// are still to be written as rows of the row files, by the same transaction.
+pub struct Taken {
+    hits: std::vec::IntoIter<super::exec::Hits>,
+    shape: RowShape,
+    /// Keeps the groups' bytes where they are.
+    _segment: tokio::sync::OwnedRwLockReadGuard<()>,
+}
+
+impl Taken {
+    /// Whether any are left.
+    pub fn more(&self) -> bool {
+        !self.hits.as_slice().is_empty()
+    }
+
+    /// Writes those of the next groups, of so many that they are `most` rows
+    /// or more, as `tx`: how many.
+    pub async fn write<S: StorageIO>(&mut self, table: &Table<S>, tx: u64, most: u64) -> io::Result<u64> {
+        let work = async {
+            let mut brought = 0u64;
+            while brought < most
+                && let Some((g, hit, _)) = self.hits.next()
+            {
+                brought += self.shape.write_rows(table, &g, |i| hit.get(i) == Some(&true), tx).await?;
+            }
+            Ok::<u64, io::Error>(brought)
+        };
+        #[cfg(feature = "logical_replication")]
+        return crate::core::cdc::unstreamed(work).await;
+        #[cfg(not(feature = "logical_replication"))]
+        work.await
+    }
+}
+
+/// The first half of [`take_out`]: the rows are found and deleted from their
+/// groups, and what is still to be written is given back. Every conflict with
+/// another transaction over a row of a group is met here.
+pub async fn mark_out(
+    table: &Arc<Table<crate::core::storage_providers::backend::DbStorageProvider>>,
+    written: Option<(&str, Option<&str>)>,
+    by_row: Option<ByRow<'_>>,
+    visibility: &Visibility,
+    tx: u64,
+) -> io::Result<Taken> {
     if !table.schema.special.is_column_only() {
-        return Ok(0);
+        return Err(io::Error::other(format!("{} is not a column-only table", table.schema.name)));
     }
     if tx == NO_TX || tx == FROZEN_TX {
         return Err(io::Error::other("rows of a row group are changed by a transaction only"));
@@ -1778,7 +1826,7 @@ pub async fn take_out(
     let whole = visibility.skipping(false);
     // As in [`delete_where`].
     let _held = if marked { None } else { Some(freeze_lock(&table.io_schema.get_name()).lock_owned().await) };
-    let _segment = held(&**table).await;
+    let segment = held(&**table).await;
     refuse_relaid_delete(&**table, visibility)?;
     {
         let mut state = table.columnar_changes.state.lock().await;
@@ -1809,28 +1857,72 @@ pub async fn take_out(
             Err(e) => return Err(io::Error::other(e)),
         },
     };
-    if hits.is_empty() {
-        return Ok(0);
-    }
-    let work = async {
+    if !hits.is_empty() {
         // Out of the groups first: a row another transaction is taking is
         // this statement's conflict, before a row is written.
-        if marked {
-            mark_rows(&**table, &hits, &whole, tx).await?;
-        } else {
-            leave_out(&**table, &hits, &whole, tx).await?;
+        let work = async {
+            if marked {
+                mark_rows(&**table, &hits, &whole, tx).await
+            } else {
+                leave_out(&**table, &hits, &whole, tx).await
+            }
+        };
+        #[cfg(feature = "logical_replication")]
+        crate::core::cdc::unstreamed(work).await?;
+        #[cfg(not(feature = "logical_replication"))]
+        work.await?;
+    }
+    Ok(Taken { hits: hits.into_iter(), shape: RowShape::of(&table.schema.fields), _segment: segment })
+}
+
+/// The rows an `UPDATE` brings out of the row groups and changes at a time:
+/// what it writes lies in the row files until [`gather`] has put it into
+/// groups again, and is looked through by every read of them.
+const TAKEN_AT_ONCE: u64 = 1 << 20;
+
+/// [`TAKEN_AT_ONCE`] of a table a test gives another.
+#[cfg(test)]
+pub fn taken_at_once_for_tests() -> &'static std::sync::Mutex<HashMap<String, u64>> {
+    static T: LazyLock<std::sync::Mutex<HashMap<String, u64>>> = LazyLock::new(Default::default);
+    &T
+}
+
+/// How many rows an `UPDATE` of `table` where `condition` changes at a time.
+/// All for a condition that may answer otherwise the next time: a waiting row
+/// is asked it each time.
+pub fn taken_at_once<S: StorageIO>(table: &Table<S>, condition: Option<&str>) -> u64 {
+    if condition.is_some_and(answers_anew) {
+        return u64::MAX;
+    }
+    #[cfg(test)]
+    if let Some(n) = taken_at_once_for_tests().lock().unwrap().get(&table.schema.name) {
+        return *n;
+    }
+    let _ = table;
+    TAKEN_AT_ONCE
+}
+
+/// Whether the `n` rows an `UPDATE` has changed are to be put into row groups
+/// by itself: they and those of the transaction's earlier statements may be
+/// more than a query reads outside the groups ([`LOOSE_MOST`]), and nobody
+/// else moves them before it commits.
+pub async fn worth_gathering<S: StorageIO>(table: &Table<S>, n: u64, condition: Option<&str>) -> io::Result<bool> {
+    let slots = table.io_pointers()?.get_len().await / ROW_POINTER_RECORD_LEN as u64;
+    Ok(n >= taken_at_once(table, condition).min(MOVE_AT) && slots >= taken_at_once(table, condition).min(LOOSE_MOST / 4))
+}
+
+/// Puts the rows of column-only `table`'s row files that `tx` itself has
+/// written, in this statement or an earlier one, into row groups, as `tx`. How
+/// many. No other transaction has seen them where they were.
+pub async fn gather<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result<u64> {
+    let mut all = 0;
+    loop {
+        let (n, more) = move_rows(table, tx, Moving::Own).await?;
+        all += n;
+        if !more {
+            return Ok(all);
         }
-        let shape = RowShape::of(&table.schema.fields);
-        let mut brought = 0u64;
-        for (g, hit, _) in &hits {
-            brought += shape.write_rows(&**table, g, |i| hit.get(i) == Some(&true), tx).await?;
-        }
-        Ok::<u64, io::Error>(brought)
-    };
-    #[cfg(feature = "logical_replication")]
-    return crate::core::cdc::unstreamed(work).await;
-    #[cfg(not(feature = "logical_replication"))]
-    work.await
+    }
 }
 
 /// A condition as the row executor reads it, and the columns it fetches for
@@ -2768,7 +2860,7 @@ pub async fn move_waiting<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result
         return Ok(0);
     }
     let _held = freeze_lock(&table.io_schema.get_name()).lock_owned().await;
-    Ok(move_rows(table, tx, false).await?.0)
+    Ok(move_rows(table, tx, Moving::All).await?.0)
 }
 
 /// [`move_waiting`] of the rows of one row group at most, the first by their
@@ -2783,12 +2875,24 @@ pub async fn move_group<S: StorageIO>(table: &Table<S>, tx: u64, _mover: &tokio:
     if crate::core::shard::capture::active() && !is_stage(&table.schema.name) {
         return Ok((0, false));
     }
-    move_rows(table, tx, true).await
+    move_rows(table, tx, Moving::OneGroup).await
+}
+
+/// Which rows [`move_rows`] moves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Moving {
+    All,
+    /// Of one row group at most.
+    OneGroup,
+    /// Those the transaction itself has written, of as many groups as one
+    /// write carries.
+    Own,
 }
 
 /// The rows of column-only `table`'s row files that `visibility` sees, by id,
-/// each with the slot it is in. The caller keeps them there.
-async fn waiting_order<S: StorageIO>(table: &Table<S>, visibility: &Visibility) -> io::Result<Vec<(u64, u64)>> {
+/// each with the slot it is in: those the reader itself has written when
+/// `own`. The caller keeps them there.
+async fn waiting_order<S: StorageIO>(table: &Table<S>, visibility: &Visibility, own: bool) -> io::Result<Vec<(u64, u64)>> {
     let slots = table.io_pointers()?.get_len().await / ROW_POINTER_RECORD_LEN as u64;
     // The rows in the order they were inserted (a row's id grows with
     // it): slots are reused, so their order is not that one, and groups
@@ -2800,7 +2904,7 @@ async fn waiting_order<S: StorageIO>(table: &Table<S>, visibility: &Visibility) 
     while at < slots {
         let n = (slots - at).min(16 << 10);
         for (i, p) in pointers(table, at, n as usize).await?.iter().enumerate() {
-            if !visibility.visible(p.deleted, p.xmin, p.xmax) {
+            if !visibility.visible(p.deleted, p.xmin, p.xmax) || own && !visibility.wrote(p.xmin) {
                 continue;
             }
             let id = p.id as u64;
@@ -2815,9 +2919,10 @@ async fn waiting_order<S: StorageIO>(table: &Table<S>, visibility: &Visibility) 
     Ok(order)
 }
 
-/// The body of [`move_waiting`] and, when `one`, of [`move_group`]: how many
-/// rows were moved, and whether others are left.
-async fn move_rows<S: StorageIO>(table: &Table<S>, tx: u64, one: bool) -> io::Result<(u64, bool)> {
+/// The body of [`move_waiting`], [`move_group`] and [`gather`]: how many rows
+/// were moved, and whether others are left.
+async fn move_rows<S: StorageIO>(table: &Table<S>, tx: u64, which: Moving) -> io::Result<(u64, bool)> {
+    let own = which == Moving::Own;
     let visibility = table.visibility_for(tx);
     refuse_relaid(table, &visibility)?;
     let fields: Vec<SchemaField> = group_fields(&table.schema.fields).into_iter().map(|(f, _)| f).collect();
@@ -2833,8 +2938,9 @@ async fn move_rows<S: StorageIO>(table: &Table<S>, tx: u64, one: bool) -> io::Re
         let _reading = table.reading()?;
         let io_rows = table.io_rows()?.clone();
         let mut loading = Loading { cells: Cells::new(table, &fields), most: rows_most_of(table) };
-        let order = waiting_order(table, &visibility).await?;
+        let order = waiting_order(table, &visibility, own).await?;
         let mut next = 0;
+        let mut bytes = 0usize;
         'rows: while next < order.len() {
             // A run of slots side by side is read at once.
             let first = order[next].1;
@@ -2849,8 +2955,10 @@ async fn move_rows<S: StorageIO>(table: &Table<S>, tx: u64, one: bool) -> io::Re
                 moved += 1;
                 if loading.full() {
                     let full = std::mem::replace(&mut loading, Loading { cells: Cells::new(table, &fields), most: rows_most_of(table) });
-                    groups.extend(full.encode()?);
-                    if one {
+                    let full = full.encode()?;
+                    bytes += full.as_ref().map_or(0, |g| g.bytes.len());
+                    groups.extend(full);
+                    if which == Moving::OneGroup || own && bytes >= WRITE_MOST {
                         break 'rows;
                     }
                 }
@@ -2865,12 +2973,21 @@ async fn move_rows<S: StorageIO>(table: &Table<S>, tx: u64, one: bool) -> io::Re
     if moved == 0 {
         return Ok((0, false));
     }
-    add(table, groups, tx, true).await?;
+    // (Of rows the transaction itself wrote, no other snapshot has seen where
+    // they were: they are not noted as moved, for others to beware of.)
+    add(table, groups, tx, !own).await?;
+    let seen = visibility.clone();
+    let among_them = |p: &RowPointer| match &among {
+        Some(ids) => ids.contains(&(p.id as u64)),
+        None => !own || seen.wrote(p.xmin),
+    };
+    let which: Option<&(dyn Fn(&RowPointer) -> bool + Send + Sync)> =
+        if own || among.is_some() { Some(&among_them) } else { None };
     // No row a reader sees comes or goes: a change stream is told nothing.
     #[cfg(feature = "logical_replication")]
-    let deleted = crate::core::cdc::unstreamed(table.delete_waiting_rows(tx, visibility, among.as_ref())).await;
+    let deleted = crate::core::cdc::unstreamed(table.delete_waiting_rows(tx, visibility, which)).await;
     #[cfg(not(feature = "logical_replication"))]
-    let deleted = table.delete_waiting_rows(tx, visibility, among.as_ref()).await;
+    let deleted = table.delete_waiting_rows(tx, visibility, which).await;
     let deleted = deleted.map_err(|e| io::Error::other(e.to_string()))?;
     if deleted != moved {
         // (The transaction is rolled back by the caller: nothing is moved.)

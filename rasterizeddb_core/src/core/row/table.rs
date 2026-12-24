@@ -734,17 +734,63 @@ pub async fn update_rows_routed(
         // One snapshot for both halves, as in `delete_rows_routed`.
         let seen = visibility.unwrap_or_else(|| table.target_visibility_under_lock(written_by));
         let condition = written_condition(where_clause, written);
-        let taken = Box::pin(store::take_out(table, condition, Some((where_clause, &query_row_fetch)), &seen, written_by)).await?;
-        let n = table
-            .update_rows_body(where_clause, query_row_fetch, updates, expressions, None, written_by, Some(seen), collect, None)
+        let mut taken =
+            Box::pin(store::mark_out(table, condition, Some((where_clause, &query_row_fetch)), &seen, written_by)).await?;
+        let reclaims = taken.more();
+        let at_once = store::taken_at_once(&**table, condition.map(|(text, _)| text));
+        let mut collect = collect;
+        let mut n = 0;
+        // So many rows at a time, however many the statement changes. Those
+        // changed are in row groups again before the next are brought out:
+        // the row files hold no row then that this statement has written, and
+        // none is changed twice.
+        loop {
+            Box::pin(taken.write(&**table, written_by, at_once)).await?;
+            let changed = Box::pin(table.update_rows_body(
+                where_clause,
+                query_row_fetch.clone(),
+                updates.iter().map(copied).collect(),
+                expressions,
+                None,
+                written_by,
+                Some(seen.clone()),
+                collect.as_deref_mut(),
+                None,
+            ))
             .await?;
-        if taken > 0 {
+            n += changed;
+            let more = taken.more();
+            if more || store::worth_gathering(&**table, changed, condition.map(|(text, _)| text)).await? {
+                let gathered = Box::pin(store::gather(&**table, written_by)).await?;
+                if more && gathered < changed {
+                    return Err(std::io::Error::other(format!(
+                        "{}: {changed} rows were changed and {gathered} put into row groups again",
+                        table.schema.name
+                    )));
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        if reclaims {
             store::reclaim_soon(table.clone());
         }
         return Ok(n);
     }
     let _ = written;
     table.update_rows_as_of(where_clause, query_row_fetch, updates, expressions, None, written_by, visibility, collect).await
+}
+
+/// An assignment once more, for a write that takes its own.
+#[cfg(feature = "columnar")]
+fn copied(payload: &ColumnWritePayload) -> ColumnWritePayload {
+    ColumnWritePayload {
+        data: payload.data.clone(),
+        write_order: payload.write_order,
+        column_type: payload.column_type.clone(),
+        size: payload.size,
+    }
 }
 
 /// The database that owns `table`, as its cache scope names it: nothing for
@@ -2795,13 +2841,13 @@ impl<S: StorageIO> Table<S> {
     /// that `visibility` sees: those [`crate::core::columnar::store::move_waiting`]
     /// has written as row groups.
     ///
-    /// `among`: only those of them whose ids it holds.
+    /// `among`: only those of them it says yes to.
     #[cfg(feature = "columnar")]
     pub(crate) async fn delete_waiting_rows(
         &self,
         deleted_by: TxId,
         visibility: Visibility,
-        among: Option<&std::collections::HashSet<u64>>,
+        among: Option<&(dyn Fn(&RowPointer) -> bool + Send + Sync)>,
     ) -> Result<u64> {
         self.data()?;
         let fetch = Self::build_full_row_fetch(&self.schema.fields);
@@ -7846,7 +7892,7 @@ impl<S: StorageIO> Table<S> {
         visibility: Option<Visibility>,
         point: Option<usize>,
         mut collect: Option<&mut Vec<Row>>,
-        among: Option<&std::collections::HashSet<u64>>,
+        among: Option<&(dyn Fn(&RowPointer) -> bool + Send + Sync)>,
     ) -> Result<Option<u64>> {
         let d = self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Delete)?;
@@ -7973,7 +8019,7 @@ impl<S: StorageIO> Table<S> {
         let mut pending_filters: Vec<PendingFilterOp> = Vec::new();
 
         for pwo in matches.into_iter() {
-            if pwo.pointer.deleted || among.is_some_and(|ids| !ids.contains(&(pwo.pointer.id as u64))) {
+            if pwo.pointer.deleted || among.is_some_and(|among| !among(&pwo.pointer)) {
                 continue;
             }
 

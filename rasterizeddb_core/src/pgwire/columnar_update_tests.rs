@@ -654,3 +654,50 @@ async fn a_condition_asked_row_by_row_brings_out_its_rows_only() {
         assert_eq!(said(&db, &mut s, sql).await, want, "{sql}");
     }
 }
+
+/// An `UPDATE` of more rows than are changed at a time changes each once, and
+/// leaves those it wrote in row groups: a rollback, a savepoint and an older
+/// snapshot see what they should.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_update_changes_each_row_once() {
+    let _on = SWITCH.read().await;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let (mut s, mut old) = (session(&db), session(&db));
+    crate::core::columnar::store::taken_at_once_for_tests().lock().unwrap().insert("lu".into(), 100);
+    ok(&db, &mut s, "CREATE TABLE lu (id INT, v INT, t TEXT) USING column_only").await;
+    for g in 0..5 {
+        ok(&db, &mut s, &format!("INSERT INTO lu SELECT i, i, CASE WHEN i % 5 <> 0 THEN 't' || i END FROM generate_series({}, {}) i", g * 200 + 1, g * 200 + 200)).await;
+        move_now(&db, "lu").await;
+    }
+    ok(&db, &mut s, "INSERT INTO lu SELECT i, i, 't' || i FROM generate_series(1001, 1040) i").await;
+    let sums = "SELECT count(*), count(DISTINCT id), sum(v), count(t) FROM lu";
+    let (before, after) = ("1040|1040|541320|840", "1040|1040|541840|840");
+    ok(&db, &mut old, "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
+    assert_eq!(line(&db, &mut old, sums).await, before);
+    // Undone whole, and to a savepoint.
+    ok(&db, &mut s, "BEGIN").await;
+    assert_eq!(tag(&db, &mut s, "UPDATE lu SET v = v + 1 WHERE id % 2 = 0").await.unwrap(), "UPDATE 520");
+    assert_eq!(line(&db, &mut s, sums).await, after);
+    ok(&db, &mut s, "SAVEPOINT p").await;
+    assert_eq!(tag(&db, &mut s, "UPDATE lu SET v = v * 2, t = 'x'").await.unwrap(), "UPDATE 1040");
+    assert_eq!(line(&db, &mut s, sums).await, "1040|1040|1083680|1040");
+    ok(&db, &mut s, "ROLLBACK TO SAVEPOINT p").await;
+    assert_eq!(line(&db, &mut s, sums).await, after);
+    ok(&db, &mut s, "ROLLBACK").await;
+    assert_eq!(line(&db, &mut s, sums).await, before);
+    // Its rows are in groups when it ends: the others that wait are left.
+    let got = said(&db, &mut s, "UPDATE lu SET v = v + 1 WHERE id % 2 = 0 RETURNING id").await;
+    assert!(got.ends_with(" UPDATE 520"), "{got}");
+    let ids: std::collections::HashSet<&str> = got.trim_end_matches(" UPDATE 520").split(';').collect();
+    assert_eq!(ids.len(), 520);
+    assert_eq!(line(&db, &mut s, sums).await, after);
+    assert_eq!(line(&db, &mut old, sums).await, before);
+    ok(&db, &mut old, "COMMIT").await;
+    assert_eq!(line(&db, &mut old, sums).await, after);
+    move_now(&db, "lu").await;
+    assert_eq!(line(&db, &mut old, sums).await, after);
+    // One that fails at a late row changes none.
+    let e = tag(&db, &mut s, "UPDATE lu SET v = v / (id - 900)").await.expect_err("a division by zero");
+    assert!(e.contains("22012"), "{e}");
+    assert_eq!(line(&db, &mut s, sums).await, after);
+}

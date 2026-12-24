@@ -356,7 +356,7 @@ impl Waiting {
     pub async fn new<S: StorageIO>(table: &Table<S>, visibility: &Visibility) -> io::Result<Waiting> {
         let _gate = table.compaction_gate.read().await;
         let _reading = table.reading()?;
-        Ok(Waiting { order: super::waiting_order(table, visibility).await?, next: 0 })
+        Ok(Waiting { order: super::waiting_order(table, visibility, false).await?, next: 0 })
     }
 
     /// To the first row again.
@@ -391,7 +391,7 @@ impl Waiting {
                 // Moved since: the rows after the last one given.
                 found_again = true;
                 let given = self.next.checked_sub(1).map(|last| self.order[last].0);
-                self.order = super::waiting_order(table, visibility).await?;
+                self.order = super::waiting_order(table, visibility, false).await?;
                 self.next = given.map_or(0, |given| self.order.partition_point(|(id, _)| *id <= given));
                 continue;
             }

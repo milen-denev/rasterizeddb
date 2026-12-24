@@ -149,6 +149,16 @@ impl Visibility {
         }
     }
 
+    /// Whether the reading transaction itself, or a savepoint of it, wrote
+    /// what `xmin` stamps. `false` for [`Visibility::All`].
+    #[cfg(feature = "columnar")]
+    pub(crate) fn wrote(&self, xmin: TxId) -> bool {
+        match self {
+            Visibility::All => false,
+            Visibility::AsOf { snapshot, .. } => snapshot.is_mine(xmin),
+        }
+    }
+
     /// Whether the delete `xmax` made has happened, as this snapshot sees it:
     /// committed before the snapshot was taken, or made by the reader itself.
     /// A version created for everyone (`FROZEN_TX`) and deleted by `xmax` is

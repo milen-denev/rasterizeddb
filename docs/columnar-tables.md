@@ -115,6 +115,10 @@ change is that of the same change of a row table, plus reading the groups that c
 table whose every row is changed often is better a `columnar` one. The space of the old rows comes back
 when their groups are written again, in the background.
 
+An `UPDATE` changes about a million rows at a time, and writes what it has changed into column groups
+itself before it takes the next, so the rows that wait stay few however large it is. With `RETURNING`
+all the changed rows are held in memory, as on a row table.
+
 - A condition the columnar engine does not compute, such as one on a value inside a JSON document or
   on a case-insensitive column, is asked of the rows one by one. That is slower, and only the rows it
   holds for are taken out.
