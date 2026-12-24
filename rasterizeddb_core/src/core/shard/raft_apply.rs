@@ -456,6 +456,45 @@ pub fn own_settled(index: Index) {
     UNSETTLED.lock().unwrap().remove(&index);
 }
 
+/// Of the entries in [`UNSETTLED`] and `certified::PENDING`, those whose local
+/// commit failed. They stay in there: this node's data does not have them, and
+/// only a restart writes them, from the log.
+static FAILED: std::sync::Mutex<std::collections::BTreeSet<Index>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// This node's own entry between the group's acceptance and the local commit.
+/// Dropped before [`OwnCommit::landed`], the commit failed.
+pub struct OwnCommit(Index);
+
+impl OwnCommit {
+    pub fn of(index: Index) -> Self {
+        OwnCommit(index)
+    }
+
+    /// Its transaction committed here.
+    pub fn landed(self) {
+        own_settled(self.0);
+        super::certified::own_settled(self.0);
+        FAILED.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for OwnCommit {
+    fn drop(&mut self) {
+        log::error!(
+            "raft: the group has entry {}, a write of this node, and its commit here failed; \
+             this node lacks the write until it is restarted",
+            self.0
+        );
+        FAILED.lock().unwrap_or_else(|e| e.into_inner()).insert(self.0);
+    }
+}
+
+/// The first own entry at or below `index` whose commit failed here.
+fn own_failed(index: Index) -> Option<Index> {
+    FAILED.lock().unwrap_or_else(|e| e.into_inner()).range(..=index).next().copied()
+}
+
 /// Whether every own entry at or below `index` has committed here (leader
 /// mode and certified mode both).
 pub fn settled_through(index: Index) -> bool {
@@ -841,6 +880,16 @@ impl ShardMachine {
         // lead inside a commit has any.
         let mut waited = 0u32;
         while !settled_through(index.saturating_sub(1)) {
+            // One that failed never settles. Waited for, the apply kept the
+            // machine locked for good, and a snapshot sent to this member
+            // blocked its group on that. Halted, it says so.
+            if let Some(own) = own_failed(index.saturating_sub(1)) {
+                return Err(format!(
+                    "entry {index} of {}: this node's own entry {own} before it was accepted by the group and its commit \
+                     failed here; restart this node, which then applies both",
+                    c.database
+                ));
+            }
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             waited += 1;
             if waited % 5000 == 0 {

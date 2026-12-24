@@ -2766,6 +2766,10 @@ impl Database {
         // after it may fail: every other node applies a passed entry.
         #[cfg(feature = "sharding_raft")]
         let certified = self.certify_commit(tx)?;
+        // Left by an error or a panic before the commit below, the entry is
+        // one this node's data does not have.
+        #[cfg(feature = "sharding_raft")]
+        let own_entry = proposed.or(certified).map(crate::core::shard::raft_apply::OwnCommit::of);
         // The replication record, ahead of the commit: on failure nothing
         // has been committed, and the caller aborts.
         self.prepare_replication(tx, &mut family, began_here)?;
@@ -2790,12 +2794,8 @@ impl Database {
             streamed.release();
         }
         #[cfg(feature = "sharding_raft")]
-        if let Some(index) = certified {
-            crate::core::shard::certified::own_settled(index);
-        }
-        #[cfg(feature = "sharding_raft")]
-        if let Some(index) = proposed {
-            crate::core::shard::raft_apply::own_settled(index);
+        if let Some(own_entry) = own_entry {
+            own_entry.landed();
         }
         Ok(committed)
     }
