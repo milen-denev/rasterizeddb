@@ -2216,6 +2216,11 @@ pub(crate) async fn materialize(
         if let Some(body) = outer_text_on_keys(&item.body, &every, database) {
             item.body = body;
         }
+        if let [outer] = every.as_mut_slice()
+            && let Some(body) = own_to_each_row(&current, &item, outer, database, tx).await?
+        {
+            item.body = body;
+        }
         // `SELECT s.*` over the item: its columns by name, so the keys it
         // is joined back on are not shown with them. A bare `*` first reads
         // as the columns of each item.
@@ -4333,6 +4338,50 @@ async fn fill_one_null_row(relation: &str, database: &Arc<Database>, tx: TxId) -
         return Ok(());
     }
     insert_null_row(relation, database, tx).await
+}
+
+/// The body of an item that may answer otherwise each time (`random()`,
+/// `nextval()`), reading the key of its outer row too: it is then run for each
+/// row, as PostgreSQL runs it, and not once for the rows that agree in what it
+/// reads. The key is put among the columns `outer` lists. `None` for any other
+/// item, for a table without a key, for one of more rows than an item is run
+/// for, and where a join may have no row of it.
+async fn own_to_each_row(
+    current: &str,
+    item: &Item,
+    outer: &mut (String, String, Vec<String>),
+    database: &Arc<Database>,
+    tx: TxId,
+) -> Result<Option<String>, String> {
+    use crate::core::rql::{functions, generated, replicated_values, stored_calls};
+    let (alias, relation, columns) = outer;
+    let anew = replicated_values::calls_volatile(&item.body)
+        || generated::moves_a_sequence(&item.body)
+        || item.body.contains('(')
+            && database.has_table(functions::FUNCTION_TABLE)
+            && stored_calls::calls_volatile(database.id, &item.body);
+    if !anew || item.args.is_some() || super::kept_rows::asks(&item.body) || may_be_padded(current, item.start, alias) {
+        return Ok(None);
+    }
+    let key: Vec<String> = {
+        let Some(view) = database.schema_view(relation.trim().trim_matches('"')) else { return Ok(None) };
+        let Some(key) = crate::core::row::identifying_key::declared_key(view.schema()) else { return Ok(None) };
+        key.fields.iter().map(|f| f.name.clone()).collect()
+    };
+    if key.iter().any(|k| !k.bytes().all(is_word)) {
+        return Ok(None);
+    }
+    let read = |k: &String, columns: &[String]| columns.iter().any(|c| c.eq_ignore_ascii_case(k));
+    if key.iter().all(|k| read(k, columns)) || row_count(relation, database, tx).await? > MAX_TUPLES as i64 {
+        return Ok(None);
+    }
+    let reads: Vec<String> = key.iter().map(|k| format!("{alias}.{k} IS NOT NULL")).collect();
+    for k in key {
+        if !read(&k, columns) {
+            columns.push(k);
+        }
+    }
+    Ok(Some(format!("SELECT * FROM ({}) AS __own WHERE {}", item.body.trim(), reads.join(" AND "))))
 }
 
 /// The rows `relation` holds.

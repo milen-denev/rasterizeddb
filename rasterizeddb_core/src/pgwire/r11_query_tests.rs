@@ -188,3 +188,29 @@ async fn a_collation_given_in_a_statement_is_followed() {
     assert_eq!(cells(&db, &mut s, "SELECT id FROM gp ORDER BY id").await, ["3", "11", "12"]);
     assert_eq!(refused(&db, &mut s, "SELECT DISTINCT t COLLATE rdb_ci FROM gp").await, "0A000");
 }
+
+/// A correlated subquery that may answer otherwise each time is run for each
+/// row, not once for the rows that agree in what it reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_volatile_subquery_is_run_for_each_row() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE r1 (id INT PRIMARY KEY, k INT, v DOUBLE PRECISION)",
+        "CREATE TABLE r2 (k INT)",
+        "INSERT INTO r1 SELECT g, g % 2 FROM generate_series(1, 20) g",
+        "INSERT INTO r2 VALUES (0), (1)",
+        "CREATE SEQUENCE rs",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for sql in [
+        "SELECT count(DISTINCT x) FROM (SELECT (SELECT random() + r2.k FROM r2 WHERE r2.k = r1.k) x FROM r1) y",
+        "SELECT count(DISTINCT x) FROM (SELECT (SELECT nextval('rs') + r2.k * 1000 FROM r2 WHERE r2.k = r1.k) x FROM r1) y",
+        "SELECT count(DISTINCT c) FROM r1, LATERAL (SELECT random() + r2.k AS c FROM r2 WHERE r2.k = r1.k) l",
+    ] {
+        assert_eq!(cells(&db, &mut s, sql).await, ["20"], "{sql}");
+    }
+    ok(&db, &mut s, "UPDATE r1 SET v = (SELECT random() + r2.k FROM r2 WHERE r2.k = r1.k)").await;
+    assert_eq!(cells(&db, &mut s, "SELECT count(DISTINCT v) FROM r1").await, ["20"]);
+}
