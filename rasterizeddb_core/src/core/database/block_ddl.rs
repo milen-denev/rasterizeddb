@@ -452,15 +452,29 @@ pub(crate) fn targets(database: &Database, sql: &str) -> Option<(Vec<(String, Fi
     }
 }
 
-/// Whether every change of the `ALTER TABLE` `sql` is one of the schema file
-/// alone, on a table of any kind. In doubt, no.
-fn declares_alone(sql: &str) -> bool {
+/// Whether every change of the `ALTER TABLE` `sql` is one of the schema files
+/// alone. In doubt, no. `rows`: no table it names is column-only, whose
+/// layout may be marked with more of them.
+///
+/// Indexes and keys are made of the rows when the table is opened: what is
+/// declared of them is in the schema files too. (A primary key also takes a
+/// column's place for NULL.)
+fn declares_alone(sql: &str, rows: bool) -> bool {
     use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
+    let declares = |action: &AlterAction| match action {
+        AlterAction::SetDefault { .. } | AlterAction::RenameColumn { .. } | AlterAction::NoOp { .. } => true,
+        AlterAction::ConstraintClause { drop: true, .. }
+        | AlterAction::ValidateConstraint { .. }
+        | AlterAction::RenameConstraint { .. }
+        | AlterAction::RenameIndex { .. }
+        | AlterAction::SetRowCompression { .. } => rows,
+        AlterAction::ConstraintClause { drop: false, description } => {
+            rows && !crate::core::sql_scan::contains_ignore_ascii_case(description, b"PRIMARY")
+        }
+        _ => false,
+    };
     crate::core::sql_scan::starts_with_keyword(sql.trim_start(), "ALTER")
-        && parse_alter_table_actions(sql).is_ok_and(|plans| {
-            !plans.is_empty()
-                && plans.iter().all(|p| matches!(p.action, AlterAction::SetDefault { .. } | AlterAction::RenameColumn { .. } | AlterAction::NoOp { .. }))
-        })
+        && parse_alter_table_actions(sql).is_ok_and(|plans| !plans.is_empty() && plans.iter().all(|p| declares(&p.action)))
 }
 
 impl Database {
@@ -570,7 +584,7 @@ impl Database {
         let Some((mut existing, created)) = targets(self, sql) else {
             return Ok(false);
         };
-        if alone && declares_alone(sql) {
+        if alone && declares_alone(sql, !existing.iter().any(|(t, _)| self.schema_view(t).is_some_and(|v| v.schema().special.is_column_only()))) {
             existing.iter_mut().for_each(|(_, set)| *set = FileSet::Schema);
         }
         if existing.is_empty() && created.is_empty() {

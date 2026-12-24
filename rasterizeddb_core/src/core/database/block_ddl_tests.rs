@@ -87,6 +87,8 @@ async fn a_crash_undoes_an_entrys_only_change() {
     for (sql, copied) in [
         ("ALTER TABLE t RENAME COLUMN name TO other", 0),
         ("ALTER TABLE t ALTER COLUMN name SET DEFAULT 'x'", 0),
+        ("ALTER TABLE t ADD CONSTRAINT longer CHECK (length(name) > 0)", 0),
+        ("ALTER TABLE t ADD CONSTRAINT once UNIQUE (name)", 0),
         ("ALTER TABLE t ADD COLUMN extra INT", 1),
         ("CREATE TABLE fresh (id INT PRIMARY KEY)", 0),
     ] {
