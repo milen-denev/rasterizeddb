@@ -209,6 +209,38 @@ async fn a_condition_compared_with_a_constant_one() {
     }
 }
 
+/// Patterns that are cast, computed or put in parentheses, and constants that
+/// are none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn patterns_that_are_no_plain_literal() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE pv (id INT, v VARCHAR(9))").await;
+    // Of a table without rows, PostgreSQL's planner reads the pattern of a
+    // condition, and nobody that of an operand.
+    for operand in ["(v ~ '*') IS NULL", "(v ~ '*') = (id > 3)", "coalesce(v ~ '*', true)"] {
+        assert!(cells(&db, &mut s, &format!("SELECT id FROM pv WHERE {operand}")).await.is_empty(), "{operand}");
+    }
+    for condition in ["v ~ '*'", "(v ~ '*') IS NOT TRUE", "NOT (v ~ '*' AND id = 1)", "v SIMILAR TO ('(')", "v SIMILAR TO '('"] {
+        assert_eq!(refused(&db, &mut s, &format!("SELECT id FROM pv WHERE {condition}")).await, "2201B", "{condition}");
+    }
+    ok(&db, &mut s, "INSERT INTO pv VALUES (6, 'x'), (7, 'ab'), (8, 'cab'), (9, 'ab   ')").await;
+    assert_eq!(refused(&db, &mut s, "SELECT id FROM pv WHERE (v ~ '*') IS NULL").await, "2201B");
+    for (condition, ids) in [
+        ("v ~ 'ab'::char(5)", &["7", "8", "9"][..]),
+        ("v ~ 'abc'::varchar(2)", &["7", "8", "9"]),
+        ("v ~ 'ab'::text::varchar(5) AND id < 8", &["7"]),
+        ("v !~* 'AB'::char(5) OR id = 9", &["6", "9"]),
+        ("v SIMILAR TO ('ab')", &["7"]),
+        ("v SIMILAR TO ('(' || 'ab)%')", &["7", "9"]),
+        ("v NOT SIMILAR TO ('ab' || '%') AND id > 6", &["8"]),
+        ("v SIMILAR TO v", &["6", "7", "8", "9"]),
+        ("v SIMILAR TO ('ab#%') ESCAPE '#'", &[]),
+    ] {
+        assert_eq!(cells(&db, &mut s, &format!("SELECT id FROM pv WHERE {condition} ORDER BY id")).await, ids, "{condition}");
+    }
+}
+
 /// A PL/pgSQL call is run for the row it is asked for, and for none where a
 /// key names a row that is not there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -953,10 +953,13 @@ pub(crate) fn lower_regex_operators(text: &str, function: &str) -> String {
 /// [`lower_regex_operators`] for a `WHERE`. A constant that is no pattern
 /// fails the statement whichever rows it has, as PostgreSQL's planner reads
 /// it: left to the rows, `s ~ '(' OR s ~ 'a'` was answered where another
-/// term decided each. (A `CASE` may keep a match from being read, and so may
+/// term decided each. The planner reads only a match that is itself a condition
+/// ([`is_a_condition`]). (A `CASE` may keep a match from being read, and so may
 /// a term that is constant: the planner has decided `'*' = '*' OR s ~ '*'`
 /// before it comes to the pattern.)
 pub(crate) fn matches_of_a_where(text: &str) -> Result<String, String> {
+    let similar = computed_similar_patterns(text);
+    let text = similar.as_deref().unwrap_or(text);
     let lowered = lower_regex_operators(text, REGEXP_OPERATOR);
     if lowered == text || crate::core::sql_scan::contains_ignore_ascii_case(text, b"case") {
         return Ok(lowered);
@@ -968,6 +971,9 @@ pub(crate) fn matches_of_a_where(text: &str) -> Result<String, String> {
             continue;
         }
         let Some(close) = crate::core::sql_scan::matching_close(&lowered, from) else { continue };
+        if !is_a_condition(&lowered, at, close + 1) {
+            continue;
+        }
         let args = crate::core::sql_scan::split_top_level(&lowered[from + 1..close], b',');
         let constant = args.get(1).and_then(|pattern| crate::core::rql::expr::parse(pattern.trim(), &[]).ok());
         let Some(constant) = constant else { continue };
@@ -988,6 +994,176 @@ pub(crate) fn matches_of_a_where(text: &str) -> Result<String, String> {
         }
     }
     Ok(lowered)
+}
+
+/// `s SIMILAR TO ('a' || s)`, a pattern that is no plain literal, as the match
+/// it means (`s ~ similar_to_escape(…)`); a literal in parentheses is put
+/// without them. `None` where there is none.
+fn computed_similar_patterns(text: &str) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    use crate::core::sql_scan::{matching_close, quoted_end, starts_with_keyword};
+    if !crate::core::sql_scan::contains_ignore_ascii_case(text, b"similar") {
+        return None;
+    }
+    let literal = |t: &str| t.starts_with('\'') && quoted_end(t.as_bytes(), 0, b'\'') == t.len();
+    let mut out = text.to_string();
+    let mut changed = false;
+    let mut from = 0;
+    // (At any depth: `find_keyword` reads one level.)
+    while let Some(at) = word_from(&out, "SIMILAR", from) {
+        from = at + "SIMILAR".len();
+        let Some(to) = find_keyword(&out[from..], "TO", 0).filter(|to| out[from..from + to].trim().is_empty()) else { continue };
+        let start = from + to + "TO".len();
+        let end = start + pattern_end(&out[start..]);
+        let written = out[start..end].trim();
+        if written.is_empty() || literal(written) {
+            continue;
+        }
+        let mut pattern = written;
+        while pattern.starts_with('(') && matching_close(pattern, 0) == Some(pattern.len() - 1) {
+            pattern = pattern[1..pattern.len() - 1].trim();
+        }
+        if literal(pattern) {
+            let put = format!(" {pattern}{}", if end < out.len() { " " } else { "" });
+            out.replace_range(start..end, &put);
+            changed = true;
+            continue;
+        }
+        // Its `ESCAPE`, the call's second argument.
+        let rest = out[end..].trim_start();
+        let escape = match starts_with_keyword(rest, "ESCAPE") {
+            true => {
+                let word = out.len() - rest.len() + "ESCAPE".len();
+                let Some(close) = operand_after(&out, word) else { continue };
+                Some((close, out[word..close].trim().to_string()))
+            }
+            false => None,
+        };
+        let before = out[..at].trim_end();
+        let not = before.len().checked_sub(3).filter(|not| {
+            before.get(*not..).is_some_and(|w| w.eq_ignore_ascii_case("NOT"))
+                && before[..*not].ends_with(|c: char| c.is_whitespace() || c == ')')
+        });
+        let (stop, escape) = escape.map_or((end, String::new()), |(close, escape)| (close, format!(", {escape}")));
+        let matched = format!("{} similar_to_escape({pattern}{escape}) ", if not.is_some() { "!~" } else { "~" });
+        out.replace_range(not.unwrap_or(at)..stop, &matched);
+        from = not.unwrap_or(at);
+        changed = true;
+    }
+    changed.then_some(out)
+}
+
+/// Where `word` stands on its own in `text`, outside quotes, at or after
+/// `from`.
+fn word_from(text: &str, word: &str, from: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let own = |b: Option<&u8>| !b.is_some_and(|b| crate::core::sql_scan::is_identifier_byte(*b));
+    let mut i = 0;
+    while i + word.len() <= bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if i >= from
+            && bytes[i..i + word.len()].eq_ignore_ascii_case(word.as_bytes())
+            && own(i.checked_sub(1).and_then(|p| bytes.get(p)))
+            && own(bytes.get(i + word.len()))
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Where the pattern at the start of `text` ends: `SIMILAR TO` binds less
+/// than any operator but a comparison.
+fn pattern_end(text: &str) -> usize {
+    const ENDS: [&str; 12] = ["ESCAPE", "AND", "OR", "IS", "THEN", "ELSE", "END", "ORDER", "GROUP", "LIMIT", "IN", "BETWEEN"];
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' if depth == 0 => return i,
+            b')' | b']' => depth -= 1,
+            b'=' | b'<' | b'>' | b'!' | b',' | b';' if depth == 0 => return i,
+            b if depth == 0 && b.is_ascii_alphabetic() && (i == 0 || !crate::core::sql_scan::is_identifier_byte(bytes[i - 1])) => {
+                if ENDS.iter().any(|w| crate::core::sql_scan::starts_with_keyword(&text[i..], w)) {
+                    return i;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    text.len()
+}
+
+/// Whether the match at `start..end` of `text` is itself a condition, or part
+/// of one by `AND`, `OR`, `NOT` and tests of its truth, and no operand: the
+/// planner estimates how many rows it leaves, and reads its pattern for that,
+/// also where no row is read. That of `(s ~ '*') IS NULL` waits for a row.
+fn is_a_condition(text: &str, mut start: usize, mut end: usize) -> bool {
+    use crate::core::rql::lexer_query::leading_word;
+    use crate::core::sql_scan::{is_identifier_byte, starts_with_keyword};
+    let truth = |t: &str| ["TRUE", "FALSE"].iter().find(|w| starts_with_keyword(t, w)).map(|w| w.len());
+    loop {
+        // `= TRUE`, `IS NOT FALSE`.
+        let mut after = text[end..].trim_start();
+        loop {
+            let tested = match leading_word(after, "IS") {
+                Some(rest) => Some(leading_word(rest, "NOT").unwrap_or(rest)),
+                None => ["=", "<>", "!="].iter().find_map(|op| after.strip_prefix(op)),
+            };
+            let Some(tested) = tested.map(str::trim_start) else { break };
+            let Some(len) = truth(tested) else { return false };
+            after = tested[len..].trim_start();
+        }
+        if !(after.is_empty() || after.starts_with([')', ';']) || starts_with_keyword(after, "AND") || starts_with_keyword(after, "OR")) {
+            return false;
+        }
+        let word_before = |at: usize| {
+            let before = text[..at].trim_end();
+            let from = before.bytes().rposition(|b| !is_identifier_byte(b)).map_or(0, |p| p + 1);
+            (before, before.get(from..).unwrap_or_default())
+        };
+        let joins = |word: &str| ["AND", "OR", "NOT"].iter().any(|w| word.eq_ignore_ascii_case(w));
+        let (before, word) = word_before(start);
+        if !(before.is_empty() || before.ends_with('(') || joins(word)) {
+            return false;
+        }
+        // The group around it, which is no call's.
+        let bytes = text.as_bytes();
+        let mut open = Vec::new();
+        let mut i = 0;
+        while i < start {
+            if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+                i = end.max(i + 1);
+                continue;
+            }
+            match bytes[i] {
+                b'(' => open.push(i),
+                b')' => {
+                    open.pop();
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let Some(group) = open.pop() else { return true };
+        let (_, word) = word_before(group);
+        if !(word.is_empty() || joins(word)) {
+            return false;
+        }
+        let Some(close) = crate::core::sql_scan::matching_close(text, group) else { return true };
+        (start, end) = (group, close + 1);
+    }
 }
 
 /// Whether a term of `text`'s `AND`s and `OR`s, at any depth, reads no column.
@@ -1299,10 +1475,16 @@ fn operand_after(text: &str, at: usize) -> Option<usize> {
             return None;
         }
     }
-    // A cast on it.
-    if bytes[i..].starts_with(b"::") {
+    // The casts on it, each with its type's length (`'ab'::char(5)`).
+    while bytes[i..].starts_with(b"::") {
         i += 2;
-        while i < bytes.len() && (word(bytes[i]) || bytes[i] == b'[' || bytes[i] == b']') {
+        while i < bytes.len() && word(bytes[i]) {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b'(') {
+            i = crate::core::sql_scan::matching_close(text, i)? + 1;
+        }
+        while i < bytes.len() && matches!(bytes[i], b'[' | b']') {
             i += 1;
         }
     }
@@ -1514,6 +1696,36 @@ mod tests {
         for left in ["'(' = '(' OR s ~ '('", "id < 5 AND (1 = 0 AND s ~ '(')", "id < 5 AND (s ~ '(' OR NOT (lower('A') = 'b'))", "TRUE OR s ~ '('"] {
             assert_eq!(matches_of_a_where(left).unwrap(), lower_regex_operators(left, REGEXP_OPERATOR), "{left}");
         }
+    }
+
+    /// A match whose value is an operand waits for a row to be read.
+    #[test]
+    fn a_wrong_pattern_in_an_operand_is_left_to_the_rows() {
+        for left in ["(s ~ '(') IS NULL", "s ~ '(' IS NULL", "(s ~ '(' AND id = 1) IS UNKNOWN", "(s ~ '(') = (id > 3)", "coalesce(s ~ '(', true)", "f = (s ~ '(')"] {
+            assert_eq!(matches_of_a_where(left).unwrap(), lower_regex_operators(left, REGEXP_OPERATOR), "{left}");
+        }
+        for refused in ["(s ~ '(') IS TRUE", "(s ~ '(') IS NOT TRUE", "(s ~ '(') = false", "NOT (s ~ '(' AND id = 1)", "((s ~ '(') <> true) OR id = 1"] {
+            matches_of_a_where(refused).expect_err(refused);
+        }
+    }
+
+    #[test]
+    fn a_cast_in_a_match_is_taken_with_its_length() {
+        assert_eq!(lower_regex_operators("v ~ 'ab'::char(5) AND id = 1", "f"), "(f(v, 'ab'::char(5)) = TRUE) AND id = 1");
+        assert_eq!(lower_regex_operators("v !~ 'ab'::text::varchar(5)", "f"), "(f(v, 'ab'::text::varchar(5)) = FALSE)");
+        assert_eq!(lower_regex_operators("v ~ (x)::numeric(9, 2)::text", "f"), "(f(v, (x)::numeric(9, 2)::text) = TRUE)");
+    }
+
+    #[test]
+    fn a_similar_pattern_that_is_no_literal_is_the_match_it_means() {
+        let shown = |t: &str| computed_similar_patterns(t);
+        assert_eq!(shown("s SIMILAR TO 'a%' AND id = 1"), None);
+        assert_eq!(shown("'x SIMILAR TO (y)' = s"), None);
+        assert_eq!(shown("s SIMILAR TO ('a%') AND id = 1").as_deref(), Some("s SIMILAR TO 'a%' AND id = 1"));
+        assert_eq!(shown("(s similar to (('a%')))").as_deref(), Some("(s similar to 'a%' )"));
+        assert_eq!(shown("s SIMILAR TO ('a#%') ESCAPE '#'").as_deref(), Some("s SIMILAR TO 'a#%' ESCAPE '#'"));
+        assert_eq!(shown("s NOT SIMILAR TO t AND id = 1").as_deref(), Some("s !~ similar_to_escape(t) AND id = 1"));
+        assert_eq!(shown("s SIMILAR TO t || '%' ESCAPE '#' OR s = t").as_deref(), Some("s ~ similar_to_escape(t || '%', '#')  OR s = t"));
     }
 
     /// An expression longer than a record's field stands in several records,
