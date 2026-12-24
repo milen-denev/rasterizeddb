@@ -784,3 +784,40 @@ async fn an_enum_may_have_many_long_labels() {
     ])
     .await;
 }
+
+/// A check added `NOT VALID` leaves the rows there are. It was refused for
+/// one that breaks it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_check_added_not_valid_leaves_the_rows() {
+    const LISTED: &str = "SELECT conname, convalidated, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'nv'::regclass ORDER BY 1";
+    const BROKEN: &str = "!23514 new row for relation \"nv\" violates check constraint \"";
+    once_in(&storages(), &["CREATE TABLE nv (id int, v int){u}", "INSERT INTO nv VALUES (1, 5), (2, -5)"], &[
+        ("ALTER TABLE nv ADD CONSTRAINT p CHECK (v > 0)", "!23514 check constraint \"p\" of relation \"nv\" is violated by some row"),
+        ("ALTER TABLE nv ADD CONSTRAINT p CHECK (v > 0) NOT VALID", ""),
+        (LISTED, "p|f|CHECK ((v > 0)) NOT VALID"),
+        ("INSERT INTO nv VALUES (3, -1)", BROKEN),
+        ("INSERT INTO nv VALUES (3, 1)", ""),
+        ("SELECT * FROM nv ORDER BY id", "1|5 / 2|-5 / 3|1"),
+        ("ALTER TABLE nv VALIDATE CONSTRAINT p", "!23514 check constraint \"p\" of relation \"nv\" is violated by some row"),
+        ("ALTER TABLE nv RENAME CONSTRAINT p TO q", ""),
+        (LISTED, "q|f|CHECK ((v > 0)) NOT VALID"),
+        ("ALTER TABLE nv ADD CHECK (v < 100) NOT VALID", ""),
+        ("ALTER TABLE nv VALIDATE CONSTRAINT nv_v_check", ""),
+        (LISTED, "nv_v_check|t|CHECK ((v < 100)) / q|f|CHECK ((v > 0)) NOT VALID"),
+        ("ALTER TABLE nv VALIDATE CONSTRAINT nope", "!42704 constraint \"nope\" of relation \"nv\" does not exist"),
+    ])
+    .await;
+    once_in(kinds(), &[
+        "CREATE TABLE nv (id int, v int){u}",
+        "INSERT INTO nv VALUES (1, 5), (2, -5)",
+        "ALTER TABLE nv ADD CONSTRAINT p CHECK (v > 0) NOT VALID",
+    ], &[
+        ("UPDATE nv SET id = 4 WHERE id = 2", BROKEN),
+        ("DELETE FROM nv WHERE id = 2", ""),
+        ("ALTER TABLE nv VALIDATE CONSTRAINT p", ""),
+        ("ALTER TABLE nv VALIDATE CONSTRAINT p", ""),
+        (LISTED, "p|t|CHECK ((v > 0))"),
+        ("INSERT INTO nv VALUES (3, -1)", BROKEN),
+    ])
+    .await;
+}

@@ -947,7 +947,9 @@ What a database written by an older binary holds, read by this one:
 A check refuses a row only when it is FALSE, as in PostgreSQL: a NULL result
 passes, so `CHECK (x > 0)` and `CHECK (x IS NULL OR x > 0)` both take a NULL
 `x`. It is judged on `INSERT`, on `UPDATE` (against the row as it will be
-stored) and over the stored rows by `ALTER TABLE … ADD CONSTRAINT … CHECK`,
+stored) and over the stored rows by `ALTER TABLE … ADD CONSTRAINT … CHECK`
+(with `NOT VALID` they are left for `VALIDATE CONSTRAINT`, and
+`pg_constraint.convalidated` is false until then),
 all three the same way: a row violates the check when `NOT (check)` holds,
 evaluated as a `WHERE` clause would be. An `UPDATE` is judged on the rows it
 writes, so one that matches no row breaks no check. A row that breaks several

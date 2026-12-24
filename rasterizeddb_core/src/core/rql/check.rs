@@ -52,8 +52,15 @@ pub struct CheckConstraint {
     /// The client's own text, where a call of a `CREATE FUNCTION` function was
     /// put in to make `expression` (`stored_calls`).
     pub written: Option<String>,
+    /// Added `NOT VALID` and not validated since: a row written is held to
+    /// it, those stored before it were not.
+    pub not_valid: bool,
     pub is_deleted: bool,
 }
+
+/// In the last byte of the name, which no name reaches: the rows were not
+/// tested. A release that does not know it reads the check all the same.
+const NOT_VALID: u8 = b'N';
 
 impl CheckConstraint {
     pub fn into_vec(&self) -> Vec<u8> {
@@ -69,6 +76,9 @@ impl CheckConstraint {
             name_len -= 1;
         }
         out[..name_len].copy_from_slice(&name[..name_len]);
+        if self.not_valid && name_len < 128 {
+            out[128] = NOT_VALID;
+        }
 
         if !self.is_long() {
             out[129..129 + 513].copy_from_slice(&super::stored_calls::encode(&self.expression, self.written.as_deref(), 513));
@@ -147,6 +157,7 @@ impl CheckConstraint {
             name: super::user_types::type_check_name(read(0, 129)?, &expression),
             expression,
             written,
+            not_valid: raw[127] == 0 && raw[128] == NOT_VALID,
             is_deleted: raw[129 + 513] != 0,
         })
     }
@@ -1413,6 +1424,7 @@ mod tests {
             name: name.to_string(),
             expression: format!("m IN ('{}')", "\u{e9}".repeat(n)),
             written: written.map(str::to_string),
+            not_valid: false,
             is_deleted: false,
         };
         let call = format!("f(m, '{}')", "x".repeat(700));
@@ -1509,8 +1521,11 @@ mod tests {
             name: "orders_status_check".to_string(),
             expression: "order_status BETWEEN 1 AND 10".to_string(),
             written: None,
+            not_valid: false,
             is_deleted: false,
         };
+        assert_eq!(CheckConstraint::from_vec(&entry.into_vec()).unwrap(), entry);
+        let entry = CheckConstraint { not_valid: true, ..entry };
         assert_eq!(CheckConstraint::from_vec(&entry.into_vec()).unwrap(), entry);
     }
 
@@ -1523,6 +1538,7 @@ mod tests {
                 name: name.to_string(),
                 expression: expression.to_string(),
                 written: None,
+                not_valid: false,
                 is_deleted: false,
             };
             CheckConstraint::from_vec(&entry.into_vec()).unwrap().name

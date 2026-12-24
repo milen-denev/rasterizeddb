@@ -589,6 +589,14 @@ pub(crate) struct Constraint {
     pub deferral: crate::core::rql::foreign_key::Deferral,
 }
 
+impl Constraint {
+    /// Whether the rows stored before it are known to keep it. (A foreign
+    /// key's `NOT VALID` is not recorded.)
+    pub(crate) fn validated(&self) -> bool {
+        self.contype != "c" || !self.definition.ends_with(" NOT VALID")
+    }
+}
+
 /// `pg_am.oid` of the `columnar` table access method (`USING columnar`),
 /// clear of PostgreSQL's built-in ones.
 pub(crate) const COLUMNAR_AM: i64 = 16_390;
@@ -1749,7 +1757,7 @@ fn table_indexes(
             on_delete: "a",
             match_type: " ",
             foreign_columns: Vec::new(),
-            definition: format!("CHECK (({}))", written.trim()),
+            definition: format!("CHECK (({})){}", written.trim(), if check.not_valid { " NOT VALID" } else { "" }),
             expression: Some(format!("({})", written.trim())),
             delete_columns: Vec::new(),
             deferral: Default::default(),
@@ -3703,7 +3711,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         t(c.contype),
                         V::B(c.deferral.deferrable()),
                         V::B(c.deferral.initially_deferred()),
-                        V::B(true),
+                        V::B(c.validated()),
                         V::I(rel.oid),
                         V::I(0),
                         V::I(c.index),

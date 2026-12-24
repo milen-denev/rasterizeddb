@@ -309,6 +309,7 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                         name: constraint_name(col_def).unwrap_or_default(),
                         expression,
                         written: None,
+                        not_valid: false,
                         is_deleted: false,
                     });
                     continue;
@@ -663,6 +664,7 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                     name: check_name.unwrap_or_default(),
                     expression,
                     written: None,
+                    not_valid: false,
                     is_deleted: false,
                 });
             }
