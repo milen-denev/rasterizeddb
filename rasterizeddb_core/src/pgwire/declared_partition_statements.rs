@@ -3984,7 +3984,6 @@ async fn ask_of_foreign_keys(
     let Some(tx) = state.current_tx() else {
         return Ok(Err(engine("a write's foreign keys were checked outside its transaction".to_string())));
     };
-    let fired = super::trigger_whole::StatementTriggers::of_statement();
     let asked = async {
         checks.check_children(database, tx).await?;
         checks.check_parents(database, tx).await
@@ -3993,8 +3992,7 @@ async fn ask_of_foreign_keys(
     if let Err(e) = asked {
         return Ok(Err(engine(e)));
     }
-    fired.act(held);
-    Box::pin(fired.end(database, state)).await
+    Box::pin(super::trigger_exec::act_on_held(database, state, held)).await
 }
 
 /// What the statements of a [`Rewrite::Many`] gave: the messages for the

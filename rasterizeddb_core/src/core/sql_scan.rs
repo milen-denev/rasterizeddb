@@ -8705,7 +8705,7 @@ mod derived_column_list_tests {
 
 #[cfg(test)]
 mod statement_shorthand_tests {
-    use super::statement_shorthands;
+    use super::{select_into, statement_shorthands};
 
     #[test]
     fn shorthands_are_the_statements_they_stand_for() {

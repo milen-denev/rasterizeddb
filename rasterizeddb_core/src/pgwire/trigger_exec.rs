@@ -3602,6 +3602,18 @@ async fn fire_write(
     }))
 }
 
+/// Does what the foreign keys of a write held back, with the triggers of the
+/// tables it is done to: at the end of the statement this is a part of.
+pub(super) async fn act_on_held(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    held: Vec<crate::core::rql::triggers::HeldAction>,
+) -> io::Result<Result<(), Failure>> {
+    let fired = trigger_whole::StatementTriggers::of_statement();
+    fired.act(held);
+    fired.end(database, state).await
+}
+
 /// The refusal of a row the policies of `table` do not let be stored.
 fn violates(table: &str) -> Failure {
     ("42501".into(), format!("new row violates row-level security policy for table \"{table}\""))

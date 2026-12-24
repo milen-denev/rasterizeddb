@@ -2,7 +2,7 @@
 //! expected answer is PostgreSQL 18's.
 
 use super::feature_round_tests::{db, ok};
-use super::owner_tests::session;
+use super::owner_tests::{Session, session};
 use super::statement_forms_tests::said;
 use super::*;
 
