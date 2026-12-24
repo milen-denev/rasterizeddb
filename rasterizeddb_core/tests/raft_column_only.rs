@@ -1020,6 +1020,29 @@ fn a_function_that_gives_one_value_may_be_a_default() {
     assert_eq!(group.nodes[1].read("f"), rows);
 }
 
+/// What an entry makes, a member knows by name from then on, also where it has
+/// read its lists of names before; and an entry that makes a catalogue is not
+/// waited for by its own look at it.
+#[test]
+fn a_member_knows_the_types_the_log_brings() {
+    let mut group = Group::of(2);
+    group.run("BEGIN; CREATE TYPE mood AS ENUM ('sad', 'glad'); CREATE DOMAIN small AS INT CHECK (VALUE < 10);
+        CREATE FUNCTION same(x mood) RETURNS mood LANGUAGE SQL IMMUTABLE AS 'SELECT x'; COMMIT");
+    let one = |node: &mut Node, sql: &str| node.client().ok(sql).rows[0][0].clone();
+    for node in &mut group.nodes {
+        assert_eq!(one(node, "SELECT same('glad'::mood)::text").as_deref(), Some("glad"), "node {}", node.id);
+        assert_eq!(one(node, "SELECT 5::small").as_deref(), Some("5"), "node {}", node.id);
+    }
+    // (Their lists are read now.)
+    group.run("CREATE TYPE size AS ENUM ('s', 'm')");
+    group.run("CREATE DOMAIN tiny AS INT CHECK (VALUE < 3)");
+    for node in &mut group.nodes {
+        assert_eq!(one(node, "SELECT 'm'::size::text").as_deref(), Some("m"), "node {}", node.id);
+        assert!(node.client().simple("SELECT 'x'::size").is_err(), "node {}", node.id);
+        assert!(node.client().simple("SELECT 4::tiny").is_err(), "node {}", node.id);
+    }
+}
+
 /// A temporary table is the session's alone: its values are nobody else's to
 /// compute, and nothing of it is sent.
 #[test]

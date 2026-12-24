@@ -8,7 +8,8 @@
 //! after a partitioned table arrived, a row given to it here was stored in
 //! the parent itself, where no query finds it once the name is known, and
 //! went to the peers like that. A trigger did not fire, and a view was no
-//! relation.
+//! relation. The types, domains and collations are read once per process, so
+//! a peer's were unknown here until a restart.
 //!
 //! Both ways in, replication and a Raft member's log, add the names before
 //! they commit: whoever sees the catalogue's rows finds the names.
@@ -17,7 +18,7 @@ use rclite::Arc;
 
 use crate::core::database::Database;
 use crate::core::mvcc::TxId;
-use crate::core::rql::{declared_partitions, functions, privileges, triggers, views};
+use crate::core::rql::{collations, declared_partitions, domains, functions, privileges, triggers, user_types, views};
 
 /// The catalogue among these that `statement`, one of the engine's own,
 /// writes.
@@ -34,9 +35,17 @@ pub(crate) fn written_by(statement: &str) -> Option<&'static str> {
 
 /// `table`, when it is one of these catalogues.
 pub(crate) fn catalogue(table: &str) -> Option<&'static str> {
-    [declared_partitions::PART_TABLE, views::VIEW_TABLE, functions::FUNCTION_TABLE, triggers::TRIGGER_TABLE]
-        .into_iter()
-        .find(|t| *t == table)
+    [
+        declared_partitions::PART_TABLE,
+        views::VIEW_TABLE,
+        functions::FUNCTION_TABLE,
+        triggers::TRIGGER_TABLE,
+        user_types::TYPE_TABLE,
+        domains::DOMAIN_TABLE,
+        collations::COLLATION_TABLE,
+    ]
+    .into_iter()
+    .find(|t| *t == table)
 }
 
 /// Adds the names that `tx`, which is about to commit, wrote to the
@@ -52,6 +61,12 @@ pub(crate) async fn add(database: &Arc<Database>, written: &[&'static str], tx: 
             functions::add_names(database, Some(tx)).await?;
         } else if *table == triggers::TRIGGER_TABLE {
             triggers::add_names(database, Some(tx)).await?;
+        } else if *table == user_types::TYPE_TABLE {
+            user_types::add_names(database, Some(tx)).await?;
+        } else if *table == domains::DOMAIN_TABLE {
+            domains::add_names(database, Some(tx)).await?;
+        } else if *table == collations::COLLATION_TABLE {
+            collations::add_names(database, Some(tx)).await?;
         }
     }
     Ok(())
@@ -78,6 +93,7 @@ mod tests {
         assert_eq!(written_by(&format!("INSERT INTO \"{}\"(name) VALUES ('a')", declared_partitions::PART_TABLE)), part);
         assert_eq!(written_by(&format!("UPDATE {} SET parent = 'b'", declared_partitions::PART_TABLE)), part);
         assert_eq!(written_by(&format!("INSERT INTO {} (name) VALUES ('v')", views::VIEW_TABLE)), Some(views::VIEW_TABLE));
+        assert_eq!(written_by(&format!("INSERT INTO {} (name) VALUES ('e')", user_types::TYPE_TABLE)), Some(user_types::TYPE_TABLE));
         assert_eq!(written_by(&format!("DELETE FROM {}", views::VIEW_TABLE)), None, "a name too many is no fault");
         assert_eq!(written_by(&format!("INSERT INTO t VALUES ('{}')", views::VIEW_TABLE)), None);
         assert_eq!(written_by(""), None);

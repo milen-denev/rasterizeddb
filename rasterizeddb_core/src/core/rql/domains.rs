@@ -525,17 +525,34 @@ pub fn parse_definition(name: &str, text: &str) -> Result<Domain, Refusal> {
 // Storage
 
 pub async fn ensure_loaded(database: &Arc<Database>) {
+    ensure_loaded_in(database, None).await
+}
+
+/// [`ensure_loaded`] for a statement of `tx`, read as that sees the catalogue:
+/// a statement of its own would wait for ever for a catalogue `tx` has just
+/// made. A name that is rolled back is looked up and not found.
+pub(crate) async fn ensure_loaded_in(database: &Arc<Database>, tx: Option<TxId>) {
     if database.domains.loaded.load(Ordering::Acquire) {
         return;
     }
     if database.has_table(DOMAIN_TABLE)
-        && let Ok(all) = load(database, None, None).await
+        && let Ok(all) = load(database, None, tx).await
     {
         for d in all {
             database.domains.note(&d.name);
         }
     }
     database.domains.loaded.store(true, Ordering::Release);
+}
+
+/// Adds the names `tx` sees, some of which another node's changes wrote
+/// (`applied_names`).
+pub(crate) async fn add_names(database: &Arc<Database>, tx: Option<TxId>) -> Result<(), String> {
+    // (As stored: one over another that is not noted yet is read alone.)
+    for d in load_own(database, None, tx).await? {
+        database.domains.note(&d.name);
+    }
+    Ok(())
 }
 
 /// How many domains may stand over one another.

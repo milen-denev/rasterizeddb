@@ -324,7 +324,12 @@ pub async fn digests(table: &Arc<Table<DbStorageProvider>>, tx: u64) -> io::Resu
     let fields = &table.schema.fields;
     let live = group_fields(fields);
     let mut all = Vec::new();
-    for (g, gone) in seen(&**table, &visibility).await? {
+    // (A row table has no groups.)
+    let groups = match table.schema.special.is_column_only() {
+        true => seen(&**table, &visibility).await?,
+        false => Vec::new(),
+    };
+    for (g, gone) in groups {
         let bytes = read_group(&table.io_schema, &g).await?;
         let columns = columns_of(&live, &bytes, &g)?;
         for (i, left) in left_of(&g, &gone).into_iter().enumerate() {

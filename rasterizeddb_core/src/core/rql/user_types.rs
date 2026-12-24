@@ -505,17 +505,33 @@ impl EnumCheck {
 
 /// The registry, read from the table once per process.
 pub async fn ensure_loaded(database: &Arc<Database>) {
+    ensure_loaded_in(database, None).await
+}
+
+/// [`ensure_loaded`] for a statement of `tx`, read as that sees the catalogue:
+/// a statement of its own would wait for ever for a catalogue `tx` has just
+/// made. A name that is rolled back is looked up and not found.
+pub(crate) async fn ensure_loaded_in(database: &Arc<Database>, tx: Option<TxId>) {
     if database.types.loaded.load(Ordering::Acquire) {
         return;
     }
     if database.has_table(TYPE_TABLE) {
-        if let Ok(all) = load(database, None, None).await {
+        if let Ok(all) = load(database, None, tx).await {
             for t in all {
                 database.types.note(&t.name);
             }
         }
     }
     database.types.loaded.store(true, Ordering::Release);
+}
+
+/// Adds the names `tx` sees, some of which another node's changes wrote
+/// (`applied_names`).
+pub(crate) async fn add_names(database: &Arc<Database>, tx: Option<TxId>) -> Result<(), String> {
+    for t in load(database, None, tx).await? {
+        database.types.note(&t.name);
+    }
+    Ok(())
 }
 
 /// The types `tx` sees whose names are in `names`, or all of them.

@@ -784,8 +784,8 @@ pub async fn load_to_call(database: &Arc<Database>, name: &str, tx: Option<TxId>
 /// sees them ([`Routine::types`]).
 async fn read_types(database: &Arc<Database>, routines: &mut [Routine], tx: Option<TxId>) -> Result<(), String> {
     use crate::core::rql::user_types;
-    user_types::ensure_loaded(database).await;
-    domains::ensure_loaded(database).await;
+    user_types::ensure_loaded_in(database, tx).await;
+    domains::ensure_loaded_in(database, tx).await;
     if database.types.is_empty() && database.domains.is_empty() {
         return Ok(());
     }

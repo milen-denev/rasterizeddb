@@ -281,6 +281,15 @@ pub async fn ensure_loaded(database: &Arc<Database>) {
     database.collations.loaded.store(true, Ordering::Release);
 }
 
+/// Adds the names `tx` sees, some of which another node's changes wrote
+/// (`applied_names`).
+pub(crate) async fn add_names(database: &Arc<Database>, tx: Option<TxId>) -> Result<(), String> {
+    for c in load(database, None, tx).await? {
+        database.collations.note(&c.name);
+    }
+    Ok(())
+}
+
 /// The collations `tx` sees whose names are in `names`, or all of them.
 pub async fn load(database: &Arc<Database>, names: Option<&[String]>, tx: Option<TxId>) -> Result<Vec<Collation>, String> {
     if !database.has_table(COLLATION_TABLE) {
