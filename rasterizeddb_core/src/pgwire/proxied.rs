@@ -743,11 +743,13 @@ impl PgBridge {
         let (client, server) = tokio::io::duplex(BRIDGE_PIPE);
         let told = StdArc::new(std::sync::OnceLock::new());
         let (tell, watched) = (told.clone(), watch.clone());
-        let session = async move {
+        // Of a named type: whoever embeds this need not look through every layer
+        // of a session to know that it is `Send`.
+        let session: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
             if let Err(e) = serve_proxied(catalog, guard, login, limits, server, parameters, port, tell).await {
                 log::debug!("proxied session ended: {e}");
             }
-        };
+        });
         let session = ROOM_GIVEN.scope(room_given, session);
         let session = crate::core::rql::assignment::IMPLICIT_ASSIGNMENT.scope(implicit_assignment, session);
         if lenient_booleans {
