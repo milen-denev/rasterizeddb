@@ -1318,6 +1318,11 @@ fn over_copies<'a>(
     need: SubqueryNeed,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Result<(SubqueryAnswer, Option<Vec<u32>>), String>>> + Send + 'a>> {
     Box::pin(async move {
+        // The columns of a table as they are: its copy would be made by the
+        // same read, and refused as it was.
+        if crate::core::columnar::exec::reads_plainly(sql) {
+            return None;
+        }
         let why = refused.rsplit_once("does not run it (").map_or("it does not read it", |(_, w)| w.trim_end_matches(')'));
         let text = match crate::core::columnar::exec::fallback::rewritten(database, sql, why).await? {
             Ok(text) => text,

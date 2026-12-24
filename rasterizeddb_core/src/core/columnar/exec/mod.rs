@@ -658,6 +658,11 @@ fn plain_read(q: &Query) -> bool {
         })
 }
 
+/// Whether the statement `sql` is a [`plain_read`].
+pub(crate) fn reads_plainly(sql: &str) -> bool {
+    super::sql::parse_query(sql).is_ok_and(|q| plain_read(&q))
+}
+
 /// A table's fields as the engine computes in them, and the stored ones of
 /// those that are wanted; `None` when all are and one is of a type it does
 /// not know. A shredded JSON column is one of those: what the table holds is

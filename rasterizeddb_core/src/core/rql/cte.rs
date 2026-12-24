@@ -2888,7 +2888,13 @@ async fn materialize_inner(
         // `WITH r AS (SELECT …, row_number() OVER (…) AS rn FROM t) SELECT …
         // FROM r WHERE rn = 1`: only the rows the query reads are built
         // (`derived_pushdown`).
-        if !modifies && def.columns.is_none() {
+        // Not the copy a column-only table is read through
+        // (`columnar::exec::fallback`), which is narrowed already by what the
+        // engine plans. Given the condition the engine declined, it was
+        // declined too, and copied again without end.
+        let a_copy = database.schema_view(&def.name).is_some_and(|v| v.schema().special.is_column_only())
+            && names_itself(&def.body, &def.name);
+        if !modifies && def.columns.is_none() && !a_copy {
             const MARKER: &str = "__rdb_with_item";
             let marked = replace_relation_references(&rewritten, &def.name, MARKER);
             let quoted = format!("\"{}\"", def.name).to_ascii_lowercase();
