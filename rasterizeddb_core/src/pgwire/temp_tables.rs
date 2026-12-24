@@ -257,6 +257,15 @@ pub(super) fn rewrite_ddl(temps: &[TempTable], sql: &str) -> Option<String> {
     if ddl { rewrite(temps, sql) } else { None }
 }
 
+/// Those of `temps` that the body of a function called where they are known
+/// reads: the rows of a trigger are named in the trigger function's own.
+pub(super) fn of_a_called_body(temps: &[TempTable]) -> std::borrow::Cow<'_, [TempTable]> {
+    match temps.iter().any(|t| t.on_commit == OnCommit::Transition) {
+        true => temps.iter().filter(|t| t.on_commit != OnCommit::Transition).cloned().collect::<Vec<_>>().into(),
+        false => temps.into(),
+    }
+}
+
 /// `sql` with each reference to one of the session's temporary tables
 /// written as its real name; `None` when it names none.
 pub(super) fn rewrite(temps: &[TempTable], sql: &str) -> Option<String> {
@@ -530,6 +539,7 @@ mod tests {
         for other in ["INSERT INTO log SELECT id FROM n", "DELETE FROM public.n", "DELETE FROM t USING n WHERE t.id = n.id", "SELECT 1"] {
             assert_eq!(written_transition(&temps, other), None, "{other}");
         }
+        assert!(of_a_called_body(&temps).is_empty());
     }
 
     #[test]

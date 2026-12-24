@@ -15401,15 +15401,12 @@ where
             // A body may read a temporary table: its names are resolved as
             // the statement's were. (Before the views are written out, whose
             // names are the permanent tables'.)
-            let temps: &[temp_tables::TempTable] = if resolved { &[] } else { &state.temp_tables };
-            let text = match table_oids::in_new_text(database, temps, text, state.current_tx()).await {
+            let temps = if resolved { Default::default() } else { temp_tables::of_a_called_body(&state.temp_tables) };
+            let text = match table_oids::in_new_text(database, &temps, text, state.current_tx()).await {
                 Ok(text) => text,
                 Err((code, message)) => return fail_statement(state, stream, code, &message).await,
             };
-            let text = match if resolved { None } else { temp_tables::rewrite(&state.temp_tables, &text) } {
-                Some(named) => named,
-                None => text,
-            };
+            let text = temp_tables::rewrite(&temps, &text).unwrap_or(text);
             match rewrite_statement_text(database, &text) {
                 Ok(again) => {
                     inlined_calls = again.into_owned();
