@@ -393,6 +393,37 @@ pub fn parse_view_statement(sql: &str) -> Option<Result<ViewStatement, Refusal>>
     None
 }
 
+/// `ALTER TABLE v SET (…)` or `RESET (…)` of the options of a view `v`, which
+/// PostgreSQL takes as `ALTER VIEW`'s; `None` for any other statement. Only
+/// for a name known to be a view's: a table has options of its own.
+pub fn altered_options(sql: &str) -> Option<Result<ViewStatement, Refusal>> {
+    let sql = crate::core::sql_scan::after_leading_comments(sql);
+    let mut c = Cursor::new(sql.trim().trim_end_matches(';').trim_end());
+    if !c.eat_all(&["ALTER", "TABLE"]) {
+        return None;
+    }
+    let if_exists = c.eat_all(&["IF", "EXISTS"]);
+    c.eat("ONLY");
+    let name = c.name()?;
+    let sets = c.eat("SET");
+    if !sets && !c.eat("RESET") {
+        return None;
+    }
+    c.skip_ws();
+    if !c.rest().starts_with('(') {
+        return None;
+    }
+    let invoker = match view_options(&mut c, "ALTER TABLE", !sets) {
+        Ok(invoker) => invoker,
+        Err(refusal) => return Some(Err(refusal)),
+    };
+    c.skip_ws();
+    if !c.rest().is_empty() {
+        return Some(Err(refusal("0A000", "ALTER TABLE of a view supports one SET or RESET of its options here")));
+    }
+    Some(Ok(ViewStatement::Invoker { name, if_exists, invoker }))
+}
+
 fn parse_create(
     mut c: Cursor<'_>,
     or_replace: bool,
