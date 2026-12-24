@@ -13773,6 +13773,21 @@ where
     if let Some(parsed) = sql_prepare::parse(stmt) {
         return run_sql_prepare(database, state, stream, parsed, result_formats, omit_description).await;
     }
+    // `EXPLAIN EXECUTE p(1)` is an `EXPLAIN` of what `p` runs with it.
+    if let Some((explain, execute)) = sql_prepare::explained(stmt) {
+        let text = match sql_prepare::parse(execute) {
+            Some(Ok(sql_prepare::SqlPrepare::Execute { name, args })) => bound_statement(state, &name, &args),
+            Some(Err(e)) => Err(("42601", e)),
+            _ => Err(("42601", "syntax error in EXPLAIN EXECUTE".to_string())),
+        };
+        return match text {
+            Ok(text) => {
+                let text = format!("{explain}{}", crate::core::sql_scan::after_leading_comments(&text));
+                Box::pin(execute_inner_statement(database, state, stream, &text, result_formats, omit_description)).await
+            }
+            Err((code, message)) => fail_statement(state, stream, code, &message).await,
+        };
+    }
     // `DECLARE`, `FETCH`, `MOVE`, `CLOSE` (`cursors`): before any rewrite, as
     // the query is run as a statement of its own.
     if let Some(parsed) = cursors::parse(stmt) {
@@ -20385,6 +20400,14 @@ fn set_config_call(stmt: &str) -> Option<(String, String, bool)> {
     Some((name, text(value)?, local))
 }
 
+/// The statement `EXECUTE name(args)` runs.
+fn bound_statement(state: &SessionState, name: &str, args: &[String]) -> Result<String, (&'static str, String)> {
+    match state.sql_prepared.get(name) {
+        Some(prepared) => sql_prepare::bind(name, prepared, args),
+        None => Err(("26000", format!("prepared statement \"{name}\" does not exist"))),
+    }
+}
+
 /// Runs a `PREPARE`, `EXECUTE` or `DEALLOCATE` (`sql_prepare`).
 async fn run_sql_prepare<S>(
     database: &Arc<Database>,
@@ -20443,10 +20466,7 @@ where
             send_command_complete(stream, "DEALLOCATE").await
         }
         SqlPrepare::Execute { name, args } => {
-            let Some(prepared) = state.sql_prepared.get(&name).cloned() else {
-                return fail_statement(state, stream, "26000", &format!("prepared statement \"{name}\" does not exist")).await;
-            };
-            let text = match sql_prepare::bind(&name, &prepared, &args) {
+            let text = match bound_statement(state, &name, &args) {
                 Ok(text) => text,
                 Err((code, message)) => return fail_statement(state, stream, code, &message).await,
             };

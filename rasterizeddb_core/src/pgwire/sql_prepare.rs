@@ -54,6 +54,16 @@ pub(crate) fn executed(stmt: &str) -> Option<String> {
     name(&s[n..]).map(|(name, _)| name)
 }
 
+/// `EXPLAIN [options] EXECUTE name [(args)]` as the text before the `EXECUTE`
+/// and the text from it on; `None` for any other statement.
+pub(crate) fn explained(stmt: &str) -> Option<(&str, &str)> {
+    let explain = super::explain::parse_explain(stmt)?.ok()?;
+    executed(&explain.statement)?;
+    let s = stmt.trim().trim_end_matches(';').trim_end();
+    let at = s.len().checked_sub(explain.statement.len())?;
+    (s.get(at..)? == explain.statement).then(|| s.split_at(at))
+}
+
 /// The statement as one of the three, `None` for any other; a malformed one
 /// is 42601's message.
 pub(crate) fn parse(stmt: &str) -> Option<Result<SqlPrepare, String>> {
@@ -246,6 +256,16 @@ mod tests {
         assert_eq!(executed("EXECUTE p$1"), Some("p$1".into()));
         assert_eq!(parse("PREPARE TRANSACTION 'x'"), None);
         assert_eq!(parse("SELECT 1"), None);
+    }
+
+    #[test]
+    fn an_explained_execute_is_found() {
+        assert_eq!(explained("EXPLAIN EXECUTE p(1, ';')"), Some(("EXPLAIN ", "EXECUTE p(1, ';')")));
+        assert_eq!(explained(" explain (analyze, format json) execute \"P\" ; "), Some(("explain (analyze, format json) ", "execute \"P\"")));
+        assert_eq!(explained("EXPLAIN ANALYZE VERBOSE EXECUTE p"), Some(("EXPLAIN ANALYZE VERBOSE ", "EXECUTE p")));
+        for other in ["EXPLAIN SELECT 1", "EXECUTE p", "EXPLAIN", "EXPLAIN (nothing) EXECUTE p", "EXPLAIN SELECT 1 INTO t"] {
+            assert_eq!(explained(other), None, "{other}");
+        }
     }
 
     #[test]

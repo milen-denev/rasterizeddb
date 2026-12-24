@@ -557,3 +557,24 @@ async fn a_value_that_is_none_is_refused_for_a_setting_that_does_nothing() {
     fails(&db, &mut s, "SELECT 1", "25P02").await;
     ok(&db, &mut s, "ROLLBACK").await;
 }
+
+/// `EXPLAIN EXECUTE` shows the plan of the prepared statement with its
+/// arguments, and with `ANALYZE` runs it. It said `Utility statement:
+/// execute`, and ran nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_explained_execute_is_the_prepared_statements() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE ex1 (id INT PRIMARY KEY, n INT)").await;
+    ok(&db, &mut s, "PREPARE q(int) AS SELECT n FROM ex1 WHERE id = $1").await;
+    ok(&db, &mut s, "PREPARE i(int, int) AS INSERT INTO ex1 VALUES ($1, $2)").await;
+    assert_eq!(row(&db, &mut s, "EXPLAIN EXECUTE q(1)").await, "Scan on ex1");
+    assert_eq!(row(&db, &mut s, "EXPLAIN EXECUTE i(1, 2)").await, "Insert on ex1");
+    assert_eq!(row(&db, &mut s, "SELECT count(*) FROM ex1").await, "0");
+    assert_eq!(row(&db, &mut s, "EXPLAIN (ANALYZE) EXECUTE i(1, 2);").await, "Insert on ex1");
+    assert_eq!(row(&db, &mut s, "EXECUTE q(1)").await, "2");
+    let json = row(&db, &mut s, "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE q(1)").await;
+    assert!(json.contains("\"Actual Rows\": 1"), "{json}");
+    fails(&db, &mut s, "EXPLAIN EXECUTE nosuch", "26000").await;
+    fails(&db, &mut s, "EXPLAIN EXECUTE q", "42601").await;
+}
