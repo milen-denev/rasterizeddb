@@ -134,3 +134,46 @@ async fn an_oid_that_shows_a_name_is_described_as_its_type() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// Every branch of a set operation in a `LATERAL` body reads the items before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lateral_set_operation_reads_bare_outer_columns() {
+    answers(&[
+        "CREATE TABLE lt (id int, v int, b bigint){u}",
+        "INSERT INTO lt VALUES (1, 10, 100), (2, 20, 200)",
+        "CREATE TABLE lu (k int, w int, b bigint){u}",
+        "INSERT INTO lu VALUES (1, 5, 7), (2, 6, 8)",
+    ], &[
+        ("SELECT id, s.x FROM lt, LATERAL (SELECT v UNION SELECT b) s(x) ORDER BY 1, 2", "1|10 / 1|100 / 2|20 / 2|200"),
+        ("SELECT id, s.x FROM lt CROSS JOIN LATERAL (SELECT w AS x FROM lu WHERE k = id INTERSECT SELECT 5) s ORDER BY 1, 2", "1|5"),
+        ("SELECT id, s.x FROM lt LEFT JOIN LATERAL (SELECT w AS x FROM lu WHERE w > v EXCEPT SELECT 6) s ON true ORDER BY 1, 2", "1|NULL / 2|NULL"),
+        ("SELECT id, s.n FROM lt, LATERAL (SELECT count(*) AS n FROM (SELECT v UNION SELECT id) q) s ORDER BY 1", "1|2 / 2|2"),
+        ("SELECT id, s.x FROM lt, LATERAL (SELECT v AS x UNION ALL SELECT id ORDER BY 1 LIMIT 1) s ORDER BY 1, 2", "1|1 / 2|2"),
+        ("SELECT id, s.v FROM lt, LATERAL (SELECT v UNION ALL SELECT id ORDER BY v LIMIT 1) s ORDER BY 1, 2", "1|1 / 2|2"),
+        ("SELECT id, s.x FROM lt, LATERAL (SELECT v AS x UNION ALL (SELECT id UNION SELECT 3)) s ORDER BY 1, 2", "1|1 / 1|3 / 1|10 / 2|2 / 2|3 / 2|20"),
+        ("SELECT id, s.b FROM lt, LATERAL (SELECT b FROM lu WHERE k = id UNION SELECT v) s ORDER BY 1, 2", "1|7 / 1|10 / 2|8 / 2|20"),
+        ("SELECT id, s.x FROM lt, LATERAL (SELECT v AS x FROM lu UNION SELECT id) s ORDER BY 1, 2", "1|1 / 1|10 / 2|2 / 2|20"),
+    ])
+    .await;
+}
+
+/// A subquery's bigint keeps its type in a join's list and in a group's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subquery_s_bigint_is_one_in_a_join_and_in_a_group() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE lt (id int)").await;
+    ok(&db, &mut s, "INSERT INTO lt VALUES (1)").await;
+    ok(&db, &mut s, "CREATE TABLE lu (k int, b bigint)").await;
+    ok(&db, &mut s, "INSERT INTO lu VALUES (1, 7)").await;
+    for (sql, described, bytes) in [
+        ("SELECT CASE WHEN lt.id = 1 THEN (SELECT max(b) FROM lu) END AS c FROM lt JOIN lu ON k = id", "c 20", "0000000000000007"),
+        ("SELECT CASE WHEN id = 1 THEN (SELECT max(b) FROM lu) END AS c FROM lt LEFT JOIN lu ON k = id", "c 20", "0000000000000007"),
+        ("SELECT CASE WHEN id = 1 THEN (SELECT max(b) FROM lu) END AS c, count(*) FROM lt GROUP BY id", "c 20, count 20", "0000000000000007 0000000000000001"),
+        ("SELECT CASE WHEN count(*) > 0 THEN (SELECT max(b) FROM lu) ELSE 0 END AS c FROM lt", "c 20", "0000000000000007"),
+    ] {
+        for what in [b'S', b'P'] {
+            assert_eq!(binary(&db, &mut s, sql, what).await, (described.to_string(), bytes.to_string()), "[{}] {sql}", what as char);
+        }
+    }
+}
