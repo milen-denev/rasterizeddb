@@ -1297,7 +1297,7 @@ pub const FUNCTIONS: &[&str] = &[
     "COALESCE", "NULLIF", "LEAST", "GREATEST", "QUOTE_IDENT", "LOWER", "UPPER", "LENGTH", "CHAR_LENGTH",
     "CHARACTER_LENGTH", "OCTET_LENGTH", "DATE_TRUNC", "REPLACE", "ARRAY_LENGTH", "ARRAY_NDIMS",
     "UUID_EXTRACT_TIMESTAMP", "UUID_EXTRACT_VERSION", "ABS", "ROUND", "TRUNC", "__RDB_ROUND_KEPT", "__RDB_TRUNC_KEPT", "__RDB_BUCKET", "DATE_PART", "MOD", "BTRIM", "LTRIM", "RTRIM", "RPAD", "LPAD", "JSONB_TYPEOF",
-    "REGEXP_LIKE", "SIMILAR_TO_ESCAPE", "__CHECK_REGEXP_LIKE", "__CHECK_REGEXP_UNCERTAIN",
+    "REGEXP_LIKE", "__RDB_REGEXP", "SIMILAR_TO_ESCAPE", "__CHECK_REGEXP_LIKE", "__CHECK_REGEXP_UNCERTAIN",
     "TO_TSVECTOR", "TO_TSQUERY", "PLAINTO_TSQUERY", "PHRASETO_TSQUERY", "WEBSEARCH_TO_TSQUERY", "TS_MATCH_VQ",
     "TS_MATCH_TQ", "TS_MATCH_TT", "TS_RANK",
     "JSONB_EXTRACT_PATH", "JSONB_EXTRACT_PATH_TEXT", "JSON_EXTRACT_PATH", "JSON_EXTRACT_PATH_TEXT",
@@ -3153,13 +3153,17 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                     }
                     Ok(Expr::Call(TextFunc::JsonbTypeof, args))
                 }
-                "REGEXP_LIKE" | "__CHECK_REGEXP_LIKE" | "__CHECK_REGEXP_UNCERTAIN" => {
+                "REGEXP_LIKE" | "__RDB_REGEXP" | "__CHECK_REGEXP_LIKE" | "__CHECK_REGEXP_UNCERTAIN" => {
                     if !(2..=3).contains(&args.len()) {
                         return Err("regexp_like takes a text, a pattern and optionally flags".to_string());
                     }
-                    let args = crate::core::rql::collated::searched(&upper_name, args, schema)?;
+                    let operator = upper_name == "__RDB_REGEXP";
+                    let mut args = crate::core::rql::collated::searched(if operator { "REGEXP_LIKE" } else { &upper_name }, args, schema)?;
+                    if operator && bpchar_width(&args[0]).is_some() && !crate::core::statement_clock::front_end() {
+                        args[0] = with_blanks(&args[0]);
+                    }
                     let func = match upper_name.as_str() {
-                        "REGEXP_LIKE" => TextFunc::RegexpLike,
+                        "REGEXP_LIKE" | "__RDB_REGEXP" => TextFunc::RegexpLike,
                         "__CHECK_REGEXP_LIKE" => TextFunc::CheckRegexpLike,
                         _ => TextFunc::CheckRegexpUncertain,
                     };
@@ -3502,7 +3506,7 @@ pub fn parse_cond(text: &str, schema: &[SchemaField]) -> Result<Cond, String> {
     // WHERE lowers them; the condition grammar reads no `~`.
     let lowered;
     let text = if text.contains('~') {
-        lowered = crate::core::rql::check::lower_regex_operators(text, "regexp_like");
+        lowered = crate::core::rql::check::lower_regex_operators(text, crate::core::rql::check::REGEXP_OPERATOR);
         lowered.as_str()
     } else {
         text

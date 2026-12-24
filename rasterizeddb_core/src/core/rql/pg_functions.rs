@@ -462,7 +462,7 @@ pub const NAMES: &[&str] = &[
 ];
 
 /// `a ~ b`, `a ~* b`, `a !~ b`, `a !~* b` (one, at the top level) as the
-/// `regexp_like` call it means, for a select list: the expression grammar
+/// call it means ([`crate::core::rql::check::REGEXP_OPERATOR`]), for a select list: the expression grammar
 /// reads no regular-expression operator, which a `WHERE` rewrites the same
 /// way. `None` for text with none, or more than one.
 pub fn regex_operator_as_call(text: &str) -> Option<String> {
@@ -502,7 +502,8 @@ pub fn regex_operator_as_call(text: &str) -> Option<String> {
     if lhs.is_empty() || rhs.is_empty() {
         return None;
     }
-    let call = if insensitive { format!("regexp_like({lhs}, {rhs}, 'i')") } else { format!("regexp_like({lhs}, {rhs})") };
+    let flags = if insensitive { ", 'i'" } else { "" };
+    let call = format!("{}({lhs}, {rhs}{flags})", crate::core::rql::check::REGEXP_OPERATOR);
     Some(if negated { format!("NOT {call}") } else { call })
 }
 

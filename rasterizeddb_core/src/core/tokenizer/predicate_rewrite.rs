@@ -3683,7 +3683,7 @@ pub fn rewrite_scan_where(
     // they mean, which the evaluator answers.
     let clause = &date_columns_against_stamp_constants(clause, schema);
     let lowered = normalize_where_shapes(clause, schema);
-    let lowered = crate::core::rql::check::lower_regex_operators(&lowered, "regexp_like");
+    let lowered = crate::core::rql::check::lower_regex_operators(&lowered, crate::core::rql::check::REGEXP_OPERATOR);
     let lowered = crate::core::rql::check::lower_text_match(&lowered);
     // Before the lift, so an operand folded through the key function is
     // lifted with the rest (`collate_rewrite`).
@@ -10118,7 +10118,7 @@ fn rewrite_where_in(clause: &str, schema: &SmallVec<[SchemaField; 20]>, scan: bo
 
     // The regular-expression operators as `regexp_like` (a no-op once
     // `rewrite_scan_where` has done it).
-    let clause = &crate::core::rql::check::lower_regex_operators(clause, "regexp_like");
+    let clause = &crate::core::rql::check::lower_regex_operators(clause, crate::core::rql::check::REGEXP_OPERATOR);
     let clause = &crate::core::rql::check::lower_text_match(clause);
     // A comparison under a nondeterministic collation reads the column's
     // key companion (`collate_rewrite`).

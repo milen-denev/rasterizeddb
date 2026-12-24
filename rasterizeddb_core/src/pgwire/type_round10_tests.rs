@@ -456,7 +456,7 @@ async fn a_match_is_taken_over_the_array_of_a_row() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_character_is_matched_with_its_blanks_in_a_select_list() {
     answers(&[
-        "CREATE TABLE la (id int, c char(4), d char(2))",
+        "CREATE TABLE la (id int, c char(4), d char(2)){u}",
         "INSERT INTO la VALUES (1, 'ab', 'ab'), (2, 'abcd', 'a'), (3, NULL, 'x')",
     ], &[
         ("SELECT id, c LIKE 'ab', c NOT LIKE 'ab', c LIKE 'ab%', c ILIKE 'AB  ' FROM la ORDER BY id", "1|f|t|t|t / 2|f|t|t|f / 3|NULL|NULL|NULL|NULL"),
@@ -465,6 +465,14 @@ async fn a_character_is_matched_with_its_blanks_in_a_select_list() {
         ("SELECT id, CASE WHEN c LIKE 'ab' THEN 1 WHEN d LIKE '_' THEN 2 ELSE 3 END FROM la ORDER BY id", "1|3 / 2|3 / 3|3"),
         ("SELECT id, c LIKE '%b', c::text LIKE '%b', coalesce(c, d) LIKE 'x' FROM la ORDER BY id", "1|f|t|f / 2|f|f|f / 3|NULL|NULL|f"),
         ("SELECT count(*) FILTER (WHERE c LIKE 'ab') FROM la", "0"),
+        ("SELECT id FROM la WHERE c ~ '^ab$'", ""),
+        ("SELECT id FROM la WHERE c ~ '^ab  $'", "1"),
+        ("SELECT id FROM la WHERE c !~ '^ab$' ORDER BY id", "1 / 2"),
+        ("SELECT id, c ~ '^ab$', c !~ '^ab$', c ~* '^AB  $', c::text ~ '^ab$' FROM la ORDER BY id", "1|f|t|t|t / 2|f|t|f|f / 3|NULL|NULL|NULL|NULL"),
+        ("SELECT id, c SIMILAR TO 'ab  ' FROM la ORDER BY id", "1|t / 2|f / 3|NULL"),
+        ("SELECT id FROM la WHERE regexp_like(c, '^ab$')", "1"),
+        ("SELECT count(*) FILTER (WHERE c ~ 'b$') FROM la", "0"),
+        ("SELECT 'ab'::char(4) ~ '^ab$', 'ab'::char(4) ~ '^ab  $'", "f|t"),
     ])
     .await;
 }
