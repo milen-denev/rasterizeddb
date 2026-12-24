@@ -699,7 +699,9 @@ not wait for that. It skips the table, counted as busy, and comes back at the
 next pass; an operator's `VACUUM FULL` waits before it takes the table's lock,
 so the table is read and written meanwhile. Both hold the leave to compact
 only once they have the table's lock, never while they wait for it
-(`core::vacuum::CompactionPermit`).
+(`core::vacuum::CompactionPermit`). The compaction after a column-only
+table's rows were moved for a query, or after a `COPY`, does not wait either:
+the query goes on, and the room is given back by a later one.
 
 `VACUUM FULL` ends on `statement_timeout`, a cancel request or a client that
 has gone (57014), and the automatic one when the server stops. It ends where

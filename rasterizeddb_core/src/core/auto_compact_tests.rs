@@ -349,8 +349,8 @@ async fn a_busy_table_is_skipped() {
 /// While a snapshot reads the files, a due table is left for the next pass,
 /// at once, and so is a due partition.
 ///
-/// Mutation: `vacuum_full_lock` waits for the permit whoever asks (the pass
-/// hangs until the copy is done).
+/// Mutation: `vacuum_full_lock`, or `Table::compact` inside a statement,
+/// waits for the permit whoever asks (it hangs until the copy is done).
 #[cfg(feature = "s3_backup")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pass_does_not_wait_for_a_copy_of_the_files() {
@@ -365,7 +365,18 @@ async fn a_pass_does_not_wait_for_a_copy_of_the_files() {
         (compact(&database, "cp").await, compact_part(&database, "cpp", pid).await)
     })
     .await;
+    // Nor does one asked for inside a statement, which may hold the lock.
+    let t = database.table_for_tests("cp").expect("the table").clone();
+    let owned = crate::core::mvcc::owner::statement(
+        &database.transactions,
+        &database.row_locks,
+        crate::core::mvcc::owner::OwnerKind::Statement,
+        t.compact(),
+    );
+    let inside = tokio::time::timeout(Duration::from_secs(20), owned).await;
     drop(copying);
+    let refused = inside.expect("a statement's compaction waited for a copy").expect_err("it ran beside a copy");
+    assert!(refused.to_string().contains(crate::core::vacuum::FILES_BEING_COPIED), "{refused}");
     let (table, part) = outcomes.expect("an automatic compaction waited for a copy");
     assert!(matches!(table, Outcome::Busy) && matches!(part, Outcome::Busy));
 }

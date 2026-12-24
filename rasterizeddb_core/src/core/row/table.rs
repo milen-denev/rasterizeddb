@@ -41,7 +41,7 @@ const RESIDENT_SHARE: u64 = 8;
 use crate::core::row::schema::SchemaCalculator;
 use crate::core::vacuum::{
     CompactReport, CompactionPermit, FreeSpace, LiveRecord, ReadTicket, ReaderRegistry, VacuumConfig, VacuumReport,
-    VacuumService, VacuumStats, VersionHorizon, asked_to_stop, collect_live, plan_row_moves,
+    FILES_BEING_COPIED, VacuumService, VacuumStats, VersionHorizon, asked_to_stop, collect_live, plan_row_moves,
 };
 use arc_swap::ArcSwapOption;
 use std::sync::Arc as StdArc;
@@ -3125,12 +3125,19 @@ impl<S: StorageIO> Table<S> {
     /// an `Interrupted` error where the table is valid: before anything
     /// moved, or after the batch it was in is committed.
     ///
-    /// Waits for the [`CompactionPermit`], so not for a caller that holds the
-    /// table's lock: that one takes the permit as described there and calls
+    /// Waits for the [`CompactionPermit`], except inside a statement, which
+    /// may hold the table's lock (a query that has a column-only table's rows
+    /// moved): there it ends at once with [`FILES_BEING_COPIED`] while a copy
+    /// is made, and the table is compacted later. A caller that has to have
+    /// it done under the lock takes the permit as described there and calls
     /// [`Self::compact_permitted`].
     pub async fn compact(&self) -> Result<CompactReport> {
         self.data()?;
-        let permit = CompactionPermit::wait().await?;
+        let permit = if crate::core::mvcc::owner::in_scope() {
+            CompactionPermit::try_now().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::WouldBlock, FILES_BEING_COPIED))?
+        } else {
+            CompactionPermit::wait().await?
+        };
         self.compact_permitted(&permit).await
     }
 
