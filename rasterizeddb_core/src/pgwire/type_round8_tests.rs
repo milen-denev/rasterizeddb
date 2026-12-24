@@ -257,6 +257,8 @@ async fn a_name_has_63_bytes_and_a_char_one() {
         ("INSERT INTO ncp VALUES ('ac')", "!23505 duplicate key value violates unique constraint \"ncp_pkey\""),
         ("CREATE TABLE nca AS SELECT c, 'w'::\"char\" AS w FROM nc", ""),
         ("SELECT pg_typeof(c), pg_typeof(w), count(*) FROM nca GROUP BY 1, 2", "\"char\"|\"char\"|4"),
+        ("CREATE TABLE ncn AS WITH w AS (SELECT 'w'::name AS n FROM nc) SELECT n, 5::oid AS o FROM w", ""),
+        ("SELECT pg_typeof(n), pg_typeof(o), count(*) FROM ncn GROUP BY 1, 2", "name|oid|4"),
         ("CREATE TABLE nr (id int, t text)", ""),
         ("INSERT INTO nr VALUES (1, 'abc'), (2, repeat('z', 70))", ""),
         ("ALTER TABLE nr ALTER COLUMN t TYPE name", ""),

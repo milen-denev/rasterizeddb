@@ -2014,6 +2014,16 @@ async fn describing<F: std::future::Future>(database: &Arc<Database>, sql: &str,
     {
         let statement = DescribedStatement { database: database.clone(), sql: StdArc::from(sql), tx, sent: Default::default() };
         DESCRIBED.scope(statement, fut).await
+    } else if !write && let Some((query, temporary)) = crate::core::rql::ctas::written_query(sql) {
+        use crate::core::rql::ctas::{TOLD, told_first};
+        let mut told = Box::pin(crate::core::rql::wire_types::all_lengths(database, &query, tx)).await;
+        // A temporary table is made by a statement of its own, under a name of
+        // the engine's, whose text is no longer the client's.
+        let of_temporary = !temporary && crate::core::sql_scan::contains_ignore_ascii_case(sql, crate::core::rql::cte::SESSION_TABLE_PREFIX.as_bytes());
+        if of_temporary && let Ok(written) = TOLD.try_with(|told| told.clone()) {
+            told = told_first(written, told);
+        }
+        TOLD.scope(told, fut).await
     } else {
         fut.await
     }
@@ -16440,10 +16450,13 @@ where
         crate::core::rql::prepared::note_rewritten();
     }
 
-    let told = match (materialized.is_some() || derived.is_some()).then(|| crate::core::rql::ctas::whole_query(stmt)).flatten() {
+    let written = crate::core::rql::ctas::TOLD.try_with(|told| told.clone()).unwrap_or_default();
+    let apart = materialized.is_some() || derived.is_some() || !written.is_empty();
+    let told = match apart.then(|| crate::core::rql::ctas::whole_query(stmt)).flatten() {
         Some(query) => Box::pin(crate::core::rql::wire_types::all_lengths(database, &query, Some(effective_tx))).await,
         None => Vec::new(),
     };
+    let told = crate::core::rql::ctas::told_first(written, told);
 
     // The outer statement runs in the same transaction as its CTE bodies.
     let restore_tx = state.statement_tx;
