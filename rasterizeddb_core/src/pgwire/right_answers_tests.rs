@@ -1282,8 +1282,8 @@ async fn each_function_called_from_a_view_or_a_function_is_asked_of_who_runs_it(
     .await;
 }
 
-/// PostgreSQL works out the values that are refused with 0A000 here, by the
-/// policies: 2 each.
+/// PostgreSQL works out the values that are refused with 0A000 here too, by
+/// the policies: 2 each.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_value_a_table_keeps_is_worked_out_with_the_rights_of_who_reads() {
     let db = db().await;
@@ -1295,6 +1295,14 @@ async fn a_value_a_table_keeps_is_worked_out_with_the_rights_of_who_reads() {
         (BOSS, "CREATE FUNCTION peek() RETURNS int LANGUAGE sql STABLE AS 'SELECT n FROM public.kept'", ""),
         (BOSS, "CREATE FUNCTION peek_i(k int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT n + k FROM public.kept'", ""),
         (BOSS, "CREATE FUNCTION count_f() RETURNS int LANGUAGE sql STABLE AS 'SELECT count(*)::int FROM f'", ""),
+        // Volatile: PostgreSQL works it out for each row.
+        (BOSS, "CREATE FUNCTION count_v() RETURNS int LANGUAGE sql AS 'SELECT count(*)::int FROM f'", ""),
+        (
+            BOSS,
+            "CREATE FUNCTION steps(k int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS \
+             'DECLARE n int := 0; BEGIN FOR i IN 1..k LOOP n := n + i; END LOOP; RETURN n; END'",
+            "",
+        ),
         (MGR, "CREATE FUNCTION mgr_f() RETURNS int LANGUAGE sql STABLE SECURITY DEFINER AS 'SELECT count(*)::int FROM f'", ""),
         (None, "CREATE FUNCTION calls_mgr() RETURNS int LANGUAGE sql STABLE SECURITY DEFINER AS 'SELECT mgr_f()'", ""),
         (MGR, "CREATE TABLE mine (id int, j int)", ""),
@@ -1310,9 +1318,16 @@ async fn a_value_a_table_keeps_is_worked_out_with_the_rights_of_who_reads() {
     for table in ["mine", "parts"] {
         asked_as(&db, &mut s, &[
             (MGR, format!("ALTER TABLE {table} ALTER COLUMN j TYPE bigint USING peek()").as_str(), "42501"),
-            (MGR, format!("ALTER TABLE {table} ALTER COLUMN j TYPE bigint USING count_f()").as_str(), "0A000"),
-            (None, format!("ALTER TABLE {table} ALTER COLUMN j TYPE bigint USING mgr_f()").as_str(), "0A000"),
+            (MGR, format!("ALTER TABLE {table} ALTER COLUMN j TYPE bigint USING count_v()").as_str(), "0A000"),
             (MGR, format!("SELECT * FROM {table}").as_str(), "1|1"),
+            (MGR, format!("ALTER TABLE {table} ALTER COLUMN j TYPE bigint USING count_f()").as_str(), ""),
+            (MGR, format!("SELECT * FROM {table}").as_str(), "1|2"),
+            (None, format!("ALTER TABLE {table} ALTER COLUMN j TYPE integer USING mgr_f() + 1").as_str(), ""),
+            (MGR, format!("SELECT * FROM {table}").as_str(), "1|3"),
+            (MGR, format!("ALTER TABLE {table} ALTER COLUMN j TYPE bigint USING steps(4)").as_str(), ""),
+            (MGR, format!("SELECT * FROM {table}").as_str(), "1|10"),
+            (None, format!("ALTER TABLE {table} ALTER COLUMN j TYPE integer USING steps(3) + j").as_str(), ""),
+            (MGR, format!("SELECT * FROM {table}").as_str(), "1|16"),
         ])
         .await;
     }

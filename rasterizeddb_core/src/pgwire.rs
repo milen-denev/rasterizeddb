@@ -14698,11 +14698,38 @@ where
     {
         return fail_statement(state, stream, code, &message).await;
     }
-    if policy_paths::works_out_values(database, stmt)
-        && let Some((code, message)) = Box::pin(policy_paths::kept_values_refusal(database, state, stmt)).await
-    {
-        return fail_statement(state, stream, code, &message).await;
-    }
+    let using_ran;
+    let stmt = if policy_paths::works_out_values(database, stmt) {
+        // The functions an `ALTER … USING` calls with constant arguments are
+        // run here, once for a parent and its partitions, and as statements
+        // of the session are: only the others are put in its scan.
+        let stmt = if crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(stmt).trim_start(), "ALTER") {
+            if let Some((code, message)) = privilege_statements::check(database, state, stmt).await {
+                return fail_statement(state, stream, code, &message).await;
+            }
+            match Box::pin(trigger_exec::run_plpgsql_calls(database, state, stmt)).await? {
+                Ok(trigger_exec::RanCalls::None) => stmt,
+                Ok(trigger_exec::RanCalls::Wrote) => {
+                    state.names_resolved = resolved;
+                    state.through = through;
+                    return Box::pin(trigger_exec::rest_in_own_block(database, state, stream, given, result_formats, omit_description)).await;
+                }
+                Ok(trigger_exec::RanCalls::Text(text)) => {
+                    using_ran = text;
+                    using_ran.as_str()
+                }
+                Err((code, message)) => return fail_statement(state, stream, &code, &message).await,
+            }
+        } else {
+            stmt
+        };
+        if let Some((code, message)) = Box::pin(policy_paths::kept_values_refusal(database, state, stmt)).await {
+            return fail_statement(state, stream, code, &message).await;
+        }
+        stmt
+    } else {
+        stmt
+    };
     // What a dump writes for the keys of partitions.
     if !state.partition_internal
         && database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
