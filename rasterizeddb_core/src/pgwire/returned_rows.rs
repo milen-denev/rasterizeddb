@@ -83,6 +83,8 @@ pub(super) async fn diagnosed<'e>(
 async fn error_item(database: &Arc<Database>, code: &str, message: &str, item: &str) -> String {
     let message = without_code(message, code);
     let key = matches!(code, "23503" | "23001").then(|| foreign_key_fields(message)).flatten();
+    let duplicate = (code == "23505").then(|| duplicate_key_fields(message)).flatten();
+    let message = duplicate.as_ref().map_or(message, |(head, _)| *head);
     let overflow = (code == "22003").then(|| message.strip_prefix("numeric field overflow: a field with ")).flatten();
     let of_violated = |field: u8| {
         let named = if matches!(code, "23502" | "23514") { violated(message) } else { Vec::new() };
@@ -95,7 +97,7 @@ async fn error_item(database: &Arc<Database>, code: &str, message: &str, item: &
             (None, Some(_)) => Some("numeric field overflow".to_string()),
             (None, None) => Some(message.to_string()),
         },
-        "PG_EXCEPTION_DETAIL" => key.and_then(|k| k.detail).or_else(|| overflow.map(|rest| format!("A field with {}.", rest.trim_end_matches('.')))),
+        "PG_EXCEPTION_DETAIL" => key.and_then(|k| k.detail).or(duplicate.as_ref().map(|(_, detail)| detail.clone())).or_else(|| overflow.map(|rest| format!("A field with {}.", rest.trim_end_matches('.')))),
         "CONSTRAINT_NAME" => code.starts_with("23").then(|| quoted_constraint(message)).flatten().map(str::to_string),
         "COLUMN_NAME" => of_violated(b'c'),
         "PG_DATATYPE_NAME" => of_violated(b'd'),

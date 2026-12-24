@@ -4156,6 +4156,44 @@ impl<S: StorageIO> Table<S> {
         }
     }
 
+    /// What a clash on `key`, of the constraint `name`, is reported as: the
+    /// key after a colon, which pgwire sends as DETAIL (`Key (a, b)=(1, x)
+    /// already exists.`), as it does a foreign key's.
+    fn duplicate_key(&self, name: &str, key: &[(&SchemaField, &[u8])], row_write: &RowWrite) -> String {
+        let mut columns = Vec::with_capacity(key.len());
+        let mut values = Vec::with_capacity(key.len());
+        for (field, value) in key {
+            // A companion holds its column's value folded: the column is
+            // named, with the value written to it.
+            let base = crate::core::rql::collation::companion_of(&field.name).and_then(|(base, _)| {
+                let field = self.schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(base))?;
+                let cell = row_write.columns_writing_data.iter().find(|c| c.write_order == field.write_order as u32)?;
+                Some((field, cell.data.into_slice()))
+            });
+            let (field, value) = base.unwrap_or((*field, *value));
+            // An expression of a unique index is kept in a hidden column: the
+            // client reads the expression it wrote.
+            columns.push(if crate::core::rql::expression_key::is_column(&field.name) {
+                crate::core::rql::expression_key::shown(&field.name, &self.schema.generated)
+            } else {
+                crate::core::rql::collation::ident(&field.name)
+            });
+            values.push(match field.literal_type() {
+                // As SQL Server and MySQL write a bit.
+                DbType::BOOL if crate::core::statement_clock::front_end() => {
+                    value.first().copied().unwrap_or(0).min(1).to_string()
+                }
+                ty => crate::pgwire::format_column_text_scaled(ty, value, field.scale)
+                    .unwrap_or_else(|| format!("{value:02x?}")),
+            });
+        }
+        format!(
+            "duplicate key value violates unique constraint \"{name}\": key ({})=({}) already exists",
+            columns.join(", "),
+            values.join(", ")
+        )
+    }
+
     async fn check_unique(
         &self,
         row_write: &RowWrite,
@@ -4248,34 +4286,16 @@ impl<S: StorageIO> Table<S> {
                         ),
                     ));
                 }
-                // The value, as a table-level key's message names it (the
-                // TDS front end shows it: `The duplicate key value is (1).`).
-                let rendered = crate::core::rql::subquery::stored_value_literal(field, value)
-                    .unwrap_or_else(|| format!("{:02x?}", value));
-                let updated = exclude_id.map(|id| format!("; the row being updated is {}", id)).unwrap_or_default();
-                violations.push(
-                    vec![field.name.clone()],
-                    format!(
-                        "duplicate key value violates unique constraint \"{}\" (row {} already holds it): {} = {}{}",
-                        self.column_constraint_name(&field.name),
-                        existing,
-                        field.name,
-                        rendered,
-                        updated
-                    ),
-                );
+                let name = self.column_constraint_name(&field.name);
+                log::debug!("{name}: row {existing} holds the key written (updating {exclude_id:?})");
+                violations.push(vec![field.name.clone()], self.duplicate_key(&name, &[(field, value)], row_write));
                 continue;
             }
             if let Some(own) = own.as_deref_mut()
                 && !own.claim(field.write_order as usize, OwnKeys::key(std::iter::once((field, value))))
             {
-                violations.push(
-                    vec![field.name.clone()],
-                    format!(
-                        "duplicate key value violates unique constraint \"{}\" (an earlier row of this statement holds it)",
-                        self.column_constraint_name(&field.name)
-                    ),
-                );
+                let name = self.column_constraint_name(&field.name);
+                violations.push(vec![field.name.clone()], self.duplicate_key(&name, &[(field, value)], row_write));
             }
         }
 
@@ -4375,45 +4395,16 @@ impl<S: StorageIO> Table<S> {
                 // and a table with no duplicate values at all has produced it.
                 // Printing what the two rows are said to share is what makes
                 // the next occurrence diagnosable rather than another hunt.
-                let shown: Vec<String> = tuple
-                    .iter()
-                    .map(|(field, value)| {
-                        let rendered = crate::core::rql::subquery::stored_value_literal(field, value)
-                            .unwrap_or_else(|| format!("{:02x?}", value));
-                        // An expression of a unique index is kept in a hidden
-                        // column: the client reads the expression it wrote.
-                        format!(
-                            "{} = {}",
-                            crate::core::rql::expression_key::shown(&field.name, &self.schema.generated),
-                            rendered
-                        )
-                    })
-                    .collect();
-                // An update names the row it moves; an insert's row has no id
-                // yet, and printed as `None` it read like a lost value.
-                let updated = exclude_id.map(|id| format!("; the row being updated is {}", id)).unwrap_or_default();
-                violations.push(
-                    key.columns.clone(),
-                    format!(
-                        "duplicate key value violates unique constraint \"{}\" (row {} already holds it): {}{}",
-                        self.shown_key_name(key),
-                        existing,
-                        shown.join(", "),
-                        updated
-                    ),
-                );
+                // (The rows' ids are the log's: a client has no use for them.)
+                let name = self.shown_key_name(key);
+                log::debug!("{name}: row {existing} holds the key written (updating {exclude_id:?})");
+                violations.push(key.columns.clone(), self.duplicate_key(&name, &tuple, row_write));
                 continue;
             }
             if let Some(own) = own.as_deref_mut()
                 && !own.claim(Self::unique_key_constraint(position), OwnKeys::key(tuple.iter().copied()))
             {
-                violations.push(
-                    key.columns.clone(),
-                    format!(
-                        "duplicate key value violates unique constraint \"{}\" (an earlier row of this statement holds it)",
-                        self.shown_key_name(key)
-                    ),
-                );
+                violations.push(key.columns.clone(), self.duplicate_key(&self.shown_key_name(key), &tuple, row_write));
             }
         }
 

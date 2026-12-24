@@ -781,7 +781,7 @@ enum types, domains, row-level security and comments. It does not carry the
 inline, as a table constraint, or through `ALTER TABLE … ADD CONSTRAINT`;
 `PRIMARY KEY` counts because it is a `UNIQUE NOT NULL`. An `INSERT` or `UPDATE`
 that would duplicate a value fails and names the constraint, its columns and the
-row that already holds it, rather than reporting a generic failure an application
+key in PostgreSQL's words (`DETAIL: Key (id)=(1) already exists.`), rather than reporting a generic failure an application
 cannot branch on. Absent values are exempt, since SQL lets a unique column hold
 any number of `NULL`s.
 

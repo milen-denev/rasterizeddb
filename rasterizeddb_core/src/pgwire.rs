@@ -9859,10 +9859,12 @@ where
     // The fault of a row a subquery read, whatever read the subquery and
     // what it said around it ("the subquery for 'q' failed: …"):
     // PostgreSQL's words.
-    let of_a_subquery = message.rsplit("failed: ").next().unwrap_or(message);
+    let of_a_subquery = failed_within(message);
     let (sqlstate, message) = match of_a_subquery {
         crate::core::rql::subquery::MORE_THAN_ONE_ROW => ("21000", of_a_subquery),
         "division by zero" => ("22012", of_a_subquery),
+        // (A constraint's own words, which name its key, table and column.)
+        _ if sqlstate.starts_with("23") => (sqlstate, of_a_subquery),
         _ => (sqlstate, message),
     };
     // A value no label of its enum type, which the column's constraint
@@ -17741,6 +17743,12 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // `'could not serialize access'::int` as 40001, so a retry loop resent a
     // statement that fails the same way every time.
     let m = unquoted(&raw);
+    // The key a constraint's message ends with (`…: key (a)=(x) already
+    // exists`) is the client's too, and stands outside any quotes.
+    let m = match m.find(": key (") {
+        Some(at) if m[..at].contains("violates") && m[..at].contains(" constraint ") => &m[..at],
+        _ => m.as_str(),
+    };
     let has = |needle: &str| m.contains(needle);
     let has_raw = |needle: &str| raw.contains(needle);
 
@@ -24819,6 +24827,33 @@ fn foreign_key_fields(message: &str) -> Option<ForeignKeyFields<'_>> {
     Some(ForeignKeyFields { message: head, detail, table })
 }
 
+/// A duplicate key's message as PostgreSQL sends it, and its DETAIL: `duplicate
+/// key value violates unique constraint "k"` and `Key (a)=(1) already exists.`,
+/// which the engine writes after a colon (`Table::duplicate_key`).
+fn duplicate_key_fields(message: &str) -> Option<(&str, String)> {
+    let name = message.strip_prefix("duplicate key value violates unique constraint \"")?;
+    let at = message.len() - name.len() + name.find("\": key (")? + 1;
+    Some((&message[..at], format!("Key {}.", &message[at + ": key ".len()..])))
+}
+
+/// What failed in a subquery, a WITH clause, a LATERAL item or a foreign key's
+/// action, without what was said around it; the message itself where nothing
+/// was. (Not from any `failed: ` on: a `RAISE` may say that of its own.)
+fn failed_within(message: &str) -> &str {
+    const AROUND: [(&str, &str); 5] = [
+        ("subquery failed: ", ""),
+        ("the subquery for '", "' failed: "),
+        ("the WITH clause '", "' failed: "),
+        ("the LATERAL item '", "' failed: "),
+        ("foreign key \"", "\" failed: "),
+    ];
+    let mut within = message;
+    while let Some(rest) = AROUND.iter().find_map(|(lead, end)| within.strip_prefix(lead)?.split_once(end).map(|(_, rest)| rest)) {
+        within = rest;
+    }
+    within
+}
+
 async fn send_error_response<S>(stream: &mut S, sqlstate: &str, message: &str) -> io::Result<()>
 where
     S: AsyncWrite + Unpin,
@@ -24885,10 +24920,13 @@ where
     let message = if overflow_detail.is_some() { "numeric field overflow" } else { message };
     let denied = (sqlstate == "42501").then(|| signal::detail(message)).flatten();
     let message = denied.map_or(message, |(head, _)| head);
+    let duplicate = (sqlstate == "23505").then(|| duplicate_key_fields(message)).flatten();
+    let message = duplicate.as_ref().map_or(message, |(head, _)| *head);
     payload.push(b'M');
     payload.extend_from_slice(fk.as_ref().map_or(message, |f| f.message).as_bytes());
     payload.push(0);
-    if let Some(detail) = overflow_detail.as_deref().or(denied.map(|(_, detail)| detail)) {
+    let detail = overflow_detail.as_deref().or(denied.map(|(_, detail)| detail)).or(duplicate.as_ref().map(|(_, detail)| detail.as_str()));
+    if let Some(detail) = detail {
         payload.push(b'D');
         payload.extend_from_slice(detail.as_bytes());
         payload.push(0);
@@ -27327,5 +27365,23 @@ mod foreign_key_field_tests {
         assert_eq!(f.table, "c");
 
         assert!(foreign_key_fields("duplicate key value violates unique constraint \"k\"").is_none());
+    }
+
+    #[test]
+    fn a_duplicate_key_is_split_and_only_the_engines_own_words_are_taken_off() {
+        use super::{duplicate_key_fields, failed_within};
+        let plain = r#"duplicate key value violates unique constraint "k""#;
+        assert_eq!(duplicate_key_fields(plain), None);
+        let whole = format!("{plain}: key (a, b)=(1, x: key (y) already exists");
+        assert_eq!(duplicate_key_fields(&whole), Some((plain, "Key (a, b)=(1, x: key (y) already exists.".to_string())));
+        assert_eq!(failed_within(&format!("the WITH clause 'a' failed: the subquery for 'b' failed: {plain}")), plain);
+        assert_eq!(failed_within("subquery failed: division by zero"), "division by zero");
+        // What the key holds does not say what failed.
+        for value in ["deadlock detected", "could not serialize access", "it's canceling statement"] {
+            assert_eq!(super::sqlstate_for(&format!("{plain}: key (a)=({value}) already exists")), "23505");
+            let of_a_foreign_key = format!(r#"insert or update on table "c" violates foreign key constraint "f": key (a)=({value}) is not present in table "p""#);
+            assert_eq!(super::sqlstate_for(&of_a_foreign_key), "23503");
+        }
+        assert_eq!(failed_within("load failed: division by zero"), "load failed: division by zero");
     }
 }

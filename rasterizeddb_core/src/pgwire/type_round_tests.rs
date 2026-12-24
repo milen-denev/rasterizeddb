@@ -1223,6 +1223,7 @@ const DIAGNOSED: &[&str] = &[
     "CREATE FUNCTION own() RETURNS boolean LANGUAGE plpgsql AS $$ DECLARE o oid; BEGIN GET DIAGNOSTICS o = PG_ROUTINE_OID; RETURN o::text = ('own'::regproc::oid)::text; END $$",
     "CREATE FUNCTION outside() RETURNS text LANGUAGE plpgsql AS $$ DECLARE a text; BEGIN GET STACKED DIAGNOSTICS a = MESSAGE_TEXT; RETURN a; END $$",
     "CREATE FUNCTION detail() RETURNS text LANGUAGE plpgsql AS $$ DECLARE a text; BEGIN INSERT INTO gc VALUES (1, 7); RETURN ''; EXCEPTION WHEN others THEN GET STACKED DIAGNOSTICS a = PG_EXCEPTION_DETAIL; RETURN a; END $$",
+    "CREATE FUNCTION keyed(q text) RETURNS text LANGUAGE plpgsql AS $$ DECLARE a text; BEGIN EXECUTE q; RETURN ''; EXCEPTION WHEN others THEN GET STACKED DIAGNOSTICS a = PG_EXCEPTION_DETAIL; RETURN a; END $$",
 ];
 
 /// What a handler asks of its error: the names it holds, empty where it has
@@ -1240,6 +1241,17 @@ async fn a_handler_reads_what_its_error_names() {
         ("SELECT own()", "t"),
         ("SELECT outside()", "!0Z002 GET STACKED DIAGNOSTICS cannot be used outside an exception handler"),
         ("CREATE FUNCTION w() RETURNS text LANGUAGE plpgsql AS $$ DECLARE a text; BEGIN GET DIAGNOSTICS a = TABLE_NAME; RETURN a; END $$", "!42601 diagnostics item TABLE_NAME is not allowed in GET CURRENT DIAGNOSTICS"),
+        ("CREATE FUNCTION w() RETURNS text LANGUAGE plpgsql AS $$ DECLARE a text; BEGIN GET STACKED DIAGNOSTICS a = ROW_COUNT; RETURN a; END $$", "!42601 diagnostics item ROW_COUNT is not allowed in GET STACKED DIAGNOSTICS"),
+        ("CREATE FUNCTION w() RETURNS text LANGUAGE plpgsql AS $$ DECLARE a text; BEGIN GET DIAGNOSTICS a = NOPE; RETURN a; END $$", "!42601 unrecognized GET DIAGNOSTICS item at or near \"NOPE\""),
+        ("CREATE TABLE gk (id int, \"B\" text, b boolean, d date, by bytea, n numeric(6,2))", ""),
+        ("CREATE UNIQUE INDEX gk_all ON gk (id, \"B\", b, d, by, n)", ""),
+        ("CREATE UNIQUE INDEX gk_low ON gk (lower(\"B\"))", ""),
+        ("INSERT INTO gk VALUES (1, 'it''s', true, '2024-01-02', '\\x01', 1.5)", ""),
+        ("SELECT keyed('INSERT INTO gk VALUES (1, ''it''''s'', true, ''2024-01-02'', ''\\x01'', 1.5)')", "Key (id, \"B\", b, d, by, n)=(1, it's, t, 2024-01-02, \\x01, 1.50) already exists."),
+        ("SELECT keyed('INSERT INTO gk (id, \"B\") VALUES (2, ''IT''''S'')')", "Key (lower(\"B\"))=(it's) already exists."),
+        ("SELECT keyed('INSERT INTO gt VALUES (5), (5)')", "Key (id)=(5) already exists."),
+        ("SELECT keyed('WITH w AS (INSERT INTO gt VALUES (1) RETURNING id) SELECT * FROM w')", "Key (id)=(1) already exists."),
+        ("INSERT INTO gt VALUES (1)", "!23505 duplicate key value violates unique constraint \"gt_pkey\""),
     ])
     .await;
 }
