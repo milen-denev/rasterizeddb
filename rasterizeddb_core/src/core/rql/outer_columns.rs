@@ -94,6 +94,12 @@ pub(crate) fn qualify(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>
     let mut out = String::with_capacity(sql.len() + edits.len() * 8);
     let mut at = 0;
     for (start, end, text) in edits {
+        // The derived tables of an UPDATE's FROM and a DELETE's USING are
+        // read twice, in the list and with the rest of the statement: a name
+        // qualified both times was cut out of the text past its own start.
+        if start < at {
+            continue;
+        }
         out.push_str(&sql[at..start]);
         out.push_str(&text);
         at = end;
@@ -222,6 +228,11 @@ fn is_bare_alias(sql: &str, start: usize) -> bool {
     // Words an operand follows that `KEYWORDS` does not hold.
     const OPERATORS: &[&str] = &["OVERLAPS", "PLACING", "VARIADIC"];
     let before = sql[..start].trim_end();
+    // `= -- a note` and the name on the next line: what stands before it
+    // cannot be told from the note's words.
+    if before.rsplit('\n').next().is_some_and(|line| line.contains("--")) {
+        return false;
+    }
     let word_before = |text: &str| {
         let from = text.bytes().rposition(|b| !is_identifier_byte(b)).map_or(0, |p| p + 1);
         text.get(from..).unwrap_or("").to_ascii_uppercase()
@@ -881,6 +892,36 @@ mod tests {
         ] {
             assert_eq!(run(kept), None, "{kept}");
         }
+    }
+
+    /// The names of a derived table in an UPDATE's FROM were qualified
+    /// twice over, and the connection's task ended in a panic.
+    #[test]
+    fn a_write_s_list_is_qualified_once() {
+        for (sql, there) in [
+            (
+                "UPDATE item SET sku = l.s FROM cu, LATERAL (SELECT name || 'x') l(s) WHERE cu.id = item.oid",
+                "UPDATE item SET sku = l.s FROM cu, LATERAL (SELECT cu.name || 'x') l(s) WHERE cu.id = item.oid",
+            ),
+            (
+                "UPDATE item SET sku = l.name FROM cu, LATERAL (SELECT name) l WHERE cu.id = item.oid",
+                "UPDATE item SET sku = l.name FROM cu, LATERAL (SELECT cu.name AS name) l WHERE cu.id = item.oid",
+            ),
+            (
+                "DELETE FROM item USING cu, LATERAL (SELECT name || 'x') l(s) WHERE l.s = sku",
+                "DELETE FROM item USING cu, LATERAL (SELECT cu.name || 'x') l(s) WHERE l.s = sku",
+            ),
+            (
+                "UPDATE item SET sku = s.n FROM (SELECT customer_id AS c, (SELECT max(cu.name) FROM cu WHERE id = customer_id) AS n FROM ord) s WHERE s.c = 1",
+                "UPDATE item SET sku = s.n FROM (SELECT customer_id AS c, (SELECT max(cu.name) FROM cu WHERE id = ord.customer_id) AS n FROM ord) s WHERE s.c = 1",
+            ),
+        ] {
+            assert_eq!(run(sql).as_deref(), Some(there), "{sql}");
+        }
+        assert_eq!(
+            run("SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM ord WHERE customer_id = -- a note\n id)").as_deref(),
+            Some("SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM ord WHERE customer_id = -- a note\n cu.id)")
+        );
     }
 
     #[test]
