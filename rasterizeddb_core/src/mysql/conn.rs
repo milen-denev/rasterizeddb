@@ -1479,6 +1479,7 @@ impl Session {
         self.next_isolation = None;
         self.next_read_only = None;
         let _ = self.silent("RESET ALL").await;
+        let _ = self.bridge().tell_the_cluster().await;
         self.bridge().limit_statements(None);
     }
 

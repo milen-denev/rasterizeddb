@@ -1355,7 +1355,8 @@ impl NativeSession {
             || state.partition_trace
             || has("default_table_access_method")
             || has("hnsw.ef_search")
-            || has(crate::core::rql::assignment::IMPLICIT_PARAMETER);
+            || has(crate::core::rql::assignment::IMPLICIT_PARAMETER)
+            || has(crate::core::statement_clock::FRONT_END_PARAMETER);
         if held {
             return Lasts::Held;
         }
@@ -1432,7 +1433,7 @@ impl NativeSession {
         };
 
         let state = slot.get_or_insert_with(|| self.new_state());
-        let answer = self.run_whole(state, query, false).await;
+        let answer = as_its_client(state.front_end, self.run_whole(state, query, false)).await;
         self.settle(&mut slot);
         answer
     }
@@ -1475,7 +1476,7 @@ impl NativeSession {
         let mut held = if self.multiplexed { None } else { self.state.try_lock().ok() };
         let Some(slot) = held.as_deref_mut() else {
             let mut state = self.new_state();
-            let answer = self.run_whole(&mut state, query, true).await;
+            let answer = as_its_client(state.front_end, self.run_whole(&mut state, query, true)).await;
             roll_back(&self.database, &mut state).await;
             self.forget(&state);
             if answer.first() != Some(&3) && self.lasts(&state) != Lasts::Nothing {
@@ -1484,7 +1485,7 @@ impl NativeSession {
             return answer;
         };
         let state = slot.get_or_insert_with(|| self.new_state());
-        let answer = self.run_whole(state, query, false).await;
+        let answer = as_its_client(state.front_end, self.run_whole(state, query, false)).await;
         // Not reachable for a statement that is not transaction control, but
         // a block left open here would hold its locks with no client to end
         // it.
@@ -1529,7 +1530,7 @@ impl NativeSession {
                 &made
             }
         };
-        let described = until_stopped(text_signal(state, query), Box::pin(describe_in_session(&self.database, state, query)));
+        let described = until_stopped(text_signal(state, query), as_its_client(state.front_end, Box::pin(describe_in_session(&self.database, state, query))));
         let described = {
             use futures::FutureExt;
             match std::panic::AssertUnwindSafe(described).catch_unwind().await {
@@ -1613,7 +1614,7 @@ impl NativeSession {
         };
         if self.multiplexed {
             let mut state = self.new_state();
-            let mut answer = Box::pin(self.simple_in(&mut state, query, &run)).await;
+            let mut answer = as_its_client(state.front_end, Box::pin(self.simple_in(&mut state, query, &run))).await;
             // The connection's temporary tables outlive the request, as
             // `run_alone` keeps them; without this one made by a simple
             // query was gone by the next ("Table not found").
@@ -1645,7 +1646,7 @@ impl NativeSession {
             );
         };
         let state = slot.get_or_insert_with(|| self.new_state());
-        let answer = Box::pin(self.simple_in(state, query, &run)).await;
+        let answer = as_its_client(state.front_end, Box::pin(self.simple_in(state, query, &run))).await;
         self.keep_temp_tables(state);
         self.settle(&mut slot);
         answer
@@ -1968,6 +1969,17 @@ impl NativeSession {
     fn keep_temp_tables(&self, state: &SessionState) {
         *self.temp_tables.lock().unwrap_or_else(|e| e.into_inner()) = state.temp_tables.clone();
     }
+}
+
+/// `f`, a request of a connection whose session last said (`rdb.front_end`)
+/// that it runs for a MySQL or SQL Server client, or did not. A request may
+/// run on any task, so each is told again.
+async fn as_its_client<F: std::future::Future>(front_end: bool, f: F) -> F::Output {
+    crate::core::statement_clock::session(false, async move {
+        crate::core::statement_clock::ask_front_end(front_end);
+        f.await
+    })
+    .await
 }
 
 impl Drop for NativeSession {
@@ -2536,6 +2548,22 @@ mod tests {
         ] {
             assert!(native.needs_session_path(sql).await, "{sql}");
         }
+    }
+
+    /// `rdb.front_end` holds for a native connection's later requests, as
+    /// for a PostgreSQL client's, until it is taken back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_native_session_may_run_for_a_front_end() {
+        let db = crate::replication::test_support::in_memory_database().await;
+        let native = NativeSession::new(db, "rasterized", true, true, false);
+        let failed = |answer: &[u8]| answer.first() == Some(&3);
+        let compact = "SELECT '1000'::time";
+        assert!(!failed(&Box::pin(native.run_alone(compact)).await));
+        assert!(!failed(&Box::pin(native.run_alone("SET rdb.front_end = on")).await));
+        assert!(native.takes(compact), "every statement is the session's now");
+        assert!(failed(&Box::pin(native.run_alone(compact)).await));
+        assert!(!failed(&Box::pin(native.run_alone("DISCARD ALL")).await));
+        assert!(!failed(&Box::pin(native.run_alone(compact)).await));
     }
 
     /// A native session's statement is stopped at its tenant's limit, with

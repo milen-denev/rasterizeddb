@@ -160,6 +160,35 @@ async fn a_write_on_one_node_turns_up_on_the_other() {
     .await;
 }
 
+/// A MySQL or SQL Server client's write is read on the peer as here, in UTC
+/// and in another zone. The peer refused it (`''` is no date to PostgreSQL),
+/// and nothing after it arrived.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_front_ends_write_is_read_as_one_on_the_other() {
+    use crate::core::session_zone::{self, SessionZone};
+    let (one, two) = pair().await;
+
+    run_ok(&one, "CREATE TABLE repl_users (id INTEGER, name VARCHAR, d DATE)").await;
+    run_ok(&one, "INSERT INTO repl_users (id, name, d) VALUES (1, 'x', '2024-01-02')").await;
+    run_ok(&one, "INSERT INTO repl_users (id, name, d) VALUES (2, 'y', '2024-01-03')").await;
+    let sofia = session_zone::parse("Europe/Sofia").unwrap().0;
+    for (id, zone) in [(1, SessionZone::Utc), (2, sofia)] {
+        crate::core::statement_clock::session(
+            true,
+            session_zone::connection(async {
+                session_zone::set_session(zone);
+                run_ok(&one, &format!("UPDATE repl_users SET name = coalesce(d, '') WHERE id = {id}")).await;
+            }),
+        )
+        .await;
+    }
+    run_ok(&one, "INSERT INTO repl_users (id, name) VALUES (3, 'after')").await;
+
+    let here = users(&one).await.expect("node one has the table");
+    assert!(!here.iter().any(|name| name == "x" || name == "y"), "{here:?}");
+    eventually("the same rows on node two", || async { users(&two).await.as_ref() == Some(&here) }).await;
+}
+
 /// The point of multi-primary: both ends take writes, and both ends see both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn both_nodes_accept_writes_and_converge() {

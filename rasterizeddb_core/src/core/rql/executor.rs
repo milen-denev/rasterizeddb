@@ -30408,7 +30408,7 @@ fn note_write(database: &Arc<Database>, tx: TxId, depth: usize, sql: &str, table
             crate::core::shard::capture::record(
                 database.id,
                 tx,
-                crate::core::shard::capture::Op::Ddl { sql: sql.to_string() },
+                crate::core::shard::capture::Op::Ddl { sql: crate::core::session_zone::marked(sql).into_owned() },
             );
             // A schema change stamps no row, so nothing marked the
             // transaction as writing, and its commit took the read-only

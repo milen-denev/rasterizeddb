@@ -1904,6 +1904,7 @@ impl Session {
         self.error_number = 0;
         if !self.bridge().in_block() {
             let _ = self.silent("RESET ALL").await;
+            let _ = self.bridge().tell_the_cluster().await;
             let login_db = resolve_database(&self.shared, &self.login_shown);
             let old = self.bridge().database_name.clone();
             if old != login_db && self.shared.catalog.get(&login_db).is_some() {

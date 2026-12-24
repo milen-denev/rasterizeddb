@@ -422,6 +422,11 @@ where
         superuser: login.superuser,
         authenticated: login.authenticated,
     };
+    // A gateway's session is a PostgreSQL client's, unless it says otherwise:
+    // here when it runs another shard's session's part of a statement
+    // (`rshard::reads_as`), later when a front-end node opened it
+    // (`PgBridge::tell_the_cluster`).
+    let front_end = port.is_some() || parameters.get(crate::core::statement_clock::FRONT_END_PARAMETER).is_some_and(|v| v == "on");
     // The one kind of session that takes a front end's catalogue statements
     // (`SYSTEM_STATEMENT_TAG`).
     let viewer = crate::core::cancel::Viewer { user: principal.name.clone(), superuser: principal.superuser };
@@ -431,7 +436,7 @@ where
             (),
             SESSION_CANCEL.scope(
             registration.session.clone(),
-            crate::core::statement_clock::for_front_end(crate::core::session_zone::connection(run_message_loop(
+            crate::core::statement_clock::session(front_end, crate::core::session_zone::connection(run_message_loop(
                 catalog,
                 &database,
                 AuthConfig::default(),
@@ -1398,11 +1403,24 @@ impl PgBridge {
             limit_ms: None,
         });
         bridge.remote = Some(remote);
-        // The session runs on the cluster, where the local bridge's
-        // `IMPLICIT_ASSIGNMENT` does not reach.
-        bridge.query(&format!("SET {} = on", crate::core::rql::assignment::IMPLICIT_PARAMETER));
-        while bridge.next().await.map_err(OpenRefused::Io)?.tag != b'Z' {}
+        bridge.tell_the_cluster().await.map_err(OpenRefused::Io)?;
         Ok(bridge)
+    }
+
+    /// On a front-end node: tells the session on the cluster, which no
+    /// task-local of this node reaches, that it is a MySQL or SQL Server
+    /// client's. Again after a `RESET ALL`, which takes it back. A cluster of
+    /// an older release keeps a parameter it does not know, and reads it
+    /// nowhere. Nothing for a session of this server's own.
+    pub(crate) async fn tell_the_cluster(&mut self) -> io::Result<()> {
+        if self.remote.is_none() {
+            return Ok(());
+        }
+        for parameter in [crate::core::rql::assignment::IMPLICIT_PARAMETER, crate::core::statement_clock::FRONT_END_PARAMETER] {
+            self.query(&format!("SET {parameter} = on"));
+            while self.next().await?.tag != b'Z' {}
+        }
+        Ok(())
     }
 
     /// Whether a transaction block is open (or failed and not yet closed).
@@ -1559,6 +1577,120 @@ mod reading_tests {
         bridge.terminate().await;
     }
 
+    /// The first cell `sql` answers, or its error.
+    async fn cell(bridge: &mut PgBridge, sql: &str) -> Result<String, String> {
+        bridge.query(sql);
+        let mut out = Ok(String::new());
+        loop {
+            let frame = bridge.next().await.unwrap();
+            match frame.tag {
+                b'D' => {
+                    let cells = data_row_cells(frame.body).unwrap();
+                    out = Ok(String::from_utf8_lossy(cells[0].unwrap_or(b"NULL")).into_owned());
+                }
+                b'E' => out = Err(PgNotice::parse(frame.body).message),
+                b'Z' => return out,
+                _ => {}
+            }
+        }
+    }
+
+    fn root() -> ProxiedLogin {
+        ProxiedLogin {
+            user: "root".into(),
+            superuser: true,
+            authenticated: false,
+            database: "app".into(),
+            verifier: None,
+            bootstrap_user: None,
+            upstream_password: None,
+        }
+    }
+
+    fn opened_for(port: Option<&'static str>, parameters: &[(&str, &str)]) -> BridgeOptions {
+        BridgeOptions {
+            login: root(),
+            limits: ConnectionLimits::default(),
+            watch: None,
+            parameters: parameters.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            lenient_booleans: false,
+            implicit_assignment: port.is_some(),
+            room_given: false,
+            port,
+            end: None,
+        }
+    }
+
+    /// Ten o'clock to PostgreSQL, and not to MySQL (`date_input`).
+    const COMPACT: &str = "SELECT '1000'::time";
+
+    /// A gateway's session is a PostgreSQL client's: it was read by MySQL's
+    /// and SQL Server's rules, unlike the same client's on the shard's port.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_gateways_session_is_no_front_ends() {
+        let catalog = DatabaseCatalog::open(None, "app").await.unwrap();
+        let mut gateways = PgBridge::open(catalog.clone(), "app", opened_for(None, &[])).await.unwrap();
+        assert_eq!(cell(&mut gateways, COMPACT).await.as_deref(), Ok("10:00:00"));
+        for port in ["mysql", "tds"] {
+            let mut own = PgBridge::open(catalog.clone(), "app", opened_for(Some(port), &[])).await.unwrap();
+            assert!(cell(&mut own, COMPACT).await.is_err(), "{port}");
+            cell(&mut own, "SET rdb.front_end = off").await.unwrap();
+            assert!(cell(&mut own, COMPACT).await.is_err(), "{port}: its port decides");
+            own.terminate().await;
+        }
+        // One that a front-end node opened says so, and takes it back.
+        cell(&mut gateways, "SET rdb.front_end = on").await.unwrap();
+        assert!(cell(&mut gateways, COMPACT).await.is_err());
+        #[cfg(feature = "sharding")]
+        {
+            let session = crate::core::cancel::session_by_pid(gateways.pid).unwrap();
+            assert!(session.read_by.lock().unwrap().1, "its parts on other shards are opened so");
+        }
+        cell(&mut gateways, "RESET ALL").await.unwrap();
+        assert_eq!(cell(&mut gateways, COMPACT).await.as_deref(), Ok("10:00:00"));
+        cell(&mut gateways, "BEGIN").await.unwrap();
+        cell(&mut gateways, "SET LOCAL rdb.front_end = on").await.unwrap();
+        cell(&mut gateways, "COMMIT").await.unwrap();
+        assert_eq!(cell(&mut gateways, COMPACT).await.as_deref(), Ok("10:00:00"), "with its block");
+        gateways.terminate().await;
+        // Another shard's part of a front end's statement (`rshard::reads_as`).
+        let mut part = PgBridge::open(catalog, "app", opened_for(None, &[("rdb.front_end", "on")])).await.unwrap();
+        assert!(cell(&mut part, COMPACT).await.is_err());
+        part.terminate().await;
+    }
+
+    /// A front-end node's session is on the cluster, over PostgreSQL's
+    /// protocol, and is read there as its client's own server would.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_front_end_nodes_session_is_one_on_the_cluster_too() {
+        let cluster = DatabaseCatalog::open(None, "app").await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let context = ConnectionContext {
+                too_many: false,
+                arriving: None,
+                handshake_finished: Default::default(),
+                limits: ConnectionLimits::default(),
+                peer_uid: None,
+                peer_addr: None,
+            };
+            let auth = AuthConfig { method: crate::auth::AuthMethod::Trust, ..AuthConfig::default() };
+            let _ = Box::pin(handle_connection(cluster, PgSock::Tcp(socket), None, TlsMode::Disable, auth, &context)).await;
+        });
+        let here = DatabaseCatalog::open(None, "app").await.unwrap();
+        let schema = here.get("app").unwrap();
+        let mut bridge = PgBridge::open_remote(&gateway, schema, "app", root(), Some("mysql")).await.unwrap();
+        assert!(cell(&mut bridge, COMPACT).await.is_err(), "told when it was opened");
+        cell(&mut bridge, "RESET ALL").await.unwrap();
+        assert_eq!(cell(&mut bridge, COMPACT).await.as_deref(), Ok("10:00:00"));
+        bridge.tell_the_cluster().await.unwrap();
+        assert!(cell(&mut bridge, COMPACT).await.is_err(), "and again after a reset");
+        assert_eq!(cell(&mut bridge, "SHOW rdb.implicit_assignment").await.as_deref(), Ok("on"));
+        bridge.terminate().await;
+    }
+
     /// Catches a role's own number of connections told to a gateway as a shard
     /// that is away: it let the login go on.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1581,6 +1713,7 @@ mod reading_tests {
             implicit_assignment: false,
             room_given: true,
             port: None,
+            end: None,
         };
         let mut root = PgBridge::open(catalog.clone(), "app", options("root", true)).await.unwrap();
         root.query("CREATE ROLE narrow_clerk LOGIN CONNECTION LIMIT 1");
@@ -1626,6 +1759,7 @@ mod reading_tests {
             implicit_assignment: false,
             room_given: false,
             port: None,
+            end: None,
         };
         let mut bridge = PgBridge::open(catalog.clone(), "gone", options).await.unwrap();
         bridge.query("BEGIN");

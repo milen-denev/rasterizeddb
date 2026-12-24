@@ -823,7 +823,9 @@ impl DatabaseCatalog {
             }
         }
         let tx = default.transactions.begin();
-        default.replication.note_statement(tx, &op.statement(), None);
+        // Not marked with the client's zone or front end: a peer reads its
+        // three words (`CatalogOp::parse`), an older one with no mark off.
+        crate::core::statement_clock::for_no_client(|| default.replication.note_statement(tx, &op.statement(), None));
         let family = default.commit_transaction(tx);
         if let Err(e) = default.publish_transaction(family).await {
             log::error!("{} ran, but its record did not reach the peers in time: {e}", op.statement());

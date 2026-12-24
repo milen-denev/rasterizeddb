@@ -2721,7 +2721,7 @@ where
     crate::core::cancel::VIEWER.scope(viewer, SESSION_CANCEL
         .scope(
             registration.session.clone(),
-            crate::core::session_zone::connection(run_message_loop(
+            crate::core::statement_clock::session(false, crate::core::session_zone::connection(run_message_loop(
                 catalog,
                 database,
                 auth.clone(),
@@ -2730,7 +2730,7 @@ where
                 stream,
                 startup_timeout,
                 registration.pid,
-            )),
+            ))),
         ))
         .await
 }
@@ -4139,6 +4139,8 @@ struct SessionState {
     report_due: bool,
     /// `TimeZone`, read from `settings` (or the login) as they change.
     zone: crate::core::session_zone::SessionZone,
+    /// `rdb.front_end` (`statement_clock::FRONT_END_PARAMETER`), as `zone`.
+    front_end: bool,
     /// The session serves a native-protocol connection, whose messages are
     /// one answer to one request: nothing can be read from the client while
     /// a statement runs, and nothing sent to it between requests.
@@ -4687,6 +4689,7 @@ impl SessionState {
             reported: None,
             report_due: false,
             zone: Default::default(),
+            front_end: false,
             native: false,
             error_text: String::new(),
             error_base: Some(0),
@@ -4764,16 +4767,22 @@ impl SessionState {
         self.read_zone();
     }
 
-    /// Takes the session's zone from its settings, or from its login.
+    /// Takes the session's zone from its settings, or from its login, and
+    /// from its settings whether it runs for a MySQL or SQL Server client.
     fn read_zone(&mut self) {
         let login = self.startup_settings.4.unwrap_or_default();
-        let was = self.zone;
+        let was = (self.zone, self.front_end);
         self.zone = match self.settings.get("timezone") {
             Some(name) => crate::core::session_zone::parse(name).map_or(login, |(zone, _)| zone),
             None => login,
         };
-        if was != self.zone {
-            // A learned parse may hold a constant as the old zone read it.
+        self.front_end = self
+            .settings
+            .get(crate::core::statement_clock::FRONT_END_PARAMETER)
+            .is_some_and(|v| v.trim_matches('\'').eq_ignore_ascii_case("on"));
+        if was != (self.zone, self.front_end) {
+            // A learned parse may hold a constant as the old zone, or the
+            // other kind of client, read it.
             self.text_shapes.clear();
             for statement in self.statements.values_mut() {
                 statement.prepared = PreparedSelect::Unknown;
@@ -4781,6 +4790,11 @@ impl SessionState {
             }
         }
         crate::core::session_zone::set_session(self.zone);
+        crate::core::statement_clock::ask_front_end(self.front_end);
+        #[cfg(feature = "sharding")]
+        if let Some(session) = current_session_cancel() {
+            *session.read_by.lock().unwrap_or_else(|e| e.into_inner()) = (self.zone, crate::core::statement_clock::session_front_end());
+        }
     }
 
     /// Whether a commit in this session waits for its `fdatasync`.

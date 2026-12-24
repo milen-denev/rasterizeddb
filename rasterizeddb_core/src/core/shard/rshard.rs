@@ -1648,8 +1648,9 @@ fn ext_head(st: &super::topn_ext::Statement, fields: &Option<Vec<u8>>) -> Vec<u8
 /// key, `offset` skipped, `limit` kept, answered as the client's batch asks.
 async fn coordinate_topn_ext(session: u64, s: &mut VSession, st: &super::topn_ext::Statement, plan: super::topn_ext::Plan, bytes: &[u8]) -> Response {
     let (database, role, at) = (s.database.clone(), s.role.clone(), part_epoch(s));
+    let params = reads_as(s);
     let merge = Merge::TopN { limit: plan.limit.saturating_add(plan.offset), offset: 0 };
-    let (mine, peers) = tokio::join!(ext_top_part(s, st, &plan), peer_parts(&database, &role, bytes, merge, at));
+    let (mine, peers) = tokio::join!(ext_top_part(s, st, &plan), peer_parts(&database, &role, &params, bytes, merge, at));
     let status = s.bridge.status;
     let fail = |code: &str, msg: &str| Response::PgReply { session, map_epoch: epoch(), more: false, status, bytes: error_reply(code, msg, status) };
     let mine = match mine {
@@ -1703,6 +1704,7 @@ async fn coordinate_topn_ext(session: u64, s: &mut VSession, st: &super::topn_ex
 /// the same on every shard).
 async fn coordinate_distinct_ext(session: u64, s: &mut VSession, bytes: &[u8]) -> Response {
     let (database, role, at) = (s.database.clone(), s.role.clone(), part_epoch(s));
+    let params = reads_as(s);
     let local = async {
         let _part = PartGuard::on(s);
         s.bridge.raw(bytes);
@@ -1723,7 +1725,7 @@ async fn coordinate_distinct_ext(session: u64, s: &mut VSession, bytes: &[u8]) -
         }
         Ok((head, rows, error))
     };
-    let (mine, peers) = tokio::join!(local, peer_parts(&database, &role, bytes, Merge::Concat, at));
+    let (mine, peers) = tokio::join!(local, peer_parts(&database, &role, &params, bytes, Merge::Concat, at));
     let status = s.bridge.status;
     let fail = |code: &str, msg: &str| Response::PgReply { session, map_epoch: epoch(), more: false, status, bytes: error_reply(code, msg, status) };
     let (head, mine, error) = match mine {
@@ -1830,7 +1832,8 @@ async fn coordinate_distinct(session: u64, s: &mut VSession, sql: &str) -> Respo
     let plain = super::topn::TopN { keys: Vec::new(), limit: u64::MAX, offset: 0, part_sql: sql.to_string() };
     let request = query_message(sql);
     let (database, role, at) = (s.database.clone(), s.role.clone(), part_epoch(s));
-    let (mine, peers) = tokio::join!(top_part(s, &plain), peer_parts(&database, &role, &request, Merge::Concat, at));
+    let params = reads_as(s);
+    let (mine, peers) = tokio::join!(top_part(s, &plain), peer_parts(&database, &role, &params, &request, Merge::Concat, at));
     let mine = match mine {
         Ok(p) => p,
         Err(e) => {
@@ -2000,14 +2003,32 @@ fn partial_of(id: u32, part: Result<PartReply, String>) -> Result<Vec<u8>, Resul
     p.rows.into_iter().next().map(|(_, partial)| partial).ok_or_else(|| Err(format!("shard {id} returned no partial")))
 }
 
+/// What the parts of `s`'s statement on the other shards are opened with: its
+/// zone, and whether it runs for a MySQL or SQL Server client. A part read by
+/// other rules would answer for other rows. A shard of an older release passes
+/// over the second.
+fn reads_as(s: &VSession) -> Vec<(String, String)> {
+    let Some(session) = crate::core::cancel::session_by_pid(s.bridge.pid) else {
+        return Vec::new();
+    };
+    let (zone, front_end) = *session.read_by.lock().unwrap_or_else(|e| e.into_inner());
+    let mut params = vec![("timezone".to_string(), zone.name())];
+    if front_end {
+        params.push((crate::core::statement_clock::FRONT_END_PARAMETER.to_string(), "on".to_string()));
+    }
+    params
+}
+
 /// Every other shard's part of `bytes` under `merge`, asked for at once
 /// (one round trip of latency, not one per shard), in map order.
-async fn peer_parts(database: &str, role: &str, bytes: &[u8], merge: Merge, at: u64) -> Vec<(u32, Result<PartReply, String>)> {
+///
+/// `params`: [`reads_as`]'s, of the session whose statement it is.
+async fn peer_parts(database: &str, role: &str, params: &[(String, String)], bytes: &[u8], merge: Merge, at: u64) -> Vec<(u32, Result<PartReply, String>)> {
     let Some(served) = served() else {
         return Vec::new();
     };
     let ids: Vec<u32> = served.map.shards().iter().map(|i| i.id).filter(|&id| id != served.shard_id).collect();
-    let asks = ids.iter().map(|&id| peer_part(id, database, role, bytes, merge.clone(), at));
+    let asks = ids.iter().map(|&id| peer_part(id, database, role, params, bytes, merge.clone(), at));
     ids.iter().copied().zip(futures::future::join_all(asks).await).collect()
 }
 
@@ -2017,14 +2038,14 @@ async fn peer_parts(database: &str, role: &str, bytes: &[u8], merge: Merge, at: 
 /// its Hello (or the connection), and opening the session says so before
 /// anything ran there, so the link is made afresh and the open tried once
 /// more.
-async fn peer_part(id: u32, database: &str, role: &str, bytes: &[u8], merge: Merge, at: u64) -> Result<PartReply, String> {
+async fn peer_part(id: u32, database: &str, role: &str, params: &[(String, String)], bytes: &[u8], merge: Merge, at: u64) -> Result<PartReply, String> {
     let session = NEXT_PEER_SESSION.fetch_add(1, Ordering::Relaxed);
     let e = |x: rastcp::error::RastcpError| x.to_string();
     let open = Request::OpenSession {
         session,
         database: database.to_string(),
         role: role.to_string(),
-        params: Vec::new(),
+        params: params.to_vec(),
         gateway: "coordinator".to_string(),
         pinned: false,
     };
@@ -2073,7 +2094,8 @@ async fn coordinate(session: u64, s: &mut VSession, bytes: &[u8]) -> Response {
     }
     let mut partials = Vec::new();
     let at = part_epoch(s);
-    for (id, part) in peer_parts(&s.database, &s.role, bytes, Merge::Coordinator, at).await {
+    let params = reads_as(s);
+    for (id, part) in peer_parts(&s.database, &s.role, &params, bytes, Merge::Coordinator, at).await {
         match partial_of(id, part) {
             Ok(p) => partials.push(p),
             Err(Ok(body)) => {

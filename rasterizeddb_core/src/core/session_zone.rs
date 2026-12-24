@@ -241,25 +241,61 @@ pub fn in_zone<R>(zone: SessionZone, f: impl FnOnce() -> R) -> R {
 }
 
 const MARK: &str = " /*rdb:zone=";
+const FRONT_END_MARK: &str = " /*rdb:front_end=on*/";
+const NO_FRONT_END_MARK: &str = " /*rdb:front_end=off*/";
 
-/// A statement's text as a peer is sent it: with the zone it ran in after
-/// it, when that is not UTC. The peer runs the text again, and a timestamp
-/// without an offset would be another instant there. A comment, which a peer
-/// of an older release passes over.
+/// A statement's text as a peer is sent it: with what it was read by after
+/// it, a MySQL or SQL Server client's session first
+/// (`statement_clock::front_end`), then the zone it ran in, each when it is
+/// not the usual. The peer runs the text again: a timestamp without an offset
+/// would be another instant there, and what those servers take would be
+/// refused. Comments, which a peer of an older release passes over.
+///
+/// A client's own text may end like a mark. Both are written then, whatever
+/// they say, and the peer takes those off and no more.
 pub fn marked(sql: &str) -> std::borrow::Cow<'_, str> {
-    let zone = current();
-    if zone.is_utc() {
+    let (zone, front_end) = (current(), crate::core::statement_clock::front_end());
+    let text = sql.trim_end_matches(|c: char| c == ';' || c.is_whitespace());
+    let alike = text.ends_with("*/") && text.contains("/*rdb:");
+    if zone.is_utc() && !front_end && !alike {
         return std::borrow::Cow::Borrowed(sql);
     }
-    std::borrow::Cow::Owned(format!("{}{MARK}{}*/", sql.trim_end().trim_end_matches(';'), zone.name()))
+    let mut out = String::with_capacity(text.len() + 64);
+    out.push_str(text);
+    if front_end {
+        out.push_str(FRONT_END_MARK);
+    } else if alike {
+        out.push_str(NO_FRONT_END_MARK);
+    }
+    if !zone.is_utc() || alike {
+        out.push_str(MARK);
+        out.push_str(&zone.name());
+        out.push_str("*/");
+    }
+    std::borrow::Cow::Owned(out)
 }
 
-/// What [`marked`] made, taken apart: the statement and its zone.
-pub fn unmarked(text: &str) -> (&str, SessionZone) {
-    text.strip_suffix("*/")
+/// What [`marked`] made, taken apart: the statement, its zone, and whether
+/// a MySQL or SQL Server client's session ran it.
+pub fn unmarked(text: &str) -> (&str, SessionZone, bool) {
+    let (text, zone) = text
+        .strip_suffix("*/")
         .and_then(|t| t.rsplit_once(MARK))
         .and_then(|(sql, name)| Some((sql, parse(name).ok()?.0)))
-        .unwrap_or((text, SessionZone::Utc))
+        .unwrap_or((text, SessionZone::Utc));
+    match text.strip_suffix(FRONT_END_MARK) {
+        Some(sql) => (sql, zone, true),
+        None => (text.strip_suffix(NO_FRONT_END_MARK).unwrap_or(text), zone, false),
+    }
+}
+
+/// [`unmarked`], with the clock to read and run the statement under; `None`
+/// for one of a PostgreSQL client in UTC, which needs none.
+pub(crate) fn to_run_again(text: &str) -> (&str, Option<crate::core::statement_clock::StatementClock>) {
+    use crate::core::statement_clock::StatementClock;
+    let (sql, zone, front_end) = unmarked(text);
+    let clock = (front_end || !zone.is_utc()).then(|| StatementClock { zone, front_end, ..StatementClock::starting(None) });
+    (sql, clock)
 }
 
 /// Whether the microseconds are PostgreSQL's `infinity` or `-infinity`, the
@@ -498,7 +534,7 @@ mod tests {
     async fn a_replicated_statement_carries_its_zone() {
         let sql = "INSERT INTO t VALUES ('2026-07-01 10:00')";
         assert_eq!(marked(sql), sql);
-        assert_eq!(unmarked(sql), (sql, SessionZone::Utc));
+        assert_eq!(unmarked(sql), (sql, SessionZone::Utc, false));
         for name in ["Europe/Sofia", "5.5", "-3"] {
             let zone = parse(name).unwrap().0;
             let sent = connection(async {
@@ -507,10 +543,57 @@ mod tests {
             })
             .await;
             assert!(sent.starts_with("INSERT"), "{sent}");
-            assert_eq!(unmarked(&sent), (sql, zone), "{sent}");
+            assert_eq!(unmarked(&sent), (sql, zone, false), "{sent}");
         }
         let commented = "SELECT 1 /* a note */";
-        assert_eq!(unmarked(commented), (commented, SessionZone::Utc));
+        assert_eq!(unmarked(commented), (commented, SessionZone::Utc, false));
+    }
+
+    #[tokio::test]
+    async fn a_replicated_statement_carries_its_front_end() {
+        use crate::core::statement_clock::{for_no_client, session};
+        let sql = "UPDATE t SET note = coalesce(d, '')";
+        let sofia = parse("Europe/Sofia").unwrap().0;
+        for zone in [SessionZone::Utc, sofia] {
+            session(true, connection(async {
+                set_session(zone);
+                let sent = marked(&format!("{sql} ;\n")).into_owned();
+                assert_eq!(unmarked(&sent), (sql, zone, true), "{sent}");
+                let (text, clock) = to_run_again(&sent);
+                let clock = clock.unwrap();
+                assert_eq!((text, clock.zone, clock.front_end), (sql, zone, true));
+                // A peer that knows the zone alone finds it.
+                assert_eq!(sent.ends_with("/*rdb:zone=Europe/Sofia*/"), !zone.is_utc(), "{sent}");
+                assert_eq!(for_no_client(|| marked("CREATE DATABASE d").into_owned()), "CREATE DATABASE d");
+            }))
+            .await;
+        }
+        assert!(to_run_again(sql).1.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_clients_own_comment_is_no_mark() {
+        use crate::core::statement_clock::session;
+        let sofia = parse("Europe/Sofia").unwrap().0;
+        for tail in [
+            " /*rdb:front_end=on*/",
+            " /*rdb:front_end=off*/",
+            " /*rdb:zone=Asia/Tokyo*/",
+            " /*rdb:front_end=on*/ /*rdb:zone=Asia/Tokyo*/",
+            " /*rdb:zone=Asia/Tokyo*/ /*rdb:front_end=on*/",
+        ] {
+            let sql = format!("UPDATE t SET a = 1{tail}");
+            for (front_end, zone) in [(false, SessionZone::Utc), (true, SessionZone::Utc), (false, sofia), (true, sofia)] {
+                session(front_end, connection(async {
+                    set_session(zone);
+                    for end in ["", ";", " ; "] {
+                        let sent = marked(&format!("{sql}{end}")).into_owned();
+                        assert_eq!(unmarked(&sent), (sql.as_str(), zone, front_end), "{sent}");
+                    }
+                }))
+                .await;
+            }
+        }
     }
 
     #[test]
