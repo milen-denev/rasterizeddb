@@ -14047,16 +14047,18 @@ where
     }
     let stmt = with_oids.as_deref().unwrap_or(stmt);
     // `"A"` is not the column `a` (`rql::exact_names`).
-    let misspelled = {
+    let (misspelled, spared) = {
         let temporary = |name: &str| match resolved {
             true => None,
             false => state.temp_tables.iter().find(|t| t.name == name).map(|t| t.real.clone()),
         };
-        crate::core::rql::exact_names::refused(database, stmt, &temporary, &|_| None)
+        let refused = crate::core::rql::exact_names::refused(database, stmt, &temporary, &|_| None);
+        (refused, crate::core::rql::exact_names::spared(database, stmt, &temporary))
     };
     if let Some(message) = misspelled {
         return fail_statement(state, stream, "42703", &message).await;
     }
+    let stmt = spared.as_deref().unwrap_or(stmt);
     // The text-only rewrites, shared with the native protocol
     // (`rewrite_statement_text`).
     let search_width = show_parameter(state, "hnsw.ef_search")
