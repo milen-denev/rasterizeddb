@@ -5578,7 +5578,7 @@ impl Session {
             x.permissions = acl
                 .iter()
                 .filter(|r| database.has_table(&r.relation) || database.views.contains(&r.relation))
-                .filter(|r| r.privilege != "OWNER")
+                .filter(|r| r.privilege != "OWNER" && privileges::gives_up(r).is_none())
                 .filter(|r| superuser || r.grantee == "public" || mine(&r.grantee) || x.defines(&r.relation))
                 .map(|r| catalog::Permission {
                     relation: r.relation.clone(),

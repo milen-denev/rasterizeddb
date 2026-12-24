@@ -712,7 +712,10 @@ async fn build(database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxI
             && a.privilege != crate::core::rql::policies::RLS_FORCE
             && a.relation != crate::auth::ROLE_ATTR_RELATION
         {
-            not_dumped.push(format!("GRANT {} ON {} TO {}", a.privilege, a.relation, a.grantee));
+            not_dumped.push(match crate::core::rql::privileges::gives_up(&a) {
+                Some(privilege) => format!("REVOKE {privilege} ON {} FROM its owner", a.relation),
+                None => format!("GRANT {} ON {} TO {}", a.privilege, a.relation, a.grantee),
+            });
         }
     }
     let engine_collations = engine_collations(database, &model);
