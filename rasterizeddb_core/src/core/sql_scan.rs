@@ -4670,7 +4670,7 @@ fn overlaps_at(sql: &str, at: usize, most: usize) -> Option<(usize, usize, Strin
 /// Where the operand starting at `from` ends: a constant, a typed literal
 /// (`DATE '…'`), a column, a call or a group, with its casts and
 /// subscripts. `None` when none starts there.
-fn operand_end(sql: &str, from: usize) -> Option<usize> {
+pub(crate) fn operand_end(sql: &str, from: usize) -> Option<usize> {
     let bytes = sql.as_bytes();
     let skip_ws = |mut i: usize| {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {

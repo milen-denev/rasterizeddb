@@ -8246,6 +8246,7 @@ async fn describe_query_text(
     #[cfg(feature = "search")]
     let flat = crate::core::search::sql::rewrite_query(database, &flat).unwrap_or(flat);
     let flat = byte_collations::written_out(database, &flat).unwrap_or(flat);
+    let flat = crate::core::rql::collated::given_in_the_list(&flat).unwrap_or(flat);
     let mut catalog = crate::core::sql_scan::catalog_syntax(&flat).into_owned();
     if let std::borrow::Cow::Owned(text) = crate::core::sql_scan::plain_branch_parentheses(&catalog) {
         catalog = text;
@@ -13680,6 +13681,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     // `a = 'q' COLLATE "C"` over a case-insensitive column
     // (`byte_collations`), before the pass below drops the collation.
     if let Some(text) = byte_collations::written_out(database, &stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `SELECT 'a' COLLATE rdb_ci = 'A'` (`rql::collated`).
+    if let Some(text) = crate::core::rql::collated::given_in_the_list(&stmt) {
         stmt = Cow::Owned(text);
     }
     // `pg_catalog.` qualifiers, `OPERATOR(pg_catalog.~)`, a byte-order
