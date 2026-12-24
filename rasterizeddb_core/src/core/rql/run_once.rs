@@ -299,7 +299,9 @@ fn rows_of_list(database: &Arc<Database>, sql: &str, at: usize, calls: &[std::op
     let from = own_words().find(|&i| is(i, &["FROM"]) && !is(i - 1, &["DISTINCT"]));
     let within = own_words().find(|&i| i > from.unwrap_or(verb) && is(i, &["WHERE"]));
     // A call in the condition is run for no row where the `FROM` has none.
-    let in_condition = within.is_some_and(|w| own > w);
+    // (One in the `RETURNING` stands after it, and is run for what it gives.)
+    let returned = own_words().any(|i| i < own && is(i, &["RETURNING"]));
+    let in_condition = !returned && within.is_some_and(|w| own > w);
     if everything && !in_condition {
         return None;
     }
