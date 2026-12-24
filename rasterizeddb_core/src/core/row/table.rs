@@ -736,7 +736,7 @@ pub async fn update_rows_routed(
         let condition = written_condition(where_clause, written);
         let taken = Box::pin(store::take_out(table, condition, Some((where_clause, &query_row_fetch)), &seen, written_by)).await?;
         let n = table
-            .update_rows_as_of(where_clause, query_row_fetch, updates, expressions, None, written_by, Some(seen), collect)
+            .update_rows_body(where_clause, query_row_fetch, updates, expressions, None, written_by, Some(seen), collect, None)
             .await?;
         if taken > 0 {
             store::reclaim_soon(table.clone());
@@ -8247,6 +8247,12 @@ impl<S: StorageIO> Table<S> {
     ) -> Result<u64> {
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Update)?;
+        // Those of a column-only table's rows that lie in its row groups
+        // would be passed over: `update_rows_routed` brings them here first.
+        #[cfg(feature = "columnar")]
+        if self.schema.special.is_column_only() {
+            return Err(column_only_refusal(&self.schema.name, "this UPDATE"));
+        }
         self.update_rows_body(where_clause, query_row_fetch, updates, expressions, limit, written_by, visibility, collect, None)
             .await
     }
@@ -8273,6 +8279,10 @@ impl<S: StorageIO> Table<S> {
     ) -> Result<u64> {
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Update)?;
+        #[cfg(feature = "columnar")]
+        if self.schema.special.is_column_only() {
+            return Err(column_only_refusal(&self.schema.name, "this UPDATE"));
+        }
         self.update_rows_body(
             where_clause,
             query_row_fetch,
