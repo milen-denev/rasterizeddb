@@ -892,6 +892,12 @@ async fn drop_table(database: &Arc<Database>, state: &mut SessionState, name: &s
     Ok(Ok("DROP TABLE".to_string()))
 }
 
+/// Whether an `ALTER COLUMN` with this detail gives a generated column
+/// another expression.
+fn computes_anew(detail: &str) -> bool {
+    crate::core::rql::executor::set_expression::clause(detail).is_some()
+}
+
 /// Whether an `ALTER COLUMN` with this detail gives the column another type.
 fn retypes(detail: &str) -> bool {
     let detail = detail.trim_start();
@@ -934,7 +940,7 @@ fn altered<'a>(database: &'a Arc<Database>, state: &'a mut SessionState, stmt: &
         }
         let of_columns = |a: &AlterAction| {
             matches!(a, AlterAction::RenameColumn { .. } | AlterAction::DropColumn { .. } | AlterAction::AddColumn { .. })
-                || matches!(a, AlterAction::AlterColumn { detail, .. } if retypes(detail))
+                || matches!(a, AlterAction::AlterColumn { detail, .. } if retypes(detail) || computes_anew(detail))
         };
         if !actions.iter().any(of_columns) {
             return Ok(None);
@@ -1007,6 +1013,7 @@ fn unfollowed(
         {
             Some("ALTER COLUMN TYPE of a column the same statement adds")
         }
+        AlterAction::AlterColumn { detail, .. } if computes_anew(detail) => Some("ALTER COLUMN SET EXPRESSION"),
         // (One that `json_shadow_tables` takes apart is refused by `align`.)
         AlterAction::AddColumn { json: false, db_type: DbType::JSONTEXT, .. } => Some("ADD COLUMN of a JSON column, but for a JSONB one,"),
         _ => None,

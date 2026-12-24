@@ -654,6 +654,7 @@ fn rows_given_a_value_by_a_schema_change_are_named_alike() {
     for (sql, gone) in [
         ("ALTER TABLE v ADD COLUMN c INT DEFAULT 5", "DELETE FROM v WHERE a <= 100"),
         ("ALTER TABLE v ADD COLUMN d INT GENERATED ALWAYS AS (a * 2) STORED", "DELETE FROM v WHERE d BETWEEN 300 AND 400"),
+        ("ALTER TABLE v ALTER COLUMN d SET EXPRESSION AS (a * 3)", "DELETE FROM v WHERE d BETWEEN 900 AND 1000"),
         ("ALTER TABLE v ALTER COLUMN b TYPE BIGINT USING b + 1", "UPDATE v SET c = 6 WHERE b = 1"),
         ("ALTER TABLE v ADD COLUMN e TEXT NOT NULL DEFAULT 'x'", "UPDATE v SET e = 'y' WHERE a % 100 = 0"),
     ] {

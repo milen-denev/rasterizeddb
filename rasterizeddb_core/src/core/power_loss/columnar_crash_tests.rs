@@ -106,6 +106,7 @@ const ALTER_STEPS: &[&str] = &[
     "ALTER TABLE os ADD COLUMN r FLOAT8 DEFAULT random()",
     "ALTER TABLE os ADD COLUMN g BIGINT GENERATED ALWAYS AS (id * 2) STORED",
     "INSERT INTO os (id, n, s) VALUES (103, 4, 'after the column')",
+    "ALTER TABLE os ALTER COLUMN g SET EXPRESSION AS (id * 3)",
     "M",
     "ALTER TABLE os ADD COLUMN y TEXT DEFAULT 'noted'",
     "VACUUM FULL os",

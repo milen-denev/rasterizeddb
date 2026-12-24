@@ -1,6 +1,6 @@
 //! `ALTER TABLE` of a column-only table that gives its rows a value they did
 //! not have: a column added with a `DEFAULT`, a generated column, a column of
-//! another type.
+//! another type, a generated column of another expression.
 //!
 //! One value for every row is noted once (`store::fills`) and no row is
 //! written. Values that differ from row to row are computed over the rows,
@@ -60,7 +60,7 @@ fn needs_rows(plan: &AlterTable) -> bool {
         AlterAction::AddColumn { nullable, default, generated, .. } => {
             !nullable || generated.is_some() || !says_null(default.as_deref())
         }
-        AlterAction::AlterColumn { detail, .. } => retypes(detail).is_some(),
+        AlterAction::AlterColumn { detail, .. } => retypes(detail).is_some() || set_expression::clause(detail).is_some(),
         _ => false,
     }
 }
@@ -258,6 +258,9 @@ pub(super) async fn begin(database: &Arc<Database>, plan: &AlterTable, table: &A
             }
             Ok(in_groups(table, tx).await? + waiting)
         }
+        AlterAction::AlterColumn { detail, .. } if set_expression::clause(detail).is_some() => {
+            Ok(in_groups(table, tx).await? + waiting)
+        }
         _ => Ok(waiting),
     }
 }
@@ -391,7 +394,7 @@ where
                 let mut reshape = reshape;
                 reshape(&mut definition, RewrittenVersions::default())?;
                 let defaults = defaults_for_rows(&definition.defaults, filled);
-                let added = AddedGenerated::of(&definition, &ordered);
+                let added = AddedGenerated::of(&definition, &ordered, &old.generated);
                 Ok((definition, Plan { reshape, old, ordered, carried_indexes, carried_path_indexes, defaults, added }))
             },
             |plan: &Plan<F>, created| {
@@ -425,6 +428,8 @@ where
     let table_name = table.schema.name.clone();
     let schema = table.schema.fields.clone();
     let computed = plan.added.compile(&schema)?;
+    // (The keys are looked at in the end: `keys_hold`.)
+    let mut judged = set_expression::Judged::of(&plan.added.changed, &table.schema, false);
     let seen = table.visibility_now_for(tx);
     // Each value by its column's name, as `read_rewrite_versions` gives it.
     let names: std::collections::HashMap<u32, String> = plan.ordered.iter().map(|f| (f.write_order as u32, f.name.clone())).collect();
@@ -454,6 +459,9 @@ where
                 n += 1;
                 let mut row = rewrite_payload(&table_name, &schema, &plan.defaults, &version.values, database.id)?;
                 plan.added.fill(&computed, &table_name, &schema, &mut row, NO_TX)?;
+                if let Some(judged) = &mut judged {
+                    judged.row(&row, NO_TX, database.id)?;
+                }
                 loading.push(&row).map_err(said)?;
                 if loading.full() {
                     let full = std::mem::replace(&mut loading, store::Loading::new(&*table));

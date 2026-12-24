@@ -392,6 +392,12 @@ async fn a_replicated_table_is_given_one_value_and_no_other() {
     }
     ok(&db, &mut s, "ALTER TABLE re ADD COLUMN z INT NOT NULL DEFAULT 5").await;
     assert_eq!(read(&db, &mut s, "SELECT * FROM re ORDER BY id").await, "1|10|a|5;2|20||5;3||c|5;4|40|d|5");
+    // The clock's is written into the statement before it runs or is sent
+    // (`replicated_values::fold_write`), and is the default of later rows.
+    ok(&db, &mut s, "ALTER TABLE re ADD COLUMN seen TIMESTAMPTZ NOT NULL DEFAULT now()").await;
+    assert_eq!(read(&db, &mut s, "SELECT count(*), count(DISTINCT seen) FROM re WHERE seen > now() - interval '1 hour'").await, "4|1");
+    ok(&db, &mut s, "INSERT INTO re (id) VALUES (5)").await;
+    assert_eq!(read(&db, &mut s, "SELECT count(DISTINCT seen) FROM re").await, "2");
 }
 
 /// The parent's ALTER is one of every partition, whatever its kind, or of
@@ -436,6 +442,11 @@ async fn a_parents_alter_reaches_every_partition_or_none() {
         let all = format!("SELECT count(*), sum(k), sum(v), sum(a), sum(g) FROM {t}");
         let want = "1802|3401|8003602800|9010|5203";
         assert_eq!(read(&db, &mut s, &all).await, want, "{t}");
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN g SET EXPRESSION AS (k * 2)")).await;
+        assert_eq!(read(&db, &mut s, &all).await, "1802|3401|8003602800|9010|6802", "{t}");
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert_eq!(read(&db, &mut s, &all).await, want, "{t}");
         // The last partition's one row does not convert.
         for (what, code) in [("ALTER COLUMN w TYPE INT USING w::int", "22P02"), ("ALTER COLUMN k TYPE BIGINT", "0A000"), ("ALTER COLUMN ts TYPE DATE", "0A000")] {
             assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} {what}")).await, code, "{t}: {what}");
@@ -458,16 +469,19 @@ async fn a_rollup_keeps_the_columns_it_reads() {
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
     for sql in [
-        "CREATE ANALYTICS TABLE ru (ts TIMESTAMPTZ NOT NULL, v INT, w INT) WITH (partition_interval = '1 month', column_only_after = '0')",
+        "CREATE ANALYTICS TABLE ru (ts TIMESTAMPTZ NOT NULL, v INT, w INT, g INT GENERATED ALWAYS AS (v * 0) STORED, h INT GENERATED ALWAYS AS (v * 0 + 1) STORED) WITH (partition_interval = '1 month', column_only_after = '0')",
         "INSERT INTO ru SELECT TIMESTAMPTZ '2026-01-01 00:00:00+00' + g * interval '1 hour', g, g FROM generate_series(1, 1000) g",
         "CREATE MATERIALIZED VIEW ru_d WITH (refresh = 'continuous') AS \
-         SELECT time_bucket('1 day', ts) AS d, sum(v) AS s, count(*) AS c FROM ru GROUP BY 1",
+         SELECT time_bucket('1 day', ts) AS d, sum(v) AS s, count(*) AS c, sum(g) AS g FROM ru GROUP BY 1",
     ] {
         ok(&db, &mut s, sql).await;
     }
     let sums = "SELECT sum(s), sum(c) FROM ru_d";
     assert_eq!(read(&db, &mut s, sums).await, "500500|1000");
     assert_eq!(code_of(&db, &mut s, "ALTER TABLE ru ALTER COLUMN v TYPE BIGINT").await, "0A000");
+    assert_eq!(code_of(&db, &mut s, "ALTER TABLE ru ALTER COLUMN g SET EXPRESSION AS (w)").await, "0A000");
+    ok(&db, &mut s, "ALTER TABLE ru ALTER COLUMN h SET EXPRESSION AS (v * 0 + 2)").await;
+    assert_eq!(read(&db, &mut s, "SELECT sum(g), sum(h) FROM ru").await, "0|2000");
     ok(&db, &mut s, "ALTER TABLE ru ALTER COLUMN w TYPE BIGINT USING w * 3").await;
     ok(&db, &mut s, "ALTER TABLE ru ADD COLUMN n INT DEFAULT 1").await;
     ok(&db, &mut s, "INSERT INTO ru VALUES ('2026-01-05 00:30:00+00', 7, 7)").await;

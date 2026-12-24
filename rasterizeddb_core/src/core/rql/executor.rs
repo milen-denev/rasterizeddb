@@ -17,6 +17,8 @@ fn owner() -> Option<crate::core::mvcc::owner::StatementOwner> {
 
 #[path = "fk_composite.rs"]
 mod fk_composite;
+#[path = "set_expression.rs"]
+pub(crate) mod set_expression;
 #[cfg(feature = "columnar")]
 #[path = "column_only_rewrite.rs"]
 mod column_only_rewrite;
@@ -8347,7 +8349,7 @@ where
                     let (mut definition, carried_indexes, carried_path_indexes) = rewrite_definition(&shell.schema, &ordered);
                     let versions = reshape(&mut definition, versions)?;
                     let defaults = defaults_for_rows(&definition.defaults, filled);
-                    let added = AddedGenerated::of(&definition, &ordered);
+                    let added = AddedGenerated::of(&definition, &ordered, &shell.schema.generated);
                     Ok((definition, Plan { versions, carried_indexes, carried_path_indexes, defaults, added }))
                 },
                 |plan, io_schema, fields| {
@@ -8359,11 +8361,15 @@ where
                         let table_name = table.name().to_string();
                         let schema = table.shell().schema.fields.clone();
                         let computed = plan.added.compile(&schema)?;
+                        let mut judged = set_expression::Judged::of(&plan.added.changed, &table.shell().schema, true);
                         let mut family_versions = 0u64;
                         for (n, version) in plan.versions.into_iter().enumerate() {
                             fill_goes_on(n)?;
                             let mut row = rewrite_payload(&table_name, &schema, &plan.defaults, &version.values, database_id)?;
                             plan.added.fill(&computed, &table_name, &schema, &mut row, version.xmax)?;
+                            if let Some(judged) = &mut judged {
+                                judged.row(&row, version.xmax, database_id)?;
+                            }
                             for id in [version.xmin, version.xmax] {
                                 if id != crate::core::mvcc::transaction::NO_TX
                                     && id != crate::core::mvcc::transaction::FROZEN_TX
@@ -8408,7 +8414,7 @@ where
                 let (mut definition, carried_indexes, carried_path_indexes) = rewrite_definition(&old.schema, &ordered);
                 let versions = reshape(&mut definition, versions)?;
                 let defaults = defaults_for_rows(&definition.defaults, filled);
-                let added = AddedGenerated::of(&definition, &ordered);
+                let added = AddedGenerated::of(&definition, &ordered, &old.schema.generated);
                 Ok((
                     definition,
                     Plan {
@@ -8433,11 +8439,15 @@ where
                     let table_name = table.schema.name.clone();
                     let schema = table.schema.fields.clone();
                     let computed = plan.added.compile(&schema)?;
+                    let mut judged = set_expression::Judged::of(&plan.added.changed, &table.schema, true);
                     let mut family_versions = 0u64;
                     for (n, version) in plan.versions.into_iter().enumerate() {
                         fill_goes_on(n)?;
                         let mut row = rewrite_payload(&table_name, &schema, &plan.defaults, &version.values, database_id)?;
                         plan.added.fill(&computed, &table_name, &schema, &mut row, version.xmax)?;
+                        if let Some(judged) = &mut judged {
+                            judged.row(&row, version.xmax, database_id)?;
+                        }
                         for id in [version.xmin, version.xmax] {
                             if id != crate::core::mvcc::transaction::NO_TX
                                 && id != crate::core::mvcc::transaction::FROZEN_TX
@@ -8498,8 +8508,8 @@ fn fill_goes_on(n: usize) -> Result<(), String> {
     if n % 256 == 0 { crate::core::cancel::go_on() } else { Ok(()) }
 }
 
-/// The generated columns a rewrite adds, computed as each row is written
-/// under the new layout.
+/// The generated columns a rewrite adds, or gives another expression,
+/// computed as each row is written under the new layout.
 ///
 /// They were computed afterwards, by an `UPDATE` of the finished table: a row
 /// whose expression failed then failed the statement, and the column stayed,
@@ -8508,6 +8518,8 @@ fn fill_goes_on(n: usize) -> Result<(), String> {
 struct AddedGenerated {
     columns: Vec<crate::core::rql::generated::GeneratedColumn>,
     modifiers: Vec<crate::core::rql::type_modifier::TypeModifier>,
+    /// Those of them that were there, with another expression.
+    changed: Vec<String>,
 }
 
 impl AddedGenerated {
@@ -8518,17 +8530,28 @@ impl AddedGenerated {
         crate::core::rql::collation::companion_of(column).is_none() && crate::core::search::companion_of(column).is_none()
     }
 
-    /// Those of `definition` that the table of columns `old` does not have.
-    fn of(definition: &crate::core::rql::lexer_ct::CreateTable, old: &[crate::core::row::schema::SchemaField]) -> Self {
+    /// Those of `definition` that the table of columns `old` does not have,
+    /// or computes from another expression, among `before`.
+    fn of(
+        definition: &crate::core::rql::lexer_ct::CreateTable,
+        old: &[crate::core::row::schema::SchemaField],
+        before: &[crate::core::rql::generated::GeneratedColumn],
+    ) -> Self {
+        let changed: Vec<String> = definition
+            .generated
+            .iter()
+            .filter(|g| !g.is_deleted && before.iter().any(|b| b.column.eq_ignore_ascii_case(&g.column) && b != *g))
+            .map(|g| g.column.clone())
+            .collect();
         let columns: Vec<_> = definition
             .generated
             .iter()
             .filter(|g| !g.is_deleted && Self::computes(&g.column))
-            .filter(|g| !old.iter().any(|f| f.name.eq_ignore_ascii_case(&g.column)))
+            .filter(|g| changed.contains(&g.column) || !old.iter().any(|f| f.name.eq_ignore_ascii_case(&g.column)))
             .cloned()
             .collect();
         let modifiers = if columns.is_empty() { Vec::new() } else { definition.type_modifiers.clone() };
-        AddedGenerated { columns, modifiers }
+        AddedGenerated { columns, modifiers, changed }
     }
 
     /// Each with the field it fills, as an `UPDATE` compiles it
@@ -26043,7 +26066,7 @@ fn unique_keys_hold(
 /// The 23505 of a rewrite after which two rows have one key of `columns`.
 fn held_twice(table: &str, columns: &[String]) -> String {
     format!(
-        "could not create unique index on \"{table}\" ({}): duplicate key value, two rows hold one key under the new type",
+        "could not create unique index on \"{table}\" ({}): duplicate key value, two rows hold one key in the rows written again",
         columns.join(", ")
     )
 }
@@ -27593,6 +27616,14 @@ async fn execute_alter_table_action(
                     .any(|c| c.eq_ignore_ascii_case(&name))
                 {
                     return ddl_error(&format!("generation expression of \"{}\" cannot reference itself", name));
+                }
+                // As `CREATE TABLE` refuses them. (What the server keeps
+                // beside a column may read a generated one.)
+                if !companion
+                    && !nullable::is_hidden(&name)
+                    && let Err(e) = set_expression::refused(written_generated.as_deref().unwrap_or(expression), &schema)
+                {
+                    return ddl_error(&e);
                 }
                 if let Err(reason) = crate::core::rql::generated::parse_expression(expression, &fields) {
                     return ddl_error(&format!(
@@ -29150,11 +29181,15 @@ async fn execute_alter_table_action(
                 };
             }
             // (Ignored as well, the rows kept the values of the old one.)
-            if upper.starts_with("SET EXPRESSION") {
-                return ddl_error(&format!(
-                    "0A000: ALTER COLUMN {} SET EXPRESSION is not supported: drop the column and add it again with the new expression",
-                    field.name
-                ));
+            if let Some(expression) = set_expression::clause(&detail) {
+                let done = match expression {
+                    Ok(text) => Box::pin(set_expression::run(database, &plan.table_name, &schema, &field, text, tx)).await,
+                    Err(e) => Err(e),
+                };
+                return match done {
+                    Ok(()) => ddl_ok(0),
+                    Err(e) => ddl_error(&e),
+                };
             }
             // The other identity forms are not built: refused, where they
             // were ignored as above.

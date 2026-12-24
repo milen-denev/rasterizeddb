@@ -204,7 +204,8 @@ A column-only table takes these `ALTER TABLE` clauses without rewriting its rows
 These compute a value for every row and write all row groups again, in one transaction:
 
 - `ALTER COLUMN … TYPE`, with `USING` or without.
-- `ADD COLUMN … GENERATED ALWAYS AS (…) STORED`.
+- `ADD COLUMN … GENERATED ALWAYS AS (…) STORED`, and `ALTER COLUMN … SET EXPRESSION AS (…)` of a generated
+  column. The `CHECK` constraints that read the column are asked of the new values (`23514`).
 - `ADD COLUMN` with a `DEFAULT` that gives each row another value (`nextval`, `random`,
   `gen_random_uuid`), or with a value of more than about 500 bytes.
 
@@ -212,15 +213,16 @@ The memory such a statement needs is that of a row group or two, whatever the si
 holds the old groups and the new ones until the transaction has ended and no older snapshot needs the old
 ones: have as much free space as the table takes. A rollback or a crash leaves the table as it was. Under
 statement replication a `DEFAULT` or `USING` that gives each row another value is refused (`0A000`), because
-every node would compute its own. There, a transaction that has already changed the table's rows cannot run such
+every node would compute its own. `DEFAULT now()` is one instant, the same on every node. There, a transaction that has already changed the table's rows cannot run such
 a statement, an `ADD COLUMN` with a `DEFAULT` or `SET ACCESS METHOD` on it either (`0A000`): use a transaction of
 its own.
 
-A primary key or a unique constraint is checked over the whole table once the rows are written again. A type or
-a `USING` that gives two rows one key fails with `23505` and changes nothing. The check reads the key's columns
+A primary key or a unique constraint is checked over the whole table once the rows are written again. A type, a
+`USING` or an expression that gives two rows one key fails with `23505` and changes nothing. The check reads the key's columns
 once more and keeps up to 256 MB of them in memory.
 
-An index that is not unique is refused with `0A000`, and so is `ALTER COLUMN … SET EXPRESSION`. An
+An index that is not unique is refused with `0A000`, and so is `SET EXPRESSION` of a column that a foreign key, an
+index over an expression or a case-insensitive collation uses, or of a settling table's column. An
 `ALTER TABLE` that fails changes nothing, also when it has several actions.
 
 A table that was given a column with a `DEFAULT` cannot be read by 1.2.9: that version refuses the one table,

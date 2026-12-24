@@ -1,0 +1,285 @@
+//! `ALTER TABLE … ALTER COLUMN g SET EXPRESSION AS (…)`: a generated column
+//! computed from another expression, in the rows there are too.
+//!
+//! The rows are written again, as another type writes them
+//! ([`rewrite_rows`]), and the column's value is computed as each is written.
+//! What was said of the old values is asked of the new ones before the old
+//! table is given up: `NOT NULL`, the `CHECK`s that read the column and the
+//! unique keys over it.
+
+use super::*;
+use crate::core::mvcc::transaction::NO_TX;
+use crate::core::row::row::{ColumnWritePayload, RowWrite};
+use crate::core::row::schema::{SchemaField, TableSchema};
+use crate::core::rql::generated::{self, GeneratedColumn};
+use crate::core::rql::nullable;
+
+/// The expression of a `SET EXPRESSION AS (…)`, the text behind the column's
+/// name; `None` for another clause.
+pub(crate) fn clause(detail: &str) -> Option<Result<&str, String>> {
+    let after = |text: &'_ str, word: &str| {
+        let text = text.trim_start();
+        crate::core::sql_scan::starts_with_keyword(text, word).then(|| text.len() - word.len())
+    };
+    let rest = &detail[detail.len() - after(detail, "SET")?..];
+    let rest = &rest[rest.len() - after(rest, "EXPRESSION")?..];
+    let wanted = || "42601: syntax error: SET EXPRESSION is written SET EXPRESSION AS (expression)".to_string();
+    let Some(left) = after(rest, "AS") else { return Some(Err(wanted())) };
+    let text = rest[rest.len() - left..].trim();
+    let whole = text.starts_with('(') && crate::core::sql_scan::matching_paren_at(text.as_bytes(), 0) == Some(text.len() - 1);
+    if !whole || text[1..text.len() - 1].trim().is_empty() {
+        return Some(Err(wanted()));
+    }
+    Some(Ok(text[1..text.len() - 1].trim()))
+}
+
+/// Gives the generated column `field` of `table` the expression `text`.
+pub(super) async fn run(
+    database: &Arc<Database>,
+    table: &str,
+    schema: &TableSchema,
+    field: &SchemaField,
+    text: &str,
+    tx: TxId,
+) -> Result<(), String> {
+    let column = field.name.as_str();
+    let Some(before) = schema.generated.iter().find(|g| !g.is_deleted && g.column.eq_ignore_ascii_case(column)) else {
+        return Err(format!("55000: column \"{column}\" of relation \"{table}\" is not a generated column"));
+    };
+    if let Some(what) = held_by(database, table, schema, column) {
+        return Err(format!(
+            "0A000: ALTER COLUMN {column} SET EXPRESSION is not supported on \"{table}\" while {what}"
+        ));
+    }
+    // A member of an older release passes over the clause, and would keep the
+    // values of the old expression.
+    #[cfg(feature = "sharding_raft")]
+    crate::core::shard::members::may_set_expression(table)?;
+
+    refused(text, schema)?;
+    let mut entry = GeneratedColumn { column: before.column.clone(), expression: text.to_string(), written: None, is_deleted: false };
+
+    if let Some((from, to)) = mistyped(database, table, column, text) {
+        return Err(format!("42804: column \"{column}\" is of type {to} but default expression is of type {from}"));
+    }
+
+    // Kept as `ADD COLUMN … GENERATED` keeps it.
+    entry.expression =
+        freeze_words_over(entry.expression, Some(&field.literal_type()), &schema.fields, generated::MAX_EXPRESSION_LEN);
+    Box::pin(crate::core::rql::stored_calls::declare(database, &mut entry.expression, &mut entry.written, tx)).await?;
+    if crate::core::rql::stored_calls::stored_len(&entry.expression, entry.written.as_deref()) > generated::MAX_EXPRESSION_LEN {
+        return Err(format!("a generation expression may be at most {} characters", generated::MAX_EXPRESSION_LEN));
+    }
+    generated::parse_expression(&entry.expression, &schema.fields)
+        .map_err(|e| format!("the generation expression of \"{column}\" cannot be compiled: {e}"))?;
+    if *before == entry {
+        return Ok(());
+    }
+    Box::pin(rewrite_rows(database, table, tx, move |definition, versions| {
+        if let Some(g) = definition.generated.iter_mut().find(|g| !g.is_deleted && g.column.eq_ignore_ascii_case(&entry.column)) {
+            *g = entry.clone();
+        }
+        Ok(versions)
+    }))
+    .await
+}
+
+/// PostgreSQL's refusals of the generation expression `text`, as the client
+/// wrote it, for a column of `schema`.
+pub(super) fn refused(text: &str, schema: &TableSchema) -> Result<(), String> {
+    if let Some((name, _)) = generated::words_of(text).iter().find(|(word, called)| {
+        !called
+            && schema
+                .generated
+                .iter()
+                .any(|g| !g.is_deleted && !nullable::is_hidden(&g.column) && g.column.eq_ignore_ascii_case(word))
+    }) {
+        return Err(format!("42P17: cannot use generated column \"{name}\" in column generation expression"));
+    }
+    let names: Vec<&str> = schema.fields.iter().filter(|f| !f.is_deleted).map(|f| f.name.as_str()).collect();
+    let entry = GeneratedColumn { column: String::new(), expression: text.to_string(), written: None, is_deleted: false };
+    generated::validate(std::slice::from_ref(&entry), &names)
+}
+
+/// What `column`'s values are used for that would not follow them.
+fn held_by(database: &Database, table: &str, schema: &TableSchema, column: &str) -> Option<String> {
+    let names: Vec<String> = schema.fields.iter().filter(|f| !f.is_deleted).map(|f| f.name.clone()).collect();
+    let reads = |text: &str| crate::core::rql::check::columns_read(text, &names).iter().any(|c| c.eq_ignore_ascii_case(column));
+    // The key a collation, a search or an index over an expression keeps in a
+    // column beside it.
+    if nullable::is_hidden(column)
+        || schema.generated.iter().any(|g| !g.is_deleted && !g.column.eq_ignore_ascii_case(column) && g.either(reads))
+    {
+        return Some("another column, or an index over an expression, is computed from it".to_string());
+    }
+    let own = schema.foreign_keys.iter().find(|fk| !fk.is_deleted && fk.has_column(column));
+    if let Some(fk) = own {
+        return Some(format!("foreign key \"{}\" is on it", fk.name));
+    }
+    let name = database.resolve_key(table);
+    if let Some((child, fk)) = database
+        .referencing_keys(name.as_deref().unwrap_or(table))
+        .into_iter()
+        .find(|(_, fk)| !fk.is_deleted && fk.has_parent_column(column))
+    {
+        return Some(format!("foreign key \"{}\" of \"{child}\" references it", fk.name));
+    }
+    if schema.json_columns.iter().any(|c| !c.is_deleted && c.column.eq_ignore_ascii_case(column)) {
+        return Some("its documents are kept in a table of their own".to_string());
+    }
+    let places = database.partitioned_table(table).is_some_and(|t| {
+        t.key_columns().map_or(true, |keys| keys.iter().any(|k| k.eq_ignore_ascii_case(column)))
+    });
+    places.then(|| "it is a partition key column".to_string())
+}
+
+/// The types of `text` and of `column`, where the first is certain and no
+/// value of it can be assigned.
+fn mistyped(database: &Database, table: &str, column: &str, text: &str) -> Option<(String, String)> {
+    use crate::core::rql::{assignment, catalog_model};
+    let to = catalog_model::column_types(database, table)?.into_iter().find(|(n, _)| n.eq_ignore_ascii_case(column))?.1;
+    let from = assignment::known_type(database, Some(&crate::core::rql::views::quote_ident(table)), text)?;
+    if assignment::takes(from, to) {
+        return None;
+    }
+    let from = if from == assignment::STRINGS_JOINED { 25 } else { from };
+    let named = |oid| catalog_model::format_type(oid, None).unwrap_or_else(|| "unknown".into());
+    Some((named(from), named(to)))
+}
+
+/// Asks of each row written again what the changed columns are held to.
+pub(super) struct Judged {
+    /// The table with the checks that read one of them alone.
+    schema: TableSchema,
+    keys: Vec<Key>,
+}
+
+struct Key {
+    /// Its place among `schema.unique_keys`; `None` for a `UNIQUE` column.
+    at: Option<usize>,
+    fields: Vec<SchemaField>,
+    nulls_equal: bool,
+    seen: std::collections::HashSet<Vec<u8>>,
+}
+
+impl Judged {
+    /// `None` when nothing is asked of `changed`. `keys`: whether the keys
+    /// are looked at here (a column-only table's are, once all rows are
+    /// written).
+    pub(super) fn of(changed: &[String], schema: &TableSchema, keys: bool) -> Option<Self> {
+        if changed.is_empty() {
+            return None;
+        }
+        let is_changed = |name: &str| changed.iter().any(|c| c.eq_ignore_ascii_case(name));
+        let names: Vec<String> = schema.fields.iter().filter(|f| !f.is_deleted).map(|f| f.name.clone()).collect();
+        let reads = |text: &str| crate::core::rql::check::columns_read(text, &names).iter().any(|c| is_changed(c));
+        let mut schema = schema.clone();
+        // (One added `NOT VALID` is not asked of the rows there are.)
+        schema.checks.retain(|c| {
+            !c.is_deleted && !c.not_valid && (reads(&c.expression) || c.written.as_deref().is_some_and(&reads))
+        });
+        let mut over = Vec::new();
+        if keys {
+            let field = |name: &str| schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name)).cloned();
+            for f in schema.fields.iter().filter(|f| !f.is_deleted && f.is_unique && is_changed(&f.name)) {
+                over.push(Key { at: None, fields: vec![f.clone()], nulls_equal: false, seen: Default::default() });
+            }
+            for (at, k) in schema.unique_keys.iter().enumerate().filter(|(_, k)| !k.is_deleted) {
+                // A partial index over other columns may take in other rows.
+                if !k.columns.iter().any(|c| is_changed(c)) && !k.predicate.as_deref().is_some_and(&reads) {
+                    continue;
+                }
+                let fields: Option<Vec<SchemaField>> = k.columns.iter().map(|c| field(c)).collect();
+                if let Some(fields) = fields {
+                    over.push(Key { at: Some(at), fields, nulls_equal: k.nulls_equal, seen: Default::default() });
+                }
+            }
+        }
+        (!schema.checks.is_empty() || !over.is_empty()).then_some(Judged { schema, keys: over })
+    }
+
+    /// Refuses `row`, a version whose deleter is `xmax`, when it breaks a
+    /// check, or has a key a row before it has. A deleted one is not asked.
+    pub(super) fn row(&mut self, row: &RowWrite, xmax: TxId, database: u64) -> Result<(), String> {
+        if xmax != NO_TX {
+            return Ok(());
+        }
+        let table = self.schema.name.as_str();
+        check_constraints_hold(table, &self.schema, &row.columns_writing_data, database).map_err(|e| {
+            let broken = self.schema.checks.iter().find(|c| e.contains(&format!("violates check constraint \"{}\"", c.name)));
+            match broken {
+                Some(c) => format!("check constraint \"{}\" of relation \"{table}\" is violated by some row", c.name),
+                None => e,
+            }
+        })?;
+        for key in &mut self.keys {
+            if let Some(at) = key.at
+                && self.schema.unique_keys[at].predicate.is_some()
+                && !self.schema.unique_keys[at].covers(&as_read(row), &self.schema.fields)?
+            {
+                continue;
+            }
+            let Some(value) = key_of(&key.fields, key.nulls_equal, &self.schema.fields, &row.columns_writing_data) else { continue };
+            if !key.seen.insert(value) {
+                let columns: Vec<String> = key.fields.iter().map(|f| f.name.clone()).collect();
+                return Err(held_twice(table, &columns));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `row` as a later reader has it.
+fn as_read(row: &RowWrite) -> crate::core::row::row::Row {
+    let mut read = crate::core::row::row::Row::default();
+    for payload in &row.columns_writing_data {
+        read.columns.push(crate::core::row::row::Column {
+            schema_id: crate::core::row::row::schema_id_of(payload.write_order as u64),
+            data: payload.data.clone(),
+            column_type: payload.column_type.clone(),
+        });
+    }
+    read
+}
+
+/// The key a row has over `fields`, equal for two rows exactly when the keys
+/// are; `None` with a NULL among them, but for a key whose NULLs are equal.
+fn key_of(fields: &[SchemaField], nulls_equal: bool, all: &[SchemaField], row: &[ColumnWritePayload]) -> Option<Vec<u8>> {
+    let cell = |f: &SchemaField| row.iter().find(|c| c.write_order as u64 == f.write_order).map(|c| c.data.into_slice());
+    let mut out = Vec::new();
+    for field in fields {
+        let null = nullable::flag_field(&field.name, all).and_then(cell).is_some_and(nullable::flag_is_set);
+        if null && !nulls_equal {
+            return None;
+        }
+        out.push(u8::from(null));
+        if null {
+            continue;
+        }
+        let value = cell(field)?;
+        let start = out.len();
+        if crate::core::index::key::encode_canonical(&field.db_type, value, &mut out).is_none() {
+            out.truncate(start);
+            out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            out.extend_from_slice(value);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clause;
+
+    #[test]
+    fn the_expression_is_read_whole() {
+        assert_eq!(clause("SET EXPRESSION AS (v + 1)"), Some(Ok("v + 1")));
+        assert_eq!(clause("set expression as(f(v) || ')')"), Some(Ok("f(v) || ')'")));
+        for other in ["SET NOT NULL", "TYPE INT", "DROP EXPRESSION", "SET EXPRESSIONS AS (v)"] {
+            assert_eq!(clause(other), None, "{other}");
+        }
+        for broken in ["SET EXPRESSION (v)", "SET EXPRESSION AS v", "SET EXPRESSION AS (v) + 1", "SET EXPRESSION AS ()", "SET EXPRESSION"] {
+            assert!(clause(broken).unwrap().unwrap_err().starts_with("42601"), "{broken}");
+        }
+    }
+}

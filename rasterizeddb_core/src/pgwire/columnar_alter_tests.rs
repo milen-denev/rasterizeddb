@@ -466,8 +466,9 @@ async fn a_column_only_table_takes_what_leaves_its_rows_as_they_are() {
         let rows = "1|10|1;2|20|0;3||1;4|40|1;5|5|0;6||0;7|70|5000;8|100|0";
         let all = format!("SELECT id, v, coalesce(length(w), 0) FROM {t} ORDER BY id");
         assert_eq!(read(&db, &mut s, &all).await, rows, "{t}");
+        assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN v SET EXPRESSION AS (id + 1)")).await, "55000", "{t}");
+        assert_eq!(read(&db, &mut s, &all).await, rows, "{t}");
         for what in [
-            "ALTER COLUMN v SET EXPRESSION AS (id + 1)",
             "REPLICA IDENTITY FULL",
             "ADD UNIQUE USING INDEX no_such",
             "DROP COLUMN w, ADD UNIQUE USING INDEX no_such",
@@ -499,8 +500,8 @@ async fn a_generated_column_is_made_a_plain_one() {
         ok(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN g DROP EXPRESSION")).await;
         ok(&db, &mut s, "ROLLBACK").await;
         assert_eq!(code_of(&db, &mut s, &format!("UPDATE {t} SET g = 9 WHERE id = 1")).await, "428C9", "{t}");
-        assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN g SET EXPRESSION AS (v + 2)")).await, "0A000", "{t}");
         ok(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN g DROP EXPRESSION")).await;
+        assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN g SET EXPRESSION AS (v + 2)")).await, "55000", "{t}");
         ok(&db, &mut s, &format!("UPDATE {t} SET g = 9 WHERE id = 1")).await;
         ok(&db, &mut s, &format!("UPDATE {t} SET v = 5 WHERE id = 2")).await;
         ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (3, 3, 30)")).await;
@@ -512,6 +513,121 @@ async fn a_generated_column_is_made_a_plain_one() {
         ok(&db, &mut s, &format!("ALTER TABLE {t} REPLICA IDENTITY DEFAULT")).await;
         assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} REPLICA IDENTITY NOTHING")).await, "0A000", "{t}");
     }
+}
+
+/// A generated column given another expression has its values in every row
+/// there is, or the table is as it was; the rows and the codes are
+/// PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_generated_column_is_given_another_expression() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for (kind, lie) in [
+        ("heap", Lie::Waiting),
+        ("columnar", Lie::Waiting),
+        ("column_only", Lie::Waiting),
+        ("column_only", Lie::Grouped),
+        ("column_only", Lie::Both),
+    ] {
+        let t = format!("sx_{kind}_{}", format!("{lie:?}").to_lowercase());
+        let all = format!("SELECT * FROM {t} ORDER BY id");
+        ok(
+            &db,
+            &mut s,
+            &format!(
+                "CREATE TABLE {t} (id INT PRIMARY KEY, v INT, g INT GENERATED ALWAYS AS (v + 1) STORED UNIQUE CONSTRAINT low CHECK (g < 100), \
+                 h TEXT GENERATED ALWAYS AS ('h' || id::text) STORED NOT NULL, f NUMERIC(8,2) GENERATED ALWAYS AS (v * 1.5) STORED) USING {kind}"
+            ),
+        )
+        .await;
+        put(&db, &mut s, &t, &["(9, 1)", "(2, 2)", "(3, 3)", "(4, NULL)"], lie).await;
+        // Its values are no row's any more.
+        ok(&db, &mut s, &format!("DELETE FROM {t} WHERE id = 9")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (1, 1)")).await;
+        let before = "1|1|2|h1|1.50;2|2|3|h2|3.00;3|3|4|h3|4.50;4|||h4|";
+        for (column, expression, code) in [
+            ("g", "(v % 2)", "23505"),
+            ("g", "(v + 97)", "23514"),
+            ("h", "('h' || v::text)", "23502"),
+            ("g", "(10 / (v - 2))", "22012"),
+            ("v", "(id)", "55000"),
+            ("g", "(g + 1)", "42P17"),
+            ("g", "(length(h))", "42P17"),
+            ("g", "(random())", "42P17"),
+            ("g", "((SELECT 1))", "0A000"),
+            ("g", "(nope + 1)", "42703"),
+            ("nope", "(v)", "42703"),
+            ("g", "('x'::text)", "42804"),
+            ("g", "v", "42601"),
+        ] {
+            let sql = format!("ALTER TABLE {t} ALTER COLUMN {column} SET EXPRESSION AS {expression}");
+            assert_eq!(code_of(&db, &mut s, &sql).await, code, "{sql}");
+            assert_eq!(read(&db, &mut s, &all).await, before, "{sql}");
+        }
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN g SET EXPRESSION AS (v * 10)")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (5, 5)")).await;
+        assert_eq!(
+            read(&db, &mut s, &all).await,
+            "1|1|10|h1|1.50;2|2|20|h2|3.00;3|3|30|h3|4.50;4|||h4|;5|5|50|h5|7.50",
+            "{t}"
+        );
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert_eq!(read(&db, &mut s, &all).await, before, "{t}");
+        // The old expression is the one a write computes.
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (5, 5)")).await;
+        assert_eq!(read(&db, &mut s, &format!("SELECT g FROM {t} WHERE id = 5")).await, "6", "{t}");
+        let both = "ALTER COLUMN g SET EXPRESSION AS (v * 10), ALTER COLUMN f SET EXPRESSION AS (v / 3.0)";
+        ok(&db, &mut s, &format!("ALTER TABLE {t} {both}")).await;
+        assert_eq!(
+            read(&db, &mut s, &all).await,
+            "1|1|10|h1|0.33;2|2|20|h2|0.67;3|3|30|h3|1.00;4|||h4|;5|5|50|h5|1.67",
+            "{t}"
+        );
+        assert_eq!(read(&db, &mut s, &format!("SELECT id FROM {t} WHERE g = 30")).await, "3", "{t}");
+        // As the constraints were: over what is computed now.
+        ok(&db, &mut s, &format!("UPDATE {t} SET v = 4 WHERE id = 4")).await;
+        assert_eq!(code_of(&db, &mut s, &format!("INSERT INTO {t} VALUES (6, 4)")).await, "23505", "{t}");
+        assert_eq!(code_of(&db, &mut s, &format!("INSERT INTO {t} VALUES (6, 10)")).await, "23514", "{t}");
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (6, 6)")).await;
+        assert_eq!(
+            read(&db, &mut s, &all).await,
+            "1|1|10|h1|0.33;2|2|20|h2|0.67;3|3|30|h3|1.00;4|4|40|h4|1.33;5|5|50|h5|1.67;6|6|60|h6|2.00",
+            "{t}"
+        );
+    }
+}
+
+/// What reads the column, or is held by it, is not left behind: a partial
+/// index takes in other rows, and a foreign key refuses the statement here.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_hangs_on_a_generated_column_is_looked_at() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE px (id INT, v INT, g INT GENERATED ALWAYS AS (v + 1) STORED)").await;
+    ok(&db, &mut s, "CREATE UNIQUE INDEX px_i ON px (id) WHERE g > 10").await;
+    ok(&db, &mut s, "CREATE INDEX px_g ON px (g)").await;
+    ok(&db, &mut s, "INSERT INTO px VALUES (1, 1), (1, 2), (2, 3)").await;
+    // Both rows of 1 would be in the index.
+    assert_eq!(code_of(&db, &mut s, "ALTER TABLE px ALTER COLUMN g SET EXPRESSION AS (v + 20)").await, "23505");
+    ok(&db, &mut s, "ALTER TABLE px ALTER COLUMN g SET EXPRESSION AS (v + 9)").await;
+    assert_eq!(read(&db, &mut s, "SELECT * FROM px ORDER BY id, v").await, "1|1|10;1|2|11;2|3|12");
+    assert_eq!(read(&db, &mut s, "SELECT v FROM px WHERE g = 11").await, "2");
+    assert_eq!(read(&db, &mut s, "SELECT v FROM px WHERE g = 3").await, "");
+    assert_eq!(code_of(&db, &mut s, "INSERT INTO px VALUES (2, 9)").await, "23505");
+    ok(&db, &mut s, "INSERT INTO px VALUES (2, 0)").await;
+
+    ok(&db, &mut s, "CREATE TABLE gp (id INT PRIMARY KEY, g INT GENERATED ALWAYS AS (id * 2) STORED UNIQUE) USING column_only").await;
+    ok(&db, &mut s, "CREATE TABLE gc (g INT REFERENCES gp (g))").await;
+    ok(&db, &mut s, "INSERT INTO gp VALUES (1), (2)").await;
+    ok(&db, &mut s, "INSERT INTO gc VALUES (4)").await;
+    assert_eq!(code_of(&db, &mut s, "ALTER TABLE gp ALTER COLUMN g SET EXPRESSION AS (id * 3)").await, "0A000");
+    assert_eq!(read(&db, &mut s, "SELECT * FROM gp ORDER BY id").await, "1|2;2|4");
+    ok(&db, &mut s, "DROP TABLE gc").await;
+    ok(&db, &mut s, "ALTER TABLE gp ALTER COLUMN g SET EXPRESSION AS (id * 3)").await;
+    assert_eq!(read(&db, &mut s, "SELECT * FROM gp ORDER BY id").await, "1|3;2|6");
+    // One that reads another is refused when it is added, too.
+    assert_eq!(code_of(&db, &mut s, "ALTER TABLE gp ADD COLUMN h INT GENERATED ALWAYS AS (g + 1) STORED").await, "42P17");
 }
 
 /// A dump writes an identity column and a `SERIAL` as an ALTER each, behind

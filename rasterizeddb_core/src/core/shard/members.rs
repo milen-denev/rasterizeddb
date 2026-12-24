@@ -111,6 +111,16 @@ pub fn may_have_equal_nulls(table: &str) -> Result<(), String> {
     all_know().map_err(|why| format!("0A000: UNIQUE NULLS NOT DISTINCT on \"{table}\" is not supported yet: {why}"))
 }
 
+/// Whether a generated column of `table` may be given another expression:
+/// 1.2.9 does nothing about it and says it did. Asked where the statement is
+/// given.
+pub fn may_set_expression(table: &str) -> Result<(), String> {
+    if !super::capture::active() || super::ownership::is_replica() {
+        return Ok(());
+    }
+    all_know().map_err(|why| format!("0A000: ALTER COLUMN … SET EXPRESSION on \"{table}\" is not supported yet: {why}"))
+}
+
 /// Whether this member may keep the rows of its column-only tables where it
 /// likes. Beside a member of an older release they stay in the row files,
 /// where that one looks for them.

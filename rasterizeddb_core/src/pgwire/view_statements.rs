@@ -1120,7 +1120,7 @@ pub(super) async fn column_change(
     use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
     let holds = |word: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(stmt, word);
     let Some(table) = tables.first().copied() else { return ColumnChange::Unseen };
-    if !(holds(b"RENAME") || holds(b"DROP") || holds(b"TYPE")) || !database.has_table(views::VIEW_TABLE) {
+    if !(holds(b"RENAME") || holds(b"DROP") || holds(b"TYPE") || holds(b"EXPRESSION")) || !database.has_table(views::VIEW_TABLE) {
         return ColumnChange::Unseen;
     }
     // (What does not parse is the engine's to refuse.)
@@ -1144,7 +1144,10 @@ pub(super) async fn column_change(
     };
     let mut going: Vec<String> = Vec::new();
     for action in &actions {
+        let computes_anew = matches!(&action.action, AlterAction::AlterColumn { detail, .. }
+            if crate::core::rql::executor::set_expression::clause(detail).is_some());
         let column = match &action.action {
+            AlterAction::AlterColumn { name, .. } if computes_anew => name,
             AlterAction::RenameColumn { from, .. } => from,
             AlterAction::DropColumn { name, .. } => name,
             AlterAction::AlterColumn { name, detail } if detail.trim_start().get(..4).is_some_and(|d| d.eq_ignore_ascii_case("TYPE")) => name,
@@ -1188,6 +1191,9 @@ pub(super) async fn column_change(
         let naming: Vec<&ViewDef> = readers
             .iter()
             .copied()
+            // (A view reads the values there are; what a rollup keeps was made
+            // of the ones before.)
+            .filter(|v| !computes_anew || v.rollup.is_some())
             .filter(|v| tables.iter().any(|t| columns.iter().any(|c| views::names_column(&v.definition, t, c, &has))))
             .collect();
         let Some(view) = naming.first() else { continue };
@@ -1207,6 +1213,15 @@ pub(super) async fn column_change(
                     format!(
                         "cannot drop column {column} of table {table} because other objects depend on it: {noun} {view} depends on column \
                          {column} of table {table} (use DROP ... CASCADE to drop the dependent objects too)"
+                    ),
+                );
+            }
+            _ if computes_anew => {
+                return ColumnChange::Refused(
+                    "0A000",
+                    format!(
+                        "ALTER COLUMN {column} SET EXPRESSION is not supported while the rollup \"{view}\" reads the column: drop the \
+                         rollup first and make it again afterwards"
                     ),
                 );
             }

@@ -296,6 +296,7 @@ impl AlterAction {
                     ["SET", "NOT", "NULL"] => "SET NOT NULL",
                     ["DROP", "NOT", "NULL"] => "DROP NOT NULL",
                     ["DROP", "EXPRESSION", ..] => "DROP EXPRESSION",
+                    ["SET", "EXPRESSION", ..] => "SET EXPRESSION",
                     ["TYPE", ..] => "ALTER COLUMN TYPE",
                     _ => "ALTER COLUMN",
                 }
@@ -1909,7 +1910,7 @@ mod tests {
             ("ALTER COLUMN v TYPE BIGINT", "ALTER COLUMN TYPE"),
             ("ALTER COLUMN v SET DATA TYPE BIGINT", "ALTER COLUMN TYPE"),
             ("ALTER COLUMN v DROP EXPRESSION", "DROP EXPRESSION"),
-            ("ALTER COLUMN v SET EXPRESSION AS (id + 1)", "ALTER COLUMN"),
+            ("ALTER COLUMN v SET EXPRESSION AS (id + 1)", "SET EXPRESSION"),
             ("ADD CONSTRAINT i UNIQUE (v) AS INDEX", "UNIQUE INDEX"),
             ("ADD CONSTRAINT i UNIQUE (v) AS INDEX WHERE v > 0", "UNIQUE INDEX"),
             ("ADD CONSTRAINT i UNIQUE (v)", "CONSTRAINT"),
