@@ -1333,13 +1333,15 @@ pub fn plan_row_moves(live: &[LiveRecord]) -> std::io::Result<(Vec<(usize, u64)>
 
     let mut moves = Vec::new();
     let mut cursor = 0u64;
+    // Where the rows seen so far end, as they are now. Never below `cursor`.
+    let mut taken = 0u64;
     for i in order {
         let pointer = &live[i].pointer;
-        if pointer.position < cursor {
+        if pointer.position < taken {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
-                    "the row in slot {} at {} overlaps the rows before it, which need {cursor} bytes",
+                    "the row in slot {} at {} overlaps the row before it, which ends at {taken}",
                     live[i].slot, pointer.position
                 ),
             ));
@@ -1348,6 +1350,7 @@ pub fn plan_row_moves(live: &[LiveRecord]) -> std::io::Result<(Vec<(usize, u64)>
             moves.push((i, cursor));
         }
         cursor += pointer.length as u64;
+        taken = pointer.position + pointer.length as u64;
     }
     Ok((moves, cursor))
 }
@@ -4674,6 +4677,8 @@ mod tests {
         assert_eq!((moves, len), (vec![(0, 20)], 30));
         assert!(plan_row_moves(&[record(0, 0, 10), record(1, 0, 10)]).is_err());
         assert!(plan_row_moves(&[record(0, 0, 10), record(1, 9, 10)]).is_err());
+        // Also with free space before them, where each would still move down.
+        assert!(plan_row_moves(&[record(0, 100, 10), record(1, 109, 10)]).is_err());
     }
 
     #[test]
