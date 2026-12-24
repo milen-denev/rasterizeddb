@@ -352,3 +352,91 @@ async fn an_index_over_an_expression_is_asked_before_the_column_changes() {
     let rows = ok(&db, &mut s, "SELECT t FROM c ORDER BY v").await;
     assert_eq!(rows, vec![vec![Some("a1".to_string())], vec![Some("a2".to_string())]]);
 }
+
+/// `x LIKE ANY (array)`, `~ ALL` and their kin over a column, a call and a
+/// subquery's rows, with PostgreSQL's three answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_match_is_taken_over_the_array_of_a_row() {
+    answers(&[
+        "CREATE TABLE la (id int, s text, l text[], n int, a int[], c char(4))",
+        "INSERT INTO la VALUES (1, 'abc', '{a%,z%}', 5, '{5,6}', 'ab'), (2, 'xyz', '{a%,NULL}', 7, '{5,NULL}', 'abcd'), (3, 'q', '{}', 1, '{}', NULL), (4, NULL, '{a}', NULL, '{1}', 'q'), (5, 'zz', NULL, 3, NULL, 'b')",
+        "CREATE TABLE lb (p text, k int)",
+        "INSERT INTO lb VALUES ('a%', 5), ('q', 1)",
+    ], &[
+        ("select id from la where s like any (l) order by id", "1"),
+        ("select id, s like any (l) from la order by id", "1|t / 2|NULL / 3|f / 4|NULL / 5|NULL"),
+        ("select id, s like all (l) from la order by id", "1|f / 2|f / 3|t / 4|NULL / 5|NULL"),
+        ("select id, s not like any (l) from la order by id", "1|t / 2|t / 3|f / 4|NULL / 5|NULL"),
+        ("select id, s not like all (l) from la order by id", "1|f / 2|NULL / 3|t / 4|NULL / 5|NULL"),
+        ("select id, s ilike any (l) from la order by id", "1|t / 2|NULL / 3|f / 4|NULL / 5|NULL"),
+        ("select id from la where s like any (array(select p from lb)) order by id", "1 / 3"),
+        ("select id from la where s like any (select p from lb) order by id", "1 / 3"),
+        ("select id from la where s like all (select p from lb) order by id", ""),
+        ("select id from la where not s like any (l) order by id", "3"),
+        ("select id from la where n = any (a) order by id", "1"),
+        ("select id, n = any (a), n <> all (a) from la order by id", "1|t|f / 2|NULL|NULL / 3|f|t / 4|NULL|NULL / 5|NULL|NULL"),
+        ("select id, n < any (a), n >= all (a) from la order by id", "1|t|f / 2|NULL|NULL / 3|f|t / 4|NULL|NULL / 5|NULL|NULL"),
+        ("select id from la where n = any (array(select k from lb)) order by id", "1 / 3"),
+        ("select id from la where n = any ((select array_agg(k) from lb)::int[]) order by id", "1 / 3"),
+        ("select id from la where n = any ((select a from la where id = 1)::int[]) order by id", "1"),
+        ("select id from la where s ~ any ('{^a,z$}') order by id", "1 / 2 / 5"),
+        ("select id from la where s ~ any (l) order by id", ""),
+        ("select id from la where s !~ all (array['^a','z$']) order by id", "3"),
+        ("select id from la where s !~~ all (array['a%','z%']) order by id", "2 / 3"),
+        ("select id from la where s ~~* any (array['A%','z%']) order by id", "1 / 5"),
+        ("select x.id from la x join lb on x.s like any (x.l) order by 1", "1 / 1"),
+        ("select x.id, lb.k from la x join lb on lb.k = any (x.a) order by 1", "1|5 / 2|5 / 4|1"),
+        ("select x.id from la x left join lb on x.s like lb.p and lb.k = any(x.a) order by 1", "1 / 2 / 3 / 4 / 5"),
+        ("select id from la where s like any (string_to_array('a%,q', ',')) order by id", "1 / 3"),
+        ("select id from la where s like any (l || 'q'::text) order by id", "1 / 3"),
+        ("select id from la where 'a%' = any (l) order by id", "1 / 2"),
+        ("select 'abc' like any (array['x','a%']), 'abc' like any (null::text[]), 'abc' like all ('{}'::text[])", "t|NULL|t"),
+        ("select count(*) filter (where s like any(l)) from la", "1"),
+        ("select id, case when s like any (l) then 'y' else 'n' end from la order by id", "1|y / 2|n / 3|n / 4|n / 5|n"),
+        ("select id from la where s like any (l) is null order by id", "2 / 4 / 5"),
+        ("select id from la group by id, s, l having s like any (l) order by id", "1"),
+        ("select id from la where s like any (values ('a%'), ('z%')) order by id", "1 / 5"),
+        ("select id from la a where s like any (select p from lb b where b.k = a.n or b.k = a.id) order by id", "1 / 3"),
+        ("select id from la a where exists (select 1 from la b where a.s like any (b.l)) order by id", "1 / 5"),
+        ("select id from la where s like any ((select l from la where id = 1)::text[]) order by id", "1 / 5"),
+        ("select id from la where s like any (select p from lb union all select 'zz') order by id", "1 / 3 / 5"),
+        ("select id from la where s like any (select p from lb where k > 100) order by id", ""),
+        ("select id from la where s not like all (select p from lb where k > 100) order by id", "1 / 2 / 3 / 4 / 5"),
+        ("select id from la where s like any (select p from lb where p ~ any (l)) order by id", "1"),
+        ("select id, c like any (array['ab', l[1]]), c like any (l) from la order by id", "1|t|t / 2|t|t / 3|NULL|f / 4|f|f / 5|NULL|NULL"),
+        ("select id from la where c like all (array(select 'ab  '::text)) order by id", "1"),
+        ("select id from la where s ~ any (l) order by id", ""),
+        ("select id from la where s !~* all (string_to_array('^A,^Q', ',')) order by id", "2 / 5"),
+        ("select id from la where s || 'x' ilike any (string_to_array('A%X', ',')) order by id", "1"),
+        ("select id from la where s like any ('{{a%,b},{q,d}}') order by id", "1 / 3"),
+        ("select x.id, lb.p from la x left join lb on lb.p like any (x.l) order by 1", "1|a% / 2|a% / 3|NULL / 4|NULL / 5|NULL"),
+        ("select 'Abc' ilike any (l), l from la where id = 1", "t|{a%,z%}"),
+        ("select id from la where n like any (l)", "!42883 operator does not exist: integer ~~ text"),
+        ("select id from la where s like any (a)", "!42883 operator does not exist: text ~~ integer"),
+        ("select id from la where s like any (n)", "!42809 op ANY/ALL (array) requires array on right side"),
+        ("select id from la where s ~ any (string_to_array('[', ','))", "!2201B invalid regular expression: brackets [] not balanced"),
+        ("with u as (update la set n = 9 where s like any (l) returning id) select * from u", "1"),
+        ("update la set n = 9 where s like any (l) returning id", "1"),
+        ("delete from la where s like any (l) returning id", "1"),
+        ("delete from la where s like any (select p from lb) returning id", "3"),
+    ])
+    .await;
+}
+
+/// `c LIKE p` over a `character(n)` answers the same in a select list as in a
+/// `WHERE`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_character_is_matched_with_its_blanks_in_a_select_list() {
+    answers(&[
+        "CREATE TABLE la (id int, c char(4), d char(2))",
+        "INSERT INTO la VALUES (1, 'ab', 'ab'), (2, 'abcd', 'a'), (3, NULL, 'x')",
+    ], &[
+        ("SELECT id, c LIKE 'ab', c NOT LIKE 'ab', c LIKE 'ab%', c ILIKE 'AB  ' FROM la ORDER BY id", "1|f|t|t|t / 2|f|t|t|f / 3|NULL|NULL|NULL|NULL"),
+        ("SELECT id FROM la WHERE c LIKE 'ab'", ""),
+        ("SELECT id FROM la WHERE c LIKE 'ab  '", "1"),
+        ("SELECT id, CASE WHEN c LIKE 'ab' THEN 1 WHEN d LIKE '_' THEN 2 ELSE 3 END FROM la ORDER BY id", "1|3 / 2|3 / 3|3"),
+        ("SELECT id, c LIKE '%b', c::text LIKE '%b', coalesce(c, d) LIKE 'x' FROM la ORDER BY id", "1|f|t|f / 2|f|f|f / 3|NULL|NULL|f"),
+        ("SELECT count(*) FILTER (WHERE c LIKE 'ab') FROM la", "0"),
+    ])
+    .await;
+}

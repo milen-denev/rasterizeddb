@@ -18588,6 +18588,12 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if has("could not determine which collation to use") {
         return "42P22";
     }
+    if has("op ANY/ALL (array) requires array on right side") {
+        return "42809";
+    }
+    if has("LIKE pattern must not end with escape character") {
+        return "22025";
+    }
     if has("collations are not supported by type") || has("collations are not supported by the type") {
         return "42804";
     }

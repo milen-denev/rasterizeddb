@@ -183,6 +183,10 @@ pub static MORE: &[More] = &[
     // A `character(n)` value with its blanks (`rql::char_blanks`), which the
     // expression reader makes a cast of its own: any other argument is itself.
     f("__RDB_SHOWN", (1, 1), as_first, |a| Ok(a[0].clone())),
+    // `x LIKE ANY (array)` and its kin over the array of a row
+    // (`rql::pattern_arrays`): the value, the array, the operator and `ANY`
+    // or `ALL`.
+    nullable("__RDB_MATCHES", (3, 3), bool_, matches_of),
     f("ARRAY_REVERSE", (1, 1), array_, array_reverse),
     // PL/pgSQL's `FOREACH … SLICE n` (`triggers::foreach_loop`).
     nullable("__RDB_ARRAY_SLICES", (2, 2), array_, array_slices),
@@ -2625,6 +2629,78 @@ fn keys_of(a: &[Value]) -> Result<Value, String> {
         codec::build_array_dims(oid, if keys.is_empty() { &[] } else { &dims }, keys.iter().map(|k| k.as_deref())),
         DbType::ARRAY,
     ))
+}
+
+/// `value op ANY (array)`, or `ALL`, for the operators that match a pattern.
+/// No element decides it for a value that is NULL too, as in PostgreSQL.
+fn matches_of(a: &[Value]) -> Result<Value, String> {
+    if a[1].is_null() {
+        return Ok(Value::Null);
+    }
+    let tag = text_of(&a[2]);
+    let Some((operator, quantifier)) = tag.rsplit_once(' ') else {
+        return Err("__rdb_matches takes an operator and ANY or ALL".to_string());
+    };
+    let all = quantifier == "ALL";
+    let Ok((oid, _, elements)) = array_of(&a[1]) else {
+        return Err("op ANY/ALL (array) requires array on right side".to_string());
+    };
+    if elements.is_empty() {
+        return Ok(bool_value(all));
+    }
+    let (negated, like, fold) = match operator {
+        "LIKE" => (false, true, false),
+        "NOT LIKE" => (true, true, false),
+        "ILIKE" => (false, true, true),
+        "NOT ILIKE" => (true, true, true),
+        "~" => (false, false, false),
+        "!~" => (true, false, false),
+        "~*" => (false, false, true),
+        "!~*" => (true, false, true),
+        other => return Err(format!("operator {other} is not supported with ANY/ALL")),
+    };
+    if let Some(element) = codec::element_type_of_oid(oid).filter(|t| !matches!(t, DbType::STRING | DbType::CHAR | DbType::BPCHAR(_))) {
+        let sign = match operator {
+            "LIKE" => "~~",
+            "NOT LIKE" => "!~~",
+            "ILIKE" => "~~*",
+            "NOT ILIKE" => "!~~*",
+            other => other,
+        };
+        return Err(format!("operator does not exist: text {sign} {}", codec::pg_input_type_name(&element)));
+    }
+    if a[0].is_null() {
+        return Ok(Value::Null);
+    }
+    let value = if like && fold { pg_lower(&text_of(&a[0])) } else { text_of(&a[0]) };
+    let mut unknown = false;
+    for element in elements {
+        let Some(element) = element else {
+            unknown = true;
+            continue;
+        };
+        let pattern = String::from_utf8_lossy(element);
+        let found = if like {
+            if pattern.bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 1 {
+                return Err("LIKE pattern must not end with escape character".to_string());
+            }
+            let folded = if fold { std::borrow::Cow::Owned(pg_lower(&pattern)) } else { pattern };
+            crate::core::row::common::like_match(value.as_bytes(), folded.as_bytes(), false)
+        } else {
+            let re = crate::core::rql::pg_regex::compile_cached(&pattern, if fold { "i" } else { "" }).map_err(|e| e.message())?;
+            match re.matches(&value) {
+                Some(found) => found,
+                None => {
+                    let what = "a locale-dependent class or case-insensitivity over a non-ASCII value".to_string();
+                    return Err(crate::core::rql::pg_regex::PgRegexError::Unsupported(what).message());
+                }
+            }
+        };
+        if (found != negated) != all {
+            return Ok(bool_value(!all));
+        }
+    }
+    Ok(if unknown { Value::Null } else { bool_value(all) })
 }
 
 /// The value that goes furthest `towards` one end under the collation the
