@@ -518,3 +518,52 @@ async fn the_catalogue_has_the_keys() {
         assert_eq!(line(&db, &mut s, sql).await, want, "{sql}");
     }
 }
+
+/// With row security: a key is kept against every row, and an upsert meets
+/// the policies of the row it conflicts with. PostgreSQL 18.7's answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_is_kept_with_row_security() {
+    let _on = SWITCH.read().await;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE ROLE ck_w").await;
+    let twice = "23505 duplicate key value violates unique constraint \"kp_pkey\" | ";
+    for grouped in [false, true] {
+        ok(&db, &mut s, "CREATE TABLE kp (id INT PRIMARY KEY, who TEXT, v INT) USING column_only").await;
+        ok(&db, &mut s, "INSERT INTO kp VALUES (1, 'ck_w', 1), (2, 'other', 2), (3, 'ck_w', 3)").await;
+        if grouped {
+            move_now(&db, "kp").await;
+        }
+        for sql in [
+            "GRANT ALL ON kp TO ck_w",
+            "ALTER TABLE kp ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY kp_own ON kp USING (who = current_user) WITH CHECK (who = current_user)",
+        ] {
+            ok(&db, &mut s, sql).await;
+        }
+        let superuser = std::mem::replace(
+            &mut s.state.principal,
+            Principal { name: "ck_w".to_string(), superuser: false, authenticated: true },
+        );
+        for (sql, want) in [
+            ("INSERT INTO kp VALUES (1, 'ck_w', 9)", twice),
+            ("INSERT INTO kp VALUES (2, 'ck_w', 9)", twice),
+            ("INSERT INTO kp VALUES (2, 'ck_w', 9) ON CONFLICT DO NOTHING", "INSERT 0 0"),
+            ("INSERT INTO kp VALUES (1, 'ck_w', 9) ON CONFLICT (id) DO UPDATE SET v = excluded.v", "INSERT 0 1"),
+            (
+                "INSERT INTO kp VALUES (2, 'ck_w', 9) ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+                "42501 new row violates row-level security policy (USING expression) for table \"kp\" | ",
+            ),
+            ("INSERT INTO kp VALUES (4, 'ck_w', 4) ON CONFLICT (id) DO UPDATE SET v = excluded.v", "INSERT 0 1"),
+            ("UPDATE kp SET id = 2 WHERE id = 3", twice),
+            ("DELETE FROM kp WHERE id = 3", "DELETE 1"),
+        ] {
+            assert_eq!(said(&db, &mut s, sql).await, want, "{sql}, {grouped}");
+        }
+        assert_eq!(line(&db, &mut s, "SELECT count(*) FROM kp WHERE id = 2").await, "0", "{grouped}");
+        s.state.principal = superuser;
+        let all = "SELECT string_agg(id || ':' || who || ':' || v, ' ' ORDER BY id) FROM kp";
+        assert_eq!(line(&db, &mut s, all).await, "1:ck_w:9 2:other:2 4:ck_w:4", "{grouped}");
+        ok(&db, &mut s, "DROP TABLE kp").await;
+    }
+}
