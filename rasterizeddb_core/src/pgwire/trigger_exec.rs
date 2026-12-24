@@ -270,8 +270,10 @@ async fn wire_held(
     // Its rows to this buffer, never a native session's answer.
     let was_capturing = std::mem::replace(&mut state.native_capture, false);
     let kept_result = state.native_result.take();
+    let was_held = reply_begins(state);
     let ran =
         internal_run(Box::pin(execute_inner_statement(database, state, &mut sink, sql, result_formats, false))).await;
+    reply_came(state, was_held);
     state.native_capture = was_capturing;
     state.native_result = kept_result;
     state.view_internal = was_internal;
@@ -281,6 +283,92 @@ async fn wire_held(
         return Ok(Err(state.statement_error.clone().unwrap_or_else(|| "statement failed".to_string())));
     }
     Ok(Ok(sink.into_inner()))
+}
+
+/// A statement is run whose reply is read whole into memory; what stood
+/// before, for [`reply_came`].
+pub(super) fn reply_begins(state: &mut SessionState) -> Option<(u64, u64)> {
+    state.reply_held.replace((crate::core::cancel::statement_id().unwrap_or(0), 0))
+}
+
+/// A reply read whole is its caller's: what was charged for it as it came is
+/// given back. One that keeps many rows charges them ([`charge_reply`]); the
+/// replies a function reads one after the other are not added up.
+pub(super) fn reply_came(state: &mut SessionState, was_held: Option<(u64, u64)>) {
+    let charged = std::mem::replace(&mut state.reply_held, was_held).map_or(0, |(_, charged)| charged);
+    if let Some(statement) = crate::core::cancel::current() {
+        statement.give_back(charged);
+    }
+}
+
+/// What the running statement has charged so far.
+pub(super) fn charged() -> u64 {
+    crate::core::cancel::current().map_or(0, |statement| statement.charged())
+}
+
+/// Charges a reply of `held` bytes that stays in memory to the statement.
+/// What reading it charged since `before` (the rows of a scan) counts for it.
+pub(super) fn charge_reply(before: u64, held: usize) -> Result<(), String> {
+    let counted = charged().saturating_sub(before);
+    crate::core::cancel::charge((held as u64).saturating_sub(counted)).map_err(|e| e.as_str().to_string())
+}
+
+/// About what a row's values take.
+fn size_of_values(row: &Values) -> u64 {
+    row.iter().map(|(name, value)| (std::mem::size_of::<(String, Option<String>)>() + name.len() + value.as_ref().map_or(0, String::len)) as u64).sum()
+}
+
+/// Charges the rows a statement keeps for its triggers.
+fn charge_rows(old: Option<&Values>, new: Option<&Values>) -> Result<(), Failure> {
+    let bytes = old.map_or(0, size_of_values) + new.map_or(0, size_of_values);
+    crate::core::cancel::charge(bytes).map_err(|e| failure(e.as_str().to_string()))
+}
+
+/// The rows an `INSERT` writes, given one at a time. A query's stay the
+/// messages they came as until then: taken apart, all of them were several
+/// times their size.
+struct Tuples {
+    ready: std::vec::IntoIter<Values>,
+    /// A query's reply, how far it is read, and what holds its room.
+    wire: Vec<u8>,
+    at: usize,
+    _room: crate::core::large_memory::Growth,
+    /// The columns the query's values are for.
+    columns: Vec<String>,
+    /// How many rows are to come.
+    left: usize,
+}
+
+impl Tuples {
+    fn ready(rows: Vec<Values>) -> Self {
+        Self { left: rows.len(), ready: rows.into_iter(), wire: Vec::new(), at: 0, _room: Default::default(), columns: Vec::new() }
+    }
+
+    fn of_query(wire: Vec<u8>, columns: Vec<String>, room: crate::core::large_memory::Growth) -> Self {
+        let left = each_message(&wire).filter(|(kind, _)| *kind == b'D').count();
+        Self { ready: Vec::new().into_iter(), wire, at: 0, _room: room, columns, left }
+    }
+
+    fn next(&mut self) -> Option<Values> {
+        if let Some(row) = self.ready.next() {
+            self.left = self.left.saturating_sub(1);
+            return Some(row);
+        }
+        while let Some((kind, message)) = each_message(&self.wire[self.at..]).next() {
+            let len = message.len();
+            let row = (kind == b'D').then(|| {
+                let values = super::copy::data_row_fields(message).into_iter().map(|v| v.map(|v| String::from_utf8_lossy(v).into_owned()));
+                self.columns.iter().cloned().zip(values).collect::<Values>()
+            });
+            self.at += len;
+            if let Some(mut row) = row {
+                row.retain(|(c, _)| !c.is_empty());
+                self.left = self.left.saturating_sub(1);
+                return Some(row);
+            }
+        }
+        None
+    }
 }
 
 /// An error raised while firing, with its SQLSTATE.
@@ -2987,6 +3075,10 @@ async fn fire_write(
     let mut lockable = true;
     // Columns the per-row UPDATE sets to DEFAULT by the word.
     let mut by_word: Vec<String> = Vec::new();
+    // The rows an INSERT has yet to write, and what its columns' defaults
+    // came to.
+    let mut proposed = Tuples::ready(Vec::new());
+    let mut constants = std::collections::HashMap::new();
     // An INSERT's `ON CONFLICT`.
     let mut upsert: Option<trigger_upsert::Upsert<'_>> = None;
     // The relations an `UPDATE … FROM` or `DELETE … USING` reads that its
@@ -3036,30 +3128,10 @@ async fn fire_write(
                 }
                 Err(e) => return Ok(Err(e)),
             };
-            let tuples: Vec<Values> = match Box::pin(insert_rows(database, state, &source, schema, fields, with, began.clone().or(read_under))).await? {
+            proposed = match Box::pin(insert_rows(database, state, &source, schema, fields, with, began.clone().or(read_under))).await? {
                 Ok(tuples) => tuples,
                 Err(e) => return Ok(Err(e)),
             };
-            // `excluded` is the row with its defaults, as a trigger sees it.
-            let seen_before = upsert.is_some() || !row_triggers(Timing::Before, event).is_empty();
-            let mut constants = std::collections::HashMap::new();
-            for tuple in tuples {
-                let mut assigned = tuple.iter().map(|(c, _)| c.clone()).collect();
-                // Every column, the ones written given, the rest NULL: filled
-                // below for a BEFORE trigger, else by the engine as it stores
-                // the row (a default, a serial).
-                let mut new: Values = fields
-                    .iter()
-                    .map(|f| (f.name.clone(), tuple.iter().find(|(c, _)| c.eq_ignore_ascii_case(&f.name)).and_then(|(_, v)| v.clone())))
-                    .collect();
-                if seen_before
-                    && let Err(e) =
-                        Box::pin(fill_defaults(database, state, schema, fields, &mut new, &mut assigned, &mut constants)).await?
-                {
-                    return Ok(Err(e));
-                }
-                work.push_back(RowWrite { event, old: None, new: Some(new), assigned, copies: None, fired: false, beside: Vec::new() });
-            }
         }
         Event::Update | Event::Delete => {
             let Some(target) = crate::core::rql::policies::write_target(head) else {
@@ -3216,6 +3288,9 @@ async fn fire_write(
                     return Ok(Err(e));
                 }
                 let beside = row.get(fields.len() + set.len()..).map(<[Option<String>]>::to_vec).unwrap_or_default();
+                if let Err(e) = charge_rows(Some(&old), new.as_ref()) {
+                    return Ok(Err(e));
+                }
                 work.push_back(RowWrite { event, old: Some(old), new, assigned: assigned.clone(), copies, fired: false, beside });
             }
         }
@@ -3242,12 +3317,36 @@ async fn fire_write(
         .collect();
     let after_fields = std::sync::Arc::new(if after_rows.is_empty() { Vec::new() } else { fields.to_vec() });
     // The actions of one row's keys wait for its triggers' turn.
-    let hold_all = (!after_rows.is_empty() && work.len() > 1) || fired.holds();
+    let hold_all = (!after_rows.is_empty() && work.len() + proposed.left > 1) || fired.holds();
     // The rows an upsert has written, which it may not write again.
     let mut upserted: std::collections::HashSet<String> = std::collections::HashSet::new();
     // How often the row a proposed one conflicts with was gone when looked for.
     let mut missed = 0usize;
-    while let Some(RowWrite { event, old, mut new, assigned, copies, fired: before_ran, beside: joined_row }) = work.pop_front() {
+    // `excluded` is the row with its defaults, as a trigger sees it.
+    let seen_before = event == Event::Insert && (upsert.is_some() || !row_triggers(Timing::Before, event).is_empty());
+    loop {
+        let next = match work.pop_front() {
+            Some(next) => next,
+            None => {
+                let Some(tuple) = proposed.next() else { break };
+                let mut assigned = tuple.iter().map(|(c, _)| c.clone()).collect();
+                // Every column, the ones written given, the rest NULL: filled
+                // below for a BEFORE trigger, else by the engine as it stores
+                // the row (a default, a serial).
+                let mut new: Values = fields
+                    .iter()
+                    .map(|f| (f.name.clone(), tuple.iter().find(|(c, _)| c.eq_ignore_ascii_case(&f.name)).and_then(|(_, v)| v.clone())))
+                    .collect();
+                if seen_before
+                    && let Err(e) =
+                        Box::pin(fill_defaults(database, state, schema, fields, &mut new, &mut assigned, &mut constants)).await?
+                {
+                    return Ok(Err(e));
+                }
+                RowWrite { event, old: None, new: Some(new), assigned, copies: None, fired: false, beside: Vec::new() }
+            }
+        };
+        let RowWrite { event, old, mut new, assigned, copies, fired: before_ran, beside: joined_row } = next;
         // BEFORE row triggers, in name order, each over the last one's NEW;
         // for each of several equal rows.
         if !before_ran {
@@ -3540,6 +3639,9 @@ async fn fire_write(
                 }
             }
             if !firing.is_empty() {
+                if let Err(e) = charge_rows(after_old.as_ref(), after_new.as_ref()) {
+                    return Ok(Err(e));
+                }
                 fired.row(firing, event, &after_fields, after_new.clone(), after_old.clone());
             }
             // The statement's own RETURNING, computed over the stored row.
@@ -3570,6 +3672,9 @@ async fn fire_write(
                 }
                 described = true;
                 for message in &rows.data {
+                    if let Err(e) = crate::core::cancel::charge(message.len() as u64) {
+                        return Ok(Err(failure(e.as_str().to_string())));
+                    }
                     out.extend_from_slice(message);
                 }
             }
@@ -4654,7 +4759,7 @@ async fn insert_rows(
     fields: &[crate::core::row::schema::SchemaField],
     with: &str,
     read_under: Option<crate::core::mvcc::Visibility>,
-) -> io::Result<Result<Vec<Values>, Failure>> {
+) -> io::Result<Result<Tuples, Failure>> {
     use crate::core::rql::column_default::identity_of;
     use crate::core::rql::lexer_ir::Overriding;
     let (head, overriding) = match crate::core::rql::lexer_ir::split_overriding(head) {
@@ -4665,21 +4770,33 @@ async fn insert_rows(
         Ok(rows) => rows,
         Err(e) => return Ok(Err(e)),
     };
-    for row in &mut rows {
-        if overriding == Some(Overriding::User) {
-            row.retain(|(c, _)| identity_of(c, &schema.defaults).is_none());
+    let refused = |c: &str| -> Option<Failure> {
+        let why = if is_generated(schema, c) {
+            "it is a generated column"
+        } else if overriding.is_none() && is_always_identity(schema, c) {
+            "it is an identity column defined as GENERATED ALWAYS (use OVERRIDING SYSTEM VALUE to override)"
+        } else {
+            return None;
+        };
+        Some(("428C9".into(), format!("cannot insert a non-DEFAULT value into column \"{c}\": {why}")))
+    };
+    let own = |c: &str| overriding == Some(Overriding::User) && identity_of(c, &schema.defaults).is_some();
+    let mut ready: Vec<Values> = std::mem::take(&mut rows.ready).collect();
+    for row in &mut ready {
+        row.retain(|(c, _)| !own(c));
+        if let Some(e) = row.iter().find_map(|(c, _)| refused(c)) {
+            return Ok(Err(e));
         }
-        let refused = row.iter().find_map(|(c, _)| {
-            if is_generated(schema, c) {
-                Some((c, "it is a generated column"))
-            } else if overriding.is_none() && is_always_identity(schema, c) {
-                Some((c, "it is an identity column defined as GENERATED ALWAYS (use OVERRIDING SYSTEM VALUE to override)"))
-            } else {
-                None
+    }
+    rows.ready = ready.into_iter();
+    // A query's rows all have the same columns; one dropped has no name.
+    if rows.left > 0 {
+        for column in &mut rows.columns {
+            if own(column.as_str()) {
+                column.clear();
+            } else if let Some(e) = refused(column.as_str()) {
+                return Ok(Err(e));
             }
-        });
-        if let Some((column, why)) = refused {
-            return Ok(Err(("428C9".into(), format!("cannot insert a non-DEFAULT value into column \"{column}\": {why}"))));
         }
     }
     Ok(Ok(rows))
@@ -4693,7 +4810,7 @@ async fn tuples_of_insert(
     fields: &[crate::core::row::schema::SchemaField],
     with: &str,
     read_under: Option<crate::core::mvcc::Visibility>,
-) -> io::Result<Result<Vec<Values>, Failure>> {
+) -> io::Result<Result<Tuples, Failure>> {
     let all_columns: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
     // The column list, if any, and what follows it.
     let into = crate::core::rql::join::find_keyword(head, "INTO", 0).map(|a| a + 4).unwrap_or(0);
@@ -4729,7 +4846,7 @@ async fn tuples_of_insert(
     let source = crate::core::sql_scan::after_leading_comments(source);
     let upper = source.to_ascii_uppercase();
     if upper.starts_with("DEFAULT VALUES") {
-        return Ok(Ok(vec![Vec::new()]));
+        return Ok(Ok(Tuples::ready(vec![Vec::new()])));
     }
     let query_text = if upper.starts_with("VALUES") {
         // Each tuple's expressions, computed once, as a query.
@@ -4786,16 +4903,25 @@ async fn tuples_of_insert(
                     .collect(),
             );
         }
-        return Ok(Ok(out));
+        return Ok(Ok(Tuples::ready(out)));
     } else {
         trigger_whole::with_before(with, source)
     };
-    let read = Box::pin(query_resolved(database, state, &query_text));
-    let rows = match crate::core::rql::statement_snapshot::under(read_under, read).await? {
-        Ok(rows) => rows,
+    let before = charged();
+    let read = Box::pin(wire_resolved(database, state, &query_text, &[]));
+    let wire = match crate::core::rql::statement_snapshot::under(read_under, read).await? {
+        Ok(wire) => wire,
         Err(e) => return Ok(Err(failure(e))),
     };
-    Ok(Ok(rows.rows.into_iter().map(|row| columns.iter().cloned().zip(row).collect()).collect()))
+    let mut room = crate::core::large_memory::Growth::default();
+    if let Err(e) = charge_reply(before, wire.len()).and_then(|()| room.reach(wire.len() as u64)) {
+        return Ok(Err(failure(e)));
+    }
+    let mut columns = columns;
+    // Fewer values than columns: the first ones are given.
+    let given = each_message(&wire).find(|(kind, _)| *kind == b'D').map(|(_, message)| super::copy::data_row_fields(message).len());
+    columns.truncate(given.unwrap_or(0));
+    Ok(Ok(Tuples::of_query(wire, columns, room)))
 }
 
 /// `CREATE TRIGGER` and `DROP TRIGGER`.

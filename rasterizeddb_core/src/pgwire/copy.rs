@@ -1159,12 +1159,13 @@ async fn select_into(
     table: &str,
 ) -> io::Result<Result<u64, Refusal>> {
     // The rows as the wire has them, every value as text.
+    let before = super::trigger_exec::charged();
     let wire = match wire_of(database, state, query).await? {
         Ok(wire) => wire,
         Err(e) => return Ok(Err((failed_with(state, &e), e))),
     };
     let mut room = crate::core::large_memory::Growth::default();
-    if let Err(e) = room.reach(wire.len() as u64) {
+    if let Err(e) = super::trigger_exec::charge_reply(before, wire.len()).and_then(|()| room.reach(wire.len() as u64)) {
         return Ok(Err((sqlstate_for(&e), e)));
     }
     let mut writer =
@@ -1235,9 +1236,11 @@ async fn wire_of(database: &Arc<Database>, state: &mut SessionState, sql: &str) 
     let was_client = std::mem::replace(&mut state.client_text, client_text);
     let was_capturing = std::mem::replace(&mut state.native_capture, false);
     let kept_result = state.native_result.take();
+    let was_held = super::trigger_exec::reply_begins(state);
     state.names_resolved = true;
     let ran = super::internal_run(Box::pin(super::execute_inner_statement(database, state, &mut sink, sql, &[], false))).await;
     state.names_resolved = false;
+    super::trigger_exec::reply_came(state, was_held);
     state.native_capture = was_capturing;
     state.native_result = kept_result;
     state.view_internal = was_internal;
@@ -1701,6 +1704,7 @@ where
     // The query's rows stay the messages they came as, and each is written out
     // from there: taken apart, a million of them were several hundred MB more.
     let mut wire: Vec<u8> = Vec::new();
+    let before = super::trigger_exec::charged();
     let asked = match listed {
         Some(rows) => {
             let names = if copy.columns.is_empty() { vec![String::new(); rows.first().map_or(0, Vec::len)] } else { copy.columns.clone() };
@@ -1718,7 +1722,7 @@ where
     };
     // Held until the last is sent, however slowly the client reads.
     let mut room = crate::core::large_memory::Growth::default();
-    if let Err(e) = room.reach(wire.len() as u64) {
+    if let Err(e) = super::trigger_exec::charge_reply(before, wire.len()).and_then(|()| room.reach(wire.len() as u64)) {
         return Ok(Err((sqlstate_for(&e), e)));
     }
     if rows.description.is_none() {

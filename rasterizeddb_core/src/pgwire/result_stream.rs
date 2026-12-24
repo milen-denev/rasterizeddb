@@ -185,6 +185,11 @@ where
     }
     under.fields = Some(columns);
     let mut total = 0;
+    // Read from its file into the memory of the statement this one is run
+    // for. (A cursor counts what it keeps itself.)
+    let held = state.reply_held.is_some() && result_formats != cursors::KEEP;
+    let mut bytes = 0u64;
+    let mut room = crate::core::large_memory::Growth::default();
     while let Some(chunk) = answer.next().await {
         // A client that no longer wants the rest gets no more of it.
         let chunk = match crate::core::cancel::tripped() {
@@ -195,6 +200,18 @@ where
             Ok(chunk) => chunk,
             Err(message) => return fail_statement(state, stream, sqlstate_in(&message, stmt), &message).await,
         };
+        if held {
+            bytes += chunk.len() as u64;
+            if let Some((of, charged)) = &mut state.reply_held
+                && crate::core::cancel::statement_id() == Some(*of)
+            {
+                *charged += chunk.len() as u64;
+            }
+            let charged = crate::core::cancel::charge(chunk.len() as u64).map_err(|e| e.to_string());
+            if let Err(message) = charged.and_then(|()| room.reach(bytes)) {
+                return fail_statement(state, stream, sqlstate_in(&message, stmt), &message).await;
+            }
+        }
         match send_rows(stream, &under, &chunk, result_formats).await {
             Ok(n) => total += n,
             Err(Stopped::Io(e)) => return Err(e),
