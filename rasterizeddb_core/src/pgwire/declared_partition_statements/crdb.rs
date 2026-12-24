@@ -1491,8 +1491,9 @@ pub(in crate::pgwire) struct Importer {
 /// How far the rows in the table made for an import went on into the target.
 #[derive(Default)]
 struct Carried {
-    /// Those in it now.
+    /// Those in it now, and about what they take written out.
     waiting: u64,
+    bytes: u64,
     /// Whether any went on, and how many the target stored.
     any: bool,
     stored: u64,
@@ -1510,6 +1511,26 @@ fn carried_at_once() -> u64 {
     100 * crate::core::rql::row_pieces::piece_rows() as u64
 }
 
+/// And so many bytes of them, about: they are read as rows, and written once
+/// more as they are given to a partition.
+fn carried_bytes() -> u64 {
+    (32 << 10) * crate::core::rql::row_pieces::piece_rows() as u64
+}
+
+/// `groups`, none with more rows than go on at once.
+fn cut_to_carry(groups: Vec<crdb::FileGroup>) -> Result<Vec<crdb::FileGroup>, String> {
+    let mut out = Vec::with_capacity(groups.len());
+    for g in groups {
+        let parts = g.written_out()?.div_ceil(carried_bytes());
+        if parts <= 1 {
+            out.push(g);
+        } else {
+            out.extend(g.cut((g.rows as u64).div_ceil(parts) as u32)?);
+        }
+    }
+    Ok(out)
+}
+
 /// Writes the rows that wait in the table made for the import into `table`.
 async fn carry_on(
     database: &Arc<Database>,
@@ -1522,6 +1543,7 @@ async fn carry_on(
 ) -> io::Result<Result<(), Failure>> {
     let Some((staging, _)) = &plan.staged else { return Ok(Ok(())) };
     let rows = std::mem::take(&mut carried.waiting);
+    let bytes = std::mem::take(&mut carried.bytes);
     carried.any = true;
     if let Some(bound) = &plan.bound {
         // (As text: `dp::rows` gives a number's stored bytes.)
@@ -1534,7 +1556,7 @@ async fn carry_on(
     // What fires triggers holds every row of the statement, taken apart.
     let mut room = crate::core::large_memory::Growth::default();
     if plan.fires {
-        tri!(room.reach(rows.saturating_mul(plan.orders.len() as u64 * TRIGGERED_VALUE)).map_err(engine));
+        tri!(room.reach(rows.saturating_mul(plan.orders.len() as u64 * TRIGGERED_VALUE).saturating_add(bytes)).map_err(engine));
     }
     let at = carried.at.get_or_insert_with(|| settling::instant(crate::core::rql::analytics::now())).clone();
     let mut run = carry(database, state, tx, table, plan, set, at);
@@ -1699,11 +1721,18 @@ impl Importer {
         }
         tri!(room_to_write());
         let plan = self.plan.as_ref().expect("a group follows the header");
+        let staged = plan.staged.is_some();
+        if staged && !plan.fires {
+            groups = tri!(cut_to_carry(groups).map_err(bad_file));
+        }
         let mut encoded = Vec::with_capacity(groups.len());
         for g in &groups {
+            let size = if staged { tri!(g.written_out().map_err(bad_file)) } else { 0 };
             // The rows of a table that takes no groups go on when there are
             // enough of them, and are gone from the table made for them.
-            if self.carried.waiting >= carried_at_once() && !plan.fires {
+            let enough = self.carried.waiting >= carried_at_once()
+                || (self.carried.waiting > 0 && self.carried.bytes.saturating_add(size) > carried_bytes());
+            if enough && !plan.fires {
                 let added = owner::under(&database.transactions, tx, OwnerKind::Block, store::append(&plan.into, std::mem::take(&mut encoded), tx)).await;
                 tri!(added.map_err(io_failure));
                 tri!(carry_on(database, state, tx, table, plan, &self.set, &mut self.carried).await?);
@@ -1722,7 +1751,8 @@ impl Importer {
                 tri!(note_group(database, tx, table, noted, &bytes, &fields, &metas, g.rows));
             }
             self.rows += g.rows as u64;
-            self.carried.waiting += if plan.staged.is_some() { g.rows as u64 } else { 0 };
+            self.carried.waiting += if staged { g.rows as u64 } else { 0 };
+            self.carried.bytes += size;
             encoded.push(store::Encoded::from_parts(bytes, metas, g.rows, fields));
         }
         let added = owner::under(&database.transactions, tx, OwnerKind::Block, store::append(&plan.into, encoded, tx)).await;

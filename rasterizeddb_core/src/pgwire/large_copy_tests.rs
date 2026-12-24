@@ -342,3 +342,31 @@ async fn a_file_of_several_groups_is_imported_as_one_statement() {
     assert_eq!(copy_in(&db, &mut s, "tr", &file).await.as_deref(), Ok("COPY 700"));
     assert_eq!(rows(&db, &mut s, "SELECT n FROM seen").await, ["700"]);
 }
+
+/// A row group that takes much more written out than in its file is written
+/// a part at a time, whatever takes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_of_long_rows_is_imported_in_parts() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE src (a int, v text, w text) USING column_only").await;
+    let fill = "INSERT INTO src SELECT i, repeat('x', 2000), CASE WHEN i % 3 > 0 THEN 'v' || i % 7 END FROM generate_series(1, 299) i";
+    ok(&db, &mut s, fill).await;
+    let (file, done) = copied(&db, &mut s, "COPY src TO STDOUT (FORMAT crdb)").await;
+    done.unwrap();
+    assert!(file.len() < 20_000, "{}", file.len());
+    let _small = SmallPieces::new();
+    for (at, kind) in ["", " USING columnar", "partitioned"].into_iter().enumerate() {
+        let t = format!("lt{at}");
+        table(&db, &mut s, kind, &t, "a int, v text, w text, made timestamptz DEFAULT now()").await;
+        assert_eq!(copy_in(&db, &mut s, &t, &file).await.as_deref(), Ok("COPY 299"), "{kind}");
+        let sums = format!("SELECT count(*), sum(a), sum(length(v)), count(w), min(w), max(w), count(DISTINCT made) FROM {t}");
+        assert_eq!(rows(&db, &mut s, &sums).await, ["299|44850|598000|200|v0|v6|1"], "{kind}");
+        assert_eq!(rows(&db, &mut s, &format!("SELECT length(v), w FROM {t} WHERE a IN (299, 150) ORDER BY a")).await, ["2000|", "2000|v5"], "{kind}");
+        // The last row is refused, and with it the file.
+        let c = format!("lc{at}");
+        table(&db, &mut s, kind, &c, "a int CHECK (a < 299), v text, w text").await;
+        assert!(copy_in(&db, &mut s, &c, &file).await.expect_err(kind).contains("23514"), "{kind}");
+        assert_eq!(rows(&db, &mut s, &format!("SELECT count(*) FROM {c}")).await, ["0"], "{kind}");
+    }
+}
