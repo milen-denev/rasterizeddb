@@ -1380,6 +1380,28 @@ impl NativeSession {
         {
             return true;
         }
+        // A write of a table with a DEFAULT that asks the session, which a
+        // native statement runs without; an UPDATE or a DELETE may set it by a
+        // foreign key's action, in any table.
+        if crate::core::rql::table_defaults::may_ask_the_session() {
+            let asks = |table: &str| {
+                database.schema_view(table).is_some_and(|view| {
+                    let defaults = &view.schema().defaults;
+                    crate::core::rql::table_defaults::may_have(defaults)
+                        && defaults.iter().any(|d| crate::core::rql::table_defaults::asks_now(database.id, d))
+                })
+            };
+            let written = || {
+                crate::core::rql::lock_set::relation_references(stmt)
+                    .iter()
+                    .any(|r| r.mode != crate::core::mvcc::table_locks::TableMode::AccessShare && asks(&r.name))
+            };
+            match upper_head.split_whitespace().next().unwrap_or("") {
+                "UPDATE" | "DELETE" => return true,
+                "INSERT" if written() => return true,
+                _ => {}
+            }
+        }
         // A write that fires a trigger, of its own table or of one its foreign
         // keys' actions reach: the engine fires none.
         if database.has_table(crate::core::rql::triggers::TRIGGER_TABLE) {

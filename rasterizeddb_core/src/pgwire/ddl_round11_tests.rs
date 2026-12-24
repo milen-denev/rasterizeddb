@@ -82,3 +82,52 @@ async fn a_unique_index_s_predicate_calls_functions() {
     ])
     .await;
 }
+
+/// A `DEFAULT` that asks the session, itself or by a function, is worked out
+/// for the statement that writes, and once for the rows a table has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_default_asks_the_session_that_writes() {
+    in_order(&[""], &[
+        ("SET app.tenant = '7'", ""),
+        ("CREATE FUNCTION tenant() RETURNS int LANGUAGE sql STABLE AS $$ SELECT current_setting('app.tenant')::int $$", ""),
+        ("CREATE TABLE w1 (id int, who text DEFAULT current_user, me text DEFAULT session_user, u text DEFAULT user, db text DEFAULT current_database(), t int DEFAULT current_setting('app.tenant')::int, f int DEFAULT tenant(), n text DEFAULT coalesce(current_setting('app.none', true), 'none'), p int DEFAULT pg_backend_pid(), x bigint DEFAULT txid_current(), tag text DEFAULT upper(current_user) || '-x')", ""),
+        ("INSERT INTO w1 (id) VALUES (1)", ""),
+        ("SET app.tenant = '8'", ""),
+        ("INSERT INTO w1 (id) VALUES (2), (3)", ""),
+        ("INSERT INTO w1 (id, t) SELECT 4, 40", ""),
+        ("INSERT INTO w1 VALUES (5, DEFAULT, 'other')", ""),
+        ("UPDATE w1 SET t = DEFAULT, who = 'x' WHERE id = 1", ""),
+        ("SELECT id, who = current_user, me = session_user, u = current_user, db = current_database(), t, f, n, p = pg_backend_pid(), x > 0, tag = upper(current_user) || '-x' FROM w1 ORDER BY id", "1|f|t|t|t|8|7|none|t|t|t / 2|t|t|t|t|8|8|none|t|t|t / 3|t|t|t|t|8|8|none|t|t|t / 4|t|t|t|t|40|8|none|t|t|t / 5|t|f|t|t|8|8|none|t|t|t"),
+        ("SELECT count(DISTINCT x) FROM w1", "4"),
+        ("SET app.tenant = 'word'", ""),
+        ("INSERT INTO w1 (id) VALUES (6)", "!22P02 invalid input syntax for type integer: \"word\""),
+        ("SET app.tenant = '9'", ""),
+        ("ALTER TABLE w1 ADD g int DEFAULT current_setting('app.tenant')::int", ""),
+        ("ALTER TABLE w1 ADD h text NOT NULL DEFAULT current_user", ""),
+        ("ALTER TABLE w1 ALTER n SET DEFAULT current_setting('app.none')", ""),
+        ("INSERT INTO w1 (id) VALUES (7)", "!42704 unrecognized configuration parameter \"app.none\""),
+        ("ALTER TABLE w1 ALTER n SET DEFAULT session_user", ""),
+        ("SET app.tenant = '10'", ""),
+        ("INSERT INTO w1 (id) VALUES (8) RETURNING t, f, g, n = session_user", "10|10|10|t"),
+        ("SELECT id, g, h = current_user FROM w1 ORDER BY id", "1|9|t / 2|9|t / 3|9|t / 4|9|t / 5|9|t / 8|10|t"),
+        ("CREATE FUNCTION owner() RETURNS text LANGUAGE sql STABLE SECURITY DEFINER AS $$ SELECT 'o' $$", ""),
+        ("INSERT INTO w1 (id) VALUES (9) RETURNING who = current_user", "t"),
+    ])
+    .await;
+}
+
+/// A `DEFAULT` may read no column, and says what is wrong with its constant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_default_that_reads_a_column_is_refused() {
+    in_order(&[""], &[
+        ("CREATE TABLE q1 (id int, v int DEFAULT id)", "!0A000 cannot use column reference in DEFAULT expression"),
+        ("CREATE TABLE q1 (id int, v text DEFAULT upper(id))", "!0A000 cannot use column reference in DEFAULT expression"),
+        ("CREATE TABLE q1 (id int, v int DEFAULT 'zz')", "!22P02 invalid input syntax for type integer: \"zz\""),
+        ("CREATE TABLE q1 (id int)", ""),
+        ("ALTER TABLE q1 ADD v int DEFAULT id + 1", "!0A000 cannot use column reference in DEFAULT expression"),
+        ("ALTER TABLE q1 ADD v int DEFAULT 'zz'", "!22P02 invalid input syntax for type integer: \"zz\""),
+        ("ALTER TABLE q1 ALTER id SET DEFAULT id", "!0A000 cannot use column reference in DEFAULT expression"),
+        ("ALTER TABLE q1 ALTER id SET DEFAULT 'zz'", "!22P02 invalid input syntax for type integer: \"zz\""),
+    ])
+    .await;
+}

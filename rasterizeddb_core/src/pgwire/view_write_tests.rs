@@ -1940,7 +1940,7 @@ async fn a_view_written_another_way_is_written_the_same() {
             (
                 "",
                 "ALTER TABLE d ALTER a SET DEFAULT 'word'",
-                "22P02 invalid DEFAULT 'word': invalid input syntax for type integer: \"word\"",
+                "22P02 invalid input syntax for type integer: \"word\"",
             ),
             ("", "INSERT INTO d (id) VALUES (2)", "INSERT 0 1"),
             ("", "SELECT * FROM d WHERE id = 2", "2|7|8; SELECT 1"),

@@ -2062,6 +2062,16 @@ pub(crate) fn with_user(sql: &str, user: &str) -> Option<String> {
     session_values::with_user(sql, user)
 }
 
+/// [`session_values::put_in`], for `rql::table_defaults`.
+pub(crate) fn with_session_values(sql: &str, xact: u64) -> Option<Result<String, (&'static str, String)>> {
+    session_values::put_in(sql, xact)
+}
+
+/// [`session_values::stand_ins`], for `rql::table_defaults`.
+pub(crate) fn with_session_stand_ins(sql: &str) -> Option<String> {
+    session_values::stand_ins(sql)
+}
+
 /// [`session_values::names_any`], for `rql::table_defaults`.
 pub(crate) fn names_session_values(sql: &str) -> bool {
     session_values::names_any(sql)
@@ -14296,6 +14306,8 @@ where
     // Who runs it, for the ledger's statements and a vault's read audit
     // (`ledger_hooks::session`).
     let who = (state.principal.name.clone(), state.principal.superuser);
+    // What a DEFAULT may ask of the session (`table_defaults`).
+    let kept = session_values::kept_for(state, stmt);
     // A temporary table is described under its real name.
     let described = if resolved { None } else { temp_tables::rewrite(&state.temp_tables, stmt) };
     let tx = state.current_tx();
@@ -14308,7 +14320,10 @@ where
                 database,
                 described.as_deref().unwrap_or(stmt),
                 tx,
-                Box::pin(execute_single_statement_unscoped(database, state, stream, stmt, result_formats, omit_description)),
+                session_values::keeping(
+                    kept,
+                    Box::pin(execute_single_statement_unscoped(database, state, stream, stmt, result_formats, omit_description)),
+                ),
             ),
         ),
     )

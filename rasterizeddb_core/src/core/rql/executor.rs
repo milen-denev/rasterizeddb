@@ -28033,7 +28033,7 @@ async fn execute_alter_table_action(
             let (mut default, mut default_written) = (default, None);
             if let Some(expression) = default.as_mut() {
                 if let Err(e) =
-                    Box::pin(crate::core::rql::stored_calls::declare(database, expression, &mut default_written, tx)).await
+                    Box::pin(crate::core::rql::stored_calls::declare_default(database, expression, &mut default_written, tx)).await
                 {
                     return ddl_error(&e);
                 }
@@ -28316,7 +28316,9 @@ async fn execute_alter_table_action(
                 // A default that reads a table: one value for every row
                 // there, and the peers are sent it.
                 let mut filled = one_value;
-                if let Some(expression) = default.as_deref().filter(|_| default_written.is_some() && filled.is_none() && row_count > 0) {
+                // (The deleted rows, written again too, have no session to ask.)
+                let to_fill = |e: &&str| row_count > 0 || crate::core::rql::table_defaults::asks_the_session(e);
+                if let Some(expression) = default.as_deref().filter(|_| default_written.is_some() && filled.is_none()).filter(to_fill) {
                     let declared = crate::core::rql::column_default::ColumnDefault {
                         column: name.clone(),
                         expression: expression.to_string(),
@@ -29291,7 +29293,7 @@ async fn execute_alter_table_action(
             // The offset first, so that both texts kept have it.
             let mut stored = expression.as_deref().map(|e| default_in_this_zone(e, instant)).unwrap_or_default();
             if expression.is_some()
-                && let Err(e) = Box::pin(crate::core::rql::stored_calls::declare(database, &mut stored, &mut written, tx)).await
+                && let Err(e) = Box::pin(crate::core::rql::stored_calls::declare_default(database, &mut stored, &mut written, tx)).await
             {
                 return ddl_error(&e);
             }
