@@ -410,9 +410,23 @@ pub struct TransactionFamily {
         StdArc<crate::replication::Replication>,
         StdArc<TransactionManager>,
     )>,
+    /// Its place in the change stream, given to the replication slots only
+    /// once the commit is durable: with the record above, by publishing or
+    /// by the drop. One that was aborted instead is not given.
+    #[cfg(feature = "logical_replication")]
+    streamed: Option<(crate::core::mvcc::TxId, crate::core::cdc::Prepared, StdArc<TransactionManager>)>,
 }
 
 impl TransactionFamily {
+    #[cfg(feature = "logical_replication")]
+    fn release_streamed(&mut self) {
+        if let Some((root, streamed, transactions)) = self.streamed.take()
+            && transactions.outcome(root) == crate::core::mvcc::TxOutcome::Committed
+        {
+            streamed.release();
+        }
+    }
+
     /// Every id, whether or not its writes survived.
     pub fn ids(&self) -> Vec<crate::core::mvcc::TxId> {
         self.members.iter().map(|(id, _)| *id).collect()
@@ -421,6 +435,8 @@ impl TransactionFamily {
 
 impl Drop for TransactionFamily {
     fn drop(&mut self) {
+        #[cfg(feature = "logical_replication")]
+        self.release_streamed();
         let Some((root, replication, transactions)) = self.record.take() else {
             return;
         };
@@ -2625,7 +2641,8 @@ impl Database {
         self.prepare_replication(tx, &mut family)?;
         // The change stream's place in the commit order, taken before the
         // commit is visible (a later writer of the same rows prepares after
-        // it) and released once it is.
+        // it) and released once it is durable, by the family. A statement
+        // may be stopped here only while no other node was told of it.
         #[cfg(feature = "logical_replication")]
         let streamed = if crate::core::cdc::active() {
             let members: Vec<(crate::core::mvcc::TxId, bool)> = self
@@ -2634,15 +2651,19 @@ impl Database {
                 .into_iter()
                 .map(|id| (id, self.transactions.outcome(id) != crate::core::mvcc::TxOutcome::Aborted))
                 .collect();
-            crate::core::cdc::prepare_for(self, tx, &members)?
+            #[cfg(feature = "sharding_raft")]
+            let alone = proposed.is_none() && certified.is_none();
+            #[cfg(not(feature = "sharding_raft"))]
+            let alone = true;
+            crate::core::cdc::prepare_for(self, tx, &members, alone && !self.replication.is_active())?
         } else {
             None
         };
-        let committed = self.commit_family(tx, family);
         #[cfg(feature = "logical_replication")]
-        if let Some(streamed) = streamed {
-            streamed.release();
+        {
+            family.streamed = streamed.map(|s| (tx, s, self.transactions.clone()));
         }
+        let committed = self.commit_family(tx, family);
         #[cfg(feature = "sharding_raft")]
         if let Some(index) = certified {
             crate::core::shard::certified::own_settled(index);
@@ -2871,6 +2892,19 @@ impl Database {
     /// time. The message leads with SQLSTATE 08007, for the client.
     #[must_use = "under strict replication a commit the peers missed must reach the client"]
     pub async fn publish_transaction(&self, mut family: TransactionFamily) -> Result<(), String> {
+        #[cfg(feature = "logical_replication")]
+        if family.streamed.is_some() {
+            // Under `synchronous_commit = off` the commit is not on disk yet,
+            // and a durable slot's consumer would keep what a crash took back.
+            // Nothing is left to sync otherwise.
+            if crate::core::cdc::is_spooled(self.id)
+                && let Err(e) = self.sync_own_location()
+            {
+                error!("Could not make a transaction durable, so no replication slot is told of it before the next start: {}", e);
+                family.streamed = None;
+            }
+            family.release_streamed();
+        }
         if let Some((root, replication, _)) = family.record.take() {
             return replication.publish_prepared(root).await;
         }
@@ -2901,6 +2935,8 @@ impl Database {
             return TransactionFamily {
                 members: vec![(tx, true)],
                 record: None,
+                #[cfg(feature = "logical_replication")]
+                streamed: None,
             };
         }
 
@@ -2912,6 +2948,8 @@ impl Database {
                 .map(|id| (id, self.transactions.outcome(id) != TxOutcome::Aborted))
                 .collect(),
             record: None,
+            #[cfg(feature = "logical_replication")]
+            streamed: None,
         }
     }
 
@@ -2922,6 +2960,10 @@ impl Database {
         // Read before the abort: nothing prunes the parent map today, but
         // relying on that would make this quietly wrong the day something does.
         let family = self.family_of(tx);
+        // Its savepoints' changes too, which `family` lists only where this
+        // node replicates: they stayed in memory for good.
+        #[cfg(feature = "logical_replication")]
+        let streamed = if crate::core::cdc::active() { self.transactions.family_of(tx) } else { Default::default() };
         self.transactions.abort(tx);
         self.transactions.ssi.aborted(tx);
         // Rows only, as in `commit_transaction`. An autocommit attempt that
@@ -2933,10 +2975,8 @@ impl Database {
         self.replication.on_abort_family(&family.ids());
         crate::core::rql::deferred_constraints::forget(self.id, tx);
         #[cfg(feature = "logical_replication")]
-        if crate::core::cdc::active() {
-            for id in family.ids() {
-                crate::core::cdc::discard(self.id, id);
-            }
+        for id in streamed {
+            crate::core::cdc::discard(self.id, id);
         }
     }
 

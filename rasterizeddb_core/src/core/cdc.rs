@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
+use crate::core::cdc_large::{self, Changes, Merged, Stored, StoredReader, Whole};
 use crate::core::cdc_spool::{self, Cursor, Spool, StoredSlot};
 
 use dashmap::DashMap;
@@ -55,7 +56,7 @@ pub enum Raw {
 }
 
 impl Raw {
-    fn table(&self) -> &str {
+    pub(crate) fn table(&self) -> &str {
         match self {
             Raw::Insert { table, .. } | Raw::Delete { table, .. } | Raw::Update { table, .. } => table,
         }
@@ -66,7 +67,7 @@ impl Raw {
 static SLOT_COUNT: AtomicUsize = AtomicUsize::new(0);
 static SEQ: AtomicU64 = AtomicU64::new(0);
 /// `(database id, writing transaction)` → its ops with their order.
-static BUFFER: LazyLock<DashMap<(u64, TxId), Vec<(u64, Raw)>>> = LazyLock::new(DashMap::new);
+static BUFFER: LazyLock<DashMap<(u64, TxId), Changes>> = LazyLock::new(DashMap::new);
 /// Slots by database and name. Names are unique in the process, as in a
 /// PostgreSQL cluster ([`name_taken`]), except where the databases are
 /// different customers': there each has names of its own.
@@ -99,6 +100,11 @@ static PER_DATABASE: LazyLock<DashMap<u64, usize>> = LazyLock::new(DashMap::new)
 
 fn has_slot(database: u64) -> bool {
     PER_DATABASE.contains_key(&database)
+}
+
+/// Whether `database` has a durable slot.
+pub fn is_spooled(database: u64) -> bool {
+    SPOOLS.contains_key(&database)
 }
 
 fn count_slot(database: u64, added: bool) {
@@ -143,8 +149,24 @@ pub fn record(database: u64, tx: TxId, raw: Raw) {
         return;
     }
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    BUFFER.entry((database, tx)).or_default().push((seq, raw));
+    let waiting = BUFFER.entry((database, tx)).or_default().push(seq, raw);
+    // Past what a transaction may hold in memory it waits on disk, where
+    // the database has a spool to lie beside.
+    if waiting >= SPILL_LEAST
+        && let Some(spool) = SPOOLS.get(&database).map(|s| s.value().clone())
+        && waiting >= spool.spill_at()
+    {
+        cdc_large::spill(&spool.dir, tx, |with| {
+            if let Some(mut changes) = BUFFER.get_mut(&(database, tx)) {
+                with(&mut changes);
+            }
+        });
+    }
 }
+
+/// Below this a transaction's changes stay in memory whatever the spool
+/// says: the question itself is not asked for a short one.
+const SPILL_LEAST: usize = 64 << 10;
 
 /// The database id a table's cache scope names (`"<db_id>\0…"`).
 pub fn database_of_scope(scope: &str) -> Option<u64> {
@@ -177,6 +199,10 @@ pub fn image_of_write(w: &crate::core::row::row::RowWrite) -> Image {
 pub fn discard(database: u64, tx: TxId) {
     if !BUFFER.is_empty() {
         BUFFER.remove(&(database, tx));
+    }
+    // One that failed after its record was written.
+    if let Some(spool) = SPOOLS.get(&database).map(|s| s.value().clone()) {
+        spool.drop_large(|root| root == tx);
     }
 }
 
@@ -229,19 +255,57 @@ pub struct Transaction {
     pub xid: u32,
     /// Microseconds since the Unix epoch.
     pub commit_micros: i64,
-    pub changes: Vec<Change>,
+    /// Empty where they are `stored`: [`Self::read`] gives either.
+    pub(crate) changes: Vec<Change>,
+    /// Those of a transaction too large to hold.
+    stored: Option<Stored>,
     bytes: usize,
+}
+
+/// A transaction's changes, some at a time.
+pub enum ChangeReader<'a> {
+    Held(Option<&'a [Change]>),
+    Stored(StoredReader),
+}
+
+impl<'a> ChangeReader<'a> {
+    /// The next of them, `None` after the last. An error ends them before
+    /// the last: the transaction was not read whole, and is not to be
+    /// reported as if it were.
+    pub fn next_block(&mut self) -> io::Result<Option<std::borrow::Cow<'a, [Change]>>> {
+        match self {
+            ChangeReader::Held(changes) => Ok(changes.take().map(std::borrow::Cow::Borrowed)),
+            ChangeReader::Stored(reader) => Ok(reader.next_block()?.map(std::borrow::Cow::Owned)),
+        }
+    }
 }
 
 impl Transaction {
     /// A transaction read back from the spool.
     pub(crate) fn rebuilt(lsn: u64, xid: u32, commit_micros: i64, changes: Vec<Change>) -> Transaction {
         let bytes = 64 + changes.iter().map(change_bytes).sum::<usize>();
-        Transaction { lsn, xid, commit_micros, changes, bytes }
+        Transaction { lsn, xid, commit_micros, changes, stored: None, bytes }
+    }
+
+    /// One whose changes stay on disk.
+    pub(crate) fn stored(lsn: u64, xid: u32, commit_micros: i64, stored: Stored) -> Transaction {
+        Transaction { lsn, xid, commit_micros, changes: Vec::new(), stored: Some(stored), bytes: 1024 }
+    }
+
+    /// What it takes in memory, about.
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn read(&self) -> ChangeReader<'_> {
+        match &self.stored {
+            Some(stored) => ChangeReader::Stored(stored.read()),
+            None => ChangeReader::Held(Some(&self.changes)),
+        }
     }
 }
 
-fn change_bytes(change: &Change) -> usize {
+pub(crate) fn change_bytes(change: &Change) -> usize {
     match change {
         Change::Insert { new, .. } => tuple_bytes(new),
         Change::Delete { old, .. } => tuple_bytes(old),
@@ -402,11 +466,20 @@ impl Slot {
             // consumer starting again from what it confirmed).
             let upto = q.memory_from - 1;
             let q = &mut *q;
-            out = self.read_spool(from, upto, limit, &mut q.cursor)?.0;
+            let (got, end) = self.read_spool(from, upto, limit, &mut q.cursor)?;
+            if !end {
+                return Ok(got);
+            }
+            out = got;
         }
         let rest = limit.saturating_sub(out.len());
         out.extend(q.transactions.iter().filter(|t| t.lsn >= from).take(rest).cloned());
         Ok(out)
+    }
+
+    /// The last position the slot can be read to now.
+    pub fn horizon(&self) -> u64 {
+        released(self.database)
     }
 
     fn read_spool(&self, from: u64, upto: u64, limit: usize, cursor: &mut Option<Cursor>) -> Result<(Vec<Arc<Transaction>>, bool), String> {
@@ -795,7 +868,7 @@ pub fn recover(database: &crate::core::database::Database) {
     for old in stale {
         SPOOLS.remove(&old);
     }
-    let spool = match Spool::open(&dir) {
+    let spool = match cdc_large::clear(&dir).and_then(|()| Spool::open(&dir)) {
         Ok(s) => Arc::new(s),
         Err(e) => {
             log::error!("change stream: the spool of {} could not be opened, and its replication slots are not: {e}", database.name);
@@ -803,6 +876,9 @@ pub fn recover(database: &crate::core::database::Database) {
         }
     };
     let top = spool.max_lsn().unwrap_or(0).max(stored.iter().map(|s| s.confirmed.max(s.created_at)).max().unwrap_or(0));
+    // Written and never committed. One whose end cannot be read stays: it is
+    // asked again when a slot comes to it.
+    spool.drop_large(|root| matches!(database.transactions.recorded_outcome(root), Ok(crate::core::mvcc::TxOutcome::Aborted)));
     SPOOLS.insert(database.id, spool);
     RELEASED.entry(database.id).and_modify(|r| *r = (*r).max(top)).or_insert(top);
     {
@@ -909,6 +985,7 @@ impl Order {
 
 /// A transaction about to commit, holding its place in the order. Released
 /// once the commit is visible; dropped unreleased, it gives the place up.
+#[derive(Debug)]
 pub struct Prepared {
     seq: u64,
     database: u64,
@@ -930,25 +1007,68 @@ pub fn prepare(
     schema_of: impl Fn(&str) -> Option<Arc<RelationDesc>>,
     decode_with: impl Fn(&str, &Image) -> Option<Tuple>,
 ) -> io::Result<Option<Prepared>> {
+    prepare_stoppable(database, root, members, schema_of, decode_with, false)
+}
+
+/// [`prepare`], ended by the statement's timeout or cancellation where
+/// `may_stop`: only while nobody has been told of the commit yet.
+fn prepare_stoppable(
+    database: u64,
+    root: TxId,
+    members: &[(TxId, bool)],
+    schema_of: impl Fn(&str) -> Option<Arc<RelationDesc>>,
+    decode_with: impl Fn(&str, &Image) -> Option<Tuple>,
+    may_stop: bool,
+) -> io::Result<Option<Prepared>> {
     if BUFFER.is_empty() {
         return Ok(None);
     }
-    let mut all: Vec<(u64, Raw)> = Vec::new();
+    let mut kept: Vec<Changes> = Vec::new();
     for &(tx, survived) in members {
-        if let Some((_, ops)) = BUFFER.remove(&(database, tx))
+        if let Some((_, changes)) = BUFFER.remove(&(database, tx))
             && survived
         {
-            all.extend(ops);
+            kept.push(changes);
         }
     }
-    if all.is_empty() || !has_slot(database) {
+    if !has_slot(database) {
         return Ok(None);
     }
-    all.sort_by_key(|(seq, _)| *seq);
+    if let Some(e) = kept.iter().find_map(|c| c.failed()) {
+        return Err(io::Error::other(format!("53100: the transaction's changes could not be kept for the replication slots: {e}")));
+    }
+    kept.retain(|c| !c.is_empty());
+    if kept.is_empty() {
+        return Ok(None);
+    }
+    // Looked for under the order's lock (see `create_slot`).
+    let spool = {
+        let _o = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        SPOOLS.get(&database).map(|s| s.value().clone())
+    };
+    let spilled = kept.iter().any(Changes::spilled);
+    if let Some(spool) = &spool
+        && (spilled || kept.iter().map(Changes::bytes).sum::<usize>() > spool.spill_at())
+    {
+        return crate::core::wal::blocking_io(|| prepare_large(database, root, spool, kept, &schema_of, &decode_with, may_stop));
+    }
+    let all: Vec<Raw> = if spilled {
+        // Its spool has gone with the last durable slot.
+        let (_, mut merged) = Merged::of(kept)?;
+        let mut all = Vec::new();
+        while let Some(raw) = merged.next()? {
+            all.push(raw);
+        }
+        all
+    } else {
+        let mut all: Vec<(u64, Raw)> = kept.into_iter().flat_map(Changes::into_ops).collect();
+        all.sort_by_key(|(seq, _)| *seq);
+        all.into_iter().map(|(_, raw)| raw).collect()
+    };
     let mut rels: Vec<(String, Arc<RelationDesc>)> = Vec::new();
     let mut changes = Vec::with_capacity(all.len());
     let mut bytes = 64usize;
-    for (_, raw) in all {
+    for raw in all {
         let table = raw.table().to_string();
         let rel = match rels.iter().find(|(n, _)| *n == table) {
             Some((_, r)) => r.clone(),
@@ -958,50 +1078,27 @@ pub fn prepare(
                 r
             }
         };
-        let change = match raw {
-            Raw::Insert { new, .. } => decode_with(&table, &new).map(|new| Change::Insert { rel, new }),
-            Raw::Delete { old, .. } => decode_with(&table, &old).map(|old| Change::Delete { rel, old }),
-            Raw::Update { old, new, .. } => match (decode_with(&table, &old), decode_with(&table, &new)) {
-                (Some(old), Some(new)) => Some(Change::Update { rel, old, new }),
-                _ => None,
-            },
-        };
-        let Some(change) = change else { continue };
+        let Some(change) = decoded(raw, rel, &decode_with) else { continue };
         bytes += change_bytes(&change);
         changes.push(change);
     }
     if changes.is_empty() {
         return Ok(None);
     }
-    let commit_micros = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_micros() as i64)
-        .unwrap_or(0);
-    let place = || {
-        let mut o = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-        let seq = o.next;
-        o.next += 1;
-        o.pending.insert(seq, database);
-        (seq, o.base + seq)
-    };
+    let commit_micros = now_micros();
     let xid = root as u32;
-    // Looked for under the order's lock (see `create_slot`).
-    let spool = {
-        let _o = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-        SPOOLS.get(&database).map(|s| s.value().clone())
-    };
     let Some(spool) = spool else {
-        let (seq, lsn) = place();
-        return Ok(Some(Prepared { seq, database, transaction: Some(Transaction { lsn, xid, commit_micros, changes, bytes }) }));
+        let (seq, lsn) = place(database);
+        let transaction = Some(Transaction { lsn, xid, commit_micros, changes, stored: None, bytes });
+        return Ok(Some(Prepared { seq, database, transaction }));
     };
     // The place is taken under the spool's append lock: records are in
     // position order in their files. A failed append drops what `place`
     // made, which gives the place up.
     let encoded = cdc_spool::encode_changes(xid, commit_micros, &changes);
-    cdc_spool::fits(encoded.len())?;
     let (prepared, mark) = spool.append(|| {
-        let (seq, lsn) = place();
-        let prepared = Prepared { seq, database, transaction: Some(Transaction { lsn, xid, commit_micros, changes, bytes }) };
+        let (seq, lsn) = place(database);
+        let prepared = Prepared { seq, database, transaction: Some(Transaction { lsn, xid, commit_micros, changes, stored: None, bytes }) };
         (prepared, lsn, root, encoded)
     })?;
     // Dropped on failure, as above.
@@ -1009,14 +1106,101 @@ pub fn prepare(
     Ok(Some(prepared))
 }
 
+/// Takes the next place in the commit order: its number and its position.
+fn place(database: u64) -> (u64, u64) {
+    let mut o = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let seq = o.next;
+    o.next += 1;
+    o.pending.insert(seq, database);
+    (seq, o.base + seq)
+}
+
+fn now_micros() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as i64)
+        .unwrap_or(0)
+}
+
+/// `raw`, a change of `rel`, as text.
+fn decoded(raw: Raw, rel: Arc<RelationDesc>, decode_with: &impl Fn(&str, &Image) -> Option<Tuple>) -> Option<Change> {
+    Some(match raw {
+        Raw::Insert { table, new } => Change::Insert { rel, new: decode_with(&table, &new)? },
+        Raw::Delete { table, old } => Change::Delete { rel, old: decode_with(&table, &old)? },
+        Raw::Update { table, old, new } => {
+            let old = decode_with(&table, &old)?;
+            Change::Update { rel, old, new: decode_with(&table, &new)? }
+        }
+    })
+}
+
+/// [`prepare`] of a transaction too large to hold: read, decoded and written
+/// a change at a time, and given its place once that is on disk. No lock is
+/// held meanwhile, so other commits go on.
+fn prepare_large(
+    database: u64,
+    root: TxId,
+    spool: &Spool,
+    kept: Vec<Changes>,
+    schema_of: &impl Fn(&str) -> Option<Arc<RelationDesc>>,
+    decode_with: &impl Fn(&str, &Image) -> Option<Tuple>,
+    may_stop: bool,
+) -> io::Result<Option<Prepared>> {
+    let (tables, mut merged) = Merged::of(kept)?;
+    let rels: Vec<(String, Arc<RelationDesc>)> = tables.into_iter().filter_map(|t| schema_of(&t).map(|r| (t, r))).collect();
+    let xid = root as u32;
+    let commit_micros = now_micros();
+    let told = rels.iter().map(|(_, r)| r.clone()).collect();
+    let mut whole = Whole::new(&spool.dir, spool.record_limit(), root, xid, commit_micros, told)?;
+    let mut read = 0u64;
+    while let Some(raw) = merged.next()? {
+        read += 1;
+        if may_stop && read % 1024 == 0 {
+            crate::core::cancel::go_on().map_err(io::Error::other)?;
+        }
+        // In the order of their names, as the set of them was.
+        let Ok(at) = rels.binary_search_by(|(name, _)| name.as_str().cmp(raw.table())) else { continue };
+        if let Some(change) = decoded(raw, rels[at].1.clone(), decode_with) {
+            whole.put(at as u16, &change)?;
+        }
+    }
+    drop(merged);
+    if whole.count() == 0 {
+        return Ok(None);
+    }
+    whole.finish()?;
+    // A failure drops what `place` made, which gives the place up.
+    let (mut prepared, stored) = spool.adopt(whole, || {
+        let (seq, lsn) = place(database);
+        let transaction = Some(Transaction { lsn, xid, commit_micros, changes: Vec::new(), stored: None, bytes: 0 });
+        (Prepared { seq, database, transaction }, lsn)
+    })?;
+    if let Some(t) = prepared.transaction.take() {
+        prepared.transaction = Some(Transaction::stored(t.lsn, xid, commit_micros, stored));
+    }
+    Ok(Some(prepared))
+}
+
 /// [`prepare`] against a database's live schemas.
-pub fn prepare_for(database: &crate::core::database::Database, root: TxId, members: &[(TxId, bool)]) -> io::Result<Option<Prepared>> {
-    prepare(
+pub fn prepare_for(database: &crate::core::database::Database, root: TxId, members: &[(TxId, bool)], may_stop: bool) -> io::Result<Option<Prepared>> {
+    // Asked once for each table and not for each row.
+    let known: std::cell::RefCell<std::collections::HashMap<String, Option<crate::core::database::Relation>>> = Default::default();
+    let relation = |table: &str| {
+        let mut known = known.borrow_mut();
+        if let Some(found) = known.get(table) {
+            return found.clone();
+        }
+        let found = database.relation(table);
+        known.insert(table.to_string(), found.clone());
+        found
+    };
+    prepare_stoppable(
         database.id,
         root,
         members,
-        |table| database.relation(table).map(|r| Arc::new(describe(r.schema()))),
-        |table, image| database.relation(table).map(|r| decode(r.schema(), image)),
+        |table| relation(table).map(|r| Arc::new(describe(r.schema()))),
+        |table, image| relation(table).map(|r| decode(r.schema(), image)),
+        may_stop,
     )
 }
 
@@ -1232,6 +1416,16 @@ pub fn parse_lsn(text: &str) -> Option<u64> {
     let (hi, lo) = text.trim().split_once('/')?;
     Some((u64::from_str_radix(hi, 16).ok()? << 32) | u64::from_str_radix(lo, 16).ok()?)
 }
+
+/// Lower limits for `database`'s spool, for a test without gigabytes.
+#[cfg(test)]
+pub(crate) fn set_spool_limits(database: u64, spill_at: usize, record: u64) {
+    SPOOLS.get(&database).expect("the database has a durable slot").set_limits(spill_at, record);
+}
+
+#[cfg(test)]
+#[path = "cdc_large_tests.rs"]
+mod large_tests;
 
 #[cfg(test)]
 mod tests {

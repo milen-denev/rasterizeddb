@@ -2378,7 +2378,7 @@ Refused by name rather than run in part:
   `n_tup_upd`, the vacuum columns and `pg_stat_database`'s `tup_*` are still
   NULL. `n_live_tup` leaves out rows of rolled-back inserts.
 - **Logical replication**: publications, logical replication slots and a
-  `pgoutput` / `test_decoding` walsender; slots live in memory
+  `pgoutput` / `test_decoding` walsender; slots are durable unless made `TEMPORARY`
   (`docs/logical-replication.md`).
 - **Vector search**: pgvector's type, operators and functions; `USING hnsw`
   / `ivfflat` build an in-memory HNSW graph whose shape is saved beside the
