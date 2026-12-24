@@ -1394,6 +1394,15 @@ fn holder(id: u64) -> String {
     if id == u64::MAX { "a row".to_string() } else { format!("row {id}") }
 }
 
+/// A key's value as an error shows it: a literal, but for a boolean, which is
+/// `t` or `f` as a client reads one.
+fn shown_value(field: &SchemaField, value: &[u8]) -> String {
+    if field.db_type == DbType::BOOL {
+        return if value.first().is_some_and(|b| *b != 0) { "'t'" } else { "'f'" }.to_string();
+    }
+    crate::core::rql::subquery::stored_value_literal(field, value).unwrap_or_else(|| format!("{value:02x?}"))
+}
+
 /// What one UPDATE has already written, for its uniqueness checks.
 ///
 /// The check probes the table through its index or filter, whose
@@ -4394,8 +4403,7 @@ impl<S: StorageIO> Table<S> {
                 }
                 // The value, as a table-level key's message names it (the
                 // TDS front end shows it: `The duplicate key value is (1).`).
-                let rendered = crate::core::rql::subquery::stored_value_literal(field, value)
-                    .unwrap_or_else(|| format!("{:02x?}", value));
+                let rendered = shown_value(field, value);
                 let updated = exclude_id.map(|id| format!("; the row being updated is {}", id)).unwrap_or_default();
                 violations.push(
                     vec![field.name.clone()],
@@ -4421,7 +4429,7 @@ impl<S: StorageIO> Table<S> {
                         "duplicate key value violates unique constraint \"{}\" (an earlier row of this statement holds it): {} = {}",
                         self.column_constraint_name(&field.name),
                         field.name,
-                        crate::core::rql::subquery::stored_value_literal(field, value).unwrap_or_else(|| format!("{value:02x?}"))
+                        shown_value(field, value)
                     ),
                 );
             }
@@ -4568,8 +4576,7 @@ impl<S: StorageIO> Table<S> {
         tuple
             .iter()
             .map(|(field, value)| {
-                let rendered = crate::core::rql::subquery::stored_value_literal(field, value)
-                    .unwrap_or_else(|| format!("{:02x?}", value));
+                let rendered = shown_value(field, value);
                 // An expression of a unique index is kept in a hidden
                 // column: the client reads the expression it wrote.
                 format!("{} = {}", crate::core::rql::expression_key::shown(&field.name, &self.schema.generated), rendered)

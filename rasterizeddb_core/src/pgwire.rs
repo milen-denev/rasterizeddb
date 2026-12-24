@@ -41,6 +41,7 @@ mod sequence_statements;
 mod column_origins;
 mod type_resolver;
 mod error_position;
+mod told_keys;
 mod undefined_names;
 mod type_statements;
 mod routine_statements;
@@ -9967,6 +9968,12 @@ where
         _ => None,
     };
     let message = null_message.as_deref().unwrap_or(message);
+    // A duplicate's key, to whom it is told.
+    let short_message = match state.catalog.get(&state.database_name) {
+        Some(database) if sqlstate == "23505" => Box::pin(told_keys::shortened(&database, state, message)).await,
+        _ => None,
+    };
+    let message = short_message.as_deref().unwrap_or(message);
     // A type there is none of, in PostgreSQL's words (42704, 3F000).
     let missing = error_position::missing_type(&state.error_text, message, &|name| {
         state.catalog.get(&state.database_name).is_none_or(|d| {

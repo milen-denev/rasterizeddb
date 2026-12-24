@@ -99,10 +99,7 @@ impl<S: StorageIO> Table<S> {
         let shown = fields
             .iter()
             .zip(cells)
-            .map(|(f, cell)| {
-                let value = crate::core::rql::subquery::stored_value_literal(f, cell).unwrap_or_else(|| format!("{cell:02x?}"));
-                format!("{} = {value}", f.name)
-            })
+            .map(|(f, cell)| format!("{} = {}", f.name, shown_value(f, cell)))
             .join(", ");
         std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
