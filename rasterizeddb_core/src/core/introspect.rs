@@ -5497,8 +5497,10 @@ mod tests {
             assert_eq!(ok(sql), Introspect::Columns(stored.clone()), "{sql}");
         }
         assert_eq!(ok("SHOW TABLE STATS \"Mixed Case\""), Introspect::TableStats(stored));
-        assert_eq!(ok("SHOW COLUMNS FROM \"a.b\""), Introspect::Columns("a.b".into()));
-        assert_eq!(ok("SHOW COLUMNS FROM \"a\"\"b\""), Introspect::Columns("a\"b".into()));
+        // Punctuation is stored as stand-ins, as a space is
+        // (`sql_scan::stored_identifier`).
+        assert_eq!(ok("SHOW COLUMNS FROM \"a.b\""), Introspect::Columns("a_0x2e_b".into()));
+        assert_eq!(ok("SHOW COLUMNS FROM \"a\"\"b\""), Introspect::Columns("a_0x22_b".into()));
         // A view, as the session hands it over.
         assert_eq!(ok("SHOW COLUMNS FROM (SELECT a, ')' FROM t) AS v"), Introspect::Columns("v".into()));
         for sql in ["SHOW COLUMNS FROM a b", "SHOW COLUMNS FROM \"a\" b", "SHOW COLUMNS FROM (SELECT 1)", "SHOW COLUMNS FROM \"a"] {
