@@ -1412,6 +1412,8 @@ struct Written {
     /// The type the value gives its column, a cast NULL's too (not `text`,
     /// which any other type goes before).
     gives: Option<DbType>,
+    /// The length of a `character(n)`, zero of one that has none.
+    padded: Option<u32>,
 }
 
 fn written(text: &str) -> Result<Written, String> {
@@ -1424,7 +1426,7 @@ fn written(text: &str) -> Result<Written, String> {
         Err(e) => {
             let condition = format!("CASE WHEN ({text}) THEN true WHEN NOT ({text}) THEN false END");
             return match evaluated(&condition, "VALUES", true) {
-                Ok((value, _)) => Ok(Written { value, untyped: false, gives: Some(DbType::BOOL) }),
+                Ok((value, _)) => Ok(Written { value, untyped: false, gives: Some(DbType::BOOL), padded: None }),
                 Err(_) => Err(e),
             };
         }
@@ -1441,7 +1443,21 @@ fn written(text: &str) -> Result<Written, String> {
         (Value::Null, crate::core::rql::expr::Expr::NumericCast { .. }) => Some(DbType::DECIMAL),
         (Value::Null, _) => None,
     };
-    Ok(Written { value, untyped, gives: gives.filter(|t| *t != DbType::NULL) })
+    let padded = if untyped { None } else { crate::core::rql::expr::bpchar_width(&expr) };
+    Ok(Written { value, untyped, gives: gives.filter(|t| *t != DbType::NULL), padded })
+}
+
+/// The `character(n)` a text column of a `VALUES` list is: the first of its
+/// typed values says so, and all of them the length, which is zero where they
+/// differ or a string without a type is among them.
+fn padded_column<'a>(column: impl Iterator<Item = &'a Written> + Clone) -> Option<u32> {
+    let length = column.clone().find_map(|w| match (w.padded, &w.gives) {
+        (Some(n), _) => Some(Some(n)),
+        (None, Some(_)) => Some(None),
+        (None, None) => None,
+    })??;
+    let same = column.clone().all(|w| w.padded == Some(length) || (!w.untyped && matches!(w.value, Value::Null)));
+    Some(if same { length } else { 0 })
 }
 
 /// The type of a `VALUES` column whose typed values are of `types`, as
@@ -1525,7 +1541,14 @@ fn values(rows: &[Vec<String>]) -> Result<Computed, String> {
         for r in evaluated.iter_mut() {
             fit(&mut r[c], &ty)?;
         }
-        let sql = values_sql_type(&ty, one_scale(evaluated.iter().map(|r| &r[c]))?);
+        let (ty, sql) = match padded_column(evaluated.iter().map(|r| &r[c])).filter(|_| ty == DbType::STRING) {
+            Some(0) => (DbType::BPCHAR(0), "BPCHAR".to_string()),
+            Some(n) => (DbType::bpchar(n), format!("CHAR({n})")),
+            None => {
+                let sql = values_sql_type(&ty, one_scale(evaluated.iter().map(|r| &r[c]))?);
+                (ty, sql)
+            }
+        };
         columns.push((format!("column{}", c + 1), ty, sql));
     }
     let rows = evaluated
@@ -1743,6 +1766,7 @@ mod tests {
         assert_eq!(of("('2026-01-01'::date, 1, 'x'), ('2026-01-01 10:00'::timestamp, '2', NULL)"), "TIMESTAMP|INTEGER|TEXT");
         assert_eq!(of("(1.50, 1.50, 1), (2.25, 2, 3000000000)"), "NUMERIC(38,2)|NUMERIC|BIGINT");
         assert_eq!(of("('{1,2}'::int[]), ('{3}')"), "INTEGER[]");
+        assert_eq!(of("('a'::char(3), 'a'::char(3), 'a'::text), (NULL, 'b', 'b'::char(3))"), "CHAR(3)|BPCHAR|TEXT");
         assert!(types("SELECT * FROM (VALUES (1), (true)) v").unwrap_err().ends_with("cannot be matched"));
         assert!(types("SELECT * FROM (VALUES (1), (t.a)) v").unwrap_err().contains("LATERAL"));
     }

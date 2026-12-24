@@ -246,6 +246,8 @@ mod type_round8_tests;
 #[cfg(test)]
 mod type_round9_tests;
 #[cfg(test)]
+mod type_round10_tests;
+#[cfg(test)]
 mod error_detail_tests;
 #[cfg(test)]
 mod wire_type_tests;
