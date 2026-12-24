@@ -1265,13 +1265,72 @@ async fn run_subquery_answer(
         || crate::core::rql::set_branches::may_be_one(sql)
     {
         if let Some(materialized) = Box::pin(crate::core::rql::cte::materialize_derived(sql, database, tx)).await? {
-            let result =
-                run_subquery_scaled_boxed(&materialized.rewritten, database, tx, need).await;
+            let result = run_over_columns(&materialized.rewritten, database, tx, need).await;
             crate::core::rql::cte::drop_temps(database, &materialized.temps, tx).await;
             return result;
         }
     }
-    run_subquery_scaled_boxed(sql, database, tx, need).await
+    run_over_columns(sql, database, tx, need).await
+}
+
+/// [`run_subquery_scaled_boxed`], and, where the query reads a column-only
+/// table in a way the columnar engine does not compute, once more over a
+/// copy of the columns it reads, as a client's own query is
+/// (`columnar::exec::fallback`): a joined write whose source is a derived
+/// table is one.
+async fn run_over_columns(
+    sql: &str,
+    database: &Arc<Database>,
+    tx: TxId,
+    need: SubqueryNeed,
+) -> Result<(SubqueryAnswer, Option<Vec<u32>>), String> {
+    let answer = run_subquery_scaled_boxed(sql, database, tx, need).await;
+    #[cfg(feature = "columnar")]
+    {
+        let refused = match &answer {
+            Err(e)
+                if e.contains(crate::core::columnar::exec::fallback::REFUSAL)
+                    || e.contains("0A000: this statement is not supported on column-only table") =>
+            {
+                Some(e.clone())
+            }
+            _ => None,
+        };
+        if let Some(refused) = refused
+            && let Some(copied) = over_copies(sql, &refused, database, tx, need).await
+        {
+            return copied;
+        }
+    }
+    answer
+}
+
+/// The query as [`run_over_columns`] runs it the second time; `None` when it
+/// is not one copies help. Boxed, its type hidden: it runs a statement that
+/// may come here again.
+#[cfg(feature = "columnar")]
+#[allow(clippy::type_complexity)]
+fn over_copies<'a>(
+    sql: &'a str,
+    refused: &'a str,
+    database: &'a Arc<Database>,
+    tx: TxId,
+    need: SubqueryNeed,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Result<(SubqueryAnswer, Option<Vec<u32>>), String>>> + Send + 'a>> {
+    Box::pin(async move {
+        let why = refused.rsplit_once("does not run it (").map_or("it does not read it", |(_, w)| w.trim_end_matches(')'));
+        let text = match crate::core::columnar::exec::fallback::rewritten(database, sql, why).await? {
+            Ok(text) => text,
+            Err(e) => return Some(Err(e)),
+        };
+        let made = match crate::core::rql::cte::materialize(&text, database, tx).await {
+            Ok(made) => made?,
+            Err(e) => return Some(Err(e)),
+        };
+        let answer = run_subquery_scaled_boxed(&made.rewritten, database, tx, need).await;
+        crate::core::rql::cte::drop_temps(database, &made.temps, tx).await;
+        Some(answer)
+    })
 }
 
 /// [`run_subquery_scaled_body`], boxed and of an erased type: a statement
@@ -13896,6 +13955,27 @@ fn execute_attempt(
     } else {
         futures::future::Either::Right(attempt)
     })
+}
+
+/// Refuses an `UPDATE` of column-only `table` when it holds the settled rows
+/// of a settling table (`declared_partition_statements::settling`): its rule
+/// is that they change no more until `UNSETTLE TABLE` brings them back.
+async fn refuse_settled(database: &Arc<Database>, table: &str, tx: TxId) -> Result<(), String> {
+    for rules in ["__rdb_settling", "__rdb_settling_held"] {
+        if !database.has_table(rules) {
+            continue;
+        }
+        let sql = format!("SELECT tbl FROM {rules} WHERE settled = {}", crate::auth::quote(table));
+        let found = run_subquery(&sql, database, tx).await?;
+        if let Some(of) = found.first().and_then(|r| r.columns.first()) {
+            let of = String::from_utf8_lossy(of.data.into_slice()).into_owned();
+            return Err(format!(
+                "0A000: UPDATE is not supported on column-only table \"{table}\": it holds the settled rows of \"{of}\"; \
+                 UNSETTLE TABLE brings a row back to be changed"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The snapshot an `UPDATE`'s or a `DELETE`'s target rows are scanned under
@@ -33763,6 +33843,11 @@ async fn execute_with_need_inner(
                 return ddl_error(&e);
             }
 
+            let by_column = table.schema.special.is_column_only();
+            if by_column && let Err(e) = Box::pin(refuse_settled(&database, &table_name, tx)).await {
+                return ddl_error(&e);
+            }
+
             // One snapshot for the statement when its foreign keys need to know
             // which rows it changes: the rows judged and the rows written must
             // be the same rows. The one its reads took when it read first (a
@@ -33771,9 +33856,10 @@ async fn execute_with_need_inner(
             let foreign_keys_read =
                 update_needs_statement_snapshot(&database, &table.schema, &table_name, &update_plan);
             // With no foreign-key work, the target's snapshot is settled under
-            // its write lock (`statement_visibility_deferred`).
+            // its write lock (`statement_visibility_deferred`). (Not for a
+            // column-only table, as in the DELETE arm.)
             let statement_visibility = statement_snapshot_for(depth, || {
-                if foreign_keys_read { table.statement_visibility(tx) } else { table.statement_visibility_deferred(tx) }
+                if foreign_keys_read || by_column { table.statement_visibility(tx) } else { table.statement_visibility_deferred(tx) }
             })
             .or_else(|| foreign_keys_read.then(|| table.visibility_for(tx)));
             // What the foreign-key work reads under: only when it has any.
@@ -33879,7 +33965,9 @@ async fn execute_with_need_inner(
 
             // Nothing after the write can fail this statement: its outcome
             // may be logged ahead of the write's sync (`mvcc::commit_ahead`).
+            // (Nor a column-only table's, whose row groups are written apart.)
             let _ahead = (depth == 0
+                && !by_column
                 && !foreign_keys_read
                 && !returning_wanted
                 && keys_after_write.is_empty()
@@ -33888,15 +33976,16 @@ async fn execute_with_need_inner(
             .flatten();
             match crate::core::rql::declared_partitions::held_to(
                 bound,
-                table.update_rows_as_of(
+                crate::core::row::table::update_rows_routed(
+                    &table,
                     &update_plan.where_clause,
                     update_plan.query_row_fetch,
                     update_plan.updates,
                     &update_plan.expressions,
-                    None,
                     tx,
                     statement_visibility,
                     (returning_wanted || !keys_after_write.is_empty()).then_some(&mut before),
+                    update_plan.written.as_ref(),
                 ),
             )
             .await

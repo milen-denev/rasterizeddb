@@ -163,7 +163,7 @@ pub fn addressable(schema: &crate::core::row::schema::TableSchema) -> Result<(),
             return Ok(());
         }
         return Err(format!(
-            "0A000: DELETE is not supported on column-only table \"{name}\" in a Raft group yet (a drain deletes too): \
+            "0A000: UPDATE, DELETE and SELECT ... FOR UPDATE are not supported on column-only table \"{name}\" in a Raft group (a drain deletes too): \
              TRUNCATE empties it, and a partition that is dropped takes its rows"
         ));
     }

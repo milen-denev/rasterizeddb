@@ -21,10 +21,6 @@ async fn answer(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<String
 async fn all(db: &Arc<Database>, s: &mut Session, on: &str, cases: &[(&str, Result<&str, &str>)]) {
     let mut wrong = Vec::new();
     for (sql, expected) in cases {
-        // What follows reads what it would have written.
-        if on.contains("column_only") && sql.starts_with("UPDATE") {
-            break;
-        }
         let got = answer(db, s, sql).await;
         if got.as_deref().map_err(String::as_str) != *expected {
             wrong.push(format!("{sql}: {got:?}, not {expected:?}"));
@@ -205,9 +201,7 @@ async fn an_untyped_constant_takes_the_operators_type() {
             ("UPDATE u SET k = mod(b, '7'), iv = iv + '1 hour' WHERE k = 1", Ok("")),
             ("SELECT k, iv FROM u WHERE b = 10", Ok("3|1 day 01:00:00")),
         ];
-        // (Rows stored by column only are not updated: the last two.)
-        let kept = if using.contains("column_only") { cases.len() - 2 } else { cases.len() };
-        all(&db, &mut s, using, &cases[..kept]).await;
+        all(&db, &mut s, using, &cases).await;
     }
 }
 
@@ -233,8 +227,7 @@ async fn addresses_are_moved_and_measured() {
             ("UPDATE a SET i = i + 1", Ok("")),
             ("SELECT i FROM a ORDER BY k", Ok("10.0.0.6/24 / 10.0.0.10 / NULL")),
         ];
-        let kept = if using.contains("column_only") { cases.len() - 2 } else { cases.len() };
-        all(&db, &mut s, using, &cases[..kept]).await;
+        all(&db, &mut s, using, &cases).await;
     }
     let cases = [
         ("SELECT inet '10.0.0.5' - 1, inet '10.0.0.5' + 300, inet '10.0.0.5' - inet '10.0.0.9'", Ok("10.0.0.4|10.0.1.49|-4")),

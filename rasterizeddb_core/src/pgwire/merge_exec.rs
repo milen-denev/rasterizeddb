@@ -891,9 +891,6 @@ impl Run<'_> {
         let text = match (&chosen.clause.action, &chosen.target) {
             (Action::Nothing, _) | (Action::Update(_) | Action::Delete, None) => return Ok(Ok(())),
             (Action::Insert { .. }, _) => self.insert_text(chosen),
-            (Action::Delete, Some(row)) if self.schema.special.is_column_only() => {
-                return Box::pin(self.delete_untold(state, out, chosen, row)).await;
-            }
             (Action::Delete, Some(row)) => Ok(format!("DELETE FROM {} WHERE {} RETURNING *", self.target, self.named(row))),
             (Action::Update(_), Some(row)) => {
                 let set = if keyed { self.set_list(chosen) } else { Ok(chosen.set.clone()) };
@@ -950,26 +947,6 @@ impl Run<'_> {
             Ok(rows) => Ok(rows.rows.first().and_then(|r| r.first()).cloned().flatten().and_then(|n| n.parse().ok()).unwrap_or(0)),
             Err(e) => Err(failure(e)),
         })
-    }
-
-    /// A `DELETE` from a table that takes none with a `RETURNING`: the rows
-    /// are the ones it was asked to delete.
-    async fn delete_untold(&mut self, state: &mut SessionState, out: &mut Vec<u8>, chosen: &Chosen<'_>, row: &Values) -> io::Result<Result<(), Failure>> {
-        let text = format!("DELETE FROM {} WHERE {}", self.target, self.named(row));
-        let reply = match run_as_caller(self.database, state, &text, &[], true).await? {
-            Ok(reply) => reply,
-            Err(e) => return Ok(Err(e)),
-        };
-        if deleted(&reply) != Some(chosen.copies) {
-            return Ok(Err(changed_since()));
-        }
-        for _ in 0..chosen.copies {
-            let values = row.iter().map(|(_, v)| v.clone()).collect();
-            if let Err(e) = Box::pin(self.returned(state, out, chosen, values)).await? {
-                return Ok(Err(e));
-            }
-        }
-        Ok(Ok(()))
     }
 
     /// Counts the row `row` as written, and answers the `RETURNING` for it.
@@ -1113,13 +1090,6 @@ fn needs_a_key(merge: &Merge) -> Failure {
 
 fn changed_since() -> Failure {
     ("40001".into(), "could not serialize access due to concurrent update".into())
-}
-
-/// The count a `DELETE`'s reply ends with.
-fn deleted(reply: &[u8]) -> Option<usize> {
-    let at = memchr::memmem::rfind(reply, b"DELETE ")?;
-    let digits: Vec<u8> = reply[at + 7..].iter().copied().take_while(u8::is_ascii_digit).collect();
-    String::from_utf8(digits).ok()?.parse().ok()
 }
 
 #[allow(clippy::too_many_arguments)]

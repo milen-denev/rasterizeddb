@@ -24,6 +24,9 @@ pub struct UpdateRow {
     /// `CASE WHEN …`, a cast. Evaluated per row by the write path, since one
     /// value cannot stand for all of them.
     pub expressions: SmallVec<[(u32, crate::core::rql::expr::Expr); 8]>,
+    /// The condition as the statement spells it, and the alias the table
+    /// goes by in it: see `DeleteRow::written`.
+    pub written: Option<(String, Option<String>)>,
 }
 
 fn extract_where_columns(
@@ -560,6 +563,7 @@ fn parse_update_row(
     // Every qualifier names the target or its alias; one naming no relation
     // was dropped, so `SET v = 5 WHERE nosuch.id = 2` updated t's row 2.
     let own_qualifiers: Vec<String>;
+    let mut written_alias: Option<String> = None;
     {
         let words: Vec<&str> = before_set.split_whitespace().collect();
         let mut allowed = crate::core::sql_scan::relation_qualifiers(table_name, None);
@@ -567,6 +571,7 @@ fn parse_update_row(
             [_, _] => {}
             [_, _, alias] | [_, _, _, alias] if words.len() == 3 || words[2].eq_ignore_ascii_case("AS") => {
                 // Aliased, the table is known only by the alias.
+                written_alias = Some(alias.to_string());
                 allowed = crate::core::sql_scan::relation_qualifiers(table_name, Some(alias));
             }
             _ => {
@@ -859,6 +864,7 @@ fn parse_update_row(
     // names, `IN`/`BETWEEN`/`LIKE`, and the guards that keep a `NULL` row from
     // satisfying a comparison. Without it an ORM's `"users"."id" = …` reaches a
     // tokenizer that panics on the quote character.
+    let written = (!where_clause.is_empty()).then(|| (where_clause.to_string(), written_alias));
     let where_clause: String =
         match crate::core::tokenizer::predicate_rewrite::rewrite_scan_where(where_clause, schema) {
             Ok(clause) => clause,
@@ -894,6 +900,7 @@ fn parse_update_row(
         },
         updates,
         expressions,
+        written,
     })
 }
 

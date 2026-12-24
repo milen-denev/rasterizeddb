@@ -389,8 +389,8 @@ const ASSIGNED_REFUSED: &[Refusal] = &[
     ("UPDATE t SET arr[:] = '{7}' WHERE id = 4", "2202E", "array slice subscript must provide both boundaries"),
 ];
 
-/// An element of a document or an array, assigned; a column-only table takes
-/// no UPDATE.
+/// An element of a document or an array, assigned; a column-only table keeps
+/// no document.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_update_assigns_elements_of_documents_and_arrays() {
     let mut kinds = vec![""];

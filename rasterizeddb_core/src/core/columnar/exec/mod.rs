@@ -1058,7 +1058,7 @@ fn to_literal(s: &Scalar, ty: Ty, db: &DbType) -> Expr {
 pub type Hits = (std::sync::Arc<crate::core::columnar::group::GroupMeta>, Vec<bool>, super::store::Gone);
 
 /// The rows of column-only `table`'s row groups, as `visibility` sees them,
-/// that `where_sql` (the condition of a `DELETE`) is true for: each group
+/// that `where_sql` (the condition of an `UPDATE` or a `DELETE`) is true for: each group
 /// that holds any, with a flag a row. The rows outside the groups are not
 /// looked at. The condition is the columnar engine's to compute, whether or
 /// not the engine answers queries ([`enabled`]): no other executor reads the
@@ -1110,7 +1110,7 @@ async fn matching_rows_as(
         if told_as_is(why) {
             return why.to_string();
         }
-        format!("0A000: DELETE … WHERE on column-only table \"{of}\" is not supported for this condition: {why}")
+        format!("0A000: this condition of an UPDATE or a DELETE is not supported on column-only table \"{of}\", which holds more rows than the row executor is given: {why}")
     };
     let q = super::sql::parse_answered(&sql).map_err(|e| refused(&e))?;
     let wanted = plan::wanted_columns(&q);

@@ -1515,9 +1515,6 @@ pub async fn largest<S: StorageIO>(table: &Table<S>, field: &SchemaField, tx: u6
 /// in its row files. A snapshot that sees `tx` committed reads them there,
 /// any other in the groups: each row once. How many were moved.
 pub async fn move_back<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result<u64> {
-    use crate::core::row::row::{ColumnWritePayload, RowWrite};
-    use crate::core::rql::nullable;
-    use crate::memory_pool::MEMORY_POOL;
     if !table.schema.special.is_column_only() {
         return Ok(0);
     }
@@ -1532,89 +1529,231 @@ pub async fn move_back<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result<u6
     if groups.is_empty() {
         return Ok(0);
     }
-    let live = group_fields(&table.schema.fields);
-    let mut all: Vec<&SchemaField> = table.schema.fields.iter().collect();
-    all.sort_by_key(|f| f.write_order);
-    // Where each of a row's fields comes from: a column, the NULL flag of
-    // one, or nothing (a dropped column, one the engine keeps for itself).
-    enum From {
-        Column(usize),
-        IsNull(usize),
-        Nothing,
-    }
-    let from: Vec<From> = all
-        .iter()
-        .map(|f| {
-            if f.is_deleted {
-                From::Nothing
-            } else if let Some(at) = live.iter().position(|(l, _)| l.write_order == f.write_order) {
-                // (First: a user's column may be named like a flag.)
-                From::Column(at)
-            } else if nullable::is_flag(&f.name) {
-                let of = &f.name[nullable::NULL_FLAG_PREFIX.len()..];
-                live.iter().position(|(l, _)| l.name.eq_ignore_ascii_case(of)).map_or(From::Nothing, From::IsNull)
-            } else {
-                From::Nothing
-            }
-        })
-        .collect();
-    let block = |bytes: &[u8]| {
-        let mut b = MEMORY_POOL.acquire(bytes.len());
-        b.into_slice_mut().copy_from_slice(bytes);
-        b
-    };
+    let shape = RowShape::of(&table.schema.fields);
     let mut moved = 0u64;
     let mut addrs = Vec::with_capacity(groups.len());
-    let mut cell = Vec::new();
     for (g, gone) in &groups {
-        let bytes = read_group(&table.io_schema, g).await?;
-        // A column the group was written without reads NULL.
-        let mut columns: Vec<Option<Column>> = Vec::with_capacity(live.len());
-        for (f, _) in &live {
-            columns.push(match g.fields.iter().position(|o| *o == f.write_order) {
-                Some(k) => Some(group::decode_column(&bytes, &g.columns[k]).map_err(io::Error::other)?),
-                None => None,
-            });
-        }
-        for i in 0..g.rows as usize {
-            if gone.as_ref().is_some_and(|bits| marks::bit(bits, i)) {
-                continue;
-            }
-            let mut row = RowWrite { columns_writing_data: smallvec::SmallVec::with_capacity(all.len()) };
-            for (field, from) in all.iter().zip(&from) {
-                let zero = || {
-                    if field.db_type.is_variable_width() {
-                        return crate::memory_pool::MemoryBlock::default();
-                    }
-                    let mut zero = MEMORY_POOL.acquire(field.size as usize);
-                    zero.into_slice_mut().fill(0);
-                    zero
-                };
-                let data = match from {
-                    From::Column(at) => {
-                        cell.clear();
-                        match &columns[*at] {
-                            Some(column) if chunk_cell(live[*at].1, column, i, &mut cell) => block(&cell),
-                            _ => zero(),
-                        }
-                    }
-                    From::IsNull(at) => block(&nullable::flag_bytes(columns[*at].as_ref().is_none_or(|c| !c.is_valid(i)))),
-                    From::Nothing => zero(),
-                };
-                row.columns_writing_data.push(ColumnWritePayload {
-                    data,
-                    write_order: field.write_order as u32,
-                    column_type: field.db_type.physical(),
-                    size: field.size,
-                });
-            }
-            table.insert_row_in_txn(row, tx).await.map_err(|e| io::Error::other(e.to_string()))?;
-            moved += 1;
-        }
+        let left = |i: usize| !gone.as_ref().is_some_and(|bits| marks::bit(bits, i));
+        moved += shape.write_rows(table, g, left, tx).await?;
         addrs.push(g.addr);
     }
     drop_these(table, &visibility, tx, &addrs).await?;
     Ok(moved)
+}
+
+/// Where each field of a row of the row files comes from in a row group.
+enum FromGroup {
+    /// The group's column of that place among the live ones.
+    Column(usize),
+    /// Whether that column's value is NULL.
+    IsNull(usize),
+    /// Nothing: a dropped column, one the engine keeps for itself.
+    Nothing,
+}
+
+/// How a row of a row group is written as one of the row files.
+struct RowShape {
+    live: Vec<(SchemaField, Class)>,
+    /// Every field a row is stored with, in the order written.
+    all: Vec<(SchemaField, FromGroup)>,
+}
+
+impl RowShape {
+    fn of(fields: &[SchemaField]) -> RowShape {
+        use crate::core::rql::nullable;
+        let live = group_fields(fields);
+        let mut all: Vec<SchemaField> = fields.to_vec();
+        all.sort_by_key(|f| f.write_order);
+        let all = all
+            .into_iter()
+            .map(|f| {
+                let from = if f.is_deleted {
+                    FromGroup::Nothing
+                } else if let Some(at) = live.iter().position(|(l, _)| l.write_order == f.write_order) {
+                    // (First: a user's column may be named like a flag.)
+                    FromGroup::Column(at)
+                } else if nullable::is_flag(&f.name) {
+                    let of = &f.name[nullable::NULL_FLAG_PREFIX.len()..];
+                    live.iter().position(|(l, _)| l.name.eq_ignore_ascii_case(of)).map_or(FromGroup::Nothing, FromGroup::IsNull)
+                } else {
+                    FromGroup::Nothing
+                };
+                (f, from)
+            })
+            .collect();
+        RowShape { live, all }
+    }
+
+    /// The live columns of the group in `bytes`. One the group was written
+    /// without is `None`: it reads NULL.
+    fn columns(&self, bytes: &[u8], g: &GroupMeta) -> io::Result<Vec<Option<Column>>> {
+        self.live
+            .iter()
+            .map(|(f, _)| match g.fields.iter().position(|o| *o == f.write_order) {
+                Some(k) => group::decode_column(bytes, &g.columns[k]).map(Some).map_err(io::Error::other),
+                None => Ok(None),
+            })
+            .collect()
+    }
+
+    /// Row `i` of the group `columns` are of.
+    fn row(&self, columns: &[Option<Column>], i: usize, cell: &mut Vec<u8>) -> crate::core::row::row::RowWrite {
+        use crate::core::row::row::{ColumnWritePayload, RowWrite};
+        use crate::core::rql::nullable;
+        use crate::memory_pool::MEMORY_POOL;
+        let block = |bytes: &[u8]| {
+            let mut b = MEMORY_POOL.acquire(bytes.len());
+            b.into_slice_mut().copy_from_slice(bytes);
+            b
+        };
+        let mut row = RowWrite { columns_writing_data: smallvec::SmallVec::with_capacity(self.all.len()) };
+        for (field, from) in &self.all {
+            let zero = || {
+                if field.db_type.is_variable_width() {
+                    return crate::memory_pool::MemoryBlock::default();
+                }
+                let mut zero = MEMORY_POOL.acquire(field.size as usize);
+                zero.into_slice_mut().fill(0);
+                zero
+            };
+            let data = match from {
+                FromGroup::Column(at) => {
+                    cell.clear();
+                    match &columns[*at] {
+                        Some(column) if chunk_cell(self.live[*at].1, column, i, cell) => block(cell.as_slice()),
+                        _ => zero(),
+                    }
+                }
+                FromGroup::IsNull(at) => block(&nullable::flag_bytes(columns[*at].as_ref().is_none_or(|c| !c.is_valid(i)))),
+                FromGroup::Nothing => zero(),
+            };
+            row.columns_writing_data.push(ColumnWritePayload {
+                data,
+                write_order: field.write_order as u32,
+                column_type: field.db_type.physical(),
+                size: field.size,
+            });
+        }
+        row
+    }
+
+    /// Writes the rows of `g` that `wanted` says yes to into `table`'s row
+    /// files, as `tx`: how many. The caller keeps the group's bytes where
+    /// they are.
+    async fn write_rows<S: StorageIO>(
+        &self,
+        table: &Table<S>,
+        g: &GroupMeta,
+        wanted: impl Fn(usize) -> bool,
+        tx: u64,
+    ) -> io::Result<u64> {
+        let bytes = read_group(&table.io_schema, g).await?;
+        let columns = self.columns(&bytes, g)?;
+        drop(bytes);
+        let mut cell = Vec::new();
+        let mut written = 0u64;
+        for i in (0..g.rows as usize).filter(|i| wanted(*i)) {
+            // One statement may bring millions: it ends when it is told to.
+            if written % 1024 == 0 {
+                crate::core::cancel::step().await.map_err(|e| io::Error::other(e.as_str().to_string()))?;
+            }
+            let row = self.row(&columns, i, &mut cell);
+            table.insert_row_in_txn(row, tx).await.map_err(|e| io::Error::other(e.to_string()))?;
+            written += 1;
+        }
+        Ok(written)
+    }
+}
+
+/// Brings rows of column-only `table`'s row groups into its row files, as
+/// `tx`: those `written` (the condition of an `UPDATE` or a `DELETE`, and the
+/// alias the table goes by in it) is true for, of the groups `visibility`
+/// (the statement's snapshot) sees; every row for `None`. How many.
+///
+/// They are deleted from the groups and written as rows by one transaction,
+/// so a snapshot sees each row once, whoever looks. What the statement does
+/// to them after that, it does as to rows of a row table: they are the
+/// transaction's own by then. Another transaction that wants one of them
+/// waits for this one to end.
+///
+/// A condition the columnar engine does not compute brings every row, and
+/// the statement's own reading of the row files decides: for a table of as
+/// many rows as the row executor is given copies of (`exec::fallback`), and
+/// refused for a larger one.
+///
+/// A change stream is not told: no row has changed yet.
+pub async fn take_out(
+    table: &Arc<Table<crate::core::storage_providers::backend::DbStorageProvider>>,
+    written: Option<(&str, Option<&str>)>,
+    visibility: &Visibility,
+    tx: u64,
+) -> io::Result<u64> {
+    if !table.schema.special.is_column_only() {
+        return Ok(0);
+    }
+    if tx == NO_TX || tx == FROZEN_TX {
+        return Err(io::Error::other("rows of a row group are changed by a transaction only"));
+    }
+    let marked = marks::enabled();
+    // As in [`delete_where`].
+    let _held = if marked { None } else { Some(freeze_lock(&table.io_schema.get_name()).lock_owned().await) };
+    let _segment = held(&**table).await;
+    refuse_relaid_delete(&**table, visibility)?;
+    {
+        let mut state = table.columnar_changes.state.lock().await;
+        state.load(&**table).await?;
+        refuse_moved(&**table, &mut state, visibility)?;
+    }
+    let hits = match written {
+        None => every_row(seen(&**table, visibility).await?),
+        Some((condition, alias)) => match super::exec::matching_rows(table.clone(), condition, alias, visibility).await {
+            Ok(hits) => hits,
+            Err(e) if e.starts_with("0A000") => {
+                let all = every_row(seen(&**table, visibility).await?);
+                let rows: u64 = all.iter().map(|(_, hit, _)| hit.iter().filter(|h| **h).count() as u64).sum();
+                if rows > super::exec::fallback::most_rows() {
+                    return Err(io::Error::new(io::ErrorKind::Unsupported, e));
+                }
+                all
+            }
+            Err(e) => return Err(io::Error::other(e)),
+        },
+    };
+    if hits.is_empty() {
+        return Ok(0);
+    }
+    let work = async {
+        // Out of the groups first: a row another transaction is taking is
+        // this statement's conflict, before a row is written.
+        if marked {
+            mark_rows(&**table, &hits, visibility, tx).await?;
+        } else {
+            leave_out(&**table, &hits, visibility, tx).await?;
+        }
+        let shape = RowShape::of(&table.schema.fields);
+        let mut brought = 0u64;
+        for (g, hit, _) in &hits {
+            brought += shape.write_rows(&**table, g, |i| hit.get(i) == Some(&true), tx).await?;
+        }
+        Ok::<u64, io::Error>(brought)
+    };
+    #[cfg(feature = "logical_replication")]
+    return crate::core::cdc::unstreamed(work).await;
+    #[cfg(not(feature = "logical_replication"))]
+    work.await
+}
+
+/// Each row of `groups` that is not gone, as [`super::exec::matching_rows`]
+/// gives the rows a condition holds for.
+fn every_row(groups: Vec<SeenGroup>) -> Vec<super::exec::Hits> {
+    groups
+        .into_iter()
+        .map(|(g, gone)| {
+            let left: Vec<bool> = (0..g.rows as usize).map(|i| !gone.as_ref().is_some_and(|bits| marks::bit(bits, i))).collect();
+            (g, left, gone)
+        })
+        .filter(|(_, left, _)| left.contains(&true))
+        .collect()
 }
 
 /// `DELETE … WHERE` of column-only `table`'s row groups, as `tx`: the rows
@@ -1633,8 +1772,6 @@ pub async fn delete_where(
     visibility: &Visibility,
     tx: u64,
 ) -> io::Result<u64> {
-    use crate::core::row::row::{ColumnWritePayload, RowWrite};
-    use crate::memory_pool::MEMORY_POOL;
     if !table.schema.special.is_column_only() {
         return Ok(0);
     }
@@ -1662,6 +1799,20 @@ pub async fn delete_where(
     if marked {
         return mark_rows(&**table, &hits, visibility, tx).await;
     }
+    leave_out(&**table, &hits, visibility, tx).await
+}
+
+/// Drops, as `tx`, each group that holds a row `hits` names, and writes its
+/// other rows as new groups: what [`mark_rows`] does without a note in the
+/// manifest. The caller holds the table's freeze lock. How many rows went.
+async fn leave_out<S: StorageIO>(
+    table: &Table<S>,
+    hits: &[super::exec::Hits],
+    visibility: &Visibility,
+    tx: u64,
+) -> io::Result<u64> {
+    use crate::core::row::row::{ColumnWritePayload, RowWrite};
+    use crate::memory_pool::MEMORY_POOL;
     if hits.is_empty() {
         return Ok(0);
     }
@@ -1677,7 +1828,7 @@ pub async fn delete_where(
     let mut addrs = Vec::with_capacity(hits.len());
     let mut gone = 0u64;
     let mut cell = Vec::new();
-    for (g, hit, before) in &hits {
+    for (g, hit, before) in hits {
         let bytes = read_group(&table.io_schema, g).await?;
         // A column the group was written without reads NULL.
         let mut columns: Vec<Option<Column>> = Vec::with_capacity(live.len());
@@ -1691,7 +1842,7 @@ pub async fn delete_where(
         // values are not known, and NULLs would say they were.
         let kept: Vec<SchemaField> =
             live.iter().map(|(f, _)| f).filter(|f| !f.name.starts_with("__") || g.fields.contains(&f.write_order)).cloned().collect();
-        let fresh = || Loading { cells: Cells::new(&**table, &kept), most: rows_most_of(&**table) };
+        let fresh = || Loading { cells: Cells::new(table, &kept), most: rows_most_of(table) };
         let mut loading = fresh();
         for (i, hit) in hit.iter().enumerate().take(g.rows as usize) {
             // (Deleted before: no part of the new groups, nor of the count.)
@@ -1738,10 +1889,10 @@ pub async fn delete_where(
     // statement's serialization failure, before anything is written. Their
     // rows reach a change stream above, those that went.
     #[cfg(feature = "logical_replication")]
-    crate::core::cdc::unstreamed(drop_these(&**table, visibility, tx, &addrs)).await?;
+    crate::core::cdc::unstreamed(drop_these(table, visibility, tx, &addrs)).await?;
     #[cfg(not(feature = "logical_replication"))]
-    drop_these(&**table, visibility, tx, &addrs).await?;
-    add(&**table, made, tx, false).await?;
+    drop_these(table, visibility, tx, &addrs).await?;
+    add(table, made, tx, false).await?;
     Ok(gone)
 }
 
