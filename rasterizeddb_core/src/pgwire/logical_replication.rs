@@ -9,11 +9,14 @@
 //! startup packet; here that parameter is accepted and not required).
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use rclite::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::{SessionState, fail_statement, send_command_complete, send_data_row, send_message, send_ready_for_query, send_row_description};
 use crate::core::cdc;
@@ -23,6 +26,10 @@ use crate::core::rql::publications::{self, Publication};
 
 /// How often a quiet stream tells its consumer it is alive.
 const KEEPALIVE: Duration = Duration::from_secs(10);
+/// How long a consumer may take nothing that is sent to it, PostgreSQL's
+/// `wal_sender_timeout`. A stream that waited for ever kept its slot
+/// `active`, so the consumer could not come back to it.
+const STALLED: Duration = Duration::from_secs(60);
 /// How long a stream trusts the publications it read.
 const PUBLICATION_REFRESH: Duration = Duration::from_secs(5);
 /// Microseconds between the Unix epoch and PostgreSQL's (2000-01-01).
@@ -502,6 +509,58 @@ fn now_pg_micros() -> i64 {
         - PG_EPOCH_MICROS
 }
 
+/// A connection whose writes fail once the other side has taken nothing for
+/// `limit`. The clock starts when a write has to wait, and again after each
+/// one that got through, so a slow consumer of a large row is not stalled.
+struct Unstalled<'a, S> {
+    inner: &'a mut S,
+    limit: Duration,
+    deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<'a, S> Unstalled<'a, S> {
+    fn new(inner: &'a mut S, limit: Duration) -> Self {
+        Self { inner, limit, deadline: None }
+    }
+
+    fn judged<T>(&mut self, cx: &mut Context<'_>, polled: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+        if polled.is_ready() {
+            self.deadline = None;
+            return polled;
+        }
+        let limit = self.limit;
+        match self.deadline.get_or_insert_with(|| Box::pin(tokio::time::sleep(limit))).as_mut().poll(cx) {
+            Poll::Ready(()) => {
+                Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, "the replication consumer has stopped reading")))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Unstalled<'_, S> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Unstalled<'_, S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let polled = Pin::new(&mut *self.inner).poll_write(cx, buf);
+        self.judged(cx, polled)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let polled = Pin::new(&mut *self.inner).poll_flush(cx);
+        self.judged(cx, polled)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let polled = Pin::new(&mut *self.inner).poll_shutdown(cx);
+        self.judged(cx, polled)
+    }
+}
+
 /// `CopyData('w' ‖ start ‖ end ‖ clock ‖ data)`.
 async fn send_wal<S>(stream: &mut S, start: u64, end: u64, data: &[u8]) -> io::Result<()>
 where
@@ -606,6 +665,7 @@ where
     }
     let _streaming = Streaming(slot.clone());
 
+    let stream = &mut Unstalled::new(stream, STALLED);
     // CopyBothResponse: text overall, no columns.
     send_message(stream, b'W', &[0, 0, 0]).await?;
     stream.flush().await?;
@@ -743,6 +803,26 @@ mod tests {
             Some(vec!["s".to_string(), "NULL".to_string(), "10".to_string()])
         );
         assert_eq!(call_arguments("SELECT 1", "pg_drop_replication_slot"), None);
+    }
+
+    #[tokio::test]
+    async fn a_consumer_that_stops_reading_ends_the_stream() {
+        let limit = Duration::from_millis(300);
+        let (mut server, mut consumer) = tokio::io::duplex(1024);
+        let mut stream = Unstalled::new(&mut server, limit);
+        // Slow, over twice the limit in all, and read to the end.
+        let reader = tokio::spawn(async move {
+            let mut got = vec![0u8; 1024];
+            for _ in 0..8 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                consumer.read_exact(&mut got).await.unwrap();
+            }
+            consumer
+        });
+        stream.write_all(&[7u8; 8 * 1024]).await.unwrap();
+        let _consumer = reader.await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(20), stream.write_all(&[7u8; 8 * 1024])).await.expect("it waited on");
+        assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]
