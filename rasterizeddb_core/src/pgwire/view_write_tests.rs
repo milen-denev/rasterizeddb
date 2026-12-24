@@ -1548,10 +1548,10 @@ async fn a_query_with_two_columns_of_one_name_fills_a_view() {
 async fn a_triggers_new_row_fits_the_columns_of_the_view() {
     check(
         &[
-            "CREATE TABLE t (id INT PRIMARY KEY, n NUMERIC(5,2), v VARCHAR(3), c CHAR(4), ts TIMESTAMP(0), g NUMERIC, b BIT(4))",
+            "CREATE TABLE t (id INT PRIMARY KEY, n NUMERIC(5,2), v VARCHAR(3), c CHAR(4), ts TIMESTAMP(0), g NUMERIC, b BIT(4), z TIME(0) WITH TIME ZONE)",
             "INSERT INTO t VALUES (1, 1.5, 'abc', 'ab', '2024-01-01 10:00:00', 1.234, B'1010')",
-            "CREATE VIEW low AS SELECT id, n, v, c, ts, g, b FROM t",
-            "CREATE VIEW v AS SELECT id, n AS m, v, c, ts, g, b, n + 1 AS n1, '' AS seen FROM low",
+            "CREATE VIEW low AS SELECT id, n, v, c, ts, g, b, z FROM t",
+            "CREATE VIEW v AS SELECT id, n AS m, v, c, ts, g, b, n + 1 AS n1, '' AS seen, z FROM low",
             "CREATE FUNCTION itf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN new.seen := coalesce(new.m::text, '-') || ' ' || coalesce(new.v, '-') || ' ' || coalesce(new.g::text, '-'); RETURN new; END $$",
             "CREATE TRIGGER tr INSTEAD OF INSERT OR UPDATE ON v FOR EACH ROW EXECUTE FUNCTION itf()",
         ],
@@ -1567,6 +1567,7 @@ async fn a_triggers_new_row_fits_the_columns_of_the_view() {
             ("", "INSERT INTO v (id, c) VALUES (2, 'abcde')", "22001 value too long for type character(4)"),
             ("", "INSERT INTO v (id, m) VALUES (2, 12345.6)", "22003 numeric field overflow"),
             ("", "INSERT INTO v (id, ts) VALUES (2, '2024-01-01 10:00:00.7') RETURNING ts", "2024-01-01 10:00:01; INSERT 0 1"),
+            ("", "INSERT INTO v (id, z) VALUES (2, '10:00:00.7+02') RETURNING z", "10:00:01+02; INSERT 0 1"),
             ("", "INSERT INTO v (id, b) VALUES (2, B'101')", "22026 bit string length 3 does not match type bit(4)"),
             ("", "UPDATE v SET m = 9.999, n1 = 9.999 RETURNING m, n1, v, seen", "10.00|9.999|abc|10.00 abc 1.234; UPDATE 1"),
             ("", "UPDATE v SET v = 'abcd'", "22001 value too long for type character varying(3)"),

@@ -97,7 +97,9 @@ fn fit_of(oid: i64, typmod: i64) -> Option<Fit> {
         1042 | 1043 if typmod >= 4 => Some(Fit::Characters(usize::try_from(typmod - 4).ok()?, named()?)),
         1560 | 1562 if typmod >= 0 => Some(Fit::Bits { length: usize::try_from(typmod).ok()?, fixed: oid == 1560 }),
         1700 if typmod >= 4 => named().map(Fit::Cast),
-        1083 | 1114 | 1184 | 1186 | 1266 if (0..6).contains(&typmod) => named().map(Fit::Cast),
+        1083 | 1114 | 1184 | 1186 if (0..6).contains(&typmod) => named().map(Fit::Cast),
+        // (`CAST(… AS time(0) with time zone)` is read without its zone.)
+        1266 if (0..6).contains(&typmod) => Some(Fit::Cast(format!("timetz({typmod})"))),
         _ => None,
     }
 }
@@ -734,6 +736,7 @@ mod tests {
         assert_eq!(of(1562, 2, "101").unwrap_err(), "22001 bit string too long for type bit varying(2)");
         assert_eq!(fit_of(1700, 327686), Some(Fit::Cast("numeric(5,2)".to_string())));
         assert_eq!(fit_of(1114, 0), Some(Fit::Cast("timestamp(0) without time zone".to_string())));
+        assert_eq!(fit_of(1266, 0), Some(Fit::Cast("timetz(0)".to_string())));
         for (oid, typmod) in [(1043, -1), (1700, -1), (1114, -1), (23, -1), (1560, -1)] {
             assert_eq!(fit_of(oid, typmod), None);
         }
