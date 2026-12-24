@@ -116,6 +116,11 @@ before stamping it (an update already does). In a database that has a slot:
   seen both in the copy and in the stream, so apply changes idempotently
   (by key). `SET TRANSACTION SNAPSHOT '…'` (Debezium's table copy) is
   accepted and takes the transaction's own snapshot, with the same overlap.
+- **Create a database's first slot while no transaction that writes is
+  open.** What a transaction wrote before the slot was there is not
+  streamed, and the command does not wait for it to end, as PostgreSQL's
+  does: committed after the tables were copied, those rows are in neither.
+  A commit already under way in a Raft group is waited for.
 - `TRUNCATE` and schema changes are not streamed. A table's `Relation`
   message is sent again when its columns change.
 - Protocol version 1: no streaming of transactions in progress, no

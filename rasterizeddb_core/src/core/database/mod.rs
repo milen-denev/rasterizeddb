@@ -442,6 +442,9 @@ pub struct TransactionFamily {
         StdArc<crate::replication::Replication>,
         StdArc<TransactionManager>,
     )>,
+    /// A Raft group has it as an entry, and its outcome is in the log here
+    /// ([`Database::log_committed`]).
+    logged: bool,
 }
 
 /// A commit's place in the change streams (`Database::prepare_streams`).
@@ -2753,6 +2756,11 @@ impl Database {
     ) -> std::io::Result<TransactionFamily> {
         self.transactions.check_ids_reserved(tx)?;
         self.sync_other_locations()?;
+        // Kept until the commit is visible: one that found no slot before it
+        // was proposed is in no stream, and a slot made while the group is
+        // asked must wait for it (`cdc::earlier_decided`).
+        #[cfg(all(feature = "sharding_raft", feature = "logical_replication"))]
+        let _place = crate::core::shard::capture::active().then(|| crate::core::cdc::hold_place(self.id));
         let mut family = self.family_of(tx);
         #[allow(unused_variables)]
         let (streamed, own_entry) = match self.before_commit(tx, &mut family, began_here) {
@@ -2766,7 +2774,8 @@ impl Database {
                 return Err(e);
             }
         };
-        let committed = self.commit_family(tx, family);
+        #[cfg_attr(not(feature = "sharding_raft"), allow(unused_mut))]
+        let mut committed = self.commit_family(tx, family);
         // Its outcome into the log here, not by the caller, who would undo it
         // if that failed.
         #[cfg(feature = "sharding_raft")]
@@ -2782,6 +2791,7 @@ impl Database {
                 std::mem::forget(self.block_ddl.remove(&tx));
                 return Err(e);
             }
+            committed.logged = true;
             if self.block_ddl.contains_key(&tx) {
                 crate::core::shard::raft_apply::note_ddl_block(self.id, tx);
             }
@@ -2793,6 +2803,26 @@ impl Database {
             streamed.release();
         }
         Ok(committed)
+    }
+
+    /// The outcome of `tx`, which [`Database::commit_written_transaction`]
+    /// committed as `family`, into the log without a sync. One a Raft group
+    /// has as an entry is there already, and what this call could fail on is
+    /// another transaction's: the caller must not undo its own for that. On
+    /// an error the caller undoes `tx` ([`Database::abort_transaction`]).
+    pub fn log_committed(&self, tx: crate::core::mvcc::TxId, family: &TransactionFamily) -> std::io::Result<()> {
+        if family.logged {
+            return Ok(());
+        }
+        let logged = self.transactions.flush_deferred();
+        // Temporary tables only, say: no other member has it.
+        #[cfg(feature = "sharding_raft")]
+        if logged.is_err() {
+            crate::core::shard::raft_apply::note_own_alone(self.id, tx);
+        }
+        #[cfg(not(feature = "sharding_raft"))]
+        let _ = tx;
+        logged
     }
 
     /// Everything of a commit that may refuse it, and then what the other
@@ -3161,6 +3191,7 @@ impl Database {
             return TransactionFamily {
                 members: vec![(tx, true)],
                 record: None,
+                logged: false,
             };
         }
 
@@ -3172,6 +3203,7 @@ impl Database {
                 .map(|id| (id, self.transactions.outcome(id) != TxOutcome::Aborted))
                 .collect(),
             record: None,
+            logged: false,
         }
     }
 

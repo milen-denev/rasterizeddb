@@ -613,6 +613,18 @@ pub fn note_ddl_block(db: u64, tx: TxId) {
     blocks.push_back((db, tx));
 }
 
+/// Transactions committed here that are no entry of the group's, whose outcome
+/// this node's log did not take: their callers undo them next.
+static OWN_ALONE: std::sync::Mutex<std::collections::BTreeSet<(u64, TxId)>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// `tx` of database `db` is one of those: its caller, who tells the client that
+/// it was rolled back, undoes it as on a server of its own.
+pub fn note_own_alone(db: u64, tx: TxId) {
+    if RAFT.get().is_some() {
+        OWN_ALONE.lock().unwrap_or_else(|e| e.into_inner()).insert((db, tx));
+    }
+}
+
 /// Whether `tx` of `db`, which its caller is about to undo, stays committed:
 /// it has committed here in memory, so the group has it and a step after that
 /// failed. Its rows could be read and written over since. Undone, and that
@@ -625,6 +637,9 @@ pub fn note_ddl_block(db: u64, tx: TxId) {
 /// log does not take it.
 pub fn stays_committed(db: &Database, tx: TxId) -> bool {
     let Some((group, _, _)) = RAFT.get() else { return false };
+    if OWN_ALONE.lock().unwrap_or_else(|e| e.into_inner()).remove(&(db.id, tx)) {
+        return false;
+    }
     if !matches!(db.transactions.recorded_outcome(tx), Ok(crate::core::mvcc::TxOutcome::Committed)) {
         return false;
     }

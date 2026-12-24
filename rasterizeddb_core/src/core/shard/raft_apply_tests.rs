@@ -321,6 +321,26 @@ async fn own_commit_child() {
     db.abort_transaction(first);
     assert_eq!(db.transactions.outcome(first), TxOutcome::Committed);
     assert_eq!(group.reads().halted(), None);
+    // Asked for its own alone, it is there already.
+    let tx = db.transactions.begin();
+    capture::record(db.id, tx, Op::Insert { table: "t".to_string(), row: vec![(0, 0, vec![1])] });
+    db.transactions.mark_wrote(tx);
+    let family = db.commit_written_transaction(tx).unwrap();
+    db.transactions.commit(db.transactions.begin());
+    crate::core::wal::test_hooks::SHORT_WAL_WRITE.with(|h| h.set(Some(2)));
+    db.log_committed(tx, &family).unwrap();
+    crate::core::wal::test_hooks::SHORT_WAL_WRITE.with(|h| h.set(None));
+
+    // One that is no entry (temporary tables only) has nobody else to keep
+    // it: its failure is told, and then it is undone.
+    let alone = db.transactions.begin();
+    db.transactions.mark_wrote(alone);
+    let family = db.commit_written_transaction(alone).unwrap();
+    crate::core::wal::test_hooks::SHORT_WAL_WRITE.with(|h| h.set(Some(2)));
+    db.log_committed(alone, &family).unwrap_err();
+    db.abort_transaction(alone);
+    drop(family);
+    assert_eq!((db.transactions.outcome(alone), group.reads().halted()), (TxOutcome::Aborted, None));
     accepted().expect("the group goes on");
 
     // One that did not commit is undone as ever.
