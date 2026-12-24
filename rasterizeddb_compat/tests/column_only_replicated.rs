@@ -99,9 +99,12 @@ async fn both_nodes_change_the_same_rows_of_a_column_only_table() {
 
     let before = rows(&a, all).await;
     a.batch_execute("CREATE SEQUENCE rs").await.unwrap();
+    a.batch_execute("CREATE TABLE r_plain (a INT, c INT)").await.unwrap();
     for sql in [
         "UPDATE r SET c = nextval('rs')",
         "DELETE FROM r WHERE a IN (SELECT a FROM r LIMIT 3)",
+        "DELETE FROM r WHERE (a, c) IN (SELECT a, c FROM r ORDER BY a LIMIT 3)",
+        "INSERT INTO r_plain SELECT a, c FROM r LIMIT 3",
         "UPDATE r SET c = random() * 10",
     ] {
         let e = a.batch_execute(sql).await.expect_err(sql);
