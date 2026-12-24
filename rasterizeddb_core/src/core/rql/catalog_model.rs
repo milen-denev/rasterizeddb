@@ -634,10 +634,9 @@ pub(crate) struct Constraint {
 }
 
 impl Constraint {
-    /// Whether the rows stored before it are known to keep it. (A foreign
-    /// key's `NOT VALID` is not recorded.)
+    /// Whether the rows stored before it are known to keep it.
     pub(crate) fn validated(&self) -> bool {
-        self.contype != "c" || !self.definition.ends_with(" NOT VALID")
+        !matches!(self.contype, "c" | "f") || !self.definition.ends_with(" NOT VALID")
     }
 }
 
@@ -1765,6 +1764,9 @@ fn table_indexes(
             }
         }
         definition.push_str(fk.deferral.sql());
+        if fk.not_valid {
+            definition.push_str(" NOT VALID");
+        }
         constraints.push(Constraint {
             oid: constraint_oid(name, &fk.name),
             name: fk.name.clone(),

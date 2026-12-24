@@ -344,6 +344,18 @@ pub fn granted_columns(rows: &[AclRow], role: &str, relation: &str, privilege: &
         .collect()
 }
 
+/// Whether `role` may grant `privilege` on a column of `relation` that `of`
+/// takes, by a column grant made `WITH GRANT OPTION`.
+pub fn may_grant_column(rows: &[AclRow], role: &str, relation: &str, privilege: &str, of: impl Fn(&str) -> bool) -> bool {
+    let acting = roles_of(rows, role);
+    rows.iter().any(|r| {
+        r.grantable
+            && r.relation == relation
+            && acting.contains(&r.grantee)
+            && r.privilege.strip_prefix(privilege).and_then(|p| p.strip_prefix(':')).is_some_and(&of)
+    })
+}
+
 /// One option of a role membership.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MembershipOption {

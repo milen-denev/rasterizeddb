@@ -977,10 +977,11 @@ What a database written by an older binary holds, read by this one:
   name makes it their parent again, and a later `DROP TABLE` of it is refused
   with 2BP01 naming them; drop them (`DROP CONSTRAINT`) or use `DROP TABLE …
   CASCADE`.
-- **A key added `NOT VALID` looks like any other key after a restart**:
-  validity is not recorded and `pg_constraint` is not emulated, so nothing
-  shows which keys still have unchecked rows; run `VALIDATE CONSTRAINT` on
-  each to find their orphans.
+- **A key added `NOT VALID` by a release before 1.2.10 looks like any other
+  key**: those kept no mark of it. A key added since says so
+  (`pg_constraint.convalidated`, `pg_get_constraintdef`) until `VALIDATE
+  CONSTRAINT` has checked its rows; that checks an older key's rows too, so
+  run it on each of them to find their orphans.
 
 ### CHECK constraints
 

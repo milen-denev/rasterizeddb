@@ -166,6 +166,9 @@ pub struct ForeignKey {
     pub on_delete_columns: Vec<String>,
     /// `DEFERRABLE` / `INITIALLY DEFERRED`; see [`Deferral`].
     pub deferral: Deferral,
+    /// Added `NOT VALID` and not validated since: every write is held to it,
+    /// the rows stored before it were not checked.
+    pub not_valid: bool,
     pub is_deleted: bool,
 }
 
@@ -284,6 +287,7 @@ impl ForeignKey {
                 member: composite.then_some((i as u8, count as u8)),
                 match_full: self.match_full,
                 deferral: self.deferral,
+                not_valid: self.not_valid,
                 on_delete_sets: composite
                     && self.on_delete_columns.iter().any(|c| c.eq_ignore_ascii_case(&self.columns[i])),
             })
@@ -340,7 +344,8 @@ impl ForeignKey {
 ///   [`FLAG_MATCH_FULL`];
 /// - byte 257 (the referencing column's): this pair's position in the key;
 /// - byte 386 (the referenced table's): how many pairs the key has;
-/// - byte 515 (the referenced column's): [`MEMBER_ON_DELETE_SETS`].
+/// - byte 515 (the referenced column's): [`MEMBER_ON_DELETE_SETS`], and of
+///   any key [`KEY_NOT_VALID`].
 ///
 /// A composite key's pairs are consecutive records, its first one first,
 /// each carrying the constraint's name, actions and tombstone, and each
@@ -364,6 +369,7 @@ pub struct ForeignKeyRecord {
     pub member: Option<(u8, u8)>,
     pub match_full: bool,
     pub deferral: Deferral,
+    pub not_valid: bool,
     /// A composite key's pair whose column `ON DELETE SET … (cols)` names.
     pub on_delete_sets: bool,
 }
@@ -379,6 +385,10 @@ pub const FLAG_DEFERRABLE: u8 = 0x04;
 pub const FLAG_INITIALLY_DEFERRED: u8 = 0x08;
 /// Byte 515's flag: `ON DELETE SET … (cols)` names this pair's column.
 pub const MEMBER_ON_DELETE_SETS: u8 = 0x01;
+/// Byte 515's flag: the key was added `NOT VALID`. A build that does not know
+/// it enforces the key all the same, as it always has: so not among the flags
+/// of byte 128, for which it would refuse the record.
+pub const KEY_NOT_VALID: u8 = 0x02;
 /// The byte a composite key's referenced column is stored after: no table
 /// has a column named with it, so a build that predates composite keys
 /// finds none and fails loudly instead of enforcing one column of the key.
@@ -409,6 +419,9 @@ impl ForeignKeyRecord {
                 }
             }
             None => write_name(&mut out, 387, &self.parent_column),
+        }
+        if self.not_valid {
+            out[MEMBER_FLAGS_AT] |= KEY_NOT_VALID;
         }
         if self.match_full {
             out[FLAGS_AT] |= FLAG_MATCH_FULL;
@@ -465,6 +478,7 @@ impl ForeignKeyRecord {
                 (true, false) => Deferral::DeferrableImmediate,
                 (true, true) => Deferral::DeferrableDeferred,
             },
+            not_valid: raw[MEMBER_FLAGS_AT] & KEY_NOT_VALID != 0,
             on_delete_sets: member.is_some() && raw[MEMBER_FLAGS_AT] & MEMBER_ON_DELETE_SETS != 0,
         })
     }
@@ -480,6 +494,7 @@ impl ForeignKeyRecord {
             match_full: self.match_full,
             on_delete_columns: Vec::new(),
             deferral: self.deferral,
+            not_valid: self.not_valid,
             is_deleted: self.is_deleted,
         }
     }
@@ -564,6 +579,7 @@ pub fn assemble(records: &[Option<ForeignKeyRecord>], strict: bool) -> Result<Ve
                     match_full: record.match_full,
                     on_delete_columns: if sets.len() == members.len() { Vec::new() } else { sets },
                     deferral: record.deferral,
+                    not_valid: members.iter().any(|m| m.not_valid),
                     is_deleted: false,
                 });
             }
@@ -745,6 +761,29 @@ pub async fn remove<S: StorageIO>(schema_io: Arc<S>, name: &str) -> io::Result<b
     }
 
     Ok(found)
+}
+
+/// Takes the `NOT VALID` mark off a foreign key whose rows were checked:
+/// that bit alone of each of its live records, logged as [`remove`]'s is.
+pub async fn mark_validated<S: StorageIO>(schema_io: Arc<S>, name: &str) -> io::Result<()> {
+    let io = schema_io.try_create_new(sidecar_name(&schema_io)).await?;
+    let count = io.get_len().await / FOREIGN_KEY_SIZE;
+    let stored = crate::core::rql::unique_key::stored_name(name);
+    let mut buffer = vec![0u8; FOREIGN_KEY_SIZE as usize];
+    for i in 0..count {
+        let position = i * FOREIGN_KEY_SIZE;
+        let mut cursor = position;
+        io.read_data_into_buffer(&mut cursor, &mut buffer).await?;
+        let Ok(fk) = ForeignKeyRecord::from_vec(&buffer) else {
+            continue;
+        };
+        if fk.is_deleted || !fk.not_valid || !fk.name.eq_ignore_ascii_case(&stored) {
+            continue;
+        }
+        buffer[MEMBER_FLAGS_AT] &= !KEY_NOT_VALID;
+        io.write_data(position, &buffer).await;
+    }
+    Ok(())
 }
 
 /// Marks deleted every live foreign key whose referenced table is `parent`
@@ -941,6 +980,7 @@ pub fn parse_clause(
         match_full,
         on_delete_columns,
         deferral,
+        not_valid: false,
         is_deleted: false,
     })
 }
@@ -1578,6 +1618,7 @@ mod tests {
             on_update: ReferentialAction::Restrict,
             match_full: false,
             deferral: Default::default(),
+            not_valid: false,
             on_delete_columns: Vec::new(),
             is_deleted: false,
         }
@@ -1593,8 +1634,32 @@ mod tests {
             on_update: ReferentialAction::Cascade,
             match_full: true,
             deferral: Default::default(),
+            not_valid: false,
             on_delete_columns: vec!["b".to_string()],
             is_deleted: false,
+        }
+    }
+
+    /// `NOT VALID` is read back, and a build that does not know it reads the
+    /// same key: its byte is one no other flag of the record is in.
+    #[test]
+    fn a_key_added_not_valid_says_so() {
+        for key in [sample(), composite()] {
+            let fk = ForeignKey { not_valid: true, ..key.clone() };
+            let raw = fk.into_vec();
+            assert_eq!(ForeignKey::from_vec(&raw).unwrap(), fk);
+            let plain = key.into_vec();
+            for (at, (marked, unmarked)) in raw.iter().zip(&plain).enumerate() {
+                let own = at % FOREIGN_KEY_SIZE as usize == MEMBER_FLAGS_AT;
+                assert_eq!(*marked, if own { unmarked | KEY_NOT_VALID } else { *unmarked }, "byte {at}");
+            }
+            let first: Vec<Option<ForeignKeyRecord>> = raw
+                .chunks(FOREIGN_KEY_SIZE as usize)
+                .enumerate()
+                .map(|(i, r)| ForeignKeyRecord::from_vec(r).ok().map(|r| ForeignKeyRecord { not_valid: i > 0 || key.columns.len() == 1, ..r }))
+                .collect();
+            // One record of several not yet written: not validated.
+            assert!(assemble(&first, true).unwrap()[0].not_valid);
         }
     }
 

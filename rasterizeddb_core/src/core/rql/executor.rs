@@ -21198,6 +21198,7 @@ async fn add_foreign_key(
             return ddl_error(&format!("could not mark the database for composite foreign keys: {e}"));
         }
     }
+    fk.not_valid = not_valid;
     if not_valid {
         info!("ALTER TABLE {table_name}: foreign key {} added NOT VALID; its existing rows are not checked", fk.name);
     } else {
@@ -26988,10 +26989,10 @@ async fn execute_alter_table_action(
             };
         }
         // A foreign key's rows checked now, as `ADD` would have checked
-        // them without `NOT VALID` (23503 for the first orphan, nothing
-        // written either way: no record says "not valid", so validating an
-        // already-valid key checks again and passes). A CHECK added `NOT
-        // VALID` has its rows checked, and its record says so. A UNIQUE or
+        // them without `NOT VALID` (23503 for the first orphan, and nothing
+        // written); its record says so then. One that does not say it was
+        // added `NOT VALID` is checked all the same: a release before 1.2.10
+        // kept no mark of it. A CHECK is the same. A UNIQUE or
         // primary key was checked when it was added: a no-op. A name no
         // constraint has is 42704, as in PostgreSQL (P4 round 3): reported as
         // done, a migration validating the wrong name (an older binary's
@@ -27013,7 +27014,18 @@ async fn execute_alter_table_action(
                 ));
             };
             return match Box::pin(existing_rows_break_foreign_key(database, &plan.table_name, &fk, tx)).await {
-                Ok(None) => ddl_ok(0),
+                Ok(None) if !fk.not_valid => ddl_ok(0),
+                Ok(None) => {
+                    match database
+                        .reload_with(&plan.table_name, |old| async move {
+                            crate::core::rql::foreign_key::mark_validated(old.io_schema.clone(), &fk.name).await.map_err(|e| e.to_string())
+                        })
+                        .await
+                    {
+                        Ok(()) => ddl_ok(0),
+                        Err(failure) => reload_failed(failure, ""),
+                    }
+                }
                 Ok(Some(violation)) => ddl_error(&violation),
                 Err(e) => ddl_error(&format!("foreign key \"{}\" could not be validated: {e}", fk.name)),
             };

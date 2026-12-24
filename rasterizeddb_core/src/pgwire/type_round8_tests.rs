@@ -337,3 +337,36 @@ async fn an_error_s_detail_and_hint_are_sent() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert_eq!(ok(&db, &mut s, "SELECT hinted()").await, vec![vec![Some(format!("operator does not exist: integer = text/{no_operator}"))]]);
 }
+
+const NOT_VALID_KEYS: &[&str] = &[
+    "CREATE TABLE vp (id int PRIMARY KEY, b int, UNIQUE (id, b))",
+    "INSERT INTO vp VALUES (1, 1), (2, 2)",
+    "CREATE TABLE vc (id int, p int, b int)",
+    "INSERT INTO vc VALUES (1, 1, 1), (2, 5, 5), (3, NULL, 3)",
+];
+
+/// A key added `NOT VALID` leaves the rows there are, and is listed so until
+/// `VALIDATE CONSTRAINT` finds nothing wrong with them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_foreign_key_added_not_valid_says_so_until_it_is_checked() {
+    once_in(&[""], NOT_VALID_KEYS, &[
+        ("ALTER TABLE vc ADD CONSTRAINT k FOREIGN KEY (p) REFERENCES vp (id)", "!23503 insert or update on table \"vc\" violates foreign key constraint \"k\""),
+        ("ALTER TABLE vc ADD CONSTRAINT k FOREIGN KEY (p) REFERENCES vp (id) ON DELETE CASCADE NOT VALID", ""),
+        ("ALTER TABLE vc ADD CONSTRAINT m FOREIGN KEY (p, b) REFERENCES vp (id, b) DEFERRABLE NOT VALID", ""),
+        ("SELECT conname, convalidated, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'vc'::regclass ORDER BY 1", "k|f|FOREIGN KEY (p) REFERENCES vp(id) ON DELETE CASCADE NOT VALID / m|f|FOREIGN KEY (p, b) REFERENCES vp(id, b) DEFERRABLE NOT VALID"),
+        ("INSERT INTO vc VALUES (4, 9, 9)", "!23503 insert or update on table \"vc\" violates foreign key constraint \"k\""),
+        ("INSERT INTO vc VALUES (4, 2, 2)", ""),
+        ("ALTER TABLE vc VALIDATE CONSTRAINT k", "!23503 insert or update on table \"vc\" violates foreign key constraint \"k\""),
+        ("SELECT conname, convalidated FROM pg_constraint WHERE conrelid = 'vc'::regclass ORDER BY 1", "k|f / m|f"),
+        ("ALTER TABLE vc RENAME CONSTRAINT k TO l", ""),
+        ("SELECT conname, convalidated FROM pg_constraint WHERE conrelid = 'vc'::regclass ORDER BY 1", "l|f / m|f"),
+        ("DELETE FROM vc WHERE p = 5", ""),
+        ("ALTER TABLE vc VALIDATE CONSTRAINT l", ""),
+        ("ALTER TABLE vc VALIDATE CONSTRAINT m", ""),
+        ("ALTER TABLE vc VALIDATE CONSTRAINT l", ""),
+        ("SELECT conname, convalidated, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'vc'::regclass ORDER BY 1", "l|t|FOREIGN KEY (p) REFERENCES vp(id) ON DELETE CASCADE / m|t|FOREIGN KEY (p, b) REFERENCES vp(id, b) DEFERRABLE"),
+        ("ALTER TABLE vc ADD CONSTRAINT n FOREIGN KEY (p) REFERENCES vp (id)", ""),
+        ("SELECT convalidated FROM pg_constraint WHERE conname = 'n'", "t"),
+    ])
+    .await;
+}

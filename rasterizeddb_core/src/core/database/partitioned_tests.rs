@@ -659,6 +659,7 @@ async fn partitioned_names_are_guarded() {
         parent_columns: vec!["n".into()],
         match_full: false,
         deferral: Default::default(),
+        not_valid: false,
         on_delete_columns: Vec::new(),
         on_delete: crate::core::rql::foreign_key::ReferentialAction::NoAction,
         on_update: crate::core::rql::foreign_key::ReferentialAction::NoAction,
