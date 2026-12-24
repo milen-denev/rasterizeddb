@@ -876,6 +876,20 @@ async fn stand_of<S: StorageIO>(table: &Table<S>, manager: &TransactionManager, 
 /// more rows it is made several times, each for a part of the keys.
 const HASHES_AT_ONCE: usize = 32 << 20;
 
+/// [`HASHES_AT_ONCE`], or what a test asked for of `table`.
+fn hashes_at_once(_table: &str) -> usize {
+    #[cfg(test)]
+    if let Some((_, few, _)) = FEW_AT_ONCE.lock().unwrap().iter().find(|(name, ..)| name == _table) {
+        return *few;
+    }
+    HASHES_AT_ONCE
+}
+
+/// Tables of which fewer hashes are kept at once, how many, and in how many
+/// parts the last look at every row was made.
+#[cfg(test)]
+pub(crate) static FEW_AT_ONCE: std::sync::Mutex<Vec<(String, usize, u64)>> = std::sync::Mutex::new(Vec::new());
+
 /// A key of the columns `key` that two rows `visibility` sees have, for a
 /// constraint about to be added: its values. A NULL repeats nothing, unless
 /// the columns' NULL flags are in `key` too ([`Shape`]).
@@ -888,6 +902,7 @@ pub(crate) async fn repeated_there<S: StorageIO>(
     // (The rows come with their flags.)
     let read: Vec<SchemaField> = shape.parts.iter().map(|p| p.field.clone()).collect();
     let flags: Vec<Option<SchemaField>> = read.iter().map(|f| nullable::flag_field(&f.name, &table.schema.fields).cloned()).collect();
+    let at_once = hashes_at_once(&table.schema.name);
     let (mut parts, mut part) = (1u64, 0u64);
     while part < parts {
         let mut hashes: Vec<u64> = Vec::new();
@@ -900,7 +915,7 @@ pub(crate) async fn repeated_there<S: StorageIO>(
                     hashes.push(hash);
                 }
             }
-            if hashes.len() >= HASHES_AT_ONCE && part == 0 {
+            if hashes.len() >= at_once && part == 0 {
                 if !twice(&mut hashes).is_empty() {
                     cut = true;
                     break;
@@ -931,6 +946,10 @@ pub(crate) async fn repeated_there<S: StorageIO>(
             continue;
         }
         part += 1;
+    }
+    #[cfg(test)]
+    if let Some(asked) = FEW_AT_ONCE.lock().unwrap().iter_mut().find(|(name, ..)| *name == table.schema.name) {
+        asked.2 = parts;
     }
     Ok(None)
 }

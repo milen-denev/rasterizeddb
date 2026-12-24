@@ -319,6 +319,101 @@ async fn a_key_is_added_to_rows_that_keep_it() {
     }
 }
 
+/// A table with more keys than are looked at together is looked at part by
+/// part, and a key that is there twice is found in whichever part it falls.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_is_looked_for_in_parts_of_a_large_table() {
+    use crate::core::columnar::store::keys::FEW_AT_ONCE;
+    let _on = SWITCH.read().await;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE many_parts (id INT, v TEXT) USING column_only").await;
+    for from in [1, 10_001, 20_001] {
+        ok(&db, &mut s, &format!("INSERT INTO many_parts SELECT i, 'v' || i FROM generate_series({from}, {}) i", from + 9_999)).await;
+        move_now(&db, "many_parts").await;
+    }
+    FEW_AT_ONCE.lock().unwrap().push(("many_parts".to_string(), 3_000, 0));
+    for id in [1, 2, 3, 4, 5, 6, 7, 8, 15_000, 30_000] {
+        // Far from the first, or beside it.
+        ok(&db, &mut s, &format!("INSERT INTO many_parts VALUES ({id}, 'twice')")).await;
+        for add in ["ADD PRIMARY KEY (id)", "ADD UNIQUE (id)"] {
+            assert!(refused(&db, &mut s, &format!("ALTER TABLE many_parts {add}")).await.starts_with("23505"), "{id}: {add}");
+        }
+        ok(&db, &mut s, "DELETE FROM many_parts WHERE v = 'twice'").await;
+    }
+    ok(&db, &mut s, "INSERT INTO many_parts VALUES (30001, 'v1')").await;
+    assert!(refused(&db, &mut s, "ALTER TABLE many_parts ADD UNIQUE (v)").await.starts_with("23505"));
+    ok(&db, &mut s, "ALTER TABLE many_parts ADD UNIQUE (id, v)").await;
+    ok(&db, &mut s, "ALTER TABLE many_parts ADD PRIMARY KEY (id)").await;
+    let parts = FEW_AT_ONCE.lock().unwrap().iter().find(|(name, ..)| name == "many_parts").map(|f| f.2);
+    assert!(parts > Some(1), "{parts:?}");
+    assert_eq!(refused(&db, &mut s, "INSERT INTO many_parts VALUES (15000, 'n')").await, twice("many_parts_pkey", "(id)=(15000)"));
+    assert_eq!(line(&db, &mut s, "SELECT count(*), sum(id) FROM many_parts").await, "30001|450045001");
+}
+
+/// A change stream is told of a table with a key what it is told of a row
+/// table: the old key where the key changed, the key of a row that went, and
+/// in the order in which it was done.
+#[cfg(feature = "logical_replication")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_stream_is_told_the_keys() {
+    use super::feature_round_tests::ok as rows;
+    let _on = SWITCH.read().await;
+    let dir = tempfile::tempdir().unwrap();
+    let db = on_disk(dir.path(), "keys_stream").await;
+    let mut s = session(&db);
+    for (t, using) in [("sh", ""), ("sc", " USING column_only")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT PRIMARY KEY, v INT, w TEXT UNIQUE){using}")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} SELECT i, i, 't' || i FROM generate_series(1, 30) i")).await;
+    }
+    move_now(&db, "sc").await;
+    rows(&db, &mut s, "SELECT pg_create_logical_replication_slot('keys_stream', 'test_decoding', true)").await;
+    for t in ["sh", "sc"] {
+        for sql in [
+            "INSERT INTO {t} VALUES (31, 31, 'new')",
+            "UPDATE {t} SET v = 100 WHERE id = 5",
+            "UPDATE {t} SET id = 105 WHERE id = 6",
+            "DELETE FROM {t} WHERE id = 7",
+            "BEGIN",
+            "DELETE FROM {t} WHERE id = 8",
+            "INSERT INTO {t} VALUES (8, 0, 'again')",
+            "UPDATE {t} SET v = 1 WHERE id = 8",
+            "COMMIT",
+            "INSERT INTO {t} VALUES (9, 0, 'up') ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+            "INSERT INTO {t} VALUES (10, 0, 'up') ON CONFLICT DO NOTHING",
+            "SELECT id FROM {t} WHERE id = 11 FOR UPDATE",
+            // Two keys change places.
+            "BEGIN",
+            "UPDATE {t} SET id = -1 WHERE id = 13",
+            "UPDATE {t} SET id = 13 WHERE id = 14",
+            "UPDATE {t} SET id = 14 WHERE id = -1",
+            "COMMIT",
+            "BEGIN",
+            "UPDATE {t} SET v = 0",
+            "ROLLBACK",
+        ] {
+            ok(&db, &mut s, &sql.replace("{t}", t)).await;
+        }
+        assert!(refused(&db, &mut s, &format!("INSERT INTO {t} VALUES (12, 0, 'no')")).await.starts_with("23505"));
+        assert!(refused(&db, &mut s, &format!("UPDATE {t} SET id = 1 WHERE id = 2")).await.starts_with("23505"));
+    }
+    // Rows that change their place, or are written again, are no changes.
+    move_now(&db, "sc").await;
+    ok(&db, &mut s, "ALTER TABLE sc ALTER COLUMN v TYPE BIGINT").await;
+    ok(&db, &mut s, "VACUUM FULL sc").await;
+    let changes = rows(&db, &mut s, "SELECT * FROM pg_logical_slot_get_changes('keys_stream', NULL, NULL)").await;
+    let told = |t: &str| -> Vec<String> {
+        let head = format!("table public.{t}: ");
+        changes.iter().filter_map(|r| r.get(2).cloned().flatten()).filter_map(|d| d.strip_prefix(&head).map(str::to_string)).collect()
+    };
+    let of = told("sc");
+    assert_eq!(of, told("sh"));
+    assert_eq!(of.len(), 11, "{of:?}");
+    assert_eq!(of[2], "UPDATE: old-key: id[integer]:6 new-tuple: id[integer]:105 v[integer]:6 w[text]:'t6'");
+    assert_eq!(of[3], "DELETE: id[integer]:7");
+    rows(&db, &mut s, "SELECT pg_drop_replication_slot('keys_stream')").await;
+}
+
 /// The key goes with the table from one access method to another.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_key_outlives_a_change_of_access_method() {
