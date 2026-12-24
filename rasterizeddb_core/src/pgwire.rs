@@ -4234,7 +4234,7 @@ struct SessionState {
     /// view it was made of. Taken by that statement.
     through: Option<StdArc<view_writes::Through>>,
     /// The next statement takes the rows an `UPDATE` moves to another
-    /// partition, or is that `UPDATE` (`moved_rows`).
+    /// partition, or is that `UPDATE` (`moved_rows`). Taken by that statement.
     moved: Option<StdArc<moved_rows::Moved>>,
     /// The target of the `MERGE` this statement is a step of, whose rights
     /// were asked of the `MERGE` whole (`merge_exec::AskedTarget`).
@@ -15431,6 +15431,7 @@ where
                 let was_partition = std::mem::replace(&mut state.partition_internal, true);
                 state.names_resolved = true;
                 state.through = through;
+                state.moved = moved;
                 // A role is told of a row that breaks a check what it wrote,
                 // by the columns of the table (`told_keys::with_its_row`).
                 let around = policy_paths::held_role(state).then(|| state.body_text.replace(text.clone()));
@@ -15440,6 +15441,7 @@ where
                 }
                 state.names_resolved = false;
                 state.through = None;
+                state.moved = None;
                 state.partition_internal = was_partition;
                 return ran;
             }

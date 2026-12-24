@@ -1211,6 +1211,14 @@ impl Run<'_> {
         Ok(Ok(()))
     }
 
+    /// Before an `UPDATE`: it returns the rows it wrote, which the client does
+    /// not see unless the `MERGE` has a `RETURNING` (`moved_rows`).
+    fn rows_unseen(&self, state: &mut SessionState) {
+        if self.merge.returning.is_none() && !self.database.declared_partitions.is_empty() {
+            state.moved = Some(StdArc::new(super::moved_rows::Moved::unseen()));
+        }
+    }
+
     /// Writes what `chosen` says, and answers its `RETURNING`. Without a key,
     /// `unwritten` are the values of the rows still to be written.
     async fn write(
@@ -1237,6 +1245,9 @@ impl Run<'_> {
             Ok(text) => self.with.before(text),
             Err(e) => return Ok(Err(e)),
         };
+        if matches!(chosen.clause.action, Action::Update(_)) {
+            self.rows_unseen(state);
+        }
         let stored = match query_step(self.database, state, &text, self.asked).await? {
             Ok(rows) => rows.rows,
             Err(e) => return Ok(Err(failure(e))),
@@ -1403,6 +1414,7 @@ impl Run<'_> {
         let any: Vec<String> = names.iter().map(|n| format!("({n})")).collect();
         let any = any.join(" OR ");
         let text = format!("UPDATE {} SET {} WHERE {any} RETURNING *", self.target, items.join(", "));
+        self.rows_unseen(state);
         let stored = match query_step(self.database, state, &text, self.asked).await? {
             Ok(rows) => rows.rows,
             Err(e) => return Ok(Err(failure(e))),

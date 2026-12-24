@@ -14,6 +14,8 @@ pub(super) struct Moved {
     held: std::sync::OnceLock<Held>,
     /// Whether the `UPDATE` returns its rows, which it does before they move.
     returns: bool,
+    /// What it returns is for the engine alone, which only counts the rows.
+    unseen: bool,
 }
 
 struct Held {
@@ -24,10 +26,17 @@ struct Held {
 }
 
 impl Moved {
-    /// For the rows `update`, the statement of one partition, moves.
-    pub(super) fn by(update: &str) -> Self {
-        let returns = crate::core::rql::join::find_keyword(update, "RETURNING", 0).is_some();
-        Self { held: Default::default(), returns }
+    /// For the rows `update`, the statement of one partition, moves; `given`
+    /// is what the statement it is of was run with.
+    pub(super) fn by(update: &str, given: Option<&Moved>) -> Self {
+        let unseen = given.is_some_and(|given| given.unseen);
+        let returns = !unseen && crate::core::rql::join::find_keyword(update, "RETURNING", 0).is_some();
+        Self { held: Default::default(), returns, unseen }
+    }
+
+    /// For an `UPDATE` whose returned rows no client is given.
+    pub(super) fn unseen() -> Self {
+        Self { held: Default::default(), returns: false, unseen: true }
     }
 
     /// Notes what `stmt`, the `UPDATE` of one partition, is held to in

@@ -57,7 +57,8 @@ Above the engine, as views are (`rql::declared_partitions`,
     partition's rows outside its bound are inserted through the parent
     (routed as any insert, 23514 where no partition takes one) and deleted
     where they were, in the same transaction. The count and `RETURNING` are
-    the update's.
+    the update's; with a `RETURNING`, moving a row to a partition that has a
+    `BEFORE INSERT` row trigger is refused (0A000).
 - A partition written to by its own name takes only the rows of its bound.
   See [Writing to a partition by name](#writing-to-a-partition-by-name).
 - `ALTER TABLE`, `CREATE INDEX` and `TRUNCATE` on the parent run on every

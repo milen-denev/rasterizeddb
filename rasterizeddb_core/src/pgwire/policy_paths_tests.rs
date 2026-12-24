@@ -1560,6 +1560,7 @@ async fn a_row_a_trigger_may_change_as_it_moves_is_not_returned() {
         "UPDATE w SET k = 2 WHERE id = 1 RETURNING v",
         // (Its value is worked out by a function that is run first.)
         "UPDATE p SET k = abs(-2) WHERE id = 1 RETURNING v",
+        "MERGE INTO p USING (SELECT 1 AS i) s ON p.id = s.i WHEN MATCHED THEN UPDATE SET k = 2 RETURNING p.v",
     ] {
         let e = refused(&db, &mut s, sql).await;
         assert!(e.contains("0A000") && e.contains("RETURNING"), "{sql}: {e}");
@@ -1571,4 +1572,11 @@ async fn a_row_a_trigger_may_change_as_it_moves_is_not_returned() {
     assert_eq!(column(&db, &mut s, "UPDATE p SET k = 3 WHERE id = 1 RETURNING v").await, ["7"]);
     ok(&db, &mut s, "UPDATE p SET k = 2 WHERE id = 2").await;
     assert_eq!(column(&db, &mut s, "SELECT v FROM p2").await, ["50"]);
+    // (A MERGE is made of an UPDATE that returns its rows to the engine.)
+    for target in ["p", "w"] {
+        ok(&db, &mut s, "INSERT INTO p VALUES (4, 1, 4)").await;
+        let merge = format!("MERGE INTO {target} USING (SELECT 4 AS i) s ON {target}.id = s.i WHEN MATCHED THEN UPDATE SET k = 2");
+        ok(&db, &mut s, &merge).await;
+        assert_eq!(column(&db, &mut s, "DELETE FROM p2 WHERE id = 4 RETURNING v").await, ["50"], "{target}");
+    }
 }
