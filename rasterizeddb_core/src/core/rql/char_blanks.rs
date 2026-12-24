@@ -902,6 +902,18 @@ impl One<'_> {
                         if after < end && t.kind(after) == Some(Kind::Open) {
                             return None;
                         }
+                        // A WITH query of the name hides the table.
+                        let query = |k: usize| {
+                            let mut k = if t.paren(k + 1) { t.next(k + 1) } else { k + 1 };
+                            let is_as = t.is(k, "AS");
+                            while t.is_any(k, &["AS", "NOT", "MATERIALIZED"]) {
+                                k += 1;
+                            }
+                            is_as && t.paren(k) && t.opens_query(k + 1)
+                        };
+                        if (0..t.t.len()).any(|k| t.name(k).as_ref() == Some(&name) && query(k)) {
+                            return None;
+                        }
                         let columns = (self.chars)(&name)?;
                         (alias.unwrap_or(name), columns.into_iter().map(|(column, _)| column).collect())
                     }
@@ -1430,6 +1442,17 @@ mod tests {
             "SELECT s.x FROM (SELECT coalesce(c, d) AS x, id FROM t) s NATURAL JOIN t",
             "SELECT s.__shown_x AS x FROM (SELECT coalesce(c, d) AS x, id, ~coalesce(c, d)~ AS __shown_x FROM t) s NATURAL JOIN t",
         );
+    }
+
+    /// A `*` is not written out with the columns of a table that a `WITH`
+    /// query of the same name hides.
+    #[test]
+    fn a_with_query_hides_the_table_of_its_name() {
+        let sql = "WITH RECURSIVE t (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 2) \
+                   SELECT * FROM t JOIN (SELECT coalesce('a'::char(3), NULL) AS x) s ON true";
+        assert!(!rewrite(sql, &chars).unwrap_or_default().contains("t.id"), "{:?}", rewrite(sql, &chars));
+        let of_the_table = "SELECT * FROM t JOIN (SELECT coalesce('a'::char(3), NULL) AS x) s ON true";
+        assert!(rewrite(of_the_table, &chars).unwrap_or_default().contains("t.id"));
     }
 
     #[test]

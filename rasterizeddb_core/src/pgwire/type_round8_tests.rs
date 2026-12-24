@@ -43,6 +43,7 @@ async fn a_char_keeps_its_blanks_through_a_query() {
         ("WITH w AS (SELECT id, coalesce(c, 'zz') AS x FROM ch) SELECT a.x, b.x FROM w a JOIN w b ON a.id = b.id ORDER BY a.id", "x   |x    / y   |y    / zz|zz"),
         ("WITH w AS (SELECT id, coalesce(c, 'zz') AS x FROM ch) SELECT x FROM w WHERE id = (SELECT min(id) FROM w)", "x   "),
         ("SELECT *, s.x FROM (SELECT id AS k, coalesce(c, d) AS x FROM ch) s JOIN ci ON ci.id = s.k", "1|x   |1|x   |x     |x|x  |x   "),
+        ("WITH RECURSIVE ci AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM ci WHERE n < 2) SELECT * FROM ci JOIN (SELECT coalesce(c, 'zz') AS x FROM ch WHERE id = 3) s ON true ORDER BY n", "1|zz / 2|zz"),
         ("SELECT s, s.x FROM (SELECT id, coalesce(c, 'zz') AS x FROM ch) s ORDER BY id", "(1,\"x   \")|x    / (2,\"y   \")|y    / (3,zz)|zz"),
         ("SELECT id, s.x FROM (SELECT id, coalesce(c, 'zz') AS x FROM ch) s NATURAL JOIN ci", "1|x   "),
         ("SELECT pg_typeof(c), pg_typeof(v), pg_typeof(t), pg_typeof(coalesce(c, 'q')), pg_typeof('a'::char(3)) FROM ci", "character|character varying|text|character|character"),
