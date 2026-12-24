@@ -203,6 +203,9 @@ struct Pass<'a> {
     domains: bool,
     /// The types are PostgreSQL's own ([`wire_columns`]), with `domains`.
     wire: bool,
+    /// Every expression is read, and one PostgreSQL has no operator or
+    /// aggregate for is refused ([`refusal`]), with `wire`.
+    checks: bool,
     /// Where the argument of each `pg_typeof` ends, with its type.
     calls: Vec<(usize, usize)>,
     /// The table that the statement makes of a query.
@@ -271,6 +274,20 @@ pub(crate) fn wire_columns(sql: &str, table: &dyn Fn(&str) -> Option<Columns>) -
     let (lo, hi) = pass.body()?;
     let outputs = pass.statement(lo, hi, &Scope { rels: &[], outer: None, ctes: &[] }).ok()?;
     Some((outputs.columns()?, outputs.starred))
+}
+
+/// What PostgreSQL refuses `sql` for: an operator or an aggregate it has not
+/// for the types of the operands (`wire_types::no_operator`).
+pub(crate) fn refusal_of(sql: &str, table: &dyn Fn(&str) -> Option<Columns>) -> Option<Refusal> {
+    let mut pass = Pass::new(sql, &[], table)?;
+    pass.domains = true;
+    pass.wire = true;
+    pass.checks = true;
+    let (lo, hi) = pass.body()?;
+    match pass.statement(lo, hi, &Scope { rels: &[], outer: None, ctes: &[] }) {
+        Err(Stop::Refused(refusal)) => Some(refusal),
+        _ => None,
+    }
 }
 
 /// `sql[range]` with `edits` made. At one place, what closes comes before
@@ -344,7 +361,7 @@ impl<'a> Pass<'a> {
                 _ => {}
             }
         }
-        open.is_empty().then_some(Pass { sql, toks, spans, close, defs, table, edits: Vec::new(), depth: 0, domains: false, wire: false, calls: Vec::new(), table_as: None })
+        open.is_empty().then_some(Pass { sql, toks, spans, close, defs, table, edits: Vec::new(), depth: 0, domains: false, wire: false, checks: false, calls: Vec::new(), table_as: None })
     }
 
     // --- tokens ---------------------------------------------------------
@@ -679,6 +696,13 @@ impl<'a> Pass<'a> {
                     }
                 }
             }
+            if self.checks
+                && end < tail
+                && !self.is(end + 1, "all")
+                && let Some(first) = &outputs
+            {
+                first.list.iter().try_for_each(|o| refused(wire_types::not_told_apart(o.ty)))?;
+            }
             from = end + 1;
             while self.is(from, "all") || self.is(from, "distinct") {
                 from += 1;
@@ -777,7 +801,25 @@ impl<'a> Pass<'a> {
                 i = self.after(i);
             }
         }
-        outputs.grouped = self.find(rest, tail, "group", Some("by")).is_some();
+        let group = self.find(rest, tail, "group", Some("by"));
+        outputs.grouped = group.is_some();
+        if self.checks {
+            if let Some(group) = group {
+                let end = self.first_of(group + 2, tail, &[("having", None), ("window", None)]);
+                for (a, b) in self.commas(group + 2, end) {
+                    if a >= b {
+                        return Err(Stop::Unread);
+                    }
+                    // A name is a column's before it is an item's.
+                    let named = self.output_named(a, b, &outputs).and_then(|k| outputs.list[k].ty);
+                    let ty = if self.toks[a] == Tok::Other { named } else { self.value_type(a, b, &scope)?.or(named) };
+                    refused(wire_types::not_told_apart(ty))?;
+                }
+            }
+            if distinct {
+                outputs.list.iter().try_for_each(|o| refused(wire_types::not_told_apart(o.ty)))?;
+            }
+        }
         self.tail(lo, tail, hi, &outputs, distinct, distinct_on.is_some(), &scope)?;
         outputs.distinct = distinct;
         Ok(outputs)
@@ -788,6 +830,9 @@ impl<'a> Pass<'a> {
     /// operation).
     #[allow(clippy::too_many_arguments)]
     fn tail(&mut self, lo: usize, tail: usize, hi: usize, outputs: &Outputs, whole: bool, distinct_on: bool, scope: &Scope<'_>) -> Read<()> {
+        if self.checks && tail < hi {
+            return self.check_tail(tail, hi, outputs, scope);
+        }
         if tail >= hi || self.wire {
             return Ok(());
         }
@@ -798,6 +843,34 @@ impl<'a> Pass<'a> {
             self.order_by(lo, tail, end, hi, outputs, whole, distinct_on || locks, scope)?;
         }
         self.expressions(end, hi, scope)
+    }
+
+    /// The `ORDER BY` at `tail` and what follows it, read for [`refusal_of`].
+    fn check_tail(&mut self, tail: usize, hi: usize, outputs: &Outputs, scope: &Scope<'_>) -> Read<()> {
+        let mut end = tail;
+        if self.is(tail, "order") {
+            end = self.order_end(tail, hi);
+            for (a, b) in self.commas(tail + 2, end) {
+                let stop = self.sort_tail(a, b);
+                if a >= stop {
+                    return Err(Stop::Unread);
+                }
+                let ty = match self.output_named(a, stop, outputs) {
+                    Some(k) => outputs.list[k].ty,
+                    None => self.value_type(a, stop, scope)?,
+                };
+                refused(wire_types::not_sorted(ty))?;
+            }
+        }
+        self.expressions(end, hi, scope)
+    }
+
+    /// The type of the expression `lo..hi`, which is read.
+    fn value_type(&mut self, lo: usize, hi: usize, scope: &Scope<'_>) -> Read<Option<usize>> {
+        let items = self.items(lo, hi, scope)?;
+        let ty = single(&items).and_then(|p| p.ty);
+        self.finish(items);
+        Ok(ty)
     }
 
     /// Where the `ORDER BY` at `order` ends.
@@ -1019,6 +1092,14 @@ impl<'a> Pass<'a> {
     /// The items of an `ORDER BY` in a window or an aggregate.
     fn sort_items(&mut self, lo: usize, hi: usize, scope: &Scope<'_>) -> Read<Vec<Option<usize>>> {
         let mut types = Vec::new();
+        if self.checks {
+            for (a, b) in self.commas(lo, hi) {
+                let stop = self.sort_tail(a, b);
+                if a < stop {
+                    refused(wire_types::not_sorted(self.value_type(a, stop, scope)?))?;
+                }
+            }
+        }
         if self.wire {
             return Ok(types);
         }
@@ -1263,7 +1344,8 @@ impl<'a> Pass<'a> {
         let (target, _) = self.target(lo + 1, set, scope)?;
         let returning = self.find(set, hi, "returning", None).unwrap_or(hi);
         let rest = self.first_of(set, returning, &[("from", None), ("where", None)]);
-        self.write(target, set + 1, rest, "from", returning, hi, scope)
+        // (With its `SET`, which says that a `=` there compares nothing.)
+        self.write(target, if self.checks { set } else { set + 1 }, rest, "from", returning, hi, scope)
     }
 
     fn delete(&mut self, lo: usize, hi: usize, scope: &Scope<'_>) -> Read<Outputs> {
@@ -1407,7 +1489,7 @@ impl<'a> Pass<'a> {
 
     /// Reads the expressions `lo..hi`, whatever separates them.
     fn expressions(&mut self, lo: usize, hi: usize, scope: &Scope<'_>) -> Read<()> {
-        if lo < hi && !self.wire {
+        if lo < hi && (!self.wire || self.checks) {
             let items = self.items(lo, hi, scope)?;
             self.finish(items);
         }
@@ -1553,6 +1635,11 @@ impl<'a> Pass<'a> {
                         prim.ty = self.wire.then_some(wire_types::UNKNOWN);
                         return Ok((prim, i + 1));
                     }
+                    "true" | "false" if self.wire && !self.punct(i + 1, '.') => {
+                        prim.ty = Some(wire_types::TRUTH);
+                        prim.name = Some("bool".to_string());
+                        return Ok((prim, i + 1));
+                    }
                     "case" => return self.case(i, hi, scope),
                     "cast" if self.punct(i + 1, '(') => return self.cast_call(i, scope),
                     "array" if self.punct(i + 1, '[') => {
@@ -1635,6 +1722,9 @@ impl<'a> Pass<'a> {
                     && b == "then"
                 {
                     self.is_label(p, ty)?;
+                    if self.checks {
+                        refused(wire_types::no_operator(operand.ty, "=", p.ty))?;
+                    }
                 }
             }
         }
@@ -1820,6 +1910,14 @@ impl<'a> Pass<'a> {
         match name.as_str() {
             _ if self.wire => {
                 let types: Vec<Option<usize>> = arguments.iter().map(|a| single(a).and_then(|p| p.ty)).collect();
+                if self.checks {
+                    match (name.as_str(), types.as_slice()) {
+                        ("max" | "min", [ty]) => refused(wire_types::no_extreme(&name, *ty))?,
+                        ("nullif", [a, b]) => refused(wire_types::no_operator(*a, "=", *b))?,
+                        (_, [ty]) if distinct => refused(wire_types::not_told_apart(*ty))?,
+                        _ => {}
+                    }
+                }
                 prim.ty = wire_types::of_call(&name, &types);
             }
             _ if self.domains => prim.ty = self.domain_of_call(&name, &arguments),
@@ -1941,6 +2039,9 @@ impl<'a> Pass<'a> {
 
     /// Writes the comparisons among `items` that order enum values.
     fn compare(&mut self, items: &mut [Item]) -> Read<()> {
+        if self.checks {
+            return self.check_operators(items);
+        }
         if self.domains {
             return Ok(());
         }
@@ -2021,6 +2122,65 @@ impl<'a> Pass<'a> {
             }
             // Around the values as they are written now.
             self.edits.extend(bounds);
+        }
+        Ok(())
+    }
+
+    /// Refuses the comparisons among `items` that PostgreSQL has no operator
+    /// for ([`refusal_of`]).
+    fn check_operators(&self, items: &[Item]) -> Read<()> {
+        let prim = |at: usize| match items.get(at) {
+            Some(Item::Prim(p)) => Some(p),
+            _ => None,
+        };
+        let word = |at: usize, w: &str| matches!(items.get(at), Some(Item::Word(word)) if word == w);
+        // In a `SET` list, where a `=` after a column assigns.
+        let mut assigns = false;
+        for k in 1..items.len() {
+            assigns = match &items[k - 1] {
+                Item::Word(w) if w == "set" => true,
+                Item::Word(w) if matches!(w.as_str(), "where" | "from" | "when" | "returning") => false,
+                _ => assigns,
+            };
+            // The operands: the left one, and each it is compared with.
+            let (left, op, right): (usize, &str, Vec<&Prim>) = match &items[k] {
+                Item::Op(op) if matches!(op.as_str(), "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=") => {
+                    let target = k == 1 || word(k - 2, "set") || matches!(items[k - 2], Item::Comma);
+                    if assigns && op == "=" && target {
+                        continue;
+                    }
+                    let Some(right) = prim(k + 1) else { continue };
+                    (k - 1, if op == "!=" { "<>" } else { op.as_str() }, vec![right])
+                }
+                Item::Word(w) if w == "in" => {
+                    let negated = word(k - 1, "not");
+                    let Some(list) = prim(k + 1) else { continue };
+                    let values = if list.row.is_empty() { vec![list] } else { list.row.iter().collect() };
+                    (k.wrapping_sub(1 + usize::from(negated)), if negated { "<>" } else { "=" }, values)
+                }
+                Item::Word(w) if w == "between" => {
+                    let negated = word(k - 1, "not");
+                    let sided = word(k + 1, "symmetric") || word(k + 1, "asymmetric");
+                    let low = k + 1 + usize::from(sided);
+                    let (Some(from), Some(_), true) = (prim(low), prim(low + 2), word(low + 1, "and")) else { continue };
+                    (k.wrapping_sub(1 + usize::from(negated)), if negated { "<" } else { ">=" }, vec![from])
+                }
+                Item::Word(w) if w == "from" && k > 2 && word(k - 1, "distinct") => {
+                    let is = if word(k - 2, "not") { k - 3 } else { k - 2 };
+                    let (Some(right), true) = (prim(k + 1), word(is, "is")) else { continue };
+                    (is.wrapping_sub(1), "=", vec![right])
+                }
+                _ => continue,
+            };
+            let Some(first) = prim(left) else { continue };
+            // An operand of another operator is not compared itself.
+            let bound = |at: usize| matches!(items.get(at), Some(Item::Op(_) | Item::Prim(_)));
+            if (left > 0 && bound(left - 1)) || bound(k + 2) {
+                continue;
+            }
+            for second in right {
+                refused(wire_types::no_operator(first.ty, op, second.ty))?;
+            }
         }
         Ok(())
     }
@@ -2288,6 +2448,13 @@ fn placed_end(ty: usize) -> &'static str {
 /// What closes [`Pass::labels_of`].
 fn labels_end(ty: usize) -> &'static str {
     if is_array(ty) { ")" } else { "]" }
+}
+
+fn refused(message: Option<String>) -> Read<()> {
+    match message {
+        Some(message) => Err(Stop::Refused(refusal("42883", message))),
+        None => Ok(()),
+    }
 }
 
 fn no_label(def: &EnumType, value: &str) -> Refusal {

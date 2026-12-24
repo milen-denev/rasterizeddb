@@ -8863,6 +8863,10 @@ async fn run_native_query(query: &str, database: Arc<Database>) -> Vec<u8> {
 }
 
 async fn run_native_query_body(query: &str, database: Arc<Database>) -> Vec<u8> {
+    // `b = 1`, `max(b)` with a boolean `b` (`wire_types::refusal`).
+    if let Some((_, message)) = crate::core::rql::wire_types::refusal(&database, query, &|_| None) {
+        return error_response(&message);
+    }
     let rewritten = match crate::pgwire::rewrite_statement_text(&database, query) {
         Ok(text) => text,
         Err((_, message)) => return error_response(&message),

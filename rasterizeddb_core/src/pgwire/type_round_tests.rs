@@ -533,3 +533,89 @@ async fn a_volatile_value_is_cast_to_a_domain_once() {
     ])
     .await;
 }
+
+const COMPARED: &[&str] = &[
+    "CREATE TABLE cm (id int, b boolean, js json, ja json[], n numeric, u uuid, r int4range){u}",
+    "INSERT INTO cm VALUES (1, true, '{\"a\":1}', ARRAY['1'::json], 1.5, NULL, '[1,3)')",
+    "CREATE TEMP TABLE tc (id int, b boolean)",
+];
+
+/// A boolean is compared with no number, and a `json` with nothing: such a
+/// comparison was made of what is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_has_no_operator_is_refused() {
+    answers(COMPARED, &[
+        ("SELECT 1 = true", "!42883 operator does not exist: integer = boolean"),
+        ("SELECT true < 1", "!42883 operator does not exist: boolean < integer"),
+        ("SELECT id FROM cm WHERE b = 1", "!42883 operator does not exist: boolean = integer"),
+        ("SELECT id FROM cm WHERE 0 <> b AND id = 1", "!42883 operator does not exist: integer <> boolean"),
+        ("SELECT id FROM cm x WHERE (x.b) != (1)", "!42883 operator does not exist: boolean <> integer"),
+        ("SELECT id FROM cm WHERE b = 1.5", "!42883 operator does not exist: boolean = numeric"),
+        ("SELECT id FROM cm WHERE b IN (1, 0)", "!42883 operator does not exist: boolean = integer"),
+        ("SELECT id FROM cm WHERE b NOT IN (1, 0)", "!42883 operator does not exist: boolean <> integer"),
+        ("SELECT id FROM cm WHERE b IS NOT DISTINCT FROM 1", "!42883 operator does not exist: boolean = integer"),
+        ("SELECT id FROM cm WHERE b BETWEEN 0 AND 1", "!42883 operator does not exist: boolean >= integer"),
+        ("SELECT id FROM cm WHERE id = true", "!42883 operator does not exist: integer = boolean"),
+        ("SELECT CASE b WHEN 1 THEN 'x' END FROM cm", "!42883 operator does not exist: boolean = integer"),
+        ("SELECT nullif(b, 1) FROM cm", "!42883 operator does not exist: boolean = integer"),
+        ("SELECT s.b = 1 FROM (SELECT b FROM cm) s", "!42883 operator does not exist: boolean = integer"),
+        ("WITH w AS (SELECT b AS k FROM cm) SELECT 1 FROM w WHERE k = 0", "!42883 operator does not exist: boolean = integer"),
+        ("SELECT a.id FROM cm a JOIN cm c ON a.b = c.id", "!42883 operator does not exist: boolean = integer"),
+        ("SELECT id FROM tc WHERE b = 1", "!42883 operator does not exist: boolean = integer"),
+        ("DELETE FROM cm WHERE b = 1", "!42883 operator does not exist: boolean = integer"),
+        ("UPDATE cm SET b = b WHERE b = 1", "!42883 operator does not exist: boolean = integer"),
+        ("SELECT js = js FROM cm", "!42883 operator does not exist: json = json"),
+        ("SELECT id FROM cm WHERE js = '{\"a\":1}'", "!42883 operator does not exist: json = unknown"),
+        ("SELECT id FROM cm WHERE ja = ja", "!42883 could not identify an equality operator for type json"),
+        ("SELECT ARRAY['1'::json] = ARRAY['1'::json]", "!42883 could not identify an equality operator for type json"),
+        ("SELECT DISTINCT ja FROM cm", "!42883 could not identify an equality operator for type json[]"),
+        ("SELECT ja FROM cm GROUP BY ja", "!42883 could not identify an equality operator for type json[]"),
+        ("SELECT ja FROM cm UNION SELECT ja FROM cm", "!42883 could not identify an equality operator for type json[]"),
+        ("SELECT id FROM cm ORDER BY ja", "!42883 could not identify an ordering operator for type json[]"),
+        ("SELECT count(DISTINCT ja) FROM cm", "!42883 could not identify an equality operator for type json[]"),
+        // What PostgreSQL compares is compared.
+        ("SELECT id FROM cm WHERE b = 't' AND b = true AND b <> false AND b IN (true, false)", "1"),
+        ("SELECT id FROM cm WHERE b = '1' AND b = (id = 1) AND js ->> 'a' = '1'", "1"),
+        ("SELECT id FROM cm WHERE b::int = 1 AND (js ->> 'a')::int = 1 AND js::text <> ''", "1"),
+        ("SELECT count(*) FROM (SELECT ja FROM cm UNION ALL SELECT ja FROM cm) q", "2"),
+        ("SELECT b = (SELECT b FROM cm), b AND 1 = 1, NOT b = false FROM cm", "t|t|t"),
+        ("SELECT CASE WHEN b THEN 1 ELSE 0 END = 1, CASE id WHEN 1 THEN true END = true FROM cm", "t|t"),
+    ])
+    .await;
+}
+
+/// `max` and `min` of what PostgreSQL has none for: each took the greatest
+/// stored value. A group still shows its column of such a type.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_extreme_of_a_type_without_one_is_refused() {
+    answers(COMPARED, &[
+        ("SELECT max(b) FROM cm", "!42883 function max(boolean) does not exist"),
+        ("SELECT min(u) FROM cm", "!42883 function min(uuid) does not exist"),
+        ("SELECT max(r) OVER () FROM cm", "!42883 function max(int4range) does not exist"),
+        ("SELECT id FROM cm GROUP BY id HAVING max(b)", "!42883 function max(boolean) does not exist"),
+        ("SELECT max('{}'::jsonb)", "!42883 function max(jsonb) does not exist"),
+        ("SELECT max(true)", "!42883 function max(boolean) does not exist"),
+        ("SELECT b, u, r, count(*) FROM cm GROUP BY b, u, r", "t|NULL|[1,3)|1"),
+        ("SELECT b, max(n), min(id) FROM cm GROUP BY id, b", "t|1.5|1"),
+        ("SELECT max(b::int), max(n), max(u::text) FROM cm", "1|1.5|NULL"),
+        ("SELECT max(ARRAY[b]) FROM cm", "{t}"),
+    ])
+    .await;
+}
+
+/// A bound boolean is written into the statement as a number, and that is
+/// no comparison with one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bound_boolean_is_compared() {
+    for using in storages() {
+        let db = db().await;
+        let mut s = session(&db);
+        for sql in COMPARED {
+            ok(&db, &mut s, &sql.replace("{u}", using)).await;
+        }
+        for (value, expected) in [("t", "1"), ("1", "1"), ("f", "")] {
+            assert_eq!(said(bound(&db, &mut s, "SELECT id FROM cm WHERE b = $1", &[value]).await), expected, "{using} {value}");
+            assert_eq!(said(bound(&db, &mut s, "SELECT id FROM cm WHERE b = $1::boolean", &[value]).await), expected, "{using} {value}");
+        }
+    }
+}

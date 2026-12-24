@@ -4122,6 +4122,9 @@ struct SessionState {
     /// that statement, so what it runs in turn (a trigger's body) is read as
     /// ever.
     names_resolved: bool,
+    /// The next statement this session runs is one of a simple query, as its
+    /// client wrote it: no bound value stands in it. Taken by that statement.
+    as_written: bool,
     /// Whether the statement running now wrote a whole row as its columns.
     row_columns: RowColumns,
     /// The values of a statement's PL/pgSQL calls, run in the transaction that
@@ -4748,6 +4751,7 @@ impl SessionState {
             client_text: false,
             partition_internal: false,
             names_resolved: false,
+            as_written: false,
             row_columns: RowColumns::Final,
             plpgsql_values: None,
             own_tables: Vec::new(),
@@ -5395,6 +5399,7 @@ where
     // standard strings they mean, so describing, inlining and executing it all
     // read one kind of literal; see `sql_scan`.
     let signal = long_text_signal(state, query.len());
+    let temps = &state.temp_tables;
     let read = reading(signal, || {
         let (query, failed) = match crate::core::sql_scan::normalize_string_literals(&query) {
             Ok(std::borrow::Cow::Borrowed(_)) => (query, None),
@@ -5411,6 +5416,10 @@ where
         // await for every refusal: this future sits inside the connection's,
         // whose type is at the compiler's recursion limit.
         let failed = failed.or_else(|| insert_arity_refusal_of(database, &query).map(|r| ("42601", r.to_string())));
+        // `b = 1`, `max(b)` with a boolean `b`, before a bound value, whose
+        // text may be `1`, stands in it.
+        let real = |name: &str| temps.iter().find(|t| t.name == name).map(|t| t.real.clone());
+        let failed = failed.or_else(|| crate::core::rql::wire_types::refusal(database, &query, &real));
         (query, failed)
     });
     let (query, failed) = match read {
@@ -11428,12 +11437,16 @@ where
         true => text_template(stmt),
         false => None,
     };
-    match template {
+    state.as_written = true;
+    let ran = match template {
         Some((template, literals)) => {
             Box::pin(execute_watched(database, state, stream, Watched::Text(template.into()), stmt, Some(literals), &[], false)).await
         }
         None => execute_recorded(database, state, stream, stmt, &[], false, None).await,
-    }
+    };
+    // A learned parse does not take it.
+    state.as_written = false;
+    ran
 }
 
 /// Whether a value's literal is a number with a fraction (`5.5`, `1.`): a
@@ -13581,6 +13594,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let resolved = std::mem::take(&mut state.names_resolved);
+    let as_written = std::mem::take(&mut state.as_written);
     // This statement's alone: one it runs reports its own errors.
     let row_columns = std::mem::replace(&mut state.row_columns, RowColumns::Final);
     let given = stmt;
@@ -13601,6 +13615,14 @@ where
         .or_else(|| catalogue_guard(state, stmt))
     {
         return fail_statement(state, stream, code, &message).await;
+    }
+    // `b = 1`, `max(b)` with a boolean `b` (`wire_types::refusal`).
+    if as_written && !new_text {
+        let temps = &state.temp_tables;
+        let real = |name: &str| temps.iter().find(|t| t.name == name).map(|t| t.real.clone());
+        if let Some((code, message)) = crate::core::rql::wire_types::refusal(database, stmt, &real) {
+            return fail_statement(state, stream, code, &message).await;
+        }
     }
     // The operator's deny-list and the features off for this database
     // (licensed hook; nothing is checked by default), before anything else

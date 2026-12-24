@@ -35,6 +35,11 @@ mod catalogue;
 /// stands beside, and text where it stands alone.
 pub(crate) const UNKNOWN: usize = 1 << (usize::BITS - 2);
 
+/// The type of `true` and `false`.
+pub(crate) const TRUTH: usize = BOOL as usize;
+
+const BOOL: i32 = 16;
+const JSON: i32 = 114;
 const CHAR: i32 = 18;
 const NAME: i32 = 19;
 const INT8: i32 = 20;
@@ -58,6 +63,7 @@ const ARRAYS: &[(i32, i32)] = &[
     (1014, BPCHAR),
     (1015, VARCHAR),
     (1231, NUMERIC),
+    (199, JSON),
 ];
 
 // --- a type as a number ---------------------------------------------------
@@ -206,8 +212,142 @@ pub(crate) fn named(name: &str, quoted: bool, varying: bool, modifier: &str) -> 
             }
             typed(NUMERIC, (precision << 16 | scale) + 4)
         }
-        _ => None,
+        _ => typed(UNSIZED.iter().find(|(known, _)| *known == name)?.1, -1),
     }
+}
+
+/// Other types a cast names, by which an operand is told from one of another
+/// kind.
+const UNSIZED: &[(&str, i32)] = &[
+    ("bool", BOOL),
+    ("boolean", BOOL),
+    ("json", JSON),
+    ("jsonb", 3802),
+    ("uuid", 2950),
+    ("float4", 700),
+    ("real", 700),
+    ("float8", 701),
+    ("date", 1082),
+    ("bytea", 17),
+    ("inet", 869),
+    ("cidr", 650),
+    ("macaddr", 829),
+    ("macaddr8", 774),
+    ("point", 600),
+    ("lseg", 601),
+    ("path", 602),
+    ("box", 603),
+    ("polygon", 604),
+    ("line", 628),
+    ("circle", 718),
+    ("int4range", 3904),
+    ("numrange", 3906),
+    ("tsrange", 3908),
+    ("tstzrange", 3910),
+    ("daterange", 3912),
+    ("int8range", 3926),
+    ("tsvector", 3614),
+    ("tsquery", 3615),
+];
+
+// --- what PostgreSQL has no operator for -----------------------------------
+
+/// The types `max` and `min` do not take. The engine folds them itself where
+/// a group shows a column, so only a client's own call is refused.
+const NO_EXTREME: &[i32] = &[
+    BOOL, JSON, 3802, 2950, 1560, 1562, 829, 774, 600, 601, 602, 603, 604, 628, 718, 3904, 3906, 3908, 3910, 3912, 3926, 3614, 3615,
+];
+
+fn shown(ty: usize) -> Option<String> {
+    if ty == UNKNOWN {
+        return Some("unknown".to_string());
+    }
+    let name = catalog_model::format_type(i64::from(oid(ty & !ARRAY)), None)?;
+    Some(if ty & ARRAY != 0 { format!("{name}[]") } else { name })
+}
+
+/// PostgreSQL's words for `a op b` between a boolean and a value of another
+/// type, or of a `json`, which it compares with nothing; `None` for any other
+/// pair.
+pub(crate) fn no_operator(a: Option<usize>, op: &str, b: Option<usize>) -> Option<String> {
+    let (a, b) = (a?, b?);
+    let is = |ty: usize, wanted: i32| ty != UNKNOWN && ty & ARRAY == 0 && oid(ty) == wanted;
+    let documents = |ty: usize| ty != UNKNOWN && ty & ARRAY != 0 && oid(ty) == JSON;
+    if (documents(a) && (documents(b) || b == UNKNOWN)) || (documents(b) && a == UNKNOWN) {
+        return Some(match op {
+            "=" | "<>" => "could not identify an equality operator for type json".to_string(),
+            _ => "could not identify a comparison function for type json".to_string(),
+        });
+    }
+    let boolean = is(a, BOOL) != is(b, BOOL) && a != UNKNOWN && b != UNKNOWN;
+    if !boolean && !is(a, JSON) && !is(b, JSON) {
+        return None;
+    }
+    Some(format!("operator does not exist: {} {op} {}", shown(a)?, shown(b)?))
+}
+
+/// PostgreSQL's words for a `DISTINCT`, a `GROUP BY` or a `UNION` of a value
+/// of `ty`, when it is a `json` or an array of them.
+pub(crate) fn not_told_apart(ty: Option<usize>) -> Option<String> {
+    let ty = ty.filter(|ty| *ty != UNKNOWN && oid(*ty & !ARRAY) == JSON)?;
+    Some(format!("could not identify an equality operator for type {}", shown(ty)?))
+}
+
+/// The same for an `ORDER BY`.
+pub(crate) fn not_sorted(ty: Option<usize>) -> Option<String> {
+    let ty = ty.filter(|ty| *ty != UNKNOWN && oid(*ty & !ARRAY) == JSON)?;
+    Some(format!("could not identify an ordering operator for type {}", shown(ty)?))
+}
+
+/// The same for the call `name(…)` of `max` or `min`.
+pub(crate) fn no_extreme(name: &str, ty: Option<usize>) -> Option<String> {
+    let ty = ty.filter(|ty| *ty != UNKNOWN && *ty & ARRAY == 0 && NO_EXTREME.contains(&oid(*ty)))?;
+    Some(format!("function {name}({}) does not exist", shown(ty)?))
+}
+
+/// What PostgreSQL refuses `sql`, as its client wrote it, for: `b = 1` with a
+/// boolean `b`, a comparison of `json` values, `max(b)`. The engine compared
+/// what it stores. `real` gives the name a session's temporary table is kept
+/// under.
+///
+/// Not of a text with bound values in it, where a boolean's is `1`. MySQL and
+/// SQL Server compare such values.
+pub(crate) fn refusal(database: &Database, sql: &str, real: &dyn Fn(&str) -> Option<String>) -> Option<user_types::Refusal> {
+    if sql.len() > LONGEST || crate::core::statement_clock::front_end() || !may_be_refused(database, sql, real) {
+        return None;
+    }
+    let spaced = crate::core::sql_scan::spaced_identifiers(sql);
+    enum_order::refusal_of(spaced.as_deref().unwrap_or(sql), &|name| relation(database, real(name).as_deref().unwrap_or(name)))
+}
+
+/// The cheap test before [`refusal`]: a word that makes such a value, or the
+/// name of a column that holds one.
+fn may_be_refused(database: &Database, sql: &str, real: &dyn Fn(&str) -> Option<String>) -> bool {
+    let has = |word: &str| contains_ignore_ascii_case(sql, word.as_bytes());
+    let head = crate::core::sql_scan::after_leading_comments(sql).trim_start();
+    let extreme = has("max") || has("min");
+    if !sql.contains(['=', '<', '>'])
+        && !extreme
+        && !["distinct", "case", "between", "nullif", "order", "group", "union", " in"].into_iter().any(has)
+    {
+        return false;
+    }
+    // The rows of an `INSERT` compare nothing.
+    if crate::core::sql_scan::starts_with_keyword(head, "INSERT") && !has("select") && !has("conflict") {
+        return false;
+    }
+    if has("true") || has("false") || has("json") || (extreme && (has("::") || has("cast"))) {
+        return true;
+    }
+    super::lock_set::relation_references(sql).iter().any(|r| {
+        let relation = database.relation(real(&r.name).as_deref().unwrap_or(&r.name));
+        relation.is_some_and(|relation| {
+            relation.schema().fields.iter().any(|f| {
+                let oid = f.db_type.pg_oid() as i32;
+                !f.is_deleted && (f.json_text || oid == 199 || NO_EXTREME.contains(&oid)) && has(&f.name)
+            })
+        })
+    })
 }
 
 /// The type a call of `name` with arguments of `types` gives.
