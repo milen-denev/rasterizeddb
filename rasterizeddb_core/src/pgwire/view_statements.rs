@@ -213,12 +213,16 @@ fn row_description_names(bytes: &[u8]) -> Vec<String> {
     Vec::new()
 }
 
-/// Reports a failure a [`run_internal`] statement already recorded.
-async fn report_run_failure<S>(stream: &mut S, message: &str) -> io::Result<()>
+/// Reports a failure a [`run_internal`] statement already recorded, or one
+/// of the steps around it, which record nothing: the block fails either way.
+async fn report_run_failure<S>(state: &mut SessionState, stream: &mut S, message: &str) -> io::Result<()>
 where
     S: AsyncWrite + Unpin,
 {
-    send_error_response(stream, sqlstate_for(message), message).await
+    if state.transaction.as_ref().is_some_and(|t| !t.failed) {
+        return fail_statement(state, stream, sqlstate_for(message), message).await;
+    }
+    refuse_message(&mut state.error_in_batch, stream, sqlstate_for(message), message).await
 }
 
 fn read_only(state: &SessionState) -> bool {
@@ -392,7 +396,7 @@ where
                     )
                     .await;
                 }
-                Err(e) => return report_run_failure(stream, &e).await,
+                Err(e) => return report_run_failure(state, stream, &e).await,
             }
         }
         Err(e) => return fail_statement(state, stream, "XX000", &e.to_string()).await,
@@ -491,7 +495,7 @@ where
         // keeps, for everyone who may read it.
         match run_ddl_as_caller(database, state, &ctas).await? {
             Ok(tag) => tag,
-            Err(e) => return report_run_failure(stream, &e).await,
+            Err(e) => return report_run_failure(state, stream, &e).await,
         }
     } else {
         "CREATE VIEW".to_string()
@@ -600,7 +604,7 @@ where
         if view.kind == ViewKind::Materialized {
             let sql = format!("DROP TABLE {}", views::quote_ident(&view.name));
             if let Err(e) = run_internal_ddl(database, state, &sql).await? {
-                report_run_failure(stream, &e).await?;
+                report_run_failure(state, stream, &e).await?;
                 return Ok(Err(()));
             }
         }
@@ -609,7 +613,7 @@ where
             let dropped = run_internal_ddl(database, state, &format!("DROP TABLE IF EXISTS {}", views::quote_ident(&rollup.store))).await;
             state.system_catalog = was;
             if let Err(e) = dropped? {
-                report_run_failure(stream, &e).await?;
+                report_run_failure(state, stream, &e).await?;
                 return Ok(Err(()));
             }
         }
@@ -684,7 +688,7 @@ where
     let own_block = state.transaction.is_none();
     if own_block {
         if let Err(e) = run_internal(database, state, "BEGIN").await? {
-            return report_run_failure(stream, &e).await;
+            return report_run_failure(state, stream, &e).await;
         }
     }
     let previous = state.refreshing_materialized.replace(name.clone());
@@ -717,7 +721,7 @@ where
         }
     }
     match failure {
-        Some(e) => report_run_failure(stream, &e).await,
+        Some(e) => report_run_failure(state, stream, &e).await,
         None => send_command_complete(stream, "REFRESH MATERIALIZED VIEW").await,
     }
 }
@@ -765,7 +769,7 @@ where
     if view.kind == ViewKind::Materialized {
         let sql = format!("ALTER TABLE {} RENAME TO {}", views::quote_ident(from), views::quote_ident(to));
         if let Err(e) = run_internal_ddl(database, state, &sql).await? {
-            return report_run_failure(stream, &e).await;
+            return report_run_failure(state, stream, &e).await;
         }
     }
     if let Err(e) = views::rename(database, from, to, tx).await {
@@ -895,7 +899,7 @@ where
             match run_internal_ddl(database, state, stmt).await? {
                 Ok(_) => {}
                 Err(e) => {
-                    report_run_failure(stream, &e).await?;
+                    report_run_failure(state, stream, &e).await?;
                     return Ok(true);
                 }
             }

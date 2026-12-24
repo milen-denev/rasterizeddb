@@ -1137,17 +1137,19 @@ impl Manifest {
 
 /// Which of `ordered` (newest first) retention keeps, for a `keep` above 0.
 ///
-/// The newest `keep` taken by the schedule or on request. Counted together
-/// with the others, a day of moves, restores or branches in one database
-/// retired every older point any database of the location could be restored
-/// to. A snapshot taken for a change is kept beside them, while it is newer
-/// than the oldest of them: `changes` of them, and as many more as the
-/// others leave free of `keep`. So never more than `keep + changes`, but for
-/// `pinned` and for the newest of all, which always stay.
+/// The newest `keep` of any kind, and the newest `keep` taken by the schedule
+/// or on request. With the first alone, a day of moves, restores or branches
+/// in one database retired every older point any database of the location
+/// could be restored to. With the second alone, a snapshot taken for a change
+/// went from between two kept ones, and with it every point between that
+/// change and the next kept snapshot, for every database.
 ///
-/// Past that number the one goes whose databases have the most such
-/// snapshots, the oldest of those first: the changes of one database do not
-/// retire the only one another has.
+/// Snapshots taken for a change that are older than the first and newer than
+/// the oldest of the second are kept as well, `changes` of them. So never more
+/// than `2 * keep + changes`, but for `pinned`. Past `changes` the one goes
+/// that only copied databases for the first time, else the one whose databases
+/// have the most such snapshots, the oldest of those first: the changes of one
+/// database, or new databases, do not retire the only one another has.
 fn retained(
     ordered: &[SnapshotEntry],
     keep: usize,
@@ -1155,32 +1157,30 @@ fn retained(
     pinned: &std::collections::HashSet<String>,
 ) -> Vec<bool> {
     let mut kept = vec![false; ordered.len()];
-    let mut counted = 0;
     // Where the oldest counted one kept is; past the end while fewer exist.
     let mut floor = ordered.len();
-    for (at, _) in ordered.iter().enumerate().filter(|(_, s)| !s.is_for_change()).take(keep) {
+    for (n, (at, _)) in ordered.iter().enumerate().filter(|(_, s)| !s.is_for_change()).take(keep).enumerate() {
         kept[at] = true;
-        counted += 1;
-        if counted == keep {
+        if n + 1 == keep {
             floor = at;
         }
     }
 
     // Each with the databases that changed since the snapshot before it.
-    let mut candidates: Vec<(usize, Vec<&str>)> =
-        (0..floor).filter(|at| ordered[*at].is_for_change()).map(|at| (at, changed(ordered, at))).collect();
-    let allowed = changes.saturating_add(keep - counted);
-    while candidates.len() > allowed {
+    let mut candidates: Vec<(usize, Changed)> =
+        (keep.min(floor)..floor).filter(|at| ordered[*at].is_for_change()).map(|at| (at, changed(ordered, at))).collect();
+    while candidates.len() > changes {
         let mut per_database: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-        for database in candidates.iter().flat_map(|(_, databases)| databases) {
+        for database in candidates.iter().flat_map(|(_, changed)| &changed.databases) {
             *per_database.entry(*database).or_default() += 1;
         }
         let victim = candidates
             .iter()
             .enumerate()
-            .filter(|(_, (at, _))| *at != 0 && !pinned.contains(&ordered[*at].id))
-            .max_by_key(|(_, (at, databases))| {
-                (databases.iter().map(|d| per_database[*d]).min().unwrap_or(usize::MAX), *at)
+            .filter(|(_, (at, _))| !pinned.contains(&ordered[*at].id))
+            .max_by_key(|(_, (at, changed))| {
+                let most = changed.databases.iter().map(|d| per_database[*d]).min().unwrap_or(usize::MAX);
+                (changed.only_new, most, *at)
             })
             .map(|(position, _)| position);
         let Some(victim) = victim else { break };
@@ -1191,26 +1191,37 @@ fn retained(
     }
 
     for (at, snapshot) in ordered.iter().enumerate() {
-        kept[at] |= at == 0 || pinned.contains(&snapshot.id);
+        kept[at] |= at < keep || pinned.contains(&snapshot.id);
     }
     kept
 }
 
+/// What a snapshot copied that the ones before it do not have ([`changed`]).
+struct Changed<'a> {
+    databases: Vec<&'a str>,
+    /// None of them was in an earlier snapshot.
+    only_new: bool,
+}
+
 /// The databases the snapshot at `at` of `ordered` (newest first) copied in
 /// another generation than the snapshot before it, or for the first time.
-fn changed(ordered: &[SnapshotEntry], at: usize) -> Vec<&str> {
+fn changed(ordered: &[SnapshotEntry], at: usize) -> Changed<'_> {
     let snapshot = &ordered[at];
-    snapshot
+    let mut only_new = true;
+    let databases = snapshot
         .windows
         .iter()
         .map(|w| w.database.as_str())
-        .filter(|database| {
-            ordered[at + 1..]
-                .iter()
-                .find(|earlier| earlier.names(database))
-                .is_none_or(|earlier| earlier.generation_of(database) != snapshot.generation_of(database))
+        .filter(|database| match ordered[at + 1..].iter().find(|earlier| earlier.names(database)) {
+            None => true,
+            Some(earlier) => {
+                let other = earlier.generation_of(database) != snapshot.generation_of(database);
+                only_new &= !other;
+                other
+            }
         })
-        .collect()
+        .collect();
+    Changed { databases, only_new }
 }
 
 /// Whether `segment` can hold anything the copy window of `snapshot` needs.
@@ -1856,7 +1867,7 @@ mod tests {
             m.snapshots = m.plan_retention_with(3, 2, &Default::default()).snapshots;
             let ids: Vec<&str> = m.snapshots.iter().map(|s| s.id.as_str()).collect();
             assert!(["day0", "day1", "day2"].iter().all(|day| ids.contains(day)), "{ids:?}");
-            assert!(ids.len() <= 5 && ids.contains(&format!("c{n}-change").as_str()), "{ids:?}");
+            assert!(ids.len() <= 8 && ids.contains(&format!("c{n}-change").as_str()), "{ids:?}");
         }
         // One older than every scheduled one kept goes with the days it is of.
         for n in 0..3 {
@@ -1866,7 +1877,7 @@ mod tests {
     }
 
     #[test]
-    fn changes_use_the_room_the_scheduled_ones_leave() {
+    fn the_newest_snapshots_of_any_kind_are_kept() {
         let mut m = Manifest::new("test".to_string());
         m.snapshots.push(copied("day0", 0, &[("a", "g")]));
         for n in 0..9u64 {
@@ -1874,8 +1885,8 @@ mod tests {
         }
         assert_eq!(
             kept(&m, 3, 1, &[]),
-            ["c8-change", "c7-change", "c6-change", "day0"],
-            "keep and changes together bound them"
+            ["c8-change", "c7-change", "c6-change", "c5-change", "day0"],
+            "the newest three, one more change, and the counted one"
         );
         assert_eq!(kept(&m, 0, 1, &[]).len(), 10);
     }
@@ -1889,7 +1900,29 @@ mod tests {
         for n in 0..5u64 {
             m.snapshots.push(copied(&format!("a{n}-change"), 2 + n, &[("a", &format!("g{n}")), ("b", "h")]));
         }
-        assert_eq!(kept(&m, 1, 2, &[]), ["a4-change", "b-change", "day0"]);
+        assert_eq!(kept(&m, 1, 2, &[]), ["a4-change", "a3-change", "b-change", "day0"]);
+        // Nor do databases made one after the other, each seen once.
+        for n in 0..5u64 {
+            let made: Vec<String> = (0..=n).map(|n| format!("new{n}")).collect();
+            let mut databases = vec![("a", "g4"), ("b", "h")];
+            databases.extend(made.iter().map(|name| (name.as_str(), "g")));
+            m.snapshots.push(copied(&format!("n{n}-change"), 10 + n, &databases));
+        }
+        let ids = kept(&m, 1, 2, &[]);
+        assert!(ids.contains(&"b-change".to_string()) && ids.len() == 4, "{ids:?}");
+    }
+
+    /// No newer snapshot goes while an older one of the newest `keep` stays:
+    /// every point past the oldest of them can be restored to.
+    #[test]
+    fn no_hole_among_the_newest_snapshots() {
+        let mut m = Manifest::new("test".to_string());
+        m.snapshots = (0..7).map(|n| copied(&format!("day{n}"), n, &[("a", "g"), ("v", "g")])).collect();
+        for n in 0..5u64 {
+            m.snapshots.push(copied(&format!("a{n}-change"), 10 + n, &[("a", &format!("g{n}")), ("v", "g")]));
+            m.snapshots = m.plan_retention_with(7, 3, &Default::default()).snapshots;
+        }
+        assert_eq!(m.snapshots.len(), 12, "seven days and all five changes");
     }
 
     /// A restore's own snapshot stays with every bundle it replays until the
