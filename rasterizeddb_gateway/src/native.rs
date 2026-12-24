@@ -695,6 +695,16 @@ fn says_exact(mut answer: Vec<u8>) -> Vec<u8> {
     answer
 }
 
+/// Whether `answer` is an error: in its own form, or as the ErrorResponse
+/// among the messages that answer a `SIMPLE` request.
+fn says_error(answer: &[u8]) -> bool {
+    match answer.split_first() {
+        Some((3, _)) => true,
+        Some((4, said)) => pg::messages(said).any(|(t, _)| t == b'E'),
+        _ => false,
+    }
+}
+
 /// How soon a connection whose state is gone is closed.
 const STATE_LOOKED_AT: Duration = Duration::from_millis(250);
 
@@ -709,6 +719,8 @@ struct Inner {
     inflight: AtomicUsize,
     /// The pinned session holds an open block (counted in its route).
     in_block: AtomicBool,
+    /// The client asked for notices: every session opened for it asks too.
+    notices: AtomicBool,
     /// With `shard_hold`: an open block's place in the count of busy
     /// sessions (`state::Holds`).
     block_busy: std::sync::Mutex<Option<crate::state::Busy>>,
@@ -1081,7 +1093,7 @@ impl Inner {
                 Response::Refused(r) => return Err(format!("{}: {}", r.sqlstate_str(), r.message)),
                 _ => return Err("XX000: unexpected reply from the shard".to_string()),
             };
-            if bytes.first() == Some(&3) {
+            if says_error(&bytes) {
                 log::warn!("database {}: a native session's settings and prepared statements could not be replayed on shard {shard}", self.database);
                 // It goes on nowhere without what it had, as under another
                 // role or tenant setting.
@@ -1092,6 +1104,17 @@ impl Inner {
             }
         }
         Ok(())
+    }
+
+    /// Asks for the notices of the session just opened on `shard`: the client
+    /// asked once, for its connection. An older shard refuses, as it did then.
+    async fn ask_notices_again(self: &Arc<Self>, shard: u32, session: u64) {
+        let req = Request::Native { session, map_epoch: self.shared.map.epoch(), bytes: NOTICES.to_vec() }.encode();
+        match self.links.call(&self.shared, shard, &req, Some((&self.database, 0))).await {
+            Ok(Response::NativeReported { reports, .. }) => self.keep(shard, session, reports),
+            Ok(_) => {}
+            Err(e) => log::debug!("database {}: shard {shard} was not asked for a session's notices: {e}", self.database),
+        }
     }
 
     /// Whether the role on `shard`, where a session was just opened (which
@@ -1190,6 +1213,9 @@ impl Inner {
                     w.stop();
                 }
             }
+        }
+        if asks_notices && !says_error(&answer) {
+            self.notices.store(true, Ordering::Release);
         }
         let answer = if asks_notices { says_exact(answer) } else { answer };
         self.unread.answer(answer).unwrap_or_else(|| Answer {
@@ -1300,6 +1326,9 @@ impl Inner {
                             self.end_state_lost().await;
                         }
                         return Ok(error(&message));
+                    }
+                    if self.notices.load(Ordering::Acquire) && req != NOTICES {
+                        self.ask_notices_again(shard, id).await;
                     }
                     id
                 }
@@ -1547,6 +1576,7 @@ pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, listener: Op
                 phase: tokio::sync::Mutex::new(phase),
                 inflight: AtomicUsize::new(0),
                 in_block: AtomicBool::new(false),
+                notices: AtomicBool::new(false),
                 block_busy: std::sync::Mutex::new(None),
                 work,
                 idle: tokio::sync::Notify::new(),
@@ -1761,6 +1791,19 @@ mod tests {
             .expect("their places are free again");
             assert_eq!(shared.logins.native.load(Ordering::Acquire), 0);
         }));
+    }
+
+    /// Catches a setting that a new shard session refused and that was taken
+    /// for given: the client went on without it.
+    #[test]
+    fn a_refused_replay_is_an_error_in_either_form() {
+        assert!(says_error(&error("42704: no such role")));
+        let mut said = vec![4];
+        pg::command_complete(&mut said, "SET");
+        assert!(!says_error(&said));
+        pg::error(&mut said, "ERROR", "42704", "no such role");
+        assert!(says_error(&said));
+        assert!(!says_error(&[]));
     }
 
     #[test]

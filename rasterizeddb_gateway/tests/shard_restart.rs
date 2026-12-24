@@ -787,10 +787,17 @@ async fn a_native_session_is_what_it_was_or_ends_after_a_restart() {
     let (mut set, mut temp) = (connect(&listen).await, connect(&listen).await);
     run(&mut set, "SELECT set_config('app.org', 'org-4711', false)").await;
     run(&mut temp, "CREATE TEMP TABLE tt (a INT)").await;
+    let mut told = connect(&listen).await;
+    let answer = told.send(b"\x01NOTICES;".to_vec()).await.expect("an answer");
+    assert!(String::from_utf8_lossy(&answer).contains("rdb.refusals"), "{answer:?}");
+    // Its notice stands in front of the answer (answer 5).
+    let noticed = async |s: &mut rastcp::client::TcpClient| s.send(b"DROP TABLE IF EXISTS nothere".to_vec()).await.expect("an answer").first() == Some(&5);
+    assert!(noticed(&mut told).await);
     pinned_are(&c, 1).await;
     tokio::task::block_in_place(|| c.restart_shard());
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(run(&mut set, "SELECT current_setting('app.org')").await.contains("org-4711"));
+    assert!(noticed(&mut told).await, "asked for again");
     // Closed when idle; at the latest its next request says why.
     if let Ok(answer) = temp.send(b"\x01SIMPLE;SELECT * FROM tt".to_vec()).await {
         let text = String::from_utf8_lossy(&answer);
