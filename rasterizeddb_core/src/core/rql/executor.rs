@@ -4181,7 +4181,17 @@ pub async fn substitute_in_subqueries(
                 Some(name) => format!("{literal}::{name}"),
                 // A bare `5` is an integer: `CASE … THEN (SELECT max(b) …)`
                 // over a bigint was described by the size of what it held.
-                None if listed && place == subquery::ValuePlace::Inside && !crate::core::statement_clock::front_end() => {
+                // (Not where a GROUP BY may hold the same expression: there it
+                // is written bare, and the two are compared as text.)
+                None if listed
+                    && place == subquery::ValuePlace::Inside
+                    && !crate::core::statement_clock::front_end()
+                    && !(crate::core::sql_scan::contains_ignore_ascii_case(&current[found.end..], b"group")
+                        && current[found.end..]
+                            .to_ascii_lowercase()
+                            .split_once("group")
+                            .is_some_and(|(_, keys)| keys.contains("select"))) =>
+                {
                     let width = match cell.column_type {
                         crate::core::db_type::DbType::I64 => Some("bigint"),
                         crate::core::db_type::DbType::I16 => Some("smallint"),

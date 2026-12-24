@@ -211,6 +211,17 @@ async fn a_subquery_s_value_is_described_by_its_column() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A subquery's value written again in the GROUP BY is the same key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subquery_s_value_is_a_part_of_a_key() {
+    answers(&["CREATE TABLE dg (id int, b bigint, s smallint){u}", "INSERT INTO dg VALUES (1, 5, 2), (1, 4, 2), (2, 5, 2)"], &[
+        ("SELECT id + (SELECT max(b) FROM dg) AS x, count(*) FROM dg GROUP BY id + (SELECT max(b) FROM dg) ORDER BY 1", "6|2 / 7|1"),
+        ("SELECT id + (SELECT max(s) FROM dg) AS x FROM dg GROUP BY id + (SELECT max(s) FROM dg) ORDER BY 1", "3 / 4"),
+        ("SELECT b + (SELECT max(b) FROM dg) FROM dg GROUP BY id", "!42803 column \"b\" must appear in the GROUP BY clause or be used in an aggregate function"),
+    ])
+    .await;
+}
+
 const NAMES: &[&str] = &[
     "CREATE TABLE nt (id int, n name){u}",
 ];
