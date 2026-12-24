@@ -1772,6 +1772,10 @@ pub async fn take_out(
         return Err(io::Error::other("rows of a row group are changed by a transaction only"));
     }
     let marked = marks::enabled();
+    // A `SKIP LOCKED` finds its rows without those another transaction
+    // holds. They are in the groups all the same: a group none of whose
+    // other rows is left is not to be dropped with them.
+    let whole = visibility.skipping(false);
     // As in [`delete_where`].
     let _held = if marked { None } else { Some(freeze_lock(&table.io_schema.get_name()).lock_owned().await) };
     let _segment = held(&**table).await;
@@ -1812,9 +1816,9 @@ pub async fn take_out(
         // Out of the groups first: a row another transaction is taking is
         // this statement's conflict, before a row is written.
         if marked {
-            mark_rows(&**table, &hits, visibility, tx).await?;
+            mark_rows(&**table, &hits, &whole, tx).await?;
         } else {
-            leave_out(&**table, &hits, visibility, tx).await?;
+            leave_out(&**table, &hits, &whole, tx).await?;
         }
         let shape = RowShape::of(&table.schema.fields);
         let mut brought = 0u64;

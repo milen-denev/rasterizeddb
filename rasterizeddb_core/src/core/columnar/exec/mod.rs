@@ -542,7 +542,8 @@ async fn answer_taken(
     let mut catalog = Catalog::new();
     let plain = plain_read(&q);
     for (name, table) in tables {
-        match load_meta(&name, table, wanted.as_ref(), &visibility, raw, plain, true).await {
+        let passing = crate::core::rql::statement_snapshot::passed_over(table.writer_mark(), &visibility);
+        match load_meta(&name, table, wanted.as_ref(), passing.as_ref().unwrap_or(&visibility), raw, plain, true).await {
             Ok(Some(meta)) => {
                 catalog.insert(name, std::sync::Arc::new(meta));
             }

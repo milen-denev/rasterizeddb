@@ -299,6 +299,52 @@ async fn rows_are_locked_by_a_reader() {
     }
 }
 
+/// `SKIP LOCKED` passes over the held rows of the table it locks, and of no
+/// other. The rows it passed over are there when their holder gives up.
+#[tokio::test(flavor = "multi_thread")]
+async fn skip_locked_passes_over_held_rows_of_its_table_only() {
+    let _on = SWITCH.read().await;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let (mut a, mut b) = (session(&db), session(&db));
+    grouped(&db, &mut a, "sk", 20).await;
+    for (t, using) in [("ph", ""), ("pc", " USING column_only")] {
+        ok(&db, &mut a, &format!("CREATE TABLE {t} (id INT, w INT){using}")).await;
+        ok(&db, &mut a, &format!("INSERT INTO {t} VALUES (1, 1), (2, 2), (3, 3)")).await;
+    }
+    move_now(&db, "pc").await;
+    // A row of another table is read as it is, whoever is changing it.
+    ok(&db, &mut a, "BEGIN").await;
+    for sql in ["UPDATE ph SET w = 9 WHERE id = 2", "UPDATE pc SET w = 9 WHERE id = 2", "UPDATE sk SET v = 0 WHERE id = 1"] {
+        assert_eq!(said(&db, &mut a, sql).await, "UPDATE 1", "{sql}");
+    }
+    for t in ["ph", "pc"] {
+        ok(&db, &mut b, "BEGIN").await;
+        let sql = format!("SELECT id FROM sk WHERE id IN (SELECT id FROM {t} WHERE w < 9) FOR UPDATE SKIP LOCKED");
+        assert_eq!(said(&db, &mut b, &sql).await, "2;3 SELECT 2", "{sql}");
+        ok(&db, &mut b, "ROLLBACK").await;
+    }
+    // Every other row of the group is taken, and the held one is not lost.
+    ok(&db, &mut b, "BEGIN").await;
+    let got = said(&db, &mut b, "SELECT id FROM sk FOR UPDATE SKIP LOCKED").await;
+    assert!(got.ends_with(" SELECT 19"), "{got}");
+    ok(&db, &mut b, "COMMIT").await;
+    ok(&db, &mut a, "ROLLBACK").await;
+    assert_eq!(line(&db, &mut b, "SELECT count(*), sum(v), min(id) FROM sk").await, "20|210|1");
+    // Of two equal rows one is held: the other is there to take.
+    ok(&db, &mut a, "BEGIN").await;
+    assert_eq!(said(&db, &mut a, "SELECT v FROM sk WHERE id = 5 FOR UPDATE").await, "5 SELECT 1");
+    ok(&db, &mut b, "INSERT INTO sk VALUES (5, 5)").await;
+    assert_eq!(said(&db, &mut b, "SELECT id, v FROM sk WHERE id = 5 FOR UPDATE SKIP LOCKED").await, "5,5 SELECT 1");
+    ok(&db, &mut a, "COMMIT").await;
+    assert_eq!(line(&db, &mut b, "SELECT count(*), sum(v) FROM sk").await, "21|215");
+    let e = said(&db, &mut b, "SELECT id FROM sk WHERE v = (SELECT min(v) FROM sk) FOR UPDATE SKIP LOCKED").await;
+    // (Its subquery is answered before the lock is asked for, or it is refused.)
+    assert!(e == "1 SELECT 1" || e.starts_with("0A000 FOR UPDATE") && e.contains("names the table twice"), "{e}");
+    // A lock asks no check or key about the row.
+    ok(&db, &mut a, "ALTER TABLE sk ADD CONSTRAINT small CHECK (id < 10) NOT VALID").await;
+    assert_eq!(said(&db, &mut b, "SELECT id FROM sk WHERE id = 15 FOR UPDATE").await, "15 SELECT 1");
+}
+
 /// `WHERE CURRENT OF` a cursor over a column-only table.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cursors_row_is_changed_and_deleted() {

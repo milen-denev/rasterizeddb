@@ -67,6 +67,18 @@ impl Visibility {
         Visibility::AsOf { snapshot, manager }
     }
 
+    /// This rule without the rows another transaction holds, or with them
+    /// ([`Snapshot::skipping`]).
+    #[cfg(feature = "columnar")]
+    pub(crate) fn skipping(&self, held: bool) -> Visibility {
+        match self {
+            Visibility::All => Visibility::All,
+            Visibility::AsOf { snapshot, manager } => {
+                Visibility::for_snapshot(snapshot.clone().skipping(held), manager.clone())
+            }
+        }
+    }
+
     /// Whether a row with these stamps may be returned.
     #[inline]
     pub fn visible(&self, deleted: bool, xmin: TxId, xmax: TxId) -> bool {

@@ -35368,10 +35368,8 @@ fn lock_columns(
             rounds += 1;
             let own = database.transactions.begin_savepoint(tx);
             applies_for(&database, tx, own);
-            let snapshot = database.transactions.snapshot(own);
-            let snapshot = if lock.behaviour == LockWait::Skip { snapshot.skipping_held() } else { snapshot };
-            let seen = Visibility::for_snapshot(snapshot, database.transactions.clone());
-            let (response, met) = capture(reading.round(&database, own, seen)).await;
+            let seen = Visibility::for_snapshot(database.transactions.snapshot(own), database.transactions.clone());
+            let (response, met) = capture(reading.round(&database, own, seen, lock.behaviour == LockWait::Skip)).await;
             applied(&database, own);
             let response = match response {
                 Some(done) if done.first() != Some(&3) => {
@@ -35423,8 +35421,6 @@ struct LockingRead {
     /// The decimal places the caller reads the query's own columns at.
     scales: Option<Vec<u32>>,
     table: String,
-    /// A column the lock writes back as it is.
-    column: String,
 }
 
 #[cfg(feature = "columnar")]
@@ -35443,6 +35439,12 @@ impl LockingRead {
         };
         if crate::core::rql::join::statement_has_join(plain) {
             return Err(not_here("a join"));
+        }
+        // (Its other mention is to see the rows that are passed over.)
+        if lock.behaviour == crate::core::rql::row_lock::LockWait::Skip
+            && lock_set::relation_references(plain).iter().filter(|r| r.name.eq_ignore_ascii_case(table)).count() > 1
+        {
+            return Err(not_here("a query with SKIP LOCKED that names the table twice"));
         }
         let view = database.schema_view(table).ok_or_else(|| format!("relation '{table}' does not exist"))?;
         let schema = view.schema();
@@ -35482,14 +35484,6 @@ impl LockingRead {
         }
         let key = crate::core::row::identifying_key::exact_columns_key(schema)
             .ok_or_else(|| not_here("a query of a table without a column of a number, text, date, time or uuid type"))?;
-        let computed = |name: &str| schema.generated.iter().any(|g| !g.is_deleted && g.column.eq_ignore_ascii_case(name));
-        let column = schema
-            .fields
-            .iter()
-            .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name) && !computed(&f.name))
-            .map(|f| f.name.clone())
-            .next()
-            .ok_or_else(|| not_here("a query of a table whose columns are all generated"))?;
         let written = |name: &str| {
             let plain = name.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
                 && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
@@ -35506,15 +35500,15 @@ impl LockingRead {
             select: format!("{}{more} {}", plain[..from].trim_end(), &plain[from..]),
             scales: purpose.and_then(|purpose| query_output_scales(&purpose, database)),
             table: schema.name.clone(),
-            column,
             key,
         })
     }
 
-    /// Reads the rows as `seen` sees them and makes each `own`'s. The answer;
-    /// `None` when fewer rows were there to lock than were read.
-    async fn round(&self, database: &Arc<Database>, own: TxId, seen: crate::core::mvcc::Visibility) -> Option<Vec<u8>> {
-        match self.locked(database, own, seen).await {
+    /// Reads the rows as `seen` sees them and makes each `own`'s, those
+    /// another transaction holds passed over when `skip`. The answer; `None`
+    /// when fewer rows were there to lock than were read.
+    async fn round(&self, database: &Arc<Database>, own: TxId, seen: crate::core::mvcc::Visibility, skip: bool) -> Option<Vec<u8>> {
+        match self.locked(database, own, seen, skip).await {
             Ok(answer) => answer,
             Err(e) => Some(ddl_error(&e)),
         }
@@ -35525,12 +35519,17 @@ impl LockingRead {
         database: &Arc<Database>,
         own: TxId,
         seen: crate::core::mvcc::Visibility,
+        skip: bool,
     ) -> Result<Option<Vec<u8>>, String> {
         use crate::core::rql::statement_snapshot;
-        let (answer, scales) =
-            statement_snapshot::under(Some(seen), run_subquery_answer(&self.select, database, own, SubqueryNeed::All))
-                .await
-                .map_err(|e| e.strip_prefix("subquery failed: ").map(str::to_string).unwrap_or(e))?;
+        let over = match database.relation(&self.table) {
+            Some(crate::core::database::Relation::Plain(table)) if skip => Some(table.writer_mark().clone()),
+            _ => None,
+        };
+        let reading = run_subquery_answer(&self.select, database, own, SubqueryNeed::All);
+        let (answer, scales) = statement_snapshot::under(Some(seen.clone()), statement_snapshot::passing_over(over, reading))
+            .await
+            .map_err(|e| e.strip_prefix("subquery failed: ").map(str::to_string).unwrap_or(e))?;
         let mut rows = match answer {
             SubqueryAnswer::Rows(rows) => rows,
             SubqueryAnswer::Tagged(response) => {
@@ -35558,24 +35557,50 @@ impl LockingRead {
             self.as_described(row, scales.as_deref())?;
         }
         drop(named);
-        for chunk in conditions.chunks(JOIN_WRITE_BATCH) {
-            let write = format!("UPDATE {} SET {column} = {column} WHERE {}", self.table, chunk.join(" OR "), column = self.column);
-            let Some(purpose) = recognize_query_purpose(&write) else {
-                return Err(format!("could not lock rows of \"{}\"", self.table));
-            };
-            // Under a snapshot of its own: a row that changed since the read
-            // is a conflict, or is not found.
-            let write = statement_snapshot::scope(execute_with_context_boxed(purpose, database.clone(), 1, own));
-            // The rows are as they were: nothing for a change stream.
-            #[cfg(feature = "logical_replication")]
-            let response = crate::core::cdc::unstreamed(write).await;
-            #[cfg(not(feature = "logical_replication"))]
-            let response = write.await;
-            if response.first() == Some(&3) {
-                return Ok(Some(response));
-            }
-            if affected_by(&response).unwrap_or(0) < chunk.len() as u64 {
-                return Ok(None);
+        if !conditions.is_empty() {
+            Box::pin(refuse_settled(database, &self.table, own)).await?;
+            let table = Box::pin(database.table_for(&self.table, owner(), TableMode::RowExclusive))
+                .await?
+                .ok_or_else(|| no_such_relation(&self.table))?;
+            // Written under the snapshot the rows were read under, so the
+            // rows found are those that were read: one changed since is a
+            // conflict. Under a later one it was only missing, and an equal
+            // row that was still there hid that.
+            let seen = seen.skipping(skip);
+            for chunk in conditions.chunks(JOIN_WRITE_BATCH) {
+                let of = format!("DELETE FROM {} WHERE {}", crate::core::rql::views::quote_ident(&self.table), chunk.join(" OR "));
+                let Some(purpose) = recognize_query_purpose(&of) else {
+                    return Err(format!("could not lock rows of \"{}\"", self.table));
+                };
+                let rows = match crate::core::rql::lexer_dr::delete_row_with_reason(&purpose, &table.schema.fields) {
+                    (Some(rows), _) => rows,
+                    (None, why) => {
+                        return Err(why.unwrap_or_else(|| format!("could not lock rows of \"{}\"", self.table)));
+                    }
+                };
+                // Each written again as it is: no column is assigned, so no
+                // check or key is asked about it.
+                let write = Box::pin(crate::core::row::table::update_rows_routed(
+                    &table,
+                    &rows.where_clause,
+                    rows.query_row_fetch,
+                    smallvec::SmallVec::new(),
+                    &[],
+                    own,
+                    Some(seen.clone()),
+                    None,
+                    rows.written.as_ref(),
+                ));
+                // Nothing for a change stream, then.
+                #[cfg(feature = "logical_replication")]
+                let locked = crate::core::cdc::unstreamed(write).await;
+                #[cfg(not(feature = "logical_replication"))]
+                let locked = write.await;
+                match locked {
+                    Ok(n) if n < chunk.len() as u64 => return Ok(None),
+                    Ok(_) => {}
+                    Err(e) => return Ok(Some(ddl_error(&e.to_string()))),
+                }
             }
         }
         let mut answer = vec![2u8];

@@ -84,7 +84,7 @@ pub struct Snapshot {
     /// any clone of this snapshot exists. `None` for a snapshot built by hand.
     registration: Option<Arc<SnapshotRegistration>>,
     /// Whether a version some other transaction is deleting is left out, not
-    /// only one it has deleted ([`Snapshot::skipping_held`]).
+    /// only one it has deleted ([`Snapshot::skipping`]).
     skips_held: bool,
 }
 
@@ -340,11 +340,12 @@ impl Snapshot {
     }
 
     /// This snapshot, without the versions another transaction is deleting and
-    /// has not finished with: what `SKIP LOCKED` reads of a table whose rows
-    /// are locked by writing them (a column-only one).
+    /// has not finished with when `held`: what `SKIP LOCKED` reads of a table
+    /// whose rows are locked by writing them (a column-only one). With them,
+    /// as any snapshot has them, when not.
     #[cfg(feature = "columnar")]
-    pub(crate) fn skipping_held(mut self) -> Snapshot {
-        self.skips_held = true;
+    pub(crate) fn skipping(mut self, held: bool) -> Snapshot {
+        self.skips_held = held;
         self
     }
 

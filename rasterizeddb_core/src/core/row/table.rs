@@ -3068,6 +3068,12 @@ impl<S: StorageIO> Table<S> {
         crate::core::rql::statement_snapshot::get_or_take_noting(manager, noting, || self.visibility_for(tx))
     }
 
+    /// What this table is known by to `statement_snapshot::passing_over`.
+    #[cfg(feature = "columnar")]
+    pub(crate) fn writer_mark(&self) -> &StdArc<AtomicU64> {
+        &self.max_writer
+    }
+
     /// The highest transaction id that ever wrote this table (since it was
     /// opened): a snapshot whose `xmin` is above it sees every write there is.
     pub(crate) fn last_writer(&self) -> TxId {

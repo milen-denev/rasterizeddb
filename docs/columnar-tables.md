@@ -135,8 +135,8 @@ transaction's own. It differs from a row table, and from PostgreSQL, in this:
   `40001`, also when the other changed nothing.
 - With `RDB_COLUMN_ONLY_DELETE_MARKS=0`, or `analytics.delete_marks` off, whole groups are locked.
 - It is refused (`0A000`) in a join, through a view, and through a partitioned table when more than one
-  column-only partition can hold the rows. Inside a subquery it needs a `BEGIN … COMMIT` block over the
-  native protocol.
+  column-only partition can hold the rows. `SKIP LOCKED` is refused too in a query that names the table
+  twice. Inside a subquery a lock needs a `BEGIN … COMMIT` block over the native protocol.
 
 ### Changing the table
 

@@ -61,6 +61,7 @@ const SCHEMA_ONLY: &[&str] = &[
     // Read off the schema, and an atomic of the `Table` itself.
     "is_statement_relation",
     "last_writer",
+    "writer_mark",
     // The columnar result cache's mark and a load's notice of a write:
     // atomics and caches on `Table`, none on its data.
     "unchanged_mark",
