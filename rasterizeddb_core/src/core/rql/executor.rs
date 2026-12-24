@@ -27846,6 +27846,11 @@ async fn execute_alter_table_action(
                     Some("ADD COLUMN behind a dropped column of")
                 } else if !is_nullable && !fills_existing {
                     Some("ADD COLUMN … NOT NULL without a DEFAULT to")
+                } else if default_written.is_some()
+                    || default.as_deref().is_some_and(crate::core::rql::generated::moves_a_sequence)
+                {
+                    // (An older member calls it for its deleted rows.)
+                    Some("ADD COLUMN with a DEFAULT that calls a stored function or nextval to")
                 } else {
                     None
                 };
@@ -29048,6 +29053,9 @@ async fn execute_alter_table_action(
             // is usually the one the column already has — a statement that asks
             // for no change, and used to be refused as unsupported.
             if first == "TYPE" {
+                if let Err(e) = repeated::members_convert(database, &schema, &field, &detail, tx) {
+                    return ddl_error(&e);
+                }
                 // `USING (expr)` transforms every stored value, so it never
                 // takes the same-type no-op below: `TYPE int USING (v * 100)`
                 // on an int column rewrites every row (`retype_using`).

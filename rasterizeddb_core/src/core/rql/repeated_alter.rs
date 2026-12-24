@@ -90,6 +90,60 @@ pub(super) fn members_agree(database: &Database, table: &str, what: &str, tx: Tx
     Ok(())
 }
 
+/// Refuses on the leader an `ALTER COLUMN` with `detail` (`TYPE …`) of a row
+/// table that may fail for some value, while a member does not say that it
+/// goes by the rows: it would convert the deleted rows its files still have
+/// too, and stop at one it cannot.
+pub(super) fn members_convert(
+    database: &Database,
+    schema: &crate::core::row::schema::TableSchema,
+    field: &SchemaField,
+    detail: &str,
+    tx: TxId,
+) -> Result<(), String> {
+    #[cfg(feature = "sharding_raft")]
+    if !schema.special.is_column_only()
+        && is_logged(database, &schema.name, tx)
+        && let Err(why) = crate::core::shard::members::all_know()
+        && !every_value_converts(schema, field, detail)
+    {
+        return Err(format!(
+            "0A000: ALTER COLUMN {} {} on \"{}\", which not every value can be converted for, is not supported yet: {why}",
+            field.name,
+            detail.trim(),
+            schema.name
+        ));
+    }
+    let _ = (database, schema, field, detail, tx);
+    Ok(())
+}
+
+/// Whether `ALTER COLUMN` with `detail` of `field` fails for no value there
+/// can be, or changes no deleted row. In doubt, no.
+#[cfg(feature = "sharding_raft")]
+fn every_value_converts(schema: &crate::core::row::schema::TableSchema, field: &SchemaField, detail: &str) -> bool {
+    use crate::core::db_type::DbType;
+    let using = crate::core::rql::join::find_keyword(detail, "USING", 0);
+    let words: Vec<&str> = detail[..using.unwrap_or(detail.len())].split_whitespace().skip(1).collect();
+    // (One that cannot be read is refused where it is read to be run.)
+    let Ok((target, _)) = crate::core::rql::lexer_alter::parse_column_type(&words) else { return true };
+    let written = words.join(" ");
+    match (&field.db_type, &target) {
+        // (Read and written as the rows there are, by an UPDATE.)
+        (DbType::ARRAY, DbType::ARRAY) => true,
+        _ if using.is_some() => false,
+        (DbType::DECIMAL, DbType::DECIMAL) => !written.contains('(') || !numeric_retype_needed(schema, field, &written),
+        // (The zone's change of a time asks of the members by itself.)
+        (DbType::DATETIME, DbType::DATETIME | DbType::TIMESTAMP) => true,
+        (_, target) if *target == field.literal_type() => true,
+        (DbType::I16, DbType::I32 | DbType::I64) | (DbType::I32, DbType::I64) => true,
+        (DbType::I16 | DbType::I32 | DbType::I64, DbType::F64) => true,
+        (DbType::I16 | DbType::I32 | DbType::I64, DbType::DECIMAL) => !written.contains('('),
+        (_, DbType::STRING) => written.eq_ignore_ascii_case("text"),
+        _ => false,
+    }
+}
+
 /// Whether `table` has a row for a statement of `tx` that changes all of
 /// them: one committed by now, whatever snapshot `tx` has pinned, or its own.
 /// The caller holds ACCESS EXCLUSIVE.
@@ -237,6 +291,32 @@ mod tests {
         let mut dropped = whole;
         dropped[0].is_deleted = true;
         assert!(has_a_gap(&dropped));
+    }
+
+    /// Breaks when a group with an older member takes a change that member may
+    /// stop at, or refuses one that fails for no value.
+    #[cfg(feature = "sharding_raft")]
+    #[test]
+    fn what_fails_for_no_value_does_not_wait() {
+        let mut schema = crate::core::row::schema::TableSchema::new("t".to_string(), false);
+        for (from, detail, wanted) in [
+            (DbType::I32, "TYPE BIGINT", true),
+            (DbType::I64, "TYPE INTEGER", false),
+            (DbType::I32, "TYPE DOUBLE PRECISION", true),
+            (DbType::I32, "TYPE TEXT", true),
+            (DbType::I32, "TYPE VARCHAR(2)", false),
+            (DbType::I32, "TYPE BIGINT USING a / 0", false),
+            (DbType::STRING, "TYPE VARCHAR(2)", true),
+            (DbType::STRING, "TYPE INTEGER", false),
+            (DbType::I32, "TYPE NUMERIC", true),
+            (DbType::I32, "TYPE NUMERIC(3,1)", false),
+            (DbType::DECIMAL, "TYPE NUMERIC(3,1)", false),
+            (DbType::ARRAY, "TYPE INTEGER[]", true),
+        ] {
+            let of = field("a", from, 0);
+            schema.fields = [of.clone()].into_iter().collect();
+            assert_eq!(every_value_converts(&schema, &of, detail), wanted, "{detail}");
+        }
     }
 
     /// Breaks when a change the zone has no part in waits for every member to
