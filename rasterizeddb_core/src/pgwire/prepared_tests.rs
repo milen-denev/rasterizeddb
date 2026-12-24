@@ -161,3 +161,37 @@ async fn a_deferred_key_is_asked_when_the_block_is_prepared() {
     }
     assert_eq!(sums(&db, &mut s, "c").await, "1|1");
 }
+
+/// A serializable block that others read and wrote around is refused when it
+/// is prepared, as it is at a `COMMIT`: `COMMIT PREPARED` asks nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_serializable_block_is_asked_when_it_is_prepared() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = opened(dir.path(), "prepared_serializable").await;
+    let (mut a, mut reader, mut writer) = (session(&db), session(&db), session(&db));
+    for sql in ["CREATE TABLE x (v INT)", "CREATE TABLE y (v INT)", "INSERT INTO x VALUES (1)", "INSERT INTO y VALUES (1)"] {
+        ok(&db, &mut a, sql).await;
+    }
+    const BEGIN: &str = "BEGIN ISOLATION LEVEL SERIALIZABLE";
+    for s in [&mut a, &mut reader, &mut writer] {
+        ok(&db, s, BEGIN).await;
+    }
+    // It reads what one of them writes after, and writes what the other reads
+    // as it was before.
+    ok(&db, &mut a, "SELECT v FROM x").await;
+    ok(&db, &mut a, "UPDATE y SET v = 2").await;
+    ok(&db, &mut writer, "UPDATE x SET v = 2").await;
+    ok(&db, &mut writer, "COMMIT").await;
+    ok(&db, &mut reader, "SELECT v FROM y").await;
+    let e = send(&db, &mut a, "PREPARE TRANSACTION 'g'").await.expect_err("a pivot");
+    assert!(e.contains("40001"), "{e}");
+    assert!(a.state.transaction.is_none());
+    ok(&db, &mut reader, "ROLLBACK").await;
+    assert_eq!(sums(&db, &mut a, "y").await, "1|1");
+    // Alone it is prepared and committed, and nothing of it is left recorded.
+    for sql in [BEGIN, "SELECT v FROM x", "UPDATE y SET v = 3", "PREPARE TRANSACTION 'g'", "COMMIT PREPARED 'g'"] {
+        ok(&db, &mut a, sql).await;
+    }
+    assert_eq!(sums(&db, &mut a, "y").await, "1|3");
+    assert_eq!(db.transactions.ssi.recorded(), 0);
+}

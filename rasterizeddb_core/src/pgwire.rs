@@ -20261,8 +20261,14 @@ where
             return Ok(Some(true));
         }
         // The keys put off to the block's end are asked now, as PostgreSQL
-        // asks them: at COMMIT PREPARED there is no session to refuse.
-        if let Err((code, message)) = deferred_keys_hold(database, state, t.id).await {
+        // asks them: at COMMIT PREPARED there is no session to refuse. And
+        // what a serializable block is asked at its COMMIT (`mvcc::ssi`): one
+        // that passes counts as committing until its outcome.
+        let holds = match deferred_keys_hold(database, state, t.id).await {
+            Ok(()) if !database.transactions.ssi.precommit(t.id) => Err(("40001", crate::core::mvcc::ssi::FAILURE.to_string())),
+            asked => asked,
+        };
+        if let Err((code, message)) = holds {
             state.undo_block_settings(&t);
             database.block_ddl_abort(t.id).await;
             database.abort_transaction(t.id);
