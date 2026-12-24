@@ -306,6 +306,33 @@ async fn a_merge_fires_its_statement_triggers_once() {
     }
 }
 
+/// A foreign key's action joins the rows of a `MERGE` whose own clause changed
+/// none: a row trigger that names the other side of them reads its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_action_adds_to_the_rows_of_a_merge() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    all(
+        &db,
+        &mut s,
+        &[
+            "CREATE TABLE lg (n serial PRIMARY KEY, m text)",
+            "CREATE FUNCTION fo() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             INSERT INTO lg (m) SELECT 'old ' || coalesce(string_agg(id || '=' || v, ',' ORDER BY id), 'none') FROM o; RETURN NULL; END $$",
+            "CREATE FUNCTION fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             INSERT INTO lg (m) SELECT 'new ' || coalesce(string_agg(id || '=' || v, ',' ORDER BY id), 'none') FROM n; RETURN NULL; END $$",
+            "CREATE TABLE self (id int PRIMARY KEY, v text, up int REFERENCES self (id) ON DELETE SET NULL)",
+            "INSERT INTO self VALUES (1, 'a', NULL), (2, 'b', 1), (3, 'c', 1)",
+            "CREATE TRIGGER s_old AFTER UPDATE ON self REFERENCING OLD TABLE AS o FOR EACH STATEMENT EXECUTE FUNCTION fo()",
+            "CREATE TRIGGER r_new AFTER UPDATE ON self REFERENCING NEW TABLE AS n FOR EACH ROW EXECUTE FUNCTION fn()",
+        ],
+    )
+    .await;
+    let sql = "MERGE INTO self USING (VALUES (1)) s(k) ON self.id = s.k WHEN MATCHED AND v = 'zz' THEN UPDATE SET v = 'q' WHEN MATCHED THEN DELETE";
+    ok(&db, &mut s, sql).await;
+    assert_eq!(logged(&db, &mut s).await, "new 2=b,3=c;new 2=b,3=c;old 2=b,3=c");
+}
+
 /// A COPY of more rows than one batch is one statement to the triggers of a
 /// view and of a partitioned table's partitions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

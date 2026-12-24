@@ -496,7 +496,8 @@ impl StatementTriggers {
             return;
         }
         let mut whole = self.whole.lock();
-        let changed = transition_tables::of_write(&mut whole.changed, table, event, &after);
+        // For the row triggers too: this may be the first write to open them.
+        let changed = transition_tables::of_write(&mut whole.changed, table, event, all);
         let same = |l: &Later| matches!(l, Later::Table { table: t, event: e, .. } if *e == event && t == table);
         let whole = &mut *whole;
         let last = Later::Table {
