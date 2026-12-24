@@ -76,6 +76,29 @@ async fn a_transaction_prepared_here_gives_way_to_another_leaders_entry() {
     }
 }
 
+/// The entry that makes the table of the declared partitions, as the first
+/// `PARTITION BY` of a group does, is applied: its own write of the applied
+/// index looked for the partitions in that table, which the entry holds
+/// exclusively until its commit, and every follower stood still for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_entry_that_makes_the_partitions_table_does_not_wait_for_itself() {
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+    let mut machine = ShardMachine::new(catalog.clone(), 1, 0).unwrap();
+    let ddl = Op::Ddl { sql: crate::core::rql::declared_partitions::PART_TABLE_DDL.to_string() };
+    // On a thread of its own, which the test can leave behind.
+    let (done, answer) = std::sync::mpsc::channel();
+    let runtime = tokio::runtime::Handle::current();
+    std::thread::spawn(move || {
+        let _in = runtime.enter();
+        let _ = done.send(machine.apply(1, &entry(900, ddl)));
+    });
+    let applied = tokio::task::block_in_place(|| answer.recv_timeout(std::time::Duration::from_secs(30)));
+    assert_eq!(applied, Ok(Ok(())), "the apply waits for its own lock");
+}
+
 /// The same for a session's open block, which has nobody else to end it. One
 /// whose own entry is on its way to the group is left alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

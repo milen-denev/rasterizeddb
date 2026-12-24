@@ -21396,7 +21396,7 @@ async fn drop_several_tables(sql: &str, each: &[String], database: &Arc<Database
 }
 
 /// Whether `tx` applies what was committed on another node.
-fn applied_here(database: &Database, tx: TxId) -> bool {
+pub(crate) fn applied_here(database: &Database, tx: TxId) -> bool {
     #[cfg(feature = "sharding_raft")]
     if crate::core::shard::raft_apply::is_applying(database.id, tx) {
         return true;
