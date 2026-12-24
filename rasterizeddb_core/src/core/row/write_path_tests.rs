@@ -5321,6 +5321,7 @@ async fn vacuums_second_pass_waits_for_a_compaction() {
 /// refusal is only the commit's.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_row_the_log_refuses_writes_no_pointer() {
+    #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
     use crate::core::mvcc::transaction::FROZEN_TX;
     use crate::core::wal::test_hooks::SHORT_WAL_WRITE;
     let row = |id: u64| {
@@ -5338,6 +5339,7 @@ async fn a_row_the_log_refuses_writes_no_pointer() {
     let dir = tempfile::tempdir().unwrap();
     let _log = logged(dir.path());
     let wal = crate::core::wal::wal_for(dir.path().to_str().unwrap()).unwrap();
+    let mut expected = vec![1u64];
     {
         let t = open_table(dir.path(), "wp_refused").await;
         // The first insert also writes the ids it reserves.
@@ -5352,18 +5354,27 @@ async fn a_row_the_log_refuses_writes_no_pointer() {
         assert_eq!(pointers.get_len().await, before, "a pointer names the refused row");
         assert_eq!(wal.pending_transactions(), 0, "the refused row's transaction is still open");
 
-        let batch = t.pack(vec![row(3), row(4)]).unwrap();
-        SHORT_WAL_WRITE.with(|h| h.set(Some(3)));
-        assert!(t.append_packed(&batch, FROZEN_TX).await.is_err(), "rows that are not in the log were acknowledged");
-        assert_eq!(SHORT_WAL_WRITE.with(|h| h.take()), None, "nothing was refused");
-        assert_eq!(pointers.get_len().await, before, "a pointer names a refused row");
-        assert_eq!(wal.pending_transactions(), 0, "the refused batch's transaction is still open");
+        // A batch, where the build has them.
+        #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+        {
+            let batch = t.pack(vec![row(3), row(4)]).unwrap();
+            SHORT_WAL_WRITE.with(|h| h.set(Some(3)));
+            assert!(t.append_packed(&batch, FROZEN_TX).await.is_err(), "rows that are not in the log were acknowledged");
+            assert_eq!(SHORT_WAL_WRITE.with(|h| h.take()), None, "nothing was refused");
+            assert_eq!(pointers.get_len().await, before, "a pointer names a refused row");
+            assert_eq!(wal.pending_transactions(), 0, "the refused batch's transaction is still open");
+        }
 
-        assert_eq!(ids(&t).await, [1]);
+        assert_eq!(ids(&t).await, expected);
         t.insert_row(row(5)).await.unwrap();
-        assert!(t.append_packed(&t.pack(vec![row(6), row(7)]).unwrap(), FROZEN_TX).await.is_ok());
-        assert_eq!(ids(&t).await, [1, 5, 6, 7]);
+        expected.push(5);
+        #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+        {
+            assert!(t.append_packed(&t.pack(vec![row(6), row(7)]).unwrap(), FROZEN_TX).await.is_ok());
+            expected.extend([6, 7]);
+        }
+        assert_eq!(ids(&t).await, expected);
     }
     let t = open_table(dir.path(), "wp_refused").await;
-    assert_eq!(ids(&t).await, [1, 5, 6, 7]);
+    assert_eq!(ids(&t).await, expected);
 }
