@@ -6265,7 +6265,6 @@ impl<S: StorageIO> Table<S> {
     /// stops (`ON CONFLICT` skipping or updating it, or 23505) never has its
     /// key checked.
     pub(crate) async fn insert_conflict_in_txn(&self, mut row_write: RowWrite, written_by: TxId) -> Result<()> {
-        self.row_writes()?;
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::InsertOnConflict)?;
         if !self.has_unique {

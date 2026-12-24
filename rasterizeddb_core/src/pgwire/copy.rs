@@ -1393,6 +1393,10 @@ async fn lane_blocks(
     buf: &mut Vec<u8>,
     done: bool,
 ) -> io::Result<Result<(), Refusal>> {
+    // The statements ask this themselves; a load of row groups runs none.
+    if let Err(e) = crate::core::cancel::go_on() {
+        return Ok(Err((sqlstate_for(&e), e)));
+    }
     let ends = bulk::cuts(buf, writer.copy, done);
     let Some(end) = ends.last().copied() else {
         // A row longer than what is gathered: more of it is read, unless

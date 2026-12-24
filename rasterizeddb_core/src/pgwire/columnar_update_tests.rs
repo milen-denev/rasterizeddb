@@ -849,3 +849,347 @@ async fn a_large_update_changes_each_row_once() {
     assert!(e.contains("22012"), "{e}");
     assert_eq!(line(&db, &mut s, sums).await, after);
 }
+
+/// `COPY … FROM STDIN` whose client sends `parts`, `wait` between one and
+/// the next: the tag, or the error.
+async fn copied_in(db: &Arc<Database>, s: &mut Session, sql: &str, parts: &[String], wait: Duration) -> Result<String, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Session { state, server, client } = s;
+    let sent = async {
+        for (i, part) in parts.iter().enumerate() {
+            if i > 0 {
+                tokio::time::sleep(wait).await;
+            }
+            for piece in part.as_bytes().chunks(60_000) {
+                client.write_u8(b'd').await.unwrap();
+                client.write_i32(piece.len() as i32 + 4).await.unwrap();
+                client.write_all(piece).await.unwrap();
+            }
+        }
+        client.write_u8(b'c').await.unwrap();
+        client.write_i32(4).await.unwrap();
+    };
+    let run = Box::pin(execute_recorded(db, state, server, sql, &[], false, None));
+    let (ran, ()) = tokio::join!(run, sent);
+    ran.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    loop {
+        let kind = client.read_u8().await.unwrap();
+        let len = client.read_i32().await.unwrap() as usize;
+        let mut body = vec![0u8; len - 4];
+        client.read_exact(&mut body).await.unwrap();
+        match kind {
+            b'C' => return Ok(String::from_utf8_lossy(&body).trim_end_matches('\0').to_string()),
+            b'E' => return Err(String::from_utf8_lossy(&body).to_string()),
+            _ => {}
+        }
+    }
+}
+
+/// Column-only partitions of a table with a foreign key: a key is asked for
+/// whichever of the two is written, and follows its parent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_foreign_key_of_column_only_partitions_is_kept() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for (at, using) in ["", " USING column_only"].into_iter().enumerate() {
+        let (p, f) = (format!("fpp{at}"), format!("fp{at}"));
+        for sql in [
+            "CREATE TABLE {p} (id INT PRIMARY KEY, n TEXT)".to_string(),
+            "INSERT INTO {p} SELECT i, 'p' || i FROM generate_series(0, 9) i".to_string(),
+            format!("CREATE TABLE {{f}} (id INT, p INT REFERENCES {{p}} (id) ON DELETE CASCADE ON UPDATE CASCADE) PARTITION BY RANGE (id){using}"),
+            "CREATE TABLE {f}_a PARTITION OF {f} FOR VALUES FROM (0) TO (100)".to_string(),
+            "CREATE TABLE {f}_b PARTITION OF {f} FOR VALUES FROM (100) TO (200)".to_string(),
+            "INSERT INTO {f} SELECT i, i % 7 FROM generate_series(0, 199, 10) i".to_string(),
+        ] {
+            ok(&db, &mut s, &sql.replace("{p}", &p).replace("{f}", &f)).await;
+        }
+        if !using.is_empty() {
+            move_now(&db, &format!("{f}_a")).await;
+        }
+        for (sql, want) in [
+            ("INSERT INTO {f} VALUES (5, 77)", "23503"),
+            ("INSERT INTO {f}_b VALUES (105, 77)", "23503"),
+            ("INSERT INTO {f} SELECT 6, 77", "23503"),
+            ("UPDATE {f} SET p = 77 WHERE id = 10", "23503"),
+            ("UPDATE {f}_b SET p = 77 WHERE id = 110", "23503"),
+            ("UPDATE {f} SET p = 7 WHERE id IN (10, 110) RETURNING id, p", "10,7;110,7 UPDATE 2"),
+            ("INSERT INTO {f} VALUES (5, 8), (105, NULL)", "INSERT 0 2"),
+            ("DELETE FROM {p} WHERE id = 7", "DELETE 1"),
+            ("UPDATE {p} SET id = 50 WHERE id = 0", "UPDATE 1"),
+            ("SELECT p, count(*), sum(id) FROM {f} GROUP BY p", ""),
+        ] {
+            let sql = sql.replace("{p}", &p).replace("{f}", &f);
+            let got = said(&db, &mut s, &sql).await;
+            match want {
+                "23503" => assert!(got.starts_with("23503 "), "{sql}: {got}"),
+                "" => assert_eq!(got, GROUPED_BY_KEY, "{sql}"),
+                want => assert_eq!(got, want, "{sql}"),
+            }
+        }
+    }
+}
+
+const GROUPED_BY_KEY: &str = ",1,105;1,3,360;2,3,300;3,2,230;4,2,190;5,2,220;50,3,210;6,3,270;8,1,5 SELECT 9";
+
+/// `COPY` into a column-only table with a foreign key: a row whose key names
+/// nothing is refused with all of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_is_held_to_a_foreign_key() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE ckp (id INT PRIMARY KEY)").await;
+    ok(&db, &mut s, "INSERT INTO ckp SELECT i FROM generate_series(1, 9) i").await;
+    for (at, using) in ["", " USING column_only"].into_iter().enumerate() {
+        let t = format!("ck{at}");
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT, p INT REFERENCES ckp (id)){using}")).await;
+        let sql = format!("COPY {t} FROM STDIN");
+        let row = |i: i32, p: i32| format!("{i}\t{p}\n");
+        let good: String = (0..3000).map(|i| row(i, i % 9 + 1)).chain(["3000\t\\N\n".to_string()]).collect();
+        let none = Duration::ZERO;
+        assert_eq!(copied_in(&db, &mut s, &sql, &[good.clone()], none).await.as_deref(), Ok("COPY 3001"), "{t}");
+        // The first row, one in the middle, and the last.
+        for bad in [0, 1700, 2999] {
+            let rows: String = (0..3000).map(|i| row(i, if i == bad { 99 } else { 1 })).collect();
+            let e = copied_in(&db, &mut s, &sql, &[rows], none).await.expect_err("a key that names nothing");
+            assert!(e.contains("23503") && e.contains(&format!("{t}_p_fkey")), "{t}, {bad}: {e}");
+        }
+        assert_eq!(line(&db, &mut s, &format!("SELECT count(*), count(p), sum(p) FROM {t}")).await, "3001|3000|14991", "{t}");
+        let e = send(&db, &mut s, "DELETE FROM ckp WHERE id = 4").await.expect_err("it is referenced");
+        assert!(e.contains("23503"), "{e}");
+    }
+}
+
+/// Two serializable transactions that each read all rows and change one:
+/// one of them fails, and what is left is as if one had run after the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn serializable_updates_leave_what_one_after_the_other_would() {
+    let _on = SWITCH.read().await;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let (mut a, mut b) = (session(&db), session(&db));
+    for grouped_first in [true, false] {
+        let t = if grouped_first { "sg" } else { "sw" };
+        ok(&db, &mut a, &format!("CREATE TABLE {t} (id INT, v INT) USING column_only")).await;
+        ok(&db, &mut a, &format!("INSERT INTO {t} VALUES (1, 10), (2, 20)")).await;
+        if grouped_first {
+            move_now(&db, t).await;
+        }
+        let change = |id: i32| format!("UPDATE {t} SET v = (SELECT sum(v) FROM {t}) WHERE id = {id}");
+        let read = format!("SELECT sum(v) FROM {t}");
+        for s in [&mut a, &mut b] {
+            ok(&db, s, "BEGIN ISOLATION LEVEL SERIALIZABLE").await;
+            assert_eq!(one(&db, s, &read).await, "30");
+        }
+        let mut said = Vec::new();
+        said.push(send(&db, &mut a, &change(1)).await);
+        said.push(send(&db, &mut b, &change(2)).await);
+        for s in [&mut a, &mut b] {
+            said.push(send(&db, s, "COMMIT").await);
+            let _ = send(&db, s, "ROLLBACK").await;
+        }
+        let failed: Vec<&String> = said.iter().filter_map(|r| r.as_ref().err()).collect();
+        assert!(failed.iter().any(|e| e.contains("40001")), "{t}: {failed:?}");
+        let state = format!("SELECT max(v) FILTER (WHERE id = 1), max(v) FILTER (WHERE id = 2), count(*) FROM {t}");
+        let left = line(&db, &mut a, &state).await;
+        assert!(["30|20|2", "10|30|2", "10|20|2"].contains(&left.as_str()), "{t}: {left}");
+        // Run again after the other, each does what it asks.
+        for (s, id) in [(&mut a, 1), (&mut b, 2)] {
+            ok(&db, s, "BEGIN ISOLATION LEVEL SERIALIZABLE").await;
+            let sum: i64 = one(&db, s, &read).await.parse().unwrap();
+            assert_eq!(tag(&db, s, &change(id)).await.unwrap(), "UPDATE 1");
+            assert_eq!(one(&db, s, &format!("SELECT v FROM {t} WHERE id = {id}")).await, sum.to_string());
+            ok(&db, s, "COMMIT").await;
+        }
+    }
+}
+
+/// A load stopped between two of its batches, and one that holds more than
+/// its budget, leave the table as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_load_that_is_stopped_leaves_nothing() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE sl (id INT, t TEXT) USING column_only").await;
+    ok(&db, &mut s, "INSERT INTO sl SELECT i, 'a' FROM generate_series(1, 500) i").await;
+    let before = "SELECT count(*), sum(id), count(DISTINCT t) FROM sl";
+    let rows = |from: i32, n: i32, width: usize| -> String { (from..from + n).map(|i| format!("{i}\t{}\n", "b".repeat(width))).collect() };
+    // Past what is gathered before a batch is written, and then some.
+    let parts = [rows(1000, 5000, 20), rows(10_000, 40_000, 300), rows(60_000, 500, 20)];
+    ok(&db, &mut s, "SET statement_timeout = '3s'").await;
+    let e = copied_in(&db, &mut s, "COPY sl FROM STDIN", &parts, Duration::from_millis(1700)).await.expect_err("its time was up");
+    assert!(e.contains("57014"), "{e}");
+    ok(&db, &mut s, "SET statement_timeout = 0").await;
+    assert_eq!(line(&db, &mut s, before).await, "500|125250|1");
+    ok(&db, &mut s, "SET statement_memory = '1MB'").await;
+    let e = tag(&db, &mut s, "INSERT INTO sl SELECT i, repeat('b', 100) || i FROM generate_series(1, 100000) i").await.expect_err("too much");
+    assert!(e.contains("53200"), "{e}");
+    ok(&db, &mut s, "RESET statement_memory").await;
+    assert_eq!(line(&db, &mut s, before).await, "500|125250|1");
+    // With the time and the room it is loaded.
+    assert_eq!(copied_in(&db, &mut s, "COPY sl FROM STDIN", &parts, Duration::ZERO).await.as_deref(), Ok("COPY 45500"));
+    assert_eq!(line(&db, &mut s, before).await, "46000|1247727500|3");
+    move_now(&db, "sl").await;
+    assert_eq!(line(&db, &mut s, before).await, "46000|1247727500|3");
+}
+
+/// `fut` until it is done, or has waited `times` times, when it is dropped.
+async fn dropped_after<F: std::future::Future>(fut: F, times: usize) -> Option<F::Output> {
+    use std::task::Poll;
+    let mut fut = Box::pin(fut);
+    let mut left = times;
+    std::future::poll_fn(move |cx| match fut.as_mut().poll(cx) {
+        Poll::Ready(out) => Poll::Ready(Some(out)),
+        Poll::Pending if left == 0 => Poll::Ready(None),
+        Poll::Pending => {
+            left -= 1;
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+/// An `UPDATE` dropped wherever it waits changed every row or none, and
+/// keeps no row from the next.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_dropped_where_it_waits_changes_all_or_nothing() {
+    let _on = SWITCH.read().await;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    crate::core::columnar::store::taken_at_once_for_tests().lock().unwrap().insert("du".into(), 100);
+    grouped(&db, &mut s, "du", 400).await;
+    ok(&db, &mut s, "INSERT INTO du SELECT i, i FROM generate_series(401, 420) i").await;
+    let sums = "SELECT count(*), count(DISTINCT id), sum(v) FROM du";
+    let (mut sum, mut done, mut dropped) = (88_410i64, false, 0);
+    for times in 0..2000 {
+        let mut other = session(&db);
+        let run = Box::pin(execute_recorded(&db, &mut other.state, &mut other.server, "UPDATE du SET v = v + 1", &[], false, None));
+        let ran = tokio::time::timeout(Duration::from_secs(60), dropped_after(run, times)).await;
+        let ran = ran.unwrap_or_else(|_| panic!("dropped after {times} waits, it waits for one dropped before"));
+        done = ran.is_some();
+        dropped += usize::from(!done);
+        drop(other);
+        let got = line(&db, &mut s, sums).await;
+        let after = sum + 420;
+        assert!(got == format!("420|420|{after}") || !done && got == format!("420|420|{sum}"), "dropped after {times} waits: {got}, from {sum}");
+        if got.ends_with(&format!("|{after}")) {
+            sum = after;
+        }
+        if done {
+            break;
+        }
+    }
+    assert!(done, "it never ended");
+    assert!(dropped > 0, "it never waited");
+    assert_eq!(tag(&db, &mut s, "DELETE FROM du").await.unwrap(), "DELETE 420");
+}
+
+/// A merge of row groups dropped wherever it waits leaves the rows as they
+/// are, and the next does what it had to.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_dropped_where_it_waits_leaves_the_rows() {
+    use crate::core::columnar::store::{self, rewrite};
+    let _on = SWITCH.read().await;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE dm (id INT, v INT) USING column_only").await;
+    for n in 0..8 {
+        ok(&db, &mut s, &format!("INSERT INTO dm SELECT i, i FROM generate_series({}, {}) i", n * 100 + 1, n * 100 + 100)).await;
+        move_now(&db, "dm").await;
+    }
+    ok(&db, &mut s, "DELETE FROM dm WHERE id % 4 = 0").await;
+    let table = super::columnar_marks_tests::stored(&db, "dm");
+    let sums = "SELECT count(*), count(DISTINCT id), sum(v) FROM dm";
+    let mut merged = false;
+    for times in 0..2000 {
+        let pass = async { rewrite::pass(&*table, false).await.map(|_| ()).map_err(|e| e.to_string()) };
+        let ran = tokio::time::timeout(Duration::from_secs(60), dropped_after(pass, times)).await;
+        let ran = ran.unwrap_or_else(|_| panic!("dropped after {times} waits, it waits for one dropped before"));
+        assert_eq!(line(&db, &mut s, sums).await, "600|600|240000", "dropped after {times} waits");
+        let left = store::manifest(&table.io_schema).await.unwrap().live().count();
+        if let Some(ended) = ran {
+            ended.unwrap();
+            if left == 1 {
+                merged = true;
+                break;
+            }
+            // (Another test's merge was running.)
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    assert!(merged, "no merge ended");
+    assert_eq!(tag(&db, &mut s, "UPDATE dm SET v = 0 WHERE id <= 100").await.unwrap(), "UPDATE 75");
+    assert_eq!(line(&db, &mut s, sums).await, "600|600|236250");
+}
+
+/// Rows added one by one while others are moved into row groups are each
+/// there once, at any time.
+#[tokio::test(flavor = "multi_thread")]
+async fn small_inserts_beside_the_mover_are_there_once() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let (mut w, mut r) = (session(&db), session(&db));
+    ok(&db, &mut w, "CREATE TABLE mb (id INT, v INT) USING column_only").await;
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let ended = || done.load(std::sync::atomic::Ordering::Relaxed);
+    let writes = async {
+        for i in 1..=300 {
+            ok(&db, &mut w, &format!("INSERT INTO mb VALUES ({i}, {i})")).await;
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+    };
+    let moves = async {
+        let mut moved = 0;
+        while !ended() {
+            match crate::pgwire::declared_partition_statements::analytics::move_waiting(&db, "mb").await {
+                Ok(n) => moved += n,
+                Err((code, e)) => assert_eq!(code, "40001", "{e}"),
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        moved
+    };
+    let reads = async {
+        let mut seen = 0;
+        while !ended() {
+            let got = line(&db, &mut r, "SELECT count(*), count(DISTINCT id), coalesce(max(id), 0) FROM mb").await;
+            let n: i32 = got.split('|').next().unwrap().parse().unwrap();
+            assert_eq!(got, format!("{n}|{n}|{n}"));
+            assert!(n >= seen, "{n} after {seen}");
+            seen = n;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let ((), moved, ()) = tokio::join!(writes, moves, reads);
+    assert!(moved > 0, "nothing was moved beside the inserts");
+    move_now(&db, "mb").await;
+    assert_eq!(line(&db, &mut r, "SELECT count(*), count(DISTINCT id), sum(v) FROM mb").await, "300|300|45150");
+}
+
+/// The peer of a node that sends its statements changes and deletes the same
+/// rows, wherever each of the two keeps them.
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_and_deletes_reach_a_peer() {
+    use super::columnar_settle_tests::{two_nodes, until};
+    let (first, second) = two_nodes().await;
+    let (mut s, mut t) = (session(&first), session(&second));
+    let state = "SELECT concat_ws(' ', count(*), count(DISTINCT id), sum(v), count(t)) FROM pu";
+    ok(&first, &mut s, "CREATE TABLE pu (id INT, v INT, t TEXT) USING column_only").await;
+    ok(&first, &mut s, "INSERT INTO pu SELECT i, i, NULL FROM generate_series(1, 300) i").await;
+    move_now(&first, "pu").await;
+    until(&second, &mut t, state, "300 300 45150 0").await;
+    ok(&first, &mut s, "UPDATE pu SET v = v + 1000, t = 'x' WHERE id % 3 = 0").await;
+    ok(&first, &mut s, "DELETE FROM pu WHERE id > 250").await;
+    // One that was undone is not sent.
+    ok(&first, &mut s, "BEGIN").await;
+    ok(&first, &mut s, "UPDATE pu SET v = 0").await;
+    ok(&first, &mut s, "DELETE FROM pu WHERE id < 100").await;
+    ok(&first, &mut s, "ROLLBACK").await;
+    let want = "250 250 114375 83";
+    assert_eq!(one(&first, &mut s, state).await, want);
+    until(&second, &mut t, state, want).await;
+    // And the other way, from row groups to rows that wait.
+    move_now(&second, "pu").await;
+    ok(&second, &mut t, "UPDATE pu SET v = v - 1000, t = NULL WHERE t = 'x' AND id <= 30").await;
+    ok(&second, &mut t, "DELETE FROM pu WHERE id IN (1, 2, 3)").await;
+    let want = "247 247 104369 73";
+    assert_eq!(one(&second, &mut t, state).await, want);
+    until(&first, &mut s, state, want).await;
+}
