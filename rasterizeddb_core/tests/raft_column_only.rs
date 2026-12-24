@@ -1151,3 +1151,130 @@ fn a_member_joins_by_snapshot_while_rows_are_moved() {
     group.run("DELETE FROM s WHERE b = 1");
     group.agree("s", "going on");
 }
+
+/// Of two rows of a table without a key, a member changes the one the leader
+/// changed: a NULL is not the 0 or the '' it is kept as, 1.0 is not 1.00, and
+/// a row is found whatever the types of its columns are.
+#[test]
+fn a_row_without_a_key_is_the_one_that_is_changed() {
+    let mut group = Group::of(3);
+    group.run("CREATE TABLE r (a INT, s TEXT, n NUMERIC, f DOUBLE PRECISION, b BYTEA, l INT[], v INT NOT NULL)");
+    group.run(
+        "INSERT INTO r VALUES (0, '', 1.0, 0, '', '{}', 1), (NULL, '', 1.0, 0, '', '{}', 1), (0, NULL, 1.0, 0, '', '{}', 1), \
+         (0, '', 1.00, 0, '', '{}', 1), (0, '', NULL, 0, '', '{}', 1), (0, '', 1.0, NULL, '', '{}', 1), \
+         (0, '', 1.0, 0, NULL, '{}', 1), (0, '', 1.0, 0, '', NULL, 1), (0, '', 1.0, 0, '', '{1,2}', 1), \
+         (NULL, NULL, NULL, NULL, NULL, NULL, 1), (NULL, NULL, NULL, NULL, NULL, NULL, 1)",
+    );
+    let changes = [
+        "UPDATE r SET v = 2 WHERE a IS NULL AND s = ''",
+        "UPDATE r SET v = 3 WHERE s IS NULL AND a = 0",
+        "UPDATE r SET v = 4 WHERE n::text = '1.00'",
+        "UPDATE r SET v = 5 WHERE n IS NULL AND a = 0",
+        "UPDATE r SET v = 6 WHERE f IS NULL AND a = 0",
+        "DELETE FROM r WHERE b IS NULL AND a = 0",
+        "UPDATE r SET v = 7 WHERE l IS NULL AND a = 0",
+        "DELETE FROM r WHERE l = '{1,2}'",
+        // Two equal rows, both changed.
+        "UPDATE r SET v = 8 WHERE a IS NULL AND s IS NULL",
+        "DELETE FROM r WHERE v = 1",
+    ];
+    for sql in changes {
+        group.run(sql);
+        let rows = group.nodes[0].read("r");
+        for node in &mut group.nodes[1..] {
+            assert_eq!(node.read("r"), rows, "node {}: {sql}", node.id);
+        }
+    }
+    // (As PostgreSQL 18 has them.)
+    let mut v: Vec<_> = group.nodes[2].read("r").into_iter().map(|row| row[6].clone().unwrap()).collect();
+    v.sort();
+    assert_eq!(v, ["2", "3", "4", "5", "6", "7", "8", "8"]);
+}
+
+/// A row whose only key holds a NULL, in a plain and in a partitioned table.
+#[test]
+fn a_row_with_no_value_in_its_key_is_the_one_that_is_changed() {
+    let mut group = Group::of(2);
+    group.run("CREATE TABLE u (id INT UNIQUE, v INT)");
+    group.run("INSERT INTO u VALUES (0, 1), (NULL, 1), (NULL, 2)");
+    group.run("CREATE TABLE p (k INT NOT NULL, a INT, v INT) PARTITION BY HASH (k)");
+    group.run("INSERT INTO p VALUES (1, 0, 1), (1, NULL, 1), (2, NULL, 1), (2, 0, 1)");
+    for (table, sql) in [
+        ("u", "UPDATE u SET v = 3 WHERE id IS NULL AND v = 1"),
+        ("u", "DELETE FROM u WHERE v = 2"),
+        ("p", "UPDATE p SET v = 3 WHERE a IS NULL AND k = 1"),
+        ("p", "DELETE FROM p WHERE a IS NULL AND k = 2"),
+    ] {
+        group.run(sql);
+        let rows = group.nodes[0].read(table);
+        assert_eq!(group.nodes[1].read(table), rows, "{sql}");
+    }
+    assert_eq!(group.nodes[1].read("u").len(), 2);
+    assert_eq!(group.nodes[1].read("p").len(), 3);
+}
+
+/// Every kind of object that is a row of a catalogue, the first of its kind in
+/// its database: the entry that makes the catalogue is applied to its end, and
+/// a member uses the object at once.
+#[test]
+fn a_member_has_every_kind_of_object_the_log_brings() {
+    let mut group = Group::of(2);
+    group.run("CREATE TABLE t (id INT PRIMARY KEY, v INT)");
+    for sql in [
+        "CREATE FUNCTION twice(a INT) RETURNS INT LANGUAGE sql IMMUTABLE AS 'SELECT a * 2'",
+        "CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := 9; RETURN NEW; END $$",
+        "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION note()",
+        "CREATE VIEW w AS SELECT id, twice(v) AS d FROM t",
+        "CREATE DOMAIN positive AS INT CHECK (VALUE > 0)",
+        "CREATE TYPE mood AS ENUM ('sad', 'happy')",
+        "CREATE TABLE m (id positive, how mood)",
+        "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY own ON t USING (id > 0)",
+        "COMMENT ON TABLE t IS 'things'",
+        "CREATE INDEX t_v ON t (v)",
+        "CREATE TABLE d (k INT, v INT) PARTITION BY RANGE (k)",
+        "CREATE TABLE d1 PARTITION OF d FOR VALUES FROM (0) TO (10)",
+        "INSERT INTO t VALUES (1, 1)",
+        "INSERT INTO d VALUES (3, 4)",
+        // Made and called in one entry.
+        "BEGIN; CREATE FUNCTION three() RETURNS INT LANGUAGE sql IMMUTABLE AS 'SELECT 3'; ALTER TABLE d ADD COLUMN x INT DEFAULT three(); COMMIT",
+    ] {
+        group.run(sql);
+    }
+    let mut member = group.nodes[1].client();
+    for (sql, wanted) in [
+        ("SELECT d FROM w", "18"),
+        ("SELECT 5::positive", "5"),
+        ("SELECT 'sad'::mood < 'happy'::mood", "t"),
+        ("SELECT obj_description('t'::regclass)", "things"),
+        ("SELECT count(*) FROM pg_policies WHERE tablename = 't'", "1"),
+        ("SELECT k + v + x FROM d1", "10"),
+    ] {
+        assert_eq!(member.ok(sql).rows, [[Some(wanted.to_string())]], "{sql}");
+    }
+}
+
+/// An entry that fails after its schema change leaves the table as it was, and
+/// is applied when it is sent again as it should be.
+#[test]
+fn a_schema_change_of_an_entry_that_fails_is_taken_back() {
+    let mut group = Group::of(2);
+    group.run("CREATE TABLE a (id INT PRIMARY KEY, v INT)");
+    group.run("INSERT INTO a VALUES (1, 1)");
+    group.nodes[0].client().ok("BEGIN; ALTER TABLE a ADD COLUMN w INT DEFAULT 5; UPDATE a SET v = 2 WHERE id = 1; COMMIT");
+    let entry = group.nodes[0].recorded().unwrap();
+    let command = capture::decode(&entry).unwrap();
+    let mut ops = command.ops.clone();
+    // A row that is not there.
+    let Some(Op::Update { old, .. }) = ops.iter_mut().find(|op| matches!(op, Op::Update { table, .. } if table == "a")) else {
+        panic!("no update in {ops:?}")
+    };
+    old.iter_mut().find(|(wo, _, _)| *wo == 0).unwrap().2 = 77i32.to_le_bytes().to_vec();
+    let wrong = group.nodes[0].entry(command.origin_tx, ops);
+    let index = group.log.len() as u64 + 1;
+    assert!(group.nodes[1].apply(index, &wrong).is_err());
+    assert_eq!(group.nodes[1].read("a"), [[Some("1".to_string()), Some("1".to_string())]]);
+    group.log.push(entry);
+    group.catch_up("the entry as it was");
+    assert_eq!(group.nodes[1].read("a"), group.nodes[0].read("a"));
+}

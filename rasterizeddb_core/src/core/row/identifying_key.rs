@@ -257,6 +257,66 @@ pub(crate) fn compares_as_stored(f: &crate::core::row::schema::SchemaField) -> b
         )
 }
 
+/// One row as another node wrote it, cell by cell: what finds it here among
+/// rows a predicate cannot tell from it. A NULL is kept as an empty value
+/// beside its flag, so `a = 0` finds it too; 1.0 equals 1.00.
+#[cfg_attr(not(feature = "sharding_raft"), allow(dead_code))]
+pub(crate) struct RowAsWritten {
+    /// Of each column: its write order, its NULL flag's, and the bytes the
+    /// row has, `None` for a NULL.
+    cells: Vec<(u64, Option<u64>, Option<Vec<u8>>)>,
+}
+
+#[cfg_attr(not(feature = "sharding_raft"), allow(dead_code))]
+impl RowAsWritten {
+    /// From `cell`, which gives the row's bytes of a write order.
+    pub(crate) fn of<'a>(
+        schema: &crate::core::row::schema::TableSchema,
+        cell: impl Fn(u64) -> Option<&'a [u8]>,
+    ) -> Result<RowAsWritten, String> {
+        use crate::core::rql::nullable;
+        let mut cells = Vec::with_capacity(schema.fields.len());
+        for f in schema.fields.iter().filter(|f| !f.is_deleted && (!nullable::is_hidden(&f.name) || nullable::is_tick_digit(&f.name))) {
+            let flag = nullable::flag_field(&f.name, &schema.fields).map(|flag| flag.write_order);
+            let null = flag.and_then(&cell).is_some_and(nullable::flag_is_set);
+            let held = match null {
+                true => None,
+                false => {
+                    let bytes = cell(f.write_order).ok_or_else(|| format!("{}: the image has no column {}", schema.name, f.name))?;
+                    Some(bytes.to_vec())
+                }
+            };
+            cells.push((f.write_order, flag, held));
+        }
+        Ok(RowAsWritten { cells })
+    }
+
+    /// Whether the row holds a NULL in the column of `write_order`.
+    pub(crate) fn is_null(&self, write_order: u64) -> bool {
+        self.cells.iter().any(|(wo, _, held)| *wo == write_order && held.is_none())
+    }
+
+    /// Whether `row`, read whole, is written as this one is.
+    pub(crate) fn is(&self, row: &crate::core::row::row::Row) -> bool {
+        let of = |wo: u64| row.columns.iter().find(|c| u64::from(c.schema_id) == wo).map(|c| c.data.into_slice());
+        self.cells.iter().all(|(wo, flag, held)| {
+            let null = flag.and_then(of).is_some_and(crate::core::rql::nullable::flag_is_set);
+            match held {
+                None => null,
+                Some(bytes) => !null && of(*wo) == Some(bytes.as_slice()),
+            }
+        })
+    }
+
+    /// The columns whose values a predicate can name the row by, as a key:
+    /// it finds the row, and maybe others. `None` when there is none.
+    pub(crate) fn narrowed_by(&self, schema: &crate::core::row::schema::TableSchema) -> Option<IdentifyingKey> {
+        let mut fields = own_fields(schema);
+        fields.retain(|f| compares_as_stored(f) && !self.is_null(f.write_order));
+        by_values(schema, fields)
+    }
+}
+
 fn by_values(
     schema: &crate::core::row::schema::TableSchema,
     fields: Vec<crate::core::row::schema::SchemaField>,
@@ -269,4 +329,47 @@ fn by_values(
         .map(|f| u32::from(crate::core::rql::type_modifier::scale_of(&f.name, &schema.type_modifiers)))
         .collect();
     Some(IdentifyingKey { fields, scales, whole_row: true, spelled: Vec::new() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::db_type::DbType;
+    use crate::core::row::row::{Column, Row};
+    use crate::core::row::schema::{SchemaField, TableSchema};
+
+    /// Breaks when a NULL is taken for the empty value it is kept as, or 1.0
+    /// for 1.00.
+    #[test]
+    fn a_row_is_known_by_how_it_is_written() {
+        let mut schema = TableSchema::new("t".to_string(), false);
+        schema.fields.push(SchemaField::new("a".into(), DbType::I32, 4, 0, 0, false));
+        schema.fields.push(SchemaField::new("__null_a".into(), DbType::BOOL, 1, 0, 1, false));
+        schema.fields.push(SchemaField::new("s".into(), DbType::STRING, 0, 0, 2, false));
+        let cells = |a: i32, null: u8, s: &[u8]| [a.to_le_bytes().to_vec(), vec![null], s.to_vec()];
+        let row = |cells: &[Vec<u8>; 3]| {
+            let mut row = Row::default();
+            for (at, bytes) in cells.iter().enumerate() {
+                row.columns.push(Column {
+                    schema_id: at as u32,
+                    data: crate::memory_pool::MemoryBlock::from_vec(bytes.clone()),
+                    column_type: schema.fields[at].db_type.clone(),
+                });
+            }
+            row
+        };
+        let (zero, null, other) = (cells(0, 0, b"x"), cells(0, 1, b"x"), cells(0, 0, b"X"));
+        let all = [&zero, &null, &other];
+        for (at, of) in all.iter().enumerate() {
+            let named = RowAsWritten::of(&schema, |wo| of.get(wo as usize).map(Vec::as_slice)).unwrap();
+            for (i, one) in all.iter().enumerate() {
+                assert_eq!(named.is(&row(one)), i == at, "{at} and {i}");
+            }
+            assert_eq!(named.is_null(0), at == 1);
+            // (What is NULL is no value to look for.)
+            let by: Vec<String> = named.narrowed_by(&schema).unwrap().names().map(str::to_string).collect();
+            assert_eq!(by, if at == 1 { vec!["s"] } else { vec!["a", "s"] });
+        }
+        assert!(RowAsWritten::of(&schema, |_| None).is_err());
+    }
 }

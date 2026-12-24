@@ -2060,10 +2060,15 @@ pub(crate) fn generated_key(database: &Database, table: &str, keys: &[String]) -
 /// it, which keeps an `ATTACH` of it off until the statement ends.
 ///
 /// Not for what a peer sends: its rows were held to this where they were
-/// written, and it sends the steps of a moved row one at a time.
+/// written, and it sends the steps of a moved row one at a time. Nor for an
+/// entry of a Raft group's log, which may have made the catalogue itself.
 pub(crate) async fn row_bound(database: &Arc<Database>, schema: &TableSchema, tx: TxId) -> Result<Option<Arc<RowBound>>, String> {
     let name = schema.name.as_str();
     if is_no_partition(database, name) || database.replication.is_applying(tx) {
+        return Ok(None);
+    }
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::raft_apply::is_applying(database.id, tx) {
         return Ok(None);
     }
     if !partitions_are_known(database) {

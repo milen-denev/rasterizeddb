@@ -29,7 +29,9 @@ use crate::core::database::Database;
 use crate::core::database::catalog::DatabaseCatalog;
 use crate::core::database::relation::Relation;
 use crate::core::mvcc::TxId;
-use crate::core::rql::applied_names;
+use crate::core::row::identifying_key::{RowAsWritten, identifying_key};
+use crate::core::row::schema::SchemaField;
+use crate::core::rql::{applied_names, nullable};
 
 const APPLIED_TABLE: &str = "__rdb_shard_applied";
 
@@ -773,8 +775,48 @@ pub(crate) async fn exec(db: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Res
 
 /// Runs a schema change of the log by the clock and in the zone of the
 /// session that made it (`entry_text`).
-async fn as_it_was_given(db: &Arc<Database>, sql: &str, tx: TxId) -> Result<Vec<u8>, String> {
-    super::entry_text::as_marked(sql, |sql| exec(db, sql, Some(tx))).await
+///
+/// `in_a_block`: the entry does more than this. What the change replaces is
+/// kept aside then, as the leader's block kept it, so that an entry that fails
+/// further on, or is cut short by a crash, is applied again to the tables it
+/// found.
+async fn as_it_was_given(db: &Arc<Database>, sql: &str, tx: TxId, in_a_block: bool) -> Result<Vec<u8>, String> {
+    use crate::core::mvcc::owner;
+    super::entry_text::as_marked(sql, |sql| async move {
+        if in_a_block {
+            let aside = Box::pin(db.block_ddl_prepare(tx, sql));
+            // (`false`: a change that is made at once, or at the commit.)
+            owner::under(&db.transactions, tx, owner::OwnerKind::Block, aside).await?;
+        }
+        exec(db, sql, Some(tx)).await
+    })
+    .await
+}
+
+/// Makes the names `ops` wrote to the catalogues known here, as `tx`, which
+/// applies them, sees them; and that they say who may do what: the rows go
+/// past the executor, which notes it for a statement.
+async fn know_names(db: &Arc<Database>, ops: &[Op], tx: TxId) -> Result<(), String> {
+    let mut written: Vec<&'static str> = Vec::new();
+    for op in ops {
+        let table = match op {
+            Op::Insert { table, .. } | Op::Update { table, .. } => applied_names::catalogue(table),
+            Op::Ddl { sql } => applied_names::written_by(sql),
+            Op::Delete { .. } | Op::DeleteRows { .. } => None,
+        };
+        if let Some(table) = table.filter(|t| !written.contains(t)) {
+            written.push(table);
+        }
+    }
+    applied_names::add(db, &written, tx).await?;
+    let tables = ops.iter().filter_map(|op| match op {
+        Op::Insert { table, .. } | Op::Update { table, .. } | Op::Delete { table, .. } | Op::DeleteRows { table, .. } => {
+            Some(table.as_str())
+        }
+        Op::Ddl { .. } => None,
+    });
+    applied_names::note_rights(db, tables, tx);
+    Ok(())
 }
 
 /// The highest index applied to `db` (0 for none); makes the table.
@@ -802,6 +844,19 @@ async fn applied_of(db: &Arc<Database>) -> Result<u64, String> {
         .and_then(|r| r.columns.first())
         .and_then(|c| <[u8; 8]>::try_from(c.data.into_slice()).ok())
         .map_or(0, |b| i64::from_le_bytes(b).max(0) as u64))
+}
+
+/// Writes that `tx` applies the entry `index`. As a row, like the entry's
+/// own: a statement reads the catalogues it may need, and waited for ever for
+/// the lock of the entry that had just made one (`CREATE TABLE
+/// __rdb_functions`).
+async fn note_applied(db: &Arc<Database>, index: Index, tx: TxId) -> Result<(), String> {
+    let view = db.schema_view(APPLIED_TABLE).ok_or_else(|| format!("{APPLIED_TABLE} does not exist here"))?;
+    let of = view.schema().fields.iter().find(|f| !f.is_deleted && f.name == "idx").map(|f| f.write_order);
+    drop(view);
+    let of = of.ok_or_else(|| format!("{APPLIED_TABLE} has no column idx"))?;
+    let value = (index as i64).to_le_bytes().to_vec();
+    insert(db, APPLIED_TABLE, &vec![(of as u32, crate::core::db_type::DbType::I64.to_byte(), value)], tx).await
 }
 
 fn column(wo: u32, ty: u8, bytes: &[u8]) -> crate::core::row::row::Column {
@@ -832,14 +887,29 @@ fn write_of(schema: &crate::core::row::schema::TableSchema, img: &Image) -> Resu
     Ok(crate::core::row::row::RowWrite { columns_writing_data: cols })
 }
 
-/// The predicate naming the row `img` is, by the table's identifying key.
-fn key_predicate(schema: &crate::core::row::schema::TableSchema, img: &Image) -> Result<String, String> {
-    // A table with no key: the row by every column, as the leader admitted
-    // it (`capture::addressable`). Halting on it, as this did, stopped the
-    // whole group at the first UPDATE or DELETE of such a table.
-    let key = crate::core::row::identifying_key::identifying_key(schema)
-        .or_else(|| crate::core::row::identifying_key::whole_row_key(schema))
-        .ok_or_else(|| format!("{} has no key a replica can address its rows by", schema.name))?;
+/// What finds the row `img` is: a predicate, and where that may find others
+/// too, the row itself, to tell it from them.
+fn row_named(schema: &crate::core::row::schema::TableSchema, img: &Image) -> Result<(String, Option<RowAsWritten>), String> {
+    let cell = |wo: u64| img.iter().find(|(o, _, _)| u64::from(*o) == wo).map(|(_, _, bytes)| bytes.as_slice());
+    // A NULL in a key names no row, and the condition is asked of the stored
+    // values, where a NULL is an empty one.
+    let null = |f: &SchemaField| nullable::flag_field(&f.name, &schema.fields).and_then(|flag| cell(flag.write_order)).is_some_and(nullable::flag_is_set);
+    if let Some(key) = identifying_key(schema)
+        && !key.fields.iter().any(null)
+    {
+        return Ok((key_predicate(schema, &key, img)?, None));
+    }
+    let whole = RowAsWritten::of(schema, cell)?;
+    let narrowed = whole.narrowed_by(schema).map(|key| key_predicate(schema, &key, img)).transpose()?;
+    Ok((narrowed.unwrap_or_default(), Some(whole)))
+}
+
+/// The predicate of `key` with the values `img` has.
+fn key_predicate(
+    schema: &crate::core::row::schema::TableSchema,
+    key: &crate::core::row::identifying_key::IdentifyingKey,
+    img: &Image,
+) -> Result<String, String> {
     let cells: Vec<crate::core::row::row::Column> = key
         .fields
         .iter()
@@ -871,14 +941,23 @@ pub(super) async fn insert(db: &Arc<Database>, table: &str, img: &Image, tx: TxI
 async fn delete(db: &Arc<Database>, table: &str, img: &Image, tx: TxId) -> Result<(), String> {
     let relation = db.relation(table).ok_or_else(|| format!("{table} does not exist here (schemas diverged)"))?;
     let schema = relation.schema().clone();
-    let filter = key_predicate(&schema, img)?;
+    let (filter, like) = row_named(&schema, img)?;
+    let like = like.map(std::sync::Arc::new);
     let fetch = crate::core::row::table::Table::<crate::core::storage_providers::backend::DbStorageProvider>::build_full_row_fetch(&schema.fields);
     let n = match relation {
-        Relation::Plain(t) => t.delete_rows_in_txn(&filter, fetch, Some(1), tx).await.map_err(|e| format!("{table}: {e}"))?,
+        Relation::Plain(t) => match &like {
+            Some(like) => t.delete_row_like(&filter, like, tx, None).await,
+            None => t.delete_rows_in_txn(&filter, fetch, Some(1), tx).await,
+        }
+        .map_err(|e| format!("{table}: {e}"))?,
+        // (A row is in the partition of its key, and so are its equals.)
         Relation::Partitioned(pt) => crate::core::rql::row_source::write_partitions_as_of(&pt, &filter, tx, None, None, false, |part, vis, _| {
-            let (fetch, filter) = (fetch.clone(), filter.clone());
+            let (fetch, filter, like) = (fetch.clone(), filter.clone(), like.clone());
             async move {
-                let n = part.delete_rows_as_of(&filter, fetch, Some(1), tx, vis, None).await?;
+                let n = match &like {
+                    Some(like) => part.delete_row_like(&filter, like, tx, vis).await?,
+                    None => part.delete_rows_as_of(&filter, fetch, Some(1), tx, vis, None).await?,
+                };
                 Ok((n, Default::default()))
             }
         })
@@ -1079,7 +1158,7 @@ impl ShardMachine {
             let result = super::ownership::as_replica(past_prepared(&db, tx, async {
                 let mut by_value = super::column_rows::Rows::new(&db, tx);
                 super::column_rows::past_layouts(&db, &c.ops, tx).await;
-                for op in &c.ops {
+                for (at, op) in c.ops.iter().enumerate() {
                     match op {
                         Op::Insert { table, row } => {
                             by_value.hold(table).await?;
@@ -1098,35 +1177,16 @@ impl ShardMachine {
                         }
                         Op::Ddl { sql } => {
                             by_value.flush().await?;
-                            as_it_was_given(&db, sql, tx).await?;
+                            // (It may call a function made before it.)
+                            know_names(&db, &c.ops[..at], tx).await?;
+                            as_it_was_given(&db, sql, tx, c.ops.len() > 1).await?;
                         }
                     }
                 }
                 by_value.flush().await?;
-                exec(&db, &format!("INSERT INTO {APPLIED_TABLE} (idx) VALUES ({index})"), Some(tx)).await?;
-                // The names it wrote to the catalogues, before its commit
-                // shows them to this member's statements.
-                let mut written: Vec<&'static str> = Vec::new();
-                for op in &c.ops {
-                    let table = match op {
-                        Op::Insert { table, .. } | Op::Update { table, .. } => applied_names::catalogue(table),
-                        Op::Ddl { sql } => applied_names::written_by(sql),
-                        Op::Delete { .. } | Op::DeleteRows { .. } => None,
-                    };
-                    if let Some(table) = table.filter(|t| !written.contains(t)) {
-                        written.push(table);
-                    }
-                }
-                applied_names::add(&db, &written, tx).await?;
-                // And that they say who may do what: the rows go past the
-                // executor, which notes it for a statement.
-                let tables = c.ops.iter().filter_map(|op| match op {
-                    Op::Insert { table, .. } | Op::Update { table, .. } | Op::Delete { table, .. } | Op::DeleteRows { table, .. } => {
-                        Some(table.as_str())
-                    }
-                    Op::Ddl { .. } => None,
-                });
-                applied_names::note_rights(&db, tables, tx);
+                note_applied(&db, index, tx).await?;
+                // Before its commit shows them to this member's statements.
+                know_names(&db, &c.ops, tx).await?;
                 // Rows only: no sync of its own. The entry is durable in the
                 // Raft log already and the applied index commits with the
                 // rows, so a crash before the next sync loses both, and the

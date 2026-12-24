@@ -712,6 +712,7 @@ pub async fn delete_rows_routed(
                 None,
                 collect.as_deref_mut(),
                 Some(&brought),
+                None,
             ))
             .await?
             .unwrap_or_default();
@@ -3131,7 +3132,7 @@ impl<S: StorageIO> Table<S> {
     ) -> Result<u64> {
         self.data()?;
         let fetch = Self::build_full_row_fetch(&self.schema.fields);
-        let deleted = self.delete_rows_locked("", fetch, None, deleted_by, Some(visibility), None, None, among).await?;
+        let deleted = self.delete_rows_locked("", fetch, None, deleted_by, Some(visibility), None, None, among, None).await?;
         Ok(deleted.unwrap_or_default())
     }
 
@@ -8238,6 +8239,24 @@ impl<S: StorageIO> Table<S> {
         self.delete_rows_stamping(where_clause, query_row_fetch, limit, deleted_by, visibility, collect).await
     }
 
+    /// Deletes one of the rows `where_clause` finds that are written as
+    /// `like` is, for an entry of a Raft group's log: of equal rows one is as
+    /// good as another. How many went, none or one.
+    #[cfg(feature = "sharding_raft")]
+    pub(crate) async fn delete_row_like(
+        &self,
+        where_clause: &str,
+        like: &crate::core::row::identifying_key::RowAsWritten,
+        deleted_by: TxId,
+        visibility: Option<Visibility>,
+    ) -> Result<u64> {
+        self.data()?;
+        let fetch = Self::build_full_row_fetch(&self.schema.fields);
+        self.delete_rows_locked(where_clause, fetch, None, deleted_by, visibility, None, None, None, Some(like))
+            .await
+            .map(|n| n.unwrap_or_default())
+    }
+
     /// [`Self::delete_rows_as_of`] of the rows in the row files.
     async fn delete_rows_stamping(
         &self,
@@ -8270,6 +8289,7 @@ impl<S: StorageIO> Table<S> {
                     Some(stripe),
                     collect.as_deref_mut(),
                     None,
+                    None,
                 )
                 .await?
             {
@@ -8281,7 +8301,7 @@ impl<S: StorageIO> Table<S> {
                 collect.clear();
             }
         }
-        self.delete_rows_locked(where_clause, query_row_fetch, limit, deleted_by, visibility, None, collect, None)
+        self.delete_rows_locked(where_clause, query_row_fetch, limit, deleted_by, visibility, None, collect, None, None)
             .await
             .map(|n| n.unwrap_or_default())
     }
@@ -8298,7 +8318,8 @@ impl<S: StorageIO> Table<S> {
     /// stamp, every other writer of a row it can match needs a stripe it
     /// holds, or the write lock exclusively.
     ///
-    /// `among`: of the rows found, only those with an id it holds.
+    /// `among`: of the rows found, only those with an id it holds. `like`:
+    /// only the first that is written as it is.
     #[allow(clippy::too_many_arguments)]
     async fn delete_rows_locked(
         &self,
@@ -8310,6 +8331,7 @@ impl<S: StorageIO> Table<S> {
         point: Option<usize>,
         mut collect: Option<&mut WrittenRows>,
         among: Option<&(dyn Fn(&RowPointer) -> bool + Send + Sync)>,
+        like: Option<&crate::core::row::identifying_key::RowAsWritten>,
     ) -> Result<Option<u64>> {
         let d = self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Delete)?;
@@ -8439,10 +8461,24 @@ impl<S: StorageIO> Table<S> {
         let MatchedPointers { chunks, mut held } = matches;
         let versioned = deleted_by != NO_TX && deleted_by != FROZEN_TX;
         let mut holding = 0u64;
+        let (mut like_fetch, mut like_row) = (None::<RowFetch>, Row::default());
 
         for pwo in chunks.into_iter().flatten() {
             if pwo.pointer.deleted || among.is_some_and(|among| !among(&pwo.pointer)) {
                 continue;
+            }
+            if let Some(like) = like {
+                if deleted_count > 0 {
+                    break;
+                }
+                let fetch = like_fetch.get_or_insert_with(|| Self::build_full_row_fetch(&self.schema.fields));
+                if let Err(e) = pwo.pointer.fetch_row_reuse_async(&*d.io_rows, fetch, &mut like_row).await {
+                    d.io_pointers.abort_txn(txn).await;
+                    return Err(e.into());
+                }
+                if !like.is(&like_row) {
+                    continue;
+                }
             }
 
             // No re-read: the scan ran under this same lock, so no other

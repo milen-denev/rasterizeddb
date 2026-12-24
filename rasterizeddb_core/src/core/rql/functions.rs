@@ -921,7 +921,7 @@ pub async fn store(database: &Arc<Database>, routine: &Routine, replace: bool, t
 /// the next row of any session is written with them.
 pub async fn committed(database: &Arc<Database>) {
     database.functions.wrote(None);
-    refresh(database).await;
+    refresh(database, None).await;
 }
 
 /// Deletes `routine`'s row.
@@ -970,7 +970,7 @@ pub async fn may_call_a_routine(database: &Arc<Database>, sql: &str) -> bool {
     if !database.has_table(FUNCTION_TABLE) {
         return false;
     }
-    refresh(database).await;
+    refresh(database, None).await;
     database
         .functions
         .names
@@ -981,7 +981,11 @@ pub async fn may_call_a_routine(database: &Arc<Database>, sql: &str) -> bool {
 /// Reads the functions of `database` again when they are due: their names,
 /// and what the calls stored in its tables are resolved with
 /// (`stored_calls`).
-async fn refresh(database: &Arc<Database>) {
+///
+/// `within`: the transaction that applies an entry of a Raft group's log and
+/// asks. They are read as it sees them: it may have made the catalogue, and
+/// the lock on that is its own. The leader has committed what it wrote.
+async fn refresh(database: &Arc<Database>, within: Option<TxId>) {
     let registry = &database.functions;
     registry.settle(database, None);
     let loaded_at = registry.loaded_at.load(Ordering::Acquire);
@@ -994,7 +998,8 @@ async fn refresh(database: &Arc<Database>) {
         return;
     }
     let generation = registry.generation.load(Ordering::Acquire);
-    let Ok(all) = load(database, None, None).await else { return };
+    let read = crate::core::rql::statement_snapshot::apart(load(database, None, within));
+    let Ok(all) = Box::pin(read).await else { return };
     for routine in &all {
         // A call stored as it was rewritten (a view's text) runs
         // after a restart while its function is still this one.
@@ -1051,8 +1056,15 @@ pub(crate) fn ready<'a>(
             return None;
         }
     }
+    #[cfg(feature = "sharding_raft")]
+    let within = Some(tx).filter(|tx| crate::core::shard::raft_apply::is_applying(database.id, *tx));
+    #[cfg(not(feature = "sharding_raft"))]
+    let within = None;
     Some(Box::pin(async move {
-        refresh(database).await;
+        // (What an entry wrote is its own until it commits.)
+        if within.is_none() || !writing {
+            refresh(database, within).await;
+        }
         if !writing {
             return;
         }
@@ -1784,7 +1796,7 @@ pub async fn set_calls(database: &Arc<Database>, sql: &str, tx: Option<TxId>) ->
     if !has_functions(database) {
         return Ok(None);
     }
-    refresh(database).await;
+    refresh(database, None).await;
     if !may_call_for_rows(database, sql) && !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"ordinality") {
         return Ok(None);
     }
