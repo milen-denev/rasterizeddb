@@ -3294,14 +3294,23 @@ fn insert_shape(stmt: &str, target: &lock_set::RelationRef) -> Option<InsertShap
     Some(InsertShape { columns, list_at, source: InsertSource::Query(spans.get(at)?.start..tail), tail })
 }
 
-fn no_partition(parent: &Parent, values: &[Option<String>]) -> Failure {
-    let shown = |value: &Option<String>| value.as_ref().map_or("null".to_string(), |v| format!("'{v}'"));
+fn no_partition(loaded: &Loaded, values: &[Option<String>]) -> Failure {
+    let parent = &loaded.parent;
+    // A number is told as it prints, not as the client wrote it: `'nan'`.
+    let printed = |kind: Kind, v: &str| match kind {
+        Kind::Double => crate::core::value_codec::parse_float8(v).map(crate::core::value_codec::pg_float8_text),
+        Kind::Int => v.trim().parse::<i128>().ok().map(|n| n.to_string()),
+        _ => None,
+    };
+    let shown = |(value, kind): (&Option<String>, &Kind)| {
+        value.as_ref().map_or("null".to_string(), |v| format!("'{}'", printed(*kind, v).as_deref().unwrap_or(v)))
+    };
     let detail = match (parent.keys.as_slice(), values) {
-        ([key], [value]) => format!("partition key \"{key}\" is {}", shown(value)),
+        ([key], [value]) => format!("partition key \"{key}\" is {}", shown((value, &loaded.kinds[0]))),
         _ => format!(
             "partition key ({}) is ({})",
             parent.keys.iter().map(|k| format!("\"{k}\"")).collect::<Vec<_>>().join(", "),
-            values.iter().map(shown).collect::<Vec<_>>().join(", ")
+            values.iter().zip(&loaded.kinds).map(shown).collect::<Vec<_>>().join(", ")
         ),
     };
     refuse("23514", format!("no partition of relation \"{}\" found for row ({detail})", parent.name))
@@ -3356,7 +3365,7 @@ impl Routes {
 
     /// The refusal of a row whose key no partition takes.
     pub(super) fn no_partition(&self, key: &[Option<String>]) -> Failure {
-        no_partition(&self.loaded.parent, key)
+        no_partition(&self.loaded, key)
     }
 
     /// Whether a row with no partition gets one made.
@@ -3811,7 +3820,7 @@ async fn route_insert(
             .collect();
         for (i, mut row) in rows.drain(..).enumerate() {
             let Some(partition) = parent.route(&keys[i]) else {
-                return Ok(Err(no_partition(parent, &texts[i])));
+                return Ok(Err(no_partition(loaded, &texts[i])));
             };
             let at = match groups.iter().position(|g| g.name == partition.name) {
                 Some(at) => at,
