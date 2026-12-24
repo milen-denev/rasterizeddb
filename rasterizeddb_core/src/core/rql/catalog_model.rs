@@ -2358,9 +2358,6 @@ fn memberships(acl: &[crate::core::rql::privileges::AclRow], roles: &[RoleRow]) 
         .collect()
 }
 
-/// The roles `rdb_roles` holds, with the bootstrap superuser's oid given to
-/// the first superuser; one `postgres` superuser when there is no catalogue
-/// (a server without authentication).
 /// The role that has [`BOOTSTRAP_ROLE`] in each database, by its last read.
 static FIRST_ROLES: std::sync::LazyLock<std::sync::Mutex<HashMap<u64, String>>> = std::sync::LazyLock::new(Default::default);
 
@@ -2373,6 +2370,9 @@ pub(crate) fn role_oid_read(database: &Database, name: &str) -> Option<i64> {
     Some(if first == name { BOOTSTRAP_ROLE } else { oid_of(name) })
 }
 
+/// The roles `rdb_roles` holds, with the bootstrap superuser's oid given to
+/// the first superuser; one `postgres` superuser when there is no catalogue
+/// (a server without authentication).
 async fn roles(database: &Arc<Database>, acl: &[crate::core::rql::privileges::AclRow]) -> Vec<RoleRow> {
     use crate::core::rql::{executor, lexer_s1::recognize_query_purpose};
     let mut out: Vec<RoleRow> = Vec::new();
@@ -2420,12 +2420,7 @@ async fn roles(database: &Arc<Database>, acl: &[crate::core::rql::privileges::Ac
         }
     }
     match out.iter_mut().find(|r| r.superuser) {
-        Some(first) => {
-            first.oid = BOOTSTRAP_ROLE;
-            if let Ok(mut known) = FIRST_ROLES.lock() {
-                known.insert(database.id, first.name.clone());
-            }
-        }
+        Some(first) => first.oid = BOOTSTRAP_ROLE,
         None => out.insert(
             0,
             RoleRow {
@@ -2441,6 +2436,11 @@ async fn roles(database: &Arc<Database>, acl: &[crate::core::rql::privileges::Ac
                 bypass_rls: true,
             },
         ),
+    }
+    if let (Some(first), Ok(mut known)) = (out.iter().find(|r| r.oid == BOOTSTRAP_ROLE), FIRST_ROLES.lock())
+        && known.get(&database.id) != Some(&first.name)
+    {
+        known.insert(database.id, first.name.clone());
     }
     // The attributes kept beside the role catalogue (`auth::RoleAttrs`).
     for a in acl.iter().filter(|a| a.relation == crate::auth::ROLE_ATTR_RELATION) {
