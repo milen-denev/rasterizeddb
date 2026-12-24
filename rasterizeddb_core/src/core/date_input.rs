@@ -328,6 +328,16 @@ fn whole_date(words: &[&str]) -> bool {
 /// before it to be a number.
 fn take_apart(text: &str, alone: bool) -> Option<Parts<'_>> {
     let mut parts = Parts { date: Vec::new(), day: None, clock: None, half: None, fixed: None, named: None };
+    // `2024-07-01 1000 Europe/Sofia`: PostgreSQL takes a date before a time
+    // of day's digits only when it is written first, with its marks, and the
+    // text ends in a zone's full name.
+    let to_a_zone = text
+        .rsplit(|c: char| c.is_ascii_whitespace())
+        .next()
+        .is_some_and(|w| w.starts_with(|c: char| c.is_ascii_alphabetic()) && w.contains('/'));
+    let day_before = |date: &[&str]| {
+        matches!(date, [day] if to_a_zone && text.starts_with(*day) && day.contains(['-', '/']) && whole_date(date))
+    };
     for word in text.split(|c: char| c.is_ascii_whitespace() || c == ',').filter(|w| !w.is_empty()) {
         // `2024-01-01t10:00`: the date, and the rest is a word of its own.
         let mut rest = word;
@@ -347,7 +357,7 @@ fn take_apart(text: &str, alone: bool) -> Option<Parts<'_>> {
             let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
             // `'20240101 101500'` is no `time`: there the digits stand alone.
             let dated = |parts: &Parts<'_>| {
-                if alone { parts.day.is_none() && parts.date.is_empty() } else { parts.day.is_some() || whole_date(&parts.date) }
+                if alone { parts.day.is_none() && (parts.date.is_empty() || day_before(&parts.date)) } else { parts.day.is_some() || whole_date(&parts.date) }
             };
             if rest.contains(':') && !matches!(rest.as_bytes().get(digits), Some(b'+' | b'-')) {
                 // A time of day, with what is written against it (`3:04pm`,
