@@ -508,3 +508,32 @@ async fn columns_that_differ_only_by_case() {
     check("columns_that_differ_only_by_case", COLUMNS_THAT_DIFFER_ONLY_BY_CASE_SETUP, COLUMNS_THAT_DIFFER_ONLY_BY_CASE, COLUMNS_THAT_DIFFER_ONLY_BY_CASE_REFUSED).await;
 }
 
+/// Calls that return rows: several beside one of a user's function, and beside the groups' values.
+const CALLS_THAT_RETURN_ROWS_BESIDE_GROUPS_AND_EACH_OTHER_SETUP: &[&str] = &[
+    "CREATE TABLE sr (id int, g int, a int)",
+    "INSERT INTO sr VALUES (1, 1, 2), (2, 1, 3), (3, 2, 1), (4, 2, 4)",
+    "CREATE FUNCTION sf(n int) RETURNS SETOF int LANGUAGE sql AS 'SELECT x * 10 FROM generate_series(1, n) x'",
+];
+const CALLS_THAT_RETURN_ROWS_BESIDE_GROUPS_AND_EACH_OTHER: &[Answer] = &[
+    ("SELECT sf(2), generate_series(1, 3), sf(1)", "10|1|10 / 20|2|NULL / NULL|3|NULL"),
+    ("SELECT generate_series(1, 2) AS a, sf(3) + 1 AS b, sf(1) AS c, unnest(ARRAY['x', 'y']) AS d", "1|11|10|x / 2|21|NULL|y / NULL|31|NULL|NULL"),
+    ("SELECT sf(2) AS a, sf(1) AS b", "10|10 / 20|NULL"),
+    ("SELECT g % 2 + generate_series(1, 2) * count(*) AS n FROM sr GROUP BY g % 2 ORDER BY max(a), 1", "3 / 5 / 2 / 4"),
+    ("SELECT g + generate_series(1, 2) AS n FROM sr GROUP BY g ORDER BY 1, g", "2 / 3 / 3 / 4"),
+    ("SELECT g, sum(a) + sf(2) AS n FROM sr GROUP BY g ORDER BY g, n", "1|15 / 1|25 / 2|15 / 2|25"),
+    ("SELECT generate_series(1, g) AS x, generate_series(1, max(a)) AS y, g FROM sr GROUP BY g ORDER BY g, y", "1|1|1 / NULL|2|1 / NULL|3|1 / 1|1|2 / 2|2|2 / NULL|3|2 / NULL|4|2"),
+    ("SELECT g, generate_series(1, 2) AS n FROM sr GROUP BY g ORDER BY sum(a) DESC, n, g", "1|1 / 2|1 / 1|2 / 2|2"),
+    ("SELECT count(*) + generate_series(1, 2) AS n FROM sr", "5 / 6"),
+    ("SELECT rank() OVER (ORDER BY id) * generate_series(1, 2) AS n FROM sr WHERE id < 3 ORDER BY id, n", "1 / 2 / 2 / 4"),
+    ("SELECT g::text || generate_series(1, 2) AS n FROM sr GROUP BY g ORDER BY 1", "11 / 12 / 21 / 22"),
+];
+const CALLS_THAT_RETURN_ROWS_BESIDE_GROUPS_AND_EACH_OTHER_REFUSED: &[Refusal] = &[
+    ("SELECT a + generate_series(1, 2) FROM sr GROUP BY g", "42803", "must appear in the GROUP BY clause"),
+    ("SELECT CASE WHEN g = 1 THEN generate_series(1, 2) END FROM sr GROUP BY g", "0A000", "set-returning functions are not allowed in CASE"),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_that_return_rows_beside_groups_and_each_other() {
+    check("calls_that_return_rows_beside_groups_and_each_other", CALLS_THAT_RETURN_ROWS_BESIDE_GROUPS_AND_EACH_OTHER_SETUP, CALLS_THAT_RETURN_ROWS_BESIDE_GROUPS_AND_EACH_OTHER, CALLS_THAT_RETURN_ROWS_BESIDE_GROUPS_AND_EACH_OTHER_REFUSED).await;
+}
+

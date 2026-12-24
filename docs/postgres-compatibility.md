@@ -2131,10 +2131,10 @@ source) all run now and are no longer gaps. What is still missing:
   not call `random()`, `nextval()` or the like (0A000); such a call is
   refused in a view, in a `CREATE TABLE … AS` and in a query that reads a
   table of the query around it.
-  Refused (0A000) in one select list: more than two calls where one is of a
-  `CREATE FUNCTION` function, or two where an argument reads a column; and
+  Refused (0A000) in one select list: several calls where one is of a
+  `CREATE FUNCTION` function and an argument reads a column; and
   in a query with a `GROUP BY` or an aggregate, a set beside `*`, `DISTINCT
-  ON` or `FOR UPDATE`, or an expression over both a column and the set.
+  ON` or `FOR UPDATE`.
   Missing: `range_agg`, the XML functions,
   `NESTED PATH` and `PASSING` in `JSON_TABLE`, `WITH UNIQUE KEYS` in
   `JSON_OBJECT`, `JSON_ARRAY(SELECT …)` and the weights argument of
