@@ -3780,9 +3780,7 @@ where
                 // it every portal's suspended result, as in PostgreSQL. Inside
                 // one, a suspended portal lives until the block ends.
                 if state.transaction.is_none() {
-                    for info in state.portals.values_mut() {
-                        info.suspended = None;
-                    }
+                    state.end_portals();
                 }
                 answer_ready(state, stream).await?;
             }
@@ -3907,6 +3905,13 @@ struct SessionState {
     text_shapes: HashMap<StdArc<str>, TextShape>,
     // portal name -> info
     portals: HashMap<String, PortalInfo>,
+    /// How many of `statements` were replaced or closed and are kept for the
+    /// portals bound to them ([`SessionState::replaced`]), and the number the
+    /// last was named by.
+    replaced: (usize, u64),
+    /// A `COPY` was prepared: an `Execute` may be one that reads what the
+    /// client sends next.
+    copy_prepared: bool,
     /// The memory the large message being handled was given
     /// (`core::large_memory`), and more its statement asked for.
     room: Option<StdArc<crate::core::large_memory::Room>>,
@@ -4280,6 +4285,56 @@ impl SessionState {
         Some(self.shape_change.resolved_for(info))
     }
 
+    /// The statement `name` was replaced by another or closed. A portal bound
+    /// to it goes on with it, as in PostgreSQL: it is kept under a name no
+    /// client can give (it holds a NUL) while one is. A portal that ran to
+    /// its end, or whose transaction has ended, goes with the statement.
+    fn replaced(&mut self, name: &str, old: StatementInfo) {
+        self.portals
+            .retain(|_, p| p.stmt_name != name || !(p.over || (p.ran && p.suspended.is_none())));
+        if !self.portals.values().any(|p| p.stmt_name == name) {
+            return;
+        }
+        self.replaced.0 += 1;
+        self.replaced.1 += 1;
+        let kept = format!("\0{}", self.replaced.1);
+        for portal in self.portals.values_mut().filter(|p| p.stmt_name == name) {
+            portal.stmt_name = kept.clone();
+        }
+        self.statements.insert(kept, old);
+    }
+
+    /// Drops each replaced statement no portal is bound to any more.
+    fn let_go_of_replaced(&mut self) {
+        if self.replaced.0 == 0 {
+            return;
+        }
+        let portals = &self.portals;
+        self.statements
+            .retain(|name, _| !name.starts_with('\0') || portals.values().any(|p| p.stmt_name == *name));
+        self.replaced.0 = self.statements.keys().filter(|name| name.starts_with('\0')).count();
+    }
+
+    /// The transaction the portals were bound in has ended: no suspended
+    /// result goes on, and one bound to a replaced statement is gone.
+    fn end_portals(&mut self) {
+        for info in self.portals.values_mut() {
+            info.suspended = None;
+            info.over = true;
+        }
+        if self.replaced.0 > 0 {
+            self.portals.retain(|_, p| !p.stmt_name.starts_with('\0'));
+            self.let_go_of_replaced();
+        }
+    }
+
+    /// `CLOSE ALL`: every portal goes, a cursor's and the protocol's.
+    fn close_portals(&mut self) {
+        self.cursors.clear();
+        self.portals.clear();
+        self.let_go_of_replaced();
+    }
+
     /// Records that `stmt_name` was answered 0A000 for a stale shape, so
     /// `auto` answers its next stale use without a new Parse with a
     /// `RowDescription`.
@@ -4643,6 +4698,8 @@ impl SessionState {
             statements: HashMap::new(),
             text_shapes: HashMap::new(),
             portals: HashMap::new(),
+            replaced: (0, 0),
+            copy_prepared: false,
             room: None,
             text_room: 0,
             transaction: None,
@@ -5167,6 +5224,11 @@ struct PortalInfo {
     /// It ran to its end and its large values were let go of: it runs once,
     /// as a portal does in PostgreSQL.
     spent: bool,
+    /// An `Execute` ran it.
+    ran: bool,
+    /// Its transaction has ended, and in PostgreSQL the portal with it. Kept
+    /// here while the statement it was bound to is ([`SessionState::replaced`]).
+    over: bool,
 }
 
 /// What is left of a portal's result after an `Execute` with a nonzero
@@ -5376,7 +5438,12 @@ where
         Some(old) if *old.sql == *query && old.param_oids == param_oids => {
             (old.describe_cache, old.prepared, old.text_slots)
         }
-        _ => (Vec::new(), PreparedSelect::Unknown, None),
+        old => {
+            if let Some(old) = old {
+                state.replaced(&stmt_name, old);
+            }
+            (Vec::new(), PreparedSelect::Unknown, None)
+        }
     };
     let named = !stmt_name.is_empty();
     // Shared with every other session that prepared the same text.
@@ -5634,8 +5701,11 @@ where
             suspended: None,
             room: state.room.take(),
             spent: false,
+            ran: false,
+            over: false,
         },
     );
+    state.let_go_of_replaced();
     // BindComplete
     send_message(stream, b'2', &[]).await
 }
@@ -7005,7 +7075,7 @@ where
     // be the unnamed statement with no parameters, so an Execute naming a
     // portal that had been closed ran a different statement and reported its
     // result under this one's name.
-    let Some(info) = state.portals.get(&portal) else {
+    let Some(info) = state.portals.get_mut(&portal) else {
         return fail_statement(
             state,
             stream,
@@ -7017,6 +7087,7 @@ where
     if info.spent {
         return fail_statement(state, stream, "55000", &format!("portal \"{portal}\" cannot be run")).await;
     }
+    info.ran = true;
     // The values and the text are shared handles, not copies: the shape check
     // below needs `state` mutably, so neither can stay borrowed from it, and
     // copying every bound value per Execute was what that used to cost.
@@ -7468,12 +7539,16 @@ where
     let (name, _) = read_cstring_owned(payload, 1)?;
     match kind {
         b'S' => {
-            state.statements.remove(&name);
+            if let Some(old) = state.statements.remove(&name) {
+                state.replaced(&name, old);
+            }
         }
         b'P' => {
             // A cursor is a portal of its name.
             if state.portals.remove(&name).is_none() {
                 state.cursors.close(&name);
+            } else {
+                state.let_go_of_replaced();
             }
         }
         _ => {}
@@ -20182,12 +20257,21 @@ where
             state.prepared_changes += 1;
             // Those of the protocol too, but for the unnamed one, as in
             // PostgreSQL: a pool ends a client's statements with this.
-            state.statements.retain(|name, _| name.is_empty());
+            let named: Vec<String> =
+                state.statements.keys().filter(|name| !name.is_empty() && !name.starts_with('\0')).cloned().collect();
+            for name in named {
+                if let Some(old) = state.statements.remove(&name) {
+                    state.replaced(&name, old);
+                }
+            }
             send_command_complete(stream, "DEALLOCATE ALL").await
         }
         SqlPrepare::Deallocate { name: Some(name) } => {
-            if state.sql_prepared.remove(&name).is_none() && state.statements.remove(&name).is_none() {
-                return fail_statement(state, stream, "26000", &format!("prepared statement \"{name}\" does not exist")).await;
+            if state.sql_prepared.remove(&name).is_none() {
+                let Some(old) = state.statements.remove(&name) else {
+                    return fail_statement(state, stream, "26000", &format!("prepared statement \"{name}\" does not exist")).await;
+                };
+                state.replaced(&name, old);
             }
             state.prepared_changes += 1;
             send_command_complete(stream, "DEALLOCATE").await
@@ -20663,6 +20747,7 @@ where
             }
             state.statements.clear();
             state.portals.clear();
+            state.replaced.0 = 0;
             state.sql_prepared.clear();
             state.prepared_changes += 1;
             state.cursors.clear();

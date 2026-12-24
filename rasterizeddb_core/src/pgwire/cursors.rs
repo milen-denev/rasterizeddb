@@ -1059,7 +1059,7 @@ where
             fetch(state, stream, name, way, moving, result_formats, omit_description).await
         }
         Statement::Close(None) => {
-            state.cursors.clear();
+            state.close_portals();
             send_command_complete(stream, "CLOSE CURSOR ALL").await
         }
         Statement::Close(Some(name)) => {
