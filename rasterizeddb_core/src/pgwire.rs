@@ -230,6 +230,8 @@ mod wire_type_tests;
 #[cfg(test)]
 mod expression_shape_tests;
 #[cfg(test)]
+mod query_shape_tests;
+#[cfg(test)]
 mod statement_forms_tests;
 #[cfg(test)]
 mod right_answers_tests;
@@ -8125,6 +8127,9 @@ async fn describe_query_text(
     if let Some(text) = crate::core::rql::set_branches::values_as_selects(&catalog) {
         catalog = text;
     }
+    if let Some(text) = crate::core::rql::from_less_values::rewrite_in(database, &catalog) {
+        catalog = text;
+    }
     // `doc #>> ARRAY[…]`, as `rewrite_statement_text` reads it: with a
     // placeholder's stand-in in it (`describe_for_wire`), a constant path.
     if let std::borrow::Cow::Owned(text) = crate::core::sql_scan::json_path_arrays(&catalog) {
@@ -13279,6 +13284,11 @@ pub(crate) fn rewrite_statement_text<'a>(
     // `INSERT INTO t (SELECT …)` and `CREATE TABLE t AS (SELECT …)`: the
     // query in parentheses, the same way (`sql_scan::source_query_parentheses`).
     if let Cow::Owned(text) = crate::core::sql_scan::source_query_parentheses(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `(SELECT cu.id)`: a subquery with no FROM, as its value
+    // (`rql::from_less_values`).
+    if let Some(text) = crate::core::rql::from_less_values::rewrite_in(database, &stmt) {
         stmt = Cow::Owned(text);
     }
     // `SELECT 'a', 'b' FROM t WHERE … HAVING count(*) = 0`: the HAVING over

@@ -650,6 +650,10 @@ columns are not all known, or two relations of one level with the column) the
 name is left as written and the statement fails as before, never with
 another relation's column.
 
+A subquery with no `FROM` that reads the row around it, `(SELECT cu.id)`, `x IN
+(SELECT id)` or `(SELECT cu.v WHERE cu.id > 1)`, is read as the value it
+selects, in every place a statement takes a value.
+
 `(a, b) [NOT] IN (SELECT x, y …)` with an uncorrelated subquery runs the
 subquery once and compares the row with each of its rows three-valued: a NULL
 on either side makes that comparison unknown, so `NOT IN` keeps only the rows
