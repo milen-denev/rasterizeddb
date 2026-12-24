@@ -106,7 +106,13 @@ mod tests {
             assert_eq!(chunk.as_slice()[(read as usize * 257) % (1 << 16)], 7);
             read += 1;
             if read == ROWS / 2 {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                // Refused once the compaction is queued for the gate.
+                let queued = async {
+                    while gate.try_read().is_ok() {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(30), queued).await.expect("the compaction asks for the gate");
                 assert_eq!(io.get_len().await, 1 << 20, "the file was cut inside a turn");
             }
             if turns.next().await && epoch.load(Ordering::Acquire) != 0 {
