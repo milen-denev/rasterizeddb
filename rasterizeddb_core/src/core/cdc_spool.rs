@@ -222,7 +222,7 @@ impl Spool {
         upto: u64,
         limit: usize,
         cursor: &mut Option<Cursor>,
-        keep: impl Fn(u64) -> bool,
+        keep: impl Fn(u64) -> io::Result<bool>,
     ) -> io::Result<(Vec<Transaction>, bool)> {
         let segments = self.segments();
         let mut out = Vec::new();
@@ -262,7 +262,7 @@ impl Spool {
                 let Some(record) = decode_body(&body) else {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, format!("a change stream record at {} could not be read", seg.path.display())));
                 };
-                if !keep(record.root) {
+                if !keep(record.root)? {
                     continue;
                 }
                 out.push(record.transaction);
@@ -603,7 +603,7 @@ mod tests {
         }
         let mut cursor = None;
         // Odd roots did not commit.
-        let keep = |root: u64| (root / 10) % 2 == 0;
+        let keep = |root: u64| Ok((root / 10) % 2 == 0);
         let (got, end) = spool.read(101, 109, 2, &mut cursor, keep).unwrap();
         assert!(!end);
         assert_eq!(got.iter().map(|t| t.lsn).collect::<Vec<_>>(), [102, 104]);
@@ -621,12 +621,12 @@ mod tests {
         assert_eq!(spool.max_lsn(), Some(109));
         put(&spool, 200, 2000);
         assert_eq!(spool.segments().len(), 2);
-        let (got, _) = spool.read(0, u64::MAX, 100, &mut None, |_| true).unwrap();
+        let (got, _) = spool.read(0, u64::MAX, 100, &mut None, |_| Ok(true)).unwrap();
         assert_eq!(got.len(), 11);
         // Pruning keeps the segment being written.
         spool.prune_below(u64::MAX);
         assert_eq!(spool.segments().len(), 1);
-        let (got, _) = spool.read(0, u64::MAX, 100, &mut None, |_| true).unwrap();
+        let (got, _) = spool.read(0, u64::MAX, 100, &mut None, |_| Ok(true)).unwrap();
         assert_eq!(got.iter().map(|t| t.lsn).collect::<Vec<_>>(), [200]);
     }
 
@@ -644,7 +644,7 @@ mod tests {
         f.set_len(len - 3).unwrap();
         let spool = Spool::open(&at).unwrap();
         assert_eq!(spool.max_lsn(), Some(5));
-        let (got, end) = spool.read(0, u64::MAX, 10, &mut None, |_| true).unwrap();
+        let (got, end) = spool.read(0, u64::MAX, 10, &mut None, |_| Ok(true)).unwrap();
         assert!(end);
         assert_eq!(got.len(), 1);
     }

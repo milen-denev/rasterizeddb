@@ -14804,7 +14804,7 @@ async fn execute_ledger_statement(sql: &str, database: &Arc<Database>, depth: us
         role: &role,
         superuser,
         tx,
-        aborted: Some(&|t| database.transactions.outcome(t) == crate::core::mvcc::TxOutcome::Aborted),
+        aborted: Some(&|t| database.chained_tx_aborted(t)),
     };
     let reply = crate::core::ledger_hooks::statement(&database.ledger_store(), request)?;
     for insert in &reply.inserts {
@@ -22820,7 +22820,8 @@ async fn seed_before_rows_go(
 pub(crate) fn settle_restarts(database: &Database) {
     crate::core::rql::sequence::settle_restarts(database.id, |tx| {
         (!database.transactions.unfinished(tx))
-            .then(|| database.transactions.outcome(tx) == crate::core::mvcc::TxOutcome::Committed)
+            // Unknown is not committed: the counter goes back up, a gap at most.
+            .then(|| database.transactions.recorded_outcome(tx).is_ok_and(|o| o == crate::core::mvcc::TxOutcome::Committed))
     });
 }
 

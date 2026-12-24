@@ -402,9 +402,16 @@ impl<S: StorageIO> Table<S> {
             if manager.unfinished(restart.tx) {
                 continue;
             }
-            if manager.outcome(restart.tx) == TxOutcome::Committed {
-                entry.reserved = restart.reserved;
-                entry.run = restart.run;
+            // As recorded: the file may tell of a restart long after its
+            // transaction ended, and a forgotten outcome reads as committed.
+            match manager.recorded_outcome(restart.tx) {
+                Ok(TxOutcome::Committed) => {
+                    entry.reserved = restart.reserved;
+                    entry.run = restart.run;
+                }
+                Ok(_) => {}
+                // Either way covered: at worst a gap.
+                Err(_) => entry.reserved = entry.reserved.max(restart.reserved),
             }
             entry.restart = None;
             d.ids.serials.settled.store(true, AtomicOrdering::Release);

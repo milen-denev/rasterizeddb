@@ -456,6 +456,45 @@ pub fn own_settled(index: Index) {
     UNSETTLED.lock().unwrap().remove(&index);
 }
 
+/// Of the entries in [`UNSETTLED`] and `certified::PENDING`, those whose local
+/// commit failed. They stay in there: this node's data does not have them, and
+/// only a restart writes them, from the log.
+static FAILED: std::sync::Mutex<std::collections::BTreeSet<Index>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// This node's own entry between the group's acceptance and the local commit.
+/// Dropped before [`OwnCommit::landed`], the commit failed.
+pub struct OwnCommit(Index);
+
+impl OwnCommit {
+    pub fn of(index: Index) -> Self {
+        OwnCommit(index)
+    }
+
+    /// Its transaction committed here.
+    pub fn landed(self) {
+        own_settled(self.0);
+        super::certified::own_settled(self.0);
+        FAILED.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for OwnCommit {
+    fn drop(&mut self) {
+        log::error!(
+            "raft: the group has entry {}, a write of this node, and its commit here failed; \
+             this node lacks the write until it is restarted",
+            self.0
+        );
+        FAILED.lock().unwrap_or_else(|e| e.into_inner()).insert(self.0);
+    }
+}
+
+/// The first own entry at or below `index` whose commit failed here.
+fn own_failed(index: Index) -> Option<Index> {
+    FAILED.lock().unwrap_or_else(|e| e.into_inner()).range(..=index).next().copied()
+}
+
 /// Whether every own entry at or below `index` has committed here (leader
 /// mode and certified mode both).
 pub fn settled_through(index: Index) -> bool {
@@ -799,8 +838,16 @@ impl ShardMachine {
         // when its transaction committed there; this node's own from before
         // the install are not decided by those outcomes at all.
         let horizon = self.installed.as_ref().and_then(|i| i.horizons.get(&c.database).copied());
-        let committed = || db.transactions.outcome(c.origin_tx) == crate::core::mvcc::TxOutcome::Committed;
-        if c.origin_node == self.node && horizon.is_none_or(|h| c.origin_tx >= h) && committed() {
+        // As recorded on disk: the entry may come long after vacuum let the
+        // outcome be forgotten (no quorum, a long backlog, the source still at
+        // ids below the horizon), and a forgotten one reads as committed. The
+        // entry was then skipped, and its rows were missing here for good. An
+        // outcome that cannot be read halts the replica: either guess diverges.
+        let committed = || match db.transactions.recorded_outcome(c.origin_tx) {
+            Ok(outcome) => Ok(outcome == crate::core::mvcc::TxOutcome::Committed),
+            Err(e) => Err(format!("entry {index} of {}: how transaction {} ended could not be read: {e}", c.database, c.origin_tx)),
+        };
+        if c.origin_node == self.node && horizon.is_none_or(|h| c.origin_tx >= h) && committed()? {
             log::debug!("raft apply: entry {index} is this node's own transaction {}, committed here already", c.origin_tx);
             return Ok(());
         }
@@ -808,7 +855,7 @@ impl ShardMachine {
             && i.source == c.origin_node
             && i.source != self.node
             && horizon.is_some_and(|h| c.origin_tx < h)
-            && committed()
+            && committed()?
         {
             log::debug!("raft apply: entry {index} is node {}'s transaction {}, in the snapshot installed here", i.source, c.origin_tx);
             return Ok(());
@@ -826,17 +873,30 @@ impl ShardMachine {
         if c.ops.iter().any(|op| matches!(op, Op::Ddl { sql } if !crate::core::introspect::is_shard_statement(sql))) {
             db.prepared_yield_tables();
         }
-        if let Some(keys) = &foreign_keys {
-            // This node's own passed entries before this one commit first:
-            // this entry may build on their rows.
-            let mut waited = 0u32;
-            while super::certified::pending_own(index) {
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                waited += 1;
-                if waited % 5000 == 0 {
-                    log::warn!("certified replication: entry {index} still waits for this node's earlier commits");
-                }
+        // This node's own entries before this one commit first: this entry may
+        // build on their rows. And it writes its index into the applied table:
+        // that durable and an own commit before it not, a restart would take
+        // the own entry for applied. In leader mode only one that lost the
+        // lead inside a commit has any.
+        let mut waited = 0u32;
+        while !settled_through(index.saturating_sub(1)) {
+            // One that failed never settles. Waited for, the apply kept the
+            // machine locked for good, and a snapshot sent to this member
+            // blocked its group on that. Halted, it says so.
+            if let Some(own) = own_failed(index.saturating_sub(1)) {
+                return Err(format!(
+                    "entry {index} of {}: this node's own entry {own} before it was accepted by the group and its commit \
+                     failed here; restart this node, which then applies both",
+                    c.database
+                ));
             }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            waited += 1;
+            if waited % 5000 == 0 {
+                log::warn!("raft apply: entry {index} still waits for this node's earlier commits");
+            }
+        }
+        if let Some(keys) = &foreign_keys {
             // Local transactions it overlaps can never commit; their rows
             // would block it.
             let tables: Vec<&str> = c

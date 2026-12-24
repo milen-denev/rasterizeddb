@@ -1,7 +1,8 @@
 //! What an entry of another leader does to the transactions prepared here
-//! while this node led. No group runs: the machine is handed the entries, as
-//! a follower's is. Over three real members:
-//! `tools/certified/cluster_test.py --only leader-prepared`.
+//! while this node led, and which entries are taken for applied already. No
+//! group runs: the machine is handed the entries, as a follower's is. Over
+//! three real members: `tools/certified/cluster_test.py --only
+//! leader-prepared`.
 
 use super::*;
 use crate::core::mvcc::TxOutcome;
@@ -18,7 +19,11 @@ fn row(db: &Arc<Database>, id: i32, n: i32) -> Image {
 
 /// Node 2's transaction `origin_tx`, as this node's log has it.
 fn entry(origin_tx: u64, op: Op) -> Vec<u8> {
-    capture::encode(&Command { origin_node: 2, origin_tx, database: DATABASE.to_string(), ops: vec![op], cert: None, clock: 0 })
+    entry_of(2, origin_tx, op)
+}
+
+fn entry_of(origin_node: u64, origin_tx: u64, op: Op) -> Vec<u8> {
+    capture::encode(&Command { origin_node, origin_tx, database: DATABASE.to_string(), ops: vec![op], cert: None, clock: 0 })
 }
 
 async fn value(db: &Arc<Database>, id: i32) -> Option<i32> {
@@ -69,4 +74,124 @@ async fn a_transaction_prepared_here_gives_way_to_another_leaders_entry() {
     for (id, n) in [(1, 20), (2, 20), (3, 20), (4, 10)] {
         assert_eq!(value(&db, id).await, Some(n), "row {id}");
     }
+}
+
+/// An entry whose transaction did not commit here is applied however long it
+/// took to come: vacuum has let the outcome be forgotten, and a forgotten one
+/// reads as committed. One whose transaction did commit is not applied twice.
+/// Both for this node's own (a crash inside its commit, then no quorum) and
+/// for those of the member a snapshot came from, which still uses ids below
+/// the snapshot's horizon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_entry_is_not_taken_for_applied_because_its_outcome_is_forgotten() {
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    for origin in [1, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+        let guard = catalog.connect(DATABASE).unwrap();
+        let db = guard.database().clone();
+        exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)", None).await.unwrap();
+        // The rows of the first are not here; the second's are.
+        let lost = db.transactions.begin();
+        db.transactions.abort(lost);
+        let here = db.transactions.begin();
+        exec(&db, "INSERT INTO t (id, n) VALUES (2, 2)", Some(here)).await.unwrap();
+        db.commit_written_transaction(here).unwrap();
+        let mut machine = ShardMachine::new(catalog.clone(), 1, 0).unwrap();
+        if origin == 2 {
+            machine.installed = Some(super::super::raft_snapshot::Installed {
+                source: 2,
+                index: 0,
+                horizons: [(DATABASE.to_string(), here + 1)].into(),
+            });
+        }
+        db.transactions.forget_all_so_far();
+        assert_eq!(db.transactions.outcome(lost), TxOutcome::Committed, "not forgotten, so nothing is shown");
+
+        let insert = |id| Op::Insert { table: "t".to_string(), row: row(&db, id, id) };
+        machine.apply(1, &entry_of(origin, lost, insert(1))).unwrap();
+        machine.apply(2, &entry_of(origin, here, insert(2))).unwrap();
+        for id in [1, 2] {
+            assert_eq!(value(&db, id).await, Some(id), "origin {origin}: row {id}");
+        }
+        // Again, as after a restart: nothing is written twice.
+        let mut machine = ShardMachine::new(catalog.clone(), 1, 0).unwrap();
+        machine.apply(1, &entry_of(origin, lost, insert(1))).unwrap();
+        let out = exec(&db, "SELECT id FROM t", None).await.unwrap();
+        assert_eq!(crate::core::row::row::vec_into_rows(&out[1..]).unwrap().len(), 2, "origin {origin}");
+    }
+}
+
+/// Another leader's entry waits for this node's own before it, whose commit
+/// has begun: its index, durable first, would have the own one skipped after
+/// a crash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_entry_waits_for_this_nodes_commit_before_it() {
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+    let guard = catalog.connect(DATABASE).unwrap();
+    let db = guard.database().clone();
+    exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)", None).await.unwrap();
+    let mut machine = ShardMachine::new(catalog.clone(), 3, 0).unwrap();
+    let own = db.transactions.begin();
+    register_origin(3, DATABASE, own);
+    // A node and indexes no other test uses: both lists are the process's.
+    let (first, second) = (1_000_000, 1_000_001);
+    machine.apply(first, &entry_of(3, own, Op::Insert { table: "t".to_string(), row: row(&db, 1, 1) })).unwrap();
+    let other = entry(900, Op::Insert { table: "t".to_string(), row: row(&db, 2, 2) });
+    let applied = tokio::spawn(async move { machine.apply(second, &other) });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let waited = !applied.is_finished() && value(&db, 2).await.is_none();
+    unregister_origin(3, DATABASE, own);
+    db.transactions.abort(own);
+    own_settled(first);
+    applied.await.unwrap().unwrap();
+    assert!(waited, "it did not wait");
+    assert_eq!(value(&db, 2).await, Some(2));
+}
+
+/// This node's own entry whose commit failed after the group had accepted it
+/// is not waited for: the next entry of another leader is refused, which
+/// halts the replica and says why. Waited for, it kept the machine locked
+/// for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_entry_after_this_nodes_failed_commit_is_refused() {
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+    let guard = catalog.connect(DATABASE).unwrap();
+    let db = guard.database().clone();
+    exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)", None).await.unwrap();
+    let mut machine = ShardMachine::new(catalog.clone(), 4, 0).unwrap();
+    let own = db.transactions.begin();
+    register_origin(4, DATABASE, own);
+    // Past every index another test uses: none meets the failed one.
+    let (first, second) = (2_000_000, 2_000_001);
+    let mine = entry_of(4, own, Op::Insert { table: "t".to_string(), row: row(&db, 1, 1) });
+    machine.apply(first, &mine).unwrap();
+    let commit = OwnCommit::of(first);
+    let other = entry(901, Op::Insert { table: "t".to_string(), row: row(&db, 2, 2) });
+    let applied = tokio::spawn(async move { machine.apply(second, &other) });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let waited = !applied.is_finished();
+    // As when the change stream's file cannot be written: the caller aborts.
+    drop(commit);
+    db.transactions.abort(own);
+    unregister_origin(4, DATABASE, own);
+    let refused = tokio::time::timeout(std::time::Duration::from_secs(30), applied).await;
+    // Both lists are the process's.
+    OwnCommit::of(first).landed();
+    let refused = refused.expect("it still waits").unwrap().unwrap_err();
+    assert!(waited, "it did not wait for a commit under way");
+    assert!(refused.contains("entry 2000000") && refused.contains("restart"), "{refused}");
+    assert_eq!(value(&db, 2).await, None);
+    // The restart: both, in the log's order.
+    let mut machine = ShardMachine::new(catalog.clone(), 4, 0).unwrap();
+    machine.apply(first, &mine).unwrap();
+    machine.apply(second, &entry(901, Op::Insert { table: "t".to_string(), row: row(&db, 2, 2) })).unwrap();
+    assert_eq!((value(&db, 1).await, value(&db, 2).await), (Some(1), Some(2)));
 }

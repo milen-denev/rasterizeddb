@@ -2129,7 +2129,9 @@ impl Database {
                 &seeds,
                 &mut tables_names,
                 &mut spared,
-                |tx| transactions.outcome(tx) == crate::core::mvcc::TxOutcome::Committed,
+                // As recorded: an intent kept for a later start may be of a
+                // transaction whose outcome is forgotten by then.
+                |tx| transactions.recorded_outcome(tx).map(|o| o == crate::core::mvcc::TxOutcome::Committed),
             )
             .await
         };
@@ -2764,6 +2766,10 @@ impl Database {
         // after it may fail: every other node applies a passed entry.
         #[cfg(feature = "sharding_raft")]
         let certified = self.certify_commit(tx)?;
+        // Left by an error or a panic before the commit below, the entry is
+        // one this node's data does not have.
+        #[cfg(feature = "sharding_raft")]
+        let own_entry = proposed.or(certified).map(crate::core::shard::raft_apply::OwnCommit::of);
         // The replication record, ahead of the commit: on failure nothing
         // has been committed, and the caller aborts.
         self.prepare_replication(tx, &mut family, began_here)?;
@@ -2788,12 +2794,8 @@ impl Database {
             streamed.release();
         }
         #[cfg(feature = "sharding_raft")]
-        if let Some(index) = certified {
-            crate::core::shard::certified::own_settled(index);
-        }
-        #[cfg(feature = "sharding_raft")]
-        if let Some(index) = proposed {
-            crate::core::shard::raft_apply::own_settled(index);
+        if let Some(own_entry) = own_entry {
+            own_entry.landed();
         }
         Ok(committed)
     }
@@ -2857,6 +2859,20 @@ impl Database {
             Some(location) => location.to_string(),
             None => format!("memory:{}", self.id),
         }
+    }
+
+    /// Whether transaction `tx`, which this database's ledger chain names,
+    /// aborted. As recorded on disk: the chain keeps its entries for good,
+    /// and once vacuum had let the outcome be forgotten, which reads as
+    /// committed, VERIFY LEDGER reported the rows of a commit a crash had cut
+    /// off as missing.
+    pub fn chained_tx_aborted(&self, tx: crate::core::mvcc::TxId) -> Result<bool, String> {
+        let outcome = match self.location {
+            Some(_) => self.transactions.recorded_outcome(tx).map_err(|e| e.to_string())?,
+            // In memory nothing else has it, and no crash leaves such entries.
+            None => self.transactions.outcome(tx),
+        };
+        Ok(outcome == crate::core::mvcc::TxOutcome::Aborted)
     }
 
     /// Whether every ledger table and vault here admits `write`: what a
@@ -3090,11 +3106,14 @@ impl Database {
     /// Called at every server start whether or not replication is switched
     /// on, when the files are there: a record or a position written ahead of
     /// a commit that never happened is decided by asking how its transaction
-    /// ended, and that has to be asked before anything can forget the answer.
+    /// ended. By the record on disk: the server opens every database first,
+    /// and the vacuum of one opened early may have let the outcome be
+    /// forgotten by then. One that cannot be read is an error, and nothing is
+    /// settled: guessed, a record is sent that never committed, or lost.
     pub fn open_replication_storage(&self) -> io::Result<()> {
         let transactions = self.transactions.clone();
         let committed = move |tx: crate::core::mvcc::TxId| {
-            transactions.outcome(tx) == crate::core::mvcc::TxOutcome::Committed
+            Ok(transactions.recorded_outcome(tx)? == crate::core::mvcc::TxOutcome::Committed)
         };
         self.replication.open_storage_logged(
             self.location.as_deref().map(std::path::Path::new),
