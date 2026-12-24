@@ -13867,7 +13867,24 @@ where
     // `ALTER TABLE t ADD COLUMN c SERIAL`: its sequence, then the column
     // defaulting to it (`lexer_alter::serial_add_column`). Both as the
     // block's own DDL, so a ROLLBACK takes them back together.
-    if let Some((sequence, alter)) = crate::core::rql::lexer_alter::serial_add_column(stmt) {
+    if let Some((mut sequence, alter)) = crate::core::rql::lexer_alter::serial_add_column(stmt) {
+        // On a table spread over shards each counts in its own values, as
+        // for a serial column made with the table: from 1 on every shard,
+        // two of them would give out the same.
+        if let Ok(crate::core::rql::lexer_alter::AlterTable {
+            table_name,
+            action: crate::core::rql::lexer_alter::AlterAction::AddColumn { db_type, .. },
+            ..
+        }) = crate::core::rql::lexer_alter::parse_alter_table(&alter)
+            && database.partitioned_table(&table_name).is_some()
+            && !database.held_whole()
+        {
+            match crate::core::rql::sequence::shard_serial_range(&db_type) {
+                Ok(None) => {}
+                Ok(Some((first, last))) => sequence.push_str(&format!(" MINVALUE {first} MAXVALUE {last}")),
+                Err(message) => return fail_statement(state, stream, sqlstate_for(&message), &message).await,
+            }
+        }
         if let Some((code, message)) = Box::pin(privilege_statements::rewritten_ddl_refusal(database, state, stmt)).await {
             return fail_statement(state, stream, code, &message).await;
         }

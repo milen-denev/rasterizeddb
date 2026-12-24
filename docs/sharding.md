@@ -638,7 +638,8 @@ columns run on the leader and replicate as values.
   phase 3 each reservation is a `SeqReserve` entry in the shard's log, committed
   before any value is issued, so no leader, deposed or new, reissues one. Moved
   rows keep their values and the source never reissues its space. Global order
-  is lost, as in Citus.
+  is lost, as in Citus. A column added later (`ADD COLUMN … BIGSERIAL`) has a
+  sequence of its own, held to the same values by `MINVALUE` and `MAXVALUE`.
 - **Row ids are replica-local.** They are drawn inside `RowPointer::new` by
   `last_id.fetch_add` with no way to pass one in (`core/row/row_pointer.rs:946-956`),
   and nothing needs them equal: follower apply and moves address rows by PK,

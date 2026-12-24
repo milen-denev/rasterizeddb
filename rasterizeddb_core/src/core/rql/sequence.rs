@@ -766,6 +766,16 @@ pub fn shard_serial(next: i64, db_type: &crate::core::db_type::DbType) -> Result
     Ok(((shard as i64) << SHARD_SERIAL_BITS) | next)
 }
 
+/// The first and the last value of this shard's own for a serial column of
+/// `db_type` ([`shard_serial`]), for a sequence that is made with `CREATE
+/// SEQUENCE` and counts by itself; `None` on a plain node.
+pub fn shard_serial_range(db_type: &crate::core::db_type::DbType) -> Result<Option<(i64, i64)>, String> {
+    if shard_prefix().is_none() {
+        return Ok(None);
+    }
+    Ok(Some((shard_serial(1, db_type)?, shard_serial(SHARD_SERIAL_MASK, db_type)?)))
+}
+
 // ---------------------------------------------------------------------------
 // Sequences created by CREATE SEQUENCE
 // ---------------------------------------------------------------------------
