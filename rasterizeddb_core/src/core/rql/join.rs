@@ -6394,13 +6394,13 @@ pub fn plan(
     }
     for (i, terms) in left_terms.iter().enumerate() {
         if !terms.is_empty() {
-            let filter = build_post_join_filter(terms, &out_relations)?;
+            let filter = build_post_join_filter(terms, &out_relations, &schemas)?;
             out_relations[i].left_condition = Some(filter);
         }
     }
     for (i, terms) in pair_terms.iter().enumerate() {
         if !terms.is_empty() {
-            let filter = build_post_join_filter(terms, &out_relations)?;
+            let filter = build_post_join_filter(terms, &out_relations, &schemas)?;
             out_relations[i].pair_condition = Some(filter);
         }
     }
@@ -6408,7 +6408,7 @@ pub fn plan(
     let post_join = if cross_relation.is_empty() {
         None
     } else {
-        Some(build_post_join_filter(&cross_relation, &out_relations)?)
+        Some(build_post_join_filter(&cross_relation, &out_relations, &schemas)?)
     };
 
     // Parsed here, not with the rest of the ORDER BY: the combined row's schema
@@ -6424,7 +6424,11 @@ pub fn plan(
         // value"). Each such column, and its NULL companion, is also reachable
         // by its own name, at the same write order. A name two relations have
         // gets no alias and stays unresolved, as PostgreSQL's 42702.
-        layout.schema.extend(bare_aliases(&out_relations, &schemas, &layout));
+        let aliases = bare_aliases(&out_relations, &schemas, &layout);
+        let bare_marks = collation_marks_of(&aliases, &out_relations, &schemas);
+        layout.schema.extend(aliases);
+        layout.schema.extend(bare_marks);
+        layout.schema.extend(collation_marks(&out_relations, &schemas));
 
         // A select-list expression, filled into the placeholder holding its
         // position. Paired in order rather than by a recorded index: both lists
@@ -6757,6 +6761,11 @@ fn computed_argument_type(
 /// The synthetic `__agg_N` columns a computed item's expression reads, typed
 /// from its inputs as they are now.
 fn computed_synth_schema(inputs: &[crate::core::rql::aggregate::ComputedInput]) -> Vec<SchemaField> {
+    // (Which of them compare without case: `collated::mark`.)
+    let marks = inputs.iter().enumerate().filter_map(|(slot, input)| {
+        let strength = input.call.as_ref()?.collation?;
+        crate::core::rql::collated::mark(&format!("__agg_{}", slot), strength)
+    });
     inputs
         .iter()
         .enumerate()
@@ -6771,6 +6780,7 @@ fn computed_synth_schema(inputs: &[crate::core::rql::aggregate::ComputedInput]) 
                 && input.arg.as_ref().is_some_and(|f| f.without_time_zone);
             field
         })
+        .chain(marks)
         .collect()
 }
 
@@ -6784,6 +6794,44 @@ fn ambiguous_in(error: &str, schemas: &[SmallVec<[SchemaField; 20]>]) -> Option<
         .filter(|s| s.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name)))
         .count();
     (holders > 1).then(|| name.to_string())
+}
+
+/// The marks that say which columns of the combined row have a
+/// case-insensitive collation (`collated::mark`), by their names there.
+fn collation_marks(relations: &[Relation], schemas: &[SmallVec<[SchemaField; 20]>]) -> Vec<SchemaField> {
+    let mut out = Vec::new();
+    for (relation, fields) in relations.iter().zip(schemas) {
+        if !crate::core::rql::collation::any(fields) {
+            continue;
+        }
+        for field in &relation.fetch_columns {
+            let strength = crate::core::rql::collation::of(&field.name, fields);
+            out.extend(crate::core::rql::collated::mark(&format!("{}__{}", relation.label, field.name), strength));
+        }
+    }
+    out
+}
+
+/// The same for `aliases` ([`bare_aliases`]), each the one relation's that
+/// has the column.
+fn collation_marks_of(
+    aliases: &[SchemaField],
+    relations: &[Relation],
+    schemas: &[SmallVec<[SchemaField; 20]>],
+) -> Vec<SchemaField> {
+    let mut out = Vec::new();
+    for (relation, fields) in relations.iter().zip(schemas) {
+        if !crate::core::rql::collation::any(fields) {
+            continue;
+        }
+        for alias in aliases {
+            if relation.fetch_columns.iter().any(|f| f.name.eq_ignore_ascii_case(&alias.name)) {
+                let strength = crate::core::rql::collation::of(&alias.name, fields);
+                out.extend(crate::core::rql::collated::mark(&alias.name, strength));
+            }
+        }
+    }
+    out
 }
 
 /// The fields by which an unambiguous column, and its NULL companion, can be
@@ -7032,12 +7080,16 @@ pub fn combined_row_with(
 fn build_post_join_filter(
     terms: &[String],
     relations: &[Relation],
+    schemas: &[SmallVec<[SchemaField; 20]>],
 ) -> Result<PostJoinFilter, String> {
     let CombinedLayout {
         schema,
         columns,
         renames,
     } = combined_layout(relations);
+    // What the evaluator reads the terms with: the row's columns, and which
+    // of them are case-insensitive.
+    let read_as: Vec<SchemaField> = schema.iter().cloned().chain(collation_marks(relations, schemas)).collect();
 
     let schema_sv: smallvec::SmallVec<[SchemaField; 20]> = schema.iter().cloned().collect();
 
@@ -7107,7 +7159,7 @@ fn build_post_join_filter(
         // One of literals alone, over padded rows (`FULL JOIN … WHERE false`).
         let constant = optional.iter().all(|o| *o) && is_constant_term(&rewritten);
         if touches_optional || too_wide_for_tokenizer || needs_evaluator || constant {
-            expr_terms.push(crate::core::rql::expr::parse_cond(&rewritten, &schema)?);
+            expr_terms.push(crate::core::rql::expr::parse_cond(&rewritten, &read_as)?);
             continue;
         }
 
@@ -7124,7 +7176,7 @@ fn build_post_join_filter(
             _ => {
                 // Refused rather than dropped if this fails too: a join term
                 // silently ignored would widen the result set.
-                expr_terms.push(crate::core::rql::expr::parse_cond(&rewritten, &schema)?);
+                expr_terms.push(crate::core::rql::expr::parse_cond(&rewritten, &read_as)?);
             }
         }
     }
@@ -7511,6 +7563,8 @@ fn build_aggregate_stage(
                             items: &mut Vec<JoinSelectItem>|
      -> Result<crate::core::rql::aggregate::AggregateFilter, String> {
         let mut schema: Vec<SchemaField> = Vec::new();
+        // (Which of them compare without case: `collated::mark`.)
+        let mut marks: Vec<SchemaField> = Vec::new();
         let mut renames: Vec<(String, String)> = Vec::new();
         for name in column_references(text) {
             // Not every identifier is a column — `WHERE status = 'queued'`
@@ -7519,6 +7573,7 @@ fn build_aggregate_stage(
             let Ok((rel, field)) = resolve(&name) else {
                 continue;
             };
+            let strength = schemas.get(rel).map(|s| crate::core::rql::collation::of(&field.name, s));
             let positioned = positional(rel, field.clone(), items);
             // Qualified references get a unique synthetic name, because two
             // relations may both have `id`. An unqualified one already had to
@@ -7537,6 +7592,7 @@ fn build_aggregate_stage(
                 .iter()
                 .any(|f: &SchemaField| f.name == synthetic.name)
             {
+                marks.extend(strength.and_then(|s| crate::core::rql::collated::mark(&synthetic.name, s)));
                 schema.push(synthetic);
             }
         }
@@ -7546,7 +7602,8 @@ fn build_aggregate_stage(
         for (from, to) in &renames {
             rewritten = replace_qualified(&rewritten, from, to);
         }
-        let condition = crate::core::rql::expr::parse_cond(&rewritten, &schema)?;
+        marks.extend(schema.iter().cloned());
+        let condition = crate::core::rql::expr::parse_cond(&rewritten, &marks)?;
         // No NULL companions here, unlike the single-relation path: `project`
         // already types an absent or unmatched value as `NULL`, so the row the
         // fold reads carries its own nullness.
@@ -7702,6 +7759,7 @@ fn build_aggregate_stage(
             let mut cursor = 0usize;
 
             let mut computed_argument = false;
+            let mut marks: Vec<SchemaField> = Vec::new();
             for (start, end) in &calls {
                 // A call inside the previous call's FILTER clause.
                 if *start < cursor {
@@ -7731,6 +7789,12 @@ fn build_aggregate_stage(
                     }
                     None
                 } else if let Ok((rel, field)) = resolve(arg_text) {
+                    if matches!(func, AggFunc::Min | AggFunc::Max)
+                        && let Some(fields) = schemas.get(rel)
+                    {
+                        let strength = crate::core::rql::collation::of(&field.name, fields);
+                        marks.extend(crate::core::rql::collated::mark(&format!("__agg_{}", inputs.len()), strength));
+                    }
                     Some(positional(rel, field, items))
                 } else {
                     // Computed: projected as a column, as a lone aggregate's
@@ -7769,6 +7833,7 @@ fn build_aggregate_stage(
                 cursor = end;
             }
             rewritten.push_str(&expr[cursor..]);
+            synth_schema.extend(marks);
 
             // A condition over aggregates (`count(*) > 0`) as its CASE
             // (`lexer_query::parse_over_aggregates`); the text that parsed is

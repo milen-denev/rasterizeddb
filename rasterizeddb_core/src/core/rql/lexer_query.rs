@@ -216,6 +216,23 @@ fn parse_computed_item(
         });
     }
 
+    // A result of a case-insensitive column's text compares as the column.
+    let marks: Vec<SchemaField> = synth_schema
+        .iter()
+        .zip(&inputs)
+        .filter(|(synth, _)| synth.db_type == crate::core::db_type::DbType::STRING)
+        .filter_map(|(synth, input)| {
+            use crate::core::rql::{collated, collation};
+            let strength = match (&input.arg_expr, &input.arg) {
+                (Some(e), _) => collated::strength_of(&e.expr, schema)?,
+                (None, Some(f)) => collation::of(&f.name, schema),
+                (None, None) => return None,
+            };
+            collated::mark(&synth.name, strength)
+        })
+        .collect();
+    synth_schema.extend(marks);
+
     let (parsed, db_type, _) = parse_over_aggregates(&rewritten, &synth_schema)?;
 
     Ok(Some(SelectItem::Computed {

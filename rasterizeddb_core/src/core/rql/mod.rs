@@ -108,6 +108,7 @@ pub mod replicated_values;
 pub mod catalog_model;
 pub mod catalog_views;
 pub mod check;
+pub(crate) mod collated;
 pub mod collation;
 pub mod pg_regex;
 pub mod executor;
