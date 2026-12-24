@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::*;
+use super::portal_rest::Suspended;
 use crate::core::cancel;
 use crate::core::row::row::{Column, serialized_rows};
 use crate::core::sql_scan::{after_leading_comments, is_identifier_byte, skip_comment, starts_with_keyword};
@@ -850,7 +851,7 @@ pub(super) fn refused(e: &io::Error) -> Option<Refusal> {
 
 /// The SQLSTATE of `message`, a file's failure among them: `disk_full`, or
 /// `io_error`.
-fn code_of(message: &str) -> &'static str {
+pub(super) fn code_of(message: &str) -> &'static str {
     if !message.contains(" a temporary file: ") {
         return sqlstate_for(message);
     }
@@ -2034,12 +2035,6 @@ fn messages(bytes: &[u8]) -> impl Iterator<Item = (u8, std::ops::Range<usize>)> 
     })
 }
 
-/// Where the last message of a statement's reply starts, when that is its
-/// `CommandComplete`.
-pub(super) fn complete_at(reply: &[u8]) -> Option<usize> {
-    messages(reply).last().filter(|(tag, _)| *tag == b'C').map(|(_, at)| at.start)
-}
-
 /// Runs the portal `payload` names, its future's type named as
 /// [`run_query`]'s is.
 fn run_portal<'a>(
@@ -2091,12 +2086,12 @@ where
         ran?;
         if state.statement_failed {
             // Its error was written for the portal's reply: it is this one's.
-            let mut said = sink.into_inner();
-            if let Some(held) = state.portals.get_mut(&name).and_then(|p| p.suspended.take()) {
-                said.extend_from_slice(&held.bytes);
-            }
+            let said = sink.into_inner();
             for (_, message) in messages(&said).filter(|(tag, _)| matches!(tag, b'N' | b'E')) {
                 stream.write_all(&said[message]).await?;
+            }
+            if let Some(Suspended::Rest(mut held)) = state.portals.get_mut(&name).and_then(|p| p.suspended.take()) {
+                held.send_said(stream).await?;
             }
             return Ok(());
         }
@@ -2105,11 +2100,9 @@ where
         return fail_statement(state, stream, "55000", &format!("portal \"{name}\" cannot be run")).await;
     };
     // Read to its end, there is one place left: past its rows.
-    let (at, count) = match left.at {
-        usize::MAX => (1, 0),
-        sent => messages(&left.bytes)
-            .filter(|(tag, _)| *tag == b'D')
-            .fold((0, 0), |(at, count), (_, row)| (at + u64::from(row.start < sent), count + 1)),
+    let (at, count) = match &left {
+        Suspended::Ended(_) => (1, 0),
+        Suspended::Rest(rest) => (rest.read, rest.rows),
     };
     let Some(step) = step(way, moving, at, count, false) else {
         if let Some(p) = state.portals.get_mut(&name) {
@@ -2118,7 +2111,8 @@ where
         return fail_statement(state, stream, "55000", "cursor can only scan forward").await;
     };
     if meets_the_end(way, &step, count)
-        && let Some((code, message)) = left.failure.take()
+        && let Suspended::Rest(rest) = &mut left
+        && let Some((code, message)) = rest.failure.take()
     {
         if let Some(p) = state.portals.get_mut(&name) {
             p.spent = true;
@@ -2126,31 +2120,44 @@ where
         return fail_statement(state, stream, code, &message).await;
     }
     let rows = step.hi - step.lo;
-    if !moving {
-        if let Some(fields) = fields.as_ref().filter(|_| !omit_description) {
-            Box::pin(send_portal_description(database, state, stream, &name, fields, result_formats)).await?;
-        }
-        let taken = messages(&left.bytes).filter(|(tag, _)| *tag == b'D').skip((step.lo - 1) as usize).take(rows as usize);
-        for (_, row) in taken {
-            stream.write_all(&left.bytes[row]).await?;
-        }
+    if !moving && let Some(fields) = fields.as_ref().filter(|_| !omit_description) {
+        Box::pin(send_portal_description(database, state, stream, &name, fields, result_formats)).await?;
     }
-    if left.at != usize::MAX {
-        // The first row not reached yet; none is the end.
-        let next = messages(&left.bytes).filter(|(tag, _)| *tag == b'D').nth(step.at as usize).map(|(_, row)| row.start);
-        match next {
-            Some(at) => left.at = at,
-            None if left.failure.is_some() => left.at = left.bytes.len(),
-            None => {
-                let ended = SuspendedResult::exhausted(&left.bytes);
-                left = Box::new(ended);
+    if let Suspended::Rest(rest) = &mut left {
+        if let Err(stopped) = pass(rest, stream, &step, moving).await {
+            if let Some(p) = state.portals.get_mut(&name) {
+                p.spent = true;
             }
+            return match stopped {
+                Stopped::Said(code, message) => fail_statement(state, stream, code, &message).await,
+                Stopped::Io(e) => Err(e),
+            };
+        }
+        if rest.read >= rest.rows && rest.failure.is_none() {
+            left = Suspended::Ended(rest.ended());
         }
     }
     if let Some(p) = state.portals.get_mut(&name) {
         p.suspended = Some(left);
     }
     send_command_complete(stream, &format!("{} {rows}", if moving { "MOVE" } else { "FETCH" })).await
+}
+
+/// Reads a portal's rows to the one `step` leaves it on, and sends those of
+/// the step. (Forward only, so none of them was read before.)
+async fn pass<S>(rest: &mut portal_rest::SuspendedResult, stream: &mut S, step: &Step, moving: bool) -> Result<(), Stopped>
+where
+    S: AsyncWrite + Unpin,
+{
+    let to = step.at.min(rest.rows);
+    while rest.read < to {
+        let number = rest.read + 1;
+        let row = rest.next_row()?.ok_or_else(|| "a cursor's rows are missing".to_string())?;
+        if !moving && (step.lo..step.hi).contains(&number) {
+            stream.write_all(row).await.map_err(Stopped::Io)?;
+        }
+    }
+    Ok(())
 }
 
 /// Sends the rows of `step`, a block at a time.
