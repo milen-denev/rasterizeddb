@@ -257,6 +257,16 @@ pub(crate) fn compares_as_stored(f: &crate::core::row::schema::SchemaField) -> b
         )
 }
 
+/// The columns by which one row as written is told from another: the write
+/// order of each, and of its NULL flag.
+#[cfg_attr(not(feature = "sharding_raft"), allow(dead_code))]
+pub(crate) fn cells_as_written(schema: &crate::core::row::schema::TableSchema) -> Vec<(u64, Option<u64>)> {
+    use crate::core::rql::nullable;
+    let told = |f: &&crate::core::row::schema::SchemaField| !f.is_deleted && (!nullable::is_hidden(&f.name) || nullable::is_tick_digit(&f.name));
+    let flag = |name: &str| nullable::flag_field(name, &schema.fields).map(|flag| flag.write_order);
+    schema.fields.iter().filter(told).map(|f| (f.write_order, flag(&f.name))).collect()
+}
+
 /// One row as another node wrote it, cell by cell: what finds it here among
 /// rows a predicate cannot tell from it. A NULL is kept as an empty value
 /// beside its flag, so `a = 0` finds it too; 1.0 equals 1.00.
@@ -274,19 +284,20 @@ impl RowAsWritten {
         schema: &crate::core::row::schema::TableSchema,
         cell: impl Fn(u64) -> Option<&'a [u8]>,
     ) -> Result<RowAsWritten, String> {
-        use crate::core::rql::nullable;
         let mut cells = Vec::with_capacity(schema.fields.len());
-        for f in schema.fields.iter().filter(|f| !f.is_deleted && (!nullable::is_hidden(&f.name) || nullable::is_tick_digit(&f.name))) {
-            let flag = nullable::flag_field(&f.name, &schema.fields).map(|flag| flag.write_order);
-            let null = flag.and_then(&cell).is_some_and(nullable::flag_is_set);
+        for (column, flag) in cells_as_written(schema) {
+            let null = flag.and_then(&cell).is_some_and(crate::core::rql::nullable::flag_is_set);
             let held = match null {
                 true => None,
                 false => {
-                    let bytes = cell(f.write_order).ok_or_else(|| format!("{}: the image has no column {}", schema.name, f.name))?;
+                    let bytes = cell(column).ok_or_else(|| {
+                        let name = schema.fields.iter().find(|f| f.write_order == column).map_or("?", |f| f.name.as_str());
+                        format!("{}: the image has no column {name}", schema.name)
+                    })?;
                     Some(bytes.to_vec())
                 }
             };
-            cells.push((f.write_order, flag, held));
+            cells.push((column, flag, held));
         }
         Ok(RowAsWritten { cells })
     }
