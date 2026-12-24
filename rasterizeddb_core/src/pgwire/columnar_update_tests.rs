@@ -474,3 +474,101 @@ async fn a_case_insensitive_column_is_compared_by_its_collation() {
         }
     }
 }
+
+/// Foreign keys from a column-only table: what is checked when it is
+/// written, and what a change of the referenced table does to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_foreign_key_from_a_column_only_table_is_kept() {
+    let made = [
+        "CREATE TABLE p (id INT PRIMARY KEY, n TEXT)",
+        "CREATE TABLE q (a INT, b TEXT, PRIMARY KEY (a, b))",
+        "INSERT INTO p SELECT i, 'p' || i FROM generate_series(0, 9) i",
+        "INSERT INTO q SELECT i, 'q' || i FROM generate_series(1, 5) i",
+    ];
+    // `23503 name`: refused, and by which constraint.
+    let cases = [
+        ("ALTER TABLE t ADD CONSTRAINT kp FOREIGN KEY (p) REFERENCES p (id) ON DELETE CASCADE ON UPDATE CASCADE", "ALTER TABLE"),
+        ("ALTER TABLE t ADD CONSTRAINT kr FOREIGN KEY (r) REFERENCES p (id)", "ALTER TABLE"),
+        ("ALTER TABLE t ADD CONSTRAINT kn FOREIGN KEY (id) REFERENCES p (id)", "23503 kn"),
+        ("ALTER TABLE t ADD CONSTRAINT kf FOREIGN KEY (a, b) REFERENCES q (a, b) MATCH FULL", "23503 kf"),
+        ("ALTER TABLE t ADD CONSTRAINT kq FOREIGN KEY (a, b) REFERENCES q (a, b) ON DELETE SET NULL", "ALTER TABLE"),
+        ("INSERT INTO t VALUES (20, 99, NULL, NULL, NULL)", "23503 kp"),
+        ("INSERT INTO t SELECT 20, 9, NULL, 1, 'q2'", "23503 kq"),
+        ("UPDATE t SET p = 77 WHERE id = 1", "23503 kp"),
+        ("UPDATE t SET p = p + 90 WHERE id = 2", "23503 kp"),
+        ("UPDATE t SET p = p + 1 WHERE id = 2 RETURNING id, p", "2,4 UPDATE 1"),
+        ("UPDATE t SET b = 'q9' WHERE id = 3", "23503 kq"),
+        ("DELETE FROM p WHERE id = 8", "23503 kr"),
+        ("UPDATE p SET id = 80 WHERE id = 8", "23503 kr"),
+        ("DELETE FROM p WHERE id = 9", "DELETE 1"),
+        ("UPDATE p SET id = 60 WHERE id = 6", "UPDATE 1"),
+        ("UPDATE p SET id = 20 WHERE id = 2", "UPDATE 1"),
+        ("DELETE FROM p WHERE id = 1", "DELETE 1"),
+        ("DELETE FROM q WHERE a = 2", "DELETE 1"),
+        (
+            "SELECT id, p, a, b FROM t",
+            "1,20,,;12,7,1,;13,,,;14,60,,;2,4,3,q3;3,4,4,q4;4,5,5,q5;6,20,,;7,3,3,q3;8,4,4,q4;9,5,5,q5 SELECT 11",
+        ),
+    ];
+    // One that waits for the commit, one that sets the default, and one of
+    // a column added later.
+    let later = [
+        ("BEGIN", "BEGIN"),
+        ("INSERT INTO r VALUES (13, 1, 50)", "INSERT 0 1"),
+        ("UPDATE r SET d = 51 WHERE id = 1", "UPDATE 1"),
+        ("COMMIT", "23503 r_d_fkey"),
+        ("ROLLBACK", "ROLLBACK"),
+        ("BEGIN", "BEGIN"),
+        ("INSERT INTO r VALUES (13, 1, 50)", "INSERT 0 1"),
+        ("UPDATE r SET d = 51 WHERE id = 1", "UPDATE 1"),
+        ("INSERT INTO m VALUES (50, 'a'), (51, 'b')", "INSERT 0 2"),
+        ("COMMIT", "COMMIT"),
+        ("DELETE FROM m WHERE id = 4", "DELETE 1"),
+        ("DELETE FROM m WHERE id = 3", "23503 r_d_fkey"),
+        ("SELECT p, count(*), sum(d) FROM r GROUP BY p", "0,3,6;1,4,56;2,3,55;3,3,6 SELECT 4"),
+        ("ALTER TABLE r ADD COLUMN u INT REFERENCES m (id)", "ALTER TABLE"),
+        ("UPDATE r SET u = p WHERE id < 4 RETURNING id, u", "1,2;2,3;3,0 UPDATE 3"),
+        ("UPDATE r SET u = 99 WHERE id = 5", "23503 r_u_fkey"),
+    ];
+    for (kind, using, moved) in
+        [("a row table", "", 0), ("in groups", " USING column_only", 2), ("waiting", " USING column_only", 0), ("both", " USING column_only", 1)]
+    {
+        let db = crate::replication::test_support::in_memory_database().await;
+        let mut s = session(&db);
+        for sql in made {
+            ok(&db, &mut s, sql).await;
+        }
+        ok(&db, &mut s, &format!("CREATE TABLE t (id INT, p INT DEFAULT 0, r INT, a INT, b TEXT){using}")).await;
+        ok(&db, &mut s, "INSERT INTO t SELECT i, i % 5 + 1, NULL, i % 5 + 1, 'q' || (i % 5 + 1) FROM generate_series(1, 10) i").await;
+        if moved > 0 {
+            move_now(&db, "t").await;
+        }
+        ok(&db, &mut s, "INSERT INTO t VALUES (11, 1, 8, 1, 'q1'), (12, 7, 8, 1, NULL), (13, NULL, 8, NULL, NULL), (14, 6, NULL, 2, 'q2')").await;
+        if moved > 1 {
+            move_now(&db, "t").await;
+        }
+        let keys = "p INT DEFAULT 0 REFERENCES m ON DELETE SET DEFAULT, d INT REFERENCES m (id) DEFERRABLE INITIALLY DEFERRED";
+        ok(&db, &mut s, "CREATE TABLE m (id INT PRIMARY KEY, n TEXT)").await;
+        ok(&db, &mut s, "INSERT INTO m SELECT i, 'm' || i FROM generate_series(0, 9) i").await;
+        ok(&db, &mut s, &format!("CREATE TABLE r (id INT, {keys}){using}")).await;
+        ok(&db, &mut s, "INSERT INTO r SELECT i, i % 4 + 1, i % 3 + 1 FROM generate_series(1, 12) i").await;
+        if moved > 0 {
+            move_now(&db, "r").await;
+        }
+        for (sql, want) in cases.iter().chain(&later) {
+            let got = said(&db, &mut s, sql).await;
+            let as_wanted = match want.strip_prefix("23503 ") {
+                Some(name) => got.starts_with("23503 ") && got.contains(&format!("\"{name}\"")),
+                None => got == *want,
+            };
+            assert!(as_wanted, "{kind}: {sql}: {got}");
+        }
+        // Kept through a change of how the rows are stored.
+        let other = if using.is_empty() { "column_only" } else { "heap" };
+        ok(&db, &mut s, &format!("ALTER TABLE t SET ACCESS METHOD {other}")).await;
+        for (sql, name) in [("INSERT INTO t VALUES (30, 99)", "\"kp\""), ("DELETE FROM p WHERE id = 8", "\"kr\"")] {
+            let e = send(&db, &mut s, sql).await.expect_err(sql);
+            assert!(e.contains("23503") && e.contains(name), "{kind}: {sql}: {e}");
+        }
+    }
+}

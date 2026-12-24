@@ -5338,6 +5338,14 @@ async fn referenced_values_now(
             column, table_name
         ));
     };
+    #[cfg(feature = "columnar")]
+    if let crate::core::database::Relation::Plain(table) = &relation
+        && table.schema.special.is_column_only()
+    {
+        let one: Vec<Vec<String>> = literals.iter().map(|l| vec![l.clone()]).collect();
+        let held = Box::pin(fk_composite::keys_in_columns(table, std::slice::from_ref(&field), &one, tx, limit)).await?;
+        return Ok(held.into_iter().flatten().collect());
+    }
     let chunk_size = match &relation {
         crate::core::database::Relation::Partitioned(pt) => {
             if side == KeySide::Parent {
@@ -6721,12 +6729,15 @@ async fn check_foreign_keys_for_update(
     // computed here as well, the check read one value and the row stored
     // the next, a key no parent holds, and a sequence advanced twice per
     // row. Its column is the caller's to check once the rows are written
-    // (`check_written_foreign_keys`).
+    // (`check_written_foreign_keys`). So is every one of a column-only
+    // table's, whose rows are read by the write and not here.
+    let by_column = target.schema().special.is_column_only();
     let mut after_write: Vec<crate::core::row::schema::SchemaField> = Vec::new();
     by_expression.retain(|(column, field, _)| {
-        let volatile = assignments
-            .iter()
-            .any(|(name, text)| name.eq_ignore_ascii_case(column) && crate::core::rql::generated::is_volatile(text));
+        let volatile = by_column
+            || assignments
+                .iter()
+                .any(|(name, text)| name.eq_ignore_ascii_case(column) && crate::core::rql::generated::is_volatile(text));
         if volatile && !after_write.iter().any(|f| f.write_order == field.write_order) {
             after_write.push(field.clone());
         }
@@ -20817,6 +20828,14 @@ async fn existing_rows_break_foreign_key(
     let mut pending: Vec<String> = Vec::with_capacity(REFERENCED_PROBE_CHUNK);
     let mut row = crate::core::row::row::Row::default();
     for holder in &holders {
+        #[cfg(feature = "columnar")]
+        if holder.schema.special.is_column_only() {
+            let broken = Box::pin(fk_composite::columns_break_foreign_key(database, holder, fk, &visibility, tx)).await?;
+            if broken.is_some() {
+                return Ok(broken);
+            }
+            continue;
+        }
         let d = holder.data().map_err(|e| e.to_string())?;
         // A read ticket, as a scan holds: reclamation hands out no extent
         // this walk may still fetch from.
@@ -26078,8 +26097,6 @@ pub(crate) fn shadow_tables_under(database: &Database, shadow: &str, depth: usiz
 pub(crate) fn column_only_obstacle(schema: &crate::core::row::schema::TableSchema) -> Option<&'static str> {
     if schema.primary_key.is_some() || schema.unique_keys.iter().any(|k| !k.is_deleted) {
         Some("a PRIMARY KEY or UNIQUE constraint")
-    } else if schema.foreign_keys.iter().any(|k| !k.is_deleted) {
-        Some("a FOREIGN KEY")
     } else if schema.json_columns.iter().any(|c| !c.is_deleted) {
         Some("a JSON column kept in a table of its own (ALTER TABLE … SET (json_storage = inline) brings it back)")
     } else if schema.secondary_indexes.iter().any(|i| !i.is_deleted) || schema.path_indexes.iter().any(|i| !i.is_deleted) {

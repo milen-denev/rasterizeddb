@@ -44,11 +44,10 @@ const ROWS: [&str; 4] = ["(1, 10)", "(2, 20)", "(3, 30)", "(4, 40)"];
 async fn a_failed_add_column_leaves_a_column_only_table_as_it_was() {
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
-    ok(&db, &mut s, "CREATE TABLE ref_of (id INT PRIMARY KEY)").await;
     for (n, (what, code)) in [
         ("ADD COLUMN u BIGINT CHECK (u IS NOT NULL)", "C23514"),
         ("ADD COLUMN u BIGINT UNIQUE", "C0A000"),
-        ("ADD COLUMN u INT REFERENCES ref_of (id)", "C0A000"),
+        ("ADD COLUMN u INT REFERENCES no_such_table (id)", "C42P01"),
         ("ADD COLUMN a INT, ADD COLUMN u INT CHECK (u IS NOT NULL)", "C23514"),
     ]
     .into_iter()

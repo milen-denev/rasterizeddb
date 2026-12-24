@@ -301,6 +301,12 @@ impl AlterAction {
             {
                 "ADD CHECK"
             }
+            AlterAction::ConstraintClause { drop: false, description }
+                if crate::core::rql::unique_key::split_constraint_name(description)
+                    .is_ok_and(|(_, rest)| crate::core::sql_scan::starts_with_keyword(rest.trim_start(), "FOREIGN")) =>
+            {
+                "ADD FOREIGN KEY"
+            }
             _ => self.ledger_label(),
         }
     }
@@ -1830,6 +1836,8 @@ mod tests {
             ("ADD CHECK (v > 0)", "ADD CHECK"),
             ("ADD CONSTRAINT \"my check\" CHECK (v > 0)", "ADD CHECK"),
             ("ADD CONSTRAINT \"check\" UNIQUE (v)", "CONSTRAINT"),
+            ("ADD FOREIGN KEY (v) REFERENCES p", "ADD FOREIGN KEY"),
+            ("ADD CONSTRAINT \"foreign\" FOREIGN KEY (v) REFERENCES p (id) NOT VALID", "ADD FOREIGN KEY"),
             ("DROP CONSTRAINT c", "DROP CONSTRAINT"),
             ("DROP COLUMN v", "DROP COLUMN"),
         ] {

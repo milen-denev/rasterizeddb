@@ -129,6 +129,168 @@ pub(super) fn tuple_predicate(columns: &[String], tuples: &[Vec<String>]) -> Str
     }
 }
 
+/// The rows of column-only `table` holding one of `tuples` (a literal per
+/// field of `fields`), each as those fields' stored bytes, deduplicated and
+/// as of now, for `tuples_now_fut` and `referenced_values_now`: such a
+/// table's rows are in its row groups and in its row files, and a scan reads
+/// the one or the other. A group none of whose numbers is wanted is not read.
+#[cfg(feature = "columnar")]
+pub(super) async fn keys_in_columns(
+    table: &crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>,
+    fields: &[crate::core::row::schema::SchemaField],
+    tuples: &[Vec<String>],
+    tx: TxId,
+    limit: Option<u64>,
+) -> Result<Vec<Vec<Vec<u8>>>, String> {
+    use crate::core::columnar::{store, types};
+    let by_value = |cells: &[Vec<u8>]| -> Vec<u8> {
+        let keys: Vec<Vec<u8>> =
+            fields.iter().zip(cells).map(|(f, c)| crate::core::value_codec::equality_key(&f.db_type, c).into_owned()).collect();
+        lock_key(&keys)
+    };
+    let mut wanted: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::with_capacity(tuples.len());
+    // Between which numbers the first field's are.
+    let class = fields.first().map(store::class_for);
+    let mut within: Option<(i128, i128)> = None;
+    let mut numbers = true;
+    'tuples: for tuple in tuples {
+        let mut cells = Vec::with_capacity(fields.len());
+        for (field, literal) in fields.iter().zip(tuple) {
+            let literal = literal.trim();
+            // No key is NULL, and an empty text is stored as no bytes too.
+            if literal.eq_ignore_ascii_case("NULL") {
+                continue 'tuples;
+            }
+            let encoded = crate::core::rql::lexer_ir::encode_column_value(literal, field, &table.schema.type_modifiers)
+                .map(|block| block.into_slice().to_vec());
+            // An encoder's refusal is this probe's only, never a later
+            // statement's reason.
+            let _ = crate::core::rql::lexer_ir::take_refusal();
+            let Some(bytes) = encoded else {
+                return Err(format!("the key value {literal} is no value of column \"{}\"", field.name));
+            };
+            cells.push(bytes);
+        }
+        if let (Some(types::Class::Int { width, signed, big_endian }), Some(first)) = (class, cells.first())
+            && first.len() == usize::from(width)
+        {
+            let v = types::to_int(first, width, signed, big_endian);
+            within = Some(within.map_or((v, v), |(lo, hi)| (lo.min(v), hi.max(v))));
+        } else {
+            numbers = false;
+        }
+        wanted.insert(by_value(&cells));
+    }
+    let mut out = Vec::new();
+    if wanted.is_empty() {
+        return Ok(out);
+    }
+    let key = with_flags(fields, &table.schema.fields);
+    let seen = table.visibility_now_for(tx);
+    let mut found: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    let mut rows = store::stored::AllRows::new(table, &seen, fields, within.filter(|_| numbers)).await.map_err(|e| e.to_string())?;
+    while let Some(some) = rows.next().await.map_err(|e| e.to_string())? {
+        for row in &some {
+            let cells: Option<Vec<Vec<u8>>> = key_values(row, &key).into_iter().map(|v| v.map(<[u8]>::to_vec)).collect();
+            let Some(cells) = cells else { continue };
+            if wanted.contains(&by_value(&cells)) && found.insert(lock_key(&cells)) {
+                out.push(cells);
+                if limit.is_some_and(|k| out.len() as u64 >= k) {
+                    return Ok(out);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A key's columns, each with its NULL companion.
+#[cfg(feature = "columnar")]
+type FlaggedKey = Vec<(crate::core::row::schema::SchemaField, Option<crate::core::row::schema::SchemaField>)>;
+
+#[cfg(feature = "columnar")]
+fn with_flags(fields: &[crate::core::row::schema::SchemaField], schema: &[crate::core::row::schema::SchemaField]) -> FlaggedKey {
+    fields.iter().map(|f| (f.clone(), crate::core::rql::nullable::flag_field(&f.name, schema).cloned())).collect()
+}
+
+/// The stored bytes of each of `key`'s columns in `row`, `None` for a NULL.
+#[cfg(feature = "columnar")]
+fn key_values<'r>(
+    row: &'r crate::core::row::row::Row,
+    key: &[(crate::core::row::schema::SchemaField, Option<crate::core::row::schema::SchemaField>)],
+) -> Vec<Option<&'r [u8]>> {
+    let cell = |write_order: u64| row.columns.iter().find(|c| u64::from(c.schema_id) == write_order);
+    key.iter()
+        .map(|(field, flag)| {
+            let null = flag
+                .as_ref()
+                .is_some_and(|f| cell(f.write_order).is_some_and(|c| crate::core::rql::nullable::flag_is_set(c.data.into_slice())));
+            let held = cell(field.write_order).filter(|c| !null && c.column_type != crate::core::db_type::DbType::NULL);
+            held.map(|c| c.data.into_slice())
+        })
+        .collect()
+}
+
+/// `existing_rows_break_foreign_key` for column-only `table`, whose rows are
+/// not all in its row files: each distinct key of them probed, some at a
+/// time.
+#[cfg(feature = "columnar")]
+pub(super) async fn columns_break_foreign_key(
+    database: &Arc<Database>,
+    table: &crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>,
+    fk: &ForeignKey,
+    visibility: &crate::core::mvcc::Visibility,
+    tx: TxId,
+) -> Result<Option<String>, String> {
+    let name = table.schema.name.clone();
+    let fields = key_fields(&table.schema.fields, &fk.columns, &name)?;
+    let key = with_flags(&fields, &table.schema.fields);
+    let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    let mut pending: Vec<Vec<String>> = Vec::new();
+    let mut rows =
+        crate::core::columnar::store::stored::AllRows::new(table, visibility, &fields, None).await.map_err(|e| e.to_string())?;
+    loop {
+        let some = rows.next().await.map_err(|e| e.to_string())?;
+        for row in some.iter().flatten() {
+            let values = key_values(row, &key);
+            let nulls = values.iter().filter(|v| v.is_none()).count();
+            if nulls > 0 {
+                // MATCH SIMPLE: a row with a NULL key column references
+                // nothing. MATCH FULL: only a row with all of them NULL.
+                if fk.match_full && nulls < values.len() {
+                    return Ok(Some(match_full_violation(&name, fk)));
+                }
+                continue;
+            }
+            let cells: Vec<Vec<u8>> = values.iter().map(|v| v.unwrap_or_default().to_vec()).collect();
+            let seen_key = lock_key(&cells);
+            if seen.contains(&seen_key) {
+                continue;
+            }
+            if seen.len() >= VALIDATION_SEEN_CAP {
+                seen.clear();
+            }
+            seen.insert(seen_key);
+            pending.push(fields.iter().zip(&cells).map(|(f, c)| key_literal(f, c)).collect::<Result<Vec<String>, String>>()?);
+        }
+        if pending.len() >= REFERENCED_PROBE_CHUNK || some.is_none() {
+            let broken = if fk.is_composite() {
+                Box::pin(first_tuple_without_parent(database, &name, fk, &pending, tx)).await?
+            } else {
+                let literals: Vec<String> = pending.iter().flatten().cloned().collect();
+                Box::pin(first_value_without_parent(database, &name, fk, &literals, tx)).await?
+            };
+            if broken.is_some() {
+                return Ok(broken);
+            }
+            pending.clear();
+        }
+        if some.is_none() {
+            return Ok(None);
+        }
+    }
+}
+
 /// How many tuples one probe carries: the one-column probe's literal count,
 /// spread over the columns.
 fn chunk_for(columns: usize) -> usize {
@@ -188,6 +350,12 @@ async fn tuples_now_fut(
     }
     let schema = &relation.schema().fields;
     let fields = key_fields(schema, columns, table_name)?;
+    #[cfg(feature = "columnar")]
+    if let crate::core::database::Relation::Plain(table) = &relation
+        && table.schema.special.is_column_only()
+    {
+        return keys_in_columns(table, &fields, tuples, tx, limit).await;
+    }
     let names: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
     let requested = crate::core::rql::join::fetch_for(&fields, schema);
     let all_fields = schema.to_vec();

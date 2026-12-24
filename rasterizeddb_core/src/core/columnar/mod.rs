@@ -93,6 +93,7 @@ fn alters_schema_alone(clause: &str) -> bool {
                 | "ALTER COLUMN SETTING"
                 | "DROP CONSTRAINT"
                 | "ADD CHECK"
+                | "ADD FOREIGN KEY"
                 | "VALIDATE CONSTRAINT"
                 | "SET NOT NULL"
                 | "DROP NOT NULL"
