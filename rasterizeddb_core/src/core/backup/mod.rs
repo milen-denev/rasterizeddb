@@ -421,6 +421,58 @@ impl BackupConfig {
     }
 }
 
+impl BackupConfig {
+    /// How many snapshots taken for a change are kept beside
+    /// [`Self::retain_snapshots`].
+    pub fn retain_change_snapshots(&self) -> usize {
+        (self.retain_snapshots / 2).max(1)
+    }
+}
+
+/// Held shared by a restore from its read of the catalogue until it has
+/// pinned the snapshot it chose, and exclusively by a prune from its plan
+/// until the catalogue without what it removes is published: a restore then
+/// reads a catalogue from after the prune, or is seen by it.
+static RETENTION_GATE: OnceLock<RwLock<()>> = OnceLock::new();
+
+fn retention_gate() -> &'static RwLock<()> {
+    RETENTION_GATE.get_or_init(|| RwLock::new(()))
+}
+
+/// The snapshots restores of this process are reading: bucket, prefix, id,
+/// one entry for each restore.
+static PINNED: std::sync::Mutex<Vec<(String, String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Keeps retention from removing a snapshot while a restore reads it. A
+/// restore takes as long as its download, and a snapshot removed under it
+/// failed it on the first object that was gone.
+struct PinnedSnapshot((String, String, String));
+
+impl PinnedSnapshot {
+    /// Taken under [`retention_gate`].
+    fn new(config: &BackupConfig, id: &str) -> Self {
+        let pin = (config.bucket.clone(), config.normalized_prefix(), id.to_string());
+        PINNED.lock().unwrap_or_else(|e| e.into_inner()).push(pin.clone());
+        PinnedSnapshot(pin)
+    }
+}
+
+impl Drop for PinnedSnapshot {
+    fn drop(&mut self) {
+        let mut pinned = PINNED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = pinned.iter().position(|pin| *pin == self.0) {
+            pinned.swap_remove(at);
+        }
+    }
+}
+
+/// The ids of the snapshots being restored from the backup at `config`.
+fn pinned_snapshots(config: &BackupConfig) -> std::collections::HashSet<String> {
+    let prefix = config.normalized_prefix();
+    let pinned = PINNED.lock().unwrap_or_else(|e| e.into_inner());
+    pinned.iter().filter(|(b, p, _)| *b == config.bucket && *p == prefix).map(|(_, _, id)| id.clone()).collect()
+}
+
 /// Blocks compaction while a snapshot copies files.
 static COMPACTION_GATE: OnceLock<RwLock<()>> = OnceLock::new();
 
@@ -1415,17 +1467,24 @@ impl BackupService {
     /// Incremental when `incremental_min_bytes` is set: see
     /// [`BackupConfig::incremental_min_bytes`].
     pub async fn snapshot_now(self: &Arc<Self>) -> io::Result<SnapshotReport> {
-        self.take_snapshot(false).await
+        self.take_snapshot(false, false).await
+    }
+
+    /// [`Self::snapshot_now`], for a change the log does not describe: kept
+    /// beside the retained ones, not in the place of one
+    /// (`manifest::retained`).
+    async fn snapshot_for_change(self: &Arc<Self>) -> io::Result<SnapshotReport> {
+        self.take_snapshot(false, true).await
     }
 
     /// `full` refuses to reuse anything an earlier snapshot stored, so the
     /// result depends on no older object — what a rollover needs before it
     /// deletes every older generation.
-    async fn take_snapshot(self: &Arc<Self>, full: bool) -> io::Result<SnapshotReport> {
+    async fn take_snapshot(self: &Arc<Self>, full: bool, for_change: bool) -> io::Result<SnapshotReport> {
         self.require_catalogue()?;
         let _one_at_a_time = self.snapshot_lock.lock().await;
         let attempt = self.activity.begin(activity::Operation::Snapshot);
-        let result = self.take_snapshot_locked(full).await;
+        let result = self.take_snapshot_locked(full, for_change).await;
         attempt.finish(&result, |report| {
             format!(
                 "{}: {} files, {} bytes compressed, in {:.1}s",
@@ -1439,7 +1498,7 @@ impl BackupService {
     }
 
     /// [`Self::take_snapshot`] once it holds `snapshot_lock`.
-    async fn take_snapshot_locked(self: &Arc<Self>, full: bool) -> io::Result<SnapshotReport> {
+    async fn take_snapshot_locked(self: &Arc<Self>, full: bool, for_change: bool) -> io::Result<SnapshotReport> {
         let started = std::time::Instant::now();
         let started_at = timeutil::now_unix();
 
@@ -1527,9 +1586,10 @@ impl BackupService {
         upload_hooks::parked_here(&self.location).await;
 
         let id = format!(
-            "snap-{}-{:08x}",
+            "snap-{}-{:08x}{}",
             timeutil::format_basic(started_at),
-            fastrand::u32(..)
+            fastrand::u32(..),
+            if for_change { manifest::CHANGE_SNAPSHOT } else { "" }
         );
         let key = self.config.key(&format!("snapshots/{id}.rdba.zst"));
 
@@ -2661,7 +2721,7 @@ impl BackupService {
                 }
                 let mut wait = Duration::from_secs(5);
                 for attempt in 1..=5 {
-                    match service.snapshot_now().await {
+                    match service.snapshot_for_change().await {
                         Ok(_) => break,
                         Err(e) => {
                             error!("A snapshot that was due failed (attempt {attempt}): {e}");
@@ -3321,7 +3381,10 @@ impl BackupService {
         self.prune_keeping(self.config.retain_snapshots).await
     }
 
-    /// Drops everything past the newest `keep` snapshots.
+    /// Drops everything past the newest `keep` snapshots, and the snapshots
+    /// taken for a change that [`BackupConfig::retain_change_snapshots`] has
+    /// no room for beside them. One a restore is reading stays until a prune
+    /// after it.
     ///
     /// Split out from [`Self::prune`] so a rollover can ask for one generation
     /// without the configured retention having to say so — the two are separate
@@ -3332,9 +3395,11 @@ impl BackupService {
             return Ok(0);
         }
 
+        let gate = retention_gate().write().await;
+        let pinned = pinned_snapshots(&self.config);
         let doomed: Vec<String> = {
             let mut manifest = self.manifest.lock().await;
-            let plan = manifest.plan_retention(keep);
+            let plan = manifest.plan_retention_with(keep, self.config.retain_change_snapshots(), &pinned);
             if plan.doomed.is_empty() {
                 return Ok(0);
             }
@@ -3365,6 +3430,7 @@ impl BackupService {
         // storage; an entry that outlives its object is a restore that fails
         // partway through, which is far worse.
         self.publish_manifest().await?;
+        drop(gate);
         self.client.delete_objects(&doomed).await?;
 
         info!("Backup retention removed {} objects", doomed.len());
@@ -3389,7 +3455,7 @@ impl BackupService {
     async fn roll_over(self: &Arc<Self>) -> io::Result<(SnapshotReport, u32)> {
         // Full, never incremental: the prune below removes every older
         // generation, and a snapshot that reused their objects would lose them.
-        let report = self.take_snapshot(true).await?;
+        let report = self.take_snapshot(true, false).await?;
         let removed = self.prune_keeping(1).await?;
 
         // Stamped only once both halves are done, and published on its own
@@ -3424,6 +3490,19 @@ impl BackupService {
             .await
             .snapshots_newest_first()
             .first()
+            .map(|s| s.finished_at)
+    }
+
+    /// The same for those the schedule counts. One taken for a change does
+    /// not put the next scheduled one off: with a change a day, none was
+    /// taken by a server that also restarts.
+    async fn last_counted_snapshot_at(&self) -> Option<u64> {
+        self.manifest
+            .lock()
+            .await
+            .snapshots_newest_first()
+            .into_iter()
+            .find(|s| !s.is_for_change())
             .map(|s| s.finished_at)
     }
 
@@ -3553,7 +3632,10 @@ impl BackupService {
                     None => Some(Duration::ZERO),
                     // A base is already there and no schedule was asked for.
                     Some(_) if interval.is_zero() => None,
-                    Some(last) => Some(first_delay(interval, last)),
+                    Some(_) => Some(match service.last_counted_snapshot_at().await {
+                        Some(last) => first_delay(interval, last),
+                        None => Duration::ZERO,
+                    }),
                 };
                 let mut retrying = false;
                 while let Some(wait) = delay {

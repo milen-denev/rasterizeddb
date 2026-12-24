@@ -2618,6 +2618,11 @@ async fn backup_status(database: &Arc<Database>) -> Vec<Row> {
                 "older snapshots, and the segments only they needed, are deleted by BACKUP PRUNE"
             },
         );
+        push(
+            "retain_change_snapshots",
+            config.retain_change_snapshots().to_string(),
+            "kept beside retain_snapshots: those taken because a table moved or a database was restored or branched",
+        );
 
         let staged = service.staged_bytes();
         let suspended = service.archiving_is_suspended();

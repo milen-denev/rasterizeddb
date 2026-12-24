@@ -330,6 +330,9 @@ async fn build(
 ) -> io::Result<(RestoreReport, Vec<(PathBuf, PathBuf)>)> {
     // One GET decides the whole plan: which snapshot, which segments, where to
     // stop. This is what the manifest exists for.
+    // Under the gate until the snapshot is chosen, and that one pinned until
+    // this returns: retention removes it, and the bundles it needs, no sooner.
+    let gate = super::retention_gate().read().await;
     let manifest_key = config.key(manifest::MANIFEST_KEY);
     let manifest = Manifest::decode(&client.get_object(&manifest_key).await.map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
@@ -352,6 +355,8 @@ async fn build(
             describe_no_snapshot(&manifest, &target),
         )
     })?;
+    let _pinned = super::PinnedSnapshot::new(config, &snapshot.id);
+    drop(gate);
     // Refused before anything is downloaded or deleted: these become paths a
     // restore writes into, copies out of and removes.
     validate_locations(snapshot)?;
