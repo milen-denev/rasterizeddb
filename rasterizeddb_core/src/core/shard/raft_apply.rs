@@ -1287,6 +1287,7 @@ impl ShardMachine {
                             insert(&db, table, new, tx).await?;
                         }
                         Op::Ddl { sql } if crate::core::introspect::is_shard_statement(sql) => {
+                            nameless.flush(&db, tx).await?;
                             crate::core::introspect::replay_shard_statement(&db, sql).await?;
                         }
                         Op::Ddl { sql } => {
