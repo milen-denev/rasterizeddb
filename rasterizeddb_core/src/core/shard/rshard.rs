@@ -411,6 +411,9 @@ struct NativeVSession {
     whole: bool,
 }
 
+/// Requests at work at once on one gateway's connection.
+const MOST_IN_FLIGHT: usize = 1 << 16;
+
 /// Starts the listener; runs until the process ends.
 pub async fn serve(catalog: Arc<DatabaseCatalog>, config: RshardConfig) -> std::io::Result<()> {
     use rastcp::tls::{ClientAuth, load_certificates, load_private_key, parse_fingerprint};
@@ -444,6 +447,11 @@ pub async fn serve(catalog: Arc<DatabaseCatalog>, config: RshardConfig) -> std::
         // A gateway whose worker is busy reads late: a reply waits for it.
         .request_timeout(std::time::Duration::from_secs(120))
         .max_message_size(rshard::MAX_FIELD + 64)
+        // Past this many the connection is not read, for any of the clients
+        // on it: also not the COMMIT the others wait for. The gateways bound
+        // what they send, each customer's part of it too, and a session runs
+        // one statement at a time.
+        .max_in_flight(MOST_IN_FLIGHT)
         .build()
         .await
         .map_err(io)?;
@@ -512,6 +520,11 @@ fn served() -> Option<StdArc<crate::core::shard::map_state::Served>> {
 
 fn epoch() -> u64 {
     served().map_or(0, |s| s.map.epoch())
+}
+
+/// `code` as a refusal carries it.
+fn sqlstate(code: &str) -> [u8; 5] {
+    code.as_bytes().try_into().unwrap_or(*b"XX000")
 }
 
 fn refuse(sqlstate: [u8; 5], before_effect: bool, message: impl Into<String>) -> Response {
@@ -1061,6 +1074,10 @@ async fn open_native(conn: &Conn, session: u64, database: &str, role: &str, mult
     let (context, connection) =
         crate::core::database::gateway_native_connection(&conn.catalog, guard.database().clone(), &r.name, r.is_superuser, multiplexed);
     drop(guard);
+    // The gateway opens it as its client logs in: that is when it is told.
+    if let Err((code, message)) = crate::core::database::admit_gateway_native(&connection).await {
+        return refuse(sqlstate(code), true, message);
+    }
     let previous = conn.natives.lock().unwrap().insert(session, StdArc::new(NativeVSession { context, connection, asked: Default::default(), whole }));
     if previous.is_some() {
         return refuse(PROTOCOL, false, format!("native session {session} was already open on this connection; it was replaced"));
@@ -1141,13 +1158,9 @@ async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, mut
         Err(OpenRefused::Loading) => return refuse(*b"57P03", true, format!("database \"{database}\" is being imported")),
         Err(OpenRefused::Io(e)) => {
             // The role's own limits (`auth::admit_role_login`): the login's
-            // refusal, and no shard that is away.
-            let code = match e.kind() {
-                std::io::ErrorKind::ResourceBusy => *b"53300",
-                std::io::ErrorKind::PermissionDenied => *b"28000",
-                _ => *b"08006",
-            };
-            return refuse(code, true, e.to_string());
+            // refusal with its code, and no shard that is away.
+            let refused = e.get_ref().and_then(|e| e.downcast_ref::<crate::pgwire::proxied::LoginRefused>());
+            return refuse(refused.map_or(*b"08006", |r| r.code), true, e.to_string());
         }
         Err(OpenRefused::Denied(e)) => return refuse(*b"28000", true, e),
     };
@@ -1293,6 +1306,15 @@ async fn reserve(conn: &Conn, session: u64, bytes: u64) -> Response {
     };
     if bytes == 0 {
         let mut s = s.lock().await;
+        // Its role may have lost the database since the session was opened.
+        if !s.superuser {
+            let Some(guard) = conn.catalog.connect(&s.database) else {
+                return refuse(*b"3D000", true, format!("database \"{}\" does not exist", s.database));
+            };
+            if let Err((code, message)) = crate::auth::may_open(guard.database(), &s.role, true).await {
+                return refuse(sqlstate(code), true, message);
+            }
+        }
         let refused = placed(conn, &mut s).await.err();
         return refused.unwrap_or(Response::Done);
     }

@@ -417,7 +417,7 @@ pub enum Request {
     /// Of no bytes, for a session the gateway kept: its next client has
     /// logged in. It takes its place among its database's connections, or is
     /// refused `53300`, as its first message would (an older shard waits for
-    /// that).
+    /// that). `42501` when its role may no longer connect.
     Reserve { session: u64, bytes: u64 },
     /// Which run of the shard answers ([`Response::Run`]): how a gateway
     /// that holds a shard for its restart knows that the restart is over,

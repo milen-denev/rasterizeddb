@@ -626,6 +626,9 @@ pub struct Session {
     login_over: bool,
     /// The client waits for its login ([`Session::open_at_login`]).
     at_login: bool,
+    /// The customer's part of the link to the shard its login is locked to
+    /// (`limits::LinkShare`), found at the first statement.
+    link_share: Option<std::sync::Arc<crate::limits::LinkShare>>,
     /// The schemas of this session's database, as the shards last told.
     pub(crate) schema: std::sync::Arc<crate::schema::DbSchema>,
     /// The templates the statement being run was routed by.
@@ -700,6 +703,10 @@ const LOCAL_HEADS: &[&str] =
 /// message, and what it is shows in its first few words.
 pub(crate) fn first_words(text: &str, most: usize) -> Vec<String> {
     text.split_whitespace().take(most).map(|w| if w.len() <= 64 { w.to_ascii_lowercase() } else { "?".to_string() }).collect()
+}
+
+fn unanswered(shard: u32) -> String {
+    format!("shard {shard} did not answer the login within {} s", crate::login_keys::ANSWERED_IN.as_secs())
 }
 
 /// Whether `text` says CHAIN, in any case.
@@ -848,6 +855,7 @@ impl Session {
             stale_retried: false,
             login_over: false,
             at_login: false,
+            link_share: None,
             schema,
             decisions: Vec::new(),
             schema_moved: false,
@@ -1146,9 +1154,14 @@ impl Session {
                 self.stmt_error = Some(pg::error_sqlstate(m).unwrap_or("XX000").to_string());
             }
             self.writing = true;
-            pg::write_all(conn, &self.out).await?;
+            // Taken first: when the client is gone, or the write is given up,
+            // a later flush must not count the same answers again.
+            let mut out = std::mem::take(&mut self.out);
+            let sent = pg::write_all(conn, &out).await;
+            out.clear();
+            self.out = out;
+            sent?;
             self.writing = false;
-            self.out.clear();
             if self.out.capacity() > 256 << 10 {
                 self.out.shrink_to(8 << 10);
             }
@@ -2730,6 +2743,7 @@ impl Session {
         if self.core.shared.holds.until(Some(shard)).is_some() {
             return None;
         }
+        let began = tokio::time::Instant::now();
         self.at_login = true;
         let opened = self.ensure_vs(shard).await;
         self.at_login = false;
@@ -2737,15 +2751,50 @@ impl Session {
             // One the gateway kept has no place of its database's until its
             // next client is there, which is now: a reservation of nothing.
             Ok(session) if self.core.shared.cfg.session_pool > 0 => {
-                match link.call_now(&self.core, &Request::Reserve { session, bytes: 0 }.encode()).await {
-                    Ok(Response::Refused(r)) => Some((r.sqlstate_str().to_string(), r.message)),
-                    _ => None,
+                let ask = Request::Reserve { session, bytes: 0 }.encode();
+                match tokio::time::timeout(crate::login_keys::ANSWERED_IN, link.call_now(&self.core, &ask)).await {
+                    Ok(Ok(Response::Refused(r))) => Some((r.sqlstate_str().to_string(), r.message)),
+                    Ok(_) => None,
+                    Err(_) => Some(("08006".to_string(), unanswered(shard))),
                 }
             }
             Ok(_) => None,
             Err(e) => Some(e),
         };
-        refused.filter(|(code, _)| matches!(code.as_str(), "53300" | "28000" | "3D000" | "22023"))
+        // One that is there and did not answer in time would not answer the
+        // first statement either.
+        let mute = began.elapsed() >= crate::login_keys::ANSWERED_IN;
+        refused.filter(|(code, _)| crate::login_keys::is_refusal(code) || (mute && code == "08006"))
+    }
+
+    /// `ask`, the OpenSession of `session` for a client that waits for its
+    /// login: within a bound, past which a session that is opened all the
+    /// same is closed.
+    async fn open_in_time(&self, link: &Rc<crate::core::Link>, ask: Vec<u8>, session: u64) -> Result<Response, CallError> {
+        let (tell, told) = tokio::sync::oneshot::channel();
+        let (link, core, shard) = (link.clone(), self.core.clone(), link.shard);
+        tokio::task::spawn_local(crate::meter::carry(async move {
+            let answer = link.call_now(&core, &ask).await;
+            if let Err(Ok(Response::SessionOpened { .. })) = tell.send(answer) {
+                let _ = link.call_now(&core, &Request::CloseSession { session }.encode()).await;
+            }
+        }));
+        match tokio::time::timeout(crate::login_keys::ANSWERED_IN, told).await {
+            Ok(Ok(answer)) => answer,
+            _ => Err(CallError::Down(unanswered(shard))),
+        }
+    }
+
+    /// What the customer has of the link to `shard`; `None` where the
+    /// gateway's owner is the only one.
+    fn link_share(&mut self, shard: u32) -> Option<std::sync::Arc<crate::limits::LinkShare>> {
+        if self.login.pinned != Some(shard) || self.core.shared.cfg.user_routing == crate::config::UserRoutingMode::Off {
+            return None;
+        }
+        if self.link_share.is_none() {
+            self.link_share = Some(self.core.link_shares.of(shard, &self.login.database, self.core.shared.cfg.max_in_flight));
+        }
+        self.link_share.clone()
     }
 
     /// The virtual session on `shard`, opened (and the session SETs
@@ -2801,7 +2850,7 @@ impl Session {
         }
         .encode();
         let opened = match self.at_login {
-            true => link.call_now(&self.core, &req).await,
+            true => self.open_in_time(&link, req, id).await,
             false => link.call(&self.core, &req).await,
         };
         match opened {
@@ -2818,7 +2867,7 @@ impl Session {
             Ok(Response::Refused(r)) => {
                 // Every statement after this one would be refused the same:
                 // the client connects again, with its password.
-                self.login_over |= epoch.is_some() && r.sqlstate == *b"28000";
+                self.login_over |= epoch.is_some() && crate::login_keys::ends_keys(r.sqlstate_str());
                 Err((r.sqlstate_str().to_string(), r.message))
             }
             Ok(other) => Err(("XX000".into(), format!("unexpected reply kind {:#04x} to OpenSession", other.kind()))),
@@ -2936,7 +2985,7 @@ impl Session {
         routed: bool,
     ) -> io::Result<Outcome> {
         // Set again by a reply that is still in one.
-        self.copy_shard = None;
+        let copying = self.copy_shard.take();
         self.parses_done = 0;
         // A failed block runs nothing on a shard it has not reached: that
         // shard knows no failure, and would run it.
@@ -2962,6 +3011,32 @@ impl Session {
             Err(e) => {
                 self.error_ready("08006", &e);
                 return Ok(Outcome::Done { error: true });
+            }
+        };
+
+        // Its place among what the customer has in flight on the link.
+        let share = self.link_share(shard);
+        let _place = match &share {
+            None => None,
+            Some(share) => {
+                // (A COPY that runs outside a block has its locks as well.)
+                let inside = self.txn.shard.is_some() || self.part.is_some() || copying == Some(shard);
+                match share.place(inside, self.login.slot.limit().wait()).await {
+                    Ok(place) => Some(place),
+                    Err(refused) => {
+                        let (code, message) = (crate::limits::Refused::SQLSTATE, refused.message(&self.login.database));
+                        if inside {
+                            // The transaction cannot go on without it: rolled
+                            // back with the session, which is not kept while
+                            // it is in a COPY.
+                            self.copy_shard = copying;
+                            pg::error(&mut self.out, "FATAL", code, &message);
+                            return Ok(Outcome::Close);
+                        }
+                        self.error_ready(code, &message);
+                        return Ok(Outcome::Done { error: true });
+                    }
+                }
             }
         };
 
@@ -3287,7 +3362,15 @@ impl Session {
                     if last_type == b'Z' {
                         self.part = None;
                         self.copy_extended = false;
-                    } else if last_type != 0 && msgs.first().is_some_and(|t| !matches!(t, b'Q' | b'd')) {
+                    } else if last_type != 0
+                        && msgs.first().is_some_and(|t| match t {
+                            b'Q' | b'd' => false,
+                            // The end of a simple Query's COPY, answered with
+                            // the start of the next one in the same Query.
+                            b'c' | b'f' => self.copy_extended,
+                            _ => true,
+                        })
+                    {
                         // No Sync has ended it: its shard holds it open.
                         self.part = Some(shard);
                         self.copy_extended = last_type == b'G';
@@ -4624,6 +4707,22 @@ mod tests {
         assert_eq!(used(&s), 0, "all given back");
         // Its drop would close this one on its shard, which takes a runtime.
         s.vs.clear();
+    }
+
+    /// What a client that left did not read is counted once: a later flush is
+    /// no answer without a request.
+    #[tokio::test]
+    async fn answers_a_client_left_behind_are_not_counted_again() {
+        let mut s = session(Default::default());
+        s.owed.ask(b'Q');
+        pg::command_complete(&mut s.out, "SELECT 1");
+        pg::ready(&mut s.out, b'I');
+        let (mut ours, theirs) = tokio::io::duplex(64);
+        drop(theirs);
+        assert!(s.flush(&mut ours).await.is_err());
+        assert!(s.out.is_empty() && s.writing);
+        s.flush(&mut ours).await.unwrap();
+        assert!(!s.unsound);
     }
 
     /// `s` on shard 0, which said `reports` of its session there.

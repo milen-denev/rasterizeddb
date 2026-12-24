@@ -582,6 +582,8 @@ pub struct Core {
     /// links for them, which rests while there are none.
     state_sessions: Cell<usize>,
     state_began: tokio::sync::Notify,
+    /// What each customer has of this core's links.
+    pub link_shares: crate::limits::LinkShares,
     /// The routes this core's sessions watch: how many sessions each, and
     /// the task relaying its changes to [`Core::wake`].
     route_relays: RefCell<HashMap<usize, (usize, tokio::task::AbortHandle), foldhash::fast::RandomState>>,
@@ -671,6 +673,7 @@ impl Core {
             told_waiting: Cell::new(0),
             state_sessions: Cell::new(0),
             state_began: tokio::sync::Notify::new(),
+            link_shares: Default::default(),
             route_relays: RefCell::new(HashMap::default()),
             relays: Cell::new(false),
         }

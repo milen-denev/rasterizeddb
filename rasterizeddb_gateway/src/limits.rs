@@ -33,6 +33,13 @@
 //! (the configuration API, `/v1/databases/{db}/limits`) override them.
 //! A changed cap applies to the next statement and the next login; sessions
 //! already over a lowered session cap are not closed.
+//!
+//! # A customer's part of a link
+//!
+//! The clients of every database on a shard share a link to it, which takes
+//! `max_in_flight` requests at once. On a gateway with routed logins one
+//! database has a part of them ([`LinkShare`]), whatever its own limits: past
+//! it its statements wait, and the others' do not.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -187,6 +194,11 @@ impl DbLimit {
         }
     }
 
+    /// How long a statement waits for its turn.
+    pub fn wait(&self) -> Duration {
+        Duration::from_millis(self.wait_ms.load(Ordering::Relaxed))
+    }
+
     /// The database's share of the memory for large messages.
     pub fn large(&self) -> &Arc<crate::pg::Share> {
         &self.large
@@ -221,6 +233,48 @@ impl DbLimit {
     pub fn in_flight(&self) -> usize {
         let cap = *self.capacity.lock().unwrap_or_else(|e| e.into_inner());
         (cap + self.owed.load(Ordering::Acquire)).saturating_sub(self.sem.available_permits())
+    }
+}
+
+/// What one database's statements may take of a link that takes `takes`
+/// requests at once: a quarter for work that starts, and half more for the
+/// statements of transactions open on the shard. Those have places of their
+/// own, as the transaction the others wait for is one of them.
+pub struct LinkShare {
+    starts: Semaphore,
+    inside: Semaphore,
+}
+
+impl LinkShare {
+    pub fn new(takes: usize) -> LinkShare {
+        LinkShare { starts: Semaphore::new((takes / 4).max(1)), inside: Semaphore::new((takes / 2).max(1)) }
+    }
+
+    /// A statement's place, held until its answer is there: at once, or after
+    /// one of the database's others has ended; `Err` after `wait`.
+    pub async fn place(&self, inside: bool, wait: Duration) -> Result<tokio::sync::SemaphorePermit<'_>, Refused> {
+        let places = if inside { &self.inside } else { &self.starts };
+        if let Ok(place) = places.try_acquire() {
+            return Ok(place);
+        }
+        // (Never closed.)
+        tokio::time::timeout(wait, places.acquire()).await.ok().and_then(Result::ok).ok_or(Refused { wait })
+    }
+}
+
+/// The [`LinkShare`]s of one front end's links, by shard and database: found
+/// once per session.
+#[derive(Default)]
+pub struct LinkShares(Mutex<HashMap<(u32, String), Arc<LinkShare>>>);
+
+impl LinkShares {
+    pub fn of(&self, shard: u32, database: &str, takes: usize) -> Arc<LinkShare> {
+        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // Those no session has any more.
+        if all.len() >= 64 && all.len().is_power_of_two() {
+            all.retain(|_, share| Arc::strong_count(share) > 1);
+        }
+        all.entry((shard, database.to_string())).or_insert_with(|| Arc::new(LinkShare::new(takes))).clone()
     }
 }
 
@@ -737,5 +791,30 @@ mod tests {
         let _a = l.session().unwrap();
         let _b = l.session().unwrap();
         assert!(l.session().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_database_takes_a_part_of_a_link() {
+        let all = LinkShares::default();
+        let shop = all.of(1, "shop", 16);
+        assert!(Arc::ptr_eq(&shop, &all.of(1, "shop", 16)) && !Arc::ptr_eq(&shop, &all.of(2, "shop", 16)));
+        let wait = Duration::from_millis(20);
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(shop.place(false, wait).await.unwrap());
+        }
+        let refused = shop.place(false, wait).await.unwrap_err();
+        assert!(refused.message("shop").contains("too many statements in flight for database \"shop\""));
+        assert!(all.of(1, "other", 16).place(false, wait).await.is_ok(), "another database has its own");
+        // The transaction that would end their wait goes on.
+        let commit = shop.place(true, wait).await.unwrap();
+        held.pop();
+        assert!(shop.place(false, wait).await.is_ok(), "one ended");
+        drop((commit, held));
+        for i in 0..200 {
+            all.of(1, &format!("d{i}"), 16);
+        }
+        let kept = all.0.lock().unwrap();
+        assert!(kept.len() < 200 && kept.contains_key(&(1, "shop".to_string())), "{}", kept.len());
     }
 }

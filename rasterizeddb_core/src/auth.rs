@@ -1860,6 +1860,27 @@ pub async fn admit_role_login(
     if superuser {
         return Ok(RoleSlot(None));
     }
+    let Some(limit) = may_open(database, role, by_password).await?.conn_limit else {
+        return Ok(RoleSlot(None));
+    };
+    let key = (database.name.clone(), role.to_string());
+    let mut map = ROLE_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let n = map.entry(key.clone()).or_insert(0);
+    if *n >= limit {
+        return Err(("53300", format!("too many connections for role \"{role}\"")));
+    }
+    *n += 1;
+    Ok(RoleSlot(Some(key)))
+}
+
+/// Whether `role`, no superuser, may open a session in `database` now: it has
+/// CONNECT, and is within its `VALID UNTIL` when a password was proven. Its
+/// attributes, or SQLSTATE and message.
+pub(crate) async fn may_open(
+    database: &rclite::Arc<crate::core::database::Database>,
+    role: &str,
+    by_password: bool,
+) -> Result<StoredAttrs, (&'static str, String)> {
     // CONNECT on the database, PUBLIC's until `REVOKE CONNECT ON DATABASE …
     // FROM PUBLIC`. An ACL that cannot be read refuses, as every privilege
     // check here fails closed.
@@ -1880,17 +1901,7 @@ pub async fn admit_role_login(
     {
         return Err(("28P01", format!("password authentication failed for user \"{role}\"")));
     }
-    let Some(limit) = attrs.conn_limit else {
-        return Ok(RoleSlot(None));
-    };
-    let key = (database.name.clone(), role.to_string());
-    let mut map = ROLE_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
-    let n = map.entry(key.clone()).or_insert(0);
-    if *n >= limit {
-        return Err(("53300", format!("too many connections for role \"{role}\"")));
-    }
-    *n += 1;
-    Ok(RoleSlot(Some(key)))
+    Ok(attrs)
 }
 
 /// `SET p {TO|=} v`, `RESET p` or `RESET ALL` after `ALTER ROLE name`.

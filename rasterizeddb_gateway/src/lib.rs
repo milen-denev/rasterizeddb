@@ -56,6 +56,8 @@ pub mod scram;
 pub mod session;
 pub mod split;
 pub mod state;
+#[cfg(test)]
+mod test_shard;
 
 use std::rc::Rc;
 use std::sync::Arc;
