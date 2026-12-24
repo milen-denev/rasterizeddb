@@ -98,3 +98,24 @@ impl TestShard {
         }
     }
 }
+
+/// The keys of `password`, as a shard would give them.
+pub(crate) fn keys(password: &str) -> AuthKeys {
+    use crate::scram::{hmac, sha256};
+    let salt = vec![9; 16];
+    let mut last = hmac(password.as_bytes(), &[&salt[..], &1u32.to_be_bytes()].concat());
+    let mut salted = last;
+    for _ in 1..4096 {
+        last = hmac(password.as_bytes(), &last);
+        salted.iter_mut().zip(last).for_each(|(s, l)| *s ^= l);
+    }
+    AuthKeys {
+        role_epoch: 5,
+        found: true,
+        can_login: true,
+        iterations: 4096,
+        salt,
+        stored_key: sha256(&hmac(&salted, b"Client Key")),
+        server_key: hmac(&salted, b"Server Key"),
+    }
+}

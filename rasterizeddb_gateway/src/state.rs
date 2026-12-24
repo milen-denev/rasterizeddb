@@ -451,6 +451,8 @@ struct Unfinished {
     by_address: HashMap<std::net::IpAddr, usize>,
     /// In the order they came.
     places: std::collections::BTreeMap<u64, Unanswered>,
+    /// The places at the native port, by client: its login knows no more.
+    by_client: HashMap<std::net::SocketAddr, u64>,
     next: u64,
 }
 
@@ -459,11 +461,17 @@ struct Unanswered {
     /// The gateway waits for its client, not the client for the gateway.
     silent: bool,
     end: Arc<tokio::sync::Notify>,
+    client: Option<std::net::SocketAddr>,
 }
 
 impl Unfinished {
     fn remove(&mut self, id: u64) -> Option<Unanswered> {
         let gone = self.places.remove(&id)?;
+        if let Some(client) = gone.client
+            && self.by_client.get(&client) == Some(&id)
+        {
+            self.by_client.remove(&client);
+        }
         if let Some(a) = gone.address
             && let Some(n) = self.by_address.get_mut(&a)
         {
@@ -540,13 +548,37 @@ impl Logins {
             *g.by_address.entry(a).or_default() += 1;
         }
         let end: Arc<tokio::sync::Notify> = Arc::default();
-        g.places.insert(id, Unanswered { address, silent: false, end: end.clone() });
+        g.places.insert(id, Unanswered { address, silent: false, end: end.clone(), client: None });
         logins.all.store(g.places.len(), Ordering::Release);
         Some(LoggingIn { of: shared.clone(), id, end })
     }
 }
 
+impl Logins {
+    /// Whether the gateway waits for the native `client` from now on, and not
+    /// the client for the gateway.
+    #[cfg(feature = "native")]
+    pub(crate) fn set_silent(&self, client: std::net::SocketAddr, silent: bool) {
+        let mut g = self.unfinished.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(id) = g.by_client.get(&client).copied()
+            && let Some(p) = g.places.get_mut(&id)
+        {
+            p.silent = silent;
+        }
+    }
+}
+
 impl LoggingIn {
+    /// The place is `client`'s, which [`Logins::set_silent`] finds it by.
+    #[cfg(feature = "native")]
+    pub(crate) fn is_of(&self, client: std::net::SocketAddr) {
+        let mut g = self.of.logins.unfinished.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = g.places.get_mut(&self.id) {
+            p.client = Some(client);
+            g.by_client.insert(client, self.id);
+        }
+    }
+
     /// Until the answer is dropped, the gateway waits for this client.
     pub(crate) fn silent(&self) -> Silent<'_> {
         self.set_silent(true);
@@ -1329,6 +1361,33 @@ mod ended_tests {
         assert!(!s.logins.unfinished.lock().unwrap().by_address.is_empty());
         drop((_d, _e));
         assert!(s.logins.unfinished.lock().unwrap().by_address.is_empty(), "nothing is kept of an address that left");
+    }
+
+    /// A native login that waits for its shard makes room for nobody.
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn a_native_login_the_gateway_works_on_keeps_its_place() {
+        let mut cfg = crate::config::Config::default();
+        (cfg.max_logins, cfg.max_logins_kept, cfg.max_logins_per_address) = (2, 0, 0);
+        let s = Arc::new(crate::probe_shared(cfg));
+        let client = |n: u8| std::net::SocketAddr::from(([198, 51, 100, n], 4000));
+        let native = |n: u8| {
+            let place = Logins::enter(&s, Some(client(n).ip())).expect("there is a place");
+            place.set_silent(true);
+            place.is_of(client(n));
+            place
+        };
+        let (first, second) = (native(1), native(2));
+        s.logins.set_silent(client(1), false);
+        let third = native(3);
+        tokio::time::timeout(Duration::from_secs(1), second.ended()).await.expect("the one that is waited for makes room");
+        assert!(tokio::time::timeout(Duration::from_millis(50), first.ended()).await.is_err());
+        // Waited for again, it is the oldest.
+        s.logins.set_silent(client(1), true);
+        let fourth = native(4);
+        tokio::time::timeout(Duration::from_secs(1), first.ended()).await.expect("its turn now");
+        drop((first, second, third, fourth));
+        assert!(s.logins.unfinished.lock().unwrap().by_client.is_empty());
     }
 
     #[tokio::test]

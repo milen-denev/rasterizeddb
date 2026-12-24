@@ -1305,6 +1305,7 @@ impl TcpServer {
         authenticator: Option<&Arc<dyn ServerAuthenticator>>,
         auth_timeout: Duration,
         peer_addr: Peer,
+        multiplexed: bool,
     ) -> Result<Principal, RastcpError> {
         let Some(authenticator) = authenticator else {
             return Ok(Principal::anonymous());
@@ -1319,8 +1320,9 @@ impl TcpServer {
         let binding = tls_stream.channel_binding()?;
         let certificate = tls_stream.peer_certificate();
 
-        let mut channel =
-            AuthChannel::new(tls_stream, auth_timeout, binding, peer_addr).with_peer_certificate(certificate);
+        let mut channel = AuthChannel::new(tls_stream, auth_timeout, binding, peer_addr)
+            .with_peer_certificate(certificate)
+            .with_multiplexed(multiplexed);
 
         // The whole exchange is bounded, not just each message: a peer that
         // answers every message just inside the per-message timeout could
@@ -1986,6 +1988,7 @@ impl TcpServer {
                 authenticator.as_ref(),
                 auth_timeout,
                 peer_addr,
+                version == Version::Multiplexed,
             )
             .await
             {
