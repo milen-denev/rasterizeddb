@@ -2984,6 +2984,26 @@ impl<S: StorageIO> Table<S> {
         crate::core::cdc::database_of_scope(&self.cache_scope)
     }
 
+    /// The database whose Raft group this table's rows are recorded for.
+    #[cfg(all(feature = "columnar", feature = "sharding_raft"))]
+    pub(crate) fn shard_database(&self) -> Option<u64> {
+        crate::core::shard::capture::database_of_scope(&self.cache_scope)
+    }
+
+    /// What a shard's Raft group is told of `row`, which goes: the row, or,
+    /// of a column-only table, what names it.
+    #[cfg(feature = "sharding_raft")]
+    fn gone_row(&self, row: &Row) -> crate::core::shard::capture::Op {
+        #[cfg(feature = "columnar")]
+        if self.schema.special.is_column_only() {
+            return crate::core::columnar::store::named::gone_row(self, row);
+        }
+        crate::core::shard::capture::Op::Delete {
+            table: self.schema.name.clone(),
+            old: crate::core::shard::capture::image_of_row(row),
+        }
+    }
+
     /// Deletes, as `deleted_by`, the rows of a column-only table's row files
     /// that `visibility` sees: those [`crate::core::columnar::store::move_waiting`]
     /// has written as row groups.
@@ -8273,7 +8293,7 @@ impl<S: StorageIO> Table<S> {
             // The row as it was, for `RETURNING` (and a shard's Raft group,
             // which carries the old image), read before the tombstone.
             #[cfg(feature = "sharding_raft")]
-            let capturing = crate::core::shard::capture::active();
+            let capturing = crate::core::shard::capture::active() && !crate::core::shard::certified::is_uncaptured();
             #[cfg(not(feature = "sharding_raft"))]
             let capturing = false;
             #[cfg(feature = "logical_replication")]
@@ -8310,14 +8330,7 @@ impl<S: StorageIO> Table<S> {
             if capturing
                 && let (Some(db), Some(row)) = (crate::core::shard::capture::database_of_scope(&self.cache_scope), before.as_ref())
             {
-                crate::core::shard::capture::record(
-                    db,
-                    deleted_by,
-                    crate::core::shard::capture::Op::Delete {
-                        table: self.schema.name.clone(),
-                        old: crate::core::shard::capture::image_of_row(row),
-                    },
-                );
+                crate::core::shard::capture::record(db, deleted_by, self.gone_row(row));
             }
             #[cfg(feature = "logical_replication")]
             if streaming
@@ -9192,14 +9205,7 @@ impl<S: StorageIO> Table<S> {
                     if crate::core::shard::capture::active()
                         && let Some(db) = crate::core::shard::capture::database_of_scope(&self.cache_scope)
                     {
-                        crate::core::shard::capture::record(
-                            db,
-                            written_by,
-                            crate::core::shard::capture::Op::Delete {
-                                table: self.schema.name.clone(),
-                                old: crate::core::shard::capture::image_of_row(&row),
-                            },
-                        );
+                        crate::core::shard::capture::record(db, written_by, self.gone_row(&row));
                     }
                     #[cfg(feature = "logical_replication")]
                     if crate::core::cdc::active()
@@ -9315,15 +9321,15 @@ impl<S: StorageIO> Table<S> {
             if crate::core::shard::capture::active()
                 && let Some(db) = crate::core::shard::capture::database_of_scope(&self.cache_scope)
             {
-                crate::core::shard::capture::record(
-                    db,
-                    written_by,
-                    crate::core::shard::capture::Op::Update {
-                        table: self.schema.name.clone(),
-                        old: crate::core::shard::capture::image_of_row(&row),
-                        new: crate::core::shard::capture::image_of_write(&row_write),
-                    },
-                );
+                use crate::core::shard::capture::{self, Op};
+                let table = self.schema.name.clone();
+                let new = capture::image_of_write(&row_write);
+                if self.schema.special.is_column_only() {
+                    capture::record(db, written_by, self.gone_row(&row));
+                    capture::record(db, written_by, Op::Insert { table, row: new });
+                } else {
+                    capture::record(db, written_by, Op::Update { table, old: capture::image_of_row(&row), new });
+                }
             }
             #[cfg(feature = "logical_replication")]
             if crate::core::cdc::active()

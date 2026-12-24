@@ -1,0 +1,221 @@
+//! An entry's writes to a column-only table, and the locks under which an
+//! entry meets this member's own work.
+//!
+//! **Its rows.** The table has no key, so the rows an entry deletes are named
+//! by what they held ([`Op::DeleteRows`](super::capture::Op)). They are kept
+//! until the entry ends or changes the schema and then found in one look at
+//! the table: which of two equal rows goes, or whether a row the same entry
+//! wrote is taken for the one it deleted, is all the same.
+//!
+//! **What moves its rows here.** A member keeps its rows where it likes: its
+//! own movers put them into row groups, on a follower as on the leader. An
+//! entry holds the table in ROW EXCLUSIVE to its commit, as a statement does,
+//! which the movers' SHARE excludes. The one mover that works beside writers
+//! may hold a row the entry deletes: it is waited for, and the entry begins
+//! again.
+//!
+//! **A layout that is not decided.** Under certified replication a session
+//! here may have changed a table's schema in a transaction that is not
+//! through. Rows written into that layout would be lost with it, or lie in it
+//! wrongly: the entry waits until the transaction is undone. It never
+//! commits: its write set clashes with every row written to the table
+//! (`certify::layout_key`).
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use rclite::Arc;
+
+use super::capture::{Op, RowBound, RowDigest};
+use super::certified;
+use crate::core::database::Database;
+use crate::core::mvcc::owner::{self, LockOwner, OwnerKind};
+use crate::core::mvcc::table_locks::TableMode;
+use crate::core::mvcc::TxId;
+
+/// How often a wait is looked at again, and how often it is told of.
+const LOOK: Duration = Duration::from_millis(2);
+const ASK: Duration = Duration::from_millis(100);
+const TELL: Duration = Duration::from_secs(10);
+
+/// What one try of an entry does to column-only tables.
+pub(super) struct Rows<'a> {
+    db: &'a Arc<Database>,
+    tx: TxId,
+    /// Whether a table it writes is column-only (and held), by name.
+    held: HashMap<String, bool>,
+    /// The rows to delete, not looked for yet.
+    #[allow(clippy::type_complexity)]
+    gone: Vec<(&'a str, &'a [RowDigest], &'a [RowBound])>,
+}
+
+impl<'a> Rows<'a> {
+    pub(super) fn new(db: &'a Arc<Database>, tx: TxId) -> Rows<'a> {
+        Rows { db, tx, held: HashMap::new(), gone: Vec::new() }
+    }
+
+    /// Before a row is written to `table`: a column-only one is held from
+    /// here to the transaction's end.
+    pub(super) async fn hold(&mut self, table: &str) -> Result<(), String> {
+        if self.held.contains_key(table) {
+            return Ok(());
+        }
+        let only = self.db.schema_view(table).is_some_and(|v| v.schema().special.is_column_only());
+        if only {
+            let (db, tx) = (self.db, self.tx);
+            let asked = owner::under(&db.transactions, tx, OwnerKind::Block, async {
+                Box::pin(db.table_for(table, owner::current(), TableMode::RowExclusive)).await.map(drop)
+            });
+            let mut asked = std::pin::pin!(asked);
+            let begun = tokio::time::Instant::now();
+            let mut told = begun;
+            loop {
+                tokio::select! {
+                    biased;
+                    done = &mut asked => break done?,
+                    _ = tokio::time::sleep(ASK) => {
+                        if certified::enabled() {
+                            give_way(db, tx, table);
+                        }
+                        if told.elapsed() >= TELL {
+                            told = tokio::time::Instant::now();
+                            log::warn!(
+                                "raft apply: \"{table}\" is held by another transaction of this member; the entry has waited {} s for it",
+                                begun.elapsed().as_secs()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        self.held.insert(table.to_string(), only);
+        Ok(())
+    }
+
+    /// The rows `rows` of `table` are to go: when the entry's writes are in.
+    pub(super) fn delete(&mut self, table: &'a str, rows: &'a [RowDigest], bounds: &'a [RowBound]) {
+        self.gone.push((table, rows, bounds));
+    }
+
+    /// Deletes what is to go. Before a schema change of the entry's, and at
+    /// its end.
+    pub(super) async fn flush(&mut self) -> Result<(), String> {
+        for (table, rows, bounds) in std::mem::take(&mut self.gone) {
+            self.hold(table).await?;
+            self.delete_now(table, rows, bounds).await?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "columnar")]
+    async fn delete_now(&self, table: &str, rows: &[RowDigest], bounds: &[RowBound]) -> Result<(), String> {
+        use crate::core::columnar::store::{carried, named};
+        use crate::core::database::relation::Relation;
+        use crate::core::rql::conflict_wait;
+        let target = match self.db.relation(table) {
+            Some(Relation::Plain(t)) if t.schema.special.is_column_only() => t,
+            Some(_) => return Err(format!("{table} is no column-only table here (schemas diverged)")),
+            None => return Err(format!("{table} does not exist here (schemas diverged)")),
+        };
+        let (done, met) = conflict_wait::capture(Box::pin(named::delete_named(&target, rows, bounds, self.tx))).await;
+        let Err(e) = done else { return Ok(()) };
+        let mut message = format!("{table}: {e}");
+        if let Some(by) = met.blocker {
+            // It moves rows, and ends by itself. The entry begins again and
+            // finds them where they are then.
+            while carried::is_mover(self.db.id, by) && self.db.transactions.unfinished(by) {
+                tokio::time::sleep(LOOK).await;
+            }
+            // (Named, a certified entry has it give way.)
+            if !message.contains("(transaction ") {
+                message.push_str(&format!(" (transaction {by} got there first)"));
+            }
+        }
+        Err(message)
+    }
+
+    #[cfg(not(feature = "columnar"))]
+    async fn delete_now(&self, table: &str, _rows: &[RowDigest], _bounds: &[RowBound]) -> Result<(), String> {
+        Err(format!("{table} is a column-only table, which this build does not have"))
+    }
+
+    /// The entry is committed: rows that came to wait in a table's row files
+    /// go into its row groups when there are enough of them.
+    pub(super) async fn committed(&self) {
+        #[cfg(feature = "columnar")]
+        for (table, _) in self.held.iter().filter(|(_, only)| **only) {
+            if let Some(crate::core::database::relation::Relation::Plain(t)) = self.db.relation(table)
+                && crate::core::columnar::store::waiting(&*t).await.is_some()
+            {
+                crate::pgwire::declared_partition_statements::analytics::move_waiting_soon(self.db.clone(), table.clone());
+            }
+        }
+    }
+}
+
+/// Certified replication: waits until no other transaction of this member
+/// holds a table `ops` writes rows to in ACCESS EXCLUSIVE. One that changed
+/// the schema there cannot commit any more and is given up; its session
+/// undoes the change and lets go of the table.
+pub(super) async fn past_layouts(db: &Database, ops: &[Op], tx: TxId) {
+    if !certified::enabled() {
+        return;
+    }
+    let mut tables: Vec<&str> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Insert { table, .. } | Op::Delete { table, .. } | Op::Update { table, .. } | Op::DeleteRows { table, .. } => {
+                Some(table.as_str())
+            }
+            Op::Ddl { .. } => None,
+        })
+        .collect();
+    tables.sort_unstable();
+    tables.dedup();
+    for table in tables {
+        let begun = tokio::time::Instant::now();
+        let mut told = begun;
+        while let Some(by) = undecided_layout(db, tx, table) {
+            if told.elapsed() >= TELL {
+                told = tokio::time::Instant::now();
+                log::warn!(
+                    "certified replication: \"{table}\" is held by transaction {by} of this member, whose schema change is not undone \
+                     yet; the entry has waited {} s for it",
+                    begun.elapsed().as_secs()
+                );
+            }
+            tokio::time::sleep(LOOK).await;
+        }
+    }
+}
+
+/// Has who keeps the entry's `tx` from `table` let go of it, if it is a
+/// transaction whose own entry comes later in the log: it waits for its
+/// verdict, and that would wait for this one.
+fn give_way(db: &Database, tx: TxId, table: &str) {
+    let Some(me) = LockOwner::block(db.transactions.top_level(tx)) else { return };
+    if let Some(by) = db.row_locks.table_locks().conflicting_holder(me, table, TableMode::RowExclusive)
+        && (certified::is_waiting(db, by.id()) || certified::changes_schema(db, by.id()))
+    {
+        certified::doom_transaction(db, by.id());
+    }
+}
+
+/// Who has changed the layout of `table`, holding it in ACCESS EXCLUSIVE,
+/// beside the entry's `tx`: given up.
+fn undecided_layout(db: &Database, tx: TxId, table: &str) -> Option<TxId> {
+    let me = LockOwner::block(db.transactions.top_level(tx))?;
+    let locks = db.row_locks.table_locks();
+    let by = locks.conflicting_holder(me, table, TableMode::RowExclusive)?;
+    if !locks.holds(by, table).contains(TableMode::AccessExclusive) {
+        return None;
+    }
+    // Aborted, it still holds the table until the change is undone.
+    let root = by.id();
+    let aborted = db.transactions.outcome(root) == crate::core::mvcc::TxOutcome::Aborted;
+    if !aborted && db.block_ddl_len(root) == 0 && !certified::changes_schema(db, root) {
+        return None;
+    }
+    certified::doom_transaction(db, root);
+    Some(root)
+}

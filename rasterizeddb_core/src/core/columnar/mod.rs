@@ -17,6 +17,8 @@
 
 pub mod bits;
 pub mod chunk;
+#[cfg(feature = "sharding_raft")]
+pub mod digest;
 pub mod exec;
 pub mod group;
 pub mod marks;

@@ -2557,7 +2557,9 @@ async fn shard_admin_here(database: &Arc<Database>, admin: &ShardAdmin) -> Resul
             })
             .await?;
             Box::pin(shard_admin(database, &ShardAdmin::MemberAddress { id, address: address.clone() })).await?;
+            crate::core::shard::members::may_join(id).await?;
             raft_apply::change_members(|c, _| Ok(!c.voters.contains(&id) && c.learners.insert(id))).await?;
+            crate::core::shard::members::settle();
             Ok(format!("member {id} at {address} follows the group as a learner; SHOW SHARD MEMBERS says how far"))
         }
         #[cfg(feature = "sharding_raft")]

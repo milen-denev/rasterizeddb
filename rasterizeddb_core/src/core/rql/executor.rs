@@ -26877,7 +26877,7 @@ async fn move_ahead_of_layout(
 ) -> Result<(), String> {
     let held = database.block_holds_rows(name);
     if !held {
-        Box::pin(crate::pgwire::declared_partition_statements::analytics::move_waiting(database, name))
+        Box::pin(crate::pgwire::declared_partition_statements::analytics::move_waiting_here(database, name))
             .await
             .map_err(|(_, e)| e)?;
     }
@@ -26888,7 +26888,7 @@ async fn move_ahead_of_layout(
     // (Where a Raft group keeps the rows in the row files, the caller has
     // refused the change if there are any.)
     let now = table.visibility_now_for(tx);
-    if rows_go_to_groups() && crate::core::columnar::store::stored::any_waiting(table, &now).await.map_err(|e| e.to_string())? {
+    if rows_go_to_groups(database, tx) && crate::core::columnar::store::stored::any_waiting(table, &now).await.map_err(|e| e.to_string())? {
         return Err(format!(
             "could not serialize access: rows were written to \"{name}\" after this transaction's snapshot; run it again"
         ));
@@ -26898,14 +26898,18 @@ async fn move_ahead_of_layout(
 }
 
 /// Whether rows that wait in a column-only table's row files are moved into
-/// its row groups. In a shard's Raft group they stay where they are.
+/// its row groups. In a Raft group with a member that leaves them there they
+/// stay where they are; what `tx` applies of its log, every member can do.
 #[cfg(feature = "columnar")]
-fn rows_go_to_groups() -> bool {
+fn rows_go_to_groups(database: &Database, tx: TxId) -> bool {
     #[cfg(feature = "sharding_raft")]
-    let stay = crate::core::shard::capture::active();
+    let go = crate::core::shard::raft_apply::is_applying(database.id, tx) || crate::core::shard::members::rows_may_move();
     #[cfg(not(feature = "sharding_raft"))]
-    let stay = false;
-    !stay
+    let go = {
+        let _ = (database, tx);
+        true
+    };
+    go
 }
 
 /// Refuses `table` from now on to a snapshot older than `tx`, which changes
@@ -26966,7 +26970,7 @@ async fn execute_alter_table_action(
         // (In a shard's Raft group its rows stay in the row files, whose
         // rewrite is refused while there are any: `rewrite_rows`.)
         #[cfg(feature = "columnar")]
-        let in_groups = rows_go_to_groups();
+        let in_groups = rows_go_to_groups(database, tx);
         #[cfg(feature = "columnar")]
         let row_count = if in_groups && table.schema.special.is_column_only() && matches!(plan.action, AlterAction::AddColumn { .. }) {
             // (`stores_json_whole` has it stored whole here.)
@@ -28914,10 +28918,10 @@ async fn execute_alter_table_action(
                     let schema_alone = false;
                     #[cfg(feature = "columnar")]
                     if schema_alone {
-                        if !rows_go_to_groups() && row_count > 0 {
+                        if !rows_go_to_groups(database, tx) && row_count > 0 {
                             return ddl_error(&format!(
                                 "0A000: ALTER TABLE … DROP NOT NULL is not supported on column-only table \"{}\" while rows wait in its \
-                                 row files: in a Raft group they are not moved into row groups",
+                                 row files: they are not moved into row groups until every member of the Raft group runs 1.2.10",
                                 plan.table_name
                             ));
                         }
@@ -36320,10 +36324,7 @@ impl LockingRead {
                 .ok_or_else(|| no_such_relation(&self.table))?;
             let under = seen.skipping(skip);
             let write = Box::pin(crate::core::row::table::lock_rows_routed(&table, &mut named, &under, own));
-            #[cfg(feature = "logical_replication")]
-            let done = crate::core::cdc::unstreamed(write).await;
-            #[cfg(not(feature = "logical_replication"))]
-            let done = write.await;
+            let done = crate::core::columnar::store::carried::carried(write).await;
             match done {
                 Ok(all) => locked = all,
                 Err(e) => return Ok(Some(ddl_error(&e.to_string()))),
@@ -36382,11 +36383,8 @@ impl LockingRead {
                     None,
                     rows.written.as_ref(),
                 ));
-                // Nothing for a change stream, then.
-                #[cfg(feature = "logical_replication")]
-                let locked = crate::core::cdc::unstreamed(write).await;
-                #[cfg(not(feature = "logical_replication"))]
-                let locked = write.await;
+                // Nothing for a change stream, then, nor for a Raft group.
+                let locked = crate::core::columnar::store::carried::carried(write).await;
                 match locked {
                     Ok(n) if n < chunk.len() as u64 => return Ok(None),
                     Ok(_) => {}

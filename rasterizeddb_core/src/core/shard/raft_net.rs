@@ -100,7 +100,9 @@ impl RastcpTransport {
             crate::core::sync_path::sync_dir(dir).map_err(io)?;
         }
         *learned = next;
+        drop(learned);
         self.clients.lock().unwrap().remove(&id);
+        super::members::forget(id);
         Ok(())
     }
 
@@ -151,8 +153,11 @@ impl Transport for Sender {
         tokio::spawn(async move {
             let bytes = encode_message(&message);
             // Bounded: a peer that never answers must not hold a send (and
-            // its cached client) for ever; the next send dials again.
-            let sent = tokio::time::timeout(SEND_TIMEOUT, async {
+            // its cached client) for ever; the next send dials again. A
+            // large entry has the time its bytes take: given up on halfway,
+            // it was sent again from its start, and never arrived.
+            let most = SEND_TIMEOUT + std::time::Duration::from_secs((bytes.len() >> 22) as u64);
+            let sent = tokio::time::timeout(most, async {
                 let c = t.client(to).await?;
                 c.send(&bytes).await.map(|_| ()).map_err(|e| e.to_string())
             })
@@ -184,6 +189,9 @@ pub async fn serve(net: RaftNet, group: Group) -> std::io::Result<()> {
             // A peer fetching a snapshot this node built.
             if data.starts_with(super::raft_snapshot::CHUNK_MAGIC) {
                 return tokio::task::spawn_blocking(move || super::raft_snapshot::serve_chunk(&data)).await.unwrap_or_default();
+            }
+            if data.starts_with(super::members::QUESTION) {
+                return super::members::answer();
             }
             match decode_message(&data) {
                 Ok(m) => group.deliver(m).await,
