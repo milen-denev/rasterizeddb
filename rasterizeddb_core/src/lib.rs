@@ -626,9 +626,10 @@ pub fn set_auto_compact_time_share_pct(pct: u64) {
 }
 
 /// How long an automatic compaction keeps retrying the log checkpoint (with
-/// its table stopped) before it keeps the file tails instead of giving them
-/// back, in milliseconds. Default: 250. 0 never checkpoints: the tails are
-/// always kept (the space stays reusable) and no flush runs under the lock.
+/// its table stopped) before it cuts the files without one, in milliseconds.
+/// Default: 250. 0 never checkpoints and never cuts: no flush runs under the
+/// lock, and the tails are always kept (the rows' space stays reusable, the
+/// pointer file only grows).
 /// An operator's `VACUUM FULL` is not bounded by it.
 #[inline]
 pub fn auto_compact_checkpoint_wait_ms() -> u64 {

@@ -3985,7 +3985,7 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         hot: true,
         set_with: "SET CONFIG auto_compact.checkpoint_wait_ms = 250",
         options: "",
-        help: "how long an automatic compaction retries the log checkpoint, its table stopped, before keeping the file tails; 0 never checkpoints",
+        help: "how long an automatic compaction retries the log checkpoint, its table stopped, before cutting the files without one; 0 never checkpoints and never cuts them, so the pointer file only grows",
     },
     ConfigKey {
         section: "storage",

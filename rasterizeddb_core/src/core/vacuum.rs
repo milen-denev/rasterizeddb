@@ -1254,7 +1254,8 @@ pub struct CompactReport {
     /// into the front of the files, but the tail stays allocated.
     pub truncation_unsupported: bool,
     /// Why the tails were kept although the provider could have truncated
-    /// them — the log could not be checkpointed. `VACUUM FULL` still succeeds
+    /// them: a copy of the files was being taken, a load was bypassing the
+    /// log, the log failed, or the wait for it is set to 0. `VACUUM FULL` still succeeds
     /// and tells its client with a WARNING (SQLSTATE 01000).
     pub truncation_skipped: Option<&'static str>,
 }
@@ -1414,8 +1415,8 @@ pub struct VacuumStats {
     pub last_live_bytes: AtomicU64,
     pub last_reclaimed_bytes: AtomicU64,
     pub total_reclaimed_bytes: AtomicU64,
-    /// `VACUUM FULL` runs that compacted but could not give the space back,
-    /// because the log could not be checkpointed.
+    /// `VACUUM FULL` runs that compacted but could not give the space back
+    /// ([`CompactReport::truncation_skipped`]).
     pub full_untruncated: AtomicU64,
     /// Ticks of the background service that panicked and were caught. Each
     /// one is a scan that did not happen; a count that keeps rising means the

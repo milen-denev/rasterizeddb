@@ -380,8 +380,8 @@ struct Args {
     auto_compact_time_share_pct: Option<u64>,
 
     /// How long an automatic compaction retries the log checkpoint, its table
-    /// stopped, before keeping the file tails (default: 250; 0 never
-    /// checkpoints)
+    /// stopped, before cutting the files without one (default: 250; 0 never
+    /// checkpoints and never cuts them, so the pointer file only grows)
     #[arg(long = "auto-compact-checkpoint-wait-ms", value_name = "MS")]
     auto_compact_checkpoint_wait_ms: Option<u64>,
 
