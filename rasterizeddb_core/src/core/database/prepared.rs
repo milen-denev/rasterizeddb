@@ -315,7 +315,11 @@ impl Database {
         // What only memory holds of it, before the line that will say it is
         // there. All its statements have ended: it takes no more locks.
         let dir = self.prepared_dir()?;
-        let kept = Kept { locks: self.row_locks.held_by_block(tx), changes: self.changes_of(tx) };
+        let kept = Kept {
+            locks: self.row_locks.held_by_block(tx),
+            changes: self.changes_of(tx),
+            statements: self.replication.copy_capture(&self.members_of(tx)),
+        };
         let named = held::write(&dir, tx, &kept)
             .map_err(|e| format!("58030: the transaction's locks could not be kept for its outcome: {e}"))
             .and_then(|()| self.name_prepared(tx, gid, in_use, keep));
@@ -417,7 +421,6 @@ impl Database {
         Some((certified::noted(self, &members).unwrap_or(u64::MAX), capture::encode(&command)))
     }
 
-    #[cfg(feature = "sharding_raft")]
     fn members_of(&self, tx: TxId) -> Vec<(TxId, bool)> {
         let family = self.transactions.family_of(tx).into_iter();
         family.map(|id| (id, self.transactions.outcome(id) != TxOutcome::Aborted)).collect()
@@ -595,6 +598,7 @@ impl Database {
             if !running() {
                 return Err(gone());
             }
+            let unsent = !self.statements_ready(tx);
             crate::core::shard::clock::note_decided(self.id, tx, at);
             match self.commit_written_transaction(tx) {
                 Ok(family) => {
@@ -615,9 +619,7 @@ impl Database {
                     }
                 }
             }
-            if tx < self.transactions.opened_at() {
-                self.note_unsent(gid);
-            }
+            self.note_unsent(gid, unsent, tx < self.transactions.opened_at());
         } else if !commit {
             if committed() {
                 return Err(format!("55000: prepared transaction \"{gid}\" has been committed; COMMIT PREPARED ends it"));
@@ -681,18 +683,40 @@ impl Database {
         said
     }
 
-    /// A transaction prepared before this start has committed: what
-    /// statement replication and change streams had gathered of it was in
-    /// memory, and is gone.
-    fn note_unsent(&self, gid: &str) {
-        if self.replication.is_active() {
+    /// Before a COMMIT PREPARED: `tx`'s statements where the commit takes
+    /// them from for the peers. A restart emptied that, or an attempt before
+    /// this one took them. `false` when they were not kept.
+    fn statements_ready(&self, tx: TxId) -> bool {
+        if !self.replication.is_active() {
+            return true;
+        }
+        let kept = self.prepared_dir().and_then(|dir| held::read(&dir, tx).map_err(|e| e.to_string()));
+        if let Err(e) = &kept {
+            log::error!("the statements of prepared transaction {tx} could not be read: {e}");
+        }
+        match kept.ok().flatten().and_then(|kept| kept.statements) {
+            Some(statements) => self.replication.put_capture_back(tx, &self.members_of(tx), statements),
+            // Of this run, they are still where they were gathered.
+            None => return tx >= self.transactions.opened_at(),
+        }
+        true
+    }
+
+    /// A prepared transaction has committed: says what will not get it.
+    /// `statements`: the peers, as nothing was kept for them. `earlier_run`:
+    /// it was prepared before this start, and what the change streams had
+    /// gathered of it was in memory, and is gone.
+    fn note_unsent(&self, gid: &str, statements: bool, earlier_run: bool) {
+        if statements {
             self.replication.note_capture_failure(format!(
-                "Prepared transaction \"{gid}\" was committed after a restart; its statements were in memory, and the peers \
-                 will not receive them"
+                "Prepared transaction \"{gid}\" was committed after a restart, and its statements had not been kept (it was \
+                 prepared by a server older than 1.2.10, or while replication was off); the peers will not receive them"
             ));
         }
+        #[cfg(not(feature = "logical_replication"))]
+        let _ = earlier_run;
         #[cfg(feature = "logical_replication")]
-        if crate::core::cdc::active() {
+        if earlier_run && crate::core::cdc::active() {
             log::error!("prepared transaction \"{gid}\" was committed after a restart: the change streams do not carry it");
         }
     }

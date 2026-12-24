@@ -265,6 +265,43 @@ async fn a_transaction_ended_under_its_name_is_never_said_to_be_committed() {
     assert_eq!(outcomes(&db, &ids), [Aborted; 4]);
 }
 
+/// Its statements reach the peers also when it commits after a restart, or
+/// at a second attempt, once and in their order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn its_statements_are_sent_after_a_restart() {
+    fn replicating(db: &Database) {
+        let config = crate::replication::ReplicationConfig { node_id: 1, ..Default::default() };
+        db.replication.set_config(config).unwrap();
+        db.open_replication_storage().unwrap();
+        db.replication.set_active(true);
+    }
+    for restart in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(dir.path()).await;
+        replicating(&db);
+        for gid in ["kept", "undone"] {
+            let ids = block(&db);
+            for (tx, sql) in [(ids.root, "one"), (ids.nested, "two"), (ids.undone, "never"), (ids.root, "three")] {
+                db.replication.note_statement(tx, &format!("{gid} {sql}"), Some("t"));
+            }
+            db.prepare_transaction(ids.root, gid, || Ok(())).unwrap();
+        }
+        if restart {
+            db = reopened(db, dir.path()).await;
+            replicating(&db);
+        }
+        let before = db.replication.local_seq();
+        db.finish_prepared("undone", false, None, || {}).unwrap();
+        db.finish_prepared("kept", true, None, || {}).unwrap();
+        assert_eq!(db.replication.local_seq(), before + 1, "restart {restart}");
+        let sent = db.replication.log().unwrap().read_after(1, before, 10, 1 << 20).unwrap().0;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].statements, ["kept one", "kept two", "kept three"]);
+        assert_eq!(sent[0].tables, ["t"]);
+        assert_eq!(db.replication.open_captures(), 0);
+    }
+}
+
 /// A commit that could not be written down is finished by the next COMMIT
 /// PREPARED, and is not taken back by a ROLLBACK PREPARED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
