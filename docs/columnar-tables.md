@@ -13,13 +13,13 @@ There are two kinds, chosen per table:
 | Kind | How to make it | What is stored | Use it for |
 |---|---|---|---|
 | Columnar | `CREATE TABLE t (…) USING columnar` | The normal row files **and** a column copy of them | A table that is updated and looked up by key, and is also reported on |
-| Column-only | `CREATE TABLE t (…) USING column_only` | The columns alone | Rows that are written once and never changed: events, logs, measurements, closed orders |
+| Column-only | `CREATE TABLE t (…) USING column_only` | The columns alone | Rows that are written once and seldom changed: events, logs, measurements, closed orders |
 
 `ALTER TABLE t SET ACCESS METHOD columnar` (or `column_only`, or `heap`) changes an existing
 table. Changing a column-only table to `heap` or `columnar` writes every row back into row
 files, one row at a time, so it takes as long as inserting them did; it cannot run inside a
-`BEGIN … COMMIT` block (`25001`). A table with a primary key, a unique constraint, a foreign key
-or an index cannot become column-only (`0A000`).
+`BEGIN … COMMIT` block (`25001`). A table with a primary key, a unique constraint or an
+index cannot become column-only (`0A000`).
 
 Other ways to get one:
 
@@ -55,26 +55,25 @@ we measured took roughly a tenth of the space it takes in normal tables.
 What it takes:
 
 - `INSERT` (single rows, `INSERT … SELECT`, `RETURNING`), `COPY`, `IMPORT CRDB`.
-- `DELETE`, with or without a `WHERE`, and `TRUNCATE`. Both can be rolled back.
-- `CHECK`, `NOT NULL`, `DEFAULT`, sequences, generated columns, and `BEFORE INSERT` triggers.
+- `UPDATE`, `DELETE` and `MERGE` as a row table takes them: any `SET` and `WHERE`, `FROM` and `USING`,
+  subqueries, `RETURNING`, `WHERE CURRENT OF`, in every isolation level and under row-level security.
+  See [Changing rows](#changing-rows).
+- `SELECT … FOR UPDATE` and `FOR SHARE`, with `NOWAIT` and `SKIP LOCKED`. See
+  [Locking rows](#locking-rows).
+- `TRUNCATE`, which can be rolled back.
+- `CHECK`, `NOT NULL`, `DEFAULT`, sequences, generated columns, and triggers of every kind.
+- Foreign keys to other tables, with every `ON DELETE` and `ON UPDATE` action. A change of the
+  referenced table looks through the key's column: there is no index to find the rows by.
 - The `ALTER TABLE` clauses under [Changing the table](#changing-the-table).
 - `SELECT`, with the exceptions under [Queries](#queries).
 
 What it refuses (SQLSTATE `0A000` unless given):
 
-- `UPDATE`, and `MERGE` that updates.
-- Primary keys, unique constraints, foreign keys and indexes. `ON CONFLICT` with a target
-  (`42P10`): there is no key to conflict on.
-- `DELETE … RETURNING`, and a `DELETE` whose condition holds a correlated subquery (`XX000`) or
-  something the columnar engine does not compute, such as `random()`, a value inside a JSON
-  document, or a comparison of a geometric, `tsvector` or vector column. Conditions on arrays,
-  `JSONB`, ranges, bit strings, `TIME` and `INTERVAL` work, and so does
-  `DELETE … WHERE id IN (SELECT …)`.
-- `DELETE … USING` (`XX000`) when the table has a column of a type other than integers, `NUMERIC`,
-  text, booleans, dates, timestamps and UUIDs.
+- Primary keys, unique constraints and indexes. `ON CONFLICT` with a target (`42P10`): there is no
+  key to conflict on. No foreign key of another table can name it either.
 - `ALTER TABLE` that would rewrite the rows (see below).
-- Row triggers on `UPDATE` or `DELETE`.
-- `SELECT … FOR UPDATE` or `FOR SHARE` (`XX000`), and the columns `ctid` (`42703`) and `xmin` (`XX000`).
+- The columns `ctid` (`42703`) and `xmin`.
+- `UPDATE` of the table that holds the settled rows of a [settling table](settling-tables.md).
 
 `JSON` and `JSONB` columns are stored and read like the others. On a server that keeps JSON in
 shadow tables (`--json-shadow-tables`), column-only and analytics tables still store their documents
@@ -107,6 +106,35 @@ as `WHERE id = '…'` (a number, a timestamp, a text or a uuid such as UUIDv7) r
 groups whose range can hold the value: usually one. Random ids (UUIDv4) fall in every
 group's range and every group is read.
 
+### Changing rows
+
+An `UPDATE`, and a `DELETE` with `RETURNING`, takes the rows it matches out of their column groups:
+they are marked as deleted there and are ordinary waiting rows from then on, until the background move
+writes them into new groups. A plain `DELETE` marks the rows and writes nothing else. So the cost of a
+change is that of the same change of a row table, plus reading the groups that can hold a match, and a
+table whose every row is changed often is better a `columnar` one. The space of the old rows comes back
+when their groups are written again, in the background.
+
+- A condition the columnar engine does not compute, such as `random()`, a value inside a JSON
+  document, or a correlated subquery, takes every row of the table out of the groups. That is done for
+  tables of up to `RDB_COLUMN_ONLY_FALLBACK_ROWS` rows, and refused with `0A000` over that.
+- An `UPDATE` of a foreign key's column by an expression is checked once the rows are written; the
+  statement fails and changes nothing if a new value has no parent.
+
+### Locking rows
+
+`FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE` lock by writing the rows again as the
+transaction's own. It differs from a row table, and from PostgreSQL, in this:
+
+- All four are exclusive: two sessions cannot hold `FOR SHARE` of one row at once.
+- Rows that are equal in every column (floating-point ones aside) are locked together.
+- A `REPEATABLE READ` transaction that writes a row another has locked since its snapshot gets
+  `40001`, also when the other changed nothing.
+- With `RDB_COLUMN_ONLY_DELETE_MARKS=0`, or `analytics.delete_marks` off, whole groups are locked.
+- It is refused (`0A000`) in a join, through a view, and through a partitioned table when more than one
+  column-only partition can hold the rows. Inside a subquery it needs a `BEGIN … COMMIT` block over the
+  native protocol.
+
 ### Changing the table
 
 A column-only table takes these `ALTER TABLE` clauses. None of them rewrites the rows:
@@ -116,16 +144,16 @@ A column-only table takes these `ALTER TABLE` clauses. None of them rewrites the
 - `DROP COLUMN`, but not of the last column (`0A000`). The space of its values comes back when their
   row groups are written again, not at once.
 - `SET DEFAULT` and `DROP DEFAULT`, `SET NOT NULL` and `DROP NOT NULL`.
-- `ADD CHECK`, `VALIDATE CONSTRAINT` and `DROP CONSTRAINT`.
+- `ADD CHECK`, `ADD FOREIGN KEY`, `VALIDATE CONSTRAINT` and `DROP CONSTRAINT`.
 - `ADD GENERATED … AS IDENTITY`, `SET GENERATED` and `DROP IDENTITY`.
 - `SET STATISTICS`, `SET STORAGE` and `SET COMPRESSION`.
 - `RENAME COLUMN`, `RENAME TO` and `SET ACCESS METHOD`.
 
-`SET NOT NULL` and `ADD CHECK` look at the rows that are there first, and fail with `23502` or `23514`
-if one does not fit. `ADD CHECK` judges the rows one by one, so its time grows with their number.
+`SET NOT NULL`, `ADD CHECK` and `ADD FOREIGN KEY` look at the rows that are there first, and fail with
+`23502`, `23514` or `23503` if one does not fit. `ADD CHECK` judges the rows one by one, so its time grows with their number.
 
 These are refused with `0A000`: `ADD COLUMN` with a default, `NOT NULL` or a generated value,
-`ALTER COLUMN … TYPE`, and adding a key, a unique constraint, a foreign key or an index. For a new
+`ALTER COLUMN … TYPE`, and adding a primary key, a unique constraint or an index. For a new
 column or another type, change the table to `heap` first, then change it back. An `ALTER TABLE` that
 fails changes nothing, also when it has several actions.
 
@@ -228,7 +256,7 @@ CREATE ANALYTICS TABLE events (
 | `time_unit` | off | For a `BIGINT` time column: what it counts since 1970-01-01 UTC, `'seconds'`, `'milliseconds'` or `'microseconds'`. Fixed when the table is made. |
 | `partition_interval` | chosen by the server | The time each partition covers (`'1 day'`, `'1 month'`, …), at least one minute, whole days for a `DATE` column, and whole units of `time_unit`. Unset, the server starts at 7 days and picks a length from one hour to one year by how many rows arrive. Partitions are made as rows arrive, and stay if the statement that needed them is rolled back. |
 | `columnar_after` | `'7 days'` | A partition older than this has all its rows in the column copy (it stays updatable). Larger numbers of rows are written there sooner, at any age. |
-| `column_only_after` | off | A partition older than this becomes column-only. The age counts from the end of the time the partition covers. `'0'` makes every partition column-only from the moment it is made: loads are written straight into column groups and no row copy is ever kept. The table then takes no `UPDATE`, no key and no index. |
+| `column_only_after` | off | A partition older than this becomes column-only. The age counts from the end of the time the partition covers. `'0'` makes every partition column-only from the moment it is made: loads are written straight into column groups and no row copy is ever kept. The table then takes no primary key, no unique constraint and no index. |
 | `retention` | off | A partition wholly older than this is dropped. |
 | `partition_by`, `partitions` | off, 8 | A second level under each time partition: rows are split by the hash of this column into this many parts (2 to 256). Use it for a tenant id. The column is an integer, text or UUID. Fixed when the table is made. |
 | `row_group_size` | 122,880 | Rows per column group, 1,024 to 122,880. Smaller groups use less memory to write and are skipped more precisely; larger ones compress better. |
@@ -249,14 +277,14 @@ Statements for these tables:
 | `SUMMARIZE events` | Gives a summary of every column. |
 
 Once one partition is column-only, the limits of a column-only table hold for the whole table's
-`ALTER TABLE` and `CREATE INDEX`, and an `UPDATE` that reaches such a partition is refused.
-`DELETE` works.
+`ALTER TABLE` and `CREATE INDEX`. `UPDATE` and `DELETE` work in every partition, also an `UPDATE` that
+moves a row to another one.
 
 ### A table with a primary key cannot become column-only
 
 An analytics table may have a primary key; the key must include the time column, and the
 `partition_by` column if there is one. But a column-only table has no keys. So `column_only_after`
-is refused (`0A000`) on a table with a primary key, a unique constraint, an index or a foreign key,
+is refused (`0A000`) on a table with a primary key, a unique constraint or an index,
 and adding one of these to a table that has `column_only_after` set is refused too. It is also refused
 on a table that keeps a JSON column in a shadow table (`--json-shadow-tables`), until
 `ALTER TABLE … SET (json_storage = inline)`. Analytics tables made since 1.2.10 store their documents
@@ -357,10 +385,10 @@ have calls for both. See [crdb-files.md](crdb-files.md).
 
 | Setup | What happens to a column-only table |
 |---|---|
-| Replica by statements ([replication.md](replication.md)) | Every statement is replayed on the replica, which keeps its own column groups. A `COPY` or a large `INSERT … SELECT` is loaded directly on the node that runs it and sent to the replica as `INSERT` statements. An `IMPORT CRDB` sends its rows as `INSERT` statements. `EXPORT CRDB … DRAIN` is refused (`0A000`), because the table has no key to name the drained rows by. When several nodes write one analytics table, set `partition_interval`, so that they make the same partitions, and keep `retention` longer than the longest replication lag. |
-| Shard with Raft ([high-availability.md](high-availability.md)) | Rows stay in the row files on every node and are not moved into column groups, so the table is correct on every node but takes the space of a normal table. `COPY` and `IMPORT CRDB` go row by row. `DELETE`, with or without a `WHERE`, and `EXPORT CRDB … DRAIN` are refused (the table has no key a follower could find the rows by): empty it with `TRUNCATE`, or drop a partition. `ADD COLUMN` and `DROP NOT NULL` are refused (`0A000`) while the table has rows. |
+| Replica by statements ([replication.md](replication.md)) | Every statement is replayed on the replica, which keeps its own column groups. Bring every node to 1.2.10 before the first `UPDATE` of a column-only table: a 1.2.9 node refuses it, and its stream stops there. A `COPY` or a large `INSERT … SELECT` is loaded directly on the node that runs it and sent to the replica as `INSERT` statements. An `IMPORT CRDB` sends its rows as `INSERT` statements. `EXPORT CRDB … DRAIN` is refused (`0A000`), because the table has no key to name the drained rows by. When several nodes write one analytics table, set `partition_interval`, so that they make the same partitions, and keep `retention` longer than the longest replication lag. |
+| Shard with Raft ([high-availability.md](high-availability.md)) | Rows stay in the row files on every node and are not moved into column groups, so the table is correct on every node but takes the space of a normal table. `COPY` and `IMPORT CRDB` go row by row. `UPDATE`, `DELETE`, with or without a `WHERE`, and `EXPORT CRDB … DRAIN` are refused (the table has no key a follower could find the rows by): empty it with `TRUNCATE`, or drop a partition. `ADD COLUMN` and `DROP NOT NULL` are refused (`0A000`) while the table has rows. |
 | Certified replication ([certified-replication.md](certified-replication.md)) | A column-only table cannot be written: certified replication writes only tables with a primary key or a unique column, and a column-only table has neither. Every `INSERT`, `COPY` and load fails at its commit with `0A000` and stores nothing. Use `USING columnar`, which keeps a key. |
-| Change stream ([logical-replication.md](logical-replication.md)) | Every inserted row is reported, including the rows of a `COPY` or an `IMPORT CRDB`. The background move into column groups reports nothing. A `DELETE` reports every row it deletes, read back from the column groups. Loads stay direct. The rows of one transaction are held in memory for the stream until it commits. |
+| Change stream ([logical-replication.md](logical-replication.md)) | Every inserted row is reported, including the rows of a `COPY` or an `IMPORT CRDB`. The background move into column groups reports nothing. A `DELETE` reports every row it deletes and an `UPDATE` every row it changes, old and new, read back from the column groups; a row lock reports nothing. Loads stay direct. The rows of one transaction are held in memory for the stream until it commits, so change millions of rows in parts while a slot exists. |
 
 With a Raft shard, loads into a column-only table take the row-by-row path and are several times
 slower than a direct load. With a replica by statements the load is direct on the node that runs it,
@@ -396,8 +424,8 @@ None is needed in normal use. The variables are read from the environment at sta
 | `RDB_COLUMNAR_REFREEZE=0` | on | A query that finds rows not yet in the column copy does not start a background refresh of it (a load still does). |
 | `RDB_COLUMNAR_RECLAIM=0` | on | Space freed by a delete is not given back by itself, but at the next load into the table or by the periodic sweep. This also turns off what `RDB_COLUMNAR_MERGE=0` does. |
 | `RDB_COLUMNAR_MERGE=0` | on | Small column groups are not put together, and those that lost many rows are not written again without them. |
-| `RDB_COLUMN_ONLY_DELETE_MARKS=0` | on | A `DELETE … WHERE` writes every group that holds a matching row again, as before 1.2.10. |
-| `RDB_COLUMN_ONLY_FALLBACK_ROWS` | 5,000,000 | The most rows a column-only table may have for a query the columnar engine does not run to be answered from a copy; `0` refuses such queries. |
+| `RDB_COLUMN_ONLY_DELETE_MARKS=0` | on | An `UPDATE` or a `DELETE … WHERE` writes every group that holds a matching row again, as before 1.2.10. |
+| `RDB_COLUMN_ONLY_FALLBACK_ROWS` | 5,000,000 | The most rows a column-only table may have for a query the columnar engine does not run to be answered from a copy, and for an `UPDATE` or `DELETE` with a condition it does not compute; `0` refuses both. |
 | `RDB_COLUMNAR_CRC=always` | first read | A column's checksum is verified at every read, not only the first time the server reads it. |
 
 Some have a setting that works without a restart and is kept over one. A superuser sets it in the
