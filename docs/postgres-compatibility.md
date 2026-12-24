@@ -1744,8 +1744,9 @@ the native protocol, and the MySQL and SQL Server front ends.
     role that may write a table but not read it needs SELECT on those
     columns, as in PostgreSQL. `*` and a whole row (`to_jsonb(t)`) read
     every column. `ON CONFLICT … DO UPDATE` needs UPDATE on what it sets.
-    `MERGE` needs SELECT on the whole target. Over the MySQL and SQL Server
-    protocols, what a write reads is not asked for.
+    `MERGE` needs SELECT on the whole target and on the columns of its source
+    that it names. Over the MySQL and SQL Server protocols, what a write reads
+    is not asked for.
   - `ALTER DEFAULT PRIVILEGES … ON TABLES|SEQUENCES|FUNCTIONS` applies to
     each new object of its kind.
   - A function runs with its caller's privileges, or its owner's when it

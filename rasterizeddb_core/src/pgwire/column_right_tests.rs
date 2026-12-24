@@ -321,3 +321,48 @@ async fn owners_foreign_keys_and_triggers() {
     ];
     all(&db, &mut s, "", &cases).await;
 }
+
+/// A `MERGE` asks for the columns of its source it names, and for those
+/// alone: under any clause, with its table's name and without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_reads_the_source_columns_it_names() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s).await;
+    tables(&db, &mut s, "").await;
+    for sql in [
+        "CREATE TABLE tg (id int primary key, v text)",
+        "INSERT INTO tg VALUES (1, 'x')",
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON tg TO r1, r4, r5",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("r1"));
+    let named = [
+        ("MERGE INTO tg USING emp e ON tg.id = e.id WHEN MATCHED THEN UPDATE SET v = e.name WHEN NOT MATCHED THEN INSERT VALUES (e.id, e.name)", false),
+        ("MERGE INTO tg USING emp ON tg.id = emp.id WHEN MATCHED THEN UPDATE SET v = name", false),
+        ("MERGE INTO tg USING emp AS e ON tg.id = 1 WHEN MATCHED AND e.id = 1 THEN DELETE", false),
+        ("MERGE INTO tg USING emp e ON tg.id = e.id WHEN MATCHED THEN UPDATE SET v = 'salary' RETURNING tg.v, e.name", false),
+        ("WITH w AS (SELECT 'q' AS q) MERGE INTO tg USING emp e ON tg.id = e.id WHEN MATCHED THEN UPDATE SET v = (SELECT q FROM w)", false),
+        ("MERGE INTO tg USING (SELECT id FROM emp) e ON tg.id = e.id WHEN MATCHED THEN DELETE", false),
+        ("MERGE INTO tg USING emp e ON tg.id = e.id WHEN MATCHED THEN UPDATE SET v = e.salary::text", true),
+        ("MERGE INTO tg USING emp e ON tg.id = e.id WHEN MATCHED THEN UPDATE SET v = salary::text", true),
+        ("MERGE INTO tg USING emp e ON tg.id = e.id AND salary > 1 WHEN MATCHED THEN DELETE", true),
+        ("MERGE INTO tg USING emp e ON tg.id = e.id WHEN MATCHED AND false AND e.salary > 1 THEN DELETE", true),
+        ("MERGE INTO tg USING emp e ON tg.id = e.id WHEN NOT MATCHED THEN INSERT VALUES (e.id, e.salary::text)", true),
+        ("MERGE INTO tg USING emp e ON tg.id = e.id WHEN MATCHED THEN UPDATE SET v = '1' RETURNING salary", true),
+        ("MERGE INTO tg USING emp e ON tg.id = e.id WHEN MATCHED THEN UPDATE SET v = '1' RETURNING e.*", true),
+        ("MERGE INTO tg USING emp e ON tg.id = e.id WHEN MATCHED THEN UPDATE SET v = '1' RETURNING *", true),
+        ("MERGE INTO tg USING (SELECT * FROM emp) e ON tg.id = e.id WHEN MATCHED THEN DELETE", true),
+    ];
+    all(&db, &mut s, "", &named).await;
+    // Every column by name, and one alone.
+    act_as(&mut s, Some("r4"));
+    all(&db, &mut s, "", &[("MERGE INTO tg USING emp e ON tg.id = e.id WHEN MATCHED THEN UPDATE SET v = '1' RETURNING *", false)]).await;
+    act_as(&mut s, Some("r5"));
+    let one = [
+        ("MERGE INTO tg USING emp e ON tg.id = e.id WHEN MATCHED THEN DELETE", false),
+        ("MERGE INTO tg USING emp e ON tg.id = e.id WHEN MATCHED THEN UPDATE SET v = e.name", true),
+    ];
+    all(&db, &mut s, "", &one).await;
+}
