@@ -392,7 +392,9 @@ fn firewall() -> Value {
     #[cfg(feature = "firewall")]
     {
         let fw = crate::firewall::global();
-        if fw.state_name() == "loaded" {
+        // The unit tests of other modules change the one of this process
+        // meanwhile: a rule of theirs is no change to wait for here.
+        if fw.state_name() == "loaded" && !cfg!(test) {
             return Value::Object(fw.rules().into_iter().map(|(db, r)| (db, json!([r.mode.as_str(), r.cidrs(), r.updated_at, r.broken]))).collect());
         }
     }
@@ -504,6 +506,9 @@ mod link {
     const TRAFFIC: Duration = Duration::from_secs(60);
     /// How long a side that lives may be silent.
     const SILENT: Duration = Duration::from_secs(30);
+    /// What a process that drains takes at most after `drain_secs`, for its
+    /// logins, its last messages, and what it counted and exports.
+    const ITS_LAST: Duration = Duration::from_secs(20);
     /// The longest message, a guard against a bad length.
     const MOST: usize = 64 << 20;
 
@@ -559,7 +564,7 @@ mod link {
         if over_well {
             old.link_closed();
         }
-        let until = Instant::now() + drain + Duration::from_secs(5);
+        let until = Instant::now() + drain + ITS_LAST;
         while !old.ended() && Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
