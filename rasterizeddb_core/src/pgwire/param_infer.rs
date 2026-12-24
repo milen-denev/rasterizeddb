@@ -902,6 +902,10 @@ fn column_oid(
                 && !crate::core::rql::nullable::is_hidden(&f.name)
                 && f.name.eq_ignore_ascii_case(name)
         }) {
+            // An `oid` is a `bigint` here.
+            if crate::core::rql::type_modifier::catalogue_type_of(field) == Some(26) {
+                return Some(26);
+            }
             let ty: DbType = super::reported_type_of(field, &schema.json_columns);
             return Some(ty.pg_oid() as i32);
         }

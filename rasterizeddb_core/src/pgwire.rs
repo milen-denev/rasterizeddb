@@ -8965,11 +8965,11 @@ async fn param_scratch_relations(
 ) -> io::Result<Result<Vec<(String, Vec<(String, i32)>)>, crate::core::cancel::CancelReason>> {
     let mut found: Vec<(String, Vec<(String, i32)>)> = Vec::new();
     // The catalogue relations it names, by their columns: `pg_type t …
-    // WHERE t.oid = $1` is a bigint, not the text a parameter with no
+    // WHERE t.oid = $1` is an oid, not the text a parameter with no
     // relation to read was taken for.
     for view in crate::core::rql::catalog_views::views_named(sql) {
         if let Some(columns) = crate::core::rql::catalog_views::columns_of(view) {
-            found.push((view.to_string(), columns.iter().map(|(n, t)| (n.to_string(), t.pg_oid() as i32)).collect()));
+            found.push((view.to_string(), crate::core::rql::wire_types::beside_a_parameter(view, columns)));
         }
     }
     // And the views it names, a written one too, whose columns no table has.

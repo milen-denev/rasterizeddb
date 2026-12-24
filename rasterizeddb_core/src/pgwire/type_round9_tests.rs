@@ -6,6 +6,7 @@
 use super::feature_round_tests::{db, ok, q};
 use super::owner_tests::session;
 use super::type_round_tests::{answers, said, storages};
+use super::untyped_param_tests::bound;
 
 const OF_ANY_LENGTH: &[&str] = &[
     "CREATE TABLE c1 (id int, c char(5), v varchar(9), t text){u}",
@@ -480,4 +481,32 @@ async fn the_rows_of_a_set_are_inserted() {
         ("INSERT INTO ins(i) SELECT unnest(a) FROM src RETURNING i", "1 / 2"),
     ])
     .await;
+}
+
+/// A parameter beside an `oid` is one, whether a table's column is, a
+/// catalogue's, or an expression of them; arithmetic makes a number of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parameter_beside_an_oid_is_one() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE po (id int, o oid, b bigint)").await;
+    ok(&db, &mut s, "INSERT INTO po VALUES (1, 5, 5), (2, 4000000000, 4000000000)").await;
+    for (sql, want) in [
+        ("SELECT id FROM po WHERE o = $1", &[26][..]),
+        ("SELECT id FROM po WHERE $1 < po.o", &[26]),
+        ("SELECT id FROM po WHERE o IN ($1, $2)", &[26, 26]),
+        ("SELECT id FROM po WHERE o = any($1)", &[1028]),
+        ("SELECT id FROM po WHERE b = $1 AND id = $2", &[20, 23]),
+        ("SELECT coalesce(o, $1) FROM po", &[26]),
+        ("INSERT INTO po VALUES ($1, $2, $3)", &[23, 26, 20]),
+        ("UPDATE po SET o = $1 WHERE id = $2", &[26, 23]),
+        ("SELECT relname FROM pg_class WHERE oid = $1", &[26]),
+        ("SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.reltype = $1", &[26]),
+    ] {
+        let (params, _) = super::param_type_tests::described(&db, &mut s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(params, want, "{sql}");
+    }
+    // Past 31 bits, where an `integer` ends.
+    assert_eq!(said(bound(&db, &mut s, "SELECT id FROM po WHERE o = $1", &["4000000000"]).await), "2");
+    assert_eq!(said(bound(&db, &mut s, "SELECT id FROM po WHERE o = $1", &["5"]).await), "1");
 }

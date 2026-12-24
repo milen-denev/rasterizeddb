@@ -762,6 +762,16 @@ fn relation(database: &Database, name: &str) -> Option<Columns> {
     Some(columns.into_iter().map(|(column, oid, typmod)| (column, typed(oid, typmod))).collect())
 }
 
+/// The columns `columns` of the catalogue relation `name`, each with the type
+/// a parameter beside it is of: `oid` and its kin, which are numbers here.
+pub(crate) fn beside_a_parameter(name: &str, columns: &[(&'static str, DbType)]) -> Vec<(String, i32)> {
+    let of = |column: &str, own: &DbType| match catalogue::type_of(name, column) {
+        Some((oid @ (OID | XID | CID | XID8), _)) => oid,
+        _ => own.pg_oid() as i32,
+    };
+    columns.iter().map(|(column, own)| (column.to_string(), of(column, own))).collect()
+}
+
 // --- the binary form -------------------------------------------------------
 
 /// Whether a value described as `oid` differs, in the binary form, from what
