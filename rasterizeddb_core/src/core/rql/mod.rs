@@ -120,6 +120,7 @@ pub mod foreign_key;
 pub mod deferred_constraints;
 pub mod join;
 pub mod join_fold;
+pub(crate) mod join_parts;
 pub mod key_set;
 pub mod lock_set;
 pub mod json_map;

@@ -257,6 +257,11 @@ pub struct JoinPlan {
 }
 
 impl JoinPlan {
+    /// Whether each joined tuple is a row of the result, in no order.
+    pub(crate) fn gives_its_tuples(&self) -> bool {
+        self.aggregate.is_none() && self.limit.is_none() && self.offset.is_none() && !reorders(self)
+    }
+
     /// Output column names and types, in select order.
     pub fn output_columns(&self) -> Vec<(String, DbType)> {
         if let Some(agg) = &self.aggregate {
@@ -407,6 +412,14 @@ impl RowSet {
         Ok(RowSet::Serialized { bytes, starts })
     }
 
+    /// Bytes of memory its rows take.
+    pub(crate) fn held_bytes(&self) -> usize {
+        match self {
+            RowSet::Rows(rows) => std::mem::size_of_val(rows.as_slice()),
+            RowSet::Serialized { bytes, starts } => bytes.len() + std::mem::size_of_val(starts.as_slice()),
+        }
+    }
+
     /// Serializes decoded rows — for tests, and for comparing the two forms.
     pub fn serialize(rows: &[Row]) -> Result<Self, String> {
         let mut bytes = Vec::new();
@@ -533,6 +546,8 @@ pub struct Joined<'a> {
     scanned: &'a [RowSet],
     width: usize,
     slots: Vec<u32>,
+    /// What the statement is charged for `slots`.
+    _held: Option<crate::core::cancel::Holds>,
 }
 
 /// One joined tuple: the row each relation contributed, or none.
@@ -561,6 +576,7 @@ impl<'a> Joined<'a> {
             scanned,
             width: 1,
             slots: Vec::new(),
+            _held: None,
         }
     }
 
@@ -1127,15 +1143,39 @@ pub(crate) fn cancel_reason() -> Result<(), String> {
     }
 }
 
+/// How much of a step's tuples was looked at last ([`stop_if_grown`]), and
+/// what the statement is charged for them until the step is done.
+#[derive(Default)]
+struct Grown {
+    asked: usize,
+    held: Option<crate::core::cancel::Holds>,
+}
+
 /// Asks the same by how much a join has made: 4096 probes of one common key
-/// make millions of pairs. `asked` is how much there was the last time.
+/// make millions of pairs.
 #[inline]
-fn stop_if_grown(out: &[u32], asked: &mut usize) -> Result<(), String> {
-    if out.len() - *asked < 1 << 20 {
-        return Ok(());
-    }
-    *asked = out.len();
+fn stop_if_grown(out: &[u32], grown: &mut Grown) -> Result<(), String> {
+    if out.len() - grown.asked < 1 << 20 { Ok(()) } else { charge_grown(out, grown) }
+}
+
+#[cold]
+#[inline(never)]
+fn charge_grown(out: &[u32], grown: &mut Grown) -> Result<(), String> {
+    let more = std::mem::size_of_val(&out[grown.asked..]) as u64;
+    grown.asked = out.len();
+    grown.held.get_or_insert_with(crate::core::cancel::Holds::new).more(more).map_err(|e| e.as_str().to_string())?;
     cancel_reason()
+}
+
+/// A statement's charge for something it holds, where that is large enough
+/// to count.
+fn charged_for(bytes: usize) -> Result<Option<crate::core::cancel::Holds>, String> {
+    if bytes < 1 << 20 {
+        return Ok(None);
+    }
+    let mut held = crate::core::cancel::Holds::new();
+    held.more(bytes as u64).map_err(|e| e.as_str().to_string())?;
+    Ok(Some(held))
 }
 
 /// A hash join's build side: each key's first row.
@@ -1227,6 +1267,10 @@ impl<K: rasterizeddb_asm::table::Key> Heads<K> for HeadsByKey<K> {
 /// that it is still there.
 const PROBE_AHEAD: usize = 12;
 
+/// About what a row of the build side takes: its place in the table and the
+/// row after it.
+const BUILD_ROW: usize = 24;
+
 fn hash_step<'r, K: Eq, H: Heads<K>>(
     kind: JoinKind,
     idx: usize,
@@ -1265,6 +1309,7 @@ fn hash_step<'r, K: Eq, H: Heads<K>>(
             left_key(left)
         };
         let key_of = |at: u32| tuple_key(at as usize);
+        let _held = charged_for(tuples * BUILD_ROW)?;
         let mut heads = H::with_capacity(tuples);
         let mut next: Vec<u32> = vec![NO_ROW; tuples];
         for t in (0..tuples).rev() {
@@ -1276,7 +1321,7 @@ fn hash_step<'r, K: Eq, H: Heads<K>>(
             }
         }
         let mut out: Vec<u32> = Vec::new();
-        let mut asked = 0;
+        let mut asked = Grown::default();
         for r in 0..right.len() {
             stop_if_cancelled(r)?;
             stop_if_grown(&out, &mut asked)?;
@@ -1302,6 +1347,7 @@ fn hash_step<'r, K: Eq, H: Heads<K>>(
         return Ok(out);
     }
 
+    let _held = charged_for(right.len() * BUILD_ROW)?;
     let mut heads = H::with_capacity(right.len());
     let mut next: Vec<u32> = if anti { Vec::new() } else { vec![NO_ROW; right.len()] };
     for r in (0..right.len()).rev() {
@@ -1329,7 +1375,7 @@ fn hash_step<'r, K: Eq, H: Heads<K>>(
 
     let mut out: Vec<u32> = Vec::with_capacity(combined.len());
     let tuples = combined.len() / width;
-    let mut asked = 0;
+    let mut asked = Grown::default();
     for (t, tuple) in combined.chunks_exact(width).enumerate() {
         stop_if_cancelled(t)?;
         stop_if_grown(&out, &mut asked)?;
@@ -1982,7 +2028,12 @@ fn edge_keys(
 /// planner's own NULL-key terms (`__null_k = 0`) is no share of the `WHERE`.
 /// `None` when every relation is scanned.
 pub fn next_to_scan(plan: &JoinPlan, scanned: &[Option<RowSet>]) -> Option<(usize, Option<String>)> {
-    let pending = || (0..plan.relations.len()).filter(|i| scanned.get(*i).is_some_and(Option::is_none));
+    next_to_scan_but(plan, scanned, None)
+}
+
+/// [`next_to_scan`] of the relations other than `but`.
+pub(crate) fn next_to_scan_but(plan: &JoinPlan, scanned: &[Option<RowSet>], but: Option<usize>) -> Option<(usize, Option<String>)> {
+    let pending = || (0..plan.relations.len()).filter(|i| but != Some(*i) && scanned.get(*i).is_some_and(Option::is_none));
     if !key_pushdown() {
         return pending().next().map(|i| (i, None));
     }
@@ -1995,16 +2046,19 @@ pub fn next_to_scan(plan: &JoinPlan, scanned: &[Option<RowSet>]) -> Option<(usiz
     if let Some(idx) = pending().find(|idx| key_list(plan, *idx, scanned).is_some()) {
         return Some((idx, None));
     }
-    let own_share = |predicate: &str| {
-        predicate.split(" AND ").any(|term| {
-            let term = term.trim();
-            !term.is_empty() && !term.starts_with(crate::core::rql::nullable::NULL_FLAG_PREFIX)
-        })
-    };
     pending()
-        .find(|i| own_share(&plan.relations[*i].predicate))
+        .find(|i| has_own_share(&plan.relations[*i].predicate))
         .or_else(|| pending().next())
         .map(|i| (i, None))
+}
+
+/// Whether a relation's predicate has a share of the `WHERE` in it
+/// ([`next_to_scan`]).
+pub(crate) fn has_own_share(predicate: &str) -> bool {
+    predicate.split(" AND ").any(|term| {
+        let term = term.trim();
+        !term.is_empty() && !term.starts_with(crate::core::rql::nullable::NULL_FLAG_PREFIX)
+    })
 }
 
 /// The order [`combine`] joins the relations in: their own order, except
@@ -2185,7 +2239,7 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
             };
             let mut next: Vec<u32> = Vec::new();
             next.try_reserve_exact(slots).map_err(|_| join_too_large(width))?;
-            let mut asked = 0;
+            let mut asked = Grown::default();
             for (t, tuple) in combined.chunks_exact(width).enumerate() {
                 stop_if_cancelled(t)?;
                 stop_if_grown(&next, &mut asked)?;
@@ -2321,6 +2375,7 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
                     scanned,
                     width,
                     slots: combined.clone(),
+                    _held: None,
                 };
                 Some(apply_post_join(plan, filter, &so_far)?)
             }
@@ -2335,7 +2390,7 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
             let candidates: Vec<u32> = if join.keys.is_empty() {
                 let right_n = scanned[idx].len();
                 let mut out = Vec::new();
-                let mut asked = 0;
+                let mut asked = Grown::default();
                 for (t, tuple) in combined.chunks_exact(width).enumerate() {
                     stop_if_cancelled(t)?;
                     stop_if_grown(&out, &mut asked)?;
@@ -2373,7 +2428,7 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
                     packed_keys(),
                 )?
             };
-            let keep = apply_post_join(plan, pair, &Joined { scanned, width, slots: candidates.clone() })?;
+            let keep = apply_post_join(plan, pair, &Joined { scanned, width, slots: candidates.clone(), _held: None })?;
             let mut next: Vec<u32> = Vec::with_capacity(candidates.len());
             let mut matched_tuples: ahash::HashSet<&[u32]> = ahash::HashSet::default();
             let mut matched_rows: ahash::HashSet<u32> = ahash::HashSet::default();
@@ -2439,10 +2494,12 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
         };
     }
 
+    let held = charged_for(std::mem::size_of_val(combined.as_slice()))?;
     let mut joined = Joined {
         scanned,
         width,
         slots: combined,
+        _held: held,
     };
 
     // Cross-relation `WHERE` terms are answered here, for the same reason: the
@@ -2834,7 +2891,7 @@ pub(crate) enum Pieces<'p> {
     /// asked for, from `next` to `end`.
     Projected { projector: Projector<'p>, next: usize, end: usize },
     /// Every row, and those of the answer in its order.
-    Ordered { rows: Vec<u8>, starts: Vec<usize>, order: std::vec::IntoIter<u32> },
+    Ordered { rows: Vec<u8>, starts: Vec<usize>, order: std::vec::IntoIter<u32>, _held: crate::core::cancel::Holds },
 }
 
 impl<'p> Pieces<'p> {
@@ -2846,10 +2903,11 @@ impl<'p> Pieces<'p> {
             let next = skip.min(combined.len());
             return Ok(Pieces::Projected { projector: Projector::new(plan), next, end: next.saturating_add(take).min(combined.len()) });
         }
-        let (rows, starts, mut order) = ordered_rows(plan, combined)?;
+        let mut held = crate::core::cancel::Holds::new();
+        let (rows, starts, mut order) = ordered_rows(plan, combined, &mut held)?;
         order.truncate(skip.saturating_add(take));
         order.drain(..skip.min(order.len()));
-        Ok(Pieces::Ordered { rows, starts, order: order.into_iter() })
+        Ok(Pieces::Ordered { rows, starts, order: order.into_iter(), _held: held })
     }
 
     /// Adds rows to `out` until it holds `size` bytes; `false` once there are
@@ -2868,7 +2926,7 @@ impl<'p> Pieces<'p> {
                     *next += 1;
                 }
             }
-            Pieces::Ordered { rows, starts, order } => {
+            Pieces::Ordered { rows, starts, order, .. } => {
                 while out.len() < size {
                     let Some(i) = order.next() else { return Ok(false) };
                     let i = i as usize;
@@ -2907,17 +2965,26 @@ fn reorders(plan: &JoinPlan) -> bool {
 }
 
 /// Every row of a joined result, where each starts, and which are its answer
-/// in which order, before `OFFSET` and `LIMIT`.
+/// in which order, before `OFFSET` and `LIMIT`. `held`: they are charged there.
 #[allow(clippy::type_complexity)]
-fn ordered_rows(plan: &JoinPlan, combined: &Joined<'_>) -> Result<(Vec<u8>, Vec<usize>, Vec<u32>), String> {
+fn ordered_rows(
+    plan: &JoinPlan,
+    combined: &Joined<'_>,
+    held: &mut crate::core::cancel::Holds,
+) -> Result<(Vec<u8>, Vec<usize>, Vec<u32>), String> {
     let mut projector = Projector::new(plan);
     let sort_keys = projected_sort_keys(plan);
     let mut rows: Vec<u8> = Vec::with_capacity(combined.len() * 32);
     let mut starts: Vec<usize> = Vec::with_capacity(combined.len());
+    let mut charged = 0usize;
     for (t, tuple) in combined.iter().enumerate() {
         stop_if_cancelled(t)?;
         starts.push(rows.len());
         projector.row(tuple).extend_serialized(&mut rows);
+        if rows.len() - charged >= 1 << 20 {
+            held.more((rows.len() - charged) as u64).map_err(|e| e.as_str().to_string())?;
+            charged = rows.len();
+        }
     }
     projector.finish()?;
     let row_at = |i: u32| -> &[u8] {
@@ -2940,6 +3007,8 @@ fn ordered_rows(plan: &JoinPlan, combined: &Joined<'_>) -> Result<(Vec<u8>, Vec<
             // Evaluated once per row up front: a comparator must not fail, and
             // re-evaluating inside one would be quadratic anyway.
             let companions = Companions::new(plan, &layout.columns);
+            // (A key's text is beside its row's: it is not counted twice.)
+            let _keys = charged_for(combined.len() * (24 + plan.order_exprs.len() * std::mem::size_of::<crate::core::rql::expr::Value>()))?;
             let mut failure: Option<String> = None;
             let mut keys: Vec<Vec<crate::core::rql::expr::Value>> = Vec::with_capacity(order.len());
             let wide: Vec<bool> =

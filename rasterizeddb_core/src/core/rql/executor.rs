@@ -266,49 +266,6 @@ async fn execute_join(
     Box::pin(execute_join_with(sql, database, tx, own.as_ref(), None, &mut page)).await
 }
 
-/// The answer of a join that folds nothing: its rows, but for those handed
-/// to `to` a chunk at a time as they are made (`row::row_stream`). `own`: a
-/// row that fails ends them where who reads them in parts is to have those
-/// before it (`row::late_error`).
-async fn joined_rows(
-    plan: &crate::core::rql::join::JoinPlan,
-    combined: &crate::core::rql::join::Joined<'_>,
-    own: bool,
-    mut to: Option<&std::sync::Arc<crate::core::row::row_stream::RowStream>>,
-) -> Result<Vec<u8>, String> {
-    use crate::core::row::row_stream::{CHUNK, Offered};
-    let mut result = vec![2u8];
-    let mut sent = false;
-    let mut pieces = crate::core::rql::join::Pieces::of(plan, combined)?;
-    loop {
-        let before = result.len();
-        let size = if to.is_some() { before.saturating_add(CHUNK) } else { usize::MAX };
-        let more = match pieces.fill(combined, &mut result, size) {
-            Ok(more) => more,
-            Err(e) if own && (sent || result.len() > 1) && crate::core::row::late_error::keep(&e) => return Ok(result),
-            Err(e) => return Err(e),
-        };
-        if let Some(stream) = to
-            && stream.gathered((result.len() - before) as u64)
-            && result.len() > 1
-        {
-            match stream.offer(result.split_off(1)).await {
-                Offered::Sent => sent = true,
-                // It comes before all after it.
-                Offered::Kept(rows) => {
-                    result.extend_from_slice(&rows);
-                    to = None;
-                }
-                // (Nobody reads the answer.)
-                Offered::Gone => return Ok(result),
-            }
-        }
-        if !more {
-            return Ok(result);
-        }
-    }
-}
-
 /// [`execute_join`]'s one attempt. With `factor`, and a statement
 /// [`driving_relation`] admits, the first relation is scanned first, in the
 /// statement's order, for `factor` times the rows the statement needs, and
@@ -407,6 +364,14 @@ async fn execute_join_with(
         _ => None,
     };
     let mut fact_groups: Option<crate::core::rql::aggregate::Folder<'_>> = None;
+    // The relation read in parts (`join_parts`), and its rows where they wait
+    // for the others.
+    use crate::core::rql::join_parts;
+    let in_parts = match (own, &driving) {
+        (Some(_), None) if !has_shadow_json && !legacy_rows => Box::pin(join_parts::read_in_parts(&plan, &database)).await,
+        _ => None,
+    };
+    let mut waiting: Option<join_parts::Waiting> = None;
     loop {
         // A paged first relation is scanned first: it comes back small, and
         // hands its join keys to the scans of the relations joined to it.
@@ -420,7 +385,49 @@ async fn execute_join_with(
             },
             _ => crate::core::rql::join::next_to_scan(&plan, &sets),
         };
+        let next = match (next, in_parts) {
+            // Read in parts, it is the last: but where a condition of its own,
+            // or the keys read already, leave few of its rows, which then say
+            // what is read of the others.
+            (Some((index, key_term)), Some((at, largest))) if index == at => {
+                let waits = waiting.is_some()
+                    || largest
+                        && key_term.is_none()
+                        && !crate::core::rql::join::has_own_share(&plan.relations[at].predicate)
+                        && crate::core::rql::join::key_list(&plan, at, &sets).is_none();
+                let other = match waits {
+                    true => crate::core::rql::join::next_to_scan_but(&plan, &sets, Some(at)),
+                    false => None,
+                };
+                other.or(Some((index, key_term)))
+            }
+            (next, _) => next,
+        };
         let Some((index, key_term)) = next else { break };
+        if let (Some((at, _)), Some(to)) = (in_parts, own)
+            && index == at
+            && let Some(rows) = waiting.take()
+        {
+            let parts = join_parts::Parts::new(&plan, sets, at, to);
+            return match Box::pin(parts.over_waiting(rows)).await {
+                Ok(answer) => answer,
+                Err(e) => {
+                    error!("Cannot execute join: {}", e);
+                    error(&e)
+                }
+            };
+        }
+        let how = match (in_parts, own) {
+            (Some((at, _)), Some(to)) if at == index && sets.iter().filter(|s| s.is_none()).count() == 1 => {
+                Some(join_parts::How::Last(to))
+            }
+            // (Not for a client that takes the rows as they come: they are
+            // read faster from memory.)
+            (Some((at, true)), Some(_)) if at == index && key_term.is_none() && crate::core::row::late_error::watched() => {
+                Some(join_parts::How::First)
+            }
+            _ => None,
+        };
         let (scan_limit, scan_order) = match &driving {
             Some((spec, take, _)) if index == 0 => (Some(*take), spec.clone()),
             _ => (None, None),
@@ -597,20 +604,24 @@ async fn execute_join_with(
                         .map(crate::core::rql::join::RowSet::Rows)
                         .map_err(|e| e.to_string())
                 } else {
-                    table
-                        .query_row_bytes_with_visibility(
-                            predicate,
-                            &schema,
-                            query_fetch,
-                            requested,
-                            scan_limit,
-                            scan_order,
-                            visibility,
-                            cache,
-                        )
-                        .await
-                        .map_err(|e| e.to_string())
-                        .and_then(crate::core::rql::join::RowSet::from_serialized)
+                    let read = table.query_row_bytes_with_visibility(
+                        predicate,
+                        &schema,
+                        query_fetch,
+                        requested,
+                        scan_limit,
+                        scan_order,
+                        visibility,
+                        cache,
+                    );
+                    match Box::pin(join_parts::read(how, &plan, index, &mut sets, &database, read)).await {
+                        join_parts::Side::Set(set) => set,
+                        join_parts::Side::Answer(answer) => return answer,
+                        join_parts::Side::Waits(rows) => {
+                            waiting = Some(rows);
+                            continue;
+                        }
+                    }
                 }
             }
             // Its partitions, under the statement's one snapshot (S19, I7):
@@ -642,11 +653,17 @@ async fn execute_join_with(
                         .await
                         .map(crate::core::rql::join::RowSet::Rows)
                         .map_err(|e| e.to_string()),
-                    Ok(source) => source
-                        .query_bytes(&relation.predicate, &schema, query_fetch, requested, None, None, tx)
-                        .await
-                        .map_err(|e| e.to_string())
-                        .and_then(crate::core::rql::join::RowSet::from_serialized),
+                    Ok(source) => {
+                        let read = source.query_bytes(&relation.predicate, &schema, query_fetch, requested, None, None, tx);
+                        match Box::pin(join_parts::read(how, &plan, index, &mut sets, &database, read)).await {
+                            join_parts::Side::Set(set) => set,
+                            join_parts::Side::Answer(answer) => return answer,
+                            join_parts::Side::Waits(rows) => {
+                                waiting = Some(rows);
+                                continue;
+                            }
+                        }
+                    }
                 } }
             }
         };
@@ -708,8 +725,9 @@ async fn execute_join_with(
             // (Those of a page are given once it is known to be full.)
             None => {
                 let to = own.filter(|_| driving.is_none());
-                match Box::pin(joined_rows(&plan, &combined, own.is_some(), to)).await {
-                    Ok(result) => result,
+                let mut given = join_parts::Given::new(own.is_some(), to);
+                match Box::pin(given.add(&plan, &combined)).await {
+                    Ok(_) => given.answer(),
                     Err(e) => {
                         error!("Join projection failed: {}", e);
                         error(&e)
