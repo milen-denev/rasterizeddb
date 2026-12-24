@@ -23068,7 +23068,10 @@ pub(crate) fn typed_array_binary(bytes: &[u8], code: u8) -> Vec<u8> {
             }
         }
     }
-    crate::core::value_codec::build_array_dims(element.pg_oid() as i32, &dims, binary.iter().map(|e| e.as_deref()))
+    crate::core::value_codec::with_array_lower(
+        crate::core::value_codec::build_array_dims(element.pg_oid() as i32, &dims, binary.iter().map(|e| e.as_deref())),
+        &crate::core::value_codec::array_lower(bytes),
+    )
 }
 
 /// A `numeric` element's cell at the places its text shows (`1.50` at two),

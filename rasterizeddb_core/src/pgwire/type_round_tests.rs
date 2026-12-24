@@ -1087,3 +1087,96 @@ async fn a_delimiter_may_be_the_rows_own() {
     ])
     .await;
 }
+
+const PLACED: &[&str] = &[
+    "CREATE TABLE la (id int, a int[], m int[], t text[]){u}",
+    "INSERT INTO la VALUES (1, '[2:4]={1,2,3}', '{{1,2,3},{4,5,6}}', '[0:1]={x,y}'), (2, '{1,2,3}', '[0:1][2:3]={{1,2},{3,4}}', '{z}'), (3, NULL, '{}', NULL)",
+];
+
+/// An array starts where it says it does, and is sliced in every dimension.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_array_starts_where_it_says() {
+    answers(PLACED, &[
+        ("SELECT id, a, t FROM la ORDER BY id", "1|[2:4]={1,2,3}|[0:1]={x,y} / 2|{1,2,3}|{z} / 3|NULL|NULL"),
+        ("SELECT id, a[2], a[1], t[0], m[1][2] FROM la ORDER BY id", "1|1|NULL|x|2 / 2|2|1|NULL|3 / 3|NULL|NULL|NULL|NULL"),
+        ("SELECT a[:3], a[3:], a[-5:99] FROM la WHERE id = 1", "{1,2}|{2,3}|{1,2,3}"),
+        ("SELECT m[1:2][2:3], m[2:2], m[2], m[1:2][2], m[:][2:], m[1:1][1:1][1:1], m[9:] FROM la WHERE id = 1", "{{2,3},{5,6}}|{{4,5,6}}|NULL|{{1,2},{4,5}}|{{2,3},{5,6}}|{}|{}"),
+        ("SELECT m[0:0], m[1:][3:] FROM la WHERE id = 2", "{{1,2}}|{{4}}"),
+        ("SELECT a[NULL:2], a[1:NULL::int] FROM la WHERE id = 2", "NULL|NULL"),
+        ("SELECT array_lower(a, 1), array_upper(a, 1), array_length(a, 1), array_dims(a), array_dims(m), cardinality(m) FROM la WHERE id = 1", "2|4|3|[2:4]|[1:2][1:3]|6"),
+        ("SELECT array_position(a, 2), array_position(a, 2, 4), array_positions(a, 1) FROM la WHERE id = 1", "3|NULL|{2}"),
+        ("SELECT a || 4, 4 || a, a || '[7:8]={8,9}'::int[], '{}'::int[] || a FROM la WHERE id = 1", "[2:5]={1,2,3,4}|[2:5]={4,1,2,3}|[2:6]={1,2,3,8,9}|[2:4]={1,2,3}"),
+        ("SELECT array_append(a, 9), array_prepend(9, a), array_remove(a, 2), array_replace(a, 2, 5), trim_array(a, 1) FROM la WHERE id = 1", "[2:5]={1,2,3,9}|[2:5]={9,1,2,3}|[2:3]={1,3}|[2:4]={1,5,3}|{1,2}"),
+        ("SELECT array_reverse(a), array_sort(a, true), a::text, a::text[], a::text::int[], array_to_string(a, ',') FROM la WHERE id = 1", "[2:4]={3,2,1}|[2:4]={3,2,1}|[2:4]={1,2,3}|[2:4]={1,2,3}|[2:4]={1,2,3}|1,2,3"),
+        ("SELECT x.a = y.a, x.a > y.a, x.a @> y.a FROM la x, la y WHERE x.id = 1 AND y.id = 2", "f|t|t"),
+        ("SELECT a, count(*) FROM la WHERE a IS NOT NULL GROUP BY a ORDER BY a", "{1,2,3}|1 / [2:4]={1,2,3}|1"),
+        ("SELECT id, unnest(m) FROM la WHERE id = 2 ORDER BY 2", "2|1 / 2|2 / 2|3 / 2|4"),
+        ("SELECT unnest(a), generate_subscripts(a, 1) FROM la WHERE id = 1", "1|2 / 2|3 / 3|4"),
+        ("SELECT * FROM generate_subscripts('[2:4]={1,2,3}'::int[], 1)", "2 / 3 / 4"),
+        ("SELECT * FROM generate_subscripts('[2:4]={1,2,3}'::int[], 1, true)", "4 / 3 / 2"),
+        ("SELECT array_agg(a ORDER BY id) FROM la WHERE id = 1", "[1:1][2:4]={{1,2,3}}"),
+        ("SELECT array_fill(7, ARRAY[2], ARRAY[3]), array_fill(7, ARRAY[2, 2]), array_fill(NULL::int, ARRAY[1])", "[3:4]={7,7}|{{7,7},{7,7}}|{NULL}"),
+        ("SELECT '[3]={1,2,3}'::int[], '[-1:0]={1,2}'::int[], to_json('[2:3]={1,2}'::int[])", "{1,2,3}|[-1:0]={1,2}|[1,2]"),
+        ("SELECT '[1:2]={1,2,3}'::int[]", "!22P02 malformed array literal: \"[1:2]={1,2,3}\""),
+    ])
+    .await;
+}
+
+const LISTED: &[&str] = &["CREATE TABLE q (id int, a int[] DEFAULT '{9,9}', m int[], t text[], j jsonb){u}"];
+
+/// The elements of an array named in an `INSERT`'s list make it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_insert_lists_elements_of_arrays() {
+    once_in(&storages(), LISTED, &[
+        ("INSERT INTO q (id, a[1], a[2]) VALUES (2, 5, 6), (3, 7, '8') RETURNING id, a", "2|{5,6} / 3|{7,8}"),
+        ("INSERT INTO q (id, a[1:2]) VALUES (4, '{5,6}') RETURNING a", "{5,6}"),
+        ("INSERT INTO q (id, a[3]) VALUES (5, 9) RETURNING a", "[3:3]={9}"),
+        ("INSERT INTO q (id, a[1]) SELECT 9, 4 RETURNING a", "{4}"),
+        ("INSERT INTO q (a[2], id, a[1]) SELECT id, id + 10, a[1] FROM q WHERE id = 3 RETURNING id, a", "13|{7,3}"),
+        ("INSERT INTO q (id, a[1]) VALUES (6, NULL), (7, 1 + 3) RETURNING a", "{NULL} / {4}"),
+        ("INSERT INTO q (id, m[1][2], t[2]) VALUES (8, 1, 'x') RETURNING m, t", "[1:1][2:2]={{1}}|[2:2]={x}"),
+        ("INSERT INTO q (id, j['a'], j['b'][1]) VALUES (9, '1', '\"x\"') RETURNING j", r#"{"a": 1, "b": [null, "x"]}"#),
+        ("SELECT count(*) FROM q", "9"),
+        ("INSERT INTO q (id, a[1], a) VALUES (2, 5, '{6}')", "!42701 column \"a\" specified more than once"),
+        ("INSERT INTO q (id, a[1]) VALUES (2, 'q'::text)", "!42804 subscripted assignment to \"a\" requires type integer but expression is of type text"),
+        ("INSERT INTO q (id, a[1]) SELECT id, id::text FROM q", "!42804 subscripted assignment to \"a\" requires type integer but expression is of type text"),
+        ("INSERT INTO q (id, a[1]) VALUES (2, DEFAULT)", "!0A000 cannot set an array element to DEFAULT"),
+        ("INSERT INTO q (id, a[1], a[2]) VALUES (2, 4)", "!42601 INSERT has more target columns than expressions"),
+        ("INSERT INTO q (id, id[1]) VALUES (2, 4)", "!42701 column \"id\" specified more than once"),
+        ("SELECT count(*) FROM q", "9"),
+    ])
+    .await;
+}
+
+const WIDENED: &[&str] = &[
+    "CREATE TABLE q (id int, a int[], m int[], t text[]){u}",
+    "INSERT INTO q VALUES (1, '{1}', '{{1,2},{3,4}}', '{x}')",
+];
+
+/// An element assigned past either end widens the array, and a slice of
+/// several dimensions is assigned in its places. (A table kept by columns
+/// alone takes no `UPDATE`.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_assigns_where_an_array_does_not_reach() {
+    let mut kinds = storages();
+    kinds.retain(|u| !u.contains("column_only"));
+    once_in(&kinds, WIDENED, &[
+        ("UPDATE q SET a[2] = 6, a[3] = 7 RETURNING a", "{1,6,7}"),
+        ("UPDATE q SET a[-1] = 5 RETURNING a", "[-1:3]={5,NULL,1,6,7}"),
+        ("UPDATE q SET a[4:5] = '{8,9}' RETURNING a", "[-1:5]={5,NULL,1,6,7,8,9}"),
+        ("UPDATE q SET a = NULL RETURNING a", "NULL"),
+        ("UPDATE q SET a[3:4] = '{5,6,7}' RETURNING a", "[3:4]={5,6}"),
+        ("UPDATE q SET a[1:2] = '{1,2}' RETURNING a", "{1,2,5,6}"),
+        ("UPDATE q SET m[1:1][1:2] = '{8,9}' RETURNING m", "{{8,9},{3,4}}"),
+        ("UPDATE q SET m[2:2] = '{{6,7}}' RETURNING m", "{{8,9},{6,7}}"),
+        ("UPDATE q SET m[1:2][2:2] = '{0,1}' RETURNING m", "{{8,0},{6,1}}"),
+        ("UPDATE q SET m[1:2][2] = '{1,2,3,4}' RETURNING m", "{{1,2},{3,4}}"),
+        ("UPDATE q SET m[3][1] = 2", "!2202E array subscript out of range"),
+        ("UPDATE q SET m[1] = 2", "!2202E wrong number of array subscripts"),
+        ("UPDATE q SET m[2:3][1:2] = '{1,2,3,4}'", "!2202E array subscript out of range"),
+        ("UPDATE q SET a[1] = 'q'::text", "!42804 subscripted assignment to \"a\" requires type integer but expression is of type text"),
+        ("UPDATE q SET a[1:2] = '{1,2}'::text[]", "!42804 subscripted assignment to \"a\" requires type integer[] but expression is of type text[]"),
+        ("UPDATE q SET t[1] = 5 RETURNING t", "{5}"),
+    ])
+    .await;
+}

@@ -311,7 +311,10 @@ pub(crate) fn array_as_texts(array: &[u8]) -> Option<Vec<u8>> {
         })
         .collect::<Option<Vec<Option<String>>>>()?;
     let of_text = DbType::STRING.pg_oid() as i32;
-    Some(crate::core::value_codec::build_array_dims(of_text, &dims, shown.iter().map(|e| e.as_deref().map(str::as_bytes))))
+    Some(crate::core::value_codec::with_array_lower(
+        crate::core::value_codec::build_array_dims(of_text, &dims, shown.iter().map(|e| e.as_deref().map(str::as_bytes))),
+        &crate::core::value_codec::array_lower(array),
+    ))
 }
 
 #[cfg(test)]

@@ -2223,8 +2223,9 @@ fn array_group_key(bytes: &[u8]) -> Option<Vec<u8>> {
     let element = keyed_element(oid)?;
     let mut out = Vec::with_capacity(bytes.len() + 16);
     out.push(dims.len() as u8);
-    for d in &dims {
+    for (d, lo) in dims.iter().zip(crate::core::value_codec::array_lower(bytes)) {
         out.extend_from_slice(&(*d as u64).to_be_bytes());
+        out.extend_from_slice(&lo.to_be_bytes());
     }
     for e in &elements {
         let Some(e) = e else {

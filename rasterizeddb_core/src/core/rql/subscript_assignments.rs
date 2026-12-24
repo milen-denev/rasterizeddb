@@ -4,6 +4,9 @@
 //! assigned as by any other expression. Several assignments to elements of
 //! one column are one call inside the other, in the order written, as
 //! PostgreSQL applies them.
+//!
+//! `INSERT INTO t (id, a[1], a[2]) VALUES (…)` is the same over no value:
+//! the column is listed once, given the array its elements make.
 
 use super::whole_rows::{Kind, Text, is_temporary, with_edits};
 use crate::core::database::Database;
@@ -29,13 +32,15 @@ type TargetOf<'a> = &'a dyn Fn(&str, &str) -> Option<Result<Target, Refusal>>;
 
 /// `sql` with such assignments written as calls; `None` when it has none.
 pub(crate) fn rewrite_in(database: &Database, sql: &str) -> Result<Option<String>, Refusal> {
-    if memchr::memchr(b'[', sql.as_bytes()).is_none()
-        || !contains_ignore_ascii_case(sql, b"UPDATE")
-        || !contains_ignore_ascii_case(sql, b"SET")
-    {
+    if memchr::memchr(b'[', sql.as_bytes()).is_none() {
         return Ok(None);
     }
-    rewrite(sql, &|table, column| {
+    let updates = contains_ignore_ascii_case(sql, b"UPDATE") && contains_ignore_ascii_case(sql, b"SET");
+    let inserts = lists_an_element(sql);
+    if !updates && !inserts {
+        return Ok(None);
+    }
+    let target_of = |table: &str, column: &str| {
         if is_temporary(table) || database.views.contains(table) {
             return None;
         }
@@ -59,7 +64,74 @@ pub(crate) fn rewrite_in(database: &Database, sql: &str) -> Result<Option<String
             }
             _ => Target::Plain(name),
         }))
-    })
+    };
+    // A value whose own type the element's does not take, as
+    // `rql::assignment` judges one assigned to a whole column.
+    let judge = |table: &str, column: &str, slice: bool, from: i64| -> Option<Refusal> {
+        use crate::core::rql::catalog_model::{column_type_oid, format_type};
+        let view = database.schema_view(table)?;
+        let schema = view.schema();
+        let field = schema.fields.iter().find(|f| !f.is_deleted && f.name == column && f.db_type == DbType::ARRAY)?;
+        let whole = column_type_oid(field, schema);
+        let to = if slice { whole } else { i64::from(crate::pg_params::array_element_oid(i32::try_from(whole).ok()?)?) };
+        if crate::core::rql::assignment::takes(from, to) {
+            return None;
+        }
+        let named = |oid| format_type(oid, None).unwrap_or_else(|| "unknown".to_string());
+        let message = format!("subscripted assignment to \"{column}\" requires type {} but expression is of type {}", named(to), named(from));
+        Some(("42804", message))
+    };
+    let typed = |sources: Option<&str>, value: &str| crate::core::rql::assignment::known_type(database, sources, value);
+    let checks = Checks { judge: &judge, typed: &typed };
+    let mut out = None;
+    if updates {
+        out = rewrite(sql, &target_of, &checks)?;
+    }
+    if inserts {
+        let columns = |query: &str| crate::core::rql::assignment::known_types(database, query);
+        if let Some(text) = rewrite_inserts(out.as_deref().unwrap_or(sql), &target_of, &checks, &columns)? {
+            out = Some(text);
+        }
+    }
+    Ok(out)
+}
+
+/// What refuses a value of the wrong type before a row is read.
+struct Checks<'a> {
+    /// Of a table, a column, whether a slice of it is assigned, and the type
+    /// of the value.
+    judge: &'a dyn Fn(&str, &str, bool, i64) -> Option<Refusal>,
+    /// The type of a value among the columns of a `FROM` list, where its
+    /// spelling fixes one.
+    typed: &'a dyn Fn(Option<&str>, &str) -> Option<i64>,
+}
+
+/// None of them, for a statement of which only the text is known.
+const UNCHECKED: Checks<'static> = Checks { judge: &|_, _, _, _| None, typed: &|_, _| None };
+
+/// Whether the list of columns of an `INSERT` in `sql` may have a subscript
+/// in it: read from its head alone, for a long one has a great many arrays
+/// among its values.
+fn lists_an_element(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let listed = |from: usize| {
+        let Some(open) = memchr::memchr(b'(', &bytes[from..]).map(|at| from + at) else { return false };
+        // `VALUES (…)`, `(SELECT …)`: no list is named.
+        let head = &sql.as_bytes()[from..open];
+        if head.len() > 1024 || head.windows(6).any(|w| w.eq_ignore_ascii_case(b"VALUES") || w.eq_ignore_ascii_case(b"SELECT")) {
+            return false;
+        }
+        let close = memchr::memchr(b')', &bytes[open..]).map_or(bytes.len(), |at| open + at);
+        memchr::memchr(b'[', &bytes[open..close]).is_some()
+    };
+    let start = bytes.len() - sql.trim_start().len();
+    if bytes[start..].get(..6).is_some_and(|w| w.eq_ignore_ascii_case(b"INSERT")) {
+        return listed(start + 6);
+    }
+    // Inside another statement: `WITH x AS (INSERT …)`, `EXPLAIN INSERT …`.
+    contains_ignore_ascii_case(sql, b"INSERT")
+        && memchr::memchr2_iter(b'i', b'I', bytes)
+            .any(|at| bytes.get(at..at + 6).is_some_and(|w| w.eq_ignore_ascii_case(b"INSERT")) && listed(at + 6))
 }
 
 /// Stands for the old value in what [`of_variable`] answers, once.
@@ -89,7 +161,7 @@ pub(crate) fn of_variable(ty: &str, subscripts: &str, value: &str) -> Result<Str
     let target = if ty == "jsonb" { Target::Document } else { Target::Array(element.to_string()) };
     let written = format!("UPDATE v SET {OLD_VALUE}{subscripts} = {value}");
     let syntax = || ("42601", format!("syntax error in the subscript {subscripts}"));
-    let call = rewrite(&written, &|_: &str, _: &str| Some(Ok(target.clone())))?.ok_or_else(syntax)?;
+    let call = rewrite(&written, &|_: &str, _: &str| Some(Ok(target.clone())), &UNCHECKED)?.ok_or_else(syntax)?;
     let prefix = format!("UPDATE v SET {OLD_VALUE} = ");
     call.strip_prefix(prefix.as_str()).map(str::to_string).ok_or_else(syntax)
 }
@@ -125,7 +197,7 @@ struct Assigned {
     at: (usize, usize),
 }
 
-fn rewrite(sql: &str, target_of: TargetOf<'_>) -> Result<Option<String>, Refusal> {
+fn rewrite(sql: &str, target_of: TargetOf<'_>, checks: &Checks<'_>) -> Result<Option<String>, Refusal> {
     let Some(text) = Text::new(sql) else { return Ok(None) };
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     for set in 0..text.t.len() {
@@ -153,12 +225,7 @@ fn rewrite(sql: &str, target_of: TargetOf<'_>) -> Result<Option<String>, Refusal
             if items.iter().any(whole) {
                 return Err(("42601", format!("multiple assignments to same column \"{column}\"")));
             }
-            let mut steps: Vec<(usize, usize)> = Vec::new();
-            let mut i = a + 1;
-            while i < b && text.text(i) == "[" {
-                steps.push((i + 1, text.t[i].mate));
-                i = text.t[i].mate + 1;
-            }
+            let (steps, i) = steps_at(&text, a + 1, b);
             if text.text(i) != "=" || i + 1 >= b {
                 return Ok(None);
             }
@@ -175,7 +242,21 @@ fn rewrite(sql: &str, target_of: TargetOf<'_>) -> Result<Option<String>, Refusal
                 }
             };
             let before = std::mem::take(&mut assigned[at].value);
-            assigned[at].value = call(&text, &target?, &column, &before, &steps, (i + 1, b))?;
+            let target = target?;
+            if matches!(target, Target::Array(_)) {
+                let from = match text.is(end, "FROM") {
+                    true => format!(", {}", text.span(end + 1, text.find(end + 1, hi, &["WHERE", "RETURNING"]).unwrap_or(hi))),
+                    false => String::new(),
+                };
+                let sources = format!("{} AS {label}{from}", crate::core::rql::views::quote_ident(&table));
+                let slice = steps.iter().any(|&(lo, hi)| colon_in(&text, lo, hi).is_some());
+                if let Some(refusal) =
+                    (checks.typed)(Some(&sources), text.span(i + 1, b)).and_then(|from| (checks.judge)(&table, &column, slice, from))
+                {
+                    return Err(refusal);
+                }
+            }
+            assigned[at].value = call(&text, &target, &column, &before, &steps, Given::written(&text, i + 1, b))?;
         }
         // The first of a column's assignments is all of them; the others go
         // with the comma before them.
@@ -238,36 +319,59 @@ fn target(text: &Text<'_>, lo: usize, set: usize) -> Option<(String, String)> {
     named(update? + 1).map(|(table, label, _)| (table, label))
 }
 
-/// `before`, a column's value, with `value` assigned at `steps`.
+/// The subscripts from token `i` on, each by what is in its brackets, and the
+/// token after them.
+fn steps_at(text: &Text<'_>, mut i: usize, end: usize) -> (Vec<(usize, usize)>, usize) {
+    let mut steps = Vec::new();
+    while i < end && text.text(i) == "[" {
+        steps.push((i + 1, text.t[i].mate));
+        i = text.t[i].mate + 1;
+    }
+    (steps, i)
+}
+
+/// The one `:` between the bounds of a slice.
+fn colon_in(text: &Text<'_>, lo: usize, hi: usize) -> Option<usize> {
+    let mut i = lo;
+    while i < hi {
+        if text.text(i) == ":" && text.text(i + 1) != ":" && !(i > lo && text.text(i - 1) == ":") {
+            return Some(i);
+        }
+        i = text.next(i);
+    }
+    None
+}
+
+/// A value that is assigned.
+#[derive(Clone, Copy)]
+struct Given<'a> {
+    value: &'a str,
+    /// A constant is read as what it is assigned to.
+    constant: bool,
+    /// A subquery's value arrives as text whatever its type.
+    query: bool,
+}
+
+impl<'a> Given<'a> {
+    fn written(text: &Text<'a>, from: usize, to: usize) -> Self {
+        let first = text.text(from);
+        let constant = (to == from + 1 && (first.starts_with(['\'', '$']) || text.is(from, "NULL")))
+            || (to == from + 2 && text.is(from, "E") && text.text(from + 1).starts_with('\''));
+        let query = text.paren(from) && text.t[from].mate + 1 == to && text.is_any(from + 1, &["SELECT", "WITH"]);
+        Given { value: text.span(from, to), constant, query }
+    }
+}
+
+/// `before`, a column's value, with the `given` one assigned at `steps`.
 fn call(
     text: &Text<'_>,
     target: &Target,
     column: &str,
     before: &str,
     steps: &[(usize, usize)],
-    (from, to): (usize, usize),
+    Given { value, constant, query }: Given<'_>,
 ) -> Result<String, Refusal> {
-    let value = text.span(from, to);
-    // A constant is read as what it is assigned to.
-    let first = text.text(from);
-    let constant = (to == from + 1 && (first.starts_with(['\'', '$']) || text.is(from, "NULL")))
-        || (to == from + 2 && text.is(from, "E") && text.text(from + 1).starts_with('\''));
-    // A subquery's value arrives as text whatever its type.
-    let query = text.paren(from) && text.t[from].mate + 1 == to && text.is_any(from + 1, &["SELECT", "WITH"]);
-    // One `:` between the bounds of a slice.
-    let slices: Vec<Option<usize>> = steps
-        .iter()
-        .map(|&(lo, hi)| {
-            let mut i = lo;
-            while i < hi {
-                if text.text(i) == ":" && text.text(i + 1) != ":" && !(i > lo && text.text(i - 1) == ":") {
-                    return Some(i);
-                }
-                i = text.next(i);
-            }
-            None
-        })
-        .collect();
+    let slices: Vec<Option<usize>> = steps.iter().map(|&(lo, hi)| colon_in(text, lo, hi)).collect();
     let quoted = |lo: usize, hi: usize| hi == lo + 1 && text.text(lo).starts_with('\'');
     match target {
         Target::Plain(name) => {
@@ -286,34 +390,218 @@ fn call(
                 let written = text.span(lo, hi);
                 if quoted(lo, hi) || text.is(lo, "NULL") { format!("{written}::integer") } else { written.to_string() }
             };
-            let [slice] = slices[..] else {
-                if slices.iter().any(Option::is_some) {
-                    return Err(("0A000", "assigning to a slice of a multidimensional array is not supported".to_string()));
-                }
+            if slices.iter().all(Option::is_none) {
                 let steps: Vec<String> = steps.iter().map(|&(lo, hi)| index(lo, hi)).collect();
                 return Ok(format!("__rdb_array_assign({before}, ({value})::{element}, {})", steps.join(", ")));
-            };
-            let (lo, hi) = steps[0];
-            let Some(colon) = slice else {
-                return Ok(format!("__rdb_array_assign({before}, ({value})::{element}, {})", index(lo, hi)));
-            };
+            }
             // A bound left out is the array's own, told from a NULL one by
             // whether it is written.
             let bound = |lo: usize, hi: usize| {
                 if lo == hi { "false, 0".to_string() } else { format!("true, {}", index(lo, hi)) }
             };
-            Ok(format!(
-                "__rdb_array_assign_slice({before}, ({value})::{element}[], {}, {})",
-                bound(lo, colon),
-                bound(colon + 1, hi)
-            ))
+            let bounds: Vec<String> = steps
+                .iter()
+                .zip(&slices)
+                .map(|(&(lo, hi), slice)| match slice {
+                    Some(colon) => format!("{}, {}", bound(lo, *colon), bound(colon + 1, hi)),
+                    // Beside a slice, `[n]` is `[1:n]`.
+                    None => format!("true, 1, true, {}", index(lo, hi)),
+                })
+                .collect();
+            Ok(format!("__rdb_array_assign_slice({before}, ({value})::{element}[], {})", bounds.join(", ")))
         }
     }
 }
 
+/// A column an `INSERT` lists, once however many of its elements are.
+struct Listed<'a> {
+    name: String,
+    /// As the list spells it.
+    written: &'a str,
+    /// The items it is, by their places in the list: each one's subscripts,
+    /// none for the whole column.
+    items: Vec<(usize, Vec<(usize, usize)>)>,
+    /// What an element of it is assigned as.
+    target: Option<Target>,
+}
+
+/// The type of each column of a query, where one is certain; `None` for a
+/// query this does not read.
+type ColumnsOfQuery<'a> = &'a dyn Fn(&str) -> Option<Vec<Option<i64>>>;
+
+/// What one row of an `INSERT` into `table` gives the `listed` columns, of its
+/// values, `given` by their places in the list, as `typed` knows them.
+fn row_of<'v>(
+    text: &Text<'_>,
+    table: &str,
+    listed: &[Listed<'_>],
+    checks: &Checks<'_>,
+    given: &dyn Fn(usize) -> Given<'v>,
+    typed: &dyn Fn(usize) -> Option<i64>,
+) -> Result<String, Refusal> {
+    let mut out = Vec::with_capacity(listed.len());
+    for column in listed {
+        let Some(target) = &column.target else {
+            out.push(given(column.items[0].0).value.to_string());
+            continue;
+        };
+        let mut value = "NULL".to_string();
+        for (n, steps) in &column.items {
+            let given = given(*n);
+            if given.value.eq_ignore_ascii_case("DEFAULT") {
+                return Err(("0A000", "cannot set an array element to DEFAULT".to_string()));
+            }
+            if matches!(target, Target::Array(_)) {
+                let slice = steps.iter().any(|&(lo, hi)| colon_in(text, lo, hi).is_some());
+                if let Some(refusal) = typed(*n).and_then(|from| (checks.judge)(table, &column.name, slice, from)) {
+                    return Err(refusal);
+                }
+            }
+            value = call(text, target, &column.name, &value, steps, given)?;
+        }
+        out.push(value);
+    }
+    Ok(out.join(", "))
+}
+
+/// The `INSERT`s of `sql` whose lists have elements in them, with the columns
+/// listed; `None` when it has none.
+fn rewrite_inserts(
+    sql: &str,
+    target_of: TargetOf<'_>,
+    checks: &Checks<'_>,
+    columns_of: ColumnsOfQuery<'_>,
+) -> Result<Option<String>, Refusal> {
+    let Some(text) = Text::new(sql) else { return Ok(None) };
+    let syntax = |message: &str| ("42601", message.to_string());
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for insert in 0..text.t.len() {
+        if !text.is(insert, "INSERT") || !text.is(insert + 1, "INTO") {
+            continue;
+        }
+        let mut open = insert + 2;
+        while text.kind(open + 1) == Some(Kind::Dot) {
+            open += 2;
+        }
+        let Some(table) = text.name(open) else { continue };
+        open += 1;
+        if text.is(open, "AS") {
+            open += 2;
+        }
+        if !text.paren(open) || text.is_any(open + 1, &["SELECT", "WITH", "VALUES", "TABLE"]) {
+            continue;
+        }
+        let close = text.t[open].mate;
+        let items = text.split(open + 1, close);
+        let subscripted = |a: usize| matches!(text.kind(a), Some(Kind::Word | Kind::Quoted)) && text.text(a + 1) == "[";
+        if !items.iter().any(|&(a, _)| subscripted(a)) {
+            continue;
+        }
+        let mut listed: Vec<Listed<'_>> = Vec::new();
+        for (n, &(a, b)) in items.iter().enumerate() {
+            let Some(name) = text.name(a) else { return Ok(None) };
+            let (steps, after) = steps_at(&text, a + 1, b);
+            if after != b {
+                return Ok(None);
+            }
+            let target = if steps.is_empty() {
+                None
+            } else {
+                match target_of(&table, &name) {
+                    Some(target) => Some(target?),
+                    None => return Ok(None),
+                }
+            };
+            match listed.iter_mut().find(|l| l.name == name) {
+                // (No two items of it are the whole column.)
+                Some(have) if have.target.is_some() && target.is_some() => have.items.push((n, steps)),
+                Some(_) => return Err(("42701", format!("column \"{name}\" specified more than once"))),
+                None => listed.push(Listed { name, written: text.text(a), items: vec![(n, steps)], target }),
+            }
+        }
+        let hi = text.levels(insert)[0].1;
+        let mut from = close + 1;
+        if text.is(from, "OVERRIDING") {
+            from += 3;
+        }
+        let mut end = text.find(from, hi, &["RETURNING"]).unwrap_or(hi);
+        if let Some(conflict) = text.conflict(insert, hi) {
+            end = end.min(conflict - 1);
+        }
+        while end > from && text.text(end - 1) == ";" {
+            end -= 1;
+        }
+        let too_few = "INSERT has more target columns than expressions";
+        let too_many = "INSERT has more expressions than target columns";
+        let written: Vec<&str> = listed.iter().map(|l| l.written).collect();
+        edits.push((text.t[open].end, text.t[close].start, written.join(", ")));
+        if text.is(from, "VALUES") {
+            for (a, b) in text.split(from + 1, end) {
+                if !text.paren(a) || text.t[a].mate + 1 != b {
+                    return Ok(None);
+                }
+                let values = text.split(a + 1, b - 1);
+                if values.len() != items.len() {
+                    return Err(syntax(if values.len() < items.len() { too_few } else { too_many }));
+                }
+                let given = |n: usize| Given::written(&text, values[n].0, values[n].1);
+                let typed = |n: usize| (checks.typed)(None, given(n).value);
+                edits.push((text.t[a].end, text.t[b - 1].start, row_of(&text, &table, &listed, checks, &given, &typed)?));
+            }
+            continue;
+        }
+        if from >= end {
+            return Ok(None);
+        }
+        // `INSERT … SELECT`: over the query, its columns named by their places.
+        let query = text.span(from, end);
+        match width(&text, from, end) {
+            Some(n) if n < items.len() => return Err(syntax(too_few)),
+            Some(n) if n > items.len() => return Err(syntax(too_many)),
+            Some(_) => {}
+            None => {
+                let message = "an INSERT of array elements from a query whose columns are not written out is not supported";
+                return Err(("0A000", message.to_string()));
+            }
+        }
+        let names: Vec<String> = (1..=items.len()).map(|n| format!("__rdb_g{n}")).collect();
+        let types = columns_of(query).filter(|t| t.len() == items.len());
+        let given = |n: usize| Given { value: names[n].as_str(), constant: false, query: false };
+        let typed = |n: usize| types.as_ref().and_then(|t| t[n]);
+        let over = format!("SELECT {} FROM ({query}) AS __rdb_given({})", row_of(&text, &table, &listed, checks, &given, &typed)?, names.join(", "));
+        edits.push((text.t[from].start, text.t[end - 1].end, over));
+    }
+    Ok((!edits.is_empty()).then(|| with_edits(sql, edits)))
+}
+
+/// How many columns the query in `lo..hi` answers, where its list says: not
+/// with a `*` in it.
+fn width(text: &Text<'_>, lo: usize, hi: usize) -> Option<usize> {
+    crate::core::stack_limit::must();
+    if text.paren(lo) {
+        return width(text, lo + 1, text.t[lo].mate);
+    }
+    let main = if text.is(lo, "WITH") { text.main(lo, hi)?.1 } else { lo };
+    if text.paren(main) && main > lo {
+        return width(text, main + 1, text.t[main].mate);
+    }
+    if text.is(main, "VALUES") {
+        return text.paren(main + 1).then(|| text.split(main + 2, text.t[main + 1].mate).len());
+    }
+    if !text.is(main, "SELECT") {
+        return None;
+    }
+    let ends = ["FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT"];
+    let items = text.split(main + 1, text.find(main + 1, hi, &ends).unwrap_or(hi));
+    let star = |&(a, b): &(usize, usize)| {
+        b > a && text.kind(b - 1) == Some(Kind::Star) && (b == a + 1 || text.kind(b - 2) == Some(Kind::Dot) || text.is_any(b - 2, &["DISTINCT", "ALL"]))
+    };
+    (!items.is_empty() && !items.iter().any(star)).then_some(items.len())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Target;
+    use super::{Target, UNCHECKED};
 
     fn target_of(table: &str, column: &str) -> Option<Result<Target, super::Refusal>> {
         (table == "t").then(|| match column {
@@ -326,7 +614,40 @@ mod tests {
 
     #[track_caller]
     fn check(sql: &str, expected: &str) {
-        assert_eq!(super::rewrite(sql, &target_of).unwrap().as_deref().unwrap_or("(as written)"), expected, "{sql}");
+        assert_eq!(super::rewrite(sql, &target_of, &UNCHECKED).unwrap().as_deref().unwrap_or("(as written)"), expected, "{sql}");
+    }
+
+    #[test]
+    fn an_insert_lists_a_column_once() {
+        let made = |sql: &str| {
+            assert!(super::lists_an_element(sql), "{sql}");
+            super::rewrite_inserts(sql, &target_of, &UNCHECKED, &|_| None)
+        };
+        assert_eq!(
+            made("INSERT INTO t (id, arr[1], js['k'], arr[2]) VALUES (1, 5, '2', 6), (2, $1, NULL, 8) RETURNING arr[1]").unwrap().unwrap(),
+            "INSERT INTO t (id, arr, js) VALUES \
+             (1, __rdb_array_assign(__rdb_array_assign(NULL, (5)::integer, 1), (6)::integer, 2), __rdb_jsonb_assign(NULL, 'js', '2'::jsonb, 'k')), \
+             (2, __rdb_array_assign(__rdb_array_assign(NULL, ($1)::integer, 1), (8)::integer, 2), __rdb_jsonb_assign(NULL, 'js', NULL::jsonb, 'k')) \
+             RETURNING arr[1]",
+        );
+        assert_eq!(
+            made("INSERT INTO t (id, arr[1:2][1]) SELECT n, v FROM u ON CONFLICT DO NOTHING").unwrap().unwrap(),
+            "INSERT INTO t (id, arr) SELECT __rdb_g1, __rdb_array_assign_slice(NULL, (__rdb_g2)::integer[], true, 1, true, 2, true, 1, true, 1) \
+             FROM (SELECT n, v FROM u) AS __rdb_given(__rdb_g1, __rdb_g2) ON CONFLICT DO NOTHING",
+        );
+        assert_eq!(made("INSERT INTO t (id, arr[1], arr) VALUES (1, 2, '{3}')").unwrap_err().0, "42701");
+        assert_eq!(made("INSERT INTO t (id, arr[1]) VALUES (1)").unwrap_err().0, "42601");
+        assert_eq!(made("INSERT INTO t (id, arr[1]) VALUES (1, DEFAULT)").unwrap_err().0, "0A000");
+        assert_eq!(made("INSERT INTO t (id, a[1]) VALUES (1, 2)").unwrap_err().0, "42804");
+        assert_eq!(made("INSERT INTO t (id, arr[1]) SELECT * FROM u").unwrap_err().0, "0A000");
+        assert_eq!(made("INSERT INTO t (SELECT arr[1] FROM u)").unwrap(), None);
+        for other in [
+            "INSERT INTO t VALUES (ARRAY[1])",
+            "INSERT INTO t (id, arr) VALUES (1, ARRAY[1])",
+            "SELECT a[1] FROM t",
+        ] {
+            assert!(!super::lists_an_element(other), "{other}");
+        }
     }
 
     #[test]
@@ -368,7 +689,7 @@ mod tests {
     fn others_are_left_or_refused() {
         check("UPDATE t SET a = arr[1]", "(as written)");
         check("UPDATE v SET js['k'] = '1'", "(as written)");
-        let refused = |sql: &str| super::rewrite(sql, &target_of).unwrap_err().0;
+        let refused = |sql: &str| super::rewrite(sql, &target_of, &UNCHECKED).unwrap_err().0;
         assert_eq!(refused("UPDATE t SET a['k'] = 1"), "42804");
         assert_eq!(refused("UPDATE t SET js[1:2] = '1'"), "42804");
         assert_eq!(refused("UPDATE t SET zork['k'] = 1"), "42703");

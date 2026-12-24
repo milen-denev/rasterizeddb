@@ -1021,7 +1021,7 @@ fn infer_tokens(database: &Database, toks: &[Tok], declared: &[i32], scratch: &S
         let mut alone: Result<Option<usize>, ()> = Ok(None);
         let place = |alone: Result<Option<usize>, ()>, position: usize, oids: &mut Vec<Option<i32>>| {
             if let Ok(Some(n)) = alone {
-                let oid = columns.get(position).and_then(|c| column_oid(database, &rel, scratch, None, c, None));
+                let oid = columns.get(position).and_then(|c| written_oid(database, &rel, scratch, c));
                 set(n, oid, oids);
             }
         };
@@ -1049,7 +1049,7 @@ fn infer_tokens(database: &Database, toks: &[Tok], declared: &[i32], scratch: &S
                 Tok::Param(n) if depth == 1 => {
                     let oid = columns
                         .get(position)
-                        .and_then(|c| column_oid(database, &rel, scratch, None, c, None));
+                        .and_then(|c| written_oid(database, &rel, scratch, c));
                     set(*n, oid, &mut oids);
                     alone = Err(());
                 }
@@ -1546,6 +1546,20 @@ fn insert_columns(database: &Database, toks: &[Tok]) -> Option<(Vec<String>, usi
     Some((insert_target_columns(database, toks)?, values))
 }
 
+/// Ends the name of a column of which an element is written (`a[1]`), before
+/// a `:` where it is a slice (`a[1:2]`).
+const OF_ELEMENT: char = '\u{1}';
+
+/// The type of the value an `INSERT` gives `column`, one of
+/// [`insert_target_columns`].
+fn written_oid(database: &Database, rel: &Relations, scratch: &Scratch, column: &str) -> Option<i32> {
+    let Some((name, slice)) = column.split_once(OF_ELEMENT) else {
+        return column_oid(database, rel, scratch, None, column, None);
+    };
+    let oid = column_oid(database, rel, scratch, None, name, None)?;
+    if oid == 3802 || !slice.is_empty() { Some(oid) } else { crate::pg_params::array_element_oid(oid) }
+}
+
 /// The columns an `INSERT` writes, in the order of its rows: those it lists,
 /// or the table's writable ones.
 fn insert_target_columns(database: &Database, toks: &[Tok]) -> Option<Vec<String>> {
@@ -1571,9 +1585,29 @@ fn insert_target_columns(database: &Database, toks: &[Tok]) -> Option<Vec<String
         fields.sort_by_key(|f| f.write_order);
         return Some(fields.iter().map(|f| f.name.clone()).collect());
     }
-    let mut columns = Vec::new();
+    let mut columns: Vec<String> = Vec::new();
+    let mut depth = 0usize;
     for t in &toks[list + 1..] {
         match t {
+            Tok::Bracket => {
+                if depth == 0
+                    && let Some(column) = columns.last_mut()
+                    && !column.contains(OF_ELEMENT)
+                {
+                    column.push(OF_ELEMENT);
+                }
+                depth += 1;
+            }
+            Tok::EndBracket => depth = depth.saturating_sub(1),
+            // (A `:`, as in `element_before`.)
+            Tok::Other if depth == 1 => {
+                if let Some(column) = columns.last_mut()
+                    && !column.ends_with(':')
+                {
+                    column.push(':');
+                }
+            }
+            _ if depth > 0 => {}
             Tok::Ident(_, name) => columns.push(name.clone()),
             Tok::Close => break,
             _ => {}

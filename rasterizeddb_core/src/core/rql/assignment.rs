@@ -185,6 +185,40 @@ fn branch_kinds(database: &Database, source: &str) -> Option<(Vec<Typed>, bool)>
     Some((kinds, distinct))
 }
 
+/// Whether an element, or a slice, of type `to` takes a value of type `from`:
+/// [`assignable`], and of two arrays by their elements.
+pub(crate) fn takes(from: i64, to: i64) -> bool {
+    let element = |oid: i64| i32::try_from(oid).ok().and_then(crate::pg_params::array_element_oid).map(i64::from);
+    match (element(from), element(to)) {
+        (Some(from), Some(to)) => assignable(from, to),
+        // (A value of no known family is not judged.)
+        (None, Some(_)) => family(from).is_none(),
+        (Some(_), None) => matches!(family(to), Some(Family::Text) | None),
+        (None, None) => assignable(from, to),
+    }
+}
+
+/// The type of `value` among the columns of the `FROM` list `sources`, where
+/// its spelling fixes one.
+pub(crate) fn known_type(database: &Database, sources: Option<&str>, value: &str) -> Option<i64> {
+    if IMPLICIT_ASSIGNMENT.try_with(|on| *on).unwrap_or(false) {
+        return None;
+    }
+    match (Scope { database, sources, seen: Default::default() }).kind(value) {
+        Typed::Known(oid) => Some(oid),
+        _ => None,
+    }
+}
+
+/// The type of each result column of `query`, where it is certain.
+pub(crate) fn known_types(database: &Database, query: &str) -> Option<Vec<Option<i64>>> {
+    if IMPLICIT_ASSIGNMENT.try_with(|on| *on).unwrap_or(false) {
+        return None;
+    }
+    let kinds = select_kinds(database, query)?;
+    Some(kinds.into_iter().map(|k| if let Typed::Known(oid) = k { Some(oid) } else { None }).collect())
+}
+
 /// The items of one `SELECT`, without their aliases, and what follows its
 /// `FROM`; `None` for `DISTINCT ON`, a `*` item, or what is no SELECT.
 fn select_items(source: &str) -> Option<(Vec<&str>, Option<&str>)> {

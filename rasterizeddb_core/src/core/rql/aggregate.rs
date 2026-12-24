@@ -5914,12 +5914,15 @@ fn evaluated_argument(argument: &ArgExpression, declared: &SchemaField, row: &Ro
 /// `array_agg` over arrays, as PostgreSQL's `accumArrayResultArr`: every one
 /// of the same dimensions, none empty and none NULL.
 fn collected_arrays<'a>(values: impl Iterator<Item = Option<&'a [u8]>>) -> Result<Vec<u8>, String> {
-    use crate::core::value_codec::{build_array_dims, decode_array_dims};
+    use crate::core::value_codec::{array_lower, build_array_dims, decode_array_dims, with_array_lower};
     let mut shape: Option<(i32, Vec<usize>)> = None;
+    // Where the first of them starts in each dimension, as the answer does.
+    let mut lower = vec![1i32];
     let mut elements: Vec<Option<&[u8]>> = Vec::new();
     let mut count = 0usize;
     for value in values {
-        let (oid, dims, items) = decode_array_dims(value.ok_or("cannot accumulate null arrays")?).ok_or("could not read the array")?;
+        let value = value.ok_or("cannot accumulate null arrays")?;
+        let (oid, dims, items) = decode_array_dims(value).ok_or("could not read the array")?;
         if dims.is_empty() {
             return Err("cannot accumulate empty arrays".to_string());
         }
@@ -5929,6 +5932,7 @@ fn collected_arrays<'a>(values: impl Iterator<Item = Option<&'a [u8]>>) -> Resul
                     return Err("number of array dimensions (7) exceeds the maximum allowed (6)".to_string());
                 }
                 shape = Some((oid, dims));
+                lower.extend(array_lower(value));
             }
             Some((_, first)) if *first != dims => {
                 return Err("cannot accumulate arrays of different dimensionality".to_string());
@@ -5942,7 +5946,7 @@ fn collected_arrays<'a>(values: impl Iterator<Item = Option<&'a [u8]>>) -> Resul
     }
     let (oid, inner) = shape.ok_or("array_agg over no arrays")?;
     let dims: Vec<usize> = std::iter::once(count).chain(inner).collect();
-    Ok(build_array_dims(oid, &dims, elements.into_iter()))
+    Ok(with_array_lower(build_array_dims(oid, &dims, elements.into_iter()), &lower))
 }
 
 /// One element of an array's text as PostgreSQL's `array_out` writes it:

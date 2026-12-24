@@ -260,21 +260,20 @@ fn item_at(sql: &str, at: usize, limit: usize) -> Option<Item> {
                     Kind::Together(args.iter().map(|a| item_at(a, 0, a.len())).collect::<Option<Vec<_>>>()?)
                 }
                 // `generate_subscripts(a, dim [, reverse])`: the subscripts
-                // of that dimension, which for the one-based arrays this
-                // engine holds are 1 to its length; none for a NULL or an
-                // empty array. It was "relation 'generate_subscripts(…' does
-                // not exist".
+                // of that dimension; none for a NULL or an empty array. It
+                // was "relation 'generate_subscripts(…' does not exist".
                 None if name == "GENERATE_SUBSCRIPTS" => {
                     let (array, dimension) = match args.as_slice() {
                         [array, dimension] | [array, dimension, _] => (array, dimension),
                         _ => return None,
                     };
-                    let length = format!("coalesce(array_length({array}, {dimension}), 0)");
+                    let first = format!("coalesce(array_lower({array}, {dimension}), 1)");
+                    let last = format!("coalesce(array_upper({array}, {dimension}), 0)");
                     let reverse = args.get(2).is_some_and(|r| r.eq_ignore_ascii_case("true"));
                     Kind::GenerateSeries(if reverse {
-                        vec![length, "1".to_string(), "-1".to_string()]
+                        vec![last, first, "-1".to_string()]
                     } else {
-                        vec!["1".to_string(), length]
+                        vec![first, last]
                     })
                 }
                 None => Kind::GenerateSeries(args),

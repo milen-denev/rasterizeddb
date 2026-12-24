@@ -1997,10 +1997,12 @@ source) all run now and are no longer gaps. What is still missing:
 - **DDL**: `UNIQUE NULLS NOT DISTINCT`.
   `PARTITION BY RANGE`/`LIST` is built with limits (key columns only, no
   sub-partitioning): `docs/declarative-partitioning.md`.
-- **Subscripts**: `UPDATE … SET js['k'][0] = …, a[2] = …, a[1:2] = …` is
-  supported. An array here starts at 1, so an assignment that would make one
-  start elsewhere is refused (0A000), as is a slice of a multidimensional
-  array; a subscript in an `INSERT`'s column list is not supported.
+- **Subscripts**: `UPDATE … SET js['k'][0] = …, a[2] = …, a[1:2] = …`,
+  `INSERT INTO t (id, a[1], a[2]) …`, slices of arrays of any number of
+  dimensions and arrays that do not start at 1 (`'[2:4]={1,2,3}'`) are
+  supported. An `INSERT` of elements from a query needs the query's columns
+  written out: from a `SELECT *` it is refused (0A000). `FOREACH … SLICE n`
+  is not supported.
 - **Queries**: a set operation of a `date` column and a `timestamp` column
   is refused (0A000; cast the date, `d::timestamp`), where PostgreSQL makes
   the date a timestamp; values of different type

@@ -1458,19 +1458,24 @@ fn parse_subscript(text: &str, schema: &[SchemaField]) -> Result<Option<Expr>, S
         })
     };
     if groups.iter().any(|g| colon_of(g).is_some()) {
-        if groups.len() > 1 {
-            return Err("slicing a multidimensional array is not supported yet".to_string());
+        // A NULL bound is a NULL slice; an omitted one is open.
+        let open = || Expr::Literal { bytes: crate::core::rql::pg_functions::OPEN_BOUND.to_vec(), db_type: DbType::STRING };
+        let bound = |t: &str| -> Result<Expr, String> { if t.trim().is_empty() { Ok(open()) } else { parse(t.trim(), schema) } };
+        let mut args = vec![base];
+        for inside in groups {
+            match colon_of(inside) {
+                Some(at) => {
+                    args.push(bound(&inside[..at])?);
+                    args.push(bound(&inside[at + 1..])?);
+                }
+                // Beside a slice, `[n]` is `[1:n]`.
+                None => {
+                    args.push(Expr::Literal { bytes: 1i32.to_le_bytes().to_vec(), db_type: DbType::I32 });
+                    args.push(parse(inside, schema)?);
+                }
+            }
         }
-        let inside = groups[0];
-        let at = colon_of(inside).expect("found");
-        let bound = |t: &str| -> Result<Expr, String> { if t.trim().is_empty() { Ok(Expr::Null) } else { parse(t.trim(), schema) } };
-        let (lo, hi) = (bound(&inside[..at])?, bound(&inside[at + 1..])?);
-        // A written NULL bound is a NULL slice; an omitted one is open.
-        let written_null = |t: &str| t.trim().eq_ignore_ascii_case("NULL");
-        if written_null(&inside[..at]) || written_null(&inside[at + 1..]) {
-            return Ok(Some(Expr::Null));
-        }
-        return Ok(Some(Expr::Call(TextFunc::Pg(PgFunc::ArraySlice), vec![base, lo, hi])));
+        return Ok(Some(Expr::Call(TextFunc::Pg(PgFunc::ArraySlice), args)));
     }
     let tag = match subscript_element(&base) {
         Some(t) => vec![t.to_byte()],
