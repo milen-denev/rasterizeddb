@@ -26421,6 +26421,157 @@ mod index_store_wire_tests {
         crate::core::wal::remove_for(&dir.path().to_string_lossy());
     }
 
+    /// What a batch and a string of statements answer as PostgreSQL does: a
+    /// savepoint in an implicit block, a failed block's statements, a portal
+    /// whose statement was replaced, `COPY` data sent ahead.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn batches_failed_blocks_and_portals_answer_as_postgresql() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::try_new_named(&dir.path().to_string_lossy(), false, "pg_batches").await.unwrap());
+        let catalog = DatabaseCatalog::single(db.clone());
+        let auth = AuthConfig {
+            method: crate::auth::AuthMethod::Trust,
+            ..AuthConfig::default()
+        };
+        let principal = Principal {
+            name: "rasterized".to_string(),
+            superuser: true,
+            authenticated: false,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let mut server = PgSock::Tcp(server);
+        let session_db = db.clone();
+        let session = tokio::spawn(async move {
+            let mut state = SessionState::new(catalog, session_db.name.clone(), auth, principal, ConnectionLimits::default());
+            run_message_loop_inner(&session_db, &mut state, &mut server).await
+        });
+        let frame = |tag: u8, body: &[u8]| {
+            let mut f = vec![tag];
+            f.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+            f.extend_from_slice(body);
+            f
+        };
+        let parse = |name: &str, text: &str| frame(b'P', format!("{name}\0{text}\0\0\0").as_bytes());
+        let bind = |portal: &str, name: &str| frame(b'B', format!("{portal}\0{name}\0\0\0\0\0\0\0").as_bytes());
+        let run = |portal: &str| frame(b'E', format!("{portal}\0\0\0\0\0").as_bytes());
+        let sync = || frame(b'S', b"");
+        // The tags of an answer, each error followed by its code.
+        let told = |got: &[(u8, Vec<u8>)]| -> String {
+            got.iter()
+                .map(|(tag, body)| match tag {
+                    b'E' => {
+                        let text = String::from_utf8_lossy(body);
+                        format!("E{}", text.split('\0').find_map(|f| f.strip_prefix('C')).unwrap_or(""))
+                    }
+                    tag => (*tag as char).to_string(),
+                })
+                .collect()
+        };
+
+        for (sql, expected) in [
+            ("CREATE TABLE t (id BIGINT PRIMARY KEY)", "CZ"),
+            // The savepoint fails the string, and what ran before it.
+            ("INSERT INTO t VALUES (1); SAVEPOINT a; INSERT INTO t VALUES (2)", "CE25P01Z"),
+            ("INSERT INTO t VALUES (1); ROLLBACK TO a", "CE25P01Z"),
+            ("INSERT INTO t VALUES (1); RELEASE a", "CE25P01Z"),
+            ("SAVEPOINT a", "E25P01Z"),
+            ("SELECT id FROM t", "TCZ"),
+            ("BEGIN", "CZ"),
+            ("SAVEPOINT a", "CZ"),
+            ("SELECT nosuch FROM t", "E42703Z"),
+            ("LISTEN c", "E25P02Z"),
+            ("UNLISTEN *", "E25P02Z"),
+            ("NOTIFY c", "E25P02Z"),
+            ("COPY t TO STDOUT", "E25P02Z"),
+            ("COPY t FROM STDIN", "E25P02Z"),
+            ("PREPARE p AS SELECT 1", "E25P02Z"),
+            ("DEALLOCATE ALL", "E25P02Z"),
+            ("DROP TABLE t", "E25P02Z"),
+            ("CLOSE ALL", "E25P02Z"),
+            // The string ends at its first error.
+            ("SELECT 1; ROLLBACK", "E25P02Z"),
+            ("/* back */ ROLLBACK TO a", "CZ"),
+            ("SELECT id FROM t", "TCZ"),
+            ("COMMIT", "CZ"),
+            ("SET LOCAL timezone = 'no/such'", "NE22023Z"),
+        ] {
+            send_query(&mut client, sql).await;
+            assert_eq!(told(&frames(&mut client).await), expected, "{sql}");
+        }
+
+        // The same in a batch of the extended protocol.
+        let mut bytes = parse("", "INSERT INTO t VALUES (1)");
+        bytes.extend([bind("", ""), run(""), parse("", "SAVEPOINT a"), bind("", ""), run(""), sync()].concat());
+        client.write_all(&bytes).await.unwrap();
+        assert_eq!(told(&frames(&mut client).await), "12C12E25P01Z");
+        send_query(&mut client, "SELECT id FROM t").await;
+        assert_eq!(told(&frames(&mut client).await), "TCZ");
+
+        // A portal runs the statement it was bound to: replaced, closed or
+        // deallocated since. With the Sync outside a block it is gone.
+        let cell = |text: &str| [&b"\0\x01"[..], &(text.len() as i32).to_be_bytes()[..], text.as_bytes()].concat();
+        for (name, change) in [
+            ("", parse("", "SELECT 'new'")),
+            ("n", frame(b'C', b"Sn\0")),
+            ("n", [parse("d", "DEALLOCATE n"), bind("d", "d"), run("d")].concat()),
+        ] {
+            let bytes = [parse(name, "SELECT 'old'"), bind("p", name), change, run("p"), sync(), run("p"), sync()].concat();
+            client.write_all(&bytes).await.unwrap();
+            let got = frames(&mut client).await;
+            assert!(got.contains(&(b'D', cell("old"))), "{name:?}: {got:?}");
+            assert_eq!(told(&frames(&mut client).await), "E34000Z", "{name:?}");
+        }
+
+        // `COPY` data sent without waiting for the `CopyInResponse`.
+        let copy = [parse("", "COPY t FROM STDIN"), bind("", ""), run("")].concat();
+        let data = [frame(b'd', b"5\n6\n"), frame(b'c', b""), sync()].concat();
+        client.write_all(&[copy, data.clone()].concat()).await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(20), frames(&mut client)).await.expect("the COPY hung");
+        assert_eq!(told(&got), "12GCZ");
+        // Of one that failed, it is dropped without an answer.
+        send_query(&mut client, "COPY nosuch FROM STDIN; SELECT 1").await;
+        assert_eq!(told(&frames(&mut client).await), "E42P01Z");
+        client.write_all(&data).await.unwrap();
+        assert_eq!(told(&frames(&mut client).await), "Z");
+        send_query(&mut client, "SELECT id FROM t").await;
+        assert_eq!(told(&frames(&mut client).await), "TDDCZ");
+
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(5), session).await;
+        drop(db);
+        crate::core::wal::remove_for(&dir.path().to_string_lossy());
+    }
+
+    #[test]
+    fn a_batch_with_a_savepoint_or_a_copy_is_one_block() {
+        for sql in ["SAVEPOINT a", "RELEASE a", "ROLLBACK TO a", "rollback work to savepoint a", "COPY t FROM STDIN", "SELECT 1"] {
+            assert!(opens_an_implicit_block(sql), "{sql}");
+        }
+        for sql in ["ROLLBACK", "ROLLBACK WORK", "ROLLBACK AND CHAIN", "BEGIN", "COMMIT", "END", "PREPARE p AS SELECT 1", "VACUUM"] {
+            assert!(!opens_an_implicit_block(sql), "{sql}");
+        }
+        for sql in ["COMMIT", "end", "-- a\nROLLBACK TO a", "ABORT", "PREPARE TRANSACTION 'x'"] {
+            assert!(leaves_a_failed_block(sql), "{sql}");
+        }
+        for sql in ["PREPARE p AS SELECT 1", "SELECT 1", "RELEASE a", "endless", ""] {
+            assert!(!leaves_a_failed_block(sql), "{sql}");
+        }
+    }
+
+    /// The code of a failure inside a `WITH` or a derived table is its own;
+    /// what no reader gave a code to stays a shape this lacks.
+    #[test]
+    fn a_failure_inside_a_with_keeps_its_code() {
+        for code in ["XX001", "3D000", "42704", "42883", "55000", "22011", "53000", "XX000", "42601"] {
+            assert_eq!(materialize_sqlstate_in(&format!("{code}: it failed"), "SELECT 1"), code);
+            assert_eq!(materialize_sqlstate_in(&format!("subquery failed: {code}: it failed"), "SELECT 1"), code);
+        }
+        assert_eq!(materialize_sqlstate_in("this shape is not read here", "SELECT 1"), "0A000");
+        assert_eq!(materialize_sqlstate_in("syntax error at or near \"WHER\"", "SELECT 1"), "42601");
+    }
+
     #[test]
     fn a_text_without_a_statement_is_told_from_one_with() {
         for none in ["", "  \n", ";", " ; ;", "-- a note", "-- a\n;", "/* a */ ; /* b */"] {
