@@ -479,13 +479,31 @@ impl One<'_> {
             None => None,
         };
         let Some(source) = source else { return self.is_char(name) };
-        let Some(select) = self.alone(source.lo, source.hi) else { return false };
+        let Some(select) = self.alone(source.lo, source.hi) else { return self.of_one_length(source, name).unwrap_or(false) };
         let inner = items(self.t, select, source.hi);
         let Some(n) = self.numbered(source, &inner, name) else { return false };
         match as_column(self.t, inner[n].0, inner[n].1) {
             Some((table, own)) => self.through(table.as_deref(), &own, select, source.hi, depth + 1),
             None => false,
         }
+    }
+
+    /// Whether every branch of `source`, a set operation or a `VALUES` list,
+    /// has a `character(n)` of the same length for its column `name`, which
+    /// that column then is.
+    fn of_one_length(&self, source: &Source, name: &str) -> Option<bool> {
+        let t = self.t;
+        let lists: Vec<Vec<Item>> = if t.is(source.lo, "VALUES") {
+            self.lists(source)?.into_iter().map(|(_, row)| row).collect()
+        } else if let Some((_, lists, _)) = self.branches(source) {
+            lists
+        } else {
+            self.taken_from(source)?
+        };
+        let n = self.numbered(source, &lists[0], name)?;
+        let given = |list: &Vec<Item>| list.get(n).map(|i| gives(t, i.0, i.1, self.columns));
+        let own = given(&lists[0])?;
+        Some(matches!(own, Gives::Char(_)) && lists.iter().all(|list| given(list).is_some_and(|g| g == own || g == Gives::Null)))
     }
 
     /// The keys of a `GROUP BY` in `lo..hi`, also those in a `ROLLUP`, a
@@ -714,6 +732,19 @@ impl One<'_> {
             }
         } else if t.is(l, "ARRAY") && t.paren(l + 1) && t.t[l + 1].mate + 1 == h {
             self.subquery(l + 2, h - 1, edits, depth + 1);
+        } else if t.is(l, "COALESCE") && t.paren(l + 1) && t.t[l + 1].mate + 1 == h && t.paren(l + 2) && t.is(l + 3, "SELECT") {
+            // `ARRAY(SELECT c …)` is written so. The first value gives the
+            // type: the others are of it where that one is.
+            let mut more = Vec::new();
+            for (n, (a, b)) in t.split(l + 2, h - 1).into_iter().enumerate() {
+                if n > 0 && more.is_empty() {
+                    break;
+                }
+                if t.paren(a) {
+                    self.inside(a, b, at, hi, &mut more, depth + 1);
+                }
+            }
+            add(edits, more);
         } else if t.is(l, "ARRAY") && t.text(l + 1) == "[" {
             let mut more = Vec::new();
             let close = t.t[l + 1].mate;
@@ -966,7 +997,8 @@ impl One<'_> {
             of_it(k)
                 && k != source.named
                 && !(source.lo..source.hi).contains(&k)
-                && !(k > 0 && (t.kind(k - 1) == Some(Kind::Dot) || t.is(k - 1, "AS")))
+                // (`FROM w` of a subquery reads the relation, not the row.)
+                && !(k > 0 && (t.kind(k - 1) == Some(Kind::Dot) || t.is_any(k - 1, &["AS", "FROM", "JOIN"])))
                 && (t.kind(k + 1) != Some(Kind::Dot) || (t.kind(k + 2) == Some(Kind::Star) && !stars.contains(&(k + 2))))
         })
     }
@@ -1677,6 +1709,22 @@ mod tests {
     }
 
     #[test]
+    fn a_column_of_one_length_in_every_branch_is_given_with_its_blanks() {
+        check(
+            "SELECT concat(x, '|') FROM (SELECT c AS x FROM t INTERSECT SELECT c FROM t) s",
+            "SELECT concat(~x~, '|') FROM (SELECT c AS x FROM t INTERSECT SELECT c FROM t) s",
+        );
+        check(
+            "SELECT concat(x, '|') FROM (SELECT c AS x FROM t UNION SELECT c FROM t) s",
+            "SELECT concat(~x~, '|') FROM (SELECT c AS x FROM t UNION SELECT c FROM t) s",
+        );
+        check(
+            "SELECT concat(x, '|') FROM (VALUES ('a'::char(3)), (NULL)) s (x)",
+            "SELECT concat(~x~, '|') FROM (VALUES ('a'::char(3)), (NULL)) s (x)",
+        );
+    }
+
+    #[test]
     fn a_list_of_values_puts_out_one_column_more() {
         check(
             "SELECT x FROM (VALUES (1, 'a'::char(3)), (2, 'b '), (3, NULL)) s (n, x)",
@@ -1706,6 +1754,23 @@ mod tests {
         check(
             "SELECT (SELECT c FROM t GROUP BY c LIMIT 1)",
             "SELECT (SELECT max(~c~) AS c FROM t GROUP BY c LIMIT 1)",
+        );
+    }
+
+    #[test]
+    fn an_array_of_a_query_is_a_coalesce_of_one() {
+        check(
+            "SELECT COALESCE((SELECT array_agg(c ORDER BY id) FROM t), '{}'::text[])",
+            "SELECT COALESCE((SELECT array_agg( ~c~ ORDER BY id) AS array_agg FROM t), '{}'::text[])",
+        );
+        assert_eq!(rewrite("SELECT coalesce((SELECT v FROM t), (SELECT c FROM t))", &chars), None);
+    }
+
+    #[test]
+    fn a_query_read_by_a_subquery_too_puts_out_one_column_more() {
+        check(
+            "WITH w AS (SELECT id, coalesce(c, 'zz') AS x FROM t) SELECT x FROM w WHERE id = (SELECT min(id) FROM w)",
+            "WITH w AS (SELECT id, coalesce(c, 'zz') AS x, ~coalesce(c, 'zz')~ AS __shown_x FROM t) SELECT w.__shown_x AS x FROM w WHERE id = (SELECT min(id) FROM w)",
         );
     }
 
