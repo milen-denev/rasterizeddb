@@ -985,6 +985,26 @@ fn rows_a_block_deleted_do_not_fail_its_schema_change() {
     }
 }
 
+/// An ALTER TABLE of several changes that fails at a later one leaves none:
+/// nobody else is told of the statement.
+#[test]
+fn a_change_that_fails_after_another_leaves_nothing() {
+    let mut group = Group::of(2);
+    group.run("CREATE TABLE m (a INT NOT NULL PRIMARY KEY, s TEXT)");
+    group.run("INSERT INTO m VALUES (1, 'x')");
+    for later in ["ALTER COLUMN s TYPE INT USING s::int", "ADD COLUMN r FLOAT8 DEFAULT random()"] {
+        let sql = format!("ALTER TABLE m ADD COLUMN b INT, {later}");
+        assert!(group.nodes[0].client().simple(&sql).is_err(), "{later}");
+        group.pass_on(&sql);
+        assert_eq!(group.nodes[0].read("m")[0].len(), 2, "{later}");
+    }
+    group.run("ALTER TABLE m ADD COLUMN b INT, ALTER COLUMN s SET DEFAULT 'y'");
+    group.run("INSERT INTO m (a, b) VALUES (2, 3)");
+    let rows = group.nodes[0].read("m");
+    assert_eq!(rows[1], ["2", "y", "3"].map(|v| Some(v.to_string())).to_vec());
+    assert_eq!(group.nodes[1].read("m"), rows);
+}
+
 /// A function is VOLATILE where nothing is said: what it does decides, not
 /// that.
 #[test]

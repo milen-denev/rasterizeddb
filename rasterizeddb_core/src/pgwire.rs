@@ -15738,6 +15738,13 @@ where
     if state.transaction.is_none() && !state.default_read_only && !unique_index && alters_column_only(database, stmt) {
         return Box::pin(alter_in_own_block(database, state, stream, stmt)).await;
     }
+    // So does one of several changes that a Raft group is sent: one that
+    // failed at the second left the first in place here, and no other member
+    // was told.
+    #[cfg(feature = "sharding_raft")]
+    if state.transaction.is_none() && !state.default_read_only && !unique_index && alters_in_steps(database, stmt) {
+        return Box::pin(alter_in_own_block(database, state, stream, stmt)).await;
+    }
 
     // DDL `database::block_ddl` does not cover does not participate in
     // rollback here: what is left of it applied inside this block persists
@@ -19721,10 +19728,30 @@ fn alters_column_only(database: &Arc<Database>, sql: &str) -> bool {
     leaves || (only || becomes) && !actions.iter().all(|a| plain(&a.action))
 }
 
-/// Runs `stmt`, an `ALTER TABLE` of a column-only table, in a block of its
+/// Whether `sql` is an `ALTER TABLE` of more than one change that the other
+/// members of a Raft group are sent. (A column added with constraints of its
+/// own is one: what fails there takes the column back.)
+#[cfg(feature = "sharding_raft")]
+fn alters_in_steps(database: &Arc<Database>, sql: &str) -> bool {
+    if !crate::core::shard::capture::active()
+        || !crate::core::sql_scan::starts_with_keyword(sql.trim_start(), "ALTER")
+        || crate::core::partition::reshape::restructure_verb(sql).is_some()
+    {
+        return false;
+    }
+    let Ok(actions) = crate::core::rql::lexer_alter::parse_alter_table_actions_tagged(sql) else { return false };
+    let Some((first, _)) = actions.first() else { return false };
+    if actions.iter().filter(|(_, inline)| !inline).count() < 2 {
+        return false;
+    }
+    let name = database.resolve_key(&first.table_name);
+    name.is_some_and(|name| crate::core::shard::capture::sends(database.id, crate::core::mvcc::transaction::NO_TX, &name))
+}
+
+/// Runs `stmt`, an `ALTER TABLE` that is to be undone whole, in a block of its
 /// own: its schema and its row files are kept aside (`database::block_ddl`),
 /// so a failure or a crash puts both back as they were.
-#[cfg(feature = "columnar")]
+#[cfg(any(feature = "columnar", feature = "sharding_raft"))]
 async fn alter_in_own_block<S>(database: &Arc<Database>, state: &mut SessionState, stream: &mut S, stmt: &str) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
