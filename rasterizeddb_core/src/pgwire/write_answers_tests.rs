@@ -627,6 +627,19 @@ async fn a_row_assignment_runs_its_query_once() {
     ok(&db, &mut s, "UPDATE k SET (x, y) = (SELECT s.n, s.n FROM (SELECT nx() AS n) s WHERE k.g > 0)").await;
     assert_eq!(cells(&db, &mut s, "SELECT count(DISTINCT x), count(*) FROM k WHERE x = y").await, ["3,3"]);
     ok(&db, &mut s, "UPDATE k SET (x, y) = (SELECT p, q FROM src WHERE src.id > k.g ORDER BY random() LIMIT 1)").await;
+    // The same on a table with a trigger, by its name and by an alias.
+    ok(&db, &mut s, "UPDATE tr SET g = 1").await;
+    for sql in [
+        "UPDATE tr SET (x, y) = (SELECT nextval('sq'), src.p FROM src WHERE src.id = tr.g)",
+        "UPDATE tr AS r SET (x, y) = (SELECT nextval('sq'), src.p FROM src WHERE src.id = r.g) WHERE r.id > 0",
+    ] {
+        ok(&db, &mut s, sql).await;
+        assert_eq!(cells(&db, &mut s, "SELECT count(DISTINCT x), min(y), max(y) FROM tr").await, ["3,10,10"], "{sql}");
+    }
+    // Rows no key tells apart would share an answer.
+    ok(&db, &mut s, "CREATE TRIGGER t BEFORE UPDATE ON n FOR EACH ROW EXECUTE FUNCTION pass()").await;
+    let shared = "UPDATE n SET (x, y) = (SELECT nextval('sq'), src.p FROM src WHERE src.id = n.g)";
+    assert_eq!(refused(&db, &mut s, shared).await.0, "0A000", "{shared}");
     assert_eq!(cells(&db, &mut s, "SELECT count(*) FROM k WHERE y = x * 10").await, ["3"]);
     for sql in [
         "INSERT INTO k VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET (x, y) = (SELECT s.n, s.n FROM (SELECT nx() AS n) s) RETURNING x = y",

@@ -501,8 +501,8 @@ Rewritten to the statements they stand for before anything else reads them:
 `SELECT … INTO [TEMP] t`; `CREATE UNLOGGED TABLE` (a table here is always
 logged, which an unlogged one is allowed to be); `ROW(a, b)` beside another row;
 `a [NOT] SIMILAR TO p`; `UPDATE … SET (a, b) = (x, y)` and `= (SELECT p, q
-…)` (one scalar subquery per column, so a volatile function in it runs once
-per column; a list mixing an aggregate with a plain value, `(SELECT
+…)` (the query runs once for a row; one that reads the row and calls
+`random()`, `nextval()` or the like needs a table with a key; a list mixing an aggregate with a plain value, `(SELECT
 max(n), 'z' FROM t)`, is read through a derived table so it stays one
 row), in `ON CONFLICT … DO UPDATE` too; `x = ANY('{1,2}'::int[])` (the cast dropped: the elements are
 read as the left side's type either way); a derived table's column list,

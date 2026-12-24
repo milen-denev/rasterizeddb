@@ -3125,6 +3125,40 @@ fn read_set<'a>(
     Ok(list)
 }
 
+/// `expr`, a value the `UPDATE` of `target` (which goes by `qualifier`) sets,
+/// as it is run once for each row where it is a column of a row query that
+/// reads the row and may answer otherwise each time; `None` for one that stays
+/// as it is.
+fn of_each_row(
+    schema: &crate::core::row::schema::TableSchema,
+    target: &str,
+    qualifier: &str,
+    joined: bool,
+    expr: &str,
+) -> Result<Option<String>, Failure> {
+    use crate::core::rql::{correlated, generated, replicated_values, subquery};
+    let value = expr.trim();
+    // (Beside a join the query may read the other relation's row, and one
+    // query reads one relation's.)
+    if joined || correlated::own_to_each_row(value, "1").is_none() {
+        return Ok(None);
+    }
+    if subquery::find_correlated_scalar_subquery(&format!("SELECT {value} FROM {target}")).is_none() {
+        return Ok(None);
+    }
+    match key_columns(schema).and_then(|key| key.into_iter().next()) {
+        Some(key) => Ok(correlated::own_to_each_row(value, &format!("{qualifier}.{}", quote_ident(&key)))),
+        // Rows alike in what it reads would share one answer.
+        None if replicated_values::calls_volatile(value) || generated::moves_a_sequence(value) => Err((
+            "0A000".into(),
+            "a correlated subquery that calls a volatile function is not supported in a write to a table without a primary key \
+             or a unique column to name each row by"
+                .into(),
+        )),
+        None => Ok(None),
+    }
+}
+
 /// `value`, which an expression of type `oid` gave, as an assignment to the
 /// column `f` takes it: `v * 1.5` is rounded into an integer column. Its text
 /// `4.5` was refused as no integer when the row was written.
@@ -3366,7 +3400,11 @@ async fn fire_write(
             let list_at = select.len();
             select.push_str(&fields.iter().map(|f| format!("{}.{}", target.qualifier, quote_ident(&f.name))).collect::<Vec<_>>().join(", "));
             for (i, (_, expr)) in set.iter().enumerate() {
-                select.push_str(&format!(", ({}) AS __new_{i}", expr));
+                let own = match of_each_row(schema, &target.text, &target.qualifier, target.joined.is_some(), expr) {
+                    Ok(own) => own,
+                    Err(e) => return Ok(Err(e)),
+                };
+                select.push_str(&format!(", ({}) AS __new_{i}", own.as_deref().unwrap_or(expr)));
             }
             let named = beside.iter().flat_map(|b| b.columns.iter().map(move |(c, _)| (&b.label, c)));
             for (i, (label, column)) in named.enumerate() {
