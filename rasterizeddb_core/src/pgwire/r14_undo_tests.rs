@@ -334,8 +334,10 @@ async fn the_temporary_schema_makes_a_table_temporary() {
         ("select count(id) from pt", "0"),
         ("create table pg_temp.pq as select 3 as x", ""),
         ("select x from pg_temp.pq", "3"),
-        // (PostgreSQL makes one; here a view or a sequence is never temporary.)
-        ("create view pg_temp.pv as select 1", "!0A000 CREATE TEMPORARY VIEW is not supported yet"),
+        ("create view pg_temp.pv as select 1 as a", ""),
+        ("select * from pv", "1"),
+        // (PostgreSQL makes one; here a sequence is never temporary.)
+        ("create sequence pg_temp.ps", "!0A000 CREATE TEMPORARY SEQUENCE is not supported yet"),
     ])
     .await;
 }

@@ -19,7 +19,7 @@ pub(super) fn held_role(state: &SessionState) -> bool {
 /// What a view reads is its owner's to read, whoever the session is. Each of `reads` is only read for its relations, never run.
 pub(super) async fn held_refusal(database: &Arc<Database>, state: &SessionState, reads: &[String], message: &str) -> Option<Refusal> {
     let superuser = !held_role(state);
-    if superuser && !database.has_table(views::VIEW_TABLE) && !functions::has_functions(database) {
+    if superuser && !views::has_any(database) && !functions::has_functions(database) {
         return None;
     }
     let tx = state.current_tx();
@@ -166,7 +166,7 @@ pub(super) async fn kept_values_refusal(database: &Arc<Database>, state: &Sessio
     let read = std::sync::atomic::AtomicUsize::new(0);
     // A view its function reads is held to its own owner's policies, for a
     // superuser too: marked for every reader.
-    let bodies = read_as::Bodies { marks: &marks, reader: &reader, callers: true, ask: read_as::Ask::Each, within: &[], read: &read };
+    let bodies = read_as::Bodies { marks: &marks, reader: &reader, callers: true, ask: read_as::Ask::Each, temporaries: read_as::Temporaries::Unseen, within: &[], read: &read };
     let asked = held_role(state).then_some(role.as_str());
     match functions::inline_calls_as(database, stmt, tx, asked, &bodies).await {
         Ok(_) => {}
@@ -244,14 +244,14 @@ pub(super) async fn row_condition(
 /// when this is dropped, also when the statement is given up.
 struct ForPolicies<'a> {
     state: &'a mut SessionState,
-    hidden: Vec<temp_tables::TempTable>,
+    hidden: super::HiddenTemporaries,
     reads: std::collections::HashSet<String>,
     internal: bool,
 }
 
 impl Drop for ForPolicies<'_> {
     fn drop(&mut self) {
-        self.state.temp_tables.append(&mut self.hidden);
+        super::put_temporaries_back(self.state, std::mem::take(&mut self.hidden));
         self.state.policy_reads = std::mem::take(&mut self.reads);
         self.state.partition_internal = self.internal;
     }
@@ -379,23 +379,30 @@ pub(super) async fn called_refusal(database: &Arc<Database>, state: &SessionStat
 /// Whether `sql` is a `DROP TABLE` or an `ALTER TABLE` in text a client
 /// wrote that another statement runs: guarded as the client's own is, or
 /// the table's owner, grants and policies outlived it for the next table of
-/// its name. Not of the session's own temporary tables, which have none.
+/// its name. Not of the session's own temporary tables, which have none, but
+/// where a temporary view may read one.
 pub(super) fn body_table_ddl(state: &SessionState, sql: &str) -> bool {
     state.view_internal
         && state.client_text
         && matches!(views::table_ddl(sql), Some(views::TableDdl::Drop { .. } | views::TableDdl::Alter { .. }))
-        && !of_own_temporaries(state, sql)
+        && !of_unread_temporaries(state, sql)
+}
+
+/// [`of_own_temporaries`], in a session with no temporary view, which may
+/// read one of them.
+fn of_unread_temporaries(state: &SessionState, sql: &str) -> bool {
+    !state.temp_tables.iter().any(|t| t.view) && of_own_temporaries(state, sql)
 }
 
 /// Whether the table DDL `sql` names only the session's temporary tables,
-/// by their real names.
+/// by their real names. (Its views have owners.)
 fn of_own_temporaries(state: &SessionState, sql: &str) -> bool {
     let names = match views::table_ddl(sql) {
         Some(views::TableDdl::Drop { names, .. }) => names,
         Some(views::TableDdl::Alter { name, .. }) => vec![name],
         _ => return false,
     };
-    !names.is_empty() && names.iter().all(|n| state.temp_tables.iter().any(|t| t.real == *n))
+    !names.is_empty() && names.iter().all(|n| state.temp_tables.iter().any(|t| !t.view && t.real == *n))
 }
 
 /// The refusal of a statement another one runs for the client (a routine's
@@ -532,7 +539,7 @@ async fn drop_table_refusal(database: &Arc<Database>, state: &mut SessionState, 
         return Ok(None);
     }
     let read_only = state.transaction.as_ref().is_some_and(|t| t.read_only);
-    if !read_only && of_own_temporaries(state, sql) {
+    if !read_only && of_unread_temporaries(state, sql) {
         return Ok(None);
     }
     // As `view_statements::run_held` runs a statement for another.

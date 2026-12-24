@@ -133,7 +133,7 @@ pub(super) async fn named(
                 relation
             }
         };
-        all.push(TempTable { name: name.clone(), real, on_commit: OnCommit::Transition });
+        all.push(TempTable { name: name.clone(), real, on_commit: OnCommit::Transition, view: false });
     }
     Ok(Ok(all))
 }
@@ -306,7 +306,7 @@ mod tests {
     async fn a_bodys_names_go_with_it() {
         let db = crate::replication::test_support::in_memory_database().await;
         let mut s = crate::pgwire::owner_tests::session(&db);
-        let table = |name: &str, real: &str, on_commit: OnCommit| TempTable { name: name.into(), real: real.into(), on_commit };
+        let table = |name: &str, real: &str, on_commit: OnCommit| TempTable { name: name.into(), real: real.into(), on_commit, view: false };
         let names = |state: &SessionState| state.temp_tables.iter().map(|t| t.real.clone()).collect::<Vec<_>>();
         s.state.temp_tables = vec![table("n", "own", OnCommit::PreserveRows), table("m", "other", OnCommit::PreserveRows)];
         {

@@ -845,7 +845,7 @@ fn defines_view(sql: &str) -> bool {
 /// The views whose query names the enum type `name`.
 pub(crate) async fn views_using(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<Vec<crate::core::rql::views::ViewDef>, String> {
     let def = [EnumType { name: name.to_string(), labels: Vec::new() }];
-    let views = crate::core::rql::views::load(database, None, tx).await?;
+    let views = crate::core::rql::views::load_every(database, tx).await?;
     Ok(views.into_iter().filter(|v| !cast_sites(&v.definition, &def).is_empty()).collect())
 }
 

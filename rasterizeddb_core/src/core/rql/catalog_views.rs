@@ -598,7 +598,7 @@ pub async fn materialize(
         let mut model = model_for(database, tx).await?;
         if words.contains("pg_relation_is_updatable") || words.contains("pg_column_is_updatable") {
             let view_tx = (tx != crate::core::mvcc::transaction::FROZEN_TX).then_some(tx);
-            let views = crate::core::rql::views::load(database, None, view_tx).await?;
+            let views = crate::core::rql::views::load_listed(database, view_tx).await?;
             model.writable = Box::pin(Writable::load(database, &views, view_tx)).await?;
         }
         // The built-in functions and operators the statement can use.
@@ -2040,7 +2040,8 @@ pub(crate) async fn model_for(
     tx: crate::core::mvcc::transaction::TxId,
 ) -> Result<crate::core::rql::catalog_model::Model, String> {
     let view_tx = (tx != crate::core::mvcc::transaction::FROZEN_TX).then_some(tx);
-    let views = crate::core::rql::views::load(database, None, view_tx).await?;
+    let views = crate::core::rql::views::load_listed(database, view_tx).await?;
+    let own_views = listed_temporary_views(&views);
     let materialized: Vec<String> = views
         .iter()
         .filter(|v| v.kind == crate::core::rql::views::ViewKind::Materialized)
@@ -2076,7 +2077,21 @@ pub(crate) async fn model_for(
         }
         model.list_temporaries(database, &temporaries, &sizes);
     }
+    if !own_views.is_empty() {
+        model.list_temporary_views(&own_views);
+    }
     Ok(model)
+}
+
+/// Those of `views` that are the session's temporary ones, as
+/// [`listed_temporaries`] has its tables.
+fn listed_temporary_views(views: &[crate::core::rql::views::ViewDef]) -> Vec<(String, String)> {
+    use crate::core::rql::{temp_views, views as stored};
+    views
+        .iter()
+        .filter(|v| stored::is_temporary(&v.name))
+        .filter_map(|v| Some((temp_views::shown_name(&v.name)?.to_string(), v.name.clone())))
+        .collect()
 }
 
 /// The session's temporary tables, (the name it writes, the real one), less
@@ -2120,7 +2135,19 @@ async fn build(
     // The views this statement's transaction sees (`rql::views`). A
     // materialized view is a table underneath, listed as what it is.
     let view_tx = (tx != crate::core::mvcc::transaction::FROZEN_TX).then_some(tx);
-    let view_defs = crate::core::rql::views::load(database, None, view_tx).await?;
+    let mut view_defs = crate::core::rql::views::load_listed(database, view_tx).await?;
+    let own_views = listed_temporary_views(&view_defs);
+    if !own_views.is_empty() && matches!(view, "views" | "pg_views") {
+        let own = crate::core::rql::own_temporaries::all();
+        for def in view_defs.iter_mut().filter(|v| crate::core::rql::views::is_temporary(&v.name)) {
+            def.definition = crate::core::rql::own_temporaries::as_written_by(&def.definition, own.as_deref().unwrap_or_default());
+        }
+    }
+    // The schema and the name a view is listed by.
+    let shown_as = |name: &str| match own_views.iter().find(|(_, real)| real == name) {
+        Some((written, _)) => (text(crate::core::rql::own_temporaries::SCHEMA), text(written)),
+        None => (text(SCHEMA), text(name)),
+    };
     let is_view_of = |name: &str, kind: crate::core::rql::views::ViewKind| {
         view_defs.iter().any(|v| v.kind == kind && v.name == name)
     };
@@ -2272,9 +2299,9 @@ async fn build(
                     rows.push(information_column(&database.name, &view, &column.name, position, &described, facts));
                 }
             }
-            // A temporary table's, under the name the session gave it.
-            for row in rows.iter_mut().filter(|_| !temporaries.is_empty()) {
-                let own = temporaries.iter().find(|(_, real)| matches!(&row[2], V::T(table) if table == real));
+            // A temporary relation's, under the name the session gave it.
+            for row in rows.iter_mut().filter(|_| !(temporaries.is_empty() && own_views.is_empty())) {
+                let own = temporaries.iter().chain(&own_views).find(|(_, real)| matches!(&row[2], V::T(table) if table == real));
                 if let Some((name, _)) = own {
                     row[1] = text(crate::core::rql::own_temporaries::SCHEMA);
                     row[2] = text(name);
@@ -2333,11 +2360,12 @@ async fn build(
             for def in view_defs.iter().filter(|v| v.kind.is(wanted)) {
                 let itself = writable.events(&def.name, false, None);
                 let by_triggers = writable.by_triggers(&def.name);
+                let (schema, name) = shown_as(&def.name);
                 rows.push(match view {
                     "views" => vec![
                         text(&database.name),
-                        text(SCHEMA),
-                        text(&def.name),
+                        schema,
+                        name,
                         text(&def.definition),
                         text(def.settings.check.map_or("NONE".to_string(), |c| c.word().to_ascii_uppercase()).as_str()),
                         yes(view_catalogue::updatable(itself)),
@@ -2346,7 +2374,7 @@ async fn build(
                         yes(by_triggers & view_catalogue::DELETE != 0),
                         yes(by_triggers & view_catalogue::INSERT != 0),
                     ],
-                    "pg_views" => vec![text(SCHEMA), text(&def.name), owner(&def.name), text(&def.definition)],
+                    "pg_views" => vec![schema, name, owner(&def.name), text(&def.definition)],
                     _ => {
                         let indexed = match database.relation(&def.name) {
                             Some(relation) => !index_definitions(&def.name, &relation)?.is_empty(),
@@ -2403,7 +2431,7 @@ async fn build(
             let kinds = tables.iter().map(|n| (n.as_str(), "BASE TABLE")).chain(
                 view_defs
                     .iter()
-                    .filter(|v| v.kind == crate::core::rql::views::ViewKind::View)
+                    .filter(|v| v.kind == crate::core::rql::views::ViewKind::View && !own_views.iter().any(|(_, real)| *real == v.name))
                     .map(|v| (v.name.as_str(), "VIEW")),
             );
             // The catalog is the database, as in `columns`.
@@ -2425,10 +2453,11 @@ async fn build(
                         V::N,
                     ]
                 })
-                .chain(temporaries.iter().map(|(name, _)| {
+                .chain(temporaries.iter().chain(&own_views).map(|(name, real)| {
                     let schema = crate::core::rql::own_temporaries::SCHEMA;
+                    let taken = writable.events(real, false, None) & view_catalogue::INSERT != 0;
                     let mut row = vec![text(&database.name), text(schema), text(name), text("LOCAL TEMPORARY")];
-                    row.extend([V::N, V::N, V::N, V::N, V::N, text("YES"), text("NO"), text("PRESERVE")]);
+                    row.extend([V::N, V::N, V::N, V::N, V::N, text(if taken { "YES" } else { "NO" }), text("NO"), text("PRESERVE")]);
                     row
                 }))
                 .collect();

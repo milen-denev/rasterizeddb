@@ -599,7 +599,7 @@ async fn may_use(database: &Arc<Database>, default: &ColumnDefault, tx: TxId) ->
     {
         return Err(said(refusal));
     }
-    if let Some(refusal) = privilege_statements::definer_refusal_of(database, asked, tx, &text).await {
+    if let Some(refusal) = privilege_statements::definer_refusal_of(database, asked, tx, &text, read_as::Temporaries::Unseen).await {
         return Err(said(refusal));
     }
     match held_text(database, Who { role: role.clone(), superuser }, &text, tx).await? {
@@ -630,7 +630,7 @@ async fn held_text(database: &Arc<Database>, who: Who, text: &str, tx: Option<Tx
     let reader = read_as::Reader { who: who.clone(), apart: false };
     let read = std::sync::atomic::AtomicUsize::new(0);
     let asked = (!who.superuser).then_some(who.role.as_str());
-    let bodies = read_as::Bodies { marks: &marks, reader: &reader, callers: false, ask: read_as::Ask::Deeper, within: &[], read: &read };
+    let bodies = read_as::Bodies { marks: &marks, reader: &reader, callers: false, ask: read_as::Ask::Deeper, temporaries: read_as::Temporaries::Unseen, within: &[], read: &read };
     let mut text = text.to_string();
     match functions::inline_calls_as(database, &text, tx, asked, &bodies).await {
         Ok(None) => {}

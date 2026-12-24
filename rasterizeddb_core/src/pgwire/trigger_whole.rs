@@ -1101,6 +1101,7 @@ pub(in crate::pgwire) fn close_mark(database: &Arc<Database>, state: &mut Sessio
         }
         if !kept {
             database.transactions.rollback_savepoint(id);
+            database.views.temporary.rolled_back_to(block.id, id);
         }
     }
 }

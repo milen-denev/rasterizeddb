@@ -59,6 +59,20 @@ pub(crate) enum Ask {
     Nobody,
 }
 
+/// Which of the session's temporary views a body reads by their names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Temporaries {
+    /// None: what a policy or a column's default reads is the same for every
+    /// session.
+    Unseen,
+    /// Each, as the statement that calls it does.
+    Seen,
+    /// The same in the body of a `SECURITY DEFINER` function, where one that
+    /// neither its owner nor a superuser made is refused
+    /// (`pgwire::temp_views::of_a_caller`).
+    Definers,
+}
+
 /// How the bodies of the functions a text calls are put into it.
 pub(crate) struct Bodies<'a> {
     pub marks: &'a Marks,
@@ -67,6 +81,7 @@ pub(crate) struct Bodies<'a> {
     /// `reader`'s too: the text around the call is read as somebody else.
     pub callers: bool,
     pub ask: Ask,
+    pub temporaries: Temporaries,
     /// The functions this text is in the body of.
     pub within: &'a [String],
     /// How many bodies were read.
@@ -86,7 +101,17 @@ pub(crate) fn body<'a>(
         let key = format!("@function:{}", routine.name);
         let definer = privileges::is_definer(rows, &key);
         if !definer && !bodies.callers {
-            return Ok(None);
+            if bodies.temporaries == Temporaries::Unseen {
+                return Ok(None);
+            }
+            let named = crate::pgwire::in_a_body(database, &routine.body);
+            if bodies.temporaries == Temporaries::Definers
+                && let Some(text) = &named
+                && let Some(refusal) = crate::pgwire::of_a_caller(database, text, &bodies.reader.who.role, tx).await
+            {
+                return Err(refusal);
+            }
+            return Ok(named.map(|body| Routine { body, ..routine.clone() }));
         }
         // One that cannot be put in is refused where it would be. A
         // JavaScript body reads nothing.
@@ -113,6 +138,21 @@ pub(crate) fn body<'a>(
         within.push(routine.name.clone());
         // `TABLE t` as the SELECT it is.
         let text = crate::core::sql_scan::statement_shorthands(&routine.body).into_owned();
+        let temporaries = match bodies.temporaries {
+            Temporaries::Seen if definer => Temporaries::Definers,
+            as_around => as_around,
+        };
+        let own = match temporaries {
+            Temporaries::Unseen => None,
+            _ => crate::pgwire::in_a_body(database, &text),
+        };
+        if temporaries == Temporaries::Definers
+            && let Some(text) = &own
+            && let Some(refusal) = crate::pgwire::of_a_caller(database, text, &owner.who.role, tx).await
+        {
+            return Err(refusal);
+        }
+        let text = own.unwrap_or(text);
         // An owner without a role of its own made it where there were none.
         let of_no_role = definer
             && bodies.ask == Ask::Each
@@ -121,18 +161,18 @@ pub(crate) fn body<'a>(
         let ask = if bodies.ask == Ask::Nobody || of_no_role { Ask::Nobody } else { Ask::Each };
         if ask == Ask::Each
             && bodies.ask == Ask::Each
-            && let Some(refusal) = refusal(database, &text, tx, &owner.who).await
+            && let Some(refusal) = refusal(database, &text, tx, &owner.who, temporaries).await
         {
             return Err(refusal);
         }
-        let inside = Bodies { marks: bodies.marks, reader: &owner, callers: true, ask, within: &within, read: bodies.read };
+        let inside = Bodies { marks: bodies.marks, reader: &owner, callers: true, ask, temporaries, within: &within, read: bodies.read };
         let written = written_out(database, &text, tx, &inside).await?;
         let user = if definer { crate::pgwire::with_user(&written, &owner.who.role) } else { None };
         // With the calls in it put in as this role's: left in the body, they
         // would be put in as the role's around it.
         let body = match user {
             Some(body) => body,
-            None if written != text => written,
+            None if written != routine.body => written,
             None => return Ok(None),
         };
         Ok(Some(Routine { body, ..routine }))
@@ -172,7 +212,7 @@ async fn written_out(database: &Arc<Database>, text: &str, tx: Option<TxId>, bod
 
 /// The refusal of what `text` names as `who`, its views and functions still
 /// named.
-async fn refusal(database: &Arc<Database>, text: &str, tx: Option<TxId>, who: &Who) -> Option<Refusal> {
+async fn refusal(database: &Arc<Database>, text: &str, tx: Option<TxId>, who: &Who, temporaries: Temporaries) -> Option<Refusal> {
     use crate::pgwire::privilege_statements;
     if !who.superuser
         && !crate::core::rql::lock_set::relation_references(text).is_empty()
@@ -180,5 +220,5 @@ async fn refusal(database: &Arc<Database>, text: &str, tx: Option<TxId>, who: &W
     {
         return Some(refusal);
     }
-    privilege_statements::definer_refusal_of(database, (!who.superuser).then_some(who.role.as_str()), tx, text).await
+    privilege_statements::definer_refusal_of(database, (!who.superuser).then_some(who.role.as_str()), tx, text, temporaries).await
 }

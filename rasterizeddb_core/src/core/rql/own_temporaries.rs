@@ -71,3 +71,34 @@ pub(crate) fn as_written(text: &str, name: &str, real: &str) -> String {
     use crate::core::rql::catalog_views::pg_ident;
     text.replace(&format!("public.{}", pg_ident(real)), &format!("{SCHEMA}.{}", pg_ident(name))).replace(real, name)
 }
+
+/// A view's query with each of `own` in it as the session wrote it, for
+/// `pg_get_viewdef`: the text kept names them by their real names, with the
+/// written one after it as an alias.
+pub(crate) fn as_written_by(text: &str, own: &[(String, String)]) -> String {
+    let mut out = text.to_string();
+    for (name, real) in own.iter().filter(|(_, real)| text.contains(real.as_str())) {
+        let shown = crate::core::rql::catalog_views::pg_ident(name);
+        let quoted = format!("\"{real}\"");
+        for alias in [shown.as_str(), &format!("\"{}\"", name.replace('"', "\"\""))] {
+            out = out.replace(&format!("{quoted} AS {alias}"), &shown);
+        }
+        out = out.replace(&quoted, &shown).replace(real.as_str(), &shown);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_views_query_is_shown_with_the_names_its_session_wrote() {
+        let own = [("t".to_string(), "__cte_tmp_00000000000000ab_t".to_string()), ("T x".to_string(), "__cte_tmp_00000000000000ab_T x".to_string())];
+        let of = |text: &str| as_written_by(text, &own);
+        assert_eq!(of("SELECT t.a FROM \"__cte_tmp_00000000000000ab_t\" AS t"), "SELECT t.a FROM t");
+        assert_eq!(of("SELECT u.a FROM \"__cte_tmp_00000000000000ab_t\" AS u"), "SELECT u.a FROM t AS u");
+        assert_eq!(of("SELECT a FROM \"__cte_tmp_00000000000000ab_T x\" AS \"T x\""), "SELECT a FROM \"T x\"");
+        assert_eq!(of("SELECT 1 AS t"), "SELECT 1 AS t");
+    }
+}

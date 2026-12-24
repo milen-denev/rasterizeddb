@@ -1441,7 +1441,7 @@ async fn resolved(
     let mut changed = false;
     let same = reader.who == *who;
     let read = std::sync::atomic::AtomicUsize::new(0);
-    let bodies = read_as::Bodies { marks, reader, callers: !same, ask: read_as::Ask::Each, within: &[], read: &read };
+    let bodies = read_as::Bodies { marks, reader, callers: !same, ask: read_as::Ask::Each, temporaries: read_as::Temporaries::Unseen, within: &[], read: &read };
     let caller = (!reader.who.superuser).then_some(reader.who.role.as_str());
     if same && let Some(inlined) = functions::inline_calls(database, &text, tx, caller, true).await? {
         text = inlined;
@@ -1454,7 +1454,7 @@ async fn resolved(
     {
         return Err(refusal);
     }
-    if let Some(refusal) = privilege_statements::definer_refusal_of(database, caller, tx, &text).await {
+    if let Some(refusal) = privilege_statements::definer_refusal_of(database, caller, tx, &text, read_as::Temporaries::Unseen).await {
         return Err(refusal);
     }
     if let Some(inlined) = functions::inline_calls_as(database, &text, tx, caller, &bodies).await? {
@@ -1465,7 +1465,7 @@ async fn resolved(
     if let Some(expanded) = views::expand(database, &text, tx, options).await? {
         // A function a view's query calls is its reader's to be allowed, and
         // what it reads is read as that role.
-        if let Some(refusal) = privilege_statements::definer_refusal_of(database, caller, tx, &expanded).await {
+        if let Some(refusal) = privilege_statements::definer_refusal_of(database, caller, tx, &expanded, read_as::Temporaries::Unseen).await {
             return Err(refusal);
         }
         let bodies = read_as::Bodies { callers: true, ..bodies };

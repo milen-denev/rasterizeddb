@@ -460,17 +460,19 @@ async fn an_object_identifier_is_changed_to_a_text() {
 /// A view is every session's and kept: none is made over a table that is one
 /// session's and goes with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn no_view_is_made_over_a_temporary_table() {
+async fn no_view_is_kept_over_a_temporary_table() {
     let (db, mut s) = with_tables("").await;
     ok(&db, &mut s, "CREATE TEMP TABLE tt (a INT)").await;
     ok(&db, &mut s, "INSERT INTO tt VALUES (7)").await;
+    // (Each is a temporary one: `r15_tempview_tests`.)
     for sql in [
         "CREATE VIEW vt AS SELECT a FROM tt",
         "CREATE VIEW vt AS SELECT rt.id FROM rt WHERE id IN (SELECT a FROM tt)",
         "CREATE OR REPLACE VIEW vt AS SELECT a FROM pg_temp.tt",
-        "CREATE TEMP VIEW vt AS SELECT id FROM rt",
     ] {
-        assert_eq!(refused(&db, &mut s, sql).await.0, "0A000", "{sql}");
+        ok(&db, &mut s, sql).await;
+        assert_eq!(refused(&db, &mut session(&db), "SELECT * FROM vt").await.0, "42P01", "{sql}");
+        ok(&db, &mut s, "DROP VIEW vt").await;
     }
     let kept = "CREATE MATERIALIZED VIEW vt AS SELECT a FROM tt";
     let message = "materialized views must not use temporary tables or views".to_string();

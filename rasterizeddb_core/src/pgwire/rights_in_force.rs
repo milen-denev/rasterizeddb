@@ -18,7 +18,7 @@ type Refusal = (&'static str, String);
 /// Whether what `stmt` names is locked before the catalogue is read for it: a
 /// role that privileges and policies hold, or a write of a view.
 fn is_held(database: &Database, state: &SessionState, stmt: &str) -> bool {
-    policy_paths::held_role(state) && database.has_table(privileges::ACL_TABLE)
+    policy_paths::held_role(state) && privileges::has_any(database)
         || view_writes::may_be(database, stmt)
         || crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(stmt).trim_start(), "MERGE")
             && !lock_set::merge_targets(stmt).iter().all(|name| !database.views.contains(name))

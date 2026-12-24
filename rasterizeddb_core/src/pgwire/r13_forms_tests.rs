@@ -248,8 +248,6 @@ async fn what_postgresql_refuses_is_refused_in_its_words() {
     ] {
         assert_eq!(refused(&db, &mut s, sql).await, (code.to_string(), message.to_string()), "{sql}");
     }
-    let (code, message) = refused(&db, &mut s, "CREATE TEMP VIEW tv AS SELECT id FROM rt").await;
-    assert_eq!(code, "0A000", "{message}");
 }
 
 /// A row of values written by a `VALUES`, and a derived table's column in the

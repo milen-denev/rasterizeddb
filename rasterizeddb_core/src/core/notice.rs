@@ -151,6 +151,7 @@ pub fn trace_insert(table: &str, why: impl FnOnce() -> String, declared: usize, 
 /// client asked for them) keeps it there.
 pub fn push(severity: &'static str, sqlstate: &'static str, message: impl Into<String>) -> bool {
     let message = message.into();
+    let message = crate::core::rql::temp_views::as_shown(&message).unwrap_or(message);
     let mut message = Some(message);
     let collected = NOTICES
         .try_with(|n| {

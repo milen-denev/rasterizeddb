@@ -812,7 +812,7 @@ async fn rights_refusal(database: &Arc<Database>, state: &SessionState, statemen
             }
         }
     }
-    if database.has_table(views::VIEW_TABLE) {
+    if views::has_any(database) {
         // Another error of theirs is told when the statement runs.
         return super::view_calls_refusal(database, state, text, Some(reader)).await.filter(|(code, _)| *code == "42501");
     }
@@ -909,9 +909,9 @@ where
         None
     };
     let mut lines = plan_lines_with(&explain.statement, planned.as_ref());
-    if database.has_table(crate::core::rql::views::VIEW_TABLE) {
+    if crate::core::rql::views::has_any(database) {
         use crate::core::rql::triggers::Event;
-        let hidden: Vec<String> = state.temp_tables.iter().map(|t| t.name.clone()).collect();
+        let hidden: Vec<String> = state.temp_tables.iter().filter(|t| !t.view).map(|t| t.name.clone()).collect();
         let tx = state.current_tx();
         for (start, event) in [("Insert on ", Event::Insert), ("Update on ", Event::Update), ("Delete on ", Event::Delete)] {
             if let Some(name) = lines.first().and_then(|l| l.strip_prefix(start)).filter(|name| !hidden.iter().any(|h| h == name))

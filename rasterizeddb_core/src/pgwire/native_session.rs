@@ -666,6 +666,9 @@ pub(crate) struct NativeSession {
     /// The connection's temporary tables, handed to each statement's session
     /// and taken back after it (`temp_tables`).
     temp_tables: std::sync::Mutex<Vec<super::temp_tables::TempTable>>,
+    /// What keeps the connection's temporary views, handed on with them
+    /// (`temp_views`).
+    temp_views: std::sync::Mutex<Option<StdArc<crate::core::rql::temp_views::Hold>>>,
     temp_session: u64,
     /// Learned parses of this connection's autocommit `SELECT`s, by template
     /// (`pgwire::text_template`), as a pgwire session keeps them for simple
@@ -755,6 +758,7 @@ impl NativeSession {
             attached: None,
             sequence_values: StdArc::default(),
             temp_tables: std::sync::Mutex::new(Vec::new()),
+            temp_views: std::sync::Mutex::new(None),
             temp_session: fastrand::u64(..),
             text_shapes: std::sync::Mutex::new(std::collections::HashMap::new()),
             statement_timeout_ms: None,
@@ -1319,7 +1323,7 @@ impl NativeSession {
         // (`rql::type_changes`).
         if (upper_head.starts_with("ALTER TABLE") || upper_head.starts_with("DROP TABLE"))
             && (database.has_table(crate::core::rql::policies::POLICY_TABLE)
-                || database.has_table(crate::core::rql::views::VIEW_TABLE)
+                || crate::core::rql::views::has_any(database)
                 || database.has_table(crate::core::rql::user_types::TYPE_TABLE)
                 || database.has_table(crate::core::rql::domains::DOMAIN_TABLE)
                 || database.has_table(crate::core::rql::declared_indexes::DECL_TABLE))
@@ -1352,6 +1356,11 @@ impl NativeSession {
         if (has(b"val") && (has(b"nextval") || has(b"currval") || has(b"setval") || has(b"lastval")))
             || has(b"pg_get_serial_sequence")
         {
+            return true;
+        }
+        // `pg_temp.t` may be there for nobody, and is not `public.t`
+        // (`temp_views::as_meant`).
+        if has(b"pg_temp") {
             return true;
         }
         // `set_config(…)`, an advisory lock, a signal to another session:
@@ -2091,6 +2100,7 @@ impl NativeSession {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        state.temp_views = self.temp_views.lock().unwrap_or_else(|e| e.into_inner()).clone();
         state.temp_session = self.temp_session;
         state
     }
@@ -2117,6 +2127,7 @@ impl NativeSession {
     /// Takes back the temporary tables a statement's session made or dropped.
     fn keep_temp_tables(&self, state: &SessionState) {
         *self.temp_tables.lock().unwrap_or_else(|e| e.into_inner()) = state.temp_tables.clone();
+        *self.temp_views.lock().unwrap_or_else(|e| e.into_inner()) = state.temp_views.clone();
     }
 }
 
@@ -2124,12 +2135,14 @@ impl Drop for NativeSession {
     /// The connection is gone and nothing of it is running: an open block is
     /// rolled back, as `run_message_loop` rolls back a PostgreSQL session's.
     fn drop(&mut self) {
-        // The connection's temporary tables go with it.
-        let temps = std::mem::take(
+        // The connection's temporary tables go with it, and its views.
+        *self.temp_views.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut temps = std::mem::take(
             self.temp_tables
                 .get_mut()
                 .unwrap_or_else(|e| e.into_inner()),
         );
+        temps.retain(|t| !t.view);
         if !temps.is_empty()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
