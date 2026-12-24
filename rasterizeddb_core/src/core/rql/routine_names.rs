@@ -137,11 +137,12 @@ pub(crate) fn oid_shown(shown: &str, own: &dyn Fn(&str) -> Vec<i64>) -> Option<u
     let of_own = own(&name);
     let several = built_in(&name);
     let found = match (&with_arguments, of_own.as_slice(), several) {
-        (None, [only], _) => Some(*only),
+        // (One that a built-in function shares its name with is not told apart.)
+        (None, [only], []) => Some(*only),
         (None, [], [(only, _)]) => Some(i64::from(*only)),
         (None, [], []) if OWN.contains(&name.as_str()) => Some(catalog_model::routine_oid(&name, &[])),
         (Some(signature), ..) => match built_in_of(&name, &signature.arguments) {
-            Some(oid) => Some(i64::from(oid)),
+            Some(oid) => of_own.is_empty().then_some(i64::from(oid)),
             // (Its oid is of the types as they were declared.)
             None => match of_own.as_slice() {
                 [only] => Some(*only),
@@ -195,9 +196,11 @@ mod tests {
 
     #[test]
     fn a_shown_function_has_its_oid() {
+        let shared = std::cell::Cell::new(false);
         let own = |name: &str| match name {
             "rf" => vec![70_001],
             "two" => vec![70_002, 70_003],
+            "now" | "abs" if shared.get() => vec![70_004],
             _ => Vec::new(),
         };
         let of = |shown: &str| oid_shown(shown, &own);
@@ -206,6 +209,9 @@ mod tests {
         // One of several is not guessed.
         assert_eq!((of("pg_catalog.abs"), of("two"), of("two(integer)"), of("nosuch")), (None, None, None, None));
         assert!(of("hnswhandler").is_some());
+        // Nor is a database's own from a built-in one of its name.
+        shared.set(true);
+        assert_eq!((of("now"), of("now()"), of("abs(integer)")), (None, None, None));
         assert_eq!((of_type("int4", "in"), of_type("date", "out")), ("int4in".to_string(), "date_out".to_string()));
     }
 }
