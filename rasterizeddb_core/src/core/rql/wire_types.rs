@@ -518,6 +518,26 @@ pub(crate) async fn told<N: AsRef<str>>(database: &Arc<Database>, sql: &str, tx:
     types.iter().any(Option::is_some).then(|| types.into())
 }
 
+/// Whether column `k` of the `count` columns of `sql` is certainly a text, or
+/// a constant that stands beside nothing.
+pub(crate) async fn is_text(database: &Arc<Database>, sql: &str, tx: Option<TxId>, k: usize, count: usize) -> bool {
+    let ty = certain(database, sql, tx, k, count).await;
+    ty.is_some_and(|ty| ty == UNKNOWN || matches!(oid(ty), TEXT | CHAR | NAME | BPCHAR | VARCHAR))
+}
+
+/// Whether that column is certainly an `integer`.
+pub(crate) async fn is_an_integer(database: &Arc<Database>, sql: &str, tx: Option<TxId>, k: usize, count: usize) -> bool {
+    certain(database, sql, tx, k, count).await.is_some_and(|ty| ty != UNKNOWN && ty & ARRAY == 0 && oid(ty) == INT4)
+}
+
+async fn certain(database: &Arc<Database>, sql: &str, tx: Option<TxId>, k: usize, count: usize) -> Option<usize> {
+    if sql.len() > LONGEST {
+        return None;
+    }
+    let found = columns(database, sql, tx).await.filter(|found| found.0.len() == count)?;
+    found.0.get(k).and_then(|(_, ty)| *ty)
+}
+
 /// The types of `sql`'s `count` columns for the table made of it, as
 /// PostgreSQL's oid and modifier; nothing where they are not all known.
 pub(crate) async fn declared_lengths(database: &Arc<Database>, sql: &str, tx: TxId, count: usize) -> Vec<Option<(i32, i32)>> {

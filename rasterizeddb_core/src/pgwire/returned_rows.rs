@@ -398,8 +398,25 @@ pub(super) async fn query_rows(
     if found.names.len() != columns.len() {
         return mismatch();
     }
-    for (oid, (_, ty)) in found.types.iter().zip(columns) {
-        if !may_be_returned(&trigger_records::type_of_oid(*oid), ty, sql) {
+    for (k, (oid, (_, ty))) in found.types.iter().zip(columns).enumerate() {
+        let from = trigger_records::type_of_oid(*oid);
+        let (tx, count) = (state.current_tx(), columns.len());
+        if may_be_returned(&from, ty, sql) {
+            // An integer that is written as it is reads as a bigint, which it
+            // is none of.
+            if known_type(&from) == Some(("bigint", false))
+                && known_type(ty) == Some(("bigint", false))
+                && lists_a_number(sql)
+                && Box::pin(crate::core::rql::wire_types::is_an_integer(database, sql, tx, k, count)).await
+            {
+                return mismatch();
+            }
+            continue;
+        }
+        // What the engine cannot tell the type of is described as a text too
+        // (`(SELECT max(a) FROM t)` beside a column): that is left to the cast.
+        let a_text = known_type(&from).is_some_and(|(name, _)| name == "text");
+        if !a_text || Box::pin(crate::core::rql::wire_types::is_text(database, sql, tx, k, count)).await {
             return mismatch();
         }
     }
