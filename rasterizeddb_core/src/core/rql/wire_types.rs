@@ -443,6 +443,27 @@ pub(crate) fn no_operator(a: Option<usize>, op: &str, b: Option<usize>) -> Optio
     Some(format!("operator does not exist: {} {op} {}", shown(a)?, shown(b)?))
 }
 
+/// PostgreSQL's words for arrays of the types `a` and `b` as one column of
+/// the set operation `op`, where neither's elements become the other's.
+pub(crate) fn arrays_of_two_kinds(op: &str, a: Option<usize>, b: Option<usize>) -> Option<String> {
+    let kind = |ty: usize| match (ty & ARRAY != 0, oid(ty)) {
+        _ if ty == UNKNOWN => None,
+        (true, INT2 | INT4 | INT8 | NUMERIC) | (false, 1021 | 1022) => Some(0),
+        (true, TEXT | VARCHAR | BPCHAR | NAME) => Some(1),
+        // `boolean[]`, `uuid[]`, those of a date and a time, `interval[]`.
+        (false, 1000) => Some(2),
+        (false, 2951) => Some(3),
+        (false, 1115 | 1182 | 1185) => Some(4),
+        (false, 1187) => Some(5),
+        _ => None,
+    };
+    let (a, b) = (a?, b?);
+    if kind(a)? == kind(b)? {
+        return None;
+    }
+    Some(format!("{} could not convert type {} to {}", op.to_ascii_uppercase(), shown(b)?, shown(a)?))
+}
+
 /// PostgreSQL's words for a `DISTINCT`, a `GROUP BY` or a `UNION` of a value
 /// of `ty`, when it is a `json` or an array of them.
 pub(crate) fn not_told_apart(ty: Option<usize>) -> Option<String> {
@@ -488,7 +509,7 @@ fn may_be_refused(database: &Database, sql: &str, real: &dyn Fn(&str) -> Option<
     }
     if !sql.contains(['=', '<', '>'])
         && !extreme
-        && !["distinct", "case", "between", "nullif", "order", "group", "union", " in"].into_iter().any(has)
+        && !["distinct", "case", "between", "nullif", "order", "group", "union", " in", "except", "intersect"].into_iter().any(has)
     {
         return false;
     }
@@ -499,12 +520,20 @@ fn may_be_refused(database: &Database, sql: &str, real: &dyn Fn(&str) -> Option<
     if has("true") || has("false") || has("json") || (extreme && (has("::") || has("cast"))) || super::closer_operators::compares_a_test(sql) {
         return true;
     }
+    // Arrays in the branches of a set operation, whatever the items are named.
+    let combined = ["union", "intersect", "except"].into_iter().any(has);
+    if combined && sql.contains("[]") {
+        return true;
+    }
     // `a = any(…)` with an array on the left.
     let quantified = has("any") || has("all") || has("some");
     super::lock_set::relation_references(sql).iter().any(|r| {
         let relation = database.relation(real(&r.name).as_deref().unwrap_or(&r.name));
         relation.is_some_and(|relation| {
             relation.schema().fields.iter().any(|f| {
+                if combined && !f.is_deleted && matches!(f.db_type, DbType::ARRAY | DbType::ARRAYOF(_)) {
+                    return true;
+                }
                 let oid = f.db_type.pg_oid() as i32;
                 !f.is_deleted && (f.json_text || oid == 199 || NO_EXTREME.contains(&oid) || (quantified && f.db_type == DbType::ARRAY)) && has(&f.name)
             })

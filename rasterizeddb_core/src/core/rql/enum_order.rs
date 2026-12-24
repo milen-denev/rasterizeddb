@@ -872,12 +872,23 @@ impl<'a> Pass<'a> {
         // Each branch, then the ORDER BY over all of them.
         let mut from = lo;
         let mut outputs: Option<Outputs> = None;
-        for end in operators.iter().copied().chain([tail]) {
+        // (An `INTERSECT` among others comes before them.)
+        let in_turn = operators.iter().all(|o| self.is(*o, "intersect")) || !operators.iter().any(|o| self.is(*o, "intersect"));
+        // (The `*` of a join on named columns lists more than it puts out.)
+        let merged = self.checks && (0..self.toks.len()).any(|i| self.is(i, "using") || self.is(i, "natural"));
+        for (n, end) in operators.iter().copied().chain([tail]).enumerate() {
             let branch = self.statement(from, end, scope)?;
             match &mut outputs {
                 None => outputs = Some(branch),
                 Some(first) => {
+                    let placed = in_turn && !first.partial && !branch.partial && !(merged && (first.starred || branch.starred));
                     for (a, b) in first.list.iter_mut().zip(&branch.list) {
+                        if self.checks
+                            && placed
+                            && let Some(message) = wire_types::arrays_of_two_kinds(self.text(operators[n - 1]), a.ty, b.ty)
+                        {
+                            return Err(Stop::Refused(refusal("42846", message)));
+                        }
                         a.ty = self.either(a.ty, b.ty);
                     }
                 }
