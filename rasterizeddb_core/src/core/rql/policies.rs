@@ -1248,7 +1248,7 @@ async fn resolved(
     let mut changed = false;
     let same = reader.who == *who;
     let read = std::sync::atomic::AtomicUsize::new(0);
-    let bodies = read_as::Bodies { marks, reader, callers: !same, ask: true, within: &[], read: &read };
+    let bodies = read_as::Bodies { marks, reader, callers: !same, ask: read_as::Ask::Each, within: &[], read: &read };
     let caller = (!reader.who.superuser).then_some(reader.who.role.as_str());
     if same && let Some(inlined) = functions::inline_calls(database, &text, tx, caller, true).await? {
         text = inlined;

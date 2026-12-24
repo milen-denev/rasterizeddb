@@ -2031,20 +2031,27 @@ pub(crate) const TABLEOID_COLUMNS: [&str; 2] = [table_oids::READ_OID, table_oids
 /// function to be read as its owner (`rql::read_as`), whose tables get marks
 /// of `marks`; `None` when there is no call. A session that administers may
 /// call any, and what such a function reads is asked of its owner here; for
-/// another role both were asked before (`definer_refusal`).
+/// another role both were asked before (`definer_refusal`), but for what
+/// that function calls in turn.
 async fn inline_as_owners(
     database: &Arc<Database>,
     state: &SessionState,
     text: &str,
     marks: &crate::core::rql::view_marks::Marks,
 ) -> Result<Option<String>, (&'static str, String)> {
-    use crate::core::rql::{functions, read_as, view_marks::Who};
+    use crate::core::rql::{functions, read_as, read_as::Ask, view_marks::Who};
     if !functions::has_functions(database) {
         return Ok(None);
     }
     let who = Who { role: state.principal.name.clone(), superuser: !policy_paths::held_role(state) };
     let reader = read_as::Reader { who, apart: false };
-    let ask = state.principal.may_administer() && state.role_rights() && !state.system_catalog && !state.system_statement;
+    let ask = if policy_paths::held_role(state) {
+        Ask::Deeper
+    } else if state.role_rights() && !state.system_catalog && !state.system_statement {
+        Ask::Each
+    } else {
+        Ask::Nobody
+    };
     let read = std::sync::atomic::AtomicUsize::new(0);
     let bodies = read_as::Bodies { marks, reader: &reader, callers: false, ask, within: &[], read: &read };
     functions::inline_calls_as(database, text, state.current_tx(), None, &bodies).await
@@ -2052,7 +2059,9 @@ async fn inline_as_owners(
 
 /// `text`, a statement whose views are written out, with the calls their
 /// queries make put in; `None` when there are none. `reader`, a role that
-/// does not administer, must hold EXECUTE on each; `None` asks nothing.
+/// does not administer, must hold EXECUTE on each and may read what each
+/// reads, a `SECURITY DEFINER` one's owner in its place; `None` was asked
+/// before, or administers.
 async fn put_in_view_calls(
     database: &Arc<Database>,
     state: &SessionState,
@@ -2060,19 +2069,17 @@ async fn put_in_view_calls(
     reader: Option<&str>,
     marks: &crate::core::rql::view_marks::Marks,
 ) -> Result<Option<String>, (&'static str, String)> {
-    use crate::core::rql::functions::inline_calls;
-    let tx = state.current_tx();
-    if reader.is_none() {
+    use crate::core::rql::{functions, read_as, view_marks::Who};
+    let Some(role) = reader else {
         return inline_as_owners(database, state, text, marks).await;
+    };
+    if !functions::has_functions(database) {
+        return Ok(None);
     }
-    // As for the statement's own calls: the invoker's functions first, then
-    // the SECURITY DEFINER ones, whose bodies are their owners'.
-    let invokers = inline_calls(database, text, tx, reader, true).await?;
-    let left = invokers.as_deref().unwrap_or(text);
-    if let Some(refusal) = privilege_statements::definer_refusal(database, state, left).await {
-        return Err(refusal);
-    }
-    Ok(inline_as_owners(database, state, left, marks).await?.or(invokers))
+    let reader = read_as::Reader { who: Who { role: role.to_string(), superuser: false }, apart: false };
+    let read = std::sync::atomic::AtomicUsize::new(0);
+    let bodies = read_as::Bodies { marks, reader: &reader, callers: true, ask: read_as::Ask::Each, within: &[], read: &read };
+    functions::inline_calls_as(database, text, state.current_tx(), Some(role), &bodies).await
 }
 
 /// The refusal of `stmt` for a function that a view it reads calls and
@@ -14867,6 +14874,7 @@ where
             Ok(Some(_)) if declares => stmt,
             Ok(Some(text)) => match rewrite_statement_text(database, &text) {
                 Ok(again) => {
+                    crate::core::rql::prepared::note_rewritten();
                     // The views the statement itself reads are asked for
                     // their functions here: those a SECURITY DEFINER body
                     // reads are read as its owner.

@@ -19,7 +19,7 @@ pub(super) fn held_role(state: &SessionState) -> bool {
 /// What a view reads is its owner's to read, whoever the session is. Each of `reads` is only read for its relations, never run.
 pub(super) async fn held_refusal(database: &Arc<Database>, state: &SessionState, reads: &[String], message: &str) -> Option<Refusal> {
     let superuser = !held_role(state);
-    if superuser && !database.has_table(views::VIEW_TABLE) {
+    if superuser && !database.has_table(views::VIEW_TABLE) && !functions::has_functions(database) {
         return None;
     }
     let tx = state.current_tx();
@@ -39,22 +39,14 @@ pub(super) async fn held_refusal(database: &Arc<Database>, state: &SessionState,
         let mut text = read.clone();
         // A body that cannot be put in is run instead, and held as it runs.
         // What a `SECURITY DEFINER` one reads is its owner's to read, and that
-        // role's policies hold it: for a superuser, whom none does.
-        let put_in = match superuser {
-            true => super::inline_as_owners(database, state, &text, &marks).await,
-            false => functions::inline_calls(database, &text, tx, None, false).await,
-        };
-        if let Ok(Some(inlined)) = put_in {
+        // role's policies hold it, also where none holds the session's.
+        if let Ok(Some(inlined)) = super::inline_as_owners(database, state, &text, &marks).await {
             text = inlined;
         }
         match views::expand(database, &text, tx, views::ExpandOptions { marks: Some(&marks), ..Default::default() }).await {
             Ok(None) => {}
             Ok(Some(expanded)) => {
-                let put_in = match superuser {
-                    true => super::inline_as_owners(database, state, &expanded, &marks).await,
-                    false => functions::inline_calls(database, &expanded, tx, None, false).await,
-                };
-                text = match put_in {
+                text = match super::inline_as_owners(database, state, &expanded, &marks).await {
                     Ok(Some(inlined)) => inlined,
                     _ => expanded,
                 };

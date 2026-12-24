@@ -1999,7 +1999,8 @@ pub(super) async fn row_lock_refusal(database: &Arc<Database>, state: &SessionSt
 /// run with their owners' privileges (R2): the caller needs EXECUTE; each
 /// body, its own calls put in as the owner may make them, is read with the
 /// owner's SELECT, and a view in it with its own owner's, as a view is
-/// (`view_owner_refusal`). Run after the caller's check, which did not see
+/// (`view_owner_refusal`). A definer function it calls in turn is asked for
+/// when that is put in (`rql::read_as`). Run after the caller's check, which did not see
 /// these bodies (`functions::inline_calls` with `invokers_only`).
 pub(super) async fn definer_refusal(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(&'static str, String)> {
     if state.principal.may_administer() {

@@ -46,6 +46,19 @@ impl Reader {
     }
 }
 
+/// Whose privileges are asked while bodies are put in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ask {
+    /// Each role's, on what is read as it.
+    Each,
+    /// The same, but for the functions the text itself calls: they were asked
+    /// for before, on the text with its calls. What those call, and what the
+    /// views they read call, was not in it.
+    Deeper,
+    /// Nobody's: the engine's own statement, or an owner without a role.
+    Nobody,
+}
+
 /// How the bodies of the functions a text calls are put into it.
 pub(crate) struct Bodies<'a> {
     pub marks: &'a Marks,
@@ -53,9 +66,7 @@ pub(crate) struct Bodies<'a> {
     /// Whether what a function that runs as its caller reads is marked as
     /// `reader`'s too: the text around the call is read as somebody else.
     pub callers: bool,
-    /// Whether each role is asked for its privileges on what is read as it.
-    /// Without it that was done before, on the text with its calls.
-    pub ask: bool,
+    pub ask: Ask,
     /// The functions this text is in the body of.
     pub within: &'a [String],
     /// How many bodies were read.
@@ -103,17 +114,28 @@ pub(crate) fn body<'a>(
         // `TABLE t` as the SELECT it is.
         let text = crate::core::sql_scan::statement_shorthands(&routine.body).into_owned();
         // An owner without a role of its own made it where there were none.
-        let ask = bodies.ask && (!definer || crate::pgwire::privilege_statements::is_ordinary_role(database, &owner.who.role, tx).await);
+        let of_no_role = definer
+            && bodies.ask == Ask::Each
+            && !owner.who.superuser
+            && !crate::pgwire::privilege_statements::is_ordinary_role(database, &owner.who.role, tx).await;
+        let ask = if bodies.ask == Ask::Nobody || of_no_role { Ask::Nobody } else { Ask::Each };
+        if ask == Ask::Each
+            && bodies.ask == Ask::Each
+            && let Some(refusal) = refusal(database, &text, tx, &owner.who).await
+        {
+            return Err(refusal);
+        }
         let inside = Bodies { marks: bodies.marks, reader: &owner, callers: true, ask, within: &within, read: bodies.read };
         let written = written_out(database, &text, tx, &inside).await?;
         let user = if definer { crate::pgwire::with_user(&written, &owner.who.role) } else { None };
-        let text = match user {
-            Some(text) => text,
-            None if crate::core::rql::view_marks::may_be_in(&written) => written,
-            // Nothing in it is read as anybody in particular.
+        // With the calls in it put in as this role's: left in the body, they
+        // would be put in as the role's around it.
+        let body = match user {
+            Some(body) => body,
+            None if written != text => written,
             None => return Ok(None),
         };
-        Ok(Some(Routine { body: text, ..routine }))
+        Ok(Some(Routine { body, ..routine }))
     })
 }
 
@@ -122,22 +144,12 @@ pub(crate) fn body<'a>(
 /// security.
 async fn written_out(database: &Arc<Database>, text: &str, tx: Option<TxId>, bodies: &Bodies<'_>) -> Result<String, Refusal> {
     let who = &bodies.reader.who;
-    if bodies.ask
-        && let Some(refusal) = refusal(database, text, tx, who).await
-    {
-        return Err(refusal);
-    }
-    let asked = (bodies.ask && !who.superuser).then_some(who.role.as_str());
+    // EXECUTE on what it calls, a view's functions too: they run as who reads
+    // the view. What each of them reads is asked for in [`body`].
+    let asked = (bodies.ask != Ask::Nobody && !who.superuser).then_some(who.role.as_str());
     let mut text = text.to_string();
     let mut done = false;
-    for pass in 0..PASSES {
-        // A view's functions run as who reads the view.
-        if pass > 0
-            && bodies.ask
-            && let Some(refusal) = crate::pgwire::privilege_statements::definer_refusal_of(database, asked, tx, &text).await
-        {
-            return Err(refusal);
-        }
+    for _ in 0..PASSES {
         if let Some(inlined) = functions::inline_calls_as(database, &text, tx, asked, bodies).await? {
             text = inlined;
         }
@@ -160,7 +172,7 @@ async fn written_out(database: &Arc<Database>, text: &str, tx: Option<TxId>, bod
 
 /// The refusal of what `text` names as `who`, its views and functions still
 /// named.
-pub(crate) async fn refusal(database: &Arc<Database>, text: &str, tx: Option<TxId>, who: &Who) -> Option<Refusal> {
+async fn refusal(database: &Arc<Database>, text: &str, tx: Option<TxId>, who: &Who) -> Option<Refusal> {
     use crate::pgwire::privilege_statements;
     if !who.superuser
         && !crate::core::rql::lock_set::relation_references(text).is_empty()

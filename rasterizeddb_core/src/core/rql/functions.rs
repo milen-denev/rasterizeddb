@@ -2337,9 +2337,10 @@ pub(crate) fn by_position(routine: &Routine) -> Option<Routine> {
 
 /// `body`, a routine's own text, with the calls in it as their bodies, to see
 /// what it reads and never to run it: its parameters stand in it by name, and
-/// are no columns to look for.
+/// are no columns to look for. A `SECURITY DEFINER` function's call is left:
+/// what that reads is its own owner's (`rql::read_as`).
 pub(crate) async fn body_to_read(database: &Arc<Database>, body: &str, tx: Option<TxId>, role: Option<&str>) -> Result<Option<String>, Refusal> {
-    inline_calls_of(database, body, tx, role, false, true, None).await
+    inline_calls_of(database, body, tx, role, true, true, None).await
 }
 
 /// [`inline_calls`]; `only_read` for [`body_to_read`], `bodies` for

@@ -305,7 +305,7 @@ pub(crate) fn allowed<'a>(
 }
 
 async fn may_use(database: &Arc<Database>, default: &ColumnDefault, tx: TxId) -> Result<(), String> {
-    use super::{functions, views};
+    use super::functions;
     use crate::pgwire::privilege_statements;
     let Some((role, superuser)) = crate::core::ledger_hooks::session() else { return Ok(()) };
     let tx = in_block(tx);
@@ -332,27 +332,7 @@ async fn may_use(database: &Arc<Database>, default: &ColumnDefault, tx: TxId) ->
     if let Some(refusal) = privilege_statements::definer_refusal_of(database, asked, tx, &text).await {
         return Err(said(refusal));
     }
-    // A function a view's query calls is the reader's to be allowed.
-    if let Some(expanded) = views::expand(database, &text, tx, views::ExpandOptions::default()).await.map_err(said)? {
-        functions::inline_calls(database, &expanded, tx, asked, true).await.map_err(said)?;
-    }
-    let mut held = is_held(database, Who { role: role.clone(), superuser }, &text, tx).await?;
-    // What a `SECURITY DEFINER` function reads is held to its owner's
-    // policies.
-    let definers = functions::called_routines(database, &text);
-    if !held && !definers.is_empty() {
-        let rows = super::privileges::load_shared(database, tx).await.map_err(|e| said(super::privileges::unreadable("privilege", &e)))?;
-        for name in definers {
-            // (One with no owner was refused above.)
-            let Some(owner) = super::privileges::owner_of(&rows, &format!("@function:{name}")) else { continue };
-            // (A superuser is held to nothing, but a view it reads may be.)
-            let who = Who { role: owner.to_string(), superuser: crate::auth::is_superuser(database, owner, tx).await };
-            for routine in functions::load(database, Some(&name), tx).await.map_err(|e| format!("XX000: {e}"))? {
-                let body = functions::body_to_read(database, &routine.body, tx, (!who.superuser).then_some(owner)).await.map_err(said)?.unwrap_or(routine.body);
-                held |= is_held(database, who.clone(), &body, tx).await?;
-            }
-        }
-    }
+    let held = is_held(database, Who { role: role.clone(), superuser }, &text, tx).await?;
     if held {
         return Err(format!(
             "0A000: the DEFAULT of column \"{}\" calls a function that reads a table with row security for role \
@@ -364,27 +344,36 @@ async fn may_use(database: &Arc<Database>, default: &ColumnDefault, tx: TxId) ->
 }
 
 /// Whether a policy holds a role on a table that `text`, which runs as `who`,
-/// reads: `who` itself, or the owner of a view or a function in it.
+/// reads: `who` itself, or the owner of a view or a function in it. `who` is
+/// asked for the functions a view calls, which are the reader's to be allowed,
+/// and each owner for what a function of its own calls; for what `text` names
+/// itself they were asked before.
 async fn is_held(database: &Arc<Database>, who: Who, text: &str, tx: Option<TxId>) -> Result<bool, String> {
     use super::{functions, policies, read_as, views};
     let marks = super::view_marks::Marks::new(database);
+    let reader = read_as::Reader { who: who.clone(), apart: false };
+    let read = std::sync::atomic::AtomicUsize::new(0);
+    let asked = (!who.superuser).then_some(who.role.as_str());
+    let bodies = read_as::Bodies { marks: &marks, reader: &reader, callers: false, ask: read_as::Ask::Deeper, within: &[], read: &read };
+    let mut text = text.to_string();
+    match functions::inline_calls_as(database, &text, tx, asked, &bodies).await {
+        Ok(None) => {}
+        Ok(Some(inlined)) => text = inlined,
+        // What that function reads is not known here.
+        Err(("0A000", _)) => return Ok(true),
+        Err(refusal) => return Err(said(refusal)),
+    }
     let options = views::ExpandOptions { marks: Some(&marks), bare_for: Some(&who), ..Default::default() };
-    let expanded = match views::expand(database, text, tx, options).await.map_err(said)? {
-        Some(expanded) => {
-            let reader = read_as::Reader { who: who.clone(), apart: false };
-            let read = std::sync::atomic::AtomicUsize::new(0);
-            let bodies = read_as::Bodies { marks: &marks, reader: &reader, callers: false, ask: false, within: &[], read: &read };
-            match functions::inline_calls_as(database, &expanded, tx, None, &bodies).await {
-                Ok(inlined) => Some(inlined.unwrap_or(expanded)),
-                // What that function reads is not known here.
-                Err(("0A000", _)) => return Ok(true),
-                Err(refusal) => return Err(said(refusal)),
-            }
-        }
-        None => None,
-    };
+    if let Some(expanded) = views::expand(database, &text, tx, options).await.map_err(said)? {
+        let bodies = read_as::Bodies { callers: true, ask: read_as::Ask::Each, ..bodies };
+        text = match functions::inline_calls_as(database, &expanded, tx, asked, &bodies).await {
+            Ok(inlined) => inlined.unwrap_or(expanded),
+            Err(("0A000", _)) => return Ok(true),
+            Err(refusal) => return Err(said(refusal)),
+        };
+    }
     // A body's `TABLE t` as the SELECT it is.
-    let read = crate::core::sql_scan::statement_shorthands(expanded.as_deref().unwrap_or(text));
+    let read = crate::core::sql_scan::statement_shorthands(&text);
     let actor = policies::Actor { role: &who.role, superuser: who.superuser };
     Ok(policies::context(database, &read, &actor, tx).await.map_err(said)?.is_some())
 }
