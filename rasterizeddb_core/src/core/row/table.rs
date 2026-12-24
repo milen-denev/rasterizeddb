@@ -682,7 +682,7 @@ pub async fn delete_rows_routed(
         let mut taken = match marked {
             Some(_) => None,
             None => {
-                Some(Box::pin(store::mark_out(table, condition, Some((where_clause, &query_row_fetch)), &seen, deleted_by)).await?)
+                Some(Box::pin(store::mark_out(table, condition, Some((where_clause, &query_row_fetch)), &seen, deleted_by, None)).await?)
             }
         };
         let reclaims = n > 0 || taken.as_ref().is_some_and(|t| t.more());
@@ -767,7 +767,7 @@ pub async fn update_rows_routed(
         let seen = visibility.unwrap_or_else(|| table.target_visibility_under_lock(written_by));
         let condition = written_condition(where_clause, written);
         let mut taken =
-            Box::pin(store::mark_out(table, condition, Some((where_clause, &query_row_fetch)), &seen, written_by)).await?;
+            Box::pin(store::mark_out(table, condition, Some((where_clause, &query_row_fetch)), &seen, written_by, None)).await?;
         let reclaims = taken.more();
         let mut collect = collect;
         let mut n = 0;
@@ -839,6 +839,60 @@ pub async fn update_rows_routed(
     }
     let _ = written;
     table.update_rows_as_of(where_clause, query_row_fetch, updates, expressions, None, written_by, visibility, collect).await
+}
+
+/// Locks the rows of column-only `table` that `named` names, as `seen` sees
+/// them, by making each a row `own` has written, with the values it had: those
+/// of its row groups are brought out of them, those that wait are written
+/// again. False when a key has no row there, and none is locked, or when one
+/// was changed meanwhile.
+///
+/// Each row is looked at once, however many are named.
+#[cfg(feature = "columnar")]
+pub(crate) async fn lock_rows_routed(
+    table: &Arc<Table<crate::core::storage_providers::backend::DbStorageProvider>>,
+    named: &mut crate::core::columnar::store::Named,
+    seen: &Visibility,
+    own: TxId,
+) -> Result<bool> {
+    use crate::core::columnar::store;
+    table.data()?;
+    crate::core::ledger_hooks::admit_io(&table.schema, crate::core::ledger_hooks::WriteKind::Update)?;
+    let waiting = Box::pin(store::waiting_named(&**table, named, seen)).await?;
+    let mut taken = Box::pin(store::mark_out(table, None, None, seen, own, Some(&mut *named))).await?;
+    if named.missing() {
+        return Ok(false);
+    }
+    let reclaims = taken.more();
+    if !waiting.is_empty() {
+        let these = |p: &RowPointer| waiting.contains(&(p.row_id(), p.xmin));
+        let written = Box::pin(table.update_rows_body(
+            "",
+            Table::<crate::core::storage_providers::backend::DbStorageProvider>::build_full_row_fetch(&table.schema.fields),
+            smallvec::SmallVec::new(),
+            &[],
+            None,
+            own,
+            Some(seen.clone()),
+            None,
+            None,
+            Some(&these),
+        ))
+        .await?;
+        if written < waiting.len() as u64 {
+            return Ok(false);
+        }
+    }
+    while taken.more() {
+        let n = Box::pin(taken.write(&**table, own, store::taken_at_once(&**table, None))).await?;
+        if taken.more() || store::worth_gathering(&**table, n, None).await? {
+            Box::pin(store::gather(&**table, own)).await?;
+        }
+    }
+    if reclaims {
+        store::reclaim_soon(table.clone());
+    }
+    Ok(true)
 }
 
 /// An assignment once more, for a write that takes its own.

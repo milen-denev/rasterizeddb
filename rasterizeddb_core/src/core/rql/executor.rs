@@ -36082,14 +36082,51 @@ impl LockingRead {
         };
         let width = self.key.fields.len();
         let mut key = IdentifyingKey { fields: self.key.fields.clone(), scales: self.key.scales.clone(), whole_row: true };
+        if let Some(visible) = rows.first().and_then(|row| row.columns.len().checked_sub(width))
+            && let Some(scales) = scales.as_ref().filter(|s| s.len() >= visible + width)
+        {
+            key.scales = scales[visible..visible + width].to_vec();
+        }
+        // The values a row is found again by.
+        let named_by = |row: &crate::core::row::row::Row| {
+            row.columns.len().checked_sub(width).ok_or_else(|| "the rows to lock came without their values".to_string())
+        };
+        // Many are found by one look at every row of the table; the few of a
+        // batch by a condition, which passes over most row groups.
+        let mut locked = false;
+        if rows.len() > JOIN_WRITE_BATCH {
+            use crate::core::columnar::store::Named;
+            let mut named = Named::by(self.key.fields.clone(), self.key.scales.clone());
+            let mut held = 0;
+            for row in &rows {
+                let cells: Vec<&crate::core::row::row::Column> = row.columns[named_by(row)?..].iter().collect();
+                held += named.add(&cells, &key.scales);
+            }
+            crate::core::cancel::charge(held).map_err(|e| e.as_str().to_string())?;
+            Box::pin(refuse_settled(database, &self.table, own)).await?;
+            let table = Box::pin(database.table_for(&self.table, owner(), TableMode::RowExclusive))
+                .await?
+                .ok_or_else(|| no_such_relation(&self.table))?;
+            let write = Box::pin(crate::core::row::table::lock_rows_routed(&table, &mut named, &seen.skipping(skip), own));
+            #[cfg(feature = "logical_replication")]
+            let done = crate::core::cdc::unstreamed(write).await;
+            #[cfg(not(feature = "logical_replication"))]
+            let done = write.await;
+            match done {
+                Ok(all) => locked = all,
+                Err(e) => return Ok(Some(ddl_error(&e.to_string()))),
+            }
+            // (A key that has no row: asked for by conditions, as the few are,
+            // before the statement is told that a row has gone.)
+            if !locked && !named.missing() {
+                return Ok(None);
+            }
+        }
         let mut named = ahash::HashSet::<Vec<u8>>::default();
         let mut conditions: Vec<String> = Vec::new();
-        for (n, row) in rows.iter_mut().enumerate() {
-            let visible = row.columns.len().checked_sub(width).ok_or_else(|| "the rows to lock came without their values".to_string())?;
-            if n == 0 && let Some(scales) = scales.as_ref().filter(|s| s.len() >= visible + width) {
-                key.scales = scales[visible..visible + width].to_vec();
-            }
-            {
+        for row in rows.iter_mut() {
+            let visible = named_by(row)?;
+            if !locked {
                 let cells: Vec<&crate::core::row::row::Column> = row.columns[visible..].iter().collect();
                 if named.insert(key.row_key(&cells)?) {
                     conditions.push(format!("({})", key.predicate(&cells)?));

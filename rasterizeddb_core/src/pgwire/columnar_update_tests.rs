@@ -345,6 +345,44 @@ async fn skip_locked_passes_over_held_rows_of_its_table_only() {
     assert_eq!(said(&db, &mut b, "SELECT id FROM sk WHERE id = 15 FOR UPDATE").await, "15 SELECT 1");
 }
 
+/// More rows than one condition names are found by one look at the table, in
+/// its groups and waiting: a NULL, a NUMERIC and a padded text by their
+/// values, equal rows together, and each is given once.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_rows_are_locked_by_one_look() {
+    let _on = SWITCH.read().await;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let (mut a, mut b) = (session(&db), session(&db));
+    crate::core::columnar::store::taken_at_once_for_tests().lock().unwrap().insert("lm".into(), 300);
+    ok(&db, &mut a, "CREATE TABLE lm (id INT, n NUMERIC(10,2), c CHAR(5), t TEXT, d DATE, b BOOLEAN) USING column_only").await;
+    let insert = "INSERT INTO lm SELECT i, CASE WHEN i % 5 <> 0 THEN i / 4.0 END, 'c' || i % 9, CASE WHEN i % 7 <> 0 THEN 't ' || i END, \
+                  DATE '2026-01-01' + i % 90, i % 2 = 0 FROM generate_series";
+    for (from, to) in [(1, 500), (501, 1000)] {
+        ok(&db, &mut a, &format!("{insert}({from}, {to}) i")).await;
+        move_now(&db, "lm").await;
+    }
+    ok(&db, &mut a, "INSERT INTO lm SELECT * FROM lm WHERE id = 10").await;
+    ok(&db, &mut a, &format!("{insert}(1001, 1030) i")).await;
+    let all = "SELECT count(*), count(DISTINCT id), sum(id), sum(n), count(t), min(c), max(d) FROM lm";
+    let was = line(&db, &mut a, all).await;
+    ok(&db, &mut a, "BEGIN").await;
+    assert_eq!(ok(&db, &mut a, "SELECT id, n FROM lm WHERE id <= 700 OR id > 1000 ORDER BY id FOR UPDATE").await, 731);
+    assert_eq!(line(&db, &mut a, all).await, was);
+    assert_eq!(said(&db, &mut b, "SELECT count(*) FROM (SELECT id FROM lm FOR UPDATE SKIP LOCKED) z").await, "300 SELECT 1");
+    for id in [1, 10, 499, 700, 1030] {
+        let e = said(&db, &mut b, &format!("SELECT id FROM lm WHERE id = {id} FOR UPDATE NOWAIT")).await;
+        assert!(e.starts_with("55P03"), "{id}: {e}");
+    }
+    assert_eq!(said(&db, &mut b, "UPDATE lm SET t = t WHERE id = 701").await, "UPDATE 1");
+    // Those of them it holds it may lock again.
+    assert_eq!(ok(&db, &mut a, "SELECT id FROM lm WHERE id <= 700 FOR SHARE").await, 701);
+    ok(&db, &mut a, "COMMIT").await;
+    assert_eq!(line(&db, &mut b, all).await, was);
+    assert_eq!(ok(&db, &mut b, "SELECT id FROM lm FOR UPDATE NOWAIT").await, 1031);
+    assert_eq!(line(&db, &mut b, all).await, was);
+    crate::core::columnar::store::taken_at_once_for_tests().lock().unwrap().remove("lm");
+}
+
 /// `WHERE CURRENT OF` a cursor over a column-only table.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cursors_row_is_changed_and_deleted() {
