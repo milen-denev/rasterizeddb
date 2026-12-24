@@ -596,11 +596,14 @@ impl StorageIO for MirrorStorageProvider {
 
     async fn append_data_returning_offset(&self, buffer: &[u8], immediate: bool) -> u64 {
         let _copying = self.copying().await;
-        let offset = self
-            .primary
-            .append_data_returning_offset(buffer, immediate)
-            .await;
-        self.append_to_backups(buffer, offset).await;
+        let (offset, landed) = if immediate {
+            self.primary.append_at_once(buffer).await
+        } else {
+            (self.primary.append_data_returning_offset(buffer, false).await, true)
+        };
+        if landed {
+            self.append_to_backups(buffer, offset).await;
+        }
         offset
     }
 
@@ -614,8 +617,12 @@ impl StorageIO for MirrorStorageProvider {
 
     async fn append_data_txn(&self, txn: u64, buffer: &[u8]) -> (u64, u64) {
         let _copying = self.copying().await;
-        let (offset, token) = self.primary.append_data_txn(txn, buffer).await;
-        self.append_to_backups(buffer, offset).await;
+        let (offset, token, landed) = self.primary.append_in_txn(txn, buffer).await;
+        // What the primary refused is in no copy either: one that took it
+        // could end up as long as the primary, with other bytes.
+        if landed {
+            self.append_to_backups(buffer, offset).await;
+        }
         (offset, token)
     }
 

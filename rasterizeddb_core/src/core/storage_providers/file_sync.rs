@@ -2557,6 +2557,89 @@ impl LocalStorageProvider {
         self.flush_self(self.commit.issue());
         0
     }
+
+    /// `StorageIO::append_data_txn`, and whether the bytes are in the file: a
+    /// refused or failed append is otherwise told only by `txn`'s commit, too
+    /// late for a copy of the file to leave it out as well (`storage::mirror`).
+    pub(crate) async fn append_in_txn(&self, txn: u64, buffer: &[u8]) -> (u64, u64, bool) {
+        // As `write_data_txn`: a skipped append reports the allocator's end,
+        // which nothing may use, since `txn`'s commit fails.
+        let _registered = gated!(self, Site::Append, |e| {
+            GatedIo::record_failure(&self.location, &self.table_name, Failure::Txn(txn), e);
+            return (self.file_len.load(Ordering::Acquire), txn, false);
+        });
+        #[cfg(test)]
+        if failed_appends::injected_append_failure(&self.file_str) {
+            failed_appends::record(&self.location, &self.file_str, txn, io::Error::other("injected append failure"));
+            return (self.file_len.load(Ordering::Acquire), txn, false);
+        }
+        // The append lock is released before any flush. Holding it across the
+        // flush would serialize appends behind the device and leave nothing for
+        // the shared commit to batch.
+        let mut appended = self.append_now(buffer);
+        if matches!(appended, Appended::Elsewhere { .. }) {
+            // Boxed: rare, and kept out of every write's future.
+            appended = Box::pin(self.append_once_settled(buffer)).await;
+        }
+        let (offset, seq) = match appended {
+            Appended::At(offset, seq) => (offset, seq),
+            refused => {
+                let (at, e) = match refused {
+                    Appended::Failed(at, e) => (at, e),
+                    Appended::Elsewhere { at, disk } => (at, self.misplaced(at, disk)),
+                    Appended::At(..) => unreachable!(),
+                };
+                error!("append to {} failed: {}", self.file_str, e);
+                failed_appends::record(&self.location, &self.file_str, txn, e);
+                return (at, txn, false);
+            }
+        };
+        let new_len = offset + buffer.len() as u64;
+
+        // A directory being bulk-loaded takes neither a log record nor a flush:
+        // the loader syncs every file once at the end, and a load that dies
+        // before then is discarded whole. See `core::bulk_load`.
+        let token = if crate::core::bulk_load::is_active(&self.location) {
+            0
+        } else {
+            crate::core::wal::with_wal_for(&self.location, |w| match w {
+                Some(w) => match w.log_from(txn, self.wal_file_id(), offset, buffer, self.commit.born) {
+                    Ok(_) => txn,
+                    // The `0` this falls back to is refused by
+                    // `commit_durable` when the failure poisoned the log.
+                    Err(e) => {
+                        error!(
+                            "WAL append failed ({}); flushing {} directly",
+                            e, self.file_str
+                        );
+                        self.flush_self(seq);
+                        0
+                    }
+                },
+                None => {
+                    self.flush_self(seq);
+                    0
+                }
+            })
+        };
+
+        let mmap_len = self.mapped.memory_map.load().len() as u64;
+        if new_len > mmap_len + REMAP_GROWTH_THRESHOLD {
+            self.update_memory_map();
+        }
+
+        (offset, token, true)
+    }
+
+    /// An append of its own transaction, committed but not synced: where it
+    /// went, and whether it did, as [`Self::append_in_txn`].
+    pub(crate) async fn append_at_once(&self, buffer: &[u8]) -> (u64, bool) {
+        let (offset, token, landed) = self.append_in_txn(self.begin_txn(), buffer).await;
+        if let Err(e) = self.commit_durable_with(token, false).await {
+            error!("append to {} is not durable: {}", self.file_str, e);
+        }
+        (offset, landed)
+    }
 }
 
 impl StorageIO for LocalStorageProvider {
@@ -2611,72 +2694,7 @@ impl StorageIO for LocalStorageProvider {
     }
 
     async fn append_data_txn(&self, txn: u64, buffer: &[u8]) -> (u64, u64) {
-        // As `write_data_txn`: a skipped append reports the allocator's end,
-        // which nothing may use, since `txn`'s commit fails.
-        let _registered = gated!(self, Site::Append, |e| {
-            GatedIo::record_failure(&self.location, &self.table_name, Failure::Txn(txn), e);
-            return (self.file_len.load(Ordering::Acquire), txn);
-        });
-        #[cfg(test)]
-        if failed_appends::injected_append_failure(&self.file_str) {
-            failed_appends::record(&self.location, &self.file_str, txn, io::Error::other("injected append failure"));
-            return (self.file_len.load(Ordering::Acquire), txn);
-        }
-        // The append lock is released before any flush. Holding it across the
-        // flush would serialize appends behind the device and leave nothing for
-        // the shared commit to batch.
-        let mut appended = self.append_now(buffer);
-        if matches!(appended, Appended::Elsewhere { .. }) {
-            // Boxed: rare, and kept out of every write's future.
-            appended = Box::pin(self.append_once_settled(buffer)).await;
-        }
-        let (offset, seq) = match appended {
-            Appended::At(offset, seq) => (offset, seq),
-            refused => {
-                let (at, e) = match refused {
-                    Appended::Failed(at, e) => (at, e),
-                    Appended::Elsewhere { at, disk } => (at, self.misplaced(at, disk)),
-                    Appended::At(..) => unreachable!(),
-                };
-                error!("append to {} failed: {}", self.file_str, e);
-                failed_appends::record(&self.location, &self.file_str, txn, e);
-                return (at, txn);
-            }
-        };
-        let new_len = offset + buffer.len() as u64;
-
-        // A directory being bulk-loaded takes neither a log record nor a flush:
-        // the loader syncs every file once at the end, and a load that dies
-        // before then is discarded whole. See `core::bulk_load`.
-        let token = if crate::core::bulk_load::is_active(&self.location) {
-            0
-        } else {
-            crate::core::wal::with_wal_for(&self.location, |w| match w {
-                Some(w) => match w.log_from(txn, self.wal_file_id(), offset, buffer, self.commit.born) {
-                    Ok(_) => txn,
-                    // The `0` this falls back to is refused by
-                    // `commit_durable` when the failure poisoned the log.
-                    Err(e) => {
-                        error!(
-                            "WAL append failed ({}); flushing {} directly",
-                            e, self.file_str
-                        );
-                        self.flush_self(seq);
-                        0
-                    }
-                },
-                None => {
-                    self.flush_self(seq);
-                    0
-                }
-            })
-        };
-
-        let mmap_len = self.mapped.memory_map.load().len() as u64;
-        if new_len > mmap_len + REMAP_GROWTH_THRESHOLD {
-            self.update_memory_map();
-        }
-
+        let (offset, token, _) = self.append_in_txn(txn, buffer).await;
         (offset, token)
     }
 
@@ -2712,12 +2730,7 @@ impl StorageIO for LocalStorageProvider {
 
     async fn append_data_returning_offset(&self, buffer: &[u8], immediate: bool) -> u64 {
         if immediate {
-            let txn = self.begin_txn();
-            let (offset, token) = self.append_data_txn(txn, buffer).await;
-            if let Err(e) = self.commit_durable_with(token, false).await {
-                error!("append to {} is not durable: {}", self.file_str, e);
-            }
-            return offset;
+            return self.append_at_once(buffer).await.0;
         }
 
         // A staged write is a write of the file set too (its `.tmp`). A gate

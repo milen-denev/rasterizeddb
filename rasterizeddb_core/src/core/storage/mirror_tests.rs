@@ -228,6 +228,38 @@ async fn a_failed_backup_append_is_marked_and_made_good() {
     assert!(pair.notes().is_empty(), "{:?}", pair.notes());
 }
 
+/// An append the primary refuses reaches no copy. Taken by the copy, it made
+/// a file longer than accounted for and its copy equally long with other
+/// bytes, which no later open looks at again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_append_the_primary_refuses_is_in_no_copy() {
+    for at_once in [false, true] {
+        let pair = Pair::with_logs();
+        let io = pair.attach("mp.db").await;
+        io.append_data(&[1u8; 100], true).await;
+        drop(io);
+        // The end is only asked for at the first append after an open.
+        let io = pair.attach("mp.db").await;
+        let mut file = std::fs::File::options().append(true).open(pair.root.path().join("mp.db")).unwrap();
+        file.write_all(&[9u8; 64]).unwrap();
+        if at_once {
+            io.append_data(&[2u8; 64], true).await;
+        } else {
+            let (_, token) = io.append_data_txn(io.begin_txn(), &[2u8; 64]).await;
+            io.commit_durable(token).await.expect_err("a refused append committed");
+        }
+        assert_eq!(pair.primary("mp.db").len(), 164, "the append was not refused");
+        assert_eq!(pair.copy("mp.db"), [1u8; 100], "the copy took what the primary refused");
+        drop(io);
+        pair.close_logs();
+
+        pair.open_logs();
+        drop(pair.attach("mp.db").await);
+        pair.close_logs();
+        pair.assert_same("mp.db", "after the next open");
+    }
+}
+
 /// A copy another instance has open is rebuilt in the file that one has, not
 /// replaced under it: its appends go on into the copy.
 #[tokio::test(flavor = "multi_thread")]
