@@ -392,3 +392,38 @@ async fn asyncpgs_type_lookup_is_described_in_types_it_reads() {
     let (_, columns) = described(&db, &mut s, "SELECT t AS kind FROM (SELECT 'x'::text AS t) q").await.unwrap();
     assert_eq!(columns, Some(vec![("kind".to_string(), 25)]));
 }
+
+/// asyncpg without its cache prepares the unnamed statement again for each
+/// run and describes only the first: its `oid` came in eight bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_statement_prepared_again_sends_the_types_it_was_told() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE bo (id int)").await;
+    ok(&db, &mut s, "INSERT INTO bo VALUES (7)").await;
+    let oid = |v: u32| [&b"\0\0\0\x04"[..], &v.to_be_bytes()].concat();
+    for (sql, want) in [
+        ("SELECT 23::oid", oid(23)),
+        ("SELECT oid FROM pg_type WHERE typname = 'int4'", oid(23)),
+        ("SELECT id FROM bo", oid(7)),
+        ("SELECT 7::bigint", [&b"\0\0\0\x08"[..], &7i64.to_be_bytes()].concat()),
+        ("INSERT INTO bo VALUES (8) RETURNING id, 5::oid", [oid(8), oid(5)].concat()),
+    ] {
+        for describe in [true, false] {
+            let parse = [&b"\0"[..], sql.as_bytes(), &b"\0\0\0"[..]].concat();
+            Box::pin(handle_parse(&db, &mut s.state, &mut s.server, &parse)).await.unwrap();
+            frames(&mut s, b"1").await;
+            if describe {
+                Box::pin(handle_describe(&db, &mut s.state, &mut s.server, b"S\0")).await.unwrap();
+                frames(&mut s, b"T").await;
+            }
+            // No parameters; every column in binary.
+            handle_bind(&db, &mut s.state, &mut s.server, b"\0\0\0\0\0\0\0\x01\0\x01".to_vec()).await.unwrap();
+            frames(&mut s, b"2").await;
+            Box::pin(handle_execute(&db, &mut s.state, &mut s.server, b"\0\0\0\0\0")).await.unwrap();
+            let said = frames(&mut s, b"CE").await;
+            let row = said.iter().find(|(kind, _)| *kind == b'D').unwrap_or_else(|| panic!("{sql}: no row"));
+            assert_eq!(row.1[2..], want[..], "{sql}, described: {describe}");
+        }
+    }
+}

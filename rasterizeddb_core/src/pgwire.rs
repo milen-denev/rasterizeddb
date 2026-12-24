@@ -7106,6 +7106,15 @@ where
         let mode = ShapeChangeMode::Error;
         told = state.statements.get(&stmt_name).and_then(|info| info.described.clone()).map(|t| (mode, t));
     }
+    // A client that prepares an unnamed statement again for each run (asyncpg
+    // without its cache) has been told its columns, by a `Describe` of the one
+    // before: an `oid` went out in the eight bytes the engine keeps it in.
+    if told.is_none() && result_formats.contains(&1) && returns_named_types(query) {
+        match Box::pin(told_unasked(database, state, &stmt_name, &sql)).await? {
+            Ok(found) => told = found,
+            Err(reason) => return fail_stopped(state, stream, reason).await,
+        }
+    }
     let check = told.map(|(mode, told)| {
         StdArc::new(ShapeCheck {
             database: database.clone(),
@@ -7252,6 +7261,45 @@ const CACHED_PLAN_CHANGED: &str = "cached plan must not change result type";
 /// `RevalidateCachedQuery`), so without it pgjdbc reports the 0A000 to the
 /// application and keeps the stale statement, failing every later use.
 const CACHED_PLAN_ROUTINE: &str = "RevalidateCachedQuery";
+
+/// Whether the rows of `sql` may hold a value whose binary form is not the
+/// engine's own (`wire_types::differs_in_binary`), as far as a look at its
+/// first word and its length says.
+fn returns_named_types(sql: &str) -> bool {
+    use crate::core::sql_scan::{contains_ignore_ascii_case, starts_with_keyword};
+    let head = crate::core::sql_scan::after_leading_comments(sql).trim_start().trim_start_matches('(');
+    ["SELECT", "WITH", "VALUES", "TABLE"].iter().any(|w| starts_with_keyword(head, w))
+        || contains_ignore_ascii_case(sql, b"returning")
+}
+
+/// What a `Describe` of `stmt_name` would tell now, for an `Execute` of one
+/// that was not described since it was prepared: only where some column has a
+/// type past the engine's own. It is not kept: the client did not ask.
+async fn told_unasked(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stmt_name: &str,
+    sql: &str,
+) -> io::Result<Result<Option<(ShapeChangeMode, ToldShape)>, crate::core::cancel::CancelReason>> {
+    let epoch = database.shape_epoch();
+    let generation = database.schema_generation.load(std::sync::atomic::Ordering::Acquire);
+    let fields = match description_now(database, state, stmt_name, b'S', sql, &[], generation).await? {
+        Ok(Some((fields, true))) => fields,
+        Ok(_) => return Ok(Ok(None)),
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let named = temp_tables::rewrite(&state.temp_tables, sql);
+    let read = named.as_deref().unwrap_or(sql);
+    if !may_have_wire_types(database, read, &fields, None) {
+        return Ok(Ok(None));
+    }
+    let wire = crate::core::rql::wire_types::told(database, read, state.current_tx(), &fields).await;
+    if wire.is_none() {
+        return Ok(Ok(None));
+    }
+    let mode = state.statements.get(stmt_name).map(|info| state.shape_change.resolved_for(info));
+    Ok(Ok(mode.map(|mode| (mode, ToldShape { epoch, kind: b'S', fields, wire }))))
+}
 
 /// In `rdb.shape_change = error` mode: whether `stmt_name`, bound with
 /// `params`, would now be described with columns other than the ones its
