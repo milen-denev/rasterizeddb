@@ -304,6 +304,12 @@ All of these are off unless set.
 - **The leader of a replicated shard answers reads under a lease**, without asking the other members each time. `--raft-reads lease|quorum|leader`, `--raft-clock-drift PERCENT` (default 5). A leader checked nothing before (`leader`), so one cut off from its group could answer from an old state for a moment. Use `quorum` on virtual machines that are paused or moved with their clock stopped.
 - **A shard can be split by cloning it**: `rdb-shard split --clone` copies the hot shard as a Raft replica that becomes the new shard at one entry of the log. The moved half takes no writes for a few seconds, whatever the size. Every member must run 1.2.10. New statements: `SHOW SHARD MEMBERS`, `SHOW SHARD SPLIT`, `SHARD MEMBER ADD|PROMOTE|REMOVE|ADDRESS`; new flags `--raft-join`, `--raft-clone`.
 
+- **A prepared transaction is whole after a restart.** `PREPARE TRANSACTION` forgot which rows were written in a savepoint once the server stopped, and an `UPDATE` or `DELETE` of several rows in a block is one without being called so: after a restart, `COMMIT PREPARED` answered success and those rows were not changed. A transaction over several shards that a restart fell into could lose part of its rows on that shard this way. All of its rows follow the outcome now, on row and column-only tables. **End prepared transactions before you update** (`SHOW PREPARED TRANSACTIONS`, then `COMMIT PREPARED` or `ROLLBACK PREPARED`, or `rdb-shard resolve`): for one prepared by 1.2.9 the server cannot know its savepoints.
+- **A prepared transaction keeps its locks until its outcome**, over a restart too, as in PostgreSQL. They were released at `PREPARE`, so a referenced row could be deleted, a row locked `FOR UPDATE` changed, and an index or a `CHECK` made that did not see its rows. A statement that needs such a lock now waits, up to its `lock_timeout`; a transaction left prepared holds off `ALTER TABLE` and `DROP TABLE` of its tables until it is ended.
+- **`PREPARE TRANSACTION` is refused in a block that changed the schema** (`0A000`), and the block is rolled back. `ROLLBACK PREPARED` could not undo the change. Through a gateway with `two_phase = on` this is the answer to the `COMMIT` of a block that wrote on several shards and has such a change. Temporary tables may be made and dropped.
+- **`PREPARE TRANSACTION` checks deferred foreign keys and serialization conflicts**, as `COMMIT` does. `COMMIT PREPARED` could commit a row without its parent.
+- **A crash during `PREPARE TRANSACTION` leaves nothing behind that cannot be ended.** `COMMIT PREPARED` of a transaction that was rolled back is an error (`40001`), and so is `ROLLBACK PREPARED` of one that was committed (`55000`).
+
 ### Tenants
 
 - **A tenant's storage limit is enforced.** A database at its limit (`CREATE TENANT … LIMITS (storage = '20GB')`, enterprise) has its writes refused with `53100`. `COPY` and `IMPORT CRDB` are refused too, while reads, `DELETE`, `TRUNCATE`, `DROP` and `VACUUM` go on. What a database holds is its files, less what a `VACUUM` freed in them for new rows, so `DELETE` and then `VACUUM` let it write again; `VACUUM FULL` makes the files smaller. The operator's sessions are not held to it. **Limits that were set before were not enforced until now: check `SHOW TENANTS` (`used_bytes`, `over_quota`) before updating.** `SHOW DATABASE QUOTA` answers for one database. `--tenant-quotas off` turns it off.
@@ -371,6 +377,8 @@ All of these are off unless set.
 The same happens, whatever its length, to a `DEFAULT` whose function reads a table.
 
 Before you go back, drop declarations that call a function with a long body, or make the function short, and drop each `DEFAULT` whose function reads a table. Set again on 1.2.9, such a default has the value of that moment.
+
+**End prepared transactions before you go back.** While one with a savepoint is left, 1.2.9 refuses `PREPARE TRANSACTION`, `COMMIT PREPARED` and `ROLLBACK PREPARED` ("a malformed id"), and it holds none of their locks.
 
 **A 1.2.9 gateway does not start with a setting it does not know**: take the new ones out of its configuration file and its stored settings first.
 
