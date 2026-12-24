@@ -65,7 +65,7 @@ fn ident(name: &str) -> String {
 const AFTER_FROM: &[&str] =
     &["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT"];
 
-fn starts_with_word(text: &str, word: &str) -> bool {
+pub(super) fn starts_with_word(text: &str, word: &str) -> bool {
     let t = text.trim_start();
     t.len() >= word.len()
         && t.as_bytes()[..word.len()].eq_ignore_ascii_case(word.as_bytes())
@@ -90,6 +90,10 @@ pub(crate) fn rewrite_select(sql: &str) -> Option<Result<String, String>> {
     if !starts_with_word(sql, "SELECT") && !set_operation() {
         return None;
     }
+    // What a correlated subquery is compared with, as a column of the FROM
+    // list (`subquery_operands`).
+    let operands = crate::core::rql::subquery_operands::rewrite(sql);
+    let sql = operands.as_deref().unwrap_or(sql);
     // A function opening a subquery's FROM over a bare outer column, the
     // column qualified (`executor::qualify_outer_function_args`).
     let in_from = crate::core::rql::executor::subquery_select_list_functions(sql);
@@ -107,10 +111,16 @@ pub(crate) fn rewrite_select(sql: &str) -> Option<Result<String, String>> {
     let sql = as_exists.as_deref().unwrap_or(sql);
     let quantified = crate::core::rql::executor::correlated_quantified(sql);
     let sql = quantified.as_deref().unwrap_or(sql);
+    // A subquery compared with one, joined as its value: then the two again.
+    let joined = crate::core::rql::subquery_operands::joined_values(sql).map(|text| {
+        let text = crate::core::rql::executor::correlated_in_as_exists(&text).unwrap_or(text);
+        crate::core::rql::executor::correlated_quantified(&text).unwrap_or(text)
+    });
+    let sql = joined.as_deref().unwrap_or(sql);
     // An EXISTS the `IN` form cannot say, as the count it asks about: a
     // correlated scalar subquery, placed with the rest below.
     let counted = crate::core::rql::executor::exists_as_counts(sql);
-    let changed = counted.is_some() || as_exists.is_some() || quantified.is_some() || qualified.is_some();
+    let changed = counted.is_some() || as_exists.is_some() || quantified.is_some() || qualified.is_some() || operands.is_some() || joined.is_some();
     let sql = counted.as_deref().unwrap_or(sql);
     if outside_from(sql).is_none() {
         return changed.then(|| Ok(sql.to_string()));
@@ -332,6 +342,17 @@ fn rewrite_select_inner(sql: &str) -> Result<String, String> {
     }
     let from = find_keyword(&current, "FROM", 0).ok_or_else(|| "no FROM".to_string())?;
     let end = from_list_end(&current, from);
+    // A bare `*` is the columns of the list as it was written: over the join
+    // it showed the subquery's value as one more column.
+    let (current, end) = if crate::core::rql::lateral::has_bare_star(&current, from) {
+        let Some((named, _)) = crate::core::rql::lateral::named_stars(&current, from, end) else {
+            return refuse("SELECT * over this FROM list");
+        };
+        let end = end + named.len() - current.len();
+        (named, end)
+    } else {
+        (current, end)
+    };
     let (head, tail) = current.split_at(end);
     let joined = format!("{} {} {}", head.trim_end(), joins.join(" "), tail.trim_start()).trim_end().to_string();
     group_by_values(joined, &per_group, in_select_expression)
@@ -775,7 +796,7 @@ fn aggregates_in_select_list(sql: &str) -> Result<bool, String> {
 
 /// `text` with each parenthesised subquery (`(SELECT …)`, `(WITH …)`,
 /// `(VALUES …)`) replaced by `(NULL)`, quoted text kept as it is.
-fn without_subqueries(text: &str) -> String {
+pub(super) fn without_subqueries(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let (mut copied, mut i) = (0usize, 0usize);
@@ -803,7 +824,7 @@ fn without_subqueries(text: &str) -> String {
 
 /// `name` or `qualifier.name`, folded as [`subquery::outer_refs`] folds
 /// them; `None` for anything else (an expression, an ordinal).
-fn plain_column(text: &str) -> Option<(Option<String>, String)> {
+pub(super) fn plain_column(text: &str) -> Option<(Option<String>, String)> {
     let fold = |p: &str| -> Option<String> {
         if p.len() >= 2 && p.starts_with('"') && p.ends_with('"') {
             return Some(p[1..p.len() - 1].to_string());
@@ -918,7 +939,7 @@ fn starts_with_word_end(text: &str, word: &str) -> bool {
 
 /// The subquery `inner` (`SELECT expr [AS a] FROM …`) with its one value
 /// named [`VALUE`], and the name PostgreSQL gives its column.
-fn value_body(inner: &str) -> Result<(String, String), String> {
+pub(super) fn value_body(inner: &str) -> Result<(String, String), String> {
     let inner = inner.trim();
     let Some(from) = find_keyword(inner, "FROM", 0) else {
         return Err("a correlated scalar subquery without FROM is not supported yet".to_string());

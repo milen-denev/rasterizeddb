@@ -620,8 +620,9 @@ false and `NOT IN` true, whatever the row holds.
 `x op ANY (SELECT …)` and `x op ALL (SELECT …)` take a correlated subquery of
 one column too. A correlated subquery of `IN`, `ANY`, `ALL` or `EXISTS` may
 group, limit its rows, be a set operation or start with a `WITH` that reads
-the outer row; one that does is run for each outer row. It is refused where
-the left operand is itself an aggregate or a subquery.
+the outer row; one that does is run for each outer row. The left operand may
+be an aggregate of a query grouped by columns, or itself a subquery (not in a
+grouped query or a branch of a set operation, where it is refused).
 
 ### `LIKE` and `ILIKE`
 

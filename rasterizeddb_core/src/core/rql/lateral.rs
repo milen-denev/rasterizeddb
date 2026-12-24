@@ -78,7 +78,7 @@ pub(crate) struct Item {
     pub args: Option<(usize, usize)>,
 }
 
-const NOT_ALIASES: &[&str] = &[
+pub(super) const NOT_ALIASES: &[&str] = &[
     "ON", "JOIN", "LEFT", "RIGHT", "INNER", "OUTER", "FULL", "CROSS", "NATURAL", "USING", "WHERE", "GROUP", "HAVING",
     "ORDER", "LIMIT", "OFFSET", "UNION", "INTERSECT", "EXCEPT", "WINDOW", "FETCH", "FOR", "LATERAL", "AS",
 ];
@@ -528,7 +528,7 @@ pub(crate) fn items_before(sql: &str, upto: usize) -> Vec<(String, String)> {
 /// column that differ in case are both listed: after
 /// [`unquote_plain_qualified`] they may be two columns (`o.val`, `o.Val`),
 /// which is for [`outer_references`] to refuse, not for this to merge.
-fn qualified_references(body: &str) -> Vec<(String, String)> {
+pub(super) fn qualified_references(body: &str) -> Vec<(String, String)> {
     let bytes = body.as_bytes();
     let mut out: Vec<(String, String)> = Vec::new();
     let mut i = 0;
@@ -812,7 +812,7 @@ pub(crate) fn every_outer_reference(sql: &str, item: &Item) -> Result<Vec<(Strin
 /// `JOIN` that is given another alias (`FROM name x`, `JOIN name AS x`),
 /// which leaves `name` unbound there. Anything it cannot place counts as a
 /// binding.
-fn binds_name(body: &str, name: &str) -> bool {
+pub(super) fn binds_name(body: &str, name: &str) -> bool {
     // What may follow a relation that is no alias for it.
     const AFTER_A_RELATION: &[&str] = &[
         "WHERE", "ON", "JOIN", "LEFT", "RIGHT", "INNER", "CROSS", "FULL", "NATURAL", "GROUP", "ORDER", "LIMIT",
@@ -1801,10 +1801,21 @@ pub(crate) fn rewrite_for_describe(sql: &str, item: &Item, relation: &str) -> St
 fn star_by_item(sql: &str, item: &Item) -> Option<String> {
     let from = find_keyword(&sql[..item.start], "FROM", 0)?;
     let end = clause_end_of_from(sql);
-    if end <= item.start || find_keyword(&sql[..end], "USING", from).is_some() || find_keyword(&sql[..end], "NATURAL", from).is_some() {
+    if end <= item.start {
         return None;
     }
-    // The bare stars at the list's own level.
+    let (named, aliases) = named_stars(sql, from, end)?;
+    aliases.iter().any(|a| *a == item.alias).then_some(named)
+}
+
+/// Whether the select list of `sql`, which ends at `from`, has a bare `*`.
+pub(crate) fn has_bare_star(sql: &str, from: usize) -> bool {
+    !bare_stars(sql, from).is_empty()
+}
+
+/// Where the select list of `sql`, which ends at `from`, has a bare `*` at
+/// its own level.
+fn bare_stars(sql: &str, from: usize) -> Vec<usize> {
     let bytes = sql.as_bytes();
     let mut stars = Vec::new();
     let (mut depth, mut i) = (0i32, 0usize);
@@ -1827,9 +1838,22 @@ fn star_by_item(sql: &str, item: &Item) -> Option<String> {
         }
         i += 1;
     }
+    stars
+}
+
+/// `sql` with each bare `*` of its select list as one `alias.*` for each
+/// item of its FROM list (`from` to `end`), in order, and the items'
+/// aliases; `None` as [`star_by_item`] says.
+pub(crate) fn named_stars(sql: &str, from: usize, end: usize) -> Option<(String, Vec<String>)> {
+    if find_keyword(&sql[..end], "USING", from).is_some() || find_keyword(&sql[..end], "NATURAL", from).is_some() {
+        return None;
+    }
+    let stars = bare_stars(sql, from);
     if stars.is_empty() {
         return None;
     }
+    let bytes = sql.as_bytes();
+    let mut depth;
     // Each item's alias: after the list's `FROM`, a `,` or a `JOIN`.
     let mut aliases: Vec<String> = Vec::new();
     let mut at = from + "FROM".len();
@@ -1902,15 +1926,12 @@ fn star_by_item(sql: &str, item: &Item) -> Option<String> {
             None => break,
         }
     }
-    if !aliases.iter().any(|a| *a == item.alias) {
-        return None;
-    }
     let shown = aliases.iter().map(|a| format!("{a}.*")).collect::<Vec<_>>().join(", ");
     let mut out = sql.to_string();
     for star in stars.into_iter().rev() {
         out.replace_range(star..star + 1, &shown);
     }
-    Some(out)
+    Some((out, aliases))
 }
 
 /// The statement with each `alias.*` of its select list as the item's
@@ -2081,6 +2102,10 @@ pub(crate) async fn materialize(
                 let renamed = rename_columns(&item, &built, database, tx).await?;
                 if renamed != built {
                     temps.push(renamed.clone());
+                }
+                // A subquery used as a value is one row at most.
+                if item.alias.starts_with(crate::core::rql::correlated::ALIAS_PREFIX) && row_count(&renamed, database, tx).await? > 1 {
+                    return Err("more than one row returned by a subquery used as an expression".to_string());
                 }
                 match as_cross_join(&item) {
                     Some(cross) => {

@@ -1862,7 +1862,7 @@ async fn answer_of(sql: &str, database: &Arc<Database>, tx: TxId) -> Result<Vec<
 
 /// The relation names and aliases the outer `FROM` clause introduces, used to
 /// tell an outer column reference from an inner one inside an `EXISTS`.
-fn outer_relation_names(sql: &str) -> Vec<String> {
+pub(super) fn outer_relation_names(sql: &str) -> Vec<String> {
     // A schema-qualified relation (`public.t`, `"public"."t"`) is named by
     // its last part too, which is how its columns are qualified (`t.id`).
     let mut names = outer_relation_names_as_written(sql);
@@ -2447,7 +2447,7 @@ async fn semi_join_rows(
 /// UNION SELECT r.id FROM t r WHERE EXISTS (… WHERE u.k = r.id)` took the
 /// EXISTS for uncorrelated, ran it alone and failed with "missing
 /// FROM-clause entry for table r" (protocheck crazy).
-fn outer_relation_names_at(sql: &str, at: usize) -> Vec<String> {
+pub(super) fn outer_relation_names_at(sql: &str, at: usize) -> Vec<String> {
     outer_relation_names(set_op_branch_at(sql, at))
 }
 
@@ -2856,6 +2856,10 @@ pub(crate) fn correlated_in_as_exists(sql: &str) -> Option<String> {
         // nearest WHERE, AND, OR, NOT or open parenthesis.
         let Some(lhs_start) = left_operand_start(before_not) else { continue };
         let lhs = before_not[lhs_start..].trim();
+        // A subquery is joined first (`subquery_operands::joined_values`).
+        if crate::core::sql_scan::starts_with_keyword(lhs.trim_start_matches(['(', ' ']), "SELECT") {
+            continue;
+        }
         // Each bare column is the outer relation's, which must be the only
         // one: inside the subquery a bare name would be its own column.
         let Some(lhs) = qualify_bare_columns(lhs, || single_outer_alias(&current)) else { continue };
@@ -3006,6 +3010,9 @@ pub(crate) fn correlated_quantified(sql: &str) -> Option<String> {
             format!("{} {} ({inner})", found.operand, found.op)
         } else {
             let (item, _) = crate::core::rql::lexer_query::split_alias(items);
+            if crate::core::sql_scan::starts_with_keyword(found.operand.trim_start_matches(['(', ' ']), "SELECT") {
+                continue;
+            }
             let Some(operand) = qualify_bare_columns(&found.operand, || single_outer_alias(&current)) else { continue };
             // Inside the subquery a relation of its own of that name would be
             // meant.
@@ -3042,7 +3049,7 @@ pub(crate) fn correlated_quantified(sql: &str) -> Option<String> {
 }
 
 /// Whether `inner` reads a column of one of `outer`, anywhere in it.
-fn subquery_reads_outer(inner: &str, outer: &[String]) -> bool {
+pub(super) fn subquery_reads_outer(inner: &str, outer: &[String]) -> bool {
     use crate::core::rql::subquery;
     // With no FROM of its own every relation it names is another's.
     let without_from = crate::core::rql::join::find_keyword(inner, "FROM", 0).is_none().then(|| format!("{inner} FROM __none"));
@@ -3682,7 +3689,7 @@ fn top_level_exists(sql: &str) -> Option<crate::core::rql::subquery::ExistsClaus
 }
 
 /// Whether `pos` lies inside a parenthesised `SELECT` or `WITH` of `sql`.
-fn inside_a_subquery(sql: &str, pos: usize) -> bool {
+pub(super) fn inside_a_subquery(sql: &str, pos: usize) -> bool {
     let bytes = sql.as_bytes();
     let mut stack: Vec<bool> = Vec::new();
     let mut i = 0;

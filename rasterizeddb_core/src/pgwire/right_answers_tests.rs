@@ -565,3 +565,53 @@ async fn a_subquery_runs_for_the_rows_the_statement_keeps() {
         ok(&db, &mut s, "DROP TABLE rw_big").await;
     }
 }
+
+/// What a correlated subquery is compared with may be a bare column of one of
+/// several relations, an aggregate, or a subquery; its body may read a
+/// relation of the outer one's name; and a `*` beside one is the columns of
+/// the `FROM` list, not the subquery's value too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_correlated_subquery_is_compared_with_any_operand() {
+    let db = db().await;
+    let mut s = session(&db);
+    for stored in READ_FROM {
+        for sql in [
+            format!("CREATE TABLE ia (id int PRIMARY KEY, k int, t text){stored}"),
+            "INSERT INTO ia VALUES (1, 1, 'a'), (2, 2, 'b'), (3, NULL, 'c'), (4, 5, 'd')".to_string(),
+            format!("CREATE TABLE ib (id int PRIMARY KEY, k int, aid int, t text){stored}"),
+            "INSERT INTO ib VALUES (1, 1, 1, 'a'), (2, 3, 2, 'b'), (3, 2, 2, 'bb'), (4, NULL, 4, NULL), (5, 9, 1, 'xa')".to_string(),
+            format!("CREATE TABLE ic (cid int PRIMARY KEY, aid2 int){stored}"),
+            "INSERT INTO ic VALUES (10, 1), (11, 2), (12, 4)".to_string(),
+        ] {
+            ok(&db, &mut s, &sql).await;
+        }
+        for (sql, answer) in [
+            ("SELECT id FROM ia a JOIN ic c ON c.aid2 = a.id WHERE k IN (SELECT b.k FROM ib b WHERE b.aid = a.id) ORDER BY id", "1;2"),
+            ("SELECT id FROM ia a, ic c WHERE c.aid2 = a.id AND k NOT IN (SELECT b.k FROM ib b WHERE b.aid = a.id) ORDER BY id", ""),
+            ("SELECT id, cid IN (SELECT b.id + 9 FROM ib b WHERE b.aid = a.id) FROM ia a JOIN ic c ON c.aid2 = a.id ORDER BY id", "1|t;2|t;4|f"),
+            ("SELECT id FROM ia a JOIN ic c ON c.aid2 = a.id WHERE k + 1 > ANY (SELECT b.k FROM ib b WHERE b.aid = a.id) ORDER BY id", "1;2"),
+            ("SELECT ia.id, ia.k IN (SELECT x.k FROM (SELECT * FROM ia) x WHERE x.id = ia.id) FROM ia ORDER BY id", "1|t;2|t;3|NULL;4|t"),
+            ("SELECT ia.id, (SELECT max(x.k) FROM (SELECT * FROM ia) x WHERE x.id = ia.id) FROM ia ORDER BY id", "1|1;2|2;3|NULL;4|5"),
+            ("SELECT ia.id FROM ia WHERE EXISTS (SELECT 1 FROM ib b WHERE b.aid = ia.id AND b.k IN (SELECT k FROM ia WHERE ia.id > 1)) ORDER BY id", "2"),
+            ("SELECT ia.id FROM ia WHERE ia.k IN (SELECT b.k FROM ib b WHERE b.aid = ia.id AND b.k IN (SELECT ia.k FROM ia WHERE ia.id > 1)) ORDER BY id", "2"),
+            ("SELECT aid, max(k) IN (SELECT a.k FROM ia a WHERE a.id = b.aid) FROM ib b GROUP BY aid ORDER BY aid", "1|f;2|f;4|NULL"),
+            ("SELECT aid, count(*) = ANY (SELECT a.k FROM ia a WHERE a.id = b.aid) FROM ib b GROUP BY aid ORDER BY aid", "1|f;2|t;4|f"),
+            ("SELECT aid FROM ib b GROUP BY aid HAVING max(k) IN (SELECT a.k + 8 FROM ia a WHERE a.id = b.aid) ORDER BY aid", "1"),
+            ("SELECT aid, sum(k) AS s FROM ib b GROUP BY aid HAVING count(*) > ALL (SELECT a.k FROM ia a WHERE a.id = b.aid) ORDER BY sum(k) DESC, aid LIMIT 5", "1|10"),
+            ("SELECT id, (SELECT max(b.k) FROM ib b) IN (SELECT b.k FROM ib b WHERE b.aid = a.id) FROM ia a ORDER BY id", "1|t;2|f;3|f;4|NULL"),
+            ("SELECT id, (SELECT max(b.k) FROM ib b WHERE b.aid = a.id) IN (SELECT b.k FROM ib b WHERE b.aid = a.id) FROM ia a ORDER BY id", "1|t;2|t;3|f;4|NULL"),
+            ("SELECT id FROM ia a WHERE (SELECT max(b.k) FROM ib b WHERE b.aid = a.id) > ANY (SELECT b.k FROM ib b WHERE b.aid = a.id) ORDER BY id", "1;2"),
+            ("SELECT * FROM ia a WHERE (SELECT min(b.id) FROM ib b) NOT IN (SELECT b.id FROM ib b WHERE b.aid = a.id) ORDER BY id", "2|2|b;3|NULL|c;4|5|d"),
+            ("SELECT id FROM ia a WHERE (SELECT b.k FROM ib b WHERE b.aid = 2) IN (SELECT b.k FROM ib b WHERE b.aid = a.id)", "21000 more than one row returned by a subquery used as an expression"),
+            ("SELECT id, position('a' IN (SELECT max(b.t) FROM ib b WHERE b.aid = a.id)) FROM ia a ORDER BY id", "1|2;2|0;3|NULL;4|NULL"),
+            ("SELECT id FROM ia a WHERE position('a' IN (SELECT max(b.t) FROM ib b WHERE b.aid = a.id)) = 2 ORDER BY id", "1"),
+            ("SELECT id, position(a.t IN (SELECT b.t FROM ib b WHERE b.id = a.id)) FROM ia a ORDER BY id", "1|1;2|1;3|0;4|NULL"),
+            ("SELECT * FROM ia a WHERE (SELECT max(b.k) FROM ib b WHERE b.aid = a.id) > 1 ORDER BY id", "1|1|a;2|2|b"),
+            ("SELECT * FROM ia a JOIN ic c ON c.aid2 = a.id WHERE EXISTS (SELECT 1 FROM ib b WHERE b.aid = a.id AND b.k > a.k) ORDER BY id", "1|1|a|10|1;2|2|b|11|2"),
+            ("SELECT *, id + 1 AS n FROM ia WHERE id = 2 AND (SELECT max(b.k) FROM ib b WHERE b.aid = ia.id) > 1", "2|2|b|3"),
+        ] {
+            assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}{stored}");
+        }
+        ok(&db, &mut s, "DROP TABLE ia, ib, ic").await;
+    }
+}
