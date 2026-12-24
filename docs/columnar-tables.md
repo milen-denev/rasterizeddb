@@ -177,7 +177,9 @@ The memory such a statement needs is that of a row group or two, whatever the si
 holds the old groups and the new ones until the transaction has ended and no older snapshot needs the old
 ones: have as much free space as the table takes. A rollback or a crash leaves the table as it was. Under
 statement replication a `DEFAULT` or `USING` that gives each row another value is refused (`0A000`), because
-every node would compute its own.
+every node would compute its own. There, a transaction that has already changed the table's rows cannot run such
+a statement, an `ADD COLUMN` with a `DEFAULT` or `SET ACCESS METHOD` on it either (`0A000`): use a transaction of
+its own.
 
 Adding a primary key, a unique constraint or an index is refused with `0A000`, and so is
 `ALTER COLUMN … SET EXPRESSION`. An `ALTER TABLE` that fails changes nothing, also when it has several

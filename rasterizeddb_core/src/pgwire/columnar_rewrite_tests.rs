@@ -206,6 +206,15 @@ async fn an_alter_that_comes_to_nothing_leaves_the_table() {
         }
         ok(&db, &mut s, &format!("ALTER TABLE {t} ADD COLUMN z INT")).await;
         assert_eq!(read(&db, &mut s, &format!("SELECT count(*), count(z) FROM {t}")).await, "4|0", "{lie:?}");
+        // After rows of the block's own.
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} (id) VALUES (6)")).await;
+        ok(&db, &mut s, &format!("DELETE FROM {t} WHERE id = 1")).await;
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ADD COLUMN x INT DEFAULT 5")).await;
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN x TYPE TEXT")).await;
+        assert_eq!(read(&db, &mut s, &format!("SELECT id, x FROM {t} ORDER BY id")).await, "2|5;3|5;4|5;6|5", "{lie:?}");
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert_eq!(read(&db, &mut s, &format!("SELECT id FROM {t} ORDER BY id")).await, "1;2;3;4", "{lie:?}");
         // Added and used in one block.
         ok(&db, &mut s, "BEGIN").await;
         ok(&db, &mut s, &format!("ALTER TABLE {t} ADD COLUMN y INT DEFAULT 7")).await;
@@ -244,6 +253,42 @@ async fn a_default_that_changes_is_computed_for_each_row() {
             ok(&db, &mut s, &format!("VACUUM FULL {t}")).await;
         }
     }
+}
+
+/// `now()` and what else is one value for a statement is noted, as a constant
+/// is: the groups stay the ones there were. `random()` writes them again.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_value_for_all_rows_writes_no_group_again() {
+    use crate::core::columnar::store;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, &format!("CREATE TABLE nt {MADE} USING column_only")).await;
+    put(&db, &mut s, "nt", &GIVEN, Lie::Grouped).await;
+    let mut seen: Option<(Vec<u64>, usize)> = None;
+    for (n, (what, noted)) in [
+        ("INT NOT NULL DEFAULT 5", true),
+        ("TIMESTAMPTZ DEFAULT now()", true),
+        ("TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP", true),
+        ("DATE DEFAULT current_date", true),
+        ("FLOAT8 DEFAULT random()", false),
+        ("TIMESTAMPTZ DEFAULT clock_timestamp()", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ok(&db, &mut s, &format!("ALTER TABLE nt ADD COLUMN c{n} {what}")).await;
+        let table = crate::pgwire::columnar_marks_tests::stored(&db, "nt");
+        let manifest = store::manifest(&table.io_schema).await.unwrap();
+        let now = (manifest.live().map(|g| g.addr).collect::<Vec<u64>>(), manifest.fills.len());
+        if let Some((addrs, fills)) = &seen {
+            assert_eq!(*addrs == now.0, noted, "{what}");
+            assert_eq!(now.1 > *fills, noted, "{what}");
+        }
+        seen = Some(now);
+        assert_eq!(read(&db, &mut s, &format!("SELECT count(*), count(c{n}) FROM nt")).await, "4|4", "{what}");
+    }
+    let one = "SELECT count(DISTINCT c1), count(DISTINCT c2), count(DISTINCT c3), count(DISTINCT c4) FROM nt";
+    assert_eq!(read(&db, &mut s, one).await, "1|1|1|4");
 }
 
 /// More rows than one batch and one group take, some of them deleted.
@@ -333,6 +378,17 @@ async fn a_replicated_table_is_given_one_value_and_no_other() {
     ] {
         assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE re {what}")).await, "0A000", "{what}");
         assert_eq!(read(&db, &mut s, "SELECT * FROM re ORDER BY id").await, rows, "{what}");
+    }
+    // A peer does the ALTER in a transaction beside the one it applies, which
+    // would not see what that one has changed.
+    for change in ["INSERT INTO re (id) VALUES (5)", "UPDATE re SET v = 1 WHERE id = 1", "DELETE FROM re WHERE id = 2"] {
+        for what in ["ADD COLUMN z INT DEFAULT 5", "ALTER COLUMN v TYPE BIGINT", "SET ACCESS METHOD heap"] {
+            ok(&db, &mut s, "BEGIN").await;
+            ok(&db, &mut s, change).await;
+            assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE re {what}")).await, "0A000", "{change}: {what}");
+            ok(&db, &mut s, "ROLLBACK").await;
+            assert_eq!(read(&db, &mut s, "SELECT * FROM re ORDER BY id").await, rows, "{change}: {what}");
+        }
     }
     ok(&db, &mut s, "ALTER TABLE re ADD COLUMN z INT NOT NULL DEFAULT 5").await;
     assert_eq!(read(&db, &mut s, "SELECT * FROM re ORDER BY id").await, "1|10|a|5;2|20||5;3||c|5;4|40|d|5");

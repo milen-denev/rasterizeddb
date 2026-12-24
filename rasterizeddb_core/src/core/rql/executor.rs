@@ -24753,6 +24753,10 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
     #[cfg(feature = "columnar")]
     column_only_rewrite::leave_first(database, &mut plans);
     #[cfg(feature = "columnar")]
+    if let Err(e) = column_only_rewrite::after_own_changes(database, &plans, tx) {
+        return ddl_error(&e);
+    }
+    #[cfg(feature = "columnar")]
     if column_only_rewrite::takes_a_block(database, plans.iter().map(|(plan, _)| plan)) {
         return column_only_rewrite::in_a_block(database, sql).await;
     }

@@ -24,10 +24,16 @@ type DbTable = crate::core::row::table::Table<DbStorageProvider>;
 /// The rows reshaped at a time.
 const BATCH: usize = 4096;
 
-/// Whether `expression`, a default as a client wrote it, may give each row
-/// another value.
+/// Whether `expression`, a default as a client wrote it, may give another
+/// value on another node or for another row.
 fn draws(database: &Database, expression: &str) -> bool {
-    crate::core::rql::generated::is_volatile(expression)
+    crate::core::rql::generated::is_volatile(expression) || differs_by_row(database, expression)
+}
+
+/// Whether it may give another row of the statement another value: `now()`
+/// gives all of them one.
+fn differs_by_row(database: &Database, expression: &str) -> bool {
+    crate::core::rql::generated::differs_by_row(expression)
         || crate::core::rql::generated::moves_a_sequence(expression)
         || crate::core::rql::replicated_values::calls_volatile(expression)
         // (Asked of a call alone: where the functions are not known, any may.)
@@ -89,6 +95,41 @@ pub(super) fn takes_a_block<'a>(database: &Database, plans: impl Iterator<Item =
     let name = database.resolve_key(table);
     let name = name.as_deref().unwrap_or(table);
     if leaves { !database.block_holds_groups(name) } else { !database.block_holds_rows(name) }
+}
+
+/// Refuses, before anything is done, a statement of `plans` that needs the
+/// rows of a column-only table its own transaction has changed, where a block
+/// of the statement's own does it here ([`takes_a_block`]) or on a peer: that
+/// block does not see those rows, and would leave them in the old layout.
+pub(super) fn after_own_changes(database: &Database, plans: &[(AlterTable, bool)], tx: TxId) -> Result<(), String> {
+    if !plans.iter().any(|(plan, _)| needs_rows(plan) || plan.action.leaves_column_only())
+        || !rows_go_to_groups()
+        || IN_ITS_BLOCK.try_with(|_| ()).is_ok()
+        // (Refused where it was written.)
+        || database.replication.is_applying(tx)
+    {
+        return Ok(());
+    }
+    let by_a_peer = is_repeated(database) && !crate::replication::Replication::is_local_only();
+    if !by_a_peer && !takes_a_block(database, plans.iter().map(|(plan, _)| plan)) {
+        return Ok(());
+    }
+    let Some(owner) = owner() else { return Ok(()) };
+    for (plan, _) in plans {
+        let table = &plan.table_name;
+        if !database.schema_view(table).is_some_and(|v| v.schema().special.is_column_only()) {
+            continue;
+        }
+        let name = database.resolve_key(table);
+        let name = name.as_deref().unwrap_or(table);
+        if database.row_locks.table_locks().holds(owner.owner, name).contains(TableMode::RowExclusive) {
+            return Err(format!(
+                "0A000: this ALTER TABLE of column-only table \"{table}\" is not supported in a transaction that has changed the table \
+                 before: run it in a transaction of its own"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Puts a column-only table's change to a row table before the other actions
@@ -167,7 +208,7 @@ pub(super) async fn begin(database: &Arc<Database>, plan: &AlterTable, table: &A
                 ));
             }
             if !rows_go_to_groups() {
-                if waiting > 0 && !is_null {
+                if there > 0 && !is_null {
                     return Err(not_in_a_group(name));
                 }
                 return Ok(waiting);
@@ -226,7 +267,7 @@ pub(super) async fn one_value(
     };
     let field = crate::core::row::schema::SchemaField::new(column.to_string(), db_type.clone(), db_type.get_size(), 0, u64::MAX, false);
     let filled = crate::core::rql::table_defaults::for_existing_rows(database, &declared, &field, tx).await?;
-    if filled.is_none() && (draws(database, expression) || written.is_some_and(|w| draws(database, w))) {
+    if filled.is_none() && (differs_by_row(database, expression) || written.is_some_and(|w| differs_by_row(database, w))) {
         return Ok(None);
     }
     let literal = crate::core::rql::column_default::value_for_row(filled.as_ref().unwrap_or(&declared), db_type, database.id)?;
@@ -302,7 +343,12 @@ where
     }
     {
         let table = held_column_only(database, table_name).await?;
-        if let Some(what) = column_only_obstacle(&table.schema) {
+        // (Said here too, whatever a column-only table may have: `reshape`
+        // looks for equal keys in the rows it is given, which are some of
+        // the table's, and nothing writes the entries of the new groups.)
+        let keyed = (table.schema.primary_key.is_some() || table.schema.unique_keys.iter().any(|k| !k.is_deleted))
+            .then_some("a PRIMARY KEY or UNIQUE constraint");
+        if let Some(what) = keyed.or_else(|| column_only_obstacle(&table.schema)) {
             return Err(format!(
                 "0A000: rewriting the rows of column-only table \"{table_name}\" is not supported while it has {what}: drop it first and \
                  add it back"
