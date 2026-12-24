@@ -15662,7 +15662,7 @@ impl HeldUpserts {
         let spec = row_data.on_conflict_update.as_ref()?;
         let target = target?;
         let schema = target.schema();
-        if schema.special.is_special() || !schema.json_columns.is_empty() {
+        if schema.special.is_special() {
             return None;
         }
         // As `apply_conflict_update` reads it.
@@ -15675,6 +15675,17 @@ impl HeldUpserts {
         });
         let texts = || std::iter::once(spec.assignments.as_str()).chain(spec.where_clause.as_deref()).chain(returning.as_deref());
         if texts().any(|text| holds_query(text) || !calls_answer_alike(text)) {
+            return None;
+        }
+        // A document taken apart (`json_map`) is written and read by a table of
+        // its own, one row at a time; one stored whole is a value as any other.
+        let apart = |text: &str| {
+            let is_all = |list: &str| crate::core::sql_scan::split_top_level(list, b',').iter().any(|i| i.trim() == "*");
+            schema.json_columns.iter().filter(|c| !c.is_deleted).any(|c| {
+                crate::core::sql_scan::contains_ignore_ascii_case(text, c.column.to_ascii_lowercase().as_bytes()) || is_all(text)
+            })
+        };
+        if !schema.json_columns.is_empty() && texts().any(apart) {
             return None;
         }
         let computed = |name: &str| crate::core::rql::generated::expression_for(name, &schema.generated).is_some();
