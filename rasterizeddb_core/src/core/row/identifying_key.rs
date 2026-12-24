@@ -142,6 +142,12 @@ pub(crate) fn identifying_key(schema: &crate::core::row::schema::TableSchema) ->
     if schema.special.is_column_only() {
         return None;
     }
+    declared_key(schema)
+}
+
+/// [`identifying_key`] by what is declared, whatever the table's kind: for
+/// what only reads by it.
+pub(crate) fn declared_key(schema: &crate::core::row::schema::TableSchema) -> Option<IdentifyingKey> {
     let live = |name: &str| {
         schema
             .fields
