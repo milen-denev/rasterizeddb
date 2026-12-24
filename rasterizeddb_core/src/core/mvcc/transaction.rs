@@ -1737,7 +1737,10 @@ impl TransactionManager {
             Self::collect_family(&inner, tx).into_iter().partition(|id| !inner.rolled_back.contains(id))
         };
         self.status.record_prepared_family(&live, &rolled_back);
-        self.status.flush()?;
+        // Not `flush`: another session's commit may have staged these records
+        // since and left their sync for later, and `flush` would then return
+        // at once. A power loss would find the line without the outcomes.
+        self.status.flush_all()?;
         Ok(live.into_iter().filter(|id| *id != tx).collect())
     }
 
@@ -1801,7 +1804,7 @@ impl TransactionManager {
         }
         self.publish_savepoints(&inner);
         drop(inner);
-        self.status.flush()?;
+        self.status.flush_all()?;
         Ok(stands)
     }
 

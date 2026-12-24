@@ -285,14 +285,88 @@ async fn a_commit_whose_line_could_not_be_removed_is_finished_later() {
     assert!(ended && db.prepared().unwrap().is_empty());
 }
 
+/// Another session flushes all the time, as commits do, and the server may
+/// stop after any of those flushes: each leaves whole families.
 #[test]
 fn a_flush_never_writes_part_of_a_prepared_family() {
+    const FAMILIES: u64 = 200;
+    const IDS: u64 = 2_000;
+    let ids = |family: u64| (0..IDS).map(move |i| 8 + family + i * FAMILIES).collect::<Vec<TxId>>();
     let dir = tempfile::tempdir().unwrap();
-    let status = StatusLog::open(dir.path().join("s")).unwrap();
-    status.record_prepared_family(&[8, 13, 21], &[9]);
-    status.flush().unwrap();
-    drop(status);
-    let status = StatusLog::open(dir.path().join("s")).unwrap();
-    assert_eq!(status.prepared_at_open(), [8, 13, 21]);
-    assert_eq!(status.outcome(9), Aborted);
+    let path = dir.path().join("s");
+    let status = StatusLog::open(&path).unwrap();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            for family in 0..FAMILIES {
+                status.record_prepared_family(&ids(family), &[]);
+                std::thread::sleep(std::time::Duration::from_micros(100));
+            }
+            done.store(true, std::sync::atomic::Ordering::Release);
+        });
+        loop {
+            let last = done.load(std::sync::atomic::Ordering::Acquire);
+            status.flush().unwrap();
+            let copy = dir.path().join("copy");
+            std::fs::copy(&path, &copy).unwrap();
+            let next = StatusLog::open(&copy).unwrap();
+            let mut found = [0; FAMILIES as usize];
+            for id in next.prepared_at_open() {
+                found[((id - 8) % FAMILIES) as usize] += 1;
+            }
+            assert!(found.iter().all(|n| *n == 0 || *n == IDS), "of {IDS} ids in each family: {found:?}");
+            if last {
+                assert_eq!(found, [IDS; FAMILIES as usize]);
+                break;
+            }
+        }
+    });
+}
+
+/// `PREPARE` is answered once its outcome is on disk, also when another
+/// session's commit put the record in the log and left the sync for later.
+#[test]
+fn a_prepare_beside_deferred_flushes_is_durable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (wal, _) = crate::core::wal::open_and_recover(&dir.path().to_string_lossy()).unwrap();
+    let status = StatusLog::open(dir.path().join("db_transactions.status")).unwrap();
+    status.attach_wal(wal.clone()).unwrap();
+    let transactions = TransactionManager::new(status);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Acquire) {
+                transactions.flush_deferred().unwrap();
+            }
+        });
+        let mut late = 0;
+        for _ in 0..500 {
+            let tx = transactions.begin();
+            transactions.mark_wrote(tx);
+            transactions.prepare(tx).unwrap();
+            // Nothing was recorded since: the log's last record is its own.
+            late += u32::from(wal.durable_through() < wal.issued_through());
+        }
+        done.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(late, 0, "answered before the outcome was on disk");
+    });
+}
+
+/// In a Raft group, when an entry of the transaction may still be applied.
+#[cfg(feature = "sharding_raft")]
+#[test]
+fn an_outcome_waits_until_no_earlier_entry_can_be_applied() {
+    let one_leader = |settled, commit, lost, earlier_run| what_to_wait_for(false, settled, commit, lost, earlier_run);
+    for (commit, lost, earlier_run) in [(true, true, false), (false, true, false), (true, false, true), (false, false, true)] {
+        assert_eq!(one_leader(true, commit, lost, earlier_run), Wait::Nothing, "decided: applied, or never will be");
+    }
+    assert_eq!(one_leader(false, true, true, false), Wait::Lost);
+    assert_eq!(one_leader(false, false, true, false), Wait::Lost, "the group could still commit what was rolled back");
+    assert_eq!(one_leader(false, true, false, false), Wait::Log);
+    assert_eq!(one_leader(false, false, false, true), Wait::Log, "proposed before the restart, perhaps");
+    assert_eq!(one_leader(false, false, false, false), Wait::Nothing, "never proposed");
+    let certified = |commit, lost| what_to_wait_for(true, false, commit, lost, false);
+    assert_eq!(certified(true, true), Wait::Nothing, "the second entry finds out");
+    assert_eq!(certified(false, true), Wait::Lost);
+    assert_eq!(certified(false, false), Wait::Nothing);
 }
