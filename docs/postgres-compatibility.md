@@ -2190,8 +2190,12 @@ SELECT and FOR UPDATE both show, the view's owner's for what a view reads.
 The clause may stand after a query in parentheses, with an `ORDER BY`, `LIMIT`
 or `OFFSET` there, and after a `WITH`: `(SELECT … LIMIT 5) ORDER BY id FOR
 UPDATE` sorts first and then takes five, as in PostgreSQL. Of two locks of one
-table (`FOR SHARE FOR UPDATE`) the stronger is taken. A join with a `LIMIT`
-locks every row the join gives, not only those within the limit.
+table (`FOR SHARE FOR UPDATE`) the stronger is taken, and each of several
+clauses is of the tables it names (`FOR UPDATE OF a FOR SHARE OF b`). A join
+with a `LIMIT` locks the rows it gives and no others, as in PostgreSQL. A clause
+over `DISTINCT`, groups, aggregates, window functions, a set of rows in the
+select list or the side of an outer join that may have no row is refused
+(0A000), as in PostgreSQL.
 A view whose own query has the clause over a join or a derived table locks all
 the rows of its query, also when the statement that reads it has a `LIMIT`. The
 view's owner needs UPDATE on those tables. Refused (0A000) here alone: reading

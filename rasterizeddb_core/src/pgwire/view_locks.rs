@@ -33,15 +33,21 @@
 //! join, is run here as well, and a join of tables with keys of several
 //! columns or with `SKIP LOCKED`.
 //!
-//! Also here: a name after `OF` that the `FROM` does not have ([`named`]).
+//! Under a `LIMIT` a join of tables with keys is read here too: locked ahead
+//! of it, every row it reads was held and not those it gives. Several clauses
+//! that ask different things of the same relations are told apart by the name
+//! each relation has ([`split`]).
+//!
+//! Also here: a name after `OF` that the `FROM` does not have, and what
+//! PostgreSQL refuses a clause over ([`named`]).
 
 use super::trigger_exec::{Failure, cast_of, failure, field, literal, query_resolved, query_resolved_in, visible_fields};
 use super::*;
 use crate::core::row::schema::SchemaField;
 use crate::core::rql::lock_set::{self, Tok, is_kw};
-use crate::core::rql::row_lock::{LockWait, RowLock, split_locking_clause};
+use crate::core::rql::row_lock::{LockStrength, LockWait, RowLock, SET_OPERATIONS, split_locking_clause};
 use crate::core::rql::views::{self, ViewKind, quote_ident};
-use crate::core::sql_scan::fold_core_statement;
+use crate::core::sql_scan::{LockingClause, fold_core_statement};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -89,6 +95,13 @@ pub(super) fn may_lock(stmt: &str) -> bool {
 /// The items of the `FROM` list `toks[range]`; `None` for one that is not
 /// read here (a join in parentheses).
 pub(super) fn items(toks: &[Tok<'_>], spans: &[Range<usize>], range: Range<usize>) -> Option<Vec<Item>> {
+    items_of(toks, spans, range, false)
+}
+
+/// [`items`], with those of a join in parentheses that has no name of its own
+/// if `nested`.
+fn items_of(toks: &[Tok<'_>], spans: &[Range<usize>], range: Range<usize>, nested: bool) -> Option<Vec<Item>> {
+    crate::core::stack_limit::must();
     let is = |i: usize, kw: &str| i < range.end && is_kw(&toks[i], kw);
     let mut out: Vec<Item> = Vec::new();
     // Where the joins of this item of the list began, and whether what comes
@@ -101,6 +114,23 @@ pub(super) fn items(toks: &[Tok<'_>], spans: &[Range<usize>], range: Range<usize
             i += 1;
         }
         let next;
+        // A join in parentheses: its own items, on the side it stands.
+        let opens_a_query = ["SELECT", "WITH", "VALUES", "TABLE"].iter().any(|kw| is(i + 1, kw));
+        if nested && toks.get(i).filter(|_| i < range.end)? == &Tok::Punct('(') && !opens_a_query && !holds_a_query(toks, i) {
+            let past = lock_set::past_parens(toks, i);
+            if past > range.end || past < i + 2 || lock_set::skip_alias(toks, past).min(range.end) > past {
+                return None;
+            }
+            let mut inner = items_of(toks, spans, i + 1..past - 1, true)?;
+            inner.iter_mut().for_each(|item| item.nullable |= nullable);
+            out.append(&mut inner);
+            match on_from(toks, past, &range, &mut out, &mut joined, &mut nullable) {
+                Next::End => return Some(out),
+                Next::Item(at) => i = at,
+                Next::Unread => return None,
+            }
+            continue;
+        }
         let (source, name, span) = if toks.get(i).filter(|_| i < range.end)? == &Tok::Punct('(') {
             let past = lock_set::past_parens(toks, i);
             if past > range.end {
@@ -128,27 +158,56 @@ pub(super) fn items(toks: &[Tok<'_>], spans: &[Range<usize>], range: Range<usize
         let after = lock_set::skip_alias(toks, next).min(range.end);
         let label = lock_set::label_of(&toks[..range.end], next, &name);
         out.push(Item { source, label, span, aliased: after > next, nullable });
-        // On to the next comma or join.
-        let at = lock_set::find_at_depth(toks, after..range.end, |i| is(i, "JOIN"));
-        let comma = comma_after(toks, after..range.end);
-        match (at, comma) {
-            (None, None) => return Some(out),
-            (Some(join), comma) if comma.is_none_or(|c| join < c) => {
-                let kind = if join > after && is(join - 1, "OUTER") { join - 1 } else { join };
-                let side = |kw: &str| kind > after && is(kind - 1, kw);
-                if side("RIGHT") || side("FULL") {
-                    out[joined..].iter_mut().for_each(|item| item.nullable = true);
-                }
-                nullable = side("LEFT") || side("FULL");
-                i = join + 1;
-            }
-            (_, Some(comma)) => {
-                joined = out.len();
-                nullable = false;
-                i = comma + 1;
-            }
-            (Some(_), None) => return None,
+        match on_from(toks, after, &range, &mut out, &mut joined, &mut nullable) {
+            Next::End => return Some(out),
+            Next::Item(at) => i = at,
+            Next::Unread => return None,
         }
+    }
+}
+
+/// Whether the parentheses at `toks[open]` hold a query in more of them:
+/// `((SELECT 1))`.
+fn holds_a_query(toks: &[Tok<'_>], open: usize) -> bool {
+    let first = toks[open..].iter().find(|t| **t != Tok::Punct('('));
+    first.is_some_and(|t| ["SELECT", "WITH", "VALUES", "TABLE"].iter().any(|kw| is_kw(t, kw))) && {
+        // (`((SELECT 1) a JOIN b ON …)` is a join.)
+        let inner = open + 1;
+        toks.get(inner) == Some(&Tok::Punct('(')) && lock_set::past_parens(toks, inner) + 1 == lock_set::past_parens(toks, open)
+    }
+}
+
+/// What follows an item of a `FROM` list.
+enum Next {
+    End,
+    Item(usize),
+    Unread,
+}
+
+/// On from the item that ends before `after` to the next one, past a comma or
+/// a join: `joined` is where the joins of this item of the list began in
+/// `out`, and `nullable` whether what comes next may have no row.
+fn on_from(toks: &[Tok<'_>], after: usize, range: &Range<usize>, out: &mut [Item], joined: &mut usize, nullable: &mut bool) -> Next {
+    let is = |i: usize, kw: &str| i < range.end && is_kw(&toks[i], kw);
+    let at = lock_set::find_at_depth(toks, after..range.end, |i| is(i, "JOIN"));
+    let comma = comma_after(toks, after..range.end);
+    match (at, comma) {
+        (None, None) => Next::End,
+        (Some(join), comma) if comma.is_none_or(|c| join < c) => {
+            let kind = if join > after && is(join - 1, "OUTER") { join - 1 } else { join };
+            let side = |kw: &str| kind > after && is(kind - 1, kw);
+            if side("RIGHT") || side("FULL") {
+                out[*joined..].iter_mut().for_each(|item| item.nullable = true);
+            }
+            *nullable = side("LEFT") || side("FULL");
+            Next::Item(join + 1)
+        }
+        (_, Some(comma)) => {
+            *joined = out.len();
+            *nullable = false;
+            Next::Item(comma + 1)
+        }
+        (Some(_), None) => Next::Unread,
     }
 }
 
@@ -353,9 +412,11 @@ fn parts(text: &str) -> Result<Option<Parts>, &'static str> {
     let rest = order.or(cut).unwrap_or(end);
     let condition = if is(tail, "WHERE") && tail < end { tail + 1..rest } else { rest..rest };
     let from = if from.is_some() { after..tail } else { tail..tail };
-    let list_items = if from.is_empty() { Some(Vec::new()) } else { items(&toks, &spans, from.clone()) };
+    let list_items = if from.is_empty() { Some(Vec::new()) } else { items_of(&toks, &spans, from.clone(), true) };
     let Some(items) = list_items else { return Ok(None) };
-    let merges_columns = lock_set::find_at_depth(&toks, from.clone(), |i| is(i, "USING") || is(i, "NATURAL")).is_some();
+    let merges = |i: usize| is(i, "USING") || is(i, "NATURAL");
+    let within = |i: usize| items.iter().any(|item| item.span.contains(&spans[i].start));
+    let merges_columns = lock_set::find_at_depth(&toks, from.clone(), merges).is_some() || from.clone().any(|i| merges(i) && !within(i));
     Ok(Some(Parts {
         head: 0..spans[main].end,
         list: bytes(list..list_end),
@@ -410,20 +471,124 @@ fn names_of(toks: &[Tok<'_>], mut i: usize) -> Option<(Vec<String>, bool)> {
     Some((names, qualified))
 }
 
+/// What the rows of the query `toks[query]` are, where they are no table's:
+/// PostgreSQL's words for what a locking clause is not allowed with.
+fn rows_of_no_table(stmt: &str, toks: &[Tok<'_>], spans: &[Range<usize>], query: Range<usize>) -> Option<&'static str> {
+    let is = |i: usize, kw: &str| i < query.end && is_kw(&toks[i], kw);
+    let find = |from: usize, words: &[&str]| lock_set::find_at_depth(toks, from..query.end, |i| words.iter().any(|w| is(i, w)));
+    let select = find(query.start, &["SELECT"])?;
+    if find(select, &["UNION", "INTERSECT", "EXCEPT"]).is_some() {
+        return Some(SET_OPERATIONS);
+    }
+    if is(select + 1, "DISTINCT") {
+        return Some("DISTINCT clause");
+    }
+    let from = from_at(toks, select + 1..query.end);
+    let tail = find(from.unwrap_or(select) + 1, TAIL).unwrap_or(query.end);
+    if find(tail, &["GROUP"]).is_some() {
+        return Some("GROUP BY clause");
+    }
+    if find(tail, &["HAVING"]).is_some() {
+        return Some("HAVING clause");
+    }
+    let list = select + 1..from.unwrap_or(tail);
+    let written = match (spans.get(list.start), list.end.checked_sub(1).and_then(|last| spans.get(last))) {
+        (Some(first), Some(last)) if !list.is_empty() => &stmt[first.start..last.end],
+        _ => "",
+    };
+    if lock_set::find_at_depth(toks, list, |i| is(i, "OVER")).is_some() {
+        return Some("window functions");
+    }
+    // (A subquery's in the list is that query's own.)
+    if crate::core::sql_scan::contains_aggregate_call(written)
+        && crate::core::sql_scan::contains_aggregate_call(&without_queries(written))
+    {
+        return Some("aggregate functions");
+    }
+    let gives_rows = |item: &str| {
+        ["unnest", "generate_series", "generate_subscripts", "regexp_split_to_table", "string_to_table", "json_array_elements",
+         "jsonb_array_elements", "json_object_keys", "jsonb_object_keys"]
+            .iter()
+            .any(|f| item.get(..f.len()).is_some_and(|w| w.eq_ignore_ascii_case(f)) && item[f.len()..].trim_start().starts_with('('))
+    };
+    let mut calls = crate::core::sql_scan::split_top_level(written, b',').into_iter().map(str::trim);
+    calls.any(gives_rows).then_some("set-returning functions in the target list")
+}
+
+/// `list` with the queries in parentheses taken out of it.
+fn without_queries(list: &str) -> String {
+    let mut out = String::with_capacity(list.len());
+    let bytes = list.as_bytes();
+    let (mut copied, mut i) = (0, 0);
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        let inner = list[i..].strip_prefix('(').map(|rest| rest.trim_start());
+        if inner.is_some_and(|inner| ["SELECT", "WITH", "VALUES"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(inner, w)))
+            && let Some(close) = crate::core::sql_scan::matching_close(list, i)
+        {
+            out.push_str(&list[copied..i]);
+            out.push_str("(1)");
+            i = close + 1;
+            copied = i;
+            continue;
+        }
+        i += 1;
+        while !list.is_char_boundary(i) {
+            i += 1;
+        }
+    }
+    out.push_str(&list[copied..]);
+    out
+}
+
+/// Whether PostgreSQL may read the outer join that leaves `label` without a
+/// row as an inner one, whose rows it locks: a condition of the query names it
+/// and is not one a NULL passes. Told from the words, and in doubt it may: a
+/// row that is not there is not locked.
+fn may_be_joined(toks: &[Tok<'_>], conditions: Range<usize>, label: &str) -> bool {
+    let word = |i: usize| match toks.get(i) {
+        Some(Tok::Word { text, quoted }) => Some(lock_set::column_key(text, *quoted)),
+        _ => None,
+    };
+    let is = |i: usize, kw: &str| toks.get(i).is_some_and(|t| is_kw(t, kw));
+    conditions.clone().any(|i| {
+        let Some(name) = word(i) else { return false };
+        if lock_set::reserved(&toks[i]) || toks.get(i + 1) == Some(&Tok::Punct('(')) {
+            return false;
+        }
+        let qualified = toks.get(i + 1) == Some(&Tok::Punct('.'));
+        // The column of another item, or the end of a name read already.
+        if qualified && name != label || i > conditions.start && toks[i - 1] == Tok::Punct('.') {
+            return false;
+        }
+        let after = if qualified { i + 3 } else { i + 1 };
+        !(is(after, "IS") && is(after + 1, "NULL"))
+    })
+}
+
 /// PostgreSQL's refusal of a locking clause, anywhere in `stmt`, whose `OF`
-/// names what its query's `FROM` does not have, or what has no rows to lock.
-/// The names were not looked at: every row was locked, or none.
+/// names what its query's `FROM` does not have, or that is over what has no
+/// rows to lock. The names were not looked at: every row was locked, or none.
 pub(super) fn named(stmt: &str) -> Option<Failure> {
-    if !may_lock(stmt) || !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"of") {
+    if !may_lock(stmt) || !crate::core::sql_scan::names_a_locking_clause(stmt) {
         return None;
     }
+    // (MySQL and SQL Server lock what a DISTINCT or an aggregate reads.)
+    let strict = !crate::core::statement_clock::front_end();
     let folded = fold_core_statement(stmt);
     let stmt: &str = &folded;
     let head = crate::core::sql_scan::after_leading_comments(stmt).trim_start();
-    if !["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "("].iter().any(|w| match *w {
-        "(" => head.starts_with('('),
-        w => crate::core::sql_scan::starts_with_keyword(head, w),
-    }) {
+    // A view's query is read and not run: what only running it refuses stands.
+    let defines = crate::core::sql_scan::starts_with_keyword(head, "CREATE") && views::parse_view_statement(stmt).is_some();
+    if !defines
+        && !["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "VALUES", "("].iter().any(|w| match *w {
+            "(" => head.starts_with('('),
+            w => crate::core::sql_scan::starts_with_keyword(head, w),
+        })
+    {
         return None;
     }
     let (toks, spans) = lock_set::tokens_spanned(stmt);
@@ -431,27 +596,70 @@ pub(super) fn named(stmt: &str) -> Option<Failure> {
     let mut ctes = None;
     for at in 0..toks.len() {
         let Some((clause, past)) = clause_at(&toks, at) else { continue };
-        let Some((names, qualified)) = names_of(&toks, past) else { continue };
+        if at > 0 && matches!(toks[at - 1], Tok::Punct('(' | ',' | '.')) {
+            continue;
+        }
+        let mut query = lock_set::query_around(&toks, at);
+        // (`CREATE VIEW v AS SELECT …`.)
+        if defines && query.start == 0 {
+            let Some(select) = lock_set::find_at_depth(&toks, 0..at, |i| is(i, "SELECT") || is(i, "WITH") || is(i, "VALUES")) else { continue };
+            query.start = select;
+        }
+        if is(query.start, "VALUES") {
+            return Some(("0A000".into(), format!("{clause} cannot be applied to VALUES")));
+        }
+        // An `INSERT … SELECT … FOR UPDATE` has its query's own; a clause
+        // after one in parentheses is read there by now (`locks_inside`).
+        if !(is(query.start, "SELECT") || is(query.start, "WITH") || is(query.start, "INSERT")) {
+            continue;
+        }
+        if strict && let Some(what) = rows_of_no_table(stmt, &toks, &spans, query.clone()) {
+            return Some(("0A000".into(), format!("{clause} is not allowed with {what}")));
+        }
+        let of = names_of(&toks, past);
+        if strict && !defines && let Some(from) = from_at(&toks, query.start..at) {
+            let end = lock_set::find_at_depth(&toks, from + 1..at, |i| TAIL.iter().any(|w| is(i, w))).unwrap_or(at);
+            let wanted = of.as_ref().map(|(names, _)| names);
+            let found = items_of(&toks, &spans, from + 1..end, true).unwrap_or_default();
+            let locked = |item: &&Item| {
+                item.nullable && item.source != Source::Function && wanted.is_none_or(|names| names.contains(&item.label)) && {
+                    let ctes = ctes.get_or_insert_with(|| lock_set::cte_items(&toks));
+                    !matches!(&item.source, Source::Relation(name) if lock_set::cte_at(ctes, name, from).is_some())
+                }
+            };
+            if let Some(item) = found.iter().find(locked) {
+                let rest = lock_set::find_at_depth(&toks, end..at, |i| ["ORDER", "LIMIT", "OFFSET", "FETCH"].iter().any(|w| is(i, w))).unwrap_or(at);
+                // (The `ON` of a join after it may leave it no empty row too.)
+                let past = spans.partition_point(|s| s.start < item.span.end);
+                // (That of its own join, where it stands on the left, may not.)
+                let next = |from: usize| lock_set::find_at_depth(&toks, from..end, |i| is(i, "JOIN")).unwrap_or(end);
+                let empties = |join: usize| {
+                    let kind = if is(join - 1, "OUTER") { join - 2 } else { join - 1 };
+                    join < end && (is(kind, "RIGHT") || is(kind, "FULL"))
+                };
+                let mut own = next(past);
+                while empties(own) {
+                    own = next(own + 1);
+                }
+                if !may_be_joined(&toks, end..rest, &item.label) && !may_be_joined(&toks, own..end, &item.label) {
+                    return Some(("0A000".into(), format!("{clause} cannot be applied to the nullable side of an outer join")));
+                }
+            }
+        }
+        let Some((names, qualified)) = of else { continue };
         if qualified {
             return Some(("42601".into(), format!("{clause} must specify unqualified relation names")));
         }
-        let query = lock_set::query_around(&toks, at);
-        // The last FROM outside parentheses is its own; a set operation is
-        // refused for the lock itself.
-        let own = |words: &[&str]| lock_set::find_at_depth(&toks, query.start..at, |i| words.iter().any(|w| is(i, w)));
-        if own(&["UNION", "INTERSECT", "EXCEPT"]).is_some() {
-            continue;
-        }
-        let Some(from) = lock_set::find_at_depth(&toks, query.start..at, |i| is(i, "FROM") && i > 0 && !is(i - 1, "DISTINCT")) else {
-            continue;
-        };
+        let Some(from) = from_at(&toks, query.start..at) else { continue };
         let end = lock_set::find_at_depth(&toks, from + 1..at, |i| TAIL.iter().any(|w| is(i, w))).unwrap_or(at);
-        let Some(items) = items(&toks, &spans, from + 1..end) else { continue };
+        let Some(items) = items_of(&toks, &spans, from + 1..end, true) else { continue };
         for name in names {
             let Some(item) = items.iter().find(|item| item.label == name) else {
                 return Some(("42P01".into(), format!("relation \"{name}\" in {clause} clause not found in FROM clause")));
             };
             let what = match &item.source {
+                // (`(VALUES …) v` is a derived table.)
+                Source::Function if stmt[item.span.clone()].starts_with('(') => continue,
                 Source::Function => "a function",
                 Source::Relation(relation) => {
                     let ctes = ctes.get_or_insert_with(|| lock_set::cte_items(&toks));
@@ -466,6 +674,50 @@ pub(super) fn named(stmt: &str) -> Option<Failure> {
         }
     }
     None
+}
+
+/// The `FROM` of the query whose tokens are `query`.
+fn from_at(toks: &[Tok<'_>], query: Range<usize>) -> Option<usize> {
+    lock_set::find_at_depth(toks, query, |i| is_kw(&toks[i], "FROM") && i > 0 && !is_kw(&toks[i - 1], "DISTINCT"))
+}
+
+/// `stmt` without the locking clause that ends it where that has no rows to
+/// lock and PostgreSQL takes it all the same: `SELECT 1 FOR UPDATE`, `SELECT *
+/// FROM (VALUES (1)) v FOR UPDATE`. [`named`] was asked.
+pub(super) fn without_rows(stmt: &str) -> Option<String> {
+    if !may_lock(stmt) {
+        return None;
+    }
+    let (plain, clauses) = split(stmt).ok()?;
+    if clauses.is_empty() {
+        return None;
+    }
+    let (toks, spans) = lock_set::tokens_spanned(&plain);
+    let is = |i: usize, kw: &str| toks.get(i).is_some_and(|t| is_kw(t, kw));
+    if !is(0, "SELECT") {
+        return None;
+    }
+    let Some(from) = from_at(&toks, 0..toks.len()) else { return Some(plain) };
+    let end = lock_set::find_at_depth(&toks, from + 1..toks.len(), |i| TAIL.iter().any(|w| is(i, w))).unwrap_or(toks.len());
+    let items = items_of(&toks, &spans, from + 1..end, true)?;
+    (!items.is_empty() && items.iter().all(|item| item.source == Source::Function)).then_some(plain)
+}
+
+/// `stmt` without the locking clauses that end it, and those: more than one
+/// where they ask different things of its relations.
+fn split(stmt: &str) -> Result<(String, Vec<LockingClause>), String> {
+    let trimmed = stmt.trim_end().trim_end_matches(';').trim_end();
+    let Some(at) = crate::core::rql::join::find_keyword(trimmed, "FOR", 0) else { return Ok((stmt.to_string(), Vec::new())) };
+    let (clauses, past) = LockingClause::read_all(&trimmed[at..]);
+    if clauses.len() < 2 {
+        let (plain, lock) = split_locking_clause(stmt)?;
+        return Ok((plain, if lock.is_some() { clauses } else { Vec::new() }));
+    }
+    let behind = trimmed[at + past..].trim();
+    if !behind.is_empty() && !["LIMIT", "OFFSET", "FETCH"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(behind, w)) {
+        return Err(format!("'{}' is not a supported locking clause", trimmed[at..].trim()));
+    }
+    Ok((format!("{} {behind}", trimmed[..at].trim_end()).trim_end().to_string(), clauses))
 }
 
 /// Whether a locking clause anywhere in `stmt` locks rows of a column-only
@@ -495,8 +747,8 @@ pub(super) fn by_column(database: &Database, stmt: &str) -> Result<bool, Failure
             continue;
         };
         let end = lock_set::find_at_depth(&toks, from + 1..at, |i| TAIL.iter().any(|w| is(i, w))).unwrap_or(at);
-        let items = items(&toks, &spans, from + 1..end);
-        // (What is not read here is a join in parentheses.)
+        let items = items_of(&toks, &spans, from + 1..end, true);
+        // (What is not read here is a join in parentheses with a name.)
         let Some(items) = items else {
             return Err(("0A000".into(), format!("{clause} of this join is not supported beside column-only tables")));
         };
@@ -531,15 +783,6 @@ fn locks_columns(database: &Database, stmt: &str) -> bool {
 
 fn is_column_only(database: &Database, name: &str) -> bool {
     database.schema_view(name).is_some_and(|v| v.schema().special.is_column_only())
-}
-
-/// The names after `OF` in the locking clause that ends `stmt`.
-fn wanted_of(stmt: &str) -> Option<Vec<String>> {
-    let (toks, _) = lock_set::tokens_spanned(stmt);
-    lock_set::find_at_depth(&toks, 0..toks.len(), |i| clause_at(&toks, i).is_some())
-        .and_then(|at| clause_at(&toks, at))
-        .and_then(|(_, past)| names_of(&toks, past))
-        .map(|(names, _)| names)
 }
 
 /// Whether the engine can name each row of the table `name` to lock it by. A
@@ -577,17 +820,21 @@ pub(super) fn of_unkeyed(database: &Database, stmt: &str) -> bool {
 /// Whether `stmt` ends in a locking clause over a `FROM` with a view, a
 /// derived table, several partitions of a table, a table without a key, or a
 /// join whose tables cannot each be locked by one column, a column-only one
-/// among them, or that has a `WITH` item beside a table: [`run`] runs it.
+/// among them, or that has a `WITH` item beside a table, or over a join with a
+/// `LIMIT`, or one in parentheses: [`run`] runs it.
 pub(super) async fn concerns(database: &Arc<Database>, stmt: &str, tx: Option<TxId>) -> bool {
     if !may_lock(stmt) {
         return false;
     }
     let folded = fold_core_statement(stmt);
-    let Ok((plain, Some(lock))) = split_locking_clause(&folded) else { return false };
+    let Ok((plain, clauses)) = split(&folded) else { return false };
+    if clauses.is_empty() {
+        return false;
+    }
     let columns = locks_columns(database, &folded);
     let views = views::may_name_a_view(database, &plain).await && views::names_a_known_view(database, &plain);
     let parents = crate::core::rql::declared_partitions::may_name_a_parent(database, &plain).await;
-    if !views && !parents && of_one_keyed(database, &plain) {
+    if !views && !parents && clauses.len() == 1 && of_one_keyed(database, &plain) {
         return false;
     }
     let (toks, spans) = lock_set::tokens_spanned(&plain);
@@ -598,7 +845,9 @@ pub(super) async fn concerns(database: &Arc<Database>, stmt: &str, tx: Option<Tx
         return false;
     };
     let end = lock_set::find_at_depth(&toks, from + 1..toks.len(), |i| TAIL.iter().any(|w| is(i, w))).unwrap_or(toks.len());
-    let Some(items) = items(&toks, &spans, from + 1..end) else { return false };
+    let Some(items) = items_of(&toks, &spans, from + 1..end, true) else { return false };
+    let limited = cut_at(&toks, end).is_some();
+    let nested = self::items(&toks, &spans, from + 1..end).is_none();
     let ctes = lock_set::cte_items(&toks);
     let locked: Vec<String> = lock_set::locked_relations(&folded).into_iter().map(|(_, label)| label).collect();
     let known = items.iter().any(|item| match &item.source {
@@ -623,7 +872,7 @@ pub(super) async fn concerns(database: &Arc<Database>, stmt: &str, tx: Option<Tx
         return true;
     }
     {
-        let wanted = wanted_of(&folded);
+        let wanted = LockingClause::names(&clauses);
         let locked = items.iter().filter(|item| wanted.as_ref().is_none_or(|w| w.contains(&item.label))).filter_map(|item| match &item.source {
             Source::Relation(name) if lock_set::cte_at(&ctes, name, from).is_none() && database.has_table(name) => Some(name.as_str()),
             _ => None,
@@ -634,7 +883,9 @@ pub(super) async fn concerns(database: &Arc<Database>, stmt: &str, tx: Option<Tx
             view.schema().special.is_column_only() || key.is_some_and(|key| key.columns.len() == 1)
         };
         let joined = items.len() > 1;
-        let skips = joined && lock.behaviour == LockWait::Skip;
+        // One table under several clauses, which no other path reads.
+        let several = !joined && clauses.len() > 1;
+        let skips = several || joined && (LockingClause::skips(&clauses) || limited || nested);
         // What stands beside a table and has no rows to lock is passed over
         // here: a WITH item, and under a clause without names a function.
         let beside = joined && (is(0, "WITH") || wanted.is_none() && items.iter().any(|item| item.source == Source::Function));
@@ -668,6 +919,19 @@ pub(super) async fn concerns(database: &Arc<Database>, stmt: &str, tx: Option<Tx
         let _ = joined;
     }
     false
+}
+
+/// Where the `LIMIT`, `OFFSET` or `FETCH` of the query is whose `FROM` ends at
+/// `toks[end]`.
+fn cut_at(toks: &[Tok<'_>], end: usize) -> Option<usize> {
+    lock_set::find_at_depth(toks, end..toks.len(), |i| ["LIMIT", "OFFSET", "FETCH"].iter().any(|w| is_kw(&toks[i], w)))
+}
+
+/// Whether `stmt`, for which [`concerns`] holds, is a query with a `LIMIT`:
+/// locked ahead of it, more rows would be than it gives.
+pub(super) fn limited(stmt: &str) -> bool {
+    let folded = fold_core_statement(stmt);
+    split(&folded).is_ok_and(|(plain, _)| cut_at(&lock_set::tokens_spanned(&plain).0, 0).is_some())
 }
 
 /// The queries in `stmt` that [`concerns`] and read nothing of the statement
@@ -929,12 +1193,13 @@ fn with_rows_inside<'a>(
 
 /// `stmt` without its clause, to be described by.
 pub(super) fn unlocked(stmt: &str) -> Option<String> {
-    split_locking_clause(stmt).ok().filter(|(_, lock)| lock.is_some()).map(|(plain, _)| plain)
+    split(stmt).ok().filter(|(_, clauses)| !clauses.is_empty()).map(|(plain, _)| plain)
 }
 
 /// A table whose rows are locked.
 struct Base {
     table: String,
+    lock: RowLock,
     /// The partitions its rows are in, for a partitioned one.
     partitions: Vec<String>,
     /// Its key's columns, and where they are among [`Locks::keys`].
@@ -974,11 +1239,15 @@ struct Key {
 struct Locks<'a> {
     database: &'a Arc<Database>,
     tx: Option<TxId>,
+    /// What is asked of the item [`export_one`] is at, and of all it reads.
     lock: RowLock,
+    /// Whether a clause passes over the rows others hold.
+    skips: bool,
     bases: Vec<Base>,
     keys: Vec<Key>,
-    /// The tables without a key, each locked whole.
-    whole: std::collections::BTreeSet<String>,
+    /// The tables without a key, each locked whole: how, and whether it is
+    /// waited for.
+    whole: std::collections::BTreeMap<String, (LockStrength, bool)>,
     /// Where a policy holds the session's role or a view's owner.
     held: Option<UnderPolicies<'a>>,
 }
@@ -1108,16 +1377,16 @@ impl Exported {
     }
 }
 
-/// [`export`] of one `SELECT`. `wanted` are the names after `OF`.
+/// [`export`] of one `SELECT`. `clauses` are those of the statement, for its
+/// own `SELECT`: what they ask of each item.
 async fn export_one(
     locks: &mut Locks<'_>,
     text: &str,
-    wanted: Option<&[String]>,
+    clauses: Option<&[LockingClause]>,
     outer_ctes: &[String],
     depth: usize,
     in_view: bool,
 ) -> Result<Exported, Failure> {
-    let clause = locks.lock.clause;
     let parts = match parts(text) {
         Ok(Some(parts)) => parts,
         Ok(None) => return Err(not_here("this query")),
@@ -1132,13 +1401,16 @@ async fn export_one(
     let mut from = String::new();
     let mut copied = parts.from.start;
     for item in &parts.items {
-        if wanted.is_some_and(|w| !w.contains(&item.label)) {
-            continue;
+        if let Some(clauses) = clauses {
+            let Some(lock) = LockingClause::lock_of(clauses, &item.label) else { continue };
+            locks.lock = lock;
         }
         if item.source == Source::Function || matches!(&item.source, Source::Relation(name) if ctes.contains(&name.to_ascii_lowercase())) {
             continue;
         }
-        if item.nullable {
+        // (Of the statement's own [`named`] was asked.)
+        if item.nullable && clauses.is_none() {
+            let clause = locks.lock.clause;
             return Err(("0A000".into(), format!("{clause} cannot be applied to the nullable side of an outer join")));
         }
         let first = locks.keys.len();
@@ -1347,7 +1619,17 @@ async fn base(locks: &mut Locks<'_>, name: &str) -> Result<Vec<Option<String>>, 
             let message = format!("{clause} under REPEATABLE READ or SERIALIZABLE needs a unique column on '{name}' to identify the rows it locks");
             return Err(("0A000".into(), message));
         }
-        locks.whole.insert(name.to_string());
+        let asked = (locks.lock.strength, locks.lock.behaviour == LockWait::NoWait);
+        locks
+            .whole
+            .entry(name.to_string())
+            .and_modify(|(strength, nowait)| {
+                if asked.0 == LockStrength::Update {
+                    *strength = asked.0;
+                }
+                *nowait |= asked.1;
+            })
+            .or_insert(asked);
         return Ok(Vec::new());
     };
     let partitions = if locks.database.declared_partitions.contains(name) {
@@ -1364,7 +1646,7 @@ async fn base(locks: &mut Locks<'_>, name: &str) -> Result<Vec<Option<String>>, 
     for (c, column) in columns.iter().enumerate() {
         locks.keys.push(Key { name: format!("locked_key_{n}_{c}"), cast: cast_of(column) });
     }
-    locks.bases.push(Base { table: name.to_string(), partitions, columns, first, by_values });
+    locks.bases.push(Base { table: name.to_string(), lock: locks.lock, partitions, columns, first, by_values });
     Ok(names)
 }
 
@@ -1424,10 +1706,15 @@ where
     crate::core::rql::prepared::note_rewritten();
     let folded = fold_core_statement(stmt);
     let stmt: &str = &folded;
-    let (plain, lock) = match split_locking_clause(stmt) {
-        Ok((plain, Some(lock))) => (plain, lock),
-        Ok((_, None)) => return fail_statement(state, stream, "42601", "syntax error at or near \"FOR\"").await,
+    let (plain, clauses) = match split(stmt) {
+        Ok((plain, clauses)) => (plain, clauses),
         Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await,
+    };
+    let wanted = LockingClause::names(&clauses);
+    // The strongest of them, for what is refused of the whole statement.
+    let any = clauses.iter().filter_map(|c| LockingClause::lock_of(std::slice::from_ref(c), c.a_name()));
+    let Some(lock) = any.reduce(|most, lock| if lock.strength == LockStrength::Update { lock } else { most }) else {
+        return fail_statement(state, stream, "42601", "syntax error at or near \"FOR\"").await;
     };
     if writes_in_with(&plain) {
         let message = format!("{} beside a WITH query that writes is not supported here: write first, then lock", lock.clause);
@@ -1442,7 +1729,6 @@ where
     if let Some((code, message)) = Box::pin(view_calls_refusal(database, state, &plain, reader)).await {
         return fail_statement(state, stream, code, &message).await;
     }
-    let wanted = wanted_of(stmt);
     if state.role_rights()
         && let Some((code, message)) = Box::pin(privilege_statements::row_lock_refusal(database, state, &locked_names(&plain, wanted.as_deref()))).await
     {
@@ -1470,7 +1756,7 @@ where
     let held = held.then_some(UnderPolicies { marks: &marks, reader });
     let result = {
         let asked = Asked::of(state);
-        let ran = Box::pin(locked_rows(database, &mut *asked.state, &plain, wanted.as_deref(), lock, held, result_formats, omit_description)).await;
+        let ran = Box::pin(locked_rows(database, &mut *asked.state, &plain, &clauses, lock, held, result_formats, omit_description)).await;
         ran?
     };
     merge_exec::answer(database, state, stream, own_block, result).await
@@ -1548,13 +1834,22 @@ async fn locked_rows(
     database: &Arc<Database>,
     state: &mut SessionState,
     plain: &str,
-    wanted: Option<&[String]>,
+    clauses: &[LockingClause],
     lock: RowLock,
     held: Option<UnderPolicies<'_>>,
     result_formats: &[i16],
     omit_description: bool,
 ) -> io::Result<Result<(Vec<u8>, Option<String>), Failure>> {
-    let mut locks = Locks { database, tx: state.current_tx(), lock, bases: Vec::new(), keys: Vec::new(), whole: Default::default(), held };
+    let mut locks = Locks {
+        database,
+        tx: state.current_tx(),
+        lock,
+        skips: LockingClause::skips(clauses),
+        bases: Vec::new(),
+        keys: Vec::new(),
+        whole: Default::default(),
+        held,
+    };
     let mut plain = std::borrow::Cow::Borrowed(plain);
     if let Some(held) = &locks.held {
         let reads = views::Reads { owner: &held.reader, user: None, bare_for: None, by: "this query" };
@@ -1563,7 +1858,7 @@ async fn locked_rows(
             Err((code, e)) => return Ok(Err((code.to_string(), e))),
         }
     }
-    let query = match Box::pin(export_one(&mut locks, &plain, wanted, &[], 0, false)).await {
+    let query = match Box::pin(export_one(&mut locks, &plain, Some(clauses), &[], 0, false)).await {
         Ok(query) => query,
         Err(e) => return Ok(Err(e)),
     };
@@ -1633,19 +1928,23 @@ async fn read_again(
 /// Locks the tables without a key, before anything is read of them.
 async fn lock_whole(locks: &Locks<'_>) -> Result<(), Failure> {
     use crate::core::mvcc::table_locks::PgLockMode;
-    use crate::core::rql::row_lock::{LockStrength, LockTable};
+    use crate::core::rql::row_lock::LockTable;
     if locks.whole.is_empty() {
         return Ok(());
     }
     let Some(tx) = locks.tx else { return Err(("XX000".into(), "a row lock was asked for outside a transaction".into())) };
-    let mode = if locks.lock.strength == LockStrength::Share { PgLockMode::Share } else { PgLockMode::Exclusive };
-    let tables: Vec<String> = locks.whole.iter().cloned().collect();
-    let only = vec![false; tables.len()];
-    let statement = LockTable { tables, only, mode, nowait: locks.lock.behaviour == LockWait::NoWait };
-    let purpose = crate::core::rql::lexer_s1::QueryPurpose::LockTable(Ok(statement));
-    let response = Box::pin(crate::core::rql::executor::execute_in_txn(purpose, locks.database.clone(), tx)).await;
-    if response.first() == Some(&3) {
-        return Err(failure(String::from_utf8_lossy(&response[1..]).into_owned()));
+    // One statement for the tables that are asked for alike, in their order.
+    let mut left: Vec<(&String, (LockStrength, bool))> = locks.whole.iter().map(|(name, asked)| (name, *asked)).collect();
+    while let Some(&(_, asked)) = left.first() {
+        let alike = left.iter().take_while(|(_, other)| *other == asked).count();
+        let tables: Vec<String> = left.drain(..alike).map(|(name, _)| name.clone()).collect();
+        let mode = if asked.0 == LockStrength::Share { PgLockMode::Share } else { PgLockMode::Exclusive };
+        let only = vec![false; tables.len()];
+        let purpose = crate::core::rql::lexer_s1::QueryPurpose::LockTable(Ok(LockTable { tables, only, mode, nowait: asked.1 }));
+        let response = Box::pin(crate::core::rql::executor::execute_in_txn(purpose, locks.database.clone(), tx)).await;
+        if response.first() == Some(&3) {
+            return Err(failure(String::from_utf8_lossy(&response[1..]).into_owned()));
+        }
     }
     Ok(())
 }
@@ -1890,7 +2189,7 @@ async fn rows_wanted(state: &mut SessionState, locks: &Locks<'_>, cut: &str) -> 
             offset = Some(value(after));
         } else if is(i, "FETCH") {
             limit = Some(value(after + 1));
-        } else if is(i, "WITH") && locks.lock.behaviour == LockWait::Skip {
+        } else if is(i, "WITH") && locks.skips {
             return Ok(Err(("0A000".into(), "SKIP LOCKED and WITH TIES options cannot be used together".into())));
         } else if is(i, "WITH") {
             (limit, ties) = (None, true);
@@ -1957,7 +2256,7 @@ async fn all_held(state: &mut SessionState, locks: &Locks<'_>, taken: &[Tuple], 
             if there.iter().all(|(row, n)| held.get(row).is_some_and(|held| held >= n) || !wanted.contains(&same(row))) {
                 continue;
             }
-            if locks.lock.behaviour != LockWait::Skip {
+            if base.lock.behaviour != LockWait::Skip {
                 return Ok(Err((AGAIN.into(), "could not serialize access due to concurrent update".into())));
             }
             let message = format!(
@@ -1973,14 +2272,14 @@ async fn all_held(state: &mut SessionState, locks: &Locks<'_>, taken: &[Tuple], 
 /// Locks the rows of every table that `keys` name; those whose rows are all
 /// locked, or gone.
 async fn lock_rows(state: &mut SessionState, locks: &Locks<'_>, keys: Vec<Tuple>, held: &mut Held) -> io::Result<Result<Vec<Tuple>, Failure>> {
-    let skips = locks.lock.behaviour == LockWait::Skip;
-    let wait = match locks.lock.behaviour {
-        LockWait::Wait => "",
-        LockWait::NoWait => " NOWAIT",
-        LockWait::Skip => " SKIP LOCKED",
-    };
     let mut keys = keys;
     for (n, base) in locks.bases.iter().enumerate() {
+        let skips = base.lock.behaviour == LockWait::Skip;
+        let wait = match base.lock.behaviour {
+            LockWait::Wait => "",
+            LockWait::NoWait => " NOWAIT",
+            LockWait::Skip => " SKIP LOCKED",
+        };
         let own = base.own();
         let mut named: Vec<Tuple> = Vec::new();
         let mut seen: HashSet<Tuple> = HashSet::new();
@@ -2013,7 +2312,7 @@ async fn lock_rows(state: &mut SessionState, locks: &Locks<'_>, keys: Vec<Tuple>
                     break;
                 }
                 let only = chosen(&columns, &casts, &left, decides);
-                let text = format!("SELECT {} FROM {} WHERE {only} {}{wait}", columns.join(", "), quote_ident(tables[at]), locks.lock.clause);
+                let text = format!("SELECT {} FROM {} WHERE {only} {}{wait}", columns.join(", "), quote_ident(tables[at]), base.lock.clause);
                 let rows = match query_resolved(locks.database, state, &text).await? {
                     Ok(rows) => rows.rows,
                     Err(e) => return Ok(Err(failure(e))),

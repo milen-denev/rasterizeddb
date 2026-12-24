@@ -4932,6 +4932,22 @@ impl LockingClause {
         Some(format!("FOR {}{}", LOCK_STRENGTHS[strength], LOCK_WAITS[wait]))
     }
 
+    /// [`of_relation`](Self::of_relation), as the lock it is.
+    pub(crate) fn lock_of(clauses: &[LockingClause], label: &str) -> Option<crate::core::rql::row_lock::RowLock> {
+        let clause = Self::of_relation(clauses, label)?;
+        crate::core::rql::row_lock::split_locking_clause(&format!("SELECT 1 FROM t {clause}")).ok()?.1
+    }
+
+    /// A relation it is asked of, or nothing where it is of all.
+    pub(crate) fn a_name(&self) -> &str {
+        self.of.as_ref().and_then(|names| names.first()).map_or("", String::as_str)
+    }
+
+    /// Whether one of `clauses` passes over the rows others hold.
+    pub(crate) fn skips(clauses: &[LockingClause]) -> bool {
+        clauses.iter().any(|c| c.wait == 1)
+    }
+
     /// Whether `other` asks nothing that this one does not.
     fn covers(&self, other: &LockingClause) -> bool {
         let names = match (&self.of, &other.of) {
@@ -5040,6 +5056,17 @@ fn is_locking_clause(text: &str) -> bool {
         let next = text["FOR".len()..].trim_start();
         ["UPDATE", "SHARE", "NO", "KEY"].iter().any(|kw| starts_with_keyword(next, kw))
     }
+}
+
+/// Whether a locking clause is written anywhere in `sql`, or what reads as
+/// one in a literal.
+pub(crate) fn names_a_locking_clause(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    memchr::memchr2_iter(b'F', b'f', bytes).any(|at| {
+        bytes.get(at..at + 3).is_some_and(|w| w.eq_ignore_ascii_case(b"FOR"))
+            && (at == 0 || !is_identifier_byte(bytes[at - 1]))
+            && is_locking_clause(&sql[at..])
+    })
 }
 
 /// `sql` with each locking clause that stands outside the parentheses of the

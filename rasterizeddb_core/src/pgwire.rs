@@ -286,6 +286,8 @@ mod r11_query_tests;
 mod r12_cursor_tests;
 #[cfg(test)]
 mod r13_forms_tests;
+#[cfg(test)]
+mod r14_names_tests;
 mod fixed_rows;
 mod native_session;
 #[cfg(test)]
@@ -14998,6 +15000,8 @@ where
     }
     let one_lock = crate::core::sql_scan::one_locking_clause(stmt);
     let stmt = one_lock.as_deref().unwrap_or(stmt);
+    let no_rows = view_locks::without_rows(stmt);
+    let stmt = no_rows.as_deref().unwrap_or(stmt);
     // The rows of a column-only table are locked by writing them, so the
     // statement runs in a transaction whose end lets go of them.
     #[cfg(feature = "columnar")]
@@ -15014,8 +15018,12 @@ where
         Err((code, message)) => return fail_statement(state, stream, &code, &message).await,
     };
     let locks_a_view = view_locks::may_lock(stmt) && Box::pin(view_locks::concerns(database, stmt, state.current_tx())).await;
-    // A role held to policies has them held by the split, where no view is read.
-    let split = !locks_a_view || policy_paths::held_role(state) && !crate::core::rql::views::names_a_known_view(database, stmt);
+    // A role held to policies has them held by the split, where no view is
+    // read: not of a query with a LIMIT, which locks the rows it gives.
+    let split = !locks_a_view
+        || policy_paths::held_role(state)
+            && !crate::core::rql::views::names_a_known_view(database, stmt)
+            && !view_locks::limited(stmt);
     let mut join_locked = if split { join_lock_split(database, stmt) } else { None };
     let locks_a_view = locks_a_view && join_locked.is_none();
     // The relations it locked, for a role held to policies.
