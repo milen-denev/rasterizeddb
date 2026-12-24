@@ -1430,6 +1430,14 @@ pub fn reserved_name_refusal(name: &str) -> Option<String> {
     ))
 }
 
+/// Whether `old` and `new` are both temporary tables of one session: what a
+/// rename of one makes of it (`pgwire::temp_tables`).
+pub(crate) fn of_one_session(old: &str, new: &str) -> bool {
+    // The prefix, the session's sixteen digits and a `_`.
+    let owner = SESSION_TABLE_PREFIX.len() + 17;
+    old.starts_with(SESSION_TABLE_PREFIX) && old.get(..owner).is_some_and(|head| new.get(..owner) == Some(head)) && new.len() > owner
+}
+
 /// A temporary table name that cannot collide with a user's table or with
 /// another execution — including another session running the *same* statement.
 ///

@@ -88,6 +88,8 @@ mod quiet_login_tests;
 mod owner_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod sequence_block_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
+mod temp_name_tests;
 #[cfg(test)]
 mod roles_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
@@ -13533,6 +13535,8 @@ where
     }
     let stored = database.stored_names_in(stmt);
     let stmt = stored.as_deref().unwrap_or(stmt);
+    let temporary = temp_tables::of_pg_temp(database, state, stmt);
+    let stmt = temporary.as_deref().unwrap_or(stmt);
     // Whether its names are tables' own already, for this statement alone:
     // one it runs is written by someone else.
     let resolved = std::mem::take(&mut state.names_resolved);
@@ -13582,6 +13586,14 @@ where
         ran => Box::pin(around.ended(database, state, stream, ran)).await,
     };
     crate::core::rql::sequence_catalog::flush(database).await;
+    // Before what is no longer there under its name is forgotten.
+    if ran.is_ok()
+        && !state.statement_failed
+        && !state.temp_tables.is_empty()
+        && let Some(ddl) = crate::core::rql::views::table_ddl(temp_named.as_deref().unwrap_or(stmt))
+    {
+        temp_tables::follow_rename(database, state, &ddl);
+    }
     if !state.view_internal {
         temp_tables::end_of_transaction(database, state).await;
     }
@@ -13943,7 +13955,8 @@ where
     if let Some(root) = state.transaction.as_ref().map(|t| t.id) {
         let pending = database.block_drops_pending(root);
         if !pending.is_empty()
-            && let Some(name) = names_a_dropped_relation(stmt, &pending)
+            && let Some(name) =
+                names_a_dropped_relation(stmt, &pending).or_else(|| temp_tables::names_dropped(&state.temp_tables, stmt, &pending))
         {
             return fail_statement(state, stream, "42P01", &format!("relation \"{name}\" does not exist")).await;
         }

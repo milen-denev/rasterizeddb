@@ -126,10 +126,59 @@ fn parse_create_temp(stmt: &str) -> Option<Result<CreateTemp, (&'static str, Str
     Some(Ok(CreateTemp { name, if_not_exists, on_commit, template }))
 }
 
+/// The temporary table `stmt` names that the block has dropped: it is there
+/// until the commit, and its rows were still read.
+pub(super) fn names_dropped(temps: &[TempTable], stmt: &str, dropped: &[String]) -> Option<String> {
+    let gone: Vec<&TempTable> = temps.iter().filter(|t| dropped.contains(&t.real)).collect();
+    if gone.is_empty() {
+        return None;
+    }
+    let written = rewrite(temps, stmt)?;
+    let named = super::names_a_dropped_relation(&written, dropped)?;
+    gone.iter().find(|t| t.real.eq_ignore_ascii_case(&named)).map(|t| t.name.clone())
+}
+
 /// Forgets the temporary tables whose real table is gone (a rolled-back
 /// create, a committed drop).
 fn prune(database: &Database, state: &mut SessionState) {
     state.temp_tables.retain(|t| database.has_table(&t.real));
+}
+
+/// `sql` with what `pg_temp.` says written so that the rest of the engine, for
+/// which every schema is one, reads it: `CREATE TABLE pg_temp.t` as `CREATE
+/// TEMP TABLE t`, and a `pg_temp.t` the session does not have as a name no
+/// table has. It was the permanent table `t`: a `DROP TABLE IF EXISTS
+/// pg_temp.t` ahead of a `CREATE TEMP TABLE t` dropped it.
+pub(super) fn of_pg_temp(database: &Database, state: &SessionState, sql: &str) -> Option<String> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"pg_temp") {
+        return None;
+    }
+    if let Some((table, schema)) = lock_set::pg_temp_create(sql) {
+        let verb = sql[..table].len() - "TABLE".len();
+        return Some(format!("{}TEMP {}{}{}", &sql[..verb], &sql[verb..table], &sql[table..schema.start], &sql[schema.end..]));
+    }
+    let (toks, spans) = lock_set::tokens_spanned(sql);
+    let mut edits = Vec::new();
+    for (i, tok) in toks.iter().enumerate() {
+        if !lock_set::is_kw(tok, "pg_temp") || toks.get(i + 1) != Some(&Tok::Punct('.')) || !matches!(toks.get(i + 2), Some(Tok::Word { .. })) {
+            continue;
+        }
+        // A function's name, but for the table of an `INSERT INTO t (…)`.
+        if toks.get(i + 3) == Some(&Tok::Punct('(')) && !(i > 0 && lock_set::is_kw(&toks[i - 1], "INTO")) {
+            continue;
+        }
+        // What a `CREATE TEMP TABLE pg_temp.t` makes.
+        if lock_set::is_kw(&toks[0], "CREATE") && ["TABLE", "VIEW", "EXISTS"].iter().any(|w| i > 0 && lock_set::is_kw(&toks[i - 1], w)) {
+            continue;
+        }
+        let name = ident(&sql[spans[i + 2].clone()]);
+        if state.temp_tables.iter().any(|t| t.name == name) || database.relation(&name).is_none() {
+            continue;
+        }
+        let none = format!("{}{:016x}_{name}", crate::core::rql::cte::SESSION_TABLE_PREFIX, state.temp_session);
+        edits.push((spans[i].start..spans[i + 2].end, crate::core::rql::views::quote_ident(&none)));
+    }
+    written_with(sql, edits)
 }
 
 /// Whether `stmt` is a `CREATE TEMP TABLE` ([`handle_create`]).
@@ -174,8 +223,13 @@ where
     if read_only {
         // PostgreSQL lets a read-only transaction create a temporary table.
     }
-    prune(database, state);
-    if state.temp_tables.iter().any(|t| t.name == create.name) {
+    // (In a block, what is not there may be back at its rollback.)
+    if state.transaction.is_none() {
+        prune(database, state);
+    }
+    // (One this block has dropped is there until its commit.)
+    let dropped = state.transaction.as_ref().map_or_else(Vec::new, |t| database.block_drops_pending(t.id));
+    if state.temp_tables.iter().any(|t| t.name == create.name && database.has_table(&t.real) && !dropped.contains(&t.real)) {
         if create.if_not_exists {
             crate::core::notice::push("NOTICE", "42P07", format!("relation \"{}\" already exists, skipping", create.name));
             send_command_complete(stream, "CREATE TABLE").await?;
@@ -200,6 +254,7 @@ where
     let ran = crate::core::rql::cte::allowing_temporaries(super::view_statements::run_ddl_as_caller(database, state, &sql)).await?;
     match ran {
         Ok(tag) => {
+            state.temp_tables.retain(|t| t.real != real);
             state.temp_tables.push(TempTable { name: create.name, real, on_commit: create.on_commit });
             let tag = if tag.starts_with("SELECT") { tag } else { "CREATE TABLE".to_string() };
             send_command_complete(stream, &tag).await?;
@@ -251,6 +306,36 @@ fn placed(toks: &[Tok<'_>]) -> Option<Vec<usize>> {
     Some(out)
 }
 
+/// The new name of an `ALTER TABLE t RENAME TO u` whose `RENAME` is the token
+/// `at`, and where it is written.
+fn renamed_to(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>], at: usize) -> Option<(std::ops::Range<usize>, String)> {
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    if !(kw(0, "ALTER") && kw(at, "RENAME") && kw(at + 1, "TO")) || !matches!(toks.get(at + 2), Some(Tok::Word { .. })) {
+        return None;
+    }
+    let span = spans.get(at + 2)?.clone();
+    let name = ident(&sql[span.clone()]);
+    Some((span, name))
+}
+
+/// The real name `new` has in the session whose table `name` is `real`.
+fn beside(real: &str, name: &str, new: &str) -> Option<String> {
+    real.strip_suffix(name).map(|session| format!("{session}{new}"))
+}
+
+/// A temporary table renamed is known by its new name. The old name is kept
+/// until the block ends: its rollback brings the table back under it.
+pub(super) fn follow_rename(database: &Database, state: &mut SessionState, ddl: &crate::core::rql::views::TableDdl) {
+    let crate::core::rql::views::TableDdl::Alter { name, rename_to: Some(to) } = ddl else { return };
+    let Some(was) = state.temp_tables.iter().find(|t| t.real == *name) else { return };
+    let Some(new) = was.real.strip_suffix(was.name.as_str()).and_then(|session| to.strip_prefix(session)) else { return };
+    if !database.has_table(to) || state.temp_tables.iter().any(|t| t.real == *to) {
+        return;
+    }
+    let renamed = TempTable { name: new.to_string(), real: to.clone(), on_commit: was.on_commit };
+    state.temp_tables.push(renamed);
+}
+
 /// [`rewrite`] of a statement that changes or drops a table; `None` for any
 /// other. What a table's DDL is read by before the statement path reaches
 /// [`rewrite`]: the catalogues a `DROP` takes along with the table, a
@@ -293,6 +378,12 @@ pub(super) fn rewrite(temps: &[TempTable], sql: &str) -> Option<String> {
                 continue;
             }
             edits.push((span, crate::core::rql::views::quote_ident(real)));
+            // Renamed, it stays the session's own (`follow_rename`).
+            if let Some((to, new)) = renamed_to(sql, &toks, &spans, next)
+                && let Some(new) = beside(real, &name, &new)
+            {
+                edits.push((to, crate::core::rql::views::quote_ident(&new)));
+            }
         }
         return written_with(sql, edits);
     }
@@ -544,5 +635,14 @@ mod tests {
         }
         assert_eq!(rewrite_ddl(&temps, "DROP TABLE u, t"), Some(format!("DROP TABLE u, {real}")));
         assert_eq!(rewrite_ddl(&temps, "SELECT a FROM t"), None);
+        // Renamed, it is still the session's.
+        for (sql, expected) in [
+            ("ALTER TABLE t RENAME TO t9", "ALTER TABLE \"__cte_tmp_1_t\" RENAME TO \"__cte_tmp_1_t9\""),
+            ("alter table if exists pg_temp.t rename to \"T 9\"", "alter table if exists \"__cte_tmp_1_t\" rename to \"__cte_tmp_1_T 9\""),
+            ("ALTER TABLE t RENAME COLUMN a TO b", "ALTER TABLE \"__cte_tmp_1_t\" RENAME COLUMN a TO b"),
+            ("ALTER TABLE t RENAME a TO b", "ALTER TABLE \"__cte_tmp_1_t\" RENAME a TO b"),
+        ] {
+            assert_eq!(rewrite(&temps, sql).as_deref(), Some(expected), "{sql}");
+        }
     }
 }

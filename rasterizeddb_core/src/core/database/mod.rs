@@ -3897,7 +3897,13 @@ impl Database {
         }
         // Only as a destination, as the other reserved prefixes: renaming a
         // table off it is how one created before the refusal is kept.
-        if let Some(reason) = crate::core::rql::cte::reserved_name_refusal(new_name) {
+        // A temporary table's rename, and one a rollback puts back under its
+        // name (`block_ddl::set_aside`), stay a session's.
+        let temporary = crate::core::rql::cte::of_one_session(old_name, new_name)
+            || (old_name.starts_with(block_ddl::ASIDE_PREFIX) && new_name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX));
+        if !temporary
+            && let Some(reason) = crate::core::rql::cte::reserved_name_refusal(new_name)
+        {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, reason));
         }
         // The old name only as far as the copy below needs: a name that is not

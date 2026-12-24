@@ -169,6 +169,8 @@ pub(super) async fn run_client_statement(
     // a table.
     let made = crate::core::sql_scan::select_into(sql);
     let sql = crate::core::sql_scan::after_leading_comments(made.as_deref().unwrap_or(sql));
+    let temporary = temp_tables::of_pg_temp(database, state, sql);
+    let sql = temporary.as_deref().unwrap_or(sql);
     let mut creating = None;
     if held_role(state) {
         if let Some((_, message)) = Box::pin(ddl_refusal(database, state, sql)).await {

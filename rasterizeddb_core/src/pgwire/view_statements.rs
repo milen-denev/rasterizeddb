@@ -152,6 +152,15 @@ async fn run_ddl_held(database: &Arc<Database>, state: &mut SessionState, sql: &
     // ROLLBACK drops or restores the table under it).
     let ddl = crate::core::rql::executor::BlockDdl::begin(database, root, sql);
     let mut transactional = false;
+    // A table of a name the block has dropped, as on the statement path.
+    if let Some(name) = created_over_pending_drop(database, root, sql)
+        && let Err(e) = Box::pin(crate::core::database::block_ddl::set_aside(database, root, &name)).await
+    {
+        if let Some(ddl) = ddl {
+            ddl.end(database);
+        }
+        return Ok(Err(e));
+    }
     let result = if let Some(drops) = deferred_drops(database, root, sql) {
         transactional = true;
         Ok(match drops {
