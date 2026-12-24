@@ -440,6 +440,9 @@ fn value_to_mb(value_str: &str, db_type: &DbType) -> Option<MemoryBlock> {
         | DbType::TSRANGE
         | DbType::TSTZRANGE
         | DbType::DATERANGE => {
+            if crate::core::value_codec::number_for_a_date(db_type, value_str) {
+                return None;
+            }
             // `unquote_sql`, exactly as `STRING` above uses it, and for the
             // same reason: a quote inside the literal is written doubled and
             // has to be collapsed back to one. Merely stripping the outer pair

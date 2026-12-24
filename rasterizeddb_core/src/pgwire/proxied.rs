@@ -233,6 +233,8 @@ fn remotes() -> &'static parking_lot::Mutex<HashMap<(i32, i32), (i32, i32)>> {
 /// procedures and batches run here, one statement at a time over there.
 struct Remote {
     there: (i32, i32),
+    /// The port the client came to (`mysql`, `tds`).
+    port: Option<&'static str>,
     registration: crate::core::cancel::CancelRegistration,
 }
 
@@ -249,7 +251,7 @@ impl Remote {
             a.protocol = port.unwrap_or("proxied");
         }
         remotes().lock().insert(there, (registration.pid, registration.key));
-        Remote { there, registration }
+        Remote { there, port, registration }
     }
 }
 
@@ -1475,14 +1477,18 @@ impl PgBridge {
 
     /// On a front-end node: tells the session on the cluster, which no
     /// task-local of this node reaches, that it is a MySQL or SQL Server
-    /// client's. Again after a `RESET ALL`, which takes it back. A cluster of
+    /// client's, and of a MySQL client's that it may sum a boolean
+    /// ([`BridgeOptions::lenient_booleans`]).
+    /// Again after a `RESET ALL`, which takes it back. A cluster of
     /// an older release keeps a parameter it does not know, and reads it
     /// nowhere. Nothing for a session of this server's own.
     pub(crate) async fn tell_the_cluster(&mut self) -> io::Result<()> {
-        if self.remote.is_none() {
+        let Some(remote) = &self.remote else {
             return Ok(());
-        }
-        for parameter in [crate::core::rql::assignment::IMPLICIT_PARAMETER, crate::core::statement_clock::FRONT_END_PARAMETER] {
+        };
+        let booleans = (remote.port == Some("mysql")).then_some(crate::core::statement_clock::BOOLEANS_PARAMETER);
+        let both = [crate::core::rql::assignment::IMPLICIT_PARAMETER, crate::core::statement_clock::FRONT_END_PARAMETER];
+        for parameter in both.into_iter().chain(booleans) {
             self.query(&format!("SET {parameter} = on"));
             while self.next().await?.tag != b'Z' {}
         }
@@ -1738,27 +1744,47 @@ mod reading_tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let gateway = listener.local_addr().unwrap().to_string();
         tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let context = ConnectionContext {
-                too_many: false,
-                arriving: None,
-                handshake_finished: Default::default(),
-                limits: ConnectionLimits::default(),
-                peer_uid: None,
-                peer_addr: None,
-            };
-            let auth = AuthConfig { method: crate::auth::AuthMethod::Trust, ..AuthConfig::default() };
-            let _ = Box::pin(handle_connection(cluster, PgSock::Tcp(socket), None, TlsMode::Disable, auth, &context)).await;
+            // One client after the other.
+            for _ in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let context = ConnectionContext {
+                    too_many: false,
+                    arriving: None,
+                    handshake_finished: Default::default(),
+                    limits: ConnectionLimits::default(),
+                    peer_uid: None,
+                    peer_addr: None,
+                };
+                let auth = AuthConfig { method: crate::auth::AuthMethod::Trust, ..AuthConfig::default() };
+                let _ = Box::pin(handle_connection(cluster.clone(), PgSock::Tcp(socket), None, TlsMode::Disable, auth, &context)).await;
+            }
         });
         let here = DatabaseCatalog::open(None, "app").await.unwrap();
         let schema = here.get("app").unwrap();
-        let mut bridge = PgBridge::open_remote(&gateway, schema, "app", root(), Some("mysql")).await.unwrap();
+        let mut bridge = PgBridge::open_remote(&gateway, schema.clone(), "app", root(), Some("mysql")).await.unwrap();
+        // MySQL's `SUM(active)`, which PostgreSQL has not.
+        cell(&mut bridge, "CREATE TABLE lb (id INT, active BOOLEAN)").await.unwrap();
+        cell(&mut bridge, "INSERT INTO lb VALUES (1, true), (2, true), (3, false)").await.unwrap();
+        const ACTIVE: &str = "SELECT sum(active) FROM lb";
+        assert_eq!(cell(&mut bridge, ACTIVE).await.as_deref(), Ok("2"));
+        #[cfg(feature = "sharding")]
+        {
+            let session = crate::core::cancel::session_by_pid(bridge.pid).unwrap();
+            assert!(session.read_by.lock().unwrap().2, "its parts on other shards are opened so");
+        }
         assert!(cell(&mut bridge, COMPACT).await.is_err(), "told when it was opened");
         cell(&mut bridge, "RESET ALL").await.unwrap();
         assert_eq!(cell(&mut bridge, COMPACT).await.as_deref(), Ok("10:00:00"));
+        assert!(cell(&mut bridge, ACTIVE).await.is_err());
         bridge.tell_the_cluster().await.unwrap();
+        assert_eq!(cell(&mut bridge, ACTIVE).await.as_deref(), Ok("2"));
         assert!(cell(&mut bridge, COMPACT).await.is_err(), "and again after a reset");
         assert_eq!(cell(&mut bridge, "SHOW rdb.implicit_assignment").await.as_deref(), Ok("on"));
+        bridge.terminate().await;
+        // SQL Server has no such sum either.
+        let mut bridge = PgBridge::open_remote(&gateway, schema, "app", root(), Some("tds")).await.unwrap();
+        assert!(cell(&mut bridge, COMPACT).await.is_err());
+        assert!(cell(&mut bridge, ACTIVE).await.is_err());
         bridge.terminate().await;
     }
 

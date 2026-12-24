@@ -65,11 +65,11 @@ async fn a_timed_out_statement_is_recorded_as_one() {
 
     // A predicate nothing indexes, over every row: the shape the scan cannot
     // shortcut, and the one a timeout exists to stop.
-    let killed = sqlx::query(AssertSqlSafe(
-        "SELECT id FROM readings WHERE value > 0 AND sensor > 0",
-    ))
-    .fetch_all(&mut *conn)
-    .await;
+    // Sent as a simple query: prepared, its time could run out while it is
+    // described, before it read a row (listed too, with nothing scanned).
+    let killed = sqlx::raw_sql(AssertSqlSafe("SELECT id FROM readings WHERE value > 0 AND sensor > 0"))
+        .fetch_all(&mut *conn)
+        .await;
 
     let Err(error) = killed else {
         // The machine outran a one-millisecond budget over 120k rows. Nothing

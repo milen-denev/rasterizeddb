@@ -518,3 +518,69 @@ async fn no_setting_lifts_a_tenants_statement_timeout() {
     s.state.tenant_timeout_ms = Some(100);
     fails(&db, &mut s, "SELECT pg_sleep(5)", "57014").await;
 }
+
+/// `DateStyle`, `client_encoding` and `work_mem` do nothing here, and a value
+/// that is none is refused as PostgreSQL refuses it, however it is set. It
+/// was acknowledged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_value_that_is_none_is_refused_for_a_setting_that_does_nothing() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "SET DateStyle = 'ISO, MDY'",
+        "SET datestyle TO iso, dmy",
+        "SET client_encoding TO 'UTF8'",
+        "SET client_encoding = 'utf-8'",
+        "SET NAMES 'utf8'",
+        "SET work_mem = '64MB'",
+        "SELECT set_config('datestyle', 'ISO', false)",
+        "RESET client_encoding",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for sql in [
+        "SET DateStyle = 'bogus'",
+        "SET client_encoding TO 'bogus'",
+        "SET NAMES 'bogus'",
+        "SET work_mem = 'lots'",
+        "SET SESSION work_mem = 1",
+        // Outside a block, where it sets nothing.
+        "SET LOCAL work_mem = 'lots'",
+        "SELECT set_config('work_mem', 'lots', false)",
+        "SELECT set_config('datestyle', 'bogus', true)",
+    ] {
+        fails(&db, &mut s, sql, "22023").await;
+    }
+    assert_eq!(row(&db, &mut s, "SHOW work_mem").await, "64MB");
+    ok(&db, &mut s, "BEGIN").await;
+    fails(&db, &mut s, "SET LOCAL client_encoding = 'bogus'", "22023").await;
+    fails(&db, &mut s, "SELECT 1", "25P02").await;
+    ok(&db, &mut s, "ROLLBACK").await;
+}
+
+/// `EXPLAIN EXECUTE` shows the plan of the prepared statement with its
+/// arguments, and with `ANALYZE` runs it. It said `Utility statement:
+/// execute`, and ran nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_explained_execute_is_the_prepared_statements() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE ex1 (id INT PRIMARY KEY, n INT)").await;
+    ok(&db, &mut s, "PREPARE q(int) AS SELECT n FROM ex1 WHERE id = $1").await;
+    ok(&db, &mut s, "PREPARE i(int, int) AS INSERT INTO ex1 VALUES ($1, $2)").await;
+    assert_eq!(row(&db, &mut s, "EXPLAIN EXECUTE q(1)").await, "Scan on ex1");
+    assert_eq!(row(&db, &mut s, "EXPLAIN EXECUTE i(1, 2)").await, "Insert on ex1");
+    assert_eq!(row(&db, &mut s, "SELECT count(*) FROM ex1").await, "0");
+    assert_eq!(row(&db, &mut s, "EXPLAIN (ANALYZE) EXECUTE i(1, 2);").await, "Insert on ex1");
+    assert_eq!(row(&db, &mut s, "EXECUTE q(1)").await, "2");
+    let json = row(&db, &mut s, "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE q(1)").await;
+    assert!(json.contains("\"Actual Rows\": 1"), "{json}");
+    fails(&db, &mut s, "EXPLAIN EXECUTE nosuch", "26000").await;
+    fails(&db, &mut s, "EXPLAIN EXECUTE q", "42601").await;
+    // Only a query or a write is prepared, so none runs itself.
+    for body in ["EXECUTE own", "EXPLAIN EXECUTE own", "/* a */ EXECUTE own", "COPY (EXECUTE own) TO STDOUT"] {
+        fails(&db, &mut s, &format!("PREPARE own AS {body}"), "42601").await;
+        fails(&db, &mut s, "EXECUTE own", "26000").await;
+        fails(&db, &mut s, "EXPLAIN EXECUTE own", "26000").await;
+    }
+}

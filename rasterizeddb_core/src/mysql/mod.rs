@@ -22,6 +22,7 @@
 
 pub(crate) mod accounts;
 pub(crate) mod admin;
+mod blocks;
 pub(crate) mod conn;
 pub(crate) mod databases;
 pub(crate) mod declared;

@@ -565,6 +565,16 @@ pub fn begin() -> Option<Recording> {
     })
 }
 
+/// Records a statement that was ended before it ran, while its text was read
+/// or described: `began` is when that started, `sqlstate` says why it ended.
+pub fn never_ran(began: Instant, sql: &str, database: &str, username: &str, error: &str, sqlstate: &str) {
+    let Some(mut recording) = begin() else { return };
+    let spent = i64::try_from(began.elapsed().as_micros()).unwrap_or(0);
+    recording.started = began;
+    recording.started_unix_us = recording.started_unix_us.saturating_sub(spent);
+    finish_coded(recording, sql, database, username, Some(error), Some(sqlstate));
+}
+
 /// Runs `fut` with `probe` as the statement's counters.
 ///
 /// Not an `async fn`, so `fut` is stored once rather than once as an
@@ -2490,6 +2500,24 @@ mod tests {
         assert_eq!(sqlstate_in_message("x (SQLSTATE 22P02)"), Some("22P02"));
         assert_eq!(sqlstate_in_message("x (SQLSTATE bad)"), None);
         assert_eq!(sqlstate_in_message("no code"), None);
+        reset();
+    }
+
+    #[test]
+    fn a_statement_that_never_ran_is_recorded_with_why() {
+        let _serial = super::exclusive();
+        reset();
+        let began = Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        never_ran(began, "SELECT never FROM t", "db", "u", "canceling statement due to statement timeout", "57014");
+        let all = recent(usize::MAX);
+        let one = all.iter().find(|r| r.sql.contains("never")).expect("recorded");
+        assert_eq!(one.error.as_deref(), Some("canceling statement due to statement timeout"));
+        assert!(one.duration_us >= 3_000 && one.rows_scanned == 0, "{}", one.duration_us);
+        set_enabled(false);
+        never_ran(began, "SELECT neither", "db", "u", "canceling statement due to statement timeout", "57014");
+        set_enabled(true);
+        assert!(!recent(usize::MAX).iter().any(|r| r.sql.contains("neither")));
         reset();
     }
 

@@ -154,12 +154,20 @@ pub fn read_set(stmt: &str) -> Result<Option<(SessionZone, String)>, String> {
     }
     if value.get(..8).is_some_and(|w| w.eq_ignore_ascii_case("INTERVAL")) {
         let rest = value[8..].trim_start();
+        // `INTERVAL(0) '…'`: whole seconds, which every offset is.
+        let rest = rest.strip_prefix('(').and_then(|r| r.split_once(')')).map_or(rest, |(_, r)| r.trim_start());
         let (text, unit) = rest.strip_prefix('\'').and_then(|r| r.split_once('\'')).ok_or_else(syntax)?;
         let unit = unit.trim().to_ascii_uppercase();
-        // `INTERVAL '+05:30' HOUR TO MINUTE`, and a bare number of hours.
-        let hours = (unit.starts_with("HOUR") || unit.is_empty()).then(|| text.trim().parse::<i64>().ok()).flatten();
-        let east = match hours {
-            Some(h) => h.checked_mul(3600).ok_or_else(syntax)?,
+        // `INTERVAL '+05:30' HOUR TO MINUTE`, and a bare number, which is of
+        // the last unit named, or of seconds.
+        let of_unit = match unit.split_whitespace().collect::<Vec<_>>().as_slice() {
+            [] => 1,
+            ["HOUR"] => 3600,
+            ["HOUR", "TO", "MINUTE"] => 60,
+            _ => return Err("syntax error: a time zone's interval is HOUR or HOUR TO MINUTE".to_string()),
+        };
+        let east = match text.trim().parse::<i64>().ok() {
+            Some(n) => n.checked_mul(of_unit).ok_or_else(syntax)?,
             None => {
                 let iv = crate::core::pg_types::parse_interval(text.trim()).ok_or_else(|| refused(text))?;
                 if iv.months != 0 || iv.days != 0 {
@@ -174,6 +182,10 @@ pub fn read_set(stmt: &str) -> Result<Option<(SessionZone, String)>, String> {
         Some(inner) => inner.replace("''", "'"),
         None => match value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
             Some(inner) => inner.to_string(),
+            // `- 3` is the number -3.
+            None if value.starts_with(['-', '+']) && !value[1..].trim_start().contains(char::is_whitespace) => {
+                format!("{}{}", &value[..1], value[1..].trim_start())
+            }
             None if value.contains(char::is_whitespace) => return Err(syntax()),
             None => value.to_string(),
         },
@@ -522,10 +534,16 @@ mod tests {
             ("SET TIME ZONE INTERVAL '+05:30' HOUR TO MINUTE", 19_800),
             ("SET TIME ZONE INTERVAL '-02:00' HOUR TO MINUTE", -7_200),
             ("SET TIME ZONE INTERVAL '3' HOUR", 10_800),
+            ("SET TIME ZONE INTERVAL '90' HOUR  TO MINUTE", 5_400),
+            ("SET TIME ZONE INTERVAL '3600'", 3_600),
+            ("SET TIME ZONE INTERVAL(0) '02:00'", 7_200),
+            ("SET LOCAL TIME ZONE +3", 10_800),
+            ("SET TIME ZONE - 3", -10_800),
+            ("SET TIME ZONE 2.5", 9_000),
         ] {
             assert_eq!(read_set(sql).unwrap().unwrap().0, SessionZone::Fixed(east), "{sql}");
         }
-        for sql in ["SET TIME ZONE", "SET TIME ZONE 'Nowhere/None'", "SET timezone"] {
+        for sql in ["SET TIME ZONE", "SET TIME ZONE 'Nowhere/None'", "SET timezone", "SET TIME ZONE INTERVAL '90' MINUTE", "SET TIME ZONE - x y"] {
             assert!(read_set(sql).is_err(), "{sql}");
         }
     }

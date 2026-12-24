@@ -518,6 +518,11 @@ pub fn validate(expression: &str, db_type: &DbType, own_scale: bool) -> Result<(
             ));
         }
     }
+    // `DATE DEFAULT 2024.183`, which every insert would refuse.
+    if crate::core::value_codec::number_for_a_date(db_type, &literal) {
+        let refusal = crate::core::value_codec::refusal_message(db_type, &literal);
+        return Err(format!("invalid DEFAULT {}: {refusal}", expression.trim()));
+    }
     Ok(())
 }
 
@@ -993,6 +998,14 @@ mod tests {
         validate(&expression, &DbType::I64, false).expect("nextval is understood");
         assert!(!crate::core::rql::sequence::is_seeded(NO_DB - 1, name));
         assert_eq!(evaluate(&expression, &DbType::I64, NO_DB - 1).unwrap(), "1");
+    }
+
+    #[test]
+    fn a_number_is_no_default_of_a_date() {
+        for ty in [DbType::DATE, DbType::TIMESTAMP, DbType::DATETIME] {
+            assert!(validate("2024.183", &ty, false).is_err_and(|e| e.starts_with("invalid DEFAULT 2024.183: ")), "{ty:?}");
+            validate("'2024.183'", &ty, false).unwrap();
+        }
     }
 
     #[test]

@@ -1339,10 +1339,11 @@ pub struct SessionCancel {
     #[cfg(feature = "sharding")]
     pub part_owned: std::sync::Mutex<Option<std::sync::Arc<crate::core::shard::ownership::Ownership>>>,
     /// The session's zone, and whether it is a MySQL or SQL Server client's
-    /// (`statement_clock::front_end`): what its statements' parts on the
+    /// (`statement_clock::front_end`), and may sum a boolean
+    /// (`aggregate::booleans_are_numbers`): what its statements' parts on the
     /// other shards are read by.
     #[cfg(feature = "sharding")]
-    pub read_by: std::sync::Mutex<(crate::core::session_zone::SessionZone, bool)>,
+    pub read_by: std::sync::Mutex<(crate::core::session_zone::SessionZone, bool, bool)>,
     /// What the session has to tell its gateway, sent with its next answer
     /// (`pgwire::gateway_report`); `None` for one whose gateway did not ask.
     #[cfg(feature = "sharding")]

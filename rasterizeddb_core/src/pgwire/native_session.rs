@@ -1530,12 +1530,17 @@ impl NativeSession {
                 &made
             }
         };
+        let began = std::time::Instant::now();
         let described = until_stopped(text_signal(state, query), as_its_client(state.front_end, Box::pin(describe_in_session(&self.database, state, query))));
         let described = {
             use futures::FutureExt;
             match std::panic::AssertUnwindSafe(described).catch_unwind().await {
                 Ok(Ok(Ok(described))) => Ok(described),
-                Ok(Ok(Err(reason))) => Err(reason.eval_error().as_str().to_string()),
+                Ok(Ok(Err(reason))) => {
+                    let message = reason.eval_error().as_str();
+                    note_unrun(state, began, query, message);
+                    Err(message.to_string())
+                }
                 Ok(Err(e)) => Err(e.to_string()),
                 Err(payload) => match crate::core::stack_limit::said(&*payload).map(str::to_string) {
                     Some(message) => Err(message),
@@ -1751,13 +1756,18 @@ impl NativeSession {
         // As a simple query reads its text (`handle_simple_query`): escape
         // and dollar-quoted strings normalised before anything splits it,
         // and a text that cannot be fails the block it was sent in.
+        let began = std::time::Instant::now();
         let read = reading(long_text_signal(state, query), || {
             crate::core::sql_scan::normalize_string_literals(query)
                 .map(|text| split_statements(&text))
                 .map(|all| all.into_iter().map(|stmt| self.database.stored_names_in(&stmt).unwrap_or(stmt)).collect::<Vec<_>>())
                 .map_err(|e| ("22025", e))
         });
-        let statements = match read.unwrap_or_else(|e| Err((sqlstate_for(&e), e))) {
+        let read = read.unwrap_or_else(|e| {
+            note_unrun(state, began, query, &e);
+            Err((sqlstate_for(&e), e))
+        });
+        let statements = match read {
             Ok(statements) => statements,
             Err((code, e)) => {
                 let _ = fail_statement(state, &mut sink, code, &e).await;

@@ -4,8 +4,9 @@
 //! over a date. Rewritten on the statement's tokens, before `rewrite_expr`.
 //! A statement with none of the words below pays one look at its tokens.
 
+use super::blocks::{Blocks, assignments};
 use super::lex::{Tok, Token, matching_paren};
-use super::translate::Env;
+use super::translate::{COMPARISONS, Env, Value};
 use crate::core::db_type::DbType;
 use crate::sqlcompat::ident_sql;
 
@@ -24,9 +25,53 @@ struct Scope<'a> {
     env: &'a dyn Env,
     /// Read at the first column asked after: label → table.
     relations: std::cell::OnceCell<Vec<(String, String)>>,
+    /// Read at the first column asked after by [`Scope::own_column`].
+    blocks: std::cell::OnceCell<Blocks>,
 }
 
-impl Scope<'_> {
+impl<'a> Scope<'a> {
+    fn new(tokens: &'a [Token], env: &'a dyn Env) -> Scope<'a> {
+        Scope { tokens, env, relations: std::cell::OnceCell::new(), blocks: std::cell::OnceCell::new() }
+    }
+
+    /// The column `name` of `table`, written as the tokens `from..to`.
+    fn column_of(&self, table: &str, name: &str, from: usize, to: usize) -> Option<Column> {
+        let view = self.env.database().schema_view(&super::translate::stored_key(table))?;
+        let schema = view.schema();
+        let f = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name))?;
+        Some(Column {
+            ty: f.db_type.clone(),
+            plain_time: f.without_time_zone,
+            json: f.json_text || schema.json_columns.iter().any(|c| !c.is_deleted && c.column.eq_ignore_ascii_case(&f.name)),
+            from,
+            to,
+        })
+    }
+
+    /// [`Scope::column`], and only a column that can be of no other relation
+    /// (`blocks`): a value is replaced by its type.
+    fn own_column(&self, i: usize) -> Option<Column> {
+        let first = self.tokens.get(i)?.ident()?;
+        if i > 0 && self.tokens[i - 1].is_op(".") {
+            return None;
+        }
+        let (label, name, to) = match self.tokens.get(i + 1) {
+            Some(d) if d.is_op(".") => (Some(first), self.tokens.get(i + 2)?.ident()?, i + 3),
+            _ => (None, first, i + 1),
+        };
+        let blocks = self.blocks.get_or_init(|| {
+            Blocks::read(self.tokens, &|table| self.env.database().schema_view(&super::translate::stored_key(table)).is_some())
+        });
+        let table = blocks.table_of(i, label, name, &|table, name| self.column_of(table, name, i, to).is_some())?;
+        self.column_of(table, name, i, to)
+    }
+
+    /// [`Scope::own_column`] whose reference ends just before `end`.
+    fn own_column_ending(&self, end: usize) -> Option<Column> {
+        let from = if end >= 3 && self.tokens[end - 2].is_op(".") { end - 3 } else { end.checked_sub(1)? };
+        self.own_column(from).filter(|c| c.to == end)
+    }
+
     /// The column a reference starting at `i` names, when the statement's
     /// relations have just one of the name.
     fn column(&self, i: usize) -> Option<Column> {
@@ -35,18 +80,7 @@ impl Scope<'_> {
             return None;
         }
         let relations = self.relations.get_or_init(|| super::translate::statement_relations(self.tokens, self.env));
-        let found = |table: &str, column: &str, to: usize| -> Option<Column> {
-            let view = self.env.database().schema_view(&super::translate::stored_key(table))?;
-            let schema = view.schema();
-            let f = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column))?;
-            Some(Column {
-                ty: f.db_type.clone(),
-                plain_time: f.without_time_zone,
-                json: f.json_text || schema.json_columns.iter().any(|c| !c.is_deleted && c.column.eq_ignore_ascii_case(&f.name)),
-                from: i,
-                to,
-            })
-        };
+        let found = |table: &str, column: &str, to: usize| self.column_of(table, column, i, to);
         if self.tokens.get(i + 1).is_some_and(|d| d.is_op(".")) {
             let column = self.tokens.get(i + 2)?.ident()?;
             let table = relations.iter().find(|(l, _)| l.eq_ignore_ascii_case(first)).map(|(_, t)| t)?;
@@ -172,6 +206,188 @@ fn condition_starts(tokens: &[Token], pipes: bool) -> Vec<bool> {
     out
 }
 
+/// The number a string token holds as MySQL compares it with a number: its
+/// leading one, 0 for none (`'12abc'`, `'abc'`), written or in a user
+/// variable. `None` for one the engine reads by the type `of` itself, which
+/// keeps its quotes, and for a token that is no string.
+fn string_as_number(t: &Token, of: &DbType, env: &dyn Env) -> Option<String> {
+    let text = match &t.tok {
+        Tok::Str(s) => String::from_utf8_lossy(s).into_owned(),
+        Tok::UserVar(name) => match env.user_variable(name) {
+            Value::Str(s) => s,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let plain = text.trim_ascii();
+    let read = match of {
+        DbType::I8 | DbType::U8 => plain.parse::<i8>().is_ok(),
+        DbType::I16 | DbType::U16 => plain.parse::<i16>().is_ok(),
+        DbType::I32 | DbType::U32 => plain.parse::<i32>().is_ok(),
+        DbType::I64 | DbType::U64 => plain.parse::<i64>().is_ok(),
+        _ => !matches!(Value::number(plain.to_string()), Value::Str(_)),
+    };
+    if read {
+        return None;
+    }
+    // `.5` and `5.` as every reader takes them.
+    let number = crate::core::rql::pg_functions::leading_number_text(&text);
+    let (sign, digits) = match number.strip_prefix('-') {
+        Some(digits) => ("-", digits),
+        None => ("", number.strip_prefix('+').unwrap_or(number)),
+    };
+    let at = digits.find(['e', 'E']).unwrap_or(digits.len());
+    let (whole, exponent) = digits.split_at(at);
+    let whole = whole.strip_suffix('.').unwrap_or(whole);
+    let zero = if whole.is_empty() || whole.starts_with('.') { "0" } else { "" };
+    Some(format!("{sign}{zero}{whole}{exponent}"))
+}
+
+/// Each string compared with a numeric column or a number (`id > @a`,
+/// `id IN ('1.5')`, `5 > '3.5'`) as the number MySQL compares: the engine
+/// reads the string by the number's type and refuses one that is not of it.
+/// And a user variable's number as that number, for the passes after this.
+pub(super) fn strings_as_numbers(mut tokens: Vec<Token>, env: &dyn Env) -> Vec<Token> {
+    let compares = |t: &Token| COMPARISONS.iter().any(|c| t.is_op(c));
+    let value = |t: &Token| matches!(t.tok, Tok::Str(_) | Tok::UserVar(_));
+    let compared = |i: usize| {
+        (compares(&tokens[i]) && i > 0 && (value(&tokens[i - 1]) || tokens.get(i + 1).is_some_and(value)))
+            || tokens[i].is_word("IN")
+            || tokens[i].is_word("BETWEEN")
+    };
+    if !tokens.iter().any(value) || !(0..tokens.len()).any(compared) {
+        return tokens;
+    }
+    let assigned = assignments(&tokens);
+    let pipes = env.mode().pipes_as_concat;
+    let starts = condition_starts(&tokens, pipes);
+    let scope = Scope::new(&tokens, env);
+    let number = |t: &DbType| is_number(t) || matches!(t, DbType::U8 | DbType::U16 | DbType::U32 | DbType::U64);
+    // What a number written at `i` is read by: PostgreSQL's integer, or a
+    // number of any size.
+    let written = |i: usize| -> Option<DbType> {
+        let kept = match &tokens.get(i)?.tok {
+            Tok::Num(n) => Value::number(n.clone()),
+            Tok::UserVar(name) => env.user_variable(name),
+            _ => return None,
+        };
+        match kept {
+            Value::Int(n) => Some(if i32::try_from(n).is_ok() { DbType::I32 } else { DbType::I64 }),
+            Value::Num(_) => Some(DbType::DECIMAL),
+            Value::Null | Value::Str(_) => None,
+        }
+    };
+    let word = |i: usize, words: &[&str]| tokens.get(i).is_some_and(|t| words.iter().any(|w| t.is_word(w)));
+    let joins = |i: usize| pipes && tokens.get(i).is_some_and(|t| t.is_op("||"));
+    // A number that is the last of an operand of texts: `s || n`, `BINARY n`.
+    let of_text = |from: usize| from > 0 && (joins(from - 1) || word(from - 1, &["BINARY"]));
+    // The number that ends before `end`, and the one that starts at `at`.
+    let before = |end: usize| -> Option<DbType> {
+        match scope.own_column_ending(end) {
+            Some(c) => (number(&c.ty) && !of_text(c.from)).then_some(c.ty),
+            None => written(end.checked_sub(1)?).filter(|_| !of_text(end - 1)),
+        }
+    };
+    let after = |at: usize| -> Option<DbType> {
+        let (ty, to) = match scope.own_column(at) {
+            Some(c) => (Some(c.ty).filter(number), c.to),
+            None => {
+                let at = at + usize::from(tokens.get(at).is_some_and(|m| m.is_op("-")));
+                (written(at), at + 1)
+            }
+        };
+        ty.filter(|_| !joins(to))
+    };
+    // `DATE '…'` and `_utf8'…'` are no plain string, nor is one with more
+    // of an expression after it.
+    let alone = |i: usize| {
+        !(i > 0 && matches!(&tokens[i - 1].tok, Tok::Word(w) if w.starts_with('_') || ["DATE", "TIME", "TIMESTAMP"].iter().any(|t| w.eq_ignore_ascii_case(t))))
+            && !tokens.get(i + 1).is_some_and(|n| matches!(n.tok, Tok::Str(_)))
+            && !joins(i + 1)
+            // These bind closer than a comparison: `n = 'a' IN ('a')`.
+            && !word(i + 1, &["COLLATE", "IN", "LIKE", "NOT", "BETWEEN", "REGEXP", "RLIKE", "SOUNDS"])
+    };
+    // Whether the operand at `i` is the whole left side: in `s = 'a' = 0`
+    // and `s LIKE 'a' = 0` it is the comparison before it.
+    let begins = |i: usize| {
+        i == 0
+            || starts[i]
+            || tokens[i - 1].is_op("(")
+            || tokens[i - 1].is_op(",")
+            || word(i - 1, &["SELECT", "DISTINCT", "ALL", "XOR", "CASE", "WHEN", "THEN", "ELSE", "BY"])
+    };
+    let mut edits: Vec<(usize, String)> = Vec::new();
+    for k in 1..tokens.len() {
+        let t = &tokens[k];
+        if compares(t) {
+            // `SET id = '5abc'` stores the string: the column says what it takes.
+            if assigned[k] {
+                continue;
+            }
+            for side in [k - 1, k + 1] {
+                if written(side).is_some()
+                    && let Some(Tok::UserVar(name)) = tokens.get(side).map(|t| &t.tok)
+                    && let Some(text) = env.user_variable(name).text()
+                {
+                    edits.push((side, text));
+                }
+            }
+            if let Some(value) = tokens.get(k + 1)
+                && alone(k + 1)
+                && let Some(of) = before(k)
+                && let Some(text) = string_as_number(value, &of, env)
+            {
+                edits.push((k + 1, text));
+            }
+            if alone(k - 1)
+                && begins(k - 1)
+                && let Some(of) = after(k + 1)
+                && let Some(text) = string_as_number(&tokens[k - 1], &of, env)
+            {
+                edits.push((k - 1, text));
+            }
+            continue;
+        }
+        let (within, between) = (t.is_word("IN"), t.is_word("BETWEEN"));
+        if !within && !between {
+            continue;
+        }
+        let end = if tokens[k - 1].is_word("NOT") { k - 1 } else { k };
+        let Some(of) = scope.own_column_ending(end).filter(|c| number(&c.ty) && !of_text(c.from)).map(|c| c.ty) else { continue };
+        let values: Vec<usize> = if between {
+            let and = (k + 2..k + 4).find(|&a| tokens.get(a).is_some_and(|t| t.is_word("AND")));
+            std::iter::once(k + 1).chain(and.map(|a| a + 1)).collect()
+        } else {
+            let Some(close) = tokens.get(k + 1).filter(|t| t.is_op("(")).and_then(|_| matching_paren(&tokens, k + 1)) else { continue };
+            // The list's own values, none of a call or a query in it.
+            let mut depth = 0i32;
+            let mut own = Vec::new();
+            for i in k + 1..close {
+                if tokens[i].is_op("(") {
+                    depth += 1;
+                } else if tokens[i].is_op(")") {
+                    depth -= 1;
+                } else if depth == 1 && (i == k + 2 || tokens[i - 1].is_op(",")) && (i + 1 == close || tokens[i + 1].is_op(",")) {
+                    own.push(i);
+                }
+            }
+            own
+        };
+        for i in values {
+            if let Some(value) = tokens.get(i)
+                && alone(i)
+                && let Some(text) = string_as_number(value, &of, env)
+            {
+                edits.push((i, text));
+            }
+        }
+    }
+    for (i, text) in edits {
+        tokens[i].tok = Tok::Num(text);
+    }
+    tokens
+}
+
 /// Rewrites the expressions above; see the module's text.
 pub(super) fn typed_expressions(tokens: Vec<Token>, env: &dyn Env) -> Vec<Token> {
     let head = tokens.first().and_then(|t| t.upper()).unwrap_or_default();
@@ -198,7 +414,7 @@ pub(super) fn typed_expressions(tokens: Vec<Token>, env: &dyn Env) -> Vec<Token>
     if !words && !conditions {
         return tokens;
     }
-    let scope = Scope { tokens: &tokens, env, relations: std::cell::OnceCell::new() };
+    let scope = Scope::new(&tokens, env);
     // (first token, one past the last, what stands there instead).
     let mut edits: Vec<(usize, usize, Vec<Token>)> = Vec::new();
     let replaced = |from: usize, to: usize, text: String| -> (usize, usize, Vec<Token>) {

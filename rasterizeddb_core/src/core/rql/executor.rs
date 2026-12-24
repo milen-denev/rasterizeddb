@@ -7598,6 +7598,10 @@ fn rewrite_payload(
                     ));
                 }
                 let from_default = given.as_deref().and_then(|literal| {
+                    // Without quotes a number, which no date takes.
+                    if crate::core::value_codec::number_for_a_date(&field.db_type, literal) {
+                        return None;
+                    }
                     // An unconstrained NUMERIC in the seventeen-byte slot
                     // keeps the default at the scale it is written with:
                     // `ADD COLUMN v NUMERIC DEFAULT 1.5` on a table with rows

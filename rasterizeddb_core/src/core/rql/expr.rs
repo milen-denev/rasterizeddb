@@ -11876,6 +11876,21 @@ pub fn cast(value: Value, target: &DbType) -> Result<Value, String> {
     if let Value::Data { bytes, .. } = &value {
         if let Some(rendered) = crate::core::rql::subquery::value_to_literal(&db_type, bytes) {
             let unquoted = crate::core::value_codec::unquote_sql(&rendered).to_string();
+            // PostgreSQL casts no number to a date. The digits of one are a
+            // date only as text: `2024.183` is a day of 2024 there. MySQL and
+            // SQL Server do cast one.
+            if !crate::core::statement_clock::front_end()
+                && (crate::core::value_codec::number_for_a_date(target, &unquoted)
+                    || (*target == DbType::DATE
+                        && matches!(
+                            db_type,
+                            DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::U8 | DbType::U16 | DbType::U32 | DbType::U64
+                                | DbType::F32 | DbType::F64 | DbType::DECIMAL
+                        )))
+            {
+                let name = crate::core::value_codec::pg_input_type_name;
+                return Err(format!("cannot cast type {} to {}", name(&db_type), name(target)));
+            }
             // A number into an integer rounds half away from zero, as
             // PostgreSQL's `numeric_int4` does (`2.5::int` is 3, and so is a
             // jsonb `2.5`). Only text is read by the integer input, which has
@@ -12924,6 +12939,21 @@ mod tests {
         let e = parse("CASE WHEN NOT v = 1 THEN 1 ELSE 0 END", &s).unwrap();
         for (v, want) in [(Some(1), 0), (Some(2), 1), (None, 0)] {
             assert_eq!(as_i64(&eval(&e, &row_with(v, ""), &s).unwrap()), Some(want), "{v:?}");
+        }
+    }
+
+    /// A number is cast to no date, whatever day its digits write.
+    #[test]
+    fn no_number_is_cast_to_a_date() {
+        let cast = |text: &str| parse(text, &[]).and_then(|e| eval(&e, &Row::default(), &[]));
+        for sql in ["2024.183::date", "CAST(2024.183 AS date)", "20240701::date", "(2024.183::float8)::date"] {
+            assert!(cast(sql).is_err_and(|e| e.contains("cannot cast type ") && e.ends_with(" to date")), "{sql}");
+        }
+        for sql in ["2024.183::timestamp", "2024.183::timestamptz"] {
+            assert!(cast(sql).is_err_and(|e| e.contains("cannot cast type ") && e.contains(" to timestamp")), "{sql}");
+        }
+        for sql in ["'2024.183'::date", "2024.183::text::date", "'20240701'::date"] {
+            assert_eq!(as_text(&cast(sql).unwrap()), "2024-07-01", "{sql}");
         }
     }
 

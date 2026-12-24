@@ -60,6 +60,7 @@ mod temp_tables;
 pub(crate) mod gateway_report;
 mod session_values;
 mod set_config;
+mod setting_values;
 mod advisory;
 mod signal;
 mod called_values;
@@ -4176,6 +4177,8 @@ struct SessionState {
     zone: crate::core::session_zone::SessionZone,
     /// `rdb.front_end` (`statement_clock::FRONT_END_PARAMETER`), as `zone`.
     front_end: bool,
+    /// `rdb.lenient_booleans` (`statement_clock::BOOLEANS_PARAMETER`).
+    lenient_booleans: bool,
     /// The session serves a native-protocol connection, whose messages are
     /// one answer to one request: nothing can be read from the client while
     /// a statement runs, and nothing sent to it between requests.
@@ -4787,6 +4790,7 @@ impl SessionState {
             report_due: false,
             zone: Default::default(),
             front_end: false,
+            lenient_booleans: false,
             native: false,
             error_text: String::new(),
             error_base: Some(0),
@@ -4868,16 +4872,16 @@ impl SessionState {
     /// from its settings whether it runs for a MySQL or SQL Server client.
     fn read_zone(&mut self) {
         let login = self.startup_settings.4.unwrap_or_default();
-        let was = (self.zone, self.front_end);
+        let was = (self.zone, self.front_end, self.lenient_booleans);
         self.zone = match self.settings.get("timezone") {
             Some(name) => crate::core::session_zone::parse(name).map_or(login, |(zone, _)| zone),
             None => login,
         };
-        self.front_end = self
-            .settings
-            .get(crate::core::statement_clock::FRONT_END_PARAMETER)
-            .is_some_and(|v| v.trim_matches('\'').eq_ignore_ascii_case("on"));
-        if was != (self.zone, self.front_end) {
+        let says = |key: &str| self.settings.get(key).is_some_and(|v| v.trim_matches('\'').eq_ignore_ascii_case("on"));
+        let (front_end, booleans) =
+            (says(crate::core::statement_clock::FRONT_END_PARAMETER), says(crate::core::statement_clock::BOOLEANS_PARAMETER));
+        (self.front_end, self.lenient_booleans) = (front_end, booleans);
+        if was != (self.zone, front_end, booleans) {
             // A learned parse may hold a constant as the old zone, or the
             // other kind of client, read it.
             self.text_shapes.clear();
@@ -4888,9 +4892,14 @@ impl SessionState {
         }
         crate::core::session_zone::set_session(self.zone);
         crate::core::statement_clock::ask_front_end(self.front_end);
+        crate::core::statement_clock::ask_lenient_booleans(self.lenient_booleans);
         #[cfg(feature = "sharding")]
         if let Some(session) = current_session_cancel() {
-            *session.read_by.lock().unwrap_or_else(|e| e.into_inner()) = (self.zone, crate::core::statement_clock::session_front_end());
+            *session.read_by.lock().unwrap_or_else(|e| e.into_inner()) = (
+                self.zone,
+                crate::core::statement_clock::session_front_end(),
+                crate::core::rql::aggregate::booleans_are_numbers(),
+            );
         }
     }
 
@@ -5438,6 +5447,7 @@ where
     // standard strings they mean, so describing, inlining and executing it all
     // read one kind of literal; see `sql_scan`.
     let signal = long_text_signal(state, &query);
+    let began = std::time::Instant::now();
     let read = reading(signal, || {
         let (query, failed) = match crate::core::sql_scan::normalize_string_literals(&query) {
             Ok(std::borrow::Cow::Borrowed(_)) => (query, None),
@@ -5461,7 +5471,11 @@ where
     });
     let (query, failed) = match read {
         Ok(read) => read,
-        Err(message) => (String::new(), Some((sqlstate_for(&message), message))),
+        Err(message) => {
+            let (_, at) = read_cstring_owned(payload, 0)?;
+            let (query, _) = read_cstring_owned(payload, at)?;
+            return fail_unrun(state, stream, began, &query, &message).await;
+        }
     };
     if let Some((code, message)) = failed {
         return fail_statement(state, stream, code, &message).await;
@@ -5655,10 +5669,11 @@ where
         if let Some(info) = state.statements.get_mut(&stmt) {
             let known = matches!(&info.text_slots, Some((at, slots)) if *at == generation && slots.len() == params.len());
             if !known {
-                let read = reading(signal, || param_infer::literal_types(database, cursors::query_of(&info.sql), params.len()));
+                let (began, sql) = (std::time::Instant::now(), info.sql.clone());
+                let read = reading(signal, || param_infer::literal_types(database, cursors::query_of(&sql), params.len()));
                 let mut slots = match read {
                     Ok(slots) => slots,
-                    Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await,
+                    Err(e) => return fail_unrun(state, stream, began, &sql, &e).await,
                 };
                 // MySQL and SQL Server compare their numbers by rules of their
                 // own: only a text column's value is read as text for them.
@@ -5687,10 +5702,11 @@ where
         let placed: Vec<Option<i32>> = match &info.inferred_oids {
             Some(oids) => oids.iter().map(|o| (*o != 0).then_some(*o)).collect(),
             None => {
-                let signal = long_text_signal(state, &info.sql);
-                match reading(signal, || param_infer::infer_where_placed(database, cursors::query_of(&info.sql), &[])) {
+                let (began, sql) = (std::time::Instant::now(), info.sql.clone());
+                let signal = long_text_signal(state, &sql);
+                match reading(signal, || param_infer::infer_where_placed(database, cursors::query_of(&sql), &[])) {
                     Ok(placed) => placed,
-                    Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await,
+                    Err(e) => return fail_unrun(state, stream, began, &sql, &e).await,
                 }
             }
         };
@@ -5710,9 +5726,10 @@ where
     if large_values::any(&params)
         && let Some(info) = state.statements.get(&stmt)
     {
-        let signal = long_text_signal(state, &info.sql);
-        if let Err(e) = reading(signal, || large_values::read_text(database, &info.sql, &mut params)) {
-            return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+        let (began, sql) = (std::time::Instant::now(), info.sql.clone());
+        let signal = long_text_signal(state, &sql);
+        if let Err(e) = reading(signal, || large_values::read_text(database, &sql, &mut params)) {
+            return fail_unrun(state, stream, began, &sql, &e).await;
         }
     }
 
@@ -5722,13 +5739,17 @@ where
     // PostgreSQL's sequence (slice B8, the pgjdbc and npgsql replays).
     // Execute checks again, for a change landing between Bind and Execute.
     if state.told_shape_mode(&stmt) == Some(ShapeChangeMode::Error) {
+        let began = std::time::Instant::now();
         match stale_in_error_mode(database, state, &stmt, &params).await? {
             Ok(false) => {}
             Ok(true) => {
                 state.note_shape_refused(&stmt);
                 return fail_statement(state, stream, "0A000", CACHED_PLAN_CHANGED).await;
             }
-            Err(reason) => return fail_stopped(state, stream, reason).await,
+            Err(reason) => {
+                let sql = state.statements.get(&stmt).map(|info| info.sql.clone());
+                return fail_stopped(state, stream, began, sql.as_deref().unwrap_or_default(), reason).await;
+            }
         }
     }
 
@@ -5863,16 +5884,42 @@ async fn until_stopped<T>(
 }
 
 /// Answers with the error of a description that was asked to stop.
-async fn fail_stopped<S>(
+fn fail_stopped<S>(
     state: &mut SessionState,
     stream: &mut S,
+    began: std::time::Instant,
+    sql: &str,
     reason: crate::core::cancel::CancelReason,
-) -> io::Result<()>
+) -> OnTheHeap<impl std::future::Future<Output = io::Result<()>>>
 where
     S: AsyncWrite + Unpin,
 {
-    let message = reason.eval_error().as_str();
-    fail_statement(state, stream, sqlstate_for(message), message).await
+    fail_unrun(state, stream, began, sql, reason.eval_error().as_str())
+}
+
+/// Answers with the error that ended a statement before it ran, while its
+/// text was read or described since `began`. `SHOW QUERIES` lists it as it
+/// lists one that was ended as it ran.
+fn fail_unrun<S>(
+    state: &mut SessionState,
+    stream: &mut S,
+    began: std::time::Instant,
+    sql: &str,
+    message: &str,
+) -> OnTheHeap<impl std::future::Future<Output = io::Result<()>>>
+where
+    S: AsyncWrite + Unpin,
+{
+    note_unrun(state, began, sql, message);
+    fail_statement(state, stream, sqlstate_for(message), message)
+}
+
+/// [`fail_unrun`]'s record in the statement log.
+fn note_unrun(state: &SessionState, began: std::time::Instant, sql: &str, message: &str) {
+    #[cfg(feature = "query_stats")]
+    crate::core::query_stats::never_ran(began, sql, &state.database_name, &state.principal.name, message, sqlstate_for(message));
+    #[cfg(not(feature = "query_stats"))]
+    let _ = (state, began, sql, message);
 }
 
 /// One signal, so one time limit, for a whole Describe of a statement that
@@ -5903,6 +5950,7 @@ where
     S: AsyncWrite + Unpin,
 {
     // Describe payload: byte ('S'|'P'), cstring name
+    let began = std::time::Instant::now();
     if payload.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -6004,7 +6052,7 @@ where
         let scratch = if (param_oids.is_empty() || param_oids.contains(&0)) && has_placeholder(read) {
             match param_scratch_relations(database, state, read).await? {
                 Ok(found) => found,
-                Err(reason) => return fail_stopped(state, stream, reason).await,
+                Err(reason) => return fail_stopped(state, stream, began, &sql, reason).await,
             }
         } else {
             Vec::new()
@@ -6020,7 +6068,7 @@ where
         let reported = param_infer::infer(database, &domain_free, &param_oids, &scratch);
         // The domains' catalogue may have gone unread for it.
         if let Some(reason) = crate::core::cancel::tripped() {
-            return fail_stopped(state, stream, reason).await;
+            return fail_stopped(state, stream, began, &sql, reason).await;
         }
         send_parameter_description(stream, &reported).await?;
         if let Some(info) = state.statements.get_mut(&stmt_name) {
@@ -6038,7 +6086,7 @@ where
     // placeholder is described at its parameter's type.
     let description = match description_now(database, state, &stmt_name, kind, &sql, &bound, generation).await? {
         Ok(description) => description,
-        Err(reason) => return fail_stopped(state, stream, reason).await,
+        Err(reason) => return fail_stopped(state, stream, began, &sql, reason).await,
     };
 
     // Try to produce RowDescription for SELECT; otherwise NoData.
@@ -7169,13 +7217,14 @@ where
     // check after the build stays, for a change landing while the statement
     // waits for its locks.
     if matches!(told, Some((ShapeChangeMode::Error, _))) {
+        let began = std::time::Instant::now();
         match stale_in_error_mode(database, state, &stmt_name, &params).await? {
             Ok(false) => {}
             Ok(true) => {
                 state.note_shape_refused(&stmt_name);
                 return fail_statement(state, stream, "0A000", CACHED_PLAN_CHANGED).await;
             }
-            Err(reason) => return fail_stopped(state, stream, reason).await,
+            Err(reason) => return fail_stopped(state, stream, began, query, reason).await,
         }
         // Found still good at a later epoch, the told epoch moved: read it
         // again.
@@ -13731,6 +13780,24 @@ where
     if let Some(parsed) = sql_prepare::parse(stmt) {
         return run_sql_prepare(database, state, stream, parsed, result_formats, omit_description).await;
     }
+    // `EXPLAIN EXECUTE p(1)` is an `EXPLAIN` of what `p` runs with it.
+    if let Some((explain, execute)) = sql_prepare::explained(stmt) {
+        if crate::core::stack_limit::low_for_a_statement() {
+            return fail_statement(state, stream, crate::core::stack_limit::SQLSTATE, crate::core::stack_limit::MESSAGE).await;
+        }
+        let text = match sql_prepare::parse(execute) {
+            Some(Ok(sql_prepare::SqlPrepare::Execute { name, args })) => bound_statement(state, &name, &args),
+            Some(Err(e)) => Err(("42601", e)),
+            _ => Err(("42601", "syntax error in EXPLAIN EXECUTE".to_string())),
+        };
+        return match text {
+            Ok(text) => {
+                let text = format!("{explain}{}", crate::core::sql_scan::after_leading_comments(&text));
+                Box::pin(execute_inner_statement(database, state, stream, &text, result_formats, omit_description)).await
+            }
+            Err((code, message)) => fail_statement(state, stream, code, &message).await,
+        };
+    }
     // `DECLARE`, `FETCH`, `MOVE`, `CLOSE` (`cursors`): before any rewrite, as
     // the query is run as a statement of its own.
     if let Some(parsed) = cursors::parse(stmt) {
@@ -17403,7 +17470,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if m.starts_with("cannot cast type void to ")
         || m.starts_with("cannot cast type boolean to ")
         || has("cannot cast type bit")
-        || (m.starts_with("cannot cast type ") && m.ends_with(" to boolean"))
+        || (m.starts_with("cannot cast type ") && (m.ends_with(" to boolean") || m.ends_with(" to date") || m.contains(" to timestamp")))
     {
         return "42846";
     }
@@ -18169,6 +18236,7 @@ where
     // Escape and dollar-quoted strings become standard strings before the
     // splitter or anything after it reads the text; see `sql_scan`.
     type Split<'a> = (std::borrow::Cow<'a, str>, Vec<String>);
+    let began = std::time::Instant::now();
     let read = reading(long_text_signal(state, query), || -> Result<Split<'_>, (&'static str, String)> {
         let text = crate::core::sql_scan::normalize_string_literals(query).map_err(|e| ("22025", e))?;
         let refused = crate::core::stack_limit::refuse_nesting(text.as_bytes())
@@ -18186,7 +18254,11 @@ where
             }
         }
     });
-    let (normalized, statements) = match read.unwrap_or_else(|message| Err((sqlstate_for(&message), message))) {
+    let read = read.unwrap_or_else(|message| {
+        note_unrun(state, began, query, &message);
+        Err((sqlstate_for(&message), message))
+    });
+    let (normalized, statements) = match read {
         Ok(read) => read,
         Err((code, message)) => {
             fail_statement(state, stream, code, &message).await?;
@@ -20338,6 +20410,14 @@ fn set_config_call(stmt: &str) -> Option<(String, String, bool)> {
     Some((name, text(value)?, local))
 }
 
+/// The statement `EXECUTE name(args)` runs.
+fn bound_statement(state: &SessionState, name: &str, args: &[String]) -> Result<String, (&'static str, String)> {
+    match state.sql_prepared.get(name) {
+        Some(prepared) => sql_prepare::bind(name, prepared, args),
+        None => Err(("26000", format!("prepared statement \"{name}\" does not exist"))),
+    }
+}
+
 /// Runs a `PREPARE`, `EXECUTE` or `DEALLOCATE` (`sql_prepare`).
 async fn run_sql_prepare<S>(
     database: &Arc<Database>,
@@ -20396,10 +20476,11 @@ where
             send_command_complete(stream, "DEALLOCATE").await
         }
         SqlPrepare::Execute { name, args } => {
-            let Some(prepared) = state.sql_prepared.get(&name).cloned() else {
-                return fail_statement(state, stream, "26000", &format!("prepared statement \"{name}\" does not exist")).await;
-            };
-            let text = match sql_prepare::bind(&name, &prepared, &args) {
+            // What it runs may run a prepared statement in its turn.
+            if crate::core::stack_limit::low_for_a_statement() {
+                return fail_statement(state, stream, crate::core::stack_limit::SQLSTATE, crate::core::stack_limit::MESSAGE).await;
+            }
+            let text = match bound_statement(state, &name, &args) {
                 Ok(text) => text,
                 Err((code, message)) => return fail_statement(state, stream, code, &message).await,
             };
@@ -21047,22 +21128,26 @@ where
         fail_statement(state, stream, "42501", &message).await?;
         return Ok(true);
     }
+    let refused = setting_values::refused(stmt, key);
     // `SET LOCAL` outside a block has nothing to be local to but its own
     // statement: PostgreSQL warns, and the session keeps what it had.
     if local && state.transaction.is_none() {
         send_notice(stream, "25P01", "SET LOCAL can only be used in transaction blocks").await?;
         if !state.settings_scope {
             // Nothing is set, and a value that is none is refused all the same.
-            if key == "timezone"
-                && let Err(e) = crate::core::session_zone::read_set(stmt.trim())
-            {
-                let code = if e.starts_with("syntax") { "42601" } else { "22023" };
-                fail_statement(state, stream, code, &e).await?;
+            let zone = if key == "timezone" { crate::core::session_zone::read_set(stmt.trim()).err() } else { None };
+            let zone = zone.map(|e| (if e.starts_with("syntax") { "42601" } else { "22023" }, e));
+            if let Some((code, message)) = zone.or(refused) {
+                fail_statement(state, stream, code, &message).await?;
                 return Ok(true);
             }
             send_command_complete(stream, "SET").await?;
             return Ok(true);
         }
+    }
+    if let Some((code, message)) = refused {
+        fail_statement(state, stream, code, &message).await?;
+        return Ok(true);
     }
     // Asked again for what `set_config` sets, whose value may be computed.
     if let Some((code, message)) = set_config::too_long(stmt, crate::core::policy_hooks::installed()) {

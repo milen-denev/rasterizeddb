@@ -290,9 +290,18 @@ pub(crate) fn read_clock(text: &str) -> Option<(i64, Option<i64>)> {
         let wall = wall_of(us);
         return Some((wall.rem_euclid(DAY_US), Some((wall - us) / 1_000_000)));
     }
-    let parts = take_apart(&text, true)?;
+    // `j2460311 10:00`: the day it is written after, for its zone.
+    let (julian, text) = match text.split_once(' ') {
+        Some((day, rest)) if !statement_clock::front_end() => match julian_day(day) {
+            Some(day) => (Some(day), rest.strip_suffix(" bc").or_else(|| rest.strip_suffix(" ad")).unwrap_or(rest)),
+            None => (None, text.as_str()),
+        },
+        _ => (None, text.as_str()),
+    };
+    let parts = take_apart(text, true)?;
     parts.clock?;
-    if parts.day.is_some() || !(parts.date.is_empty() || whole_date(&parts.date)) {
+    let dated = !parts.date.is_empty();
+    if parts.day.is_some() || (dated && (julian.is_some() || !whole_date(&parts.date))) {
         return None;
     }
     let us = parts.time()?;
@@ -300,16 +309,26 @@ pub(crate) fn read_clock(text: &str) -> Option<(i64, Option<i64>)> {
         None => None,
         Some(Zone::Fixed(east)) => Some(east),
         Some(zone) => {
-            if parts.date.is_empty() {
-                return None;
-            }
-            let day = crate::core::pg_types::parse_written_date(&parts.date.join(" "))?;
-            let days = i64::from(day) + i64::from(crate::core::pg_types::PG_EPOCH_DAYS);
+            let days = match julian {
+                Some(days) => days,
+                None if dated => {
+                    let day = crate::core::pg_types::parse_written_date(&parts.date.join(" "))?;
+                    i64::from(day) + i64::from(crate::core::pg_types::PG_EPOCH_DAYS)
+                }
+                None => return None,
+            };
             let wall = days.checked_mul(DAY_US)?.checked_add(us)?;
             Some((wall - shift_zone(wall, &zone, false).ok()?) / 1_000_000)
         }
     };
     Some((us, east))
+}
+
+/// `J2460311`, a day by its Julian number, in days since 1970. Read before a
+/// time of day alone.
+pub(crate) fn julian_day(word: &str) -> Option<i64> {
+    let digits = word.strip_prefix(['j', 'J']).filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))?;
+    digits.parse::<i32>().ok().map(|n| i64::from(n) - 2_440_588)
 }
 
 /// Whether the words are a date with nothing missing: a number after them is
@@ -331,7 +350,7 @@ fn take_apart(text: &str, alone: bool) -> Option<Parts<'_>> {
         .next()
         .is_some_and(|w| w.starts_with(|c: char| c.is_ascii_alphabetic()) && w.contains('/'));
     let day_before = |date: &[&str]| {
-        matches!(date, [day] if to_a_zone && text.starts_with(*day) && day.contains(['-', '/']) && whole_date(date))
+        matches!(date, [day] if to_a_zone && text.starts_with(*day) && day.contains(['-', '/', '.']) && whole_date(date))
     };
     // `2024-183 1000 Europe/Sofia`: a year and its day, not twenty past eight
     // with an offset.
@@ -341,7 +360,7 @@ fn take_apart(text: &str, alone: bool) -> Option<Parts<'_>> {
         let mut rest = word;
         if let Some(at) = word.find('t')
             && word[..at].len() >= 6
-            && word[..at].bytes().all(|b| b.is_ascii_digit() || b"-/".contains(&b))
+            && word[..at].bytes().all(|b| b.is_ascii_digit() || b"-/.".contains(&b))
             && word[at + 1..].starts_with(|c: char| c.is_ascii_digit())
         {
             parts.date.push(&word[..at]);
