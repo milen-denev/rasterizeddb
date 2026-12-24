@@ -2029,8 +2029,17 @@ pub(super) async fn run_plpgsql_calls(
             if let Some(t) = state.transaction.as_mut() {
                 t.queried = true;
             }
-            let mut values = Vec::with_capacity(calls.len());
-            for call in &calls {
+            let mut values: Vec<Option<String>> = Vec::with_capacity(calls.len());
+            // A row query's calls are run once for all its columns
+            // (`sql_scan::row_assignments`).
+            let starts: Vec<usize> = calls.iter().map(|call| call.span.start).collect();
+            let same = crate::core::sql_scan::same_in_row_values(stmt, &starts);
+            for (n, call) in calls.iter().enumerate() {
+                if let Some(first) = same[n] {
+                    let value = values[first].clone();
+                    values.push(value);
+                    continue;
+                }
                 match Box::pin(run_function(database, state, &call.routine, &call.args, call.rows.as_ref())).await? {
                     Ok(v) => values.push(v),
                     Err(e) => {

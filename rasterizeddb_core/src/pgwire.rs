@@ -17852,7 +17852,9 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if has(" needs a unique column on ") && has(" to identify the rows it locks") {
         return "0A000";
     }
-    if has("more than one row returned by a subquery used as an expression") {
+    if has("more than one row returned by a subquery used as an expression")
+        || (has("a subquery used as a value returned ") && has(" rows, but must return at most one"))
+    {
         return "21000";
     }
     // `untranslatable_character`: `convert_to` of a character the target

@@ -924,6 +924,29 @@ impl Run<'_> {
         };
         let mut after = chosen.target.clone().unwrap_or_default();
         let mut known = true;
+        // The columns of a row query are read together: it is run once for
+        // them (`sql_scan::row_assignments`).
+        let mut together = std::collections::VecDeque::new();
+        if set.iter().any(|(_, e)| crate::core::sql_scan::next_row_value(e, 0).is_some()) {
+            let list: Vec<String> = set
+                .iter()
+                .filter(|(_, e)| !e.eq_ignore_ascii_case("DEFAULT"))
+                .filter_map(|(column, e)| field(self.fields, column).map(|f| (f, e)))
+                .enumerate()
+                .map(|(n, (f, e))| match cast_of(f) {
+                    Some(cast) => format!("CAST(({e}) AS {cast}) AS c{n}"),
+                    None => format!("{e} AS c{n}"),
+                })
+                .collect();
+            match query(self.database, state, &self.with.before(format!("SELECT {}", list.join(", ")))).await? {
+                Ok(rows) => {
+                    let mut row = rows.rows.into_iter().next().unwrap_or_default();
+                    row.resize(list.len(), None);
+                    together.extend(row);
+                }
+                Err(e) => return Ok(Err(failure(e))),
+            }
+        }
         for (column, expression) in set {
             if expression.eq_ignore_ascii_case("DEFAULT") {
                 known = false;
@@ -935,9 +958,12 @@ impl Run<'_> {
                 Some(cast) => format!("SELECT CAST(({expression}) AS {cast})"),
                 None => format!("SELECT {expression}"),
             };
-            let value = match query(self.database, state, &self.with.before(text)).await? {
-                Ok(rows) => rows.rows.into_iter().next().and_then(|r| r.into_iter().next()).flatten(),
-                Err(e) => return Ok(Err(failure(e))),
+            let value = match together.pop_front() {
+                Some(value) => value,
+                None => match query(self.database, state, &self.with.before(text)).await? {
+                    Ok(rows) => rows.rows.into_iter().next().and_then(|r| r.into_iter().next()).flatten(),
+                    Err(e) => return Ok(Err(failure(e))),
+                },
             };
             chosen.set.push((column.clone(), literal(&value, cast_of(f))));
             if let Some(cell) = after.iter_mut().find(|(name, _)| name.eq_ignore_ascii_case(&column)) {

@@ -270,8 +270,11 @@ fn rewrite_select_inner(sql: &str) -> Result<String, String> {
         let Some(from) = find_keyword(&current, "FROM", 0) else {
             return refuse("no FROM");
         };
-        let text = sub.inner_sql.trim().to_string();
-        let reused = same_answer(&text)
+        // The columns a row query sets read one join, whatever it calls
+        // (`sql_scan::row_assignments`).
+        let row_value = crate::core::sql_scan::row_value_at(&sub.inner_sql);
+        let text = row_value.as_ref().map_or_else(|| sub.inner_sql.trim().to_string(), |(_, row)| row.clone());
+        let reused = (row_value.is_some() || same_answer(&text))
             .then(|| joined.iter().find(|(t, _)| *t == text).map(|(_, a)| a.clone()))
             .flatten();
         let reused_value = reused.as_ref().and_then(|_| values.iter().find(|(t, _)| *t == text).map(|(_, v)| v.clone()));
@@ -295,11 +298,15 @@ fn rewrite_select_inner(sql: &str) -> Result<String, String> {
         };
         let value = match (into, &reused_value) {
             (Some(at), _) => format!("{VALUE}{}", merged[at].3.len() + 1),
+            _ if row_value.is_some() => format!("__row_value{}", row_value.as_ref().map_or(1, |(column, _)| *column)),
             (None, Some(v)) => v.clone(),
             (None, None) => VALUE.to_string(),
         };
         values.push((text.clone(), value.clone()));
-        let (body, label) = value_body(&sub.inner_sql)?;
+        let (body, label) = match &row_value {
+            Some((_, row)) => (row.clone(), "?column?".to_string()),
+            None => value_body(&sub.inner_sql)?,
+        };
         // A whole select item with no alias of its own keeps the subquery's
         // name for its column, as PostgreSQL names it (`max`).
         let before = current[..sub.start].trim_end();
@@ -1213,6 +1220,16 @@ fn rewrite_update_body(sql: &str, set_at: usize, key: &[String]) -> Result<Strin
             || crate::core::rql::subquery::find_correlated_scalar_subquery(&format!("SELECT {value} FROM {table} {alias}"))
                 .is_some()
         {
+            // One that may answer otherwise each time is run for every row,
+            // not for the values it reads of them alone, which two rows may
+            // share: with the key it reads what no other row has.
+            let own = match crate::core::sql_scan::row_value_at(value.strip_prefix('(').and_then(|v| v.strip_suffix(')')).unwrap_or("")) {
+                Some((_, row)) if crate::core::sql_scan::may_answer_anew(&row) => {
+                    Some(format!("{} WHERE {alias}.{} IS NOT NULL)", &value[..value.len() - 1], ident(&key[0])))
+                }
+                _ => None,
+            };
+            let value = own.as_deref().unwrap_or(value);
             values.push(format!("{value} AS __c{i}"));
             sets.push(format!("{column} = __cu.__c{i}"));
         } else {

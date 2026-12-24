@@ -1491,8 +1491,10 @@ pub(crate) fn contains_aggregate_call(item: &str) -> bool {
 /// `SET (a, b) = (SELECT p, q FROM …)` is `SET a = (SELECT p FROM …), b =
 /// (SELECT q FROM …)`. Each subquery is read under the statement's one
 /// snapshot, so the columns come from the same row; more than one row is the
-/// error a scalar subquery's is, as PostgreSQL's is. A volatile function in
-/// it runs once per column rather than once.
+/// error a scalar subquery's is, as PostgreSQL's is. One that may answer
+/// otherwise a second time, or give another row (`row_query_runs_once`), is
+/// written whole for every column, each naming its own of the one row
+/// ([`row_value_at`]), and those who run it run it once.
 ///
 /// `Ok(None)` when the statement has none; 42601's message when a side has
 /// a different number of items than the other, as PostgreSQL refuses it.
@@ -1514,6 +1516,8 @@ pub fn row_assignments(sql: &str) -> Result<Option<String>, String> {
         return Ok(None);
     }
     let mut changed = false;
+    // How many were written whole.
+    let mut whole_queries = 0usize;
     let mut out_items: Vec<String> = Vec::new();
     // The subqueries written so far, one per column; more than this ends it.
     let most = crate::core::stack_limit::most_text(sql.len());
@@ -1558,21 +1562,29 @@ pub fn row_assignments(sql: &str) -> Result<Option<String>, String> {
             // A list mixing aggregates with plain values is one aggregate row
             // (`SELECT max(n), 'z' FROM t`): split, the plain item was read
             // once per row of t ("returned 2 rows") or not at all when t had
-            // none. Read through a derived table instead, still once per
-            // column, which keeps the row whole.
+            // none. Read through a derived table instead, which keeps the
+            // row whole.
             let aggregate = |item: &str| contains_aggregate_call(item);
             let mixed = items.iter().any(|i| aggregate(i))
                 && items.iter().any(|i| !aggregate(i))
                 && find_keyword(tail, "GROUP", 0).is_none();
-            if mixed {
+            let once = row_query_runs_once(inner, tail);
+            if mixed || once {
+                let by_place;
+                let tail = if once {
+                    by_place = order_by_places(&items, tail);
+                    by_place.as_str()
+                } else {
+                    tail
+                };
+                // Two that read alike are still run apart.
+                whole_queries += 1;
+                let group = if whole_queries == 1 { String::new() } else { whole_queries.to_string() };
                 let named: Vec<String> = items
                     .iter()
                     .enumerate()
                     .map(|(n, item)| {
-                        let value = match find_keyword(item, "AS", 0) {
-                            Some(at) => item[..at].trim(),
-                            None => item.trim(),
-                        };
+                        let value = crate::core::rql::lexer_query::split_alias(item.trim()).0.trim();
                         // (Not `__rdb_…`: the role guard would take the
                         // name for a catalogue's.)
                         format!("{value} AS __row_value{}", n + 1)
@@ -1585,7 +1597,7 @@ pub fn row_assignments(sql: &str) -> Result<Option<String>, String> {
                 for (n, column) in columns.iter().enumerate() {
                     crate::core::cancel::text_read(each);
                     out_items.push(format!(
-                        "{column} = (SELECT __row_value{} FROM (SELECT {named} {tail}) AS __row_values)",
+                        "{column} = (SELECT __row_value{} FROM (SELECT {named} {tail}) AS __row_values{group})",
                         n + 1
                     ));
                 }
@@ -1617,6 +1629,146 @@ pub fn row_assignments(sql: &str) -> Result<Option<String>, String> {
         return Ok(None);
     }
     Ok(Some(format!("{} {} {}", sql[..list_start].trim_end(), out_items.join(", "), sql[list_end..].trim_start())))
+}
+
+/// Whether a row query (`inner`, its text from the `FROM` on `tail`) has to
+/// be run once for all the columns it sets: it may answer otherwise a second
+/// time, or which of its rows it gives is not fixed by its text, or one item
+/// of it is not a query of its own.
+fn row_query_runs_once(inner: &str, tail: &str) -> bool {
+    use crate::core::rql::join::find_keyword;
+    let words = ["LIMIT", "OFFSET", "FETCH", "ORDER", "UNION", "INTERSECT", "EXCEPT"];
+    let reads = starts_with_keyword(tail.trim_start(), "FROM");
+    starts_with_keyword(inner[6..].trim_start(), "DISTINCT")
+        || words.iter().any(|w| (reads || *w != "LIMIT") && find_keyword(tail, w, 0).is_some())
+        || may_answer_anew(inner)
+}
+
+/// Whether `text` calls a function that may answer otherwise when it is
+/// called again, or act twice: a volatile one of PostgreSQL's, or one that is
+/// not known here, which may be a user's.
+pub(crate) fn may_answer_anew(text: &str) -> bool {
+    use crate::core::rql::{correlated, expr, generated, replicated_values};
+    const CLAUSES: &[&str] = &[
+        "over", "filter", "within", "group", "by", "having", "then", "else", "when", "case", "between", "like", "ilike", "some",
+        "array", "row", "using", "join", "lateral", "distinct", "union", "intersect", "except", "limit", "offset", "with", "extract",
+        "numeric", "decimal", "varchar", "char", "bpchar", "bit", "interval", "time", "timestamp", "timestamptz", "partition",
+    ];
+    // (A quoted name that is called is none of ours.)
+    text.contains("\"(")
+        || replicated_values::calls_volatile(text)
+        || generated::moves_a_sequence(text)
+        || !correlated::same_answer(text)
+            && generated::words_of(text).iter().filter(|(_, called)| *called).any(|(word, _)| {
+                !correlated::same_answer(&format!("{word}()"))
+                    && !expr::is_function(word)
+                    && !contains_aggregate_call(&format!("{word}()"))
+                    && !CLAUSES.iter().any(|c| c.eq_ignore_ascii_case(word))
+            })
+}
+
+/// `tail` with each term of its `ORDER BY` that is the name of one of `items`
+/// as that item's place: the items lose their names in a derived table.
+fn order_by_places(items: &[&str], tail: &str) -> String {
+    use crate::core::rql::join::find_keyword;
+    let Some(order) = find_keyword(tail, "ORDER", 0) else { return tail.to_string() };
+    let Some(by) = find_keyword(tail, "BY", order).map(|at| at + 2) else { return tail.to_string() };
+    let end = ["LIMIT", "OFFSET", "FETCH"].iter().filter_map(|w| find_keyword(tail, w, by)).min().unwrap_or(tail.len());
+    let plain = |name: &str| match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+        Some(quoted) => quoted.replace("\"\"", "\""),
+        None => name.to_ascii_lowercase(),
+    };
+    let names: Vec<Option<String>> =
+        items.iter().map(|item| crate::core::rql::lexer_query::split_alias(item.trim()).1.map(|name| plain(name.trim()))).collect();
+    let terms: Vec<String> = split_top_level(&tail[by..end], b',')
+        .iter()
+        .map(|term| {
+            let term = term.trim();
+            let bytes = term.as_bytes();
+            let name_end = match bytes.first() {
+                Some(b'"') => quoted_end(bytes, 0, b'"'),
+                _ => bytes.iter().position(|b| !is_identifier_byte(*b)).unwrap_or(bytes.len()),
+            };
+            let rest = term[name_end..].trim_start();
+            let alone = rest.is_empty() || ["ASC", "DESC", "NULLS"].iter().any(|w| starts_with_keyword(rest, w));
+            let name = plain(&term[..name_end]);
+            match names.iter().position(|n| n.as_ref() == Some(&name)) {
+                Some(at) if alone => format!("{} {rest}", at + 1),
+                _ => term.to_string(),
+            }
+        })
+        .collect();
+    format!("{} {} {}", &tail[..by], terms.join(", "), &tail[end..])
+}
+
+/// One column's part of a row query written whole ([`row_assignments`]).
+pub(crate) struct RowValue {
+    /// Where it is, parentheses and all.
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    /// Which of the row's columns, the first being 1.
+    pub(crate) column: usize,
+    /// The query of the whole row, alike for each of its columns.
+    pub(crate) row: String,
+}
+
+/// The first part of a row query written whole that begins at `from` or
+/// later.
+pub(crate) fn next_row_value(sql: &str, from: usize) -> Option<RowValue> {
+    if !sql.contains(" AS __row_values") {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let mut i = from;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if bytes[i] == b'('
+            && let Some(end) = matching_close(sql, i)
+            && let Some((column, row)) = row_value_at(&sql[i + 1..end])
+        {
+            return Some(RowValue { start: i, end: end + 1, column, row });
+        }
+        i += 1;
+    }
+    None
+}
+
+/// For each of `at`, places in `sql` in their order, the earlier one that is
+/// the same place of the same row's query, written for another column.
+pub(crate) fn same_in_row_values(sql: &str, at: &[usize]) -> Vec<Option<usize>> {
+    let mut copies = Vec::new();
+    let mut from = 0;
+    while let Some(copy) = next_row_value(sql, from) {
+        from = copy.end;
+        copies.push(copy);
+    }
+    // (From the end: the columns' numbers may differ in length.)
+    let place = |at: usize| copies.iter().find(|c| (c.start..c.end).contains(&at)).map(|c| (c.end - at, c.row.as_str()));
+    let places: Vec<_> = at.iter().map(|at| place(*at)).collect();
+    places.iter().enumerate().map(|(n, own)| own.and_then(|own| places[..n].iter().position(|p| *p == Some(own)))).collect()
+}
+
+/// The column and the row's query of `inner`, `SELECT __row_value2 FROM
+/// (SELECT p AS __row_value1, q AS __row_value2 …) AS __row_values`; `None`
+/// for another query.
+pub(crate) fn row_value_at(inner: &str) -> Option<(usize, String)> {
+    let inner = inner.trim();
+    let list = inner.get(..6).filter(|w| w.eq_ignore_ascii_case("SELECT")).map(|_| inner[6..].trim_start())?;
+    let digits = list.strip_prefix("__row_value")?;
+    let end = digits.bytes().position(|b| !b.is_ascii_digit())?;
+    let column: usize = digits[..end].parse().ok()?;
+    let rest = digits[end..].trim_start();
+    if !starts_with_keyword(rest, "FROM") || !rest[4..].trim_start().starts_with('(') {
+        return None;
+    }
+    let mut names = Vec::new();
+    while [' ', ',', ')'].iter().any(|after| rest.contains(&format!(" AS __row_value{}{after}", names.len() + 1))) {
+        names.push(format!("__row_value{}", names.len() + 1));
+    }
+    (1..=names.len()).contains(&column).then(|| (column, format!("SELECT {} {rest}", names.join(", "))))
 }
 
 /// A `WINDOW` clause's named windows written into each `OVER` that names
@@ -8783,6 +8935,35 @@ mod row_assignment_tests {
                  b = (SELECT __row_value2 FROM (SELECT max(n) AS __row_value1, 'z' AS __row_value2 FROM e WHERE e.k > d.id) AS __row_values) WHERE id = 1"
             )
         );
+        // One whose row may be another the next time is written whole, and
+        // told as one row by its columns.
+        let text = row_assignments("UPDATE d SET (a, b) = (SELECT p, nx() AS z FROM e ORDER BY z DESC, p LIMIT 1), (c, e) = (SELECT p, nx() FROM e)")
+            .unwrap()
+            .unwrap();
+        let row = "FROM (SELECT p AS __row_value1, nx() AS __row_value2 FROM e ORDER BY 2 DESC, p LIMIT 1) AS __row_values)";
+        assert!(text.starts_with(&format!("UPDATE d SET a = (SELECT __row_value1 {row}, b = (SELECT __row_value2 {row}, c = ")), "{text}");
+        let mut found = Vec::new();
+        let mut from = 0;
+        while let Some(value) = super::next_row_value(&text, from) {
+            from = value.end;
+            found.push((value.column, value.row));
+        }
+        assert_eq!(found.iter().map(|f| f.0).collect::<Vec<_>>(), [1, 2, 1, 2], "{text}");
+        assert!(found[0].1 == found[1].1 && found[1].1 != found[2].1 && found[2].1 == found[3].1, "{text}");
+        let calls: Vec<usize> = text.match_indices("nx()").map(|(at, _)| at).collect();
+        assert_eq!(super::same_in_row_values(&text, &calls), [None, Some(0), None, Some(2)], "{text}");
+        assert!(found[0].1.starts_with("SELECT __row_value1, __row_value2 FROM (SELECT p AS"));
+        assert!(super::next_row_value("SELECT ' AS __row_values (SELECT __row_value1 FROM (', (SELECT p FROM e)", 0).is_none());
+        for (query, anew) in [
+            ("SELECT nx(), 1", true),
+            ("SELECT \"Nx\"(1), 1", true),
+            ("SELECT random(), 1", true),
+            ("SELECT nextval('s'), 1", true),
+            ("SELECT upper(a), count(*), 'nx()' FROM e WHERE a IN (1, 2) AND b = cast(c AS numeric(5, 2))", false),
+            ("SELECT to_char(a, 'YY'), string_agg(b, ',') FROM e", false),
+        ] {
+            assert_eq!(super::may_answer_anew(query), anew, "{query}");
+        }
         assert!(super::contains_aggregate_call("COUNT (*) + 1") && !super::contains_aggregate_call("'max(x)'") && !super::contains_aggregate_call("maxim(x)"));
         assert_eq!(
             row_assignments("UPDATE oc SET (n, s) = 1 WHERE TRUE").unwrap_err(),

@@ -506,3 +506,71 @@ async fn a_write_by_the_bytes_of_a_case_insensitive_column() {
     ok(&db, &mut s, "SELECT wf()").await;
     assert_eq!(cells(&db, &mut s, "SELECT id FROM wb_h ORDER BY id").await, ["1", "2", "3"]);
 }
+
+/// `SET (a, b) = (SELECT …)` takes its columns from one run of the query for
+/// a row, whatever it calls or picks; more than one row is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_assignment_runs_its_query_once() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE SEQUENCE sq",
+        "CREATE FUNCTION nx() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN nextval('sq'); END $$",
+        "CREATE FUNCTION n2() RETURNS int LANGUAGE plpgsql AS $$ DECLARE k int; BEGIN k := nextval('sq'); RETURN k; END $$",
+        "CREATE FUNCTION pass() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+        "CREATE TABLE src (id INT PRIMARY KEY, p INT, q INT)",
+        "INSERT INTO src SELECT g, g * 10, g * 100 FROM generate_series(1, 9) g",
+        "CREATE TABLE k (id INT PRIMARY KEY, g INT, x INT, y INT)",
+        "CREATE TABLE tr (id INT PRIMARY KEY, g INT, x INT, y INT)",
+        "CREATE TRIGGER t BEFORE UPDATE ON tr FOR EACH ROW EXECUTE FUNCTION pass()",
+        "CREATE TABLE n (id INT, g INT, x INT, y INT)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for t in ["k", "tr", "n"] {
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (1, 1), (2, 1), (3, 2)")).await;
+        let called = "SELECT last_value FROM sq";
+        // Uncorrelated: once for the statement.
+        for f in ["nx", "n2"] {
+            ok(&db, &mut s, &format!("SELECT {f}()")).await;
+            let before: i64 = cells(&db, &mut s, called).await[0].parse().unwrap();
+            ok(&db, &mut s, &format!("UPDATE {t} SET (x, y) = (SELECT s.n, s.n FROM (SELECT {f}() AS n) s)")).await;
+            let after = before + 1;
+            assert_eq!(cells(&db, &mut s, &format!("SELECT DISTINCT x, y FROM {t}")).await, [format!("{after},{after}")], "{t} {f}");
+            assert_eq!(cells(&db, &mut s, called).await, [after.to_string()], "{t} {f}");
+        }
+        for sql in [
+            "UPDATE $t SET (x, y) = (SELECT p, q FROM src ORDER BY random() LIMIT 1)",
+            "UPDATE $t SET (y, x) = (SELECT q, p FROM src WHERE id IN (SELECT id FROM src ORDER BY random() LIMIT 1))",
+            "MERGE INTO $t USING src ON $t.id = src.id WHEN MATCHED THEN UPDATE SET (x, y) = (SELECT p, q FROM src s ORDER BY random() LIMIT 1)",
+        ] {
+            for _ in 0..4 {
+                ok(&db, &mut s, &sql.replace("$t", t)).await;
+                assert_eq!(cells(&db, &mut s, &format!("SELECT count(*) FROM {t} WHERE y = x * 10")).await, ["3"], "{t} {sql}");
+            }
+        }
+        for (sql, answer) in [
+            ("UPDATE $t SET (x, y) = (SELECT p AS a, q z FROM src ORDER BY z DESC LIMIT 1)", "90,900"),
+            ("UPDATE $t SET (x, y) = (SELECT p, q FROM src ORDER BY 2 DESC LIMIT 1 OFFSET 1)", "80,800"),
+            ("UPDATE $t SET (x, y) = (SELECT DISTINCT p, q FROM src WHERE id = 7)", "70,700"),
+            ("UPDATE $t SET (x, y) = (SELECT p, q FROM src WHERE id = 6 UNION SELECT 60, 600)", "60,600"),
+            ("UPDATE $t SET (x, y) = (SELECT p, q FROM src WHERE id = 60 LIMIT 1)", "NULL,NULL"),
+        ] {
+            ok(&db, &mut s, &sql.replace("$t", t)).await;
+            assert_eq!(cells(&db, &mut s, &format!("SELECT DISTINCT x, y FROM {t}")).await, [answer], "{t} {sql}");
+        }
+        let two = format!("UPDATE {t} SET (x, y) = (SELECT nx(), p FROM src)");
+        assert_eq!(refused(&db, &mut s, &two).await.0, "21000", "{two}");
+    }
+    // One that reads the row, for each row: two of them share `g`.
+    ok(&db, &mut s, "UPDATE k SET (x, y) = (SELECT s.n, s.n FROM (SELECT nx() AS n) s WHERE k.g > 0)").await;
+    assert_eq!(cells(&db, &mut s, "SELECT count(DISTINCT x), count(*) FROM k WHERE x = y").await, ["3,3"]);
+    ok(&db, &mut s, "UPDATE k SET (x, y) = (SELECT p, q FROM src WHERE src.id > k.g ORDER BY random() LIMIT 1)").await;
+    assert_eq!(cells(&db, &mut s, "SELECT count(*) FROM k WHERE y = x * 10").await, ["3"]);
+    for sql in [
+        "INSERT INTO k VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET (x, y) = (SELECT s.n, s.n FROM (SELECT nx() AS n) s) RETURNING x = y",
+        "MERGE INTO k USING src ON k.id = src.id AND k.id = 1 WHEN MATCHED THEN UPDATE SET (x, y) = (SELECT s.n, s.n FROM (SELECT nx() AS n) s) RETURNING k.x = k.y",
+    ] {
+        assert_eq!(cells(&db, &mut s, sql).await, ["t"], "{sql}");
+    }
+}

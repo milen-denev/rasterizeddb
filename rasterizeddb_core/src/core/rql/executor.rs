@@ -3802,6 +3802,44 @@ pub async fn substitute_in_subqueries(
     }
 
     let mut current = sql.to_string();
+    // What stands for a value of `row_values`, and its place there.
+    const ROW_VALUE: &str = "__row_run";
+    // The columns a row query sets are one row's (`SET (a, b) = (SELECT …)`,
+    // `sql_scan::row_assignments`): it is run once, before anything in the
+    // copies of its text is run for one of them alone, and each copy names
+    // the value it stands for.
+    let mut row_values: Vec<(String, Vec<crate::core::row::row::Row>)> = Vec::new();
+    {
+        let mut runs: Vec<(String, Vec<crate::core::row::row::Row>)> = Vec::new();
+        let mut from = 0usize;
+        while let Some(found) = crate::core::sql_scan::next_row_value(&current, from) {
+            let inner_sql = current[found.start + 1..found.end - 1].trim().to_string();
+            from = found.start + 1;
+            // One that reads an outer row is joined to it (`rql::correlated`).
+            if subquery::find_scalar_subquery(&format!("SELECT ({inner_sql})")).map_or(true, |own| own.start != 7) {
+                continue;
+            }
+            let at = match runs.iter().position(|(row, _)| *row == found.row) {
+                Some(at) => at,
+                None => {
+                    let (rows, _) = Box::pin(run_subquery_scaled(&found.row, database, tx, SubqueryNeed::Scalar, true)).await?;
+                    runs.push((found.row.clone(), rows));
+                    runs.len() - 1
+                }
+            };
+            let mut rows = runs[at].1.clone();
+            for row in &mut rows {
+                let cell = row.columns.get(found.column - 1).cloned();
+                row.columns = cell.into_iter().collect();
+            }
+            let mut told = ToldCells::default();
+            cells_as_declared(&mut rows, &inner_sql, database, &mut told).await;
+            cells_of_kinds_told(&mut rows, &inner_sql, database, &mut told).await?;
+            let named = format!("(SELECT {ROW_VALUE}{})", row_values.len());
+            row_values.push((inner_sql, rows));
+            current = format!("{}{named}{}", &current[..found.start], &current[found.end..]);
+        }
+    }
     let write_statement = {
         let head = sql.trim_start();
         let word = head.get(..6).map(str::to_ascii_uppercase).unwrap_or_default();
@@ -4003,11 +4041,21 @@ pub async fn substitute_in_subqueries(
     // list then treats exactly like a written literal.
     let mut scalars_replaced = false;
     for _ in 0..MAX_SUBQUERIES {
-        let Some(found) = subquery::find_scalar_subquery(&current) else {
+        let Some(mut found) = subquery::find_scalar_subquery(&current) else {
             break;
         };
         // Two rows are enough to raise "more than one row".
-        let rows = run_subquery_for(&found.inner_sql, database, tx, SubqueryNeed::Scalar).await?;
+        let known = match found.inner_sql.strip_prefix("SELECT ").and_then(|v| v.strip_prefix(ROW_VALUE)) {
+            Some(n) if !row_values.is_empty() => n.parse::<usize>().ok().and_then(|n| row_values.get(n).cloned()),
+            _ => None,
+        };
+        let rows = match known {
+            Some((inner_sql, rows)) => {
+                found.inner_sql = inner_sql;
+                rows
+            }
+            None => run_subquery_for(&found.inner_sql, database, tx, SubqueryNeed::Scalar).await?,
+        };
         let document = crate::core::rql::cte::document_columns(&found.inner_sql, database)
             .first()
             .copied()
