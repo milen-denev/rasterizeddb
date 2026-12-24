@@ -55,6 +55,7 @@ pub(crate) mod apart;
 pub(crate) mod fills;
 pub(crate) mod keys;
 pub(crate) mod leave;
+pub(crate) mod regroup;
 pub(crate) mod carried;
 #[cfg(feature = "sharding_raft")]
 pub mod named;
@@ -1771,6 +1772,9 @@ pub struct Taken {
     /// the rows of the row files before any of these is written there, and
     /// takes each of these as it is.
     pub chosen: bool,
+    /// Whether these are the rows the condition holds for, and not all there
+    /// are, still to be asked it.
+    exact: bool,
     /// The rows of each group: a bit for each, not the byte a condition gives
     /// it, for they are held while millions of rows are written.
     hits: std::vec::IntoIter<(std::sync::Arc<GroupMeta>, Rows)>,
@@ -1854,6 +1858,7 @@ pub async fn mark_out(
         refuse_moved(&**table, &mut state, visibility)?;
     }
     let mut chosen = written.is_some_and(|(condition, _)| answers_anew(condition));
+    let mut exact = true;
     let mut named = named;
     let hits = match (written, named.as_deref_mut()) {
         (None, Some(named)) => rows_named(&**table, named, visibility).await?,
@@ -1874,6 +1879,7 @@ pub async fn mark_out(
                             return Err(io::Error::new(io::ErrorKind::Unsupported, e));
                         }
                         chosen = false;
+                        exact = false;
                         all
                     }
                 }
@@ -1911,7 +1917,7 @@ pub async fn mark_out(
             (g, rows)
         })
         .collect();
-    Ok(Taken { chosen, hits: hits.into_iter(), shape: RowShape::of(&table.schema.fields), _segment: segment })
+    Ok(Taken { chosen, exact, hits: hits.into_iter(), shape: RowShape::of(&table.schema.fields), _segment: segment })
 }
 
 /// Rows to find by the values they hold in some columns, each of which
