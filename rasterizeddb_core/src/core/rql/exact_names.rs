@@ -88,8 +88,11 @@ fn differ_by_case(a: &str, b: &str) -> bool {
 fn unknown(sql: &str, columns_of: Known<'_>) -> Option<String> {
     let first = sql.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '(').split(|c: char| !c.is_ascii_alphabetic()).next()?;
     let is = |words: &[&str]| words.iter().any(|w| first.eq_ignore_ascii_case(w));
+    let makes = |what: &str| is(&["CREATE"]) && sql.split_ascii_whitespace().take(3).any(|w| w.eq_ignore_ascii_case(what));
     if is(&["ALTER", "MERGE", "COPY", "COMMENT", "GRANT", "REVOKE"])
-        || (is(&["CREATE"]) && sql.split_ascii_whitespace().take(3).any(|w| ["INDEX", "POLICY"].iter().any(|d| w.eq_ignore_ascii_case(d))))
+        || makes("INDEX")
+        || makes("POLICY")
+        || (makes("TABLE") && !contains_ignore_ascii_case(sql, b"SELECT"))
     {
         if names_with_capitals(sql).is_empty() {
             return None;
@@ -214,6 +217,8 @@ enum How {
     Key(String),
     /// In a foreign key, on either side.
     Foreign(String),
+    /// In a `PARTITION BY`.
+    Partition(String),
     /// `DROP COLUMN IF EXISTS`: there is nothing to refuse ([`spared`]).
     Quietly(String),
 }
@@ -253,6 +258,66 @@ fn in_a_query(t: &Text<'_>, i: usize) -> bool {
     t.levels(i).iter().any(|(lo, _, _)| *lo > 0 && t.is_any(*lo, &["SELECT", "WITH", "VALUES"]))
 }
 
+/// The quoted names in the keys and checks that `a..b` gives `table`, and in
+/// what its foreign keys name.
+fn in_constraints(t: &Text<'_>, a: usize, b: usize, table: &str, out: &mut Vec<(usize, How)>) {
+    for i in a..b {
+        let foreign = t.is(i, "REFERENCES");
+        if !foreign && !t.is_any(i, &["UNIQUE", "KEY", "CHECK"]) {
+            continue;
+        }
+        let (of, open) = match foreign {
+            true => match relation_at(t, i + 1) {
+                Some(of) => of,
+                None => continue,
+            },
+            false => (table.to_string(), i + 1),
+        };
+        if open >= b || !t.paren(open) {
+            continue;
+        }
+        let how: &dyn Fn(String) -> How = match () {
+            _ if foreign || t.is(i - 1, "FOREIGN") => &How::Foreign,
+            _ if t.is(i, "CHECK") => &How::Bare,
+            _ => &How::Key,
+        };
+        references(t, open + 1, t.t[open].mate, &of, how, out);
+    }
+}
+
+/// The table that the `CREATE TABLE` whose `TABLE` is at `at` makes and its
+/// columns, `None` for those it takes from another table. The quoted names in
+/// its keys and checks go into `out`.
+fn created(t: &Text<'_>, at: usize, columns_of: Known<'_>, out: &mut Vec<(usize, How)>) -> Option<(String, Option<Vec<String>>)> {
+    // `IF NOT EXISTS`.
+    let unless = t.is(at + 1, "IF");
+    let (table, open) = relation_at(t, if unless { at + 4 } else { at + 1 })?;
+    // One that is there is left as it is.
+    if !t.paren(open) || (unless && columns_of(&table).is_some()) {
+        return None;
+    }
+    let close = t.t[open].mate;
+    let mut own = Some(Vec::new());
+    for (a, b) in t.split(open + 1, close) {
+        if t.is(a, "LIKE") {
+            own = None;
+        } else if !t.is_any(a, &["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "EXCLUDE"])
+            && let (Some(own), Some(name)) = (own.as_mut(), t.name(a))
+        {
+            own.push(name);
+        }
+        in_constraints(t, a, b, &table, out);
+    }
+    if t.find(close + 1, t.t.len(), &["INHERITS"]).is_some() {
+        own = None;
+    }
+    // `PARTITION BY RANGE ("A")`.
+    if t.is(close + 1, "PARTITION") && t.is(close + 2, "BY") && close + 4 < t.t.len() && t.paren(close + 4) {
+        references(t, close + 5, t.t[close + 4].mate, &table, &How::Partition, out);
+    }
+    Some((table, own))
+}
+
 /// The table an `ALTER TABLE` changes, and the quoted names in it that are
 /// columns of it, or of a table that a foreign key names.
 fn altered(t: &Text<'_>) -> Option<(String, Vec<(usize, How)>)> {
@@ -272,28 +337,7 @@ fn altered(t: &Text<'_>) -> Option<(String, Vec<(usize, How)>)> {
         if t.is(a, "ADD") {
             let k = if t.is(k, "IF") { k + 3 } else { k };
             added.extend(t.name(k).filter(|_| t.kind(k) == Some(Kind::Quoted)));
-            for i in a..b {
-                let foreign = t.is(i, "REFERENCES");
-                if !foreign && !t.is_any(i, &["UNIQUE", "KEY", "CHECK"]) {
-                    continue;
-                }
-                let (of, open) = match foreign {
-                    true => match relation_at(t, i + 1) {
-                        Some(of) => of,
-                        None => continue,
-                    },
-                    false => (table.clone(), i + 1),
-                };
-                if open >= b || !t.paren(open) {
-                    continue;
-                }
-                let how: &dyn Fn(String) -> How = match () {
-                    _ if foreign || t.is(i - 1, "FOREIGN") => &How::Foreign,
-                    _ if t.is(i, "CHECK") => &How::Bare,
-                    _ => &How::Key,
-                };
-                references(t, open + 1, t.t[open].mate, &of, how, &mut out);
-            }
+            in_constraints(t, a, b, &table, &mut out);
             continue;
         }
         if !t.is_any(a, &["DROP", "ALTER", "RENAME"]) {
@@ -392,6 +436,7 @@ fn merged(t: &Text<'_>, columns_of: Known<'_>, out: &mut Vec<(usize, How)>) -> O
 fn misnamed(t: &Text<'_>, columns_of: Known<'_>) -> Option<String> {
     let len = t.t.len();
     let mut named: Vec<(usize, How)> = Vec::new();
+    let mut made = None;
     if t.is(0, "MERGE") {
         merged(t, columns_of, &mut named)?;
     } else if t.is(0, "ALTER") {
@@ -416,16 +461,28 @@ fn misnamed(t: &Text<'_>, columns_of: Known<'_>) -> Option<String> {
                 named.push((i, How::Of(table.clone())));
             }
         }
+    } else if let Some(at) = (1..len.min(4)).find(|&i| t.is(i, "TABLE")) {
+        made = Some(created(t, at, columns_of, &mut named)?);
     } else {
         (1..len.min(4)).find(|&i| t.is_any(i, &["INDEX", "POLICY"]))?;
         let on = t.find(1, len, &["ON"])?;
         let (table, from) = relation_at(t, on + 1)?;
         references(t, from, len, &table, &How::Bare, &mut named);
     }
+    let known = |table: &str| match &made {
+        Some((of, own)) if of == table => own.clone(),
+        _ => columns_of(table),
+    };
     for (i, how) in named {
         let Some(name) = t.name(i) else { continue };
-        let (How::Bare(table) | How::After(table, _) | How::Of(table) | How::Key(table) | How::Foreign(table) | How::Quietly(table)) = &how;
-        let Some(columns) = columns_of(table) else { continue };
+        let (How::Bare(table)
+        | How::After(table, _)
+        | How::Of(table)
+        | How::Key(table)
+        | How::Foreign(table)
+        | How::Partition(table)
+        | How::Quietly(table)) = &how;
+        let Some(columns) = known(table) else { continue };
         if columns.contains(&name) || !columns.iter().any(|c| differ_by_case(c, &name)) {
             continue;
         }
@@ -435,6 +492,7 @@ fn misnamed(t: &Text<'_>, columns_of: Known<'_>) -> Option<String> {
             How::Of(table) => format!("column \"{name}\" of relation \"{table}\" does not exist"),
             How::Key(_) => format!("column \"{name}\" named in key does not exist"),
             How::Foreign(_) => format!("column \"{name}\" referenced in foreign key constraint does not exist"),
+            How::Partition(_) => format!("column \"{name}\" named in partition key does not exist"),
             How::Quietly(_) => continue,
         });
     }
@@ -671,6 +729,16 @@ mod tests {
             (r#"CREATE UNIQUE INDEX CONCURRENTLY i ON public.lo USING btree (("A" + 1), "B") WHERE "B" > 0"#, bare),
             (r#"CREATE INDEX i ON lo ("B") WHERE "A" > 0"#, bare),
             (r#"CREATE POLICY p ON lo USING ("A" = 1)"#, bare),
+            (r#"CREATE TABLE n (a int, UNIQUE ("A"))"#, key),
+            (r#"CREATE UNLOGGED TABLE n (a int, CONSTRAINT p PRIMARY KEY ("A"))"#, key),
+            (r#"CREATE TABLE n (a int CHECK ("A" > 0))"#, bare),
+            (r#"CREATE TABLE n (a int, FOREIGN KEY ("A") REFERENCES ct (id))"#, foreign),
+            (r#"CREATE TABLE n (id int REFERENCES lo ("A"))"#, foreign),
+            (r#"CREATE TABLE n (a int, up int REFERENCES n ("A"))"#, foreign),
+            (r#"CREATE TABLE n (a int) PARTITION BY RANGE ("A")"#, Some("column \"A\" named in partition key does not exist")),
+            (r#"CREATE TABLE n (a int, "A" int, UNIQUE ("A"))"#, None),
+            (r#"CREATE TABLE n (LIKE lo, x int, UNIQUE ("A"))"#, None),
+            (r#"CREATE TABLE IF NOT EXISTS lo (a int, UNIQUE ("A"))"#, None),
             (r#"ALTER TABLE lo DROP COLUMN "A""#, of),
             (r#"ALTER TABLE IF EXISTS ONLY lo ALTER "A" SET NOT NULL"#, of),
             (r#"ALTER TABLE lo ADD x int, DROP "A""#, of),

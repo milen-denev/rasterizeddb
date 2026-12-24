@@ -688,6 +688,11 @@ async fn a_name_is_the_column_it_spells() {
             (r#"DELETE FROM lo WHERE "A" = 5"#, r#"42703 column "A" does not exist"#),
             (r#"CREATE VIEW lox AS SELECT "A" FROM lo"#, r#"42703 column "A" does not exist"#),
             (r#"CREATE INDEX lo_i ON lo ("A")"#, r#"42703 column "A" does not exist"#),
+            (r#"CREATE TABLE lon (a int, UNIQUE ("A"))"#, r#"42703 column "A" named in key does not exist"#),
+            (
+                r#"CREATE TABLE lon (a int REFERENCES lo ("A"))"#,
+                r#"42703 column "A" referenced in foreign key constraint does not exist"#,
+            ),
             (r#"ALTER TABLE ct DROP COLUMN "W""#, r#"42703 column "W" of relation "ct" does not exist"#),
             // Not there under that name: nothing goes.
             (r#"ALTER TABLE ct DROP COLUMN IF EXISTS "W""#, ""),
