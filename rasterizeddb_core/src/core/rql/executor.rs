@@ -17116,7 +17116,7 @@ async fn note_updated_null(
                     None => return,
                 }
             }
-            Some(value) if crate::core::sql_scan::find_keyword(value, "SELECT", 0).is_none() && !crate::core::sql_scan::may_answer_anew(value) => {
+            Some(value) if !crate::core::sql_scan::contains_ignore_ascii_case(value, b"SELECT") && !crate::core::sql_scan::may_answer_anew(value) => {
                 computed[assigned.len()] = Some(cast(value, field));
                 None
             }
