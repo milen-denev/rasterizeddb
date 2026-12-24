@@ -1748,7 +1748,9 @@ pub struct Taken {
     /// the rows of the row files before any of these is written there, and
     /// takes each of these as it is.
     pub chosen: bool,
-    hits: std::vec::IntoIter<super::exec::Hits>,
+    /// The rows of each group: a bit for each, not the byte a condition gives
+    /// it, for they are held while millions of rows are written.
+    hits: std::vec::IntoIter<(std::sync::Arc<GroupMeta>, Rows)>,
     shape: RowShape,
     /// Keeps the groups' bytes where they are.
     _segment: tokio::sync::OwnedRwLockReadGuard<()>,
@@ -1766,9 +1768,9 @@ impl Taken {
         let work = async {
             let mut brought = 0u64;
             while brought < most
-                && let Some((g, hit, _)) = self.hits.next()
+                && let Some((g, hit)) = self.hits.next()
             {
-                brought += self.shape.write_rows(table, &g, |i| hit.get(i) == Some(&true), tx).await?;
+                brought += self.shape.write_rows(table, &g, |i| hit.contains(i as u32), tx).await?;
             }
             Ok::<u64, io::Error>(brought)
         };
@@ -1866,6 +1868,14 @@ pub async fn mark_out(
         };
         carried::carried(work).await?;
     }
+    let hits: Vec<_> = hits
+        .into_iter()
+        .map(|(g, hit, _)| {
+            let rows = hit.iter().zip(0u32..).filter(|(hit, _)| **hit).map(|(_, i)| i).collect();
+            let rows = Rows::new(rows, g.rows);
+            (g, rows)
+        })
+        .collect();
     Ok(Taken { chosen, hits: hits.into_iter(), shape: RowShape::of(&table.schema.fields), _segment: segment })
 }
 
