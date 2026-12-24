@@ -221,6 +221,25 @@ pub(crate) fn exact_columns_key(schema: &crate::core::row::schema::TableSchema) 
     by_values(schema, fields)
 }
 
+/// Whether rows that are equal in the columns of [`exact_columns_key`] are
+/// equal in all there is to see of them, so that one is as good as another:
+/// a float is no such column, nor a NUMERIC of no declared precision, whose
+/// 1.0 is not 1.00.
+#[cfg(feature = "columnar")]
+pub(crate) fn tells_all(schema: &crate::core::row::schema::TableSchema) -> bool {
+    use crate::core::rql::{nullable, type_modifier};
+    let fields = own_fields(schema);
+    let whole = |f: &crate::core::row::schema::SchemaField| {
+        compares_as_stored(f)
+            && (f.db_type != crate::core::db_type::DbType::DECIMAL
+                || type_modifier::precision_of(&f.name, &schema.type_modifiers).is_some())
+    };
+    // (Beside a column of time SQL Server's client reads a digit of its own.)
+    fields.iter().all(whole)
+        && !schema.fields.iter().any(|f| !f.is_deleted && nullable::is_tick_digit(&f.name))
+        && crate::core::columnar::store::group_fields(&schema.fields).len() == fields.len()
+}
+
 /// The columns a user of the table sees.
 fn own_fields(schema: &crate::core::row::schema::TableSchema) -> Vec<crate::core::row::schema::SchemaField> {
     schema.fields.iter().filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name)).cloned().collect()

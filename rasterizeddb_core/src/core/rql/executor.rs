@@ -38555,6 +38555,9 @@ struct LockingRead {
     /// The decimal places the caller reads the query's own columns at.
     scales: Option<Vec<u32>>,
     table: String,
+    /// Whether equal rows may be there of which one is as good as another:
+    /// as many are locked then as were read, and the others left to others.
+    counted: bool,
 }
 
 #[cfg(feature = "columnar")]
@@ -38624,6 +38627,10 @@ impl LockingRead {
         }
         let key = crate::core::row::identifying_key::exact_columns_key(schema)
             .ok_or_else(|| not_here("a query of a table without a column of a number, text, date, time or uuid type"))?;
+        // (Of a key that holds no NULL there is one row each.)
+        let unique = crate::core::row::identifying_key::declared_key(schema)
+            .is_some_and(|of| !of.names().any(|c| crate::core::rql::nullable::is_nullable(c, &schema.fields)));
+        let counted = !unique && crate::core::row::identifying_key::tells_all(schema);
         let written = |name: &str| {
             let plain = name.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
                 && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
@@ -38641,6 +38648,7 @@ impl LockingRead {
             scales: purpose.and_then(|purpose| query_output_scales(&purpose, database)),
             table: schema.name.clone(),
             key,
+            counted,
         })
     }
 
@@ -38663,8 +38671,8 @@ impl LockingRead {
     ) -> Result<Option<Vec<u8>>, String> {
         use crate::core::rql::statement_snapshot;
         let over = match Box::pin(database.relation_for(&self.table, owner(), TableMode::RowExclusive)).await? {
-            Some(crate::core::database::Relation::Plain(table)) if skip => Some(table.writer_mark().clone()),
-            _ => None,
+            Some(crate::core::database::Relation::Plain(table)) if skip => vec![table.writer_mark().clone()],
+            _ => Vec::new(),
         };
         let reading = run_subquery_answer(&self.select, database, own, SubqueryNeed::All, None);
         let (answer, scales) = statement_snapshot::under(Some(seen.clone()), statement_snapshot::passing_over(over, reading))
@@ -38690,16 +38698,34 @@ impl LockingRead {
         let named_by = |row: &crate::core::row::row::Row| {
             row.columns.len().checked_sub(width).ok_or_else(|| "the rows to lock came without their values".to_string())
         };
+        let these = |condition: &str, fields: &smallvec::SmallVec<[crate::core::row::schema::SchemaField; 20]>| {
+            let of = format!("DELETE FROM {} WHERE {condition}", crate::core::rql::views::quote_ident(&self.table));
+            let Some(purpose) = recognize_query_purpose(&of) else {
+                return Err(format!("could not lock rows of \"{}\"", self.table));
+            };
+            match crate::core::rql::lexer_dr::delete_row_with_reason(&purpose, fields) {
+                (Some(rows), _) => Ok(rows),
+                (None, why) => Err(why.unwrap_or_else(|| format!("could not lock rows of \"{}\"", self.table))),
+            }
+        };
         // Many are found by one look at every row of the table; the few of a
-        // batch by a condition, which passes over most row groups.
+        // batch by a condition, which passes over most row groups. That holds
+        // for every equal row, so those to be counted are looked at as well.
         let mut locked = false;
-        if rows.len() > JOIN_WRITE_BATCH {
+        let few = rows.len() <= JOIN_WRITE_BATCH;
+        if !few || self.counted && !rows.is_empty() {
             use crate::core::columnar::store::Named;
-            let mut named = Named::by(self.key.fields.clone(), self.key.scales.clone());
+            let (fields, scales) = (self.key.fields.clone(), self.key.scales.clone());
+            let mut named = if self.counted { Named::counted(fields, scales) } else { Named::by(fields, scales) };
             let mut held = 0;
+            let mut conditions: Vec<String> = Vec::new();
             for row in &rows {
                 let cells: Vec<&crate::core::row::row::Column> = row.columns[named_by(row)?..].iter().collect();
-                held += named.add(&cells, &key.scales);
+                let new = named.add(&cells, &key.scales);
+                held += new;
+                if few && new > 0 {
+                    conditions.push(format!("({})", key.predicate(&cells)?));
+                }
             }
             crate::core::cancel::charge(held).map_err(|e| e.as_str().to_string())?;
             Box::pin(refuse_settled(database, &self.table, own)).await?;
@@ -38707,7 +38733,9 @@ impl LockingRead {
                 .await?
                 .ok_or_else(|| no_such_relation(&self.table))?;
             let under = seen.skipping(skip);
-            let write = Box::pin(crate::core::row::table::lock_rows_routed(&table, &mut named, &under, own));
+            let by = if few { Some(these(&conditions.join(" OR "), &table.schema.fields)?) } else { None };
+            let by = by.as_ref().map(|by| (by.where_clause.as_str(), &by.query_row_fetch, by.written.as_ref()));
+            let write = Box::pin(crate::core::row::table::lock_rows_routed(&table, &mut named, &under, own, by));
             let done = crate::core::columnar::store::carried::carried(write).await;
             match done {
                 Ok(all) => locked = all,
@@ -38715,18 +38743,22 @@ impl LockingRead {
             }
             // (A key that has no row: asked for by conditions, as the few are,
             // before the statement is told that a row has gone.)
-            if !locked && !named.missing() {
+            // Many to be counted are not: each would be a statement.
+            if !locked && (!named.missing() || self.counted && !few) {
                 return Ok(None);
             }
         }
-        let mut named = ahash::HashSet::<Vec<u8>>::default();
-        let mut conditions: Vec<String> = Vec::new();
+        let mut named = ahash::HashMap::<Vec<u8>, usize>::default();
+        // Each with how many rows were read that it names.
+        let mut conditions: Vec<(String, u64)> = Vec::new();
         for row in rows.iter_mut() {
             let visible = named_by(row)?;
             if !locked {
                 let cells: Vec<&crate::core::row::row::Column> = row.columns[visible..].iter().collect();
-                if named.insert(key.row_key(&cells)?) {
-                    conditions.push(format!("({})", key.predicate(&cells)?));
+                let at = *named.entry(key.row_key(&cells)?).or_insert(conditions.len());
+                match conditions.get_mut(at) {
+                    Some((_, read)) => *read += 1,
+                    None => conditions.push((format!("({})", key.predicate(&cells)?), 1)),
                 }
             }
             row.columns.truncate(visible);
@@ -38743,17 +38775,13 @@ impl LockingRead {
             // conflict. Under a later one it was only missing, and an equal
             // row that was still there hid that.
             let seen = seen.skipping(skip);
-            for chunk in conditions.chunks(JOIN_WRITE_BATCH) {
-                let of = format!("DELETE FROM {} WHERE {}", crate::core::rql::views::quote_ident(&self.table), chunk.join(" OR "));
-                let Some(purpose) = recognize_query_purpose(&of) else {
-                    return Err(format!("could not lock rows of \"{}\"", self.table));
-                };
-                let rows = match crate::core::rql::lexer_dr::delete_row_with_reason(&purpose, &table.schema.fields) {
-                    (Some(rows), _) => rows,
-                    (None, why) => {
-                        return Err(why.unwrap_or_else(|| format!("could not lock rows of \"{}\"", self.table)));
-                    }
-                };
+            // Rows to be counted come here when some of them were not found,
+            // each key by itself: an equal row that is there does not stand
+            // for one that another transaction has taken since.
+            for chunk in conditions.chunks(if self.counted { 1 } else { JOIN_WRITE_BATCH }) {
+                let any: Vec<&str> = chunk.iter().map(|(condition, _)| condition.as_str()).collect();
+                let wanted = if self.counted { chunk[0].1 } else { chunk.len() as u64 };
+                let rows = these(&any.join(" OR "), &table.schema.fields)?;
                 // Each written again as it is: no column is assigned, so no
                 // check or key is asked about it.
                 let write = Box::pin(crate::core::row::table::update_rows_routed(
@@ -38770,7 +38798,7 @@ impl LockingRead {
                 // Nothing for a change stream, then, nor for a Raft group.
                 let locked = crate::core::columnar::store::carried::carried(write).await;
                 match locked {
-                    Ok(n) if n < chunk.len() as u64 => return Ok(None),
+                    Ok(n) if n < wanted => return Ok(None),
                     Ok(_) => {}
                     Err(e) => return Ok(Some(ddl_error(&e.to_string()))),
                 }

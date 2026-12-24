@@ -868,19 +868,24 @@ pub async fn update_rows_routed(
 /// again. False when a key has no row there, and none is locked, or when one
 /// was changed meanwhile.
 ///
-/// Each row is looked at once, however many are named.
+/// Each row is looked at once, however many are named. `by`: a condition that
+/// holds for all of them (as the row files are asked it, its columns, and as
+/// it is written), which passes over most row groups when they are few.
 #[cfg(feature = "columnar")]
 pub(crate) async fn lock_rows_routed(
     table: &Arc<Table<crate::core::storage_providers::backend::DbStorageProvider>>,
     named: &mut crate::core::columnar::store::Named,
     seen: &Visibility,
     own: TxId,
+    by: Option<(&str, &RowFetch, Option<&(String, Option<String>)>)>,
 ) -> Result<bool> {
     use crate::core::columnar::store;
     table.data()?;
     crate::core::ledger_hooks::admit_io(&table.schema, crate::core::ledger_hooks::WriteKind::Update)?;
     let waiting = Box::pin(store::waiting_named(&**table, named, seen)).await?;
-    let mut taken = Box::pin(store::mark_out(table, None, None, seen, own, Some(&mut *named))).await?;
+    let condition = by.and_then(|(clause, _, written)| written_condition(clause, written));
+    let by_row = by.map(|(clause, fetch, _)| (clause, fetch));
+    let mut taken = Box::pin(store::mark_out(table, condition, by_row, seen, own, Some(&mut *named))).await?;
     if named.missing() {
         return Ok(false);
     }
