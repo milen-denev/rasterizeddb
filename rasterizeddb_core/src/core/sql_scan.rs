@@ -6570,7 +6570,14 @@ pub(crate) fn bare_select_aliases(sql: &str) -> Option<String> {
         let number_tail = before.ends_with(|c: char| c.is_ascii_digit()) && before.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_')).next().is_some_and(|w| w.chars().any(|c| c.is_ascii_alphabetic()));
         // `x::float8 d`: a type of one word ends the cast.
         let typed = || !["VARYING", "PRECISION"].iter().any(|w| word.eq_ignore_ascii_case(w)) && crate::core::rql::type_names::ends_in_a_cast(before);
-        if plain && gap && !before.is_empty() && (ends_expression && !number_tail || typed()) {
+        // `1 + at n`: a column of that name after an operator, which the
+        // reader of the item takes for the word of `AT TIME ZONE`.
+        let at_column = || {
+            let name = before.bytes().rposition(|b| !(is_identifier_byte(b) || matches!(b, b'.' | b'"'))).map_or(0, |p| p + 1);
+            before[name..].rsplit('.').next().is_some_and(|part| part.eq_ignore_ascii_case("at"))
+                && before[..name].trim_end().ends_with(['+', '-', '*', '/', '%', '|', '=', '<', '>'])
+        };
+        if plain && gap && !before.is_empty() && (ends_expression && !number_tail || typed() || at_column()) {
             changed = true;
             out_items.push(format!("{} AS {}", before, word));
         } else {
@@ -8397,6 +8404,8 @@ mod tests {
         use super::bare_select_aliases;
         assert_eq!(bare_select_aliases("select id, v > 0 applied from la order by id").as_deref(), Some("select id, v > 0 AS applied from la order by id"));
         assert_eq!(bare_select_aliases("select 1 > 0 x").as_deref(), Some("select 1 > 0 AS x"));
+        assert_eq!(bare_select_aliases("select 1 + at local, -t.at n from t").as_deref(), Some("select 1 + at AS local, -t.at AS n from t"));
+        assert_eq!(bare_select_aliases("select at local, 1 + v n from t"), None);
         assert_eq!(bare_select_aliases("select w::float8 d, a::text b FROM t").as_deref(), Some("select w::float8 AS d, a::text AS b FROM t"));
         assert_eq!(bare_select_aliases("SELECT count(*) total, max(x) FROM t").as_deref(), Some("SELECT count(*) AS total, max(x) FROM t"));
         for kept in [
