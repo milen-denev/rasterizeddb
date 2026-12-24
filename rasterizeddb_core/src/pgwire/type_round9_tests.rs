@@ -188,6 +188,15 @@ async fn a_replicated_table_with_rows_is_not_numbered() {
         assert!(got.starts_with("!0A000 adding a serial or identity column to \"rn\""), "{what}: {got}");
         assert_eq!(said(q(&db, &mut s, "SELECT * FROM rn ORDER BY a").await), "1 / 2", "{what}");
     }
+    // A block whose snapshot is older than the rows does not take it for empty.
+    ok(&db, &mut s, "CREATE TABLE ro (a int)").await;
+    let mut other = session(&db);
+    ok(&db, &mut s, "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
+    ok(&db, &mut s, "SELECT count(*) FROM ro").await;
+    ok(&db, &mut other, "INSERT INTO ro VALUES (1), (2)").await;
+    let got = said(q(&db, &mut s, "ALTER TABLE ro ADD g int GENERATED ALWAYS AS IDENTITY").await);
+    assert!(got.starts_with("!0A000 adding a serial or identity column to \"ro\""), "{got}");
+    ok(&db, &mut s, "ROLLBACK").await;
     ok(&db, &mut s, "ALTER TABLE re ADD g int GENERATED ALWAYS AS IDENTITY, ADD s serial").await;
     assert_eq!(said(q(&db, &mut s, "INSERT INTO re (a) VALUES (5) RETURNING g, s").await), "1|1");
 }
@@ -301,6 +310,8 @@ const ROW_FUNCTIONS: &[&str] = &[
     "CREATE FUNCTION prt(k int) RETURNS t7 LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN SELECT * INTO r FROM t7 WHERE id = k; RETURN r; END $$",
     "CREATE FUNCTION f1(k int) RETURNS text LANGUAGE sql AS $$ SELECT s FROM t7 WHERE id >= k ORDER BY id $$",
     "CREATE FUNCTION f2(k int) RETURNS text LANGUAGE sql AS $$ SELECT s FROM t7 WHERE id = k $$",
+    "CREATE FUNCTION gs(k int) RETURNS int LANGUAGE sql AS $$ SELECT generate_series(k, 4) $$",
+    "CREATE FUNCTION mx(k int) RETURNS int LANGUAGE sql AS $$ SELECT (SELECT max(a.n) FROM t7 a WHERE a.id = b.id) FROM t7 b ORDER BY b.id $$",
     "CREATE FUNCTION fc() RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) FROM t7 $$",
     "CREATE FUNCTION sqs(k int) RETURNS SETOF int LANGUAGE sql AS $$ SELECT id * 10 FROM t7 WHERE id <= k ORDER BY id DESC $$",
     "CREATE FUNCTION sfn(k int) RETURNS TABLE (a int, b text) LANGUAGE sql AS $$ SELECT id, s FROM t7 WHERE id <= k ORDER BY id DESC $$",
@@ -329,6 +340,10 @@ async fn a_function_gives_the_row_of_a_table() {
         ("SELECT rr(2)", "(2,1,y)"),
         ("SELECT * FROM rt(9)", "NULL|NULL|NULL"),
         ("SELECT f1(1), f2(9)", "x|NULL"),
+        ("SELECT gs(2), mx(1)", "2|2"),
+        ("SELECT * FROM gs(2)", "2"),
+        ("SELECT * FROM mx(1)", "2"),
+        ("SELECT id, gs(id) FROM t7 ORDER BY 1", "1|1 / 2|2 / 3|3"),
         ("SELECT * FROM f1(1)", "x"),
         ("SELECT * FROM f2(9)", "NULL"),
         ("SELECT * FROM fc()", "3"),

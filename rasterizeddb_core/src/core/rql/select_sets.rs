@@ -89,6 +89,17 @@ pub(crate) fn rewritten(sql: &str) -> Option<String> {
     rewrite(sql).ok().flatten()
 }
 
+/// Whether `query`, a `SELECT`, has one of the engine's own sets in its list:
+/// it then gives more rows than its `FROM` list tells.
+pub(crate) fn gives_a_set(query: &str) -> bool {
+    if !may_call_one(query) {
+        return false;
+    }
+    let Some(t) = Text::new(query) else { return false };
+    let found = t.is(0, "SELECT") && Query::at(&t, 0, &|_, _| None).is_some();
+    found
+}
+
 /// [`rewrite`], the functions `known` tells of included.
 pub(crate) fn rewrite_with(sql: &str, known: Known<'_>) -> Result<Option<String>, Refusal> {
     rewrite_leaving(sql, known, &|_| false)

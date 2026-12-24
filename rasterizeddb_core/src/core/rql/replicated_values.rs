@@ -839,7 +839,7 @@ pub(crate) fn with_filled_columns(sql: &str, filled: &[(String, String)]) -> Opt
 
 /// Whether `table` may hold a row: a plain table with any pointer record
 /// (a deleted row's included); a partitioned one, always.
-async fn table_may_have_rows(database: &crate::core::database::Database, table: &str) -> bool {
+pub(crate) async fn table_may_have_rows(database: &crate::core::database::Database, table: &str) -> bool {
     use crate::core::storage_providers::traits::StorageIO;
     match database.relation(table) {
         Some(crate::core::database::relation::Relation::Plain(t)) => match t.data() {

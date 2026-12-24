@@ -297,8 +297,11 @@ async fn run(
     };
     let repeated = is_repeated(database);
     if repeated && added.actions.iter().any(|a| matches!(a, Action::Numbered(n) if !(n.if_not_exists && has_column(&n.column)))) {
+        // One snapshot for the block may be older than a row there is.
+        let unseen = state.transaction.as_ref().is_some_and(|t| t.level.pins_snapshot())
+            && crate::core::rql::replicated_values::table_may_have_rows(database, &table).await;
         match run_internal(database, state, &format!("SELECT 1 FROM {} LIMIT 1", added.table)).await? {
-            Ok(tag) if tag == "SELECT 0" => {}
+            Ok(tag) if tag == "SELECT 0" && !unseen => {}
             Ok(_) => {
                 return Ok(Err(refuse(
                     "0A000",
@@ -381,21 +384,24 @@ async fn add(
             Some(own) => vec![add_plain, own],
             None => vec![make, add_filled],
         };
-        if column.identity.is_none() {
-            made.push(name);
-        }
-        for sql in &statements {
+        for (at, sql) in statements.iter().enumerate() {
             if let Err(e) = run_internal_ddl(database, state, sql).await? {
                 return Ok(Err(refuse(sqlstate_for(&e), e)));
+            }
+            if at == 0 && column.identity.is_none() {
+                made.push(name.clone());
             }
         }
         return Ok(Ok(()));
     }
+    if let Err(e) = run_internal_ddl(database, state, &make).await? {
+        return Ok(Err(refuse(sqlstate_for(&e), e)));
+    }
+    // Only once it is this statement's: where another session made one of the
+    // name just before, the counter in memory is that one's.
     made.push(name.clone());
-    for sql in [&make, &add_filled] {
-        if let Err(e) = run_internal_ddl(database, state, sql).await? {
-            return Ok(Err(refuse(sqlstate_for(&e), e)));
-        }
+    if let Err(e) = run_internal_ddl(database, state, &add_filled).await? {
+        return Ok(Err(refuse(sqlstate_for(&e), e)));
     }
     if own.is_some()
         && let Err(e) = run_internal_ddl(database, state, &alter(format!("ALTER COLUMN {quoted} DROP DEFAULT"))).await?

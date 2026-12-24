@@ -230,17 +230,20 @@ pub(super) fn first_row(body: &str, columns: &[String], value: bool, padded: boo
     let limits = ["LIMIT", "OFFSET", "FETCH"].iter().any(|w| has(w));
     let selects = starts_with_keyword(body, "SELECT");
     let from = find_keyword(body, "FROM", 0);
-    if selects && !sets && !limits && !has("WHERE") && from.is_none() {
+    let many = super::select_sets::gives_a_set(body);
+    if selects && !many && !sets && !limits && !has("WHERE") && !has("HAVING") && from.is_none() {
         return None;
     }
     // (Its rows are locked where it stands.)
     if has("FOR") || columns.is_empty() {
         return None;
     }
-    // An aggregate over all the rows there are.
-    if let Some(from) = from.filter(|_| selects && !sets && !limits && !has("GROUP") && !has("HAVING")) {
+    // An aggregate over all the rows there are, and not one in a subquery.
+    if let Some(from) = from.filter(|_| selects && !many && !sets && !limits && !has("GROUP") && !has("HAVING")) {
         let list = &body["SELECT".len()..from];
-        if crate::core::sql_scan::contains_aggregate_call(list) && !contains_ignore_ascii_case(list, b"over") {
+        if crate::core::sql_scan::contains_aggregate_call(list)
+            && !["over", "select"].iter().any(|word| contains_ignore_ascii_case(list, word.as_bytes()))
+        {
             return None;
         }
     }
@@ -281,6 +284,9 @@ mod tests {
         let f = ["f".to_string()];
         assert_eq!(first_row("SELECT a + 1", &f, true, true), None);
         assert_eq!(first_row("SELECT count(*) FROM t", &f, true, true), None);
+        for many in ["SELECT generate_series(1, 3)", "SELECT (SELECT max(a) FROM u WHERE u.b = t.b) FROM t", "SELECT unnest(array_agg(a)) FROM t"] {
+            assert_eq!(first_row(many, &f, true, true).unwrap(), format!("SELECT ({many} LIMIT 1) AS \"f\""));
+        }
         assert_eq!(first_row("SELECT a FROM t", &f, true, true).unwrap(), "SELECT (SELECT a FROM t LIMIT 1) AS \"f\"");
         assert_eq!(first_row("SELECT * FROM t", &f, false, false).unwrap(), "SELECT * FROM t LIMIT 1");
         assert_eq!(

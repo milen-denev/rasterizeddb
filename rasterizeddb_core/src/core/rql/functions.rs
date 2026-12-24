@@ -2244,7 +2244,8 @@ fn call_text_of(
         return Err(("0A000", format!("set-returning function {} must be called in a FROM list here", routine.name)));
     }
     // `SELECT <expression>` alone: the expression itself.
-    let lone_expression = {
+    let many = super::select_sets::gives_a_set(&body);
+    let lone_expression = !many && {
         let upper = body.to_ascii_uppercase();
         upper.starts_with("SELECT ")
             && ["FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "UNION", "INTERSECT", "EXCEPT", "OFFSET"]
@@ -2260,8 +2261,8 @@ fn call_text_of(
             None => expression.to_string(),
         }
     } else {
-        // Sorted, for the first of its rows to be the value.
-        let sorted = crate::core::rql::join::find_phrase(&body, &["ORDER", "BY"], 0).is_some()
+        // Sorted, or the rows of a set, for the first of its rows to be the value.
+        let sorted = (many || crate::core::rql::join::find_phrase(&body, &["ORDER", "BY"], 0).is_some())
             && ["LIMIT", "OFFSET", "FETCH", "FOR"].iter().all(|kw| crate::core::rql::join::find_keyword(&body, kw, 0).is_none());
         if sorted { format!("{body} LIMIT 1") } else { body }
     };
