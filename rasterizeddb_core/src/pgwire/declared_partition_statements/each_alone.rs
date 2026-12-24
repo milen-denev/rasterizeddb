@@ -44,10 +44,22 @@ pub(super) fn text(database: &Database, stmt: &str, loaded: &Loaded) -> Option<(
             return None;
         }
     }
-    // The end of the statement right after its condition, or its alias.
-    let end = of.condition.as_ref().map_or(stmt.len(), |c| c.end);
-    if !stmt.get(end..)?.trim_matches(|c: char| c.is_whitespace() || c == ';').is_empty() {
-        return None;
+    // The end of the statement right after its condition, or its alias. (Up
+    // to the last word: a comment after it would take in the next `SELECT`.)
+    let last = toks.iter().rposition(|t| *t != Tok::Punct(';'))?;
+    let end = spans[last].end;
+    let condition_at = match &of.condition {
+        Some(c) if c.end < end => return None,
+        Some(c) => spans.iter().position(|s| s.start >= c.start)?,
+        None => last + 1,
+    };
+    let named = spans.iter().position(|s| s.start >= of.name_span.end).unwrap_or(toks.len());
+    // (Before a condition stands its `WHERE`.)
+    let between = toks.get(named..condition_at.checked_sub(usize::from(of.condition.is_some()))?)?;
+    match (between, &of.alias) {
+        ([], None) | ([_], Some(_)) => {}
+        ([word, _], Some(_)) if kw(word, &["AS"]) => {}
+        _ => return None,
     }
     let from = name_at.checked_sub(1)?;
     if from < 2 || !kw(&toks[0], &["SELECT"]) || !kw(&toks[from], &["FROM"]) || kw(&toks[1], &["ALL"]) {
@@ -70,7 +82,7 @@ pub(super) fn text(database: &Database, stmt: &str, loaded: &Loaded) -> Option<(
     }
     let alias = of.alias.clone().unwrap_or_else(|| quote_ident(&of.name));
     let condition = match &of.condition {
-        Some(c) => format!(" WHERE {}", stmt.get(c.clone())?.trim()),
+        Some(c) => format!(" WHERE {}", stmt.get(c.start..end)?.trim()),
         None => String::new(),
     };
     let items = items.join(", ");

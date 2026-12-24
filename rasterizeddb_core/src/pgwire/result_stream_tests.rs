@@ -327,6 +327,8 @@ async fn partitions_give_the_parents_columns() {
         ("SELECT m.*, k FROM m WHERE k > 10", vec!["11|20.00|c   |||11", "12|||7||12"]),
         ("SELECT n * 2, b AS big, 'x' FROM m AS z WHERE z.k <> 12;", vec!["3.00|9000000000|x", "40.00||x"]),
         ("SELECT n FROM m WHERE n IS NOT NULL", vec!["1.50", "20.00"]),
+        ("SELECT k FROM m WHERE k > 1 -- all but one", vec!["11", "12"]),
+        ("SELECT k /* the key */ FROM m /* all */", vec!["1", "11", "12"]),
         // Nothing of a row alone: read as before.
         ("SELECT DISTINCT c IS NULL FROM m ORDER BY 1", vec!["f", "t"]),
         ("SELECT max(b) FROM m WHERE k > 0", vec!["9000000000"]),
