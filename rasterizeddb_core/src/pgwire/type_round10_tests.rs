@@ -602,3 +602,36 @@ async fn a_sequence_that_is_not_restarted_is_told() {
     }
     assert!(told.len() == 1 && told[0].contains("sequence \"r_id_seq\" was not restarted"), "{told:?}");
 }
+
+/// A `DROP TABLE` that is refused leaves what belongs to the table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_drop_leaves_what_belongs_to_the_table() {
+    answers_once(&[
+        "CREATE ROLE rd_reader",
+        "CREATE SEQUENCE dq INCREMENT 5",
+        "CREATE TABLE dp (id int PRIMARY KEY DEFAULT nextval('dq'), v int)",
+        "ALTER SEQUENCE dq OWNED BY dp.id",
+        "CREATE TABLE dl (v int)",
+        "GRANT SELECT ON dp TO rd_reader",
+        "GRANT SELECT ON dl TO rd_reader",
+        "CREATE POLICY mine ON dp USING (v > 0)",
+        "CREATE FUNCTION df() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO dl VALUES (NEW.v); RETURN NEW; END $$",
+        "CREATE TRIGGER dt AFTER INSERT ON dp FOR EACH ROW EXECUTE FUNCTION df()",
+        "CREATE TABLE dc (a int REFERENCES dp (id))",
+        "CREATE VIEW dv AS SELECT v FROM dl",
+    ], &[
+        ("DROP TABLE dl", "!2BP01 cannot drop table dl because other objects depend on it: view dv depends on table dl (use DROP ... CASCADE to drop the dependent objects too)"),
+        ("DROP TABLE dc, nosuch", "!42P01 table \"nosuch\" does not exist"),
+        ("SELECT count(*) FROM pg_class WHERE relname = 'dc'", "1"),
+        ("SELECT has_table_privilege('rd_reader', 'dl', 'select')", "t"),
+        ("DROP TABLE dp", "!2BP01 cannot drop table dp because other objects depend on it: constraint dc_a_fkey on table dc depends on table dp (HINT: use DROP ... CASCADE to drop the dependent objects too)"),
+        ("SELECT has_table_privilege('rd_reader', 'dp', 'select')", "t"),
+        ("SELECT polname FROM pg_policy", "mine"),
+        ("INSERT INTO dp (v) VALUES (7), (8) RETURNING id", "1 / 6"),
+        ("SELECT v FROM dl ORDER BY v", "7 / 8"),
+        ("SELECT increment_by FROM pg_sequences WHERE sequencename = 'dq'", "5"),
+        ("DROP TABLE dc, dp", ""),
+        ("SELECT nextval('dq')", "!42P01 relation \"dq\" does not exist"),
+    ])
+    .await;
+}

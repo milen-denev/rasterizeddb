@@ -13959,9 +13959,8 @@ where
         fail_statement(state, stream, code, &message).await?;
         return Ok(true);
     }
-    if database.has_table(crate::core::rql::sequence_catalog::SEQUENCE_TABLE)
-        && sequence_statements::guard_table_ddl(database, state, stream, stmt, &ddl).await?
-    {
+    if let Some((code, message)) = drop_table_refusal(database, state, &ddl) {
+        fail_statement(state, stream, code, &message).await?;
         return Ok(true);
     }
     if database.has_table(crate::core::rql::views::VIEW_TABLE)
@@ -13977,6 +13976,11 @@ where
         && let Err((code, message)) = Box::pin(declared_partition_statements::lock_dropped(database, state, names, *cascade)).await?
     {
         fail_statement(state, stream, &code, &message).await?;
+        return Ok(true);
+    }
+    if database.has_table(crate::core::rql::sequence_catalog::SEQUENCE_TABLE)
+        && sequence_statements::guard_table_ddl(database, state, stream, stmt, &ddl).await?
+    {
         return Ok(true);
     }
     // A dropped relation's owner and grants go with it, in its transaction:
@@ -14022,6 +14026,44 @@ where
         }
     }
     Ok(false)
+}
+
+/// Why the `DROP TABLE` `ddl` of a statement of its own is refused, asked before
+/// what belongs to the tables goes: outside a block each part of that is
+/// committed by itself. In a block all of it is undone.
+fn drop_table_refusal(
+    database: &Database,
+    state: &SessionState,
+    ddl: &crate::core::rql::views::TableDdl,
+) -> Option<(&'static str, String)> {
+    let crate::core::rql::views::TableDdl::Drop { names, if_exists, cascade } = ddl else { return None };
+    if state.current_tx().is_some() {
+        return None;
+    }
+    let there = |name: &String| database.has_table(name) || database.is_partitioned(name);
+    if names.len() > 1
+        && !if_exists
+        && let Some(missing) = names.iter().find(|n| {
+            !there(n) && !database.views.contains(n) && crate::core::rql::sequence::explicit(database.id, n).is_none()
+        })
+    {
+        return Some(("42P01", format!("table \"{missing}\" does not exist")));
+    }
+    if *cascade {
+        return None;
+    }
+    let listed = |table: &str| names.iter().any(|n| n.eq_ignore_ascii_case(table));
+    names.iter().filter(|n| there(n)).find_map(|table| {
+        let (child, key) = database.referencing_keys(table).into_iter().find(|(child, fk)| !fk.is_deleted && !listed(child))?;
+        Some((
+            "2BP01",
+            format!(
+                "cannot drop table {table} because other objects depend on it: constraint {} on table {child} depends on table \
+                 {table} (HINT: use DROP ... CASCADE to drop the dependent objects too)",
+                key.name
+            ),
+        ))
+    })
 }
 
 /// Whether other nodes run `stmt` from its text (`replicated_values`), so it

@@ -2000,6 +2000,13 @@ async fn lock_dropped_parents(database: &Arc<Database>, state: &SessionState, na
     let (parents, others): (Vec<&String>, Vec<&String>) =
         names.iter().filter(|n| database.has_table(n)).partition(|n| database.declared_partitions.contains(n));
     if parents.is_empty() {
+        // Nor does what belongs to a table go before the lock on it is had:
+        // outside a block it would stay gone where the wait fails.
+        if state.current_tx().is_none() {
+            for name in others {
+                lock_parent(database, name, TableMode::AccessExclusive).await?;
+            }
+        }
         return Ok(());
     }
     for name in &parents {
