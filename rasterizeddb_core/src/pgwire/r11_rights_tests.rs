@@ -165,3 +165,39 @@ async fn a_locking_clause_outside_the_parentheses_holds_the_rows_to_the_update_p
         assert_eq!(column(&db, &mut s, sql).await, answer, "{sql}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_alias_may_be_a_name_in_the_policy_of_a_table_without_a_key() {
+    let (db, mut s) = with_roles().await;
+    all(
+        &db,
+        &mut s,
+        &[
+            "CREATE TABLE nk (id INT, v INT)",
+            "CREATE TABLE o (id INT, w INT)",
+            "CREATE TABLE al (who TEXT, id INT)",
+            "INSERT INTO nk VALUES (1, 1), (2, 2), (3, 3)",
+            "INSERT INTO o VALUES (1, 10), (2, 20), (3, 30)",
+            "INSERT INTO al VALUES ('ra', 1), ('ra', 2)",
+            "GRANT ALL ON nk, o, al TO ra",
+            "ALTER TABLE nk ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY p ON nk USING (EXISTS (SELECT 1 FROM al a WHERE a.id = nk.id AND a.who = current_user))",
+        ],
+    )
+    .await;
+    act_as(&mut s, Some("ra"));
+    for (sql, answer) in [
+        ("UPDATE nk SET v = o.w FROM o WHERE o.id = nk.id RETURNING nk.v", vec!["10", "20"]),
+        ("UPDATE nk a SET v = o.w + 1 FROM o WHERE o.id = a.id RETURNING a.v", vec!["11", "21"]),
+        ("UPDATE nk a SET v = a.v + 1 RETURNING a.v", vec!["12", "22"]),
+        ("DELETE FROM nk a USING o WHERE o.id = a.id AND a.id <> 2 RETURNING a.id", vec!["1"]),
+        // The name is the joined table's.
+        ("DELETE FROM nk USING o a WHERE a.id = nk.id RETURNING nk.id", vec!["2"]),
+    ] {
+        let mut got = column(&db, &mut s, sql).await;
+        got.sort();
+        assert_eq!(got, answer, "{sql}");
+    }
+    act_as(&mut s, None);
+    assert_eq!(column(&db, &mut s, "SELECT id FROM nk").await, ["3"]);
+}

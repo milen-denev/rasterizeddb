@@ -611,6 +611,58 @@ fn names_bound(
     out
 }
 
+/// The condition `pred` with another label for what its queries call `alias`
+/// (as SQL writes it): written there, the columns of the row under that alias
+/// would be theirs. `None` where a word may be the label or a column's name.
+fn relabelled(pred: &str, alias: &str) -> Option<String> {
+    use crate::core::rql::lock_set::{column_key, function_references, is_kw, label_of, relation_references, tokens_spanned, Tok};
+    let name = column_key(alias.trim_matches('"'), alias.starts_with('"'));
+    let (toks, spans) = tokens_spanned(pred);
+    let bound = names_bound(pred, &toks, &spans, &name);
+    if bound.is_empty() {
+        return Some(pred.to_string());
+    }
+    let label = (0..).map(|n| format!("policy_row_{n}")).find(|label| !pred.contains(label.as_str()) && *label != name)?;
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    // The tokens that name a relation, or are a label.
+    let mut told: Vec<usize> = Vec::new();
+    for r in relation_references(pred).iter().chain(&function_references(pred)) {
+        let at = token_at(&spans, r.span.start)?;
+        let next = spans.partition_point(|s| s.start < r.span.end);
+        told.extend(at..next);
+        if label_of(&toks, next, &r.name) != name {
+            continue;
+        }
+        let own = next + usize::from(toks.get(next).is_some_and(|t| is_kw(t, "AS")));
+        match toks.get(own) {
+            Some(Tok::Word { text, quoted }) if r.aliased && column_key(text, *quoted) == name => {
+                told.push(own);
+                edits.push((spans[own].clone(), label.clone()));
+            }
+            _ => edits.push((r.span.end..r.span.end, format!(" AS {label}"))),
+        }
+    }
+    for i in 0..toks.len() {
+        let Tok::Word { text, quoted } = &toks[i] else { continue };
+        let of_another = i > 0 && toks[i - 1] == Tok::Punct('.');
+        if told.contains(&i) || of_another || column_key(text, *quoted) != name || !bound.iter().any(|query| query.contains(&i)) {
+            continue;
+        }
+        let closes = |at: usize| toks.get(at) == Some(&Tok::Punct(')'));
+        let of_derived = i > 1 && (closes(i - 1) || is_kw(&toks[i - 1], "AS") && closes(i - 2));
+        if !of_derived && toks.get(i + 1) != Some(&Tok::Punct('.')) {
+            return None;
+        }
+        edits.push((spans[i].clone(), label.clone()));
+    }
+    edits.sort_by(|(a, _), (b, _)| b.start.cmp(&a.start));
+    let mut out = pred.to_string();
+    for (span, text) in edits {
+        out.replace_range(span, &text);
+    }
+    Some(out)
+}
+
 /// Whether the expression `expr` reads a column by the name `name` that is
 /// not the name of a relation in a subquery of its own: `s.x`, but not in
 /// `EXISTS (SELECT 1 FROM s WHERE s.x = 1)`.
@@ -666,6 +718,11 @@ fn aliased_rows(ctx: &Context, r: &crate::core::rql::lock_set::RelationRef, alia
     if crate::core::sql_scan::contains_ignore_ascii_case(&pred, b"SELECT") {
         let own = names(alias);
         if names(&pred).iter().any(|n| own.iter().any(|a| a.eq_ignore_ascii_case(n))) {
+            let view = ctx.database.schema_view(&r.name);
+            let named = view.is_some_and(|view| crate::core::rql::triggers::naming_columns(view.schema()).is_some());
+            if !named && let Some(apart) = relabelled(&pred, alias) {
+                return Ok(requalified(apart, &r.name, alias));
+            }
             return key_in_policy(ctx, r, alias, &pred);
         }
     }
@@ -684,7 +741,10 @@ fn joined_rows(ctx: &Context, r: &crate::core::rql::lock_set::RelationRef, quali
             let view = ctx.database.schema_view(name)?;
             Some(crate::core::rql::nullable::visible_fields(&view.schema().fields).iter().map(|f| Column::new(&f.name, false)).collect())
         };
-        // Read as the condition of a view of the table is.
+        // Read as the condition of a view of the table is, no query in it
+        // giving the qualifier to what it reads.
+        let apart = relabelled(pred, qualifier);
+        let pred = apart.as_deref().unwrap_or(pred);
         let query = format!("SELECT 1 AS x FROM {} WHERE {pred}", crate::core::rql::views::quote_ident(&r.name));
         if let Some(condition) = target_of(&query, &["x".to_string()], &columns_of).ok().and_then(|target| target.condition)
             && !condition.calls_something(qualifier)
@@ -2444,6 +2504,21 @@ mod tests {
         assert!(matches!(parse_policy_statement("CREATE POLICY p ON t FOR INSERT USING (true)"), Some(Err(_))));
         assert!(matches!(parse_policy_statement("CREATE POLICY p ON t FOR SELECT WITH CHECK (true)"), Some(Err(_))));
         assert!(parse_policy_statement("ALTER TABLE t ADD COLUMN x INT").is_none());
+    }
+
+    #[test]
+    fn a_label_of_a_policys_query_gives_way_to_the_alias_of_the_row() {
+        for (pred, alias, apart) in [
+            ("EXISTS (SELECT 1 FROM al a WHERE a.id = nk.id)", "a", Some("EXISTS (SELECT 1 FROM al policy_row_0 WHERE policy_row_0.id = nk.id)")),
+            ("EXISTS (SELECT 1 FROM al AS a WHERE a.a = nk.id)", "A", Some("EXISTS (SELECT 1 FROM al AS policy_row_0 WHERE policy_row_0.a = nk.id)")),
+            ("id IN (SELECT o.id FROM o)", "o", Some("id IN (SELECT policy_row_0.id FROM o AS policy_row_0)")),
+            ("id IN (SELECT a.id FROM (SELECT id FROM o) a)", "a", Some("id IN (SELECT policy_row_0.id FROM (SELECT id FROM o) policy_row_0)")),
+            ("id IN (SELECT x.id FROM a x)", "a", Some("id IN (SELECT x.id FROM a x)")),
+            // The label's row, or a column.
+            ("EXISTS (SELECT 1 FROM al a WHERE a IS NULL)", "a", None),
+        ] {
+            assert_eq!(relabelled(pred, alias).as_deref(), apart, "{pred}");
+        }
     }
 
     fn policy(command: &str, permissive: bool, using: &str) -> Policy {
