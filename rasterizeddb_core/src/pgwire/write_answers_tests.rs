@@ -848,6 +848,11 @@ async fn a_parents_defaults_and_numbers() {
         assert_eq!(cells(&db, &mut s, sql).await.join(";"), answer, "{sql}");
     }
     assert_eq!(refused(&db, &mut s, "INSERT INTO g VALUES (17, 5), (7, DEFAULT)").await.0, "428C9");
+    // Of two such columns, one given a value.
+    let two = "k INT, a INT GENERATED ALWAYS AS IDENTITY, b INT GENERATED ALWAYS AS IDENTITY";
+    make(&db, &mut s, "g2", two, " PARTITION BY RANGE (k)").await;
+    assert_eq!(refused(&db, &mut s, "INSERT INTO g2 (k, b) VALUES (1, 77), (11, 78)").await.0, "428C9");
+    assert_eq!(cells(&db, &mut s, "INSERT INTO g2 (k) VALUES (11), (1) RETURNING *").await, ["11,1,1", "1,2,2"]);
 }
 
 /// One `INSERT … ON CONFLICT DO UPDATE` meets a row once, however many

@@ -3658,6 +3658,24 @@ async fn route_insert(
                     overrides |= always;
                 }
             }
+            // `OVERRIDING SYSTEM VALUE` is for every column: beside another
+            // `GENERATED ALWAYS` one that is given a value, which is refused,
+            // each partition numbers its own rows.
+            if overrides {
+                use crate::core::rql::column_default::IdentityKind;
+                let always: Vec<&String> = loaded
+                    .schema
+                    .defaults
+                    .iter()
+                    .filter(|d| !d.is_deleted && d.identity == Some(IdentityKind::Always))
+                    .map(|d| &d.column)
+                    .collect();
+                let numbered = |c: &String| sequenced.iter().any(|(s, ..)| s == c);
+                if always.iter().any(|c| !numbered(c) && named[..width].iter().any(|n| n.eq_ignore_ascii_case(c))) {
+                    sequenced.retain(|(s, ..)| !always.contains(&s));
+                    overrides = false;
+                }
+            }
         }
         for (_, sequence, place) in &sequenced {
             let numbers = match numbers_of(database, state, sequence, rows.len()).await? {
