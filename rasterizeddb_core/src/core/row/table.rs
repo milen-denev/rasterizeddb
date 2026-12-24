@@ -6315,6 +6315,12 @@ impl<S: StorageIO> Table<S> {
         // The key as the insert would compare it (`character(n)` padding).
         self.hold_text_lengths(&mut row_write, |_| true, true)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        // A column-only table's check reads the pointers of its row files, which
+        // a compaction moves. Before the key's stripe, as an insert takes them.
+        let _gate = match self.schema.special.is_column_only() {
+            true => Some(self.compaction_gate.read().await),
+            false => None,
+        };
         let _write = self.unique_lock.lock(&self.unique_stripes(&row_write)).await;
         self.check_unique(&row_write, None, &self.visibility_for(written_by), written_by, None, None)
             .await
