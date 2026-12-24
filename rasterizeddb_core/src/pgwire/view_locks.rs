@@ -1394,9 +1394,13 @@ async fn lock_rows(state: &mut SessionState, locks: &Locks<'_>, keys: Vec<Tuple>
         let mut got: HashSet<Tuple> = HashSet::new();
         let whole = [base.table.clone()];
         let mut tables: Vec<&String> = if base.partitions.is_empty() { whole.iter().collect() } else { base.partitions.iter().collect() };
+        // A row that another session moves meanwhile may come to a partition
+        // that was asked before it did: those not found are asked for again.
+        let count = tables.len();
+        let rounds = if base.partitions.len() > 1 && !skips { 2 } else { 1 };
         for some in named.chunks(KEYS_AT_ONCE) {
             let mut left: Vec<Tuple> = some.to_vec();
-            for at in 0..tables.len() {
+            for at in (0..rounds).flat_map(|_| 0..count) {
                 if left.is_empty() {
                     break;
                 }
@@ -1416,7 +1420,8 @@ async fn lock_rows(state: &mut SessionState, locks: &Locks<'_>, keys: Vec<Tuple>
                 tables[..=at].rotate_right(1);
             }
         }
-        if skips {
+        // One no partition has now is not read again without its lock.
+        if skips || !base.partitions.is_empty() {
             keys.retain(|key| key[own.clone()].iter().any(Option::is_none) || got.contains(&same(&key[own.clone()])));
         }
     }
