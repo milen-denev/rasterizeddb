@@ -662,7 +662,13 @@ pub fn branch_bpchar_widths(branch: &str, database: &Arc<Database>) -> Vec<Optio
         let Some((_, list, _)) = branch_list(branch) else { return Vec::new() };
         crate::core::sql_scan::split_top_level(list, b',').iter().map(|item| item.trim_start().starts_with(SHOWN).then_some(0)).collect()
     };
-    let Some(purpose) = crate::core::rql::lexer_s1::recognize_query_purpose(branch) else { return Vec::new() };
+    let Some(purpose) = crate::core::rql::lexer_s1::recognize_query_purpose(branch) else {
+        // One with no `FROM`: `SELECT NULL::char(4)`.
+        return match crate::core::rql::no_from::parse(crate::core::sql_scan::without_outer_parentheses(branch)) {
+            Some(Ok(select)) => select.bpchar_widths(),
+            _ => Vec::new(),
+        };
+    };
     let crate::core::rql::lexer_s1::QueryPurpose::QueryRows(qr) = &purpose else { return Vec::new() };
     if crate::core::rql::join::statement_has_join(&qr.query) {
         return shown();

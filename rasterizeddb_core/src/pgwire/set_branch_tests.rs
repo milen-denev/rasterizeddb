@@ -487,7 +487,7 @@ async fn the_native_protocol_answers_the_same() {
 /// A `NULL` with a type gives its column the type: the other branches'
 /// constants are read as it, and numbers widened to it. `NULL::bigint`
 /// before an integer lost the integer, without an error.
-const TYPED_NULLS: [(&str, &str, &str); 24] = [
+const TYPED_NULLS: [(&str, &str, &str); 27] = [
     ("SELECT NULL::bigint AS x UNION ALL SELECT 15", "x", "15 / NULL"),
     ("SELECT CAST(NULL AS bigint) AS x UNION SELECT 15 UNION SELECT 16", "x", "15 / 16 / NULL"),
     ("SELECT 15 AS x UNION ALL SELECT NULL::bigint UNION ALL SELECT 5000000000", "x", "15 / 5000000000 / NULL"),
@@ -510,6 +510,9 @@ const TYPED_NULLS: [(&str, &str, &str); 24] = [
     ("SELECT NULL::int[] AS x UNION ALL SELECT '{1,2}'", "x", "NULL / {1,2}"),
     ("SELECT NULL::bytea AS x UNION ALL SELECT '\\x0102'", "x", "NULL / \\x0102"),
     ("SELECT NULL::char(4) AS x UNION ALL SELECT c FROM cc", "x", "NULL / x    / y   "),
+    ("SELECT c FROM cc UNION ALL SELECT NULL::char(4)", "c", "NULL / x    / y   "),
+    ("SELECT 'ab'::char(4) AS x", "x", "ab  "),
+    ("SELECT 'ab'::char(4) AS x UNION ALL SELECT 'ab'::char(4)", "x", "ab   / ab  "),
     (
         "SELECT x, x + 1 AS y, pg_typeof(x) AS t FROM (SELECT NULL::bigint AS x UNION ALL SELECT 15) q",
         "x|y|t",
