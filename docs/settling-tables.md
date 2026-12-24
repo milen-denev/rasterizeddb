@@ -106,14 +106,17 @@ DROP SETTLING TABLE carts;       -- the table, its settled side and the view
 `carts_settled` and `carts_all` together, or none of them. Indexes, constraints, defaults and triggers
 are on `carts` alone.
 
-- **`ADD COLUMN`**: rows settled before it read NULL in the new column. A column with a `DEFAULT`,
-  `NOT NULL`, a `GENERATED` value or of type `JSON` is refused (`0A000`).
+- **`ADD COLUMN`**: rows settled before it read what the statement gives every row: the `DEFAULT`, the
+  `GENERATED` value, or NULL. A `NOT NULL` column that would be NULL in a settled row is refused
+  (`23502`), and so is a column of type `JSON` (`0A000`).
 - **`RENAME COLUMN`**: the rule follows the new name. Write the rename as a statement of its own, not
   beside other actions.
 - **`DROP COLUMN`**: a column that the rule names cannot be dropped (`2BP01`). Give the table another
   rule first. A column that another view reads is refused too, unless you add `CASCADE`, which drops
   that view.
-- **`ALTER COLUMN … TYPE`** is refused (`0A000`).
+- **`ALTER COLUMN … TYPE`**, with or without `USING`, converts the settled rows too, or nothing at all.
+  A type that the rule cannot be evaluated with is refused, and so is a column that another view reads
+  (`0A000`). It writes the settled rows again, so it needs disk for a second copy of them until it ends.
 
 Alter `carts`, not `carts_settled`: adding, renaming, dropping or retyping a column of the settled
 table directly is refused (`0A000`).

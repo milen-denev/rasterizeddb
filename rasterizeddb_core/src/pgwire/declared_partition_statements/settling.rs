@@ -951,7 +951,7 @@ fn altered<'a>(database: &'a Arc<Database>, state: &'a mut SessionState, stmt: &
         if let Err(failure) = owns_beside(database, state, &found).await {
             return Ok(Some(Err(failure)));
         }
-        if let Some(what) = actions.iter().find_map(|a| unfollowed(database, &name, &found.settled, a)) {
+        if let Some(what) = actions.iter().enumerate().find_map(|(at, a)| unfollowed(&actions[..at], a)) {
             return Ok(Some(Err(refuse(
                 "0A000",
                 format!("{what} on settling table \"{name}\" is not supported yet: its settled rows, in \"{}\", would not follow it", found.settled),
@@ -992,20 +992,74 @@ fn altered<'a>(database: &'a Arc<Database>, state: &'a mut SessionState, stmt: &
     })
 }
 
-/// What of an `ALTER TABLE` the settled rows cannot follow.
-fn unfollowed(database: &Database, name: &str, settled: &str, action: &crate::core::rql::lexer_alter::AlterAction) -> Option<&'static str> {
+/// What of an `ALTER TABLE` the settled rows cannot follow; `before` are the
+/// actions written before it.
+fn unfollowed(
+    before: &[crate::core::rql::lexer_alter::AlterAction],
+    action: &crate::core::rql::lexer_alter::AlterAction,
+) -> Option<&'static str> {
     use crate::core::db_type::DbType;
     use crate::core::rql::lexer_alter::AlterAction;
     match action {
-        // (Two that differ already are made alike by it, or refused by `align`.)
-        AlterAction::AlterColumn { name: column, detail } if retypes(detail) && !apart(database, name, settled, column) => Some("ALTER COLUMN TYPE"),
-        AlterAction::AddColumn { default: Some(value), .. } if !value.trim().eq_ignore_ascii_case("NULL") => Some("ADD COLUMN with a DEFAULT"),
-        AlterAction::AddColumn { generated: Some(_), .. } => Some("ADD COLUMN of a generated column"),
-        AlterAction::AddColumn { nullable: false, .. } => Some("ADD COLUMN of a NOT NULL column"),
+        AlterAction::AlterColumn { name: column, detail }
+            if retypes(detail)
+                && before.iter().any(|b| matches!(b, AlterAction::AddColumn { name, .. } if name.eq_ignore_ascii_case(column))) =>
+        {
+            Some("ALTER COLUMN TYPE of a column the same statement adds")
+        }
         // (One that `json_shadow_tables` takes apart is refused by `align`.)
         AlterAction::AddColumn { json: false, db_type: DbType::JSONTEXT, .. } => Some("ADD COLUMN of a JSON column, but for a JSONB one,"),
         _ => None,
     }
+}
+
+/// What is done to the settled side for one action of an `ALTER TABLE`.
+enum Beside<'a> {
+    Run(String),
+    /// A column added to the table: its type is the one it has there by then.
+    Add { column: &'a str, nullable: bool, default: Option<&'a str>, generated: Option<&'a str> },
+}
+
+/// The statements that give table `settled`, whose rows have settled, the
+/// column `declared` (its name and type) with the values an `ADD COLUMN` gives
+/// the rows there are. The column is a plain one after them, as the others of
+/// a settled side are: the moves bring its values.
+fn added_beside(settled: &str, column: &str, declared: &str, nullable: bool, default: Option<&str>, generated: Option<&str>) -> Vec<String> {
+    let alter = format!("ALTER TABLE {settled} ALTER COLUMN {column}");
+    let default = default.filter(|d| !d.trim().eq_ignore_ascii_case("NULL"));
+    let mut out = Vec::new();
+    match generated {
+        None => {
+            let default_clause = default.map(|d| format!(" DEFAULT {d}")).unwrap_or_default();
+            let not_null = if nullable { "" } else { " NOT NULL" };
+            out.push(format!("ALTER TABLE {settled} ADD COLUMN {declared}{default_clause}{not_null}"));
+            if default.is_some() {
+                out.push(format!("{alter} DROP DEFAULT"));
+            }
+        }
+        Some(expression) => {
+            out.push(format!("ALTER TABLE {settled} ADD COLUMN {declared}"));
+            let of_type = declared.strip_prefix(column).unwrap_or(declared);
+            out.push(format!("{alter} TYPE{of_type} USING ({expression})"));
+            if !nullable {
+                out.push(format!("{alter} SET NOT NULL"));
+            }
+        }
+    }
+    if !nullable {
+        out.push(format!("{alter} DROP NOT NULL"));
+    }
+    out
+}
+
+/// Refuses an `ALTER COLUMN … TYPE` after which the rule of `name` can no
+/// longer be asked. One a superuser wrote that reads more than the row is not
+/// asked here, for the session may not read as much.
+async fn rule_still_asked(database: &Arc<Database>, state: &mut SessionState, name: &str, found: &Entry) -> Result<(), Failure> {
+    if found.held || policy_paths::holds_a_query(&found.rule) || policy_paths::calls_a_routine(database, &found.rule).await {
+        return Ok(());
+    }
+    check_rule(database, state, name, &found.rule).await.map_err(|e| engine(e.to_string()))?
 }
 
 async fn alter_both(
@@ -1031,10 +1085,14 @@ async fn alter_both(
     let Some(found) = entry(database, name, tx).await? else { return Err(not_settling(name)) };
     let settled = quote_ident(&found.settled);
     let has = columns_of(database, &found.settled)?.plain;
+    // The columns of either side as the actions go on.
+    let same = |a: &String, b: &str| a.eq_ignore_ascii_case(b);
+    let (mut there, mut there_settled) = (columns_of(database, name)?.plain, has.clone());
     let had = |column: &str| has.iter().any(|h| h.eq_ignore_ascii_case(column));
     // The rule follows a rename, and keeps the column it names from a drop.
     let mut rule = None;
     let mut beside = Vec::new();
+    let mut retyped = false;
     for action in actions {
         match action {
             AlterAction::RenameColumn { from, to } => {
@@ -1050,7 +1108,7 @@ async fn alter_both(
                     )
                 })?;
                 if had(from) {
-                    beside.push(format!("ALTER TABLE {settled} RENAME COLUMN {} TO {}", quote_ident(from), quote_ident(to)));
+                    beside.push(Beside::Run(format!("ALTER TABLE {settled} RENAME COLUMN {} TO {}", quote_ident(from), quote_ident(to))));
                 }
             }
             AlterAction::DropColumn { name: column, .. } => {
@@ -1067,9 +1125,31 @@ async fn alter_both(
                         ),
                     ));
                 }
-                if had(column) {
-                    beside.push(format!("ALTER TABLE {settled} DROP COLUMN {}", quote_ident(column)));
+                if had(column) && there_settled.iter().any(|c| same(c, column)) {
+                    beside.push(Beside::Run(format!("ALTER TABLE {settled} DROP COLUMN {}", quote_ident(column))));
                 }
+                there.retain(|c| !same(c, column));
+                there_settled.retain(|c| !same(c, column));
+            }
+            // (Two columns that differ already are made alike by it, or
+            // refused by `align`.)
+            AlterAction::AlterColumn { name: column, detail } if retypes(detail) => {
+                retyped = true;
+                if had(column) && !apart(database, name, &found.settled, column) {
+                    beside.push(Beside::Run(format!("ALTER TABLE {settled} ALTER COLUMN {} {detail}", quote_ident(column))));
+                }
+            }
+            AlterAction::AddColumn { name: column, nullable, if_not_exists, default, generated, .. } => {
+                if *if_not_exists && there.iter().any(|c| same(c, column)) {
+                    continue;
+                }
+                there.push(column.clone());
+                let valued = !nullable || generated.is_some() || default.as_deref().is_some_and(|d| !d.trim().eq_ignore_ascii_case("NULL"));
+                // (`align` looks at a plain one that is there already.)
+                if valued || !there_settled.iter().any(|c| same(c, column)) {
+                    beside.push(Beside::Add { column, nullable: *nullable, default: default.as_deref(), generated: generated.as_deref() });
+                }
+                there_settled.push(column.clone());
             }
             _ => {}
         }
@@ -1083,10 +1163,23 @@ async fn alter_both(
     before_columns_change(database, state, &change).await.map_err(|e| engine(e.to_string()))??;
     let mut runner = Runner::Block(&mut *state);
     runner.run(database, stmt).await?;
-    for sql in &beside {
-        runner.run(database, sql).await?;
+    let columns = columns_of(database, name)?;
+    for one in &beside {
+        let statements = match one {
+            Beside::Run(sql) => vec![sql.clone()],
+            Beside::Add { column, nullable, default, generated } => match columns.plain.iter().position(|c| same(c, column)) {
+                Some(at) => added_beside(&settled, &columns.names[at], &columns.declared[at], *nullable, *default, *generated),
+                None => Vec::new(),
+            },
+        };
+        for sql in &statements {
+            runner.run(database, sql).await?;
+        }
     }
     align(database, &mut runner, name, &found, true).await?;
+    if retyped {
+        rule_still_asked(database, state, name, &found).await?;
+    }
     if let Some(rule) = rule {
         let quote = crate::auth::quote;
         let sql = format!("UPDATE {} SET rule = {} WHERE tbl = {}", found.table(), quote(&rule), quote(name));
