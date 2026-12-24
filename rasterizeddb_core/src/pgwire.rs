@@ -3625,6 +3625,8 @@ where
         ready = match tag[0] {
             b'Q' | b'S' => true,
             b'P' | b'B' | b'D' | b'E' | b'C' | b'H' | SYSTEM_STATEMENT_TAG => false,
+            // The rest of a `COPY` that failed: dropped, and answered nothing.
+            b'd' | b'c' | b'f' => ready,
             _ => !state.error_in_batch,
         };
         // The announcement covers the very next message only, and only a
@@ -3733,7 +3735,14 @@ where
                 // first statement of a batch cut off after it.
                 // So is a `Flush`: it asks for the answer, and what ran is
                 // still undone by an error before the Sync.
-                let batch = matches!(read_ahead(stream, &mut pending, &mut unread).await?, Some(b'E' | b'H') | None);
+                // Never before a `COPY … FROM STDIN`: what follows it is its
+                // data, which a client may send without waiting for the
+                // `CopyInResponse`. Read here, the copy waited for it forever.
+                // It starts a block, and reads what follows after its last
+                // row: alone, it is committed then (`copy::run_copy`).
+                let copies = state.copy_prepared && copies_in(state, &payload);
+                let batch =
+                    copies || matches!(read_ahead(stream, &mut pending, &mut unread).await?, Some(b'E' | b'H') | None);
                 if state.transaction.is_none()
                     && !state.error_in_batch
                     && portal_sql(state, &payload).is_some_and(|sql| {
@@ -3754,9 +3763,17 @@ where
                 {
                     open_implicit_block(database, state);
                 }
+                if copies {
+                    state.copy_ahead = Some(Box::new((std::mem::take(&mut pending), unread.take())));
+                }
                 handle_execute(database, state, stream, &payload).await?;
                 note_ran_in_implicit_block(state);
+                if let Some(ahead) = state.copy_ahead.take() {
+                    (pending, unread) = *ahead;
+                }
+                // (What such a copy read ahead was sent after its data.)
                 if std::mem::take(&mut state.copy_in_ran)
+                    && !copies
                     && let Some(at) = pending.iter().position(|(tag, _)| *tag == b'S')
                 {
                     pending.remove(at);
@@ -3780,9 +3797,7 @@ where
                 // it every portal's suspended result, as in PostgreSQL. Inside
                 // one, a suspended portal lives until the block ends.
                 if state.transaction.is_none() {
-                    for info in state.portals.values_mut() {
-                        info.suspended = None;
-                    }
+                    state.end_portals();
                 }
                 answer_ready(state, stream).await?;
             }
@@ -3796,6 +3811,9 @@ where
             SYSTEM_STATEMENT_TAG if PROXIED_SESSION.try_with(|_| ()).is_ok() && payload.is_empty() => {
                 state.system_next = true;
             }
+            // `CopyData`, `CopyDone`, `CopyFail` outside a `COPY`: the client
+            // had sent them before it read that the copy failed.
+            b'd' | b'c' | b'f' => {}
             _ => {
                 send_error_response(
                     stream,
@@ -3907,6 +3925,13 @@ struct SessionState {
     text_shapes: HashMap<StdArc<str>, TextShape>,
     // portal name -> info
     portals: HashMap<String, PortalInfo>,
+    /// How many of `statements` were replaced or closed and are kept for the
+    /// portals bound to them ([`SessionState::replaced`]), and the number the
+    /// last was named by.
+    replaced: (usize, u64),
+    /// A `COPY` was prepared: an `Execute` may be one that reads what the
+    /// client sends next.
+    copy_prepared: bool,
     /// The memory the large message being handled was given
     /// (`core::large_memory`), and more its statement asked for.
     room: Option<StdArc<crate::core::large_memory::Room>>,
@@ -4093,6 +4118,12 @@ struct SessionState {
     /// second `ReadyForQuery` the client did not expect, and the connection
     /// broke on its next statement.
     copy_in_ran: bool,
+    /// While an `Execute` runs a `COPY … FROM STDIN`: the message loop's
+    /// frames read ahead, which the copy adds to once its data has ended.
+    copy_ahead: Option<Box<(std::collections::VecDeque<(u8, Vec<u8>)>, Option<(u8, usize)>)>>,
+    /// The tables a `COPY` of an implicit block wrote, whose rows are settled
+    /// (`copy::settle`) once the block has committed.
+    copied: Vec<String>,
     /// The run-time parameters nothing here acts on (`application_name`,
     /// `search_path`, a custom `myapp.x`), as `SET` gave them: `SHOW` and
     /// `current_setting` read back what was set, as in PostgreSQL. They were
@@ -4278,6 +4309,56 @@ impl SessionState {
         let info = self.statements.get(stmt_name)?;
         info.described.as_ref()?;
         Some(self.shape_change.resolved_for(info))
+    }
+
+    /// The statement `name` was replaced by another or closed. A portal bound
+    /// to it goes on with it, as in PostgreSQL: it is kept under a name no
+    /// client can give (it holds a NUL) while one is. A portal that ran to
+    /// its end, or whose transaction has ended, goes with the statement.
+    fn replaced(&mut self, name: &str, old: StatementInfo) {
+        self.portals
+            .retain(|_, p| p.stmt_name != name || !(p.over || (p.ran && p.suspended.is_none())));
+        if !self.portals.values().any(|p| p.stmt_name == name) {
+            return;
+        }
+        self.replaced.0 += 1;
+        self.replaced.1 += 1;
+        let kept = format!("\0{}", self.replaced.1);
+        for portal in self.portals.values_mut().filter(|p| p.stmt_name == name) {
+            portal.stmt_name = kept.clone();
+        }
+        self.statements.insert(kept, old);
+    }
+
+    /// Drops each replaced statement no portal is bound to any more.
+    fn let_go_of_replaced(&mut self) {
+        if self.replaced.0 == 0 {
+            return;
+        }
+        let portals = &self.portals;
+        self.statements
+            .retain(|name, _| !name.starts_with('\0') || portals.values().any(|p| p.stmt_name == *name));
+        self.replaced.0 = self.statements.keys().filter(|name| name.starts_with('\0')).count();
+    }
+
+    /// The transaction the portals were bound in has ended: no suspended
+    /// result goes on, and one bound to a replaced statement is gone.
+    fn end_portals(&mut self) {
+        for info in self.portals.values_mut() {
+            info.suspended = None;
+            info.over = true;
+        }
+        if self.replaced.0 > 0 {
+            self.portals.retain(|_, p| !p.stmt_name.starts_with('\0'));
+            self.let_go_of_replaced();
+        }
+    }
+
+    /// `CLOSE ALL`: every portal goes, a cursor's and the protocol's.
+    fn close_portals(&mut self) {
+        self.cursors.clear();
+        self.portals.clear();
+        self.let_go_of_replaced();
     }
 
     /// Records that `stmt_name` was answered 0A000 for a stale shape, so
@@ -4643,6 +4724,8 @@ impl SessionState {
             statements: HashMap::new(),
             text_shapes: HashMap::new(),
             portals: HashMap::new(),
+            replaced: (0, 0),
+            copy_prepared: false,
             room: None,
             text_room: 0,
             transaction: None,
@@ -4683,6 +4766,8 @@ impl SessionState {
             policy_reads: std::collections::HashSet::new(),
             temp_session: fastrand::u64(..),
             copy_in_ran: false,
+            copy_ahead: None,
+            copied: Vec::new(),
             settings: HashMap::new(),
             settings_scope: false,
             settings_undo: None,
@@ -5167,6 +5252,11 @@ struct PortalInfo {
     /// It ran to its end and its large values were let go of: it runs once,
     /// as a portal does in PostgreSQL.
     spent: bool,
+    /// An `Execute` ran it.
+    ran: bool,
+    /// Its transaction has ended, and in PostgreSQL the portal with it. Kept
+    /// here while the statement it was bound to is ([`SessionState::replaced`]).
+    over: bool,
 }
 
 /// What is left of a portal's result after an `Execute` with a nonzero
@@ -5376,8 +5466,14 @@ where
         Some(old) if *old.sql == *query && old.param_oids == param_oids => {
             (old.describe_cache, old.prepared, old.text_slots)
         }
-        _ => (Vec::new(), PreparedSelect::Unknown, None),
+        old => {
+            if let Some(old) = old {
+                state.replaced(&stmt_name, old);
+            }
+            (Vec::new(), PreparedSelect::Unknown, None)
+        }
     };
+    state.copy_prepared |= crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(&query), "COPY");
     let named = !stmt_name.is_empty();
     // Shared with every other session that prepared the same text.
     let sql = statement_intern::sql(&query);
@@ -5634,8 +5730,11 @@ where
             suspended: None,
             room: state.room.take(),
             spent: false,
+            ran: false,
+            over: false,
         },
     );
+    state.let_go_of_replaced();
     // BindComplete
     send_message(stream, b'2', &[]).await
 }
@@ -7005,7 +7104,7 @@ where
     // be the unnamed statement with no parameters, so an Execute naming a
     // portal that had been closed ran a different statement and reported its
     // result under this one's name.
-    let Some(info) = state.portals.get(&portal) else {
+    let Some(info) = state.portals.get_mut(&portal) else {
         return fail_statement(
             state,
             stream,
@@ -7017,6 +7116,7 @@ where
     if info.spent {
         return fail_statement(state, stream, "55000", &format!("portal \"{portal}\" cannot be run")).await;
     }
+    info.ran = true;
     // The values and the text are shared handles, not copies: the shape check
     // below needs `state` mutably, so neither can stay borrowed from it, and
     // copying every bound value per Execute was what that used to cost.
@@ -7468,12 +7568,16 @@ where
     let (name, _) = read_cstring_owned(payload, 1)?;
     match kind {
         b'S' => {
-            state.statements.remove(&name);
+            if let Some(old) = state.statements.remove(&name) {
+                state.replaced(&name, old);
+            }
         }
         b'P' => {
             // A cursor is a portal of its name.
             if state.portals.remove(&name).is_none() {
                 state.cursors.close(&name);
+            } else {
+                state.let_go_of_replaced();
             }
         }
         _ => {}
@@ -9489,6 +9593,18 @@ fn catalog_row(cells: &[CatalogCell]) -> Row {
     }
 }
 
+/// What every statement of a failed block is answered, with 25P02.
+const BLOCK_FAILED: &str = "current transaction is aborted, commands ignored until end of transaction block";
+
+/// Whether `stmt` is one a failed block still answers: those that end it, or
+/// go back to a savepoint (PostgreSQL's `IsTransactionExitStmt`).
+fn leaves_a_failed_block(stmt: &str) -> bool {
+    use crate::core::sql_scan::{after_leading_comments, starts_with_keyword};
+    let text = after_leading_comments(stmt);
+    ["COMMIT", "END", "ROLLBACK", "ABORT"].iter().any(|w| starts_with_keyword(text, w))
+        || (starts_with_keyword(text, "PREPARE") && starts_with_keyword(after_leading_comments(&text["PREPARE".len()..]), "TRANSACTION"))
+}
+
 /// Reports a statement failure and poisons an open transaction block.
 ///
 /// PostgreSQL refuses everything after a failure until the block is closed. The
@@ -10504,6 +10620,11 @@ where
     state.statement_sqlstate = None;
     // What an error's position counts in (`error_position`).
     state.error_text.clear();
+    // Here, before any of the statements answered on their own (`LISTEN`,
+    // `COPY`, `PREPARE`, a schema change): each went on in a failed block.
+    if state.transaction.as_ref().is_some_and(|t| t.failed) && !leaves_a_failed_block(stmt) {
+        return fail_statement(state, stream, "25P02", BLOCK_FAILED).await;
+    }
     if let Some((code, message)) = set_config::too_long(stmt, crate::core::policy_hooks::installed()) {
         return fail_statement(state, stream, code, &message).await;
     }
@@ -12428,14 +12549,7 @@ where
         t.queried = true;
     }
     if state.transaction.as_ref().is_some_and(|t| t.failed) {
-        refuse_message(
-            &mut state.error_in_batch,
-            stream,
-            "25P02",
-            "current transaction is aborted, commands ignored until end of transaction block",
-        )
-        .await?;
-        return Ok(());
+        return fail_statement(state, stream, "25P02", BLOCK_FAILED).await;
     }
     if let Some(lock) = &run.rows.query_row.row_lock
         && state.transaction.as_ref().map_or(state.default_read_only, |t| t.read_only)
@@ -12556,14 +12670,7 @@ where
         t.queried = true;
     }
     if state.transaction.as_ref().is_some_and(|t| t.failed) {
-        refuse_message(
-            &mut state.error_in_batch,
-            stream,
-            "25P02",
-            "current transaction is aborted, commands ignored until end of transaction block",
-        )
-        .await?;
-        return Ok(());
+        return fail_statement(state, stream, "25P02", BLOCK_FAILED).await;
     }
     let (purpose, purpose_kind) = match kind {
         learned_write::Kind::Update => (QueryPurpose::UpdateRow(text), PurposeKind::UpdateRow),
@@ -15330,14 +15437,7 @@ where
     // the block. Letting them through would produce a transaction that commits
     // having skipped the statement that did not work.
     if state.transaction.as_ref().is_some_and(|t| t.failed) {
-        refuse_message(
-            &mut state.error_in_batch,
-            stream,
-            "25P02",
-            "current transaction is aborted, commands ignored until end of transaction block",
-        )
-        .await?;
-        return Ok(());
+        return fail_statement(state, stream, "25P02", BLOCK_FAILED).await;
     }
 
     // A cluster DDL is changing a table this touches (B4.6): retryable.
@@ -16901,15 +17001,19 @@ fn engine_integrity_phrase(message: &str, statement: &str) -> Option<&'static st
     })
 }
 
-/// The code a failed CTE body or derived table is reported under
-/// ([`materialize_class`]), with [`sqlstate_in`]'s blanking.
+/// The code a failed CTE body or derived table is reported under, with
+/// [`sqlstate_in`]'s blanking: the code of its own failure, as outside it. One
+/// no reader gave a code to is a shape this lacks (0A000).
 pub(crate) fn materialize_sqlstate_in(message: &str, statement: &str) -> &'static str {
     // A body with a syntax error is one (`WITH c AS (SELECT … FROM t WHER
     // id = 1)`), not a feature this lacks.
     if message.contains("syntax error at or near") {
         return "42601";
     }
-    materialize_class(sqlstate_in(message, statement))
+    let code = sqlstate_in(message, statement);
+    let own = message.trim_start_matches("subquery failed: ");
+    let led = own.get(..code.len()).is_some_and(|head| head.eq_ignore_ascii_case(code)) && own[code.len()..].starts_with(':');
+    if !led && matches!(code, "XX000" | "42601") { "0A000" } else { code }
 }
 
 /// `message` lowercased, with each string literal and quoted identifier of
@@ -16988,28 +17092,6 @@ fn quoted_client_texts(statement: &str) -> Vec<(String, String)> {
         i = j + 1;
     }
     found
-}
-
-/// The code a failed CTE body or derived table is reported under, given the
-/// code of its own failure.
-fn materialize_class(code: &'static str) -> &'static str {
-    // A body naming a relation or column that is not there, or a column two
-    // relations have, is the client's mistake, as it is outside a CTE
-    // (42P01, 42703, 42702), not a missing feature.
-    // `21`: a scalar subquery inside it that gave more than one row (a
-    // correlated one runs as a derived relation), the data's, not a feature.
-    // 42803: a grouped query reading an ungrouped column, in a subquery too.
-    // 42804: a set operation in it over two type families.
-    // 25006: a write or a `nextval` in it in a read-only transaction; 42501:
-    // a sequence the role may not use, its name computed there.
-    if ["21", "23", "22", "25006", "42501", "40", "57", "55", "53", "54", "58", "42P01", "42703", "42702", "42803", "42804", "42P10"]
-        .iter()
-        .any(|class| code.starts_with(class))
-    {
-        code
-    } else {
-        "0A000"
-    }
 }
 
 /// The SQLSTATE of a `RETURNING` list that does not resolve: a column it
@@ -17174,7 +17256,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         "42710", "22023", "22021", "42809", "42602", "58030", "22007", "22001", "25001", "08007", "25006",
         "53100", "3D000", "08P01", "21000", "22008", "22012", "22014", "22P02", "23502", "23503", "23505", "23514",
         "25P01", "28000", "2BP01", "40001", "42702", "42703", "42803", "42804", "42883", "42939", "42P10", "42P17",
-        "42P20", "53200", "53400", "54000", "54001", "55006", "57014",
+        "42P20", "53000", "53200", "53400", "54000", "54001", "55006", "57014", "22011",
     ] {
         // (Said first by the statement a subquery runs as.)
         let message = message.trim_start_matches("subquery failed: ");
@@ -18318,8 +18400,9 @@ fn open_implicit_block(database: &Arc<Database>, state: &mut SessionState) {
 /// with `BEGIN` is that block, characteristics and all), and not a statement
 /// that refuses to run inside one or acts outside the database's
 /// transactions: `CREATE`/`DROP`/`ALTER DATABASE`, `IMPORT`, `VACUUM`,
-/// `CHECKPOINT`, `COPY`. A batch holding any of those runs statement by
-/// statement, as before.
+/// `CHECKPOINT`. A batch holding any of those runs statement by
+/// statement, as before. The savepoint statements may: an implicit block
+/// refuses them (25P01), and is rolled back with the refusal.
 fn opens_an_implicit_block(sql: &str) -> bool {
     // Asked at every `Execute` outside a block, so it allocates nothing.
     let mut words = sql
@@ -18329,11 +18412,10 @@ fn opens_an_implicit_block(sql: &str) -> bool {
         .filter(|w| !w.is_empty());
     let first = words.next().unwrap_or("");
     let is = |word: &str, any: &[&str]| any.iter().any(|w| word.eq_ignore_ascii_case(w));
-    let control = is(
-        first,
-        &["BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE", "PREPARE"],
-    );
-    let outside = is(first, &["IMPORT", "VACUUM", "CHECKPOINT", "COPY"])
+    let control = is(first, &["BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "PREPARE"])
+        && !(is(first, &["ROLLBACK"])
+            && words.clone().find(|w| !is(w, &["WORK", "TRANSACTION"])).is_some_and(|w| is(w, &["TO"])));
+    let outside = is(first, &["IMPORT", "VACUUM", "CHECKPOINT"])
         // A vault's PURGE or ROTATE KEY, which a block refuses (25001): they
         // change keys at once, past any rollback.
         || (is(first, &["VAULT"]) && words.clone().any(|w| is(w, &["PURGE", "ROTATE"])))
@@ -18938,6 +19020,10 @@ where
     S: AsyncWrite + Unpin,
 {
     if !state.transaction.as_ref().is_some_and(|t| t.implicit) {
+        // (A `COPY` alone in its batch has committed already.)
+        if state.transaction.is_none() {
+            settle_copied(database, state).await;
+        }
         return Ok(());
     }
     let Some(t) = state.transaction.take() else {
@@ -18945,6 +19031,7 @@ where
     };
     state.end_block_settings(&t);
     if t.failed {
+        state.copied.clear();
         database.block_ddl_abort(t.id).await;
         t.abort_unless_aborted(database);
         t.owner.release();
@@ -18953,9 +19040,30 @@ where
     }
     if let Err((code, message)) = commit_block(database, state, t).await {
         state.statement_failed = false;
+        state.copied.clear();
         send_error_response(stream, code, &message).await?;
     }
+    settle_copied(database, state).await;
     Ok(())
+}
+
+/// Settles what the `COPY`s of a block that has ended wrote.
+async fn settle_copied(database: &Arc<Database>, state: &mut SessionState) {
+    for table in std::mem::take(&mut state.copied) {
+        Box::pin(copy::settle(database, &table)).await;
+    }
+}
+
+/// Ends the open implicit block at a failure not reported yet: a `COPY`
+/// reads its client's data to the end first, and keeps no locks meanwhile.
+async fn abort_implicit_block(state: &mut SessionState) {
+    if let Some(t) = state.transaction.as_mut().filter(|t| t.implicit) {
+        t.failed = true;
+        let database = t.database.clone();
+        Box::pin(database.block_ddl_abort(t.id)).await;
+        t.abort_now();
+        state.advisory.end_block();
+    }
 }
 
 /// The string literal `t` holds first, and what follows it.
@@ -19687,13 +19795,7 @@ where
         || strip_keyword(&lower, "release savepoint").is_some()
         || strip_keyword(&lower, "release").is_some();
     if block_aborted && opens_or_changes {
-        refuse_message(
-            &mut state.error_in_batch,
-            stream,
-            "25P02",
-            "current transaction is aborted, commands ignored until end of transaction block",
-        )
-        .await?;
+        fail_statement(state, stream, "25P02", BLOCK_FAILED).await?;
         return Ok(true);
     }
     if let Some((for_session, rest)) = session_modes.or(transaction_modes) {
@@ -19768,13 +19870,7 @@ where
             return Ok(true);
         };
         if block_aborted {
-            refuse_message(
-                &mut state.error_in_batch,
-                stream,
-                "25P02",
-                "current transaction is aborted, commands ignored until end of transaction block",
-            )
-            .await?;
+            fail_statement(state, stream, "25P02", BLOCK_FAILED).await?;
             return Ok(true);
         }
         let in_block = state.transaction.as_ref().map(|t| t.id);
@@ -19823,13 +19919,15 @@ where
         // answered, as in PostgreSQL (25P02). Run here, a RELEASE merged away
         // the savepoint a ROLLBACK TO would have revived the block from.
         if state.transaction.as_ref().is_some_and(|t| t.failed) {
-            refuse_message(
-                &mut state.error_in_batch,
-                stream,
-                "25P02",
-                "current transaction is aborted, commands ignored until end of transaction block",
-            )
-            .await?;
+            fail_statement(state, stream, "25P02", BLOCK_FAILED).await?;
+            return Ok(true);
+        }
+        // PostgreSQL refuses rather than opening a block implicitly: a
+        // savepoint with nothing to roll back to is a mistake worth
+        // reporting. So it does in the implicit block of a batch, which is
+        // rolled back with it.
+        if state.transaction.as_ref().is_none_or(|t| t.implicit) {
+            fail_statement(state, stream, "25P01", "SAVEPOINT can only be used in transaction blocks").await?;
             return Ok(true);
         }
         if let Some((code, message)) = state.no_place_for_mark() {
@@ -19838,35 +19936,21 @@ where
         }
         // Read before the borrow below, which takes `state` mutably.
         let settings = state.settings_mark();
-        match state.transaction.as_mut() {
-            None => {
-                // PostgreSQL refuses rather than opening a block implicitly: a
-                // savepoint with nothing to roll back to is a mistake worth
-                // reporting.
-                refuse_message(
-                    &mut state.error_in_batch,
-                    stream,
-                    "25P01",
-                    "SAVEPOINT can only be used in transaction blocks",
-                )
-                .await?;
-            }
-            Some(t) => {
-                let parent = t.savepoints.last().map(|sp| sp.id).unwrap_or(t.id);
-                let id = database.transactions.begin_savepoint(parent);
-                // A repeated name shadows the older rather than replacing it, so
-                // rolling back to it leaves the older one standing. Same as
-                // PostgreSQL.
-                t.savepoints.push(Savepoint {
-                    name,
-                    id,
-                    settings,
-                    ddl_steps: database.block_ddl_len(t.id),
-                    advisory: state.advisory.mark(),
-                    cursors: state.cursors.mark(),
-                });
-                send_command_complete(stream, "SAVEPOINT").await?;
-            }
+        if let Some(t) = state.transaction.as_mut() {
+            let parent = t.savepoints.last().map(|sp| sp.id).unwrap_or(t.id);
+            let id = database.transactions.begin_savepoint(parent);
+            // A repeated name shadows the older rather than replacing it, so
+            // rolling back to it leaves the older one standing. Same as
+            // PostgreSQL.
+            t.savepoints.push(Savepoint {
+                name,
+                id,
+                settings,
+                ddl_steps: database.block_ddl_len(t.id),
+                advisory: state.advisory.mark(),
+                cursors: state.cursors.mark(),
+            });
+            send_command_complete(stream, "SAVEPOINT").await?;
         }
         return Ok(true);
     }
@@ -19878,6 +19962,10 @@ where
             fail_statement(state, stream, "42601", "ROLLBACK TO requires a savepoint name").await?;
             return Ok(true);
         };
+        if state.transaction.as_ref().is_none_or(|t| t.implicit) {
+            fail_statement(state, stream, "25P01", "ROLLBACK TO SAVEPOINT can only be used in transaction blocks").await?;
+            return Ok(true);
+        }
         // An unknown savepoint fails the block, as in PostgreSQL: answered
         // with 3B001 and nothing more, the block went on, and a client that
         // had lost track of its savepoints committed writes it meant to undo.
@@ -19889,9 +19977,7 @@ where
         // writes to `state` while the block is still borrowed from it.
         let mut restore: Option<set_config::SettingsMark> = None;
         match state.transaction.as_mut() {
-            None => {
-                refuse_message(&mut state.error_in_batch, stream, "25P01", "ROLLBACK TO SAVEPOINT can only be used in transaction blocks").await?;
-            }
+            None => {}
             Some(t) => {
                 // Innermost match wins, so a shadowed name resolves to the
                 // savepoint that shadowed it.
@@ -19967,13 +20053,11 @@ where
         // answered, as in PostgreSQL (25P02). Run here, a RELEASE merged away
         // the savepoint a ROLLBACK TO would have revived the block from.
         if state.transaction.as_ref().is_some_and(|t| t.failed) {
-            refuse_message(
-                &mut state.error_in_batch,
-                stream,
-                "25P02",
-                "current transaction is aborted, commands ignored until end of transaction block",
-            )
-            .await?;
+            fail_statement(state, stream, "25P02", BLOCK_FAILED).await?;
+            return Ok(true);
+        }
+        if state.transaction.as_ref().is_none_or(|t| t.implicit) {
+            fail_statement(state, stream, "25P01", "RELEASE SAVEPOINT can only be used in transaction blocks").await?;
             return Ok(true);
         }
         // As `ROLLBACK TO`: an unknown savepoint fails the block.
@@ -19982,9 +20066,7 @@ where
             return Ok(true);
         }
         match state.transaction.as_mut() {
-            None => {
-                refuse_message(&mut state.error_in_batch, stream, "25P01", "RELEASE SAVEPOINT can only be used in transaction blocks").await?;
-            }
+            None => {}
             Some(t) => match t.savepoints.iter().rposition(|sp| sp.name == name) {
                 None => {
                     refuse_message(
@@ -20212,12 +20294,21 @@ where
             state.prepared_changes += 1;
             // Those of the protocol too, but for the unnamed one, as in
             // PostgreSQL: a pool ends a client's statements with this.
-            state.statements.retain(|name, _| name.is_empty());
+            let named: Vec<String> =
+                state.statements.keys().filter(|name| !name.is_empty() && !name.starts_with('\0')).cloned().collect();
+            for name in named {
+                if let Some(old) = state.statements.remove(&name) {
+                    state.replaced(&name, old);
+                }
+            }
             send_command_complete(stream, "DEALLOCATE ALL").await
         }
         SqlPrepare::Deallocate { name: Some(name) } => {
-            if state.sql_prepared.remove(&name).is_none() && state.statements.remove(&name).is_none() {
-                return fail_statement(state, stream, "26000", &format!("prepared statement \"{name}\" does not exist")).await;
+            if state.sql_prepared.remove(&name).is_none() {
+                let Some(old) = state.statements.remove(&name) else {
+                    return fail_statement(state, stream, "26000", &format!("prepared statement \"{name}\" does not exist")).await;
+                };
+                state.replaced(&name, old);
             }
             state.prepared_changes += 1;
             send_command_complete(stream, "DEALLOCATE").await
@@ -20693,6 +20784,7 @@ where
             }
             state.statements.clear();
             state.portals.clear();
+            state.replaced.0 = 0;
             state.sql_prepared.clear();
             state.prepared_changes += 1;
             state.cursors.clear();
@@ -20878,6 +20970,14 @@ where
     if local && state.transaction.is_none() {
         send_notice(stream, "25P01", "SET LOCAL can only be used in transaction blocks").await?;
         if !state.settings_scope {
+            // Nothing is set, and a value that is none is refused all the same.
+            if key == "timezone"
+                && let Err(e) = crate::core::session_zone::read_set(stmt.trim())
+            {
+                let code = if e.starts_with("syntax") { "42601" } else { "22023" };
+                fail_statement(state, stream, code, &e).await?;
+                return Ok(true);
+            }
             send_command_complete(stream, "SET").await?;
             return Ok(true);
         }
@@ -24564,6 +24664,13 @@ fn portal_sql(state: &SessionState, execute: &[u8]) -> Option<StdArc<str>> {
     state.statements.get(&info.stmt_name).map(|s| s.sql.clone())
 }
 
+/// Whether the portal an `Execute` payload names is a `COPY … FROM STDIN`.
+fn copies_in(state: &SessionState, execute: &[u8]) -> bool {
+    portal_sql(state, execute).is_some_and(|sql| {
+        matches!(copy::parse_copy(crate::core::sql_scan::after_leading_comments(&sql)), Some(Ok(copy)) if copy.from)
+    })
+}
+
 /// The frames that say where an extended-query batch stands after an
 /// `Execute`: another `Execute` (the batch goes on), or `Sync`, `Flush`, a
 /// simple `Query` or `Terminate` (this statement is its last for now).
@@ -26357,6 +26464,179 @@ mod index_store_wire_tests {
         let _ = tokio::time::timeout(Duration::from_secs(5), session).await;
         drop(db);
         crate::core::wal::remove_for(&dir.path().to_string_lossy());
+    }
+
+    /// What a batch and a string of statements answer as PostgreSQL does: a
+    /// savepoint in an implicit block, a failed block's statements, a portal
+    /// whose statement was replaced, `COPY` data sent ahead.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn batches_failed_blocks_and_portals_answer_as_postgresql() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::try_new_named(&dir.path().to_string_lossy(), false, "pg_batches").await.unwrap());
+        let catalog = DatabaseCatalog::single(db.clone());
+        let auth = AuthConfig {
+            method: crate::auth::AuthMethod::Trust,
+            ..AuthConfig::default()
+        };
+        let principal = Principal {
+            name: "rasterized".to_string(),
+            superuser: true,
+            authenticated: false,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let mut server = PgSock::Tcp(server);
+        let session_db = db.clone();
+        let session = tokio::spawn(async move {
+            let mut state = SessionState::new(catalog, session_db.name.clone(), auth, principal, ConnectionLimits::default());
+            run_message_loop_inner(&session_db, &mut state, &mut server).await
+        });
+        let frame = |tag: u8, body: &[u8]| {
+            let mut f = vec![tag];
+            f.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+            f.extend_from_slice(body);
+            f
+        };
+        let parse = |name: &str, text: &str| frame(b'P', format!("{name}\0{text}\0\0\0").as_bytes());
+        let bind = |portal: &str, name: &str| frame(b'B', format!("{portal}\0{name}\0\0\0\0\0\0\0").as_bytes());
+        let run = |portal: &str| frame(b'E', format!("{portal}\0\0\0\0\0").as_bytes());
+        let sync = || frame(b'S', b"");
+        // The tags of an answer, each error followed by its code.
+        let told = |got: &[(u8, Vec<u8>)]| -> String {
+            got.iter()
+                .map(|(tag, body)| match tag {
+                    b'E' => {
+                        let text = String::from_utf8_lossy(body);
+                        format!("E{}", text.split('\0').find_map(|f| f.strip_prefix('C')).unwrap_or(""))
+                    }
+                    tag => (*tag as char).to_string(),
+                })
+                .collect()
+        };
+
+        for (sql, expected) in [
+            ("CREATE TABLE t (id BIGINT PRIMARY KEY)", "CZ"),
+            // The savepoint fails the string, and what ran before it (which
+            // the notice says, this server's own).
+            ("INSERT INTO t VALUES (1); SAVEPOINT a; INSERT INTO t VALUES (2)", "CE25P01NZ"),
+            ("INSERT INTO t VALUES (1); ROLLBACK TO a", "CE25P01NZ"),
+            ("INSERT INTO t VALUES (1); RELEASE a", "CE25P01NZ"),
+            ("SAVEPOINT a", "E25P01Z"),
+            ("SELECT id FROM t", "TCZ"),
+            ("BEGIN", "CZ"),
+            ("SAVEPOINT a", "CZ"),
+            ("SELECT nosuch FROM t", "E42703Z"),
+            ("LISTEN c", "E25P02Z"),
+            ("UNLISTEN *", "E25P02Z"),
+            ("NOTIFY c", "E25P02Z"),
+            ("COPY t TO STDOUT", "E25P02Z"),
+            ("COPY t FROM STDIN", "E25P02Z"),
+            ("PREPARE p AS SELECT 1", "E25P02Z"),
+            ("DEALLOCATE ALL", "E25P02Z"),
+            ("DROP TABLE t", "E25P02Z"),
+            ("CLOSE ALL", "E25P02Z"),
+            // The string ends at its first error.
+            ("SELECT 1; ROLLBACK", "E25P02Z"),
+            ("/* back */ ROLLBACK TO a", "CZ"),
+            ("SELECT id FROM t", "TCZ"),
+            ("COMMIT", "CZ"),
+            ("SET LOCAL timezone = 'no/such'", "NE22023Z"),
+        ] {
+            send_query(&mut client, sql).await;
+            assert_eq!(told(&frames(&mut client).await), expected, "{sql}");
+        }
+
+        // The same in a batch of the extended protocol.
+        let mut bytes = parse("", "INSERT INTO t VALUES (1)");
+        bytes.extend([bind("", ""), run(""), parse("", "SAVEPOINT a"), bind("", ""), run(""), sync()].concat());
+        client.write_all(&bytes).await.unwrap();
+        assert_eq!(told(&frames(&mut client).await), "12C12E25P01NZ");
+        send_query(&mut client, "SELECT id FROM t").await;
+        assert_eq!(told(&frames(&mut client).await), "TCZ");
+
+        // A portal runs the statement it was bound to: replaced, closed or
+        // deallocated since. With the Sync outside a block it is gone.
+        let cell = |text: &str| [&b"\0\x01"[..], &(text.len() as i32).to_be_bytes()[..], text.as_bytes()].concat();
+        for (name, change) in [
+            ("", parse("", "SELECT 'new'")),
+            ("n", frame(b'C', b"Sn\0")),
+            ("n", [parse("d", "DEALLOCATE n"), bind("d", "d"), run("d")].concat()),
+        ] {
+            let bytes = [parse(name, "SELECT 'old'"), bind("p", name), change, run("p"), sync(), run("p"), sync()].concat();
+            client.write_all(&bytes).await.unwrap();
+            let got = frames(&mut client).await;
+            assert!(got.contains(&(b'D', cell("old"))), "{name:?}: {got:?}");
+            assert_eq!(told(&frames(&mut client).await), "E34000Z", "{name:?}");
+        }
+
+        // `COPY` data sent without waiting for the `CopyInResponse`.
+        let copy = [parse("", "COPY t FROM STDIN"), bind("", ""), run("")].concat();
+        let data = [frame(b'd', b"5\n6\n"), frame(b'c', b""), sync()].concat();
+        client.write_all(&[copy, data.clone()].concat()).await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(20), frames(&mut client)).await.expect("the COPY hung");
+        assert_eq!(told(&got), "12GCZ");
+        // Of one that failed, it is dropped without an answer.
+        send_query(&mut client, "COPY nosuch FROM STDIN; SELECT 1").await;
+        assert_eq!(told(&frames(&mut client).await), "E42P01Z");
+        client.write_all(&data).await.unwrap();
+        assert_eq!(told(&frames(&mut client).await), "Z");
+        send_query(&mut client, "SELECT id FROM t").await;
+        assert_eq!(told(&frames(&mut client).await), "TDDCZ");
+        // One transaction with the statements after it, the first of a batch too.
+        for (data, insert, expected, rows) in [
+            ("8\n9\n", "INSERT INTO t VALUES (8)", "12GC12E23505NZ", "TDDCZ"),
+            ("8\n5\n", "INSERT INTO t VALUES (9)", "12GE23505Z", "TDDCZ"),
+            ("8\n", "INSERT INTO t VALUES (9)", "12GC12CZ", "TDDDDCZ"),
+        ] {
+            let copy = [parse("", "COPY t FROM STDIN"), bind("", ""), run(""), frame(b'd', data.as_bytes()), frame(b'c', b"")];
+            let bytes = [copy.concat(), parse("", insert), bind("", ""), run(""), sync()].concat();
+            client.write_all(&bytes).await.unwrap();
+            let got = tokio::time::timeout(Duration::from_secs(20), frames(&mut client)).await.expect("the COPY hung");
+            assert_eq!(told(&got), expected, "{data:?}");
+            send_query(&mut client, "SELECT id FROM t").await;
+            assert_eq!(told(&frames(&mut client).await), rows, "{data:?}");
+        }
+        // Alone, with a Sync behind its Execute, which the copy ignores.
+        let copy = [parse("", "COPY t FROM STDIN"), bind("", ""), run(""), sync(), frame(b'd', b"10\n"), frame(b'c', b""), sync()];
+        client.write_all(&copy.concat()).await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(20), frames(&mut client)).await.expect("the COPY hung");
+        assert_eq!(told(&got), "12GCZ");
+        send_query(&mut client, "SELECT id FROM t").await;
+        assert_eq!(told(&frames(&mut client).await), "TDDDDDCZ");
+
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(5), session).await;
+        drop(db);
+        crate::core::wal::remove_for(&dir.path().to_string_lossy());
+    }
+
+    #[test]
+    fn a_batch_with_a_savepoint_or_a_copy_is_one_block() {
+        for sql in ["SAVEPOINT a", "RELEASE a", "ROLLBACK TO a", "rollback work to savepoint a", "COPY t FROM STDIN", "SELECT 1"] {
+            assert!(opens_an_implicit_block(sql), "{sql}");
+        }
+        for sql in ["ROLLBACK", "ROLLBACK WORK", "ROLLBACK AND CHAIN", "BEGIN", "COMMIT", "END", "PREPARE p AS SELECT 1", "VACUUM"] {
+            assert!(!opens_an_implicit_block(sql), "{sql}");
+        }
+        for sql in ["COMMIT", "end", "-- a\nROLLBACK TO a", "ABORT", "PREPARE TRANSACTION 'x'"] {
+            assert!(leaves_a_failed_block(sql), "{sql}");
+        }
+        for sql in ["PREPARE p AS SELECT 1", "SELECT 1", "RELEASE a", "endless", ""] {
+            assert!(!leaves_a_failed_block(sql), "{sql}");
+        }
+    }
+
+    /// The code of a failure inside a `WITH` or a derived table is its own;
+    /// what no reader gave a code to stays a shape this lacks.
+    #[test]
+    fn a_failure_inside_a_with_keeps_its_code() {
+        for code in ["XX001", "3D000", "42704", "42883", "55000", "22011", "53000", "XX000", "42601"] {
+            assert_eq!(materialize_sqlstate_in(&format!("{code}: it failed"), "SELECT 1"), code);
+            assert_eq!(materialize_sqlstate_in(&format!("subquery failed: {code}: it failed"), "SELECT 1"), code);
+        }
+        assert_eq!(materialize_sqlstate_in("this shape is not read here", "SELECT 1"), "0A000");
+        assert_eq!(materialize_sqlstate_in("syntax error at or near \"WHER\"", "SELECT 1"), "42601");
     }
 
     #[test]
