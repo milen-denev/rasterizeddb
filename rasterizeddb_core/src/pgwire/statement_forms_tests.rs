@@ -461,7 +461,7 @@ async fn a_merge_without_a_key_beside_triggers_and_collations() {
 
     let merge = "MERGE INTO a USING b ON a.id = b.id WHEN MATCHED THEN DELETE";
     let into_view = "MERGE INTO va USING b ON va.id = b.id WHEN MATCHED AND va.v < 0 THEN DELETE";
-    assert_eq!(ok(&db, &mut s, into_view).await, 0);
+    assert!(ok(&db, &mut s, into_view).await.is_empty());
     // Not run.
     ok(&db, &mut s, "CREATE TABLE stays (id int)").await;
     let _ = said(&db, &mut s, &format!("WITH m AS ({merge}) DROP TABLE stays")).await;

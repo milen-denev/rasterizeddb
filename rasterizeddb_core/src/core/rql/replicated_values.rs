@@ -845,7 +845,7 @@ async fn table_may_have_rows(database: &crate::core::database::Database, table: 
         Some(crate::core::database::relation::Relation::Plain(t)) => match t.data() {
             // (A column-only table's rows are in its row groups.)
             #[cfg(feature = "columnar")]
-            Ok(_) if t.schema.special.is_column_only() && crate::core::columnar::store::segment_end(&*t).await > 0 => true,
+            Ok(_) if t.schema.special.is_column_only() && crate::core::columnar::store::leave::any_group(&*t).await.unwrap_or(true) => true,
             Ok(data) => data.io_pointers.get_len().await > 0,
             Err(_) => true,
         },

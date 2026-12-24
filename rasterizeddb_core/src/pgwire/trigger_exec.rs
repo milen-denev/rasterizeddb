@@ -3803,8 +3803,14 @@ impl OverPartitions {
         self.0.within(writes)
     }
 
-    pub(super) async fn end(&self, database: &Arc<Database>, state: &mut SessionState) -> io::Result<Result<(), Failure>> {
-        Box::pin(self.0.end(database, state)).await
+    /// (No `async fn`: its future runs statements, which may end here again,
+    /// and is told to be `Send` outside the ones that await it.)
+    pub(super) fn end<'a>(
+        &'a self,
+        database: &'a Arc<Database>,
+        state: &'a mut SessionState,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Result<(), Failure>>> + Send + 'a>> {
+        Box::pin(self.0.end(database, state))
     }
 }
 

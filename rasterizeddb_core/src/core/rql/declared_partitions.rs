@@ -1239,7 +1239,7 @@ pub fn parse_statement(sql: &str) -> Option<Result<Statement, Refusal>> {
             let method = match toks.get(at + 1) {
                 Some(Tok::Word { text, quoted }) if kw(at, "USING") => {
                     at += 2;
-                    Some(if *quoted { text.clone() } else { text.to_ascii_lowercase() })
+                    Some(if *quoted { text.to_string() } else { text.to_ascii_lowercase() })
                 }
                 _ => None,
             };
