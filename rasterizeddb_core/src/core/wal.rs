@@ -1905,7 +1905,7 @@ impl Wal {
             // are rewritten in place under readers (`inplace_seq`).
             {
                 use crate::core::pos_io::FileExt;
-                seq.write(|| f.write_all_at(payload, w.offset))?;
+                seq.write(w.offset + payload.len() as u64, || f.write_all_at(payload, w.offset))?;
             }
             // A new file is only durable once its directory entry is.
             if !existed {

@@ -344,9 +344,34 @@ impl LocalStorageProvider {
         // sampled the old length in between (see `crate::core::torn_tail`).
         crate::core::wal::lower_floor_for(&self.location, Path::new(&self.file_str), len)?;
         {
+            // The length with the cut, and no append between them: one there
+            // named an offset past the new end while its bytes went to it. Nor
+            // may a sync that fails below leave the old length over the cut.
+            let _appending = self.append_file.write();
             let _writing = self.write_file.write();
             let file = self.files.main.get()?;
-            file.set_len(len)?;
+            self.inplace.shorten(len, || file.set_len(len))?;
+            self.file_len.store(len, Ordering::Release);
+
+            // `inplace_end` is a high-water claim about where in-place writes
+            // have reached, and `commit_durable` raises `file_len` to it.
+            // Truncation makes any claim past the new end false, so leaving it
+            // would have the *next* in-place commit restore the pre-truncation
+            // length: the provider then reports a file longer than it is, and
+            // `RowPointerIterator` walks records that do not exist. Measured —
+            // truncate to 1024 with a mark at 4096, and the next commit
+            // reported 4096 against 1024 bytes on disk.
+            //
+            // `fetch_min` rather than `store`, for the same reason the other
+            // direction uses `fetch_max`: a length claim must only ever move
+            // the way the operation making it can justify.
+            self.inplace_end.fetch_min(len, Ordering::AcqRel);
+        }
+        // The old mapping still spans the discarded range; reading through it
+        // after the file shrank is a SIGBUS, not a short read.
+        self.update_memory_map();
+        {
+            let file = self.files.main.get()?;
             let _synced = crate::core::sync_audit::note("file.data", Path::new(&self.file_str));
             file.sync_all()?;
         }
@@ -356,24 +381,6 @@ impl LocalStorageProvider {
         {
             log::error!("{}: could not lower its durable floor after a cut: {}", self.file_str, e);
         }
-
-        self.file_len.store(len, Ordering::Release);
-
-        // `inplace_end` is a high-water claim about where in-place writes have
-        // reached, and `commit_durable` raises `file_len` to it. Truncation
-        // makes any claim past the new end false, so leaving it would have the
-        // *next* in-place commit restore the pre-truncation length: the provider
-        // then reports a file longer than it is, and `RowPointerIterator` walks
-        // records that do not exist. Measured — truncate to 1024 with a mark at
-        // 4096, and the next commit reported 4096 against 1024 bytes on disk.
-        //
-        // `fetch_min` rather than `store`, for the same reason the other
-        // direction uses `fetch_max`: a length claim must only ever move the way
-        // the operation making it can justify.
-        self.inplace_end.fetch_min(len, Ordering::AcqRel);
-        // The old mapping still spans the discarded range; reading through it
-        // after the file shrank is a SIGBUS, not a short read.
-        self.update_memory_map();
 
         Ok(())
     }
@@ -927,15 +934,17 @@ pub struct LocalStorageProvider {
     // length of staged temp file bytes, maintained atomically (no metadata in read paths)
     pub(super) temp_file_len: AtomicU64,
     /// Logical file length — and, for `append_data_txn`, the **allocator**:
-    /// each append takes its offset from `file_len.fetch_add(len)`.
+    /// each append's offset is what it holds under `append_file`. The bytes go
+    /// to the file's end whatever this says, so an append checks that the two
+    /// agree (`Self::append_now`) and is refused when they do not.
     ///
-    /// It therefore *leads* the on-disk length by construction. **Never refresh
-    /// it from `metadata()`.** Doing so is not a correction but a race against
-    /// the allocator: an append that has written its bytes but not yet claimed
-    /// its offset leaves the file momentarily longer than `file_len`, so a
-    /// metadata-derived `fetch_max` raises it and the append's own `fetch_add`
-    /// then double-counts — the length ends one record too long and that append
-    /// takes an offset that overlaps its predecessor.
+    /// **Never refresh it from `metadata()`.** Doing so is not a correction but
+    /// a race against the allocator: an append that has written its bytes but
+    /// not yet claimed its offset leaves the file momentarily longer than
+    /// `file_len`, so a metadata-derived `fetch_max` raised it and the append's
+    /// own `fetch_add` (as it was) then double-counted — the length ended one
+    /// record too long and that append took an offset that overlapped its
+    /// predecessor.
     ///
     /// That is a real bug that has been in this file, not a hypothetical. It
     /// reproduced at 2 runs in 12 in release, isolated, which is exactly the
@@ -1200,6 +1209,21 @@ unsafe fn map_for_reads(file: &std::fs::File) -> io::Result<Mmap> {
         options.len(0);
     }
     unsafe { options.map(file) }
+}
+
+/// How long an append waits for a write past the file's end to raise
+/// `file_len` before it is refused. The write does so within microseconds of
+/// its bytes; a file still longer after this is longer for another reason.
+const SETTLE_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// What one try at an append came to (`LocalStorageProvider::append_now`).
+enum Appended {
+    /// Written at this offset, as this one of the file's appends.
+    At(u64, u64),
+    /// Not written, or not where the offset it would have had says.
+    Failed(u64, io::Error),
+    /// Nothing written: the file is `disk` bytes long, not `at`.
+    Elsewhere { at: u64, disk: u64 },
 }
 
 /// `e` again, for a caller that keeps the first.
@@ -1693,18 +1717,146 @@ impl LocalStorageProvider {
     /// for append, so bytes left past `file_len` would put the next append's
     /// bytes after them while it reports `file_len` as their offset. The
     /// staged copy is untouched either way, so the flush can be retried.
-    fn land_into_main(&self, mut main: &std::fs::File, bytes: &[u8]) -> io::Result<()> {
+    /// Refused, as an append is, when the file does not end at `file_len`.
+    /// Returns where the file ends with them.
+    fn land_into_main(&self, mut main: &std::fs::File, bytes: &[u8]) -> io::Result<u64> {
         let at = self.file_len.load(Ordering::Acquire);
-        if let Err(e) = main.write_all(bytes).and_then(|()| main.flush()) {
-            if let Err(cut) = cut_append_file(main, &self.file_str, at) {
-                let _ = self.commit.poison(format!(
-                    "landing staged bytes in {} failed ({}) and could not be cut back: {}",
-                    self.file_str, e, cut
-                ));
+        let file = main;
+        let disk = || -> io::Result<u64> { Ok(file.metadata()?.len()) };
+        if !self.inplace.ends_at(at) {
+            let len = self.inplace.settle(at, disk)?;
+            if len != at {
+                return Err(self.misplaced(at, len));
             }
+        }
+        if let Err(e) = main.write_all(bytes).and_then(|()| main.flush()) {
+            self.cut_failed_append(main, at, "landing staged bytes in", &e);
             return Err(e);
         }
-        Ok(())
+        let end = at + bytes.len() as u64;
+        if !self.inplace.appended(at, end, disk) {
+            return Err(self.overtaken(at));
+        }
+        Ok(end)
+    }
+
+    /// The refusal of an append at `at` when the file is `disk` bytes long.
+    fn misplaced(&self, at: u64, disk: u64) -> io::Error {
+        io::Error::other(format!(
+            "{} is {disk} bytes long where {at} are accounted for; nothing was written, since the \
+             append's place would have been reported wrongly",
+            self.file_str
+        ))
+    }
+
+    /// The refusal of an append whose bytes a write past the file's end came
+    /// before. They stay where they are, past `file_len`: nothing names them.
+    fn overtaken(&self, at: u64) -> io::Error {
+        io::Error::other(format!(
+            "{} was made longer by another write while bytes were appended at {at}; they are not there",
+            self.file_str
+        ))
+    }
+
+    /// Cuts what a failed append left back off the file, which ended at `at`.
+    fn cut_failed_append(&self, file: &std::fs::File, at: u64, what: &str, why: &io::Error) {
+        match self.inplace.cut_back(at, || cut_append_file(file, &self.file_str, at)) {
+            Ok(true) => {}
+            Ok(false) => error!(
+                "{what} {} failed ({why}) and was not cut back: another write made the file longer",
+                self.file_str
+            ),
+            Err(cut) => {
+                let _ = self
+                    .commit
+                    .poison(format!("{what} {} failed ({why}) and could not be cut back: {cut}", self.file_str));
+            }
+        }
+    }
+
+    /// The part of an append under the append lock: the bytes at the file's
+    /// end, which has to be where `file_len` says it is, and `file_len` past
+    /// them.
+    ///
+    /// The end is known without asking (`InPlaceSeq`) unless the file was just
+    /// opened, or an in-place write past the end has made it longer.
+    #[inline]
+    fn append_now(&self, buffer: &[u8]) -> Appended {
+        let _appending = self.append_file.write();
+        self.mapped.note_use();
+        let file = self.files.append.get();
+        // `file_len` is the append allocator, and this is where these bytes go.
+        let at = self.file_len.load(Ordering::Acquire);
+        if let Ok(file) = &file
+            && !self.inplace.ends_at(at)
+        {
+            match self.inplace.settle(at, || Ok(file.metadata()?.len())) {
+                Ok(disk) if disk == at => {}
+                Ok(disk) => return Appended::Elsewhere { at, disk },
+                Err(e) => return Appended::Failed(at, e),
+            }
+        }
+        #[cfg(test)]
+        let written = file.as_ref().map_err(reported).and_then(|file| {
+            let mut file: &std::fs::File = file;
+            match failed_appends::SHORT_APPEND.with(|h| h.take()) {
+                Some(keep) => file
+                    .write_all(&buffer[..keep.min(buffer.len())])
+                    .and_then(|()| Err(io::Error::other("injected short append"))),
+                None => file.write_all(buffer),
+            }
+        });
+        #[cfg(not(test))]
+        let written = file.as_ref().map_err(reported).and_then(|file| {
+            let mut file: &std::fs::File = file;
+            file.write_all(buffer)
+        });
+        let file = match (written, &file) {
+            (Ok(()), Ok(file)) => file,
+            (Err(e), file) => {
+                // A write can fail part-way — a full disk, EIO — with some of
+                // the bytes already in the file. This used to `unwrap()`: the
+                // panic left the partial bytes behind and `file_len` short of
+                // them, so the next append's offset no longer described where
+                // its bytes landed. Cut back to the allocator's end instead,
+                // leave `file_len` where it was, and fail the transaction at
+                // `commit_durable`. Nothing was written if the file could not
+                // be opened.
+                if let Ok(file) = file {
+                    self.cut_failed_append(file, at, "append to", &e);
+                }
+                return Appended::Failed(at, e);
+            }
+            // Not reached: nothing is written without a handle.
+            (Ok(()), Err(e)) => return Appended::Failed(at, reported(e)),
+        };
+        let end = at + buffer.len() as u64;
+        if !self.inplace.appended(at, end, || Ok(file.metadata()?.len())) {
+            return Appended::Failed(at, self.overtaken(at));
+        }
+        // Not an addition: a write past `end` may have been published since
+        // `at` was read, and it is no part of this append's place.
+        self.file_len.fetch_max(end, Ordering::AcqRel);
+        Appended::At(at, self.commit.issue())
+    }
+
+    /// An append that found the file longer than `file_len`, tried again for
+    /// a moment: an in-place write past the end puts its bytes in the file
+    /// before it raises `file_len` (`commit_attempted`), so the two may agree
+    /// once it is through. If they never do, bytes nobody accounted for are
+    /// there, and the append is refused with nothing written.
+    async fn append_once_settled(&self, buffer: &[u8]) -> Appended {
+        let until = std::time::Instant::now() + SETTLE_WAIT;
+        loop {
+            yield_now().await;
+            match self.append_now(buffer) {
+                Appended::Elsewhere { at, disk } if std::time::Instant::now() >= until => {
+                    return Appended::Failed(at, self.misplaced(at, disk));
+                }
+                Appended::Elsewhere { .. } => {}
+                done => return done,
+            }
+        }
     }
 
     // Move any staged bytes from temp file into the main file atomically with respect to appends.
@@ -1753,27 +1905,33 @@ impl LocalStorageProvider {
         // The sync's outcome, reported only after the bytes are published: they
         // are in the main file either way, and leaving them unpublished would
         // have the next flush write them a second time.
-        let mut synced: io::Result<()> = Ok(());
+        let synced: io::Result<()>;
+
+        // The append lock is held from the landing until the length that
+        // covers it is published: an append between the two reported the old
+        // end for bytes that went after the landed ones.
+        let mut from_mem = None;
 
         // Prefer writing from the in-memory staging buffer (if it fully covers the staged range).
-        let mut wrote_from_mem = false;
         if self.temp_mem_len.load(Ordering::Acquire) == len as u64 {
             let mem = self.temp_mem.write();
             if mem.len() == len {
-                let _appending = self.append_file.write();
+                let appending = self.append_file.write();
                 let main = self.files.append.get()?;
-                self.land_into_main(&main, &mem)?;
+                let end = self.land_into_main(&main, &mem)?;
                 let _synced = crate::core::sync_audit::note("file.data", Path::new(&self.file_str));
-                synced = main.sync_all();
                 // The mirror is deliberately NOT cleared yet. Until the length
                 // is published below, a read of these offsets is still served
                 // from the staged copy; dropping it here would leave the bytes
                 // reachable from neither place.
-                wrote_from_mem = true;
+                from_mem = Some((appending, end, main.sync_all()));
             }
         }
 
-        if !wrote_from_mem {
+        let (appending, end) = if let Some((appending, end, outcome)) = from_mem {
+            synced = outcome;
+            (appending, end)
+        } else {
             let mut buf = byte_vec_pool().get();
             let cap = buf.capacity();
             if cap < len {
@@ -1791,15 +1949,16 @@ impl LocalStorageProvider {
                 temp.read_exact(&mut buf[..])?;
             }
 
-            let _appending = self.append_file.write();
+            let appending = self.append_file.write();
             let main = self.files.append.get()?;
-            self.land_into_main(&main, &buf[..])?;
+            let end = self.land_into_main(&main, &buf[..])?;
             let _synced = crate::core::sync_audit::note("file.data", Path::new(&self.file_str));
             synced = main.sync_all();
 
             // As above: the mirror is dropped after the length is published,
             // not before.
-        }
+            (appending, end)
+        };
 
         // The map has to cover the bytes before the length that describes them
         // is published, or a scan is told about slots the map cannot serve.
@@ -1809,11 +1968,9 @@ impl LocalStorageProvider {
         // `get_len` also takes, so no reader can observe the instant between
         // them — one order would dip and the other would overshoot, and both
         // are wrong for a scan that turns the number into a slot count.
-        {
-            let _publish = self.append_file.write();
-            self.file_len.fetch_add(len as u64, Ordering::Release);
-            self.temp_file_len.fetch_sub(len as u64, Ordering::Release);
-        }
+        self.file_len.fetch_max(end, Ordering::AcqRel);
+        self.temp_file_len.fetch_sub(len as u64, Ordering::Release);
+        drop(appending);
 
         // Only now is the staged copy redundant: these offsets are served from
         // the main file, and the length says so.
@@ -2282,7 +2439,7 @@ impl LocalStorageProvider {
             use crate::core::pos_io::FileExt;
             let _writing = self.write_file.write();
             self.mapped.note_use();
-            self.files.main.get().and_then(|file| self.inplace.write(|| file.write_all_at(buffer, position)))
+            self.files.main.get().and_then(|file| self.inplace.write(end, || file.write_all_at(buffer, position)))
         };
         let written_ok = written.is_ok();
         if let Err(e) = written {
@@ -2359,7 +2516,8 @@ impl LocalStorageProvider {
             let _writing = self.write_file.write();
             self.mapped.note_use();
             self.files.main.get().map_err(|e| (e, Ok(()))).and_then(|file| {
-                self.inplace.write(|| Self::overwrite_with_undo(&file, position, buffer))
+                self.inplace
+                    .write(position + buffer.len() as u64, || Self::overwrite_with_undo(&file, position, buffer))
             })
         };
         if let Err((e, restored)) = written {
@@ -2376,6 +2534,13 @@ impl LocalStorageProvider {
             error!("in-place write to {} failed: {}", self.file_str, e);
             failed_appends::record(&self.location, &self.file_str, txn, e);
             return txn;
+        }
+        // Past the end: no commit publishes the length without a log, and the
+        // next append would be refused for it. The map first, as above.
+        let end = position + buffer.len() as u64;
+        if end > self.file_len.load(Ordering::Acquire) {
+            self.update_memory_map();
+            self.file_len.fetch_max(end, Ordering::AcqRel);
         }
         self.flush_self(self.commit.issue());
         0
@@ -2445,57 +2610,28 @@ impl StorageIO for LocalStorageProvider {
             failed_appends::record(&self.location, &self.file_str, txn, io::Error::other("injected append failure"));
             return (self.file_len.load(Ordering::Acquire), txn);
         }
-        let appending = self.append_file.write();
-        self.mapped.note_use();
-        let file = self.files.append.get();
-        // `file_len` is the append allocator, and this is where these bytes go.
-        let at = self.file_len.load(Ordering::Acquire);
-        #[cfg(test)]
-        let written = file.as_ref().map_err(reported).and_then(|file| {
-            let mut file: &std::fs::File = file;
-            match failed_appends::SHORT_APPEND.with(|h| h.take()) {
-                Some(keep) => file
-                    .write_all(&buffer[..keep.min(buffer.len())])
-                    .and_then(|()| Err(io::Error::other("injected short append"))),
-                None => file.write_all(buffer),
-            }
-        });
-        #[cfg(not(test))]
-        let written = file.as_ref().map_err(reported).and_then(|file| {
-            let mut file: &std::fs::File = file;
-            file.write_all(buffer)
-        });
-        if let Err(e) = written {
-            // A write can fail part-way — a full disk, EIO — with some of the
-            // bytes already in the file. This used to `unwrap()`: the panic
-            // left the partial bytes behind and `file_len` short of them, so
-            // the next append's offset no longer described where its bytes
-            // landed. Cut back to the allocator's end instead, leave `file_len`
-            // where it was, and fail the transaction at `commit_durable`.
-            // Nothing was written if the file could not be opened.
-            if let Ok(file) = &file
-                && let Err(cut) = cut_append_file(file, &self.file_str, at)
-            {
-                let _ = self.commit.poison(format!(
-                    "append to {} failed ({}) and could not be cut back: {}",
-                    self.file_str, e, cut
-                ));
-            }
-            drop(appending);
-            error!("append to {} failed: {}", self.file_str, e);
-            failed_appends::record(&self.location, &self.file_str, txn, e);
-            return (at, txn);
+        // The append lock is released before any flush. Holding it across the
+        // flush would serialize appends behind the device and leave nothing for
+        // the shared commit to batch.
+        let mut appended = self.append_now(buffer);
+        if matches!(appended, Appended::Elsewhere { .. }) {
+            // Boxed: rare, and kept out of every write's future.
+            appended = Box::pin(self.append_once_settled(buffer)).await;
         }
-        let offset = self
-            .file_len
-            .fetch_add(buffer.len() as u64, Ordering::Release);
-        let seq = self.commit.issue();
+        let (offset, seq) = match appended {
+            Appended::At(offset, seq) => (offset, seq),
+            refused => {
+                let (at, e) = match refused {
+                    Appended::Failed(at, e) => (at, e),
+                    Appended::Elsewhere { at, disk } => (at, self.misplaced(at, disk)),
+                    Appended::At(..) => unreachable!(),
+                };
+                error!("append to {} failed: {}", self.file_str, e);
+                failed_appends::record(&self.location, &self.file_str, txn, e);
+                return (at, txn);
+            }
+        };
         let new_len = offset + buffer.len() as u64;
-
-        // Release the append lock before any flush. Holding it across the flush
-        // would serialize appends behind the device and leave nothing for the
-        // shared commit to batch.
-        drop(appending);
 
         // A directory being bulk-loaded takes neither a log record nor a flush:
         // the loader syncs every file once at the end, and a load that dies
@@ -2957,7 +3093,11 @@ impl StorageIO for LocalStorageProvider {
         self.mapped.note_use();
         let written = self.files.main.get().and_then(|file| {
             let mut file: &std::fs::File = &file;
-            self.inplace.write(|| file.seek(seek).and_then(|_| file.write_all(buffer)))?;
+            let end = match seek {
+                SeekFrom::Start(at) => at + buffer.len() as u64,
+                _ => u64::MAX,
+            };
+            self.inplace.write(end, || file.seek(seek).and_then(|_| file.write_all(buffer)))?;
             let _synced = crate::core::sync_audit::note("file.data", Path::new(&self.file_str));
             file.sync_all()
         });
@@ -3653,6 +3793,105 @@ mod test {
         assert_eq!(buf, vec![3u8; 4096], "the offset handed out does not hold its bytes");
         // And the failure was reported once, not to every later commit.
         assert!(p.commit_durable(p.begin_txn()).await.is_ok());
+    }
+
+    /// A file made longer behind `file_len`, as by a logged in-place write
+    /// applied after a truncation had cut off the place it was for: an append
+    /// reported `file_len` for bytes that went past the others. It is refused
+    /// with nothing written, and what is there is left alone.
+    ///
+    /// Mutation: `append_now` not looking at the end, or `InPlaceSeq::write`
+    /// not raising it, hands out 4096 for bytes at 4196.
+    #[tokio::test]
+    async fn an_append_to_a_file_longer_than_accounted_for_is_refused() {
+        use crate::core::pos_io::FileExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let p = LocalStorageProvider::new(dir.path().to_str().unwrap(), Some("t.db")).await;
+        p.append_data(&[1u8; 4096], true).await;
+        // What `Wal::apply_held` does: by path, noted on the shared count.
+        let other = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        crate::core::storage_providers::inplace_seq::for_path(path.to_str().unwrap())
+            .write(4196, || other.write_all_at(&[7u8; 100], 4096))
+            .unwrap();
+
+        for _ in 0..2 {
+            let (_, token) = p.append_data_txn(p.begin_txn(), &[2u8; 50]).await;
+            let refused = p.commit_durable(token).await.expect_err("a misplaced append committed");
+            assert!(refused.to_string().contains("4196 bytes long where 4096"), "{refused}");
+        }
+        let on_disk = std::fs::read(&path).unwrap();
+        assert_eq!(on_disk.len(), 4196, "a refused append wrote");
+        assert!(on_disk[4096..].iter().all(|b| *b == 7), "the bytes past the end were rewritten");
+        assert_eq!(p.get_len().await, 4096);
+
+        // Staged bytes are not landed there either, and are kept.
+        p.append_data(&[3u8; 10], false).await;
+        assert!(p.commit_durable(0).await.is_err(), "staged bytes were landed out of place");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 4196);
+        assert_eq!(p.get_len().await, 4106);
+    }
+
+    /// The first append of a handle asks where the file ends, so one that has
+    /// changed since it was opened is found.
+    #[tokio::test]
+    async fn the_first_append_after_an_open_checks_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        std::fs::write(&path, [1u8; 64]).unwrap();
+        let p = LocalStorageProvider::new(dir.path().to_str().unwrap(), Some("t.db")).await;
+        std::fs::write(&path, [1u8; 80]).unwrap();
+        let (_, token) = p.append_data_txn(p.begin_txn(), b"row").await;
+        assert!(p.commit_durable(token).await.is_err());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 80);
+        drop(p);
+        let p = LocalStorageProvider::new(dir.path().to_str().unwrap(), Some("t.db")).await;
+        assert_eq!(p.append_data_returning_offset(b"row", true).await, 80);
+    }
+
+    /// An in-place write past the end is in the file a moment before the
+    /// length says so. An append in that moment waits for it, and is not
+    /// refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_append_waits_for_a_longer_write_to_be_published() {
+        use crate::core::pos_io::FileExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let p = std::sync::Arc::new(LocalStorageProvider::new(dir.path().to_str().unwrap(), Some("t.db")).await);
+        p.append_data(&[1u8; 100], true).await;
+        let other = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        p.inplace.write(150, || other.write_all_at(&[7u8; 50], 100)).unwrap();
+        let publisher = {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                p.file_len.fetch_max(150, Ordering::AcqRel);
+            })
+        };
+        let (offset, token) = p.append_data_txn(p.begin_txn(), b"row").await;
+        p.commit_durable(token).await.unwrap();
+        publisher.join().unwrap();
+        assert_eq!(offset, 150);
+        assert_eq!(&std::fs::read(&path).unwrap()[150..], b"row");
+    }
+
+    /// Without a log, an in-place write past the end raises the length
+    /// itself, and a truncation lowers it: appends go on after both, each at
+    /// the offset it reports.
+    #[tokio::test]
+    async fn appends_follow_a_longer_write_and_a_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let p = LocalStorageProvider::new(dir.path().to_str().unwrap(), Some("t.db")).await;
+        p.append_data(&[1u8; 100], true).await;
+        let token = p.write_data_txn(p.begin_txn(), 90, &[2u8; 40]).await;
+        p.commit_durable(token).await.unwrap();
+        assert_eq!(p.append_data_returning_offset(b"after", true).await, 130);
+        p.truncate(50).await.unwrap();
+        assert_eq!(p.append_data_returning_offset(b"again", true).await, 50);
+        let on_disk = std::fs::read(&path).unwrap();
+        assert_eq!((on_disk.len(), &on_disk[50..]), (55, &b"again"[..]));
+        assert_eq!(p.get_len().await, 55);
     }
 
     /// An in-place write with no log that fails part-way must leave the old

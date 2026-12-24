@@ -4937,7 +4937,7 @@ fn half_written_rewrite(
     let path = io.file_str.clone();
     let writer = std::thread::spawn(move || {
         let mut f = std::fs::File::options().write(true).open(&path).unwrap();
-        seq.write(|| {
+        seq.write(0, || {
             // Through the first half of `xmax` (it starts at byte 29).
             f.seek(SeekFrom::Start(pos)).unwrap();
             f.write_all(&new[..33]).unwrap();
@@ -5064,7 +5064,7 @@ async fn stamp_finishes_while_the_count_is_held(dir: &std::path::Path, name: &st
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let seq = io.inplace.clone();
     let holder = std::thread::spawn(move || {
-        seq.write(|| {
+        seq.write(0, || {
             held_tx.send(()).unwrap();
             release_rx.recv().unwrap();
         })
