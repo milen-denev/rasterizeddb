@@ -491,6 +491,7 @@ async fn release_when_restarted(shared: Arc<Shared>, shard: u32, hold: u64) {
 
 /// Has the shards cancel what runs in these sessions of theirs (a client's
 /// cancel request that came to the process that took over).
+#[cfg(unix)]
 pub(crate) async fn cancel_on_shards(shared: &Shared, targets: Vec<(u32, u64)>) {
     use rasterizeddb_router::rshard::Request;
     for (shard, backend_key) in targets {

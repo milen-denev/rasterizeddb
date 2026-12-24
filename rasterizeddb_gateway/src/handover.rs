@@ -46,7 +46,7 @@
 //! closes, and the other addresses closed for it to bind.
 
 use std::ffi::{OsStr, OsString};
-use std::io::{BufRead, BufReader, IoSlice, IoSliceMut, Read, Write};
+use std::io::{BufRead, BufReader, IoSlice, IoSliceMut, Write};
 use std::mem::MaybeUninit;
 use std::net::{SocketAddr, TcpListener};
 use std::os::fd::{AsFd, OwnedFd};
@@ -804,6 +804,7 @@ impl Offer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
 
     /// A listener sent over the socket is the same kernel socket: a
     /// connection made before the receiver ever accepted is accepted by it.

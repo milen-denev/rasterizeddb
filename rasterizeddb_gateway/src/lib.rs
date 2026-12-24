@@ -436,7 +436,7 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
     let mut new_stops = false;
     #[cfg(all(unix, feature = "config_api"))]
     let mut lingering: Option<Arc<linger::Lingering>> = None;
-    #[cfg_attr(not(unix), allow(unused_mut))]
+    #[cfg_attr(not(all(unix, feature = "config_api")), allow(unused_mut))]
     let mut failed: Option<String> = None;
     let drained = side.block_on(async {
         loop {
@@ -582,7 +582,7 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
 }
 
 /// The configuration store, open: its engine and a connection to it.
-#[cfg(feature = "config_api")]
+#[cfg(all(unix, feature = "config_api"))]
 type Store = (rasterizeddb_embedded::Embedded, Arc<rasterizeddb_client::Client>);
 
 /// Runs `work` to its end. A stop asked for meanwhile ends the new process
@@ -1293,7 +1293,7 @@ fn load_map(cfg: &Config) -> Result<(ShardMap, Option<String>), String> {
 
 /// The tests that start an embedded engine (one per process) take turns:
 /// held from before the engine starts until after it is dropped.
-#[cfg(all(test, feature = "config_api"))]
+#[cfg(all(test, feature = "firewall"))]
 pub(crate) static ENGINE_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn probe_shared(cfg: Config) -> Shared {
