@@ -84,12 +84,12 @@ fn may_hold_one(sql: &str) -> bool {
     }
     [
         &b"union"[..], b"intersect", b"except", b"coalesce", b"case", b"greatest", b"least", b"bpchar", b"rollup", b"cube",
-        b"grouping", b"_value", b"lag", b"lead", b"array_agg", b"values",
+        b"grouping", b"_value", b"lag", b"lead", b"array_agg",
     ]
     .iter()
     .any(|w| has(w))
-        // An array or a subquery as an item, where something is padded.
-        || ((has(b"array") || has(b"(select") || has(b"( select") || has(b"__rdb_record") || has(b"concat") || has(b"format"))
+        // An array or a subquery as an item, or a list of rows, where something is padded.
+        || ((has(b"array") || has(b"values") || has(b"(select") || has(b"( select") || has(b"__rdb_record") || has(b"concat") || has(b"format"))
             && (super::type_modifier::has_padded_columns() || has(b"char")))
 }
 
