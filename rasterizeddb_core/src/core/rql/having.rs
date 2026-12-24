@@ -826,6 +826,11 @@ pub fn parse(
     if toks.is_empty() {
         return Err("HAVING is missing its condition".to_string());
     }
+    // A constant that is no pattern, as in a WHERE: another term, or no group
+    // at all, would leave it unread.
+    if text.contains('~') || crate::core::sql_scan::contains_ignore_ascii_case(text, b"SIMILAR") {
+        crate::core::rql::check::matches_of_a_where(text)?;
+    }
     let mut split = HavingSplit::default();
     let mut aggregates: Vec<SelectItem> = Vec::new();
     let mut agg_texts: Vec<String> = Vec::new();

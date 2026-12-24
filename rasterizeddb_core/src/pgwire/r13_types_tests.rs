@@ -255,3 +255,37 @@ async fn a_default_keeps_a_column_from_a_type_it_is_not_of() {
     ])
     .await;
 }
+
+/// As PostgreSQL's planner reads a constant pattern: that of a condition fails the statement whichever rows there are, that of an operand once a row is read, one a constant leaves out never.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_constant_that_is_no_pattern_fails_the_statement() {
+    answers(&[
+        "create table pe(id int, s text){u}",
+        "create table pr(id int, s text){u}",
+        "insert into pr values (1,'a'),(2,'('),(3,null)",
+    ], &[
+        ("select id from pe where not (null and s ~ '(')", "!2201B invalid regular expression: parentheses () not balanced"),
+        ("select id from pe where not (null or s ~ '(')", ""),
+        ("select id from pe where not (id = 1 or (null and s ~ '('))", "!2201B invalid regular expression: parentheses () not balanced"),
+        ("select id from pe where (null and s ~ '(') is true", "!2201B invalid regular expression: parentheses () not balanced"),
+        ("select id from pe where (null and s ~ '(') = true", ""),
+        ("select id from pe where (s ~ '*') is null", ""),
+        ("select id from pe where coalesce(s ~ '(', true)", ""),
+        ("select id from pe where case when id > 5 then s ~ '(' else false end", ""),
+        ("select id from pr where not (null and s ~ '(')", "!2201B invalid regular expression: parentheses () not balanced"),
+        ("select id from pr where (s ~ '*') is null", "!2201B invalid regular expression: quantifier operand invalid"),
+        ("select (s ~ '*') is null from pr", "!2201B invalid regular expression: quantifier operand invalid"),
+        ("select id from pr where coalesce(s ~ '(', true)", "!2201B invalid regular expression: parentheses () not balanced"),
+        ("select id from pr where case when id > 5 then s ~ '(' else false end", ""),
+        ("select id from pr where case when id > 0 then s ~ '(' else false end", "!2201B invalid regular expression: parentheses () not balanced"),
+        ("select a.id from pr a join pr b on a.id = b.id and coalesce(a.s ~ '(', true)", "!2201B invalid regular expression: parentheses () not balanced"),
+        ("select a.id from pr a join pr b on a.id = b.id and (a.s ~ '*') is null", "!2201B invalid regular expression: quantifier operand invalid"),
+        ("select a.id from pr a join pr b on a.id = b.id and not (null and b.s ~ '(')", "!2201B invalid regular expression: parentheses () not balanced"),
+        ("select a.id from pr a left join pr b on a.id = b.id and case when a.id > 5 then b.s ~ '(' end order by 1", "1 / 2 / 3"),
+        ("select s, count(*) from pr group by s having max(id) > 5 and max(s) ~ '('", "!2201B invalid regular expression: parentheses () not balanced"),
+        ("select s, count(*) from pr where id > 50 group by s having max(s) ~ '('", "!2201B invalid regular expression: parentheses () not balanced"),
+        ("select s, count(*) from pr where id > 50 group by s having coalesce(max(s) ~ '(', true)", ""),
+        ("select count(*) from pr having not (max(s) ~ 'b')", "3"),
+    ])
+    .await;
+}
