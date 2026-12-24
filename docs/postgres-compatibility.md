@@ -1235,8 +1235,14 @@ is, without a parent.
 A table without a primary key takes row triggers and policies too. Its rows are
 found by all their values, each with a read of the table, and cannot be locked:
 when another session writes one meanwhile the statement fails with `40001`, to be
-run again. The same goes for an `UPDATE`, `DELETE` or `MERGE` of a column-only table
-with row triggers or policies; its `INSERT … ON CONFLICT … DO UPDATE` waits.
+run again. The rows of a column-only table are locked by their values, so an
+`UPDATE`, `DELETE`, `MERGE` or `INSERT … ON CONFLICT … DO UPDATE` of one with row
+triggers or policies waits for the other session and goes on from what it left, as
+in PostgreSQL. Under `REPEATABLE READ` it gets `40001`, as there. It also gets
+`40001` where its rows were changed and reading them again might choose others: a
+`LIMIT`, `random()` or a function of the database's own in a search that reads other
+tables too, or in what a `MERGE` reads. So does a part of a `WITH` that writes a
+table another part writes.
 
 `INSERT … ON CONFLICT … DO UPDATE` fires the statement-level `UPDATE` triggers
 whether or not a row conflicts, and the row-level ones for each row it
@@ -2257,8 +2263,8 @@ source) all run now and are no longer gaps. What is still missing:
   the `SEARCH`/`CYCLE` clauses of a recursive CTE, and a `WINDOW` clause inside a subquery
   (the outermost one works).
 - **`MERGE`** may stand after a `WITH` or be an item of one, and its target
-  needs no key. Rows without a key are named by all their values and cannot be
-  locked: when another session writes one while the `MERGE` runs, the `MERGE`
+  needs no key. Rows without a key are named by all their values and, but in a
+  column-only table, cannot be locked: when another session writes one while the `MERGE` runs, the `MERGE`
   fails with `40001`, to be run again, where PostgreSQL would wait and go on.
   A view that can be written is a target too.
 - **Functions**: `pg_get_viewdef` answers the view's query as it was

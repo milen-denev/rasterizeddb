@@ -27,8 +27,10 @@
 //! and the row to the `UPDATE` or `DELETE` ones before its action.
 //!
 //! A target without a key has its rows named by all their values
-//! (`Run::write_unkeyed`), as a triggered write of such a table does. They
-//! cannot be locked when they are read, so each write counts its rows: with
+//! (`Run::write_unkeyed`), as a triggered write of such a table does. A
+//! column-only table's are locked by those values once the clauses are
+//! chosen, and all is read again if one was changed by then. Another's
+//! cannot be locked, so each write counts its rows: with
 //! another session's write in between the count is another, and the
 //! statement is 40001, to be run again. Those writes are plain statements
 //! too, and what a replica cannot address is refused for them as for any
@@ -1456,10 +1458,16 @@ async fn merge_with_triggers(
         Ok(fired) => fired,
         Err(e) => return Ok(Err(e)),
     };
-    let rows = Box::pin(merge_rows(database, &mut *state, out, merge, with, schema, into, result_formats, omit_description));
-    let count = match fired.within(rows).await? {
-        Ok(count) => count,
-        Err(e) => return Ok(Err(e)),
+    let mut read_again = 0;
+    let count = loop {
+        let mut changed = false;
+        let rows = Box::pin(merge_rows(database, &mut *state, out, merge, with, schema, into, result_formats, omit_description, &mut changed));
+        match fired.within(rows).await? {
+            Ok(count) => break count,
+            // A row changed before it was locked, and nothing is written yet.
+            Err(_) if changed && read_again < super::trigger_exec::READ_AGAIN => read_again += 1,
+            Err(e) => return Ok(Err(e)),
+        }
     };
     Ok(fired.end(database, state).await?.map(|()| count))
 }
@@ -1475,6 +1483,9 @@ async fn merge_rows(
     into: MergeInto,
     result_formats: &[i16],
     omit_description: bool,
+    // Set where a row was changed before it was locked, and all may be read
+    // again.
+    changed: &mut bool,
 ) -> io::Result<Result<u64, Failure>> {
     let fields = visible_fields(schema);
     let target = quote_ident(&merge.target);
@@ -1533,8 +1544,9 @@ async fn merge_rows(
         lock_matched |= writes(WhenKind::Matched, true);
         lock_rest |= writes(WhenKind::NotMatchedBySource, true);
     }
-    // No lock is on a row that no key names: it is written only while it
-    // still holds the values it was read with (`Run::write`).
+    // A row that no key names is not locked here: a column-only table's is
+    // below, by its values, and another's is written only while it still
+    // holds the values it was read with (`Run::write`).
     (lock_matched, lock_rest) = (lock_matched && keyed, lock_rest && keyed);
     let matched_lock = if lock_matched { " FOR UPDATE" } else { "" };
     let mut run = Run {
@@ -1668,18 +1680,36 @@ async fn merge_rows(
         if matches!(clause.action, Action::Update(_) | Action::Delete) && name.is_some_and(|name| !written.insert(name)) {
             return Ok(Err(("21000".into(), MERGE_ROW_TWICE.into())));
         }
-        let mut next = Chosen { clause, source: at, target: row, copies, set: Vec::new(), after: None };
-        let computed = match &clause.action {
+        chosen.push(Chosen { clause, source: at, target: row, copies, set: Vec::new(), after: None });
+    }
+    if into == MergeInto::Table && super::trigger_exec::locked_by_values(schema) {
+        let rows: Vec<&Values> = chosen.iter().filter_map(|c| c.target.as_ref()).collect();
+        match Box::pin(super::trigger_exec::hold_by_values(database, state, &table, schema, &fields, &rows)).await? {
+            Ok(true) => {}
+            Ok(false) => {
+                let mut read = format!("{} {} {}", with.source, merge.source, merge.on);
+                for condition in merge.clauses.iter().filter_map(|c| c.condition.as_ref()) {
+                    read.push(' ');
+                    read.push_str(condition);
+                }
+                *changed = super::trigger_exec::finds_the_same(database, state, &read).await;
+                return Ok(Err(changed_since()));
+            }
+            Err(e) => return Ok(Err(failure(e))),
+        }
+    }
+    // Computed once the rows are locked: what it calls is called once.
+    for next in &mut chosen {
+        let computed = match &next.clause.action {
             Action::Update(set) => !keyed || set.iter().any(|(_, value)| has_a_query(value)),
             Action::Insert { values: Some(values), .. } => values.iter().any(|value| has_a_query(value)),
             Action::Insert { values: None, .. } | Action::Delete | Action::Nothing => false,
         };
         if computed
-            && let Err(e) = Box::pin(run.compute(state, &mut next)).await?
+            && let Err(e) = Box::pin(run.compute(state, next)).await?
         {
             return Ok(Err(e));
         }
-        chosen.push(next);
     }
 
     // Phase 3: the writes, under a savepoint where the `RETURNING` has a

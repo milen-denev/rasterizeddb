@@ -3369,8 +3369,9 @@ async fn fire_write(
             // Locked: the values computed here are written below by key. Read
             // without the lock, two sessions running `n = n + 1` both wrote
             // the same `n`, and one increment was lost. Rows no key names one
-            // by one cannot be locked; each is written only while it still
-            // holds every value it was read with (`row_match`).
+            // by one are locked by their values in a column-only table and not
+            // at all in another; each is written only while it still holds
+            // every value it was read with (`row_match`).
             let key = key_columns(schema);
             lockable = key.is_some();
             // The rows, and how many of each there are where that is known.
@@ -3413,6 +3414,10 @@ async fn fire_write(
                         Some(began) => {
                             let read = Box::pin(query_resolved(database, state, &search));
                             crate::core::rql::statement_snapshot::under(Some(began.clone()), read).await?
+                        }
+                        None if locked_by_values(schema) => {
+                            let alone = !nested && (event == Event::Update || state.principal.may_administer());
+                            Box::pin(read_by_values(database, state, table, schema, fields, &search, alone)).await?
                         }
                         None => read_fresh(database, state, &search).await?,
                     };
@@ -4785,9 +4790,100 @@ async fn locked_then_read(
     Ok(Err("could not serialize access due to concurrent update".to_string()))
 }
 
+/// Whether the rows of a table of `schema`, which has no key to name one by,
+/// are locked by their values: a column-only table's (`executor::lock_columns`).
+pub(super) fn locked_by_values(schema: &crate::core::row::schema::TableSchema) -> bool {
+    #[cfg(feature = "columnar")]
+    return schema.special.is_column_only() && crate::core::row::identifying_key::exact_columns_key(schema).is_some();
+    #[cfg(not(feature = "columnar"))]
+    {
+        let _ = schema;
+        false
+    }
+}
+
+/// Locks the rows of `table` that hold the values `rows`, once whoever has
+/// them has ended. Whether each was still there: one that was changed before
+/// its lock is no longer found by what it held.
+pub(super) async fn hold_by_values(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    table: &str,
+    schema: &crate::core::row::schema::TableSchema,
+    fields: &[crate::core::row::schema::SchemaField],
+    rows: &[&Values],
+) -> io::Result<Result<bool, String>> {
+    let columns = fields.iter().map(|f| quote_ident(&f.name)).collect::<Vec<_>>().join(", ");
+    let shown = |values: Vec<&Option<String>>| -> Vec<Option<String>> { fields.iter().zip(values).map(|(f, v)| compared(f, v)).collect() };
+    for some in rows.chunks(100) {
+        let named: Vec<String> = some.iter().map(|row| format!("({})", row_match(&schema.fields, fields, row, ""))).collect();
+        let lock = format!("SELECT {columns} FROM {} WHERE {} FOR UPDATE", quote_ident(table), named.join(" OR "));
+        // Part of the write the role was already asked about, as in
+        // `locked_then_read`.
+        let was_internal = std::mem::replace(&mut state.partition_internal, true);
+        let locked = read_fresh(database, state, &lock).await;
+        state.partition_internal = was_internal;
+        let locked: std::collections::HashSet<Vec<Option<String>>> = match locked? {
+            Ok(read) => read.rows.iter().map(|row| shown(row.iter().collect())).collect(),
+            Err(e) => return Ok(Err(e)),
+        };
+        if some.iter().any(|row| !locked.contains(&shown(row.iter().map(|(_, v)| v).collect()))) {
+            return Ok(Ok(false));
+        }
+    }
+    Ok(Ok(true))
+}
+
+/// The rows of `search`, which begin with the values of a row of `table`,
+/// once those are locked ([`locked_by_values`]). A search of that table
+/// `alone` locks as it reads. Another is read, its rows are locked, and it is
+/// read again if one was changed in between, unless it might then choose
+/// others.
+async fn read_by_values(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    table: &str,
+    schema: &crate::core::row::schema::TableSchema,
+    fields: &[crate::core::row::schema::SchemaField],
+    search: &str,
+    alone: bool,
+) -> io::Result<Result<Rows, String>> {
+    if alone {
+        return read_fresh(database, state, &format!("{search} FOR UPDATE")).await;
+    }
+    for _ in 0..READ_AGAIN {
+        let read = match read_fresh(database, state, search).await? {
+            Ok(read) => read,
+            Err(e) => return Ok(Err(e)),
+        };
+        // A row joined to several is there once for each.
+        let mut seen = std::collections::HashSet::new();
+        let found: Vec<Values> = read
+            .rows
+            .iter()
+            .filter(|row| seen.insert(&row[..fields.len().min(row.len())]))
+            .map(|row| fields.iter().zip(row.iter()).map(|(f, v)| (f.name.clone(), v.clone())).collect())
+            .collect();
+        drop(seen);
+        let rows: Vec<&Values> = found.iter().collect();
+        match Box::pin(hold_by_values(database, state, table, schema, fields, &rows)).await? {
+            Ok(true) => return Ok(Ok(read)),
+            Ok(false) if finds_the_same(database, state, search).await => {}
+            Ok(false) => break,
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+    Ok(Err("could not serialize access due to concurrent update".to_string()))
+}
+
+/// How often a statement whose rows changed as it locked them by their values
+/// is read again. Several sessions that count one row up each lose to the
+/// others most rounds.
+pub(super) const READ_AGAIN: usize = 200;
+
 /// Whether the search `text` (a `FROM` list and its `WHERE`) finds the rows
 /// that meet a condition, not some of them, nor others each time.
-async fn finds_the_same(database: &Arc<Database>, state: &SessionState, text: &str) -> bool {
+pub(super) async fn finds_the_same(database: &Arc<Database>, state: &SessionState, text: &str) -> bool {
     use crate::core::rql::lock_set::{Tok, tokens_spanned};
     const CHOOSING: &[&str] = &[
         "LIMIT", "FETCH", "OFFSET", "FOR", "DISTINCT", "TABLESAMPLE", "RANDOM", "RANDOM_NORMAL", "NEXTVAL", "SETVAL", "GEN_RANDOM_UUID",
