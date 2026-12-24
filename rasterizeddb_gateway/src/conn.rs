@@ -1083,6 +1083,30 @@ mod firewall_tests {
         });
     }
 
+    /// Each COPY of one Query is ended by its own CopyDone.
+    #[test]
+    fn two_copies_in_one_query_both_end() {
+        with_gateway_on(routed(), |addr, shared| async move {
+            let _shard = crate::test_shard::TestShard::serve(&shared);
+            let mut c = enter(addr, "acme").await.unwrap();
+            c.write_all(&put(b'Q', b"COPY t FROM STDIN; COPY t FROM STDIN\0")).await.unwrap();
+            let mut told = Vec::new();
+            loop {
+                let (t, _) = tokio::time::timeout(Duration::from_secs(5), message(&mut c)).await.expect("an answer").unwrap();
+                told.push(t);
+                match t {
+                    b'G' => {
+                        c.write_all(&put(b'd', b"1\n")).await.unwrap();
+                        c.write_all(&put(b'c', b"")).await.unwrap();
+                    }
+                    b'Z' => break,
+                    _ => {}
+                }
+            }
+            assert_eq!(told, [b'G', b'C', b'G', b'C', b'Z']);
+        });
+    }
+
     /// A customer's limits the operator changes while the gateway runs count
     /// from then on: for the next login, and the next statement.
     #[test]

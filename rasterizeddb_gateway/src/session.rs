@@ -3362,7 +3362,15 @@ impl Session {
                     if last_type == b'Z' {
                         self.part = None;
                         self.copy_extended = false;
-                    } else if last_type != 0 && msgs.first().is_some_and(|t| !matches!(t, b'Q' | b'd')) {
+                    } else if last_type != 0
+                        && msgs.first().is_some_and(|t| match t {
+                            b'Q' | b'd' => false,
+                            // The end of a simple Query's COPY, answered with
+                            // the start of the next one in the same Query.
+                            b'c' | b'f' => self.copy_extended,
+                            _ => true,
+                        })
+                    {
                         // No Sync has ended it: its shard holds it open.
                         self.part = Some(shard);
                         self.copy_extended = last_type == b'G';
