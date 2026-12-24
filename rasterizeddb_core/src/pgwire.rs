@@ -6622,25 +6622,13 @@ fn top_level_join_lock_split(database: &Database, stmt: &str) -> Option<(Vec<Str
         None => relations.iter().map(|r| r.label.to_ascii_lowercase()).collect(),
     };
     let mut locks = Vec::new();
-    let named = of_list.is_some();
     for alias in wanted {
         let relation = relations.iter().find(|r| r.label.eq_ignore_ascii_case(&alias))?;
         let view = database.schema_view(&relation.table)?;
-        // A bare `FOR UPDATE` locks every relation of the join; one with no
-        // key to name its rows by is passed over (named in an OF list it
-        // still refuses).
-        let Some(key) = crate::core::rql::unique_key::primary_key_of_named(view.schema(), &relation.table) else {
-            if named {
-                return None;
-            }
-            continue;
-        };
-        let [column] = key.columns.as_slice() else {
-            if named {
-                return None;
-            }
-            continue;
-        };
+        // One whose rows no single column names is locked another way
+        // (`view_locks`).
+        let key = crate::core::rql::unique_key::primary_key_of_named(view.schema(), &relation.table)?;
+        let [column] = key.columns.as_slice() else { return None };
         let column = crate::core::rql::ctas::quote_ident(column);
         locks.push(format!(
             "SELECT 1 FROM {table} WHERE {column} IN (SELECT {label}.{column} FROM {reads}) FOR {strength}{wait}",

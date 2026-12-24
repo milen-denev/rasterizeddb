@@ -1920,8 +1920,16 @@ reads are locked, at every depth, by their primary keys; inside another
 statement (`id IN (SELECT … FOR UPDATE SKIP LOCKED)`, a `WITH` query) that is
 done first. As in PostgreSQL a view that is a `UNION` leaving out equal rows
 gives its rows and locks none; one that is a `UNION ALL` locks the rows of its
-tables here, and none in PostgreSQL. Refused (0A000): a view or a partitioned
-table over a table without a key, or one with row-level security.
+tables here, and none in PostgreSQL. A `UNION ALL` written in the statement is
+refused as in PostgreSQL. Refused (0A000) here alone: a view or a partitioned
+table over a table with row-level security.
+
+A table without a key has nothing to name one row by, so it is locked whole:
+in EXCLUSIVE mode, or in SHARE mode for `FOR SHARE` and `FOR KEY SHARE`. No row
+that was read is left unlocked, but others are held too: a writer of any row of
+that table waits. `SKIP LOCKED` of such a table is refused, as is a row lock of
+it under `REPEATABLE READ` or `SERIALIZABLE`. Give the table a primary key to
+lock its rows one by one.
 
 A locking read takes each row's lock and waits (bounded) for a holder. A
 writer honours them, but how it meets one depends on timing:

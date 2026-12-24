@@ -599,3 +599,88 @@ async fn a_row_without_a_key_is_told_by_how_its_values_are_written() {
         ["1,1.00,1,1,1.000,x,1", "2,2,0,1,1.000,x,2", "3,3,1,0,1.000,x,3", "4,4,1,1,1.000,x,4", "5,5,1,1,1.500,x,5", "5,5,1,1,1.500,x,5"]
     );
 }
+
+/// A row lock over a table without a key, alone, in a join or inside another
+/// query, holds what it read: the table is locked whole. Beside it a table
+/// with a key is locked by its rows, one with a key of two columns too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_lock_without_a_key_holds_the_table() {
+    let db = db().await;
+    let mut s = session(&db);
+    let mut other = session(&db);
+    for sql in [
+        "CREATE TABLE k (id INT, v INT)",
+        "CREATE TABLE h (id INT PRIMARY KEY, v INT)",
+        "CREATE TABLE c (a INT, b INT, v INT, PRIMARY KEY (a, b))",
+        "INSERT INTO k VALUES (1, 1), (1, 1), (NULL, 2)",
+        "INSERT INTO h VALUES (1, 1), (2, 2)",
+        "INSERT INTO c VALUES (1, 1, 1), (2, 1, 2)",
+        "CREATE VIEW vk AS SELECT * FROM k",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let (of_k, of_h, of_c) = ("UPDATE k SET v = v", "SELECT id FROM h WHERE id = 1 FOR UPDATE NOWAIT", "SELECT a FROM c WHERE a = 1 FOR UPDATE NOWAIT");
+    for (sql, answer, held) in [
+        ("SELECT * FROM k ORDER BY v FOR UPDATE", "1,1;1,1;NULL,2", [true, false, false]),
+        ("SELECT * FROM vk WHERE v = 2 FOR SHARE", "NULL,2", [true, false, false]),
+        ("SELECT h.id FROM k JOIN h ON h.id = k.id FOR UPDATE", "1;1", [true, true, false]),
+        ("SELECT h.id FROM k JOIN h ON h.id = k.id FOR UPDATE OF h", "1;1", [false, true, false]),
+        ("SELECT h.id FROM k JOIN h ON h.id = k.id FOR UPDATE OF k", "1;1", [true, false, false]),
+        ("SELECT * FROM (SELECT h.id FROM k JOIN h ON h.id = k.id FOR UPDATE) d", "1;1", [true, true, false]),
+        ("SELECT * FROM (SELECT * FROM k WHERE v = 2 FOR UPDATE) d", "NULL,2", [true, false, false]),
+        ("SELECT id FROM h WHERE id IN (SELECT id FROM k FOR UPDATE)", "1", [true, false, false]),
+        ("SELECT c.a FROM h JOIN c ON c.a = h.id WHERE h.id = 1 FOR UPDATE", "1", [false, true, true]),
+        ("SELECT c.a FROM h JOIN c ON c.a = h.id WHERE h.id = 1 FOR UPDATE SKIP LOCKED", "1", [false, true, true]),
+        ("WITH x AS (SELECT c.a FROM h JOIN c ON c.a = h.id WHERE h.id = 1 FOR UPDATE) SELECT * FROM x", "1", [false, true, true]),
+        ("UPDATE c SET v = 5 WHERE a = (SELECT h.id FROM h JOIN h h2 ON h2.id = h.id WHERE h.id = 1 FOR UPDATE) RETURNING a", "1", [false, true, true]),
+    ] {
+        ok(&db, &mut s, "BEGIN").await;
+        assert_eq!(cells(&db, &mut s, sql).await.join(";"), answer, "{sql}");
+        ok(&db, &mut other, "SET lock_timeout = 100").await;
+        for (probe, held) in [of_k, of_h, of_c].into_iter().zip(held) {
+            match q(&db, &mut other, probe).await {
+                Err(e) => assert!(held && e.contains("55P03"), "{sql}: {probe}: {e}"),
+                Ok(_) => assert!(!held, "{sql}: {probe} did not meet the lock"),
+            }
+        }
+        ok(&db, &mut s, "ROLLBACK").await;
+        ok(&db, &mut other, of_k).await;
+    }
+    // Two shared ones do not wait for each other.
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "SELECT * FROM k, h FOR SHARE").await;
+    ok(&db, &mut other, "SELECT * FROM k, h FOR KEY SHARE NOWAIT").await;
+    assert_eq!(refused(&db, &mut other, "SELECT * FROM k FOR UPDATE NOWAIT").await.0, "55P03");
+    ok(&db, &mut s, "ROLLBACK").await;
+    // What such a lock cannot answer.
+    assert_eq!(refused(&db, &mut s, "SELECT * FROM k FOR UPDATE SKIP LOCKED").await.0, "0A000");
+    ok(&db, &mut s, "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
+    assert_eq!(refused(&db, &mut s, "SELECT * FROM k FOR UPDATE").await.0, "0A000");
+    ok(&db, &mut s, "ROLLBACK").await;
+}
+
+/// A row lock over a UNION ALL the client wrote is refused, at any depth; a
+/// view that is one is read and locked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_lock_over_a_union() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE a (id INT PRIMARY KEY)",
+        "CREATE TABLE b (id INT PRIMARY KEY)",
+        "INSERT INTO a VALUES (1)",
+        "INSERT INTO b VALUES (2)",
+        "CREATE VIEW v AS SELECT id FROM a UNION ALL SELECT id FROM b",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(cells(&db, &mut s, "SELECT * FROM v ORDER BY id FOR UPDATE").await, ["1", "2"]);
+    assert_eq!(cells(&db, &mut s, "SELECT * FROM (SELECT * FROM v) d ORDER BY id FOR UPDATE").await, ["1", "2"]);
+    for sql in [
+        "SELECT * FROM (SELECT id FROM a UNION ALL SELECT id FROM b) d FOR UPDATE",
+        "SELECT * FROM (SELECT * FROM (SELECT id FROM a UNION ALL SELECT id FROM b) d) e FOR SHARE",
+    ] {
+        let (code, message) = refused(&db, &mut s, sql).await;
+        assert!(code == "0A000" && message.ends_with("is not allowed with UNION/INTERSECT/EXCEPT"), "{sql}: {message}");
+    }
+}
