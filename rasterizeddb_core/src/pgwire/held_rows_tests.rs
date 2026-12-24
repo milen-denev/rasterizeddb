@@ -304,12 +304,6 @@ async fn a_column_only_table_with_a_key_is_asked_only_of_the_rows_a_policy_shows
     ask(" USING column_only", true).await;
 }
 
-#[cfg(feature = "columnar")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_column_only_table_with_a_key_is_asked_only_of_the_rows_a_policy_shows() {
-    ask(" USING column_only", true).await;
-}
-
 /// The same of a view with `security_barrier` that has the policy's condition
 /// for its own, `{v}`.
 const ASKED_OF_VIEWS: &[(&str, &str, May)] = &[

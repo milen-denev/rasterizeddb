@@ -1948,6 +1948,8 @@ mod tests {
             session_user: "alice",
             superuser: false,
             acl: Some(&acl),
+            roles: None,
+            relation: &|_| Named::Other,
             database: "shop",
             backend_pid: 42,
             xact: 7,

@@ -1169,7 +1169,7 @@ pub(crate) fn outer_column_on_keys(
     let of = |_: &str, _: usize, qualifier: &str, name: &str| {
         (qualifier.eq_ignore_ascii_case(alias) && name.eq_ignore_ascii_case(column.trim_matches('"'))).then_some(strength)
     };
-    compared_on_keys(body, &of, &own)
+    compared_on_keys(body, &of, &own, database)
 }
 
 /// `text` with each comparison of a column that `of` (the text, where the
@@ -1180,6 +1180,7 @@ fn compared_on_keys(
     text: &str,
     of: &dyn Fn(&str, usize, &str, &str) -> Option<Strength>,
     own: &dyn Fn(&str) -> bool,
+    database: &Database,
 ) -> Option<String> {
     let mut text = text.to_string();
     let mut changed = false;
@@ -1386,7 +1387,7 @@ impl<'a> PutIn<'a> {
                 || !own_items.is_empty() && other.contains('.') && matches!(column_strength(other, &own_items, self.database), Some(Some(_)))
         };
         if !condition {
-            return compared_on_keys(text, &of, &own);
+            return compared_on_keys(text, &of, &own, database);
         }
         compared_on_keys(&format!("{CLAUSE}{text}"), &of, &own).and_then(|t| t.strip_prefix(CLAUSE).map(str::to_string))
     }

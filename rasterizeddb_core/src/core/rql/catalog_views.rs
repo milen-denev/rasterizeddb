@@ -2097,7 +2097,7 @@ pub(crate) async fn build_alone(
     catalog: Option<&Arc<crate::core::database::catalog::DatabaseCatalog>>,
 ) -> Result<String, String> {
     let model = if from_model(view) { Some(model_for(database, tx).await?) } else { None };
-    build(view, database, tx, catalog, model.as_ref(), SystemColumns::default()).await
+    build(view, database, tx, catalog, model.as_ref(), SystemColumns::default(), &[]).await
 }
 
 /// Builds one catalogue relation as a temporary table and returns its name.
