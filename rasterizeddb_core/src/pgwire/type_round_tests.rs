@@ -714,3 +714,41 @@ async fn a_table_made_of_a_query_keeps_lengths() {
     ])
     .await;
 }
+
+/// A domain over a domain asks what both ask. It was refused, or took what the
+/// inner one refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_domain_over_a_domain_asks_what_both_ask() {
+    once_in(kinds(), &[
+        "CREATE DOMAIN d1 AS int DEFAULT 5 CHECK (VALUE > 0)",
+        "CREATE DOMAIN d2 AS d1 CHECK (VALUE < 10)",
+        "CREATE DOMAIN d3 AS d2 NOT NULL",
+        "CREATE TABLE dt (id int, a d2, b d3 DEFAULT 1){u}",
+    ], &[
+        ("INSERT INTO dt VALUES (1, 4, 5)", ""),
+        ("INSERT INTO dt (id) VALUES (2)", ""),
+        ("SELECT * FROM dt ORDER BY id", "1|4|5 / 2|5|1"),
+        ("INSERT INTO dt VALUES (3, 11, 1)", "!23514 value for domain d2 violates check constraint \"d2_check\""),
+        ("INSERT INTO dt VALUES (3, -1, 1)", "!23514 value for domain d2 violates check constraint \"d1_check\""),
+        ("INSERT INTO dt VALUES (3, 1, NULL)", "!23502 domain d3 does not allow null values"),
+        ("SELECT 15::d2", "!23514 value for domain d2 violates check constraint \"d2_check\""),
+        ("SELECT (-5)::d2", "!23514 value for domain d2 violates check constraint \"d1_check\""),
+        ("SELECT 7::d2 + 1", "8"),
+        ("SELECT NULL::d3", "!23502 domain d3 does not allow null values"),
+        ("SELECT string_agg(format_type(atttypid, atttypmod), ',' ORDER BY attnum) FROM pg_attribute \
+          WHERE attrelid = 'dt'::regclass AND attnum > 0", "integer,d2,d3"),
+        ("SELECT pg_typeof(a) FROM dt WHERE id = 1", "d2"),
+        ("DROP DOMAIN d1", "!2BP01 cannot drop type d1 because other objects depend on it"),
+        ("ALTER DOMAIN d2 ADD CONSTRAINT odd CHECK (VALUE <> 7)", ""),
+        ("INSERT INTO dt VALUES (4, 7, 1)", "!23514 value for domain d2 violates check constraint \"odd\""),
+        ("INSERT INTO dt VALUES (4, 1, 7)", "!23514 value for domain d3 violates check constraint \"odd\""),
+        ("ALTER DOMAIN d1 RENAME TO d0", ""),
+        ("INSERT INTO dt VALUES (4, -1, 1)", "!23514 value for domain d2 violates check constraint \"d1_check\""),
+        ("ALTER DOMAIN d2 DROP CONSTRAINT odd", ""),
+        ("INSERT INTO dt VALUES (5, 7, 7)", ""),
+        ("ALTER DOMAIN d0 ADD CONSTRAINT small CHECK (VALUE < 6)", "!23514 column \""),
+        ("DROP DOMAIN d0 CASCADE", ""),
+        ("SELECT * FROM dt ORDER BY id", "1 / 2 / 5"),
+    ])
+    .await;
+}

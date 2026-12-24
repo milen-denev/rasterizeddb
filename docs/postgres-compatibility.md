@@ -539,7 +539,11 @@ SCHEMA public`, which `pg_dump` writes, change nothing.
 
 Where it differs from PostgreSQL:
 
-- An array of a domain is one of its base type in a column.
+- An array of a domain is one of its base type in a column, and a domain over
+  such an array is refused (0A000).
+- A domain over a domain asks what both ask, and `ALTER DOMAIN` of the inner
+  one changes the columns of the outer. The catalogues name the innermost base
+  type as `typbasetype`, and list the inner one's checks at the outer one too.
 - `ALTER DOMAIN … SET SCHEMA` another schema is refused (0A000). A column
   whose own default is written the same as the domain's follows `SET
   DEFAULT` as if it had none.

@@ -247,7 +247,7 @@ async fn dependents(
     let tx = state.current_tx();
     let failed = |e: String| (sqlstate_for(&e), e);
     let enums = user_types::load(database, Some(names), tx).await.map_err(failed)?;
-    let every_domain = domains::load(database, None, tx).await.map_err(failed)?;
+    let every_domain = domains::load_own(database, None, tx).await.map_err(failed)?;
     // Every type named is its owner's to drop, not the first alone.
     let rights = match state.role_rights() && !state.principal.may_administer() {
         true => match crate::core::rql::privileges::load_shared(database, tx).await {
@@ -284,19 +284,14 @@ async fn dependents(
         ("2BP01", format!("cannot drop type {name} because other objects depend on it: {what} depends on type {name}"))
     };
     let said = |what: String| crate::core::notice::push("NOTICE", "00000", format!("drop cascades to {what}"));
-    // The domains over an enum that goes.
-    let over = |d: &domains::Domain| d.base_name().filter(|base| out.enums.contains(base));
-    let mut found: Vec<(String, String)> = Vec::new();
-    for domain in &every_domain {
-        let Some(base) = over(domain) else { continue };
-        if out.domains.contains(&domain.name) {
-            continue;
-        }
+    // The domains over an enum or a domain that goes.
+    let going: Vec<String> = out.enums.iter().chain(&out.domains).cloned().collect();
+    let found = domains::standing_over(&every_domain, &going);
+    for (domain, base) in &found {
         if !cascade {
-            return Err(refused(&base, format!("type {}", domain.name)));
+            return Err(refused(base, format!("type {domain}")));
         }
-        said(format!("type {}", domain.name));
-        found.push((domain.name.clone(), base));
+        said(format!("type {domain}"));
     }
     out.domains.extend(found.into_iter().map(|(domain, _)| domain));
     let pending = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
@@ -471,7 +466,7 @@ async fn apply_change(
     // And the domains over it.
     if old_name != new.name {
         use crate::core::rql::domains;
-        let every = match domains::load(database, None, tx).await {
+        let every = match domains::load_own(database, None, tx).await {
             Ok(every) => every,
             Err(e) => return Ok(Err(e)),
         };
@@ -556,9 +551,23 @@ where
         }
     };
     match statement {
-        DomainStatement::Create(domain) => {
+        DomainStatement::Create(mut domain) => {
             if exists(&domain.name).await {
                 return fail_statement(state, stream, "42710", &format!("type \"{}\" already exists", domain.name)).await;
+            }
+            if let Some(base) = domain.base_name()
+                && let Some(inner) = domains::load(database, Some(&[base]), tx).await.ok().and_then(|mut found| found.pop())
+            {
+                if domain.base.trim_end().ends_with(']') {
+                    return fail_statement(state, stream, "0A000", "a domain over an array of a domain is not supported").await;
+                }
+                if let Some((check, _)) = domain.checks.iter().find(|(c, _)| inner.checks.iter().any(|(i, _)| i == c)) {
+                    let refusal = format!("constraint \"{check}\" is one of domain \"{}\" already: give it another name", inner.name);
+                    return fail_statement(state, stream, "0A000", &refusal).await;
+                }
+                // It begins with the default of the one it is over, and a
+                // later one of that changes nothing.
+                domain.default = domain.default.or(inner.default);
             }
             if let Err(e) = domains::store(database, &domain, tx).await {
                 return fail_statement(state, stream, sqlstate_for(&e), &e).await;
@@ -644,22 +653,36 @@ async fn alter_domain(
     use crate::core::rql::domains::{self, DomainAlter, CONSTRAINT_PREFIX};
     use crate::core::rql::views::quote_ident;
     let tx = state.current_tx();
-    let Some(mut domain) = domains::load(database, Some(&[name.to_string()]), tx).await.ok().and_then(|mut v| v.pop()) else {
+    let every = match domains::load_own(database, None, tx).await {
+        Ok(every) => every,
+        Err(e) => return Ok(Err((sqlstate_for(&e), e))),
+    };
+    let Some(mut domain) = every.iter().find(|d| d.name == name).cloned() else {
         return Ok(Err(("42704", format!("type \"{name}\" does not exist"))));
     };
+    // What a domain asks, those over it ask too; a default and a name are
+    // its own.
+    let outer = match &action {
+        DomainAlter::SetDefault(_) | DomainAlter::DropDefault | DomainAlter::RenameTo(_) | DomainAlter::Nothing => Vec::new(),
+        _ => domains::standing_over(&every, &[name.to_string()]),
+    };
     let pending = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
-    let held: Vec<(String, String)> = domains::domain_columns(database)
+    let found: Vec<(String, String, String)> = domains::domain_columns(database)
         .into_iter()
-        .filter(|(table, _, d)| d == name && !pending.iter().any(|p| p.eq_ignore_ascii_case(table)))
-        .map(|(table, column, _)| (table, column))
+        .filter(|(_, _, d)| d == name || outer.iter().any(|(o, _)| o == d))
+        .filter(|(table, _, _)| !pending.iter().any(|p| p.eq_ignore_ascii_case(table)))
         .collect();
+    let held: Vec<(String, String)> = found.iter().map(|(table, column, _)| (table.clone(), column.clone())).collect();
+    let domain_of = |table: &str, column: &str| {
+        found.iter().find(|(t, c, _)| t == table && c == column).map_or(name, |(_, _, d)| d.as_str())
+    };
     // Every column's rows are tested, `held`; the tables altered are these.
     let columns = match without_partitions(database, state, &held).await {
         Ok(columns) => columns,
         Err(e) => return Ok(Err((sqlstate_for(&e), e))),
     };
-    let check_name = |column: &str, check: &str| format!("{CONSTRAINT_PREFIX}{}__{column}__{check}", domain.name);
-    let marker = |column: &str| format!("{CONSTRAINT_PREFIX}{}__{column}", domain.name);
+    let check_name = |table: &str, column: &str, check: &str| format!("{CONSTRAINT_PREFIX}{}__{column}__{check}", domain_of(table, column));
+    let marker = |table: &str, column: &str| format!("{CONSTRAINT_PREFIX}{}__{column}", domain_of(table, column));
     let has_constraint = |table: &str, constraint: &str| {
         database
             .schema_view(table)
@@ -667,6 +690,9 @@ async fn alter_domain(
     };
     let mut statements: Vec<String> = Vec::new();
     let has_check = |d: &domains::Domain, n: &str| d.checks.iter().any(|(c, _)| c == n);
+    let beside = |n: &str| {
+        ("0A000", format!("a domain that \"{name}\" is over, or one over it, has a constraint \"{n}\" already: give it another name"))
+    };
     let constraint_missing = |n: &str| ("42704", format!("constraint \"{n}\" of domain \"{name}\" does not exist"));
 
     match &action {
@@ -674,6 +700,9 @@ async fn alter_domain(
             let check = check.clone().unwrap_or_else(|| domain.next_check_name());
             if has_check(&domain, &check) {
                 return Ok(Err(("42710", format!("constraint \"{check}\" for domain \"{name}\" already exists"))));
+            }
+            if domains::has_check_beside(&every, name, &outer, &check) {
+                return Ok(Err(beside(&check)));
             }
             // The rows are tested by the engine's own statement, which must
             // see them all: nothing in the check may read a table through it.
@@ -692,12 +721,12 @@ async fn alter_domain(
                 statements.push(format!(
                     "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({}){}",
                     quote_ident(table),
-                    quote_ident(&check_name(column, &check)),
+                    quote_ident(&check_name(table, column, &check)),
                     domains::value_as(expr, &quote_ident(column)),
                     if *not_valid { " NOT VALID" } else { "" }
                 ));
-                if has_constraint(table, &marker(column)) {
-                    statements.push(format!("ALTER TABLE {} DROP CONSTRAINT {}", quote_ident(table), quote_ident(&marker(column))));
+                if has_constraint(table, &marker(table, column)) {
+                    statements.push(format!("ALTER TABLE {} DROP CONSTRAINT {}", quote_ident(table), quote_ident(&marker(table, column))));
                 }
             }
             if *not_valid {
@@ -721,18 +750,18 @@ async fn alter_domain(
             domain.not_valid.retain(|c| c != check);
             for (table, column) in &columns {
                 // The last check gone, the marker keeps the column known.
-                if domain.checks.is_empty() && !has_constraint(table, &marker(column)) {
+                if domain.checks.is_empty() && !has_constraint(table, &marker(table, column)) {
                     statements.push(format!(
                         "ALTER TABLE {} ADD CONSTRAINT {} CHECK (TRUE)",
                         quote_ident(table),
-                        quote_ident(&marker(column))
+                        quote_ident(&marker(table, column))
                     ));
                 }
-                if has_constraint(table, &check_name(column, check)) {
+                if has_constraint(table, &check_name(table, column, check)) {
                     statements.push(format!(
                         "ALTER TABLE {} DROP CONSTRAINT {}",
                         quote_ident(table),
-                        quote_ident(&check_name(column, check))
+                        quote_ident(&check_name(table, column, check))
                     ));
                 }
             }
@@ -745,19 +774,22 @@ async fn alter_domain(
             if has_check(&domain, to) {
                 return Ok(Err(("42710", format!("constraint \"{to}\" for domain {name} already exists"))));
             }
+            if domains::has_check_beside(&every, name, &outer, to) {
+                return Ok(Err(beside(to)));
+            }
             for (table, column) in &columns {
                 statements.push(format!(
                     "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({}){}",
                     quote_ident(table),
-                    quote_ident(&check_name(column, to)),
+                    quote_ident(&check_name(table, column, to)),
                     domains::value_as(&expr, &quote_ident(column)),
                     if domain.not_valid.contains(from) { " NOT VALID" } else { "" }
                 ));
-                if has_constraint(table, &check_name(column, from)) {
+                if has_constraint(table, &check_name(table, column, from)) {
                     statements.push(format!(
                         "ALTER TABLE {} DROP CONSTRAINT {}",
                         quote_ident(table),
-                        quote_ident(&check_name(column, from))
+                        quote_ident(&check_name(table, column, from))
                     ));
                 }
             }
@@ -802,7 +834,7 @@ async fn alter_domain(
                     schema.fields.iter().any(|f| !f.is_deleted && f.name == *column)
                         && crate::core::rql::nullable::flag_field(column, &schema.fields).is_none()
                 });
-                let marker = domains::own_not_null_marker(&domain.name, column);
+                let marker = domains::own_not_null_marker(domain_of(table, column), column);
                 if own && !has_constraint(table, &marker) {
                     statements.push(format!("ALTER TABLE {} ADD CONSTRAINT {} CHECK (TRUE)", quote_ident(table), quote_ident(&marker)));
                 }
@@ -819,13 +851,16 @@ async fn alter_domain(
                 return Ok(Ok(()));
             }
             for (table, column) in &columns {
+                if domains::asks_not_null(&every, domain_of(table, column), name) {
+                    continue;
+                }
                 let key = database.schema_view(table).is_some_and(|v| {
                     v.schema()
                         .primary_key
                         .as_deref()
                         .is_some_and(|k| k.split(',').any(|c| c.trim().trim_matches('"').eq_ignore_ascii_case(column)))
                 });
-                if !key && !has_constraint(table, &domains::own_not_null_marker(&domain.name, column)) {
+                if !key && !has_constraint(table, &domains::own_not_null_marker(domain_of(table, column), column)) {
                     statements.push(format!(
                         "ALTER TABLE {} ALTER COLUMN {} DROP NOT NULL",
                         quote_ident(table),
@@ -901,6 +936,18 @@ async fn alter_domain(
     }
     if let Err(e) = domains::store(database, &domain, tx).await {
         return Ok(Err((sqlstate_for(&e), e)));
+    }
+    // The domains over it name it.
+    if domain.name != name {
+        for mut over in every.iter().filter(|d| d.base_name().as_deref() == Some(name)).cloned() {
+            over.base = quote_ident(&domain.name);
+            if let Err(e) = domains::remove(database, &over.name, tx).await {
+                return Ok(Err((sqlstate_for(&e), e)));
+            }
+            if let Err(e) = domains::store(database, &over, tx).await {
+                return Ok(Err((sqlstate_for(&e), e)));
+            }
+        }
     }
     Ok(Ok(()))
 }
