@@ -506,6 +506,7 @@ async fn a_table_made_over_a_function_that_reads_a_temporary_table() {
             "CREATE TABLE yhid (x INT)",
             "INSERT INTO yhid VALUES (1), (2)",
             "CREATE FUNCTION yhf() RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) FROM yhid $$",
+            "CREATE FUNCTION yhu() RETURNS text LANGUAGE sql AS $$ SELECT max(x) || current_user::text FROM yhid $$",
         ],
     )
     .await;
@@ -520,4 +521,6 @@ async fn a_table_made_over_a_function_that_reads_a_temporary_table() {
     .await;
     let rows = super::feature_round_tests::q(&db, &mut s, "SELECT n FROM yr1").await.unwrap();
     assert_eq!(rows, [[Some("1".to_string())]]);
+    ok(&db, &mut s, "CREATE TEMP TABLE yr2 AS SELECT yhu() AS n").await;
+    assert_eq!(column(&db, &mut s, "SELECT n FROM yr2").await, ["5ra"]);
 }
