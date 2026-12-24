@@ -11,6 +11,7 @@ use super::*;
 /// columnar: the vectorised engine reads those, and holds no answer whole.
 /// The read of the first partition is beside it, for [`chosen`].
 pub(super) fn text(database: &Database, stmt: &str, loaded: &Loaded) -> Option<(String, String)> {
+    let (stmt, limit) = limited(stmt);
     let of = lock_set::single_relation(stmt).filter(|of| of.name.eq_ignore_ascii_case(&loaded.parent.name))?;
     let mut partitions = loaded.parent.reachable(&constraints(loaded, &of.conjuncts));
     in_key_order(loaded, &mut partitions);
@@ -76,7 +77,7 @@ pub(super) fn text(database: &Database, stmt: &str, loaded: &Loaded) -> Option<(
             [name, point, Tok::Punct('*')] if *point == dot && is_own(name) => items.push(every()),
             // A call may be of a function that takes the rows together, gives
             // several, or another value each time.
-            _ if item.contains(&Tok::Punct('(')) => return None,
+            _ if !only_groups(item) => return None,
             _ => items.push(stmt.get(spans[at].start..spans[at + item.len() - 1].end)?.to_string()),
         }
     }
@@ -88,7 +89,45 @@ pub(super) fn text(database: &Database, stmt: &str, loaded: &Loaded) -> Option<(
     let items = items.join(", ");
     let each: Vec<String> =
         partitions.iter().map(|p| format!("SELECT {items} FROM {} AS {alias}{condition}", quote_ident(&p.name))).collect();
-    Some((each[0].clone(), each.join(" UNION ALL ")))
+    let limit = limit.map(|n| format!(" LIMIT {n}")).unwrap_or_default();
+    Some((each[0].clone(), each.join(" UNION ALL ") + &limit))
+}
+
+/// `stmt` without the `LIMIT` it ends with, and that: where its rows are read
+/// in parts, so that those before one that fails are given first
+/// (`row::late_error`).
+fn limited(stmt: &str) -> (&str, Option<u64>) {
+    if !crate::core::row::late_error::watched() {
+        return (stmt, None);
+    }
+    let (toks, spans) = lock_set::tokens_spanned(stmt);
+    let last = toks.iter().rposition(|t| *t != Tok::Punct(';')).filter(|last| *last > 0 && lock_set::is_kw(&toks[*last - 1], "LIMIT"));
+    let count = last.and_then(|last| Some((spans[last - 1].start, stmt.get(spans[last].clone())?.trim().parse().ok()?)));
+    match count {
+        Some((at, n)) => (&stmt[..at], Some(n)),
+        None => (stmt, None),
+    }
+}
+
+/// Whether what `item` has in parentheses is grouped by them: no call, no
+/// query and no list.
+fn only_groups(item: &[Tok<'_>]) -> bool {
+    let mut open = 0usize;
+    for (i, t) in item.iter().enumerate() {
+        match t {
+            Tok::Punct('(') => {
+                let query = item.get(i + 1).is_some_and(|t| ["SELECT", "WITH", "VALUES"].iter().any(|w| lock_set::is_kw(t, w)));
+                if query || i > 0 && matches!(item[i - 1], Tok::Word { .. }) {
+                    return false;
+                }
+                open += 1;
+            }
+            Tok::Punct(')') if open == 0 => return false,
+            Tok::Punct(')') => open -= 1,
+            _ => {}
+        }
+    }
+    open == 0
 }
 
 /// What to run: `planned` as it is, or its rows by partition where the union
