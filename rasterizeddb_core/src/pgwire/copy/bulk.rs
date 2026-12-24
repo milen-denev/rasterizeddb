@@ -1070,7 +1070,7 @@ fn add_groups(
             }
         }
         for table in before {
-            Box::pin(crate::core::columnar::store::gather(&*table, tx)).await.map_err(|e| e.to_string())?;
+            Box::pin(crate::core::columnar::store::gather(&*table, tx, None)).await.map_err(|e| e.to_string())?;
         }
         let encoded = off_the_reactor(|| run::par_map(loading, |(table, rows)| rows.encode().map(|g| (table, g))));
         for group in encoded {

@@ -1215,6 +1215,44 @@ fn a_row_with_no_value_in_its_key_is_the_one_that_is_changed() {
     assert_eq!(group.nodes[1].read("p").len(), 3);
 }
 
+/// The rows of a large UPDATE of tables without a key are found together: of
+/// rows alike as many go as the leader changed, one the entry wrote itself is
+/// one of them, and a row under a key goes before another takes its value.
+/// Breaks when a member's rows are not the leader's, or when it looks through
+/// the table for each (30,000 times 30,000 rows).
+#[test]
+fn many_rows_without_a_key_are_changed_in_one_look() {
+    let mut group = Group::of(2);
+    group.run("CREATE TABLE h (a INT, f DOUBLE PRECISION, s TEXT)");
+    group.run("INSERT INTO h SELECT g % 10000, g % 7, NULLIF('s' || g % 5, 's0') FROM generate_series(1, 30000) g");
+    group.run("CREATE TABLE q (id INT UNIQUE, b INT UNIQUE, v INT)");
+    group.run("INSERT INTO q SELECT CASE WHEN g % 3 <> 0 THEN g END, CASE WHEN g % 2 = 0 THEN g END, 0 FROM generate_series(1, 600) g");
+    group.run("CREATE TABLE w (k INT NOT NULL, v INT) PARTITION BY HASH (k)");
+    group.run("INSERT INTO w SELECT g % 40, g % 3 FROM generate_series(1, 4000) g");
+    for (table, sql) in [
+        ("h", "UPDATE h SET f = f + 1"),
+        ("h", "DELETE FROM h WHERE f = 3 AND a < 5000"),
+        // A row changed twice in one entry, and rows it wrote deleted.
+        ("h", "BEGIN; UPDATE h SET a = 1; UPDATE h SET f = 0 WHERE s IS NULL; INSERT INTO h VALUES (1, 0, NULL); DELETE FROM h WHERE f = 0; COMMIT"),
+        ("h", "BEGIN; UPDATE h SET a = 2; ALTER TABLE h ADD COLUMN n INT; UPDATE h SET n = 3; COMMIT"),
+        ("q", "UPDATE q SET v = v + 1"),
+        // A value passes from a row that goes to one that comes.
+        ("q", "BEGIN; DELETE FROM q WHERE b < 100; INSERT INTO q SELECT NULL, g, 9 FROM generate_series(1, 99) g; COMMIT"),
+        ("q", "BEGIN; UPDATE q SET id = NULL; UPDATE q SET b = NULL; UPDATE q SET v = 5; COMMIT"),
+        ("w", "UPDATE w SET v = v + 1"),
+        ("w", "DELETE FROM w WHERE v = 2"),
+    ] {
+        group.run(sql);
+        let rows = group.nodes[0].read(table);
+        assert!(group.nodes[1].read(table) == rows, "{sql}");
+    }
+    let mut member = group.nodes[1].client();
+    // (As PostgreSQL 18 has them.)
+    assert_eq!(member.ok("SELECT count(*), count(id), count(b), min(v), max(v) FROM q").rows, [
+        ["650", "0", "0", "5", "5"].map(|v| Some(v.to_string())),
+    ]);
+}
+
 /// Every kind of object that is a row of a catalogue, the first of its kind in
 /// its database: the entry that makes the catalogue is applied to its end, and
 /// a member uses the object at once.

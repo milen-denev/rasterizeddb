@@ -14,6 +14,8 @@ pub mod merge;
 pub mod ownership;
 pub mod reference;
 #[cfg(feature = "sharding_raft")]
+pub(crate) mod alike;
+#[cfg(feature = "sharding_raft")]
 pub mod capture;
 #[cfg(feature = "sharding_raft")]
 pub mod certified;

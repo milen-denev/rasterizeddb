@@ -23,6 +23,7 @@ use dashmap::DashSet;
 use rasterizeddb_raft::{Index, SnapshotMeta};
 use rclite::Arc;
 
+use super::alike::Alike;
 use super::capture::{self, Command, Image, Op};
 use super::raft_group::StateMachine;
 use crate::core::database::Database;
@@ -976,6 +977,106 @@ async fn delete(db: &Arc<Database>, table: &str, img: &Image, tx: TxId) -> Resul
     Ok(())
 }
 
+/// The rows an entry deletes that nothing names but all their values, kept
+/// until its other writes are in and then found together ([`Alike`]). Their
+/// places in the entry's order do not matter: whichever of the rows alike goes
+/// first, as many are left; and none of them holds a value of a unique key, so
+/// no row the entry writes meanwhile meets one.
+#[derive(Default)]
+struct Nameless<'a> {
+    of: Vec<(&'a str, Vec<&'a Image>)>,
+}
+
+impl<'a> Nameless<'a> {
+    /// Whether the row `old` of `table` is one of those. It is kept then.
+    fn keep(&mut self, db: &Database, table: &'a str, old: &'a Image) -> bool {
+        // (What is wrong with a table that is not here is `delete`'s to say.)
+        if !db.relation(table).is_some_and(|relation| nameless(relation.schema(), old)) {
+            return false;
+        }
+        match self.of.iter_mut().find(|(t, _)| *t == table) {
+            Some((_, rows)) => rows.push(old),
+            None => self.of.push((table, vec![old])),
+        }
+        true
+    }
+
+    /// Deletes them. Before a schema change of the entry's, and at its end.
+    async fn flush(&mut self, db: &Arc<Database>, tx: TxId) -> Result<(), String> {
+        for (table, rows) in std::mem::take(&mut self.of) {
+            match rows.as_slice() {
+                [one] => delete(db, table, one, tx).await?,
+                rows => Box::pin(delete_nameless(db, table, rows, tx)).await?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether `img`, a row of a table of `schema`, holds a NULL in every key the
+/// table has, if it has one.
+fn nameless(schema: &crate::core::row::schema::TableSchema, img: &Image) -> bool {
+    let cell = |wo: u64| img.iter().find(|(o, _, _)| u64::from(*o) == wo).map(|(_, _, bytes)| bytes.as_slice());
+    let null = |f: &SchemaField| nullable::flag_field(&f.name, &schema.fields).and_then(|flag| cell(flag.write_order)).is_some_and(nullable::flag_is_set);
+    let live = |name: &str| schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name));
+    !schema.special.is_column_only()
+        && schema.primary_key.as_deref().and_then(live).is_none_or(null)
+        && schema.fields.iter().filter(|f| f.is_unique && !f.is_deleted).all(null)
+        && schema.unique_keys.iter().filter(|k| !k.is_deleted).all(|k| !k.nulls_equal && k.columns.iter().any(|c| live(c).is_some_and(null)))
+}
+
+/// Deletes the rows `rows` of `table`, which are [`nameless`], in one look
+/// through it, or through each partition that holds some of them.
+async fn delete_nameless(db: &Arc<Database>, table: &str, rows: &[&Image], tx: TxId) -> Result<(), String> {
+    let relation = db.relation(table).ok_or_else(|| format!("{table} does not exist here (schemas diverged)"))?;
+    let schema = relation.schema().clone();
+    let told = |e: std::io::Error| format!("{table}: {e}");
+    match relation {
+        Relation::Plain(t) => delete_nameless_of(db, table, &t, &schema, rows, tx).await,
+        Relation::Partitioned(pt) => {
+            // (Held to the end, as a statement holds it: what a reshape
+            // retires stays till then.)
+            let epoch = pt.epoch().map_err(told)?;
+            let mut by_part: std::collections::BTreeMap<u32, Vec<&Image>> = std::collections::BTreeMap::new();
+            for img in rows {
+                let point = pt.point_of_write(&write_of(&schema, img)?).map_err(told)?;
+                by_part.entry(epoch.map.pid_of(point)).or_default().push(*img);
+            }
+            for (pid, rows) in by_part {
+                let part = pt.open_part(pid).await.map_err(told)?;
+                delete_nameless_of(db, table, &part, &schema, &rows, tx).await?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// [`delete_nameless`] of the rows that lie in `part`.
+async fn delete_nameless_of(
+    db: &Arc<Database>,
+    table: &str,
+    part: &crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>,
+    schema: &crate::core::row::schema::TableSchema,
+    rows: &[&Image],
+    tx: TxId,
+) -> Result<(), String> {
+    let told = |e: std::io::Error| format!("{table}: {e}");
+    let Some(first) = rows.first() else { return Ok(()) };
+    let (clause, _) = row_named(schema, first)?;
+    if rows.len() == 1 || part.sooner_one_by_one(rows.len(), &clause).await.map_err(told)? {
+        for img in rows {
+            delete(db, table, img, tx).await?;
+        }
+        return Ok(());
+    }
+    let mut alike = Alike::of(schema, rows)?;
+    let gone = part.delete_rows_alike(&mut alike, tx).await.map_err(told)?;
+    if gone != rows.len() as u64 {
+        return Err(format!("{table}: of {} rows the leader changed, {gone} are here: the replica diverged", rows.len()));
+    }
+    Ok(())
+}
+
 impl ShardMachine {
     /// Leaves the source's group at its Split entry `index`: the data made
     /// durable, the split recorded, and the process started again as the
@@ -1163,6 +1264,7 @@ impl ShardMachine {
             APPLYING.insert((db.id, tx));
             let result = super::ownership::as_replica(past_prepared(&db, tx, async {
                 let mut by_value = super::column_rows::Rows::new(&db, tx);
+                let mut nameless = Nameless::default();
                 super::column_rows::past_layouts(&db, &c.ops, tx).await;
                 for (at, op) in c.ops.iter().enumerate() {
                     match op {
@@ -1173,16 +1275,24 @@ impl ShardMachine {
                             }
                         }
                         Op::DeleteRows { table, rows, bounds } => by_value.delete(table, rows, bounds),
-                        Op::Delete { table, old } => delete(&db, table, old, tx).await?,
+                        Op::Delete { table, old } => {
+                            if !nameless.keep(&db, table, old) {
+                                delete(&db, table, old, tx).await?;
+                            }
+                        }
                         Op::Update { table, old, new } => {
-                            delete(&db, table, old, tx).await?;
+                            if !nameless.keep(&db, table, old) {
+                                delete(&db, table, old, tx).await?;
+                            }
                             insert(&db, table, new, tx).await?;
                         }
                         Op::Ddl { sql } if crate::core::introspect::is_shard_statement(sql) => {
+                            nameless.flush(&db, tx).await?;
                             crate::core::introspect::replay_shard_statement(&db, sql).await?;
                         }
                         Op::Ddl { sql } => {
                             by_value.flush().await?;
+                            nameless.flush(&db, tx).await?;
                             // (It may call a function made before it.)
                             know_names(&db, &c.ops[..at], tx).await?;
                             as_it_was_given(&db, sql, tx, c.ops.len() > 1).await?;
@@ -1190,6 +1300,7 @@ impl ShardMachine {
                     }
                 }
                 by_value.flush().await?;
+                nameless.flush(&db, tx).await?;
                 note_applied(&db, index, tx).await?;
                 // Before its commit shows them to this member's statements.
                 know_names(&db, &c.ops, tx).await?;

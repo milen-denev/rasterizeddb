@@ -218,6 +218,7 @@ impl Drop for Unpinned {
     fn drop(&mut self) {
         let mut inner = self.manager.inner_write();
         for (id, snapshot) in self.held.drain(..) {
+            inner.aside.remove(&id);
             // (One that ended meanwhile has no snapshot any more.)
             if inner.running.contains(&id) {
                 inner.pinned.insert(id, snapshot);
@@ -839,6 +840,9 @@ struct Inner {
     /// and the scan has to carry a snapshot: `snapshot(own)` finds the pinned
     /// one by id.
     pinned: std::collections::BTreeMap<TxId, Snapshot>,
+    /// Those of `pinned` that a statement has put aside while it reads as of
+    /// now ([`TransactionManager::unpinned`]).
+    aside: std::collections::BTreeMap<TxId, Snapshot>,
     /// Transactions that end when their statement does.
     ///
     /// An autocommit statement's transaction commits the moment the statement
@@ -964,6 +968,7 @@ impl TransactionManager {
                 next_id,
                 running,
                 pinned: std::collections::BTreeMap::new(),
+                aside: std::collections::BTreeMap::new(),
                 statement_scoped: BTreeSet::new(),
                 parent: std::collections::BTreeMap::new(),
                 children: std::collections::BTreeMap::new(),
@@ -2316,12 +2321,33 @@ impl TransactionManager {
         let mut next = Some(tx);
         while let Some(id) = next {
             if let Some(snapshot) = inner.pinned.remove(&id) {
+                inner.aside.insert(id, snapshot.clone());
                 held.push((id, snapshot));
             }
             next = inner.parent.get(&id).copied();
         }
         drop(inner);
         Some(Unpinned { manager: Arc::clone(self), held })
+    }
+
+    /// The snapshot `tx`, or the transaction it is a savepoint of, has pinned
+    /// for all its statements, while one has put it aside too
+    /// ([`Self::unpinned`]), with `tx`'s writes as they stand now among its
+    /// own. `None` when each statement takes one.
+    #[cfg_attr(not(feature = "columnar"), allow(dead_code))]
+    pub(crate) fn kept_snapshot(&self, tx: TxId) -> Option<Snapshot> {
+        let found = {
+            let inner = self.inner.read();
+            let mut next = Some(tx);
+            loop {
+                let id = next?;
+                if let Some(snapshot) = inner.pinned.get(&id).or_else(|| inner.aside.get(&id)) {
+                    break snapshot.clone();
+                }
+                next = inner.parent.get(&id).copied();
+            }
+        };
+        Some(self.snapshot_as(&found, tx))
     }
 
     /// Keeps every version the oldest live snapshot's bound keeps, while
@@ -3725,12 +3751,23 @@ mod savepoint_bookkeeping {
         let later = m.begin();
         m.commit(later);
         let sees = |id: TxId| m.snapshot(id).sees(later, NO_TX, &|id: TxId| m.outcome(id));
-        assert!(!sees(t) && !sees(sub));
+        // What the block keeps, whoever has put it aside.
+        let kept = |id: TxId| {
+            let kept = m.kept_snapshot(id).unwrap();
+            let sees = |tx: TxId| kept.sees(tx, NO_TX, &|id: TxId| m.outcome(id));
+            sees(t) && sees(id) && !sees(later)
+        };
+        assert!(!sees(t) && !sees(sub) && kept(t) && kept(sub));
         {
             let _now = m.unpinned(sub);
-            assert!(sees(t) && sees(sub) && sees(m.begin_savepoint(sub)));
+            let inner = m.begin_savepoint(sub);
+            assert!(sees(t) && sees(sub) && sees(inner));
+            assert!(kept(t) && kept(sub) && kept(inner));
         }
-        assert!(!sees(t) && !sees(sub));
+        assert!(!sees(t) && !sees(sub) && kept(t) && kept(sub));
+        let other = m.begin();
+        assert!(m.kept_snapshot(other).is_none());
+        m.commit(other);
         // One that ends meanwhile leaves nothing behind.
         let now = m.unpinned(sub);
         m.commit(t);

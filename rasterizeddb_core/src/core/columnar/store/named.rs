@@ -203,7 +203,7 @@ async fn delete_them(table: &Arc<Table<DbStorageProvider>>, rows: &[Digest], bou
     }
     if !waiting.is_empty() {
         let these = |p: &RowPointer| waiting.contains(&(p.row_id(), p.xmin));
-        let gone = table.delete_waiting_rows(tx, visibility, Some(&these)).await?;
+        let gone = table.delete_waiting_rows(tx, visibility, Some(&these), None).await?;
         if gone != waiting.len() as u64 {
             return Err(io::Error::other(format!("{}: {} waiting rows were to go and {gone} went", table.schema.name, waiting.len())));
         }

@@ -28094,6 +28094,10 @@ async fn set_access_method(
 /// moved rows in the row files, dead to every later one but not to it, and
 /// read them under the new layout. It is refused with 40001 instead
 /// (`store::note_relaid`).
+///
+/// A block that keeps its snapshot goes on with it: moved are all rows there
+/// are, and those only its snapshot sees, so that it reads the ones and not
+/// the others (`store::apart`).
 #[cfg(feature = "columnar")]
 async fn move_ahead_of_layout(
     database: &Arc<Database>,
@@ -28102,22 +28106,69 @@ async fn move_ahead_of_layout(
     tx: TxId,
 ) -> Result<(), String> {
     let held = database.block_holds_rows(name);
+    let kept = if held { kept_snapshot(database, tx) } else { None };
+    // The change is to every row there is, those committed since too.
+    let _now = database.transactions.unpinned(tx);
     if !held {
         Box::pin(crate::pgwire::declared_partition_statements::analytics::move_waiting_here(database, name))
             .await
             .map_err(|(_, e)| e)?;
     }
     // (After such a move, what is left is what `tx` itself wrote.)
-    crate::core::columnar::store::move_waiting(table, tx).await.map_err(|e| e.to_string())?;
-    // Moved are the rows `tx` sees. One that was committed after a snapshot
-    // it has pinned is still there, and would be read under the new layout.
-    // (Where a Raft group keeps the rows in the row files, the caller has
-    // refused the change if there are any.)
     let now = table.visibility_now_for(tx);
+    match kept {
+        Some(before) => Box::pin(crate::core::columnar::store::apart::move_apart(table, tx, &before, &now)).await,
+        None => crate::core::columnar::store::move_waiting(table, tx).await.map(|_| ()),
+    }
+    .map_err(|e| e.to_string())?;
+    // One that is still there would be read under the new layout. (Where a
+    // Raft group keeps the rows in the row files, the caller has refused the
+    // change if there are any.)
     if rows_go_to_groups(database, tx) && crate::core::columnar::store::stored::any_waiting(table, &now).await.map_err(|e| e.to_string())? {
         return Err(format!(
             "could not serialize access: rows were written to \"{name}\" after this transaction's snapshot; run it again"
         ));
+    }
+    mark_layout(database, name, table, tx);
+    Ok(())
+}
+
+/// What `tx` sees by the snapshot its block keeps, if it keeps one, where the
+/// rows of column-only tables are moved into row groups.
+#[cfg(feature = "columnar")]
+fn kept_snapshot(database: &Database, tx: TxId) -> Option<crate::core::mvcc::Visibility> {
+    if !rows_go_to_groups(database, tx) {
+        return None;
+    }
+    let kept = database.transactions.kept_snapshot(tx)?;
+    Some(crate::core::mvcc::Visibility::for_snapshot(kept, database.transactions.clone()))
+}
+
+/// [`mark_layout`] for a change that has `field` hold no NULL and finds none.
+/// A block that keeps its snapshot goes on reading the rows of it that others
+/// deleted since, so the rows that wait are moved first. A NULL in one of
+/// those would be read as a value, so the change is refused then.
+#[cfg(feature = "columnar")]
+async fn mark_layout_kept(
+    database: &Arc<Database>,
+    name: &str,
+    table: &crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>,
+    field: &crate::core::row::schema::SchemaField,
+    tx: TxId,
+) -> Result<(), String> {
+    if database.block_holds_rows(name)
+        && let Some(before) = kept_snapshot(database, tx)
+    {
+        // (An error is of a snapshot that reads the table no more: another
+        // changed it since.)
+        if let Ok(true) = Box::pin(crate::core::columnar::store::stored::holds_null(table, &before, field)).await {
+            return Err(format!(
+                "40001: could not serialize access: a row of \"{name}\" that was changed after this transaction's snapshot is NULL in \
+                 \"{}\"; run it again",
+                field.name
+            ));
+        }
+        return Box::pin(move_ahead_of_layout(database, name, table, tx)).await;
     }
     mark_layout(database, name, table, tx);
     Ok(())
@@ -30500,7 +30551,9 @@ async fn execute_alter_table_action(
                     // A row deleted since an older snapshot was taken may
                     // hold a NULL, which that one would read as a value of a
                     // column that has none.
-                    mark_layout(database, &plan.table_name, &table, tx);
+                    if let Err(e) = Box::pin(mark_layout_kept(database, &plan.table_name, &table, &field, tx)).await {
+                        return ddl_error(&e);
+                    }
                 }
                 if row_count > 0 && !looked_at {
                     let probe = format!(
@@ -30715,7 +30768,9 @@ async fn add_primary_key(
                 }
                 Err(e) => return ddl_error(&e.to_string()),
             }
-            mark_layout(database, table_name, &table, tx);
+            if let Err(e) = Box::pin(mark_layout_kept(database, table_name, &table, field, tx)).await {
+                return ddl_error(&e);
+            }
             continue;
         }
         let probe = format!("SELECT 1 FROM {} WHERE {} IS NULL LIMIT 1", table_name, column);
