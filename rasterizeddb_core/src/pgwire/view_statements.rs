@@ -435,6 +435,10 @@ where
         Ok(text) => text.unwrap_or_else(|| query.clone()),
         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     };
+    // `"A"` is not the column `a` (`rql::exact_names`).
+    if let Some(message) = crate::core::rql::exact_names::refused(database, &typed, &|_| None, &|_| None) {
+        return fail_statement(state, stream, "42703", &message).await;
+    }
     // (What a materialized view reads through another is that one's owner's to
     // read. The marks are good while its table is filled below.)
     let marks = crate::core::rql::view_marks::Marks::new(database);

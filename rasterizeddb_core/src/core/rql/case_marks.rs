@@ -7,7 +7,7 @@
 //! wherever the statement has it, and shown as it was
 //! (`sql_scan::shown_spaces`). A stored table has no two such columns.
 
-use super::whole_rows::{Kind, Text, is_temporary};
+use super::whole_rows::{Column, Kind, Reader, Text, after_quantifier, identifier, is_temporary};
 use crate::core::database::Database;
 use crate::core::sql_scan::{contains_ignore_ascii_case, is_identifier_byte, skip_quoted};
 
@@ -25,7 +25,7 @@ fn marked(name: &str) -> String {
 
 /// The quoted names of `sql` with a capital, each once. Stops at the first
 /// for a statement that has none of the rest.
-fn names_with_capitals(sql: &str) -> Vec<&str> {
+pub(super) fn names_with_capitals(sql: &str) -> Vec<&str> {
     let b = sql.as_bytes();
     let mut out: Vec<&str> = Vec::new();
     let mut i = 0;
@@ -92,7 +92,8 @@ fn star_in_a_query(sql: &str) -> bool {
 /// `sql` with such names marked; `None` when it has none. An error where one
 /// of them is a stored column's own name and is read outside of its query.
 pub(crate) fn rewrite_in(database: &Database, sql: &str) -> Result<Option<String>, String> {
-    if memchr::memchr(b'"', sql.as_bytes()).is_none() {
+    let quotes = memchr::memchr(b'"', sql.as_bytes()).is_some();
+    if !quotes && memchr::memchr(b'*', sql.as_bytes()).is_none() {
         return Ok(None);
     }
     // The columns of one `SELECT` are what this is about.
@@ -104,20 +105,27 @@ pub(crate) fn rewrite_in(database: &Database, sql: &str) -> Result<Option<String
     }
     let names = names_with_capitals(sql);
     if names.is_empty() {
-        return Ok(None);
+        // `SELECT s.id FROM (SELECT * FROM x, t) s`: the `*` may give an
+        // `"ID"` too, which no text shows.
+        if !star_in_a_query(sql) {
+            return Ok(None);
+        }
+        return rewrite(sql, &|name| stored_columns(database, name));
     }
     let marks = STAND_IN.iter().any(|m| memchr::memmem::find(sql.as_bytes(), m).is_some());
     if !marks && !spelled_twice(sql, &names) && !star_in_a_query(sql) {
         return Ok(None);
     }
-    let columns_of = |name: &str| -> Option<Vec<String>> {
-        if is_temporary(name) || database.views.contains(name) {
-            return None;
-        }
-        let view = database.schema_view(name)?;
-        Some(view.schema().fields.iter().filter(|f| !f.is_deleted).map(|f| f.name.clone()).collect())
-    };
-    rewrite(sql, &columns_of)
+    rewrite(sql, &|name| stored_columns(database, name))
+}
+
+/// The columns of the stored table `name`, in their order.
+fn stored_columns(database: &Database, name: &str) -> Option<Vec<String>> {
+    if is_temporary(name) || database.views.contains(name) {
+        return None;
+    }
+    let view = database.schema_view(name)?;
+    Some(crate::core::rql::nullable::visible_fields(&view.schema().fields).into_iter().map(|f| f.name).collect())
 }
 
 /// [`rewrite_in`], with `columns_of` for a stored table's columns.
@@ -142,7 +150,8 @@ fn rewrite(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Resul
     // Each name to tell apart: the one it differs from, the item it is, and
     // the query it is an output of.
     let mut found: Vec<(String, String, Option<Item>, (usize, usize))> = Vec::new();
-    for (items, range) in output_names(&text, &columns) {
+    let mut within: std::collections::HashMap<usize, Vec<(usize, usize)>> = std::collections::HashMap::new();
+    for (items, range) in output_names(&text, &columns, &mut within) {
         for (at, item) in items.iter().enumerate() {
             if !item.name.bytes().any(|c| c.is_ascii_uppercase()) {
                 continue;
@@ -175,6 +184,23 @@ fn rewrite(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Resul
                     && before.and_then(|b| text.name(b)).is_some_and(|table| columns(&table).is_some())
             })
     };
+    // Whether something outside of the query in `lo..hi` reads its `name`.
+    let is_read = |name: &str, lo: usize, hi: usize| {
+        (0..text.t.len()).filter(|i| !(lo..hi).contains(i)).any(|i| {
+            text.name(i).is_some_and(|n| n.eq_ignore_ascii_case(name))
+                && text.kind(i + 1) != Some(Kind::Dot)
+                && !(i > 1 && text.kind(i - 1) == Some(Kind::Dot) && text.name(i - 2).is_some_and(|q| of_stored(&q)))
+        })
+    };
+    // Whether a query that the `SELECT` at `select` reads gives `name` under
+    // its stand-in already.
+    let marked_within = |name: &str, select: usize| {
+        within.get(&select).is_some_and(|w| found.iter().any(|(n, _, _, (lo, hi))| n == name && w.contains(&(*lo, *hi)) && is_read(name, *lo, *hi)))
+    };
+    let known = |name: &str| columns(name).map(|c| c.iter().map(|c| Column::new(c, false)).collect::<Vec<Column>>());
+    let reader = Text::new(sql).map(|text| Reader::new(text, &known));
+    // The `*`s of the select lists written out, and the names each has to mark.
+    let mut stars: std::collections::BTreeMap<usize, Vec<String>> = std::collections::BTreeMap::new();
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let quoted_mark = |name: &str| format!("\"{}\"", marked(name).replace('"', "\"\""));
     let token = |i: usize| (text.t[i].start, text.t[i].end);
@@ -197,11 +223,34 @@ fn rewrite(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Resul
         let outside = |i: &usize| !(*lo..*hi).contains(i);
         let qualifier = |i: usize| if i > 1 && text.kind(i - 1) == Some(Kind::Dot) { text.name(i - 2) } else { None };
         let of_a_table = |i: usize| qualifier(i).is_some_and(|q| of_stored(&q));
-        let read = (0..text.t.len())
-            .filter(outside)
-            .any(|i| text.name(i).is_some_and(|n| n.eq_ignore_ascii_case(name)) && text.kind(i + 1) != Some(Kind::Dot) && !of_a_table(i));
-        if !read {
+        if !is_read(name, *lo, *hi) {
             continue;
+        }
+        if let Some(Item { place: None, select, .. }) = item {
+            // Only that a row is there is asked of `EXISTS (SELECT * …)`.
+            if *lo > 1 && text.is(*lo - 2, "EXISTS") {
+                continue;
+            }
+            // One of a `*`: written with its columns, this one by its alias.
+            let mut given = 0;
+            for star in stars_of(&text, *select, *hi) {
+                let Some(list) = reader.as_ref().and_then(|r| r.behind_star(star)) else { return refusal() };
+                let here = list.iter().filter(|(_, _, c)| c == name).count();
+                given += here;
+                if here > 0 && !marked_within(name, *select) {
+                    let names = stars.entry(star).or_default();
+                    if !names.contains(name) {
+                        names.push(name.clone());
+                    }
+                }
+            }
+            match given {
+                // Of a relation the list leaves out.
+                0 => continue,
+                1 if marked_within(name, *select) => continue,
+                _ if marked_within(name, *select) => return refusal(),
+                _ => {}
+            }
         }
         // Without its relation's name it may be that table's own.
         let table_outside = (0..text.t.len())
@@ -217,8 +266,28 @@ fn rewrite(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Resul
             None => {}
             Some(Item { place: Some((i, true)), .. }) => edits.push((token(*i).0, token(*i).1, quoted_mark(name))),
             Some(Item { place: Some((i, false)), .. }) => edits.push((token(*i).1, token(*i).1, format!(" AS {}", quoted_mark(name)))),
-            Some(Item { place: None, .. }) => return refusal(),
+            Some(Item { place: None, .. }) => {}
         }
+    }
+    for (star, names) in &stars {
+        let Some(list) = reader.as_ref().and_then(|r| r.behind_star(*star)) else { return Ok(None) };
+        let select = (0..*star).rev().find(|&i| text.is(i, "SELECT") && text.t[i].up == text.t[*star].up).unwrap_or(0);
+        let written: Vec<String> = list
+            .iter()
+            .map(|(relation, stored, column)| {
+                let of = identifier(relation);
+                if names.contains(column) {
+                    format!("{of}.{} AS {}", identifier(column), quoted_mark(column))
+                } else if !stored && marked_within(column, select) {
+                    format!("{of}.{}", quoted_mark(column))
+                } else {
+                    format!("{of}.{}", identifier(column))
+                }
+            })
+            .collect();
+        // (`t.*`, its relation's name too.)
+        let first = if *star >= 2 && text.kind(*star - 1) == Some(Kind::Dot) { *star - 2 } else { *star };
+        edits.push((token(first).0, token(*star).1, written.join(", ")));
     }
     edits.sort();
     edits.dedup();
@@ -242,14 +311,35 @@ struct Item {
     name: String,
     /// Its last token, and whether that is an alias; `None` for one of a `*`.
     place: Option<(usize, bool)>,
+    /// The `SELECT` it is of.
+    select: usize,
+}
+
+/// The `*`s in the list of the `SELECT` at `select`, in a query that ends
+/// before `hi`.
+fn stars_of(text: &Text<'_>, select: usize, hi: usize) -> Vec<usize> {
+    let from = after_quantifier(text, select + 1);
+    let end = text.find(from, hi, &["FROM"]).unwrap_or(hi);
+    text.split(from, end)
+        .into_iter()
+        .filter(|&(a, b)| b > a && text.kind(b - 1) == Some(Kind::Star) && (b - a == 1 || text.kind(b - 2) == Some(Kind::Dot)))
+        .map(|(_, b)| b - 1)
+        .collect()
 }
 
 /// The columns of each query in `text`, and of each list of names given to
 /// one, with the tokens of the query.
-fn output_names<'c>(text: &Text<'_>, columns: &dyn Fn(&str) -> Option<&'c [String]>) -> Vec<(Vec<Item>, (usize, usize))> {
+///
+/// `read` gets the parentheses that the relations of each `SELECT` with a
+/// `*` are in.
+fn output_names<'c>(
+    text: &Text<'_>,
+    columns: &dyn Fn(&str) -> Option<&'c [String]>,
+    read: &mut std::collections::HashMap<usize, Vec<(usize, usize)>>,
+) -> Vec<(Vec<Item>, (usize, usize))> {
     let mut out = Vec::new();
     // Those of them with a `*`, and the parentheses their relations are in.
-    let mut starred: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+    let mut starred: Vec<(usize, usize, Vec<(usize, usize)>)> = Vec::new();
     for i in 0..text.t.len() {
         let level = |i: usize| text.levels(i).first().map_or((0, text.t.len()), |(lo, hi, _)| (*lo, *hi));
         if text.is(i, "SELECT") {
@@ -268,7 +358,7 @@ fn output_names<'c>(text: &Text<'_>, columns: &dyn Fn(&str) -> Option<&'c [Strin
                     star = true;
                 } else if let Some(name) = item_name(text, a, b) {
                     let alias = b - a > 1 && text.kind(b - 2) != Some(Kind::Dot);
-                    items.push(Item { name, place: Some((b - 1, alias)) });
+                    items.push(Item { name, place: Some((b - 1, alias)), select: i });
                 }
             }
             if star {
@@ -281,13 +371,14 @@ fn output_names<'c>(text: &Text<'_>, columns: &dyn Fn(&str) -> Option<&'c [Strin
                     if text.paren(k) {
                         within.extend([(k, text.t[k].mate), (k + 1, text.t[k].mate)]);
                     } else if let Some(name) = text.name(k).filter(|n| !tables.contains(n)) {
-                        items.extend(columns(&name).unwrap_or_default().iter().map(|c| Item { name: c.clone(), place: None }));
+                        items.extend(columns(&name).unwrap_or_default().iter().map(|c| Item { name: c.clone(), place: None, select: i }));
                         within.extend(with_query(text, &name));
                         tables.push(name);
                     }
                     k = text.next(k);
                 }
-                starred.push((out.len(), within));
+                read.insert(i, within.clone());
+                starred.push((out.len(), i, within));
             }
             if items.len() > 1 || star {
                 out.push((items, (lo, hi)));
@@ -306,7 +397,7 @@ fn output_names<'c>(text: &Text<'_>, columns: &dyn Fn(&str) -> Option<&'c [Strin
             let items: Vec<Item> = parts
                 .iter()
                 .filter(|(a, b)| b - a == 1)
-                .filter_map(|(a, _)| text.name(*a).map(|name| Item { name, place: Some((*a, true)) }))
+                .filter_map(|(a, _)| text.name(*a).map(|name| Item { name, place: Some((*a, true)), select: i }))
                 .collect();
             if items.len() > 1 && items.len() == parts.len() {
                 out.push((items, (i, close)));
@@ -316,14 +407,14 @@ fn output_names<'c>(text: &Text<'_>, columns: &dyn Fn(&str) -> Option<&'c [Strin
     // What a `*` gives of the queries it reads, the inner ones first: they
     // come later, but for a `WITH` item's, which the second round finds.
     for _ in 0..2 {
-        for (at, within) in starred.iter().rev() {
+        for (at, select, within) in starred.iter().rev() {
             let mut names: Vec<String> = Vec::new();
             for (items, _) in out.iter().filter(|(_, range)| within.contains(range)) {
                 names.extend(items.iter().map(|i: &Item| i.name.clone()));
             }
             for name in names {
                 if !out[*at].0.iter().any(|i| i.name == name) {
-                    out[*at].0.push(Item { name, place: None });
+                    out[*at].0.push(Item { name, place: None, select: *select });
                 }
             }
         }
@@ -407,6 +498,29 @@ mod tests {
             r#"SELECT "A" FROM (SELECT id AS "a", n AS "_0x41_" FROM t) v"#,
             r#"SELECT "_0x41_" FROM (SELECT id AS "a", n AS "_0x41_" FROM t) v"#,
         );
+    }
+
+    #[test]
+    fn a_star_that_gives_two_such_columns_is_written_out() {
+        check(
+            r#"SELECT s.id FROM (SELECT * FROM x, t) s"#,
+            r#"SELECT s.id FROM (SELECT x."ID" AS "_0x49__0x44_", t.id, t.n FROM x, t) s"#,
+        );
+        check(
+            r#"WITH s AS (SELECT a.*, t.id FROM x a JOIN t ON true) SELECT "ID", id FROM s"#,
+            r#"WITH s AS (SELECT a."ID" AS "_0x49__0x44_", t.id FROM x a JOIN t ON true) SELECT "_0x49__0x44_", id FROM s"#,
+        );
+        // The inner one gives it by its alias.
+        check(
+            r#"SELECT q.id FROM (SELECT * FROM (SELECT * FROM x, t) s) q"#,
+            r#"SELECT q.id FROM (SELECT * FROM (SELECT x."ID" AS "_0x49__0x44_", t.id, t.n FROM x, t) s) q"#,
+        );
+        // Nothing reads either, or one of them is not given.
+        check(r#"SELECT * FROM (SELECT * FROM x, t) s"#, "(as written)");
+        check(r#"SELECT s.id FROM (SELECT t.* FROM x, t) s"#, "(as written)");
+        check(r#"SELECT id FROM t WHERE EXISTS (SELECT * FROM x, t b)"#, "(as written)");
+        // Which columns a merging join gives is not told here.
+        assert!(super::rewrite(r#"SELECT s.id FROM (SELECT * FROM x NATURAL JOIN t) s"#, &columns).is_err());
     }
 
     #[test]

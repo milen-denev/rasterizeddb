@@ -356,7 +356,9 @@ nothing at all, and point lookups improve ~18x.
 ## Supported
 
 - **Projection** — `*`, column lists, `AS` aliases, qualified (`u.name`,
-  `"users"."name"`) and quoted names, case-insensitive resolution, arithmetic.
+  `"users"."name"`) and quoted names, arithmetic. An unquoted name is found in
+  any case. A quoted one is the column it spells: `"A"` is no column of a table
+  that has `a` (42703).
 - **Filtering** — `=`, `!=`, `<`, `<=`, `>`, `>=` on every scalar type,
   including lexicographic ordering of strings;
   `AND`/`OR` with parentheses; `IN`, `NOT IN`, `BETWEEN`, `NOT BETWEEN`, `LIKE`,

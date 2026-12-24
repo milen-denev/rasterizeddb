@@ -1483,6 +1483,11 @@ pub async fn expand(
             if !changed {
                 return Ok(None);
             }
+            // The statement's own names, now that the views' columns are known.
+            let columns = |name: &str| cache.get(name).and_then(|v| v.as_ref()).map(|v| v.columns.clone());
+            if let Some(message) = crate::core::rql::exact_names::refused(database, sql, &|_| None, &columns) {
+                return Err(refusal("42703", message));
+            }
             // A view's query may hold a `WITH` in a derived table.
             let text = crate::core::rql::cte::hoist_nested_with(&text).unwrap_or(text);
             // And two columns whose names differ only by case.

@@ -615,3 +615,63 @@ async fn a_correlated_subquery_is_compared_with_any_operand() {
         ok(&db, &mut s, "DROP TABLE ia, ib, ic").await;
     }
 }
+
+/// Two columns of a `*` whose names differ only by case are two columns, and
+/// a quoted name is the column it spells and no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_is_the_column_it_spells() {
+    let db = db().await;
+    let mut s = session(&db);
+    for stored in READ_FROM {
+        for sql in [
+            format!("CREATE TABLE cx (\"ID\" int, v int){stored}"),
+            "INSERT INTO cx VALUES (1, 10)".to_string(),
+            format!("CREATE TABLE ct (id int, w int){stored}"),
+            "INSERT INTO ct VALUES (2, 20)".to_string(),
+            format!("CREATE TABLE lo (a int PRIMARY KEY, \"B\" int){stored}"),
+            "INSERT INTO lo VALUES (5, 6)".to_string(),
+            "CREATE VIEW lov AS SELECT a, \"B\" FROM lo".to_string(),
+        ] {
+            ok(&db, &mut s, &sql).await;
+        }
+        for (sql, answer) in [
+            ("SELECT s.id FROM (SELECT * FROM cx, ct) s", "2"),
+            (r#"SELECT s."ID" FROM (SELECT * FROM cx, ct) s"#, "1"),
+            (r#"SELECT "ID", id FROM (SELECT * FROM cx, ct) s"#, "1|2"),
+            ("SELECT * FROM (SELECT * FROM cx, ct) s", "1|10|2|20"),
+            ("SELECT s.v, s.w FROM (SELECT * FROM cx, ct) s WHERE s.id = 2", "10|20"),
+            (r#"WITH s AS (SELECT * FROM cx, ct) SELECT "ID" + id FROM s"#, "3"),
+            (r#"SELECT q.id, q."ID" FROM (SELECT * FROM (SELECT cx.*, ct.id FROM cx JOIN ct ON true) s) q"#, "2|1"),
+            ("SELECT id FROM ct WHERE EXISTS (SELECT * FROM cx, ct b WHERE b.id = ct.id)", "2"),
+            (r#"SELECT "A" FROM lo"#, r#"42703 column "A" does not exist"#),
+            (r#"SELECT lo."A" FROM lo"#, "42703 column lo.A does not exist"),
+            (r#"SELECT 1 FROM lo WHERE "A" = 5"#, r#"42703 column "A" does not exist"#),
+            (r#"SELECT a FROM lo ORDER BY "A""#, r#"42703 column "A" does not exist"#),
+            (r#"SELECT count(*) FROM lo GROUP BY "A""#, r#"42703 column "A" does not exist"#),
+            (r#"SELECT max("A") FROM lo"#, r#"42703 column "A" does not exist"#),
+            (r#"SELECT x."A" FROM (SELECT a FROM lo) x"#, "42703 column x.A does not exist"),
+            (r#"SELECT "A" FROM lov"#, r#"42703 column "A" does not exist"#),
+            (r#"SELECT id FROM ct WHERE EXISTS (SELECT 1 FROM lo WHERE "A" = id)"#, r#"42703 column "A" does not exist"#),
+            (r#"UPDATE lo SET "A" = 1"#, r#"42703 column "A" of relation "lo" does not exist"#),
+            (r#"INSERT INTO lo ("A") VALUES (1)"#, r#"42703 column "A" of relation "lo" does not exist"#),
+            (
+                r#"INSERT INTO lo (a) VALUES (5) ON CONFLICT (a) DO UPDATE SET "A" = 1"#,
+                r#"42703 column "A" of relation "lo" does not exist"#,
+            ),
+            (r#"DELETE FROM lo WHERE "A" = 5"#, r#"42703 column "A" does not exist"#),
+            (r#"CREATE VIEW lox AS SELECT "A" FROM lo"#, r#"42703 column "A" does not exist"#),
+            (r#"SELECT A, "B" FROM lo"#, "5|6"),
+            (r#"SELECT a AS "A" FROM lo ORDER BY "A""#, "5"),
+            (r#"SELECT "A", "B" FROM (SELECT a AS "A", "B" FROM lo) s WHERE "A" = 5"#, "5|6"),
+            (r#"SELECT a "A" FROM lo UNION SELECT id FROM ct ORDER BY "A""#, "2;5"),
+            (r#"SELECT "A".a FROM lo "A" WHERE "A"."B" = 6"#, "5"),
+        ] {
+            assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}{stored}");
+        }
+        if !stored.contains("only") {
+            assert_eq!(said(&db, &mut s, r#"UPDATE lo SET "B" = 7 WHERE a = 5 RETURNING "B""#).await, "7", "{stored}");
+        }
+        ok(&db, &mut s, "DROP VIEW lov").await;
+        ok(&db, &mut s, "DROP TABLE cx, ct, lo").await;
+    }
+}
