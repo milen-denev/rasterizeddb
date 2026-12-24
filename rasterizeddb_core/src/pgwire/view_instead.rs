@@ -453,7 +453,7 @@ where
     if own_block && let Err(e) = super::super::view_statements::open_own_block(database, state).await? {
         return fail_statement(state, stream, sqlstate_for(&e), &e).await;
     }
-    let mut out = Vec::<u8>::new();
+    let mut out = HeldWire::new(database);
     let fired = trigger_whole::StatementTriggers::of_statement();
     // Its rights are asked: of what is read below, before it is.
     let was_internal = std::mem::replace(&mut state.partition_internal, true);
@@ -466,7 +466,7 @@ where
             Err(e) => ran = Err(e),
         }
     }
-    answer(database, state, stream, own_block, &out, ran?.map(Some)).await
+    answer_held(database, state, stream, own_block, out, ran?).await
 }
 
 /// One row on its way to the triggers.
@@ -480,7 +480,7 @@ struct Row {
 async fn write_rows(
     database: &Arc<Database>,
     state: &mut SessionState,
-    out: &mut Vec<u8>,
+    out: &mut dyn Reply,
     write: &Write<'_>,
     fired: &trigger_whole::StatementTriggers,
     result_formats: &[i16],
@@ -594,12 +594,14 @@ async fn write_rows(
         return Ok(Err(e));
     }
     if write.verb == Verb::Insert {
-        proposed = match Box::pin(tuples_of_insert(database, state, &insert, &fields, &with, None, true)).await? {
+        proposed = match Box::pin(tuples_of_insert(database, state, &insert, &fields, &with, fired.began(), true)).await? {
             Ok(tuples) => tuples,
             Err(e) => return Ok(Err(e)),
         };
     } else {
-        let read = match read_fresh_as_caller(database, state, &search).await? {
+        // (In a part of a `WITH`, as they were when that began.)
+        let read = Box::pin(read_fresh_as_caller(database, state, &search));
+        let read = match crate::core::rql::statement_snapshot::under(fired.began(), read).await? {
             Ok(read) => read,
             Err(e) => return Ok(Err(failure(e))),
         };
@@ -693,15 +695,12 @@ async fn write_rows(
             Ok(rows) => rows,
             Err(e) => return Ok(Err(failure(e))),
         };
-        if !described && !omit_description && let Some(description) = &rows.description {
-            out.extend_from_slice(description);
-        }
+        let description = rows.description.as_ref().filter(|_| !described && !omit_description);
         described = true;
-        for message in &rows.data {
-            if let Err(e) = crate::core::cancel::charge(message.len() as u64) {
-                return Ok(Err(failure(e.as_str().to_string())));
+        for message in description.into_iter().chain(&rows.data) {
+            if let Err(e) = out.put(message) {
+                return Ok(Err(failure(e)));
             }
-            out.extend_from_slice(message);
         }
     }
     fired.done(view, event, &fields, &all, &assigned);
@@ -717,8 +716,9 @@ async fn write_rows(
             let text = format!("{with}SELECT {projected}{} WHERE FALSE", beside_row(&beside, &[]));
             if let Ok(rows) = Box::pin(query_resolved_as_caller(database, state, &text, result_formats)).await?
                 && let Some(description) = rows.description
+                && let Err(e) = out.put(&description)
             {
-                out.extend_from_slice(&description);
+                return Ok(Err(failure(e)));
             }
         }
     }

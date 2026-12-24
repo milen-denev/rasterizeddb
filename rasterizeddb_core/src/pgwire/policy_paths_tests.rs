@@ -654,6 +654,71 @@ async fn a_row_moves_between_partitions_by_its_update_policies() {
     assert_eq!(column(&db, &mut s, "SELECT id FROM ev_25").await, ["2"]);
 }
 
+/// A row that a `BEFORE INSERT` trigger of its new partition changed is asked
+/// the `UPDATE`'s policy and the view's check option as it is then: nothing
+/// is moved when it does not meet them. PostgreSQL 18's answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_row_is_asked_again_after_the_new_partitions_trigger() {
+    let (db, mut s) = guarded().await;
+    for sql in [
+        "CREATE TABLE mp (id INT, k INT, v INT, PRIMARY KEY (id, k)) PARTITION BY RANGE (k)",
+        "CREATE TABLE mp1 PARTITION OF mp FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE mp2 PARTITION OF mp FOR VALUES FROM (10) TO (20)",
+        "INSERT INTO mp VALUES (1, 1, 1), (2, 2, 2)",
+        "CREATE FUNCTION mpf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.k = 15 THEN NEW.v = -5; END IF; RETURN NEW; END $$",
+        "CREATE TRIGGER mpt BEFORE INSERT ON mp2 FOR EACH ROW EXECUTE FUNCTION mpf()",
+        "CREATE VIEW mv AS SELECT * FROM mp WHERE v > 0 WITH CHECK OPTION",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let rows = "SELECT id || ':' || k || ':' || v FROM mp ORDER BY id";
+    let e = refused(&db, &mut s, "UPDATE mv SET k = 15 WHERE id = 1").await;
+    assert!(e.contains("44000") && e.contains("violates check option for view \"mv\""), "{e}");
+    assert_eq!(column(&db, &mut s, rows).await, ["1:1:1", "2:2:2"]);
+    for sql in [
+        "GRANT ALL ON mp TO ra",
+        "ALTER TABLE mp ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON mp USING (true) WITH CHECK (v > 0)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("ra"));
+    let e = refused(&db, &mut s, "UPDATE mp SET k = 15 WHERE id = 1").await;
+    assert!(e.contains("42501") && e.contains("violates row-level security policy"), "{e}");
+    assert_eq!(column(&db, &mut s, rows).await, ["1:1:1", "2:2:2"]);
+    ok(&db, &mut s, "UPDATE mp SET k = 16 WHERE id = 1").await;
+    act_as(&mut s, None);
+    // No policy holds a superuser.
+    ok(&db, &mut s, "UPDATE mp SET k = 15 WHERE id = 2").await;
+    assert_eq!(column(&db, &mut s, rows).await, ["1:16:1", "2:15:-5"]);
+}
+
+/// Rows that such a trigger itself puts into the parent are its own, held to
+/// the policies of the role it runs as and not to the `UPDATE`'s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_new_partitions_trigger_inserts_is_not_a_moved_row() {
+    let (db, mut s) = guarded().await;
+    for sql in [
+        "CREATE TABLE mq (id INT, k INT, v INT, PRIMARY KEY (id, k)) PARTITION BY RANGE (k)",
+        "CREATE TABLE mq1 PARTITION OF mq FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE mq2 PARTITION OF mq FOR VALUES FROM (10) TO (20)",
+        "INSERT INTO mq VALUES (1, 1, 1)",
+        "CREATE FUNCTION mqf() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN \
+         IF NEW.k = 15 THEN INSERT INTO mq VALUES (2, 16, -1); END IF; RETURN NEW; END $$",
+        "CREATE TRIGGER mqt BEFORE INSERT ON mq2 FOR EACH ROW EXECUTE FUNCTION mqf()",
+        "GRANT ALL ON mq TO ra",
+        "ALTER TABLE mq ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON mq USING (true) WITH CHECK (v > 0)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("ra"));
+    ok(&db, &mut s, "UPDATE mq SET k = 15 WHERE id = 1").await;
+    act_as(&mut s, None);
+    let rows = "SELECT id || ':' || k || ':' || v FROM mq ORDER BY id";
+    assert_eq!(column(&db, &mut s, rows).await, ["1:15:1", "2:16:-1"]);
+}
+
 /// What the analytics job does as a superuser is not a way past a policy.
 /// These statements are this engine's own.
 #[cfg(feature = "columnar")]

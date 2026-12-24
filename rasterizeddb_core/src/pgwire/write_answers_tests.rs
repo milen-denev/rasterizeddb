@@ -627,6 +627,19 @@ async fn a_row_assignment_runs_its_query_once() {
     ok(&db, &mut s, "UPDATE k SET (x, y) = (SELECT s.n, s.n FROM (SELECT nx() AS n) s WHERE k.g > 0)").await;
     assert_eq!(cells(&db, &mut s, "SELECT count(DISTINCT x), count(*) FROM k WHERE x = y").await, ["3,3"]);
     ok(&db, &mut s, "UPDATE k SET (x, y) = (SELECT p, q FROM src WHERE src.id > k.g ORDER BY random() LIMIT 1)").await;
+    // The same on a table with a trigger, by its name and by an alias.
+    ok(&db, &mut s, "UPDATE tr SET g = 1").await;
+    for sql in [
+        "UPDATE tr SET (x, y) = (SELECT nextval('sq'), src.p FROM src WHERE src.id = tr.g)",
+        "UPDATE tr AS r SET (x, y) = (SELECT nextval('sq'), src.p FROM src WHERE src.id = r.g) WHERE r.id > 0",
+    ] {
+        ok(&db, &mut s, sql).await;
+        assert_eq!(cells(&db, &mut s, "SELECT count(DISTINCT x), min(y), max(y) FROM tr").await, ["3,10,10"], "{sql}");
+    }
+    // Rows no key tells apart would share an answer.
+    ok(&db, &mut s, "CREATE TRIGGER t BEFORE UPDATE ON n FOR EACH ROW EXECUTE FUNCTION pass()").await;
+    let shared = "UPDATE n SET (x, y) = (SELECT nextval('sq'), src.p FROM src WHERE src.id = n.g)";
+    assert_eq!(refused(&db, &mut s, shared).await.0, "0A000", "{shared}");
     assert_eq!(cells(&db, &mut s, "SELECT count(*) FROM k WHERE y = x * 10").await, ["3"]);
     for sql in [
         "INSERT INTO k VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET (x, y) = (SELECT s.n, s.n FROM (SELECT nx() AS n) s) RETURNING x = y",
@@ -1041,10 +1054,19 @@ async fn a_merged_column_is_returned_once() {
     ] {
         assert_eq!(cells(&db, &mut s, sql).await, [answer], "{sql}");
     }
-    // Refused here: a merged column of two types, and what a longer join merges.
-    for from in ["a JOIN d USING (x)", "a FULL JOIN b USING (x)", "a JOIN b USING (x) JOIN d USING (x)"] {
+    // Refused here: a merged column of two types.
+    for from in ["a JOIN d USING (x)", "a FULL JOIN d USING (x)", "a JOIN b USING (x) JOIN d USING (x)"] {
         let sql = format!("UPDATE t SET v = 0 FROM {from} WHERE t.id = a.x RETURNING *");
         assert_eq!(refused(&db, &mut s, &sql).await.0, "0A000", "{sql}");
     }
     assert_eq!(cells(&db, &mut s, "SELECT * FROM t ORDER BY id").await, ["1,31", "3,13"]);
+    for (from, returning, answer) in [
+        ("a FULL JOIN b USING (x) WHERE t.id = a.x AND t.id = 3", "*", "3,14,3,a3,NULL,NULL,NULL"),
+        ("b RIGHT JOIN a USING (x) WHERE t.id = a.x AND t.id = 3", "*, a.n AS again", "3,15,3,NULL,NULL,a3,NULL,a3"),
+        ("a JOIN b USING (x) JOIN a e USING (x) WHERE t.id = a.x", "*", "1,32,1,a1,7,7,b1,a1,7"),
+        ("a NATURAL FULL JOIN b WHERE t.id = a.x AND t.id = 1", "v, *", "33,1,33,1,7,a1,b1"),
+    ] {
+        let sql = format!("UPDATE t SET v = v + 1 FROM {from} RETURNING {returning}");
+        assert_eq!(cells(&db, &mut s, &sql).await, [answer], "{sql}");
+    }
 }

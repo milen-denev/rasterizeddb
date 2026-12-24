@@ -20,6 +20,9 @@ pub(super) enum OnCommit {
     PreserveRows,
     DeleteRows,
     Drop,
+    /// None of the session's: the rows a trigger's `REFERENCING` names, while
+    /// its function's body runs (`trigger_exec::transition_tables`).
+    Transition,
 }
 
 /// One of the session's temporary tables.
@@ -157,7 +160,7 @@ where
         // PostgreSQL lets a read-only transaction create a temporary table.
     }
     prune(database, state);
-    if state.temp_tables.iter().any(|t| t.name == create.name) {
+    if state.temp_tables.iter().any(|t| t.name == create.name && t.on_commit != OnCommit::Transition) {
         if create.if_not_exists {
             crate::core::notice::push("NOTICE", "42P07", format!("relation \"{}\" already exists, skipping", create.name));
             send_command_complete(stream, "CREATE TABLE").await?;
@@ -260,6 +263,14 @@ pub(super) fn rewrite(temps: &[TempTable], sql: &str) -> Option<String> {
     if temps.is_empty() || !temps.iter().any(|t| crate::core::sql_scan::contains_ignore_ascii_case(sql, t.name.as_bytes())) {
         return None;
     }
+    // The rows of a trigger are no relation of the catalogue, which DDL names.
+    let of_the_catalogue: Vec<TempTable>;
+    let temps: &[TempTable] = if temps.iter().any(|t| t.on_commit == OnCommit::Transition) && names_the_catalogue(sql) {
+        of_the_catalogue = temps.iter().filter(|t| t.on_commit != OnCommit::Transition).cloned().collect();
+        &of_the_catalogue
+    } else {
+        temps
+    };
     let real_of = |name: &str| temps.iter().find(|t| t.name == name).map(|t| t.real.as_str());
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     // Names by position, none with an alias: read as a query's these had
@@ -364,6 +375,32 @@ pub(super) fn rewrite(temps: &[TempTable], sql: &str) -> Option<String> {
         }
     }
     written_with(sql, edits)
+}
+
+/// Whether `sql` is DDL or one of the statements that name tables as it does.
+fn names_the_catalogue(sql: &str) -> bool {
+    let sql = crate::core::sql_scan::after_leading_comments(sql).trim_start();
+    let mut words = sql.split_whitespace();
+    let is = |word: Option<&str>, any: &[&str]| word.is_some_and(|w| any.iter().any(|k| w.eq_ignore_ascii_case(k)));
+    let first = words.next();
+    is(first, &["ALTER", "DROP", "TRUNCATE", "LOCK", "ANALYZE", "ANALYSE", "VACUUM", "COMMENT"])
+        || (is(first, &["CREATE"]) && is(words.next(), &["INDEX", "UNIQUE", "TRIGGER"]))
+}
+
+/// The refusal of `sql` when it writes the rows a trigger's `REFERENCING`
+/// names, which are only read.
+pub(super) fn written_transition(temps: &[TempTable], sql: &str) -> Option<String> {
+    if !temps.iter().any(|t| t.on_commit == OnCommit::Transition) {
+        return None;
+    }
+    // The first of the name is the one meant.
+    let is_one = |name: &str| temps.iter().find(|t| t.name == name).is_some_and(|t| t.on_commit == OnCommit::Transition);
+    let written = crate::core::rql::lock_set::relation_references(sql)
+        .into_iter()
+        .find(|r| r.is_written() && !sql[r.span.clone()].contains('.') && is_one(&r.name))
+        .map(|r| r.name)
+        .or_else(|| merge_targets(sql).into_iter().map(|(_, name, _)| name).find(|name| is_one(name)))?;
+    Some(format!("relation \"{written}\" cannot be the target of a modifying statement"))
 }
 
 /// `sql` with `edits` made in it; `None` when there is none.
@@ -478,6 +515,22 @@ pub(super) async fn end_of_transaction(database: &Arc<Database>, state: &mut Ses
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_rows_of_a_trigger_are_read_and_not_written() {
+        let temps = vec![TempTable { name: "n".into(), real: "__cte_n".into(), on_commit: OnCommit::Transition }];
+        assert_eq!(rewrite(&temps, "INSERT INTO log SELECT id FROM n").as_deref(), Some("INSERT INTO log SELECT id FROM \"__cte_n\" AS n"));
+        for ddl in ["DROP TABLE n", "TRUNCATE n", "ALTER TABLE n ADD COLUMN a int", "CREATE INDEX i ON n (id)"] {
+            assert_eq!(rewrite(&temps, ddl), None, "{ddl}");
+        }
+        for write in ["DELETE FROM n", "UPDATE n SET id = 1", "INSERT INTO n VALUES (1)", "MERGE INTO n USING s ON true WHEN MATCHED THEN DELETE"] {
+            let refused = written_transition(&temps, write);
+            assert_eq!(refused.as_deref(), Some("relation \"n\" cannot be the target of a modifying statement"), "{write}");
+        }
+        for other in ["INSERT INTO log SELECT id FROM n", "DELETE FROM public.n", "DELETE FROM t USING n WHERE t.id = n.id", "SELECT 1"] {
+            assert_eq!(written_transition(&temps, other), None, "{other}");
+        }
+    }
 
     #[test]
     fn a_temp_create_is_read() {

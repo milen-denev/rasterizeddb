@@ -163,6 +163,8 @@ pub(super) struct Natural {
 /// The columns a `*` over the `FROM` list `toks[range]` of `items` gives when
 /// joins merge some of them, in PostgreSQL's order and as they are written in
 /// a select list, and its `NATURAL` joins. `columns` are each item's own.
+/// `joined`: the list stands over the joins themselves, where a merged column
+/// has a bare name.
 /// `None` where a name cannot be told.
 pub(super) fn merged_columns(
     toks: &[Tok<'_>],
@@ -170,6 +172,7 @@ pub(super) fn merged_columns(
     range: Range<usize>,
     items: &[Item],
     columns: &[Vec<String>],
+    joined: bool,
 ) -> Option<(Vec<String>, Vec<Natural>)> {
     struct Column {
         name: String,
@@ -245,7 +248,7 @@ pub(super) fn merged_columns(
         .iter()
         .map(|c| {
             // (By its bare name it has the type both sides are read as.)
-            if c.merged && done.iter().filter(|other| other.name == c.name).count() == 1 {
+            if joined && c.merged && done.iter().filter(|other| other.name == c.name).count() == 1 {
                 quote_ident(&c.name)
             } else if c.merged {
                 format!("{} AS {}", c.written, quote_ident(&c.name))
@@ -1201,7 +1204,7 @@ async fn merged_star(database: &Arc<Database>, text: &str, parts: &Parts, anew: 
     let (toks, spans) = lock_set::tokens_spanned(from);
     let items: Option<Vec<Item>> = items(&toks, &spans, 0..toks.len());
     items
-        .and_then(|items| merged_columns(&toks, &spans, 0..toks.len(), &items, &columns))
+        .and_then(|items| merged_columns(&toks, &spans, 0..toks.len(), &items, &columns, true))
         .map(|(all, _)| all.join(", "))
         .ok_or_else(|| not_here("a join by USING or NATURAL read as *"))
 }

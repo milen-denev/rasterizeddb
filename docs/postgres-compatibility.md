@@ -501,8 +501,8 @@ Rewritten to the statements they stand for before anything else reads them:
 `SELECT … INTO [TEMP] t`; `CREATE UNLOGGED TABLE` (a table here is always
 logged, which an unlogged one is allowed to be); `ROW(a, b)` beside another row;
 `a [NOT] SIMILAR TO p`; `UPDATE … SET (a, b) = (x, y)` and `= (SELECT p, q
-…)` (one scalar subquery per column, so a volatile function in it runs once
-per column; a list mixing an aggregate with a plain value, `(SELECT
+…)` (the query runs once for a row; one that reads the row and calls
+`random()`, `nextval()` or the like needs a table with a key; a list mixing an aggregate with a plain value, `(SELECT
 max(n), 'z' FROM t)`, is read through a derived table so it stays one
 row), in `ON CONFLICT … DO UPDATE` too; `x = ANY('{1,2}'::int[])` (the cast dropped: the elements are
 read as the left side's type either way); a derived table's column list,
@@ -776,6 +776,8 @@ and `WHERE n > 5` names none (42P10). Of several partial indexes over the same
 columns, only those are the arbiter's; a clash on another is raised (23505). A
 `DO UPDATE` whose `WHERE` names more than one of them is refused with 0A000.
 
+An `ON CONFLICT DO UPDATE` that would give a row another partition's key is
+refused with `0A000`, `invalid ON UPDATE specification`, as in PostgreSQL.
 Two rows of one `INSERT … ON CONFLICT DO UPDATE` with the same arbiter key
 refuse the statement with 21000, as in PostgreSQL, the keys compared as each
 column stores them: `5.0` and `5.00`, `'A0EE…'` and `'a0ee…'`, `'2020-01-01'`
@@ -839,12 +841,15 @@ or function that returns rows.
   `pg_relation_is_updatable` and `pg_column_is_updatable` tell what can be
   written.
 
-Refused (0A000) where PostgreSQL does it: in a `WITH`, or beside another write
-of the same statement, a write that a view's triggers do, and one through a view
-with a check option or to a table with row-level security when the statement
-writes a partitioned table; and a
-`MERGE` into a view when the table has both triggers and policies for the
-view's owner, and one of them leaves a row unwritten. (`WHERE CURRENT OF` on a
+A write that a view's triggers do may be a part of a `WITH`, beside parts that
+read or write other tables and views.
+
+Refused (0A000) where PostgreSQL does it: such a `WITH` when a part writes a
+partitioned table, two parts change rows of one table, a part has a `WITH` that
+writes of its own, or one locks rows (`FOR UPDATE`); and a write through a view
+with a check option or to a table with row-level security, in a `WITH` or beside
+another write of the same statement, when the statement writes a partitioned
+table. (`WHERE CURRENT OF` on a
 view is refused by PostgreSQL as well.) A violated check option is told without the row's values. In an
 `INSTEAD OF` trigger `NEW` is fitted to the length and the precision that the
 view's column has from the table; one that only a cast in the view's query gives
@@ -1221,7 +1226,8 @@ The embedded library's own statement interface runs a `WITH` the same way.
 A foreign key's action (`CASCADE`, `SET NULL`, `SET DEFAULT`) fires the
 triggers of the table it writes. A table's statement-level triggers fire once
 for a client's statement, whatever number of rows, keys and `WITH` parts reach
-it: `BEFORE` when the first does, `AFTER` at the end. As in PostgreSQL a
+it: `BEFORE` when the first does, `AFTER` at the end. A `MERGE` fires those of
+each event its clauses may do, whether or not a row takes one. As in PostgreSQL a
 statement's actions and its `AFTER` triggers wait in one queue until its rows
 are written, and what an action writes joins the end of it: a chain of actions
 may be of any length, and a cycle ends where its rows do. A child's row that a
@@ -1231,8 +1237,14 @@ is, without a parent.
 A table without a primary key takes row triggers and policies too. Its rows are
 found by all their values, each with a read of the table, and cannot be locked:
 when another session writes one meanwhile the statement fails with `40001`, to be
-run again. The same goes for an `UPDATE`, `DELETE` or `MERGE` of a column-only table
-with row triggers or policies; its `INSERT … ON CONFLICT … DO UPDATE` waits.
+run again. The rows of a column-only table are locked by their values, so an
+`UPDATE`, `DELETE`, `MERGE` or `INSERT … ON CONFLICT … DO UPDATE` of one with row
+triggers or policies waits for the other session and goes on from what it left, as
+in PostgreSQL. Under `REPEATABLE READ` it gets `40001`, as there. It also gets
+`40001` where its rows were changed and reading them again might choose others: a
+function of the database's own in the statement, or a `LIMIT` or `random()` in a
+search that reads other tables too or in what a `MERGE` reads. So does a part of a `WITH` that writes a
+table another part writes.
 
 `INSERT … ON CONFLICT … DO UPDATE` fires the statement-level `UPDATE` triggers
 whether or not a row conflicts, and the row-level ones for each row it
@@ -1786,9 +1798,21 @@ columnar table, the rows of every query wait in a file.
 them, as in PostgreSQL: its rows wait until the client has sent the last, the
 statement triggers fire once, and the `AFTER … FOR EACH ROW` triggers fire when
 all rows are stored. The rows that wait for their `AFTER` triggers do so in a
-file too. Two kinds of target are still written 500 rows at a time, each a
-statement to the triggers: a partitioned table, and a view with an `INSTEAD OF`
-trigger. Transition tables (`REFERENCING`) are refused (`0A000`).
+file too. The same goes for a view with an `INSTEAD OF` trigger and for the
+triggers of a partitioned table's partitions, whose rows are written 500 at a
+time as they come.
+
+`CREATE TRIGGER` waits for the transactions that have written the table, and
+writes that come meanwhile wait for it, as in PostgreSQL. Reads do not.
+
+An `AFTER` trigger may name the rows of its statement: `REFERENCING OLD TABLE AS o NEW TABLE AS n`, for one
+event, without a column list, on a table. The body and what it runs by
+`EXECUTE` read them as tables, with the columns and types of the trigger's; a
+function the body calls does not, as in PostgreSQL. They are kept from the
+write to the triggers (past 1 MiB in a file), are made into a relation when
+the first of these triggers fires, and count as the statement's memory then. A
+partition may have such a trigger `FOR EACH STATEMENT`, not `FOR EACH ROW`, and
+a table with one of these cannot be attached as a partition.
 
 ## Authentication and encrypted transport
 
@@ -2250,10 +2274,11 @@ source) all run now and are no longer gaps. What is still missing:
   the `SEARCH`/`CYCLE` clauses of a recursive CTE, and a `WINDOW` clause inside a subquery
   (the outermost one works).
 - **`MERGE`** may stand after a `WITH` or be an item of one, and its target
-  needs no key. Rows without a key are named by all their values and cannot be
-  locked: when another session writes one while the `MERGE` runs, the `MERGE`
+  needs no key. Rows without a key are named by all their values and, but in a
+  column-only table, cannot be locked: when another session writes one while the `MERGE` runs, the `MERGE`
   fails with `40001`, to be run again, where PostgreSQL would wait and go on.
   A view that can be written is a target too.
+  Its `RETURNING` takes a row whole: the target's, the source's, `old` or `new`.
 - **Functions**: `pg_get_viewdef` answers the view's query as it was
   written (what `pg_views.definition` shows), where PostgreSQL prints its own
   layout of it, one select item to a line; the pretty flag and the wrap

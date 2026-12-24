@@ -18,7 +18,8 @@
 //!    primary key for an `UPDATE` or `DELETE`, so the target's triggers fire
 //!    as for any write. What its values read by a query is worked out before
 //!    the first of them (`Run::compute`). `RETURNING` reports each written row,
-//!    `merge_action()` as its action.
+//!    `merge_action()` as its action. The target's statement triggers fire once
+//!    around all of them (`trigger_exec::OverWrites`).
 //!
 //! Row-level security holds each of these statements as it holds a client's
 //! own. A target row the role may read and not write fails the `MERGE`, as in
@@ -26,8 +27,10 @@
 //! and the row to the `UPDATE` or `DELETE` ones before its action.
 //!
 //! A target without a key has its rows named by all their values
-//! (`Run::write_unkeyed`), as a triggered write of such a table does. They
-//! cannot be locked when they are read, so each write counts its rows: with
+//! (`Run::write_unkeyed`), as a triggered write of such a table does. A
+//! column-only table's are locked by those values once the clauses are
+//! chosen, and all is read again if one was changed by then. Another's
+//! cannot be locked, so each write counts its rows: with
 //! another session's write in between the count is another, and the
 //! statement is 40001, to be run again. Those writes are plain statements
 //! too, and what a replica cannot address is refused for them as for any
@@ -414,7 +417,13 @@ async fn target_rights(database: &Arc<Database>, state: &SessionState, merge: &M
             Action::Nothing => {}
         }
     }
-    of_both.extend(merge.returning.clone());
+    if let Some(list) = &merge.returning {
+        of_both.push(list.clone());
+        // `old` or `new` named whole is every column of the target.
+        if whole_rows(&outputs(list, merge, &[], fields, true), merge, &[], fields).iter().any(|row| *row != Whole::Source) {
+            of_both.push(format!("{}.*", quote_ident(&merge.target_alias)));
+        }
+    }
     let target = quote_ident(&merge.target);
     let mut queries =
         vec![format!("SELECT {} FROM {target} AS {}, {}", of_both.join(", "), quote_ident(&merge.target_alias), merge.source)];
@@ -816,7 +825,7 @@ where
     }
     let mut out = Vec::<u8>::new();
     let result = match Box::pin(with_of(database, state, &merge, &defs)).await? {
-        Ok(with) => Box::pin(merge_rows(database, state, &mut out, &merge, &with, &schema, into, result_formats, omit_description)).await?,
+        Ok(with) => Box::pin(merge_with_triggers(database, state, &mut out, &merge, &with, &schema, into, result_formats, omit_description)).await?,
         Err(e) => Err(e),
     };
     let result = result.map(|count| (out, Some(format!("MERGE {count}"))));
@@ -957,6 +966,93 @@ fn projected(outputs: &[Output], scope: &Scope<'_>) -> Result<String, Failure> {
     Ok(items.join(", "))
 }
 
+/// A row that a `RETURNING` list names whole: `t`, `s`, `old`, `new`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Whole {
+    Target,
+    Source,
+    Old,
+    New,
+}
+
+/// The rows `outputs` name whole; a column of that name is meant first, as in
+/// PostgreSQL.
+fn whole_rows(outputs: &[Output], merge: &Merge, source_names: &[String], fields: &[SchemaField]) -> Vec<Whole> {
+    use crate::core::rql::lock_set::{Tok, column_key, is_kw, tokens_spanned};
+    let mut out = Vec::new();
+    for output in outputs {
+        let toks = tokens_spanned(&output.expression).0;
+        for (i, t) in toks.iter().enumerate() {
+            let Tok::Word { text, quoted } = t else { continue };
+            if i > 0 && (toks[i - 1] == Tok::Punct('.') || is_kw(&toks[i - 1], "AS")) || matches!(toks.get(i + 1), Some(Tok::Punct('.' | '('))) {
+                continue;
+            }
+            let name = column_key(text, *quoted);
+            if field(fields, &name).is_some() || source_names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                continue;
+            }
+            let row = match name.as_str() {
+                name if name == merge.target_alias => Whole::Target,
+                name if name == merge.source_alias => Whole::Source,
+                "old" => Whole::Old,
+                "new" => Whole::New,
+                _ => continue,
+            };
+            if !out.contains(&row) {
+                out.push(row);
+            }
+        }
+    }
+    out
+}
+
+impl Scope<'_> {
+    /// `row` as an item of a `FROM`, and whether there is one.
+    fn whole(&self, row: Whole) -> (String, bool) {
+        let null = || "NULL".to_string();
+        let of_version = |name: &str| {
+            let one = |f: &SchemaField| (f.name.clone(), self.version_value(name, &f.name, true).and_then(Result::ok).unwrap_or_else(null));
+            self.fields.iter().map(one).collect::<Vec<_>>()
+        };
+        let (name, there, columns): (&str, bool, Vec<(String, String)>) = match row {
+            Whole::Target => {
+                let one = |f: &SchemaField| (f.name.clone(), self.target_value(&f.name, true).flatten().unwrap_or_else(null));
+                (self.merge.target_alias.as_str(), self.target.is_some(), self.fields.iter().map(one).collect())
+            }
+            Whole::Source => {
+                let one = |n: &String| (n.clone(), self.source_value(n, true).unwrap_or_else(null));
+                (self.merge.source_alias.as_str(), self.source.is_some(), self.source_names.iter().map(one).collect())
+            }
+            Whole::Old => ("old", self.versions.is_some_and(|(old, _)| old.is_some()), of_version("old")),
+            Whole::New => ("new", self.versions.is_some_and(|(_, new)| new.is_some()), of_version("new")),
+        };
+        let columns: Vec<String> = columns.into_iter().map(|(name, value)| format!("{value} AS {}", quote_ident(&name))).collect();
+        (format!("(SELECT {}) AS {}", columns.join(", "), bare_name(name)), there)
+    }
+
+    /// The `FROM` that `rows` are read whole from; nothing for none. One that
+    /// is not there is NULL, not a row of NULLs.
+    fn from(&self, rows: &[Whole]) -> String {
+        if rows.is_empty() {
+            return String::new();
+        }
+        let (there, not): (Vec<_>, Vec<_>) = rows.iter().map(|row| self.whole(*row)).partition(|(_, there)| *there);
+        let mut text = " FROM (SELECT 1 AS __one) AS __base".to_string();
+        there.iter().for_each(|(row, _)| text.push_str(&format!(" CROSS JOIN {row}")));
+        not.iter().for_each(|(row, _)| text.push_str(&format!(" LEFT JOIN {row} ON __base.__one = 0")));
+        text
+    }
+}
+
+/// `name` as it is written: bare where it can be, as a quoted alias keeps its
+/// quotes in this engine's qualifier matching, so `"t"` was not the `t` of
+/// `t.id`.
+fn bare_name(name: &str) -> String {
+    let bare = name.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if bare { name.to_string() } else { quote_ident(name) }
+}
+
 fn label_text(label: &str) -> String {
     format!("\"{}\"", label.replace('"', "\"\""))
 }
@@ -986,6 +1082,8 @@ struct Run<'a> {
     fields: &'a [SchemaField],
     source: &'a Rows,
     outputs: Vec<Output>,
+    /// The rows those name whole.
+    whole: Vec<Whole>,
     /// The target's name as it is written.
     target: String,
     /// It again, where its steps are not to be asked for the rights to it.
@@ -1248,25 +1346,19 @@ impl Run<'_> {
         if matches!(chosen.clause.action, Action::Update(_)) {
             self.rows_unseen(state);
         }
+        let left_before = super::trigger_exec::rows_left_out();
         let stored = match query_step(self.database, state, &text, self.asked).await? {
             Ok(rows) => rows.rows,
             Err(e) => return Ok(Err(failure(e))),
         };
         // Not locked when they were read: written by another session since,
-        // or joined by a row of the same values.
-        // (A trigger is given the row whatever became of it since.)
-        if !keyed && self.into != MergeInto::Triggers && let (false, Some(row)) = (matches!(chosen.clause.action, Action::Insert { .. }), &chosen.target) && stored.len() != chosen.copies {
-            let left = match Box::pin(self.left_by_a_trigger(state, &self.named(row))).await? {
-                Ok(left) => left,
-                Err(e) => return Ok(Err(e)),
-            };
-            if stored.len() + left != chosen.copies {
-                return Ok(Err(changed_since()));
-            }
-            if self.into == MergeInto::View
-                && let Err((code, message)) = Box::pin(view_writes::left_there(self.database, state, &self.merge.target)).await
-            {
-                return Ok(Err((code.into(), message)));
+        // or joined by a row of the same values. A trigger's function that
+        // gives NULL leaves a row as it is, and it is not counted, as in
+        // PostgreSQL.
+        // (A view's trigger is given the row whatever became of it since.)
+        if !keyed && self.into != MergeInto::Triggers && let (false, Some(_)) = (matches!(chosen.clause.action, Action::Insert { .. }), &chosen.target) && stored.len() != chosen.copies {
+            if stored.len() + super::trigger_exec::rows_left_out().saturating_sub(left_before) != chosen.copies {
+                return Ok(Err(self.unwritten(state).await));
             }
         }
         for row in stored {
@@ -1285,19 +1377,14 @@ impl Run<'_> {
         Ok(Ok(()))
     }
 
-    /// How many rows still meet `named` after they were to be written: a
-    /// trigger's function that gives NULL leaves a row as it is, and it is
-    /// not counted, as in PostgreSQL. None where the table has no trigger.
-    async fn left_by_a_trigger(&self, state: &mut SessionState, named: &str) -> io::Result<Result<usize, Failure>> {
-        // (What is under a view may have some.)
-        if self.into == MergeInto::Table && !crate::core::rql::triggers::may_have_triggers(self.database, &self.merge.target).await {
-            return Ok(Ok(0));
+    /// The error for rows that were neither written nor left as they were by a
+    /// trigger's function that gives NULL.
+    async fn unwritten(&self, state: &SessionState) -> Failure {
+        if self.into != MergeInto::View {
+            return changed_since();
         }
-        let text = format!("SELECT count(*) FROM {} WHERE {named}", self.target);
-        Ok(match query_step(self.database, state, &text, self.asked).await? {
-            Ok(rows) => Ok(rows.rows.first().and_then(|r| r.first()).cloned().flatten().and_then(|n| n.parse().ok()).unwrap_or(0)),
-            Err(e) => Err(failure(e)),
-        })
+        let (code, message) = Box::pin(view_writes::unwritten(self.database, state, &self.merge.target)).await;
+        (code.into(), message)
     }
 
     /// Counts the row `row` as written, and answers the `RETURNING` for it.
@@ -1321,7 +1408,7 @@ impl Run<'_> {
             Ok(list) => list,
             Err(e) => return Ok(Err(e)),
         };
-        let list = self.with.before(format!("SELECT {list}"));
+        let list = self.with.before(format!("SELECT {list}{}", scope.from(&self.whole)));
         let read = Box::pin(query_in(self.database, state, &list, self.result_formats));
         let rows = match crate::core::rql::statement_snapshot::under(self.began.clone(), read).await? {
             Ok(rows) => rows,
@@ -1415,32 +1502,16 @@ impl Run<'_> {
         let any = any.join(" OR ");
         let text = format!("UPDATE {} SET {} WHERE {any} RETURNING *", self.target, items.join(", "));
         self.rows_unseen(state);
+        let left_before = super::trigger_exec::rows_left_out();
         let stored = match query_step(self.database, state, &text, self.asked).await? {
             Ok(rows) => rows.rows,
             Err(e) => return Ok(Err(failure(e))),
         };
         let asked = rest.iter().map(|c| c.copies).sum::<usize>();
         if stored.len() != asked {
-            let still = match Box::pin(self.left_by_a_trigger(state, &any)).await? {
-                Ok(still) => still,
-                Err(e) => return Ok(Err(e)),
-            };
-            // Among them the rows that were given another's values.
-            let was: std::collections::HashSet<_> = rest.iter().filter_map(|c| c.target.as_ref()).map(|row| self.held(row)).collect();
-            let given = stored
-                .iter()
-                .filter(|row| {
-                    let values: Values = self.fields.iter().map(|f| f.name.clone()).zip(row.iter().cloned()).collect();
-                    was.contains(&self.held(&values))
-                })
-                .count();
-            if stored.len() + still.saturating_sub(given) != asked {
-                return Ok(Err(changed_since()));
-            }
-            if self.into == MergeInto::View
-                && let Err((code, message)) = Box::pin(view_writes::left_there(self.database, state, &self.merge.target)).await
-            {
-                return Ok(Err((code.into(), message)));
+            let left = super::trigger_exec::rows_left_out().saturating_sub(left_before);
+            if stored.len() + left != asked {
+                return Ok(Err(self.unwritten(state).await));
             }
         }
         // Which row became which, by the values each was given.
@@ -1532,7 +1603,12 @@ async fn source_columns(
         }
     }
     if let Some(list) = &merge.returning {
-        match projected(&outputs(list, merge, &names, fields, false), &scope) {
+        let listed = outputs(list, merge, &names, fields, false);
+        // Its whole row is all its columns.
+        if whole_rows(&listed, merge, &names, fields).contains(&Whole::Source) {
+            return all();
+        }
+        match projected(&listed, &scope) {
             Ok(text) => written.push_str(&text),
             Err(e) => return Ok(Err(e)),
         }
@@ -1541,6 +1617,65 @@ async fn source_columns(
         names.iter().enumerate().filter(|(at, _)| written.contains(&format!("\u{1}{at}\u{1}"))).map(|(_, name)| quote_ident(name)).collect();
     // (None named: any right to a column will do.)
     Ok(Ok(if named.is_empty() { "1".to_string() } else { named.join(", ") }))
+}
+
+/// [`merge_rows`], with the triggers that fire once for all the rows.
+#[allow(clippy::too_many_arguments)]
+async fn merge_with_triggers(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    out: &mut Vec<u8>,
+    merge: &Merge,
+    with: &With,
+    schema: &crate::core::row::schema::TableSchema,
+    into: MergeInto,
+    result_formats: &[i16],
+    omit_description: bool,
+) -> io::Result<Result<u64, Failure>> {
+    let mut set: Vec<String> = Vec::new();
+    for clause in &merge.clauses {
+        let Action::Update(assigned) = &clause.action else { continue };
+        for (column, _) in assigned {
+            // `(a, b) = (…)` sets each of them.
+            for name in column.trim().trim_start_matches('(').trim_end_matches(')').split(',') {
+                let name = name.trim().trim_matches('"').to_string();
+                if !set.contains(&name) {
+                    set.push(name);
+                }
+            }
+        }
+    }
+    let triggers = database.has_table(crate::core::rql::triggers::TRIGGER_TABLE);
+    let mut table = state.temp_tables.iter().find(|t| t.name == merge.target).map_or_else(|| merge.target.clone(), |t| t.real.clone());
+    if triggers && into == MergeInto::View
+        && let Ok(Some(view)) = crate::core::rql::views::lookup(database, &merge.target, state.current_tx()).await
+    {
+        (table, set) = match Box::pin(view_writes::table_under(database, &view, &set, state.current_tx())).await {
+            Ok(under) => under,
+            Err((code, message)) => return Ok(Err((code.to_string(), message))),
+        };
+    }
+    let events = verbs_of(merge).into_iter().map(|verb| {
+        let set = if verb == crate::core::rql::view_targets::Verb::Update { set.clone() } else { Vec::new() };
+        (view_writes::event_of(verb), set)
+    });
+    let events = if triggers { events.collect() } else { Vec::new() };
+    let fired = match Box::pin(super::trigger_exec::OverWrites::begin(database, state, table, events)).await? {
+        Ok(fired) => fired,
+        Err(e) => return Ok(Err(e)),
+    };
+    let mut read_again = 0;
+    let count = loop {
+        let mut changed = false;
+        let rows = Box::pin(merge_rows(database, &mut *state, out, merge, with, schema, into, result_formats, omit_description, &mut changed));
+        match fired.within(rows).await? {
+            Ok(count) => break count,
+            // A row changed before it was locked, and nothing is written yet.
+            Err(_) if changed && read_again < super::trigger_exec::READ_AGAIN => read_again += 1,
+            Err(e) => return Ok(Err(e)),
+        }
+    };
+    Ok(fired.end(database, state).await?.map(|()| count))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1554,18 +1689,13 @@ async fn merge_rows(
     into: MergeInto,
     result_formats: &[i16],
     omit_description: bool,
+    // Set where a row was changed before it was locked, and all may be read
+    // again.
+    changed: &mut bool,
 ) -> io::Result<Result<u64, Failure>> {
     let fields = visible_fields(schema);
     let target = quote_ident(&merge.target);
-    // Bare where it can be: a quoted alias keeps its quotes in this engine's
-    // qualifier matching, so `"t"` was not the `t` of `t.id`.
-    let target_alias = if merge.target_alias.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
-        && merge.target_alias.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-    {
-        merge.target_alias.clone()
-    } else {
-        quote_ident(&merge.target_alias)
-    };
+    let target_alias = bare_name(&merge.target_alias);
     let columns_list = fields.iter().map(|f| quote_ident(&f.name)).collect::<Vec<_>>().join(", ");
     let keyed = crate::core::rql::triggers::key_columns(schema).is_some();
 
@@ -1617,10 +1747,12 @@ async fn merge_rows(
         lock_matched |= writes(WhenKind::Matched, true);
         lock_rest |= writes(WhenKind::NotMatchedBySource, true);
     }
-    // No lock is on a row that no key names: it is written only while it
-    // still holds the values it was read with (`Run::write`).
+    // A row that no key names is not locked here: a column-only table's is
+    // below, by its values, and another's is written only while it still
+    // holds the values it was read with (`Run::write`).
     (lock_matched, lock_rest) = (lock_matched && keyed, lock_rest && keyed);
     let matched_lock = if lock_matched { " FOR UPDATE" } else { "" };
+    let listed = merge.returning.as_ref().map(|list| outputs(list, merge, &source.names, &fields, false)).unwrap_or_default();
     let mut run = Run {
         database,
         merge,
@@ -1629,7 +1761,8 @@ async fn merge_rows(
         into,
         fields: &fields,
         source: &source,
-        outputs: merge.returning.as_ref().map(|list| outputs(list, merge, &source.names, &fields, false)).unwrap_or_default(),
+        whole: whole_rows(&listed, merge, &source.names, &fields),
+        outputs: listed,
         target: target.clone(),
         asked,
         inserted: if merge.returning.is_none() && (into != MergeInto::Table || policy_paths::held_role(state)) { "1" } else { "*" },
@@ -1753,18 +1886,36 @@ async fn merge_rows(
         if matches!(clause.action, Action::Update(_) | Action::Delete) && name.is_some_and(|name| !written.insert(name)) {
             return Ok(Err(("21000".into(), MERGE_ROW_TWICE.into())));
         }
-        let mut next = Chosen { clause, source: at, target: row, copies, set: Vec::new(), after: None };
-        let computed = match &clause.action {
+        chosen.push(Chosen { clause, source: at, target: row, copies, set: Vec::new(), after: None });
+    }
+    if into == MergeInto::Table && super::trigger_exec::locked_by_values(schema) {
+        let rows: Vec<&Values> = chosen.iter().filter_map(|c| c.target.as_ref()).collect();
+        match Box::pin(super::trigger_exec::hold_by_values(database, state, &table, schema, &fields, &rows)).await? {
+            Ok(true) => {}
+            Ok(false) => {
+                let mut read = format!("{} {} {}", with.source, merge.source, merge.on);
+                for condition in merge.clauses.iter().filter_map(|c| c.condition.as_ref()) {
+                    read.push(' ');
+                    read.push_str(condition);
+                }
+                *changed = super::trigger_exec::finds_the_same(database, state, &read).await;
+                return Ok(Err(changed_since()));
+            }
+            Err(e) => return Ok(Err(failure(e))),
+        }
+    }
+    // Computed once the rows are locked: what it calls is called once.
+    for next in &mut chosen {
+        let computed = match &next.clause.action {
             Action::Update(set) => !keyed || set.iter().any(|(_, value)| has_a_query(value)),
             Action::Insert { values: Some(values), .. } => values.iter().any(|value| has_a_query(value)),
             Action::Insert { values: None, .. } | Action::Delete | Action::Nothing => false,
         };
         if computed
-            && let Err(e) = Box::pin(run.compute(state, &mut next)).await?
+            && let Err(e) = Box::pin(run.compute(state, next)).await?
         {
             return Ok(Err(e));
         }
-        chosen.push(next);
     }
 
     // Phase 3: the writes, under a savepoint where the `RETURNING` has a
@@ -1792,7 +1943,8 @@ async fn merge_rows(
             Ok(list) => list,
             Err(e) => return Ok(Err(e)),
         };
-        if let Ok(rows) = query_in(database, state, &with.before(format!("SELECT {list}")), result_formats).await?
+        let read = with.before(format!("SELECT {list}{}", scope.from(&run.whole)));
+        if let Ok(rows) = query_in(database, state, &read, result_formats).await?
             && let Some(description) = &rows.description
         {
             out.extend_from_slice(description);
@@ -1825,8 +1977,12 @@ pub(super) fn describe_text(database: &Database, merge: &Merge, of_views: &OfVie
         returning: true,
         versions: Some((None, None)),
     };
-    let projected = projected(&outputs(list, merge, &[], &fields, true), &scope).ok()?;
-    Some(format!("SELECT {projected} FROM {} LIMIT 0", merge.source))
+    let listed = outputs(list, merge, &[], &fields, true);
+    let projected = projected(&listed, &scope).ok()?;
+    // (The source is there to be read itself.)
+    let rows = whole_rows(&listed, merge, &[], &fields).into_iter().filter(|row| *row != Whole::Source);
+    let rows: String = rows.map(|row| format!(", {}", scope.whole(row).0)).collect();
+    Some(format!("SELECT {projected} FROM {}{rows} LIMIT 0", merge.source))
 }
 
 /// What a statement with a `MERGE` in or after its `WITH` is described as:

@@ -1910,8 +1910,13 @@ impl RowBound {
         if self.rule.takes(values) {
             return Ok(());
         }
-        Err(format!("new row for relation \"{}\" violates partition constraint", self.table))
+        Err(outside_its_partition(&self.table))
     }
+}
+
+/// PostgreSQL's refusal of a row the partition `table` does not take.
+pub(crate) fn outside_its_partition(table: &str) -> String {
+    format!("new row for relation \"{table}\" violates partition constraint")
 }
 
 /// Whether `name` is certainly no partition of a declared parent: asked by
@@ -2101,6 +2106,11 @@ tokio::task_local! {
 /// its rows.
 pub(crate) fn rows_may_move<F: std::future::Future>(sql: &str, work: F) -> impl std::future::Future<Output = F::Output> + use<F> {
     MOVING.scope(updated_table(sql), work)
+}
+
+/// Whether `table` is what [`rows_may_move`] runs the `UPDATE` of.
+pub(crate) fn may_move_from(table: &str) -> bool {
+    MOVING.try_with(|moving| moving.as_ref().is_some_and(|name| name.eq_ignore_ascii_case(table))).unwrap_or(false)
 }
 
 /// The table an `UPDATE` writes, lowercased.

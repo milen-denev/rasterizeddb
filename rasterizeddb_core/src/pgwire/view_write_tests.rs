@@ -1403,9 +1403,19 @@ async fn a_merge_into_a_view_leaves_a_row_as_a_merge_into_its_table_does() {
             "CREATE POLICY d ON r FOR DELETE USING (id <> 3)",
             "CREATE VIEW rv AS SELECT id AS k, a AS x FROM r",
             "ALTER VIEW rv OWNER TO own",
+            "CREATE TABLE q (id INT PRIMARY KEY, a INT)",
+            "INSERT INTO q VALUES (1, 10), (2, 20), (3, 30)",
+            "CREATE TRIGGER s BEFORE UPDATE OR DELETE ON q FOR EACH ROW EXECUTE FUNCTION skip()",
+            "ALTER TABLE q OWNER TO own",
+            "ALTER TABLE q ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE q FORCE ROW LEVEL SECURITY",
+            "CREATE POLICY s ON q FOR SELECT USING (true)",
+            "CREATE POLICY u ON q FOR UPDATE USING (id <> 3)",
+            "CREATE VIEW qv AS SELECT id AS k, a AS x FROM q",
+            "ALTER VIEW qv OWNER TO own",
             "CREATE TABLE s (n INT PRIMARY KEY, y INT)",
             "INSERT INTO s VALUES (1, 1), (2, 2), (3, 3)",
-            "GRANT ALL ON v, vv, rv, s TO wr",
+            "GRANT ALL ON v, vv, rv, qv, s TO wr",
         ],
         &[
             ("wr", "BEGIN", "BEGIN"),
@@ -1444,6 +1454,17 @@ async fn a_merge_into_a_view_leaves_a_row_as_a_merge_into_its_table_does() {
             ("wr", "BEGIN", "BEGIN"),
             ("wr", "MERGE INTO rv USING s ON n = k AND n < 3 WHEN MATCHED THEN DELETE RETURNING k", "1; 2; MERGE 2"),
             ("wr", "ROLLBACK", "ROLLBACK"),
+            // A table with both.
+            ("wr", "BEGIN", "BEGIN"),
+            ("wr", "MERGE INTO qv USING s ON n = k AND n < 3 WHEN MATCHED THEN UPDATE SET x = y RETURNING k, x", "1|1; MERGE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "MERGE INTO qv USING s ON n = k WHEN MATCHED THEN UPDATE SET x = y",
+                "42501 target row violates row-level security policy (USING expression) for table \"q\"",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
         ],
     )
     .await;
@@ -1468,6 +1489,23 @@ async fn the_rows_a_write_returns_go_by_other_names() {
             "GRANT ALL ON t, v, u, old, i TO wr",
         ],
         &[
+            // A row whole, by the name it is given: of a view, of one with
+            // triggers, of a temporary table. A column of that name is first.
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "UPDATE v SET x = 5 WHERE k = 1 RETURNING WITH (OLD AS o, NEW AS n) o, n, o.x AS was, to_jsonb(o), o::text, n IS NULL AS gone",
+                "(1,10)|(1,5)|10|{\"k\": 1, \"x\": 10}|(1,10)|f; UPDATE 1",
+            ),
+            ("wr", "UPDATE v SET x = 6 WHERE k = 1 RETURNING WITH (OLD AS x, NEW AS n) x, n", "6|(1,6); UPDATE 1"),
+            ("wr", "UPDATE i SET x = 7 WHERE k = 1 RETURNING WITH (OLD AS o, NEW AS n) o, n", "(1,6)|(1,7); UPDATE 1"),
+            ("wr", "DELETE FROM v WHERE k = 2 RETURNING WITH (OLD AS o, NEW AS n) o, n", "(2,20)|NULL; DELETE 1"),
+            ("wr", "WITH q AS (UPDATE v SET x = 8 WHERE k = 1 RETURNING WITH (OLD AS o) o AS r) SELECT r FROM q", "(1,7); SELECT 1"),
+            ("wr", "CREATE TEMP TABLE tt (a INT PRIMARY KEY, b TEXT)", "CREATE TABLE"),
+            ("wr", "INSERT INTO tt VALUES (1, 'p') RETURNING WITH (OLD AS o, NEW AS n) o, n", "NULL|(1,p); INSERT 0 1"),
+            ("wr", "UPDATE tt SET b = 'q' RETURNING WITH (OLD AS o, NEW AS n) o, n, n.b AS now", "(1,p)|(1,q)|q; UPDATE 1"),
+            ("wr", "UPDATE tt SET b = 'r' RETURNING WITH (OLD AS b) b", "r; UPDATE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
             ("wr", "BEGIN", "BEGIN"),
             (
                 "wr",
@@ -1514,6 +1552,24 @@ async fn the_rows_a_write_returns_go_by_other_names() {
                 "MERGE INTO t USING u ON k = id WHEN MATCHED THEN UPDATE SET a = w WHEN NOT MATCHED THEN INSERT VALUES (k, w, 'm') RETURNING WITH (OLD AS o, NEW AS n) merge_action(), o.a AS was, n.a AS now",
                 "INSERT|NULL|400; UPDATE|10|100; MERGE 2",
             ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            // A MERGE's rows whole, one that is not there NULL.
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "MERGE INTO t USING u s ON k = id WHEN MATCHED THEN UPDATE SET a = w WHEN NOT MATCHED THEN INSERT VALUES (k, w, 'm') \
+                 WHEN NOT MATCHED BY SOURCE AND id = 3 THEN DELETE RETURNING merge_action(), s, t, old, new, to_jsonb(old), new IS NULL AS gone",
+                "DELETE|NULL|(3,30,z)|(3,30,z)|NULL|{\"a\": 30, \"b\": \"z\", \"id\": 3}|t; INSERT|(4,400)|(4,400,m)|NULL|(4,400,m)|NULL|f; \
+                 UPDATE|(1,100)|(1,100,x)|(1,10,x)|(1,100,x)|{\"a\": 10, \"b\": \"x\", \"id\": 1}|f; MERGE 3",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "MERGE INTO v USING u ON u.k = v.k WHEN MATCHED THEN UPDATE SET x = w RETURNING WITH (OLD AS o, NEW AS n) o, n, v, o.x AS was",
+                "(1,10)|(1,100)|(1,100)|10; MERGE 1",
+            ),
+            ("wr", "WITH q AS (MERGE INTO t USING u ON u.k = id WHEN MATCHED THEN DELETE RETURNING old AS r) SELECT r FROM q", "(1,100,x); SELECT 1"),
             ("wr", "ROLLBACK", "ROLLBACK"),
             ("wr", "BEGIN", "BEGIN"),
             ("wr", "UPDATE v SET x = 5 WHERE k = 1 RETURNING WITH (OLD AS o, NEW AS n) k, o.x AS was, n.x AS now", "1|10|5; UPDATE 1"),
@@ -1815,4 +1871,73 @@ async fn a_write_that_waited_reads_its_view_again() {
     assert_eq!(ended, "COMMIT");
     assert_eq!(wrote, "1|5; UPDATE 1");
     assert_eq!(said(&db, &mut s, "SELECT id, a, b FROM t").await, "1|20|5; SELECT 1");
+}
+
+/// A write that a view's triggers do, as a part of a `WITH`: each part reads
+/// what was there when the statement began and what another returned, and the
+/// statement triggers fire once. As PostgreSQL 18 answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_of_a_with_is_done_by_a_views_triggers() {
+    let lg = "SELECT string_agg(m, ', ' ORDER BY n) FROM lg";
+    let base = "SELECT string_agg(id || ':' || a, ' ' ORDER BY id) FROM base";
+    check(
+        &[
+            "CREATE TABLE lg (n serial PRIMARY KEY, m text)",
+            "CREATE TABLE base (id INT PRIMARY KEY, a INT)",
+            "CREATE VIEW v AS SELECT id, a FROM base",
+            "CREATE FUNCTION st() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             INSERT INTO lg (m) SELECT tg_op || ' ' || tg_when || ' ' || count(*) FROM base; RETURN NULL; END $$",
+            "CREATE FUNCTION io() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             IF tg_op = 'DELETE' THEN DELETE FROM base WHERE id = old.id; RETURN old; END IF; \
+             IF new.a = 99 THEN RETURN NULL; END IF; \
+             IF tg_op = 'INSERT' THEN INSERT INTO base VALUES (new.id, new.a); \
+             ELSE UPDATE base SET a = new.a WHERE id = old.id; END IF; RETURN new; END $$",
+            "CREATE TRIGGER a BEFORE INSERT OR UPDATE OR DELETE ON v FOR EACH STATEMENT EXECUTE FUNCTION st()",
+            "CREATE TRIGGER b AFTER INSERT OR UPDATE OR DELETE ON v FOR EACH STATEMENT EXECUTE FUNCTION st()",
+            "CREATE TRIGGER c INSTEAD OF INSERT OR UPDATE OR DELETE ON v FOR EACH ROW EXECUTE FUNCTION io()",
+            "CREATE TABLE src (id INT PRIMARY KEY, a INT)",
+            "INSERT INTO src VALUES (1, 10), (2, 99), (3, 30)",
+            "CREATE TABLE o (id INT, a INT)",
+        ],
+        &[
+            (
+                "",
+                "WITH x AS (INSERT INTO v SELECT * FROM src RETURNING id, a) SELECT sum(id), count(*), (SELECT count(*) FROM v) FROM x",
+                "4|2|0; SELECT 1",
+            ),
+            ("", lg, "INSERT BEFORE 0, INSERT AFTER 2; SELECT 1"),
+            ("", base, "1:10 3:30; SELECT 1"),
+            ("", "DELETE FROM lg", "DELETE 2"),
+            (
+                "",
+                "WITH x AS (UPDATE v SET a = a + 1 RETURNING id, a), y AS (SELECT * FROM x ORDER BY id) INSERT INTO o SELECT * FROM y RETURNING *",
+                "1|11; 3|31; INSERT 0 2",
+            ),
+            ("", lg, "UPDATE BEFORE 2, UPDATE AFTER 2; SELECT 1"),
+            ("", "DELETE FROM lg", "DELETE 2"),
+            (
+                "",
+                "WITH x AS (DELETE FROM v WHERE id = 1 RETURNING id), y AS (INSERT INTO v VALUES (7, 70) RETURNING id) \
+                 SELECT (SELECT id FROM x), (SELECT id FROM y), (SELECT count(*) FROM base)",
+                "1|7|2; SELECT 1",
+            ),
+            ("", lg, "DELETE BEFORE 2, INSERT BEFORE 1, DELETE AFTER 2, INSERT AFTER 2; SELECT 1"),
+            ("", base, "3:31 7:70; SELECT 1"),
+            ("", "DELETE FROM lg", "DELETE 4"),
+            ("", "WITH x AS (INSERT INTO src VALUES (8, 80) RETURNING *) INSERT INTO v SELECT * FROM x RETURNING id", "8; INSERT 0 1"),
+            // It does not see the row the other part adds.
+            ("", "WITH x AS (INSERT INTO src VALUES (9, 90)) INSERT INTO v SELECT id + 100, a FROM src", "INSERT 0 3"),
+            ("", base, "3:31 7:70 8:80 101:10 103:30 108:80; SELECT 1"),
+            ("", "WITH x AS (INSERT INTO v VALUES (20, 1)), y AS (UPDATE src SET a = 0 WHERE id = 1) SELECT 1", "1; SELECT 1"),
+            ("", "SELECT count(*), (SELECT a FROM src WHERE id = 1) FROM base", "7|0; SELECT 1"),
+            // Nothing is written of a statement that is refused.
+            (
+                "",
+                "WITH x AS (INSERT INTO v VALUES (21, 1)), y AS (UPDATE src SET a = 1), z AS (DELETE FROM src) SELECT 1",
+                "0A000 a WITH that writes a view by its INSTEAD OF triggers and changes rows of one table in two parts is not supported",
+            ),
+            ("", "SELECT count(*) FROM base", "7; SELECT 1"),
+        ],
+    )
+    .await;
 }

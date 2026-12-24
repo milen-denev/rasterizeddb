@@ -798,6 +798,8 @@ pub(super) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                             ("action_statement", t(objects::trigger_action(trigger, false))),
                             ("action_orientation", t(if trigger.row_level { "ROW" } else { "STATEMENT" })),
                             ("action_timing", t(objects::timing_word(trigger))),
+                            ("action_reference_old_table", trigger.old_table.as_ref().map_or(V::N, |name| t(name))),
+                            ("action_reference_new_table", trigger.new_table.as_ref().map_or(V::N, |name| t(name))),
                         ],
                     ));
                 }

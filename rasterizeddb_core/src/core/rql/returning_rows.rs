@@ -101,10 +101,39 @@ fn labels(text: &str, inner: bool) -> Vec<String> {
     out
 }
 
+/// The tables the write `head` names itself; none when it reads something
+/// else beside them.
+fn own_tables(head: &str) -> Vec<String> {
+    let (toks, spans) = tokens_spanned(head);
+    let own = |at: usize| depth_at(&toks, at) == 0;
+    // `(SELECT …) s`, `(VALUES …) AS s (a)`, `f(…) s`.
+    let derived = (1..toks.len()).any(|i| {
+        let open = toks[i] == Tok::Punct('(') && own(i);
+        open && ["FROM", "JOIN", "USING", "LATERAL"].iter().any(|kw| is_kw(&toks[i - 1], kw))
+            || open && i > 1 && matches!(toks[i - 1], Tok::Word { .. }) && ["FROM", "JOIN", "USING", "LATERAL"].iter().any(|kw| is_kw(&toks[i - 2], kw))
+            || open && i > 1 && toks[i - 2] == Tok::Punct(',')
+            || open && toks[i - 1] == Tok::Punct(',')
+    });
+    if derived {
+        return Vec::new();
+    }
+    relation_references(head)
+        .into_iter()
+        .filter(|r| own(spans.partition_point(|s| s.start < r.span.end).saturating_sub(1)))
+        .map(|r| r.name)
+        .collect()
+}
+
 /// Whether token `i` is the name before a dot: `o` of `o.a`.
 fn qualifies(toks: &[Tok<'_>], i: usize) -> Option<String> {
     let Tok::Word { text, quoted } = &toks[i] else { return None };
     (toks.get(i + 1) == Some(&Tok::Punct('.')) && (i == 0 || toks[i - 1] != Tok::Punct('.'))).then(|| column_key(text, *quoted))
+}
+
+/// All that a statement pays which gives its rows no names.
+pub(crate) fn may_name(sql: &str) -> bool {
+    let holds = |word: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(sql, word);
+    holds(b"RETURNING") && holds(b"WITH") && (holds(b"old") || holds(b"new"))
 }
 
 /// `sql` with the names a `RETURNING WITH (OLD AS o, NEW AS n)` gives the rows
@@ -160,24 +189,44 @@ pub(crate) fn renamed(sql: &str, is_column: &dyn Fn(&str, &str) -> Option<bool>)
         let inside = labels(&sql[spans[list.start].start..spans[list.end - 1].end], true);
         let own = |name: &str| given.iter().find(|(_, given)| given == name).map(|(row, _)| *row);
         let named = |row: &str| given.iter().any(|(known, _)| *known == row);
-        let table = target(&toks, clause.verb).map(|(_, table)| table).filter(|_| there.len() == 1).unwrap_or_default();
+        // No relation the list may read has a column of that name. An INSERT's
+        // source is not read there; what is in parentheses may have any.
+        let tables: Vec<String> = match target(&toks, clause.verb) {
+            Some((_, table)) if is_kw(&toks[clause.verb], "INSERT") => vec![table],
+            Some((_, table)) => {
+                let mut read = own_tables(head);
+                if !read.is_empty() && !read.contains(&table) {
+                    read.push(table);
+                }
+                read
+            }
+            None => Vec::new(),
+        };
+        let no_column = |name: &str| !tables.is_empty() && tables.iter().all(|table| is_column(table, name) == Some(false));
         for at in list.clone() {
             let Some(name) = qualifies(&toks, at) else {
-                // The row whole, an item or an argument by itself.
+                // The row whole: an item or an argument by itself, cast, or
+                // asked whether it is NULL.
+                let follows = |kw: &str| toks.get(at + 1).is_some_and(|t| is_kw(t, kw));
+                let ends = at + 1 == list.end || is(at + 1, ',');
+                let cast = is(at + 1, ':') && is(at + 2, ':');
                 if let Tok::Word { text, quoted } = &toks[at]
                     && let name = column_key(text, *quoted)
                     && let Some(row) = own(&name)
                     && (at == list.start || is(at - 1, ',') || is(at - 1, '('))
-                    && (at + 1 == list.end || is(at + 1, ',') || is(at + 1, ')') || toks.get(at + 1).is_some_and(|t| is_kw(t, "AS")))
-                    && is_column(&table, &name) == Some(false)
+                    && (ends || cast || is(at + 1, ')') || follows("AS") || follows("IS"))
+                    && no_column(&name)
                     && inside.is_empty()
                 {
-                    let label = if at == list.start || is(at - 1, ',') && depth_at(&toks, at) == depth_at(&toks, list.start) {
-                        Some(quote_ident(&name)).filter(|_| !toks.get(at + 1).is_some_and(|t| is_kw(t, "AS")))
-                    } else {
-                        None
-                    };
-                    edits.push((spans[at].clone(), label.map_or_else(|| row.to_string(), |label| format!("{row} AS {label}"))));
+                    edits.push((spans[at].clone(), row.to_string()));
+                    // An item is called by the name it was given: cast to a
+                    // type of one word, too.
+                    let item = at == list.start || is(at - 1, ',') && depth_at(&toks, at) == depth_at(&toks, list.start);
+                    let last = if ends { at } else { at + 3 };
+                    if item && (ends || cast && (last + 1 == list.end || is(last + 1, ','))) {
+                        let end = spans[last].end;
+                        edits.push((end..end, format!(" AS {}", quote_ident(&name))));
+                    }
                 }
                 continue;
             };
@@ -197,7 +246,8 @@ pub(crate) fn renamed(sql: &str, is_column: &dyn Fn(&str, &str) -> Option<bool>)
     if edits.is_empty() {
         return Ok(None);
     }
-    edits.sort_by_key(|(span, _)| span.start);
+    // (A name is put after what ends where it stands.)
+    edits.sort_by_key(|(span, _)| (span.start, span.end));
     let mut text = sql.to_string();
     for (span, with) in edits.into_iter().rev() {
         text.replace_range(span, &with);
@@ -291,9 +341,26 @@ mod tests {
     fn the_names_given_are_put_back() {
         let of = |sql: &str| renamed(sql).unwrap();
         assert_eq!(
+            of("DELETE FROM t RETURNING WITH (OLD AS o, NEW AS n) o::text, n IS NULL, (o)::text, o :: text x").as_deref(),
+            Some("DELETE FROM t RETURNING old::text AS \"o\", new IS NULL, (old)::text, old :: text x")
+        );
+        assert_eq!(
             of("DELETE FROM t RETURNING WITH (OLD AS o, NEW AS a) o, to_jsonb(o), a, 1 o").as_deref(),
             Some("DELETE FROM t RETURNING old AS \"o\", to_jsonb(old), a, 1 o")
         );
+        assert_eq!(
+            of("INSERT INTO t (b) SELECT b FROM u RETURNING WITH (NEW AS n) n").as_deref(),
+            Some("INSERT INTO t (b) SELECT b FROM u RETURNING new AS \"n\"")
+        );
+        assert_eq!(
+            of("MERGE INTO t USING t s ON t.a = s.a WHEN MATCHED THEN DELETE RETURNING WITH (OLD AS o) o").as_deref(),
+            Some("MERGE INTO t USING t s ON t.a = s.a WHEN MATCHED THEN DELETE RETURNING old AS \"o\"")
+        );
+        // What the other has for columns is not known here.
+        for from in ["u", "(SELECT 1 AS o) u", "f(1) u", "t s, LATERAL (SELECT 1 AS o) u"] {
+            let sql = format!("UPDATE t SET b = 1 FROM {from} RETURNING WITH (OLD AS o) o");
+            assert_eq!(of(&sql), Some(format!("UPDATE t SET b = 1 FROM {from} RETURNING o")));
+        }
         assert_eq!(
             of("UPDATE t SET a = 1 RETURNING WITH (OLD AS o, NEW AS \"N\") id, o.a, \"N\".a - o.a AS d, 'o.a', x.o").as_deref(),
             Some("UPDATE t SET a = 1 RETURNING id, old.a, new.a - old.a AS d, 'o.a', x.o")

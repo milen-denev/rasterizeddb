@@ -1233,6 +1233,15 @@ fn rewrite_write_where_inner(
     })
 }
 
+/// `value`, a column of a correlated `SET (a, b) = (SELECT …)`, where its query
+/// may answer otherwise each time: run for every row, not for the values it
+/// reads of them alone, which two rows may share. With `key`, a column of the
+/// row's key, it reads what no other row has. `None` for any other value.
+pub(crate) fn own_to_each_row(value: &str, key: &str) -> Option<String> {
+    let (_, row) = crate::core::sql_scan::row_value_at(value.strip_prefix('(').and_then(|v| v.strip_suffix(')'))?)?;
+    crate::core::sql_scan::may_answer_anew(&row).then(|| format!("{} WHERE {key} IS NOT NULL)", &value[..value.len() - 1]))
+}
+
 /// Whether a value of the assignments holds a subquery that reads the row
 /// `alias` of `table`.
 fn correlated_value(assignments: &str, table: &str, alias: &str) -> bool {
@@ -1312,16 +1321,8 @@ fn rewrite_update_over(
             || crate::core::rql::subquery::find_correlated_scalar_subquery(&format!("SELECT {value} FROM {table} {alias}"))
                 .is_some()
         {
-            // One that may answer otherwise each time is run for every row,
-            // not for the values it reads of them alone, which two rows may
-            // share: with the key it reads what no other row has.
             key.allows(value)?;
-            let own = match crate::core::sql_scan::row_value_at(value.strip_prefix('(').and_then(|v| v.strip_suffix(')')).unwrap_or("")) {
-                Some((_, row)) if crate::core::sql_scan::may_answer_anew(&row) => {
-                    Some(format!("{} WHERE {} IS NOT NULL)", &value[..value.len() - 1], key.parts(alias)[0]))
-                }
-                _ => None,
-            };
+            let own = own_to_each_row(value, &key.parts(alias)[0]);
             let value = own.as_deref().unwrap_or(value);
             values.push(format!("{value} AS __c{i}"));
             sets.push(format!("{column} = __cu.__c{i}"));

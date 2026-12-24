@@ -216,6 +216,8 @@ mod wide_numeric_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod triggered_write_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
+mod transition_table_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
 mod write_answers_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod policy_rules_tests;
@@ -5775,7 +5777,7 @@ where
             None => {
                 let signal = long_text_signal(state, info.sql.len());
                 let query = cursors::query_of(&info.sql);
-                let rows = returned_rows(database, query);
+                let rows = Box::pin(returned_rows(database, &state.temp_tables, query, state.current_tx())).await;
                 let query = rows.as_deref().unwrap_or(query);
                 let through_view = Box::pin(view_writes::described(database, query)).await;
                 let query = through_view.as_deref().unwrap_or(query);
@@ -6065,7 +6067,7 @@ where
             Ok(Some(text)) => std::borrow::Cow::Owned(text),
             _ => std::borrow::Cow::Borrowed(read),
         };
-        let domain_free = match returned_rows(database, &domain_free) {
+        let domain_free = match Box::pin(returned_rows(database, &state.temp_tables, &domain_free, state.current_tx())).await {
             Some(text) => std::borrow::Cow::Owned(text),
             None => domain_free,
         };
@@ -8213,7 +8215,7 @@ async fn describe_query_text(
     let flat = crate::core::rql::at_local::rewrite(&flat).unwrap_or(flat);
     // A quoted name's spaces, as `rewrite_statement_text` stores them.
     let flat = crate::core::sql_scan::spaced_identifiers(&flat).unwrap_or(flat);
-    let flat = crate::core::rql::returning_rows::renamed(&flat, &|table, column| has_column(database, table, column)).ok().flatten().unwrap_or(flat);
+    let flat = Box::pin(returned_rows(database, &[], &flat, None)).await.unwrap_or(flat);
     let flat = crate::core::rql::case_marks::rewrite_in(database, &flat).ok().flatten().unwrap_or(flat);
     let flat = crate::core::rql::alias_marks::rewrite_in(database, &flat).unwrap_or(flat);
     let flat = crate::core::tokenizer::pagination::constant_page_counts(&flat).ok().flatten().unwrap_or(flat);
@@ -13499,8 +13501,34 @@ fn has_column(database: &Database, table: &str, column: &str) -> Option<bool> {
 
 /// `sql` with the names it gives the rows it returns put back to `old` and
 /// `new`, for one who asks only for types.
-fn returned_rows(database: &Database, sql: &str) -> Option<String> {
-    crate::core::rql::returning_rows::renamed(sql, &|table, column| has_column(database, table, column)).ok().flatten()
+///
+/// A view's columns are in the catalogue, and a temporary table goes by
+/// another name there: [`rewrite_statement_text`], which reads neither, leaves
+/// a row of one that is named whole. Refusals are left to it.
+async fn returned_rows(database: &Arc<Database>, temps: &[temp_tables::TempTable], sql: &str, tx: Option<TxId>) -> Option<String> {
+    if !crate::core::rql::returning_rows::may_name(sql) {
+        return None;
+    }
+    let named = crate::core::rql::lock_set::relation_references(sql);
+    let mut views: Vec<(String, Vec<String>)> = Vec::new();
+    for name in named.into_iter().map(|r| r.name) {
+        if temps.iter().all(|t| t.name != name)
+            && database.schema_view(&name).is_none()
+            && let Ok(Some(view)) = Box::pin(crate::core::rql::views::lookup(database, &name, tx)).await
+        {
+            views.push((name, view.columns));
+        }
+    }
+    let known = |table: &str, column: &str| {
+        if let Some(temp) = temps.iter().find(|t| t.name == table) {
+            return has_column(database, &temp.real, column);
+        }
+        match views.iter().find(|(name, _)| name == table) {
+            Some((_, columns)) => Some(columns.iter().any(|c| c == column)),
+            None => has_column(database, table, column),
+        }
+    };
+    crate::core::rql::returning_rows::renamed(sql, &known).ok().flatten()
 }
 
 /// The rewrites every statement's text gets before anything parses it, in the
@@ -14734,6 +14762,18 @@ where
         .and_then(|v| v.trim().trim_matches('\'').parse::<usize>().ok())
         .filter(|w| (1..=1000).contains(w))
         .unwrap_or(0);
+    // The rows a write returns by names of its own, of a view or a temporary
+    // table too.
+    let with_rows = if crate::core::rql::returning_rows::may_name(stmt) {
+        let temps: &[temp_tables::TempTable] = if resolved { &[] } else { &state.temp_tables };
+        Box::pin(returned_rows(database, temps, stmt, state.current_tx())).await
+    } else {
+        None
+    };
+    if with_rows.is_some() {
+        crate::core::rql::prepared::note_rewritten();
+    }
+    let stmt = with_rows.as_deref().unwrap_or(stmt);
     // A temporary table's columns are read once its own name is in the text.
     let temporary: Vec<(String, String)> =
         if resolved { Vec::new() } else { state.temp_tables.iter().map(|t| (t.name.clone(), t.real.clone())).collect() };
@@ -14871,6 +14911,9 @@ where
             }
             _ => {}
         }
+    }
+    if !resolved && let Some(message) = temp_tables::written_transition(&state.temp_tables, stmt) {
+        return fail_statement(state, stream, "0A000", &message).await;
     }
     let temp_rewritten;
     // (Not of a statement written for tables by their own names: a
@@ -15409,7 +15452,15 @@ where
     if view_writes::may_be(database, stmt) {
         match Box::pin(view_writes::rewrite(database, state, stmt, reader.as_deref(), &view_marks)).await {
             Ok(None) => {}
-            Ok(Some(view_writes::Rewritten { text, through, instead: Some((verb, view)) })) => {
+            Ok(Some(view_writes::Rewritten { parts: Some((defs, rest)), .. })) => {
+                crate::core::rql::prepared::note_rewritten();
+                if let Some(capture) = state.write_capture.as_mut() {
+                    *capture = learned_write::Capture::Spoiled;
+                }
+                crate::core::rql::statement_snapshot::rewind(snapshots_before);
+                return Box::pin(trigger_exec::run_with_views(database, state, stream, &defs, &rest, result_formats, omit_description)).await;
+            }
+            Ok(Some(view_writes::Rewritten { text, through, instead: Some((verb, view)), .. })) => {
                 crate::core::rql::prepared::note_rewritten();
                 if let Some(capture) = state.write_capture.as_mut() {
                     *capture = learned_write::Capture::Spoiled;
@@ -15418,7 +15469,7 @@ where
                 let write = trigger_exec::view_instead::Write { text: &text, verb, view: &view, through: through.as_deref() };
                 return Box::pin(trigger_exec::view_instead::run(database, state, stream, write, result_formats, omit_description)).await;
             }
-            Ok(Some(view_writes::Rewritten { text, through, instead: None })) => {
+            Ok(Some(view_writes::Rewritten { text, through, instead: None, .. })) => {
                 crate::core::rql::prepared::note_rewritten();
                 // No table is written by the name the statement gives.
                 if let Some(capture) = state.write_capture.as_mut() {

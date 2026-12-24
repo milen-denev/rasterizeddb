@@ -1469,6 +1469,47 @@ async fn an_upsert_fires_the_update_triggers() {
     assert_eq!(logged(&db, &mut s).await, ["bi INSERT", "bs UPDATE", "br 1:xa!>1:y", "ar 1:xa!>1:y!", "ast UPDATE"]);
 }
 
+/// An upsert that gives the row it meets another partition's key is refused
+/// as in PostgreSQL 18, whatever its `CHECK`s say, and one that keeps the
+/// partition is done: through the parent and in the partition, with row
+/// triggers and without.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upsert_moves_no_row_to_another_partition() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE op (id int, k int, v int CHECK (v < 100), PRIMARY KEY (id, k)) PARTITION BY RANGE (k)",
+        "CREATE TABLE op1 PARTITION OF op FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE op2 PARTITION OF op FOR VALUES FROM (10) TO (20)",
+        "CREATE FUNCTION opf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.v = 7 THEN NEW.k = 16; END IF; RETURN NEW; END $$",
+        "INSERT INTO op VALUES (1, 1, 1), (2, 2, 2)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for fires in [false, true] {
+        let mut sets = vec!["k = 15", "k = 55", "k = 15, v = 500"];
+        if fires {
+            ok(&db, &mut s, "CREATE TRIGGER opt BEFORE UPDATE ON op1 FOR EACH ROW EXECUTE FUNCTION opf()").await;
+            sets.push("v = 7");
+        }
+        for t in ["op", "op1"] {
+            for set in &sets {
+                let sql = format!("INSERT INTO {t} VALUES (1, 1, 1) ON CONFLICT (id, k) DO UPDATE SET {set}");
+                let e = send(&db, &mut s, &sql).await.expect_err(&sql);
+                assert!(e.contains("C0A000\0") && e.contains("Minvalid ON UPDATE specification\0"), "{sql}: {e}");
+                assert!(e.contains("DThe result tuple would appear in a different partition than the original tuple.\0"), "{sql}: {e}");
+            }
+            let from = if t == "op" && !fires { "1" } else { "3" };
+            assert_eq!(one(&db, &mut s, "SELECT v FROM op WHERE id = 1").await, from);
+            ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (1, 1, 1) ON CONFLICT (id, k) DO UPDATE SET k = 1, v = 3")).await;
+        }
+        // A row that is itself the wrong partition's is another matter.
+        let e = send(&db, &mut s, "INSERT INTO op1 VALUES (1, 12, 1) ON CONFLICT (id, k) DO UPDATE SET v = 4").await.expect_err("outside");
+        assert!(e.contains("C23514\0"), "{e}");
+    }
+    assert_eq!(cells(&db, &mut s, "SELECT * FROM op ORDER BY id").await, ["1|1|3", "2|2|2"]);
+}
+
 /// A statement trigger's `UPDATE OF` and `WHEN` decide whether it fires.
 /// The answers are PostgreSQL 18's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

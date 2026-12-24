@@ -1267,7 +1267,7 @@ fn write_stars_out(
                 let columns: Option<Vec<Vec<String>>> =
                     items[joined..].iter().map(|(item, _)| reader.table_of(item).map(|t| t.columns)).collect();
                 let items: Vec<Item> = items[joined..].iter().map(|(item, _)| item.clone()).collect();
-                merged_columns(reader.toks, reader.spans, arm.from.clone(), &items, &columns?)
+                merged_columns(reader.toks, reader.spans, arm.from.clone(), &items, &columns?, true)
             });
             let unknown = || {
                 let message = format!("{NAME} over a join by USING or NATURAL with what is no table is not supported here: name the columns");

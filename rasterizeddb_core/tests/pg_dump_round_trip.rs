@@ -601,6 +601,7 @@ const ROUTINES: &[&str] = &[
     "CREATE VIEW nc AS SELECT count(*) AS n FROM notes",
     "CREATE FUNCTION kept() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$",
     "CREATE TRIGGER nc_kept INSTEAD OF INSERT OR DELETE ON nc FOR EACH ROW EXECUTE FUNCTION kept()",
+    "CREATE TRIGGER notes_seen AFTER UPDATE ON notes REFERENCING NEW TABLE AS n OLD TABLE o FOR EACH STATEMENT EXECUTE FUNCTION kept()",
 ];
 
 /// What the catalogues say of [`ROUTINES`]: the same before and after.
@@ -669,6 +670,10 @@ fn real_pg_dump_round_trips_routines_triggers_domains_and_comments() {
     at("ALTER TABLE ONLY public.notes FORCE ROW LEVEL SECURITY;");
     at("WITH LOCAL CHECK OPTION;");
     at("CREATE TRIGGER nc_kept INSTEAD OF INSERT OR DELETE ON public.nc FOR EACH ROW EXECUTE FUNCTION public.kept();");
+    at(
+        "CREATE TRIGGER notes_seen AFTER UPDATE ON public.notes REFERENCING OLD TABLE AS o NEW TABLE AS n \
+         FOR EACH STATEMENT EXECUTE FUNCTION public.kept();",
+    );
     // Found by PostgreSQL only by its schema, as a dump empties `search_path`.
     at("CHECK (public.is_mail(VALUE))");
     // The function its check calls comes first, or the restore stops there.

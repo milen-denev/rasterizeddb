@@ -736,6 +736,154 @@ async fn upserts_with_triggers_or_policies_wait_for_the_row() {
     }
 }
 
+/// `UPDATE`, `DELETE` and `MERGE` of rows another session has changed and not
+/// ended, on a table with a row trigger and on one with a policy: each waits,
+/// and goes on from what it finds there. Counted up by several sessions, no
+/// step is lost and none is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_with_triggers_or_policies_wait_for_the_row() {
+    let _on = SWITCH.read().await;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE ROLE wt_w").await;
+    ok(&db, &mut s, "CREATE TABLE wt_s (id INT PRIMARY KEY, d INT)").await;
+    ok(&db, &mut s, "INSERT INTO wt_s VALUES (1, 1), (2, 1), (7, 1)").await;
+    ok(&db, &mut s, "GRANT ALL ON wt_s TO wt_w").await;
+    ok(&db, &mut s, "CREATE FUNCTION wt_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; RETURN NEW; END $$").await;
+    for key in [" PRIMARY KEY", ""] {
+        for with in ["trigger", "policy"] {
+            let t = format!("wt_{with}{}", key.len());
+            ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT{key}, n INT) USING column_only")).await;
+            ok(&db, &mut s, &format!("INSERT INTO {t} SELECT i, 0 FROM generate_series(1, 200) i")).await;
+            move_now(&db, &t).await;
+            if with == "trigger" {
+                ok(&db, &mut s, &format!("CREATE TRIGGER wt BEFORE UPDATE OR DELETE ON {t} FOR EACH ROW EXECUTE FUNCTION wt_f()")).await;
+            } else {
+                ok(&db, &mut s, &format!("GRANT ALL ON {t} TO wt_w")).await;
+                ok(&db, &mut s, &format!("ALTER TABLE {t} ENABLE ROW LEVEL SECURITY")).await;
+                ok(&db, &mut s, &format!("CREATE POLICY wt ON {t} USING (id > 0) WITH CHECK (id > 0)")).await;
+            }
+            let as_writer = |s: &mut Session| {
+                if with == "policy" {
+                    s.state.principal = Principal { name: "wt_w".to_string(), superuser: false, authenticated: true };
+                }
+            };
+            let steps = |t: &str, id: usize| {
+                [
+                    format!("UPDATE {t} SET n = n + 1 WHERE id = {id}"),
+                    format!("UPDATE {t} SET n = n + d FROM wt_s WHERE wt_s.id = {t}.id AND wt_s.id = {id}"),
+                    format!("MERGE INTO {t} USING (SELECT * FROM wt_s WHERE id = {id}) x ON x.id = {t}.id WHEN MATCHED THEN UPDATE SET n = {t}.n + x.d"),
+                ]
+            };
+            let mut writers = Vec::new();
+            for w in 0..4 {
+                let (db, t) = (db.clone(), t.clone());
+                let mut s = session(&db);
+                as_writer(&mut s);
+                writers.push(tokio::spawn(async move {
+                    for i in 0..24 {
+                        let sql = &steps(&t, 1 + i % 2)[(i + w) % 3];
+                        let got = said(&db, &mut s, sql).await;
+                        assert!(got.ends_with(" 1"), "{sql}: {got}");
+                    }
+                }));
+            }
+            for w in writers {
+                w.await.unwrap();
+            }
+            assert_eq!(line(&db, &mut s, &format!("SELECT sum(n), count(*) FROM {t}")).await, "96|200", "{t}");
+
+            let mut b = session(&db);
+            as_writer(&mut b);
+            let mut cases: Vec<(String, &str, &str, i64)> = Vec::new();
+            for sql in steps(&t, 7) {
+                cases.push((sql.clone(), "READ COMMITTED", "COMMIT", 1001));
+                cases.push((sql.clone(), "READ COMMITTED", "ROLLBACK", 1));
+                cases.push((sql, "REPEATABLE READ", "COMMIT", -1));
+            }
+            for (sql, level, end, want) in cases {
+                ok(&db, &mut s, &format!("UPDATE {t} SET n = 0 WHERE id = 7")).await;
+                ok(&db, &mut b, &format!("BEGIN ISOLATION LEVEL {level}")).await;
+                ok(&db, &mut b, &format!("SELECT count(*) FROM {t}")).await;
+                ok(&db, &mut s, "BEGIN").await;
+                ok(&db, &mut s, &format!("UPDATE {t} SET n = 1000 WHERE id = 7")).await;
+                let begun = std::time::Instant::now();
+                let (got, ()) = tokio::join!(said(&db, &mut b, &sql), async {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    ok(&db, &mut s, end).await;
+                });
+                let case = format!("{sql}, {level}, {end}: {got}");
+                assert!(begun.elapsed() >= Duration::from_millis(200), "{case}: did not wait");
+                if want < 0 {
+                    assert!(got.starts_with("40001"), "{case}");
+                    ok(&db, &mut b, "ROLLBACK").await;
+                } else {
+                    assert!(got.ends_with(" 1"), "{case}");
+                    ok(&db, &mut b, "COMMIT").await;
+                    assert_eq!(one(&db, &mut s, &format!("SELECT n FROM {t} WHERE id = 7")).await, want.to_string(), "{case}");
+                }
+            }
+
+            // One whose condition the row no longer meets leaves it.
+            for (sql, want) in [
+                (format!("DELETE FROM {t} WHERE id = 7 AND n = 0"), "DELETE 0"),
+                (format!("DELETE FROM {t} USING wt_s WHERE wt_s.id = {t}.id AND {t}.id = 7 AND n = 0"), "DELETE 0"),
+                (format!("MERGE INTO {t} USING wt_s x ON x.id = {t}.id WHEN MATCHED AND n = 0 AND x.id = 7 THEN DELETE"), "MERGE 0"),
+                (format!("DELETE FROM {t} WHERE id = 7"), "DELETE 1"),
+            ] {
+                ok(&db, &mut s, &format!("UPDATE {t} SET n = 0 WHERE id = 7")).await;
+                ok(&db, &mut s, "BEGIN").await;
+                ok(&db, &mut s, &format!("UPDATE {t} SET n = 5 WHERE id = 7")).await;
+                let (got, ()) = tokio::join!(said(&db, &mut b, &sql), async {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    ok(&db, &mut s, "COMMIT").await;
+                });
+                assert_eq!(got, want, "{sql}");
+            }
+            assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM {t}")).await, "199");
+        }
+    }
+}
+
+/// A triggered write whose `SET` or `WHERE` calls a function that reads a
+/// table: its rows are locked apart from the search. Where the row executor may
+/// not read the table no row is locked, and the write goes on as it did.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_triggered_write_that_calls_a_function_locks_its_rows() {
+    let _on = SWITCH.read().await;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE cf_o (id INT PRIMARY KEY, w INT)",
+        "INSERT INTO cf_o VALUES (1, 10), (2, 20)",
+        "CREATE TABLE cf (id INT, n INT) USING column_only",
+        "INSERT INTO cf VALUES (1, 0), (2, 0), (3, 0)",
+        "CREATE FUNCTION cf_sql(int) RETURNS int LANGUAGE sql AS 'SELECT w FROM cf_o WHERE id = $1'",
+        "CREATE FUNCTION cf_pl(int) RETURNS int LANGUAGE plpgsql AS $$ DECLARE r int; BEGIN SELECT w INTO r FROM cf_o WHERE id = $1; RETURN r; END $$",
+        "CREATE FUNCTION cf_t() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; RETURN NEW; END $$",
+        "CREATE TRIGGER cf_t BEFORE UPDATE OR DELETE ON cf FOR EACH ROW EXECUTE FUNCTION cf_t()",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    move_now(&db, "cf").await;
+    let rows = "SELECT string_agg(id || ':' || n, ',' ORDER BY id) FROM cf";
+    for (sql, tag, want) in [
+        ("UPDATE cf SET n = cf_sql(id) WHERE id = 1", "UPDATE 1", "1:10,2:0,3:0"),
+        ("UPDATE cf SET n = cf_pl(id) WHERE id = 2", "UPDATE 1", "1:10,2:20,3:0"),
+        ("UPDATE cf SET n = n + 1 WHERE cf_pl(id) = 20", "UPDATE 1", "1:10,2:21,3:0"),
+        ("DELETE FROM cf WHERE cf_sql(id) = 10", "DELETE 1", "2:21,3:0"),
+    ] {
+        assert_eq!(said(&db, &mut s, sql).await, tag, "{sql}");
+        assert_eq!(one(&db, &mut s, rows).await, want, "{sql}");
+    }
+    let locked = || db.schema_view("cf").is_some_and(|view| super::trigger_exec::locked_by_values(view.schema()));
+    assert!(locked());
+    let refused = crate::core::columnar::exec::fallback::refused_for_tests;
+    refused().lock().unwrap().insert("cf".to_string());
+    assert!(!locked());
+    refused().lock().unwrap().remove("cf");
+}
+
 /// A key over a column that was added with a `DEFAULT`: the row groups there
 /// before have its value in memory alone, and hold their keys as others do.
 #[tokio::test(flavor = "multi_thread")]

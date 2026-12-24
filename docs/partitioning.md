@@ -572,8 +572,8 @@ point changes. Code: `Table::update_rows_moving` (`core/row/table.rs`),
   depending on the order rows are visited. Never a silent duplicate: every
   landed row is checked against every visible row.
 - **`ON CONFLICT DO UPDATE` still refuses a move**, as PostgreSQL does (0A000,
-  "invalid ON UPDATE specification: the result tuple would appear in a
-  different partition than the original tuple"): the generated `UPDATE` runs
+  "invalid ON UPDATE specification", and as DETAIL "The result tuple would appear
+  in a different partition than the original tuple."): the generated `UPDATE` runs
   marked with its depth (`CONFLICT_UPDATE_DEPTH`), so statements its
   foreign-key actions run one level down are not marked.
 - **Not moved**: a partitioned target of `UPDATE … FROM` changing its key is

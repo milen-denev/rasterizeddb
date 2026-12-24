@@ -85,9 +85,74 @@ pub struct TriggerDef {
     pub when: String,
     pub function: String,
     pub args: Vec<String>,
+    /// `REFERENCING OLD TABLE AS o`: the name its function reads the rows
+    /// as they were by, all of them that the statement changed.
+    pub old_table: Option<String>,
+    /// `REFERENCING NEW TABLE AS n`: the rows as they are.
+    pub new_table: Option<String>,
+}
+
+/// What a trigger's `REFERENCING` names, as it is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Referencing {
+    /// `NEW`, not `OLD`.
+    pub new: bool,
+    /// `TABLE`, not `ROW`.
+    pub table: bool,
+    pub name: String,
 }
 
 impl TriggerDef {
+    /// Whether its function reads all the rows of a statement by a name.
+    pub(crate) fn has_tables(&self) -> bool {
+        self.old_table.is_some() || self.new_table.is_some()
+    }
+
+    /// Gives the trigger the tables of `referencing`, or says why it takes
+    /// none, in PostgreSQL's order of asking.
+    pub(crate) fn take_tables(&mut self, referencing: &[Referencing]) -> Result<(), Refusal> {
+        for named in referencing {
+            if !named.table {
+                let message = "ROW variable naming in the REFERENCING clause is not supported \
+                               (HINT: Use OLD TABLE or NEW TABLE for naming transition tables.)";
+                return Err(("0A000", message.to_string()));
+            }
+            if self.timing != Timing::After {
+                return Err(("42P17", "transition table name can only be specified for an AFTER trigger".to_string()));
+            }
+            if self.events.contains(&Event::Truncate) {
+                return Err(("0A000", "TRUNCATE triggers with transition tables are not supported".to_string()));
+            }
+            let [event] = self.events.as_slice() else {
+                let message = "transition tables cannot be specified for triggers with more than one event";
+                return Err(("0A000", message.to_string()));
+            };
+            if !self.update_columns.is_empty() {
+                return Err(("0A000", "transition tables cannot be specified for triggers with column lists".to_string()));
+            }
+            let (which, other, without, place) = match named.new {
+                true => ("NEW", "INSERT", Event::Delete, &mut self.new_table),
+                false => ("OLD", "DELETE", Event::Insert, &mut self.old_table),
+            };
+            if *event == without {
+                return Err(("42P17", format!("{which} TABLE can only be specified for {} {other} or UPDATE trigger", if named.new { "an" } else { "a" })));
+            }
+            if place.is_some() {
+                return Err(("42P17", format!("{which} TABLE cannot be specified multiple times")));
+            }
+            *place = Some(named.name.clone());
+        }
+        if self.old_table.is_some() && self.old_table == self.new_table {
+            return Err(("42P17", "OLD TABLE name and NEW TABLE name cannot be the same".to_string()));
+        }
+        // It would be asked where the names mean nothing; PostgreSQL has no
+        // query in any `WHEN`.
+        if self.has_tables() && crate::core::rql::lock_set::tokens_spanned(&self.when).0.iter().any(|t| crate::core::rql::lock_set::is_kw(t, "SELECT")) {
+            return Err(("0A000", "cannot use subquery in trigger WHEN condition".to_string()));
+        }
+        Ok(())
+    }
+
     fn id(&self) -> String {
         format!("{}/{}", self.table, self.name)
     }
@@ -96,7 +161,7 @@ impl TriggerDef {
 /// A trigger statement, parsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TriggerStatement {
-    Create { trigger: TriggerDef, or_replace: bool },
+    Create { trigger: TriggerDef, or_replace: bool, referencing: Vec<Referencing> },
     Drop { name: String, table: String, if_exists: bool },
 }
 
@@ -189,6 +254,10 @@ pub fn parse_trigger_statement(sql: &str) -> Option<Result<TriggerStatement, Ref
         i += 2;
     }
     if is(i, "CONSTRAINT") {
+        // (Its grammar has no such clause.)
+        if w.iter().any(|x| x.eq_ignore_ascii_case("REFERENCING")) {
+            return Some(Err(("42601", "syntax error at or near \"REFERENCING\"".to_string())));
+        }
         return Some(Err(("0A000", "constraint triggers are not supported".to_string())));
     }
     if !is(i, "TRIGGER") {
@@ -245,8 +314,30 @@ fn parse_create(w: &[String], mut i: usize, or_replace: bool) -> Result<TriggerS
     if is(i, "FROM") || is(i, "NOT") || is(i, "DEFERRABLE") || is(i, "INITIALLY") {
         return Err(("0A000", "deferrable and constraint trigger options are not supported".to_string()));
     }
+    let mut referencing = Vec::new();
     if is(i, "REFERENCING") {
-        return Err(("0A000", "transition tables (REFERENCING) are not supported yet".to_string()));
+        i += 1;
+        while is(i, "NEW") || is(i, "OLD") {
+            let new = is(i, "NEW");
+            if !(is(i + 1, "TABLE") || is(i + 1, "ROW")) {
+                return Err(("42601", format!("syntax error at or near \"{}\"", w.get(i + 1).map_or("", String::as_str))));
+            }
+            let table = is(i + 1, "TABLE");
+            i += if is(i + 2, "AS") { 3 } else { 2 };
+            let named = w.get(i).filter(|n| {
+                let first = n.as_bytes().first().copied().unwrap_or(0);
+                let word = n.starts_with('"') || first == b'_' || first.is_ascii_alphabetic() || !first.is_ascii();
+                word && !n.contains('.') && !["FOR", "WHEN", "EXECUTE"].iter().any(|k| n.eq_ignore_ascii_case(k))
+            });
+            let Some(name) = named else {
+                return Err(("42601", format!("syntax error at or near \"{}\"", w.get(i).map_or("", String::as_str))));
+            };
+            referencing.push(Referencing { new, table, name: ident(name) });
+            i += 1;
+        }
+        if referencing.is_empty() {
+            return Err(("42601", format!("syntax error at or near \"{}\"", w.get(i).map_or("", String::as_str))));
+        }
     }
     let mut row_level = false;
     if is(i, "FOR") {
@@ -304,8 +395,21 @@ fn parse_create(w: &[String], mut i: usize, or_replace: bool) -> Result<TriggerS
         return Err(("0A000", "TRUNCATE FOR EACH ROW triggers are not supported".to_string()));
     }
     Ok(TriggerStatement::Create {
-        trigger: TriggerDef { name, table, timing, events, update_columns, row_level, when, function, args },
+        trigger: TriggerDef {
+            name,
+            table,
+            timing,
+            events,
+            update_columns,
+            row_level,
+            when,
+            function,
+            args,
+            old_table: None,
+            new_table: None,
+        },
         or_replace,
+        referencing,
     })
 }
 
@@ -336,6 +440,12 @@ fn run(
     })
 }
 
+/// What stands before a transition table's name among a trigger's events. Kept
+/// there, the catalogue is one an earlier release reads: it passes over what is
+/// no event.
+const OLD_TABLE: &str = "OLD TABLE ";
+const NEW_TABLE: &str = "NEW TABLE ";
+
 fn joined(items: &[String]) -> String {
     items.join("\u{1}")
 }
@@ -365,7 +475,11 @@ pub async fn load(database: &Arc<Database>, table: Option<&str>, tx: Option<TxId
                 row.columns.get(i).map(|c| String::from_utf8_lossy(c.data.into_slice()).into_owned()).unwrap_or_default()
             };
             let flag = |i: usize| row.columns.get(i).is_some_and(|c| c.data.into_slice().first().copied().unwrap_or(0) != 0);
+            let events = split_joined(&text(3));
+            let named = |mark: &str| events.iter().find_map(|e| e.strip_prefix(mark)).map(str::to_string);
             TriggerDef {
+                old_table: named(OLD_TABLE),
+                new_table: named(NEW_TABLE),
                 name: text(0),
                 table: text(1),
                 timing: match text(2).as_str() {
@@ -373,7 +487,7 @@ pub async fn load(database: &Arc<Database>, table: Option<&str>, tx: Option<TxId
                     "instead" => Timing::Instead,
                     _ => Timing::After,
                 },
-                events: split_joined(&text(3)).iter().filter_map(|e| Event::from_word(e)).collect(),
+                events: events.iter().filter_map(|e| Event::from_word(e)).collect(),
                 update_columns: split_joined(&text(4)),
                 row_level: flag(5),
                 when: text(6),
@@ -400,7 +514,9 @@ pub async fn store(database: &Arc<Database>, trigger: &TriggerDef, replace: bool
     if replace {
         run(database, &format!("DELETE FROM {TRIGGER_TABLE} WHERE id = {}", quote(&trigger.id())), tx).await?;
     }
-    let events: Vec<String> = trigger.events.iter().map(|e| e.word().to_string()).collect();
+    let mut events: Vec<String> = trigger.events.iter().map(|e| e.word().to_string()).collect();
+    events.extend(trigger.old_table.iter().map(|name| format!("{OLD_TABLE}{name}")));
+    events.extend(trigger.new_table.iter().map(|name| format!("{NEW_TABLE}{name}")));
     let sql = format!(
         "INSERT INTO {TRIGGER_TABLE} (id, name, tbl, timing, events, update_columns, row_level, when_condition, function, args) \
          VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {})",
@@ -1600,7 +1716,7 @@ mod tests {
 
     #[test]
     fn trigger_statements_are_read() {
-        let TriggerStatement::Create { trigger, or_replace } = parse_trigger_statement(
+        let TriggerStatement::Create { trigger, or_replace, .. } = parse_trigger_statement(
             "CREATE OR REPLACE TRIGGER set_at BEFORE INSERT OR UPDATE OF a, b ON public.t FOR EACH ROW \
              WHEN (NEW.a IS NOT NULL) EXECUTE FUNCTION touch('x', 'y')",
         )
@@ -1621,6 +1737,8 @@ mod tests {
                 when: "NEW.a IS NOT NULL".into(),
                 function: "touch".into(),
                 args: vec!["x".into(), "y".into()],
+                old_table: None,
+                new_table: None,
             }
         );
         assert_eq!(
@@ -1637,6 +1755,38 @@ mod tests {
         ] {
             assert_eq!(instead(rest).unwrap_err(), ("0A000", message.to_string()));
         }
+    }
+
+    #[test]
+    fn transition_tables_are_read_and_refused_as_postgresql_does() {
+        let made = |rest: &str| -> Result<TriggerDef, Refusal> {
+            let sql = format!("CREATE TRIGGER x {rest} EXECUTE FUNCTION f()");
+            let TriggerStatement::Create { mut trigger, referencing, .. } = parse_trigger_statement(&sql).unwrap()? else { panic!("a trigger") };
+            trigger.take_tables(&referencing)?;
+            Ok(trigger)
+        };
+        let t = made("AFTER UPDATE ON t REFERENCING NEW TABLE \"N x\" OLD TABLE AS O FOR EACH ROW").unwrap();
+        assert_eq!((t.old_table.as_deref(), t.new_table.as_deref(), t.row_level), (Some("o"), Some("N x"), true));
+        let t = made("AFTER INSERT ON t REFERENCING NEW TABLE AS n WHEN (1 > 0)").unwrap();
+        assert_eq!((t.new_table.as_deref(), t.row_level, t.when.as_str()), (Some("n"), false, "1 > 0"));
+        for (rest, code, message) in [
+            ("BEFORE INSERT ON t REFERENCING NEW TABLE AS n", "42P17", "transition table name can only be specified for an AFTER trigger"),
+            ("AFTER INSERT OR UPDATE ON t REFERENCING NEW TABLE AS n", "0A000", "transition tables cannot be specified for triggers with more than one event"),
+            ("AFTER UPDATE OF v ON t REFERENCING NEW TABLE AS n", "0A000", "transition tables cannot be specified for triggers with column lists"),
+            ("AFTER INSERT ON t REFERENCING OLD TABLE AS n", "42P17", "OLD TABLE can only be specified for a DELETE or UPDATE trigger"),
+            ("AFTER DELETE ON t REFERENCING NEW TABLE AS n", "42P17", "NEW TABLE can only be specified for an INSERT or UPDATE trigger"),
+            ("AFTER TRUNCATE ON t REFERENCING OLD TABLE AS n", "0A000", "TRUNCATE triggers with transition tables are not supported"),
+            ("AFTER UPDATE ON t REFERENCING NEW TABLE n OLD TABLE n", "42P17", "OLD TABLE name and NEW TABLE name cannot be the same"),
+            ("AFTER UPDATE ON t REFERENCING NEW TABLE n NEW TABLE m", "42P17", "NEW TABLE cannot be specified multiple times"),
+            ("AFTER INSERT ON t REFERENCING NEW n FOR EACH ROW", "42601", "syntax error at or near \"n\""),
+            ("AFTER INSERT ON t REFERENCING FOR EACH ROW", "42601", "syntax error at or near \"FOR\""),
+            ("AFTER INSERT ON t REFERENCING NEW TABLE AS n WHEN (EXISTS (SELECT 1 FROM n))", "0A000", "cannot use subquery in trigger WHEN condition"),
+        ] {
+            assert_eq!(made(rest).unwrap_err(), (code, message.to_string()), "{rest}");
+        }
+        assert!(made("AFTER INSERT ON t REFERENCING NEW ROW AS n FOR EACH ROW").unwrap_err().1.starts_with("ROW variable naming"));
+        let constraint = parse_trigger_statement("CREATE CONSTRAINT TRIGGER x AFTER INSERT ON t REFERENCING NEW TABLE AS n EXECUTE FUNCTION f()");
+        assert_eq!(constraint.unwrap().unwrap_err().0, "42601");
     }
 
     #[test]

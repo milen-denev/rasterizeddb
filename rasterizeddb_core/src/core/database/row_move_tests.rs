@@ -191,7 +191,7 @@ async fn on_conflict_do_update_refuses_a_move() {
     )
     .await
     .unwrap_err();
-    assert!(e.contains("invalid ON UPDATE specification") && e.contains("not supported"), "{e}");
+    assert!(e.contains("invalid ON UPDATE specification") && e.contains("0A000"), "{e}");
     assert_eq!(rows(&db).await, before);
     exec(
         &db,
