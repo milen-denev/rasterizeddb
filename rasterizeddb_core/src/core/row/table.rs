@@ -803,6 +803,10 @@ impl<S: StorageIO> Drop for Table<S> {
         // A stored permit if the task is not waiting yet: never lost.
         self.services_released.notify_one();
         if let Ok(d) = self.data() {
+            #[cfg(feature = "columnar")]
+            if self.schema.special.is_column_only() {
+                crate::core::columnar::store::unregister_only(&*d.io_pointers);
+            }
             crate::core::index_store::load::closed(&self.gate, &d.seal.closed);
         }
     }
@@ -2258,7 +2262,7 @@ impl<S: StorageIO> Table<S> {
         // forget sweep before one can run.
         #[cfg(feature = "columnar")]
         if schema.special.is_column_only() {
-            crate::core::columnar::store::register_only(&io_pointers.get_name(), columnar_changes.clone(), io_schema.clone());
+            crate::core::columnar::store::register_only(&*io_pointers, columnar_changes.clone(), io_schema.clone());
         }
         Self {
             schema,
@@ -2445,7 +2449,7 @@ impl<S: StorageIO> Table<S> {
         if self.schema.special.is_column_only()
             && let Ok(d) = self.data()
         {
-            crate::core::columnar::store::unregister_only(&d.io_pointers.get_name());
+            crate::core::columnar::store::unregister_only(&*d.io_pointers);
         }
     }
 
