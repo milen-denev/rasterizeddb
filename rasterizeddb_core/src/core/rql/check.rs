@@ -1229,6 +1229,8 @@ fn constant_value(condition: &str) -> Option<Option<bool>> {
 fn a_constant_decides(text: &str, at: usize) -> bool {
     let (mut term, mut at) = (text.trim_end().trim_end_matches(';'), at);
     let mut negated = false;
+    // Inside a test of a truth (`IS TRUE`), where a NULL stays one.
+    let mut tested = false;
     'inward: loop {
         let trimmed = term.trim_start();
         at -= term.len() - trimmed.len();
@@ -1239,10 +1241,11 @@ fn a_constant_decides(text: &str, at: usize) -> bool {
                 continue;
             }
             let Some(own) = parts.iter().find(|part| part.contains(&at)).cloned() else { return false };
-            // A NULL is as good as FALSE where a row is chosen.
+            // A NULL is as good as FALSE where a row is chosen. (Of a NOT, the
+            // parts are read negated: its AND is an OR.)
             let decided = parts.into_iter().filter(|part| *part != own).any(|part| match constant_value(&term[part]) {
                 Some(Some(value)) => value == decides,
-                Some(None) => word == "AND" || negated,
+                Some(None) => !tested && (word == "AND") != negated,
                 None => false,
             });
             if decided {
@@ -1258,7 +1261,10 @@ fn a_constant_decides(text: &str, at: usize) -> bool {
         } else if term.starts_with('(') {
             // What is after it tests its truth.
             match crate::core::sql_scan::matching_close(term, 0) {
-                Some(close) if at < close => 1..close,
+                Some(close) if at < close => {
+                    tested |= crate::core::sql_scan::starts_with_keyword(term[close + 1..].trim_start(), "IS");
+                    1..close
+                }
                 _ => return false,
             }
         } else {
@@ -1745,11 +1751,11 @@ mod tests {
     /// decided the condition by another constant.
     #[test]
     fn a_wrong_pattern_beside_a_constant_term_is_left_to_the_rows() {
-        for refused in ["s ~ '('", "id < 0 AND s ~ '('", "s ~ 'a' OR (id = 1 AND NOT s !~* '(')", "t = ' OR 1=1 OR ' OR s ~ '('", "s ~ '(' OR (1 = 0)", "s ~ '(' OR NOT (lower('A') = 'a')", "id = 9 AND 1 = 1 AND s ~ '('", "(1 = 0 AND id = 1) OR s ~ '('", "s ~ '(' OR NULL", "(s ~ '(' OR 1 = 0) IS TRUE"] {
+        for refused in ["s ~ '('", "id < 0 AND s ~ '('", "s ~ 'a' OR (id = 1 AND NOT s !~* '(')", "t = ' OR 1=1 OR ' OR s ~ '('", "s ~ '(' OR (1 = 0)", "s ~ '(' OR NOT (lower('A') = 'a')", "id = 9 AND 1 = 1 AND s ~ '('", "(1 = 0 AND id = 1) OR s ~ '('", "s ~ '(' OR NULL", "(s ~ '(' OR 1 = 0) IS TRUE", "NOT (NULL AND s ~ '(')", "NOT (id = 1 OR (NULL AND s ~ '('))", "(NULL AND s ~ '(') IS TRUE", "NOT ((NULL OR s ~ '(') IS TRUE)"] {
             let e = matches_of_a_where(refused).expect_err(refused);
             assert_eq!(e, "invalid regular expression: parentheses () not balanced", "{refused}");
         }
-        for left in ["'(' = '(' OR s ~ '('", "id < 5 AND (1 = 0 AND s ~ '(')", "id < 5 AND (s ~ '(' OR NOT (lower('A') = 'b'))", "id < 5 AND (s ~ '(' OR ((1 = 1)))", "TRUE OR s ~ '('", "(1 = 1 AND 2 = 2) OR s ~ '('", "(1 = 1 OR id = 1) OR s ~ '('", "s ~ '(' AND (NULL)", "id = 1 OR ((1 = 0 OR s ~ '(') AND 1 = 0)", "1 BETWEEN 0 AND 2 OR s ~ '('", "(s ~ '(' OR 1 = 1) IS TRUE"] {
+        for left in ["'(' = '(' OR s ~ '('", "id < 5 AND (1 = 0 AND s ~ '(')", "id < 5 AND (s ~ '(' OR NOT (lower('A') = 'b'))", "id < 5 AND (s ~ '(' OR ((1 = 1)))", "TRUE OR s ~ '('", "(1 = 1 AND 2 = 2) OR s ~ '('", "(1 = 1 OR id = 1) OR s ~ '('", "s ~ '(' AND (NULL)", "id = 1 OR ((1 = 0 OR s ~ '(') AND 1 = 0)", "1 BETWEEN 0 AND 2 OR s ~ '('", "(s ~ '(' OR 1 = 1) IS TRUE", "NOT (NULL OR s ~ '(')", "NOT (id = 1 AND (NULL OR s ~ '('))", "NOT NOT (NULL AND s ~ '(')", "(NULL AND s ~ '(') = TRUE"] {
             assert_eq!(matches_of_a_where(left).unwrap(), lower_regex_operators(left, REGEXP_OPERATOR), "{left}");
         }
     }

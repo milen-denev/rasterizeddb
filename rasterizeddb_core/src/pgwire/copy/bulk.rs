@@ -577,7 +577,7 @@ impl Rows<'_> {
             }
             if escaped {
                 self.values.clear();
-                let (mut rows, _, _) = super::text_rows(b, copy, true).ok()?;
+                let (mut rows, _, _) = super::text_rows(b, copy, true, &mut Vec::new()).ok()?;
                 // An empty line is a row of one empty field.
                 let row = if rows.len() == 1 { rows.pop()? } else { return None };
                 for value in &row {
@@ -640,7 +640,7 @@ impl Rows<'_> {
             }
             // The rest of the block by the statement path's reader.
             self.values.clear();
-            let (rows, used, ended) = super::csv_rows(&bytes[start..], copy, last).ok()?;
+            let (rows, used, ended) = super::csv_rows(&bytes[start..], copy, last, &mut Vec::new()).ok()?;
             if used != bytes.len() - start {
                 return None;
             }

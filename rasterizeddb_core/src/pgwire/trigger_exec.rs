@@ -46,6 +46,8 @@ mod trigger_records;
 mod transition_tables;
 #[path = "returned_rows.rs"]
 mod returned_rows;
+#[path = "reg_variables.rs"]
+mod reg_variables;
 #[path = "set_calls.rs"]
 mod set_calls;
 #[path = "view_instead.rs"]
@@ -555,6 +557,7 @@ pub(super) fn kept_name(name: &str, text: &str) -> String {
 
 /// What a trigger function sees, besides its variables.
 struct Context<'a> {
+    database: &'a Database,
     trigger: &'a TriggerDef,
     event: Event,
     row_level: bool,
@@ -622,7 +625,7 @@ fn substitute(
                 j += 1;
             }
             if let Some((_, ty, value)) = vars.iter().rev().find(|(name, _, _)| *name == text[i..j]) {
-                out.push_str(&variable_literal(ty, value));
+                out.push_str(&variable_literal(ctx.database, ty, value));
                 i = j;
                 continue;
             }
@@ -721,7 +724,7 @@ fn substitute(
                             i = j;
                             continue;
                         }
-                        out.push_str(&variable_literal(ty, value));
+                        out.push_str(&variable_literal(ctx.database, ty, value));
                         i = j;
                         continue;
                     }
@@ -745,7 +748,7 @@ fn substitute(
                         let named = |name: &str| name.strip_prefix(prefix.as_str()).is_some_and(|n| same_column(n, &column));
                         let found = vars.iter().rev().find(|(name, _, _)| *name == field);
                         match found.or_else(|| vars.iter().rev().find(|(name, _, _)| named(name))) {
-                            Some((_, ty, value)) => out.push_str(&variable_literal(ty, value)),
+                            Some((_, ty, value)) => out.push_str(&variable_literal(ctx.database, ty, value)),
                             None if vars.iter().any(|(name, _, _)| name.starts_with(&prefix)) => {
                                 return Err(("42703".into(), format!("record \"{word}\" has no field \"{column}\"")));
                             }
@@ -814,10 +817,11 @@ fn held_record(
         .iter()
         .filter_map(|(name, ty, value)| {
             let name = name.strip_prefix(word)?.strip_prefix('.')?;
-            let read = variable_literal(ty, value);
+            let read = variable_literal(ctx.database, ty, value);
             // A `character(n)` came with its padding, which a document shows
             // and a cast to a type of no length takes off.
             let shown = match value {
+                Some(_) if reg_variables::is_shown_as_text(ty) => literal(value, Some("text")),
                 Some(v) if ty == "bpchar" && !v.is_empty() => literal(value, Some(&format!("character({})", v.chars().count()))),
                 _ => read.clone(),
             };
@@ -1019,10 +1023,12 @@ enum Returned {
 const RECORD: &str = "record";
 
 /// A variable's value as a literal of its type. An object-identifier type
-/// (`regclass`, …) is read as the name it prints: `format('%s', part)` is
-/// the relation's name, as in PostgreSQL, where the oid it would otherwise
-/// become is not.
-fn variable_literal(ty: &str, value: &Option<String>) -> String {
+/// that is no `regclass`, `regtype` or `oid` (`reg_variables`) is read as the
+/// name it prints.
+fn variable_literal(database: &Database, ty: &str, value: &Option<String>) -> String {
+    if let Some(written) = reg_variables::written(database, ty, value) {
+        return written;
+    }
     match ty {
         "" => literal(value, None),
         // A text value is its quoted string, with no cast around it: `(v
@@ -1072,20 +1078,7 @@ fn assign_row(
             return Err(("42601".into(), format!("record variable \"{target}\" cannot be part of a multiple-item INTO list")));
         }
         let value = values.next().flatten();
-        // A `regclass` variable given an oid holds the relation it names,
-        // which is what it prints as.
-        vars[at].2 = match value.as_deref().map(str::parse::<i64>) {
-            Some(Ok(oid)) if vars[at].1 == "regclass" => {
-                let mut named: Option<String> = None;
-                database.each_schema(|name, _| {
-                    if named.is_none() && crate::core::rql::catalog_model::oid_of(name) == oid {
-                        named = Some(name.to_string());
-                    }
-                });
-                named.or(value)
-            }
-            _ => value,
-        };
+        vars[at].2 = reg_variables::named(database, &vars[at].1, value);
     }
     Ok(())
 }
@@ -2026,7 +2019,7 @@ async fn run_do_body(database: &Arc<Database>, state: &mut SessionState, block: 
         old_table: None,
         new_table: None,
     };
-    let ctx = Context { trigger: &anonymous, event: Event::Insert, row_level: false, timing: Timing::After, fields: &[], function: false, volatile: true, returned: None };
+    let ctx = Context { database, trigger: &anonymous, event: Event::Insert, row_level: false, timing: Timing::After, fields: &[], function: false, volatile: true, returned: None };
     let mut vars = returned_rows::counters();
     if let Err(e) = Box::pin(trigger_records::declare(database, state, &ctx, &block.declarations, None, None, &mut vars)).await? {
         return Ok(Err(e));
@@ -2107,6 +2100,7 @@ pub(super) async fn run_function(
         .filter(|rows| rows.shape != crate::core::rql::functions::RowsShape::Value)
         .map(|rows| returned_rows::ReturnedRows::new(database, rows));
     let ctx = Context {
+        database,
         trigger: &anonymous,
         event: Event::Insert,
         row_level: false,
@@ -2498,7 +2492,7 @@ async fn fire_body(
     new: Option<Values>,
     old: Option<Values>,
 ) -> io::Result<Result<Option<Values>, Failure>> {
-    let ctx = Context { trigger, event, row_level: trigger.row_level, timing: trigger.timing, fields, function: false, volatile: true, returned: None };
+    let ctx = Context { database, trigger, event, row_level: trigger.row_level, timing: trigger.timing, fields, function: false, volatile: true, returned: None };
     let mut vars = returned_rows::counters();
     if let Err(e) = Box::pin(trigger_records::declare(database, state, &ctx, &block.declarations, new.as_ref(), old.as_ref(), &mut vars)).await? {
         return Ok(Err(e));
@@ -2710,7 +2704,7 @@ async fn applies(
     if trigger.when.is_empty() {
         return Ok(Ok(true));
     }
-    let ctx = Context { trigger, event, row_level: trigger.row_level, timing: trigger.timing, fields, function: false, volatile: true, returned: None };
+    let ctx = Context { database, trigger, event, row_level: trigger.row_level, timing: trigger.timing, fields, function: false, volatile: true, returned: None };
     // A constant kept without an offset was a UTC session's.
     let when = crate::core::session_zone::in_utc(|| when_with_offsets(&trigger.when, fields));
     let text = match substitute(&when, &ctx, new, old, &[]) {

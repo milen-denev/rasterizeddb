@@ -1233,7 +1233,9 @@ impl NativeSession {
         // tokenized or uppercased the whole text before it looked at its
         // first word: an eighth of a native point query.
         let schema_object = || {
-            crate::core::rql::views::parse_view_statement(stmt).is_some()
+            // One written with comments among its words is known by them there.
+            crate::core::sql_scan::plain_schema_change(stmt).is_some()
+                || crate::core::rql::views::parse_view_statement(stmt).is_some()
                 // `CREATE | DROP | ALTER DATABASE`: pgwire's path makes the
                 // database in the server's catalogue (`attach`), with its roles.
                 || crate::core::database::catalog::parse_database_statement(stmt).is_some()

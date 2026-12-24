@@ -827,6 +827,23 @@ pub(super) fn collected_array_type(arg: Option<&SchemaField>, arg_expr: Option<&
     }
 }
 
+/// The length of the `character(n)` an aggregate that picks one of its values
+/// gives, 0 for one of no length; `None` for any other value.
+pub(crate) fn picked_character(func: AggFunc, arg: Option<&SchemaField>, arg_expr: Option<&ArgExpression>) -> Option<u32> {
+    use crate::core::rql::type_modifier::TextTypmod;
+    if !matches!(func, AggFunc::Min | AggFunc::Max | AggFunc::AnyValue | AggFunc::Mode) {
+        return None;
+    }
+    match (arg_expr, arg) {
+        (Some(computed), _) => crate::core::rql::expr::bpchar_width(&computed.expr),
+        (None, Some(field)) if field.db_type == DbType::STRING => match field.text_typmod() {
+            Some(TextTypmod::Bpchar(n)) => Some(n),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// The column aggregate `slot` of a computed expression is read as: its result
 /// type and scale, named `__agg_<slot>`. One place for the computed select item
 /// and the computed `HAVING` condition.
@@ -864,6 +881,13 @@ pub(crate) fn computed_input_field(
         && let DbType::ARRAYOF(code) = collected_array_type(arg, arg_expr)
     {
         synth_field.set_text_typmod(crate::core::rql::type_modifier::element_typmod(code, None));
+    }
+    // The greatest `character(n)` is one: compared without its blanks, and
+    // measured and matched with them, as the column is.
+    if ty == DbType::STRING
+        && let Some(n) = picked_character(func, arg, arg_expr)
+    {
+        synth_field.set_text_typmod(Some(crate::core::rql::type_modifier::TextTypmod::Bpchar(n)));
     }
     // MIN and MAX of a `timestamp` (without time zone) column are one
     // too, so `max(a)::text` has no offset (`expr::yields_timestamp`).

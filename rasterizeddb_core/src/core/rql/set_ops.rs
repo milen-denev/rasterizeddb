@@ -1022,9 +1022,11 @@ pub fn refuse_mismatched_columns(parts: &UnionParts, database: &Arc<Database>) -
     let shown = |branch: usize, position: usize, t: &DbType| {
         let whole = (*t == DbType::ARRAY)
             .then(|| crate::core::rql::cte::declared_item_fields_among(&parts.branches[branch], database, &[]))
-            .and_then(|fields| fields.into_iter().nth(position).flatten())
-            .map(|f| f.declared_type());
-        type_display(whole.as_ref().unwrap_or(t))
+            .and_then(|fields| fields.into_iter().nth(position).flatten());
+        match whole.as_ref().and_then(|f| crate::core::rql::type_modifier::text_array_name(f.text_typmod())) {
+            Some(name) => name.to_string(),
+            None => type_display(whole.map(|f| f.declared_type()).as_ref().unwrap_or(t)),
+        }
     };
     let width = declared.iter().map(Vec::len).chain(written.iter().map(Vec::len)).max().unwrap_or(0);
     for position in 0..width {
@@ -1174,20 +1176,29 @@ pub(crate) fn refuse_unlike_kinds(
     };
     for at in 0..sides.iter().map(Vec::len).max().unwrap_or(0) {
         let mut held: Option<((u8, u8), &DbType)> = None;
+        let mut held_in = 0;
         for (branch, own) in sides.iter().enumerate() {
             let Some(Side::Of(t)) = own.get(at) else { continue };
             let Some(kind) = kind(t) else { continue };
             match held {
-                None => held = Some((kind, t)),
+                None => (held, held_in) = (Some((kind, t)), branch),
                 Some((first, _)) if first == kind => {}
                 // (A document beside an array is of two families.)
                 Some((first, _)) if (first.0 == 2) != (kind.0 == 2) => {}
                 Some((_, first)) => {
+                    let shown = |branch: usize, t: &DbType| {
+                        crate::core::rql::cte::declared_item_fields_among(&parts.branches[branch], database, &[])
+                            .into_iter()
+                            .nth(at)
+                            .flatten()
+                            .and_then(|f| crate::core::rql::type_modifier::text_array_name(f.text_typmod()))
+                            .map_or_else(|| type_display(t), str::to_string)
+                    };
                     return Err(format!(
                         "{} could not convert type {} to {}",
                         operator_name(&ops, branch),
-                        type_display(t),
-                        type_display(first)
+                        shown(branch, t),
+                        shown(held_in, first)
                     ));
                 }
             }

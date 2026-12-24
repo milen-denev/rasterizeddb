@@ -6008,15 +6008,31 @@ fn contains_padded_literal(text: &str) -> bool {
 /// DISTINCT FROM`, which the evaluator computes with the cast as written.
 pub(crate) fn padded_constants_as_bpchar(text: &str) -> Option<String> {
     use crate::core::rql::type_modifier::{TextTypmod, parse_text_typmod};
-    if !contains_padded_literal(text) || crate::core::sql_scan::contains_ignore_ascii_case(text, b"distinct") {
+    let spelled = character_casts_as_operators(text);
+    let text = spelled.as_deref().unwrap_or(text);
+    if !contains_padded_literal(text) {
         return None;
     }
+    // (`(v = 'ab '::char(5)) IS TRUE` tests the comparison, not the constant.)
+    let is_distinct = |rest: &str| {
+        let mut words = rest.split_whitespace().map(|w| w.to_ascii_uppercase());
+        words.next().as_deref() == Some("IS")
+            && match words.next().as_deref() {
+                Some("NOT") => words.next().as_deref() == Some("DISTINCT"),
+                word => word == Some("DISTINCT"),
+            }
+    };
     // Whether what follows the constant, past what closes around it, matches
     // it with a pattern.
     let matched = |rest: &str| {
         let rest = rest.trim_start_matches(|c: char| c == ')' || c.is_whitespace());
         rest.starts_with(['~', '!']) && !rest.starts_with("!=")
             || ["LIKE", "ILIKE", "SIMILAR", "NOT"].iter().any(|word| crate::core::sql_scan::starts_with_keyword(rest, word))
+            || is_distinct(rest)
+    };
+    let distinct = |before: &str| {
+        let before = before.trim_end_matches(|c: char| c == '(' || c.is_whitespace()).as_bytes();
+        before.len() >= 4 && before[before.len() - 4..].eq_ignore_ascii_case(b"FROM")
     };
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -6048,7 +6064,7 @@ pub(crate) fn padded_constants_as_bpchar(text: &str) -> Option<String> {
                 // (`E'…'` and `B'…'` are written otherwise than they read.)
                 let prefixed = start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
                 let joined = text[..start].trim_end().ends_with('|');
-                if prefixed || joined || calls.contains(&true) {
+                if prefixed || joined || calls.contains(&true) || distinct(&text[..start]) {
                     continue;
                 }
                 let Some(cast) = text.get(i..).and_then(|r| r.trim_start().strip_prefix("::")) else { continue };
@@ -6074,6 +6090,57 @@ pub(crate) fn padded_constants_as_bpchar(text: &str) -> Option<String> {
                 continue;
             }
             _ => {}
+        }
+        i += 1;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&text[copied..]);
+    Some(out)
+}
+
+/// `text` with each `CAST('ab ' AS char(5))` as `'ab '::char(5)`; `None`
+/// where it has none.
+fn character_casts_as_operators(text: &str) -> Option<String> {
+    use crate::core::rql::type_modifier::{TextTypmod, parse_text_typmod};
+    use crate::core::sql_scan::{contains_ignore_ascii_case, matching_close, skip_quoted, starts_with_keyword, string_literal_end};
+    if !contains_ignore_ascii_case(text, b"cast") || !contains_ignore_ascii_case(text, b"char") {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::new();
+    let (mut copied, mut i) = (0, 0);
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if bytes[i] == LIFTED_OPEN {
+            i = bytes[i..].iter().position(|b| *b == LIFTED_CLOSE).map_or(bytes.len(), |p| i + p + 1);
+            continue;
+        }
+        let word = bytes.get(i..i + 4).is_some_and(|w| w.eq_ignore_ascii_case(b"CAST"))
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'"' | b'.') || bytes[i - 1] >= 0x80));
+        if word {
+            let open = text.len() - text[i + 4..].trim_start().len();
+            if bytes.get(open) == Some(&b'(')
+                && let Some(close) = matching_close(text, open)
+                && let inner = text[open + 1..close].trim()
+                && inner.starts_with('\'')
+            {
+                let end = string_literal_end(inner.as_bytes(), 0, false).min(inner.len());
+                let ty = inner[end..].trim_start();
+                if starts_with_keyword(ty, "AS") && matches!(parse_text_typmod(ty[2..].trim()), Some(Ok(TextTypmod::Bpchar(_)))) {
+                    out.push_str(&text[copied..i]);
+                    out.push_str(&inner[..end]);
+                    out.push_str("::");
+                    out.push_str(ty[2..].trim());
+                    copied = close + 1;
+                    i = copied;
+                    continue;
+                }
+            }
         }
         i += 1;
     }
@@ -6540,6 +6607,7 @@ fn lift_term(
         || distinct_from_expression(body, schema)
         || compares_a_date_with_a_stamp(body, schema)
         || compares_an_interval(body, schema)
+        || (!plain && compares_a_computed_character(body, schema))
         || compares_a_computed_time(body, schema)
         || compares_a_computed_address(body, schema)
         || tests_a_computed_time_or_interval(body, schema)
@@ -6637,6 +6705,46 @@ fn compares_a_date_with_a_stamp(body: &str, schema: &SmallVec<[SchemaField; 20]>
                 .is_ok_and(|e| !matches!(e, Expr::Column(_)) && static_type(&e) == crate::core::db_type::DbType::DATE)
     };
     dated(&body[..at]) || (!keyword && dated(&body[end..]))
+}
+
+/// Whether `body` compares a `character(n)` with a `character varying` that
+/// the row computes (`coalesce(v, 'q') = 'ab '::char(5)`, `v::varchar = c`),
+/// or a column of one with an array of the other: neither's blanks count
+/// there, which the evaluator's comparison knows. A bare column beside a
+/// constant or a column is [`beside_padded_literals`]' and the scan's own.
+fn compares_a_computed_character(body: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
+    use crate::core::rql::expr::{Expr, parse, yields_bpchar, yields_varchar};
+    let constant = contains_padded_literal(body);
+    if !(constant || (body.contains('(') || body.contains("::")) && schema.iter().any(|f| !f.is_deleted && matches!(f.text_typmod(), Some(crate::core::rql::type_modifier::TextTypmod::Bpchar(_))))) {
+        return false;
+    }
+    let Some((at, end, keyword)) = comparison_operator(body) else {
+        return false;
+    };
+    let Ok(left) = parse(body[..at].trim(), schema) else {
+        return false;
+    };
+    let computed = |e: &Expr| !matches!(e, Expr::Column(_));
+    let rest = body[if keyword { at } else { end }..].trim();
+    if keyword {
+        let starts = |t: &str, w: &str| crate::core::sql_scan::starts_with_keyword(t, w);
+        let list = if starts(rest, "NOT") { rest[3..].trim_start() } else { rest };
+        return constant
+            && computed(&left)
+            && yields_varchar(&left)
+            && (starts(list, "IN") || starts(list, "BETWEEN"))
+            && !crate::core::sql_scan::contains_ignore_ascii_case(list, b"select");
+    }
+    // `v = ANY('{ab ,q}'::char(5)[])`: the array's elements are its type.
+    let quantified = ["ANY", "SOME", "ALL"].iter().find(|w| crate::core::sql_scan::starts_with_keyword(rest, w));
+    if let Some(word) = quantified {
+        let array = rest[word.len()..].trim_start().strip_prefix('(').map(str::trim_start);
+        return constant && yields_varchar(&left) && array.is_some_and(|a| a.starts_with('\''));
+    }
+    let Ok(right) = parse(rest, schema) else {
+        return false;
+    };
+    (yields_varchar(&left) && computed(&left) && yields_bpchar(&right)) || (yields_varchar(&right) && computed(&right) && yields_bpchar(&left))
 }
 
 /// Whether `body` is `x IS [NOT] DISTINCT FROM y` with something other than
@@ -11494,6 +11602,11 @@ mod tests {
             ("'abcd'::character(2) <> v", "'ab'::bpchar <> v"),
             ("NOT (v IN ('a ' :: char(3), 'b'))", "NOT (v IN ('a'::bpchar, 'b'))"),
             ("(v, id) = ('it''s '::char(9), 2)", "(v, id) = ('it''s'::bpchar, 2)"),
+            ("v = CAST('ab ' AS char(5)) AND id > 1", "v = 'ab'::bpchar AND id > 1"),
+            ("v = 'ab '::char(5) OR v IS DISTINCT FROM 'q'", "v = 'ab'::bpchar OR v IS DISTINCT FROM 'q'"),
+            ("v = cast ( 'it''s ' as character(9) )", "v = 'it''s'::bpchar"),
+            ("(v = 'ab '::char(5)) IS TRUE", "(v = 'ab'::bpchar) IS TRUE"),
+            ("(v = 'ab '::char(5)) IS NOT NULL", "(v = 'ab'::bpchar) IS NOT NULL"),
         ] {
             assert_eq!(super::padded_constants_as_bpchar(text).as_deref(), Some(there), "{text}");
         }
@@ -11504,10 +11617,14 @@ mod tests {
             "v = 'ab'::char(5) || 'x'",
             "v = '''x''::char(3)'",
             "v = \"'a'::char(3)\"",
+            "octet_length(CAST('ab' AS char(5))) = 5",
+            "v = CAST('ab ' AS varchar(5))",
+            "v = CAST(c AS char(5))",
             "'ab'::char(5) LIKE 'ab'",
             "('ab'::char(5)) NOT LIKE t",
             "'ab'::char(5) ~ 'b $'",
             "v IS DISTINCT FROM 'ab '::char(5)",
+            "('ab '::char(5)) IS NOT DISTINCT FROM v",
         ] {
             assert_eq!(super::padded_constants_as_bpchar(kept), None, "{kept}");
         }

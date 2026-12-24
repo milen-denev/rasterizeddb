@@ -265,6 +265,8 @@ mod ddl_round11_tests;
 #[cfg(test)]
 mod r12_reg_tests;
 #[cfg(test)]
+mod r13_types_tests;
+#[cfg(test)]
 mod error_detail_tests;
 #[cfg(test)]
 mod wire_type_tests;
@@ -1973,6 +1975,9 @@ tokio::task_local! {
     /// Set while a statement runs for another one, its reply going to a
     /// buffer rather than the client (see [`hold_reply`]).
     static INTERNAL_RUN: ();
+    /// Whether what it answers is passed on to a client as it is, and not
+    /// read by what runs it ([`keeps_oids`]).
+    static PASSED_ON: bool;
 }
 
 tokio::task_local! {
@@ -2179,7 +2184,18 @@ async fn view_calls_refusal(
 
 /// Runs `fut`, a statement run for another, outside the reply hold.
 pub(super) async fn internal_run<F: std::future::Future>(fut: F) -> F::Output {
-    INTERNAL_RUN.scope((), crate::core::row::late_error::apart(fut)).await
+    PASSED_ON.scope(false, INTERNAL_RUN.scope((), crate::core::row::late_error::apart(fut))).await
+}
+
+/// [`internal_run`] of a query whose rows are the client's, a cursor's.
+async fn internal_run_passed_on<F: std::future::Future>(fut: F) -> F::Output {
+    internal_run(PASSED_ON.scope(true, fut)).await
+}
+
+/// Whether a `regclass` the running query gives stays the oid: what reads it
+/// is a statement of a body, not a client that is shown a name.
+pub(crate) fn keeps_oids() -> bool {
+    runs_for_another() && !PASSED_ON.try_with(|passed| *passed).unwrap_or(false)
 }
 
 /// Whether what runs now is a statement run for another ([`internal_run`]).
@@ -4409,6 +4425,9 @@ struct SessionState {
     error_base: Option<usize>,
     /// What the last integrity error is about (`rql::failing_row`).
     failing_row: Option<Box<crate::core::rql::failing_row::FailingRow>>,
+    /// Where in its data the error of a COPY is (`copy::place`), until the
+    /// client is told.
+    copy_place: Option<String>,
     /// An error of a `COMMIT`, worded for the session's role already: while
     /// the block's own tables and grants were still there to ask.
     key_settled: Option<String>,
@@ -4973,6 +4992,7 @@ impl SessionState {
             native: false,
             error_text: String::new(),
             failing_row: None,
+            copy_place: None,
             key_settled: None,
             body_text: None,
             error_base: Some(0),
@@ -10238,6 +10258,9 @@ where
         "division by zero" => ("22012", of_a_subquery),
         // (A constraint's own words, which name its key, table and column.)
         _ if sqlstate.starts_with("23") => (sqlstate, of_a_subquery),
+        // (Of two types in one column of its own set operation.)
+        _ if of_a_subquery.len() < message.len() && of_a_subquery.contains(" could not convert type ") => ("42846", of_a_subquery),
+        _ if of_a_subquery.len() < message.len() && of_a_subquery.ends_with(" cannot be matched") => ("42804", of_a_subquery),
         _ => (sqlstate, message),
     };
     // A value no label of its enum type, which the column's constraint
@@ -10400,7 +10423,9 @@ where
         Some(database) if sqlstate == "23505" && INTERNAL_RUN.try_with(|_| ()).is_err() => told_keys::table_of(&database, state, message),
         _ => None,
     };
-    send_error_response_at(stream, sqlstate, message, position, called, table.as_deref()).await
+    // (Not with an error of a statement run for the COPY.)
+    let place = if INTERNAL_RUN.try_with(|_| ()).is_err() { state.copy_place.take() } else { None };
+    send_error_response_at(stream, sqlstate, message, position, called, table.as_deref(), place.as_deref()).await
 }
 
 /// [`fail_statement`] for the block a batch shares, which did not commit at
@@ -11441,6 +11466,13 @@ where
     if let Some((code, message)) = catalogue_guard(state, stmt) {
         return fail_statement(state, stream, code, &message).await;
     }
+    // A DEFAULT its column does not take, by the types alone.
+    if !(state.view_internal || state.partition_internal || state.system_catalog || state.system_statement)
+        && let Some(message) = crate::core::rql::default_types::refusal(database, stmt)
+        && !converts_on_assignment(state)
+    {
+        return fail_statement(state, stream, "42804", &message).await;
+    }
     // Encrypted columns (`column_crypto`): the client's text, before any
     // pass rewrites it, may not compute on one.
     if let Err(e) = crate::core::column_crypto::guard(database, stmt) {
@@ -11544,7 +11576,7 @@ where
         transaction_us: state.transaction.as_ref().map_or(state.message_us, |t| t.started_us),
         statement_us: state.message_us,
         zone: state.zone,
-        front_end: crate::core::statement_clock::front_end(),
+        front_end: crate::core::statement_clock::front_end() || converts_on_assignment(state),
         shipped: ships_its_text(database, stmt),
     };
     let result = crate::core::statement_clock::scope(clock, crate::core::cancel::STATEMENT_CANCEL
@@ -15257,7 +15289,7 @@ where
     // from the types (`rql::assignment`).
     if !state.view_internal
         && let Some(message) = crate::core::rql::assignment::refusal(database, stmt)
-        && !show_parameter(state, crate::core::rql::assignment::IMPLICIT_PARAMETER).is_some_and(|v| v.trim_matches('\'') == "on")
+        && !converts_on_assignment(state)
     {
         return fail_statement(state, stream, "42804", &message).await;
     }
@@ -18818,7 +18850,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         "RDB02", "RDB03", "57P03", "3F000", "0A000", "22003", "42501", "XX000", "55000", "XX001", "42601", "42704", "42P01",
         "42710", "22023", "22021", "42809", "42602", "58030", "22007", "22001", "25001", "08007", "25006",
         "53100", "3D000", "08P01", "21000", "22008", "22012", "22014", "22P02", "23502", "23503", "23505", "23514",
-        "25P01", "28000", "2BP01", "40001", "42702", "42703", "42803", "42804", "42883", "42939", "42P10", "42P17",
+        "25P01", "28000", "2BP01", "40001", "42701", "42702", "42703", "42803", "42804", "42883", "42939", "42P10", "42P17",
         "42P20", "53200", "53400", "54000", "54001", "55006", "57014", "23001",
     ] {
         if message.get(..code.len()).is_some_and(|head| head.eq_ignore_ascii_case(code))
@@ -20050,10 +20082,8 @@ fn open_implicit_block(database: &Arc<Database>, state: &mut SessionState) {
 /// statement, as before.
 fn opens_an_implicit_block(sql: &str) -> bool {
     // Asked at every `Execute` outside a block, so it allocates nothing.
-    let mut words = crate::core::sql_scan::after_leading_comments(sql)
-        .trim_start_matches('(')
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .filter(|w| !w.is_empty());
+    let head = crate::core::sql_scan::after_leading_comments(sql).trim_start_matches('(');
+    let mut words = head.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|w| !w.is_empty());
     let first = words.next().unwrap_or("");
     let is = |word: &str, any: &[&str]| any.iter().any(|w| word.eq_ignore_ascii_case(w));
     let control = is(
@@ -20064,7 +20094,12 @@ fn opens_an_implicit_block(sql: &str) -> bool {
         // A vault's PURGE or ROTATE KEY, which a block refuses (25001): they
         // change keys at once, past any rollback.
         || (is(first, &["VAULT"]) && words.clone().any(|w| is(w, &["PURGE", "ROTATE"])))
-        || (is(first, &["CREATE", "DROP", "ALTER"]) && words.next().is_some_and(|w| w.eq_ignore_ascii_case("DATABASE")))
+        // (`CREATE /* c */ DATABASE` too.)
+        || (is(first, &["CREATE", "DROP", "ALTER"])
+            && crate::core::sql_scan::starts_with_keyword(
+                crate::core::sql_scan::after_leading_comments(head.trim_start().get(first.len()..).unwrap_or("")),
+                "DATABASE",
+            ))
         // A partition restructure, which a block refuses (25001): only
         // parsed when a word could make it one.
         || (is(first, &["CREATE", "ALTER"])
@@ -23651,6 +23686,12 @@ fn sees_listen_port(state: &SessionState) -> bool {
         })
 }
 
+/// Whether the session is a front-end node's, for a MySQL or SQL Server client
+/// of its own (`assignment::IMPLICIT_PARAMETER`).
+fn converts_on_assignment(state: &SessionState) -> bool {
+    state.settings.get(crate::core::rql::assignment::IMPLICIT_PARAMETER).is_some_and(|v| v.trim_matches('\'') == "on")
+}
+
 /// The value of a run-time parameter as `SHOW` reports it, or `None` for one
 /// this server does not have.
 ///
@@ -26067,7 +26108,7 @@ async fn send_error_response<S>(stream: &mut S, sqlstate: &str, message: &str) -
 where
     S: AsyncWrite + Unpin,
 {
-    send_error_response_at(stream, sqlstate, message, None, true, None).await
+    send_error_response_at(stream, sqlstate, message, None, true, None, None).await
 }
 
 /// [`send_error_response`] with the statement position the error points at
@@ -26080,6 +26121,7 @@ async fn send_error_response_at<S>(
     position: Option<usize>,
     called: bool,
     table: Option<&str>,
+    context: Option<&str>,
 ) -> io::Result<()>
 where
     S: AsyncWrite + Unpin,
@@ -26186,6 +26228,12 @@ where
     if let Some(position) = position {
         payload.push(b'P');
         payload.extend_from_slice(position.to_string().as_bytes());
+        payload.push(0);
+    }
+
+    if let Some(context) = context {
+        payload.push(b'W');
+        payload.extend_from_slice(field_text(context).as_bytes());
         payload.push(0);
     }
 
@@ -27369,6 +27417,7 @@ mod sqlstate_tests {
             ),
             ("Table already exists", "42P07"),
             ("column 'x' already exists", "42701"),
+            ("42701: column \"a\" of relation \"t\" already exists", "42701"),
             ("constraint 'u' already exists on 'users'", "42710"),
             ("value 300 is out of range for type U8", "22003"),
             ("permission denied: CREATE ROLE requires superuser", "42501"),

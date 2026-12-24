@@ -417,6 +417,17 @@ pub fn described_element(raw: u32) -> Option<u8> {
     (code != crate::core::db_type::DbType::STRING.to_byte()).then_some(code)
 }
 
+/// The name of an array type whose elements are kept as text and declared
+/// otherwise, a `varchar(5)[]` or a `character(3)[]`, as an error names it.
+pub fn text_array_name(typmod: Option<TextTypmod>) -> Option<&'static str> {
+    let Some(TextTypmod::Element(raw)) = typmod else { return None };
+    match element_modifier(raw)? {
+        ElementModifier::Varchar(_) => Some("character varying[]"),
+        ElementModifier::Bpchar(_) => Some("character[]"),
+        _ => None,
+    }
+}
+
 /// The element modifier a [`TextTypmod::Element`] value holds.
 pub fn element_modifier(raw: u32) -> Option<ElementModifier> {
     let value = raw >> ELEMENT_VALUE_SHIFT;

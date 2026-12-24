@@ -48,6 +48,8 @@ pub(crate) mod table_defaults;
 pub(crate) mod asked;
 /// What may not stand in an expression a table keeps, by the client's text.
 pub(crate) mod declared_text;
+/// Whether a declared column takes the type of its `DEFAULT`.
+pub(crate) mod default_types;
 /// Conflict retries waiting on the transaction they met (slice B6).
 pub(crate) mod conflict_wait;
 /// A joined write's lost rows, locked before its next attempt.

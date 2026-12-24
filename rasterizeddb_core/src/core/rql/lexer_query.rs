@@ -205,6 +205,10 @@ fn parse_computed_item(
             synth_field.scale = func.synthetic_scale(Some(field));
         }
         synth_field.without_time_zone = field.without_time_zone;
+        // It is the column itself, a `character(n)` or a `varchar` as declared.
+        if ty == crate::core::db_type::DbType::STRING {
+            synth_field.set_text_typmod(field.text_typmod());
+        }
         synth_schema.push(synth_field);
         inputs.push(crate::core::rql::aggregate::ComputedInput {
             func,
@@ -639,12 +643,27 @@ fn parse_select_items(
             return Err("SELECT DISTINCT is not supported yet".to_string());
         }
 
+        // `lag(n) OVER (ORDER BY id) IS NULL`: a condition around the call.
+        let null_test = null_test_item(item);
+        if let Some((test, alias)) = &null_test
+            && !crate::core::rql::window::window_calls(test).is_empty()
+            && let Some(outcome) = crate::core::rql::window::parse_around(test, alias.clone(), schema)
+        {
+            let spec = outcome?;
+            out.push(SelectItem::Window {
+                db_type: spec.result_type(),
+                label: spec.label.clone(),
+                spec,
+            });
+            continue;
+        }
+
         // `x IS [NOT] NULL` is a boolean. The alias split below read the `IS`
         // as an alias, so `doc->>'a' IS NULL` came back as the extracted text
         // in a column named `IS`. It is answered as the CASE it means, by the
         // expression evaluator, which reads a path's NULL as PostgreSQL does.
         // Over an aggregate (`sum(v) IS NULL`) the computed path reads it.
-        if let Some((test, alias)) = null_test_item(item).filter(|(test, _)| find_aggregate_calls(test).is_empty()) {
+        if let Some((test, alias)) = null_test.filter(|(test, _)| find_aggregate_calls(test).is_empty()) {
             // `a = 1 AND b IS NULL` can be NULL, which the CASE is not.
             let joined = if crate::core::rql::expr::joins_conditions(&test) {
                 crate::core::rql::join::comparison_value(&test, schema)?
