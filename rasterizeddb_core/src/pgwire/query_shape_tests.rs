@@ -537,3 +537,33 @@ async fn calls_that_return_rows_beside_groups_and_each_other() {
     check("calls_that_return_rows_beside_groups_and_each_other", CALLS_THAT_RETURN_ROWS_BESIDE_GROUPS_AND_EACH_OTHER_SETUP, CALLS_THAT_RETURN_ROWS_BESIDE_GROUPS_AND_EACH_OTHER, CALLS_THAT_RETURN_ROWS_BESIDE_GROUPS_AND_EACH_OTHER_REFUSED).await;
 }
 
+/// A PL/pgSQL function's rows for each row of the query around it, and in a `CREATE TABLE … AS`.
+const PLPGSQL_ROWS_FOR_EACH_ROW_AROUND_THE_CALL_SETUP: &[&str] = &[
+    "CREATE TABLE pt (id int, n int)",
+    "INSERT INTO pt VALUES (1, 2), (2, 1), (3, 0), (4, NULL)",
+    "CREATE FUNCTION pf(n int) RETURNS SETOF int LANGUAGE plpgsql AS 'BEGIN FOR i IN 1..coalesce(n, 0) LOOP RETURN NEXT i * 10; END LOOP; RETURN; END'",
+    "CREATE TABLE pc AS SELECT id, x FROM pt, pf(pt.n) x",
+    "CREATE TABLE pc2 AS SELECT id, pf(n) AS y FROM pt",
+];
+const PLPGSQL_ROWS_FOR_EACH_ROW_AROUND_THE_CALL: &[Answer] = &[
+    ("SELECT id, x FROM pt, pf(pt.n) x ORDER BY id, x", "1|10 / 1|20 / 2|10"),
+    ("SELECT id, x FROM pc ORDER BY id, x", "1|10 / 1|20 / 2|10"),
+    ("SELECT id, y FROM pc2 ORDER BY id, y", "1|10 / 1|20 / 2|10"),
+    ("SELECT id, (SELECT sum(x) FROM pf(pt.n) x) AS s FROM pt ORDER BY id", "1|30 / 2|10 / 3|NULL / 4|NULL"),
+    ("SELECT id, (SELECT count(*) FROM pt q, pf(q.n) x WHERE q.id = pt.id) AS s FROM pt ORDER BY id", "1|2 / 2|1 / 3|0 / 4|0"),
+    ("SELECT id FROM pt WHERE EXISTS (SELECT 1 FROM pf(pt.n) x WHERE x > 10) ORDER BY id", "1"),
+    ("SELECT id, ARRAY(SELECT x FROM pf(pt.n) x ORDER BY x DESC) AS a FROM pt ORDER BY id", "1|{20,10} / 2|{10} / 3|{} / 4|{}"),
+    ("SELECT id, s FROM pt, LATERAL (SELECT max(x) AS s FROM pf(pt.n) x) l ORDER BY id", "1|20 / 2|10 / 3|NULL / 4|NULL"),
+    ("SELECT id FROM pt WHERE 20 IN (SELECT x FROM pf(pt.n) x) ORDER BY id", "1"),
+    ("SELECT id, (SELECT sum(x) FROM pf(id) x) AS s FROM pt ORDER BY id", "1|10 / 2|30 / 3|60 / 4|100"),
+    ("SELECT id, (SELECT count(*) FROM pf(pt.n) x, pf(pt.id) y WHERE x < y) AS s FROM pt ORDER BY id", "1|0 / 2|1 / 3|0 / 4|0"),
+    ("SELECT id FROM pt WHERE id > 1 AND (SELECT max(x) FROM pf(pt.id) x) = 30", "3"),
+    ("SELECT id, x FROM pc WHERE x = 5", ""),
+];
+const PLPGSQL_ROWS_FOR_EACH_ROW_AROUND_THE_CALL_REFUSED: &[Refusal] = &[];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plpgsql_rows_for_each_row_around_the_call() {
+    check("plpgsql_rows_for_each_row_around_the_call", PLPGSQL_ROWS_FOR_EACH_ROW_AROUND_THE_CALL_SETUP, PLPGSQL_ROWS_FOR_EACH_ROW_AROUND_THE_CALL, PLPGSQL_ROWS_FOR_EACH_ROW_AROUND_THE_CALL_REFUSED).await;
+}
+

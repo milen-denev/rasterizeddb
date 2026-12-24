@@ -2129,8 +2129,7 @@ source) all run now and are no longer gaps. What is still missing:
   Where its arguments read the items before it, it is run once for each
   different set of them, at most 100000, and its body may not write and may
   not call `random()`, `nextval()` or the like (0A000); such a call is
-  refused in a view, in a `CREATE TABLE … AS` and in a query that reads a
-  table of the query around it.
+  refused in a view.
   Refused (0A000) in one select list: several calls where one is of a
   `CREATE FUNCTION` function and an argument reads a column; and
   in a query with a `GROUP BY` or an aggregate, a set beside `*`, `DISTINCT

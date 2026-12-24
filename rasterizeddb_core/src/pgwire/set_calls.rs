@@ -27,7 +27,9 @@ pub(in crate::pgwire) async fn run_by_row(
     stmt: &str,
 ) -> io::Result<Result<Option<(String, Vec<Kept>)>, Failure>> {
     let head = crate::core::sql_scan::after_leading_comments(stmt).trim_start_matches(|c: char| c.is_whitespace() || c == '(');
-    if !["SELECT", "WITH", "INSERT"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(head, w)) {
+    // (A `CREATE TABLE … AS`: any other declaration is not asked here.)
+    let makes_table = || crate::core::rql::ctas::parse(head).is_some();
+    if !["SELECT", "WITH", "INSERT"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(head, w)) && !makes_table() {
         return Ok(Ok(None));
     }
     let role = (!state.principal.may_administer() && state.role_rights()).then(|| state.principal.name.clone());
@@ -117,7 +119,7 @@ async fn run_each(
         Err(message) => {
             let e = failure(message);
             // In a query of the statement's own, it may read what is around it.
-            let around = !outermost && matches!(e.0.as_str(), "42703" | "42P01" | "0A000");
+            let around = !outermost && matches!(e.0.as_str(), "42703" | "42P01" | "42702" | "42712" | "0A000");
             return Ok(Err(if around { refused(call, "what it is beside cannot be read by itself") } else { e }));
         }
     };

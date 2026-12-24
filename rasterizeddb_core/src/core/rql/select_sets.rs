@@ -1021,7 +1021,8 @@ pub(crate) fn arguments_query(
     if end > from && t.kind(end - 1) == Some(Kind::Comma) {
         end -= 1;
     }
-    if end == from || t.is_any(end - 1, &["RIGHT", "FULL", "NATURAL"]) {
+    let nested = levels.len() > 1;
+    if end == from && !nested || end > from && t.is_any(end - 1, &["RIGHT", "FULL", "NATURAL"]) {
         return None;
     }
 
@@ -1063,6 +1064,41 @@ pub(crate) fn arguments_query(
         }
     }
 
+    // Where the call is in a query of the statement's own, what it reads of
+    // the queries around that one is read with theirs.
+    let mut read = t.span(from, end).to_string();
+    let beside: Vec<String> = (from..end).filter_map(|i| t.name(i)).collect();
+    let reads_around = |text: &str| {
+        Text::new(text).is_none_or(|t| {
+            (0..t.t.len()).any(|i| {
+                t.kind(i + 1) == Some(Kind::Dot)
+                    && (i == 0 || t.kind(i - 1) != Some(Kind::Dot))
+                    && t.name(i).is_some_and(|name| !beside.contains(&name))
+            })
+        })
+    };
+    if nested && (end == from || arguments.iter().any(|a| reads_around(a)) || terms.iter().any(|term| reads_around(term))) {
+        // (An aggregate of theirs is over their groups.)
+        if arguments.iter().any(|a| crate::core::rql::distinct_on::calls_an_aggregate(a)) {
+            return None;
+        }
+        let mut lists = vec![read];
+        for &(lo, hi, holder) in &levels[1..] {
+            let (list, conditions) = match around(&t, lo, hi, holder)? {
+                Some(found) => found,
+                None => continue,
+            };
+            lists.push(list);
+            terms.extend(conditions);
+        }
+        lists.retain(|list| !list.is_empty());
+        lists.reverse();
+        if lists.is_empty() {
+            return None;
+        }
+        read = lists.join(", ");
+    }
+
     // The `WITH` queries it may name.
     let mut with: Vec<String> = Vec::new();
     let mut names: Vec<String> = Vec::new();
@@ -1093,8 +1129,53 @@ pub(crate) fn arguments_query(
         false => format!(" WHERE ({})", terms.join(") AND (")),
     };
     let list: Vec<String> = arguments.iter().enumerate().map(|(n, a)| format!("{a} AS __rdb_a{}", n + 1)).collect();
-    let query = format!("{with}SELECT DISTINCT {} FROM {}{filter} LIMIT {most}", list.join(", "), t.span(from, end));
+    let query = format!("{with}SELECT DISTINCT {} FROM {}{filter} LIMIT {most}", list.join(", "), read);
     Some((query, levels.len() == 1))
+}
+
+/// Of the query in `lo..hi` whose token `holder` is, or holds, a query of its
+/// own: the relations that one can read, and the terms of the `WHERE` that
+/// hold for their rows. `Some(None)` where there is no query or none of them;
+/// `None` where they cannot be read by themselves.
+fn around<'s>(t: &Text<'s>, lo: usize, hi: usize, holder: usize) -> Option<Option<(String, Vec<&'s str>)>> {
+    let mut select = None;
+    let mut i = lo;
+    while i < holder {
+        if t.is(i, "SELECT") {
+            select = Some(i);
+        }
+        i = t.next(i);
+    }
+    let Some(select) = select else { return Some(None) };
+    let hi = t.find(select, hi, &["UNION", "INTERSECT", "EXCEPT"]).unwrap_or(hi);
+    let Some(from) = t.find(select, hi, &["FROM"]) else { return Some(None) };
+    let past = t.find(from + 1, hi, &ENDS[1..]).unwrap_or(hi);
+    if (from..past).contains(&holder) {
+        // One of its items: what stands before it.
+        let mut end = holder;
+        while t.is_any(end - 1, &["LATERAL", "JOIN", "INNER", "CROSS", "LEFT", "OUTER"]) {
+            end -= 1;
+        }
+        if t.kind(end - 1) == Some(Kind::Comma) {
+            end -= 1;
+        }
+        return match end == from + 1 {
+            true => Some(None),
+            // (Or a condition of a join, or one that keeps the item's rows.)
+            false if end == holder || t.is_any(end - 1, &["RIGHT", "FULL", "NATURAL"]) => None,
+            false => Some(Some((t.span(from + 1, end).to_string(), Vec::new()))),
+        };
+    }
+    let mut terms = Vec::new();
+    if t.is(past, "WHERE") {
+        let end = t.find(past + 1, hi, &ENDS[2..]).unwrap_or(hi);
+        for (lo, hi) in and_terms(t, past + 1, end) {
+            if !(lo..hi).any(|i| t.is_any(i, &["SELECT"]) || t.text(i) == ";") {
+                terms.push(t.span(lo, hi));
+            }
+        }
+    }
+    Some(Some((t.span(from + 1, past).trim_end_matches(';').to_string(), terms)))
 }
 
 /// The terms of a condition that an `AND` joins; the whole of one with an `OR`
@@ -1161,7 +1242,16 @@ mod tests {
                 "SELECT * FROM st, f(st.n) x, su WHERE su.id = st.id AND v = 'x' AND st.id = 3",
                 Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st WHERE (st.id = 3) LIMIT 9"),
             ),
-            ("SELECT (SELECT max(a) FROM f(st.n) x) FROM st", None),
+            ("SELECT (SELECT max(a) FROM f(st.n) x) FROM st", Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st LIMIT 9")),
+            (
+                "SELECT id FROM st, su WHERE su.id = st.id AND EXISTS (SELECT 1 FROM f(st.n) x WHERE x.a > su.id)",
+                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st, su WHERE (su.id = st.id) LIMIT 9"),
+            ),
+            (
+                "SELECT * FROM st, LATERAL (SELECT max(a) FROM sv, f(st.n) x WHERE sv.id = st.id) l WHERE st.id = 1",
+                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st, sv WHERE (sv.id = st.id) LIMIT 9"),
+            ),
+            ("SELECT * FROM st JOIN su ON su.id IN (SELECT a FROM f(st.n) x)", None),
             ("SELECT * FROM su RIGHT JOIN f(st.n) x ON true", None),
         ] {
             let start = sql.find("f(st.n)").unwrap();
