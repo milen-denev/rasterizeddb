@@ -125,6 +125,16 @@ pub fn is_stopping() -> bool {
     *STOPPING.borrow()
 }
 
+/// A background task's pause between two pieces of work. It gives its thread
+/// back first. After `block_in_place` a task runs on beside the runtime's own
+/// workers, which a stop does not wait for, and asking for a timer once the
+/// runtime has ended is a panic. A runtime that has ended drops the task at
+/// the yield; one that has not keeps its timers until the task gives way.
+pub(crate) async fn pause(length: std::time::Duration) {
+    tokio::task::yield_now().await;
+    tokio::time::sleep(length).await;
+}
+
 /// Resolves once the process has begun to stop: every accept loop ends then,
 /// so a connection that comes later waits in the socket's queue for the
 /// process that has it next instead of being cut by this one's end.
@@ -401,6 +411,30 @@ mod tests {
         assert_eq!(share(s(30), s(4), s(50), 10), s(0));
         assert_eq!(share(s(10), s(10), s(10), 50), s(5));
         assert_eq!(share(s(10), s(0), s(50), 0), s(0));
+    }
+
+    /// A task still at work when its runtime ends is dropped at its next
+    /// pause. It asked the ended runtime for a timer, which panicked.
+    ///
+    /// Mutation: `pause` without the yield fails the last assert.
+    #[test]
+    fn a_task_that_outlives_its_runtime_ends_at_its_pause() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let (started, has_started) = std::sync::mpsc::channel();
+        let (go, may_go) = std::sync::mpsc::channel::<()>();
+        let task = runtime.spawn(async move {
+            tokio::task::block_in_place(|| {
+                started.send(()).unwrap();
+                let _ = may_go.recv();
+            });
+            pause(Duration::from_millis(1)).await;
+        });
+        has_started.recv().unwrap();
+        // Waits for the workers to end, and gives up on the task.
+        runtime.shutdown_timeout(Duration::from_millis(500));
+        go.send(()).unwrap();
+        let ended = futures::executor::block_on(task).expect_err("the task ran on in a runtime that had ended");
+        assert!(ended.is_cancelled(), "{ended}");
     }
 
     /// Without `--stop-deadline-secs`, as in a process that embeds the

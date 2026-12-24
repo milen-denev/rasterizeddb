@@ -243,13 +243,14 @@ where
         let mut last: Last = HashMap::new();
         let mut since = Instant::now();
         loop {
+            // Asked before the pause too: a pass may have ended for it.
+            if ends() {
+                return;
+            }
             let interval = Duration::from_secs(crate::auto_compact_interval_secs().max(1));
             let waited = since.elapsed();
             if waited < interval {
-                tokio::time::sleep((interval - waited).min(SETTINGS_POLL)).await;
-                if ends() {
-                    return;
-                }
+                crate::shutdown::pause((interval - waited).min(SETTINGS_POLL)).await;
                 continue;
             }
             since = Instant::now();
