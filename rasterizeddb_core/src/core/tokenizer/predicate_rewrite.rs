@@ -5995,6 +5995,82 @@ fn contains_padded_literal(text: &str) -> bool {
     false
 }
 
+/// `text`, a condition, with each constant cast to a `character` of a length
+/// that is an operand or a list's item (`v = 'ab  '::char(5)`) as the same
+/// `bpchar` without its blanks: they count for nothing there, and what reads
+/// the condition knows the one spelling. Not a call's argument, whose blanks
+/// may show (`concat`). `None` where it has none.
+pub(crate) fn padded_constants_as_bpchar(text: &str) -> Option<String> {
+    use crate::core::rql::type_modifier::{TextTypmod, parse_text_typmod};
+    if !contains_padded_literal(text) {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    // Whether each open parenthesis is a call's.
+    let mut calls: Vec<bool> = Vec::new();
+    let (mut copied, mut i) = (0, 0);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i = crate::core::sql_scan::quoted_end(bytes, i, b'"').max(i + 1);
+                continue;
+            }
+            LIFTED_OPEN => {
+                i = bytes[i..].iter().position(|b| *b == LIFTED_CLOSE).map_or(bytes.len(), |p| i + p + 1);
+                continue;
+            }
+            b'(' | b'[' => {
+                let before = text[..i].trim_end();
+                let word = &before[before.bytes().rposition(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'"') || b >= 0x80)).map_or(0, |p| p + 1)..];
+                let plain = word.is_empty() || ["AND", "OR", "NOT", "IN", "WHERE", "ON", "WHEN", "BETWEEN"].iter().any(|k| word.eq_ignore_ascii_case(k));
+                calls.push(bytes[i] == b'[' || !plain);
+            }
+            b')' | b']' => {
+                calls.pop();
+            }
+            b'\'' => {
+                let start = i;
+                i = crate::core::sql_scan::string_literal_end(bytes, i, false).max(i + 1);
+                // (`E'…'` and `B'…'` are written otherwise than they read.)
+                let prefixed = start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+                let joined = text[..start].trim_end().ends_with('|');
+                if prefixed || joined || calls.contains(&true) {
+                    continue;
+                }
+                let Some(cast) = text.get(i..).and_then(|r| r.trim_start().strip_prefix("::")) else { continue };
+                let after = text.len() - cast.trim_start().len();
+                let mut end = after + bytes[after..].iter().take_while(|b| b.is_ascii_alphanumeric()).count();
+                if text[end..].trim_start().starts_with('(')
+                    && let Some(close) = crate::core::sql_scan::matching_close(text, text.len() - text[end..].trim_start().len())
+                {
+                    end = close + 1;
+                }
+                // What is computed of it is no operand (`'a'::char(3) || t`).
+                let next = text[end..].trim_start();
+                if next.starts_with(['|', ':', '[', '.']) || crate::core::sql_scan::starts_with_keyword(next, "VARYING") {
+                    continue;
+                }
+                let Some(Ok(typmod @ TextTypmod::Bpchar(1..))) = parse_text_typmod(&text[after..end]) else { continue };
+                let value = text[start + 1..i - 1].replace("''", "'");
+                out.push_str(&text[copied..start]);
+                out.push_str(&crate::core::value_codec::quote_sql(typmod.cast(&value)));
+                out.push_str("::bpchar");
+                copied = end;
+                i = end;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&text[copied..]);
+    Some(out)
+}
+
 /// `rest`, a comparison from its operator on, with each constant cast to
 /// `character(n)` that is a whole operand, bound or list item of it
 /// (`'ab  '::bpchar`) as the text it is: cut to its length, and its blanks,
@@ -11384,6 +11460,30 @@ fn parse_in_list(toks: &[Tok], start: usize) -> Result<(Vec<String>, usize), Str
 
 #[cfg(test)]
 mod tests {
+
+    /// A constant cast to a `character(n)` that is compared is a `bpchar`
+    /// without its blanks.
+    #[test]
+    fn a_compared_character_constant_is_a_bpchar() {
+        for (text, there) in [
+            ("v = 'ab  '::char(5) AND id > 1", "v = 'ab'::bpchar AND id > 1"),
+            ("'abcd'::character(2) <> v", "'ab'::bpchar <> v"),
+            ("NOT (v IN ('a ' :: char(3), 'b'))", "NOT (v IN ('a'::bpchar, 'b'))"),
+            ("(v, id) = ('it''s '::char(9), 2)", "(v, id) = ('it''s'::bpchar, 2)"),
+        ] {
+            assert_eq!(super::padded_constants_as_bpchar(text).as_deref(), Some(there), "{text}");
+        }
+        for kept in [
+            "octet_length('ab'::char(5)) = 5",
+            "v = 'ab'::character varying(5)",
+            "v = 'ab  '::bpchar",
+            "v = 'ab'::char(5) || 'x'",
+            "v = '''x''::char(3)'",
+            "v = \"'a'::char(3)\"",
+        ] {
+            assert_eq!(super::padded_constants_as_bpchar(kept), None, "{kept}");
+        }
+    }
 
     /// A float constant against an exact column is the run of the column's
     /// values whose nearest double it is (PostgreSQL's `numeric = float8`).

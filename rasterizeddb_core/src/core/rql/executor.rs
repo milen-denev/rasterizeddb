@@ -17442,6 +17442,10 @@ fn fold_constants_in_predicate_into(text: &str, refused: &mut Option<String>, pe
     } else {
         text
     };
+    // Folded to its bare text, a `character(n)` was compared as an untyped
+    // constant is: a `varchar`'s blanks counted beside it.
+    let padded = if per_row { crate::core::tokenizer::predicate_rewrite::padded_constants_as_bpchar(text) } else { None };
+    let text = padded.as_deref().unwrap_or(text);
     fn fold_operand(operand: &str, refused: &mut Option<String>, per_row: bool) -> String {
         fold_operand_as(operand, refused, per_row, false)
     }
