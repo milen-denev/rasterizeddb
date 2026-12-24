@@ -1503,6 +1503,15 @@ impl<'a> Reader<'a> {
         if self.is_any(before, &["THEN", "ELSE", "SELECT", "RETURNING"]) || (before > 0 && joined(before - 1)) {
             return Some(Place::Value);
         }
+        // The text of a row in a condition, `WHERE t::text = '(1,a)'`: the cast
+        // binds closer than what stands before it.
+        if self.text(hi) == ":"
+            && self.is_any(hi + 2, &["TEXT", "VARCHAR"])
+            && (self.is_any(before, &["WHERE", "AND", "OR", "NOT", "ON", "WHEN", "HAVING"])
+                || matches!(self.text(before), "=" | "<" | ">"))
+        {
+            return Some(Place::Value);
+        }
         if self.is_any(before, &["DISTINCT", "ALL"]) {
             // `SELECT DISTINCT …`, `count(DISTINCT …)`; no `UNION ALL (…)`.
             let first = before > 0 && (self.is(before - 1, "SELECT") || (self.paren(before - 1) && self.is_call(before - 1)));
@@ -2657,6 +2666,10 @@ mod tests {
             ("SELECT x FROM a x", "SELECT __rdb_record('id', x.id, 'name', x.name) AS \"x\" FROM a x".to_string()),
             ("SELECT id FROM a ORDER BY a DESC", format!("SELECT id FROM a ORDER BY {A} DESC")),
             ("SELECT id FROM a WHERE a = a", format!("SELECT id FROM a WHERE {A} = {A}")),
+            (
+                "SELECT id FROM a WHERE a::text = 'x' AND (a)::text <> a::varchar",
+                format!("SELECT id FROM a WHERE {A}::text = 'x' AND ({A})::text <> {A}::varchar"),
+            ),
             (
                 "SELECT ROW(1, 2) IS DISTINCT FROM ROW(1, 3)",
                 "SELECT __rdb_record('f1', 1, 'f2', 2) IS DISTINCT FROM __rdb_record('f1', 1, 'f2', 3)".to_string(),
