@@ -10653,6 +10653,13 @@ where
     if state.transaction.as_ref().is_some_and(|t| t.failed) && !leaves_a_failed_block(stmt) {
         return fail_statement(state, stream, "25P02", BLOCK_FAILED).await;
     }
+    // Ended underneath its session by a write of another node's.
+    #[cfg(feature = "sharding_raft")]
+    if let Some(ended) = state.transaction.as_ref().and_then(|t| crate::core::shard::raft_apply::block_ended(database, t.id))
+        && !leaves_a_failed_block(stmt)
+    {
+        return fail_statement(state, stream, "40001", ended.trim_start_matches("40001: ")).await;
+    }
     if let Some((code, message)) = set_config::too_long(stmt, crate::core::policy_hooks::installed()) {
         return fail_statement(state, stream, code, &message).await;
     }

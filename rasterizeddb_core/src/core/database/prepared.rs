@@ -502,15 +502,22 @@ impl Database {
     /// elsewhere. Kept, it would halt this member, which no session could
     /// repair. Its COMMIT PREPARED answers 40001. One that is being ended
     /// this moment is left to that: its own entry may have been committed.
+    ///
+    /// Answers whether it is prepared here, or may be: the file cannot be
+    /// read. If not, a session's open block has it
+    /// (`raft_apply::block_gives_way`).
     #[cfg(feature = "sharding_raft")]
-    pub(crate) fn prepared_gives_way(&self, blocker: TxId) {
+    pub(crate) fn prepared_gives_way(&self, blocker: TxId) -> bool {
         let tx = self.transactions.top_level(blocker);
-        let Some(gid) = self.prepared().ok().and_then(|all| all.into_iter().find(|(_, t)| *t == tx)).map(|(gid, _)| gid) else {
-            return;
+        let Ok(all) = self.prepared() else { return self.location.is_some() };
+        let Some(gid) = all.into_iter().find(|(_, t)| *t == tx).map(|(gid, _)| gid) else {
+            return false;
         };
-        let Some(_claim) = self.prepared_path().ok().and_then(|path| Finishing::claim(finishing_key(&path, &gid))) else { return };
+        let Some(_claim) = self.prepared_path().ok().and_then(|path| Finishing::claim(finishing_key(&path, &gid))) else {
+            return true;
+        };
         if self.transactions.outcome(tx) != TxOutcome::InProgress {
-            return;
+            return true;
         }
         log::warn!(
             "prepared transaction \"{gid}\" is rolled back: the Raft group committed a write to a row it wrote or locked, under \
@@ -518,6 +525,7 @@ impl Database {
         );
         self.abort_transaction(tx);
         self.release_prepared(tx);
+        true
     }
 
     /// Gives up the table locks of the transactions prepared here, for a
@@ -556,6 +564,8 @@ impl Database {
         };
         let tx = t.tx;
         let _gate = GATE.read();
+        // Whether its outcome is in the log already.
+        let mut logged = false;
         let running = || self.transactions.outcome(tx) == TxOutcome::InProgress;
         let committed = || in_set(&COMMITTED, |c| c.contains(&(self.id, tx)));
         if running() {
@@ -593,6 +603,7 @@ impl Database {
                         return Err(gone());
                     }
                     in_set(&COMMITTED, |c| c.insert((self.id, tx)));
+                    logged = family.logged;
                     drop(family);
                 }
                 Err(e) => {
@@ -620,7 +631,7 @@ impl Database {
         for id in std::iter::once(&tx).chain(&t.savepoints) {
             crate::core::shard::capture::discard(self.id, *id);
         }
-        self.transactions.flush_deferred().map_err(|e| e.to_string())?;
+        self.log_ended(logged).map_err(|e| e.to_string())?;
         self.sync_own_location().map_err(|e| e.to_string())?;
         // Its locks, whichever session or run took them: they are held by
         // the transaction's id. After the outcome is durable, as a block's.
@@ -637,6 +648,14 @@ impl Database {
         in_set(&UNKNOWN, |u| u.remove(&(self.id, tx)));
         ended();
         Ok(tx)
+    }
+
+    /// The outcome of a transaction that was prepared, into the log without a
+    /// sync. `logged`: a Raft group has it as an entry, and its commit put it
+    /// there ([`Database::log_committed`]); what this call could fail on is
+    /// another transaction's.
+    pub(crate) fn log_ended(&self, logged: bool) -> std::io::Result<()> {
+        if logged { Ok(()) } else { self.transactions.flush_deferred() }
     }
 
     /// The answer for a COMMIT PREPARED whose commit failed: the transaction

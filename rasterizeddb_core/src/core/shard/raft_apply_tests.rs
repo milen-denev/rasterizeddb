@@ -76,6 +76,66 @@ async fn a_transaction_prepared_here_gives_way_to_another_leaders_entry() {
     }
 }
 
+/// The same for a session's open block, which has nobody else to end it. One
+/// whose own entry is on its way to the group is left alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_block_here_gives_way_to_another_leaders_entry() {
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+    let guard = catalog.connect(DATABASE).unwrap();
+    let db = guard.database().clone();
+    exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)", None).await.unwrap();
+    exec(&db, "INSERT INTO t (id, n) VALUES (1, 0), (2, 0), (4, 0), (5, 0)", None).await.unwrap();
+    let mut machine = ShardMachine::new(catalog.clone(), 5, 0).unwrap();
+
+    let block = async |sql: &str| {
+        let tx = db.transactions.begin();
+        exec(&db, sql, Some(tx)).await.unwrap();
+        tx
+    };
+    let wrote = block("UPDATE t SET n = 10 WHERE id = 1").await;
+    let locked = block("SELECT id FROM t WHERE id = 2 FOR UPDATE").await;
+    let key = block("INSERT INTO t (id, n) VALUES (3, 10)").await;
+    // Behind a savepoint, as a row it wrote after one.
+    let outer = db.transactions.begin();
+    let inner = db.transactions.begin_savepoint(outer);
+    exec(&db, "UPDATE t SET n = 10 WHERE id = 5", Some(inner)).await.unwrap();
+    let apart = block("UPDATE t SET n = 10 WHERE id = 4").await;
+
+    let table = || "t".to_string();
+    let update = |id| Op::Update { table: table(), old: row(&db, id, 0), new: row(&db, id, 20) };
+    machine.apply(1, &entry(900, update(1))).unwrap();
+    machine.apply(2, &entry(901, update(2))).unwrap();
+    machine.apply(3, &entry(902, Op::Insert { table: table(), row: row(&db, 3, 20) })).unwrap();
+    machine.apply(4, &entry(903, update(5))).unwrap();
+    for tx in [wrote, locked, key, outer] {
+        assert_eq!(db.transactions.outcome(tx), TxOutcome::Aborted);
+        assert!(!db.row_locks.txn_holds_rows(tx));
+        assert!(block_ended(&db, tx).unwrap().starts_with("40001"), "its next statement");
+        assert!(db.transactions.wrote_family(tx), "its COMMIT is not a read's");
+    }
+    assert!(block_ended(&db, apart).is_none());
+    assert_eq!(db.transactions.outcome(apart), TxOutcome::InProgress, "nothing met it");
+    register_origin(5, DATABASE, apart);
+    block_gives_way(&db, 5, apart);
+    unregister_origin(5, DATABASE, apart);
+    assert_eq!(db.transactions.outcome(apart), TxOutcome::InProgress, "its own entry decides");
+    assert!(!db.certified_doomed(apart));
+    db.commit_written_transaction(apart).unwrap();
+    for (id, n) in [(1, 20), (2, 20), (3, 20), (4, 10), (5, 20)] {
+        assert_eq!(value(&db, id).await, Some(n), "row {id}");
+    }
+    // A COMMIT long after: vacuum has let the outcomes be forgotten, and a
+    // forgotten one reads as committed.
+    db.transactions.forget_all_so_far();
+    for tx in [wrote, locked, key, outer] {
+        assert_eq!(db.transactions.outcome(tx), TxOutcome::Committed, "not forgotten, so nothing is shown");
+        assert!(db.certified_doomed(tx));
+    }
+}
+
 /// An entry whose transaction did not commit here is applied however long it
 /// took to come: vacuum has let the outcome be forgotten, and a forgotten one
 /// reads as committed. One whose transaction did commit is not applied twice.
@@ -329,6 +389,8 @@ async fn own_commit_child() {
     db.transactions.commit(db.transactions.begin());
     crate::core::wal::test_hooks::SHORT_WAL_WRITE.with(|h| h.set(Some(2)));
     db.log_committed(tx, &family).unwrap();
+    // One that was prepared asks the same (`Database::finish_prepared`).
+    db.log_ended(family.logged()).unwrap();
     crate::core::wal::test_hooks::SHORT_WAL_WRITE.with(|h| h.set(None));
 
     // One that is no entry (temporary tables only) has nobody else to keep
@@ -342,6 +404,16 @@ async fn own_commit_child() {
     drop(family);
     assert_eq!((db.transactions.outcome(alone), group.reads().halted()), (TxOutcome::Aborted, None));
     accepted().expect("the group goes on");
+
+    // A block an entry of another leader's has ended is not proposed.
+    let ended = db.transactions.begin();
+    capture::record(db.id, ended, Op::Insert { table: "t".to_string(), row: vec![(0, 0, vec![1])] });
+    db.transactions.mark_wrote(ended);
+    let before = group.status().last_index;
+    block_gives_way(&db, 1, ended);
+    let refused = db.commit_written_transaction(ended).unwrap_err().to_string();
+    assert!(refused.starts_with("40001"), "{refused}");
+    assert_eq!(group.status().last_index, before);
 
     // One that did not commit is undone as ever.
     let open = db.transactions.begin();

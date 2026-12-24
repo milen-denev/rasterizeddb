@@ -381,14 +381,7 @@ pub async fn statement_barrier(stmt: &str) -> Result<(), String> {
         // Its commit asks the quorum. A leader just elected may still be
         // applying what the last one committed, though, rows and fences
         // alike: a write reads them first.
-        let deadline = tokio::time::Instant::now() + READ_BARRIER;
-        while group.reads().serves() && !group.reads().caught_up() {
-            if tokio::time::Instant::now() >= deadline {
-                return Err("57P03: this shard replica was just elected and still applies its log; retry".to_string());
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-        return Ok(());
+        return just_elected(group).await;
     }
     if writes {
         return Err(format!(
@@ -400,6 +393,45 @@ pub async fn statement_barrier(stmt: &str) -> Result<(), String> {
         return Ok(());
     }
     confirm_read(group).await
+}
+
+/// Waits while this node leads and still applies what earlier leaders
+/// committed.
+async fn just_elected(group: &super::raft_group::Group) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + READ_BARRIER;
+    while group.reads().serves() && !group.reads().caught_up() {
+        if tokio::time::Instant::now() >= deadline {
+            return Err("57P03: this shard replica was just elected and still applies its log; retry".to_string());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    Ok(())
+}
+
+/// Why a statement of block `tx` does not run, if an entry of another
+/// leader's has ended the block ([`block_gives_way`]): the rows it wrote are
+/// gone, and it would read without them.
+pub fn block_ended(db: &Database, tx: TxId) -> Option<String> {
+    super::certified::is_doomed(db.id, db.transactions.top_level(tx)).then(|| super::certified::doom_error().to_string())
+}
+
+/// An entry the group has committed met `blocker`, a transaction of a
+/// session's: a block left open since this node led. It is rolled back, and
+/// its next statement or its COMMIT answers 40001: kept, it would halt this
+/// replica over a row that has been written elsewhere. Not one that has
+/// proposed its own entry: that waits for its place in the log.
+fn block_gives_way(db: &Database, node: u64, blocker: TxId) {
+    let root = db.transactions.top_level(blocker);
+    if db.transactions.outcome(root) != crate::core::mvcc::TxOutcome::InProgress || is_applying(db.id, root) {
+        return;
+    }
+    if super::certified::doom_block(db, root, || ORIGINS.contains_key(&(node, db.name.clone(), root))) {
+        log::warn!(
+            "transaction {root} of {} is rolled back: the Raft group committed a write to a row it wrote or locked, under another \
+             leader",
+            db.name
+        );
+    }
 }
 
 /// Whether a halted replica still runs `stmt`: what ends a block or touches
@@ -429,6 +461,22 @@ pub fn propose_commit(database: &Database, members: &[(TxId, bool)], tx: TxId) -
     let Some((group, node, catalog)) = RAFT.get() else {
         return Ok(None);
     };
+    // Its rows met an entry of another leader's ([`block_gives_way`]).
+    let root = database.transactions.top_level(tx);
+    let doomed = || super::certified::take_doom(database.id, root);
+    if doomed() {
+        return Err(super::certified::doom_error());
+    }
+    // A block may have written while this node led before: what was committed
+    // since then is applied first, and ends the block where it meets it.
+    // Proposed ahead of that, its entry comes after those in the log, and its
+    // rows here were made without them.
+    if capture::holds_any(database.id, members) && !group.reads().caught_up() {
+        run_block(just_elected(group)).map_err(std::io::Error::other)?;
+        if doomed() {
+            return Err(super::certified::doom_error());
+        }
+    }
     let ops = capture::take_family(database.id, members);
     if ops.is_empty() {
         return Ok(None);
@@ -436,6 +484,10 @@ pub fn propose_commit(database: &Database, members: &[(TxId, bool)], tx: TxId) -
     let clock = if super::clock::active() { super::clock::now() } else { 0 };
     let command = Command { origin_node: *node, origin_tx: tx, database: database.name.clone(), ops, cert: None, clock };
     register_origin(*node, &database.name, tx);
+    if doomed() || database.transactions.outcome(root) == crate::core::mvcc::TxOutcome::Aborted {
+        unregister_origin(*node, &database.name, tx);
+        return Err(super::certified::doom_error());
+    }
     let proposed = run_block(group.propose(capture::encode(&command)));
     // Applied here means committed by a quorum: the apply claimed the
     // origin, and this commit goes ahead even if the answer that came back
@@ -1116,7 +1168,10 @@ impl ShardMachine {
         // own transaction whose proposal came back unknown, being rolled
         // back as the entry applies: worth waiting out, briefly; and one
         // prepared here before another node led, which nothing may ever
-        // end: it gives way (`Database::prepared_gives_way`).
+        // end: it gives way (`Database::prepared_gives_way`), as does a
+        // session's open block that has not ended by itself in a moment
+        // ([`block_gives_way`]).
+        const ENDS_BY_ITSELF: u32 = 50;
         let attempts = if foreign_keys.is_some() { 2000 } else { 500 };
         let mut attempt = 0;
         let (tx, owner) = loop {
@@ -1217,7 +1272,12 @@ impl ShardMachine {
                     super::certified::doom_transaction(&db, blocker);
                 } else {
                     #[cfg(feature = "sharding_2pc")]
-                    db.prepared_gives_way(blocker);
+                    let prepared = db.prepared_gives_way(blocker);
+                    #[cfg(not(feature = "sharding_2pc"))]
+                    let prepared = false;
+                    if !prepared && attempt >= ENDS_BY_ITSELF {
+                        block_gives_way(&db, self.node, blocker);
+                    }
                 }
             }
             if let Some(keys) = &foreign_keys {

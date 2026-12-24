@@ -464,6 +464,12 @@ impl TransactionFamily {
     pub fn ids(&self) -> Vec<crate::core::mvcc::TxId> {
         self.members.iter().map(|(id, _)| *id).collect()
     }
+
+    /// Whether its outcome is in the log already, as a Raft group's entry.
+    #[cfg(test)]
+    pub(crate) fn logged(&self) -> bool {
+        self.logged
+    }
 }
 
 impl Drop for TransactionFamily {
@@ -2938,8 +2944,8 @@ impl Database {
         }
     }
 
-    /// Certified replication: whether `tx`'s transaction was doomed by a
-    /// foreign write to its rows (already aborted; its COMMIT must fail with
+    /// In a Raft group: whether `tx`'s transaction was doomed by a foreign
+    /// write to its rows (already aborted; its COMMIT must fail with
     /// 40001 whichever path it takes, the read-only one included).
     ///
     /// Also true for any transaction already aborted underneath its
@@ -2954,7 +2960,7 @@ impl Database {
         }
         #[cfg(feature = "sharding_raft")]
         {
-            crate::core::shard::certified::enabled() && crate::core::shard::certified::take_doom(self.id, root)
+            crate::core::shard::certified::take_doom(self.id, root)
         }
         #[cfg(not(feature = "sharding_raft"))]
         {
