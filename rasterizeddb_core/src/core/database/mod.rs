@@ -2767,18 +2767,30 @@ impl Database {
             }
         };
         let committed = self.commit_family(tx, family);
-        #[cfg(feature = "logical_replication")]
-        if let Some(streamed) = streamed {
-            streamed.release();
-        }
         // Its outcome into the log here, not by the caller, who would undo it
         // if that failed.
         #[cfg(feature = "sharding_raft")]
         if let Some(own_entry) = own_entry {
-            own_entry.log(
+            let logged = own_entry.log(
                 || self.transactions.flush_deferred(),
                 || self.transactions.status_wal().is_some_and(|wal| wal.is_poisoned()),
-            )?;
+            );
+            if let Err(e) = logged {
+                // It stays committed (`raft_apply::stays_committed`), and so
+                // do its tables: the caller finds no DDL step to undo, and the
+                // intents tell the next start, as after a crash.
+                std::mem::forget(self.block_ddl.remove(&tx));
+                return Err(e);
+            }
+            if self.block_ddl.contains_key(&tx) {
+                crate::core::shard::raft_apply::note_ddl_block(self.id, tx);
+            }
+        }
+        // After the log has it: a restart applies the entry of one that
+        // failed there, and streams it then. Dropped, it gives its place up.
+        #[cfg(feature = "logical_replication")]
+        if let Some(streamed) = streamed {
+            streamed.release();
         }
         Ok(committed)
     }
@@ -3166,7 +3178,9 @@ impl Database {
     /// Ends `tx` without effect and discards what replication buffered for it.
     pub fn abort_transaction(&self, tx: crate::core::mvcc::TxId) {
         #[cfg(feature = "sharding_raft")]
-        crate::core::shard::raft_apply::before_abort(self, tx);
+        if crate::core::shard::raft_apply::stays_committed(self, tx) {
+            return;
+        }
         #[cfg(feature = "sharding_raft")]
         crate::core::shard::capture::discard(self.id, tx);
         // Read before the abort: nothing prunes the parent map today, but

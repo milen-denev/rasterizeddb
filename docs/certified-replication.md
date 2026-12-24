@@ -267,6 +267,12 @@ group's log. The client is told `08007` where the failure is found in the
 commit itself: every member gets the write, so it must not be run again. A
 shard of one member has no other to lead; it needs room and a restart.
 
+Such a commit is never undone on its node: its row locks went when it
+committed in memory, and a later one may stand on its rows. It reaches the log
+with the next outcome that does, or a restart applies both from the group's
+log, in its order. An exception is a block with schema changes that fails after
+its outcome was logged: it is undone whole, and the member halts.
+
 A transaction prepared with `PREPARE TRANSACTION` is the exception: its
 place in the change streams is taken after the group's acceptance, and a
 failure there halts the member.

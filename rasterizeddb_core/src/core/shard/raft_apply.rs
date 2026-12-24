@@ -205,7 +205,8 @@ pub fn replicate_statement(db: &Arc<Database>, sql: &str) -> Result<(), String> 
         capture::discard(db.id, tx);
         return Err(format!("this ran here, and the other members of the Raft group were not told: {e}; run it again"));
     }
-    db.transactions.flush_deferred().map_err(|e| e.to_string())
+    // Its outcome is in the log (`Database::commit_durable`).
+    Ok(())
 }
 
 /// `SHARD MEMBER …`: the group's configuration, changed by its leader.
@@ -491,11 +492,35 @@ const LOG_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 #[cfg(test)]
 const LOG_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 
+/// `write`, tried again for [`LOG_WAIT`] while it fails and leaves the log
+/// whole, since the disk may get room; `lost` says that the log takes nothing
+/// more, `first` hears of the first failure.
+fn until_logged(
+    write: impl Fn() -> std::io::Result<()>,
+    lost: impl Fn() -> bool,
+    first: impl Fn(&std::io::Error),
+) -> std::io::Result<()> {
+    const PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+    let mut waited = std::time::Duration::ZERO;
+    loop {
+        let Err(e) = write() else { return Ok(()) };
+        if lost() || waited >= LOG_WAIT {
+            return Err(e);
+        }
+        if waited.is_zero() {
+            first(&e);
+        }
+        run_block(tokio::time::sleep(PAUSE));
+        waited += PAUSE;
+    }
+}
+
 /// This node's own entry between the group's acceptance and its commit in this
 /// node's log. Every other member applies it, so the commit must follow; where
-/// it cannot, this replica halts before the transaction's locks go
-/// ([`halt`]). Led on, it served and committed on data without the entry, and
-/// a restart then wrote the entry over its own later commits.
+/// it cannot, this replica halts ([`halt`]). Led on, it served and committed
+/// on data without the entry, and a restart then wrote the entry over its own
+/// later commits. Once committed in memory it stays so ([`stays_committed`]):
+/// its row locks are gone, and a later commit may stand on its rows.
 pub struct OwnCommit(Index);
 
 impl OwnCommit {
@@ -504,30 +529,22 @@ impl OwnCommit {
     }
 
     /// Its transaction committed here in memory: `write` puts that into the
-    /// log. A write that failed and left the log whole is tried again for
-    /// [`LOG_WAIT`], since the disk may get room; `lost` says that the log
-    /// takes nothing more.
+    /// log ([`until_logged`]).
     pub fn log(self, write: impl Fn() -> std::io::Result<()>, lost: impl Fn() -> bool) -> std::io::Result<()> {
-        let mut waited = std::time::Duration::ZERO;
-        loop {
-            let Err(e) = write() else {
+        let logged = until_logged(write, lost, |e| {
+            log::error!(
+                "raft: the group has accepted entry {}, a write of this node, and the log here does not take it: {e}. Make room \
+                 on the disk; in {} s this replica halts",
+                self.0,
+                LOG_WAIT.as_secs()
+            );
+        });
+        match logged {
+            Ok(()) => {
                 self.landed();
-                return Ok(());
-            };
-            if lost() || waited >= LOG_WAIT {
-                return Err(self.failed(e));
+                Ok(())
             }
-            if waited.is_zero() {
-                log::error!(
-                    "raft: the group has accepted entry {}, a write of this node, and the log here does not take it: {e}. Make room \
-                     on the disk; in {} s this replica halts",
-                    self.0,
-                    LOG_WAIT.as_secs()
-                );
-            }
-            const PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
-            run_block(tokio::time::sleep(PAUSE));
-            waited += PAUSE;
+            Err(e) => Err(self.failed(e)),
         }
     }
 
@@ -580,16 +597,64 @@ pub fn halt(why: String) {
     }
 }
 
-/// Before `tx` of `db` is undone: undone after its commit (the log could not
-/// be synced), it is a write the group has and this node's data does not.
-pub fn before_abort(db: &Database, tx: TxId) {
-    if RAFT.get().is_some() && matches!(db.transactions.recorded_outcome(tx), Ok(crate::core::mvcc::TxOutcome::Committed)) {
-        halt(format!(
-            "transaction {tx} of {} was committed by the group and could not be made durable here; see that the disk works and has \
-             room, then restart this node, which applies it from the group's log",
-            db.name
-        ));
+/// The latest blocks with DDL steps whose commit came through
+/// (`Database::commit_durable`): undone after it, their tables go back first
+/// (`Database::block_ddl_abort`).
+static DDL_BLOCKS: std::sync::Mutex<std::collections::VecDeque<(u64, TxId)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Block `tx` of database `db`, which has DDL steps, committed.
+pub fn note_ddl_block(db: u64, tx: TxId) {
+    let mut blocks = DDL_BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    // Asked about by the commit that noted it, a moment later.
+    if blocks.len() >= 1024 {
+        blocks.pop_front();
     }
+    blocks.push_back((db, tx));
+}
+
+/// Whether `tx` of `db`, which its caller is about to undo, stays committed:
+/// it has committed here in memory, so the group has it and a step after that
+/// failed. Its rows could be read and written over since. Undone, and that
+/// recorded, a restart wrote its entry over a later commit that had reached
+/// the log. Left, the next outcome logged takes it along, and a restart finds
+/// both or applies both.
+///
+/// The outcome is tried again as [`OwnCommit::log`] does it: what the caller
+/// failed on may have been another transaction's. This replica halts if the
+/// log does not take it.
+pub fn stays_committed(db: &Database, tx: TxId) -> bool {
+    let Some((group, _, _)) = RAFT.get() else { return false };
+    if !matches!(db.transactions.recorded_outcome(tx), Ok(crate::core::mvcc::TxOutcome::Committed)) {
+        return false;
+    }
+    let why = |e: &str| {
+        format!(
+            "transaction {tx} of {} was committed by the group and could not be made durable here ({e}); see that the disk works and \
+             has room, then restart this node, which applies it from the group's log",
+            db.name
+        )
+    };
+    // The tables of such a block are as before it already: it is undone whole.
+    if DDL_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).contains(&(db.id, tx)) {
+        halt(why("its schema changes are undone"));
+        return false;
+    }
+    // One this replica halted for, or another leader's entry, whose apply
+    // answers with the error that halts it.
+    if not_halted(group).is_err() || is_applying(db.id, tx) {
+        return true;
+    }
+    let logged = until_logged(
+        || db.transactions.flush_deferred().and_then(|()| db.sync_own_location()),
+        || db.transactions.status_wal().is_some_and(|wal| wal.is_poisoned()),
+        |e| log::error!("raft: the log here does not take how transaction {tx} of {} ended: {e}. Make room on the disk", db.name),
+    );
+    match logged {
+        Ok(()) => log::warn!("raft: transaction {tx} of {} is committed and durable, though its client was told of an error", db.name),
+        Err(e) => halt(why(&e.to_string())),
+    }
+    true
 }
 
 /// `e`, a failed sync of a database's log, as a client of a Raft group is told
@@ -1106,9 +1171,12 @@ impl ShardMachine {
                 Ok::<(), String>(())
             }))
             .await;
-            APPLYING.remove(&(db.id, tx));
-            let Err(e) = result else { break (tx, owner) };
+            let Err(e) = result else {
+                APPLYING.remove(&(db.id, tx));
+                break (tx, owner);
+            };
             db.abort_transaction(tx);
+            APPLYING.remove(&(db.id, tx));
             owner.release();
             capture::discard(db.id, tx);
             // A passed entry meets only local transactions that cannot commit
