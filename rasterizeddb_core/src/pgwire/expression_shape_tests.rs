@@ -427,6 +427,42 @@ async fn an_update_assigns_elements_of_documents_and_arrays() {
     refusals(&db, &mut s, ASSIGNED_REFUSED).await;
 }
 
+/// A table without a key: its rows are named by all their values, whatever
+/// their types, and none is written twice for the values another left it.
+const UNKEYED: &[Answer] = &[
+    ("INSERT INTO y1 VALUES (1), (2), (3), (3), (NULL)", ""),
+    ("INSERT INTO y2 VALUES (1, '{\"a\": 1}')", ""),
+    ("UPDATE y1 SET v = y1.v + 1 FROM y2 WHERE y2.k = 1 RETURNING y1.v", "2 / 3 / 4 / 4 / NULL"),
+    ("SELECT v FROM y1 ORDER BY v", "2 / 3 / 4 / 4 / NULL"),
+    ("UPDATE y1 SET v = 0 FROM y2 WHERE y2.k = 1 AND y1.v IS NULL", ""),
+    ("SELECT v FROM y1 ORDER BY v", "0 / 2 / 3 / 4 / 4"),
+    ("INSERT INTO y3 VALUES ('{\"k\": 1}', 0.1, '{1,NULL}', '10.0.0.1', 1), ('{\"k\": 1}', 0, '{}', '::1/64', 1), (NULL, NULL, NULL, NULL, 2)", ""),
+    ("UPDATE y3 SET n = y3.n + y2.k, js = y2.js FROM y2 WHERE y2.k = 1", ""),
+    ("SELECT * FROM y3 ORDER BY n, f", r#"{"a": 1}|0|{}|::1/64|2 / {"a": 1}|0.1|{1,NULL}|10.0.0.1|2 / {"a": 1}|NULL|NULL|NULL|3"#),
+    ("DELETE FROM y3 USING y2 WHERE y3.js = y2.js AND y3.f > 0", ""),
+    ("SELECT f, n FROM y3 ORDER BY n, f", "0|2 / NULL|3"),
+    ("INSERT INTO y4 SELECT g FROM generate_series(1, 300) g", ""),
+    ("UPDATE y4 SET v = y4.v + y2.k FROM y2 WHERE y2.k = 1", ""),
+    ("SELECT count(*), count(DISTINCT v), min(v), max(v) FROM y4", "300|300|2|301"),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joined_write_names_the_rows_of_a_table_without_a_key() {
+    let mut kinds = vec![""];
+    if cfg!(all(feature = "columnar", not(feature = "enable_long_row"))) {
+        kinds.push(" USING columnar");
+    }
+    for kind in kinds {
+        let db = crate::replication::test_support::in_memory_database().await;
+        let mut s = session(&db);
+        ok(&db, &mut s, "CREATE TABLE y2 (k int, js jsonb)").await;
+        for table in ["y1 (v int)", "y3 (js jsonb, f float8, a int[], ip inet, n int)", "y4 (v int)"] {
+            ok(&db, &mut s, &format!("CREATE TABLE {table}{kind}")).await;
+        }
+        answers(&db, &mut s, UNKEYED).await;
+    }
+}
+
 const TESTED: &[Answer] = &[
     ("SELECT id FROM t WHERE id = ANY (SELECT max(u.id) FROM u WHERE u.tid = t.id GROUP BY u.tid) ORDER BY 1", ""),
     ("SELECT id FROM t WHERE a > ALL (SELECT sum(u.v) FROM u WHERE u.tid = t.id GROUP BY u.w) ORDER BY 1", "1 / 2 / 3 / 4"),

@@ -1799,7 +1799,7 @@ async fn n8n_retire_stale_occurrences_is_described() {
 /// UPDATE … FROM and DELETE … USING on a table with no key: each joined row
 /// is written back by all its values (a NULL by IS NULL), rows equal in
 /// every column together, as PostgreSQL writes each one. A float column
-/// still refuses (its values may not compare as stored).
+/// is compared by its text.
 #[tokio::test(flavor = "multi_thread")]
 async fn joined_writes_on_a_table_with_no_key() {
     let server = TestServer::start().await.expect("server");
@@ -1818,8 +1818,8 @@ async fn joined_writes_on_a_table_with_no_key() {
     assert_eq!(rows(&c, "SELECT a, b, n FROM ed_nk").await, ["3|z|0"]);
     rows(&c, "CREATE TABLE ed_nk_f (a int, f float8)").await;
     rows(&c, "INSERT INTO ed_nk_f VALUES (1, 0.1)").await;
-    let e = c.execute("DELETE FROM ed_nk_f USING ed_nk_s s WHERE ed_nk_f.a = s.a", &[]).await.expect_err("a float column");
-    assert!(format!("{e:?}").contains("needs a unique column"), "{e:?}");
+    let n = c.execute("DELETE FROM ed_nk_f USING ed_nk_s s WHERE ed_nk_f.a = s.a", &[]).await.unwrap();
+    assert_eq!(n, 1);
 }
 
 /// Grafana's dashboard-version cleanup: a derived table joined by a comma,
