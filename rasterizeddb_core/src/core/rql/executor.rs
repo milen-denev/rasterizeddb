@@ -15058,7 +15058,19 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
     }
     if statement.restart_identity {
         settle_restarts(database);
+        if let Err(e) = Box::pin(crate::core::rql::sequence_catalog::ensure_loaded(database)).await {
+            return ddl_error(&e);
+        }
         for table in &tables {
+            let owned = match Box::pin(crate::core::rql::sequence_catalog::restarted_with(database, table, tx)).await {
+                Ok(owned) => owned,
+                Err(e) => return ddl_error(&e),
+            };
+            for def in owned {
+                if let Err(e) = Box::pin(crate::core::rql::sequence_catalog::restart(database, def, tx)).await {
+                    return ddl_error(&e);
+                }
+            }
             let Some(view) = database.schema_view(table) else { continue };
             for default in view.schema().defaults.iter().filter(|d| !d.is_deleted) {
                 let Some(name) = crate::core::rql::sequence::parse_nextval(&default.expression) else {
@@ -15068,10 +15080,13 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
                 // those its columns own: one shared with another table would
                 // hand that table values it already holds.
                 let name = name.to_ascii_lowercase();
+                // One with a row of its own was restarted above.
+                if crate::core::rql::sequence::explicit(database.id, &name).is_some() {
+                    continue;
+                }
                 // A `PARTITION BY` table's numbers its partitions' rows too,
                 // which went before it (`declared_partition_statements`).
-                let parent = (partitioned.contains(table) || database.declared_partitions.contains(table))
-                    && crate::core::rql::sequence::explicit(database.id, &name).is_none();
+                let parent = partitioned.contains(table) || database.declared_partitions.contains(table);
                 if parent || name == crate::core::rql::sequence::sequence_name(table, &default.column) {
                     // On disk first, to take effect with `tx`: the counter
                     // restarted alone went back to the old record at a
@@ -15099,7 +15114,7 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
                             return ddl_error(&e);
                         }
                     }
-                    crate::core::rql::sequence::restart(database.id, &name, tx);
+                    crate::core::rql::sequence::restart(database.id, &name, tx, database.transactions.top_level(tx));
                 }
             }
         }
@@ -22583,7 +22598,7 @@ async fn raise_sequences(
             || own.is_some_and(|(own, _)| own.eq_ignore_ascii_case(&table))
             || sequence::explicit(database.id, &name).is_some()
             || sequence::is_floored(database.id, &name, &table)
-            || sequence::restarted_by(database.id, &name, tx)
+            || sequence::restarted_by(database.id, &name, database.transactions.top_level(tx))
         {
             continue;
         }
@@ -22607,7 +22622,7 @@ async fn raise_sequences(
             // holds, and is read without a lock: raised to that, the counter
             // hands out none of them again. Marked as nothing, as above.
             for name in names {
-                if sequence::explicit(database.id, name).is_some() || sequence::restarted_by(database.id, name, tx) {
+                if sequence::explicit(database.id, name).is_some() || sequence::restarted_by(database.id, name, database.transactions.top_level(tx)) {
                     continue;
                 }
                 match crate::core::rql::sequence_catalog::implicit_floor(database, &table, name) {
@@ -22652,7 +22667,7 @@ pub(crate) async fn ready_sequence(database: &Arc<Database>, name: &str, tx: Opt
     settle_restarts(database);
     if sequence::is_floored(database.id, name, ALL)
         || sequence::explicit(database.id, name).is_some()
-        || sequence::restarted_by(database.id, name, tx)
+        || sequence::restarted_by(database.id, name, database.transactions.top_level(tx))
     {
         return Ok(());
     }
@@ -22693,7 +22708,7 @@ async fn seed_from(
         };
         if names.iter().any(|n| n.eq_ignore_ascii_case(&name))
             && !crate::core::rql::sequence::is_floored(database.id, &name, table_name)
-            && !crate::core::rql::sequence::restarted_by(database.id, &name, tx)
+            && !crate::core::rql::sequence::restarted_by(database.id, &name, database.transactions.top_level(tx))
         {
             wanted.push((name, field.clone()));
         }
@@ -22889,7 +22904,7 @@ fn has_unseeded_sequence(
             .and_then(crate::core::rql::sequence::parse_nextval)
             .is_some_and(|name| {
                 !crate::core::rql::sequence::is_floored(database.id, &name, table_name)
-                    && !crate::core::rql::sequence::restarted_by(database.id, &name, tx)
+                    && !crate::core::rql::sequence::restarted_by(database.id, &name, database.transactions.top_level(tx))
             })
     })
 }

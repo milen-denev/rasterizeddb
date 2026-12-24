@@ -386,9 +386,14 @@ pub fn current(database: u64, name: &str) -> Option<i64> {
 
 /// A restart whose transaction has not been found ended.
 struct Restarted {
+    /// It, or its savepoint, whose end decides.
     tx: u64,
+    /// The transaction itself.
+    block: u64,
     /// The counter before it, which a rollback puts back.
     before: i64,
+    /// The same of a sequence with a row of its own ([`restart_explicit`]).
+    explicit: Option<std::sync::Arc<ExplicitSequence>>,
 }
 
 /// Sequences a `TRUNCATE … RESTART IDENTITY` restarted, by [`key`], and the
@@ -396,8 +401,9 @@ struct Restarted {
 /// ([`settle_restarts`]). Meanwhile no floor is marked on them.
 static RESTARTED: std::sync::LazyLock<DashMap<String, Restarted>> = std::sync::LazyLock::new(DashMap::new);
 
-/// Starts `database`'s sequence `name` again for transaction `tx`: the next
-/// value is 1, as after `TRUNCATE … RESTART IDENTITY`.
+/// Starts `database`'s sequence `name` again for transaction `tx`, `block`'s
+/// own or one of its savepoints: the next value is 1, as after `TRUNCATE …
+/// RESTART IDENTITY`.
 ///
 /// Undoable, as PostgreSQL's is. Its floor marks go, and none is marked
 /// while `tx` may still end either way, so every insert seeds the counter
@@ -408,23 +414,56 @@ static RESTARTED: std::sync::LazyLock<DashMap<String, Restarted>> = std::sync::L
 /// counter goes back to where it was, which is above them and above any that
 /// were deleted before. A mark made by `tx`'s own insert would have outlived
 /// the rollback and handed out a value a restored row holds.
-pub fn restart(database: u64, name: &str, tx: u64) {
+pub fn restart(database: u64, name: &str, tx: u64, block: u64) {
     let at = key(database, name);
     let before = SEQUENCES.insert(at.clone(), AtomicI64::new(0)).map_or(0, AtomicI64::into_inner);
     forget_floors(database, name);
     // A second restart of the same block: a rollback undoes both.
     let before = RESTARTED.get(&at).map_or(before, |earlier| earlier.before.max(before));
-    RESTARTED.insert(at, Restarted { tx, before });
+    RESTARTED.insert(at, Restarted { tx, block, before, explicit: None });
 }
 
-/// Whether `tx` restarted `database`'s sequence `name` and has not been
-/// found ended since: its own inserts then take values from the restarted
+/// [`restart`] of a sequence with a row of its own (a serial column added
+/// with `ALTER TABLE`, `CREATE SEQUENCE … OWNED BY`): it begins at its
+/// `START` again, and a rollback of `tx` puts the counter it had back. The row
+/// is the caller's to write.
+pub fn restart_explicit(database: u64, name: &str, tx: u64, block: u64) {
+    let Some(was) = explicit(database, name) else {
+        return;
+    };
+    register_explicit(
+        database,
+        name,
+        ExplicitSequence {
+            data_type: was.data_type.clone(),
+            increment: was.increment,
+            min: was.min,
+            max: was.max,
+            start: was.start,
+            cache: was.cache,
+            cycle: was.cycle,
+            last: AtomicI64::new(was.start),
+            called: std::sync::atomic::AtomicBool::new(false),
+            reserved: AtomicI64::new(was.start.saturating_sub(was.increment)),
+            log_cnt: AtomicI64::new(0),
+            made_by: Some(MadeBy { tx: block, created: was.made_by.is_some_and(|m| m.created && m.tx == block), at: (was.start, false) }),
+        },
+    );
+    forget_floors(database, name);
+    let at = key(database, name);
+    // A second restart of the same block: a rollback undoes both.
+    let before = RESTARTED.get(&at).and_then(|earlier| earlier.explicit.clone()).unwrap_or(was);
+    RESTARTED.insert(at, Restarted { tx, block, before: 0, explicit: Some(before) });
+}
+
+/// Whether the transaction `block`, or a savepoint of it, restarted
+/// `database`'s sequence `name` and has not been found ended since: its own inserts then take values from the restarted
 /// counter as they come, without seeding it (the seeding scan reads past
 /// `tx`'s own deletes, so it would raise the counter back above the rows
 /// the TRUNCATE removed). No other transaction inserts meanwhile: the
 /// TRUNCATE holds ACCESS EXCLUSIVE on the table to `tx`'s end.
-pub fn restarted_by(database: u64, name: &str, tx: u64) -> bool {
-    !RESTARTED.is_empty() && RESTARTED.get(&key(database, name)).is_some_and(|by| by.tx == tx)
+pub fn restarted_by(database: u64, name: &str, block: u64) -> bool {
+    !RESTARTED.is_empty() && RESTARTED.get(&key(database, name)).is_some_and(|by| by.block == block)
 }
 
 /// Ends the restarts of `database` whose transaction has `ended`
@@ -443,8 +482,12 @@ pub fn settle_restarts(database: u64, ended: impl Fn(u64) -> Option<bool>) {
         let Some(committed) = ended(restarted.tx) else {
             return true;
         };
-        if !committed && let Some(counter) = SEQUENCES.get(k) {
-            counter.fetch_max(restarted.before, Ordering::SeqCst);
+        if !committed {
+            if let Some(before) = &restarted.explicit {
+                EXPLICIT.insert(k.clone(), before.clone());
+            } else if let Some(counter) = SEQUENCES.get(k) {
+                counter.fetch_max(restarted.before, Ordering::SeqCst);
+            }
         }
         false
     });
@@ -1412,7 +1455,7 @@ mod tests {
         forget_table_floors(DB, "rd");
         assert!(!is_read(DB, name, "rd"));
         // (No other test's: they share the database and end their own.)
-        restart(DB, name, 21);
+        restart(DB, name, 21, 21);
         mark_read(DB, name, "rd");
         assert!(!is_read(DB, name, "rd"), "marked while the restart could still roll back");
         forget(DB, &[name.to_string()]);
@@ -1453,7 +1496,7 @@ mod tests {
         let name = "restart_test_seq";
         seed(DB, name, 40);
         mark_floored(DB, name, "rt");
-        restart(DB, name, 7);
+        restart(DB, name, 7, 7);
         assert_eq!(next(DB, name), 1, "the counter did not restart");
         assert!(!is_floored(DB, name, "rt"), "the old floor outlived the restart");
         assert!(restarted_by(DB, name, 7) && !restarted_by(DB, name, 8));
@@ -1479,12 +1522,51 @@ mod tests {
     fn a_rolled_back_restart_puts_the_counter_back() {
         let name = "restart_undone_seq";
         seed(DB, name, 40);
-        restart(DB, name, 9);
+        restart(DB, name, 9, 9);
         assert_eq!(next(DB, name), 1);
-        restart(DB, name, 9);
+        restart(DB, name, 9, 9);
         assert_eq!(next(DB, name), 1);
         settle_restarts(DB, |tx| (tx == 9).then_some(false));
         assert_eq!(next(DB, name), 41);
+    }
+
+    /// A sequence with a row of its own begins at its `START` again, which on
+    /// a shard is not 1, and goes back where it was with a rollback.
+    ///
+    /// Mutations: `settle_restarts` leaving the counter; a restart at 1.
+    #[test]
+    fn a_restarted_explicit_sequence_begins_at_its_start() {
+        let name = "restart_explicit_seq";
+        let made = || ExplicitSequence {
+            data_type: "bigint".into(),
+            increment: 1,
+            min: 1000,
+            max: 2000,
+            start: 1000,
+            cache: 1,
+            cycle: false,
+            last: AtomicI64::new(1040),
+            called: true.into(),
+            reserved: AtomicI64::new(1050),
+            log_cnt: AtomicI64::new(0),
+            made_by: None,
+        };
+        register_explicit(DB, name, made());
+        mark_floored(DB, name, "re");
+        restart_explicit(DB, name, 21, 21);
+        assert_eq!(next_checked(DB, name), Ok(1000));
+        assert!(!is_floored(DB, name, "re") && restarted_by(DB, name, 21));
+        restart_explicit(DB, name, 21, 21);
+        assert_eq!(next_checked(DB, name), Ok(1000));
+        settle_restarts(DB, |tx| (tx == 21).then_some(false));
+        assert_eq!(next_checked(DB, name), Ok(1041));
+
+        // In a savepoint, for the whole block.
+        restart_explicit(DB, name, 22, 20);
+        assert!(restarted_by(DB, name, 20) && !restarted_by(DB, name, 22));
+        settle_restarts(DB, |tx| (tx == 22).then_some(true));
+        assert_eq!(next_checked(DB, name), Ok(1000));
+        forget_explicit(DB, name);
     }
 
     /// A restart follows its counter through a rename, and goes with it at a
@@ -1495,12 +1577,12 @@ mod tests {
     fn a_restart_follows_a_rename_and_goes_with_a_drop() {
         let (from, to) = ("restart_from_seq", "restart_to_seq");
         seed(DB, from, 40);
-        restart(DB, from, 11);
+        restart(DB, from, 11, 11);
         rename(DB, from, to);
         settle_restarts(DB, |tx| (tx == 11).then_some(false));
         assert_eq!(next(DB, to), 41);
 
-        restart(DB, to, 12);
+        restart(DB, to, 12, 12);
         forget(DB, &[to.to_string()]);
         assert_eq!(next(DB, to), 1);
         settle_restarts(DB, |tx| (tx == 12).then_some(false));

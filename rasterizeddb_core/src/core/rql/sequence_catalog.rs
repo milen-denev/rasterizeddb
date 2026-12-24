@@ -534,6 +534,39 @@ pub async fn store(database: &Arc<Database>, def: &SequenceDef, previous: Option
     Ok(())
 }
 
+/// The sequences with rows of their own that `TRUNCATE … RESTART IDENTITY` of
+/// `table` restarts, as `tx` sees them: those `OWNED BY` one of its columns,
+/// and that of a serial column added with `ALTER TABLE`, which has no owner
+/// written and is known by its name.
+pub async fn restarted_with(database: &Arc<Database>, table: &str, tx: TxId) -> Result<Vec<SequenceDef>, String> {
+    let mut defs = load(database, None, Some(tx)).await?;
+    let Some(view) = database.schema_view(table) else {
+        return Ok(Vec::new());
+    };
+    defs.retain(|def| match def.owned_by.rsplit_once('.') {
+        Some((owner, _)) => owner.eq_ignore_ascii_case(table) || crate::core::sql_scan::same_stored_name(owner, table),
+        None => view.schema().defaults.iter().filter(|d| !d.is_deleted).any(|d| {
+            def.name.eq_ignore_ascii_case(&sequence::sequence_name(table, &d.column))
+                && sequence::parse_nextval(&d.expression).is_some_and(|read| read.eq_ignore_ascii_case(&def.name))
+        }),
+    });
+    Ok(defs)
+}
+
+/// Starts `def` again at its `START` for `tx`: its row first, which takes
+/// effect with `tx`, then the counter ([`sequence::restart_explicit`]).
+pub async fn restart(database: &Arc<Database>, mut def: SequenceDef, tx: TxId) -> Result<(), String> {
+    def.last_value = def.start;
+    def.is_called = false;
+    let name = def.name.clone();
+    store(database, &def, Some(&name), Some(tx)).await?;
+    if sequence::explicit(database.id, &name).is_none() {
+        register(database, &def);
+    }
+    sequence::restart_explicit(database.id, &name, tx, database.transactions.top_level(tx));
+    Ok(())
+}
+
 /// Deletes the sequence `name`'s row.
 pub async fn remove(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<(), String> {
     let sql = format!("DELETE FROM {SEQUENCE_TABLE} WHERE name IN ({})", spellings(name));
@@ -730,6 +763,8 @@ pub async fn record_exact(database: &Arc<Database>, until: tokio::time::Instant)
 
 async fn record_exact_alone(database: &Arc<Database>) -> Result<(), String> {
     use futures::StreamExt;
+    // A restart that rolled back since the last insert.
+    crate::core::rql::executor::settle_restarts(database);
     let rows = load(database, None, None).await?;
     // Several at a time: each waits for a sync, and one serves them all.
     futures::stream::iter(rows)
