@@ -247,7 +247,9 @@ fn misnamed(function: &str, args: &str, session: &Session) -> Option<String> {
     let rest = &parts[usize::from(with_role)..];
     let missing = |argument: &str, or_public: bool| {
         let name = constant_text(argument)?;
-        let there = or_public && name == "public" || session.roles.is_none_or(|roles| roles.contains_key(&name));
+        let there = or_public && name == "public"
+            || PREDEFINED_ROLES.contains(&name.as_str())
+            || session.roles.is_none_or(|roles| roles.contains_key(&name));
         (!there).then_some(name)
     };
     let role = parts.first().filter(|_| with_role).and_then(|role| missing(role, !of_a_role));
@@ -259,7 +261,10 @@ fn misnamed(function: &str, args: &str, session: &Session) -> Option<String> {
         && !is_system_relation(&written, session)
     {
         let name = crate::core::rql::sequence::sequence_name_of(&written);
-        match (session.relation)(&name) {
+        // (A table of that name is in `public`.)
+        let of_the_schema = written.trim().to_ascii_lowercase().starts_with("information_schema.");
+        let named = if of_the_schema { Named::Missing } else { (session.relation)(&name) };
+        match named {
             Named::Missing => return refused("42P01", format!("relation \"{written}\" does not exist")),
             Named::Table(columns) if base == 3 => {
                 if let Some(column) = constant_text(rest[1]).filter(|c| !columns.contains(c) && !SYSTEM_COLUMNS.contains(&c.as_str())) {
@@ -273,17 +278,42 @@ fn misnamed(function: &str, args: &str, session: &Session) -> Option<String> {
     unknown_privilege(function, &privileges).map(|word| format!("unrecognized privilege type: \"{word}\"")).and_then(|m| refused("22023", m))
 }
 
+/// The roles PostgreSQL has from the start. None is kept here, and a tool that
+/// asks whether it is a member of one is told that it is not.
+const PREDEFINED_ROLES: [&str; 16] = [
+    "pg_checkpoint",
+    "pg_create_subscription",
+    "pg_database_owner",
+    "pg_execute_server_program",
+    "pg_maintain",
+    "pg_monitor",
+    "pg_read_all_data",
+    "pg_read_all_settings",
+    "pg_read_all_stats",
+    "pg_read_server_files",
+    "pg_signal_autovacuum_worker",
+    "pg_signal_backend",
+    "pg_stat_scan_tables",
+    "pg_use_reserved_connections",
+    "pg_write_all_data",
+    "pg_write_server_files",
+];
+
 const SYSTEM_COLUMNS: [&str; 6] = ["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"];
 
 /// Whether `written` names a relation of the catalogue, which every role may
 /// read, and no more than read.
 fn is_system_relation(written: &str, session: &Session) -> bool {
+    use crate::core::rql::catalog_views::is_catalog_view;
     let lower = written.trim().to_ascii_lowercase();
     if lower.starts_with("information_schema.") {
-        return true;
+        return is_catalog_view(&lower);
     }
     let name = lower.strip_prefix("pg_catalog.").unwrap_or(&lower);
-    name.starts_with("pg_") && !session.acl.is_some_and(|acl| crate::core::rql::privileges::owner_of(acl, name).is_some())
+    // (A name no catalogue here has is a relation that is not there.)
+    name.starts_with("pg_")
+        && (is_catalog_view(name) || UNREAD_BY_ALL.contains(&name))
+        && !session.acl.is_some_and(|acl| crate::core::rql::privileges::owner_of(acl, name).is_some())
 }
 
 /// The relations of the catalogue only a superuser reads.

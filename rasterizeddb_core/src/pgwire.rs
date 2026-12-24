@@ -15874,6 +15874,12 @@ where
         if crate::core::rql::privileges::mask_role_catalog(stmt).is_some() {
             return fail_statement(state, stream, "0A000", view_locks::SEVERAL_IN_A_VIEW).await;
         }
+        // (The views and what they read may have been waited for.)
+        if let Some(asked) = asked
+            && let Some((code, message)) = rights_in_force::refused_since(database, state, asked, &mut rights_at).await
+        {
+            return fail_statement(state, stream, code, &message).await;
+        }
         crate::core::rql::statement_snapshot::rewind(snapshots_before);
         return Box::pin(view_locks::run_of_views(database, state, stream, stmt, result_formats, omit_description)).await;
     }
@@ -21967,6 +21973,7 @@ fn relation_named(database: &Database, state: &SessionState, acl: &[crate::core:
         || database.views.contains(name)
         // Every relation made here has an owner.
         || acl.iter().any(|r| r.relation == name)
+        || alter_objects::table_of_index(database, name).is_some()
         || crate::core::rql::sequence::explicit(database.id, name).is_some()
         || crate::core::rql::sequence_catalog::implicit_sequences(database).iter().any(|(sequence, ..)| sequence == name);
     if there { Named::Other } else { Named::Missing }
