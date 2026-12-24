@@ -154,6 +154,11 @@ pub(super) async fn kept_values_refusal(database: &Arc<Database>, state: &Sessio
     if !state.role_rights() || state.system_catalog || state.system_statement || !calls_a_routine(database, stmt).await {
         return None;
     }
+    // Whose the table is comes first: nothing is said of the function to who
+    // may not alter it.
+    if let Some(refusal) = privilege_statements::check(database, state, stmt).await {
+        return Some(refusal);
+    }
     let tx = state.current_tx();
     let marks = crate::core::rql::view_marks::Marks::new(database);
     let role = &state.principal.name;

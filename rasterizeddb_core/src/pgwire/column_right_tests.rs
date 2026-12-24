@@ -463,3 +463,25 @@ async fn a_row_lock_asks_for_what_it_locks() {
     ];
     all(&db, &mut s, "", &cases).await;
 }
+
+/// An `ALTER … USING f(a)` or an index over `f(a)` by who does not own the
+/// table is refused for that, whatever its function is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_is_its_owners_before_a_function_is_looked_at() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["r1"]).await;
+    for sql in [
+        "CREATE TABLE la (id int primary key, v int)",
+        "CREATE TABLE lb (id int primary key, v int)",
+        "CREATE FUNCTION rf(int) RETURNS int LANGUAGE sql AS 'SELECT max(v) FROM lb'",
+        "GRANT SELECT, UPDATE ON la, lb TO r1",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("r1"));
+    for sql in ["ALTER TABLE la ALTER COLUMN v TYPE bigint USING rf(v)", "CREATE INDEX la_f ON la (rf(v))"] {
+        let error = q(&db, &mut s, sql).await.expect_err(sql);
+        assert!(error.contains("42501") && error.contains("must be owner of table la"), "{sql}: {error}");
+    }
+}
