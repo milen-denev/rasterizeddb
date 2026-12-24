@@ -199,6 +199,32 @@ async fn nothing_is_left_of_a_session_that_ended() {
     }
 }
 
+/// Breaks when a native connection reads the permanent table of the name after
+/// it made a temporary view, or loses the view with one of its requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_native_connection_reads_its_own() {
+    use super::native_session::NativeSession;
+    let db = super::feature_round_tests::db().await;
+    let q = super::feature_round_tests::q;
+    let mut s = session(&db);
+    for sql in ["create table x (id int primary key, v text)", "insert into x values (1, 'kept')"] {
+        assert_eq!(said(q(&db, &mut s, sql).await), "", "{sql}");
+    }
+    for multiplexed in [false, true] {
+        let native = NativeSession::new(db.clone(), "rasterized", true, true, multiplexed);
+        let answer = native.run_alone("CREATE LOCAL TEMP VIEW x AS SELECT 1 AS id, 'own' AS v").await;
+        assert_ne!(answer.first(), Some(&3), "{}", String::from_utf8_lossy(&answer));
+        for sql in ["SELECT v FROM x", "SELECT v FROM x WHERE id = 1"] {
+            assert!(native.needs_session_path(sql).await, "{sql}");
+            let answer = native.run_alone(sql).await;
+            assert!(String::from_utf8_lossy(&answer).contains("own"), "{sql}: {}", String::from_utf8_lossy(&answer));
+        }
+        assert_eq!(said(q(&db, &mut s, "select v from x").await), "kept");
+        drop(native);
+        assert!(!db.views.temporary.any());
+    }
+}
+
 /// Breaks when a write through one goes elsewhere, or past its check.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn it_is_written_through() {
@@ -247,6 +273,34 @@ async fn it_is_altered() {
         ("A alter table pt rename to z", ""),
         ("A select t from z where id = 2", "b"),
         ("B select v from w", "kept"),
+    ])
+    .await;
+}
+
+/// Breaks when a statement of views is done to the permanent view that a
+/// temporary table is before, or the other way round.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relation_of_another_kind_is_not_passed_over() {
+    in_order(&[""], &[
+        ("A create view t as select 'kept' as v", ""),
+        ("A create table x (a int)", ""),
+        ("A create temp table t (a int)", ""),
+        ("A create local temp view x as select 1 as a", ""),
+        ("A drop view t", "!42809 \"t\" is not a view"),
+        ("A drop view if exists x, t", "!42809 \"t\" is not a view"),
+        ("A alter view t rename to y", "!42809 \"t\" is not a view"),
+        ("A alter view if exists t rename to y", "!42809 \"t\" is not a view"),
+        ("A alter view t set (security_invoker = true)", "!42809 \"t\" is not a view"),
+        ("A comment on view t is 'a'", "!42809 \"t\" is not a view"),
+        ("A comment on table x is 'a'", "!42809 \"x\" is not a table"),
+        ("A drop table x", "!42809 \"x\" is not a table"),
+        ("A drop materialized view if exists x", "!42809 \"x\" is not a materialized view"),
+        ("A refresh materialized view x", "!42809 \"x\" is not a table or materialized view"),
+        ("A refresh materialized view t", "!0A000 \"t\" is not a materialized view"),
+        ("A select a from x", "1"),
+        ("B select v from t", "kept"),
+        ("A drop view public.t", ""),
+        ("B select v from t", "!42P01"),
     ])
     .await;
 }

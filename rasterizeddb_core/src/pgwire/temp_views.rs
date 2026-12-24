@@ -290,7 +290,7 @@ fn lasting(temps: &[TempTable]) -> Vec<TempTable> {
 /// that has it.
 fn refusal(temps: &[TempTable], stmt: &str) -> Option<Refusal> {
     if temps.is_empty()
-        || !["CREATE", "ALTER", "DROP", "COMMENT", "GRANT", "REVOKE"].iter().any(|w| starts_with_keyword(stmt, w))
+        || !["CREATE", "ALTER", "DROP", "REFRESH", "COMMENT", "GRANT", "REVOKE"].iter().any(|w| starts_with_keyword(stmt, w))
         || !temps.iter().any(|t| contains_ignore_ascii_case(stmt, t.name.as_bytes()))
     {
         return None;
@@ -298,6 +298,9 @@ fn refusal(temps: &[TempTable], stmt: &str) -> Option<Refusal> {
     let (toks, spans) = lock_set::tokens_spanned(stmt);
     let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| is_kw(t, w));
     let of = |span: &std::ops::Range<usize>| temp_tables::meant_by(temps, &stmt[span.clone()]);
+    if let Some(refusal) = of_another_kind(temps, stmt, &toks, &spans) {
+        return Some(refusal);
+    }
     let altered = kw(0, "ALTER") && (kw(1, "TABLE") || kw(1, "VIEW"));
     if altered {
         let at = if kw(2, "IF") && kw(3, "EXISTS") { 4 } else { 2 };
@@ -332,6 +335,51 @@ fn refusal(temps: &[TempTable], stmt: &str) -> Option<Refusal> {
     }
     let what = if kw(0, "COMMENT") { "COMMENT ON" } else if kw(0, "GRANT") { "GRANT on" } else { "REVOKE on" };
     (!one.view).then(|| on(what))
+}
+
+/// The refusal of a statement of views, or of tables, that names a temporary
+/// relation of the other kind. A permanent one of its name is not meant.
+fn of_another_kind(temps: &[TempTable], stmt: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>]) -> Option<Refusal> {
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| is_kw(t, w));
+    let past_if_exists = |at: usize| if kw(at, "IF") && kw(at + 1, "EXISTS") { at + 2 } else { at };
+    let materialized = |at: usize| kw(at, "MATERIALIZED") && kw(at + 1, "VIEW");
+    let refreshed = kw(0, "REFRESH") && materialized(1);
+    let (mut at, noun) = if kw(0, "DROP") || kw(0, "ALTER") {
+        match () {
+            () if kw(1, "VIEW") => (past_if_exists(2), "view"),
+            () if materialized(1) => (past_if_exists(3), "materialized view"),
+            () => return None,
+        }
+    } else if refreshed {
+        (if kw(3, "CONCURRENTLY") { 4 } else { 3 }, "materialized view")
+    } else if kw(0, "COMMENT") && kw(1, "ON") {
+        match () {
+            () if kw(2, "VIEW") => (3, "view"),
+            () if kw(2, "TABLE") => (3, "table"),
+            () if materialized(2) => (4, "materialized view"),
+            () => return None,
+        }
+    } else {
+        return None;
+    };
+    while let Some((_, first, next)) = lock_set::relation_span_at(toks, at) {
+        let written = &stmt[spans.get(first)?.start..spans.get(next.checked_sub(1)?)?.end];
+        // (The rows of a trigger are no relation of the catalogue.)
+        if let Some(one) = temp_tables::meant_by(temps, written).filter(|t| t.on_commit != OnCommit::Transition)
+            && noun != if one.view { "view" } else { "table" }
+        {
+            return Some(match (refreshed, one.view) {
+                (true, true) => ("42809", format!("\"{}\" is not a table or materialized view", one.name)),
+                (true, false) => ("0A000", format!("\"{}\" is not a materialized view", one.name)),
+                _ => ("42809", format!("\"{}\" is not a {noun}", one.name)),
+            });
+        }
+        if toks.get(next) != Some(&Tok::Punct(',')) {
+            break;
+        }
+        at = next + 1;
+    }
+    None
 }
 
 /// `stmt` where it names a relation of `pg_temp` that is not there. Read
@@ -456,6 +504,18 @@ mod tests {
             ("GRANT SELECT ON v TO r", None),
             ("COMMENT ON TABLE t IS 'x'", Some("0A000")),
             ("COMMENT ON VIEW v IS 't'", None),
+            ("COMMENT ON TABLE v IS 't'", Some("42809")),
+            ("COMMENT ON VIEW t IS 'x'", Some("42809")),
+            ("DROP VIEW t", Some("42809")),
+            ("DROP VIEW IF EXISTS u, v, pg_temp.t CASCADE", Some("42809")),
+            ("DROP VIEW v, public.t", None),
+            ("DROP TABLE t", None),
+            ("ALTER VIEW IF EXISTS t RENAME TO w", Some("42809")),
+            ("ALTER VIEW public.t RENAME TO w", None),
+            ("DROP MATERIALIZED VIEW IF EXISTS v", Some("42809")),
+            ("REFRESH MATERIALIZED VIEW v", Some("42809")),
+            ("REFRESH MATERIALIZED VIEW CONCURRENTLY t", Some("0A000")),
+            ("REFRESH MATERIALIZED VIEW public.t", None),
             ("CREATE TRIGGER g INSTEAD OF INSERT ON v FOR EACH ROW EXECUTE FUNCTION f()", Some("0A000")),
             ("CREATE POLICY p ON v", Some("42809")),
             ("CREATE INDEX i ON v (a)", Some("42809")),
