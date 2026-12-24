@@ -271,7 +271,7 @@ All of these are off unless set.
 
 ### Updating without refused connections
 
-- **A single server hands its listening sockets to its new version** on `SIGUSR2` (Unix). Connections made meanwhile wait until the new process has opened the data directory; none is refused. If the new version does not come up, the old one starts again. `--handover-drain-secs` (30) and `--handover-open-secs` (600). **The running server must already be 1.2.10**: the signal ends an older one, so the update to 1.2.10 is a restart ([docs/zero-downtime.md](docs/zero-downtime.md)).
+- **A single server hands its listening sockets to its new version** on `SIGUSR2` (Unix). Connections made meanwhile wait until the new process has opened the data directory; none is refused. The running server serves on until the transactions open at that moment have ended, for at most `--handover-wait-secs` (30); one that does not end in time calls the update off, unless `--handover-overrun end` is set. If the new version does not come up, the old one starts again. `--handover-drain-secs` (10) and `--handover-open-secs` (600). **The running server must already be 1.2.10**: the signal ends an older one, so the update to 1.2.10 is a restart ([docs/zero-downtime.md](docs/zero-downtime.md)).
 
 ### Gateway
 

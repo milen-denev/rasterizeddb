@@ -85,7 +85,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use branches::{likely, unlikely};
@@ -2724,6 +2724,19 @@ impl Wal {
         Ok(())
     }
 
+    /// Whether a checkpoint would find nothing to do: no record in the log
+    /// since it was last cut, and no file owed a sync. A poisoned log is
+    /// never one, so that its checkpoint still reports it.
+    fn nothing_to_checkpoint(&self) -> bool {
+        // Both change under the writer lock.
+        let _writer = self.writer.lock();
+        let dirty = self.dirty.lock();
+        !self.is_poisoned()
+            && self.write_pos.load(Ordering::Relaxed) == 0
+            && !dirty.all
+            && dirty.ids.is_empty()
+    }
+
     /// The body of [`Wal::truncate`], for callers that already hold the writer.
     ///
     /// Staging has to happen under the same lock that truncates, or a record
@@ -4735,19 +4748,67 @@ impl Wal {
     }
 }
 
-/// Checkpoints every installed log, for process shutdown.
+/// The most logs [`checkpoint_all`] works on at once.
+const CHECKPOINTS_AT_ONCE: usize = 8;
+
+/// Checkpoints every installed log that holds anything, for process
+/// shutdown: up to [`CHECKPOINTS_AT_ONCE`] at a time, a thread each, since a
+/// checkpoint is mostly the disk's syncs and the logs share no file. A log
+/// that fails is logged and stops no other; the error returned is that of the
+/// first by path.
 pub fn checkpoint_all() -> io::Result<()> {
-    let logs: Vec<Arc<Wal>> = wals().load().values().cloned().collect();
-    let mut first_err = None;
-    for w in logs {
-        if let Err(e) = w.checkpoint() {
-            log::error!("WAL checkpoint failed for {:?}: {}", w.path(), e);
-            first_err.get_or_insert(e);
+    checkpoint_all_until(None).map(|_| ())
+}
+
+/// [`checkpoint_all`], none begun after `until`; how many were left. A log
+/// left as it is holds nothing back: the next start replays it.
+pub(crate) fn checkpoint_all_until(until: Option<std::time::Instant>) -> io::Result<usize> {
+    checkpoint_each(&every_log(), CHECKPOINTS_AT_ONCE, until)
+}
+
+/// [`checkpoint_all`], `at_once` logs at a time: fewer beside sessions that
+/// wait for the same disk.
+pub(crate) fn checkpoint_all_by(at_once: usize) -> io::Result<()> {
+    checkpoint_each(&every_log(), at_once, None).map(|_| ())
+}
+
+fn every_log() -> Vec<Arc<Wal>> {
+    let mut logs: Vec<Arc<Wal>> = wals().load().values().cloned().collect();
+    logs.sort_by(|a, b| a.path().cmp(b.path()));
+    logs
+}
+
+fn checkpoint_each(logs: &[Arc<Wal>], at_once: usize, until: Option<std::time::Instant>) -> io::Result<usize> {
+    let due: Vec<&Arc<Wal>> = logs.iter().filter(|w| !w.nothing_to_checkpoint()).collect();
+    let next = AtomicUsize::new(0);
+    let left = AtomicUsize::new(0);
+    let failed: Mutex<Vec<(usize, io::Error)>> = Mutex::new(Vec::new());
+    let work = || {
+        while let Some(w) = due.get(next.fetch_add(1, Ordering::Relaxed)) {
+            if until.is_some_and(|until| std::time::Instant::now() >= until) {
+                left.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            if let Err(e) = w.checkpoint() {
+                log::error!("WAL checkpoint failed for {:?}: {}", w.path(), e);
+                let at = due.iter().position(|d| Arc::ptr_eq(d, w)).unwrap_or(usize::MAX);
+                failed.lock().push((at, e));
+            }
         }
-    }
-    match first_err {
-        Some(e) => Err(e),
-        None => Ok(()),
+    };
+    std::thread::scope(|scope| {
+        // This thread is one of them, so all of it runs even where no other
+        // can be started.
+        for _ in 1..at_once.min(due.len()) {
+            if std::thread::Builder::new().name("wal-checkpoint".into()).spawn_scoped(scope, &work).is_err() {
+                break;
+            }
+        }
+        work();
+    });
+    match failed.into_inner().into_iter().min_by_key(|(at, _)| *at) {
+        Some((_, e)) => Err(e),
+        None => Ok(left.into_inner()),
     }
 }
 
@@ -6527,6 +6588,44 @@ mod tests {
         let stats = Wal::recover(&wal_path, resolver(data.clone())).unwrap();
         assert_eq!(stats.applied, 2);
         assert_eq!(read_file(&data), b"firstsecond");
+    }
+
+    /// A stop's checkpoints: every log that holds records ends empty, one
+    /// that holds none is not synced again, and a poisoned one is reported
+    /// and stops no other.
+    ///
+    /// Mutations: the first error ending the loop (the logs after it keep
+    /// their records); `nothing_to_checkpoint` answering for a poisoned log
+    /// (no error); the deadline not looked at (the logs are cut after it).
+    #[test]
+    fn a_stop_checkpoints_every_log_that_holds_anything() {
+        let dir = temp_dir();
+        let log = |name: &str| {
+            let at = dir.path().join(name);
+            std::fs::create_dir(&at).unwrap();
+            std::fs::write(at.join("table.db"), b"").unwrap();
+            let wal = Arc::new(Wal::open(at.join(DEFAULT_WAL_NAME)).unwrap());
+            wal.register_file(file_id_for_name("table.db"), at.join("table.db")).unwrap();
+            wal
+        };
+        let logs: Vec<Arc<Wal>> = (0..12).map(|i| log(&format!("d{i:02}"))).collect();
+        for w in &logs[..10] {
+            w.log_and_commit(file_id_for_name("table.db"), 0, b"payload").unwrap();
+        }
+        logs[0].poison("a test's failure".to_string());
+        assert!(!logs[0].nothing_to_checkpoint() && !logs[1].nothing_to_checkpoint());
+        assert!(logs[10].nothing_to_checkpoint() && logs[11].nothing_to_checkpoint());
+        // Past its deadline a stop leaves them all to the next start.
+        assert_eq!(checkpoint_each(&logs, CHECKPOINTS_AT_ONCE, Some(std::time::Instant::now())).unwrap(), 10);
+        assert!(logs[1].bytes_since_checkpoint() > 0, "a log was cut after the deadline");
+        checkpoint_each(&logs, CHECKPOINTS_AT_ONCE, None).expect_err("the poisoned log was not reported");
+        assert!(logs[0].bytes_since_checkpoint() > 0, "a poisoned log was cut");
+        for w in &logs[1..] {
+            assert_eq!(w.bytes_since_checkpoint(), 0, "{:?}", w.path());
+            assert!(w.nothing_to_checkpoint(), "{:?}", w.path());
+        }
+        assert_eq!(checkpoint_each(&logs[1..], 1, None).unwrap(), 0);
+        assert_eq!(checkpoint_each(&[], 8, None).unwrap(), 0);
     }
 
     #[test]

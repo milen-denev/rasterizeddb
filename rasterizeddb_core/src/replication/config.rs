@@ -216,6 +216,10 @@ pub enum SyncMode {
     /// Wait for this many peers to acknowledge. `1` is the usual choice: it
     /// survives losing the node that took the write.
     Quorum(usize),
+    /// Wait until a majority of the cluster, this node included, has it:
+    /// half the peers, rounded up. Follows the peers as they are added and
+    /// removed.
+    Majority,
     /// Wait for every connected peer.
     All,
 }
@@ -227,6 +231,7 @@ impl SyncMode {
             "async" | "asynchronous" | "none" => Some(SyncMode::Async),
             "sync" | "synchronous" => Some(SyncMode::Quorum(1)),
             "all" | "every" => Some(SyncMode::All),
+            "majority" => Some(SyncMode::Majority),
             _ => {
                 let digits = lowered
                     .strip_prefix("quorum")?
@@ -245,6 +250,7 @@ impl SyncMode {
         match self {
             SyncMode::Async => 0,
             SyncMode::Quorum(n) => n.min(peer_count),
+            SyncMode::Majority => peer_count.div_ceil(2),
             SyncMode::All => peer_count,
         }
     }
@@ -255,6 +261,7 @@ impl fmt::Display for SyncMode {
         match self {
             SyncMode::Async => f.write_str("async"),
             SyncMode::Quorum(n) => write!(f, "quorum:{}", n),
+            SyncMode::Majority => f.write_str("majority"),
             SyncMode::All => f.write_str("all"),
         }
     }
@@ -884,7 +891,7 @@ mod tests {
 
     #[test]
     fn sync_modes_round_trip_through_their_text() {
-        for text in ["async", "sync", "all", "quorum:3"] {
+        for text in ["async", "sync", "all", "majority", "quorum:3"] {
             let mode = SyncMode::parse(text).unwrap();
             assert_eq!(SyncMode::parse(&mode.to_string()).unwrap(), mode);
         }
@@ -895,6 +902,13 @@ mod tests {
         assert_eq!(SyncMode::Quorum(5).required_acks(2), 2);
         assert_eq!(SyncMode::All.required_acks(3), 3);
         assert_eq!(SyncMode::Async.required_acks(3), 0);
+    }
+
+    #[test]
+    fn a_majority_counts_this_node() {
+        for (peers, acks) in [(0, 0), (1, 1), (2, 1), (3, 2), (4, 2), (5, 3)] {
+            assert_eq!(SyncMode::Majority.required_acks(peers), acks, "{peers} peers");
+        }
     }
 
     #[test]

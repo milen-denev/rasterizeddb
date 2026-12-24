@@ -742,6 +742,10 @@ pub mod ops_http;
 /// Named start-up profiles (`--profile`), and their descriptions.
 pub mod profiles;
 pub mod handover;
+/// The work of a stop done ahead of it, while the server still serves.
+pub mod prepare;
+/// `--update-running`: replaces a running server from the command line.
+pub mod update_running;
 pub mod shutdown;
 pub mod simds;
 

@@ -8975,6 +8975,9 @@ async fn describe_resolved(
         if parse_index_checkpoint(stmt).is_some() {
             return Ok(Some((vec![("rdb_index_checkpoint".to_string(), DbType::STRING)], true)));
         }
+        if parse_prepare_restart(stmt).is_some() {
+            return Ok(Some((vec![("rdb_prepare_restart".to_string(), DbType::STRING)], true)));
+        }
         // Answered above the engine with one row (B18): the same columns
         // `run_index_check` sends.
         if parse_index_check(stmt).is_some() {
@@ -15463,6 +15466,11 @@ where
         return Box::pin(run_index_check(database, state, stream, name, omit_description)).await;
     }
 
+    // `SELECT rdb_prepare_restart()` (`crate::prepare`).
+    if let Some(on) = parse_prepare_restart(stmt) {
+        return Box::pin(run_prepare_restart(database, state, stream, on, omit_description)).await;
+    }
+
     // `SELECT rdb_verify_table('t')` / `SELECT rdb_verify_database()`
     // (core/verify.rs): every value read back, indexes and filter checked.
     if let Some(target) = parse_verify(stmt) {
@@ -17156,6 +17164,11 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // "could not commit: …".
     if has("25006: this node refuses writes") {
         return "25006";
+    }
+    // A certified commit that found no leader (`certified::propose_commit`),
+    // wrapped the same way: nothing was sent, so it may be run again.
+    if has("40001: the replication group has no leader") {
+        return "40001";
     }
     // A write in a body run in a read-only transaction (`read_only_message`).
     if m.starts_with("cannot execute ") && m.ends_with(" in a read-only transaction") {
@@ -21504,7 +21517,86 @@ fn parse_index_check(stmt: &str) -> Option<Result<String, String>> {
 /// `rdb_verify_database()`, which only this path answers: a native
 /// connection runs them here (`NativeSession::needs_session_path`).
 pub(crate) fn names_admin_function(stmt: &str) -> bool {
-    parse_index_check(stmt).is_some() || parse_verify(stmt).is_some()
+    parse_index_check(stmt).is_some() || parse_verify(stmt).is_some() || parse_prepare_restart(stmt).is_some()
+}
+
+/// `SELECT rdb_prepare_restart()` (`Some(true)`) or `SELECT
+/// rdb_prepare_restart(false)`, which gives one up (`Some(false)`); `None`
+/// for anything else.
+fn parse_prepare_restart(stmt: &str) -> Option<bool> {
+    let s = stmt.trim();
+    if !matches!(s.as_bytes().first(), Some(b's' | b'S')) {
+        return None;
+    }
+    let s = s.trim_end_matches(';').trim_end();
+    // Looked for before anything is copied: no other statement is.
+    let call = s.get(6..).filter(|_| s.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("select")))?;
+    let name = "rdb_prepare_restart";
+    let call = call.strip_prefix(|c: char| c.is_whitespace())?.trim_start();
+    if !call.get(..name.len()).is_some_and(|w| w.eq_ignore_ascii_case(name)) {
+        return None;
+    }
+    let argument = call[name.len()..].trim_start().strip_prefix('(')?.strip_suffix(')')?.trim();
+    match argument.to_ascii_lowercase().as_str() {
+        "" | "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// `rdb_prepare_restart()` (`crate::prepare`): the snapshots and checkpoints
+/// of a stop written now, for every database of the server, so that the
+/// restart that follows takes a moment. The operator's: it works on every
+/// database and changes how updates are written until the restart, for 15
+/// minutes at most. One row, a summary.
+async fn run_prepare_restart<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    on: bool,
+    omit_description: bool,
+) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    if !state.principal.may_administer() {
+        return fail_statement(state, stream, "42501", "permission denied: rdb_prepare_restart requires superuser").await;
+    }
+    let refused = {
+        let ctx = crate::core::policy_hooks::SessionContext {
+            role: &state.principal.name,
+            database: &database.name,
+            protocol: "pgwire",
+            superuser: state.principal.superuser,
+        };
+        crate::core::policy_hooks::check_privileged(&ctx, "SET CONFIG").err()
+    };
+    if let Some(e) = refused {
+        return fail_statement(state, stream, "42501", e.trim_start_matches("42501: ")).await;
+    }
+    // The block's own writes would keep their tables from being ready.
+    if state.transaction.is_some() {
+        return fail_statement(state, stream, "25001", "rdb_prepare_restart() cannot run inside a transaction block").await;
+    }
+    let said = if on {
+        let within = match crate::prepare::handover_secs() {
+            0 => crate::prepare::DEFAULT_SECS,
+            secs => secs,
+        };
+        let catalog = state.catalog.clone();
+        match crate::prepare::run(&catalog, std::time::Duration::from_secs(within), crate::prepare::STANDS).await {
+            Ok(summary) => summary.to_string(),
+            Err(e) => return fail_statement(state, stream, "55006", &e).await,
+        }
+    } else {
+        crate::prepare::give_up();
+        "given up".to_string()
+    };
+    if !omit_description {
+        send_row_description(stream, &[("rdb_prepare_restart", DbType::STRING)], &[]).await?;
+    }
+    send_data_row(stream, &[Some(said.as_bytes())]).await?;
+    send_command_complete(stream, "SELECT 1").await
 }
 
 /// `SELECT rdb_verify_table('t')` (`Some(Ok(Some(t)))`) or `SELECT
@@ -25098,6 +25190,11 @@ mod sqlstate_tests {
             ),
             ("something nobody anticipated", "XX000"),
             (
+                "could not commit: the rows written could not be made durable (40001: the replication \
+                 group has no leader to order this commit (last known: None); nothing was committed; retry)",
+                "40001",
+            ),
+            (
                 "could not commit: the rows written could not be made durable (could not \
                  reserve transaction ids from 9 in /d/db_transactions.next (the disk is full): \
                  No space left on device (os error 28). Transaction 9 was rolled back: \
@@ -25881,6 +25978,27 @@ mod index_store_wire_tests {
         assert_eq!(parse_index_check("SELECT rdb_index_checkpoint('t')"), None);
         assert_eq!(parse_index_checkpoint("SELECT rdb_index_check('t')"), None);
         assert_eq!(parse_index_checkpoint("SELECT é"), None);
+    }
+
+    #[test]
+    fn rdb_prepare_restart_parses_with_and_without_its_argument() {
+        for on in ["SELECT rdb_prepare_restart()", "select  RDB_PREPARE_RESTART ( ) ;", "SELECT rdb_prepare_restart(true)"] {
+            assert_eq!(parse_prepare_restart(on), Some(true), "{on}");
+        }
+        assert_eq!(parse_prepare_restart("SELECT rdb_prepare_restart(FALSE);"), Some(false));
+        for other in [
+            "SELECT rdb_prepare_restart",
+            "SELECT rdb_prepare_restart('t')",
+            "SELECT rdb_prepare_restarts()",
+            "SELECTrdb_prepare_restart()",
+            "SELECT rdb_prepare_restart() FROM t",
+            "SELECT 1",
+            "s\u{e9}lect",
+            "",
+        ] {
+            assert_eq!(parse_prepare_restart(other), None, "{other}");
+        }
+        assert!(names_admin_function("SELECT rdb_prepare_restart()"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

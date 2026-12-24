@@ -911,3 +911,31 @@ fn raft_sim_a_witness_hands_over_to_the_data_node_that_was_behind() {
         assert!(sim.committed.len() > before, "seed {seed}: no progress under node 2");
     }
 }
+
+/// A proposal that reaches a node which has moved on to a later term is
+/// refused, not dropped: its proposer would call the outcome unknown. And
+/// what an earlier leader answered is still heard under the next one.
+#[test]
+fn raft_a_proposal_from_an_earlier_term_is_answered() {
+    let node = |id: u64, term: u64| {
+        let hard = HardState { term, ..Default::default() };
+        let log = RaftLog::restore(0, 0, Vec::new(), 0).unwrap();
+        RaftNode::new(id, hard, log, Config::new([1, 2, 3]), Timing::default(), id)
+    };
+    let mut two = node(2, 6);
+    two.step(Message::Propose { term: 5, from: 1, ctx: 77, data: b"x".to_vec() }).unwrap();
+    let answer = two.ready().messages.into_iter().find(|(to, _)| *to == 1).expect("an answer").1;
+    assert!(matches!(answer, Message::ProposeResp { term: 6, from: 2, ctx: 77, index: 0, .. }), "{answer:?}");
+
+    // The refusal is heard, by a node of the earlier term.
+    let mut one = node(1, 5);
+    one.step(answer).unwrap();
+    let ready = one.ready();
+    assert_eq!(ready.proposed.iter().map(|p| (p.ctx, p.index)).collect::<Vec<_>>(), vec![(77, 0)]);
+
+    // An earlier leader's placement, heard in a later term.
+    let mut one = node(1, 9);
+    one.step(Message::ProposeResp { term: 8, from: 3, ctx: 78, index: 4, entry_term: 8 }).unwrap();
+    let ready = one.ready();
+    assert_eq!(ready.proposed.iter().map(|p| (p.ctx, p.index, p.term)).collect::<Vec<_>>(), vec![(78, 4, 8)]);
+}

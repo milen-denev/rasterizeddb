@@ -68,7 +68,7 @@ pub const KEYS: &[Key] = &[
     },
     Key {
         name: "mode",
-        help: "async | sync | quorum:N | all",
+        help: "async | sync | majority | quorum:N | all",
     },
     Key {
         name: "conflict",

@@ -9,7 +9,7 @@ How to upgrade a deployment, change its configuration or restart part of it with
 | A gateway | **No connection refused.** The running gateway hands its listening sockets to the new binary; sessions inside a transaction finish on the old process. |
 | A shard behind a gateway | **A pause.** Statements for the shard wait while it restarts, then run. With a hold, no open transaction is broken either. Unannounced, a transaction open on the shard is lost, and a request can still cross the close of an idle connection (`08007`). |
 | A replicating or certified cluster | **No downtime for the cluster.** One node restarts at a time while the others serve; clients of that node reconnect. |
-| One server, clients connected to it directly | **No connection refused, on Unix, since 1.2.10.** The running server hands its listening sockets to the new binary, ends its sessions and closes the data directory; connections made meanwhile wait until the new one has opened it. |
+| One server, clients connected to it directly | **No connection refused, on Unix, since 1.2.10.** The running server serves on until its open transactions have ended, then hands its listening sockets to the new binary, ends its sessions and closes the data directory; connections made meanwhile wait until the new one has opened it. |
 
 ## Handing a gateway over to a new binary
 
@@ -73,10 +73,11 @@ Counters: `shard_down_waits`, `shard_down_waiting` and `shard_down_wait_ms`.
 
 ## A replicating or certified cluster
 
-Upgrade one node at a time. Before each restart, take the node out of the load balancer (or let its health check fail: `/readyz` answers not ready once the stop begins), wait for its sessions to end, stop it, start the new binary and wait until it has caught up (`SHOW REPLICATION STATUS`) before moving to the next.
+Upgrade one node at a time. Before each restart, take the node out of the load balancer (or let its health check fail: `/readyz` answers 503 `stopping: ...` once the stop begins), wait for its sessions to end, stop it, start the new binary and wait until it has caught up (`SHOW REPLICATION STATUS`) before moving to the next.
 
-- In a majority cluster, restart nodes one at a time so that a majority always stands.
-- In a certified cluster, restart the Raft leader last; the others elect a new leader when it stops.
+- In a majority cluster, restart nodes one at a time so that a majority always stands, and wait for `/readyz` on each before the next. With strict replication the other nodes take writes meanwhile, and the node that is back does once its links stand. (Before 1.2.10 such a round could end with every node refusing writes.)
+- In a certified cluster, restart the nodes in any order. A Raft leader that is stopped with `SIGTERM` hands leadership to the member furthest along before it goes, and a commit that finds no leader waits up to `--raft-leader-wait-ms` (5000) for one, so clients of the other nodes see a pause and no error. See [certified replication](certified-replication.md).
+- `--stop-delay-secs N` (default 0) keeps a node serving for N seconds after `SIGTERM` while `/readyz` already answers 503, so that a load balancer sends its clients elsewhere before anything closes. Set it to a little more than the balancer's interval times its failure count, and the unit's `TimeoutStopSec` to more than that plus the stop itself. A second `SIGTERM` ends the delay.
 - Nodes of two adjacent releases replicate with each other for the length of an upgrade. Read the release's [upgrade notes](../RELEASES.md) first.
 
 ## One server
@@ -87,38 +88,85 @@ New in 1.2.10, on Unix. A running server given `SIGUSR2` starts the program it w
 
 ```
 install -m 0755 rasterizeddb.new /usr/bin/rasterizeddb     # replace the file (a rename, not a write in place)
-kill -USR2 <server pid>
-# under systemd:
-systemctl kill -s SIGUSR2 --kill-whom=main rasterizeddb.service
+rasterizeddb --update-running rasterizeddb.service          # or its process id
 ```
+
+`--update-running` (Linux) checks that the running server and the new program can do this, sends the signal, waits, prints each step and ends with an exit code. Run it as root or as the server's user, in the same container.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | The new process serves. |
+| 1 | The update was called off. The server serves on; try again. |
+| 2 | The outcome is not known, or nothing serves: look at the server and its log. |
+| 3 | Only a restart can update this server (it is older than 1.2.10, the new program is, or the setup is one of those below). It serves on. |
+
+Without it, `kill -USR2 <server pid>` (`systemctl kill -s SIGUSR2 --kill-whom=main rasterizeddb.service`) does the same, and the server's log says what happened.
 
 A data directory never has two engines, so unlike two gateways the two servers do not serve side by side:
 
 1. The new process starts, reads its configuration and waits. Nothing has changed yet: if the program cannot do this, or rejects its flags, the old server logs why and serves on.
-2. The old server accepts nothing more. Idle sessions end (`57P01`), a session in a transaction ends when its transaction does, and what is still open after `--handover-drain-secs` (30) is closed. It then closes its databases as on `SIGTERM`: index snapshots, a checkpoint.
-3. The new process opens the data directory and serves.
+2. The old server serves on as before, new connections and new transactions included, and prepares its stop meanwhile, for `--handover-prepare-secs` (60) at most; see [Preparing a restart](#preparing-a-restart). 0 leaves this step out.
+3. It serves on until the transactions and statements that are open at the end of step 2 have ended, for at most `--handover-wait-secs` (30). This holds for every SQL protocol. One that does not end in time calls the update off: the new process is ended, nothing was closed, and the log names the sessions (`pg_stat_activity`). With `--handover-overrun end` the update goes on instead. `--handover-wait-secs 0` leaves this step out: open transactions then have `--handover-drain-secs`.
+4. The old server accepts nothing more. Idle sessions end (`57P01`), a session that has begun a transaction since ends when that does, and what is still open after `--handover-drain-secs` (10) is closed. It then closes its databases as on `SIGTERM`: the index snapshots that are still due, a checkpoint.
+5. The new process opens the data directory and serves.
 
-From step 2 to the end of step 3 a new connection is accepted by the system and waits in the socket's queue. It is not refused; it is answered late, by the time the old sessions took to end plus the time the directory takes to close and open. **A client's connect timeout must be longer than that.** The queue holds `net.core.somaxconn` connections (4096 on most systems) for each address.
+Steps 1 to 3 take up to a minute and a half with the defaults, longer when the new program starts slowly, and clients notice nothing of them. Whatever limits the time from the signal to the new server must allow for that.
+
+From step 4 to the end of step 5 a new connection is accepted by the system and waits in the socket's queue. It is not refused; it is answered late, by the time the old sessions took to end plus the time the directory takes to close and open. **A client's connect timeout must be longer than that.** The queue holds `net.core.somaxconn` connections (4096 on most systems) for each address.
 
 **When the new process fails after the old server has closed**, by ending or by not serving within `--handover-open-secs` (600), it is killed and the old server's binary, which is kept open whatever is at its path by now, starts again on the same sockets. The connections that were waiting are served by it. It says so on standard error: `handover: FAILED, the server before it is starting again`. A new version that has already changed the data directory's format may leave it unreadable to the old one, as after any upgrade; the release's upgrade notes say when that is so.
 
 - **Ask the new binary first.** `rasterizeddb --supports handover` exits 0 on a build that has it. **The running server must be 1.2.10 or later**: `SIGUSR2` ends an older one.
 - **Under systemd** the unit needs `NotifyAccess=main` (the packaged ones have it); without it the handover is refused. The main process id changes. Under another supervisor that watches the process it started, use a restart: it would take the old process's end for the service's. As the first process of a container, the old process stays to pass on signals until the server ends.
-- **`SIGTERM` during a handover** stops both processes.
+- **`SIGTERM` during a handover** stops both processes, at any step.
+- **What the clients of other protocols see.** A MySQL connection is closed with error 1053 (`Server shutdown in progress`). A SQL Server connection cut in its transaction gets error 6005 (`SHUTDOWN is in progress.`); an idle one is closed without a message, which `SqlClient` and the JDBC driver take as a reason to reconnect and not as an error. Both hold for every stop, not only for a handover.
+- **Customer-held keys.** The new process asks for the key of every customer-controlled database in step 1, for 20 s at most. If one that is open now could not be opened by it (a key service down, a key revoked), the update is called off and the log names the database. So is one before whose close another customer-controlled database was created or opened, since its key was not tried; ask for the update again. The keys are asked for again when the databases open.
+- **Will the update rebuild indexes?** `rasterizeddb --supports snapshots` prints the versions of the index files a program writes. `NEW --supports snapshots="$(OLD --supports snapshots)"` exits 0 when the new program loads what the old one wrote, and otherwise 1 with the reason: every index of every table would then be built again after the update. 1.2.9 does not answer the first of the two; 1.2.10 loads its snapshots.
 - **Refused for** an in-memory server, one started with a restore, and a Raft member (update those one at a time).
 - **Redis and broker connections** finish the commands they had sent and are closed; clients reconnect.
 - **The configuration is read twice**: once to check it before anything is closed, and again once the data directory is free, so a setting saved while the old server closed counts.
 
 The test in the tree (`rasterizeddb_core/tests/handover.rs`) hands a server under load over to a new process and counts refused connections and lost or repeated writes.
 
+### Preparing a restart
+
+New in 1.2.10. Most of the time a stop takes goes into the index snapshots of the tables written since the last one. A preparation writes them ahead of the stop, while the server serves:
+
+- It waits for index builds under way, for half its time at most.
+- It writes the snapshot of every changed table, several at once within a quarter of the free memory. A snapshot steps aside for a writer up to three times; only for one of at most 64 MB are writers then held up, for the time it takes to write. Tables whose snapshot would not leave the disk enough room are left out.
+- From then on updates write a new row version instead of overwriting numbers in place, since one overwrite would invalidate its table's snapshot. Updates cost a little more meanwhile, and leave versions for the vacuum.
+- It checkpoints the logs and archives them.
+
+The stop that follows writes only what changed too much since: a table keeps its snapshot when at most 10,000 row versions, and at most 1% of the table, came after it (`SET CONFIG index_snapshot.delta_stop = off` turns that off). The next start indexes those.
+
+A handover does this by itself. Before any other restart, a superuser asks for it:
+
+```sql
+SELECT rdb_prepare_restart();        -- answers when done: "41 of 42 tables ready, 17 snapshots written in 3.2 s; left to the stop: ..."
+SELECT rdb_prepare_restart(false);   -- no restart after all: rows are overwritten in place again
+```
+
+It works on every database of the server, within `--handover-prepare-secs` (60 when that is 0). It stands for 15 minutes and then ends by itself; calling it again renews it. A second call while one runs is refused (`55006`), and so is a call in a transaction block (`25001`). A preparation that does not finish changes nothing but the length of the stop: what is left over is written then.
+
 ### Restarting
 
-A plain restart takes a few seconds offline. `SIGTERM` lets statements finish, writes the index snapshots and checkpoints the log, so the new process starts without a replay or an index rebuild. To make that invisible to an application, put a gateway in front of the server (a one-shard cluster) and use `shard_down_wait_secs`, or let the application's pool reconnect and retry.
+A plain restart takes a few seconds offline. `SIGTERM` lets statements finish, writes the index snapshots and checkpoints the log, so the new process starts without a replay or an index rebuild. `SELECT rdb_prepare_restart()` just before it makes the stop short. To make that invisible to an application, put a gateway in front of the server (a one-shard cluster) and use `shard_down_wait_secs`, or let the application's pool reconnect and retry.
+
+**One deadline for the whole stop** (1.2.10): `--stop-deadline-secs` (50) covers ending the sessions, the index snapshots, the last upload to S3 and the checkpoint, so that a service manager's stop timeout does not cut one of them. Keep it below that timeout (`TimeoutStopSec`, `docker stop -t`). What does not fit is left out and logged as a warning, and nothing is lost by it: an index without a snapshot is built again at the next start, a log not checkpointed is replayed, a log not uploaded is uploaded then. `0` leaves each part only its own limit (10 s for sessions, `index_snapshot.shutdown_deadline_secs`, 30 s for the upload). The sessions of all protocols are ended at the same time. With `--stop-delay-secs` the deadline counts from the end of the delay. In a handover it counts from the end of `--handover-drain-secs`, or from a `SIGTERM` that comes meanwhile, and the upload is not waited for: the new process makes it.
+
+### Opening faster
+
+New in 1.2.10. How long the new process, or a restarted server, takes until it serves:
+
+- `--open-parallel N`: how many databases open at once. 0 (the default) decides from the cores and the memory, 8 at most; 1 opens one after the other, as before. The default database opens first and alone. Databases that share a storage location, and those with key/value stores, open in turn.
+- `--warm-ready-wait-ms N` (default 1000): the server reads the types, domains, views, functions, triggers and grants of every database before it serves, for at most this long, so that the first statement of each does not wait for them. What is not read by then is read while it serves. 0 serves at once. It does not wait for indexes that are still loading.
+- `/readyz` answers 503 `starting: ...` until every SQL listener accepts connections.
 
 ## Limits
 
 - The handover is for Unix. On Windows a gateway or a server is upgraded by a restart: there is no `SIGUSR2`, and `--supports handover` exits 1.
-- A single server's handover is a pause for new connections, not two servers at once: it lasts as long as the old sessions take to end and the data directory to close and open.
+- A single server's handover is a pause for new connections, not two servers at once: it lasts as long as the data directory takes to close and open, plus the time transactions begun during the wait (step 3) take to end.
+- A session that begins its next transaction in the same message that ends the last (`COMMIT; BEGIN`) counts as one transaction, and holds an update until the wait is over.
 - The gateway's handover passes its SQL listeners only; its other listeners refuse connections for a moment.
 - A connection open on a forwarded port ends when its shard stops; only new connections wait.
 - Sessions open on the old gateway process still close at their next idle point, and their clients reconnect to the new one.

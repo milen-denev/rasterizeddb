@@ -1501,6 +1501,8 @@ impl SessionCancel {
         let mut a = self.activity.lock().unwrap_or_else(|e| e.into_inner());
         if status == b'I' {
             a.xact_start = None;
+        } else if a.xact_start.is_none() {
+            a.xact_start = Some(now);
         }
         if goes_on {
             return;
@@ -1607,6 +1609,19 @@ pub fn start_overrun_watch() {
             }
         });
     });
+}
+
+/// The transactions open now, blocks and single statements alike, by session
+/// and start: what a handover waits for ([`crate::handover`]). A session's
+/// next transaction has another start.
+pub fn open_transactions() -> Vec<(i32, std::time::SystemTime)> {
+    let sessions: Vec<(i32, Arc<SessionCancel>)> =
+        registry().lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(pid, s)| (*pid, s.clone())).collect();
+    sessions
+        .into_iter()
+        .filter(|(_, s)| !s.is_terminated())
+        .filter_map(|(pid, s)| s.activity.lock().unwrap_or_else(|e| e.into_inner()).xact_start.map(|at| (pid, at)))
+        .collect()
 }
 
 pub fn activities() -> Vec<(i32, Activity)> {
@@ -2679,5 +2694,31 @@ mod overrun_tests {
         fresh.session.activity.lock().unwrap().user = "bob".into();
         let _p = fresh.session.publish(Arc::new(StatementCancel::new(Some(Instant::now() + std::time::Duration::from_secs(60)))));
         assert!(overrun_lines().iter().all(|l| !l.contains("bob@")));
+    }
+}
+
+#[cfg(test)]
+mod open_transaction_tests {
+    use super::{open_transactions, register_session};
+
+    #[test]
+    fn a_transaction_is_open_from_its_first_statement_to_its_end() {
+        let r = register_session([1, 2, 3, 4]);
+        let mine = || open_transactions().into_iter().find(|(pid, _)| *pid == r.pid).map(|(_, at)| at);
+        assert_eq!(mine(), None);
+        r.session.statement_started("BEGIN");
+        r.session.became_idle(b'T');
+        let first = mine().expect("a block is open");
+        r.session.statement_started("SELECT 1");
+        r.session.became_idle(b'E');
+        assert_eq!(mine(), Some(first), "one transaction, failed or not");
+        r.session.became_idle(b'I');
+        assert_eq!(mine(), None);
+
+        // One whose start only its status tells: a gateway's session.
+        r.session.became_idle(b'T');
+        assert!(mine().is_some());
+        r.session.terminate();
+        assert_eq!(mine(), None, "an ended session holds nothing up");
     }
 }

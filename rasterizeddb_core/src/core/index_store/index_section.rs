@@ -80,7 +80,7 @@ pub const RESTART_EVERY: u64 = 16;
 /// starts the next. 1.5M entries make about 23 chunks.
 pub const CHUNK_ENTRIES: u64 = 1 << 16;
 /// The fixed head: version, flags, entry count.
-const HEAD_LEN: usize = 2 + 2 + 8;
+pub const HEAD_LEN: usize = 2 + 2 + 8;
 const WHAT: &str = "index section";
 
 /// Why a section was not loaded.
@@ -150,7 +150,10 @@ enum Stage {
 
 /// Builds a section from a C3 stream, part by part.
 pub struct SectionWriter {
+    /// The bytes not yet taken by [`SectionWriter::spill`].
     out: Vec<u8>,
+    /// Where `out` starts in the section: 0 until something was taken.
+    base: u64,
     prev_key: Vec<u8>,
     prev_slot: u64,
     n: u64,
@@ -175,6 +178,7 @@ impl SectionWriter {
         out.extend_from_slice(&0u64.to_le_bytes());
         SectionWriter {
             out,
+            base: 0,
             prev_key: Vec::new(),
             prev_slot: 0,
             n: 0,
@@ -183,6 +187,31 @@ impl SectionWriter {
             tail: 0,
             stage: Stage::Entries,
         }
+    }
+
+    /// Where the next byte goes in the section.
+    fn pos(&self) -> u64 {
+        self.base + self.out.len() as u64
+    }
+
+    /// How many bytes the writer holds.
+    pub fn held(&self) -> usize {
+        self.out.len()
+    }
+
+    /// Gives the bytes held to `to` and forgets them, so a section never has
+    /// to be in memory whole. The head is not among them: it is known at the
+    /// end ([`SectionWriter::finish_spilled`]).
+    pub fn spill(&mut self, to: &mut impl FnMut(&[u8]) -> std::io::Result<()>) -> std::io::Result<()> {
+        let from = if self.base == 0 { HEAD_LEN } else { 0 };
+        if self.out.len() > from {
+            to(&self.out[from..])?;
+        }
+        if self.out.len() >= from {
+            self.base = self.pos();
+            self.out.clear();
+        }
+        Ok(())
     }
 
     fn entry(&mut self, key: &[u8], slot: u64) {
@@ -226,7 +255,7 @@ impl SectionWriter {
                 if self.n == 0 || key != self.prev_key.as_slice() {
                     let due = self.chunks.last().is_none_or(|&(first, ..)| self.n - first >= CHUNK_ENTRIES);
                     if self.n % RESTART_EVERY == 0 && due {
-                        self.chunks.push((self.n, self.out.len() as u64, self.n_keys));
+                        self.chunks.push((self.n, self.pos(), self.n_keys));
                     }
                     self.n_keys += 1;
                 }
@@ -239,7 +268,7 @@ impl SectionWriter {
                 if slots.windows(2).any(|w| w[0] >= w[1]) {
                     return Err(SortedReject::SlotOrder { at: None });
                 }
-                self.tail = self.out.len() as u64;
+                self.tail = self.pos();
                 put_varint(&mut self.out, slots.len() as u64);
                 let mut prev = None;
                 for &s in slots {
@@ -258,12 +287,35 @@ impl SectionWriter {
         }
     }
 
-    /// The section's bytes, once the stream has ended.
+    /// The section's bytes, once the stream has ended, of a writer nothing
+    /// was spilled from.
     pub fn finish(mut self) -> Result<Vec<u8>, SortedReject> {
+        debug_assert_eq!(self.base, 0, "a spilled section has no bytes to give whole");
+        let head = self.close()?;
+        self.out[..HEAD_LEN].copy_from_slice(&head);
+        Ok(self.out)
+    }
+
+    /// The end of a section given away in pieces: its last bytes go to `to`,
+    /// and its head, the first [`HEAD_LEN`] bytes, is returned. The outer error
+    /// is `to`'s own.
+    pub fn finish_spilled(
+        mut self,
+        to: &mut impl FnMut(&[u8]) -> std::io::Result<()>,
+    ) -> std::io::Result<Result<[u8; HEAD_LEN], SortedReject>> {
+        let head = match self.close() {
+            Ok(head) => head,
+            Err(r) => return Ok(Err(r)),
+        };
+        self.spill(to)?;
+        Ok(Ok(head))
+    }
+
+    /// Ends the section with its chunk table, and gives its head.
+    fn close(&mut self) -> Result<[u8; HEAD_LEN], SortedReject> {
         if self.stage != Stage::Done {
             return Err(SortedReject::Truncated);
         }
-        self.out[4..12].copy_from_slice(&self.n.to_le_bytes());
         let table = self.out.len();
         put_varint(&mut self.out, self.chunks.len() as u64);
         let mut prev = (0, 0, 0);
@@ -277,7 +329,10 @@ impl SectionWriter {
         put_varint(&mut self.out, self.tail);
         let len = (self.out.len() - table) as u32;
         self.out.extend_from_slice(&len.to_le_bytes());
-        Ok(self.out)
+        let mut head = [0u8; HEAD_LEN];
+        head[..2].copy_from_slice(&INDEX_SECTION_VER.to_le_bytes());
+        head[4..].copy_from_slice(&self.n.to_le_bytes());
+        Ok(head)
     }
 }
 

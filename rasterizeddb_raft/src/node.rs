@@ -717,6 +717,18 @@ impl RaftNode {
                         let t = self.hard.term;
                         self.send(from, Message::VoteResponse { term: t, from: self.id, granted: false, pre: false });
                     }
+                    // Leadership moved while it was on its way: refused, not
+                    // dropped, or its proposer waits for an answer that never
+                    // comes and must call the outcome unknown.
+                    Message::Propose { ctx, .. } => {
+                        let t = self.hard.term;
+                        self.send(from, Message::ProposeResp { term: t, from: self.id, ctx, index: 0, entry_term: t });
+                    }
+                    // Where an earlier leader appended the proposal (or that
+                    // it did not) stays true under the next one.
+                    Message::ProposeResp { ctx, index, entry_term, .. } => {
+                        self.proposed_ready.push(ProposedState { ctx, index, term: entry_term });
+                    }
                     _ => {}
                 }
                 return Ok(());
@@ -765,7 +777,8 @@ impl RaftNode {
                 self.send(from, Message::ProposeResp { term: t, from: self.id, ctx, index, entry_term: t });
             }
             Message::ProposeResp { ctx, index, entry_term, .. } => {
-                if self.role != Role::Leader {
+                // A refusal counts for a node that leads by now, too.
+                if self.role != Role::Leader || index == 0 {
                     self.proposed_ready.push(ProposedState { ctx, index, term: entry_term });
                 }
             }
