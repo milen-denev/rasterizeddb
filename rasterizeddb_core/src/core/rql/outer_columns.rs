@@ -641,6 +641,14 @@ impl Ctx<'_, '_> {
         let (columns, after) = if text.starts_with('(') {
             let close = matching_close(text, 0)?;
             let inner = text[1..close].trim();
+            // A `VALUES` list's `column1`, …; one with queries in it is left.
+            if starts_word(inner, "VALUES") && !crate::core::sql_scan::contains_ignore_ascii_case(inner, b"select") {
+                let row = inner["VALUES".len()..].trim_start();
+                let end = if row.starts_with('(') { matching_close(row, 0)? } else { return None };
+                let names = (1..=split_top_level(&row[1..end], b',').len()).map(|n| format!("column{n}")).collect();
+                let after = &text[close + 1..];
+                return self.aliased(Some(names), after, &alias_of(after)?);
+            }
             if !starts_word(inner, "SELECT") {
                 return None;
             }

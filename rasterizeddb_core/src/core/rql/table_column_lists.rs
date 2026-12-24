@@ -253,6 +253,10 @@ mod tests {
                 "SELECT x.a FROM ga JOIN (SELECT g.*, 1 AS o FROM ga g) x(a, b, c, d) ON true",
                 r#"SELECT x.a FROM ga JOIN (SELECT "id" AS a, "name" AS b, "v" AS c, "o" AS d FROM (SELECT g.*, 1 AS o FROM ga g) AS __listed) AS x ON true"#,
             ),
+            (
+                "SELECT x.a FROM (SELECT * FROM (VALUES (1, 2), (3, 4)) v) AS x(a)",
+                r#"SELECT x.a FROM (SELECT "column1" AS a, "column2" FROM (SELECT * FROM (VALUES (1, 2), (3, 4)) v) AS __listed) AS x"#,
+            ),
         ] {
             assert_eq!(rewrite(sql, &columns).as_deref(), Some(there), "{sql}");
         }
