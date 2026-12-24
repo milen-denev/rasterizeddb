@@ -574,3 +574,36 @@ async fn a_running_portal_is_a_cursor() {
     ok(&db, &mut s, "COMMIT").await;
     assert_eq!(said(bound(&db, &mut s, "SELECT count(*) FROM pg_cursors", &[]).await), "1");
 }
+
+/// A key of a text that ignores case is listed as the client declared it: on
+/// its column, once, a constraint where it is one. A `LIKE` copies it with the
+/// way the column compares.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keys_of_a_case_insensitive_text_are_listed_as_declared() {
+    let of = "('ca'::regclass, 'cp'::regclass, 'cq'::regclass)";
+    let constraints = format!("SELECT conname, contype, conkey, confkey, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid IN {of} AND contype <> 'n' ORDER BY 1");
+    let indexes = format!("SELECT indexrelid::regclass::text, indkey::text, indisunique, indisprimary, pg_get_indexdef(indexrelid) FROM pg_index WHERE indrelid IN {of} ORDER BY 1");
+    answers_in(&[""], &[
+        "CREATE TABLE ca (id int PRIMARY KEY, a text COLLATE case_insensitive UNIQUE, b text COLLATE case_insensitive, c int, UNIQUE (b, c))",
+        "CREATE INDEX ca_b ON ca (b)",
+        "CREATE UNIQUE INDEX ca_u ON ca (c, b)",
+        "CREATE TABLE cp (a text COLLATE case_insensitive PRIMARY KEY, r text COLLATE case_insensitive REFERENCES ca (a) ON DELETE CASCADE)",
+        "CREATE TABLE cq (a text COLLATE case_insensitive, k int, PRIMARY KEY (k, a))",
+        "CREATE TABLE cl (LIKE ca INCLUDING ALL)",
+        "INSERT INTO cl VALUES (1, 'a', 'k', 1)",
+    ], &[
+        (&constraints, "ca_a_key|u|{2}|NULL|UNIQUE (a) / ca_b_c_key|u|{3,4}|NULL|UNIQUE (b, c) / ca_pkey|p|{1}|NULL|PRIMARY KEY (id) / \
+            cp_pkey|p|{1}|NULL|PRIMARY KEY (a) / cp_r_fkey|f|{2}|{2}|FOREIGN KEY (r) REFERENCES ca(a) ON DELETE CASCADE / cq_pkey|p|{2,1}|NULL|PRIMARY KEY (k, a)"),
+        (&indexes, "ca_a_key|2|t|f|CREATE UNIQUE INDEX ca_a_key ON public.ca USING btree (a) / ca_b|3|f|f|CREATE INDEX ca_b ON public.ca USING btree (b) / \
+            ca_b_c_key|3 4|t|f|CREATE UNIQUE INDEX ca_b_c_key ON public.ca USING btree (b, c) / ca_pkey|1|t|t|CREATE UNIQUE INDEX ca_pkey ON public.ca USING btree (id) / \
+            ca_u|4 3|t|f|CREATE UNIQUE INDEX ca_u ON public.ca USING btree (c, b) / cp_pkey|1|t|t|CREATE UNIQUE INDEX cp_pkey ON public.cp USING btree (a) / \
+            cq_pkey|2 1|t|t|CREATE UNIQUE INDEX cq_pkey ON public.cq USING btree (k, a)"),
+        ("SELECT indexname FROM pg_indexes WHERE tablename IN ('ca', 'cp', 'cq') ORDER BY 1", "ca_a_key / ca_b / ca_b_c_key / ca_pkey / ca_u / cp_pkey / cq_pkey"),
+        ("SELECT constraint_name, column_name FROM information_schema.key_column_usage WHERE table_name IN ('cp', 'cq') ORDER BY 1, 2", "cp_pkey|a / cp_r_fkey|r / cq_pkey|a / cq_pkey|k"),
+        ("INSERT INTO cl VALUES (2, 'A', 'j', 1)", "!23505 duplicate key value violates unique constraint \"cl_a_key\""),
+        ("INSERT INTO cl VALUES (2, 'b', 'K', 1)", "!23505 duplicate key value violates unique constraint \"cl_b_c_key\""),
+        ("SELECT id FROM cl WHERE a = 'A' AND b = 'K'", "1"),
+        ("SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'cl'::regclass AND contype <> 'n' ORDER BY 1", "cl_a_key|UNIQUE (a) / cl_b_c_key|UNIQUE (b, c) / cl_pkey|PRIMARY KEY (id)"),
+    ])
+    .await;
+}

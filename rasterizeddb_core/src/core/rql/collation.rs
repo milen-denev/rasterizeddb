@@ -321,6 +321,36 @@ pub fn companion_of(name: &str) -> Option<(&str, Strength)> {
     }
 }
 
+/// Whether the unique key `name` is the engine's own, kept on the companions
+/// of a primary key's columns ([`primary_key_companion_unique`], [`declared`]):
+/// a client declared the primary key alone, and that is what the catalogues
+/// list.
+pub(crate) fn kept_for_primary_key(schema: &crate::core::row::schema::TableSchema, name: &str) -> bool {
+    let Some(key) = schema.unique_keys.iter().find(|k| {
+        !k.is_deleted && !k.primary && !k.from_index && k.predicate.is_none() && k.name.eq_ignore_ascii_case(name)
+    }) else {
+        return false;
+    };
+    if !key.columns.iter().any(|c| companion_of(c).is_some()) {
+        return false;
+    }
+    let Some(primary) = crate::core::rql::unique_key::primary_key_of(schema) else { return false };
+    let base = |c: &str| companion_of(c).map_or(c, |(base, _)| base).to_string();
+    let same = primary.columns.len() == key.columns.len()
+        && primary.columns.iter().zip(&key.columns).all(|(a, b)| base(a).eq_ignore_ascii_case(&base(b)));
+    if !same || primary.name.eq_ignore_ascii_case(name) {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    // `a text COLLATE … PRIMARY KEY` flags its column unique too, and that key
+    // went to the companion under the name of a `UNIQUE`.
+    let inline = || {
+        let declared = schema.unique_keys.iter().any(|k| !k.is_deleted && k.name.eq_ignore_ascii_case(&primary.name));
+        primary.columns.len() == 1 && !declared && lower.ends_with(&format!("_{}_key", base(&primary.columns[0]).to_ascii_lowercase()))
+    };
+    lower.ends_with("_ci_key") || inline()
+}
+
 /// The live companion of `column` in `fields`, if it has one.
 pub fn companion<'a>(column: &str, fields: &'a [SchemaField]) -> Option<(&'a SchemaField, Strength)> {
     fields.iter().filter(|f| !f.is_deleted).find_map(|f| match companion_of(&f.name) {

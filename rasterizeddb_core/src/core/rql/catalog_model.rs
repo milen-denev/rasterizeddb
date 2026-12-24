@@ -1619,8 +1619,16 @@ fn table_indexes(
                 None if crate::core::rql::expression_key::is_column(&f.name) => {
                     Some((0, crate::core::rql::expression_key::shown(&f.name, &schema.generated)))
                 }
-                None => None,
+                // A key of a text that ignores case is kept on its companion:
+                // it is a key of the column.
+                None => {
+                    let (base, _) = crate::core::rql::collation::companion_of(&f.name)?;
+                    columns.iter().find(|c| c.name.eq_ignore_ascii_case(base)).map(|c| (c.attnum, c.name.clone()))
+                }
             })
+    };
+    let shown = |column: &String| {
+        crate::core::rql::collation::companion_of(column).map_or_else(|| column.clone(), |(base, _)| base.to_string())
     };
     let attnum_of = |column: &str| {
         columns
@@ -1632,6 +1640,9 @@ fn table_indexes(
     let mut indexes = Vec::new();
     let mut constraints = Vec::new();
     for (index_name, unique, keys, predicate) in shared {
+        if unique && crate::core::rql::collation::kept_for_primary_key(schema, &index_name) {
+            continue;
+        }
         let Some(resolved) = keys
             .iter()
             .map(|k| attnum_of_order(*k))
@@ -1757,7 +1768,7 @@ fn table_indexes(
     for fk in schema.foreign_keys.iter().filter(|f| !f.is_deleted) {
         let (on_update, update_text) = action_code(&fk.on_update);
         let (on_delete, delete_text) = action_code(&fk.on_delete);
-        let list = |columns: &[String]| columns.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ");
+        let list = |columns: &[String]| columns.iter().map(|c| quote_ident(&shown(c))).collect::<Vec<_>>().join(", ");
         // PostgreSQL's `pg_get_constraintdef`: `FOREIGN KEY (a, b)
         // REFERENCES p(x, y) [MATCH FULL] [ON UPDATE …] [ON DELETE … [(cols)]]`.
         let mut definition = format!(
@@ -1789,17 +1800,17 @@ fn table_indexes(
             index: 0,
             // In key order, as `conkey` lists them; a column that is not
             // there leaves the whole list out rather than a part of it.
-            keys: fk.columns.iter().map(|c| attnum_of(c)).collect::<Option<Vec<i64>>>().unwrap_or_default(),
+            keys: fk.columns.iter().map(|c| attnum_of(&shown(c))).collect::<Option<Vec<i64>>>().unwrap_or_default(),
             foreign_table: oid_of(&fk.parent_table),
             // The parent's attnums are resolved when the model is complete.
             foreign_keys: Vec::new(),
             on_update,
             on_delete,
             match_type: if fk.match_full { "f" } else { "s" },
-            foreign_columns: fk.parent_columns.clone(),
+            foreign_columns: fk.parent_columns.iter().map(shown).collect(),
             definition,
             expression: None,
-            delete_columns: fk.on_delete_columns.iter().filter_map(|c| attnum_of(c)).collect(),
+            delete_columns: fk.on_delete_columns.iter().filter_map(|c| attnum_of(&shown(c))).collect(),
             deferral: fk.deferral,
         });
     }
