@@ -435,6 +435,9 @@ connection's session, so `SELECT current_database()` answers there too.
 `search_path`, a custom `myapp.x`) is kept per session, so `SHOW`,
 `current_setting` and `set_config(name, value, is_local)` read back what was
 set; `SET LOCAL` lasts its block, and `RESET` and `DISCARD ALL` clear it.
+The settings PostgreSQL has for its planner, logging and the like (`work_mem`,
+`enable_seqscan`, `jit`) read as they start there until they are set, and change
+nothing here; `jit` reads `off`.
 `search_path` is reported, not followed: an unqualified name still resolves
 as it always does. A parameter whose value decides how values are read and
 written (`TimeZone`, `DateStyle`, `IntervalStyle`, `client_encoding`,
