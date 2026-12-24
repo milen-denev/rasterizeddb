@@ -135,6 +135,18 @@ fn prune(database: &Database, state: &mut SessionState) {
     state.temp_tables.retain(|t| database.has_table(&t.real));
 }
 
+/// The session's temporary tables, for the catalogues `stmt` may read
+/// (`rql::own_temporaries`); `None` where it can ask for none of them. One
+/// that casts to `regclass` is told there are none, so another session's is
+/// not taken for a table of its own.
+pub(super) fn listed_to(state: &SessionState, stmt: &str) -> Option<crate::core::rql::own_temporaries::Own> {
+    if state.temp_tables.is_empty() && !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"regclass") {
+        return None;
+    }
+    let own = state.temp_tables.iter().filter(|t| t.on_commit != OnCommit::Transition);
+    Some(own.map(|t| (t.name.clone(), t.real.clone())).collect())
+}
+
 /// Handles `CREATE TEMP TABLE`; `Ok(false)` for any other statement.
 pub(super) async fn handle_create<S>(
     database: &Arc<Database>,

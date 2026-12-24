@@ -1,0 +1,46 @@
+//! The session's temporary tables, for what lists relations by name: the
+//! catalogues and `'t'::regclass`.
+//!
+//! The engine keeps one under a name of its own (`pgwire::temp_tables`),
+//! which no catalogue lists. The session's own are listed to it as PostgreSQL
+//! lists them, in a schema `pg_temp_…`; another session's are listed to
+//! nobody, where PostgreSQL shows their names.
+
+use std::sync::Arc;
+
+/// The schema they are listed in, and its oid.
+pub(crate) const SCHEMA: &str = "pg_temp_3";
+pub(crate) const SCHEMA_OID: i64 = 16_383;
+
+/// Each table as (the name the session writes, the real one).
+pub(crate) type Own = Arc<[(String, String)]>;
+
+tokio::task_local! {
+    static OWN: Own;
+}
+
+/// Runs `run` with `own` for [`all`]; `None` leaves what there is.
+pub(crate) async fn listing<F: std::future::Future>(own: Option<Own>, run: F) -> F::Output {
+    match own {
+        Some(own) => OWN.scope(own, run).await,
+        None => run.await,
+    }
+}
+
+/// The running statement's session's temporary tables; `None` outside one,
+/// where nothing says whose the statement is.
+pub(crate) fn all() -> Option<Own> {
+    OWN.try_with(Clone::clone).ok()
+}
+
+/// Whether `name` is one of them.
+pub(crate) fn holds(name: &str) -> bool {
+    OWN.try_with(|own| own.iter().any(|(n, _)| n == name)).unwrap_or(false)
+}
+
+/// `text` with the real name `real` as the session wrote it: the names the
+/// table's indexes and constraints were given after it, and what they say.
+pub(crate) fn as_written(text: &str, name: &str, real: &str) -> String {
+    use crate::core::rql::catalog_views::pg_ident;
+    text.replace(&format!("public.{}", pg_ident(real)), &format!("{SCHEMA}.{}", pg_ident(name))).replace(real, name)
+}

@@ -156,6 +156,7 @@ pub(crate) mod row_pieces;
 mod rewritten_rows;
 pub mod subquery;
 pub(crate) mod output_types;
+pub(crate) mod own_temporaries;
 pub(crate) mod type_changes;
 pub(crate) mod wire_types;
 pub(crate) mod subquery_rows;

@@ -302,3 +302,36 @@ async fn arrays_of_two_kinds_are_no_one_type() {
     ])
     .await;
 }
+
+/// A session's temporary tables are in the catalogues, under the names it wrote,
+/// in a schema of their own; one hides a permanent table of its name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_temporary_table_is_in_the_catalogues() {
+    in_order(&[""], &[
+        ("create table tpp(a int)", ""),
+        ("create temp table tp1(a int primary key, b text not null default 'x', c numeric(6,2))", ""),
+        ("select relname, relkind, relpersistence from pg_class where relname = 'tp1'", "tp1|r|t"),
+        ("select relname, relkind from pg_class where oid = 'tp1'::regclass", "tp1|r"),
+        ("select attname from pg_attribute where attrelid = 'tp1'::regclass and attnum > 0 order by attnum", "a / b / c"),
+        ("select attname from pg_attribute where attrelid = 'pg_temp.tp1'::regclass and attnum > 0 order by attnum", "a / b / c"),
+        ("select a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull from pg_attribute a join pg_class c on c.oid = a.attrelid where c.relname = 'tp1' and a.attnum > 0 order by a.attnum", "a|integer|t / b|text|t / c|numeric(6,2)|f"),
+        ("select 'tp1'::regclass", "tp1"),
+        ("select 'pg_temp.tp1'::regclass", "tp1"),
+        ("select to_regclass('pg_temp.tp1') is null, to_regclass('pg_temp.tpp') is null", "f|t"),
+        ("select 'pg_temp.tpp'::regclass", "!42P01 relation \"pg_temp.tpp\" does not exist"),
+        ("select i.indisprimary, c.relname from pg_index i join pg_class c on c.oid = i.indexrelid where i.indrelid = 'tp1'::regclass", "t|tp1_pkey"),
+        ("select n.nspname like 'pg_temp%' from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relname = 'tp1'", "t"),
+        ("select count(*) from pg_tables where schemaname = 'public' and tablename = 'tp1'", "0"),
+        ("select table_name, table_type from information_schema.tables where table_name = 'tp1'", "tp1|LOCAL TEMPORARY"),
+        ("select column_name, data_type, is_nullable from information_schema.columns where table_name = 'tp1' order by ordinal_position", "a|integer|NO / b|text|NO / c|numeric|YES"),
+        ("select oid::regclass from pg_class where relname = 'tp1'", "tp1"),
+        ("create temp table tpp(z text)", ""),
+        ("select attname from pg_attribute where attrelid = 'tpp'::regclass and attnum > 0", "z"),
+        ("select count(*) from pg_class where relname = 'tpp'", "2"),
+        ("drop table tpp", ""),
+        ("select attname from pg_attribute where attrelid = 'tpp'::regclass and attnum > 0", "a"),
+        ("drop table tp1", ""),
+        ("select count(*) from pg_class where relname = 'tp1'", "0"),
+    ])
+    .await;
+}

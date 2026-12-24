@@ -1431,7 +1431,7 @@ fn rewrite_literals(
                         }
                         Some(name) if relation_exists(&name) => sql_literal(&regclass_text(&name)),
                         // An index, a sequence, or nothing.
-                        Some(_) if runs => {
+                        _ if runs && (relation_name(&text).is_some() || temporary_name(&text).is_some()) => {
                             format!("{}({})", if as_oid { OID_OR_NULL } else { TEXT_OR_NULL }, sql_literal(&text))
                         }
                         _ => "NULL".to_string(),
@@ -1789,9 +1789,13 @@ pub(crate) async fn resolve(
                 sql_literal(&model.relation_name(number).map_or_else(|| number.to_string(), |name| regclass_text(&name)))
             }
         } else {
-            let found = match relation_name(&text) {
-                Some(name) => relation_oid(database, &name, tx, &mut indexes).await.map(|oid| (oid, name)),
-                None => None,
+            let found = match (relation_name(&text), temporary_name(&text)) {
+                (Some(name), _) => relation_oid(database, &name, tx, &mut indexes).await.map(|oid| (oid, name)),
+                (None, Some(name)) => {
+                    let own = crate::core::rql::own_temporaries::all();
+                    own.and_then(|own| temporary_oid(database, &own, &name)).map(|oid| (oid, name))
+                }
+                (None, None) => None,
             };
             match (call, found) {
                 (OID_OF | OID_OR_NULL, Some((oid, _))) => oid.to_string(),
@@ -1826,9 +1830,14 @@ async fn relation_oid(
     tx: Option<TxId>,
     indexes: &mut Option<Vec<(String, String)>>,
 ) -> Option<i64> {
-    use crate::core::rql::{catalog_model, catalog_views, sequence_catalog, views};
+    use crate::core::rql::{catalog_model, catalog_views, own_temporaries, sequence_catalog, views};
     if name.is_empty() {
         return None;
+    }
+    // The session's own temporary table, which shadows any other.
+    let own = own_temporaries::all();
+    if let Some(oid) = own.as_deref().and_then(|own| temporary_oid(database, own, name)) {
+        return Some(oid);
     }
     let named = database.schema_view(name).is_some()
         || database.is_partitioned(name)
@@ -1845,10 +1854,36 @@ async fn relation_oid(
     if let Some((table, index)) = indexes.iter().flatten().find(|(_, index)| index == name) {
         return Some(catalog_model::index_oid(table, index));
     }
-    // `__cte_tmp_<session>_<name>` (`pgwire::temp_tables`).
+    // `__cte_tmp_<session>_<name>` (`pgwire::temp_tables`), any session's
+    // where nothing says which one asks: a statement only described.
+    if own.is_some() {
+        return None;
+    }
     let own = format!("_{name}");
     let temporary = database.relation_names().iter().any(|n| n.starts_with("__cte_tmp_") && n.ends_with(&own));
     temporary.then(|| catalog_model::oid_of(name))
+}
+
+/// The oid of the session's temporary table `name`, or of an index of one, as
+/// the catalogues list it to the session: its real name's, which is what a
+/// result's columns name their table by.
+fn temporary_oid(database: &Database, own: &[(String, String)], name: &str) -> Option<i64> {
+    use crate::core::rql::{catalog_model, own_temporaries};
+    if let Some((_, real)) = own.iter().find(|(n, real)| n == name && database.has_table(real)) {
+        return Some(catalog_model::oid_of(real));
+    }
+    own.iter().find_map(|(n, real)| {
+        let (_, indexes, _) = catalog_model::table_parts(database, real)?;
+        indexes.iter().find(|i| own_temporaries::as_written(&i.name, n, real) == name).map(|i| i.oid)
+    })
+}
+
+/// The name in `pg_temp.name`, the session's own temporary schema.
+fn temporary_name(text: &str) -> Option<String> {
+    match split_name(text.trim())?.as_slice() {
+        [schema, name] if schema == "pg_temp" || schema == crate::core::rql::own_temporaries::SCHEMA => Some(name.clone()),
+        _ => None,
+    }
 }
 
 /// `pg_partition_tree('t'::regclass)` in a FROM list, as the rows it

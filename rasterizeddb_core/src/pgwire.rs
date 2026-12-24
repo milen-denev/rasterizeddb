@@ -13088,10 +13088,14 @@ async fn run_statement<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    // What it may see of others' work goes by the role it runs as.
-    if let Some(reader) = crate::core::cancel::other_reader(&state.principal.name, state.principal.superuser) {
+    // What it may see of others' work goes by the role it runs as, and what
+    // it is shown of temporary tables by the session.
+    let reader = crate::core::cancel::other_reader(&state.principal.name, state.principal.superuser);
+    let temporaries = temp_tables::listed_to(state, stmt);
+    if reader.is_some() || temporaries.is_some() {
         let run = Box::pin(run_statement_hinted(database, state, stream, stmt, result_formats, omit_description, prepared));
-        return crate::core::cancel::reading_as(Some(reader), run).await;
+        let run = Box::pin(crate::core::rql::own_temporaries::listing(temporaries, run));
+        return crate::core::cancel::reading_as(reader, run).await;
     }
     run_statement_hinted(database, state, stream, stmt, result_formats, omit_description, prepared).await
 }
@@ -13267,7 +13271,9 @@ where
         return Box::pin(view_locks::run_inside(database, state, stream, text, queries, result_formats, omit_description)).await;
     }
     let reader = crate::core::cancel::other_reader(&state.principal.name, state.principal.superuser);
+    let temporaries = temp_tables::listed_to(state, stmt);
     let run = Box::pin(execute_single_statement(database, state, stream, stmt, result_formats, omit_description));
+    let run = Box::pin(crate::core::rql::own_temporaries::listing(temporaries, run));
     let run = crate::core::cancel::reading_as(reader, run);
     if database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
         && !statement_snapshot::in_scope()
@@ -13909,9 +13915,11 @@ pub(crate) fn rewrite_statement_text<'a>(
     take(&mut stmt, tree);
     // `'t'::regclass`, `'int4'::regtype` and `to_regclass('t')` as the name
     // or oid they stand for (`rql::reg_casts`).
+    // (One of the session's temporary tables is looked up when it runs.)
+    let temporary = crate::core::rql::own_temporaries::holds;
     let reg = crate::core::rql::reg_casts::rewrite_with_functions(
         &stmt,
-        &|name: &str| database.schema_view(name).is_some() || database.views.contains(name),
+        &|name: &str| !temporary(name) && (database.schema_view(name).is_some() || database.views.contains(name)),
         &|name: &str| database.types.contains(name) || database.domains.contains(name),
         &|name: &str| database.functions.may_hold(name),
     )?;
