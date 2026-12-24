@@ -905,9 +905,11 @@ async fn run_statements(
                 let sql = if *dynamic {
                     match Box::pin(value_of(database, state, &text)).await? {
                         Ok(Some(sql)) => {
-                            if let Some(refusal) =
-                                dynamic_refusal(&sql).or_else(|| body_refusal(database, state, ctx, &sql, true, true))
-                            {
+                            let refusal = match dynamic_refusal(&sql) {
+                                None => body_refusal(database, state, ctx, &sql, true, true).await,
+                                refusal => refusal,
+                            };
+                            if let Some(refusal) = refusal {
                                 return Ok(Err(refusal));
                             }
                             sql
@@ -916,7 +918,7 @@ async fn run_statements(
                         Err(e) => return Ok(Err(e)),
                     }
                 } else {
-                    if let Some(refusal) = body_refusal(database, state, ctx, &text, false, true) {
+                    if let Some(refusal) = body_refusal(database, state, ctx, &text, false, true).await {
                         return Ok(Err(refusal));
                     }
                     text
@@ -1061,7 +1063,7 @@ async fn run_statements(
                         Err(e) => return Ok(Err(e)),
                     }
                 };
-                if let Some(refusal) = body_refusal(database, state, ctx, &text, false, true) {
+                if let Some(refusal) = body_refusal(database, state, ctx, &text, false, true).await {
                     return Ok(Err(refusal));
                 }
                 let found = match Box::pin(query_as_caller(database, state, &text, &[])).await? {
@@ -1100,7 +1102,11 @@ async fn run_statements(
                     Ok(None) => return Ok(Err(("22004".into(), "query string argument of EXECUTE is null".into()))),
                     Err(e) => return Ok(Err(e)),
                 };
-                if let Some(refusal) = dynamic_refusal(&dynamic).or_else(|| body_refusal(database, state, ctx, &dynamic, true, true)) {
+                let refusal = match dynamic_refusal(&dynamic) {
+                    None => body_refusal(database, state, ctx, &dynamic, true, true).await,
+                    refusal => refusal,
+                };
+                if let Some(refusal) = refusal {
                     return Ok(Err(refusal));
                 }
                 let found = match Box::pin(query_as_caller(database, state, &dynamic, &[])).await? {
@@ -1143,7 +1149,7 @@ async fn run_statements(
                         Err(e) => return Ok(Err(e)),
                     }
                 }
-                if let Some(refusal) = body_refusal(database, state, ctx, &text, dynamic, dynamic) {
+                if let Some(refusal) = body_refusal(database, state, ctx, &text, dynamic, dynamic).await {
                     return Ok(Err(refusal));
                 }
                 if state.transaction.is_some() && let Some(commit) = transaction_end(&text) {
@@ -1426,7 +1432,7 @@ pub(super) fn refused_in_a_block(stmt: &str) -> Option<String> {
 /// off for its database (`policy_hooks::check_statement`): a client's own
 /// statement is asked at the statement gate, which a body's passes as the
 /// engine's.
-fn body_refusal(
+async fn body_refusal(
     database: &Arc<Database>,
     state: &SessionState,
     ctx: &Context<'_>,
@@ -1461,7 +1467,7 @@ fn body_refusal(
         }
     }
     #[cfg(feature = "sharding")]
-    if let Some((code, message)) = super::one_shard::refusal(database, state, text) {
+    if let Some((code, message)) = super::one_shard::refusal(database, state, text).await {
         return Some((code.to_string(), message));
     }
     // Most of a body is reads and writes, and a trigger's runs for each row.

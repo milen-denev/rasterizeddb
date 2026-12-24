@@ -380,7 +380,14 @@ async fn run_sql_procedure(
     let outputs = routine.outputs().len();
     let last = statements.len();
     let mut ran = Ok(Ok(Vec::new()));
+    let mut refused: Option<super::trigger_exec::Failure> = None;
     for (n, sql) in statements.iter().enumerate() {
+        #[cfg(feature = "sharding")]
+        if let Some((code, message)) = super::one_shard::refusal(database, state, sql).await {
+            refused = Some((code.to_string(), message));
+            ran = Ok(Err(String::new()));
+            break;
+        }
         ran = if outputs > 0 && n + 1 == last {
             Box::pin(super::trigger_exec::query_as_caller(database, state, sql, &[]))
                 .await
@@ -407,6 +414,6 @@ async fn run_sql_procedure(
             Err(("42P13".into(), format!("return type mismatch in function declared to return record: {} of {outputs} columns", row.len())))
         }
         Ok(row) => Ok(row),
-        Err(e) => Err(super::trigger_exec::failure(e)),
+        Err(e) => Err(refused.unwrap_or_else(|| super::trigger_exec::failure(e))),
     })
 }

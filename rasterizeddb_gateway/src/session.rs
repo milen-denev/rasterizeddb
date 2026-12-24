@@ -531,6 +531,8 @@ pub struct Session {
     pub(crate) login: Login,
     pub(crate) route_key: Option<OwnedKey>,
     pub(crate) local_key: Option<OwnedKey>,
+    /// What the open block changed of the two.
+    pub(crate) keys: crate::route_key::KeyChanges,
     pub(crate) unrouted: Unrouted,
     pub(crate) unrouted_writes: UnroutedWrites,
     /// Fan-out reads take one snapshot across shards (B6.1).
@@ -657,6 +659,8 @@ pub struct Session {
 pub(crate) enum Local {
     ShowGateway,
     ShowRouteKey,
+    /// `SET` or `RESET` of `rdb.shard_named`, which only the gateway says.
+    ShardMark,
     ShowSetting(&'static str),
     SetRouteKey { local: bool, value: Option<String> },
     SetUnrouted(String),
@@ -702,7 +706,9 @@ pub(crate) fn begins_with_word(text: &str, words: &[&str]) -> bool {
 pub(crate) fn past_comments(text: &str) -> &str {
     let mut t = text.trim_start();
     loop {
-        let end = if t.starts_with("--") {
+        let end = if t.starts_with(';') {
+            Some(1)
+        } else if t.starts_with("--") {
             t.find('\n').map(|i| i + 1)
         } else if t.starts_with("/*") {
             t[2..].find("*/").map(|i| i + 4)
@@ -728,12 +734,25 @@ fn unanswered(shard: u32) -> String {
     format!("shard {shard} did not answer the login within {} s", crate::login_keys::ANSWERED_IN.as_secs())
 }
 
+/// The simple Query message of `sql`.
+pub(crate) fn simple_query(sql: &str) -> Vec<u8> {
+    let mut q = Vec::with_capacity(sql.len() + 6);
+    q.push(b'Q');
+    q.extend_from_slice(&((sql.len() + 5) as i32).to_be_bytes());
+    q.extend_from_slice(sql.as_bytes());
+    q.push(0);
+    q
+}
+
 /// Whether `text` says CHAIN, in any case.
 pub(crate) fn says_chain(text: &str) -> bool {
     text.as_bytes().windows(5).any(|w| w.eq_ignore_ascii_case(b"chain"))
 }
 
 pub(crate) fn local_of(text: &str) -> Local {
+    // (A comment before it hid a statement: a `COMMIT` ended the block on one
+    // shard alone, a route key was not taken.)
+    let text = past_comments(text);
     if !begins_with_word(text, LOCAL_HEADS) {
         return Local::Routed;
     }
@@ -767,6 +786,11 @@ pub(crate) fn local_of(text: &str) -> Local {
     if let ["reset", name] = words.as_slice() {
         return match *name {
             "rdb.route_key" => Local::SetRouteKey { local: false, value: None },
+            "rdb.shard_named" => Local::ShardMark,
+            "rdb.unrouted" => Local::SetUnrouted(String::new()),
+            "rdb.unrouted_writes" => Local::SetUnroutedWrites(String::new()),
+            "rdb.consistent_fanout" => Local::SetConsistentFanout(String::new()),
+            "rdb.split_bulk_writes" => Local::SetSplitBulkWrites(String::new()),
             _ => Local::SessionSet,
         };
     }
@@ -795,6 +819,7 @@ pub(crate) fn local_of(text: &str) -> Local {
                 let value = value.filter(|v| !v.eq_ignore_ascii_case("default"));
                 return Local::SetRouteKey { local, value };
             }
+            "rdb.shard_named" => return Local::ShardMark,
             "rdb.unrouted" => return Local::SetUnrouted(value.unwrap_or_default()),
             "rdb.unrouted_writes" => return Local::SetUnroutedWrites(value.unwrap_or_default()),
             "rdb.consistent_fanout" => return Local::SetConsistentFanout(value.unwrap_or_default()),
@@ -823,6 +848,7 @@ impl Session {
             login,
             route_key: None,
             local_key: None,
+            keys: Default::default(),
             unrouted,
             unrouted_writes: UnroutedWrites::Refuse,
             consistent_fanout: Consistent::Off,
@@ -901,6 +927,7 @@ impl Session {
             + self.sql_prepared.values().map(|s| s.bytes()).sum::<usize>()
             + self.txn.pending.len()
             + self.txn.opening.len()
+            + self.keys.bytes()
             + self.listener.as_ref().map_or(0, |l| l.bytes())
     }
 
@@ -962,7 +989,12 @@ impl Session {
         Some(generation)
     }
 
-    fn forget_statement(&mut self, name: &str) {
+    /// Whether a shard has the prepared statement `name` of this session.
+    pub(crate) fn on_a_shard(&self, name: &str) -> bool {
+        self.vs.values().any(|vs| vs.parsed.contains_key(name))
+    }
+
+    pub(crate) fn forget_statement(&mut self, name: &str) {
         if let Some(old) = self.statements.remove(name) {
             self.statement_bytes = self.statement_bytes.saturating_sub(old.cost);
         }
@@ -1493,7 +1525,10 @@ impl Session {
         }
         match self.settle_refusal(text).await {
             Ok(false) => None,
-            Ok(true) => Some(Outcome::Done { error: false }),
+            Ok(true) => {
+                self.note_ran(&["ROLLBACK"], b'E', true, true);
+                Some(Outcome::Done { error: false })
+            }
             Err(e) => {
                 pg::error(&mut self.out, "FATAL", "08006", &format!("the failed transaction could not be kept open, and is rolled back: {e}"));
                 Some(Outcome::Close)
@@ -2102,7 +2137,17 @@ impl Session {
 
     // ------------------------------------------------------------ simple
 
+    /// A simple Query, and what it did to the gateway's own settings.
     async fn query<S: AsyncWrite + Unpin>(&mut self, conn: &mut S, msg: &[u8]) -> io::Result<Outcome> {
+        let was = self.txn.status;
+        let outcome = self.run_query(conn, msg).await?;
+        if let Some(text) = pg::parse_query(msg) {
+            self.note_ran(&[text], was, matches!(outcome, Outcome::Done { error: false }), true);
+        }
+        Ok(outcome)
+    }
+
+    async fn run_query<S: AsyncWrite + Unpin>(&mut self, conn: &mut S, msg: &[u8]) -> io::Result<Outcome> {
         let Some(text) = pg::parse_query(msg) else {
             self.error_ready("08P01", "malformed Query message");
             return Ok(Outcome::Done { error: true });
@@ -2149,6 +2194,9 @@ impl Session {
         if let Some(outcome) = self.role_stmt(conn, text).await? {
             return Ok(outcome);
         }
+        if let Some(outcome) = self.answer_own_setting(text) {
+            return Ok(outcome);
+        }
         match local_of(text) {
             Local::ShowGateway if self.login.pinned.is_some() => {
                 self.error_ready("42501", "SHOW GATEWAY is the operator's: this role is locked to its shard");
@@ -2164,145 +2212,11 @@ impl Session {
                 pg::ready(&mut self.out, self.txn.status);
                 return Ok(Outcome::Done { error: false });
             }
-            Local::ShowRouteKey => {
-                let v = self.local_key.as_ref().or(self.route_key.as_ref()).map(|k| k.show()).unwrap_or_default();
-                self.show_one("rdb.route_key", &v);
-                return Ok(Outcome::Done { error: false });
-            }
-            Local::ShowSetting(which) => {
-                let v = match which {
-                    "unrouted" => match self.unrouted {
-                        Unrouted::Refuse => "refuse",
-                        Unrouted::FanOut => "fan_out",
-                    },
-                    _ => match self.unrouted_writes {
-                        UnroutedWrites::Refuse => "refuse",
-                        UnroutedWrites::EachShard => "each_shard",
-                    },
-                };
-                self.show_one(&format!("rdb.{which}"), v);
-                return Ok(Outcome::Done { error: false });
-            }
-            Local::SetRouteKey { local, value } => {
-                if self.login.pinned.is_some() {
-                    self.error_ready("42501", "this role is locked to its shard: rdb.route_key cannot be set");
-                    return Ok(Outcome::Done { error: true });
-                }
-                let key = match value.map(|v| OwnedKey::parse_setting(&v)).transpose() {
-                    Ok(k) => k,
-                    Err(e) => {
-                        self.error_ready("22023", &e);
-                        return Ok(Outcome::Done { error: true });
-                    }
-                };
-                if local {
-                    if self.txn.status == b'I' {
-                        pg::notice(&mut self.out, "SET LOCAL can only be used in transaction blocks");
-                    } else if let (Some(s), Some(k)) = (self.txn.shard, &key)
-                        && self.core.map().shard_of_block(k.block()) != s
-                    {
-                        self.core.counters.borrow_mut().refused_cross_shard += 1;
-                        self.error_ready("0A000", "this transaction runs on another shard: a transaction cannot span shards");
-                        return Ok(Outcome::Done { error: true });
-                    } else {
-                        self.local_key = key;
-                    }
-                } else {
-                    self.route_key = key;
-                }
-                pg::command_complete(&mut self.out, if value_is_reset(text) { "RESET" } else { "SET" });
-                pg::ready(&mut self.out, self.txn.status);
-                return Ok(Outcome::Done { error: false });
-            }
-            Local::SetUnrouted(v) => {
-                let v = v.trim_matches('\'').to_ascii_lowercase();
-                self.unrouted = match v.as_str() {
-                    "refuse" | "default" => Unrouted::Refuse,
-                    "fan_out" if self.login.pinned.is_none() => Unrouted::FanOut,
-                    "fan_out" => {
-                        self.error_ready("42501", "this role is locked to its shard: it never fans out");
-                        return Ok(Outcome::Done { error: true });
-                    }
-                    _ => {
-                        self.error_ready("22023", "rdb.unrouted is refuse or fan_out");
-                        return Ok(Outcome::Done { error: true });
-                    }
-                };
-                pg::command_complete(&mut self.out, "SET");
-                pg::ready(&mut self.out, self.txn.status);
-                return Ok(Outcome::Done { error: false });
-            }
-            Local::SetSplitBulkWrites(v) => {
-                self.split_bulk_writes = match v.trim_matches('\'').to_ascii_lowercase().as_str() {
-                    "on" | "true" | "1" => true,
-                    "off" | "false" | "0" | "default" | "" => false,
-                    _ => {
-                        self.error_ready("22023", "rdb.split_bulk_writes is on or off");
-                        return Ok(Outcome::Done { error: true });
-                    }
-                };
-                pg::command_complete(&mut self.out, "SET");
-                pg::ready(&mut self.out, self.txn.status);
-                return Ok(Outcome::Done { error: false });
-            }
-            Local::SetConsistentFanout(v) => {
-                self.consistent_fanout = match v.trim_matches('\'').to_ascii_lowercase().as_str() {
-                    "on" | "true" | "1" => self.core.shared.cfg.consistent_fanout_mode,
-                    "barrier" => Consistent::Barrier,
-                    "hlc" => Consistent::Hlc,
-                    "off" | "false" | "0" | "default" | "" => Consistent::Off,
-                    _ => {
-                        self.error_ready("22023", "rdb.consistent_fanout is on, off, barrier or hlc");
-                        return Ok(Outcome::Done { error: true });
-                    }
-                };
-                pg::command_complete(&mut self.out, "SET");
-                pg::ready(&mut self.out, self.txn.status);
-                return Ok(Outcome::Done { error: false });
-            }
-            Local::SetUnroutedWrites(v) => {
-                let v = v.trim_matches('\'').to_ascii_lowercase();
-                self.unrouted_writes = match v.as_str() {
-                    "refuse" | "default" => UnroutedWrites::Refuse,
-                    "each_shard" if self.login.pinned.is_none() => UnroutedWrites::EachShard,
-                    _ => {
-                        self.error_ready("22023", "rdb.unrouted_writes is refuse or each_shard (not for a role locked to its shard)");
-                        return Ok(Outcome::Done { error: true });
-                    }
-                };
-                pg::command_complete(&mut self.out, "SET");
-                pg::ready(&mut self.out, self.txn.status);
-                return Ok(Outcome::Done { error: false });
-            }
             Local::Begin if self.txn.status == b'I' && self.target_known().is_none() => {
-                if let Err((code, message)) = self.room_to_keep(2 * msg.len()) {
+                if let Err((code, message)) = self.defer_begin(msg) {
                     self.error_ready(code, &message);
                     return Ok(Outcome::Done { error: true });
                 }
-                // Recorded: the first routed statement opens the backend
-                // transaction (B1a.7).
-                self.txn.pending.clear();
-                self.txn.pending.extend_from_slice(msg);
-                self.txn.pending_queries = 1;
-                self.txn.opening.clear();
-                self.txn.opening.extend_from_slice(msg);
-                self.txn.opening_queries = 1;
-                // Under two-phase commit every part carries the transaction's
-                // one id, so the deadlock detector can follow a cycle of waits
-                // across shards (B4.2).
-                if self.core.shared.cfg.two_phase {
-                    let sql = format!("SET LOCAL rdb.global_txn = '{}'", self.tag_txn());
-                    let mut q = Vec::with_capacity(sql.len() + 6);
-                    q.push(b'Q');
-                    q.extend_from_slice(&((sql.len() + 5) as i32).to_be_bytes());
-                    q.extend_from_slice(sql.as_bytes());
-                    q.push(0);
-                    self.txn.pending.extend_from_slice(&q);
-                    self.txn.pending_queries += 1;
-                    self.txn.opening.extend_from_slice(&q);
-                    self.txn.opening_queries += 1;
-                }
-                self.txn.status = b'T';
                 pg::command_complete(&mut self.out, "BEGIN");
                 pg::ready(&mut self.out, b'T');
                 return Ok(Outcome::Done { error: false });
@@ -2397,7 +2311,31 @@ impl Session {
         Ok(outcome)
     }
 
-    fn show_one(&mut self, name: &str, v: &str) {
+    /// Records a `BEGIN`: the first routed statement opens the block on its
+    /// shard (B1a.7). `msg` is the simple query.
+    pub(crate) fn defer_begin(&mut self, msg: &[u8]) -> Result<(), (&'static str, String)> {
+        self.room_to_keep(2 * msg.len())?;
+        self.txn.pending.clear();
+        self.txn.pending.extend_from_slice(msg);
+        self.txn.pending_queries = 1;
+        self.txn.opening.clear();
+        self.txn.opening.extend_from_slice(msg);
+        self.txn.opening_queries = 1;
+        // Under two-phase commit every part carries the transaction's one id,
+        // so the deadlock detector can follow a cycle of waits across shards
+        // (B4.2).
+        if self.core.shared.cfg.two_phase {
+            let q = simple_query(&format!("SET LOCAL rdb.global_txn = '{}'", self.tag_txn()));
+            self.txn.pending.extend_from_slice(&q);
+            self.txn.pending_queries += 1;
+            self.txn.opening.extend_from_slice(&q);
+            self.txn.opening_queries += 1;
+        }
+        self.txn.status = b'T';
+        Ok(())
+    }
+
+    pub(crate) fn show_one(&mut self, name: &str, v: &str) {
         pg::row_description(&mut self.out, &[name]);
         pg::data_row(&mut self.out, &[Some(v)]);
         pg::command_complete(&mut self.out, "SHOW");
@@ -2437,7 +2375,7 @@ impl Session {
 
     /// The shard a statement goes to without looking at it: pinned, the
     /// transaction's, an explicit key's, or the configured fixed shard.
-    fn target_known(&self) -> Option<u32> {
+    pub(crate) fn target_known(&self) -> Option<u32> {
         if let Some(p) = self.login.pinned {
             return Some(p);
         }
@@ -2535,7 +2473,10 @@ impl Session {
         // statement names no key) but its rows belong on every shard. A login
         // locked to its shard has no such table: it is not even read for it.
         self.schema_rounds = 0;
-        if self.login.pinned.is_none() && text.trim_start().get(..5).is_some_and(|w| w.eq_ignore_ascii_case("COPY ")) {
+        if let Some(outcome) = self.name_no_more().await {
+            return Ok(outcome);
+        }
+        if self.login.pinned.is_none() && past_comments(text).get(..5).is_some_and(|w| w.eq_ignore_ascii_case("COPY ")) {
             while let Some(outcome) = self.copy_split_start(conn, text).await? {
                 match self.schema_round().await {
                     Some(None) => continue,
@@ -3017,6 +2958,25 @@ impl Session {
                 false
             }
         }
+    }
+
+    /// [`Self::tell_named`] of the shards the client named and does no more,
+    /// before a statement that may reach one of them without [`Self::run_on`]
+    /// (a fan-out). `Some`: a shard could not be told, and the transaction
+    /// open there is gone.
+    pub(crate) async fn name_no_more(&mut self) -> Option<Outcome> {
+        if self.copy_shard.is_some() || !self.vs.values().any(|vs| vs.named) {
+            return None;
+        }
+        let named: Vec<u32> = self.vs.iter().filter(|(_, vs)| vs.named).map(|(s, _)| *s).collect();
+        for shard in named {
+            let inside = self.txn.shard == Some(shard) || self.txn.shards.contains(&shard);
+            if !self.tell_named(shard).await && inside {
+                pg::error(&mut self.out, "FATAL", "08006", &format!("the session on shard {shard} was lost inside a transaction"));
+                return Some(Outcome::Close);
+            }
+        }
+        None
     }
 
     /// Runs `msgs` on `shard` and relays the reply to the client.
@@ -3793,13 +3753,31 @@ impl Session {
             .filter(|(name, _)| !name.is_empty())
             .map(|(name, m)| parse_cost(name, m))
             .sum();
+        let noted = self.noted_in(batch);
+        let was = self.txn.status;
+        let start = self.out.len();
+        let own = if self.part.is_some() || self.room_to_keep(new).is_err() {
+            None
+        } else if noted.len() == 1 {
+            self.own_setting_prepared(batch)
+        } else {
+            self.own_setting_parsed(batch).or_else(|| self.unsent_closed(batch))
+        };
+        let answered = own.is_some();
         let outcome = match self.room_to_keep(new) {
+            Ok(()) if answered => {
+                if !sync {
+                    self.take_back_ready(start);
+                }
+                own.unwrap_or(Outcome::Done { error: false })
+            }
             Ok(()) => self.extended(conn, batch, sync).await?,
             Err((code, message)) => {
                 self.error_ready(code, &message);
                 Outcome::Done { error: true }
             }
         };
+        self.note_ran(&noted, was, matches!(outcome, Outcome::Done { error: false }), answered);
         // The gateway answered the Sync itself, with an error: the shard has
         // yet to hear of both.
         if sync && self.part.is_some() && self.copy_shard.is_none() && !matches!(outcome, Outcome::Close) {
@@ -3871,6 +3849,9 @@ impl Session {
         if self.part.is_none() && let Err((code, m)) = self.open_clock_block().await {
             self.error_ready(&code, &m);
             return Ok(Outcome::Done { error: true });
+        }
+        if self.part.is_none() && let Some(outcome) = self.name_no_more().await {
+            return Ok(outcome);
         }
         self.stale_retried = false;
         self.schema_rounds = 0;
@@ -4006,7 +3987,7 @@ impl Session {
         // batch: looked up, and its text copied for the decision, once,
         // however many Binds name it.
         let mut classified: HashMap<*const u8, Rc<route::Route>> = HashMap::new();
-        let known = self.target_known();
+        let known = self.ends_on(batch).or_else(|| self.target_known());
         let home = self.core.shared.home(map);
         for (n, (t, m)) in pg::messages(batch).enumerate() {
             // A batch of many small messages leaves the core to the other
@@ -4476,7 +4457,7 @@ fn push_close(out: &mut Vec<u8>, name: &str) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A client that closed is noticed while its statement runs, whatever
@@ -4709,6 +4690,10 @@ mod tests {
     }
 
     fn session(cfg: crate::config::Config) -> Session {
+        session_of(cfg, Some(0))
+    }
+
+    pub(crate) fn session_of(cfg: crate::config::Config, pinned: Option<u32>) -> Session {
         let shared = std::sync::Arc::new(crate::probe_shared(cfg));
         shared.hooks.limits.set_shares(crate::limits::Shares { messages: 64 << 20, replies: 4 << 20, kept: 4 << 20 });
         let slot = shared.hooks.limits.of("kept_db").session().unwrap();
@@ -4716,7 +4701,7 @@ mod tests {
             database: "kept_db".into(),
             role: "ana".into(),
             params: Vec::new(),
-            pinned: Some(0),
+            pinned,
             cancel: Default::default(),
             route: None,
             #[cfg(feature = "firewall")]

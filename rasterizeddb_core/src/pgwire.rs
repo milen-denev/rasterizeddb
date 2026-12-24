@@ -88,6 +88,8 @@ mod quiet_login_tests;
 mod owner_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod sequence_block_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
+mod temp_name_tests;
 #[cfg(test)]
 mod roles_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
@@ -13586,6 +13588,8 @@ where
     }
     let stored = database.stored_names_in(stmt);
     let stmt = stored.as_deref().unwrap_or(stmt);
+    let temporary = temp_tables::of_pg_temp(database, state, stmt);
+    let stmt = temporary.as_deref().unwrap_or(stmt);
     // Whether its names are tables' own already, for this statement alone:
     // one it runs is written by someone else.
     let resolved = std::mem::take(&mut state.names_resolved);
@@ -13635,6 +13639,14 @@ where
         Ok(ran) => ran,
         ran => Box::pin(around.ended(database, state, stream, ran)).await,
     };
+    // Before what is no longer there under its name is forgotten.
+    if ran.is_ok()
+        && !state.statement_failed
+        && !state.temp_tables.is_empty()
+        && let Some(ddl) = crate::core::rql::views::table_ddl(temp_named.as_deref().unwrap_or(stmt))
+    {
+        temp_tables::follow_rename(database, state, &ddl);
+    }
     if let Err(e) = crate::core::rql::sequence_catalog::flush(database, Some(&*state.sequence_values)).await
         && ran.is_ok()
         && !state.statement_failed
@@ -14007,7 +14019,8 @@ where
     if let Some(root) = state.transaction.as_ref().map(|t| t.id) {
         let pending = database.block_drops_pending(root);
         if !pending.is_empty()
-            && let Some(name) = names_a_dropped_relation(stmt, &pending)
+            && let Some(name) =
+                names_a_dropped_relation(stmt, &pending).or_else(|| temp_tables::names_dropped(&state.temp_tables, stmt, &pending))
         {
             return fail_statement(state, stream, "42P01", &format!("relation \"{name}\" does not exist")).await;
         }
@@ -17548,6 +17561,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
             return code;
         }
     }
+    #[cfg(feature = "sharding")]
+    if one_shard::is_refusal(message) {
+        return "RDB02";
+    }
     // Before anything the message may be wrapped in.
     if has(crate::core::stack_limit::MESSAGE) {
         return crate::core::stack_limit::SQLSTATE;
@@ -18361,6 +18378,15 @@ where
     if logical_replication::is_command(query) {
         return Box::pin(logical_replication::handle_command(database, state, stream, query)).await;
     }
+    #[cfg(feature = "sharding")]
+    if let Some(named) = one_shard::mark(query) {
+        if let Some(c) = current_session_cancel() {
+            c.shard_named(named);
+        }
+        send_command_complete(stream, "SET").await?;
+        let status = state.ready_status();
+        return send_ready_for_query(stream, status).await;
+    }
     // The simple query protocol may carry several statements separated by ';'.
     // Splitting on the character alone cut inside string literals and comments:
     // a migration whose comment ended a sentence with a semicolon — "identifies
@@ -18458,7 +18484,7 @@ where
         // One of several is in their implicit block, the first too.
         let refused = if several { trigger_exec::refused_in_a_block(&stmt) } else { None };
         #[cfg(feature = "sharding")]
-        if several && let Some((code, message)) = one_shard::refusal(database, state, &stmt) {
+        if several && let Some((code, message)) = one_shard::refusal(database, state, &stmt).await {
             state.statement_failed = false;
             fail_statement(state, stream, code, &message).await?;
             break;
@@ -20634,6 +20660,11 @@ where
                 Ok(text) => text,
                 Err((code, message)) => return fail_statement(state, stream, code, &message).await,
             };
+            // A gateway sees the `EXECUTE` alone, and takes it to its home shard.
+            #[cfg(feature = "sharding")]
+            if let Some((code, message)) = one_shard::refusal(database, state, &text).await {
+                return fail_statement(state, stream, code, &message).await;
+            }
             let ran = Box::pin(execute_inner_statement(database, state, stream, &text, result_formats, omit_description)).await;
             // A prepared schema change is the branch log's as its bound text.
             if ran.is_ok() && !state.statement_failed && schema_verb(&text) {
@@ -21438,18 +21469,17 @@ where
         return Ok(true);
     }
 
-    // `SET rdb.shard_named = on|off`: a gateway's word that its client named
-    // this shard by a route key, so that DDL of its own runs on this shard's
-    // rows (`partition::table::on_this_shard_alone`).
+    // `SET rdb.shard_named = on|off`: nothing on a session no gateway opened.
     #[cfg(feature = "sharding")]
     if let Some(v) = s_lower.trim_end_matches(';').strip_prefix("set rdb.shard_named = ") {
-        let on = match v.trim() {
-            "on" => true,
-            "off" => false,
-            _ => return Ok(false),
-        };
-        if let Some(c) = current_session_cancel() {
-            c.shard_named(on);
+        if !matches!(v.trim(), "on" | "off") {
+            return Ok(false);
+        }
+        // The gateway's own is taken before this (`one_shard::mark`): here it
+        // is its client's, who names a shard with a route key.
+        if current_session_cancel().is_some_and(|c| c.roams()) {
+            fail_statement(state, stream, "42501", "rdb.shard_named is the gateway's own: name a shard with rdb.route_key").await?;
+            return Ok(true);
         }
         send_command_complete(stream, "SET").await?;
         return Ok(true);

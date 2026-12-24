@@ -733,6 +733,13 @@ where
         plan = Some(root);
     }
     let mut took = None;
+    // Run, it is held to what the statement alone is (`EXPLAIN ANALYZE EXECUTE q`).
+    #[cfg(feature = "sharding")]
+    if explain.analyze
+        && let Some((code, message)) = super::one_shard::refusal(database, state, &explain.statement).await
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
     if explain.analyze {
         let started = std::time::Instant::now();
         // The client's own statement: with its rights and row security.

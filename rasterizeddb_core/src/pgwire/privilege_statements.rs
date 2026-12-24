@@ -1618,7 +1618,7 @@ pub(super) async fn object_ddl_gate(database: &Arc<Database>, state: &SessionSta
 /// The table index `name` is on: a parent's for one made on it, whatever its
 /// partitions call theirs, then the table that has it, then one only declared
 /// (`declared_indexes`). `None` when there is none, the engine's to report.
-async fn table_of_index(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<Option<String>, String> {
+pub(super) async fn table_of_index(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<Option<String>, String> {
     use crate::core::rql::{declared_indexes, declared_partitions as dp};
     if database.has_table(dp::PART_TABLE) {
         for row in dp::rows(database, &format!("SELECT name, recipe FROM {} WHERE parent = ''", dp::PART_TABLE), tx).await? {

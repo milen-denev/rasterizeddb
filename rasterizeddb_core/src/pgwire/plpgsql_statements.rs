@@ -725,7 +725,7 @@ pub(super) async fn call(
         }
     }
     let sql = format!("CALL {}({})", quote_ident(&routine.name), values.join(", "));
-    if let Some(refusal) = body_refusal(database, state, ctx, &sql, false, true) {
+    if let Some(refusal) = body_refusal(database, state, ctx, &sql, false, true).await {
         return Ok(Err(refusal));
     }
     let (types, outputs): (Vec<u32>, Vec<Option<String>>) = if routine.language == "plpgsql" {
