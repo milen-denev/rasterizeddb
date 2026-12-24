@@ -6,7 +6,8 @@
 //! ("syntax error at or near "x(a)"", "missing FROM-clause entry for table
 //! "x""). The columns come from the schema, or from the query of a `WITH`
 //! item, so only what is known is rewritten. A function in `FROM` is left
-//! alone, and so is a list longer than the table, which fails as before. A
+//! alone, and so is a list longer than the table, which [`too_many_names`]
+//! refuses. A
 //! view expanded by then has become a derived table;
 //! `sql_scan::derived_column_lists` renames its list here, as it does for one
 //! written by hand.
@@ -92,6 +93,169 @@ pub(crate) fn rewrite(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>
         }
     }
     rewritten
+}
+
+/// Whether an alias may be followed by a list in `sql`: `x (`, `AS x(`,
+/// `) x(`, `"X" (`. Looked at for every statement: no more than the words
+/// before each parenthesis.
+fn may_list_names(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    memchr::memchr_iter(b'(', bytes).any(|open| {
+        let before = bytes[..open].trim_ascii_end();
+        if before.last() == Some(&b'"') {
+            return true;
+        }
+        let word_at = before.iter().rposition(|b| !is_identifier_byte(*b)).map_or(0, |p| p + 1);
+        let lead = before[..word_at].trim_ascii_end();
+        if word_at == before.len() || lead.len() == word_at {
+            return false;
+        }
+        match lead.last() {
+            Some(b')' | b'"') => true,
+            Some(b) if is_identifier_byte(*b) => {
+                let from = lead.iter().rposition(|b| !is_identifier_byte(*b)).map_or(0, |p| p + 1);
+                let is = |word: &[u8], among: &[&str]| among.iter().any(|k| word.eq_ignore_ascii_case(k.as_bytes()));
+                !is(&lead[from..], &["SELECT", "WHERE", "AND", "OR", "BY", "ON", "NOT", "FROM", "JOIN", "INTO", "TABLE", "SET", "THEN", "ELSE", "WHEN"])
+                    && !is(&before[word_at..], &["IN", "ANY", "ALL", "AND", "OR", "VALUES", "OVER", "FILTER", "USING", "ON", "FROM", "WHERE"])
+            }
+            _ => false,
+        }
+    })
+}
+
+/// Why a column list of `sql` has more names than what it names has columns,
+/// PostgreSQL's 42P10. The list was dropped, and the columns came under names
+/// of their own.
+pub(crate) fn too_many_names(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
+    let with_list = crate::core::rql::cte::has_with_clause(sql) && sql.contains('(');
+    if !with_list && !may_list_names(sql) {
+        return None;
+    }
+    let told = |what: &str, name: &str, has: usize, given: usize| {
+        let name = match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+            Some(quoted) => quoted.replace("\"\"", "\""),
+            None => name.to_ascii_lowercase(),
+        };
+        (given > has).then(|| format!("{what} \"{name}\" has {has} columns available but {given} columns specified"))
+    };
+    let given = |open: usize, close: usize| {
+        let names: Vec<&str> = split_top_level(&sql[open + 1..close], b',').into_iter().map(str::trim).collect();
+        names.iter().all(|n| plain_name(n)).then_some(names.len())
+    };
+    let ctes = crate::core::rql::views::cte_names(sql);
+    let of_tables = |name: &str| if ctes.contains(&name.to_ascii_lowercase()) { None } else { columns_of(name) };
+    if with_list {
+        for (name, listed, body) in listed_with_items(sql) {
+            if let Some(has) = super::outer_columns::output_width(sql, body.start, body.end, &of_tables)
+                && let Some(message) = told("WITH query", name, has, listed)
+            {
+                return Some(message);
+            }
+        }
+    }
+    let with = WithItems::of(sql, &ctes, columns_of);
+    for r in crate::core::rql::lock_set::relation_references(sql) {
+        if r.mode != crate::core::mvcc::table_locks::TableMode::AccessShare {
+            continue;
+        }
+        let Some((alias, open, close)) = alias_with_list(sql, r.span.end) else { continue };
+        let Some(given) = given(open, close) else { continue };
+        let item = ctes.contains(&r.name.to_ascii_lowercase());
+        let columns = if item { with.columns(&r.name, r.span.start) } else { columns_of(&r.name) };
+        if let Some(message) = columns.and_then(|columns| told("table", alias, columns.len(), given)) {
+            return Some(message);
+        }
+    }
+    // Derived tables.
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i).or_else(|| crate::core::sql_scan::skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        let open = i;
+        i += 1;
+        if bytes[open] != b'(' {
+            continue;
+        }
+        let body_at = open + 1 + (sql[open + 1..].len() - sql[open + 1..].trim_start().len());
+        let before = sql[..open].trim_end();
+        let word = &before[before.bytes().rposition(|b| !is_identifier_byte(b)).map_or(0, |p| p + 1)..];
+        if !crate::core::sql_scan::starts_with_keyword(&sql[body_at..], "SELECT")
+            || !(before.ends_with(',') || ["FROM", "JOIN", "LATERAL"].iter().any(|k| word.eq_ignore_ascii_case(k)))
+        {
+            continue;
+        }
+        let close = matching_close(sql, open)?;
+        let Some((alias, list_open, list_close)) = alias_with_list(sql, close + 1) else { continue };
+        let Some(given) = given(list_open, list_close) else { continue };
+        if let Some(has) = super::outer_columns::output_width(sql, body_at, close, &of_tables)
+            && let Some(message) = told("table", alias, has, given)
+        {
+            return Some(message);
+        }
+    }
+    None
+}
+
+/// [`too_many_names`] over `database`'s tables and views. (Not one that a
+/// temporary table of the session stands before, whose columns are others.)
+pub(crate) fn too_many_names_in(database: &crate::core::database::Database, sql: &str) -> Option<String> {
+    too_many_names(sql, &|name: &str| (!super::own_temporaries::holds(name)).then(|| columns_in(database, name)).flatten())
+}
+
+/// The items of the `WITH` clause `sql` begins with that have a column list:
+/// the name, how many names the list has, and where the query is.
+fn listed_with_items(sql: &str) -> Vec<(&str, usize, std::ops::Range<usize>)> {
+    let bytes = sql.as_bytes();
+    let past = |mut at: usize| {
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        at
+    };
+    let word = |at: usize| at + bytes[at..].iter().take_while(|b| is_identifier_byte(**b)).count();
+    let mut found = Vec::new();
+    let mut at = past(0);
+    if !crate::core::sql_scan::starts_with_keyword(&sql[at..], "WITH") {
+        return found;
+    }
+    at = past(at + "WITH".len());
+    if crate::core::sql_scan::starts_with_keyword(&sql[at..], "RECURSIVE") {
+        at = past(at + "RECURSIVE".len());
+    }
+    loop {
+        let name_at = at;
+        let end = if bytes.get(at) == Some(&b'"') { quoted_end(bytes, at, b'"') } else { word(at) };
+        if end == name_at {
+            return found;
+        }
+        at = past(end);
+        let mut listed = 0;
+        if bytes.get(at) == Some(&b'(') {
+            let Some(close) = matching_close(sql, at) else { return found };
+            listed = split_top_level(&sql[at + 1..close], b',').len();
+            at = past(close + 1);
+        }
+        for keyword in ["AS", "NOT", "MATERIALIZED"] {
+            if crate::core::sql_scan::starts_with_keyword(&sql[at..], keyword) {
+                at = past(at + keyword.len());
+            }
+        }
+        if bytes.get(at) != Some(&b'(') {
+            return found;
+        }
+        let Some(close) = matching_close(sql, at) else { return found };
+        if listed > 0 {
+            found.push((&sql[name_at..end], listed, past(at + 1)..close));
+        }
+        at = past(close + 1);
+        if bytes.get(at) != Some(&b',') {
+            return found;
+        }
+        at = past(at + 1);
+    }
 }
 
 /// The `WITH` items a statement begins with, and where each is in scope.
@@ -221,7 +385,7 @@ pub(crate) fn rewrite_in(database: &crate::core::database::Database, sql: &str) 
     rewrite(sql, &|name: &str| columns_in(database, name))
 }
 
-fn columns_in(database: &crate::core::database::Database, name: &str) -> Option<Vec<String>> {
+pub(super) fn columns_in(database: &crate::core::database::Database, name: &str) -> Option<Vec<String>> {
     database.schema_view(name).map(|view| {
         view.schema()
             .fields
@@ -364,6 +528,14 @@ mod tests {
                 "SELECT q FROM (SELECT * FROM generate_series(1, 2) s) AS z(q)",
                 r#"SELECT q FROM (SELECT "s" AS q FROM (SELECT * FROM generate_series(1, 2) s) AS __listed) AS z"#,
             ),
+            (
+                "SELECT q FROM (SELECT * FROM unnest(a, b)) AS z(q)",
+                r#"SELECT q FROM (SELECT "unnest" AS q, "unnest_1" FROM (SELECT * FROM unnest(a, b)) AS __listed) AS z"#,
+            ),
+            (
+                "SELECT q FROM (SELECT * FROM unnest(a, b) WITH ORDINALITY AS u(k)) AS z(q, r, o)",
+                r#"SELECT q FROM (SELECT "k" AS q, "unnest" AS r, "ordinality" AS o FROM (SELECT * FROM unnest(a, b) WITH ORDINALITY AS u(k)) AS __listed) AS z"#,
+            ),
         ] {
             assert_eq!(rewrite(sql, &columns).as_deref(), Some(there), "{sql}");
         }
@@ -371,7 +543,6 @@ mod tests {
             // The table, not the item its query is of; an item out of scope.
             "WITH g AS (SELECT 1) SELECT * FROM g AS x(a)",
             "SELECT * FROM (WITH g AS (SELECT id FROM ga) SELECT 1) y, g AS x(a)",
-            "SELECT q FROM (SELECT * FROM unnest(a, b)) AS z(q)",
         ] {
             assert_eq!(rewrite(kept, &columns), None, "{kept}");
         }
@@ -382,6 +553,34 @@ mod tests {
         );
         let two = crate::core::sql_scan::array_subqueries("SELECT ARRAY(SELECT * FROM ga)").into_owned();
         assert_eq!(rewrite(&two, &columns), None);
+    }
+
+    #[test]
+    fn a_list_longer_than_its_relation_is_told_of() {
+        for (sql, message) in [
+            ("SELECT * FROM ga AS x(a, b, c, d)", "table \"x\" has 3 columns available but 4 columns specified"),
+            ("SELECT * FROM (SELECT * FROM ga) AS X(a, b, c, d)", "table \"x\" has 3 columns available but 4 columns specified"),
+            ("SELECT 1 FROM ga JOIN (SELECT id::text FROM ga) \"X y\" (a, b) ON true", "table \"X y\" has 1 columns available but 2 columns specified"),
+            ("SELECT * FROM (SELECT 1 UNION SELECT 2) x(a, b)", "table \"x\" has 1 columns available but 2 columns specified"),
+            ("WITH w AS (SELECT id, v FROM ga) SELECT * FROM w x(a, b, c)", "table \"x\" has 2 columns available but 3 columns specified"),
+            ("WITH w(a, b, c) AS (SELECT id::int, v FROM ga) SELECT 1", "WITH query \"w\" has 2 columns available but 3 columns specified"),
+            ("WITH q AS (SELECT 1), w(a, b, c) AS (VALUES (1, 2)) SELECT 1", "WITH query \"w\" has 2 columns available but 3 columns specified"),
+        ] {
+            assert_eq!(too_many_names(sql, &columns).as_deref(), Some(message), "{sql}");
+        }
+        for fits in [
+            "SELECT * FROM ga AS x(a, b, c)",
+            "SELECT * FROM nosuch AS x(a, b, c, d)",
+            "SELECT * FROM ga WHERE id IN (1, 2, 3, 4) AND v IN (SELECT 1)",
+            "INSERT INTO ga (id, name, v, w) SELECT 1, 2, 3, 4",
+            "WITH ga AS (SELECT 1, 2, 3, 4) SELECT * FROM ga AS x(a, b, c, d)",
+            "WITH w(a, b) AS (SELECT * FROM nosuch) SELECT * FROM w x(a, b, c)",
+            "SELECT count(*) FROM ga x GROUP BY lower(name), upper(name)",
+            "SELECT '(SELECT 1) x(a, b)' FROM ga",
+        ] {
+            assert_eq!(too_many_names(fits, &columns), None, "{fits}");
+        }
+        assert!(!may_list_names("SELECT lower(a), max(b) FROM t WHERE id IN (1) AND abs(c) = 2 ORDER BY upper(a)"));
     }
 
     #[test]

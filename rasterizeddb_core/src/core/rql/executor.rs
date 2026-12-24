@@ -2743,6 +2743,11 @@ fn outer_relation_names_as_written(sql: &str) -> Vec<String> {
                 continue;
             }
             names.push(word.trim_matches('"').to_string());
+            // `x(v)`, an alias with a column list, and `unnest(…)`, called by
+            // its own name.
+            if let Some((name, _)) = word.split_once('(').filter(|(name, _)| !name.is_empty()) {
+                names.push(name.trim_matches('"').to_string());
+            }
         }
     }
     names
@@ -3477,12 +3482,23 @@ fn single_outer_alias(sql: &str) -> Option<String> {
         sql[from..end].to_string()
     };
     let list = crate::core::rql::subquery_operands::without_joined_values(&list).to_string();
-    // One query under a name, which a partitioned table is by now.
+    // One query under a name, which a partitioned table is by now; or the
+    // rows of one function, whose own name is theirs without an alias.
     let written = list.trim();
-    if written.starts_with('(') {
-        let close = crate::core::sql_scan::matching_close(written, 0)?;
-        let after = written[close + 1..].trim();
-        let alias = crate::core::rql::lexer_query::leading_word(after, "AS").unwrap_or(after).trim_matches('"');
+    let function = written.bytes().take_while(|b| crate::core::sql_scan::is_identifier_byte(*b)).count();
+    if written.starts_with('(') || function > 0 && written[function..].starts_with('(') {
+        let close = crate::core::sql_scan::matching_close(written, function)?;
+        let mut after = written[close + 1..].trim();
+        if let Some(rest) = crate::core::rql::lexer_query::leading_word(after, "WITH") {
+            after = crate::core::rql::lexer_query::leading_word(rest, "ORDINALITY")?.trim();
+        }
+        let alias = crate::core::rql::lexer_query::leading_word(after, "AS").unwrap_or(after).trim();
+        // (Without its column list.)
+        let alias = match alias.find('(').filter(|_| alias.ends_with(')')) {
+            Some(open) if crate::core::sql_scan::matching_close(alias, open) == Some(alias.len() - 1) => alias[..open].trim(),
+            _ => alias,
+        };
+        let alias = if alias.is_empty() { &written[..function] } else { alias.trim_matches('"') };
         let one_word = !alias.is_empty() && alias.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80);
         return one_word.then(|| alias.to_string());
     }

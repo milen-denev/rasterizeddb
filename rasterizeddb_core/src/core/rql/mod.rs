@@ -84,6 +84,7 @@ pub(crate) mod boolean_constants;
 pub(crate) mod char_blanks;
 pub(crate) mod enum_order;
 pub(crate) mod outer_columns;
+pub(crate) mod outer_aggregates;
 pub(crate) mod table_column_lists;
 pub(crate) mod reg_casts;
 pub(crate) mod routine_names;
