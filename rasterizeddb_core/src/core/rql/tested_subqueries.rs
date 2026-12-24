@@ -25,7 +25,10 @@ const ROUNDS: usize = 32;
 /// `sql` with such tests written as scalar subqueries; `None` when it has
 /// none.
 pub(crate) fn rewrite_in(database: &Database, sql: &str) -> Option<String> {
-    if !crate::core::rql::subquery::may_nest_select(sql) || !may_have_one(sql) {
+    // The one SELECT of an UPDATE or a DELETE is a subquery already.
+    let write = matches!(sql.trim_start().get(..6), Some(word) if word.eq_ignore_ascii_case("UPDATE") || word.eq_ignore_ascii_case("DELETE"));
+    let nests = if write { sql.contains('(') && contains_ignore_ascii_case(sql, b"select") } else { crate::core::rql::subquery::may_nest_select(sql) };
+    if !nests || !may_have_one(sql) {
         return None;
     }
     // The outer columns a subquery names bare, by their relation.

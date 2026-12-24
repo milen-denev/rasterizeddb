@@ -539,6 +539,8 @@ async fn a_write_tests_a_correlated_subquery_that_groups() {
     answers(&db, &mut s, &[("SELECT id, w FROM u ORDER BY id", "1|p / 2|z / 3|z / 4|z")]).await;
     ok(&db, &mut s, "DELETE FROM u WHERE id IN (SELECT k.id FROM u k WHERE k.tid = u.tid ORDER BY k.v DESC LIMIT 1)").await;
     answers(&db, &mut s, &[("SELECT id FROM u ORDER BY id", "1")]).await;
+    ok(&db, &mut s, "UPDATE u SET w = 'h' WHERE EXISTS (SELECT max(k.id) FROM u k WHERE k.tid = u.tid HAVING count(*) = 1)").await;
+    answers(&db, &mut s, &[("SELECT id, w FROM u ORDER BY id", "1|h")]).await;
 }
 
 const COLLECTED: &[Answer] = &[

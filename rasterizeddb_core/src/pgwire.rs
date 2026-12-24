@@ -8152,6 +8152,11 @@ async fn describe_query_text(
     if let Some(fields) = Box::pin(crate::core::columnar::exec::describe(database, stmt)).await {
         return Ok(Some((fields, true)));
     }
+    // A correlated test of more than a plain subquery as the scalar one it
+    // runs as, before the passes below read it: `EXISTS (SELECT … GROUP BY v)`
+    // in a select list was described as no columns.
+    let tested_early = crate::core::rql::tested_subqueries::rewrite_in(database, stmt);
+    let stmt = tested_early.as_deref().unwrap_or(stmt);
     // An outer column a subquery names bare, qualified by its relation
     // (`rql::outer_columns`), so the correlated passes below find it.
     let qualified_outer;
