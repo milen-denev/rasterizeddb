@@ -457,7 +457,8 @@ impl<S: StorageIO> IdSource<S> {
         Ok(Self::starting_at(io, 0))
     }
 
-    /// Ids handed out so far: the next one to hand out.
+    /// The highest id handed out so far, 0 for none: the next row's is one
+    /// more ([`RowPointer::new`]).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn handed_out(&self) -> u64 {
         self.last_row_id.load(AtomicOrdering::Acquire)
@@ -701,7 +702,7 @@ pub async fn delete_rows_routed(
         while let Some(taken) = taken.as_mut().filter(|t| t.more()) {
             let first = table.data()?.ids.handed_out();
             Box::pin(taken.write(&**table, deleted_by, store::taken_at_once(&**table, None))).await?;
-            let brought = |p: &RowPointer| p.xmin == deleted_by && p.row_id() >= first;
+            let brought = |p: &RowPointer| p.xmin == deleted_by && p.row_id() > first;
             n += Box::pin(table.delete_rows_locked(
                 "",
                 query_row_fetch.clone(),
@@ -807,7 +808,7 @@ pub async fn update_rows_routed(
         loop {
             let first = table.data()?.ids.handed_out();
             Box::pin(taken.write(&**table, written_by, at_once)).await?;
-            let brought = |p: &RowPointer| p.xmin == written_by && p.row_id() >= first;
+            let brought = |p: &RowPointer| p.xmin == written_by && p.row_id() > first;
             let changed = Box::pin(table.update_rows_body(
                 if taken.chosen { "" } else { where_clause },
                 query_row_fetch.clone(),

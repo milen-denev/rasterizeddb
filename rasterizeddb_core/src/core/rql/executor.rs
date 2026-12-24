@@ -24439,7 +24439,9 @@ impl UpdateRowChecks {
             constants_hold: std::sync::atomic::AtomicBool::new(false),
             bound: crate::core::rql::declared_partitions::updated_bound(&schema.name),
         };
-        if schema.checks.is_empty() {
+        // A lock writes a column-only table's row again as it is
+        // (`LockingRead`): nothing is assigned, and no check asked.
+        if schema.checks.is_empty() || updates.is_empty() {
             return out;
         }
 
