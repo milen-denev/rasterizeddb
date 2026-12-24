@@ -383,3 +383,76 @@ async fn object_identifiers_in_a_body() {
         assert_eq!(cells(&db, &mut s, "SELECT id, c, c = 'ru'::regclass FROM rc ORDER BY id").await, ["1,rt,f", "2,rt,f", "3,ru,t"], "{storage}");
     }
 }
+
+/// A DEFAULT that is a name holds its object: it is shown by the name the
+/// object has now, and a ROLLBACK of the rename takes it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_default_that_names_an_object_follows_it() {
+    const SHOWN: &str = "SELECT column_name, column_default FROM information_schema.columns WHERE table_name = 'dd' AND column_default IS NOT NULL ORDER BY ordinal_position";
+    for storage in storages() {
+        let (db, mut s) = with_tables(storage).await;
+        ok(&db, &mut s, "CREATE TABLE dx (id INT)").await;
+        ok(&db, &mut s, "CREATE TYPE mood1 AS ENUM ('a')").await;
+        ok(
+            &db,
+            &mut s,
+            &format!(
+                "CREATE TABLE dd (id INT PRIMARY KEY, c REGCLASS DEFAULT 'dx'::regclass, t REGTYPE DEFAULT 'mood1', \
+                 p REGPROC DEFAULT 'now'::regproc, o OID DEFAULT 'dx'::regclass, b BIGINT DEFAULT CAST('dx' AS regclass)){storage}"
+            ),
+        )
+        .await;
+        ok(&db, &mut s, "INSERT INTO dd (id) VALUES (1)").await;
+        assert_eq!(cells(&db, &mut s, "SELECT id, c, t, p, o = 'dx'::regclass, b = 'dx'::regclass::oid FROM dd").await, ["1,dx,mood1,now,t,t"], "{storage}");
+        assert_eq!(
+            cells(&db, &mut s, SHOWN).await,
+            ["c,'dx'::regclass", "t,'mood1'::regtype", "p,'now'::regproc", "o,'dx'::regclass", "b,'dx'::regclass"],
+            "{storage}"
+        );
+        ok(&db, &mut s, "ALTER TABLE dx RENAME TO dy").await;
+        ok(&db, &mut s, "ALTER TYPE mood1 RENAME TO mood2").await;
+        ok(&db, &mut s, "INSERT INTO dd (id) VALUES (2)").await;
+        assert_eq!(cells(&db, &mut s, "SELECT id, c, t, o = 'dy'::regclass FROM dd ORDER BY id").await, ["1,dy,mood2,t", "2,dy,mood2,t"], "{storage}");
+        assert_eq!(
+            cells(&db, &mut s, SHOWN).await,
+            ["c,'dy'::regclass", "t,'mood2'::regtype", "p,'now'::regproc", "o,'dy'::regclass", "b,'dy'::regclass"],
+            "{storage}"
+        );
+        for sql in ["BEGIN", "ALTER TABLE dy RENAME TO dz"] {
+            ok(&db, &mut s, sql).await;
+        }
+        assert_eq!(cells(&db, &mut s, "SELECT c FROM dd WHERE id = 1").await, ["dz"], "{storage}");
+        ok(&db, &mut s, "ROLLBACK").await;
+        ok(&db, &mut s, "INSERT INTO dd (id) VALUES (3)").await;
+        assert_eq!(cells(&db, &mut s, "SELECT id, c FROM dd ORDER BY id").await, ["1,dy", "2,dy", "3,dy"], "{storage}");
+        ok(&db, &mut s, "ALTER TABLE dd ADD COLUMN e REGCLASS DEFAULT 'dd'").await;
+        assert_eq!(cells(&db, &mut s, "SELECT id, e FROM dd ORDER BY id").await, ["1,dd", "2,dd", "3,dd"], "{storage}");
+        all_refused(
+            &db,
+            &mut s,
+            &[
+                ("ALTER TABLE dd ALTER COLUMN e SET DEFAULT 'nope'::regclass", "42P01", "relation \"nope\" does not exist"),
+                ("CREATE TABLE de (c REGCLASS DEFAULT 'nope')", "42P01", "relation \"nope\" does not exist"),
+            ],
+        )
+        .await;
+    }
+}
+
+/// `ALTER COLUMN … TYPE text` makes a text of the name, in every row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_object_identifier_is_changed_to_a_text() {
+    for storage in storages() {
+        let (db, mut s) = with_tables(storage).await;
+        ok(&db, &mut s, &format!("CREATE TABLE rc (id INT PRIMARY KEY, c REGCLASS, t REGTYPE, p REGPROC DEFAULT 'now'){storage}")).await;
+        ok(&db, &mut s, "INSERT INTO rc VALUES (1, 'rt', 'integer', 'now'), (2, 'ru', 'rt', 'now'), (3, NULL, NULL, NULL)").await;
+        for sql in ["ALTER TABLE rc ALTER COLUMN c TYPE TEXT", "ALTER TABLE rc ALTER COLUMN t TYPE VARCHAR(20)"] {
+            ok(&db, &mut s, sql).await;
+        }
+        assert_eq!(cells(&db, &mut s, "SELECT id, c || '!', t FROM rc ORDER BY id").await, ["1,rt!,integer", "2,ru!,rt", "3,NULL,NULL"], "{storage}");
+        assert_eq!(refused(&db, &mut s, "ALTER TABLE rc ALTER COLUMN p TYPE TEXT").await.0, "0A000", "{storage}");
+        ok(&db, &mut s, "ALTER TABLE rc ALTER COLUMN p DROP DEFAULT").await;
+        ok(&db, &mut s, "ALTER TABLE rc ALTER COLUMN p TYPE TEXT").await;
+        assert_eq!(cells(&db, &mut s, "SELECT p FROM rc ORDER BY id").await, ["now", "now", "NULL"], "{storage}");
+    }
+}

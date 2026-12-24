@@ -413,8 +413,18 @@ pub(crate) async fn declare_default(
     database: &Arc<Database>,
     expression: &mut String,
     written: &mut Option<String>,
+    db_type: Option<&crate::core::db_type::DbType>,
     tx: TxId,
 ) -> Result<(), String> {
+    // `'t'::regclass`, kept as the oid (`reg_columns`).
+    if db_type.is_some_and(|ty| super::reg_columns::is_kept(expression, ty))
+        && let Some((literal, ty)) = super::reg_columns::constant(expression)
+    {
+        let (oid, shown) = super::reg_columns::named_constant(database, literal, ty, tx).await?;
+        *expression = oid;
+        *written = Some(shown);
+        return Ok(());
+    }
     declare(database, expression, written, tx).await?;
     super::table_defaults::mark(expression, written);
     Ok(())
@@ -437,7 +447,8 @@ pub(crate) async fn declare_check(
 /// [`declare`] for every declaration of a `CREATE TABLE`.
 pub(crate) async fn declare_table(database: &Arc<Database>, table: &mut crate::core::rql::lexer_ct::CreateTable, tx: TxId) -> Result<(), String> {
     for d in table.defaults.iter_mut().filter(|d| d.identity.is_none()) {
-        declare_default(database, &mut d.expression, &mut d.written, tx).await?;
+        let db_type = table.columns.iter().find(|c| c.name.eq_ignore_ascii_case(&d.column)).map(|c| &c.data_type);
+        declare_default(database, &mut d.expression, &mut d.written, db_type, tx).await?;
     }
     for g in table.generated.iter_mut() {
         declare(database, &mut g.expression, &mut g.written, tx).await?;
@@ -547,6 +558,9 @@ pub(super) fn decode(field: &[u8]) -> Result<(String, Option<String>), std::str:
             Cow::Borrowed(_) => None,
         },
     };
+    if let Some(written) = &written {
+        super::reg_columns::note_default(written);
+    }
     // Only a declaration wrote what is stored: its functions run as they
     // are in it where the present ones are not known, also after a restart.
     register(&expression);

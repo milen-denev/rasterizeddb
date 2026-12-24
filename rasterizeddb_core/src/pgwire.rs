@@ -14563,15 +14563,34 @@ where
         {
             crate::core::notice::push("WARNING", "01000", format!("the sequences of the columns did not follow them: {e}"));
         }
-        trigger_exec::after_table_ddl(database, state.current_tx(), &ddl).await;
-        if crate::core::rql::type_modifier::has_reg_columns()
-            && let Err(e) =
-                Box::pin(crate::core::rql::reg_columns::index_renamed(database, temp_named.as_deref().unwrap_or(stmt), state.current_tx())).await
-        {
-            crate::core::notice::push("WARNING", "01000", format!("the columns that hold the index did not follow it: {e}"));
+        let named = trigger_exec::after_table_ddl(database, state.current_tx(), &ddl).await;
+        let named = match named {
+            Ok(()) => Box::pin(crate::core::rql::reg_columns::index_renamed(database, temp_named.as_deref().unwrap_or(stmt), state.current_tx()))
+                .await
+                .map_err(|e| format!("the columns that hold the index did not follow it: {e}")),
+            failed => failed,
+        };
+        if let Err(e) = named {
+            // In a block, its own too (`certified_ddl`), the rename is undone
+            // with what did not follow it.
+            if state.transaction.is_some() && crate::core::rql::reg_columns::follows_a_rename(stmt) {
+                return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+            }
+            crate::core::notice::push("WARNING", "01000", e);
         }
         declared_partition_statements::after_table_ddl(database, state.current_tx(), &ddl).await;
         Box::pin(declared_partition_statements::counters_follow_rename(database, state, &ddl)).await;
+    }
+    if crate::core::rql::reg_columns::has_defaults() {
+        let defaults = crate::core::rql::reg_columns::defaults_to_follow(database.id, state.current_tx());
+        if ran.is_ok() && !state.statement_failed {
+            for sql in defaults {
+                if let Err(e) = Box::pin(view_statements::run_resolved_ddl(database, state, &sql)).await? {
+                    let message = format!("a DEFAULT that holds the renamed object did not follow it: {e}");
+                    return fail_statement(state, stream, sqlstate_for(&e), &message).await;
+                }
+            }
+        }
     }
     ran
 }
@@ -14804,7 +14823,8 @@ where
         return match Box::pin(view_statements::run_internal_ddl(database, state, &rename)).await? {
             Ok(_) => {
                 if let Err(e) = Box::pin(crate::core::rql::reg_columns::index_renamed(database, &rename, state.current_tx())).await {
-                    crate::core::notice::push("WARNING", "01000", format!("the columns that hold the index did not follow it: {e}"));
+                    let message = format!("the columns that hold the index did not follow it: {e}");
+                    return fail_statement(state, stream, sqlstate_for(&e), &message).await;
                 }
                 send_command_complete(stream, "ALTER INDEX").await
             }
@@ -20130,7 +20150,13 @@ fn open_block(
 /// own under certified replication: its commit can fail certification (or
 /// find no leader), and only a block undoes a schema change that does not
 /// commit (`block_ddl`). Autocommitted, it stayed on this node alone.
+///
+/// And whether it is a rename that a column or a default of `regclass` may
+/// have to follow, by writes that are to be one transaction with it.
 pub(crate) fn certified_ddl(sql: &str) -> bool {
+    if crate::core::rql::reg_columns::follows_a_rename(sql) {
+        return true;
+    }
     #[cfg(feature = "sharding_raft")]
     {
         crate::core::shard::certified::enabled() && crate::core::shard::capture::is_ddl(sql)

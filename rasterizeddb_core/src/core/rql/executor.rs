@@ -29204,10 +29204,11 @@ async fn execute_alter_table_action(
             // The calls of functions put in, and the client's text beside
             // them (`stored_calls`), a default's with this session's offset.
             let default = default.map(|e| default_in_this_zone(&e, db_type == crate::core::db_type::DbType::DATETIME));
+            let default = default.map(|e| crate::core::rql::reg_columns::default_of(e, text_typmod));
             let (mut default, mut default_written) = (default, None);
             if let Some(expression) = default.as_mut() {
                 if let Err(e) =
-                    Box::pin(crate::core::rql::stored_calls::declare_default(database, expression, &mut default_written, tx)).await
+                    Box::pin(crate::core::rql::stored_calls::declare_default(database, expression, &mut default_written, Some(&db_type), tx)).await
                 {
                     return ddl_error(&e);
                 }
@@ -30523,8 +30524,12 @@ async fn execute_alter_table_action(
             let mut written = None;
             // The offset first, so that both texts kept have it.
             let mut stored = expression.as_deref().map(|e| default_in_this_zone(e, instant)).unwrap_or_default();
+            let typmod = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&name)).and_then(|f| f.text_typmod());
+            if expression.is_some() {
+                stored = crate::core::rql::reg_columns::default_of(stored, typmod);
+            }
             if expression.is_some()
-                && let Err(e) = Box::pin(crate::core::rql::stored_calls::declare_default(database, &mut stored, &mut written, tx)).await
+                && let Err(e) = Box::pin(crate::core::rql::stored_calls::declare_default(database, &mut stored, &mut written, own.as_ref(), tx)).await
             {
                 return ddl_error(&e);
             }
@@ -30662,11 +30667,12 @@ async fn execute_alter_table_action(
                 if let Err(e) = repeated::members_convert(database, &schema, &field, &detail, tx) {
                     return ddl_error(&e);
                 }
-                // The rows would be given the numbers, where PostgreSQL makes
-                // a text of the name.
+                // A text is made of the name, not of the number the rows hold.
+                let named;
+                let mut detail = detail.as_str();
                 if crate::core::rql::type_modifier::has_reg_columns() {
                     use crate::core::rql::{reg_columns, type_modifier::reg_type_of};
-                    let using = crate::core::rql::join::find_keyword(&detail, "USING", 0);
+                    let using = crate::core::rql::join::find_keyword(detail, "USING", 0);
                     if let Some(at) = using
                         && let Err(e) = reg_columns::read_as_a_text(&detail[at + "USING".len()..], &schema.fields)
                     {
@@ -30676,13 +30682,25 @@ async fn execute_alter_table_action(
                     if let (None, Some(ty)) = (using, reg_type_of(&field))
                         && to.is_ok_and(|to| to == crate::core::db_type::DbType::STRING)
                     {
-                        return ddl_error(&format!("0A000: changing the type of a column of {ty} to text is not supported: add a text column and set it to {}::text", field.name));
+                        let default = crate::core::rql::column_default::declared_for(&field.name, &schema.defaults);
+                        if default.is_some_and(|d| !d.is_deleted && !d.expression.trim().eq_ignore_ascii_case("NULL")) {
+                            return ddl_error(&format!(
+                                "0A000: changing the type of a column of {ty} with a DEFAULT to text is not supported: drop the default of \"{}\" first",
+                                field.name
+                            ));
+                        }
+                        let name = match reg_columns::as_a_text(database, &field.name, ty, tx).await {
+                            Ok(name) => name,
+                            Err(e) => return ddl_error(&e),
+                        };
+                        named = format!("{detail} USING {name}");
+                        detail = &named;
                     }
                 }
                 // `USING (expr)` transforms every stored value, so it never
                 // takes the same-type no-op below: `TYPE int USING (v * 100)`
                 // on an int column rewrites every row (`retype_using`).
-                if let Some(at) = crate::core::rql::join::find_keyword(&detail, "USING", 0) {
+                if let Some(at) = crate::core::rql::join::find_keyword(detail, "USING", 0) {
                     let type_tokens: Vec<&str> = detail[..at].split_whitespace().skip(1).collect();
                     let using = detail[at + "USING".len()..].trim();
                     if using.is_empty() {

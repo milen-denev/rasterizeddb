@@ -939,6 +939,14 @@ pub(crate) fn reg_type_of(field: &crate::core::row::schema::SchemaField) -> Opti
     if !has_reg_columns() { None } else { catalogue_type_of(field).and_then(reg_name) }
 }
 
+/// The same of a declaration that has no field yet.
+pub(crate) fn reg_type_in(typmod: Option<TextTypmod>) -> Option<&'static str> {
+    match typmod {
+        Some(TextTypmod::Precision(p)) if p & CATALOGUE_TYPE != 0 => reg_name(p & !CATALOGUE_TYPE),
+        _ => None,
+    }
+}
+
 /// The mark of a column declared `oid`, `regclass` or one of its kin, held in
 /// a `bigint`, or `name` or `"char"`, held in a text: by it the column is
 /// described as what it was declared. `None` for any other type.

@@ -220,9 +220,14 @@ are `bigint` and `text`, so:
   name. Limits:
   - an oid here is made of the object's name. The columns follow a rename of a
     table, a view, an index, a type, a function or a role; an object that is
-    dropped and made again under the same name is the same one to them;
-  - `ALTER COLUMN ... TYPE text` of such a column is refused (0A000), as is one
-    that is read as a text by a CHECK, a generated column or a `USING`;
+    dropped and made again under the same name is the same one to them, and a
+    `DEFAULT` that holds one does not keep it from being dropped;
+  - a `DEFAULT 't'::regclass` holds the oid too and follows a rename, in a
+    column of these types, of `oid` or of `bigint`. In a text column it is the
+    text as it was written;
+  - `ALTER COLUMN ... TYPE text` gives the names. With a `DEFAULT` on the column
+    it is refused (0A000): drop that first. A CHECK, a generated column or a
+    `USING` that reads such a column as a text is refused too;
   - a whole row of a derived table that has one (`SELECT q FROM (...) q`) is
     refused (0A000), as is a set operation over one whose columns are not each
     named once;

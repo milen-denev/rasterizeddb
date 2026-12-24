@@ -6017,16 +6017,22 @@ where
 }
 
 /// Table DDL that bears on triggers: a dropped table's triggers go with it,
-/// a renamed table's follow it.
-pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, ddl: &crate::core::rql::views::TableDdl) {
+/// a renamed table's follow it. The error is of what names the table by its
+/// oid (`rql::reg_columns`) and did not follow it.
+pub(super) async fn after_table_ddl(
+    database: &Arc<Database>,
+    tx: Option<TxId>,
+    ddl: &crate::core::rql::views::TableDdl,
+) -> Result<(), String> {
     use crate::core::rql::views::TableDdl;
+    let mut followed = Ok(());
     // A renamed table keeps its owner and grants.
     if let TableDdl::Alter { name, rename_to: Some(to) } = ddl
         && database.has_table(to)
         && !database.has_table(name)
     {
         if let Err(e) = crate::core::rql::privileges::rename(database, name, to, tx).await {
-            crate::core::notice::push("WARNING", "01000", format!("not all that names the table followed it: {e}"));
+            followed = Err(format!("not all that names the table followed it: {e}"));
         }
         if let Err(e) = crate::core::rql::sequence_catalog::owner_renamed(database, name, to, tx).await {
             crate::core::notice::push("WARNING", "01000", format!("the sequences of the table did not follow it: {e}"));
@@ -6041,10 +6047,10 @@ pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, 
     }
     // Its partial and expression indexes go with it and follow it.
     if let Err(e) = crate::core::rql::declared_indexes::after_table_ddl(database, tx, ddl).await {
-        crate::core::notice::push("WARNING", "01000", format!("the partial and expression indexes did not follow the statement: {e}"));
+        followed = followed.and(Err(format!("the partial and expression indexes did not follow the statement: {e}")));
     }
     if !database.has_table(triggers::TRIGGER_TABLE) {
-        return;
+        return followed;
     }
     match ddl {
         TableDdl::Drop { names, .. } => {
@@ -6063,6 +6069,7 @@ pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, 
         }
         _ => {}
     }
+    followed
 }
 
 #[cfg(test)]
