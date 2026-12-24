@@ -13779,6 +13779,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::rql::collation_given::given(&stmt).map_err(|e| ("0A000", e))? {
         stmt = Cow::Owned(text);
     }
+    // `pg_typeof(5::oid)`, while the cast says `oid` (`rql::named_types`).
+    if let Some(text) = crate::core::rql::named_types::told(database, &stmt) {
+        stmt = Cow::Owned(text);
+    }
     // `pg_catalog.` qualifiers, `OPERATOR(pg_catalog.~)`, a byte-order
     // `COLLATE` and the visibility tests, as `psql` and drivers write them
     // (`sql_scan::catalog_syntax`).
