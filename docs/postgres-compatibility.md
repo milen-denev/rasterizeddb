@@ -2249,7 +2249,10 @@ Refused by name rather than run in part:
   join's condition, a lateral item and a subquery too. The calls are refused
   (0A000), and nobody is signalled, where the engine may read further than
   PostgreSQL: in a subquery with a `FROM` of its own under a `CASE`, in a
-  `WHERE` or beside one, in a `WHERE` over a join or a partitioned table beside
+  `WHERE` or beside one (one that reads the row of the one relation around it
+  is sent for the rows that ask for it, under the first `THEN` of a `CASE` and
+  beside a `WHERE` whose conditions name their columns by the relation), in a
+  `WHERE` over a join or a partitioned table beside
   a `LIMIT` without `ORDER BY`, in a lateral item beside a join, outside the
   aggregates of a grouped `SELECT`, and with a timeout where it is not known
   beforehand which rows they are made for. In a `WHERE` they reach only rows the other

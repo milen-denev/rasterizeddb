@@ -1219,6 +1219,25 @@ async fn a_signal_is_sent_for_the_rows_that_are_reached() {
             (format!("SELECT (SELECT count({F}(pid)) FROM sg WHERE n < 3)"), "2", &[1, 2][..]),
             (format!("SELECT EXISTS (SELECT {F}(pid) FROM sg)"), "t", &[][..]),
             (format!("WITH v AS (SELECT {F}(pid) FROM sg) SELECT 1"), "1", &[][..]),
+            // A subquery of the row, for the rows that ask for it.
+            (
+                format!("SELECT t.n, CASE WHEN t.n = 2 THEN (SELECT count({F}(s.pid)) FROM sg s WHERE s.n = t.n) END FROM sg t ORDER BY n"),
+                "1|NULL;2|1;3|NULL",
+                &[2][..],
+            ),
+            (
+                format!("SELECT t.n, (SELECT {F}(s.pid) FROM sg s WHERE s.n = t.n) AS ok FROM sg t WHERE t.n > 1 ORDER BY n"),
+                "2|t;3|t",
+                &[2, 3][..],
+            ),
+            (
+                format!(
+                    "SELECT t.n, CASE WHEN t.n = 3 OR t.n IS NULL THEN (SELECT {F}(s.pid) FROM sg s WHERE s.n = t.n) ELSE false END \
+                     FROM sg t WHERE t.n <> 1 ORDER BY n"
+                ),
+                "2|f;3|t",
+                &[3][..],
+            ),
         ];
         if !parts {
             cases.push((format!("SELECT n FROM sg WHERE n < 3 AND {F}(pid) LIMIT 1"), "1", &[1][..]));
@@ -1256,6 +1275,9 @@ async fn a_signal_is_sent_for_the_rows_that_are_reached() {
         let mut refused = vec![
             "SELECT t.n FROM sg t JOIN sone o ON true WHERE pg_terminate_backend(t.pid) LIMIT 1",
             "SELECT n, CASE WHEN n > 5 THEN (SELECT count(pg_terminate_backend(pid)) FROM sg) END FROM sg",
+            "SELECT t.n, CASE WHEN t.n > 5 THEN 1 ELSE (SELECT count(pg_terminate_backend(s.pid)) FROM sg s WHERE s.n = t.n) END FROM sg t",
+            "SELECT t.n, (SELECT count(pg_terminate_backend(s.pid)) FROM sg s WHERE s.n = t.n) FROM sg t WHERE n > 5",
+            "SELECT t.n, (SELECT count(*) FROM sg s WHERE s.n = t.n AND pg_terminate_backend(s.pid)) FROM sg t WHERE t.n > 5",
             "SELECT n, pg_terminate_backend(max(pid)) FROM sg GROUP BY n",
             "SELECT CASE WHEN n > 5 THEN pg_terminate_backend(pid, 100) END FROM sg",
         ];

@@ -313,6 +313,7 @@ impl Reader<'_> {
             if let Some(subquery) = &ahead
                 && !never
                 && !self.surely_read(&part, at, subquery)
+                && !self.asked_of_the_row(&part, at, subquery, tokens.start)?
             {
                 return Err(refusal("in a subquery that may not be evaluated, or not for every row"));
             }
@@ -452,6 +453,85 @@ impl Reader<'_> {
         part.from.is_none()
             && !part.cut
             && part.condition.as_ref().is_some_and(|c| c.contains(&at) && conditions(self.toks, c.clone()).len() == 1 && !maybe(c.clone()))
+    }
+
+    /// Has the `subquery`, in the select list of `part` at `at` and computed for
+    /// each row of its one relation, ask itself whether that row asks for it: by
+    /// the conditions of the `WHERE` beside it and by the `CASE` it is an arm
+    /// of. Whether that says all of it. `call`: where the call is.
+    fn asked_of_the_row(&mut self, part: &Part, at: usize, subquery: &Range<usize>, call: usize) -> Result<bool, Failure> {
+        let Some(from) = part.from.clone() else { return Ok(false) };
+        if !part.list.contains(&at)
+            || part.cut
+            || self.joined(part) > 0
+            || self.folds(part)
+            || self.is(part.list.start, "DISTINCT")
+            || subquery.start != at + 1
+            || self.around(call) != *subquery
+            || self.any(at - 1, &["EXISTS", "ARRAY", "IN", "ANY", "SOME", "ALL"])
+            || !self.reads_a_row_of(subquery, &from)
+        {
+            return Ok(false);
+        }
+        let mut parts = self.parts(subquery.clone());
+        let (Some(one), true) = (parts.pop(), parts.is_empty()) else { return Ok(false) };
+        let inside = self.part(one)?;
+        // One in its WHERE or its FROM may be made before that is asked.
+        if !inside.list.contains(&call) || inside.from.is_none() {
+            return Ok(false);
+        }
+        let maybe = |range: Range<usize>| range.into_iter().any(|i| !subquery.contains(&i) && self.any(i, MAYBE));
+        let mut asked = part.condition.clone().map(|c| conditions(self.toks, c)).unwrap_or_default();
+        let mut item = part.list.start;
+        while item_end(self.toks, item, part.list.end) < at {
+            item = item_end(self.toks, item, part.list.end) + 1;
+        }
+        // `CASE WHEN c THEN (SELECT …) …`, or nothing it may depend on.
+        if self.is(item, "CASE") && self.is(item + 1, "WHEN") && self.is(at - 1, "THEN") {
+            let when = item + 2..at - 1;
+            if when.clone().any(|i| self.any(i, &["WHEN", "THEN", "ELSE"])) {
+                return Ok(false);
+            }
+            asked.push(when);
+        } else if maybe(item..item_end(self.toks, item, part.list.end)) {
+            return Ok(false);
+        }
+        if asked.is_empty() || !asked.iter().all(|one| self.is_of_the_row(one, &from, subquery)) {
+            return Ok(false);
+        }
+        let more = asked.into_iter().map(|one| format!("({})", self.text(one))).collect();
+        Ok(self.ask(&inside, more))
+    }
+
+    /// Whether `condition` reads nothing but constants and columns of the
+    /// relations of `from`, each by its relation's name, one that `subquery`
+    /// has no relation of: what it says there, it says in the subquery too.
+    fn is_of_the_row(&self, condition: &Range<usize>, from: &Range<usize>, subquery: &Range<usize>) -> bool {
+        const WORDS: &[&str] =
+            &["AND", "OR", "NOT", "IS", "NULL", "IN", "LIKE", "ILIKE", "BETWEEN", "TRUE", "FALSE", "UNKNOWN", "DISTINCT", "FROM", "ISNULL", "NOTNULL"];
+        let name = |i: usize| match &self.toks[i] {
+            Tok::Word { text, quoted } => Some(lock_set::column_key(text, *quoted)),
+            _ => None,
+        };
+        let named = |range: &Range<usize>, wanted: &str| range.clone().any(|i| !self.punct(i + 1, '.') && name(i).is_some_and(|n| n == wanted));
+        let mut i = condition.start;
+        while i < condition.end {
+            let Some(word) = name(i) else {
+                i += 1;
+                continue;
+            };
+            if self.punct(i + 1, '.') {
+                if i + 2 >= condition.end || self.punct(i + 3, '.') || self.punct(i + 3, '(') || !named(from, &word) || named(subquery, &word) {
+                    return false;
+                }
+                i += 3;
+            } else if self.any(i, WORDS) || (i > condition.start && self.punct(i - 1, ':') && !self.punct(i + 1, '(')) {
+                i += 1;
+            } else {
+                return false;
+            }
+        }
+        true
     }
 
     /// Whether `subquery` names a column of a relation of `from`, the `FROM`
@@ -690,10 +770,13 @@ impl Reader<'_> {
                 more.push(if one.clone().any(|i| self.is(i, "OR")) { format!("({said})") } else { said });
             }
         }
-        if more.is_empty() {
-            return Ok(());
-        }
-        let Some(range) = part.condition.clone().or_else(|| part.from.clone()) else { return Err(unread()) };
+        if more.is_empty() || self.ask(&part, more) { Ok(()) } else { Err(unread()) }
+    }
+
+    /// Has `part` ask `more` of its rows, beside its own `WHERE`; `false` when
+    /// it has no `FROM`.
+    fn ask(&mut self, part: &Part, more: Vec<String>) -> bool {
+        let Some(range) = part.condition.clone().or_else(|| part.from.clone()) else { return false };
         let bare = part.condition.is_none();
         // Another call's way through here has asked it already.
         let place = self.edits.iter().position(|e| {
@@ -703,7 +786,7 @@ impl Reader<'_> {
             Some(place) => place,
             None if bare => {
                 self.edits.push(Edit { tokens: range, what: What::From { more } });
-                return Ok(());
+                return true;
             }
             None => {
                 self.condition(range, false);
@@ -715,7 +798,7 @@ impl Reader<'_> {
         {
             *there = more;
         }
-        Ok(())
+        true
     }
 
     /// The tokens `range` as they are written, with the edits from the place
