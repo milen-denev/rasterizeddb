@@ -453,6 +453,10 @@ pub(crate) fn labelled_params(database: &Database, sql: &str) -> Vec<(usize, Vec
 pub(crate) struct EnumCheck {
     ty: String,
     write_order: u64,
+    /// The column that marks a NULL, whose own bytes are an empty text.
+    flag: Option<u64>,
+    /// The column is an array, which a row to be written calls text.
+    array: bool,
     labels: Vec<String>,
 }
 
@@ -461,20 +465,32 @@ impl EnumCheck {
     pub(crate) fn of(name: &str, expression: &str, fields: &[crate::core::row::schema::SchemaField]) -> Option<Self> {
         let (ty, column) = constraint_parts(name, expression)?;
         let field = fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&column))?;
-        Some(EnumCheck { ty, write_order: field.write_order, labels: constraint_labels(expression) })
+        let flag = crate::core::rql::nullable::flag_field(&column, fields).map(|f| f.write_order);
+        let array = field.db_type == crate::core::db_type::DbType::ARRAY;
+        Some(EnumCheck { ty, write_order: field.write_order, flag, array, labels: constraint_labels(expression) })
     }
 
     /// PostgreSQL's 22P02 for the value of `row` that is no label.
     pub(crate) fn refused(&self, row: &crate::core::row::row::Row) -> Option<String> {
         use crate::core::db_type::DbType;
-        let id = crate::core::row::row::schema_id_of(self.write_order);
-        let column = row.columns.iter().find(|c| c.schema_id == id && c.column_type != DbType::NULL)?;
+        let cell = |write_order: u64| {
+            let id = crate::core::row::row::schema_id_of(write_order);
+            row.columns.iter().find(|c| c.schema_id == id)
+        };
+        let column = cell(self.write_order).filter(|c| c.column_type != DbType::NULL)?;
         let bytes = column.data.into_slice();
+        // Another check broke, and the enum's value is a NULL.
+        if self.flag.is_some_and(|at| match cell(at) {
+            Some(flag) => crate::core::rql::nullable::flag_is_set(flag.data.into_slice()),
+            None => bytes.is_empty(),
+        }) {
+            return None;
+        }
         let unknown = |value: &[u8]| {
             let value = String::from_utf8_lossy(value);
             (!self.labels.iter().any(|l| *l == value)).then(|| value.into_owned())
         };
-        let value = if column.column_type == DbType::ARRAY {
+        let value = if self.array || column.column_type == DbType::ARRAY {
             crate::core::value_codec::decode_array_dims(bytes)?.2.into_iter().flatten().find_map(unknown)?
         } else {
             unknown(bytes)?
