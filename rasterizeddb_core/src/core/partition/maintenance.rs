@@ -540,7 +540,8 @@ impl Scheduler {
             for name in broken {
                 ::log::warn!(
                     "table \"{name}\" cannot be opened, so it holds the database's forgotten \
-                     horizon where it was refused: the transaction status log grows until it opens or is dropped"
+                     horizon where it was refused: the transaction status log grows until it opens or is dropped (DROP TABLE, with \
+                     FORCE for one that is not partitioned)"
                 );
             }
         }

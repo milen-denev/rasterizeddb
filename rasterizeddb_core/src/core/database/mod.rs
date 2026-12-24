@@ -3481,9 +3481,13 @@ impl Database {
                     continue;
                 }
                 // A shadow can itself hold JSON columns, so this walks the chain.
-                if let Err(e) =
-                    Box::pin(self.drop_table_to_depth(&json.shadow_table, depth + 1, false)).await
-                {
+                let shadow = json.shadow_table.as_str();
+                let dropped = match self.has_table(shadow) {
+                    true => Box::pin(self.drop_table_to_depth(shadow, depth + 1, false)).await,
+                    // Nothing else would let go of what it holds.
+                    false => Box::pin(self.drop_unopened(shadow, false)).await,
+                };
+                if let Err(e) = dropped {
                     // The parent is already gone; failing here would report a
                     // drop that did happen as one that did not.
                     error!(

@@ -1599,7 +1599,19 @@ impl Database {
     /// none). A table created under the name since is left alone.
     async fn finish_committed_drop(&self, table: &str, incarnation: u128) -> io::Result<()> {
         if self.relation(table).is_none() {
-            return Ok(());
+            if !self.is_unopened(table) {
+                return Ok(());
+            }
+            // Its files cannot say whether it is the one: the intent stays
+            // for the start that opens it. Taken away here, the table the
+            // block dropped was back with its disk.
+            if incarnation != 0 {
+                return Err(io::Error::other(format!(
+                    "it is not open; the start that opens it drops it, or DROP TABLE {} FORCE does now",
+                    crate::core::rql::ctas::quote_ident(table)
+                )));
+            }
+            return self.drop_unopened(table, false).await.map(drop);
         }
         if incarnation != 0 && self.incarnation_of(table) != incarnation {
             info!("Not dropping \"{table}\": the table under that name is not the one a committed block dropped");

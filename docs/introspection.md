@@ -131,7 +131,8 @@ open (a storage location that is missing or not confirmed, a schema that cannot
 be read, a hash-partitioned table that was refused) and therefore hold it where
 it was when they were left: until such a table opens or is dropped the
 transaction status log grows (2 bits per transaction), and the server also logs
-a warning naming it every ten minutes. `partition_compaction_held_by` names the hash-partitioned
+a warning naming it every ten minutes. A table that is lost for good is dropped
+with `DROP TABLE <name> FORCE` ([storage-pools.md](storage-pools.md#a-table-that-is-not-open)). `partition_compaction_held_by` names the hash-partitioned
 tables whose map log is not compacted because torn-tail evidence
 (`<map log>.torn`) is still beside it: their map log grows until an operator
 examines and removes that file (the server logs it once per open, at the first

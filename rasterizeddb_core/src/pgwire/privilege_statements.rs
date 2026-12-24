@@ -8,6 +8,7 @@ use crate::core::rql::privileges::{self, AclRow, PrivilegeStatement, Target};
 /// Whether `name` is a relation: a table, a view or a sequence.
 async fn relation_exists(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> bool {
     database.has_table(name)
+        || database.is_unopened(name)
         || matches!(crate::core::rql::views::lookup(database, name, tx).await, Ok(Some(_)))
         // A SERIAL or identity column's sequence is a relation too: `pg_class`
         // lists it, so an ownership loop over `pg_class` names it.
@@ -877,13 +878,21 @@ where
 /// relations are not asked about (`privileges::engine_relation`): the
 /// catalogue guard keeps clients off its catalogues before this.
 pub(super) async fn check(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(&'static str, String)> {
+    // A drop that will be refused takes nothing of the table's with it, and
+    // this is asked before its grants and policies go.
+    let not_open = || {
+        let refusal = database.unopened_drop_refusal(stmt, state.transaction.is_some())?;
+        Some(("55000", refusal))
+    };
     if state.principal.may_administer() {
-        return None;
+        return not_open();
     }
     // What this session made for itself is its own, though the catalogue has
     // no owner for it.
     let own: Vec<&str> = state.own_tables.iter().chain(state.temp_tables.iter().map(|t| &t.real)).map(String::as_str).collect();
-    check_reading(database, state.principal.name.as_str(), state.current_tx(), stmt, &state.policy_reads, &own).await
+    let refused =
+        check_reading(database, state.principal.name.as_str(), state.current_tx(), stmt, &state.policy_reads, &own).await;
+    refused.or_else(not_open)
 }
 
 /// [`check`] of the client's table DDL that is run as statements the engine

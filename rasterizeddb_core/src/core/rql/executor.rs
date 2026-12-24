@@ -21227,7 +21227,15 @@ async fn drop_several_tables(sql: &str, each: &[String], database: &Arc<Database
             Err(e) => return ddl_error(&e),
         }
     }
-    let exists = |name: &str| database.has_table(name) || database.is_partitioned(name);
+    if each.iter().any(|one| crate::core::rql::lexer_alter::drop_is_forced(one)) {
+        return ddl_error("0A000: DROP TABLE ... FORCE names one table");
+    }
+    let applied = applied_here(database, tx);
+    let exists =
+        |name: &str| database.has_table(name) || database.is_partitioned(name) || applied && database.is_unopened(name);
+    if !applied && let Some(refusal) = names.iter().find_map(|(name, _)| database.unopened_needs_force(name)) {
+        return ddl_error(&format!("55000: {refusal}"));
+    }
     let mut present: Vec<String> = Vec::new();
     for (name, if_exists) in &names {
         if exists(name) {
@@ -21258,7 +21266,7 @@ async fn drop_several_tables(sql: &str, each: &[String], database: &Arc<Database
             Ok(owned) => owned,
             Err(e) => return ddl_error(&e),
         };
-        let response = Box::pin(execute_drop_table(&one, database)).await;
+        let response = Box::pin(execute_drop_table(&one, database, applied)).await;
         if response.first() == Some(&3) {
             return response;
         }
@@ -21269,7 +21277,26 @@ async fn drop_several_tables(sql: &str, each: &[String], database: &Arc<Database
     ddl_ok(0)
 }
 
-async fn execute_drop_table(sql: &str, database: &Arc<Database>) -> Vec<u8> {
+/// Whether `tx` applies what was committed on another node.
+fn applied_here(database: &Database, tx: TxId) -> bool {
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::raft_apply::is_applying(database.id, tx) {
+        return true;
+    }
+    database.replication.is_applying(tx)
+}
+
+/// The `DROP TABLE … FORCE` in `sql` as the other nodes are sent it.
+fn unforced_drop(sql: &str) -> String {
+    let name = crate::core::rql::lexer_alter::parse_drop_table(sql).map(|(name, _)| name).unwrap_or_default();
+    let cascade = if drop_table_cascades(sql) { " CASCADE" } else { "" };
+    format!("DROP TABLE IF EXISTS {}{cascade}", crate::core::rql::ctas::quote_ident(&name))
+}
+
+/// `forced`: a table that is not open goes too (`Database::drop_unopened`).
+/// The statement's `FORCE`, or a drop another node has committed: left in
+/// this node's catalogue, the table was back once its disk was.
+async fn execute_drop_table(sql: &str, database: &Arc<Database>, forced: bool) -> Vec<u8> {
     use crate::core::rql::lexer_alter;
 
     let (table_name, if_exists) = match lexer_alter::parse_drop_table(sql) {
@@ -21289,6 +21316,9 @@ async fn execute_drop_table(sql: &str, database: &Arc<Database>) -> Vec<u8> {
     {
         return ddl_error(&e);
     }
+    if !forced && let Some(refusal) = database.unopened_needs_force(&table_name) {
+        return ddl_error(&format!("55000: {refusal}"));
+    }
     // This transaction's own row locks on it would outlive it, keyed by a
     // name a table created next could take.
     if owner().is_some_and(|o| database.row_locks.txn_holds_rows_on(&table_name, o.owner.id())) {
@@ -21302,7 +21332,13 @@ async fn execute_drop_table(sql: &str, database: &Arc<Database>) -> Vec<u8> {
     if let Err(e) = crate::core::database::rewrite::point(database, "fkdrop_after_keys") {
         return ddl_error(&e);
     }
-    match database.drop_table(&table_name).await {
+    let mut dropped = database.drop_table(&table_name).await;
+    // After the open one of the name, when a `CREATE` made one beside it.
+    if forced && dropped.is_ok() && database.is_unopened(&table_name) {
+        let unopened = Box::pin(database.drop_unopened(&table_name, true)).await;
+        dropped = unopened.map(|gone| gone || matches!(dropped, Ok(true)));
+    }
+    match dropped {
         Ok(true) => ddl_ok(0),
         Ok(false) if if_exists => {
             no_table_notice(&table_name);
@@ -21326,11 +21362,12 @@ pub(crate) async fn drop_keys_naming(database: &Arc<Database>, table: &str) -> R
 /// Whether a `DROP TABLE` ends in `CASCADE`, PostgreSQL's request to drop
 /// what depends on the table too (`RESTRICT`, the default, refuses instead).
 fn drop_table_cascades(sql: &str) -> bool {
-    sql.trim()
-        .trim_end_matches(';')
-        .split_whitespace()
-        .next_back()
-        .is_some_and(|w| w.eq_ignore_ascii_case("CASCADE"))
+    let mut words = sql.trim().trim_end_matches(';').split_whitespace();
+    let mut last = words.next_back();
+    if last.is_some_and(|w| w.eq_ignore_ascii_case("FORCE")) && crate::core::rql::lexer_alter::drop_is_forced(sql) {
+        last = words.next_back();
+    }
+    last.is_some_and(|w| w.eq_ignore_ascii_case("CASCADE"))
 }
 
 /// The foreign keys of other tables that reference `table_name`, which a
@@ -21352,7 +21389,7 @@ fn drop_table_cascades(sql: &str) -> bool {
 async fn drop_dependent_foreign_keys(database: &Arc<Database>, table_name: &str, sql: &str) -> Result<(), String> {
     // A name no table has (`IF EXISTS`) has nothing depending on it, whatever
     // keys a plain table declared on it before it existed.
-    if !database.has_table(table_name) && !database.is_partitioned(table_name) {
+    if !database.has_table(table_name) && !database.is_partitioned(table_name) && !database.is_unopened(table_name) {
         return Ok(());
     }
     let mut dependents: Vec<(String, String)> = database
@@ -32058,7 +32095,8 @@ async fn execute_with_need_inner(
                 Ok(owned) => owned,
                 Err(e) => return ddl_error(&e),
             };
-            let response = Box::pin(execute_drop_table(sql, &database)).await;
+            let force = crate::core::rql::lexer_alter::drop_is_forced(sql);
+            let response = Box::pin(execute_drop_table(sql, &database, force || applied_here(&database, tx))).await;
             if response.first() != Some(&3) {
                 // The sequences go with the table. Without this a table dropped
                 // and recreated under the same name kept counting from where
@@ -32072,7 +32110,10 @@ async fn execute_with_need_inner(
                 if let Ok((name, _)) = crate::core::rql::lexer_alter::parse_drop_table(sql) {
                     crate::core::rql::sequence::forget_table_floors(database.id, &name);
                 }
-                note_write(&database, tx, depth, sql, None);
+                // The others drop the name whether or not it is open there
+                // (`applied_here`), and an older build does not read the word.
+                let unforced = force.then(|| unforced_drop(sql));
+                note_write(&database, tx, depth, unforced.as_deref().unwrap_or(sql), None);
             }
             response
         }
