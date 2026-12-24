@@ -700,11 +700,17 @@ impl Ctx<'_, '_> {
 
     /// Qualifies what the arguments of the function `text`, an item of a
     /// `FROM` list, read of the levels around its query. (What they read of
-    /// the items before it is `lateral::qualify_outer_columns`'.)
+    /// the items before it is `lateral::qualify_outer_columns`'.) Not the
+    /// names that `JSON_TABLE(… COLUMNS (id int …))` gives its own columns,
+    /// nor those in a `ROWS FROM (f() AS (id int))`.
     fn arguments(&mut self, text: &str, text_at: usize, outers: &[&Scope], before: &Scope) {
         let Some(open) = text.find('(').filter(|_| !outers.is_empty()) else { return };
+        if text[..open].trim_end().contains(char::is_whitespace) {
+            return;
+        }
         if let Some(close) = matching_close(text, open) {
-            self.walk(text_at + open + 1, text_at + close, before, outers);
+            let end = find_keyword(&text[..close], "COLUMNS", open + 1).unwrap_or(close);
+            self.walk(text_at + open + 1, text_at + end, before, outers);
         }
     }
 
@@ -972,7 +978,7 @@ impl Ctx<'_, '_> {
         let after = sql[end..].trim_start();
         // Qualified (`t.x`), a call, a typed literal (`date '…'`), a named
         // argument.
-        if after.starts_with('.') || after.starts_with('(') || after.starts_with('\'') || after.starts_with("=>") {
+        if after.starts_with('.') || after.starts_with('(') || after.starts_with('\'') || after.starts_with("=>") || after.starts_with(":=") {
             return None;
         }
         let before = sql[..start].trim_end();
@@ -1102,6 +1108,14 @@ mod tests {
             run("SELECT (SELECT g FROM (SELECT 1 AS q) z, generate_series(CAST((id) AS int), q) g LIMIT 1) FROM cu").as_deref(),
             Some("SELECT (SELECT g FROM (SELECT 1 AS q) z, generate_series(CAST((cu.id) AS int), q) g LIMIT 1) FROM cu")
         );
+        for kept in [
+            "SELECT (SELECT g FROM (SELECT 1 AS q) z, make_interval(id => 1) g) FROM cu",
+            "SELECT (SELECT g FROM (SELECT 1 AS q) z, make_interval(id := 1) g) FROM cu",
+            "SELECT (SELECT x.id FROM (SELECT 1 AS q) z, json_table('[]'::jsonb, '$[*]' COLUMNS (id int PATH '$.id')) x) FROM cu",
+            "SELECT (SELECT x.id FROM (SELECT 1 AS q) z, LATERAL ROWS FROM (json_to_record('{}') AS (id int)) x) FROM cu",
+        ] {
+            assert_eq!(run(kept), None, "{kept}");
+        }
         // Two levels out, past one that does not have it.
         assert_eq!(
             run("SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM ord WHERE EXISTS (SELECT 1 FROM item WHERE item.oid = ord.oid AND sku = name))")
