@@ -469,6 +469,35 @@ fn dir_under(root: &Path, store: &str) -> PathBuf {
     if apart.is_dir() || TAKEN.lock().get(&plain).is_some_and(|by| by != store) { apart } else { plain }
 }
 
+/// [`chain_dir`], held for `store` from now on: for files that are put there
+/// before a chain is open. Another database whose path gives the same name
+/// gets the other directory, and keeps it after a restart.
+pub fn claim_dir(store: &str) -> Result<PathBuf, String> {
+    match ledger_dir() {
+        Some(root) => claim_under(root, store),
+        None => Ok(chain_dir(store)),
+    }
+}
+
+fn claim_under(root: &Path, store: &str) -> Result<PathBuf, String> {
+    let store = store.trim_end_matches('/');
+    loop {
+        let dir = dir_under(root, store);
+        let mut taken = TAKEN.lock();
+        if taken.get(&dir).is_some_and(|by| by != store) {
+            continue;
+        }
+        taken.insert(dir.clone(), store.to_string());
+        drop(taken);
+        let at = |e: std::io::Error| format!("{}: {e}", dir.display());
+        std::fs::create_dir_all(&dir).map_err(at)?;
+        // It is by being there that the second one is told from the first.
+        #[cfg(unix)]
+        File::open(root).and_then(|d| d.sync_all()).map_err(at)?;
+        return Ok(dir);
+    }
+}
+
 /// Whether `store`'s chain shares a device with its data: an attacker or a
 /// failure that takes one takes both.
 pub fn same_device(store: &str) -> Option<bool> {
@@ -790,6 +819,21 @@ mod tests {
         std::fs::create_dir_all(&second).unwrap();
         TAKEN.lock().remove(&a);
         assert_eq!((dir_under(root, "/d/a_"), dir_under(root, "/d/a")), (second, a));
+    }
+
+    /// Files put into the directories of two such databases before either has
+    /// a chain open stay apart, after a restart too.
+    #[test]
+    fn a_claimed_directory_is_of_one_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ledger");
+        let first = claim_under(&root, "/d/a.b").unwrap();
+        let second = claim_under(&root, "/d/a_b").unwrap();
+        assert_ne!(first, second);
+        assert_eq!((claim_under(&root, "/d/a.b/").unwrap(), claim_under(&root, "/d/a_b").unwrap()), (first.clone(), second.clone()));
+        TAKEN.lock().retain(|d, _| !d.starts_with(&root));
+        assert_eq!((claim_under(&root, "/d/a_b").unwrap(), claim_under(&root, "/d/a.b").unwrap()), (second, first));
+        TAKEN.lock().retain(|d, _| !d.starts_with(&root));
     }
 
     #[test]

@@ -11,13 +11,13 @@
 //! What this node had itself is not thrown away: a key made while it led may
 //! be nowhere else.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 use rasterizeddb_core::core::ledger_hooks::{SidecarPart, is_key_file};
 
-use super::store::chain_dir;
+use super::store::{chain_dir, claim_dir};
 
 const CHAIN: &str = "chain.log";
 const AUDIT: &str = "vault-audit.log";
@@ -83,8 +83,11 @@ pub fn keys(store: &str) -> Result<Vec<(String, SidecarPart)>, String> {
 /// itself (`own`, directories, the newest last) back beside it. Under
 /// `RDB_LEDGER_DIR` its own are where they always were. Cut short, it is run
 /// again.
+///
+/// A key of a secret that was purged meanwhile may be among them. Which those
+/// are only the rows say: `vault::settle` destroys them once they are read.
 pub fn adopt(store: &str, shipped: &[PathBuf], own: &[PathBuf]) -> Result<(), String> {
-    let target = chain_dir(store);
+    let target = claim_dir(store)?;
     std::fs::create_dir_all(&target).map_err(at(&target))?;
     let elsewhere = !shipped.contains(&target);
     let come = |name: &str| shipped.iter().map(|d| d.join(name)).find(|p| p.is_file());
@@ -121,7 +124,6 @@ pub fn adopt(store: &str, shipped: &[PathBuf], own: &[PathBuf]) -> Result<(), St
         }
     }
 
-    let purged = purged(&target.join(AUDIT))?;
     let mut all: BTreeSet<String> = BTreeSet::new();
     for dir in shipped.iter().chain(own).chain([&target]) {
         all.extend(names(dir)?.into_iter().filter(|n| is_key_file(n)));
@@ -140,7 +142,7 @@ pub fn adopt(store: &str, shipped: &[PathBuf], own: &[PathBuf]) -> Result<(), St
                 None => own,
                 Some(theirs) => {
                     let (whole, left) =
-                        if name == REGISTRY { merged_registry(&theirs, &own) } else { merged_ring(&theirs, &own, &purged) };
+                        if name == REGISTRY { merged_registry(&theirs, &own) } else { merged_ring(&theirs, &own) };
                     if left {
                         let kept = format!("{name}.before-{before}");
                         put(&target, &kept, &mut own.as_bytes())?;
@@ -224,30 +226,6 @@ fn same(a: &Path, b: &Path) -> Result<bool, String> {
     }
 }
 
-/// The secrets the audit at `path` says were purged: a purge's promise is
-/// that they are never decrypted again.
-fn purged(path: &Path) -> Result<HashSet<String>, String> {
-    let file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
-        Err(e) => return Err(at(path)(e)),
-    };
-    let mut out = HashSet::new();
-    for line in std::io::BufReader::new(file).split(b'\n') {
-        let line = line.map_err(at(path))?;
-        let line = String::from_utf8_lossy(&line);
-        // `<time> PURGE <vault> '<name>' by <role>: …`
-        if let Some((_, rest)) = line.split_once(' ')
-            && let Some(rest) = rest.strip_prefix("PURGE ")
-            && let Some((_, rest)) = rest.split_once(" '")
-            && let Some((name, _)) = rest.split_once("' by ")
-        {
-            out.insert(name.to_string());
-        }
-    }
-    Ok(out)
-}
-
 fn unhex(s: &str) -> Option<String> {
     let b: Option<Vec<u8>> = (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect();
     String::from_utf8(b?).ok()
@@ -271,9 +249,9 @@ fn ring(text: &str) -> (Option<&str>, BTreeMap<(&str, &str), &str>) {
 }
 
 /// The keyring `theirs` with the keys only `own` has, and whether `own` has
-/// any that cannot go into it: one another provider wrapped, one that was
-/// purged there, or another key under the same name and version.
-fn merged_ring(theirs: &str, own: &str, purged: &HashSet<String>) -> (String, bool) {
+/// any that cannot go into it: one another provider wrapped, or another key
+/// under the same name and version.
+fn merged_ring(theirs: &str, own: &str) -> (String, bool) {
     let ((by, there), (own_by, here)) = (ring(theirs), ring(own));
     let mut whole = theirs.to_string();
     if !whole.is_empty() && !whole.ends_with('\n') {
@@ -283,7 +261,7 @@ fn merged_ring(theirs: &str, own: &str, purged: &HashSet<String>) -> (String, bo
     for ((name, version), wrapped) in here {
         match there.get(&(name, version)) {
             Some(w) => left |= *w != wrapped,
-            None if by == own_by && unhex(name).is_some_and(|n| !purged.contains(&n)) => {
+            None if by == own_by && unhex(name).is_some() => {
                 whole.push_str(&format!("{name} {version} {wrapped}\n"));
             }
             None => left = true,
@@ -386,11 +364,11 @@ mod tests {
         let elsewhere = std::env::var_os("RDB_LEDGER_DIR").is_some();
         let target = chain_dir(key);
         let theirs = format!("{}{}", line("db", 1, "aa"), line("db", 2, "bb"));
-        let mine = format!("{}{}{}", line("db", 1, "aa"), line("made-here", 1, "cc"), line("gone", 1, "dd"));
+        let mine = format!("{}{}{}", line("db", 1, "aa"), line("db", 2, "ff"), line("made-here", 1, "cc"));
         let col = |id: &str, table: &str| format!("{id} {} {} {} {} ee 0\n", hex(table), hex("c"), hex("v"), hex("k"));
         let shipped = [store.join("rdb_ledger"), root.join("keys-of-the-leader")];
         let keys_in = if elsewhere { &shipped[1] } else { &shipped[0] };
-        dir_with(&shipped[0], &[(CHAIN, "their chain"), (AUDIT, "7 PURGE v 'gone' by admin: 1 key(s) destroyed\n")]);
+        dir_with(&shipped[0], &[(CHAIN, "their chain"), (AUDIT, "7 GET v 'db' by admin\n")]);
         dir_with(keys_in, &[(RING, &theirs), (REGISTRY, &col("01", "t"))]);
         let was = if elsewhere { target.clone() } else { root.join("was") };
         let registry = format!("{}{}", col("01", "T"), col("02", "only_here"));
@@ -400,8 +378,8 @@ mod tests {
         adopt(key, &shipped, &own).unwrap();
         let check = || {
             assert_eq!(read(target.join(CHAIN)), "their chain");
-            assert!(read(target.join(AUDIT)).starts_with("7 PURGE"));
-            // Its own key too, but not one that was purged there.
+            assert!(read(target.join(AUDIT)).starts_with("7 GET"));
+            // Its own key too, but not another one under the same name.
             assert_eq!(read(target.join(RING)), format!("{theirs}{}", line("made-here", 1, "cc")));
             assert_eq!(read(target.join(REGISTRY)), format!("{}{}", col("01", "t"), col("02", "only_here")));
             assert_eq!(read(target.join("signing.key")), "mine");
@@ -419,16 +397,41 @@ mod tests {
         check();
     }
 
+    /// Two databases whose paths give one name under `RDB_LEDGER_DIR`: each
+    /// has its own chain after both came with one snapshot.
+    #[test]
+    fn copied_databases_do_not_share_a_ledger_directory() {
+        const CHILD: &str = "RDB_TEST_MEMBER_ADOPTS_TWO";
+        let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            let dir = tempfile::tempdir().unwrap();
+            let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+            c.args(["--exact", "ledger::member::tests::copied_databases_do_not_share_a_ledger_directory", "--nocapture"]);
+            let out = c.env(CHILD, dir.path()).env("RDB_LEDGER_DIR", dir.path().join("ledger")).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        };
+        let stores = ["a.b", "a_b"].map(|db| root.join("data").join(db));
+        for store in &stores {
+            let files = store.join("rdb_ledger");
+            dir_with(&files, &[(CHAIN, store.to_str().unwrap()), (REGISTRY, store.to_str().unwrap())]);
+            adopt(store.to_str().unwrap(), &[files], &[]).unwrap();
+        }
+        for store in &stores {
+            let dir = chain_dir(store.to_str().unwrap());
+            assert_eq!(names(&dir).unwrap(), [CHAIN, REGISTRY], "nothing of another one");
+            assert_eq!(read(dir.join(CHAIN)), store.to_str().unwrap());
+        }
+    }
+
     /// Keys another provider wrapped, or others under the same name, do not
     /// go into the leader's keyring.
     #[test]
     fn keys_that_do_not_go_together_are_kept_apart() {
-        let none = HashSet::new();
         let theirs = format!("provider pkcs11:a\n{}", line("db", 1, "aa"));
         let own = format!("provider pkcs11:b\n{}{}", line("db", 1, "aa"), line("x", 1, "bb"));
-        assert_eq!(merged_ring(&theirs, &own, &none), (theirs.clone(), true));
+        assert_eq!(merged_ring(&theirs, &own), (theirs.clone(), true));
         let other = format!("provider pkcs11:a\n{}", line("db", 1, "ff"));
-        assert_eq!(merged_ring(&theirs, &other, &none), (theirs.clone(), true));
-        assert_eq!(merged_ring(&theirs, &theirs, &none), (theirs.clone(), false));
+        assert_eq!(merged_ring(&theirs, &other), (theirs.clone(), true));
+        assert_eq!(merged_ring(&theirs, &theirs), (theirs.clone(), false));
     }
 }

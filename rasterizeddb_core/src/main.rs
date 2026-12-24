@@ -3152,6 +3152,12 @@ fn main() -> std::io::Result<()> {
                     eprintln!("the raft snapshot just installed: {e}");
                     std::process::exit(2);
                 }
+                if let Some(root) = args.location.as_deref()
+                    && let Err(e) = rasterizeddb_core::core::shard::raft_snapshot::settle_vaults(std::path::Path::new(root), &catalog).await
+                {
+                    eprintln!("the vaults of the raft snapshot just installed: {e}");
+                    std::process::exit(2);
+                }
                 if restored.snapshot.is_some()
                     && let Err(e) = rasterizeddb_core::core::shard::raft_snapshot::drop_prepared_once(
                         std::path::Path::new(args.location.as_deref().unwrap_or(".")),

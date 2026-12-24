@@ -36,13 +36,13 @@
 //! keeps what its followers still need, unless one is far behind (it will
 //! take a snapshot). `--raft-log-keep 0` turns compaction off.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use rasterizeddb_raft::{Index, NodeId};
 use crate::core::fips::Sha256;
-use crate::core::ledger_hooks::{SIDECAR_SUBDIR, SidecarPart, is_key_file, sidecar_dir};
+use crate::core::ledger_hooks::{SIDECAR_SUBDIR, SidecarPart, claim_sidecar_dir, default_sidecar_dir, is_key_file, sidecar_dir};
 
 /// The tag of a chunk request on the Raft link: never a Raft message's
 /// first byte (the codec's tags are small).
@@ -66,6 +66,9 @@ const RETIRED_DIR: &str = "retired";
 /// ([`adopt_ledgers`]), and what this node's own data had of them.
 const ADOPT: &str = "installed.ledgers";
 const OWN_LEDGERS: &str = "ledgers.own";
+/// An install whose vaults' keys are still to be held against their rows
+/// ([`settle_vaults`]).
+const SETTLE: &str = "installed.vaults";
 const COMPLETE: &str = ".complete";
 /// In a snapshot, beside the databases: which snapshot, and where the leader's
 /// own transaction ids begin in each database ([`Installed::floors`]).
@@ -86,7 +89,10 @@ pub enum SnapData {
     /// A local compaction's: the machine's point only.
     Point { point: Vec<u8> },
     /// One to send: where to fetch the copy, and the point.
-    Transfer { id: String, source: NodeId, source_root: String, point: Vec<u8>, files: Vec<FileEntry> },
+    /// `beside`: the ledger files that go where the replica keeps its own.
+    /// Last in the descriptor, where an older build does not look: it would
+    /// put them with its data, wherever it keeps its own.
+    Transfer { id: String, source: NodeId, source_root: String, point: Vec<u8>, files: Vec<FileEntry>, beside: Vec<FileEntry> },
 }
 
 struct W(Vec<u8>);
@@ -108,6 +114,14 @@ impl W {
         for (name, at) in all {
             self.bytes(name.as_bytes());
             self.u64(*at);
+        }
+    }
+    fn files(&mut self, files: &[FileEntry]) {
+        self.u64(files.len() as u64);
+        for f in files {
+            self.bytes(f.path.as_bytes());
+            self.u64(f.len);
+            self.0.extend_from_slice(&f.sha256);
         }
     }
 }
@@ -141,6 +155,20 @@ impl R<'_> {
         let n = self.u64()?;
         (0..n).map(|_| Ok((self.string()?, self.u64()?))).collect::<Result<_, String>>().map(Some)
     }
+    fn files(&mut self) -> Result<Vec<FileEntry>, String> {
+        let n = self.u64()?;
+        let mut files = Vec::with_capacity(n.min(1 << 16) as usize);
+        for _ in 0..n {
+            let path = self.string()?;
+            let len = self.u64()?;
+            let sha256: [u8; 32] = self.take(32)?.try_into().unwrap();
+            if !safe_relative(&path) {
+                return Err(format!("a raft snapshot names an unsafe path: {path:?}"));
+            }
+            files.push(FileEntry { path, len, sha256 });
+        }
+        Ok(files)
+    }
     fn string(&mut self) -> Result<String, String> {
         String::from_utf8(self.bytes()?).map_err(|_| "a raft snapshot descriptor holds a name that is not UTF-8".to_string())
     }
@@ -155,17 +183,15 @@ impl SnapData {
                 w.u8(0);
                 w.bytes(point);
             }
-            SnapData::Transfer { id, source, source_root, point, files } => {
+            SnapData::Transfer { id, source, source_root, point, files, beside } => {
                 w.u8(1);
                 w.bytes(id.as_bytes());
                 w.u64(*source);
                 w.bytes(source_root.as_bytes());
                 w.bytes(point);
-                w.u64(files.len() as u64);
-                for f in files {
-                    w.bytes(f.path.as_bytes());
-                    w.u64(f.len);
-                    w.0.extend_from_slice(&f.sha256);
+                w.files(files);
+                if !beside.is_empty() {
+                    w.files(beside);
                 }
             }
         }
@@ -193,18 +219,9 @@ impl SnapData {
                 let source = r.u64()?;
                 let source_root = r.string()?;
                 let point = r.bytes()?;
-                let n = r.u64()?;
-                let mut files = Vec::with_capacity(n.min(1 << 16) as usize);
-                for _ in 0..n {
-                    let path = r.string()?;
-                    let len = r.u64()?;
-                    let sha256: [u8; 32] = r.take(32)?.try_into().unwrap();
-                    if !safe_relative(&path) {
-                        return Err(format!("a raft snapshot names an unsafe path: {path:?}"));
-                    }
-                    files.push(FileEntry { path, len, sha256 });
-                }
-                SnapData::Transfer { id, source, source_root, point, files }
+                let files = r.files()?;
+                let beside = if r.1 < b.len() { r.files()? } else { Vec::new() };
+                SnapData::Transfer { id, source, source_root, point, files, beside }
             }
             k => return Err(format!("a raft snapshot descriptor of kind {k}")),
         };
@@ -370,12 +387,13 @@ pub async fn build(
     w.marks(&own);
     std::fs::write(out.join(FLOORS), &w.0).map_err(io_err(&out))?;
     let (out2, id2) = (out.clone(), id.clone());
-    let (files, beside) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+    let (files, listed, beside) = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let mut files = Vec::new();
         for path in walk(&out2)? {
             let (len, sha256) = sha_of(&out2.join(&path))?;
             files.push(FileEntry { path, len, sha256 });
         }
+        let mut listed = Vec::new();
         for (path, part) in &beside {
             let (len, sha256) = match part {
                 SidecarPart::Bytes(b) => (b.len() as u64, sha_of_reader(b.as_slice()).map_err(|e| e.to_string())?.1),
@@ -388,17 +406,17 @@ pub async fn build(
                     (read, sha256)
                 }
             };
-            files.push(FileEntry { path: path.clone(), len, sha256 });
+            listed.push(FileEntry { path: path.clone(), len, sha256 });
         }
-        Ok((files, beside))
+        Ok((files, listed, beside))
     })
     .await
     .map_err(|e| e.to_string())??;
-    let bytes: u64 = files.iter().map(|f| f.len).sum();
-    log::info!("raft snapshot {id2} built at index {index}: {} databases, {} files, {bytes} bytes", names.len(), files.len());
-    let served = files.iter().map(|f| (f.path.clone(), f.len)).collect();
+    let bytes: u64 = files.iter().chain(&listed).map(|f| f.len).sum();
+    log::info!("raft snapshot {id2} built at index {index}: {} databases, {} files, {bytes} bytes", names.len(), files.len() + listed.len());
+    let served = files.iter().chain(&listed).map(|f| (f.path.clone(), f.len)).collect();
     BUILT.lock().unwrap().insert(id.clone(), Built { dir: out, files: served, beside });
-    Ok(SnapData::Transfer { id, source: node, source_root: root.to_string_lossy().into_owned(), point, files }.encode())
+    Ok(SnapData::Transfer { id, source: node, source_root: root.to_string_lossy().into_owned(), point, files, beside: listed }.encode())
 }
 
 #[cfg(not(feature = "db_branching"))]
@@ -502,17 +520,75 @@ fn keys_outside(store: &Path) -> Option<PathBuf> {
     Some(dir.with_file_name(name))
 }
 
+/// The database directory of a ledger file `path` of a snapshot.
+fn ledger_store(root: &Path, path: &str) -> Option<PathBuf> {
+    match path.split('/').collect::<Vec<_>>()[..] {
+        [SIDECAR_SUBDIR, _] => Some(root.to_path_buf()),
+        [db, SIDECAR_SUBDIR, _] => Some(root.join(db)),
+        _ => None,
+    }
+}
+
+/// What of this node's root holds the ledger files of `stores`, when they are
+/// kept elsewhere (`dir_of`, [`sidecar_dir`]) but still under the root: an
+/// install leaves it. Refused where a database's directory holds them, which
+/// goes with the old data.
+fn ledgers_in_root(root: &Path, stores: &BTreeSet<PathBuf>, dir_of: impl Fn(&Path) -> PathBuf) -> Result<BTreeSet<String>, String> {
+    use crate::core::database::copy_check::STATUS_FILE;
+    // Neither need be there yet, nor be spelled alike.
+    fn real(p: &Path) -> PathBuf {
+        let p = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+        p.ancestors()
+            .find_map(|a| Some(a.canonicalize().ok()?.join(p.strip_prefix(a).ok()?)))
+            .unwrap_or_else(|| p.clone())
+    }
+    let base = real(root);
+    let mut kept = BTreeSet::new();
+    for store in stores {
+        let dir = dir_of(store);
+        if dir == default_sidecar_dir(&store.to_string_lossy()) {
+            continue;
+        }
+        let dir = real(&dir);
+        let Ok(rest) = dir.strip_prefix(&base) else { continue };
+        let Some(first) = rest.components().next().map(|c| c.as_os_str().to_string_lossy().into_owned()) else { continue };
+        let at = root.join(&first);
+        if stores.contains(&at) || at.join(STATUS_FILE).is_file() {
+            return Err(format!(
+                "this node keeps its ledger files in {}, inside the directory of database {first}, which a raft \
+                 snapshot replaces: set RDB_LEDGER_DIR (or `ledger_dir`) to a directory outside {} and move them there",
+                dir.display(),
+                root.display()
+            ));
+        }
+        if rest.components().count() == 1 {
+            kept.insert(format!("{first}.incoming"));
+        }
+        kept.insert(first);
+    }
+    Ok(kept)
+}
+
+/// Every database directory of a snapshot with `files`, and of this node.
+fn stores_of<'a>(root: &Path, files: impl Iterator<Item = &'a FileEntry>) -> Result<BTreeSet<PathBuf>, String> {
+    use crate::core::database::copy_check::STATUS_FILE;
+    let mut stores: BTreeSet<PathBuf> =
+        files.filter_map(|f| f.path.split_once('/')).map(|(db, _)| root.join(db)).chain([root.to_path_buf()]).collect();
+    stores.remove(&root.join(SIDECAR_SUBDIR));
+    for e in std::fs::read_dir(root).map_err(io_err(root))?.flatten() {
+        if e.path().join(STATUS_FILE).is_file() {
+            stores.insert(e.path());
+        }
+    }
+    Ok(stores)
+}
+
 /// Where the fetched file `path` of a snapshot goes: into `dir`, but keys.
 fn place(root: &Path, dir: &Path, path: &str) -> PathBuf {
-    let parts: Vec<&str> = path.split('/').collect();
-    let (store, name) = match parts[..] {
-        [SIDECAR_SUBDIR, name] => (root.to_path_buf(), name),
-        [db, SIDECAR_SUBDIR, name] => (root.join(db), name),
-        _ => return dir.join(path),
-    };
-    match keys_outside(&store) {
-        Some(outside) if is_key_file(name) => outside.join(name),
-        _ => dir.join(path),
+    let name = path.rsplit('/').next().unwrap_or(path);
+    match ledger_store(root, path).filter(|_| is_key_file(name)).and_then(|store| keys_outside(&store)) {
+        Some(outside) => outside.join(name),
+        None => dir.join(path),
     }
 }
 
@@ -520,7 +596,7 @@ fn place(root: &Path, dir: &Path, path: &str) -> PathBuf {
 /// directory, verifying each, then points the copies' storage at this
 /// node's own root. Idempotent: a file already held whole is kept.
 pub async fn fetch(root: &Path, from: NodeId, data: &[u8], ask: ChunkFetcher) -> Result<(), String> {
-    let Some(SnapData::Transfer { id, source_root, files, .. }) = SnapData::decode(data)? else {
+    let Some(SnapData::Transfer { id, source_root, files, beside, .. }) = SnapData::decode(data)? else {
         return Err("a raft snapshot with nothing to fetch".into());
     };
     let dir = incoming(root, &id);
@@ -535,19 +611,21 @@ pub async fn fetch(root: &Path, from: NodeId, data: &[u8], ask: ChunkFetcher) ->
             }
         }
     }
-    let total: u64 = files.iter().map(|f| f.len).sum();
-    log::info!("raft snapshot {id}: fetching {} files, {total} bytes, from node {from}", files.len());
+    let total: u64 = files.iter().chain(&beside).map(|f| f.len).sum();
+    log::info!("raft snapshot {id}: fetching {} files, {total} bytes, from node {from}", files.len() + beside.len());
     let started = std::time::Instant::now();
+    // Each its own directory before anything goes there: the paths of two
+    // databases can give one name.
+    for store in files.iter().chain(&beside).filter_map(|f| ledger_store(root, &f.path)).collect::<BTreeSet<_>>() {
+        claim_sidecar_dir(&store.to_string_lossy())?;
+    }
+    let stores = stores_of(root, files.iter().chain(&beside))?;
+    ledgers_in_root(root, &stores, |s| sidecar_dir(&s.to_string_lossy()))?;
     // Keys of a fetch that came to nothing: not this snapshot's.
-    let stores: std::collections::BTreeSet<PathBuf> = files
-        .iter()
-        .map(|f| f.path.split_once('/').map_or_else(|| root.to_path_buf(), |(db, _)| root.join(db)))
-        .chain([root.to_path_buf()])
-        .collect();
     for old in stores.iter().filter_map(|s| keys_outside(s)).filter(|d| d.is_dir()) {
         std::fs::remove_dir_all(&old).map_err(io_err(&old))?;
     }
-    for f in &files {
+    for f in files.iter().chain(&beside) {
         let dest = place(root, &dir, &f.path);
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent).map_err(io_err(parent))?;
@@ -603,9 +681,12 @@ pub async fn fetch(root: &Path, from: NodeId, data: &[u8], ask: ChunkFetcher) ->
 /// `issued`: per database, by directory relative to the root (empty: the
 /// root), an id past every one this node has issued.
 pub fn record_install(root: &Path, index: Index, data: &[u8], issued: &HashMap<String, u64>) -> Result<(), String> {
-    let Some(SnapData::Transfer { id, source, .. }) = SnapData::decode(data)? else {
+    let Some(SnapData::Transfer { id, source, files, beside, .. }) = SnapData::decode(data)? else {
         return Err("a raft snapshot with no data to install".into());
     };
+    // Said here: the start that installs does not know where they are.
+    let stores = stores_of(root, files.iter().chain(&beside))?;
+    let ledgers = ledgers_in_root(root, &stores, |s| sidecar_dir(&s.to_string_lossy()))?;
     if !incoming(root, &id).join(COMPLETE).is_file() {
         return Err(format!("raft snapshot {id} is not fetched whole"));
     }
@@ -614,6 +695,7 @@ pub fn record_install(root: &Path, index: Index, data: &[u8], issued: &HashMap<S
     w.u64(source);
     w.u64(index);
     w.marks(issued);
+    w.marks(&ledgers.into_iter().map(|name| (name, 0)).collect());
     write_durably(&raft_dir(root), INSTALL, &w.0)
 }
 
@@ -684,9 +766,6 @@ impl Installed {
 /// `clone`: this node copies another shard, whose place in the cluster it
 /// does not take: its own map, epoch and ranges stay ([`OF_THE_SHARD`]).
 pub fn finish_install(root: &Path, clone: bool) -> Result<bool, String> {
-    let kept = |name: &std::ffi::OsStr| {
-        KEPT.iter().any(|k| name == *k) || (clone && OF_THE_SHARD.iter().any(|k| name == *k))
-    };
     let rdir = raft_dir(root);
     let rec = match std::fs::read(rdir.join(INSTALL)) {
         Ok(b) => b,
@@ -698,6 +777,12 @@ pub fn finish_install(root: &Path, clone: bool) -> Result<bool, String> {
     let source = r.u64()?;
     let index = r.u64()?;
     let issued = r.marks()?.unwrap_or_default();
+    let ledgers = r.marks()?.unwrap_or_default();
+    let kept = |name: &std::ffi::OsStr| {
+        KEPT.iter().any(|k| name == *k)
+            || (clone && OF_THE_SHARD.iter().any(|k| name == *k))
+            || ledgers.keys().any(|k| name == k.as_str())
+    };
     let staged = incoming(root, &id);
     let retired = rdir.join(RETIRED_DIR);
     if !rdir.join(SWAPPED).is_file() {
@@ -805,8 +890,33 @@ pub fn adopt_ledgers(root: &Path) -> Result<(), String> {
     if own.is_dir() {
         std::fs::remove_dir_all(&own).map_err(io_err(&own))?;
     }
-    std::fs::remove_file(rdir.join(ADOPT)).map_err(io_err(&rdir.join(ADOPT)))?;
+    std::fs::rename(rdir.join(ADOPT), rdir.join(SETTLE)).map_err(io_err(&rdir.join(ADOPT)))?;
     sync_dir(&rdir)
+}
+
+/// After [`adopt_ledgers`], with the catalogue open and before the group
+/// starts: the keys of secrets that were purged go. A key this node had
+/// itself, or that a member had which the purge did not reach, is among those
+/// just put together, and only the rows say.
+pub async fn settle_vaults(root: &Path, catalog: &crate::core::database::catalog::DatabaseCatalog) -> Result<(), String> {
+    use crate::core::database::relation::Relation;
+    let mark = raft_dir(root).join(SETTLE);
+    if !mark.is_file() || !crate::core::ledger_hooks::installed() {
+        return Ok(());
+    }
+    for db in catalog.all() {
+        let store = db.ledger_store();
+        for name in db.relation_names() {
+            let Some(Relation::Plain(table)) = db.relation(&name) else { continue };
+            if table.schema.special != crate::core::row::schema::SpecialTable::Vault {
+                continue;
+            }
+            let moment = db.ledger_moment();
+            let (rows, _) = table.ledger_rows(&store, &moment.visibility()).await.map_err(|e| format!("vault {name}: {e}"))?;
+            crate::core::ledger_hooks::settle_vault(&store, &table.schema, &rows).map_err(|e| format!("vault {name}: {e}"))?;
+        }
+    }
+    std::fs::remove_file(&mark).map_err(io_err(&mark))
 }
 
 /// The leader's [`FLOORS`]; none from an older build's, or left by another
@@ -1126,8 +1236,15 @@ mod tests {
             source_root: "/data".into(),
             point: vec![1, 2, 3],
             files: vec![FileEntry { path: "shop/t.db".into(), len: 9, sha256: [7; 32] }],
+            beside: vec![],
         };
-        assert_eq!(SnapData::decode(&t.encode()).unwrap(), Some(t));
+        assert_eq!(SnapData::decode(&t.encode()).unwrap(), Some(t.clone()));
+        // The keys come after all an older build reads, which leaves them.
+        let mut with_keys = t.clone();
+        let SnapData::Transfer { beside, .. } = &mut with_keys else { unreachable!() };
+        beside.push(FileEntry { path: "shop/rdb_ledger/encrypted_columns".into(), len: 3, sha256: [8; 32] });
+        assert!(with_keys.encode().starts_with(&t.encode()));
+        assert_eq!(SnapData::decode(&with_keys.encode()).unwrap(), Some(with_keys));
         let p = SnapData::Point { point: vec![] };
         assert_eq!(SnapData::decode(&p.encode()).unwrap(), Some(p));
         assert_eq!(SnapData::decode(&[]).unwrap(), None);
@@ -1138,8 +1255,12 @@ mod tests {
                 source_root: "/r".into(),
                 point: vec![],
                 files: vec![FileEntry { path: bad.into(), len: 0, sha256: [0; 32] }],
+                beside: vec![],
             };
             assert!(SnapData::decode(&t.encode()).is_err(), "{bad:?} accepted");
+            let SnapData::Transfer { id, source, source_root, point, files, .. } = t else { unreachable!() };
+            let t = SnapData::Transfer { id, source, source_root, point, files: vec![], beside: files };
+            assert!(SnapData::decode(&t.encode()).is_err(), "{bad:?} accepted beside the data");
         }
     }
 
@@ -1195,6 +1316,7 @@ mod tests {
             source_root: leader.path().to_string_lossy().into_owned(),
             point: vec![],
             files,
+            beside: vec![],
         }
         .encode();
         let replica = tempfile::tempdir().unwrap();
@@ -1247,7 +1369,7 @@ mod tests {
             std::fs::write(staged.join(FLOORS), &w.0).unwrap();
         }
         std::fs::write(staged.join(COMPLETE), b"").unwrap();
-        let data = SnapData::Transfer { id: id.into(), source: 2, source_root: "/2".into(), point: vec![], files: vec![] };
+        let data = SnapData::Transfer { id: id.into(), source: 2, source_root: "/2".into(), point: vec![], files: vec![], beside: vec![] };
         record_install(root, 42, &data.encode(), issued).unwrap();
         last
     }
@@ -1384,6 +1506,39 @@ mod tests {
                 assert_eq!(std::fs::read_to_string(kept.join("vault-1.keys")).unwrap(), format!("{db}{run}"));
             }
         }
+    }
+
+    /// A ledger directory of its own inside the data root is not old data:
+    /// an install leaves it, with the keys that wait there. Inside a
+    /// database's directory it would go, and is refused.
+    #[test]
+    fn a_ledger_directory_inside_the_root_outlives_an_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let stores: BTreeSet<PathBuf> = [root.to_path_buf(), root.join("shop")].into();
+        let under = |at: PathBuf| move |s: &Path| at.join(s.file_name().unwrap());
+        let none = BTreeSet::new();
+        assert_eq!(ledgers_in_root(root, &stores, |s| s.join(SIDECAR_SUBDIR)).unwrap(), none, "with the data");
+        assert_eq!(ledgers_in_root(root, &stores, under(root.with_extension("other"))).unwrap(), none);
+        assert!(ledgers_in_root(root, &stores, under(root.join("shop/ledger"))).unwrap_err().contains("database shop"));
+        let kept = ledgers_in_root(root, &stores, under(root.join("ledger"))).unwrap();
+        assert_eq!(kept, ["ledger".to_string()].into());
+
+        std::fs::create_dir_all(root.join("ledger/d_shop.incoming")).unwrap();
+        std::fs::write(root.join("ledger/d_shop.incoming/k"), b"key").unwrap();
+        std::fs::create_dir_all(root.join("old")).unwrap();
+        staged_copy(root, "s", 3, None, &HashMap::new());
+        // As `record_install` writes it on a node that keeps them there.
+        let mut w = W(Vec::new());
+        w.bytes(b"s");
+        w.u64(2);
+        w.u64(42);
+        w.marks(&HashMap::new());
+        w.marks(&kept.into_iter().map(|name| (name, 0)).collect());
+        write_durably(&raft_dir(root), INSTALL, &w.0).unwrap();
+        assert!(finish_install(root, false).unwrap());
+        assert_eq!(std::fs::read(root.join("ledger/d_shop.incoming/k")).unwrap(), b"key");
+        assert!(!root.join("old").exists());
     }
 
     /// A clone's install keeps the clone's own place in the cluster; a

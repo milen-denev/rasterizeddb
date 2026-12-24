@@ -213,6 +213,18 @@ pub trait LedgerHooks: Send + Sync + 'static {
         Ok(())
     }
 
+    /// The directory of [`Self::sidecar_dir`], kept for `store` from now on:
+    /// files are about to be put there before its database opens.
+    fn claim_sidecar_dir(&self, store: &str) -> Result<std::path::PathBuf, String> {
+        Ok(self.sidecar_dir(store))
+    }
+
+    /// The rows of the vault `table`, once after [`Self::adopt_sidecars`]:
+    /// the keys of the secrets they say were purged are destroyed.
+    fn settle_vault(&self, _store: &str, _table: &TableSchema, _rows: &[(i64, Vec<(u32, Vec<u8>)>)]) -> Result<(), String> {
+        Ok(())
+    }
+
     /// The highest transaction id `store`'s chain names, read by
     /// [`Self::database_opened`]. The database never hands that id or one
     /// below it out again: a point-in-time restore or a promoted standby
@@ -339,6 +351,12 @@ impl<T: LedgerHooks> LedgerHooks for &'static T {
     }
     fn adopt_sidecars(&self, store: &str, shipped: &[std::path::PathBuf], own: &[std::path::PathBuf]) -> Result<(), String> {
         (**self).adopt_sidecars(store, shipped, own)
+    }
+    fn claim_sidecar_dir(&self, store: &str) -> Result<std::path::PathBuf, String> {
+        (**self).claim_sidecar_dir(store)
+    }
+    fn settle_vault(&self, store: &str, table: &TableSchema, rows: &[(i64, Vec<(u32, Vec<u8>)>)]) -> Result<(), String> {
+        (**self).settle_vault(store, table, rows)
     }
     fn highest_chained_tx(&self, store: &str) -> Option<TxId> {
         (**self).highest_chained_tx(store)
@@ -539,6 +557,16 @@ pub fn member_keys(store: &str) -> Result<Vec<(String, SidecarPart)>, String> {
 /// [`LedgerHooks::adopt_sidecars`]; a no-op without installed hooks.
 pub fn adopt_sidecars(store: &str, shipped: &[std::path::PathBuf], own: &[std::path::PathBuf]) -> Result<(), String> {
     HOOKS.get().map_or(Ok(()), |h| h.adopt_sidecars(store, shipped, own))
+}
+
+/// [`LedgerHooks::claim_sidecar_dir`]; [`sidecar_dir`] without installed hooks.
+pub fn claim_sidecar_dir(store: &str) -> Result<std::path::PathBuf, String> {
+    HOOKS.get().map_or_else(|| Ok(default_sidecar_dir(store)), |h| h.claim_sidecar_dir(store))
+}
+
+/// [`LedgerHooks::settle_vault`]; a no-op without installed hooks.
+pub fn settle_vault(store: &str, table: &TableSchema, rows: &[(i64, Vec<(u32, Vec<u8>)>)]) -> Result<(), String> {
+    HOOKS.get().map_or(Ok(()), |h| h.settle_vault(store, table, rows))
 }
 
 /// [`LedgerHooks::highest_chained_tx`]; `None` without installed hooks.

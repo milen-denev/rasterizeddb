@@ -29,6 +29,7 @@ pub struct SpecialCreate {
 /// sealed value in `value` (base64 of nonce, ciphertext and tag: ciphertext
 /// only, ever). A state change (`disabled`, `active`, `deleted`) is a row
 /// with `version` 0 and no value. The newest row of a name says its state.
+/// A purge's row (`purged`) names in `tags` the newest version it is of.
 /// Times are microseconds since the epoch, 0 for none.
 pub const VAULT_COLUMNS: &str = "(\
     name TEXT NOT NULL, \
