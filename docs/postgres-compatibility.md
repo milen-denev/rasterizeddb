@@ -1149,9 +1149,9 @@ What is refused with 0A000:
   written: declare it `VOLATILE`;
 - a function whose body has a `WITH`, or is PL/pgSQL that cannot be written as
   one query;
-- while the table is replicated and has rows: such an `ALTER … USING`, `ADD
-  COLUMN … GENERATED` and `SET EXPRESSION`. Add a plain column and fill it
-  with an `UPDATE`;
+- while the table is replicated: such an `ALTER … USING` and `SET EXPRESSION`,
+  and `ADD COLUMN … GENERATED` once it has rows. Add a plain column and fill
+  it with an `UPDATE`;
 - more than 100,000 different sets of arguments in one `ALTER TABLE`;
 - the `WHERE` of a unique index;
 - an `UPDATE` of several rows by an embedded program that runs without a
