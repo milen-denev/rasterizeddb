@@ -666,6 +666,11 @@ element, by any of the match operators or words, and an array may stand in
 parentheses of its own (`x = ANY ((ARRAY[1, 2])::int[])`). A match over an array
 column or a subquery's rows (`s LIKE ANY (patterns)`) is refused.
 
+`generate_series` has no most rows. With a `LIMIT` alone it is made as far as
+that reads, and `count`, `sum`, `avg`, `min` and `max` over it are computed
+500,000 rows at a time; in any other statement its rows are held in memory, and
+one the server has no room for fails with `53200`.
+
 A `LATERAL` subquery may be a set operation, name the outer columns without
 their table, and stand in the list of an `UPDATE … FROM` or a `DELETE … USING`.
 

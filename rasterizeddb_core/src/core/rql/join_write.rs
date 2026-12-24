@@ -136,8 +136,8 @@ pub(crate) fn computed_sources(clause: &str) -> Vec<ComputedSource> {
     let mut text = format!("SELECT 1 FROM {clause}");
     for index in 0..16usize {
         let Some(item) = crate::core::rql::table_functions::next_item(&text) else { break };
-        let Ok(computed) = crate::core::rql::table_functions::compute(&item) else { break };
-        out.push((item.alias.clone(), computed.columns.into_iter().map(|(name, _, sql_type)| (name, sql_type)).collect()));
+        let Ok(columns) = crate::core::rql::table_functions::declared(&item) else { break };
+        out.push((item.alias.clone(), columns.into_iter().map(|(name, _, sql_type)| (name, sql_type)).collect()));
         text.replace_range(item.start..item.end, &format!("__computed_{index}"));
     }
     out

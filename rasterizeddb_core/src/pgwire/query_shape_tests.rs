@@ -238,3 +238,39 @@ async fn lateral_items_in_every_form() {
     check("lateral_items_in_every_form", LATERAL_ITEMS_IN_EVERY_FORM_SETUP, LATERAL_ITEMS_IN_EVERY_FORM, LATERAL_ITEMS_IN_EVERY_FORM_REFUSED).await;
 }
 
+/// A series is made as far as a `LIMIT` reads it, and under aggregates a part at a time.
+const LONG_SERIES_ARE_READ_IN_PARTS_SETUP: &[&str] = &[
+    "CREATE TABLE sw (id int, v int)",
+    "INSERT INTO sw VALUES (1, 1), (2, 40), (3, 90)",
+];
+const LONG_SERIES_ARE_READ_IN_PARTS: &[Answer] = &[
+    ("SELECT g FROM generate_series(1, 10000) g LIMIT 3", "1 / 2 / 3"),
+    ("SELECT g FROM generate_series(1, 1000000000000) g LIMIT 3", "1 / 2 / 3"),
+    ("SELECT abs(g) + 1 AS x, 'k' FROM generate_series(5, -10000, -1) g LIMIT 2 OFFSET 7", "3|k / 4|k"),
+    ("SELECT * FROM generate_series(timestamp '2026-01-31', '2099-01-01', '1 month') WITH ORDINALITY t(d, n) LIMIT 3", "2026-01-31 00:00:00|1 / 2026-02-28 00:00:00|2 / 2026-03-28 00:00:00|3"),
+    ("SELECT x FROM generate_series(0.5, 10000, 0.25) x OFFSET 2 LIMIT 2", "1.00 / 1.25"),
+    ("SELECT count(*) FROM generate_series(1, 100) g", "100"),
+    ("SELECT count(*), count(g) AS n, sum(g), avg(g), min(g), max(g) FROM generate_series(1, 100) g", "100|100|5050|50.5000000000000000|1|100"),
+    ("SELECT sum(g) AS s, avg(g * 3) AS a, max(g) - 0 AS m FROM generate_series(1::bigint, 100) g", "5050|151.5000000000000000|100"),
+    ("SELECT sum(g), avg(g), max(g) FROM generate_series(1::bigint, 100, 3) g WHERE g % 2 = 0", "884|52.0000000000000000|100"),
+    ("SELECT count(*), sum(g), avg(g), min(g) FROM generate_series(1, 100) g WHERE g > 500", "0|NULL|NULL|NULL"),
+    ("SELECT count(*), min(d), max(d) FROM generate_series(date '2026-01-01', '2026-03-01', '1 day') d WHERE extract(dow FROM d) = 1", "8|2026-01-05 00:00:00+00|2026-02-23 00:00:00+00"),
+    ("SELECT count(*), sum(n), max(g) FROM generate_series(1, 50) WITH ORDINALITY s(g, n) WHERE n > 10", "40|1220|50"),
+    ("SELECT count(*), min(d) FROM generate_series(timestamp '2026-01-31', timestamp '2028-01-01', interval '1 month') d", "24|2026-01-31 00:00:00"),
+    ("SELECT count(DISTINCT g % 3), sum(g) FILTER (WHERE g > 3) FROM generate_series(1, 30) g", "3|459"),
+    ("SELECT sum(x), count(*) FROM generate_series(0.1, 5, 0.1) x", "127.5|50"),
+    ("SELECT g % 3 AS k, count(*) FROM generate_series(1, 31) g GROUP BY k ORDER BY k", "0|10 / 1|11 / 2|10"),
+    ("SELECT count(*), sum(sw.id) FROM generate_series(1, 60) g JOIN sw ON sw.v = g", "2|3"),
+    ("SELECT (SELECT count(*) FROM generate_series(1, 40) g) + id AS c FROM sw ORDER BY id", "41 / 42 / 43"),
+    ("SELECT count(*) FROM (SELECT g FROM generate_series(1, 33) g WHERE g > 3) q", "30"),
+    ("SELECT * FROM generate_series('2026-01-01', timestamptz '2026-01-02', '12 hours') d", "2026-01-01 00:00:00+00 / 2026-01-01 12:00:00+00 / 2026-01-02 00:00:00+00"),
+];
+const LONG_SERIES_ARE_READ_IN_PARTS_REFUSED: &[Refusal] =
+    &[("SELECT count(*) FROM generate_series(1, 5, 0) g", "22023", "step size cannot equal zero")];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn long_series_are_read_in_parts() {
+    let _small = crate::core::rql::long_series::SmallParts::new();
+    check("long_series_are_read_in_parts", LONG_SERIES_ARE_READ_IN_PARTS_SETUP, LONG_SERIES_ARE_READ_IN_PARTS, LONG_SERIES_ARE_READ_IN_PARTS_REFUSED).await;
+}
+

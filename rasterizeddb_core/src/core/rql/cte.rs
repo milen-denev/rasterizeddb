@@ -4694,6 +4694,85 @@ mod tests {
     }
 }
 
+/// Makes `temp` of the next rows of `filling`, `most` at most, and gives how
+/// many they were and the bytes the statement was charged. The table is held
+/// in memory, so what it takes is asked for.
+async fn fill_with(
+    filling: &mut crate::core::rql::table_functions::Filling,
+    most: u64,
+    temp: &str,
+    alias: &str,
+    database: &Arc<Database>,
+    temps: &mut Vec<String>,
+    tx: crate::core::mvcc::transaction::TxId,
+) -> Result<(u64, u64), String> {
+    /// A stored row of one short value, its version and its place. Measured.
+    const ROW_BYTES: u64 = 144;
+    let names: Vec<String> = filling.columns.iter().map(|(name, _, _)| crate::core::rql::ctas::quote_ident(name)).collect();
+    let definitions: Vec<String> = names.iter().zip(&filling.columns).map(|(name, column)| format!("{name} {}", column.2)).collect();
+    create_temporary(&format!("CREATE TABLE {} ({})", temp, definitions.join(", ")), database, tx)
+        .await
+        .map_err(|e| format!("could not materialise '{alias}': {e}"))?;
+    temps.push(temp.to_string());
+    let mut room = crate::core::large_memory::Growth::default();
+    let (mut given, mut bytes) = (0u64, 0u64);
+    while given < most {
+        crate::core::cancel::go_on()?;
+        let chunk = filling.next_rows(TABLE_AS_FILL_ROWS.min((most - given) as usize))?;
+        if chunk.is_empty() {
+            break;
+        }
+        given += chunk.len() as u64;
+        let more = chunk.iter().map(|row| ROW_BYTES + row.iter().map(|v| v.len() as u64).sum::<u64>()).sum::<u64>();
+        bytes += more;
+        room.reach(bytes)?;
+        crate::core::cancel::charge(more).map_err(|e| e.as_str().to_string())?;
+        let tuples: Vec<String> = chunk.iter().map(|row| format!("({})", row.join(", "))).collect();
+        crate::core::rql::executor::run_statement(
+            &format!("INSERT INTO {} ({}) VALUES {}", temp, names.join(", "), tuples.join(", ")),
+            database,
+            tx,
+        )
+        .await
+        .map_err(|e| format!("could not fill '{alias}': {e}"))?;
+    }
+    Ok((given, bytes))
+}
+
+/// The aggregates of `parts` over the rows of `filling`, a part of them in
+/// memory at a time: what is left of the statement reads the parts' own.
+async fn aggregated_in_parts(
+    item: &crate::core::rql::table_functions::Item,
+    filling: &mut crate::core::rql::table_functions::Filling,
+    parts: crate::core::rql::long_series::Parts,
+    database: &Arc<Database>,
+    temps: &mut Vec<String>,
+    tx: crate::core::mvcc::transaction::TxId,
+) -> Result<String, String> {
+    let partial = temp_name("parts", &parts.query, 0);
+    create_temporary(&format!("CREATE TABLE {partial} ({})", parts.definitions), database, tx)
+        .await
+        .map_err(|e| format!("could not materialise '{}': {e}", item.alias))?;
+    temps.push(partial.clone());
+    loop {
+        let part = temp_name("part", &parts.query, 1) + IN_ORDER;
+        let (given, bytes) = fill_with(filling, crate::core::rql::long_series::part_rows(), &part, &item.alias, database, temps, tx).await?;
+        if given > 0 {
+            let query = with_relation_at(&parts.query, parts.item.start, parts.item.end, &part, &item.alias);
+            crate::core::rql::executor::run_statement(&format!("INSERT INTO {partial} {query}"), database, tx).await?;
+        }
+        temps.retain(|t| *t != part);
+        drop_temps(database, std::slice::from_ref(&part), tx).await;
+        if let Some(statement) = crate::core::cancel::current() {
+            statement.give_back(bytes);
+        }
+        if given == 0 {
+            break;
+        }
+    }
+    Ok(format!("{} FROM {partial}", parts.whole))
+}
+
 /// Materialises every derived table — `FROM (SELECT …) alias` — into a
 /// temporary table and points the statement at it.
 ///
@@ -4816,8 +4895,8 @@ async fn materialize_derived_inner(
                 None => break,
             }
         }
-        let computed = match crate::core::rql::table_functions::compute_in(&item, database).await {
-            Ok(computed) => computed,
+        let mut filling = match crate::core::rql::table_functions::filling(&item, database).await {
+            Ok(filling) => filling,
             // A function over an earlier item's column is a `LATERAL` item,
             // with or without the word.
             Err(e) if crate::core::rql::lateral::is_outer_reference_refusal(&e) => {
@@ -4826,28 +4905,18 @@ async fn materialize_derived_inner(
             }
             Err(e) => return Err(e),
         };
-        let temp = temp_name(&item.alias, &current, 100 + index) + IN_ORDER;
-        let definitions: Vec<String> = computed
-            .columns
-            .iter()
-            .map(|(name, _, sql_type)| format!("{} {}", crate::core::rql::ctas::quote_ident(name), sql_type))
-            .collect();
-        create_temporary(&format!("CREATE TABLE {} ({})", temp, definitions.join(", ")), database, tx)
-            .await
-            .map_err(|e| format!("could not materialise '{}': {}", item.alias, e))?;
-        temps.push(temp.clone());
-        let names: Vec<String> =
-            computed.columns.iter().map(|(name, _, _)| crate::core::rql::ctas::quote_ident(name)).collect();
-        for chunk in computed.rows.chunks(TABLE_AS_FILL_ROWS) {
-            let tuples: Vec<String> = chunk.iter().map(|row| format!("({})", row.join(", "))).collect();
-            crate::core::rql::executor::run_statement(
-                &format!("INSERT INTO {} ({}) VALUES {}", temp, names.join(", "), tuples.join(", ")),
-                database,
-                tx,
-            )
-            .await
-            .map_err(|e| format!("could not fill '{}': {}", item.alias, e))?;
+        if let Some(most) = crate::core::rql::long_series::most_rows(&current, &item) {
+            filling.stop_after(most);
         }
+        // A long series under aggregates: a part of it at a time.
+        if filling.is_longer_than(crate::core::rql::long_series::part_rows()).unwrap_or(false)
+            && let Some(parts) = crate::core::rql::long_series::parts(&current, &item, database).await
+        {
+            current = aggregated_in_parts(&item, &mut filling, parts, database, temps, tx).await?;
+            continue;
+        }
+        let temp = temp_name(&item.alias, &current, 100 + index) + IN_ORDER;
+        fill_with(&mut filling, u64::MAX, &temp, &item.alias, database, temps, tx).await?;
         current = with_relation_at(&current, item.start, item.end, &temp, &item.alias);
     }
 
