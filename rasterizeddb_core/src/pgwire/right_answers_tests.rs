@@ -544,6 +544,12 @@ async fn a_subquery_runs_for_the_rows_the_statement_keeps() {
             ("SELECT o.id, (SELECT z.v FROM rw_big z WHERE z.id = b.id) FROM rw_o o, rw_big b WHERE b.id = o.bid AND o.id IN (7, 8) ORDER BY o.id", "7|42;8|48"),
             ("SELECT o.id, (SELECT z.v FROM rw_big z WHERE z.id = b.id), (SELECT z.id + 1 FROM rw_big z WHERE z.id = b.id) AS n FROM rw_o o LEFT JOIN rw_big b ON b.id = o.bid WHERE o.id > 499 ORDER BY o.id", "500|3000|1501;900|NULL|NULL;901|NULL|NULL"),
             ("SELECT o.id, (SELECT coalesce(max(z.v), -1) FROM rw_big z WHERE z.id = b.id) FROM rw_o o LEFT JOIN rw_big b ON b.id = o.bid WHERE o.id > 499 AND b.v IS NULL ORDER BY o.id", "900|-1;901|-1"),
+            // A later RIGHT join gives rows that no value of the item is for.
+            (
+                "SELECT c.id, b.id FROM rw_o o JOIN rw_big b ON b.id = o.bid CROSS JOIN LATERAL (SELECT z.v AS n FROM rw_big z WHERE z.id = b.id) x \
+                 RIGHT JOIN rw_o c ON c.id = x.n WHERE b.v IS NULL AND c.id < 8 ORDER BY c.id",
+                "1|NULL;2|NULL;3|NULL;4|NULL;5|NULL;7|NULL",
+            ),
             ("SELECT o.id, (SELECT z.v + o.bid FROM rw_big z WHERE z.id = b.id) AS n FROM rw_o o JOIN rw_big b ON b.id = o.bid WHERE o.id = 7", "7|63"),
             ("WITH w AS (SELECT * FROM rw_big) SELECT v FROM w WHERE id = 7", "14"),
             ("WITH w AS (SELECT id, v FROM rw_big WHERE v > 4) SELECT x.v FROM w x WHERE x.id IN (1, 7, 9) ORDER BY x.v", "14;18"),

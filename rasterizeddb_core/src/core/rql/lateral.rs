@@ -3579,6 +3579,11 @@ fn kept_rows_before<'a>(sql: &'a str, item: &Item, database: &Arc<Database>) -> 
                 .collect()
         }
     };
+    // A `RIGHT` or `FULL` join after the item may give a row that these left
+    // out as NULLs, for which `o.id IS NULL` holds.
+    if !terms.is_empty() && ["RIGHT", "FULL"].iter().any(|w| find_keyword(sql, w, item.end).is_some()) {
+        return None;
+    }
     Some(KeptRows { list, items, terms })
 }
 
