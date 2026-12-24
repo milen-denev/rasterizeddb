@@ -2,7 +2,7 @@
 //! same through one is in `placement_tests`.
 
 use super::*;
-use crate::core::storage_providers::file_sync::failed_appends::FAIL_APPEND_TO;
+use crate::core::storage_providers::file_sync::failed_appends::{FAIL_APPEND_TO, FAIL_INPLACE_IN, SHORT_INPLACE};
 
 struct Pair {
     root: tempfile::TempDir,
@@ -261,6 +261,93 @@ async fn an_append_the_primary_refuses_is_in_no_copy() {
         drop(pair.attach("mp.db").await);
         pair.close_logs();
         pair.assert_same("mp.db", "after the next open");
+    }
+}
+
+/// An overwrite the primary refuses, or fails and puts back, reaches no copy.
+/// The copy took it: the same length, other bytes, and no mark, so a failover
+/// brought back a write its statement had been told had failed.
+#[tokio::test]
+async fn an_overwrite_the_primary_does_not_keep_is_in_no_copy() {
+    // Without a log the primary writes at once, here a part of it, and puts
+    // the old bytes back.
+    let pair = Pair::new();
+    let io = pair.attach("mw.db").await;
+    io.append_data(&[1u8; 100], true).await;
+    SHORT_INPLACE.set(Some(5));
+    io.write_data(10, &[2u8; 20]).await;
+    assert!(SHORT_INPLACE.take().is_none(), "nothing failed");
+    assert_eq!(pair.primary("mw.db"), [1u8; 100]);
+    assert_eq!(pair.copy("mw.db"), [1u8; 100], "write_data gave the copy what the primary put back");
+    SHORT_INPLACE.set(Some(5));
+    let token = io.write_data_txn(io.begin_txn(), 10, &[2u8; 20]).await;
+    assert_eq!(token, 0);
+    assert_eq!(pair.copy("mw.db"), [1u8; 100], "write_data_txn gave the copy what the primary put back");
+    io.commit_durable(token).await.expect_err("a failed overwrite committed");
+    assert!(pair.notes().is_empty(), "{:?}", pair.notes());
+    // One that succeeds is in both.
+    let token = io.write_data_txn(io.begin_txn(), 10, &[3u8; 20]).await;
+    io.commit_durable(token).await.unwrap();
+    io.write_data(40, &[4u8; 20]).await;
+    assert_eq!((pair.primary("mw.db")[10], pair.primary("mw.db")[40]), (3, 4));
+    pair.assert_same("mw.db", "after two overwrites");
+
+    // With one, the primary refuses it.
+    let pair = Pair::with_logs();
+    let io = pair.attach("mw.db").await;
+    io.append_data(&[1u8; 100], true).await;
+    let root = pair.root.path().to_string_lossy().into_owned();
+    FAIL_INPLACE_IN.lock().push(root.clone());
+    io.write_data(10, &[2u8; 20]).await;
+    assert!(!FAIL_INPLACE_IN.lock().contains(&root), "nothing failed");
+    assert_eq!(pair.primary("mw.db"), [1u8; 100]);
+    assert_eq!(pair.copy("mw.db"), [1u8; 100], "the copy took what the primary's log refused");
+    io.write_data(10, &[3u8; 20]).await;
+    assert_eq!(pair.primary("mw.db")[10], 3);
+    drop(io);
+    pair.close_logs();
+    pair.assert_same("mw.db", "after an overwrite");
+    assert!(pair.notes().is_empty(), "{:?}", pair.notes());
+}
+
+/// A write that leaves it open what the primary holds (cut short past its
+/// end, not flushed, or a seek write that failed) is not made to the copy,
+/// which is marked and made good at the next open.
+#[tokio::test]
+async fn a_copy_of_a_primary_in_doubt_is_marked() {
+    for how in ["past the end", "not flushed", "token 0 not flushed", "seek"] {
+        let pair = Pair::new();
+        let io = pair.attach("mi.db").await;
+        io.append_data(&[1u8; 100], true).await;
+        match how {
+            "past the end" => {
+                SHORT_INPLACE.set(Some(15));
+                io.write_data(90, &[2u8; 20]).await;
+                assert_eq!(pair.primary("mi.db").len(), 105);
+            }
+            "not flushed" => {
+                io.primary.fail_next_flush_for_tests();
+                io.write_data(10, &[2u8; 20]).await;
+            }
+            "token 0 not flushed" => {
+                io.primary.fail_next_flush_for_tests();
+                let token = io.write_data_txn(io.begin_txn(), 10, &[2u8; 20]).await;
+                io.commit_durable(token).await.expect_err("a lost flush committed");
+            }
+            _ => {
+                FAIL_INPLACE_IN.lock().push(pair.root.path().to_string_lossy().into_owned());
+                io.write_data_seek(SeekFrom::Start(10), &[2u8; 20]).await;
+            }
+        }
+        assert_eq!(pair.copy("mi.db"), [1u8; 100], "{how}: the copy took it");
+        assert_eq!(pair.notes(), ["__mirror_behind.mi.db", "__mirror_incomplete"], "{how}");
+        drop(io);
+
+        copy_check::begin(pair.backup.path());
+        drop(pair.attach("mi.db").await);
+        copy_check::complete(pair.backup.path());
+        pair.assert_same("mi.db", how);
+        assert!(pair.notes().is_empty(), "{how}: {:?}", pair.notes());
     }
 }
 

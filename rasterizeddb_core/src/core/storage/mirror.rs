@@ -45,7 +45,7 @@ use log::{debug, error, info};
 use rclite::Arc;
 
 use super::super::database::copy_check;
-use super::super::storage_providers::file_sync::LocalStorageProvider;
+use super::super::storage_providers::file_sync::{InPlace, LocalStorageProvider};
 use super::super::storage_providers::traits::{BorrowedBytes, IOResult, StorageIO};
 
 /// How much is copied at a time when a backup is rebuilt. A table is not
@@ -164,6 +164,27 @@ impl MirrorStorageProvider {
                 Err(e) => format!("an append to it failed: {e}"),
             };
             fell_behind(backup, &self.primary.get_name(), &why);
+        }
+    }
+
+    /// Does to every backup what a write in place the primary made at once
+    /// did to it, under the copy lock that write was made under: the bytes
+    /// written, nothing when the primary is as it was, and a mark when it
+    /// cannot be told what the primary holds, or `position` where.
+    ///
+    /// Through 1.2.9 the backups took the bytes whatever the primary did: one
+    /// that refused them, or put its old ones back, had copies of the same
+    /// length with other bytes, and no mark.
+    async fn write_to_backups(&self, landed: InPlace, position: Option<u64>, buffer: &[u8]) {
+        let name = self.primary.get_name();
+        for backup in self.backups.iter() {
+            match (landed, position) {
+                (InPlace::Written, Some(position)) => write_backup_or_mark(backup, &name, position, buffer).await,
+                (InPlace::Written, None) => fell_behind(backup, &name, "a write to the primary could not be followed"),
+                (InPlace::InDoubt, _) => fell_behind(backup, &name, "a write to the primary failed part-way"),
+                // Held bytes are copied by the commit.
+                (InPlace::Refused | InPlace::Held, _) => {}
+            }
         }
     }
 }
@@ -581,10 +602,8 @@ impl StorageIO for MirrorStorageProvider {
         // before this write would otherwise land its older bytes after the
         // ones written here, and so would another write to the same bytes.
         let _copying = self.copying().await;
-        self.primary.write_data(position, buffer).await;
-        for backup in self.backups.iter() {
-            write_backup_or_mark(backup, &self.primary.get_name(), position, buffer).await;
-        }
+        let landed = self.primary.write_at_once(position, buffer).await;
+        self.write_to_backups(landed, Some(position), buffer).await;
     }
 
     async fn write_data_seek(&self, seek: SeekFrom, buffer: &[u8]) {
@@ -601,19 +620,8 @@ impl StorageIO for MirrorStorageProvider {
             // share.
             SeekFrom::Current(_) => None,
         };
-        self.primary.write_data_seek(seek, buffer).await;
-        for backup in self.backups.iter() {
-            match position {
-                Some(position) => write_backup_or_mark(backup, &self.primary.get_name(), position, buffer).await,
-                // A write the backup cannot be shown to follow: rebuilt at
-                // the next open.
-                None => {
-                    if let Some(mark) = BehindMark::make(backup, &self.primary.get_name()) {
-                        mark.release(false);
-                    }
-                }
-            }
-        }
+        let landed = self.primary.write_seek(seek, buffer).await;
+        self.write_to_backups(landed, position, buffer).await;
     }
 
     async fn read_data_into_buffer(&self, position: &mut u64, buffer: &mut [u8]) -> io::Result<()> {
@@ -674,17 +682,20 @@ impl StorageIO for MirrorStorageProvider {
     }
 
     async fn write_data_txn(&self, txn: u64, position: u64, buffer: &[u8]) -> u64 {
-        let token = self.primary.write_data_txn(txn, position, buffer).await;
-        if token == 0 {
-            // The primary wrote it at once (no log): so do the backups, under
-            // the copy lock (see `write_data`).
-            let _copying = copy_lock(&self.primary).await;
-            for backup in self.backups.iter() {
-                write_backup_or_mark(backup, &self.primary.get_name(), position, buffer).await;
-            }
-        } else {
+        // Without a log the primary writes at once, and so do the backups:
+        // both under the copy lock (see `write_data`).
+        let mut copying = if txn == 0 { self.copying().await } else { None };
+        let (token, landed) = self.primary.write_held(txn, position, buffer).await;
+        if landed == InPlace::Held {
             pending::note(&self.primary, &self.backups, token, position, buffer.len() as u64);
+        } else {
+            // The log went between `begin_txn` and here.
+            if copying.is_none() {
+                copying = self.copying().await;
+            }
+            self.write_to_backups(landed, Some(position), buffer).await;
         }
+        drop(copying);
         token
     }
 
