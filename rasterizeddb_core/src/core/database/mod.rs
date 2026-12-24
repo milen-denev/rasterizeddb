@@ -2659,7 +2659,7 @@ impl Database {
             let alone = proposed.is_none() && certified.is_none();
             #[cfg(not(feature = "sharding_raft"))]
             let alone = true;
-            crate::core::cdc::prepare_for(self, tx, &members, alone && !self.replication.is_active())?
+            crate::core::cdc::prepare(self.id, tx, &members, alone && !self.replication.is_active())?
         } else {
             None
         };

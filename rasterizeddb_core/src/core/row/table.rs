@@ -292,6 +292,9 @@ pub struct Table<S: StorageIO> {
     /// The starts a scan-only open deferred; run once, under this lock, by
     /// the first [`Table::ensure_full`].
     deferred_starts: parking_lot::Mutex<Vec<DeferredStart>>,
+    /// See [`Self::stream_layout`].
+    #[cfg(feature = "logical_replication")]
+    stream_layout: std::sync::OnceLock<StdArc<crate::core::cdc::Layout>>,
 }
 
 /// A table's row storage and what indexes it: the part a partition shell does
@@ -1669,6 +1672,8 @@ impl<S: StorageIO> Table<S> {
             external: None,
             scan_only: StdArc::new(AtomicBool::new(false)),
             deferred_starts: parking_lot::Mutex::new(Vec::new()),
+            #[cfg(feature = "logical_replication")]
+            stream_layout: std::sync::OnceLock::new(),
         }
     }
 
@@ -2617,6 +2622,8 @@ impl<S: StorageIO> Table<S> {
             external,
             scan_only: scan_only_flag,
             deferred_starts: parking_lot::Mutex::new(deferred_starts),
+            #[cfg(feature = "logical_replication")]
+            stream_layout: std::sync::OnceLock::new(),
         }
     }
 
@@ -2982,6 +2989,13 @@ impl<S: StorageIO> Table<S> {
     #[cfg(feature = "logical_replication")]
     pub(crate) fn stream_database(&self) -> Option<u64> {
         crate::core::cdc::database_of_scope(&self.cache_scope)
+    }
+
+    /// The table as its rows' changes are told of it: made with the first
+    /// one. A schema change opens the table anew, so it stays right.
+    #[cfg(feature = "logical_replication")]
+    pub(crate) fn stream_layout(&self) -> &StdArc<crate::core::cdc::Layout> {
+        self.stream_layout.get_or_init(|| StdArc::new(crate::core::cdc::Layout::of(&self.schema)))
     }
 
     /// The database whose Raft group this table's rows are recorded for.
@@ -6508,8 +6522,8 @@ impl<S: StorageIO> Table<S> {
             crate::core::cdc::record(
                 db,
                 written_by,
+                self.stream_layout(),
                 crate::core::cdc::Raw::Insert {
-                    table: self.schema.name.clone(),
                     new: crate::core::cdc::image_of_write(&row_write),
                 },
             );
@@ -8426,8 +8440,8 @@ impl<S: StorageIO> Table<S> {
                 crate::core::cdc::record(
                     db,
                     deleted_by,
+                    self.stream_layout(),
                     crate::core::cdc::Raw::Delete {
-                        table: self.schema.name.clone(),
                         old: crate::core::cdc::image_of_row(row),
                     },
                 );
@@ -9301,8 +9315,8 @@ impl<S: StorageIO> Table<S> {
                         crate::core::cdc::record(
                             db,
                             written_by,
+                            self.stream_layout(),
                             crate::core::cdc::Raw::Delete {
-                                table: self.schema.name.clone(),
                                 old: crate::core::cdc::image_of_row(&row),
                             },
                         );
@@ -9425,8 +9439,8 @@ impl<S: StorageIO> Table<S> {
                 crate::core::cdc::record(
                     db,
                     written_by,
+                    self.stream_layout(),
                     crate::core::cdc::Raw::Update {
-                        table: self.schema.name.clone(),
                         old: crate::core::cdc::image_of_row(&row),
                         new: crate::core::cdc::image_of_write(&row_write),
                     },

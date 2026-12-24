@@ -5,12 +5,20 @@ use super::*;
 use crate::core::mvcc::status::StatusLog;
 use crate::core::mvcc::{TransactionManager, TxOutcome};
 
+/// `table`, with a column of texts called `column`.
+fn layout(table: &str, column: &str) -> Arc<Layout> {
+    let columns = vec![Column { name: column.into(), type_oid: 25, typmod: -1, key: false }];
+    Layout::of_text(RelationDesc { id: 1, name: table.into(), columns, keyed: false })
+}
+
 /// A database with one durable slot, and nothing else of a database.
 struct Bench {
     id: u64,
     dir: PathBuf,
     transactions: Arc<TransactionManager>,
     slot: Arc<Slot>,
+    /// The table `t`: one column, a text.
+    table: Arc<Layout>,
     _kept: tempfile::TempDir,
 }
 
@@ -21,12 +29,12 @@ impl Bench {
         let transactions = Arc::new(TransactionManager::new(StatusLog::open_with(kept.path().join("status"), true).unwrap()));
         let slot = create_slot(&format!("large_{id:x}"), "test_decoding", id, "d", Some(transactions.clone()), Some(dir.clone())).unwrap();
         set_spool_limits(id, SPILL_LEAST, record_limit);
-        Bench { id, dir, transactions, slot, _kept: kept }
+        Bench { id, dir, transactions, slot, table: layout("t", "note"), _kept: kept }
     }
 
     fn insert(&self, tx: TxId, n: usize) {
         let text = format!("{n:06}{}", "x".repeat(100));
-        record(self.id, tx, Raw::Insert { table: "t".into(), new: vec![(0, 0, text.into_bytes())] });
+        record(self.id, tx, &self.table, Raw::Insert { new: vec![(0, 0, text.into_bytes())] });
     }
 
     fn commit(&self, root: TxId, members: &[(TxId, bool)]) -> Prepared {
@@ -36,13 +44,7 @@ impl Bench {
     }
 
     fn prepared(&self, root: TxId, members: &[(TxId, bool)]) -> io::Result<Option<Prepared>> {
-        prepare(
-            self.id,
-            root,
-            members,
-            |table| (table == "t").then(|| Arc::new(RelationDesc { id: 1, name: "t".into(), columns: Vec::new(), keyed: false })),
-            |_, image| Some(vec![Some(String::from_utf8(image[0].2.clone()).unwrap())]),
-        )
+        prepare(self.id, root, members, false)
     }
 
     fn files(&self, suffix: &str) -> usize {
@@ -142,6 +144,49 @@ fn a_large_transaction_is_told_whole_and_in_order() {
         assert!(b.files(".log") < segments);
         b.over();
     }
+}
+
+/// Two ids of one transaction, spilled, that met a table under other names
+/// and columns: each row is told as its own layout, also where an id saw the
+/// layouts in another order; two instances of one layout are one relation.
+#[test]
+fn spilled_changes_keep_the_layout_they_were_made_in() {
+    let b = Bench::new(0xC0DE_1008, u64::from(cdc_spool::RECORD_LIMIT));
+    let root = b.transactions.begin();
+    let nested = b.transactions.begin_savepoint(root);
+    let (before, after, reopened) = (layout("t", "a"), layout("u", "b"), layout("u", "b"));
+    let mut expected = Vec::new();
+    for n in 0..3000 {
+        let (tx, layout) = match n {
+            0..1000 => (root, &before),
+            1000..2000 => (nested, &after),
+            _ if n % 2 == 0 => (nested, &reopened),
+            _ => (root, &after),
+        };
+        record(b.id, tx, layout, Raw::Insert { new: vec![(0, 0, format!("{n:0100}").into_bytes())] });
+        let (table, column) = if n < 1000 { ("t", "a") } else { ("u", "b") };
+        expected.push(format!("table public.{table}: INSERT: {column}[text]:'{n:0100}'"));
+    }
+    assert!(b.files(".part") >= 2, "nothing was spilled, so nothing is shown");
+    b.commit(root, &[(root, true), (nested, true)]).release();
+    for from in ["memory", "the spool"] {
+        let told = b.slot.pending(0, 10).unwrap();
+        let mut lines = Vec::new();
+        let mut rels: Vec<Arc<RelationDesc>> = Vec::new();
+        let mut read = told[0].read();
+        while let Some(block) = read.next_block().unwrap() {
+            for change in block.iter() {
+                lines.push(text_change(change));
+                if !rels.iter().any(|r| Arc::ptr_eq(r, change.rel())) {
+                    rels.push(change.rel().clone());
+                }
+            }
+        }
+        assert_eq!(lines, expected, "from {from}");
+        assert_eq!(rels.len(), 2);
+        b.behind();
+    }
+    b.over();
 }
 
 /// Few bytes stored that are more text than one record holds: told whole, by

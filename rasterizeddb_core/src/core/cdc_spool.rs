@@ -664,7 +664,7 @@ pub fn encode_changes(xid: u32, commit_micros: i64, changes: &[Change]) -> Vec<u
     }
     put_told(&mut b, xid, commit_micros, &rels, changes.len() as u32);
     for c in changes {
-        let rel = rels.iter().position(|r| **r == **c.rel()).expect("listed above") as u16;
+        let rel = rels.iter().position(|r| Arc::ptr_eq(r, c.rel()) || **r == **c.rel()).expect("listed above") as u16;
         put_change(&mut b, rel, c);
     }
     b
