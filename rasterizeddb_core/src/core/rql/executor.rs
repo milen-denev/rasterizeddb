@@ -19627,21 +19627,6 @@ fn resolve_default_referenced_columns(
     Ok(())
 }
 
-/// Refuses a foreign key of a new table that names a table none can
-/// reference (`declared_partitions::unreferenced`).
-async fn check_referenced_tables(
-    database: &Arc<Database>,
-    create_table: &crate::core::rql::lexer_ct::CreateTable,
-    tx: TxId,
-) -> Result<(), String> {
-    for fk in &create_table.foreign_keys {
-        if let Some(why) = crate::core::rql::declared_partitions::unreferenced(database, &fk.parent_table, tx).await? {
-            return Err(why);
-        }
-    }
-    Ok(())
-}
-
 /// A `CREATE TABLE` naming one column twice, refused as PostgreSQL does
 /// (42701). It was accepted: the schema held two fields of one name and every
 /// statement resolved the name to the first, so the second could never be
@@ -21322,10 +21307,6 @@ async fn add_foreign_key(
             Ok(name) => name,
             Err(e) => return ddl_error(&e),
         };
-    }
-    match Box::pin(crate::core::rql::declared_partitions::unreferenced(database, &fk.parent_table, tx)).await {
-        Ok(None) => {}
-        Ok(Some(why)) | Err(why) => return ddl_error(&why),
     }
     let refusal = if fk.parent_table.eq_ignore_ascii_case(table_name) {
         let key = match database.partitioned_table(table_name) {
@@ -26946,12 +26927,6 @@ async fn set_access_method(
             if let Some(what) = column_only_obstacle(&schema) {
                 return ddl_error(&format!(
                     "0A000: {what} is not supported on a column-only table: \"{table_name}\" has one, and keeps its access method until it is dropped"
-                ));
-            }
-            if let Some((child, fk)) = crate::core::rql::declared_partitions::referencing(database, table_name).first() {
-                return ddl_error(&format!(
-                    "0A000: a foreign key that references a column-only table is not supported: \"{}\" of table \"{child}\" references \"{table_name}\"",
-                    fk.name
                 ));
             }
             #[cfg(feature = "sharding_raft")]
@@ -34202,11 +34177,6 @@ async fn execute_with_need_inner(
                 }
                 let mut create_table = create_table;
                 if let Err(e) = resolve_default_referenced_columns(&database, &mut create_table) {
-                    return ddl_error(&e);
-                }
-                if !create_table.foreign_keys.is_empty()
-                    && let Err(e) = Box::pin(check_referenced_tables(&database, &create_table, tx)).await
-                {
                     return ddl_error(&e);
                 }
                 // Columns with a nondeterministic collation get their key

@@ -414,25 +414,16 @@ async fn a_read_by_the_key_leaves_out_the_groups_without_it() {
     stop.go_on.notify_one();
 }
 
-/// What cannot be kept is refused: nothing may reference such a table.
+/// A foreign key references a key: a table without one is referenced by none
+/// and written without a look at any.
 #[tokio::test(flavor = "multi_thread")]
-async fn no_foreign_key_references_a_column_only_table() {
+async fn a_table_without_a_key_checks_none() {
     let _on = SWITCH.read().await;
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
-    ok(&db, &mut s, "CREATE TABLE fp (a INT PRIMARY KEY) USING column_only").await;
-    ok(&db, &mut s, "CREATE TABLE fh (a INT PRIMARY KEY)").await;
-    ok(&db, &mut s, "CREATE TABLE fc (a INT REFERENCES fh (a))").await;
-    for sql in [
-        "CREATE TABLE f1 (a INT REFERENCES fp (a))",
-        "CREATE TABLE f2 (a INT REFERENCES fp)",
-        "ALTER TABLE fc ADD FOREIGN KEY (a) REFERENCES fp (a)",
-        "ALTER TABLE fh SET ACCESS METHOD column_only",
-    ] {
-        let e = refused(&db, &mut s, sql).await;
-        assert!(e.starts_with("0A000"), "{sql}: {e}");
-    }
-    // The table without a key is written as before.
+    ok(&db, &mut s, "CREATE TABLE fp (a INT) USING column_only").await;
+    let e = refused(&db, &mut s, "CREATE TABLE f1 (a INT REFERENCES fp (a))").await;
+    assert!(e.starts_with("42830"), "{e}");
     let table = grouped(&db, &mut s, "fg", 10).await;
     assert!(!table.has_keys());
     ok(&db, &mut s, "INSERT INTO fg VALUES (1, 1)").await;

@@ -5023,13 +5023,10 @@ impl Database {
             self.require_composite_foreign_keys()?;
         }
         // A column-only table's rows are not where a document's store would
-        // look for them, nor a foreign key's check of the row it names.
+        // look for them.
         if create_table.special.is_column_only() {
-            let itself = |fk: &crate::core::rql::foreign_key::ForeignKey| fk.parent_table.eq_ignore_ascii_case(&create_table.table_name);
             let what = if create_table.unique_keys.iter().any(|k| k.predicate.is_some()) {
                 Some("a partial unique index")
-            } else if create_table.foreign_keys.iter().any(itself) {
-                Some("a foreign key that references it")
             } else if !create_table.json_columns.is_empty() {
                 Some("a JSON column")
             } else {

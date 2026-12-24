@@ -186,6 +186,23 @@ impl<'t, S: StorageIO> AllRows<'t, S> {
         })
     }
 
+    /// Leaves out the groups that hold none of `keys`, each a value for each
+    /// of the fields, by the filters a uniqueness check makes of them
+    /// ([`super::keys::may_hold`]).
+    pub(crate) async fn only_with(&mut self, keys: &[Vec<Vec<u8>>]) -> io::Result<()> {
+        let groups: Vec<super::SeenGroup> = std::mem::take(&mut self.groups).collect();
+        let of: Vec<std::sync::Arc<group::GroupMeta>> = groups.iter().map(|(g, _)| g.clone()).collect();
+        let fields: Vec<&SchemaField> = self.fields.iter().collect();
+        let mut may = vec![false; of.len()];
+        for key in keys {
+            for (may, holds) in may.iter_mut().zip(super::keys::may_hold(self.table, &fields, key, &of).await?) {
+                *may |= holds;
+            }
+        }
+        self.groups = groups.into_iter().zip(may).filter(|(_, may)| *may).map(|(g, _)| g).collect::<Vec<_>>().into_iter();
+        Ok(())
+    }
+
     /// Some more rows, one at least; `None` when all were given.
     pub async fn next(&mut self) -> io::Result<Option<Vec<Row>>> {
         pause().await?;

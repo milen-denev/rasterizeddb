@@ -21,7 +21,7 @@ every row back into row files, one row at a time, so it takes as long as inserti
 transaction ends the disk also holds a copy of the column groups, which a `ROLLBACK` puts back. A block that
 has changed the columns of a column-only table cannot change its access method afterwards (`0A000`): put
 `SET ACCESS METHOD` first. The primary key and the unique constraints of the table go with it. A table
-with an index that is not unique, or that a foreign key references, cannot become column-only (`0A000`).
+with an index that is not unique cannot become column-only (`0A000`).
 
 Other ways to get one:
 
@@ -66,8 +66,12 @@ What it takes:
 - `CHECK`, `NOT NULL`, `DEFAULT`, sequences, generated columns, and triggers of every kind.
 - Primary keys and unique constraints, and `INSERT … ON CONFLICT` with one of them. See
   [Keys](#keys).
-- Foreign keys to other tables, with every `ON DELETE` and `ON UPDATE` action. A change of the
-  referenced table looks through the key's column: there is no index to find the rows by.
+- Foreign keys, to other tables, from them and of the table to itself, with every `ON DELETE` and
+  `ON UPDATE` action. A row that is referenced is held against other sessions as in a row table. A
+  change of a referenced key looks through the referencing table's column when that table is
+  column-only: there is no index to find the rows by. A new reference to a column-only table is asked
+  of each group's [key filter](#keys) first when its columns are whole numbers, dates, `UUID` or text;
+  for other types the groups whose range fits are read.
 - The `ALTER TABLE` clauses under [Changing the table](#changing-the-table).
 - `SELECT`, with the exceptions under [Queries](#queries).
 
@@ -75,7 +79,6 @@ What it refuses (SQLSTATE `0A000` unless given):
 
 - Indexes that are not unique: every group already records the range of each column. Unique indexes
   with a `WHERE` or over an expression.
-- A foreign key, of another table or its own, that references it.
 - `ALTER TABLE` that adds such an index.
 - The columns `ctid` (`42703`) and `xmin`.
 - `UPDATE` of the table that holds the settled rows of a [settling table](settling-tables.md).
@@ -353,8 +356,7 @@ moves a row to another one.
 An analytics table may have a primary key; the key must include the time column, and the
 `partition_by` column if there is one. It holds in every partition, also in those that
 `column_only_after` has made column-only. `column_only_after` is refused (`0A000`) on a table with an index
-that is not unique, and on one that a foreign key references; adding one of these to a table that has
-`column_only_after` set is refused too. It is also refused on a table that keeps a JSON column in a shadow table (`--json-shadow-tables`), until
+that is not unique, and adding one to a table that has `column_only_after` set is refused too. It is also refused on a table that keeps a JSON column in a shadow table (`--json-shadow-tables`), until
 `ALTER TABLE … SET (json_storage = inline)`. Analytics tables made since 1.2.10 store their documents
 whole.
 `columnar_after` works with all of them.

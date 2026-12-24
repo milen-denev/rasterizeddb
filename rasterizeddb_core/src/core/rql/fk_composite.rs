@@ -129,6 +129,20 @@ pub(super) fn tuple_predicate(columns: &[String], tuples: &[Vec<String>]) -> Str
     }
 }
 
+/// Up to so many keys a row group's filter is asked for each.
+#[cfg(feature = "columnar")]
+const ASKED_OF_GROUPS: usize = 64;
+
+/// Whether two values of `field` are equal exactly when their bytes are, to
+/// a foreign key as to a unique one.
+#[cfg(feature = "columnar")]
+fn one_spelling(field: &crate::core::row::schema::SchemaField) -> bool {
+    use crate::core::db_type::DbType;
+    matches!(field.db_type, DbType::I16 | DbType::I32 | DbType::I64 | DbType::DATE | DbType::UUID | DbType::STRING)
+        && !matches!(field.text_typmod(), Some(crate::core::rql::type_modifier::TextTypmod::Bpchar(_)))
+        && crate::core::rql::collation::companion_of(&field.name).is_none()
+}
+
 /// The rows of column-only `table` holding one of `tuples` (a literal per
 /// field of `fields`), each as those fields' stored bytes, deduplicated and
 /// as of now, for `tuples_now_fut` and `referenced_values_now`: such a
@@ -153,6 +167,8 @@ pub(super) async fn keys_in_columns(
     let class = fields.first().map(store::class_for);
     let mut within: Option<(i128, i128)> = None;
     let mut numbers = true;
+    // The few keys of a row being written are asked of each group first.
+    let mut few: Vec<Vec<Vec<u8>>> = Vec::new();
     'tuples: for tuple in tuples {
         let mut cells = Vec::with_capacity(fields.len());
         for (field, literal) in fields.iter().zip(tuple) {
@@ -180,6 +196,9 @@ pub(super) async fn keys_in_columns(
             numbers = false;
         }
         wanted.insert(by_value(&cells));
+        if tuples.len() <= ASKED_OF_GROUPS {
+            few.push(cells);
+        }
     }
     let mut out = Vec::new();
     if wanted.is_empty() {
@@ -189,6 +208,9 @@ pub(super) async fn keys_in_columns(
     let seen = table.visibility_now_for(tx);
     let mut found: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
     let mut rows = store::stored::AllRows::new(table, &seen, fields, within.filter(|_| numbers)).await.map_err(|e| e.to_string())?;
+    if !few.is_empty() && fields.iter().all(one_spelling) {
+        rows.only_with(&few).await.map_err(|e| e.to_string())?;
+    }
     while let Some(some) = rows.next().await.map_err(|e| e.to_string())? {
         for row in &some {
             let cells: Option<Vec<Vec<u8>>> = key_values(row, &key).into_iter().map(|v| v.map(<[u8]>::to_vec)).collect();
