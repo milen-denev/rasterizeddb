@@ -433,6 +433,18 @@ pub fn parse_alter_table_actions_tagged(sql: &str) -> Result<Vec<(AlterTable, bo
             );
         }
         let action = parse_alter_table(&format!("ALTER TABLE {} {}", table_token, segment))?;
+        // A rename is a statement of its own: what follows it would look for
+        // the table under the name it had.
+        if matches!(
+            action.action,
+            AlterAction::RenameTable { .. }
+                | AlterAction::RenameColumn { .. }
+                | AlterAction::RenameConstraint { .. }
+                | AlterAction::RenameIndex { .. }
+        ) {
+            let near = if actions.is_empty() { "," } else { segment.split_whitespace().next().unwrap_or("RENAME") };
+            return Err(format!("42601: syntax error at or near \"{near}\""));
+        }
         let inline = inline_constraints(&action, segment)?;
         actions.push((action, false));
         actions.extend(inline.into_iter().map(|c| (c, true)));
@@ -2040,6 +2052,20 @@ mod tests {
             parse_alter_table_actions(r#"ALTER TABLE "users" ADD COLUMN "nickname" TEXT"#).unwrap();
         assert_eq!(actions.len(), 1);
         assert_eq!(actions[0].table_name, "users");
+    }
+
+    #[test]
+    fn a_rename_is_not_one_of_several_changes() {
+        for (actions, near) in [
+            ("RENAME TO u, ADD COLUMN c INT", ","),
+            ("RENAME a TO z, RENAME b TO y", ","),
+            ("ADD COLUMN c INT, rename a to z", "rename"),
+            ("ADD COLUMN c INT, RENAME CONSTRAINT k TO l", "RENAME"),
+        ] {
+            let told = parse_alter_table_actions(&format!("ALTER TABLE t {actions}")).unwrap_err();
+            assert_eq!(told, format!("42601: syntax error at or near \"{near}\""), "{actions}");
+        }
+        assert_eq!(parse_alter_table_actions("ALTER TABLE t RENAME a TO z").unwrap().len(), 1);
     }
 
     #[test]
