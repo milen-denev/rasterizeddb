@@ -552,6 +552,8 @@ async fn a_write_by_the_bytes_of_a_case_insensitive_column() {
              (SELECT coalesce(b.n, '-') || a.id || count(*) AS s FROM wo c WHERE c.n = b.n AND c.id >= a.id) l ON true ORDER BY a.id",
             "1x12;2X21;3y32;4Y41;5-50",
         ),
+        ("SELECT q.id FROM (SELECT * FROM wo) q WHERE (SELECT count(*) FROM wo b WHERE b.n = q.n) = 2 ORDER BY q.id", "1;2;3;4"),
+        ("WITH q AS (SELECT * FROM wo) SELECT q.id FROM q WHERE (SELECT count(*) FROM wo b WHERE b.n = q.n) = 2 ORDER BY q.id", "1;2;3;4"),
         (r#"SELECT a.id FROM wo a JOIN wo b ON a.id = b.id AND a.n = 'X' COLLATE "C""#, "2"),
         (r#"SELECT a.id FROM wo a JOIN wo b ON a.id = b.id WHERE b.n = 'X' COLLATE "C""#, "2"),
         (r#"SELECT count(*) FROM wo WHERE n = 'X' COLLATE "C""#, "1"),

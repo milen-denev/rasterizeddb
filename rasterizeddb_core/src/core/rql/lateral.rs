@@ -1054,11 +1054,14 @@ fn distinct_key(database: &Arc<Database>, relation: &str, alias: &str, column: &
     by_its_bytes(alias, column, is_collated(database, relation, column))
 }
 
-/// Whether `relation`'s `column` takes text written otherwise for equal.
+/// Whether `relation`'s `column` takes text written otherwise for equal, or
+/// may: a derived table's is not told.
 fn is_collated(database: &Arc<Database>, relation: &str, column: &str) -> bool {
-    database.schema_view(relation.trim().trim_matches('"')).is_some_and(|view| {
-        !crate::core::rql::collation::of(column.trim_matches('"'), &view.schema().fields).is_binary()
-    })
+    let relation = relation.trim();
+    relation.starts_with('(')
+        || database.schema_view(relation.trim_matches('"')).is_some_and(|view| {
+            !crate::core::rql::collation::of(column.trim_matches('"'), &view.schema().fields).is_binary()
+        })
 }
 
 /// The text of `alias.column`, compared by its bytes though it is `collated`.
