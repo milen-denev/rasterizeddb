@@ -370,3 +370,88 @@ async fn a_foreign_key_added_not_valid_says_so_until_it_is_checked() {
     ])
     .await;
 }
+
+const COLLATED: &[&str] = &[
+    "CREATE COLLATION cc (provider = icu, locale = 'und-u-ks-level2', deterministic = false)",
+    "CREATE COLLATION german (provider = icu, locale = 'de-DE')",
+    "CREATE COLLATION bytes (LC_COLLATE = 'C', LC_CTYPE = 'C')",
+    "CREATE TABLE ca (id int, s text COLLATE cc, u varchar(9) COLLATE german, v text)",
+];
+
+/// The column knows its collation by name, through each change of the table
+/// and of the collation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_column_s_collation_is_kept_by_name() {
+    let used = "!2BP01 cannot drop collation cc because other objects depend on it";
+    let of_ca = "SELECT attname, collname FROM pg_attribute a JOIN pg_collation c ON c.oid = a.attcollation WHERE attrelid = 'ca'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum";
+    once_in(&[""], COLLATED, &[
+        (of_ca, "s|cc / u|german / v|default"),
+        ("SELECT column_name, collation_schema, collation_name FROM information_schema.columns WHERE table_name = 'ca' ORDER BY ordinal_position", "id|NULL|NULL / s|public|cc / u|public|german / v|NULL|NULL"),
+        ("SELECT collname, collprovider, collisdeterministic, collcollate FROM pg_collation WHERE collname IN ('cc', 'german', 'bytes') ORDER BY 1", "bytes|c|t|C / cc|i|f|NULL / german|i|t|NULL"),
+        ("CREATE TABLE IF NOT EXISTS ca (id int, v text COLLATE cc)", ""),
+        (of_ca, "s|cc / u|german / v|default"),
+        ("CREATE TABLE cl (LIKE ca)", ""),
+        ("ALTER TABLE cl RENAME s TO z", ""),
+        ("ALTER TABLE cl RENAME TO cm", ""),
+        ("DROP COLLATION cc", used),
+        ("DROP TABLE cm", ""),
+        ("ALTER TABLE ca DROP COLUMN s", ""),
+        ("ALTER TABLE ca ADD COLUMN s text", ""),
+        ("BEGIN", ""),
+        ("DROP COLLATION cc", ""),
+        ("ROLLBACK", ""),
+        ("ALTER TABLE ca ALTER v TYPE text COLLATE public.german", ""),
+        ("ALTER TABLE ca ADD COLUMN w text COLLATE cc", ""),
+        ("DROP COLLATION cc, german", "!2BP01 cannot drop desired object(s) because other objects depend on them"),
+        ("ALTER COLLATION cc RENAME TO german", "!42710 collation \"german\" already exists in schema \"public\""),
+        ("ALTER COLLATION nope RENAME TO x", "!42704 collation \"nope\" for encoding \"UTF8\" does not exist"),
+        ("ALTER COLLATION cc OWNER TO nope", "!42704 role \"nope\" does not exist"),
+        ("ALTER COLLATION cc OWNER TO CURRENT_USER", ""),
+        ("ALTER COLLATION cc SET SCHEMA nope", "!3F000 schema \"nope\" does not exist"),
+        ("ALTER COLLATION cc SET SCHEMA public", ""),
+        ("ALTER COLLATION cc REFRESH VERSION", ""),
+        ("ALTER COLLATION cc NOPE", "!42601 syntax error at or near \"NOPE\""),
+        ("ALTER COLLATION cc RENAME TO \"Own\"", ""),
+        ("SELECT 'a' COLLATE cc = 'A'", "!42704 collation \"cc\" for encoding \"UTF8\" does not exist"),
+        ("SELECT 'a' COLLATE \"Own\" = 'A'", "t"),
+        (of_ca, "u|german / v|german / s|default / w|Own"),
+        ("DROP COLLATION \"Own\" CASCADE", ""),
+        ("DROP COLLATION bytes", ""),
+        (of_ca, "u|german / v|german / s|default"),
+        ("SELECT collname FROM pg_collation WHERE collnamespace = 2200 ORDER BY 1", "german"),
+    ])
+    .await;
+}
+
+/// `pg_dump`'s own questions of a collation and of a column that has one: it
+/// was told there are none, and the restored column told case apart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_collation_is_dumped() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in COLLATED {
+        ok(&db, &mut s, sql).await;
+    }
+    let one = |rows: Vec<Vec<Option<String>>>| rows[0][0].clone().unwrap();
+    let collation = one(ok(&db, &mut s, "SELECT oid FROM pg_collation WHERE collname = 'cc'").await);
+    let table = one(ok(&db, &mut s, "SELECT oid FROM pg_class WHERE relname = 'ca'").await);
+    ok(&db, &mut s, "SET synchronize_seqscans TO off").await;
+    let some = |v: &str| Some(v.to_string());
+    let listed = ok(&db, &mut s, "SELECT tableoid, oid, collname, collnamespace, collowner, collencoding FROM pg_collation").await;
+    let mut names: Vec<_> = listed.iter().map(|r| r[2].clone()).collect();
+    names.sort();
+    assert_eq!(names, [some("bytes"), some("cc"), some("german")]);
+    let made_of = format!(
+        "SELECT collprovider, collversion, collisdeterministic, colliculocale AS colllocale, collicurules, collcollate, collctype FROM \
+         pg_catalog.pg_collation c WHERE c.oid = '{collation}'::pg_catalog.oid"
+    );
+    assert_eq!(ok(&db, &mut s, &made_of).await, vec![vec![some("i"), None, some("f"), some("und-u-ks-level2"), None, None, None]]);
+    let columns = format!(
+        "SELECT a.attrelid, a.attname, CASE WHEN a.attcollation <> t.typcollation THEN a.attcollation ELSE 0 END AS attcollation FROM \
+         unnest('{{{table}}}'::pg_catalog.oid[]) AS src(tbloid) JOIN pg_catalog.pg_attribute a ON (src.tbloid = a.attrelid) LEFT JOIN \
+         pg_catalog.pg_type t ON (a.atttypid = t.oid) WHERE a.attnum > 0::pg_catalog.int2 ORDER BY a.attrelid, a.attnum"
+    );
+    let columns = ok(&db, &mut s, &columns).await;
+    let of = |at: usize| columns[at][2].clone();
+    assert_eq!((of(0), of(1), of(3)), (some("0"), some(&collation), some("0")));
+}

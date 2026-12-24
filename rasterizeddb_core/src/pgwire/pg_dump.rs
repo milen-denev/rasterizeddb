@@ -73,6 +73,8 @@ const PG_ATTRDEF: i64 = 2604;
 const PG_CONSTRAINT: i64 = 2606;
 /// `pg_namespace`'s.
 const PG_NAMESPACE: i64 = 2615;
+/// `pg_collation`'s.
+const PG_COLLATION: i64 = 3456;
 /// `pg_type`'s.
 const PG_TYPE: i64 = 1247;
 /// `pg_enum`'s.
@@ -106,6 +108,10 @@ pub(super) enum Kind {
     Tables,
     /// `getTypes`: the enum types and the domains.
     Types,
+    /// `getCollations`: the ones a client made.
+    Collations,
+    /// `dumpCollation`: what one of them is made of.
+    Collation(i64),
     /// `getTableAttrs`: the columns of the listed tables.
     Attributes,
     /// Their defaults (`pg_attrdef`).
@@ -224,6 +230,12 @@ pub(super) fn recognize(sql: &str) -> Option<Kind> {
     if has("from pg_class c") && has("relkind in (") && has("relpersistence") {
         return Some(Kind::Tables);
     }
+    if has("from pg_collation c where c.oid =") {
+        return quoted_number_after(f, "where c.oid =").map(Kind::Collation);
+    }
+    if has("from pg_collation") {
+        return Some(Kind::Collations);
+    }
     if has("from pg_type") && has("typrelkind") {
         return Some(Kind::Types);
     }
@@ -298,7 +310,6 @@ pub(super) fn recognize(sql: &str) -> Option<Kind> {
         "from pg_foreign_data_wrapper",
         "from pg_foreign_server",
         "from pg_default_acl",
-        "from pg_collation",
         "from pg_conversion",
         "from pg_cast",
         "from pg_transform",
@@ -549,6 +560,8 @@ async fn build(database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxI
     // dump fails where one cannot be.
     Box::pin(crate::core::rql::user_types::load(database, None, view_tx)).await?;
     Box::pin(crate::core::rql::domains::load(database, None, view_tx)).await?;
+    Box::pin(crate::core::rql::collations::load(database, None, view_tx)).await?;
+    Box::pin(crate::core::rql::comments::collated(database, view_tx)).await?;
     Box::pin(crate::core::rql::functions::load(database, None, view_tx)).await?;
     Box::pin(crate::core::rql::triggers::load(database, None, view_tx)).await?;
     Box::pin(crate::core::rql::policies::load(database, None, view_tx)).await?;
@@ -1580,7 +1593,34 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                 }
             }
         }
+        Kind::Collations => {
+            for c in &dm.model.types.collations {
+                rows.push(vec![
+                    ("tableoid", s(PG_COLLATION)),
+                    ("oid", s(catalog_model::collation_oid(&c.name))),
+                    ("collname", s(&c.name)),
+                    ("collnamespace", s(catalog_model::NS_PUBLIC)),
+                    ("collowner", s(catalog_model::collation_owner(&dm.model, &c.name))),
+                    ("collencoding", s(-1)),
+                ]);
+            }
+        }
+        Kind::Collation(oid) => {
+            if let Some(c) = dm.model.types.collations.iter().find(|c| catalog_model::collation_oid(&c.name) == *oid) {
+                let of = |provided: bool| provided.then(|| c.dumped_locale().to_string());
+                rows.push(vec![
+                    ("collprovider", s(c.provider)),
+                    ("collversion", None),
+                    ("collisdeterministic", flag(c.strength.is_binary())),
+                    ("colllocale", of(c.provider != "c")),
+                    ("collicurules", None),
+                    ("collcollate", of(c.provider == "c")),
+                    ("collctype", of(c.provider == "c")),
+                ]);
+            }
+        }
         Kind::Attributes => {
+            let own_collations: Vec<i64> = dm.model.types.collations.iter().map(|c| catalog_model::collation_oid(&c.name)).collect();
             for rel in listed(dm, &listed_oids(sql)) {
                 for c in &rel.columns {
                     let storage = if c.len == -1 { "x" } else { "p" };
@@ -1601,7 +1641,8 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                         ("atttypname", s(type_name(dm, c.type_oid, c.typmod))),
                         ("attoptions", s("")),
                         ("attversion", None),
-                        ("attcollation", s(0)),
+                        // 0 for the type's own; one a client made by its oid.
+                        ("attcollation", s(if own_collations.contains(&c.collation) { c.collation } else { 0 })),
                         ("attfdwoptions", s("")),
                         // `pg_dump` before 18 reads NOT NULL here; 18 off
                         // `notnull_name`.
@@ -2159,6 +2200,8 @@ mod tests {
             ("SELECT tableoid, oid, typname, typnamespace, typacl, CASE WHEN typrelid = 0 THEN ' '::\"char\" ELSE (SELECT relkind FROM pg_class WHERE oid = typrelid) END AS typrelkind, typtype FROM pg_type", Kind::Types),
             ("SELECT tableoid, oid, amname, amtype, amhandler::pg_catalog.regproc AS amhandler FROM pg_am", Kind::Empty),
             ("SELECT inhrelid, inhparent FROM pg_inherits", Kind::Inherits),
+            ("SELECT tableoid, oid, collname, collnamespace, collowner, collencoding FROM pg_collation", Kind::Collations),
+            ("SELECT collprovider, collversion, collisdeterministic, colliculocale AS colllocale, collicurules, collcollate, collctype FROM pg_catalog.pg_collation c WHERE c.oid = '9001'::pg_catalog.oid", Kind::Collation(9001)),
             ("SELECT pg_get_partkeydef('16431')", Kind::PartitionKey(16431)),
             ("SELECT pg_get_expr(c.relpartbound, c.oid) FROM pg_class c WHERE c.oid = CAST('16431' AS pg_catalog.oid)", Kind::PartitionBound(16431)),
             ("SELECT\na.attrelid,\na.attnum\nFROM unnest('{16391,16405}'::pg_catalog.oid[]) AS src(tbloid)\nJOIN pg_catalog.pg_attribute a ON (src.tbloid = a.attrelid) LEFT JOIN pg_catalog.pg_type t ON (a.atttypid = t.oid)\nWHERE a.attnum > 0::pg_catalog.int2\nORDER BY a.attrelid, a.attnum", Kind::Attributes),

@@ -3,8 +3,9 @@
 //!
 //! A collation is a row of `__rdb_collations`: its name, its provider, its
 //! locale and how it tells text apart. A statement that names one is written
-//! with the engine's own name before anything else reads it ([`rewrite`]),
-//! so a column made with it keeps its order after the name is gone.
+//! with the engine's own name before anything else reads it ([`rewrite`]).
+//! Which columns were given one by name is kept beside them ([`note`]):
+//! it is not dropped from under them, and `pg_dump` writes it.
 //!
 //! What text a deterministic collation calls equal is what the engine calls
 //! equal; its order is the engine's too, as for every locale. A
@@ -39,7 +40,19 @@ pub enum CollationStatement {
     Create { collation: Collation, if_not_exists: bool },
     /// `CREATE COLLATION name FROM other`.
     Copy { name: String, from: String, if_not_exists: bool },
-    Drop { names: Vec<String>, if_exists: bool },
+    Drop { names: Vec<String>, if_exists: bool, cascade: bool },
+    Alter { name: String, change: Change },
+}
+
+/// What an `ALTER COLLATION` changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    Rename(String),
+    Owner(String),
+    /// `SET SCHEMA public`: where it is already.
+    Nothing,
+    /// `REFRESH VERSION`: the engine's order has one version.
+    Refresh,
 }
 
 /// The names that stay the engine's whatever a client makes.
@@ -79,14 +92,43 @@ fn name(text: &str) -> Result<(String, &str), Refusal> {
     crate::core::rql::domains::name_at(text).ok_or_else(|| syntax(text))
 }
 
-/// `CREATE COLLATION` and `DROP COLLATION`; `None` for any other statement.
+/// `CREATE`, `DROP` and `ALTER COLLATION`; `None` for any other statement.
 pub fn parse(sql: &str) -> Option<Result<CollationStatement, Refusal>> {
     let text = sql.trim().trim_end_matches(';').trim_end();
     if let Some(rest) = past(text, "CREATE").and_then(|t| past(t, "COLLATION")) {
         return Some(parse_create(rest));
     }
+    if let Some(rest) = past(text, "ALTER").and_then(|t| past(t, "COLLATION")) {
+        return Some(parse_alter(rest));
+    }
     let rest = past(text, "DROP").and_then(|t| past(t, "COLLATION"))?;
     Some(parse_drop(rest))
+}
+
+fn parse_alter(rest: &str) -> Result<CollationStatement, Refusal> {
+    let (own, rest) = name(rest)?;
+    let to = |text: &str| {
+        let (to, end) = name(text)?;
+        if end.trim().is_empty() { Ok(to) } else { Err(syntax(end)) }
+    };
+    let change = if let Some(text) = past(rest, "RENAME").and_then(|t| past(t, "TO")) {
+        Change::Rename(to(text)?)
+    } else if let Some(text) = past(rest, "OWNER").and_then(|t| past(t, "TO")) {
+        Change::Owner(to(text)?)
+    } else if let Some(text) = past(rest, "SET").and_then(|t| past(t, "SCHEMA")) {
+        let schema = to(text)?;
+        if schema != "public" {
+            return Err(refusal("3F000", format!("schema \"{schema}\" does not exist")));
+        }
+        Change::Nothing
+    } else {
+        match past(rest, "REFRESH").and_then(|t| past(t, "VERSION")) {
+            Some(end) if end.trim().is_empty() => Change::Refresh,
+            Some(end) => return Err(syntax(end)),
+            None => return Err(syntax(rest)),
+        }
+    };
+    Ok(CollationStatement::Alter { name: own, change })
 }
 
 fn parse_drop(rest: &str) -> Result<CollationStatement, Refusal> {
@@ -99,11 +141,12 @@ fn parse_drop(rest: &str) -> Result<CollationStatement, Refusal> {
         match rest.strip_prefix(',') {
             Some(more) => text = more,
             None => {
-                let end = past(rest, "CASCADE").or_else(|| past(rest, "RESTRICT")).unwrap_or(rest).trim();
+                let cascade = past(rest, "CASCADE");
+                let end = cascade.or_else(|| past(rest, "RESTRICT")).unwrap_or(rest).trim();
                 if !end.is_empty() {
                     return Err(syntax(end));
                 }
-                return Ok(CollationStatement::Drop { names, if_exists: after.is_some() });
+                return Ok(CollationStatement::Drop { names, if_exists: after.is_some(), cascade: cascade.is_some() });
             }
         }
     }
@@ -209,6 +252,18 @@ fn ignored_by(locale: &str) -> Result<Strength, Refusal> {
         [("ks", "level2" | "secondary")] => Ok(Strength::CaseInsensitive),
         [("ks", "level1" | "primary")] => Ok(Strength::CaseAccentInsensitive),
         _ => Err(unsupported()),
+    }
+}
+
+impl Collation {
+    /// The locale a dump writes: one copied from a name of the engine's own,
+    /// or of SQL Server's, is restored by what it ignores.
+    pub(crate) fn dumped_locale(&self) -> &str {
+        match self.strength {
+            Strength::CaseInsensitive if ignored_by(&self.locale).is_err() => "und-u-ks-level2",
+            Strength::CaseAccentInsensitive if ignored_by(&self.locale).is_err() => "und-u-ks-level1",
+            _ => &self.locale,
+        }
     }
 }
 
@@ -372,6 +427,163 @@ pub async fn rewrite(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> R
     Ok(Some(written(sql, &uses, &|name| seen.iter().find(|c| c.name == name).map(|c| engine_name(c.strength)))))
 }
 
+/// What a `CREATE TABLE` or an `ALTER TABLE` says of the collations of its
+/// table's columns.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Given {
+    table: String,
+    /// Each column it makes or gives a collation, and the client's own one it
+    /// names.
+    columns: Vec<(String, Option<String>)>,
+    /// The tables a `LIKE` takes columns from.
+    like: Vec<String>,
+}
+
+/// The cheap first test of [`given`]: every statement passes it.
+pub(crate) fn may_give(database: &Database, sql: &str) -> bool {
+    if database.collations.loaded.load(Ordering::Acquire) && database.collations.is_empty() {
+        return false;
+    }
+    let text = crate::core::sql_scan::after_leading_comments(sql);
+    let rest = past(text, "CREATE").or_else(|| past(text, "ALTER"));
+    rest.and_then(|t| past(past(t, "UNLOGGED").unwrap_or(t), "TABLE")).is_some()
+}
+
+/// What `sql`, as the client wrote it, gives its table's columns; `None`
+/// when it says nothing of a collation. Read before the statement runs: an
+/// `IF NOT EXISTS` changes nothing that is there.
+pub(crate) async fn given(database: &Arc<Database>, sql: &str) -> Option<Given> {
+    ensure_loaded(database).await;
+    let has_column = |table: &str, column: &str| {
+        database.schema_view(table).is_some_and(|v| v.schema().fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)))
+    };
+    let own = |name: &str| !built_in(name) && database.collations.contains(name);
+    let given = given_by(sql, &|table| database.schema_view(table).is_some(), &has_column, &own)?;
+    (!given.columns.is_empty() || !given.like.is_empty()).then_some(given)
+}
+
+fn given_by(
+    sql: &str,
+    has_table: &dyn Fn(&str) -> bool,
+    has_column: &dyn Fn(&str, &str) -> bool,
+    own: &dyn Fn(&str) -> bool,
+) -> Option<Given> {
+    let text = crate::core::sql_scan::after_leading_comments(sql).trim_end().trim_end_matches(';');
+    let there = |t| past(t, "IF").and_then(|t| past(t, "NOT")).and_then(|t| past(t, "EXISTS"));
+    let mut given = Given::default();
+    if let Some(rest) = past(text, "CREATE") {
+        let rest = past(past(rest, "UNLOGGED").unwrap_or(rest), "TABLE")?;
+        let unless = there(rest);
+        let (table, rest) = name(unless.unwrap_or(rest)).ok()?;
+        if unless.is_some() && has_table(&table) {
+            return None;
+        }
+        let list = rest.trim_start();
+        if !list.starts_with('(') {
+            return None;
+        }
+        let close = crate::core::sql_scan::matching_close(list, 0)?;
+        for item in split_top_level(&list[1..close], b',') {
+            if let Some((from, _)) = past(item, "LIKE").and_then(|t| name(t).ok()) {
+                given.like.push(from);
+            } else if let Some(collation) = given_name(item, own)
+                && let Ok((column, _)) = name(item)
+            {
+                given.columns.push((column, Some(collation)));
+            }
+        }
+        given.table = table;
+        return Some(given);
+    }
+    let rest = past(past(text, "ALTER")?, "TABLE")?;
+    let rest = past(rest, "IF").and_then(|t| past(t, "EXISTS")).unwrap_or(rest);
+    let (table, rest) = name(past(rest, "ONLY").unwrap_or(rest)).ok()?;
+    let rest = rest.trim_start();
+    for action in split_top_level(rest.strip_prefix('*').unwrap_or(rest), b',') {
+        let column = if let Some(rest) = past(action, "ADD") {
+            let rest = past(rest, "COLUMN").unwrap_or(rest);
+            let unless = there(rest);
+            let Ok((column, _)) = name(unless.unwrap_or(rest)) else { continue };
+            if unless.is_some() && has_column(&table, &column) {
+                continue;
+            }
+            column
+        } else {
+            let Some(rest) = past(action, "ALTER") else { continue };
+            let Ok((column, rest)) = name(past(rest, "COLUMN").unwrap_or(rest)) else { continue };
+            // (A new type alone leaves the column the order it has.)
+            if past(past(rest, "SET").and_then(|t| past(t, "DATA")).unwrap_or(rest), "TYPE").is_none() || given_name(action, own).is_none() {
+                continue;
+            }
+            column
+        };
+        given.columns.push((column, given_name(action, own)));
+    }
+    given.table = table;
+    Some(given)
+}
+
+/// The client's own collation `item`, a column's definition or its new type,
+/// names after `COLLATE`: outside brackets, where a constraint's is, and
+/// before a `USING`, whose expression has its own.
+fn given_name(item: &str, own: &dyn Fn(&str) -> bool) -> Option<String> {
+    let bytes = item.as_bytes();
+    let (mut depth, mut i) = (0usize, 0usize);
+    while i < bytes.len() {
+        if let Some(end) = skip_comment(bytes, i).or_else(|| skip_quoted(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b if is_identifier_byte(b) => {
+                let start = i;
+                while i < bytes.len() && is_identifier_byte(bytes[i]) {
+                    i += 1;
+                }
+                let word = &item[start..i];
+                if depth == 0 && word.eq_ignore_ascii_case("USING") {
+                    return None;
+                }
+                if depth == 0 && word.eq_ignore_ascii_case("COLLATE") {
+                    return name(&item[i..]).ok().map(|(name, _)| name).filter(|name| own(name));
+                }
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Keeps what a statement that has run gave its table's columns.
+pub(crate) async fn note(database: &Arc<Database>, given: &Given, tx: Option<TxId>) -> Result<(), String> {
+    use crate::core::rql::comments;
+    if !given.like.is_empty() {
+        let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+        for (table, column, collation) in comments::collated(database, tx).await? {
+            if given.like.iter().any(|from| same(from, &table)) {
+                comments::note_collation(database, &given.table, &column, Some(&collation), tx).await?;
+            }
+        }
+    }
+    for (column, collation) in &given.columns {
+        comments::note_collation(database, &given.table, column, collation.as_deref(), tx).await?;
+    }
+    Ok(())
+}
+
+/// Gives the collation `from` the name `to`, where its columns have it too.
+pub async fn rename(database: &Arc<Database>, from: &str, to: &str, tx: Option<TxId>) -> Result<(), String> {
+    for found in load(database, Some(&[from.to_string()]), tx).await? {
+        remove(database, from, tx).await?;
+        store(database, &Collation { name: to.to_string(), ..found }, tx).await?;
+    }
+    crate::core::rql::comments::rename_collation(database, from, to, tx).await
+}
+
 /// `sql` as it is described: a collation changes no column's type.
 pub(crate) async fn described(database: &Arc<Database>, sql: &str) -> Option<String> {
     if !may_use_one(database, sql) {
@@ -385,6 +597,26 @@ pub(crate) async fn described(database: &Arc<Database>, sql: &str) -> Option<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_columns_a_statement_gives_a_collation() {
+        let of = |sql: &str| {
+            let given = given_by(sql, &|t| t == "old", &|_, c| c == "there", &|n| matches!(n, "cc" | "Any"))?;
+            let columns: Vec<String> = given.columns.iter().map(|(c, n)| format!("{c}={}", n.as_deref().unwrap_or("-"))).collect();
+            Some(format!("{} {} {}", given.table, columns.join(","), given.like.join(",")))
+        };
+        let create = "CREATE TABLE public.t (id int, s text COLLATE cc NOT NULL, u varchar(3) COLLATE public.\"Any\", \
+                      v text COLLATE \"C\", CHECK (id::text COLLATE cc = '1'), LIKE old INCLUDING ALL)";
+        assert_eq!(of(create).unwrap(), "t s=cc,u=Any old");
+        assert_eq!(of("CREATE TABLE IF NOT EXISTS old (s text COLLATE cc)"), None);
+        assert_eq!(of("CREATE TABLE t AS SELECT s COLLATE cc FROM u"), None);
+        assert_eq!(
+            of("ALTER TABLE ONLY t ADD COLUMN IF NOT EXISTS there text COLLATE cc, ADD n text COLLATE cc, ALTER m SET DATA TYPE text USING \
+                m COLLATE cc, ALTER k SET NOT NULL, ALTER COLUMN j TYPE text COLLATE cc, ADD COLUMN o int")
+            .unwrap(),
+            "t n=cc,j=cc,o=- "
+        );
+    }
 
     #[test]
     fn what_a_locale_ignores() {

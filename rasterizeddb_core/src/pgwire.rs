@@ -10919,6 +10919,11 @@ where
             Err((code, message)) => return fail_statement(state, stream, code, &message).await,
         },
     };
+    // Which columns it gives one, kept once it has run.
+    let given = match !state.system_catalog && !state.view_internal && crate::core::rql::collations::may_give(database, stmt) {
+        false => None,
+        true => Box::pin(crate::core::rql::collations::given(database, stmt)).await,
+    };
     let stmt = with_collations.as_deref().unwrap_or(stmt);
     // `CREATE ANALYTICS TABLE` is the CREATE TABLE it stands for from here
     // on (`rql::analytics`).
@@ -11299,6 +11304,13 @@ where
                 stream.flush().await?;
             }
         }
+    }
+    if let Some(given) = &given
+        && result.is_ok()
+        && !state.statement_failed
+        && let Err(e) = Box::pin(crate::core::rql::collations::note(database, given, state.current_tx())).await
+    {
+        log::warn!("the collations of a table's columns were not kept by name: {e}");
     }
     // A branch records the schema changes it makes, for a merge to replay
     // (`branch::note_ddl`). Inside a block, kept until the block commits.

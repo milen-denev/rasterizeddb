@@ -691,8 +691,9 @@ where
                 let broker_object = broker_object_exists(database, &relation);
                 // `topic orders`, `exchange events`, or `table t`.
                 let schema = relation == privileges::SCHEMA_KEY;
-                // Found by `alter_objects`, which sends it here.
-                let routine = matches!(tag, "ALTER FUNCTION" | "ALTER PROCEDURE" | "ALTER ROUTINE");
+                // Found by `alter_objects`, or among the collations, which
+                // send it here.
+                let routine = matches!(tag, "ALTER FUNCTION" | "ALTER PROCEDURE" | "ALTER ROUTINE" | "ALTER COLLATION");
                 let shown = match relation.strip_prefix('@').and_then(|k| k.split_once(':')) {
                     Some((kind, name)) if broker_object.is_some() || schema || routine => format!("{kind} {name}"),
                     _ if of_database => format!("database {}", database.name),

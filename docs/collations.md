@@ -36,10 +36,15 @@ nondeterministic one is taken when its ICU locale has `ks-level2` (`rdb_ci`) or
 `ks-level1` (`rdb_ci_ai`) and no other setting; anything else, and `rules`, is
 refused (0A000).
 
-A column made with it is recorded as of `rdb_ci` or `rdb_ci_ai`. So `DROP
-COLLATION` is not refused while a column uses it, and changes no column, also
-with `CASCADE`. `ALTER COLLATION` is not supported, and `pg_dump` writes none
-of them.
+A column compares by `rdb_ci` or `rdb_ci_ai` and keeps the collation's name
+beside it, which `pg_attribute`, `information_schema.columns` and `pg_dump`
+show. `DROP COLLATION` is refused while a column was given it (2BP01) and drops
+that column with `CASCADE`. `ALTER COLLATION` takes `RENAME TO`, `OWNER TO`,
+`SET SCHEMA public` and `REFRESH VERSION`.
+
+The name is not known of a column made before 1.2.10, or by an older server on
+the same directory: such a column keeps its order when the collation is
+dropped. Nor of an index or a view that writes `COLLATE name` itself.
 
 ## What follows the collation
 

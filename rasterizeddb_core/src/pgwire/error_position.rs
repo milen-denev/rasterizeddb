@@ -93,6 +93,17 @@ pub(super) fn told<'m>(sqlstate: &str, message: &'m str, called: bool) -> Told<'
     let plain = Told { message, detail: None, hint: None };
     let hint = |hint: String| Told { message, detail: None, hint: Some(hint) };
     match sqlstate {
+        "2BP01" => match message.split_once(" because other objects depend on ") {
+            Some((what, rest)) if what.starts_with("cannot drop collation ") || what == "cannot drop desired object(s)" => {
+                let Some((_, detail)) = rest.split_once(": ") else { return plain };
+                Told {
+                    message: &message[..message.len() - detail.len() - 2],
+                    detail: Some(detail.to_string()),
+                    hint: Some("Use DROP ... CASCADE to drop the dependent objects too.".to_string()),
+                }
+            }
+            _ => plain,
+        },
         "42804" => {
             let refused = [" cannot be implemented: ", " function result type: ", " expected record type: "];
             if let Some((at, words)) = refused.iter().find_map(|w| message.find(*w).map(|at| (at, *w)))

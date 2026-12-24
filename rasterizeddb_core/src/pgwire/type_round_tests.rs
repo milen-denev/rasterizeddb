@@ -924,8 +924,8 @@ async fn a_column_kept_by_columns_alone_becomes_one_of_an_enum() {
     .await;
 }
 
-/// A client's own collation, by its name: it was refused. A column made with
-/// one keeps its order when the name is gone.
+/// A client's own collation, by its name: it was refused. It is not dropped
+/// from under a column, which goes with it when the statement says so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_collation_is_made_used_and_dropped() {
     let storages: Vec<&str> = storages().into_iter().filter(|using| !using.contains("column")).collect();
@@ -952,8 +952,10 @@ async fn a_collation_is_made_used_and_dropped() {
         ("DROP COLLATION IF EXISTS nope, french", ""),
         ("DROP COLLATION german, \"Any\", c4", ""),
         ("SELECT 'a' COLLATE german = 'A'", "!42704 collation \"german\" for encoding \"UTF8\" does not exist"),
-        ("DROP COLLATION cc CASCADE", ""),
+        ("DROP COLLATION cc", "!2BP01 cannot drop collation cc because other objects depend on it"),
         ("SELECT id FROM ctt WHERE s = 'BOB' ORDER BY id", "1 / 2"),
+        ("DROP COLLATION cc CASCADE", ""),
+        ("SELECT * FROM ctt ORDER BY id", "1 / 2 / 3"),
     ])
     .await;
 }

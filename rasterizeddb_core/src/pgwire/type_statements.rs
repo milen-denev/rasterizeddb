@@ -976,8 +976,8 @@ async fn alter_domain(
     Ok(Ok(()))
 }
 
-/// `CREATE COLLATION`, `DROP COLLATION` (`core::rql::collations`). The role
-/// that makes one owns it, and it alone or a superuser drops it.
+/// `CREATE`, `ALTER` and `DROP COLLATION` (`core::rql::collations`). The role
+/// that makes one owns it, and it alone or a superuser changes or drops it.
 pub(super) async fn handle_collation_statement<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -987,14 +987,186 @@ pub(super) async fn handle_collation_statement<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    use crate::core::rql::collations::{Change, CollationStatement};
+    use crate::core::rql::privileges::PrivilegeStatement;
+    let coded = |(code, message): user_types::Refusal| (code.to_string(), message);
     let done = match parsed {
-        Ok(statement) => run_collation_statement(database, state, statement).await,
-        Err(refusal) => Err(refusal),
+        // An owner is given as any object's is, once the name is known.
+        Ok(CollationStatement::Alter { name, change: Change::Owner(owner) }) => match collation_to_change(database, state, &name).await {
+            Err(refusal) => Err(coded(refusal)),
+            Ok(()) => {
+                let give = PrivilegeStatement::OwnerTo { relation: format!("@collation:{name}"), owner, tag: "ALTER COLLATION" };
+                return super::privilege_statements::handle_privilege_statement(database, state, stream, Ok(give)).await;
+            }
+        },
+        // Several rows, and the columns a CASCADE takes: all of it or none.
+        Ok(statement @ (CollationStatement::Alter { .. } | CollationStatement::Drop { .. })) => {
+            let notices = crate::core::notice::hold();
+            let own_block = state.transaction.is_none();
+            if own_block && let Err(e) = view_statements::open_own_block(database, state).await? {
+                drop(notices);
+                return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+            }
+            let mut done = match statement {
+                CollationStatement::Drop { names, if_exists, cascade } => {
+                    Box::pin(drop_collations(database, state, names, if_exists, cascade)).await?
+                }
+                CollationStatement::Alter { name, change } => alter_collation(database, state, &name, change).await.map_err(coded),
+                other => run_collation_statement(database, state, other).await.map_err(coded),
+            };
+            if own_block {
+                let ended = Box::pin(end_own_block(database, state, done.is_ok())).await;
+                if let (Ok(_), Err(refusal)) = (&done, ended) {
+                    done = Err(coded(refusal));
+                }
+            }
+            drop(notices);
+            done
+        }
+        Ok(statement) => run_collation_statement(database, state, statement).await.map_err(coded),
+        Err(refusal) => Err(coded(refusal)),
     };
     match done {
         Ok(tag) => send_command_complete(stream, tag).await,
-        Err((code, message)) => fail_statement(state, stream, code, &message).await,
+        Err((code, message)) => fail_statement(state, stream, &code, &message).await,
     }
+}
+
+/// Refuses the change of a collation that is not there or not the role's.
+async fn collation_to_change(database: &Arc<Database>, state: &SessionState, name: &str) -> Result<(), user_types::Refusal> {
+    use crate::core::rql::privileges;
+    if read_only(state) {
+        return Err(("25006", read_only_message("ALTER COLLATION")));
+    }
+    let tx = state.current_tx();
+    let found = crate::core::rql::collations::load(database, Some(&[name.to_string()]), tx).await.map_err(|e| (sqlstate_for(&e), e))?;
+    if found.is_empty() {
+        return Err(("42704", format!("collation \"{name}\" for encoding \"UTF8\" does not exist")));
+    }
+    if state.role_rights() && !state.principal.may_administer() {
+        let rows = privileges::load_shared(database, tx).await.map_err(|e| privileges::unreadable("privilege", &e.to_string()))?;
+        if !privileges::owns(&rows, &state.principal.name, &format!("@collation:{name}")) {
+            return Err(("42501", format!("must be owner of collation {name}")));
+        }
+    }
+    Ok(())
+}
+
+/// `ALTER COLLATION` but for `OWNER TO`, in the block open for it.
+async fn alter_collation(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    name: &str,
+    change: crate::core::rql::collations::Change,
+) -> Result<&'static str, user_types::Refusal> {
+    use crate::core::rql::collations::{self, Change};
+    collation_to_change(database, state, name).await?;
+    if let Some(t) = state.transaction.as_mut() {
+        t.queried = true;
+    }
+    let tx = state.current_tx();
+    match change {
+        Change::Rename(to) => {
+            if collations::exists(database, &to, tx).await? {
+                return Err(("42710", format!("collation \"{to}\" already exists in schema \"public\"")));
+            }
+            let failed = |e: String| (sqlstate_for(&e), e);
+            collations::rename(database, name, &to, tx).await.map_err(failed)?;
+            let (old, new) = (format!("@collation:{name}"), format!("@collation:{to}"));
+            crate::core::rql::privileges::rename(database, &old, &new, tx).await.map_err(failed)?;
+        }
+        Change::Refresh => crate::core::notice::push("NOTICE", "00000", "version has not changed".to_string()),
+        Change::Owner(_) | Change::Nothing => {}
+    }
+    Ok("ALTER COLLATION")
+}
+
+/// `DROP COLLATION`, in the block open for it: refused while a column was
+/// given one of `names`, and with `CASCADE` those columns go too.
+async fn drop_collations(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    names: Vec<String>,
+    if_exists: bool,
+    cascade: bool,
+) -> io::Result<Result<&'static str, (String, String)>> {
+    use crate::core::rql::collations;
+    let going = match collations_to_drop(database, state, names, if_exists).await {
+        Ok(going) => going,
+        Err((code, message)) => return Ok(Err((code.to_string(), message))),
+    };
+    let tx = state.current_tx();
+    let failed = |e: String| (sqlstate_for(&e).to_string(), e);
+    let mut used = match crate::core::rql::comments::collated(database, tx).await {
+        Ok(used) => used,
+        Err(e) => return Ok(Err(failed(e))),
+    };
+    let pending = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
+    used.retain(|(table, _, collation)| going.contains(collation) && !pending.iter().any(|p| p.eq_ignore_ascii_case(table)));
+    if !used.is_empty() && !cascade {
+        let what = match going.as_slice() {
+            [one] => format!("collation {one} because other objects depend on it"),
+            _ => "desired object(s) because other objects depend on them".to_string(),
+        };
+        let each = used.iter().map(|(table, column, collation)| format!("column {column} of table {table} depends on collation {collation}"));
+        let each = each.collect::<Vec<_>>().join("\n");
+        return Ok(Err(("2BP01".to_string(), format!("cannot drop {what}: {each}"))));
+    }
+    if !used.is_empty() {
+        let columns = used.into_iter().map(|(table, column, _)| (table, column)).collect();
+        let dropping = Dropping { enums: Vec::new(), domains: Vec::new(), columns, views: Vec::new() };
+        if let Err(refusal) = Box::pin(drop_all(database, state, &dropping)).await? {
+            return Ok(Err(refusal));
+        }
+    }
+    for name in going {
+        if let Err(e) = collations::remove(database, &name, tx).await {
+            return Ok(Err(failed(e)));
+        }
+        let filter = format!("relation = {}", crate::auth::quote(&format!("@collation:{name}")));
+        if let Err(e) = crate::core::rql::privileges::delete_where(database, &filter, tx).await {
+            return Ok(Err(failed(e)));
+        }
+    }
+    Ok(Ok("DROP COLLATION"))
+}
+
+/// The ones of `names` that are there, which must be the role's to drop.
+async fn collations_to_drop(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    names: Vec<String>,
+    if_exists: bool,
+) -> Result<Vec<String>, user_types::Refusal> {
+    use crate::core::rql::{collations, privileges};
+    if read_only(state) {
+        return Err(("25006", read_only_message("DROP COLLATION")));
+    }
+    if let Some(t) = state.transaction.as_mut() {
+        t.queried = true;
+    }
+    collations::ensure_loaded(database).await;
+    let tx = state.current_tx();
+    let mut going: Vec<String> = Vec::new();
+    for name in names {
+        let found = collations::load(database, Some(std::slice::from_ref(&name)), tx).await.map_err(|e| (sqlstate_for(&e), e))?;
+        match found.is_empty() {
+            false if going.contains(&name) => {}
+            false => going.push(name),
+            true if if_exists => {
+                crate::core::notice::push("NOTICE", "00000", format!("collation \"{name}\" does not exist, skipping"));
+            }
+            true => return Err(("42704", format!("collation \"{name}\" for encoding \"UTF8\" does not exist"))),
+        }
+    }
+    if state.role_rights() && !state.principal.may_administer() {
+        let rows = privileges::load_shared(database, tx).await.map_err(|e| privileges::unreadable("privilege", &e.to_string()))?;
+        let mine = |name: &String| privileges::owns(&rows, &state.principal.name, &format!("@collation:{name}"));
+        if let Some(name) = going.iter().find(|name| !mine(name)) {
+            return Err(("42501", format!("must be owner of collation {name}")));
+        }
+    }
+    Ok(going)
 }
 
 async fn run_collation_statement(
@@ -1004,7 +1176,7 @@ async fn run_collation_statement(
 ) -> Result<&'static str, user_types::Refusal> {
     use crate::core::rql::collations::{self, Collation, CollationStatement};
     use crate::core::rql::privileges;
-    let verb = if matches!(statement, CollationStatement::Drop { .. }) { "DROP COLLATION" } else { "CREATE COLLATION" };
+    let verb = "CREATE COLLATION";
     if read_only(state) {
         return Err(("25006", read_only_message(verb)));
     }
@@ -1021,34 +1193,8 @@ async fn run_collation_statement(
             let from = collations::named(database, &from, tx).await?;
             (Collation { name, ..from }, if_not_exists)
         }
-        CollationStatement::Drop { names, if_exists } => {
-            let mut going = Vec::new();
-            for name in names {
-                let found = collations::load(database, Some(std::slice::from_ref(&name)), tx).await.map_err(failed)?;
-                match found.is_empty() {
-                    false => going.push(name),
-                    true if if_exists => {
-                        crate::core::notice::push("NOTICE", "00000", format!("collation \"{name}\" does not exist, skipping"));
-                    }
-                    true => return Err(("42704", format!("collation \"{name}\" for encoding \"UTF8\" does not exist"))),
-                }
-            }
-            if state.role_rights() && !state.principal.may_administer() {
-                let rows = privileges::load_shared(database, tx)
-                    .await
-                    .map_err(|e| privileges::unreadable("privilege", &e.to_string()))?;
-                let mine = |name: &String| privileges::owner_of(&rows, &key(name)).is_some_and(|owner| owner == state.principal.name);
-                if let Some(name) = going.iter().find(|name| !mine(name)) {
-                    return Err(("42501", format!("must be owner of collation {name}")));
-                }
-            }
-            for name in going {
-                collations::remove(database, &name, tx).await.map_err(failed)?;
-                let filter = format!("relation = {}", crate::auth::quote(&key(&name)));
-                privileges::delete_where(database, &filter, tx).await.map_err(failed)?;
-            }
-            return Ok(verb);
-        }
+        // (Answered before this.)
+        CollationStatement::Drop { .. } | CollationStatement::Alter { .. } => return Ok(verb),
     };
     let (collation, if_not_exists) = made;
     if collations::exists(database, &collation.name, tx).await? {
