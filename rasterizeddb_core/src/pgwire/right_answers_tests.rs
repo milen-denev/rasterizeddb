@@ -1497,6 +1497,8 @@ async fn a_body_that_writes_is_not_run_once_for_many_rows() {
             ("", "SELECT id, (SELECT adds(1)) AS n FROM t ORDER BY id", "1|2; 2|2; 3|2; SELECT 3"),
             ("", "UPDATE t SET a = adds(1) WHERE id = 2 RETURNING id, a", "2|3; UPDATE 1"),
             ("", "SELECT id, adds(1) AS n FROM t WHERE id = 1", "1|4; SELECT 1"),
+            // (A call for a row that is not there is none.)
+            ("", "SELECT id, adds(1) AS n FROM t WHERE id = 77", "SELECT 0"),
             ("", "INSERT INTO t VALUES (4, adds(1)), (5, adds(1)) RETURNING id, a", "4|5; 5|6; INSERT 0 2"),
             ("", "SELECT n, adds(1) AS m FROM (SELECT 7 AS n) q", "7|7; SELECT 1"),
             ("", "SELECT id, counts(4) AS n FROM t WHERE counts(1) = 4 ORDER BY id LIMIT 2", "1|7; 2|7; SELECT 2"),

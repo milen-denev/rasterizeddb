@@ -2369,8 +2369,10 @@ async fn called_for_no_row(
         if conditions.contains(&one.condition) {
             continue;
         }
-        // (What the question fails with, the statement will.)
-        match query_as_caller(database, state, &one.asked, &[]).await? {
+        // (What the question fails with, the statement will.) Under a snapshot
+        // of its own: the statement's is taken once the functions have written.
+        let asked = Box::pin(query_as_caller(database, state, &one.asked, &[]));
+        match crate::core::rql::statement_snapshot::apart(asked).await? {
             Ok(rows) if rows.rows.is_empty() => conditions.push(one.condition),
             _ => return Ok(None),
         }
