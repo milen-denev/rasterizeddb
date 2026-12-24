@@ -1479,13 +1479,6 @@ impl PgBridge {
         self.remote.is_some()
     }
 
-    /// Whether the session is gone with its ended connection: it answers no
-    /// more statements. (A front-end node's is on the cluster, and ends when
-    /// this side closes it.)
-    pub(crate) fn session_gone(&self) -> bool {
-        self.is_ended() && self.remote.is_none()
-    }
-
     /// Runs `sql` for its effect, its answer read to the end.
     #[cfg(any(feature = "mysql_wire", feature = "mssql_wire"))]
     pub(crate) async fn quietly(&mut self, sql: &str) -> Result<(), PgNotice> {
@@ -1952,7 +1945,7 @@ mod reading_tests {
         tokio::time::timeout(wait, end.wait()).await.expect("the connection is told");
         let stopped = bridge.step().await.unwrap_err();
         assert_eq!((stopped.code.as_str(), stopped.message.as_str()), ("57P01", ENDED));
-        assert!(bridge.was_stopped() && bridge.session_gone());
+        assert!(bridge.was_stopped() && bridge.is_ended());
         bridge.end_whole();
         assert!(bridge.over().is_some(), "also with nothing running");
         let refused = PgBridge::open(catalog, "app", options()).await.err().expect("nothing more is opened");
