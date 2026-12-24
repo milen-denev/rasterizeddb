@@ -14159,6 +14159,11 @@ where
         {
             log::error!("the policies that name column {from} of {table}, now {to}, were not changed: {e}");
         }
+        if let Err(e) =
+            Box::pin(crate::core::rql::sequence_catalog::columns_changed(database, temp_named.as_deref().unwrap_or(stmt), state.current_tx())).await
+        {
+            crate::core::notice::push("WARNING", "01000", format!("the sequences of the columns did not follow them: {e}"));
+        }
         trigger_exec::after_table_ddl(database, state.current_tx(), &ddl).await;
         declared_partition_statements::after_table_ddl(database, state.current_tx(), &ddl).await;
         Box::pin(declared_partition_statements::counters_follow_rename(database, state, &ddl)).await;

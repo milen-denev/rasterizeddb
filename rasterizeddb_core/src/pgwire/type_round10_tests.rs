@@ -635,3 +635,30 @@ async fn a_refused_drop_leaves_what_belongs_to_the_table() {
     ])
     .await;
 }
+
+/// A sequence that a column owns follows its name, and goes with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sequence_goes_with_the_column_that_owns_it() {
+    answers_once(&[
+        "CREATE SEQUENCE s4 INCREMENT 5",
+        "CREATE TABLE t4 (id int DEFAULT nextval('s4'), v int)",
+        "ALTER SEQUENCE s4 OWNED BY t4.id",
+        "ALTER TABLE t4 RENAME COLUMN id TO k",
+        "CREATE SEQUENCE s6",
+        "CREATE TABLE t6 (id int DEFAULT nextval('s6'), v int)",
+        "ALTER SEQUENCE s6 OWNED BY t6.v",
+    ], &[
+        ("SELECT pg_get_serial_sequence('t4', 'k')", "public.s4"),
+        ("BEGIN", ""),
+        ("ALTER TABLE t4 DROP COLUMN k", ""),
+        ("SELECT nextval('s4')", "!42P01 relation \"s4\" does not exist"),
+        ("ROLLBACK", ""),
+        ("INSERT INTO t4 (v) VALUES (1), (2) RETURNING k", "1 / 6"),
+        ("ALTER TABLE t4 DROP COLUMN k", ""),
+        ("SELECT count(*) FROM pg_sequences WHERE sequencename = 's4'", "0"),
+        // Read by another column still: it stays. (PostgreSQL asks for CASCADE.)
+        ("ALTER TABLE t6 DROP COLUMN v", ""),
+        ("INSERT INTO t6 DEFAULT VALUES RETURNING id", "1"),
+    ])
+    .await;
+}
