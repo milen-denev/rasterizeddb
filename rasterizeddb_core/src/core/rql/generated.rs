@@ -288,6 +288,38 @@ pub fn typed_constant(text: &str, field: &crate::core::row::schema::SchemaField)
     Some(format!("{text}::{}", crate::core::rql::lateral::cast_type_name(&ty)?))
 }
 
+/// A NULL for `field` saying the column's type, for the types whose functions
+/// are not a text's: bare, `extract(hour from ev)` over a row without an `ev`
+/// was `extract(text)`, which no function is, and the row was refused.
+/// `None` for any other column.
+pub fn typed_null(field: &crate::core::row::schema::SchemaField) -> Option<String> {
+    use crate::core::db_type::DbType;
+    let ty = match field.literal_type() {
+        DbType::DATETIME => return Some("NULL::timestamptz".to_string()),
+        DbType::TIMESTAMP => return Some("NULL::timestamp".to_string()),
+        _ => match field.declared_type() {
+            // `::bit` alone is one bit.
+            DbType::BIT => DbType::VARBIT,
+            t @ (DbType::BOOL
+            | DbType::DATE
+            | DbType::TIME
+            | DbType::TIMETZ
+            | DbType::INTERVAL
+            | DbType::INET
+            | DbType::CIDR
+            | DbType::JSONB
+            | DbType::JSON
+            | DbType::JSONTEXT
+            | DbType::BYTEA
+            | DbType::VARBIT) => t,
+            DbType::ARRAYOF(code) if DbType::from_byte(code) != DbType::BIT => DbType::ARRAYOF(code),
+            t if crate::core::rql::pg_functions::is_range(&t) => t,
+            _ => return None,
+        },
+    };
+    Some(format!("NULL::{}", crate::core::rql::lateral::cast_type_name(&ty)?))
+}
+
 /// The literal an input column will actually hold once stored, for a
 /// generation expression to read.
 ///

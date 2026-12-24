@@ -662,3 +662,31 @@ async fn a_sequence_goes_with_the_column_that_owns_it() {
     ])
     .await;
 }
+
+/// A generated column's functions are given the type of a column that is
+/// NULL: `extract(hour from ev)` refused every row without an `ev`.
+/// Mutation: `generated::typed_null` answers `None`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_generated_column_reads_a_null_as_its_columns_type() {
+    let read = "SELECT id, eh, dy, th, ih, al, jt, fa, bl, dn FROM gn ORDER BY id";
+    answers_once(&[
+        "CREATE TABLE gn (id int, ev timestamptz, d date, t time, i interval, a int[], j jsonb, ip inet, b bytea, \
+         eh int GENERATED ALWAYS AS (extract(hour from ev at time zone 'UTC')) STORED, dy int GENERATED ALWAYS AS (extract(year from d)) STORED, \
+         th int GENERATED ALWAYS AS (extract(hour from t)) STORED, ih int GENERATED ALWAYS AS (date_part('hour', i)) STORED, \
+         al int GENERATED ALWAYS AS (coalesce(array_length(a, 1), 0)) STORED, jt text GENERATED ALWAYS AS (coalesce(jsonb_typeof(j), 'none')) STORED, \
+         fa int GENERATED ALWAYS AS (family(ip)) STORED, bl int GENERATED ALWAYS AS (length(b)) STORED, dn boolean GENERATED ALWAYS AS (d IS NULL) STORED){u}",
+        "INSERT INTO gn (id) VALUES (1)",
+        "INSERT INTO gn (id, ev, d) VALUES (2, NULL, '2026-07-01'), (3, '2026-07-01 05:00+00', NULL)",
+        "INSERT INTO gn (id, t, i, a, j, ip, b) SELECT 4, '07:30'::time, '3 hours'::interval, ARRAY[1,2], '[1]'::jsonb, '10.0.0.1'::inet, '\\x0102'::bytea",
+    ], &[
+        (read, "1|NULL|NULL|NULL|NULL|0|none|NULL|NULL|t / 2|NULL|2026|NULL|NULL|0|none|NULL|NULL|f / 3|5|NULL|NULL|NULL|0|none|NULL|NULL|t / 4|NULL|NULL|7|3|2|array|4|2|t"),
+        ("UPDATE gn SET ev = NULL, d = NULL WHERE id IN (2, 3)", ""),
+        ("UPDATE gn SET t = NULL, i = NULL, a = NULL, j = NULL, ip = NULL, b = NULL WHERE id = 4", ""),
+        (read, "1|NULL|NULL|NULL|NULL|0|none|NULL|NULL|t / 2|NULL|NULL|NULL|NULL|0|none|NULL|NULL|t / 3|NULL|NULL|NULL|NULL|0|none|NULL|NULL|t / 4|NULL|NULL|NULL|NULL|0|none|NULL|NULL|t"),
+        ("SET TIME ZONE 'Europe/Sofia'", ""),
+        ("UPDATE gn SET d = '2025-01-01' WHERE id = 2", ""),
+        ("UPDATE gn SET d = NULL, ev = NULL WHERE id = 2", ""),
+        ("SELECT id, eh, dy, dn FROM gn WHERE id = 2", "2|NULL|NULL|t"),
+    ])
+    .await;
+}

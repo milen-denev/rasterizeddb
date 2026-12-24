@@ -19923,6 +19923,13 @@ fn supply_generated_values(
     // column's type, as PostgreSQL computes it.
     for (name, literal) in values.iter_mut() {
         if let Some(field) = fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name)) {
+            // A NULL says its column's type to the functions that ask.
+            if literal.trim().eq_ignore_ascii_case("NULL") {
+                if let Some(typed) = crate::core::rql::generated::typed_null(field) {
+                    *literal = typed;
+                }
+                continue;
+            }
             *literal = crate::core::value_codec::written_epoch_literal(&field.literal_type(), literal)
                 .unwrap_or_else(|| crate::core::rql::generated::as_stored(literal, field));
         }
@@ -20582,7 +20589,10 @@ fn inputs_in_this_zone(inputs: &[(String, String)], schema: &crate::core::row::s
         .map(|(name, value)| {
             let field = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name));
             let dated = field.is_some_and(is_dated);
-            if value.trim().eq_ignore_ascii_case("NULL") || !(dated || reads_dated(value, schema)) {
+            if value.trim().eq_ignore_ascii_case("NULL")
+                || field.and_then(crate::core::rql::generated::typed_null).as_deref() == Some(value.as_str())
+                || !(dated || reads_dated(value, schema))
+            {
                 return (name.clone(), value.clone());
             }
             // The whole is parsed under UTC.
@@ -20642,7 +20652,10 @@ fn recompute_generated_in_update(
         })
         .map(|(name, value)| {
             let quoted = value.trim().starts_with('\'');
+            let null = value.trim().eq_ignore_ascii_case("NULL");
             match schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&name)) {
+                // A NULL says its column's type too.
+                Some(f) if null && let Some(typed) = crate::core::rql::generated::typed_null(f) => (name, typed),
                 Some(f) if quoted && f.db_type == crate::core::db_type::DbType::DATETIME => {
                     let typed = crate::core::rql::generated::as_stored(&value, f);
                     (name, typed)
