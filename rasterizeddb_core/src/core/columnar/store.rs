@@ -710,14 +710,25 @@ pub async fn held<S: StorageIO>(table: &Table<S>) -> tokio::sync::OwnedRwLockRea
 
 /// The table under `visibility`, the snapshot taken before this is called;
 /// `fields` are those whose loose values are wanted. `None` when too many
-/// rows lie outside the groups.
-pub async fn view<S: StorageIO>(table: &Table<S>, visibility: &Visibility, fields: &[SchemaField]) -> io::Result<Option<View>> {
+/// rows lie outside the groups. Without `waiting`, the rows outside a
+/// column-only table's groups are not read: a write that asks which rows of
+/// the groups it is to take finds the others by itself, however many wait.
+pub async fn view<S: StorageIO>(
+    table: &Table<S>,
+    visibility: &Visibility,
+    fields: &[SchemaField],
+    waiting: bool,
+) -> io::Result<Option<View>> {
     // No compaction moves a row while its slot is in hand, and no sweep
     // gives away the bytes of one.
     let _gate = table.compaction_gate.read().await;
     let _reading = table.reading()?;
     let segment = table.columnar_changes.segment.clone().read_owned().await;
-    let slots = table.io_pointers()?.get_len().await / ROW_POINTER_RECORD_LEN as u64;
+    let slots = if waiting || !table.schema.special.is_column_only() {
+        table.io_pointers()?.get_len().await / ROW_POINTER_RECORD_LEN as u64
+    } else {
+        0
+    };
     let columnar = table.schema.special.is_columnar();
     let (groups, ask, frozen, freeze) = if !columnar {
         (Vec::new(), Vec::new(), 0, false)

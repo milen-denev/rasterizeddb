@@ -542,7 +542,7 @@ async fn answer_taken(
     let mut catalog = Catalog::new();
     let plain = plain_read(&q);
     for (name, table) in tables {
-        match load_meta(&name, table, wanted.as_ref(), &visibility, raw, plain).await {
+        match load_meta(&name, table, wanted.as_ref(), &visibility, raw, plain, true).await {
             Ok(Some(meta)) => {
                 catalog.insert(name, std::sync::Arc::new(meta));
             }
@@ -729,6 +729,8 @@ async fn load_meta(
     visibility: &Visibility,
     raw: bool,
     plain: bool,
+    // Whether the rows outside a column-only table's groups are read too.
+    waiting: bool,
 ) -> Result<Option<TableMeta>, String> {
     let Some((fields, read)) = fields_of(&table.schema, wanted, raw, plain) else { return Ok(None) };
     if table.io_pointers().is_err() {
@@ -736,7 +738,7 @@ async fn load_meta(
     }
     let refreeze = table.schema.special.is_columnar() && super::store::refreeze_enabled();
     let (stored, classes): (Vec<SchemaField>, Vec<Class>) = read.into_iter().unzip();
-    let view = match super::store::view(&table, visibility, &stored).await {
+    let view = match super::store::view(&table, visibility, &stored, waiting).await {
         Ok(Some(v)) => v,
         Ok(None) => {
             // Too much of it outside its groups: the row executor's this
@@ -1122,8 +1124,8 @@ async fn matching_rows_as(
     };
     let q = super::sql::parse_answered(&sql).map_err(|e| refused(&e))?;
     let wanted = plan::wanted_columns(&q);
-    let Some(meta) = load_meta(&name.clone(), table, wanted.as_ref(), visibility, raw, false).await? else {
-        return Err(refused("it reads a type the columnar engine does not compute in, or too many rows wait outside the row groups"));
+    let Some(meta) = load_meta(&name.clone(), table, wanted.as_ref(), visibility, raw, false, false).await? else {
+        return Err(refused("it reads a type the columnar engine does not compute in"));
     };
     let mut catalog = Catalog::new();
     catalog.insert(name.clone(), std::sync::Arc::new(meta));
