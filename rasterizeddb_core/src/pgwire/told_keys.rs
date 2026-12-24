@@ -43,11 +43,17 @@ impl<'a> Reader<'a> {
 /// `message`, a duplicate's or a foreign key's, without the values of its
 /// key, where the session's role is not told them. `None` leaves it as it is.
 pub(super) async fn shortened(database: &Arc<Database>, state: &SessionState, message: &str) -> Option<String> {
+    shortened_in(database, state, message, state.current_tx()).await
+}
+
+/// [`shortened`] by the rights and the tables that `tx` sees: a block's own,
+/// where its session has let go of it to commit it.
+pub(super) async fn shortened_in(database: &Arc<Database>, state: &SessionState, message: &str, tx: Option<TxId>) -> Option<String> {
     if !policy_paths::held_role(state) {
         return None;
     }
     let about = state.failing_row.as_deref().filter(|row| head(&row.message) == head(message));
-    shortened_for(database, &Reader::of(state), about, message).await
+    shortened_for(database, &Reader { tx, ..Reader::of(state) }, about, message).await
 }
 
 /// `message` up to the key it names.
@@ -206,7 +212,7 @@ pub(super) async fn shown_row(database: &Arc<Database>, reader: Option<&Reader<'
         row.columns.sort_by_key(|(name, _)| order.iter().position(|o| o.eq_ignore_ascii_case(name)));
         row.table = parent;
     }
-    let Some(reader) = reader else { return row.shown(|_| true) };
+    let Some(reader) = reader else { return row.shown() };
     let rows = privileges::load_settled(database, reader.tx).await.ok()?;
     let who = Who { role: reader.role.to_string(), superuser: false };
     let held = policies::held_among(database, &rows, std::iter::once(row.table.clone()).collect(), &[&who], reader.tx).await;
@@ -214,14 +220,14 @@ pub(super) async fn shown_row(database: &Arc<Database>, reader: Option<&Reader<'
         return None;
     }
     if reader.own.contains(&row.table.as_str()) || privileges::allows(&rows, reader.role, &row.table, "SELECT") {
-        return row.shown(|_| true);
+        return row.shown();
     }
     let mut may = privileges::granted_columns(&rows, reader.role, &row.table, "SELECT");
     may.extend(row.written.iter().cloned());
     if let Some(statement) = statement {
         may.extend(privilege_statements::written_columns(database, statement, &row.table));
     }
-    row.shown(|name| may.iter().any(|m| m.eq_ignore_ascii_case(name)))
+    row.shown_of(|name| may.iter().any(|m| m.eq_ignore_ascii_case(name)))
 }
 
 /// The columns of each key of `schema` an error calls `name`.

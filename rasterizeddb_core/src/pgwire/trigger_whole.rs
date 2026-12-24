@@ -712,7 +712,7 @@ where
     let own_block = state.transaction.is_none();
     if own_block {
         if let Err(e) = super::view_statements::open_own_block(database, state).await? {
-            return send_error_response(stream, sqlstate_for(&e), &e).await;
+            return fail_statement(state, stream, sqlstate_for(&e), &e).await;
         }
     }
     let ran = Box::pin(truncate_all(database, state, stmt, &all)).await?;
@@ -802,7 +802,7 @@ where
     let own_block = state.transaction.is_none();
     if own_block {
         if let Err(e) = super::view_statements::open_own_block(database, state).await? {
-            return send_error_response(stream, sqlstate_for(&e), &e).await;
+            return fail_statement(state, stream, sqlstate_for(&e), &e).await;
         }
     }
     // No one text to run it by the next time.

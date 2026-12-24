@@ -317,8 +317,7 @@ where
     };
     match work(database, state, parsed).await? {
         Ok(tag) => send_command_complete(stream, &tag).await,
-        Err((code, message)) if state.transaction.is_some() => fail_statement(state, stream, &code, &message).await,
-        Err((code, message)) => send_error_response(stream, &code, &message).await,
+        Err((code, message)) => fail_statement(state, stream, &code, &message).await,
     }
     .map(Some)
 }

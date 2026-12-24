@@ -133,3 +133,31 @@ async fn a_transaction_no_global_id_names_is_rolled_back_at_the_next_start() {
     drop(db);
     crate::core::wal::remove_for(&dir.path().to_string_lossy());
 }
+
+/// A key put off to the block's end is asked when it is prepared, as in
+/// PostgreSQL: there is no asking it at `COMMIT PREPARED`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deferred_key_is_asked_when_the_block_is_prepared() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = opened(dir.path(), "prepared_deferred").await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE p (id INT PRIMARY KEY)",
+        "CREATE TABLE c (v INT CONSTRAINT c_fk REFERENCES p (id) DEFERRABLE INITIALLY DEFERRED)",
+        "BEGIN",
+        "INSERT INTO c VALUES (1)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let e = send(&db, &mut s, "PREPARE TRANSACTION 'g'").await.expect_err("no such parent");
+    assert!(e.contains("23503") && e.contains("Key (v)=(1) is not present in table \"p\"."), "{e}");
+    assert!(s.state.transaction.is_none());
+    let e = send(&db, &mut s, "COMMIT PREPARED 'g'").await.expect_err("nothing was prepared");
+    assert!(e.contains("42704"), "{e}");
+    assert_eq!(sums(&db, &mut s, "c").await, "0|");
+    // With its parent there it is prepared, and committed.
+    for sql in ["BEGIN", "INSERT INTO c VALUES (1)", "INSERT INTO p VALUES (1)", "PREPARE TRANSACTION 'g'", "COMMIT PREPARED 'g'"] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(sums(&db, &mut s, "c").await, "1|1");
+}

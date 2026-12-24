@@ -451,7 +451,7 @@ where
     }
     let own_block = state.transaction.is_none();
     if own_block && let Err(e) = super::super::view_statements::open_own_block(database, state).await? {
-        return send_error_response(stream, sqlstate_for(&e), &e).await;
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
     }
     let mut out = Vec::<u8>::new();
     let fired = trigger_whole::StatementTriggers::of_statement();
