@@ -345,6 +345,10 @@ pub struct Replication {
     /// belong to. Their statements must not be captured again, or a mesh would
     /// echo every transaction forever.
     applying: DashMap<TxId, NodeId, ahash::RandomState>,
+
+    /// How many `applying` holds: every insert asks, and whether the map is
+    /// empty takes the lock of each of its shards.
+    applying_now: std::sync::atomic::AtomicUsize,
     peers: DashMap<String, Arc<PeerHandle>, ahash::RandomState>,
     stats: Stats,
     table_stamps: DashMap<String, TableStamp, ahash::RandomState>,
@@ -486,6 +490,7 @@ impl Replication {
             capture: DashMap::with_hasher(ahash::RandomState::new()),
             ever_captured: AtomicBool::new(false),
             applying: DashMap::with_hasher(ahash::RandomState::new()),
+            applying_now: std::sync::atomic::AtomicUsize::new(0),
             peers: DashMap::with_hasher(ahash::RandomState::new()),
             stats: Stats::default(),
             table_stamps: DashMap::with_hasher(ahash::RandomState::new()),
@@ -913,23 +918,27 @@ impl Replication {
     /// forever, each hop re-originating it under a fresh sequence that the
     /// deduplication could not recognise.
     pub fn enter_apply(&self, tx: TxId, origin: NodeId) {
-        self.applying.insert(tx, origin);
+        // Counted before it is in, and out before it is not.
+        self.applying_now.fetch_add(1, Ordering::SeqCst);
+        if self.applying.insert(tx, origin).is_some() {
+            self.applying_now.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     pub fn leave_apply(&self, tx: TxId) {
-        if !self.applying.is_empty() {
-            self.applying.remove(&tx);
+        if self.applies_any() && self.applying.remove(&tx).is_some() {
+            self.applying_now.fetch_sub(1, Ordering::SeqCst);
         }
     }
 
     /// `savepoint`, opened inside `block`, applies what `block` applies.
     pub fn inherit_apply(&self, block: TxId, savepoint: TxId) {
-        if self.applying.is_empty() {
+        if !self.applies_any() {
             return;
         }
         let origin = self.applying.get(&block).map(|origin| *origin);
         if let Some(origin) = origin {
-            self.applying.insert(savepoint, origin);
+            self.enter_apply(savepoint, origin);
         }
     }
 
@@ -968,9 +977,14 @@ impl Replication {
         self.halted.get(&origin).map(|why| why.value().clone())
     }
 
+    fn applies_any(&self) -> bool {
+        self.applying_now.load(Ordering::Acquire) != 0
+    }
+
+    /// One load while nothing is applied.
     #[inline]
     pub fn is_applying(&self, tx: TxId) -> bool {
-        !self.applying.is_empty() && self.applying.contains_key(&tx)
+        self.applies_any() && self.applying.contains_key(&tx)
     }
 
     /// Records that `node` wrote `tables` at `hlc`, for last-writer-wins.
