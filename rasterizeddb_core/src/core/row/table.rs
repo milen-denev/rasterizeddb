@@ -7705,7 +7705,7 @@ impl<S: StorageIO> Table<S> {
                 out.push((ts, cells));
             } else {
                 let cells: Vec<(u32, &[u8])> = cells.iter().map(|(o, b)| (*o, b.as_slice())).collect();
-                retired.push((ts, crate::core::ledger_hooks::version_leaves(store, &self.schema, ts, &cells)));
+                retired.push((ts, pointer.xmin, crate::core::ledger_hooks::version_leaves(store, &self.schema, ts, &cells)));
             }
         }
         Ok((out, retired))

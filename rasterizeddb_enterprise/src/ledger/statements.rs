@@ -20,7 +20,7 @@ use rasterizeddb_core::core::ledger_hooks::{Chained, LedgerReply, LedgerRequest}
 use rasterizeddb_core::core::row::schema::SpecialTable;
 
 use super::store::{self, Item, OP_DELETE, OP_EVENT, OP_INSERT, OP_POLICY, OP_UPDATE};
-use super::{LedgerGuard, anchor, clauses, clock, policy};
+use super::{LedgerGuard, anchor, clauses, clock, empty_since, policy};
 
 /// Words, with quoted strings kept whole: `'…'` stays one word starting
 /// with `'`, its closing quote dropped and `''` unescaped.
@@ -144,7 +144,7 @@ fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<L
     let (read, changed) = {
         let c = chain.lock();
         let read = c.reread()?;
-        let changed = c.not_as_written(&read);
+        let changed = c.not_as_written(&read, store::does_another_write());
         (read, changed)
     };
     let mut lines = Vec::new();
@@ -173,7 +173,7 @@ fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<L
         // The transactions that did not commit, and of a versioned table
         // every version that did.
         let mut not_committed: BTreeSet<u64> = BTreeSet::new();
-        let mut versions: HashMap<i64, Vec<(u32, store::Hash)>> = HashMap::new();
+        let mut versions: HashMap<i64, Vec<Written>> = HashMap::new();
         for e in &read.entries {
             let mut items = e.items.iter().filter(|i| i.ledger == policy.id).peekable();
             if items.peek().is_none() {
@@ -194,7 +194,7 @@ fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<L
             }
             for i in items {
                 if policy.versioned && matches!(i.op, OP_INSERT | OP_UPDATE) {
-                    versions.entry(i.row_ts).or_default().push((i.width, i.leaf));
+                    versions.entry(i.row_ts).or_default().push((e.txid, i.width, i.leaf));
                 }
                 match i.op {
                     OP_INSERT => {
@@ -247,10 +247,12 @@ fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<L
                 None => problems.push(format!("row stamped {ts} is not in the chain: written past the guard")),
                 Some((_, _, true)) => problems.push(format!("row stamped {ts} was deleted in the chain but is present")),
                 Some((width, leaf, false)) => {
-                    if store::leaf_upto(policy.id, *ts, *width, &refs) == *leaf {
-                        matched += 1;
-                    } else {
+                    if store::leaf_upto(policy.id, *ts, *width, &refs) != *leaf {
                         problems.push(format!("row stamped {ts} differs from what was committed"));
+                    } else if !empty_since(table, *width, &refs) {
+                        problems.push(format!("row stamped {ts} has a value in a column added after it was committed"));
+                    } else {
+                        matched += 1;
                     }
                 }
             }
@@ -260,27 +262,34 @@ fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<L
                 problems.push(format!("row stamped {ts} is missing, and the chain records no deletion of it"));
             }
         }
-        // The versions the table keeps: each one there is as it was
-        // committed, and as many as were. The current ones are checked above.
+        // The versions the table keeps: each one there is one that was
+        // committed, and no two are the same one. The current ones are
+        // checked above.
         if policy.versioned {
-            let mut on_disk: HashMap<i64, usize> = HashMap::new();
-            for (ts, _) in rows {
-                *on_disk.entry(*ts).or_default() += 1;
+            let deleted: HashSet<i64> = chained.iter().filter(|(_, (_, _, deleted))| *deleted).map(|(ts, _)| *ts).collect();
+            let mut on_disk: HashMap<i64, Vec<(u64, &[(u32, store::Hash)])>> = HashMap::new();
+            for (ts, xmin, leaves) in req.retired.get(n).into_iter().flatten() {
+                on_disk.entry(*ts).or_default().push((*xmin, leaves));
             }
-            for (ts, leaves) in req.retired.get(n).into_iter().flatten() {
+            for (ts, chained) in &mut versions {
+                // The newest is the current one, or said to be missing.
+                if seen.contains(ts) || !deleted.contains(ts) {
+                    chained.pop();
+                }
+            }
+            let mut gone = 0;
+            for ts in versions.keys().chain(on_disk.keys().filter(|ts| !versions.contains_key(ts))) {
                 if undecided.contains(ts) {
                     continue;
                 }
-                *on_disk.entry(*ts).or_default() += 1;
-                if !versions.get(ts).is_some_and(|chained| leaves.iter().any(|leaf| chained.contains(leaf))) {
-                    problems.push(format!("an earlier version of the row stamped {ts} is not one that was committed"));
+                let chained = versions.get(ts).map_or(&[][..], Vec::as_slice);
+                let there = on_disk.get(ts).map_or(&[][..], Vec::as_slice);
+                let strange = there.len() - pair(chained, there).iter().filter(|found| **found).count();
+                for _ in 0..strange {
+                    problems.push(format!("an earlier version of the row stamped {ts} is not one that was committed, or a copy of one"));
                 }
+                gone += chained.len().saturating_sub(there.len());
             }
-            let gone: usize = versions
-                .iter()
-                .filter(|(ts, _)| !undecided.contains(ts))
-                .map(|(ts, chained)| chained.len().saturating_sub(on_disk.get(ts).copied().unwrap_or(0).max(1)))
-                .sum();
             if gone > 0 {
                 lines.push(format!(
                     "WARNING   {}: {gone} earlier version(s) of rows in the chain are not on disk: removed, or dropped by an \
@@ -325,6 +334,38 @@ fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<L
         }
     }
     Ok(LedgerReply { lines, records: Vec::new(), inserts: Vec::new() })
+}
+
+/// A version as the chain has it: its entry's transaction, its width and leaf.
+type Written = (u64, u32, store::Hash);
+
+/// For each version on disk (its writer, and the leaves it may have been
+/// chained with, narrowest first) whether it is one of `chained`, each of
+/// which is found once. A version has to be one of its writer's, if that is
+/// a transaction with an entry here: two whose contents were exchanged told a
+/// history that never was. A savepoint has an id of its own, and its rows are
+/// in the entry of its transaction: any entry left does for them, so two of
+/// those exchanged are not told.
+fn pair(chained: &[Written], versions: &[(u64, &[(u32, store::Hash)])]) -> Vec<bool> {
+    let writers: HashSet<u64> = chained.iter().map(|(tx, _, _)| *tx).collect();
+    let mut left: HashMap<Written, usize> = HashMap::new();
+    for written in chained {
+        *left.entry(*written).or_default() += 1;
+    }
+    let mut found = vec![false; versions.len()];
+    let take = |n: &mut usize| *n > 0 && { *n -= 1; true };
+    for (n, (xmin, leaves)) in versions.iter().enumerate().filter(|(_, (xmin, _))| writers.contains(xmin)) {
+        // The widest first: a wider one is of fewer versions.
+        found[n] = leaves.iter().rev().any(|(width, leaf)| left.get_mut(&(*xmin, *width, *leaf)).is_some_and(take));
+    }
+    let mut rest: HashMap<(u32, store::Hash), usize> = HashMap::new();
+    for ((_, width, leaf), n) in left {
+        *rest.entry((width, leaf)).or_default() += n;
+    }
+    for (n, (_, leaves)) in versions.iter().enumerate().filter(|(_, (xmin, _))| !writers.contains(xmin)) {
+        found[n] = leaves.iter().rev().any(|leaf| rest.get_mut(leaf).is_some_and(take));
+    }
+    found
 }
 
 /// What of `policy` is left alone because the operator has not approved it
@@ -460,19 +501,30 @@ fn history(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<
     let ts: i64 = req.sql.split_whitespace().nth(4).and_then(|x| x.trim_end_matches(';').parse().ok()).ok_or("42601: SHOW LEDGER HISTORY <table> <row stamp>")?;
     let chain = store::chain(store_key)?;
     let read = chain.lock().reread()?;
-    let chained: Vec<(u32, store::Hash)> = read
+    let chained: Vec<Written> = read
         .entries
         .iter()
-        .flat_map(|e| e.items.iter())
-        .filter(|i| i.ledger == policy.id && i.row_ts == ts && (i.op == OP_INSERT || i.op == OP_UPDATE))
-        .map(|i| (i.width, i.leaf))
+        .flat_map(|e| e.items.iter().map(|i| (e.txid, i)))
+        .filter(|(_, i)| i.ledger == policy.id && i.row_ts == ts && (i.op == OP_INSERT || i.op == OP_UPDATE))
+        .map(|(tx, i)| (tx, i.width, i.leaf))
         .collect();
+    let widths: BTreeSet<u32> = chained.iter().map(|(_, width, _)| *width).collect();
+    let leaves: Vec<Vec<(u32, store::Hash)>> = req
+        .versions
+        .iter()
+        .map(|(_, _, cells)| {
+            let refs: Vec<(u32, &[u8])> = cells.iter().map(|(o, b)| (*o, b.as_slice())).collect();
+            let of = widths.iter().filter(|width| empty_since(table, **width, &refs));
+            of.map(|width| (*width, store::leaf_upto(policy.id, ts, *width, &refs))).collect()
+        })
+        .collect();
+    let there: Vec<(u64, &[(u32, store::Hash)])> =
+        req.versions.iter().zip(&leaves).map(|((xmin, _, _), leaves)| (*xmin, leaves.as_slice())).collect();
+    let found = pair(&chained, &there);
     let names: std::collections::HashMap<u32, (&str, &rasterizeddb_core::core::db_type::DbType)> =
         table.fields.iter().map(|f| (f.write_order as u32, (f.name.as_str(), &f.db_type))).collect();
     let mut lines = Vec::new();
     for (n, (xmin, xmax, cells)) in req.versions.iter().enumerate() {
-        let refs: Vec<(u32, &[u8])> = cells.iter().map(|(o, b)| (*o, b.as_slice())).collect();
-        let ok = chained.iter().any(|(w, leaf)| store::leaf_upto(policy.id, ts, *w, &refs) == *leaf);
         let values: Vec<String> = cells
             .iter()
             .filter(|(o, _)| names.get(o).is_some_and(|(n, _)| !n.starts_with("__")))
@@ -484,7 +536,7 @@ fn history(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<
         lines.push(format!(
             "v{} {} xmin {xmin}{} {}",
             n + 1,
-            if ok { "chained  " } else { "UNCHAINED" },
+            if found[n] { "chained  " } else { "UNCHAINED" },
             if *xmax == 0 { String::new() } else { format!(" xmax {xmax}") },
             values.join(" ")
         ));

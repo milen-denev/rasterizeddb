@@ -63,6 +63,7 @@ fn main() {
     for s in sinks {
         anchor::add_global_sink(s);
     }
+    store::another_server_writes();
 
     let mut bad = chain_and_anchors(&store_key);
     if let Some(data) = data {

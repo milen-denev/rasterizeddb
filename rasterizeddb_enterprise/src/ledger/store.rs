@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
@@ -395,13 +396,37 @@ impl Chain {
     /// cut back or replaced while it ran. A chain cut between two entries
     /// holds in itself, and only the rows of the entries cut would tell, if
     /// they have any.
-    pub fn not_as_written(&self, read: &ChainRead) -> Option<String> {
+    ///
+    /// `another_writes`: the chain is of a server that runs elsewhere
+    /// ([`another_server_writes`]), whose appends since it was opened here
+    /// are no fault. What was there then must still be.
+    pub fn not_as_written(&self, read: &ChainRead, another_writes: bool) -> Option<String> {
         let there = read.entries.len() as u64;
-        if read.broken.is_some() || (there == self.seq && read.entries.last().map_or([0; 32], |e| e.hash) == self.head) {
+        let at_head = match self.seq {
+            0 => [0; 32],
+            seq => read.entries.get(seq as usize - 1).map_or([0; 32], |e| e.hash),
+        };
+        if read.broken.is_some() || (at_head == self.head && (there == self.seq || another_writes)) {
             return None;
+        }
+        if another_writes {
+            return Some(format!("entry {} is not there any more as it was read before: the file was cut or replaced", self.seq));
         }
         Some(format!("the file ends at entry {there}, not as this server wrote it (entry {}): it was cut or replaced", self.seq))
     }
+}
+
+static ANOTHER_WRITES: AtomicBool = AtomicBool::new(false);
+
+/// Says that this process only reads chains, which a running server may
+/// append to meanwhile: for `rdb-ledger-verify`, before it opens one.
+pub fn another_server_writes() {
+    ANOTHER_WRITES.store(true, Ordering::Relaxed);
+}
+
+/// Whether [`another_server_writes`] was said.
+pub(crate) fn does_another_write() -> bool {
+    ANOTHER_WRITES.load(Ordering::Relaxed)
 }
 
 static LEDGER_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -472,7 +497,10 @@ pub fn chain(store: &str) -> Result<Arc<Mutex<Chain>>, String> {
     }
     let c = Chain::open(store)?;
     if ledger_dir().is_some() && !store.starts_with("memory:") {
-        TAKEN.lock().insert(chain_dir(store), store.trim_end_matches('/').to_string());
+        // Before the lock, which `chain_dir` takes itself: asked under it,
+        // the first chain opened with a ledger directory waited for ever.
+        let dir = chain_dir(store);
+        TAKEN.lock().insert(dir, store.trim_end_matches('/').to_string());
     }
     super::anchor::load_acks(store);
     if same_device(store) == Some(true) {
@@ -620,7 +648,7 @@ mod tests {
         let torn = [&std::fs::read(&file).unwrap()[..], &MAGIC[..], &[9, 0, 0, 0, 1]].concat();
         std::fs::write(&file, &torn).unwrap();
         let mut c = Chain::open(store).unwrap();
-        assert_eq!(c.not_as_written(&c.reread().unwrap()), None);
+        assert_eq!(c.not_as_written(&c.reread().unwrap(), false), None);
         assert_eq!(std::fs::read(&file).unwrap(), torn, "opened to be read alone");
         c.append(2, &[item(2)]).unwrap();
         let r = c.reread().unwrap();
@@ -637,7 +665,7 @@ mod tests {
         c.lock().append(2, &[item(2)]).unwrap();
         let said = || {
             let c = c.lock();
-            c.not_as_written(&c.reread().unwrap())
+            c.not_as_written(&c.reread().unwrap(), false)
         };
         assert_eq!(said(), None);
         // Between two entries: what is left holds in itself.
@@ -645,6 +673,77 @@ mod tests {
         assert!(said().unwrap().contains("ends at entry 1"));
         std::fs::write(dir.path().join("rdb_ledger/chain.log"), b"").unwrap();
         assert!(said().is_some());
+    }
+
+    /// `rdb-ledger-verify` beside a server that goes on writing: longer is
+    /// no fault, shorter or another chain is.
+    #[test]
+    fn a_chain_another_server_writes_may_have_grown() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().to_str().unwrap();
+        let file = dir.path().join("rdb_ledger/chain.log");
+        let mut server = Chain::open(store).unwrap();
+        let empty = Chain::open(store).unwrap();
+        server.append(1, &[item(1)]).unwrap();
+        let one = std::fs::read(&file).unwrap();
+        server.append(2, &[item(2)]).unwrap();
+        let verifier = Chain::open(store).unwrap();
+        assert_eq!(verifier.not_as_written(&verifier.reread().unwrap(), true), None);
+        server.append(3, &[item(3)]).unwrap();
+        for c in [&verifier, &empty] {
+            let grown = c.reread().unwrap();
+            assert_eq!(c.not_as_written(&grown, true), None);
+            // In the server itself an entry it did not write is one.
+            assert!(c.not_as_written(&grown, false).unwrap().contains("ends at entry 3"));
+        }
+        // Cut, and cut and gone on from there.
+        std::fs::write(&file, &one).unwrap();
+        assert!(verifier.not_as_written(&verifier.reread().unwrap(), true).is_some());
+        let mut other = Chain::open(store).unwrap();
+        for n in 4..7 {
+            other.append(n, &[item(n as i64)]).unwrap();
+        }
+        assert!(verifier.not_as_written(&verifier.reread().unwrap(), true).unwrap().contains("entry 2"));
+    }
+
+    /// With a ledger directory, which is set once for a process: this test
+    /// again, in one of its own.
+    #[test]
+    fn a_chain_opens_under_a_ledger_directory() {
+        const ROOT: &str = "RDB_TEST_LEDGER_ROOT";
+        if let Some(root) = std::env::var_os(ROOT) {
+            let root = PathBuf::from(root);
+            let keys = ["a", "a_"].map(|n| root.join("data").join(n).to_str().unwrap().to_string());
+            for (n, key) in keys.iter().enumerate() {
+                chain(key).unwrap().lock().append(1, &[item(n as i64)]).unwrap();
+            }
+            for (n, key) in keys.iter().enumerate() {
+                let c = reopen(key).unwrap();
+                let r = c.lock().reread().unwrap();
+                assert_eq!((r.entries.len(), r.entries[0].items[0].row_ts), (1, n as i64), "{key}");
+                assert!(c.lock().path.as_ref().unwrap().starts_with(root.join("ledger")));
+            }
+            forget(&keys[0]);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut again = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["a_chain_opens_under_a_ledger_directory", "--nocapture"])
+            .env(ROOT, dir.path())
+            .env("RDB_LEDGER_DIR", dir.path().join("ledger"))
+            .spawn()
+            .unwrap();
+        for _ in 0..300 {
+            if let Some(ended) = again.try_wait().unwrap() {
+                assert!(ended.success(), "{ended}");
+                assert_eq!(std::fs::read_dir(dir.path().join("ledger")).unwrap().count(), 2);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        again.kill().unwrap();
+        again.wait().unwrap();
+        panic!("no chain opens under a ledger directory");
     }
 
     #[test]

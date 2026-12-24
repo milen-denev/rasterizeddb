@@ -520,7 +520,8 @@ pub fn verify_lines(sinks: Vec<SinkRead>, read: &store::ChainRead) -> Vec<String
                     bad.sort_unstable();
                     lines.push(format!(
                         "TAMPERED  anchor {sink}: entries {:?} were anchored with other hashes or are gone from the \
-                         chain: it was rewritten or rolled back (ACKNOWLEDGE LEDGER ROLLBACK records a restore)",
+                         chain: it was rewritten or rolled back (ACKNOWLEDGE LEDGER ROLLBACK records a restore, or a \
+                         database made again where another one was)",
                         &bad[..bad.len().min(10)]
                     ));
                 }

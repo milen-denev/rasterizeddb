@@ -334,7 +334,7 @@ Written on `wip/ledger`, `cargo check` pending, **no tests run yet**:
 **VERSIONED ledger tables.** `CREATE LEDGER TABLE … VERSIONED NO DELETE UNTIL …`:
 - UPDATE is allowed. Each update chains the new version's digest (op 4). The hidden `__ledger_ts` is the row's identity and is never assigned.
 - The table never takes the in-place overwrite, vacuum is off, and maintenance is refused, so every version stays on disk.
-- `SHOW LEDGER HISTORY <table> <stamp>` lists them, each marked chained or not.
+- `SHOW LEDGER HISTORY <table> <stamp>` lists them, each marked chained or not. It and `VERIFY LEDGER` take a chain entry for one version only, one of the same transaction where the version's writer has an entry (a savepoint's id has none).
 - Client: `#[rdb(ledger_versioned)]` (`update` is then allowed), `LedgerAdmin::history`.
 
 **Keys inside the HSM.** `VAULT v CREATE KEY 'k' TYPE 'hsm-aes256-gcm' | 'hsm-ecdsa-p256'` on a `pkcs11:` vault generates the key on the token (sensitive, not extractable). ENCRYPT, DECRYPT, SIGN, VERIFY and PUBLIC KEY run on the token. The keyring only records that the key exists. Tested against SoftHSM.

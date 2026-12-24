@@ -30,7 +30,9 @@
 //!   stay, so the ledger still verifies.
 //! - **Audit.** Every `GET`, served or refused, and every change is written
 //!   to the vault's audit log and chained, *before* a value is returned. If
-//!   the audit cannot be written, nothing is returned.
+//!   the audit cannot be written, nothing is returned. A change whose
+//!   transaction did not commit after all reads `undone` in the audit, and
+//!   `open` while it is prepared.
 //! - **Exposure.** The value is never in the WAL, a replication stream or a
 //!   backup in plaintext: only ciphertext is inserted. A statement carrying
 //!   it is cut at `SECRET` wherever statement text is kept
@@ -1015,12 +1017,12 @@ fn run_here(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result
         }
         "AUDIT" => {
             let only: Option<String> = if at(3) == "SECRET" { Some(quoted(w.get(4), "the secret's name")?) } else { None };
-            let chain = store::chain(store_key)?;
-            let read = chain.lock().reread()?;
-            let chained: std::collections::HashSet<store::Hash> =
-                read.entries.iter().flat_map(|e| e.items.iter()).filter(|i| i.op == OP_EVENT && i.ledger == vault).map(|i| i.leaf).collect();
+            // The lines before the chain, where each comes after its line.
+            let audit = audit_lines(store_key)?;
+            let read = store::chain(store_key)?.lock().reread()?;
+            let chained = crate::ledger::audited(&read, vault, req);
             let mut lines = Vec::new();
-            for l in audit_lines(store_key)? {
+            for l in audit {
                 if !l.contains(&format!(" {} ", table.name)) {
                     continue;
                 }
@@ -1029,8 +1031,7 @@ fn run_here(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result
                         continue;
                     }
                 }
-                let ok = chained.contains(&store::event_leaf(&l));
-                lines.push(format!("{} {l}", if ok { "chained  " } else { "UNCHAINED" }));
+                lines.push(format!("{} {l}", chained.get(&store::event_leaf(&l)).unwrap_or(&"UNCHAINED")));
             }
             Ok(reply(lines, Vec::new()))
         }
@@ -1203,6 +1204,42 @@ mod tests {
             words("VAULT v SET SECRET 'db' = 'p''w=1' EXPIRES '2027-01-01'"),
             vec!["VAULT", "v", "SET", "SECRET", "'db", "=", "'p'w=1", "EXPIRES", "'2027-01-01"]
         );
+    }
+
+    /// A change is written and chained at its PREPARE. Rolled back, it read
+    /// as done.
+    #[test]
+    fn the_audit_says_how_a_prepared_change_ended() {
+        use crate::ledger::policy::{self, LedgerPolicy};
+        use rasterizeddb_core::core::ledger_hooks::{Chained, LedgerHooks};
+        use rasterizeddb_core::core::row::schema::SpecialTable;
+        const STORE: &str = "memory:audit-prepared";
+        let g = LedgerGuard::new();
+        let mut t = TableSchema::new("hv".into(), false);
+        t.special = SpecialTable::Vault;
+        t.ledger_policy = policy::record(&LedgerPolicy::new(SpecialTable::Vault, 0, 0).creation_payload());
+        let vault = g.policy(&t).unwrap().id;
+        g.audit_at_commit(STORE, vault, 10, "SET hv 'one' v1 by a".to_string()).unwrap();
+        let audit = |stands: Chained| {
+            let request = LedgerRequest {
+                sql: "VAULT hv AUDIT",
+                tables: vec![(&t, Vec::new())],
+                retired: Vec::new(),
+                others: Vec::new(),
+                versions: Vec::new(),
+                role: "auditor",
+                superuser: true,
+                tx: 0,
+                chained: Some(&move |_| Ok(stands)),
+            };
+            let lines = run(&g, STORE, &request).unwrap().lines;
+            lines.iter().map(|l| l.split_whitespace().next().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert!(audit(Chained::Committed).is_empty(), "before its PREPARE");
+        g.prepare_commit(STORE, &[(10, true)]).unwrap();
+        assert_eq!(audit(Chained::Later), ["open"]);
+        assert_eq!(audit(Chained::NotCommitted), ["undone"]);
+        assert_eq!(audit(Chained::Committed), ["chained"]);
     }
 
     #[test]

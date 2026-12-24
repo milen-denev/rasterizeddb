@@ -133,8 +133,9 @@ pub trait LedgerHooks: Send + Sync + 'static {
     fn keeps_versions(&self, table: &TableSchema) -> bool;
 
     /// The leaves the version `cells` of the row stamped `ts` may have in
-    /// `store`'s chain, each with the width it is over: one for each number
-    /// of columns the chain has rows of `table` with.
+    /// `store`'s chain, each with the width it is over, narrowest first: one
+    /// for each number of columns the chain has rows of `table` with and this
+    /// version may have been chained with.
     fn version_leaves(&self, _store: &str, _table: &TableSchema, _ts: i64, _cells: &[(u32, &[u8])]) -> Vec<(u32, [u8; 32])> {
         Vec::new()
     }
@@ -301,9 +302,10 @@ impl<T: LedgerHooks> LedgerHooks for &'static T {
     }
 }
 
-/// A row's stamp, and a version of it as [`LedgerHooks::version_leaves`]
-/// gave it: a table's history is not held in memory for its check.
-pub type RetiredVersion = (i64, Vec<(u32, [u8; 32])>);
+/// A row's stamp, and a version of it: the transaction that wrote it, and
+/// its leaves as [`LedgerHooks::version_leaves`] gave them. A table's history
+/// is not held in memory for its check.
+pub type RetiredVersion = (i64, TxId, Vec<(u32, [u8; 32])>);
 
 /// What a ledger statement hands the hooks: the statement, and the tables
 /// and rows core read for it.
@@ -318,8 +320,7 @@ pub struct LedgerRequest<'a> {
     /// table the statement is about.
     pub others: Vec<&'a TableSchema>,
     /// For each of `tables`, the superseded and deleted versions that one
-    /// keeping its versions has: the row's stamp and the version's leaves
-    /// ([`LedgerHooks::version_leaves`]). Read for `VERIFY`.
+    /// keeping its versions has ([`RetiredVersion`]). Read for `VERIFY`.
     pub retired: Vec<Vec<RetiredVersion>>,
     /// For `SHOW LEDGER HISTORY <table> <stamp>`: every version of that row
     /// still on disk, oldest first, `(xmin, xmax, stored cells)`.
