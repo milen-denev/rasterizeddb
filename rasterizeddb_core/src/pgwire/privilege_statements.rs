@@ -1089,7 +1089,11 @@ fn is_unasked(database: &Database, name: &str) -> bool {
 /// Whether `words`, a statement's in capitals, make a temporary view, which
 /// has the name the engine gave it by now.
 fn makes_temp_view(words: &[String]) -> bool {
-    words.iter().position(|w| w == "VIEW").and_then(|at| words.get(at + 1)).is_some_and(|name| name.starts_with("\"__CTE_TMP_"))
+    let name = words.iter().position(|w| w == "VIEW").and_then(|at| words.get(at + 1));
+    // (The whole form of it: a view that is kept may begin the same way. The
+    // rest of the name may be behind a space.)
+    name.and_then(|name| name.strip_prefix('"'))
+        .is_some_and(|name| crate::core::rql::temp_views::shown_name(&format!("{}_", name.to_ascii_lowercase())).is_some())
 }
 
 /// Whether `stmt` creates a temporary table, view or sequence.

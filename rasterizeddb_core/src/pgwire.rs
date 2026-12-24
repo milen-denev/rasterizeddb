@@ -14625,7 +14625,7 @@ where
     let stmt = named.as_deref().unwrap_or(stmt);
     if state.definer_caller.is_some()
         && !resolved
-        && let Some((code, message)) = temp_views::of_a_caller(database, stmt, &state.principal.name, state.current_tx()).await
+        && let Some((code, message)) = Box::pin(temp_views::of_a_caller(database, stmt, &state.principal.name, state.current_tx())).await
     {
         return fail_statement(state, stream, code, &message).await;
     }
@@ -15921,7 +15921,7 @@ where
             };
             let text = temp_tables::rewrite(&temps, &text).unwrap_or(text);
             if state.definer_caller.is_some()
-                && let Some((code, message)) = temp_views::of_a_caller(database, &text, &state.principal.name, state.current_tx()).await
+                && let Some((code, message)) = Box::pin(temp_views::of_a_caller(database, &text, &state.principal.name, state.current_tx())).await
             {
                 return fail_statement(state, stream, code, &message).await;
             }
