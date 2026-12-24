@@ -877,7 +877,15 @@ async fn what_a_write_reads_is_asked_of_every_front_end() {
         assert!(e.contains("permission denied"), "{e}");
         act_as(&mut s, Some("wo"));
         ok(&db, &mut s, "UPDATE sec SET a = 1").await;
-        ok(&db, &mut s, "INSERT INTO sec (id, a) VALUES (1, 3) ON CONFLICT (id) DO UPDATE SET a = 9 RETURNING id").await;
+        // The id of a row that was there is not its own.
+        let upsert = "INSERT INTO sec (id, a) VALUES (1, 3) ON CONFLICT (id) DO UPDATE SET a = 9 RETURNING id";
+        let e = refused(&db, &mut s, upsert).await;
+        assert!(e.contains("permission denied for table sec"), "{e}");
+        ok(&db, &mut s, "INSERT INTO sec (a) VALUES (3) ON CONFLICT DO NOTHING RETURNING id").await;
+        act_as(&mut s, None);
+        ok(&db, &mut s, "GRANT SELECT (id) ON sec TO wo").await;
+        act_as(&mut s, Some("wo"));
+        ok(&db, &mut s, upsert).await;
     })
     .await;
     // A PostgreSQL client is asked for the id too.

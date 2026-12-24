@@ -1174,8 +1174,12 @@ async fn check_reading(
         // Another front end's INSERT reads back the id its row was given, for
         // what that server tells its client (the last id): the role's own
         // row, so a client that passed for one learns nothing by it. Anything
-        // else a write reads is asked of every client.
-        let own_id = match privilege == "INSERT" && crate::core::statement_clock::front_end() {
+        // else a write reads is asked of every client, and the id too where
+        // it may be that of a row that was there (`DO UPDATE`).
+        let own_id = match privilege == "INSERT"
+            && crate::core::statement_clock::front_end()
+            && set_on_conflict(stmt.get(r.span.end..).unwrap_or("")).is_none()
+        {
             true => drawn_column(database, &r.name),
             false => None,
         };
@@ -1536,19 +1540,22 @@ async fn reads_of(database: &Arc<Database>, tx: Option<TxId>, table: &str, stmt:
     }
 }
 
+/// The columns the `ON CONFLICT … DO UPDATE` of an INSERT sets, `after` being
+/// what follows its table; `None` without one (`DO NOTHING` has no SET).
+fn set_on_conflict(after: &str) -> Option<Vec<String>> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(after, b"conflict") {
+        return None;
+    }
+    let after = to_its_end(after);
+    let conflict = crate::core::rql::join::find_keyword(after, "CONFLICT", 0)?;
+    set_targets(&after[conflict..])
+}
+
 /// Whether `role` may do what an `ON CONFLICT … DO UPDATE` in the INSERT
 /// into `table`, followed by `after`, does to a row that is there: UPDATE on
 /// the table, or on each column it sets.
 fn may_update_on_conflict(rows: &[AclRow], role: &str, table: &str, after: &str) -> bool {
-    if !crate::core::sql_scan::contains_ignore_ascii_case(after, b"conflict") {
-        return true;
-    }
-    let after = to_its_end(after);
-    let Some(conflict) = crate::core::rql::join::find_keyword(after, "CONFLICT", 0) else {
-        return true;
-    };
-    // `DO NOTHING` has no SET.
-    let Some(targets) = set_targets(&after[conflict..]) else {
+    let Some(targets) = set_on_conflict(after) else {
         return true;
     };
     privileges::allows(rows, role, table, "UPDATE") || {
