@@ -8431,8 +8431,8 @@ impl<S: StorageIO> Table<S> {
         alike: &mut crate::core::shard::alike::Alike<'_>,
         deleted_by: TxId,
     ) -> Result<u64> {
-        const SLOTS_AT_ONCE: u64 = 4096;
         let d = self.data()?;
+        const SLOTS_AT_ONCE: u64 = 4096;
         let visibility = self.target_visibility_under_lock(deleted_by);
         let fetch = Self::build_full_row_fetch(&self.schema.fields);
         // (An UPDATE keeps a row's id: a version is told by who wrote it too.)
