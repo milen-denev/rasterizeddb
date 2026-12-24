@@ -111,6 +111,13 @@ pub(crate) fn qualify(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>
     Some(out)
 }
 
+/// The names of the columns the SELECT at `sql[start..end]` puts out, `*`
+/// read as the columns of its relations; `None` where they are not all known.
+pub(super) fn output_columns(sql: &str, start: usize, end: usize, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<Vec<String>> {
+    let mut edits = Vec::new();
+    Ctx { sql, columns_of, edits: &mut edits, ctes: Vec::new(), within_stars: 0 }.output_of(start, end, &[])
+}
+
 /// [`without_only`] over `database`'s partitioned tables, for the pass that
 /// writes a partitioned table's partitions in its place: run first, that
 /// pass left `ONLY` before them and their rows were read.

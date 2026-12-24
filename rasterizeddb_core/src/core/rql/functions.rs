@@ -2150,7 +2150,10 @@ fn under_declared_names(routine: &Routine, body: String, args: &[String]) -> Res
         return Ok(body);
     }
     let names: Vec<String> = columns.iter().map(|(name, _)| crate::core::rql::views::quote_ident(name)).collect();
-    Ok(format!("SELECT * FROM ({body}) AS __rows({})", names.join(", ")))
+    // Each by its name: a list after the call (`AS f(a, b)`) renames them, and
+    // is not read over a `*`.
+    let names = names.join(", ");
+    Ok(format!("SELECT {names} FROM ({body}) AS __rows({names})"))
 }
 
 /// What a call in a `FROM` list is written with, beyond the call: the name
