@@ -4691,6 +4691,26 @@ mod tests {
         assert_eq!(zoned("2024-07-01 10:00 Europe/Sofia"), zoned("10:00+03"));
         assert_eq!(zoned("2024-07-01 1000 Europe/Sofia"), zoned("10:00+03"));
         assert_eq!((zoned("10:00 Europe/Sofia"), clock("10:00 Europe/Sofia")), (None, None));
+        assert_eq!(zoned("2024-07-01T1000 Europe/Sofia"), zoned("10:00+03"));
+        assert_eq!(zoned("07/01/2024 1000 PM Europe/Sofia"), zoned("22:00+03"));
+        assert_eq!(clock("2024-07-01 1000 Europe/Sofia"), clock("10:00"));
+        assert_eq!(zoned("2024-183 1000 Europe/Sofia"), zoned("10:00+03"));
+        assert_eq!(clock("2024-183 1000 Europe/Sofia"), clock("10:00"));
+        assert_eq!(zoned("2024-183 100000.5 Europe/Sofia"), zoned("10:00:00.5+03"));
+        // The digits after a date are a time only there.
+        for text in [
+            "2024-07-01 1000 Mon Europe/Sofia",
+            "2024-07-01 Mon 1000 Europe/Sofia",
+            "2024-183",
+            "2024-183 1000",
+            "2024-000 1000 Europe/Sofia",
+            "2024-7 1000 Europe/Sofia",
+        ] {
+            assert_eq!((zoned(text), clock(text)), (None, None), "{text}");
+        }
+        for text in ["2024-07-01 1000", "2024-07-01 1000 EST", "20240701 1000 Europe/Sofia", "Mon 2024-07-01 1000 Europe/Sofia", "1000 Europe/Sofia"] {
+            assert_eq!((zoned(text), clock(text)), (None, None), "{text}");
+        }
     }
 
     #[test]

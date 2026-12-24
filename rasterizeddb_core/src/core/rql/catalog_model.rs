@@ -4152,7 +4152,8 @@ mod tests {
     fn a_size_function_reads_a_qualified_or_quoted_name() {
         assert_eq!(relation_argument("customers"), "customers");
         assert_eq!(relation_argument("public.Customers"), "customers");
-        assert_eq!(relation_argument("a.b"), "a.b");
+        // `"a.b"` without its quotes, as it is stored: no schema `a` is known.
+        assert_eq!(relation_argument("a.b"), "a_0x2e_b");
         let stored = "Mixed Case".replace(' ', crate::core::sql_scan::SPACE_IN_NAME);
         for text in ["Mixed Case", "public.\"Mixed Case", "public\".\"Mixed Case", "\"Mixed Case\""] {
             assert_eq!(relation_argument(text), stored, "{text}");

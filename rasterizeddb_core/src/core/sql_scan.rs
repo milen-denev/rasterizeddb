@@ -6432,15 +6432,62 @@ pub(crate) fn stored_identifiers_of(sql: &str, statement: bool, kept: &dyn Fn(&s
     }
     let grants = matches!(first.as_str(), "GRANT" | "REVOKE") || (first == "ALTER" && second == "DEFAULT");
     let on_policy = shapes && second == "POLICY";
-    // The name after one of these is nothing the engine keeps in a table.
-    const BEFORE_A_NAME_AS_WRITTEN: &[&str] = &[
-        "ROLE", "USER", "DATABASE", "EXTENSION", "PUBLICATION", "SUBSCRIPTION", "COLLATE", "COLLATION", "LANGUAGE", "SERVER",
-        "TABLESPACE", "PREPARE", "EXECUTE", "AUTHORIZATION", "LISTEN", "UNLISTEN", "NOTIFY",
+    let is_any = |word: &str, of: &[&str]| of.iter().any(|w| word.eq_ignore_ascii_case(w));
+    // What the engine keeps in no table. Nearly all of these are names a
+    // table, a column or a type may have too (`FROM server "s-1"`), so what
+    // stands before the word says which it is.
+    const OBJECTS: &[&str] = &[
+        "ROLE", "USER", "DATABASE", "EXTENSION", "PUBLICATION", "SUBSCRIPTION", "COLLATION", "LANGUAGE", "SERVER", "TABLESPACE",
+        "TOPIC", "QUEUE", "EXCHANGE",
     ];
+    // Whether the name at `i` is left as written. `words` are the three bare
+    // words before it, `clause` that it stands in no parentheses and in no
+    // query, `was` the answer for the name before it.
+    let left_as_written = |i: usize, words: (&str, &str, &str), clause: bool, was: bool| -> bool {
+        // `"a"."b"`, and in a list of names `"a", "b"`. A bare name's part
+        // before a dot was passed over, so what stands before it counts.
+        let mut back = bytes[..i].iter().rev().filter(|b| !b.is_ascii_whitespace());
+        let continues = match back.next() {
+            Some(b'.') => back.next() == Some(&b'"'),
+            Some(b',') => first == "DROP" || grants,
+            _ => false,
+        };
+        if continues {
+            return was;
+        }
+        let (earlier, before, last) = words;
+        let object = is_any(last, OBJECTS)
+            && (is_any(before, &["ON", "CREATE", "ALTER", "DROP", "FOREIGN", "PROCEDURAL", "TRUSTED"])
+                || (is_any(last, &["ROLE", "USER"]) && is_any(before, &["FOR"]))
+                || (is_any(last, &["ROLE"]) && is_any(before, &["SET", "LOCAL", "SESSION"]))
+                // `LANGUAGE x`, `TABLESPACE x`; not `ADD COLUMN server "t-1"`.
+                || (clause
+                    && (shapes || matches!(first.as_str(), "COMMENT" | "REINDEX"))
+                    && !is_any(before, &["ADD", "COLUMN", "ATTRIBUTE"])));
+        object
+            || is_any(last, &["COLLATE", "AUTHORIZATION"])
+            // A cursor or a prepared statement. In a body the word before is
+            // PL/pgSQL's: `DECLARE` stands before a variable, and `EXECUTE`
+            // and `CURRENT OF` name one.
+            || (statement
+                && clause
+                && (is_any(last, &["DECLARE", "PREPARE"]) && last.eq_ignore_ascii_case(&first)
+                    || is_any(last, &["EXECUTE"]) && matches!(first.as_str(), "EXECUTE" | "EXPLAIN" | "CREATE")))
+            || (statement && is_any(last, &["OF"]) && is_any(before, &["CURRENT"]))
+            || (!statement && is_any(last, &["LISTEN", "UNLISTEN", "NOTIFY"]) && ["", "BEGIN", "THEN", "ELSE", "LOOP"].iter().any(|w| before.eq_ignore_ascii_case(w)))
+            // Not `RENAME COLUMN owner TO "a-b"`.
+            || (is_any(last, &["TO"]) && is_any(before, &["OWNER"]) && !is_any(earlier, &["RENAME", "COLUMN", "ATTRIBUTE", "CONSTRAINT"]))
+            || (is_any(last, &["BY"]) && is_any(before, &["OWNED"]) && first == "DROP")
+    };
+    // `GRANT "r" TO "s"`: with no ON, every name is a role's.
+    let of_a_role = |i: usize, seen_on: bool| grants && !seen_on && first != "ALTER" && grants_a_role(&sql[i..]);
     let mut out: Option<String> = None;
     let mut copied = 0usize;
-    // The last two bare words, less those that only stand before a name.
-    let (mut before, mut last) = ("", "");
+    // The last three bare words, less those that only stand before a name.
+    let mut words = ("", "", "");
+    let mut depth = 0usize;
+    // Whether a query or a write has begun (`CREATE VIEW v AS SELECT …`).
+    let mut queried = false;
     // Whether the name read last was left as written: its next part, and in
     // a list of names the next one, are of its kind.
     let mut as_written = false;
@@ -6453,25 +6500,8 @@ pub(crate) fn stored_identifiers_of(sql: &str, statement: bool, kept: &dyn Fn(&s
         if b == b'"' {
             let end = quoted_end(bytes, i, b'"').min(bytes.len());
             let closed = end >= i + 2 && bytes[end - 1] == b'"';
-            // `"a"."b"`, and in a list of names `"a", "b"`. A bare name's part
-            // before a dot was passed over, so what stands before it counts.
-            let mut back = bytes[..i].iter().rev().filter(|b| !b.is_ascii_whitespace());
-            let continues = match back.next() {
-                Some(b'.') => back.next() == Some(&b'"'),
-                Some(b',') => first == "DROP" || grants,
-                _ => false,
-            };
-            if !continues {
-                as_written = BEFORE_A_NAME_AS_WRITTEN.iter().any(|w| last.eq_ignore_ascii_case(w))
-                    // A cursor; in a body, its first variable.
-                    || (statement && last.eq_ignore_ascii_case("DECLARE"))
-                    || (last.eq_ignore_ascii_case("TO") && before.eq_ignore_ascii_case("OWNER"))
-                    || (last.eq_ignore_ascii_case("BY") && before.eq_ignore_ascii_case("OWNED") && first == "DROP")
-                    || (last.eq_ignore_ascii_case("OF") && before.eq_ignore_ascii_case("CURRENT"));
-            }
-            // `GRANT "r" TO "s"`: with no ON, every name is a role's.
-            let role = roles || (grants && !seen_on && first != "ALTER" && !as_written && grants_a_role(&sql[i..]));
-            if closed && !as_written && !role {
+            as_written = left_as_written(i, words, depth == 0 && !queried, as_written);
+            if closed && !as_written && !roles && !of_a_role(i, seen_on) {
                 let name = sql[i + 1..end - 1].replace("\"\"", "\"");
                 let stored = stored_identifier(&name);
                 if let std::borrow::Cow::Owned(stored) = &stored
@@ -6490,7 +6520,7 @@ pub(crate) fn stored_identifiers_of(sql: &str, statement: bool, kept: &dyn Fn(&s
                     copied = end;
                 }
             }
-            (before, last) = ("", "");
+            words = ("", "", "");
             i = end.max(i + 1);
             continue;
         }
@@ -6501,7 +6531,12 @@ pub(crate) fn stored_identifiers_of(sql: &str, statement: bool, kept: &dyn Fn(&s
         }
         if is_identifier_byte(b) && !b.is_ascii_digit() {
             let mut end = i + bytes[i..].iter().take_while(|b| is_identifier_byte(**b)).count();
-            if bytes.get(end) == Some(&b'$') && bytes.get(end + 1).is_some_and(|b| is_identifier_byte(*b)) {
+            let dollar = bytes.get(end) == Some(&b'$') && bytes.get(end + 1).is_some_and(|b| is_identifier_byte(*b));
+            // In a list of names any one says what the next is.
+            if dollar || first == "DROP" || grants {
+                as_written = left_as_written(i, words, depth == 0 && !queried, as_written);
+            }
+            if dollar {
                 let whole = i + bytes[i..].iter().take_while(|b| is_identifier_byte(**b) || **b == b'$').count();
                 let name = &sql[i..whole];
                 // `LIMIT$1` is a word and a parameter to every reader here.
@@ -6511,7 +6546,8 @@ pub(crate) fn stored_identifiers_of(sql: &str, statement: bool, kept: &dyn Fn(&s
                         .any(|w| sql[i..end].eq_ignore_ascii_case(w));
                 if !parameter && !name.ends_with('$') && !name.contains("$$") {
                     let folded = name.to_lowercase();
-                    if !kept(&folded) {
+                    // A cursor, a role, a prepared statement: as in quotes.
+                    if !as_written && !roles && !of_a_role(i, seen_on) && !kept(&folded) {
                         let text = out.get_or_insert_with(|| String::with_capacity(sql.len() + 32));
                         text.push_str(&sql[copied..i]);
                         text.push_str(&name.replace('$', "_0x24_"));
@@ -6535,21 +6571,29 @@ pub(crate) fn stored_identifiers_of(sql: &str, statement: bool, kept: &dyn Fn(&s
             }
             let to = word.eq_ignore_ascii_case("TO");
             if grants && seen_on && (to || word.eq_ignore_ascii_case("FROM"))
-                || on_policy && to && !last.eq_ignore_ascii_case("RENAME")
+                || on_policy && to && !words.2.eq_ignore_ascii_case("RENAME")
             {
                 roles = true;
             } else if roles && on_policy && (word.eq_ignore_ascii_case("USING") || word.eq_ignore_ascii_case("WITH")) {
                 roles = false;
             }
-            let passed_over = ["IF", "NOT", "EXISTS", "ONLY", "CONCURRENTLY"].iter().any(|w| word.eq_ignore_ascii_case(w));
+            if depth == 0 && is_any(word, &["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE"]) {
+                queried = true;
+            }
+            let passed_over = is_any(word, &["IF", "NOT", "EXISTS", "ONLY", "CONCURRENTLY"]);
             if !passed_over && bytes.get(end) != Some(&b'.') {
-                (before, last) = (last, word);
+                words = (words.1, words.2, word);
             }
             i = end;
             continue;
         }
         if !b.is_ascii_whitespace() && b != b'.' {
-            (before, last) = ("", "");
+            words = ("", "", "");
+            match b {
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
         }
         // A number whole: `1e5` holds no name.
         i += bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count().max(1);
@@ -9308,6 +9352,62 @@ mod spaced_identifier_tests {
         }
         // The relation of a GRANT, and not its role.
         assert_eq!(stored(r#"GRANT SELECT ON "t-1" TO "r-1""#).as_deref(), Some(r#"GRANT SELECT ON "t_0x2d_1" TO "r-1""#));
+        assert_eq!(stored("GRANT SELECT ON t$1 TO r$1").as_deref(), Some("GRANT SELECT ON t_0x24_1 TO r$1"));
+        // The names left as written are so without quotes, too: the statements
+        // that look them up (`FETCH`, `CLOSE`, `DEALLOCATE`) are.
+        for sql in ["DECLARE d$1 CURSOR FOR SELECT 1", "PREPARE p$1 AS SELECT 1", "EXECUTE p$1", "GRANT r$1 TO r$2", "DROP OWNED BY r$1, r$2"] {
+            assert_eq!(stored(sql), None, "{sql}");
+        }
+        assert_eq!(stored("DECLARE d$1 CURSOR FOR SELECT a$b FROM t").as_deref(), Some("DECLARE d$1 CURSOR FOR SELECT a_0x24_b FROM t"));
+        for sql in [
+            r#"DROP OWNED BY r, r$2, "r-3""#,
+            r#"EXPLAIN (ANALYZE) EXECUTE "p-1""#,
+            "CREATE TABLE t AS EXECUTE p$1",
+            r#"COMMENT ON ROLE "r-1" IS 'x'"#,
+            r#"REINDEX DATABASE "d-1""#,
+            r#"DROP PUBLICATION IF EXISTS p, "p-1""#,
+            r#"GRANT CONNECT ON DATABASE d, "d-1" TO r"#,
+            r#"GRANT CONSUME ON TOPIC "t-1" TO r"#,
+            r#"ALTER DEFAULT PRIVILEGES FOR ROLE r, "r-1" GRANT SELECT ON TABLES TO "r-2""#,
+            "ALTER TABLE t OWNER TO r$1",
+            "ALTER TABLE t SET TABLESPACE s$1",
+            "CREATE SCHEMA s AUTHORIZATION r$1",
+            "CREATE FUNCTION f(a int) RETURNS int LANGUAGE l$1 AS 'x'",
+            "DELETE FROM t WHERE CURRENT OF c$1",
+        ] {
+            assert_eq!(stored(sql), None, "{sql}");
+        }
+        // Those words are also names of a table, a column or a type's: every
+        // use of the alias after one is stored alike.
+        for sql in [
+            "SELECT s$1.id FROM server s$1 WHERE s$1.id = 1",
+            r#"SELECT "s-1".id FROM server "s-1" WHERE "s-1".id = 1"#,
+            "SELECT d$1.id FROM database d$1 JOIN t ON t.id = d$1.id",
+            "UPDATE server s$1 SET a = 1 WHERE s$1.id = 1",
+            "SELECT role r$1 FROM r ORDER BY r$1",
+            "SELECT user u$1 FROM t ORDER BY u$1",
+            "EXPLAIN DELETE FROM execute e$1 WHERE e$1.a = 1",
+            "CREATE VIEW v AS SELECT s$1.id FROM server s$1",
+            "CREATE TABLE t (language a$b)",
+            "ALTER TABLE t ADD COLUMN server a$b",
+            "ALTER TABLE t RENAME COLUMN owner TO a$b",
+            r#"DROP TABLE a, "b-1""#,
+        ] {
+            let all = sql.replace('$', "_0x24_").replace('-', "_0x2d_");
+            assert_eq!(stored(sql).as_deref(), Some(all.as_str()), "{sql}");
+        }
+        // In a routine's body a variable is one name wherever it stands.
+        for body in [
+            "DECLARE q$1 text := 'x'; BEGIN EXECUTE q$1; END",
+            r#"DECLARE "q-1" text := 'x'; BEGIN EXECUTE "q-1"; END"#,
+            "DECLARE c$1 CURSOR FOR SELECT id FROM t; BEGIN OPEN c$1; DELETE FROM t WHERE CURRENT OF c$1; END",
+        ] {
+            let all = body.replace('$', "_0x24_").replace('-', "_0x2d_");
+            assert_eq!(stored_identifiers_of(body, false, &|_| false).as_deref(), Some(all.as_str()), "{body}");
+        }
+        for body in [r#"BEGIN SET LOCAL ROLE "r-1"; NOTIFY "n-1"; END"#, "BEGIN DROP ROLE r$1; END"] {
+            assert_eq!(stored_identifiers_of(body, false, &|_| false), None, "{body}");
+        }
         // A name the database holds as it was written.
         let kept = |name: &str| name == "old-one";
         assert_eq!(stored_identifiers(r#"SELECT "old-one" FROM t"#, &kept), None);
