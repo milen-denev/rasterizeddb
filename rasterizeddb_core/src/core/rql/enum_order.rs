@@ -2261,6 +2261,8 @@ impl<'a> Pass<'a> {
             }
             for second in right {
                 refused(wire_types::no_operator(first.ty, op, second.ty))?;
+                no_boolean(first, second)?;
+                no_boolean(second, first)?;
             }
         }
         Ok(())
@@ -2553,6 +2555,21 @@ fn refused(message: Option<String>) -> Read<()> {
     match message {
         Some(message) => Err(Stop::Refused(refusal("42883", message))),
         None => Ok(()),
+    }
+}
+
+/// Refuses a constant beside a boolean that spells none: a condition's value
+/// is compared as text, which it would only differ from.
+fn no_boolean(boolean: &Prim, constant: &Prim) -> Read<()> {
+    match &constant.kind {
+        Kind::Literal(text)
+            if boolean.ty == Some(wire_types::TRUTH)
+                && constant.ty == Some(wire_types::UNKNOWN)
+                && crate::core::value_codec::parse_bool(text).is_none() =>
+        {
+            Err(Stop::Refused(refusal("22P02", format!("invalid input syntax for type boolean: \"{text}\""))))
+        }
+        _ => Ok(()),
     }
 }
 

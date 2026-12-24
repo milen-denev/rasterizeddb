@@ -665,6 +665,11 @@ async fn what_has_no_operator_is_refused() {
         ("SELECT (id = 1) = 1 FROM cm", "!42883 operator does not exist: boolean = integer"),
         ("SELECT id FROM cm WHERE (id > 0 AND b) <> 0", "!42883 operator does not exist: boolean <> integer"),
         ("SELECT id FROM cm WHERE id = 1 AND id = true", "!42883 operator does not exist: integer = boolean"),
+        // A constant beside a condition is a boolean.
+        ("SELECT id FROM cm WHERE (id > 1 OR b) = 'x'", "!22P02 invalid input syntax for type boolean: \"x\""),
+        ("SELECT id FROM cm WHERE 'x' <> (id > 1 OR b)", "!22P02 invalid input syntax for type boolean: \"x\""),
+        ("SELECT id FROM cm WHERE (id = 1) IN ('t', 'x')", "!22P02 invalid input syntax for type boolean: \"x\""),
+        ("SELECT id FROM cm WHERE (id > 1 OR b) = 'yes' AND 'off' <> (id = 1)", "1"),
     ])
     .await;
 }
