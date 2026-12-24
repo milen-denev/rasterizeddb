@@ -25197,6 +25197,9 @@ pub(crate) struct UpdateRowChecks {
     /// What the rows of a partition written by its own name are held to,
     /// when the statement assigns its key (`declared_partitions::held_to`).
     bound: Option<Arc<crate::core::rql::declared_partitions::RowBound>>,
+    /// What each row has to hold before it is changed, for the answers its
+    /// checks and generated columns were given (`asked::still_holds`).
+    asked_with: Vec<(crate::core::row::schema::SchemaField, String)>,
 }
 
 impl UpdateRowChecks {
@@ -25213,6 +25216,7 @@ impl UpdateRowChecks {
             uncallable: None,
             constants_hold: std::sync::atomic::AtomicBool::new(false),
             bound: crate::core::rql::declared_partitions::updated_bound(&schema.name),
+            asked_with: Vec::new(),
         };
         // A lock writes a column-only table's row again as it is
         // (`LockingRead`): nothing is assigned, and no check asked.
@@ -25226,6 +25230,7 @@ impl UpdateRowChecks {
             out.uncallable = Some("40001: could not serialize access due to concurrent update".to_string());
             return out;
         }
+        out.asked_with = crate::core::rql::asked::asked_with(&schema.name);
 
         for constraint in schema.checks.iter().filter(|c| !c.is_deleted) {
             // One that asks more than the row was given its text for the row
@@ -25273,17 +25278,18 @@ impl UpdateRowChecks {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.checks.is_empty() && self.uncallable.is_none() && self.bound.is_none()
+        self.checks.is_empty() && self.uncallable.is_none() && self.bound.is_none() && self.asked_with.is_empty()
     }
 
-    /// Refuses a row, given as the payloads about to be written, that one of
-    /// the checks finds FALSE. Three-valued, as `check_constraints_hold` is
-    /// on insert: a check that is UNKNOWN passes.
+    /// Refuses a row, given as the payloads about to be written over
+    /// `before`, that one of the checks finds FALSE. Three-valued, as
+    /// `check_constraints_hold` is on insert: a check that is UNKNOWN passes.
     pub(crate) fn hold(
         &self,
         table_name: &str,
         fields: &smallvec::SmallVec<[crate::core::row::schema::SchemaField; 20]>,
         payloads: &[crate::core::row::row::ColumnWritePayload],
+        before: &crate::core::row::row::Row,
     ) -> Result<(), String> {
         // First, as in PostgreSQL.
         if let Some(bound) = &self.bound {
@@ -25292,6 +25298,7 @@ impl UpdateRowChecks {
         if let Some(refusal) = &self.uncallable {
             return Err(refusal.clone());
         }
+        crate::core::rql::asked::still_holds(&self.asked_with, before, fields)?;
         if self.checks.is_empty() {
             return Ok(());
         }
@@ -27891,7 +27898,7 @@ async fn rows_keep_check(
         return Ok(());
     }
     let what = format!("check constraint \"{name}\"");
-    let (text, _asked) = asked::for_rows(database, table_name, &what, asks, tx).await?.unwrap_or_else(|| (expression.to_string(), Vec::new()));
+    let (text, _asked) = asked::for_rows(database, table_name, &what, asks, false, tx).await?.unwrap_or_else(|| (expression.to_string(), Vec::new()));
     let text = asked::in_this_session(database, &what, text, tx)?;
     existing_rows_keep_check(database, table_name, schema, name, &text, tx).await
 }
@@ -29249,7 +29256,7 @@ async fn execute_alter_table_action(
                         ));
                     }
                     let what = format!("generated column \"{name}\"");
-                    match crate::core::rql::asked::for_rows(database, &plan.table_name, &what, written, tx).await {
+                    match crate::core::rql::asked::for_rows(database, &plan.table_name, &what, written, true, tx).await {
                         Ok(Some((text, kept))) => {
                             texts.push((name.clone(), text));
                             _asked = kept;
@@ -30308,7 +30315,7 @@ async fn execute_alter_table_action(
                                 plan.table_name
                             ));
                         }
-                        match crate::core::rql::asked::for_rows(database, &plan.table_name, "USING", using, tx).await {
+                        match crate::core::rql::asked::for_rows(database, &plan.table_name, "USING", using, false, tx).await {
                             Ok(Some((text, kept))) => {
                                 _asked = kept;
                                 of_rows = text;

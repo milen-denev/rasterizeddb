@@ -98,7 +98,7 @@ pub(super) async fn run(
             ));
         }
         let what = format!("generated column \"{column}\"");
-        if let Some((text, kept)) = crate::core::rql::asked::for_rows(database, table, &what, written, tx).await? {
+        if let Some((text, kept)) = crate::core::rql::asked::for_rows(database, table, &what, written, true, tx).await? {
             texts.push((entry.column.clone(), text));
             _asked = kept;
         }

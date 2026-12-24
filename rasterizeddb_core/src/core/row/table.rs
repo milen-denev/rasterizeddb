@@ -9419,6 +9419,7 @@ impl<S: StorageIO> Table<S> {
                     &self.schema.name,
                     &self.schema.fields,
                     &row_write.columns_writing_data,
+                    &row,
                 ) {
                     d.io_pointers.abort_txn(txn).await;
                     return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, e).into());

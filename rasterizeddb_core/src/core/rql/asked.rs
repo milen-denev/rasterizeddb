@@ -516,6 +516,9 @@ pub(crate) struct Answers {
     checks: Judged,
     /// The values of the generated columns that ask, as literals.
     generated: Values,
+    /// What the row held that they were worked out from: one that holds
+    /// something else when it is changed would have to be asked for again.
+    asked_with: Vec<(SchemaField, String)>,
     /// There was no row to ask for.
     unread: bool,
 }
@@ -561,6 +564,34 @@ pub(crate) fn check_text(table: &str, name: &str) -> Option<Option<String>> {
 /// changes after all came since.
 pub(crate) fn found_no_row(table: &str) -> bool {
     told(table, |a| a.unread).unwrap_or(false)
+}
+
+/// What the running `UPDATE` of `table` was answered for ([`still_holds`]).
+pub(crate) fn asked_with(table: &str) -> Vec<(SchemaField, String)> {
+    told(table, |a| a.asked_with.clone()).unwrap_or_default()
+}
+
+/// Refuses to change `row`, as it stands, unless it holds what `asked_with`
+/// says: another transaction may have changed it since it was asked for.
+pub(crate) fn still_holds(asked_with: &[(SchemaField, String)], row: &Row, fields: &[SchemaField]) -> Result<(), String> {
+    for (field, literal) in asked_with {
+        let held = value_in(row, field, fields)?;
+        if !is_same(&held, literal) {
+            return Err("40001: could not serialize access due to concurrent update".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Whether two literals of one type are one value: `1.5` and `1.50` are.
+fn is_same(one: &str, other: &str) -> bool {
+    if one == other {
+        return true;
+    }
+    let none = Row::default();
+    super::expr::parse_cond(&format!("{one} = {other}"), &[])
+        .and_then(|cond| super::expr::eval_cond(&cond, &none, &[]))
+        .unwrap_or(false)
 }
 
 /// `sql`, the running `UPDATE` of `table`, as another node is sent it: with
@@ -618,10 +649,25 @@ pub(crate) fn for_update<'a>(database: &'a Arc<Database>, sql: &'a str, schema: 
                 // Sent with its value by the node that computed it.
                 && !(applying && assigned(&g.column).is_some_and(|v| !v.eq_ignore_ascii_case("DEFAULT")))
         };
-        let mut answers = Answers { table: schema.name.clone(), sql: sql.to_string(), checks: Vec::new(), generated: Vec::new(), unread: false };
+        let mut answers = Answers {
+            table: schema.name.clone(),
+            sql: sql.to_string(),
+            checks: Vec::new(),
+            generated: Vec::new(),
+            asked_with: Vec::new(),
+            unread: false,
+        };
         let checks: Vec<&str> = asking_checks(database, schema).map(written_of).collect();
-        if checks.is_empty() && !live().any(|g| asks_anew(&g)) {
-            return Ok(None);
+        if !live().any(|g| asks_anew(&g)) {
+            if checks.is_empty() {
+                // (Not with what an UPDATE of this table around it was told.)
+                return Ok(told(&schema.name, |_| ()).map(|()| answers));
+            }
+            // The node that wrote the rows has asked the checks.
+            if applying {
+                answers.checks = asking_checks(database, schema).map(|c| (c.name.clone(), None)).collect();
+                return Ok(Some(answers));
+            }
         }
         // The columns to know: those the checks name, and those a generated
         // column among them, or one that asks, is computed from.
@@ -656,6 +702,7 @@ pub(crate) fn for_update<'a>(database: &'a Arc<Database>, sql: &'a str, schema: 
             };
             values.push((field.name.clone(), value));
         }
+        answers.asked_with = there.iter().zip(&before).map(|(field, (_, literal))| ((*field).clone(), literal.clone())).collect();
         let mut kept = Kept::default();
         let mut generated: Values = Vec::new();
         for g in &computed {
@@ -754,12 +801,14 @@ const MOST_ARGUMENTS: usize = 100_000;
 
 /// `text`, an expression over the columns of `table`, for a scan that works
 /// it out for every row there is: each call that asks finds what it gave in
-/// what is kept beside it. `None` when none asks.
+/// what is kept beside it. `None` when none asks. `in_utc`: the scan works it
+/// out under UTC, as it does a generated column, whatever the session's zone.
 pub(crate) fn for_rows<'a>(
     database: &'a Arc<Database>,
     table: &'a str,
     what: &'a str,
     text: &'a str,
+    in_utc: bool,
     tx: TxId,
 ) -> Boxed<'a, Option<(String, Vec<kept_rows::Kept>)>> {
     Box::pin(async move {
@@ -776,8 +825,16 @@ pub(crate) fn for_rows<'a>(
         for call in calls.iter().rev() {
             let args: Vec<String> = call.args.iter().map(|a| Ok(format!("({})::text", functions.put_in(a)?))).collect::<Result<_, String>>()?;
             let list = if args.is_empty() { "1".to_string() } else { args.join(", ") };
-            let probe = format!("SELECT DISTINCT {list} FROM {table} LIMIT {}", MOST_ARGUMENTS + 1);
-            let rows = executor::rows_as_of_now(&probe, database, tx).await?;
+            let probe = format!("SELECT DISTINCT {list} FROM {} LIMIT {}", super::views::quote_ident(table), MOST_ARGUMENTS + 1);
+            let rows = executor::rows_as_of_now(&probe, database, tx);
+            // An instant's text is its zone's, and the scan looks for it by that.
+            let rows = if in_utc && !crate::core::session_zone::current().is_utc() {
+                use crate::core::statement_clock::{self, StatementClock};
+                let clock = statement_clock::current().unwrap_or_else(|| StatementClock::starting(None));
+                statement_clock::scope(StatementClock { zone: Default::default(), ..clock }, rows).await?
+            } else {
+                rows.await?
+            };
             if rows.len() > MOST_ARGUMENTS {
                 return Err(format!(
                     "0A000: {what} calls a function that reads a table for more than {MOST_ARGUMENTS} different values, which is not \
@@ -879,6 +936,14 @@ mod tests {
         for text in ["'NULL'", "CAST('NULL' AS text)", "0", "nullif(1, 1)"] {
             assert!(!is_null(text), "{text}");
         }
+    }
+
+    #[test]
+    fn one_value_has_more_than_one_literal() {
+        assert!(is_same("CAST('1.5' AS numeric)", "CAST('1.50' AS numeric)"));
+        assert!(is_same("CAST(NULL AS text)", "CAST(NULL AS text)"));
+        assert!(!is_same("CAST('1.5' AS numeric)", "CAST('1.6' AS numeric)"));
+        assert!(!is_same("CAST(NULL AS integer)", "CAST('1' AS integer)"));
     }
 
     #[test]
