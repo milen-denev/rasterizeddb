@@ -77,6 +77,7 @@ mod cursors;
 mod current_row;
 mod policy_paths;
 mod rights_in_force;
+mod moved_rows;
 pub(crate) mod privilege_statements;
 mod ssi_hint;
 #[cfg(test)]
@@ -4232,6 +4233,9 @@ struct SessionState {
     /// What the next statement this session runs is held to as the write of a
     /// view it was made of. Taken by that statement.
     through: Option<StdArc<view_writes::Through>>,
+    /// The next statement takes the rows an `UPDATE` moves to another
+    /// partition, or is that `UPDATE` (`moved_rows`).
+    moved: Option<StdArc<moved_rows::Moved>>,
     /// The reply of the statement running now is held whole by the one it is
     /// run for: that statement's signal, and the bytes charged to it while
     /// the reply came (`trigger_exec::reply_begins`).
@@ -4880,6 +4884,7 @@ impl SessionState {
             pieces_upserted: None,
             names_resolved: false,
             through: None,
+            moved: None,
             reply_held: None,
             as_written: false,
             row_columns: RowColumns::Final,
@@ -14169,6 +14174,7 @@ where
 {
     let resolved = std::mem::take(&mut state.names_resolved);
     let through = state.through.take();
+    let moved = state.moved.take();
     let as_written = std::mem::take(&mut state.as_written);
     // This statement's alone: one it runs reports its own errors.
     let row_columns = std::mem::replace(&mut state.row_columns, RowColumns::Final);
@@ -15565,6 +15571,7 @@ where
             }
             Ok(Rewrite::Many { mut statements, verb, counted }) => {
                 statements.through = through;
+                statements.moved = moved;
                 return Box::pin(declared_partition_statements::run_many(
                     database,
                     state,
@@ -15663,6 +15670,9 @@ where
         if let Err((code, message)) = view_writes::with_checks(database, through, stmt, &mut rls_checks) {
             return fail_statement(state, stream, code, &message).await;
         }
+    }
+    if let Some(moved) = moved.as_ref().filter(|_| !of_no_partition) {
+        Box::pin(moved.hold(database, state, stmt, &mut rls_checks)).await;
     }
     // A `RETURNING` that names the row as it was: written a row at a time,
     // with nothing asked of it.

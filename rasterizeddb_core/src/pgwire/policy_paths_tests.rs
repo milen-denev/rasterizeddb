@@ -1485,3 +1485,53 @@ async fn a_foreign_key_asks_for_references() {
     )
     .await;
 }
+
+/// A row that an `UPDATE` moves to another partition is held to the `UPDATE`'s
+/// policies, the view's check option and the constraints as a `BEFORE INSERT`
+/// trigger of that partition leaves it: PostgreSQL 18's answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_row_is_asked_again_after_the_triggers_where_it_goes() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE ROLE ra LOGIN PASSWORD 'pw'",
+        "CREATE TABLE p (id INT, k INT, v INT, CONSTRAINT vpos CHECK (v < 100)) PARTITION BY LIST (k)",
+        "CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1)",
+        "CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2)",
+        "INSERT INTO p VALUES (1, 1, 1), (2, 1, 2)",
+        "CREATE VIEW w AS SELECT * FROM p WHERE v < 20 WITH CHECK OPTION",
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON p TO ra",
+        "ALTER TABLE p ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY look ON p FOR SELECT USING (true)",
+        "CREATE POLICY change ON p FOR UPDATE USING (true) WITH CHECK (p.v < 20)",
+        "CREATE POLICY make ON p FOR INSERT WITH CHECK (false)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (n, (makes, role, sql, code)) in [
+        (50, Some("ra"), "UPDATE p SET k = 2 WHERE id = 1", Some("42501")),
+        (50, None, "UPDATE w SET k = 2 WHERE id = 1", Some("44000")),
+        (200, None, "UPDATE p SET k = 2 WHERE id = 1", Some("23514")),
+        (10, Some("ra"), "UPDATE p SET k = 2 WHERE id = 1", None),
+        (11, None, "UPDATE w SET k = 2 WHERE id = 2", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        act_as(&mut s, None);
+        ok(&db, &mut s, "DROP TRIGGER IF EXISTS b ON p2").await;
+        ok(&db, &mut s, &format!("CREATE FUNCTION f{n}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := {makes}; RETURN NEW; END $$")).await;
+        ok(&db, &mut s, &format!("CREATE TRIGGER b BEFORE INSERT ON p2 FOR EACH ROW EXECUTE FUNCTION f{n}()")).await;
+        act_as(&mut s, role);
+        match code {
+            Some(code) => {
+                let e = refused(&db, &mut s, sql).await;
+                assert!(e.contains(code), "{sql} with {makes}: {e}");
+            }
+            None => drop(ok(&db, &mut s, sql).await),
+        }
+    }
+    act_as(&mut s, None);
+    assert_eq!(column(&db, &mut s, "SELECT v FROM p2 ORDER BY id").await, ["10", "11"]);
+    assert_eq!(column(&db, &mut s, "SELECT count(*) FROM p1").await, ["0"]);
+}

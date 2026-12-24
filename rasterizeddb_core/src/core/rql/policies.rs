@@ -451,7 +451,7 @@ fn predicate(policies: &[Policy], rows: &[AclRow], actor: &Actor, command: &str,
 /// partition of it or the alias it is read under, as SQL writes the name.
 /// Not in a subquery that reads a relation under the name `from` itself:
 /// there the name is that relation's.
-fn requalified(pred: String, from: &str, to: &str) -> String {
+pub(crate) fn requalified(pred: String, from: &str, to: &str) -> String {
     use crate::core::rql::lock_set::{column_key, tokens_spanned, Tok};
     if crate::core::rql::views::quote_ident(from) == to || !pred.contains('.') {
         return pred;
