@@ -1343,19 +1343,21 @@ fn of_transaction(state: &SessionState, source: Option<&Visibility>) -> Option<V
 /// The parts of [`run_with_clause`]: the command tag, or `None` when the
 /// statement's whole reply is in `out`.
 #[allow(clippy::too_many_arguments)]
-async fn with_parts(
-    database: &Arc<Database>,
-    state: &mut SessionState,
-    out: &mut Vec<u8>,
-    defs: &[CteDef],
-    rest: &str,
-    shapes: &[Shape],
-    result_formats: &[i16],
+fn with_parts<'a>(
+    database: &'a Arc<Database>,
+    state: &'a mut SessionState,
+    out: &'a mut Vec<u8>,
+    defs: &'a [CteDef],
+    rest: &'a str,
+    shapes: &'a [Shape],
+    result_formats: &'a [i16],
     omit_description: bool,
-    checks: &[RowChecks],
-    fired: &StatementTriggers,
-    source: Option<&Visibility>,
-) -> io::Result<Result<Option<String>, Failure>> {
+    checks: &'a [RowChecks],
+    fired: &'a StatementTriggers,
+    source: Option<&'a Visibility>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Result<Option<String>, Failure>>> + Send + 'a>> {
+    // The type is hidden: a statement within a statement is past the compiler's recursion limit.
+    Box::pin(async move {
     use crate::core::rql::lexer_ir::returning_split;
     use crate::core::rql::statement_snapshot::{under, with_source};
     let Some(parts) = fired.parts.clone() else {
@@ -1504,6 +1506,7 @@ async fn with_parts(
         }
     }
     Ok(Ok(tag))
+    })
 }
 
 /// The definitions `text` names, by a word it holds; one more than it reads

@@ -263,13 +263,15 @@ async fn query_held(
 }
 
 /// What [`query_held`] reads, as it came.
-async fn wire_held(
-    database: &Arc<Database>,
-    state: &mut SessionState,
-    sql: &str,
-    result_formats: &[i16],
+fn wire_held<'a>(
+    database: &'a Arc<Database>,
+    state: &'a mut SessionState,
+    sql: &'a str,
+    result_formats: &'a [i16],
     client_text: bool,
-) -> io::Result<Result<Vec<u8>, String>> {
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Result<Vec<u8>, String>>> + Send + 'a>> {
+    // The type is hidden: a statement within a statement is past the compiler's recursion limit.
+    Box::pin(async move {
     let mut sink = std::io::Cursor::new(Vec::<u8>::new());
     let was_internal = std::mem::replace(&mut state.view_internal, true);
     let was_client = std::mem::replace(&mut state.client_text, client_text);
@@ -291,6 +293,7 @@ async fn wire_held(
         return Ok(Err(state.statement_error.clone().unwrap_or_else(|| "statement failed".to_string())));
     }
     Ok(Ok(sink.into_inner()))
+    })
 }
 
 /// [`wire_resolved_as_caller`] whose messages go to `to` as they are written,
@@ -307,14 +310,16 @@ pub(super) async fn wire_onward_as_caller(
 
 /// [`wire_onward_as_caller`], or without `as_caller` for the engine's own
 /// text, as [`wire_resolved`] runs it.
-pub(super) async fn wire_onward(
-    database: &Arc<Database>,
-    state: &mut SessionState,
-    sql: &str,
-    result_formats: &[i16],
+pub(super) fn wire_onward<'a>(
+    database: &'a Arc<Database>,
+    state: &'a mut SessionState,
+    sql: &'a str,
+    result_formats: &'a [i16],
     as_caller: bool,
     to: tokio::io::DuplexStream,
-) -> io::Result<Result<(), String>> {
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Result<(), String>>> + Send + 'a>> {
+    // The type is hidden: a statement within a statement is past the compiler's recursion limit.
+    Box::pin(async move {
     if as_caller && let Some((_, message)) = Box::pin(policy_paths::ddl_refusal(database, state, sql)).await {
         return Ok(Err(message));
     }
@@ -342,6 +347,7 @@ pub(super) async fn wire_onward(
         return Ok(Err(state.statement_error.clone().unwrap_or_else(|| "statement failed".to_string())));
     }
     Ok(Ok(()))
+    })
 }
 
 /// A statement is run whose reply is read whole into memory; what stood

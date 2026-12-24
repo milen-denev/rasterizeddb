@@ -68,7 +68,14 @@ pub(super) async fn run_as_caller(database: &Arc<Database>, state: &mut SessionS
     run_held(database, state, sql, client_text).await
 }
 
-async fn run_held(database: &Arc<Database>, state: &mut SessionState, sql: &str, client_text: bool) -> io::Result<Result<String, String>> {
+fn run_held<'a>(
+    database: &'a Arc<Database>,
+    state: &'a mut SessionState,
+    sql: &'a str,
+    client_text: bool,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Result<String, String>>> + Send + 'a>> {
+    // The type is hidden: a statement within a statement is past the compiler's recursion limit.
+    Box::pin(async move {
     let mut sink = std::io::Cursor::new(Vec::<u8>::new());
     let was_internal = std::mem::replace(&mut state.view_internal, true);
     let was_client = std::mem::replace(&mut state.client_text, client_text);
@@ -90,6 +97,7 @@ async fn run_held(database: &Arc<Database>, state: &mut SessionState, sql: &str,
         return Ok(Err(message));
     }
     Ok(Ok(last_command_tag(sink.get_ref())))
+    })
 }
 
 /// [`run_internal`] of a statement the engine wrote for tables by their own
