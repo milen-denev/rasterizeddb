@@ -704,6 +704,37 @@ impl<'a> Reader<'a> {
         all
     }
 
+    /// The columns the `*` at token `star` of a select list stands for, each
+    /// with its relation's name and whether that is a stored table. `None`
+    /// where they are not known, or a join merges some of them.
+    pub(super) fn behind_star(&self, star: usize) -> Option<Vec<(String, bool, String)>> {
+        let of = if star >= 2 && self.kind(star - 1) == Some(Kind::Dot) { Some(self.name(star - 2)?) } else { None };
+        let (lo, hi, _) = self.levels(star).into_iter().next()?;
+        let mut relations = self.relations(lo, hi, star)?;
+        match of {
+            Some(label) => {
+                relations = vec![relations.into_iter().find(|r| r.alias == label)?];
+            }
+            None => {
+                let from = self.find(star + 1, hi, &["FROM"])?;
+                let end = self.find(from + 1, hi, CLAUSES).unwrap_or(hi);
+                if (from..end).any(|i| self.is_any(i, &["USING", "NATURAL"])) {
+                    return None;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for r in relations {
+            for c in r.columns? {
+                if c.key == "?column?" || out.len() > MOST_COLUMNS {
+                    return None;
+                }
+                out.push((r.alias.clone(), r.table.is_some(), c.name));
+            }
+        }
+        Some(out)
+    }
+
     /// The table of an `INSERT INTO`, its name at `i`.
     pub(super) fn insert_target(&self, i: usize) -> Option<Relation> {
         let start = i;

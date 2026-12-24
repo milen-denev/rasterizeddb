@@ -973,6 +973,11 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             // PostgreSQL; a SERIAL's own default stays.
             step!(share_counters(database, state, &loaded.parent.name, std::slice::from_ref(&name), &[]).await?);
             step!(dp::store_partition(database, &loaded.parent, &name, &stored, tx).await.map_err(engine));
+            // The parent's foreign keys, which its rows are held to from now
+            // on: last, for one may reference another of its own rows.
+            for statement in foreign_keys_to_add(database, &loaded, &name) {
+                step!(run_plain(database, state, &statement, true).await?);
+            }
             // The files it took are in the parent now.
             #[cfg(feature = "columnar")]
             step!(crdb::after_attach(database, tx, &name, &loaded.parent.name).await.map_err(engine));
@@ -994,6 +999,7 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                     format!("relation \"{name}\" is not a partition of relation \"{}\"", loaded.parent.name),
                 )));
             }
+            step!(leaves_no_reference(database, state, &loaded.parent.name, &name).await?);
             // A column numbered by the parent is no identity of a table that
             // is no longer part of it (PostgreSQL's rule).
             for column in identities_from(database, &name, &loaded.schema) {
@@ -1004,6 +1010,94 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             Ok(Ok(()))
         }
     }
+}
+
+/// The statements that give the table `name`, attached to the parent, the
+/// foreign keys of it that it does not have.
+fn foreign_keys_to_add(database: &Database, loaded: &Loaded, name: &str) -> Vec<String> {
+    use crate::core::rql::collation::base_of_key;
+    let wanted = &loaded.schema.foreign_keys;
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let Some(view) = database.schema_view(name) else { return Vec::new() };
+    let has = &view.schema().foreign_keys;
+    let list = |columns: &[String]| columns.iter().map(|c| quote_ident(&base_of_key(c))).collect::<Vec<_>>().join(", ");
+    let mut out = Vec::new();
+    for fk in wanted.iter().filter(|fk| !fk.is_deleted) {
+        if has.iter().any(|k| !k.is_deleted && k.parent_table.eq_ignore_ascii_case(&fk.parent_table) && dp::same_columns(k, fk)) {
+            continue;
+        }
+        let set = match fk.on_delete_columns.as_slice() {
+            [] => String::new(),
+            columns => format!(" ({})", list(columns)),
+        };
+        out.push(format!(
+            "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}){} ON DELETE {}{set} ON UPDATE {}{}",
+            quote_ident(name),
+            quote_ident(&dp::own_name(&fk.name, &loaded.parent.name, name)),
+            list(&fk.columns),
+            quote_ident(&fk.parent_table),
+            list(&fk.parent_columns),
+            if fk.match_full { " MATCH FULL" } else { "" },
+            fk.on_delete.sql(),
+            fk.on_update.sql(),
+            fk.deferral.sql(),
+        ));
+    }
+    out
+}
+
+/// Whether the partition `name` may be taken out of `parent`: not while a row
+/// references one of its rows as the parent's (23503, as in PostgreSQL, also
+/// for a row of its own).
+async fn leaves_no_reference(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    parent: &str,
+    name: &str,
+) -> io::Result<Result<(), Failure>> {
+    use crate::core::rql::collation::base_of_key;
+    let keys = database.referencing_keys(parent);
+    if keys.is_empty() {
+        return Ok(Ok(()));
+    }
+    // A row that is being written found its parent here, and holds the table.
+    if let Err(e) = lock_parent(database, name, TableMode::AccessExclusive).await {
+        return Ok(Err(e));
+    }
+    for (child, fk) in keys {
+        if fk.is_deleted || child.eq_ignore_ascii_case(parent) {
+            continue;
+        }
+        let same: Vec<String> =
+            fk.columns.iter().zip(&fk.parent_columns).map(|(c, p)| format!("rdb_child.{} = rdb_gone.{}", quote_ident(c), quote_ident(p))).collect();
+        let shown: Vec<String> = fk.columns.iter().map(|c| format!("(rdb_child.{})::text", quote_ident(&base_of_key(c)))).collect();
+        let sql = format!(
+            "SELECT '(' || {} || ')' FROM {} AS rdb_child JOIN {} AS rdb_gone ON {} LIMIT 1",
+            shown.join(" || ', ' || "),
+            quote_ident(&child),
+            quote_ident(name),
+            same.join(" AND ")
+        );
+        let found = crate::core::rql::statement_snapshot::under(as_of_now(database, state), Box::pin(count(database, state, &sql))).await?;
+        match found {
+            Ok(key) if key.is_empty() => {}
+            Ok(key) => {
+                let of = if dp::onto_itself(database, &child, &fk) { parent } else { child.as_str() };
+                return Ok(Err(refuse(
+                    "23503",
+                    format!(
+                        "removing partition \"{name}\" violates foreign key constraint \"{}\": key ({})={key} is still referenced from table \"{of}\"",
+                        fk.name,
+                        fk.column_list()
+                    ),
+                )));
+            }
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+    Ok(Ok(()))
 }
 
 /// `CREATE TABLE name PARTITION OF parent FOR VALUES WITH (MODULUS m,
@@ -1685,6 +1779,16 @@ async fn carry_ddl(
         return Ok(Err(e));
     }
     let key = if alters { added_key(stmt) } else { None };
+    // One statement empties them all where a foreign key names the table: a
+    // partition emptied alone would leave rows of another that reference it.
+    if truncate && !database.referencing_keys(&parent.name).is_empty() {
+        let with = match crate::core::rql::truncate::parse(stmt) {
+            Some(Ok(t)) => (if t.restart_identity { " RESTART IDENTITY" } else { "" }, if t.cascade { " CASCADE" } else { "" }),
+            _ => ("", ""),
+        };
+        let sql = format!("TRUNCATE TABLE {}{}{}", quote_ident(&parent.name), with.0, with.1);
+        return Ok(run_plain(database, state, &sql, false).await?.map(|_| "TRUNCATE TABLE".to_string()));
+    }
     for partition in &parent.partitions {
         // A partition that has the key keeps its own, as in PostgreSQL.
         if let Some((_, key)) = &key
@@ -1814,8 +1918,75 @@ pub(super) async fn widen_drop(database: &Arc<Database>, state: &SessionState, s
 /// Takes ACCESS EXCLUSIVE on what a `DROP TABLE` of a parent drops, the
 /// parents first and then the other tables, the order every statement on a
 /// parent locks in: while it waits for a reader it holds nothing that reader
-/// needs. Nothing for a `DROP` that names no parent.
-pub(super) async fn lock_dropped(database: &Arc<Database>, state: &SessionState, names: &[String]) -> Result<(), Failure> {
+/// needs. Nothing for a `DROP` that names no parent. The foreign keys onto
+/// the parent of a partition that goes alone go first with `cascade`, or
+/// refuse the statement.
+pub(super) async fn lock_dropped(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    names: &[String],
+    cascade: bool,
+) -> io::Result<Result<(), Failure>> {
+    if database.has_table(dp::PART_TABLE)
+        && let Err(e) = keys_onto_dropped(database, state, names, cascade).await?
+    {
+        return Ok(Err(e));
+    }
+    Ok(lock_dropped_parents(database, state, names).await)
+}
+
+/// The foreign keys that name the parent of a partition among `names`, which
+/// goes without that parent: the rows that reference it would be left without
+/// theirs. With `cascade` the keys are dropped, as in PostgreSQL.
+async fn keys_onto_dropped(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    names: &[String],
+    cascade: bool,
+) -> io::Result<Result<(), Failure>> {
+    let listed = |table: &str| names.iter().any(|n| n.eq_ignore_ascii_case(table));
+    for name in names {
+        if dp::is_no_partition(database, name) {
+            continue;
+        }
+        let parent = match dp::parent_of(database, name, state.current_tx()).await {
+            Ok(Some(parent)) if !listed(&parent) => parent,
+            Ok(_) => continue,
+            Err(e) => return Ok(Err(engine(e))),
+        };
+        let mut dropped: Vec<(String, String)> = Vec::new();
+        loop {
+            // A partitioned table's own first: its partitions' go with it.
+            let mut keys = database.referencing_keys(&parent);
+            keys.retain(|(child, fk)| !fk.is_deleted && !listed(child));
+            let at = keys.iter().position(|(child, _)| database.declared_partitions.contains(child)).unwrap_or(0);
+            let Some((child, fk)) = keys.get(at) else { break };
+            let key = (child.clone(), fk.name.clone());
+            if !cascade || dropped.contains(&key) {
+                return Ok(Err(refuse(
+                    "2BP01",
+                    format!(
+                        "cannot drop table {name} because other objects depend on it: constraint {} on table {child} depends on \
+                         table {name} (HINT: use DROP ... CASCADE to drop the constraint too, or detach it from \"{parent}\" first)",
+                        fk.name
+                    ),
+                )));
+            }
+            crate::core::notice::push("NOTICE", "00000", format!("drop cascades to constraint {} on table {child}", fk.name));
+            let sql = format!("ALTER TABLE {} DROP CONSTRAINT {}", quote_ident(child), quote_ident(&fk.name));
+            let resolved = state.names_resolved;
+            let ran = Box::pin(run_internal_ddl(database, state, &sql)).await;
+            state.names_resolved = resolved;
+            if let Err(e) = ran? {
+                return Ok(Err(engine(e)));
+            }
+            dropped.push(key);
+        }
+    }
+    Ok(Ok(()))
+}
+
+async fn lock_dropped_parents(database: &Arc<Database>, state: &SessionState, names: &[String]) -> Result<(), Failure> {
     let (parents, others): (Vec<&String>, Vec<&String>) =
         names.iter().filter(|n| database.has_table(n)).partition(|n| database.declared_partitions.contains(n));
     if parents.is_empty() {
@@ -3769,7 +3940,19 @@ where
         return finish(database, state, stream, own_block, Err(failure), &[]).await;
     }
     let each = run_each(database, state, &statements, verb, counted, result_formats, omit_description);
-    let mut ran = if verb == "INSERT" && statements.texts.len() > 1 { as_one_insert(database, &statements, each).await? } else { (each.await?, None) };
+    use crate::core::rql::executor;
+    let mut checks = executor::ChecksLeft::default();
+    let several = statements.texts.len() > 1;
+    let mut ran = if verb == "INSERT" && several {
+        as_one_insert(database, &statements, each).await?
+    } else if several && !executor::every_check_waits() {
+        (executor::one_write_of_partitions(&mut checks, each).await?, None)
+    } else {
+        (each.await?, None)
+    };
+    if ran.0.result.is_ok() && !checks.is_empty() {
+        ran.0.result = Box::pin(ask_of_foreign_keys(database, state, &mut checks)).await?;
+    }
     if ran.0.result.is_ok()
         && let Some(deferred) = ran.1.filter(|d| !d.is_empty())
         && let Some(tx) = state.current_tx()
@@ -3788,6 +3971,30 @@ pub(super) async fn drop_kept(database: &Arc<Database>, tx: Option<TxId>, temps:
     if let Some(tx) = tx.filter(|_| !temps.is_empty()) {
         Box::pin(crate::core::rql::cte::drop_temps(database, temps, tx)).await;
     }
+}
+
+/// What an `UPDATE` or `DELETE` of several partitions left to its foreign
+/// keys (`executor::one_write_of_partitions`): what they ask, what they do,
+/// and the triggers of the tables they do it to.
+async fn ask_of_foreign_keys(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    checks: &mut crate::core::rql::executor::ChecksLeft,
+) -> io::Result<Result<(), Failure>> {
+    let Some(tx) = state.current_tx() else {
+        return Ok(Err(engine("a write's foreign keys were checked outside its transaction".to_string())));
+    };
+    let fired = super::trigger_whole::StatementTriggers::of_statement();
+    let asked = async {
+        checks.check_children(database, tx).await?;
+        checks.check_parents(database, tx).await
+    };
+    let (asked, held) = crate::core::rql::triggers::holding(false, asked).await;
+    if let Err(e) = asked {
+        return Ok(Err(engine(e)));
+    }
+    fired.act(held);
+    Box::pin(fired.end(database, state)).await
 }
 
 /// What the statements of a [`Rewrite::Many`] gave: the messages for the
@@ -3886,7 +4093,10 @@ async fn run_each_of(
         let kept_result = state.native_result.take();
         state.names_resolved = true;
         let one = internal_run(Box::pin(execute_single_statement(database, state, &mut sink, sql, result_formats, omit_description)));
-        let ran = if !own_count {
+        let ran = if !own_count && verb == "UPDATE" {
+            // Moved as the statement left them, and no foreign key's business.
+            crate::core::rql::statement_snapshot::apart(dp::rows_that_move(sql, one)).await
+        } else if !own_count {
             // Rows are moved as the statement left them, not as it read them.
             crate::core::rql::statement_snapshot::apart(one).await
         } else if verb == "UPDATE" {

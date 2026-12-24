@@ -288,9 +288,16 @@ async fn a_plain_statement_runs_under_the_settings_of_its_login() {
         for sql in writes {
             refused(&mux.send(sql.as_bytes()).await.unwrap(), sql, "25006");
         }
+        // As a connection's first statement too.
+        for sql in ["CREATE ROLE lsr LOGIN PASSWORD 'pw'", "ALTER ROLE ALL SET timezone = 'UTC'", "DROP ROLE IF EXISTS lsr"] {
+            let mut first = h.raw().await;
+            fails(&mut first, sql, "25006").await;
+            refused(&mux.send(sql.as_bytes()).await.unwrap(), sql, "25006");
+        }
         // The session may turn it off for itself, as in PostgreSQL.
         ok(&mut later, "SET default_transaction_read_only = off").await;
         ok(&mut later, writes[0]).await;
+        ok(&mut later, "CREATE ROLE lsr LOGIN PASSWORD 'pw'").await;
         assert_eq!(cell(&mut c, "SELECT count(*) FROM ls").await.first(), Some(&2));
     })
     .await

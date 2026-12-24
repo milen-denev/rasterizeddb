@@ -78,7 +78,7 @@ pub(crate) struct Item {
     pub args: Option<(usize, usize)>,
 }
 
-const NOT_ALIASES: &[&str] = &[
+pub(super) const NOT_ALIASES: &[&str] = &[
     "ON", "JOIN", "LEFT", "RIGHT", "INNER", "OUTER", "FULL", "CROSS", "NATURAL", "USING", "WHERE", "GROUP", "HAVING",
     "ORDER", "LIMIT", "OFFSET", "UNION", "INTERSECT", "EXCEPT", "WINDOW", "FETCH", "FOR", "LATERAL", "AS",
 ];
@@ -528,7 +528,7 @@ pub(crate) fn items_before(sql: &str, upto: usize) -> Vec<(String, String)> {
 /// column that differ in case are both listed: after
 /// [`unquote_plain_qualified`] they may be two columns (`o.val`, `o.Val`),
 /// which is for [`outer_references`] to refuse, not for this to merge.
-fn qualified_references(body: &str) -> Vec<(String, String)> {
+pub(super) fn qualified_references(body: &str) -> Vec<(String, String)> {
     let bytes = body.as_bytes();
     let mut out: Vec<(String, String)> = Vec::new();
     let mut i = 0;
@@ -812,7 +812,7 @@ pub(crate) fn every_outer_reference(sql: &str, item: &Item) -> Result<Vec<(Strin
 /// `JOIN` that is given another alias (`FROM name x`, `JOIN name AS x`),
 /// which leaves `name` unbound there. Anything it cannot place counts as a
 /// binding.
-fn binds_name(body: &str, name: &str) -> bool {
+pub(super) fn binds_name(body: &str, name: &str) -> bool {
     // What may follow a relation that is no alias for it.
     const AFTER_A_RELATION: &[&str] = &[
         "WHERE", "ON", "JOIN", "LEFT", "RIGHT", "INNER", "CROSS", "FULL", "NATURAL", "GROUP", "ORDER", "LIMIT",
@@ -1801,10 +1801,21 @@ pub(crate) fn rewrite_for_describe(sql: &str, item: &Item, relation: &str) -> St
 fn star_by_item(sql: &str, item: &Item) -> Option<String> {
     let from = find_keyword(&sql[..item.start], "FROM", 0)?;
     let end = clause_end_of_from(sql);
-    if end <= item.start || find_keyword(&sql[..end], "USING", from).is_some() || find_keyword(&sql[..end], "NATURAL", from).is_some() {
+    if end <= item.start {
         return None;
     }
-    // The bare stars at the list's own level.
+    let (named, aliases) = named_stars(sql, from, end)?;
+    aliases.iter().any(|a| *a == item.alias).then_some(named)
+}
+
+/// Whether the select list of `sql`, which ends at `from`, has a bare `*`.
+pub(crate) fn has_bare_star(sql: &str, from: usize) -> bool {
+    !bare_stars(sql, from).is_empty()
+}
+
+/// Where the select list of `sql`, which ends at `from`, has a bare `*` at
+/// its own level.
+fn bare_stars(sql: &str, from: usize) -> Vec<usize> {
     let bytes = sql.as_bytes();
     let mut stars = Vec::new();
     let (mut depth, mut i) = (0i32, 0usize);
@@ -1827,9 +1838,22 @@ fn star_by_item(sql: &str, item: &Item) -> Option<String> {
         }
         i += 1;
     }
+    stars
+}
+
+/// `sql` with each bare `*` of its select list as one `alias.*` for each
+/// item of its FROM list (`from` to `end`), in order, and the items'
+/// aliases; `None` as [`star_by_item`] says.
+pub(crate) fn named_stars(sql: &str, from: usize, end: usize) -> Option<(String, Vec<String>)> {
+    if find_keyword(&sql[..end], "USING", from).is_some() || find_keyword(&sql[..end], "NATURAL", from).is_some() {
+        return None;
+    }
+    let stars = bare_stars(sql, from);
     if stars.is_empty() {
         return None;
     }
+    let bytes = sql.as_bytes();
+    let mut depth;
     // Each item's alias: after the list's `FROM`, a `,` or a `JOIN`.
     let mut aliases: Vec<String> = Vec::new();
     let mut at = from + "FROM".len();
@@ -1902,15 +1926,12 @@ fn star_by_item(sql: &str, item: &Item) -> Option<String> {
             None => break,
         }
     }
-    if !aliases.iter().any(|a| *a == item.alias) {
-        return None;
-    }
     let shown = aliases.iter().map(|a| format!("{a}.*")).collect::<Vec<_>>().join(", ");
     let mut out = sql.to_string();
     for star in stars.into_iter().rev() {
         out.replace_range(star..star + 1, &shown);
     }
-    Some(out)
+    Some((out, aliases))
 }
 
 /// The statement with each `alias.*` of its select list as the item's
@@ -2082,6 +2103,10 @@ pub(crate) async fn materialize(
                 if renamed != built {
                     temps.push(renamed.clone());
                 }
+                // A subquery used as a value is one row at most.
+                if item.alias.starts_with(crate::core::rql::correlated::ALIAS_PREFIX) && row_count(&renamed, database, tx).await? > 1 {
+                    return Err("more than one row returned by a subquery used as an expression".to_string());
+                }
                 match as_cross_join(&item) {
                     Some(cross) => {
                         // `LEFT JOIN … ON true` over an item with no rows keeps
@@ -2182,6 +2207,15 @@ pub(crate) async fn materialize(
                 let lazy = direct.is_some();
                 let few = if lazy { format!(" LIMIT {}", GROUPED_IN_LIST + 1) } else { String::new() };
                 let mut asked_few = false;
+                // The outer item joined to others, and nothing said of it
+                // alone (`FROM o JOIN big b ON b.id = o.bid WHERE o.id = 7`):
+                // the join keeps few of its rows, and the item ran for each
+                // of its hundred thousand (15 s for one row).
+                let mut of_the_join = false;
+                if known.is_none() && !lazy && filter.is_none() {
+                    known = values_of_the_join(&current, &item, alias, columns, &mut probes, database, tx).await?;
+                    of_the_join = known.is_some();
+                }
                 let tuples = match (known, filter) {
                     (Some(tuples), filter) => {
                         pushed = filter;
@@ -2208,6 +2242,15 @@ pub(crate) async fn materialize(
                         asked_few = lazy;
                         probes.rows(&format!("{key_query}{few}"), columns.len(), database, tx).await?
                     }
+                };
+                // A filter that keeps many of them, where a join may keep few.
+                let tuples = if !of_the_join && !lazy && pushed.is_some() && tuples.len() > ASK_THE_JOIN {
+                    match values_of_the_join(&current, &item, alias, columns, &mut probes, database, tx).await? {
+                        Some(fewer) => fewer,
+                        None => tuples,
+                    }
+                } else {
+                    tuples
                 };
                 // Only the first of more values than a grouped query lists:
                 // the rest are not known, and the item is joined as its
@@ -2280,6 +2323,12 @@ pub(crate) async fn materialize(
                 // which is right only where the item over NULLs has none, or
                 // is a NULL a `LEFT` join gives as well. `count(*)` is 0.
                 let padded = may_be_padded(&current, item.start, alias);
+                // The join's own rows have no other value: the copy of the
+                // outer item needs none (`key_list`). Not where a row of it
+                // left out would be read as one that matched nothing.
+                if of_the_join && !padded && pushed.is_none() {
+                    pushed = key_list(alias, columns, &types, &tuples);
+                }
                 let mut tuples = tuples;
                 // A scalar subquery's one value there is known: the
                 // statement reads it where the outer item is not (`read_where`)
@@ -2531,7 +2580,23 @@ async fn over_several(
         "SELECT DISTINCT {} FROM {source}",
         keyed.iter().map(|(alias, column)| format!("{alias}.{column}::text")).collect::<Vec<_>>().join(", ")
     );
-    let tuples = probes.rows(&key_query, keyed.len(), database, tx).await?;
+    // Only of the rows the statement's own conditions keep.
+    let kept = kept_rows_before(current, item, database).filter(|kept| !kept.terms.is_empty());
+    let narrowed = match kept {
+        Some(kept) => match probes.rows(&format!("{key_query} WHERE {}", kept.terms.join(" AND ")), keyed.len(), database, tx).await {
+            Ok(tuples) => Some(tuples),
+            // (Failed: asked of every row, as it always was.)
+            Err(_) => {
+                crate::core::rql::join::cancel_reason()?;
+                None
+            }
+        },
+        None => None,
+    };
+    let tuples = match narrowed {
+        Some(tuples) => tuples,
+        None => probes.rows(&key_query, keyed.len(), database, tx).await?,
+    };
     if tuples.len() > MAX_TUPLES {
         return Err(format!(
             "LATERAL item {} would run for {} distinct outer values, more than the {MAX_TUPLES} this supports",
@@ -3336,7 +3401,7 @@ fn outer_only_filter(sql: &str, item: &Item, alias: &str, bare: &[String]) -> Op
     // (`bare_outer_columns`): `AND id = 1` narrows as `AND t.id = 1` does.
     let terms: Vec<String> = conjuncts(clause)
         .into_iter()
-        .map(|t| qualify_bare(&t, alias, bare))
+        .map(|t| qualify_bare(&unquote_lone(&t), alias, bare))
         .filter(|t| !t.is_empty() && (reads_only(t, alias) || exists_reads_only(t, alias)))
         .collect();
     (!terms.is_empty()).then(|| terms.join(" AND "))
@@ -3362,22 +3427,133 @@ fn joined_outer_keys(sql: &str, item: &Item, alias: &str, column: &str, database
     if !*ON.get_or_init(|| std::env::var("RDB_GROUPED_NARROW").map_or(true, |v| v != "0")) {
         return None;
     }
+    if !column.bytes().all(is_word) {
+        return None;
+    }
+    let KeptRows { list, items, terms } = kept_rows_before(sql, item, database)?;
+    if !items.iter().any(|(name, _)| same_name(name, alias)) || (items.len() < 2 && terms.is_empty()) {
+        return None;
+    }
+    let mut keys = format!("SELECT {alias}.{column} FROM {list}");
+    if !terms.is_empty() {
+        keys.push_str(" WHERE ");
+        keys.push_str(&terms.join(" AND "));
+    }
+    Some(keys)
+}
+
+/// More of an outer item's values than this, and a join it stands in is asked
+/// whether it keeps fewer ([`values_of_the_join`]).
+const ASK_THE_JOIN: usize = 64;
+
+/// The rows a statement keeps of the `FROM` items before a `LATERAL` item,
+/// as far as they decide it alone: the list as written, its items, and the
+/// conjuncts of the `WHERE` that read only them.
+struct KeptRows<'a> {
+    list: &'a str,
+    items: Vec<(String, String)>,
+    terms: Vec<String>,
+}
+
+/// The distinct values the outer item `alias` has in the rows the statement
+/// keeps of the join before `item`; `None` where the join says nothing about
+/// them, or its text is not one to run a second time.
+async fn values_of_the_join(
+    sql: &str,
+    item: &Item,
+    alias: &str,
+    columns: &[String],
+    probes: &mut Probes,
+    database: &Arc<Database>,
+    tx: TxId,
+) -> Result<Option<Vec<Vec<Option<String>>>>, String> {
+    let query = {
+        let Some(kept) = kept_rows_before(sql, item, database) else { return Ok(None) };
+        if kept.items.len() < 2 || !kept.items.iter().any(|(name, _)| same_name(name, alias)) || !joined_by_equality(&kept) {
+            return Ok(None);
+        }
+        // `LEFT` joins and no condition keep every row of the first item.
+        let left = find_keyword(kept.list, "LEFT", 0).is_some();
+        if kept.terms.is_empty() && left {
+            return Ok(None);
+        }
+        let mut query = format!(
+            "SELECT DISTINCT {} FROM {}",
+            columns.iter().map(|c| format!("{alias}.{c}::text")).collect::<Vec<_>>().join(", "),
+            kept.list
+        );
+        if !kept.terms.is_empty() {
+            query.push_str(" WHERE ");
+            query.push_str(&kept.terms.join(" AND "));
+        }
+        query
+    };
+    match probes.rows(&query, columns.len(), database, tx).await {
+        Ok(tuples) => Ok(Some(tuples)),
+        // Every outer row is still a superset of what the statement keeps.
+        Err(e) => {
+            crate::core::rql::join::cancel_reason()?;
+            log::debug!("LATERAL item {}: the probe of its join failed ({e})", item.alias);
+            Ok(None)
+        }
+    }
+}
+
+/// Whether each item of a list with a comma or a `CROSS JOIN` is named in an
+/// equality with another one: a pair whose condition was left out would be
+/// multiplied out, which the statement never does. A joined scalar subquery's
+/// item is one row, or joined on its keys.
+fn joined_by_equality(kept: &KeptRows<'_>) -> bool {
+    if !kept.list.contains(',') && find_keyword(kept.list, "CROSS", 0).is_none() {
+        return true;
+    }
+    let names = |term: &str, name: &str| qualified_references(term).iter().any(|(q, _)| same_name(q, name));
+    let on_or_where: Vec<&str> = kept.terms.iter().map(String::as_str).chain(std::iter::once(kept.list)).collect();
+    kept.items.iter().filter(|(name, _)| !name.starts_with(crate::core::rql::correlated::ALIAS_PREFIX)).all(|(name, _)| {
+        on_or_where.iter().any(|term| {
+            term.contains('=')
+                && names(term, name)
+                && kept.items.iter().any(|(other, _)| !same_name(other, name) && names(term, other))
+        })
+    })
+}
+
+/// `alias.column IN (…)` over the one key column's values, when they are few
+/// integers: a condition an index answers, and one that compares as the join
+/// does.
+fn key_list(alias: &str, columns: &[String], types: &[String], tuples: &[Vec<Option<String>>]) -> Option<String> {
+    let ([column], [ty]) = (columns, types) else { return None };
+    if tuples.is_empty() || tuples.len() > 256 || !["SMALLINT", "INTEGER", "INT", "BIGINT"].iter().any(|t| t.eq_ignore_ascii_case(ty)) {
+        return None;
+    }
+    let values: Option<Vec<&str>> = tuples
+        .iter()
+        .map(|tuple| {
+            let text = tuple.first()?.as_deref()?;
+            let digits = text.strip_prefix('-').unwrap_or(text);
+            (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(text)
+        })
+        .collect();
+    Some(format!("{alias}.{column} IN ({})", values?.join(", ")))
+}
+
+/// [`KeptRows`] of the items before `item`; `None` unless the statement is a
+/// `SELECT` over plain tables there ([`joined_outer_keys`]).
+fn kept_rows_before<'a>(sql: &'a str, item: &Item, database: &Arc<Database>) -> Option<KeptRows<'a>> {
     let head = sql.trim_start();
-    if !word_at(head, 0, "SELECT") || !column.bytes().all(is_word) {
+    if !word_at(head, 0, "SELECT") {
         return None;
     }
     let from = find_keyword(&sql[..item.start], "FROM", 0)?;
     let list = sql[from + "FROM".len()..item.start].trim();
     if list.is_empty()
-        || list.contains(['(', '"', '$', ';'])
+        || list.contains(['(', '$', ';'])
+        || !plain_quotes(list)
         || ["LATERAL", "RIGHT", "FULL", "NATURAL", "USING"].iter().any(|w| find_keyword(list, w, 0).is_some())
     {
         return None;
     }
     let items = items_before(sql, item.start);
-    if !items.iter().any(|(name, _)| same_name(name, alias)) {
-        return None;
-    }
     let mut tables = Vec::with_capacity(items.len());
     for (_, relation) in &items {
         tables.push(database.schema_view(relation.trim_matches('"'))?);
@@ -3398,19 +3574,67 @@ fn joined_outer_keys(sql: &str, item: &Item, alias: &str, column: &str, database
             }
             conjuncts(sql[body..end].trim().trim_end_matches(';'))
                 .into_iter()
+                .map(|t| unquote_lone(&t))
                 .filter(|t| !t.is_empty() && reads_only_of(t, &qualifier, &bare))
                 .collect()
         }
     };
-    if items.len() < 2 && terms.is_empty() {
+    // A `RIGHT` or `FULL` join after the item may give a row that these left
+    // out as NULLs, for which `o.id IS NULL` holds.
+    if !terms.is_empty() && ["RIGHT", "FULL"].iter().any(|w| find_keyword(sql, w, item.end).is_some()) {
         return None;
     }
-    let mut keys = format!("SELECT {alias}.{column} FROM {list}");
-    if !terms.is_empty() {
-        keys.push_str(" WHERE ");
-        keys.push_str(&terms.join(" AND "));
+    Some(KeptRows { list, items, terms })
+}
+
+/// Whether every quoted name in `list` is letters, digits and underscores.
+fn plain_quotes(list: &str) -> bool {
+    let bytes = list.as_bytes();
+    let mut i = 0;
+    while let Some(open) = memchr::memchr(b'"', &bytes[i..]).map(|p| i + p) {
+        let end = crate::core::sql_scan::quoted_end(bytes, open, b'"');
+        if end < open + 3 || bytes[end - 1] != b'"' || !bytes[open + 1..end - 1].iter().all(|b| is_word(*b)) {
+            return false;
+        }
+        i = end;
     }
-    Some(keys)
+    true
+}
+
+/// `term` with each quoted column that stands alone (`"id" = 7`) written
+/// bare where that names the same column: lower case, and no reserved word.
+fn unquote_lone(term: &str) -> String {
+    if !term.contains('"') {
+        return term.to_string();
+    }
+    let bytes = term.as_bytes();
+    let mut out = String::with_capacity(term.len());
+    let (mut i, mut copied) = (0, 0);
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            i = crate::core::sql_scan::quoted_end(bytes, i, b'\'').max(i + 1);
+            continue;
+        }
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let end = crate::core::sql_scan::quoted_end(bytes, i, b'"').max(i + 1);
+        let name = term.get(i + 1..end - 1).unwrap_or("");
+        let lone = i == 0 || !(bytes[i - 1] == b'.' || bytes[i - 1] == b':' || is_word(bytes[i - 1]));
+        let plain = name.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+            && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            && !crate::core::sql_scan::RESERVED_WORDS.iter().any(|w| w.eq_ignore_ascii_case(name));
+        let followed = term[end..].trim_start().starts_with(['.', '(']);
+        if lone && plain && !followed {
+            out.push_str(&term[copied..i]);
+            out.push_str(name);
+            copied = end;
+        }
+        i = end;
+    }
+    out.push_str(&term[copied..]);
+    out
 }
 
 /// The columns of the outer item `alias` (the relation `relation`) that a
@@ -3445,8 +3669,36 @@ fn bare_outer_columns(sql: &str, alias: &str, relation: &str, database: &Arc<Dat
                 i = crate::core::sql_scan::quoted_end(bytes, i, b'\'');
                 continue;
             }
-            // A quoted name may be any of this: nothing is certain.
-            b'"' => return Vec::new(),
+            // A quoted name is a word like any other when it is spelled as
+            // one; anything else may be any of this: nothing is certain.
+            b'"' => {
+                let end = crate::core::sql_scan::quoted_end(bytes, i, b'"');
+                let inner = list.get(i + 1..end.saturating_sub(1)).unwrap_or("");
+                if inner.is_empty() || !inner.bytes().all(is_word) {
+                    return Vec::new();
+                }
+                let qualifier = (i > 0 && bytes[i - 1] == b'.').then(|| {
+                    let begin = (0..i - 1).rev().take_while(|&k| is_word(bytes[k])).last().unwrap_or(i - 1);
+                    &list[begin..i - 1]
+                });
+                words.push((inner, qualifier));
+                i = end.max(i + 1);
+                continue;
+            }
+            // The body of a subquery the statement's own rewrite joined: its
+            // names are its own, and it gives no column but a value a client
+            // cannot name. Read as the list's, `z.id` in it made `WHERE id =
+            // 7` one of two tables' `id`, and the subquery ran for every row
+            // of the outer table (100,000 of them, 11 s, for one).
+            b'(' if words.last().is_some_and(|(w, q)| q.is_none() && w.eq_ignore_ascii_case("LATERAL")) => {
+                if let Some(close) = matching_paren(list, i) {
+                    let named = skip_ws(list, close + 1);
+                    if list[named..].starts_with(crate::core::rql::correlated::ALIAS_PREFIX) {
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
             b if b.is_ascii_alphabetic() || b == b'_' => {
                 let start = i;
                 while i < bytes.len() && is_word(bytes[i]) {

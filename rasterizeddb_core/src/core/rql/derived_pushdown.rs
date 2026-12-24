@@ -97,6 +97,15 @@ fn output_expression(body: &str, column: &str) -> Option<String> {
     }
     let list = crate::core::rql::cte::select_list_of(body)?;
     let list_body = list_without_distinct(list)?;
+    // `SELECT *` or `SELECT t.*`, and nothing else: the column itself, which
+    // `body_column_kind` finds in the one relation it can be of, or refuses.
+    let whole = list_body.trim();
+    if whole == "*" {
+        return Some(crate::core::rql::collation::ident(column));
+    }
+    if let Some(qualifier) = whole.strip_suffix(".*").filter(|q| is_column(q) && !q.contains('.')) {
+        return Some(format!("{qualifier}.{}", crate::core::rql::collation::ident(column)));
+    }
     let want = normal(column);
     let mut expression: Option<String> = None;
     for item in crate::core::sql_scan::split_top_level(list_body, b',') {
@@ -293,7 +302,10 @@ fn own_where(statement: &str, after: usize) -> Option<&str> {
 
 /// The statement's own top-level WHERE conjuncts `alias.column IN (literals)`
 /// and `alias.column = literal`: (column, the list's SQL).
-pub(crate) fn literal_predicates(statement: &str, after: usize, alias: &str) -> Vec<(String, String)> {
+///
+/// `alone`: `alias` is the statement's one FROM item, and a bare column is
+/// its.
+pub(crate) fn literal_predicates(statement: &str, after: usize, alias: &str, alone: bool) -> Vec<(String, String)> {
     let Some(text) = own_where(statement, after) else { return Vec::new() };
     let prefix = format!("{}.", normal(alias));
     let mut out = Vec::new();
@@ -314,10 +326,52 @@ pub(crate) fn literal_predicates(statement: &str, after: usize, alias: &str) -> 
         } else {
             continue;
         };
-        if !is_column(left) || !normal(left).starts_with(&prefix) || !literals_only(&list) {
+        let mine = normal(left).starts_with(&prefix) || (alone && !left.contains('.') && !is_value_word(left));
+        if !is_column(left) || !mine || !literals_only(&list) {
             continue;
         }
         out.push((left.rsplit('.').next().unwrap_or(left).trim().trim_matches('"').to_string(), list));
+    }
+    out
+}
+
+/// Whether `word` is a value written as a bare word, and no column.
+fn is_value_word(word: &str) -> bool {
+    crate::core::sql_scan::RESERVED_WORDS.iter().any(|w| w.eq_ignore_ascii_case(word))
+}
+
+/// Whether the FROM item at `start..end` of `statement` is the only one.
+fn stands_alone(statement: &str, start: usize, end: usize) -> bool {
+    let before = statement[..start].trim_end();
+    let rest = statement[end..].trim_start().trim_end_matches(';').trim_end();
+    before.len() >= 4
+        && before.as_bytes()[before.len() - 4..].eq_ignore_ascii_case(b"FROM")
+        && (rest.is_empty()
+            || std::iter::once(&"WHERE").chain(AFTER_WHERE).any(|w| crate::core::sql_scan::starts_with_keyword(rest, w)))
+}
+
+/// The literals the FROM item at `start..end` can only be joined on: its
+/// column equals another item's (`ON w.id = b.id`, or in the `WHERE`), whose
+/// own value the `WHERE` gives (`b.id = 7`). Both columns must compare
+/// alike. (its column, the list's SQL, the other column's kind.)
+fn literals_through_a_join(statement: &str, start: usize, end: usize, alias: &str, database: &Arc<Database>) -> Vec<(String, String, Kind)> {
+    // Its WHERE has a literal for one at all.
+    let Some(condition) = own_where(statement, end) else { return Vec::new() };
+    if !condition.contains(['=', '(']) {
+        return Vec::new();
+    }
+    let mut equalities = join_equalities(statement, start, end, alias);
+    equalities.extend(equalities_of(condition, alias));
+    let mut out = Vec::new();
+    for (label, other, own) in equalities {
+        for (column, list) in literal_predicates(statement, end, &label, false) {
+            if !column.eq_ignore_ascii_case(&other) {
+                continue;
+            }
+            if let Some(kind) = body_column_kind(statement, &format!("{label}.{other}"), database) {
+                out.push((own.clone(), list, kind));
+            }
+        }
     }
     out
 }
@@ -365,6 +419,12 @@ fn own_on(statement: &str, start: usize, end: usize) -> Option<&str> {
 /// item's label, its column, the derived table's column).
 pub(crate) fn join_equalities(statement: &str, start: usize, end: usize, alias: &str) -> Vec<(String, String, String)> {
     let Some(condition) = own_on(statement, start, end) else { return Vec::new() };
+    equalities_of(condition, alias)
+}
+
+/// The conjuncts of `condition` that say a column of `alias` equals another
+/// item's: (the other's label, its column, `alias`'s column).
+fn equalities_of(condition: &str, alias: &str) -> Vec<(String, String, String)> {
     let mine = format!("{}.", normal(alias));
     let mut out = Vec::new();
     for term in crate::core::rql::join::split_conjuncts(condition) {
@@ -548,6 +608,150 @@ pub(crate) fn first_rows_only(statement: &str, start: usize, end: usize, body: &
 /// `WITH`, the body's name in it replaced by `marker`, which nothing else
 /// in it spells. Only when that query reads it once, in its own FROM.
 pub(crate) fn first_rows_of_with(statement: &str, marker: &str, body: &str) -> Option<String> {
+    let (start, end, alias) = with_item(statement, marker)?;
+    first_rows_only(statement, start, end, body, &alias)
+}
+
+/// The body of a `WITH` item read by its key (`WITH w AS (SELECT * FROM big)
+/// SELECT … FROM w WHERE id = 7`) for the rows of that key: the item was
+/// copied whole for one of them. `statement` and `marker` as
+/// [`first_rows_of_with`] takes them; a use inside a subquery counts too,
+/// where its key is the outer row's and the outer `WHERE` gives that.
+///
+/// Not a body that may answer otherwise for fewer rows (a volatile
+/// function's calls are counted), or that locks what it reads: PostgreSQL
+/// runs those whole.
+pub(crate) fn keyed_with(statement: &str, marker: &str, body: &str, database: &Arc<Database>) -> Option<String> {
+    if !statement.contains('=') && !crate::core::sql_scan::contains_ignore_ascii_case(statement, b" in") {
+        return None;
+    }
+    // (A quoted name that is called is not told from a column's there.)
+    let quoted_call = memchr::memchr_iter(b'"', body.as_bytes()).any(|at| body[at + 1..].trim_start().starts_with('('));
+    if quoted_call || find_keyword(body, "FOR", 0).is_some() || !crate::core::rql::correlated::same_answer(body) {
+        return None;
+    }
+    let (sub, outer) = match with_item(statement, marker) {
+        Some(_) => (statement, None),
+        // `(SELECT w.v FROM w WHERE w.id = b.id)` in a query over `b`.
+        None => {
+            if statement.matches(marker).count() > 64 {
+                return None;
+            }
+            let at = statement.find(marker)?;
+            let open = opens_around(statement, at)?;
+            let close = crate::core::rql::expr::matching_paren(statement, open)?;
+            // Its every use is in there.
+            if statement[close..].contains(marker) {
+                return None;
+            }
+            (&statement[open + 1..close], Some(close))
+        }
+    };
+    let (start, end, alias) = with_item(sub, marker)?;
+    let mut wanted: Vec<(String, String, Option<Kind>)> = literal_predicates(sub, end, &alias, stands_alone(sub, start, end))
+        .into_iter()
+        .map(|(column, list)| (column, list, None))
+        .collect();
+    wanted.extend(literals_through_a_join(sub, start, end, &alias, database).into_iter().map(|(c, l, k)| (c, l, Some(k))));
+    if let Some(close) = outer {
+        wanted.extend(literals_of_the_outer_row(statement, close, sub, end, &alias, database).into_iter().map(|(c, l, k)| (c, l, Some(k))));
+    }
+    let mut out: Option<String> = None;
+    for (column, list, kind) in wanted {
+        let current = out.as_deref().unwrap_or(body);
+        if let Some(next) = with_literals(current, &column, &list, kind, database) {
+            #[cfg(test)]
+            test_hooks::record(&format!("{alias}:with"), 1);
+            out = Some(next);
+        }
+    }
+    out
+}
+
+/// The literals a subquery's FROM item `alias` can only be read by, where
+/// the subquery (`sub`, closed at `close` of `statement`) compares its column
+/// with one of the outer row, whose value the outer `WHERE` gives.
+fn literals_of_the_outer_row(
+    statement: &str,
+    close: usize,
+    sub: &str,
+    end: usize,
+    alias: &str,
+    database: &Arc<Database>,
+) -> Vec<(String, String, Kind)> {
+    // Which branch's row it would be is not told here.
+    let branches = |text: &str| ["UNION", "INTERSECT", "EXCEPT"].iter().any(|word| find_keyword(text, word, 0).is_some());
+    let mut out = Vec::new();
+    let Some(condition) = own_where(sub, end) else { return out };
+    let (Some(from), Some((own_from_end, _))) =
+        (find_keyword(statement, "FROM", 0), clause(sub, "FROM", 0, &["WHERE"]).map(|(_, at, text)| (at, text)))
+    else {
+        return out;
+    };
+    let Some(where_at) = find_keyword(statement, "WHERE", from) else { return out };
+    // One in the FROM list reads no row of it.
+    if (from < close && close < where_at) || branches(statement) || branches(sub) {
+        return out;
+    }
+    let own = crate::core::rql::lateral::items_before(sub, own_from_end);
+    for (label, other, column) in equalities_of(condition, alias) {
+        if own.iter().any(|(name, _)| normal(name) == normal(&label)) {
+            continue;
+        }
+        for (named, list) in literal_predicates(statement, from, &label, false) {
+            if named.eq_ignore_ascii_case(&other)
+                && let Some(kind) = body_column_kind(statement, &format!("{label}.{other}"), database)
+            {
+                out.push((column.clone(), list, kind));
+            }
+        }
+    }
+    out
+}
+
+/// `body` with `column IN (list)` on its output `column` in its WHERE
+/// (module docs). `wanted`: the kind the list's values compare as outside (a
+/// join's key column); `None` for the statement's own literals, which
+/// compare with the column as they did.
+fn with_literals(body: &str, column: &str, list: &str, wanted: Option<Kind>, database: &Arc<Database>) -> Option<String> {
+    let expression = pushable_expression(body, column)?;
+    let kind = body_column_kind(body, &expression, database)?;
+    if wanted.is_some_and(|w| w != kind) {
+        return None;
+    }
+    Some(with_predicate(body, &format!("{expression} IN ({list})")))
+}
+
+/// The parenthesis around `at` that is open at `text`'s own level, where no
+/// other one is open inside it.
+fn opens_around(text: &str, at: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut open: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < at {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => open.push(i),
+            b')' => {
+                open.pop();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    match open.as_slice() {
+        [only] => Some(*only),
+        _ => None,
+    }
+}
+
+/// Where `statement`, a SELECT, reads the relation `marker`, if it reads it
+/// once and in its own FROM: its place with its alias, and the name its
+/// columns are qualified by.
+fn with_item(statement: &str, marker: &str) -> Option<(usize, usize, String)> {
     if !statement.trim_start().get(..6).is_some_and(|h| h.eq_ignore_ascii_case("SELECT")) {
         return None;
     }
@@ -586,7 +790,7 @@ pub(crate) fn first_rows_of_with(statement: &str, marker: &str, body: &str) -> O
         end += tail.find(name)? + name.len();
         alias = name.trim_matches('"').to_string();
     }
-    first_rows_only(statement, start, end, body, &alias)
+    Some((start, end, alias))
 }
 
 /// The words that can follow a FROM item with no alias.
@@ -683,22 +887,18 @@ pub(crate) async fn narrowed(
     tx: TxId,
 ) -> Option<String> {
     let mut out: Option<String> = None;
-    // `wanted`: the kind the list's values compare as outside (a join's
-    // key column); `None` for the statement's own literals, which compare
-    // with the column as they did.
-    let push = |current: &str, column: &str, list: &str, wanted: Option<Kind>| -> Option<String> {
-        let expression = pushable_expression(current, column)?;
-        let kind = body_column_kind(current, &expression, database)?;
-        if wanted.is_some_and(|w| w != kind) {
-            return None;
-        }
-        Some(with_predicate(current, &format!("{expression} IN ({list})")))
-    };
-    for (column, list) in literal_predicates(statement, end, alias) {
+    let push = |current: &str, column: &str, list: &str, wanted: Option<Kind>| with_literals(current, column, list, wanted, database);
+    for (column, list) in literal_predicates(statement, end, alias, stands_alone(statement, start, end)) {
         let current = out.as_deref().unwrap_or(body).to_string();
         if let Some(next) = push(&current, &column, &list, None) {
             #[cfg(test)]
             test_hooks::record(&format!("{alias}:where"), 1);
+            out = Some(next);
+        }
+    }
+    for (column, list, kind) in literals_through_a_join(statement, start, end, alias, database) {
+        let current = out.as_deref().unwrap_or(body).to_string();
+        if let Some(next) = push(&current, &column, &list, Some(kind)) {
             out = Some(next);
         }
     }
@@ -851,9 +1051,20 @@ mod tests {
         let w = "SELECT x.a FROM (SELECT v.a, v.k FROM v) AS x WHERE x.rn <= 1 AND x.k IN (CAST('a' AS UUID), CAST('b' AS UUID)) AND x.a = 'q' AND x.k <> 'z' AND x.j IN (SELECT 1)";
         let after = w.find(" AS x").unwrap();
         assert_eq!(
-            literal_predicates(w, after, "x"),
+            literal_predicates(w, after, "x", false),
             vec![("k".to_string(), "CAST('a' AS UUID), CAST('b' AS UUID)".to_string()), ("a".to_string(), "'q'".to_string())]
         );
+        // A bare column is the item's where it is the only one.
+        let bare = "SELECT a FROM (SELECT * FROM v) x WHERE k = 7 AND a > 2";
+        let after = bare.find(" WHERE").unwrap();
+        assert!(stands_alone(bare, bare.find("(SELECT").unwrap(), after));
+        assert_eq!(literal_predicates(bare, after, "x", true), vec![("k".to_string(), "7".to_string())]);
+        assert!(literal_predicates(bare, after, "x", false).is_empty());
+        let two = "SELECT a FROM (SELECT * FROM v) x, u WHERE k = 7";
+        assert!(!stands_alone(two, two.find("(SELECT").unwrap(), two.find(", u").unwrap()));
+        assert_eq!(pushable_expression("SELECT * FROM v", "k").as_deref(), Some("k"));
+        assert_eq!(pushable_expression("SELECT v.* FROM v JOIN u ON u.id = v.id", "k").as_deref(), Some("v.k"));
+        assert_eq!(pushable_expression("SELECT * FROM v LIMIT 3", "k"), None);
     }
 
     /// The body of `sql`'s derived table as it is cut, if it is.

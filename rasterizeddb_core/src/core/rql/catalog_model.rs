@@ -2000,6 +2000,7 @@ pub(crate) async fn build_model(
                 Some(r) => std::iter::once("refresh=continuous".to_string())
                     .chain(r.every.iter().map(|e| format!("refresh_every={e}")))
                     .collect(),
+                None if view.invoker => vec!["security_invoker=true".to_string()],
                 None => Vec::new(),
             },
             owner: owner(&view.name),

@@ -61,6 +61,19 @@ Above the engine, as views are (`rql::declared_partitions`,
   made on the parent drops each partition's copy too, and a partition made
   afterwards does not get it.
 
+- A foreign key may reference a partitioned table, its own partitions'
+  included: the row is looked for in the partition its key belongs to, and
+  what is deleted or moved in one partition is asked, and acted on, in all of
+  them. As in PostgreSQL the checks and the actions of a statement on the
+  parent come after its last partition, a row that moves to another partition
+  is updated, not deleted, and an attached table is given the parent's foreign
+  keys, which its rows are checked against. `DETACH PARTITION` is refused
+  while a row references one of the partition's (`23503`), and so are
+  `DROP TABLE` (`2BP01`) and `TRUNCATE` (`0A000`) of one partition alone while
+  a foreign key names the table; `DROP TABLE partition CASCADE` drops that key.
+  A partition's foreign keys have names of their own (`e1_up_fkey`), which the
+  messages give.
+
 - Every statement on the parent takes its table lock on the parent first
   (`ACCESS SHARE` to read, `ROW EXCLUSIVE` to write or to make, attach or
   detach a partition), then lists the partitions, then locks those it uses.

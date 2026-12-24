@@ -118,8 +118,9 @@ pub fn parse(sql: &str) -> Option<Result<Truncate, String>> {
 
 /// The tables `statement` empties, by the names they are kept under: those
 /// it names (one that is no table as written), then with `CASCADE` every one
-/// whose foreign key references them, as `executor::execute_truncate` finds
-/// them.
+/// whose foreign key references them, a partition's parent too, as
+/// `executor::execute_truncate` finds them. The partitions are to be known
+/// (`declared_partitions::know_partitions`).
 pub(crate) fn emptied(database: &crate::core::database::Database, statement: &Truncate) -> Vec<String> {
     let mut tables: Vec<String> = Vec::new();
     for name in &statement.tables {
@@ -130,7 +131,7 @@ pub(crate) fn emptied(database: &crate::core::database::Database, statement: &Tr
     }
     let mut at = 0;
     while statement.cascade && at < tables.len() {
-        for (child, fk) in database.referencing_keys(&tables[at]) {
+        for (child, fk) in super::declared_partitions::referencing(database, &tables[at]) {
             let child = database.resolve_key(&child).unwrap_or(child);
             if !fk.is_deleted && !tables.contains(&child) {
                 tables.push(child);

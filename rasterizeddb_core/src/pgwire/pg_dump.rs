@@ -1345,7 +1345,7 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                 // view more than a materialized one.
                 let options = match parent {
                     Some((_, settings)) => Some(settings),
-                    None => (rel.kind == "m").then_some(&rel.options).or_else(|| dm.settling.get(&rel.oid)),
+                    None => matches!(rel.kind, "m" | "v").then_some(&rel.options).or_else(|| dm.settling.get(&rel.oid)),
                 };
                 let options = options.filter(|o| !o.is_empty()).map(|o| {
                     let quoted: Vec<String> = o.iter().map(|o| format!("\"{}\"", o.replace('\\', "\\\\").replace('"', "\\\""))).collect();

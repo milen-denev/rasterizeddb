@@ -1862,7 +1862,7 @@ async fn answer_of(sql: &str, database: &Arc<Database>, tx: TxId) -> Result<Vec<
 
 /// The relation names and aliases the outer `FROM` clause introduces, used to
 /// tell an outer column reference from an inner one inside an `EXISTS`.
-fn outer_relation_names(sql: &str) -> Vec<String> {
+pub(super) fn outer_relation_names(sql: &str) -> Vec<String> {
     // A schema-qualified relation (`public.t`, `"public"."t"`) is named by
     // its last part too, which is how its columns are qualified (`t.id`).
     let mut names = outer_relation_names_as_written(sql);
@@ -2447,7 +2447,7 @@ async fn semi_join_rows(
 /// UNION SELECT r.id FROM t r WHERE EXISTS (… WHERE u.k = r.id)` took the
 /// EXISTS for uncorrelated, ran it alone and failed with "missing
 /// FROM-clause entry for table r" (protocheck crazy).
-fn outer_relation_names_at(sql: &str, at: usize) -> Vec<String> {
+pub(super) fn outer_relation_names_at(sql: &str, at: usize) -> Vec<String> {
     outer_relation_names(set_op_branch_at(sql, at))
 }
 
@@ -2856,6 +2856,10 @@ pub(crate) fn correlated_in_as_exists(sql: &str) -> Option<String> {
         // nearest WHERE, AND, OR, NOT or open parenthesis.
         let Some(lhs_start) = left_operand_start(before_not) else { continue };
         let lhs = before_not[lhs_start..].trim();
+        // A subquery is joined first (`subquery_operands::joined_values`).
+        if crate::core::sql_scan::starts_with_keyword(lhs.trim_start_matches(['(', ' ']), "SELECT") {
+            continue;
+        }
         // Each bare column is the outer relation's, which must be the only
         // one: inside the subquery a bare name would be its own column.
         let Some(lhs) = qualify_bare_columns(lhs, || single_outer_alias(&current)) else { continue };
@@ -3006,6 +3010,9 @@ pub(crate) fn correlated_quantified(sql: &str) -> Option<String> {
             format!("{} {} ({inner})", found.operand, found.op)
         } else {
             let (item, _) = crate::core::rql::lexer_query::split_alias(items);
+            if crate::core::sql_scan::starts_with_keyword(found.operand.trim_start_matches(['(', ' ']), "SELECT") {
+                continue;
+            }
             let Some(operand) = qualify_bare_columns(&found.operand, || single_outer_alias(&current)) else { continue };
             // Inside the subquery a relation of its own of that name would be
             // meant.
@@ -3042,7 +3049,7 @@ pub(crate) fn correlated_quantified(sql: &str) -> Option<String> {
 }
 
 /// Whether `inner` reads a column of one of `outer`, anywhere in it.
-fn subquery_reads_outer(inner: &str, outer: &[String]) -> bool {
+pub(super) fn subquery_reads_outer(inner: &str, outer: &[String]) -> bool {
     use crate::core::rql::subquery;
     // With no FROM of its own every relation it names is another's.
     let without_from = crate::core::rql::join::find_keyword(inner, "FROM", 0).is_none().then(|| format!("{inner} FROM __none"));
@@ -3682,7 +3689,7 @@ fn top_level_exists(sql: &str) -> Option<crate::core::rql::subquery::ExistsClaus
 }
 
 /// Whether `pos` lies inside a parenthesised `SELECT` or `WITH` of `sql`.
-fn inside_a_subquery(sql: &str, pos: usize) -> bool {
+pub(super) fn inside_a_subquery(sql: &str, pos: usize) -> bool {
     let bytes = sql.as_bytes();
     let mut stack: Vec<bool> = Vec::new();
     let mut i = 0;
@@ -4741,8 +4748,13 @@ async fn check_foreign_keys_of(
         Some(schema) if !schema.foreign_keys.is_empty() => schema.foreign_keys.clone(),
         _ => return Ok(()),
     };
+    if crate::core::rql::declared_partitions::is_moving(database, table_name) {
+        return Ok(());
+    }
 
     for fk in foreign_keys.iter() {
+        let onto_the_parent = crate::core::rql::declared_partitions::onto_the_parent(database, table_name, fk, tx).await?;
+        let fk = onto_the_parent.as_ref().unwrap_or(fk);
         // A deferred key waits for COMMIT (`deferred_constraints`).
         if fk.deferral.deferrable() && crate::core::rql::deferred_constraints::defer(database, tx, table_name, fk) {
             continue;
@@ -4853,7 +4865,7 @@ async fn check_foreign_keys_of(
         // A table's key onto itself may be satisfied by a row this same
         // statement has yet to write: asked again at its end.
         let deferred = |raw: &str| {
-            let deferred = defer_self_reference(schema, table_name, fk, vec![(fk_column.to_string(), raw.to_string())]);
+            let deferred = defer_self_reference(database, schema, table_name, fk, vec![(fk_column.to_string(), raw.to_string())]);
             // The statement may now fail after it has written: none of its
             // writes may overwrite a row in place, which its abort could not
             // take back (an autocommit `UPDATE` reported 23503 and kept its
@@ -4965,6 +4977,7 @@ impl DeferredSelfReferences {
 /// statement scope is open. `false` when none is: the caller then reports
 /// the violation at once, as it always did.
 fn defer_self_reference(
+    database: &Database,
     schema: Option<&crate::core::row::schema::TableSchema>,
     table_name: &str,
     fk: &crate::core::rql::foreign_key::ForeignKey,
@@ -4973,11 +4986,10 @@ fn defer_self_reference(
     let Some(schema) = schema else {
         return false;
     };
-    let onto_itself = fk.parent_table.eq_ignore_ascii_case(table_name);
     DEFERRED_SELF_REFERENCES
         .try_with(|deferred| {
             let mut deferred = deferred.borrow_mut();
-            if !onto_itself && !deferred.of_any_table {
+            if !deferred.of_any_table && !crate::core::rql::declared_partitions::onto_itself(database, table_name, fk) {
                 return false;
             }
             let at = match deferred.tables.iter().position(|(name, _)| name.eq_ignore_ascii_case(table_name)) {
@@ -5309,6 +5321,28 @@ async fn referenced_values_now(
         // data calls refuse, which is the error, never an empty answer.
         table.data().map_err(|e| e.to_string())?;
     }
+    // The rows of a declared parent are its partitions': looked for in those
+    // that may hold them. (As a child it is asked for none: each of its
+    // partitions has its keys, and is asked itself.)
+    if side == KeySide::Parent && crate::core::rql::declared_partitions::may_be_a_parent(database, table_name) {
+        let tuples: Vec<Vec<String>> = literals.iter().map(|l| vec![l.clone()]).collect();
+        let columns = [column.to_string()];
+        if let Some(partitions) =
+            crate::core::rql::declared_partitions::holding(database, table_name, &columns, &tuples, tx).await?
+        {
+            let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+            let mut values = Vec::new();
+            for (partition, which) in partitions {
+                let literals: Vec<String> = which.into_iter().map(|i| literals[i].clone()).collect();
+                let found = referenced_in_partition(database, &partition, column, &literals, tx, limit).await?;
+                values.extend(found.into_iter().filter(|value| seen.insert(value.clone())));
+                if limit.is_some_and(|k| values.len() as u64 >= k) {
+                    break;
+                }
+            }
+            return Ok(values);
+        }
+    }
     let schema = &relation.schema().fields;
     let Some(field) = schema
         .iter()
@@ -5589,6 +5623,19 @@ async fn relation_rows_as_of(
     }
 }
 
+/// [`referenced_values_now`] of one partition of a declared parent, its type
+/// hidden: it is asked from inside that.
+fn referenced_in_partition<'a>(
+    database: &'a Arc<Database>,
+    partition: &'a str,
+    column: &'a str,
+    literals: &'a [String],
+    tx: TxId,
+    limit: Option<u64>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Vec<u8>>, String>> + Send + 'a>> {
+    Box::pin(referenced_values_now(database, partition, column, literals, tx, limit, KeySide::Parent))
+}
+
 /// Takes a referenced-key lock, waiting for its holder the way `FOR UPDATE`
 /// does: polled, bounded by [`LOCK_WAIT_TIMEOUT`], and ended early by the
 /// statement's own timeout or its client going away.
@@ -5694,12 +5741,45 @@ fn deadlock_check(
 /// Every foreign key in the database that points at `parent_table`, with the
 /// table declaring it: the reverse index's answer
 /// ([`Database::referencing_keys`], phase 3 P4), in child-name order. It used
-/// to walk every table's schema, on every DELETE.
+/// to walk every table's schema, on every DELETE. For a partition, those
+/// that point at its parent too (`declared_partitions::referencing`), which
+/// [`keys_pointing_at`] makes sure of.
 fn referencing_keys(
     database: &Arc<Database>,
     parent_table: &str,
 ) -> Vec<(String, crate::core::rql::foreign_key::ForeignKey)> {
-    database.referencing_keys(parent_table)
+    let mut keys = crate::core::rql::declared_partitions::referencing(database, parent_table);
+    without_truncated(&mut keys);
+    keys
+}
+
+/// [`referencing_keys`] as they are now, for whoever acts on them, with the
+/// names the locks of the keys of `parent_table`'s rows are taken under: its
+/// own and, for a partition, its parent's, which a child's check takes.
+async fn keys_pointing_at(
+    database: &Arc<Database>,
+    parent_table: &str,
+    tx: TxId,
+) -> Result<(Vec<(String, crate::core::rql::foreign_key::ForeignKey)>, Vec<String>), String> {
+    let (mut keys, parent) = crate::core::rql::declared_partitions::referencing_now(database, parent_table, tx).await?;
+    without_truncated(&mut keys);
+    Ok((keys, std::iter::once(parent_table.to_string()).chain(parent).collect()))
+}
+
+tokio::task_local! {
+    /// The tables the `TRUNCATE` running empties ([`execute_truncate`]).
+    static TRUNCATED: Arc<Vec<String>>;
+}
+
+/// Leaves out of `keys` those of a table that is being emptied by the same
+/// statement: nothing of it references anything once that is done.
+fn without_truncated(keys: &mut Vec<(String, crate::core::rql::foreign_key::ForeignKey)>) {
+    if keys.is_empty() {
+        return;
+    }
+    let _ = TRUNCATED.try_with(|tables| {
+        keys.retain(|(child, _)| !tables.iter().any(|t| t.eq_ignore_ascii_case(child)));
+    });
 }
 
 /// The literal `ON DELETE SET DEFAULT` should write into `column`.
@@ -5782,6 +5862,9 @@ fn same_columns(a: &[String], b: &[String]) -> bool {
 /// they were found and the statement refused (23503) where PostgreSQL,
 /// checking at the end of the statement, deletes them all.
 pub(crate) struct SelfReference {
+    /// The table that has the key: the one whose rows went, or another
+    /// partition of its parent.
+    child: String,
     fk: crate::core::rql::foreign_key::ForeignKey,
     column: String,
     literals: Vec<String>,
@@ -5794,7 +5877,9 @@ tokio::task_local! {
     /// `None` for a part of a statement that writes several, and the checks
     /// put off so far ([`one_of_several_writes`]). Between them the number of
     /// the client's statement ([`checks_put_off`]).
-    static ROW_BY_ROW: (Option<String>, u64, parking_lot::Mutex<Vec<KeyAction>>);
+    /// With `true` last the writes are the partitions' of one statement on
+    /// their parent, and the keys' actions wait too ([`one_write_of_partitions`]).
+    static ROW_BY_ROW: (Option<String>, u64, parking_lot::Mutex<Vec<KeyAction>>, bool);
 }
 
 /// What the foreign keys still have to be asked once every write a client's
@@ -5824,6 +5909,24 @@ pub(crate) async fn one_of_several_writes<F: std::future::Future>(
     checks: &mut ChecksLeft,
     write: F,
 ) -> F::Output {
+    putting_off(table, false, checks, write).await
+}
+
+/// Runs `writes`, the statements a client's `UPDATE` or `DELETE` of a declared
+/// parent became, one a partition. What the foreign keys ask and what they do
+/// is put in `checks`, as PostgreSQL has it wait for the statement's end: a
+/// row of one partition may go with the row of another it references, and a
+/// cascade that ran in between took rows the statement was still to count.
+pub(crate) async fn one_write_of_partitions<F: std::future::Future>(checks: &mut ChecksLeft, writes: F) -> F::Output {
+    putting_off(None, true, checks, writes).await
+}
+
+async fn putting_off<F: std::future::Future>(
+    table: Option<&str>,
+    actions_wait: bool,
+    checks: &mut ChecksLeft,
+    write: F,
+) -> F::Output {
     let mut children = std::mem::take(&mut checks.children);
     children.of_any_table = table.is_none();
     if checks.statement == 0 {
@@ -5832,10 +5935,10 @@ pub(crate) async fn one_of_several_writes<F: std::future::Future>(
     }
     let (out, put_off, children) = ROW_BY_ROW
         .scope(
-            (table.map(str::to_string), checks.statement, parking_lot::Mutex::new(Vec::new())),
+            (table.map(str::to_string), checks.statement, parking_lot::Mutex::new(Vec::new()), actions_wait),
             DEFERRED_SELF_REFERENCES.scope(std::cell::RefCell::new(children), async move {
                 let out = write.await;
-                let put_off = ROW_BY_ROW.with(|(_, _, held)| std::mem::take(&mut *held.lock()));
+                let put_off = ROW_BY_ROW.with(|(_, _, held, _)| std::mem::take(&mut *held.lock()));
                 let children = DEFERRED_SELF_REFERENCES.with(|deferred| std::mem::take(&mut *deferred.borrow_mut()));
                 (out, put_off, children)
             }),
@@ -5856,11 +5959,29 @@ impl ChecksLeft {
     fn add(&mut self, action: KeyAction) {
         let (table, check) = match action {
             KeyAction::Left { table, check } => (table, check),
+            // Each partition's moved keys are one statement's: moved one
+            // partition after another, a child that followed a key to one
+            // that moves too would follow it again.
+            KeyAction::Update { parent, child, fk, change } if !fk.on_update.blocks() => {
+                let same = self.parents.iter_mut().find_map(|a| match a {
+                    KeyAction::Update { child: c, fk: k, change: known, .. }
+                        if *c == child && k.name == fk.name && k.parent_table == fk.parent_table && known.of(&fk) =>
+                    {
+                        Some(known)
+                    }
+                    _ => None,
+                });
+                match same {
+                    Some(known) => Arc::make_mut(known).join(&change),
+                    None => self.parents.push(KeyAction::Update { parent, child, fk, change }),
+                }
+                return;
+            }
             other => return self.parents.push(other),
         };
         // One read for a key's every deleted value.
         let same = self.parents.iter_mut().find_map(|a| match a {
-            KeyAction::Left { table: of, check: c } if *of == table && c.fk.name == check.fk.name && c.column == check.column => Some(c),
+            KeyAction::Left { table: of, check: c } if *of == table && c.child == check.child && c.fk.name == check.fk.name && c.column == check.column => Some(c),
             _ => None,
         });
         match same {
@@ -5887,7 +6008,17 @@ impl ChecksLeft {
         if self.parents.is_empty() {
             return Ok(());
         }
-        let parents = std::mem::take(&mut self.parents);
+        let mut parents = std::mem::take(&mut self.parents);
+        // A part of a statement on several partitions, written a row at a
+        // time for its triggers: the statement's end is still to come.
+        let _ = ROW_BY_ROW.try_with(|(_, _, held, actions_wait)| {
+            if *actions_wait {
+                held.lock().append(&mut parents);
+            }
+        });
+        if parents.is_empty() {
+            return Ok(());
+        }
         let transactions = database.transactions.clone();
         crate::core::mvcc::owner::under(
             &transactions,
@@ -5903,7 +6034,7 @@ impl ChecksLeft {
 /// to the end of, or 0 (`triggers::marked`).
 pub(crate) fn checks_put_off() -> u64 {
     ROW_BY_ROW
-        .try_with(|(_, statement, held)| {
+        .try_with(|(_, statement, held, _)| {
             let any = !held.lock().is_empty() || deferred_mark().is_some_and(|checks| checks > 0);
             if any { *statement } else { 0 }
         })
@@ -5912,33 +6043,34 @@ pub(crate) fn checks_put_off() -> u64 {
 
 /// How many checks are put off so far on each side, for [`forget_put_off`].
 fn put_off_mark() -> (Option<usize>, Option<usize>) {
-    (ROW_BY_ROW.try_with(|(_, _, held)| held.lock().len()).ok(), deferred_mark())
+    (ROW_BY_ROW.try_with(|(_, _, held, _)| held.lock().len()).ok(), deferred_mark())
 }
 
 /// Drops the checks put off since `mark`, as `triggers::forget_held` does the
 /// actions.
 fn forget_put_off(mark: &(Option<usize>, Option<usize>)) {
     if let Some(parents) = mark.0 {
-        let _ = ROW_BY_ROW.try_with(|(_, _, held)| held.lock().truncate(parents));
+        let _ = ROW_BY_ROW.try_with(|(_, _, held, _)| held.lock().truncate(parents));
     }
     take_back_deferred(mark.1);
 }
 
 /// Whether the write running is a part of a statement that writes several
 /// tables, whose foreign keys are all asked at its end.
-fn every_check_waits() -> bool {
-    ROW_BY_ROW.try_with(|(of, _, _)| of.is_none()).unwrap_or(false)
+pub(crate) fn every_check_waits() -> bool {
+    ROW_BY_ROW.try_with(|(of, _, _, _)| of.is_none()).unwrap_or(false)
 }
 
 /// Takes from `actions`, what a write of `parent_table` left, the checks that
 /// wait for the end of the statement it is part of ([`one_of_several_writes`]).
 fn put_off_checks(parent_table: &str, actions: &mut Vec<KeyAction>) {
-    let _ = ROW_BY_ROW.try_with(|(of, _, held)| {
+    let _ = ROW_BY_ROW.try_with(|(of, _, held, actions_wait)| {
         let every = of.is_none();
         if !every && !of.as_deref().is_some_and(|of| of.eq_ignore_ascii_case(parent_table)) {
             return;
         }
         let waits = |action: &KeyAction| match action {
+            _ if *actions_wait => true,
             KeyAction::Left { .. } => true,
             KeyAction::Update { fk, .. } => fk.on_update.blocks(),
             KeyAction::Delete { fk, .. } => every && fk.on_delete.blocks(),
@@ -5949,7 +6081,7 @@ fn put_off_checks(parent_table: &str, actions: &mut Vec<KeyAction>) {
     });
 }
 
-/// A deleted key a remaining row of `table` still references is the violation
+/// A deleted key of `table` a remaining row still references is the violation
 /// PostgreSQL reports at the end of the statement. Read as of now with `tx`'s
 /// own deletes applied.
 async fn check_self_references_left(
@@ -5961,14 +6093,14 @@ async fn check_self_references_left(
     for check in deferred {
         let fk = &check.fk;
         if let Some(tuples) = &check.composite {
-            fk_composite::refuse_referenced(database, table, fk, table, fk.on_delete, tuples, tx).await?;
+            fk_composite::refuse_referenced(database, table, fk, &check.child, fk.on_delete, tuples, tx).await?;
             continue;
         }
-        let left = referenced_values_now(database, table, &check.column, &check.literals, tx, Some(1), KeySide::Child)
+        let left = referenced_values_now(database, &check.child, &check.column, &check.literals, tx, Some(1), KeySide::Child)
             .await
             .map_err(|e| format!("foreign key \"{}\" could not be checked: {}", fk.name, e))?;
         if !left.is_empty() {
-            return Err(fk_composite::refused_by(database, table, fk, table, fk.on_delete, &left[..1]));
+            return Err(fk_composite::refused_by(database, table, fk, &check.child, fk.on_delete, &left[..1]));
         }
     }
     Ok(())
@@ -6064,6 +6196,21 @@ pub(crate) async fn held_action_left(
     Ok(())
 }
 
+/// Whether `child_table`, which references the rows of `parent_table` by
+/// `fk`, is the same table to a client: that one, or another partition of the
+/// same parent (the second of `names`, [`keys_pointing_at`]).
+fn is_the_table_itself(
+    database: &Database,
+    child_table: &str,
+    parent_table: &str,
+    fk: &crate::core::rql::foreign_key::ForeignKey,
+    names: &[String],
+) -> bool {
+    child_table.eq_ignore_ascii_case(parent_table)
+        || names.get(1).is_some_and(|parent| fk.parent_table.eq_ignore_ascii_case(parent))
+            && crate::core::rql::declared_partitions::onto_itself(database, child_table, fk)
+}
+
 /// Applies each referencing table's `ON DELETE` action to the rows about to be
 /// removed from `parent_table`: returns what to do once they are
 /// ([`run_key_actions`]), nothing when the delete is itself an action, whose
@@ -6093,21 +6240,23 @@ async fn apply_on_delete(
     if keys.iter().all(|k| k.stored.is_empty()) {
         return Ok(actions);
     }
+    let (referencing, lock_names) = keys_pointing_at(database, parent_table, tx).await?;
     for referenced in keys {
         for key in &referenced.stored {
-            acquire_referenced_waiting(
-                database,
-                parent_table,
-                &referenced.column,
-                key,
-                tx,
-                crate::core::rql::row_lock::LockStrength::Update,
-            )
-            .await?;
+            for name in &lock_names {
+                acquire_referenced_waiting(
+                    database,
+                    name,
+                    &referenced.column,
+                    key,
+                    tx,
+                    crate::core::rql::row_lock::LockStrength::Update,
+                )
+                .await?;
+            }
         }
     }
 
-    let referencing = referencing_keys(database, parent_table);
     // The children this delete reaches, locked at once in name order before
     // any is read or written: a check reads its child (ACCESS SHARE), an
     // action writes it (ROW EXCLUSIVE), as PostgreSQL's referential triggers
@@ -6162,12 +6311,12 @@ async fn apply_on_delete(
         }
         // The table onto itself: its referencing rows may be deleted by
         // this same statement, so asked once it has run.
-        if fk.on_delete.blocks() && child_table.eq_ignore_ascii_case(parent_table) {
+        if fk.on_delete.blocks() && is_the_table_itself(database, &child_table, parent_table, &fk, &lock_names) {
             let (column, literals, composite) = match fk.single() {
                 Some((column, _)) => (column.to_string(), child_keys.into_iter().flatten().collect(), None),
                 None => (String::new(), Vec::new(), Some(child_keys)),
             };
-            let check = SelfReference { fk: fk.clone(), column, literals, composite };
+            let check = SelfReference { child: child_table, fk: fk.clone(), column, literals, composite };
             actions.push(KeyAction::Left { table: parent_table.to_string(), check });
             continue;
         }
@@ -6385,6 +6534,10 @@ async fn keys_about_to_be_deleted(
     let mut columns: Vec<String> = Vec::new();
     // A composite key's referenced columns, each list once, in key order.
     let mut composites: Vec<Vec<String>> = Vec::new();
+    // Rows on their way to another partition are not gone.
+    if crate::core::rql::declared_partitions::is_moving(database, table_name) {
+        return Ok(Vec::new());
+    }
     for (_, fk) in referencing_keys(database, table_name) {
         match fk.single() {
             Some((_, parent_column)) => {
@@ -6532,6 +6685,7 @@ pub(crate) struct KeyChanges {
 /// One referenced column's changes: every old value the update moves, and
 /// what it moves to (`None` for NULL). Unchanged values are left out — an
 /// `UPDATE` that rewrites a key to itself changes nothing a child can see.
+#[derive(Clone)]
 pub(crate) struct KeyChange {
     /// The referenced column; for a composite key, its columns' lock name
     /// (`fk_composite::lock_column`).
@@ -6560,6 +6714,16 @@ impl KeyChange {
             Some((_, parent_column)) => self.columns.is_empty() && self.column.eq_ignore_ascii_case(parent_column),
             None => same_columns(&self.columns, &fk.parent_columns),
         }
+    }
+
+    /// Adds `other`, the same key's in another partition.
+    fn join(&mut self, other: &KeyChange) {
+        self.old_stored.extend_from_slice(&other.old_stored);
+        self.old_literals.extend_from_slice(&other.old_literals);
+        self.new_literals.extend_from_slice(&other.new_literals);
+        self.old_tuples.extend_from_slice(&other.old_tuples);
+        self.new_tuples.extend_from_slice(&other.new_tuples);
+        self.written.extend_from_slice(&other.written);
     }
 }
 
@@ -6623,6 +6787,8 @@ async fn check_foreign_keys_for_update(
     tx: TxId,
 ) -> Result<KeysAfterWrite, String> {
     let mut after = KeysAfterWrite::default();
+    // The rows the statement changes, read when a key's old value is asked.
+    let mut matched: Option<Vec<crate::core::row::row::Row>> = None;
     // Composite keys whose columns the statement assigns: checked on the
     // rows it writes, each row's new tuple whole (an unassigned column keeps
     // its value, which only the row knows). With the constant assignments to
@@ -6647,6 +6813,45 @@ async fn check_foreign_keys_for_update(
             if visibility.is_none() {
                 return Err("an assignment to a composite foreign key's column needs a statement snapshot".to_string());
             }
+            // Which of its tuples an expression only wrote again, asked before
+            // the write: after it the old value is gone. (One that answers
+            // anew each time is not asked twice.)
+            let mut kept = std::collections::HashSet::new();
+            let rewritten: Vec<u32> = plan
+                .expressions
+                .iter()
+                .filter(|(w, e)| orders.contains(w) && !matches!(e, crate::core::rql::expr::Expr::Column(of) if of.write_order as u32 == *w))
+                .map(|(w, _)| *w)
+                .collect();
+            let volatile = assignments
+                .iter()
+                .any(|(column, text)| fk.has_column(column) && crate::core::rql::generated::is_volatile(text));
+            if !rewritten.is_empty()
+                && !volatile
+                && let Some(visibility) = visibility
+            {
+                if matched.is_none() {
+                    matched = Some(rows_to_change(target, plan, visibility, tx).await?);
+                }
+                let mut given = std::collections::HashSet::new();
+                for row in matched.iter().flatten() {
+                    let mut tuple = Vec::with_capacity(fk.columns.len());
+                    let mut same = true;
+                    for column in &fk.columns {
+                        let (was, is) = key_before_and_after(plan, schema, row, column)?;
+                        same &= was == is;
+                        tuple.push(is.unwrap_or_else(|| "NULL".to_string()));
+                    }
+                    if same {
+                        kept.insert(tuple);
+                    } else {
+                        given.insert(tuple);
+                    }
+                }
+                kept.retain(|tuple| !given.contains(tuple));
+            }
+            after.rewritten.extend(rewritten);
+            after.kept.push(kept);
             after.composite.push(fk.clone());
             // An expression's column (and its NULL companion) holds a
             // placeholder in the plan's payloads until the write computes
@@ -6684,12 +6889,50 @@ async fn check_foreign_keys_for_update(
             })
     };
 
+    let keys = &target.schema().foreign_keys;
     let constants: Vec<(String, String)> = assignments
         .iter()
-        .filter(|(column, _)| expression_of(column).is_none())
+        .filter(|(column, _)| keys.iter().any(|fk| fk.has_column(column)) && expression_of(column).is_none())
         .cloned()
         .collect();
-    check_foreign_keys(database, table_name, &constants, tx).await?;
+    let mark = deferred_mark();
+    // A key checked at COMMIT is noted only when a row's value changes.
+    let at_commit = keys.iter().any(|fk| {
+        constants.iter().any(|(column, _)| fk.has_column(column))
+            && crate::core::rql::deferred_constraints::waits(database, tx, fk)
+    });
+    let asked = if constants.is_empty() {
+        Ok(())
+    } else if at_commit {
+        Err(String::new())
+    } else {
+        check_foreign_keys(database, table_name, &constants, tx).await
+    };
+    if asked.is_err() || deferred_mark() != mark {
+        // No parent has the key. As PostgreSQL, only a row whose key changes
+        // is held to that: one that is written with the key it has, or none
+        // at all, may go on.
+        take_back_deferred(mark);
+        let Some(visibility) = visibility else {
+            return Ok(KeysAfterWrite { needs_the_rows: true, ..KeysAfterWrite::default() });
+        };
+        if matched.is_none() {
+            matched = Some(rows_to_change(target, plan, visibility, tx).await?);
+        }
+        let mut changed: Vec<(String, String)> = Vec::new();
+        for (column, value) in &constants {
+            for row in matched.iter().flatten() {
+                let (was, is) = key_before_and_after(plan, schema, row, column)?;
+                if was != is {
+                    changed.push((column.clone(), value.clone()));
+                    break;
+                }
+            }
+        }
+        if !changed.is_empty() {
+            check_foreign_keys(database, table_name, &changed, tx).await?;
+        }
+    }
 
     let mut by_expression: Vec<_> = target
         .schema()
@@ -6725,17 +6968,10 @@ async fn check_foreign_keys_for_update(
     if by_expression.is_empty() {
         return Ok(after);
     }
-    let full = crate::core::row::table::Table::<crate::core::storage_providers::backend::DbStorageProvider>::build_full_row_fetch(schema);
-    let rows = relation_rows_as_of(
-        target,
-        &plan.where_clause,
-        &schema.to_vec(),
-        plan.query_row_fetch.clone(),
-        full,
-        visibility,
-        tx,
-    )
-    .await?;
+    let rows = match matched {
+        Some(rows) => rows,
+        None => rows_to_change(target, plan, visibility, tx).await?,
+    };
     for (column, field, expr) in by_expression {
         let mut seen = std::collections::HashSet::new();
         for row in &rows {
@@ -6753,12 +6989,58 @@ async fn check_foreign_keys_for_update(
                     }
                 }
             };
+            // The key it has already: its parent may be gone.
+            if !seen.contains(&literal) && key_before_and_after(plan, schema, row, &column)?.0.as_ref() == Some(&literal) {
+                continue;
+            }
             if seen.insert(literal.clone()) {
                 check_foreign_keys(database, table_name, &[(column.clone(), literal)], tx).await?;
             }
         }
     }
     Ok(after)
+}
+
+/// The rows the `UPDATE` `plan` of `target` changes under `visibility`, as
+/// they are before it.
+async fn rows_to_change(
+    target: &crate::core::database::Relation,
+    plan: &crate::core::rql::lexer_ur::UpdateRow,
+    visibility: &crate::core::mvcc::Visibility,
+    tx: TxId,
+) -> Result<Vec<crate::core::row::row::Row>, String> {
+    let schema = &target.schema().fields;
+    let full = crate::core::row::table::Table::<crate::core::storage_providers::backend::DbStorageProvider>::build_full_row_fetch(schema);
+    relation_rows_as_of(target, &plan.where_clause, &schema.to_vec(), plan.query_row_fetch.clone(), full, visibility, tx).await
+}
+
+/// The value of `column` in `row` and the one the `UPDATE` `plan` gives it,
+/// as literals; `None` for NULL.
+fn key_before_and_after(
+    plan: &crate::core::rql::lexer_ur::UpdateRow,
+    schema: &[crate::core::row::schema::SchemaField],
+    row: &crate::core::row::row::Row,
+    column: &str,
+) -> Result<(Option<String>, Option<String>), String> {
+    let missing = || format!("column \"{column}\" is missing from a row read for its foreign key");
+    let field = schema.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)).ok_or_else(missing)?;
+    let flag = crate::core::rql::nullable::flag_field(&field.name, schema);
+    let cell = |write_order: u64| row.columns.iter().find(|c| u64::from(c.schema_id) == write_order);
+    let old = cell(field.write_order).ok_or_else(missing)?;
+    let was_null = old.column_type == crate::core::db_type::DbType::NULL
+        || flag
+            .and_then(|f| cell(f.write_order))
+            .is_some_and(|c| crate::core::rql::nullable::flag_is_set(c.data.into_slice()));
+    let was = if was_null { None } else { Some(key_literal(field, old.data.into_slice())?) };
+    let assigned = |f: &crate::core::row::schema::SchemaField| {
+        let of = f.write_order as u32;
+        plan.updates.iter().any(|u| u.write_order == of) || plan.expressions.iter().any(|(w, _)| *w == of)
+    };
+    if !assigned(field) && !flag.is_some_and(assigned) {
+        return Ok((was.clone(), was));
+    }
+    let is = updated_key_literal(plan, schema, row, field, flag, old.data.into_slice())?;
+    Ok((was, is))
 }
 
 /// What an `UPDATE`'s foreign keys check once its rows are written
@@ -6771,6 +7053,16 @@ pub(crate) struct KeysAfterWrite {
     composite: Vec<crate::core::rql::foreign_key::ForeignKey>,
     /// The constant assignments to those keys' columns and NULL companions.
     constants: Vec<crate::core::row::row::ColumnWritePayload>,
+    /// The columns of those keys that get an expression's value, but for one
+    /// that is the column itself: what they held is not in a written row.
+    rewritten: Vec<u32>,
+    /// Of each of those keys the tuples only rows that had them already are
+    /// given, where an expression computes one of its columns.
+    kept: Vec<std::collections::HashSet<Vec<String>>>,
+    /// A constant has no parent row, and there was no snapshot to ask under
+    /// whether a row's key changes to it: to be asked again with one, which
+    /// the write then uses too. Nothing else is set.
+    needs_the_rows: bool,
 }
 
 impl KeysAfterWrite {
@@ -6794,7 +7086,7 @@ async fn check_written_foreign_keys(
     tx: TxId,
 ) -> Result<(), String> {
     if !after.composite.is_empty() {
-        fk_composite::check_written_rows(database, table_name, &after.composite, &after.constants, written, tx).await?;
+        fk_composite::check_written_rows(database, table_name, after, written, tx).await?;
     }
     for field in &after.columns {
         let mut seen = std::collections::HashSet::new();
@@ -7118,20 +7410,23 @@ async fn lock_keys_before_update(
     changes: &KeyChanges,
     tx: TxId,
 ) -> Result<(), String> {
+    let (referencing, lock_names) = keys_pointing_at(database, parent_table, tx).await?;
     for change in &changes.columns {
         for key in &change.old_stored {
-            acquire_referenced_waiting(
-                database,
-                parent_table,
-                &change.column,
-                key,
-                tx,
-                crate::core::rql::row_lock::LockStrength::Update,
-            )
-            .await?;
+            for name in &lock_names {
+                acquire_referenced_waiting(
+                    database,
+                    name,
+                    &change.column,
+                    key,
+                    tx,
+                    crate::core::rql::row_lock::LockStrength::Update,
+                )
+                .await?;
+            }
         }
     }
-    for (child_table, fk) in referencing_keys(database, parent_table) {
+    for (child_table, fk) in referencing {
         if fk.on_update != crate::core::rql::foreign_key::ReferentialAction::Restrict {
             continue;
         }
@@ -7139,7 +7434,7 @@ async fn lock_keys_before_update(
         // the ones this statement repoints (`SET id = 10, p = 10` of a row
         // that is its own parent), so asked once it has written
         // (`apply_on_update`), as PostgreSQL asks at the statement's end.
-        if child_table.eq_ignore_ascii_case(parent_table) || every_check_waits() {
+        if is_the_table_itself(database, &child_table, parent_table, &fk, &lock_names) || every_check_waits() {
             continue;
         }
         let Some(change) = changes.columns.iter().find(|c| c.of(&fk)) else {
@@ -7186,7 +7481,7 @@ async fn apply_on_update(
 ) -> Result<(), String> {
     use crate::core::rql::foreign_key::ReferentialAction;
 
-    let referencing = referencing_keys(database, parent_table);
+    let (referencing, _) = keys_pointing_at(database, parent_table, tx).await?;
     // The children this update reaches, at once in name order (see
     // `apply_on_delete`): read for a check, written by an action.
     let children: Vec<(String, TableMode)> = referencing
@@ -7259,10 +7554,10 @@ async fn on_update_of_one_column(
     let unchecked =
         |e: String| format!("foreign key \"{}\" could not be checked: {}", fk.name, e);
 
-    // Old keys a parent still holds, as of now.
+    // Old keys a parent still holds, as of now: any partition of it.
     let present: std::collections::HashSet<Vec<u8>> = referenced_values_now(
         database,
-        parent_table,
+        &fk.parent_table,
         &change.column,
         &change.old_literals,
         tx,
@@ -7283,8 +7578,8 @@ async fn on_update_of_one_column(
     // `ON UPDATE RESTRICT` of a table onto itself, put off by
     // `lock_keys_before_update`: every moved key, whether or not another
     // row holds it now, as RESTRICT does not ask that.
-    let restrict_self =
-        fk.on_update == ReferentialAction::Restrict && child_table.eq_ignore_ascii_case(parent_table);
+    let restrict_self = fk.on_update == ReferentialAction::Restrict
+        && crate::core::rql::declared_partitions::onto_itself(database, &child_table, &fk);
     let vanished: Vec<usize> = (0..change.old_stored.len())
         .filter(|&i| {
             let moved = match fk.on_update {
@@ -15839,7 +16134,11 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
             partitioned.push(name);
         }
         let parent = tables[at].clone();
-        for (child, fk) in database.referencing_keys(&parent) {
+        let (keys, whole) = match crate::core::rql::declared_partitions::referencing_now(database, &parent, tx).await {
+            Ok(found) => found,
+            Err(e) => return ddl_error(&e),
+        };
+        for (child, fk) in keys {
             if fk.is_deleted {
                 continue;
             }
@@ -15848,6 +16147,11 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
                 continue;
             }
             if !statement.cascade {
+                // Another partition of the same table goes by that one's name.
+                let child = match &whole {
+                    Some(whole) if crate::core::rql::declared_partitions::onto_itself(database, &child, &fk) => whole.clone(),
+                    _ => child,
+                };
                 return ddl_error(&format!(
                     "cannot truncate a table referenced in a foreign key constraint: table \"{child}\" \
                      references \"{parent}\"; truncate table \"{child}\" at the same time, or use TRUNCATE ... CASCADE"
@@ -15894,12 +16198,15 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
     for table in &tables {
         visit(database, table, &tables, &mut order, &mut Vec::new());
     }
+    let together = Arc::new(tables.clone());
     for table in &order {
         let delete = format!("DELETE FROM {}", crate::core::rql::ctas::quote_ident(table));
         let Some(purpose) = recognize_query_purpose(&delete) else {
             return ddl_error(&format!("could not empty \"{table}\""));
         };
-        let emptied = execute_with_context_boxed(purpose, database.clone(), depth + 1, tx);
+        // Asked of no other table that is emptied: two that reference each
+        // other, partitions of one table for two, have no first.
+        let emptied = TRUNCATED.scope(together.clone(), execute_with_context_boxed(purpose, database.clone(), depth + 1, tx));
         // In a shard's Raft group a column-only table's rows are not sent
         // one by one: the statement is, noted below.
         #[cfg(feature = "sharding_raft")]
@@ -31856,8 +32163,7 @@ pub(crate) fn writes_at_most_one_row(database: &Database, sql: &str) -> bool {
         return false;
     }
     let deletes = one.set_words.is_empty();
-    database
-        .referencing_keys(&view.schema().name)
+    crate::core::rql::declared_partitions::referencing(database, &view.schema().name)
         .iter()
         .all(|(_, fk)| !deletes && !one.set_words.iter().any(|word| fk.has_parent_column(word)))
 }
@@ -33931,6 +34237,11 @@ async fn execute_with_need_inner(
                 return ddl_error(&e);
             }
 
+            if crate::core::rql::declared_partitions::partitions_are_unread(&database)
+                && let Err(e) = crate::core::rql::declared_partitions::know_partitions(&database).await
+            {
+                return ddl_error(&e);
+            }
             // One snapshot for the statement when its foreign keys need to know
             // which rows it changes: the rows judged and the rows written must
             // be the same rows. The one its reads took when it read first (a
@@ -33951,10 +34262,11 @@ async fn execute_with_need_inner(
             // The key columns whose check waits for the write: see
             // `check_foreign_keys_for_update`.
             let mut keys_after_write = KeysAfterWrite::default();
+            let mut read_for_a_constant = None;
             if let Some(assignments) =
                 crate::core::rql::lexer_ur::assignments_of_update(&query_sql(&query))
             {
-                match check_foreign_keys_for_update(
+                let mut asked = check_foreign_keys_for_update(
                     &database,
                     &target,
                     &table_name,
@@ -33963,8 +34275,25 @@ async fn execute_with_need_inner(
                     foreign_key_visibility,
                     tx,
                 )
-                .await
-                {
+                .await;
+                if matches!(&asked, Ok(keys) if keys.needs_the_rows) {
+                    let now = statement_visibility
+                        .clone()
+                        .or_else(|| statement_snapshot_for(depth, || table.statement_visibility(tx)))
+                        .unwrap_or_else(|| table.visibility_for(tx));
+                    asked = Box::pin(check_foreign_keys_for_update(
+                        &database,
+                        &target,
+                        &table_name,
+                        &update_plan,
+                        &assignments,
+                        Some(&now),
+                        tx,
+                    ))
+                    .await;
+                    read_for_a_constant = Some(now);
+                }
+                match asked {
                     Ok(columns) => keys_after_write = columns,
                     Err(e) => {
                         error!("{}", e);
@@ -34049,6 +34378,7 @@ async fn execute_with_need_inner(
             // may be logged ahead of the write's sync (`mvcc::commit_ahead`).
             let _ahead = (depth == 0
                 && !foreign_keys_read
+                && read_for_a_constant.is_none()
                 && !returning_wanted
                 && keys_after_write.is_empty()
                 && key_changes.is_none())
@@ -34063,7 +34393,7 @@ async fn execute_with_need_inner(
                     &update_plan.expressions,
                     None,
                     tx,
-                    statement_visibility,
+                    read_for_a_constant.or(statement_visibility),
                     (returning_wanted || !keys_after_write.is_empty()).then_some(&mut before),
                 ),
             )
@@ -34500,6 +34830,11 @@ async fn execute_with_need_inner(
             // Or the one its reads took, when it read first (a subquery).
             // (Never put off to the write lock for a column-only table: its
             // row groups and its row files are read one after the other.)
+            if crate::core::rql::declared_partitions::partitions_are_unread(&database)
+                && let Err(e) = crate::core::rql::declared_partitions::know_partitions(&database).await
+            {
+                return ddl_error(&e);
+            }
             let referenced = !referencing_keys(&database, &table_name).is_empty();
             let put_off = !referenced && !table.schema.special.is_column_only();
             let key_actions: Vec<KeyAction>;
@@ -35151,9 +35486,8 @@ async fn partitioned_update_foreign_keys(
 > {
     let schema = &pt.shell().schema;
     let foreign_keys_read = update_needs_statement_snapshot(database, schema, table_name, plan);
-    let statement_visibility = statement_snapshot_for(depth, || pt.statement_visibility(tx))
+    let mut statement_visibility = statement_snapshot_for(depth, || pt.statement_visibility(tx))
         .or_else(|| foreign_keys_read.then(|| pt.visibility_for(tx)));
-    let foreign_key_visibility = statement_visibility.as_ref().filter(|_| foreign_keys_read);
     let target = crate::core::database::Relation::Partitioned(pt.clone());
     let mut keys_after_write = KeysAfterWrite::default();
     if let Some(assignments) = crate::core::rql::lexer_ur::assignments_of_update(sql) {
@@ -35163,11 +35497,18 @@ async fn partitioned_update_foreign_keys(
             table_name,
             plan,
             &assignments,
-            foreign_key_visibility,
+            statement_visibility.as_ref().filter(|_| foreign_keys_read),
             tx,
         )
         .await?;
+        if keys_after_write.needs_the_rows {
+            let now = statement_visibility.take().unwrap_or_else(|| pt.visibility_for(tx));
+            let asked = check_foreign_keys_for_update(database, &target, table_name, plan, &assignments, Some(&now), tx);
+            keys_after_write = Box::pin(asked).await?;
+            statement_visibility = Some(now);
+        }
     }
+    let foreign_key_visibility = statement_visibility.as_ref().filter(|_| foreign_keys_read);
     let key_changes = match foreign_key_visibility {
         None => None,
         Some(visibility) => keys_about_to_change(database, &target, table_name, plan, visibility, tx).await?,

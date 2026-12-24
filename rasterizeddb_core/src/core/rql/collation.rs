@@ -185,6 +185,60 @@ pub fn key_bytes(value: &[u8], strength: Strength) -> Vec<u8> {
     }
 }
 
+/// `text` with each place that equals `part` under `strength` written as
+/// `part` is, from the left, none over another. A letter goes with the marks
+/// that follow it: `e` is not found in an `é` written as two characters
+/// unless accents do not count.
+pub fn spelled(text: &str, part: &str, strength: Strength) -> String {
+    if part.is_empty() || part.len() > text.len().saturating_mul(4) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    if text.is_ascii() && part.is_ascii() {
+        let (bytes, wanted) = (text.as_bytes(), part.as_bytes());
+        let (first, other) = (wanted[0].to_ascii_lowercase(), wanted[0].to_ascii_uppercase());
+        let (mut copied, mut i) = (0usize, 0usize);
+        while let Some(found) = memchr::memchr2(first, other, &bytes[i..]) {
+            let at = i + found;
+            if bytes.get(at..at + wanted.len()).is_some_and(|b| b.eq_ignore_ascii_case(wanted)) {
+                out.push_str(&text[copied..at]);
+                out.push_str(part);
+                copied = at + wanted.len();
+                i = copied;
+            } else {
+                i = at + 1;
+            }
+        }
+        out.push_str(&text[copied..]);
+        return out;
+    }
+    let letters = |of: &str| -> Vec<(usize, String)> {
+        let mut starts: Vec<usize> = Vec::new();
+        for (at, c) in of.char_indices() {
+            if starts.is_empty() || !unicode_normalization::char::is_combining_mark(c) {
+                starts.push(at);
+            }
+        }
+        let ends = starts.iter().skip(1).copied().chain(std::iter::once(of.len()));
+        starts.iter().zip(ends).map(|(start, end)| (*start, key(&of[*start..end], strength))).collect()
+    };
+    let (read, wanted) = (letters(text), letters(part));
+    let end_of = |i: usize| read.get(i).map_or(text.len(), |(at, _)| *at);
+    let (mut copied, mut i) = (0usize, 0usize);
+    while i + wanted.len() <= read.len() {
+        if read[i..i + wanted.len()].iter().zip(&wanted).all(|((_, a), (_, b))| a == b) {
+            out.push_str(&text[copied..end_of(i)]);
+            out.push_str(part);
+            i += wanted.len();
+            copied = end_of(i);
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
 /// Two stored text values in a collation's order: by their keys, then by
 /// their bytes, so values that compare equal still come in one order (as an
 /// `ORDER BY` over the column sorts them).

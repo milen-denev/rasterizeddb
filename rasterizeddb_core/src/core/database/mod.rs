@@ -8270,6 +8270,14 @@ async fn process_native_request_plain(
                 let verb = statement.tag();
                 info!("Received {} from {}", verb, principal);
 
+                // A login whose transactions are read-only: its session
+                // refuses this as it does any write.
+                if let Some(session) = session
+                    && session.starts_read_only().await
+                {
+                    return Box::pin(session.run_alone(&query)).await;
+                }
+
                 // A write as any other: a follower of a Raft group refuses it.
                 // Run here, it changed this replica's roles alone.
                 #[cfg(feature = "sharding_raft")]
@@ -8880,6 +8888,12 @@ async fn run_native_query(query: &str, database: Arc<Database>) -> Vec<u8> {
 }
 
 async fn run_native_query_body(query: &str, database: Arc<Database>) -> Vec<u8> {
+    // `"A"` is not the column `a` (`rql::exact_names`), as over pgwire.
+    if let Some(message) = crate::core::rql::exact_names::refused(&database, query, &|_| None, &|_| None) {
+        return error_response(&message);
+    }
+    let spared = crate::core::rql::exact_names::spared(&database, query, &|_| None);
+    let query = spared.as_deref().unwrap_or(query);
     let rewritten = match crate::pgwire::rewrite_statement_text(&database, query) {
         Ok(text) => text,
         Err((_, message)) => return error_response(&message),

@@ -1287,7 +1287,7 @@ impl Choice {
         let set: String = key.iter().filter(|c| c.nullable).map(|c| format!(" AND {} IS NOT NULL", c.quoted)).collect();
         let mut children = Vec::new();
         let mut itself = false;
-        for (child, fk) in database.referencing_keys(name) {
+        for (child, fk) in dp::referencing(database, name) {
             if fk.is_deleted || !database.has_table(&child) {
                 continue;
             }

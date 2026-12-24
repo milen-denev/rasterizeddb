@@ -2696,6 +2696,9 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                     {
                         return Err(refusal);
                     }
+                    if let Some(by_key) = crate::core::rql::collated::null_if(&args[0], &args[1], schema)? {
+                        return Ok(by_key);
+                    }
                     let mut it = args.into_iter();
                     Ok(Expr::NullIf(
                         Box::new(it.next().expect("checked")),
@@ -2707,6 +2710,9 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                         return Err("LEAST needs at least one argument".to_string());
                     }
                     check_branch_types("LEAST", args.iter())?;
+                    if let Some(by_key) = crate::core::rql::collated::extreme(&args, false, schema)? {
+                        return Ok(by_key);
+                    }
                     blank_pad_text_branches(args.iter_mut());
                     Ok(Expr::Least(args))
                 }
@@ -2715,6 +2721,9 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                         return Err("GREATEST needs at least one argument".to_string());
                     }
                     check_branch_types("GREATEST", args.iter())?;
+                    if let Some(by_key) = crate::core::rql::collated::extreme(&args, true, schema)? {
+                        return Ok(by_key);
+                    }
                     blank_pad_text_branches(args.iter_mut());
                     Ok(Expr::Greatest(args))
                 }
@@ -2833,6 +2842,7 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                     if args.len() != 3 {
                         return Err("replace takes three arguments".to_string());
                     }
+                    let args = crate::core::rql::collated::searched(&upper_name, args, schema)?;
                     Ok(Expr::Call(TextFunc::Replace, args))
                 }
                 // Full-text search. The configuration argument is required
@@ -3063,6 +3073,7 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                     if !(2..=3).contains(&args.len()) {
                         return Err("regexp_like takes a text, a pattern and optionally flags".to_string());
                     }
+                    let args = crate::core::rql::collated::searched(&upper_name, args, schema)?;
                     let func = match upper_name.as_str() {
                         "REGEXP_LIKE" => TextFunc::RegexpLike,
                         "__CHECK_REGEXP_LIKE" => TextFunc::CheckRegexpLike,
@@ -3132,6 +3143,7 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                 }
                 _ => {
                     if let Some(found) = crate::core::rql::pg_functions::lookup(&upper_name, args.len()) {
+                        let args = crate::core::rql::collated::searched(&upper_name, args, schema)?;
                         return Ok(Expr::Call(TextFunc::Pg(found?), args));
                     }
                     if let Some((func, _)) = crate::core::rql::aggregate::ScalarFunc::parse(name) {
@@ -3688,11 +3700,13 @@ fn quantified_condition(text: &str, schema: &[SchemaField]) -> Result<Option<Con
         // An array the row computes (`5 = ANY(tags)`): compared element by
         // element as each row is read (`PgFunc::QuantifiedCmp`). Refused as
         // "unsupported keyword 'ANY'" before.
-        let array = parse(inner, schema)?;
+        let mut array = parse(inner, schema)?;
         if static_type(&array) != DbType::ARRAY {
             return Ok(None);
         }
-        return Ok(Some(compared_with_array(parse(left, schema)?, op, array, kw == "ALL")));
+        let mut left = parse(left, schema)?;
+        crate::core::rql::collated::on_keys_of_array(&mut left, &mut array, schema)?;
+        return Ok(Some(compared_with_array(left, op, array, kw == "ALL")));
     };
     let any = kw != "ALL";
     if elements.is_empty() {
@@ -3862,7 +3876,16 @@ fn similar_condition(text: &str, schema: &[SchemaField]) -> Result<Option<Cond>,
     if let Some(escape) = escape {
         args.push(parse(escape, schema)?);
     }
-    let left = parse(left, schema)?;
+    let mut left = parse(left, schema)?;
+    if crate::core::rql::collated::strength_of(&left, schema).is_some() {
+        // A constant pattern is matched as LIKE matches one, both sides on
+        // their keys, as in a WHERE; one with an escape in it may mean
+        // another thing in lower case.
+        if !matches!(&args[0], Expr::Literal { bytes, db_type: DbType::STRING } if !bytes.contains(&b'\\')) {
+            return Err("nondeterministic collations are not supported for regular expressions".to_string());
+        }
+        crate::core::rql::collated::on_keys(&mut left, &mut args[0], schema)?;
+    }
     let call = Expr::Call(TextFunc::RegexpLike, vec![left, Expr::Call(TextFunc::SimilarToEscape, args)]);
     let cond = Cond::Cmp(Condition {
         left: Box::new(call),
@@ -3951,6 +3974,8 @@ fn like_condition(text: &str, schema: &[SchemaField]) -> Result<Option<Cond>, St
             if func == TextFunc::ILike { "~~*" } else { "~~" }
         ));
     }
+    let mut left = left;
+    crate::core::rql::collated::on_keys(&mut left, &mut pattern, schema)?;
     let call = Expr::Call(func, vec![left, pattern]);
     let cond = Cond::Cmp(Condition {
         left: Box::new(call),
@@ -4209,6 +4234,8 @@ pub fn parse_condition(text: &str, schema: &[SchemaField]) -> Result<Condition, 
             marked_instant(&mut right);
             local_timestamp_literal(&left, &mut right);
             local_timestamp_literal(&right, &mut left);
+            // Text of a case-insensitive column compares by its key.
+            crate::core::rql::collated::on_keys(&mut left, &mut right, schema)?;
             return Ok(Condition {
                 left,
                 cmp,

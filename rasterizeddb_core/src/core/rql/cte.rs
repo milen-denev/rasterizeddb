@@ -2896,6 +2896,8 @@ async fn materialize_inner(
             if !elsewhere {
                 if let Some(cut) = crate::core::rql::derived_pushdown::first_rows_of_with(&marked, MARKER, &body) {
                     body = cut;
+                } else if let Some(keyed) = crate::core::rql::derived_pushdown::keyed_with(&marked, MARKER, &body, database) {
+                    body = keyed;
                 }
             }
         }

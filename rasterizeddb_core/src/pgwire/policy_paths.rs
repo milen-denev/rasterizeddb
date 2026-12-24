@@ -16,9 +16,10 @@ pub(super) fn held_role(state: &SessionState) -> bool {
 
 /// `message` as a 0A000 when the session's role is held to the policies of a
 /// table one of `reads` names, through a view or an inlined function too.
-/// Each of `reads` is only read for its relations, never run.
+/// What a view reads is its owner's to read, whoever the session is. Each of `reads` is only read for its relations, never run.
 pub(super) async fn held_refusal(database: &Arc<Database>, state: &SessionState, reads: &[String], message: &str) -> Option<Refusal> {
-    if !held_role(state) {
+    let superuser = !held_role(state);
+    if superuser && !database.has_table(views::VIEW_TABLE) {
         return None;
     }
     let tx = state.current_tx();
@@ -29,14 +30,18 @@ pub(super) async fn held_refusal(database: &Arc<Database>, state: &SessionState,
     if !rows.iter().any(|r| r.privilege == policies::RLS) {
         return None;
     }
-    let actor = policies::Actor { role: &state.principal.name, superuser: false };
+    let actor = policies::Actor { role: &state.principal.name, superuser };
+    let marks = crate::core::rql::view_marks::Marks::new(database);
     for read in reads {
+        if superuser && !views::may_name_a_view(database, read).await && !calls_a_routine(database, read).await {
+            continue;
+        }
         let mut text = read.clone();
         // A body that cannot be put in is run instead, and held as it runs.
         if let Ok(Some(inlined)) = functions::inline_calls(database, &text, tx, None, false).await {
             text = inlined;
         }
-        match views::expand(database, &text, tx, views::ExpandOptions { writing_materialized: None }).await {
+        match views::expand(database, &text, tx, views::ExpandOptions { writing_materialized: None, marks: Some(&marks) }).await {
             Ok(None) => {}
             Ok(Some(expanded)) => {
                 text = match functions::inline_calls(database, &expanded, tx, None, false).await {

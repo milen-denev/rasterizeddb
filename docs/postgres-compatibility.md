@@ -356,7 +356,11 @@ nothing at all, and point lookups improve ~18x.
 ## Supported
 
 - **Projection** — `*`, column lists, `AS` aliases, qualified (`u.name`,
-  `"users"."name"`) and quoted names, case-insensitive resolution, arithmetic.
+  `"users"."name"`) and quoted names, arithmetic. An unquoted name is found in
+  any case. A quoted one is the column it spells: `"A"` is no column of a table
+  that has `a` (42703), in `MERGE`, `CREATE INDEX`, `ALTER TABLE`, `COPY` and
+  `GRANT` and in the keys and checks of a `CREATE TABLE` too. A `MERGE` after
+  a `WITH` and a generated column's expression still find `a`.
 - **Filtering** — `=`, `!=`, `<`, `<=`, `>`, `>=` on every scalar type,
   including lexicographic ordering of strings;
   `AND`/`OR` with parentheses; `IN`, `NOT IN`, `BETWEEN`, `NOT BETWEEN`, `LIKE`,
@@ -623,8 +627,9 @@ false and `NOT IN` true, whatever the row holds.
 `x op ANY (SELECT …)` and `x op ALL (SELECT …)` take a correlated subquery of
 one column too. A correlated subquery of `IN`, `ANY`, `ALL` or `EXISTS` may
 group, limit its rows, be a set operation or start with a `WITH` that reads
-the outer row; one that does is run for each outer row. It is refused where
-the left operand is itself an aggregate or a subquery.
+the outer row; one that does is run for each outer row. The left operand may
+be an aggregate of a query grouped by columns, or itself a subquery (not in a
+grouped query or a branch of a set operation, where it is refused).
 
 ### `LIKE` and `ILIKE`
 
@@ -1720,6 +1725,12 @@ the native protocol, and the MySQL and SQL Server front ends.
     itself. The rows it adds or changes are written a row at a time.
   - `MERGE` matches the rows the `SELECT` policies show. An `UPDATE` or a
     `DELETE` of one the role may read and not write is an error (42501).
+  - What a view reads is held to the policies of the view's owner, a
+    superuser's read of the view too; `current_user` in a policy is still the
+    reader. A view made `WITH (security_invoker = true)`, or changed with
+    `ALTER VIEW … SET (security_invoker = true)`, reads with its reader's
+    policies and privileges, through another view as well. `security_barrier`
+    and `check_option` are refused.
 - **Introspection:**
   - `pg_roles`, `pg_authid`, `pg_auth_members`, `pg_class.relacl` and
     `relrowsecurity`, `pg_policy` and `pg_default_acl`, so psql's `\du`,

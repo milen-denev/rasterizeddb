@@ -334,6 +334,30 @@ async fn a_portal_is_moved_and_fetched_from_by_its_name() {
     assert_eq!(simple(&db, &mut s, "MOVE BACKWARD 1 IN p3").await, ["55000 cursor can only scan forward"]);
 }
 
+/// A driver that knows a statement's columns binds it and asks for no
+/// description: `FETCH` gives the rows of such a portal too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_portal_that_was_never_described_is_fetched_from() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "BEGIN").await;
+    let parse = [&b"q1\0SELECT g, g * 2 AS d FROM generate_series(1, 9) AS g(g)\0"[..], &b"\0\0"[..]].concat();
+    handle_parse(&db, &mut s.state, &mut s.server, &parse).await.unwrap();
+    frames(&mut s, b"1").await;
+    for name in ["p4", "p5"] {
+        let bind = [name.as_bytes(), &b"\0q1\0\0\0\0\0\0\0"[..]].concat();
+        handle_bind(&db, &mut s.state, &mut s.server, bind).await.unwrap();
+        frames(&mut s, b"2").await;
+    }
+    assert_eq!(simple_until_ready(&db, &mut s, "FETCH 2 FROM p4").await, ["1", "2", "FETCH 2"]);
+    assert_eq!(execute(&db, &mut s, "p4", 2).await, ["3", "4"]);
+    // The `FETCH` itself is described as the portal's rows are.
+    let (_, columns) = described(&db, &mut s, "FETCH 2 FROM p5").await.unwrap();
+    assert_eq!(columns, Some(vec![("g".to_string(), 23), ("d".to_string(), 23)]));
+    assert_eq!(execute(&db, &mut s, "p5", 1).await, ["1"]);
+    assert_eq!(simple_until_ready(&db, &mut s, "FETCH ALL FROM p5").await.len(), 9);
+}
+
 /// [`simple`], and the `ReadyForQuery` after it.
 async fn simple_until_ready(db: &Arc<Database>, s: &mut Session, sql: &str) -> Vec<String> {
     Box::pin(handle_simple_query(db, &mut s.state, &mut s.server, sql)).await.unwrap();

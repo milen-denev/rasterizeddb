@@ -446,7 +446,7 @@ pub(crate) async fn actions_may_fire(database: &Arc<Database>, table: &str, even
     let mut at = 0;
     while let Some((parent, event, columns)) = seen.get(at).cloned() {
         at += 1;
-        for (child, fk) in database.referencing_keys(&parent) {
+        for (child, fk) in crate::core::rql::declared_partitions::referencing(database, &parent) {
             if fk.is_deleted {
                 continue;
             }

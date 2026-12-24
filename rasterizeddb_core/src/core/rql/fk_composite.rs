@@ -186,6 +186,24 @@ async fn tuples_now_fut(
         // data calls refuse, which is the error, never an empty answer.
         table.data().map_err(|e| e.to_string())?;
     }
+    // A declared parent's rows are its partitions' (`referenced_values_now`).
+    if side == KeySide::Parent
+        && crate::core::rql::declared_partitions::may_be_a_parent(database, table_name)
+        && let Some(partitions) =
+            crate::core::rql::declared_partitions::holding(database, table_name, columns, tuples, tx).await?
+    {
+        let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for (partition, which) in partitions {
+            let tuples: Vec<Vec<String>> = which.into_iter().map(|i| tuples[i].clone()).collect();
+            let found = tuples_now(database, &partition, columns, &tuples, tx, limit, side).await?;
+            out.extend(found.into_iter().filter(|cells| seen.insert(lock_key(cells))));
+            if limit.is_some_and(|k| out.len() as u64 >= k) {
+                break;
+            }
+        }
+        return Ok(out);
+    }
     let schema = &relation.schema().fields;
     let fields = key_fields(schema, columns, table_name)?;
     let names: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
@@ -460,6 +478,12 @@ async fn check_child_row_fut(
     values: &[String],
     tx: TxId,
 ) -> Result<(), String> {
+    use crate::core::rql::declared_partitions;
+    if declared_partitions::is_moving(database, table_name) {
+        return Ok(());
+    }
+    let onto_the_parent = declared_partitions::onto_the_parent(database, table_name, fk, tx).await?;
+    let fk = onto_the_parent.as_ref().unwrap_or(fk);
     // A deferred key waits for COMMIT, its MATCH FULL rule too
     // (`deferred_constraints`).
     if fk.deferral.deferrable() && crate::core::rql::deferred_constraints::defer(database, tx, table_name, fk) {
@@ -492,7 +516,7 @@ async fn check_child_row_fut(
     }
     let pairs = || -> Vec<(String, String)> { fk.columns.iter().cloned().zip(values.iter().cloned()).collect() };
     let deferred = || {
-        let deferred = defer_self_reference(schema, table_name, fk, pairs());
+        let deferred = defer_self_reference(database, schema, table_name, fk, pairs());
         if deferred {
             database.transactions.forbid_in_place(tx);
         }
@@ -846,11 +870,12 @@ async fn on_update_fut(
     tx: TxId,
 ) -> Result<(), String> {
     use crate::core::rql::foreign_key::ReferentialAction;
-    let restrict_self = fk.on_update == ReferentialAction::Restrict && child_table.eq_ignore_ascii_case(parent_table);
+    let restrict_self = fk.on_update == ReferentialAction::Restrict
+        && crate::core::rql::declared_partitions::onto_itself(database, child_table, fk);
     let (mut vanished, gone): (Vec<usize>, Vec<bool>) = if restrict_self {
         ((0..change.old_stored.len()).collect(), vec![true; change.old_stored.len()])
     } else {
-        vanished_tuples(database, parent_table, change, tx).await.map_err(|e| {
+        vanished_tuples(database, &fk.parent_table, change, tx).await.map_err(|e| {
             format!("foreign key \"{}\" could not be checked: {}", fk.name, e)
         })?
     };
@@ -1056,11 +1081,14 @@ fn written_literal(
 /// checked as an insert's would be. A violation fails the statement, whose
 /// abort takes the rows back (the write ran under the statement's snapshot,
 /// so none was overwritten in place).
+///
+/// A row that has the key it had is not checked, as in PostgreSQL: its parent
+/// may be gone. `written` holds a constant's column as it was, and
+/// `after.kept` says it of the computed ones.
 async fn check_written_rows_fut(
     database: &Arc<Database>,
     table_name: &str,
-    keys: &[ForeignKey],
-    constants: &[crate::core::row::row::ColumnWritePayload],
+    after: &KeysAfterWrite,
     written: &[crate::core::row::row::Row],
     tx: TxId,
 ) -> Result<(), String> {
@@ -1069,10 +1097,8 @@ async fn check_written_rows_fut(
     };
     let schema = std::sync::Arc::new(view.schema().clone());
     drop(view);
-    for fk in keys {
-        if fk.deferral.deferrable() && crate::core::rql::deferred_constraints::defer(database, tx, table_name, fk) {
-            continue;
-        }
+    let constants = &after.constants;
+    for (fk, kept) in after.composite.iter().zip(&after.kept) {
         let fields = key_fields(&schema.fields, &fk.columns, table_name)?;
         let flags: Vec<Option<crate::core::row::schema::SchemaField>> = fields
             .iter()
@@ -1081,6 +1107,7 @@ async fn check_written_rows_fut(
         let mut seen = std::collections::HashSet::new();
         for row in written {
             let mut values = Vec::with_capacity(fields.len());
+            let mut same = true;
             for (field, flag) in fields.iter().zip(&flags) {
                 let constant = |write_order: u64| constants.iter().find(|c| u64::from(c.write_order) == write_order);
                 let null_constant = flag
@@ -1114,7 +1141,29 @@ async fn check_written_rows_fut(
                         }
                     }
                 };
+                if constant(field.write_order).is_some() || null_constant.is_some() {
+                    let cell = |write_order: u64| row.columns.iter().find(|c| u64::from(c.schema_id) == write_order);
+                    let was_null = flag.as_ref().is_some_and(|f| {
+                        cell(f.write_order).is_some_and(|c| crate::core::rql::nullable::flag_is_set(c.data.into_slice()))
+                    });
+                    let was = match cell(field.write_order) {
+                        Some(c) if !was_null && c.column_type != crate::core::db_type::DbType::NULL => {
+                            Some(written_literal(field, &c.column_type, c.data.into_slice())?)
+                        }
+                        _ => None,
+                    };
+                    same &= was == value;
+                }
                 values.push(value.unwrap_or_else(|| "NULL".to_string()));
+            }
+            let rewritten = fields.iter().any(|f| after.rewritten.contains(&(f.write_order as u32)));
+            let unchanged = if rewritten { kept.contains(&values) } else { same };
+            if unchanged {
+                continue;
+            }
+            // A deferred key waits for COMMIT.
+            if fk.deferral.deferrable() && crate::core::rql::deferred_constraints::defer(database, tx, table_name, fk) {
+                break;
             }
             if seen.insert(values.clone()) {
                 check_child_row(database, Some(&schema), table_name, fk, &values, tx).await?;
@@ -1242,10 +1291,9 @@ pub(super) fn restrict_update<'a>(
 pub(super) fn check_written_rows<'a>(
     database: &'a Arc<Database>,
     table_name: &'a str,
-    keys: &'a [ForeignKey],
-    constants: &'a [crate::core::row::row::ColumnWritePayload],
+    after: &'a KeysAfterWrite,
     written: &'a [crate::core::row::row::Row],
     tx: TxId,
 ) -> Boxed<'a, Result<(), String>> {
-    Box::pin(check_written_rows_fut(database, table_name, keys, constants, written, tx))
+    Box::pin(check_written_rows_fut(database, table_name, after, written, tx))
 }

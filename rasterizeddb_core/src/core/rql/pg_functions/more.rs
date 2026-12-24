@@ -151,6 +151,10 @@ pub static MORE: &[More] = &[
         if a[0].is_null() { Ok(text_value("NULL".to_string())) } else { call(PgFunc::QuoteLiteral, a) }
     }),
     f("UNISTR", (1, 1), text_, |a| unistr(&text_of(&a[0])).map(text_value)),
+    nullable("__RDB_CI_SPELL", (3, 3), text_, spelled_as),
+    f("__RDB_CI_KEYS", (2, 2), array_, keys_of),
+    nullable("__RDB_CI_GREATEST", (2, ANY), as_first, |a| Ok(furthest(a, std::cmp::Ordering::Greater))),
+    nullable("__RDB_CI_LEAST", (2, ANY), as_first, |a| Ok(furthest(a, std::cmp::Ordering::Less))),
     f("CASEFOLD", (1, 1), text_, |a| Ok(text_value(pg_lower(&text_of(&a[0])).replace('ß', "ss").replace('ς', "σ")))),
     f("__RDB_SUBSTRING_REGEX", (2, 2), text_, |a| substring_regex(&text_of(&a[0]), &text_of(&a[1]))),
     nullable("__RDB_SUBSTRING_SIMILAR", (3, 3), text_, substring_similar),
@@ -2379,6 +2383,51 @@ fn point_of(v: &Value) -> Result<(f64, f64), String> {
         other => pg_types::parse_point(&text_of(other)).ok_or_else(|| format!("invalid input syntax for type point: \"{}\"", text_of(other)))?,
     };
     pg_types::geometry_points(&DbType::POINT, &raw).and_then(|p| p.first().copied()).ok_or("could not read the point".to_string())
+}
+
+/// `__rdb_ci_spell(text, part, accents)`: `text` with each place that is
+/// `part` under a case-insensitive collation written as `part` is, so that a
+/// search by the bytes finds it (`collated::searched`).
+fn spelled_as(a: &[Value]) -> Result<Value, String> {
+    if a[0].is_null() || a[1].is_null() {
+        return Ok(a[0].clone());
+    }
+    Ok(text_value(crate::core::rql::collation::spelled(&text_of(&a[0]), &text_of(&a[1]), strength_said(&a[2]))))
+}
+
+fn strength_said(tag: &Value) -> crate::core::rql::collation::Strength {
+    match text_of(tag).as_str() {
+        "accents" => crate::core::rql::collation::Strength::CaseAccentInsensitive,
+        _ => crate::core::rql::collation::Strength::CaseInsensitive,
+    }
+}
+
+/// The array `a[0]` with each element's text as the key it compares by under
+/// the collation `a[1]` says.
+fn keys_of(a: &[Value]) -> Result<Value, String> {
+    let (oid, dims, elements) = array_of(&a[0])?;
+    let strength = strength_said(&a[1]);
+    let keys: Vec<Option<Vec<u8>>> =
+        elements.iter().map(|e| e.map(|e| crate::core::rql::collation::key_bytes(e, strength))).collect();
+    Ok(data(
+        codec::build_array_dims(oid, if keys.is_empty() { &[] } else { &dims }, keys.iter().map(|k| k.as_deref())),
+        DbType::ARRAY,
+    ))
+}
+
+/// The value that goes furthest `towards` one end under the collation the
+/// last argument says: the first of equal ones, a NULL left out.
+fn furthest(a: &[Value], towards: std::cmp::Ordering) -> Value {
+    let Some((tag, values)) = a.split_last() else { return Value::Null };
+    let strength = strength_said(tag);
+    let mut best: Option<(Vec<u8>, &Value)> = None;
+    for value in values.iter().filter(|v| !v.is_null()) {
+        let key = crate::core::rql::collation::key_bytes(text_of(value).as_bytes(), strength);
+        if best.as_ref().is_none_or(|(held, _)| key.cmp(held) == towards) {
+            best = Some((key, value));
+        }
+    }
+    best.map_or(Value::Null, |(_, value)| value.clone())
 }
 
 pub(super) fn point_distance(a: &[Value]) -> Result<Value, String> {

@@ -888,7 +888,7 @@ fn reached(database: &Arc<Database>, table: &str) -> Vec<String> {
     let mut at = 0;
     while let Some(parent) = all.get(at).cloned() {
         at += 1;
-        for (child, fk) in database.referencing_keys(&parent) {
+        for (child, fk) in crate::core::rql::declared_partitions::referencing(database, &parent) {
             if !fk.is_deleted && !(fk.on_delete.blocks() && fk.on_update.blocks()) && !all.contains(&child) {
                 all.push(child);
             }
@@ -902,7 +902,9 @@ fn reached(database: &Arc<Database>, table: &str) -> Vec<String> {
 /// saw what the first did. (One that reads a table before another writes it
 /// saw nothing of that.)
 fn meet(database: &Arc<Database>, shapes: &[Shape]) -> bool {
-    let references = |child: &str, parent: &str| database.referencing_keys(parent).iter().any(|(c, fk)| !fk.is_deleted && c == child);
+    let references = |child: &str, parent: &str| {
+        crate::core::rql::declared_partitions::referencing(database, parent).iter().any(|(c, fk)| !fk.is_deleted && c == child)
+    };
     shapes.iter().enumerate().any(|(at, first)| {
         let Some((written, changes)) = &first.target else { return false };
         let mut reach = if *changes { reached(database, written) } else { vec![written.clone()] };

@@ -637,7 +637,14 @@ impl Ctx<'_, '_> {
                         let inner_at = end - inner.len();
                         let mut nested: Vec<&Scope> = outers.to_vec();
                         nested.push(scope);
+                        let edited = self.edits.len();
                         self.query(inner_at, close, &nested, false);
+                        if scope.relations.len() > 1 && scope.complete {
+                            let reads = self.edits.len() > edited || names_one_of(&sql[inner_at..close], &scope.relations);
+                            if reads {
+                                self.operand(start, i, scope);
+                            }
+                        }
                     }
                     i = close + 1;
                     continue;
@@ -663,6 +670,73 @@ impl Ctx<'_, '_> {
             }
             i = j;
         }
+    }
+
+    /// The bare columns a correlated `IN`, `ANY` or `ALL` subquery opened at
+    /// `open` is compared with, qualified: the test moves into the subquery
+    /// (`executor::correlated_in_as_exists`), where the one relation of
+    /// several that has the column is not told any more. All of them for
+    /// certain, or none.
+    fn operand(&mut self, level: usize, open: usize, scope: &Scope) {
+        let sql = self.sql;
+        let bytes = sql.as_bytes();
+        let without = |text_end: usize, word: &str| -> Option<usize> {
+            let text = sql[level..text_end].trim_end();
+            let cut = text.len().checked_sub(word.len())?;
+            let whole = text.get(cut..)?.eq_ignore_ascii_case(word) && (cut == 0 || !is_identifier_byte(text.as_bytes()[cut - 1]));
+            whole.then(|| level + text[..cut].trim_end().len())
+        };
+        let end = match without(open, "IN") {
+            Some(at) => without(at, "NOT").unwrap_or(at),
+            None => {
+                let Some(at) = ["ANY", "SOME", "ALL"].iter().find_map(|w| without(open, w)) else { return };
+                let operand = sql[level..at].trim_end_matches(['=', '<', '>', '!']);
+                if level + operand.len() == at {
+                    return;
+                }
+                level + operand.trim_end().len()
+            }
+        };
+        let Some(start) = crate::core::sql_scan::operand_start(sql, end).filter(|at| *at >= level) else { return };
+        let mut found: Vec<(usize, usize, String)> = Vec::new();
+        let mut i = start;
+        while i < end {
+            if bytes[i] != b'"' && let Some(next) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+                i = next.max(i + 1);
+                continue;
+            }
+            // A subquery's names are its own.
+            if bytes[i] == b'(' && ["SELECT", "WITH", "VALUES"].iter().any(|w| starts_word(&sql[i + 1..end], w)) {
+                return;
+            }
+            if !(bytes[i] == b'"' || is_identifier_byte(bytes[i])) {
+                i += 1;
+                continue;
+            }
+            let at = i;
+            if bytes[i] == b'"' {
+                i = crate::core::sql_scan::quoted_end(bytes, i, b'"').max(i + 1);
+            } else {
+                i += bytes[i..end].iter().take_while(|b| is_identifier_byte(**b)).count();
+            }
+            let word = &sql[at..i.min(end)];
+            let before = sql[level..at].trim_end();
+            let after = sql[i.min(end)..end].trim_start();
+            if bytes[at].is_ascii_digit()
+                || before.ends_with('.')
+                || before.ends_with("::")
+                || before.ends_with('$')
+                || after.starts_with(['.', '(', '\''])
+                || KEYWORDS.iter().any(|k| word.eq_ignore_ascii_case(k))
+            {
+                continue;
+            }
+            let name = folded(word);
+            let holding: Vec<&Relation> = scope.relations.iter().filter(|r| r.columns.iter().any(|c| *c == name)).collect();
+            let [only] = holding.as_slice() else { return };
+            found.push((at, i, format!("{}.{word}", only.qualifier)));
+        }
+        self.edits.extend(found);
     }
 
     /// `sql[start..end]`, a quoted name, qualified when it is an outer
@@ -738,6 +812,11 @@ impl Ctx<'_, '_> {
         }
         None
     }
+}
+
+/// Whether `text` qualifies a name by one of `relations`.
+fn names_one_of(text: &str, relations: &[Relation]) -> bool {
+    relations.iter().any(|r| crate::core::sql_scan::contains_ignore_ascii_case(text, format!("{}.", r.qualifier).as_bytes()))
 }
 
 /// The alias a relation's text starts with: a bare word or a quoted name.

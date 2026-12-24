@@ -3615,28 +3615,37 @@ async fn policy_is_first(
         }
         _ => false,
     };
-    // The transaction ended at the error, and its locks with it. Under a
-    // savepoint it has not, and a query beside it could wait for it.
-    if !of_the_table || !state.transaction.as_ref().is_some_and(|t| t.aborted) {
-        return Ok(false);
-    }
-    // Asked beside the ended transaction, which is put back whatever ends
-    // this. The failure too: it is not that of the statements run here, which
-    // were each taken for a failed one.
+    let Some(transaction) = state.transaction.as_mut().filter(|_| of_the_table) else { return Ok(false) };
+    // Asked beside the transaction that ended at the error, its locks with
+    // it. Under a savepoint it goes on, and is asked in it: a query beside it
+    // could wait for it. Either is put back whatever ends this. The failure
+    // too: it is not that of the statements run here, which were each taken
+    // for a failed one.
     struct Beside<'a> {
         state: &'a mut SessionState,
         ended: Option<super::SessionTransaction>,
-        failed: (bool, Option<String>, Option<String>),
+        failed: bool,
+        statement: (bool, Option<String>, Option<String>),
     }
     impl Drop for Beside<'_> {
         fn drop(&mut self) {
-            self.state.transaction = self.ended.take();
-            (self.state.statement_failed, self.state.statement_error, self.state.statement_sqlstate) = std::mem::take(&mut self.failed);
+            if let Some(ended) = self.ended.take() {
+                self.state.transaction = Some(ended);
+            } else if let Some(transaction) = self.state.transaction.as_mut() {
+                transaction.failed = self.failed;
+            }
+            (self.state.statement_failed, self.state.statement_error, self.state.statement_sqlstate) = std::mem::take(&mut self.statement);
         }
     }
-    let ended = state.transaction.take();
-    let failed = (std::mem::take(&mut state.statement_failed), state.statement_error.take(), state.statement_sqlstate.take());
-    let beside = Beside { state, ended, failed };
+    let failed = std::mem::replace(&mut transaction.failed, false);
+    let ended = if transaction.aborted {
+        transaction.failed = failed;
+        state.transaction.take()
+    } else {
+        None
+    };
+    let statement = (std::mem::take(&mut state.statement_failed), state.statement_error.take(), state.statement_sqlstate.take());
+    let beside = Beside { state, ended, failed, statement };
     let mut row = new.clone();
     if event == Event::Insert {
         let (mut given, mut constants) = (assigned.to_vec(), std::collections::HashMap::new());

@@ -104,6 +104,13 @@ fn is_deferred(block: &Block, fk: &ForeignKey) -> bool {
     block.all.unwrap_or(fk.deferral.initially_deferred())
 }
 
+/// Whether a check of `fk` made now in `tx` would wait for COMMIT.
+pub fn waits(database: &Database, tx: TxId, fk: &ForeignKey) -> bool {
+    enabled()
+        && fk.deferral.deferrable()
+        && BLOCKS.lock().get(&key(database, tx)).is_some_and(|block| is_deferred(block, fk))
+}
+
 /// A check of `fk` (declared on `table`, the child) would refuse a write of
 /// `tx`. `true` when the key is deferred in an open block: the check is
 /// skipped, and the key is validated at COMMIT. `false` otherwise: the caller
@@ -204,6 +211,12 @@ pub async fn validate(database: &Arc<Database>, tx: TxId, table: &str, name: &st
         return Ok(());
     };
     drop(view);
+    let fk = crate::core::rql::declared_partitions::onto_the_parent(database, table, &fk, tx).await?.unwrap_or(fk);
+    // The tables that hold the parent's rows: a declared parent's partitions.
+    let holders: Vec<String> = match crate::core::rql::declared_partitions::partitions_now(database, &fk.parent_table, tx).await? {
+        Some(partitions) => partitions,
+        None => vec![fk.parent_table.clone()],
+    };
     // Worded as PostgreSQL words the check that fails at COMMIT, the key's
     // values (`shown`, text) in the detail part pgwire sends as DETAIL.
     let violation = |shown: Option<String>| {
@@ -238,17 +251,30 @@ pub async fn validate(database: &Arc<Database>, tx: TxId, table: &str, name: &st
         crate::core::rql::executor::run_statement_affected(&sql, database, tx).await
     };
     let child = ident(table);
-    let parent = ident(&fk.parent_table);
+    let parent = match holders.as_slice() {
+        [one] => ident(one),
+        [] => ident(&fk.parent_table),
+        several => {
+            let columns = fk.parent_columns.iter().map(|c| ident(c)).collect::<Vec<_>>().join(", ");
+            let each: Vec<String> = several.iter().map(|h| format!("SELECT {columns} FROM {}", ident(h))).collect();
+            format!("({})", each.join(" UNION ALL "))
+        }
+    };
     let all_set = fk.columns.iter().map(|c| format!("c.{} IS NOT NULL", ident(c))).collect::<Vec<_>>().join(" AND ");
 
     if let Some((column, parent_column)) = fk.single() {
         // The parents found, key-share locked to COMMIT as an immediate check
         // locks them, against the distinct keys the children hold.
         let (c, p) = (ident(column), ident(parent_column));
-        let locked = count(format!(
-            "SELECT {p} FROM {parent} WHERE {p} IN (SELECT {c} FROM {child} WHERE {c} IS NOT NULL) FOR KEY SHARE"
-        ))
-        .await;
+        let mut locked = Ok(0);
+        for holder in &holders {
+            let held = ident(holder);
+            let found = count(format!(
+                "SELECT {p} FROM {held} WHERE {p} IN (SELECT {c} FROM {child} WHERE {c} IS NOT NULL) FOR KEY SHARE"
+            ))
+            .await;
+            locked = locked.and_then(|before| found.map(|found| before + found));
+        }
         let wanted = count(format!("SELECT DISTINCT {c} FROM {child} WHERE {c} IS NOT NULL")).await;
         match (locked, wanted) {
             (Ok(locked), Ok(wanted)) if locked >= wanted => return Ok(()),
@@ -303,6 +329,42 @@ pub async fn validate(database: &Arc<Database>, tx: TxId, table: &str, name: &st
         }
     }
     Ok(())
+}
+
+/// `names`, and what the partitions of a partitioned table call its keys of
+/// those names: each partition's is a key of its own here.
+pub async fn with_partitions(database: &Arc<Database>, names: &[String]) -> Result<Vec<String>, String> {
+    use crate::core::rql::declared_partitions as dp;
+    let mut out = names.to_vec();
+    if !database.has_table(dp::PART_TABLE) {
+        return Ok(out);
+    }
+    dp::know_partitions(database).await?;
+    let mut keys: Vec<(String, ForeignKey)> = Vec::new();
+    database.each_schema(|table, schema| {
+        keys.extend(schema.foreign_keys.iter().filter(|f| !f.is_deleted && f.deferral.deferrable()).map(|f| (table.to_string(), f.clone())));
+    });
+    // Those of the names, whose tables' partitions are looked for; a
+    // partition may have partitions.
+    let named = |f: &ForeignKey| names.iter().any(|n| n.eq_ignore_ascii_case(&f.name));
+    let mut found: Vec<usize> = (0..keys.len()).filter(|i| named(&keys[*i].1)).collect();
+    let mut at = 0;
+    while at < found.len() {
+        let (parent, key) = &keys[found[at]];
+        at += 1;
+        if !database.declared_partitions.contains(parent) {
+            continue;
+        }
+        for (i, (table, fk)) in keys.iter().enumerate() {
+            let same = dp::same_columns(fk, key)
+                && (fk.parent_table.eq_ignore_ascii_case(&key.parent_table) || fk.parent_table.eq_ignore_ascii_case(table));
+            if same && !found.contains(&i) && dp::noted_parent(database, table).is_some_and(|of| of.eq_ignore_ascii_case(parent)) {
+                out.push(fk.name.clone());
+                found.push(i);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The names a `SET CONSTRAINTS name, …` lists, checked as PostgreSQL checks

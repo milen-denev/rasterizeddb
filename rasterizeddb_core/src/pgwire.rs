@@ -47,6 +47,7 @@ mod routine_statements;
 mod trigger_exec;
 mod merge_exec;
 mod view_locks;
+mod byte_collations;
 pub(crate) mod declared_partition_statements;
 mod partition_aggregates;
 #[cfg(feature = "logical_replication")]
@@ -228,6 +229,8 @@ mod wire_type_tests;
 mod expression_shape_tests;
 #[cfg(test)]
 mod statement_forms_tests;
+#[cfg(test)]
+mod right_answers_tests;
 mod fixed_rows;
 mod native_session;
 #[cfg(test)]
@@ -5917,7 +5920,9 @@ where
         }
     }
     // A `FETCH` is described as its cursor's query was, its fellows by nothing.
-    if let Some(fields) = cursors::portal_fetched(state, &sql) {
+    if let Some(portal) = cursors::portal_fetched(state, &sql)
+        && let Some(fields) = cursors::portal_columns(database, state, &portal).await?
+    {
         return send_row_description(stream, &fields, &result_formats).await;
     }
     match cursors::describe(state, &sql, &result_formats) {
@@ -6401,8 +6406,10 @@ async fn held_to_policies(
 ) -> io::Result<Result<crate::core::rql::policies::Applied, (String, String)>> {
     use crate::core::rql::policies;
     let role = state.principal.name.clone();
-    let actor = policies::Actor { role: &role, superuser: false };
-    let context = match policies::context(database, stmt, &actor, state.current_tx()).await {
+    // A superuser's statement comes here for the views it reads, which their
+    // owners' policies hold.
+    let actor = policies::Actor { role: &role, superuser: !policy_paths::held_role(state) };
+    let context = match policies::marked_context(database, stmt, &actor, state.current_tx()).await {
         Ok(Some(mut context)) => {
             context.locks_read = state.locks_read;
             context
@@ -8029,6 +8036,7 @@ async fn describe_query_text(
     // anyway.
     #[cfg(feature = "search")]
     let flat = crate::core::search::sql::rewrite_query(database, &flat).unwrap_or(flat);
+    let flat = byte_collations::written_out(database, &flat).unwrap_or(flat);
     let mut catalog = crate::core::sql_scan::catalog_syntax(&flat).into_owned();
     if let std::borrow::Cow::Owned(text) = crate::core::sql_scan::plain_branch_parentheses(&catalog) {
         catalog = text;
@@ -13130,6 +13138,11 @@ pub(crate) fn rewrite_statement_text<'a>(
         let candidates = crate::core::rql::vector_sql::with_candidates(database, &stmt);
         take(&mut stmt, candidates);
     }
+    // `a = 'q' COLLATE "C"` over a case-insensitive column
+    // (`byte_collations`), before the pass below drops the collation.
+    if let Some(text) = byte_collations::written_out(database, &stmt) {
+        stmt = Cow::Owned(text);
+    }
     // `pg_catalog.` qualifiers, `OPERATOR(pg_catalog.~)`, a byte-order
     // `COLLATE` and the visibility tests, as `psql` and drivers write them
     // (`sql_scan::catalog_syntax`).
@@ -13528,8 +13541,8 @@ where
     // delete below commits by itself, and the DROP that then waited for a
     // reader's block had already taken the partitions out of the catalogue,
     // so that reader's next statement read a table with none (0 rows).
-    if let crate::core::rql::views::TableDdl::Drop { names, .. } = &ddl
-        && let Err((code, message)) = declared_partition_statements::lock_dropped(database, state, names).await
+    if let crate::core::rql::views::TableDdl::Drop { names, cascade, .. } = &ddl
+        && let Err((code, message)) = Box::pin(declared_partition_statements::lock_dropped(database, state, names, *cascade)).await?
     {
         fail_statement(state, stream, &code, &message).await?;
         return Ok(true);
@@ -14134,6 +14147,19 @@ where
         crate::core::rql::prepared::note_rewritten();
     }
     let stmt = with_oids.as_deref().unwrap_or(stmt);
+    // `"A"` is not the column `a` (`rql::exact_names`).
+    let (misspelled, spared) = {
+        let temporary = |name: &str| match resolved {
+            true => None,
+            false => state.temp_tables.iter().find(|t| t.name == name).map(|t| t.real.clone()),
+        };
+        let refused = crate::core::rql::exact_names::refused(database, stmt, &temporary, &|_| None);
+        (refused, crate::core::rql::exact_names::spared(database, stmt, &temporary))
+    };
+    if let Some(message) = misspelled {
+        return fail_statement(state, stream, "42703", &message).await;
+    }
+    let stmt = spared.as_deref().unwrap_or(stmt);
     // The text-only rewrites, shared with the native protocol
     // (`rewrite_statement_text`).
     let search_width = show_parameter(state, "hnsw.ef_search")
@@ -14699,9 +14725,13 @@ where
     }
     let expanded_views;
     let mut stores_read = false;
+    // Good until this statement ends: a part of it may run as a statement of
+    // its own.
+    let view_marks = crate::core::rql::view_marks::Marks::new(database);
     let stmt = if database.has_table(crate::core::rql::views::VIEW_TABLE) {
         let options = crate::core::rql::views::ExpandOptions {
             writing_materialized: state.refreshing_materialized.as_deref(),
+            marks: Some(&view_marks),
         };
         // A rollup's store is read only through its view: named in what a
         // function's body put in, it is refused before the views are.
@@ -14881,7 +14911,7 @@ where
     let mut rls_checks: Vec<crate::core::rql::policies::RowChecks> = Vec::new();
     let mut policy_names = std::collections::HashSet::new();
     let mut policy_reads = std::collections::HashSet::new();
-    let stmt = if role_scoped {
+    let stmt = if role_scoped || crate::core::rql::view_marks::may_be_in(stmt) {
         // A write still naming a partitioned parent reaches no partition: it
         // is held as it stands, and changes no row.
         let of_no_partition = database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
@@ -20108,6 +20138,16 @@ where
         let Some(tx) = in_block else {
             send_command_complete(stream, "SET CONSTRAINTS").await?;
             return Ok(true);
+        };
+        let names = match names {
+            Some(names) => match crate::core::rql::deferred_constraints::with_partitions(database, &names).await {
+                Ok(names) => Some(names),
+                Err(e) => {
+                    fail_statement(state, stream, sqlstate_for(&e), &e).await?;
+                    return Ok(true);
+                }
+            },
+            None => None,
         };
         let now = crate::core::rql::deferred_constraints::set_constraints(database, tx, names.as_deref(), deferred)
             .unwrap_or_default();
