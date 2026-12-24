@@ -8253,6 +8253,14 @@ async fn process_native_request_plain(
                 let verb = statement.tag();
                 info!("Received {} from {}", verb, principal);
 
+                // A login whose transactions are read-only: its session
+                // refuses this as it does any write.
+                if let Some(session) = session
+                    && session.starts_read_only().await
+                {
+                    return Box::pin(session.run_alone(&query)).await;
+                }
+
                 // A write as any other: a follower of a Raft group refuses it.
                 // Run here, it changed this replica's roles alone.
                 #[cfg(feature = "sharding_raft")]

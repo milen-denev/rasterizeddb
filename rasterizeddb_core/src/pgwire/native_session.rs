@@ -1856,6 +1856,12 @@ impl NativeSession {
         })
     }
 
+    /// Whether the role's or the database's settings make this connection's
+    /// transactions read-only.
+    pub(crate) async fn starts_read_only(&self) -> bool {
+        self.role_settings().await.5.read_only == Some(true)
+    }
+
     /// Has `pg_terminate_backend` end this session. Called once, by the
     /// connection's first request, which runs in its `SESSION_CANCEL`.
     fn watch_for_the_end(&self) {
