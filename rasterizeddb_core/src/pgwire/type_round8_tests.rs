@@ -48,3 +48,39 @@ async fn a_char_keeps_its_blanks_through_a_query() {
     ])
     .await;
 }
+
+const CAST_ARRAYS: &[&str] = &[
+    "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')",
+    "CREATE TABLE an (id int PRIMARY KEY, k bigint, t text, m mood, e text){u}",
+    "INSERT INTO an VALUES (1, 1, '1', 'sad', 'sad'), (2, 4, '4', 'ok', 'ok'), (3, 9, 'x--y', 'happy', 'happy')",
+];
+
+/// The cast of ANY's array is made whatever the array holds: other arrays, a
+/// value with two hyphens in it, one value alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn any_of_a_cast_array_compares_each_value() {
+    answers(CAST_ARRAYS, &[
+        ("SELECT id FROM an WHERE id = ANY (ARRAY[ARRAY[1,2],ARRAY[3,4]]::int[]) ORDER BY id", "1 / 2 / 3"),
+        ("SELECT id FROM an WHERE t = ANY (ARRAY[ARRAY[1,2],ARRAY[3,4]]::text[]) ORDER BY id", "1 / 2"),
+        ("SELECT id FROM an WHERE id = ANY (ARRAY[[1,2],[7,8]]::int[]) ORDER BY id", "1 / 2"),
+        ("SELECT id FROM an WHERE id = ANY (ARRAY[ARRAY['1','2'],ARRAY['7','8']]::int[]) ORDER BY id", "1 / 2"),
+        ("SELECT id FROM an WHERE k = ANY (ARRAY[ARRAY[id,2],ARRAY[3,4]]::bigint[]) ORDER BY id", "1 / 2"),
+        ("SELECT id FROM an WHERE t = ANY (ARRAY['x--y','z']::text[]) ORDER BY id", "3"),
+        ("SELECT id FROM an WHERE t = ANY (ARRAY['x--y',id::text]::varchar[]) ORDER BY id", "1 / 3"),
+        ("SELECT id FROM an WHERE t <> ALL (ARRAY['x--y',id::text]::varchar[]) ORDER BY id", "2"),
+        ("SELECT id FROM an WHERE t = ANY (ARRAY[1, id]::text[]) ORDER BY id", "1"),
+        ("SELECT id FROM an WHERE 'nosuch' = ANY (ARRAY[e::text]::mood[])", "!22P02 invalid input value for enum mood: \"nosuch\""),
+        ("SELECT id FROM an WHERE 'sad' = ANY (ARRAY[e::text]::mood[])", "1"),
+        ("SELECT id FROM an WHERE m = ANY (ARRAY[e]::mood[]) ORDER BY id", "1 / 2 / 3"),
+        ("SELECT id FROM an WHERE m = ANY (ARRAY[ARRAY['sad'],ARRAY['ok']]::mood[]) ORDER BY id", "1 / 2"),
+        ("SELECT 'nosuch' = ANY (ARRAY[e::text]::mood[]) FROM an", "!22P02 invalid input value for enum mood: \"nosuch\""),
+        ("SELECT 3 = ANY (ARRAY[ARRAY[1,2],ARRAY[3,4]]::int[]), 5 = ANY (ARRAY[ARRAY[1,2],ARRAY[3,4]]::int[])", "t|f"),
+        ("SELECT ARRAY[ARRAY['1','2'],ARRAY['3','4']]::int[], ARRAY['a--b']::varchar[]", "{{1,2},{3,4}}|{a--b}"),
+        ("SELECT id FROM an WHERE id = ANY (ARRAY[ARRAY[1,2],ARRAY['x','4']]::int[])", "!22P02 invalid input syntax for type integer: \"x\""),
+        ("SELECT id FROM an WHERE id = ANY (ARRAY['--'::text]::int[])", "!22P02 invalid input syntax for type integer: \"--\""),
+        ("SELECT id FROM an WHERE id = ANY (ARRAY[id]::int[]) ORDER BY id", "1 / 2 / 3"),
+        ("SELECT a.id FROM an a JOIN an b ON a.id = ANY (ARRAY[b.id]::int[]) ORDER BY a.id", "1 / 2 / 3"),
+        ("SELECT a.id, b.id FROM an a JOIN an b ON a.id = ANY (ARRAY[b.k]::int[]) ORDER BY a.id", "1|1"),
+    ])
+    .await;
+}

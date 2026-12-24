@@ -1971,6 +1971,69 @@ fn constant_over_elements(sql: &str, at: usize, all: bool, after: usize, quoted:
     Some((start, close + 1, format!("({text})")))
 }
 
+/// `text` with a space for each comment.
+fn uncommented(text: &str) -> Cow<'_, str> {
+    if !text.contains("--") && !text.contains("/*") {
+        return Cow::Borrowed(text);
+    }
+    let bytes = text.as_bytes();
+    let (mut out, mut copied, mut i) = (String::with_capacity(text.len()), 0, 0);
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+        } else if let Some(end) = skip_comment(bytes, i) {
+            out.push_str(&text[copied..i]);
+            out.push(' ');
+            i = end.max(i + 1).min(bytes.len());
+            copied = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&text[copied.min(text.len())..]);
+    Cow::Owned(out)
+}
+
+/// The list of `ARRAY[…]` or, within one, of `[…]`.
+fn array_list(element: &str) -> Option<&str> {
+    let element = element.trim();
+    let rest = match starts_with_keyword(element, "ARRAY") {
+        true => element[5..].trim_start(),
+        false => element,
+    };
+    (rest.starts_with('[') && matching_close(rest, 0) == Some(rest.len() - 1)).then(|| &rest[1..rest.len() - 1])
+}
+
+fn holds_arrays(list: &str) -> bool {
+    split_top_level(list, b',').iter().any(|e| e.starts_with('[') || starts_with_keyword(e, "ARRAY"))
+}
+
+/// The values of an array of arrays, `list` being what its brackets hold:
+/// `ANY` and `ALL` compare with each, whatever the dimensions. `None` for an
+/// array of values, and for arrays of different lengths, which are none.
+fn nested_elements(list: &str) -> Option<Vec<&str>> {
+    let mut level = split_top_level(list, b',');
+    if !level.iter().any(|e| array_list(e).is_some()) {
+        return None;
+    }
+    // (PostgreSQL has six dimensions at most.)
+    for _ in 0..6 {
+        let inner: Vec<&str> = level.iter().map_while(|e| array_list(e)).collect();
+        if inner.is_empty() {
+            return Some(level);
+        }
+        if inner.len() != level.len() {
+            return None;
+        }
+        let split: Vec<Vec<&str>> = inner.iter().map(|list| split_top_level(list, b',')).collect();
+        if split.iter().any(|s| s.len() != split[0].len()) || inner.iter().any(|list| list.trim().is_empty()) {
+            return None;
+        }
+        level = split.into_iter().flatten().collect();
+    }
+    None
+}
+
 /// The argument of a quantifier, `value` cast to `ty[]`, where the comparison
 /// would not read its elements as the cast does; `None` where the cast may go.
 /// `value` is a string literal or an `ARRAY[…]`. The cast of an `ARRAY[…]` is
@@ -1994,12 +2057,16 @@ fn quantified_with_cast(value: &str, ty: &str, untyped: bool) -> Option<String> 
     if value.starts_with('\'') {
         return (untyped && !text_type(name)).then(|| format!("CAST({value} AS {ty}[])"));
     }
-    let list = value.get(value.find('[')? + 1..value.len() - 1)?;
-    let elements = split_top_level(list, b',');
-    let nested = |e: &str| e.starts_with('[') || starts_with_keyword(e, "ARRAY");
-    if list.trim().is_empty() || list.contains("--") || elements.iter().any(|e| nested(e.trim())) {
+    let plain = uncommented(value);
+    let list = plain.get(plain.find('[')? + 1..plain.len() - 1)?;
+    if list.trim().is_empty() {
         return None;
     }
+    let elements = match nested_elements(list) {
+        Some(all) => all,
+        None if holds_arrays(list) => return None,
+        None => split_top_level(list, b','),
+    };
     // Whether the comparison may read `e` otherwise than as a `ty`.
     let needs = |e: &str| -> bool {
         let quote = usize::from(e.starts_with(['E', 'e']));
@@ -2030,7 +2097,8 @@ fn quantified_with_cast(value: &str, ty: &str, untyped: bool) -> Option<String> 
             },
         }
     };
-    if !elements.iter().any(|e| needs(e.trim())) {
+    // (Left in its comments, a cast of nothing would be dropped with them.)
+    if !holds_arrays(list) && !elements.iter().any(|e| needs(e.trim())) {
         return None;
     }
     let elements: Vec<String> = elements
@@ -2047,7 +2115,8 @@ fn quantified_with_cast(value: &str, ty: &str, untyped: bool) -> Option<String> 
 /// there is none.
 pub(crate) fn quantified_array_casts(sql: &str) -> Option<String> {
     if !(contains_ignore_ascii_case(sql, b"any") || contains_ignore_ascii_case(sql, b"all") || contains_ignore_ascii_case(sql, b"some"))
-        || !sql.contains("[]")
+        // A cast, or an ARRAY of others.
+        || !(sql.contains("[]") || contains_ignore_ascii_case(sql, b"[array") || contains_ignore_ascii_case(sql, b"[ array"))
     {
         return None;
     }
@@ -2117,6 +2186,30 @@ pub(crate) fn quantified_array_casts(sql: &str) -> Option<String> {
                             let ty = cast[2..cast.len() - 2].trim();
                             let value = &sql[null_at..value_end];
                             let with_cast = quantified_with_cast(value, ty, untyped);
+                            // `x = ANY (ARRAY[y]::int[])` is `x = y::int`, for
+                            // which an index is read.
+                            let one = with_cast.as_deref().and_then(array_list).filter(|list| {
+                                split_top_level(list, b',').len() == 1 && !contains_ignore_ascii_case(list, b"select")
+                            });
+                            let rest = sql[close + 1..].trim_start();
+                            let ends = rest.is_empty()
+                                || rest.starts_with([')', ',', ';'])
+                                || ["AND", "OR", "FROM", "WHERE", "THEN", "GROUP", "ORDER", "HAVING", "LIMIT", "RETURNING"]
+                                    .iter()
+                                    .any(|word| starts_with_keyword(rest, word));
+                            if let Some(one) = one
+                                && ends
+                                && left.ends_with('=')
+                                && !left.ends_with(["<=", ">=", "!="])
+                                && !bytes[i..i + n].eq_ignore_ascii_case(b"ALL")
+                            {
+                                crate::core::stack_limit::must();
+                                out.push_str(&sql[copied..i]);
+                                out.push_str(quantified_array_casts(one).as_deref().unwrap_or(one));
+                                copied = close + 1;
+                                i = close + 1;
+                                continue;
+                            }
                             let value = with_cast.as_deref().unwrap_or(value);
                             out.push_str(&sql[copied..null_at]);
                             // A subquery among the elements has arrays of its
@@ -2129,6 +2222,20 @@ pub(crate) fn quantified_array_casts(sql: &str) -> Option<String> {
                                 out.push_str(quantified_array_casts(value).as_deref().unwrap_or(value));
                             }
                         }
+                        copied = close;
+                        i = close;
+                        continue;
+                    }
+                    let value = &sql[null_at..value_end];
+                    if cast.is_empty()
+                        && !is_null
+                        && !value.starts_with('\'')
+                        && let Some(elements) = array_list(&uncommented(value)).and_then(nested_elements)
+                    {
+                        crate::core::stack_limit::must();
+                        let flat = format!("ARRAY[{}]", elements.iter().map(|e| e.trim()).collect::<Vec<_>>().join(", "));
+                        out.push_str(&sql[copied..null_at]);
+                        out.push_str(quantified_array_casts(&flat).as_deref().unwrap_or(&flat));
                         copied = close;
                         i = close;
                         continue;
@@ -9312,7 +9419,19 @@ mod tool_spelling_tests {
                 "n = ANY(ARRAY[((SELECT 1 WHERE m = ANY('{1}')))::int]) AND k = ANY('{2}')",
             ),
             ("n = ANY(ARRAY[]::int[])", "n = ANY(ARRAY[])"),
-            ("n = ANY(ARRAY[[1,2],[3,4]]::int[])", "n = ANY(ARRAY[[1,2],[3,4]])"),
+            // Of an array of arrays each value is compared.
+            ("n = ANY(ARRAY[[1,2],[3,4]]::int[])", "n = ANY(ARRAY[1, 2, 3, 4])"),
+            ("n = ANY(ARRAY[ARRAY[1, id], ARRAY['3', 4]]::int[])", "n = ANY(ARRAY[1, (id)::int, '3', 4])"),
+            ("n = ANY (ARRAY[ARRAY[1, 2], ARRAY[3, 4]]) OR m", "n = ANY (ARRAY[1, 2, 3, 4]) OR m"),
+            ("n = ANY(ARRAY[ARRAY[1, 2], ARRAY[3]]::int[])", "n = ANY(ARRAY[ARRAY[1, 2], ARRAY[3]])"),
+            // Two hyphens in a value are no comment.
+            ("s = ANY(ARRAY['a--b', t]::varchar[])", "s = ANY(ARRAY['a--b', (t)::varchar])"),
+            ("s = ANY(ARRAY[t -- the column\n, 'b']::varchar[])", "s = ANY(ARRAY[(t)::varchar, 'b'])"),
+            // One value is compared with itself, for its index.
+            ("n = ANY(ARRAY[m.k]::int[]) AND x", "n = (m.k)::int AND x"),
+            ("n = ANY(ARRAY[m.k]::int[]) IS NULL", "n = ANY(ARRAY[(m.k)::int]) IS NULL"),
+            ("n <= ANY(ARRAY[m.k]::int[])", "n <= ANY(ARRAY[(m.k)::int])"),
+            ("n = ALL(ARRAY[m.k]::int[])", "n = ALL(ARRAY[(m.k)::int])"),
         ] {
             assert_eq!(read(sql), there, "{sql}");
         }
