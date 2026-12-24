@@ -684,9 +684,10 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
             // either place): read as a column, it was a column called
             // CONSTRAINT of the type its name spelled ("column type 'C' is
             // not supported yet").
+            // (`UNIQUE(v)` is one word here.)
             let constraint_word = |at: usize| {
                 matches!(
-                    rest_upper.get(at).map(String::as_str),
+                    rest_upper.get(at).and_then(|word| word.split('(').next()),
                     Some("CONSTRAINT") | Some("FOREIGN") | Some("PRIMARY") | Some("UNIQUE") | Some("CHECK") | Some("EXCLUDE")
                 )
             };
@@ -696,13 +697,11 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
                 && rest_upper.get(i + 2).map(String::as_str) == Some("EXISTS")
                 && constraint_word(i + 3);
             if constraint_word(i) || if_not_exists_first {
-                return Ok(AlterTable {
-                    table_name,
-                    action: AlterAction::ConstraintClause {
-                        drop: false,
-                        description: rest[i..].join(" "),
-                    },
-                });
+                let mut description = rest[i..].join(" ");
+                if let Some(open) = rest[i].find('(') {
+                    description.insert(open, ' ');
+                }
+                return Ok(AlterTable { table_name, action: AlterAction::ConstraintClause { drop: false, description } });
             }
 
             let mut if_not_exists = false;
@@ -1869,6 +1868,9 @@ mod tests {
             ("ADD CONSTRAINT i UNIQUE (v) AS INDEX WHERE v > 0", "UNIQUE INDEX"),
             ("ADD CONSTRAINT i UNIQUE (v)", "CONSTRAINT"),
             ("ADD CHECK (v > 0)", "ADD CHECK"),
+            ("ADD CHECK(v > 0)", "ADD CHECK"),
+            ("ADD unique(v)", "ADD KEY"),
+            ("ADD PRIMARY KEY(v)", "ADD KEY"),
             ("ADD CONSTRAINT \"my check\" CHECK (v > 0)", "ADD CHECK"),
             ("ADD CONSTRAINT \"check\" UNIQUE (v)", "ADD KEY"),
             ("ADD CONSTRAINT IF NOT EXISTS k PRIMARY KEY (v)", "ADD KEY"),
