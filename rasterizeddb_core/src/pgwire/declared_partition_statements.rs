@@ -3296,10 +3296,10 @@ async fn parents_defaults(
     let ours = &loaded.schema.defaults;
     let mut found = Vec::new();
     {
-        let Some(view) = database.schema_view(partition) else { return Ok(found) };
+        let Some(view) = database.schema_view(partition) else { return Ok(Vec::new()) };
         let theirs = &view.schema().defaults;
         if ours == theirs {
-            return Ok(found);
+            return Ok(Vec::new());
         }
         for column in loaded.fields.iter().filter(|f| !loaded.generated_key(&f.name)) {
             let of = |d: &&crate::core::rql::column_default::ColumnDefault| !d.is_deleted && d.column.eq_ignore_ascii_case(&column.name);

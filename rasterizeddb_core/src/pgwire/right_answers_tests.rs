@@ -436,7 +436,7 @@ async fn a_view_reads_under_its_owners_policies() {
 async fn a_view_of_a_partitioned_table_reads_under_its_owners_policies() {
     let db = db().await;
     let mut s = session(&db);
-    let (ra, rb) = (Some("ra"), Some("rb"));
+    let ra = Some("ra");
     for sql in [
         "CREATE ROLE ra LOGIN PASSWORD 'pw'",
         "CREATE ROLE rb LOGIN PASSWORD 'pw'",

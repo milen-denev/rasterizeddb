@@ -1332,6 +1332,7 @@ async fn source_columns(
     let scope = Scope {
         database,
         merge,
+        known: &with.columns,
         source_names: &names,
         source_types: &[],
         source: Some(&marks),

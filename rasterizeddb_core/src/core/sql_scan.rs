@@ -2467,7 +2467,7 @@ pub(crate) fn quantified_array_casts(sql: &str) -> Option<String> {
                             if let Some(one) = one
                                 && ends
                                 && left.ends_with('=')
-                                && !left.ends_with(["<=", ">=", "!="])
+                                && !["<=", ">=", "!="].iter().any(|op| left.ends_with(op))
                                 && !bytes[i..i + n].eq_ignore_ascii_case(b"ALL")
                             {
                                 crate::core::stack_limit::must();

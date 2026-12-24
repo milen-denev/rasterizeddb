@@ -1083,7 +1083,9 @@ async fn alter_collation(
             let (old, new) = (format!("@collation:{name}"), format!("@collation:{to}"));
             crate::core::rql::privileges::rename(database, &old, &new, tx).await.map_err(failed)?;
         }
-        Change::Refresh => crate::core::notice::push("NOTICE", "00000", "version has not changed".to_string()),
+        Change::Refresh => {
+            crate::core::notice::push("NOTICE", "00000", "version has not changed".to_string());
+        }
         Change::Owner(_) | Change::Nothing => {}
     }
     Ok("ALTER COLLATION")

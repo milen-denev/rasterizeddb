@@ -328,7 +328,7 @@ async fn owners_foreign_keys_and_triggers() {
 async fn a_merge_reads_the_source_columns_it_names() {
     let db = db().await;
     let mut s = session(&db);
-    roles(&db, &mut s).await;
+    roles(&db, &mut s, &["r1", "r2", "r3", "r4", "r5"]).await;
     tables(&db, &mut s, "").await;
     for sql in [
         "CREATE TABLE tg (id int primary key, v text)",
