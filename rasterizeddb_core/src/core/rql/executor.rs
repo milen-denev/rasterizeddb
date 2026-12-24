@@ -42,8 +42,8 @@ use crate::core::{
 /// chained data-modifying CTE — which materialises its rows inside the
 /// statement's transaction and then joins them — returned zero rows and
 /// reported success.
-/// Whether a join's page ordered by its first relation's unique key reads
-/// that relation a page at a time ([`driving_relation`]). On unless
+/// Whether a join's page, in no order or in that of its first relation's
+/// unique key, reads that relation a page at a time ([`driving_relation`]). On unless
 /// `RDB_JOIN_PAGES=0` at start (for A/B) or a test turns it off.
 static JOIN_PAGES_ON: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
 
@@ -96,14 +96,17 @@ const JOIN_PAGE_CAP: u64 = 100_000;
 /// How many of the first relation's rows make a page is not known ahead:
 /// the join may drop some. The caller asks for a few times the page and
 /// widens while the page is short and the relation has more.
-fn driving_relation(plan: &crate::core::rql::join::JoinPlan, database: &Database) -> Option<(String, u64)> {
+///
+/// With no `ORDER BY` any rows of the join are the answer, so the first
+/// relation's come in no order (`None`), where a page that comes out short
+/// costs little to make again ([`cheap_to_widen`]).
+fn driving_relation(plan: &crate::core::rql::join::JoinPlan, database: &Database) -> Option<(Option<String>, u64)> {
     use crate::core::rql::join::JoinKind;
     let limit = plan.limit.filter(|l| *l > 0)?;
     if plan.aggregate.is_some() || plan.distinct || !plan.order_exprs.is_empty() {
         return None;
     }
-    let (rel, field, descending) = plan.order_by.first()?;
-    if *rel != 0 {
+    if plan.order_by.first().is_some_and(|(rel, ..)| *rel != 0) {
         return None;
     }
     if plan.relations.iter().skip(1).any(|r| {
@@ -116,6 +119,10 @@ fn driving_relation(plan: &crate::core::rql::join::JoinPlan, database: &Database
         return None;
     }
     let view = database.schema_view(&first.table)?;
+    let needed = limit.saturating_add(plan.offset.unwrap_or(0));
+    let Some((_, field, descending)) = plan.order_by.first() else {
+        return cheap_to_widen(plan, database).then_some((None, needed));
+    };
     let fields = &view.schema().fields;
     let key = fields.iter().find(|f| !f.is_deleted && f.name == field.name)?;
     // Unique by itself: declared so on the column, or the one column of a
@@ -128,7 +135,30 @@ fn driving_relation(plan: &crate::core::rql::join::JoinPlan, database: &Database
         return None;
     }
     let spec = if *descending { format!("{} DESC", key.name) } else { key.name.clone() };
-    Some((spec, limit.saturating_add(plan.offset.unwrap_or(0))))
+    Some((Some(spec), needed))
+}
+
+/// Whether a page of the join `plan` never comes out short while its first
+/// relation has rows, or reads the other relations by a key each time: where
+/// it would scan one of them anew, the whole join is made once instead.
+fn cheap_to_widen(plan: &crate::core::rql::join::JoinPlan, database: &Database) -> bool {
+    use crate::core::rql::join::JoinKind;
+    let joined = || plan.relations.iter().skip(1).filter_map(|r| r.join.as_ref().map(|j| (r, j)));
+    let drops = plan.post_join.is_some() || joined().any(|(r, j)| r.require_unmatched || matches!(j.kind, JoinKind::Inner));
+    !drops
+        || joined().all(|(relation, join)| {
+            let Some(view) = database.schema_view(&relation.table) else { return false };
+            let schema = view.schema();
+            join.keys.iter().any(|(_, column)| {
+                let names = |name: &String| name.eq_ignore_ascii_case(column);
+                let Some(field) = schema.fields.iter().find(|f| !f.is_deleted && names(&f.name)) else { return false };
+                field.is_unique
+                    || schema.unique_keys.iter().any(|k| !k.is_deleted && k.predicate.is_none() && k.columns.first().is_some_and(names))
+                    || schema.secondary_indexes.iter().any(|i| {
+                        !i.is_deleted && i.method == crate::core::index::Method::BTree && i.columns.first() == Some(&(field.write_order as u32))
+                    })
+            })
+        })
 }
 
 /// Whether rows ordered by `by` come one by one from the index of a key of
@@ -249,7 +279,7 @@ async fn execute_join_with(
     let mut statement_snapshot: Option<crate::core::mvcc::Visibility> = None;
     // The first relation's page, when the statement is answered from one:
     // its scan's order, how many rows it is asked for, the statement's LIMIT.
-    let driving: Option<(String, u64, u64)> = factor.and_then(|factor| {
+    let driving: Option<(Option<String>, u64, u64)> = factor.and_then(|factor| {
         driving_relation(&plan, &database).map(|(spec, needed)| {
             (spec, needed.saturating_mul(factor).clamp(64, JOIN_PAGE_CAP), plan.limit.unwrap_or(0))
         })
@@ -290,7 +320,7 @@ async fn execute_join_with(
         };
         let Some((index, key_term)) = next else { break };
         let (scan_limit, scan_order) = match &driving {
-            Some((spec, take, _)) if index == 0 => (Some(*take), Some(spec.clone())),
+            Some((spec, take, _)) if index == 0 => (Some(*take), spec.clone()),
             _ => (None, None),
         };
         let relation = &plan.relations[index];
