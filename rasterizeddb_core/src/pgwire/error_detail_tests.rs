@@ -229,12 +229,19 @@ async fn an_error_of_a_row_is_told_alike_in_a_block_and_out_of_one() {
                 ok(&db, &mut s, sql).await;
                 let [code, _, detail, _, table, _] = fields(&db, &mut s, end).await;
                 assert_eq!([code, detail, table].join("|"), expected, "{who:?}: {sql}; {end}");
-                assert!(!s.state.statement_failed || end != "COMMIT", "{sql}");
                 ok(&db, &mut s, "ROLLBACK").await;
                 assert_eq!(said(q(&db, &mut s, "SELECT 1").await), "1");
             }
         }
     }
+    // What stands after a COMMIT that failed is not run, in a text or in a
+    // batch, whose messages are left out up to its Sync.
+    s.state.principal = all.clone();
+    let text = "BEGIN; INSERT INTO c2 VALUES (99); COMMIT; INSERT INTO c2 VALUES (7)";
+    let [code, ..] = fields(&db, &mut s, text).await;
+    assert_eq!(code, "23503");
+    assert!(s.state.error_in_batch && s.state.transaction.is_none());
+    assert_eq!(said(q(&db, &mut s, "SELECT count(*) FROM c2").await), "1");
     // The block's own tables, gone when the error is sent.
     s.state.principal = role("r9t_e");
     for sql in [

@@ -10206,8 +10206,10 @@ where
     send_error_response_at(stream, sqlstate, message, position, called, table.as_deref()).await
 }
 
-/// [`fail_statement`] for a block that did not commit: it is over, and with
-/// it nothing is left failed.
+/// [`fail_statement`] for the block a batch shares, which did not commit at
+/// the batch's end: with it nothing is left failed, and the next batch runs.
+/// (A client's own `COMMIT` that fails is a statement that failed: what
+/// follows it in its text or its batch is not run, as in PostgreSQL.)
 async fn fail_commit<S>(state: &mut SessionState, stream: &mut S, sqlstate: &str, message: &str) -> io::Result<()>
 where
     S: AsyncWrite + Unpin,
@@ -20254,7 +20256,7 @@ where
         {
             match commit_block(database, state, t).await {
                 Ok(()) => send_command_complete(stream, "COMMIT READ ONLY").await?,
-                Err((code, message)) => fail_commit(state, stream, code, &message).await?,
+                Err((code, message)) => fail_statement(state, stream, code, &message).await?,
             }
             return Ok(Some(true));
         }
@@ -20266,7 +20268,7 @@ where
             database.abort_transaction(t.id);
             t.owner.release();
             state.advisory.end_block();
-            fail_commit(state, stream, code, &message).await?;
+            fail_statement(state, stream, code, &message).await?;
             return Ok(Some(true));
         }
         crate::core::rql::deferred_constraints::end_block(database, t.id);
@@ -20285,7 +20287,7 @@ where
             database.abort_transaction(t.id);
             t.owner.release();
             state.advisory.end_block();
-            fail_commit(state, stream, code, &message).await?;
+            fail_statement(state, stream, code, &message).await?;
             return Ok(Some(true));
         }
         // The block's notifications wait for its outcome: sent by COMMIT
@@ -20310,7 +20312,7 @@ where
                 t.owner.release();
                 advisory::prepared::release(database, t.id);
                 let (code, msg) = fail(e);
-                fail_commit(state, stream, &code, &msg).await?;
+                fail_statement(state, stream, &code, &msg).await?;
                 return Ok(Some(true));
             }
         };
@@ -20715,7 +20717,7 @@ where
             Some(t) => {
                 state.end_block_settings(&t);
                 if let Err((code, message)) = commit_block(database, state, t).await {
-                    fail_commit(state, stream, code, &message).await?;
+                    fail_statement(state, stream, code, &message).await?;
                     return Ok(true);
                 }
                 if let Some((level, read_only)) = chain_into {
