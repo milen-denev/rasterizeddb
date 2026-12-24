@@ -1211,3 +1211,122 @@ async fn a_trust_servers_bootstrap_role_is_a_superuser_and_no_other_name_is() {
     ok(&db, &mut s, "CREATE ROLE boot LOGIN PASSWORD 'pw'").await;
     assert!(!is_superuser(&db, "boot", None).await);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_function_called_from_a_view_or_a_function_is_asked_of_who_runs_it() {
+    let db = db().await;
+    let mut s = session(&db);
+    held_table(&db, &mut s).await;
+    asked_as(&db, &mut s, &[
+        (BOSS, "CREATE TABLE kept (n int)", ""),
+        (BOSS, "INSERT INTO kept VALUES (7)", ""),
+        (BOSS, "GRANT SELECT ON kept TO mgr", ""),
+        (MGR, "CREATE FUNCTION peek() RETURNS int LANGUAGE sql STABLE AS 'SELECT n FROM kept'", ""),
+        (MGR, "CREATE FUNCTION above(k int) RETURNS bigint LANGUAGE sql STABLE AS 'SELECT count(*) FROM kept WHERE n > k'", ""),
+        (MGR, "CREATE VIEW vpeek AS SELECT peek() AS n", ""),
+        (MGR, "CREATE VIEW vabove AS SELECT id, above(id) AS n FROM f", ""),
+        (MGR, "GRANT SELECT ON vpeek, vabove TO boss, rd", ""),
+        (None, "CREATE FUNCTION all_f() RETURNS bigint LANGUAGE sql STABLE SECURITY DEFINER AS 'SELECT count(*) FROM f'", ""),
+        (MGR, "CREATE FUNCTION mgr_f() RETURNS bigint LANGUAGE sql STABLE SECURITY DEFINER AS 'SELECT count(*) FROM f'", ""),
+        (MGR, "CREATE FUNCTION calls_all() RETURNS bigint LANGUAGE sql STABLE SECURITY DEFINER AS 'SELECT all_f()'", ""),
+        (None, "CREATE FUNCTION calls_mgr() RETURNS bigint LANGUAGE sql STABLE SECURITY DEFINER AS 'SELECT mgr_f()'", ""),
+        (BOSS, "CREATE FUNCTION boss_v() RETURNS int LANGUAGE sql STABLE SECURITY DEFINER AS 'SELECT n FROM vpeek'", ""),
+    ])
+    .await;
+    // Each body is read as its own owner's, whoever calls that function.
+    for reader in [RD, None] {
+        asked_as(&db, &mut s, &[
+            (reader, "SELECT * FROM calls_all()", "3"),
+            (reader, "SELECT * FROM calls_mgr()", "2"),
+            (reader, "SELECT id, (SELECT * FROM calls_mgr()) FROM f WHERE id = 1", "1|2"),
+            (reader, "SELECT * FROM boss_v()", "7"),
+        ])
+        .await;
+    }
+    // What a view's function reads is the reader's to be allowed.
+    asked_as(&db, &mut s, &[
+        (RD, "SELECT n FROM vpeek", "42501"),
+        (RD, "SELECT * FROM vabove", "42501"),
+        (MGR, "SELECT n FROM vpeek", "7"),
+        (None, "SELECT * FROM vabove ORDER BY id", "1|1;3|1"),
+        // And the owner's of a function that reads the view.
+        (MGR, "REVOKE EXECUTE ON FUNCTION peek() FROM PUBLIC", ""),
+        (RD, "SELECT * FROM boss_v()", "42501"),
+        (None, "SELECT * FROM boss_v()", "42501"),
+        (None, "REVOKE EXECUTE ON FUNCTION all_f() FROM PUBLIC", ""),
+        (RD, "SELECT * FROM calls_all()", "42501"),
+        (BOSS, "REVOKE SELECT ON f FROM mgr", ""),
+        (RD, "SELECT * FROM calls_mgr()", "42501"),
+        (None, "SELECT * FROM calls_mgr()", "42501"),
+    ])
+    .await;
+}
+
+/// PostgreSQL works out the values that are refused with 0A000 here, by the
+/// policies: 2 each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_value_a_table_keeps_is_worked_out_with_the_rights_of_who_reads() {
+    let db = db().await;
+    let mut s = session(&db);
+    held_table(&db, &mut s).await;
+    asked_as(&db, &mut s, &[
+        (BOSS, "CREATE TABLE kept (n int)", ""),
+        (BOSS, "INSERT INTO kept VALUES (7)", ""),
+        (BOSS, "CREATE FUNCTION peek() RETURNS int LANGUAGE sql STABLE AS 'SELECT n FROM public.kept'", ""),
+        (BOSS, "CREATE FUNCTION peek_i(k int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT n + k FROM public.kept'", ""),
+        (BOSS, "CREATE FUNCTION count_f() RETURNS int LANGUAGE sql STABLE AS 'SELECT count(*)::int FROM f'", ""),
+        (MGR, "CREATE FUNCTION mgr_f() RETURNS int LANGUAGE sql STABLE SECURITY DEFINER AS 'SELECT count(*)::int FROM f'", ""),
+        (None, "CREATE FUNCTION calls_mgr() RETURNS int LANGUAGE sql STABLE SECURITY DEFINER AS 'SELECT mgr_f()'", ""),
+        (MGR, "CREATE TABLE mine (id int, j int)", ""),
+        (MGR, "INSERT INTO mine VALUES (1, 1)", ""),
+        (MGR, "CREATE TABLE parts (id int, j int) PARTITION BY RANGE (id)", ""),
+        (MGR, "CREATE TABLE parts1 PARTITION OF parts FOR VALUES FROM (0) TO (10)", ""),
+        (MGR, "INSERT INTO parts VALUES (1, 1)", ""),
+        (BOSS, "CREATE TABLE bosses (id int, j int)", ""),
+        (BOSS, "INSERT INTO bosses VALUES (1, 1)", ""),
+        (None, "CREATE TABLE took (id int, n int DEFAULT calls_mgr())", ""),
+    ])
+    .await;
+    for table in ["mine", "parts"] {
+        asked_as(&db, &mut s, &[
+            (MGR, format!("ALTER TABLE {table} ALTER COLUMN j TYPE bigint USING peek()").as_str(), "42501"),
+            (MGR, format!("ALTER TABLE {table} ALTER COLUMN j TYPE bigint USING count_f()").as_str(), "0A000"),
+            (None, format!("ALTER TABLE {table} ALTER COLUMN j TYPE bigint USING mgr_f()").as_str(), "0A000"),
+            (MGR, format!("SELECT * FROM {table}").as_str(), "1|1"),
+        ])
+        .await;
+    }
+    asked_as(&db, &mut s, &[
+        (MGR, "CREATE INDEX mine_x ON mine ((peek_i(id)))", "42501"),
+        // No policy holds the owner of `f`.
+        (BOSS, "ALTER TABLE bosses ALTER COLUMN j TYPE bigint USING count_f()", ""),
+        (BOSS, "SELECT * FROM bosses", "1|3"),
+        (None, "INSERT INTO took (id) VALUES (1)", "0A000"),
+        (MGR, "CREATE TABLE made AS SELECT peek() AS n", "42501"),
+        (MGR, "CREATE MATERIALIZED VIEW made AS SELECT peek() AS n", "42501"),
+        (MGR, "CREATE TABLE made AS SELECT count_f() AS n", ""),
+        (MGR, "SELECT n FROM made", "2"),
+        (MGR, "CREATE TABLE made_d AS SELECT * FROM calls_mgr()", ""),
+        (MGR, "SELECT * FROM made_d", "2"),
+    ])
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_materialized_view_over_anothers_view_is_its_owners_to_refresh() {
+    let db = db().await;
+    let mut s = session(&db);
+    held_table(&db, &mut s).await;
+    asked_as(&db, &mut s, &[
+        (BOSS, "CREATE VIEW bv AS SELECT id FROM f", ""),
+        (BOSS, "GRANT SELECT ON bv TO mgr", ""),
+        (MGR, "CREATE MATERIALIZED VIEW mm AS SELECT id FROM bv", ""),
+        (MGR, "SELECT count(*) FROM mm", "3"),
+        (BOSS, "INSERT INTO f VALUES (4, 'rd')", ""),
+        (MGR, "REFRESH MATERIALIZED VIEW mm", ""),
+        (MGR, "SELECT count(*) FROM mm", "4"),
+        (RD, "SELECT count(*) FROM mm", "42501"),
+        (RD, "REFRESH MATERIALIZED VIEW mm", "42501"),
+    ])
+    .await;
+}

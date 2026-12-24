@@ -1776,7 +1776,8 @@ the native protocol, and the MySQL and SQL Server front ends.
   - A column `DEFAULT` whose function reads a table that a policy holds for
     the writer, or for the owner of a view or a `SECURITY DEFINER` function it
     goes through, is refused (0A000), for a superuser too. PostgreSQL computes
-    it.
+    it. So are `ALTER TABLE … ALTER COLUMN … TYPE … USING f()` and an index
+    over `f()` when `f` reads such a table.
 - **Introspection:**
   - `pg_roles`, `pg_authid`, `pg_auth_members`, `pg_class.relacl` and
     `relrowsecurity`, `pg_policy` and `pg_default_acl`, so psql's `\du`,
