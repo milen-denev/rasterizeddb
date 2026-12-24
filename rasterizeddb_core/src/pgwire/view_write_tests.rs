@@ -73,7 +73,7 @@ pub(super) async fn said(db: &Arc<Database>, s: &mut Session, sql: &str) -> Stri
 
 /// Runs `made`, then each of `cases` as its role: what does not answer as it
 /// should is told together.
-async fn check(made: &[&str], cases: &[(&str, &str, &str)]) {
+pub(super) async fn check(made: &[&str], cases: &[(&str, &str, &str)]) {
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
     for sql in made {

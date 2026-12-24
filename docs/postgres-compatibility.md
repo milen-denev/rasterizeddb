@@ -1858,12 +1858,14 @@ the native protocol, and the MySQL and SQL Server front ends.
   - A view's owner needs its privileges on what the view reads when a
     superuser reads it as well (42501). An owner that has no role, as on a
     `trust` server before its first `CREATE ROLE`, is not asked.
-  - A column `DEFAULT` whose function reads a table that a policy holds for
-    the writer, or for the owner of a view or a `SECURITY DEFINER` function it
-    goes through, is refused (0A000), for a superuser too. PostgreSQL computes
-    it. So is an index over `f()` when `f` reads such a table, and `ALTER TABLE
-    … ALTER COLUMN … TYPE … USING f(a)`; with constant arguments and a function
-    declared `STABLE` or `IMMUTABLE` the `ALTER` works.
+  - A column `DEFAULT` whose function reads a table is worked out with the
+    policies that hold the writer, or the owner of a view or a `SECURITY
+    DEFINER` function it goes through. One whose policy asks a setting of the
+    session (`current_setting`) is refused (0A000), and so is one that a
+    partitioned table's own statements work out. An index over `f()` when `f`
+    reads such a table is refused, and `ALTER TABLE … ALTER COLUMN … TYPE …
+    USING f(a)`; with constant arguments and a function declared `STABLE` or
+    `IMMUTABLE` the `ALTER` works.
 - **Introspection:**
   - `pg_roles`, `pg_authid`, `pg_auth_members`, `pg_class.relacl` and
     `relrowsecurity`, `pg_policy` and `pg_default_acl`, so psql's `\du`,

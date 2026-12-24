@@ -1071,3 +1071,69 @@ async fn a_drop_of_several_objects_asks_for_each() {
         ok(&db, &mut s, sql).await;
     }
 }
+
+/// A function without `SECURITY DEFINER` reads as the role that writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_defaults_function_reads_under_the_policies_of_who_writes() {
+    super::view_write_tests::check(
+        &[
+            "CREATE ROLE wr LOGIN PASSWORD 'pw'",
+            "CREATE ROLE ot LOGIN PASSWORD 'pw'",
+            "CREATE TABLE s (id INT PRIMARY KEY, who TEXT, v INT)",
+            "INSERT INTO s VALUES (1, 'wr', 10), (2, 'ot', 20), (3, 'wr', 30)",
+            "ALTER TABLE s ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY own_rows ON s USING (who = current_user)",
+            "CREATE FUNCTION seen() RETURNS bigint LANGUAGE sql STABLE AS 'SELECT count(*) FROM s'",
+            "CREATE FUNCTION top(k int) RETURNS int LANGUAGE sql AS 'SELECT max(v) FROM s WHERE v > k'",
+            "CREATE TABLE t (id INT PRIMARY KEY, n BIGINT DEFAULT seen(), m INT DEFAULT top(5) + 1)",
+            "CREATE TABLE x (id INT PRIMARY KEY, team TEXT, v INT)",
+            "CREATE TABLE mem (who TEXT, team TEXT)",
+            "INSERT INTO mem VALUES ('wr', 'a'), ('ot', 'b')",
+            "INSERT INTO x VALUES (1, 'a', 0), (2, 'b', 5), (3, 'a', 7)",
+            "ALTER TABLE x ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY teams ON x USING (team IN (SELECT team FROM mem WHERE mem.who = current_user))",
+            "CREATE FUNCTION sum_x() RETURNS bigint LANGUAGE sql STABLE AS 'SELECT sum(v) FROM x'",
+            "CREATE TABLE tx (id INT PRIMARY KEY, n BIGINT DEFAULT sum_x())",
+            "GRANT ALL ON s, t, x, tx, mem TO wr, ot",
+        ],
+        &[
+            ("wr", "INSERT INTO t (id) VALUES (1) RETURNING n, m", "2|31; INSERT 0 1"),
+            ("ot", "INSERT INTO t (id) VALUES (2) RETURNING n, m", "1|21; INSERT 0 1"),
+            ("", "INSERT INTO t (id) VALUES (3) RETURNING n, m", "3|31; INSERT 0 1"),
+            ("ot", "INSERT INTO t VALUES (4, DEFAULT, 1), (5, 9, DEFAULT) RETURNING n, m", "1|1; 9|21; INSERT 0 2"),
+            ("wr", "UPDATE t SET m = DEFAULT WHERE id = 5 RETURNING m", "31; UPDATE 1"),
+            ("wr", "INSERT INTO t (id) SELECT 6 RETURNING n, m", "2|31; INSERT 0 1"),
+            ("ot", "INSERT INTO t (id) VALUES (6) ON CONFLICT (id) DO UPDATE SET n = excluded.n RETURNING n, m", "1|31; INSERT 0 1"),
+            ("wr", "INSERT INTO tx (id) VALUES (1) RETURNING n", "7; INSERT 0 1"),
+            ("ot", "INSERT INTO tx (id) VALUES (2) RETURNING n", "5; INSERT 0 1"),
+            ("", "SELECT id, n, m FROM t ORDER BY id", "1|2|31; 2|1|21; 3|3|31; 4|1|1; 5|9|31; 6|1|31; SELECT 6"),
+        ],
+    )
+    .await;
+}
+
+
+/// A setting of the session that a policy asks is not known where a default
+/// is worked out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_default_under_a_policy_of_a_setting_is_refused() {
+    let made = [
+        "CREATE ROLE wr LOGIN PASSWORD 'pw'",
+        "CREATE TABLE s (id INT PRIMARY KEY, who TEXT)",
+        "INSERT INTO s VALUES (1, 'wr'), (2, 'ot')",
+        "ALTER TABLE s ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY own_rows ON s USING (who = current_setting('app.who', true))",
+        "CREATE FUNCTION seen() RETURNS bigint LANGUAGE sql STABLE AS 'SELECT count(*) FROM s'",
+        "CREATE TABLE t (id INT PRIMARY KEY, n BIGINT DEFAULT seen())",
+        "GRANT ALL ON s, t TO wr",
+    ];
+    let refused = "0A000 the DEFAULT of column \"n\" calls a function that reads a table with row security, which is not supported here: \
+                   write the column's value";
+    let cases = [
+        ("wr", "INSERT INTO t (id) VALUES (1)", refused),
+        ("wr", "INSERT INTO t VALUES (1, 5)", "INSERT 0 1"),
+        ("", "INSERT INTO t (id) VALUES (2) RETURNING n", "2; INSERT 0 1"),
+        ("", "SELECT id, n FROM t ORDER BY id", "1|5; 2|2; SELECT 2"),
+    ];
+    super::view_write_tests::check(&made, &cases).await;
+}

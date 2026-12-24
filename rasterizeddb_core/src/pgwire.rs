@@ -2025,6 +2025,11 @@ pub(crate) fn with_user(sql: &str, user: &str) -> Option<String> {
     session_values::with_user(sql, user)
 }
 
+/// [`session_values::names_any`], for `rql::table_defaults`.
+pub(crate) fn names_session_values(sql: &str) -> bool {
+    session_values::names_any(sql)
+}
+
 /// `query`, one a view or a function's body brings into a statement, with
 /// each `tableoid` in it as its value, and whether a partitioned table it
 /// reads has to bring the columns [`TABLEOID_COLUMNS`] along; `None` when it

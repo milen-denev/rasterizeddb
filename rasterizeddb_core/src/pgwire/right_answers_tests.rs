@@ -1158,10 +1158,9 @@ async fn a_security_definer_function_reads_as_its_owner_wherever_it_is_called() 
     .await;
 }
 
-/// PostgreSQL works the value out with the policies (1|2|2). Here the default
-/// is refused, and a value that ignores them never stored.
+/// The value is worked out with the policies, whoever writes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_default_that_reads_a_held_view_is_refused_for_a_superuser_too() {
+async fn a_default_that_reads_a_held_view_reads_it_as_its_owner() {
     let db = db().await;
     let mut s = session(&db);
     held_table(&db, &mut s).await;
@@ -1178,11 +1177,12 @@ async fn a_default_that_reads_a_held_view_is_refused_for_a_superuser_too() {
     ])
     .await;
     asked_as(&db, &mut s, &[
-        (None, "INSERT INTO took (id) VALUES (1)", "0A000"),
-        (None, "INSERT INTO took_d (id) VALUES (1)", "0A000"),
-        (RD, "INSERT INTO took_d (id) VALUES (1)", "0A000"),
+        (None, "INSERT INTO took (id) VALUES (1)", ""),
+        (None, "INSERT INTO took_d (id) VALUES (1)", ""),
+        (RD, "INSERT INTO took_d (id) VALUES (1)", ""),
         (None, "INSERT INTO took VALUES (1, 5)", ""),
-        (None, "SELECT * FROM took", "1|5"),
+        (None, "SELECT * FROM took ORDER BY n", "1|2;1|5"),
+        (None, "SELECT * FROM took_d", "1|2;1|2"),
         // No policy holds the owner of this one.
         (None, "INSERT INTO took_all (id) VALUES (1)", ""),
         (None, "SELECT * FROM took_all", "1|3"),
@@ -1282,8 +1282,7 @@ async fn each_function_called_from_a_view_or_a_function_is_asked_of_who_runs_it(
     .await;
 }
 
-/// PostgreSQL works out the values that are refused with 0A000 here too, by
-/// the policies: 2 each.
+/// PostgreSQL works out the values that are refused with 0A000 here too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_value_a_table_keeps_is_worked_out_with_the_rights_of_who_reads() {
     let db = db().await;
@@ -1343,7 +1342,8 @@ async fn a_value_a_table_keeps_is_worked_out_with_the_rights_of_who_reads() {
         // No policy holds the owner of `f`.
         (BOSS, "ALTER TABLE bosses ALTER COLUMN j TYPE bigint USING count_f()", ""),
         (BOSS, "SELECT * FROM bosses", "1|3"),
-        (None, "INSERT INTO took (id) VALUES (1)", "0A000"),
+        (None, "INSERT INTO took (id) VALUES (1)", ""),
+        (None, "SELECT * FROM took", "1|2"),
         (MGR, "CREATE TABLE made AS SELECT peek() AS n", "42501"),
         (MGR, "CREATE MATERIALIZED VIEW made AS SELECT peek() AS n", "42501"),
         (MGR, "CREATE TABLE made AS SELECT count_f() AS n", ""),
