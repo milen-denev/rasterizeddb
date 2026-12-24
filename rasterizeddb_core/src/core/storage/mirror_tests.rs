@@ -232,6 +232,115 @@ async fn a_failed_backup_append_is_marked_and_made_good() {
     assert!(pair.notes().is_empty(), "{:?}", pair.notes());
 }
 
+/// The database is closed and opened again in one process, and something of
+/// the closed one has the copy open still, as a table's background task may.
+/// Taken for an instance that had tried, it kept the copy behind. One that did
+/// try, in this open, is not followed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_left_behind_is_rebuilt_at_a_reopen_beside_a_closed_tables_tasks() {
+    let pair = Pair::with_logs();
+    let (root, backup) = (pair.root.path().to_string_lossy().into_owned(), pair.backup.path().to_string_lossy().into_owned());
+    let old = pair.attach("mh.db").await;
+    old.append_data(&[1u8; 100], true).await;
+    FAIL_INPLACE_IN.lock().push(backup.clone());
+    let token = old.write_data_txn(old.begin_txn(), 10, &[2u8; 20]).await;
+    old.commit_durable(token).await.unwrap();
+    assert_eq!(pair.copy("mh.db"), [1u8; 100], "the copy was written");
+    assert_eq!(pair.notes(), ["__mirror_behind.mh.db", "__mirror_incomplete"]);
+    // The table's second open, in the open that found it wrong.
+    drop(pair.attach("mh.db").await);
+    assert_eq!(pair.copy("mh.db"), [1u8; 100], "a copy that was left wrong is emptied under who has it open");
+    pair.close_logs();
+
+    pair.open_logs();
+    begin(&root, std::slice::from_ref(&backup)).unwrap();
+    let new = pair.attach("mh.db").await;
+    pair.assert_same("mh.db", "after the reopen");
+    copy_check::complete(pair.backup.path());
+    assert!(pair.notes().is_empty(), "{:?}", pair.notes());
+    new.append_data(&[3u8; 50], true).await;
+    drop((old, new));
+    pair.close_logs();
+    pair.assert_same("mh.db", "after an append");
+}
+
+/// What is left of the closed database fails the copy only after the new open
+/// began, and before that has come to the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_a_closed_table_fails_during_the_reopen_is_rebuilt() {
+    let pair = Pair::with_logs();
+    let (root, backup) = (pair.root.path().to_string_lossy().into_owned(), pair.backup.path().to_string_lossy().into_owned());
+    let old = pair.attach("mi.db").await;
+    old.append_data(&[1u8; 100], true).await;
+    begin(&root, std::slice::from_ref(&backup)).unwrap();
+    FAIL_INPLACE_IN.lock().push(backup.clone());
+    let token = old.write_data_txn(old.begin_txn(), 10, &[2u8; 20]).await;
+    old.commit_durable(token).await.unwrap();
+    assert_eq!(pair.copy("mi.db"), [1u8; 100], "the copy was written");
+    let new = pair.attach("mi.db").await;
+    pair.assert_same("mi.db", "after the reopen");
+    // Of the whole location, and safe: a write to it did fail in this open.
+    assert_eq!(pair.notes(), ["__mirror_incomplete"]);
+    drop((old, new));
+    pair.close_logs();
+}
+
+/// The mark of a copy that a write did not reach could not be written. It is
+/// there before the copy is emptied to be rebuilt in place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_rebuilt_in_place_has_its_mark_though_an_earlier_one_failed() {
+    let pair = Pair::with_logs();
+    let (root, backup) = (pair.root.path().to_string_lossy().into_owned(), pair.backup.path().to_string_lossy().into_owned());
+    let old = pair.attach("mj.db").await;
+    old.append_data(&[1u8; 100], true).await;
+    let mark = pair.backup.path().join("__mirror_behind.mj.db");
+    // Where the mark is written there is a directory.
+    std::fs::create_dir(&mark).unwrap();
+    FAIL_INPLACE_IN.lock().push(backup.clone());
+    let token = old.write_data_txn(old.begin_txn(), 10, &[2u8; 20]).await;
+    old.commit_durable(token).await.unwrap();
+    std::fs::remove_dir(&mark).unwrap();
+    begin(&root, std::slice::from_ref(&backup)).unwrap();
+    let seen = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let (sees, at) = (seen.clone(), mark.clone());
+    test_hooks::AT_REBUILT.lock().push((pair.backup.path().to_path_buf(), Box::new(move || sees.lock().push(at.is_file()))));
+    let new = pair.attach("mj.db").await;
+    assert_eq!(*seen.lock(), [true], "the copy was rewritten without its mark");
+    pair.assert_same("mj.db", "after the reopen");
+    assert!(!mark.exists());
+    drop((old, new));
+    pair.close_logs();
+}
+
+/// A copy whose mark could not be written is as long as its primary: the next
+/// process compares it, whatever was known of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_that_could_not_be_marked_is_compared_at_the_next_start() {
+    let pair = Pair::with_logs();
+    let io = pair.attach("mk.db").await;
+    io.append_data(&[1u8; 100], true).await;
+    drop(io);
+    // Compared, now that there is something in it, and known from here on.
+    let io = pair.attach("mk.db").await;
+    assert!(pair.copy(compared::FILE).ends_with(b"\tmk.db\n"));
+    let mark = pair.backup.path().join("__mirror_behind.mk.db");
+    std::fs::create_dir(&mark).unwrap();
+    FAIL_INPLACE_IN.lock().push(pair.backup.path().to_string_lossy().into_owned());
+    let token = io.write_data_txn(io.begin_txn(), 10, &[2u8; 20]).await;
+    io.commit_durable(token).await.unwrap();
+    drop(io);
+    pair.close_logs();
+    assert_eq!(pair.copy("mk.db"), [1u8; 100], "the copy was written");
+    std::fs::remove_dir(&mark).unwrap();
+    // What only this process knows.
+    MARKS.lock().remove(&mark);
+
+    pair.open_logs();
+    drop(pair.attach("mk.db").await);
+    pair.close_logs();
+    pair.assert_same("mk.db", "after the next start");
+}
+
 /// An append the primary refuses reaches no copy. Taken by the copy, it made
 /// a file longer than accounted for and its copy equally long with other
 /// bytes, which no later open looks at again.

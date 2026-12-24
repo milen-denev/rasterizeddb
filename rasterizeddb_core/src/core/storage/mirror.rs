@@ -217,16 +217,18 @@ impl MirrorStorageProvider {
 /// end to end, which at every open would cost more than the copy it is trying
 /// to avoid.
 ///
-/// Not when it is open here already and was found, or left, wrong by this
-/// process: whoever has it open tried, and could only be followed by emptying
-/// it. It has its mark, and the next start replaces it.
+/// Not when it is wrong and was opened here since the database began to open,
+/// and still is: whoever has it open tried, and could only be followed by
+/// emptying it. It has its mark, and the next start replaces it. What has it
+/// open from before that ([`OpenCopies::begin`]) has not tried: a task of a
+/// closed table may keep its files a moment longer than the table.
 async fn open_backup(primary: &LocalStorageProvider, location: &str, name: &str) -> LocalStorageProvider {
     let dir = Path::new(location);
     let path = dir.join(name);
     let mark = BehindMark::at(dir, name);
     let in_use = OpenCopies::holds(&path);
     let stuck = BehindMark::is_stuck(&mark);
-    if in_use && stuck {
+    if stuck && OpenCopies::opened_since_begin(&path) {
         return LocalStorageProvider::new(location, Some(name)).await;
     }
     let len = primary.get_len().await;
@@ -427,8 +429,15 @@ fn staging_of(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// How many mirrors in this process have each backup file open.
-static OPEN: std::sync::LazyLock<parking_lot::Mutex<HashMap<PathBuf, usize>>> = std::sync::LazyLock::new(Default::default);
+/// The backup files mirrors in this process have open.
+static OPEN: std::sync::LazyLock<parking_lot::Mutex<HashMap<PathBuf, Opened>>> = std::sync::LazyLock::new(Default::default);
+
+#[derive(Default)]
+struct Opened {
+    mirrors: usize,
+    /// One of them was opened since the database last began to open.
+    since_begin: bool,
+}
 
 struct OpenCopies(Vec<PathBuf>);
 
@@ -437,8 +446,24 @@ impl OpenCopies {
         OPEN.lock().contains_key(path)
     }
 
+    /// The database that copies into `dir` begins to open: what has a file
+    /// there open now is left from before.
+    fn begin(dir: &Path) {
+        for (_, opened) in OPEN.lock().iter_mut().filter(|(path, _)| path.parent() == Some(dir)) {
+            opened.since_begin = false;
+        }
+    }
+
+    fn opened_since_begin(path: &Path) -> bool {
+        OPEN.lock().get(path).is_some_and(|opened| opened.since_begin)
+    }
+
     fn add(&mut self, path: PathBuf) {
-        *OPEN.lock().entry(path.clone()).or_default() += 1;
+        let mut open = OPEN.lock();
+        let opened = open.entry(path.clone()).or_default();
+        opened.mirrors += 1;
+        opened.since_begin = true;
+        drop(open);
         self.0.push(path);
     }
 }
@@ -447,9 +472,9 @@ impl Drop for OpenCopies {
     fn drop(&mut self) {
         let mut open = OPEN.lock();
         for path in &self.0 {
-            if let Some(n) = open.get_mut(path) {
-                *n -= 1;
-                if *n == 0 {
+            if let Some(opened) = open.get_mut(path) {
+                opened.mirrors -= 1;
+                if opened.mirrors == 0 {
                     open.remove(path);
                 }
             }
@@ -576,6 +601,7 @@ pub(crate) fn begin(root: &str, backups: &[String]) -> Result<(), String> {
     for dir in backups {
         let dir = Path::new(dir);
         copy_check::begin(dir);
+        OpenCopies::begin(dir);
         // Written to without its copy: what was found the same once is not
         // known to be now, and is compared again.
         if !crate::core::mvcc::decides_alike(&outcomes, dir).unwrap_or(false)
@@ -1016,13 +1042,20 @@ impl BehindMark {
         let state = MARKS.lock().entry(path.clone()).or_default().clone();
         let mut held = state.lock();
         // Made while the count is held, so a commit that finds the count
-        // already raised also finds the mark already durable.
+        // already raised also finds the mark already durable. A stuck one that
+        // could not be written before is tried again: the copy may be about to
+        // be emptied.
         if held.in_flight == 0
-            && !held.stuck
+            && (!held.stuck || !path.exists())
             && let Err(e) = std::fs::write(&path, b"")
                 .and_then(|()| crate::core::wal::sync_parent_dir(&path))
         {
             error!("could not mark the backup copy {} as behind its primary: {}", path.display(), e);
+            // The next start then has to compare it: at an equal length
+            // nothing else would say that it differs.
+            if let Err(e) = compared::forget(dir) {
+                error!("nor could {} be removed: {e}", dir.join(compared::FILE).display());
+            }
         }
         held.in_flight += 1;
         drop(held);

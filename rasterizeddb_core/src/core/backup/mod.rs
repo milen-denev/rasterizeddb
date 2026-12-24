@@ -504,20 +504,44 @@ fn retention_gate() -> &'static RwLock<()> {
     RETENTION_GATE.get_or_init(|| RwLock::new(()))
 }
 
-/// The snapshots restores of this process are reading: bucket, prefix, id,
-/// one entry for each restore.
-static PINNED: std::sync::Mutex<Vec<(String, String, String)>> = std::sync::Mutex::new(Vec::new());
+/// The snapshots restores of this process are reading, one entry for each
+/// restore.
+static PINNED: std::sync::Mutex<Vec<Pinned>> = std::sync::Mutex::new(Vec::new());
+
+/// Where a pinned snapshot is, and its id. The store with the bucket: a copy
+/// at another provider may have the bucket's name and prefix, and a restore
+/// from one would keep the other from removing anything.
+#[derive(Clone, PartialEq)]
+struct Pinned {
+    host: String,
+    port: u16,
+    bucket: String,
+    prefix: String,
+    id: String,
+}
+
+impl Pinned {
+    fn new(config: &BackupConfig, id: &str) -> Self {
+        Pinned {
+            host: config.endpoint.host.clone(),
+            port: config.endpoint.port,
+            bucket: config.bucket.clone(),
+            prefix: config.normalized_prefix(),
+            id: id.to_string(),
+        }
+    }
+}
 
 /// Keeps this process's retention from removing a snapshot while a restore
 /// reads it. A restore takes as long as its download, and a snapshot removed
 /// under it failed it on the first object that was gone. Part of a
 /// [`pins::ReadPin`], which every process sees.
-struct PinnedSnapshot((String, String, String));
+struct PinnedSnapshot(Pinned);
 
 impl PinnedSnapshot {
     /// Taken under [`retention_gate`].
     fn new(config: &BackupConfig, id: &str) -> Self {
-        let pin = (config.bucket.clone(), config.normalized_prefix(), id.to_string());
+        let pin = Pinned::new(config, id);
         PINNED.lock().unwrap_or_else(|e| e.into_inner()).push(pin.clone());
         PinnedSnapshot(pin)
     }
@@ -534,9 +558,8 @@ impl Drop for PinnedSnapshot {
 
 /// The ids of the snapshots being restored from the backup at `config`.
 fn pinned_snapshots(config: &BackupConfig) -> std::collections::HashSet<String> {
-    let prefix = config.normalized_prefix();
     let pinned = PINNED.lock().unwrap_or_else(|e| e.into_inner());
-    pinned.iter().filter(|(b, p, _)| *b == config.bucket && *p == prefix).map(|(_, _, id)| id.clone()).collect()
+    pinned.iter().filter(|pin| **pin == Pinned::new(config, &pin.id)).map(|pin| pin.id.clone()).collect()
 }
 
 /// Blocks compaction while a snapshot copies files.
