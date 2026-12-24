@@ -63,6 +63,26 @@ async fn an_update_whose_rows_go_to_the_log_in_parts_is_one_statement() {
     ok(&db, &mut reader, "COMMIT").await;
 }
 
+/// The rows of a large RETURNING may lie in a file when the write is through,
+/// and a statement that cannot read them back is undone: it writes new
+/// versions, also where it could overwrite the rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_that_returns_many_rows_overwrites_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::new_named(&dir.path().to_string_lossy(), false, "large_returning").await);
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE n (id INT NOT NULL, v INT NOT NULL)").await;
+    ok(&db, &mut s, "INSERT INTO n SELECT g, g FROM generate_series(1, 6000) g").await;
+    let slots = async || match db.relation("n") {
+        Some(crate::core::database::Relation::Plain(table)) => table.row_slots().await.unwrap(),
+        _ => panic!("no table n"),
+    };
+    let before = slots().await;
+    assert_eq!(ok(&db, &mut s, "UPDATE n SET v = 7 RETURNING id, v").await, 6000);
+    assert!(slots().await >= before + 6000, "{before} slots, then {}", slots().await);
+    assert_eq!(one(&db, &mut s, "SELECT count(*), sum(v) FROM n").await, "6000|42000");
+}
+
 /// The rows a `RETURNING` list is made of are held as few bytes, and past a
 /// size in a file; all of them come back, in the order they were written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

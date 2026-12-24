@@ -1557,6 +1557,11 @@ pub(crate) mod staged_test_hooks {
 /// nothing could take a part of them back.
 const OVERWRITTEN_AT_MOST: usize = 100_000;
 
+/// And one of more rows than this whose rows are collected: those may lie in
+/// a file once they are written. One that cannot be read back fails the
+/// statement, and an overwritten row could not be put back then.
+const COLLECTED_AT_MOST: usize = 4096;
+
 /// Rows written between two looks at the statement's memory and at whether
 /// it is to stop.
 const ROWS_BETWEEN_LOOKS: u64 = 256;
@@ -9134,8 +9139,10 @@ impl<S: StorageIO> Table<S> {
 
         // What the statement holds while it writes, on its account: what is
         // staged goes with each part that is committed, the rest stays.
-        let many = matches.len() > OVERWRITTEN_AT_MOST;
-        let maintained = (matches.len() > 64 && d.maintains_indexes()).then(|| d.maintained_columns());
+        let count = matches.len();
+        let undone = versioned && (may_fail_after_write || (collect.is_some() && count > COLLECTED_AT_MOST));
+        let many = versioned && (undone || count > OVERWRITTEN_AT_MOST);
+        let maintained = (count > 64 && d.maintains_indexes()).then(|| d.maintained_columns());
         let MatchedPointers { chunks, mut held } = matches;
         let (mut staged, mut holding, mut charged) = (0u64, 0u64, 0u64);
 
@@ -9414,7 +9421,7 @@ impl<S: StorageIO> Table<S> {
                         stamped.push(record_pos / ROW_POINTER_RECORD_LEN as u64);
                     }
                     if let Some(collect) = collect.as_deref_mut() {
-                        holding += collect.push(returned_image.as_ref().unwrap_or(&row), versioned);
+                        holding += collect.push(returned_image.as_ref().unwrap_or(&row), undone);
                     }
                     // The old version leaves this partition; the caller's
                     // insert of the merged row is captured where it lands.
@@ -9608,7 +9615,7 @@ impl<S: StorageIO> Table<S> {
                     holding += OwnKeys::HELD;
                 }
                 if let Some(collect) = collect.as_deref_mut() {
-                    holding += collect.push(returned_image.as_ref().unwrap_or(&row), versioned);
+                    holding += collect.push(returned_image.as_ref().unwrap_or(&row), undone);
                 }
                 // The overwrites wait in the log's own list as well.
                 staged += STAGED_OVERWRITE;
@@ -9703,7 +9710,7 @@ impl<S: StorageIO> Table<S> {
                 holding += OwnKeys::HELD;
             }
             if let Some(collect) = collect.as_deref_mut() {
-                holding += collect.push(returned_image.as_ref().unwrap_or(&row), versioned);
+                holding += collect.push(returned_image.as_ref().unwrap_or(&row), undone);
             }
             // As in the DELETE.
             if updated_count % ROWS_BETWEEN_LOOKS == 0
@@ -9720,8 +9727,11 @@ impl<S: StorageIO> Table<S> {
             // stays atomic, since every row written so far is a new version its
             // abort makes invisible, but not after an overwrite in place (see
             // `overwrote_in_place`).
-            let full = staged > staged_at_most() && versioned && crate::core::wal::may_break_transaction(&*d.io_pointers);
-            if !overwrote_in_place && (full || crate::core::wal::should_break_transaction(&*d.io_pointers)) {
+            let full = staged > staged_at_most()
+                && versioned
+                && !overwrote_in_place
+                && crate::core::wal::may_break_transaction(&*d.io_pointers);
+            if full || (!overwrote_in_place && crate::core::wal::should_break_transaction(&*d.io_pointers)) {
                 d.io_pointers.commit_durable(txn).await?;
                 d.apply_pending_filters(&ticket, &mut pending_filters);
                 #[cfg(test)]
