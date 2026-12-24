@@ -19,7 +19,7 @@
 //!    as for any write. What its values read by a query is worked out before
 //!    the first of them (`Run::compute`). `RETURNING` reports each written row,
 //!    `merge_action()` as its action. The target's statement triggers fire once
-//!    around all of them (`trigger_exec::OverClauses`).
+//!    around all of them (`trigger_exec::OverWrites`).
 //!
 //! Row-level security holds each of these statements as it holds a client's
 //! own. A target row the role may read and not write fails the `MERGE`, as in
@@ -1479,7 +1479,7 @@ async fn merge_with_triggers(
         (view_writes::event_of(verb), set)
     });
     let events = if triggers { events.collect() } else { Vec::new() };
-    let fired = match Box::pin(super::trigger_exec::OverClauses::begin(database, state, table, events)).await? {
+    let fired = match Box::pin(super::trigger_exec::OverWrites::begin(database, state, table, events)).await? {
         Ok(fired) => fired,
         Err(e) => return Ok(Err(e)),
     };

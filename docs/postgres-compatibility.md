@@ -1787,9 +1787,9 @@ columnar table, the rows of every query wait in a file.
 them, as in PostgreSQL: its rows wait until the client has sent the last, the
 statement triggers fire once, and the `AFTER … FOR EACH ROW` triggers fire when
 all rows are stored. The rows that wait for their `AFTER` triggers do so in a
-file too. Two kinds of target are still written 500 rows at a time, each a
-statement to the triggers: a partitioned table, and a view with an `INSTEAD OF`
-trigger.
+file too. The same goes for a view with an `INSTEAD OF` trigger and for the
+triggers of a partitioned table's partitions, whose rows are written 500 at a
+time as they come.
 
 An `AFTER` trigger may name the rows of its statement: `REFERENCING OLD TABLE AS o NEW TABLE AS n`, for one
 event, without a column list, on a table. The body and what it runs by

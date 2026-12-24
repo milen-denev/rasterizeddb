@@ -305,3 +305,48 @@ async fn a_merge_fires_its_statement_triggers_once() {
         assert_eq!(logged(&db, &mut s).await, fired, "{sql}");
     }
 }
+
+/// A COPY of more rows than one batch is one statement to the triggers of a
+/// view and of a partitioned table's partitions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_by_batches_is_one_statement_to_the_triggers() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    all(
+        &db,
+        &mut s,
+        &[
+            "CREATE TABLE lg (n serial PRIMARY KEY, m text)",
+            "CREATE TABLE base (id int)",
+            "CREATE VIEW v AS SELECT id FROM base",
+            "CREATE FUNCTION st() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             INSERT INTO lg (m) SELECT TG_WHEN || ' ' || count(*) FROM base; RETURN NULL; END $$",
+            "CREATE FUNCTION ins() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             IF NEW.id % 2 = 0 THEN RETURN NULL; END IF; INSERT INTO base VALUES (NEW.id); RETURN NEW; END $$",
+            "CREATE TRIGGER a BEFORE INSERT ON v FOR EACH STATEMENT EXECUTE FUNCTION st()",
+            "CREATE TRIGGER b AFTER INSERT ON v FOR EACH STATEMENT EXECUTE FUNCTION st()",
+            "CREATE TRIGGER c INSTEAD OF INSERT ON v FOR EACH ROW EXECUTE FUNCTION ins()",
+            "CREATE TABLE pt (id int, v text) PARTITION BY RANGE (id)",
+            "CREATE TABLE p1 PARTITION OF pt FOR VALUES FROM (0) TO (700)",
+            "CREATE TABLE p2 PARTITION OF pt FOR VALUES FROM (700) TO (5000)",
+            "CREATE FUNCTION tot() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             INSERT INTO lg (m) SELECT TG_NAME || ' ' || count(*) || ' ' || sum(id) FROM n; RETURN NULL; END $$",
+            "CREATE FUNCTION rw() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             IF NEW.id IN (1, 1100) THEN INSERT INTO lg (m) SELECT TG_NAME || ' ' || NEW.id || ' of ' || count(*) FROM pt; END IF; \
+             RETURN NULL; END $$",
+            "CREATE TRIGGER s1 AFTER INSERT ON p1 REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION tot()",
+            "CREATE TRIGGER s2 AFTER INSERT ON p2 REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION tot()",
+            "CREATE TRIGGER r1 AFTER INSERT ON p1 FOR EACH ROW EXECUTE FUNCTION rw()",
+            "CREATE TRIGGER r2 AFTER INSERT ON p2 FOR EACH ROW EXECUTE FUNCTION rw()",
+        ],
+    )
+    .await;
+    let lines = (1..=1100).map(|n| format!("{n}\n")).collect::<String>();
+    load(&db, &mut s, "COPY v FROM STDIN", &lines).await.unwrap();
+    assert_eq!(logged(&db, &mut s).await, "BEFORE 0;AFTER 550");
+    load(&db, &mut s, "COPY v FROM STDIN", "").await.unwrap();
+    assert_eq!(logged(&db, &mut s).await, "BEFORE 550;AFTER 550");
+    load(&db, &mut s, "COPY pt (id) FROM STDIN", &lines).await.unwrap();
+    // (699 * 700 / 2, and the rest of 1100 * 1101 / 2.)
+    assert_eq!(logged(&db, &mut s).await, "r1 1 of 1100;r2 1100 of 1100;s1 699 244650;s2 401 360900");
+}

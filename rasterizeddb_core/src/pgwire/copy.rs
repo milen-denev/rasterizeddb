@@ -966,7 +966,29 @@ where
     // a later batch, and PostgreSQL checks the whole COPY at its end.
     // Read to the client's end even after a failure, as the protocol asks.
     // Only in a database with a key onto itself (`may_reference_itself`).
-    let rows = Box::pin(copy_rows(database, state, stream, copy, &columns, &insert_head, &real, copied, unheld.as_ref(), failure));
+    // Those of a partitioned table or a view go on by batches, one statement
+    // to the triggers all the same.
+    let mut over = None;
+    if failure.is_none()
+        && (into_view || database.declared_partitions.contains(&real))
+        && database.has_table(crate::core::rql::triggers::TRIGGER_TABLE)
+    {
+        let insert = vec![(crate::core::rql::triggers::Event::Insert, Vec::new())];
+        match Box::pin(super::trigger_exec::OverWrites::begin(database, state, real.clone(), insert)).await? {
+            Ok(begun) => over = Some(begun),
+            Err((code, message)) => failure = Some((known_code(&code), message)),
+        }
+    }
+    let over = over.as_ref();
+    let rows = Box::pin(async {
+        let rows = Box::pin(copy_rows(database, &mut *state, stream, copy, &columns, &insert_head, &real, copied, unheld.as_ref(), failure));
+        let Some(over) = over else { return rows.await };
+        let (written, mut failure) = over.within(rows).await?;
+        if failure.is_none() && let Err((code, message)) = over.end(database, &mut *state).await? {
+            failure = Some((known_code(&code), message));
+        }
+        Ok((written, failure))
+    });
     let (rows, deferred) = if database.may_reference_itself() {
         match crate::core::rql::executor::statement_foreign_keys_scope(rows).await {
             Ok((rows, deferred)) => (rows, Some(deferred)),

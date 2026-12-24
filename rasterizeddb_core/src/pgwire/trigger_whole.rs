@@ -27,7 +27,7 @@ pub(super) struct StatementTriggers {
     /// one run as another's action.
     ends_here: bool,
     /// The statement has several parts that write (`run_with_clause`,
-    /// `of_partitions`).
+    /// `of_partitions`, [`OverWrites`]).
     several: bool,
     /// What the parts of a `WITH` share.
     parts: Option<std::sync::Arc<Parts>>,
@@ -38,6 +38,10 @@ pub(super) struct StatementTriggers {
     /// foreign key's action waits until all are done, or it would take a row
     /// that one of them is still to count.
     over_partitions: bool,
+    /// Of a statement whose rows are written by many statements, one after
+    /// another (a `MERGE`, a `COPY` by batches): what fires for the statement
+    /// waits aside, so that the rows of all of them are one run of the queue.
+    many_writes: bool,
 }
 
 /// What the parts of a `WITH` share, each of which reads as if it were alone.
@@ -83,6 +87,12 @@ struct Whole {
     rows: Option<HeldWire>,
     /// Those its triggers read by the names of a `REFERENCING`.
     changed: Vec<transition_tables::SharedRows>,
+    /// The [`Later::Table`]s of one of `many_writes`, until its rows are
+    /// written.
+    aside: Vec<Later>,
+    /// The triggers and the fields the queue's rows name, each kept once.
+    row_triggers: Vec<std::sync::Arc<(TriggerDef, PlBlock)>>,
+    row_fields: Vec<std::sync::Arc<Vec<crate::core::row::schema::SchemaField>>>,
     /// How many of them are actions.
     acting: usize,
     checks: crate::core::rql::executor::ChecksLeft,
@@ -177,27 +187,28 @@ pub(super) fn merge_sets(table: &str, columns: &[String]) -> bool {
     asked.unwrap_or(false)
 }
 
-/// What the writes of a `MERGE` have in common: the statement triggers of its
-/// target fire once for each event its clauses may do, rows or none, and the
-/// `AFTER` triggers of its rows once all are written.
-pub(in crate::pgwire) struct OverClauses {
+/// What the writes of a `MERGE`, or of a `COPY` by batches, have in common:
+/// the statement triggers of the target fire once for each event the clauses
+/// may do, rows or none, and the `AFTER` triggers of the rows once all are
+/// written.
+pub(in crate::pgwire) struct OverWrites {
     fired: StatementTriggers,
     /// The table, or the view whose triggers write, and its triggers.
     table: String,
     all: Triggers,
     fields: Vec<crate::core::row::schema::SchemaField>,
-    /// What the clauses do, in PostgreSQL's order, and the columns they set.
+    /// What the statement does, in PostgreSQL's order, and the columns it sets.
     events: Vec<(Event, Vec<String>)>,
 }
 
-impl OverClauses {
+impl OverWrites {
     /// Fires the `BEFORE` statement triggers of `table`.
     pub(in crate::pgwire) async fn begin(
         database: &Arc<Database>,
         state: &mut SessionState,
         table: String,
         events: Vec<(Event, Vec<String>)>,
-    ) -> io::Result<Result<OverClauses, Failure>> {
+    ) -> io::Result<Result<OverWrites, Failure>> {
         let of: Vec<Event> = events.iter().map(|(event, _)| *event).collect();
         let suppressed = state.triggers_suppressed.iter().any(|t| *t == table);
         let all = if !suppressed && !of.is_empty() && triggers::may_have_triggers(database, &table).await {
@@ -212,7 +223,9 @@ impl OverClauses {
             true => Vec::new(),
             false => database.schema_view(&table).map(|view| visible_fields(view.schema())).unwrap_or_default(),
         };
-        let fired = StatementTriggers { several: true, ..StatementTriggers::of_statement() };
+        let outer = StatementTriggers::of_statement();
+        // (In a part of a `WITH` the parts' own order holds.)
+        let fired = StatementTriggers { several: true, many_writes: outer.parts.is_none(), ..outer };
         if !all.is_empty() {
             fired.whole.lock().sets = events.iter().find(|(event, _)| *event == Event::Update).map(|(_, set)| (table.clone(), set.clone()));
             let held = Held::internal(state);
@@ -222,10 +235,10 @@ impl OverClauses {
                 return Ok(Err(e));
             }
         }
-        Ok(Ok(OverClauses { fired, table, all, fields, events }))
+        Ok(Ok(OverWrites { fired, table, all, fields, events }))
     }
 
-    /// Runs `writes`, those of the clauses.
+    /// Runs `writes`, the statement's.
     pub(in crate::pgwire) fn within<F: std::future::Future>(&self, writes: F) -> impl std::future::Future<Output = F::Output> + use<F> {
         self.fired.within(writes)
     }
@@ -319,6 +332,7 @@ impl StatementTriggers {
                     parts: None,
                     apart: false,
                     over_partitions: false,
+                    many_writes: false,
                 }
             }
         }
@@ -335,10 +349,43 @@ impl StatementTriggers {
         StatementTriggers { several: true, over_partitions: true, ..StatementTriggers::of_statement() }
     }
 
-    /// Whether it is written by one statement after another, no parts of a
-    /// `WITH`.
-    pub(super) fn is_made_of_writes(&self) -> bool {
-        self.several && self.parts.is_none()
+    /// Whether more statements may write rows of it.
+    pub(super) fn has_many_writes(&self) -> bool {
+        self.many_writes
+    }
+
+    /// The `AFTER` row triggers among `all`, and `fields`, as the queue keeps
+    /// them: the same ones for each write of a statement that has many.
+    pub(super) fn for_rows(
+        &self,
+        all: &[(TriggerDef, PlBlock)],
+        fields: &[crate::core::row::schema::SchemaField],
+    ) -> (Vec<std::sync::Arc<(TriggerDef, PlBlock)>>, std::sync::Arc<Vec<crate::core::row::schema::SchemaField>>) {
+        let after = || all.iter().filter(|(t, _)| t.row_level && t.timing == Timing::After);
+        if after().next().is_none() {
+            return Default::default();
+        }
+        let mut whole = self.whole.lock();
+        let whole = &mut *whole;
+        let triggers = after()
+            .map(|trigger| match whole.row_triggers.iter().find(|t| ***t == *trigger) {
+                Some(known) => known.clone(),
+                None => {
+                    let new = std::sync::Arc::new(trigger.clone());
+                    whole.row_triggers.push(new.clone());
+                    new
+                }
+            })
+            .collect();
+        let fields = match whole.row_fields.iter().find(|f| f.as_slice() == fields) {
+            Some(known) => known.clone(),
+            None => {
+                let new = std::sync::Arc::new(fields.to_vec());
+                whole.row_fields.push(new.clone());
+                new
+            }
+        };
+        (triggers, fields)
     }
 
     /// Runs `part`, a statement this one is made of.
@@ -438,15 +485,23 @@ impl StatementTriggers {
         }
         let mut whole = self.whole.lock();
         let changed = transition_tables::of_write(&mut whole.changed, table, event, &after);
-        whole.later.retain(|l| !matches!(l, Later::Table { table: t, event: e, .. } if *e == event && t == table));
-        whole.later.push_back(Later::Table {
+        let same = |l: &Later| matches!(l, Later::Table { table: t, event: e, .. } if *e == event && t == table);
+        let whole = &mut *whole;
+        let last = Later::Table {
             table: table.to_string(),
             event,
             assigned: assigned.to_vec(),
             fields: fields.to_vec(),
             after,
             changed,
-        });
+        };
+        if self.many_writes {
+            whole.aside.retain(|l| !same(l));
+            whole.aside.push(last);
+        } else {
+            whole.later.retain(|l| !same(l));
+            whole.later.push_back(last);
+        }
     }
 
     /// The rows a write of `event` to `table`, whose triggers are `all`, adds
@@ -531,6 +586,11 @@ impl StatementTriggers {
     async fn run_later(&self, database: &Arc<Database>, state: &mut SessionState) -> io::Result<Result<(), Failure>> {
         if let Err(e) = Box::pin(self.check(database, state, false)).await {
             return Ok(Err(e));
+        }
+        {
+            let mut whole = self.whole.lock();
+            let whole = &mut *whole;
+            whole.later.extend(whole.aside.drain(..));
         }
         loop {
             let (next, acting, row) = {
@@ -775,7 +835,8 @@ async fn act(
     action: &HeldAction,
     fired: &StatementTriggers,
 ) -> io::Result<Result<(), Failure>> {
-    let outer = StatementTriggers { several: false, parts: None, apart: false, over_partitions: false, ..fired.clone() };
+    let outer =
+        StatementTriggers { several: false, parts: None, apart: false, over_partitions: false, many_writes: false, ..fired.clone() };
     let run = RUN_FOR.scope(Some(outer), fresh(Box::pin(run_whole(database, state, &action.statement, &[], true))));
     if let Err(e) = run.await? {
         return Ok(Err(e));

@@ -34,7 +34,7 @@ use crate::core::rql::triggers::{self, Event, PlBlock, PlStmt, Timing, TriggerDe
 mod trigger_whole;
 pub(super) use trigger_whole::{
     alone as with_alone, clause as with_clause, close_mark, constant as with_constant, definition as with_definition, open_mark, parts_write_a_parent,
-    run_with_clause, with_before, OverClauses,
+    run_with_clause, with_before, OverWrites,
 };
 #[path = "trigger_upsert.rs"]
 mod trigger_upsert;
@@ -3488,14 +3488,9 @@ async fn fire_write(
     let mut put_off = 0usize;
     // The `AFTER` row triggers, which fire once the statement's rows are
     // written, and the fields they read a row by.
-    let after_rows: Vec<std::sync::Arc<(TriggerDef, PlBlock)>> = all
-        .iter()
-        .filter(|(t, _)| t.row_level && t.timing == Timing::After)
-        .map(|trigger| std::sync::Arc::new(trigger.clone()))
-        .collect();
-    let after_fields = std::sync::Arc::new(if after_rows.is_empty() { Vec::new() } else { fields.to_vec() });
+    let (after_rows, after_fields) = fired.for_rows(all, fields);
     // The actions of one row's keys wait for its triggers' turn.
-    let hold_all = (!after_rows.is_empty() && (work.len() + proposed.left() > 1 || fired.is_made_of_writes())) || fired.holds();
+    let hold_all = (!after_rows.is_empty() && (work.len() + proposed.left() > 1 || fired.has_many_writes())) || fired.holds();
     // Where the rows are kept that triggers read by a name, for each event.
     let changed: Vec<(Event, Option<transition_tables::SharedRows>)> =
         events.iter().map(|(event, _)| (*event, fired.changed(table, *event, all))).collect();
@@ -5293,7 +5288,8 @@ impl Copied {
     /// For a `COPY` of `columns` into `table`; `None` where no trigger fires
     /// for it.
     pub(super) async fn into(database: &Arc<Database>, state: &SessionState, table: &str, columns: Vec<String>) -> Option<Copied> {
-        // (A partitioned table's rows go to its partitions a batch at a time.)
+        // (A partitioned table's rows go to its partitions a batch at a time,
+        // all of them within one [`OverWrites`].)
         if !triggers::may_have_triggers(database, table).await || database.declared_partitions.contains(table) {
             return None;
         }
