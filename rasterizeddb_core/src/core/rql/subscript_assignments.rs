@@ -564,11 +564,11 @@ fn rewrite_inserts(
                 return Err(("0A000", message.to_string()));
             }
         }
-        let names: Vec<String> = (1..=items.len()).map(|n| format!("__rdb_g{n}")).collect();
+        let names: Vec<String> = (1..=items.len()).map(|n| format!("__given{n}")).collect();
         let types = columns_of(query).filter(|t| t.len() == items.len());
         let given = |n: usize| Given { value: names[n].as_str(), constant: false, query: false };
         let typed = |n: usize| types.as_ref().and_then(|t| t[n]);
-        let over = format!("SELECT {} FROM ({query}) AS __rdb_given({})", row_of(&text, &table, &listed, checks, &given, &typed)?, names.join(", "));
+        let over = format!("SELECT {} FROM ({query}) AS __given({})", row_of(&text, &table, &listed, checks, &given, &typed)?, names.join(", "));
         edits.push((text.t[from].start, text.t[end - 1].end, over));
     }
     Ok((!edits.is_empty()).then(|| with_edits(sql, edits)))
@@ -632,8 +632,8 @@ mod tests {
         );
         assert_eq!(
             made("INSERT INTO t (id, arr[1:2][1]) SELECT n, v FROM u ON CONFLICT DO NOTHING").unwrap().unwrap(),
-            "INSERT INTO t (id, arr) SELECT __rdb_g1, __rdb_array_assign_slice(NULL, (__rdb_g2)::integer[], true, 1, true, 2, true, 1, true, 1) \
-             FROM (SELECT n, v FROM u) AS __rdb_given(__rdb_g1, __rdb_g2) ON CONFLICT DO NOTHING",
+            "INSERT INTO t (id, arr) SELECT __given1, __rdb_array_assign_slice(NULL, (__given2)::integer[], true, 1, true, 2, true, 1, true, 1) \
+             FROM (SELECT n, v FROM u) AS __given(__given1, __given2) ON CONFLICT DO NOTHING",
         );
         assert_eq!(made("INSERT INTO t (id, arr[1], arr) VALUES (1, 2, '{3}')").unwrap_err().0, "42701");
         assert_eq!(made("INSERT INTO t (id, arr[1]) VALUES (1)").unwrap_err().0, "42601");

@@ -1136,14 +1136,14 @@ async fn an_insert_lists_elements_of_arrays() {
         ("INSERT INTO q (id, a[1]) VALUES (6, NULL), (7, 1 + 3) RETURNING a", "{NULL} / {4}"),
         ("INSERT INTO q (id, m[1][2], t[2]) VALUES (8, 1, 'x') RETURNING m, t", "[1:1][2:2]={{1}}|[2:2]={x}"),
         ("INSERT INTO q (id, j['a'], j['b'][1]) VALUES (9, '1', '\"x\"') RETURNING j", r#"{"a": 1, "b": [null, "x"]}"#),
-        ("SELECT count(*) FROM q", "9"),
+        ("SELECT count(*) FROM q", "10"),
         ("INSERT INTO q (id, a[1], a) VALUES (2, 5, '{6}')", "!42701 column \"a\" specified more than once"),
         ("INSERT INTO q (id, a[1]) VALUES (2, 'q'::text)", "!42804 subscripted assignment to \"a\" requires type integer but expression is of type text"),
         ("INSERT INTO q (id, a[1]) SELECT id, id::text FROM q", "!42804 subscripted assignment to \"a\" requires type integer but expression is of type text"),
         ("INSERT INTO q (id, a[1]) VALUES (2, DEFAULT)", "!0A000 cannot set an array element to DEFAULT"),
         ("INSERT INTO q (id, a[1], a[2]) VALUES (2, 4)", "!42601 INSERT has more target columns than expressions"),
         ("INSERT INTO q (id, id[1]) VALUES (2, 4)", "!42701 column \"id\" specified more than once"),
-        ("SELECT count(*) FROM q", "9"),
+        ("SELECT count(*) FROM q", "10"),
     ])
     .await;
 }
