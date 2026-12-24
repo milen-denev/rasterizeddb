@@ -20,6 +20,9 @@ pub(crate) mod catalog;
 pub(crate) mod cursors;
 pub(crate) mod conn;
 pub(crate) mod fulltext;
+// (Until `conn` keeps its cursors' rows there.)
+#[allow(dead_code)]
+pub(crate) mod kept_rows;
 pub(crate) mod lex;
 pub(crate) mod merge;
 pub(crate) mod openjson;
