@@ -1167,6 +1167,7 @@ async fn an_array_starts_where_it_says() {
         ("SELECT array_lower(a, 1), array_upper(a, 1), array_length(a, 1), array_dims(a), array_dims(m), cardinality(m) FROM la WHERE id = 1", "2|4|3|[2:4]|[1:2][1:3]|6"),
         ("SELECT array_position(a, 2), array_position(a, 2, 4), array_positions(a, 1) FROM la WHERE id = 1", "3|NULL|{2}"),
         ("SELECT a || 4, 4 || a, a || '[7:8]={8,9}'::int[], '{}'::int[] || a FROM la WHERE id = 1", "[2:5]={1,2,3,4}|[2:5]={4,1,2,3}|[2:6]={1,2,3,8,9}|[2:4]={1,2,3}"),
+        ("SELECT NULL::int || a, 0 || (4 || a), (4 || a)[2], 4 || '{}'::int[] FROM la WHERE id = 1", "[2:5]={NULL,1,2,3}|[2:6]={0,4,1,2,3}|4|{4}"),
         ("SELECT array_append(a, 9), array_prepend(9, a), array_remove(a, 2), array_replace(a, 2, 5), trim_array(a, 1) FROM la WHERE id = 1", "[2:5]={1,2,3,9}|[2:5]={9,1,2,3}|[2:3]={1,3}|[2:4]={1,5,3}|{1,2}"),
         ("SELECT array_reverse(a), array_sort(a, true), a::text, a::text[], a::text::int[], array_to_string(a, ',') FROM la WHERE id = 1", "[2:4]={3,2,1}|[2:4]={3,2,1}|[2:4]={1,2,3}|[2:4]={1,2,3}|[2:4]={1,2,3}|1,2,3"),
         ("SELECT x.a = y.a, x.a > y.a, x.a @> y.a FROM la x, la y WHERE x.id = 1 AND y.id = 2", "f|t|t"),
