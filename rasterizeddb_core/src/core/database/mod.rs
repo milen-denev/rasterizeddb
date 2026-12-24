@@ -8073,13 +8073,13 @@ async fn process_native_request_for(
             );
         };
         let inner = inner.to_vec();
-        return with_sqlstate(
+        // Of an erased type, as in `run_native_query_in`.
+        let running: std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send + '_>> =
             Box::pin(crate::pgwire::with_session_cancel(
                 registration.session(),
                 process_native_request_plain(context, principal, session, inner, notices),
-            ))
-            .await,
-        );
+            ));
+        return with_sqlstate(running.await);
     }
     with_sqlstate(process_native_request_plain(context, principal, session, request_vec, notices).await)
 }
