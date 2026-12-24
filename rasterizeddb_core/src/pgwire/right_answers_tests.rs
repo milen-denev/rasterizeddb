@@ -852,3 +852,362 @@ async fn a_partitioned_tables_constraint_is_set_for_its_partitions() {
         assert_eq!(code_or_rows(&db, &mut s, sql).await, answer, "{sql}");
     }
 }
+
+/// The roles of the tests below: what `boss` makes, `mgr` has views of, that
+/// `rd` and `no` read.
+async fn readers(db: &Arc<Database>, s: &mut Session) {
+    for sql in [
+        "CREATE ROLE boss LOGIN PASSWORD 'pw'",
+        "CREATE ROLE mgr LOGIN PASSWORD 'pw'",
+        "CREATE ROLE rd LOGIN PASSWORD 'pw'",
+        "CREATE ROLE no LOGIN PASSWORD 'pw'",
+        "GRANT CREATE ON SCHEMA public TO boss, mgr",
+    ] {
+        ok(db, s, sql).await;
+    }
+}
+
+const BOSS: Option<&str> = Some("boss");
+const MGR: Option<&str> = Some("mgr");
+const RD: Option<&str> = Some("rd");
+const NO: Option<&str> = Some("no");
+
+/// The table `f`, two of whose three rows a policy lets be read, and `lines`.
+async fn held_table(db: &Arc<Database>, s: &mut Session) {
+    readers(db, s).await;
+    asked_as(db, s, &[
+        (BOSS, "CREATE TABLE f (id int PRIMARY KEY, who text)", ""),
+        (BOSS, "INSERT INTO f VALUES (1, 'mgr'), (2, 'rd'), (3, 'mgr')", ""),
+        (BOSS, "CREATE TABLE lines (f int, n int)", ""),
+        (BOSS, "INSERT INTO lines VALUES (1, 10), (1, 20), (2, 30), (3, 40)", ""),
+        (BOSS, "GRANT SELECT, UPDATE ON f, lines TO mgr", ""),
+        (BOSS, "GRANT SELECT ON f TO rd", ""),
+        (BOSS, "ALTER TABLE f ENABLE ROW LEVEL SECURITY", ""),
+        (BOSS, "CREATE POLICY w ON f USING (who = 'mgr')", ""),
+    ])
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_policy_held_for_a_views_owner_calls_functions_as_the_reader() {
+    let db = db().await;
+    let mut s = session(&db);
+    readers(&db, &mut s).await;
+    asked_as(&db, &mut s, &[
+        (BOSS, "CREATE TABLE tenants (role text, tenant int, PRIMARY KEY (role, tenant))", ""),
+        (BOSS, "INSERT INTO tenants VALUES ('mgr', 1), ('mgr', 2), ('mgr', 3), ('rd', 1)", ""),
+        (BOSS, "GRANT SELECT ON tenants TO mgr, rd, no", ""),
+        (BOSS, "ALTER TABLE tenants ENABLE ROW LEVEL SECURITY", ""),
+        (BOSS, "CREATE POLICY own ON tenants USING (role = current_user)", ""),
+        (
+            BOSS,
+            "CREATE FUNCTION has_tenant(t int) RETURNS boolean LANGUAGE sql STABLE AS \
+             'SELECT EXISTS (SELECT 1 FROM tenants WHERE tenant = t)'",
+            "",
+        ),
+        (BOSS, "REVOKE EXECUTE ON FUNCTION has_tenant(int) FROM PUBLIC", ""),
+        (BOSS, "GRANT EXECUTE ON FUNCTION has_tenant(int) TO mgr, rd", ""),
+        (BOSS, "CREATE TABLE docs (id int PRIMARY KEY, tenant int)", ""),
+        (BOSS, "INSERT INTO docs VALUES (1, 1), (2, 2), (3, 3)", ""),
+        (BOSS, "GRANT SELECT ON docs TO mgr", ""),
+        (BOSS, "ALTER TABLE docs ENABLE ROW LEVEL SECURITY", ""),
+        (BOSS, "CREATE POLICY t ON docs USING (has_tenant(tenant))", ""),
+        (BOSS, "CREATE TABLE named (id int PRIMARY KEY)", ""),
+        (BOSS, "INSERT INTO named VALUES (1), (2), (3)", ""),
+        (BOSS, "CREATE TABLE lists (id int PRIMARY KEY)", ""),
+        (BOSS, "INSERT INTO lists VALUES (1), (2)", ""),
+        (BOSS, "GRANT SELECT ON named, lists TO mgr", ""),
+        (BOSS, "ALTER TABLE named ENABLE ROW LEVEL SECURITY", ""),
+        (BOSS, "CREATE POLICY l ON named USING (id IN (SELECT id FROM lists))", ""),
+        (MGR, "CREATE VIEW mine AS SELECT id FROM docs", ""),
+        (MGR, "CREATE VIEW listed AS SELECT id FROM named", ""),
+        (MGR, "GRANT SELECT ON mine, listed TO rd, no", ""),
+    ])
+    .await;
+    asked_as(&db, &mut s, &[
+        (MGR, "SELECT id FROM docs ORDER BY id", "1;2;3"),
+        (MGR, "SELECT id FROM mine ORDER BY id", "1;2;3"),
+        // The function reads `tenants` as who reads the view.
+        (RD, "SELECT id FROM mine ORDER BY id", "1"),
+        (None, "SELECT id FROM mine ORDER BY id", "1;2;3"),
+        // And is that role's to be allowed.
+        (NO, "SELECT id FROM mine ORDER BY id", "42501"),
+        // What the policy names itself is the view's owner's to read.
+        (NO, "SELECT id FROM listed ORDER BY id", "1;2"),
+        (NO, "SELECT id FROM lists", "42501"),
+        (BOSS, "REVOKE SELECT ON tenants FROM rd", ""),
+        (RD, "SELECT id FROM mine ORDER BY id", "42501"),
+        (MGR, "SELECT id FROM mine ORDER BY id", "1;2;3"),
+    ])
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_whose_owner_no_policy_holds_reads_the_table_itself() {
+    let db = db().await;
+    let mut s = session(&db);
+    held_table(&db, &mut s).await;
+    asked_as(&db, &mut s, &[
+        (BOSS, "CREATE VIEW sums AS SELECT f.id, who, sum(n) AS n FROM f JOIN lines ON f.id = lines.f GROUP BY f.id", ""),
+        (BOSS, "CREATE VIEW vers AS SELECT id, xmin::text <> '' AS has FROM f", ""),
+        (BOSS, "CREATE VIEW oids AS SELECT id, tableoid::regclass::text AS t FROM f", ""),
+        (BOSS, "CREATE VIEW onlys AS SELECT x.a, b FROM ONLY (f) AS x(a, b)", ""),
+        (BOSS, "CREATE VIEW joined AS SELECT id, n FROM f JOIN (SELECT f AS id, n FROM lines) l USING (id)", ""),
+        (BOSS, "CREATE VIEW withs AS WITH f AS (SELECT 9 AS id) SELECT id FROM f", ""),
+        (BOSS, "CREATE VIEW lk AS SELECT id FROM f FOR UPDATE", ""),
+        (BOSS, "CREATE VIEW alls AS SELECT id FROM f", ""),
+        (BOSS, "GRANT SELECT ON sums, vers, oids, onlys, joined, withs, lk, alls TO rd", ""),
+    ])
+    .await;
+    for reader in [RD, None] {
+        asked_as(&db, &mut s, &[
+            (reader, "SELECT * FROM sums ORDER BY id", "1|mgr|30;2|rd|30;3|mgr|40"),
+            (reader, "SELECT count(*) FROM vers WHERE has", "3"),
+            (reader, "SELECT * FROM oids ORDER BY id", "1|f;2|f;3|f"),
+            (reader, "SELECT * FROM onlys ORDER BY a", "1|mgr;2|rd;3|mgr"),
+            (reader, "SELECT * FROM joined ORDER BY id, n", "1|10;1|20;2|30;3|40"),
+            (reader, "SELECT * FROM withs", "9"),
+            (reader, "SELECT * FROM lk ORDER BY id", "1;2;3"),
+            // The reader's own item of the table's name is not the table.
+            (reader, "WITH f AS (SELECT 7 AS id) SELECT f.id, v.id FROM f, alls v ORDER BY v.id", "7|1;7|2;7|3"),
+        ])
+        .await;
+    }
+    // Read by its name it is held to the reader's policies all the same.
+    asked_as(&db, &mut s, &[
+        (RD, "SELECT count(*) FROM f", "2"),
+        (RD, "SELECT count(*) FROM vers v JOIN f ON f.id = v.id", "2"),
+    ])
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_whose_owner_is_held_has_the_tables_key_and_system_columns() {
+    let db = db().await;
+    let mut s = session(&db);
+    held_table(&db, &mut s).await;
+    asked_as(&db, &mut s, &[
+        (MGR, "CREATE VIEW hsums AS SELECT f.id, who, sum(n) AS n FROM f JOIN lines ON f.id = lines.f GROUP BY f.id", ""),
+        (MGR, "CREATE VIEW hvers AS SELECT id, xmin::text <> '' AS has FROM f", ""),
+        (MGR, "CREATE VIEW hoids AS SELECT id, tableoid::regclass::text AS t FROM f", ""),
+        (MGR, "CREATE VIEW hlk AS SELECT id FROM f FOR UPDATE", ""),
+        (MGR, "GRANT SELECT ON hsums, hvers, hoids, hlk TO rd", ""),
+    ])
+    .await;
+    for reader in [RD, None] {
+        asked_as(&db, &mut s, &[
+            (reader, "SELECT * FROM hsums ORDER BY id", "1|mgr|30;3|mgr|40"),
+            (reader, "SELECT count(*) FROM hvers WHERE has", "2"),
+            (reader, "SELECT * FROM hoids ORDER BY id", "1|f;3|f"),
+            (reader, "SELECT * FROM hlk ORDER BY id", "1;3"),
+        ])
+        .await;
+    }
+    // A column that the key does not name is refused as ever.
+    asked_as(&db, &mut s, &[(MGR, "SELECT who, id FROM f GROUP BY who", "42803")]).await;
+    // Once a row has a version of its own, more than a smallint holds.
+    asked_as(&db, &mut s, &[
+        (MGR, "UPDATE f SET who = who", ""),
+        (RD, "SELECT count(*) FROM hvers WHERE has", "2"),
+    ])
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_of_a_partitioned_table_tells_each_rows_partition() {
+    let db = db().await;
+    let mut s = session(&db);
+    readers(&db, &mut s).await;
+    asked_as(&db, &mut s, &[
+        (BOSS, "CREATE TABLE pt (id int, who text, PRIMARY KEY (id)) PARTITION BY RANGE (id)", ""),
+        (BOSS, "CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10)", ""),
+        (BOSS, "CREATE TABLE pt2 PARTITION OF pt FOR VALUES FROM (10) TO (20)", ""),
+        (BOSS, "INSERT INTO pt VALUES (1, 'mgr'), (2, 'rd'), (11, 'mgr'), (12, 'rd')", ""),
+        (BOSS, "GRANT SELECT ON pt TO mgr, rd", ""),
+        (BOSS, "ALTER TABLE pt ENABLE ROW LEVEL SECURITY", ""),
+        (BOSS, "CREATE POLICY w ON pt USING (who = 'mgr')", ""),
+        (BOSS, "CREATE VIEW po AS SELECT id, tableoid::regclass::text AS t FROM pt", ""),
+        (BOSS, "CREATE VIEW pw AS SELECT * FROM pt", ""),
+        (BOSS, "GRANT SELECT ON po, pw TO rd", ""),
+        (MGR, "CREATE VIEW hpo AS SELECT id, tableoid::regclass::text AS t FROM pt", ""),
+        (MGR, "CREATE VIEW hpw AS SELECT * FROM pt", ""),
+        (MGR, "GRANT SELECT ON hpo, hpw TO rd", ""),
+    ])
+    .await;
+    for reader in [RD, None] {
+        asked_as(&db, &mut s, &[
+            (reader, "SELECT * FROM po ORDER BY id", "1|pt1;2|pt1;11|pt2;12|pt2"),
+            (reader, "SELECT id FROM pw WHERE id > 5 ORDER BY id", "11;12"),
+            (reader, "SELECT * FROM hpo ORDER BY id", "1|pt1;11|pt2"),
+            (reader, "SELECT * FROM hpw WHERE id > 5", "11|mgr"),
+        ])
+        .await;
+    }
+    asked_as(&db, &mut s, &[(RD, "SELECT count(*) FROM pt", "2")]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_that_locks_its_rows_locks_them_in_the_table() {
+    let db = db().await;
+    let mut s = session(&db);
+    let mut other = session(&db);
+    held_table(&db, &mut s).await;
+    asked_as(&db, &mut s, &[
+        (BOSS, "CREATE VIEW lk AS SELECT id FROM f WHERE id < 3 FOR UPDATE", ""),
+        (MGR, "CREATE VIEW hlk AS SELECT id FROM f WHERE id < 3 FOR UPDATE", ""),
+        (BOSS, "GRANT SELECT ON lk TO rd", ""),
+        (MGR, "GRANT SELECT ON hlk TO rd", ""),
+    ])
+    .await;
+    // What each locks: all it gives, and no row that it hides.
+    for (view, locked, free) in [("lk", &[1, 2][..], &[3][..]), ("hlk", &[1][..], &[2, 3][..])] {
+        asked_as(&db, &mut s, &[(RD, "BEGIN", "")]).await;
+        act_as(&mut s, RD);
+        ok(&db, &mut s, &format!("SELECT id FROM {view}")).await;
+        act_as(&mut other, None);
+        for (ids, answer) in [(locked, "55P03"), (free, "")] {
+            for id in ids {
+                let sql = format!("SELECT id FROM f WHERE id = {id} FOR UPDATE NOWAIT");
+                let answer = if answer.is_empty() { id.to_string() } else { answer.to_string() };
+                assert_eq!(code_or_rows(&db, &mut other, &sql).await, answer, "{view}: {sql}");
+            }
+        }
+        ok(&db, &mut s, "ROLLBACK").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn alter_table_sets_a_views_options() {
+    let db = db().await;
+    let mut s = session(&db);
+    held_table(&db, &mut s).await;
+    asked_as(&db, &mut s, &[
+        (MGR, "CREATE VIEW opt AS SELECT id FROM f", ""),
+        (MGR, "GRANT SELECT ON opt TO rd", ""),
+        (BOSS, "REVOKE SELECT ON f FROM rd", ""),
+        (RD, "SELECT count(*) FROM opt", "2"),
+        (RD, "ALTER TABLE opt SET (security_invoker = true)", "42501"),
+        (RD, "SELECT count(*) FROM opt", "2"),
+        (MGR, "ALTER TABLE opt SET (security_invoker = true)", ""),
+        (RD, "SELECT count(*) FROM opt", "42501"),
+        (MGR, "ALTER TABLE opt SET (fillfactor = 10)", "22023"),
+        (MGR, "ALTER TABLE opt RESET (security_invoker)", ""),
+        (RD, "SELECT count(*) FROM opt", "2"),
+    ])
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_security_definer_function_reads_as_its_owner_wherever_it_is_called() {
+    let db = db().await;
+    let mut s = session(&db);
+    held_table(&db, &mut s).await;
+    asked_as(&db, &mut s, &[
+        (MGR, "CREATE FUNCTION sd() RETURNS bigint LANGUAGE sql STABLE SECURITY DEFINER AS 'SELECT count(*) FROM f'", ""),
+        (
+            MGR,
+            "CREATE FUNCTION sdrows() RETURNS TABLE (id int, me text) LANGUAGE sql STABLE SECURITY DEFINER AS \
+             'SELECT id, current_user::text FROM f'",
+            "",
+        ),
+        (MGR, "CREATE VIEW vsd AS SELECT sd() AS n", ""),
+        (MGR, "CREATE FUNCTION inv() RETURNS bigint LANGUAGE sql STABLE AS 'SELECT count(*) FROM f'", ""),
+        (MGR, "CREATE VIEW vinv AS SELECT inv() AS n", ""),
+        (MGR, "GRANT SELECT ON vsd, vinv TO rd", ""),
+        (BOSS, "REVOKE SELECT ON f FROM rd", ""),
+    ])
+    .await;
+    for reader in [RD, None] {
+        asked_as(&db, &mut s, &[
+            (reader, "SELECT sd()", "2"),
+            (reader, "SELECT * FROM sd()", "2"),
+            (reader, "SELECT n FROM vsd", "2"),
+            (reader, "SELECT * FROM sdrows() ORDER BY id", "1|mgr;3|mgr"),
+        ])
+        .await;
+    }
+    // One that is not is its caller's.
+    asked_as(&db, &mut s, &[
+        (None, "SELECT n FROM vinv", "3"),
+        (RD, "SELECT n FROM vinv", "42501"),
+        (BOSS, "REVOKE SELECT ON f FROM mgr", ""),
+        (None, "SELECT sd()", "42501"),
+        (None, "SELECT n FROM vsd", "42501"),
+        (None, "SELECT inv()", "3"),
+    ])
+    .await;
+}
+
+/// PostgreSQL works the value out with the policies (1|2|2). Here the default
+/// is refused, and a value that ignores them never stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_default_that_reads_a_held_view_is_refused_for_a_superuser_too() {
+    let db = db().await;
+    let mut s = session(&db);
+    held_table(&db, &mut s).await;
+    asked_as(&db, &mut s, &[
+        (MGR, "CREATE VIEW hcount AS SELECT count(*) AS n FROM f", ""),
+        (BOSS, "CREATE VIEW fcount AS SELECT count(*) AS n FROM f", ""),
+        (None, "CREATE FUNCTION seen() RETURNS bigint LANGUAGE sql STABLE AS 'SELECT n FROM hcount'", ""),
+        (None, "CREATE FUNCTION seen_d() RETURNS bigint LANGUAGE sql STABLE SECURITY DEFINER AS 'SELECT n FROM hcount'", ""),
+        (None, "CREATE FUNCTION all_f() RETURNS bigint LANGUAGE sql STABLE AS 'SELECT n FROM fcount'", ""),
+        (None, "CREATE TABLE took (id int, n bigint DEFAULT seen())", ""),
+        (None, "CREATE TABLE took_d (id int, n bigint DEFAULT seen_d())", ""),
+        (None, "CREATE TABLE took_all (id int, n bigint DEFAULT all_f())", ""),
+        (None, "GRANT INSERT, SELECT ON took_d TO rd", ""),
+    ])
+    .await;
+    asked_as(&db, &mut s, &[
+        (None, "INSERT INTO took (id) VALUES (1)", "0A000"),
+        (None, "INSERT INTO took_d (id) VALUES (1)", "0A000"),
+        (RD, "INSERT INTO took_d (id) VALUES (1)", "0A000"),
+        (None, "INSERT INTO took VALUES (1, 5)", ""),
+        (None, "SELECT * FROM took", "1|5"),
+        // No policy holds the owner of this one.
+        (None, "INSERT INTO took_all (id) VALUES (1)", ""),
+        (None, "SELECT * FROM took_all", "1|3"),
+    ])
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_superuser_reads_a_view_with_its_owners_privileges() {
+    let db = db().await;
+    let mut s = session(&db);
+    held_table(&db, &mut s).await;
+    asked_as(&db, &mut s, &[
+        (BOSS, "CREATE VIEW vb AS SELECT id FROM f", ""),
+        (MGR, "CREATE VIEW vm AS SELECT id FROM f", ""),
+        (MGR, "CREATE VIEW vi WITH (security_invoker = true) AS SELECT id FROM f", ""),
+        (None, "CREATE VIEW vs AS SELECT id FROM f", ""),
+        (None, "SELECT count(*) FROM vm", "2"),
+        (BOSS, "REVOKE SELECT ON f FROM mgr", ""),
+        (None, "SELECT count(*) FROM vm", "42501"),
+        (None, "SELECT count(*) FROM vb", "3"),
+        (None, "SELECT count(*) FROM vi", "3"),
+        (None, "SELECT count(*) FROM vs", "3"),
+        (None, "SELECT count(*) FROM f", "3"),
+    ])
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trust_servers_bootstrap_role_is_a_superuser_and_no_other_name_is() {
+    use crate::auth::{is_superuser, trust_login};
+    let db = db().await;
+    let mut s = session(&db);
+    // Nobody logged in without a role: a name alone says nothing.
+    assert!(!is_superuser(&db, "boot", None).await);
+    assert_eq!(trust_login(&db, "boot", Some("boot")).await, Ok(true));
+    assert!(is_superuser(&db, "boot", None).await);
+    ok(&db, &mut s, "CREATE ROLE plain LOGIN PASSWORD 'pw'").await;
+    ok(&db, &mut s, "CREATE ROLE gone LOGIN PASSWORD 'pw'").await;
+    ok(&db, &mut s, "CREATE ROLE chief SUPERUSER LOGIN PASSWORD 'pw'").await;
+    ok(&db, &mut s, "DROP ROLE gone").await;
+    for (name, is) in [("boot", true), ("chief", true), ("plain", false), ("gone", false), ("nobody", false)] {
+        assert_eq!(is_superuser(&db, name, None).await, is, "{name}");
+    }
+    // A role of the bootstrap role's name is what its row says.
+    ok(&db, &mut s, "CREATE ROLE boot LOGIN PASSWORD 'pw'").await;
+    assert!(!is_superuser(&db, "boot", None).await);
+}

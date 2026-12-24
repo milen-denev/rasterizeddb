@@ -1762,9 +1762,21 @@ the native protocol, and the MySQL and SQL Server front ends.
   - What a view reads is held to the policies of the view's owner, a
     superuser's read of the view too; `current_user` in a policy is still the
     reader. A view made `WITH (security_invoker = true)`, or changed with
-    `ALTER VIEW … SET (security_invoker = true)`, reads with its reader's
-    policies and privileges, through another view as well. `security_barrier`
-    and `check_option` are refused.
+    `ALTER VIEW` or `ALTER TABLE … SET (security_invoker = true)`, reads with
+    its reader's policies and privileges, through another view as well.
+    `security_barrier` and `check_option` are refused.
+  - The tables a policy names are read as who it is held for, a view's owner
+    among them. A function it calls runs as the reader, and a `SECURITY
+    DEFINER` one as its owner, in a view and in a `FROM` list too, where
+    `current_user` is that owner. A policy held for a view's owner that reads
+    a view made `WITH (security_invoker = true)` is refused (0A000).
+  - A view's owner needs its privileges on what the view reads when a
+    superuser reads it as well (42501). An owner that has no role, as on a
+    `trust` server before its first `CREATE ROLE`, is not asked.
+  - A column `DEFAULT` whose function reads a table that a policy holds for
+    the writer, or for the owner of a view or a `SECURITY DEFINER` function it
+    goes through, is refused (0A000), for a superuser too. PostgreSQL computes
+    it.
 - **Introspection:**
   - `pg_roles`, `pg_authid`, `pg_auth_members`, `pg_class.relacl` and
     `relrowsecurity`, `pg_policy` and `pg_default_acl`, so psql's `\du`,
