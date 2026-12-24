@@ -904,6 +904,33 @@ fn timestamp_cast_zone(name: &str) -> Option<bool> {
     }
 }
 
+/// Why nothing casts to `target`: PostgreSQL's 42704 where the name is no
+/// type of PostgreSQL's nor of this engine's (a dropped enum or domain, a
+/// misspelling), else that the cast is not here yet.
+fn no_such_cast(target: &str) -> String {
+    let target = target.trim();
+    let name = target.split('(').next().unwrap_or(target).trim_end();
+    let bare = match name.split_once('.') {
+        Some((schema, bare)) if schema.eq_ignore_ascii_case("public") => bare,
+        _ => name,
+    };
+    let quoted = bare.strip_prefix('"').and_then(|b| b.strip_suffix('"')).filter(|b| !b.is_empty() && !b.contains('"'));
+    let folded = quoted.map_or_else(|| bare.to_ascii_lowercase(), str::to_string);
+    let one_name = quoted.is_some()
+        || bare.bytes().next().is_some_and(|b| !b.is_ascii_digit()) && bare.bytes().all(crate::core::sql_scan::is_identifier_byte);
+    // (`regconfig`, `anyelement`, `pg_snapshot`: PostgreSQL's, not in the
+    // engine's list.)
+    let known = ["any", "pg_", "reg"].iter().any(|head| folded.starts_with(head))
+        || matches!(folded.as_str(), "event_trigger" | "internal" | "language_handler" | "txid_snapshot")
+        || crate::core::rql::catalog_model::type_oid_by_name(&folded) != 0
+        || crate::core::rql::lexer_alter::parse_column_type(&[bare]).is_ok();
+    if !one_name || known {
+        return format!("cast to '{target}' is not supported yet");
+    }
+    let schema = if bare.len() < name.len() { "public." } else { "" };
+    format!("type \"{schema}{folded}\" does not exist")
+}
+
 fn cast_to(inner: Expr, target: &str) -> Result<Expr, String> {
     // `double` alone names no type in PostgreSQL (`double precision` does).
     if target.trim().eq_ignore_ascii_case("double") {
@@ -972,7 +999,7 @@ fn cast_to(inner: Expr, target: &str) -> Result<Expr, String> {
     // only tries an item as a comparison once it is not an expression.
     if let Some(open) = target.find('(') {
         let close = matching_paren(target, open)
-            .ok_or_else(|| format!("cast to '{}' is not supported yet", target.trim()))?;
+            .ok_or_else(|| no_such_cast(target))?;
         let mut rest = target[close + 1..].trim();
         while let Some(r) = rest.strip_suffix("[]") {
             rest = r.trim_end();
@@ -982,8 +1009,7 @@ fn cast_to(inner: Expr, target: &str) -> Result<Expr, String> {
             return Err(format!("cast to '{}' is not supported yet", target.trim()));
         }
     }
-    let db_type = cast_target(target)
-        .ok_or_else(|| format!("cast to '{}' is not supported yet", target.trim()))?;
+    let db_type = cast_target(target).ok_or_else(|| no_such_cast(target))?;
     // `5::bit(8)` is 00000101, an integer's low bits; read as the text of a
     // bit string, `1::bit(8)` was `1`. A bare `bit` is one bit here.
     if db_type == DbType::BIT && matches!(static_type(&inner), DbType::I16 | DbType::I32 | DbType::I64) {
@@ -12709,7 +12735,12 @@ mod tests {
         assert_eq!(bytes.len(), 2);
         assert_eq!(i16::from_le_bytes(bytes[..].try_into().unwrap()), 300);
 
-        assert!(parse("v::nosuchtype", &s).is_err());
+        for (target, name) in [("nosuchtype", "nosuchtype"), ("NoSuch(3)", "nosuch"), ("\"No Such\"", "No Such"), ("public.nosuch", "public.nosuch")] {
+            assert_eq!(parse(&format!("v::{target}"), &s).unwrap_err(), format!("type \"{name}\" does not exist"));
+        }
+        for there in ["xid", "trigger", "internal"] {
+            assert_eq!(parse(&format!("v::{there}"), &s).unwrap_err(), format!("cast to '{there}' is not supported yet"));
+        }
     }
 
     /// A cast keeps its type modifier, as PostgreSQL 17's explicit cast

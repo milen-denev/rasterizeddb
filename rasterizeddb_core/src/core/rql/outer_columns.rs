@@ -81,7 +81,7 @@ pub(crate) fn qualify(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut ctx = Ctx { sql, columns_of, edits: &mut edits };
     if starts_word(head, "SELECT") {
-        ctx.query(lead, sql.len(), &[]);
+        ctx.query(lead, sql.len(), &[], false);
     } else if starts_word(head, "UPDATE") || starts_word(head, "DELETE") {
         ctx.write_statement(lead);
     } else {
@@ -94,6 +94,12 @@ pub(crate) fn qualify(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>
     let mut out = String::with_capacity(sql.len() + edits.len() * 8);
     let mut at = 0;
     for (start, end, text) in edits {
+        // The derived tables of an UPDATE's FROM and a DELETE's USING are
+        // read twice, in the list and with the rest of the statement: a name
+        // qualified both times was cut out of the text past its own start.
+        if start < at {
+            continue;
+        }
         out.push_str(&sql[at..start]);
         out.push_str(&text);
         at = end;
@@ -209,6 +215,52 @@ fn folded(name: &str) -> String {
     }
 }
 
+/// Whether the name at `start` follows an operand with no operator
+/// between them, which only an alias written without `AS` does
+/// (`max(total) id`, `x::int id`).
+fn is_bare_alias(sql: &str, start: usize) -> bool {
+    const OPERAND_ENDS: &[&str] = &[
+        "BIGINT", "BOOLEAN", "BYTEA", "CHAR", "CHARACTER", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP",
+        "CURRENT_USER", "DATE", "DECIMAL", "END", "FALSE", "FLOAT", "INT", "INTEGER", "INTERVAL", "JSON", "JSONB",
+        "LOCALTIME", "LOCALTIMESTAMP", "NULL", "NUMERIC", "PRECISION", "REAL", "SESSION_USER", "SMALLINT", "TEXT",
+        "TIMESTAMP", "TIMESTAMPTZ", "TRUE", "UUID", "VARCHAR", "VARYING",
+    ];
+    // Words an operand follows that `KEYWORDS` does not hold.
+    const OPERATORS: &[&str] = &["OVERLAPS", "PLACING", "VARIADIC"];
+    let before = sql[..start].trim_end();
+    // `= -- a note` and the name on the next line: what stands before it
+    // cannot be told from the note's words.
+    if before.rsplit('\n').next().is_some_and(|line| line.contains("--")) {
+        return false;
+    }
+    let word_before = |text: &str| {
+        let from = text.bytes().rposition(|b| !is_identifier_byte(b)).map_or(0, |p| p + 1);
+        text.get(from..).unwrap_or("").to_ascii_uppercase()
+    };
+    match before.as_bytes().last() {
+        Some(b']' | b'"' | b'\'') => true,
+        Some(b')') => {
+            // `DISTINCT ON (a) b` and `a OPERATOR(pg_catalog.+) b` go on
+            // with an operand.
+            let mut depth = 0usize;
+            let open = before.bytes().rposition(|b| {
+                match b {
+                    b')' => depth += 1,
+                    b'(' => depth -= 1,
+                    _ => {}
+                }
+                depth == 0
+            });
+            open.is_none_or(|open| !matches!(word_before(before[..open].trim_end()).as_str(), "ON" | "OPERATOR"))
+        }
+        Some(b) if is_identifier_byte(*b) => {
+            let word = word_before(before);
+            OPERAND_ENDS.contains(&word.as_str()) || !KEYWORDS.contains(&word.as_str()) && !OPERATORS.contains(&word.as_str())
+        }
+        _ => false,
+    }
+}
+
 /// The names a select list gives its columns, `None` when one is not known
 /// (`*`, `t.*`, an expression PostgreSQL would name by a cast).
 fn output_names(list: &str) -> Option<Vec<String>> {
@@ -256,6 +308,16 @@ pub(crate) fn select_items(list: &str) -> Option<Vec<(String, String)>> {
             names.push((folded(item.rsplit('.').next().unwrap_or(item)), item.to_string()));
             continue;
         }
+        // An alias without `AS`: of `max(total) id` the name was `max`.
+        let word_at = match item.strip_suffix('"') {
+            Some(head) => head.rfind('"').unwrap_or(item.len()),
+            None => item.bytes().rposition(|b| !is_identifier_byte(b)).map_or(0, |p| p + 1),
+        };
+        let word = &item[word_at..];
+        if !word.is_empty() && !KEYWORDS.iter().any(|k| word.eq_ignore_ascii_case(k)) && is_bare_alias(item, word_at) {
+            names.push((folded(word), item[..word_at].trim().to_string()));
+            continue;
+        }
         if item.contains("::") {
             return None;
         }
@@ -285,25 +347,44 @@ struct Ctx<'a, 'e> {
 
 impl Ctx<'_, '_> {
     /// The SELECT at `sql[start..end]` (from its `SELECT`), whose enclosing
-    /// levels are `outers`, nearest last.
-    fn query(&mut self, start: usize, end: usize, outers: &[&Scope]) {
+    /// levels are `outers`, nearest last. In a `lateral` body, and in one
+    /// with no `FROM`, the select list does not see its own output names, so
+    /// that `(SELECT v)` reads the outer `v`; only `GROUP BY` and `ORDER BY`
+    /// do.
+    fn query(&mut self, start: usize, end: usize, outers: &[&Scope], lateral: bool) {
         crate::core::stack_limit::must();
-        let body = &self.sql[start..end];
+        let sql = self.sql;
+        let body = &sql[start..end];
         if ["UNION", "INTERSECT", "EXCEPT"].iter().any(|k| find_keyword(body, k, 0).is_some()) {
             return;
         }
         let select_list_at = start + body.len() - body.trim_start().len() + "SELECT".len();
         let Some(from) = find_keyword(body, "FROM", 0) else {
-            let own = output_names(&self.sql[select_list_at..end]).unwrap_or_default();
-            let scope = Scope { relations: Vec::new(), complete: true, own };
-            self.walk(select_list_at, end, &scope, outers);
+            let list_end = AFTER_FROM
+                .iter()
+                .filter_map(|kw| find_keyword(body, kw, select_list_at - start))
+                .min()
+                .map_or(end, |p| start + p);
+            let mut scope = Scope { relations: Vec::new(), complete: true, own: Vec::new() };
+            self.walk(select_list_at, list_end, &scope, outers);
+            scope.own = output_names(&self.sql[select_list_at..list_end]).unwrap_or_default();
+            self.walk(list_end, end, &scope, outers);
             return;
         };
         let from_end = AFTER_FROM.iter().filter_map(|kw| find_keyword(body, kw, from + 4)).min().unwrap_or(body.len());
         let mut scope = self.from_scope(start + from + 4, start + from_end, outers);
-        scope.own = output_names(&self.sql[select_list_at..start + from]).unwrap_or_default();
+        let own = output_names(&self.sql[select_list_at..start + from]).unwrap_or_default();
+        if !lateral {
+            scope.own = own;
+            self.walk(select_list_at, start + from, &scope, outers);
+            self.walk(start + from_end, end, &scope, outers);
+            return;
+        }
+        let own_at = ["GROUP", "ORDER"].iter().filter_map(|kw| find_keyword(body, kw, from_end)).min().unwrap_or(body.len());
         self.walk(select_list_at, start + from, &scope, outers);
-        self.walk(start + from_end, end, &scope, outers);
+        self.walk(start + from_end, start + own_at, &scope, outers);
+        scope.own = own;
+        self.walk(start + own_at, end, &scope, outers);
     }
 
     /// `UPDATE t … SET … [FROM …] WHERE …`, `DELETE FROM t [USING …] WHERE
@@ -341,7 +422,8 @@ impl Ctx<'_, '_> {
 
     /// The relations of the `FROM` list at `sql[start..end]`. A derived
     /// table's own subqueries are resolved against `outers`, the levels
-    /// around the one this list belongs to.
+    /// around the one this list belongs to; a `LATERAL` one's also against
+    /// the relations of the list before it.
     fn from_scope(&mut self, start: usize, end: usize, outers: &[&Scope]) -> Scope {
         let sql = self.sql;
         let mut scope = Scope { relations: Vec::new(), complete: true, own: Vec::new() };
@@ -360,7 +442,7 @@ impl Ctx<'_, '_> {
                     }
                 }
                 let chunk_at = piece_at + at;
-                match self.relation(chunk, chunk_at, outers) {
+                match self.relation(chunk, chunk_at, outers, &scope) {
                     Some(r) => scope.relations.push(r),
                     None => scope.complete = false,
                 }
@@ -374,8 +456,9 @@ impl Ctx<'_, '_> {
     }
 
     /// One relation of a `FROM` list (`t`, `s.t AS x`, `(SELECT …) d`),
-    /// `None` when its columns cannot be known.
-    fn relation(&mut self, chunk: &str, chunk_at: usize, outers: &[&Scope]) -> Option<Relation> {
+    /// `None` when its columns cannot be known. `before` holds the relations
+    /// of the list before this one, which a `LATERAL` one reads.
+    fn relation(&mut self, chunk: &str, chunk_at: usize, outers: &[&Scope], before: &Scope) -> Option<Relation> {
         // Join words before the relation, and those of the next join after it.
         const JOIN_WORDS: &[&str] = &["LEFT", "RIGHT", "FULL", "INNER", "OUTER", "CROSS", "NATURAL"];
         let mut text = chunk.trim_start();
@@ -393,8 +476,15 @@ impl Ctx<'_, '_> {
         }) {
             text = text[..text.len() - w.len()].trim_end();
         }
-        if starts_word(text, "LATERAL") {
-            return None;
+        let lateral = starts_word(text, "LATERAL");
+        if lateral {
+            let rest = text["LATERAL".len()..].trim_start();
+            // A function's arguments are `lateral::qualify_outer_columns`'.
+            if !rest.starts_with('(') {
+                return None;
+            }
+            text_at += text.len() - rest.len();
+            text = rest;
         }
         if starts_word(text, "ONLY") {
             let rest = text[4..].trim_start();
@@ -408,7 +498,14 @@ impl Ctx<'_, '_> {
                 return None;
             }
             let inner_at = text_at + 1 + (text[1..close].len() - text[1..close].trim_start().len());
-            self.query(inner_at, inner_at + inner.len(), outers);
+            if lateral {
+                let mut levels = outers.to_vec();
+                levels.push(before);
+                self.query(inner_at, inner_at + inner.len(), &levels, true);
+                self.name_outer_items(inner, inner_at, &levels);
+            } else {
+                self.query(inner_at, inner_at + inner.len(), outers, false);
+            }
             let names = derived_output_names(inner);
             (names, &text[close + 1..])
         } else {
@@ -440,6 +537,43 @@ impl Ctx<'_, '_> {
         };
         let alias = alias_of(after)?;
         self.aliased(columns, after, &alias)
+    }
+
+    /// Names each item of a `LATERAL` body's select list that is an outer
+    /// column and nothing else (`(SELECT bs.v)`, and `(SELECT v)` as it was
+    /// just qualified) by an alias: the column's value is put in its place
+    /// before the body runs, and `l.v` was then no column of `l`.
+    fn name_outer_items(&mut self, inner: &str, inner_at: usize, levels: &[&Scope]) {
+        if ["UNION", "INTERSECT", "EXCEPT"].iter().any(|k| find_keyword(inner, k, 0).is_some()) {
+            return;
+        }
+        let list_at = "SELECT".len();
+        let list_end = std::iter::once("FROM")
+            .chain(AFTER_FROM.iter().copied())
+            .filter_map(|kw| find_keyword(inner, kw, list_at))
+            .min()
+            .unwrap_or(inner.len());
+        for item in split_top_level(&inner[list_at..list_end], b',') {
+            let at = inner_at + (item.as_ptr() as usize - inner.as_ptr() as usize) + (item.len() - item.trim_start().len());
+            let item = item.trim();
+            let end = at + item.len();
+            let plain = |name: &str| {
+                name.bytes().next().is_some_and(|b| is_identifier_byte(b) && !b.is_ascii_digit()) && name.bytes().all(is_identifier_byte)
+                    || name.len() > 2 && crate::core::sql_scan::quoted_end(name.as_bytes(), 0, b'"') == name.len() && name.starts_with('"')
+            };
+            let outer = match item.split_once('.') {
+                Some((qualifier, column)) => {
+                    plain(qualifier)
+                        && plain(column)
+                        && levels.iter().any(|l| l.relations.iter().any(|r| folded(&r.qualifier) == folded(qualifier)))
+                }
+                None => plain(item) && self.edits.iter().any(|(s, e, _)| (*s, *e) == (at, end)),
+            };
+            if outer {
+                let name = item.split_once('.').map_or(item, |(_, column)| column);
+                self.edits.push((end, end, format!(" AS {name}")));
+            }
+        }
     }
 
     /// The relation `after` names (`[AS] alias [(c1, c2)]`), whose columns
@@ -503,7 +637,7 @@ impl Ctx<'_, '_> {
                         let inner_at = end - inner.len();
                         let mut nested: Vec<&Scope> = outers.to_vec();
                         nested.push(scope);
-                        self.query(inner_at, close, &nested);
+                        self.query(inner_at, close, &nested, false);
                     }
                     i = close + 1;
                     continue;
@@ -553,6 +687,7 @@ impl Ctx<'_, '_> {
             let holding: Vec<&Relation> = outer.relations.iter().filter(|r| r.columns.iter().any(|c| *c == name)).collect();
             match holding.len() {
                 0 if outer.complete => continue,
+                1 if is_bare_alias(sql, start) => return None,
                 1 => return Some(format!("{}.{}", holding[0].qualifier, quoted)),
                 _ => return None,
             }
@@ -596,6 +731,7 @@ impl Ctx<'_, '_> {
             let holding: Vec<&Relation> = outer.relations.iter().filter(|r| r.columns.iter().any(|c| *c == name)).collect();
             match holding.len() {
                 0 if outer.complete => continue,
+                1 if is_bare_alias(sql, start) => return None,
                 1 => return Some(format!("{}.{}", holding[0].qualifier, word)),
                 _ => return None,
             }
@@ -694,6 +830,8 @@ mod tests {
             run("SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM item WHERE EXISTS (SELECT 1 FROM ord WHERE customer_id = id))").as_deref(),
             Some("SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM item WHERE EXISTS (SELECT 1 FROM ord WHERE customer_id = cu.id))")
         );
+        // An alias without AS is the derived table's column, not `max`.
+        assert_eq!(run("SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM (SELECT max(total) id FROM ord) s WHERE id = 3)"), None);
         // A derived table names its columns; a renamed one by its list.
         assert_eq!(
             run("SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM (SELECT customer_id AS k FROM ord) s WHERE s.k = id)").as_deref(),
@@ -711,6 +849,78 @@ mod tests {
         assert_eq!(
             run("UPDATE cu SET name = 'x' WHERE id IN (SELECT customer_id FROM ord WHERE total > 1 AND customer_id = id)").as_deref(),
             Some("UPDATE cu SET name = 'x' WHERE id IN (SELECT customer_id FROM ord WHERE total > 1 AND customer_id = cu.id)")
+        );
+    }
+
+    /// `LATERAL (SELECT v || B'1')` failed over `v`, which is a column of the
+    /// item before it.
+    #[test]
+    fn a_lateral_body_reads_the_items_before_it() {
+        for (sql, there) in [
+            (
+                "SELECT l.b FROM cu, LATERAL (SELECT name || 'x' WHERE id = 1) l(b) WHERE id = 1",
+                "SELECT l.b FROM cu, LATERAL (SELECT cu.name || 'x' WHERE cu.id = 1) l(b) WHERE id = 1",
+            ),
+            // The nearest: the body's own column wins, and `total` is ord's.
+            (
+                "SELECT 1 FROM cu c LEFT JOIN LATERAL (SELECT max(total) id, name FROM ord WHERE customer_id = id) l ON true",
+                "SELECT 1 FROM cu c LEFT JOIN LATERAL (SELECT max(total) id, name FROM ord WHERE customer_id = c.id) l ON true",
+            ),
+            // An item that is the outer column keeps its name.
+            ("SELECT l.id FROM cu, LATERAL (SELECT id) l", "SELECT l.id FROM cu, LATERAL (SELECT cu.id AS id) l"),
+            (
+                "SELECT l.id FROM cu, LATERAL (SELECT cu.id, sku FROM item) l",
+                "SELECT l.id FROM cu, LATERAL (SELECT cu.id AS id, sku FROM item) l",
+            ),
+            // One lateral item reads another.
+            (
+                "SELECT 1 FROM ord, LATERAL (SELECT total + 1 AS more) a, LATERAL (SELECT more * 2 AS twice) b",
+                "SELECT 1 FROM ord, LATERAL (SELECT ord.total + 1 AS more) a, LATERAL (SELECT a.more * 2 AS twice) b",
+            ),
+        ] {
+            assert_eq!(run(sql).as_deref(), Some(there), "{sql}");
+        }
+        for kept in [
+            // Not LATERAL: it does not see the item before it.
+            "SELECT 1 FROM cu, (SELECT id) l",
+            // Two items have it.
+            "SELECT 1 FROM cu, other, LATERAL (SELECT id + 1) l",
+            // An output name in ORDER BY, and an alias without AS.
+            "SELECT 1 FROM cu, LATERAL (SELECT total AS id FROM ord ORDER BY id LIMIT 1) l",
+            "SELECT 1 FROM cu, LATERAL (SELECT total::int id FROM ord) l",
+            "SELECT 1 FROM cu, LATERAL (SELECT CASE WHEN total > 1 THEN 2 END id FROM ord) l",
+        ] {
+            assert_eq!(run(kept), None, "{kept}");
+        }
+    }
+
+    /// The names of a derived table in an UPDATE's FROM were qualified
+    /// twice over, and the connection's task ended in a panic.
+    #[test]
+    fn a_write_s_list_is_qualified_once() {
+        for (sql, there) in [
+            (
+                "UPDATE item SET sku = l.s FROM cu, LATERAL (SELECT name || 'x') l(s) WHERE cu.id = item.oid",
+                "UPDATE item SET sku = l.s FROM cu, LATERAL (SELECT cu.name || 'x') l(s) WHERE cu.id = item.oid",
+            ),
+            (
+                "UPDATE item SET sku = l.name FROM cu, LATERAL (SELECT name) l WHERE cu.id = item.oid",
+                "UPDATE item SET sku = l.name FROM cu, LATERAL (SELECT cu.name AS name) l WHERE cu.id = item.oid",
+            ),
+            (
+                "DELETE FROM item USING cu, LATERAL (SELECT name || 'x') l(s) WHERE l.s = sku",
+                "DELETE FROM item USING cu, LATERAL (SELECT cu.name || 'x') l(s) WHERE l.s = sku",
+            ),
+            (
+                "UPDATE item SET sku = s.n FROM (SELECT customer_id AS c, (SELECT max(cu.name) FROM cu WHERE id = customer_id) AS n FROM ord) s WHERE s.c = 1",
+                "UPDATE item SET sku = s.n FROM (SELECT customer_id AS c, (SELECT max(cu.name) FROM cu WHERE id = ord.customer_id) AS n FROM ord) s WHERE s.c = 1",
+            ),
+        ] {
+            assert_eq!(run(sql).as_deref(), Some(there), "{sql}");
+        }
+        assert_eq!(
+            run("SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM ord WHERE customer_id = -- a note\n id)").as_deref(),
+            Some("SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM ord WHERE customer_id = -- a note\n cu.id)")
         );
     }
 

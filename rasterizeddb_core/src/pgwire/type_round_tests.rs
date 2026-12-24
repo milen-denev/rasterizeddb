@@ -67,11 +67,26 @@ const ENUMS: &[&str] = &[
     "INSERT INTO ta VALUES (1, 'happy', '{happy,sad}'), (2, 'sad', '{sad,happy}'), (3, 'ok', '{ok}'), (4, NULL, NULL), (5, 'ok', '{sad}')",
 ];
 
+/// Where another check of the row breaks, it is the one named: an enum
+/// column's NULL is no value, and an array of labels none that is unknown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_enum_s_null_beside_a_broken_check_is_no_value() {
+    let broken = "!23514 new row for relation \"ec\" violates check constraint \"ec_n_check\"";
+    answers(&["CREATE TYPE mood AS ENUM ('sad', 'ok')", "CREATE TABLE ec (id int, e mood, a mood[], n int CHECK (n > 0)){u}"], &[
+        ("INSERT INTO ec (id, n) VALUES (1, 0)", broken),
+        ("INSERT INTO ec VALUES (1, NULL, '{ok}', 0)", broken),
+        ("INSERT INTO ec (id, a, n) SELECT 1, '{ok,sad}'::mood[], 0", broken),
+        ("SELECT count(*) FROM ec", "0"),
+    ])
+    .await;
+}
+
 /// An array of an enum goes by its labels' declared order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_array_of_an_enum_goes_by_the_labels_order() {
     answers(ENUMS, &[
         ("SELECT id FROM ta ORDER BY a, id", "5 / 2 / 3 / 1 / 4"),
+        ("SELECT max((SELECT e FROM ta WHERE id = 1)), pg_typeof((SELECT e FROM ta WHERE id = 1))", "happy|mood"),
         ("SELECT id FROM ta ORDER BY a DESC, id", "4 / 1 / 3 / 2 / 5"),
         ("SELECT min(a), max(a) FROM ta", "{sad}|{happy,sad}"),
         ("SELECT id FROM ta WHERE a > '{ok}'", "1"),
@@ -87,6 +102,9 @@ async fn an_array_of_an_enum_goes_by_the_labels_order() {
         ("SELECT greatest('{sad}'::mood[], '{happy}'::mood[])", "{happy}"),
         ("SELECT id FROM ta WHERE a > ARRAY[e::text]::mood[] ORDER BY id", "1 / 2"),
         ("SELECT id FROM ta WHERE 'sad' < ANY (ARRAY[e::text]::mood[]) ORDER BY id", "1 / 3 / 5"),
+        // The array's cast is its elements', and gives a bare constant its type.
+        ("SELECT 'sad' < ANY ('{happy}'::mood[]), 'sad' < ANY (ARRAY['happy']::mood[]), '10' < ANY ('{9}'::int[])", "t|t|f"),
+        ("SELECT id FROM ta WHERE 1 = ANY (ARRAY[id * 0.6]::int[]) ORDER BY id", "1 / 2"),
         ("SELECT id FROM ta WHERE 'sad' < ALL (ARRAY[a, a]) AND id < 4", "3"),
         ("SELECT a, count(*) FROM ta GROUP BY a ORDER BY a", "{sad}|1 / {sad,happy}|1 / {ok}|1 / {happy,sad}|1 / NULL|1"),
         ("SELECT DISTINCT a FROM ta ORDER BY a", "{sad} / {sad,happy} / {ok} / {happy,sad} / NULL"),
@@ -467,6 +485,10 @@ async fn a_type_is_dropped_with_its_columns() {
         ("DROP DOMAIN pos, plain CASCADE", ""),
         ("SELECT * FROM tt ORDER BY m", "2|sad|NULL|sad|4 / 1|happy|{sad,ok}|ok|3"),
         ("SELECT 5::pos", "!42704 type \"pos\" does not exist"),
+        // A table's row type is one, if not one to cast to yet.
+        ("CREATE TABLE row_t (a int)", ""),
+        ("SELECT NULL::row_t", "!0A000 cast to 'row_t' is not supported yet"),
+        ("DROP TABLE row_t", ""),
         ("DROP TYPE mood CASCADE", ""),
         ("SELECT * FROM tt ORDER BY id", "1|ok|3 / 2|sad|4"),
         ("SELECT 1 FROM tv", "!42P01 relation \"tv\" does not exist"),

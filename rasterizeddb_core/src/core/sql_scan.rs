@@ -1928,9 +1928,80 @@ fn constant_over_elements(sql: &str, at: usize, all: bool, after: usize, quoted:
     Some((start, close + 1, format!("({text})")))
 }
 
+/// The argument of a quantifier, `value` cast to `ty[]`, where the comparison
+/// would not read its elements as the cast does; `None` where the cast may go.
+/// `value` is a string literal or an `ARRAY[…]`. The cast of an `ARRAY[…]` is
+/// one of each element, as PostgreSQL takes it: dropped, `'sad' < ANY
+/// (ARRAY[e::text]::mood[])` compared texts and `1 = ANY (ARRAY[0.6]::int[])`
+/// was false. `untyped` says that the left side is a bare string literal,
+/// which takes its type from the array.
+fn quantified_with_cast(value: &str, ty: &str, untyped: bool) -> Option<String> {
+    let base = |name: &str| {
+        let name = name.trim().to_ascii_lowercase();
+        name.strip_prefix("pg_catalog.").map(str::to_string).unwrap_or(name)
+    };
+    let of = base(ty);
+    let (name, modifier) = match of.split_once('(') {
+        Some((name, modifier)) => (name.trim_end(), Some(modifier)),
+        None => (of.as_str(), None),
+    };
+    let text_type = |t: &str| ["text", "varchar", "character varying", "name", "\"char\""].contains(&t);
+    let real_type = |t: &str| ["numeric", "decimal", "real", "float4", "float8", "float", "double precision"].contains(&t);
+    let whole_type = |t: &str| ["int2", "int4", "int8", "smallint", "integer", "int", "bigint", "oid"].contains(&t);
+    if value.starts_with('\'') {
+        return (untyped && !text_type(name)).then(|| format!("CAST({value} AS {ty}[])"));
+    }
+    let list = value.get(value.find('[')? + 1..value.len() - 1)?;
+    let elements = split_top_level(list, b',');
+    let nested = |e: &str| e.starts_with('[') || starts_with_keyword(e, "ARRAY");
+    if list.trim().is_empty() || list.contains("--") || elements.iter().any(|e| nested(e.trim())) {
+        return None;
+    }
+    // Whether the comparison may read `e` otherwise than as a `ty`.
+    let needs = |e: &str| -> bool {
+        let quote = usize::from(e.starts_with(['E', 'e']));
+        if e.as_bytes().get(quote) != Some(&b'\'') {
+            let (constant, own) = e.split_once("::").map_or((e, None), |(constant, own)| (constant.trim_end(), Some(own)));
+            let digits = constant.strip_prefix('-').unwrap_or(constant);
+            let number = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+            let other = ["NULL", "TRUE", "FALSE"].iter().any(|w| constant.eq_ignore_ascii_case(w))
+                || constant.strip_prefix('$').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            let whole = !digits.contains('.');
+            return match own {
+                Some(own) => !(number || other) || base(own) != of,
+                None if number => !(real_type(name) && (modifier.is_none() || whole) || whole_type(name) && whole),
+                None => !other,
+            };
+        }
+        let Some(end) = skip_quoted(e.as_bytes(), quote) else { return true };
+        match e[end..].trim() {
+            "" if untyped && !text_type(name) => true,
+            // Held to its length, unless it is no longer than that.
+            "" => modifier.is_some_and(|m| {
+                let most = m.trim_end().strip_suffix(')').and_then(|n| n.trim().parse::<usize>().ok());
+                !(text_type(name) && most.is_some_and(|n| end - quote - 2 <= n))
+            }),
+            cast => match cast.strip_prefix("::").map(base) {
+                Some(own) => !(own == of || modifier.is_none() && text_type(&own) && text_type(name)),
+                None => true,
+            },
+        }
+    };
+    if !elements.iter().any(|e| needs(e.trim())) {
+        return None;
+    }
+    let elements: Vec<String> = elements
+        .iter()
+        .map(|e| e.trim())
+        .map(|e| if needs(e) { format!("({e})::{ty}") } else { e.to_string() })
+        .collect();
+    Some(format!("ARRAY[{}]", elements.join(", ")))
+}
+
 /// `ANY`/`ALL`/`SOME` over a string literal or an `ARRAY[…]` with an array
-/// cast (`'{1,2}'::int[]`, `ARRAY[1,2]::bigint[]`), without the cast. `None`
-/// when there is none.
+/// cast (`'{1,2}'::int[]`, `ARRAY[1,2]::bigint[]`), without the cast, or with
+/// it on the elements that need it ([`quantified_with_cast`]). `None` when
+/// there is none.
 pub(crate) fn quantified_array_casts(sql: &str) -> Option<String> {
     if !(contains_ignore_ascii_case(sql, b"any") || contains_ignore_ascii_case(sql, b"all") || contains_ignore_ascii_case(sql, b"some"))
         || !sql.contains("[]")
@@ -1997,9 +2068,27 @@ pub(crate) fn quantified_array_casts(sql: &str) -> Option<String> {
                             out.push_str(&sql[copied..null_at]);
                             out.push_str("'{NULL}'");
                         } else {
-                            out.push_str(&sql[copied..value_end]);
+                            let left = sql[..i].trim_end();
+                            let operand = left.trim_end_matches(['<', '>', '=', '!']);
+                            let untyped = operand.len() < left.len() && operand.trim_end().ends_with('\'');
+                            let ty = cast[2..cast.len() - 2].trim();
+                            let value = &sql[null_at..value_end];
+                            let with_cast = quantified_with_cast(value, ty, untyped);
+                            let value = with_cast.as_deref().unwrap_or(value);
+                            out.push_str(&sql[copied..null_at]);
+                            // A subquery among the elements has arrays of its
+                            // own; read below, they were cut out of text that
+                            // was already copied (a panic).
+                            if value.starts_with('\'') {
+                                out.push_str(value);
+                            } else {
+                                crate::core::stack_limit::must();
+                                out.push_str(quantified_array_casts(value).as_deref().unwrap_or(value));
+                            }
                         }
                         copied = close;
+                        i = close;
+                        continue;
                     }
                 }
                 i = open + 1;
@@ -6692,11 +6781,32 @@ fn quantified_at(text: &str, word: usize, after_word: usize, operators: &[&str])
         return None;
     }
     let operand_text = before[..operand_end].trim_end();
-    let start = operand_text
-        .rfind(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '"')))
-        .map_or(0, |p| p + operand_text[p..].chars().next().map_or(1, char::len_utf8));
+    let name_start = |text: &str| {
+        text.rfind(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '"')))
+            .map_or(0, |p| p + text[p..].chars().next().map_or(1, char::len_utf8))
+    };
+    let mut start = name_start(operand_text);
+    // `a::int`: the column with its casts. Of `'sad'::mood` the type alone
+    // was taken for a column.
+    while let Some(head) = operand_text[..start].trim_end().strip_suffix("::") {
+        let head = head.trim_end();
+        start = name_start(head);
+        if start == head.len() {
+            return None;
+        }
+    }
     let operand = &operand_text[start..];
-    if operand.is_empty() || operand.as_bytes()[0].is_ascii_digit() {
+    // (Half a quoted name with a space in it, as `"a b"`, is no column.)
+    if operand.is_empty() || operand.as_bytes()[0].is_ascii_digit() || operand.matches('"').count() % 2 == 1 {
+        return None;
+    }
+    // The end of a longer operand (`a + b`, `s COLLATE "C"`) is not compared
+    // alone.
+    let leads = operand_text[..start].trim_end();
+    let word = &leads[name_start(leads)..];
+    if leads.ends_with(['+', '-', '*', '/', '%', '^', '|', '&', '#', '~', '!', '@', '?', '<', '>', ':', ')', ']', '\''])
+        || ["COLLATE", "ZONE", "TIME", "DOUBLE", "CHARACTER", "BIT"].iter().any(|w| word.eq_ignore_ascii_case(w))
+    {
         return None;
     }
     let elements = crate::core::tokenizer::predicate_rewrite::pg_array_elements(literal)?;
@@ -8972,6 +9082,14 @@ mod spaced_identifier_tests {
             Some("SELECT 1 FROM t WHERE ip = ANY('{10.0.0.9}'::inet[])"),
         );
         assert_eq!(quantified_array_operators("SELECT 1 FROM t WHERE ip = ANY('{10.0.0.9}'::inet[])"), None);
+        // The whole operand, or none of it.
+        assert_eq!(
+            quantified_array_operators("SELECT 1 FROM t WHERE NOT t.n::text::int < ANY('{7,8}'::int[])").as_deref(),
+            Some("SELECT 1 FROM t WHERE NOT (t.n::text::int < '7'::int OR t.n::text::int < '8'::int)"),
+        );
+        for left in ["'sad'::mood", "a + b", "s || t.s", "f(a)::int", "s COLLATE c", "a::timestamp with time zone", "a::double precision", "5::int"] {
+            assert_eq!(quantified_array_operators(&format!("SELECT {left} < ANY('{{8}}'::int[])")), None, "{left}");
+        }
         assert_eq!(
             quantified_array_operators("SELECT 1 FROM t WHERE id = ANY(ARRAY(SELECT id FROM u WHERE (a) = 1 LIMIT 3)) AND b").as_deref(),
             Some("SELECT 1 FROM t WHERE id = ANY(SELECT id FROM u WHERE (a) = 1 LIMIT 3) AND b"),
@@ -9083,6 +9201,29 @@ mod tool_spelling_tests {
         assert_eq!(read("n = ANY('{1,2}'::int2[])"), "n = ANY('{1,2}')");
         assert_eq!(read("n = ANY(NULL::int2[]) AND m <> ALL ( null::int[] )"), "n = ANY('{NULL}') AND m <> ALL ( '{NULL}')");
         assert_eq!(read("n = ANY(nulls::int2[])"), "n = ANY(nulls::int2[])");
+        // A cast that changes an element, or gives the left side its type,
+        // is the element's.
+        for (sql, there) in [
+            ("'sad' < ANY (ARRAY[e::text]::mood[])", "'sad' < ANY (ARRAY[(e::text)::mood])"),
+            ("n = ANY(ARRAY[1.6, 2, $1, NULL]::int[])", "n = ANY(ARRAY[(1.6)::int, 2, $1, NULL])"),
+            ("s = ANY(ARRAY[1, 'b']::text[])", "s = ANY(ARRAY[(1)::text, 'b'])"),
+            ("s = ANY(ARRAY['abc', 'ab']::varchar(2)[])", "s = ANY(ARRAY[('abc')::varchar(2), 'ab'])"),
+            ("s = ANY(ARRAY['a'::varchar, 'b']::text[])", "s = ANY(ARRAY['a'::varchar, 'b'])"),
+            ("n = ANY(ARRAY['1', '2']::int[])", "n = ANY(ARRAY['1', '2'])"),
+            ("'10' < ANY (ARRAY['9']::int[])", "'10' < ANY (ARRAY[('9')::int])"),
+            ("'10' < ANY ('{9}'::int[])", "'10' < ANY (CAST('{9}' AS int[]))"),
+            ("'b' < ANY ('{a}'::text[])", "'b' < ANY ('{a}')"),
+            ("s LIKE ANY(ARRAY[E'a%', $1::text]::text[])", "s LIKE ANY(ARRAY[E'a%', $1::text])"),
+            ("n = ANY(ARRAY[5::int, 5::text]::int[])", "n = ANY(ARRAY[5::int, (5::text)::int])"),
+            (
+                "n = ANY(ARRAY[(SELECT 1 WHERE m = ANY('{1}'::int[]))]::int[]) AND k = ANY('{2}'::int[])",
+                "n = ANY(ARRAY[((SELECT 1 WHERE m = ANY('{1}')))::int]) AND k = ANY('{2}')",
+            ),
+            ("n = ANY(ARRAY[]::int[])", "n = ANY(ARRAY[])"),
+            ("n = ANY(ARRAY[[1,2],[3,4]]::int[])", "n = ANY(ARRAY[[1,2],[3,4]])"),
+        ] {
+            assert_eq!(read(sql), there, "{sql}");
+        }
     }
 
     /// Mutation caught: the constant compared as text with numbers, a `<>
@@ -9197,10 +9338,12 @@ mod tool_spelling_tests {
             "SELECT extract(epoch FROM age(a)) FROM t",
             "SELECT trim(both FROM lower(a)) FROM t",
             "SELECT * FROM upper(t.a) u",
-            "SELECT CAST('t' AS regclass), CAST(25 AS regtype), CAST($1 AS regclass), CAST(c AS oid) FROM t",
+            "SELECT CAST('t' AS regclass), CAST(25 AS regtype), CAST($1 AS regclass) FROM t",
         ] {
             assert_eq!(seen(kept), kept);
         }
+        // As `c::oid` is: an oid is held as a bigint.
+        assert_eq!(seen("SELECT CAST(c AS oid) FROM t"), "SELECT CAST(c AS bigint) FROM t");
         assert_eq!(
             seen("SELECT CAST(c AS regclass), CAST(CAST('t' AS REGCLASS) AS OID) FROM t"),
             "SELECT c::regclass, 't'::regclass::bigint FROM t"

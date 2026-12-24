@@ -373,6 +373,25 @@ async fn a_percentile_s_fraction_may_be_cast() {
     }
 }
 
+/// A subquery's NULL has its column's type, from no row and from a row that
+/// holds one: it was text, and over a float8 column refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_null_of_a_subquery_is_described_by_its_type() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE nn (a float8, b int)").await;
+    let sql = "SELECT (SELECT a FROM nn) AS a, (SELECT sum(b) FROM nn) AS s, (SELECT max(b) FROM nn) AS m, \
+               (SELECT array_agg(a) FROM nn) AS g, (SELECT b > 1 FROM nn) AS c";
+    for (row, types) in [("", [701, 20, 23, 1022, 16]), ("INSERT INTO nn VALUES (NULL, NULL)", [701, 20, 23, 1022, 16])] {
+        if !row.is_empty() {
+            ok(&db, &mut s, row).await;
+        }
+        let (_, columns) = described(&db, &mut s, sql).await.unwrap();
+        assert_eq!(columns.unwrap().iter().map(|(_, oid)| *oid).collect::<Vec<_>>(), types, "{row}");
+        ok(&db, &mut s, sql).await;
+    }
+}
+
 /// asyncpg looks a type up by a query of its own, whose answer it reads only
 /// as `"char"` and `oid[]`: anything else had it ask again without end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

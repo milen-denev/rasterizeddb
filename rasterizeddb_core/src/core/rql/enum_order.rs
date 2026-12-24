@@ -1299,6 +1299,10 @@ impl<'a> Pass<'a> {
             return Err(Stop::Unread);
         }
         let (mut target, mut i) = self.relation(lo + 2, &Scope { ctes: &[], ..*scope });
+        // `t (a, b)` is a table and its column list here, not a call.
+        if target.columns.is_none() && self.punct(i, '(') {
+            target.columns = target.name.as_deref().and_then(|name| (self.table)(name));
+        }
         if self.is(i, "as") {
             target.name = self.ident(i + 1);
             i += 2;
@@ -1775,7 +1779,9 @@ impl<'a> Pass<'a> {
         let c = self.close[open];
         let mut prim = Prim::other(self.bytes(start, c + 1));
         prim.name = Some(name.clone());
-        if self.is_query(open + 1, c) {
+        // `max((SELECT e …))` is given a value, `ANY ((SELECT e …))` a query.
+        let of_a_query = matches!(name.as_str(), "any" | "all" | "some" | "array" | "exists") || !self.punct(open + 1, '(');
+        if of_a_query && self.is_query(open + 1, c) {
             let outputs = self.statement(open + 1, c, scope)?;
             if matches!(name.as_str(), "any" | "all" | "some")
                 && !outputs.distinct

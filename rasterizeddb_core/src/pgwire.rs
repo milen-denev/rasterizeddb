@@ -8660,7 +8660,7 @@ async fn scalar_subqueries_as_typed_nulls(
                 && crate::core::rql::expr::matching_paren(item, 5) == Some(item.len() - 1)
         });
         let ty = if counts {
-            Some("BIGINT")
+            Some("BIGINT".to_string())
         } else {
             // Over a derived table too: a `WITH RECURSIVE` written inside the
             // subquery is read as one (`nested_with_queries`).
@@ -8669,7 +8669,7 @@ async fn scalar_subqueries_as_typed_nulls(
                 None => Box::pin(describe_over_derived(database, &found.inner_sql, relations)).await?,
             };
             match described {
-                Some((fields, true)) if fields.len() == 1 => crate::core::rql::cte::sql_type_name(&fields[0].1),
+                Some((fields, true)) if fields.len() == 1 => crate::core::rql::lateral::cast_type_name(&fields[0].1),
                 _ => None,
             }
         };
@@ -9759,7 +9759,8 @@ where
     let domain_message;
     let (sqlstate, message) = match crate::core::rql::domains::violation(message) {
         Some(m) => {
-            domain_message = m;
+            let database = state.catalog.get(&state.database_name);
+            domain_message = database.and_then(|d| crate::core::rql::domains::violation_in(&d, message)).unwrap_or(m);
             ("23514", domain_message.as_str())
         }
         None => (sqlstate, message),
@@ -9773,6 +9774,21 @@ where
         _ => None,
     };
     let message = null_message.as_deref().unwrap_or(message);
+    // `'(1,x)'::t`: a table's row type is one, though nothing casts to it
+    // yet; the cast's reader does not know the tables.
+    let row_type = message
+        .strip_prefix("type \"")
+        .and_then(|m| m.strip_suffix("\" does not exist"))
+        .filter(|_| {
+            state.error_text.contains("::") || crate::core::sql_scan::contains_ignore_ascii_case(&state.error_text, b"cast")
+        })
+        .map(|name| name.strip_prefix("public.").unwrap_or(name))
+        .filter(|name| state.catalog.get(&state.database_name).is_some_and(|d| d.schema_view(name).is_some()))
+        .map(|name| format!("cast to '{name}' is not supported yet"));
+    let (sqlstate, message) = match &row_type {
+        Some(message) => ("0A000", message.as_str()),
+        None => (sqlstate, message),
+    };
     // A name that is no column or function, which the engine's readers word
     // their own way: PostgreSQL's 42703 or 42883 (`undefined_names`).
     let diagnosed = undefined_names::subject(message).and_then(|function| {
