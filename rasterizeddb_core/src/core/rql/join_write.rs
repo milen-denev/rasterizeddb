@@ -187,8 +187,9 @@ pub(crate) fn columns_of(table: &str, database: &Database) -> Option<Vec<String>
 /// Every bare name that means something of `query`'s own when it is read in
 /// it: the columns of the relations it reads, at any depth, and those
 /// relations' names and aliases. `None` when it reads something whose columns
-/// are not known here: a query in brackets, a function, a CTE.
-pub(crate) fn own_names(query: &str, database: &Database) -> Option<Vec<String>> {
+/// are not known here: a query in brackets, a function, a CTE that is not
+/// among `known`, each with its columns.
+pub(crate) fn own_names(query: &str, known: &[(String, Vec<String>)], database: &Database) -> Option<Vec<String>> {
     let toks = tokens_spanned(query).0;
     let opens_query = |i: usize| {
         toks.get(i) == Some(&Tok::Punct('('))
@@ -204,17 +205,63 @@ pub(crate) fn own_names(query: &str, database: &Database) -> Option<Vec<String>>
     }
     let mut out = Vec::new();
     for relation in crate::core::rql::lock_set::relation_references(query) {
-        out.extend(columns_of(&relation.name, database)?);
-        out.push(relation.name.clone());
-        if relation.aliased {
-            let after = tokens_spanned(&query[relation.span.end..]).0;
-            let at = usize::from(after.first().is_some_and(|t| is_kw(t, "AS")));
-            if let Some(Tok::Word { text, quoted }) = after.get(at) {
-                out.push(column_key(text, *quoted));
-            }
+        match known.iter().find(|(name, _)| *name == relation.name) {
+            Some((_, columns)) => out.extend(columns.iter().cloned()),
+            None => out.extend(columns_of(&relation.name, database)?),
         }
+        out.push(relation.name.clone());
+        out.extend(alias_of(query, &relation));
     }
     Some(out)
+}
+
+/// The alias `relation` of `query` is given.
+fn alias_of(query: &str, relation: &crate::core::rql::lock_set::RelationRef) -> Option<String> {
+    if !relation.aliased {
+        return None;
+    }
+    let after = tokens_spanned(&query[relation.span.end..]).0;
+    let at = usize::from(after.first().is_some_and(|t| is_kw(t, "AS")));
+    match after.get(at) {
+        Some(Tok::Word { text, quoted }) => Some(column_key(text, *quoted)),
+        _ => None,
+    }
+}
+
+/// The names what `query` reads goes by in it, at any depth: `a.` before a
+/// column means this query's `a` where it has one, whatever is called so
+/// around it.
+pub(crate) fn own_relations(query: &str) -> Vec<String> {
+    let mut out: Vec<String> = crate::core::rql::lock_set::relation_references(query)
+        .iter()
+        .map(|relation| {
+            let name = || crate::core::sql_scan::last_name_segment(&relation.name).trim_matches('"').to_string();
+            alias_of(query, relation).unwrap_or_else(name)
+        })
+        .collect();
+    // `FROM (SELECT …) a`.
+    let (toks, spans) = tokens_spanned(query);
+    let mut derived: Vec<bool> = Vec::new();
+    for i in 0..toks.len() {
+        match &toks[i] {
+            Tok::Punct('(') => derived.push(
+                i > 0
+                    && (["FROM", "JOIN", "LATERAL"].iter().any(|k| is_kw(&toks[i - 1], k))
+                        || (toks[i - 1] == Tok::Punct(',')
+                            && crate::core::rql::subquery::after_comma_in_from_list(query, spans[i].start))),
+            ),
+            Tok::Punct(')') => {
+                if derived.pop() == Some(true) {
+                    let at = i + 1 + usize::from(toks.get(i + 1).is_some_and(|t| is_kw(t, "AS")));
+                    if let Some(Tok::Word { text, quoted }) = toks.get(at) {
+                        out.push(column_key(text, *quoted));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Words that are no column's name unless quoted.

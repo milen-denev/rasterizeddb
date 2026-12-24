@@ -748,7 +748,7 @@ const MARK: &str = "\u{1}with";
 /// The snapshot a `WITH` begins with, and a savepoint after it: what the
 /// statement writes from then on carries an id that snapshot does not see.
 /// `source` is the one its partitions were listed for.
-fn open_mark(database: &Arc<Database>, state: &mut SessionState, source: Option<&Visibility>) -> Option<(TxId, Visibility)> {
+pub(in crate::pgwire) fn open_mark(database: &Arc<Database>, state: &mut SessionState, source: Option<&Visibility>) -> Option<(TxId, Visibility)> {
     let transactions = &database.transactions;
     let settings = state.settings_mark();
     let advisory = state.advisory.mark();
@@ -773,7 +773,7 @@ fn open_mark(database: &Arc<Database>, state: &mut SessionState, source: Option<
 }
 
 /// Takes the savepoint `id` off again, its writes `kept` or undone.
-fn close_mark(database: &Arc<Database>, state: &mut SessionState, id: TxId, kept: bool) {
+pub(in crate::pgwire) fn close_mark(database: &Arc<Database>, state: &mut SessionState, id: TxId, kept: bool) {
     let Some(block) = state.transaction.as_mut() else { return };
     if let Some(at) = block.savepoints.iter().position(|sp| sp.id == id) {
         for sp in block.savepoints.drain(at..) {
@@ -1276,7 +1276,7 @@ pub(in crate::pgwire) fn alone(known: &[(String, String)], def: &CteDef) -> Stri
 pub(in crate::pgwire) fn constant(def: &CteDef, rows: &Rows) -> Result<String, Failure> {
     // A name with a capital keeps its quotes: this text is folded once more.
     use crate::core::rql::cte::written_name;
-    let mut names = rows.names.clone();
+    let mut names: Vec<String> = rows.names.iter().map(|name| super::kept_name(name, &def.body)).collect();
     if let Some(columns) = &def.columns {
         if columns.len() > names.len() {
             return Err((

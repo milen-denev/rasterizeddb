@@ -185,7 +185,7 @@ pub fn targets(sql: &str) -> Vec<String> {
 }
 
 /// Whether `text` begins as a `MERGE INTO`.
-fn is_merge(text: &str) -> bool {
+pub(crate) fn is_merge(text: &str) -> bool {
     let word = |text: &str, word: &str| {
         text.get(..word.len()).is_some_and(|w| w.eq_ignore_ascii_case(word)) && text[word.len()..].starts_with(char::is_whitespace)
     };
