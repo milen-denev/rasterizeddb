@@ -232,6 +232,149 @@ pub(crate) fn having_as_filter(sql: &str) -> Option<String> {
     text
 }
 
+/// Every `SELECT DISTINCT` in `sql` over groups that its list does not tell
+/// apart, over the derived table of its groups, and one sorted by an
+/// expression of its list, sorted by that item's position.
+///
+/// ```sql
+/// SELECT DISTINCT count(*) FROM t GROUP BY g ORDER BY count(*)
+/// SELECT DISTINCT __d0 AS "count" FROM (SELECT count(*) AS __d0 FROM t GROUP BY g) __distinct ORDER BY 1
+/// SELECT DISTINCT a + 1 AS v FROM t ORDER BY a + 1
+/// SELECT DISTINCT a + 1 AS v FROM t ORDER BY 1
+/// ```
+///
+/// The fold answered a row for each group, equal ones too, and the scan sorts
+/// by a column. The text of PostgreSQL's 42P10 where the groups are sorted by
+/// what is not in the list.
+pub(crate) fn distinct_queries(sql: &str) -> Result<Option<String>, String> {
+    use super::whole_rows::{Kind, Text};
+    let has = |word: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(sql, word);
+    if !has(b"distinct") || !(has(b"group") || has(b"order")) {
+        return Ok(None);
+    }
+    const SETS: &[&str] = &["UNION", "INTERSECT", "EXCEPT"];
+    let mut text: Option<String> = None;
+    // Innermost first; each is left as it is once it is rewritten.
+    for _ in 0..32 {
+        let current = text.as_deref().unwrap_or(sql);
+        let Some(t) = Text::new(current) else { break };
+        // (A view keeps its query as it was written, and has it read here
+        // when it is.)
+        if t.is(0, "CREATE") && (1..6).any(|i| t.is(i, "VIEW")) {
+            return Ok(None);
+        }
+        let mut next = None;
+        for at in (0..t.t.len()).rev().filter(|&i| t.is(i, "SELECT") && t.is(i + 1, "DISTINCT") && !t.is(i + 2, "ON")) {
+            let beside = |i: &usize| t.t[*i].up == t.t[at].up;
+            let after = |words: &[&str]| (at + 1..t.t.len()).filter(beside).find(|&i| t.is_any(i, words));
+            let a_branch = (0..at).rev().filter(beside).any(|i| t.is_any(i, SETS));
+            let last = if a_branch { after(&["ORDER", "LIMIT", "OFFSET", "FETCH"]) } else { None };
+            let closed = (at..t.t.len()).find(|&i| t.kind(i) == Some(Kind::Close) && t.t[i].mate < at);
+            let conflict = after(&["CONFLICT"]).filter(|&i| t.is(i - 1, "ON")).map(|i| i - 1);
+            let end = [after(SETS), last, after(&["RETURNING"]), conflict, closed].into_iter().flatten().map(|i| t.t[i].start).min();
+            let end = end.unwrap_or_else(|| current.trim_end().trim_end_matches(';').len());
+            let start = t.t[at].start;
+            // Asked only whether a row is there, or a value among them.
+            let tested = at.checked_sub(2).is_some_and(|i| t.paren(i + 1) && t.is_any(i, &["EXISTS", "IN", "ANY", "ALL", "SOME"]))
+                && after(&["LIMIT", "OFFSET", "FETCH"]).is_none();
+            let Some(query) = current.get(start..end) else { continue };
+            if let Some(query) = distinct_query(query.trim_end(), tested)? {
+                next = Some(format!("{}{query} {}", &current[..start], &current[end..]).trim_end().to_string());
+                break;
+            }
+        }
+        match next {
+            Some(next) => text = Some(next),
+            None => break,
+        }
+    }
+    Ok(text)
+}
+
+/// [`distinct_queries`] of the one query `sql`. `tested`: equal rows of it
+/// make no difference.
+fn distinct_query(sql: &str, tested: bool) -> Result<Option<String>, String> {
+    let Some(list_text) = strip_word(sql, "SELECT").and_then(|rest| strip_word(rest, "DISTINCT")) else { return Ok(None) };
+    let list_at = sql.len() - list_text.len();
+    let Some(from_at) = find_keyword(sql, "FROM", list_at) else { return Ok(None) };
+    if ["FOR", "WINDOW", "INTO"].iter().any(|w| find_keyword(sql, w, list_at).is_some()) {
+        return Ok(None);
+    }
+    let list = sql[list_at..from_at].trim();
+    let group_at = find_phrase(sql, &["GROUP", "BY"], from_at);
+    let order_at = find_phrase(sql, &["ORDER", "BY"], from_at);
+    if group_at.is_none() && order_at.is_none() {
+        return Ok(None);
+    }
+    let after_order = order_at.map_or(from_at, |at| phrase_end(sql, at, &["ORDER", "BY"]));
+    let tail_at =
+        ["LIMIT", "OFFSET", "FETCH"].iter().filter_map(|w| find_keyword(sql, w, after_order)).min().unwrap_or(sql.len());
+    let body = sql[from_at..order_at.unwrap_or(tail_at).min(tail_at)].trim();
+    let order_text = order_at.map(|_| &sql[after_order..tail_at]).unwrap_or("");
+    let tail = sql[tail_at..].trim();
+    let Some(items) = read_items(list) else { return Ok(None) };
+    // Windows and grouping sets have their own form (`rewrite`).
+    if over_at_top(list) || over_at_top(order_text) || group_at.is_some_and(|at| names_grouping_sets(&sql[at..])) {
+        return Ok(None);
+    }
+    let groups = match group_at {
+        Some(_) if !tested => match with_resolved_keys(body, &items) {
+            Some(body) if !lists_the_keys(&body, &items) => Some(body),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut repeats = false;
+    let mut terms = Vec::new();
+    for raw in split_definitions(order_text).iter().filter(|raw| !raw.trim().is_empty()) {
+        let Some((expr, modifiers)) = sort_term(raw) else { return Ok(None) };
+        let column = super::window_join::is_bare_reference(expr);
+        // (`t.g` where the list says `g`.)
+        let last = |text: &str| norm(text.rsplit('.').next().unwrap_or(text));
+        let named = || items.iter().position(|i| column && super::window_join::is_bare_reference(&i.expr) && last(&i.expr) == last(expr));
+        terms.push(match resolve_sort(expr, &items) {
+            Some(Sort::Repeated(at)) => {
+                repeats |= !column;
+                if column && groups.is_none() { raw.trim().to_string() } else { format!("{}{modifiers}", at + 1) }
+            }
+            Some(Sort::Item(at)) if groups.is_some() => format!("{}{modifiers}", at + 1),
+            Some(Sort::Expr(_)) if groups.is_some() => match named() {
+                Some(at) => format!("{}{modifiers}", at + 1),
+                None => return Err("for SELECT DISTINCT, ORDER BY expressions must appear in select list".to_string()),
+            },
+            None if groups.is_some() => return Ok(None),
+            _ => raw.trim().to_string(),
+        });
+    }
+    let mut out = match groups {
+        Some(body) => {
+            let inner: Vec<String> = items.iter().enumerate().map(|(i, item)| format!("{} AS __d{i}", item.expr)).collect();
+            let shown: Vec<String> =
+                items.iter().enumerate().map(|(i, item)| format!("__d{i} AS {}", super::views::quote_ident(&item.name))).collect();
+            format!("SELECT DISTINCT {} FROM (SELECT {} {body}) __distinct", shown.join(", "), inner.join(", "))
+        }
+        None if repeats => format!("SELECT DISTINCT {list} {body}"),
+        None => return Ok(None),
+    };
+    if !terms.is_empty() {
+        out.push_str(" ORDER BY ");
+        out.push_str(&terms.join(", "));
+    }
+    if !tail.is_empty() {
+        out.push(' ');
+        out.push_str(tail);
+    }
+    Ok(Some(out))
+}
+
+/// Whether each key of `body`'s `GROUP BY` is one of `items`: no two groups
+/// are one row then.
+fn lists_the_keys(body: &str, items: &[Item]) -> bool {
+    let Some((start, end)) = group_list(body) else { return false };
+    let listed: Vec<String> = items.iter().map(|i| norm(&i.expr)).collect();
+    split_definitions(&body[start..end]).iter().all(|key| listed.contains(&norm(key)))
+}
+
 /// [`having_as_filter`] of the one query `sql`.
 fn having_over_groups(sql: &str) -> Option<String> {
     let after_select = strip_word(sql, "SELECT")?;
@@ -1023,6 +1166,48 @@ fn grouping_keys(body: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinct_over_groups_reads_them_from_a_derived_table() {
+        for (sql, there) in [
+            (
+                "SELECT DISTINCT count(*) FROM t GROUP BY g",
+                r#"SELECT DISTINCT __d0 AS "count" FROM (SELECT count(*) AS __d0 FROM t GROUP BY g) __distinct"#,
+            ),
+            (
+                "SELECT DISTINCT g % 2 AS v, count(*) FROM t GROUP BY g HAVING count(*) > 1 ORDER BY count(*) DESC, v LIMIT 2",
+                r#"SELECT DISTINCT __d0 AS "v", __d1 AS "count" FROM (SELECT g % 2 AS __d0, count(*) AS __d1 FROM t GROUP BY g HAVING count(*) > 1) __distinct ORDER BY 2 DESC, 1 LIMIT 2"#,
+            ),
+            (
+                "SELECT x.v FROM (SELECT DISTINCT max(a) AS v FROM t GROUP BY g) x JOIN u ON u.id = x.v",
+                r#"SELECT x.v FROM (SELECT DISTINCT __d0 AS "v" FROM (SELECT max(a) AS __d0 FROM t GROUP BY g) __distinct ) x JOIN u ON u.id = x.v"#,
+            ),
+            // Sorted by an item's expression.
+            ("SELECT DISTINCT a+1 AS v FROM t WHERE a > 1 ORDER BY a + 1 DESC LIMIT 3", "SELECT DISTINCT a+1 AS v FROM t WHERE a > 1 ORDER BY 1 DESC LIMIT 3"),
+            ("SELECT DISTINCT b, lower(s) FROM t ORDER BY lower(s), b", "SELECT DISTINCT b, lower(s) FROM t ORDER BY 2, b"),
+            (
+                "SELECT id FROM t WHERE a IN (SELECT DISTINCT b+2 FROM u ORDER BY b+2 LIMIT 5) ORDER BY a+1",
+                "SELECT id FROM t WHERE a IN (SELECT DISTINCT b+2 FROM u ORDER BY 1 LIMIT 5 ) ORDER BY a+1",
+            ),
+        ] {
+            assert_eq!(distinct_queries(sql).unwrap().as_deref(), Some(there), "{sql}");
+        }
+        for kept in [
+            "SELECT DISTINCT g, count(*) FROM t GROUP BY g ORDER BY count(*)",
+            "SELECT DISTINCT a FROM t ORDER BY a",
+            "SELECT DISTINCT t.a AS v FROM t ORDER BY a",
+            "SELECT DISTINCT a+1 AS v FROM t ORDER BY v",
+            "SELECT DISTINCT * FROM t ORDER BY a+1",
+            "SELECT DISTINCT ON (a) a, b FROM t ORDER BY a, b+1",
+            "SELECT id FROM t WHERE EXISTS (SELECT DISTINCT count(*) FROM u GROUP BY k)",
+            "SELECT DISTINCT count(*) FROM t",
+            "CREATE VIEW v AS SELECT DISTINCT count(*) FROM t GROUP BY g",
+        ] {
+            assert_eq!(distinct_queries(kept).unwrap(), None, "{kept}");
+        }
+        assert!(distinct_queries("SELECT DISTINCT count(*) FROM t GROUP BY g ORDER BY g").is_err());
+        assert!(distinct_queries("SELECT DISTINCT t.g AS x FROM t GROUP BY g, h ORDER BY t.g").is_ok());
+    }
 
     #[test]
     fn a_window_over_groups_reads_a_derived_table() {
