@@ -651,9 +651,23 @@ impl StatusLog {
     /// flushes.
     #[cfg(feature = "sharding_2pc")]
     pub fn record_prepared_family(&self, live: &[TxId], rolled_back: &[TxId]) {
+        self.record_family(live, BITS_RESERVED, rolled_back);
+    }
+
+    /// Records a transaction with savepoints committed: `live` (itself and
+    /// every savepoint still in it) committed, its savepoints in
+    /// `rolled_back` aborted. Under one hold of the lock, for the reason
+    /// [`Self::record_prepared_family`] gives: a flush by another session in
+    /// between would put the commit on disk without its savepoints', and a
+    /// crash then would leave the transaction without the rows they wrote.
+    pub fn record_committed_family(&self, live: &[TxId], rolled_back: &[TxId]) {
+        self.record_family(live, BITS_COMMITTED, rolled_back);
+    }
+
+    fn record_family(&self, live: &[TxId], bits: u8, rolled_back: &[TxId]) {
         let mut inner = self.inner.lock();
         for tx in live {
-            self.record_locked(&mut inner, *tx, BITS_RESERVED);
+            self.record_locked(&mut inner, *tx, bits);
         }
         for tx in rolled_back {
             self.record_locked(&mut inner, *tx, BITS_ABORTED);
