@@ -435,11 +435,17 @@ async fn a_default_of_an_enum_column_is_a_label() {
     all(
         &db,
         &mut s,
-        &["CREATE TYPE ymood AS ENUM ('a', 'b')", "CREATE TABLE ye (id INT, m ymood)", "CREATE VIEW yev AS SELECT * FROM ye"],
+        &[
+            "CREATE TYPE ymood AS ENUM ('a', 'b')",
+            "CREATE TABLE ye (id INT, m ymood)",
+            "CREATE VIEW yev AS SELECT * FROM ye",
+            "CREATE VIEW yey (k, w) AS SELECT id, m FROM yev",
+        ],
     )
     .await;
     for sql in [
         "ALTER VIEW yev ALTER m SET DEFAULT 'zz'",
+        "ALTER VIEW yey ALTER w SET DEFAULT 'zz'",
         "ALTER VIEW yev ALTER m SET DEFAULT ('zz')",
         "ALTER TABLE ye ALTER m SET DEFAULT 'zz'",
         "CREATE TABLE ye2 (id INT, m ymood DEFAULT 'zz')",

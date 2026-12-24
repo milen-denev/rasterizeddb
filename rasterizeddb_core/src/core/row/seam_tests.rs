@@ -155,6 +155,7 @@ const CALLED_ON_SHELL: &[&str] = &[
     "delete_rows",
     "delete_rows_in_txn",
     "delete_rows_as_of",
+    "delete_row_like",
     "update_rows",
     "update_rows_in_txn",
     "update_rows_with_expressions",
@@ -630,6 +631,11 @@ async fn a_shell_refuses_every_data_method() {
         "delete_rows_as_of",
         unit(shell.delete_rows_as_of("id = 1", fetch(&shell), None, FROZEN_TX, Some(vis()), None).await),
     );
+    #[cfg(feature = "sharding_raft")]
+    {
+        let like = crate::core::row::identifying_key::RowAsWritten::of(&shell.schema, |_| Some(&[0u8][..])).unwrap();
+        expect("delete_row_like", unit(shell.delete_row_like("id = 1", &like, FROZEN_TX, Some(vis())).await));
+    }
     let set = || {
         let mut s = SmallVec::new();
         s.push(payload(b"w", 1, DbType::STRING));
