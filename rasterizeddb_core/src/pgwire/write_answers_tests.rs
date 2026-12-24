@@ -882,3 +882,55 @@ async fn a_correlated_write_without_a_key() {
     let (code, message) = refused(&db, &mut s, "UPDATE k SET b = (SELECT (random() * h.id)::int FROM h WHERE h.id = k.a)").await;
     assert!(code == "0A000" && message.contains("volatile"), "{message}");
 }
+
+/// The rows of one partition that a foreign key's action on another's takes
+/// or changes, where the partitions have row triggers: the statement counts
+/// and writes them all first, and a key that refuses is asked after them.
+/// Every answer is PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_action_on_another_partition_waits_for_its_rows() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE told (what TEXT)").await;
+    let tell = "CREATE FUNCTION tell() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO told VALUES (TG_OP || OLD.id); RETURN NULL; END $$";
+    ok(&db, &mut s, tell).await;
+    let both = "DELETE FROM q WHERE id IN (1, 11) RETURNING id";
+    let gone = "2,NULL,6;12,2,0";
+    let cascade = "(up) REFERENCES q1 (id) ON DELETE CASCADE";
+    for (key, sql, answer, left, told) in [
+        (cascade, both, Some("1;11"), gone, "DELETE1,DELETE11"),
+        // One the statement does not name is taken, and not counted.
+        (cascade, "DELETE FROM q WHERE id = 1 RETURNING id", Some("1"), gone, "DELETE1,DELETE11"),
+        ("(up) REFERENCES q1 (id)", both, Some("1;11"), gone, "DELETE1,DELETE11"),
+        ("(up) REFERENCES q1 (id)", "DELETE FROM q WHERE id = 2 RETURNING id", None, "1,NULL,5;2,NULL,6;11,1,0;12,2,0", "NULL"),
+        (
+            "(up) REFERENCES q1 (v) ON UPDATE SET NULL",
+            "UPDATE q SET v = v + 100 WHERE v = 5 OR up = 5 RETURNING id",
+            Some("1;11"),
+            "1,NULL,105;2,NULL,6;11,NULL,100;12,6,0",
+            "UPDATE1,UPDATE11,UPDATE11",
+        ),
+    ] {
+        let children = if key.contains("(v)") { "(11, 5, 0), (12, 6, 0)" } else { "(11, 1, 0), (12, 2, 0)" };
+        for made in [
+            "CREATE TABLE q (id INT PRIMARY KEY, up INT, v INT) PARTITION BY RANGE (id)",
+            "CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10)",
+            "CREATE TABLE q2 PARTITION OF q FOR VALUES FROM (10) TO (20)",
+            "ALTER TABLE q1 ADD UNIQUE (v)",
+            &format!("INSERT INTO q VALUES (1, NULL, 5), (2, NULL, 6), {children}"),
+            &format!("ALTER TABLE q2 ADD FOREIGN KEY {key}"),
+            "CREATE TRIGGER t AFTER UPDATE OR DELETE ON q1 FOR EACH ROW EXECUTE FUNCTION tell()",
+            "CREATE TRIGGER t AFTER UPDATE OR DELETE ON q2 FOR EACH ROW EXECUTE FUNCTION tell()",
+        ] {
+            ok(&db, &mut s, made).await;
+        }
+        match answer {
+            Some(answer) => assert_eq!(cells(&db, &mut s, sql).await.join(";"), answer, "{key}: {sql}"),
+            None => assert_eq!(refused(&db, &mut s, sql).await.0, "23503", "{key}: {sql}"),
+        }
+        assert_eq!(cells(&db, &mut s, "SELECT * FROM q ORDER BY id").await.join(";"), left, "{key}: {sql}");
+        assert_eq!(cells(&db, &mut s, "SELECT string_agg(what, ',') FROM told").await, [told], "{key}: {sql}");
+        ok(&db, &mut s, "DROP TABLE q").await;
+        ok(&db, &mut s, "TRUNCATE told").await;
+    }
+}

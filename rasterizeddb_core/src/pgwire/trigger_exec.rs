@@ -1946,7 +1946,7 @@ pub(super) async fn run_function(
     };
     vars.extend(returned.iter().flat_map(|returned| returned.variables()));
     let around = policy_paths::enter_body(state);
-    let ran = run_function_body(database, state, routine, &ctx, &block, vars, depth).await;
+    let ran = trigger_whole::apart(run_function_body(database, state, routine, &ctx, &block, vars, depth)).await;
     policy_paths::leave_body(state, around);
     policy_paths::leave_definer(state, before);
     let Some(returned) = returned else { return ran };
@@ -3616,6 +3616,26 @@ async fn fire_write(
         Event::Delete => format!("DELETE {count}"),
         Event::Truncate => "TRUNCATE TABLE".to_string(),
     }))
+}
+
+/// What an `UPDATE` or `DELETE` run on one partition after another does once
+/// all of its rows are written: the `AFTER` triggers and the foreign keys'
+/// actions of every one of them.
+pub(super) struct OverPartitions(trigger_whole::StatementTriggers);
+
+impl OverPartitions {
+    pub(super) fn new() -> OverPartitions {
+        OverPartitions(trigger_whole::StatementTriggers::of_partitions())
+    }
+
+    /// Runs `writes`, the partitions' statements.
+    pub(super) fn within<F: std::future::Future>(&self, writes: F) -> impl std::future::Future<Output = F::Output> + use<F> {
+        self.0.within(writes)
+    }
+
+    pub(super) async fn end(&self, database: &Arc<Database>, state: &mut SessionState) -> io::Result<Result<(), Failure>> {
+        Box::pin(self.0.end(database, state)).await
+    }
 }
 
 /// Does what the foreign keys of a write held back, with the triggers of the

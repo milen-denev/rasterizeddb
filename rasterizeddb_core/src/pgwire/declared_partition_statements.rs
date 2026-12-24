@@ -4208,7 +4208,23 @@ where
         drop_kept(database, state.current_tx(), &temps).await;
         return finish(database, state, stream, own_block, Err(failure), &[]).await;
     }
-    let each = run_each(database, state, &statements, verb, counted, result_formats, omit_description);
+    // The triggers and the foreign keys' actions of all of them, once each has
+    // written its rows. (Rows that move to another partition are no foreign
+    // key's business, and each statement that moves them ends by itself.)
+    let each: analytics::Boxed<'_, io::Result<Ran>> = if verb != "INSERT" && counted > 1 && counted == statements.texts.len() {
+        let (statements, state) = (&statements, &mut *state);
+        Box::pin(async move {
+            let whole = super::trigger_exec::OverPartitions::new();
+            let part = run_each(database, &mut *state, statements, verb, counted, result_formats, omit_description);
+            let mut ran = whole.within(part).await?;
+            if ran.result.is_ok() {
+                ran.result = whole.end(database, state).await?;
+            }
+            Ok(ran)
+        })
+    } else {
+        run_each(database, state, &statements, verb, counted, result_formats, omit_description)
+    };
     use crate::core::rql::executor;
     let mut checks = executor::ChecksLeft::default();
     let several = statements.texts.len() > 1;

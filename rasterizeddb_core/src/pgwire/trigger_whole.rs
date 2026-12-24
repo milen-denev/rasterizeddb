@@ -26,13 +26,18 @@ pub(super) struct StatementTriggers {
     /// Made for this statement, whose end is where the queue is run; not for
     /// one run as another's action.
     ends_here: bool,
-    /// The statement has several parts that write (`run_with_clause`).
+    /// The statement has several parts that write (`run_with_clause`,
+    /// `of_partitions`).
     several: bool,
     /// What the parts of a `WITH` share.
     parts: Option<std::sync::Arc<Parts>>,
     /// The part about to run meets what another has written: it reads what
     /// was there when the statement began.
     apart: bool,
+    /// The parts are an `UPDATE`'s or a `DELETE`'s of several partitions: a
+    /// foreign key's action waits until all are done, or it would take a row
+    /// that one of them is still to count.
+    over_partitions: bool,
 }
 
 /// What the parts of a `WITH` share, each of which reads as if it were alone.
@@ -102,12 +107,12 @@ enum Later {
 
 tokio::task_local! {
     /// The statement a foreign key's action is run for; `None` in a
-    /// trigger's body.
+    /// function's body.
     static RUN_FOR: Option<StatementTriggers>;
 }
 
-/// Runs `body`, a trigger function's: what it runs are statements of their
-/// own, whatever statement fired it.
+/// Runs `body`, a function's: what it runs are statements of their
+/// own, whatever statement fired or called it.
 pub(super) fn apart<F: std::future::Future>(body: F) -> impl std::future::Future<Output = F::Output> {
     RUN_FOR.scope(None, body)
 }
@@ -180,7 +185,14 @@ impl StatementTriggers {
         match RUN_FOR.try_with(Clone::clone).ok().flatten() {
             Some(outer) => StatementTriggers { ends_here: false, ..outer },
             None => {
-                StatementTriggers { whole: Default::default(), ends_here: true, several: false, parts: None, apart: false }
+                StatementTriggers {
+                    whole: Default::default(),
+                    ends_here: true,
+                    several: false,
+                    parts: None,
+                    apart: false,
+                    over_partitions: false,
+                }
             }
         }
     }
@@ -188,6 +200,17 @@ impl StatementTriggers {
     /// Those of a statement with several parts that write.
     fn of_several(parts: Parts) -> StatementTriggers {
         StatementTriggers { several: true, parts: Some(std::sync::Arc::new(parts)), ..StatementTriggers::of_statement() }
+    }
+
+    /// Those of an `UPDATE` or `DELETE` run on one partition after another,
+    /// each [`within`](Self::within) it.
+    pub(super) fn of_partitions() -> StatementTriggers {
+        StatementTriggers { several: true, over_partitions: true, ..StatementTriggers::of_statement() }
+    }
+
+    /// Runs `part`, a statement this one is made of.
+    pub(super) fn within<F: std::future::Future>(&self, part: F) -> impl std::future::Future<Output = F::Output> + use<F> {
+        RUN_FOR.scope(Some(self.clone()), part)
     }
 
     /// The snapshot the part running reads under, when it meets what another
@@ -208,7 +231,7 @@ impl StatementTriggers {
 
     /// Whether every foreign key's action waits for the other parts.
     pub(super) fn holds(&self) -> bool {
-        self.parts.as_ref().is_some_and(|p| p.meet)
+        self.over_partitions || self.parts.as_ref().is_some_and(|p| p.meet)
     }
 
     /// Notes that a part wrote the row of `table` that `named` names.
@@ -544,7 +567,7 @@ async fn act(
     action: &HeldAction,
     fired: &StatementTriggers,
 ) -> io::Result<Result<(), Failure>> {
-    let outer = StatementTriggers { several: false, parts: None, apart: false, ..fired.clone() };
+    let outer = StatementTriggers { several: false, parts: None, apart: false, over_partitions: false, ..fired.clone() };
     let run = RUN_FOR.scope(Some(outer), fresh(Box::pin(run_whole(database, state, &action.statement, &[], true))));
     if let Err(e) = run.await? {
         return Ok(Err(e));
