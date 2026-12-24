@@ -131,6 +131,9 @@ pub struct PeerHandle {
     /// How much of this node's stream the peer reported at the last
     /// handshake that found it ahead of this node's own log. Zero otherwise.
     ahead: AtomicU64,
+    /// The statements it knows ([`super::protocol::HelloAck::knows`]), as its
+    /// last answer to a greeting said; 0 before the first.
+    knows: AtomicU64,
     codec: AtomicU64,
     /// Last observed compression ratio, as `f64` bits. `0` means "not yet".
     last_ratio: AtomicU64,
@@ -188,6 +191,11 @@ impl PeerHandle {
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::Relaxed);
         self.kick.notify_waiters();
+    }
+
+    /// Whether it has said that it knows the statements of 1.2.10.
+    pub fn knows_1_2_10(&self) -> bool {
+        self.knows.load(Ordering::Relaxed) & u64::from(super::protocol::KNOWS_1_2_10) != 0
     }
 
     pub fn acked_seq(&self) -> u64 {
@@ -290,6 +298,7 @@ fn handle(config: &PeerConfig) -> Arc<PeerHandle> {
         links: AtomicU64::new(0),
         state: AtomicU8::new(PeerState::Streaming as u8),
         ahead: AtomicU64::new(0),
+        knows: AtomicU64::new(0),
         codec: AtomicU64::new(Codec::None.as_wire() as u64),
         last_ratio: AtomicU64::new(0),
         last_error: Mutex::new(None),
@@ -479,6 +488,7 @@ async fn connect(replication: &Arc<Replication>, peer: &Arc<PeerHandle>) -> Resu
     peer.remote_node.store(ack.node_id, Ordering::Relaxed);
     peer.codec
         .store(ack.codec.as_wire() as u64, Ordering::Relaxed);
+    peer.knows.store(u64::from(ack.knows), Ordering::Relaxed);
 
     let mut link = Link {
         client,

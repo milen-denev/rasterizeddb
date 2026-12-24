@@ -1106,9 +1106,12 @@ async fn stand_in_peer(request_timeout: Duration) -> StandIn {
                                 codec: super::config::Codec::None,
                                 clock: 1,
                                 applied: Vec::new(),
+                                knows: 0,
                             };
                             let mut out = Vec::new();
                             ack.encode(&mut out);
+                            // As 1.2.9 writes it: nothing after the vector.
+                            out.truncate(out.len() - 4);
                             protocol::plain_frame(FrameKind::HelloAck, 0, &out)
                         }
                         Ok(FrameKind::Ping) => {
@@ -1176,6 +1179,8 @@ async fn a_peer_that_goes_away_is_reported_down_with_nothing_to_send_it() {
 
     let to_two = one.replication.peer("two").expect("the peer is configured");
     eventually("the link to come up", || async { to_two.is_connected() }).await;
+    let older = one.replication.peers_know_1_2_10().expect_err("a peer of 1.2.9");
+    assert!(older.contains("\"two\""), "{older}");
 
     // Up, and staying up through several request timeouts of saying nothing.
     tokio::time::sleep(REQUEST_TIMEOUT * 3).await;

@@ -521,6 +521,7 @@ async fn the_status_view_reports_a_connected_peer() {
             .any(|line| line.contains("two") && line.contains("up"))
     })
     .await;
+    assert_eq!(one.replication.peers_know_1_2_10(), Ok(()), "its answer to the greeting says so");
 }
 
 /// A cluster name is a misconfiguration guard, and it has to actually guard.
