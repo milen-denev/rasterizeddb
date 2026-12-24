@@ -522,9 +522,10 @@ fn is_a_reference(t: &Text<'_>, i: usize) -> bool {
     if (t.text(i + 1) == "=" && t.text(i + 2) == ">" && t.t[i + 1].end == t.t[i + 2].start) || t.text(i + 1) == ":" && t.text(i + 2) == "=" {
         return false;
     }
-    // `OVER ("W" …)`, `WINDOW w AS ("W" …)`, `COLUMNS ("A" int …)`.
+    // `OVER ("W" …)`, `WINDOW w AS ("W" …)`, `COLUMNS ("A" int …)`; what a
+    // window's `BY` is followed by is a column.
     let up = t.t[i].up;
-    !(t.kind(up) == Some(Kind::Open) && up > 0 && t.is_any(up - 1, &["OVER", "AS", "COLUMNS"]))
+    !(t.kind(up) == Some(Kind::Open) && up > 0 && t.is_any(up - 1, &["OVER", "AS", "COLUMNS"]) && t.find(up + 1, i, &["BY"]).is_none())
 }
 
 enum Judged {
@@ -698,6 +699,8 @@ mod tests {
             r#"SELECT max("A") FROM lo"#,
             r#"SELECT "A" FROM lo x JOIN ct ON true"#,
             r#"SELECT sum(w) OVER (ORDER BY "A") FROM ct, lo"#,
+            r#"SELECT sum(w) OVER (PARTITION BY w, "A") FROM ct, lo"#,
+            r#"SELECT sum(w) OVER v FROM ct, lo WINDOW v AS (PARTITION BY id ORDER BY w, "A")"#,
             r#"SELECT id FROM ct WHERE EXISTS (SELECT 1 FROM lo WHERE "A" = id)"#,
             r#"SELECT id FROM lo, ct WHERE EXISTS (SELECT 1 FROM ct WHERE "A" = id)"#,
             r#"WITH s AS (SELECT a FROM lo) SELECT "A" FROM s"#,
