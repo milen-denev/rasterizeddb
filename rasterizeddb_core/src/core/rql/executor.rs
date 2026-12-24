@@ -25924,9 +25924,9 @@ async fn store_json_inline(
                     default.written = None;
                 }
             }
-            for version in &mut versions {
+            versions.change(|version| {
                 let Some(slot) = version.values.iter().position(|(name, _, _)| name.eq_ignore_ascii_case(column)) else {
-                    continue;
+                    return Ok(());
                 };
                 // A NULL has no bytes: its companion says that it is one.
                 let bytes = match json_reference_in(&version.values, column) {
@@ -25937,7 +25937,8 @@ async fn store_json_inline(
                 block.into_slice_mut().copy_from_slice(&bytes);
                 let name = version.values[slot].0.clone();
                 version.values[slot] = (name, block, crate::core::db_type::DbType::JSONB);
-            }
+                Ok(())
+            })?;
         }
         Ok(versions)
     })

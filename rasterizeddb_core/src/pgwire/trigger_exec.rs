@@ -3603,7 +3603,7 @@ async fn policy_is_first(
         }
     }
     let ended = state.transaction.take();
-    let mut beside = Beside { state, ended };
+    let beside = Beside { state, ended };
     let mut row = new.clone();
     if event == Event::Insert {
         let (mut given, mut constants) = (assigned.to_vec(), std::collections::HashMap::new());
@@ -4048,7 +4048,8 @@ async fn locked_then_read(
                 .collect();
             let mut without = std::collections::HashMap::new();
             for some in differ.chunks(200) {
-                let read = Box::pin(query_resolved(database, state, &others(some)));
+                let text = others(some);
+                let read = Box::pin(query_resolved(database, state, &text));
                 match crate::core::rql::statement_snapshot::under(Some(trigger_whole::now_without(began)), read).await? {
                     Ok(rows) => without.extend(rows.rows.into_iter().map(|row| (key_of(&row), row))),
                     Err(e) => return Ok(Err(e)),

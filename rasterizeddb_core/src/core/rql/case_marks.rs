@@ -9,7 +9,7 @@
 
 use super::whole_rows::{Kind, Text, is_temporary};
 use crate::core::database::Database;
-use crate::core::sql_scan::{contains_ignore_ascii_case, is_identifier_byte, skip_comment, skip_quoted};
+use crate::core::sql_scan::{contains_ignore_ascii_case, is_identifier_byte, skip_quoted};
 
 /// The start of the stand-in of every capital, `_0x41_` to `_0x5a_`.
 const STAND_IN: [&[u8]; 2] = [b"_0x4", b"_0x5"];
