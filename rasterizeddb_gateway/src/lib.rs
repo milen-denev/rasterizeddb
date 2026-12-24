@@ -51,6 +51,7 @@ pub mod pg;
 pub mod rebalance;
 pub mod relay;
 pub mod route;
+mod route_key;
 pub mod schema;
 pub mod scram;
 pub mod session;

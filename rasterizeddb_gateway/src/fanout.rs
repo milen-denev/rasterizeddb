@@ -95,7 +95,7 @@ impl Session {
             if self.core.shared.cfg.two_phase {
                 return self.fan_write(conn, msg, merge, &shards).await;
             }
-            return self.each_shard(conn, msg, &shards).await;
+            return self.each_shard(conn, msg, merge, &shards).await;
         }
         if in_txn {
             if let Err((code, m)) = self.join_txn(&shards).await {
@@ -806,7 +806,7 @@ impl Session {
 
     /// `unrouted_writes = each_shard`: the write on every shard in turn,
     /// each in its own transaction; counts summed.
-    async fn each_shard<S: AsyncWrite + Unpin>(&mut self, conn: &mut S, msg: &[u8], shards: &[u32]) -> io::Result<Outcome> {
+    async fn each_shard<S: AsyncWrite + Unpin>(&mut self, conn: &mut S, msg: &[u8], merge: Merge, shards: &[u32]) -> io::Result<Outcome> {
         let _ = conn;
         let mut applied: Vec<u32> = Vec::new();
         let mut total = 0u64;
@@ -827,7 +827,10 @@ impl Session {
             };
             // A part, so the shard writes the rows it owns and skips the
             // ranges it does not.
-            let req = Request::ExecPart { session: id, map_epoch: self.core.map().epoch(), merge: Merge::Concat, bytes: msg.to_vec() }.encode();
+            let req = Request::ExecPart { session: id, map_epoch: self.core.map().epoch(), merge: merge.clone(), bytes: msg.to_vec() }.encode();
+            // Every shard's copy of a reference table has the same rows: one
+            // shard's answer is the statement's.
+            let counted = merge != Merge::Any || applied.is_empty();
             let mut bytes = Vec::new();
             let mut resp = link.call(&self.core, &req).await;
             loop {
@@ -836,7 +839,7 @@ impl Session {
                         if first_head.is_none() && !p.head.is_empty() {
                             first_head = Some(p.head.clone());
                         }
-                        for (_, r) in &p.rows {
+                        for (_, r) in p.rows.iter().filter(|_| counted) {
                             rows.extend_from_slice(r);
                         }
                         bytes.extend_from_slice(&p.tail);
@@ -862,7 +865,7 @@ impl Session {
                 && let Some((head, n)) = pg::tag_count(m)
             {
                 tag_head = head;
-                total += n;
+                total += if counted { n } else { 0 };
             }
             applied.push(s);
         }
@@ -1236,7 +1239,7 @@ impl Session {
     /// One extended-protocol statement (`[Parse] Bind [Describe] Execute
     /// Sync`), as any shard can run it: the client's statement under the
     /// unnamed name, parsed in the batch itself. `None` for any other batch.
-    fn one_statement(&self, batch: &[u8]) -> Option<OneStatement> {
+    pub(crate) fn one_statement(&self, batch: &[u8]) -> Option<OneStatement> {
         // One more than the longest that fits: a batch may hold millions.
         let msgs: Vec<(u8, &[u8])> = pg::messages(batch).take(6).collect();
         let tags: Vec<u8> = msgs.iter().map(|(t, _)| *t).collect();
@@ -1267,13 +1270,24 @@ impl Session {
             || self.out.get(start..).is_some_and(|answer| pg::messages(answer).any(|(t, _)| t == b'1'))
     }
 
+    /// The one shard of the block that `batch` ends, under two-phase commit:
+    /// it goes there, with nothing to prepare, as a simple query's does.
+    pub(crate) fn ends_on(&self, batch: &[u8]) -> Option<u32> {
+        if self.txn.shards.len() != 1 || self.txn.status == b'I' || !self.core.shared.cfg.two_phase || batch.len() > 4096 {
+            return None;
+        }
+        let one = self.one_statement(batch)?;
+        matches!(crate::session::local_of(&one.text), crate::session::Local::End { .. }).then(|| self.txn.shards[0])
+    }
+
     /// COMMIT or ROLLBACK sent with the extended protocol, under two-phase
     /// commit: the block ends on every shard it reached, as it does for a
     /// simple query. Sent to a shard like any statement, it would end there
-    /// alone. `None` for any other batch, and while no shard is reached.
+    /// alone. `None` for any other batch, and for a block on one shard or none
+    /// ([`Self::ends_on`]).
     pub(crate) async fn end_prepared(&mut self, batch: &[u8]) -> Option<Outcome> {
         // Nothing longer is one of them: not worth taking apart.
-        if self.txn.shards.is_empty() || batch.len() > 4096 {
+        if self.txn.shards.len() < 2 || batch.len() > 4096 {
             return None;
         }
         // COMMIT AND CHAIN opens another block: the shard's to do.
@@ -1566,6 +1580,8 @@ impl Session {
     /// home, a COPY TO), for the caller to answer as before.
     pub(crate) async fn copy_split_start<S: AsyncWrite + Unpin>(&mut self, conn: &mut S, text: &str) -> io::Result<Option<Outcome>> {
         let _ = conn;
+        // (Else a comment before it had the rows loaded into one shard alone.)
+        let text = crate::session::past_comments(text);
         let copy = match crate::copysplit::parse(text) {
             None => return Ok(None),
             Some(Ok(c)) => c,
@@ -2486,11 +2502,11 @@ fn push_query(out: &mut Vec<u8>, sql: &str) {
 /// One extended-protocol statement of a client's batch.
 pub(crate) struct OneStatement {
     /// The batch's own Parse message, if it had one.
-    parse: Option<Vec<u8>>,
+    pub(crate) parse: Option<Vec<u8>>,
     bind: pg::BindAll,
     /// `b'S'` or `b'P'`.
-    describe: Option<u8>,
-    text: String,
+    pub(crate) describe: Option<u8>,
+    pub(crate) text: String,
     types: Vec<u32>,
 }
 
