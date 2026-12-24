@@ -58,6 +58,11 @@ async fn an_upsert_of_many_rows_writes_them_together() {
     assert_eq!(cells(&db, &mut s, first).await, ["1 5 5 5"]);
     assert_eq!(refused(&db, &mut s, &format!("{} WHERE hu.v < excluded.v", twice("6), (4, 4), (3, 7"))).await, "21000");
     assert_eq!(cells(&db, &mut s, first).await, ["1 5 5 5"]);
+    // A key whose blanks past the column's length are not stored.
+    ok(&db, &mut s, "CREATE TABLE hb (k VARCHAR(3) PRIMARY KEY, v INT)").await;
+    ok(&db, &mut s, "INSERT INTO hb VALUES ('abc', 1), ('b', 2), ('c', 3)").await;
+    ok(&db, &mut s, "INSERT INTO hb VALUES ('b', 7), ('abc  ', 8), ('c', 9) ON CONFLICT (k) DO UPDATE SET v = excluded.v").await;
+    assert_eq!(cells(&db, &mut s, "SELECT * FROM hb ORDER BY k").await, ["abc,8", "b,7", "c,9"]);
 }
 
 /// The same where the key is of several columns, where a later row's key is
@@ -126,6 +131,9 @@ async fn an_outer_columns_collation_holds_in_a_subquery() {
             "SELECT x.id, (SELECT count(*) FROM q2 WHERE x.n = 'X') FROM (SELECT id, n FROM q1) x ORDER BY 1",
             &["1,2", "2,2", "3,0", "4,0"],
         ),
+        ("SELECT id, (SELECT count(*) FROM q2 WHERE q2.t BETWEEN q1.n AND 'zz') FROM q1 ORDER BY id", &["1,2", "2,2", "3,1", "4,0"]),
+        ("SELECT id, (SELECT count(*) FROM q2 WHERE q2.t NOT BETWEEN 'A' AND q1.n) FROM q1 ORDER BY id", &["1,1", "2,1", "3,1", "4,0"]),
+        ("SELECT id, (SELECT count(*) FROM q2 WHERE nullif(q1.n, 'X') IS NULL) FROM q1 ORDER BY id", &["1,2", "2,2", "3,0", "4,2"]),
         // By its bytes, as `t` is.
         ("SELECT id, (SELECT count(*) FROM q2 WHERE q1.t = 'X') FROM q1 ORDER BY id", &["1,0", "2,2", "3,0", "4,0"]),
     ] {
@@ -143,6 +151,7 @@ async fn a_comparison_takes_the_collation_of_either_side() {
     for (sql, rows) in [
         ("SELECT id FROM q1 WHERE n = t ORDER BY id", &["1", "2", "3"][..]),
         ("SELECT id FROM q1 WHERE n > t ORDER BY id", &[]),
+        ("SELECT id FROM q1 WHERE coalesce(n, '') = t ORDER BY id", &["1", "2", "3"]),
         ("SELECT id FROM q1 WHERE t LIKE n ORDER BY id", &["1", "2", "3"]),
         ("SELECT id FROM q1 WHERE n IN (t, 'q') ORDER BY id", &["1", "2", "3"]),
         ("SELECT id FROM q1 WHERE t IN (SELECT n FROM q2) ORDER BY id", &["1", "2"]),
@@ -187,6 +196,12 @@ async fn a_collation_given_in_a_statement_is_followed() {
     ok(&db, &mut s, "UPDATE gp SET id = id + 10 WHERE t COLLATE rdb_ci = 'A'").await;
     assert_eq!(cells(&db, &mut s, "SELECT id FROM gp ORDER BY id").await, ["3", "11", "12"]);
     assert_eq!(refused(&db, &mut s, "SELECT DISTINCT t COLLATE rdb_ci FROM gp").await, "0A000");
+    // One over a value that is only stored or shown changes nothing.
+    ok(&db, &mut s, "INSERT INTO gp VALUES (20, 'q' COLLATE rdb_ci), (21, 'r')").await;
+    ok(&db, &mut s, "INSERT INTO gp (t) VALUES ('m' COLLATE rdb_ci), ('n' COLLATE rdb_ci)").await;
+    ok(&db, &mut s, "UPDATE gp SET t = 'z' COLLATE rdb_ci WHERE id = 21").await;
+    assert_eq!(cells(&db, &mut s, "SELECT id, t COLLATE rdb_ci FROM gp WHERE id = 21").await, ["21,z"]);
+    assert_eq!(cells(&db, &mut s, "SELECT string_agg(t, '' ORDER BY t) FROM gp WHERE t > 'k'").await, ["mnqz"]);
 }
 
 /// A condition compared with one of constants.
@@ -326,6 +341,8 @@ async fn queries_whose_columns_are_not_written_out() {
         ("SELECT ARRAY(VALUES (1), (2))", &["{1,2}"]),
         ("SELECT ARRAY(TABLE one1)", &["{1,4}"]),
         ("SELECT ARRAY(SELECT DISTINCT a FROM mt ORDER BY a)", &["{5,6}"]),
+        ("SELECT ARRAY(SELECT a + 1 AS q FROM mt ORDER BY q DESC)", &["{7,6}"]),
+        ("SELECT ARRAY(SELECT a FROM mt UNION SELECT 9 ORDER BY a DESC)", &["{9,6,5}"]),
         ("SELECT id FROM mt WHERE id = ANY(ARRAY(SELECT * FROM one1))", &["1"]),
         ("WITH g AS (SELECT id, a FROM mt) SELECT x.g1 FROM g AS x(g1) ORDER BY 1", &["1", "2"]),
         ("WITH g AS (SELECT id, a FROM mt) SELECT g2 FROM g x(g1, g2) ORDER BY g1", &["6", "5"]),
