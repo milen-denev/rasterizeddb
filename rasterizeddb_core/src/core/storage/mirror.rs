@@ -176,16 +176,26 @@ impl MirrorStorageProvider {
 /// Otherwise its length is all that is looked at: a comparison reads both files
 /// end to end, which at every open would cost more than the copy it is trying
 /// to avoid.
+///
+/// Not when it is open here already and was found, or left, wrong by this
+/// process: whoever has it open tried, and could only be followed by emptying
+/// it. It has its mark, and the next start replaces it.
 async fn open_backup(primary: &LocalStorageProvider, location: &str, name: &str) -> LocalStorageProvider {
     let dir = Path::new(location);
     let path = dir.join(name);
     let mark = BehindMark::at(dir, name);
+    let in_use = OpenCopies::holds(&path);
+    let stuck = BehindMark::is_stuck(&mark);
+    if in_use && stuck {
+        return LocalStorageProvider::new(location, Some(name)).await;
+    }
     let len = primary.get_len().await;
     let own_len = std::fs::metadata(&path).map_or(0, |m| m.len());
     // Bytes in its staging file would land behind what is there now.
     let staged = std::fs::metadata(staging_of(&path)).map_or(0, |m| m.len());
 
-    let marked = mark.exists();
+    // Or its mark could not be written.
+    let marked = stuck || mark.exists();
     let known = compared::holds(dir, name, primary);
     let why = if marked {
         Some("was left behind its primary".to_string())
@@ -218,7 +228,6 @@ async fn open_backup(primary: &LocalStorageProvider, location: &str, name: &str)
     // until all of them are, the copy is not of one moment.
     let held = BehindMark::make_at(dir, name);
     let began = copy_check::catching_up(dir);
-    let in_use = OpenCopies::holds(&path);
     let backup;
     let rebuilt = if let Err(e) = began {
         error!("the backup copy in {location} could not be marked as incomplete, so {name} there is left as it is: {e}");
@@ -232,7 +241,8 @@ async fn open_backup(primary: &LocalStorageProvider, location: &str, name: &str)
         let replaced = replace_backup(primary, dir, name, len).await;
         if let Err(e) = &replaced {
             error!(
-                "could not rebuild the backup copy of {name} in {location}: {e}. It is left as it was, which is not as                  the primary is; the next start tries again"
+                "could not rebuild the backup copy of {name} in {location}: {e}. It is left as it was, which is not as \
+                 the primary is; the next start tries again"
             );
         }
         backup = LocalStorageProvider::new(location, Some(name)).await;
@@ -311,9 +321,22 @@ async fn replace_backup(primary: &LocalStorageProvider, dir: &Path, name: &str, 
 }
 
 /// Replaces the contents of `backup`, a file others have open too, with the
-/// primary's; whether it did. The caller's mark covers a crash in between.
+/// primary's; whether it did, durably. A crash in between leaves neither the
+/// old bytes nor the new ones, so the location is marked incomplete for it.
 async fn rebuild_in_place(primary: &LocalStorageProvider, backup: &LocalStorageProvider) -> bool {
     let len = primary.get_len().await;
+    let dir = PathBuf::from(backup.get_location().unwrap_or_default());
+    let rewriting = match copy_check::rewriting(&dir) {
+        Ok(rewriting) => rewriting,
+        Err(e) => {
+            error!(
+                "the backup copy in {} could not be marked as incomplete, so {} there is left as it is: {e}",
+                dir.display(),
+                backup.get_name()
+            );
+            return false;
+        }
+    };
     let rebuilt = async {
         // Emptied first, then rewritten: appending the tail is only right when
         // what is there already is the same. All of it through the log, so a
@@ -331,16 +354,26 @@ async fn rebuild_in_place(primary: &LocalStorageProvider, backup: &LocalStorageP
             }
             position += take as u64;
         }
-        Ok::<(), io::Error>(())
+        #[cfg(test)]
+        test_hooks::look_at_rebuilt(&dir);
+        // Before the marks go. A commit above syncs nothing.
+        match crate::core::wal::wal_for(&dir.to_string_lossy()) {
+            // A bulk load goes past the log.
+            Some(log) if !crate::core::bulk_load::is_active(&dir.to_string_lossy()) => log.sync_pending(),
+            _ => {
+                let path = dir.join(backup.get_name());
+                let _synced = crate::core::sync_audit::note("file.data", &path);
+                crate::core::sync_path::sync_file(&path)
+            }
+        }
     }
     .await;
     if let Err(e) = &rebuilt {
-        error!(
-            "could not rebuild the backup copy {} in {}: {e}. It is incomplete until the next start",
-            backup.get_name(),
-            backup.get_location().unwrap_or_default()
-        );
+        let name = backup.get_name();
+        error!("could not rebuild the backup copy {name} in {}: {e}. It is incomplete until the next start", dir.display());
+        copy_check::failed(&dir, &format!("a write to {name} did not reach it"));
     }
+    drop(rewriting);
     rebuilt.is_ok()
 }
 
@@ -514,8 +547,9 @@ pub(crate) fn begin(root: &str, backups: &[String]) -> Result<(), String> {
     crate::core::database::incompat::copy_to(Path::new(root), backups)
 }
 
-/// Every table of the database is open, and so every copy in step.
-pub(crate) fn finish(backups: &[String], transactions: &crate::core::mvcc::TransactionManager) {
+/// Every table of the database is open, and so every copy in step, but for
+/// those of `unopened`, whose files nobody has looked at.
+pub(crate) fn finish(backups: &[String], transactions: &crate::core::mvcc::TransactionManager, unopened: &[String]) {
     if backups.is_empty() {
         return;
     }
@@ -527,6 +561,11 @@ pub(crate) fn finish(backups: &[String], transactions: &crate::core::mvcc::Trans
         if !left.is_empty() {
             error!("backup copies in {} are still behind their primaries: {}", dir.display(), left.join(", "));
             copy_check::failed(dir, &format!("it is behind the original in {}", left.join(", ")));
+        }
+        if !unopened.is_empty() {
+            let names = unopened.join(", ");
+            error!("the backup copy in {} was not checked for {names}, not opened by the original", dir.display());
+            copy_check::failed(dir, &format!("the original did not open {names}, so the copy of it was not checked"));
         }
         copy_check::complete(dir);
     }
@@ -903,10 +942,12 @@ async fn copy_lock(primary: &LocalStorageProvider) -> tokio::sync::OwnedMutexGua
 /// commit and its copy. [`open_backup`] rebuilds a copy with one at the next
 /// open, whatever its length.
 ///
-/// A crash with one there costs the copy that commit and nothing else: its
-/// bytes go into the backup's log as one transaction, and its outcome only
-/// after them. A write that *failed* leaves the files of the copy apart, which
-/// is recorded for the directory too ([`copy_check::failed`]).
+/// A crash with one there for a commit costs the copy that commit and nothing
+/// else: its bytes go into the backup's log as one transaction, and its outcome
+/// only after them. A write that *failed* leaves the files of the copy apart,
+/// and a file emptied to be rebuilt is short until it is whole: both are
+/// recorded for the directory too ([`copy_check::failed`],
+/// [`copy_check::rewriting`]).
 ///
 /// Counted: two commits to one file overlap, and the first to finish its
 /// copy must not remove the mark the other is still relying on. A copy that
@@ -954,6 +995,12 @@ impl BehindMark {
         held.in_flight += 1;
         drop(held);
         Self { path, state }
+    }
+
+    /// Whether a write that failed left the mark at `path` in this process.
+    fn is_stuck(path: &Path) -> bool {
+        let state = MARKS.lock().get(path).cloned();
+        state.is_some_and(|state| state.lock().stuck)
     }
 
     /// The commit this mark covered is done; `copied` says whether its
@@ -1228,6 +1275,17 @@ pub(crate) mod test_hooks {
         if let Some((_, parked, resume)) = armed {
             parked.notify_one();
             resume.notified().await;
+        }
+    }
+
+    /// Told of a file rebuilt in place in this directory, before its marks go.
+    #[allow(clippy::type_complexity)]
+    pub(crate) static AT_REBUILT: parking_lot::Mutex<Vec<(std::path::PathBuf, Box<dyn Fn() + Send>)>> =
+        parking_lot::Mutex::new(Vec::new());
+
+    pub(super) fn look_at_rebuilt(dir: &std::path::Path) {
+        for (_, look) in AT_REBUILT.lock().iter().filter(|(at, _)| at == dir) {
+            look();
         }
     }
 

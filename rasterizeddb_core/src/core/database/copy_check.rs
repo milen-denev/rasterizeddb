@@ -15,7 +15,7 @@
 //! Both are refused before the directory's log is replayed or anything in it
 //! is written, so what it holds can still be saved.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
@@ -31,49 +31,114 @@ pub(crate) const INCOMPLETE_FILE: &str = "__mirror_incomplete";
 pub(crate) const STATUS_FILE: &str = "db_transactions.status";
 const RESERVATION_FILE: &str = "db_transactions.next";
 
-/// The locations a database that is opening is bringing up to date, and those
-/// where a write has failed since their database opened.
-static STARTING: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
-static FAILED: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+/// What this process knows of a location it copies into.
+#[derive(Default)]
+struct Location {
+    /// The database is opening, and is bringing the copy up to date.
+    starting: bool,
+    /// A write to it has failed since its database opened.
+    failed: bool,
+    /// How many of its files are being written again from their first byte.
+    rewriting: usize,
+    /// [`INCOMPLETE_FILE`] is there for those files alone, and goes with the
+    /// last of them.
+    for_rewrites: bool,
+}
+
+/// Locked over every change to a location's [`INCOMPLETE_FILE`].
+static LOCATIONS: Mutex<Option<HashMap<PathBuf, Location>>> = Mutex::new(None);
+
+fn with<R>(dir: &Path, f: impl FnOnce(&mut Location) -> R) -> R {
+    f(LOCATIONS.lock().get_or_insert_default().entry(dir.to_path_buf()).or_default())
+}
 
 /// The database that copies into `dir` begins to open.
+#[cfg_attr(not(feature = "storage_pools"), allow(dead_code))]
 pub(crate) fn begin(dir: &Path) {
-    STARTING.lock().get_or_insert_default().insert(dir.to_path_buf());
-    FAILED.lock().get_or_insert_default().remove(dir);
+    with(dir, |at| {
+        at.starting = true;
+        at.failed = false;
+    });
 }
 
 /// Before a file in `dir` is replaced by a newer one: until every file there
 /// is, they are of two moments. Nothing outside an open, where the rest of the
 /// copy is up to date and the one file has its own mark.
 pub(crate) fn catching_up(dir: &Path) -> io::Result<()> {
-    if !STARTING.lock().as_ref().is_some_and(|s| s.contains(dir)) {
-        return Ok(());
+    with(dir, |at| {
+        if !at.starting {
+            return Ok(());
+        }
+        write_for_good(at, dir, "the original database was still bringing it up to date when it stopped")
+    })
+}
+
+/// While it lives, a file of the copy in a location is written again from its
+/// first byte: cut short, the copy would open with that table empty beside the
+/// record that its transactions committed. The location is marked incomplete
+/// meanwhile, whether or not its database is starting.
+#[cfg_attr(not(feature = "storage_pools"), allow(dead_code))]
+pub(crate) struct Rewriting(PathBuf);
+
+/// Before a file in `dir` is emptied to be written again. It must not be when
+/// this fails.
+#[cfg_attr(not(feature = "storage_pools"), allow(dead_code))]
+pub(crate) fn rewriting(dir: &Path) -> io::Result<Rewriting> {
+    with(dir, |at| {
+        if !dir.join(INCOMPLETE_FILE).exists() {
+            write(dir, "the original database was writing one of its files again when it stopped")?;
+            at.for_rewrites = true;
+        }
+        at.rewriting += 1;
+        Ok(Rewriting(dir.to_path_buf()))
+    })
+}
+
+/// After the file is whole and durable, or its failure recorded ([`failed`]).
+impl Drop for Rewriting {
+    fn drop(&mut self) {
+        with(&self.0, |at| {
+            at.rewriting -= 1;
+            if at.rewriting == 0 && at.for_rewrites && !at.starting && !at.failed {
+                at.for_rewrites = false;
+                remove(&self.0);
+            }
+        });
     }
-    write_reason(dir, "the original database was still bringing it up to date when it stopped")
 }
 
 /// A write to the copy in `dir` failed: it stays incomplete until the
 /// original's next start has repaired it.
 pub(crate) fn failed(dir: &Path, why: &str) {
-    if !FAILED.lock().get_or_insert_default().insert(dir.to_path_buf()) {
-        return;
-    }
-    if let Err(e) = write_reason(dir, why) {
-        error!("the backup copy in {} is incomplete ({why}), and that could not be recorded there: {e}", dir.display());
-    }
+    with(dir, |at| {
+        if std::mem::replace(&mut at.failed, true) {
+            return;
+        }
+        if let Err(e) = write_for_good(at, dir, why) {
+            error!("the backup copy in {} is incomplete ({why}), and that could not be recorded there: {e}", dir.display());
+        }
+    });
 }
 
 /// Every file in `dir` is up to date, unless a write has failed since
 /// [`begin`].
+#[cfg_attr(not(feature = "storage_pools"), allow(dead_code))]
 pub(crate) fn complete(dir: &Path) {
-    if let Some(starting) = STARTING.lock().as_mut() {
-        starting.remove(dir);
-    }
-    let failed = FAILED.lock();
-    if failed.as_ref().is_some_and(|f| f.contains(dir)) {
-        warn!("the backup copy in {} is incomplete; the next start tries again", dir.display());
-        return;
-    }
+    with(dir, |at| {
+        at.starting = false;
+        if at.failed {
+            warn!("the backup copy in {} is incomplete; the next start tries again", dir.display());
+        } else if at.rewriting > 0 {
+            at.for_rewrites = true;
+        } else {
+            at.for_rewrites = false;
+            remove(dir);
+        }
+    });
+}
+
+#[cfg_attr(not(feature = "storage_pools"), allow(dead_code))]
+fn remove(dir: &Path) {
     let at = dir.join(INCOMPLETE_FILE);
     match std::fs::remove_file(&at) {
         Ok(()) => crate::core::sync_path::report_failed_sync("the directory entry", &at, crate::core::wal::sync_parent_dir(&at)),
@@ -83,11 +148,23 @@ pub(crate) fn complete(dir: &Path) {
 }
 
 /// Marks `dir` incomplete, durably. What an earlier reason says stands.
+#[cfg_attr(not(feature = "storage_pools"), allow(dead_code))]
 pub(crate) fn write_reason(dir: &Path, why: &str) -> io::Result<()> {
-    let at = dir.join(INCOMPLETE_FILE);
-    if at.exists() {
+    with(dir, |at| write_for_good(at, dir, why))
+}
+
+/// One there for a file being written again gives way to `why`, which
+/// outlasts it.
+fn write_for_good(at: &mut Location, dir: &Path, why: &str) -> io::Result<()> {
+    if dir.join(INCOMPLETE_FILE).exists() && !at.for_rewrites {
         return Ok(());
     }
+    at.for_rewrites = false;
+    write(dir, why)
+}
+
+fn write(dir: &Path, why: &str) -> io::Result<()> {
+    let at = dir.join(INCOMPLETE_FILE);
     std::fs::write(&at, format!("{why}\n"))?;
     let _synced = crate::core::sync_audit::note("file.data", &at);
     crate::core::sync_path::sync_file(&at)?;
@@ -223,6 +300,25 @@ mod tests {
         catching_up(dir.path()).unwrap();
         assert!(refuse(dir.path()).unwrap_err().contains("bringing it up to date"));
         complete(dir.path());
+        assert!(refuse(dir.path()).is_ok());
+
+        // A file written again marks it for as long as that takes.
+        let (one, two) = (rewriting(dir.path()).unwrap(), rewriting(dir.path()).unwrap());
+        drop(one);
+        assert!(refuse(dir.path()).unwrap_err().contains("writing one of its files again"));
+        drop(two);
+        assert!(refuse(dir.path()).is_ok());
+        // What is said meanwhile for another reason stays.
+        let one = rewriting(dir.path()).unwrap();
+        write_reason(dir.path(), "it was added").unwrap();
+        drop(one);
+        assert!(refuse(dir.path()).unwrap_err().contains("it was added"));
+        // One that outlasts the open is not cut short by the end of it.
+        begin(dir.path());
+        let one = rewriting(dir.path()).unwrap();
+        complete(dir.path());
+        assert!(refuse(dir.path()).is_err());
+        drop(one);
         assert!(refuse(dir.path()).is_ok());
 
         failed(dir.path(), "a write failed");

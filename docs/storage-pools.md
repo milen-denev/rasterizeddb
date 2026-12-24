@@ -159,6 +159,11 @@ one's place when it is whole and on disk, so a crash leaves one of the two. The
 location needs room for a second copy of the largest file. Without it the old
 copy stays as it was, the log says so, and the next start tries again.
 
+A file that is open already is rewritten where it is instead: after a compaction
+that replaced the primary's file, for one. `__mirror_incomplete` (below) is there
+until that is done and on disk, since a copy cut off in between has neither the
+old bytes nor the new ones.
+
 #### The first start of 1.2.10
 
 The first start after the upgrade compares every mirrored file with its copy and
@@ -200,8 +205,11 @@ or anything in the directory is written, and the error says what to do:
   there: it adds both.
 - **It has a file `__mirror_incomplete`.** Its files are not of one moment: the
   location was added, enabled or made a backup and the original was not started
-  since, a write to it had failed, or the original stopped while it was bringing
-  the copy up to date at a start. Starting the original once completes it. If
+  since, a write to it had failed, the original stopped while it was bringing
+  the copy up to date at a start or writing one of its files again, or the
+  original left a table closed because its location waits to be confirmed, so the
+  copy of that table was not checked. The file says which. Starting the original
+  once completes it, in the last case after the location is confirmed. If
   there is no original any more, keep a copy of the directory, then remove that
   file to open it as it is: rows may be missing or unreadable.
 

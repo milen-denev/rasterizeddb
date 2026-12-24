@@ -2166,6 +2166,9 @@ impl Database {
         // `memory:` tables found with no definition, each handled once (an
         // older build could leave several rows for one).
         let mut memory_ghosts: Vec<String> = Vec::new();
+        // Left closed with files in a directory: no copy of them was looked at.
+        #[cfg(feature = "storage_pools")]
+        let mut unopened: Vec<String> = Vec::new();
         for (table_name, clusters) in tables_names {
             // First, ahead of the reap, the backend check, `seed_in` and
             // `Table::new`: each of those would create `<name>*` files, and a
@@ -2220,6 +2223,10 @@ impl Database {
             // Opening it anyway would answer that query with no rows, which is
             // the same shape as an empty table and reads as data loss.
             if !backend_is_openable(&storage, &kv_stores, &table_name) {
+                #[cfg(feature = "storage_pools")]
+                if storage.is_waiting(&table_name) {
+                    unopened.push(table_name);
+                }
                 continue;
             }
             // A table placed on a second disk is opened from a seed rooted
@@ -2457,9 +2464,9 @@ impl Database {
         // Durable replication slots, open again at their confirmed positions.
         #[cfg(feature = "logical_replication")]
         crate::core::cdc::recover(&database);
-        // Every table is open, so every copy of its files is up to date.
+        // Every table that opens is open, and every copy of its files up to date.
         #[cfg(feature = "storage_pools")]
-        crate::core::storage::mirror::finish(&backups, &database.transactions);
+        crate::core::storage::mirror::finish(&backups, &database.transactions, &unopened);
         Ok(database)
     }
 

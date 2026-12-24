@@ -501,6 +501,66 @@ fn discarded_tail(total: u64, valid: u64) -> u64 {
     total.saturating_sub(valid)
 }
 
+/// A file whose bytes are logged first and written only once the log is
+/// durable. Every other data file is written before its record, which is what
+/// lets a checkpoint sync the files and drop the records; for this one a
+/// checkpoint writes the staged bytes itself
+/// ([`Wal::land_before_checkpoints`]).
+pub(crate) struct LateFile {
+    file: File,
+    /// Held from logging bytes to staging them, so a checkpoint that holds it
+    /// knows of every record there is.
+    staged: Mutex<std::collections::VecDeque<LateBytes>>,
+}
+
+struct LateBytes {
+    seq: u64,
+    at: u64,
+    bytes: Vec<u8>,
+}
+
+impl LateFile {
+    pub(crate) fn new(file: File) -> Arc<LateFile> {
+        Arc::new(LateFile { file, staged: Mutex::default() })
+    }
+
+    /// Logs `bytes`, for byte `at` of the file, and stages them. No sync.
+    pub(crate) fn log(&self, log: &Wal, file_id: u64, at: u64, bytes: Vec<u8>) -> io::Result<()> {
+        let mut staged = self.staged.lock();
+        let seq = log.log_and_commit_deferred(file_id, at, &bytes)?;
+        staged.push_back(LateBytes { seq, at, bytes });
+        Ok(())
+    }
+
+    /// Writes the bytes staged through sequence `durable`.
+    pub(crate) fn land(&self, durable: u64) -> io::Result<()> {
+        self.write_through(&mut self.staged.lock(), durable)
+    }
+
+    /// In order: two of them can share a byte.
+    fn write_through(&self, staged: &mut std::collections::VecDeque<LateBytes>, durable: u64) -> io::Result<()> {
+        use crate::core::pos_io::FileExt;
+        while let Some(next) = staged.front().filter(|next| next.seq <= durable) {
+            self.file.write_all_at(&next.bytes, next.at)?;
+            staged.pop_front();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_landed(&self) -> bool {
+        self.staged.lock().is_empty()
+    }
+
+    /// Nothing staged is wanted in the file any more.
+    pub(crate) fn forget(&self) {
+        self.staged.lock().clear();
+    }
+
+    pub(crate) fn file(&self) -> &File {
+        &self.file
+    }
+}
+
 /// Returned by [`Wal::hold_checkpoints`]; checkpoints resume when the last
 /// one is dropped.
 pub struct CheckpointHold {
@@ -556,9 +616,8 @@ pub struct Wal {
     prealloc_failed: AtomicBool,
     /// Highest `issued` value known to be on stable storage.
     durable: AtomicU64,
-    /// Highest `issued` value a checkpoint has begun to drop the records of.
-    /// See [`Wal::checkpointed_through`].
-    checkpointed: AtomicU64,
+    /// Files with bytes that only this log has yet ([`LateFile`]).
+    late: Mutex<Vec<Arc<LateFile>>>,
     /// Serializes the flush so waiters share one.
     gate: Mutex<()>,
     /// Flush handle. Separate from `writer` so a flush in progress does not
@@ -1186,7 +1245,7 @@ impl Wal {
             prealloc: AtomicU64::new(crate::wal_prealloc_bytes()),
             prealloc_failed: AtomicBool::new(false),
             durable: AtomicU64::new(0),
-            checkpointed: AtomicU64::new(0),
+            late: Mutex::new(Vec::new()),
             gate: Mutex::new(()),
             sync_handle: Mutex::new(Some(sync_handle)),
             next_txn: AtomicU64::new(resume_txn),
@@ -1367,15 +1426,10 @@ impl Wal {
         self.durable.load(Ordering::Acquire)
     }
 
-    /// Highest record sequence a checkpoint may have dropped, or is about to.
-    ///
-    /// For a writer that puts bytes in a file after their record is durable
-    /// rather than before it: a checkpoint can sync the file ahead of them and
-    /// then drop the record. Read after the write, a sequence above this one
-    /// is safe, since any checkpoint of it syncs the file later still; one at
-    /// or below it needs a sync of the writer's own.
-    pub fn checkpointed_through(&self) -> u64 {
-        self.checkpointed.load(Ordering::SeqCst)
+    /// Every checkpoint from here on writes what `file` has staged before it
+    /// drops the records of it, until nothing else holds `file`.
+    pub(crate) fn land_before_checkpoints(&self, file: &Arc<LateFile>) {
+        self.late.lock().push(file.clone());
     }
 
     /// How many callers have come to take a sync (`commit_through`'s slow
@@ -2727,7 +2781,6 @@ impl Wal {
         // Before the mark below, which would otherwise record as dropped
         // records a refused truncation kept.
         self.refuse_if_poisoned()?;
-        self.checkpointed.fetch_max(self.issued.load(Ordering::Acquire), Ordering::SeqCst);
         // Not staged: whatever this drops is not in any archive.
         self.unstaged_through_lsn
             .fetch_max(self.commit_lsn.load(Ordering::Acquire), Ordering::AcqRel);
@@ -3027,6 +3080,25 @@ impl Wal {
             }
         });
 
+        // The bytes that only the log has yet go to their files first, or the
+        // sync pass would cover files without them and their records be
+        // dropped. No more of them are logged until what this checkpoint
+        // covers is fixed: the locks are held to there. The first sync is
+        // outside them, so what is left for the one under them is little.
+        let late: Vec<Arc<LateFile>> = self.late.lock().clone();
+        if !late.is_empty() {
+            self.sync_pending()?;
+        }
+        let mut landed = Vec::with_capacity(late.len());
+        for file in &late {
+            let mut staged = file.staged.lock();
+            if let Some(last) = staged.back() {
+                self.commit_through(last.seq)?;
+                file.write_through(&mut staged, u64::MAX)?;
+            }
+            landed.push(staged);
+        }
+
         // What the sync pass below will cover: every record issued by now had
         // its data written before it was logged. Read together, under the lock
         // that moves both.
@@ -3054,7 +3126,6 @@ impl Wal {
             }
             let taken = std::mem::take(&mut *self.dirty.lock());
             self.last_dirty.store(u64::MAX, Ordering::Relaxed);
-            self.checkpointed.fetch_max(self.issued.load(Ordering::Acquire), Ordering::SeqCst);
             (
                 self.write_pos.load(Ordering::Relaxed),
                 self.issued.load(Ordering::Acquire),
@@ -3064,6 +3135,10 @@ impl Wal {
                 taken,
             )
         };
+        drop(landed);
+        drop(late);
+        // Their writers are gone, and nothing of theirs is left to write.
+        self.late.lock().retain(|file| Arc::strong_count(file) > 1 || !file.is_landed());
         // Put back if this checkpoint does not drop the records they cover —
         // it declined, or a sync failed — so the next one still syncs them.
         struct Restore<'a> {

@@ -160,8 +160,12 @@ async fn a_rebuild_that_fails_keeps_the_old_copy() {
     std::fs::create_dir(&taken).unwrap();
 
     pair.open_logs();
-    drop(pair.attach("mf.db").await);
+    let first = pair.attach("mf.db").await;
     assert_eq!(pair.copy("mf.db"), vec![2u8; 4000], "the old copy was changed");
+    // As a table opens its pointers file, by the seed and then by itself.
+    drop(pair.attach("mf.db").await);
+    assert_eq!(pair.copy("mf.db"), vec![2u8; 4000], "a second open changed the old copy");
+    drop(first);
     let dir = pair.backup.path();
     assert_eq!(pair.notes(), ["__mirror_behind.mf.db", "__mirror_incomplete", "__mirror_new.mf.db"]);
     assert!(copy_check::refuse(dir).is_err(), "a copy left behind would open as a database");
@@ -267,14 +271,29 @@ async fn a_copy_in_use_is_rebuilt_in_its_file() {
     let pair = Pair::with_logs();
     let first = pair.attach("mu.db").await;
     first.append_data(&[1u8; 100], true).await;
-    BehindMark::make_at(pair.backup.path(), "mu.db").release(false);
+    // Of a commit on its way to the copy.
+    let mark = BehindMark::make_at(pair.backup.path(), "mu.db");
     {
         use crate::core::pos_io::FileExt;
         let file = std::fs::File::options().write(true).open(pair.backup.path().join("mu.db")).unwrap();
         file.write_all_at(&[9u8; 10], 20).unwrap();
     }
+    // The old bytes are gone before the new ones are there: refused meanwhile.
+    let dir = pair.backup.path().to_path_buf();
+    let looked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    test_hooks::AT_REBUILT.lock().push((dir.clone(), {
+        let (dir, looked) = (dir.clone(), looked.clone());
+        Box::new(move || {
+            assert!(copy_check::refuse(&dir).is_err(), "a copy cut short would open as a database");
+            looked.store(true, std::sync::atomic::Ordering::Release);
+        })
+    }));
     let second = pair.attach("mu.db").await;
+    assert!(looked.load(std::sync::atomic::Ordering::Acquire));
+    test_hooks::AT_REBUILT.lock().retain(|(at, _)| *at != dir);
+    mark.release(true);
     pair.assert_same("mu.db", "after the rebuild");
+    assert!(copy_check::refuse(&dir).is_ok());
     let (at, token) = first.append_data_txn(first.begin_txn(), &[3u8; 40]).await;
     first.commit_durable(token).await.unwrap();
     assert_eq!((at, pair.copy("mu.db").len()), (100, 140), "the first instance writes to another file now");
@@ -310,6 +329,40 @@ async fn a_write_past_the_end_committed_through_another_file_is_copied() {
     pair.close_logs();
     pair.assert_same("mp.db", "after the commit");
     pair.assert_same("mp_pointers.db", "after the commit");
+}
+
+/// A copy that cannot be marked incomplete is not emptied to be rebuilt.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_that_cannot_be_marked_is_not_emptied() {
+    let pair = Pair::with_logs();
+    let io = pair.attach("mk.db").await;
+    io.append_data(&[1u8; 100], true).await;
+    // No file can be made of this name, nor is it one yet.
+    let taken = pair.backup.path().join(copy_check::INCOMPLETE_FILE);
+    std::os::unix::fs::symlink(pair.backup.path().join("none/file"), &taken).unwrap();
+    assert!(!rebuild_in_place(&io.primary, &io.backups[0]).await);
+    assert_eq!(pair.copy("mk.db"), [1u8; 100]);
+    std::fs::remove_file(&taken).unwrap();
+    drop(io);
+    pair.close_logs();
+}
+
+/// The copy of a table the original did not open was not looked at, so the
+/// location does not count as whole.
+#[test]
+fn a_table_that_was_not_opened_leaves_the_copy_incomplete() {
+    use crate::core::mvcc::{TransactionManager, status::StatusLog};
+    let backup = tempfile::tempdir().unwrap();
+    let backups = [backup.path().to_string_lossy().into_owned()];
+    let transactions = TransactionManager::new(StatusLog::in_memory());
+    copy_check::begin(backup.path());
+    finish(&backups, &transactions, &["orders".to_string()]);
+    let why = copy_check::refuse(backup.path()).unwrap_err();
+    assert!(why.contains("orders"), "{why}");
+    copy_check::begin(backup.path());
+    finish(&backups, &transactions, &[]);
+    assert!(copy_check::refuse(backup.path()).is_ok());
 }
 
 /// The original was written to by a version that keeps no outcomes in its

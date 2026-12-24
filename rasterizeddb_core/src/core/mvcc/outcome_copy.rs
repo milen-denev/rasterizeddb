@@ -15,14 +15,14 @@
 //!   the location's log before the transaction leaves the running set, so
 //!   before any such write.
 //! - **Not in the file before the log is durable**, as in the primary: the
-//!   kernel may write a page of the file at any time. The bytes wait in
-//!   `staged` until the log has synced.
+//!   kernel may write a page of the file at any time. The bytes wait in a
+//!   [`LateFile`] until the log has synced, and a checkpoint of the log, which
+//!   drops the records, writes them first.
 //!
 //! No sync is added to a commit: the location's log is synced with the next
 //! statement's or the log writer's round, so the copy can miss the last
 //! transactions, whole, after a power cut.
 
-use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -30,26 +30,19 @@ use std::sync::Arc;
 
 use crate::core::database::copy_check;
 use crate::core::pos_io::FileExt;
-use crate::core::wal::Wal;
+use crate::core::wal::{LateFile, Wal};
 
 const CHUNK: usize = 1 << 20;
-
-/// Bytes logged and not yet in the file.
-struct Staged {
-    seq: u64,
-    at: u64,
-    bytes: Vec<u8>,
-}
 
 /// The status file in one backup location.
 pub(super) struct OutcomeCopy {
     dir: PathBuf,
     path: PathBuf,
     file_id: u64,
-    file: File,
-    /// The log `staged` was written to.
+    /// With the bytes logged and not yet in it.
+    file: Arc<LateFile>,
+    /// The log `file` is written through.
     log: Option<Arc<Wal>>,
-    staged: VecDeque<Staged>,
     /// A write failed: nothing more is copied, since what follows would be
     /// read without it. The next start copies the file whole.
     failed: bool,
@@ -134,9 +127,11 @@ impl OutcomeCopy {
         if let Some(log) = &log {
             log.register_file(file_id, &path)?;
         }
-        let file = File::options().read(true).write(true).open(&path)?;
-        let mut copy =
-            OutcomeCopy { dir: dir.to_path_buf(), path, file_id, file, log, staged: VecDeque::new(), failed: false };
+        let file = LateFile::new(File::options().read(true).write(true).open(&path)?);
+        if let Some(log) = &log {
+            log.land_before_checkpoints(&file);
+        }
+        let mut copy = OutcomeCopy { dir: dir.to_path_buf(), path, file_id, file, log, failed: false };
         copy.follow(source)?;
         Ok(copy)
     }
@@ -144,13 +139,13 @@ impl OutcomeCopy {
     /// Writes what `source` has otherwise, a megabyte at a time.
     fn follow(&mut self, source: &Path) -> io::Result<()> {
         let from = File::open(source)?;
-        let (len, own) = (from.metadata()?.len(), self.file.metadata()?.len());
+        let (len, own) = (from.metadata()?.len(), self.file.file().metadata()?.len());
         let (mut theirs, mut ours) = (vec![0u8; CHUNK], vec![0u8; CHUNK]);
         let mut at = 0u64;
         while at < len.max(own) {
             let take = (len.max(own) - at).min(CHUNK as u64) as usize;
             read_recorded(&from, len, at, &mut theirs[..take])?;
-            read_recorded(&self.file, own, at, &mut ours[..take])?;
+            read_recorded(self.file.file(), own, at, &mut ours[..take])?;
             if theirs[..take] != ours[..take] {
                 if theirs[..take].iter().zip(&ours[..take]).any(|(a, b)| decides_otherwise(*a, *b)) {
                     copy_check::catching_up(&self.dir)?;
@@ -182,46 +177,31 @@ impl OutcomeCopy {
             _ => false,
         };
         if !same {
-            self.land(u64::MAX)?;
-            self.file.sync_data()?;
+            self.file.land(u64::MAX)?;
+            self.file.file().sync_data()?;
             if let Some(log) = &log {
                 log.register_file(self.file_id, &self.path)?;
+                // The other log keeps the one it knows: sequences are a log's own.
+                self.file = LateFile::new(self.file.file().try_clone()?);
+                log.land_before_checkpoints(&self.file);
             }
             self.log = log;
         }
         match &self.log {
-            Some(log) => {
-                let seq = log.log_and_commit_deferred(self.file_id, at, &bytes)?;
-                self.staged.push_back(Staged { seq, at, bytes });
-            }
+            Some(log) => self.file.log(log, self.file_id, at, bytes)?,
             // The rows were synced as they were written, so this may follow.
             None => {
-                self.file.write_all_at(&bytes, at)?;
+                self.file.file().write_all_at(&bytes, at)?;
                 let _synced = crate::core::sync_audit::note("mvcc.status", &self.path);
-                self.file.sync_data()?;
+                self.file.file().sync_data()?;
             }
         }
         Ok(())
     }
 
-    /// Writes the staged bytes through sequence `durable` into the file, in
-    /// order: two of them can share a byte. Returns the first one's sequence.
-    fn land(&mut self, durable: u64) -> io::Result<Option<u64>> {
-        let mut first = None;
-        while let Some(staged) = self.staged.front() {
-            if staged.seq > durable {
-                break;
-            }
-            self.file.write_all_at(&staged.bytes, staged.at)?;
-            first.get_or_insert(staged.seq);
-            self.staged.pop_front();
-        }
-        Ok(first)
-    }
-
     /// Copies what the log has made durable into the file.
     pub(super) fn apply(&mut self) {
-        if self.failed || self.staged.is_empty() {
+        if self.failed {
             return;
         }
         if let Err(e) = self.apply_durable() {
@@ -229,21 +209,16 @@ impl OutcomeCopy {
         }
     }
 
-    fn apply_durable(&mut self) -> io::Result<()> {
-        let Some(log) = self.log.clone() else { return Ok(()) };
-        let first = self.land(log.durable_through())?;
-        // A checkpoint that began since may have synced the file before these
-        // bytes and drops the records: they are the file's own to keep then.
-        if first.is_some_and(|seq| seq <= log.checkpointed_through()) {
-            let _synced = crate::core::sync_audit::note("mvcc.status", &self.path);
-            self.file.sync_data()?;
+    fn apply_durable(&self) -> io::Result<()> {
+        match &self.log {
+            Some(log) => self.file.land(log.durable_through()),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Everything recorded so far, durable and in the file.
     fn sync(&mut self) -> io::Result<()> {
-        if let Some(log) = self.log.clone() {
+        if let Some(log) = &self.log {
             log.sync_pending()?;
         }
         self.apply_durable()
@@ -255,12 +230,12 @@ impl OutcomeCopy {
 
     /// The log to sync for what is staged.
     pub(super) fn log(&self) -> Option<Arc<Wal>> {
-        (!self.failed && !self.staged.is_empty()).then(|| self.log.clone()).flatten()
+        (!self.failed && !self.file.is_landed()).then(|| self.log.clone()).flatten()
     }
 
     fn fail(&mut self, e: io::Error) {
         self.failed = true;
-        self.staged.clear();
+        self.file.forget();
         log::error!(
             "the outcomes of transactions could not be copied to {}: {e}. The backup copy there is incomplete until \
              the next start",
@@ -343,6 +318,79 @@ mod tests {
         drop(wal);
         crate::core::wal::open_and_recover(&dir).unwrap();
         assert_eq!(bytes(&at)[5..7], [0x55, 0x55]);
+    }
+
+    /// A checkpoint of the location's log drops the records of outcomes, so
+    /// it puts them in the file itself: it lost the last commits of a server
+    /// stopped before the log writer's next round, whose rows a vacuum of the
+    /// copy then deleted.
+    #[test]
+    fn a_checkpoint_keeps_the_outcomes_it_drops_the_records_of() {
+        let (root, backup) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let source = root.path().join("db_transactions.status");
+        let at = backup.path().join("db_transactions.status");
+        std::fs::write(&source, vec![0u8; 64]).unwrap();
+        let dir = backup.path().to_string_lossy().into_owned();
+        let (wal, _) = crate::core::wal::open_and_recover(&dir).unwrap();
+        crate::core::wal::install_for(&dir, wal.clone());
+
+        let mut copy = OutcomeCopy::open(backup.path(), &source).unwrap();
+        copy.record(5, &[0x55]);
+        assert_eq!(bytes(&at)[5], 0);
+        assert!(wal.checkpoint().unwrap());
+        assert_eq!(wal.bytes_since_checkpoint(), 0, "the log was not cut, so this proves nothing");
+        assert_eq!(bytes(&at)[5], 0x55, "a checkpoint dropped an outcome");
+
+        // A database closed since has nobody else to write them.
+        copy.record(6, &[0x55]);
+        drop(copy);
+        assert!(wal.checkpoint().unwrap());
+        assert_eq!(bytes(&at)[5..7], [0x55, 0x55]);
+        crate::core::wal::remove_for(&dir);
+        drop(wal);
+        crate::core::wal::open_and_recover(&dir).unwrap();
+        assert_eq!(bytes(&at)[5..7], [0x55, 0x55]);
+    }
+
+    /// The same with commits and checkpoints at once: every outcome recorded
+    /// is in the file or in the log, whichever way they fall.
+    #[test]
+    fn checkpoints_at_once_with_commits_lose_no_outcome() {
+        let (root, backup) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let source = root.path().join("db_transactions.status");
+        std::fs::write(&source, vec![0u8; 4096]).unwrap();
+        let dir = backup.path().to_string_lossy().into_owned();
+        let (wal, _) = crate::core::wal::open_and_recover(&dir).unwrap();
+        crate::core::wal::install_for(&dir, wal.clone());
+
+        let mut copy = OutcomeCopy::open(backup.path(), &source).unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let cut = std::thread::scope(|scope| {
+            let checkpoints = scope.spawn(|| {
+                let mut cut = 0;
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    cut += u32::from(wal.checkpoint().unwrap());
+                }
+                cut
+            });
+            for i in 0..2000u64 {
+                copy.record(i, &[0x55]);
+                if i % 7 == 0 {
+                    copy.apply();
+                }
+            }
+            done.store(true, std::sync::atomic::Ordering::Release);
+            checkpoints.join().unwrap()
+        });
+        assert!(cut > 0);
+        // The process dies here: what is staged is gone.
+        copy.file.forget();
+        drop(copy);
+        crate::core::wal::remove_for(&dir);
+        drop(wal);
+        crate::core::wal::open_and_recover(&dir).unwrap();
+        let now = bytes(&backup.path().join("db_transactions.status"));
+        assert_eq!(now[..2000].iter().position(|b| *b != 0x55), None, "an outcome is in neither the file nor the log");
     }
 
     /// Through the status log: what a copy opens with is what the original
