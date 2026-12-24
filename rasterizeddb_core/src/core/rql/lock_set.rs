@@ -1059,17 +1059,25 @@ pub(crate) fn locked_relations(sql: &str) -> Vec<(String, String)> {
 pub(crate) fn locked_starts(sql: &str) -> Vec<usize> {
     const PAST_FROM: [&str; 12] =
         ["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT"];
-    const BEFORE_A_VALUE: [&str; 14] =
-        ["IN", "EXISTS", "ANY", "SOME", "AS", "MATERIALIZED", "ON", "WHERE", "AND", "OR", "NOT", "WHEN", "THEN", "ELSE"];
+    const BEFORE_A_VALUE: [&str; 13] =
+        ["IN", "EXISTS", "ANY", "SOME", "MATERIALIZED", "ON", "WHERE", "AND", "OR", "NOT", "WHEN", "THEN", "ELSE"];
     let (toks, spans) = tokens_spanned(sql);
     if ddl_targets(&toks).is_some() {
         return Vec::new();
     }
+    let clause = |i: usize| {
+        is_kw(&toks[i], "FOR") && toks.get(i + 1).is_some_and(|n| ["UPDATE", "SHARE", "NO", "KEY"].iter().any(|kw| is_kw(n, kw)))
+    };
     // Whether the query in the parentheses at `open` is a value, a condition's
-    // or a `WITH` item, by what stands before it: no derived table.
+    // or a `WITH` item, by what stands before it: no derived table. After the
+    // `AS` of a `CREATE TABLE` its own clauses may follow it.
     let is_no_table = |open: usize| {
-        toks[..open].iter().rev().find(|t| **t != Tok::Punct('(')).is_some_and(|t| match t {
+        let goes_on = || {
+            toks.get(past_parens(&toks, open)).is_some_and(|t| ["FOR", "ORDER", "LIMIT", "OFFSET", "FETCH"].iter().any(|kw| is_kw(t, kw)))
+        };
+        toks[..open].last().is_some_and(|t| match t {
             Tok::Punct(c) => !matches!(c, ',' | ')'),
+            t if is_kw(t, "AS") => !goes_on(),
             t => BEFORE_A_VALUE.iter().any(|kw| is_kw(t, kw)),
         })
     };
@@ -1078,14 +1086,20 @@ pub(crate) fn locked_starts(sql: &str) -> Vec<usize> {
         if locks_relation(&toks, &query, &label_of(&toks, f.next, &f.name)) {
             return true;
         }
-        while let Some(open) = query.start.checked_sub(1) {
+        while let Some(mut open) = query.start.checked_sub(1) {
+            // Parentheses around its own: `((SELECT …) FOR UPDATE)` locks what
+            // the inner ones hold.
+            while open > 0 && toks[open - 1] == Tok::Punct('(') {
+                let rest = past_parens(&toks, open)..past_parens(&toks, open - 1).saturating_sub(1);
+                if find_at_depth(&toks, rest, clause).is_some() {
+                    return true;
+                }
+                open -= 1;
+            }
             if is_no_table(open) {
                 return false;
             }
             query = query_around(&toks, open);
-            let clause = |i: usize| {
-                is_kw(&toks[i], "FOR") && toks.get(i + 1).is_some_and(|n| ["UPDATE", "SHARE", "NO", "KEY"].iter().any(|kw| is_kw(n, kw)))
-            };
             // (Without a list to look in, or with several, it is taken for one
             // that is read there.)
             let several = find_at_depth(&toks, query.clone(), |i| ["UNION", "INTERSECT", "EXCEPT"].iter().any(|kw| is_kw(&toks[i], kw)));
@@ -1622,7 +1636,8 @@ fn is_create_table_as(toks: &[Tok<'_>]) -> bool {
 mod tests {
     use super::*;
 
-    /// Each as PostgreSQL 18 asks UPDATE for it.
+    /// Each as PostgreSQL 18 asks UPDATE for it (a `WITH` item's name is told
+    /// too, which is no table's).
     #[test]
     fn whose_rows_a_locking_clause_locks() {
         for (sql, locked) in [
@@ -1638,10 +1653,17 @@ mod tests {
             ("select q.id from (select a.id from a join c on a.id in (select id from b)) q for update", &["a", "c"]),
             ("select q.id from (select a.id from (a join (select id from b) d on true)) q for update", &["a", "b"]),
             ("select q.id from (select id from (select id from b) d) q for update", &["b"]),
-            ("select q.id from (with d as (select id from b) select a.id from a, d) q for update", &["a"]),
+            ("select q.id from (with d as (select id from b) select a.id from a, d) q for update", &["a", "d"]),
             ("select id from a where id in (select id from (select id from b for update) q)", &["b"]),
             ("insert into c (select id from a) for update", &["a"]),
             ("(select id from a) for update", &["a"]),
+            ("with q as ((select id from a) for update) select * from q", &["a"]),
+            ("select id from b where id in ((select id from a) for update)", &["a"]),
+            ("select id from b where id in (((select id from a))) for update", &["b"]),
+            ("select * from (((select id from a)) order by id for update) q", &["a"]),
+            ("select id from ((select id from b) q cross join a) for update", &["a", "b"]),
+            ("create table c as (select id from a) for update", &["a"]),
+            ("with q as materialized (select id from b) select a.id from a, q for update", &["a", "q"]),
             ("with q as (select id from b) select a.id from a, q for update of a", &["a"]),
             ("insert into c select a.id from a, b for update of a", &["a"]),
             ("select id from a where exists (select 1 from b) for update of a for share of a", &["a"]),

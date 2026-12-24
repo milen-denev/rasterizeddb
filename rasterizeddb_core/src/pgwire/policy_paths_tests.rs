@@ -1477,6 +1477,8 @@ async fn a_query_that_locks_rows_ahead_of_its_statement_asks_for_its_rights() {
             ),
             ("ow", "SELECT s.id FROM (SELECT id FROM pt WHERE id IN (SELECT id FROM ls)) s ORDER BY s.id FOR UPDATE", "1; 3; SELECT 2"),
             ("ow", "SELECT s.id FROM (SELECT pt.id FROM pt JOIN ls ON ls.id = pt.id) s FOR UPDATE", "42501 permission denied for table ls"),
+            // The clause outside the parentheses of what it locks.
+            ("ow", "WITH q AS ((SELECT id FROM ls) FOR UPDATE) SELECT count(*) FROM q", "42501 permission denied for table ls"),
             ("", "ALTER TABLE pt ENABLE ROW LEVEL SECURITY", "ALTER TABLE"),
             ("", "CREATE POLICY p ON pt USING (own = current_user)", "CREATE POLICY"),
             ("ow", "UPDATE jobs SET done = true WHERE id IN (SELECT id FROM pt FOR UPDATE)", "UPDATE 2"),
