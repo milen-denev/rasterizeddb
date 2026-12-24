@@ -231,7 +231,7 @@ async fn a_message_reaches_the_client_without_its_code_in_front() {
     // Refused by the table, and by a partition of the table named.
     ok(&db, &mut s, "CREATE ANALYTICS TABLE oc (ts TIMESTAMPTZ NOT NULL, v BIGINT) WITH (partition_interval = '1 month', column_only_after = '0')").await;
     ok(&db, &mut s, "INSERT INTO oc VALUES ('2026-01-06 00:00:00+00', 5)").await;
-    for sql in ["CREATE INDEX dz_v ON dz (v)", "CREATE INDEX oc_v ON oc (v)", "ALTER TABLE dz ADD UNIQUE (v)"] {
+    for sql in ["CREATE INDEX dz_v ON dz (v)", "CREATE INDEX oc_v ON oc (v)", "CREATE UNIQUE INDEX dz_u ON dz (v) WHERE v > 5"] {
         let (code, message) = code_and_message(&failed(&db, &mut s, sql).await);
         assert_eq!(code, "0A000", "{sql}: {message}");
         assert!(!message.starts_with("0A000"), "{sql}: {message}");
@@ -961,7 +961,6 @@ async fn a_kept_snapshot_hides_no_row_from_an_alter() {
         ("(3, NULL, 3)", "ALTER COLUMN v SET NOT NULL", "23502"),
         ("(4, -4, 4)", "ADD CHECK (v >= 0)", "23514"),
         ("(5, 50, 5)", "ADD COLUMN u INT", "40001"),
-        ("(6, 60, 6)", "ALTER COLUMN w DROP NOT NULL", "40001"),
     ] {
         ok(&db, &mut a, "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
         ok(&db, &mut a, "SELECT 1").await;
@@ -969,7 +968,20 @@ async fn a_kept_snapshot_hides_no_row_from_an_alter() {
         assert_eq!(code_of(&db, &mut a, &format!("ALTER TABLE ks {what}")).await, code, "{what}");
         ok(&db, &mut a, "ROLLBACK").await;
     }
-    assert_eq!(read(&db, &mut b, "SELECT * FROM ks ORDER BY id").await, "1|10|1;2|20|2;3||3;4|-4|4;5|50|5;6|60|6");
+    // A change that computes nothing by the snapshot is of the rows committed
+    // since, too: undone or kept, it loses none.
+    for end in ["ROLLBACK", "COMMIT"] {
+        ok(&db, &mut a, "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
+        ok(&db, &mut a, "SELECT 1").await;
+        let id = if end == "COMMIT" { 7 } else { 6 };
+        ok(&db, &mut b, &format!("INSERT INTO ks VALUES ({id}, {id}0, {id})")).await;
+        ok(&db, &mut a, "ALTER TABLE ks ALTER COLUMN w DROP NOT NULL").await;
+        ok(&db, &mut a, end).await;
+        let all = "1|10|1;2|20|2;3||3;4|-4|4;5|50|5;6|60|6;7|70|7";
+        let all = if end == "COMMIT" { all } else { all.trim_end_matches(";7|70|7") };
+        assert_eq!(read(&db, &mut b, "SELECT * FROM ks ORDER BY id").await, all, "{end}");
+    }
+    ok(&db, &mut b, "INSERT INTO ks VALUES (8, 80, NULL)").await;
 
     // A NULL that is gone since is still one to the snapshot that had it.
     ok(&db, &mut a, "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
@@ -978,7 +990,7 @@ async fn a_kept_snapshot_hides_no_row_from_an_alter() {
     ok(&db, &mut b, "ALTER TABLE ks ALTER COLUMN v SET NOT NULL").await;
     assert_eq!(code_of(&db, &mut a, "SELECT id FROM ks WHERE v IS NULL").await, "40001");
     ok(&db, &mut a, "ROLLBACK").await;
-    assert_eq!(read(&db, &mut a, "SELECT count(*), count(v) FROM ks").await, "5|5");
+    assert_eq!(read(&db, &mut a, "SELECT count(*), count(v), count(w) FROM ks").await, "7|7|6");
 }
 
 /// A JSON column is added like any other: NULL in the rows there are, and

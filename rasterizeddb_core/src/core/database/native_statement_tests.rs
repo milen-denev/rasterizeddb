@@ -2598,14 +2598,23 @@ async fn a_native_union_of_point_reads_answers_as_the_reads_do() {
 async fn an_alter_of_several_changes_is_undone_whole_over_native() {
     let (_dir, db) = database().await;
     let c = context(&db, false);
+    // As a connection sends it: the block it runs in is its session's.
+    let session = crate::pgwire::NativeSession::new(db.clone(), "svc", true, false, false);
+    let alter = async |sql: &str| {
+        let principal = std::sync::Arc::new(rastcp::session::Principal::new("svc", true));
+        process_native_request(c.clone(), principal, Some(&session), sql.as_bytes().to_vec()).await
+    };
     ok(&c, "CREATE TABLE sc (a INT, b TEXT)").await;
     ok(&c, "INSERT INTO sc (a, b) VALUES (1, 'x'), (2, 'x')").await;
-    refused(&c, "ALTER TABLE sc ADD COLUMN c INT DEFAULT 1, ADD CONSTRAINT sc_u UNIQUE (b)").await;
+    let failed = alter("ALTER TABLE sc ADD COLUMN c INT DEFAULT 1, ADD CONSTRAINT sc_u UNIQUE (b)").await;
+    assert_eq!(failed.first(), Some(&3), "{}", text(&failed));
     let missing = refused(&c, "SELECT c FROM sc").await;
     assert!(missing.contains('c'), "{missing}");
-    refused(&c, "-- two changes\nALTER TABLE sc ALTER COLUMN a SET DEFAULT 5, ALTER COLUMN b TYPE INT USING b::INT").await;
+    let failed = alter("-- two changes\nALTER TABLE sc ALTER COLUMN a SET DEFAULT 5, ALTER COLUMN b TYPE INT USING b::INT").await;
+    assert_eq!(failed.first(), Some(&3), "{}", text(&failed));
     ok(&c, "INSERT INTO sc (b) VALUES ('y')").await;
     assert_eq!(rows(&c, "SELECT b FROM sc WHERE a IS NULL").await.len(), 1);
-    ok(&c, "ALTER TABLE sc ADD COLUMN c INT DEFAULT 1, ADD COLUMN d INT").await;
+    let done = alter("ALTER TABLE sc ADD COLUMN c INT DEFAULT 1, ADD COLUMN d INT").await;
+    assert_ne!(done.first(), Some(&3), "{}", text(&done));
     assert_eq!(rows(&c, "SELECT b FROM sc WHERE c = 1 AND d IS NULL").await.len(), 3);
 }

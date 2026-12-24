@@ -67,8 +67,11 @@ const SCHEMA_ONLY: &[&str] = &[
     "unchanged_mark",
     "mark_unchanged",
     "note_columnar_write",
-    // The database a change stream knows the table by: its cache scope.
+    // The database a change stream or a Raft group knows the table by: its
+    // cache scope. And its columns as the stream is told of them: its schema.
     "stream_database",
+    "shard_database",
+    "stream_layout",
     // A loaded row's text lengths, held to the schema's limits.
     "hold_loaded",
     // Whether a clause fixes a key by equality: read from the clause and

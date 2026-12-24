@@ -194,7 +194,8 @@ async fn a_merge_after_commits_that_did_not_wait_keeps_their_order() {
     let dir = base.path().join("db");
     let db = open(&dir, "col_cut").await.unwrap();
     exec(&db, "CREATE TABLE os (id BIGINT NOT NULL, n BIGINT, s TEXT) USING column_only").await.unwrap();
-    for g in 0..4 {
+    // (As many small groups as are put together at a time.)
+    for g in 0..8 {
         let load = format!("INSERT INTO os (id, n, s) SELECT g, g % 7, 'load ' || g FROM generate_series({}, {}) g", g * 100, g * 100 + 99);
         exec(&db, &load).await.unwrap();
         analytics::move_waiting(&db, "os").await.map_err(|e| e.1.clone()).unwrap();
@@ -204,7 +205,7 @@ async fn a_merge_after_commits_that_did_not_wait_keeps_their_order() {
         let Some(crate::core::database::relation::Relation::Plain(table)) = db.relation("os") else { panic!("no table") };
         store::manifest(&table.io_schema).await.unwrap().live().count()
     };
-    assert_eq!(groups().await, 4);
+    assert_eq!(groups().await, 8);
     let mut states = vec![sorted(&db).await.unwrap()];
 
     let rec = Recorder::start(&dir);
@@ -233,13 +234,13 @@ async fn a_merge_after_commits_that_did_not_wait_keeps_their_order() {
     }
     for _ in 0..80 {
         step(&db, "P").await.unwrap();
-        if groups().await < 4 {
+        if groups().await < 8 {
             break;
         }
         // (Another test's merge may be running.)
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert!(groups().await < 4, "nothing was merged");
+    assert!(groups().await < 8, "nothing was merged");
     cut("the merge");
     step(&db, "M").await.unwrap();
     cut("the move");

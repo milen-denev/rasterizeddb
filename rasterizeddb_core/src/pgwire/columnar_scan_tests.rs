@@ -4,6 +4,9 @@
 //! than a condition allows; ended by a timeout and by the statement's memory;
 //! and refused where the engine alone is to answer. Every answer spelled out
 //! here is PostgreSQL 18's.
+//!
+//! (`quote_ident` is in the conditions because the engine does not compute it,
+//! as it does `md5`.)
 
 use super::columnar_marks_tests::{SWITCH, grouped, line, move_now};
 use super::columnar_types_tests::shown;
@@ -42,9 +45,9 @@ async fn both(db: &Arc<Database>, s: &mut Session, p: &str) {
 }
 
 const ANSWERS: [(&str, &str); 11] = [
-    ("SELECT count(*), count(n), sum(n), sum(m) FROM {t} WHERE md5(s) <> '' AND s ~ '^(name|late)'", "1509|1294|70552|589927.00"),
+    ("SELECT count(*), count(n), sum(n), sum(m) FROM {t} WHERE quote_ident(s) <> '' AND s ~ '^(name|late)'", "1509|1294|70552|589927.00"),
     (
-        "SELECT id, n, s, m, w, b, d, f, md5(s) FROM {t} WHERE md5(id::text) LIKE '00%' ORDER BY id DESC LIMIT 3",
+        "SELECT id, n, s, m, w, b, d, f, md5(s) FROM {t} WHERE quote_ident(id::text) <> '' AND md5(id::text) LIKE '00%' ORDER BY id DESC LIMIT 3",
         "2184||name 24|546.00|6552|t|2026-01-25|273|2bd738103f271d0cccc29d5c021a277f / \
          2081|81||520.25|6243|f|2026-02-11|260.125|d41d8cd98f00b204e9800998ecf8427e / \
          1994|94|name 14|498.50|5982|t|2026-01-15|249.25|0c01cf07ad8b3107763990a4140a7a0e",
@@ -54,13 +57,13 @@ const ANSWERS: [(&str, &str); 11] = [
         "SELECT string_agg(id::text, ',' ORDER BY id) FROM {t} WHERE regexp_replace(s, '[a-z ]+', '') = '29' AND id < 400",
         "29,59,89,119,149,179,209,239,269,299,329,359,389",
     ),
-    ("SELECT count(*) FROM {t} WHERE md5(s) <> '' AND s ~ 'name' AND id > 2990", "5"),
-    ("SELECT s, count(*) FROM {t} WHERE md5(s) > 'c' GROUP BY s ORDER BY 1 NULLS FIRST LIMIT 3", "|600 / late 3007|1 / late 3009|1"),
-    ("SELECT count(*) FROM (SELECT id FROM {t} WHERE md5(s) > 'c' LIMIT 7) z", "7"),
-    ("SELECT id FROM {t} WHERE md5(s) > 'c' LIMIT 0", ""),
-    ("SELECT DISTINCT b FROM {t} WHERE md5(s) > 'c' ORDER BY 1", "f / t / "),
-    ("SELECT max(w), min(f) FROM {t} WHERE md5(s) <> '' AND s ~ 'late'", "3010|3001"),
-    ("SELECT count(*) FROM {t} WHERE md5(s) IS NULL AND n IS NULL", "84"),
+    ("SELECT count(*) FROM {t} WHERE quote_ident(s) <> '' AND s ~ 'name' AND id > 2990", "5"),
+    ("SELECT s, count(*) FROM {t} WHERE quote_ident(md5(s)) > 'c' GROUP BY s ORDER BY 1 NULLS FIRST LIMIT 3", "|600 / late 3007|1 / late 3009|1"),
+    ("SELECT count(*) FROM (SELECT id FROM {t} WHERE quote_ident(md5(s)) > 'c' LIMIT 7) z", "7"),
+    ("SELECT id FROM {t} WHERE quote_ident(md5(s)) > 'c' LIMIT 0", ""),
+    ("SELECT DISTINCT b FROM {t} WHERE quote_ident(md5(s)) > 'c' ORDER BY 1", "f / t / "),
+    ("SELECT max(w), min(f) FROM {t} WHERE quote_ident(s) <> '' AND s ~ 'late'", "3010|3001"),
+    ("SELECT count(*) FROM {t} WHERE quote_ident(s) IS NULL AND n IS NULL", "84"),
 ];
 
 #[tokio::test(flavor = "multi_thread")]
@@ -87,12 +90,12 @@ async fn a_scan_skips_the_groups_its_condition_rules_out() {
     let mut s = session(&db);
     both(&db, &mut s, "sg").await;
     for (condition, groups, want) in [
-        ("md5(s) <> '' AND id = 1502", 1, "1"),
-        ("md5(s) <> '' AND id > 2100 AND id <= 2110", 1, "7"),
-        ("md5(s) <> '' AND (id < 5 OR id > 2999)", 2, "12"),
-        ("md5(s) <> '' AND id > 5000", 0, "0"),
-        ("md5(s) <> '' AND n >= 0", 3, "1808"),
-        ("md5(s) <> '' AND f < 1", 3, "5"),
+        ("quote_ident(s) <> '' AND id = 1502", 1, "1"),
+        ("quote_ident(s) <> '' AND id > 2100 AND id <= 2110", 1, "7"),
+        ("quote_ident(s) <> '' AND (id < 5 OR id > 2999)", 2, "12"),
+        ("quote_ident(s) <> '' AND id > 5000", 0, "0"),
+        ("quote_ident(s) <> '' AND n >= 0", 3, "1808"),
+        ("quote_ident(s) <> '' AND f < 1", 3, "5"),
     ] {
         let _ = scans_of("sgc");
         for t in ["sgh", "sgc"] {
@@ -112,7 +115,7 @@ async fn a_scan_sees_what_its_snapshot_sees() {
     let (mut a, mut old) = (session(&db), session(&db));
     grouped(&db, &mut a, "ss", 500).await;
     scanned("ss");
-    let q = "SELECT count(*), sum(v) FROM ss WHERE md5(id::text) <> ''";
+    let q = "SELECT count(*), sum(v) FROM ss WHERE quote_ident(id::text) <> ''";
     ok(&db, &mut old, "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
     assert_eq!(line(&db, &mut old, q).await, "500|125250");
     ok(&db, &mut a, "BEGIN").await;
@@ -148,11 +151,11 @@ async fn a_scan_reads_columns_of_every_age_and_kind() {
     ok(&db, &mut s, "INSERT INTO sk VALUES (4, 'AB', 7, 9)").await;
     scanned("sk");
     assert_eq!(
-        shown(&db, &mut s, "SELECT * FROM sk WHERE md5(id::text) <> '' ORDER BY id").await,
+        shown(&db, &mut s, "SELECT * FROM sk WHERE quote_ident(id::text) <> '' ORDER BY id").await,
         "1|Ab|1.5| / 2|aB|123456789012345678901234567890123456789012345| / 3||| / 4|AB|7|9"
     );
-    assert_eq!(shown(&db, &mut s, "SELECT id FROM sk WHERE ci = 'ab' AND md5(id::text) <> '' ORDER BY id").await, "1 / 2 / 4");
-    assert_eq!(shown(&db, &mut s, "SELECT id FROM sk WHERE late IS NULL AND md5(id::text) <> '' ORDER BY id").await, "1 / 2 / 3");
+    assert_eq!(shown(&db, &mut s, "SELECT id FROM sk WHERE ci = 'ab' AND quote_ident(id::text) <> '' ORDER BY id").await, "1 / 2 / 4");
+    assert_eq!(shown(&db, &mut s, "SELECT id FROM sk WHERE late IS NULL AND quote_ident(id::text) <> '' ORDER BY id").await, "1 / 2 / 3");
 }
 
 /// A row's error is the statement's, and so is its time and its memory.
@@ -163,7 +166,7 @@ async fn a_scan_ends_with_its_statement() {
     let mut s = session(&db);
     grouped(&db, &mut s, "se", 20_000).await;
     scanned("se");
-    let e = send(&db, &mut s, "SELECT count(*) FROM se WHERE md5(id::text) <> '' AND 1 / (v - 700) > 5").await.expect_err("a division");
+    let e = send(&db, &mut s, "SELECT count(*) FROM se WHERE quote_ident(id::text) <> '' AND 1 / (v - 700) > 5").await.expect_err("a division");
     assert!(e.contains("22012"), "{e}");
     ok(&db, &mut s, "SET statement_timeout = '300ms'").await;
     let slow = "SELECT count(*) FROM se x WHERE (SELECT count(*) FROM se y WHERE md5(y.id::text) > md5(x.id::text)) = 3";
@@ -173,10 +176,10 @@ async fn a_scan_ends_with_its_statement() {
     assert!(began.elapsed() < std::time::Duration::from_secs(10), "{:?}", began.elapsed());
     ok(&db, &mut s, "SET statement_timeout = 0").await;
     ok(&db, &mut s, "SET statement_memory = '1MB'").await;
-    let e = send(&db, &mut s, "SELECT id, v, md5(id::text) FROM se WHERE md5(id::text) <> ''").await.expect_err("more than a megabyte");
+    let e = send(&db, &mut s, "SELECT id, v, md5(id::text) FROM se WHERE quote_ident(id::text) <> ''").await.expect_err("more than a megabyte");
     assert!(e.contains("53200"), "{e}");
     ok(&db, &mut s, "RESET statement_memory").await;
-    assert_eq!(line(&db, &mut s, "SELECT count(*) FROM se WHERE md5(id::text) <> ''").await, "20000");
+    assert_eq!(line(&db, &mut s, "SELECT count(*) FROM se WHERE quote_ident(id::text) <> ''").await, "20000");
 }
 
 /// The engine alone is to answer: what it does not run is refused, wherever
@@ -189,8 +192,8 @@ async fn a_table_that_is_not_to_be_scanned_is_refused() {
     grouped(&db, &mut s, "sr", 100).await;
     fallback::refused_for_tests().lock().unwrap().insert("sr".to_string());
     for q in [
-        "SELECT count(*) FROM sr WHERE md5(id::text) <> ''",
-        "SELECT md5(z.v::text) FROM (SELECT v FROM sr WHERE md5(id::text) <> '') z",
+        "SELECT count(*) FROM sr WHERE quote_ident(id::text) <> ''",
+        "SELECT md5(z.v::text) FROM (SELECT v FROM sr WHERE quote_ident(id::text) <> '') z",
     ] {
         let e = send(&db, &mut s, q).await.expect_err(q);
         assert!(e.contains("0A000") && e.contains("column-only"), "{q}: {e}");
@@ -242,7 +245,7 @@ async fn a_statement_of_any_kind_scans_its_table() {
     grouped(&db, &mut s, "sq", 100).await;
     scanned("sq");
     ok(&db, &mut s, "CREATE TABLE sqh (id INT, t TEXT)").await;
-    ok(&db, &mut s, "INSERT INTO sqh SELECT id, md5(v::text) FROM sq WHERE md5(id::text) <> ''").await;
+    ok(&db, &mut s, "INSERT INTO sqh SELECT id, md5(v::text) FROM sq WHERE quote_ident(id::text) <> ''").await;
     assert_eq!(line(&db, &mut s, "SELECT count(*), min(t) FROM sqh").await, "100|02e74f10e0327ad868d138f2b4fdd6f0");
     ok(&db, &mut s, "CREATE TABLE sqm AS SELECT id, md5(v::text) AS t FROM sq WHERE id <= 10").await;
     assert_eq!(line(&db, &mut s, "SELECT count(*), min(t) FROM sqm").await, "10|1679091c5a880faf6fb5e6087eb1b2dc");

@@ -145,12 +145,18 @@ async fn a_column_only_table_refuses_what_finds_a_row_by_its_place() {
     for sql in [
         "CREATE INDEX ro_k ON ro (k)",
         "CREATE UNIQUE INDEX ro_u ON ro (id) WHERE id > 5",
-        "CREATE TABLE ro_bad (id BIGINT PRIMARY KEY, up BIGINT REFERENCES ro_bad (id)) USING column_only",
     ] {
         let e = failed(&db, &mut s, sql).await;
         assert!(e.contains("0A000") || e.contains("not supported"), "{sql}: {e}");
     }
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM ro").await, "6000");
+    // A key is found by its values, one that a foreign key names too.
+    ok(&db, &mut s, "CREATE TABLE ro_up (id BIGINT PRIMARY KEY, up BIGINT REFERENCES ro_up (id)) USING column_only").await;
+    ok(&db, &mut s, "INSERT INTO ro_up VALUES (1, NULL), (2, 1)").await;
+    for (sql, code) in [("INSERT INTO ro_up VALUES (3, 9)", "23503"), ("DELETE FROM ro_up WHERE id = 1", "23503"), ("INSERT INTO ro_up VALUES (2, 1)", "23505")] {
+        let e = failed(&db, &mut s, sql).await;
+        assert!(e.contains(code), "{sql}: {e}");
+    }
     // Without a key no row is in conflict with another, as in PostgreSQL.
     let again = "INSERT INTO ro SELECT * FROM rr WHERE id = 5 ON CONFLICT DO NOTHING";
     ok(&db, &mut s, "BEGIN").await;
@@ -231,12 +237,15 @@ async fn set_access_method_column_only_keeps_every_row() {
         assert_eq!(tag(&db, &mut s, &sql(t)).await.as_ref(), Ok(&want), "{t}");
     }
     alike(&db, &mut s, "sr", &["sh", "sc"], &QUERIES[..8]).await;
-    // A table with a key keeps its access method.
+    // A table with a key keeps the key.
     ok(&db, &mut s, "CREATE TABLE sk (id BIGINT PRIMARY KEY, v INT)").await;
-    let e = failed(&db, &mut s, "ALTER TABLE sk SET ACCESS METHOD column_only").await;
-    assert!(e.contains("0A000"), "{e}");
-    ok(&db, &mut s, "INSERT INTO sk VALUES (1, 1)").await;
-    ok(&db, &mut s, "UPDATE sk SET v = 2 WHERE id = 1").await;
+    ok(&db, &mut s, "INSERT INTO sk VALUES (1, 1), (2, 2)").await;
+    ok(&db, &mut s, "ALTER TABLE sk SET ACCESS METHOD column_only").await;
+    assert_eq!(one(&db, &mut s, &AM.replace("{t}", "sk")).await, "column_only");
+    let e = failed(&db, &mut s, "INSERT INTO sk VALUES (1, 3)").await;
+    assert!(e.contains("23505"), "{e}");
+    ok(&db, &mut s, "UPDATE sk SET v = 5 WHERE id = 1").await;
+    assert_eq!(one(&db, &mut s, "SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM sk").await, "1:5,2:2");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -309,7 +318,11 @@ async fn a_column_only_table_takes_a_nullable_column() {
         ok(&db, &mut s, &format!("ALTER TABLE {t} ADD COLUMN w TEXT")).await;
     }
     assert_eq!(one(&db, &mut s, &AM.replace("{t}", "ao")).await, "column_only");
-    assert!(failed(&db, &mut s, "ALTER TABLE ao ADD UNIQUE (id)").await.contains("not supported"));
+    // A key that is added holds the rows there are, and goes again.
+    ok(&db, &mut s, "ALTER TABLE ao ADD CONSTRAINT ao_u UNIQUE (id)").await;
+    let e = failed(&db, &mut s, &format!("INSERT INTO ao (id, k, grp, price, qty, d, flag, name, note, f) VALUES {}", row(9_500, 3))).await;
+    assert!(e.contains("23505"), "{e}");
+    ok(&db, &mut s, "ALTER TABLE ao DROP CONSTRAINT ao_u").await;
     for t in ["ar", "ao"] {
         ok(&db, &mut s, &format!("UPDATE {t} SET z = 1 WHERE id = 5")).await;
     }
@@ -2241,14 +2254,17 @@ async fn column_only_after_is_refused_where_no_partition_could_become_one() {
     // (A JSON column is no obstacle, but in a shadow table.)
     ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE js ({columns}, j JSONB) WITH (column_only_after = '1 month')")).await;
     ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE kd ({columns}, PRIMARY KEY (id, ts)) WITH (columnar_after = '1 day')")).await;
-    // A key is none, unless another table references it.
-    ok(&db, &mut s, "CREATE TABLE kd_child (id BIGINT, ts TIMESTAMPTZ, FOREIGN KEY (id, ts) REFERENCES kd (id, ts))").await;
-    let e = failed(&db, &mut s, "ALTER TABLE kd SET (column_only_after = '2 days')").await;
-    assert!(e.contains("0A000") && e.contains("column_only_after"), "{e}");
-    ok(&db, &mut s, "DROP TABLE kd_child").await;
+    // A key is none, nor another table that references it, whichever comes
+    // first.
+    let child = "CREATE TABLE kd_child (id BIGINT, ts TIMESTAMPTZ, FOREIGN KEY (id, ts) REFERENCES kd (id, ts))";
+    ok(&db, &mut s, child).await;
     ok(&db, &mut s, "ALTER TABLE kd SET (column_only_after = '2 days')").await;
-    let e = failed(&db, &mut s, "CREATE TABLE kd_child (id BIGINT, ts TIMESTAMPTZ, FOREIGN KEY (id, ts) REFERENCES kd (id, ts))").await;
-    assert!(e.contains("0A000"), "{e}");
+    ok(&db, &mut s, "DROP TABLE kd_child").await;
+    ok(&db, &mut s, child).await;
+    ok(&db, &mut s, "INSERT INTO kd VALUES (1, now())").await;
+    ok(&db, &mut s, "INSERT INTO kd_child SELECT id, ts FROM kd").await;
+    let e = failed(&db, &mut s, "INSERT INTO kd_child SELECT 2, ts FROM kd").await;
+    assert!(e.contains("23503"), "{e}");
     ok(&db, &mut s, "ALTER TABLE kd SET (retention = '1 year')").await;
     ok(&db, &mut s, "ALTER TABLE kd RESET (column_only_after)").await;
     // The other way round: the setting first, then the key, or the index.
