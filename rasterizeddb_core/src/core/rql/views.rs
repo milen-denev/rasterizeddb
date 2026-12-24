@@ -631,7 +631,8 @@ fn parse_create(
     };
     let query = over_derived.as_deref().unwrap_or(query);
     let query = crate::core::rql::ctas::table_as_select(query).unwrap_or_else(|| query.to_string());
-    let (invoker, settings) = (options.invoker.unwrap_or(false), ViewSettings::default().with(&options));
+    let (invoker, mut settings) = (options.invoker.unwrap_or(false), ViewSettings::default().with(&options));
+    settings.had_with = over_derived.is_some();
     Ok(ViewStatement::Create { name, columns, query, or_replace, kind, if_not_exists, with_data, every, invoker, settings })
 }
 

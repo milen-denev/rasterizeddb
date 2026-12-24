@@ -552,6 +552,15 @@ pub(crate) fn target_of(query: &str, names: &[String], columns_of: ColumnsOf<'_>
     Ok(Target { relation: relation.clone(), outputs, condition })
 }
 
+/// Why a view whose query was written with a `WITH` is not written through,
+/// `found` being what its query is without it (`ViewSettings::had_with`).
+pub(crate) fn behind_with(found: Result<Target, &'static str>) -> &'static str {
+    match found {
+        Err(why) if [DISTINCT, GROUP, HAVING, SETS].contains(&why) => why,
+        _ => WITH,
+    }
+}
+
 /// The refusal for what the select list `lo..hi` calls.
 fn calls(text: &Text<'_>, lo: usize, hi: usize) -> Result<(), &'static str> {
     let (mut aggregates, mut windows, mut sets) = (false, false, false);
@@ -851,6 +860,7 @@ pub(crate) fn rewrite(
     // What is written, by the base's names.
     let mut assigned: Vec<String> = Vec::new();
     let mut updated: Vec<String> = Vec::new();
+    let mut set: Vec<usize> = Vec::new();
     let mut from = end_of_target;
     if verb == Verb::Insert {
         let end = conflict.map(|c| c - 1).unwrap_or(body_end);
@@ -871,13 +881,17 @@ pub(crate) fn rewrite(
                 let output = &target.outputs[at];
                 let column = output.column().ok_or_else(|| not_a_column(verb, view, output))?;
                 if updated.iter().any(|c| c == column) && r.text(met.last + 1) != "[" {
-                    return Err(("42601", format!("multiple assignments to same column \"{}\"", shown(column))));
+                    // By the view's name for it, unless it has two.
+                    let twice = if set.contains(&at) { output.name.as_str() } else { column };
+                    return Err(("42601", format!("multiple assignments to same column \"{}\"", shown(twice))));
                 }
                 updated.push(column.to_string());
+                set.push(at);
                 write.edits.push((begin, end, quote_ident(column)));
-                if let Some((_, value)) = defaults.iter().find(|(c, _)| is_named(c, &output.name))
-                    && let Some(at) = write.default_of(met.first)
-                {
+                // The view's own default. Where it has none the new value is
+                // NULL: the table's is for an INSERT alone.
+                if let Some(at) = write.default_of(met.first) {
+                    let value = defaults.iter().find(|(c, _)| is_named(c, &output.name)).map_or("NULL", |(_, value)| value);
                     write.edits.push((r.t[at].start, r.t[at].end, format!("({value})")));
                 }
             }
@@ -1401,6 +1415,7 @@ mod tests {
             "INSERT INTO \"t\" (\"id\", \"a\", \"b\") SELECT view_source.*, ('vb') FROM (SELECT q, q FROM s) AS view_source(view_column1, view_column2)"
         );
         assert_eq!(of("UPDATE v SET b = DEFAULT"), "UPDATE \"t\" SET \"b\" = ('vb') WHERE \"id\" < 3");
+        assert_eq!(of("UPDATE v SET aa = DEFAULT"), "UPDATE \"t\" SET \"a\" = (NULL) WHERE \"id\" < 3");
     }
 
     #[test]

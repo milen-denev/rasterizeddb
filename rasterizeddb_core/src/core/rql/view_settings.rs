@@ -42,6 +42,9 @@ pub struct ViewSettings {
     pub barrier: bool,
     /// The columns `ALTER VIEW … SET DEFAULT` gave one, with its expression.
     pub defaults: Vec<(String, String)>,
+    /// Its query was written with a `WITH`, whose items stand in its `FROM` by
+    /// now (`sql_scan::with_over_derived_tables`): it is not written through.
+    pub had_with: bool,
 }
 
 impl ViewSettings {
@@ -50,6 +53,7 @@ impl ViewSettings {
         let mut out = Vec::new();
         out.extend(self.check.map(|c| format!("{MARK}check={}", c.word())));
         out.extend(self.barrier.then(|| format!("{MARK}barrier")));
+        out.extend(self.had_with.then(|| format!("{MARK}with")));
         out.extend(self.defaults.iter().map(|(column, value)| format!("{MARK}default={}\t{}", kept(column), kept(value))));
         out
     }
@@ -63,6 +67,8 @@ impl ViewSettings {
                 out.check = CheckOption::parse(word);
             } else if said == "barrier" {
                 out.barrier = true;
+            } else if said == "with" {
+                out.had_with = true;
             } else if let Some((column, value)) = said.strip_prefix("default=").and_then(|d| d.split_once('\t')) {
                 out.defaults.push((read(column), read(value)));
             }
@@ -84,6 +90,7 @@ impl ViewSettings {
             check: options.check.unwrap_or(self.check),
             barrier: options.barrier.unwrap_or(self.barrier),
             defaults: self.defaults.clone(),
+            had_with: self.had_with,
         }
     }
 }
@@ -180,6 +187,7 @@ mod tests {
             check: Some(CheckOption::Cascaded),
             barrier: true,
             defaults: vec![("a\tb".into(), "'x\\n\ny'".into()), ("c".into(), "1".into())],
+            had_with: true,
         };
         let mut lines = vec!["t".to_string()];
         lines.extend(settings.lines());

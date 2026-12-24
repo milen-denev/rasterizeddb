@@ -1477,6 +1477,32 @@ where
     Ok(true)
 }
 
+/// The refusal of a `TRUNCATE` of what is no table: a view, a materialized one
+/// too, a sequence or an index. Asked before any right to it, as PostgreSQL
+/// does.
+pub(super) async fn truncate_refusal(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<views::Refusal> {
+    let Some(Ok(truncate)) = crate::core::rql::truncate::parse(stmt) else { return None };
+    let tx = state.current_tx();
+    for name in &truncate.tables {
+        let table = database.resolve_key(name).is_some();
+        let other = match views::lookup(database, name, tx).await {
+            Ok(Some(_)) => true,
+            Ok(None) => {
+                !table && (crate::core::rql::sequence_catalog::exists(database, name, tx).await || database.index_owner(name).is_some())
+            }
+            Err(e) => return Some(("XX000", e)),
+        };
+        if other {
+            return Some(("42809", format!("\"{name}\" is not a table")));
+        }
+        // (One that is nowhere is refused by who runs the statement.)
+        if !table {
+            return None;
+        }
+    }
+    None
+}
+
 /// The view guards on table DDL: a table may not take a view's name, `DROP
 /// TABLE` and `ALTER TABLE` of a view are refused (as PostgreSQL's 42809) or,
 /// for a rename, done as the view's, a table views read is not dropped from

@@ -172,6 +172,9 @@ pub(super) async fn target(
     let columns: Vec<String> = view.columns.iter().map(|c| privilege_statements::stored_name(c)).collect();
     let known = Known::of(database, &[&query], loaded, tx).await?;
     let found = view_targets::target_of(&query, &columns, &|name| known.columns(name));
+    if view.settings.had_with {
+        return Ok(Err(view_targets::behind_with(found)));
+    }
     let target = match found {
         Ok(target) => target,
         Err(why) => return Ok(Err(why)),
@@ -283,9 +286,36 @@ async fn target_text(database: &Arc<Database>, text: &str, layer: &Layer, reads:
     let whole = crate::core::rql::whole_rows::rewrite(text, &columns);
     let text = whole.as_deref().unwrap_or(text);
     let base = known.names(&layer.target.relation).unwrap_or_default();
-    let defaults: Vec<(String, String)> =
+    let mut defaults: Vec<(String, String)> =
         layer.view.settings.defaults.iter().map(|(column, value)| (privilege_statements::stored_name(column), value.clone())).collect();
+    if layer.verb == Verb::Update && crate::core::sql_scan::contains_ignore_ascii_case(text, b"DEFAULT") {
+        domain_defaults(database, layer, &mut defaults, tx).await?;
+    }
     view_targets::rewrite(text, &layer.view.name, &layer.target, &base, &defaults, reads, &|name| known.columns(name))
+}
+
+/// Adds to `defaults` what a domain gives the layer's columns that are of one
+/// and have no default of their own.
+async fn domain_defaults(database: &Arc<Database>, layer: &Layer, defaults: &mut Vec<(String, String)>, tx: Option<TxId>) -> Result<(), Refusal> {
+    use crate::core::rql::domains;
+    let with_default: Vec<domains::Domain> =
+        domains::load(database, None, tx).await.map_err(|e| ("XX000", e))?.into_iter().filter(|d| d.default.is_some()).collect();
+    if with_default.is_empty() {
+        return Ok(());
+    }
+    let of_domains = domains::domain_columns(database);
+    for output in &layer.target.outputs {
+        if output.column().is_none() || defaults.iter().any(|(c, _)| c.eq_ignore_ascii_case(&output.name)) {
+            continue;
+        }
+        let (table, columns) = table_under(database, &layer.view, std::slice::from_ref(&output.name), tx).await?;
+        let Some(column) = columns.first() else { continue };
+        let domain = of_domains.iter().find(|(t, c, _)| t.eq_ignore_ascii_case(&table) && c.eq_ignore_ascii_case(column)).map(|(_, _, d)| d);
+        if let Some(value) = domain.and_then(|name| with_default.iter().find(|d| d.name == *name)).and_then(|d| d.default.clone()) {
+            defaults.push((output.name.clone(), value));
+        }
+    }
+    Ok(())
 }
 
 /// `text` with each row of a view it names whole (`RETURNING v`) as a record of
@@ -825,13 +855,46 @@ pub(super) async fn default_refusal(
         return refuse("0A000", "cannot use subquery in DEFAULT expression");
     }
     // As a value of the column, for no row: what it names must be there.
-    let column = quote_ident(column);
-    let probe = format!("SELECT {column} FROM {} WHERE FALSE UNION ALL SELECT ({value}) WHERE FALSE", quote_ident(&view.name));
-    match trigger_exec::query_as_session(database, state, &probe).await? {
-        Ok(_) => Ok(None),
-        Err(message) => match sqlstate_for(&message) {
+    let shown = quote_ident(column);
+    let beside = format!("SELECT {shown} FROM {} WHERE FALSE UNION ALL SELECT ({value})", quote_ident(&view.name));
+    if let Err(message) = trigger_exec::query_as_session(database, state, &format!("{beside} WHERE FALSE")).await? {
+        return match sqlstate_for(&message) {
             "42703" => refuse("0A000", "cannot use column reference in DEFAULT expression"),
             code => refuse(code, &message),
-        },
+        };
     }
+    // Its type, where the column is a table's.
+    let own = match table_under(database, view, &[column.to_string()], state.current_tx()).await {
+        Ok((table, columns)) => columns.into_iter().next().map(|own| (table, own)),
+        Err(_) => None,
+    };
+    if let Some((table, own)) = &own
+        && let Some((from, to)) = crate::core::rql::executor::set_expression::mistyped(database, table, own, value)
+    {
+        return refuse("42804", &format!("column \"{column}\" is of type {to} but default expression is of type {from}"));
+    }
+    // A constant alone is read as the column's type now, as PostgreSQL reads
+    // it, and not by the first INSERT that takes it.
+    if !is_constant(value) {
+        return Ok(None);
+    }
+    let named = own.and_then(|(table, own)| {
+        let types = crate::core::rql::catalog_model::column_types(database, &table)?;
+        let (_, oid) = types.into_iter().find(|(name, _)| name.eq_ignore_ascii_case(&own))?;
+        crate::core::rql::catalog_model::format_type(oid, None)
+    });
+    let read = named.map_or(beside, |named| format!("SELECT CAST(({value}) AS {named})"));
+    match trigger_exec::query_as_session(database, state, &read).await? {
+        // (What a domain asks of a value is asked when one is written.)
+        Err(message) if sqlstate_for(&message).starts_with("22") => refuse(sqlstate_for(&message), &message),
+        _ => Ok(None),
+    }
+}
+
+/// Whether `value` is a string or a number, and nothing but parentheses
+/// around it.
+fn is_constant(value: &str) -> bool {
+    use crate::core::rql::lock_set::{Tok, tokens_spanned};
+    let (toks, _) = tokens_spanned(value);
+    toks.iter().filter(|t| !matches!(t, Tok::Punct('(' | ')'))).eq([&Tok::Other])
 }

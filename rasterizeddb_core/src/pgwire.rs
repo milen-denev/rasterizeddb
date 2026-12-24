@@ -15029,6 +15029,13 @@ where
     {
         return Ok(done);
     }
+    if !state.partition_internal
+        && !state.view_internal
+        && crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(stmt).trim_start(), "TRUNCATE")
+        && let Some((code, message)) = Box::pin(view_statements::truncate_refusal(database, state, stmt)).await
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
     if let Some(parsed) = crate::core::rql::declared_partitions::parse_statement(stmt) {
         let parsed = match parsed {
             Ok(statement) if state.role_rights() => match privilege_statements::check(database, state, stmt).await {
