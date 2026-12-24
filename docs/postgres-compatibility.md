@@ -596,7 +596,8 @@ What differs from PostgreSQL:
   the first `FETCH`'s that asks for a row (or the first `Execute`'s), where
   PostgreSQL gives the rows a `WHERE` passed before it. It is the `DECLARE`'s
   for a `WITH HOLD` cursor, which PostgreSQL fails at the `COMMIT`, and for a
-  query that calls a function made with `CREATE FUNCTION`.
+  query that calls a function made with `CREATE FUNCTION`, or that reads a
+  view in a database that has such functions.
 - **Memory.** A cursor holds up to 1 MB of rows in memory, and the cursors of a
   session 8 MB. The rest goes to a temporary file in the database's directory
   (`RDB_SPILL_DIR` names another), which may take half of the free disk space
