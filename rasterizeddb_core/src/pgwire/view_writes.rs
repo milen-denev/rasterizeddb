@@ -544,7 +544,8 @@ async fn through_views(
         for Pending { view, condition, checked, shown, ahead } in writing.pending {
             let label = condition.free_label();
             let mut condition = condition.written(Some(&quote_ident(&label)));
-            if let Some(inlined) = put_in_view_calls(database, state, &format!("SELECT {condition}"), reader, marks).await? {
+            // (In parentheses: a call that is all of an item is given a name.)
+            if let Some(inlined) = put_in_view_calls(database, state, &format!("SELECT ({condition})"), reader, marks).await? {
                 condition = inlined
                     .strip_prefix("SELECT ")
                     .map(str::to_string)
