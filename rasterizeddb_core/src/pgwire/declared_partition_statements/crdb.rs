@@ -1215,7 +1215,7 @@ async fn export(database: &Arc<Database>, state: &mut SessionState, what: Export
             let addrs: Vec<u64> = groups.iter().map(|(g, _)| g.addr).collect();
             let deleted = owner::under(&database.transactions, tx, OwnerKind::Block, async {
                 let dropped = store::drop_exported(&from, &visibility, tx, &addrs).await?;
-                let taken = if loose > 0 { from.delete_waiting_rows(tx, visibility.clone(), None).await? } else { 0 };
+                let taken = if loose > 0 { from.delete_waiting_rows(tx, visibility.clone(), None, None).await? } else { 0 };
                 Ok::<u64, io::Error>(dropped + taken)
             })
             .await;

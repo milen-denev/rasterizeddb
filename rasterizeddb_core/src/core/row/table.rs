@@ -213,6 +213,9 @@ pub struct Table<S: StorageIO> {
     /// the drain would still be holding a pointer that compaction is about to
     /// invalidate.
     pub(crate) compaction_gate: StdArc<tokio::sync::RwLock<()>>,
+    /// Counts the compactions that may have given rows other slots, under
+    /// the exclusive gate ([`Within`]).
+    renumbered: AtomicU64,
     /// This table's place in the forget registry, set when versioning is
     /// enabled; shared with the vacuum service, which advances it.
     forget: StdArc<std::sync::OnceLock<crate::core::mvcc::transaction::ForgetHandle>>,
@@ -701,6 +704,7 @@ pub async fn delete_rows_routed(
             .await?;
         while let Some(taken) = taken.as_mut().filter(|t| t.more()) {
             let first = table.data()?.ids.handed_out();
+            let here = table.slots_from_here().await?;
             Box::pin(taken.write(&**table, deleted_by, store::taken_at_once(&**table, None))).await?;
             let brought = |p: &RowPointer| p.xmin == deleted_by && p.row_id() > first;
             n += Box::pin(table.delete_rows_locked(
@@ -713,6 +717,7 @@ pub async fn delete_rows_routed(
                 collect.as_deref_mut(),
                 Some(&brought),
                 None,
+                Some(&here),
             ))
             .await?
             .unwrap_or_default();
@@ -792,11 +797,12 @@ pub async fn update_rows_routed(
                 collect.as_deref_mut(),
                 None,
                 None,
+                None,
             ))
             .await?;
             if !taken.more() {
                 if store::worth_gathering(&**table, n, asked).await? {
-                    Box::pin(store::gather(&**table, written_by)).await?;
+                    Box::pin(store::gather(&**table, written_by, None)).await?;
                 }
                 return Ok(n);
             }
@@ -805,9 +811,13 @@ pub async fn update_rows_routed(
         // So many rows at a time, however many the statement changes. Those
         // changed are in row groups again before the next are brought out:
         // the row files hold no row then that this statement has written, and
-        // none is changed twice.
+        // none is changed twice. The rows of all slices but the first are
+        // looked for in the slots they were brought to: each look through all
+        // the slots the earlier ones left cost more than the one before.
+        let mut slices = 0u64;
         loop {
             let first = table.data()?.ids.handed_out();
+            let here = table.slots_from_here().await?;
             Box::pin(taken.write(&**table, written_by, at_once)).await?;
             let brought = |p: &RowPointer| p.xmin == written_by && p.row_id() > first;
             let changed = Box::pin(table.update_rows_body(
@@ -821,12 +831,16 @@ pub async fn update_rows_routed(
                 collect.as_deref_mut(),
                 None,
                 taken.chosen.then_some(&brought as &(dyn Fn(&RowPointer) -> bool + Send + Sync)),
+                // (The first asks the waiting rows too, unless the condition
+                // has been asked of them.)
+                (taken.chosen || slices > 0).then_some(&here),
             ))
             .await?;
             n += changed;
             let more = taken.more();
             if more || store::worth_gathering(&**table, changed, asked).await? {
-                let gathered = Box::pin(store::gather(&**table, written_by)).await?;
+                // (The first takes what earlier statements left too.)
+                let gathered = Box::pin(store::gather(&**table, written_by, (slices > 0).then_some(&here))).await?;
                 if more && gathered < changed {
                     return Err(std::io::Error::other(format!(
                         "{}: {changed} rows were changed and {gathered} put into row groups again",
@@ -837,6 +851,7 @@ pub async fn update_rows_routed(
             if !more {
                 break;
             }
+            slices += 1;
         }
         if reclaims {
             store::reclaim_soon(table.clone());
@@ -883,22 +898,51 @@ pub(crate) async fn lock_rows_routed(
             None,
             None,
             Some(&these),
+            None,
         ))
         .await?;
         if written < waiting.len() as u64 {
             return Ok(false);
         }
     }
+    // (Once gathered, no row it has written lies before those of the next.)
+    let mut gathered = false;
     while taken.more() {
+        let here = table.slots_from_here().await?;
         let n = Box::pin(taken.write(&**table, own, store::taken_at_once(&**table, None))).await?;
         if taken.more() || store::worth_gathering(&**table, n, None).await? {
-            Box::pin(store::gather(&**table, own)).await?;
+            Box::pin(store::gather(&**table, own, gathered.then_some(&here))).await?;
+            gathered = true;
         }
     }
     if reclaims {
         store::reclaim_soon(table.clone());
     }
     Ok(true)
+}
+
+/// The slots a write looks for its rows in, when the statement knows them: a
+/// new version is always appended, so what it brings in lies past where the
+/// pointers ended before. Of use while no compaction has renumbered them.
+#[cfg_attr(not(any(feature = "columnar", feature = "sharding_raft")), allow(dead_code))]
+pub(crate) struct Within {
+    slots: Arc<CandidateBitmap>,
+    renumbered: u64,
+}
+
+impl Within {
+    /// `slots`, in order, and those from `end` on, where the pointers ended
+    /// when they were read.
+    #[cfg(feature = "sharding_raft")]
+    fn at(slots: Vec<u64>, end: u64, renumbered: u64) -> Within {
+        Within { slots: Arc::new(CandidateBitmap::sparse(slots, end)), renumbered }
+    }
+
+    /// The slots from `slot` on.
+    #[cfg(feature = "columnar")]
+    fn from(slot: u64, renumbered: u64) -> Within {
+        Within { slots: Arc::new(CandidateBitmap::sparse(Vec::new(), slot)), renumbered }
+    }
 }
 
 /// An assignment once more, for a write that takes its own.
@@ -1757,6 +1801,7 @@ impl<S: StorageIO> Table<S> {
             #[cfg(feature = "columnar")]
             columnar_changes: Default::default(),
             compaction_gate: StdArc::new(tokio::sync::RwLock::new(())),
+            renumbered: AtomicU64::new(0),
             forget: StdArc::new(std::sync::OnceLock::new()),
             write_generation: StdArc::new(CacheGuard::new(AtomicU64::new(0))),
             dead_stamps: StdArc::new(AtomicU64::new(0)),
@@ -2709,6 +2754,7 @@ impl<S: StorageIO> Table<S> {
             #[cfg(feature = "columnar")]
             columnar_changes,
             compaction_gate,
+            renumbered: AtomicU64::new(0),
             forget,
             write_generation,
             dead_stamps,
@@ -3122,18 +3168,60 @@ impl<S: StorageIO> Table<S> {
     /// that `visibility` sees: those [`crate::core::columnar::store::move_waiting`]
     /// has written as row groups.
     ///
-    /// `among`: only those of them it says yes to.
+    /// `among`: only those of them it says yes to. `within`: where they are,
+    /// if that is known.
     #[cfg(feature = "columnar")]
     pub(crate) async fn delete_waiting_rows(
         &self,
         deleted_by: TxId,
         visibility: Visibility,
         among: Option<&(dyn Fn(&RowPointer) -> bool + Send + Sync)>,
+        within: Option<&Within>,
     ) -> Result<u64> {
         self.data()?;
         let fetch = Self::build_full_row_fetch(&self.schema.fields);
-        let deleted = self.delete_rows_locked("", fetch, None, deleted_by, Some(visibility), None, None, among, None).await?;
+        let deleted = self.delete_rows_locked("", fetch, None, deleted_by, Some(visibility), None, None, among, None, within).await?;
         Ok(deleted.unwrap_or_default())
+    }
+
+    /// The slots that rows written from now on are put in.
+    #[cfg(feature = "columnar")]
+    pub(crate) async fn slots_from_here(&self) -> std::io::Result<Within> {
+        let d = self.data()?;
+        // (The length and the count are of one numbering.)
+        let _gate = self.compaction_gate.read().await;
+        Ok(Within::from(d.io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64, self.renumbered.load(AtomicOrdering::Acquire)))
+    }
+
+    /// [`Self::slots_from_here`] from `slot` on. The caller holds the gate
+    /// the slot was read under.
+    #[cfg(feature = "columnar")]
+    pub(crate) fn slots_from(&self, slot: u64) -> Within {
+        Within::from(slot, self.renumbered.load(AtomicOrdering::Acquire))
+    }
+
+    /// The first slot `within` names; 0 once a compaction has renumbered
+    /// them. The caller holds the gate.
+    #[cfg(feature = "columnar")]
+    pub(crate) fn first_slot_within(&self, within: Option<&Within>) -> u64 {
+        within.filter(|w| w.renumbered == self.renumbered.load(AtomicOrdering::Acquire)).map_or(0, |w| w.slots.next_candidate(0))
+    }
+
+    /// What a write's scan looks at: the slots `within` names, or what the
+    /// indexes and filters give for its clause. The caller holds the gate.
+    async fn candidates_of_write(
+        &self,
+        d: &TableData<S>,
+        within: Option<&Within>,
+        where_clause: &str,
+        limit: Option<u64>,
+    ) -> Option<Arc<CandidateBitmap>> {
+        if let Some(within) = within
+            && within.renumbered == self.renumbered.load(AtomicOrdering::Acquire)
+        {
+            return Some(within.slots.clone());
+        }
+        self.candidates_for(d, where_clause, limit).await
     }
 
     /// A row on its way into a column-only table's row groups, held to what
@@ -3566,6 +3654,8 @@ impl<S: StorageIO> Table<S> {
         #[cfg(test)]
         compact_test_hooks::gate_point(1);
         let _gate = self.compaction_gate.write().await;
+        // Before a slot moves: a compaction that fails has moved some.
+        self.renumbered.fetch_add(1, AtomicOrdering::AcqRel);
         // The express lane's reads take no part in the gate: their cells
         // are closed and waited empty (`ReaderRegistry::lane_close`).
         let _lanes = d.readers.lane_close().await;
@@ -8252,7 +8342,81 @@ impl<S: StorageIO> Table<S> {
     ) -> Result<u64> {
         self.data()?;
         let fetch = Self::build_full_row_fetch(&self.schema.fields);
-        self.delete_rows_locked(where_clause, fetch, None, deleted_by, visibility, None, None, None, Some(like))
+        self.delete_rows_locked(where_clause, fetch, None, deleted_by, visibility, None, None, None, Some(like), None)
+            .await
+            .map(|n| n.unwrap_or_default())
+    }
+
+    /// Whether `n` rows are found sooner one by one than by a look through
+    /// the whole table, one of them being one that `clause` finds: a look
+    /// through the slots the indexes and filters name for each, and what
+    /// asking them costs.
+    #[cfg(feature = "sharding_raft")]
+    pub(crate) async fn sooner_one_by_one(&self, n: usize, clause: &str) -> Result<bool> {
+        let d = self.data()?;
+        let _gate = self.compaction_gate.read().await;
+        let slots = d.io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64;
+        let looked_at = match self.candidates_for(d, clause, None).await {
+            Some(c) if c.is_nothing() => 0,
+            Some(c) => c.count() + slots.saturating_sub(c.n_slots()),
+            None => slots,
+        };
+        Ok((n as u64).saturating_mul(looked_at + slots / 256 + 64) < slots)
+    }
+
+    /// Deletes the rows `alike` names, all in one look through the table, for
+    /// an entry of a Raft group's log. How many went; the others are not
+    /// here.
+    ///
+    /// The look takes no lock a writer waits for. The rows it finds are
+    /// deleted by their ids, under the locks of any DELETE.
+    #[cfg(feature = "sharding_raft")]
+    pub(crate) async fn delete_rows_alike(
+        &self,
+        alike: &mut crate::core::shard::alike::Alike<'_>,
+        deleted_by: TxId,
+    ) -> Result<u64> {
+        const SLOTS_AT_ONCE: u64 = 4096;
+        let d = self.data()?;
+        let visibility = self.target_visibility_under_lock(deleted_by);
+        let fetch = Self::build_full_row_fetch(&self.schema.fields);
+        // (An UPDATE keeps a row's id: a version is told by who wrote it too.)
+        let mut found: std::collections::HashSet<(u64, TxId)> = std::collections::HashSet::new();
+        let within = {
+            let _gate = self.compaction_gate.read().await;
+            let _read = d.read_guard();
+            let mut slots = Vec::new();
+            let mut row = Row::default();
+            let end = d.io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64;
+            let mut at = 0;
+            while at < end && alike.left() > 0 {
+                crate::core::cancel::step().await.map_err(|e| std::io::Error::other(e.as_str()))?;
+                let n = (end - at).min(SLOTS_AT_ONCE);
+                let mut bytes = vec![0u8; n as usize * ROW_POINTER_RECORD_LEN];
+                d.io_pointers.read_data_into_buffer(&mut (at * ROW_POINTER_RECORD_LEN as u64), &mut bytes).await?;
+                for (i, record) in bytes.chunks_exact(ROW_POINTER_RECORD_LEN).enumerate() {
+                    if alike.left() == 0 {
+                        break;
+                    }
+                    let p = RowPointer::from_slice(record.try_into().expect("one record"));
+                    if !visibility.visible(p.deleted, p.xmin, p.xmax) {
+                        continue;
+                    }
+                    p.fetch_row_reuse_async(&*d.io_rows, &fetch, &mut row).await?;
+                    if alike.take(&row) {
+                        found.insert((p.row_id(), p.xmin));
+                        slots.push(at + i as u64);
+                    }
+                }
+                at += n;
+            }
+            Within::at(slots, end, self.renumbered.load(AtomicOrdering::Acquire))
+        };
+        if found.is_empty() {
+            return Ok(0);
+        }
+        let these = |p: &RowPointer| found.contains(&(p.row_id(), p.xmin));
+        self.delete_rows_locked("", fetch, None, deleted_by, Some(visibility), None, None, Some(&these), None, Some(&within))
             .await
             .map(|n| n.unwrap_or_default())
     }
@@ -8290,6 +8454,7 @@ impl<S: StorageIO> Table<S> {
                     collect.as_deref_mut(),
                     None,
                     None,
+                    None,
                 )
                 .await?
             {
@@ -8301,7 +8466,7 @@ impl<S: StorageIO> Table<S> {
                 collect.clear();
             }
         }
-        self.delete_rows_locked(where_clause, query_row_fetch, limit, deleted_by, visibility, None, collect, None, None)
+        self.delete_rows_locked(where_clause, query_row_fetch, limit, deleted_by, visibility, None, collect, None, None, None)
             .await
             .map(|n| n.unwrap_or_default())
     }
@@ -8319,7 +8484,8 @@ impl<S: StorageIO> Table<S> {
     /// holds, or the write lock exclusively.
     ///
     /// `among`: of the rows found, only those with an id it holds. `like`:
-    /// only the first that is written as it is.
+    /// only the first that is written as it is. `within`: the slots they are
+    /// in, if that is known.
     #[allow(clippy::too_many_arguments)]
     async fn delete_rows_locked(
         &self,
@@ -8332,6 +8498,7 @@ impl<S: StorageIO> Table<S> {
         mut collect: Option<&mut WrittenRows>,
         among: Option<&(dyn Fn(&RowPointer) -> bool + Send + Sync)>,
         like: Option<&crate::core::row::identifying_key::RowAsWritten>,
+        within: Option<&Within>,
     ) -> Result<Option<u64>> {
         let d = self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Delete)?;
@@ -8393,7 +8560,7 @@ impl<S: StorageIO> Table<S> {
         let mut iterator = RowPointerIterator::new_deferred(d.io_pointers.clone())
             .await
             .unwrap();
-        iterator.set_candidates(self.candidates_for(d, where_clause, limit).await);
+        iterator.set_candidates(self.candidates_of_write(d, within, where_clause, limit).await);
 
         let matches = self
             .concurrent_processor
@@ -8761,7 +8928,7 @@ impl<S: StorageIO> Table<S> {
         if self.schema.special.is_column_only() {
             return Err(column_only_refusal(&self.schema.name, "this UPDATE"));
         }
-        self.update_rows_body(where_clause, query_row_fetch, updates, expressions, limit, written_by, visibility, collect, None, None)
+        self.update_rows_body(where_clause, query_row_fetch, updates, expressions, limit, written_by, visibility, collect, None, None, None)
             .await
     }
 
@@ -8801,6 +8968,7 @@ impl<S: StorageIO> Table<S> {
             visibility,
             collect,
             Some(moves),
+            None,
             None,
         )
         .await
@@ -8859,6 +9027,7 @@ impl<S: StorageIO> Table<S> {
         mut collect: Option<&mut WrittenRows>,
         mut moves: Option<&mut Vec<Vec<ColumnWritePayload>>>,
         among: Option<&(dyn Fn(&RowPointer) -> bool + Send + Sync)>,
+        within: Option<&Within>,
     ) -> Result<u64> {
         info!("Updating rows");
         crate::core::shard_hooks::check_stamp(
@@ -8885,6 +9054,7 @@ impl<S: StorageIO> Table<S> {
                     collect.as_deref_mut(),
                     moves.as_deref_mut(),
                     among,
+                    within,
                 )
                 .await?
             {
@@ -8910,6 +9080,7 @@ impl<S: StorageIO> Table<S> {
             collect,
             moves,
             among,
+            within,
         )
         .await
         .map(|n| n.unwrap_or_default())
@@ -8961,7 +9132,7 @@ impl<S: StorageIO> Table<S> {
     /// chooses: with `Some(stripe)`, the write lock shared and that key's
     /// stripe; with `None`, the write lock exclusively and, for the rewrite,
     /// every stripe. `Ok(None)` when a point update gave up before writing.
-    /// `among` as in [`Self::delete_rows_locked`].
+    /// `among` and `within` as in [`Self::delete_rows_locked`].
     #[allow(clippy::too_many_arguments)]
     async fn update_rows_locked(
         &self,
@@ -8976,6 +9147,7 @@ impl<S: StorageIO> Table<S> {
         mut collect: Option<&mut WrittenRows>,
         mut moves: Option<&mut Vec<Vec<ColumnWritePayload>>>,
         among: Option<&(dyn Fn(&RowPointer) -> bool + Send + Sync)>,
+        within: Option<&Within>,
     ) -> Result<Option<u64>> {
         let d = self.data()?;
         // A change outside any transaction leaves no stamp to find it by.
@@ -9051,7 +9223,7 @@ impl<S: StorageIO> Table<S> {
         let mut iterator = RowPointerIterator::new_deferred(d.io_pointers.clone())
             .await
             .unwrap();
-        iterator.set_candidates(self.candidates_for(d, where_clause, limit).await);
+        iterator.set_candidates(self.candidates_of_write(d, within, where_clause, limit).await);
 
         let matches = self
             .concurrent_processor

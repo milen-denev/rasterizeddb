@@ -46,7 +46,7 @@ use crate::core::mvcc::transaction::{FROZEN_TX, NO_TX};
 use crate::core::mvcc::Visibility;
 use crate::core::row::row_pointer::{RowPointer, RowPointerIterator, ROW_POINTER_RECORD_LEN};
 use crate::core::row::schema::SchemaField;
-use crate::core::row::table::Table;
+use crate::core::row::table::{Table, Within};
 use crate::core::storage_providers::traits::StorageIO;
 use crate::core::torn_tail::{sidecar_name, SidecarWrites};
 
@@ -2084,10 +2084,12 @@ pub async fn worth_gathering<S: StorageIO>(table: &Table<S>, n: u64, condition: 
 /// Puts the rows of column-only `table`'s row files that `tx` itself has
 /// written, in this statement or an earlier one, into row groups, as `tx`. How
 /// many. No other transaction has seen them where they were.
-pub async fn gather<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result<u64> {
+///
+/// `within`: the slots all of them are in, if that is known.
+pub(crate) async fn gather<S: StorageIO>(table: &Table<S>, tx: u64, within: Option<&Within>) -> io::Result<u64> {
     let mut all = 0;
     loop {
-        let (n, more) = move_rows(table, tx, Moving::Own).await?;
+        let (n, more) = move_rows(table, tx, Moving::Own, within).await?;
         all += n;
         if !more {
             return Ok(all);
@@ -3052,7 +3054,7 @@ pub async fn move_waiting<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result
         return Ok(0);
     }
     let _held = freeze_lock(&table.io_schema.get_name()).lock_owned().await;
-    Ok(move_rows(table, tx, Moving::All).await?.0)
+    Ok(move_rows(table, tx, Moving::All, None).await?.0)
 }
 
 /// [`move_waiting`] of the rows of one row group at most, the first by their
@@ -3063,7 +3065,7 @@ pub async fn move_group<S: StorageIO>(table: &Table<S>, tx: u64, _mover: &tokio:
     if !table.schema.special.is_column_only() {
         return Ok((0, false));
     }
-    move_rows(table, tx, Moving::OneGroup).await
+    move_rows(table, tx, Moving::OneGroup, None).await
 }
 
 /// Which rows [`move_rows`] moves.
@@ -3079,8 +3081,14 @@ enum Moving {
 
 /// The rows of column-only `table`'s row files that `visibility` sees, by id,
 /// each with the slot it is in: those the reader itself has written when
-/// `own`. The caller keeps them there.
-async fn waiting_order<S: StorageIO>(table: &Table<S>, visibility: &Visibility, own: bool) -> io::Result<Vec<(u64, u64)>> {
+/// `own`, and those of `within` when that is given. The caller keeps them
+/// there.
+async fn waiting_order<S: StorageIO>(
+    table: &Table<S>,
+    visibility: &Visibility,
+    own: bool,
+    within: Option<&Within>,
+) -> io::Result<Vec<(u64, u64)>> {
     let slots = table.io_pointers()?.get_len().await / ROW_POINTER_RECORD_LEN as u64;
     // The rows in the order they were inserted (a row's id grows with
     // it): slots are reused, so their order is not that one, and groups
@@ -3088,7 +3096,7 @@ async fn waiting_order<S: StorageIO>(table: &Table<S>, visibility: &Visibility, 
     // an event's id or its timestamp, and none of them can be skipped.
     let mut order: Vec<(u64, u64)> = Vec::new();
     let mut sorted = true;
-    let mut at = 0;
+    let mut at = table.first_slot_within(within);
     while at < slots {
         let n = (slots - at).min(16 << 10);
         for (i, p) in pointers(table, at, n as usize).await?.iter().enumerate() {
@@ -3109,7 +3117,7 @@ async fn waiting_order<S: StorageIO>(table: &Table<S>, visibility: &Visibility, 
 
 /// The body of [`move_waiting`], [`move_group`] and [`gather`]: how many rows
 /// were moved, and whether others are left.
-async fn move_rows<S: StorageIO>(table: &Table<S>, tx: u64, which: Moving) -> io::Result<(u64, bool)> {
+async fn move_rows<S: StorageIO>(table: &Table<S>, tx: u64, which: Moving, within: Option<&Within>) -> io::Result<(u64, bool)> {
     let own = which == Moving::Own;
     let visibility = table.visibility_for(tx);
     refuse_relaid(table, &visibility)?;
@@ -3121,12 +3129,15 @@ async fn move_rows<S: StorageIO>(table: &Table<S>, tx: u64, which: Moving) -> io
     let mut moved = 0u64;
     // The ids of the rows moved, when others are left.
     let mut among: Option<std::collections::HashSet<u64>> = None;
+    let lie;
     {
         let _gate = table.compaction_gate.read().await;
         let _reading = table.reading()?;
         let io_rows = table.io_rows()?.clone();
         let mut loading = Loading { cells: Cells::new(table, &fields), most: rows_most_of(table) };
-        let order = waiting_order(table, &visibility, own).await?;
+        let order = waiting_order(table, &visibility, own, within).await?;
+        // (Only there are they looked for again, to be deleted.)
+        lie = table.slots_from(order.iter().map(|(_, slot)| *slot).min().unwrap_or_default());
         let mut next = 0;
         let mut bytes = 0usize;
         'rows: while next < order.len() {
@@ -3172,7 +3183,7 @@ async fn move_rows<S: StorageIO>(table: &Table<S>, tx: u64, which: Moving) -> io
     let which: Option<&(dyn Fn(&RowPointer) -> bool + Send + Sync)> =
         if own || among.is_some() { Some(&among_them) } else { None };
     // No row a reader sees comes or goes: a change stream is told nothing.
-    let deleted = carried::carried(table.delete_waiting_rows(tx, visibility, which)).await;
+    let deleted = carried::carried(table.delete_waiting_rows(tx, visibility, which, Some(&lie))).await;
     let deleted = deleted.map_err(|e| io::Error::other(e.to_string()))?;
     if deleted != moved {
         // (The transaction is rolled back by the caller: nothing is moved.)

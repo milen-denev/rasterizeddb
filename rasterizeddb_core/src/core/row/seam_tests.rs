@@ -52,6 +52,10 @@ const SCHEMA_ONLY: &[&str] = &[
     "caches_queries",
     "write_generation",
     "visibility_now_for",
+    // Where a write looks, by the count of compactions, a field every table
+    // has.
+    "slots_from",
+    "first_slot_within",
     "version_horizon",
     "forget_horizon",
     "register_unique_key",
@@ -123,6 +127,10 @@ const CALLED_ON_SHELL: &[&str] = &[
     "locate_row_by_id",
     "reading",
     "delete_waiting_rows",
+    "slots_from_here",
+    "delete_row_like",
+    "delete_rows_alike",
+    "sooner_one_by_one",
     "filters_ready",
     "wait_indexes_ready",
     "wait_filters_ready",
@@ -516,7 +524,20 @@ async fn a_shell_refuses_every_data_method() {
     #[cfg(feature = "columnar")]
     {
         expect("reading", unit(shell.reading()));
-        expect("delete_waiting_rows", unit(shell.delete_waiting_rows(1, vis(), None).await));
+        expect("delete_waiting_rows", unit(shell.delete_waiting_rows(1, vis(), None, None).await));
+        expect("slots_from_here", unit(shell.slots_from_here().await));
+    }
+    #[cfg(feature = "sharding_raft")]
+    {
+        let like = crate::core::row::identifying_key::RowAsWritten::of(&shell.schema, |_| Some(&[])).unwrap();
+        expect("delete_row_like", unit(shell.delete_row_like("", &like, FROZEN_TX, None).await));
+        let mut alike = crate::core::shard::alike::Alike::of(&shell.schema, &[]).unwrap();
+        expect("delete_rows_alike", unit(shell.delete_rows_alike(&mut alike, FROZEN_TX).await));
+        expect("sooner_one_by_one", unit(shell.sooner_one_by_one(1, "").await));
+    }
+    #[cfg(not(feature = "sharding_raft"))]
+    for name in ["delete_row_like", "delete_rows_alike", "sooner_one_by_one"] {
+        expect(name, unit(shell.data()));
     }
     expect("filters_ready", unit(shell.filters_ready()));
     expect("wait_indexes_ready", unit(shell.wait_indexes_ready(std::time::Duration::from_millis(1)).await));
