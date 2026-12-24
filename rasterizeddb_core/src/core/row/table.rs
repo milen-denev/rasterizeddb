@@ -3184,6 +3184,61 @@ impl<S: StorageIO> Table<S> {
         Ok(deleted.unwrap_or_default())
     }
 
+    /// Stamps, as deleted by `tx` too, the rows of a column-only table's row
+    /// files that `before`, `tx`'s own snapshot, sees and `now` does not:
+    /// others deleted them since. How many. `tx` has put them where it finds
+    /// them, or wants none of them, and would read them by another layout
+    /// here ([`crate::core::columnar::store::apart`]).
+    ///
+    /// The stamp of who deleted a row is lost by it: the caller has the files
+    /// kept aside, whose copy a rollback puts back.
+    #[cfg(feature = "columnar")]
+    pub(crate) async fn stamp_replaced(&self, tx: TxId, before: &Visibility, now: &Visibility) -> Result<u64> {
+        let d = self.data()?;
+        self.note_write(tx);
+        // As a DELETE takes them (`delete_rows_locked`).
+        let _watch = self.enter_write().await?;
+        let _ticket = gate::ticket(&self.gate, self.family()).await?;
+        let _gate = self.compaction_gate.read().await;
+        let _read = d.read_guard();
+        let _write = self.write_lock.write().await;
+        let slots = d.io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64;
+        let mut txn = d.io_pointers.begin_txn();
+        let mut stamped = 0u64;
+        let mut at = 0;
+        while at < slots {
+            let n = (slots - at).min(4096);
+            let mut bytes = vec![0u8; n as usize * ROW_POINTER_RECORD_LEN];
+            if let Err(e) = d.io_pointers.read_data_into_buffer(&mut (at * ROW_POINTER_RECORD_LEN as u64), &mut bytes).await {
+                d.io_pointers.abort_txn(txn).await;
+                return Err(e);
+            }
+            for (record, slot) in bytes.chunks_exact(ROW_POINTER_RECORD_LEN).zip(at..) {
+                let mut p = RowPointer::from_slice(record.try_into().expect("one record"));
+                if !before.visible(p.deleted, p.xmin, p.xmax) || now.visible(p.deleted, p.xmin, p.xmax) {
+                    continue;
+                }
+                if let Err(e) = p.delete(d.io_pointers.clone(), slot * ROW_POINTER_RECORD_LEN as u64, Some(txn), tx).await {
+                    d.io_pointers.abort_txn(txn).await;
+                    return Err(e.into());
+                }
+                stamped += 1;
+            }
+            at += n;
+            if crate::core::wal::should_break_transaction(&*d.io_pointers) {
+                d.io_pointers.commit_durable(txn).await?;
+                txn = d.io_pointers.begin_txn();
+            }
+        }
+        d.io_pointers.commit_durable(txn).await?;
+        // (Counted as dead by who deleted them.)
+        self.write_generation.fetch_add(1, AtomicOrdering::AcqRel);
+        if stamped > 0 {
+            self.invalidate_query_caches();
+        }
+        Ok(stamped)
+    }
+
     /// The slots that rows written from now on are put in.
     #[cfg(feature = "columnar")]
     pub(crate) async fn slots_from_here(&self) -> std::io::Result<Within> {

@@ -51,6 +51,7 @@ use crate::core::storage_providers::traits::StorageIO;
 use crate::core::torn_tail::{sidecar_name, SidecarWrites};
 
 pub(crate) mod anew;
+pub(crate) mod apart;
 pub(crate) mod fills;
 pub(crate) mod keys;
 pub(crate) mod leave;
@@ -375,6 +376,7 @@ pub fn move_relaid(from: &str, to: &str) {
             None => _ = all.remove(to),
         }
     }
+    apart::renamed(from, to);
     let mut all = RELAID.lock();
     // (What `to` has is of a table that was called so before.)
     match all.remove(from) {
@@ -448,6 +450,10 @@ struct State {
     /// The groups of them (by address) made of rows moved out of the row
     /// files ([`move_waiting`]) since the table was opened.
     moved: std::collections::HashSet<u64>,
+    /// The groups (by address) a transaction that keeps its snapshot does not
+    /// see, though it made or replaced them itself ([`apart`]). Empty but for
+    /// its time.
+    apart: HashMap<u64, apart::Apart>,
     /// The rows deleted from groups that keep their bytes, by the group's
     /// address.
     marks: HashMap<u64, Marks>,
@@ -472,10 +478,13 @@ impl State {
     /// changed rows of those that have some.
     async fn load<S: StorageIO>(&mut self, table: &Table<S>) -> io::Result<()> {
         if self.groups.is_some() && self.undecided.is_empty() {
+            apart::take(table, self);
             return Ok(());
         }
         if table.schema.special.is_column_only() {
-            return self.load_only(&table.io_schema, &table.version_horizon()).await;
+            self.load_only(&table.io_schema, &table.version_horizon()).await?;
+            apart::take(table, self);
+            return Ok(());
         }
         drop(self.writing.clone().lock_owned().await);
         let manifest = manifest(&table.io_schema).await?;
@@ -529,6 +538,12 @@ impl State {
         self.groups.as_deref().unwrap_or_default()
     }
 
+    /// Whether `visibility` sees group `g`, dropped by `dropped`.
+    fn sees(&self, g: &GroupMeta, visibility: &Visibility, dropped: Option<u64>) -> bool {
+        visibility.visible(false, g.created_tx, dropped.unwrap_or(NO_TX))
+            && (self.apart.is_empty() || self.apart.get(&g.addr).is_none_or(|apart| apart.seen(visibility)))
+    }
+
     /// The rows of `g` that are gone for `visibility`, which sees the group.
     /// (A table none of whose rows were deleted so is asked nothing more.)
     fn gone(&self, g: &GroupMeta, visibility: &Visibility) -> Gone {
@@ -579,6 +594,7 @@ impl State {
         }
         self.groups.get_or_insert_default().retain(|g| !gone.contains(&g.addr));
         self.moved.retain(|addr| !gone.contains(addr));
+        self.apart.retain(|addr, _| !gone.contains(addr));
         self.alone.retain(|addr| !gone.contains(addr));
         self.marks.retain(|addr, _| !gone.contains(addr));
     }
@@ -769,7 +785,7 @@ pub async fn view<S: StorageIO>(
         // the row files is outside them.
         let mut state = table.columnar_changes.state.lock().await;
         state.load(table).await?;
-        let seen = |g: &&std::sync::Arc<GroupMeta>| visibility.visible(false, g.created_tx, g.dropped_tx.unwrap_or(NO_TX));
+        let seen = |g: &&std::sync::Arc<GroupMeta>| state.sees(g, visibility, g.dropped_tx);
         if let Some(field) = left_out(fields, state.live().iter().filter(seen)) {
             return Err(refuse_left_out(&table.schema.name, field));
         }
@@ -1078,6 +1094,7 @@ pub async fn figures_seen<S: StorageIO>(table: &Table<S>, visibility: &Visibilit
 /// The committed rows of a column-only table's groups: an estimate for the
 /// catalogue, which reads no pointer and no column's figures.
 pub async fn grouped_rows<S: StorageIO>(table: &Table<S>) -> io::Result<u64> {
+    // (As no transaction: nothing in `apart` is kept from it.)
     let now = table.visibility_for(FROZEN_TX);
     let mut state = table.columnar_changes.state.lock().await;
     state.load(table).await?;
@@ -1099,7 +1116,7 @@ async fn figures_of<S: StorageIO>(table: &Table<S>, visibility: &Visibility, slo
     let frozen_slots = if only { 0 } else { state.frozen_slots() };
     let mut out = Figures { frozen_slots, outside: slots.saturating_sub(frozen_slots), ..Figures::default() };
     let counted = |g: &&std::sync::Arc<GroupMeta>| {
-        if only { visibility.visible(false, g.created_tx, g.dropped_tx.unwrap_or(NO_TX)) } else { g.dropped_tx.is_none() }
+        if only { state.sees(g, visibility, g.dropped_tx) } else { g.dropped_tx.is_none() }
     };
     for g in state.live().iter().filter(counted) {
         let gone = if only {
@@ -1447,6 +1464,11 @@ pub struct Encoded {
     columns: Vec<group::ChunkMeta>,
     rows: u32,
     fields: Vec<u64>,
+    /// Those of its rows that were deleted before it was made.
+    marks: Option<Marks>,
+    /// A transaction whose rows it is of, when its maker's snapshot does not
+    /// see that one ([`apart`]); [`NO_TX`] for none.
+    after: u64,
 }
 
 impl Encoded {
@@ -1463,7 +1485,7 @@ impl Encoded {
     /// A group made elsewhere (a `.crdb` file's): its bytes, where each
     /// column's chunk is in them, and the write order of the field each is.
     pub fn from_parts(bytes: Vec<u8>, columns: Vec<group::ChunkMeta>, rows: u32, fields: Vec<u64>) -> Encoded {
-        Encoded { bytes, columns, rows, fields }
+        Encoded { bytes, columns, rows, fields, marks: None, after: NO_TX }
     }
 }
 
@@ -1488,7 +1510,7 @@ pub(crate) async fn groups_seen<S: StorageIO>(table: &Table<S>, visibility: &Vis
     }
     let mut state = table.columnar_changes.state.lock().await;
     state.load(table).await?;
-    let seen = state.live().iter().filter(|g| visibility.visible(false, g.created_tx, g.dropped_tx.unwrap_or(NO_TX)));
+    let seen = state.live().iter().filter(|g| state.sees(g, visibility, g.dropped_tx));
     Ok(seen.map(|g| (g.clone(), state.gone(g, visibility))).collect())
 }
 
@@ -1498,7 +1520,8 @@ pub(crate) async fn groups_seen<S: StorageIO>(table: &Table<S>, visibility: &Vis
 /// `None` for no such value.
 ///
 /// Counted are the rows a new snapshot sees, those `tx` has deleted among
-/// them (it may yet roll back), and those `tx` itself has written.
+/// them (it may yet roll back), and those `tx` itself has written: as of now,
+/// for its own snapshot may not see what it has moved.
 ///
 /// [`count_of`]: crate::core::rql::sequence::count_of
 pub async fn largest<S: StorageIO>(table: &Table<S>, field: &SchemaField, tx: u64) -> io::Result<Option<i64>> {
@@ -1511,7 +1534,7 @@ pub async fn largest<S: StorageIO>(table: &Table<S>, field: &SchemaField, tx: u6
     let _reading = table.reading()?;
     let _segment = held(table).await;
     let mut most: Option<i64> = None;
-    let snapshots = [table.visibility_for(FROZEN_TX), table.visibility_for(tx)];
+    let snapshots = [table.visibility_for(FROZEN_TX), table.visibility_now_for(tx)];
     for visibility in &snapshots {
         // (Of rows deleted from a group that keeps its bytes too: a counter
         // that starts too high is right as well.)
@@ -2380,7 +2403,7 @@ impl Loading {
         let fields: Vec<u64> = self.cells.fields.iter().map(|f| f.write_order).collect();
         let (classes, cols) = self.cells.finish();
         let (bytes, columns) = group::encode_group(&classes, &cols).map_err(io::Error::other)?;
-        Ok(Some(Encoded { bytes, columns, rows: rows as u32, fields }))
+        Ok(Some(Encoded::from_parts(bytes, columns, rows as u32, fields)))
     }
 }
 
@@ -2448,6 +2471,7 @@ async fn add_held<S: StorageIO>(table: &Table<S>, groups: Vec<Encoded>, tx: u64,
         let mut records = Vec::new();
         let mut segment = Vec::new();
         let mut metas = Vec::new();
+        let mut told = Vec::new();
         while let Some(g) = groups.next_if(|g| segment.is_empty() || segment.len() + g.bytes.len() <= WRITE_MOST) {
             let id = state.next_id + metas.len() as u64;
             let meta = GroupMeta {
@@ -2465,7 +2489,10 @@ async fn add_held<S: StorageIO>(table: &Table<S>, groups: Vec<Encoded>, tx: u64,
                 columns: g.columns,
                 tail: None,
             };
-            records.extend(group::add_record(&meta).map_err(io::Error::other)?);
+            records.extend(group::whole_records(&meta, g.marks.as_ref()).map_err(io::Error::other)?);
+            if g.marks.is_some() || g.after != NO_TX {
+                told.push((meta.addr, g.marks, g.after));
+            }
             segment.extend_from_slice(&g.bytes);
             rows += meta.rows as u64;
             metas.push(std::sync::Arc::new(meta));
@@ -2474,6 +2501,12 @@ async fn add_held<S: StorageIO>(table: &Table<S>, groups: Vec<Encoded>, tx: u64,
         state.next_id += metas.len() as u64;
         if moved {
             state.moved.extend(metas.iter().map(|g| g.addr));
+        }
+        for (addr, marks, after) in told {
+            state.unmark(addr, marks);
+            if after != NO_TX {
+                state.apart.insert(addr, apart::Apart { by: tx, after, created: tx });
+            }
         }
         state.groups.get_or_insert_default().extend(metas);
     }
@@ -2514,6 +2547,7 @@ static CARRIED: LazyLock<parking_lot::Mutex<HashMap<String, Vec<(u64, u64)>>>> =
 pub(crate) async fn carry_moved<S: StorageIO>(table: &Table<S>) {
     let horizon = table.version_horizon();
     let mut state = table.columnar_changes.state.lock().await;
+    apart::carry(table, &state, &horizon);
     // (Never read here: the table's files may be about to go. What was left
     // for an instance that read none waits for the next.)
     if state.groups.is_none() || (state.moved.is_empty() && CARRIED.lock().is_empty()) {
@@ -2806,7 +2840,7 @@ async fn drop_groups<S: StorageIO>(
         if only.as_ref().is_some_and(|only| !only.contains(&g.addr)) {
             continue;
         }
-        if !visibility.visible(false, g.created_tx, NO_TX) {
+        if !state.sees(g, visibility, None) {
             continue;
         }
         if let Some(by) = g.dropped_tx {
@@ -3259,6 +3293,8 @@ async fn forget_gone<S: StorageIO>(table: &Table<S>) -> io::Result<usize> {
     let horizon = table.version_horizon();
     let mut state = table.columnar_changes.state.lock().await;
     state.load(table).await?;
+    // (Whoever sees what an ended transaction has done sees all of it.)
+    state.apart.retain(|_, apart| horizon.in_progress(apart.by));
     let usable = |tx: u64| tx != NO_TX && tx != FROZEN_TX;
     let mut records = Vec::new();
     let mut gone = std::collections::HashSet::new();

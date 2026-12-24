@@ -228,7 +228,16 @@ pub(super) async fn begin(database: &Arc<Database>, plan: &AlterTable, table: &A
             Box::pin(move_ahead_of_layout(database, name, table, tx))
                 .await
                 .map_err(|e| format!("the rows waiting in \"{name}\" could not be moved into its row groups: {e}"))?;
-            if is_null { Ok(0) } else { in_groups(table, tx).await }
+            if is_null {
+                return Ok(0);
+            }
+            let there = in_groups(table, tx).await?;
+            // Rows that only the block's own snapshot sees still are given
+            // the value too: it goes on reading them.
+            match kept_snapshot(database, tx).filter(|_| there == 0 && (expression.is_some() || generated.is_some())) {
+                Some(before) => store::anew::rows_seen(table, &before).await.map_err(|e| e.to_string()),
+                None => Ok(there),
+            }
         }
         AlterAction::AlterColumn { detail, .. } if retypes(detail).is_some() => {
             let there = seen(table, slots, tx).await?;
@@ -243,13 +252,32 @@ pub(super) async fn begin(database: &Arc<Database>, plan: &AlterTable, table: &A
             if there == 0 {
                 // Changed in place then, and an older snapshot may still see
                 // rows of the old type.
+                leave_behind(database, name, table, tx).await?;
                 mark_layout(database, name, table, tx);
             }
             Ok(there)
         }
-        AlterAction::AlterColumn { detail, .. } if set_expression::clause(detail).is_some() => seen(table, slots, tx).await,
+        AlterAction::AlterColumn { detail, .. } if set_expression::clause(detail).is_some() => {
+            let there = seen(table, slots, tx).await?;
+            if there == 0 {
+                leave_behind(database, name, table, tx).await?;
+            }
+            Ok(there)
+        }
         _ => Ok(slots),
     }
+}
+
+/// Has the block of `tx`, when it keeps its snapshot, no longer see the rows
+/// of `table` that others deleted since, for a change that would write every
+/// row again and finds none: PostgreSQL's block sees none then either.
+async fn leave_behind(database: &Arc<Database>, name: &str, table: &DbTable, tx: TxId) -> Result<(), String> {
+    if !database.block_holds_rows(name) {
+        return Ok(());
+    }
+    let Some(before) = kept_snapshot(database, tx) else { return Ok(()) };
+    let now = table.visibility_now_for(tx);
+    Box::pin(store::apart::leave_behind(table, tx, &before, &now)).await.map_err(|e| e.to_string())
 }
 
 /// The rows `tx` sees in `table`, those that wait in its row files counted
@@ -489,6 +517,10 @@ where
     crate::core::database::rewrite::point(&database, "mid_fill")?;
     fill_goes_on(0)?;
     before.drop_as(&*table, &seen, tx).await.map_err(said)?;
+    if kept_snapshot(&database, tx).is_some() {
+        // All that is left for its block are the rows written now.
+        store::apart::hide_gone(&*table, tx, &seen).await.map_err(said)?;
+    }
     keys_hold(&table, &plan.old, tx).await
 }
 

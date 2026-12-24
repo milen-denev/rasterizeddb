@@ -128,6 +128,7 @@ const CALLED_ON_SHELL: &[&str] = &[
     "reading",
     "delete_waiting_rows",
     "slots_from_here",
+    "stamp_replaced",
     "delete_row_like",
     "delete_rows_alike",
     "sooner_one_by_one",
@@ -525,6 +526,7 @@ async fn a_shell_refuses_every_data_method() {
     {
         expect("reading", unit(shell.reading()));
         expect("delete_waiting_rows", unit(shell.delete_waiting_rows(1, vis(), None, None).await));
+        expect("stamp_replaced", unit(shell.stamp_replaced(1, &vis(), &vis()).await));
         expect("slots_from_here", unit(shell.slots_from_here().await));
     }
     #[cfg(feature = "sharding_raft")]
