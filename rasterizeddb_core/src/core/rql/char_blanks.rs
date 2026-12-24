@@ -1451,7 +1451,7 @@ mod tests {
         let sql = "WITH RECURSIVE t (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 2) \
                    SELECT * FROM t JOIN (SELECT coalesce('a'::char(3), NULL) AS x) s ON true";
         assert!(!rewrite(sql, &chars).unwrap_or_default().contains("t.id"), "{:?}", rewrite(sql, &chars));
-        let of_the_table = "SELECT * FROM t JOIN (SELECT coalesce('a'::char(3), NULL) AS x) s ON true";
+        let of_the_table = "SELECT * FROM t JOIN (SELECT coalesce(c, d) AS x FROM t) s ON true";
         assert!(rewrite(of_the_table, &chars).unwrap_or_default().contains("t.id"));
     }
 
