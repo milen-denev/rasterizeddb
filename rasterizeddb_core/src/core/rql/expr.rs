@@ -1652,6 +1652,7 @@ pub(crate) fn typed_array_element(expr: &Expr) -> Option<u8> {
                 PgFunc::ArrayRemove | PgFunc::ArrayReplace | PgFunc::TrimArray => args.first().and_then(typed_array_element),
                 PgFunc::ArrayAppend | PgFunc::ArrayPrepend | PgFunc::ArrayCat => joined_element(args.iter()),
                 PgFunc::ArrayFill => constructed_element(args.iter().take(1)),
+                func if crate::core::rql::pg_functions::yields_integers(*func) => Some(DbType::I32.to_byte()),
                 _ => None,
             }
         }
@@ -1677,6 +1678,31 @@ fn shared_array_element<'a>(branches: impl Iterator<Item = &'a Expr>) -> Option<
         common = Some(element);
     }
     common
+}
+
+/// The type of an array expression with its elements', when both are certain:
+/// a column with no element type recorded holds text, as `ARRAY['a']` and a
+/// cast to `text[]` do. `None` for another call's, which may be described as
+/// a `text[]` for want of better, and for what is no array.
+fn certain_array(expr: &Expr) -> Option<DbType> {
+    use crate::core::rql::pg_functions::PgFunc;
+    if !matches!(static_type(expr), DbType::ARRAY | DbType::ARRAYOF(_)) || is_no_elements(expr) {
+        return None;
+    }
+    if let Some(code) = typed_array_element(expr) {
+        return Some(DbType::ARRAYOF(code));
+    }
+    let of_text = match expr {
+        Expr::Column(_) | Expr::Cast(_, DbType::ARRAY) => true,
+        Expr::Call(TextFunc::Pg(PgFunc::ArrayCast), args) => {
+            matches!(args.get(1), None | Some(Expr::Literal { .. }))
+        }
+        Expr::Call(TextFunc::Pg(PgFunc::ArrayCtor), args) => {
+            !args.is_empty() && args.iter().all(|a| !matches!(a, Expr::Null) && static_type(a) == DbType::STRING && !yields_json_text(a))
+        }
+        _ => false,
+    };
+    of_text.then(|| DbType::ARRAYOF(DbType::STRING.to_byte()))
 }
 
 /// Whether `expr` is `'{}'::text[]`, what `ARRAY(SELECT …)` gives for no rows
@@ -3467,13 +3493,7 @@ fn parse_case(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
     infinite_literals(
         &mut whens.iter_mut().map(|(_, e)| e).chain(otherwise.iter_mut().map(|b| b.as_mut())).collect::<Vec<_>>(),
     );
-    check_branch_types(
-        "CASE",
-        whens
-            .iter()
-            .map(|(_, e)| e)
-            .chain(otherwise.iter().map(|b| b.as_ref())),
-    )?;
+    check_branch_types("CASE", otherwise.iter().map(|b| b.as_ref()).chain(whens.iter().map(|(_, e)| e)))?;
     // The `ELSE` first: PostgreSQL resolves a `CASE`'s type with its default
     // result ahead of the `THEN`s, so `CASE … THEN a ELSE t END` is text.
     blank_pad_text_branches(otherwise.iter_mut().map(|b| b.as_mut()).chain(whens.iter_mut().map(|(_, e)| e)));
@@ -11492,6 +11512,9 @@ pub fn check_branch_types<'a>(
     // The first typed branch: its type, whether it is `json`, and whether it
     // was written as text.
     let mut first: Option<(DbType, bool, bool)> = None;
+    // The first array whose elements are certain: its type, and theirs.
+    let mut array: Option<(DbType, u8)> = None;
+    let is_array = |t: &DbType| matches!(t, DbType::ARRAY | DbType::ARRAYOF(_));
     // The untyped literals, and the type they are read as once it is known.
     let mut literals: Vec<&[u8]> = Vec::new();
     let mut read_as: Option<DbType> = None;
@@ -11512,6 +11535,19 @@ pub fn check_branch_types<'a>(
         match &first {
             None => first = Some((ty, json, text)),
             Some((_, true, _)) if json => {}
+            // Arrays of two kinds of element (the types of a pair of arrays
+            // are told by their elements, below).
+            Some((f, ..)) if is_array(f) && is_array(&ty) => {
+                if let (Some((one, a)), Some(DbType::ARRAYOF(b))) = (&array, certain_array(e)) {
+                    use crate::core::rql::set_ops::{element_family, type_display};
+                    if let (Some(x), Some(y)) = (element_family(*a), element_family(b))
+                        && x != y
+                    {
+                        let construct = if construct == "CASE" { "CASE/WHEN" } else { construct };
+                        return Err(format!("{construct} could not convert type {} to {}", type_display(&DbType::ARRAYOF(b)), type_display(one)));
+                    }
+                }
+            }
             Some((f, was_json, was_text)) if category(f) == category(&ty) => {
                 if (*was_json && text) || (json && *was_text) {
                     let (one, other) = if json { ("text", "json") } else { ("json", "text") };
@@ -11523,13 +11559,21 @@ pub fn check_branch_types<'a>(
             Some((DbType::JSONB, ..)) if json => return Err(format!("{construct} could not convert type json to jsonb")),
             Some((_, true, _)) if ty == DbType::JSONB => return Err(format!("{construct} could not convert type jsonb to json")),
             Some((f, ..)) => {
+                let named = |t: &DbType, array: Option<DbType>| match is_array(t) {
+                    true => crate::core::rql::set_ops::type_display(array.as_ref().unwrap_or(t)),
+                    false => crate::core::value_codec::pg_input_type_name(t).to_string(),
+                };
                 return Err(format!(
-                    "{} types {} and {} cannot be matched",
-                    construct,
-                    crate::core::value_codec::pg_input_type_name(f),
-                    crate::core::value_codec::pg_input_type_name(&ty)
+                    "{construct} types {} and {} cannot be matched",
+                    named(f, array.map(|(t, _)| t)),
+                    named(&ty, certain_array(e))
                 ));
             }
+        }
+        if array.is_none()
+            && let Some(t @ DbType::ARRAYOF(code)) = certain_array(e)
+        {
+            array = Some((t, code));
         }
     }
     if let Some(target) = read_as {

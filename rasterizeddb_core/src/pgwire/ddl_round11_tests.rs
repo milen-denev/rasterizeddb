@@ -266,3 +266,39 @@ async fn a_partition_may_have_its_columns_in_another_order() {
     ])
     .await;
 }
+
+/// An array's elements count in what CASE, COALESCE, GREATEST and UNION take
+/// together, and are named in the refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn arrays_of_two_kinds_are_no_one_type() {
+    in_order(&[""], &[
+        ("create table ar(id int, i int[], t text[], u uuid[], iv interval[], b bigint[], x int, tx text)", ""),
+        ("insert into ar values (1,'{1}','{a}','{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}','{1 day}','{5}',7,'q')", ""),
+        ("select i from ar union select x from ar", "!42804 UNION types integer[] and integer cannot be matched"),
+        ("select t from ar union select x from ar", "!42804 UNION types text[] and integer cannot be matched"),
+        ("select x from ar union select i from ar", "!42804 UNION types integer and integer[] cannot be matched"),
+        ("select u from ar union select t from ar", "!42846 UNION could not convert type text[] to uuid[]"),
+        ("select iv from ar union select t from ar", "!42846 UNION could not convert type text[] to interval[]"),
+        ("select * from (select i from ar) q union select * from (select t from ar) r", "!42846 UNION could not convert type text[] to integer[]"),
+        ("select * from (select t from ar) q union all select * from (select t from ar) r", "{a} / {a}"),
+        ("select case when id = 1 then i else t end from ar", "!42846 CASE/WHEN could not convert type integer[] to text[]"),
+        ("select case when id = 1 then t else i end from ar", "!42846 CASE/WHEN could not convert type text[] to integer[]"),
+        ("select case when id = 1 then i else x end from ar", "!42804 CASE types integer and integer[] cannot be matched"),
+        ("select case when id = 1 then i else b end from ar", "{1}"),
+        ("select case when id = 1 then i when id = 2 then t end from ar", "!42846 CASE/WHEN could not convert type text[] to integer[]"),
+        ("select case when id = 1 then x else tx end from ar", "!42804 CASE types text and integer cannot be matched"),
+        ("select coalesce(i, t) from ar", "!42846 COALESCE could not convert type text[] to integer[]"),
+        ("select coalesce(i, x) from ar", "!42804 COALESCE types integer[] and integer cannot be matched"),
+        ("select coalesce(i, tx) from ar", "!42804 COALESCE types integer[] and text cannot be matched"),
+        ("select coalesce(i, '{3}') from ar", "{1}"),
+        ("select coalesce(t, array['b']), coalesce(i, array[3]) from ar", "{a}|{1}"),
+        ("select coalesce(i, array['b']) from ar", "!42846 COALESCE could not convert type text[] to integer[]"),
+        ("select coalesce(u, t) from ar", "!42846 COALESCE could not convert type text[] to uuid[]"),
+        ("select greatest(i, t) from ar", "!42846 GREATEST could not convert type text[] to integer[]"),
+        ("select least(iv, i) from ar", "!42846 LEAST could not convert type integer[] to interval[]"),
+        ("select coalesce(array_positions(array[1,2], 2), i) from ar", "{2}"),
+        ("select coalesce(array_positions(array[1,2], 2), t) from ar", "!42846 COALESCE could not convert type text[] to integer[]"),
+        ("select pg_typeof(array_positions(array[1,2], 2))", "integer[]"),
+    ])
+    .await;
+}

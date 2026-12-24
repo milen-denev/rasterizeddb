@@ -876,6 +876,11 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
     }
 }
 
+/// Whether `func` yields an `integer[]` whatever it is given.
+pub fn yields_integers(func: PgFunc) -> bool {
+    matches!(func, PgFunc::More(index) if more::MORE.get(usize::from(index)).is_some_and(|m| m.name == "ARRAY_POSITIONS"))
+}
+
 /// Whether `func` yields `json`, text in PostgreSQL's layout, which travels
 /// as text (`expr::yields_json_text`).
 pub fn yields_json_text(func: PgFunc) -> bool {
