@@ -177,6 +177,12 @@ impl Spool {
         self.record_limit.load(Ordering::Relaxed)
     }
 
+    /// Whether `bytes` of [`encode_changes`] can be one record: a reader takes
+    /// a larger one for damage.
+    pub(crate) fn fits(&self, bytes: usize) -> bool {
+        (bytes + BODY_HEAD) as u64 <= self.record_limit()
+    }
+
     /// Lower limits, for a test without gigabytes.
     #[cfg(test)]
     pub(crate) fn set_limits(&self, spill_at: usize, record: u64) {
@@ -231,7 +237,6 @@ impl Spool {
         });
         delete(doomed);
     }
-
 
     /// The highest position spooled, if any.
     pub fn max_lsn(&self) -> Option<u64> {

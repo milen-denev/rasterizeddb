@@ -144,6 +144,28 @@ fn a_large_transaction_is_told_whole_and_in_order() {
     }
 }
 
+/// Few bytes stored that are more text than one record holds: told whole, by
+/// what was handed over and from the disk.
+#[test]
+fn a_small_transaction_with_much_text_is_told_whole() {
+    let b = Bench::new(0xC0DE_1006, 1_000);
+    let root = b.transactions.begin();
+    for n in 0..20 {
+        b.insert(root, n);
+    }
+    assert_eq!(b.files(".part"), 0, "spilled, so nothing is shown");
+    b.commit(root, &[(root, true)]).release();
+    let next = b.transactions.begin();
+    b.insert(next, 20);
+    b.commit(next, &[(next, true)]).release();
+    let all = vec![(root as u32, (0..20).collect::<Vec<usize>>()), (next as u32, vec![20])];
+    assert_eq!(b.told(), all);
+    b.behind();
+    assert_eq!(b.told(), all);
+    assert_eq!((b.files(".part"), b.files(".log")), (0, 2));
+    b.over();
+}
+
 /// One that ends without a commit leaves no file and is not told: rolled
 /// back while open, and after its record was written.
 #[test]
@@ -171,6 +193,25 @@ fn a_large_transaction_that_does_not_commit_leaves_nothing() {
     assert!(b.told().is_empty());
     discard(b.id, failed);
     assert_eq!(b.files(".log"), 0);
+    b.over();
+}
+
+/// One of which nobody can say whether it is on disk holds back those after
+/// it, so that a slot does not confirm past it; the spool has them all.
+#[test]
+fn a_commit_that_may_not_be_durable_holds_back_the_next() {
+    let b = Bench::new(0xC0DE_1007, 10_000);
+    let doubted = b.transactions.begin();
+    b.insert(doubted, 1);
+    b.commit(doubted, &[(doubted, true)]).hold();
+    let next = b.transactions.begin();
+    b.insert(next, 2);
+    b.commit(next, &[(next, true)]).release();
+    assert!(b.told().is_empty());
+    b.behind();
+    assert!(b.told().is_empty());
+    let (read, _) = Spool::open(&b.dir).unwrap().read(0, u64::MAX, 10, &mut None, |_| Ok(true)).unwrap();
+    assert_eq!(read.iter().map(|t| t.xid).collect::<Vec<_>>(), [doubted as u32, next as u32]);
     b.over();
 }
 

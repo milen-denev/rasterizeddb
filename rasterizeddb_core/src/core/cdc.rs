@@ -1096,6 +1096,17 @@ fn prepare_stoppable(
     // position order in their files. A failed append drops what `place`
     // made, which gives the place up.
     let encoded = cdc_spool::encode_changes(xid, commit_micros, &changes);
+    if !spool.fits(encoded.len()) {
+        // Few stored bytes can be much text (`1e100000`).
+        drop(encoded);
+        let told = rels.iter().map(|(_, r)| r.clone()).collect();
+        let mut whole = Whole::new(&spool.dir, spool.record_limit(), root, xid, commit_micros, told)?;
+        for change in &changes {
+            let at = rels.iter().position(|(_, r)| Arc::ptr_eq(r, change.rel())).expect("a relation listed above");
+            whole.put(at as u16, change)?;
+        }
+        return adopted(database, &spool, whole, xid, commit_micros).map(Some);
+    }
     let (prepared, mark) = spool.append(|| {
         let (seq, lsn) = place(database);
         let prepared = Prepared { seq, database, transaction: Some(Transaction { lsn, xid, commit_micros, changes, stored: None, bytes }) };
@@ -1168,6 +1179,12 @@ fn prepare_large(
     if whole.count() == 0 {
         return Ok(None);
     }
+    adopted(database, spool, whole, xid, commit_micros).map(Some)
+}
+
+/// Makes `whole`, with all of its changes in it, durable and gives it its
+/// place.
+fn adopted(database: u64, spool: &Spool, mut whole: Whole, xid: u32, commit_micros: i64) -> io::Result<Prepared> {
     whole.finish()?;
     // A failure drops what `place` made, which gives the place up.
     let (mut prepared, stored) = spool.adopt(whole, || {
@@ -1178,7 +1195,7 @@ fn prepare_large(
     if let Some(t) = prepared.transaction.take() {
         prepared.transaction = Some(Transaction::stored(t.lsn, xid, commit_micros, stored));
     }
-    Ok(Some(prepared))
+    Ok(prepared)
 }
 
 /// [`prepare`] against a database's live schemas.
@@ -1213,6 +1230,13 @@ impl Prepared {
         o.pending.remove(&self.seq);
         o.ready.insert(self.seq, (self.database, Arc::new(t)));
         o.flush();
+    }
+
+    /// Committed, and nobody can say whether it is on disk: its place is kept
+    /// until the server ends, so that no slot is given what comes after it
+    /// and confirms past it. The next start knows how it ended.
+    pub fn hold(mut self) {
+        self.transaction = None;
     }
 }
 

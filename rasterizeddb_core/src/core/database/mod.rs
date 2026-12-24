@@ -2900,8 +2900,10 @@ impl Database {
             if crate::core::cdc::is_spooled(self.id)
                 && let Err(e) = self.sync_own_location()
             {
-                error!("Could not make a transaction durable, so no replication slot is told of it before the next start: {}", e);
-                family.streamed = None;
+                error!("Could not make a transaction durable, so no replication slot is told of it, nor of any after it, before the next start: {}", e);
+                if let Some((_, streamed, _)) = family.streamed.take() {
+                    streamed.hold();
+                }
             }
             family.release_streamed();
         }
