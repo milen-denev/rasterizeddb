@@ -414,3 +414,50 @@ async fn a_change_is_told_by_the_schema_it_was_made_under() {
     drop(db);
     crate::core::wal::remove_for(&path);
 }
+
+/// One key of a column-only table deleted and written again is told in that
+/// order, in one transaction and by two of which the second waits: a consumer
+/// that applies the changes one by one meets no key twice.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_written_again_is_told_after_its_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&path).unwrap();
+    let db = open(&path).await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE again (id INT PRIMARY KEY, v INT) USING column_only").await;
+    ok(&db, &mut s, "INSERT INTO again SELECT g, 0 FROM generate_series(1, 100) g").await;
+    ok(&db, &mut s, "SELECT pg_create_logical_replication_slot('cdc_again', 'test_decoding')").await;
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "DELETE FROM again WHERE id = 7").await;
+    ok(&db, &mut s, "INSERT INTO again VALUES (7, 1)").await;
+    ok(&db, &mut s, "DELETE FROM again WHERE id = 7").await;
+    ok(&db, &mut s, "INSERT INTO again VALUES (7, 2)").await;
+    ok(&db, &mut s, "COMMIT").await;
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "DELETE FROM again WHERE id = 7").await;
+    let second = tokio::spawn({
+        let db = db.clone();
+        async move {
+            let mut other = session(&db);
+            ok(&db, &mut other, "INSERT INTO again VALUES (7, 3)").await;
+        }
+    });
+    // Its row is noted for the stream before it waits for the key.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!second.is_finished(), "the second did not wait for the key");
+    ok(&db, &mut s, "COMMIT").await;
+    second.await.unwrap();
+    let told = changes(&ok(&db, &mut s, "SELECT * FROM pg_logical_slot_get_changes('cdc_again', NULL, NULL)").await);
+    let kinds: Vec<&str> = told.iter().map(|l| l.split(':').nth(1).unwrap().trim()).collect();
+    assert_eq!(kinds, ["DELETE", "INSERT", "DELETE", "INSERT", "DELETE", "INSERT"], "{told:?}");
+    let written: Vec<&String> = told.iter().filter(|l| l.contains("INSERT")).collect();
+    for (line, v) in written.iter().zip(1..) {
+        assert!(line.ends_with(&format!("id[integer]:7 v[integer]:{v}")), "{line}");
+    }
+    ok(&db, &mut s, "SELECT pg_drop_replication_slot('cdc_again')").await;
+    drop(s);
+    drop(db);
+    crate::core::wal::remove_for(&path);
+}
