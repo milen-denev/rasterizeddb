@@ -16811,6 +16811,104 @@ fn check_not_null(
     Ok(())
 }
 
+/// Whether what an `INSERT` gives `field`, or leaves it, is NULL.
+fn inserted_null(field: &crate::core::row::schema::SchemaField, schema: &crate::core::row::schema::TableSchema, value: Option<&str>) -> bool {
+    match value {
+        Some(value) if !value.trim().eq_ignore_ascii_case("DEFAULT") => crate::core::rql::lexer_ir::written_null(value),
+        _ => crate::core::rql::column_default::expression_for(&field.name, &schema.defaults)
+            .is_none_or(|e| e.trim().eq_ignore_ascii_case("NULL")),
+    }
+}
+
+/// Keeps the row an `INSERT` was refused for with `message`, a NULL in a
+/// `NOT NULL` column, its defaults among it. Nothing where it cannot be made.
+#[cold]
+fn note_inserted_null(message: &str, table: &str, schema: &crate::core::row::schema::TableSchema, assignments: &[(String, String)], database: u64) {
+    use crate::core::rql::{lexer_ir, nullable};
+    let given = |name: &str| assignments.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str());
+    let nulls: Vec<&str> = schema
+        .fields
+        .iter()
+        .filter(|f| !f.is_deleted && !nullable::is_hidden(&f.name) && nullable::flag_field(&f.name, &schema.fields).is_none())
+        .filter(|f| inserted_null(f, schema, given(&f.name)))
+        .map(|f| f.name.as_str())
+        .collect();
+    let (columns, values): (Vec<&str>, Vec<&str>) = assignments
+        .iter()
+        .filter(|(name, _)| !nulls.iter().any(|null| null.eq_ignore_ascii_case(name)))
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .unzip();
+    let row = lexer_ir::insert_row_parts(&columns, &values, &[], &schema.fields, &schema.defaults, &schema.type_modifiers, database);
+    // The statement's error is `message`, whatever this one says.
+    let _ = lexer_ir::take_refusal();
+    if let Some(row) = row {
+        crate::core::rql::failing_row::note_with_nulls(message, table, &schema.fields, &row.columns_writing_data, &nulls);
+    }
+}
+
+/// Keeps the first row an `UPDATE` whose `assignments` are constants was
+/// refused for with `message`, a NULL in a `NOT NULL` column.
+#[cold]
+async fn note_updated_null(
+    message: &str,
+    table: &str,
+    schema: &crate::core::row::schema::TableSchema,
+    assignments: &[(String, String)],
+    condition: &str,
+    database: &Arc<Database>,
+    tx: TxId,
+) {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::{failing_row, lexer_ir, nullable, views::quote_ident};
+    if schema.generated.iter().any(|g| !g.is_deleted) {
+        return;
+    }
+    let fields = nullable::visible_fields(&schema.fields);
+    let mut assigned: Vec<Option<Option<String>>> = Vec::with_capacity(fields.len());
+    for field in &fields {
+        let value = assignments.iter().find(|(name, _)| name.eq_ignore_ascii_case(&field.name)).map(|(_, value)| value.as_str());
+        assigned.push(match value {
+            None => None,
+            Some(value) if inserted_null(field, schema, Some(value)) => Some(None),
+            Some(value) if lexer_ir::plain_literal(value) => {
+                let cell = lexer_ir::encode_column_value(value, field, &schema.type_modifiers);
+                let _ = lexer_ir::take_refusal();
+                match cell.and_then(|cell| failing_row::text_of(field, cell.into_slice())) {
+                    Some(text) => Some(Some(text)),
+                    None => return,
+                }
+            }
+            Some(_) => return,
+        });
+    }
+    // (A number by its text, which has the column's own scale.)
+    let list: Vec<String> = fields
+        .iter()
+        .map(|f| if f.db_type == DbType::DECIMAL { format!("CAST({} AS text)", quote_ident(&f.name)) } else { quote_ident(&f.name) })
+        .collect();
+    let mut sql = format!("SELECT {} FROM {}", list.join(", "), quote_ident(table));
+    if !condition.trim().is_empty() {
+        sql.push_str(&format!(" WHERE {condition}"));
+    }
+    sql.push_str(" LIMIT 1");
+    let Ok(rows) = run_subquery(&sql, database, tx).await else { return };
+    let Some(row) = rows.first().filter(|row| row.columns.len() == fields.len()) else { return };
+    let mut columns = Vec::with_capacity(fields.len());
+    for ((field, assigned), cell) in fields.iter().zip(assigned).zip(row.columns.iter()) {
+        let value = match assigned {
+            Some(value) => value,
+            None if cell.column_type == DbType::NULL => None,
+            None if field.db_type == DbType::DECIMAL => Some(String::from_utf8_lossy(cell.data.into_slice()).into_owned()),
+            None => match failing_row::text_of(field, cell.data.into_slice()) {
+                Some(text) => Some(text),
+                None => return,
+            },
+        };
+        columns.push((field.name.clone(), value));
+    }
+    failing_row::note_texts(message, table, columns);
+}
+
 /// Refuses a write to a row another transaction holds `FOR UPDATE`.
 ///
 /// A lock is worth only what writers make of it. Without this check a
@@ -33646,6 +33744,7 @@ async fn insert_row_resolved(
         true,
     ) {
         error!("{}", e);
+        note_inserted_null(&e, &row_data.table_name, schema, insert_assignments, database.id);
         return ddl_error(&e);
     }
     let statement = match rewrite_json_values(
@@ -35003,6 +35102,9 @@ async fn execute_with_need_inner(
                                 let mut result = vec![0u8];
                                 result.extend_from_slice(&0u64.to_le_bytes());
                                 return result;
+                            }
+                            if plain || condition.trim().is_empty() {
+                                Box::pin(note_updated_null(&e, &name, &table.schema, &assignments, &condition, database, tx)).await;
                             }
                             error!("{}", e);
                             return ddl_error(&e);

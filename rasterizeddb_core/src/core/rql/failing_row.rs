@@ -71,7 +71,7 @@ fn clipped(value: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// A stored value as a client reads it; `None` for one that cannot be.
-fn text_of(field: &SchemaField, bytes: &[u8]) -> Option<String> {
+pub(crate) fn text_of(field: &SchemaField, bytes: &[u8]) -> Option<String> {
     let mut text = crate::pgwire::format_column_text_scaled(field.declared_type(), bytes, field.scale)?;
     // `character(n)`, kept without its blanks.
     if let Some(TextTypmod::Bpchar(n)) = field.text_typmod() {
@@ -84,14 +84,28 @@ fn text_of(field: &SchemaField, bytes: &[u8]) -> Option<String> {
 /// Keeps the row of `payloads`, refused with `message`.
 #[cold]
 pub(crate) fn note(message: &str, table: &str, fields: &smallvec::SmallVec<[SchemaField; 20]>, payloads: &[ColumnWritePayload]) {
+    note_with_nulls(message, table, fields, payloads, &[]);
+}
+
+/// [`note`] of a row that a NULL in a `NOT NULL` column refuses: `nulls` are
+/// those, whose cells have no way to say it.
+#[cold]
+pub(crate) fn note_with_nulls(
+    message: &str,
+    table: &str,
+    fields: &smallvec::SmallVec<[SchemaField; 20]>,
+    payloads: &[ColumnWritePayload],
+    nulls: &[&str],
+) {
     let Some(statement) = crate::core::cancel::working_for() else { return };
     let cell = |write_order: u64| payloads.iter().find(|p| u64::from(p.write_order) == write_order).map(|p| p.data.into_slice());
     let columns: Option<Vec<(String, Option<String>)>> = nullable::visible_fields(fields)
         .iter()
         .map(|field| {
-            let null = nullable::flag_field(&field.name, fields)
-                .and_then(|flag| cell(flag.write_order))
-                .is_some_and(nullable::flag_is_set);
+            let null = nulls.contains(&field.name.as_str())
+                || nullable::flag_field(&field.name, fields)
+                    .and_then(|flag| cell(flag.write_order))
+                    .is_some_and(nullable::flag_is_set);
             let value = if null { None } else { Some(text_of(field, cell(field.write_order)?)?) };
             Some((field.name.clone(), value))
         })
@@ -99,6 +113,13 @@ pub(crate) fn note(message: &str, table: &str, fields: &smallvec::SmallVec<[Sche
     // (With a value that cannot be shown nothing is.)
     let columns = columns.unwrap_or_default();
     statement.keep_failing_row(FailingRow { message: message.to_string(), table: table.to_string(), columns, written: Vec::new() });
+}
+
+/// Keeps a row whose values are texts already.
+pub(crate) fn note_texts(message: &str, table: &str, columns: Vec<(String, Option<String>)>) {
+    if let Some(statement) = crate::core::cancel::working_for() {
+        statement.keep_failing_row(FailingRow { message: message.to_string(), table: table.to_string(), columns, written: Vec::new() });
+    }
 }
 
 /// Keeps the table an error names by a constraint alone.

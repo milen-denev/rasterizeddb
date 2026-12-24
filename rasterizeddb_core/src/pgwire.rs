@@ -10087,7 +10087,7 @@ where
     let told_message = match state.catalog.get(&state.database_name) {
         Some(_) if settled => None,
         Some(database) if matches!(sqlstate, "23505" | "23503" | "23001") => Box::pin(told_keys::shortened(&database, state, message)).await,
-        Some(database) if matches!(sqlstate, "23514" | "44000") => Box::pin(told_keys::with_its_row(&database, state, without_code(message, sqlstate))).await,
+        Some(database) if matches!(sqlstate, "23502" | "23514" | "44000") => Box::pin(told_keys::with_its_row(&database, state, without_code(message, sqlstate))).await,
         _ => None,
     };
     let message = told_message.as_deref().unwrap_or(message);

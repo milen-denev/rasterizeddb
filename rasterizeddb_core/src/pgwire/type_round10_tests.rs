@@ -3,7 +3,7 @@
 //! Every answer is PostgreSQL 18's, written as in `type_round_tests`.
 
 use super::feature_round_tests::{db, ok};
-use super::owner_tests::session;
+use super::owner_tests::{send, session};
 use super::type_round_tests::{answers, answers_in};
 use super::wire_type_tests::binary;
 
@@ -243,4 +243,32 @@ async fn a_column_named_at_may_be_called_local() {
         ("SELECT (timestamptz '2026-01-01 10:00+00' AT LOCAL) = (timestamptz '2026-01-01 10:00+00' AT TIME ZONE current_setting('TimeZone'))", "t"),
     ])
     .await;
+}
+
+/// A refused NULL tells the row it is in, its defaults among it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_null_that_is_refused_tells_its_row() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE nn (id int, a text NOT NULL, b int DEFAULT 5, c int GENERATED ALWAYS AS (id * 2) STORED, d serial, e char(3) DEFAULT 'q')",
+        "CREATE TABLE nu (id int, a text NOT NULL, n numeric(6,2), f bool DEFAULT true, e char(3))",
+        "INSERT INTO nu VALUES (1, 'x', 1.5, true, 'z')",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, row) in [
+        ("INSERT INTO nn (id) VALUES (1)", "Failing row contains (1, null, 5, 2, 1, q  )."),
+        ("INSERT INTO nn (id, a) VALUES (7, NULL)", "Failing row contains (7, null, 5, 14, 2, q  )."),
+        ("INSERT INTO nu (id, a) VALUES (1, 'x'), (2, NULL)", "Failing row contains (2, null, null, t, null)."),
+        ("INSERT INTO nn (id, a, b) SELECT 3, NULL, NULL", "Failing row contains (3, null, null, 6, 3, q  )."),
+        ("INSERT INTO nu VALUES (4, nullif('a', 'a'), 2.5, NULL, 'ab')", "Failing row contains (4, null, 2.50, null, ab )."),
+        ("UPDATE nu SET a = NULL", "Failing row contains (1, null, 1.50, t, z  )."),
+        ("UPDATE nu SET a = NULL, id = 9, n = 3 WHERE id = 1", "Failing row contains (9, null, 3.00, t, z  )."),
+        ("UPDATE nu SET a = nullif(a, 'x'), f = false WHERE id = 1", "Failing row contains (1, null, 1.50, f, z  )."),
+    ] {
+        let told = send(&db, &mut s, sql).await.expect_err(sql);
+        assert!(told.contains(&format!("{row}\0")), "{sql}: {told}");
+        assert!(told.contains("null value in column \"a\" of relation \"n"), "{sql}: {told}");
+    }
 }

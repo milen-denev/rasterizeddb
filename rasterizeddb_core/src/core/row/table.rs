@@ -9156,14 +9156,21 @@ impl<S: StorageIO> Table<S> {
                     && crate::core::rql::nullable::flag_field(&target.name, &self.schema.fields).is_none()
                 {
                     d.io_pointers.abort_txn(txn).await;
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!(
-                            "null value in column \"{}\" of relation \"{}\" violates not-null constraint",
-                            target.name, self.schema.name
-                        ),
-                    )
-                    .into());
+                    let message = format!(
+                        "null value in column \"{}\" of relation \"{}\" violates not-null constraint",
+                        target.name, self.schema.name
+                    );
+                    // (Before the last of them the row is not made yet.)
+                    if expressions.last().is_some_and(|(last, _)| last == write_order) {
+                        crate::core::rql::failing_row::note_with_nulls(
+                            &message,
+                            &self.schema.name,
+                            &self.schema.fields,
+                            &row_write.columns_writing_data,
+                            &[target.name.as_str()],
+                        );
+                    }
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, message).into());
                 }
                 let bytes = match value {
                     crate::core::rql::expr::Value::Null => Vec::new(),
