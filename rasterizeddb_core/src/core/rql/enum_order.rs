@@ -1622,6 +1622,8 @@ impl<'a> Pass<'a> {
                         prim.foreign = inner.foreign;
                     } else if items.iter().any(|item| matches!(item, Item::Comma)) {
                         prim.row = values_of(&items);
+                    } else if self.checks && is_condition(&items) {
+                        prim.ty = Some(wire_types::TRUTH);
                     }
                     self.finish(items);
                 }
@@ -2229,8 +2231,21 @@ impl<'a> Pass<'a> {
             let Some(first) = prim(left) else { continue };
             // An operand of another operator is not compared itself.
             let bound = |at: usize| matches!(items.get(at), Some(Item::Op(_) | Item::Prim(_)));
-            // Nor one of a word that binds closer: `x IN (1) = true`,
-            // `b = x BETWEEN 1 AND 3`.
+            // `x IN (1) = true`, `b = x BETWEEN 1 AND 3`: what is compared
+            // is the test, whose word binds closer.
+            if let Item::Op(_) = &items[k] {
+                let (before, after) = (tests_before(items, k), tests_after(items, k));
+                if before || after {
+                    let truth = Some(wire_types::TRUTH);
+                    let alone_before = before || left == 0 || !bound(left - 1);
+                    if alone_before && (after || !bound(k + 2)) {
+                        let first = if before { truth } else { first.ty };
+                        let second = if after { truth } else { right[0].ty };
+                        refused(wire_types::no_operator(first, op, second))?;
+                    }
+                    continue;
+                }
+            }
             let any_word = |at: usize, of: &[&str]| matches!(items.get(at), Some(Item::Word(word)) if of.contains(&word.as_str()));
             const BEFORE: &[&str] = &["in", "between", "symmetric", "asymmetric", "like", "ilike", "to", "escape", "collate"];
             const AFTER: &[&str] = &["in", "between", "like", "ilike", "similar", "not", "collate"];
@@ -2566,6 +2581,63 @@ fn array_type(elements: &[Prim]) -> Option<usize> {
 fn one_type(mut types: impl Iterator<Item = Option<usize>>) -> Option<usize> {
     let first = types.next()??;
     types.all(|ty| ty == Some(first)).then_some(first)
+}
+
+fn is_comparison(op: &str) -> bool {
+    matches!(op, "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=")
+}
+
+/// Whether the left operand of the comparison at `k` is a test: `x IN (1) =`,
+/// `x BETWEEN 1 AND 2 =`, `x IS NULL =`.
+fn tests_before(items: &[Item], k: usize) -> bool {
+    // The word before what stands at `at`, past the operand that ends there.
+    let word_before = |mut at: usize| -> Option<(usize, &str)> {
+        while at > 0 {
+            at -= 1;
+            match &items[at] {
+                Item::Word(w) => return Some((at, w.as_str())),
+                Item::Op(op) if is_comparison(op) => return None,
+                Item::Comma => return None,
+                _ => {}
+            }
+        }
+        None
+    };
+    let Some((at, word)) = word_before(k) else { return false };
+    match word {
+        "in" | "like" | "ilike" | "to" | "escape" | "is" => true,
+        "not" => at > 0 && matches!(&items[at - 1], Item::Word(w) if w == "is"),
+        "and" => word_before(at).is_some_and(|(_, w)| matches!(w, "between" | "symmetric" | "asymmetric")),
+        _ => false,
+    }
+}
+
+/// Whether its right operand is one: `= x NOT IN (1)`.
+fn tests_after(items: &[Item], k: usize) -> bool {
+    let next = items[k + 1..].iter().find(|item| match item {
+        Item::Prim(_) => false,
+        Item::Op(op) => is_comparison(op),
+        _ => true,
+    });
+    matches!(next, Some(Item::Word(w)) if matches!(w.as_str(), "in" | "between" | "like" | "ilike" | "similar" | "not"))
+}
+
+/// Whether `items` are one condition, whose value is a boolean.
+fn is_condition(items: &[Item]) -> bool {
+    let mut tests = false;
+    for item in items {
+        match item {
+            Item::Comma => return false,
+            Item::Op(op) => tests |= is_comparison(op),
+            Item::Prim(_) => {}
+            Item::Word(w) => match w.as_str() {
+                "and" | "or" | "not" | "in" | "is" | "isnull" | "notnull" | "between" | "like" | "ilike" | "similar" => tests = true,
+                "symmetric" | "asymmetric" | "to" | "escape" | "distinct" | "from" | "collate" => {}
+                _ => return false,
+            },
+        }
+    }
+    tests
 }
 
 fn single(items: &[Item]) -> Option<&Prim> {

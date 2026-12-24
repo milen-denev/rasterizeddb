@@ -648,7 +648,15 @@ async fn what_has_no_operator_is_refused() {
         ("SELECT id BETWEEN SYMMETRIC 3 AND 1 = true, js::text LIKE '%a%' = true, js::text NOT LIKE 'q!%' ESCAPE '!' = b FROM cm", "t|t|t"),
         ("SELECT b = id IN (1, 2), b = id BETWEEN 1 AND 2, b = js::text LIKE '{%', b = id NOT IN (2) FROM cm", "t|t|t|t"),
         ("SELECT id FROM cm WHERE id IS DISTINCT FROM 2 AND b = id IN (1, 2) AND 1 = id", "1"),
+        ("SELECT id FROM cm WHERE id + 1 IN (2) = true AND js ->> 'a' IN ('1') = b AND id IN (1) <> id IN (2)", "1"),
+        ("SELECT id FROM cm WHERE (id + 1 IN (7)) = false AND (id + 1 NOT IN (2, 5)) <> true AND true = ((id + 1) = 2)", "1"),
+        ("SELECT id IN (1) = b IS TRUE, b IS NULL = false, b IS NOT NULL = b, id IN (1) <> id IN (2) FROM cm", "t|t|t|t"),
+        ("UPDATE cm SET b = id IN (1) = true WHERE id IN (1) = b RETURNING b = id IN (1) AS ok", "t"),
         ("SELECT id FROM cm WHERE id IN (1) = 1", "!42883 operator does not exist: boolean = integer"),
+        ("SELECT id FROM cm WHERE id BETWEEN 1 AND 2 = 1", "!42883 operator does not exist: boolean = integer"),
+        ("SELECT 1 = id IN (1) FROM cm", "!42883 operator does not exist: integer = boolean"),
+        ("SELECT (id = 1) = 1 FROM cm", "!42883 operator does not exist: boolean = integer"),
+        ("SELECT id FROM cm WHERE (id > 0 AND b) <> 0", "!42883 operator does not exist: boolean <> integer"),
         ("SELECT id FROM cm WHERE id = 1 AND id = true", "!42883 operator does not exist: integer = boolean"),
     ])
     .await;

@@ -397,7 +397,7 @@ fn may_be_refused(database: &Database, sql: &str, real: &dyn Fn(&str) -> Option<
     if crate::core::sql_scan::starts_with_keyword(head, "INSERT") && !has("select") && !has("conflict") {
         return false;
     }
-    if has("true") || has("false") || has("json") || (extreme && (has("::") || has("cast"))) {
+    if has("true") || has("false") || has("json") || (extreme && (has("::") || has("cast"))) || super::closer_operators::compares_a_test(sql) {
         return true;
     }
     super::lock_set::relation_references(sql).iter().any(|r| {

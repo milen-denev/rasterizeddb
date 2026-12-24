@@ -8169,6 +8169,7 @@ async fn describe_query_text(
         crate::core::sql_scan::computed_reg_casts,
         crate::core::rql::type_names::one_word,
         crate::core::rql::select_aliases::written,
+        crate::core::rql::closer_operators::rewrite,
         crate::core::sql_scan::constant_order_terms,
         crate::core::rql::select_sets::rewritten,
         crate::core::sql_scan::expand_array_calls,
@@ -13325,6 +13326,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     }
     // `v > 0 applied`: a bare alias after an expression (`rql::select_aliases`).
     if let Some(text) = crate::core::rql::select_aliases::written(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `x IN (1) = true`: the test in parentheses (`rql::closer_operators`).
+    if let Some(text) = crate::core::rql::closer_operators::rewrite(&stmt) {
         stmt = Cow::Owned(text);
     }
     // `UPDATE ONLY t` (`join_write::without_only`).

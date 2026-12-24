@@ -7113,6 +7113,22 @@ fn lift_comparison(
                     (None, None) => (left.into(), right.into()),
                 },
             };
+        // `((id + 1) IN (2)) = true`: what is computed is lifted inside the
+        // condition, which `expand_truth_tests` reads as one.
+        if matches!(body[at..op_end].trim(), "=" | "<>" | "!=") {
+            let constant = |t: &str| t.trim().eq_ignore_ascii_case("true") || t.trim().eq_ignore_ascii_case("false");
+            let inside = |t: &str| -> Option<String> {
+                let t = t.trim();
+                let grouped = t.starts_with('(') && matching_paren_at(t, 0) == Some(t.len() - 1);
+                grouped.then(|| t[1..t.len() - 1].to_string()).filter(|inner| holds_condition(inner) && evaluated(inner, schema))
+            };
+            if constant(&right) && let Some(inner) = inside(&left) {
+                return Ok(format!("({}) {}{right}", lift_condition(&inner, schema, depth + 1)?, &body[at..op_end]));
+            }
+            if constant(&left) && let Some(inner) = inside(&right) {
+                return Ok(format!("{left}{} ({})", &body[at..op_end], lift_condition(&inner, schema, depth + 1)?));
+            }
+        }
         // `d < (doc->>'k')::date`: the side that names no `date` column is
         // lifted for the one that does.
         let dated = date_arithmetic(body, schema);
@@ -12338,6 +12354,11 @@ mod lifted_operand_tests {
         let m = lifted("age % 3");
         let out = lift_evaluated_operands("age % 3 IN (0, 2)", &schema()).unwrap();
         assert_eq!(out, format!("({m} = 0 OR {m} = 2)"));
+        // Inside a condition compared with a boolean, too.
+        let out = lift_evaluated_operands("(age % 3 IN (0, 2)) = true", &schema()).unwrap();
+        assert_eq!(out, format!("(({m} = 0 OR {m} = 2)) = true"));
+        let out = lift_evaluated_operands("false <> (age % 3 = 2)", &schema()).unwrap();
+        assert_eq!(out, format!("false <> ({m} = 2)"));
         let out = lift_evaluated_operands("age % 3 NOT BETWEEN 1 AND 2", &schema()).unwrap();
         assert_eq!(out, format!("({m} < 1 OR {m} > 2)"));
         let out = lift_evaluated_operands("age % 3 IS NOT NULL", &schema()).unwrap();
